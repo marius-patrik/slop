@@ -1,0 +1,258 @@
+{
+  "schema": "substrate.canonical-fixture-corpus/1",
+  "substrate": "substrate/1",
+  "status": "paper fixture, pre-build; digests computed by throwaway script, not a kernel",
+  "canonical_rules": "substrate-annex-substrate1-2026-12-28.md C1",
+  "script": "substrate-fixture-digests-throwaway-2026-12-28.py (THROWAWAY)",
+  "cases": [
+    {
+      "id": "czech-nfc",
+      "transform": "none",
+      "input_raw": "{\"name\": \"Příliš žluťoučký kůň\"}",
+      "note": "NFC Czech text preserved, no normalization",
+      "expected_canonical": "{\"name\":\"Příliš žluťoučký kůň\"}",
+      "expected_canonical_hex": "7b226e616d65223a2250c599c3ad6c69c5a120c5be6c75c5a56f75c48d6bc3bd206bc5afc588227d",
+      "expected_sha256": "sha256:d4128dd425b8108a26bbcfaeb47e1ac2a1bd8f5c528547bd40128512d65d06ae"
+    },
+    {
+      "id": "czech-nfd",
+      "transform": "none",
+      "input_raw": "{\"name\": \"Příliš žluťoučký kůň\"}",
+      "note": "NFD same visible text; digest MUST differ from czech-nfc",
+      "expected_canonical": "{\"name\":\"Příliš žluťoučký kůň\"}",
+      "expected_canonical_hex": "7b226e616d65223a225072cc8c69cc816c6973cc8c207acc8c6c7574cc8c6f7563cc8c6b79cc81206b75cc8a6ecc8c227d",
+      "expected_sha256": "sha256:2ed4138e3d8f46e1f8e981837002718ed288ee6e7c274d8cc1ebeebdff28274a"
+    },
+    {
+      "id": "nonbmp-key-sort",
+      "transform": "none",
+      "input_raw": "{\"𐀀\": 1, \"\": 2}",
+      "note": "key sort by code point: U+E000 before U+10000 (UTF-16 order would reverse)",
+      "expected_canonical": "{\"\":2,\"𐀀\":1}",
+      "expected_canonical_hex": "7b22ee8080223a322c22f0908080223a317d",
+      "expected_sha256": "sha256:daec79d8b6582badd3b46bd783a72379bc0b5ae29f5d59f6133025aad69bc8d4"
+    },
+    {
+      "id": "key-sort-ascii",
+      "transform": "none",
+      "input_raw": "{\"b\":1,\"A\":2,\"a\":3}",
+      "note": "code-point order A<a<b",
+      "expected_canonical": "{\"A\":2,\"a\":3,\"b\":1}",
+      "expected_canonical_hex": "7b2241223a322c2261223a332c2262223a317d",
+      "expected_sha256": "sha256:4e37ea935b466ff504588cbec40a5f03155f4699727d58bc43dd4fef9d7c2324"
+    },
+    {
+      "id": "int-2pow53-plus1",
+      "transform": "none",
+      "input_raw": "{\"n\":9007199254740993}",
+      "note": "int64 beyond JS number precision, exact",
+      "expected_canonical": "{\"n\":9007199254740993}",
+      "expected_canonical_hex": "7b226e223a393030373139393235343734303939337d",
+      "expected_sha256": "sha256:4ac8309cc76123ef6c5325ef925fc873e9b5856ec4f844ef1462f9303960378a"
+    },
+    {
+      "id": "int-2pow53-minus1",
+      "transform": "none",
+      "input_raw": "{\"n\":9007199254740991}",
+      "note": "largest exact JS integer neighbour",
+      "expected_canonical": "{\"n\":9007199254740991}",
+      "expected_canonical_hex": "7b226e223a393030373139393235343734303939317d",
+      "expected_sha256": "sha256:e1da48c6a6089f06ecb4e0a2259e658e3786b2420f52baccdf929ec6460d7b41"
+    },
+    {
+      "id": "int64-bounds",
+      "transform": "none",
+      "input_raw": "{\"max\":9223372036854775807,\"min\":-9223372036854775808}",
+      "note": "int64 bounds exact",
+      "expected_canonical": "{\"max\":9223372036854775807,\"min\":-9223372036854775808}",
+      "expected_canonical_hex": "7b226d6178223a393232333337323033363835343737353830372c226d696e223a2d393232333337323033363835343737353830387d",
+      "expected_sha256": "sha256:161a1dcda7bae00f28f0ba32675f218fd4977065d2aa0439cf451c6d066dbbfb"
+    },
+    {
+      "id": "neg-zero-float",
+      "transform": "none",
+      "input_raw": "{\"n\":-0.0}",
+      "note": "-0 canonicalizes to 0",
+      "expected_canonical": "{\"n\":0}",
+      "expected_canonical_hex": "7b226e223a307d",
+      "expected_sha256": "sha256:f3013f933b9fb80ab6d995e7ad9da36f683837ba1d81e950c943d40111eac2f0"
+    },
+    {
+      "id": "one-point-zero",
+      "transform": "none",
+      "input_raw": "{\"n\":1.0}",
+      "note": "integer-valued float canonicalizes to 1",
+      "expected_canonical": "{\"n\":1}",
+      "expected_canonical_hex": "7b226e223a317d",
+      "expected_sha256": "sha256:2bfd14f43d17fc7cea24e0917a8879b4b2f880b8baeec1b9d90fbaad655e71bd"
+    },
+    {
+      "id": "float-ecmascript",
+      "transform": "none",
+      "input_raw": "{\"a\":0.1,\"b\":1e21,\"c\":1e-7,\"d\":10000000000000000.0,\"e\":2.5}",
+      "note": "ECMAScript Number::toString: 1e+21, 1e-7, 10000000000000000",
+      "expected_canonical": "{\"a\":0.1,\"b\":1e+21,\"c\":1e-7,\"d\":10000000000000000,\"e\":2.5}",
+      "expected_canonical_hex": "7b2261223a302e312c2262223a31652b32312c2263223a31652d372c2264223a31303030303030303030303030303030302c2265223a322e357d",
+      "expected_sha256": "sha256:6740dfc7903e3b435a2516840943ce97f1ab476d3e671b4d52bceffe1a8bde69"
+    },
+    {
+      "id": "crlf-string",
+      "transform": "none",
+      "input_raw": "{\"text\": \"a\\r\\nb\"}",
+      "note": "CRLF inside string escaped as \\r\\n in canonical bytes",
+      "expected_canonical": "{\"text\":\"a\\r\\nb\"}",
+      "expected_canonical_hex": "7b2274657874223a22615c725c6e62227d",
+      "expected_sha256": "sha256:06ce1a0e347730b33d440fd848c0b5d7227e2b14bb18223dc18dfa3a4e614cdc"
+    },
+    {
+      "id": "control-escapes",
+      "transform": "none",
+      "input_raw": "{\"s\":\"\\u0001\\u007f\\b\\f\\n\\r\\t\\\"\\\\\"}",
+      "note": "only quote/backslash/C0 escaped; DEL literal",
+      "expected_canonical": "{\"s\":\"\\u0001\\b\\f\\n\\r\\t\\\"\\\\\"}",
+      "expected_canonical_hex": "7b2273223a225c75303030317f5c625c665c6e5c725c745c225c5c227d",
+      "expected_sha256": "sha256:2253a2c4723a33716e78f60ea89ec203ffcd4d0ac26ada0e781c3c555da50358"
+    },
+    {
+      "id": "decimal-canonical-string",
+      "transform": "none",
+      "input_raw": "{\"amount\":\"0.00\"}",
+      "note": "decimal is a scaled string; schema layer canonicalizes -0.00->0.00 before hashing",
+      "expected_canonical": "{\"amount\":\"0.00\"}",
+      "expected_canonical_hex": "7b22616d6f756e74223a22302e3030227d",
+      "expected_sha256": "sha256:08f443eaa6f822e00f7f108a8ca932634fd3e6899922e259f0e33c82fb0b0f85"
+    },
+    {
+      "id": "datetime-canonical-string",
+      "transform": "none",
+      "input_raw": "{\"at\":\"2026-12-27T21:00:00.000Z\"}",
+      "note": "RFC3339 UTC millisecond form",
+      "expected_canonical": "{\"at\":\"2026-12-27T21:00:00.000Z\"}",
+      "expected_canonical_hex": "7b226174223a22323032362d31322d32375432313a30303a30302e3030305a227d",
+      "expected_sha256": "sha256:08bc9ac234b10de14dd5b161a4f10fc7049d876c01a9070a9b8fe7eee094fc67"
+    },
+    {
+      "id": "sorted-set-fields",
+      "transform": "none",
+      "input_raw": "{\"exposure\":[\"mcp\",\"cli\",\"gui\"],\"effects\":[\"log\",\"clock\"]}",
+      "note": "set-like fields sorted",
+      "expected_canonical": "{\"effects\":[\"clock\",\"log\"],\"exposure\":[\"cli\",\"gui\",\"mcp\"]}",
+      "expected_canonical_hex": "7b2265666665637473223a5b22636c6f636b222c226c6f67225d2c226578706f73757265223a5b22636c69222c22677569222c226d6370225d7d",
+      "expected_sha256": "sha256:0df63ed3fbdb43cf59f0b32c38c5d263bbad06e6fcd2601b7a834dc9b0519b07"
+    },
+    {
+      "id": "order-semantic-delta",
+      "transform": "none",
+      "input_raw": "{\"delta\":[{\"op\":\"insert\",\"id\":1},{\"op\":\"update\",\"id\":1}]}",
+      "note": "delta order is semantic, never sorted",
+      "expected_canonical": "{\"delta\":[{\"id\":1,\"op\":\"insert\"},{\"id\":1,\"op\":\"update\"}]}",
+      "expected_canonical_hex": "7b2264656c7461223a5b7b226964223a312c226f70223a22696e73657274227d2c7b226964223a312c226f70223a22757064617465227d5d7d",
+      "expected_sha256": "sha256:e28be11d32102492b43e1bb8343f37b564b9355fa5b9ead00f28c16b45e613ec"
+    },
+    {
+      "id": "absent-field",
+      "transform": "none",
+      "input_raw": "{}",
+      "note": "absent is not null",
+      "expected_canonical": "{}",
+      "expected_canonical_hex": "7b7d",
+      "expected_sha256": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "id": "explicit-null",
+      "transform": "none",
+      "input_raw": "{\"a\":null}",
+      "note": "explicit null only where typed | null; digest differs from absent-field",
+      "expected_canonical": "{\"a\":null}",
+      "expected_canonical_hex": "7b2261223a6e756c6c7d",
+      "expected_sha256": "sha256:d091f9c83c091f79652fe8786375b3fe4ce0861a56f5bfbafedbe431877ff0e8"
+    },
+    {
+      "id": "slop-semantic-origin-excluded",
+      "transform": "semantic",
+      "input_raw": "{\"schema\": \"slop.ir/1\", \"semantic_hash\": \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"artifact_hash\": \"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"definitions\": [{\"id\": \"counter.inc\", \"kind\": \"action\", \"exposure\": [\"mcp\", \"cli\", \"gui\"], \"origin\": {\"preset\": {\"id\": \"crud-app\", \"hash\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"span\": {\"file\": \"apps/counter/counter.slop\", \"start\": {\"line\": 3, \"col\": 1, \"offset\": 40}, \"end\": {\"line\": 5, \"col\": 2, \"offset\": 90}}}}]}",
+      "note": "semantic preimage: hash fields + origin recursively removed",
+      "expected_canonical": "{\"definitions\":[{\"exposure\":[\"cli\",\"gui\",\"mcp\"],\"id\":\"counter.inc\",\"kind\":\"action\"}],\"schema\":\"slop.ir/1\"}",
+      "expected_canonical_hex": "7b22646566696e6974696f6e73223a5b7b226578706f73757265223a5b22636c69222c22677569222c226d6370225d2c226964223a22636f756e7465722e696e63222c226b696e64223a22616374696f6e227d5d2c22736368656d61223a22736c6f702e69722f31227d",
+      "expected_sha256": "sha256:0d34007ddaa5ebc840d8e0dc6a3884dd7271e586d93b78a48a7ec1f17b24bdcc"
+    },
+    {
+      "id": "slop-artifact-origin-kept",
+      "transform": "artifact",
+      "input_raw": "{\"schema\": \"slop.ir/1\", \"semantic_hash\": \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"artifact_hash\": \"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"definitions\": [{\"id\": \"counter.inc\", \"kind\": \"action\", \"exposure\": [\"mcp\", \"cli\", \"gui\"], \"origin\": {\"preset\": {\"id\": \"crud-app\", \"hash\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"span\": {\"file\": \"apps/counter/counter.slop\", \"start\": {\"line\": 3, \"col\": 1, \"offset\": 40}, \"end\": {\"line\": 5, \"col\": 2, \"offset\": 90}}}}]}",
+      "note": "artifact preimage: origin.preset.hash kept (generic *_hash removal would strip it)",
+      "expected_canonical": "{\"definitions\":[{\"exposure\":[\"cli\",\"gui\",\"mcp\"],\"id\":\"counter.inc\",\"kind\":\"action\",\"origin\":{\"preset\":{\"hash\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"id\":\"crud-app\"},\"span\":{\"end\":{\"col\":2,\"line\":5,\"offset\":90},\"file\":\"apps/counter/counter.slop\",\"start\":{\"col\":1,\"line\":3,\"offset\":40}}}}],\"schema\":\"slop.ir/1\"}",
+      "expected_canonical_hex": "7b22646566696e6974696f6e73223a5b7b226578706f73757265223a5b22636c69222c22677569222c226d6370225d2c226964223a22636f756e7465722e696e63222c226b696e64223a22616374696f6e222c226f726967696e223a7b22707265736574223a7b2268617368223a227368613235363a62626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c226964223a22637275642d617070227d2c227370616e223a7b22656e64223a7b22636f6c223a322c226c696e65223a352c226f6666736574223a39307d2c2266696c65223a22617070732f636f756e7465722f636f756e7465722e736c6f70222c227374617274223a7b22636f6c223a312c226c696e65223a332c226f6666736574223a34307d7d7d7d5d2c22736368656d61223a22736c6f702e69722f31227d",
+      "expected_sha256": "sha256:7ed2751ed80d88a897383e1bfa2df4053c9fa5bbe42b230976199d8e64726473"
+    },
+    {
+      "id": "df-prd-semantic-span-excluded",
+      "transform": "df-semantic",
+      "input_raw": "{\"schema\": \"df.prd-ir/1\", \"version\": 1, \"semantic_hash\": \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"artifact_hash\": \"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"nodes\": [{\"id\": \"REQ-P0-01\", \"kind\": \"REQ\", \"title\": \"ledger replay\", \"span\": {\"file\": \"prd.md\", \"start\": {\"line\": 10, \"col\": 1, \"offset\": 200}, \"end\": {\"line\": 12, \"col\": 1, \"offset\": 260}}}], \"edges\": []}",
+      "note": "DF PRD-IR semantic: span+origin excluded",
+      "expected_canonical": "{\"edges\":[],\"nodes\":[{\"id\":\"REQ-P0-01\",\"kind\":\"REQ\",\"title\":\"ledger replay\"}],\"schema\":\"df.prd-ir/1\",\"version\":1}",
+      "expected_canonical_hex": "7b226564676573223a5b5d2c226e6f646573223a5b7b226964223a225245512d50302d3031222c226b696e64223a22524551222c227469746c65223a226c6564676572207265706c6179227d5d2c22736368656d61223a2264662e7072642d69722f31222c2276657273696f6e223a317d",
+      "expected_sha256": "sha256:8cc7d060c918acda7d1e220788c13c75d652139f8bab176fee63aebca976a886"
+    },
+    {
+      "id": "df-prd-artifact-span-kept",
+      "transform": "artifact",
+      "input_raw": "{\"schema\": \"df.prd-ir/1\", \"version\": 1, \"semantic_hash\": \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"artifact_hash\": \"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"nodes\": [{\"id\": \"REQ-P0-01\", \"kind\": \"REQ\", \"title\": \"ledger replay\", \"span\": {\"file\": \"prd.md\", \"start\": {\"line\": 10, \"col\": 1, \"offset\": 200}, \"end\": {\"line\": 12, \"col\": 1, \"offset\": 260}}}], \"edges\": []}",
+      "note": "DF PRD-IR artifact: span kept; content_hash renamed artifact_hash",
+      "expected_canonical": "{\"edges\":[],\"nodes\":[{\"id\":\"REQ-P0-01\",\"kind\":\"REQ\",\"span\":{\"end\":{\"col\":1,\"line\":12,\"offset\":260},\"file\":\"prd.md\",\"start\":{\"col\":1,\"line\":10,\"offset\":200}},\"title\":\"ledger replay\"}],\"schema\":\"df.prd-ir/1\",\"version\":1}",
+      "expected_canonical_hex": "7b226564676573223a5b5d2c226e6f646573223a5b7b226964223a225245512d50302d3031222c226b696e64223a22524551222c227370616e223a7b22656e64223a7b22636f6c223a312c226c696e65223a31322c226f6666736574223a3236307d2c2266696c65223a227072642e6d64222c227374617274223a7b22636f6c223a312c226c696e65223a31302c226f6666736574223a3230307d7d2c227469746c65223a226c6564676572207265706c6179227d5d2c22736368656d61223a2264662e7072642d69722f31222c2276657273696f6e223a317d",
+      "expected_sha256": "sha256:ff68d30b8a6ea6b9df45d33338231ff46ed2da85871a48dbe386f06b178a3090"
+    },
+    {
+      "id": "content-plain-nested-kept",
+      "transform": "content",
+      "input_raw": "{\"schema\": \"df.claim/1\", \"content_hash\": \"sha256:0000000000000000000000000000000000000000000000000000000000000000\", \"subject\": {\"artifact_digests\": [\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]}}",
+      "note": "content_hash preimage removes only itself; nested digests kept",
+      "expected_canonical": "{\"schema\":\"df.claim/1\",\"subject\":{\"artifact_digests\":[\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]}}",
+      "expected_canonical_hex": "7b22736368656d61223a2264662e636c61696d2f31222c227375626a656374223a7b2261727469666163745f64696765737473223a5b227368613235363a61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161225d7d7d",
+      "expected_sha256": "sha256:6e1497c53b21f4e3c708d817aca96219f7db276ef246678d4b525403ef9e5609"
+    },
+    {
+      "id": "ledger-genesis",
+      "transform": "ledger",
+      "input_raw": "{\"schema\": \"substrate.ledger-event-fixture/1\", \"seq\": 1, \"prev_hash\": \"sha256:0000000000000000000000000000000000000000000000000000000000000000\", \"hash\": \"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"kind\": \"fixture.genesis\"}",
+      "note": "genesis seq=1, prev_hash=zeros-hash never null; hash field excluded, prev_hash in preimage",
+      "expected_canonical": "{\"kind\":\"fixture.genesis\",\"prev_hash\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"schema\":\"substrate.ledger-event-fixture/1\",\"seq\":1}",
+      "expected_canonical_hex": "7b226b696e64223a22666978747572652e67656e65736973222c22707265765f68617368223a227368613235363a30303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030222c22736368656d61223a227375627374726174652e6c65646765722d6576656e742d666978747572652f31222c22736571223a317d",
+      "expected_sha256": "sha256:f555572c868ba332d3374cdb3915d0a15e698798e8e8a91c4559a0e42a6358c2"
+    },
+    {
+      "id": "ledger-seq2-chained",
+      "transform": "ledger",
+      "input_raw": "{\"schema\": \"substrate.ledger-event-fixture/1\", \"seq\": 2, \"prev_hash\": \"sha256:0000000000000000000000000000000000000000000000000000000000000000\", \"hash\": \"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"kind\": \"fixture.second\"}",
+      "note": "prev_hash replaced by ledger-genesis digest before hashing (prev_from)",
+      "prev_from": "ledger-genesis",
+      "expected_canonical": "{\"kind\":\"fixture.second\",\"prev_hash\":\"sha256:f555572c868ba332d3374cdb3915d0a15e698798e8e8a91c4559a0e42a6358c2\",\"schema\":\"substrate.ledger-event-fixture/1\",\"seq\":2}",
+      "expected_canonical_hex": "7b226b696e64223a22666978747572652e7365636f6e64222c22707265765f68617368223a227368613235363a66353535353732633836386261333332643333373463646233393135643061313565363938373938653865386139316334353539613065343261363335386332222c22736368656d61223a227375627374726174652e6c65646765722d6576656e742d666978747572652f31222c22736571223a327d",
+      "expected_sha256": "sha256:05967cb8baeb1e19b60ebea5d28609da49a6cf2c652e72977cacfa6a9ed76104"
+    },
+    {
+      "id": "exposed-schema-projection",
+      "transform": "exposed-schema",
+      "input_raw": "{\"schema\": \"df.exposed-schema/1\", \"surface\": \"mcp\", \"functions\": [{\"name\": \"claim.verify\", \"kind\": \"pure\", \"human_gate\": false, \"destructive\": false}]}",
+      "note": "exposed-only projection; unexposed names absent",
+      "expected_canonical": "{\"functions\":[{\"destructive\":false,\"human_gate\":false,\"kind\":\"pure\",\"name\":\"claim.verify\"}],\"schema\":\"df.exposed-schema/1\",\"surface\":\"mcp\"}",
+      "expected_canonical_hex": "7b2266756e6374696f6e73223a5b7b226465737472756374697665223a66616c73652c2268756d616e5f67617465223a66616c73652c226b696e64223a2270757265222c226e616d65223a22636c61696d2e766572696679227d5d2c22736368656d61223a2264662e6578706f7365642d736368656d612f31222c2273757266616365223a226d6370227d",
+      "expected_sha256": "sha256:c9e50fac2430c9be5e039eea616705cd55a6a7b193326192401c20a5f8b5b6d7"
+    },
+    {
+      "id": "duplicate-keys-refused",
+      "transform": "none",
+      "input_raw": "{\"a\":1,\"a\":2}",
+      "expected_refusal": "duplicate-key",
+      "note": "duplicate keys refused, never last-wins (SLOP-IR-001 / DF-SCHEMA-001)"
+    },
+    {
+      "id": "lone-surrogate-refused",
+      "transform": "none",
+      "input_raw": "{\"s\":\"\\ud800\"}",
+      "expected_refusal": "lone-surrogate",
+      "note": "unpaired surrogate refused (SLOP-IR-001 / DF-SCHEMA-001)"
+    }
+  ]
+}

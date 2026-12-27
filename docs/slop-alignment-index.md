@@ -1,17 +1,30 @@
 # slop — alignment index (all slop-*.md, 2026-12-27)
 
+> ROUND 2/3 FOLDED IN (2026-12-28, r5 packet §3 fixes 1–2): the
+> r2/r3 delta on schedule (§5), public repo (§3.3), L2 expose (§3.4),
+> grammar (§3.12), protocol naming (§3.12), and staffing (§3.2, still a
+> tap — see below) is now stated in this index; no section here is
+> superseded by `slop-r2-synthesis.md`. That file is provenance only.
+> **§2 is the one canonical tap list** for slop + dfnew (20 taps,
+> build gate = tap 14, after every slop scope tap). Every other
+> tap/approval list in the slop/dfnew docs is marked superseded in
+> place and points here. Do not tap from any other list.
+
 Status: **proposed alignment. Nothing built, nothing authorized.**
-This file indexes the 9 `slop-*.md` files, orders every ADR for Patrik
-approval one by one, resolves their contradictions decisively, and
+This file indexes the slop doc set (round 1 + r2/r3, §1), carries the
+one canonical tap list (§2), resolves contradictions decisively, and
 states what cannot be resolved on paper. Resolutions below supersede
-the source docs **only once Patrik ratifies them** (§2 order). Until
+the source docs **only once Patrik ratifies them** (§2 taps). Until
 then they are recommendations with reasons, not silent edits.
 
-Scope of this pass: the 9 slop files only. Their upstream sources
-(FORGE, universal-transpiler design, decision log, template-presets,
-IR/evidence schema spec, counter-fixture spec, PRD schema) were not
-re-read here; where a slop file cites them, the citation is taken as
-reported. That is a stated coverage limit, not a claim of full audit.
+Scope: round-1 files plus the r2/r3 delta as synthesized in
+`slop-r2-synthesis.md` §2 and specified in the r2/r3 files (§1 rows
+11–17); r4 harmonization/adversarial and the r5 approval packet
+contribute the merged tap order and the still-open items named in
+§2/§7. Upstream sources (FORGE, universal-transpiler design, decision
+log, template-presets, IR/evidence schema spec, counter-fixture spec,
+PRD schema) were not re-read; citations to them are as reported.
+That is a stated coverage limit, not a claim of full audit.
 
 ---
 
@@ -28,44 +41,101 @@ reported. That is a stated coverage limit, not a claim of full audit.
 | 7 | `slop-adr-04-surfaces-eject-maturita.md` | 1,039 | ADR-04.1…04.10 registry, GUI/CLI/TUI/MCP/API, multicall, eject, demo, naming | Surface decisions canonical with amendments: exposure default, exit codes/envelope, daemon verbs, TUI stretch (§3) |
 | 8 | `slop-risks-spikes.md` | 485 | Adversarial review R1–R14, contradictions C1–C15, spikes F1–F12, degraded ladder sketch | Not a spec. Its findings are adopted/rejected explicitly in §3; spikes F9/F8/F1/F6/F11/F12 become build gates (§5) |
 | 9 | `slop-scaffold-agent-rules.md` | 293 | Repo tree, package DAG, lanes A–F + integrator, evidence packets, CI gates | Build mechanics canonical; tree/schedule amended for daemon + revised blocks (§5) |
-| 10 | `slop-alignment-index.md` (this file) | — | Index, approval order, contradiction resolutions, degraded ladder, hour-0 decisions, impasse | Proposed. Becomes the top slop doc only on Patrik ratification |
+| 10 | `slop-alignment-index.md` (this file) | — | Index, **canonical tap list (§2)**, contradiction resolutions, degraded ladder, preflight, impasse | Proposed. Becomes the top slop doc only on Patrik ratification |
+| 11 | `slop-r2-contracts-amendments.md` | 1,271 | Amendments A1–A14 to contracts (envelope/exit/loss/ledger/hash/effects/expose) | Normative amendments; freeze = tap 11. Beats ADR prose + §3.10 where finer |
+| 12 | `slop-r2-adr00-daemon.md` | 1,060 | ADR-00 full: daemon lifecycle, `slop.rpc/1`, auth, concurrency, F9/F6 | Decision record for tap 7; §3.1 is its summary |
+| 13 | `slop-r2-examples.md` | 1,842 | Counter/SnippetVault/legacy/eject written in full; C-EX register | Grammar existence proof; C-EX fixes in row 17 govern where they conflict |
+| 14 | `slop-r2-verification-spikes.md` | 728 | Parity/traps/V-report, spikes F1–F12 exact procedures | Verification procedure canonical for tap 10 |
+| 15 | `slop-r2-adversarial-audit.md` | 516 | P0/P1 findings that forced r3 | Evidence, never spec (like row 8) |
+| 16 | `slop-r3-schedule-scaffold.md` | 335 | Staffing, preflight P1–P11, 11:15 schedule, hard-10:00 cuts, tree/DAG/lanes/CI, PRD amendments | Schedule/scaffold canonical (§5 summary); staffing + preflight pricing still taps 2–3 (r4 A1/A2) |
+| 17 | `slop-r3-grammar-public-boundaries.md` | 539 | C-EX-01..13 grammar fixes, public-repo rules, slop/Dockflow/dfnew boundaries, maturita arc | Grammar/public/boundary canonical (§3.12 summary); freeze = taps 4/8/19 |
+| — | `slop-r2-synthesis.md` (70), `slop-df-harmonization-r4.md`, `slop-df-adversarial-r4.md`, `slop-approval-packet-r5-2026-12-27-2346.md` | — | Round synthesis, cross-track harmonization, adversarial r4, r5 readiness audit | Provenance/evidence. Their tap lists are superseded by §2 here; r5 §3 items 3–8 remain open |
 
 Proposed authority order once ratified:
-Patrik live decision > this index > `slop-contracts.md` (shapes) >
-ADR-01…04 (decisions) > PRD (requirements) > slice plan (intent) >
-scaffold (mechanics) > risks (evidence, never spec).
+Patrik live decision > this index (§2 taps, §3 resolutions) >
+`slop-r2-contracts-amendments.md` A1–A14 + `slop-contracts.md`
+(shapes) > ADR-00…04 + r3 grammar C-EX (decisions) > PRD as amended
+(r3 schedule §7) > r3 schedule/scaffold (mechanics) > slice plan
+(intent) > risks/audits/packets (evidence, never spec).
 
 One structural finding before anything else: **there is no ADR for
 state ownership**, the riskiest decision in the stack (risks R1).
 ADR-03.5 gestures at it ("surfaces share the kernel process or go
 through it — stated, not discovered") but no doc designs it, prices
 it, or puts it in the schedule. §3.1 proposes it as new ADR-00 and
-puts it third in approval order, before every decision that depends
-on it.
+puts it in tap 7, before the kernel/surface decisions that depend
+on it (taps 8–13).
 
 ---
 
-## 2. ADR approval order — Patrik, one by one
+## 2. Canonical tap list — THE one list (slop + dfnew)
 
-Present in this order, one tap each: **approve / amend / reject**.
-Defaults are pre-filled with the recommendation so approval is fast.
-Stop at the first reject/amend that invalidates downstream items;
-do not collect approvals past a broken dependency. Items 26–30 are
-scope-only approvals (deferral ratified, nothing built).
+**This is the only tap list. Tap from here, nowhere else.** It merges
+harmonization-r4 bundles 0–15, adversarial-r4 taps 1–11 (A5: build
+gate last, schedule P1 wins), synthesis §4, index round-1 §2,
+dfnew-index approval groups, and r3-grammar §5, as assembled in the
+r5 approval packet §5 (2026-12-28 fold-in; DF-301, missing there, is
+in tap 7), reordered per r6 adversarial P0-2 (staffing before
+priority; surfaces/eject + deferrals before the build gate — r5 had
+the gate at 12, surfaces at 13). **Gate-definition caveat (r6 P0-1,
+unresolved):** Patrik's gate is "explicitly approves every ADR";
+these 20 taps bundle 80 decisions. Until Patrik taps the definition
+(per-ADR recorded checklist inside bundle sittings — §2.1 is the
+slop checklist — or amended gate wording), this list must not be
+presented as satisfying "every ADR". R6 also created taps T1–T5
+(`slop-packet-adversarial-r6-2026-12-28.md`); not yet folded into
+this list — parent integration pending, do not tap them separately
+without that fold. Each tap: **approve / amend / reject**. Stop at the first
+reject/amend invalidating downstream; do not collect approvals past
+a broken dependency. Record each tap dated here (supersession, not
+edit). Estimated sitting: taps 1–5 first (duration unpriced until taps 1–2 land; r5's 60–90 min assumed bundles 0–3), rest can
+split across sittings. Partial ratification = no scaffold for the
+unratified track. Amend inside a tap re-opens only dependent taps.
+Nothing builds before tap 14.
+
+| Tap | Decision (approve / amend / reject) | Covers |
+|---|---|---|
+| 1 | Staffing truth (r4 A1): 4 named builders, or Annie+subagents 2-track re-priced schedule + independence claim downgraded. **Unresolved in sources** (r3 schedule §1 vs r3 grammar §3) — this tap decides, paper does not; before priority (tap 2) because capacity bounds it | A1; r3 staffing |
+| 2 | Priority this week: Dockflow vs slop day vs DF P0 (museic ASAP stands); Percy stays Dockflow? | harmonization bundle 0; adversarial 1 |
+| 3 | Slop rung/day shape: L2 committed, TUI out at preflight; prep-day + 11:15 elapsed vs hard-10:00 cuts incl. A3 critical-path cut; preflight re-priced (A2, 90-min label not trusted); midpoint (45 min) + rehearsal times booked | ADR-02.8; A2/A3; r3 schedule §§2–4 |
+| 4 | Naming/public: `slop` (+`slop-lang` fallback), availability check before first push, LICENSE MIT/Apache-2.0 for slop **and** dfnew, SECURITY stance, first-push kit (A6: synthetic seed, local gitleaks pre-push, repo state verified) | ADR-04.10; r3 grammar §2; A6 |
+| 5 | Substrate annex C1–C8 as `substrate/1` (hash preimages, ledger genesis/digest/append, envelope/exit picks, `slop-verify` reserved-until-seam-1). Paper application = r5 §3 item 4, not yet done | harmonization bundle 2 |
+| 6 | DF truth kernel DF-001..021: five scope labels vs binary, categories incl. `kernel`, freshness 7d/30d/24h, subject union, P0 storage mode (PGlite vs server Postgres) | dfnew ADR-01; P0-2 |
+| 7 | Slop ADR-00 daemon + ADR-03.5 storage (as amended by annex); DF-301 core | ADR-00 (r2 full text); §3.1 |
+| 8 | Slop kernel/DSL/IR: ADR-01.1, 01.3 + r3 grammar C-EX-01..13 freeze, 01.2 | §3.12 |
+| 9 | Exposure/registry: ADR-04.6/04.1/04.7 (L2 expose `[gui,cli,mcp]`, API off); MCP destructive opt-in + injection rule (A7); rung-change = Patrik tap + badge prints rung (A4) | §3.4/§3.5; A4/A7 |
+| 10 | Verification/evidence: ADR-03.0/03.1/03.2/03.6 + honesty rules (front-door, trap classes, no waivers); DF claim wording lock (A8) | §3.8; r2 verification |
+| 11 | Presets/adapters/seams: ADR-02.1/02.2 narrowed claim, 02.6, 02.7; contracts amendments A1–A14 freeze | §3.7/§3.9 |
+| 12 | Surfaces/eject: ADR-04.2 GUI floor, 04.3, 04.5, 04.4 TUI-out-at-L2, 04.8; DF-302 Dockflow contract | §3.10; before build gate per r6 P0-2 |
+| 13 | Scope-only deferrals, one tap: ADR-02.3/02.4/02.5, 03.3 Quint, 03.4 proof; DF P5; framework/harness/model later-not-dead | old §2 #26–30 |
+| 14 | **BUILD GATE (slop)**: scaffold authorized, rung L2, hard stop, publish per tap 4. Nothing builds before this tap | old §2 #1; after all slop scope taps (A5/P1 + r6 P0-2) |
+| 15 | DF PRD/gates DF-101..113: seed scope P0–P1 exact + STAGE; dfnew PRD/contracts/scaffold wholesale after its ADRs | dfnew ADR-02 |
+| 16 | DF execution DF-201..209 minus numbers: hardware path tap only with B1/B2 probe data; caps unnumbered until then | dfnew ADR-03 |
+| 17 | Fleet/self-host/migration DF-304/305/306/307 (provisional until P0 evidence) | dfnew ADR-04 |
+| 18 | Seams DF-303 last, only with slop rung known | dfnew ADR-04 |
+| 19 | Maturita: one arc (DarkFactory leads), Czech narration, authorship sentence, slop-only fallback, demo lock date when CERMAT known | ADR-04.9; r3 grammar §4 |
+| 20 | Dockflow target-vs-parallel + GitHub App timing (blocks DF P3) | adversarial 11 |
+
+### 2.1 Slop decision inventory (not a tap order)
+
+The 30 slop decisions (28 ADRs + build gate + ADR-00), defaults
+amended by the r2/r3 fold-in. **Inventory only** — approval order is
+the tap table above; `#` numbers are kept because §3 cross-refers
+to them. Dfnew's 50 ADRs are inventoried in `dfnew-alignment-index.md`.
 
 | # | Decision | Recommendation (default tap) | If rejected |
 |---|---|---|---|
-| 1 | **Build gate** (not an ADR): slop slice as explicit exception to app-first order, timeboxed, publish closed | Approve: one slice day, local repo only, framework phase not reopened | Nothing below matters; docs park as design |
-| 2 | **ADR-04.10 Naming** | Approve amended: `slop` everywhere local (CLI, `.slop`, repo, `slop/*` preset IDs, `slop.lock`); FORGE/`fw` retired; publish + collision check separate gate | Rename now, before scaffold multiplies identifiers; downstream docs re-spell |
+| 1 | **Build gate** (not an ADR) — **tap 14, not first** | Approve only after taps 1–13: scaffold authorized, rung L2, hard stop, public per tap 4; framework phase not reopened | No scaffold; docs park as design |
+| 2 | **ADR-04.10 Naming + public repo** (r3 grammar §2) | Approve amended: `slop` everywhere (CLI, `.slop`, repo, `slop/*` preset IDs, `slop.lock`); FORGE/`fw` retired; **public repo per Patrik order**, availability + license + secret scan in preflight before first push, fallback `slop-lang` | Rename now, before scaffold multiplies identifiers; downstream docs re-spell |
 | 3 | **NEW ADR-00 State ownership** (§3.1) | Approve: one local daemon owns PGlite + ledger + kernel; GUI/CLI/TUI/MCP are clients | Must pick Postgres-server or single-process demo instead (§7 impasse). No fourth option exists |
 | 4 | **ADR-03.5 Storage** | Approve amended: Postgres canonical, PGlite embedded inside daemon, ledger single-writer, SQLite export-only, JSON fallback = degraded rung L4 only | Store story and demo clause rewritten before kernel work |
 | 5 | **ADR-01.1 Kernel language** | Approve: Bun+TS slice kernel, Rust later behind parity gate, anti-leak rules binding | Rust day-one = slice day almost certainly fails; say so and re-plan |
 | 6 | **ADR-01.3 DSL syntax** | Approve: narrow frozen `.slop` subset first; TSX/Rust/Python equal frontends later via presets; body language = contracts §1.5 exactly | Authoring story reopens; parser block cannot start |
 | 7 | **ADR-01.2 IR layers + hash** | Approve amended (§3.6): L0–L3, L1 truth, `semantic_hash` excludes all `origin`, `artifact_hash` includes it | Identity/round-trip claim undefined; F1 cannot pass |
-| 8 | **ADR-04.6 API + exposure default** | Approve amended (§3.4): explicit per-surface, API off/opt-in, no slice API adapter, CrudApp default `expose=[gui,cli]` | Expose-all transfers dashboard D4 to a framework; INV-3 story dies in defense |
+| 8 | **ADR-04.6 API + exposure default** | Approve amended (§3.4): explicit per-surface, API off/opt-in, no slice API adapter, at L2 both apps `expose=[gui,cli,mcp]`, no `tui`/`api` anywhere (r3 P9, §3.4) | Expose-all transfers dashboard D4 to a framework; INV-3 story dies in defense |
 | 9 | **ADR-04.1 One registry** | Approve: surfaces are projections, exposure is data, legality computed, no hand glue | Parity claim becomes discipline; thesis clause 2 false |
 | 10 | **ADR-04.7 Multicall** | Approve amended: one dispatcher, `slop <app> …` slice shape, `./<app>` shim later, reserved verbs + `run` escape, daemon verbs added, mode explicit | Invocation shapes collide mid-build (action named `verify`) |
-| 11 | **ADR-02.8 Slice boundary** | Approve amended (§4): committed target is rung L2, L0 is stretch, cut order replaced | Original cut order falsifies thesis silently when TUI drops |
+| 11 | **ADR-02.8 Slice boundary** | Approve amended (§4): committed target rung L2 (GUI+CLI+MCP, TUI out decided at preflight, not midpoint), L0 stretch, r3 hard-10:00 cut order | Original cut order falsifies thesis silently when TUI drops |
 | 12 | **ADR-02.1 Presets as data** | Approve as full-shape; slice claim narrowed: manifest data + expansion **function**, engine designed not proven (§3.7) | Claiming preset-as-data proven by slice = false green R8 |
 | 13 | **ADR-02.2 Reversible expansion** | Approve slice subset: provenance, structural override, diff, dead/unknown refusal; undo/upgrade deferred; layers = preset < app < CLI only | Dead-knob demo and explain lose their mechanism |
 | 14 | **ADR-03.0 V0** | Approve: static floor, refusal not warning, dead-param + loss-presence are load errors | Honesty machinery becomes lint; INV-1/4 unenforced |
@@ -74,12 +144,12 @@ scope-only approvals (deferral ratified, nothing built).
 | 17 | **ADR-03.6 Loss algebra** | Approve amended (§3.10): lattice + composition; contracts cost tuple; `kind` field added; **no waivers in slice** | Multi-step transform claims unaggregated vibes |
 | 18 | **ADR-02.6 Adapters T0/T1/T2** | Approve: asymmetric lift/lower, per-definition-per-target tiers, refusal + seam offer | "Any language to anything" overclaim returns |
 | 19 | **ADR-02.7 Seams** | Approve slice subset: one sidecar seam, typed JSON-lines, timeout/cancel; summarize = deterministic extractive, effect `compute:local` (§3.9) | Stub behind `ai:local` = mocked-live (R11) |
-| 20 | **ADR-04.2 GUI** | Approve amended: semantic view IR, **plain TS+DOM+CSS primary** (no React/Vite/Tailwind day one), OLED, adjustable floor params, Patrik live view = acceptance | React route reopens scaffold risk; GUI block re-estimated |
+| 20 | **ADR-04.2 GUI** | Approve amended: semantic view IR, **plain TS+DOM+CSS primary** (no React/Vite/Tailwind day one), OLED, adjustable floor params, Patrik live view = acceptance (midpoint F11, 45 min booked) | React route reopens scaffold risk; GUI block re-estimated |
 | 21 | **ADR-04.3 CLI** | Approve amended: schema-derived flags, contracts exit codes + envelope normative (§3.10), idempotency keys | Two exit-code tables ship; scripts/agents break |
 | 22 | **ADR-04.5 MCP** | Approve amended: generated tools, identical guards, stdio proxy to daemon, destructive actions opt-in per action, actor in ledger | MCP = privileged backdoor (R12), INV-3/8 false |
-| 23 | **ADR-04.4 TUI** | Approve amended: raw-ANSI v0, same keymap, labelled; **stretch, not committed** — decided at midpoint gate, thesis swaps same commit if cut | TUI committed = schedule must find ~1h elsewhere (§7) |
+| 23 | **ADR-04.4 TUI** | Approve amended: raw-ANSI v0, same keymap, labelled; **out at L2, decided at preflight** (r3); any later TUI = new rung decision with own verify/rehearsal | TUI committed = schedule must find ~1h elsewhere (§7) |
 | 24 | **ADR-04.8 Eject** | Approve amended: readable codegen for demo-class apps (GUI+CLI+schema+DDL+tests), loss declared, spike at hour ~1, no interpreter-in-trench-coat | Eject tier relabelled in thesis (rung L6) or eject blocks demo |
-| 25 | **ADR-04.9 Maturita demo** | Approve: 7-min live arc matching actual rung, recorded fallback from real run, limitations first-class, rehearsal ×2 gate | Demo script drifts from build reality |
+| 25 | **ADR-04.9 Maturita demo** | Approve amended (r3 grammar §4): one combined arc, DarkFactory thesis leads, slop honesty beats, Czech narration recommended, authorship sentence, recorded fallback, rehearsal ×2 + spring-2027 re-rehearsal | Demo script drifts from build reality |
 | 26 | **ADR-02.3 Language presets** | Approve scope, defer build: mapping tables + mandatory semantics; slice authors minimal real `slop/python` + `slop/typescript` manifests (implemented constructs only, P1) | Full preset engine enters slice = day dies |
 | 27 | **ADR-02.4 Composition + P0–P3** | Approve scope, defer enforcement; CrudApp conformance corrected P2→P1 in contracts example | Planner rights ungraded; overclaim by default |
 | 28 | **ADR-02.5 LSP bootstrap** | Approve scope, defer build: harvest = proposals with provenance, never auto-trust; reverse LSP later | Roadmap claim without trust model |
@@ -88,6 +158,8 @@ scope-only approvals (deferral ratified, nothing built).
 
 All 28 existing ADRs appear exactly once above (01.1–01.3, 02.1–02.8,
 03.0–03.6, 04.1–04.10), plus the build gate and new ADR-00.
+Tap coverage: #1→14, #2→4, #3–4→7, #5–7→8, #8–10→9, #11→3,
+#12–13→11, #14–17→10, #18–19→11, #20–24→12, #25→19, #26–30→13.
 
 ---
 
@@ -155,20 +227,25 @@ one level up.
 **Resolution:**
 - Committed target = **rung L2** (§4). L0 (full thesis incl. TUI +
   emit-Python) is stretch, entered only if gates run ahead (F12).
-- Cut order replaced (§4): emit-Python → GUI polish beyond floor →
-  TUI → preset claim → store claim. TUI is no longer first, because
-  emit-Python is not in the thesis sentence and TUI is.
-- TUI in/out is decided at the **midpoint Patrik checkpoint**
-  (F11, ~hour 5), not hour 0 and not in buffer. If cut, thesis
-  sentence, README, demo script, and V2 surface count swap in the
-  same commit (ADR-04.4 decision 4, now with a trigger and an owner:
-  integrator).
-- Demo rehearsed at midpoint on whatever exists, then twice at the
-  end. Buffer is for rehearsal/evidence, not for features.
-- Single builder ⇒ this is a two-day slice at L2. Parallel lanes
-  (scaffold §3.1) are assumed in the §5 blocks; builder split is an
-  hour-0 decision (§6), and if it comes back "one agent", the honest
-  move is halving scope or doubling time, Patrik's call, same day.
+- Cut order replaced: r3 schedule §3.1 hard-10:00 cuts in order
+  (SnippetVault eject → summarize seam → gui-dom unverified line →
+  trap classes unverified → SnippetVault reduced); §4 ladder governs
+  claim wording at whatever rung is reached.
+- **TUI is out at L2, decided at preflight** (r3, audit #2: midpoint
+  TUI-in invalidates verify/README; TUI-out forces dead-exposure
+  edits). Midpoint is F11 only (45 min booked, T+5:15): GUI live
+  view, parameter change, explain-back, burn-rate/rung confirmation.
+  Any later TUI = new rung decision, own verify/rehearsal.
+- Buffer (45 min) + rehearsal ×2 are fixed-position, never absorb
+  feature overrun (r3 §4). Overrun triggers cuts/rung swap same hour.
+- Staffing, **unresolved — tap 2 decides**: r3 schedule §1 assumes
+  4 builders + non-feature integrator (11:15 elapsed; 2 builders =
+  2 days, 1 = pre-cut); r3 grammar §3 maps lanes onto Annie +
+  subagents as 2 tracks. Both cannot be the plan (r4 A1). Until
+  tap 2, the 11:15 claim is conditional on 4 named builders, and
+  sealed-fixture independence is at most timing-sealed/same-model
+  if subagents build it. Percy stays Dockflow unless Patrik
+  reassigns him and records the Dockflow pause.
 - Quality floor redefined explicitly for ratification: quality =
   thesis clauses true at the declared rung + evidence + GUI Patrik
   accepts live. Feature count flexes; truth does not. This ratifies
@@ -182,13 +259,23 @@ still writes preset IDs `fw/python`, `fw.lock`; contracts already use
 `slop/crud-app`, `slop/python`.
 
 **Resolution:** `slop` everywhere new — CLI, `.slop`, repo, preset IDs
-`slop/*`, `slop.lock`, `.slop-data/`, `SLOP_` env prefix, diagnostic
-codes (already `SLOP-*`). FORGE/`fw` survive only as historical
-references in old docs; no rename sweep, no new use. Repo local/private
-through the slice; publish is a separate Patrik gate preceded by a
-recorded availability check (GitHub/registries/trademark sanity —
-currently unchecked, and no doc may assert otherwise). If collision
-blocks publish: qualified repo name (`slop-lang`), CLI stays `slop`.
+`slop/*`, `slop.lock`, `.slop-data/`, diagnostic codes (`SLOP-*`).
+`SLOP_` env prefix dropped — no env config layer (r3 P6). FORGE/`fw`
+survive only as historical references; naming sweep to `slop` is
+preflight P6, grep-verified in normative positions. **Public repo**
+(Patrik order 2026-12-27 supersedes every local/private/
+publish-closed statement in round-1 docs; r3 grammar §2): opens
+exactly create + make-public; registry publish, outside merge, spend,
+and post-push license change stay closed until tapped. Before first
+push, in preflight: availability recorded (GitHub `marius-patrik/slop`,
+npm incl. `@marius-patrik/slop` fallback, trademark sanity —
+currently unchecked, no doc may assert otherwise), LICENSE tapped
+(MIT recommended, Apache-2.0 the other eject-clean option; dfnew
+included, tap 4), `SECURITY.md` stance, synthetic seed only (real
+snippets local/gitignored), local gitleaks on the exact first-commit
+tree before push (CI scan is second line), `MATURITA.md` defense
+material stays private until after the defense. If collision blocks
+the name: qualified repo `slop-lang`, CLI stays `slop` only if tapped.
 Demo script explains the name once, including the Czech gloss
 ("slop" = nekvalitní AI-generovaný obsah), then uses it plainly.
 Tone rule from ADR-04.10 stands: joke in the name, never in errors
@@ -209,15 +296,18 @@ including `api`.
 - Explicit per-surface exposure; nothing exposed until declared.
   D4 does not transfer from a single-operator dashboard to a
   framework that projects authority to agents.
-- CrudApp default `expose = [gui, cli]` (safe local pair).
-  SnippetVault's override to `[gui, tui, cli, mcp]` is then a real,
-  observable widening — demo intact, dead-knob logic clean.
-  Contracts examples amended to match.
+- **At committed L2: Counter and SnippetVault both
+  `expose = [gui, cli, mcp]`; no `tui`/`api` anywhere** — override,
+  defaults, verify counts, README (synthesis §2.3, r3 P9, frozen in
+  the rung file). This supersedes round-1's CrudApp `[gui,cli]`
+  default + SnippetVault `[gui,tui,cli,mcp]` override: at L2 that
+  override names a dead surface. Observable-override proof moves to
+  the parameter fixtures (unknown override `SLOP-PARAM-001`,
+  dead-knob fixture `SLOP-PARAM-002`, C-EX-08).
 - App `expose` is a ceiling; per-definition exposure is a subset and
-  any narrowing needs a stated reason. Contracts example
-  `snippet.summarize` exposed `[cli,gui,mcp]` (no tui) is amended to
-  include `tui`, or the TUI degradation is declared in the loss
-  report — silent per-surface absence is not allowed.
+  any narrowing needs a stated reason — silent per-surface absence
+  is not allowed. `snippet.summarize` at L2 is `[cli,gui,mcp]`,
+  matching the app ceiling, no TUI degradation to declare.
 - Destructive actions (delete/reset) require per-action opt-in for
   MCP exposure, on top of app exposure (R12). `secrets:*` effects
   block MCP/API projection without guard + redaction (V0 refusal,
@@ -300,7 +390,7 @@ ADR-04.2's GUI params).
   hand-written expansion function; the preset **engine** — expansion
   and language mapping as pure data — is designed (ADR-02) and gated
   by spike F2-full, not proven by this slice."
-- Manifest frozen at hour 0 with the real parameter list, no
+- Manifest frozen in preflight with the real parameter list, no
   "abridged": `expose`, `layout.ratio`, `keymap.profile`,
   `theme.accent`, `storage.mode`. `density` is **not** a parameter
   unless the GUI implements it — a declared-but-unimplemented knob is
@@ -406,7 +496,7 @@ ADR-04.2's GUI params).
 | Reserved verbs: ADR-04.7 list vs daemon lifecycle + `graph`/`completion` unimplemented | Reserved: `gui tui serve status stop verify explain ir expand graph eject completion help version run`. `graph`/`completion` reserved-but-unimplemented in slice = roadmap diagnostic, never fake output; both cut from acceptance |
 | `expand --undo`: contracts INV-2 fixture vs ADR-02.2 Full-only | Slice: diff only. Undo fixture removed from slice acceptance |
 | Multicall shape (C13): `slop <app> <action>` vs `./<app> <action>` | Both, one dispatcher (ADR-04.7). Slice ships `slop <app> …`; app shim is stretch, labelled best-effort on Windows |
-| GUI stack: React+Vite 30-min try (slice/PRD) vs plain DOM fallback | Plain TS+DOM+CSS is primary (§2 #20). Removes Vite/Tailwind/React scaffold risk and one dependency class; view-IR proof gets cleaner, not weaker. GUI floor: OLED grayscale, split list/form, cmd+k palette, j/k/e, ratio/accent/keymap params live, one responsive tree, no page titles |
+| GUI stack: React+Vite 30-min try (slice/PRD) vs plain DOM fallback | Plain TS+DOM+CSS is primary (§2.1 #20, tap 12). Removes Vite/Tailwind/React scaffold risk and one dependency class; view-IR proof gets cleaner, not weaker. GUI floor: OLED grayscale, split list/form, cmd+k palette, j/k/e, ratio/accent/keymap params live, one responsive tree, no page titles |
 | Migrations claim (R14): generated DDL + reviewed diffs, one day | Claim DDL generation + initial migration only. A second migration is exercised only if a schema change actually happens during the day; otherwise "migrations" is roadmap wording |
 | Kernel/authoring/renderer sequencing (C3, C4, C8) | ADR-01.1/01.3 + ADR-04.2/04.4 stand: TS kernel, `.slop` DSL, DOM GUI, raw-ANSI TUI now; Rust/TSX/Rune/ratatui later behind spikes. Sequencing, not hierarchy — demo says so |
 | Stitch vs transform headline (C14) | Demo arc order fixed: surfaces/parity first, preset/refusal second, lift/emit third, seam (summarize) named as stitching proof, eject last. Transform does not headline over stitching |
@@ -414,7 +504,7 @@ ADR-04.2's GUI params).
 
 ### 3.11 Remaining risks C1–C15 disposition
 
-C1 order → §2 #1 gate. C2 naming → §3.3. C3 kernel → ADR-01.1.
+C1 order → §2 canonical taps (build gate = tap 14). C2 naming → §3.3. C3 kernel → ADR-01.1.
 C4 authoring → ADR-01.3. C5 exposure → §3.4. C6 `.df` → §3.7.
 C7 store → §3.10. C8 renderer → §3.10. C9 hash → §3.6.
 C10 effects → §3.8. C11 verification → §3.8. C12 param count → §3.7.
@@ -424,6 +514,55 @@ cut authority. R13 maturita → ADR-04.9 + F11 defendability test
 (Patrik changes one parameter live, adds one field/action from docs,
 explains one subsystem back; failure cuts scope to teachability).
 R14 small items → §3.6/§3.8/§3.10; shell completion and `graph` cut.
+
+---
+
+### 3.12 Round 2/3 delta — folded in (grammar, protocol, boundaries, maturita)
+
+Source: `slop-r2-synthesis.md` §2, specified in the r2/r3 files.
+This subsection is the index-level statement; the r2/r3 files stay
+normative for detail. Freeze taps: 4 (public), 8 (grammar), 11
+(contracts A1–A14), 19 (maturita).
+
+- **Protocol naming:** wire protocol `slop.rpc/1`; `daemon.json`
+  schema `slop.daemon/1` (contracts' `slop-daemon/1` message naming
+  renamed to rpc/1). Diagnostic codes = union, contracts ranges win;
+  daemon adds `SLOP-DAEMON-001..008`, `SLOP-STORE-003..006`,
+  `SLOP-CLI-001`, `SLOP-SURFACE-002`, `SLOP-LOSS-004`; no code reused
+  with two meanings; integrator freezes the table in preflight.
+- **Envelope/exit/loss/ledger/hash/effects:** r2 contracts amendments
+  A1–A14 win over ADR prose and §3.10 where finer.
+- **Grammar C-EX-01..13 normative** (r3 grammar §1): HandApp/PresetApp
+  + expose ceiling; singleton store/seed/builtins; `fail` + `?`
+  typed errors; view binding + real `theme.accent`; closed keymap
+  intent set; test attachment/isolation/forall; slugify/word_count
+  claim downgraded, builtin registry not grown; unknown-vs-dead
+  param codes 001/002; `list.take`/`clock.now` registered,
+  `compute:local`; search = case-sensitive contains, insertion
+  order, limit 50 body literal; surface syntax frozen as one table
+  (anything beyond examples + r3 does not parse in v1); eject runtime
+  = PGlite declared dependency, loss declared. Until tap 8, no
+  builder implements from the stale pre-C-EX examples.
+- **Boundaries:** Dockflow = Percy app/dashboard; slop = standalone
+  slice, own public repo/registry/daemon/ledger, plain-DOM GUI;
+  darkfactory-new = factory successor; old DarkFactory archived,
+  maturita paper subject only. Shared today = concepts, **not code**;
+  no shared package/schema/versioning seam in the slice; factory
+  adoption of slop = later spike, not a dependency either way.
+  "DarkFactory absorption" / "factory builds itself with slop"
+  wording is deleted from slop docs/demo.
+- **Maturita:** one combined arc, DarkFactory thesis leads, slop
+  honesty beats (r3 grammar §4 timed beats + cut order, honesty
+  beats cut last); Czech narration recommended, name glossed once;
+  authorship sentence said unprompted, wording Patrik-approved;
+  recorded fallback from a real run; re-rehearsal spring 2027 on
+  pinned deps. Slop-only fallback arc if the factory beat is absent:
+  pre-written 2026-12-28 in `slop-only-fallback-arc-r6-2026-12-28.md`
+  (r5 §3 item 7 lane) — tap 19 covers adopting it.
+- **Push status (synthesis §5, unverified since):** public-repo push
+  was blocked in that run; whether a `slop` repo now exists, is
+  public, or holds anything must be verified and recorded in
+  preflight (A6) — no doc here asserts its state.
 
 ---
 
@@ -494,52 +633,62 @@ declared surface count, tier-stamped claims, rehearsal.
 
 ---
 
-## 5. Revised build order (replaces slice §6 / scaffold §4 blocks)
+## 5. Build order — r3 schedule folded in (summary; r3 file normative)
 
-Walking skeleton first: every thesis clause thin before any subsystem
-thick. Lanes per scaffold §3.1; integrator owns daemon + contracts.
+`slop-r3-schedule-scaffold.md` supersedes round-1 §5 blocks, the
+scaffold tree/DAG/lanes/CI as previously written, and every
+local/private statement. Summary only — implement from the r3 file:
 
-| Block | Work | Exit gate (evidence) |
-|---|---|---|
-| 0:00–0:30 | Hour-0 decisions (§6) locked; scaffold tree; stack smoke on demo machine: Bun, PGlite, MCP SDK, python3; contracts amendments (§3.10) applied and frozen | Smoke output committed; fallback verdicts written; contracts locked |
-| 0:30–1:30 | Daemon skeleton + PGlite + ledger; CLI client; MCP stdio proxy stub. **F9 + F6 run here** | MCP increment visible via CLI + GUI server without restart; concurrent inc ×100+100 = 200, chain verifies. Fail = §7 impasse, stop |
-| 1:30–3:00 | DSL parser/printer + L1 canonical/hash/provenance; Counter + SnippetVault sources full, no ellipses. **F1** | Round-trip semantic-hash equal; refusal fixtures refuse with span+reason |
-| 3:00–4:00 | Kernel interpreter, effects/contracts, CrudApp expansion + explain/dead-param; **F8 eject skeleton on Counter** | Counter V1 green; planted dead knob + unknown override refused; ejected Counter builds/runs standalone |
-| 4:00–5:30 | GUI (plain DOM) + CLI + MCP from registry, front-door parity harness. **F10** | Same trace via HTTP/argv/JSON-RPC agrees; invariant violation refused identically per surface |
-| 5:30 | **Midpoint: Patrik live-view checkpoint (F11) + demo rehearsal on what exists + F12 burn-rate call** | GUI verdict recorded; TUI in/out decided; rung declared in writing |
-| 5:30–7:00 | Python lift subset + emit TS + loss/refusal + extractive summarize seam. **F3/F7 trap corpus first** | Per-trap-class agreement; `eval` + adversarial constructs refused; sealed planted divergence caught, minimal counterexample |
-| 7:00–8:00 | Eject SnippetVault + standalone check; `slop verify` tier report; README/MATURITA numbers from tool output | Eject runs without slop; tier lines carry real counts, oracle named |
-| 8:00–9:00 | TUI (only if midpoint said in) or GUI polish to floor + docs/seed/screenshots | TUI keyboard create/search/select vs same store, terminal restored on all exits — or polish evidence |
-| 9:00–10:00 | Rehearsal ×2 timed, once network-disabled; recorded fallback captured from real run; evidence packets complete | 7-min arc clean twice at declared rung; Patrik live-view requested last |
-
-Commit per gate. Fallback taken in any block = rung swap same commit.
+- **Preflight before the build clock** (r3 §2, P1–P11): taps in §2
+  order (build gate last), public-repo availability/license/scan,
+  synthetic-seed rule, contracts A1–A14 applied + re-frozen, PRD
+  amendment annex, naming sweep, F6 smoke, sealed fixtures committed,
+  L2 expose sets frozen, maturita taps, Patrik time booked.
+  **Pricing unresolved (tap 3):** r3 labels preflight 90 min; r4 A2
+  says that is a prep day mislabelled — split into Patrik taps
+  (~30 min) + integrator prep, build clock after prep evidence.
+  Do not quote "90 min" as settled.
+- **Elapsed 11:15** at 4-builder staffing (tap 2 conditional, §3.2),
+  or hard-10:00 with r3 §3.1 pre-agreed cuts. Walking skeleton:
+  scaffold/rung/CI → F9a daemon transport **stub** spike (labelled,
+  handler throwaway, proves transport only) → parser/IR → kernel +
+  store/ledger → daemon wraps real kernel → CLI → GUI (plain DOM) →
+  MCP proxy last → **F9 real gate** (4:45–5:15) → midpoint F11
+  (5:15–6:00, Patrik, 45 min) → SnippetVault/GUI floor/lift →
+  verification block → feature freeze 8:30 → buffer 9:00–9:45 →
+  rehearsal ×2 9:45–10:45 (second network-disabled) → tail buffer.
+  No gate claims a surface/parity that does not exist yet; F12
+  burn-rate at every gate, buffer/rehearsal never absorb overrun.
+- **Lanes** A–F with exclusive write scopes (r3 §5); daemon owner =
+  kernel lane (Builder 2), **not** the integrator; integrator
+  (Annie, non-feature) owns contracts freeze, rung file, CI,
+  evidence, gate log, seals. Import DAG CI-enforced. CI rung-aware
+  from first commit (skipped-by-rung neutral — but rung change =
+  Patrik tap and badge prints rung, tap 9/A4, not yet in r3 CI text).
+- Commit per gate. Fallback taken in any block = rung/thesis swap
+  same commit (§4).
 
 ---
 
-## 6. Hour-0 decisions (before scaffold, Patrik)
+## 6. Preflight decisions (before scaffold, Patrik)
 
-Blocking — build does not start until 1–5 land:
+Blocking — build clock does not start until §2 taps 1–14 land and
+preflight P1–P11 evidence exists (or Patrik defers a row in writing).
+The old hour-0 list is superseded: build go is tap 14 (after all
+slop scope taps), rung is tap 3, daemon is tap 7, name/public-repo
+is tap 4 (public, checks in preflight — not local/private, not
+deferred), builder split is taps 1–2 (Percy stays Dockflow unless explicitly reassigned).
 
-1. **Build go** as app-first exception; start time; hard stop time;
-   midpoint checkpoint time (~hour 5) in his calendar, not "later".
-2. **Target rung L2 committed, L0 stretch** (§4) — or explicitly
-   choose two days / L0 committed with eyes open (§7).
-3. **Daemon state ownership** (ADR-00, §3.1) approved — or pick the
-   Postgres-server / single-process alternative and accept its claim.
-4. **Name/repo**: `slop`, local/private, machine + path; publish
-   closed. Availability check deferred to publish gate.
-5. **Builder split**: lanes A–F + integrator assignment (Annie/Percy);
-   single-builder ⇒ re-plan per §3.2 before starting.
+Decided by recommendation unless Patrik overrides (no tap beyond §2):
+plain-DOM GUI; extractive summarize (`compute:local`); Counter
+hand-declared; L2 `expose=[gui,cli,mcp]` both apps; contracts
+amendments A1–A14 applied by integrator in preflight; sealed-fixture
+authors cross-assigned (author ≠ mechanism author), integrator holds
+seals, hashes committed before mechanisms freeze.
 
-Decided by recommendation unless Patrik overrides (no tap needed
-beyond §2 approvals): plain-DOM GUI; extractive summarize
-(`compute:local`); Counter hand-declared; CrudApp default
-`expose=[gui,cli]`; contracts amendments §3.10 applied by integrator
-in block 0; independent/sealed fixture authors named per F2/F3/F7/F10.
-
-Needed during the day, not blocking hour 0: demo seed snippets
-(Patrik's real snippets preferred — better defense, his call on
-content); screenshot set; defense Q&A review in `MATURITA.md`.
+Needed during the day, not blocking preflight: synthetic demo seed
+(real snippets local-only, §3.3); screenshot set; defense Q&A review
+(private `MATURITA.md`, §3.12).
 
 ---
 
@@ -548,14 +697,13 @@ content); screenshot set; defense Q&A review in `MATURITA.md`.
 Alignment can settle wording, order, and ownership. It cannot repeal
 arithmetic or substitute for evidence. Genuinely stuck points:
 
-1. **L-full + 10 hours + quality floor cannot all hold.** Daemon
-   (§3.1), front-door parity (§3.8), trap-class traces, codegen eject,
-   four surfaces, preset expansion, lift/emit, GUI Patrik accepts,
-   rehearsal ×2 — the honest sum exceeds one day even parallelized.
-   One of {scope, time, quality} yields. This index yields scope
-   (L2 committed). If Patrik wants L0 committed, the price is a
-   second day or a GUI/parity quality cut he has historically
-   rejected. No doc edit changes this; only his choice does.
+1. **L-full + 10 hours + quality floor cannot all hold** — and the
+   L2 arithmetic is conditional: 11:15 elapsed assumes 4 named
+   builders (tap 2); Annie+subagents 2-track re-prices it, preflight
+   is a prep day not 90 min (tap 3/A2), and the critical path has no
+   cut unless A3 is pre-agreed. One of {scope, time, quality} yields;
+   this index yields scope (L2 committed, TUI out). No doc edit
+   changes this; only taps 1–3 do.
 2. **State ownership has no free option.** Daemon (new work, brainless
    embryo, internal RPC to secure), Postgres server (install friction,
    embedded/offline story dies), or single-process demo (parity claim
@@ -575,20 +723,26 @@ arithmetic or substitute for evidence. Genuinely stuck points:
    checkpoint exists because this impasse is real, not procedural.
 5. **Unverifiable on paper:** PGlite/MCP-SDK/Bun behavior on the demo
    machine, Python-lift semantic traps beyond the fixtured classes,
-   eject codegen quality, name collisions at publish, Patrik's
-   defendability of agent-built subsystems, maturita date/format
-   (not in mined sources). Spikes F9/F6/F8/F1/F11 and the publish
-   check exist to convert these from argument to evidence; until
-   they run, every related claim stays `unverified` and labelled.
+   eject codegen quality, name availability/license (unchecked),
+   current public-repo state (§3.12), Patrik's defendability of
+   agent-built subsystems, maturita date/format (not in mined
+   sources). Spikes F9/F6/F8/F1/F11 and the preflight checks exist
+   to convert these from argument to evidence; until they run, every
+   related claim stays `unverified` and labelled. Still-open paper
+   items beyond this fold-in: r5 packet §3 items 3–8 (staffing/
+   preflight/critical-path pricing, substrate annex application,
+   P0-A amendment drafts, DF scope decision page, slop-only fallback
+   arc, independent adversarial pass on the merged packet).
 6. **App-first vs slice tomorrow** is Patrik's values call, not an
    engineering one: the slice competes with Dockflow, museic, tax,
    and school even if it succeeds. Docs can timebox it; they cannot
    make the opportunity cost zero.
 
-Bottom line: buildable tomorrow as L2 with daemon first, eject
-skeleton early, front-door parity, midpoint Patrik checkpoint, and
-thesis wording that matches the rung actually reached. As originally
-written — L-full, 10h, eject last, parity in-process, state ownership
-unasked — the most probable product is a convincing demo of claims it
-does not prove. That outcome is worse than the abort rung, and
-avoiding it is the entire point of this alignment pass.
+Bottom line: one canonical tap list (§2), r2/r3 delta folded into
+this index — approval can no longer ratify the old contradictions
+unseen. Still not buildable on paper alone: taps 1–14 unlanded,
+staffing/preflight arithmetic is Patrik's call (taps 1–3), substrate
+annex unapplied (tap 5). As originally written — L-full, 10h, eject
+last, parity in-process, state ownership unasked, build gate first —
+the most probable product was a convincing demo of claims it does
+not prove. That outcome is worse than the abort rung.

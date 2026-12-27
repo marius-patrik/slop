@@ -59,7 +59,18 @@ marks it **[v1-decision]**; changing it later = schema version bump.
   in any contract document. Time enters only via declared `clock`
   effect at runtime and is recorded in ledger/trace, not in L1.
 
-### 0.3 Canonical JSON + hashing **[v1-decision]**
+### 0.3 Canonical JSON + hashing **[superseded — substrate/1 C1]**
+
+> Superseded 2026-12-28 by r2 amendments §6 as adopted into
+> substrate annex C1 (`substrate-annex-substrate1-2026-12-28.md`):
+> explicit preimage table (generic `*_hash` removal below is
+> **deleted**, it strips `origin.preset.hash`), `semantic_hash`
+> removes whole `origin`, L1 `content_hash` renamed
+> `artifact_hash`, canonical rules completed (code-point key sort,
+> no normalization, ECMAScript float form, int64 exact, duplicate
+> keys/lone surrogates refused). Text below is historical only;
+> fixture corpus `substrate-canonical-fixture-corpus-2026-12-28.json`
+> pins the current rules.
 
 Canonical bytes of a value: UTF-8, object keys sorted by Unicode code
 point, no insignificant whitespace, strings JSON-escaped minimally
@@ -575,13 +586,15 @@ Rules:
 ### 6.1 Ledger event (kernel, referenced by traces)
 
 ```text
-LedgerEvent = { seq:int>=0, prev_hash:Hash, hash:Hash,
+LedgerEvent = { seq:int>=1, prev_hash:Hash, hash:Hash,
   def:DefId, surface:Surface|"interpreter", actor:string,
   args_hash:Hash, effects:[Effect], result_hash:Hash,
   supersedes?:int }        // seq of event this corrects; events are never edited/deleted
 ```
 `hash` = sha256 of canonical event minus `hash`. Genesis
-`prev_hash` = `sha256:` + 64 zeros. Chain verification failure =
+`prev_hash` = `sha256:` + 64 zeros, never null; `seq` starts 1,
+gapless (substrate/1 C5, 2026-12-28; full event shape = r2
+amendments §5.1, which supersedes the shape above). Chain verification failure =
 `SLOP-STORE-001`; corrupt store is never silently reset (INV-7).
 
 ## 7. Effective parameter manifest — `slop.params/1`

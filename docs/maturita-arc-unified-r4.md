@@ -3,6 +3,11 @@
 Status: **proposed, no build, nothing here is evidence yet** (2026-12-27).
 Supersedes competing arcs in slop ADR-04.9 / slop-r3 §4 / dfnew DF-306
 where they conflict; keeps all three honesty rules.
+Fallback: if the factory beat is absent/unmeasured at demo-scope lock,
+`slop-only-fallback-arc-r6-2026-12-28.md` fires (pre-written, incl.
+tier-C paper-only). DF-302/304/305/306/307 are
+PROVISIONAL-UNTIL-P0-EVIDENCE from 2026-12-28 (rot freeze; DF-306
+honesty rules adopted here regardless — see dfnew-adr-04 banner).
 Sources: `slop-r2-synthesis.md`, `slop-r2-adversarial-audit.md` #11,
 `slop-r2-verification-spikes.md` §6, `slop-r2-examples.md`,
 `slop-r3-grammar-public-boundaries.md` §3–4, `slop-r3-schedule-scaffold.md`,

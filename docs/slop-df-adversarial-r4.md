@@ -177,10 +177,13 @@ A4. **Rung change = Patrik tap.** `slop.rung.json` edits require recorded
     tap in gate log; CI job 9 fails rung change without tap record.
     README badge/claim line must print rung + skipped surfaces, never
     bare green.
-A5. **Tap lists merged.** Synthesis §4 tap 1 (build gate first) contradicts
-    schedule P1 (build gate last). Schedule P1 wins; synthesis amended.
-    Single ordered tap list = §"Residual impasse" below; other lists
-    marked superseded.
+A5. **Tap lists merged. — APPLIED 2026-12-28 (r5 §3 fix 1).**
+    Synthesis §4 tap 1 (build gate first) contradicted schedule P1
+    (build gate last); schedule P1 won. Single ordered tap list =
+    `slop-alignment-index.md` §2 (20 taps, build gate tap 14, merging
+    this file's residual taps with harmonization bundles); every
+    other list, including §"Residual impasse" below, is marked
+    superseded in place and points there.
 A6. **Public-repo first-push kit, before repo creation:** availability
     results recorded, LICENSE chosen (both repos — dfnew included),
     SECURITY.md stance, synthetic-seed + redaction checklist, local
@@ -221,9 +224,13 @@ absent, pre-written now.
 
 ---
 
-## Residual impasse — Patrik taps, in order
+## Residual impasse — Patrik taps, SUPERSEDED list
 
-One list. Each tap: approve / amend / reject. Later taps assume earlier.
+**SUPERSEDED as a tap list (2026-12-28, r5 §3 fix 1): do not tap from here. The one canonical tap list is `slop-alignment-index.md` §2 (20 taps, build gate = tap 14).** Below is provenance only.
+
+Original 11 taps, provenance only (merged into canonical taps
+1–20; note original tap 5 bundled the build gate, canonical
+separates it as tap 14 after taps 1–13):
 
 1. **Priority order this week:** Dockflow vs slop slice day vs factory P0
    (museic already ASAP). Percy stays Dockflow? (Blocks: everything.)

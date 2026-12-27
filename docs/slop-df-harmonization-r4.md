@@ -437,7 +437,13 @@ with r3 §3.1 cuts pre-agreed, preflight compressed into the tap block
 above, DF limited to paper annex. Record that quality floor moved;
 do not pretend the 11:15 plan fit.
 
-## 6. Combined ADR approval order
+## 6. Combined ADR approval order — SUPERSEDED as tap list
+
+**SUPERSEDED as a tap list (2026-12-28, r5 §3 fix 1): do not tap from here. The one canonical tap list is `slop-alignment-index.md` §2 (20 taps, build gate = tap 14).** Below is provenance only.
+
+Bundles 0–15 below were merged into canonical taps 1–20 (bundle
+order preserved inside taps; build gate added as tap 14). Bundle
+table kept as the dependency rationale, not an approval sequence:
 
 80 decisions exist (slop: build gate + ADR-00 + 28 ADRs; DF: 50 ADRs
 DF-001..021/101..113/201..209/301..307). One-by-one tapping all 80 is
@@ -486,7 +492,12 @@ recorded with date in the track index (supersession, not edit).
 | K11 | Maturita defendability: agent-built subsystems Patrik cannot explain; dates/subjects unverified | F11 explain-back fails; CERMAT still unread | Cut to teachability; recorded fallback from real run; re-rehearsal spring 2027 |
 | K12 | Scope creep: factory eats framework / slop eats app / Dockflow panel fork | Work item outside boundary table §1 | Hard stop, P5/deferral bundle is the only door |
 
-## 8. Impasse / taps needed from Patrik (in order)
+## 8. Impasse / taps needed from Patrik — SUPERSEDED list
+
+**SUPERSEDED as a tap list (2026-12-28, r5 §3 fix 1): do not tap from here. The one canonical tap list is `slop-alignment-index.md` §2 (20 taps, build gate = tap 14).** Below is provenance only.
+
+Original six, provenance only (all covered by canonical taps
+1/6/5/4/15/19 respectively):
 
 1. Build order tomorrow: annex+spikes then slop-first (recommended)
    vs DF-P0-first vs build-tomorrow hard-10 — and builder count.
