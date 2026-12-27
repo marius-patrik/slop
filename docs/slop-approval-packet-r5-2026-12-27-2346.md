@@ -1,3 +1,19 @@
+> **SUPERSESSION POINTER (2026-12-28, r6 fix lane A) — read first.**
+> Tap list, tap numbering, sitting/tomorrow pricing, and §3
+> done-test wording in this file are superseded by the single
+> canonical list: `slop-r6-canonical-tap-list-2026-12-28.md`
+> (TAP-01..35; T1–T5 = TAP-01..05; build gates TAP-34/35 last,
+> separate per project; 10 sittings, 90-min cap). Do not tap or
+> present from this file, from `slop-alignment-index.md` §2, or
+> from public repo copies until repo-copy sync (canonical TAP-04)
+> is tapped, executed, and checked by a lane ≠ author. §3 items
+> 1, 2, 5, 7 below are downgraded to "drafted" (self-certifiable
+> done-tests, r6 P0-5); item 8 is not closed by its findings list
+> (r6 P1.8 closure rule in canonical §6). Coverage claim is "no
+> known blocker in the read set", not can't-do-better. Body below
+> is provenance, unchanged. Verdict unchanged: **not ready to
+> present as can't-do-better; no build authorized.**
+
 # slop (+dfnew) approval packet r5 — 2026-12-27 23:46
 
 Status: **NOT READY TO SHOW AS CAN'T-DO-BETTER. No build authorized.**
