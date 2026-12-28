@@ -78,6 +78,48 @@ function words(src: string): [string, number][] {
   return out;
 }
 
+/** Index of top-level word (outside brackets/strings), or -1. */
+function topWord(src: string, word: string): number {
+  let depth = 0, inStr = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if (inStr) { if (c === "\\") i++; else if (c === '"') inStr = false; continue; }
+    if (c === '"') { inStr = true; continue; }
+    if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) depth = Math.max(0, depth - 1);
+    else if (depth === 0 && src.startsWith(word, i) &&
+             !/[A-Za-z0-9_]/.test(src[i - 1] ?? "") &&
+             !/[A-Za-z0-9_]/.test(src[i + word.length] ?? "")) return i;
+  }
+  return -1;
+}
+/** Native loop-exit spellings per sci id: [break, continue|null=T2].
+ *  Ids absent here have no imperative loop exit in the subset
+ *  (solver models, Maxima/Axiom expression loops) and refuse T2. */
+const BREAK_CONT: Record<string, [string, string | null]> = {
+  gap: ["break", "continue"], magma: ["break", "continue"],
+  gauss: ["break", "continue"], ox: ["break", "continue"],
+  scilab: ["break", "continue"], singular: ["break", "continue"],
+  sage: ["break", "continue"], maple: ["break", "next"],
+  "pari-gp": ["break", "next"], sas: ["leave", "continue"],
+  spss: ["BREAK", null], stata: ["continue, break", "continue"],
+};
+/** Lift spellings -> IR kind, per id (only where the word is native). */
+const LIFT_BREAK_CONT: Record<string, Record<string, "break" | "continue">> = {
+  gap: { break: "break", continue: "continue" },
+  magma: { break: "break", continue: "continue" },
+  gauss: { break: "break", continue: "continue" },
+  ox: { break: "break", continue: "continue" },
+  scilab: { break: "break", continue: "continue" },
+  singular: { break: "break", continue: "continue" },
+  sage: { break: "break", continue: "continue" },
+  maple: { break: "break", next: "continue" },
+  "pari-gp": { break: "break", next: "continue" },
+  sas: { leave: "break", continue: "continue" },
+  spss: { BREAK: "break" },
+  stata: { continue: "continue" },
+};
+
 // ============================================================ scientific
 type SciCfg = {
   id: string; name: string; ext: string[]; sem: Semantics;
@@ -142,8 +184,44 @@ function sciLiftCfg(cfg: SciCfg): LiftCfg {
   return { lang: cfg.id, types: SCI_TYPES, keywords: kw, opMap, liftCalls };
 }
 function sciExpr(cfg: SciCfg, losses: Losses): (s: string) => Expr {
-  return (s) => {
+  const self = (s: string): Expr => {
     let src = trim(s);
+    // Sage/Python conditional expression: A if C else B -> ternary IR
+    if (cfg.id === "sage") {
+      const ifAt = topWord(src, "if");
+      if (ifAt > 0) {
+        const rest = src.slice(ifAt + 2);
+        const elseAt = topWord(rest, "else");
+        if (elseAt > 0)
+          return { kind: "ternary", cond: self(rest.slice(0, elseAt)),
+            then: self(src.slice(0, ifAt)), else: self(rest.slice(elseAt + 4)) };
+      }
+    }
+    // Maxima/Axiom if-expression: if C then A else B -> ternary IR
+    if (cfg.id === "maxima" || cfg.id === "axiom") {
+      const m = src.match(/^if\s+([\s\S]+?)\s+then\s+([\s\S]+)$/);
+      if (m) {
+        const elseAt = topWord(m[2]!, "else");
+        return { kind: "ternary", cond: self(m[1]!),
+          then: self(elseAt >= 0 ? m[2]!.slice(0, elseAt) : m[2]!),
+          else: elseAt >= 0 ? self(m[2]!.slice(elseAt + 4))
+            : { kind: "bool", value: false } };
+      }
+    }
+    // PARI/GP if(cond, then, else) -> ternary IR (not a call)
+    if (cfg.id === "pari-gp" && /^if\s*\(/.test(src) &&
+        matchParen(src, src.indexOf("(")) === src.length) {
+      const inner = src.slice(src.indexOf("(") + 1, -1);
+      const args: string[] = [];
+      for (let rest = inner; ;) {
+        const at = topIndex(rest, ",");
+        if (at < 0) { args.push(trim(rest)); break; }
+        args.push(trim(rest.slice(0, at))); rest = rest.slice(at + 1);
+      }
+      if (args.length === 2 || args.length === 3)
+        return { kind: "ternary", cond: self(args[0]!), then: self(args[1]!),
+          else: args[2] ? self(args[2]) : { kind: "int", value: 0 } };
+    }
     // power / not-equal spellings the shared lexer cannot map
     src = src.replace(/\^\^/g, "**").replace(/(?<![\w.])\^(?![\w])/g, "**")
       .replace(/([)\w\]])\s*\^\s*/g, "$1 ** ")
@@ -180,6 +258,7 @@ function sciExpr(cfg: SciCfg, losses: Losses): (s: string) => Expr {
       return { kind: "native", source: trim(s), lang: cfg.id };
     }
   };
+  return self;
 }
 function sciExprEmit(cfg: SciCfg): (e: Expr) => string {
   const op: Record<string, string> = { "**": "^", "==": cfg.eq, "!=": cfg.neq ?? "!=" };
@@ -284,6 +363,10 @@ function sciStmt(cfg: SciCfg, losses: Losses, help: SciHelp, src: string,
     if (r) return r;
   }
   const [chunk, rest] = firstChunk();
+  // loop exit, native spelling only (stata: "continue, break" = break)
+  const bc = LIFT_BREAK_CONT[cfg.id]?.[chunk] ??
+    (cfg.id === "stata" && /^continue\s*,\s*break$/.test(chunk) ? "break" : undefined);
+  if (bc) return [[{ kind: bc }], rest];
   const hooked = cfg.stmtHook?.(chunk, help);
   if (hooked) return [hooked, rest];
   if (!chunk) return [[], rest];
@@ -302,6 +385,15 @@ function sciStmt(cfg: SciCfg, losses: Losses, help: SciHelp, src: string,
     if (m) return [[{ kind: "let", name: m[1]!, mutable: true, init: expr(m[2]!) }], rest];
     m = body.match(/^([A-Za-z_]\w*)\s*(?::.*)?$/s);
     if (m) return [[{ kind: "let", name: m[1]!, mutable: true }], rest];
+  }
+  // augmented assignment / ++ / -- keep the operator in IR (never dropped)
+  {
+    const aug = chunk.match(
+      /^([A-Za-z_]\w*(?:\s*(?:\[[^\]]*\]|\.\w+))*)\s*(\+\+|--|\+=|-=|\*=|\/=|%=)\s*(.*)$/s);
+    if (aug && (aug[3] || aug[2] === "++" || aug[2] === "--"))
+      return [[{ kind: "assign", target: expr(aug[1]!),
+        op: aug[2] === "++" ? "+=" : aug[2] === "--" ? "-=" : aug[2]!,
+        value: aug[3] ? expr(aug[3]) : intE(1) }], rest];
   }
   // assignment: name/index/member assign-op expr (top-level)
   const assignOps = cfg.assign === ":=" ? [":="] : ["=", ":="];
@@ -352,6 +444,22 @@ function sciBlockStmt(cfg: SciCfg, help: SciHelp, src: string,
         els = parse(elseChunk!); rest = t2.join(";");
       }
       return [[{ kind: "if", cond: expr(m[1]!), then: parse(thenChunk!), else: els }], rest];
+    }
+    // elif/elseif at this nesting level: else-branch is a nested if
+    {
+      let depth = 1;
+      for (const [w, wi] of words(body)) {
+        if (f.open.includes(w)) depth++;
+        else if (f.close.includes(w)) depth--;
+        else if ((w === "elif" || w === "elseif") && depth === 1) {
+          const nested = sciBlockStmt(cfg, help,
+            "if" + body.slice(wi + w.length), parse);
+          if (nested)
+            return [[{ kind: "if", cond: expr(m[1]!),
+              then: parse(body.slice(0, wi)), else: nested[0] }], nested[1]];
+          break;
+        }
+      }
     }
     const { then, els, rest } = blockSplit(body, f.open, f.close, f.elseW);
     return [[{ kind: "if", cond: expr(m[1]!), then: parse(then),
@@ -460,10 +568,23 @@ function sciBlockStmt(cfg: SciCfg, help: SciHelp, src: string,
 function sciEmitStmts(cfg: SciCfg, losses: Losses): (ss: Stmt[]) => string {
   const ex = sciExprEmit(cfg);
   const once = makeOnce(losses);
-  const emit = (ss: Stmt[]): string => ss.map((s) => {
+  const emitOne = (s: Stmt): string => {
     switch (s.kind) {
       case "let": return cfg.letEmit(s.name, s.init ? ex(s.init) : undefined);
-      case "assign": return `${ex(s.target)} ${cfg.assign} ${ex(s.value)}${cfg.term}`;
+      case "assign":
+        // compound op expands (x := x + v): no sci subset drops the op
+        return s.op === "="
+          ? `${ex(s.target)} ${cfg.assign} ${ex(s.value)}${cfg.term}`
+          : `${ex(s.target)} ${cfg.assign} ${ex(s.target)} ${s.op[0]} ${ex(s.value)}${cfg.term}`;
+      case "break": case "continue": {
+        const spell = BREAK_CONT[cfg.id]?.[s.kind === "break" ? 0 : 1];
+        if (!spell) {
+          once("T2", `${cfg.id}/${s.kind}`,
+            `${cfg.name} has no ${s.kind} in this subset; refused, not dropped`);
+          return `${cfg.comment} slop T2: ${s.kind} not emitted`;
+        }
+        return `${spell}${cfg.term}`;
+      }
       case "return": return cfg.retEmit(s.value ? ex(s.value) : undefined);
       case "expr":
         if (isPrint(s)) return cfg.printEmit(s.expr.args.map(ex).join(", "));
@@ -471,7 +592,12 @@ function sciEmitStmts(cfg: SciCfg, losses: Losses): (ss: Stmt[]) => string {
       case "if": return cfg.ifEmit(ex(s.cond), emit(s.then),
         s.else ? emit(s.else) : undefined);
       case "while": return cfg.whileEmit(ex(s.cond), emit(s.body));
-      case "forRange": return cfg.forRangeEmit(s.name, ex(s.from), ex(s.to), emit(s.body));
+      case "forRange": {
+        // IR: inclusive falsy = exclusive end; sci forms are inclusive
+        const to = s.inclusive ? ex(s.to)
+          : s.to.kind === "int" ? String(s.to.value - 1) : `(${ex(s.to)}) - 1`;
+        return cfg.forRangeEmit(s.name, ex(s.from), to, emit(s.body));
+      }
       case "forEach": return cfg.forEachEmit(s.name, ex(s.iter), emit(s.body));
       case "comment": return `${cfg.comment} ${s.text}`;
       case "native":
@@ -483,6 +609,16 @@ function sciEmitStmts(cfg: SciCfg, losses: Losses): (ss: Stmt[]) => string {
         once("T2", `${cfg.id}/${s.kind}`, `${s.kind} statement has no ${cfg.name} form in this subset`);
         return `${cfg.comment} slop T2: ${s.kind} not emitted`;
     }
+  };
+  const emit = (ss: Stmt[]): string => ss.map((s) => {
+    const out = emitOne(s);
+    // per-language emit hooks that return a T2 comment string (forEach/
+    // while/return with no native form) must still record the refusal
+    if (out.includes("slop T2") && s.kind !== "break" && s.kind !== "continue" &&
+        s.kind !== "native")
+      once("T2", `${cfg.id}/${s.kind}`,
+        `${s.kind} statement has no ${cfg.name} form in this subset`);
+    return out;
   }).filter(Boolean).join("\n");
   return emit;
 }
@@ -1116,6 +1252,11 @@ function sageLine(lines: string[], i: number, indent: number, h: SciHelp,
     let els: Stmt[] | undefined; let end = next;
     if (next < lines.length && trim(lines[next]!) === "else:") {
       const [e, n2] = parseBlock(next + 1, indent); els = e; end = n2;
+    } else if (next < lines.length && /^elif\s+.+:$/.test(trim(lines[next]!))) {
+      const synth = [...lines];
+      synth[next] = lines[next]!.replace(/elif/, "if");
+      const [e, n2] = sageLine(synth, next, indent, h, parseBlock);
+      els = e; end = n2;
     }
     return [[{ kind: "if", cond: h.expr(m[1]!), then, else: els }], end];
   }
@@ -1335,6 +1476,7 @@ function braceFnPreset(opts: {
   fnEmit: (d: Extract<Decl, { kind: "fn" }>, body: string) => string;
   stmtEmit: (ss: Stmt[], losses: Losses) => string;
   liftCfg: LiftCfg; scans: Scan[]; comment: string;
+  caps?: { float?: boolean; string?: boolean; null?: boolean };
   mainEmit?: (body: string) => string;
 }): LanguagePreset {
   return definePreset({
@@ -1358,7 +1500,11 @@ function braceFnPreset(opts: {
           return pm ? { name: pm[1]!, type: pm[2] ? SCI_TYPES[trim(pm[2])] : undefined }
                     : { name: trim(p) };
         });
-        decls.push({ kind: "fn", name: m[1]!, params, body: bp.stmts() });
+        const body = bp.stmts();
+        // Yul `-> result`: named return var is the function result
+        if (m[3] && !body.some((st) => st.kind === "return"))
+          body.push({ kind: "return", value: nameE(m[3]) });
+        decls.push({ kind: "fn", name: m[1]!, params, body });
         src = (src.slice(0, m.index) + "\n" + after).trim();
       }
       const rest = trim(src.replace(/^[;}\s]+|[;}\s]+$/g, ""));
@@ -1371,8 +1517,10 @@ function braceFnPreset(opts: {
     },
     emit(module) {
       const losses = new Losses();
-      scanEmit(module, { lang: opts.id, string: true, float: false,
-        map: false, lambda: false, null: false, noStmts: ["try", "throw"] }, losses);
+      scanEmit(module, { lang: opts.id, string: opts.caps?.string ?? true,
+        float: opts.caps?.float ?? false,
+        map: false, lambda: false, null: opts.caps?.null ?? false,
+        noStmts: ["try", "throw"] }, losses);
       const parts: string[] = [];
       for (const d of module.decls) {
         if (d.kind === "fn") {
@@ -1393,13 +1541,24 @@ function braceFnPreset(opts: {
 }
 const braceStmts = (cfg: { expr: (e: Expr) => string; letKw: string;
   ret: (v?: string) => string; assign?: string; comment: string; printOk?: boolean;
+  lang: string; loops: "squirrel" | "yul" | "none";
   ifForm?: (c: string, t: string, e?: string) => string }) =>
   (ss: Stmt[], losses: Losses): string => {
     const once = makeOnce(losses);
     const emit = (list: Stmt[]): string => list.map((s) => {
       switch (s.kind) {
         case "let": return `${cfg.letKw} ${s.name}${s.init ? ` = ${cfg.expr(s.init)}` : ""};`;
-        case "assign": return `${cfg.expr(s.target)} ${cfg.assign ?? "="} ${cfg.expr(s.value)};`;
+        case "assign":
+          return s.op === "="
+            ? `${cfg.expr(s.target)} ${cfg.assign ?? "="} ${cfg.expr(s.value)};`
+            : `${cfg.expr(s.target)} ${cfg.assign ?? "="} ${cfg.expr(s.target)} ${s.op[0]} ${cfg.expr(s.value)};`;
+        case "break": case "continue":
+          if (cfg.loops === "none") {
+            once("T2", `${cfg.lang}/${s.kind}`,
+              `${cfg.lang} has no loops/${s.kind} in this subset; refused`);
+            return `${cfg.comment} slop T2: ${s.kind}`;
+          }
+          return `${s.kind};`;
         case "return": return cfg.ret(s.value ? cfg.expr(s.value) : undefined);
         case "expr":
           if (isPrint(s)) {
@@ -1411,11 +1570,32 @@ const braceStmts = (cfg: { expr: (e: Expr) => string; letKw: string;
         case "if": return cfg.ifForm
           ? cfg.ifForm(cfg.expr(s.cond), emit(s.then), s.else ? emit(s.else) : undefined)
           : `if ${cfg.expr(s.cond)} {\n${indentBody(emit(s.then))}\n}${s.else ? ` else {\n${indentBody(emit(s.else))}\n}` : ""}`;
-        case "while": return `while ${cfg.expr(s.cond)} {\n${indentBody(emit(s.body))}\n}`;
-        case "forRange":
-          return `for ${s.name} in ${cfg.expr(s.from)}..${cfg.expr(s.to)} {\n${indentBody(emit(s.body))}\n}`;
+        case "while":
+          if (cfg.loops === "none") {
+            once("T2", `${cfg.lang}/while`, `${cfg.lang} has no while loop in this subset`);
+            return `${cfg.comment} slop T2: while`;
+          }
+          return cfg.loops === "yul"
+            ? `for {} ${cfg.expr(s.cond)} {} {\n${indentBody(emit(s.body))}\n}`
+            : `while (${cfg.expr(s.cond)}) {\n${indentBody(emit(s.body))}\n}`;
+        case "forRange": {
+          if (cfg.loops === "none") {
+            once("T2", `${cfg.lang}/forRange`, `${cfg.lang} has no for loop in this subset`);
+            return `${cfg.comment} slop T2: forRange`;
+          }
+          const cmp = s.inclusive ? "<=" : "<";
+          if (cfg.loops === "yul")
+            return `for { let ${s.name} := ${cfg.expr(s.from)} } ` +
+              `${s.inclusive ? "lt" : "lt"}(${s.name}, ${cfg.expr(s.to)}${s.inclusive ? " + 1" : ""}) ` +
+              `{ ${s.name} := add(${s.name}, 1) } {\n${indentBody(emit(s.body))}\n}`;
+          return `for (local ${s.name} = ${cfg.expr(s.from)}; ${s.name} ${cmp} ${cfg.expr(s.to)}; ${s.name}++) {\n${indentBody(emit(s.body))}\n}`;
+        }
         case "forEach":
-          return `for ${s.name} in ${cfg.expr(s.iter)} {\n${indentBody(emit(s.body))}\n}`;
+          if (cfg.loops !== "squirrel") {
+            once("T2", `${cfg.lang}/forEach`, `${cfg.lang} has no forEach form in this subset`);
+            return `${cfg.comment} slop T2: forEach`;
+          }
+          return `foreach (${s.name} in ${cfg.expr(s.iter)}) {\n${indentBody(emit(s.body))}\n}`;
         case "comment": return `${cfg.comment} ${s.text}`;
         case "native":
           once("T2", `native/${s.lang}`, `native ${s.lang} statement cannot emit here`);
@@ -1438,6 +1618,7 @@ export const aiken = braceFnPreset({
   fnEmit: (d, body) => `pub fn ${d.name}(${d.params.map((p) => `${p.name}: Int`).join(", ")}) -> Int {\n${indentBody(
     body.replace(/^(\s*)return (.+);$/gm, "$1$2"))}\n}`,
   stmtEmit: braceStmts({ expr: chainExpr(), letKw: "let", comment: "//",
+    lang: "aiken", loops: "none",
     ret: (v) => v ? `${v};` : "" }),
   liftCfg: { lang: "aiken", types: { Int: T.int, Bool: T.bool, ByteArray: T.string },
     letKws: ["let"], tailReturn: true,
@@ -1465,8 +1646,10 @@ export const yul = braceFnPreset({
   headerRe: /function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->\s*([A-Za-z_]\w*))?\s*\{/,
   fnEmit: (d, body) => `function ${d.name}(${d.params.map((p) => p.name).join(", ")}) -> result {\n${indentBody(
     body.replace(/^(\s*)return (.+);$/gm, "$1result := $2")
-        .replace(/^(\s*)let result = (.+);$/gm, "$1result := $2"))}\n}`,
+        .replace(/^(\s*)let result = (.+);$/gm, "$1result := $2")
+        .replace(/^\s*result := result;?\n?/gm, ""))}\n}`,
   stmtEmit: braceStmts({ expr: yulExpr, letKw: "let", comment: "//", assign: ":=",
+    lang: "yul", loops: "yul",
     ret: (v) => v ? `result := ${v}` : "",
     ifForm: (c, t, e) => e
       ? `switch ${c}\ncase 0 {\n${indentBody(e)}\n}\ndefault {\n${indentBody(t)}\n}`
@@ -1823,22 +2006,34 @@ export const scilla = definePreset({
     ], once);
     const decls: Decl[] = [];
     const expr = (s: string): Expr => {
-      const bm = trim(s).match(/^builtin\s+(add|sub|mul|div|eq|lt)\s+(\S+)\s+(\S+)$/);
-      if (bm) return binE({ add: "+", sub: "-", mul: "*", div: "/",
-        eq: "==", lt: "<" }[bm[1]!]!, expr(bm[2]!), expr(bm[3]!));
-      const lm = trim(s).match(/^Int(?:32|64|128|256)\s+(-?\d+)$/) ??
-        trim(s).match(/^Uint(?:32|64|128|256)\s+(\d+)$/);
+      const bm = trim(s).match(/^builtin\s+(add|sub|mul|div|eq|lt)\s+([\s\S]+)$/);
+      if (bm) {
+        const operands = bm[2]!.match(/\((?:Int|Uint)\d+\s+-?\d+\)|\S+/g) ?? [];
+        if (operands.length === 2)
+          return binE({ add: "+", sub: "-", mul: "*", div: "/",
+            eq: "==", lt: "<" }[bm[1]!]!, expr(operands[0]!), expr(operands[1]!));
+      }
+      const lm = trim(s).match(/^\(?Int(?:32|64|128|256)\s+(-?\d+)\)?$/) ??
+        trim(s).match(/^\(?Uint(?:32|64|128|256)\s+(\d+)\)?$/);
       if (lm) return intE(parseInt(lm[1]!));
       return parseExprStr(s, { lang: "scilla", types: {},
         keywords: { True: { kind: "bool", value: true }, False: { kind: "bool", value: false } } },
         losses);
     };
-    // let name = fun (a : Int32) (b : Int32) => expr
-    for (const m of src.matchAll(/let\s+([A-Za-z_]\w*)\s*=\s*fun\s+((?:\([^)]*\)\s*)+)=>\s*([^\n]+)/g)) {
+    // let name = fun (a : Int32) => [let x = e in] expr  (may span lines)
+    const letIn = (srcExpr: string): Stmt[] => {
+      const lm = trim(srcExpr).match(
+        /^let\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*([\s\S]+?)\s+in\s+([\s\S]+)$/);
+      if (lm)
+        return [{ kind: "let", name: lm[1]!, mutable: false, init: expr(lm[2]!) },
+          ...letIn(lm[3]!)];
+      return [{ kind: "return", value: expr(srcExpr) }];
+    };
+    for (const m of src.matchAll(
+        /let\s+([A-Za-z_]\w*)\s*=\s*fun\s+((?:\([^)]*\)\s*)+)=>\s*([\s\S]*?)(?=\n\s*(?:let\s+\w+\s*=\s*fun|transition|contract)\b|$)/g)) {
       const params = [...m[2]!.matchAll(/\(\s*([A-Za-z_]\w*)\s*:/g)]
         .map((p) => ({ name: p[1]! }));
-      decls.push({ kind: "fn", name: m[1]!, params,
-        body: [{ kind: "return", value: expr(m[3]!) }] });
+      decls.push({ kind: "fn", name: m[1]!, params, body: letIn(m[3]!) });
     }
     // transition Name(a : Uint128) stmts end
     for (const m of src.matchAll(/transition\s+([A-Za-z_]\w*)\s*\(([^)]*)\)([\s\S]*?)\bend\b/g)) {
@@ -1860,14 +2055,18 @@ export const scilla = definePreset({
     const losses = new Losses();
     scanEmit(module, { lang: "scilla", string: true, float: false,
       map: false, lambda: false, null: false }, losses);
-    const ex = (e: Expr): string => {
+    const ex = (e: Expr, operand = false): string => {
       if (e.kind === "binary") {
         const op = { "+": "add", "-": "sub", "*": "mul", "/": "div",
           "==": "eq", "<": "lt" }[e.op];
-        if (op) return `builtin ${op} ${ex(e.left)} ${ex(e.right)}`;
+        if (op) {
+          const form = `builtin ${op} ${ex(e.left, true)} ${ex(e.right, true)}`;
+          return operand ? `(${form})` : form;
+        }
         losses.t2("scilla/op", `operator ${e.op} has no Scilla builtin in this subset`);
       }
-      if (e.kind === "int") return `Int32 ${e.value}`;
+      if (e.kind === "int")
+        return operand ? `(Int32 ${e.value})` : `Int32 ${e.value}`;
       return makeExpr({ trueLit: "True", falseLit: "False", nullLit: "0" })(e);
     };
     const parts: string[] = [];
@@ -1877,14 +2076,22 @@ export const scilla = definePreset({
         losses.t2(`scilla/${d.kind}`, `${d.kind} declaration has no Scilla form in this subset`);
         continue;
       }
-      const ret = d.body.find((s) => s.kind === "return");
-      if (ret && ret.kind === "return" && ret.value && d.body.length === 1) {
-        parts.push(`let ${d.name} = fun ${d.params.map((p) => `(${p.name} : Int32)`).join(" ")} => ${ex(ret.value)}`);
+      const ret = d.body[d.body.length - 1];
+      if (ret && ret.kind === "return" && ret.value &&
+          d.body.slice(0, -1).every((s) => s.kind === "let")) {
+        const lets = d.body.slice(0, -1)
+          .map((s) => s.kind === "let"
+            ? `let ${s.name} = ${s.init ? ex(s.init) : "Int32 0"} in ` : "")
+          .join("");
+        parts.push(`let ${d.name} = fun ${d.params.map((p) => `(${p.name} : Int32)`).join(" ")} => ${lets}${ex(ret.value)}`);
       } else {
         const lines = d.body.map((s) => {
           if (s.kind === "let") return `${s.name} = ${s.init ? ex(s.init) : "Int32 0"};`;
           if (s.kind === "assign" && s.target.kind === "name")
-            return `${s.target.name} = ${ex(s.value)};`;
+            return s.op === "="
+              ? `${s.target.name} = ${ex(s.value)};`
+              : `${s.target.name} = ${ex({ kind: "binary", op: s.op[0]!,
+                  left: s.target, right: s.value })};`;
           if (isPrint(s)) { losses.t2("scilla/print", "no print/IO in Scilla subset"); return ""; }
           losses.t2(`scilla/${s.kind}`, `${s.kind} statement has no Scilla form in this subset`);
           return "";
@@ -1900,7 +2107,11 @@ export const scilla = definePreset({
 // Doc-IR subset: heading = passage, para = text, list = choices whose
 // items carry a link (label -> target passage). Variables, conditions and
 // engine state are T2; code IR into a narrative preset refuses T2.
+// choices: [label, target]; label "" = unconditional divert/jump,
+// target "" = continue in place (no jump), target END/DONE/finish/return
+// = terminal. Emitters map terminals to each engine's end form.
 type Passage = { title: string; paras: string[]; choices: [string, string][] };
+const isTerminal = (t: string) => /^(END|DONE|finish|return)$/.test(t);
 function passagesToBlocks(ps: Passage[]): DocBlock[] {
   const blocks: DocBlock[] = [];
   for (const p of ps) {
@@ -1989,8 +2200,10 @@ export const choicescript = narrativePreset({
     [/\*(if|elseif|else)\b/, "T2", "choicescript/condition", "conditional text not in doc-IR subset"],
     [/\*(gosub|return|achieve|stat_chart)\b/, "T2", "choicescript/flow", "gosub/achievement/stat chart not in subset"],
     [/\$\{/, "T2", "choicescript/interp", "variable interpolation in text not in subset"],
+    [/\*fake_choice\b/, "T1", "choicescript/fake-choice",
+      "fake_choice options bridged to continue-choices; branch text kept as paragraphs, convergence not modelled"],
   ],
-  lift(src) {
+  lift(src, losses) {
     const ps: Passage[] = []; let cur: Passage | null = null;
     const lines = src.split("\n");
     for (let i = 0; i < lines.length; i++) {
@@ -1999,22 +2212,24 @@ export const choicescript = narrativePreset({
       let m: RegExpMatchArray | null;
       if ((m = t.match(/^\*label\s+(\S+)/))) {
         cur = { title: m[1]!, paras: [], choices: [] }; ps.push(cur);
-      } else if (/^\*choice\b/.test(t)) {
-        // indented #Option lines, each followed by indented *goto target
+      } else if (/^\*(?:fake_)?choice\b/.test(t)) {
+        // indented #Option lines, each followed by indented body/*goto
         while (i + 1 < lines.length && /^\s+#/.test(lines[i + 1]!)) {
           const label = trim(lines[++i]!).replace(/^#/, "");
           let target = "";
           while (i + 1 < lines.length && /^\s+/.test(lines[i + 1]!) &&
                  !/^\s+#/.test(lines[i + 1]!)) {
-            const gm = trim(lines[++i]!).match(/^\*goto\s+(\S+)/);
+            const body = trim(lines[++i]!);
+            const gm = body.match(/^\*goto\s+(\S+)/);
             if (gm) target = gm[1]!;
+            else if (body && !body.startsWith("*")) cur?.paras.push(body);
           }
           cur?.choices.push([label, target]);
         }
       } else if ((m = t.match(/^\*goto\s+(\S+)/))) {
-        cur?.choices.push([m[1]!, m[1]!]);
+        cur?.choices.push(["", m[1]!]);
       } else if (/^\*finish\b/.test(t)) {
-        cur?.choices.push(["Finish", "finish"]);
+        cur?.choices.push(["", "END"]);
       } else if (t && !t.startsWith("*")) {
         if (!cur) { cur = { title: "start", paras: [], choices: [] }; ps.push(cur); }
         cur.paras.push(t);
@@ -2025,11 +2240,16 @@ export const choicescript = narrativePreset({
   emit(ps) {
     return ps.map((p) => {
       const out = [`*label ${slug(p.title)}`, ...p.paras];
-      if (p.choices.length) {
+      const menu = p.choices.filter(([l]) => l);
+      if (menu.length) {
         out.push("*choice");
-        for (const [label, target] of p.choices)
-          out.push(`  #${label}`, `    *goto ${slug(target || label)}`);
+        for (const [label, target] of menu)
+          out.push(`  #${label}`,
+            isTerminal(target) ? "    *finish"
+              : target ? `    *goto ${slug(target)}` : "    *comment continue");
       }
+      for (const [, target] of p.choices.filter(([l]) => !l))
+        out.push(isTerminal(target) ? "*finish" : `*goto ${slug(target)}`);
       return out.join("\n");
     }).join("\n\n") + "\n";
   },
@@ -2054,7 +2274,9 @@ export const dialog = narrativePreset({
       } else if ((m = t.match(/^\(choice\)\s*(.+)$/))) {
         cur?.choices.push([m[1]!, ""]);
       } else if ((m = t.match(/^\(goto\s+#?([\w-]+)\)/))) {
-        if (cur?.choices.length) cur.choices[cur.choices.length - 1]![1] = m[1]!;
+        const last = cur?.choices[cur.choices.length - 1];
+        if (last && !last[1]) last[1] = m[1]!;
+        else cur?.choices.push(["", m[1]!]);
       } else if (!t.startsWith("(")) cur?.paras.push(t);
     }
     return ps;
@@ -2062,8 +2284,11 @@ export const dialog = narrativePreset({
   emit(ps) {
     return ps.map((p) => {
       const out = [`(${slug(p.title).toLowerCase()})`, ...p.paras];
-      for (const [label, target] of p.choices)
-        out.push(`(choice) ${label}`, `(goto #${slug(target || label).toLowerCase()})`);
+      for (const [label, target] of p.choices) {
+        if (label) out.push(`(choice) ${label}`);
+        if (target && !isTerminal(target))
+          out.push(`(goto #${slug(target).toLowerCase()})`);
+      }
       return out.join("\n");
     }).join("\n\n") + "\n";
   },
@@ -2086,6 +2311,14 @@ export const inform = narrativePreset({
         cur = { title: m[1]!, paras: [], choices: [] }; ps.push(cur);
       } else if ((m = t.match(/^(?:Chapter|Section|Part|Book)\s+[\dIVX]+\s*[-–]\s*(.+)$/))) {
         cur = { title: m[1]!, paras: [], choices: [] }; ps.push(cur);
+      } else if ((m = t.match(/^(?:The\s+)?([A-Z][\w ]*?)\s+is\s+(north|south|east|west|northeast|northwest|southeast|southwest|up|down)\s+of\s+(?:the\s+)?([A-Z][\w ]*?)\.?\s*(?:"([^"]*)")?$/i))) {
+        // "The Hall is north of the Kitchen" = Kitchen -north-> Hall
+        const room = { title: m[3]!, paras: [], choices: [] } as Passage;
+        const from = ps.find((x) => x.title.toLowerCase() ===
+          m[3]!.toLowerCase()) ?? (ps.push(room), room);
+        from.choices.push([m[2]!.toLowerCase(), m[1]!]);
+        cur = { title: m[1]!, paras: m[4] ? [m[4]] : [], choices: [] };
+        ps.push(cur);
       } else if ((m = t.match(/^(?:The\s+)?([A-Z][\w ]*?)\s+is\s+a\s+room\.?\s*(?:"([^"]*)")?/))) {
         cur = { title: m[1]!, paras: m[2] ? [m[2]] : [], choices: [] }; ps.push(cur);
       } else if ((m = t.match(/^The choices are:\s*(.+)\.$/))) {
@@ -2098,6 +2331,9 @@ export const inform = narrativePreset({
         cur?.paras.push(m[1]!);
       } else if ((m = t.match(/^(?:The\s+)?([A-Z][\w ]*?)\s+is\s+(?:a|an|the)\s+[\w ]+\.?$/))) {
         cur?.paras.push(t);
+      } else if (!/^(Chapter|Section|Part|Book|Volume)\b/.test(t)) {
+        losses.t1("inform/unlifted",
+          `Inform sentence not in subset, dropped: ${t.slice(0, 60)}`);
       }
     }
     return ps;
@@ -2110,7 +2346,8 @@ export const inform = narrativePreset({
       for (const para of p.paras) out.push(`"${para.replace(/"/g, "'")}"`);
       if (p.choices.length) {
         losses.t1("inform/choices", "choices bridged to a choices sentence; Inform has no choice menu in this subset");
-        out.push(`The choices are: ${p.choices.map(([l, t]) => `${l} -> ${slug(t || l)}`).join("; ")}.`);
+        out.push(`The choices are: ${p.choices.map(([l, t]) =>
+          `${l || "go"} -> ${isTerminal(t) ? "END" : slug(t || l)}`).join("; ")}.`);
       }
       out.push("");
     });
@@ -2138,7 +2375,8 @@ export const ink = narrativePreset({
                  (m = t.match(/^[*+]\s+(.+?)\s*->\s*(\S+)$/))) {
         cur?.choices.push([m[1]!, m[2] ?? ""]);
       } else if ((m = t.match(/^->\s*(\S+)$/))) {
-        if (m[1] !== "END") cur?.choices.push([m[1]!, m[1]!]);
+        if (!cur) { cur = { title: "start", paras: [], choices: [] }; ps.push(cur); }
+        cur.choices.push(["", m[1]!]);
       } else if (!t.startsWith("->")) {
         if (!cur) { cur = { title: "start", paras: [], choices: [] }; ps.push(cur); }
         cur.paras.push(t.replace(/\s*->\s*\S+$/, ""));
@@ -2149,7 +2387,9 @@ export const ink = narrativePreset({
   emit(ps) {
     return ps.map((p) => [
       `=== ${slug(p.title)} ===`, ...p.paras,
-      ...p.choices.map(([l, t]) => `* [${l}] -> ${slug(t || l)}`),
+      ...p.choices.map(([l, t]) => !l
+        ? `-> ${isTerminal(t) ? "END" : slug(t)}`
+        : t ? `* [${l}] -> ${isTerminal(t) ? "END" : slug(t)}` : `* [${l}]`),
     ].join("\n")).join("\n\n") + "\n";
   },
 });
@@ -2161,7 +2401,7 @@ export const renpy = narrativePreset({
     [/^\s*define\s+\w+\s*=\s*Character/, "T1", "renpy/character", "character definition bridged away; dialogue text kept"],
     [/^\s*init\s+python\b/m, "T2", "renpy/init-python", "init python block not in subset"],
   ],
-  lift(src) {
+  lift(src, losses) {
     const ps: Passage[] = []; let cur: Passage | null = null;
     const lines = src.split("\n");
     for (let i = 0; i < lines.length; i++) {
@@ -2175,18 +2415,26 @@ export const renpy = narrativePreset({
           const label = trim(lines[++i]!).match(/^"([^"]*)"\s*:/)?.[1] ?? "";
           let target = "";
           while (i + 1 < lines.length && /^\s{8,}/.test(lines[i + 1]!)) {
-            const jm = trim(lines[++i]!).match(/^jump\s+(\S+)/);
+            const body = trim(lines[++i]!);
+            const jm = body.match(/^jump\s+(\S+)/);
             if (jm) target = jm[1]!;
+            else if (/^return\b/.test(body)) target = "return";
+            else if (body && body !== "pass")
+              losses.t1("renpy/menu-body",
+                `menu option body not modelled, dropped: ${body.slice(0, 50)}`);
           }
           cur?.choices.push([label, target]);
         }
       } else if ((m = t.match(/^jump\s+(\S+)/))) {
-        cur?.choices.push([m[1]!, m[1]!]);
-      } else if ((m = t.match(/^(?:[A-Za-z_]\w*\s+)?"([^"]*)"$/))) {
+        cur?.choices.push(["", m[1]!]);
+      } else if ((m = t.match(/^([A-Za-z_]\w*)\s+"([^"]*)"$/))) {
+        if (!cur) { cur = { title: "start", paras: [], choices: [] }; ps.push(cur); }
+        cur.paras.push(`${m[1]}: ${m[2]}`); // speaker kept in text
+      } else if ((m = t.match(/^"([^"]*)"$/))) {
         if (!cur) { cur = { title: "start", paras: [], choices: [] }; ps.push(cur); }
         cur.paras.push(m[1]!);
       } else if (/^return\b/.test(t)) {
-        cur?.choices.push(["Return", "return"]);
+        cur?.choices.push(["", "return"]);
       }
     }
     return ps;
@@ -2194,13 +2442,21 @@ export const renpy = narrativePreset({
   emit(ps) {
     return ps.map((p) => {
       const out = [`label ${slug(p.title)}:`];
-      for (const para of p.paras) out.push(`    "${para.replace(/"/g, "'")}"`);
-      if (p.choices.length) {
-        out.push("    menu:");
-        for (const [label, target] of p.choices)
-          out.push(`        "${label.replace(/"/g, "'")}":`,
-            `            jump ${slug(target || label)}`);
+      for (const para of p.paras) {
+        const sp = para.match(/^([A-Za-z_]\w*): (.+)$/s);
+        out.push(sp ? `    ${sp[1]} "${sp[2]!.replace(/"/g, "'")}"`
+          : `    "${para.replace(/"/g, "'")}"`);
       }
+      const menu = p.choices.filter(([l]) => l);
+      if (menu.length) {
+        out.push("    menu:");
+        for (const [label, target] of menu)
+          out.push(`        "${label.replace(/"/g, "'")}":`,
+            isTerminal(target) ? "            return"
+              : target ? `            jump ${slug(target)}` : "            pass");
+      }
+      for (const [, target] of p.choices.filter(([l]) => !l))
+        out.push(isTerminal(target) ? "    return" : `    jump ${slug(target)}`);
       return out.join("\n");
     }).join("\n\n") + "\n";
   },
@@ -2227,13 +2483,19 @@ export const tads = narrativePreset({
     }
     return ps;
   },
-  emit(ps) {
+  emit(ps, losses) {
     return ps.map((p) => {
       const id = slug(p.title).toLowerCase();
       const out = [`${id}: Room '${p.title}'` +
         (p.paras.length ? ` "${p.paras.join(" ").replace(/"/g, "'")}"` : "") + ";"];
-      for (const [label, target] of p.choices)
-        out.push(`${slug(label).toLowerCase()}: TravelConnector -> ${slug(target || label).toLowerCase()};`);
+      for (const [label, target] of p.choices) {
+        if (!target || isTerminal(target)) {
+          losses.t1("tads/choice-target",
+            `choice "${label}" has no destination room; connector not emitted`);
+          continue;
+        }
+        out.push(`${slug(label || target).toLowerCase()}: TravelConnector -> ${slug(target).toLowerCase()};`);
+      }
       return out.join("\n");
     }).join("\n\n") + "\n";
   },
@@ -2245,7 +2507,7 @@ export const yarn = narrativePreset({
     [/<<\s*(if|elseif|else|endif)\b/, "T2", "yarn/condition", "Yarn conditional not in subset"],
     [/\{\$[A-Za-z_]/, "T2", "yarn/interp", "variable interpolation in text not in subset"],
   ],
-  lift(src) {
+  lift(src, losses) {
     const ps: Passage[] = []; let cur: Passage | null = null;
     const lines = src.split("\n");
     for (let i = 0; i < lines.length; i++) {
@@ -2257,12 +2519,19 @@ export const yarn = narrativePreset({
       else if ((m = t.match(/^->\s*(.+)$/))) {
         let target = "";
         while (i + 1 < lines.length && /^\s+/.test(lines[i + 1]!)) {
-          const jm = trim(lines[++i]!).match(/^<<\s*jump\s+(\S+?)\s*>>/);
+          const body = trim(lines[++i]!);
+          const jm = body.match(/^<<\s*jump\s+(\S+?)\s*>>/);
           if (jm) target = jm[1]!;
+          else if (/^<<\s*stop\s*>>/.test(body)) target = "END";
+          else if (body)
+            losses.t1("yarn/option-body",
+              `option body text not modelled, dropped: ${body.slice(0, 50)}`);
         }
         cur?.choices.push([trim(m[1]!), target]);
       } else if ((m = t.match(/^<<\s*jump\s+(\S+?)\s*>>$/))) {
-        cur?.choices.push([m[1]!, m[1]!]);
+        cur?.choices.push(["", m[1]!]);
+      } else if (/^<<\s*stop\s*>>$/.test(t)) {
+        cur?.choices.push(["", "END"]);
       } else if (t && !t.startsWith("<<")) {
         if (!cur) { cur = { title: "Start", paras: [], choices: [] }; ps.push(cur); }
         cur.paras.push(t);
@@ -2273,8 +2542,13 @@ export const yarn = narrativePreset({
   emit(ps) {
     return ps.map((p) => {
       const out = [`title: ${slug(p.title)}`, "---", ...p.paras];
-      for (const [label, target] of p.choices)
-        out.push(`-> ${label}`, `    <<jump ${slug(target || label)}>>`);
+      for (const [label, target] of p.choices) {
+        if (!label)
+          out.push(isTerminal(target) ? "<<stop>>" : `<<jump ${slug(target)}>>`);
+        else if (!target) out.push(`-> ${label}`);
+        else out.push(`-> ${label}`,
+          isTerminal(target) ? "    <<stop>>" : `    <<jump ${slug(target)}>>`);
+      }
       out.push("===");
       return out.join("\n");
     }).join("\n") + "\n";
@@ -2300,14 +2574,20 @@ export const zil = narrativePreset({
     }
     return ps;
   },
-  emit(ps) {
+  emit(ps, losses) {
     return ps.map((p) => {
       const id = slug(p.title).toUpperCase();
       const lines = [`<ROOM ${id}`, `  (DESC "${p.title}")`];
       if (p.paras.length)
         lines.push(`  (LDESC "${p.paras.join(" ").replace(/"/g, "'")}")`);
-      for (const [label, target] of p.choices)
-        lines.push(`  (${slug(label).toUpperCase()} TO ${slug(target || label).toUpperCase()})`);
+      for (const [label, target] of p.choices) {
+        if (!target || isTerminal(target)) {
+          losses.t1("zil/choice-target",
+            `choice "${label}" has no destination room; exit not emitted`);
+          continue;
+        }
+        lines.push(`  (${slug(label || target).toUpperCase()} TO ${slug(target).toUpperCase()})`);
+      }
       lines.push(">");
       return lines.join("\n");
     }).join("\n\n") + "\n";
@@ -2321,6 +2601,7 @@ export const squirrel = braceFnPreset({
   headerRe: /function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/,
   fnEmit: (d, body) => `function ${d.name}(${d.params.map((p) => p.name).join(", ")}) {\n${indentBody(body)}\n}`,
   stmtEmit: braceStmts({ expr: chainExpr(), letKw: "local", comment: "//", printOk: true,
+    lang: "squirrel", loops: "squirrel",
     ret: (v) => `return ${v ?? ""};`.replace(" ;", ";") }),
   liftCfg: { lang: "squirrel", types: {}, letKws: ["local"],
     keywords: { true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
@@ -2332,6 +2613,7 @@ export const squirrel = braceFnPreset({
     [/<-/, "T1", "squirrel/slot", "new-slot operator <- bridged to assignment"],
   ],
   comment: "//",
+  caps: { float: true, string: true, null: true },
   mainEmit: (body) => body,
 });
 export const sciGamePresets: LanguagePreset[] = [
