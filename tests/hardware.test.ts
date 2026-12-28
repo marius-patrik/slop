@@ -171,12 +171,17 @@ describe("WebAssembly text", () => {
     expect(lap2.irHash).toBe(lap1.irHash);
   });
 
-  test("linear memory load/store refuse T2; memory decl is T1", () => {
-    refusedWith(`(module (memory 1) (func $f (param $a i32) (result i32)
-      (i32.load (local.get $a))))`, "wat", "python", "wat/memory");
-    const r = translate(`(module (memory 1) (func $f (result i32) (i32.const 7)))`,
-      "wat", "wat", { allowLossy: true });
+  test("linear memory bridges to memory[addr] index/assign (T1)", () => {
+    const r = translate(`(module (memory 1) (func $f (param $a i32) (result i32)
+      (i32.load (local.get $a))))`, "wat", "python");
+    expect(r.code).toContain("memory[a]");
+    expect(constructs(r)).toContain("wat/memory-index");
     expect(constructs(r)).toContain("wat/linear-memory");
+    const back = translate(r.ir ? `(module (memory (export "memory") 1)
+      (func $f (export "f") (param $a i32) (result i32) (i32.load (local.get $a))))` : "",
+      "wat", "wat");
+    expect(back.code).toContain("(memory (export \"memory\") 1)");
+    expect(back.code).toContain("(i32.load (local.get $a))");
   });
 });
 
@@ -422,7 +427,7 @@ end architecture rtl;`, "vhdl", "verilog", "vhdl/timing-assert");
 endmodule`, "verilog", "python", "verilog/multi-output");
   });
 
-  test("Chisel Module/Bundle/Reg/when lift; emit Module; RegNext T2", () => {
+  test("Chisel Module/Bundle/Reg/when lift; emit Module; RegNext T1 delay", () => {
     const src = `import chisel3._
 class Counter extends Module {
   val io = IO(new Bundle {
@@ -446,11 +451,13 @@ class Counter extends Module {
     expect(back.code).toContain("val en = Input(Bool())");
     const lap2 = translate(back.code, "chisel", "chisel");
     expect(lap2.irHash).toBe(back.irHash);
-    refusedWith(`import chisel3._
+    const rn = translate(`import chisel3._
 class M extends Module {
   val io = IO(new Bundle { val a = Input(UInt(8.W)); val y = Output(UInt(8.W)) })
   io.y := RegNext(io.a)
-}`, "chisel", "verilog", "chisel/reg-next");
+}`, "chisel", "python");
+    expect(constructs(rn)).toContain("chisel/reg-next");
+    expect(rn.report.tier).not.toBe("T2");
   });
 
   test("cross-HDL: Verilog adder -> VHDL + Chisel", () => {
