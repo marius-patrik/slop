@@ -2,7 +2,7 @@
 // presetFromSpec({ name:"Kotlin", fn:"fun", let:"val", var:"var", ... })
 // Lift = keyword-normalise to TypeScript shape, reuse TS lift (T1 reported).
 // Emit = template over IR. Full hand preset later replaces it, same id.
-import type { Expr, Module, Type } from "./ir";
+import type { Decl, Expr, Module, Type } from "./ir";
 import { Losses } from "./loss";
 import { definePreset, getPreset, type LanguagePreset, type Semantics } from "./preset";
 import { exprStr, indent, stmtsStr, type StmtOpts } from "./emit";
@@ -19,6 +19,9 @@ export type LanguageSpec = {
   semi?: boolean;
   paramStyle?: "name-type" | "type-name"; // a: Int  vs  Int a
   retArrow?: string;     // ": " | " -> " | " "
+  entry?: "main" | "top-level"; // how IR _main (source top-level stmts) runs:
+                         // "main" (default) = `${fn} main()`, Kotlin-style;
+                         // "top-level" = bare stmts, Swift-script-style
 };
 
 export function presetFromSpec(spec: LanguageSpec): LanguagePreset {
@@ -73,8 +76,39 @@ export function presetFromSpec(spec: LanguageSpec): LanguagePreset {
     emit(module: Module) {
       const losses = new Losses();
       const out: string[] = [];
-      for (const d of module.decls) {
-        if (d.kind === "fn") {
+      // IR `_main` holds the source's top-level statements; it must become
+      // this language's entry point, never an uncalled `_main` fn. "main"
+      // specs merge every `_main` (a source may split them around decls)
+      // into one `${fn} main()`, folding into a user `main` instead of
+      // duplicating it (same fold as Go/Java). "top-level" specs emit the
+      // body bare in place. No `_main` -> no entry synthesized: library
+      // code stays library code.
+      let decls: Decl[] = module.decls;
+      if ((spec.entry ?? "main") === "main") {
+        const isFn = (d: Decl, name: string): d is Extract<Decl, { kind: "fn" }> =>
+          d.kind === "fn" && d.name === name;
+        const loose = decls.filter((d) => isFn(d, "_main"));
+        if (loose.length) {
+          const body = loose.flatMap((d) => d.body);
+          const userMain = decls.find((d) => isFn(d, "main"));
+          let placed = false;
+          decls = decls.flatMap((d): Decl[] => {
+            if (isFn(d, "_main")) {
+              if (userMain || placed) return [];
+              placed = true;
+              return [{ ...d, name: "main", params: [], ret: undefined, body }];
+            }
+            if (d === userMain) return [{ ...d, body: [...body, ...d.body] }];
+            return [d];
+          });
+        }
+      }
+      for (const d of decls) {
+        if (d.kind === "fn" && d.name === "_main") {
+          // only reachable for entry:"top-level" — bare script statements
+          const body = stmtsStr(d.body, stmtOpts);
+          if (body) out.push(body);
+        } else if (d.kind === "fn") {
           const params = d.params.map((p) => spec.paramStyle === "type-name"
             ? `${type(p.type)} ${p.name}` : `${p.name}: ${type(p.type)}`).join(", ");
           const ret = d.ret && d.ret.kind !== "void" ? `${spec.retArrow ?? ": "}${type(d.ret)}` : "";
@@ -96,14 +130,14 @@ export function presetFromSpec(spec: LanguageSpec): LanguagePreset {
 
 // Spec presets shipped: Kotlin + Swift (data only, ~15 lines each)
 presetFromSpec({
-  name: "Kotlin", extensions: ["kt", "kts"], fn: "fun", letConst: "val", letVar: "var",
+  name: "Kotlin", extensions: ["kt", "kts"], fn: "fun", letConst: "val", letVar: "var", entry: "main",
   print: "println", trueLit: "true", falseLit: "false", nullLit: "null", semi: false,
   types: { int: "Int", float: "Double", bool: "Boolean", string: "String", void: "Unit", any: "Any" },
   arrayOf: "List<{of}>",
   semantics: { intOverflow: "wrap", division: "trunc", truthiness: "strict-bool", null: "null", string: "utf16", async: "coroutine", memory: "gc" },
 });
 presetFromSpec({
-  name: "Swift", extensions: ["swift"], fn: "func", letConst: "let", letVar: "var",
+  name: "Swift", extensions: ["swift"], fn: "func", letConst: "let", letVar: "var", entry: "top-level",
   print: "print", trueLit: "true", falseLit: "false", nullLit: "nil", semi: false,
   retArrow: " -> ",
   types: { int: "Int", float: "Double", bool: "Bool", string: "String", void: "Void", any: "Any" },
