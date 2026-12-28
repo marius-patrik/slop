@@ -214,33 +214,12 @@ describe("combinatory languages", () => {
 });
 
 describe("taxonomy: esoteric category", () => {
-  test("19 implemented, 12 registered with specific needs", () => {
+  test("all 31 implemented (megacook2 closed the last 12)", () => {
     const eso = listTaxonomy({ category: "esoteric" });
     expect(eso.length).toBe(31);
-    const impl = eso.filter((e) => e.status === "implemented");
-    const reg = eso.filter((e) => e.status === "registered");
-    expect(impl.length).toBe(19);
-    expect(reg.map((e) => e.id).sort()).toEqual([
-      "abe05", "chef", "emojicode", "grass", "husk", "jelly", "kipple",
-      "pyth", "shakespeare", "snusp", "trumpscript", "vyxal",
-    ]);
-    for (const e of impl) expect(getPreset(e.preset!).id).toBe(e.preset!);
-    // sharper than the generic esoteric needs text
-    for (const e of reg) {
-      expect(e.needs!.length, e.id).toBeGreaterThan(80);
-      expect(e.needs, e.id).not.toContain("lift the machine model (tape/stack/grid)");
-    }
-    expect(lookupTaxonomy("brainfuck")?.status).toBe("implemented");
-    const needsOf = (q: string) => {
-      try { assertImplemented(q); } catch (e) {
-        return (e as { report: { entries: { message: string }[] } })
-          .report.entries[0]!.message;
-      }
-      throw new Error(`${q} should refuse`);
-    };
-    // malbolge/piet implemented by megacook A (#30); jelly still registered
-    expect(lookupTaxonomy("malbolge")?.status).toBe("implemented");
-    expect(lookupTaxonomy("piet")?.status).toBe("implemented");
-    expect(needsOf("jelly")).toMatch(/chain|arity/);
+    expect(eso.every((e) => e.status === "implemented")).toBe(true);
+    for (const e of eso) expect(getPreset(e.preset!).id).toBe(e.preset!);
+    expect(lookupTaxonomy("jelly")?.status).toBe("implemented");
+    expect(assertImplemented("jelly").preset).toBe("lang/jelly");
   });
 });

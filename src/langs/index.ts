@@ -48,3 +48,10 @@ import "./markup-data";
 import "./formal";
 import "./hardware2";
 import "./chain2";
+// Megacook2: remaining 167 registered formats (lang-a/lang-b/sci-game/
+// formats/proof-hw). Imported last; ids are new, no duplicates intended.
+import "./megacook2-lang-a";
+import "./megacook2-lang-b";
+import "./megacook2-sci-game";
+import "./megacook2-formats";
+import "./megacook2-proof-hw";

@@ -219,9 +219,9 @@ describe("megacook proof/hw/chain presets", () => {
     expect(listPresets().length).toBeGreaterThanOrEqual(108);
     const s = taxonomyStats();
     expect(s.total).toBe(455);
-    expect(s.implemented).toBe(286);
+    expect(s.implemented).toBe(453);
     expect(s.spec).toBe(2);
-    expect(s.registered).toBe(167);
+    expect(s.registered).toBe(0);
   });
 
   test("round-trip IR hash stable for every new preset sample", () => {

@@ -24,7 +24,8 @@ describe("taxonomy registry", () => {
       expect(listTaxonomy({ category: cat }).length, cat).toBeGreaterThan(0);
     // spot-check breadth: one known name per required bucket
     for (const q of ["postcss", "gitignore", "mathml"])
-      expect(lookupTaxonomy(q)?.status, q).toBe("registered");
+      expect(lookupTaxonomy(q)?.status, q).toBe("implemented");
+    expect(taxonomyStats().registered).toBe(0);
   });
 
   test("no duplicate ids; no alias/name shadows another entry", () => {
@@ -139,31 +140,19 @@ describe("taxonomy registry", () => {
     expect(lookupTaxonomy("no-such-language-xyz")).toBeUndefined();
   });
 
-  test("assertImplemented: preset entries pass, registered refuse T2 naming needs", () => {
+  test("assertImplemented: every taxonomy entry now has a preset", () => {
     expect(assertImplemented("matlab").preset).toBe("lang/matlab");
     expect(assertImplemented("kotlin").status).toBe("spec");
     expect(assertImplemented("graphql").preset).toBe("lang/graphql");
-    for (const q of ["postcss", "gitignore", "mathml"]) {
-      let err: unknown;
-      try { assertImplemented(q); } catch (e) { err = e; }
-      expect(err, q).toBeInstanceOf(Refusal);
-      const report = (err as Refusal).report;
-      expect(report.schema).toBe("slop.loss/1");
-      expect(report.tier).toBe("T2");
-      expect(report.refused).toBe(true);
-      expect(report.entries[0]!.code).toBe("SLOP-LOSS-002");
-      expect(report.entries[0]!.message).toContain("Needed:");
-      expect(report.entries[0]!.message).toContain("semantics");
-    }
+    for (const q of ["postcss", "gitignore", "mathml", "midi", "jelly"])
+      expect(assertImplemented(q).preset, q).toBe(`lang/${q}`);
     expect(() => assertImplemented("no-such-language-xyz"))
       .toThrow(/not in the taxonomy/);
   });
 
-  test("registered entries are unreachable by translate (no fake translation)", () => {
-    for (const q of ["postcss", "gitignore", "mathml"]) {
-      expect(() => getPreset(q)).toThrow(/unknown language/);
-      expect(() => translate("whatever", q, "python")).toThrow(/unknown language/);
-    }
+  test("formerly-registered entries resolve to real presets", () => {
+    for (const q of ["postcss", "gitignore", "mathml"])
+      expect(getPreset(q).id).toBe(`lang/${q}`);
   });
 });
 

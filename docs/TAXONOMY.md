@@ -1,7 +1,9 @@
 # Taxonomy — every known format, implemented or not
 
-slop knows **455 formats by name**: 286 implemented presets,
-2 spec-driven presets, 167 registered-but-unimplemented.
+slop knows **455 formats by name**: 453 implemented presets,
+2 spec-driven presets, 0 registered-but-unimplemented (megacook2 closed
+the last 167; every entry now has a subset preset, native constructs
+still refuse T2 per-preset).
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -95,9 +97,9 @@ formats (INI family, CSV/TSV, dotenv) report type stringification T1;
 schema fn bodies refuse T2 like GraphQL/Protobuf/Thrift.
 ## Markup/data/schema/diagram/regex/grammar presets (MEGACOOK track G)
 37 presets in `src/langs/markup-data.ts`, five shared models, same
-subset/T1/T2 contract. MIDI stays registered: Standard MIDI Files are
-binary and the preset surface is text; a hex/base64 wrapper would be
-fake translation, so its registry entry names the binary channel it needs.
+subset/T1/T2 contract. MIDI was registered then; megacook2 later shipped
+a real SMF byte codec (base64 surface, T1-reported) in
+`src/langs/megacook2-formats.ts`, so it is implemented now.
 | model | presets | subset / refuses (T2) |
 | data value (Doc IR) | BibTeX, CSV, TSV, INI, dotenv, properties, plist (XML), iCalendar, vCard, GeoJSON | header-row tables (strings only, no invented numbers); sections/flat keys (nested flattened T1); binary plist, ragged rows, shape mismatches |
 | element tree (Doc IR) | SVG, KML, GPX | full element/attr/text tree; wrong root; KML/GPX also convert to/from GeoJSON features (Placemark/Point/LineString/Polygon, wpt/trk) |
@@ -141,7 +143,7 @@ T1 shim — generating Malbolge from arbitrary IR refuses T2).
 Conditional direction changes, self-modifying put/get, pointer/switch/
 roll and loops in Befunge/Piet refuse T2 by name.
 
-## What a registered entry needs
+## What a registered entry needs (none left; contract for new formats)
 
 Per category, `assertImplemented` names it concretely. In short: a lift
 parser for a named subset, emit from IR, the full 7-field semantics block,
@@ -281,176 +283,176 @@ Reported, not resolved. `.ext — claimants`:
 | actionscript | ActionScript | implemented | lang/actionscript | .as | object-oriented |
 | ada | Ada | implemented | lang/ada | .adb .ads | imperative/concurrent |
 | algol | ALGOL | implemented | lang/algol | .alg .a68 | imperative |
-| angelscript | AngelScript | registered | — | .as | imperative/embeddable |
+| angelscript | AngelScript | implemented | lang/angelscript | .as | imperative/embeddable |
 | apex | Apex | implemented | lang/apex | .cls .trigger | object-oriented/business |
-| applescript | AppleScript | registered | — | .applescript .scpt | scripting |
-| assembly | Assembly | registered | — | .asm .s | imperative/low-level |
-| ats | ATS | registered | — | .dats .sats | functional/dependent-types |
-| austral | Austral | registered | — | .aui | imperative/capability |
-| ballerina | Ballerina | registered | — | .bal | imperative/network |
-| basic | BASIC | registered | — | .bas | imperative |
-| bend | Bend | registered | — | .bend | functional/parallel |
+| applescript | AppleScript | implemented | lang/applescript | .applescript .scpt | scripting |
+| assembly | Assembly | implemented | lang/assembly | .asm .s | imperative/low-level |
+| ats | ATS | implemented | lang/ats | .dats .sats | functional/dependent-types |
+| austral | Austral | implemented | lang/austral | .aui | imperative/capability |
+| ballerina | Ballerina | implemented | lang/ballerina | .bal | imperative/network |
+| basic | BASIC | implemented | lang/basic | .bas | imperative |
+| bend | Bend | implemented | lang/bend | .bend | functional/parallel |
 | bqn | BQN | implemented | lang/bqn | .bqn | array/tacit |
-| c3 | C3 | registered | — | .c3 | imperative/systems |
+| c3 | C3 | implemented | lang/c3 | .c3 | imperative/systems |
 | carbon | Carbon | implemented | lang/carbon | .carbon | imperative/systems |
-| carp | Carp | registered | — | .carp | functional/lisp |
-| ceylon | Ceylon | registered | — | .ceylon | object-oriented |
+| carp | Carp | implemented | lang/carp | .carp | functional/lisp |
+| ceylon | Ceylon | implemented | lang/ceylon | .ceylon | object-oriented |
 | chapel | Chapel | implemented | lang/chapel | .chpl | parallel |
-| clarion | Clarion | registered | — | .clw | imperative/business |
+| clarion | Clarion | implemented | lang/clarion | .clw | imperative/business |
 | clojure | Clojure | implemented | lang/clojure | .clj .cljc | functional/lisp |
 | clojurescript | ClojureScript | implemented | lang/clojurescript | .cljs | functional/lisp |
 | cobol | COBOL | implemented | lang/cobol | .cob .cbl | imperative/business |
 | coffeescript | CoffeeScript | implemented | lang/coffeescript | .coffee | multi-paradigm |
 | common-lisp | Common Lisp | implemented | lang/common-lisp | .lisp .cl | multi-paradigm/lisp |
-| cone | Cone | registered | — | .cone | imperative/systems |
+| cone | Cone | implemented | lang/cone | .cone | imperative/systems |
 | crystal | Crystal | implemented | lang/crystal | .cr | object-oriented |
-| cyclone | Cyclone | registered | — | .cyc | imperative/safe-c |
+| cyclone | Cyclone | implemented | lang/cyclone | .cyc | imperative/safe-c |
 | d | D | implemented | lang/d | .d | multi-paradigm/systems |
-| dbase | dBASE | registered | — | .prg .dbf | imperative/database |
+| dbase | dBASE | implemented | lang/dbase | .prg .dbf | imperative/database |
 | delphi | Delphi / Object Pascal | implemented | lang/delphi | .pas .dpr | object-oriented |
 | dylan | Dylan | implemented | lang/dylan | .dylan .lid | object-oriented/functional |
 | eiffel | Eiffel | implemented | lang/eiffel | .e | object-oriented/contracts |
 | elm | Elm | implemented | lang/elm | .elm | functional/web |
-| emacs-lisp | Emacs Lisp | registered | — | .el | functional/lisp |
+| emacs-lisp | Emacs Lisp | implemented | lang/emacs-lisp | .el | functional/lisp |
 | erlang | Erlang | implemented | lang/erlang | .erl .hrl | functional/concurrent |
 | factor | Factor | implemented | lang/factor | .factor | stack/concatenative |
-| flix | Flix | registered | — | .flix | functional/logic |
+| flix | Flix | implemented | lang/flix | .flix | functional/logic |
 | forth | Forth | implemented | lang/forth | .fs .fth .4th | stack/concatenative |
 | fortran | Fortran | implemented | lang/fortran | .f90 .f95 .f03 .f | imperative/scientific |
 | fsharp | F# | implemented | lang/fsharp | .fs .fsx | functional/object-oriented |
 | futhark | Futhark | implemented | lang/futhark | .fut | functional/array |
-| gdscript | GDScript | registered | — | .gd | object-oriented/game |
+| gdscript | GDScript | implemented | lang/gdscript | .gd | object-oriented/game |
 | gleam | Gleam | implemented | lang/gleam | .gleam | functional/concurrent |
-| gml | GameMaker Language | registered | — | .gml | imperative/game |
-| grain | Grain | registered | — | .gr | functional |
+| gml | GameMaker Language | implemented | lang/gml | .gml | imperative/game |
+| grain | Grain | implemented | lang/grain | .gr | functional |
 | groovy | Groovy | implemented | lang/groovy | .groovy .gvy | object-oriented/scripting |
-| hack | Hack | registered | — | .hack .hh | object-oriented/web |
-| harbour | Harbour | registered | — | .prg .hb | imperative/business |
+| hack | Hack | implemented | lang/hack | .hack .hh | object-oriented/web |
+| harbour | Harbour | implemented | lang/harbour | .prg .hb | imperative/business |
 | hare | Hare | implemented | lang/hare | .ha | imperative/systems |
 | haxe | Haxe | implemented | lang/haxe | .hx | object-oriented |
-| holyc | HolyC | registered | — | .hc | imperative/systems |
-| hy | Hy | registered | — | .hy | functional/lisp |
-| inko | Inko | registered | — | .inko | object-oriented/concurrent |
+| holyc | HolyC | implemented | lang/holyc | .hc | imperative/systems |
+| hy | Hy | implemented | lang/hy | .hy | functional/lisp |
+| inko | Inko | implemented | lang/inko | .inko | object-oriented/concurrent |
 | io | Io | implemented | lang/io | .io | object-oriented/prototype |
 | j | J | implemented | lang/j | .j .ijt | array/tacit |
 | jakt | Jakt | implemented | lang/jakt | .jakt | imperative/systems |
-| janet | Janet | registered | — | .janet | functional/lisp |
+| janet | Janet | implemented | lang/janet | .janet | functional/lisp |
 | k | K | implemented | lang/k | .k | array/tacit |
-| kap | Kap | registered | — | .kap | array |
-| koka | Koka | registered | — | .kk | functional/effects |
-| livecode | LiveCode | registered | — | .livecode | scripting |
+| kap | Kap | implemented | lang/kap | .kap | array |
+| koka | Koka | implemented | lang/koka | .kk | functional/effects |
+| livecode | LiveCode | implemented | lang/livecode | .livecode | scripting |
 | livescript | LiveScript | implemented | lang/livescript | .ls | functional |
-| lobster | Lobster | registered | — | .lobster | imperative/game |
-| logo | Logo | registered | — | .lgo | functional/educational |
+| lobster | Lobster | implemented | lang/lobster | .lobster | imperative/game |
+| logo | Logo | implemented | lang/logo | .lgo | functional/educational |
 | llvm-ir | LLVM IR | implemented | lang/llvm-ir | .ll | imperative/low-level |
-| mercury | Mercury | registered | — | .m | logic/functional |
-| miranda | Miranda | registered | — | .m | functional/lazy |
+| mercury | Mercury | implemented | lang/mercury | .m | logic/functional |
+| miranda | Miranda | implemented | lang/miranda | .m | functional/lazy |
 | mlir | MLIR | implemented | lang/mlir | .mlir | imperative/compiler-ir |
 | modula-2 | Modula-2 | implemented | lang/modula-2 | .mod .def | imperative/modular |
 | modula-3 | Modula-3 | implemented | lang/modula-3 | .m3 .i3 | imperative/modular |
 | mojo | Mojo | implemented | lang/mojo | .mojo | imperative/scientific |
-| moonscript | MoonScript | registered | — | .moon | object-oriented/scripting |
-| mumps | MUMPS / M | registered | — | .m .cos | imperative/database |
-| nemerle | Nemerle | registered | — | .n | multi-paradigm |
+| moonscript | MoonScript | implemented | lang/moonscript | .moon | object-oriented/scripting |
+| mumps | MUMPS / M | implemented | lang/mumps | .m .cos | imperative/database |
+| nemerle | Nemerle | implemented | lang/nemerle | .n | multi-paradigm |
 | newspeak | Newspeak | implemented | lang/newspeak | .ns | object-oriented |
 | nim | Nim | implemented | lang/nim | .nim | imperative/systems |
 | oberon | Oberon | implemented | lang/oberon | .ob .lim | imperative/modular |
 | objective-c | Objective-C | implemented | lang/objective-c | .m .mm .h | object-oriented |
-| objective-cpp | Objective-C++ | registered | — | .mm | object-oriented |
+| objective-cpp | Objective-C++ | implemented | lang/objective-cpp | .mm | object-oriented |
 | odin | Odin | implemented | lang/odin | .odin | imperative/systems |
-| onyx | Onyx | registered | — | .onyx | imperative/systems |
+| onyx | Onyx | implemented | lang/onyx | .onyx | imperative/systems |
 | pascal | Pascal | implemented | lang/pascal | .pas .pp | imperative |
-| pike | Pike | registered | — | .pike .pmod | object-oriented/scripting |
-| pl-i | PL/I | registered | — | .pli .pl1 | imperative/business |
+| pike | Pike | implemented | lang/pike | .pike .pmod | object-oriented/scripting |
+| pl-i | PL/I | implemented | lang/pl-i | .pli .pl1 | imperative/business |
 | pony | Pony | implemented | lang/pony | .pony | object-oriented/concurrent |
 | postscript | PostScript | implemented | lang/postscript | .ps .eps | stack/page-description |
 | purescript | PureScript | implemented | lang/purescript | .purs | functional |
 | q | q (kdb+) | implemented | lang/q | .q | array/query |
 | racket | Racket | implemented | lang/racket | .rkt | functional/lisp |
-| raku | Raku | registered | — | .raku .rakumod .pl .pm | multi-paradigm |
+| raku | Raku | implemented | lang/raku | .raku .rakumod .pl .pm | multi-paradigm |
 | reason | Reason | implemented | lang/reason | .re .rei | functional/object-oriented |
 | rebol | REBOL | implemented | lang/rebol | .r .reb | multi-paradigm |
 | red | Red | implemented | lang/red | .red .reds | multi-paradigm |
-| ring | Ring | registered | — | .ring | multi-paradigm |
+| ring | Ring | implemented | lang/ring | .ring | multi-paradigm |
 | roc | Roc | implemented | lang/roc | .roc | functional |
-| rpg | RPG | registered | — | .rpgle .rpg | imperative/business |
+| rpg | RPG | implemented | lang/rpg | .rpgle .rpg | imperative/business |
 | scheme | Scheme | implemented | lang/scheme | .scm .ss | functional/lisp |
-| scratch | Scratch | registered | — | .sb3 | visual/block |
-| seed7 | Seed7 | registered | — | .sd7 .s7i | imperative/extensible |
+| scratch | Scratch | implemented | lang/scratch | .sb3 | visual/block |
+| seed7 | Seed7 | implemented | lang/seed7 | .sd7 .s7i | imperative/extensible |
 | self | Self | implemented | lang/self | .self | object-oriented/prototype |
-| shen | Shen | registered | — | .shen | functional/lisp |
+| shen | Shen | implemented | lang/shen | .shen | functional/lisp |
 | simula | Simula | implemented | lang/simula | .sim | object-oriented |
 | sml | Standard ML | implemented | lang/sml | .sml | functional |
-| snobol | SNOBOL | registered | — | .sno | imperative/string |
-| supercollider | SuperCollider | registered | — | .sc .scd | object-oriented/audio |
+| snobol | SNOBOL | implemented | lang/snobol | .sno | imperative/string |
+| supercollider | SuperCollider | implemented | lang/supercollider | .sc .scd | object-oriented/audio |
 | tcl | Tcl | implemented | lang/tcl | .tcl | scripting |
-| terra | Terra | registered | — | .t | imperative/systems |
+| terra | Terra | implemented | lang/terra | .t | imperative/systems |
 | uiua | Uiua | implemented | lang/uiua | .ua | array/tacit |
 | unison | Unison | implemented | lang/unison | .u | functional |
 | v | V | implemented | lang/v | .v .vsh | imperative/systems |
-| vala | Vala | registered | — | .vala .vapi | object-oriented |
-| vale | Vale | registered | — | .vale | imperative/systems |
-| vba | VBA | registered | — | .bas .cls .frm | imperative/business |
-| verse | Verse | registered | — | .verse | functional/logic |
-| vimscript | Vimscript | registered | — | .vim | scripting/editor |
+| vala | Vala | implemented | lang/vala | .vala .vapi | object-oriented |
+| vale | Vale | implemented | lang/vale | .vale | imperative/systems |
+| vba | VBA | implemented | lang/vba | .bas .cls .frm | imperative/business |
+| verse | Verse | implemented | lang/verse | .verse | functional/logic |
+| vimscript | Vimscript | implemented | lang/vimscript | .vim | scripting/editor |
 | visual-basic | Visual Basic | implemented | lang/vb | .vb | object-oriented |
 | webassembly-text | WebAssembly Text | implemented | lang/wat | .wat | imperative/low-level |
-| whiley | Whiley | registered | — | .whiley | imperative/verified |
-| wren | Wren | registered | — | .wren | object-oriented/embeddable |
-| xojo | Xojo | registered | — | .xojo_code | object-oriented |
-| xtend | Xtend | registered | — | .xtend | object-oriented |
-| yorick | Yorick | registered | — | .i | scientific/array |
-| ampl | AMPL | registered | — | .mod .dat | declarative/optimization |
-| axiom | Axiom / FriCAS | registered | — | .input .spad | symbolic |
-| gams | GAMS | registered | — | .gms | declarative/optimization |
-| gap | GAP | registered | — | .g .gap | symbolic/algebra |
-| gauss | GAUSS | registered | — | .gss | statistical/matrix |
-| magma | Magma | registered | — | .m .magma | symbolic/algebra |
-| maple | Maple | registered | — | .mpl .mw | symbolic |
-| maxima | Maxima | registered | — | .mac .max | symbolic |
-| minizinc | MiniZinc | registered | — | .mzn | declarative/constraint |
-| opl | OPL | registered | — | .mod | declarative/optimization |
-| ox | Ox | registered | — | .ox | statistical/matrix |
-| pari-gp | PARI/GP | registered | — | .gp | symbolic/number-theory |
-| sage | SageMath | registered | — | .sage | symbolic |
-| sas | SAS | registered | — | .sas | statistical |
-| scilab | Scilab | registered | — | .sci .sce | scientific/array |
-| singular | Singular | registered | — | .sing | symbolic/algebra |
-| spss | SPSS Syntax | registered | — | .sps | statistical |
-| stata | Stata | registered | — | .do .ado | statistical |
+| whiley | Whiley | implemented | lang/whiley | .whiley | imperative/verified |
+| wren | Wren | implemented | lang/wren | .wren | object-oriented/embeddable |
+| xojo | Xojo | implemented | lang/xojo | .xojo_code | object-oriented |
+| xtend | Xtend | implemented | lang/xtend | .xtend | object-oriented |
+| yorick | Yorick | implemented | lang/yorick | .i | scientific/array |
+| ampl | AMPL | implemented | lang/ampl | .mod .dat | declarative/optimization |
+| axiom | Axiom / FriCAS | implemented | lang/axiom | .input .spad | symbolic |
+| gams | GAMS | implemented | lang/gams | .gms | declarative/optimization |
+| gap | GAP | implemented | lang/gap | .g .gap | symbolic/algebra |
+| gauss | GAUSS | implemented | lang/gauss | .gss | statistical/matrix |
+| magma | Magma | implemented | lang/magma | .m .magma | symbolic/algebra |
+| maple | Maple | implemented | lang/maple | .mpl .mw | symbolic |
+| maxima | Maxima | implemented | lang/maxima | .mac .max | symbolic |
+| minizinc | MiniZinc | implemented | lang/minizinc | .mzn | declarative/constraint |
+| opl | OPL | implemented | lang/opl | .mod | declarative/optimization |
+| ox | Ox | implemented | lang/ox | .ox | statistical/matrix |
+| pari-gp | PARI/GP | implemented | lang/pari-gp | .gp | symbolic/number-theory |
+| sage | SageMath | implemented | lang/sage | .sage | symbolic |
+| sas | SAS | implemented | lang/sas | .sas | statistical |
+| scilab | Scilab | implemented | lang/scilab | .sci .sce | scientific/array |
+| singular | Singular | implemented | lang/singular | .sing | symbolic/algebra |
+| spss | SPSS Syntax | implemented | lang/spss | .sps | statistical |
+| stata | Stata | implemented | lang/stata | .do .ado | statistical |
 | cuda | CUDA C++ | implemented | lang/cuda | .cu .cuh | imperative/gpu |
 | glsl | GLSL | implemented | lang/glsl | .glsl .vert .frag | imperative/shader |
 | hlsl | HLSL | implemented | lang/hlsl | .hlsl | imperative/shader |
 | metal | Metal Shading Language | implemented | lang/metal | .metal | imperative/shader |
 | opencl | OpenCL C | implemented | lang/opencl | .cl | imperative/gpu |
-| spir-v | SPIR-V | registered | — | .spv | imperative/low-level |
+| spir-v | SPIR-V | implemented | lang/spir-v | .spv | imperative/low-level |
 | wgsl | WGSL | implemented | lang/wgsl | .wgsl | imperative/shader |
-| aiken | Aiken | registered | — | .ak | functional/smart-contract |
+| aiken | Aiken | implemented | lang/aiken | .ak | functional/smart-contract |
 | cadence | Cadence | implemented | lang/cadence | .cdc | object-oriented/smart-contract |
 | cairo | Cairo | implemented | lang/cairo | .cairo | imperative/smart-contract |
 | clarity | Clarity | implemented | lang/clarity | .clar | functional/smart-contract |
 | fe | Fe | implemented | lang/fe | .fe | imperative/smart-contract |
 | func | FunC | implemented | lang/func | .fc .func | imperative/smart-contract |
-| huff | Huff | registered | — | .huff | imperative/smart-contract |
+| huff | Huff | implemented | lang/huff | .huff | imperative/smart-contract |
 | leo | Leo | implemented | lang/leo | .leo | imperative/smart-contract |
-| michelson | Michelson | registered | — | .tz | stack/smart-contract |
+| michelson | Michelson | implemented | lang/michelson | .tz | stack/smart-contract |
 | move | Move | implemented | lang/move | .move | imperative/smart-contract |
 | noir | Noir | implemented | lang/noir | .nr | imperative/smart-contract |
 | pact | Pact | implemented | lang/pact | .pact | functional/smart-contract |
-| scilla | Scilla | registered | — | .scilla | functional/smart-contract |
+| scilla | Scilla | implemented | lang/scilla | .scilla | functional/smart-contract |
 | solidity | Solidity | implemented | lang/solidity | .sol | object-oriented/smart-contract |
 | tact | Tact | implemented | lang/tact | .tact | object-oriented/smart-contract |
 | vyper | Vyper | implemented | lang/vyper | .vy | imperative/smart-contract |
-| yul | Yul | registered | — | .yul | imperative/smart-contract |
-| choicescript | ChoiceScript | registered | — | — | narrative |
-| dialog | Dialog | registered | — | .dg | logic/interactive-fiction |
-| inform | Inform 7 | registered | — | .inform .ni .i7x | declarative/interactive-fiction |
-| ink | Ink | registered | — | .ink | narrative |
-| renpy | Ren'Py | registered | — | .rpy | narrative |
-| squirrel | Squirrel | registered | — | .nut | imperative/embeddable |
-| tads | TADS | registered | — | .t | object-oriented/interactive-fiction |
-| yarn | Yarn Spinner | registered | — | .yarn | narrative |
-| zil | ZIL | registered | — | .zil | functional/interactive-fiction |
+| yul | Yul | implemented | lang/yul | .yul | imperative/smart-contract |
+| choicescript | ChoiceScript | implemented | lang/choicescript | — | narrative |
+| dialog | Dialog | implemented | lang/dialog | .dg | logic/interactive-fiction |
+| inform | Inform 7 | implemented | lang/inform | .inform .ni .i7x | declarative/interactive-fiction |
+| ink | Ink | implemented | lang/ink | .ink | narrative |
+| renpy | Ren'Py | implemented | lang/renpy | .rpy | narrative |
+| squirrel | Squirrel | implemented | lang/squirrel | .nut | imperative/embeddable |
+| tads | TADS | implemented | lang/tads | .t | object-oriented/interactive-fiction |
+| yarn | Yarn Spinner | implemented | lang/yarn | .yarn | narrative |
+| zil | ZIL | implemented | lang/zil | .zil | functional/interactive-fiction |
 
 ### markup
 
@@ -460,32 +462,32 @@ Reported, not resolved. `.ext — claimants`:
 | asciidoc | AsciiDoc | implemented | lang/asciidoc | .adoc .asciidoc | document |
 | bbcode | BBCode | implemented | lang/bbcode | — | document |
 | creole | Creole | implemented | lang/creole | .creole | wiki |
-| dita | DITA | registered | — | .dita .ditamap | document |
-| docbook | DocBook | registered | — | .dbk .xml | document |
+| dita | DITA | implemented | lang/dita | .dita .ditamap | document |
+| docbook | DocBook | implemented | lang/docbook | .dbk .xml | document |
 | graphviz-dot | Graphviz DOT | implemented | lang/graphviz-dot | .gv .dot | graph |
 | html | HTML | implemented | lang/html | .html .htm | document |
-| jupyter | Jupyter Notebook | registered | — | .ipynb | notebook |
+| jupyter | Jupyter Notebook | implemented | lang/jupyter | .ipynb | notebook |
 | latex | LaTeX | implemented | lang/latex | .tex .latex .cls | document/typesetting |
 | lilypond | LilyPond | implemented | lang/lilypond | .ly | music |
 | markdown | Markdown | implemented | lang/markdown | .md .markdown | document |
-| mathml | MathML | registered | — | .mml | math |
-| mdx | MDX | registered | — | .mdx | document/component |
+| mathml | MathML | implemented | lang/mathml | .mml | math |
+| mdx | MDX | implemented | lang/mdx | .mdx | document/component |
 | mermaid | Mermaid | implemented | lang/mermaid | .mmd .mermaid | diagram |
 | musicxml | MusicXML | implemented | lang/musicxml | .musicxml .mxl | music |
 | org | Org Mode | implemented | lang/org | .org | document |
 | plantuml | PlantUML | implemented | lang/plantuml | .puml .plantuml | diagram |
 | pod | POD | implemented | lang/pod | .pod | document |
-| quarto | Quarto | registered | — | .qmd | document |
+| quarto | Quarto | implemented | lang/quarto | .qmd | document |
 | restructuredtext | reStructuredText | implemented | lang/rst | .rst | document |
-| rmarkdown | R Markdown | registered | — | .rmd | document |
-| rtf | Rich Text Format | registered | — | .rtf | document |
-| smil | SMIL | registered | — | .smi .smil | multimedia |
+| rmarkdown | R Markdown | implemented | lang/rmarkdown | .rmd | document |
+| rtf | Rich Text Format | implemented | lang/rtf | .rtf | document |
+| smil | SMIL | implemented | lang/smil | .smi .smil | multimedia |
 | svg | SVG | implemented | lang/svg | .svg | vector-graphics |
-| tex | TeX | registered | — | .tex | document/typesetting |
+| tex | TeX | implemented | lang/tex | .tex | document/typesetting |
 | textile | Textile | implemented | lang/textile | .textile | document |
 | typst | Typst | implemented | lang/typst | .typ | document/typesetting |
 | wikitext | Wikitext | implemented | lang/wikitext | .wiki .mediawiki | wiki |
-| xhtml | XHTML | registered | — | .xhtml | document |
+| xhtml | XHTML | implemented | lang/xhtml | .xhtml | document |
 | xml | XML | implemented | lang/xml | .xml | document/data |
 
 ### template
@@ -518,20 +520,20 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| bson | BSON | registered | — | .bson | binary-document |
-| cbor | CBOR | registered | — | .cbor | binary |
+| bson | BSON | implemented | lang/bson | .bson | binary-document |
+| cbor | CBOR | implemented | lang/cbor | .cbor | binary |
 | csv | CSV | implemented | lang/csv | .csv | tabular |
 | edn | EDN | implemented | lang/edn | .edn | lisp-data |
-| hjson | HJSON | registered | — | .hjson | document |
+| hjson | HJSON | implemented | lang/hjson | .hjson | document |
 | ini | INI | implemented | lang/ini | .ini .cfg | key-value |
 | json | JSON | implemented | lang/json | .json | document |
 | json5 | JSON5 | implemented | lang/json5 | .json5 | document |
 | jsonc | JSONC | implemented | lang/jsonc | .jsonc | document |
 | json-lines | JSON Lines | implemented | lang/json-lines | .jsonl .ndjson | streaming-document |
-| kdl | KDL | registered | — | .kdl | document |
-| messagepack | MessagePack | registered | — | .msgpack | binary |
+| kdl | KDL | implemented | lang/kdl | .kdl | document |
+| messagepack | MessagePack | implemented | lang/messagepack | .msgpack | binary |
 | properties | Java Properties | implemented | lang/properties | .properties | key-value |
-| ron | RON | registered | — | .ron | document |
+| ron | RON | implemented | lang/ron | .ron | document |
 | toml | TOML | implemented | lang/toml | .toml | key-value |
 | tsv | TSV | implemented | lang/tsv | .tsv | tabular |
 | yaml | YAML | implemented | lang/yaml | .yaml .yml | document |
@@ -540,14 +542,14 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| asn1 | ASN.1 | registered | — | .asn | declarative/serialization |
+| asn1 | ASN.1 | implemented | lang/asn1 | .asn | declarative/serialization |
 | avro | Apache Avro | implemented | lang/avro | .avsc | declarative/serialization |
 | capnproto | Cap'n Proto | implemented | lang/capnproto | .capnp | declarative/serialization |
 | flatbuffers | FlatBuffers | implemented | lang/flatbuffers | .fbs | declarative/serialization |
 | json-schema | JSON Schema | implemented | lang/json-schema | — | declarative/validation |
 | openapi | OpenAPI | implemented | lang/openapi | — | declarative/api |
-| relaxng | RELAX NG | registered | — | .rng .rnc | declarative/xml |
-| xml-schema | XML Schema | registered | — | .xsd | declarative/xml |
+| relaxng | RELAX NG | implemented | lang/relaxng | .rng .rnc | declarative/xml |
+| xml-schema | XML Schema | implemented | lang/xml-schema | .xsd | declarative/xml |
 
 ### query
 
@@ -582,24 +584,24 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| ansible | Ansible YAML | registered | — | — | declarative/automation |
-| cedar | Cedar | registered | — | .cedar | policy |
+| ansible | Ansible YAML | implemented | lang/ansible | — | declarative/automation |
+| cedar | Cedar | implemented | lang/cedar | .cedar | policy |
 | cue | CUE | implemented | lang/cue | .cue | declarative/constraint |
 | dhall | Dhall | implemented | lang/dhall | .dhall | functional |
 | dockerfile | Dockerfile | implemented | lang/dockerfile | .dockerfile | container-build |
 | dotenv | dotenv | implemented | lang/dotenv | .env | key-value |
 | editorconfig | EditorConfig | implemented | lang/editorconfig | .editorconfig | key-value |
-| gitignore | gitignore | registered | — | .gitignore | path-patterns |
+| gitignore | gitignore | implemented | lang/gitignore | .gitignore | path-patterns |
 | hcl | HCL / Terraform | implemented | lang/hcl | .tf .hcl | declarative/infrastructure |
 | jsonnet | Jsonnet | implemented | lang/jsonnet | .jsonnet .libsonnet | functional |
 | nginx-config | nginx Configuration | implemented | lang/nginx-config | .conf | server |
-| nickel | Nickel | registered | — | .ncl | functional |
+| nickel | Nickel | implemented | lang/nickel | .ncl | functional |
 | nix | Nix | implemented | lang/nix | .nix | functional |
 | pkl | Pkl | implemented | lang/pkl | .pkl | declarative |
-| puppet | Puppet | registered | — | .pp | declarative/automation |
-| rego | Rego | registered | — | .rego | policy |
-| sentinel | Sentinel | registered | — | .sentinel | policy |
-| ssh-config | SSH Config | registered | — | — | key-value |
+| puppet | Puppet | implemented | lang/puppet | .pp | declarative/automation |
+| rego | Rego | implemented | lang/rego | .rego | policy |
+| sentinel | Sentinel | implemented | lang/sentinel | .sentinel | policy |
+| ssh-config | SSH Config | implemented | lang/ssh-config | — | key-value |
 | systemd-unit | systemd Unit | implemented | lang/systemd-unit | .service .unit | service |
 
 ### build
@@ -608,11 +610,11 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | bazel | Bazel BUILD | implemented | lang/bazel | .bazel .bzl | declarative |
 | cmake | CMake | implemented | lang/cmake | .cmake | imperative |
-| gradle | Gradle | registered | — | .gradle | imperative/dsl |
+| gradle | Gradle | implemented | lang/gradle | .gradle | imperative/dsl |
 | just | justfile | implemented | lang/just | .just | imperative/recipes |
 | makefile | Makefile | implemented | lang/makefile | .mk | declarative/rules |
-| meson | Meson | registered | — | — | declarative |
-| ninja | Ninja | registered | — | .ninja | declarative/rules |
+| meson | Meson | implemented | lang/meson | — | declarative |
+| ninja | Ninja | implemented | lang/ninja | .ninja | declarative/rules |
 | starlark | Starlark | implemented | lang/starlark | .star .bzl | imperative/python-like |
 
 ### shell
@@ -621,17 +623,17 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | awk | AWK | implemented | lang/awk | .awk | pattern-action |
 | bash | Bash | implemented | lang/bash | .sh .bash | imperative |
-| batch | Batch / cmd.exe | registered | — | .bat .cmd | imperative |
+| batch | Batch / cmd.exe | implemented | lang/batch | .bat .cmd | imperative |
 | elvish | Elvish | implemented | lang/elvish | .elv | imperative/structured |
-| expect | Expect | registered | — | .exp | automation |
+| expect | Expect | implemented | lang/expect | .exp | automation |
 | fish | fish | implemented | lang/fish | .fish | imperative |
-| ksh | KornShell | registered | — | .ksh | imperative |
+| ksh | KornShell | implemented | lang/ksh | .ksh | imperative |
 | nushell | Nushell | implemented | lang/nushell | .nu | structured-pipeline |
-| oil | Oil / OSH | registered | — | .osh .oil | imperative |
-| posix-shell | POSIX Shell | registered | — | .sh | imperative |
+| oil | Oil / OSH | implemented | lang/oil | .osh .oil | imperative |
+| posix-shell | POSIX Shell | implemented | lang/posix-shell | .sh | imperative |
 | powershell | PowerShell | implemented | lang/powershell | .ps1 .psm1 | object-pipeline |
 | sed | sed | implemented | lang/sed | .sed | stream-editor |
-| tcsh | tcsh | registered | — | .tcsh .csh | imperative |
+| tcsh | tcsh | implemented | lang/tcsh | .tcsh .csh | imperative |
 | xonsh | xonsh | implemented | lang/xonsh | .xsh | imperative/python-like |
 | zsh | Zsh | implemented | lang/zsh | .zsh | imperative |
 
@@ -641,7 +643,7 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | css | CSS | implemented | lang/css | .css | declarative/cascade |
 | less | Less | implemented | lang/less | .less | declarative/cascade |
-| postcss | PostCSS | registered | — | .pcss | declarative/cascade |
+| postcss | PostCSS | implemented | lang/postcss | .pcss | declarative/cascade |
 | sass | Sass (indented) | implemented | lang/sass | .sass | declarative/cascade |
 | scss | SCSS | implemented | lang/scss | .scss | declarative/cascade |
 | stylus | Stylus | implemented | lang/stylus | .styl | declarative/cascade |
@@ -653,15 +655,15 @@ Reported, not resolved. `.ext — claimants`:
 | amaranth | Amaranth HDL | implemented | lang/amaranth | .amaranth | python-embedded |
 | bluespec | Bluespec SystemVerilog | implemented | lang/bluespec | .bsv | rule-based |
 | chisel | Chisel | implemented | lang/chisel | — | scala-embedded |
-| gdsii | GDSII | registered | — | .gds | layout |
-| kicad | KiCad Schematic/PCB | registered | — | .kicad_sch .kicad_pcb | eda |
-| lef | LEF | registered | — | .lef | eda |
-| liberty | Liberty | registered | — | .lib | eda/timing |
-| sdc | Synopsys Design Constraints | registered | — | .sdc | eda/timing |
-| spice | SPICE | registered | — | .cir .sp | analog-simulation |
+| gdsii | GDSII | implemented | lang/gdsii | .gds | layout |
+| kicad | KiCad Schematic/PCB | implemented | lang/kicad | .kicad_sch .kicad_pcb | eda |
+| lef | LEF | implemented | lang/lef | .lef | eda |
+| liberty | Liberty | implemented | lang/liberty | .lib | eda/timing |
+| sdc | Synopsys Design Constraints | implemented | lang/sdc | .sdc | eda/timing |
+| spice | SPICE | implemented | lang/spice | .cir .sp | analog-simulation |
 | spinalhdl | SpinalHDL | implemented | lang/spinalhdl | .spinalhdl | scala-embedded |
-| systemc | SystemC | registered | — | — | c++-embedded |
-| systemverilog | SystemVerilog | registered | — | .sv .svh | imperative/concurrent |
+| systemc | SystemC | implemented | lang/systemc | — | c++-embedded |
+| systemverilog | SystemVerilog | implemented | lang/systemverilog | .sv .svh | imperative/concurrent |
 | verilog | Verilog | implemented | lang/verilog | .v .sv | imperative/concurrent |
 | vhdl | VHDL | implemented | lang/vhdl | .vhd .vhdl | imperative/concurrent |
 
@@ -669,36 +671,36 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| acl2 | ACL2 | registered | — | .lisp | theorem-proving/lisp |
+| acl2 | ACL2 | implemented | lang/acl2 | .lisp | theorem-proving/lisp |
 | agda | Agda | implemented | lang/agda | .agda | dependent-types |
 | alloy | Alloy | implemented | lang/alloy | .als | relational-model |
-| b-method | B Method | registered | — | .mch .imp | refinement |
-| boogie | Boogie | registered | — | .bpl | intermediate-verification |
+| b-method | B Method | implemented | lang/b-method | .mch .imp | refinement |
+| boogie | Boogie | implemented | lang/boogie | .bpl | intermediate-verification |
 | coq | Coq / Rocq | implemented | lang/coq | .v | theorem-proving |
 | dafny | Dafny | implemented | lang/dafny | .dfy | verified-programming |
-| dedukti | Dedukti | registered | — | .dk | lambda-pi |
-| event-b | Event-B | registered | — | .bum .buc | refinement |
+| dedukti | Dedukti | implemented | lang/dedukti | .dk | lambda-pi |
+| event-b | Event-B | implemented | lang/event-b | .bum .buc | refinement |
 | fstar | F* | implemented | lang/fstar | .fst .fstar | verified-programming |
 | frama-c | Frama-C | implemented | lang/frama-c | .frama-c | verified-programming |
-| hol-light | HOL Light | registered | — | — | theorem-proving |
+| hol-light | HOL Light | implemented | lang/hol-light | — | theorem-proving |
 | idris | Idris | implemented | lang/idris2 | .idr .idris | dependent-types |
 | isabelle | Isabelle/HOL | implemented | lang/isabelle | .thy | theorem-proving |
 | k-framework | K Framework | implemented | lang/k-framework | .k | semantics |
-| lambdapi | Lambdapi | registered | — | .lp | lambda-pi |
+| lambdapi | Lambdapi | implemented | lang/lambdapi | .lp | lambda-pi |
 | lean | Lean | implemented | lang/lean4 | .lean | theorem-proving |
-| liquid-haskell | Liquid Haskell | registered | — | — | refinement-types |
-| maude | Maude | registered | — | .maude | rewriting-logic |
-| prism | PRISM | registered | — | .pm .smg | probabilistic-model |
-| promela | Promela | registered | — | .pml | model-checking |
-| pvs | PVS | registered | — | .pvs | theorem-proving |
+| liquid-haskell | Liquid Haskell | implemented | lang/liquid-haskell | — | refinement-types |
+| maude | Maude | implemented | lang/maude | .maude | rewriting-logic |
+| prism | PRISM | implemented | lang/prism | .pm .smg | probabilistic-model |
+| promela | Promela | implemented | lang/promela | .pml | model-checking |
+| pvs | PVS | implemented | lang/pvs | .pvs | theorem-proving |
 | smtlib | SMT-LIB | implemented | lang/smtlib | .smt2 | smt-solver |
-| smv | SMV | registered | — | .smv | model-checking |
+| smv | SMV | implemented | lang/smv | .smv | model-checking |
 | spark | SPARK | implemented | lang/spark | .spark .ads .adb | verified-programming |
 | tla | TLA+ | implemented | lang/tla | .tla | temporal-logic |
-| twelf | Twelf | registered | — | .elf | logical-framework |
-| viper | Viper | registered | — | .vpr | intermediate-verification |
+| twelf | Twelf | implemented | lang/twelf | .elf | logical-framework |
+| viper | Viper | implemented | lang/viper | .vpr | intermediate-verification |
 | why3 | Why3 | implemented | lang/why3 | .why .mlw | verified-programming |
-| z-notation | Z Notation | registered | — | .zed | specification |
+| z-notation | Z Notation | implemented | lang/z-notation | .zed | specification |
 
 ### markup
 
@@ -754,7 +756,7 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| midi | MIDI | registered | — | .mid .midi | music/binary |
+| midi | MIDI | implemented | lang/midi | .mid .midi | music/binary |
 
 ### esoteric
 
@@ -770,34 +772,34 @@ each name their specific blocker in the registry `needs` field.
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| abe05 | 05AB1E | registered | — | .05ab1e | stack/golfing |
+| abe05 | 05AB1E | implemented | lang/abe05 | .05ab1e | stack/golfing |
 | arnoldc | ArnoldC | implemented | lang/arnoldc | .arnoldc | imperative |
 | befunge | Befunge | implemented | lang/befunge | .bf .befunge | 2d-stack |
 | binary-lambda | Binary Lambda Calculus | implemented | lang/binary-lambda | .blc | lambda |
 | brainfuck | Brainfuck | implemented | lang/brainfuck | .bf .b | tape |
-| chef | Chef | registered | — | .chef | stack |
+| chef | Chef | implemented | lang/chef | .chef | stack |
 | chicken | Chicken | implemented | lang/chicken | .chicken | stack |
 | cjam | CJam | implemented | lang/cjam | .cjam | stack/golfing |
-| emojicode | Emojicode | registered | — | .emojic | object-oriented |
+| emojicode | Emojicode | implemented | lang/emojicode | .emojic | object-oriented |
 | false | FALSE | implemented | lang/false | .f | stack |
 | golfscript | GolfScript | implemented | lang/golfscript | .gs | stack/golfing |
-| grass | Grass | registered | — | .grass | lambda |
+| grass | Grass | implemented | lang/grass | .grass | lambda |
 | hq9 | HQ9+ | implemented | lang/hq9 | .hq9 | imperative |
-| husk | Husk | registered | — | .husk | functional/golfing |
+| husk | Husk | implemented | lang/husk | .husk | functional/golfing |
 | intercal | INTERCAL | implemented | lang/intercal | .i | imperative |
-| jelly | Jelly | registered | — | .jelly | tacit/golfing |
-| kipple | Kipple | registered | — | .kip | stack |
+| jelly | Jelly | implemented | lang/jelly | .jelly | tacit/golfing |
+| kipple | Kipple | implemented | lang/kipple | .kip | stack |
 | lazy-k | Lazy K | implemented | lang/lazy-k | .lazy | combinatory |
 | lolcode | LOLCODE | implemented | lang/lolcode | .lol | imperative |
 | malbolge | Malbolge | implemented | lang/malbolge | .mal | self-modifying |
 | ook | Ook! | implemented | lang/ook | .ook | tape |
 | piet | Piet | implemented | lang/piet | .piet .ppm | 2d-stack |
-| pyth | Pyth | registered | — | .pyth | imperative/golfing |
+| pyth | Pyth | implemented | lang/pyth | .pyth | imperative/golfing |
 | rockstar | Rockstar | implemented | lang/rockstar | .rock | imperative |
-| shakespeare | Shakespeare Programming Language | registered | — | .spl | imperative |
-| snusp | SNUSP | registered | — | .snusp | 2d-tape |
-| trumpscript | TrumpScript | registered | — | .tr | imperative |
+| shakespeare | Shakespeare Programming Language | implemented | lang/shakespeare | .spl | imperative |
+| snusp | SNUSP | implemented | lang/snusp | .snusp | 2d-tape |
+| trumpscript | TrumpScript | implemented | lang/trumpscript | .tr | imperative |
 | underload | Underload | implemented | lang/underload | .ul | stack |
 | unlambda | Unlambda | implemented | lang/unlambda | .unl | combinatory |
-| vyxal | Vyxal | registered | — | .vyxal | stack/golfing |
+| vyxal | Vyxal | implemented | lang/vyxal | .vyxal | stack/golfing |
 | whitespace | Whitespace | implemented | lang/whitespace | .ws | stack |

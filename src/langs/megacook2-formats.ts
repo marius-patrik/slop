@@ -2590,10 +2590,12 @@ function midiDecode(bytes: Uint8Array, losses: Losses): DocData {
   return { format, ticksPerQuarter: division & 0x7fff, tracks };
 }
 function midiEncode(value: DocData, losses: Losses): Uint8Array {
-  if (!isObj(value) || !Array.isArray(value.tracks))
-    throw new Error("midi: needs {tracks:[{notes:[{pitch,start,duration," +
-      "velocity,channel}]}]}; got " +
-      (Array.isArray(value) ? "array" : typeof value));
+  if (!isObj(value) || !Array.isArray(value.tracks)) {
+    losses.t2("midi/note-model",
+      "MIDI emit needs {tracks:[{notes:[{pitch,start,duration,velocity," +
+      "channel}]}]}; code IR has no note model — refusing, not fake notes");
+    value = { tracks: [] };
+  }
   const tpq = typeof value.ticksPerQuarter === "number"
     ? value.ticksPerQuarter : 480;
   const trackList = value.tracks as DocData[];
