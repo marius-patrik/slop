@@ -768,6 +768,8 @@ function defineGroup(category: string, declared: Member[], notes: ConceptNotes =
   for (const m of declared) {
     if (m.imports.some((i) => !i))
       throw new Error(`framework category "${category}": member "${m.name}" has an empty import source`);
+    if (new Set(m.imports).size !== m.imports.length)
+      throw new Error(`framework category "${category}": member "${m.name}" lists an import source twice`);
     for (const [concept, v] of Object.entries(m.concepts)) {
       knownConcepts.add(concept);
       const names = Array.isArray(v) ? v : [v];
@@ -782,6 +784,22 @@ function defineGroup(category: string, declared: Member[], notes: ConceptNotes =
   // keeps its earlier concept table; later declarations extend it.
   const members = declared.map((m) => {
     const prior = memberDefs.get(m.name);
+    // MEGACOOK8: a member re-declared in a second category extends its
+    // table; redefining the same concept to different names (or a
+    // different host lang) would silently overwrite the first
+    // category's derived pairs. Fail at load, not in output.
+    if (prior) {
+      if (m.lang && prior.lang && m.lang !== prior.lang)
+        throw new Error(`framework member ${m.name}: lang "${m.lang}" conflicts with earlier "${prior.lang}"`);
+      for (const [concept, v] of Object.entries(m.concepts)) {
+        const before = prior.concepts[concept];
+        if (before !== undefined &&
+            JSON.stringify(before) !== JSON.stringify(v))
+          throw new Error(`framework alias collision ${m.name}: concept "${concept}" redefined ${JSON.stringify(before)} vs ${JSON.stringify(v)}`);
+      }
+      if (new Set(m.imports).size !== m.imports.length)
+        throw new Error(`framework member ${m.name}: duplicate import source`);
+    }
     const merged: Member = prior
       ? { ...prior, ...m, lang: m.lang || prior.lang,
           imports: m.imports.length ? m.imports : prior.imports,
@@ -945,7 +963,15 @@ const wellFormedName = (n: string) =>
  *  pair), every alias/call/note name well-formed (a malformed name can
  *  never match, so the mapping would be dead), and no name renamed
  *  one way as an alias and another as a call (callee position would
- *  silently disagree with every other position). */
+ *  silently disagree with every other position). Megacook8 adds the
+ *  accounting invariants frameworkPairCoverage() relies on: every
+ *  base belongs to a category and every pair is derived by one (an
+ *  orphan hand pair would break derivedPairs - pairs = overlaps),
+ *  every import rewrite in a pair targets the one primary import
+ *  (subpath collapse), and no member concept table claims one source
+ *  name for two concepts (alias collision, incl. cross-category
+ *  merges). A custom defineFramework/definePair outside a category
+ *  is therefore reported here, not silently unaccounted. */
 export function validateFrameworkRegistry(): string[] {
   const issues: string[] = [];
   const all = listFrameworks();
@@ -994,15 +1020,49 @@ export function validateFrameworkRegistry(): string[] {
         issues.push(`${p.id}: "${fromName}" renames to "${alias}" as alias but "${toName}" as call`);
     }
   }
+  const derivedPairIds = new Set<string>();
+  const categorised = new Set<string>();
   for (const [category, members] of Object.entries(FRAMEWORK_GROUPS)) {
     if (new Set(members).size !== members.length)
       issues.push(`category "${category}": duplicate member`);
-    for (const m of members)
+    for (const m of members) {
+      categorised.add(m);
       if (!baseNames.has(m))
         issues.push(`category "${category}": member "${m}" is not a base framework`);
+    }
     for (const a of members) for (const b of members)
-      if (a !== b && !pairIds.has(`fw/${a}->${b}`))
-        issues.push(`category "${category}": missing pair fw/${a}->${b}`);
+      if (a !== b) {
+        derivedPairIds.add(`fw/${a}->${b}`);
+        if (!pairIds.has(`fw/${a}->${b}`))
+          issues.push(`category "${category}": missing pair fw/${a}->${b}`);
+      }
+  }
+  for (const b of base)
+    if (!categorised.has(b.name))
+      issues.push(`base ${b.id}: not in any category (unaccounted in coverage)`);
+  for (const p of pairs) {
+    if (!derivedPairIds.has(p.id))
+      issues.push(`${p.id}: pair not derived by any category (unaccounted in coverage)`);
+    if (new Set(Object.values(p.imports)).size > 1)
+      issues.push(`${p.id}: import rewrites target multiple imports ${[...new Set(Object.values(p.imports))].join(", ")}`);
+  }
+  // Alias-collision check over the merged member tables: one source
+  // name claimed by two concepts would rename ambiguously depending
+  // on which concepts the target has. defineGroup throws on this at
+  // load; re-checking here keeps the invariant visible in validation
+  // output alongside the many-to-one inventory
+  // (frameworkAliasCollisions), which is deliberate synonym collapse.
+  for (const m of memberDefs.values()) {
+    if (new Set(m.imports).size !== m.imports.length)
+      issues.push(`member ${m.name}: duplicate import source`);
+    const claimed = new Map<string, string>();
+    for (const [concept, v] of Object.entries(m.concepts))
+      for (const name of Array.isArray(v) ? v : [v]) {
+        const prior = claimed.get(name);
+        if (prior && prior !== concept)
+          issues.push(`member ${m.name}: alias collision "${name}" claimed by concepts ${prior} and ${concept}`);
+        claimed.set(name, concept);
+      }
   }
   return issues.sort();
 }
@@ -1086,6 +1146,20 @@ defineGroup("frontend", [
     element: "m", mount: "m.mount", route: "m.route",
     request: "m.request", redraw: "m.redraw", trust: "m.trust",
   }),
+  // Inferno: React-like VNode API; hooks live in inferno-hooks, so no
+  // state/effect concept here (react useState -> inferno unmapped T1).
+  M("inferno", "typescript", ["inferno"], {
+    element: "createVNode", component: "Component", fragment: "Fragment",
+    mount: "render", clone: "cloneVNode", textNode: "createTextVNode",
+    link: "linkEvent",
+  }),
+  // Stencil: web-component compiler; decorators are the API surface,
+  // shadow DOM / lazy loading have no hooks counterpart (T2 notes).
+  M("stencil", "typescript", ["@stencil/core"], {
+    component: "Component", state: "State", props: "Prop",
+    element: "h", emits: "Event", watch: "Watch", method: "Method",
+    listen: "Listen", host: "Host",
+  }),
 ], {
   state: "T1 lifecycle/state: hook vs signal vs rune vs tracked semantics differ (deps, tracking, run-once); rename only, review reactivity",
   effect: "T1 lifecycle: effect timing/cleanup differ per framework; deps arrays and tracking scopes are not translated",
@@ -1096,6 +1170,18 @@ defineGroup("frontend", [
   element: "T1 element creation: JSX/hyperscript/template semantics differ; children/props shapes not translated",
   component: "T1 component model: class/function/web-component lifecycles differ",
   resource: "T2 resource: async resource models differ fundamentally; manual rewrite of fetching/caching required",
+  fragment: "T1 fragment: keying and DOM-node identity differ per framework",
+  render: "T2 render root: mount/hydration ownership differs fundamentally; manual rewrite of bootstrap required",
+  clone: "T1 clone element: prop merging and key/ref handling differ per framework",
+  props: "T1 props: declaration, defaults and mutability (input vs @Prop) differ; attribute reflection is not translated",
+  emits: "T1 emits: event naming, bubbling/composed flags and payload shape differ per framework",
+  ref: "T1 ref: callback vs object vs template ref timing differs per framework",
+  textNode: "T2 text node: VNode construction is Inferno-specific; manual rewrite required",
+  link: "T2 linkEvent: event-handler data binding is Inferno-specific; manual rewrite required",
+  watch: "T2 watch decorator: property-watch timing is Stencil-specific; manual rewrite required",
+  method: "T2 method decorator: public element method exposure is Stencil-specific; manual rewrite required",
+  listen: "T2 listen decorator: host event listening options are Stencil-specific; manual rewrite required",
+  host: "T2 Host element: shadow-DOM host rendering is Stencil-specific; manual rewrite required",
 });
 
 // Meta-frameworks. Subpath imports (next/link, $app/navigation, ...)
@@ -1346,6 +1432,38 @@ defineGroup("backend", [
     static: "FileMiddleware", errorHandler: "ErrorMiddleware",
     cors: "CORSMiddleware",
   }),
+  M("litestar", "python", ["litestar", "litestar.response", "litestar.static_files"], {
+    factory: "Litestar", get: "get", post: "post", put: "put",
+    delete: "delete", patch: "patch", websocket: "websocket",
+    json: "Response", redirect: "Redirect", router: "Router",
+    static: "StaticFilesConfig", cors: "CORSConfig",
+    errorHandler: "exception_handlers", depends: "Provide",
+    use: "DefineMiddleware", listen: "uvicorn.run",
+  }),
+  M("sanic", "python", ["sanic", "sanic.response"], {
+    factory: "Sanic", get: "app.get", post: "app.post", put: "app.put",
+    delete: "app.delete", patch: "app.patch", listen: "app.run",
+    use: "app.middleware", json: "json", redirect: "redirect",
+    router: "Blueprint", static: "app.static",
+    errorHandler: "app.exception", websocket: "app.websocket",
+    cors: "CORS",
+  }),
+  M("sinatra", "ruby", ["sinatra", "sinatra/json"], {
+    factory: "Sinatra.Base", get: "get", post: "post", put: "put",
+    delete: "delete", patch: "patch", listen: "run",
+    use: "use", json: "json", redirect: "redirect",
+    router: "namespace", errorHandler: "error", session: "session",
+  }),
+  // Symfony: attribute routing + HttpFoundation responses; no verb
+  // decorator surface, so get/post stay unmapped against routers.
+  M("symfony", "php", ["Symfony\\Component\\HttpKernel\\Kernel",
+    "Symfony\\Component\\Routing\\Attribute\\Route",
+    "Symfony\\Component\\HttpFoundation\\JsonResponse"], {
+    factory: "Kernel", route: "Route", json: "JsonResponse",
+    redirect: "RedirectResponse", response: "Response",
+    controller: "AbstractController", errorHandler: "kernel.exception",
+    session: "Session",
+  }),
 ], {
   use: "T1 middleware: ordering, error propagation and short-circuit semantics differ; pipeline must be re-reviewed",
   router: "T1 routing: prefix/group scoping and parameter syntax differ; route patterns are not translated",
@@ -1354,6 +1472,19 @@ defineGroup("backend", [
   cors: "T1 cors: origin/credentials defaults differ; security review required, not a rename-only change",
   static: "T1 static files: path traversal, caching and index handling differ per server",
   factory: "T2 bootstrap: app construction/DI/lifecycle differ fundamentally; manual rewrite of startup required",
+  get: "T1 route verb: handler signature, parameter binding and return-value handling differ per framework",
+  post: "T1 route verb: body parsing, validation and status defaults differ per framework",
+  put: "T1 route verb: handler signature and idempotency conventions differ per framework",
+  delete: "T1 route verb: empty-body/status defaults differ per framework",
+  patch: "T1 route verb: partial-update body semantics differ per framework",
+  listen: "T2 listen: server process model (ASGI/WSGI/event loop/built-in) differs fundamentally; manual rewrite of startup required",
+  redirect: "T1 redirect: status code default (301/302/307/308) and relative-URL handling differ per framework",
+  websocket: "T2 websocket: connection lifecycle, auth and broadcast model differ fundamentally; manual rewrite required",
+  depends: "T2 dependency injection: provider scoping and teardown differ fundamentally; manual rewrite required",
+  session: "T2 session: cookie signing, storage backend and expiry differ fundamentally; manual rewrite required",
+  controller: "T2 controller base: DI, helper surface and lifecycle differ fundamentally; manual rewrite required",
+  route: "T1 route declaration: path parameter syntax and name generation differ; patterns are not translated",
+  response: "T1 response class: header/status/streaming defaults differ per framework",
 });
 
 // ORM/DB. Schema/query models differ fundamentally (generated client,
@@ -1534,6 +1665,19 @@ defineGroup("orm", [
     engine: "create_engine", select: "select",
     relationship: "Relationship", transaction: "session.begin",
   }),
+  M("bookshelf", "typescript", ["bookshelf"], {
+    client: "bookshelf", base: "bookshelf.Model",
+    collection: "bookshelf.Collection", transaction: "bookshelf.transaction",
+    find: "fetch", save: "save", forge: "forge", query: "query",
+    hasMany: "hasMany", belongsTo: "belongsTo", hasOne: "hasOne",
+    manyToMany: "belongsToMany",
+  }),
+  M("ponyorm", "python", ["pony.orm"], {
+    client: "Database", base: "db.Entity", transaction: "db_session",
+    query: "select", field: "Required", optionalField: "Optional",
+    pk: "PrimaryKey", hasMany: "Set", commit: "commit",
+    rollback: "rollback", count: "count",
+  }),
 ], {
   transaction: "T1 transaction: isolation, nesting/savepoints and rollback-on-error differ per ORM",
   hook: "T1 lifecycle hook: firing order and whether bulk operations trigger hooks differ; review side effects",
@@ -1541,6 +1685,21 @@ defineGroup("orm", [
   client: "T2 client/schema: schema definition and migrations are not name-translatable; manual rewrite required",
   base: "T2 model base: active-record vs data-mapper vs declarative mapping differ fundamentally; manual rewrite required",
   query: "T1 query builder: chaining, eager-loading and generated SQL differ per ORM",
+  find: "T1 find: missing-row behaviour (null vs raise) and eager-loading differ per ORM",
+  create: "T1 create: validation, defaults and returned-instance state differ per ORM",
+  hasMany: "T1 has-many relation: lazy vs eager loading and cascade defaults differ per ORM",
+  belongsTo: "T1 belongs-to relation: foreign-key naming and nullability differ per ORM",
+  hasOne: "T1 has-one relation: uniqueness enforcement and loading differ per ORM",
+  manyToMany: "T1 many-to-many relation: join-table naming and cascade differ per ORM",
+  collection: "T2 collection class: Bookshelf collection semantics have no direct counterpart; manual rewrite required",
+  save: "T1 save: insert-vs-update detection and timestamp handling differ per ORM",
+  forge: "T2 forge: Bookshelf unsaved-instance construction is library-specific; manual rewrite required",
+  field: "T1 field declaration: type, nullability and default semantics differ per ORM",
+  optionalField: "T2 optional field: Pony Optional attribute semantics are library-specific; manual rewrite required",
+  pk: "T1 primary key: generation strategy (serial/uuid/natural) differs per ORM",
+  commit: "T1 commit: flush ordering and session expiry after commit differ per ORM",
+  rollback: "T1 rollback: savepoint vs full-transaction scope differs per ORM",
+  count: "T1 count aggregate: query translation and distinct handling differ per ORM",
 });
 
 // Testing. describe/it/expect names mostly coincide; mocking, fixtures
@@ -1843,9 +2002,27 @@ defineGroup("build", [
     config: "RspackOptions", build: "rspack", pluginType: "RspackPluginInstance",
     dev: "RspackDevServer",
   }),
+  M("rolldown", "typescript", ["rolldown"], {
+    config: "defineConfig", build: "rolldown", dev: "watch",
+    pluginType: "Plugin",
+  }),
+  M("farm", "typescript", ["@farmfe/core"], {
+    config: "defineConfig", build: "build", dev: "start",
+    preview: "preview", pluginType: "JsPlugin", compiler: "Compiler",
+  }),
+  // tsup is CLI-first: defineConfig/build are the whole JS surface,
+  // entry/format options live in config, not exports (unmapped T1).
+  M("tsup", "typescript", ["tsup"], {
+    config: "defineConfig", build: "build",
+  }),
 ], {
   config: "T2 config: bundler config schemas differ fundamentally; manual rewrite required",
   build: "T1 build: plugin/loader ecosystems are not interchangeable by rename",
+  dev: "T2 dev server: HMR protocol, middleware and proxy model differ fundamentally; manual rewrite required",
+  preview: "T1 preview server: static serving, SPA fallback and header defaults differ per tool",
+  pluginType: "T2 plugin type: plugin hook lifecycle differs fundamentally; plugins must be rewritten by hand",
+  bannerPlugin: "T2 banner plugin: webpack-specific plugin; manual rewrite required",
+  compiler: "T2 compiler class: Farm compiler lifecycle is tool-specific; manual rewrite required",
 });
 
 // Mobile UI. Widget/view names map; layout, state and lifecycle models
@@ -2041,11 +2218,131 @@ defineGroup("validation", [
     error: "ValidationError", postLoad: "post_load",
     preLoad: "pre_load", validates: "validates",
   }),
+  M("superstruct", "typescript", ["superstruct"], {
+    string: "string", number: "number", boolean: "boolean",
+    object: "object", array: "array", literal: "literal",
+    enum: "enums", optional: "optional", nullable: "nullable",
+    union: "union", record: "record", tuple: "tuple",
+    validate: "assert", safeValidate: "is", error: "StructError",
+    date: "date", refine: "refine", coerce: "coerce", create: "create",
+    exactType: "type", intersection: "intersection", lazy: "lazy",
+    partial: "partial", assign: "assign", omit: "omit", pick: "pick",
+    any: "any", unknown: "unknown", never: "never", func: "func",
+    instance: "instance", map: "map", set: "set", size: "size",
+    pattern: "pattern", nonempty: "nonempty", defaulted: "defaulted",
+    deprecated: "deprecated", dynamic: "dynamic",
+  }),
+  // class-validator: decorator-per-field model; there is no schema
+  // builder, so string/object/etc stay unmapped against builders (T2
+  // via the is* notes), only validate/error bridge.
+  M("classvalidator", "typescript", ["class-validator"], {
+    validate: "validate", validateSync: "validateSync",
+    error: "ValidationError", isString: "IsString",
+    isNumber: "IsNumber", isBoolean: "IsBoolean",
+    isOptional: "IsOptional", isEnum: "IsEnum", isDate: "IsDate",
+    isArray: "IsArray", isObject: "IsObject", isInt: "IsInt",
+    isEmail: "IsEmail", isUrl: "IsUrl", isNotEmpty: "IsNotEmpty",
+    isUUID: "IsUUID", minLength: "MinLength", maxLength: "MaxLength",
+    min: "Min", max: "Max", validateNested: "ValidateNested",
+    isInstance: "IsInstance",
+  }),
+  // typia: compile-time transformer over TS types; no runtime schema
+  // object exists to rename to a builder (T2), validate/is/assert only.
+  M("typia", "typescript", ["typia"], {
+    validate: "validate", safeValidate: "is", assert: "assert",
+    createIs: "createIs", createAssert: "createAssert",
+    createValidate: "createValidate", stringify: "json.stringify",
+    parseJson: "json.parse", random: "random", application: "application",
+  }),
 ], {
   validate: "T1 validation: throw-vs-return-errors, coercion and error message formats differ",
   string: "T1 schema builder: composition style (chain vs wrap) and defaults differ; arguments carried verbatim",
   schema: "T2 schema syntax: string/JSON-schema definitions have no builder equivalent; manual rewrite required",
   error: "T1 validation errors: issue paths/codes differ; consumers of error shape must be re-checked",
+  number: "T1 schema builder: NaN/Infinity acceptance and coercion defaults differ",
+  boolean: "T1 schema builder: truthy-string coercion defaults differ",
+  object: "T1 schema builder: unknown-key policy (strip/allow/error) differs per library",
+  array: "T1 schema builder: element coercion and tuple-vs-array strictness differ",
+  literal: "T1 literal schema: equality semantics for objects/NaN differ",
+  enum: "T1 enum schema: accepted value set derivation (TS enum vs list) differs",
+  optional: "T1 optional: missing vs undefined vs null acceptance differs per library",
+  nullable: "T1 nullable: null vs undefined acceptance differs per library",
+  union: "T1 union schema: branch selection and error reporting differ per library",
+  record: "T1 record schema: key validation and prototype-key handling differ",
+  tuple: "T1 tuple schema: rest-element and length strictness differ",
+  safeValidate: "T1 safe validate: result shape (boolean vs result object) differs; call sites must be re-checked",
+  coerce: "T2 coercion: coercion rules differ fundamentally and can mask bad input; manual review required",
+  date: "T1 date schema: string-to-Date coercion and invalid-date handling differ",
+  discriminated: "T1 discriminated union: discriminator key handling and error paths differ",
+  refine: "T1 refinement: async support and error message plumbing differ",
+  root: "T2 schema root: namespace/root-class construction differs fundamentally; manual rewrite required",
+  pipe: "T2 pipe composition: valibot pipe actions have no chain equivalent; manual rewrite required",
+  mixed: "T2 mixed schema: yup mixed base is library-specific; manual rewrite required",
+  lazy: "T1 lazy schema: recursion/caching semantics differ per library",
+  compile: "T2 compile: JSON-Schema compilation/caching is ajv-specific; manual rewrite required",
+  addSchema: "T2 add schema: ajv schema registry is library-specific; manual rewrite required",
+  formats: "T2 formats plugin: ajv-formats registration is library-specific; manual rewrite required",
+  client: "T2 validator client: instance options (ajv) have no builder equivalent; manual rewrite required",
+  base: "T2 model base: class-based schema definition differs fundamentally from builders; manual rewrite required",
+  field: "T1 field declaration: default/factory and alias semantics differ per library",
+  config: "T2 model config: library-specific config keys; manual rewrite required",
+  fieldValidator: "T2 field validator: decorator/hook timing is library-specific; manual rewrite required",
+  modelValidator: "T2 model validator: before/after mode semantics are library-specific; manual rewrite required",
+  adapter: "T2 type adapter: pydantic TypeAdapter is library-specific; manual rewrite required",
+  postLoad: "T2 post-load hook: marshmallow hook timing is library-specific; manual rewrite required",
+  preLoad: "T2 pre-load hook: marshmallow hook timing is library-specific; manual rewrite required",
+  validates: "T2 validates decorator: marshmallow field validation hook is library-specific; manual rewrite required",
+  scope: "T2 scope: arktype scope definitions are library-specific; manual rewrite required",
+  match: "T2 match: arktype match cases are library-specific; manual rewrite required",
+  module: "T2 module: arktype module export is library-specific; manual rewrite required",
+  create: "T1 create-with-coercion: default application and unknown-key handling differ",
+  exactType: "T2 exact type: superstruct type() unknown-key rejection is library-specific; manual rewrite required",
+  intersection: "T1 intersection schema: merge/conflict semantics differ per library",
+  partial: "T1 partial schema: deep vs shallow optionality differs",
+  assign: "T2 assign: superstruct schema merging is library-specific; manual rewrite required",
+  omit: "T1 omit keys: key set derivation differs per library",
+  pick: "T1 pick keys: key set derivation differs per library",
+  any: "T1 any schema: acceptance of undefined differs per library",
+  unknown: "T1 unknown schema: acceptance semantics differ per library",
+  never: "T1 never schema: error reporting differs per library",
+  func: "T2 func schema: function-type checking is superstruct-specific; manual rewrite required",
+  instance: "T1 instance schema: prototype-chain checking differs per library",
+  map: "T1 map schema: key/value validation and coercion differ",
+  set: "T1 set schema: element validation differs per library",
+  size: "T2 size refinement: superstruct size() bounds are library-specific; manual rewrite required",
+  pattern: "T2 pattern refinement: superstruct pattern() is library-specific; manual rewrite required",
+  nonempty: "T2 nonempty refinement: superstruct nonempty() is library-specific; manual rewrite required",
+  defaulted: "T2 defaulted: superstruct default application is library-specific; manual rewrite required",
+  deprecated: "T2 deprecated: superstruct deprecated() warning is library-specific; manual rewrite required",
+  dynamic: "T2 dynamic schema: superstruct dynamic() is library-specific; manual rewrite required",
+  validateSync: "T2 validate sync: class-validator sync validation skips async constraints; manual review required",
+  isString: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isNumber: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isBoolean: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isOptional: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isEnum: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isDate: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isArray: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isObject: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isInt: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isEmail: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isUrl: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isNotEmpty: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  isUUID: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  minLength: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  maxLength: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  min: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  max: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  validateNested: "T2 nested validation: class-transformer instance requirement is library-specific; manual rewrite required",
+  isInstance: "T2 decorator validation: per-field decorator model has no builder equivalent; manual rewrite required",
+  assert: "T1 assert validation: thrown error shape differs per library",
+  createIs: "T2 createIs: typia compile-time guard generation is library-specific; manual rewrite required",
+  createAssert: "T2 createAssert: typia compile-time generation is library-specific; manual rewrite required",
+  createValidate: "T2 createValidate: typia compile-time generation is library-specific; manual rewrite required",
+  stringify: "T2 typia json stringify: compile-time serializer is library-specific; manual rewrite required",
+  parseJson: "T2 typia json parse: compile-time validating parser is library-specific; manual rewrite required",
+  random: "T2 typia random: type-driven generation is library-specific; manual rewrite required",
+  application: "T2 typia application: JSON-schema application generation is library-specific; manual rewrite required",
 });
 
 // Dates. Moment/dayjs objects mutable-vs-immutable and plugin models
@@ -2087,10 +2384,52 @@ defineGroup("dates", [
     diff: "diffDays", valid: "isValid",
     fromNow: "relative", range: "range",
   }),
+  M("spacetime", "typescript", ["spacetime"], {
+    parse: "spacetime", format: "d.format", add: "d.add",
+    subtract: "d.subtract", diff: "d.diff", valid: "d.isValid",
+    startOf: "d.startOf", endOf: "d.endOf", fromNow: "d.fromNow",
+    zone: "d.goto", clone: "d.clone", unix: "d.epoch",
+  }),
+  M("jsjoda", "typescript", ["@js-joda/core"], {
+    parse: "LocalDateTime.parse", format: "d.format", add: "d.plus",
+    subtract: "d.minus", type: "LocalDateTime", zone: "ZoneId.of",
+    duration: "Duration", instant: "Instant", localDate: "LocalDate",
+    formatter: "DateTimeFormatter.ofPattern",
+  }),
+  M("chrono", "rust", ["chrono"], {
+    parse: "DateTime.parse_from_rfc3339", format: "d.format",
+    add: "d.checked_add_signed", subtract: "d.checked_sub_signed",
+    type: "DateTime", utc: "Utc", local: "Local", duration: "Duration",
+    unix: "d.timestamp", naive: "NaiveDateTime",
+    parseFormat: "NaiveDateTime.parse_from_str",
+  }),
 ], {
   format: "T1 date format: format tokens differ (moment/dayjs vs date-fns vs luxon); output must be snapshot-checked",
   add: "T1 date arithmetic: DST/month-end clamping and mutability differ per library",
   parse: "T1 date parse: strictness, timezone default and invalid-date handling differ",
+  subtract: "T1 date arithmetic: DST/month-end clamping and mutability differ per library",
+  diff: "T1 date diff: unit rounding and DST handling differ per library",
+  valid: "T1 validity check: invalid-date representation differs per library",
+  type: "T1 date type: timezone awareness carried by the type differs per library",
+  utc: "T1 utc construction: input interpretation (local vs utc fields) differs per library",
+  duration: "T2 duration: duration algebra and ISO-8601 parsing differ fundamentally; manual rewrite required",
+  unix: "T1 unix epoch: seconds vs milliseconds unit differs per library; verify magnitude",
+  clone: "T1 clone: mutability model differs; cloned-instance independence must be re-checked",
+  startOf: "T1 start of unit: week-start and timezone handling differ per library",
+  endOf: "T1 end of unit: inclusive/exclusive boundary differs per library",
+  fromNow: "T1 relative time: locale, thresholds and rounding differ per library",
+  extend: "T2 plugin extend: dayjs plugin registration has no counterpart; manual rewrite required",
+  parseFormat: "T1 parse with format: format tokens and strictness differ per library",
+  isBefore: "T1 comparison: invalid-date comparison behaviour differs per library",
+  isAfter: "T1 comparison: invalid-date comparison behaviour differs per library",
+  interval: "T2 interval: luxon Interval algebra is library-specific; manual rewrite required",
+  zone: "T1 timezone conversion: zone name database and gap/overlap handling differ per library",
+  range: "T2 date range: tempo range generation is library-specific; manual rewrite required",
+  instant: "T2 instant: js-joda Instant epoch semantics are library-specific; manual rewrite required",
+  localDate: "T1 local date type: date-only arithmetic differs per library",
+  formatter: "T2 formatter factory: pattern letter meanings differ fundamentally; manual rewrite required",
+  local: "T1 local timezone type: system-zone resolution differs per library",
+  naive: "T2 naive datetime: timezone-less type has no aware equivalent; manual rewrite required",
 });
 
 // CLI. Decorator (click) vs annotation (typer) vs builder (commander/
@@ -2461,10 +2800,49 @@ defineGroup("query", [
     provider: "Provider", tag: "gql", cache: "cacheExchange",
     subscription: "useSubscription", exchange: "fetchExchange",
   }),
+  M("vuequery", "typescript", ["@tanstack/vue-query"], {
+    query: "useQuery", mutation: "useMutation", client: "QueryClient",
+    provider: "VueQueryPlugin", clientHook: "useQueryClient",
+    invalidate: "queryClient.invalidateQueries",
+    infinite: "useInfiniteQuery", isFetching: "useIsFetching",
+  }),
+  M("sveltequery", "typescript", ["@tanstack/svelte-query"], {
+    query: "createQuery", mutation: "createMutation",
+    client: "QueryClient", provider: "QueryClientProvider",
+    clientHook: "useQueryClient",
+    invalidate: "queryClient.invalidateQueries",
+    infinite: "createInfiniteQuery",
+  }),
+  // Relay: compiler-generated artifacts + normalized store; query
+  // documents are not rename-translatable (tag note T2), only hook
+  // entry points bridge.
+  M("relay", "typescript", ["react-relay", "relay-runtime"], {
+    query: "useLazyLoadQuery", mutation: "useMutation",
+    client: "Environment", provider: "RelayEnvironmentProvider",
+    clientHook: "useRelayEnvironment", tag: "graphql",
+    fragment: "useFragment", subscription: "useSubscription",
+    pagination: "usePaginationFragment", refetch: "useRefetchableFragment",
+    cache: "RecordSource",
+  }),
 ], {
   query: "T1 query hook: cache key, stale/retry and suspense semantics differ per library",
   mutation: "T1 mutation: optimistic update and invalidation models differ",
   cache: "T2 cache: normalized vs key-based cache models differ fundamentally; manual rewrite required",
+  client: "T2 query client: cache/store construction and defaults differ fundamentally; manual rewrite required",
+  provider: "T1 provider: client provisioning and SSR hydration differ per library",
+  clientHook: "T1 client hook: missing-provider behaviour differs per library",
+  invalidate: "T1 invalidation: key matching (exact/prefix) and refetch defaults differ per library",
+  suspenseQuery: "T1 suspense query: throw-on-error and fallback semantics differ per library",
+  infinite: "T1 infinite query: page-param derivation and flattening differ per library",
+  mutationState: "T2 mutation state: tanstack mutation-state subscription is library-specific; manual rewrite required",
+  isFetching: "T1 fetching indicator: filter semantics differ per library",
+  subscription: "T2 subscription: transport, reconnect and cache-update model differ fundamentally; manual rewrite required",
+  tag: "T2 graphql tag: document compilation/codegen differs fundamentally; documents must be rewritten by hand",
+  lazyQuery: "T1 lazy query: trigger/result shape differs per library",
+  fragment: "T2 fragment hook: fragment masking and data-masking rules differ fundamentally; manual rewrite required",
+  exchange: "T2 exchange pipeline: urql exchange composition is library-specific; manual rewrite required",
+  pagination: "T2 pagination fragment: relay connection spec is library-specific; manual rewrite required",
+  refetch: "T2 refetchable fragment: relay refetch semantics are library-specific; manual rewrite required",
 });
 
 // Utility. Bare names (map/filter/get) are generic: shadow protection
@@ -2509,10 +2887,51 @@ defineGroup("utility", [
     sortBy: "sort", keyBy: "objectify", retry: "retry",
     parallel: "parallel", tryit: "tryit",
   }),
+  M("estoolkit", "typescript", ["es-toolkit"], {
+    cloneDeep: "cloneDeep", debounce: "debounce", throttle: "throttle",
+    groupBy: "groupBy", uniq: "uniq", flatten: "flatten", get: "get",
+    set: "set", merge: "merge", pick: "pick", omit: "omit",
+    curry: "curry", chunk: "chunk", sortBy: "sortBy", keyBy: "keyBy",
+    uniqBy: "uniqBy",
+  }),
+  M("remeda", "typescript", ["remeda"], {
+    map: "map", filter: "filter", reduce: "reduce", cloneDeep: "clone",
+    groupBy: "groupBy", uniq: "unique", flatten: "flat", get: "prop",
+    set: "set", merge: "mergeDeep", pick: "pick", omit: "omit",
+    pipe: "pipe", chunk: "chunk", sortBy: "sortBy", keyBy: "indexBy",
+    uniqBy: "uniqueBy",
+  }),
 ], {
   map: "T1 utility: argument order/currying differs (lodash data-first vs ramda data-last); call sites must be re-checked",
   get: "T1 utility get: path syntax and default-value semantics differ",
   cloneDeep: "T1 clone: deep-clone handling of functions/class instances differs",
+  filter: "T1 utility: argument order/currying and iteratee shorthand differ; call sites must be re-checked",
+  reduce: "T1 utility reduce: accumulator/iteratee argument order and initial-value handling differ",
+  debounce: "T1 debounce: leading/trailing/maxWait options differ per library",
+  throttle: "T1 throttle: leading/trailing edge semantics differ per library",
+  groupBy: "T1 groupBy: key coercion (string vs SameValueZero) differs per library",
+  uniq: "T1 uniq: equality semantics (SameValueZero vs deep) differ per library",
+  flatten: "T1 flatten: depth argument and sparse-array handling differ per library",
+  set: "T1 utility set: path syntax, mutation vs copy, and array creation differ",
+  merge: "T1 merge: mutation, array merging and prototype-pollution guards differ per library",
+  pick: "T1 pick: missing-key and inherited-property handling differ",
+  omit: "T1 omit: key matching semantics differ per library",
+  curry: "T1 curry: arity detection and placeholder support differ per library",
+  compose: "T1 compose: right-to-left order is shared, arity/this handling differs",
+  pipe: "T1 pipe: data-first vs function-first argument order differs per library",
+  chunk: "T1 chunk: size validation and remainder handling differ",
+  sortBy: "T1 sortBy: stability, iteratee shorthand and mutation differ per library",
+  keyBy: "T1 keyBy: duplicate-key winner and key coercion differ per library",
+  root: "T2 utility root: lodash/underscore namespace object has no named-export equivalent; manual rewrite required",
+  template: "T2 template: underscore template delimiters/settings are library-specific; manual rewrite required",
+  lens: "T2 lens: ramda lens algebra is library-specific; manual rewrite required",
+  evolve: "T2 evolve: ramda transformation spec is library-specific; manual rewrite required",
+  when: "T2 when: ramda conditional combinator is library-specific; manual rewrite required",
+  unless: "T2 unless: ramda conditional combinator is library-specific; manual rewrite required",
+  retry: "T2 retry: radash retry/backoff options are library-specific; manual rewrite required",
+  parallel: "T2 parallel: radash concurrency limiter is library-specific; manual rewrite required",
+  tryit: "T2 tryit: radash error-tuple wrapper is library-specific; manual rewrite required",
+  uniqBy: "T1 uniqBy: iteratee key equality semantics differ per library",
 });
 
 // Data frames / arrays. Eager (pandas) vs lazy (polars) vs labelled
@@ -4242,4 +4661,576 @@ defineGroup("hashing", [
   randomBytes: "T1 random bytes: CSPRNG source and output type differ per library",
   saltBytes: "T2 pwhash salt bytes constant: parameter sizing is libsodium-specific; manual rewrite required",
   opsLimit: "T2 pwhash ops limit constant: cost parameter scale is libsodium-specific; manual rewrite required",
+});
+
+// ---- MEGACOOK8: markdown/idgen/jwt/featureflags/terminalui/ml/cron/csv ----
+// Same rules as above: identity name = same spelling in target, not T0
+// equivalence (semantics still differ, note says how); a shared concept
+// is a T1 rename for review; a concept only one side has stays verbatim
+// and is reported fw/alias-unmapped with its T2 note. No concept here
+// is claimed exact.
+
+// Markdown processors. Extension/plugin ecosystems, raw-HTML handling
+// and sanitisation are T2 apart; only render/parse entry points and
+// plugin registration names bridge. Output HTML is never identical by
+// rename: snapshot-check it.
+defineGroup("markdown", [
+  M("marked", "typescript", ["marked"], {
+    render: "marked.parse", lexer: "marked.lexer", renderer: "Renderer",
+    use: "marked.use", walkTokens: "marked.walkTokens",
+    setOptions: "marked.setOptions", parseInline: "marked.parseInline",
+  }),
+  M("markdownit", "typescript", ["markdown-it"], {
+    factory: "MarkdownIt", render: "md.render",
+    renderInline: "md.renderInline", use: "md.use", parse: "md.parse",
+    renderer: "md.renderer", setOptions: "md.set",
+    enable: "md.enable", disable: "md.disable",
+  }),
+  // remark is unified: parse/stringify are mdast stages, HTML comes
+  // from remark-html in the plugin chain, not a render() call.
+  M("remark", "typescript", ["remark", "unified"], {
+    factory: "remark", processor: "unified", use: "processor.use",
+    render: "processor.stringify", parse: "processor.parse",
+    run: "processor.run", process: "processor.process",
+    remarkParse: "remarkParse", remarkHtml: "remarkHtml",
+    remarkGfm: "remarkGfm",
+  }),
+  M("micromark", "typescript", ["micromark"], {
+    render: "micromark", parse: "parse", compile: "compile",
+    preprocess: "preprocess", postprocess: "postprocess",
+  }),
+  M("showdown", "typescript", ["showdown"], {
+    factory: "Converter", render: "converter.makeHtml",
+    setOption: "converter.setOption", setFlavor: "converter.setFlavor",
+    getOption: "converter.getOption", extension: "converter.addExtension",
+  }),
+  M("pythonmarkdown", "python", ["markdown"], {
+    render: "markdown.markdown", factory: "Markdown",
+    convert: "md.convert", reset: "md.reset", extension: "Extension",
+  }),
+], {
+  render: "T1 markdown render: dialect (CommonMark/GFM/extensions), raw-HTML passthrough and sanitisation differ; output must be snapshot-checked and sanitised separately",
+  lexer: "T2 markdown lexer: token shapes are marked-specific; manual rewrite required",
+  renderer: "T2 markdown renderer: renderer override model differs fundamentally; manual rewrite required",
+  use: "T2 markdown plugin: plugin/extension API differs fundamentally; extensions must be rewritten by hand",
+  walkTokens: "T2 walk tokens: marked token mutation hook is library-specific; manual rewrite required",
+  setOptions: "T1 markdown options: option names and defaults (breaks, gfm, header ids) differ per library",
+  parseInline: "T1 inline parse: inline-only rendering and link handling differ per library",
+  factory: "T2 markdown factory: processor construction and preset selection differ fundamentally; manual rewrite required",
+  renderInline: "T1 inline render: inline-only rendering and link handling differ per library",
+  parse: "T2 markdown parse: AST/token shapes (mdast vs tokens) differ fundamentally; manual rewrite required",
+  enable: "T2 rule enable: markdown-it rule toggling is library-specific; manual rewrite required",
+  disable: "T2 rule disable: markdown-it rule toggling is library-specific; manual rewrite required",
+  processor: "T2 unified processor: pipeline construction is unified-specific; manual rewrite required",
+  run: "T2 processor run: mdast transform stage is unified-specific; manual rewrite required",
+  process: "T1 process: full parse-transform-stringify pipeline; plugin chain must be rebuilt by hand",
+  remarkParse: "T2 remark-parse plugin: unified plugin wiring is library-specific; manual rewrite required",
+  remarkHtml: "T2 remark-html plugin: sanitisation options are library-specific; manual rewrite required",
+  remarkGfm: "T2 remark-gfm plugin: GFM feature set differs per library; manual rewrite required",
+  compile: "T2 micromark compile: event-stream compilation is library-specific; manual rewrite required",
+  preprocess: "T2 micromark preprocess: chunk preprocessing is library-specific; manual rewrite required",
+  postprocess: "T2 micromark postprocess: chunk postprocessing is library-specific; manual rewrite required",
+  setOption: "T1 markdown option: option names and defaults differ per library",
+  setFlavor: "T2 flavor preset: showdown flavor bundles are library-specific; manual rewrite required",
+  getOption: "T1 markdown get option: option names differ per library",
+  extension: "T2 markdown extension: extension registration model differs fundamentally; manual rewrite required",
+  convert: "T1 markdown convert: instance state reuse/reset semantics differ per library",
+  reset: "T2 markdown reset: python-markdown instance reset is library-specific; manual rewrite required",
+});
+
+// ID generation. Format, length, sortability, entropy source and
+// collision guarantees are T1/T2 apart; an ID minted by one scheme is
+// not parseable by another. generate bridges entry points only.
+defineGroup("idgen", [
+  M("uuid", "typescript", ["uuid"], {
+    generate: "v4", v1: "v1", v3: "v3", v5: "v5", v6: "v6", v7: "v7",
+    parse: "parse", stringify: "stringify", validate: "validate",
+    version: "version", nil: "NIL", max: "MAX",
+  }),
+  M("nanoid", "typescript", ["nanoid"], {
+    generate: "nanoid", customAlphabet: "customAlphabet",
+    customRandom: "customRandom", urlAlphabet: "urlAlphabet",
+  }),
+  M("ulid", "typescript", ["ulid"], {
+    generate: "ulid", monotonic: "monotonicFactory",
+    decodeTime: "decodeTime", encodeTime: "encodeTime",
+    encodeRandom: "encodeRandom", decodeRandom: "decodeRandom",
+  }),
+  M("cuid2", "typescript", ["@paralleldrive/cuid2"], {
+    generate: "createId", init: "init", isCuid: "isCuid",
+    fingerprint: "getFingerprint",
+  }),
+  M("ksuid", "typescript", ["ksuid"], {
+    generate: "KSUID.randomSync", factory: "KSUID", parse: "KSUID.parse",
+    fromParts: "KSUID.fromParts",
+  }),
+  M("shortuuid", "python", ["shortuuid"], {
+    generate: "uuid", encode: "encode", decode: "decode",
+    setAlphabet: "set_alphabet", getAlphabet: "get_alphabet",
+    random: "random",
+  }),
+], {
+  generate: "T1 id generate: format, length, sortability and entropy differ; stored IDs and DB column types must be re-checked",
+  v1: "T2 uuid v1: timestamp+MAC node id leaks host/time; manual review required before any rename",
+  v3: "T2 uuid v3: MD5 namespace hashing is uuid-specific; manual rewrite required",
+  v5: "T2 uuid v5: SHA-1 namespace hashing is uuid-specific; manual rewrite required",
+  v6: "T2 uuid v6: reordered timestamp layout is uuid-specific; manual rewrite required",
+  v7: "T2 uuid v7: unix-ms timestamp layout is uuid-specific; sortability guarantees differ, manual review required",
+  parse: "T2 id parse: accepted formats and error behaviour differ fundamentally; manual rewrite required",
+  stringify: "T2 uuid stringify: byte-array layout is uuid-specific; manual rewrite required",
+  validate: "T1 id validate: accepted versions/formats differ per scheme",
+  version: "T2 uuid version: version extraction is uuid-specific; manual rewrite required",
+  nil: "T2 nil uuid constant: scheme-specific sentinel; manual rewrite required",
+  max: "T2 max uuid constant: scheme-specific sentinel; manual rewrite required",
+  customAlphabet: "T2 custom alphabet: alphabet/length collision maths is nanoid-specific; manual rewrite required",
+  customRandom: "T2 custom random: RNG injection is nanoid-specific; manual rewrite required",
+  urlAlphabet: "T2 url alphabet constant: nanoid-specific; manual rewrite required",
+  monotonic: "T2 monotonic factory: same-ms increment guarantee is ulid-specific; manual rewrite required",
+  decodeTime: "T2 decode time: timestamp extraction layout is ulid-specific; manual rewrite required",
+  encodeTime: "T2 encode time: timestamp encoding layout is ulid-specific; manual rewrite required",
+  encodeRandom: "T2 encode random: randomness encoding is ulid-specific; manual rewrite required",
+  decodeRandom: "T2 decode random: randomness decoding is ulid-specific; manual rewrite required",
+  init: "T2 cuid2 init: length/fingerprint configuration is library-specific; manual rewrite required",
+  isCuid: "T1 id check: accepted format differs per scheme",
+  fingerprint: "T2 fingerprint: cuid2 host fingerprinting is library-specific; manual rewrite required",
+  factory: "T2 ksuid class: instance API is library-specific; manual rewrite required",
+  fromParts: "T2 ksuid fromParts: timestamp/payload assembly is library-specific; manual rewrite required",
+  encode: "T2 shortuuid encode: alphabet encoding of a UUID is library-specific; manual rewrite required",
+  decode: "T2 shortuuid decode: alphabet decoding is library-specific; manual rewrite required",
+  setAlphabet: "T2 set alphabet: global alphabet mutation is shortuuid-specific; manual rewrite required",
+  getAlphabet: "T2 get alphabet: shortuuid-specific; manual rewrite required",
+  random: "T1 random id: length/alphabet/entropy differ per scheme",
+});
+
+// JWT sign/verify. Algorithm allow-lists, key formats (PEM/JWK/oct),
+// claims validation defaults (exp/aud/iss) and error taxonomy are
+// security-critical T1/T2: rename only, then re-audit verification.
+// decode-without-verify must never become an authorization path.
+defineGroup("jwt", [
+  M("jsonwebtoken", "typescript", ["jsonwebtoken"], {
+    sign: "sign", verify: "verify", decode: "decode",
+    error: "JsonWebTokenError", expired: "TokenExpiredError",
+    notBefore: "NotBeforeError",
+  }),
+  M("jose", "typescript", ["jose"], {
+    sign: "SignJWT", verify: "jwtVerify", decode: "decodeJwt",
+    encrypt: "EncryptJWT", decrypt: "jwtDecrypt",
+    generateKey: "generateKeyPair", exportJwk: "exportJWK",
+    importJwk: "importJWK", decodeHeader: "decodeProtectedHeader",
+  }),
+  // PyJWT decode() verifies by default: it is the verify concept, and
+  // there is deliberately no unverified-decode alias here.
+  M("pyjwt", "python", ["jwt"], {
+    sign: "jwt.encode", verify: "jwt.decode",
+    error: "InvalidTokenError", expired: "ExpiredSignatureError",
+    decodeHeader: "jwt.get_unverified_header",
+    decodeClaims: "jwt.get_unverified_claims",
+  }),
+  M("golangjwt", "go", ["github.com/golang-jwt/jwt/v5"], {
+    sign: "token.SignedString", verify: "jwt.Parse",
+    parseClaims: "jwt.ParseWithClaims", newToken: "jwt.NewWithClaims",
+    claims: "jwt.MapClaims", method: "jwt.SigningMethodHS256",
+    expired: "jwt.ErrTokenExpired", parser: "jwt.NewParser",
+  }),
+  M("jjwt", "java", ["io.jsonwebtoken"], {
+    sign: "signWith", verify: "parseSignedClaims", builder: "Jwts.builder",
+    parser: "Jwts.parser", compact: "compact",
+  }),
+  // firebase/php-jwt (ruby jwt gem also imports as "jwt", colliding
+  // with PyJWT's import source in this table: identity rewrite).
+  M("firebasejwt", "php", ["Firebase\\JWT\\JWT"], {
+    sign: "JWT.encode", verify: "JWT.decode", key: "Key",
+    error: "SignatureInvalidException", expired: "ExpiredException",
+  }),
+], {
+  sign: "T2 jwt sign: algorithm selection, key format and header/claims assembly differ fundamentally; manual rewrite and security review required",
+  verify: "T1 jwt verify: algorithm allow-list and exp/aud/iss validation defaults differ; security review required, not rename-only",
+  decode: "T2 jwt decode: unverified decoding must never authorize; manual review required",
+  error: "T1 jwt errors: error taxonomy differs; catch sites must be re-checked",
+  expired: "T1 token expired: clock-skew tolerance and error shape differ per library",
+  notBefore: "T2 not-before error: jsonwebtoken-specific; manual rewrite required",
+  encrypt: "T2 jwe encrypt: JWE content-encryption model is jose-specific here; manual rewrite required",
+  decrypt: "T2 jwe decrypt: JWE decryption model is jose-specific here; manual rewrite required",
+  generateKey: "T2 key generation: key type/extractability defaults differ fundamentally; manual rewrite required",
+  exportJwk: "T2 export JWK: key export format is jose-specific here; manual rewrite required",
+  importJwk: "T2 import JWK: key import validation is jose-specific here; manual rewrite required",
+  decodeHeader: "T2 decode header: unverified header access must never authorize; manual review required",
+  decodeClaims: "T2 unverified claims: must never authorize; manual review required",
+  parseClaims: "T1 parse with claims: claims type binding and validation options differ",
+  newToken: "T2 new token: golang-jwt token construction is library-specific; manual rewrite required",
+  claims: "T1 claims map: numeric-date handling and claim name conventions differ",
+  method: "T2 signing method constant: algorithm registry is library-specific; manual rewrite required",
+  parser: "T2 jwt parser: parser option model differs fundamentally; manual rewrite required",
+  builder: "T2 jwt builder: jjwt builder chain is library-specific; manual rewrite required",
+  compact: "T2 compact serialization: jjwt builder terminal call is library-specific; manual rewrite required",
+  key: "T2 jwt key object: firebase/php-jwt Key wrapper is library-specific; manual rewrite required",
+});
+
+// Feature flags. Targeting context shape, evaluation defaults on
+// provider outage, streaming vs polling and exposure logging are
+// T1/T2 apart; evaluate/client entry points only bridge.
+defineGroup("featureflags", [
+  M("launchdarkly", "typescript", ["@launchdarkly/node-server-sdk"], {
+    client: "init", evaluate: "client.variation",
+    boolVariation: "client.boolVariation",
+    stringVariation: "client.stringVariation",
+    numberVariation: "client.numberVariation",
+    jsonVariation: "client.jsonVariation",
+    allFlags: "client.allFlagsState", identify: "client.identify",
+    track: "client.track", close: "client.close",
+    waitForInit: "client.waitForInitialization",
+  }),
+  M("growthbook", "typescript", ["@growthbook/growthbook"], {
+    client: "GrowthBook", evaluate: "gb.evalFeature", isOn: "gb.isOn",
+    getFeatureValue: "gb.getFeatureValue",
+    setAttributes: "gb.setAttributes", loadFeatures: "gb.loadFeatures",
+    setFeatures: "gb.setFeatures", destroy: "gb.destroy",
+  }),
+  M("unleash", "typescript", ["unleash-client"], {
+    client: "initialize", evaluate: "unleash.isEnabled",
+    getVariant: "unleash.getVariant", destroy: "unleash.destroy",
+    count: "unleash.count", countVariant: "unleash.countVariant",
+  }),
+  M("openfeature", "typescript", ["@openfeature/server-sdk"], {
+    client: "OpenFeature.getClient", evaluate: "client.getBooleanValue",
+    stringValue: "client.getStringValue",
+    numberValue: "client.getNumberValue",
+    objectValue: "client.getObjectValue",
+    setProvider: "OpenFeature.setProvider",
+    setContext: "OpenFeature.setContext",
+    addHooks: "OpenFeature.addHooks",
+  }),
+  M("splitio", "typescript", ["@splitsoftware/splitio"], {
+    factory: "SplitFactory", client: "factory.client",
+    evaluate: "client.getTreatment",
+    treatments: "client.getTreatments", track: "client.track",
+    destroy: "client.destroy", manager: "factory.manager",
+  }),
+  M("configcat", "typescript", ["@configcat/sdk"], {
+    client: "getClient", evaluate: "client.getValueAsync",
+    forceRefresh: "client.forceRefreshAsync", dispose: "client.dispose",
+    waitForReady: "client.waitForReady",
+    getAllKeys: "client.getAllKeysAsync",
+  }),
+], {
+  client: "T2 flag client: provider config, polling/streaming and offline behaviour differ fundamentally; manual rewrite required",
+  evaluate: "T1 flag evaluate: context shape, fallback/default on outage and exposure logging differ per provider; review defaults",
+  boolVariation: "T1 bool variation: context shape and fallback differ per provider",
+  stringVariation: "T1 string variation: context shape and fallback differ per provider",
+  numberVariation: "T1 number variation: context shape and fallback differ per provider",
+  jsonVariation: "T1 json variation: context shape and fallback differ per provider",
+  allFlags: "T2 all flags state: bulk evaluation snapshot model is provider-specific; manual rewrite required",
+  identify: "T2 identify: context registration/anonymous handling is provider-specific; manual rewrite required",
+  track: "T1 flag track: event/metric semantics and attribution differ per provider",
+  close: "T1 flag client close: flush-on-shutdown behaviour differs per provider",
+  waitForInit: "T2 wait for init: readiness signalling is provider-specific; manual rewrite required",
+  isOn: "T1 flag is-on: context shape and fallback differ per provider",
+  getFeatureValue: "T1 feature value: context shape and fallback differ per provider",
+  setAttributes: "T1 set attributes: targeting attribute vocabulary differs per provider",
+  loadFeatures: "T2 load features: feature payload fetching/caching is provider-specific; manual rewrite required",
+  setFeatures: "T2 set features: local feature injection is provider-specific; manual rewrite required",
+  destroy: "T1 flag destroy: flush/teardown behaviour differs per provider",
+  getVariant: "T1 get variant: variant payload shape and fallback differ per provider",
+  count: "T2 count metric: unleash impact metrics are provider-specific; manual rewrite required",
+  countVariant: "T2 count variant: unleash impact metrics are provider-specific; manual rewrite required",
+  stringValue: "T1 string flag value: context shape and fallback differ per provider",
+  numberValue: "T1 number flag value: context shape and fallback differ per provider",
+  objectValue: "T1 object flag value: context shape and fallback differ per provider",
+  setProvider: "T2 set provider: OpenFeature provider registration is library-specific; manual rewrite required",
+  setContext: "T1 set context: context merging/scoping differs per provider",
+  addHooks: "T2 flag hooks: OpenFeature hook lifecycle is library-specific; manual rewrite required",
+  factory: "T2 flag factory: split factory config is provider-specific; manual rewrite required",
+  treatments: "T1 treatments: bulk evaluation context/fallback differ per provider",
+  manager: "T2 flag manager: split manager API is provider-specific; manual rewrite required",
+  forceRefresh: "T2 force refresh: config refresh model is provider-specific; manual rewrite required",
+  dispose: "T1 flag dispose: flush/teardown behaviour differs per provider",
+  waitForReady: "T2 wait for ready: readiness signalling is provider-specific; manual rewrite required",
+  getAllKeys: "T2 get all keys: key enumeration is provider-specific; manual rewrite required",
+});
+
+// Terminal UIs. Rendering model (React reconciler vs widget tree vs
+// Elm update loop vs immediate-mode draw), input handling and layout
+// are T2 apart; run/box/text/list entry points only bridge.
+defineGroup("terminalui", [
+  M("ink", "typescript", ["ink"], {
+    run: "render", box: "Box", text: "Text", useInput: "useInput",
+    useApp: "useApp", useStdout: "useStdout", static: "Static",
+    spacer: "Spacer", newline: "Newline", useFocus: "useFocus",
+  }),
+  M("blessed", "typescript", ["blessed"], {
+    screen: "blessed.screen", box: "blessed.box", text: "blessed.text",
+    list: "blessed.list", form: "blessed.form", key: "screen.key",
+    run: "screen.render", destroy: "screen.destroy",
+  }),
+  M("textual", "python", ["textual"], {
+    app: "App", compose: "compose", widget: "Widget", static: "Static",
+    button: "Button", input: "Input", header: "Header",
+    footer: "Footer", run: "app.run", screen: "Screen",
+    listView: "ListView",
+  }),
+  M("bubbletea", "go", ["github.com/charmbracelet/bubbletea"], {
+    program: "tea.NewProgram", model: "tea.Model", cmd: "tea.Cmd",
+    msg: "tea.Msg", run: "program.Run", quit: "tea.Quit",
+    batch: "tea.Batch", tick: "tea.Tick", sequence: "tea.Sequence",
+  }),
+  M("ratatui", "rust", ["ratatui"], {
+    terminal: "Terminal", frame: "Frame", widget: "Widget",
+    block: "Block", text: "Paragraph", list: "List", table: "Table",
+    layout: "Layout", run: "terminal.draw", gauge: "Gauge",
+    tabs: "Tabs", scrollbar: "Scrollbar",
+  }),
+  M("tview", "go", ["github.com/rivo/tview"], {
+    app: "tview.NewApplication", box: "tview.NewBox",
+    text: "tview.NewTextView", list: "tview.NewList",
+    form: "tview.NewForm", run: "app.Run", draw: "app.Draw",
+    table: "tview.NewTable", flex: "tview.NewFlex",
+    pages: "tview.NewPages", stop: "app.Stop",
+  }),
+], {
+  run: "T2 tui run: event-loop/render ownership differs fundamentally; manual rewrite of the main loop required",
+  box: "T1 tui box: layout (flex vs absolute) and border/style props differ per library",
+  text: "T1 tui text: wrapping, styling markup and width measurement differ per library",
+  useInput: "T2 useInput hook: ink input hook is library-specific; manual rewrite required",
+  useApp: "T2 useApp hook: ink app hook is library-specific; manual rewrite required",
+  useStdout: "T2 useStdout hook: ink stdout hook is library-specific; manual rewrite required",
+  static: "T2 static region: ink/textual static rendering model is library-specific; manual rewrite required",
+  spacer: "T2 spacer: ink flex spacer is library-specific; manual rewrite required",
+  newline: "T2 newline: ink newline component is library-specific; manual rewrite required",
+  useFocus: "T2 useFocus hook: ink focus management is library-specific; manual rewrite required",
+  screen: "T2 tui screen: screen ownership/alternate-screen handling differs fundamentally; manual rewrite required",
+  list: "T1 tui list: selection, scrolling and keybindings differ per library",
+  form: "T2 tui form: form focus/submit model differs fundamentally; manual rewrite required",
+  key: "T2 key binding: key name vocabulary and handler registration differ fundamentally; manual rewrite required",
+  destroy: "T1 tui destroy: terminal restore behaviour differs per library",
+  app: "T2 tui app: application class/lifecycle differs fundamentally; manual rewrite required",
+  compose: "T2 compose: textual widget composition is library-specific; manual rewrite required",
+  widget: "T2 widget base: widget lifecycle/render contract differs fundamentally; manual rewrite required",
+  button: "T1 tui button: activation keys and styling differ per library",
+  input: "T1 tui input: editing keys, validation and masking differ per library",
+  header: "T2 header widget: textual header is library-specific; manual rewrite required",
+  footer: "T2 footer widget: textual footer/key display is library-specific; manual rewrite required",
+  listView: "T2 list view: textual ListView is library-specific; manual rewrite required",
+  program: "T2 tea program: bubbletea program construction is library-specific; manual rewrite required",
+  model: "T2 tea model: Elm model interface is bubbletea-specific; manual rewrite required",
+  cmd: "T2 tea cmd: command/effect model is bubbletea-specific; manual rewrite required",
+  msg: "T2 tea msg: message model is bubbletea-specific; manual rewrite required",
+  quit: "T1 tui quit: shutdown/cleanup sequencing differs per library",
+  batch: "T2 tea batch: command batching is bubbletea-specific; manual rewrite required",
+  tick: "T2 tea tick: timer command is bubbletea-specific; manual rewrite required",
+  sequence: "T2 tea sequence: command sequencing is bubbletea-specific; manual rewrite required",
+  terminal: "T2 ratatui terminal: backend/buffer ownership is library-specific; manual rewrite required",
+  frame: "T2 ratatui frame: draw-frame API is library-specific; manual rewrite required",
+  block: "T2 ratatui block: border/title widget is library-specific; manual rewrite required",
+  table: "T1 tui table: column sizing, selection and styling differ per library",
+  layout: "T2 tui layout: constraint solver differs fundamentally; manual rewrite required",
+  gauge: "T2 gauge widget: ratatui gauge is library-specific; manual rewrite required",
+  tabs: "T2 tabs widget: ratatui tabs are library-specific; manual rewrite required",
+  scrollbar: "T2 scrollbar widget: ratatui scrollbar is library-specific; manual rewrite required",
+  draw: "T1 tui draw: redraw scheduling/thread-safety differs per library",
+  flex: "T2 flex container: tview flex layout is library-specific; manual rewrite required",
+  pages: "T2 pages container: tview page switching is library-specific; manual rewrite required",
+  stop: "T1 tui stop: terminal restore behaviour differs per library",
+});
+
+// ML libraries (python). Estimator vs nn.Module vs Keras model are
+// T2 apart; fit/predict entry points bridge for the estimator-shaped
+// libraries only, pytorch training loops stay manual.
+defineGroup("ml", [
+  M("scikitlearn", "python", ["sklearn"], {
+    model: "BaseEstimator", fit: "model.fit", predict: "model.predict",
+    transform: "model.transform", score: "model.score",
+    pipeline: "Pipeline", scaler: "StandardScaler",
+    split: "train_test_split", crossVal: "cross_val_score",
+    gridSearch: "GridSearchCV",
+  }),
+  M("pytorch", "python", ["torch"], {
+    model: "nn.Module", tensor: "torch.tensor", optimizer: "Adam",
+    loss: "nn.CrossEntropyLoss", trainMode: "model.train",
+    evalMode: "model.eval", save: "torch.save", load: "torch.load",
+    device: "torch.device", noGrad: "torch.no_grad",
+    dataloader: "DataLoader", dataset: "Dataset",
+  }),
+  M("tensorflow", "python", ["tensorflow"], {
+    model: "tf.keras.Model", sequential: "Sequential", dense: "Dense",
+    compile: "model.compile", fit: "model.fit", predict: "model.predict",
+    evaluate: "model.evaluate", tensor: "tf.constant",
+    variable: "tf.Variable", save: "model.save",
+  }),
+  M("keras", "python", ["keras"], {
+    model: "Model", sequential: "Sequential", dense: "Dense",
+    compile: "model.compile", fit: "model.fit", predict: "model.predict",
+    evaluate: "model.evaluate", input: "Input",
+    earlyStopping: "EarlyStopping", save: "model.save",
+  }),
+  M("xgboost", "python", ["xgboost"], {
+    model: "XGBModel", classifier: "XGBClassifier",
+    regressor: "XGBRegressor", fit: "model.fit",
+    predict: "model.predict", train: "xgb.train", dmatrix: "DMatrix",
+    save: "model.save_model", load: "model.load_model",
+  }),
+  M("lightgbm", "python", ["lightgbm"], {
+    model: "LGBMModel", classifier: "LGBMClassifier",
+    regressor: "LGBMRegressor", fit: "model.fit",
+    predict: "model.predict", train: "lgb.train", dataset: "Dataset",
+    save: "model.save_model", load: "model.load_model",
+  }),
+], {
+  model: "T2 ml model base: estimator vs nn.Module vs Keras model differ fundamentally; manual rewrite required",
+  fit: "T1 ml fit: hyperparameter names, validation splitting and early-stopping defaults differ per library",
+  predict: "T1 ml predict: output shape (labels vs probabilities) and batching differ per library",
+  transform: "T2 ml transform: sklearn transformer protocol is library-specific; manual rewrite required",
+  score: "T2 ml score: sklearn scorer defaults are library-specific; manual rewrite required",
+  pipeline: "T2 ml pipeline: sklearn pipeline composition is library-specific; manual rewrite required",
+  scaler: "T2 standard scaler: sklearn preprocessing is library-specific; manual rewrite required",
+  split: "T1 train/test split: shuffle/stratify defaults differ per library",
+  crossVal: "T2 cross-validation: sklearn CV splitters/scorers are library-specific; manual rewrite required",
+  gridSearch: "T2 grid search: sklearn search protocol is library-specific; manual rewrite required",
+  tensor: "T2 tensor: dtype/device/autograd semantics differ fundamentally; manual rewrite required",
+  optimizer: "T2 optimizer: parameter groups and LR schedule wiring differ fundamentally; manual rewrite required",
+  loss: "T1 loss: reduction and label-format expectations differ per library",
+  trainMode: "T2 train mode: pytorch module mode switching is library-specific; manual rewrite required",
+  evalMode: "T2 eval mode: pytorch module mode switching is library-specific; manual rewrite required",
+  save: "T2 ml save: serialisation format is library-specific and not portable; manual rewrite required",
+  load: "T2 ml load: serialisation format and unsafe-deserialisation risk differ fundamentally; manual rewrite required",
+  device: "T2 device placement: pytorch device model is library-specific; manual rewrite required",
+  noGrad: "T2 no-grad: autograd disabling is pytorch-specific; manual rewrite required",
+  dataloader: "T2 dataloader: batching/shuffling/worker model differs fundamentally; manual rewrite required",
+  dataset: "T2 dataset: dataset protocol differs fundamentally; manual rewrite required",
+  sequential: "T1 sequential model: layer stacking semantics differ per library",
+  dense: "T1 dense layer: initializer/activation defaults differ per library",
+  compile: "T2 ml compile: optimizer/loss/metric wiring differs fundamentally; manual rewrite required",
+  evaluate: "T1 ml evaluate: metric aggregation and return shape differ per library",
+  variable: "T2 tf variable: tensorflow variable semantics are library-specific; manual rewrite required",
+  input: "T1 input layer: shape/dtype declaration differs per library",
+  earlyStopping: "T1 early stopping: monitor/patience/restore defaults differ per library",
+  classifier: "T1 classifier: hyperparameter names and class-weight handling differ per library",
+  regressor: "T1 regressor: hyperparameter names and objective defaults differ per library",
+  train: "T2 ml train: native training API and eval-set wiring differ fundamentally; manual rewrite required",
+  dmatrix: "T2 dmatrix: xgboost data container is library-specific; manual rewrite required",
+});
+
+// Scheduling/cron. Expression dialect (5 vs 6 fields, seconds, ?/L/W),
+// timezone/DST handling, missed-run policy and persistence are T2
+// apart; schedule/start/stop entry points only bridge.
+defineGroup("cron", [
+  M("nodecron", "typescript", ["node-cron"], {
+    schedule: "cron.schedule", validate: "cron.validate",
+    getTasks: "cron.getTasks",
+  }),
+  M("croner", "typescript", ["croner"], {
+    schedule: "Cron", nextRun: "job.nextRun", stop: "job.stop",
+    pause: "job.pause", resume: "job.resume", trigger: "job.trigger",
+    isRunning: "job.isRunning",
+  }),
+  M("apscheduler", "python", ["apscheduler"], {
+    scheduler: "BackgroundScheduler", schedule: "scheduler.add_job",
+    start: "scheduler.start", shutdown: "scheduler.shutdown",
+    cronTrigger: "CronTrigger", intervalTrigger: "IntervalTrigger",
+    pause: "scheduler.pause_job", resume: "scheduler.resume_job",
+    remove: "scheduler.remove_job",
+  }),
+  M("quartz", "java", ["org.quartz"], {
+    scheduler: "StdSchedulerFactory", schedule: "scheduler.scheduleJob",
+    start: "scheduler.start", shutdown: "scheduler.shutdown",
+    jobBuilder: "JobBuilder", triggerBuilder: "TriggerBuilder",
+    cronSchedule: "CronScheduleBuilder", pause: "scheduler.pauseJob",
+    resume: "scheduler.resumeJob", deleteJob: "scheduler.deleteJob",
+  }),
+  M("robfigcron", "go", ["github.com/robfig/cron/v3"], {
+    scheduler: "cron.New", schedule: "c.AddFunc", addJob: "c.AddJob",
+    start: "c.Start", stop: "c.Stop", parser: "cron.NewParser",
+    entry: "c.Entry", remove: "c.Remove",
+  }),
+  M("schedulepy", "python", ["schedule"], {
+    schedule: "schedule.every", runPending: "schedule.run_pending",
+    runAll: "schedule.run_all", clear: "schedule.clear",
+    cancel: "schedule.cancel_job", nextRun: "schedule.next_run",
+  }),
+], {
+  schedule: "T2 cron schedule: expression dialect, timezone/DST and missed-run policy differ fundamentally; manual rewrite and schedule audit required",
+  validate: "T1 cron validate: accepted expression dialect differs per library",
+  getTasks: "T2 get tasks: node-cron task registry is library-specific; manual rewrite required",
+  nextRun: "T1 next run: timezone/DST computation differs per library",
+  stop: "T1 cron stop: in-flight job handling differs per library",
+  pause: "T1 cron pause: missed-run behaviour on resume differs per library",
+  resume: "T1 cron resume: missed-run behaviour differs per library",
+  trigger: "T2 cron trigger: manual-fire semantics are library-specific; manual rewrite required",
+  isRunning: "T1 is-running check: state model differs per library",
+  scheduler: "T2 scheduler: persistence, clustering and executor model differ fundamentally; manual rewrite required",
+  start: "T1 scheduler start: startup misfire handling differs per library",
+  shutdown: "T1 scheduler shutdown: wait-for-jobs behaviour differs per library",
+  cronTrigger: "T2 cron trigger class: apscheduler trigger model is library-specific; manual rewrite required",
+  intervalTrigger: "T2 interval trigger: apscheduler trigger model is library-specific; manual rewrite required",
+  remove: "T1 remove job: unknown-job error behaviour differs per library",
+  jobBuilder: "T2 job builder: quartz job-detail model is library-specific; manual rewrite required",
+  triggerBuilder: "T2 trigger builder: quartz trigger model is library-specific; manual rewrite required",
+  cronSchedule: "T2 cron schedule builder: quartz expression dialect is library-specific; manual rewrite required",
+  deleteJob: "T1 delete job: trigger cleanup behaviour differs per library",
+  addJob: "T2 add job: robfig Job interface is library-specific; manual rewrite required",
+  parser: "T2 cron parser: robfig parser options/descriptors are library-specific; manual rewrite required",
+  entry: "T2 cron entry: robfig entry inspection is library-specific; manual rewrite required",
+  runPending: "T2 run pending: schedule polling loop is library-specific; manual rewrite required",
+  runAll: "T2 run all: schedule run-all semantics are library-specific; manual rewrite required",
+  clear: "T2 clear jobs: schedule registry clearing is library-specific; manual rewrite required",
+  cancel: "T1 cancel job: unknown-job behaviour differs per library",
+});
+
+// CSV parse/format. Streaming vs whole-string, header handling, quote/
+// escape rules, type coercion and error recovery are T1/T2 apart;
+// parse/format entry points only bridge. Identity parse->parse is
+// same spelling, not same semantics.
+defineGroup("csv", [
+  M("papaparse", "typescript", ["papaparse"], {
+    parse: "Papa.parse", format: "Papa.unparse",
+    parseRemote: "Papa.parseRemote", abort: "parser.abort",
+  }),
+  M("csvparse", "typescript", ["csv-parse"], {
+    parse: "parse", parser: "Parser",
+  }),
+  M("fastcsv", "typescript", ["@fast-csv/parse", "@fast-csv/format"], {
+    parse: "parse", parseString: "parseString", parseFile: "parseFile",
+    format: "format", write: "write", writeToString: "writeToString",
+    writeToPath: "writeToPath",
+  }),
+  M("d3dsv", "typescript", ["d3-dsv"], {
+    parse: "csvParse", format: "csvFormat", parseRows: "csvParseRows",
+    formatRows: "csvFormatRows", autoType: "autoType",
+    tsvParse: "tsvParse", tsvFormat: "tsvFormat",
+  }),
+  M("pycsv", "python", ["csv"], {
+    parse: "csv.reader", format: "csv.writer", dictReader: "csv.DictReader",
+    dictWriter: "csv.DictWriter", registerDialect: "csv.register_dialect",
+    fieldSizeLimit: "csv.field_size_limit", sniffer: "csv.Sniffer",
+  }),
+  M("encodingcsv", "go", ["encoding/csv"], {
+    parse: "csv.NewReader", format: "csv.NewWriter",
+    readAll: "reader.ReadAll", writeAll: "writer.WriteAll",
+    read: "reader.Read", write: "writer.Write", flush: "writer.Flush",
+  }),
+], {
+  parse: "T1 csv parse: streaming vs whole-string, header handling, quote/escape rules and type coercion differ; row shape must be re-checked",
+  format: "T1 csv format: quoting policy, delimiter and line terminator defaults differ per library",
+  parseRemote: "T2 parse remote: papaparse download/worker model is library-specific; manual rewrite required",
+  abort: "T2 parser abort: papaparse abort handle is library-specific; manual rewrite required",
+  parser: "T2 csv parser class: stream parser lifecycle differs fundamentally; manual rewrite required",
+  parseString: "T1 parse string: header handling and type coercion differ per library",
+  parseFile: "T1 parse file: encoding and error handling differ per library",
+  write: "T1 csv write: quoting policy and stream lifecycle differ per library",
+  writeToString: "T1 write to string: quoting policy and header handling differ per library",
+  writeToPath: "T1 write to path: encoding and overwrite behaviour differ per library",
+  parseRows: "T1 parse rows: headerless row shape differs per library",
+  formatRows: "T1 format rows: quoting policy differs per library",
+  autoType: "T2 auto type: d3-dsv type inference is library-specific; manual rewrite required",
+  tsvParse: "T1 tsv parse: header handling and type coercion differ per library",
+  tsvFormat: "T1 tsv format: quoting policy differs per library",
+  dictReader: "T2 dict reader: python csv DictReader restkey/restval semantics are library-specific; manual rewrite required",
+  dictWriter: "T2 dict writer: python csv DictWriter extrasaction semantics are library-specific; manual rewrite required",
+  registerDialect: "T2 register dialect: python csv dialect registry is library-specific; manual rewrite required",
+  fieldSizeLimit: "T2 field size limit: python csv global limit is library-specific; manual rewrite required",
+  sniffer: "T2 csv sniffer: python csv dialect sniffing is library-specific; manual rewrite required",
+  readAll: "T1 read all rows: error recovery and record shape differ per library",
+  writeAll: "T1 write all rows: quoting policy and flush behaviour differ per library",
+  read: "T1 read record: EOF/error signalling differs per library",
+  write: "T1 write record: quoting policy and buffering differ per library",
+  flush: "T1 csv flush: buffering model differs per library",
 });
