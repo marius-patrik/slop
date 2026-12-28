@@ -276,3 +276,57 @@ they translate to/from every other registered language through the IR.
   C/C++ with gcc/g++ when present (round-trip and Python->C/C++ programs,
   stdout asserted). **Zig emit is not compile-verified** — no zig compiler
   in the dev environment; it is textually tested only.
+
+## Dart / Scala presets (2026-12-28)
+
+Hand presets sharing one core: `src/langs/dart-scala.ts`, thin configs in
+`src/langs/dart.ts` / `src/langs/scala.ts`. Registered as `lang/dart`
+(`.dart`) and `lang/scala` (`.scala .sc`), so they translate to/from every
+other registered language through the IR (20 languages total). Emit targets
+idiomatic Dart and Scala 3 top-level `def`s (no wrapper object).
+
+- **Semantics (both):** `wrap / trunc / strict-bool / null / utf16 /
+  future / gc` — identical blocks, so Dart↔Scala reports no semantics
+  delta. Width is not in the schema: Dart `int` is signed 64-bit, Scala
+  `Int` is 32-bit (`Long` 64-bit), so overflow points differ. Dart integer
+  division is `~/` (truncates, IR `//`); Dart `/` always yields `double`,
+  so emitting IR `/` as Dart `/` is T1 `dart/float-division`. Dart `%` is
+  Euclidean, Scala `%` truncating remainder: T1 `<lang>/modulo`.
+- **Lift subset:** imports (`show`/`hide`/`as`, Scala braces/wildcard),
+  classes + `case class` -> struct fields (primary-ctor/`this.x` params
+  included), methods/getters -> `Class_method(self, ...)` fns with
+  `this.x`/bare-field/sibling-call rewriting, statics/object members ->
+  `Class_member`/`Object_member`, enums (Dart + Scala 3 `case`), typedef /
+  type alias, functions (arrow/`=>`, defaults, Dart named/optional params
+  positional-ised T1, Scala currying flattened T1), `var`/`final`/`const`
+  and `val`/`var`, `if/else`, `while`, Dart C-style + for-in `for`, Scala
+  `for (x <- xs)`, `0 until/to n`, `xs.foreach`, `return`, `break`/
+  `continue` (Dart), arrays/maps/set literals (set T1 -> array),
+  `List/Map/Set/Option` types, Dart `T?` nullable, string interpolation
+  (`$x`, `${...}`, Scala `s`/`f` strings, raw + triple-quoted), lambdas
+  (typed/untyped, Scala brace lambda), `print`/`println` -> `print`,
+  `xs.length` -> `len(xs)`, `toString/toInt/toDouble` -> `str/int/float`,
+  `getOrElse` -> `??`, `is`/`as` <-> `isInstanceOf`/`asInstanceOf`,
+  Scala infix calls, `::` cons, `->` pairs.
+- **Emit:** `_main`/parameterless `main` -> Dart `void main()` / Scala
+  `def main(args: Array[String]): Unit`; struct -> Dart class with
+  `this.`-ctor / Scala `class Name(val x: T, ...)`; index -> Dart `xs[i]`
+  / Scala `xs(i)` (T1 `scala/index-apply`); multi-arg `print` joined into
+  one interpolated string (T1). Round-trip `lift -> emit -> lift` IR hash
+  is stable for the tested subset in both languages.
+- **T2 (refused, never silent):** Dart async/await + generators, mixins
+  (declaration and `with`), cascade `..`, extension methods, factory/
+  redirecting constructors, records, collection if/for/spread, switch,
+  try/catch, ternary; Scala implicits/`given`/`using` + context bounds,
+  macros/`inline`/quoted, traits (with or without implementation),
+  extension methods, opaque types, `match`, pattern bindings,
+  placeholder lambdas, for-yield/multiple generators/guards, if-as-
+  expression, enum payloads; async IR and `break`/`continue` on Scala
+  emit. `--allow-lossy` emits anyway with the T2 entries kept.
+- **Known gaps:** no type checking; inheritance/`implements`/`derives`/
+  annotations/sealed-abstract modifiers dropped with T1 entries; field
+  initializers dropped (T1, IR struct fields have no defaults); untyped
+  params/fields emit as `dynamic`/`Any`; Scala indentation-based bodies
+  (no braces) only lift as a single statement; nested block comments and
+  Dart adjacent-string concatenation are not handled (parse refusal, T2);
+  emitted code is textually tested only — no Dart/Scala compiler was run.
