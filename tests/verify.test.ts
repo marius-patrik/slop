@@ -66,8 +66,8 @@ describe("compileCheck", () => {
   });
 
   test("unknown language: skipped with spec list", async () => {
-    // cobol has a spec now (all 93 presets do); use a non-preset
-    const r = await compileCheck("whatever", "brainfuck");
+    // all 455 presets have specs now; use a non-preset
+    const r = await compileCheck("whatever", "not-a-real-language-xyz");
     expect(r.status).toBe("skipped");
     expect(r.reason).toContain("no toolchain spec");
   });
