@@ -20,3 +20,4 @@ import "./perl";
 import "./julia";
 import "./ocaml";
 import "./proof";
+import "./misc";
