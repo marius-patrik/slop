@@ -26,8 +26,18 @@ export function exprStr(e: Expr, o: {
   recurse?: (e: Expr) => string;
 }): string {
   const self = (x: Expr): string => o.recurse ? o.recurse(x) : exprStr(x, o);
+  // Object/callee position: lambda, unary, await and numeric literals
+  // must be parenthesised ((x) => x)(1), (-5).toString(), (await f)() —
+  // unparenthesised they reparse as a different expression or not at all.
+  const obj = (x: Expr): string =>
+    ["lambda", "unary", "await", "int", "float"].includes(x.kind) ? `(${self(x)})` : self(x);
   switch (e.kind) {
-    case "int": case "float": return String(e.value);
+    case "int": return String(e.value);
+    case "float":
+      // keep the float type visible: 5.0, not 5 (Python print/type, Java
+      // double contexts); exponent forms already read as floats
+      return Number.isInteger(e.value) && Math.abs(e.value) < 1e21
+        ? `${e.value}.0` : String(e.value);
     case "bool": return e.value ? o.trueLit : o.falseLit;
     case "string": return JSON.stringify(e.value);
     case "null": return o.nullLit;
@@ -35,15 +45,26 @@ export function exprStr(e: Expr, o: {
     case "interp": return o.interp(e.parts, self);
     case "array": return `[${e.items.map((i) => isSpread(i) ? `...${self(spreadArg(i))}` : self(i)).join(", ")}]`;
     case "map": return o.mapLit(e.entries, self);
-    case "ternary": return `(${self(e.cond)} ? ${self(e.then)} : ${self(e.else)})`;
+    case "ternary": return `(${obj(e.cond)} ? ${self(e.then)} : ${self(e.else)})`;
     case "binary": {
       const custom = o.binary?.(e, self);
       if (custom !== undefined) return custom;
       if (e.op === "+=" || e.op === "-=") return `${self(e.left)} ${e.op} ${self(e.right)}`;
       const op = o.op?.[e.op] ?? e.op;
-      return `(${self(e.left)} ${op} ${self(e.right)})`;
+      // JS forbids a unary left operand of ** ((-2) ** 2, never -2 ** 2);
+      // a lambda operand must not absorb the operator into its body
+      const left = e.left.kind === "lambda" ||
+        (e.op === "**" && (e.left.kind === "unary" || e.left.kind === "await"))
+        ? `(${self(e.left)})` : self(e.left);
+      const right = e.right.kind === "lambda" ? `(${self(e.right)})` : self(e.right);
+      return `(${left} ${op} ${right})`;
     }
-    case "unary": return `${o.op?.[e.op] ?? e.op}${self(e.expr)}`;
+    case "unary": {
+      const op = o.op?.[e.op] ?? e.op;
+      const operand = e.expr.kind === "lambda" ? `(${self(e.expr)})` : self(e.expr);
+      // word operators need separation: typeof x, void 0, delete o.b
+      return /^[a-z]+$/.test(op) ? `${op} ${operand}` : `${op}${operand}`;
+    }
     case "call": {
       let callee = e.callee;
       const argStr = e.args.map((a) => isSpread(a) ? `...${self(spreadArg(a))}` : self(a)).join(", ");
@@ -51,19 +72,19 @@ export function exprStr(e: Expr, o: {
       const flat = flattenName(callee);
       if (flat && o.calls?.[flat]) return `${o.calls[flat]}(${argStr})`;
       if (callee.kind === "member" && o.methods?.[callee.name])
-        return `${self(callee.object)}${callee.optional ? "?." : "."}${o.methods[callee.name]}(${argStr})`;
-      return `${self(callee)}(${argStr})`;
+        return `${obj(callee.object)}${callee.optional ? "?." : "."}${o.methods[callee.name]}(${argStr})`;
+      return `${obj(callee)}(${argStr})`;
     }
     case "new": {
       if (o.newExpr) return o.newExpr(e, self);
       const targs = e.typeArgs?.length
         ? `<${e.typeArgs.map((t) => o.typeStr?.(t) ?? (t.kind === "named" ? t.name : t.kind)).join(", ")}>` : "";
-      return `new ${self(e.callee)}${targs}(${e.args.map(self).join(", ")})`;
+      return `new ${obj(e.callee)}${targs}(${e.args.map(self).join(", ")})`;
     }
-    case "member": return `${self(e.object)}${e.optional ? "?." : "."}${e.name}`;
-    case "index": return `${self(e.object)}[${self(e.index)}]`;
+    case "member": return `${obj(e.object)}${e.optional ? "?." : "."}${e.name}`;
+    case "index": return `${obj(e.object)}[${self(e.index)}]`;
     case "lambda": return o.lambda(e, self);
-    case "await": return `await ${self(e.expr)}`;
+    case "await": return `await ${e.expr.kind === "lambda" ? `(${self(e.expr)})` : self(e.expr)}`;
     case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;
   }
 }
@@ -118,7 +139,8 @@ export type StmtOpts = {
 };
 
 export function stmtStr(s: Stmt, o: StmtOpts): string {
-  const body = (ss: Stmt[]) => ss.map((x) => stmtStr(x, o)).join("\n");
+  // nested blocks get the same re-binding treatment as fn bodies
+  const body = (ss: Stmt[]) => stmtsStr(ss, o);
   switch (s.kind) {
     case "let": return o.letDecl(s);
     case "assign": return `${o.expr(s.target)} ${s.op} ${o.expr(s.value)}${o.semi}`;
@@ -160,10 +182,12 @@ export const stmtsStr = (ss: Stmt[], o: StmtOpts) => {
     if (s.kind === "let") {
       if (seen.has(s.name) && s.init)
         return stmtStr({ kind: "assign", target: { kind: "name", name: s.name }, op: "=", value: s.init }, o);
+      if (seen.has(s.name)) return ""; // bare re-declaration: no-op, and
+      // a second `let x;` is a syntax error in brace languages
       seen.add(s.name);
     }
     return stmtStr(s, o);
-  }).join("\n");
+  }).filter((line) => line !== "").join("\n");
 };
 
 /**
@@ -203,7 +227,10 @@ export const CANONICAL_METHODS: Record<string, string> = {
   includes: "contains", Contains: "contains", "include?": "contains",
   push: "append", add: "append", Add: "append",
   starts_with: "startsWith", StartsWith: "startsWith", "start_with?": "startsWith",
+  startswith: "startsWith",
   ends_with: "endsWith", EndsWith: "endsWith", "end_with?": "endsWith",
+  endswith: "endsWith",
+  ljust: "padEnd", rjust: "padStart", // python emit maps padEnd/padStart back
   toString: "toString", to_string: "toString",
   IndexOf: "indexOf", index_of: "indexOf",
   Replace: "replace", Split: "split", Join: "join",
@@ -424,7 +451,8 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
   for (const d0 of module.decls) {
     const d = lowerExprs(eraseType(d0) as Decl);
     if (d.kind === "class") {
-      losses.t1(`${lang}/class`, `class ${d.name} lowered to struct + ${d.name}_* functions`);
+      losses.t1(`${lang}/class`, `class ${d.name} lowered to struct + ${d.name}_* functions` +
+        (d.extends ? `; inheritance from ${d.extends} dropped` : ""));
       decls.push({ kind: "struct", name: d.name, fields: d.fields, exported: d.exported });
       for (const m of d.methods) {
         if (m.typeParams?.length) sawGenerics = true;
@@ -491,6 +519,21 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
     if (e.kind === "call" && e.args.some(isSpread)) {
       sawSpread = true;
       return { ...e, args: e.args.map((a) => isSpread(a) ? spreadArg(a) : a) };
+    }
+    if (e.kind === "map" && e.entries.some(isSpreadEntry)) {
+      // {...m, a: 1} -> m + {a: 1} (reported T1) instead of leaking a
+      // literal __spread key into targets whose mapLit does not know it
+      sawSpread = true;
+      const parts: Expr[] = [];
+      let run: { key: Expr; value: Expr }[] = [];
+      for (const en of e.entries) {
+        if (isSpreadEntry(en)) {
+          if (run.length) { parts.push({ kind: "map", entries: run }); run = []; }
+          parts.push(en.value);
+        } else run.push(en);
+      }
+      if (run.length) parts.push({ kind: "map", entries: run });
+      return parts.reduce((a, b): Expr => ({ kind: "binary", op: "+", left: a, right: b }));
     }
     if (e.kind === "member" && e.optional) {
       sawOptional = true;
