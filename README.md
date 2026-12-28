@@ -10,17 +10,22 @@ refusal, never silent loss.
 ## Status
 
 Translator engine core BUILT 2026-12-28 (Patrik order superseding ADR gate
-for this slice; rest of slop design still gated). **93 presets any->any via
-IR** (91 hand + Kotlin/Swift spec-driven): code (TS/JS/Python/Rust/Go/Java/
+for this slice; rest of slop design still gated). **130 presets any->any via
+IR** (128 hand + Kotlin/Swift spec-driven): code (TS/JS/Python/Rust/Go/Java/
 C#/PHP/Ruby/Haskell/Elixir/Lua/SQL/C/C++/Zig/Dart/Scala/R/Perl/Julia/OCaml/
 F#/Erlang/Gleam/Elm/PureScript/Reason/ReScript/Lisp/Scheme/Racket/Clojure/
 Nim/Crystal/D/V/Nix/Bash/PowerShell/Fish/ObjC/Pascal/Ada/Fortran/COBOL/VB/
 Groovy/MATLAB/Wolfram/Prolog/Smalltalk/APL), markup/data/style via Doc IR
-(Markdown/HTML/LaTeX/Typst/RST/AsciiDoc/Org/XML/CSS/SCSS/JSON/YAML/TOML),
+(Markdown/HTML/LaTeX/Typst/RST/AsciiDoc/Org/XML/CSS/SCSS/JSON/YAML/TOML/
+BibTeX/CSV/TSV/INI/dotenv/properties/plist/SVG/iCalendar/vCard/GeoJSON/
+KML/GPX/ABC/LilyPond/MusicXML), diagrams via graph model (Mermaid/
+PlantUML/DOT/D2), regex flavors (PCRE/JS/Python/Rust/Go/RE2, feature-gated
+T2), grammars (EBNF/PEG/ANTLR/tree-sitter),
 proof (Lean4/Coq/Agda/Idris2/Isabelle/F*/Dafny), hardware/GPU/chain/HDL
 (x86-64/ARM64/WAT/GLSL/HLSL/WGSL/CUDA/OpenCL/Metal/Solidity/Move/Cairo/
-Verilog/VHDL/Chisel), schema (GraphQL/Protobuf/Thrift). Taxonomy registry
-knows **422 formats** (`list --all`, docs/TAXONOMY.md): 329 registered-but-
+Verilog/VHDL/Chisel), schema (GraphQL/Protobuf/Thrift/JSON Schema/OpenAPI/AsyncAPI/Avro/
+Cap'n Proto/FlatBuffers/Parquet schema). Taxonomy registry
+knows **443 formats** (`list --all`, docs/TAXONOMY.md): 313 registered-but-
 unimplemented refuse T2 naming what a preset needs, never fake-translated.
 Framework/lib presets + pair mappings with alias rename maps. T0 exact /
 T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
