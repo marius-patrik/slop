@@ -1,5 +1,16 @@
 // slop IR — language-neutral module. Every preset lifts to this, emits from this.
 // A->B is lift(A) then emit(B): 2N adapters, never N^2.
+//
+// Canonical desugars (core parse.ts produces these; emitters need no
+// special cases, and no construct is silently reinterpreted):
+// - regex literal /pat/flags  ->  new RegExp("pat", "flags")
+// - optional chain a?.b.c / o?.f() / f?.() / a?.[i]
+//     -> ternary guard (a != null ? a.b.c : null); a trailing optional
+//        member a?.b stays member{optional} for emitters to guard
+// - TS `x as T`, `x satisfies T`, `x!`  ->  x (erased at runtime)
+// - adjacent string literals "a" "b" (Python/C/Ruby)  ->  one literal
+// - slice xs[a:b:c]  ->  slice(xs, a|null, b|null, c?) call (see Expr)
+// - spread ...x / *x / **x  ->  __spread(x) call / __spread map entry
 
 export type Span = { start: number; end: number; line: number };
 
