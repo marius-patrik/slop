@@ -2,6 +2,7 @@ import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset } from "../preset";
+import { declToMarker, isInterfaceClass } from "./megacook-shared";
 import { canonicalizeMethods, indent, isSpread, isSpreadEntry, renameCalls, spreadArg } from "../emit";
 
 // Ruby preset. puts -> neutral print, nil -> null, @x / self -> this.x / this,
@@ -279,8 +280,8 @@ function parseMethod(p: Parser, losses: Losses): RubyMethod {
     return { name, params, body: [{ kind: "return", value: v }], static: isStatic };
   }
   let body = parseBlock(p, losses, scope);
-  let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
-  let catchName: string | undefined, catchType: string | undefined;
+  let finallyBody: Stmt[] | undefined;
+  const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
   while (["rescue", "else", "ensure"].includes(p.peek().value)) {
     const kw = p.next().value;
     const lineToks: string[] = [];
@@ -288,15 +289,20 @@ function parseMethod(p: Parser, losses: Losses): RubyMethod {
       lineToks.push(p.next().value);
     const section = parseBlock(p, losses, scope);
     if (kw === "rescue") {
-      catchBody = section;
       const arrow = lineToks.indexOf("=>");
-      catchType = lineToks.find((x) => /^[A-Z]/.test(x));
-      catchName = arrow >= 0 ? lineToks[arrow + 1] : undefined;
+      const types = lineToks.filter((x) => /^[A-Z]/.test(x));
+      const cname = arrow >= 0 ? lineToks[arrow + 1] : undefined;
+      for (const ty of types.length ? types : [undefined])
+        catches.push({ name: cname, type: ty, body: section });
     } else if (kw === "ensure") finallyBody = section;
     else body = [...body, ...section];
   }
-  if (catchBody || finallyBody)
-    body = [{ kind: "try", body, catchName, catchType, catchBody, finallyBody }];
+  if (catches.length || finallyBody) {
+    const first = catches[0];
+    body = [{ kind: "try", body, catchName: first?.name, catchType: first?.type,
+      catchBody: first?.body, catches: catches.length > 1 ? catches : undefined,
+      finallyBody }];
+  }
   p.expect("end");
   // implicit return: last expression statement (unless it is a print);
   // recurse into if/case branches so case-as-value returns from each arm
@@ -460,8 +466,8 @@ function parseCore(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
   if (t.value === "begin") {
     p.next();
     const body = parseBlock(p, losses, scope);
-    let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
-    let catchName: string | undefined, catchType: string | undefined;
+    let finallyBody: Stmt[] | undefined;
+    const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
     while (["rescue", "else", "ensure"].includes(p.peek().value)) {
       const kw = p.next().value;
       const lineToks: string[] = [];
@@ -469,15 +475,19 @@ function parseCore(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
         lineToks.push(p.next().value);
       const section = parseBlock(p, losses, scope);
       if (kw === "rescue") {
-        catchBody = catchBody ? [...catchBody, ...section] : section;
         const arrow = lineToks.indexOf("=>");
-        catchType = lineToks.find((x) => /^[A-Z]/.test(x)) ?? catchType;
-        catchName = arrow >= 0 ? lineToks[arrow + 1] : catchName;
+        const types = lineToks.filter((x) => /^[A-Z]/.test(x));
+        const cname = arrow >= 0 ? lineToks[arrow + 1] : undefined;
+        for (const ty of types.length ? types : [undefined])
+          catches.push({ name: cname, type: ty, body: section });
       } else if (kw === "ensure") finallyBody = section;
       else body.push(...section);
     }
     p.expect("end");
-    return { kind: "try", body, catchName, catchType, catchBody, finallyBody };
+    const first = catches[0];
+    return { kind: "try", body, catchName: first?.name, catchType: first?.type,
+      catchBody: first?.body, catches: catches.length > 1 ? catches : undefined,
+      finallyBody };
   }
   if (t.value === "case") {
     p.next();
@@ -508,9 +518,10 @@ function parseCore(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
     return { kind: "let", name: m.name, mutable: false, init: { kind: "lambda", params: m.params, body: m.body } };
   }
   if (t.value === "class" || t.value === "module") {
-    parseClassDecl(p, losses);
-    losses.t1("ruby/nested-type", "type declared inside a block lowered away from statement position");
-    return { kind: "comment", text: "slop: ruby nested type declaration" };
+    const decls = parseClassDecl(p, losses);
+    losses.t1("ruby/nested-type", "type declared inside a block kept as marker declaration");
+    return decls[0] ? { kind: "expr", expr: declToMarker(decls[0]) }
+      : { kind: "comment", text: "slop: ruby nested type declaration" };
   }
   if (t.value === "return") {
     p.next();
@@ -896,12 +907,46 @@ function ifStr(s: Extract<Stmt, { kind: "if" }>, losses: Losses, kw: string): st
   return kw === "if" ? out + "\nend" : out;
 }
 
+/** Render __class/__interface/__enum markers as Ruby decls. */
+function markerDecl(e: Expr, losses: Losses): string | null {
+  if (e.kind !== "call" || e.callee.kind !== "name") return null;
+  const m = e.callee.name;
+  if (!["__class", "__interface", "__enum"].includes(m)) return null;
+  const str = (x?: Expr) => x?.kind === "string" ? x.value : "";
+  const entries = (x?: Expr) => x?.kind === "map" ? x.entries : [];
+  const name = str(e.args[0]);
+  if (m === "__enum")
+    return `module ${name}\n${entries(e.args[1]).map((en) =>
+      `  ${str(en.key)} = ${en.value.kind !== "null" ? expr(en.value, losses) : `:${str(en.key).toLowerCase()}`}`).join("\n")}\nend`;
+  if (m === "__interface") {
+    const members = entries(e.args[3]).flatMap((en) => en.value.kind === "lambda"
+      ? [`  def ${str(en.key)}(${en.value.params.map((x) => x.name).join(", ")})\n    raise NotImplementedError\n  end`] : []);
+    return `module ${name}\n${members.join("\n\n")}\nend`;
+  }
+  const fields = entries(e.args[3]).map((en) => str(en.key));
+  const members = [
+    ...(fields.length ? [`  attr_accessor ${fields.map((f) => `:${f}`).join(", ")}`] : []),
+    ...entries(e.args[2]).flatMap((en) => {
+      if (en.value.kind !== "lambda") return [];
+      const lam = en.value, raw = str(en.key);
+      const isStatic = raw.startsWith("static:");
+      const mname = raw.replace(/^static:/, "");
+      return [`  def ${isStatic ? "self." : ""}${mname === "constructor" ? "initialize" : mname}(${lam.params.map((x) => x.name).join(", ")})\n${indent(stmts(Array.isArray(lam.body) ? lam.body : [{ kind: "return", value: lam.body }], losses), 2)}\n  end`];
+    }),
+  ];
+  return `class ${name}${str(e.args[1]) ? ` < ${str(e.args[1])}` : ""}\n${members.join("\n\n")}\nend`;
+}
+
 function stmt(s: Stmt, losses: Losses): string {
   switch (s.kind) {
     case "let": return `${s.name} = ${s.init ? expr(s.init, losses) : "nil"}`;
     case "assign": return `${expr(s.target, losses)} ${s.op} ${expr(s.value, losses)}`;
     case "return": return `return${s.value ? " " + expr(s.value, losses) : ""}`;
     case "expr": {
+      const marker = markerDecl(s.expr, losses);
+      if (marker) return marker;
+      if (s.expr.kind === "lambda" && s.expr.name)
+        return `def ${s.expr.name}(${s.expr.params.map((x) => x.name).join(", ")})\n${indent(stmts(Array.isArray(s.expr.body) ? s.expr.body : [{ kind: "return", value: s.expr.body }], losses))}\nend`;
       if (s.expr.kind === "call" && s.expr.callee.kind === "name" && s.expr.callee.name === "print") {
         const args = s.expr.args.map((a) => expr(a, losses));
         if (!args.length) return "puts";
@@ -927,10 +972,13 @@ function stmt(s: Stmt, losses: Losses): string {
       const step = s.step ? "\n" + indent(stmt(s.step, losses)) : "";
       return `${init}while ${s.cond ? expr(s.cond, losses) : "true"}\n${indent(stmts(s.body, losses))}${step}\nend`;
     }
-    case "try":
+    case "try": {
+      const clauses = s.catches?.length ? s.catches
+        : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
       return `begin\n${indent(stmts(s.body, losses))}` +
-        (s.catchBody ? `\nrescue${s.catchType ? ` ${s.catchType}` : ""}${s.catchName ? ` => ${s.catchName}` : ""}\n${indent(stmts(s.catchBody, losses))}` : "") +
+        clauses.map((c) => `\nrescue${c.type ? ` ${c.type}` : ""}${c.name ? ` => ${c.name}` : ""}\n${indent(stmts(c.body, losses))}`).join("") +
         (s.finallyBody ? `\nensure\n${indent(stmts(s.finallyBody, losses))}` : "") + "\nend";
+    }
     case "throw": return `raise ${s.value ? expr(s.value, losses) : '"error"'}`;
     case "break": return "break";
     case "continue": return "next";
@@ -1033,6 +1081,14 @@ export const ruby = definePreset({
           break;
         }
         case "class": {
+          if (isInterfaceClass(d)) {
+            const members = d.methods.map((m) =>
+              `  def ${m.name}(${m.params.map((x) => x.name).join(", ")})\n    raise NotImplementedError\n  end`);
+            out.push(`module ${d.name}\n${members.join("\n\n")}\nend`);
+            break;
+          }
+          if (d.methods.some((m) => m.async))
+            losses.t1("ruby/async", "async method emitted as plain def");
           const names = d.fields.map((f) => f.name);
           const members = [
             ...(names.length ? [`  attr_accessor ${names.map((n) => `:${n}`).join(", ")}`] : []),

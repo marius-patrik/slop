@@ -9,6 +9,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
+import { declToMarker, enumValueDecls, isInterfaceClass } from "./megacook-shared";
 import { canonicalizeMethods, indent, isSpread, isSpreadEntry, matchToTernary, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 type Cfg = {
@@ -304,6 +305,25 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
   if (t.kind === "comment") { p.next(); return [{ kind: "comment", text: t.value }]; }
   skipAnnotations(p, losses, cs);
   if (p.is("{")) return parseBlock(p, losses, cs); // bare block, flattened
+  { // local type declaration -> nested-decl marker statement
+    const save = p.pos;
+    skipModifiers(p);
+    if (["class", "interface", "enum", "record"].includes(p.peek().value)) {
+      p.pos = save;
+      const decls = parseTypeDecl(p, losses, cs);
+      const out: Stmt[] = [];
+      for (const d of decls) {
+        if (d.kind === "const") out.push({ kind: "let", name: d.name,
+          mutable: false, init: d.value });
+        else if (d.kind === "fn") out.push({ kind: "let", name: d.name,
+          mutable: false, init: { kind: "lambda", params: d.params,
+            ret: d.ret, body: d.body, async: d.async } });
+        else out.push({ kind: "expr", expr: declToMarker(d) });
+      }
+      return out;
+    }
+    p.pos = save;
+  }
 
   const kw = p.peek().value;
   if (kw === "return") {
@@ -398,29 +418,34 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
       t1Once(losses, `${cs ? "csharp" : "java"}/try-resources`, "try-with-resources declarations dropped; disposal not in IR");
     }
     const body = parseBody(p, losses, cs);
-    let catchName: string | undefined, catchType: string | undefined;
-    let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
+    let finallyBody: Stmt[] | undefined;
+    const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
     while (p.is("catch")) {
       p.next();
-      let name: string | undefined, type: string | undefined;
+      let name: string | undefined;
+      const types: (string | undefined)[] = [];
       if (p.is("(")) {
         p.next();
         if (!p.is(")")) {
           const t = parseBraceType(p, losses, cs);
-          type = t?.kind === "named" ? t.name : t?.kind;
-          while (p.match("|")) parseBraceType(p, losses, cs); // multi-catch
+          types.push(t?.kind === "named" ? t.name : t?.kind);
+          while (p.match("|")) { // multi-catch: one clause per type
+            const t2 = parseBraceType(p, losses, cs);
+            types.push(t2?.kind === "named" ? t2.name : t2?.kind);
+          }
           if (p.peek().kind === "ident") name = p.ident();
         }
         p.expect(")");
       }
       const b = parseBody(p, losses, cs);
-      if (catchBody) {
-        t1Once(losses, `${cs ? "csharp" : "java"}/catch`, "additional catch clause merged into first catch");
-        catchBody.push(...b);
-      } else { catchBody = b; catchName = name; catchType = type; }
+      for (const type of types.length ? types : [undefined])
+        catches.push({ name, type, body: b });
     }
     if (p.match("finally")) finallyBody = parseBody(p, losses, cs);
-    return [{ kind: "try", body, catchName, catchType, catchBody, finallyBody }];
+    const first = catches[0];
+    return [{ kind: "try", body, catchName: first?.name, catchType: first?.type,
+      catchBody: first?.body, catches: catches.length > 1 ? catches : undefined,
+      finallyBody }];
   }
   if (kw === "switch") {
     p.next(); p.expect("(");
@@ -1112,14 +1137,23 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
   if (kw === "enum") {
     while (!p.is("{") && !p.eof()) p.next(); // implements etc.
     p.expect("{");
-    const variants: string[] = [];
+    const variants: { name: string; value?: Expr }[] = [];
     while (!p.is("}") && !p.is(";") && !p.eof()) {
       skipAnnotations(p, losses, cs);
       if (p.peek().kind === "ident") {
-        variants.push(p.ident());
-        if (p.is("(")) skipBalanced(p, "(", ")");
+        const vname = p.ident();
+        let value: Expr | undefined;
+        if (p.is("(")) { // Java enum ctor args: UP(5) -> value 5
+          p.next();
+          if (!p.is(")")) {
+            value = p.parseExpr();
+            while (p.match(",")) p.parseExpr();
+          }
+          p.expect(")");
+        }
         if (p.is("{")) skipBalanced(p, "{", "}");
-        if (p.match("=")) p.parseExpr();
+        if (p.match("=")) value = p.parseExpr();
+        variants.push({ name: vname, value });
       } else p.next();
       p.match(",");
     }
@@ -1128,7 +1162,7 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
       while (depth > 0 && !p.eof()) { const v = p.next().value; if (v === "{") depth++; else if (v === "}") depth--; }
       t1Once(losses, `${cs ? "csharp" : "java"}/enum-members`, `enum ${name} members/methods dropped`);
     } else p.expect("}");
-    return [{ kind: "enum", name, variants, exported: mods.has("public") }];
+    return enumValueDecls(name, variants, cs ? "csharp" : "java", losses, mods.has("public"));
   }
   if (kw === "record") {
     let fields: { name: string; type?: Type }[] = [];
@@ -1174,8 +1208,19 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
   if (p.match(";")) return [{ kind: "struct", name, fields: primaryFields, exported: mods.has("public") }];
   const members = parseClassBody(p, losses, cs, name);
   if (kw === "interface") {
-    t1Once(losses, `${cs ? "csharp" : "java"}/interface`, `interface ${name} lowered to its method signatures`);
-    return members;
+    const methods: Method[] = members
+      .filter((d) => d.kind === "fn")
+      .map((d) => { const f = d as Extract<Decl, { kind: "fn" }>;
+        return { name: f.name, params: f.params, ret: f.ret, body: f.body,
+          async: f.async, static: f.static, typeParams: f.typeParams }; });
+    const fields = members.filter((d) => d.kind === "const")
+      .map((d) => { const c = d as Extract<Decl, { kind: "const" }>;
+        return { name: c.name, type: c.type,
+          init: c.value.kind === "null" ? undefined : c.value }; });
+    const others = members.filter((d) => d.kind !== "fn" && d.kind !== "const");
+    if (!methods.length && !fields.length) return [...others];
+    return [{ kind: "class", name, fields, methods, extends: extendsName,
+      typeParams: classTypeParams, exported: mods.has("public") }, ...others];
   }
   const methods = members.filter((d) => d.kind === "fn");
   const fields = members.filter((d) => d.kind === "const") as Extract<Decl, { kind: "const" }>[];
@@ -1702,6 +1747,16 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
         siblings.push(`class ${d.name} {\n${d.fields.map((f) => `  public ${fmtType(f.type, cs, losses)} ${f.name};`).join("\n")}\n}`);
         break;
       case "class": {
+        if (isInterfaceClass(d)) {
+          const members = [
+            ...d.fields.map((f) => `  ${fmtType(f.type, cs, losses)} ${f.name}${cs ? " { get; set; }" : ";"} ` .trimEnd()),
+            ...d.methods.map((m) => `  ${cs && m.async ? "async " : ""}${fmtType(m.ret, cs, losses)} ${m.name}(${m.params.map((x) => `${fmtType(x.type, cs, losses)} ${x.name}`).join(", ")});`),
+          ];
+          if (!cs && d.methods.some((m) => m.async))
+            t1Once(losses, "java/async", "async interface method dropped; Java preset async model is none");
+          siblings.push(`interface ${d.name}${d.extends ? (cs ? ` : ${d.extends}` : ` extends ${d.extends}`) : ""} {\n${members.join("\n")}\n}`);
+          break;
+        }
         const members = [
           ...d.fields.map((f) => `  public ${fmtType(f.type, cs, losses)} ${f.name}${f.init ? ` = ${expr(f.init)}` : ""};`),
           ...d.methods.map((m) => {

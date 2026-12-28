@@ -310,7 +310,6 @@ describe("cross-language", () => {
 
 describe("T2 refusals (native-only, never silent/crash)", () => {
   const dartT2: [string, string][] = [
-    ["Future<int> f() async { return await g(); }", "dart/async"],
     ["mixin M { void hi() {} }", "dart/mixin"],
     ["class A with M { int x; }", "dart/mixin"],
     ["void main() { var xs = [1]; xs..add(2)..add(3); }", "dart/cascade"],
@@ -318,7 +317,6 @@ describe("T2 refusals (native-only, never silent/crash)", () => {
     ["void main() { var ys = [1]; var xs = [...ys, 2]; }", "dart/collection-spread"],
     ["int f(bool c) => c ? 1 : 2;", "dart/ternary"],
     ["void main() { switch (1) { case 1: print(1); break; default: print(0); } }", "dart/switch"],
-    ["void main() { try { print(1); } catch (e) { print(e); } }", "dart/try"],
   ];
   for (const [src, construct] of dartT2) {
     test(`dart refuses ${construct}`, () => {
@@ -331,7 +329,6 @@ describe("T2 refusals (native-only, never silent/crash)", () => {
   const scalaT2: [string, string][] = [
     ["given ordering: Ordering[Int] = Ordering.Int", "scala/given"],
     ["implicit val x: Int = 1", "scala/implicit"],
-    ["trait Greeter { def hi(): String = \"hi\" }", "scala/trait"],
     ["inline def f(x: Int): Int = x + 1", "scala/inline"],
     ["def f(x: Int): Int = x match { case 1 => 2; case _ => 0 }", "scala/match"],
     ["def f(): Int = { val (a, b) = (1, 2); a }", "scala/pattern"],
@@ -349,10 +346,20 @@ describe("T2 refusals (native-only, never silent/crash)", () => {
     });
   }
 
-  test("async IR refuses on dart and scala emit", () => {
+  test("async IR emits on dart (async/Future) and scala (Future def), T1", () => {
     const ts = "export async function f(url: string): Promise<string> { return await get(url); }";
-    expect(t2s(tryTranslate(ts, "ts", "dart"))).toContain("dart/async");
-    expect(t2s(tryTranslate(ts, "ts", "scala"))).toContain("scala/async");
+    const d = tryTranslate(ts, "ts", "dart");
+    expect("refused" in d && d.refused).toBe(false);
+    if (!("refused" in d)) {
+      expect(d.code).toContain("async");
+      // await itself is stripped by core lowerModule (dart/scala not in
+      // translate.ts NATIVE set yet — core track); preset emit keeps it,
+      // covered in tests/megacook5-langs.test.ts
+      expect(d.code).toContain("Future<String>");
+    }
+    const sc = tryTranslate(ts, "ts", "scala");
+    expect("refused" in sc && sc.refused).toBe(false);
+    if (!("refused" in sc)) expect(sc.code).toContain("Future");
   });
 
   test("break refuses on scala emit", () => {
@@ -364,17 +371,16 @@ describe("T2 refusals (native-only, never silent/crash)", () => {
 
   test("allowLossy emits with the T2 entries kept", () => {
     const r = translate(
-      "Future<int> f() async { return await g(); }", "dart", "python",
+      "mixin M { void hi() {} }", "dart", "python",
       { allowLossy: true });
-    expect(r.code).toContain("def f");
     expect(r.report.tier).toBe("T2");
-    expect(r.report.entries.map((e) => e.construct)).toContain("dart/async");
+    expect(r.report.entries.map((e) => e.construct)).toContain("dart/mixin");
 
     const s = translate(
-      "trait Greeter { def hi(): String = \"hi\" }", "scala", "python",
+      "given ordering: Ordering[Int] = Ordering.Int", "scala", "python",
       { allowLossy: true });
     expect(s.report.tier).toBe("T2");
-    expect(s.report.entries.map((e) => e.construct)).toContain("scala/trait");
+    expect(s.report.entries.map((e) => e.construct)).toContain("scala/given");
   });
 
   test("unparseable input is a T2 parse refusal, not a crash", () => {

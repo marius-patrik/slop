@@ -4,6 +4,7 @@ import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset } from "../preset";
 import { indent } from "../emit";
+import { markerInfo } from "./megacook-shared";
 
 // OCaml preset. let rec f a b = ... (let-in sequences, tail expr = return),
 // reassigned variables become refs (let x = ref v in ... !x ... x := v),
@@ -12,7 +13,7 @@ import { indent } from "../emit";
 // inference (unknown-typed print/arithmetic assumes int, reported T1 —
 // a wrong guess is a loud compile error, never silent). break/continue are
 // encoded with local exceptions Slop_break/Slop_continue.
-// match/try (except the Slop_* encoding), objects/classes, modules/functors,
+// match, objects/classes, modules/functors,
 // if-expressions in value position, :: cons, labeled args: T2.
 
 const KW = new Set(["let", "rec", "in", "if", "then", "else", "fun", "function",
@@ -209,7 +210,7 @@ function typeOfName(name: string): Type {
   }
 }
 
-const SEQ_END = ["in", "end", "done", "else", "with", ";;", ")", "]", "}"];
+const SEQ_END = ["in", "end", "done", "else", "with", ";;", ")", "]", "}", "|"];
 
 /** Statement sequence: let-in chains flattened, ; separated. */
 function parseSeq(p: Parser, losses: Losses, scope: Set<string>): Stmt[] {
@@ -373,6 +374,24 @@ function parseBranch(p: Parser, losses: Losses, scope: Set<string>): Stmt[] {
 function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
   if (p.eof() || SEQ_END.includes(p.peek().value)) return null;
   const t = p.peek();
+  if (t.value === "(" && !["fun", "function", "match"].includes(p.peek(1).value)) {
+    // parenthesised sequence / let-in / try (own emit shape): (a; b), (let x = e in b)
+    let depth = 0, isSeq = ["let", "try", "raise", "if", "while", "for", "begin"]
+      .includes(p.peek(1).value);
+    if (!isSeq) for (let k = p.pos; k < p.toks.length; k++) {
+      const v = p.toks[k]!.value;
+      if (v === "(" || v === "[" || v === "{") depth++;
+      else if (v === ")" || v === "]" || v === "}") { depth--; if (!depth) break; }
+      else if (v === ";" && depth === 1) { isSeq = true; break; }
+    }
+    if (isSeq) {
+      p.next();
+      const body = parseSeq(p, losses, scope);
+      p.expect(")");
+      return body.length === 1 ? body[0]!
+        : { kind: "if", cond: { kind: "bool", value: true }, then: body };
+    }
+  }
   if (t.value === "if") {
     p.next();
     const cond = parseE(p, losses);
@@ -417,29 +436,54 @@ function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
     p.next();
     const body = parseSeq(p, losses, scope);
     p.expect("with");
-    let slop = false;
-    if (p.match("|")) { /* arm */ }
-    if (p.peek().kind === "ident" && p.peek().value.startsWith("Slop_")) {
-      slop = true;
+    const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+    let slopOnly = true;
+    for (;;) {
+      p.match("|");
+      if (p.peek().kind !== "ident" && !p.is("_")) break;
       const exc = p.next().value;
+      let catchName: string | undefined;
+      if (p.is("(")) {
+        p.next();
+        if (p.peek().kind === "ident") catchName = p.next().value;
+        let depth = 1;
+        while (!p.eof() && depth > 0) {
+          const v = p.next().value;
+          if (v === "(") depth++; else if (v === ")") depth--;
+        }
+      } else if (p.peek().kind === "ident" && !SEQ_END.includes(p.peek().value)
+          && p.peek().value !== "when")
+        catchName = p.next().value;
+      if (p.match("when")) {
+        losses.t1("ocaml/try-guard", "try arm guard dropped");
+        while (!p.eof() && !p.is("->")) p.next();
+      }
       p.expect("->");
-      parseE(p, losses); // ()
-      return { kind: "if", cond: { kind: "bool", value: true }, then: body,
-        ...(exc === "Slop_break" ? {} : {}) };
+      const armBody = parseSeq(p, losses, new Set([...scope,
+        ...(catchName ? [catchName] : [])]));
+      if (!exc.startsWith("Slop_")) {
+        slopOnly = false;
+        catches.push({ name: catchName,
+          type: exc === "_" ? undefined : exc, body: armBody });
+      }
+      if (!p.is("|")) break;
     }
-    losses.t2("ocaml/try", "try/with is native-only in this subset");
-    void slop;
-    // skip arms crudely to a terminator
-    while (!p.eof() && !SEQ_END.includes(p.peek().value) && !p.is(";")) p.next();
-    return { kind: "if", cond: { kind: "bool", value: true }, then: body };
+    if (slopOnly && !catches.length)
+      return { kind: "if", cond: { kind: "bool", value: true }, then: body };
+    const first = catches[0];
+    return { kind: "try", body, catchName: first?.name, catchType: first?.type,
+      catchBody: first?.body, catches: catches.length > 1 ? catches : undefined };
   }
   if (t.value === "raise") {
     p.next();
     const name = p.peek().kind === "ident" ? p.next().value : "";
     if (name === "Slop_break") return { kind: "break" };
     if (name === "Slop_continue") return { kind: "continue" };
-    losses.t2("ocaml/raise", "raise is native-only in this subset");
-    return { kind: "comment", text: "slop T2 ocaml/raise" };
+    let value: Expr = { kind: "name", name };
+    if (name && atomStart(p) && !SEQ_END.includes(p.peek().value))
+      value = { kind: "call", callee: { kind: "name", name },
+        args: [parseAtom(p, losses)] };
+    return { kind: "throw", value };
   }
   const first = parseE(p, losses);
   if (p.is(":=")) {
@@ -1028,8 +1072,29 @@ function bodyExpr(ss: Stmt[], env: Env, ctx: Ctx, inLoop: boolean,
         note(ctx, "ocaml/unreachable", "statements after return dropped");
       return s.value ? expr(s.value, env, ctx) : "()";
     }
-    case "expr":
+    case "expr": {
+      const mk = markerInfo(s.expr);
+      if (mk) {
+        note(ctx, `ocaml/nested-${mk.kind}`,
+          `nested ${mk.kind} ${mk.name} lowered to local lets; type identity not preserved`);
+        const lets: Stmt[] = mk.kind === "enum"
+          ? mk.variants.map((v, i) => ({ kind: "let" as const, name: v.name,
+              mutable: false, init: v.value.kind !== "null" ? v.value
+                : { kind: "int" as const, value: i } }))
+          : mk.methods.map((m) => ({ kind: "let" as const,
+              name: `${mk.name}_${m.name}`, mutable: false,
+              init: { ...m.lambda, body: Array.isArray(m.lambda.body) &&
+                !m.lambda.body.length
+                ? [{ kind: "throw" as const,
+                    value: { kind: "string" as const, value: "not implemented" } }]
+                : m.lambda.body } }));
+        return bodyExpr([...lets, ...rest], cloneEnv(env), ctx, inLoop, final);
+      }
+      if (s.expr.kind === "lambda" && s.expr.name)
+        return bodyExpr([{ kind: "let", name: s.expr.name, mutable: false,
+          init: s.expr }, ...rest], cloneEnv(env), ctx, inLoop, final);
       return `(ignore ${atom(s.expr, env, ctx)}; ${restExpr(env)})`;
+    }
     case "if": {
       const cond = condExpr(s.cond, env, ctx);
       const thenE = bodyExpr([...s.then, ...rest], cloneEnv(env), ctx, inLoop, final);
@@ -1039,6 +1104,38 @@ function bodyExpr(ss: Stmt[], env: Env, ctx: Ctx, inLoop: boolean,
     case "while": case "forRange": case "forEach": case "forC": {
       const loop = loopExpr(s, env, ctx);
       return `(${loop}; ${restExpr(env)})`;
+    }
+    case "try": {
+      const clauses = s.catches?.length ? s.catches
+        : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+      const arm = (c: { name?: string; type?: string; body: Stmt[] }) => {
+        let exc = "_";
+        if (c.type && /^[A-Z]/.test(c.type)) exc = c.type;
+        else if (c.type) {
+          note(ctx, "ocaml/exception-type",
+            `${c.type} caught as Failure (not an OCaml exception constructor)`);
+          exc = "Failure";
+        }
+        const pat = exc === "_" ? "_"
+          : c.name ? `${exc} ${vName(c.name)}` : exc;
+        const inner = cloneEnv(env);
+        if (c.name) { inner.declared.add(c.name); inner.refs.delete(c.name); }
+        return `| ${pat} -> ${bodyExpr([...c.body, ...(s.finallyBody ?? []), ...rest], inner, ctx, inLoop, final)}`;
+      };
+      if (s.finallyBody)
+        note(ctx, "ocaml/finally", "finally appended to try and catch paths; not run on raise/return exit");
+      return `(try ${bodyExpr([...s.body, ...(s.finallyBody ?? []), ...rest], cloneEnv(env), ctx, inLoop, final)} with ${
+        clauses.length ? clauses.map(arm).join(" ") : `| _ -> ${bodyExpr([...(s.finallyBody ?? []), ...rest], cloneEnv(env), ctx, inLoop, final)}`})`;
+    }
+    case "throw": {
+      const v = s.value;
+      const exc = v?.kind === "call" && v.callee.kind === "name" &&
+          /^[A-Z]/.test(v.callee.name)
+        ? `(raise (${v.callee.name} ${v.args[0] ? atom(v.args[0], env, ctx) : '""'}))`
+        : v?.kind === "name" && /^[A-Z]/.test(v.name)
+          ? `(raise ${v.name})`
+          : `(raise (Failure ${v ? atom(v, env, ctx) : '""'}))`;
+      return `(${exc}; ${restExpr(env)})`;
     }
     case "break": return `(raise Slop_break; ${restExpr(env)})`;
     case "continue": return `(raise Slop_continue; ${restExpr(env)})`;

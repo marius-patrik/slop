@@ -3,6 +3,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
+import { enumValueDecls, isInterfaceClass } from "./megacook-shared";
 import { canonicalizeMethods, fixAppendStmts, exprStr, indent, isSpread, isSpreadEntry, mapExprs, renameCalls, mapStmts, spreadArg, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 export function parseTsType(p: Parser, losses: Losses): Type {
@@ -594,22 +595,53 @@ export const typescript = definePreset({
         const ret = isAsync ? unwrapPromise(ret0) : ret0;
         decls.push({ kind: "fn", name, params, ret, body: parseBlock(p, losses), async: isAsync, exported, typeParams });
       } else if (p.is("interface") || (p.is("type") && p.peek(2).value === "{")) {
+        const isIface = p.is("interface");
         p.next(); const name = p.ident(); parseTypeParams(p, losses); p.match("=");
+        let ext: string | undefined;
+        if (p.match("extends")) { ext = p.ident(); parseTypeParams(p, losses);
+          while (p.match(",")) { p.ident(); parseTypeParams(p, losses);
+            losses.t1("typescript/interface-extends", `interface ${name} additional base dropped`); } }
         p.expect("{"); const fields: { name: string; type?: Type }[] = [];
+        const methods: Method[] = [];
         while (!p.is("}") && !p.eof()) {
           p.skipSemis(); if (p.is("}")) break;
+          if (p.peek().kind === "comment") { p.next(); continue; }
+          while (["public", "private", "protected", "readonly", "abstract"].includes(p.peek().value)) p.next();
+          if (p.is("}")) break;
           const fname = p.ident(); p.match("?");
-          const ftype = p.match(":") ? parseTsType(p, losses) : undefined;
-          fields.push({ name: fname, type: ftype }); p.skipSemis(); p.match(",");
+          if (p.is("(")) { // method signature: area(): number;
+            const params = parseParams(p, losses);
+            const ret = p.match(":") ? parseTsType(p, losses) : undefined;
+            methods.push({ name: fname, params, ret, body: [] });
+          } else {
+            const ftype = p.match(":") ? parseTsType(p, losses) : undefined;
+            fields.push({ name: fname, type: ftype });
+          }
+          p.skipSemis(); p.match(",");
         }
         p.expect("}"); p.match(";");
-        decls.push({ kind: "struct", name, fields, exported });
-      } else if (p.is("enum")) {
-        p.next(); const name = p.ident(); p.expect("{");
-        const variants: string[] = [];
-        while (!p.is("}") && !p.eof()) { variants.push(p.ident()); if (p.match("=")) p.parseExpr(); p.match(","); }
-        p.expect("}");
-        decls.push({ kind: "enum", name, variants, exported });
+        // interface with methods -> interface-class (empty-body methods);
+        // field-only interface / type alias stays a struct.
+        if (isIface && methods.length)
+          decls.push({ kind: "class", name, fields, methods, extends: ext, exported });
+        else {
+          if (methods.length)
+            losses.t1("typescript/type-methods", `type ${name} method signatures kept as interface-class`);
+          decls.push(methods.length
+            ? { kind: "class", name, fields, methods, extends: ext, exported }
+            : { kind: "struct", name, fields, exported });
+        }
+      } else if (p.is("enum") || (p.is("const") && p.peek(1).value === "enum")) {
+        p.match("const"); p.next(); const name = p.ident(); p.expect("{");
+        const variants: { name: string; value?: Expr }[] = [];
+        while (!p.is("}") && !p.eof()) {
+          p.skipSemis(); if (p.is("}")) break;
+          const vname = p.ident();
+          const value = p.match("=") ? p.parseExpr() : undefined;
+          variants.push({ name: vname, value }); p.match(",");
+        }
+        p.expect("}"); p.match(";");
+        decls.push(...enumValueDecls(name, variants, "typescript", losses, exported));
       } else if (["const", "let", "var"].includes(p.peek().value)) {
         for (const s of asStmts(parseStmt(p, losses))) {
           if (s.kind === "let" && s.init && s.init.kind === "lambda")
@@ -693,6 +725,14 @@ export const typescript = definePreset({
           break;
         }
         case "class": {
+          if (isInterfaceClass(d)) {
+            const members = [
+              ...d.fields.map((f) => `  ${f.name}: ${tsType(f.type)};`),
+              ...d.methods.map((m) => `  ${m.name}(${m.params.map((pp) => `${pp.name}: ${tsType(pp.type)}`).join(", ")}): ${tsType(m.ret)};`),
+            ];
+            out.push(`${d.exported ? "export " : ""}interface ${d.name}${d.extends ? ` extends ${d.extends}` : ""} {\n${members.join("\n")}\n}`);
+            break;
+          }
           const members: string[] = [
             ...d.fields.map((f) => `${f.name}: ${tsType(f.type)}${f.init ? ` = ${expr(f.init)}` : ""};`),
             ...d.methods.map((m) => {

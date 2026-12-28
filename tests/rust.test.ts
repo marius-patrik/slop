@@ -164,7 +164,7 @@ describe("T2 refusal / loss (never crash)", () => {
     if (!("refused" in r)) expect(r.code).toContain("def f");
   });
 
-  test("async fn + spawn + unsafe are T2; allowLossy emits with report", () => {
+  test("spawn + unsafe are T2 (async fn modelled T1); allowLossy emits with report", () => {
     const src = `async fn fetch() -> i64 { 1 }
 fn main() {
   tokio::spawn(async move { println!("hi"); });
@@ -174,8 +174,9 @@ fn main() {
     expect("refused" in refused && refused.refused).toBe(true);
     const r = translate(src, "rust", "rust", { allowLossy: true });
     expect(r.report.tier).toBe("T2");
-    for (const c of ["rust/async-fn", "rust/spawn", "rust/unsafe"])
+    for (const c of ["rust/spawn", "rust/unsafe"])
       expect(r.report.entries.some((e) => e.tier === "T2" && e.construct === c)).toBe(true);
+    expect(r.report.entries.some((e) => e.tier === "T1" && e.construct === "rust/async-fn")).toBe(true);
     expect(r.code).toContain("async fn fetch() -> i64 {");
     expect(r.code).toContain("tokio::spawn(");
   });

@@ -3,6 +3,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset } from "../preset";
+import { enumValueDecls, isInterfaceClass } from "./megacook-shared";
 import { canonicalizeMethods, indent, isSpread, isSpreadEntry, mapExprs, matchToTernary, renameCalls, spreadArg, switchToIf } from "../emit";
 
 // PHP preset. Variables lose their $ in IR (name "x", "this" for $this);
@@ -322,24 +323,30 @@ export function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt |
   if (t.value === "try") {
     p.next();
     const body = parseBlock(p, losses, scope);
-    let catchName: string | undefined, catchType: string | undefined;
-    let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
+    let finallyBody: Stmt[] | undefined;
+    const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
     while (p.match("catch")) {
+      let types: string[] = [], catchName: string | undefined;
       if (p.match("(")) {
-        const types: string[] = [];
+        const words: string[] = [];
         while (!p.is(")") && !p.eof()) {
           const v = p.next().value;
-          if (/^\$?[A-Za-z_]/.test(v)) types.push(stripVar(v));
+          if (/^\$/.test(v)) catchName = stripVar(v);
+          else if (/^[A-Za-z_]/.test(v)) words.push(stripVar(v));
         }
         p.expect(")");
-        catchType = types[0];
-        catchName = types.length > 1 ? types[types.length - 1] : undefined;
+        types = words.length ? words : ["Exception"];
       }
       const b = parseBlock(p, losses, scope);
-      if (catchBody) catchBody.push(...b); else catchBody = b;
+      // union catch (A|B $e) -> one clause per type, same body
+      for (const ty of types.length ? types : [undefined])
+        catches.push({ name: catchName, type: ty, body: b });
     }
     if (p.match("finally")) finallyBody = parseBlock(p, losses, scope);
-    return { kind: "try", body, catchName, catchType, catchBody, finallyBody };
+    const first = catches[0];
+    return { kind: "try", body, catchName: first?.name, catchType: first?.type,
+      catchBody: first?.body, catches: catches.length > 1 ? catches : undefined,
+      finallyBody };
   }
   if (t.value === "throw") {
     p.next(); const e = p.parseExpr(); p.match(";");
@@ -368,9 +375,11 @@ export function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt |
   }
   if (["class", "interface", "trait", "enum"].includes(t.value) ||
       (["abstract", "final", "readonly"].includes(t.value) && p.peek(1).value === "class")) {
-    parseTypeDecl(p, losses);
-    losses.t1("php/nested-type", "type declared inside a block lowered away from statement position");
-    return { kind: "comment", text: "slop: php nested type declaration" };
+    const decls = parseTypeDecl(p, losses);
+    losses.t1("php/nested-type", "type declared inside a block kept as marker declaration");
+    const d = decls[0];
+    if (!d) return { kind: "comment", text: "slop: php nested type declaration" };
+    return { kind: "expr", expr: declToMarker(d) };
   }
   const e = p.parseExpr();
   if (["=", "+=", "-=", "*=", "/=", "%=", "??=", "**=", "&=", "|=", "^=", "<<=", ">>="].includes(p.peek().value)) {
@@ -433,6 +442,38 @@ function collectThisFields(stmts: Stmt[], fields: { name: string; type?: Type }[
   }
 }
 
+/** Decl -> canonical nested-decl marker call (see ir.ts). */
+function declToMarker(d: Decl): Expr {
+  const str = (value: string): Expr => ({ kind: "string", value });
+  if (d.kind === "enum")
+    return { kind: "call", callee: { kind: "name", name: "__enum" },
+      args: [str(d.name), { kind: "map", entries: d.variants.map((v) => ({
+        key: str(v), value: { kind: "null" } as Expr })) }] };
+  if (d.kind === "struct")
+    return { kind: "call", callee: { kind: "name", name: "__class" },
+      args: [str(d.name), str(""), { kind: "map", entries: [] },
+        { kind: "map", entries: d.fields.map((f) => ({
+          key: str(f.name), value: { kind: "null" } as Expr })) }] };
+  if (d.kind === "class" && isInterfaceClass(d))
+    return { kind: "call", callee: { kind: "name", name: "__interface" },
+      args: [str(d.name), str(d.extends ?? ""),
+        { kind: "map", entries: d.fields.map((f) => ({ key: str(f.name),
+          value: f.type ? str(f.type.kind === "named" ? f.type.name : f.type.kind)
+                         : { kind: "null" } as Expr })) },
+        { kind: "map", entries: d.methods.map((m) => ({ key: str(m.name),
+          value: { kind: "lambda", params: m.params, ret: m.ret, body: [] } as Expr })) }] };
+  if (d.kind === "class")
+    return { kind: "call", callee: { kind: "name", name: "__class" },
+      args: [str(d.name), str(d.extends ?? ""),
+        { kind: "map", entries: d.methods.map((m) => ({
+          key: str(m.static ? `static:${m.name}` : m.name),
+          value: { kind: "lambda", params: m.params, ret: m.ret, body: m.body,
+            async: m.async } as Expr })) },
+        { kind: "map", entries: d.fields.map((f) => ({
+          key: str(f.name), value: f.init ?? { kind: "null" } as Expr })) }] };
+  return { kind: "name", name: "null" };
+}
+
 function parseTypeDecl(p: Parser, losses: Losses): Decl[] {
   while (["abstract", "final", "readonly"].includes(p.peek().value)) p.next();
   const kw = p.next().value; // class | interface | trait | enum
@@ -441,11 +482,13 @@ function parseTypeDecl(p: Parser, losses: Losses): Decl[] {
     if (p.match(":")) p.next(); // backing type
     if (p.match("implements")) while (!p.is("{") && !p.eof()) p.next();
     p.expect("{");
-    const variants: string[] = [];
+    const variants: { name: string; value?: Expr }[] = [];
     while (!p.is("}") && !p.eof()) {
       p.skipSemis();
       if (p.is("}")) break;
-      if (p.match("case")) { variants.push(p.ident()); if (p.match("=")) p.parseExpr(); p.match(";"); }
+      if (p.match("case")) { const vn = p.ident();
+        const value = p.match("=") ? p.parseExpr() : undefined;
+        variants.push({ name: vn, value }); p.match(";"); }
       else if (p.is("function") || ["public", "private", "protected", "static"].includes(p.peek().value)) {
         losses.t1("php/enum-method", `enum ${name} method dropped`);
         while (!p.is("{") && !p.is(";") && !p.eof()) p.next();
@@ -453,18 +496,15 @@ function parseTypeDecl(p: Parser, losses: Losses): Decl[] {
       } else skipToSemi(p);
     }
     p.expect("}");
-    return [{ kind: "enum", name, variants, exported: true }];
+    return enumValueDecls(name, variants, "php", losses, true);
   }
-  if (kw === "interface" || kw === "trait") {
-    while (!p.is("{") && !p.eof()) p.next();
-    if (p.is("{")) skipBalanced(p, "{", "}");
-    losses.t1(`php/${kw}`, `${kw} ${name} lowered to empty struct; members dropped`);
-    return [{ kind: "struct", name, fields: [], exported: true }];
-  }
-  // class
+  // class / interface / trait share the member grammar; interface
+  // methods are bodiless (-> interface-class), trait methods keep bodies.
   let extendsName: string | undefined;
   if (p.match("extends")) extendsName = stripVar(p.next().value);
   if (p.match("implements")) while (!p.is("{") && !p.eof()) p.next();
+  if (kw === "trait")
+    losses.t1("php/trait", `trait ${name} lowered to class; use-in composition not in IR`);
   p.expect("{");
   const fields: { name: string; type?: Type; init?: Expr }[] = [];
   const methods: Method[] = [];
@@ -520,6 +560,8 @@ function parseTypeDecl(p: Parser, losses: Losses): Decl[] {
   p.expect("}");
   const onlyPromotedCtor = methods.length === 1 && methods[0]!.isConstructor &&
     methods[0]!.body.length === 0;
+  if (kw === "interface")
+    return [{ kind: "class", name, fields, methods, extends: extendsName, exported: true }, ...extra];
   if (!methods.length || onlyPromotedCtor)
     return [{ kind: "struct", name, fields, exported: true }, ...extra];
   return [{ kind: "class", name, fields, methods, extends: extendsName, exported: true }, ...extra];
@@ -767,6 +809,7 @@ function expr(e: Expr, losses: Losses): string {
       return `${self(e.object)}${e.optional ? "?->" : "->"}${e.name}`;
     case "index": return `${self(e.object)}[${self(e.index)}]`;
     case "lambda": {
+      if (e.async) losses.t1("php/async", "async lambda emitted as plain function");
       const params = e.params.map((x) => `${x.variadic ? "..." : ""}${phpType(x.type) ? phpType(x.type) + " " : ""}$${x.name}${x.default ? ` = ${self(x.default)}` : ""}`).join(", ");
       return Array.isArray(e.body)
         ? `function (${params}) {\n${indent(stmts(e.body, losses))}\n}`
@@ -785,6 +828,42 @@ function ifStr(s: Extract<Stmt, { kind: "if" }>, losses: Losses, kw: string): st
   return out;
 }
 
+/** Render __class/__interface/__enum marker statements as PHP decls
+ * (own-emit must not leak markers verbatim). */
+function markerDecl(e: Expr, losses: Losses): string | null {
+  if (e.kind !== "call" || e.callee.kind !== "name") return null;
+  const m = e.callee.name;
+  if (!["__class", "__interface", "__enum"].includes(m)) return null;
+  const str = (x?: Expr) => x?.kind === "string" ? x.value : "";
+  const entries = (x?: Expr) => x?.kind === "map" ? x.entries : [];
+  const name = str(e.args[0]);
+  if (m === "__enum") {
+    const cases = entries(e.args[1]).map((en) =>
+      `  case ${str(en.key)}${en.value.kind !== "null" ? ` = ${expr(en.value, losses)}` : ""};`);
+    return `enum ${name} {\n${cases.join("\n")}\n}`;
+  }
+  if (m === "__interface") {
+    const members = [
+      ...entries(e.args[2]).map((en) => `  public $${str(en.key)};`),
+      ...entries(e.args[3]).flatMap((en) => en.value.kind === "lambda"
+        ? [`  public function ${str(en.key)}(${en.value.params.map((x) => `$${x.name}`).join(", ")});`] : []),
+    ];
+    return `interface ${name}${str(e.args[1]) ? ` extends ${str(e.args[1])}` : ""} {\n${members.join("\n")}\n}`;
+  }
+  const members = [
+    ...entries(e.args[3]).map((en) =>
+      `  public $${str(en.key)}${en.value.kind !== "null" ? ` = ${expr(en.value, losses)}` : ""};`),
+    ...entries(e.args[2]).flatMap((en) => {
+      if (en.value.kind !== "lambda") return [];
+      const lam = en.value, raw = str(en.key);
+      const isStatic = raw.startsWith("static:");
+      const mname = raw.replace(/^static:/, "");
+      return [`  public ${isStatic ? "static " : ""}function ${mname === "constructor" ? "__construct" : mname}(${lam.params.map((x) => `$${x.name}`).join(", ")}) {\n${indent(stmts(Array.isArray(lam.body) ? lam.body : [{ kind: "return", value: lam.body }], losses), 2)}\n  }`];
+    }),
+  ];
+  return `class ${name}${str(e.args[1]) ? ` extends ${str(e.args[1])}` : ""} {\n${members.join("\n")}\n}`;
+}
+
 function stmt(s: Stmt, losses: Losses): string {
   switch (s.kind) {
     case "let": return `$${s.name} = ${s.init ? expr(s.init, losses) : "null"};`;
@@ -794,6 +873,10 @@ function stmt(s: Stmt, losses: Losses): string {
     }
     case "return": return `return${s.value ? " " + expr(s.value, losses) : ""};`;
     case "expr": {
+      const marker = markerDecl(s.expr, losses);
+      if (marker) return marker;
+      if (s.expr.kind === "lambda" && s.expr.name)
+        return `function ${s.expr.name}(${s.expr.params.map((x) => `$${x.name}`).join(", ")}) {\n${indent(stmts(Array.isArray(s.expr.body) ? s.expr.body : [{ kind: "return", value: s.expr.body }], losses))}\n}`;
       if (s.expr.kind === "call" && s.expr.callee.kind === "name" && s.expr.callee.name === "print") {
         const args = s.expr.args.map((a) => expr(a, losses));
         return args.length ? `echo ${args.join(' . " " . ')} . PHP_EOL;` : "echo PHP_EOL;";
@@ -815,10 +898,13 @@ function stmt(s: Stmt, losses: Losses): string {
       const step = s.step ? stmt(s.step, losses).replace(/;$/, "") : "";
       return `for (${init}; ${s.cond ? unparen(expr(s.cond, losses)) : ""}; ${step}) {\n${indent(stmts(s.body, losses))}\n}`;
     }
-    case "try":
+    case "try": {
+      const clauses = s.catches?.length ? s.catches
+        : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
       return `try {\n${indent(stmts(s.body, losses))}\n}` +
-        (s.catchBody ? ` catch (${s.catchType ?? "Exception"} $${s.catchName ?? "e"}) {\n${indent(stmts(s.catchBody, losses))}\n}` : "") +
+        clauses.map((c) => ` catch (${c.type ?? "Exception"} $${c.name ?? "e"}) {\n${indent(stmts(c.body, losses))}\n}`).join("") +
         (s.finallyBody ? ` finally {\n${indent(stmts(s.finallyBody, losses))}\n}` : "");
+    }
     case "throw": return `throw ${s.value ? expr(s.value, losses) : "new Exception(\"error\")"};`;
     case "break": return "break;";
     case "continue": return "continue;";
@@ -960,6 +1046,16 @@ export const php = definePreset({
           break;
         }
         case "class": {
+          if (isInterfaceClass(d)) {
+            const members = [
+              ...d.fields.map((f) => `  public $${f.name};`),
+              ...d.methods.map((m) => `  public function ${m.name}(${m.params.map((x) => `$${x.name}`).join(", ")});`),
+            ];
+            out.push(`interface ${d.name}${d.extends ? ` extends ${d.extends}` : ""} {\n${members.join("\n")}\n}`);
+            break;
+          }
+          if (d.methods.some((m) => m.async))
+            losses.t1("php/async", "async method emitted as plain method");
           const members = [
             ...d.fields.map((f) => `  public ${phpType(f.type) ? phpType(f.type) + " " : ""}$${f.name}${f.init ? ` = ${expr(f.init, losses)}` : ""};`),
             ...d.methods.map((m) => {

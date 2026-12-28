@@ -3,6 +3,7 @@ import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset } from "../preset";
 import { indent, renameCalls } from "../emit";
+import { markerInfo } from "./megacook-shared";
 
 // Perl preset. $x/@xs/%m sigils -> plain IR names (array/hash values are
 // arrayrefs/hashrefs in IR terms), sub + my (...) = @_ -> fn, print/say ->
@@ -61,7 +62,7 @@ function preprocess(src: string, losses: Losses): string {
     }
     if (c === "#") { while (i < src.length && src[i] !== "\n") i++; continue; }
     if (c === "$" && /[A-Za-z_]/.test(src[i + 1] ?? "")) { i++; continue; } // $name -> name
-    if (c === "$" && src[i + 1] === "@") { out += "__args"; i += 2; continue; } // $@ error var
+    if (c === "$" && src[i + 1] === "@") { out += "__error"; i += 2; continue; } // $@ error var
     if (src.startsWith("qw", i) && !/[A-Za-z0-9_]/.test(src[i - 1] ?? " ") &&
         "([{</|!#".includes(src[i + 2] ?? "")) {
       const open = src[i + 2]!;
@@ -78,7 +79,7 @@ function preprocess(src: string, losses: Losses): string {
   if (/=~|!~/.test(out)) losses.t2("perl/regex", "regex match/substitute =~ is native-only");
   if (/\b(bless|tie|tied)\b/.test(out)) losses.t2("perl/bless", "bless/tie object system is native-only");
   if (/\bgoto\b/.test(out)) losses.t2("perl/goto", "goto is native-only");
-  if (/\beval\s*[{("]/.test(out)) losses.t2("perl/eval", "eval is native-only");
+  if (/\beval\s*[(\"]/.test(out)) losses.t2("perl/eval", "eval string/expr is native-only; eval {} is try");
   if (/<<~?['"]?[A-Za-z_]/.test(out)) losses.t2("perl/heredoc", "here-docs are native-only in this subset");
   if (/\\[$@%&]/.test(out)) losses.t2("perl/reference", "explicit references \\$x/\\@xs are native-only");
   if (/\b__(?:DATA|END)__\b/.test(out)) losses.t2("perl/data", "__DATA__/__END__ sections are native-only");
@@ -101,7 +102,7 @@ function perlToks(src: string, losses: Losses): Tok[] {
       i++; continue;
     }
     if (t.value === "$" && n?.value === "_") { out.push({ ...t, kind: "ident", value: "_" }); i++; continue; }
-    if (t.value === "->" && (n?.value === "[" || n?.value === "{")) continue; // $xs->[0] -> xs[0]
+    if (t.value === "->" && (n?.value === "[" || n?.value === "{" || n?.value === "(")) continue; // $xs->[0] / $f->(x)
     if (t.value === "->") { out.push({ ...t, value: "." }); continue; } // method call
     if (t.value === "." && n?.value === "=") { out.push({ ...t, value: "+=" }); i++; continue; }
     if (t.value === ".") { // concat (member access is -> in Perl)
@@ -279,6 +280,35 @@ function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
   if (p.eof() || p.is("}")) return null;
   const t = p.peek();
 
+  if (t.value === "eval" && p.peek(1).value === "{") {
+    p.next();
+    const body = parseBlock(p, losses, new Set(scope));
+    p.match(";");
+    let catchName: string | undefined, catchBody: Stmt[] | undefined;
+    let finallyBody: Stmt[] | undefined;
+    if (p.is("if")) {
+      let isCatch = false;
+      for (let k = p.pos; k < Math.min(p.pos + 16, p.toks.length); k++) {
+        if (p.toks[k]!.value === "{") break;
+        if (p.toks[k]!.value === "__error") { isCatch = true; break; }
+      }
+      if (isCatch) {
+        const ifStmt = parseStmt(p, losses, scope) as Extract<Stmt, { kind: "if" }>;
+        catchBody = [...ifStmt.then];
+        const first = catchBody[0];
+        if (first?.kind === "let" && first.init?.kind === "name" &&
+            first.init.name === "__error") {
+          catchName = first.name; catchBody.shift();
+        }
+      }
+    }
+    if (p.is("{")) finallyBody = parseBlock(p, losses, new Set(scope));
+    return { kind: "try", body, catchName, catchBody, finallyBody };
+  }
+  if (t.value === "{") { // bare block
+    const body = parseBlock(p, losses, new Set(scope));
+    return { kind: "if", cond: { kind: "bool", value: true }, then: body };
+  }
   if (t.value === "if" || t.value === "unless") {
     p.next(); p.expect("(");
     const cond = parseE(p, losses); p.expect(")");
@@ -421,6 +451,8 @@ function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
     }
     return modifier(p, losses, { kind: "assign", target: first, op, value });
   }
+  if (first.kind === "call" && first.callee.kind === "name" && first.callee.name === "die")
+    return modifier(p, losses, { kind: "throw", value: first.args[0] });
   return modifier(p, losses, { kind: "expr", expr: first });
 }
 
@@ -447,6 +479,7 @@ function stripNewline(e: Expr): Expr | null {
 }
 
 function bareCall(name: string, args: Expr[], losses: Losses): Stmt {
+  if (name === "die") return { kind: "throw", value: args[0] };
   if (name === "print" || name === "say") {
     let a = args;
     if (name === "print" && a.length) {
@@ -653,7 +686,38 @@ function stmt(s: Stmt, ctx: Ctx): string {
         return `$${ctx.inTry.ret} = ${s.value ? self(s.value) : "undef"}; ` +
           `$${ctx.inTry.has} = 1; die "__SLOP_RETURN__\\n";`;
       return `return${s.value ? " " + self(s.value) : ""};`;
-    case "expr": return `${self(s.expr)};`;
+    case "expr": {
+      const mk = markerInfo(s.expr);
+      if (mk) {
+        ctx.losses.t1(`perl/nested-${mk.kind}`,
+          `nested ${mk.kind} ${mk.name} lowered to package/hashref`);
+        if (mk.kind === "enum")
+          return `my $${mk.name} = {${mk.variants.map((v) =>
+            `${JSON.stringify(v.name)} => ${v.value.kind !== "null" ? self(v.value) : JSON.stringify(v.name.toLowerCase())}`).join(", ")}};`;
+        const subs = mk.methods.map((m) => {
+          const inner: Ctx = { ...ctx, declared: new Set(["this", ...m.lambda.params.map((x) => x.name)]),
+            inFn: true, inTry: undefined };
+          const body = Array.isArray(m.lambda.body) ? m.lambda.body
+            : [{ kind: "return", value: m.lambda.body } as Stmt];
+          const head = m.static ? "" :
+            `my (${["$this", ...m.lambda.params.map((x) => "$" + x.name)].join(", ")}) = @_;\n`;
+          const stub = mk.kind === "interface" && !body.length
+            ? `die "not implemented";` : stmts(body, inner);
+          return `sub ${m.name} {\n${indent(head + stub)}\n}`;
+        });
+        return `package ${mk.name};\n${subs.join("\n\n")}\npackage main;`;
+      }
+      if (s.expr.kind === "lambda" && s.expr.name) {
+        const inner: Ctx = { ...ctx, declared: new Set(s.expr.params.map((x) => x.name)),
+          inFn: true, inTry: undefined };
+        const body = Array.isArray(s.expr.body) ? s.expr.body
+          : [{ kind: "return", value: s.expr.body } as Stmt];
+        const head = s.expr.params.length
+          ? `my (${s.expr.params.map((x) => "$" + x.name).join(", ")}) = @_;\n` : "";
+        return `sub ${s.expr.name} {\n${indent(head + stmts(body, inner))}\n}`;
+      }
+      return `${self(s.expr)};`;
+    }
     case "if": {
       let out = `if (${self(s.cond)}) {\n${indent(stmts(s.then, blockCtx(ctx)))}\n}`;
       if (s.else?.length === 1 && s.else[0]!.kind === "if") {
@@ -696,6 +760,8 @@ function stmt(s: Stmt, ctx: Ctx): string {
       inner.inTry = ctx.inFn ? { ret, has } : undefined;
       let out = `my $${ret}; my $${has} = 0;\n` +
         `eval {\n${indent(stmts(s.body, inner))}\n};`;
+      if (s.catches && s.catches.length > 1)
+        ctx.losses.t1("perl/try-catches", "multiple catch clauses: only first emitted (eval/$@ has no typed dispatch)");
       if (s.catchBody)
         out += `\nif ($@ && !$${has}) {\n${indent(`my $${s.catchName ?? "e"} = $@;\n${stmts(s.catchBody, blockCtx(ctx))}`)}\n}`;
       if (s.finallyBody) out += `\n{\n${indent(stmts(s.finallyBody, blockCtx(ctx)))}\n}`;
@@ -826,6 +892,8 @@ export const perl = definePreset({
         }
         case "class": {
           losses.t1("perl/class", `class ${d.name} lowered to package + blessed hashref`);
+          if (d.methods.some((m) => m.async))
+            losses.t1("perl/async", "async method emitted as plain sub");
           const subs = d.methods.map((m) => {
             const inner: Ctx = { ...ctx, declared: new Set(["this", ...m.params.map((x) => x.name)]),
               strVars: new Set(m.params.filter((x) => x.type?.kind === "string").map((x) => x.name)),
