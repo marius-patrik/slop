@@ -17,7 +17,7 @@ import { indent } from "../emit";
 // not modelled (semantics block reports the delta cross-language).
 
 type Tok = { kind: "ident" | "num" | "str" | "op" | "punct" | "eof";
-  value: string; line: number };
+  value: string; line: number; quoted?: boolean };
 
 function lexSql(src: string): Tok[] {
   const toks: Tok[] = [];
@@ -59,11 +59,18 @@ function lexSql(src: string): Tok[] {
       toks.push({ kind: "str", value: val, line: startLine });
       continue;
     }
+    if (c === "`") {
+      adv(1); let val = "";
+      while (i < src.length && src[i] !== "`") { val += src[i]; adv(1); }
+      adv(1);
+      toks.push({ kind: "ident", value: val, line: startLine, quoted: true });
+      continue;
+    }
     if (c === '"') {
       adv(1); let val = "";
       while (i < src.length && src[i] !== '"') { val += src[i]; adv(1); }
       adv(1);
-      toks.push({ kind: "ident", value: val, line: startLine });
+      toks.push({ kind: "ident", value: val, line: startLine, quoted: true });
       continue;
     }
     if (/[0-9]/.test(c)) {
@@ -108,7 +115,28 @@ class P {
   ident(): string {
     const t = this.next();
     if (t.kind !== "ident") throw new Error(`sql: expected name got "${t.value}" line ${t.line}`);
+    if (t.quoted && !/^[a-z_][a-z0-9_$]*$/.test(t.value) &&
+        !this.losses.entries.some((e) => e.construct === "sql/quoted-ident" &&
+          e.message.includes(t.value)))
+      this.losses.t1("sql/quoted-ident",
+        `quoted identifier "${t.value}" kept as a name; targets without quoted idents may not spell it`);
     return t.value;
+  }
+  /** schema-qualified table name, preserved whole ("public.users") */
+  tableName(): string {
+    let table = this.ident();
+    while (this.match(".")) table += "." + this.ident();
+    return table;
+  }
+  /** optional [AS] alias; returns undefined when the next ident is a clause kw */
+  tableAlias(): string | undefined {
+    if (this.match("AS")) return this.ident();
+    if (this.peek().kind === "ident" &&
+        !CLAUSE_KW.includes(this.peek().value.toUpperCase()) &&
+        !["WHERE", "SET", "VALUES", "RETURNING", "USING", "ON"].includes(
+          this.peek().value.toUpperCase()))
+      return this.next().value;
+    return undefined;
   }
   skipSemis() { while (this.match(";")) { /* */ } }
   skipToSemi() {
@@ -213,6 +241,13 @@ function parseExpr(p: P, minPrec = 0): Expr {
       if (p.match("NULL")) { left = { kind: "binary", op: neg ? "!=" : "==", left, right: { kind: "null" } }; continue; }
       if (p.match("TRUE")) { left = neg ? { kind: "unary", op: "!", expr: left } : left; continue; }
       if (p.match("FALSE")) { left = neg ? left : { kind: "unary", op: "!", expr: left }; continue; }
+      if (p.match("DISTINCT")) {
+        p.expect("FROM");
+        p.losses.t1("sql/is-distinct",
+          "IS [NOT] DISTINCT FROM is null-safe comparison; lowered to plain equality (NULL handling differs)");
+        left = { kind: "binary", op: neg ? "==" : "!=", left, right: parseExpr(p, 5) };
+        continue;
+      }
       p.losses.t1("sql/is", "IS <other> lowered to equality");
       left = { kind: "binary", op: neg ? "!=" : "==", left, right: parseExpr(p, 5) };
       continue;
@@ -242,7 +277,10 @@ function parseExpr(p: P, minPrec = 0): Expr {
           left: { kind: "binary", op: ">=", left, right: lo },
           right: { kind: "binary", op: "<=", left, right: hi } };
       } else {
-        left = call(name(kw === "ILIKE" ? "ilike" : "like"), [left, parseExpr(p, 5)]);
+        const pat = parseExpr(p, 5);
+        const args = [left, pat];
+        if (p.match("ESCAPE")) args.push(parseExpr(p, 5));
+        left = call(name(kw === "ILIKE" ? "ilike" : "like"), args);
       }
       if (neg) left = { kind: "unary", op: "!", expr: left };
       continue;
@@ -377,9 +415,10 @@ function parseAtom(p: P): Expr {
     if (p.is("(")) {
       p.next();
       const args: Expr[] = [];
+      let distinctAgg = false;
       if (p.match("*")) args.push(str("*"));
       else if (!p.is(")")) {
-        if (p.match("DISTINCT")) p.losses.t1("sql/distinct-agg", "DISTINCT inside aggregate dropped");
+        if (p.match("DISTINCT")) distinctAgg = true;
         do { args.push(parseExpr(p)); } while (p.match(","));
       }
       p.expect(")");
@@ -392,9 +431,18 @@ function parseAtom(p: P): Expr {
         }
       }
       const flat = e.kind === "name" ? e.name.toLowerCase() : null;
-      if (flat === "length" || flat === "char_length") return call(name("len"), args);
-      if (flat === "coalesce") return call(name("coalesce"), args);
-      return call(e, args);
+      let result: Expr;
+      if (flat === "length" || flat === "char_length") result = call(name("len"), args);
+      else if (distinctAgg && flat)
+        result = call(name(`${flat}Distinct`), args);
+      else result = call(e, args);
+      if (p.is("FILTER")) {
+        p.next(); p.expect("("); p.expect("WHERE");
+        const cond = parseExpr(p);
+        p.expect(")");
+        result = call(name("filter"), [result, cond]);
+      }
+      return result;
     }
     return e;
   }
@@ -432,37 +480,50 @@ function parseSelect(p: P): Expr {
         p.losses.t2("sql/subquery", "subquery in FROM is native-only");
         let depth = 0;
         do { const v = p.next().value; if (v === "(") depth++; if (v === ")") depth--; } while (!p.eof() && depth > 0);
-        if (first) entries.push(["from", str("__subquery")]);
-        first = false;
+        const alias = p.tableAlias();
+        if (first) {
+          entries.push(["from", str("__subquery")]);
+          if (alias) entries.push(["fromAlias", str(alias)]);
+          first = false;
+        } else joins.push(mapOf([["type", str("cross")],
+          ["table", str("__subquery")],
+          ...(alias ? [["alias", str(alias)] as [string, Expr]] : [])]));
       } else {
-        let table = p.ident();
-        while (p.match(".")) table = p.ident();
-        // optional alias
-        if (p.match("AS")) p.ident();
-        else if (p.peek().kind === "ident" && !CLAUSE_KW.includes(p.peek().value.toUpperCase()))
-          p.next();
-        if (first) { entries.push(["from", str(table)]); first = false; }
-        else joins.push(mapOf([["table", str(table)]]));
+        const table = p.tableName();
+        const alias = p.tableAlias();
+        if (first) {
+          entries.push(["from", str(table)]);
+          if (alias) entries.push(["fromAlias", str(alias)]);
+          first = false;
+        } else {
+          // comma-separated FROM item is a cross join
+          joins.push(mapOf([["type", str("cross")], ["table", str(table)],
+            ...(alias ? [["alias", str(alias)] as [string, Expr]] : [])]));
+        }
       }
       // joins
       for (;;) {
         const save = p.pos;
-        p.match("LEFT"); p.match("RIGHT"); p.match("FULL"); p.match("INNER");
-        p.match("OUTER"); p.match("CROSS");
+        let joinType = "inner";
+        if (p.match("LEFT")) joinType = "left";
+        else if (p.match("RIGHT")) joinType = "right";
+        else if (p.match("FULL")) joinType = "full";
+        else if (p.match("CROSS")) joinType = "cross";
+        else p.match("INNER");
+        p.match("OUTER");
         if (!p.match("JOIN")) { p.pos = save; break; }
-        let table = p.ident();
-        while (p.match(".")) table = p.ident();
-        if (p.match("AS")) p.ident();
-        else if (p.peek().kind === "ident" && !CLAUSE_KW.includes(p.peek().value.toUpperCase()))
-          p.next();
-        const join: [string, Expr][] = [["table", str(table)]];
+        const table = p.tableName();
+        const alias = p.tableAlias();
+        const join: [string, Expr][] = [];
+        if (joinType !== "inner") join.push(["type", str(joinType)]);
+        join.push(["table", str(table)]);
+        if (alias) join.push(["alias", str(alias)]);
         if (p.match("ON")) join.push(["on", parseExpr(p)]);
         else if (p.match("USING")) {
           p.expect("(");
           const cols: Expr[] = [];
           do { cols.push(str(p.ident())); } while (p.match(","));
           p.expect(")");
-          p.losses.t1("sql/join-using", "JOIN USING lowered to join without condition; columns kept");
           join.push(["using", { kind: "array", items: cols }]);
         }
         joins.push(mapOf(join));
@@ -484,9 +545,14 @@ function parseSelect(p: P): Expr {
     const cols: Expr[] = [];
     do {
       const e = parseExpr(p);
-      if (p.match("DESC")) cols.push(call(name("desc"), [e]));
-      else { p.match("ASC"); cols.push(e); }
-      p.match("NULLS"); p.match("FIRST"); p.match("LAST");
+      let col: Expr;
+      if (p.match("DESC")) col = call(name("desc"), [e]);
+      else { p.match("ASC"); col = e; }
+      if (p.match("NULLS")) {
+        if (p.match("FIRST")) col = call(name("nullsFirst"), [col]);
+        else if (p.match("LAST")) col = call(name("nullsLast"), [col]);
+      }
+      cols.push(col);
     } while (p.match(","));
     entries.push(["orderBy", { kind: "array", items: cols }]);
   }
@@ -507,8 +573,13 @@ function parseSelect(p: P): Expr {
 
 function parseInsert(p: P): Expr[] {
   p.expect("INSERT"); p.expect("INTO");
-  let table = p.ident();
-  while (p.match(".")) table = p.ident();
+  const table = p.tableName();
+  const insertAlias = p.is("AS") ||
+      (p.peek().kind === "ident" && ["(", "VALUES", "SELECT", "DEFAULT"]
+        .includes(p.peek(1).value.toUpperCase()))
+    ? p.tableAlias() : undefined;
+  if (insertAlias)
+    p.losses.t1("sql/insert-alias", `INSERT alias ${insertAlias} dropped`);
   const cols: string[] = [];
   if (p.match("(")) {
     do { cols.push(p.ident()); } while (p.match(","));
@@ -552,19 +623,18 @@ function parseInsert(p: P): Expr[] {
 
 function parseUpdate(p: P): Expr {
   p.expect("UPDATE");
-  let table = p.ident();
-  while (p.match(".")) table = p.ident();
-  if (p.match("AS")) p.ident();
-  else if (p.peek().kind === "ident" && !p.is("SET")) p.next();
+  const table = p.tableName();
+  const alias = p.is("SET") ? undefined : p.tableAlias();
   p.expect("SET");
   const sets: [string, Expr][] = [];
   do {
-    let col = p.ident();
-    while (p.match(".")) col = p.ident();
+    const col = p.tableName();
     p.expect("=");
     sets.push([col, parseExpr(p)]);
   } while (p.match(","));
-  const entries: [string, Expr][] = [["table", str(table)], ["set", mapOf(sets)]];
+  const entries: [string, Expr][] = [["table", str(table)],
+    ...(alias ? [["alias", str(alias)] as [string, Expr]] : []),
+    ["set", mapOf(sets)]];
   if (p.is("FROM")) {
     p.losses.t2("sql/update-from", "UPDATE ... FROM is native-only");
     while (!p.eof() && !p.is("WHERE") && !p.is(";")) p.next();
@@ -579,11 +649,10 @@ function parseUpdate(p: P): Expr {
 
 function parseDelete(p: P): Expr {
   p.expect("DELETE"); p.match("FROM");
-  let table = p.ident();
-  while (p.match(".")) table = p.ident();
-  if (p.match("AS")) p.ident();
-  else if (p.peek().kind === "ident" && !p.is("WHERE")) p.next();
-  const entries: [string, Expr][] = [["table", str(table)]];
+  const table = p.tableName();
+  const alias = p.is("WHERE") || p.is("USING") ? undefined : p.tableAlias();
+  const entries: [string, Expr][] = [["table", str(table)],
+    ...(alias ? [["alias", str(alias)] as [string, Expr]] : [])];
   if (p.is("USING")) {
     p.losses.t2("sql/delete-using", "DELETE ... USING is native-only");
     while (!p.eof() && !p.is("WHERE") && !p.is(";")) p.next();
@@ -827,6 +896,22 @@ function parsePlStmt(p: P): Stmt | Stmt[] | null {
 // ---- emit ----
 const isStr = (e: Expr) => e.kind === "string" || e.kind === "interp";
 const quoteStr = (s: string) => `'${s.replace(/'/g, "''")}'`;
+/** Quote an identifier only when it is not bare-safe. */
+const quoteIdent = (s: string) =>
+  /^[A-Za-z_][A-Za-z0-9_$]*$/.test(s) ? s : `"${s.replace(/"/g, '""')}"`;
+const quoteTable = (s: string) => s.split(".").map(quoteIdent).join(".");
+const SQL_FUNCTIONS = new Set([
+  "count", "sum", "avg", "min", "max", "coalesce", "nullif", "upper",
+  "lower", "trim", "ltrim", "rtrim", "abs", "ceil", "ceiling", "floor",
+  "round", "power", "sqrt", "mod", "substring", "substr", "concat",
+  "concat_ws", "replace", "split_part", "date_trunc", "now", "row_number",
+  "rank", "dense_rank", "lag", "lead", "first_value", "last_value",
+  "string_agg", "array_agg", "json_agg", "jsonb_agg", "bool_and",
+  "bool_or", "every", "stddev", "variance", "rollup", "cube", "grouping",
+  "greatest", "least", "sign", "trunc", "initcap", "left", "right",
+  "repeat", "reverse", "to_char", "to_date", "to_number", "age",
+  "extract", "exists", "any", "all", "some",
+]);
 
 function expr(e: Expr, losses: Losses): string {
   const self = (x: Expr) => expr(x, losses);
@@ -835,7 +920,7 @@ function expr(e: Expr, losses: Losses): string {
     case "bool": return e.value ? "TRUE" : "FALSE";
     case "string": return quoteStr(e.value);
     case "null": return "NULL";
-    case "name": return e.name;
+    case "name": return quoteIdent(e.name);
     case "interp": {
       const parts = e.parts.map((x) => typeof x === "string"
         ? quoteStr(x) : `(${self(x)})::text`).filter((s) => s !== "''");
@@ -857,9 +942,22 @@ function expr(e: Expr, losses: Losses): string {
     }
     case "unary": return e.op === "!" ? `(NOT ${self(e.expr)})` : `(${e.op}${self(e.expr)})`;
     case "call": {
-      const args = e.args.map(self);
+      const args = e.args.map((a) =>
+        a.kind === "string" && a.value === "*" ? "*" : self(a));
       if (e.callee.kind === "name") {
         const arg = (i: number, d: string) => args[i] ?? d;
+        const distinctAgg = /^([a-z]+)Distinct$/.exec(e.callee.name);
+        if (distinctAgg)
+          return `${distinctAgg[1]!.toUpperCase()}(DISTINCT ${args.join(", ")})`;
+        if (e.callee.name === "filter" && e.args.length === 2)
+          return `${self(e.args[0]!)} FILTER (WHERE ${self(e.args[1]!)})`;
+        if (e.callee.name === "like" || e.callee.name === "ilike")
+          return `(${arg(0, "''")} ${e.callee.name.toUpperCase()} ${arg(1, "''")}` +
+            `${args[2] ? ` ESCAPE ${args[2]}` : ""})`;
+        if (e.callee.name === "extract" && e.args.length === 2)
+          return `EXTRACT(${e.args[0]!.kind === "string" ? e.args[0]!.value : args[0]} FROM ${args[1]})`;
+        if (SQL_FUNCTIONS.has(e.callee.name.toLowerCase()))
+          return `${e.callee.name}(${args.join(", ")})`;
         switch (e.callee.name) {
           case "print":
             losses.t1("sql/print-expr", "print in expression position emitted as format()");
@@ -886,6 +984,9 @@ function expr(e: Expr, losses: Losses): string {
           case "select": case "insert": case "update": case "delete":
             return `(${dml(e as DmlCall, losses)})`;
           case "desc": return `${arg(0, "NULL")} DESC`;
+          case "asc": return `${arg(0, "NULL")} ASC`;
+          case "nullsFirst": return `${arg(0, "NULL")} NULLS FIRST`;
+          case "nullsLast": return `${arg(0, "NULL")} NULLS LAST`;
           default:
             if (/^[A-Z]/.test(e.callee.name)) {
               losses.t1("sql/constructor", `${e.callee.name}(...) emitted as ROW(...)`);
@@ -896,7 +997,7 @@ function expr(e: Expr, losses: Losses): string {
       }
       return `${self(e.callee)}(${args.join(", ")})`;
     }
-    case "member": return `${self(e.object)}.${e.name}`;
+    case "member": return `${self(e.object)}.${e.name === "*" ? "*" : quoteIdent(e.name)}`;
     case "index":
       if (!losses.entries.some((x) => x.construct === "sql/index-base"))
         losses.t1("sql/index-base", "SQL arrays index from 1; index not rebased");
@@ -928,20 +1029,33 @@ function dml(e: Extract<Expr, { kind: "call" }>, losses: Losses): string {
           if (c.kind === "string") return c.value;
           if (c.kind === "map" && c.entries.length === 1) {
             const en = c.entries[0]!;
-            return `${self(en.value)} AS ${en.key.kind === "string" ? en.key.value : self(en.key)}`;
+            return `${self(en.value)} AS ${en.key.kind === "string" ? quoteIdent(en.key.value) : self(en.key)}`;
           }
           return self(c);
         }).join(", ")
       : "*";
     let out = `SELECT ${mapGet(arg, "distinct") ? "DISTINCT " : ""}${colStr}`;
     const from = mapGet(arg, "from");
-    if (from) out += ` FROM ${asStr(from, self(from))}`;
+    if (from) {
+      out += ` FROM ${quoteTable(asStr(from, self(from)))}`;
+      const fromAlias = asStr(mapGet(arg, "fromAlias"));
+      if (fromAlias) out += ` AS ${quoteIdent(fromAlias)}`;
+    }
     const joins = mapGet(arg, "joins");
     if (joins?.kind === "array")
       for (const j of joins.items) {
-        out += ` JOIN ${asStr(mapGet(j, "table"))}`;
+        const jt = asStr(mapGet(j, "type"), "inner");
+        const kw = { inner: "JOIN", left: "LEFT JOIN", right: "RIGHT JOIN",
+          full: "FULL OUTER JOIN", cross: "CROSS JOIN" }[jt] ?? "JOIN";
+        out += ` ${kw} ${quoteTable(asStr(mapGet(j, "table")))}`;
+        const alias = asStr(mapGet(j, "alias"));
+        if (alias) out += ` AS ${quoteIdent(alias)}`;
         const on = mapGet(j, "on");
         if (on) out += ` ON ${self(on)}`;
+        const using = mapGet(j, "using");
+        if (using?.kind === "array")
+          out += ` USING (${using.items.map((c) =>
+            quoteIdent(asStr(c, self(c)))).join(", ")})`;
       }
     const where = mapGet(arg, "where");
     if (where) out += ` WHERE ${self(where)}`;
@@ -958,12 +1072,12 @@ function dml(e: Extract<Expr, { kind: "call" }>, losses: Losses): string {
     return out;
   }
   if (kind === "insert") {
-    const table = asStr(mapGet(arg, "table"));
+    const table = quoteTable(asStr(mapGet(arg, "table")));
     const sel = mapGet(arg, "select");
     if (sel?.kind === "call") return `INSERT INTO ${table} ${dml(sel, losses)}`;
     const values = mapGet(arg, "values");
     if (values?.kind === "map" && values.entries.length) {
-      const cols = values.entries.map((en) => en.key.kind === "string" ? en.key.value : self(en.key));
+      const cols = values.entries.map((en) => en.key.kind === "string" ? quoteIdent(en.key.value) : self(en.key));
       return `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${values.entries.map((en) => self(en.value)).join(", ")})`;
     }
     if (values?.kind === "array")
@@ -971,17 +1085,19 @@ function dml(e: Extract<Expr, { kind: "call" }>, losses: Losses): string {
     return `INSERT INTO ${table} DEFAULT VALUES`;
   }
   if (kind === "update") {
-    const table = asStr(mapGet(arg, "table"));
+    const table = quoteTable(asStr(mapGet(arg, "table")));
+    const alias = asStr(mapGet(arg, "alias"));
     const set = mapGet(arg, "set");
     const sets = set?.kind === "map"
-      ? set.entries.map((en) => `${en.key.kind === "string" ? en.key.value : self(en.key)} = ${self(en.value)}`).join(", ")
+      ? set.entries.map((en) => `${en.key.kind === "string" ? quoteTable(en.key.value) : self(en.key)} = ${self(en.value)}`).join(", ")
       : "";
     const where = mapGet(arg, "where");
-    return `UPDATE ${table} SET ${sets}${where ? ` WHERE ${self(where)}` : ""}`;
+    return `UPDATE ${table}${alias ? ` AS ${quoteIdent(alias)}` : ""} SET ${sets}${where ? ` WHERE ${self(where)}` : ""}`;
   }
-  const table = asStr(mapGet(arg, "table"));
+  const table = quoteTable(asStr(mapGet(arg, "table")));
+  const alias = asStr(mapGet(arg, "alias"));
   const where = mapGet(arg, "where");
-  return `DELETE FROM ${table}${where ? ` WHERE ${self(where)}` : ""}`;
+  return `DELETE FROM ${table}${alias ? ` AS ${quoteIdent(alias)}` : ""}${where ? ` WHERE ${self(where)}` : ""}`;
 }
 
 type DmlCall = Extract<Expr, { kind: "call" }>;
@@ -1121,7 +1237,10 @@ export const sql = definePreset({
           p.next();
           if (p.match("IF")) { p.expect("NOT"); p.expect("EXISTS"); }
           let table = p.ident();
-          while (p.match(".")) table = p.ident();
+          while (p.match(".")) {
+            losses.t1("sql/schema", `schema qualifier on CREATE TABLE ${table} dropped from decl name`);
+            table = p.ident();
+          }
           if (p.is("AS")) {
             losses.t2("sql/create-table-as", "CREATE TABLE AS SELECT is native-only");
             p.skipToSemi();

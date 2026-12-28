@@ -223,9 +223,11 @@ describe("data languages", () => {
     expect(r.code).toContain("| 1 | a |");
   });
 
-  test("yaml anchors refuse T2, toml null refuses T2, bad json refuses", () => {
-    const anchor = tryTranslate("a: &x 1\nb: *x\n", "yaml", "json");
-    expect("refused" in anchor && anchor.report.tier).toBe("T2");
+  test("yaml anchors expand with T1, toml null refuses T2, bad json refuses", () => {
+    const anchor = translate("a: &x 1\nb: *x\n", "yaml", "json");
+    expect(JSON.parse(anchor.code)).toEqual({ a: 1, b: 1 });
+    expect(anchor.report.tier).toBe("T1");
+    expect(constructs(anchor)).toContain("yaml/anchor");
     const nul = tryTranslate('{"a": null}', "json", "toml");
     expect("refused" in nul && constructs(nul)).toContain("toml/null");
     const bad = tryTranslate("{nope", "json", "yaml");
@@ -276,11 +278,20 @@ describe("css / scss", () => {
     expect(back.code).toContain(".btn");
   });
 
-  test("scss mixin: verbatim same-format, T2 cross-format", () => {
+  test("scss mixin: unused definition drops with T1, used mixin expands", () => {
     const src = "@mixin big { font-size: 2em; }\n.a { color: red; }\n";
-    expect(translate(src, "scss", "scss").code).toContain("@mixin big");
-    const cross = tryTranslate(src, "scss", "css");
-    expect("refused" in cross && constructs(cross)).toContain("raw/scss");
+    const same = translate(src, "scss", "scss");
+    expect(same.code).toBe(".a {\n  color: red;\n}\n");
+    expect(same.report.tier).toBe("T1");
+    expect(constructs(same)).toEqual(["scss/mixin"]);
+    const cross = translate(src, "scss", "css");
+    expect(cross.code).toBe(".a {\n  color: red;\n}\n");
+    expect(constructs(cross)).toEqual(["scss/mixin"]);
+    const used = translate(
+      "@mixin big($s) { font-size: $s; }\n.a { @include big(2em); color: red; }\n",
+      "scss", "css");
+    expect(used.code).toBe(".a {\n  font-size: 2em;\n  color: red;\n}\n");
+    expect(constructs(used)).toEqual(["scss/mixin", "scss/include"]);
   });
 
   test("stylesheet -> html bridges as <style> (T1)", () => {
@@ -347,10 +358,15 @@ describe("unsupported constructs: raw verbatim same-format, T2 cross-format", ()
     expect("refused" in cross && constructs(cross)).toContain("raw/latex");
   });
 
-  test("typst #let, rst unknown directive, org drawer", () => {
-    expect("refused" in tryTranslate("#let x = 1\n\nHello\n", "typst", "md")).toBe(true);
-    expect("refused" in tryTranslate(".. toctree::\n\n   intro\n", "rst", "md")).toBe(true);
-    expect(translate("#let x = 1\n", "typst", "typst").code).toContain("#let x = 1");
+  test("typst #let substitutes with T1, rst unknown directive refuses, org drawer bridges", () => {
+    const letMd = translate('#let name = "Ada"\n\nHello #name\n', "typst", "md");
+    expect(letMd.code).toBe("Hello Ada\n");
+    expect(constructs(letMd)).toEqual(["typst/let", "typst/let"]);
+    const rst = tryTranslate(".. toctree::\n\n   intro\n", "rst", "md");
+    expect("refused" in rst && constructs(rst)).toContain("raw/rst");
+    const org = translate("* Hi\n:PROPERTIES:\n:ID: 123\n:END:\nBody\n", "org", "md");
+    expect(org.code).toBe('# Hi\n\n---\nid: "123"\n---\n\nBody\n');
+    expect(constructs(org)).toContain("org/properties");
   });
 
   test("html script: verbatim in html/markdown (T1), T2 elsewhere", () => {
@@ -362,11 +378,14 @@ describe("unsupported constructs: raw verbatim same-format, T2 cross-format", ()
     expect("refused" in tryTranslate(src, "html", "latex")).toBe(true);
   });
 
-  test("unknown latex command inline is raw, not dropped", () => {
-    const r = tryTranslate("Text \\cite{knuth} here.\n", "latex", "md");
-    expect("refused" in r && constructs(r)).toContain("raw/latex");
-    expect(translate("Text \\cite{knuth} here.\n", "latex", "latex").code)
-      .toContain("\\cite{knuth}");
+  test("latex citation bridges to pandoc form with T1, not dropped", () => {
+    const r = translate("Text \\cite{knuth} here.\n", "latex", "md");
+    expect(r.code).toBe("Text \\[@knuth\\] here.\n");
+    expect(r.report.tier).toBe("T1");
+    expect(constructs(r)).toEqual(["latex/cite"]);
+    const same = translate("Text \\cite{knuth} here.\n", "latex", "latex");
+    expect(same.code).toContain("Text [@knuth] here.");
+    expect(constructs(same)).toEqual(["latex/cite"]);
   });
 });
 

@@ -42,6 +42,8 @@ import {
   isTemplateMarker, normalizeNodes, templateDecls,
   type TplFilter, type TplNode,
 } from "../template-ir";
+import { isDocMarker } from "../doc-ir";
+import { docBlocksToHtmlFragment } from "./markup";
 
 // ------------------------------------------------------------------ config
 const SEM = {
@@ -7867,10 +7869,15 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
           if (lang === "jinja")
             mods.push(special.$withContext.value
               ? "with context" : "without context");
-          else if (!special.$withContext.value)
+          else if (!special.$withContext.value && lang !== "twig")
             ctx.losses.t1(`${lang}/include-context`,
               "without-context include bridged as normal include; caller variables remain visible");
+          // twig: without-context is exactly `only` (added below);
+          // with-context is the twig/liquid/nunjucks default, exact
         }
+        if (special.$only && lang !== "twig")
+          ctx.losses.t1(`${lang}/include-only`,
+            "include only (isolated scope) bridged as normal include; caller variables remain visible");
         if (liquid) {
           const args = argsStr(realArgs, ctx, "colon");
           return `{% include ${pathArg}${args ? `, ${args}` : ""} %}`;
@@ -7878,7 +7885,9 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
         if (lang === "twig") {
           const withArgs = Object.keys(realArgs).length
             ? ` with ${argsStr(realArgs, ctx, "js-object")}` : "";
-          const only = special.$only ? " only" : "";
+          const only = special.$only ||
+            (special.$withContext?.kind === "bool" &&
+             !special.$withContext.value) ? " only" : "";
           return `{% include ${pathArg}${mods.length ? ` ${mods.join(" ")}` : ""}${withArgs}${only} %}`;
         }
         const sets = Object.entries(realArgs).map(([k, v]) =>
@@ -7916,7 +7925,10 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
         if (liquid)
           return unsupported(ctx, "liquid/import",
             "macro imports have no Liquid equivalent", "");
-        const wc = node.withContext === undefined ? ""
+        if (lang === "twig" && node.withContext !== undefined)
+          ctx.losses.t1("twig/import-context",
+            "macro import context modifier has no Twig equivalent and was dropped; Twig macros are isolated");
+        const wc = lang === "twig" || node.withContext === undefined ? ""
           : node.withContext ? " with context" : " without context";
         if (node.names?.length)
           return `{% from '${node.path}' import ` +
@@ -11213,10 +11225,13 @@ function declToNodes(d: Decl, cc: CodeCtx,
     case "template": return [...d.nodes];
     case "comment": return [commentNode(d.text)];
     case "native": return [rawNode(d.lang, d.source)];
-    case "doc":
-      ccT2(cc, "template/doc",
-        `document decl cannot emit as ${cc.cfg.name} template`);
-      return [commentNode("slop T2 doc decl")];
+    case "doc": {
+      ccT1(cc, "template/doc",
+        `document bridged as literal HTML in ${cc.cfg.name} template ` +
+        `(static content; no template logic added)`);
+      const html = docBlocksToHtmlFragment(d.blocks, cc.losses);
+      return html ? [{ kind: "text", text: html + "\n" }] : [];
+    }
     case "alias":
       ccT1(cc, `${lang}/alias`,
         `type alias ${d.name} preserved as comment (types are not enforced in ${cc.cfg.name})`);
@@ -11399,10 +11414,12 @@ function moduleNodes(module: Module, cfg: Cfg, losses: Losses): TplNode[] {
   };
   ctx.code = cc;
   let hasTemplate = false;
+  let hasDoc = false;
   let mainCount = 0;
   let anyPrint = false;
   for (const d of module.decls) {
     if (d.kind === "template") hasTemplate = true;
+    if (d.kind === "doc") hasDoc = true;
     if (d.kind === "fn" && d.name === "_main") mainCount++;
     else if (d.kind === "fn")
       cc.fns.set(d.name, { params: d.params, kind: FN_KIND[cfg.id],
@@ -11420,6 +11437,8 @@ function moduleNodes(module: Module, cfg: Cfg, losses: Losses): TplNode[] {
   let mainSeen = 0;
   for (const d of module.decls) {
     if (d.kind === "native" && isTemplateMarker(d) && hasTemplate)
+      continue;
+    if (d.kind === "native" && isDocMarker(d) && hasDoc)
       continue;
     if (d.kind === "fn" && d.name === "_main") {
       mainSeen++;
