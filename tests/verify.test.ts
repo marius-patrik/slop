@@ -66,7 +66,8 @@ describe("compileCheck", () => {
   });
 
   test("unknown language: skipped with spec list", async () => {
-    const r = await compileCheck("whatever", "cobol");
+    // cobol has a spec now (all 93 presets do); use a non-preset
+    const r = await compileCheck("whatever", "brainfuck");
     expect(r.status).toBe("skipped");
     expect(r.reason).toContain("no toolchain spec");
   });
@@ -353,19 +354,24 @@ describe("new7 toolchains (c/cpp/zig/haskell/elixir/lua/sql)", () => {
 });
 
 describe("corpus runner", () => {
-  test("built-in corpus: python/ts/js targets all verified", async () => {
+  test("built-in corpus: ts/js targets — verified except classes/errors refused", async () => {
     const report = await runCorpus(CORPUS, { targets: ["typescript", "javascript"] });
-    // 3 python cases x2 targets + ts case restricted to javascript
-    expect(report.summary.total).toBe(7);
-    expect(report.summary.verified).toBe(7);
+    // 3 python cases x2 + ts case -> js + strings/collections x2
+    // + classes/errors x2 (refused: Python parser has no class/try yet)
+    // + async js -> ts = 16 entries, 12 verified, 4 refused
+    expect(report.summary.total).toBe(16);
+    expect(report.summary.verified).toBe(12);
+    expect(report.summary.refused).toBe(4);
     expect(report.summary.skipped).toBe(0);
-    for (const e of report.entries) {
+    for (const e of report.entries.filter((x) => x.status === "refused"))
+      expect(["classes-counter", "errors-try-except"]).toContain(e.case);
+    for (const e of report.entries.filter((x) => x.status === "verified")) {
       expect(e.result.sourceOut).toBe(
         CORPUS.find((c) => c.name === e.case)?.expectedStdout);
     }
     const text = formatCorpusReport(report);
     expect(text).toContain("toolchains");
-    expect(text).toContain("verified 7");
+    expect(text).toContain("verified 12");
   }, 60_000);
 
   test("full matrix shape: deterministic order, honest skips", async () => {
@@ -435,11 +441,14 @@ describe("cli verify/corpus", () => {
     }
   }, 30_000);
 
-  test("corpus --to typescript,javascript exits 0, --json parses", async () => {
+  test("corpus --to typescript,javascript: classes/errors refused -> exit 3, --json parses", async () => {
     const r = await cli(["corpus", "--to", "typescript,javascript", "--json"]);
-    expect(r.code).toBe(0);
+    // refused entries are failures for the CLI gate, honestly: the
+    // Python parser cannot do classes/try yet (see corpus.ts)
+    expect(r.code).toBe(3);
     const report = JSON.parse(r.out);
-    expect(report.summary.verified).toBe(report.summary.total);
-    expect(report.summary.total).toBeGreaterThan(0);
+    expect(report.summary.total).toBe(16);
+    expect(report.summary.verified).toBe(12);
+    expect(report.summary.refused).toBe(4);
   }, 60_000);
 });
