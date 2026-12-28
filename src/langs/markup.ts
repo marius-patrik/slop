@@ -1549,7 +1549,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
   let fnCount = 0;
   return {
     lang: "latex", losses, escape: "\\",
-    math: [["\\(", "\\)"], ["$", "$"]],
+    math: [["\\[", "\\]"], ["\\(", "\\)"], ["$", "$"]],
     footnoteDefs,
     unescapeText: (s) => s
       .replace(/---/g, "—").replace(/--/g, "–")
@@ -3714,7 +3714,7 @@ function orgInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
   return {
     lang: "org", losses, escape: "\\",
     strong: ["*"], em: ["/", "_"], strike: ["+"], code: ["=", "~"],
-    math: [["\\(", "\\)"], ["$", "$"]],
+    math: [["\\[", "\\]"], ["\\(", "\\)"], ["$", "$"]],
     footnoteDefs,
     special(src, pos, parse) {
       const rest = src.slice(pos);
@@ -4256,8 +4256,15 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
             const pm = /^\$([\w-]+)\s*(?::\s*([\s\S]+))?$/.exec(x);
             return { name: pm?.[1] ?? x, def: pm?.[2]?.trim() };
           });
+        const wrapped = liftStylesheet(
+          `__slop_mixin__ {${mm[3]!}}`, "scss", losses);
+        const holder = wrapped.find((b) => b.kind === "rule");
         mixins.set(mm[1]!, { params,
-          body: liftStylesheet(mm[3]!, "scss", losses) });
+          body: holder?.kind === "rule"
+            ? [{ kind: "rule", selector: "",
+                declarations: holder.declarations },
+               ...(holder.children ?? [])]
+            : [] });
       }
     }
   }
@@ -4317,12 +4324,18 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
             expandBlocks(b.children ?? [], bindings, content)));
           continue;
         }
+        const expandedChildren = b.children
+          ? expandBlocks(b.children, bindings, content) : undefined;
+        const hoisted = (expandedChildren ?? [])
+          .filter((c) => c.kind === "rule" && c.selector === "")
+          .flatMap((c) => c.kind === "rule" ? c.declarations : []);
+        const keptChildren = (expandedChildren ?? [])
+          .filter((c) => !(c.kind === "rule" && c.selector === ""));
         out.push({ ...b,
           selector: subst(b.selector, bindings),
-          declarations: b.declarations.map((d) => ({
-            prop: d.prop, value: subst(d.value, bindings) })),
-          children: b.children
-            ? expandBlocks(b.children, bindings, content) : undefined });
+          declarations: [...hoisted, ...b.declarations.map((d) => ({
+            prop: d.prop, value: subst(d.value, bindings) }))],
+          children: keptChildren.length ? keptChildren : undefined });
         continue;
       }
       out.push(b);
