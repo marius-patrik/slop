@@ -27,7 +27,8 @@ export type DocInline =
 export type DocListItem = { blocks: DocBlock[]; checked?: boolean };
 
 export type DocBlock =
-  | { kind: "heading"; level: number; children: DocInline[] } // 1..6
+  | { kind: "heading"; level: number; children: DocInline[];
+      attrs?: Record<string, string> } // 1..6; attrs: id/class/...
   | { kind: "para"; children: DocInline[] }
   | { kind: "list"; ordered: boolean; start?: number; items: DocListItem[] }
   | { kind: "code"; lang?: string; text: string }
@@ -150,7 +151,10 @@ export function blocksToData(blocks: DocBlock[], lang: string, losses: Losses): 
           into[sp < 0 ? b.selector : b.selector.slice(0, sp)] =
             sp < 0 ? "" : b.selector.slice(sp + 1);
         } else if (b.kind === "rule") {
-          const decls: Record<string, DocData> = {};
+          const existing = into[b.selector];
+          const decls: Record<string, DocData> =
+            existing && typeof existing === "object" && !Array.isArray(existing)
+              ? existing : {};
           for (const d of b.declarations) decls[d.prop] = d.value;
           if (b.children?.length) put(b.children, decls);
           into[b.selector] = decls;
@@ -187,7 +191,9 @@ export function dataToBlocks(value: DocData): DocBlock[] {
 
 // ---------------------------------------------------------------- YAML subset
 // Block mappings/sequences, flow collections, quoted/plain scalars, block
-// scalars (| >), comments. Anchors/aliases/tags/multi-doc: T2, not guessed.
+// scalars (| >), comments, anchors/aliases/merge keys (expanded, T1),
+// explicit tags, explicit (?) scalar keys, multi-doc (array, T1).
+// Non-scalar complex keys and custom tags: T2, not guessed.
 
 export function parseYaml(src: string, losses: Losses): DocData {
   const normalized = src.replace(/\r\n?/g, "\n");
@@ -207,7 +213,8 @@ export function parseYaml(src: string, losses: Losses): DocData {
     cur.push(l);
   }
   if (sawSep || cur.some((x) => x.trim())) docChunks.push(cur.join("\n"));
-  const docs = docChunks.filter((d) => d.trim());
+  const docs = docChunks.filter((d) =>
+    d.split("\n").some((l) => l.trim() && !/^%(YAML|TAG)\s/.test(l)));
   if (docs.length > 1) {
     losses.t1("yaml/multi-doc",
       "multiple YAML documents bridged as an array of documents");
@@ -223,59 +230,170 @@ function parseYamlDoc(src: string, losses: Losses): DocData {
   rawLines.forEach((raw, i) => {
     if (/^---(\s|$)/.test(raw)) return;
     if (/^\.\.\.(\s|$)/.test(raw)) return;
+    if (/^%(YAML|TAG)\s/.test(raw)) {
+      losses.t1("yaml/directive", `YAML directive dropped: ${raw.trim()}`);
+      return;
+    }
     const stripped = stripYamlComment(raw);
     if (!stripped.trim()) return;
     lines.push({ indent: stripped.length - stripped.trimStart().length,
       text: stripped.trim(), raw, no: i + 1 });
   });
-  if (/(^|\s)[&*][A-Za-z0-9_-]+/.test(src) || /<<\s*:/.test(src))
-    losses.t2("yaml/anchor", "YAML anchors/aliases/merge keys are not modelled");
   if (!lines.length) return null;
+  const anchors = new Map<string, DocData>();
+  let anchorNote = false;
+  const noteAnchor = () => {
+    if (!anchorNote) {
+      anchorNote = true;
+      losses.t1("yaml/anchor",
+        "YAML anchors/aliases/merge keys expanded to plain values; sharing identity is not preserved");
+    }
+  };
+  const clone = (v: DocData): DocData =>
+    v === null || typeof v !== "object" ? v : JSON.parse(JSON.stringify(v)) as DocData;
+  const registerAnchor = (name: string, v: DocData) => {
+    noteAnchor();
+    if (anchors.has(name))
+      losses.t1("yaml/anchor-redefined",
+        `anchor &${name} redefined; later aliases see the new value`);
+    anchors.set(name, clone(v));
+    return v;
+  };
+  const aliasValue = (name: string): DocData => {
+    noteAnchor();
+    if (!anchors.has(name)) {
+      losses.t2("yaml/alias", `alias *${name} has no preceding anchor &${name}`);
+      return null;
+    }
+    return clone(anchors.get(name)!);
+  };
 
   let pos = 0;
   const peek = () => lines[pos];
 
-  function scalar(s: string): DocData {
-    s = s.trim();
-    const tagM = /^(!{1,2}[A-Za-z0-9_-]+)\s+([\s\S]+)$/.exec(s);
-    if (tagM) {
-      const tag = tagM[1]!;
-      const inner = scalar(tagM[2]!);
-      switch (tag) {
-        case "!!str": return String(inner);
-        case "!!int": return typeof inner === "number" ? Math.trunc(inner)
-          : parseInt(String(inner), 10);
-        case "!!float": return typeof inner === "number" ? inner
-          : parseFloat(String(inner));
-        case "!!bool": return inner === true || inner === "true";
-        case "!!null": return null;
-        case "!!seq": case "!!map": return inner;
-        default:
-          losses.t2("yaml/tag", `custom YAML tag ${tag} is not modelled`);
-          return inner;
+  function scalar(sIn: string): DocData {
+    let s = sIn.trim();
+    // anchor / tag prefixes, either order: &a !!str x, !!str &a x
+    let anchor: string | undefined;
+    let tag: string | undefined;
+    for (;;) {
+      const am = /^&([A-Za-z0-9_-]+)(?:\s+([\s\S]+))?$/.exec(s);
+      if (am && (am[2] !== undefined || s.startsWith("&"))) {
+        anchor = am[1]!;
+        s = (am[2] ?? "").trim();
+        if (!s) break;
+        continue;
       }
+      const tm = /^(!{1,2}[A-Za-z0-9_/-]+)(?:\s+([\s\S]+))?$/.exec(s);
+      if (tm && tm[2] !== undefined) { tag = tm[1]!; s = tm[2]!.trim(); continue; }
+      break;
     }
+    const finish = (v: DocData): DocData => {
+      let out = v;
+      if (tag) {
+        switch (tag) {
+          case "!!str": out = out === null ? "null" : String(out); break;
+          case "!!int": {
+            if (typeof out === "number") out = Math.trunc(out);
+            else {
+              const t = String(out).replace(/_/g, "");
+              const n = /^-?0x[0-9a-fA-F]+$/.test(t) ? parseInt(t, 16)
+                : /^-?0o[0-7]+$/.test(t) ? parseInt(t.replace("0o", ""), 8) *
+                    (t.startsWith("-") ? -1 : 1)
+                : /^-?0b[01]+$/.test(t) ? parseInt(t.replace("0b", ""), 2) *
+                    (t.startsWith("-") ? -1 : 1)
+                : parseInt(t, 10);
+              if (Number.isNaN(n))
+                losses.t2("yaml/tag", `!!int value ${JSON.stringify(out)} is not an integer`);
+              out = n;
+            }
+            break;
+          }
+          case "!!float":
+            out = typeof out === "number" ? out : parseFloat(String(out));
+            if (typeof out === "number" && Number.isNaN(out) &&
+                !/nan/i.test(String(v)))
+              losses.t2("yaml/tag", `!!float value ${JSON.stringify(v)} is not a number`);
+            break;
+          case "!!bool":
+            out = out === true ||
+              /^(true|True|TRUE|yes|Yes|YES|on|On|ON|y|Y)$/.test(String(out));
+            break;
+          case "!!null": out = null; break;
+          case "!!seq": case "!!map": break;
+          case "!!timestamp":
+            losses.t1("yaml/timestamp",
+              `timestamp ${String(out)} bridged as ISO string`);
+            out = String(out);
+            break;
+          case "!!binary":
+            losses.t1("yaml/binary", "!!binary bridged as base64 string");
+            out = String(out).replace(/\s+/g, "");
+            break;
+          case "!!set": case "!!omap": case "!!pairs":
+            losses.t2("yaml/tag", `YAML tag ${tag} is not modelled`);
+            break;
+          default:
+            losses.t2("yaml/tag", `custom YAML tag ${tag} is not modelled`);
+        }
+      }
+      return anchor ? registerAnchor(anchor, out) : out;
+    };
+    if (!s) return finish(null);
+    const aliasM = /^\*([A-Za-z0-9_-]+)$/.exec(s);
+    if (aliasM) return finish(aliasValue(aliasM[1]!));
     if (s.startsWith("[") || s.startsWith("{")) {
       const [v, end] = parseFlow(s, 0);
       if (s.slice(end).trim()) losses.t1("yaml/flow", `trailing content after flow value: ${s.slice(end).trim()}`);
-      return v;
+      return finish(v);
     }
-    if (s.startsWith('"')) { try { return JSON.parse(s) as string; } catch { return s.slice(1, -1); } }
-    if (s.startsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
-    if (/^(null|~|Null|NULL)$/.test(s)) return null;
-    if (/^(true|True|TRUE)$/.test(s)) return true;
-    if (/^(false|False|FALSE)$/.test(s)) return false;
-    if (/^-?(0|[1-9][0-9_]*)$/.test(s)) return parseInt(s.replace(/_/g, ""), 10);
-    if (/^-?[0-9][0-9_]*(\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(s) && /[.eE]/.test(s))
-      return parseFloat(s.replace(/_/g, ""));
-    if (/^\.(inf|Inf|INF)$/.test(s)) { losses.t1("yaml/inf", ".inf bridged as string"); return s; }
-    if (/^\.(nan|NaN|NAN)$/.test(s)) { losses.t1("yaml/nan", ".nan bridged as string"); return s; }
-    return s;
+    if (s.startsWith('"')) { try { return finish(JSON.parse(s) as string); } catch { return finish(s.slice(1, -1)); } }
+    if (s.startsWith("'")) return finish(s.slice(1, -1).replace(/''/g, "'"));
+    if (/^(null|~|Null|NULL)$/.test(s)) return finish(null);
+    if (/^(true|True|TRUE)$/.test(s)) return finish(true);
+    if (/^(false|False|FALSE)$/.test(s)) return finish(false);
+    const num = s.replace(/_/g, "");
+    if (/^-?0x[0-9a-fA-F]+$/.test(num)) return finish(parseInt(num, 16));
+    if (/^-?0o[0-7]+$/.test(num))
+      return finish((num.startsWith("-") ? -1 : 1) *
+        parseInt(num.replace(/^-?0o/, ""), 8));
+    if (/^-?0b[01]+$/.test(num))
+      return finish((num.startsWith("-") ? -1 : 1) *
+        parseInt(num.replace(/^-?0b/, ""), 2));
+    if (/^[+-]?(0|[1-9][0-9]*)$/.test(num)) return finish(parseInt(num, 10));
+    if (/^[+-]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][+-]?[0-9]+)?$/.test(num) &&
+        /[.eE]/.test(num))
+      return finish(parseFloat(num));
+    if (/^[+-]?\.(inf|Inf|INF)$/.test(s)) { losses.t1("yaml/inf", ".inf bridged as string"); return finish(s); }
+    if (/^\.(nan|NaN|NAN)$/.test(s)) { losses.t1("yaml/nan", ".nan bridged as string"); return finish(s); }
+    return finish(s);
+  }
+
+  function mergeInto(obj: Record<string, DocData>, v: DocData) {
+    noteAnchor();
+    const sources = Array.isArray(v) ? v : [v];
+    for (const src of sources) {
+      if (!src || typeof src !== "object" || Array.isArray(src)) {
+        losses.t2("yaml/merge",
+          "merge key << value is not a mapping (or list of mappings)");
+        continue;
+      }
+      for (const [k, val] of Object.entries(src))
+        if (!(k in obj)) obj[k] = clone(val);
+    }
   }
 
   function parseFlow(s: string, i: number): [DocData, number] {
     const skip = () => { while (i < s.length && /\s/.test(s[i]!)) i++; };
     skip();
+    const prefix = /^(&[A-Za-z0-9_-]+|!![A-Za-z]+)\s+/.exec(s.slice(i));
+    if (prefix && /[[{\"']/.test(s[i + prefix[0].length] ?? "")) {
+      const [v, e] = parseFlow(s, i + prefix[0].length);
+      if (prefix[1]!.startsWith("&"))
+        return [registerAnchor(prefix[1]!.slice(1), v), e];
+      if (prefix[1] === "!!str") return [String(v), e];
+      return [v, e];
+    }
     const c = s[i];
     if (c === "[") {
       i++; const arr: DocData[] = []; skip();
@@ -289,7 +407,8 @@ function parseYamlDoc(src: string, losses: Losses): DocData {
       return [arr, i];
     }
     if (c === "{") {
-      i++; const obj: Record<string, DocData> = {}; skip();
+      i++; const obj: Record<string, DocData> = {};
+      const explicit = new Set<string>(); skip();
       if (s[i] === "}") return [obj, i + 1];
       for (;;) {
         skip();
@@ -300,7 +419,15 @@ function parseYamlDoc(src: string, losses: Losses): DocData {
           const m = /^[^:,{}[\]]+/.exec(s.slice(i))!; key = m[0].trim(); i += m[0].length;
         }
         skip(); if (s[i] === ":") i++;
-        const [v, e] = parseFlow(s, i); obj[key] = v; i = e; skip();
+        const [v, e] = parseFlow(s, i); i = e; skip();
+        if (key === "<<") mergeInto(obj, v);
+        else {
+          if (explicit.has(key))
+            losses.t1("yaml/duplicate-key",
+              `duplicate mapping key ${JSON.stringify(key)}; last value wins`);
+          explicit.add(key);
+          obj[key] = v;
+        }
         if (s[i] === ",") { i++; continue; }
         if (s[i] === "}") { i++; break; }
         break;
@@ -384,48 +511,128 @@ function parseYamlDoc(src: string, losses: Losses): DocData {
     return body.length ? out + "\n" : out;
   }
 
+  // "&anchor" / "!!tag" alone (value is the following block), or
+  // "&anchor |" style prefix before a block scalar header.
+  function blockPrefix(rest: string):
+      { anchor?: string; tag?: string; rest: string } | null {
+    let anchor: string | undefined, tag: string | undefined, r = rest.trim();
+    for (;;) {
+      const am = /^&([A-Za-z0-9_-]+)(?:\s+([\s\S]+))?$/.exec(r);
+      if (am) { anchor = am[1]!; r = (am[2] ?? "").trim(); continue; }
+      const tm = /^(!{1,2}[A-Za-z0-9_/-]+)(?:\s+([\s\S]+))?$/.exec(r);
+      if (tm) { tag = tm[1]!; r = (tm[2] ?? "").trim(); continue; }
+      break;
+    }
+    if (!anchor && !tag) return null;
+    if (r && !/^[|>][+-]?\d?$/.test(r)) return null;
+    return { anchor, tag, rest: r };
+  }
+  const applyBlockPrefix = (
+      pre: { anchor?: string; tag?: string }, v: DocData): DocData => {
+    let out = v;
+    if (pre.tag === "!!str") out = String(out);
+    else if (pre.tag && pre.tag !== "!!seq" && pre.tag !== "!!map")
+      losses.t2("yaml/tag", `YAML tag ${pre.tag} on a block value is not modelled`);
+    return pre.anchor ? registerAnchor(pre.anchor, out) : out;
+  };
+
   function parseNode(minIndent: number): DocData {
     const line = peek();
     if (!line || line.indent < minIndent) return null;
     const indent = line.indent;
+    const alone = blockPrefix(line.text);
+    if (alone && !alone.rest) {
+      pos++;
+      const v = peek() && peek()!.indent >= indent
+        ? parseNode(peek()!.indent) : null;
+      return applyBlockPrefix(alone, v);
+    }
     if (line.text === "-" || line.text.startsWith("- ")) {
       const arr: DocData[] = [];
       while (peek() && peek()!.indent === indent &&
              (peek()!.text === "-" || peek()!.text.startsWith("- "))) {
         const cur = peek()!;
         const rest = cur.text.slice(1).trim();
-        if (/^[|>][+-]?\d?$/.test(rest)) {
+        const pre = blockPrefix(rest);
+        if (/^[|>][+-]?\d?$/.test(rest) || (pre && pre.rest)) {
           pos++;
-          arr.push(blockScalar(rest, indent, cur.no));
+          arr.push(applyBlockPrefix(pre ?? {},
+            blockScalar(pre?.rest ?? rest, indent, cur.no)));
+          continue;
+        }
+        if (pre && !pre.rest) {
+          pos++;
+          arr.push(applyBlockPrefix(pre,
+            peek() && peek()!.indent > indent ? parseNode(peek()!.indent) : null));
           continue;
         }
         if (!rest) { pos++; arr.push(parseNode(indent + 1)); continue; }
-        // inline first entry of a nested map/seq: rewrite line in place
+        // "- &a key: 1" anchored inline map
+        const anchored = /^&([A-Za-z0-9_-]+)\s+([\s\S]+)$/.exec(rest);
         const virtualIndent = indent + (cur.text.length - cur.text.slice(1).trimStart().length);
-        lines[pos] = { ...cur, indent: virtualIndent, text: rest };
-        arr.push(parseNode(virtualIndent));
+        lines[pos] = { ...cur, indent: virtualIndent,
+          text: anchored ? anchored[2]! : rest };
+        const item = parseNode(virtualIndent);
+        arr.push(anchored ? registerAnchor(anchored[1]!, item) : item);
       }
       return arr;
     }
-    const kv = splitKey(line.text);
-    if (kv) {
+    const isMapLine = (t: string) => !!splitKey(t) || t.startsWith("? ");
+    if (isMapLine(line.text)) {
       const obj: Record<string, DocData> = {};
-      while (peek() && peek()!.indent === indent) {
-        const entry = splitKey(peek()!.text);
-        if (!entry) break;
+      const explicit = new Set<string>();
+      const assign = (key: string, val: DocData) => {
+        if (key === "<<") { mergeInto(obj, val); return; }
+        if (explicit.has(key))
+          losses.t1("yaml/duplicate-key",
+            `duplicate mapping key ${JSON.stringify(key)}; last value wins`);
+        explicit.add(key);
+        obj[key] = val;
+      };
+      while (peek() && peek()!.indent === indent && isMapLine(peek()!.text)) {
+        let entry = splitKey(peek()!.text);
+        if (!entry) {
+          // explicit key: "? key" then ": value" on the next line
+          const keyText = peek()!.text.slice(2).trim();
+          pos++;
+          let key: string;
+          if (/^[[{]/.test(keyText)) {
+            losses.t2("yaml/complex-key",
+              `non-scalar YAML mapping key ${keyText} is not modelled`);
+            key = keyText;
+          } else key = String(scalar(keyText));
+          const valLine = peek();
+          if (!valLine || valLine.indent !== indent ||
+              !(valLine.text === ":" || valLine.text.startsWith(": "))) {
+            losses.t2("yaml/complex-key",
+              `explicit key ? ${keyText} has no following ": value" line`);
+            assign(key, null);
+            continue;
+          }
+          entry = { key, rest: valLine.text.slice(1).trim() };
+        }
         pos++;
-        if (/^[|>][+-]?\d?$/.test(entry.rest) ||
-            /^[|>][+-]?\d?$/.test(entry.rest.trim())) {
-          obj[entry.key] = blockScalar(entry.rest.trim(), indent,
-            lines[pos - 1]!.no);
+        const pre = entry.rest ? blockPrefix(entry.rest) : null;
+        let val: DocData;
+        if (/^[|>][+-]?\d?$/.test(entry.rest.trim()) || (pre && pre.rest)) {
+          val = applyBlockPrefix(pre ?? {},
+            blockScalar(pre?.rest ?? entry.rest.trim(), indent,
+              lines[pos - 1]!.no));
+        } else if (pre && !pre.rest) {
+          val = applyBlockPrefix(pre,
+            peek() && peek()!.indent > indent ? parseNode(peek()!.indent)
+            : peek() && peek()!.indent === indent &&
+                (peek()!.text === "-" || peek()!.text.startsWith("- "))
+              ? parseNode(indent) : null);
         } else if (entry.rest) {
-          obj[entry.key] = scalar(entry.rest);
+          val = scalar(entry.rest);
         } else if (peek() && peek()!.indent > indent) {
-          obj[entry.key] = parseNode(peek()!.indent);
+          val = parseNode(peek()!.indent);
         } else if (peek() && peek()!.indent === indent &&
                    (peek()!.text === "-" || peek()!.text.startsWith("- "))) {
-          obj[entry.key] = parseNode(indent); // sequences may sit at key indent
-        } else obj[entry.key] = null;
+          val = parseNode(indent); // sequences may sit at key indent
+        } else val = null;
+        assign(entry.key, val);
       }
       return obj;
     }
@@ -433,8 +640,6 @@ function parseYamlDoc(src: string, losses: Losses): DocData {
     return scalar(line.text);
   }
 
-  if (lines[0]!.text.startsWith("? "))
-    losses.t2("yaml/complex-key", "YAML complex mapping keys are not modelled");
   const value = parseNode(lines[0]!.indent);
   if (pos < lines.length)
     losses.t2(lines[pos]!.text.startsWith("? ")
@@ -456,7 +661,7 @@ function stripYamlComment(raw: string): string {
   return raw.trimEnd();
 }
 
-const YAML_PLAIN_BAD = /^[-?:,[\]{}#&*!|>'"%@`]|:\s|\s#|^\s|\s$|^$|^(null|~|true|false|True|False|TRUE|FALSE|Null|NULL)$|^-?[0-9][0-9_]*(\.[0-9]+)?([eE][+-]?[0-9]+)?$/;
+const YAML_PLAIN_BAD = /^[-?:,[\]{}#&*!|>'"%@`]|:\s|\s#|^\s|\s$|^$|^(null|~|true|false|True|False|TRUE|FALSE|Null|NULL|yes|no|on|off|Yes|No|On|Off|YES|NO|ON|OFF|<<)$|^[+-]?[0-9][0-9_]*(\.[0-9]*)?([eE][+-]?[0-9]+)?$|^[+-]?\.[0-9]+$|^-?0[xob][0-9a-fA-F]+$|^[+-]?\.(inf|Inf|INF|nan|NaN|NAN)$|^\d{4}-\d{2}-\d{2}([Tt ]\d{2}:\d{2}(:\d{2})?)?$/;
 export function yamlScalar(v: DocData): string {
   if (v === null) return "null";
   if (typeof v === "boolean" || typeof v === "number") return String(v);
@@ -519,16 +724,34 @@ export function parseToml(src: string, losses: Losses): DocData {
   const lines = src.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
 
-  const ensureTable = (path: string[]): Record<string, DocData> => {
+  const explicitTables = new Set<string>();
+  const ensureTable = (path: string[], explicit = false):
+      Record<string, DocData> => {
     let node: Record<string, DocData> = root;
+    const walked: string[] = [];
     for (const p of path) {
+      walked.push(p);
       const next = node[p];
       if (Array.isArray(next)) {
+        if (explicit && walked.length === path.length)
+          losses.t2("toml/duplicate-table",
+            `table [${path.join(".")}] redefines an array of tables`);
         const last = next[next.length - 1];
         node = (last && typeof last === "object" && !Array.isArray(last))
           ? last as Record<string, DocData> : (next.push({}), next[next.length - 1] as Record<string, DocData>);
       } else if (next && typeof next === "object") node = next as Record<string, DocData>;
-      else { const t: Record<string, DocData> = {}; node[p] = t; node = t; }
+      else if (next !== undefined) {
+        losses.t2("toml/duplicate-key",
+          `table [${path.join(".")}] conflicts with an earlier value`);
+        const t: Record<string, DocData> = {}; node[p] = t; node = t;
+      } else { const t: Record<string, DocData> = {}; node[p] = t; node = t; }
+    }
+    if (explicit) {
+      const id = path.join("\u0000");
+      if (explicitTables.has(id))
+        losses.t2("toml/duplicate-table",
+          `table [${path.join(".")}] is defined twice`);
+      explicitTables.add(id);
     }
     return node;
   };
@@ -596,6 +819,10 @@ export function parseToml(src: string, losses: Losses): DocData {
     if (/^[+-]?0x[0-9a-fA-F_]+$/.test(tok)) return parseInt(tok.replace(/_/g, ""), 16);
     if (/^[+-]?0o[0-7_]+$/.test(tok)) return parseInt(tok.replace(/^[+-]?0o/, "").replace(/_/g, ""), 8);
     if (/^[+-]?0b[01_]+$/.test(tok)) return parseInt(tok.replace(/^[+-]?0b/, "").replace(/_/g, ""), 2);
+    if (/^[+-]?0[0-9]/.test(tok) || /__/.test(tok) || /_$/.test(tok)) {
+      losses.t2("toml/parse", `invalid TOML number: ${tok}`);
+      return tok;
+    }
     if (/^[+-]?[0-9][0-9_]*$/.test(tok)) return parseInt(tok.replace(/_/g, ""), 10);
     if (/^[+-]?[0-9][0-9_]*(\.[0-9_]+)?([eE][+-]?[0-9]+)?$/.test(tok) && /[.eE]/.test(tok))
       return parseFloat(tok.replace(/_/g, ""));
@@ -638,9 +865,19 @@ export function parseToml(src: string, losses: Losses): DocData {
     for (const k of keys.slice(0, -1)) {
       const next = node[k];
       if (next && typeof next === "object" && !Array.isArray(next)) node = next as Record<string, DocData>;
-      else { const t: Record<string, DocData> = {}; node[k] = t; node = t; }
+      else if (next !== undefined) {
+        losses.t2("toml/duplicate-key",
+          `dotted key ${keys.join(".")} conflicts with an earlier value at ${k}`);
+        const t: Record<string, DocData> = {}; node[k] = t; node = t;
+      } else { const t: Record<string, DocData> = {}; node[k] = t; node = t; }
     }
-    if (keys.length) node[keys[keys.length - 1]!] = v;
+    if (keys.length) {
+      const last = keys[keys.length - 1]!;
+      if (last in node)
+        losses.t2("toml/duplicate-key",
+          `key ${keys.join(".")} is defined twice`);
+      node[last] = v;
+    }
   }
 
   while (i < lines.length) {
@@ -663,7 +900,7 @@ export function parseToml(src: string, losses: Losses): DocData {
       const end = line.indexOf("]");
       const inner = end < 0 ? line.slice(1) : line.slice(1, end);
       const pos = { i: 0 };
-      cur = ensureTable(parseTomlKeys(inner, pos));
+      cur = ensureTable(parseTomlKeys(inner, pos), true);
       continue;
     }
     // key = value; value may span lines (array / multiline string)

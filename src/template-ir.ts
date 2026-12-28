@@ -42,6 +42,13 @@ export type TplNode =
   | { kind: "block"; name: string; body: TplNode[] } // inheritance block/section
   | { kind: "yield"; name: string }
   | { kind: "macro"; name: string; params: Param[]; body: TplNode[] }
+  // macro-library import: {% import 'm' as ns %} (alias) or
+  // {% from 'm' import foo as bar %} (names). Emitters without a macro
+  // namespace refuse T2 (templates.ts gates them to raw/import).
+  | { kind: "import"; path: string; alias?: string;
+      names?: { name: string; alias?: string }[];
+      withContext?: boolean }
+  | { kind: "break" } | { kind: "continue" } // loop control; gated T2 where unsupported
   | { kind: "fragment"; body: TplNode[] } // transparent grouping
   | { kind: "comment"; text: string }
   | { kind: "raw"; lang: string; source: string }; // verbatim; T2 cross-format

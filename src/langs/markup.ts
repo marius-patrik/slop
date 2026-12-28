@@ -605,14 +605,30 @@ function mdBlocks(lines: string[], losses: Losses, refs: MdRefs = new Map()): Do
     // ATX heading
     if ((m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) {
       let text = m[2]!;
+      let attrs: Record<string, string> | undefined;
       const attrM = /\s*\{([^{}]+)\}\s*$/.exec(text);
       if (attrM && /^[#.]|\w+=/.test(attrM[1]!.trim())) {
-        losses.t1("markdown/heading-attrs",
-          `heading attributes {${attrM[1]}} dropped`);
+        attrs = {};
+        for (const tok of attrM[1]!.trim().split(/\s+/)) {
+          if (tok.startsWith("#") || tok.startsWith(".")) {
+            // combined forms: #id.cls1.cls2 / .cls#id
+            for (const part of tok.match(/[#.]?[\w-]+/g) ?? []) {
+              if (part.startsWith("#")) attrs.id = part.slice(1);
+              else if (part.startsWith("."))
+                attrs.class = attrs.class
+                  ? `${attrs.class} ${part.slice(1)}` : part.slice(1);
+            }
+          }
+          else {
+            const kv = /^([\w-]+)=(?:"([^"]*)"|'([^']*)'|(\S+))$/.exec(tok);
+            if (kv) attrs[kv[1]!] = kv[2] ?? kv[3] ?? kv[4]!;
+          }
+        }
         text = text.slice(0, attrM.index).trim();
       }
       blocks.push({ kind: "heading", level: m[1]!.length,
-        children: mdInlines(text, losses, refs) });
+        children: mdInlines(text, losses, refs),
+        ...(attrs && Object.keys(attrs).length ? { attrs } : {}) });
       i++; continue;
     }
     // hr
@@ -847,7 +863,15 @@ function emitMarkdown(blocksIn: DocBlock[], losses: Losses): string {
         const yaml = emitYaml(b.entries as DocData).replace(/\n$/, "");
         return `---\n${yaml}\n---`;
       }
-      case "heading": return `${"#".repeat(Math.min(6, b.level))} ${inl(b.children)}`;
+      case "heading": {
+        const a = b.attrs;
+        const attrStr = a && Object.keys(a).length
+          ? ` {${Object.entries(a).map(([k, v]) =>
+              k === "id" ? `#${v}`
+              : k === "class" ? v.split(/\s+/).map((c) => `.${c}`).join(" ")
+              : `${k}="${v}"`).join(" ")}}` : "";
+        return `${"#".repeat(Math.min(6, b.level))} ${inl(b.children)}${attrStr}`;
+      }
       case "para": {
         const t = inl(b.children);
         return /^(#{1,6}\s|[-+>]\s|\d+[.)]\s)/.test(t) ? "\\" + t : t;
@@ -1093,7 +1117,20 @@ function htmlInlines(nodes: HtmlNode[], losses: Losses, lang: string): DocInline
         } else out.push(...kids());
         break;
       }
-      case "input": break; // checkbox handled at list level
+      case "input": {
+        if (n.attrs["type"] === "checkbox") {
+          losses.t1(`${lang}/checkbox`,
+            "standalone checkbox bridged as [x]/[ ] text");
+          out.push({ kind: "text",
+            text: "checked" in n.attrs ? "[x] " : "[ ] " });
+        } else {
+          losses.t1(`${lang}/input`,
+            `<input type="${n.attrs["type"] ?? "text"}"> bridged as bracketed placeholder text`);
+          out.push({ kind: "text",
+            text: `[input:${n.attrs["name"] ?? n.attrs["type"] ?? "text"}]` });
+        }
+        break;
+      }
       case "#comment": break;
       default:
         losses.t1(`${lang}/element`, `inline <${n.tag}> kept as raw ${lang}`);
@@ -1137,7 +1174,8 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
     const heading = /^h([1-6])$/.exec(n.tag);
     if (heading) {
       blocks.push({ kind: "heading", level: parseInt(heading[1]!, 10),
-        children: htmlInlines(n.children, losses, lang) });
+        children: htmlInlines(n.children, losses, lang),
+        ...(Object.keys(n.attrs).length ? { attrs: n.attrs } : {}) });
       continue;
     }
     switch (n.tag) {
@@ -1194,7 +1232,9 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
           if (!isEl(li) || li.tag !== "li") continue;
           const checkbox = li.children.find((x) => isEl(x) && x.tag === "input" &&
             x.attrs["type"] === "checkbox") as Extract<HtmlNode, { tag: string }> | undefined;
-          items.push({ blocks: htmlBlocks(li.children, losses, lang),
+          items.push({ blocks: htmlBlocks(
+              checkbox ? li.children.filter((x) => x !== checkbox) : li.children,
+              losses, lang),
             checked: checkbox ? "checked" in checkbox.attrs : undefined });
         }
         const start = n.attrs["start"] ? parseInt(n.attrs["start"], 10) : undefined;
@@ -1432,7 +1472,12 @@ function emitHtmlBlocks(blocks: DocBlock[], c: Ctx, xml: boolean): string[] {
             metaString({ [k]: v }, k) ?? "")}"${xml ? " /" : ""}>`);
         }
         break;
-      case "heading": out.push(`<h${Math.min(6, b.level)}>${inl(b.children)}</h${Math.min(6, b.level)}>`); break;
+      case "heading": {
+        const at = b.attrs ? Object.entries(b.attrs)
+          .map(([k, v]) => ` ${k}="${attrEscape(v)}"`).join("") : "";
+        out.push(`<h${Math.min(6, b.level)}${at}>${inl(b.children)}</h${Math.min(6, b.level)}>`);
+        break;
+      }
       case "para": out.push(`<p>${inl(b.children)}</p>`); break;
       case "hr": out.push(xml ? "<hr />" : "<hr>"); break;
       case "code":
@@ -1549,7 +1594,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
   let fnCount = 0;
   return {
     lang: "latex", losses, escape: "\\",
-    math: [["\\[", "\\]"], ["\\(", "\\)"], ["$", "$"]],
+    math: [["\\[", "\\]"], ["\\(", "\\)"], ["$$", "$$"], ["$", "$"]],
     footnoteDefs,
     unescapeText: (s) => s
       .replace(/---/g, "—").replace(/--/g, "–")
@@ -1617,6 +1662,24 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
             `\\${m[1]}{${b.inner}} bridged as link to #${b.inner}`);
           return { nodes: [{ kind: "link", href: `#${b.inner}`,
             children: [{ kind: "text", text: b.inner }] }], end: b.end };
+        }
+      }
+      if ((m = /^\\(cite|citep|citet|parencite|textcite|autocite|footcite|nocite)(\[[^\]]*\]){0,2}\s*/.exec(rest))) {
+        const b = brace(src, pos + m[0].length);
+        if (b) {
+          losses.t1(`latex/${m[1]}`,
+            `\\${m[1]}{${b.inner}} bridged as pandoc-style citation [@${b.inner}]`);
+          return { nodes: [{ kind: "text",
+            text: `[@${b.inner.split(",").map((k) => k.trim()).join("; @")}]` }],
+            end: b.end };
+        }
+      }
+      if ((m = /^\\(usepackage|RequirePackage|documentclass)(\[[^\]]*\])?\s*/.exec(rest))) {
+        const b = brace(src, pos + m[0].length);
+        if (b) {
+          losses.t1(`latex/${m[1]}`,
+            `\\${m[1]}{${b.inner}} is preamble; dropped`);
+          return { nodes: [], end: b.end };
         }
       }
       if ((m = /^\\caption(\[[^\]]*\])?\s*/.exec(rest))) {
@@ -1695,10 +1758,100 @@ const LATEX_SECTIONS: Record<string, number> = {
   paragraph: 4, subparagraph: 5,
 };
 
+/**
+ * Expand same-file \\newcommand/\\renewcommand/\\providecommand definitions
+ * (simple #1..#9 substitution, iterated for nested macros). Definitions
+ * are removed; expansion is T1 because macro semantics (catcodes,
+ * optional-arg defaults beyond a literal default) are not modelled.
+ * Optional argument with default: [n][default] is supported.
+ */
+function expandLatexMacros(src: string, losses: Losses): string {
+  type Macro = { name: string; nargs: number; def?: string; body: string };
+  const macros = new Map<string, Macro>();
+  let out = "";
+  let i = 0;
+  const defRe = /\\(newcommand|renewcommand|providecommand)\*?\s*/y;
+  while (i < src.length) {
+    defRe.lastIndex = i;
+    const m = defRe.exec(src);
+    if (!m) { out += src[i]; i++; continue; }
+    let cur = i + m[0].length;
+    let name: string | null = null;
+    const nameBrace = brace(src, cur);
+    if (nameBrace) {
+      const nm = /^\\([a-zA-Z@]+)$/.exec(nameBrace.inner.trim());
+      if (nm) { name = nm[1]!; cur = nameBrace.end; }
+    } else {
+      const nm = /^\\([a-zA-Z@]+)/.exec(src.slice(cur));
+      if (nm) { name = nm[1]!; cur += nm[0].length; }
+    }
+    if (!name) { out += src[i]; i++; continue; }
+    let nargs = 0, def: string | undefined;
+    const nargsM = /^\s*\[(\d+)\]/.exec(src.slice(cur));
+    if (nargsM) {
+      nargs = parseInt(nargsM[1]!, 10);
+      cur += nargsM[0].length;
+      const defM = /^\s*\[([^\]]*)\]/.exec(src.slice(cur));
+      if (defM) { def = defM[1]!; cur += defM[0].length; }
+    }
+    while (cur < src.length && /\s/.test(src[cur]!)) cur++;
+    const bodyBrace = brace(src, cur);
+    if (!bodyBrace) { out += src[i]; i++; continue; }
+    if (m[1] !== "providecommand" || !macros.has(name))
+      macros.set(name, { name, nargs, def, body: bodyBrace.inner });
+    i = bodyBrace.end;
+  }
+  if (!macros.size) return src;
+  losses.t1("latex/newcommand",
+    `expanded ${macros.size} same-file macro(s): ${[...macros.keys()].map((n) => "\\" + n).join(", ")}`);
+  let text = out;
+  for (let round = 0; round < 8; round++) {
+    let changed = false;
+    let next = "";
+    let j = 0;
+    while (j < text.length) {
+      const um = /^\\([a-zA-Z@]+)/.exec(text.slice(j));
+      const macro = um ? macros.get(um[1]!) : undefined;
+      if (!um || !macro) { next += text[j]; j++; continue; }
+      let cur = j + um[0].length;
+      const args: string[] = [];
+      let ok = true;
+      for (let a = 0; a < macro.nargs; a++) {
+        while (cur < text.length && /[ \t]/.test(text[cur]!)) cur++;
+        if (a === 0 && macro.def !== undefined && text[cur] === "[") {
+          const close = text.indexOf("]", cur);
+          if (close < 0) { ok = false; break; }
+          args.push(text.slice(cur + 1, close));
+          cur = close + 1;
+          continue;
+        }
+        if (a === 0 && macro.def !== undefined && text[cur] !== "{") {
+          args.push(macro.def);
+          continue;
+        }
+        const b = brace(text, cur);
+        if (b) { args.push(b.inner); cur = b.end; }
+        else if (cur < text.length) { args.push(text[cur]!); cur++; }
+        else { ok = false; break; }
+      }
+      if (!ok) { next += text[j]; j++; continue; }
+      // gobble one following space for zero-arg macros (TeX rule)
+      if (macro.nargs === 0 && text[cur] === " ") cur++;
+      next += macro.body.replace(/#([1-9])/g,
+        (_w, d: string) => args[parseInt(d, 10) - 1] ?? "");
+      j = cur;
+      changed = true;
+    }
+    text = next;
+    if (!changed) break;
+  }
+  return text;
+}
+
 function liftLatex(src: string, losses: Losses): DocBlock[] {
   const footnoteDefs: DocBlock[] = [];
   const blocks: DocBlock[] = [];
-  let body = src.replace(/\r\n?/g, "\n");
+  let body = expandLatexMacros(src.replace(/\r\n?/g, "\n"), losses);
   // preamble: title/author/date -> meta; other custom commands -> raw
   const docBegin = body.indexOf("\\begin{document}");
   if (docBegin >= 0) {
@@ -1717,8 +1870,10 @@ function liftLatex(src: string, losses: Losses): DocBlock[] {
     if (Object.keys(meta).length) blocks.push({ kind: "meta", entries: meta });
     for (const line of preamble.split("\n")) {
       const t = line.trim();
-      if (/^\\(newcommand|renewcommand|def|let|Declare)/.test(t))
+      if (/^\\(def|let|Declare)/.test(t))
         blocks.push({ kind: "raw", lang: "latex", source: t });
+      else if (/^\\(usepackage|RequirePackage|documentclass)\b/.test(t))
+        losses.t1("latex/preamble", `preamble line dropped: ${t.slice(0, 60)}`);
     }
   }
   blocks.push(...latexBlocks(body, losses, footnoteDefs));
@@ -1786,10 +1941,56 @@ function latexBlocks(src: string, losses: Losses, footnoteDefs: DocBlock[]): Doc
     if ((m = /^\\begin\{([a-zA-Z*]+)\}(.*)$/.exec(trimmed))) {
       flushPara();
       const env = m[1]!.replace(/\*$/, "");
-      const rest = m[2]!.trim();
+      let rest = m[2]!.trim();
       const end = envEnd(m[1]!, i);
-      const inner = lines.slice(i + 1, end).join("\n");
+      // content may share the \begin / \end lines:
+      // \begin{itemize}\item a\end{itemize} on one line is one env.
+      // Leading [options] and, for envs taking a mandatory argument
+      // (tabular cols, minted lang, minipage width...), leading {..}
+      // groups are the spec; anything after them is inner content.
+      let spec = "";
+      let innerHead = "";
+      {
+        let r = rest;
+        const optM = /^\[[^\]]*\]\s*/.exec(r);
+        if (optM && !["itemize", "enumerate", "description"].includes(env) ||
+            optM && /start\s*=/.test(optM[0])) {
+          spec += optM[0]; r = r.slice(optM[0].length);
+        } else if (optM && ["itemize", "enumerate", "description"].includes(env)) {
+          spec += optM[0]; r = r.slice(optM[0].length);
+        }
+        if (["tabular", "longtable", "minted", "minipage", "adjustbox",
+             "tcolorbox", "mdframed"].includes(env)) {
+          for (;;) {
+            const b = brace(r, 0);
+            if (!b) break;
+            spec += r.slice(0, b.end);
+            r = r.slice(b.end).trimStart();
+            if (env !== "tabular" && env !== "longtable") break;
+            if (!r.startsWith("{")) break;
+          }
+        }
+        rest = spec.trim();
+        innerHead = r;
+      }
+      const endLine = lines[end] ?? "";
+      const endAt = endLine.indexOf(`\\end{${m[1]}}`);
+      const innerTail = end === i ? "" :
+        endAt >= 0 ? endLine.slice(0, endAt).trim() : "";
+      const afterEnd = endAt >= 0
+        ? endLine.slice(endAt + `\\end{${m[1]}}`.length).trim() : "";
+      let inner: string;
+      if (end === i) {
+        // whole env on one line: innerHead runs to \end{env}
+        const cut = innerHead.indexOf(`\\end{${m[1]}}`);
+        inner = cut >= 0 ? innerHead.slice(0, cut) : innerHead;
+      } else {
+        inner = [innerHead, ...lines.slice(i + 1, end), innerTail]
+          .filter((x, idx, a) => x !== "" || (idx > 0 && idx < a.length - 1))
+          .join("\n");
+      }
       i = end + 1;
+      if (afterEnd) para.push(afterEnd);
       switch (env) {
         case "itemize": case "enumerate":
           blocks.push(latexList(inner, env === "enumerate", rest, losses, footnoteDefs));
@@ -1861,6 +2062,27 @@ function latexBlocks(src: string, losses: Losses, footnoteDefs: DocBlock[]): Doc
           blocks.push({ kind: "raw", lang: "latex",
             source: `\\begin{${m[1]}}${rest}\n${inner}\n\\end{${m[1]}}` });
       }
+      continue;
+    }
+    if (trimmed.startsWith("$$")) {
+      flushPara();
+      const rest = trimmed.slice(2);
+      const close = rest.indexOf("$$");
+      if (close >= 0) {
+        blocks.push({ kind: "math", tex: rest.slice(0, close).trim() });
+        const tail = rest.slice(close + 2).trim();
+        if (tail) para.push(tail);
+        i++; continue;
+      }
+      const bodyLines = [rest];
+      i++;
+      while (i < lines.length && !lines[i]!.includes("$$"))
+        bodyLines.push(lines[i++]!);
+      if (i < lines.length) {
+        bodyLines.push(lines[i]!.slice(0, lines[i]!.indexOf("$$")));
+        i++;
+      }
+      blocks.push({ kind: "math", tex: bodyLines.join("\n").trim() });
       continue;
     }
     if (/^\\\[/.test(trimmed)) {
@@ -2007,6 +2229,9 @@ function emitLatex(blocksIn: DocBlock[], losses: Losses): string {
       switch (b.kind) {
         case "heading": {
           const level = Math.min(5, b.level);
+          if (b.attrs && Object.keys(b.attrs).length)
+            losses.t1("latex/heading-attrs",
+              `heading attributes dropped (${Object.keys(b.attrs).join(", ")})`);
           if (b.level > 5) losses.t1("latex/heading", "heading level 6 clamped to subparagraph");
           out.push(`\\${LATEX_HEADINGS[level - 1]}{${inl(b.children)}}`);
           break;
@@ -2090,6 +2315,7 @@ function emitLatex(blocksIn: DocBlock[], losses: Losses): string {
 // --------------------------------------------------------------------- Typst
 const typstEscape = (s: string) => s.replace(/([\\#$*_`[\]@<>~])/g, "\\$1");
 
+let typstVars: Map<string, string> | null = null;
 function typstInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
   let fnCount = 0;
   return {
@@ -2175,7 +2401,19 @@ function typstInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
           children: [{ kind: "text", text: m[1]! }] }],
           end: pos + m[0].length };
       }
+      if ((m = /^#cite\(<([A-Za-z0-9_:-]+)>\)/.exec(rest))) {
+        losses.t1("typst/cite", `#cite(<${m[1]}>) bridged as [@${m[1]}]`);
+        return { nodes: [{ kind: "text", text: `[@${m[1]}]` }],
+          end: pos + m[0].length };
+      }
       if ((m = /^#([a-zA-Z][\w-]*)/.exec(rest))) {
+        if (typstVars?.has(m[1]!) && src[pos + m[0].length] !== "(" &&
+            src[pos + m[0].length] !== "[") {
+          losses.t1("typst/let",
+            `#${m[1]} substituted from same-file #let literal`);
+          return { nodes: parse(typstVars.get(m[1]!)!),
+            end: pos + m[0].length };
+        }
         // unknown function call: capture (..) and/or [..] verbatim
         let end = pos + m[0].length;
         if (src[end] === "(") {
@@ -2198,9 +2436,13 @@ const typstInlines = (s: string, losses: Losses, defs: DocBlock[] = []) =>
 
 function liftTypst(src: string, losses: Losses): DocBlock[] {
   const footnoteDefs: DocBlock[] = [];
-  const blocks = typstBlocks(src.replace(/\r\n?/g, "\n").split("\n"), losses, footnoteDefs);
-  blocks.push(...footnoteDefs);
-  return blocks;
+  const prevVars = typstVars;
+  typstVars = new Map();
+  try {
+    const blocks = typstBlocks(src.replace(/\r\n?/g, "\n").split("\n"), losses, footnoteDefs);
+    blocks.push(...footnoteDefs);
+    return blocks;
+  } finally { typstVars = prevVars; }
 }
 
 function typstBlocks(lines: string[], losses: Losses, footnoteDefs: DocBlock[]): DocBlock[] {
@@ -2288,6 +2530,77 @@ function typstBlocks(lines: string[], losses: Losses, footnoteDefs: DocBlock[]):
         [...author[2]!.matchAll(/"([^"]*)"/g)].map((x) => x[1]!);
       if (Object.keys(entries).length) blocks.push({ kind: "meta", entries });
       else blocks.push({ kind: "raw", lang: "typst", source: trimmed });
+      i++; continue;
+    }
+    if ((m = /^#heading(?:\(([^)]*)\))?\s*/.exec(trimmed))) {
+      flushPara();
+      let text = trimmed;
+      while (!typstCallComplete(text) && i + 1 < lines.length)
+        text += "\n" + lines[++i]!;
+      i++;
+      const levelM = /level:\s*(\d+)/.exec(text);
+      const b = bracket(text, text.indexOf("["));
+      blocks.push({ kind: "heading",
+        level: Math.min(6, levelM ? parseInt(levelM[1]!, 10) : 1),
+        children: typstInlines(b?.inner ?? "", losses, footnoteDefs) });
+      continue;
+    }
+    if (/^#(list|enum|terms)\b/.test(trimmed)) {
+      flushPara();
+      let text = trimmed;
+      while (!typstCallComplete(text) && i + 1 < lines.length)
+        text += "\n" + lines[++i]!;
+      i++;
+      const kind = /^#(list|enum|terms)/.exec(text)![1]!;
+      const items: DocListItem[] = [];
+      let cur = text.indexOf("[");
+      while (cur >= 0) {
+        const b = bracket(text, cur);
+        if (!b) break;
+        if (kind === "terms" && items.length &&
+            items[items.length - 1]!.blocks.length === 1) {
+          items[items.length - 1]!.blocks.push(
+            ...typstBlocks(b.inner.split("\n"), losses, footnoteDefs));
+        } else if (kind === "terms") {
+          items.push({ blocks: [{ kind: "para", children: [
+            { kind: "strong",
+              children: typstInlines(b.inner, losses, footnoteDefs) }] }] });
+        } else {
+          items.push({ blocks:
+            typstBlocks(b.inner.split("\n"), losses, footnoteDefs) });
+        }
+        cur = text.indexOf("[", b.end);
+      }
+      if (kind === "terms")
+        losses.t1("typst/terms", "#terms bridged as list with strong term");
+      blocks.push({ kind: "list", ordered: kind === "enum", items });
+      continue;
+    }
+    if (/^#(parbreak|pagebreak|colbreak|outline)\b/.test(trimmed)) {
+      flushPara();
+      const name = /^#(\w+)/.exec(trimmed)![1]!;
+      losses.t1(`typst/${name}`, `#${name} is presentation; dropped`);
+      if (name === "pagebreak" || name === "colbreak")
+        blocks.push({ kind: "hr" });
+      i++; continue;
+    }
+    if ((m = /^#let\s+([A-Za-z_][\w-]*)\s*=\s*([\s\S]+)$/.exec(trimmed))) {
+      const value = m[2]!.trim();
+      const strM = /^"((?:[^"\\]|\\.)*)"$/.exec(value);
+      const contentB = value.startsWith("[") ? bracket(value, 0) : null;
+      if (strM || contentB || /^-?[\d.]+(pt|em|mm|cm|in|%)?$/.test(value) ||
+          /^(true|false)$/.test(value)) {
+        flushPara();
+        typstVars?.set(m[1]!, strM ? strM[1]! : contentB ? contentB.inner : value);
+        losses.t1("typst/let",
+          `#let ${m[1]} literal recorded for substitution; definition dropped`);
+        i++; continue;
+      }
+    }
+    if (/^#set\s+(text|page|par|heading|list|enum|table|figure|math|document)\b/.test(trimmed) &&
+        !/^#set\s+document\(/.test(trimmed)) {
+      flushPara();
+      losses.t1("typst/set", `#set presentation rule dropped: ${trimmed.slice(0, 60)}`);
       i++; continue;
     }
     if (/^#(set|show|let|import|include)\b/.test(trimmed)) {
@@ -2550,7 +2863,12 @@ function emitTypst(blocksIn: DocBlock[], losses: Losses): string {
   const inl = (n: DocInline[]) => inlineStr(n, fmt, c);
   const render = (bs: DocBlock[]): string[] => bs.flatMap((b): string[] => {
     switch (b.kind) {
-      case "heading": return [`${"=".repeat(Math.min(6, b.level))} ${inl(b.children)}`];
+      case "heading": {
+        if (b.attrs && Object.keys(b.attrs).length)
+          losses.t1("typst/heading-attrs",
+            `heading attributes dropped (${Object.keys(b.attrs).join(", ")})`);
+        return [`${"=".repeat(Math.min(6, b.level))} ${inl(b.children)}`];
+      }
       case "para": {
         const t = inl(b.children);
         return [/^(=|-|\+|\d+\.)\s/.test(t) ? `\\${t}` : t];
@@ -2739,7 +3057,7 @@ function rstBlocks(lines: string[], losses: Losses, fnState: RstState,
   const inl = (s: string) => parseInlines(s, rstInlineCfg(losses, fnState));
   let i = 0;
   const indentOf = (l: string) => l.length - l.trimStart().length;
-  const isAdorn = (l: string) => /^([=\-~^"'#*+_])\1{2,}\s*$/.test(l.trim());
+  const isAdorn = (l: string) => /^([=\-~^"'#*+_])\1+\s*$/.test(l.trim());
   while (i < lines.length) {
     const line = lines[i]!;
     const trimmed = line.trim();
@@ -2921,18 +3239,18 @@ function rstBlocks(lines: string[], losses: Losses, fnState: RstState,
     }
     // definition list: term line + indented definition
     if (indentOf(line) === 0 && i + 1 < lines.length &&
-        lines[i + 1]!.trim() && indentOf(lines[i + 1]!) >= 3 &&
+        lines[i + 1]!.trim() && indentOf(lines[i + 1]!) >= 2 &&
         !trimmed.endsWith("::") && !isAdorn(lines[i + 1]!)) {
       const items: DocListItem[] = [];
       while (i < lines.length && lines[i]!.trim() &&
              indentOf(lines[i]!) === 0 && i + 1 < lines.length &&
-             lines[i + 1]!.trim() && indentOf(lines[i + 1]!) >= 3) {
+             lines[i + 1]!.trim() && indentOf(lines[i + 1]!) >= 2) {
         const termLine = lines[i]!.trim();
         i++;
         const defLines: string[] = [];
         while (i < lines.length &&
-               (!lines[i]!.trim() || indentOf(lines[i]!) >= 3)) {
-          defLines.push(lines[i]!.replace(/^ {3}/, "")); i++;
+               (!lines[i]!.trim() || indentOf(lines[i]!) >= 2)) {
+          defLines.push(lines[i]!.replace(/^ {2,3}/, "")); i++;
         }
         while (defLines.length && !defLines[defLines.length - 1]!.trim())
           defLines.pop();
@@ -2955,7 +3273,7 @@ function rstBlocks(lines: string[], losses: Losses, fnState: RstState,
     const para: string[] = [trimmed];
     i++;
     if (i < lines.length && isAdorn(lines[i]!) &&
-        lines[i]!.trim().length >= Math.max(3, trimmed.length - 2)) {
+        lines[i]!.trim().length >= Math.max(2, trimmed.length - 2)) {
       const ch = lines[i]!.trim()[0]!;
       if (!adornments.has(ch)) adornments.set(ch, adornments.size + 1);
       blocks.push({ kind: "heading", level: Math.min(6, adornments.get(ch)!),
@@ -3149,6 +3467,9 @@ function emitRst(blocksIn: DocBlock[], losses: Losses): string {
           .map(([k, v]) => `:${k}: ${Array.isArray(v) ? v.map(String).join(", ") : String(v)}`)
           .join("\n")];
       case "heading": {
+        if (b.attrs && Object.keys(b.attrs).length)
+          losses.t1("rst/heading-attrs",
+            `heading attributes dropped (${Object.keys(b.attrs).join(", ")})`);
         const t = inl(b.children);
         const adorn = RST_ADORN[Math.min(6, b.level) - 1]!
           .repeat(Math.max(3, plainText(b.children).length));
@@ -3651,7 +3972,12 @@ function emitAsciiDoc(blocksIn: DocBlock[], losses: Losses): string {
         return [Object.entries(b.entries)
           .map(([k, v]) => `:${k}: ${Array.isArray(v) ? v.map(String).join(", ") : String(v)}`)
           .join("\n")];
-      case "heading": return [`${"=".repeat(Math.min(6, b.level))} ${inl(b.children)}`];
+      case "heading": {
+        if (b.attrs && Object.keys(b.attrs).length)
+          losses.t1("asciidoc/heading-attrs",
+            `heading attributes dropped (${Object.keys(b.attrs).join(", ")})`);
+        return [`${"=".repeat(Math.min(6, b.level))} ${inl(b.children)}`];
+      }
       case "para": {
         if (b.children.length === 1 && b.children[0]!.kind === "image") {
           const img = b.children[0]!;
@@ -3714,7 +4040,7 @@ function orgInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
   return {
     lang: "org", losses, escape: "\\",
     strong: ["*"], em: ["/", "_"], strike: ["+"], code: ["=", "~"],
-    math: [["\\[", "\\]"], ["\\(", "\\)"], ["$", "$"]],
+    math: [["\\[", "\\]"], ["\\(", "\\)"], ["$$", "$$"], ["$", "$"]],
     footnoteDefs,
     special(src, pos, parse) {
       const rest = src.slice(pos);
@@ -4071,7 +4397,12 @@ function emitOrg(blocksIn: DocBlock[], losses: Losses): string {
         return [Object.entries(b.entries)
           .map(([k, v]) => `#+${k.toUpperCase()}: ${Array.isArray(v) ? v.map(String).join(", ") : String(v)}`)
           .join("\n")];
-      case "heading": return [`${"*".repeat(Math.min(6, b.level))} ${inl(b.children)}`];
+      case "heading": {
+        if (b.attrs && Object.keys(b.attrs).length)
+          losses.t1("org/heading-attrs",
+            `heading attributes dropped (${Object.keys(b.attrs).join(", ")})`);
+        return [`${"*".repeat(Math.min(6, b.level))} ${inl(b.children)}`];
+      }
       case "para": return [inl(b.children)];
       case "hr": return ["-----"];
       case "code":
@@ -4161,6 +4492,16 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
         else if (c === "'") inS = true;
         else if (c === "(" || c === "[") depth++;
         else if (c === ")" || c === "]") depth--;
+        else if (c === "#" && src[i + 1] === "{") {
+          // SCSS interpolation #{...} is part of the prelude
+          let d = 1; i += 2;
+          while (i < n && d > 0) {
+            if (src[i] === "{") d++;
+            else if (src[i] === "}") d--;
+            i++;
+          }
+          continue;
+        }
         else if (depth === 0 && (c === "{" || c === ";" || c === "}")) break;
         i++;
       }
@@ -4198,7 +4539,7 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
       }
       if (term === "{") {
         i++;
-        if (/^@(mixin|function|if|else|for|each|while)\b/.test(prelude)) {
+        if (/^@(mixin|function|if|else|for|each|while|at-root)\b/.test(prelude)) {
           // capture balanced body verbatim
           let d = 1;
           const bodyStart = i;
@@ -4270,17 +4611,376 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
       }
     }
   }
-  const subst = (text: string, bindings: Map<string, string>): string =>
-    text.replace(/\$([\w-]+)/g, (whole, name: string) =>
-      bindings.get(name) ?? whole)
-      .replace(/#\{\s*\$([\w-]+)\s*\}/g, (whole, name: string) =>
-        bindings.get(name) ?? vars.get(name) ?? whole);
+
+  // ---- SCSS functions / control flow / arithmetic (same-file subset)
+  type ScssFn = { params: { name: string; def?: string }[]; body: string };
+  const scssFns = new Map<string, ScssFn>();
+  const parseParams = (src: string) => splitScssArgs(src).map((x) => {
+    const pm = /^\$([\w-]+)\s*(?::\s*([\s\S]+))?$/.exec(x.trim());
+    return { name: pm?.[1] ?? x.trim(), def: pm?.[2]?.trim() };
+  }).filter((x) => x.name);
+  function splitScssArgs(src: string): string[] {
+    const out: string[] = [];
+    let depth = 0, cur = "", quote = "";
+    for (let k = 0; k < src.length; k++) {
+      const c = src[k]!;
+      if (quote) { cur += c; if (c === quote) quote = ""; continue; }
+      if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+      if ("([{".includes(c)) depth++;
+      if (")]}".includes(c)) depth--;
+      if (c === "," && depth === 0) { out.push(cur.trim()); cur = ""; continue; }
+      cur += c;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+  for (const b of top) {
+    if (b.kind !== "raw") continue;
+    const fm = /^@function\s+([\w-]+)\s*(?:\(([^)]*)\))?\s*\{([\s\S]*)\}$/
+      .exec(b.source.trim());
+    if (fm) scssFns.set(fm[1]!, { params: parseParams(fm[2] ?? ""), body: fm[3]! });
+  }
+  const noted = new Set<string>();
+  const noteOnce = (construct: string, msg: string) => {
+    if (noted.has(construct) ||
+        losses.entries.some((e) => e.construct === construct)) return;
+    noted.add(construct);
+    losses.t1(construct, msg);
+  };
+  const fmtNum = (v: number) =>
+    String(Math.round(v * 1e6) / 1e6);
+  const evalArith = (text: string, allowDiv = false): string => {
+    let out = text;
+    const numRe = /(-?\d+(?:\.\d+)?)(px|em|rem|%|vh|vw|vmin|vmax|svw|svh|s|ms|deg|rad|fr|ch|ex|cm|mm|in|pt|pc)?\s*([+\-*\/])\s*(-?\d+(?:\.\d+)?)(px|em|rem|%|vh|vw|vmin|vmax|svw|svh|s|ms|deg|rad|fr|ch|ex|cm|mm|in|pt|pc)?/;
+    for (let round = 0; round < 12; round++) {
+      const m = numRe.exec(out);
+      if (!m) break;
+      // do not touch calc()/var() interiors or font shorthand slash:
+      const before = out.slice(0, m.index);
+      if (/(calc|var|min|max|clamp)\([^)]*$/.test(before)) break;
+      const [whole, av, au, op, bv, bu] = m as unknown as
+        [string, string, string | undefined, string, string, string | undefined];
+      if (op === "/" && !allowDiv) break; // font/grid slash is a separator, not division
+      if ((op === "+" || op === "-") && au && bu && au !== bu) {
+        // incompatible units: bridge the whole value as calc() at caller
+        return `calc(${out})`;
+      }
+      const a = parseFloat(av), b2 = parseFloat(bv);
+      const v = op === "+" ? a + b2 : op === "-" ? a - b2
+        : op === "*" ? a * b2 : b2 === 0 ? NaN : a / b2;
+      if (!Number.isFinite(v)) break;
+      const unit = op === "*" ? (au ?? bu ?? "") : (au ?? "");
+      out = out.slice(0, m.index) + fmtNum(v) + unit +
+        out.slice(m.index + whole.length);
+      noteOnce("scss/arithmetic",
+        "SCSS arithmetic evaluated at lift (compile-time semantics)");
+    }
+    return out.replace(/\(\s*(-?[\d.]+[a-z%]*)\s*\)/g, "$1");
+  };
+  const resolveVar = (name: string, bindings: Map<string, string>) =>
+    bindings.get(name) ?? vars.get(name);
+  const subst = (text: string, bindings: Map<string, string>): string => {
+    let out = text.replace(/#\{([^{}]+)\}/g, (_w, expr: string) => {
+      const inner = expr.trim().replace(/\$([\w-]+)/g,
+        (w, name: string) => resolveVar(name, bindings) ?? w);
+      noteOnce("scss/interpolation", "SCSS #{...} interpolation evaluated at lift");
+      return evalArith(inner, true).replace(/^["']|["']$/g, "");
+    });
+    // user + sass:* function calls
+    out = out.replace(/([\w-]+(?:\.[\w-]+)?)\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g,
+      (whole, fname: string, argSrc: string) => {
+        const args = splitScssArgs(argSrc).map((a) =>
+          subst(a, bindings).replace(/\$([\w-]+)/g,
+            (w, name: string) => resolveVar(name, bindings) ?? w));
+        const userFn = scssFns.get(fname);
+        if (userFn) {
+          const local = new Map(bindings);
+          userFn.params.forEach((param, idx) => {
+            const named = args.find((a) => a.startsWith(`$${param.name}:`));
+            const value = named ? named.slice(param.name.length + 2).trim()
+              : args[idx] ?? param.def;
+            if (value !== undefined) local.set(param.name, value);
+          });
+          let body = userFn.body;
+          for (const lm of body.matchAll(/\$([\w-]+)\s*:\s*([^;]+);/g))
+            local.set(lm[1]!, subst(lm[2]!.trim(), local));
+          const ret = /@return\s+([^;]+?);?\s*$/.exec(body.trim()) ?? /@return\s+([^;]+);/.exec(body);
+          if (!ret) {
+            losses.t2("scss/function",
+              `@function ${fname} has no simple @return to evaluate`);
+            return whole;
+          }
+          noteOnce("scss/function",
+            "same-file @function calls evaluated at lift; definitions dropped");
+          return evalArith(subst(ret[1]!.trim(), local)
+            .replace(/\$([\w-]+)/g,
+              (w, name: string) => resolveVar(name, local) ?? w), true);
+        }
+        const num = (a: string) => parseFloat(a);
+        const unitOf = (a: string) => /[a-z%]+$/i.exec(a.trim())?.[0] ?? "";
+        switch (fname) {
+          case "math.div":
+            noteOnce("scss/builtin-function", "sass:math functions evaluated at lift");
+            return args.length === 2 && num(args[1]!) !== 0
+              ? fmtNum(num(args[0]!) / num(args[1]!)) + unitOf(args[0]!)
+              : `calc(${args[0]} / ${args[1]})`;
+          case "math.percentage":
+            noteOnce("scss/builtin-function", "sass:math functions evaluated at lift");
+            return fmtNum(num(args[0]!) * 100) + "%";
+          case "math.round": case "math.ceil": case "math.floor":
+          case "math.abs": {
+            noteOnce("scss/builtin-function", "sass:math functions evaluated at lift");
+            const f = fname === "math.round" ? Math.round
+              : fname === "math.ceil" ? Math.ceil
+              : fname === "math.floor" ? Math.floor : Math.abs;
+            return fmtNum(f(num(args[0]!))) + unitOf(args[0]!);
+          }
+          case "math.min": case "math.max":
+            return `${fname.slice(5)}(${args.join(", ")})`;
+          case "string.unquote":
+            return (args[0] ?? "").replace(/^["']|["']$/g, "");
+          case "string.quote":
+            return JSON.stringify((args[0] ?? "").replace(/^["']|["']$/g, ""));
+          case "list.length": {
+            const items = splitScssArgs((args[0] ?? "").replace(/^\(|\)$/g, ""));
+            return String(items.filter(Boolean).length);
+          }
+          case "list.nth": {
+            const items = splitScssArgs((args[0] ?? "").replace(/^\(|\)$/g, ""));
+            return items[num(args[1]!) - 1] ?? whole;
+          }
+        }
+        if (fname.includes(".")) {
+          noteOnce("scss/builtin-function",
+            `namespaced SCSS function ${fname}(...) kept verbatim; it may not be valid CSS`);
+        }
+        return whole;
+      });
+    out = out.replace(/\$([\w-]+)/g, (whole, name: string) =>
+      bindings.get(name) ?? whole);
+    // arithmetic with $var operands resolved from top-level vars
+    if (/[\d%a-z)]\s*[+*]\s*[\d$(]/.test(out) ||
+        /\d[a-z%]*\s+-\s+[\d$(]/.test(out) ||
+        /\$[\w-]+\s*[+\-*]\s*[\d$(]/.test(out)) {
+      const resolved = out.replace(/\$([\w-]+)/g,
+        (w, name: string) => vars.get(name) ?? w);
+      if (!resolved.includes("$")) out = evalArith(resolved);
+      else out = evalArith(out);
+    }
+    return out;
+  };
+  const evalCond = (cond: string, bindings: Map<string, string>): boolean | null => {
+    const c = cond.trim()
+      .replace(/\$([\w-]+)/g, (_w, name: string) =>
+        resolveVar(name, bindings) ?? "null");
+    const orParts = c.split(/\s+or\s+/);
+    if (orParts.length > 1) {
+      const vals = orParts.map((x) => evalCond(x, bindings));
+      return vals.some((v) => v === true) ? true
+        : vals.every((v) => v === false) ? false : null;
+    }
+    const andParts = c.split(/\s+and\s+/);
+    if (andParts.length > 1) {
+      const vals = andParts.map((x) => evalCond(x, bindings));
+      return vals.every((v) => v === true) ? true
+        : vals.some((v) => v === false) ? false : null;
+    }
+    if (/^not\s+/.test(c)) {
+      const v = evalCond(c.slice(4), bindings);
+      return v === null ? null : !v;
+    }
+    const cmp = /^(.+?)\s*(==|!=|>=|<=|>|<)\s*(.+)$/.exec(c);
+    if (cmp) {
+      const norm = (x: string) => x.trim().replace(/^["']|["']$/g, "");
+      const a = norm(cmp[1]!), b = norm(cmp[3]!);
+      const na = parseFloat(a), nb = parseFloat(b);
+      const numeric = !Number.isNaN(na) && !Number.isNaN(nb) &&
+        /^-?[\d.]+[a-z%]*$/i.test(a) && /^-?[\d.]+[a-z%]*$/i.test(b);
+      switch (cmp[2]) {
+        case "==": return numeric ? na === nb : a === b;
+        case "!=": return numeric ? na !== nb : a !== b;
+        case ">": return numeric ? na > nb : null;
+        case "<": return numeric ? na < nb : null;
+        case ">=": return numeric ? na >= nb : null;
+        case "<=": return numeric ? na <= nb : null;
+      }
+    }
+    if (/^(true|1)$/.test(c)) return true;
+    if (/^(false|null|0)$/.test(c)) return false;
+    if (/^[\w-]+$/.test(c) || /^["']/.test(c)) return true;
+    return null;
+  };
+  /** Lift a control-flow body with bindings substituted in source. */
+  const liftScssBody = (body: string, bindings: Map<string, string>): DocBlock[] => {
+    const substituted = body.replace(/\$([\w-]+)/g,
+      (w, name: string) => bindings.get(name) ?? vars.get(name) ?? w);
+    const wrapped = liftStylesheet(
+      `__slop_wrap__ {${substituted}}`, "scss", losses);
+    const holder = wrapped.find((b) => b.kind === "rule" &&
+      b.selector === "__slop_wrap__");
+    if (holder?.kind !== "rule") return wrapped;
+    const out: DocBlock[] = [];
+    if (holder.declarations.length)
+      out.push({ kind: "rule", selector: "",
+        declarations: holder.declarations });
+    out.push(...(holder.children ?? []));
+    out.push(...wrapped.filter((b) => b !== holder));
+    return out;
+  };
+
   const expandBlocks = (blocks: DocBlock[],
       bindings: Map<string, string>, content: DocBlock[]): DocBlock[] => {
     const out: DocBlock[] = [];
-    for (const b of blocks) {
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const b = blocks[bi]!;
       if (b.kind === "raw") {
-        const inc = /^@include\s+([\w-]+)\s*(?:\(([^)]*)\))?\s*;$/
+        const rawSrc = b.source.trim();
+        const ctrl = /^@(if|else\s+if|else|for|each|while|at-root)\b([^{]*)\{([\s\S]*)\}$/
+          .exec(rawSrc);
+        if (ctrl && ctrl[1]!.startsWith("if")) {
+          // gather @else if / @else siblings
+          const branches: { cond: string | null; body: string }[] =
+            [{ cond: ctrl[2]!.trim(), body: ctrl[3]! }];
+          while (bi + 1 < blocks.length) {
+            const nxt = blocks[bi + 1]!;
+            if (nxt.kind !== "raw") break;
+            const em = /^@(else\s+if|else)\b([^{]*)\{([\s\S]*)\}$/
+              .exec(nxt.source.trim());
+            if (!em) break;
+            branches.push({ cond: em[1]!.includes("if") ? em[2]!.trim() : null,
+              body: em[3]! });
+            bi++;
+            if (em[1] === "else") break;
+          }
+          let decided = false;
+          for (const br of branches) {
+            const v = br.cond === null ? true : evalCond(br.cond, bindings);
+            if (v === null) {
+              losses.t2("scss/if",
+                `@if condition "${br.cond}" cannot be evaluated at lift`);
+              out.push(b);
+              decided = true;
+              break;
+            }
+            if (v) {
+              noteOnce("scss/if", "@if/@else evaluated at lift from same-file variables");
+              out.push(...expandBlocks(
+                liftScssBody(br.body, bindings), bindings, content));
+              decided = true;
+              break;
+            }
+          }
+          if (!decided)
+            noteOnce("scss/if", "@if/@else evaluated at lift from same-file variables");
+          continue;
+        }
+        if (ctrl && ctrl[1] === "for") {
+          const fm = /^\$([\w-]+)\s+from\s+(-?\d+)\s+(through|to)\s+(-?\d+)$/
+            .exec(ctrl[2]!.trim());
+          if (!fm) {
+            losses.t2("scss/for", `@for header "${ctrl[2]!.trim()}" is not a literal range`);
+            out.push(b);
+            continue;
+          }
+          const from = parseInt(fm[2]!, 10), to = parseInt(fm[4]!, 10);
+          const step = from <= to ? 1 : -1;
+          noteOnce("scss/for", "@for loop unrolled at lift");
+          for (let v = from; fm[3] === "through" ? (step > 0 ? v <= to : v >= to)
+              : (step > 0 ? v < to : v > to); v += step) {
+            const local = new Map(bindings);
+            local.set(fm[1]!, String(v));
+            out.push(...expandBlocks(
+              liftScssBody(ctrl[3]!, local), local, content));
+            if (Math.abs(v - from) > 1000) {
+              losses.t2("scss/for", "@for range too large to unroll (>1000)");
+              break;
+            }
+          }
+          continue;
+        }
+        if (ctrl && ctrl[1] === "each") {
+          const em = /^\$([\w-]+)(?:\s*,\s*\$([\w-]+))?\s+in\s+([\s\S]+)$/
+            .exec(ctrl[2]!.trim());
+          if (!em) {
+            losses.t2("scss/each", `@each header "${ctrl[2]!.trim()}" is not modelled`);
+            out.push(b);
+            continue;
+          }
+          let listSrc = em[3]!.trim()
+            .replace(/\$([\w-]+)/g, (w, name: string) =>
+              resolveVar(name, bindings) ?? w);
+          noteOnce("scss/each", "@each loop unrolled at lift");
+          if (em[2] && listSrc.startsWith("(") && listSrc.includes(":")) {
+            // map iteration $k, $v in (a: 1, b: 2)
+            for (const pair of splitScssArgs(listSrc.slice(1, -1))) {
+              const kv = /^([^:]+):\s*([\s\S]+)$/.exec(pair);
+              if (!kv) continue;
+              const local = new Map(bindings);
+              local.set(em[1]!, kv[1]!.trim());
+              local.set(em[2]!, kv[2]!.trim());
+              out.push(...expandBlocks(
+                liftScssBody(ctrl[3]!, local), local, content));
+            }
+          } else {
+            listSrc = listSrc.replace(/^\(|\)$/g, "");
+            for (const item of splitScssArgs(listSrc)) {
+              const local = new Map(bindings);
+              local.set(em[1]!, item.trim());
+              out.push(...expandBlocks(
+                liftScssBody(ctrl[3]!, local), local, content));
+            }
+          }
+          continue;
+        }
+        if (ctrl && ctrl[1] === "while") {
+          const local = new Map([...vars, ...bindings]);
+          noteOnce("scss/while", "@while loop unrolled at lift (bounded)");
+          let guard = 0;
+          while (evalCond(ctrl[2]!.trim(), local) === true && guard++ < 100) {
+            // body may mutate $vars: $i: $i + 1; (applied after the body)
+            const mutations: [string, string][] = [];
+            const body = ctrl[3]!.replace(/\$([\w-]+)\s*:\s*([^;]+);/g,
+              (_w, name: string, expr: string) => {
+                mutations.push([name, expr]);
+                return "";
+              });
+            out.push(...expandBlocks(
+              liftScssBody(body, local), local, content));
+            for (const [name, expr] of mutations) {
+              const val = subst(expr.trim(), local)
+                .replace(/\$([\w-]+)/g, (w2, n2: string) =>
+                  resolveVar(n2, local) ?? w2);
+              local.set(name, evalArith(val, true));
+            }
+          }
+          if (guard >= 100)
+            losses.t2("scss/while", "@while did not terminate within 100 iterations at lift");
+          continue;
+        }
+        if (ctrl && ctrl[1] === "at-root") {
+          noteOnce("scss/at-root", "@at-root content hoisted to top level");
+          out.push(...expandBlocks(
+            liftScssBody(ctrl[3]!, bindings), bindings, content));
+          continue;
+        }
+        if (/^@(use|forward)\s+["']sass:/.test(rawSrc)) {
+          noteOnce("scss/use", "@use/@forward of sass:* modules dropped after evaluating built-ins");
+          continue;
+        }
+        if (/^@(debug|warn)\b/.test(rawSrc)) {
+          noteOnce("scss/debug", "@debug/@warn dropped (compile-time output only)");
+          continue;
+        }
+        if (/^@error\b/.test(rawSrc)) {
+          losses.t2("scss/error", `@error would fail SCSS compilation: ${rawSrc.slice(0, 80)}`);
+          continue;
+        }
+        if (/^@(mixin|function)\b/.test(rawSrc)) {
+          noteOnce("scss/mixin",
+            "@mixin/@function definitions expanded at use sites and dropped");
+          continue;
+        }
+        const inc = /^@include\s+([\w-]+)\s*(?:\(([^)]*)\))?\s*;?$/
           .exec(b.source.trim());
         if (inc && mixins.has(inc[1]!)) {
           const mixin = mixins.get(inc[1]!)!;
@@ -4359,11 +5059,7 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
     }
   };
   scanIncludes(top);
-  let expanded = expandBlocks(top.filter((b) => {
-    if (b.kind !== "raw") return true;
-    const mm = /^@mixin\s+([\w-]+)/.exec(b.source.trim());
-    return !(mm && usedMixins.has(mm[1]!));
-  }), new Map(), []);
+  let expanded = expandBlocks(top, new Map(), []);
   if ([...usedMixins].some((name) => mixins.has(name)))
     losses.t1("scss/mixin",
       "@mixin definitions expanded at @include sites and dropped");
@@ -4378,7 +5074,7 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
     let declarations = [...b.declarations];
     for (const child of b.children ?? []) {
       const ext = child.kind === "raw"
-        ? /^@extend\s+([^;]+);$/.exec(child.source.trim()) : null;
+        ? /^@extend\s+([^;]+);?$/.exec(child.source.trim()) : null;
       const target = ext ? ruleBySelector.get(ext[1]!.trim()) : undefined;
       if (ext && target) {
         losses.t1("scss/extend",
@@ -4390,6 +5086,17 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
       children: children.length ? applyExtend(children) : undefined };
   });
   expanded = applyExtend(expanded);
+  const dropPlaceholders = (blocks: DocBlock[]): DocBlock[] =>
+    blocks.filter((b) => {
+      if (b.kind === "rule" && /^%[\w-]+$/.test(b.selector.trim())) {
+        noteOnce("scss/placeholder",
+          "placeholder %selector rules emit only via @extend; definition dropped");
+        return false;
+      }
+      return true;
+    }).map((b) => b.kind === "rule" && b.children
+      ? { ...b, children: dropPlaceholders(b.children) } : b);
+  expanded = dropPlaceholders(expanded);
   return expanded;
 }
 
