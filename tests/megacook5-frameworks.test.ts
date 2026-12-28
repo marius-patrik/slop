@@ -19,14 +19,14 @@ const notes = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/note").map((e) => e.message);
 
 describe("megacook5 registry", () => {
-  test("317 base + 3094 pairs = 3411 (was 276/2888); coverage generated", () => {
+  test("364 base + 3370 pairs = 3734 (was 317/3094); coverage generated", () => {
     const cov = frameworkPairCoverage();
-    expect(cov.base).toBe(317);
-    expect(cov.pairs).toBe(3094);
+    expect(cov.base).toBe(364);
+    expect(cov.pairs).toBe(3370);
     expect(cov.base + cov.pairs).toBe(listFrameworks().length);
     // Derived sum counts cypress<->playwright twice (testing + e2e);
     // the overlap list is exactly that pair, nothing else double-counted.
-    expect(cov.derivedPairs).toBe(3096);
+    expect(cov.derivedPairs).toBe(3372);
     expect(cov.overlaps).toEqual([
       { pair: "cypress->playwright", categories: ["e2e", "testing"] },
       { pair: "playwright->cypress", categories: ["e2e", "testing"] },
@@ -35,7 +35,7 @@ describe("megacook5 registry", () => {
     let sum = 0;
     for (const c of Object.values(cov.categories)) sum += c.derivedPairs;
     expect(sum).toBe(cov.derivedPairs);
-    expect(Object.keys(cov.categories).length).toBe(41); // was 34 before megacook6
+    expect(Object.keys(cov.categories).length).toBe(48); // was 41 before megacook7
     expect(validateFrameworkRegistry()).toEqual([]);
     expect(FRAMEWORK_GROUPS.realtime).toEqual([
       "socketio", "ws", "pusher", "ably", "signalr", "sockjs", "uwebsockets"]);

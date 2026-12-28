@@ -11,6 +11,7 @@ import {
   type CorpusEntry, type CorpusReport,
 } from "../src/index";
 import { listPresets } from "../src/preset";
+import { TAXONOMY } from "../src/taxonomy";
 
 const corpusCase = (name: string) => CORPUS.find((c) => c.name === name)!;
 const NEW_CASES = [
@@ -66,9 +67,14 @@ describe("megacook7 corpus cases", () => {
   });
 
   test("every preset has a verify spec and vice versa (455 at megacook7)", () => {
+    // taxonomy is the builtin registry; listPresets() also picks up
+    // spec presets other test files register globally, so compare
+    // against TAXONOMY, and separately assert every spec is a preset.
     const presetIds = new Set(listPresets().map((p) => canonicalLang(p.id)));
-    expect(presetIds.size).toBeGreaterThanOrEqual(455);
-    expect(new Set(VERIFIABLE_LANGS)).toEqual(presetIds);
+    expect(TAXONOMY.length).toBe(455);
+    expect(VERIFIABLE_LANGS.length).toBe(455);
+    expect(new Set(VERIFIABLE_LANGS).size).toBe(455);
+    for (const lang of VERIFIABLE_LANGS) expect(presetIds.has(lang), lang).toBe(true);
   });
 
   test("shells case: verifies on present shells, skips name the shell", async () => {

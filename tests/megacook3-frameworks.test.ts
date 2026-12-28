@@ -19,13 +19,13 @@ const notes = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/note").map((e) => e.message);
 
 describe("megacook3 registry", () => {
-  test("317 base + 3094 pairs = 3411; every category pair alias+notes bearing", () => {
+  test("364 base + 3370 pairs = 3734; every category pair alias+notes bearing", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(317); // was 276, before that 232
-    expect(pairs.length).toBe(3094); // was 2888, before that 2606
-    expect(all.length).toBe(3411);
+    expect(base.length).toBe(364); // was 317 before megacook7
+    expect(pairs.length).toBe(3370); // was 3094 before megacook7
+    expect(all.length).toBe(3734);
     const ids = new Set(all.map((f) => f.id));
     let derived = 0;
     for (const members of Object.values(FRAMEWORK_GROUPS))
@@ -34,11 +34,11 @@ describe("megacook3 registry", () => {
         derived++;
         expect(ids.has(`fw/${a}->${b}`)).toBe(true);
       }
-    // Category pairs sum to 3096; cypress<->playwright counted in both
+    // Category pairs sum to 3372; cypress<->playwright counted in both
     // testing and e2e, and every former hand pair (zod/valibot, lodash,
     // axios/requests/httpx, polars/pandas, click/typer, moment/dayjs)
-    // now lives inside a category, so 3096 - 2 = 3094 exactly.
-    expect(derived).toBe(3096);
+    // now lives inside a category, so 3372 - 2 = 3370 exactly.
+    expect(derived).toBe(3372);
     for (const p of pairs) {
       expect(Object.keys(p.imports).length).toBeGreaterThan(0);
       expect(Object.keys(p.aliases ?? {}).length).toBeGreaterThan(0);
@@ -48,11 +48,12 @@ describe("megacook3 registry", () => {
     expect(Object.keys(FRAMEWORK_GROUPS).sort()).toEqual([
       "analytics", "animation", "auth", "backend", "build", "cache",
       "charts", "cli", "css-in-js", "css-preprocessor", "css-utility",
-      "data", "dates", "e2e", "email", "errortracking", "forms",
-      "frontend", "graphics", "http", "i18n", "image", "logging", "maps",
-      "meta", "mobile", "orm", "payments", "pdf", "query", "queue",
-      "realtime", "routing", "search", "sms", "state", "storage",
-      "testing", "ui", "utility", "validation",
+      "data", "dates", "e2e", "editor", "email", "errortracking", "forms",
+      "frontend", "graphics", "hashing", "http", "i18n", "image", "llm",
+      "logging", "maps", "messaging", "meta", "mobile", "orm", "payments",
+      "pdf", "query", "queue", "realtime", "routing", "search", "sms",
+      "spreadsheet", "state", "storage", "templating", "testing", "ui",
+      "utility", "validation", "vectordb",
     ]);
     expect(FRAMEWORK_GROUPS.frontend!.length).toBe(10);
     expect(FRAMEWORK_GROUPS.backend!.length).toBe(26);
