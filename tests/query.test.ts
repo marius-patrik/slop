@@ -68,8 +68,8 @@ describe("query taxonomy", () => {
     expect(query.every((e) => e.status === "implemented")).toBe(true);
     const s = taxonomyStats();
     expect(s.total).toBe(422);
-    expect(s.implemented).toBe(112);
-    expect(s.registered).toBe(308);
+    expect(s.implemented).toBe(213);
+    expect(s.registered).toBe(207);
     expect(listPresets().length).toBeGreaterThanOrEqual(114);
   });
 

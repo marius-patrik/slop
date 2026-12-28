@@ -1,15 +1,7 @@
 # Taxonomy — every known format, implemented or not
 
-slop knows **422 formats by name**: 108 implemented presets,
-2 spec-driven presets, 312 registered-but-unimplemented.
-slop knows **422 formats by name**: 112 implemented presets,
-2 spec-driven presets, 308 registered-but-unimplemented.
-slop knows **422 formats by name**: 131 implemented presets,
-2 spec-driven presets, 289 registered-but-unimplemented.
-slop knows **422 formats by name**: 114 implemented presets,
-2 spec-driven presets, 306 registered-but-unimplemented.
-slop knows **422 formats by name**: 112 implemented presets,
-2 spec-driven presets, 308 registered-but-unimplemented.
+slop knows **422 formats by name**: 213 implemented presets,
+2 spec-driven presets, 207 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
