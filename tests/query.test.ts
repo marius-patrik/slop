@@ -64,12 +64,12 @@ describe("query taxonomy", () => {
       expect(getPreset(`lang/${id}`).id).toBe(`lang/${id}`);
     }
     const query = listTaxonomy({ category: "query" });
-    expect(query.length).toBe(24); // 21 here + SQL + mongo + elastic
+    expect(query.length).toBe(25); // 21 here + SQL + mongo + elastic + yq
     expect(query.every((e) => e.status === "implemented")).toBe(true);
     const s = taxonomyStats();
-    expect(s.total).toBe(445);
-    expect(s.implemented).toBe(245);
-    expect(s.registered).toBe(198);
+    expect(s.total).toBe(452);
+    expect(s.implemented).toBe(279);
+    expect(s.registered).toBe(171);
     expect(listPresets().length).toBeGreaterThanOrEqual(114);
   });
 

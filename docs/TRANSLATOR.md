@@ -330,3 +330,36 @@ idiomatic Dart and Scala 3 top-level `def`s (no wrapper object).
   (no braces) only lift as a single statement; nested block comments and
   Dart adjacent-string concatenation are not handled (parse refusal, T2);
   emitted code is textually tested only — no Dart/Scala compiler was run.
+
+## Megacook track B (46 presets, `src/langs/megacook-b.ts`)
+
+137 implemented presets + Kotlin/Swift spec = 139 total; taxonomy 429
+formats, 290 registered-but-unimplemented. Families share engines because
+the grammars genuinely share shape; per-language config carries keywords,
+print, types, entry point and the T2 scan:
+
+- Brace: Haxe, Odin, Hare, Carbon, Chapel (+ AWK variant, BEGIN block).
+- Pony (actor/create, env print), Mojo + Starlark (Python-shaped lift,
+  T1 reported), Bazel BUILD (rule calls with kwargs), ClojureScript
+  (Clojure core, JS interop T2).
+- Functional: Roc, Unison, Futhark, Dhall (juxtaposition calls,
+  if-then-else expressions; Futhark/Dhall have no print and refuse it).
+- Red/REBOL (left-to-right evaluation, arity-known calls), Io (method
+  slots), Self/Newspeak (keyword selectors flattened to one IR name, T1).
+- Keyword/end: Dylan, Eiffel (Result, from/until/loop), Oberon,
+  Modula-2, Modula-3, Simula, ALGOL 68 subset.
+- Array explicit subsets: J (`3 :` verbs), k, q, BQN (𝕨/𝕩 blocks), Uiua
+  (single-operator tacit definitions). Tacit trains/modifiers refuse T2.
+- Stack: Forth, Factor, PostScript — postfix bodies simulated over an
+  expression stack; dup/drop/swap/over resolved in simulation, control
+  words become IR if/while/forRange.
+- Script/config: Tcl, sed (command-table data model), jq, yq (filter =
+  main(input) return), HCL (blocks as const maps), Dockerfile
+  (instruction table), Makefile (target maps), CMake (commands, set,
+  function, message), CUE (definitions as structs), Jsonnet, Pkl.
+  Config/data presets refuse fn bodies on emit; no-IO presets refuse
+  print — never fake-emitted.
+
+Tests: `tests/megacook-b.test.ts` — per language round-trip emit
+idempotence, cross to Python, precise T2 refusal construct, and
+Python->language emit-or-honest-refuse.

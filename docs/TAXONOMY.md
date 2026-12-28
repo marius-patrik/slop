@@ -1,7 +1,7 @@
 # Taxonomy — every known format, implemented or not
 
-slop knows **445 formats by name**: 245 implemented presets,
-2 spec-driven presets, 198 registered-but-unimplemented.
+slop knows **452 formats by name**: 279 implemented presets,
+2 spec-driven presets, 171 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -152,6 +152,22 @@ really exists). Markup/template/data/config entries additionally need their
 document/value model decided first — they do not fit the code IR
 decl-for-decl, and the refusal says so.
 
+## Megacook track B presets
+
+46 more presets in `src/langs/megacook-b.ts` (137 implemented total):
+brace family (Haxe/Odin/Hare/Carbon/Chapel), Pony, Mojo, Starlark, Bazel
+BUILD, ClojureScript, functional (Roc/Unison/Futhark/Dhall), Red/REBOL, Io,
+Self, Newspeak, keyword/end (Dylan/Eiffel/Oberon/Modula-2/Modula-3/Simula/
+ALGOL), array explicit subsets (J/k/q/BQN/Uiua — tacit forms refuse T2),
+stack (Forth/Factor/PostScript), AWK, Tcl, sed, jq, yq, and config/build
+(HCL/Dockerfile/Makefile/CMake/CUE/Jsonnet/Pkl). Hare, Futhark, Newspeak,
+Factor, PostScript, yq and Pkl were not in the registry before; they are
+added as implemented entries (429 total). Config/data formats lift to
+const/map/call decls and refuse fn bodies on emit; no-IO languages
+(Futhark/Dhall/Jsonnet/jq/yq/Pkl) refuse print. Tests:
+`tests/megacook-b.test.ts` (round-trip idempotence, cross to Python,
+precise T2 refusal, Python->lang emit-or-refuse per language).
+
 ## Extension conflicts (34)
 
 Reported, not resolved. `.ext — claimants`:
@@ -193,6 +209,7 @@ Reported, not resolved. `.ext — claimants`:
 
 ## Full registry (443)
 ## Full registry (424)
+## Full registry (429)
 
 ### language
 
@@ -261,7 +278,7 @@ Reported, not resolved. `.ext — claimants`:
 | abap | ABAP | implemented | lang/abap | .abap | imperative/business |
 | actionscript | ActionScript | implemented | lang/actionscript | .as | object-oriented |
 | ada | Ada | implemented | lang/ada | .adb .ads | imperative/concurrent |
-| algol | ALGOL | registered | — | .alg .a68 | imperative |
+| algol | ALGOL | implemented | lang/algol | .alg .a68 | imperative |
 | angelscript | AngelScript | registered | — | .as | imperative/embeddable |
 | apex | Apex | implemented | lang/apex | .cls .trigger | object-oriented/business |
 | applescript | AppleScript | registered | — | .applescript .scpt | scripting |
@@ -271,7 +288,7 @@ Reported, not resolved. `.ext — claimants`:
 | ballerina | Ballerina | registered | — | .bal | imperative/network |
 | basic | BASIC | registered | — | .bas | imperative |
 | bend | Bend | registered | — | .bend | functional/parallel |
-| bqn | BQN | registered | — | .bqn | array/tacit |
+| bqn | BQN | implemented | lang/bqn | .bqn | array/tacit |
 | c3 | C3 | registered | — | .c3 | imperative/systems |
 | carbon | Carbon | implemented | lang/carbon | .carbon | imperative/systems |
 | carp | Carp | registered | — | .carp | functional/lisp |
@@ -279,7 +296,7 @@ Reported, not resolved. `.ext — claimants`:
 | chapel | Chapel | implemented | lang/chapel | .chpl | parallel |
 | clarion | Clarion | registered | — | .clw | imperative/business |
 | clojure | Clojure | implemented | lang/clojure | .clj .cljc | functional/lisp |
-| clojurescript | ClojureScript | registered | — | .cljs | functional/lisp |
+| clojurescript | ClojureScript | implemented | lang/clojurescript | .cljs | functional/lisp |
 | cobol | COBOL | implemented | lang/cobol | .cob .cbl | imperative/business |
 | coffeescript | CoffeeScript | implemented | lang/coffeescript | .coffee | multi-paradigm |
 | common-lisp | Common Lisp | implemented | lang/common-lisp | .lisp .cl | multi-paradigm/lisp |
@@ -289,15 +306,17 @@ Reported, not resolved. `.ext — claimants`:
 | d | D | implemented | lang/d | .d | multi-paradigm/systems |
 | dbase | dBASE | registered | — | .prg .dbf | imperative/database |
 | delphi | Delphi / Object Pascal | implemented | lang/delphi | .pas .dpr | object-oriented |
-| dylan | Dylan | registered | — | .dylan .lid | object-oriented/functional |
-| eiffel | Eiffel | registered | — | .e | object-oriented/contracts |
+| dylan | Dylan | implemented | lang/dylan | .dylan .lid | object-oriented/functional |
+| eiffel | Eiffel | implemented | lang/eiffel | .e | object-oriented/contracts |
 | elm | Elm | implemented | lang/elm | .elm | functional/web |
 | emacs-lisp | Emacs Lisp | registered | — | .el | functional/lisp |
 | erlang | Erlang | implemented | lang/erlang | .erl .hrl | functional/concurrent |
+| factor | Factor | implemented | lang/factor | .factor | stack/concatenative |
 | flix | Flix | registered | — | .flix | functional/logic |
-| forth | Forth | registered | — | .fs .fth .4th | stack/concatenative |
+| forth | Forth | implemented | lang/forth | .fs .fth .4th | stack/concatenative |
 | fortran | Fortran | implemented | lang/fortran | .f90 .f95 .f03 .f | imperative/scientific |
 | fsharp | F# | implemented | lang/fsharp | .fs .fsx | functional/object-oriented |
+| futhark | Futhark | implemented | lang/futhark | .fut | functional/array |
 | gdscript | GDScript | registered | — | .gd | object-oriented/game |
 | gleam | Gleam | implemented | lang/gleam | .gleam | functional/concurrent |
 | gml | GameMaker Language | registered | — | .gml | imperative/game |
@@ -305,15 +324,16 @@ Reported, not resolved. `.ext — claimants`:
 | groovy | Groovy | implemented | lang/groovy | .groovy .gvy | object-oriented/scripting |
 | hack | Hack | registered | — | .hack .hh | object-oriented/web |
 | harbour | Harbour | registered | — | .prg .hb | imperative/business |
+| hare | Hare | implemented | lang/hare | .ha | imperative/systems |
 | haxe | Haxe | implemented | lang/haxe | .hx | object-oriented |
 | holyc | HolyC | registered | — | .hc | imperative/systems |
 | hy | Hy | registered | — | .hy | functional/lisp |
 | inko | Inko | registered | — | .inko | object-oriented/concurrent |
-| io | Io | registered | — | .io | object-oriented/prototype |
-| j | J | registered | — | .j .ijt | array/tacit |
+| io | Io | implemented | lang/io | .io | object-oriented/prototype |
+| j | J | implemented | lang/j | .j .ijt | array/tacit |
 | jakt | Jakt | implemented | lang/jakt | .jakt | imperative/systems |
 | janet | Janet | registered | — | .janet | functional/lisp |
-| k | K | registered | — | .k | array/tacit |
+| k | K | implemented | lang/k | .k | array/tacit |
 | kap | Kap | registered | — | .kap | array |
 | koka | Koka | registered | — | .kk | functional/effects |
 | livecode | LiveCode | registered | — | .livecode | scripting |
@@ -324,14 +344,15 @@ Reported, not resolved. `.ext — claimants`:
 | mercury | Mercury | registered | — | .m | logic/functional |
 | miranda | Miranda | registered | — | .m | functional/lazy |
 | mlir | MLIR | registered | — | .mlir | imperative/compiler-ir |
-| modula-2 | Modula-2 | registered | — | .mod .def | imperative/modular |
-| modula-3 | Modula-3 | registered | — | .m3 .i3 | imperative/modular |
+| modula-2 | Modula-2 | implemented | lang/modula-2 | .mod .def | imperative/modular |
+| modula-3 | Modula-3 | implemented | lang/modula-3 | .m3 .i3 | imperative/modular |
 | mojo | Mojo | implemented | lang/mojo | .mojo | imperative/scientific |
 | moonscript | MoonScript | registered | — | .moon | object-oriented/scripting |
 | mumps | MUMPS / M | registered | — | .m .cos | imperative/database |
 | nemerle | Nemerle | registered | — | .n | multi-paradigm |
+| newspeak | Newspeak | implemented | lang/newspeak | .ns | object-oriented |
 | nim | Nim | implemented | lang/nim | .nim | imperative/systems |
-| oberon | Oberon | registered | — | .ob .lim | imperative/modular |
+| oberon | Oberon | implemented | lang/oberon | .ob .lim | imperative/modular |
 | objective-c | Objective-C | implemented | lang/objective-c | .m .mm .h | object-oriented |
 | objective-cpp | Objective-C++ | registered | — | .mm | object-oriented |
 | odin | Odin | implemented | lang/odin | .odin | imperative/systems |
@@ -339,30 +360,31 @@ Reported, not resolved. `.ext — claimants`:
 | pascal | Pascal | implemented | lang/pascal | .pas .pp | imperative |
 | pike | Pike | registered | — | .pike .pmod | object-oriented/scripting |
 | pl-i | PL/I | registered | — | .pli .pl1 | imperative/business |
-| pony | Pony | registered | — | .pony | object-oriented/concurrent |
+| pony | Pony | implemented | lang/pony | .pony | object-oriented/concurrent |
+| postscript | PostScript | implemented | lang/postscript | .ps .eps | stack/page-description |
 | purescript | PureScript | implemented | lang/purescript | .purs | functional |
-| q | q (kdb+) | registered | — | .q | array/query |
+| q | q (kdb+) | implemented | lang/q | .q | array/query |
 | racket | Racket | implemented | lang/racket | .rkt | functional/lisp |
 | raku | Raku | registered | — | .raku .rakumod .pl .pm | multi-paradigm |
 | reason | Reason | implemented | lang/reason | .re .rei | functional/object-oriented |
-| rebol | REBOL | registered | — | .r .reb | multi-paradigm |
-| red | Red | registered | — | .red .reds | multi-paradigm |
+| rebol | REBOL | implemented | lang/rebol | .r .reb | multi-paradigm |
+| red | Red | implemented | lang/red | .red .reds | multi-paradigm |
 | ring | Ring | registered | — | .ring | multi-paradigm |
-| roc | Roc | registered | — | .roc | functional |
+| roc | Roc | implemented | lang/roc | .roc | functional |
 | rpg | RPG | registered | — | .rpgle .rpg | imperative/business |
 | scheme | Scheme | implemented | lang/scheme | .scm .ss | functional/lisp |
 | scratch | Scratch | registered | — | .sb3 | visual/block |
 | seed7 | Seed7 | registered | — | .sd7 .s7i | imperative/extensible |
-| self | Self | registered | — | .self | object-oriented/prototype |
+| self | Self | implemented | lang/self | .self | object-oriented/prototype |
 | shen | Shen | registered | — | .shen | functional/lisp |
-| simula | Simula | registered | — | .sim | object-oriented |
+| simula | Simula | implemented | lang/simula | .sim | object-oriented |
 | sml | Standard ML | implemented | lang/sml | .sml | functional |
 | snobol | SNOBOL | registered | — | .sno | imperative/string |
 | supercollider | SuperCollider | registered | — | .sc .scd | object-oriented/audio |
 | tcl | Tcl | implemented | lang/tcl | .tcl | scripting |
 | terra | Terra | registered | — | .t | imperative/systems |
-| uiua | Uiua | registered | — | .ua | array/tacit |
-| unison | Unison | registered | — | .u | functional |
+| uiua | Uiua | implemented | lang/uiua | .ua | array/tacit |
+| unison | Unison | implemented | lang/unison | .u | functional |
 | v | V | implemented | lang/v | .v .vsh | imperative/systems |
 | vala | Vala | registered | — | .vala .vapi | object-oriented |
 | vale | Vale | registered | — | .vale | imperative/systems |
@@ -552,6 +574,7 @@ Reported, not resolved. `.ext — claimants`:
 | xquery | XQuery | implemented | lang/xquery | .xq .xquery | xml |
 | mongodb-aggregation | MongoDB Aggregation | implemented | lang/mongodb-aggregation | — | document-pipeline |
 | elasticsearch-dsl | Elasticsearch Query DSL | implemented | lang/elasticsearch-dsl | — | search-dsl |
+| yq | yq | implemented | lang/yq | .yq | yaml-filter |
 
 ### config
 
@@ -559,17 +582,18 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | ansible | Ansible YAML | registered | — | — | declarative/automation |
 | cedar | Cedar | registered | — | .cedar | policy |
-| cue | CUE | registered | — | .cue | declarative/constraint |
-| dhall | Dhall | registered | — | .dhall | functional |
+| cue | CUE | implemented | lang/cue | .cue | declarative/constraint |
+| dhall | Dhall | implemented | lang/dhall | .dhall | functional |
 | dockerfile | Dockerfile | implemented | lang/dockerfile | .dockerfile | container-build |
 | dotenv | dotenv | implemented | lang/dotenv | .env | key-value |
 | editorconfig | EditorConfig | implemented | lang/editorconfig | .editorconfig | key-value |
 | gitignore | gitignore | registered | — | .gitignore | path-patterns |
-| hcl | HCL / Terraform | registered | — | .tf .hcl | declarative/infrastructure |
-| jsonnet | Jsonnet | registered | — | .jsonnet .libsonnet | functional |
+| hcl | HCL / Terraform | implemented | lang/hcl | .tf .hcl | declarative/infrastructure |
+| jsonnet | Jsonnet | implemented | lang/jsonnet | .jsonnet .libsonnet | functional |
 | nginx-config | nginx Configuration | implemented | lang/nginx-config | .conf | server |
 | nickel | Nickel | registered | — | .ncl | functional |
 | nix | Nix | implemented | lang/nix | .nix | functional |
+| pkl | Pkl | implemented | lang/pkl | .pkl | declarative |
 | puppet | Puppet | registered | — | .pp | declarative/automation |
 | rego | Rego | registered | — | .rego | policy |
 | sentinel | Sentinel | registered | — | .sentinel | policy |
@@ -587,7 +611,7 @@ Reported, not resolved. `.ext — claimants`:
 | makefile | Makefile | implemented | lang/makefile | .mk | declarative/rules |
 | meson | Meson | registered | — | — | declarative |
 | ninja | Ninja | registered | — | .ninja | declarative/rules |
-| starlark | Starlark | registered | — | .star .bzl | imperative/python-like |
+| starlark | Starlark | implemented | lang/starlark | .star .bzl | imperative/python-like |
 
 ### shell
 
@@ -604,7 +628,7 @@ Reported, not resolved. `.ext — claimants`:
 | oil | Oil / OSH | registered | — | .osh .oil | imperative |
 | posix-shell | POSIX Shell | registered | — | .sh | imperative |
 | powershell | PowerShell | implemented | lang/powershell | .ps1 .psm1 | object-pipeline |
-| sed | sed | registered | — | .sed | stream-editor |
+| sed | sed | implemented | lang/sed | .sed | stream-editor |
 | tcsh | tcsh | registered | — | .tcsh .csh | imperative |
 | xonsh | xonsh | implemented | lang/xonsh | .xsh | imperative/python-like |
 | zsh | Zsh | implemented | lang/zsh | .zsh | imperative |
