@@ -1034,6 +1034,11 @@ function plStmt(s: Stmt, losses: Losses): string {
     case "expr": {
       const e = s.expr;
       if (isDml(e)) return `${dml(e as DmlCall, losses)};`;
+      if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "query") {
+        losses.t2("sql/query",
+          "structured query() (graph/time-series stages) has no SQL form; only select() crosses");
+        return "RAISE NOTICE 'slop T2 sql/query';";
+      }
       if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "print") {
         const a = e.args[0];
         if (!a) return "RAISE NOTICE '';";
