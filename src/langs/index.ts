@@ -30,3 +30,4 @@ import "./query";
 import "./formats";
 import "./more-langs";
 import "./templates";
+import "./markup-data";

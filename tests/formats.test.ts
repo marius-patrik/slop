@@ -110,8 +110,8 @@ describe("data", () => {
     expect(JSON.parse(props.code)).toEqual(
       { "app.name": "demo", "app.port": "8080" });
     const env = translate('{"port":8080}', "json", "dotenv");
-    expect(env.code).toContain("PORT=8080");
-    expect(env.report.tier).toBe("T1"); // type + key normalisation reported
+    expect(env.code).toContain("port=8080"); // keys preserved, not uppercased
+    expect(env.report.tier).toBe("T1"); // type stringification reported
     const unit = translate(
       "[Service]\nExecStart=/bin/a\nExecStart=/bin/b", "systemd-unit", "json");
     expect(JSON.parse(unit.code).Service.ExecStart).toEqual(["/bin/a", "/bin/b"]);

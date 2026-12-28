@@ -32,6 +32,10 @@ export type LanguagePreset = {
 
 const registry = new Map<string, LanguagePreset>();
 
+/** Preset ids redefined by a later module (merge overlap); replacement is
+ * atomic — no stale name/extension key may keep the old preset alive. */
+export const presetReplacements: string[] = [];
+
 export function definePreset(p: LanguagePreset): LanguagePreset {
   const required: (keyof Semantics)[] =
     ["intOverflow", "division", "truthiness", "null", "string", "async", "memory"];
@@ -39,6 +43,11 @@ export function definePreset(p: LanguagePreset): LanguagePreset {
     if (!p.semantics?.[k]) throw new Error(`SLOP-PRESET-001 ${p.id}: semantics.${k} undeclared`);
   if (!/^[a-z][a-z0-9_-]*\/[a-z][a-z0-9_-]*$/.test(p.id))
     throw new Error(`SLOP-PRESET-001 bad preset id ${p.id}`);
+  const prev = registry.get(p.id);
+  if (prev && prev !== p) {
+    presetReplacements.push(p.id);
+    for (const [k, v] of registry) if (v === prev) registry.delete(k);
+  }
   registry.set(p.id, p);
   registry.set(p.name.toLowerCase(), p);
   for (const e of p.extensions) registry.set(e.replace(/^\./, ""), p);
