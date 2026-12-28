@@ -24,6 +24,13 @@ export function exprStr(e: Expr, o: {
   /** per-language expr wrapper: children recurse through it so canonical
    *  method rewrites apply at any depth, not only at statement top level */
   recurse?: (e: Expr) => string;
+  /** render an async lambda; default prefixes `async ` (suppressed for
+   *  Python-shaped opts, where stmtsStr hoists async lambdas to
+   *  `async def` in statement position instead) */
+  asyncLambda?: (rendered: string) => string;
+  /** false when the target lambda cannot hold a statement block
+   *  (Python): single-return blocks simplify to an expression body */
+  blockLambda?: boolean;
 }): string {
   const self = (x: Expr): string => o.recurse ? o.recurse(x) : exprStr(x, o);
   // Object/callee position: lambda, unary, await and numeric literals
@@ -66,6 +73,10 @@ export function exprStr(e: Expr, o: {
       return /^[a-z]+$/.test(op) ? `${op} ${operand}` : `${op}${operand}`;
     }
     case "call": {
+      // nested class in value position (const A = class {...}): brace
+      // class-expression text; statement position is stmtsStr's job.
+      if (isMarker(e, "__class") && !(o.nullLit === "None" && o.trueLit === "True"))
+        return classMarkerStr(e, genericBraceOpts(self));
       let callee = e.callee;
       const argStr = e.args.map((a) => isSpread(a) ? `...${self(spreadArg(a))}` : self(a)).join(", ");
       // rename dotted/plain calls via table (print, len, console.log...)
@@ -83,7 +94,22 @@ export function exprStr(e: Expr, o: {
     }
     case "member": return `${obj(e.object)}${e.optional ? "?." : "."}${e.name}`;
     case "index": return `${obj(e.object)}[${self(e.index)}]`;
-    case "lambda": return o.lambda(e, self);
+    case "lambda": {
+      // Targets whose lambda has no block body (Python `lambda: None`
+      // was a silent body drop): a single-return block is exactly an
+      // expression lambda. Multi-statement blocks are hoisted to a
+      // def by stmtsStr in statement position.
+      const noBlock = o.blockLambda === false ||
+        (o.nullLit === "None" && o.trueLit === "True");
+      let lam = e;
+      if (noBlock && Array.isArray(e.body) && e.body.length === 1 &&
+          e.body[0]!.kind === "return")
+        lam = { ...e, body: (e.body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" } };
+      const rendered = o.lambda(lam, self);
+      if (!e.async) return rendered;
+      if (o.asyncLambda) return o.asyncLambda(rendered);
+      return o.nullLit === "None" && o.trueLit === "True" ? rendered : `async ${rendered}`;
+    }
     case "await": return `await ${e.expr.kind === "lambda" ? `(${self(e.expr)})` : self(e.expr)}`;
     case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;
   }
@@ -136,7 +162,245 @@ export type StmtOpts = {
   forC?: (s: Extract<Stmt, { kind: "forC" }>, body: string, o: StmtOpts) => string;
   tryStmt?: (s: Extract<Stmt, { kind: "try" }>, body: string, catchBody?: string, finallyBody?: string) => string;
   throwStmt?: (s: Extract<Stmt, { kind: "throw" }>, value: string) => string;
+  /** Render a named/block/async lambda binding as a declaration
+   *  (Python `def name(params): ...`). When set, stmtsStr hoists
+   *  block/async lambdas out of statement expressions into fnDecls.
+   *  Python-shaped opts get this behaviour by default. */
+  fnDecl?: (name: string, lam: Extract<Expr, { kind: "lambda" }>, body: string) => string;
+  /** Dispose statement for __using/__awaitUsing; default `name.close()` */
+  dispose?: (name: string, isAsync: boolean) => string;
+  /** Nested class/interface/enum marker rendering overrides. */
+  classDecl?: (name: string, ext: string, methods: MarkerMember[], fields: MarkerMember[]) => string;
+  interfaceDecl?: (name: string, ext: string, fields: MarkerMember[], methods: MarkerMember[]) => string;
+  enumDecl?: (name: string, variants: MarkerMember[]) => string;
 };
+
+export type MarkerMember = { name: string; value: Expr };
+
+/** Minimal brace-language StmtOpts for rendering marker method bodies
+ *  from expression position. */
+function genericBraceOpts(expr: (e: Expr) => string): StmtOpts {
+  const brace = (head: string, body: string, els?: string) =>
+    `${head} {\n${indent(body)}\n}${els !== undefined ? ` else {\n${indent(els)}\n}` : ""}`;
+  return {
+    expr, type: () => "", semi: ";",
+    letDecl: (s) => `let ${s.name}${s.init ? ` = ${expr(s.init)}` : ""};`,
+    ifStmt: (c, t, els) => brace(`if (${c})`, t, els),
+    whileStmt: (c, b) => brace(`while (${c})`, b),
+    forRange: (s, b) => brace(
+      `for (let ${s.name} = ${expr(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${expr(s.to)}; ${s.name}++)`, b),
+    forEach: (s, b) => brace(`for (const ${s.name} of ${expr(s.iter)})`, b),
+    comment: (t) => `// ${t}`,
+  };
+}
+
+export const isMarker = (e: Expr, name: string): boolean =>
+  e.kind === "call" && e.callee.kind === "name" && e.callee.name === name;
+const markerName = (e: Expr): string | null =>
+  e.kind === "call" && e.callee.kind === "name" &&
+  ["__class", "__interface", "__enum", "__using", "__awaitUsing"].includes(e.callee.name)
+    ? e.callee.name : null;
+const strArg = (e: Expr | undefined): string =>
+  e?.kind === "string" ? e.value : "";
+const mapMembers = (e: Expr | undefined): MarkerMember[] =>
+  e?.kind === "map" ? e.entries.flatMap((en) =>
+    en.key.kind === "string" ? [{ name: en.key.value, value: en.value }] : []) : [];
+
+/** Python-shaped statement opts (colon blocks, no semis): nested
+ *  declarations render as def/class instead of brace syntax. */
+const isPythonOpts = (o: StmtOpts): boolean =>
+  o.semi === "" && o.ifStmt("c", "x").startsWith("if c:");
+
+/** TS-shaped opts (float renders `number`): marker declarations use
+ *  TS syntax; other brace targets (Java/C#) get type-first signatures.
+ *  Go has no local class/enum/interface — markers there need a
+ *  lang-supplied classDecl/enumDecl/interfaceDecl hook. */
+const isTsOpts = (o: StmtOpts): boolean => {
+  try { return o.type(T.float) === "number"; } catch { return false; }
+};
+
+const paramList = (lam: Extract<Expr, { kind: "lambda" }>, o: StmtOpts,
+  opts: { self?: boolean; typed?: boolean } = {}): string => {
+  const ps = lam.params.map((p) => {
+    const base = `${p.variadic ? (isPythonOpts(o) ? "*" : "...") : ""}${p.name}`;
+    const ty = opts.typed && p.type && o.type(p.type) ? `: ${o.type(p.type)}` : "";
+    const def = p.default ? ` = ${o.expr(p.default)}` : "";
+    return `${base}${ty}${def}`;
+  });
+  if (opts.self) ps.unshift("self");
+  return ps.join(", ");
+};
+
+/** Body text for a lambda used as a declaration. */
+const lambdaBodyStr = (lam: Extract<Expr, { kind: "lambda" }>, o: StmtOpts): string =>
+  Array.isArray(lam.body) ? stmtsStr(lam.body, o)
+    : stmtStr({ kind: "return", value: lam.body }, o);
+
+/** Declaration text for a named/block/async lambda binding. */
+export function fnDeclStr(name: string, lam: Extract<Expr, { kind: "lambda" }>, o: StmtOpts): string {
+  const body = lambdaBodyStr(lam, o);
+  if (o.fnDecl) return o.fnDecl(name, lam, body);
+  if (isPythonOpts(o))
+    return `${lam.async ? "async " : ""}def ${name}(${paramList(lam, o)}):\n${indent(body || "pass")}`;
+  return o.letDecl({ kind: "let", name, mutable: false, init: lam });
+}
+
+export function classMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): string {
+  if (e.kind !== "call") return "";
+  const name = nameOverride || strArg(e.args[0]) || "Anonymous";
+  const ext = strArg(e.args[1]);
+  const methods = mapMembers(e.args[2]);
+  const fields = mapMembers(e.args[3]);
+  if (o.classDecl) return o.classDecl(name, ext, methods, fields);
+  if (isPythonOpts(o)) {
+    const members: string[] = [];
+    for (const f of fields) {
+      const fname = f.name.replace(/^static:/, "");
+      if (isMarker(f.value, "__class")) members.push(classMarkerStr(f.value, o, fname));
+      else if (isMarker(f.value, "__enum")) members.push(enumMarkerStr(f.value, o, fname));
+      else if (f.value.kind !== "null") members.push(`${fname} = ${o.expr(f.value)}`);
+      else members.push(`${fname} = None`);
+    }
+    for (const m of methods) {
+      if (m.value.kind !== "lambda") continue;
+      const isStatic = m.name.startsWith("static:");
+      const mname0 = m.name.replace(/^static:/, "");
+      const mname = mname0 === "constructor" ? "__init__" : mname0;
+      const body = lambdaBodyStr(m.value, o);
+      members.push(`${isStatic ? "@staticmethod\n" : ""}${m.value.async ? "async " : ""}def ${mname}(${paramList(m.value, o, { self: !isStatic })}):\n${indent(body || "pass")}`);
+    }
+    return `class ${name}${ext ? `(${ext})` : ""}:\n${indent(members.join("\n") || "pass")}`;
+  }
+  const members: string[] = [];
+  const tsLike = isTsOpts(o);
+  for (const f of fields) {
+    const isStatic = f.name.startsWith("static:");
+    const fname = f.name.replace(/^static:/, "");
+    if (isMarker(f.value, "__class"))
+      members.push(tsLike
+        ? `${isStatic ? "static " : ""}${fname} = ${classMarkerStr(f.value, o, fname)};`
+        : classMarkerStr(f.value, o, fname));
+    else if (tsLike)
+      members.push(`${isStatic ? "static " : ""}${fname}${f.value.kind !== "null" ? ` = ${o.expr(f.value)}` : ""};`);
+    else
+      members.push(`${isStatic ? "static " : ""}Object ${fname}${f.value.kind !== "null" ? ` = ${o.expr(f.value)}` : ""};`);
+  }
+  for (const m of methods) {
+    if (m.value.kind !== "lambda") continue;
+    const isStatic = m.name.startsWith("static:");
+    const mname0 = m.name.replace(/^static:/, "");
+    const mname = mname0 === "__init__" ? "constructor" : mname0;
+    const body = lambdaBodyStr(m.value, o);
+    if (tsLike) {
+      const ret = m.value.ret && o.type(m.value.ret) ? `: ${o.type(m.value.ret)}` : "";
+      members.push(`${isStatic ? "static " : ""}${m.value.async ? "async " : ""}${mname}(${paramList(m.value, o, { typed: true })})${ret} {\n${indent(body)}\n}`);
+    } else {
+      // Java/C# type-first signature; constructor has no return type
+      const ret = mname === "constructor" ? ""
+        : `${(m.value.ret && o.type(m.value.ret)) || "Object"} `;
+      const params = m.value.params.map((p) =>
+        `${(p.type && o.type(p.type)) || "Object"} ${p.name}`).join(", ");
+      members.push(`${isStatic ? "static " : ""}${ret}${mname}(${params}) {\n${indent(body)}\n}`);
+    }
+  }
+  return `class ${name}${ext ? ` extends ${ext}` : ""} {\n${indent(members.join("\n"))}\n}`;
+}
+
+export function interfaceMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): string {
+  if (e.kind !== "call") return "";
+  const name = nameOverride || strArg(e.args[0]);
+  const ext = strArg(e.args[1]);
+  const fields = mapMembers(e.args[2]);
+  const methods = mapMembers(e.args[3]);
+  if (o.interfaceDecl) return o.interfaceDecl(name, ext, fields, methods);
+  if (isPythonOpts(o)) {
+    const members: string[] = [];
+    for (const f of fields) {
+      const ty = f.value.kind === "string" ? pyTypeText(f.value.value) : "";
+      members.push(`${f.name}${ty ? `: ${ty}` : ""}`);
+    }
+    for (const m of methods) {
+      if (m.value.kind !== "lambda") continue;
+      members.push(`def ${m.name}(${paramList(m.value, o, { self: true })}):\n${indent("raise NotImplementedError")}`);
+    }
+    const bases = ext ? ext.split(", ").join(", ") : "";
+    return `class ${name}${bases ? `(${bases})` : ""}:\n${indent(members.join("\n") || "pass")}`;
+  }
+  const members: string[] = [];
+  const tsLike = isTsOpts(o);
+  for (const f of fields) {
+    if (tsLike)
+      members.push(`${f.name}${f.value.kind === "string" && f.value.value ? `: ${f.value.value}` : ""};`);
+    else {
+      const ty = f.value.kind === "string" ? javaTypeText(f.value.value, o) : "Object";
+      members.push(`${ty} ${f.name};`);
+    }
+  }
+  for (const m of methods) {
+    if (m.value.kind !== "lambda") continue;
+    if (tsLike) {
+      const ret = m.value.ret && o.type(m.value.ret) ? `: ${o.type(m.value.ret)}` : "";
+      members.push(`${m.name}(${paramList(m.value, o, { typed: true })})${ret};`);
+    } else {
+      const ret = (m.value.ret && o.type(m.value.ret)) || "Object";
+      const params = m.value.params.map((p) =>
+        `${(p.type && o.type(p.type)) || "Object"} ${p.name}`).join(", ");
+      members.push(`${ret} ${m.name}(${params});`);
+    }
+  }
+  return `interface ${name}${ext ? ` extends ${ext}` : ""} {\n${indent(members.join("\n"))}\n}`;
+}
+
+/** Simple TS type text -> Java/C#-shaped type via the target's type fn. */
+const javaTypeText = (t: string, o: StmtOpts): string => {
+  const base = t.replace(/\s+/g, "");
+  const simple: Record<string, Type> = {
+    number: T.float, string: T.string, boolean: T.bool, int: T.int,
+    float: T.float, str: T.string, bool: T.bool, void: T.void, any: T.any,
+  };
+  if (simple[base]) return o.type(simple[base]) || "Object";
+  if (/^[A-Za-z_][\w.]*$/.test(base)) return base;
+  return "Object";
+};
+
+/** Simple TS type text -> Python annotation; complex types dropped. */
+const pyTypeText = (t: string): string => {
+  const simple: Record<string, string> = {
+    number: "float", string: "str", boolean: "bool", any: "object",
+    void: "None", int: "int", float: "float", str: "str", bool: "bool",
+  };
+  const base = t.replace(/\s+/g, "");
+  if (simple[base]) return simple[base]!;
+  const arr = /^(.+)\[\]$/.exec(base);
+  if (arr && simple[arr[1]!]) return `list[${simple[arr[1]!]}]`;
+  if (/^[A-Za-z_][\w.]*$/.test(base)) return base;
+  return "";
+};
+
+export function enumMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): string {
+  if (e.kind !== "call") return "";
+  const name = nameOverride || strArg(e.args[0]);
+  const variants = mapMembers(e.args[1]);
+  if (o.enumDecl) return o.enumDecl(name, variants);
+  // auto values: previous numeric literal + 1, else index (TS semantics)
+  let next = 0;
+  const valued = variants.map((v) => {
+    if (v.value.kind === "int") { next = v.value.value + 1; return v; }
+    if (v.value.kind === "null") {
+      const value: Expr = { kind: "int", value: next };
+      next++;
+      return { name: v.name, value };
+    }
+    return v;
+  });
+  if (isPythonOpts(o))
+    return `class ${name}:\n${indent(valued.map((v) => `${v.name} = ${o.expr(v.value)}`).join("\n") || "pass")}`;
+  if (isTsOpts(o))
+    return `enum ${name} { ${valued.map((v) => `${v.name} = ${o.expr(v.value)}`).join(", ")} }`;
+  // Java/C# local enum: no literal values in this rendering (values
+  // need a lang enumDecl hook to carry a value field).
+  return `enum ${name} { ${valued.map((v) => v.name).join(", ")} }`;
+}
 
 export function stmtStr(s: Stmt, o: StmtOpts): string {
   // nested blocks get the same re-binding treatment as fn bodies
@@ -149,7 +413,12 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
     case "if": return o.ifStmt(o.expr(s.cond), body(s.then), s.else ? body(s.else) : undefined);
     case "while": return o.whileStmt(o.expr(s.cond), body(s.body));
     case "forRange": return o.forRange(s, body(s.body));
-    case "forEach": return o.forEach(s, body(s.body));
+    case "forEach": {
+      const rendered = o.forEach(s, body(s.body));
+      if (!s.async) return rendered;
+      if (isPythonOpts(o)) return `async ${rendered}`;
+      return rendered.startsWith("for (") ? `for await (${rendered.slice(5)}` : rendered;
+    }
     case "forC": {
       if (o.forC) return o.forC(s, body(s.body), o);
       const init = s.init ? stmtStr(s.init, o).replace(/;$/, "") : "";
@@ -158,8 +427,31 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
     }
     case "try": {
       const b = body(s.body);
-      const c = s.catchBody ? body(s.catchBody) : undefined;
       const f = s.finallyBody ? body(s.finallyBody) : undefined;
+      if (s.catches && s.catches.length > 1 && (isPythonOpts(o) || o.semi === ";")) {
+        // Multiple typed handlers: Python gets real except clauses;
+        // brace targets dispatch on instanceof and rethrow otherwise.
+        if (isPythonOpts(o)) {
+          const clauses = s.catches.map((c) =>
+            `\nexcept${c.type ? ` ${c.type}` : ""}${c.name ? ` as ${c.name}` : ""}:\n${indent(body(c.body) || "pass")}`).join("");
+          return `try:\n${indent(b || "pass")}${clauses}` +
+            (f !== undefined ? `\nfinally:\n${indent(f || "pass")}` : "");
+        }
+        const name = s.catches.find((c) => c.name)?.name ?? "e";
+        const dispatch = s.catches.map((c, i) => {
+          const inner = body(c.body);
+          if (!c.type) return inner;
+          const cond = `(${name} instanceof ${c.type})`;
+          return i === 0 ? `if ${cond} {\n${indent(inner)}\n}`
+            : `else if ${cond} {\n${indent(inner)}\n}`;
+        }).join(" ");
+        const hasCatchAll = s.catches.some((c) => !c.type);
+        const catchBody = hasCatchAll ? dispatch
+          : `${dispatch} else {\n${indent(`throw ${name}${o.semi}`)}\n}`;
+        const head = `try {\n${indent(b)}\n} catch (${name}) {\n${indent(catchBody)}\n}`;
+        return head + (f !== undefined ? ` finally {\n${indent(f)}\n}` : "");
+      }
+      const c = s.catchBody ? body(s.catchBody) : undefined;
       if (o.tryStmt) return o.tryStmt(s, b, c, f);
       return `try {\n${indent(b)}\n}` +
         (c !== undefined ? ` catch (${s.catchName ?? "e"}) {\n${indent(c)}\n}` : "") +
@@ -174,20 +466,182 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
     case "native": return o.comment(`slop T2 native ${s.lang}: ${s.source}`);
   }
 }
-export const stmtsStr = (ss: Stmt[], o: StmtOpts) => {
+type Lambda = Extract<Expr, { kind: "lambda" }>;
+const needsDecl = (e: Expr): e is Lambda =>
+  e.kind === "lambda" && (!!e.async || Array.isArray(e.body));
+
+/** Hoist block/async lambdas out of one expression (not descending into
+ *  other lambda bodies — those hoist when their own body renders). */
+function hoistLambdas(e: Expr, fresh: () => string,
+  out: { name: string; lam: Lambda }[]): Expr {
+  if (needsDecl(e)) {
+    const name = e.name ?? fresh();
+    out.push({ name, lam: e });
+    return { kind: "name", name };
+  }
+  if (!e || typeof e !== "object") return e;
+  const walk = (n: unknown): unknown => {
+    if (Array.isArray(n)) return n.map(walk);
+    if (!n || typeof n !== "object") return n;
+    const obj = n as Record<string, unknown>;
+    if (obj.kind === "lambda") {
+      const lam = n as Lambda;
+      if (needsDecl(lam)) {
+        const name = lam.name ?? fresh();
+        out.push({ name, lam });
+        return { kind: "name", name };
+      }
+      // expression lambda: hoist from its body expression + defaults
+      return { ...lam,
+        params: lam.params.map((p) => p.default
+          ? { ...p, default: hoistLambdas(p.default, fresh, out) } : p),
+        body: Array.isArray(lam.body) ? lam.body : hoistLambdas(lam.body, fresh, out) };
+    }
+    const copy: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) copy[k] = walk(v);
+    return copy;
+  };
+  return walk(e) as Expr;
+}
+
+/** Hoist from a statement's own expressions (nested blocks handle
+ *  themselves through stmtsStr recursion). */
+function hoistStmtLambdas(s: Stmt, fresh: () => string,
+  out: { name: string; lam: Lambda }[]): Stmt {
+  const h = (e?: Expr) => e ? hoistLambdas(e, fresh, out) : e;
+  switch (s.kind) {
+    case "let": return { ...s, init: h(s.init) };
+    case "assign": return { ...s, value: h(s.value)! };
+    case "return": return { ...s, value: h(s.value) };
+    case "expr": return { ...s, expr: h(s.expr)! };
+    case "throw": return { ...s, value: h(s.value) };
+    case "if": return { ...s, cond: h(s.cond)! };
+    case "while": return { ...s, cond: h(s.cond)! };
+    case "forRange": return { ...s, from: h(s.from)!, to: h(s.to)! };
+    case "forEach": return { ...s, iter: h(s.iter)! };
+    case "forC": return { ...s, cond: h(s.cond) };
+    default: return s;
+  }
+}
+
+export const stmtsStr = (ss: Stmt[], o: StmtOpts): string => {
   // Python/Ruby-style re-binding lifts as repeated let; brace languages
   // reject redeclaration in one block, so later lets render as assigns.
   const seen = new Set<string>();
-  return ss.map((s) => {
+  const declStyle = isPythonOpts(o) || !!o.fnDecl;
+  let seq = 0;
+  const usedNames = new Set<string>();
+  const collectNames = (n: unknown) => {
+    if (Array.isArray(n)) { n.forEach(collectNames); return; }
+    if (n && typeof n === "object") {
+      const obj = n as Record<string, unknown>;
+      if (typeof obj.name === "string") usedNames.add(obj.name);
+      Object.values(obj).forEach(collectNames);
+    }
+  };
+  collectNames(ss);
+  const fresh = () => {
+    let name: string;
+    do { name = `__fn${seq++}`; } while (usedNames.has(name));
+    usedNames.add(name);
+    return name;
+  };
+  const lines: string[] = [];
+  for (let i = 0; i < ss.length; i++) {
+    const s = ss[i]!;
+    // __using/__awaitUsing: bind, then wrap the rest of the block in
+    // try/finally dispose (return/break/continue keep their target).
+    const usingMarker = s.kind === "expr" &&
+      (isMarker(s.expr, "__using") || isMarker(s.expr, "__awaitUsing"))
+      ? s.expr : s.kind === "let" && s.init &&
+        (isMarker(s.init, "__using") || isMarker(s.init, "__awaitUsing"))
+        ? s.init : null;
+    if (usingMarker && usingMarker.kind === "call") {
+      const isAsync = isMarker(usingMarker, "__awaitUsing");
+      const name = s.kind === "let" ? s.name : strArg(usingMarker.args[0]);
+      const init = usingMarker.args[1]!;
+      lines.push(stmtStr({ kind: "let", name, mutable: false,
+        init: isAsync && init.kind !== "await" ? { kind: "await", expr: init } : init }, o));
+      seen.add(name);
+      const rest = stmtsStr(ss.slice(i + 1), o);
+      const dispose = o.dispose ? o.dispose(name, isAsync)
+        : `${isAsync ? "await " : ""}${name}.close()${o.semi}`;
+      const tryStmt: Stmt = { kind: "try",
+        body: [{ kind: "comment", text: "__using_body" }],
+        finallyBody: [{ kind: "comment", text: "__using_dispose" }] };
+      // Render through the target's try shape with placeholders swapped
+      // for the real (already rendered) body/dispose text.
+      let rendered: string;
+      if (o.tryStmt) rendered = o.tryStmt(tryStmt, rest, undefined, dispose);
+      else if (isPythonOpts(o))
+        rendered = `try:\n${indent(rest || "pass")}\nfinally:\n${indent(dispose)}`;
+      else rendered = `try {\n${indent(rest)}\n} finally {\n${indent(dispose)}\n}`;
+      lines.push(rendered);
+      break;
+    }
+    // Nested class/interface/enum markers in statement position.
+    if (s.kind === "expr" && markerName(s.expr)) {
+      const m = markerName(s.expr)!;
+      if (m === "__class") { lines.push(classMarkerStr(s.expr, o)); continue; }
+      if (m === "__interface") { lines.push(interfaceMarkerStr(s.expr, o)); continue; }
+      if (m === "__enum") { lines.push(enumMarkerStr(s.expr, o)); continue; }
+    }
+    if (s.kind === "let" && s.init && markerName(s.init)) {
+      const m = markerName(s.init)!;
+      if (m === "__class") { lines.push(classMarkerStr(s.init, o, s.name)); seen.add(s.name); continue; }
+      if (m === "__interface") { lines.push(interfaceMarkerStr(s.init, o, s.name)); seen.add(s.name); continue; }
+      if (m === "__enum") { lines.push(enumMarkerStr(s.init, o, s.name)); seen.add(s.name); continue; }
+    }
+    // Nested fn declaration: named lambda in statement position binds.
+    if (s.kind === "expr" && s.expr.kind === "lambda" && s.expr.name) {
+      lines.push(declStyle || s.expr.async || Array.isArray(s.expr.body)
+        ? fnDeclStr(s.expr.name, s.expr, o)
+        : stmtStr({ kind: "let", name: s.expr.name, mutable: false, init: s.expr }, o));
+      seen.add(s.expr.name);
+      continue;
+    }
+    if (declStyle) {
+      // let/assign of a block/async lambda becomes a def; other
+      // block/async lambdas in the statement hoist to defs before it
+      // (Python lambda has no block body and no async form — the old
+      // rendering silently dropped the body as `lambda: None`).
+      if ((s.kind === "let" && s.init && needsDecl(s.init)) ||
+          (s.kind === "assign" && s.op === "=" && s.target.kind === "name" &&
+           needsDecl(s.value))) {
+        const name = s.kind === "let" ? s.name : (s.target as { name: string }).name;
+        const lam = (s.kind === "let" ? s.init : s.value) as Lambda;
+        lines.push(fnDeclStr(name, lam, o));
+        seen.add(name);
+        continue;
+      }
+      const hoisted: { name: string; lam: Lambda }[] = [];
+      const rewritten = hoistStmtLambdas(s, fresh, hoisted);
+      for (const hst of hoisted) lines.push(fnDeclStr(hst.name, hst.lam, o));
+      if (rewritten.kind === "let") {
+        if (seen.has(rewritten.name) && rewritten.init) {
+          lines.push(stmtStr({ kind: "assign",
+            target: { kind: "name", name: rewritten.name }, op: "=",
+            value: rewritten.init }, o));
+          continue;
+        }
+        if (seen.has(rewritten.name)) continue;
+        seen.add(rewritten.name);
+      }
+      lines.push(stmtStr(rewritten, o));
+      continue;
+    }
     if (s.kind === "let") {
-      if (seen.has(s.name) && s.init)
-        return stmtStr({ kind: "assign", target: { kind: "name", name: s.name }, op: "=", value: s.init }, o);
-      if (seen.has(s.name)) return ""; // bare re-declaration: no-op, and
-      // a second `let x;` is a syntax error in brace languages
+      if (seen.has(s.name) && s.init) {
+        lines.push(stmtStr({ kind: "assign",
+          target: { kind: "name", name: s.name }, op: "=", value: s.init }, o));
+        continue;
+      }
+      if (seen.has(s.name)) continue;
       seen.add(s.name);
     }
-    return stmtStr(s, o);
-  }).filter((line) => line !== "").join("\n");
+    lines.push(stmtStr(s, o));
+  }
+  return lines.filter((line) => line !== "").join("\n");
 };
 
 /**
@@ -374,7 +828,11 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
   const raw = JSON.stringify(module.decls);
   if (!/"kind":"(class|try|throw|new|await|ternary)"/.test(raw) &&
       !raw.includes('"typeParams"') && !raw.includes("__spread") &&
-      !raw.includes('"keyName"') && !raw.includes('"optional":true'))
+      !raw.includes('"keyName"') && !raw.includes('"optional":true') &&
+      !raw.includes("__class") && !raw.includes("__interface") &&
+      !raw.includes("__enum") && !raw.includes("__using") &&
+      !raw.includes("__awaitUsing") && !raw.includes('"catches"') &&
+      !/"kind":"lambda"[^}]*"(async|name)":/.test(raw))
     return module;
   const typeParams = new Set<string>();
   for (const d of module.decls) {
@@ -394,8 +852,19 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
     if (out.kind === "named" && Array.isArray(out.args)) delete out.args;
     return out;
   };
-  let sawGenerics = false, sawNew = false, sawAsync = false;
+  let sawGenerics = false, sawNew = false, sawAsync = false, sawBlockLambda = false;
   const lowerExprs = <X,>(node: X): X => mapExprs(node, (e) => {
+    if (e.kind === "lambda") {
+      let lam = e;
+      if (lam.async) { sawAsync = true; lam = { ...lam, async: undefined }; }
+      if (Array.isArray(lam.body)) {
+        if (lam.body.length === 1 && lam.body[0]!.kind === "return")
+          lam = { ...lam, body: (lam.body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" } };
+        else if (lam.body.length === 0) lam = { ...lam, body: { kind: "null" } };
+        else sawBlockLambda = true;
+      }
+      return lam !== e ? lam : undefined;
+    }
     if (e.kind === "new") {
       sawNew = true;
       const callee = e.callee.kind === "name"
@@ -425,7 +894,38 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
     return [{ kind: "if", cond: val.cond, then: lowerStmts([withVal(val.then)]),
       else: lowerStmts([withVal(val.else)]) }];
   };
-  const lowerStmts = (stmts: Stmt[]): Stmt[] => stmts.flatMap((st): Stmt[] => {
+  const lowerStmts = (stmts: Stmt[]): Stmt[] => {
+    const out: Stmt[] = [];
+    for (let i = 0; i < stmts.length; i++) {
+      const st = stmts[i]!;
+      // __using: bind + rest + dispose; early return/throw skips
+      // dispose in this lowering (reported, never silent).
+      const usingMarker = st.kind === "expr" &&
+        (isMarker(st.expr, "__using") || isMarker(st.expr, "__awaitUsing"))
+        ? st.expr : st.kind === "let" && st.init &&
+          (isMarker(st.init, "__using") || isMarker(st.init, "__awaitUsing"))
+          ? st.init : null;
+      if (usingMarker && usingMarker.kind === "call") {
+        const name = st.kind === "let" ? st.name : strArg(usingMarker.args[0]);
+        losses.t1(`${lang}/using`,
+          "using lowered to bind + body + close(); dispose not guaranteed on early exit");
+        out.push({ kind: "let", name, mutable: false, init: usingMarker.args[1] });
+        out.push(...lowerStmts(stmts.slice(i + 1)));
+        out.push({ kind: "expr", expr: { kind: "call",
+          callee: { kind: "member", object: { kind: "name", name }, name: "close" },
+          args: [] } });
+        break;
+      }
+      // nested fn declaration binds as a let-lambda
+      if (st.kind === "expr" && st.expr.kind === "lambda" && st.expr.name) {
+        out.push({ kind: "let", name: st.expr.name, mutable: false, init: st.expr });
+        continue;
+      }
+      out.push(...lowerStmt(st));
+    }
+    return out;
+  };
+  const lowerStmt = (st: Stmt): Stmt[] => {
     const t = ternaryStmt(st);
     if (t) return t;
     switch (st.kind) {
@@ -439,16 +939,89 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
           callee: { kind: "name", name: "print" }, args: [st.value] } }] : [];
       case "if": return [{ ...st, then: lowerStmts(st.then),
         else: st.else ? lowerStmts(st.else) : undefined }];
-      case "while": case "forRange": case "forEach":
+      case "while": case "forRange":
         return [{ ...st, body: lowerStmts(st.body) }];
+      case "forEach": {
+        if (st.async) losses.t1(`${lang}/async-for`, "async for lowered to for");
+        const { async: _a, ...rest } = st;
+        return [{ ...rest, body: lowerStmts(st.body) }];
+      }
       case "forC": return [{ ...st, body: lowerStmts(st.body),
         init: st.init ? lowerStmts([st.init])[0] : undefined,
         step: st.step ? lowerStmts([st.step])[0] : undefined }];
       default: return [st];
     }
+  };
+  // Nested class/interface/enum markers hoist to declarations so the
+  // class/struct/enum lowering below applies; the statement becomes a
+  // comment (name now lives at module level — reported T1).
+  const extraDecls: Decl[] = [];
+  const markerToDecl = (e: Expr, nameOverride?: string): Decl | null => {
+    if (e.kind !== "call") return null;
+    const m = markerName(e);
+    if (m === "__class") {
+      const name = nameOverride || strArg(e.args[0]) || "Anonymous";
+      losses.t1(`${lang}/nested-class`, `nested class ${name} hoisted to module level`);
+      return { kind: "class", name, extends: strArg(e.args[1]) || undefined,
+        fields: mapMembers(e.args[3]).map((f) => ({
+          name: f.name.replace(/^static:/, ""),
+          init: f.value.kind === "null" ? undefined : f.value })),
+        methods: mapMembers(e.args[2]).flatMap((mm) =>
+          mm.value.kind === "lambda" ? [{
+            name: mm.name.replace(/^static:/, ""),
+            params: mm.value.params, ret: mm.value.ret,
+            body: Array.isArray(mm.value.body) ? mm.value.body
+              : [{ kind: "return" as const, value: mm.value.body }],
+            async: mm.value.async, static: mm.name.startsWith("static:"),
+            isConstructor: ["constructor", "__init__"].includes(mm.name),
+          }] : []) };
+    }
+    if (m === "__interface") {
+      const name = nameOverride || strArg(e.args[0]);
+      losses.t1(`${lang}/nested-interface`,
+        `nested interface ${name} lowered to struct; method signatures dropped`);
+      return { kind: "struct", name,
+        fields: mapMembers(e.args[2]).map((f) => ({ name: f.name, type: T.any })) };
+    }
+    if (m === "__enum") {
+      const name = nameOverride || strArg(e.args[0]);
+      const variants = mapMembers(e.args[1]);
+      if (variants.some((v) => v.value.kind !== "null"))
+        losses.t1(`${lang}/nested-enum`, `nested enum ${name} values dropped in lowering`);
+      return { kind: "enum", name, variants: variants.map((v) => v.name) };
+    }
+    return null;
+  };
+  const extractFromStmts = (stmts: Stmt[]): Stmt[] => stmts.map((st) => {
+    const marker = st.kind === "expr" && markerName(st.expr) &&
+        ["__class", "__interface", "__enum"].includes(markerName(st.expr)!)
+      ? st.expr : st.kind === "let" && st.init && markerName(st.init) &&
+        ["__class", "__interface", "__enum"].includes(markerName(st.init)!)
+        ? st.init : null;
+    if (marker) {
+      const decl = markerToDecl(marker, st.kind === "let" ? st.name : undefined);
+      if (decl) extraDecls.push(decl);
+      return { kind: "comment", text: `slop: nested ${markerName(marker)!.slice(2)} hoisted` };
+    }
+    switch (st.kind) {
+      case "if": return { ...st, then: extractFromStmts(st.then),
+        else: st.else ? extractFromStmts(st.else) : undefined };
+      case "while": case "forRange": case "forEach": case "forC":
+        return { ...st, body: extractFromStmts(st.body) };
+      case "try": return { ...st, body: extractFromStmts(st.body),
+        catchBody: st.catchBody ? extractFromStmts(st.catchBody) : undefined,
+        catches: st.catches?.map((c) => ({ ...c, body: extractFromStmts(c.body) })),
+        finallyBody: st.finallyBody ? extractFromStmts(st.finallyBody) : undefined };
+      default: return st;
+    }
   });
+  const extracted = module.decls.map((d) =>
+    d.kind === "fn" ? { ...d, body: extractFromStmts(d.body) }
+    : d.kind === "class" ? { ...d, methods: d.methods.map((mm) =>
+        ({ ...mm, body: extractFromStmts(mm.body) })) }
+    : d);
   const decls: Decl[] = [];
-  for (const d0 of module.decls) {
+  for (const d0 of [...extracted, ...extraDecls]) {
     const d = lowerExprs(eraseType(d0) as Decl);
     if (d.kind === "class") {
       losses.t1(`${lang}/class`, `class ${d.name} lowered to struct + ${d.name}_* functions` +
@@ -494,6 +1067,8 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
   if (sawGenerics) losses.t1(`${lang}/generics`, "generic type parameters erased");
   if (sawNew) losses.t1(`${lang}/new`, "new X(...) lowered to X_new(...)");
   if (sawAsync) losses.t1(`${lang}/async`, "async/await lowered to synchronous call");
+  if (sawBlockLambda) losses.t1(`${lang}/block-lambda`,
+    "multi-statement lambda body kept as block; this preset's lambda may not render it");
   // remaining nested ternary / spread / optional-chain / forEach key:
   // lower to shapes every preset emits, reported T1 (never silent)
   let sawTernary = false, sawSpread = false, sawOptional = false, sawKey = false;
@@ -567,7 +1142,13 @@ export function mapStmts(module: Module, f: (s: Stmt) => Stmt): Module {
       out = { ...st, body: walk(st.body) };
     else if (st.kind === "try") out = { ...st, body: walk(st.body),
       catchBody: st.catchBody ? walk(st.catchBody) : undefined,
+      catches: st.catches?.map((c) => ({ ...c, body: walk(c.body) })),
       finallyBody: st.finallyBody ? walk(st.finallyBody) : undefined };
+    // lambda bodies nested in the statement's expressions get the same
+    // rewrite (append fix, key dropping, ... apply inside closures too)
+    out = mapExprs(out, (e) =>
+      e.kind === "lambda" && Array.isArray(e.body)
+        ? { ...e, body: walk(e.body) } : undefined);
     return f(out);
   });
   return { ...module, decls: module.decls.map((d) =>
