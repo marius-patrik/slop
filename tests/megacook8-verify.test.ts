@@ -50,7 +50,7 @@ function fakeReport(entries: CorpusEntry[]): CorpusReport {
 
 describe("megacook8 corpus cases", () => {
   test("new cases present, tagged, source stdout pinned and true", async () => {
-    expect(CORPUS.length).toBe(23);
+    expect(CORPUS.length).toBe(31);
     for (const name of NEW_CASES) {
       const c = corpusCase(name);
       expect(c.tags?.length, name).toBeGreaterThan(0);

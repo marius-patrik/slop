@@ -274,7 +274,7 @@ a machine that is supposed to have every toolchain).
 
 ## Corpus
 
-`CORPUS` in `src/corpus.ts`: 28 cases, each tagged by construct
+`CORPUS` in `src/corpus.ts`: 31 cases, each tagged by construct
 (`tags: ["try"]`, …) and pinning `expectedStdout`; if the source
 stops printing it, a verified entry becomes a mismatch, so the
 corpus cannot rot silently. The original 3 (add/clamp/sum,

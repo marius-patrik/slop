@@ -724,6 +724,48 @@ print(grade(10))
 print(label(2))
 `,
   },
+  {
+    // Floored modulo with negative operands (IR "mod", not truncating
+    // "%"): -7 mod 3 = 2, 7 mod -3 = -2. Probed 2026-12-28: ts/js/
+    // perl/bash/zsh/awk/expect verified; truncating-only emitters must
+    // render the exact ((a % b) + b) % b form or refuse.
+    name: "floored-mod",
+    tags: ["mod", "arith"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "2\n-2\n",
+    source: `print(-7 % 3)
+print(7 % -3)
+`,
+  },
+  {
+    // Negative index (IR __at): xs[-1] is the last element, xs[-4]
+    // the first. Probed 2026-12-28: ts/js/perl/bash/expect verified;
+    // awk/zsh mismatch (1-based rebase applied to negative index) —
+    // corpus doing its job until those emitters handle __at.
+    name: "neg-index",
+    tags: ["index", "list"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "4\n1\n",
+    source: `xs = [1, 2, 3, 4]
+print(xs[-1])
+print(xs[-4])
+`,
+  },
+  {
+    // Separator-string join + string repeat (IR __repeat).
+    // Probed 2026-12-28: ts/js/expect verified; bash/zsh mismatch,
+    // perl run-failed, awk compile-failed — named here, not hidden.
+    name: "string-join-repeat",
+    tags: ["string", "join", "repeat"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "a-b\nabab\n",
+    source: `print("-".join(["a", "b"]))
+print("ab" * 2)
+`,
+  },
 ];
 
 const STATUSES: VerifyStatus[] = [

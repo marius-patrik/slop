@@ -9473,10 +9473,22 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
       if (e.kind === "binary") {
         const stringy = (x: Expr) => x.kind === "string" ||
           x.kind === "interp";
+        // IR "mod" is floored (Tcl % is floored: exact); IR "%" is
+        // truncating (render exact via int() truncation of the
+        // quotient); ">>>" is unsigned 32-bit shift (exact form).
+        if (e.op === "%") {
+          const l = operand(e.left), r = operand(e.right);
+          return `(${l} - int(double(${l}) / (${r})) * (${r}))`;
+        }
+        if (e.op === ">>>") {
+          const l = operand(e.left), r = operand(e.right);
+          return `((${l} % 4294967296) >> (${r} % 32))`;
+        }
         const op = e.op === "=="
           ? (stringy(e.left) || stringy(e.right) ? "eq" : "==")
           : e.op === "!="
             ? (stringy(e.left) || stringy(e.right) ? "ne" : "!=")
+            : e.op === "mod" ? "%"
             : e.op;
         return `${operand(e.left)} ${op} ${operand(e.right)}`;
       }
@@ -9533,6 +9545,9 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
               return `[string last ${arg(e.args[0])} ${obj}]`;
             if (method === "repeat" && e.args[0])
               return `[string repeat ${obj} ${arg(e.args[0])}]`;
+            if (method === "join" && e.callee.object.kind === "string" &&
+                e.args[0])
+              return `[join ${arg(e.args[0])} ${obj}]`;
             if (method === "join")
               return `[join ${obj} ${e.args[0] ? arg(e.args[0]) : '" "'}]`;
             if (method === "split" && e.args[0])
@@ -9562,6 +9577,14 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           }
           if (e.callee.kind === "name") {
             const name = e.callee.name;
+            if (name === "__at" && e.args[0] && e.args[1]) {
+              const o = arg(e.args[0]), i = operand(e.args[1]);
+              return `[lindex ${o} [expr {(${i}) < 0 ? ` +
+                `[llength ${o}] + (${i}) : (${i}) }]]`;
+            }
+            if (name === "__repeat" && e.args[0]?.kind === "string" &&
+                e.args[1])
+              return `[string repeat ${arg(e.args[0])} ${arg(e.args[1])}]`;
             if (name === "len" && e.args[0])
               return `[llength ${arg(e.args[0])}]`;
             if (name === "sorted" && e.args[0])
