@@ -37,6 +37,22 @@ stay deterministic on any machine).
 | Ruby | `ruby -c` | syntax | `ruby` |
 | Kotlin | `kotlinc -include-runtime` | compile | kotlinc + `java -jar` |
 | Swift | `swiftc -typecheck` | typecheck | `swift` |
+| C | `gcc -std=c11` (link with `main`, else `-c`) | compile | gcc + exec |
+| C++ | `g++ -std=c++17` (link with `main`, else `-c`) | compile | g++ + exec |
+| Zig | `zig build-exe` (with `main`), else `zig ast-check` | compile / **syntax** | build-exe + exec |
+| Haskell | `ghc -fno-code` | typecheck | `runhaskell`, else ghc + exec |
+| Elixir | `elixirc` (top-level runs at compile time), else `elixir` + `Code.string_to_quoted!` | compile / **syntax** | `elixir` |
+| Lua | `luac -p`, else `lua` + `loadfile` | syntax | `lua` |
+| SQL | `sqlite3 -bail :memory:` (plain SQL only, see below) | syntax | `sqlite3` (plain SQL only) |
+
+SQL caveat: emitted SQL is PostgreSQL **plpgsql** (`CREATE OR REPLACE
+FUNCTION ... $$ ... LANGUAGE plpgsql`, `DO`/`RAISE NOTICE`). sqlite3
+cannot parse that, and there is no parse-only `psql` without a server, so
+plpgsql emission is a **named skip** ("emitted SQL is PostgreSQL plpgsql
+— sqlite3 cannot parse it..."), never a sqlite verdict. Plain
+schema-free SQL is executed against an empty in-memory DB and labelled
+`syntax`. A checker that cannot judge the code at all skips via
+`applies`/`notApplicableReason` in `src/verify.ts` instead of running.
 
 `syntax`/`transpile` only prove the text parses — the mode is in every
 result so a parse-check is never mistaken for a typecheck. Per-process
@@ -80,15 +96,25 @@ deterministic (case, target) order; concurrency defaults to 4.
 
 ## Observed on the dev VM (2026-12-28)
 
-Toolchains present: `bun`, `node`, `python3` only. Full corpus:
-**31 entries — 7 verified, 3 mismatch, 21 skipped.**
+Toolchains present: `bun`, `node`, `python3`, `gcc`, `g++`, `sqlite3`.
+All 18 languages now have a toolchain spec. Full corpus (52 entries):
 
-- Verified: all Python cases → TypeScript + JavaScript, TS case → JS.
-- Mismatch (real bug, caught without kotlinc): Python → Kotlin emits
-  `fun _main()` which is never called; the program prints nothing.
-  Entry-point analysis catches this even when the compiler is absent.
-- Skipped: Go/Rust/Java/C#/PHP/Ruby/Swift (+Kotlin compile) — no
-  toolchain on this machine. These are **not** verified.
+- Compile-only: **13 compile-ok, 37 skipped, 2 refused** (was 7/43/2
+  before C/C++/Zig/Haskell/Elixir/Lua/SQL specs; +6 = 3 Python cases ×
+  C/C++ now really compiled by gcc/g++).
+- Differential: **11 verified, 5 mismatch, 34 skipped, 2 refused.**
+  Verified adds Python → C++ (all 3 cases) and Python → C
+  (add-clamp-sum) on top of TypeScript/JavaScript.
+- Mismatch (real bugs, exposed by actually running the C):
+  Python → C fib-classify-interp prints a garbage integer instead of
+  `fizzbuzz` (string result printed as `%lld`); arrays-while
+  `count_even` returns 0. C++ passes both. Python → Kotlin still emits
+  `fun _main()` which is never called (caught without kotlinc).
+- Skipped, tool named: Zig/Haskell/Elixir/Lua (no `zig`/`ghc`/
+  `elixirc`/`luac` here — argv wiring is fake-tool tested only),
+  Go/Rust/Java/C#/PHP/Ruby/Swift/Kotlin, and SQL: sqlite3 is present
+  but the emitted plpgsql is a named skip, **not** a pass. None of
+  these are verified.
 
 Suspected from reading emitted code, **not** compiler-observed (no
 toolchain here) — the corpus will confirm or clear each on a full machine:

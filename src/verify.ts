@@ -3,7 +3,10 @@
 // Two independent checks, neither faked:
 //  1. compileCheck(code, lang) — run the language's real toolchain over the
 //     emitted code (tsc / py_compile / go vet|build / rustc / javac /
-//     csc|dotnet / php -l / ruby -c / kotlinc / swiftc -typecheck / ...).
+//     csc|dotnet / php -l / ruby -c / kotlinc / swiftc -typecheck /
+//     gcc / g++ / zig build-exe|ast-check / ghc -fno-code / elixirc /
+//     luac -p / sqlite3 for plain SQL — plpgsql emission is skipped,
+//     sqlite cannot parse it and that is never reported as a pass).
 //     The check MODE is reported honestly: "typecheck" and "compile" are
 //     strong, "syntax" (php -l, ruby -c, node --check) and "transpile"
 //     (bun build when tsc is absent) only prove the text parses.
@@ -105,6 +108,12 @@ type Checker = {
   tool: string; mode: CheckMode;
   argv: (file: string, dir: string, code: string) => string[];
   setup?: (dir: string, code: string, toolPath: string, opts?: VerifyOptions) => Promise<string[]>;
+  /** false = this checker cannot judge this code at all (e.g. sqlite3 vs
+   *  plpgsql): skip with notApplicableReason, never run it and fake a verdict */
+  applies?: (code: string) => boolean;
+  notApplicableReason?: string;
+  /** appended to the ok/failed reason when the mode label needs a caveat */
+  note?: string;
 };
 
 type LangSpec = {
@@ -337,7 +346,116 @@ const SPECS: Record<string, LangSpec> = {
     ],
     runner: interp("swift", (f) => ["swift", f]),
   },
+  c: {
+    file: "main.c", entryName: "int main(...)",
+    hasEntry: (c) => /\bmain\s*\(/.test(c),
+    checkers: [
+      // With a main: compile+link. Without: compile the TU only (-c),
+      // a missing main is not a code bug. -lm: emitted math calls.
+      { tool: "gcc", mode: "compile",
+        argv: (f, dir, code) => /\bmain\s*\(/.test(code)
+          ? ["gcc", "-std=c11", "-o", join(dir, "app"), f, "-lm"]
+          : ["gcc", "-std=c11", "-c", "-o", join(dir, "app.o"), f] },
+    ],
+    runner: buildThenRun("gcc",
+      (ctx, p) => [p, "-std=c11", "-o", join(ctx.dir, "app"), ctx.file, "-lm"],
+      async (ctx) => [join(ctx.dir, "app")]),
+  },
+  cpp: {
+    file: "main.cpp", entryName: "int main(...)",
+    hasEntry: (c) => /\bmain\s*\(/.test(c),
+    checkers: [
+      { tool: "g++", mode: "compile",
+        argv: (f, dir, code) => /\bmain\s*\(/.test(code)
+          ? ["g++", "-std=c++17", "-o", join(dir, "app"), f, "-lm"]
+          : ["g++", "-std=c++17", "-c", "-o", join(dir, "app.o"), f] },
+    ],
+    runner: buildThenRun("g++",
+      (ctx, p) => [p, "-std=c++17", "-o", join(ctx.dir, "app"), ctx.file, "-lm"],
+      async (ctx) => [join(ctx.dir, "app")]),
+  },
+  zig: {
+    file: "main.zig", entryName: "pub fn main()",
+    hasEntry: (c) => /\bfn\s+main\s*\(/.test(c),
+    checkers: [
+      // build-exe typechecks + links (needs main); ast-check only parses,
+      // so it is the honest fallback for library-shaped code.
+      { tool: "zig", mode: "compile",
+        applies: (c) => /\bfn\s+main\s*\(/.test(c),
+        argv: (f, dir) => ["zig", "build-exe", f, `-femit-bin=${join(dir, "app")}`] },
+      { tool: "zig", mode: "syntax",
+        argv: (f) => ["zig", "ast-check", f] },
+    ],
+    runner: buildThenRun("zig",
+      (ctx, p) => [p, "build-exe", ctx.file, `-femit-bin=${join(ctx.dir, "app")}`],
+      async (ctx) => [join(ctx.dir, "app")]),
+  },
+  haskell: {
+    file: "Main.hs", entryName: "main = ...",
+    hasEntry: (c) => /^\s*main\s*(::|=)/m.test(c),
+    checkers: [
+      // -fno-code: full parse + typecheck, no link (no main required).
+      { tool: "ghc", mode: "typecheck", argv: (f) => ["ghc", "-fno-code", f] },
+    ],
+    runner: async (ctx) => resolveTool("runhaskell", ctx.opts)
+      ? interp("runhaskell", (f) => ["runhaskell", f])(ctx)
+      : buildThenRun("ghc",
+          (c2, p) => [p, "-o", join(c2.dir, "app"), c2.file],
+          async (c2) => [join(c2.dir, "app")])(ctx),
+  },
+  elixir: {
+    file: "main.exs", hasEntry: script, entryName: "top-level",
+    checkers: [
+      // elixirc compiles modules; top-level expressions execute at compile
+      // time in Elixir, so this also exercises the script body.
+      { tool: "elixirc", mode: "compile",
+        argv: (f, dir) => ["elixirc", "-o", dir, f],
+        note: "top-level code executes at compile time" },
+      { tool: "elixir", mode: "syntax",
+        argv: (f) => ["elixir", "-e",
+          "Code.string_to_quoted!(File.read!(System.argv() |> hd()))", "--", f] },
+    ],
+    runner: interp("elixir", (f) => ["elixir", f]),
+  },
+  lua: {
+    file: "main.lua", hasEntry: script, entryName: "top-level",
+    checkers: [
+      { tool: "luac", mode: "syntax", argv: (f) => ["luac", "-p", f] },
+      { tool: "lua", mode: "syntax",
+        argv: (f) => ["lua", "-e", `assert(loadfile(${JSON.stringify(f)}))`] },
+    ],
+    runner: interp("lua", (f) => ["lua", f]),
+  },
+  sql: {
+    file: "main.sql", hasEntry: script, entryName: "top-level statements",
+    checkers: [
+      // Emitted SQL is PostgreSQL plpgsql (CREATE FUNCTION ... $$ ...
+      // LANGUAGE plpgsql, DO/RAISE NOTICE). sqlite3 cannot parse that and
+      // there is no parse-only psql without a server, so plpgsql is a
+      // named skip — never a sqlite verdict. Plain SQL is executed
+      // against an empty in-memory DB, which proves it parses and runs
+      // schema-free; that is labelled syntax, not compile.
+      { tool: "sqlite3", mode: "syntax",
+        applies: (c) => !isPlpgsql(c),
+        notApplicableReason:
+          "emitted SQL is PostgreSQL plpgsql — sqlite3 cannot parse it and " +
+          "no PostgreSQL checker is wired; SQL not checked",
+        argv: (f) => ["sqlite3", "-bail", ":memory:", `.read ${f}`],
+        note: "executed against an empty in-memory DB (schema-free SQL only)" },
+    ],
+    runner: async (ctx) => isPlpgsql(ctx.code)
+      ? skippedRun(ctx.lang,
+          "emitted SQL is PostgreSQL plpgsql — sqlite3 cannot run it; SQL not run")
+      : interp("sqlite3", (f) => ["sqlite3", "-bail", ":memory:", `.read ${f}`])(ctx),
+  },
 };
+
+/** PostgreSQL plpgsql markers in emitted SQL (see sql spec). A plain-SQL
+ *  string literal containing "$$" also matches: that skips honestly
+ *  rather than risking a fake sqlite verdict. */
+function isPlpgsql(code: string): boolean {
+  return /plpgsql|\$\$|CREATE\s+OR\s+REPLACE\s+FUNCTION|RAISE\s+NOTICE/i.test(code);
+}
 
 /** Languages with a toolchain spec, in spec order. */
 export const VERIFIABLE_LANGS = Object.keys(SPECS);
@@ -385,9 +503,13 @@ export async function compileCheck(
     exitCode: null, stdout: "", stderr: "", durationMs: 0 } as const;
   if (!spec) return { ...base, status: "skipped",
     reason: `no toolchain spec for "${lang}" (not one of: ${VERIFIABLE_LANGS.join(", ")})` };
-  const checker = spec.checkers.find((c) => resolveTool(c.tool, opts));
+  const applicable = spec.checkers.filter((c) => c.applies?.(code) ?? true);
+  if (!applicable.length) return { ...base, status: "skipped",
+    reason: spec.checkers.find((c) => c.notApplicableReason)?.notApplicableReason
+      ?? `no checker applies to this ${id} code — not checked` };
+  const checker = applicable.find((c) => resolveTool(c.tool, opts));
   if (!checker) return { ...base, status: "skipped",
-    reason: `no ${spec.checkers.map((c) => c.tool).join("/")} on PATH — ${id} not checked` };
+    reason: `no ${[...new Set(applicable.map((c) => c.tool))].join("/")} on PATH — ${id} not checked` };
   const toolPath = resolveTool(checker.tool, opts)!;
   return withTempDir(async (dir) => {
     const file = join(dir, spec.file);
@@ -409,9 +531,10 @@ export async function compileCheck(
       mode: checker.mode, tool: checker.tool, command: argv,
       exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr,
       durationMs: r.durationMs,
-      reason: r.timedOut ? `${checker.tool} timed out after ${timeoutMs}ms`
+      reason: (r.timedOut ? `${checker.tool} timed out after ${timeoutMs}ms`
         : ok ? `${checker.mode} ok via ${checker.tool}`
-        : `${checker.mode} failed via ${checker.tool} (exit ${r.exitCode})`,
+        : `${checker.mode} failed via ${checker.tool} (exit ${r.exitCode})`)
+        + (checker.note ? ` (${checker.note})` : ""),
     };
   });
 }
