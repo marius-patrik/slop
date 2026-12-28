@@ -96,7 +96,10 @@ const SEMANTICS_VALUES: Record<keyof Semantics, string[]> = {
 export const SEMANTICS_KEYS = Object.keys(SEMANTICS_VALUES) as (keyof Semantics)[];
 
 const ID_RE = /^[a-z][a-z0-9_-]*(\/[a-z][a-z0-9_-]*)+$/;
-const KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
+// Mapping keys name real constructs, incl. operator-ish call names from
+// lift/emit tables ("liftCall/println!", "liftCall/number->string"), so
+// operator punctuation is allowed; whitespace/control never is.
+const KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_./!>?+*=<:$#-]*$/;
 const TIER_RANK: Record<Tier, number> = { T0: 0, T1: 1, T2: 2 };
 const LEVEL_RANK: Record<ConformanceLevel, number> = { P0: 0, P1: 1, P2: 2, P3: 3 };
 

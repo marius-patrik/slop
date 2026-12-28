@@ -29,6 +29,26 @@ Honest limit: subset
 translators, not full compilers — unsupported constructs refuse (T2)
 instead of emitting wrong code.
 
+## CLI
+
+`bun src/cli.ts --help` is normative. Subcommands: `translate` (file /
+folder / .zip / GitHub repo), `framework`, `verify`, `corpus`, `list
+[--all]`, plus the megacook modules wired in: `presets [ref]`
+(preset-registry packages for every built-in preset), `lsp-bootstrap
+<harvest.json>` (P0 draft package, proposals unconfirmed), `stitch
+<app.json>|--capabilities` (seam plan / capability matrix), `loss
+<report.json...>` (merge/compose/explain/budget), `verify-tiers`
+(V0..V4 evidence, stub tiers never pass), `eject <dir> --out <dir>` /
+`eject --check <dir>` (standalone project), `params <manifest.json>
+--src <dir>` (dead-parameter report), `schema-hash <value.json>`,
+`incremental --to <lang> <dir> --out <dir> [--cache <file>]`, and
+`file --to <lang> <file>` (single-file API with diagnostics). Exit
+codes: 0 ok · 1 usage/IO · 2 refused/invalid/dead/mismatch · verify
+3 failed / 4 skipped-or-incomplete. Library entry `src/index.ts`
+re-exports every module; name collisions are aliased there
+(`Diagnostic` = file-api, `PresetDiagnostic`; `ImportRef` =
+incremental, `EjectImportRef`).
+
 ## Docs
 
 - [Alignment index](docs/slop-alignment-index.md) — index, ADR approval order, contradictions resolved
