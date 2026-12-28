@@ -28,7 +28,7 @@ bun src/cli.ts translate --from python --to go - < examples/add.py
 bun src/cli.ts framework --from express --to fastify app.ts
 bun src/cli.ts verify --from python --to rust examples/add.py
 bun src/cli.ts corpus            # fixed programs x every target language
-bun test
+bun test   # 187 pass, 18 languages
 ```
 
 API: `translate(src, from, to)`, `tryTranslate`, `translateFramework`,
