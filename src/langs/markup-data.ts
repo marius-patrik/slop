@@ -140,9 +140,35 @@ function scalarStr(v: DocData, lang: string, losses: Losses, where: string): str
 }
 
 // ================================================================ tabular
-function parseDelimited(src: string, delim: string, lang: string, losses: Losses): DocData {
+function parseDelimited(src: string, delimIn: string, lang: string, losses: Losses): DocData {
+  let delim = delimIn;
+  if (lang === "csv" && delim === ",") {
+    // European CSV sniffing: no commas in the header but a consistent
+    // ; / tab / | delimiter across rows -> that is the delimiter (T1).
+    const lines = src.replace(/\r\n?/g, "\n").split("\n")
+      .filter((l) => l.trim() !== "");
+    const countOutside = (line: string, d: string) => {
+      let n = 0, inQ = false;
+      for (let i = 0; i < line.length; i++) {
+        if (line[i] === '"') inQ = !inQ;
+        else if (!inQ && line[i] === d) n++;
+      }
+      return n;
+    };
+    if (lines.length && countOutside(lines[0]!, ",") === 0) {
+      for (const cand of [";", "\t", "|"]) {
+        const counts = lines.map((l) => countOutside(l, cand));
+        if (counts[0]! > 0 && counts.every((n) => n === counts[0])) {
+          delim = cand;
+          losses.t1("csv/delimiter",
+            `delimiter sniffed as ${cand === "\t" ? "tab" : JSON.stringify(cand)} (no commas in header)`);
+          break;
+        }
+      }
+    }
+  }
   const rows: string[][] = [];
-  if (delim === ",") {
+  if (delim === "," || delim === ";" || delim === "|") {
     // RFC 4180: quoted fields, "" escapes, CRLF, embedded newlines.
     let row: string[] = [], field = "", inQ = false, started = false;
     const pushField = () => { row.push(field); field = ""; };
@@ -217,7 +243,8 @@ function emitDelimited(value: DocData, delim: string, lang: string, losses: Loss
         losses.t2("tsv/cell", `cell containing tab/newline has no TSV form: ${JSON.stringify(s.slice(0, 40))}`);
       return s.replace(/[\t\r\n]/g, " ");
     }
-    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    return s.includes(delim) || /[",\n\r]/.test(s)
+      ? `"${s.replace(/"/g, '""')}"` : s;
   };
   return [header, ...rows].map((r) => r.map(cell).join(delim)).join("\n") + "\n";
 }
@@ -246,7 +273,11 @@ function parseIni(src: string, losses: Losses): DocData {
   const root: Obj = {};
   let cur: Obj = root;
   let comments = 0;
-  for (const raw of src.replace(/\r\n?/g, "\n").split("\n")) {
+  const iniLines = src.replace(/\r\n?/g, "\n").split("\n");
+  for (let li = 0; li < iniLines.length; li++) {
+    let raw = iniLines[li]!;
+    while (/\\\s*$/.test(raw) && li + 1 < iniLines.length)
+      raw = raw.replace(/\\\s*$/, "") + iniLines[++li]!.trim();
     const line = raw.trim();
     if (!line) continue;
     if (line.startsWith(";") || line.startsWith("#")) { comments++; continue; }
@@ -261,6 +292,11 @@ function parseIni(src: string, losses: Losses): DocData {
     const colon = line.indexOf(":");
     const cut = eq >= 0 ? eq : colon;
     if (cut < 0) {
+      if (/^[A-Za-z0-9_.-]+$/.test(line)) {
+        losses.t1("ini/flag", `bare key "${line}" bridged as "true"`);
+        if (!(line in cur)) cur[line] = "true";
+        continue;
+      }
       losses.t2("ini/parse", `line without key/value separator: ${line}`);
       continue;
     }
@@ -1753,6 +1789,16 @@ function parseJsonOrYaml(src: string, lang: string, losses: Losses): DocData {
 }
 
 // ---- JSON Schema (+ the schema object inside OpenAPI/AsyncAPI/Avro-ish)
+const JSON_SCHEMA_CONSTRAINTS = [
+  "pattern", "minLength", "maxLength", "minimum", "maximum",
+  "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+  "minItems", "maxItems", "uniqueItems", "minProperties", "maxProperties",
+  "propertyNames", "patternProperties", "contains", "if", "then", "else",
+  "not", "const", "default", "examples", "readOnly", "writeOnly",
+  "deprecated", "contentEncoding", "contentMediaType", "contentSchema",
+  "dependentRequired", "dependentSchemas", "prefixItems",
+  "unevaluatedProperties", "unevaluatedItems",
+];
 function jsonSchemaType(
   schema: DocData, lang: string, losses: Losses,
   decls: Decl[], hint: string,
@@ -1763,6 +1809,13 @@ function jsonSchemaType(
     losses.t2(`${lang}/schema`, `boolean/empty schema at ${hint} refuses`);
     return T.any;
   }
+  const constraints = JSON_SCHEMA_CONSTRAINTS.filter((k) => k in o);
+  if (o["additionalProperties"] === false && isObj(o["properties"]))
+    constraints.push("additionalProperties:false");
+  if (constraints.length)
+    losses.t1(`${lang}/constraint`,
+      `schema constraints not modelled for ${hint} (${constraints.join(", ")}); ` +
+      `generated type is wider than the schema`);
   const ref = o["$ref"];
   if (typeof ref === "string") {
     const name = ref.split("/").pop()!;
@@ -1781,8 +1834,12 @@ function jsonSchemaType(
   const type = o["type"];
   if (Array.isArray(type)) {
     const nonNull = (type as DocData[]).filter((t) => t !== "null");
-    if (nonNull.length === 1 && nonNull.length !== type.length)
-      return T.option(jsonSchemaType({ ...o, type: nonNull[0] }, lang, losses, decls, hint));
+    if (nonNull.length === 1 && nonNull.length !== type.length) {
+      const inner: Obj = { ...o, type: nonNull[0] };
+      for (const k of JSON_SCHEMA_CONSTRAINTS) delete inner[k];
+      if (inner["additionalProperties"] === false) delete inner["additionalProperties"];
+      return T.option(jsonSchemaType(inner, lang, losses, decls, hint));
+    }
     losses.t2(`${lang}/union-type`, `type union [${type.join(", ")}] at ${hint} is native-only`);
     return T.any;
   }
@@ -1834,9 +1891,15 @@ function jsonSchemaType(
       const name = typeof o["title"] === "string" && /^[A-Za-z_][\w]*$/.test(o["title"])
         ? o["title"] : cap(camel(hint)) || "Object";
       const required = new Set(Array.isArray(o["required"]) ? o["required"] as string[] : []);
+      const optional = Object.keys(props).filter((n) => !required.has(n));
+      if (optional.length)
+        losses.t1(`${lang}/optional`,
+          `optional properties (${optional.join(", ")}) modelled as nullable; ` +
+          `absent vs present-null is not distinguished`);
       const fields = Object.entries(props).map(([fname, fschema]) => {
         const ft = jsonSchemaType(fschema, lang, losses, decls, `${name}${cap(camel(fname))}`);
-        return { name: fname, type: required.has(fname) ? ft : T.option(ft) };
+        return { name: fname,
+          type: required.has(fname) || ft.kind === "option" ? ft : T.option(ft) };
       });
       if (!decls.some((d) => d.kind === "struct" && d.name === name))
         decls.push({ kind: "struct", name, fields, exported: true });
@@ -1945,6 +2008,15 @@ function liftOpenApi(src: string, losses: Losses): Decl[] {
   if (typeof doc["openapi"] !== "string" && typeof doc["swagger"] !== "string")
     losses.t1("openapi/version", "no openapi:/swagger: version field; assuming OpenAPI 3");
   const decls: Decl[] = [];
+  const info = asObj(doc["info"]);
+  if (info && (info["title"] || info["version"] || info["description"]))
+    losses.t1("openapi/info",
+      `API info not modelled (title=${JSON.stringify(info["title"] ?? null)}, ` +
+      `version=${JSON.stringify(info["version"] ?? null)}` +
+      `${info["description"] ? ", description present" : ""}); regenerated on emit`);
+  for (const k of ["servers", "security", "tags", "externalDocs"])
+    if (doc[k] !== undefined)
+      losses.t1(`openapi/${k}`, `top-level ${k} not modelled and dropped`);
   const components = asObj(doc["components"]);
   const schemas = components ? asObj(components["schemas"]) : null;
   if (schemas)
@@ -1966,6 +2038,14 @@ function liftOpenApi(src: string, losses: Losses): Decl[] {
       const name = typeof op["operationId"] === "string"
         ? op["operationId"]
         : camel(`${method} ${path.replace(/[{}]/g, " ")}`);
+      losses.t1("openapi/route",
+        `route ${method.toUpperCase()} ${path} not modelled; ` +
+        `operation ${name} kept as a function, route regenerated on emit`);
+      for (const k of ["summary", "description", "tags", "security",
+                       "deprecated", "callbacks"])
+        if (op[k] !== undefined)
+          losses.t1(`openapi/${k}`,
+            `operation ${name}: ${k} not modelled and dropped`);
       const params: Param[] = [];
       const allParams = [
         ...(Array.isArray(ops["parameters"]) ? ops["parameters"] as DocData[] : []),
@@ -1973,13 +2053,27 @@ function liftOpenApi(src: string, losses: Losses): Decl[] {
       ];
       for (const p of allParams) {
         const po = asObj(p);
-        if (!po || typeof po["name"] !== "string") continue;
+        if (!po || typeof po["name"] !== "string") {
+          losses.t1("openapi/param-ref",
+            `operation ${name}: parameter reference/form not modelled and dropped`);
+          continue;
+        }
+        if (typeof po["in"] === "string" && po["in"] !== "query")
+          losses.t1("openapi/param-in",
+            `parameter ${po["name"]} is in: ${po["in"]}; location not modelled, ` +
+            `regenerated as query on emit`);
         const t = jsonSchemaType(po["schema"] ?? {}, "openapi", losses, decls,
           `${cap(name)}${cap(camel(String(po["name"])))}`);
         params.push({ name: String(po["name"]),
           type: po["required"] === true ? t : T.option(t) });
       }
       const body = asObj(op["requestBody"]);
+      const bodyContent = body ? asObj(body["content"]) : null;
+      if (bodyContent && !bodyContent["application/json"] &&
+          Object.keys(bodyContent).length)
+        losses.t1("openapi/content",
+          `operation ${name}: request content types ` +
+          `(${Object.keys(bodyContent).join(", ")}) not modelled; body dropped`);
       const bodySchema = body ? asObj(asObj(body["content"] ?? {})?.["application/json"] ?? {})?.["schema"] : undefined;
       if (bodySchema !== undefined) {
         const t = jsonSchemaType(bodySchema, "openapi", losses, decls, `${cap(name)}Body`);
@@ -1989,6 +2083,15 @@ function liftOpenApi(src: string, losses: Losses): Decl[] {
       const responses = asObj(op["responses"]) ?? {};
       const okKey = Object.keys(responses).find((k) => /^2/.test(k)) ?? "default";
       const ok = asObj(responses[okKey]);
+      const okContent = ok ? asObj(ok["content"]) : null;
+      if (okContent && !okContent["application/json"] &&
+          Object.keys(okContent).length)
+        losses.t1("openapi/content",
+          `operation ${name}: response content types ` +
+          `(${Object.keys(okContent).join(", ")}) not modelled; return type is void`);
+      if (ok && asObj(ok["headers"]) && Object.keys(asObj(ok["headers"])!).length)
+        losses.t1("openapi/headers",
+          `operation ${name}: response headers not modelled and dropped`);
       const okSchema = ok ? asObj(asObj(ok["content"] ?? {})?.["application/json"] ?? {})?.["schema"] : undefined;
       if (okSchema !== undefined)
         ret = jsonSchemaType(okSchema, "openapi", losses, decls, `${cap(name)}Result`);
@@ -2846,7 +2949,13 @@ function liftICalendar(src: string, losses: Losses): DocData {
   }
   const props = asObj(cal["props"]) ?? {};
   const { VERSION: _v, PRODID: _p, ...rest } = props;
-  void _v; void _p;
+  if (_p !== undefined && _p !== "-//slop//markup-data//EN")
+    losses.t1("icalendar/prodid",
+      `PRODID ${JSON.stringify(_p)} not preserved; ` +
+      `regenerated as -//slop//markup-data//EN`);
+  if (_v !== undefined && _v !== "2.0")
+    losses.t1("icalendar/version",
+      `VERSION ${JSON.stringify(_v)} not preserved; regenerated as 2.0`);
   return {
     ...(Object.keys(rest).length ? { props: rest } : {}),
     components: (cal["components"] ?? []) as DocData,

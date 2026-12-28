@@ -16,12 +16,12 @@ const aliasMsgs = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/alias").map((e) => e.message);
 
 describe("megacook registry", () => {
-  test("232 base + 2606 pairs; every category pair exists, alias-bearing", () => {
+  test("498 base + 4552 pairs; every category pair exists, alias-bearing", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(232); // was 178 before megacook4
-    expect(pairs.length).toBe(2606); // was 1938
+    expect(base.length).toBe(498); // was 317 before megacook7
+    expect(pairs.length).toBe(4552); // was 3094
     const ids = new Set(all.map((f) => f.id));
     let derived = 0;
     for (const members of Object.values(FRAMEWORK_GROUPS))
@@ -33,16 +33,16 @@ describe("megacook registry", () => {
     // 42+20+420+272+132+6+56+6+6+30+12 category pairs, cypress<->
     // playwright counted in both testing and e2e; the rest of the 1016
     // are hand pairs outside the categories (zod, lodash, ...).
-    expect(derived).toBe(2608); // 2606 unique + cypress<->playwright in testing+e2e
+    expect(derived).toBe(4554); // 4552 unique + cypress<->playwright in testing+e2e
     for (const p of pairs) {
       expect(Object.keys(p.imports).length).toBeGreaterThan(0);
       expect(Object.keys(p.aliases ?? {}).length).toBeGreaterThan(0);
       expect(p.lang).toBe(getFramework(p.id.split("->")[1]!).lang);
     }
     expect(FRAMEWORK_GROUPS.frontend).toEqual(
-      ["react", "vue", "svelte", "angular", "solid", "preact", "qwik", "lit", "ember", "mithril"]);
-    expect(FRAMEWORK_GROUPS.backend!.length).toBe(26);
-    expect(FRAMEWORK_GROUPS.orm!.length).toBe(24);
+      ["react", "vue", "svelte", "angular", "solid", "preact", "qwik", "lit", "ember", "mithril", "inferno", "stencil"]);
+    expect(FRAMEWORK_GROUPS.backend!.length).toBe(30);
+    expect(FRAMEWORK_GROUPS.orm!.length).toBe(26);
     expect(getFramework("aspnet").lang).toBe("csharp");
     expect(getFramework("flutter").lang).toBe("dart");
     expect(getFramework("swiftui").lang).toBe("swift");
@@ -88,7 +88,7 @@ describe("meta: next/nuxt/sveltekit/remix/astro", () => {
     const r = translateFramework(
       `import Link from "next/link";\nimport { useRouter, useParams } from "next/navigation";\nconst el = Link({});\n`,
       "next", "nuxt");
-    expect(r.code).toContain(`import NuxtLink from "#app"`);
+    expect(r.code).toContain(`import NuxtLink, { useRouter, useParams } from "#app"`); // collapsed imports merge
     expect(r.code).toContain("NuxtLink({})");
     expect(unmapped(r)).toEqual(["useParams"]);
   });
@@ -176,7 +176,7 @@ describe("orm/db", () => {
     const knex = translateFramework(
       `import mongoose from "mongoose";\nimport { Schema } from "mongoose";\nconst s = Schema({});\n`,
       "mongoose", "knex");
-    expect(knex.code).toContain(`import knex from "knex"`);
+    expect(knex.code).toContain(`import knex, { Schema } from "knex"`); // collapsed imports merge
     expect(unmapped(knex)).toEqual(["Schema"]);
     const kysely = translateFramework(
       `import knex from "knex";\nconst db = knex({});\nconst t = knex.transaction();\n`,
@@ -322,7 +322,7 @@ describe("build", () => {
     const turbo = translateFramework(
       `import webpack from "webpack";\nimport { Configuration } from "webpack";\nconst c = webpack({});\n`,
       "webpack", "turbopack");
-    expect(turbo.code).toContain(`import { NextConfig } from "next"`);
+    expect(turbo.code).toContain(`import webpack, { NextConfig } from "next"`); // collapsed imports merge
     expect(unmapped(turbo)).toEqual(["webpack"]);
   });
 });

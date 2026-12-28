@@ -57,7 +57,28 @@ export function exprStr(e: Expr, o: {
       const custom = o.binary?.(e, self);
       if (custom !== undefined) return custom;
       if (e.op === "+=" || e.op === "-=") return `${self(e.left)} ${e.op} ${self(e.right)}`;
-      const op = o.op?.[e.op] ?? e.op;
+      if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+      if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
+      // Floored modulo: exact form over the target's remainder op
+      // (mapped "%" may itself be floored — double-mod is identity —
+      // or truncating, where the formula corrects the sign).
+      if (e.op === "mod" && !o.op?.["mod"]) {
+        const pct = o.op?.["%"] ?? "%";
+        const a = self(e.left), b = self(e.right);
+        return `((${a} ${pct} ${b}) + ${b}) ${pct} ${b}`;
+      }
+      // Unsigned shift: exact 32-bit form over signed >> / floored mod.
+      if (e.op === ">>>" && !o.op?.[">>>"]) {
+        const pct = o.op?.["%"] ?? "%";
+        const shr = o.op?.[">>"] ?? ">>";
+        const a = self(e.left), b = self(e.right);
+        return `((((${a} ${pct} 4294967296) + 4294967296) ${pct} 4294967296) ${shr} (${b} ${pct} 32))`;
+      }
+      // Python matmul: verbatim @ is invalid in brace targets.
+      if (e.op === "@" && !(o.nullLit === "None" && o.trueLit === "True")) return `matmul(${self(e.left)}, ${self(e.right)})`;
+      // walrus: Python keeps :=, assignment-expression targets get =
+      const op = o.op?.[e.op] ??
+        (e.op === ":=" && !(o.nullLit === "None" && o.trueLit === "True") ? "=" : e.op);
       // JS forbids a unary left operand of ** ((-2) ** 2, never -2 ** 2);
       // a lambda operand must not absorb the operator into its body
       const left = e.left.kind === "lambda" ||
@@ -67,16 +88,77 @@ export function exprStr(e: Expr, o: {
       return `(${left} ${op} ${right})`;
     }
     case "unary": {
+      // void/delete are JS-only spellings; verbatim they emitted
+      // invalid Python. void x evaluates x, yields None; delete
+      // becomes a named helper (dict/object removal, returns bool).
+      if (o.nullLit === "None" && o.trueLit === "True") {
+        if (e.op === "void") return `(${self(e.expr)}, None)[1]`;
+        if (e.op === "delete") {
+          const t = e.expr;
+          if (t.kind === "member")
+            return `__delete(${obj(t.object)}, ${JSON.stringify(t.name)})`;
+          if (t.kind === "index")
+            return `__delete(${obj(t.object)}, ${self(t.index)})`;
+          return `__delete(${self(t)})`;
+        }
+      }
       const op = o.op?.[e.op] ?? e.op;
       const operand = e.expr.kind === "lambda" ? `(${self(e.expr)})` : self(e.expr);
       // word operators need separation: typeof x, void 0, delete o.b
       return /^[a-z]+$/.test(op) ? `${op} ${operand}` : `${op}${operand}`;
     }
     case "call": {
+      // object rest: __rest(src, "a") -> src minus the named keys
+      if (e.callee.kind === "name" && e.callee.name === "__rest" && e.args[0]) {
+        const keys = e.args.slice(1)
+          .map((a) => a.kind === "string" ? a.value : "").filter(Boolean);
+        if (o.nullLit === "None" && o.trueLit === "True")
+          return `{k: v for k, v in ${self(e.args[0])}.items() if k not in {${keys.map((k) => JSON.stringify(k)).join(", ")}}}`;
+        return `Object.fromEntries(Object.entries(${self(e.args[0])}).filter(([k]) => ![${keys.map((k) => JSON.stringify(k)).join(", ")}].includes(k)))`;
+      }
+      // match-pattern type checks (see ir.ts): sequence arm must not
+      // match a str/dict subject, mapping arm must not match a list
+      if (e.callee.kind === "name" && e.args[0] &&
+          ["__isSeq", "__isMap", "__hasKey"].includes(e.callee.name)) {
+        const py = o.nullLit === "None" && o.trueLit === "True";
+        const subj = self(e.args[0]);
+        if (e.callee.name === "__isSeq")
+          return py ? `isinstance(${subj}, (list, tuple))` : `Array.isArray(${subj})`;
+        if (e.callee.name === "__isMap")
+          return py ? `isinstance(${subj}, dict)`
+            : `(${subj} !== null && typeof ${subj} === "object" && !Array.isArray(${subj}))`;
+        const key = e.args[1] ? self(e.args[1]) : '""';
+        return py ? `(${key} in ${subj})` : `(${key} in ${subj})`;
+      }
+      // canonical super(args) -> Python super().__init__(args)
+      if (e.callee.kind === "name" && e.callee.name === "super" &&
+          o.nullLit === "None" && o.trueLit === "True")
+        return `super().__init__(${e.args.map(self).join(", ")})`;
       // nested class in value position (const A = class {...}): brace
       // class-expression text; statement position is stmtsStr's job.
       if (isMarker(e, "__class") && !(o.nullLit === "None" && o.trueLit === "True"))
         return classMarkerStr(e, genericBraceOpts(self));
+      if (isMarker(e, "__decorate") && e.args[1]) {
+        let out = self(e.args[1]);
+        for (const d of [...e.args.slice(2)].reverse())
+          out = `${self(d)}(${out})`;
+        return out;
+      }
+      if (e.callee.kind === "name" && e.callee.name === "__dynamicImport" &&
+          !(o.nullLit === "None" && o.trueLit === "True"))
+        return `import(${e.args.map(self).join(", ")})`;
+      // Canonical calls (see ir.ts): generic spellings; core presets
+      // override with exact native forms before reaching exprStr.
+      if (e.callee.kind === "name" && e.args[0]) {
+        const a0 = self(e.args[0]);
+        const a1 = e.args[1] ? self(e.args[1]) : "";
+        switch (e.callee.name) {
+          case "__at": return `${a0}[${a1}]`;
+          case "__get": return `${a0}[${a1}]`;
+          case "__repeat": return `(${a0} * ${a1})`;
+          case "__truncDiv": return `(${a0} / ${a1})`;
+        }
+      }
       let callee = e.callee;
       const argStr = e.args.map((a) => isSpread(a) ? `...${self(spreadArg(a))}` : self(a)).join(", ");
       // rename dotted/plain calls via table (print, len, console.log...)
@@ -90,11 +172,34 @@ export function exprStr(e: Expr, o: {
       if (o.newExpr) return o.newExpr(e, self);
       const targs = e.typeArgs?.length
         ? `<${e.typeArgs.map((t) => o.typeStr?.(t) ?? (t.kind === "named" ? t.name : t.kind)).join(", ")}>` : "";
-      return `new ${obj(e.callee)}${targs}(${e.args.map(self).join(", ")})`;
+      return `new ${obj(e.callee)}${targs}(${e.args.map((a) => isSpread(a) ? `...${self(spreadArg(a))}` : self(a)).join(", ")})`;
     }
-    case "member": return `${obj(e.object)}${e.optional ? "?." : "."}${e.name}`;
+    case "member":
+      if (e.object.kind === "name" && e.object.name === "__importMeta" &&
+          !(o.nullLit === "None" && o.trueLit === "True"))
+        return `import.meta.${e.name}`;
+      // canonical super.m -> Python super().m
+      if (e.object.kind === "name" && e.object.name === "super" &&
+          o.nullLit === "None" && o.trueLit === "True")
+        return `super().${e.name}`;
+      return `${obj(e.object)}${e.optional ? "?." : "."}${e.name}`;
     case "index": return `${obj(e.object)}[${self(e.index)}]`;
     case "lambda": {
+      // Generator function expression (brace targets): arrows cannot
+      // be generators, so render function* with generic brace stmts.
+      // Python-shaped targets hoist these to def in stmtsStr; a value-
+      // position Python generator lambda has no spelling (falls
+      // through to the lang lambda, body yield kept visible).
+      if (e.generator && !(o.nullLit === "None" && o.trueLit === "True")) {
+        const params = e.params.map((p) =>
+          `${p.variadic ? "..." : ""}${p.name}` +
+          (p.type && o.typeStr?.(p.type) ? `: ${o.typeStr(p.type)}` : "") +
+          (p.default ? ` = ${self(p.default)}` : "")).join(", ");
+        const body = Array.isArray(e.body)
+          ? stmtsStr(e.body, genericBraceOpts(self))
+          : `return ${self(e.body)};`;
+        return `${e.async ? "async " : ""}function*${e.name ? ` ${e.name}` : ""}${typeParamsStr(e.typeParams, e.typeParamBounds, "ts")}(${params}) {\n${indent(body)}\n}`;
+      }
       // Targets whose lambda has no block body (Python `lambda: None`
       // was a silent body drop): a single-return block is exactly an
       // expression lambda. Multi-statement blocks are hoisted to a
@@ -111,6 +216,11 @@ export function exprStr(e: Expr, o: {
       return o.nullLit === "None" && o.trueLit === "True" ? rendered : `async ${rendered}`;
     }
     case "await": return `await ${e.expr.kind === "lambda" ? `(${self(e.expr)})` : self(e.expr)}`;
+    case "yield": {
+      const py = o.nullLit === "None" && o.trueLit === "True";
+      const kw = e.delegate ? (py ? "yield from" : "yield*") : "yield";
+      return e.value ? `${kw} ${self(e.value)}` : kw;
+    }
     case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;
   }
 }
@@ -198,7 +308,7 @@ export const isMarker = (e: Expr, name: string): boolean =>
   e.kind === "call" && e.callee.kind === "name" && e.callee.name === name;
 const markerName = (e: Expr): string | null =>
   e.kind === "call" && e.callee.kind === "name" &&
-  ["__class", "__interface", "__enum", "__using", "__awaitUsing"].includes(e.callee.name)
+  ["__class", "__interface", "__enum", "__using", "__awaitUsing", "__decorate"].includes(e.callee.name)
     ? e.callee.name : null;
 const strArg = (e: Expr | undefined): string =>
   e?.kind === "string" ? e.value : "";
@@ -236,13 +346,84 @@ const lambdaBodyStr = (lam: Extract<Expr, { kind: "lambda" }>, o: StmtOpts): str
   Array.isArray(lam.body) ? stmtsStr(lam.body, o)
     : stmtStr({ kind: "return", value: lam.body }, o);
 
+/** Bound type text respelled for the target family (simple names only;
+ *  anything else passes through verbatim — it is type text, not code). */
+const boundText = (b: string, style: "ts" | "py"): string => style === "py"
+  ? b.replace(/\bstring\b/g, "str").replace(/\bboolean\b/g, "bool")
+      .replace(/\bnumber\b/g, "float")
+  : b.replace(/\bstr\b/g, "string").replace(/\bbool\b/g, "boolean");
+
+/** `<T extends B>` (ts) / `[T: B]` (py, PEP 695); "" when no params. */
+export function typeParamsStr(
+  names: string[] | undefined,
+  bounds: Record<string, string> | undefined,
+  style: "ts" | "py",
+): string {
+  if (!names?.length) return "";
+  const parts = names.map((n) => bounds?.[n]
+    ? style === "py" ? `${n}: ${boundText(bounds[n]!, style)}`
+      : `${n} extends ${boundText(bounds[n]!, style)}`
+    : n);
+  return style === "py" ? `[${parts.join(", ")}]` : `<${parts.join(", ")}>`;
+}
+
+/** Bounds recorded in a __class/__interface marker's optional 5th arg. */
+const markerTypeParams = (e: Expr): {
+  names: string[]; bounds: Record<string, string>;
+} => {
+  const names: string[] = [], bounds: Record<string, string> = {};
+  if (e.kind === "call")
+    for (const m of mapMembers(e.args[4])) {
+      names.push(m.name);
+      if (m.value.kind === "string") bounds[m.name] = m.value.value;
+    }
+  return { names, bounds };
+};
+
+/** T1 notes recorded in a marker's optional 6th arg (see parse.ts). */
+const markerNotes = (e: Expr): string[] =>
+  e.kind === "call" ? mapMembers(e.args[5]).map((m) => m.name) : [];
+
 /** Declaration text for a named/block/async lambda binding. */
 export function fnDeclStr(name: string, lam: Extract<Expr, { kind: "lambda" }>, o: StmtOpts): string {
   const body = lambdaBodyStr(lam, o);
   if (o.fnDecl) return o.fnDecl(name, lam, body);
   if (isPythonOpts(o))
-    return `${lam.async ? "async " : ""}def ${name}(${paramList(lam, o)}):\n${indent(body || "pass")}`;
-  return o.letDecl({ kind: "let", name, mutable: false, init: lam });
+    return `${lam.async ? "async " : ""}def ${name}${typeParamsStr(lam.typeParams, lam.typeParamBounds, "py")}(${paramList(lam, o)}):\n${indent(body || "pass")}`;
+  if (lam.generator)
+    return `${lam.async ? "async " : ""}function* ${name}${typeParamsStr(lam.typeParams, lam.typeParamBounds, "ts")}(${paramList(lam, o, { typed: true })}) {\n${indent(body)}\n}`;
+  if (lam.typeParams?.length && isTsOpts(o)) {
+    // arrows can carry <T> too, but a named declaration keeps the bound
+    // visible in every TS-shaped rendering of the binding
+    const ret = lam.ret && o.type(lam.ret) ? `: ${o.type(lam.ret)}` : "";
+    return `${lam.async ? "async " : ""}function ${name}${typeParamsStr(lam.typeParams, lam.typeParamBounds, "ts")}(${paramList(lam, o, { typed: true })})${ret} {\n${indent(body)}\n}`;
+  }
+  const dropped = lam.typeParams?.length
+    ? `${o.comment(`slop: generic ${typeParamsStr(lam.typeParams, lam.typeParamBounds, "ts")} dropped`)}\n` : "";
+  return dropped + o.letDecl({ kind: "let", name, mutable: false, init: lam });
+}
+
+/** Split class-marker method key prefixes (see ir.ts). */
+export function markerKey(key: string): {
+  name: string; isStatic: boolean; isClass: boolean;
+  accessor?: "get" | "set"; generator: boolean;
+  abstract: boolean; cached: boolean; deleter: boolean;
+} {
+  let name = key, isStatic = false, isClass = false, generator = false;
+  let abstract = false, cached = false, deleter = false;
+  let accessor: "get" | "set" | undefined;
+  for (;;) {
+    if (name.startsWith("static:")) { isStatic = true; name = name.slice(7); }
+    else if (name.startsWith("class:")) { isClass = true; name = name.slice(6); }
+    else if (name.startsWith("get:")) { accessor = "get"; name = name.slice(4); }
+    else if (name.startsWith("set:")) { accessor = "set"; name = name.slice(4); }
+    else if (name.startsWith("gen:")) { generator = true; name = name.slice(4); }
+    else if (name.startsWith("abstract:")) { abstract = true; name = name.slice(9); }
+    else if (name.startsWith("cached:")) { cached = true; accessor = "get"; name = name.slice(7); }
+    else if (name.startsWith("del:")) { deleter = true; name = name.slice(4); }
+    else break;
+  }
+  return { name, isStatic, isClass, accessor, generator, abstract, cached, deleter };
 }
 
 export function classMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): string {
@@ -252,6 +433,8 @@ export function classMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): str
   const methods = mapMembers(e.args[2]);
   const fields = mapMembers(e.args[3]);
   if (o.classDecl) return o.classDecl(name, ext, methods, fields);
+  const tp = markerTypeParams(e);
+  const notes = markerNotes(e).map((n) => `${o.comment(n)}\n`).join("");
   if (isPythonOpts(o)) {
     const members: string[] = [];
     for (const f of fields) {
@@ -263,13 +446,22 @@ export function classMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): str
     }
     for (const m of methods) {
       if (m.value.kind !== "lambda") continue;
-      const isStatic = m.name.startsWith("static:");
-      const mname0 = m.name.replace(/^static:/, "");
-      const mname = mname0 === "constructor" ? "__init__" : mname0;
+      const k = markerKey(m.name);
+      const mname = k.name === "constructor" ? "__init__" : k.name;
       const body = lambdaBodyStr(m.value, o);
-      members.push(`${isStatic ? "@staticmethod\n" : ""}${m.value.async ? "async " : ""}def ${mname}(${paramList(m.value, o, { self: !isStatic })}):\n${indent(body || "pass")}`);
+      const deco = (k.isStatic ? "@staticmethod\n"
+        : k.isClass ? "@classmethod\n"
+        : k.cached ? "@cached_property\n"
+        : k.deleter ? `@${mname}.deleter\n`
+        : k.accessor === "get" ? "@property\n"
+        : k.accessor === "set" ? `@${mname}.setter\n` : "") +
+        (k.abstract ? "@abstractmethod\n" : "");
+      const params = k.isClass
+        ? ["cls", ...m.value.params.map((p) => p.name)].join(", ")
+        : paramList(m.value, o, { self: !k.isStatic });
+      members.push(`${deco}${m.value.async ? "async " : ""}def ${mname}${typeParamsStr(m.value.typeParams, m.value.typeParamBounds, "py")}(${params}):\n${indent(body || "pass")}`);
     }
-    return `class ${name}${ext ? `(${ext})` : ""}:\n${indent(members.join("\n") || "pass")}`;
+    return `${notes}class ${name}${typeParamsStr(tp.names, tp.bounds, "py")}${ext ? `(${ext})` : ""}:\n${indent(members.join("\n") || "pass")}`;
   }
   const members: string[] = [];
   const tsLike = isTsOpts(o);
@@ -287,23 +479,45 @@ export function classMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): str
   }
   for (const m of methods) {
     if (m.value.kind !== "lambda") continue;
-    const isStatic = m.name.startsWith("static:");
-    const mname0 = m.name.replace(/^static:/, "");
-    const mname = mname0 === "__init__" ? "constructor" : mname0;
+    const k = markerKey(m.name);
+    const isStatic = k.isStatic || k.isClass;
+    const mname = k.name === "__init__" ? "constructor" : k.name;
     const body = lambdaBodyStr(m.value, o);
     if (tsLike) {
       const ret = m.value.ret && o.type(m.value.ret) ? `: ${o.type(m.value.ret)}` : "";
-      members.push(`${isStatic ? "static " : ""}${m.value.async ? "async " : ""}${mname}(${paramList(m.value, o, { typed: true })})${ret} {\n${indent(body)}\n}`);
+      // cached_property -> plain get (caching not modelled, visible as
+      // get); deleter has no TS spelling -> delete_<name> method;
+      // abstract with empty body -> abstract signature.
+      if (k.deleter) {
+        members.push(`${isStatic ? "static " : ""}delete_${mname}(${paramList(m.value, o, { typed: true })}) {\n${indent(body)}\n}`);
+      } else if (k.abstract && !body.trim()) {
+        members.push(`abstract ${k.accessor ? `${k.accessor} ` : ""}${mname}(${paramList(m.value, o, { typed: true })})${ret};`);
+      } else {
+        members.push(`${isStatic ? "static " : ""}${m.value.async ? "async " : ""}${k.accessor ? `${k.accessor} ` : ""}${k.generator ? "*" : ""}${mname}${typeParamsStr(m.value.typeParams, m.value.typeParamBounds, "ts")}(${paramList(m.value, o, { typed: true })})${ret} {\n${indent(body)}\n}`);
+      }
     } else {
-      // Java/C# type-first signature; constructor has no return type
+      // Java/C# type-first signature; constructor has no return type.
+      // Accessors become getX/setX (no duplicate-name collision);
+      // generator/yield has no spelling here (native preset limit).
+      const jname = k.deleter ? `delete${mname.charAt(0).toUpperCase()}${mname.slice(1)}`
+        : k.accessor
+        ? `${k.accessor}${mname.charAt(0).toUpperCase()}${mname.slice(1)}` : mname;
       const ret = mname === "constructor" ? ""
         : `${(m.value.ret && o.type(m.value.ret)) || "Object"} `;
       const params = m.value.params.map((p) =>
         `${(p.type && o.type(p.type)) || "Object"} ${p.name}`).join(", ");
-      members.push(`${isStatic ? "static " : ""}${ret}${mname}(${params}) {\n${indent(body)}\n}`);
+      if (k.abstract && !body.trim() && mname !== "constructor")
+        members.push(`abstract ${ret}${jname}(${params});`);
+      else
+        members.push(`${isStatic ? "static " : ""}${ret}${jname}(${params}) {\n${indent(body)}\n}`);
     }
   }
-  return `class ${name}${ext ? ` extends ${ext}` : ""} {\n${indent(members.join("\n"))}\n}`;
+  const head = tsLike
+    ? `class ${name}${typeParamsStr(tp.names, tp.bounds, "ts")}${ext ? ` extends ${ext}` : ""}`
+    : `class ${name}${ext ? ` extends ${ext}` : ""}`;
+  const note = !tsLike && tp.names.length
+    ? `${o.comment(`slop: generic ${typeParamsStr(tp.names, tp.bounds, "ts")} dropped`)}\n` : "";
+  return `${notes}${note}${head} {\n${indent(members.join("\n"))}\n}`;
 }
 
 export function interfaceMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): string {
@@ -313,6 +527,8 @@ export function interfaceMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string):
   const fields = mapMembers(e.args[2]);
   const methods = mapMembers(e.args[3]);
   if (o.interfaceDecl) return o.interfaceDecl(name, ext, fields, methods);
+  const tp = markerTypeParams(e);
+  const notes = markerNotes(e).map((n) => `${o.comment(n)}\n`).join("");
   if (isPythonOpts(o)) {
     const members: string[] = [];
     for (const f of fields) {
@@ -324,7 +540,7 @@ export function interfaceMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string):
       members.push(`def ${m.name}(${paramList(m.value, o, { self: true })}):\n${indent("raise NotImplementedError")}`);
     }
     const bases = ext ? ext.split(", ").join(", ") : "";
-    return `class ${name}${bases ? `(${bases})` : ""}:\n${indent(members.join("\n") || "pass")}`;
+    return `${notes}class ${name}${typeParamsStr(tp.names, tp.bounds, "py")}${bases ? `(${bases})` : ""}:\n${indent(members.join("\n") || "pass")}`;
   }
   const members: string[] = [];
   const tsLike = isTsOpts(o);
@@ -340,7 +556,7 @@ export function interfaceMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string):
     if (m.value.kind !== "lambda") continue;
     if (tsLike) {
       const ret = m.value.ret && o.type(m.value.ret) ? `: ${o.type(m.value.ret)}` : "";
-      members.push(`${m.name}(${paramList(m.value, o, { typed: true })})${ret};`);
+      members.push(`${m.name}${typeParamsStr(m.value.typeParams, m.value.typeParamBounds, "ts")}(${paramList(m.value, o, { typed: true })})${ret};`);
     } else {
       const ret = (m.value.ret && o.type(m.value.ret)) || "Object";
       const params = m.value.params.map((p) =>
@@ -348,7 +564,12 @@ export function interfaceMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string):
       members.push(`${ret} ${m.name}(${params});`);
     }
   }
-  return `interface ${name}${ext ? ` extends ${ext}` : ""} {\n${indent(members.join("\n"))}\n}`;
+  const head = tsLike
+    ? `interface ${name}${typeParamsStr(tp.names, tp.bounds, "ts")}${ext ? ` extends ${ext}` : ""}`
+    : `interface ${name}${ext ? ` extends ${ext}` : ""}`;
+  const note = !tsLike && tp.names.length
+    ? `${o.comment(`slop: generic ${typeParamsStr(tp.names, tp.bounds, "ts")} dropped`)}\n` : "";
+  return `${notes}${note}${head} {\n${indent(members.join("\n"))}\n}`;
 }
 
 /** Simple TS type text -> Java/C#-shaped type via the target's type fn. */
@@ -402,14 +623,165 @@ export function enumMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): stri
   return `enum ${name} { ${valued.map((v) => v.name).join(", ")} }`;
 }
 
+/** Exception type-name mapping per target shape, applied CONSISTENTLY
+ *  to catch types and throw-constructor callees (mapping one without
+ *  the other would make the handler unreachable). Only well-known
+ *  cross-language names map; anything else (user exception classes,
+ *  dotted paths) passes through unchanged. */
+const EXC_TO_TS: Record<string, string> = {
+  Exception: "Error", BaseException: "Error", Throwable: "Error",
+  RuntimeException: "Error",
+};
+const EXC_TO_PY: Record<string, string> = {
+  Error: "Exception", Throwable: "BaseException",
+  RuntimeException: "RuntimeError", IOException: "OSError",
+  FileNotFoundException: "FileNotFoundError",
+  IllegalArgumentException: "ValueError", ArgumentException: "ValueError",
+  ArgumentNullException: "ValueError", FormatException: "ValueError",
+  IllegalStateException: "RuntimeError",
+  InvalidOperationException: "RuntimeError",
+  NullPointerException: "AttributeError",
+  ClassNotFoundException: "ImportError",
+  NoSuchElementException: "LookupError", KeyNotFoundException: "KeyError",
+  IndexOutOfBoundsException: "IndexError",
+  IndexOutOfRangeException: "IndexError",
+  ArithmeticException: "ZeroDivisionError",
+  DivideByZeroException: "ZeroDivisionError",
+  UnsupportedOperationException: "NotImplementedError",
+  InterruptedException: "KeyboardInterrupt",
+  SQLException: "Exception", ReferenceError: "NameError",
+  RangeError: "ValueError", URIError: "ValueError",
+  OverflowException: "OverflowError", OutOfMemoryError: "MemoryError",
+  StackOverflowError: "RecursionError",
+};
+const EXC_TO_JAVA: Record<string, string> = {
+  ValueError: "IllegalArgumentException", TypeError: "IllegalArgumentException",
+  KeyError: "NoSuchElementException", IndexError: "IndexOutOfBoundsException",
+  ZeroDivisionError: "ArithmeticException",
+  FileNotFoundError: "FileNotFoundException", OSError: "IOException",
+  IOError: "IOException", PermissionError: "IOException",
+  RuntimeError: "RuntimeException", NotImplementedError: "UnsupportedOperationException",
+  AssertionError: "AssertionError", StopIteration: "NoSuchElementException",
+  AttributeError: "NullPointerException", NameError: "RuntimeException",
+  ImportError: "ClassNotFoundException", ModuleNotFoundError: "ClassNotFoundException",
+  OverflowError: "ArithmeticException", MemoryError: "OutOfMemoryError",
+  RecursionError: "StackOverflowError", KeyboardInterrupt: "InterruptedException",
+  TimeoutError: "IOException", ConnectionError: "IOException",
+  BaseException: "Throwable", Error: "RuntimeException",
+};
+const EXC_TO_CS: Record<string, string> = {
+  ValueError: "ArgumentException", TypeError: "ArgumentException",
+  KeyError: "KeyNotFoundException", IndexError: "IndexOutOfRangeException",
+  ZeroDivisionError: "DivideByZeroException",
+  FileNotFoundError: "FileNotFoundException", OSError: "IOException",
+  IOError: "IOException", PermissionError: "UnauthorizedAccessException",
+  RuntimeError: "InvalidOperationException",
+  NotImplementedError: "NotImplementedException",
+  AssertionError: "InvalidOperationException",
+  StopIteration: "InvalidOperationException",
+  AttributeError: "NullReferenceException", NameError: "InvalidOperationException",
+  ImportError: "TypeLoadException", ModuleNotFoundError: "TypeLoadException",
+  OverflowError: "OverflowException", MemoryError: "OutOfMemoryException",
+  RecursionError: "StackOverflowException", KeyboardInterrupt: "OperationCanceledException",
+  TimeoutError: "TimeoutException", ConnectionError: "IOException",
+  BaseException: "Exception", Error: "Exception",
+  IllegalArgumentException: "ArgumentException",
+  IllegalStateException: "InvalidOperationException",
+  NullPointerException: "NullReferenceException",
+  RuntimeException: "InvalidOperationException",
+  Throwable: "Exception",
+};
+/** Which exception table a StmtOpts shape gets: Python-shaped, Java
+ *  (String), C# (string), TS-like dispatch, or none (lang-owned). */
+function excTable(o: StmtOpts): Record<string, string> | undefined {
+  if (isPythonOpts(o)) return EXC_TO_PY;
+  if (o.semi === ";" && o.tryStmt && !isTsOpts(o)) {
+    try { return o.type(T.string) === "string" ? EXC_TO_CS : EXC_TO_JAVA; }
+    catch { return EXC_TO_JAVA; }
+  }
+  if (!o.tryStmt || isTsOpts(o)) return EXC_TO_TS;
+  return undefined;
+}
+const mapExc = (o: StmtOpts, type: string): string =>
+  type.includes(".") ? type : excTable(o)?.[type] ?? type;
+
+/** Well-known exception names with no TS/JS class (Python/Java/C#/
+ *  Ruby builtins). `e instanceof ValueError` would ReferenceError at
+ *  runtime, and the arithmetic bridges throw Error("ZeroDivisionError")
+ *  — so these dispatch on the Error message instead, and throw sites
+ *  construct Error("Name: msg") to match. Names TS does have
+ *  (TypeError, SyntaxError, RangeError, ReferenceError...) dispatch
+ *  normally and are not in this set. */
+const EXC_BRIDGE_TS = new Set([
+  // Python
+  "ValueError", "KeyError", "IndexError", "AttributeError", "NameError",
+  "RuntimeError", "ZeroDivisionError", "FileNotFoundError", "OSError",
+  "IOError", "PermissionError", "TimeoutError", "ConnectionError",
+  "ImportError", "ModuleNotFoundError", "StopIteration", "AssertionError",
+  "NotImplementedError", "OverflowError", "MemoryError", "RecursionError",
+  "LookupError", "ArithmeticError", "KeyboardInterrupt", "SystemExit",
+  "GeneratorExit", "EOFError", "IsADirectoryError", "NotADirectoryError",
+  "FileExistsError", "BrokenPipeError", "UnicodeDecodeError",
+  "UnicodeEncodeError", "UnicodeError", "UnboundLocalError", "SystemError",
+  "BufferError", "FloatingPointError", "IndentationError", "TabError",
+  "ChildProcessError", "InterruptedError", "ProcessLookupError",
+  "BlockingIOError", "ConnectionAbortedError", "ConnectionRefusedError",
+  "ConnectionResetError", "Warning", "UserWarning", "DeprecationWarning",
+  // Java
+  "IOException", "SQLException", "IllegalArgumentException",
+  "IllegalStateException", "NullPointerException", "ClassNotFoundException",
+  "NoSuchElementException", "IndexOutOfBoundsException",
+  "ArrayIndexOutOfBoundsException", "StringIndexOutOfBoundsException",
+  "ArithmeticException", "UnsupportedOperationException",
+  "InterruptedException", "NumberFormatException", "ClassCastException",
+  "ConcurrentModificationException", "NoSuchMethodException",
+  "NoSuchFieldException", "EOFException", "ParseException",
+  "ExecutionException", "CancellationException", "UnknownHostException",
+  "SocketException", "ConnectException", "SocketTimeoutException",
+  "MalformedURLException", "NoSuchFileException", "AccessDeniedException",
+  "FileAlreadyExistsException", "DirectoryNotEmptyException",
+  "PatternSyntaxException", "DataFormatException",
+  // C#
+  "ArgumentException", "ArgumentNullException", "ArgumentOutOfRangeException",
+  "InvalidOperationException", "NullReferenceException",
+  "KeyNotFoundException", "IndexOutOfRangeException",
+  "DivideByZeroException", "NotImplementedException", "FormatException",
+  "OverflowException", "UnauthorizedAccessException",
+  "OperationCanceledException", "DirectoryNotFoundException",
+  "ObjectDisposedException", "NotSupportedException",
+  // Ruby / PHP
+  "ArgumentError", "StandardError", "NoMethodError", "FrozenError",
+  "LoadError", "InvalidArgumentException", "LogicException",
+  "OutOfBoundsException", "UnexpectedValueException",
+]);
+/** TS dispatch condition for one handler type. Unknown types get a
+ *  typeof guard so an undefined class name cannot crash the catch. */
+function tsDispatchCond(name: string, type: string): string {
+  if (EXC_BRIDGE_TS.has(type))
+    return `(${name} instanceof Error && (${name}.message === ${JSON.stringify(type)} || ${name}.message.startsWith(${JSON.stringify(type + ": ")})))`;
+  const root = type.split(".")[0]!;
+  return `(typeof ${root} !== "undefined" && ${name} instanceof ${type})`;
+}
+
 export function stmtStr(s: Stmt, o: StmtOpts): string {
   // nested blocks get the same re-binding treatment as fn bodies
   const body = (ss: Stmt[]) => stmtsStr(ss, o);
   switch (s.kind) {
     case "let": return o.letDecl(s);
-    case "assign": return `${o.expr(s.target)} ${s.op} ${o.expr(s.value)}${o.semi}`;
+    case "assign": {
+      if (s.op === "@=" && !isPythonOpts(o))
+        return `${o.expr(s.target)} = matmul(${o.expr(s.target)}, ${o.expr(s.value)})${o.semi}`;
+      if (s.op === ">>>=" && isPythonOpts(o))
+        return `${o.expr(s.target)} = ((int(${o.expr(s.target)}) & 4294967295) >> (int(${o.expr(s.value)}) & 31))`;
+      return `${o.expr(s.target)} ${s.op} ${o.expr(s.value)}${o.semi}`;
+    }
     case "return": return `${o.returnKw ?? "return"}${s.value ? " " + o.expr(s.value) : ""}${o.semi}`;
-    case "expr": return `${o.expr(s.expr)}${o.semi}`;
+    case "expr":
+      if (isMarker(s.expr, "__del") && s.expr.kind === "call" && s.expr.args[0])
+        return isPythonOpts(o)
+          ? `del ${o.expr(s.expr.args[0])}`
+          : `delete ${o.expr(s.expr.args[0])}${o.semi}`;
+      return `${o.expr(s.expr)}${o.semi}`;
     case "if": return o.ifStmt(o.expr(s.cond), body(s.then), s.else ? body(s.else) : undefined);
     case "while": return o.whileStmt(o.expr(s.cond), body(s.body));
     case "forRange": return o.forRange(s, body(s.body));
@@ -428,27 +800,61 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
     case "try": {
       const b = body(s.body);
       const f = s.finallyBody ? body(s.finallyBody) : undefined;
-      if (s.catches && s.catches.length > 1 && (isPythonOpts(o) || o.semi === ";")) {
-        // Multiple typed handlers: Python gets real except clauses;
-        // brace targets dispatch on instanceof and rethrow otherwise.
-        if (isPythonOpts(o)) {
-          const clauses = s.catches.map((c) =>
-            `\nexcept${c.type ? ` ${c.type}` : ""}${c.name ? ` as ${c.name}` : ""}:\n${indent(body(c.body) || "pass")}`).join("");
-          return `try:\n${indent(b || "pass")}${clauses}` +
-            (f !== undefined ? `\nfinally:\n${indent(f || "pass")}` : "");
+      const handlers = s.catches?.length ? s.catches
+        : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }]
+        : [];
+      const multi = (s.catches?.length ?? 0) > 1;
+      if (isPythonOpts(o)) {
+        // Real except clauses for every handler (single typed handler
+        // previously went through the lang tryStmt unmapped). A lone
+        // untyped handler is a TS/Java catch-all -> except Exception;
+        // a bare except among several keeps bare semantics.
+        if (!handlers.length)
+          return f !== undefined
+            ? `try:\n${indent(b || "pass")}\nfinally:\n${indent(f || "pass")}`
+            : b;
+        const clauses = handlers.map((c) => {
+          const ty = c.type ? mapExc(o, c.type) : multi ? undefined : "Exception";
+          return `\nexcept${ty ? ` ${ty}` : ""}${c.name ? ` as ${c.name}` : ""}:\n${indent(body(c.body) || "pass")}`;
+        }).join("");
+        return `try:\n${indent(b || "pass")}${clauses}` +
+          (f !== undefined ? `\nfinally:\n${indent(f || "pass")}` : "");
+      }
+      if (o.semi === ";" && o.tryStmt && !isTsOpts(o) && handlers.length) {
+        // Java/C#: native multi-catch clauses. The lang tryStmt only
+        // renders the FIRST handler (mirror fields), so routing multi
+        // through it silently dropped the rest, and routing it
+        // through instanceof dispatch emitted invalid Java/C#.
+        const clauses = handlers.map((c) =>
+          ` catch (${c.type ? mapExc(o, c.type) : "Exception"} ${c.name ?? "e"}) {\n${indent(body(c.body))}\n}`).join("");
+        return `try {\n${indent(b)}\n}${clauses}` +
+          (f !== undefined ? ` finally {\n${indent(f)}\n}` : "");
+      }
+      if (handlers.length && (!o.tryStmt || isTsOpts(o)) &&
+          handlers.some((c) => c.type)) {
+        // TS/JS-shaped: dispatch on instanceof, rethrow unmatched.
+        // Applies to a single typed handler too (its type was silently
+        // dropped, making it a catch-all). Catch-all = final else;
+        // handlers after it are unreachable and dropped with a note
+        // (previously appended unconditionally after the chain, or
+        // produced invalid `} else if` after a catch-all-first body).
+        const name = handlers.find((c) => c.name)?.name ?? "e";
+        const branches: string[] = [];
+        let dead = 0, closed = false;
+        for (const c of handlers) {
+          if (closed) { dead++; continue; }
+          const alias = c.name && c.name !== name ? `let ${c.name} = ${name}${o.semi}\n` : "";
+          const inner = alias + body(c.body);
+          if (!c.type) {
+            // catch-all first: plain body; later: final else
+            branches.push(branches.length ? `else {\n${indent(inner)}\n}` : inner);
+            closed = true;
+          } else branches.push(`${branches.length ? "else if" : "if"} ${tsDispatchCond(name, mapExc(o, c.type))} {\n${indent(inner)}\n}`);
         }
-        const name = s.catches.find((c) => c.name)?.name ?? "e";
-        const dispatch = s.catches.map((c, i) => {
-          const inner = body(c.body);
-          if (!c.type) return inner;
-          const cond = `(${name} instanceof ${c.type})`;
-          return i === 0 ? `if ${cond} {\n${indent(inner)}\n}`
-            : `else if ${cond} {\n${indent(inner)}\n}`;
-        }).join(" ");
-        const hasCatchAll = s.catches.some((c) => !c.type);
-        const catchBody = hasCatchAll ? dispatch
-          : `${dispatch} else {\n${indent(`throw ${name}${o.semi}`)}\n}`;
-        const head = `try {\n${indent(b)}\n} catch (${name}) {\n${indent(catchBody)}\n}`;
+        if (!handlers.some((c) => !c.type))
+          branches.push(`else {\n${indent(`throw ${name}${o.semi}`)}\n}`);
+        const note = dead ? `\n${o.comment(`slop: ${dead} unreachable handler(s) after catch-all dropped`)}` : "";
+        const head = `try {\n${indent(b)}\n} catch (${name}) {\n${indent(branches.join(" ") + note)}\n}`;
         return head + (f !== undefined ? ` finally {\n${indent(f)}\n}` : "");
       }
       const c = s.catchBody ? body(s.catchBody) : undefined;
@@ -457,9 +863,31 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
         (c !== undefined ? ` catch (${s.catchName ?? "e"}) {\n${indent(c)}\n}` : "") +
         (f !== undefined ? ` finally {\n${indent(f)}\n}` : "");
     }
-    case "throw":
-      return o.throwStmt ? o.throwStmt(s, s.value ? o.expr(s.value) : "")
-        : `throw ${s.value ? o.expr(s.value) : "new Error(\"error\")"}${o.semi}`;
+    case "throw": {
+      // rename a mapped exception constructor to match catch types;
+      // TS-bridge names (no TS class) become Error("Name: msg") so
+      // the message dispatch above can catch them
+      let v = s.value;
+      const calleeName = v && (v.kind === "new" || v.kind === "call") &&
+        v.callee.kind === "name" ? v.callee.name
+        : v?.kind === "name" ? v.name : undefined;
+      if (v && calleeName && excTable(o) === EXC_TO_TS &&
+          EXC_BRIDGE_TS.has(calleeName)) {
+        const args = v.kind === "name" ? [] : v.args;
+        const msg: Expr = args[0]
+          ? { kind: "binary", op: "+",
+              left: { kind: "string", value: `${calleeName}: ` }, right: args[0] }
+          : { kind: "string", value: calleeName };
+        v = { kind: "new", callee: { kind: "name", name: "Error" }, args: [msg] };
+      } else if (v && (v.kind === "new" || v.kind === "call") &&
+          v.callee.kind === "name") {
+        const mapped = mapExc(o, v.callee.name);
+        if (mapped !== v.callee.name)
+          v = { ...v, callee: { kind: "name", name: mapped } };
+      }
+      return o.throwStmt ? o.throwStmt(s, v ? o.expr(v) : "")
+        : `throw ${v ? o.expr(v) : "new Error(\"error\")"}${o.semi}`;
+    }
     case "break": return `break${o.semi}`;
     case "continue": return `continue${o.semi}`;
     case "comment": return o.comment(s.text);
@@ -468,7 +896,7 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
 }
 type Lambda = Extract<Expr, { kind: "lambda" }>;
 const needsDecl = (e: Expr): e is Lambda =>
-  e.kind === "lambda" && (!!e.async || Array.isArray(e.body));
+  e.kind === "lambda" && (!!e.async || !!e.generator || Array.isArray(e.body));
 
 /** Hoist block/async lambdas out of one expression (not descending into
  *  other lambda bodies — those hoist when their own body renders). */
@@ -579,16 +1007,47 @@ export const stmtsStr = (ss: Stmt[], o: StmtOpts): string => {
       lines.push(rendered);
       break;
     }
+    // Decorated nested decl: declaration, then name = deco(name)
+    // bottom-up (decos stored in source order).
+    if (s.kind === "expr" && isMarker(s.expr, "__decorate") && s.expr.kind === "call") {
+      const name = strArg(s.expr.args[0]);
+      const decl = s.expr.args[1]!;
+      // mutable binding: the decorator assigns back over the name
+      if (decl.kind === "lambda" && !isPythonOpts(o) && !o.fnDecl)
+        lines.push(stmtStr({ kind: "let", name, mutable: true, init: decl }, o));
+      else lines.push(stmtsStr([{ kind: "expr", expr: decl }], o));
+      seen.add(name);
+      for (const d of [...s.expr.args.slice(2)].reverse())
+        lines.push(stmtStr({ kind: "assign",
+          target: { kind: "name", name }, op: "=",
+          value: { kind: "call", callee: d, args: [{ kind: "name", name }] } }, o));
+      continue;
+    }
     // Nested class/interface/enum markers in statement position.
     if (s.kind === "expr" && markerName(s.expr)) {
       const m = markerName(s.expr)!;
-      if (m === "__class") { lines.push(classMarkerStr(s.expr, o)); continue; }
+      if (m === "__class") {
+        lines.push(classMarkerStr(s.expr, o));
+        // static initialization block runs at class definition
+        if (s.expr.kind === "call" && mapMembers(s.expr.args[2])
+            .some((mm) => mm.name === "static:__staticInit")) {
+          const cname = strArg(s.expr.args[0]) || "Anonymous";
+          lines.push(`${cname}.__staticInit()${o.semi}`);
+        }
+        continue;
+      }
       if (m === "__interface") { lines.push(interfaceMarkerStr(s.expr, o)); continue; }
       if (m === "__enum") { lines.push(enumMarkerStr(s.expr, o)); continue; }
     }
     if (s.kind === "let" && s.init && markerName(s.init)) {
       const m = markerName(s.init)!;
-      if (m === "__class") { lines.push(classMarkerStr(s.init, o, s.name)); seen.add(s.name); continue; }
+      if (m === "__class") {
+        lines.push(classMarkerStr(s.init, o, s.name)); seen.add(s.name);
+        if (s.init.kind === "call" && mapMembers(s.init.args[2])
+            .some((mm) => mm.name === "static:__staticInit"))
+          lines.push(`${s.name}.__staticInit()${o.semi}`);
+        continue;
+      }
       if (m === "__interface") { lines.push(interfaceMarkerStr(s.init, o, s.name)); seen.add(s.name); continue; }
       if (m === "__enum") { lines.push(enumMarkerStr(s.init, o, s.name)); seen.add(s.name); continue; }
     }
@@ -731,12 +1190,15 @@ export type SwitchCase = { values: Expr[] | null; body: Stmt[] }; // null = defa
 const hasNestedBreak = (ss: Stmt[]): boolean => ss.some((s) =>
   s.kind === "if" ? hasNestedBreak(s.then) || hasNestedBreak(s.else ?? [])
   : s.kind === "try" ? hasNestedBreak(s.body) || hasNestedBreak(s.catchBody ?? []) ||
+      (s.catches ?? []).some((c) => hasNestedBreak(c.body)) ||
       hasNestedBreak(s.finallyBody ?? [])
   : false);
 const hasContinue = (ss: Stmt[]): boolean => ss.some((s) =>
   s.kind === "continue" ||
   (s.kind === "if" && (hasContinue(s.then) || hasContinue(s.else ?? []))) ||
-  (s.kind === "try" && (hasContinue(s.body) || hasContinue(s.catchBody ?? []))));
+  (s.kind === "try" && (hasContinue(s.body) || hasContinue(s.catchBody ?? []) ||
+    (s.catches ?? []).some((c) => hasContinue(c.body)) ||
+    hasContinue(s.finallyBody ?? []))));
 
 /**
  * switch/match/case -> if/else chain (exact semantics, works in every
@@ -814,6 +1276,44 @@ export function matchToTernary(subject: Expr, cases: SwitchCase[], fallback: Exp
   return out;
 }
 
+/** Names bound to map literals / map-typed decls in a module.
+ *  Emitters use this to tell dict operations (len/in/member) from
+ *  list/string ones when the IR carries no type at the use site. */
+export function mapVarNames(module: unknown): Set<string> {
+  const out = new Set<string>();
+  const scan = (v: unknown): void => {
+    if (Array.isArray(v)) { v.forEach(scan); return; }
+    if (!v || typeof v !== "object") return;
+    const o = v as Record<string, unknown>;
+    if ((o.kind === "let" || o.kind === "const") && typeof o.name === "string") {
+      const init = (o.init ?? o.value) as { kind?: string } | undefined;
+      if (init?.kind === "map" || (o.type as { kind?: string })?.kind === "map")
+        out.add(o.name);
+    }
+    Object.values(o).forEach(scan);
+  };
+  scan(module);
+  return out;
+}
+
+/** Trailing keyword-argument map (Python f(k=1) / sorted(xs,
+ *  reverse=True) lift to a trailing {k: v} map arg): split positional
+ *  args from the keyword map. Shared by core emitters. */
+export function splitKwargs(args: Expr[]): { pos: Expr[]; kw: Map<string, Expr> } {
+  const kw = new Map<string, Expr>();
+  const pos = [...args];
+  while (pos.length) {
+    const last = pos[pos.length - 1]!;
+    if (last.kind !== "map" || !last.entries.length ||
+        !last.entries.every((en) => en.key.kind === "string" && !isSpreadEntry(en)))
+      break;
+    pos.pop();
+    for (const en of last.entries)
+      kw.set((en.key as Extract<Expr, { kind: "string" }>).value, en.value);
+  }
+  return { pos, kw };
+}
+
 /**
  * Lower IR constructs a preset does not natively emit, so no preset ever
  * crashes or silently drops class/try/throw/new/generics. Native presets
@@ -832,15 +1332,27 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       !raw.includes("__class") && !raw.includes("__interface") &&
       !raw.includes("__enum") && !raw.includes("__using") &&
       !raw.includes("__awaitUsing") && !raw.includes('"catches"') &&
+      !raw.includes('"kind":"yield"') && !raw.includes('"generator"') &&
+      !raw.includes("__isSeq") && !raw.includes("__isMap") &&
+      !raw.includes("__hasKey") &&
+      !raw.includes('"accessor"') && !raw.includes("__rest") &&
+      !raw.includes("__del") && !raw.includes("__decorate") && !raw.includes('"abstract"') &&
+      !raw.includes('"cached"') && !raw.includes('"deleter"') &&
+      !/"op":"(mod|>>>|post\+\+|post--|pre\+\+|pre--)"/.test(raw) &&
+      !/__at|__get|__has|__repeat|__append|__arrayOf|__chars|__truncDiv|sortNumeric|appendVoid|replaceAll/.test(raw) &&
       !/"kind":"lambda"[^}]*"(async|name)":/.test(raw))
     return module;
   const typeParams = new Set<string>();
-  for (const d of module.decls) {
-    if ((d.kind === "fn" || d.kind === "class") && d.typeParams)
-      for (const t of d.typeParams) typeParams.add(t);
-    if (d.kind === "class") for (const m of d.methods)
-      for (const t of m.typeParams ?? []) typeParams.add(t);
-  }
+  const collectTp = (n: unknown): void => {
+    if (Array.isArray(n)) { n.forEach(collectTp); return; }
+    if (n && typeof n === "object") {
+      const o = n as Record<string, unknown>;
+      if (Array.isArray(o.typeParams))
+        for (const t of o.typeParams) if (typeof t === "string") typeParams.add(t);
+      Object.values(o).forEach(collectTp);
+    }
+  };
+  collectTp(module.decls);
   const eraseType = (t: unknown): unknown => {
     if (!t || typeof t !== "object") return t;
     const o = t as Record<string, unknown>;
@@ -853,10 +1365,38 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
     return out;
   };
   let sawGenerics = false, sawNew = false, sawAsync = false, sawBlockLambda = false;
+  let sawMatchType = false;
+  let sawYield = false, sawRest = false, sawDel = false, sawAbstract = false;
   const lowerExprs = <X,>(node: X): X => mapExprs(node, (e) => {
+    if (e.kind === "yield") {
+      sawYield = true;
+      return { kind: "call", callee: { kind: "name", name: "yield" },
+        args: e.value ? [e.value] : [] };
+    }
+    if (e.kind === "call" && e.callee.kind === "name" && e.args[0] &&
+        ["__isSeq", "__isMap", "__hasKey"].includes(e.callee.name)) {
+      // no sequence/mapping type test in the lowered vocabulary: keep
+      // the length/key shape, report the lost type check (T1)
+      sawMatchType = true;
+      if (e.callee.name === "__hasKey")
+        return { kind: "binary", op: "in", left: e.args[1] ?? { kind: "string", value: "" },
+          right: e.args[0] };
+      if (e.callee.name === "__isMap") return { kind: "bool", value: true };
+      return { kind: "binary", op: ">=",
+        left: { kind: "call", callee: { kind: "name", name: "len" }, args: [e.args[0]] },
+        right: { kind: "int", value: 0 } };
+    }
     if (e.kind === "lambda") {
       let lam = e;
+      if (lam.typeParams?.length) {
+        sawGenerics = true;
+        lam = { ...lam, typeParams: undefined, typeParamBounds: undefined };
+      }
       if (lam.async) { sawAsync = true; lam = { ...lam, async: undefined }; }
+      if (lam.generator || lam.accessor) {
+        sawYield = true;
+        lam = { ...lam, generator: undefined, accessor: undefined };
+      }
       if (Array.isArray(lam.body)) {
         if (lam.body.length === 1 && lam.body[0]!.kind === "return")
           lam = { ...lam, body: (lam.body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" } };
@@ -872,6 +1412,15 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       return { kind: "call", callee, args: e.args };
     }
     if (e.kind === "await") { sawAsync = true; return e.expr; }
+    if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "__rest") {
+      sawRest = true; return e.args[0] ?? { kind: "null" };
+    }
+    if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "__del") {
+      sawDel = true;
+      return e.args[0]
+        ? { kind: "binary", op: "=", left: e.args[0], right: { kind: "null" } }
+        : { kind: "null" };
+    }
     if (e.kind === "call" && e.typeArgs?.length) {
       sawGenerics = true;
       const { typeArgs: _drop, ...rest } = e;
@@ -935,8 +1484,9 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       }
       case "throw":
         losses.t2(`${lang}/throw`, "throw not modelled by this preset; value printed");
-        return st.value ? [{ kind: "expr", expr: { kind: "call",
-          callee: { kind: "name", name: "print" }, args: [st.value] } }] : [];
+        return [{ kind: "expr", expr: { kind: "call",
+          callee: { kind: "name", name: "print" },
+          args: [st.value ?? { kind: "string", value: "error" }] } }];
       case "if": return [{ ...st, then: lowerStmts(st.then),
         else: st.else ? lowerStmts(st.else) : undefined }];
       case "while": case "forRange":
@@ -959,22 +1509,40 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
   const markerToDecl = (e: Expr, nameOverride?: string): Decl | null => {
     if (e.kind !== "call") return null;
     const m = markerName(e);
+    if (m === "__class" || m === "__interface") {
+      for (const n of markerNotes(e))
+        losses.t1(n.replace(/^slop T1 ([^:]+):.*$/, "$1"), n);
+    }
     if (m === "__class") {
       const name = nameOverride || strArg(e.args[0]) || "Anonymous";
       losses.t1(`${lang}/nested-class`, `nested class ${name} hoisted to module level`);
+      const tp = markerTypeParams(e);
       return { kind: "class", name, extends: strArg(e.args[1]) || undefined,
+        typeParams: tp.names.length ? tp.names : undefined,
+        typeParamBounds: Object.keys(tp.bounds).length ? tp.bounds : undefined,
         fields: mapMembers(e.args[3]).map((f) => ({
           name: f.name.replace(/^static:/, ""),
           init: f.value.kind === "null" ? undefined : f.value })),
-        methods: mapMembers(e.args[2]).flatMap((mm) =>
-          mm.value.kind === "lambda" ? [{
-            name: mm.name.replace(/^static:/, ""),
+        methods: mapMembers(e.args[2]).flatMap((mm) => {
+          if (mm.value.kind !== "lambda") return [];
+          const k = markerKey(mm.name);
+          return [{
+            name: k.name,
             params: mm.value.params, ret: mm.value.ret,
             body: Array.isArray(mm.value.body) ? mm.value.body
               : [{ kind: "return" as const, value: mm.value.body }],
-            async: mm.value.async, static: mm.name.startsWith("static:"),
-            isConstructor: ["constructor", "__init__"].includes(mm.name),
-          }] : []) };
+            async: mm.value.async, static: k.isStatic || k.isClass,
+            generator: k.generator || mm.value.generator,
+            accessor: k.accessor ?? mm.value.accessor,
+            abstract: k.abstract || undefined,
+            cached: k.cached || undefined,
+            deleter: k.deleter || undefined,
+            classMethod: k.isClass || undefined,
+            typeParams: mm.value.typeParams,
+            typeParamBounds: mm.value.typeParamBounds,
+            isConstructor: ["constructor", "__init__"].includes(k.name),
+          }];
+        }) };
     }
     if (m === "__interface") {
       const name = nameOverride || strArg(e.args[0]);
@@ -992,7 +1560,15 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
     }
     return null;
   };
-  const extractFromStmts = (stmts: Stmt[]): Stmt[] => stmts.map((st) => {
+  const extractFromStmts = (stmts: Stmt[]): Stmt[] => stmts.flatMap((st) => {
+    if (st.kind === "expr" && isMarker(st.expr, "__decorate") && st.expr.kind === "call") {
+      const name = strArg(st.expr.args[0]);
+      const decl = st.expr.args[1]!;
+      const assigns: Stmt[] = [...st.expr.args.slice(2)].reverse().map((d) => ({
+        kind: "assign" as const, target: { kind: "name" as const, name }, op: "=",
+        value: { kind: "call" as const, callee: d, args: [{ kind: "name" as const, name }] } }));
+      return [...extractFromStmts([{ kind: "expr", expr: decl }]), ...assigns];
+    }
     const marker = st.kind === "expr" && markerName(st.expr) &&
         ["__class", "__interface", "__enum"].includes(markerName(st.expr)!)
       ? st.expr : st.kind === "let" && st.init && markerName(st.init) &&
@@ -1001,18 +1577,18 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
     if (marker) {
       const decl = markerToDecl(marker, st.kind === "let" ? st.name : undefined);
       if (decl) extraDecls.push(decl);
-      return { kind: "comment", text: `slop: nested ${markerName(marker)!.slice(2)} hoisted` };
+      return [{ kind: "comment" as const, text: `slop: nested ${markerName(marker)!.slice(2)} hoisted` }];
     }
     switch (st.kind) {
-      case "if": return { ...st, then: extractFromStmts(st.then),
-        else: st.else ? extractFromStmts(st.else) : undefined };
+      case "if": return [{ ...st, then: extractFromStmts(st.then),
+        else: st.else ? extractFromStmts(st.else) : undefined }];
       case "while": case "forRange": case "forEach": case "forC":
-        return { ...st, body: extractFromStmts(st.body) };
-      case "try": return { ...st, body: extractFromStmts(st.body),
+        return [{ ...st, body: extractFromStmts(st.body) }];
+      case "try": return [{ ...st, body: extractFromStmts(st.body),
         catchBody: st.catchBody ? extractFromStmts(st.catchBody) : undefined,
         catches: st.catches?.map((c) => ({ ...c, body: extractFromStmts(c.body) })),
-        finallyBody: st.finallyBody ? extractFromStmts(st.finallyBody) : undefined };
-      default: return st;
+        finallyBody: st.finallyBody ? extractFromStmts(st.finallyBody) : undefined }];
+      default: return [st];
     }
   });
   const extracted = module.decls.map((d) =>
@@ -1024,15 +1600,19 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
   for (const d0 of [...extracted, ...extraDecls]) {
     const d = lowerExprs(eraseType(d0) as Decl);
     if (d.kind === "class") {
+      if (d.typeParams?.length) sawGenerics = true;
       losses.t1(`${lang}/class`, `class ${d.name} lowered to struct + ${d.name}_* functions` +
         (d.extends ? `; inheritance from ${d.extends} dropped` : ""));
       decls.push({ kind: "struct", name: d.name, fields: d.fields, exported: d.exported });
       for (const m of d.methods) {
         if (m.typeParams?.length) sawGenerics = true;
+        if (m.generator || m.accessor) sawYield = true;
+        if (m.abstract || m.cached) sawAbstract = true;
         const isCtor = !!m.isConstructor;
         const body = lowerStmts(m.body);
         decls.push({ kind: "fn",
-          name: isCtor ? `${d.name}_new` : `${d.name}_${m.name}`,
+          name: isCtor ? `${d.name}_new`
+            : `${d.name}_${m.deleter ? "del_" : m.accessor ? `${m.accessor}_` : ""}${m.name}`,
           params: isCtor || m.static ? m.params
             : [{ name: "this", type: T.named(d.name) }, ...m.params],
           ret: isCtor ? T.named(d.name) : m.ret,
@@ -1056,7 +1636,8 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
           exported: d.exported });
     } else if (d.kind === "fn") {
       if (d.typeParams?.length) sawGenerics = true;
-      const { typeParams: _tp, ...rest } = d; // keep async: emitters T2 it themselves
+      if (d.generator) sawYield = true;
+      const { typeParams: _tp, typeParamBounds: _tb, generator: _gen, ...rest } = d; // keep async: emitters T2 it themselves
       decls.push({ ...rest, body: lowerStmts(d.body),
         params: d.params.map(({ optional: _o, variadic: _v, ...p }) => p) });
     } else if (d.kind === "import") {
@@ -1064,21 +1645,104 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       decls.push(rest);
     } else decls.push(d);
   }
-  if (sawGenerics) losses.t1(`${lang}/generics`, "generic type parameters erased");
+  if (sawGenerics) losses.t1(`${lang}/generics`, "generic type parameters and bounds erased");
+  if (sawMatchType) losses.t1(`${lang}/match-pattern`,
+    "match sequence/mapping type check lowered without a type test; a str/dict subject may match a sequence arm");
   if (sawNew) losses.t1(`${lang}/new`, "new X(...) lowered to X_new(...)");
   if (sawAsync) losses.t1(`${lang}/async`, "async/await lowered to synchronous call");
+  if (sawYield) losses.t1(`${lang}/generator`,
+    "generator/accessor lowered: yield becomes yield() call, accessor a plain method");
   if (sawBlockLambda) losses.t1(`${lang}/block-lambda`,
     "multi-statement lambda body kept as block; this preset's lambda may not render it");
+  if (sawRest) losses.t1(`${lang}/rest-pattern`,
+    "object rest lowered to the whole object; named keys not removed");
+  if (sawDel) losses.t1(`${lang}/del`, "del/delete lowered to assigning null");
+  if (sawAbstract) losses.t1(`${lang}/abstract`,
+    "abstract/cached_property lowered to plain method; enforcement/caching lost");
   // remaining nested ternary / spread / optional-chain / forEach key:
   // lower to shapes every preset emits, reported T1 (never silent)
   let sawTernary = false, sawSpread = false, sawOptional = false, sawKey = false;
+  // Canonical constructs (ir.ts) have no verbatim form in most presets:
+  // lower to generic shapes here, exact where the formula is exact
+  // (floored mod / unsigned shift over the target's % and >>), named
+  // T1/T2 where it is not. Never leak __at/sortNumeric/mod verbatim.
+  const sawCanon = new Set<string>();
+  const canon = (key: string, tier: "t1" | "t2", msg: string) => {
+    if (sawCanon.has(key)) return;
+    sawCanon.add(key);
+    losses[tier](`${lang}/${key}`, msg);
+  };
   const lowered = mapExprs({ decls }, (e) => {
+    if (e.kind === "binary" && e.op === "mod") {
+      const pct = (a: Expr, b: Expr): Expr => ({ kind: "binary", op: "%", left: a, right: b });
+      return pct({ kind: "binary", op: "+", left: pct(e.left, e.right), right: e.right }, e.right);
+    }
+    if (e.kind === "binary" && e.op === ">>>") {
+      const pct = (a: Expr, b: Expr): Expr => ({ kind: "binary", op: "%", left: a, right: b });
+      const M: Expr = { kind: "int", value: 4294967296 };
+      return { kind: "binary", op: ">>",
+        left: pct({ kind: "binary", op: "+", left: pct(e.left, M), right: M }, M),
+        right: pct(e.right, { kind: "int", value: 32 }) };
+    }
+    if (e.kind === "binary" && ["post++", "post--", "pre++", "pre--"].includes(e.op)) {
+      canon("incdec", "t2", "increment/decrement expression not modelled by this preset; update dropped");
+      return e.left;
+    }
+    if (e.kind === "call" && e.callee.kind === "name") {
+      const [a, b] = e.args;
+      switch (e.callee.name) {
+        case "__at":
+          // bash/zsh/awk emitters render __at exactly (native negative
+          // subscript / length-relative); keep the canonical form so a
+          // plain TS xs[-1] (undefined) is never conflated with it.
+          if (["bash", "zsh", "awk"].includes(lang)) return undefined;
+          canon("negative-index", "t1", "negative index lowered to plain index; target may not count from the end");
+          return a && b ? { kind: "index", object: a, index: b } : { kind: "null" };
+        case "__get":
+          canon("missing-key", "t1", "missing-key-safe access lowered to plain index; missing key may raise");
+          return a && b ? { kind: "index", object: a, index: b } : { kind: "null" };
+        case "__has":
+          return a && b ? { kind: "binary", op: "in", left: b, right: a } : { kind: "bool", value: false };
+        case "__repeat":
+          // bash/zsh/awk emitters render string repetition exactly
+          // (loop/helper); keep canonical form vs plain numeric *.
+          if (["bash", "zsh", "awk"].includes(lang)) return undefined;
+          canon("repeat", "t1", "sequence repetition lowered to *; target may not repeat sequences");
+          return a && b ? { kind: "binary", op: "*", left: a, right: b } : { kind: "null" };
+        case "__append":
+          canon("append-value", "t1", "append value lowered to concatenation; mutation/aliasing differs");
+          return a ? { kind: "binary", op: "+", left: a,
+            right: { kind: "array", items: e.args.slice(1) } } : { kind: "null" };
+        case "__arrayOf":
+          canon("array-size", "t1", "zero-filled allocation lowered to empty array; size/fill dropped");
+          return { kind: "array", items: [] };
+        case "__chars":
+          canon("chars", "t1", "character list lowered to the string itself");
+          return a ?? { kind: "null" };
+        case "__truncDiv":
+          canon("trunc-div", "t1", "truncating integer division lowered to /; negative operands may floor");
+          return a && b ? { kind: "binary", op: "/", left: a, right: b } : { kind: "null" };
+      }
+    }
+    if (e.kind === "call" && e.callee.kind === "member") {
+      const rename: Record<string, [string, string]> = {
+        sortNumeric: ["sort", "numeric sort lowered to sort; ordering/comparator may differ"],
+        appendVoid: ["append", "append lowered to append; return value may differ"],
+        replaceAll: ["replace", "replace-all lowered to replace; target may replace first occurrence only"],
+      };
+      const r = rename[e.callee.name];
+      if (r && !(e.callee.name === "replaceAll" &&
+          ["bash", "zsh", "nushell"].includes(lang))) {
+        canon(e.callee.name, "t1", r[1]);
+        return { ...e, callee: { ...e.callee, name: r[0] } };
+      }
+    }
     if (e.kind === "ternary") {
       sawTernary = true;
       return { kind: "binary", op: "||",
         left: { kind: "binary", op: "&&", left: e.cond, right: e.then }, right: e.else };
     }
-    if (e.kind === "array" && e.items.some(isSpread)) {
+    if (e.kind === "array" && Array.isArray(e.items) && e.items.some(isSpread)) {
       sawSpread = true;
       const parts: Expr[] = [];
       let run: Expr[] = [];
@@ -1091,11 +1755,11 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       if (run.length) parts.push({ kind: "array", items: run });
       return parts.reduce((a, b): Expr => ({ kind: "binary", op: "+", left: a, right: b }));
     }
-    if (e.kind === "call" && e.args.some(isSpread)) {
+    if (e.kind === "call" && Array.isArray(e.args) && e.args.some(isSpread)) {
       sawSpread = true;
       return { ...e, args: e.args.map((a) => isSpread(a) ? spreadArg(a) : a) };
     }
-    if (e.kind === "map" && e.entries.some(isSpreadEntry)) {
+    if (e.kind === "map" && Array.isArray(e.entries) && e.entries.some(isSpreadEntry)) {
       // {...m, a: 1} -> m + {a: 1} (reported T1) instead of leaking a
       // literal __spread key into targets whose mapLit does not know it
       sawSpread = true;
@@ -1169,11 +1833,64 @@ const sameTarget = (a: Expr, b: Expr) =>
  */
 export function fixAppendStmts(module: Module, mode: "drop-assign" | "assign-bare"): Module {
   return mapStmts(module, (st) => {
-    if (mode === "drop-assign" && st.kind === "assign" && st.op === "=" &&
-        isAppendCall(st.value) && sameTarget(st.target, st.value.callee.object))
-      return { kind: "expr", expr: st.value };
+    if (mode === "drop-assign" && st.kind === "assign" && st.op === "=") {
+      if (isAppendCall(st.value) && sameTarget(st.target, st.value.callee.object))
+        return { kind: "expr", expr: st.value };
+      // Go value-append assigned back to itself: xs = append(xs, v)
+      // is a plain append statement in statement-append languages.
+      const v = st.value;
+      if (v.kind === "call" && v.callee.kind === "name" &&
+          v.callee.name === "__append" && v.args[0] &&
+          sameTarget(st.target, v.args[0]))
+        return { kind: "expr", expr: { kind: "call",
+          callee: { kind: "member", object: v.args[0], name: "appendVoid" },
+          args: v.args.slice(1) } };
+    }
     if (mode === "assign-bare" && st.kind === "expr" && isAppendCall(st.expr))
       return { kind: "assign", target: st.expr.callee.object, op: "=", value: st.expr };
     return st;
   });
+}
+
+/** Statement-position ++/-- desugar (walrus form, see parse.ts) back to
+ *  a plain compound assignment, for targets where an assignment
+ *  expression is not a statement (Go/Rust) or cleaner (TS/Java). */
+export function incdecAssign(e: Expr): Stmt | undefined {
+  if (e.kind === "binary" && ["post++", "post--", "pre++", "pre--"].includes(e.op))
+    return { kind: "assign", target: e.left,
+      op: e.op.endsWith("++") ? "+=" : "-=", value: { kind: "int", value: 1 } };
+  const walrus = (x: Expr): { name: string; op: string } | undefined => {
+    if (x.kind !== "binary" || x.op !== ":=" || x.left.kind !== "name") return undefined;
+    const r = x.right;
+    if (r.kind !== "binary" || (r.op !== "+" && r.op !== "-") ||
+        r.left.kind !== "name" || r.left.name !== x.left.name ||
+        r.right.kind !== "int" || r.right.value !== 1) return undefined;
+    return { name: x.left.name, op: r.op === "+" ? "+=" : "-=" };
+  };
+  const pre = walrus(e);
+  if (pre) return { kind: "assign", target: { kind: "name", name: pre.name },
+    op: pre.op, value: { kind: "int", value: 1 } };
+  if (e.kind === "binary" && (e.op === "-" || e.op === "+") &&
+      e.right.kind === "int" && e.right.value === 1) {
+    const post = walrus(e.left);
+    if (post && ((post.op === "+=" && e.op === "-") || (post.op === "-=" && e.op === "+")))
+      return { kind: "assign", target: { kind: "name", name: post.name },
+        op: post.op, value: { kind: "int", value: 1 } };
+  }
+  return undefined;
+}
+
+const isIntLiteral = (e: Expr): boolean =>
+  e.kind === "int" || (e.kind === "unary" && e.op === "-" && e.expr.kind === "int");
+
+/** Truncating-division sources (Rust/Go/Java/C#): int-literal / int-
+ *  literal is provably integer division (7 / 2 == 3), unlike a bare
+ *  "/" which float targets compute as 3.5. Canonical __truncDiv.
+ *  Non-literal operands keep "/" (type unknown; semantics T1). */
+export function truncIntDivLiterals<T>(node: T): T {
+  return mapExprs(node, (e) =>
+    e.kind === "binary" && e.op === "/" && isIntLiteral(e.left) && isIntLiteral(e.right)
+      ? { kind: "call", callee: { kind: "name", name: "__truncDiv" },
+          args: [e.left, e.right] }
+      : undefined);
 }

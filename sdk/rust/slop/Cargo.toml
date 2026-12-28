@@ -1,0 +1,9 @@
+[package]
+name = "slop-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "std-only slop function registry + JSON-lines stdio server"
+license = "MIT"
+
+[dependencies]
+slop-macros = { path = "../slop-macros" }

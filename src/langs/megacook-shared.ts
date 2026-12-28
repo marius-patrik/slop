@@ -8,7 +8,7 @@ import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
-import { exprStr, indent, stmtStr, type StmtOpts } from "../emit";
+import { exprStr, incdecAssign, indent, stmtStr, type StmtOpts } from "../emit";
 
 export { indent, T };
 export type Once = (tier: "T1" | "T2", construct: string, message: string) => void;
@@ -113,6 +113,8 @@ export function runScans(src: string, scans: Scan[], once: Once): void {
 export type Caps = {
   lang: string; string?: boolean; float?: boolean; map?: boolean;
   lambda?: boolean; null?: boolean; widthNote?: string;
+  /** target has async/await (default: await/async-fn are T2) */
+  async?: boolean;
   /** stmt kinds the target cannot hold, e.g. ["while","forRange"] */
   noStmts?: string[];
 };
@@ -136,9 +138,16 @@ export function scanEmit(module: Module, caps: Caps, losses: Losses): void {
         break;
       case "lambda":
         if (!caps.lambda) once("T2", `${caps.lang}/lambda`, "no closures in target subset");
+        if (o.async && !caps.async)
+          once("T2", `${caps.lang}/async-lambda`, "async lambda has no equivalent in target subset");
         break;
       case "await":
-        once("T2", `${caps.lang}/await`, "no async/await in target subset");
+        if (!caps.async) once("T2", `${caps.lang}/await`, "no async/await in target subset");
+        break;
+      case "class":
+        if (!caps.async && Array.isArray(o.methods) &&
+            (o.methods as Record<string, unknown>[]).some((m) => m.async))
+          once("T2", `${caps.lang}/async-method`, "async method has no equivalent in target subset");
         break;
       case "native":
         if (o.lang !== caps.lang)
@@ -146,7 +155,7 @@ export function scanEmit(module: Module, caps: Caps, losses: Losses): void {
         else once("T1", `${caps.lang}/native-verbatim`, "native block emitted verbatim, not translated");
         break;
       case "fn":
-        if (o.async) once("T2", `${caps.lang}/async-fn`, "async function has no equivalent in target subset");
+        if (o.async && !caps.async) once("T2", `${caps.lang}/async-fn`, "async function has no equivalent in target subset");
         break;
       default:
         if (caps.noStmts?.includes(o.kind as string))
@@ -220,6 +229,8 @@ export type StmtCfg = {
   forEach?: StmtOpts["forEach"];
   comment?: (text: string) => string;
   returnKw?: string;
+  tryStmt?: StmtOpts["tryStmt"];
+  throwStmt?: StmtOpts["throwStmt"];
 };
 export function makeStmts(cfg: StmtCfg): (ss: Stmt[]) => string {
   const brace = (head: string, body: string, els?: string) =>
@@ -234,6 +245,8 @@ export function makeStmts(cfg: StmtCfg): (ss: Stmt[]) => string {
     forEach: cfg.forEach ?? ((s, body) => brace(`for (const ${s.name} of ${cfg.expr(s.iter)})`, body)),
     comment: cfg.comment ?? ((t) => `// ${t}`),
     returnKw: cfg.returnKw,
+    tryStmt: cfg.tryStmt,
+    throwStmt: cfg.throwStmt,
   };
   return (ss) => ss.map((s) => stmtStr(s, opts)).join("\n");
 }
@@ -520,14 +533,164 @@ export class BraceParser {
       p.match(";");
       return [{ kind: "let", name, type, mutable: true, init }];
     }
+    // try/catch/finally: catch (Type name) | catch (name) | catch name |
+    // on Type catch (name) | on Type { } (Dart). Multiple handlers keep
+    // every clause in `catches`; catchName/Type/Body mirror the first.
+    if (p.is("try") && p.peek(1).value === "{") {
+      p.next();
+      const body = this.block();
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      for (;;) {
+        let ctype: string | undefined, cname: string | undefined;
+        if (p.is("on") && p.peek(1).kind === "ident") {
+          p.next(); ctype = p.ident();
+          while (p.is(".") && p.peek(1).kind === "ident") { p.next(); ctype = p.ident(); }
+          if (!p.is("catch") && !p.is("{")) break;
+        }
+        if (p.is("catch")) {
+          p.next();
+          if (p.match("(")) {
+            const words: string[] = [];
+            while (!p.is(")") && !p.eof()) {
+              const t = p.next();
+              if (t.kind === "ident" && !["const", "final"].includes(t.value))
+                words.push(t.value);
+              if (t.value === "&" || t.value === "*") words.pop();
+            }
+            p.expect(")");
+            if (words.length >= 2) { ctype = words[words.length - 2]; cname = words[words.length - 1]; }
+            else if (words.length === 1)
+              if (/^[A-Z]/.test(words[0]!)) ctype = ctype ?? words[0];
+              else cname = words[0];
+          } else if (p.peek().kind === "ident" && p.peek(1).value === "{") {
+            cname = p.ident();
+          }
+        } else if (!ctype) break;
+        const cbody = p.is("{") ? this.block() : this.stmt();
+        catches.push({ name: cname, type: ctype, body: cbody });
+      }
+      let finallyBody: Stmt[] | undefined;
+      if (p.is("finally")) { p.next(); finallyBody = p.is("{") ? this.block() : this.stmt(); }
+      const first = catches[0];
+      return [{ kind: "try", body,
+        catchName: first?.name, catchType: first?.type, catchBody: first?.body,
+        catches: catches.length > 1 ? catches : undefined, finallyBody }];
+    }
+    if (p.is("throw")) {
+      p.next();
+      const value = p.is(";") || p.is("}") ? undefined : this.expr();
+      p.match(";");
+      return [{ kind: "throw", value }];
+    }
+    // nested class/interface/trait/protocol/struct/record ->
+    // canonical __class/__interface marker statement (see ir.ts);
+    // stmtsStr renders it, lowerModule/lowerNestedDecls lower it.
+    if (["class", "interface", "trait", "protocol", "struct", "record"].includes(p.peek().value) &&
+        p.peek(1).kind === "ident" &&
+        ["{", "extends", ":", "(", "<"].includes(p.peek(2).value)) {
+      const kw = p.next().value;
+      const name = p.ident();
+      let extendsName = "";
+      // record Point(int x, int y) / class C(params): params become fields
+      const ctorFields: { name: string; init: Expr | null }[] = [];
+      if (p.is("(")) {
+        for (const prm of this.params("colon"))
+          ctorFields.push({ name: prm.name, init: prm.default ?? null });
+      }
+      while (!p.is("{") && !p.is(";") && !p.eof()) {
+        if ((p.is("extends") || p.is(":")) && p.peek(1).kind === "ident") {
+          p.next(); extendsName = p.ident();
+        } else if (p.is("<")) { // generic params/args: skip balanced-ish
+          let depth = 0;
+          do { const v = p.next().value; if (v === "<") depth++; else if (v === ">") depth--; }
+          while (depth > 0 && !p.eof());
+        } else p.next();
+      }
+      const methods: { key: Expr; value: Expr }[] = [];
+      const fields: { key: Expr; value: Expr }[] = ctorFields.map((f) => ({
+        key: { kind: "string" as const, value: f.name },
+        value: f.init ?? { kind: "null" as const } }));
+      const fieldTypes: { key: Expr; value: Expr }[] = [];
+      if (p.match(";")) { /* bodiless record/struct */ }
+      else if (p.is("{")) {
+        p.next();
+        while (!p.is("}") && !p.eof()) {
+          if (p.match(";") || p.match(",")) continue;
+          let isStatic = false, isAsync = false;
+          while (["public", "private", "protected", "static", "abstract",
+                  "final", "override", "readonly", "pub", "virtual",
+                  "async", "sealed", "late", "external"].includes(p.peek().value)) {
+            const m = p.next().value;
+            if (m === "static") isStatic = true;
+            if (m === "async") isAsync = true;
+          }
+          if (p.is("}") || p.eof()) break;
+          if (p.peek().kind !== "ident") { p.next(); continue; }
+          // member head: [Type] name | name, then ( = method, else field
+          const save = p.pos;
+          let mname = p.ident();
+          let mtype: Type | undefined;
+          if (p.peek().kind === "ident" &&
+              ["(", ":", "=", ";", ","].includes(p.peek(1).value)) {
+            // type-first: `int area()` / `int x;`
+            mtype = this.cfg.types[mname] ?? T.named(mname);
+            mname = p.ident();
+          }
+          if (p.is("(")) {
+            let params: Param[];
+            const psave = p.pos;
+            try { params = this.params("colon"); }
+            catch { p.pos = psave; params = this.params("type-first"); }
+            let ret = mtype;
+            if (p.match(":") || p.match("->")) ret = this.type();
+            if (p.is("async")) p.next(); // Dart: f() async { }
+            let mbody: Stmt[] = [];
+            if (p.is("{")) mbody = this.block();
+            else if (p.match("=>") || p.match("=")) {
+              mbody = [{ kind: "return", value: this.expr() }]; p.match(";");
+            } else p.match(";");
+            methods.push({
+              key: { kind: "string", value: isStatic ? `static:${mname}` : mname },
+              value: { kind: "lambda", params, ret, body: mbody,
+                async: isAsync || undefined } });
+          } else {
+            if (p.match(":")) mtype = this.type();
+            let init: Expr = { kind: "null" };
+            if (p.match("=")) init = this.expr();
+            p.match(";"); p.match(",");
+            fields.push({ key: { kind: "string", value: mname }, value: init });
+            fieldTypes.push({ key: { kind: "string", value: mname },
+              value: mtype ? { kind: "string", value: mtype.kind === "named" ? mtype.name : mtype.kind }
+                           : { kind: "null" } });
+            void save;
+          }
+        }
+        p.expect("}");
+      }
+      p.match(";");
+      const isIface = ["interface", "trait", "protocol"].includes(kw);
+      this.once("T1", `${cfg.lang}/nested-${kw}`,
+        `nested ${kw} ${name} lifted as a marker declaration`);
+      return [{ kind: "expr", expr: { kind: "call",
+        callee: { kind: "name", name: isIface ? "__interface" : "__class" },
+        args: isIface
+          ? [{ kind: "string", value: name }, { kind: "string", value: extendsName },
+             { kind: "map", entries: fieldTypes }, { kind: "map", entries: methods }]
+          : [{ kind: "string", value: name }, { kind: "string", value: extendsName },
+             { kind: "map", entries: methods }, { kind: "map", entries: fields }] } }];
+    }
     // nested def: fn/fun/function/def name(params) [: ret] { body }
     //   -> let name = lambda(params, body)  (IR has no nested fn stmt)
-    if (["fn", "fun", "function", "def"].includes(p.peek().value) &&
-        p.peek(1).kind === "ident" && p.peek(2).value === "(") {
+    if ((["fn", "fun", "function", "def"].includes(p.peek().value) &&
+        p.peek(1).kind === "ident" && p.peek(2).value === "(") ||
+        (p.is("async") && ["fn", "fun", "function", "def"].includes(p.peek(1).value) &&
+        p.peek(2).kind === "ident" && p.peek(3).value === "(")) {
+      const isAsync = p.match("async");
       p.next();
       const name = p.ident();
       const params = this.params("colon");
-      if (p.match(":") || p.match("->")) this.type();
+      let ret: Type | undefined;
+      if (p.match(":") || p.match("->")) ret = this.type();
       let body: Stmt[];
       if (p.is("{")) body = this.block();
       else if (p.match("=>") || p.match("=")) {
@@ -537,7 +700,7 @@ export class BraceParser {
       this.once("T1", `${cfg.lang}/nested-def`,
         `nested def ${name} lifted as a lambda binding`);
       return [{ kind: "let", name, mutable: true,
-        init: { kind: "lambda", params, body } }];
+        init: { kind: "lambda", params, ret, body, async: isAsync || undefined } }];
     }
     // nested enum: enum Name { A, B = 4, C } -> let Name_A = 0; ...
     if (p.is("enum") && p.peek(1).kind === "ident" && p.peek(2).value === "{") {
@@ -584,7 +747,7 @@ export class BraceParser {
         : [{ kind: "assign", target: e, op: "=", value }];
     }
     p.match(";");
-    return [{ kind: "expr", expr: e }];
+    return [incdecAssign(e) ?? { kind: "expr", expr: e }];
   }
 }
 // ------------------------------------------------- nested decl lowering
@@ -744,6 +907,7 @@ export function lowerNestedDecls(module0: Module, lang: string,
         case "try":
           return { ...s, body: rwStmts(s.body, new Map(env)),
             catchBody: s.catchBody ? rwStmts(s.catchBody, new Map(env)) : undefined,
+            catches: s.catches?.map((c) => ({ ...c, body: rwStmts(c.body, new Map(env)) })),
             finallyBody: s.finallyBody ? rwStmts(s.finallyBody, new Map(env)) : undefined };
         default: return s;
       }
@@ -793,7 +957,7 @@ export function lowerNestedDecls(module0: Module, lang: string,
         if (m.isConstructor) {
           hasCtor = true;
           decls.push({ kind: "fn", name: `${d.name}_new`, params: m.params,
-            ret: T.named(d.name), exported: d.exported,
+            ret: T.named(d.name), exported: d.exported, async: m.async,
             body: [
               { kind: "let", name: "this", type: T.named(d.name), mutable: true,
                 init: reprExpr(d.name, d.fields.map((f) =>
@@ -806,7 +970,7 @@ export function lowerNestedDecls(module0: Module, lang: string,
             once("T1", `${lang}/interface`,
               `method ${d.name}.${m.name} has no body; stub returns 0`);
           decls.push({ kind: "fn", name: `${d.name}_${m.name}`,
-            exported: d.exported,
+            exported: d.exported, async: m.async,
             params: m.static ? m.params
               : [{ name: "this", type: T.named(d.name) }, ...m.params],
             ret: m.ret,
@@ -899,6 +1063,7 @@ export function expandCompoundAssign(module0: Module,
       case "try":
         return { ...s, body: rwStmts(s.body),
           catchBody: s.catchBody ? rwStmts(s.catchBody) : undefined,
+          catches: s.catches?.map((c) => ({ ...c, body: rwStmts(c.body) })),
           finallyBody: s.finallyBody ? rwStmts(s.finallyBody) : undefined };
       default: return s;
     }
@@ -971,6 +1136,7 @@ export function stubUnsupported(module0: Module, lang: string,
       case "try":
         return { ...s, body: rwStmts(s.body),
           catchBody: s.catchBody ? rwStmts(s.catchBody) : undefined,
+          catches: s.catches?.map((c) => ({ ...c, body: rwStmts(c.body) })),
           finallyBody: s.finallyBody ? rwStmts(s.finallyBody) : undefined };
       default: return s;
     }
@@ -1050,7 +1216,7 @@ export function hoistBlockLambdas(module0: Module, lang: string,
         const fname = `lambda_${counter++}`;
         globals.add(fname);
         hoisted.push({ kind: "fn", name: fname, params: e.params,
-          ret: e.ret, body });
+          ret: e.ret, body, async: e.async });
         once("T1", `${lang}/lambda-block`,
           "block lambda hoisted to a top-level function");
         return { kind: "name", name: fname };
@@ -1093,6 +1259,7 @@ export function hoistBlockLambdas(module0: Module, lang: string,
       case "try":
         return { ...s, body: rwStmts(s.body),
           catchBody: s.catchBody ? rwStmts(s.catchBody) : undefined,
+          catches: s.catches?.map((c) => ({ ...c, body: rwStmts(c.body) })),
           finallyBody: s.finallyBody ? rwStmts(s.finallyBody) : undefined };
       default: return s;
     }
@@ -1104,5 +1271,95 @@ export function hoistBlockLambdas(module0: Module, lang: string,
     : d.kind === "const" ? { ...d, value: rwExpr(d.value) }
     : d);
   return { ...module, decls: [...decls, ...hoisted] };
+}
+/** Interface-shaped class decl: no constructor/static, every method a
+ * bodiless signature. This is the IR convention for interface/trait/
+ * protocol (fields = property signatures); emitters with a native
+ * interface form render it as one instead of a class with empty bodies. */
+export function isInterfaceClass(d: Decl): d is Extract<Decl, { kind: "class" }> {
+  return d.kind === "class" && d.methods.length > 0 &&
+    d.methods.every((m) => m.body.length === 0 && !m.isConstructor && !m.static);
+}
+
+/** Top-level enum with explicit values. IR enum variants carry no
+ * values, so non-ordinal values are preserved as `Name_Variant` consts
+ * alongside the enum decl (T1, never silently dropped); ordinal enums
+ * (absent values, or 0,1,2,...) stay a plain enum decl. */
+export function enumValueDecls(
+  name: string,
+  variants: { name: string; value?: Expr }[],
+  lang: string, losses: Losses, exported?: boolean,
+): Decl[] {
+  const ordinal = variants.every((v, i) =>
+    !v.value || (v.value.kind === "int" && v.value.value === i));
+  const decl: Decl = { kind: "enum", name,
+    variants: variants.map((v) => v.name), exported };
+  if (ordinal) return [decl];
+  makeOnce(losses)("T1", `${lang}/enum-value`,
+    `enum ${name} explicit values preserved as ${name}_* consts; ` +
+    `the enum decl itself is ordinal in IR`);
+  return [decl, ...variants.flatMap((v): Decl[] => v.value
+    ? [{ kind: "const", name: `${name}_${v.name}`, value: v.value, exported }]
+    : [])];
+}
+/** Decl -> canonical nested-decl marker call (see ir.ts), for presets
+ * whose statement parser meets a type declaration inside a body. */
+export function declToMarker(d: Decl): Expr {
+  const str = (value: string): Expr => ({ kind: "string", value });
+  if (d.kind === "enum")
+    return { kind: "call", callee: { kind: "name", name: "__enum" },
+      args: [str(d.name), { kind: "map", entries: d.variants.map((v) => ({
+        key: str(v), value: { kind: "null" } as Expr })) }] };
+  if (d.kind === "struct")
+    return { kind: "call", callee: { kind: "name", name: "__class" },
+      args: [str(d.name), str(""), { kind: "map", entries: [] },
+        { kind: "map", entries: d.fields.map((f) => ({
+          key: str(f.name), value: { kind: "null" } as Expr })) }] };
+  if (isInterfaceClass(d))
+    return { kind: "call", callee: { kind: "name", name: "__interface" },
+      args: [str(d.name), str(d.extends ?? ""),
+        { kind: "map", entries: d.fields.map((f) => ({ key: str(f.name),
+          value: f.type ? str(f.type.kind === "named" ? f.type.name : f.type.kind)
+                         : { kind: "null" } as Expr })) },
+        { kind: "map", entries: d.methods.map((m) => ({ key: str(m.name),
+          value: { kind: "lambda", params: m.params, ret: m.ret, body: [] } as Expr })) }] };
+  if (d.kind === "class")
+    return { kind: "call", callee: { kind: "name", name: "__class" },
+      args: [str(d.name), str(d.extends ?? ""),
+        { kind: "map", entries: d.methods.map((m) => ({
+          key: str(m.static ? `static:${m.name}` : m.name),
+          value: { kind: "lambda", params: m.params, ret: m.ret, body: m.body,
+            async: m.async } as Expr })) },
+        { kind: "map", entries: d.fields.map((f) => ({
+          key: str(f.name), value: f.init ?? { kind: "null" } as Expr })) }] };
+  return { kind: "null" };
+}
+/** Parsed nested-decl marker (__class/__interface/__enum), or null.
+ * Own-emitter presets must render this instead of leaking the marker. */
+export type MarkerInfo = {
+  kind: "class" | "interface" | "enum"; name: string; extends?: string;
+  methods: { name: string; static?: boolean;
+    lambda: Extract<Expr, { kind: "lambda" }> }[];
+  fields: { name: string; value: Expr }[];
+  variants: { name: string; value: Expr }[];
+};
+export function markerInfo(e: Expr | undefined): MarkerInfo | null {
+  if (!e || e.kind !== "call" || e.callee.kind !== "name") return null;
+  const m = e.callee.name;
+  if (!["__class", "__interface", "__enum"].includes(m)) return null;
+  const str = (x?: Expr) => x?.kind === "string" ? x.value : "";
+  const entries = (x?: Expr) => x?.kind === "map" ? x.entries : [];
+  const name = str(e.args[0]);
+  if (m === "__enum") return { kind: "enum", name, methods: [], fields: [],
+    variants: entries(e.args[1]).map((en) => ({ name: str(en.key), value: en.value })) };
+  const methods = entries(m === "__interface" ? e.args[3] : e.args[2])
+    .flatMap((en) => en.value.kind === "lambda" ? [{
+      name: str(en.key).replace(/^static:/, ""),
+      static: str(en.key).startsWith("static:"),
+      lambda: en.value as Extract<Expr, { kind: "lambda" }> }] : []);
+  const fields = entries(m === "__interface" ? e.args[2] : e.args[3])
+    .map((en) => ({ name: str(en.key), value: en.value }));
+  return { kind: m === "__interface" ? "interface" : "class", name,
+    extends: str(e.args[1]) || undefined, methods, fields, variants: [] };
 }
 export type { Decl, Expr, Module, Param, Stmt, Type };

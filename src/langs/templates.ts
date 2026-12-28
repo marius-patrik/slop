@@ -14,6 +14,18 @@
 //   blocks. Script/style/frontmatter/code blocks are raw nodes: verbatim
 //   same-format, T2 cross-format. Filters: a known alias table crosses
 //   (upper/upcase/upper_case...); unknown filters refuse cross-format.
+// Code -> template (megacook5): code decls embed per engine, never silent.
+//   Host-code engines (EJS/ERB/Blade/Razor/Pug/Haml/Slim/Astro/Svelte/Vue)
+//   get real host functions/classes/try in their code block/frontmatter/
+//   script; FreeMarker/XSLT get value-returning <#function>/xsl:function;
+//   Jinja/Twig/Nunjucks/Smarty/Velocity/Thymeleaf get render-returning
+//   macros/fragments (return = rendered text; arithmetic on a macro
+//   result refuses T2 fn-value); Liquid/Mustache/Handlebars have no
+//   definable form: comment-preserved + T2. Top-level code (_main)
+//   inlines as the render body (print = output); Astro/Svelte/Vue run it
+//   in script accumulating __slop_out. Anything outside the definable
+//   subset (while/try/throw/break/class/assign-target/... per engine)
+//   is a named T2, with the construct comment-preserved where dropped.
 //   Expression dialects are parsed per host (python/php/js/ruby/java/
 //   csharp/OGNL/XPath...) into canonical ops; constructs a target cannot
 //   express (arithmetic in Mustache, helpers in Mustache, assignment in
@@ -23,13 +35,15 @@
 //   astro/svelte/vue, off for liquid/smarty/velocity/freemarker (all are
 //   config-dependent in reality; the output node's `escaped` flag is
 //   explicit and emitters use the target's raw/escaped form to keep it).
-import type { Decl, Expr, Module, Param } from "../ir";
+import type { Decl, Expr, Method, Module, Param, Stmt } from "../ir";
 import { Losses } from "../loss";
 import { definePreset, type Semantics } from "../preset";
 import {
   isTemplateMarker, normalizeNodes, templateDecls,
   type TplFilter, type TplNode,
 } from "../template-ir";
+import { isDocMarker } from "../doc-ir";
+import { docBlocksToHtmlFragment } from "./markup";
 
 // ------------------------------------------------------------------ config
 const SEM = {
@@ -93,7 +107,7 @@ type Tok = { kind: "num" | "str" | "interp" | "ident" | "punct"; value: string;
 
 const PUNCTS = ["===", "!==", "...", "**=", "->", "=>", "==", "!=", "<=", ">=",
   "&&", "||", "+=", "-=", "*=", "/=", "%=", "++", "--", "**", "//", "::",
-  "..", "?.", "??", ":=", "<<", ">>", "(", ")", "{", "}", "[", "]", ";", ",",
+  "..", "?->", "?.", "&.", "??", ":=", "<<", ">>", "(", ")", "{", "}", "[", "]", ";", ",",
   ":", ".", "?", "+", "-", "*", "/", "%", "<", ">", "=", "!", "&", "|", "^",
   "~", "@", "#", "$", "\\"];
 
@@ -278,6 +292,30 @@ class ExprParser {
           this.next(); test = `${test}-with`;
         }
         if (test === "same" && this.is("as")) { this.next(); test = "same-as"; }
+        if (test === "sameas") test = "same-as";
+        if (test === "divisible" && this.is("by")) {
+          this.next(); test = "divisible-by";
+        }
+        if (test === "divisibleby") test = "divisible-by";
+        // Smarty arithmetic tests: is div by N / is even [by N] / is odd
+        if (this.lang === "smarty" &&
+            (test === "div" || test === "even" || test === "odd")) {
+          let by: Expr = { kind: "int", value: 2 };
+          let hasBy = false;
+          if (this.is("by")) { this.next(); by = this.parseCmp(); hasBy = true; }
+          const quotient: Expr = hasBy && test !== "div"
+            ? { kind: "binary", op: "/", left: l, right: by } : l;
+          const mod: Expr = { kind: "binary", op: "%",
+            left: quotient, right: { kind: "int", value: 2 } };
+          const base: Expr = test === "div"
+            ? { kind: "binary", op: "==",
+                left: { kind: "binary", op: "%", left: l, right: by },
+                right: { kind: "int", value: 0 } }
+            : { kind: "binary", op: test === "even" ? "==" : "!=",
+                left: mod, right: { kind: "int", value: 0 } };
+          l = neg ? { kind: "unary", op: "!", expr: base } : base;
+          continue;
+        }
         const arg = this.startsExpr() ? this.parseCmp() : null;
         l = arg
           ? { kind: "binary", op: `${neg ? "is-not" : "is"}:${test}`, left: l, right: arg }
@@ -289,6 +327,38 @@ class ExprParser {
         this.next(); this.next();
         l = { kind: "unary", op: "!",
           expr: { kind: "binary", op: "in", left: l, right: this.parseCmp() } };
+        continue;
+      }
+      // twig: matches / starts with / ends with / has some|every / b-and...
+      if (this.is("matches") || this.is("starts") || this.is("ends") ||
+          this.is("has")) {
+        const w = this.next().value;
+        if ((w === "starts" || w === "ends") && this.is("with")) {
+          this.next();
+          l = { kind: "binary", op: `${w}-with`, left: l,
+            right: this.parseCmp() };
+          continue;
+        }
+        if (w === "has" && (this.is("some") || this.is("every"))) {
+          const which = this.next().value;
+          l = { kind: "binary", op: `has-${which}`, left: l,
+            right: this.parseCmp() };
+          continue;
+        }
+        if (w === "matches") {
+          l = { kind: "binary", op: "matches", left: l,
+            right: this.parseCmp() };
+          continue;
+        }
+        throw new Error(`${this.lang}: unexpected "${w}" in expression`);
+      }
+      if (this.is("b") && this.peek(1).value === "-" &&
+          ["and", "or", "xor"].includes(this.peek(2).value)) {
+        this.next(); this.next();
+        const which = this.next().value;
+        l = { kind: "binary",
+          op: which === "and" ? "&" : which === "or" ? "|" : "^",
+          left: l, right: this.parseCmp() };
         continue;
       }
       const raw = this.peek().value;
@@ -388,17 +458,20 @@ class ExprParser {
         e = { kind: "call", callee: e, args };
         continue;
       }
-      if (this.is(".") || this.is("?.") || ((this.o.php || this.o.dollar) && this.is("->"))) {
+      if (this.is(".") || this.is("?.") || this.is("&.") || this.is("?->") ||
+          ((this.o.php || this.o.dollar) && this.is("->"))) {
         // php: $a.b is concat of $a and constant b is invalid php; member
         // access in php is ->, so "." here is concat unless smarty-style
         if (this.o.php && this.is(".")) return e;
+        const optional = this.is("?.") || this.is("&.") || this.is("?->");
         this.next();
         if (this.peek().kind === "num") {
           const idx = this.next().value;
           e = { kind: "index", object: e,
             index: { kind: "int", value: parseInt(idx) } };
         } else {
-          e = { kind: "member", object: e, name: this.ident() };
+          e = { kind: "member", object: e, name: this.ident(),
+            ...(optional ? { optional: true } : {}) };
         }
         continue;
       }
@@ -438,10 +511,23 @@ class ExprParser {
       if (this.o.filters === "pipe" || this.o.filters === "colon") {
         if (this.is("|") && this.peek(1).value !== "|") {
           this.next();
-          const name = this.ident();
+          const atMod = this.lang === "smarty" && this.match("@");
+          const name = (atMod ? "@" : "") + this.ident();
           const args: Expr[] = [];
           if (this.o.filters === "colon" && this.match(":")) {
-            do { args.push(this.parseAdd()); } while (this.match(","));
+            // Liquid: | filter: a, b | next — args are plain values and
+            // must not swallow the next filter in the chain.
+            // Smarty: |modifier:a:b — colon separates the arguments.
+            const saved = this.o;
+            this.o = { ...saved, filters: null };
+            try {
+              if (this.lang === "smarty") {
+                args.push(this.parseAdd());
+                while (this.match(":")) args.push(this.parseAdd());
+              } else {
+                do { args.push(this.parseAdd()); } while (this.match(","));
+              }
+            } finally { this.o = saved; }
           } else if (this.match("(")) {
             if (!this.is(")")) {
               do {
@@ -461,6 +547,13 @@ class ExprParser {
             args: [e, ...args] };
           continue;
         }
+      }
+      if (this.o.filters === "builtin" && this.is("??")) {
+        // freemarker existence: expr?? (exists and not null)
+        this.next();
+        e = { kind: "binary", op: "is:defined", left: e,
+          right: { kind: "bool", value: true } };
+        continue;
       }
       if (this.o.filters === "builtin" && this.is("?") &&
           this.peek(1).kind === "ident") {
@@ -664,23 +757,90 @@ function parseExprSrc(src: string, dialect: string, o?: ExprOpts): Expr {
   return e;
 }
 
+/** Date format token conversion between strftime (%Y-%m-%d, Liquid/
+ *  Smarty/Ruby) and PHP date() (Y-m-d, Twig) spellings. Canonical
+ *  filter-arg form is strftime. Unknown tokens pass through. */
+const DATE_TOKENS: [string, string][] = [
+  ["%Y", "Y"], ["%y", "y"], ["%m", "m"], ["%-m", "n"], ["%d", "d"],
+  ["%-d", "j"], ["%H", "H"], ["%I", "h"], ["%M", "i"], ["%S", "s"],
+  ["%p", "A"], ["%A", "l"], ["%a", "D"], ["%B", "F"], ["%b", "M"],
+  ["%j", "z"], ["%U", "W"], ["%w", "w"], ["%e", "j"], ["%k", "G"],
+  ["%l", "g"], ["%P", "a"], ["%%", "%"],
+];
+function convertDateFormat(fmt: string, to: "php" | "strftime"): string {
+  let out = fmt;
+  if (to === "php") {
+    for (const [s, p] of DATE_TOKENS) out = out.split(s).join(`\u0001${p}`);
+    return out.replace(/\u0001/g, "");
+  }
+  // php -> strftime: only convert bare format letters; escaped \x stays
+  const rev = new Map(DATE_TOKENS.map(([s, p]) => [p, s]));
+  return out.replace(/\\(.)|([YymndjHhisaAlDFzWwGg%])/g,
+    (_m, esc: string | undefined, ch: string | undefined) =>
+      esc !== undefined ? esc : (rev.get(ch!) ?? ch!));
+}
+
 /** Canonicalise loop-metadata spellings to member(loop, index|index0|
- *  first|last|length|key) so emitters can rewrite per target. */
+ *  revindex|revindex0|first|last|length|key|depth|depth0|hasNext),
+ *  parent-block references to a $super call, and dialect-specific
+ *  filter spellings (slice variants, date formats) so emitters can
+ *  rewrite per target instead of silently emitting the wrong name. */
 function canonicalizeLoopMeta(e: Expr, dialect: string): Expr {
   const meta = (name: string): Expr =>
     ({ kind: "member", object: { kind: "name", name: "loop" }, name });
+  const superCall: Expr = { kind: "call",
+    callee: { kind: "name", name: "$super" }, args: [] };
   return mapExpr(e, (x) => {
-    if (x.kind === "call" && x.callee.kind === "name" &&
-        x.callee.name.startsWith("$filter:")) {
-      const f = x.callee.name.slice(8);
-      const m = f === "counter" ? "index" : f === "index" ? "index0"
-        : f === "is_first" ? "first" : f === "is_last" ? "last" : null;
-      if (m && dialect === "freemarker") return meta(m);
+    if (x.kind === "call" && x.callee.kind === "name") {
+      const callee = x.callee.name;
+      // {{ super() }} jinja/nunjucks, {{ parent() }} twig
+      if (x.args.length === 0 &&
+          ((callee === "super" &&
+            (dialect === "jinja" || dialect === "nunjucks")) ||
+           (callee === "parent" && dialect === "twig")))
+        return superCall;
+      if (callee.startsWith("$filter:")) {
+        const f = callee.slice(8);
+        const m = f === "counter" ? "index" : f === "index" ? "index0"
+          : f === "is_first" ? "first" : f === "is_last" ? "last"
+          : f === "has_next" ? "hasNext" : null;
+        if (m && dialect === "freemarker") return meta(m);
+        // slice means different things per dialect; canonicalise:
+        //   slice       start,length   (liquid/twig)
+        //   slice_range start,end      (nunjucks)
+        //   slice_parts count[,fill]   (jinja)
+        let renamed: string | null = null;
+        if (f === "slice")
+          renamed = dialect === "jinja" ? "slice_parts"
+            : dialect === "nunjucks" ? "slice_range" : "slice";
+        else if (f === "date" && dialect === "twig" &&
+                 x.args[1]?.kind === "string")
+          return { ...x, args: [x.args[0]!,
+            { kind: "string" as const,
+              value: convertDateFormat(
+                (x.args[1] as Extract<Expr, { kind: "string" }>).value,
+                "strftime") },
+            ...x.args.slice(2)] };
+        if (renamed && renamed !== f)
+          return { ...x,
+            callee: { kind: "name" as const, name: `$filter:${renamed}` } };
+        return null;
+      }
       return null;
     }
+    // {$smarty.block.parent}
+    if (x.kind === "member" && x.name === "parent" &&
+        x.object.kind === "member" && x.object.name === "block" &&
+        x.object.object.kind === "name" &&
+        x.object.object.name === "smarty")
+      return superCall;
     if (x.kind !== "member" || x.object.kind !== "name") return null;
     const root = x.object.name, prop = x.name;
-    if (root === "forloop") return meta(prop);
+    if (root === "forloop") {
+      const m = prop === "rindex" ? "revindex"
+        : prop === "rindex0" ? "revindex0" : prop;
+      return meta(m);
+    }
     if (root === "foreach" && dialect === "velocity") {
       const m = prop === "count" ? "index" : prop === "index" ? "index0"
         : prop === "first" ? "first" : prop === "last" ? "last"
@@ -689,13 +849,15 @@ function canonicalizeLoopMeta(e: Expr, dialect: string): Expr {
     }
     if (root === "loop" && (dialect === "php" || dialect === "smarty")) {
       const m = prop === "iteration" ? "index" : prop === "index" ? "index0"
-        : prop === "count" ? "length" : prop;
+        : prop === "count" ? "length"
+        : prop === "remaining" ? "revindex0" : prop;
       return meta(m);
     }
     if (prop.startsWith("@") && dialect === "smarty") {
       const m = prop === "@iteration" ? "index" : prop === "@index" ? "index0"
         : prop === "@total" ? "length" : prop === "@first" ? "first"
-        : prop === "@last" ? "last" : prop === "@key" ? "key" : null;
+        : prop === "@last" ? "last" : prop === "@key" ? "key"
+        : prop === "@show" ? "show" : null;
       return m ? meta(m) : null;
     }
     return null;
@@ -742,6 +904,8 @@ const FILTER_ALIASES: Record<string, string> = {
   striptags: "strip_tags", nl2br: "linebreaksbr",
   wrap: "wordwrap", titlecase: "title", html: "escape",
   strip_html: "strip_tags", uniq: "unique",
+  date_format: "date", count_words: "wordcount", cat: "append",
+  merge: "concat", chunk: "batch",
 };
 const canonicalFilter = (n: string): string => FILTER_ALIASES[n] ?? n;
 
@@ -756,7 +920,7 @@ const FILTER_SPELLING: Record<string, Record<string, string>> = {
     strip_tags: "striptags", indent: "indent", center: "center", list: "list",
     unique: "unique", select: "select", reject: "reject", map: "map",
     groupby: "groupby", sum: "sum", min: "min", max: "max", batch: "batch",
-    slice: "slice", dictsort: "dictsort", filesizeformat: "filesizeformat",
+    slice_parts: "slice", dictsort: "dictsort", filesizeformat: "filesizeformat",
     format: "format", pprint: "pprint", random: "random", urlize: "urlize",
     wordwrap: "wordwrap", xmlattr: "xmlattr", linebreaksbr: "linebreaksbr",
     attr: "attr", selectattr: "selectattr", rejectattr: "rejectattr" },
@@ -764,7 +928,7 @@ const FILTER_SPELLING: Record<string, Record<string, string>> = {
     length: "length", join: "join", default: "default", replace: "replace",
     trim: "trim", first: "first", last: "last", reverse: "reverse", sort: "sort",
     keys: "keys", date: "date", urlencode: "url_encode", truncate: "truncate",
-    wordcount: "wordwrap", round: "round", abs: "abs", escape: "e", raw: "raw",
+    concat: "merge", round: "round", abs: "abs", escape: "e", raw: "raw",
     json: "json_encode", strip_tags: "striptags", indent: "indent",
     number_format: "number_format", slice: "slice", split: "split",
     merge: "merge", filter: "filter", map: "map", reduce: "reduce",
@@ -779,7 +943,7 @@ const FILTER_SPELLING: Record<string, Record<string, string>> = {
     raw: "safe", json: "dump", indent: "indent", center: "center",
     groupby: "groupby", list: "list", random: "random", striptags: "striptags",
     urlize: "urlize", wordwrap: "wordwrap", dictsort: "dictsort",
-    batch: "batch", slice: "slice", sum: "sum", select: "select",
+    batch: "batch", slice_range: "slice", sum: "sum", select: "select",
     reject: "reject", selectattr: "selectattr", rejectattr: "rejectattr",
     string: "string" },
   liquid: { upper: "upcase", lower: "downcase", capitalize: "capitalize",
@@ -788,6 +952,7 @@ const FILTER_SPELLING: Record<string, Record<string, string>> = {
     sort: "sort", date: "date", urlencode: "url_encode", truncate: "truncate",
     escape: "escape", strip_tags: "strip_html", abs: "abs", round: "round",
     append: "append", prepend: "prepend", remove: "remove", split: "split",
+    concat: "concat",
     map: "map", where: "where", uniq: "uniq", compact: "compact",
     newline_to_br: "newline_to_br", money: "money", handle: "handle",
     img_url: "img_url", asset_url: "asset_url", t: "t",
@@ -828,7 +993,7 @@ const FILTER_SPELLING: Record<string, Record<string, string>> = {
     date: "date_format", truncate: "truncate", escape: "escape",
     raw: "nofilter", wordwrap: "wordwrap", indent: "indent",
     strip_tags: "strip_tags", nl2br: "nl2br", regex_replace: "regex_replace",
-    cat: "cat", count_words: "count_words", count_characters: "count_characters",
+    append: "cat", wordcount: "count_words", count_characters: "count_characters",
     round: "round", abs: "abs", spacify: "spacify",
     string_format: "string_format", strip: "strip",
     count_paragraphs: "count_paragraphs", count_sentences: "count_sentences" },
@@ -865,7 +1030,9 @@ const ESCAPE_FILTERS = new Set(["escape", "raw"]);
 
 // ---------------------------------------------------------- expression emit
 type Scope = { name?: string; keyName?: string; iter: Expr; indexName: string };
-type EmitCtx = { cfg: Cfg; losses: Losses; scopes: Scope[] };
+type EmitCtx = { cfg: Cfg; losses: Losses; scopes: Scope[];
+  /** code-embed context when emitting code decls (lambda block bodies) */
+  code?: CodeCtx };
 
 const isCallTo = (e: Expr, name: string): boolean =>
   e.kind === "call" && e.callee.kind === "name" && e.callee.name === name;
@@ -879,66 +1046,135 @@ function rewriteExpr(e: Expr, ctx: EmitCtx): Expr {
     const scope = ctx.scopes[ctx.scopes.length - 1];
     const name = (n: string): Expr => ({ kind: "name", name: n });
     const member = (o: Expr, n: string): Expr => ({ kind: "member", object: o, name: n });
+    const int = (value: number): Expr => ({ kind: "int", value });
+    const bin = (op: string, left: Expr, right: Expr): Expr =>
+      ({ kind: "binary", op, left, right });
+    const t2meta = (): Expr => {
+      ctx.losses.t2(`${lang}/loop-${meta}`,
+        `loop.${meta} has no ${ctx.cfg.name} equivalent`);
+      return e;
+    };
+    // length of the iterated collection, in target spelling
+    const iterLen = (): Expr | null => {
+      if (!scope) return null;
+      if (lang === "freemarker")
+        return { kind: "call",
+          callee: name("$filter:length"), args: [scope.iter] };
+      if (lang === "velocity")
+        return { kind: "call", callee: member(scope.iter, "size"), args: [] };
+      if (lang === "smarty")
+        return scope.name ? member(name(scope.name), "@total") : null;
+      if (lang === "thymeleaf")
+        return scope.name ? member(name(`${scope.name}Stat`), "size") : null;
+      return null;
+    };
     switch (lang) {
-      case "jinja": case "twig": case "nunjucks":
-        return member(name("loop"), meta);
+      case "jinja": case "nunjucks":
+        // jinja/nunjucks loop: index/index0/revindex/revindex0/first/
+        // last/length/depth/depth0 (+ jinja changed/cycle/previtem)
+        if (["index", "index0", "revindex", "revindex0", "first", "last",
+             "length", "depth", "depth0", "changed", "cycle",
+             "previtem", "nextitem"].includes(meta) &&
+            !(lang === "nunjucks" &&
+              ["depth", "depth0", "changed", "cycle",
+               "previtem", "nextitem"].includes(meta)))
+          return member(name("loop"), meta);
+        return t2meta();
+      case "twig":
+        if (["index", "index0", "revindex", "revindex0", "first", "last",
+             "length", "parent"].includes(meta))
+          return member(name("loop"), meta);
+        return t2meta();
       case "liquid":
-        return member(name("forloop"),
-          meta === "index0" ? "index0" : meta);
+        if (["index", "index0", "first", "last", "length"].includes(meta))
+          return member(name("forloop"), meta);
+        if (meta === "revindex") return member(name("forloop"), "rindex");
+        if (meta === "revindex0") return member(name("forloop"), "rindex0");
+        return t2meta();
       case "handlebars":
         if (meta === "index")
-          return { kind: "binary", op: "+", left: name("@index"),
-            right: { kind: "int", value: 1 } };
-        return name(meta === "index0" ? "@index"
-          : meta === "first" ? "@first" : meta === "last" ? "@last"
-          : meta === "key" ? "@key" : `@${meta}`);
+          return bin("+", name("@index"), int(1));
+        if (["index0", "first", "last", "key"].includes(meta))
+          return name(meta === "index0" ? "@index" : `@${meta}`);
+        return t2meta();
       case "blade":
-        return member(name("loop"),
-          meta === "index" ? "iteration" : meta === "index0" ? "index"
-          : meta === "length" ? "count" : meta);
-      case "smarty":
-        // {$item@index} handled in stringify via member on loop var
-        return scope?.name
-          ? member(name(scope.name),
-              meta === "index" ? "@iteration" : meta === "index0" ? "@index"
-              : meta === "length" ? "@total" : `@${meta}`)
-          : e;
-      case "freemarker":
-        return scope?.name
-          ? { kind: "call",
-              callee: { kind: "name",
-                name: `$filter:${meta === "index" ? "counter"
-                  : meta === "index0" ? "index"
-                  : meta === "first" ? "is_first"
-                  : meta === "last" ? "is_last" : meta}` },
-              args: [name(scope.name)] }
-          : e;
+        if (meta === "index") return member(name("loop"), "iteration");
+        if (meta === "index0") return member(name("loop"), "index");
+        if (meta === "length") return member(name("loop"), "count");
+        if (meta === "revindex0") return member(name("loop"), "remaining");
+        if (meta === "revindex")
+          return bin("+", member(name("loop"), "remaining"), int(1));
+        if (["first", "last", "depth", "parent", "remaining"].includes(meta))
+          return member(name("loop"), meta);
+        return t2meta();
+      case "smarty": {
+        if (!scope?.name) return t2meta();
+        const v = name(scope.name);
+        if (meta === "index") return member(v, "@iteration");
+        if (meta === "index0") return member(v, "@index");
+        if (meta === "length") return member(v, "@total");
+        if (["first", "last", "key", "show"].includes(meta))
+          return member(v, `@${meta}`);
+        if (meta === "revindex")
+          return bin("-", member(v, "@total"), member(v, "@index"));
+        if (meta === "revindex0")
+          return bin("-", member(v, "@total"), member(v, "@iteration"));
+        return t2meta();
+      }
+      case "freemarker": {
+        if (!scope?.name) return t2meta();
+        const builtin = (f: string): Expr => ({ kind: "call",
+          callee: name(`$filter:${f}`), args: [name(scope.name!)] });
+        if (meta === "index") return builtin("counter");
+        if (meta === "index0") return builtin("index");
+        if (meta === "first") return builtin("is_first");
+        if (meta === "last") return builtin("is_last");
+        if (meta === "hasNext") return builtin("has_next");
+        if (meta === "length") return iterLen()!;
+        if (meta === "revindex")
+          return bin("-", iterLen()!, builtin("index"));
+        if (meta === "revindex0")
+          return bin("-", iterLen()!, builtin("counter"));
+        return t2meta();
+      }
       case "velocity":
-        return member(name("foreach"),
-          meta === "index" ? "count" : meta === "index0" ? "index"
-          : meta === "hasNext" ? "hasNext" : meta);
-      case "thymeleaf":
-        return scope?.name
-          ? member(name(`${scope.name}Stat`),
-              meta === "index" ? "count" : meta === "index0" ? "index"
-              : meta === "length" ? "size" : meta)
-          : e;
-      case "xslt":
-        if (meta === "index") return { kind: "call", callee: name("position"), args: [] };
-        if (meta === "index0")
-          return { kind: "binary", op: "-",
-            left: { kind: "call", callee: name("position"), args: [] },
-            right: { kind: "int", value: 1 } };
-        if (meta === "length") return { kind: "call", callee: name("last"), args: [] };
-        if (meta === "first")
-          return { kind: "binary", op: "=",
-            left: { kind: "call", callee: name("position"), args: [] },
-            right: { kind: "int", value: 1 } };
-        if (meta === "last")
-          return { kind: "binary", op: "=",
-            left: { kind: "call", callee: name("position"), args: [] },
-            right: { kind: "call", callee: name("last"), args: [] } };
-        return e;
+        if (meta === "index") return member(name("foreach"), "count");
+        if (meta === "index0") return member(name("foreach"), "index");
+        if (["first", "last", "hasNext"].includes(meta))
+          return member(name("foreach"), meta);
+        if (meta === "length" && iterLen()) return iterLen()!;
+        if (meta === "revindex" && iterLen())
+          return bin("-", iterLen()!, member(name("foreach"), "index"));
+        if (meta === "revindex0" && iterLen())
+          return bin("-", iterLen()!, member(name("foreach"), "count"));
+        return t2meta();
+      case "thymeleaf": {
+        if (!scope?.name) return t2meta();
+        const stat = name(`${scope.name}Stat`);
+        if (meta === "index") return member(stat, "count");
+        if (meta === "index0") return member(stat, "index");
+        if (meta === "length") return member(stat, "size");
+        if (["first", "last", "current", "even", "odd"].includes(meta))
+          return member(stat, meta);
+        if (meta === "revindex")
+          return bin("+", bin("-", member(stat, "size"),
+            member(stat, "count")), int(1));
+        if (meta === "revindex0")
+          return bin("-", member(stat, "size"), member(stat, "count"));
+        return t2meta();
+      }
+      case "xslt": {
+        const pos: Expr = { kind: "call", callee: name("position"), args: [] };
+        const last: Expr = { kind: "call", callee: name("last"), args: [] };
+        if (meta === "index") return pos;
+        if (meta === "index0") return bin("-", pos, int(1));
+        if (meta === "length") return last;
+        if (meta === "first") return bin("=", pos, int(1));
+        if (meta === "last") return bin("=", pos, last);
+        if (meta === "revindex") return bin("+", bin("-", last, pos), int(1));
+        if (meta === "revindex0") return bin("-", last, pos);
+        return t2meta();
+      }
       default: {
         // code dialects: index variable introduced by the for-emitter
         if (!scope) return e;
@@ -957,8 +1193,20 @@ function rewriteExpr(e: Expr, ctx: EmitCtx): Expr {
           case "last":
             return { kind: "binary", op: "==", left: plus1, right: len };
           case "length": return len;
+          case "revindex":
+            return { kind: "binary", op: "-", left: len, right: idx };
+          case "revindex0":
+            return { kind: "binary", op: "-",
+              left: { kind: "binary", op: "-", left: len, right: idx },
+              right: { kind: "int", value: 1 } };
+          case "hasNext":
+            return { kind: "binary", op: "<", left: plus1, right: len };
           case "key": return scope.keyName ? name(scope.keyName) : e;
-          default: return e;
+          default: {
+            ctx.losses.t2(`${lang}/loop-${meta}`,
+              `loop.${meta} has no ${ctx.cfg.name} equivalent`);
+            return e;
+          }
         }
       }
     }
@@ -1059,6 +1307,7 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         return e.name.slice(2);
       }
       if (e.name.startsWith("../") || e.name.startsWith("@")) {
+        if (d === "ruby" && e.name.startsWith("@")) return e.name; // @ivar
         if (lang === "xslt" && e.name.startsWith("@")) return e.name;
         if (lang === "handlebars" || lang === "mustache") return e.name;
         if (e.name.startsWith("../") && ctx.scopes.length <= 1) {
@@ -1109,6 +1358,13 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         });
         return out + '"';
       }
+      if (d === "xpath") {
+        const segs = e.parts.map((p, i) =>
+          i % 2 === 0 ? (p ? `'${String(p).replace(/'/g, "''")}'` : null)
+            : parts[i]).filter(Boolean);
+        return segs.length > 1 ? `concat(${segs.join(", ")})`
+          : segs[0] ?? "''";
+      }
       // other dialects: string concatenation
       const segs = e.parts.map((p, i) =>
         i % 2 === 0 ? (p ? JSON.stringify(p) : null) : `(${parts[i]})`)
@@ -1129,7 +1385,7 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         if (d === "ruby")
           return k !== null && /^[A-Za-z_]\w*$/.test(k)
             ? `${k}: ${self(en.value)}` : `${self(en.key)} => ${self(en.value)}`;
-        return `${k !== null && /^[A-Za-z_$][\w$]*$/.test(k) && d !== "freemarker" && d !== "velocity"
+        return `${k !== null && /^[A-Za-z_$][\w$]*$/.test(k) && d !== "freemarker" && d !== "velocity" && d !== "jinja" && d !== "thymeleaf"
           ? k : JSON.stringify(k ?? self(en.key))}: ${self(en.value)}`;
       });
       return d === "php" || d === "smarty"
@@ -1141,9 +1397,21 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         const test = op.split(":")[1]!;
         const neg = op.startsWith("is-not:");
         if (lang === "jinja" || lang === "twig" || lang === "nunjucks") {
-          const arg = e.right.kind === "bool" && e.right.value ? "" : ` ${self(e.right)}`;
-          return `${self(e.left, 4)} is ${neg ? "not " : ""}${test.replace(/-/g, " ")}${arg}`;
+          const spell: Record<string, Record<string, string>> = {
+            jinja: { "same-as": "sameas", "divisible-by": "divisibleby" },
+            twig: { "same-as": "same as", "divisible-by": "divisible by" },
+            nunjucks: { "same-as": "sameas", "divisible-by": "divisibleby" },
+          };
+          const testName = spell[lang]?.[test] ?? test.replace(/-/g, " ");
+          const needsArg = ["same-as", "divisible-by", "starts-with",
+            "ends-with", "in", "eq", "equalto", "ne", "lt", "lessthan",
+            "le", "gt", "greaterthan", "ge"].includes(test);
+          const arg = !needsArg && e.right.kind === "bool" && e.right.value
+            ? "" : ` ${self(e.right)}`;
+          return `${self(e.left, 4)} is ${neg ? "not " : ""}${testName}${arg}`;
         }
+        if (test === "defined" && lang === "freemarker")
+          return neg ? `!(${self(e.left, 11)}??)` : `${self(e.left, 11)}??`;
         if (test === "defined") {
           const defined = d === "js"
             ? `typeof ${self(e.left)} !== "undefined"`
@@ -1160,6 +1428,68 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         return t2(`${lang}/is-${test}`,
           `test "is ${test}" has no ${cfg.name} equivalent`);
       }
+      if (op === "matches" || op === "starts-with" || op === "ends-with" ||
+          op === "has-some" || op === "has-every") {
+        const L = () => self(e.left, 4), R = () => self(e.right, 5);
+        if (lang === "twig")
+          return op === "matches" ? `${L()} matches ${R()}`
+            : op.startsWith("has-")
+              ? `${L()} has ${op.slice(4)} ${R()}`
+              : `${L()} ${op.replace("-", " ")} ${R()}`;
+        if (op === "starts-with" || op === "ends-with") {
+          const m = op === "starts-with" ? "startsWith" : "endsWith";
+          const py = op === "starts-with" ? "startswith" : "endswith";
+          if (lang === "jinja") {
+            losses.t1(`${lang}/${op}`, `${op} bridged as string method ${py}()`);
+            return `${self(e.left, 11)}.${py}(${self(e.right)})`;
+          }
+          if (d === "js") return `${self(e.left, 11)}.${m}(${self(e.right)})`;
+          if (d === "php" || d === "smarty")
+            return `${op === "starts-with" ? "str_starts_with" : "str_ends_with"}(${L()}, ${R()})`;
+          if (d === "ruby")
+            return `${self(e.left, 11)}.${op === "starts-with" ? "start_with?" : "end_with?"}(${self(e.right)})`;
+          if (lang === "freemarker")
+            return `${self(e.left, 11)}?${op.replace("-", "_")}(${self(e.right)})`;
+          if (lang === "velocity" || d === "csharp")
+            return `${self(e.left, 11)}.${m}(${self(e.right)})`;
+          if (d === "xpath") return `${op}(${L()}, ${R()})`;
+          if (lang === "thymeleaf") return `#strings.${m}(${L()}, ${R()})`;
+          return t2(`${lang}/${op}`, `"${op}" has no ${cfg.name} equivalent`);
+        }
+        if (op === "matches") {
+          if (d === "js") {
+            losses.t1(`${lang}/matches`, "matches bridged as RegExp test");
+            return `new RegExp(${R()}).test(${L()})`;
+          }
+          if (d === "php" || d === "smarty")
+            return `preg_match(${R()}, ${L()})`;
+          if (d === "ruby") return `${self(e.left, 11)}.match?(${self(e.right)})`;
+          if (lang === "freemarker") return `${self(e.left, 11)}?matches(${self(e.right)})`;
+          if (lang === "velocity" || d === "csharp")
+            return `${self(e.left, 11)}.matches(${self(e.right)})`;
+          if (d === "xpath") return `matches(${L()}, ${R()})`;
+          return t2(`${lang}/matches`, `regex "matches" has no ${cfg.name} equivalent`);
+        }
+        const some = op === "has-some";
+        if (d === "js")
+          return `${self(e.left, 11)}.${some ? "some" : "every"}(${self(e.right)})`;
+        if (lang === "freemarker") {
+          losses.t1("freemarker/has-some",
+            "has some/every bridged as ?filter size check");
+          return some
+            ? `${self(e.left, 11)}?filter(${self(e.right)})?size gt 0`
+            : `${self(e.left, 11)}?filter(${self(e.right)})?size == ${self(e.left, 11)}?size`;
+        }
+        if (d === "php" || d === "smarty") {
+          losses.t1(`${lang}/has-some`,
+            "has some/every bridged as array_any/array_all (PHP 8.4)");
+          return `${some ? "array_any" : "array_all"}(${L()}, ${R()})`;
+        }
+        return t2(`${lang}/${op}`,
+          `"has ${some ? "some" : "every"}" with a predicate has no ${cfg.name} equivalent`);
+      }
+      if (lang === "twig" && (op === "&" || op === "|" || op === "^"))
+        return `${self(e.left, 4)} b-${op === "&" ? "and" : op === "|" ? "or" : "xor"} ${self(e.right, 5)}`;
       if (op === ":") // slice, only valid inside index (handled there)
         return t2(`${lang}/slice`, "slice outside index position");
       const prec = PRECEDENCE[op] ?? 4;
@@ -1169,6 +1499,8 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
       if (op === "&&") spelling = d === "jinja" || d === "twig" || d === "nunjucks" || d === "liquid" || d === "thymeleaf" || d === "xpath" ? "and" : "&&";
       if (op === "||") spelling = d === "jinja" || d === "twig" || d === "nunjucks" || d === "liquid" || d === "thymeleaf" || d === "xpath" ? "or" : "||";
       if (op === "~") {
+        if (d === "liquid")
+          return `${self(e.left, prec)} | append: ${self(e.right, prec + 1)}`;
         if (d === "php" || d === "smarty") spelling = ".";
         else if (d === "jinja" || d === "twig" || d === "nunjucks") spelling = "~";
         else spelling = "+";
@@ -1206,7 +1538,18 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         else if (d === "xpath") return `contains(${self(e.left)}, ${self(e.right)})`;
         else return t2(`${lang}/contains`, `"contains" has no ${cfg.name} equivalent`);
       }
+      if ((op === "+" || op === "~") && d === "xpath" &&
+          (e.left.kind === "string" || e.right.kind === "string" ||
+           e.left.kind === "interp" || e.right.kind === "interp"))
+        return `concat(${self(e.left)}, ${self(e.right)})`;
       if (op === "..") {
+        if (d === "xpath") return `${self(e.left)} to ${self(e.right)}`;
+        if (d === "thymeleaf")
+          return `#numbers.sequence(${self(e.left)}, ${self(e.right)})`;
+        if (d === "csharp")
+          return `Enumerable.Range(${self(e.left)}, (${self(e.right)}) - (${self(e.left)}) + 1)`;
+        if (d === "js")
+          return `Array.from({ length: (${self(e.right)}) - (${self(e.left)}) + 1 }, (_, __k) => (${self(e.left)}) + __k)`;
         if (lang === "twig" || d === "ruby") spelling = "..";
         else if (lang === "liquid")
           return `(${self(e.left)}..${self(e.right)})`;
@@ -1223,14 +1566,39 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         if (d === "jinja" || d === "twig") spelling = "//";
         else if (d === "js") return `Math.floor(${self(e.left)} / ${self(e.right)})`;
         else if (d === "ruby") spelling = "/";
+        else if (d === "php" || d === "smarty")
+          return `intdiv(${self(e.left)}, ${self(e.right)})`;
+        else if (lang === "freemarker")
+          return `((${self(e.left)}) / (${self(e.right)}))?floor`;
+        else if (lang === "nunjucks")
+          return `((${self(e.left)}) / (${self(e.right)})) | round(0, "floor")`;
+        else if (d === "xpath")
+          return `${self(e.left, prec)} idiv ${self(e.right, prec + 1)}`;
+        else if (d === "csharp") spelling = "/";
         else return t2(`${lang}/floor-div`, `floor division // has no ${cfg.name} equivalent`);
       }
       if (op === "**") {
         if (d === "php" || d === "smarty" || d === "js" || d === "ruby" ||
-            d === "jinja" || d === "twig") spelling = "**";
+            d === "jinja" || d === "twig" || d === "nunjucks") spelling = "**";
         else return t2(`${lang}/pow`, `power ** has no ${cfg.name} equivalent`);
       }
+      if (d === "liquid" && ["+", "-", "*", "/", "%"].includes(op)) {
+        const filter = op === "+" ? (e.left.kind === "string" ||
+            e.right.kind === "string" || e.left.kind === "interp" ||
+            e.right.kind === "interp" ? "append" : "plus")
+          : op === "-" ? "minus" : op === "*" ? "times"
+          : op === "/" ? "divided_by" : "modulo";
+        if (op === "/")
+          losses.t1("liquid/divided_by",
+            "division bridged as divided_by; liquid floors when the divisor is an integer");
+        return `${self(e.left, prec)} | ${filter}: ${self(e.right, prec + 1)}`;
+      }
       if (op === "??") {
+        if (d === "liquid") {
+          losses.t1("liquid/null-coalesce",
+            "?? bridged as default filter, which also triggers on false/empty");
+          return `${self(e.left, prec)} | default: ${self(e.right, prec + 1)}`;
+        }
         if (d === "js" || d === "php" || d === "smarty" || d === "csharp" ||
             d === "twig") spelling = "??";
         else if (d === "jinja" || d === "nunjucks")
@@ -1243,13 +1611,17 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
       return prec < parentPrec ? `(${s})` : s;
     }
     case "unary": {
+      if (e.op === "-" && d === "liquid")
+        return `${self(e.expr, 10)} | times: -1`;
       if (e.op === "!") {
         const word = d === "jinja" || d === "twig" || d === "nunjucks" ||
           d === "thymeleaf" || d === "xpath" || d === "liquid";
         return word ? `not ${self(e.expr, 10)}` : `!${self(e.expr, 10)}`;
       }
       if (e.op === "...") {
-        if (d === "js") return `...${self(e.expr)}`;
+        if (d === "js" || d === "php" || d === "smarty")
+          return `...${self(e.expr)}`;
+        if (d === "ruby") return `*${self(e.expr)}`;
         return t2(`${lang}/spread`, `spread ... has no ${cfg.name} equivalent`);
       }
       return `${e.op}${self(e.expr, 10)}`;
@@ -1276,6 +1648,14 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
       if (e.callee.kind === "name" && e.callee.name.startsWith("$filter:")) {
         const name = canonicalFilter(e.callee.name.slice(8));
         return filterExprStr(name, e.args[0]!, e.args.slice(1), ctx);
+      }
+      if (isCallTo(e, "$super")) {
+        if (lang === "jinja" || lang === "nunjucks") return "super()";
+        if (lang === "twig") return "parent()";
+        if (lang === "smarty") return "$smarty.block.parent";
+        if (lang === "blade") return "@parent";
+        return t2(`${lang}/super`,
+          `parent-block content (super/parent) has no ${ctx.cfg.name} equivalent`);
       }
       if (isCallTo(e, "$typeof")) {
         if (d === "js") return `typeof ${self(e.args[0]!)}`;
@@ -1304,6 +1684,25 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         if (lang === "xslt") return `${self(e.object, 11)}/${e.name}`;
         losses.t1(`${lang}/attr`, `attribute ${e.name} bridged as member access`);
         return `${self(e.object, 11)}.${e.name.slice(1)}`;
+      }
+      if (e.optional) {
+        if (d === "js" || d === "csharp")
+          return `${self(e.object, 11)}?.${e.name}`;
+        if (d === "php" || d === "smarty")
+          return `${self(e.object, 11)}?->${e.name}`;
+        if (d === "ruby") return `${self(e.object, 11)}&.${e.name}`;
+        if (d === "jinja" || d === "nunjucks" || d === "twig") {
+          losses.t1(`${lang}/optional-chain`,
+            "optional chaining bridged as a defined/not-none guard; the object expression is evaluated twice");
+          const obj = self(e.object, 11);
+          if (d === "twig")
+            return `(${obj} is defined ? ${obj}.${e.name} : null)`;
+          return d === "jinja"
+            ? `(${obj}.${e.name} if ${obj} is defined and ${obj} is not none else none)`
+            : `(${obj}.${e.name} if ${obj} is defined and ${obj} else null)`;
+        }
+        return t2(`${lang}/optional-chain`,
+          `optional chaining ?. has no ${cfg.name} equivalent`);
       }
       const sep = d === "php" ? "->" : d === "xpath" ? "/" : ".";
       return `${self(e.object, 11)}${sep}${e.name}`;
@@ -1335,19 +1734,54 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
       return `${self(e.object, 11)}[${self(e.index)}]`;
     }
     case "lambda": {
-      const params = e.params.map((p) => p.name).join(", ");
-      const body = Array.isArray(e.body)
-        ? t2(`${lang}/lambda`, "block lambda cannot emit in template expression")
-        : self(e.body as Expr);
-      if (d === "js") return `(${params}) => ${body}`;
+      const params = e.params.map((p) =>
+        p.variadic ? `...${p.name}` : p.name).join(", ");
+      if (Array.isArray(e.body)) {
+        // block lambda: only host-code dialects can carry statements;
+        // hostStmts is the code-embed renderer below (function hoisting)
+        const host = d === "js" ? "js" : d === "ruby" ? "ruby"
+          : d === "csharp" ? "csharp" : null;
+        if (!host || e.async && host !== "js")
+          return t2(`${lang}/lambda`,
+            `block lambda has no ${cfg.name} equivalent`);
+        const inner = hostStmts(e.body, codeCtxFor(ctx), "  ",
+          host === "ruby" ? "lambda" : "fn").join("\n");
+        if (host === "js")
+          return `${e.async ? "async " : ""}(${params}) => {\n${inner}\n}`;
+        if (host === "ruby") return `->(${params}) { ${inner.replace(/\n\s*/g, "; ")} }`;
+        return `(${e.params.map((p) => `dynamic ${p.name}`).join(", ")}) => {\n${inner}\n}`;
+      }
+      const body = self(e.body as Expr);
+      if (lang === "twig")
+        return e.params.length === 1 ? `${params} => ${body}`
+          : `(${params}) => ${body}`;
+      if (lang === "freemarker")
+        return e.params.length === 1 ? `${params} -> ${body}`
+          : `(${params}) -> ${body}`;
+      if (d === "js") return `${e.async ? "async " : ""}(${params}) => ${body}`;
       if (d === "ruby") return `->(${params}) { ${body} }`;
       if (d === "php" || d === "smarty")
         return `fn(${params.split(", ").map((p) => p ? `$${p}` : p).join(", ")}) => ${body}`;
+      if (d === "csharp")
+        return `(${e.params.map((p) => `dynamic ${p.name}`).join(", ")}) => ${body}`;
       return t2(`${lang}/lambda`, `lambda has no ${cfg.name} equivalent`);
     }
     case "await":
-      if (d === "js") return `await ${self(e.expr, 10)}`;
+      if (d === "js" || d === "csharp") return `await ${self(e.expr, 10)}`;
       return t2(`${lang}/await`, `await has no ${cfg.name} equivalent`);
+    case "ternary":
+      return self({ kind: "call", callee: { kind: "name", name: "$ternary" },
+        args: [e.cond, e.then, e.else] });
+    case "new": {
+      const args = e.args.map((a) => self(a)).join(", ");
+      if (d === "js" || d === "php" || d === "smarty" || d === "csharp")
+        return `new ${e.callee.kind === "name" &&
+          (d === "php" || d === "smarty") ? e.callee.name
+          : self(e.callee, 11)}(${args})`;
+      if (d === "ruby") return `${self(e.callee, 11)}.new(${args})`;
+      return t2(`${lang}/new`,
+        `"new" construction has no ${cfg.name} equivalent`);
+    }
     case "native":
       if (e.lang === d || e.lang === lang) return e.source;
       return t2(`native/${e.lang}`,
@@ -1358,10 +1792,273 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
 }
 
 /** One filter application as an expression string in the target dialect. */
-function filterExprStr(name: string, input: Expr, args: Expr[], ctx: EmitCtx): string {
+function filterExprStr(name0: string, input: Expr, argsIn: Expr[], ctx: EmitCtx): string {
+  let name = name0;
+  if (name.startsWith("@")) {
+    ctx.losses.t1("smarty/array-modifier",
+      `@${name.slice(1)} applies to the whole array; bridged as ${name.slice(1)}`);
+    name = canonicalFilter(name.slice(1));
+  }
   const { cfg, losses } = ctx;
   const lang = cfg.id;
   const self = (x: Expr) => exprStr(x, ctx);
+  let args = argsIn;
+  const inp = () => self(input);
+  const strArg = (a: Expr | undefined): string | null =>
+    a?.kind === "string" ? a.value : null;
+  const kwArg = (key: string): Expr | undefined => {
+    for (const a of args)
+      if (a.kind === "map")
+        for (const en of a.entries)
+          if (en.key.kind === "string" && en.key.value === key)
+            return en.value;
+    return undefined;
+  };
+  const t1 = (construct: string, msg: string) =>
+    losses.t1(`${lang}/${construct}`, msg);
+  // ---- definable cross-dialect transforms (before spelling lookup) ----
+  if (name === "escape" && args.length && lang !== "twig" &&
+      !(args[0]?.kind === "string" && args[0].value === "html")) {
+    losses.t2(`${lang}/escape-strategy`,
+      `escape strategy ${args[0]?.kind === "string" ? args[0].value : "?"} has no ${cfg.name} equivalent`);
+    return inp();
+  }
+  if (name === "date" && args[0]?.kind === "string") {
+    const fmt = (args[0] as Extract<Expr, { kind: "string" }>).value;
+    if (lang === "twig")
+      args = [{ kind: "string", value: convertDateFormat(fmt, "php") },
+        ...args.slice(1)];
+    else if (lang === "freemarker") {
+      // canonical strftime -> Java pattern for ?string(...)
+      const java = fmt.replace(/%Y/g, "yyyy").replace(/%y/g, "yy")
+        .replace(/%m/g, "MM").replace(/%d/g, "dd").replace(/%H/g, "HH")
+        .replace(/%I/g, "hh").replace(/%M/g, "mm").replace(/%S/g, "ss")
+        .replace(/%p/g, "a").replace(/%A/g, "EEEE").replace(/%a/g, "EEE")
+        .replace(/%B/g, "MMMM").replace(/%b/g, "MMM");
+      t1("filter-date", "date format converted strftime -> Java pattern");
+      return `${inp()}?string(${JSON.stringify(java)})`;
+    }
+  }
+  if (["plus", "minus", "times", "divided_by", "modulo"].includes(name) &&
+      lang !== "liquid") {
+    const arg = args[0] ? self(args[0]) : "0";
+    if (name === "divided_by" && args[0]?.kind === "int" &&
+        (lang === "jinja" || lang === "twig")) {
+      t1("filter-divided_by",
+        "liquid divided_by with an integer argument floors; bridged as //");
+      return `((${inp()}) // (${arg}))`;
+    }
+    const op = name === "plus" ? "+" : name === "minus" ? "-"
+      : name === "times" ? "*" : name === "divided_by" ? "/" : "%";
+    return `((${inp()}) ${op} (${arg}))`;
+  }
+  if ((name === "at_least" || name === "at_most") && lang !== "liquid") {
+    const arg = args[0] ? self(args[0]) : "0";
+    const fn = name === "at_least" ? "max" : "min";
+    if (lang === "jinja" || lang === "nunjucks")
+      return `[${inp()}, ${arg}] | ${fn}`;
+    if (lang === "twig" || cfg.dialect === "php")
+      return `${fn}(${inp()}, ${arg})`;
+    if (cfg.dialect === "js") return `Math.${fn}(${inp()}, ${arg})`;
+    if (cfg.dialect === "ruby") return `[${inp()}, ${arg}].${fn}`;
+    if (lang === "freemarker")
+      return name === "at_least"
+        ? `((${inp()}) > (${arg}) ? (${inp()}) : (${arg}))`
+        : `((${inp()}) < (${arg}) ? (${inp()}) : (${arg}))`;
+  }
+  if ((name === "ceil" || name === "floor") && lang !== "liquid") {
+    if (lang === "jinja" || lang === "nunjucks" || lang === "twig")
+      return `${inp()} | round(0, "${name}")`;
+    if (cfg.dialect === "js") return `Math.${name}(${inp()})`;
+    if (cfg.dialect === "php") return `${name}(${inp()})`;
+    if (cfg.dialect === "ruby") return `(${inp()}).${name}`;
+    if (lang === "freemarker")
+      return `${inp()}?${name === "ceil" ? "ceiling" : "floor"}`;
+  }
+  if (name === "sort_natural" && lang !== "liquid") {
+    t1("filter-sort_natural",
+      "sort_natural bridged as sort; natural/case-insensitive ordering differs");
+    return filterExprStr("sort", input, args, ctx);
+  }
+  if (name === "truncatewords" && lang !== "liquid") {
+    const n = args[0] ? self(args[0]) : "15";
+    const ellipsis = args[1] ? self(args[1]) : '"..."';
+    if (lang === "jinja" || lang === "nunjucks") {
+      t1("filter-truncatewords",
+        "truncatewords bridged as split/slice/join; ellipsis only when truncated");
+      return `((${inp()}).split()[:${n}] | join(" ") ~ ` +
+        `(${ellipsis} if (${inp()}).split() | length > ${n} else ""))`;
+    }
+    if (lang === "twig") {
+      t1("filter-truncatewords",
+        "truncatewords bridged as split/slice/join; ellipsis always appended");
+      return `${inp()}|split(" ")|slice(0, ${n})|join(" ") ~ ${ellipsis}`;
+    }
+  }
+  if (name === "append" || name === "prepend") {
+    const arg = args[0] ? self(args[0]) : '""';
+    if (lang === "liquid" || (lang === "smarty" && name === "append")) {
+      // native spelling below
+    } else if (lang === "smarty")
+      return `(${arg}) | cat: (${inp()})`;
+    else if (lang === "jinja" || lang === "twig" || lang === "nunjucks")
+      return name === "append" ? `((${inp()}) ~ (${arg}))`
+        : `((${arg}) ~ (${inp()}))`;
+    else if (cfg.dialect === "php")
+      return name === "append" ? `((${inp()}) . (${arg}))`
+        : `((${arg}) . (${inp()}))`;
+    else if (lang === "xslt")
+      return name === "append" ? `concat(${inp()}, ${arg})`
+        : `concat(${arg}, ${inp()})`;
+    else if (lang !== "handlebars" && lang !== "mustache")
+      return name === "append" ? `((${inp()}) + (${arg}))`
+        : `((${arg}) + (${inp()}))`;
+  }
+  if (name === "strip_newlines" && lang !== "liquid")
+    return filterExprStr("replace", input,
+      [{ kind: "string", value: "\n" }, { kind: "string", value: "" }], ctx);
+  if (name === "remove" && lang !== "liquid")
+    return filterExprStr("replace", input,
+      [args[0]!, { kind: "string", value: "" }], ctx);
+  if ((name === "remove_first" || name === "replace_first") &&
+      lang !== "liquid") {
+    const repl: Expr = name === "remove_first"
+      ? { kind: "string", value: "" } : args[1]!;
+    if (lang === "jinja" || lang === "nunjucks")
+      return filterExprStr("replace", input,
+        [args[0]!, repl, { kind: "int", value: 1 }], ctx);
+    if (lang === "freemarker")
+      return `${inp()}?replace(${self(args[0]!)}, ${self(repl)}, "f")`;
+  }
+  if (name === "where" || name === "selectattr" || name === "rejectattr") {
+    // liquid where: 'prop', value  <->  jinja selectattr('prop', ...)
+    const prop = strArg(args[0]);
+    if (lang === "liquid" && name !== "where") {
+      const test = strArg(args[1]);
+      if (prop && (args.length === 1 || test === "equalto" || test === "eq"))
+        return `${inp()} | where: ${JSON.stringify(prop)}, ` +
+          `${args[2] ? self(args[2]) : name === "rejectattr" ? "false" : "true"}`;
+    } else if ((lang === "jinja" || lang === "nunjucks") && name === "where") {
+      if (prop) {
+        t1("filter-where",
+          "where bridged as selectattr; result is a generator, not a list");
+        return args[1] && !(args[1].kind === "bool" && args[1].value)
+          ? `${inp()} | selectattr(${JSON.stringify(prop)}, "equalto", ${self(args[1])})`
+          : `${inp()} | selectattr(${JSON.stringify(prop)})`;
+      }
+    } else if (lang === "twig" && prop && /^[A-Za-z_]\w*$/.test(prop)) {
+      const val = name === "where" ? args[1]
+        : args[2] ?? { kind: "bool", value: name !== "rejectattr" } as Expr;
+      return `${inp()}|filter(x => x.${prop} == ${self(val!)})`;
+    }
+  }
+  if (name === "map") {
+    const prop = strArg(args[0]) ?? strArg(kwArg("attribute"));
+    if (prop) {
+      if (lang === "jinja")
+        return `${inp()} | map(attribute=${JSON.stringify(prop)})`;
+      if (lang === "liquid")
+        return `${inp()} | map: ${JSON.stringify(prop)}`;
+      if (lang === "twig" && /^[A-Za-z_]\w*$/.test(prop))
+        return `${inp()}|map(x => x.${prop})`;
+      if (cfg.dialect === "js" && /^[A-Za-z_$][\w$]*$/.test(prop))
+        return `(${inp()}).map(x => x.${prop})`;
+    }
+  }
+  if (name === "sort" && args.length) {
+    const prop = strArg(args[0]) ?? strArg(kwArg("attribute"));
+    const reverse = kwArg("reverse");
+    if (prop) {
+      if (lang === "jinja")
+        return `${inp()} | sort(attribute=${JSON.stringify(prop)}` +
+          `${reverse ? `, reverse=${self(reverse)}` : ""})`;
+      if (lang === "liquid")
+        return `${inp()} | sort: ${JSON.stringify(prop)}` +
+          `${reverse?.kind === "bool" && reverse.value ? " | reverse" : ""}`;
+      if (lang === "nunjucks")
+        return `${inp()} | sort(${reverse ? self(reverse) : "false"}, false, ${JSON.stringify(prop)})`;
+      if (lang === "twig" && /^[A-Za-z_]\w*$/.test(prop))
+        return `${inp()}|sort((a, b) => a.${prop} <=> b.${prop})`;
+    }
+  }
+  if (name === "compact" && lang !== "liquid") {
+    if (lang === "jinja" || lang === "nunjucks")
+      return `${inp()} | select`;
+    if (lang === "twig") return `${inp()}|filter(x => x)`;
+  }
+  if (name === "concat" && lang !== "liquid" && lang !== "twig") {
+    const arg = args[0] ? self(args[0]) : "[]";
+    if (cfg.dialect === "php") return `array_merge(${inp()}, ${arg})`;
+    if (cfg.dialect === "js") return `[...(${inp()}), ...(${arg})]`;
+    if (lang !== "handlebars" && lang !== "mustache")
+      return `(${inp()}) + (${arg})`;
+  }
+  if (name === "split" && (lang === "jinja" || lang === "nunjucks")) {
+    t1("filter-split", "split filter bridged as string split method");
+    return `(${inp()}).split(${args[0] ? self(args[0]) : '","'})`;
+  }
+  if (name === "wordcount" &&
+      lang !== "jinja" && lang !== "nunjucks" && lang !== "smarty") {
+    t1("filter-wordcount",
+      "wordcount bridged as split-on-space size; runs of whitespace differ");
+    if (lang === "liquid") return `${inp()} | split: " " | size`;
+    if (lang === "twig") return `${inp()}|split(" ")|length`;
+    if (lang === "freemarker") return `${inp()}?word_list?size`;
+  }
+  if (name === "has_content") {
+    t1("filter-has_content",
+      "has_content bridged as defined-and-truthy; empty collections differ");
+    if (lang === "jinja") return `(${inp()} is defined and ${inp()})`;
+    if (lang === "twig")
+      return `(${inp()} is defined and ${inp()} is not empty)`;
+    if (lang === "nunjucks") return `(${inp()} is defined and ${inp()})`;
+    if (lang === "liquid") return `(${inp()} != nil and ${inp()} != empty)`;
+  }
+  if (name === "string" && args.length === 2 && lang !== "freemarker") {
+    // freemarker boolean ?string("yes", "no")
+    if (lang === "jinja")
+      return `(${self(args[0]!)} if ${inp()} else ${self(args[1]!)})`;
+    if (lang !== "liquid" && lang !== "mustache" && lang !== "handlebars")
+      return `(${inp()} ? ${self(args[0]!)} : ${self(args[1]!)})`;
+  }
+  if (name === "slice" || name === "slice_range") {
+    const a = args[0] ? self(args[0]) : "0";
+    const b = args[1] ? self(args[1]) : null;
+    if (lang === "jinja")
+      return name === "slice"
+        ? `(${inp()})[${a}:${b ? `${a} + ${b}` : ""}]`
+        : `(${inp()})[${a}:${b ?? ""}]`;
+    if (lang === "nunjucks")
+      return `${inp()} | slice(${a}${b
+        ? name === "slice" ? `, ${a} + ${b}` : `, ${b}` : ""})`;
+    if (lang === "liquid")
+      return `${inp()} | slice: ${a}${b
+        ? name === "slice" ? `, ${b}` : `, (${b}) - (${a})` : ""}`;
+    if (lang === "twig")
+      return `${inp()}|slice(${a}${b
+        ? name === "slice" ? `, ${b}` : `, (${b}) - (${a})` : ""})`;
+    if (lang === "freemarker")
+      return `${inp()}?substring(${a}${b
+        ? name === "slice" ? `, ${a} + ${b}` : `, ${b}` : ""})`;
+  }
+  if (name === "slice_parts" && lang !== "jinja") {
+    if (lang === "twig" || lang === "nunjucks") {
+      if (args[1]) t1("filter-slice",
+        "jinja slice fill value dropped in batch bridge");
+      return `${inp()} | batch(${args[0] ? self(args[0]) : "1"})`;
+    }
+  }
+  if (name === "join" && kwArg("attribute") && lang === "liquid") {
+    const prop = strArg(kwArg("attribute"));
+    if (prop)
+      return `${inp()} | map: ${JSON.stringify(prop)} | join: ` +
+        `${args[0] && args[0].kind !== "map" ? self(args[0]) : '", "'}`;
+  }
+  if (name === "default" && args[1] && lang === "liquid") {
+    t1("filter-default",
+      "default(boolean) bridged as liquid default, which also triggers on empty");
+    args = [args[0]!];
+  }
   const spelling = FILTER_SPELLING[lang]?.[name];
   if (spelling) {
     const argStr = (a: Expr): string => {
@@ -1381,72 +2078,72 @@ function filterExprStr(name: string, input: Expr, args: Expr[], ctx: EmitCtx): s
   }
   // code dialects: known filters become calls/methods
   const a = args.map(self);
-  const inp = self(input);
+  const inpStr = self(input);
   const js: Record<string, string> = {
-    upper: `${inp}.toUpperCase()`, lower: `${inp}.toLowerCase()`,
-    length: `${inp}.length`, join: `${inp}.join(${a[0] ?? '", "'})`,
-    trim: `${inp}.trim()`, first: `${inp}[0]`, last: `${inp}[${inp}.length - 1]`,
-    reverse: `[...${inp}].reverse()`, sort: `[...${inp}].sort()`,
-    keys: `Object.keys(${inp})`, json: `JSON.stringify(${inp})`,
-    default: `(${inp} ?? ${a[0] ?? '""'})`, replace: `${inp}.replaceAll(${a[0]}, ${a[1]})`,
-    abs: `Math.abs(${inp})`, round: `Math.round(${inp})`,
-    int: `parseInt(${inp})`, float: `parseFloat(${inp})`,
-    string: `String(${inp})`, urlencode: `encodeURIComponent(${inp})`,
-    capitalize: `(${inp}.charAt(0).toUpperCase() + ${inp}.slice(1))`,
+    upper: `${inpStr}.toUpperCase()`, lower: `${inpStr}.toLowerCase()`,
+    length: `${inpStr}.length`, join: `${inpStr}.join(${a[0] ?? '", "'})`,
+    trim: `${inpStr}.trim()`, first: `${inpStr}[0]`, last: `${inpStr}[${inpStr}.length - 1]`,
+    reverse: `[...${inpStr}].reverse()`, sort: `[...${inpStr}].sort()`,
+    keys: `Object.keys(${inpStr})`, json: `JSON.stringify(${inpStr})`,
+    default: `(${inpStr} ?? ${a[0] ?? '""'})`, replace: `${inpStr}.replaceAll(${a[0]}, ${a[1]})`,
+    abs: `Math.abs(${inpStr})`, round: `Math.round(${inpStr})`,
+    int: `parseInt(${inpStr})`, float: `parseFloat(${inpStr})`,
+    string: `String(${inpStr})`, urlencode: `encodeURIComponent(${inpStr})`,
+    capitalize: `(${inpStr}.charAt(0).toUpperCase() + ${inpStr}.slice(1))`,
   };
   const ruby: Record<string, string> = {
-    upper: `${inp}.upcase`, lower: `${inp}.downcase`, length: `${inp}.length`,
-    join: `${inp}.join(${a[0] ?? '", "'})`, trim: `${inp}.strip`,
-    first: `${inp}.first`, last: `${inp}.last`, reverse: `${inp}.reverse`,
-    sort: `${inp}.sort`, keys: `${inp}.keys`, json: `${inp}.to_json`,
-    default: `(${inp} || ${a[0] ?? '""'})`, replace: `${inp}.gsub(${a[0]}, ${a[1]})`,
-    abs: `${inp}.abs`, round: `${inp}.round`, int: `${inp}.to_i`,
-    float: `${inp}.to_f`, string: `${inp}.to_s`, capitalize: `${inp}.capitalize`,
-    title: `${inp}.titleize`, urlencode: `ERB::Util.url_encode(${inp})`,
-    date: `${inp}.strftime(${a[0] ?? '"%Y-%m-%d"'})`,
+    upper: `${inpStr}.upcase`, lower: `${inpStr}.downcase`, length: `${inpStr}.length`,
+    join: `${inpStr}.join(${a[0] ?? '", "'})`, trim: `${inpStr}.strip`,
+    first: `${inpStr}.first`, last: `${inpStr}.last`, reverse: `${inpStr}.reverse`,
+    sort: `${inpStr}.sort`, keys: `${inpStr}.keys`, json: `${inpStr}.to_json`,
+    default: `(${inpStr} || ${a[0] ?? '""'})`, replace: `${inpStr}.gsub(${a[0]}, ${a[1]})`,
+    abs: `${inpStr}.abs`, round: `${inpStr}.round`, int: `${inpStr}.to_i`,
+    float: `${inpStr}.to_f`, string: `${inpStr}.to_s`, capitalize: `${inpStr}.capitalize`,
+    title: `${inpStr}.titleize`, urlencode: `ERB::Util.url_encode(${inpStr})`,
+    date: `${inpStr}.strftime(${a[0] ?? '"%Y-%m-%d"'})`,
   };
   const php: Record<string, string> = {
-    upper: `strtoupper(${inp})`, lower: `strtolower(${inp})`,
-    length: `count(${inp})`, join: `implode(${a[0] ?? '", "'}, ${inp})`,
-    trim: `trim(${inp})`, first: `${inp}[0]`, json: `json_encode(${inp})`,
-    default: `(${inp} ?? ${a[0] ?? '""'})`,
-    replace: `str_replace(${a[0]}, ${a[1]}, ${inp})`, abs: `abs(${inp})`,
-    round: `round(${inp})`, int: `(int) ${inp}`, float: `(float) ${inp}`,
-    capitalize: `ucfirst(${inp})`, title: `ucwords(${inp})`,
-    urlencode: `urlencode(${inp})`, keys: `array_keys(${inp})`,
-    reverse: `array_reverse(${inp})`, date: `date(${a[0] ?? '"Y-m-d"'}, ${inp})`,
+    upper: `strtoupper(${inpStr})`, lower: `strtolower(${inpStr})`,
+    length: `count(${inpStr})`, join: `implode(${a[0] ?? '", "'}, ${inpStr})`,
+    trim: `trim(${inpStr})`, first: `${inpStr}[0]`, json: `json_encode(${inpStr})`,
+    default: `(${inpStr} ?? ${a[0] ?? '""'})`,
+    replace: `str_replace(${a[0]}, ${a[1]}, ${inpStr})`, abs: `abs(${inpStr})`,
+    round: `round(${inpStr})`, int: `(int) ${inpStr}`, float: `(float) ${inpStr}`,
+    capitalize: `ucfirst(${inpStr})`, title: `ucwords(${inpStr})`,
+    urlencode: `urlencode(${inpStr})`, keys: `array_keys(${inpStr})`,
+    reverse: `array_reverse(${inpStr})`, date: `date(${a[0] ?? '"Y-m-d"'}, ${inpStr})`,
   };
   const csharp: Record<string, string> = {
-    upper: `${inp}.ToUpper()`, lower: `${inp}.ToLower()`,
-    length: `${inp}.Length`, join: `string.Join(${a[0] ?? '", "'}, ${inp})`,
-    trim: `${inp}.Trim()`, json: `JsonSerializer.Serialize(${inp})`,
-    default: `(${inp} ?? ${a[0] ?? '""'})`,
-    replace: `${inp}.Replace(${a[0]}, ${a[1]})`, abs: `Math.Abs(${inp})`,
-    round: `Math.Round(${inp})`, capitalize: `${inp}`,
+    upper: `${inpStr}.ToUpper()`, lower: `${inpStr}.ToLower()`,
+    length: `${inpStr}.Length`, join: `string.Join(${a[0] ?? '", "'}, ${inpStr})`,
+    trim: `${inpStr}.Trim()`, json: `JsonSerializer.Serialize(${inpStr})`,
+    default: `(${inpStr} ?? ${a[0] ?? '""'})`,
+    replace: `${inpStr}.Replace(${a[0]}, ${a[1]})`, abs: `Math.Abs(${inpStr})`,
+    round: `Math.Round(${inpStr})`, capitalize: `${inpStr}`,
   };
   const velocity: Record<string, string> = {
-    upper: `${inp}.toUpperCase()`, lower: `${inp}.toLowerCase()`,
-    length: `${inp}.size()`, trim: `${inp}.trim()`,
-    replace: `${inp}.replace(${a[0]}, ${a[1]})`,
-    default: `(${inp} ? ${inp} : ${a[0] ?? '""'})`,
+    upper: `${inpStr}.toUpperCase()`, lower: `${inpStr}.toLowerCase()`,
+    length: `${inpStr}.size()`, trim: `${inpStr}.trim()`,
+    replace: `${inpStr}.replace(${a[0]}, ${a[1]})`,
+    default: `(${inpStr} ? ${inpStr} : ${a[0] ?? '""'})`,
   };
   const thymeleaf: Record<string, string> = {
-    upper: `#strings.toUpperCase(${inp})`, lower: `#strings.toLowerCase(${inp})`,
-    length: `#lists.size(${inp})`, join: `#strings.listJoin(${inp}, ${a[0] ?? '", "'})`,
-    trim: `#strings.trim(${inp})`, capitalize: `#strings.capitalize(${inp})`,
-    default: `(${inp} ?: ${a[0] ?? "''"})`,
-    replace: `#strings.replace(${inp}, ${a[0]}, ${a[1]})`,
-    date: `#dates.format(${inp}, ${a[0] ?? "'yyyy-MM-dd'"})`,
-    round: `#numbers.formatDecimal(${inp}, 1, ${a[0] ?? "2"})`,
-    json: `${inp}`,
+    upper: `#strings.toUpperCase(${inpStr})`, lower: `#strings.toLowerCase(${inpStr})`,
+    length: `#lists.size(${inpStr})`, join: `#strings.listJoin(${inpStr}, ${a[0] ?? '", "'})`,
+    trim: `#strings.trim(${inpStr})`, capitalize: `#strings.capitalize(${inpStr})`,
+    default: `(${inpStr} ?: ${a[0] ?? "''"})`,
+    replace: `#strings.replace(${inpStr}, ${a[0]}, ${a[1]})`,
+    date: `#dates.format(${inpStr}, ${a[0] ?? "'yyyy-MM-dd'"})`,
+    round: `#numbers.formatDecimal(${inpStr}, 1, ${a[0] ?? "2"})`,
+    json: `${inpStr}`,
   };
   const xpath: Record<string, string> = {
-    length: `count(${inp})`, upper: `upper-case(${inp})`,
-    lower: `lower-case(${inp})`, trim: `normalize-space(${inp})`,
-    replace: `replace(${inp}, ${a[0]}, ${a[1]})`, abs: `abs(${inp})`,
-    round: `round(${inp})`, string: `string(${inp})`,
-    join: `string-join(${inp}, ${a[0] ?? '", "'})`,
-    default: `(${inp}, ${a[0] ?? "''"})[1]`,
+    length: `count(${inpStr})`, upper: `upper-case(${inpStr})`,
+    lower: `lower-case(${inpStr})`, trim: `normalize-space(${inpStr})`,
+    replace: `replace(${inpStr}, ${a[0]}, ${a[1]})`, abs: `abs(${inpStr})`,
+    round: `round(${inpStr})`, string: `string(${inpStr})`,
+    join: `string-join(${inpStr}, ${a[0] ?? '", "'})`,
+    default: `(${inpStr}, ${a[0] ?? "''"})[1]`,
   };
   const table = cfg.dialect === "js" ? js
     : cfg.dialect === "ruby" ? ruby
@@ -1465,7 +2162,7 @@ function filterExprStr(name: string, input: Expr, args: Expr[], ctx: EmitCtx): s
   if (lang === "handlebars") {
     // helper call form; only meaningful as a whole output, handled there.
     // Nested: subexpression.
-    return `(${name} ${inp}${a.length ? " " + a.join(" ") : ""})`;
+    return `(${name} ${inpStr}${a.length ? " " + a.join(" ") : ""})`;
   }
   losses.t2(`${lang}/filter-${name}`,
     `filter "${name}" has no ${cfg.name} equivalent`);
@@ -1476,7 +2173,7 @@ function filterExprStr(name: string, input: Expr, args: Expr[], ctx: EmitCtx): s
 function outputInner(node: Extract<TplNode, { kind: "output" }>, ctx: EmitCtx): string {
   let s = exprStr(node.expr, ctx);
   for (const f of node.filters ?? []) {
-    if (ESCAPE_FILTERS.has(f.name)) continue; // folded into escaped flag
+    if (ESCAPE_FILTERS.has(f.name) && !f.args.length) continue; // folded
     // re-wrap through filterExprStr using a synthetic input marker:
     // build by string substitution is unsafe; instead fold via Expr call
     const wrapped: Expr = { kind: "call",
@@ -1495,11 +2192,13 @@ type Seg = {
   text: string;          // literal text, or tag content (trimmed of markers)
   flavor: string;        // tag flavor: output/raw/comment/stmt/...
   raw: string;           // whole raw tag incl. delimiters
-  trimLeft?: boolean;    // whitespace-control marker before tag
-  trimRight?: boolean;   // whitespace-control marker after tag
+  trimLeft?: "all" | "spaces";   // whitespace-control marker before tag
+  trimRight?: "all" | "spaces" | "newline"; // marker after tag
 };
 
-type Delim = { open: string; close: string; flavor: string };
+type Delim = { open: string; close: string; flavor: string;
+  /** opener itself slurps preceding whitespace (EJS <%_) */
+  trimLeft?: boolean };
 
 /** Split source into text/tag segments. Close delimiter search skips
  *  quoted strings. Whitespace-control markers (- ~ _ adjacent to the
@@ -1541,12 +2240,21 @@ function scanTags(src: string, delims: Delim[]): Seg[] {
     }
     if (!closed) throw new Error(`unclosed tag ${d.open} ... ${d.close}`);
     const raw = src.slice(best, j + d.close.length);
-    let trimLeft = false, trimRight = false;
+    let trimLeft: Seg["trimLeft"] = d.trimLeft ? "all" : undefined;
+    let trimRight: Seg["trimRight"];
     if (/^[-~_]/.test(content) && d.flavor !== "comment") {
-      trimLeft = true; content = content.slice(1);
+      // Twig ~ trims spaces/tabs but not newlines; - and _ trim all
+      trimLeft = content[0] === "~" &&
+        (d.flavor === "output" || d.flavor === "stmt") ? "spaces" : "all";
+      content = content.slice(1);
     }
     if (/[-~_]$/.test(content) && d.flavor !== "comment") {
-      trimRight = true; content = content.slice(0, -1);
+      const marker = content[content.length - 1]!;
+      // EJS/ERB -%> trims one following newline; _%> slurps all
+      trimRight = marker === "~" &&
+          (d.flavor === "output" || d.flavor === "stmt") ? "spaces"
+        : marker === "-" && d.open.startsWith("<%") ? "newline" : "all";
+      content = content.slice(0, -1);
     }
     segs.push({ type: "tag", text: content, flavor: d.flavor, raw,
       trimLeft, trimRight });
@@ -1558,11 +2266,16 @@ function scanTags(src: string, delims: Delim[]): Seg[] {
     if (s.type !== "tag") continue;
     if (s.trimLeft) {
       const prev = segs[k - 1];
-      if (prev?.type === "text") prev.text = prev.text.replace(/\s+$/, "");
+      if (prev?.type === "text")
+        prev.text = prev.text.replace(
+          s.trimLeft === "spaces" ? /[ \t]+$/ : /\s+$/, "");
     }
     if (s.trimRight) {
       const next = segs[k + 1];
-      if (next?.type === "text") next.text = next.text.replace(/^\s+/, "");
+      if (next?.type === "text")
+        next.text = next.text.replace(
+          s.trimRight === "spaces" ? /^[ \t]+/
+            : s.trimRight === "newline" ? /^[ \t]*\r?\n/ : /^\s+/, "");
     }
   }
   return segs.filter((s) => s.type !== "text" || s.text.length > 0);
@@ -1642,10 +2355,17 @@ function outputNode(src: string, dialect: string, defaultEscaped: boolean,
   let escaped = defaultEscaped;
   const kept: TplFilter[] = [];
   for (const f of filters) {
-    if (f.name === "escape") escaped = true;
-    else if (f.name === "raw") escaped = false;
+    if (f.name === "escape" &&
+        (!f.args.length ||
+         (f.args[0]?.kind === "string" && f.args[0].value === "html")))
+      escaped = true;
+    else if (f.name === "raw" && !f.args.length) escaped = false;
     else kept.push(f);
   }
+  // super()/parent() return already-safe markup: canonical escaped=true
+  if (expr.kind === "call" && expr.callee.kind === "name" &&
+      expr.callee.name === "$super")
+    escaped = true;
   return { kind: "output", expr, escaped,
     filters: kept.length ? kept : undefined };
 }
@@ -1741,6 +2461,7 @@ function liftBraceTag(src: string, cfg: Cfg, losses: Losses): TplNode[] {
   const isStmt = (seg: Seg, words: string[]) =>
     seg.flavor === "stmt" && words.includes(tagWord(seg));
   let captureSeq = 0;
+  const cycleVars = new Map<string, string>();
   /** Capture a whole block verbatim (raw node) to its matching end tag. */
   const captureRaw = (seg: Seg, p: SegParser, word: string): TplNode => {
     const endWord = `end${word}`;
@@ -1869,14 +2590,30 @@ function liftBraceTag(src: string, cfg: Cfg, losses: Losses): TplNode[] {
     mod(/\bwithout\s+context\b/, "$withContext", { kind: "bool", value: false });
     mod(/\bwith\s+context\b/, "$withContext", { kind: "bool", value: true });
     mod(/\bonly\s*$/, "$only", { kind: "bool", value: true });
-    if (rest) {
-      if (/^(with|for)\s+\S+$/.test(rest) && lang === "liquid") {
+    if (rest && lang === "liquid") {
+      // {% include/render 'card' with product [as item] [, k: v] %}
+      // {% render 'card' for products [as product] [, k: v] %}
+      const m = /^(with|for)\s+([\s\S]+?)(?:\s+as\s+([A-Za-z_]\w*))?\s*(?:,\s*([\s\S]+))?$/
+        .exec(rest);
+      if (m) {
+        const base = (path.split("/").pop() ?? path)
+          .replace(/\.[^.]*$/, "").replace(/-/g, "_");
+        const varName = m[3] ?? base;
+        if (m[4]) Object.assign(args, parseKwArgs(m[4], cfg.dialect, losses));
+        const inc: TplNode = { kind: "include", path,
+          args: Object.keys(args).length ? args : undefined };
         losses.t1("liquid/include-with",
-          `include ${rest} (context variable binding) kept unmodelled`);
-      } else {
-        Object.assign(args, parseKwArgs(rest, cfg.dialect, losses));
+          `include ${m[1]} bridged as ${m[1] === "for" ? "a for loop" : "an assignment"} binding ${varName}; render scope isolation differs`);
+        if (m[1] === "for")
+          return { kind: "for", name: varName,
+            iter: liftExpr(m[2]!, "liquid", losses), body: [inc] };
+        return { kind: "fragment", body: [
+          { kind: "set", name: varName,
+            expr: liftExpr(m[2]!, "liquid", losses) }, inc] };
       }
     }
+    if (rest)
+      Object.assign(args, parseKwArgs(rest, cfg.dialect, losses));
     return { kind: "include", path,
       args: Object.keys(args).length ? args : undefined };
   };
@@ -2103,11 +2840,99 @@ function liftBraceTag(src: string, cfg: Cfg, losses: Losses): TplNode[] {
           { kind: "text", text: "</tr></table>" },
         ] };
       }
-      case "cycle": case "increment": case "decrement":
-      case "break": case "continue": {
-        if (word !== "break" && word !== "continue")
-          losses.t1(`${lang}/${word}`, `{% ${word} %} kept as raw (unmodelled)`);
-        return { kind: "raw", lang, source: seg.raw };
+      case "break": case "continue":
+        return { kind: word };
+      case "cycle": {
+        // {% cycle 'a', 'b' %} / {% cycle group: 'a', 'b' %} -> counter
+        const groupM = /^([A-Za-z_][\w-]*)\s*:\s*([\s\S]+)$/.exec(rest.trim());
+        const sig = rest.trim();
+        if (!cycleVars.has(sig))
+          cycleVars.set(sig, `__slop_cycle_${cycleVars.size + 1}`);
+        const counter = cycleVars.get(sig)!;
+        const values = splitTopLevel(groupM ? groupM[2]! : rest, ",")
+          .map((v) => liftExpr(v.trim(), cfg.dialect, losses));
+        losses.t1(`${lang}/cycle`,
+          "cycle bridged as an explicit counter variable; counter scope/reset semantics differ");
+        const bump: Expr = { kind: "binary", op: "+",
+          left: { kind: "call",
+            callee: { kind: "name", name: "$filter:default" },
+            args: [{ kind: "name", name: counter },
+                   { kind: "int", value: -1 }] },
+          right: { kind: "int", value: 1 } };
+        return { kind: "fragment", body: [
+          { kind: "set", name: counter, expr: bump },
+          { kind: "output", escaped: cfg.escaped,
+            expr: { kind: "index",
+              object: { kind: "array", items: values },
+              index: { kind: "binary", op: "%",
+                left: { kind: "name", name: counter },
+                right: { kind: "int", value: values.length } } } },
+        ] };
+      }
+      case "increment": case "decrement": {
+        const name = rest.trim();
+        const counter = `__slop_${word}_${name.replace(/[^\w]/g, "_")}`;
+        losses.t1(`${lang}/${word}`,
+          `${word} bridged as an explicit counter variable independent of {% assign ${name} %}`);
+        const start = word === "increment" ? -1 : 0;
+        return { kind: "fragment", body: [
+          { kind: "set", name: counter,
+            expr: { kind: "binary", op: word === "increment" ? "+" : "-",
+              left: { kind: "call",
+                callee: { kind: "name", name: "$filter:default" },
+                args: [{ kind: "name", name: counter },
+                       { kind: "int", value: start }] },
+              right: { kind: "int", value: 1 } } },
+          { kind: "output", escaped: cfg.escaped,
+            expr: { kind: "name", name: counter } },
+        ] };
+      }
+      case "form": case "paginate": {
+        const body = parseBlockBody(p, word);
+        losses.t1(`${lang}/${word}`,
+          word === "form"
+            ? "Shopify form tag bridged as a plain <form>; form type/action/attributes dropped"
+            : "paginate bridged as rendering the full collection; pagination controls dropped");
+        return word === "form"
+          ? { kind: "fragment", body: [
+              { kind: "text", text: "<form>" }, ...body,
+              { kind: "text", text: "</form>" }] }
+          : { kind: "fragment", body };
+      }
+      case "section": case "sections": {
+        const parsed = parsePathArg(rest.trim());
+        losses.t1(`${lang}/${word}`,
+          `Shopify ${word} bridged as include of the section template`);
+        return { kind: "include", path: parsed.path };
+      }
+      case "layout": {
+        const parsed = parsePathArg(rest.trim());
+        losses.t1(`${lang}/layout`,
+          "Shopify layout bridged as template inheritance (extends)");
+        return { kind: "extends", path: parsed.path };
+      }
+      case "style": case "javascript": case "schema": {
+        let text = "";
+        const endWord = `end${word}`;
+        while (p.peek()) {
+          const s2 = p.next();
+          if (s2.type === "tag" && isStmt(s2, [endWord])) break;
+          text += s2.raw;
+          if (!p.peek()) throw new Error(`${lang}: unclosed ${word} block`);
+        }
+        losses.t1(`${lang}/${word}`,
+          word === "schema"
+            ? "section schema (settings JSON) dropped; it has no rendering"
+            : `{% ${word} %} bridged as a literal <${word === "style" ? "style" : "script"}> element`);
+        if (word === "schema") return { kind: "comment", text: `schema: ${text.trim().slice(0, 80)}` };
+        const tag = word === "style" ? "style" : "script";
+        return { kind: "text", text: `<${tag}>${text}</${tag}>` };
+      }
+      case "cache": {
+        const body = parseBlockBody(p, "cache");
+        losses.t1(`${lang}/cache`,
+          "cache block bridged as its body; caching/TTL dropped (output unchanged)");
+        return { kind: "fragment", body };
       }
       case "autoescape": {
         const body = parseBlockBody(p, "autoescape");
@@ -2203,9 +3028,58 @@ function liftBraceTag(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       }
       case "call":
         return captureRaw(seg, p, "call");
-      case "from": case "import": case "use": case "do": case "flush":
-      case "deprecated": case "debug": {
-        losses.t1(`${lang}/${word}`, `{% ${word} %} kept as raw (unmodelled)`);
+      case "import": {
+        const m = /^(['"])([^'"]+)\1\s+as\s+([A-Za-z_$][\w$]*)\s*(with\s+context|without\s+context)?$/
+          .exec(rest.trim()) ??
+          /^(_self)\s+as\s+([A-Za-z_$][\w$]*)\s*(with\s+context|without\s+context)?$/
+            .exec(rest.trim());
+        if (!m) {
+          losses.t1(`${lang}/import`, `{% import ${rest} %} kept as raw (unmodelled form)`);
+          return { kind: "raw", lang, source: seg.raw };
+        }
+        const selfForm = m[1] === "_self";
+        const path = selfForm ? "_self" : m[2]!;
+        const alias = selfForm ? m[2]! : m[3]!;
+        const wc = selfForm ? m[3] : m[4];
+        return { kind: "import", path, alias,
+          ...(wc ? { withContext: wc.startsWith("with ") } : {}) };
+      }
+      case "from": {
+        const m = /^(['"])([^'"]+)\1\s+import\s+([\s\S]+)$/.exec(rest.trim());
+        if (!m) {
+          losses.t1(`${lang}/from`, `{% from ${rest} %} kept as raw (unmodelled form)`);
+          return { kind: "raw", lang, source: seg.raw };
+        }
+        let namesSrc = m[3]!.trim();
+        let withContext: boolean | undefined;
+        const wcM = /\s+(with\s+context|without\s+context)$/.exec(namesSrc);
+        if (wcM) {
+          withContext = wcM[1]!.startsWith("with ");
+          namesSrc = namesSrc.slice(0, wcM.index).trim();
+        }
+        const names = splitTopLevel(namesSrc, ",").map((part) => {
+          const nm = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/
+            .exec(part.trim());
+          return nm ? { name: nm[1]!, alias: nm[2] } : { name: part.trim() };
+        });
+        return { kind: "import", path: m[2]!, names,
+          ...(withContext !== undefined ? { withContext } : {}) };
+      }
+      case "do": {
+        losses.t1(`${lang}/do`,
+          "{% do %} bridged as assignment to a throwaway variable; side effect preserved");
+        return { kind: "set", name: "__slop_do",
+          expr: liftExpr(rest, cfg.dialect, losses) };
+      }
+      case "flush": case "deprecated": case "debug": {
+        losses.t1(`${lang}/${word}`,
+          word === "flush" ? "{% flush %} dropped (output flushing only)"
+          : word === "deprecated" ? "{% deprecated %} notice dropped"
+          : "{% debug %} context dump dropped");
+        return { kind: "comment", text: `${word} ${rest}`.trim() };
+      }
+      case "use": {
+        losses.t1(`${lang}/use`, `{% use %} kept as raw (block reuse is unmodelled)`);
         return { kind: "raw", lang, source: seg.raw };
       }
       default:
@@ -2369,6 +3243,7 @@ function hbValue(src: string, losses: Losses): Expr {
 function liftMustacheLike(src: string, cfg: Cfg, losses: Losses): TplNode[] {
   const lang = cfg.id;
   const hb = lang === "handlebars";
+  const inlinePartials = new Set<string>();
   // mustache delimiter change {{=<% %>=}}: re-scan with new delimiters
   let delims: Delim[] = hb
     ? [{ open: "{{!--", close: "--}}", flavor: "comment" },
@@ -2450,7 +3325,20 @@ function liftMustacheLike(src: string, cfg: Cfg, losses: Losses): TplNode[] {
           else losses.t1(`${lang}/partial-args`,
             `partial argument kept unmodelled: ${kv}`);
         }
-        return { kind: "include", path: unquote(path),
+        const name = unquote(path);
+        if (inlinePartials.has(name)) {
+          const { $context, ...hash } = args;
+          const callArgs: Expr[] = [];
+          if (Object.keys(hash).length)
+            callArgs.push({ kind: "map", entries: Object.entries(hash).map(
+              ([k, v]) => ({ key: { kind: "string" as const, value: k },
+                value: v })) });
+          else if ($context) callArgs.push($context);
+          return { kind: "output", escaped: false,
+            expr: { kind: "call", callee: { kind: "name", name },
+              args: callArgs } };
+        }
+        return { kind: "include", path: name,
           args: Object.keys(args).length ? args : undefined };
       }
       case "&":
@@ -2464,6 +3352,19 @@ function liftMustacheLike(src: string, cfg: Cfg, losses: Losses): TplNode[] {
           (s.text.trim() === `/${word}` ||
            (hb && s.text.trim() === "else") ||
            (hb && /^else\s/.test(s.text.trim())));
+        if (hb && (word === "*inline" ||
+            (word === "*" && /^inline\b/.test(argSrc)))) {
+          const name = unquote(argSrc.replace(/^inline\s+/, "")
+            .split(/\s+/)[0] ?? "");
+          inlinePartials.add(name);
+          const stopInline = (s: Seg) =>
+            s.flavor === "tag" && s.text.trim() === "/inline";
+          const body = p.parseUntil(stopInline);
+          p.expectStop(stopInline, "inline partial");
+          losses.t1("handlebars/inline-partial",
+            "inline partial bridged as a parameterless macro");
+          return { kind: "macro", name, params: [], body };
+        }
         if (hb && (word === "if" || word === "unless")) {
           const cond = handlebarsArgSrc(argSrc, losses);
           const body = p.parseUntil(isStop);
@@ -2513,11 +3414,14 @@ function liftMustacheLike(src: string, cfg: Cfg, losses: Losses): TplNode[] {
           if (bp) {
             const alias = bp[2]!.trim().split(/\s+/)[0]!;
             const bound = new Map<string, Expr>([
-              [alias, path],
+              [alias, { kind: "name", name: alias }],
             ]);
             body = renameContext(body, alias, bound);
             losses.t1("handlebars/with-block-params",
-              "with block param bridged by substituting the bound path");
+              "with block param bridged as set alias + truthiness if");
+            return { kind: "if", branches: [{ cond: path, body: [
+              { kind: "set", name: alias, expr: path }, ...body] }],
+              else: elseBody };
           }
           if (elseBody)
             return { kind: "fragment", body: [
@@ -2690,7 +3594,7 @@ function liftAngle(src: string, cfg: Cfg, losses: Losses): TplNode[] {
     : [{ open: "<%#", close: "%>", flavor: "comment" },
        { open: "<%=", close: "%>", flavor: "output" },
        { open: "<%-", close: "%>", flavor: "raw-output" },
-       { open: "<%_", close: "%>", flavor: "stmt" },
+       { open: "<%_", close: "%>", flavor: "stmt", trimLeft: true },
        { open: "<%%", close: "%>", flavor: "literal" },
        { open: "<%", close: "%>", flavor: "stmt" }];
   const segs = scanTags(src, delims);
@@ -2816,7 +3720,7 @@ const BLADE_DIRECTIVES = new Set([
   "slot", "endslot", "props", "php", "endphp", "verbatim", "endverbatim",
   "auth", "endauth", "guest", "endguest", "can", "endcan", "cannot",
   "endcannot", "isset", "endisset", "unless", "endunless", "switch",
-  "case", "break", "default", "endswitch", "csrf", "method", "parent",
+  "case", "break", "continue", "default", "endswitch", "csrf", "method", "parent",
   "once", "endonce", "push", "endpush", "stack", "prepend", "endprepend",
   "env", "endenv", "production", "endproduction", "hasSection",
   "sectionMissing", "checked", "selected", "disabled", "readonly",
@@ -2915,6 +3819,9 @@ function scanBlade(src: string): Seg[] {
 
 function liftBlade(src: string, cfg: Cfg, losses: Losses): TplNode[] {
   const segs = scanBlade(src);
+  if (segs.some((sg) => sg.type === "text" && /<x-[\w.-]+/.test(sg.text)))
+    losses.t1("blade/component-tag",
+      "anonymous component tag <x-...> in literal markup (unmodelled)");
   const isDir = (s: Seg, words: string[]) =>
     s.flavor === "directive" && words.includes(tagWord(s));
   const handle = (seg: Seg, p: SegParser): TplNode | null => {
@@ -3290,15 +4197,91 @@ function liftBlade(src: string, cfg: Cfg, losses: Losses): TplNode[] {
           losses.t1("blade/php", "@php(...) statement kept raw");
           return { kind: "raw", lang: "blade", source: seg.raw };
         }
+        let code = "";
         let source = seg.raw;
         while (p.peek()) {
           const s = p.next();
           source += s.raw;
           if (s.flavor === "directive" && tagWord(s) === "endphp") break;
+          code += s.raw;
           if (!p.peek()) throw new Error("blade: unclosed @php block");
         }
+        const stmts = splitTopLevel(code, ";").filter((x) => x.trim());
+        const sets: TplNode[] = [];
+        let simple = stmts.length > 0;
+        for (const stmt of stmts) {
+          const m = /^\$([A-Za-z_]\w*)\s*=\s*([\s\S]+)$/.exec(stmt.trim());
+          if (!m || stmt.includes("==")) { simple = false; break; }
+          sets.push({ kind: "set", name: m[1]!,
+            expr: liftExpr(m[2]!, "php", losses) });
+        }
+        if (simple) return { kind: "fragment", body: sets };
         losses.t1("blade/php", "@php block kept raw (unmodelled)");
         return { kind: "raw", lang: "blade", source };
+      }
+      case "parent":
+        return { kind: "output", escaped: true,
+          expr: { kind: "call", callee: { kind: "name", name: "$super" },
+            args: [] } };
+      case "break": case "continue": {
+        const node: TplNode = { kind: word };
+        if (rest)
+          return { kind: "if", branches: [{
+            cond: liftExpr(rest, "php", losses), body: [node] }] };
+        return node;
+      }
+      case "props": case "aware": {
+        // @props(['title', 'count' => 0]) component prop declarations:
+        // defaults become assignments; bare props are caller inputs.
+        const inner = rest.trim().replace(/^\[|\]$/g, "");
+        const sets: TplNode[] = [];
+        for (const part of splitTopLevel(inner, ",")) {
+          const m = /^'([A-Za-z_]\w*)'\s*=>\s*([\s\S]+)$/.exec(part.trim());
+          if (m) sets.push({ kind: "set", name: m[1]!,
+            expr: liftExpr(m[2]!, "php", losses) });
+        }
+        losses.t1(`blade/${word}`,
+          `@${word} bridged as prop-default assignments; declared prop names without defaults are caller inputs`);
+        return { kind: "fragment", body: sets };
+      }
+      case "component": {
+        const parts = splitTopLevel(rest, ",");
+        const path = unquote((parts[0] ?? "").trim());
+        let args: Record<string, Expr> = {};
+        if (parts[1]) {
+          const inner = parts[1].trim().replace(/^\[|\]$/g, "");
+          args = parseKwArgs(inner.replace(/=>/g, ":"), "php", losses);
+        }
+        const body = p.parseUntil((s2) => isDir(s2, ["endcomponent"]));
+        p.expectStop((s2) => isDir(s2, ["endcomponent"]), "@component block");
+        // @slot('name')...@endslot bodies arrive as block nodes (below);
+        // default slot is the remaining body. Capture both as variables
+        // and pass them as include arguments.
+        const captures: TplNode[] = [];
+        const slotArgs: Record<string, Expr> = { ...args };
+        const defaultBody: TplNode[] = [];
+        for (const n of body) {
+          if (n.kind === "block") {
+            const varName = `__slot_${n.name}`;
+            captures.push({ kind: "set", name: varName, body: n.body });
+            slotArgs[n.name] = { kind: "name", name: varName };
+          } else defaultBody.push(n);
+        }
+        if (defaultBody.some((n) => n.kind !== "text" || n.text.trim())) {
+          captures.push({ kind: "set", name: "__slot", body: defaultBody });
+          slotArgs.slot = { kind: "name", name: "__slot" };
+        }
+        losses.t1("blade/component",
+          "@component bridged as slot captures plus include; component class/props resolution differs");
+        return { kind: "fragment", body: [...captures,
+          { kind: "include", path,
+            args: Object.keys(slotArgs).length ? slotArgs : undefined }] };
+      }
+      case "slot": {
+        const name = unquote(rest.trim());
+        const body = p.parseUntil((s2) => isDir(s2, ["endslot"]));
+        p.expectStop((s2) => isDir(s2, ["endslot"]), "@slot block");
+        return { kind: "block", name, body };
       }
       case "verbatim": {
         let text = "";
@@ -3349,9 +4332,13 @@ const SMARTY_KEYWORDS = new Set([
   "html_options", "html_checkboxes", "html_radios", "html_select_date",
   "html_select_time", "html_table", "mailto", "math", "textformat",
   "fetch", "debug", "config_load", "call", "append", "setfilter",
+  "break", "continue",
 ]);
 
 function scanSmarty(src: string): Seg[] {
+  const definedFns = new Set(
+    [...src.matchAll(/\{function\s+name=['"]?([A-Za-z_]\w*)/g)]
+      .map((m) => m[1]!));
   const segs: Seg[] = [];
   let i = 0, textStart = 0;
   const pushText = (end: number) => {
@@ -3374,7 +4361,10 @@ function scanSmarty(src: string): Seg[] {
       const m = /^\{\s*(\$|\/|#|"|')?([A-Za-z_][\w]*)?/.exec(src.slice(i));
       const isTag = m && (m[1] === "$" || m[1] === '"' || m[1] === "'" ||
         m[1] === "#" || (m[1] === "/" && m[2]) ||
-        (m[2] && SMARTY_KEYWORDS.has(m[2])));
+        (m[2] && SMARTY_KEYWORDS.has(m[2])) ||
+        // user function call {card title='Hi'} / defined {card}
+        (m[2] && (definedFns.has(m[2]) ||
+          /^\{\s*[A-Za-z_]\w*\s+[A-Za-z_]\w*\s*=/.test(src.slice(i)))));
       if (isTag) {
         // find closing } respecting quotes and nested {} in strings
         let j = i + 1, quote = "", depth = 0;
@@ -3547,7 +4537,55 @@ function liftSmarty(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         const name = unquote(attrs.name ?? rest.split(/\s/)[0]!);
         const body = p.parseUntil((s) => isTag(s, ["/block"]));
         p.expectStop((s) => isTag(s, ["/block"]), "{block}");
+        const superNode: TplNode = { kind: "output", escaped: true,
+          expr: { kind: "call", callee: { kind: "name", name: "$super" },
+            args: [] } };
+        if (/\bappend\b/.test(rest))
+          return { kind: "block", name, body: [superNode, ...body] };
+        if (/\bprepend\b/.test(rest))
+          return { kind: "block", name, body: [...body, superNode] };
         return { kind: "block", name, body };
+      }
+      case "break": case "continue":
+        return { kind: w };
+      case "section": {
+        const attrs = parseSmartyAttrs(rest);
+        const secName = unquote(attrs.name ?? "");
+        if (!secName || !attrs.loop)
+          throw new Error(`smarty: bad {section} header: ${rest}`);
+        const body = p.parseUntil((s2) => isTag(s2, ["sectionelse", "/section"]));
+        let elseBody: TplNode[] | undefined;
+        const stop = p.expectStop((s2) => isTag(s2, ["sectionelse", "/section"]),
+          "{section} block");
+        if (word(stop) === "sectionelse") {
+          elseBody = p.parseUntil((s2) => isTag(s2, ["/section"]));
+          p.expectStop((s2) => isTag(s2, ["/section"]), "{section} block");
+        }
+        const extra = ["start", "step", "max", "show"]
+          .filter((k) => attrs[k] !== undefined);
+        losses.t1("smarty/section",
+          `{section} bridged as for loop; ${secName} index bridged as loop.index0` +
+          (extra.length ? `; ${extra.join("/")} attribute(s) dropped` : ""));
+        const rewritten = mapNodeExprs(body, (e) => mapExpr(e, (x) => {
+          // $smarty.section.<name>.<meta>
+          if (x.kind === "member" && x.object.kind === "member" &&
+              x.object.name === secName &&
+              x.object.object.kind === "member" &&
+              x.object.object.name === "section")
+            return { kind: "member", object: { kind: "name", name: "loop" },
+              name: x.name === "index" ? "index0"
+                : x.name === "iteration" ? "index"
+                : x.name === "total" ? "length" : x.name };
+          if (x.kind === "index" && x.index.kind === "name" &&
+              x.index.name === secName)
+            return { kind: "index", object: x.object,
+              index: { kind: "member", object: { kind: "name", name: "loop" },
+                name: "index0" } };
+          return null;
+        }));
+        return { kind: "for", name: "item",
+          iter: liftExpr(attrs.loop, "smarty", losses),
+          body: rewritten, else: elseBody };
       }
       case "function": {
         const attrs = parseSmartyAttrs(rest);
@@ -3577,9 +4615,16 @@ function liftSmarty(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         p.expectStop((s2) => isTag(s2, [`/${w}`]), `{${w}} block`);
         losses.t1(`smarty/${w}`,
           w === "strip"
-            ? "{strip} bridged as plain body; whitespace stripping dropped"
+            ? "{strip} bridged by collapsing whitespace in literal text only"
             : "{nocache} bridged as plain body; cache exemption dropped");
-        return { kind: "fragment", body };
+        if (w !== "strip") return { kind: "fragment", body };
+        const squeeze = (nodes: TplNode[]): TplNode[] => nodes.map((n) =>
+          n.kind === "text"
+            ? { ...n, text: n.text.replace(/>\s+</g, "><")
+                .replace(/\n[ \t]+/g, "\n").replace(/[ \t]+\n/g, "\n") }
+            : "body" in n && n.body
+              ? { ...n, body: squeeze(n.body) } as TplNode : n);
+        return { kind: "fragment", body: squeeze(body) };
       }
       case "append": {
         const attrs = parseSmartyAttrs(rest);
@@ -3595,6 +4640,18 @@ function liftSmarty(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       default: {
         if (w.startsWith("/"))
           throw new Error(`smarty: unexpected {${w}} with no open block`);
+        if (/^[A-Za-z_]\w*$/.test(w) &&
+            (rest === "" || /^[A-Za-z_]\w*\s*=/.test(rest))) {
+          const attrs = parseSmartyAttrs(rest);
+          const entries = Object.entries(attrs).map(([k, v]) => ({
+            key: { kind: "string" as const, value: k },
+            value: liftExpr(v, "smarty", losses) }));
+          losses.t1("smarty/function-call",
+            `{${w}} bridged as macro call with named arguments`);
+          return { kind: "output", escaped: false,
+            expr: { kind: "call", callee: { kind: "name", name: w },
+              args: entries.length ? [{ kind: "map", entries }] : [] } };
+        }
         const endWord = `/${w}`;
         // block plugin? capture if a matching close exists ahead
         const hasClose = p.segs.slice(p.pos).some((s) => isTag(s, [endWord]));
@@ -3821,7 +4878,9 @@ function liftVelocity(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         p.expectStop((s) => isDir(s, ["end"]), "#define block");
         return { kind: "set", name: m?.[1] ?? rest, body };
       }
-      case "break": case "stop":
+      case "break":
+        return { kind: "break" };
+      case "stop":
         return { kind: "raw", lang: "velocity", source: seg.raw };
       default: {
         if (word === "else" || word === "elseif" || word === "end")
@@ -4158,20 +5217,64 @@ function liftFreemarker(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       case "include":
         return { kind: "include", path: unquote(rest.split(/\s/)[0]!) };
       case "macro": case "function": {
-        const parts = rest.split(/\s+/);
-        const name = parts[0]!;
-        const params = parts.slice(1).map((x) => {
+        const fm = /^([A-Za-z_]\w*)\s*(?:\(([\s\S]*)\))?\s*([\s\S]*)$/
+          .exec(rest)!;
+        const name = fm[1]!;
+        const paramSrc = fm[2] !== undefined
+          ? splitTopLevel(fm[2], ",").map((x) => x.trim()).filter(Boolean)
+          : fm[3]!.split(/\s+/).filter(Boolean);
+        const params = paramSrc.map((x) => {
           const eq = x.indexOf("=");
           return eq > 0
-            ? { name: x.slice(0, eq),
+            ? { name: x.slice(0, eq).trim(),
                 default: liftExpr(x.slice(eq + 1), "freemarker", losses) }
             : { name: x };
         });
-        const body = p.parseUntil((s) =>
+        let body = p.parseUntil((s) =>
           s.flavor === "close" && tagWord(s) === word);
         p.expectStop((s) => s.flavor === "close" && tagWord(s) === word,
           `<#${word}> block`);
+        if (word === "function") {
+          losses.t1("freemarker/function",
+            "<#function> bridged as macro; <#return> bridged as output of the value");
+          body = body.map((n) => {
+            if (n.kind === "raw" && n.lang === "freemarker") {
+              const rm = /^<#return\s+([\s\S]*?)\s*>$/.exec(n.source.trim());
+              if (rm) return { kind: "output", escaped: false,
+                expr: liftExpr(rm[1]!, "freemarker", losses) } as TplNode;
+            }
+            return n;
+          });
+        }
         return { kind: "macro", name, params, body };
+      }
+      case "attempt": {
+        const body = p.parseUntil((s) =>
+          (s.flavor === "directive" && tagWord(s) === "recover") ||
+          (s.flavor === "close" && tagWord(s) === "attempt"));
+        const stop = p.expectStop((s) =>
+          (s.flavor === "directive" && tagWord(s) === "recover") ||
+          (s.flavor === "close" && tagWord(s) === "attempt"),
+          "<#attempt> block");
+        let recover: TplNode[] = [];
+        if (tagWord(stop) === "recover" && stop.flavor === "directive") {
+          recover = p.parseUntil((s) =>
+            s.flavor === "close" && tagWord(s) === "attempt");
+          p.expectStop((s) => s.flavor === "close" && tagWord(s) === "attempt",
+            "<#attempt> block");
+        }
+        losses.t1("freemarker/attempt",
+          "<#attempt> bridged as its body; <#recover> error fallback dropped" +
+          (recover.length ? "" : " (none present)"));
+        return { kind: "fragment", body };
+      }
+      case "import": {
+        const im = /^("[^"]*"|'[^']*')\s+as\s+([A-Za-z_]\w*)$/.exec(rest);
+        if (!im) {
+          losses.t1("freemarker/import", "<#import> kept raw (unmodelled form)");
+          return { kind: "raw", lang: "freemarker", source: seg.raw };
+        }
+        return { kind: "import", path: unquote(im[1]!), alias: im[2]! };
       }
       case "escape": case "noescape": {
         const body = p.parseUntil((s) =>
@@ -4193,6 +5296,21 @@ function liftFreemarker(src: string, cfg: Cfg, losses: Losses): TplNode[] {
           `<#${word}> folded into output escaping flags`);
         return { kind: "fragment", body: flip(body) };
       }
+      case "compress": {
+        const body = p.parseUntil((s) =>
+          s.flavor === "close" && tagWord(s) === "compress");
+        p.expectStop((s) => s.flavor === "close" && tagWord(s) === "compress",
+          "<#compress> block");
+        losses.t1("freemarker/compress",
+          "<#compress> bridged by collapsing whitespace in literal text only");
+        const squeeze = (nodes: TplNode[]): TplNode[] => nodes.map((n) =>
+          n.kind === "text"
+            ? { ...n, text: n.text.replace(/>\s+</g, "><")
+                .replace(/\n[ \t]+/g, "\n").replace(/[ \t]+\n/g, "\n") }
+            : "body" in n && n.body
+              ? { ...n, body: squeeze(n.body) } as TplNode : n);
+        return { kind: "fragment", body: squeeze(body) };
+      }
       case "noparse": {
         let text = "";
         while (p.peek()) {
@@ -4203,8 +5321,17 @@ function liftFreemarker(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         }
         return { kind: "text", text };
       }
-      case "return": case "break": case "continue": case "nested":
-      case "flush": case "stop":
+      case "break": case "continue":
+        return { kind: word };
+      case "nested": {
+        losses.t1("freemarker/nested",
+          "<#nested> bridged as caller() output");
+        return { kind: "output", escaped: false,
+          expr: { kind: "call", callee: { kind: "name", name: "caller" },
+            args: rest ? splitTopLevel(rest, ",").map((a) =>
+              liftExpr(a, "freemarker", losses)) : [] } };
+      }
+      case "return": case "flush": case "stop":
         return { kind: "raw", lang: "freemarker", source: seg.raw };
       default: {
         if (seg.flavor === "close" || word === "else" || word === "elseif")
@@ -4434,8 +5561,8 @@ function liftRazor(src: string, cfg: Cfg, losses: Losses): TplNode[] {
     }
     throw new Error(`razor: unbalanced ${open}${close}`);
   };
-  // <partial name="x" /> tag helper in literal text
-  const partialRe = /<partial\s+name="([^"]+)"[^>]*\/>/;
+  // <partial name="x" model="y" /> tag helper in literal text
+  const partialRe = /<partial\s+name=(?:"([^"]+)"|'([^']+)')([^>]*)\/>/;
 
   while (i < src.length) {
     const pm = partialRe.exec(src.slice(i));
@@ -4443,7 +5570,11 @@ function liftRazor(src: string, cfg: Cfg, losses: Losses): TplNode[] {
     if (pm && (at < 0 || i + pm.index < at)) {
       text += src.slice(i, i + pm.index);
       flush();
-      nodes.push({ kind: "include", path: pm[1]! });
+      const modelM = /\b(?:model|for)=(?:"([^"]*)"|'([^']*)')/.exec(pm[3] ?? "");
+      const modelSrc = modelM?.[1] ?? modelM?.[2];
+      nodes.push({ kind: "include", path: pm[1] ?? pm[2]!,
+        args: modelSrc
+          ? { model: liftExpr(modelSrc, "csharp", losses) } : undefined });
       i += pm.index + pm[0].length;
       continue;
     }
@@ -4631,7 +5762,24 @@ function liftRazor(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       default: {
         // implicit expression @Name / @Model.Name / @Html.Raw(...)
         let exprSrc = word;
+        if (word === "await") {
+          skipWs();
+          const wm = /^[A-Za-z_]\w*/.exec(src.slice(j));
+          if (wm) { exprSrc = wm[0]; j += wm[0].length; }
+        }
         for (;;) {
+          if (src.startsWith("?.", j) && /[A-Za-z_]/.test(src[j + 2] ?? "")) {
+            const mm = /^\?\.[A-Za-z_]\w*/.exec(src.slice(j))!;
+            exprSrc += mm[0];
+            j += mm[0].length;
+            continue;
+          }
+          if (src.startsWith("?[", j)) {
+            const end = balanced(j + 1, "[", "]");
+            exprSrc += src.slice(j, end);
+            j = end;
+            continue;
+          }
           if (src[j] === "." && /[A-Za-z_]/.test(src[j + 1] ?? "")) {
             const mm = /^\.[A-Za-z_]\w*/.exec(src.slice(j))!;
             exprSrc += mm[0];
@@ -4654,7 +5802,7 @@ function liftRazor(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         }
         flush();
         const rawM = /^Html\.Raw\(([\s\S]*)\)$/.exec(exprSrc);
-        const partialM = /^Html\.(?:Partial|RenderPartial)\(\s*"([^"]+)"(?:\s*,\s*([\s\S]+))?\)$/
+        const partialM = /^Html\.(?:Partial|RenderPartial)(?:Async)?\(\s*["']([^"']+)["'](?:\s*,\s*([\s\S]+))?\)$/
           .exec(exprSrc);
         const sectionM = /^RenderSection\(\s*"([^"]+)"/.exec(exprSrc);
         if (rawM) nodes.push({ kind: "output",
@@ -4675,25 +5823,178 @@ function liftRazor(src: string, cfg: Cfg, losses: Losses): TplNode[] {
 }
 
 // ------------------------------------------- Thymeleaf lift
+function thymeUtility(e: Expr, losses: Losses): Expr {
+  return mapExpr(e, (x) => {
+    if (x.kind !== "call" || x.callee.kind !== "member") return null;
+    const obj = x.callee.object;
+    if (obj.kind !== "name" || !obj.name.startsWith("#")) return null;
+    const util = obj.name.slice(1), meth = x.callee.name;
+    const a = x.args;
+    const filter = (name: string, input: Expr, args: Expr[] = []): Expr =>
+      ({ kind: "call", callee: { kind: "name", name: `$filter:${name}` },
+        args: [input, ...args] });
+    if (util === "strings") {
+      if (meth === "toUpperCase") return filter("upper", a[0]!);
+      if (meth === "toLowerCase") return filter("lower", a[0]!);
+      if (meth === "length") return filter("length", a[0]!);
+      if (meth === "trim") return filter("trim", a[0]!);
+      if (meth === "contains" || meth === "startsWith" || meth === "endsWith")
+        return { kind: "binary",
+          op: meth === "contains" ? "contains"
+            : meth === "startsWith" ? "starts-with" : "ends-with",
+          left: a[0]!, right: a[1]! };
+      if (meth === "isEmpty")
+        return { kind: "binary", op: "==", left: a[0]!,
+          right: { kind: "string", value: "" } };
+      if (meth === "defaultString")
+        return { kind: "binary", op: "??", left: a[0]!, right: a[1]! };
+      if (meth === "replace") return filter("replace", a[0]!, a.slice(1));
+      if (meth === "substring") return filter("slice", a[0]!, a.slice(1));
+    }
+    if ((util === "lists" || util === "sets" || util === "arrays") &&
+        (meth === "size" || meth === "length"))
+      return filter("length", a[0]!);
+    if (util === "lists" && meth === "contains")
+      return { kind: "binary", op: "contains", left: a[0]!, right: a[1]! };
+    if (util === "dates" && meth === "format") {
+      losses.t1("thymeleaf/dates-format",
+        "#dates.format bridged as date filter; Java pattern letters differ from strftime");
+      return filter("date", a[0]!, a.slice(1));
+    }
+    if (util === "numbers" && meth.startsWith("format")) {
+      losses.t1("thymeleaf/numbers-format",
+        `#numbers.${meth} bridged as string conversion; grouping/decimals dropped`);
+      return filter("string", a[0]!);
+    }
+    if (util === "bools" && meth === "isTrue")
+      return { kind: "binary", op: "==", left: a[0]!,
+        right: { kind: "bool", value: true } };
+    return null; // unmodelled utility: native/T2 at emit, named there
+  });
+}
+
 function thymeExpr(value: string, losses: Losses): Expr {
   const v = value.trim();
-  // ${...} / *{...} / #{...} / @{...} / ~{...} segments
-  const segRe = /([*$#@~])\{([^{}]*)\}/g;
+  // ${...} / *{...} / #{...} / @{...} / ~{...} segments (balanced braces)
   const parts: (string | Expr)[] = [];
-  let last = 0, m: RegExpExecArray | null, found = false;
-  while ((m = segRe.exec(v))) {
-    found = true;
-    if (m.index > last) parts.push(v.slice(last, m.index));
-    if (m[1] === "$") parts.push(liftExpr(m[2]!, "thymeleaf", losses));
-    else {
-      losses.t1("thymeleaf/expr-kind",
-        `${m[1]}{...} expression kept native (selection/message/link)`);
-      parts.push({ kind: "native", source: m[0], lang: "thymeleaf" });
+  let last = 0, found = false;
+  for (let i = 0; i + 1 < v.length; i++) {
+    if (!"*$#@~".includes(v[i]!) || v[i + 1] !== "{") continue;
+    let depth = 1, quote = "", j = i + 2;
+    while (j < v.length && depth > 0) {
+      const c = v[j]!;
+      if (quote) { if (c === quote) quote = ""; }
+      else if (c === "'" || c === '"') quote = c;
+      else if (c === "{") depth++;
+      else if (c === "}") depth--;
+      j++;
     }
-    last = m.index + m[0].length;
+    if (depth > 0) break;
+    found = true;
+    if (i > last) parts.push(v.slice(last, i));
+    const kind = v[i]!, inner = v.slice(i + 2, j - 1).trim();
+    if (kind === "$")
+      parts.push(thymeUtility(liftExpr(inner, "thymeleaf", losses), losses));
+    else if (kind === "*") {
+      losses.t1("thymeleaf/selection",
+        "*{...} selection bridged as plain path; th:object target dropped");
+      parts.push(thymeUtility(liftExpr(inner, "thymeleaf", losses), losses));
+    } else if (kind === "#") {
+      const mm = /^([\w.]+)\s*(?:\(([\s\S]*)\))?$/.exec(inner);
+      losses.t1("thymeleaf/message",
+        "#{...} message bridged as t(key, ...) translation call");
+      parts.push({ kind: "call", callee: { kind: "name", name: "t" },
+        args: [{ kind: "string", value: mm?.[1] ?? inner },
+          ...(mm?.[2]?.trim()
+            ? splitTopLevel(mm[2], ",").map((a) => thymeExpr(a, losses))
+            : [])] });
+    } else if (kind === "@") {
+      losses.t1("thymeleaf/link",
+        "@{...} link bridged as URL string; context path and URL-encoding dropped");
+      const lm = /^([^(]*?)(?:\(([\s\S]*)\))?$/.exec(inner)!;
+      let path = lm[1]!.trim().replace(/^~\//, "/");
+      const params: [string, Expr][] = [];
+      if (lm[2]?.trim())
+        for (const part of splitTopLevel(lm[2], ",")) {
+          const eq = part.indexOf("=");
+          if (eq > 0) params.push([part.slice(0, eq).trim(),
+            thymeExpr(part.slice(eq + 1), losses)]);
+        }
+      const interp: (string | Expr)[] = [];
+      let rest = path;
+      const query: [string, Expr][] = [];
+      for (const [k, val] of params) {
+        if (rest.includes(`{${k}}`)) {
+          const idx = rest.indexOf(`{${k}}`);
+          interp.push(rest.slice(0, idx), val);
+          rest = rest.slice(idx + k.length + 2);
+        } else query.push([k, val]);
+      }
+      interp.push(rest);
+      query.forEach(([k, val], idx) => {
+        interp.push(`${idx === 0 ? "?" : "&"}${k}=`, val);
+      });
+      const merged: (string | Expr)[] = [];
+      for (const part of interp) {
+        const prev = merged[merged.length - 1];
+        if (typeof part === "string" && typeof prev === "string")
+          merged[merged.length - 1] = prev + part;
+        else if (typeof part !== "string" && typeof prev !== "string" &&
+            merged.length)
+          merged.push("", part);
+        else merged.push(part);
+      }
+      if (merged.length && typeof merged[0] !== "string")
+        merged.unshift("");
+      if (merged.length % 2 === 0) merged.push("");
+      parts.push(merged.length === 1 && typeof merged[0] === "string"
+        ? { kind: "string", value: merged[0] }
+        : { kind: "interp", parts: merged });
+    } else {
+      losses.t1("thymeleaf/expr-kind",
+        `~{...} fragment expression kept native`);
+      parts.push({ kind: "native", source: v.slice(i, j), lang: "thymeleaf" });
+    }
+    last = j;
+    i = j - 1;
   }
-  if (!found) return liftExpr(v, "thymeleaf", losses);
+  if (!found) {
+    let src = v.replace(/\?:/g, "??");
+    // ternary without else: cond ? 'a'  ==  cond ? 'a' : ''
+    if (/\?/.test(src) && !src.includes(":") && !src.includes("??"))
+      src = `${src} : ''`;
+    return thymeUtility(liftExpr(src, "thymeleaf", losses), losses);
+  }
   if (last < v.length) parts.push(v.slice(last));
+  // operator form: ${x} ?: 'd', ${a} == ${b}, ${n} + 1, not ${x} —
+  // rebuild the source with parenthesised segment expressions
+  const textParts = parts.filter((p) => typeof p === "string") as string[];
+  const hasNative = parts.some((p) => typeof p !== "string" &&
+    (p as Expr).kind === "native");
+  if (!hasNative && textParts.some((t) =>
+      /\?:|==|!=|>=|<=|&&|\|\||\b(?:and|or|not)\b|[+\-*/%<>?]/.test(t) &&
+      t.trim() !== "")) {
+    let rebuilt = "";
+    let idx = 0;
+    const segRe2 = /\$\{([^{}]*)\}/g;
+    let mm: RegExpExecArray | null;
+    while ((mm = segRe2.exec(v))) {
+      rebuilt += v.slice(idx, mm.index) + `(${mm[1]})`;
+      idx = mm.index + mm[0].length;
+    }
+    rebuilt += v.slice(idx);
+    let src = rebuilt.replace(/\?:/g, "??");
+    if (/\?/.test(src) && !src.replace(/'[^']*'/g, "''").includes(":") &&
+        !src.includes("??"))
+      src = `${src} : ''`;
+    return thymeUtility(liftExpr(src, "thymeleaf", losses), losses);
+  }
+  // literal substitution |Hello ${name}| -> interpolation
+  if (v.startsWith("|") && v.endsWith("|") && parts.length) {
+    const inner = parts.map((p) =>
+      typeof p === "string" ? p.replace(/^\||\|$/g, "") : p);
+    return { kind: "interp", parts: inner };
+  }
   const exprs = parts.filter((p) => typeof p !== "string") as Expr[];
   if (exprs.length === 1 && parts.length === 1) return exprs[0]!;
   if (parts.every((p) => typeof p !== "string" || p.trim() === "" ||
@@ -4759,10 +6060,15 @@ function liftThymeleaf(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       pos++;
       const th = Object.keys(tok.attrs).filter((k) => k.startsWith("th:"));
       if (!th.length) { nodes.push({ kind: "text", text: tok.raw }); continue; }
+      const ATTR_SETTERS = ["class", "id", "href", "src", "action",
+        "value", "name", "title", "alt", "placeholder", "style", "type",
+        "for", "rel", "target", "method", "lang", "dir"];
       const handled = new Set(["th:text", "th:utext", "th:if", "th:unless",
         "th:each", "th:with", "th:insert", "th:replace", "th:include",
         "th:fragment", "th:block", "th:inline", "th:switch", "th:case",
-        "th:object"]);
+        "th:object", "th:classappend", "th:styleappend", "th:attr",
+        "th:attrappend", "th:attrprepend",
+        ...ATTR_SETTERS.map((a) => `th:${a}`)]);
       const unhandled = th.filter((k) => !handled.has(k));
       const isBlock = tok.tag === "th:block";
       let inner: TplNode[] = tok.selfClose ? [] : parseNodes(tok.tag);
@@ -4794,11 +6100,61 @@ function liftThymeleaf(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       if (tok.attrs["th:object"] !== undefined)
         losses.t1("thymeleaf/object",
           "th:object selection target dropped; *{...} expressions stay native");
-      const openText = isBlock ? "" :
-        unhandled.length
-          ? null // raw open tag below
-          : tagWithout(tok, (k) => k.startsWith("th:"));
       const closeText = isBlock || tok.selfClose ? "" : `</${tok.tag}>`;
+      // dynamic attribute setters -> rebuilt open tag with output nodes
+      const dynAttrs: { name: string; expr: Expr; mode: string }[] = [];
+      for (const a of ATTR_SETTERS)
+        if (tok.attrs[`th:${a}`] !== undefined)
+          dynAttrs.push({ name: a, mode: "set",
+            expr: thymeExpr(tok.attrs[`th:${a}`]!, losses) });
+      if (tok.attrs["th:classappend"] !== undefined)
+        dynAttrs.push({ name: "class", mode: "append",
+          expr: thymeExpr(tok.attrs["th:classappend"], losses) });
+      if (tok.attrs["th:styleappend"] !== undefined)
+        dynAttrs.push({ name: "style", mode: "append",
+          expr: thymeExpr(tok.attrs["th:styleappend"], losses) });
+      const parseAttrList = (value: string, mode: string) => {
+        for (const part of splitTopLevel(value, ",")) {
+          const eq = part.indexOf("=");
+          if (eq < 0) continue;
+          dynAttrs.push({ name: part.slice(0, eq).trim(), mode,
+            expr: thymeExpr(part.slice(eq + 1), losses) });
+        }
+      };
+      if (tok.attrs["th:attr"] !== undefined)
+        parseAttrList(tok.attrs["th:attr"], "set");
+      if (tok.attrs["th:attrappend"] !== undefined)
+        parseAttrList(tok.attrs["th:attrappend"], "append");
+      if (tok.attrs["th:attrprepend"] !== undefined)
+        parseAttrList(tok.attrs["th:attrprepend"], "prepend");
+      const openNodes: TplNode[] = [];
+      if (!isBlock && !unhandled.length) {
+        if (!dynAttrs.length) {
+          openNodes.push({ kind: "text",
+            text: tagWithout(tok, (k) => k.startsWith("th:")) });
+        } else {
+          const dynNames = new Set(dynAttrs.map((d) => d.name));
+          const staticAttrs = Object.entries(tok.attrs)
+            .filter(([k]) => !k.startsWith("th:") && !dynNames.has(k))
+            .map(([k, v]) => v === "" ? ` ${k}`
+              : ` ${k}="${v.replace(/"/g, "&quot;")}"`).join("");
+          let open = `<${tok.tag}${staticAttrs}`;
+          for (const d of dynAttrs) {
+            const existing = tok.attrs[d.name];
+            open += ` ${d.name}="`;
+            if (d.mode === "append" && existing)
+              open += `${existing.replace(/"/g, "&quot;")} `;
+            openNodes.push({ kind: "text", text: open });
+            open = "";
+            openNodes.push({ kind: "output", expr: d.expr, escaped: true });
+            if (d.mode === "prepend" && existing)
+              open += ` ${existing.replace(/"/g, "&quot;")}`;
+            open += `"`;
+          }
+          open += `${tok.selfClose && !VOID_TAGS.has(tok.tag.toLowerCase()) ? " /" : ""}>`;
+          openNodes.push({ kind: "text", text: open });
+        }
+      }
       let body: TplNode[];
       if (tok.attrs["th:text"] !== undefined || tok.attrs["th:utext"] !== undefined) {
         const raw = tok.attrs["th:utext"] !== undefined;
@@ -4806,8 +6162,8 @@ function liftThymeleaf(src: string, cfg: Cfg, losses: Losses): TplNode[] {
           expr: thymeExpr(tok.attrs[raw ? "th:utext" : "th:text"]!, losses),
           escaped: !raw }];
       } else if (tok.attrs["th:replace"] !== undefined) {
-        body = [{ kind: "include",
-          path: thymeFragmentPath(tok.attrs["th:replace"]!, losses) }];
+        const frag = thymeFragmentPath(tok.attrs["th:replace"]!, losses);
+        body = [{ kind: "include", path: frag.path, args: frag.args }];
         // replace drops the host element entirely
         let node: TplNode = body[0]!;
         node = wrapThyme(tok, [node], losses);
@@ -4815,9 +6171,10 @@ function liftThymeleaf(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         continue;
       } else if (tok.attrs["th:insert"] !== undefined ||
                  tok.attrs["th:include"] !== undefined) {
+        const frag = thymeFragmentPath(
+          tok.attrs["th:insert"] ?? tok.attrs["th:include"]!, losses);
         const inc: TplNode = { kind: "include",
-          path: thymeFragmentPath(
-            tok.attrs["th:insert"] ?? tok.attrs["th:include"]!, losses) };
+          path: frag.path, args: frag.args };
         body = [inc];
       } else body = inner;
       let element: TplNode[];
@@ -4829,7 +6186,7 @@ function liftThymeleaf(src: string, cfg: Cfg, losses: Losses): TplNode[] {
           ...(closeText ? [{ kind: "text", text: closeText } as TplNode] : [])];
       } else {
         element = [
-          ...(openText ? [{ kind: "text", text: openText } as TplNode] : []),
+          ...openNodes,
           ...body,
           ...(closeText ? [{ kind: "text", text: closeText } as TplNode] : []),
         ];
@@ -4892,8 +6249,19 @@ function liftThymeleaf(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         body: [node] }] };
     }
     if (tok.attrs["th:fragment"] !== undefined) {
-      const name = tok.attrs["th:fragment"].split("(")[0]!.trim();
-      node = { kind: "block", name, body: [node] };
+      const fm = /^([^(]+?)(?:\(([\s\S]*)\))?\s*$/
+        .exec(tok.attrs["th:fragment"].trim());
+      const name = fm?.[1]?.trim() ?? "";
+      if (fm?.[2]?.trim()) {
+        const params = splitTopLevel(fm[2], ",").map((part) => {
+          const eq = part.indexOf("=");
+          return eq > 0
+            ? { name: part.slice(0, eq).trim(),
+                default: thymeExpr(part.slice(eq + 1), losses2) }
+            : { name: part.trim() };
+        });
+        node = { kind: "macro", name, params, body: [node] };
+      } else node = { kind: "block", name, body: [node] };
     }
     return node;
   };
@@ -4901,12 +6269,24 @@ function liftThymeleaf(src: string, cfg: Cfg, losses: Losses): TplNode[] {
   return parseNodes(null);
 }
 
-function thymeFragmentPath(value: string, losses: Losses): string {
+function thymeFragmentPath(value: string, losses: Losses):
+    { path: string; args?: Record<string, Expr> } {
   const v = value.trim().replace(/^~\{|\}$/g, "");
-  const m = /^([^:]+?)\s*::\s*([^\s(]+)/.exec(v);
-  if (m) return `${m[1]!.trim()}#${m[2]}`;
+  const m = /^([^:]+?)\s*::\s*([^\s(]+)(?:\(([\s\S]*)\))?\s*$/.exec(v);
+  if (m) {
+    let args: Record<string, Expr> | undefined;
+    if (m[3]?.trim()) {
+      args = {};
+      splitTopLevel(m[3], ",").forEach((part, idx) => {
+        const named = /^([A-Za-z_]\w*)\s*=\s*([\s\S]+)$/.exec(part.trim());
+        if (named) args![named[1]!] = thymeExpr(named[2]!, losses);
+        else args![`arg${idx}`] = thymeExpr(part, losses);
+      });
+    }
+    return { path: `${m[1]!.trim()}#${m[2]}`, args };
+  }
   losses.t1("thymeleaf/fragment", `fragment expression kept as path: ${v}`);
-  return v;
+  return { path: v };
 }
 
 // ------------------------------------------- XSLT lift
@@ -5036,8 +6416,21 @@ function liftXslt(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         case "xsl:template": {
           const match = tok.attrs.match;
           const name = tok.attrs.name;
-          const body = inner();
-          if (name) nodes.push({ kind: "macro", name, params: [], body });
+          let body = inner();
+          // leading xsl:param (marked \u0001) become macro parameters
+          const params: Param[] = [];
+          while (body.length && body[0]!.kind === "set" &&
+                 body[0]!.name.startsWith("\u0001")) {
+            const set = body.shift() as Extract<TplNode, { kind: "set" }>;
+            if (set.body)
+              losses.t1("xslt/param",
+                "xsl:param with content body bridged as parameter without default");
+            params.push({ name: set.name.slice(1), default: set.expr });
+          }
+          if (!name)
+            body = [...params.map((prm) => ({ kind: "set" as const,
+              name: prm.name, expr: prm.default })), ...body];
+          if (name) nodes.push({ kind: "macro", name, params, body });
           else if (match === "/" || match === undefined)
             nodes.push(...body);
           else nodes.push({ kind: "block", name: `match:${match}`, body });
@@ -5045,7 +6438,8 @@ function liftXslt(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         }
         case "xsl:value-of":
           nodes.push({ kind: "output",
-            expr: liftXPath(tok.attrs.select ?? ".", losses), escaped: true });
+            expr: liftXPath(tok.attrs.select ?? ".", losses),
+            escaped: tok.attrs["disable-output-escaping"] !== "yes" });
           inner();
           break;
         case "xsl:text": {
@@ -5115,12 +6509,33 @@ function liftXslt(src: string, cfg: Cfg, losses: Losses): TplNode[] {
             }
             return null;
           }));
-          nodes.push({ kind: "for", name: "item",
-            iter: liftXPath(tok.attrs.select ?? ".", losses), body });
+          let iter = liftXPath(tok.attrs.select ?? ".", losses);
+          // leading xsl:sort -> sort filter on the iterable
+          while (body.length && body[0]!.kind === "raw" &&
+                 body[0]!.lang === "xslt" &&
+                 body[0]!.source.trimStart().startsWith("<xsl:sort")) {
+            const raw = body.shift() as Extract<TplNode, { kind: "raw" }>;
+            const sel = /select="([^"]*)"/.exec(raw.source)?.[1] ?? ".";
+            const desc = /order="descending"/.test(raw.source);
+            const prop = sel.replace(/^\.?\//, "");
+            const sortArgs: Expr[] = [{ kind: "map", entries: [
+              { key: { kind: "string", value: "attribute" },
+                value: { kind: "string", value: prop } },
+              ...(desc ? [{ key: { kind: "string" as const, value: "reverse" },
+                value: { kind: "bool" as const, value: true } }] : []),
+            ] }];
+            iter = { kind: "call",
+              callee: { kind: "name", name: "$filter:sort" },
+              args: [iter, ...sortArgs] };
+            losses.t1("xslt/sort",
+              "xsl:sort bridged as sort filter; data-type/case-order/lang dropped");
+          }
+          nodes.push({ kind: "for", name: "item", iter, body });
           break;
         }
         case "xsl:variable": case "xsl:param": {
-          const name = tok.attrs.name ?? "";
+          const name = (tag === "xsl:param" ? "\u0001" : "") +
+            (tok.attrs.name ?? "");
           if (tok.attrs.select !== undefined) {
             nodes.push({ kind: "set", name,
               expr: liftXPath(tok.attrs.select, losses) });
@@ -5153,10 +6568,32 @@ function liftXslt(src: string, cfg: Cfg, losses: Losses): TplNode[] {
             }
             pos++;
           }
-          nodes.push({ kind: "include", path: tok.attrs.name ?? "",
-            args: Object.keys(args).length ? args : undefined });
+          nodes.push({ kind: "output", escaped: false,
+            expr: { kind: "call",
+              callee: { kind: "name", name: tok.attrs.name ?? "" },
+              args: Object.keys(args).length
+                ? [{ kind: "map", entries: Object.entries(args).map(
+                    ([k, v]) => ({ key: { kind: "string" as const, value: k },
+                      value: v })) }]
+                : [] } });
           break;
         }
+        case "xsl:copy-of":
+          losses.t1("xslt/copy-of",
+            "xsl:copy-of bridged as raw output of the selected value");
+          nodes.push({ kind: "output",
+            expr: liftXPath(tok.attrs.select ?? ".", losses),
+            escaped: false });
+          inner();
+          break;
+        case "xsl:number":
+          losses.t1("xslt/number",
+            "xsl:number bridged as loop index; level/format attributes dropped");
+          nodes.push({ kind: "output", escaped: true,
+            expr: { kind: "member",
+              object: { kind: "name", name: "loop" }, name: "index" } });
+          inner();
+          break;
         case "xsl:comment": {
           const body = inner();
           nodes.push({ kind: "comment",
@@ -5236,6 +6673,14 @@ function liftIndent(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       const children = (): TplNode[] =>
         pos < lines.length && lines[pos]!.indent > indent
           ? parseBlock(lines[pos]!.indent) : [];
+      const rawChildren = (): string[] => {
+        const out: string[] = [];
+        while (pos < lines.length && lines[pos]!.indent > indent) {
+          out.push(lines[pos]!.content);
+          pos++;
+        }
+        return out;
+      };
 
       // comments
       if ((lang === "pug" && c.startsWith("//")) ||
@@ -5274,9 +6719,56 @@ function liftIndent(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       // output lines: = expr / != expr / == expr (slim)
       const outM = /^(==|!=|=)\s*([\s\S]+)$/.exec(c);
       if (outM && (lang !== "pug" || true)) {
+        const exprSrc = outM[2]!;
+        const renderM = cfg.dialect === "ruby"
+          ? /^render\s+(?:partial:\s*)?["']([^"']+)["']\s*(?:,\s*([\s\S]+))?$/
+              .exec(exprSrc)
+          : null;
+        if (renderM) {
+          let args: Record<string, Expr> | undefined;
+          if (renderM[2]) {
+            const locals = /(?:locals:\s*)?\{?([\s\S]*?)\}?$/
+              .exec(renderM[2].trim())![1]!;
+            args = {};
+            for (const part of splitTopLevel(locals, ",")) {
+              const kv = /^(\w+):\s*([\s\S]+)$/.exec(part.trim());
+              if (kv) args[kv[1]!] = liftExpr(kv[2]!, cfg.dialect, losses);
+            }
+            if (!Object.keys(args).length) args = undefined;
+          }
+          nodes.push({ kind: "include", path: renderM[1]!, args });
+          continue;
+        }
+        if (cfg.dialect === "ruby" && /^yield\b/.test(exprSrc)) {
+          const ym = /^yield\s*:?(\w+)?/.exec(exprSrc);
+          nodes.push({ kind: "yield", name: ym?.[1] ?? "" });
+          continue;
+        }
         nodes.push({ kind: "output",
-          expr: liftExpr(outM[2]!, cfg.dialect, losses),
+          expr: liftExpr(exprSrc, cfg.dialect, losses),
           escaped: outM[1] === "=" });
+        continue;
+      }
+      // haml/slim filter blocks :markdown :javascript :css :plain
+      if (lang !== "pug" && /^:[\w-]+/.test(c)) {
+        const filter = c.slice(1).split(/\s/)[0]!;
+        const raw = rawChildren();
+        const text = raw.join("\n") + (raw.length ? "\n" : "");
+        if (filter === "markdown" || filter === "md") {
+          losses.t1(`${lang}/filter-markdown`,
+            ":markdown filter bridged as literal markdown text; not rendered to HTML");
+          nodes.push({ kind: "text", text });
+        } else if (filter === "javascript" || filter === "js") {
+          nodes.push({ kind: "text", text: `<script>\n${text}</script>\n` });
+        } else if (filter === "css") {
+          nodes.push({ kind: "text", text: `<style>\n${text}</style>\n` });
+        } else if (filter === "plain" || filter === "escaped") {
+          nodes.push(...interpText(text));
+        } else {
+          losses.t1(`${lang}/filter-${filter}`,
+            `:${filter} filter bridged as plain text; filter not applied`);
+          nodes.push({ kind: "text", text });
+        }
         continue;
       }
       // pug keywords without dash
@@ -5320,7 +6812,7 @@ function liftIndent(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         continue;
       }
       // tag line -> literal HTML
-      nodes.push(...tagLine(c, children));
+      nodes.push(...tagLine(c, children, rawChildren));
     }
     return nodes;
   };
@@ -5434,16 +6926,21 @@ function liftIndent(src: string, cfg: Cfg, losses: Losses): TplNode[] {
         let mode: string = word;
         const mm = /^(append|prepend)\s+([\s\S]+)$/.exec(name);
         if (word === "block" && mm) { mode = mm[1]!; name = mm[2]!.trim(); }
-        if (mode !== "block")
-          losses.t1(`pug/${mode}`,
-            `block ${mode} bridged as plain block; ${mode} semantics differ`);
         if (!name) {
           // bare `block` inside a mixin: caller content placeholder
           const body = children();
           return [{ kind: "fragment", body: [
             { kind: "yield", name: "" }, ...body] }];
         }
-        return [{ kind: "block", name, body: children() }];
+        const body = children();
+        const superNode: TplNode = { kind: "output", escaped: true,
+          expr: { kind: "call", callee: { kind: "name", name: "$super" },
+            args: [] } };
+        if (mode === "append")
+          return [{ kind: "block", name, body: [superNode, ...body] }];
+        if (mode === "prepend")
+          return [{ kind: "block", name, body: [...body, superNode] }];
+        return [{ kind: "block", name, body }];
       }
       case "mixin": {
         const m = /^([A-Za-z_$][\w$-]*)\s*(?:\(([\s\S]*)\))?$/.exec(rest);
@@ -5484,7 +6981,8 @@ function liftIndent(src: string, cfg: Cfg, losses: Losses): TplNode[] {
     }
   };
 
-  const tagLine = (c: string, children: () => TplNode[]): TplNode[] => {
+  const tagLine = (c: string, children: () => TplNode[],
+                   rawChildren: () => string[]): TplNode[] => {
     // tag#id.class(attr="v" attr2=expr) inline text / = expr / != expr
     let rest = c;
     let tag = "div";
@@ -5551,6 +7049,22 @@ function liftIndent(src: string, cfg: Cfg, losses: Losses): TplNode[] {
          ...attrNodes, { kind: "text", text: ">\n" }]
       : [{ kind: "text", text: `<${tag}${idAttr}${classAttr}${attrs}>\n` }];
     rest = rest.trim();
+    // pug literal block: p. / .class. — indented lines are literal text
+    if (lang === "pug" && rest === ".") {
+      const literal = rawChildren().join("\n") + "\n";
+      return [...openNodes, ...interpText(literal),
+        { kind: "text", text: `</${tag}>\n` }];
+    }
+    // haml whitespace modifiers %p> (outer) %div< (inner) %p>< (both);
+    // slim > < ' add trailing/leading space. Approximated in text nodes.
+    let modifier = "";
+    const modM = /^(><|<>|[><'])(?:\s+([\s\S]+))?$/.exec(rest);
+    if (lang !== "pug" && modM) {
+      modifier = modM[1]!;
+      rest = modM[2] ?? "";
+      losses.t1(`${lang}/whitespace-modifier`,
+        `${lang} whitespace modifier ${modifier} approximated in literal text`);
+    }
     const inner: TplNode[] = [];
     const outRest = /^(==|!=|=)\s*([\s\S]+)$/.exec(rest);
     if (outRest) {
@@ -5564,8 +7078,20 @@ function liftIndent(src: string, cfg: Cfg, losses: Losses): TplNode[] {
     if (selfClose && !inner.length)
       return [{ kind: "text",
         text: `<${tag}${idAttr}${classAttr}${attrs}>\n` }];
-    return [...openNodes, ...inner,
-      { kind: "text", text: `</${tag}>\n` }];
+    let open = openNodes;
+    let close = `</${tag}>\n`;
+    if (lang === "haml" && modifier) {
+      if (modifier.includes("<"))
+        open = open.map((n) => n.kind === "text"
+          ? { ...n, text: n.text.replace(/\n$/, "") } : n);
+      if (modifier.includes(">")) close = `</${tag}>`;
+    }
+    if (lang === "slim" && modifier) {
+      if (modifier === ">" || modifier === "'") close = `</${tag}> `;
+      if (modifier === "<")
+        open = [{ kind: "text", text: " " }, ...open];
+    }
+    return [...open, ...inner, { kind: "text", text: close }];
   };
 
   return parseBlock(lines[0]?.indent ?? 0);
@@ -5649,11 +7175,32 @@ function liftAstro(src: string, cfg: Cfg, losses: Losses): TplNode[] {
     }
     for (const seg of scanBraces(chunk.text)) {
       if (seg.type === "text") {
-        // set:html / define:vars directives in literal tags: raw tag
-        if (/\b(set:html|define:vars|client:\w+)=/.test(seg.text))
+        if (/\b(set:html|set:text|define:vars|class:list|client:\w+|server:\w+|slot)=/.test(seg.text))
           losses.t1("astro/directive",
             "astro directive attribute in literal markup (unmodelled)");
-        nodes.push({ kind: "text", text: seg.text });
+        if (/<[A-Z][\w.]*(\s|>)/.test(seg.text))
+          losses.t1("astro/component",
+            "component tag in literal markup (import/props unmodelled)");
+        const slotRe = /<slot\b([^>]*)\/>|<slot\b([^>]*)>([\s\S]*?)<\/slot>/g;
+        let last = 0, sm: RegExpExecArray | null, sawSlot = false;
+        while ((sm = slotRe.exec(seg.text))) {
+          sawSlot = true;
+          if (sm.index > last)
+            nodes.push({ kind: "text", text: seg.text.slice(last, sm.index) });
+          const name = /\bname=(?:"([^"]*)"|'([^']*)')/
+            .exec(sm[1] ?? sm[2] ?? "");
+          nodes.push({ kind: "yield",
+            name: name?.[1] ?? name?.[2] ?? "" });
+          if (sm[3]?.trim()) {
+            losses.t1("astro/slot-fallback",
+              "slot fallback content bridged as body rendered after the yield");
+            nodes.push({ kind: "text", text: sm[3] });
+          }
+          last = sm.index + sm[0].length;
+        }
+        if (!sawSlot) nodes.push({ kind: "text", text: seg.text });
+        else if (last < seg.text.length)
+          nodes.push({ kind: "text", text: seg.text.slice(last) });
         continue;
       }
       const t = seg.text.trim();
@@ -5678,14 +7225,51 @@ function liftSvelte(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       continue;
     }
     const segs = scanBraces(chunk.text);
-    // convert to Seg list for the tree builder
-    const segList: Seg[] = segs.map((s) => s.type === "text"
-      ? { type: "text" as const, text: s.text, flavor: "", raw: s.text }
-      : { type: "tag" as const, text: s.text, flavor: "brace", raw: s.raw });
+    // convert to Seg list for the tree builder; <slot> becomes a tag seg
+    const segList: Seg[] = [];
+    for (const s of segs) {
+      if (s.type !== "text") {
+        segList.push({ type: "tag", text: s.text, flavor: "brace",
+          raw: s.raw });
+        continue;
+      }
+      if (/\b(class|on|bind|use|transition|animate|let|in|out):[\w-]+\s*=/.test(s.text))
+        losses.t1("svelte/directive",
+          "svelte directive attribute in literal markup (unmodelled)");
+      if (/<[A-Z][\w.]*(\s|>)/.test(s.text) || /\bslot=/.test(s.text))
+        losses.t1("svelte/component",
+          "component tag / slot attribute in literal markup (unmodelled)");
+      const slotRe = /<slot\b([^>]*)\/>|<slot\b([^>]*)>([\s\S]*?)<\/slot>/g;
+      let last = 0, sm: RegExpExecArray | null, sawSlot = false;
+      while ((sm = slotRe.exec(s.text))) {
+        sawSlot = true;
+        if (sm.index > last)
+          segList.push({ type: "text", text: s.text.slice(last, sm.index),
+            flavor: "", raw: s.text.slice(last, sm.index) });
+        const name = /\bname=(?:"([^"]*)"|'([^']*)')/
+          .exec(sm[1] ?? sm[2] ?? "");
+        segList.push({ type: "tag", flavor: "slot",
+          text: name?.[1] ?? name?.[2] ?? "", raw: sm[0] });
+        if (sm[3]?.trim()) {
+          losses.t1("svelte/slot-fallback",
+            "slot fallback content bridged as body rendered after the yield");
+          segList.push({ type: "text", text: sm[3], flavor: "",
+            raw: sm[3] });
+        }
+        last = sm.index + sm[0].length;
+      }
+      if (!sawSlot)
+        segList.push({ type: "text", text: s.text, flavor: "", raw: s.text });
+      else if (last < s.text.length)
+        segList.push({ type: "text", text: s.text.slice(last), flavor: "",
+          raw: s.text.slice(last) });
+    }
     const isTag = (s: Seg, prefixes: string[]) =>
       s.flavor === "brace" &&
       prefixes.some((p) => s.text.trim().startsWith(p));
     const handle = (seg: Seg, p: SegParser): TplNode | null => {
+      if (seg.flavor === "slot")
+        return { kind: "yield", name: seg.text };
       const t = seg.text.trim();
       if (t.startsWith("\u0003comment:"))
         return { kind: "comment", text: t.slice(9).trim() };
@@ -5891,7 +7475,20 @@ function liftVueTemplate(src: string, losses: Losses): TplNode[] {
           { kind: "yield", name: attrs.name ?? "" }, ...inner] });
         continue;
       }
+      const slotDir = directives.find((k) =>
+        k.startsWith("#") || k.startsWith("v-slot:"));
+      if (tok.tag === "template" && slotDir) {
+        const name = slotDir.replace(/^#|^v-slot:/, "");
+        const inner = tok.selfClose ? [] : parseNodes(tok.tag);
+        losses.t1("vue/named-slot",
+          `named slot #${name} bridged as a block; scoped slot props dropped`);
+        nodes.push({ kind: "block", name, body: inner });
+        continue;
+      }
       if (!directives.length) {
+        if (/^[A-Z]/.test(tok.tag) || tok.tag.includes("-"))
+          losses.t1("vue/component",
+            "component tag in literal markup (props/import unmodelled)");
         nodes.push({ kind: "text", text: tok.raw });
         continue;
       }
@@ -5905,7 +7502,40 @@ function liftVueTemplate(src: string, losses: Losses): TplNode[] {
         body = [{ kind: "output",
           expr: liftExpr(attrs["v-text"], "js", losses), escaped: true }];
       let element: TplNode[];
-      if (unhandled.length) {
+      const bindable = unhandled.every((k) =>
+        k.startsWith(":") || k.startsWith("@") ||
+        k.startsWith("v-bind:") || k.startsWith("v-on:") ||
+        k === "v-model" || k.startsWith("v-model:"));
+      if (unhandled.length && bindable && !isTemplateTag) {
+        const events = unhandled.filter((k) =>
+          k.startsWith("@") || k.startsWith("v-on:"));
+        if (events.length)
+          losses.t1("vue/event",
+            `event handler(s) ${events.join(", ")} dropped; no handler equivalent`);
+        if (/^[A-Z]/.test(tok.tag) || tok.tag.includes("-"))
+          losses.t1("vue/component",
+            "component tag bridged as literal tag with bound props as attributes; import/registration unmodelled");
+        const dynNames = new Set(unhandled.map((k) =>
+          k.replace(/^v-bind:|^:/, "").replace(/^v-model:?/, "modelValue")));
+        const staticAttrs = Object.entries(attrs)
+          .filter(([k]) => !directives.includes(k) && !dynNames.has(k))
+          .map(([k, v]) => v === "" ? ` ${k}`
+            : ` ${k}="${v.replace(/"/g, "&quot;")}"`).join("");
+        element = [{ kind: "text", text: `<${tok.tag}${staticAttrs}` }];
+        for (const k of unhandled) {
+          if (k.startsWith("@") || k.startsWith("v-on:")) continue;
+          const name = k.replace(/^v-bind:|^:/, "")
+            .replace(/^v-model:?/, "modelValue");
+          element.push({ kind: "text", text: ` ${name}="` },
+            { kind: "output", expr: liftExpr(attrs[k]!, "js", losses),
+              escaped: true },
+            { kind: "text", text: `"` });
+        }
+        element.push({ kind: "text",
+          text: `${tok.selfClose && !VOID_TAGS.has(tok.tag.toLowerCase()) ? " /" : ""}>` },
+          ...body,
+          ...(tok.selfClose ? [] : [{ kind: "text", text: `</${tok.tag}>` } as TplNode]));
+      } else if (unhandled.length) {
         losses.t1("vue/directives",
           `unmodelled directives ${unhandled.join(", ")} kept as raw tag`);
         element = [{ kind: "raw", lang: "vue", source: tok.raw }, ...body,
@@ -5998,6 +7628,28 @@ function containsLoopMeta(nodes: TplNode[]): boolean {
 function rawStr(node: Extract<TplNode, { kind: "raw" }>, ctx: EmitCtx,
                 placeholder: string): string {
   if (node.lang === ctx.cfg.id) return node.source;
+  // Portable raw: loop break/continue has a native form in several
+  // engines. Jinja/Twig/Nunjucks/Mustache/Handlebars/component formats
+  // have none in the core subset, so those stay a named T2.
+  const bc = /^(?:\{%-?\s*|\{|@|<#|#|<%[-_]?\s*|-\s*)?(break|continue)\b/
+    .exec(node.source.trim());
+  if (bc && node.source.trim().length < 24) {
+    const word = bc[1]!;
+    const forms: Record<string, string> = {
+      liquid: `{% ${word} %}`,
+      blade: `@${word}`,
+      smarty: `{${word}}`,
+      freemarker: `<#${word}>`,
+      ejs: `<% ${word}; %>`,
+      erb: `<% ${word} %>`,
+      pug: `- ${word}`,
+      haml: `- ${word}`,
+      slim: `- ${word}`,
+      ...(word === "break" ? { velocity: "#break" } : {}),
+    };
+    const form = forms[ctx.cfg.id];
+    if (form) return form;
+  }
   ctx.losses.t2(`raw/${node.lang}`,
     `raw ${node.lang} construct cannot emit as ${ctx.cfg.name}: ${node.source.slice(0, 80)}`);
   return placeholder;
@@ -6040,6 +7692,10 @@ function checkExprShape(e: Expr, ctx: EmitCtx, mode: "path" | "helper" | "liquid
         return;
       case "call":
         if (mode === "path") { bad("function/helper call"); return; }
+        if (x.callee.kind === "name" &&
+            x.callee.name.startsWith("$filter:")) {
+          x.args.forEach((a) => walk(a)); return;
+        }
         if (x.callee.kind === "name" && x.callee.name.startsWith("$")) {
           bad(`expression form ${x.callee.name}`); return;
         }
@@ -6047,8 +7703,16 @@ function checkExprShape(e: Expr, ctx: EmitCtx, mode: "path" | "helper" | "liquid
         x.args.forEach((a) => walk(a));
         return;
       case "binary":
-        if (mode === "liquid" && x.op === "..") { walk(x.left); walk(x.right); return; }
+        if (mode === "liquid" && ["..", "~", "+", "-", "*", "/", "%", "??"]
+            .includes(x.op)) {
+          walk(x.left); walk(x.right); return;
+        }
         bad(`operator ${x.op}`); return;
+      case "unary":
+        if (mode === "liquid" && (x.op === "-" || x.op === "!")) {
+          walk(x.expr); return;
+        }
+        bad(`${x.op} expression`); return;
       case "array":
         if (mode !== "liquid") bad("array literal");
         x.items.forEach((i) => walk(i));
@@ -6112,9 +7776,24 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
         return node.text;
       }
       case "output": {
+        if (liquid && node.expr.kind === "call" &&
+            node.expr.callee.kind === "name" &&
+            node.expr.callee.name === "$ternary" && !node.filters?.length) {
+          const [cond, then, els] = node.expr.args;
+          ctx.losses.t1("liquid/ternary",
+            "ternary bridged as assign + if/else assign + output");
+          return `{% assign __slop_ternary = ${exprStr(els!, ctx)} %}` +
+            `{% if ${exprStr(cond!, ctx)} %}` +
+            `{% assign __slop_ternary = ${exprStr(then!, ctx)} %}{% endif %}` +
+            `{{ __slop_ternary${node.escaped ? " | escape" : ""} }}`;
+        }
         if (liquid) checkExprShape(node.expr, ctx, "liquid");
         let inner = outputInner(node, ctx);
         if (node.escaped !== ctx.cfg.escaped) {
+          // filter binds tighter than operators: (a + b) | safe, not a + b | safe
+          if (!liquid && !node.filters?.length &&
+              ["binary", "unary", "ternary", "interp"].includes(node.expr.kind))
+            inner = `(${inner})`;
           if (liquid) inner += " | escape";
           else if (lang === "twig") inner += node.escaped ? " | e" : " | raw";
           else if (lang === "nunjucks")
@@ -6176,6 +7855,9 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
         if (fallbacks.length && liquid)
           ctx.losses.t1("liquid/include-fallbacks",
             "include fallback list bridged as first template only");
+        if (special.$context)
+          ctx.losses.t1(`${lang}/include-context`,
+            "partial context argument has no equivalent here and was dropped");
         const mods: string[] = [];
         if (special.$ignoreMissing) {
           if (liquid)
@@ -6187,10 +7869,15 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
           if (lang === "jinja")
             mods.push(special.$withContext.value
               ? "with context" : "without context");
-          else if (!special.$withContext.value)
+          else if (!special.$withContext.value && lang !== "twig")
             ctx.losses.t1(`${lang}/include-context`,
               "without-context include bridged as normal include; caller variables remain visible");
+          // twig: without-context is exactly `only` (added below);
+          // with-context is the twig/liquid/nunjucks default, exact
         }
+        if (special.$only && lang !== "twig")
+          ctx.losses.t1(`${lang}/include-only`,
+            "include only (isolated scope) bridged as normal include; caller variables remain visible");
         if (liquid) {
           const args = argsStr(realArgs, ctx, "colon");
           return `{% include ${pathArg}${args ? `, ${args}` : ""} %}`;
@@ -6198,7 +7885,9 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
         if (lang === "twig") {
           const withArgs = Object.keys(realArgs).length
             ? ` with ${argsStr(realArgs, ctx, "js-object")}` : "";
-          const only = special.$only ? " only" : "";
+          const only = special.$only ||
+            (special.$withContext?.kind === "bool" &&
+             !special.$withContext.value) ? " only" : "";
           return `{% include ${pathArg}${mods.length ? ` ${mods.join(" ")}` : ""}${withArgs}${only} %}`;
         }
         const sets = Object.entries(realArgs).map(([k, v]) =>
@@ -6232,6 +7921,30 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
             "macros have no Liquid equivalent", "");
         return `{% macro ${node.name}(${paramsStr(node.params, ctx)}) %}` +
           `${emit(node.body)}{% endmacro %}`;
+      case "import": {
+        if (liquid)
+          return unsupported(ctx, "liquid/import",
+            "macro imports have no Liquid equivalent", "");
+        if (lang === "twig" && node.withContext !== undefined)
+          ctx.losses.t1("twig/import-context",
+            "macro import context modifier has no Twig equivalent and was dropped; Twig macros are isolated");
+        const wc = lang === "twig" || node.withContext === undefined ? ""
+          : node.withContext ? " with context" : " without context";
+        if (node.names?.length)
+          return `{% from '${node.path}' import ` +
+            node.names.map((n) => n.alias && n.alias !== n.name
+              ? `${n.name} as ${n.alias}` : n.name).join(", ") + `${wc} %}`;
+        return `{% import '${node.path}' as ${node.alias ?? "macros"}${wc} %}`;
+      }
+      case "break": case "continue":
+        if (liquid) return `{% ${node.kind} %}`;
+        if (lang === "jinja") {
+          ctx.losses.t1(`jinja/${node.kind}`,
+            `{% ${node.kind} %} needs the jinja2.ext.loopcontrols extension`);
+          return `{% ${node.kind} %}`;
+        }
+        return unsupported(ctx, `${lang}/${node.kind}`,
+          `${node.kind} has no ${ctx.cfg.name} equivalent`, "");
       case "fragment": return emit(node.body);
       case "comment":
         return liquid
@@ -6246,6 +7959,19 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
 // ------------------------------------------- mustache/handlebars emit
 function emitMustacheLike(nodes: TplNode[], ctx: EmitCtx): string {
   const hb = ctx.cfg.id === "handlebars";
+  const macroNames = new Set<string>();
+  const scanMacros = (ns: TplNode[]) => {
+    for (const n of ns) {
+      if (n.kind === "macro") macroNames.add(n.name);
+      if ("body" in n && n.body) scanMacros(n.body);
+      if (n.kind === "if") {
+        n.branches.forEach((b) => scanMacros(b.body));
+        if (n.else) scanMacros(n.else);
+      }
+      if (n.kind === "for" && n.else) scanMacros(n.else);
+    }
+  };
+  scanMacros(nodes);
   const emit = (ns: TplNode[]): string => ns.map(emitNode).join("");
   const condPath = (cond: Expr): string => {
     checkExprShape(cond, ctx, hb ? "helper" : "path");
@@ -6269,6 +7995,20 @@ function emitMustacheLike(nodes: TplNode[], ctx: EmitCtx): string {
           checkExprShape(node.expr, ctx, "path");
           const inner = exprStr(node.expr, ctx);
           return node.escaped ? `{{${inner}}}` : `{{{${inner}}}}`;
+        }
+        if (node.expr.kind === "call" &&
+            node.expr.callee.kind === "name" &&
+            macroNames.has(node.expr.callee.name) &&
+            !node.filters?.length) {
+          const [first, ...restArgs] = node.expr.args;
+          let tail = "";
+          if (first?.kind === "map" && !restArgs.length)
+            tail = " " + first.entries.map((e) =>
+              `${e.key.kind === "string" ? e.key.value : exprStr(e.key, ctx)}=${exprStr(e.value, ctx)}`)
+              .join(" ");
+          else if (first)
+            tail = ` ${exprStr(first, ctx)}`;
+          return `{{> ${node.expr.callee.name}${tail}}}`;
         }
         checkExprShape(node.expr, ctx, "helper");
         let inner = exprStr(node.expr, ctx);
@@ -6376,6 +8116,12 @@ function emitMustacheLike(nodes: TplNode[], ctx: EmitCtx): string {
         return unsupported(ctx, `${ctx.cfg.id}/yield`,
           `yield has no ${ctx.cfg.name} equivalent`, "");
       case "macro":
+        if (hb && !node.params.length) {
+          ctx.losses.t1("handlebars/macro-inline",
+            "parameterless macro bridged as an inline partial");
+          return `{{#*inline ${JSON.stringify(node.name)}}}` +
+            `${emit(node.body)}{{/inline}}`;
+        }
         return unsupported(ctx, `${ctx.cfg.id}/macro`,
           `macros have no ${ctx.cfg.name} equivalent (register a helper/partial)`, "");
       case "fragment": return emit(node.body);
@@ -6436,7 +8182,23 @@ function emitAngle(nodes: TplNode[], ctx: EmitCtx): string {
             ? `([${node.keyName}, ${node.name}], __i${ctx.scopes.length})`
             : `(${node.name}, __i${ctx.scopes.length})`;
           const coll = node.keyName ? `Object.entries(${iter})` : iter;
-          out = stmt(`${coll}.forEach(${params} => {`) + body + stmt("});");
+          // break/continue cannot live inside a forEach arrow: use a
+          // real indexed for loop when the body contains one
+          const hasBreak = (ns: TplNode[]): boolean => ns.some((n) =>
+            n.kind === "break" || n.kind === "continue" ||
+            (n.kind === "raw" && /\b(break|continue)\b/.test(n.source)) ||
+            (n.kind === "if" && (n.branches.some((b) => hasBreak(b.body)) ||
+              (n.else ? hasBreak(n.else) : false))) ||
+            (n.kind === "fragment" && hasBreak(n.body)));
+          if (hasBreak(node.body)) {
+            const idx = `__i${ctx.scopes.length}`;
+            const decl = node.keyName
+              ? `const [${node.keyName}, ${node.name}] = ${coll}[${idx}];`
+              : `const ${node.name} = ${coll}[${idx}];`;
+            out = stmt(`for (let ${idx} = 0; ${idx} < ${coll}.length; ${idx}++) { ${decl}`) +
+              body + stmt("}");
+          } else
+            out = stmt(`${coll}.forEach(${params} => {`) + body + stmt("});");
         }
         if (node.else) {
           ctx.losses.t1(`${ctx.cfg.id}/for-else`,
@@ -6464,7 +8226,7 @@ function emitAngle(nodes: TplNode[], ctx: EmitCtx): string {
             `capture blocks have no ${ctx.cfg.name} equivalent`, "");
         return stmt(erb
           ? `${node.name} = ${exprStr(node.expr!, ctx)}`
-          : `const ${node.name} = ${exprStr(node.expr!, ctx)};`);
+          : `${node.assign ? "" : "const "}${node.name} = ${exprStr(node.expr!, ctx)};`);
       case "include": {
         if (erb) {
           const locals = node.args
@@ -6488,6 +8250,8 @@ function emitAngle(nodes: TplNode[], ctx: EmitCtx): string {
       case "macro":
         return unsupported(ctx, `${ctx.cfg.id}/macro`,
           `macros have no ${ctx.cfg.name} equivalent (define a helper function)`, "");
+      case "break": case "continue":
+        return erb ? `<% ${node.kind} %>` : `<% ${node.kind}; %>`;
       case "fragment": return emit(node.body);
       case "comment": return `<%# ${node.text.replace(/%>/g, "% >")} %>`;
       case "raw": return rawStr(node, ctx, `<%# slop T2 raw ${node.lang} %>`);
@@ -6508,6 +8272,10 @@ function emitBlade(nodes: TplNode[], ctx: EmitCtx): string {
           return `@verbatim${node.text}@endverbatim`;
         return node.text;
       case "output": {
+        if (node.expr.kind === "call" &&
+            node.expr.callee.kind === "name" &&
+            node.expr.callee.name === "$super" && !node.filters?.length)
+          return "@parent";
         const inner = outputInner(node, ctx);
         return node.escaped ? `{{ ${inner} }}` : `{!! ${inner} !!}`;
       }
@@ -6555,6 +8323,8 @@ function emitBlade(nodes: TplNode[], ctx: EmitCtx): string {
       case "macro":
         return unsupported(ctx, "blade/macro",
           "macros have no Blade equivalent (use a component)", "");
+      case "break": case "continue":
+        return `@${node.kind}`;
       case "fragment": return emit(node.body);
       case "comment":
         return `{{-- ${node.text.replace(/--\}\}/g, "-- }}")} --}}`;
@@ -6574,6 +8344,10 @@ function emitSmarty(nodes: TplNode[], ctx: EmitCtx): string {
           return node.text.replace(/\{/g, "{ldelim}").replace(/\}/g, "{rdelim}");
         return node.text;
       case "output": {
+        if (node.expr.kind === "call" &&
+            node.expr.callee.kind === "name" &&
+            node.expr.callee.name === "$super" && !node.filters?.length)
+          return "{$smarty.block.parent}";
         if (node.expr.kind === "call" && node.expr.callee.kind === "name" &&
             !node.expr.callee.name.startsWith("$") && !node.filters?.length) {
           const mapArg = node.expr.args.length === 1 &&
@@ -6591,7 +8365,14 @@ function emitSmarty(nodes: TplNode[], ctx: EmitCtx): string {
           return `{call name=${node.expr.callee.name}}`;
         }
         let inner = outputInner(node, ctx);
-        if (node.escaped) inner += "|escape";
+        if (node.escaped) {
+          if (!node.filters?.length &&
+              (["binary", "unary", "ternary", "interp"].includes(node.expr.kind) ||
+               // loop-metadata rewrites can yield a binary expression
+               /^[^|]*\s[-+~]\s/.test(inner)))
+            inner = `(${inner})`;
+          inner += "|escape";
+        }
         return `{${inner}}`;
       }
       case "if": {
@@ -6631,8 +8412,19 @@ function emitSmarty(nodes: TplNode[], ctx: EmitCtx): string {
         return `{include file="${node.path}"${args ? " " + args : ""}}`;
       }
       case "extends": return `{extends file="${node.path}"}`;
-      case "block":
+      case "block": {
+        const isSuper = (n: TplNode | undefined) =>
+          n?.kind === "output" && n.expr.kind === "call" &&
+          n.expr.callee.kind === "name" &&
+          n.expr.callee.name === "$super";
+        if (isSuper(node.body[0]))
+          return `{block name=${node.name} append}` +
+            `${emit(node.body.slice(1))}{/block}`;
+        if (isSuper(node.body[node.body.length - 1]))
+          return `{block name=${node.name} prepend}` +
+            `${emit(node.body.slice(0, -1))}{/block}`;
         return `{block name=${node.name}}${emit(node.body)}{/block}`;
+      }
       case "yield":
         ctx.losses.t1("smarty/yield", "yield bridged as empty block");
         return `{block name=${node.name}}{/block}`;
@@ -6642,6 +8434,8 @@ function emitSmarty(nodes: TplNode[], ctx: EmitCtx): string {
         return `{function name=${node.name}${params ? " " + params : ""}}` +
           `${emit(node.body)}{/function}`;
       }
+      case "break": case "continue":
+        return `{${node.kind}}`;
       case "fragment": return emit(node.body);
       case "comment":
         return `{* ${node.text.replace(/\*\}/g, "* }")} *}`;
@@ -6725,9 +8519,13 @@ function emitVelocity(nodes: TplNode[], ctx: EmitCtx): string {
       case "include": {
         let prefix = "";
         if (node.args) {
+          if (Object.keys(node.args).some((k) => k.startsWith("$")))
+            ctx.losses.t1("velocity/include-context",
+              "partial context/modifier arguments dropped");
           ctx.losses.t1("velocity/include-args",
             "include arguments bridged as #set before #parse (shared context)");
           prefix = Object.entries(node.args)
+            .filter(([k]) => !k.startsWith("$"))
             .map(([k, v]) => `#set($${k} = ${exprStr(v, ctx)})`).join("");
         }
         return `${prefix}#parse("${node.path}")`;
@@ -6743,6 +8541,8 @@ function emitVelocity(nodes: TplNode[], ctx: EmitCtx): string {
         return `#macro(${node.name}${params ? " " + params : ""})` +
           `${emit(node.body)}#end`;
       }
+      case "break": case "continue":
+        return `#${node.kind}`;
       case "fragment": return emit(node.body);
       case "comment":
         return `#* ${node.text.replace(/\*#/g, "* #")} *#`;
@@ -6816,9 +8616,13 @@ function emitFreemarker(nodes: TplNode[], ctx: EmitCtx): string {
       case "include": {
         let prefix = "";
         if (node.args) {
+          if (Object.keys(node.args).some((k) => k.startsWith("$")))
+            ctx.losses.t1("freemarker/include-context",
+              "partial context/modifier arguments dropped");
           ctx.losses.t1("freemarker/include-args",
             "include arguments bridged as <#assign> before include");
           prefix = Object.entries(node.args)
+            .filter(([k]) => !k.startsWith("$"))
             .map(([k, v]) => `<#assign ${k} = ${exprStr(v, ctx)}>`).join("");
         }
         return `${prefix}<#include "${node.path}">`;
@@ -6832,6 +8636,13 @@ function emitFreemarker(nodes: TplNode[], ctx: EmitCtx): string {
         return `<#macro ${node.name}${params ? " " + params : ""}>` +
           `${emit(node.body)}</#macro>`;
       }
+      case "import":
+        if (node.names?.length)
+          return unsupported(ctx, "freemarker/import-names",
+            "from-import of individual macros has no FreeMarker equivalent; import the namespace", "");
+        return `<#import "${node.path}" as ${node.alias ?? "macros"}>`;
+      case "break": case "continue":
+        return `<#${node.kind}>`;
       case "fragment": return emit(node.body);
       case "comment":
         return `<#-- ${node.text.replace(/-->/g, "-- >")} -->`;
@@ -6898,11 +8709,12 @@ function emitRazor(nodes: TplNode[], ctx: EmitCtx): string {
         if (node.body)
           return unsupported(ctx, "razor/capture",
             "capture blocks have no Razor equivalent", "");
-        return `@{ var ${node.name} = ${exprStr(node.expr!, ctx)}; }`;
+        return `@{ ${node.assign ? "" : "var "}${node.name} = ${exprStr(node.expr!, ctx)}; }`;
       case "include": {
-        if (node.args && Object.keys(node.args).length > 1)
+        if (node.args &&
+            Object.keys(node.args).some((k) => k !== "model"))
           ctx.losses.t1("razor/include-args",
-            "only a single model argument bridges to <partial>");
+            "only a single model argument bridges to <partial>; others dropped");
         const model = node.args?.model
           ? ` model="${exprStr(node.args.model, ctx)}"` : "";
         return `<partial name="${node.path}"${model} />`;
@@ -6916,13 +8728,30 @@ function emitRazor(nodes: TplNode[], ctx: EmitCtx): string {
           : "@RenderBody()";
       case "macro":
         return `@helper ${node.name}(${paramsStr(node.params, ctx)}) {${emit(node.body)}}`;
+      case "break": case "continue":
+        return `@{ ${node.kind}; }`;
       case "fragment": return emit(node.body);
       case "comment":
         return `@* ${node.text.replace(/\*@/g, "* @")} *@`;
       case "raw": return rawStr(node, ctx, `@* slop T2 raw ${node.lang} *@`);
     }
   };
-  return emit(nodes);
+  const fnInner: string[] = [];
+  let fnAt = -1;
+  const merged = nodes.filter((node, idx) => {
+    const m = node.kind === "raw" && node.lang === "razor"
+      ? /^@functions \{([\s\S]*)\}$/.exec(node.source.trim()) : null;
+    if (!m) return true;
+    if (fnAt < 0) fnAt = idx;
+    fnInner.push(m[1]!.trim());
+    return false;
+  });
+  if (fnInner.length === 1) return emit(nodes); // verbatim round-trip
+  if (fnInner.length)
+    merged.splice(Math.min(fnAt, merged.length), 0,
+      { kind: "raw", lang: "razor",
+        source: `@functions {\n${fnInner.join("\n")}\n}` });
+  return emit(merged);
 }
 
 // ------------------------------------------- Thymeleaf emit
@@ -7013,10 +8842,19 @@ function emitThymeleaf(nodes: TplNode[], ctx: EmitCtx): string {
         return `<th:block th:with="${node.name}=\${${exprStr(node.expr!, ctx)}}"></th:block>`;
       case "include": {
         const [tpl, frag] = node.path.split("#");
-        const ref = frag ? `~{${tpl} :: ${frag}}` : `~{${node.path}}`;
-        if (node.args)
+        const argEntries = node.args
+          ? Object.entries(node.args).filter(([k]) => !k.startsWith("$"))
+          : [];
+        if (node.args && !frag)
           ctx.losses.t1("thymeleaf/include-args",
             "fragment arguments not passed (use th:with at call site)");
+        if (frag && argEntries.some(([k]) => !/^arg\d+$/.test(k)))
+          ctx.losses.t1("thymeleaf/fragment-args",
+            "fragment argument names bridged positionally");
+        const ref = frag
+          ? `~{${tpl} :: ${frag}${argEntries.length
+              ? `(${argEntries.map(([, v]) => exprStr(v, ctx)).join(", ")})` : ""}}`
+          : `~{${node.path}}`;
         return `<th:block th:insert="${ref}"></th:block>`;
       }
       case "extends":
@@ -7057,6 +8895,26 @@ function emitXslt(nodes: TplNode[], ctx: EmitCtx): string {
         return node.text;
       }
       case "output": {
+        if (node.expr.kind === "call" &&
+            node.expr.callee.kind === "name" &&
+            !node.expr.callee.name.startsWith("$") && !node.filters?.length) {
+          const [first, ...restArgs] = node.expr.args;
+          let params = "";
+          if (first?.kind === "map" && !restArgs.length)
+            params = first.entries.map((e) =>
+              `<xsl:with-param name="${e.key.kind === "string" ? e.key.value : exprStr(e.key, ctx)}" select="${exprStr(e.value, ctx)}"/>`)
+              .join("");
+          else if (node.expr.args.length) {
+            ctx.losses.t1("xslt/call-template",
+              "positional macro arguments bridged as argN with-param");
+            params = node.expr.args.map((a, idx) =>
+              `<xsl:with-param name="arg${idx}" select="${exprStr(a, ctx)}"/>`)
+              .join("");
+          }
+          return params
+            ? `<xsl:call-template name="${node.expr.callee.name}">${params}</xsl:call-template>`
+            : `<xsl:call-template name="${node.expr.callee.name}"/>`;
+        }
         const inner = outputInner(node, ctx);
         return node.escaped
           ? `<xsl:value-of select="${inner.replace(/"/g, "&quot;")}"/>`
@@ -7086,8 +8944,33 @@ function emitXslt(nodes: TplNode[], ctx: EmitCtx): string {
               return null;
             }))
           : node.body;
+        // sort filter on the iterable -> xsl:sort child
+        let iterExpr = node.iter;
+        let sortChild = "";
+        if (iterExpr.kind === "call" &&
+            iterExpr.callee.kind === "name" &&
+            iterExpr.callee.name === "$filter:sort") {
+          const [base, ...sargs] = iterExpr.args;
+          let prop = "";
+          let desc = false;
+          for (const a of sargs) {
+            if (a.kind === "string") prop = a.value;
+            if (a.kind === "map")
+              for (const e of a.entries) {
+                if (e.key.kind === "string" && e.key.value === "attribute" &&
+                    e.value.kind === "string") prop = e.value.value;
+                if (e.key.kind === "string" && e.key.value === "reverse" &&
+                    e.value.kind === "bool") desc = e.value.value;
+              }
+            if (a.kind === "bool" && a.value) desc = true;
+          }
+          if (prop) {
+            sortChild = `<xsl:sort select="${prop}"${desc ? ` order="descending"` : ""}/>`;
+            iterExpr = base!;
+          }
+        }
         let out = withScope(ctx, node, () =>
-          `<xsl:for-each select="${exprStr(node.iter, ctx)}">${emit(body)}</xsl:for-each>`);
+          `<xsl:for-each select="${exprStr(iterExpr, ctx)}">${sortChild}${emit(body)}</xsl:for-each>`);
         if (node.else) {
           ctx.losses.t1("xslt/for-else",
             "empty-collection branch bridged as not() check");
@@ -7104,13 +8987,21 @@ function emitXslt(nodes: TplNode[], ctx: EmitCtx): string {
       case "while":
         return unsupported(ctx, "xslt/while",
           "while loop has no XSLT equivalent (use recursion)", "<!-- slop T2 while -->");
-      case "set":
+      case "set": {
+        const isParam = node.name.startsWith("\u0001");
+        const el = isParam ? "xsl:param" : "xsl:variable";
+        const nm = isParam ? node.name.slice(1) : node.name;
         if (node.body)
-          return `<xsl:variable name="${node.name}">${emit(node.body)}</xsl:variable>`;
-        return `<xsl:variable name="${node.name}" select="${exprStr(node.expr!, ctx)}"/>`;
+          return `<${el} name="${nm}">${emit(node.body)}</${el}>`;
+        return `<${el} name="${nm}" select="${exprStr(node.expr!, ctx)}"/>`;
+      }
       case "include": {
+        if (node.args && Object.keys(node.args).some((k) => k.startsWith("$")))
+          ctx.losses.t1("xslt/include-context",
+            "partial context/modifier arguments dropped");
         const params = node.args
-          ? Object.entries(node.args).map(([k, v]) =>
+          ? Object.entries(node.args).filter(([k]) => !k.startsWith("$"))
+              .map(([k, v]) =>
               `<xsl:with-param name="${k}" select="${exprStr(v, ctx)}"/>`).join("")
           : "";
         return params
@@ -7120,6 +9011,9 @@ function emitXslt(nodes: TplNode[], ctx: EmitCtx): string {
       case "extends":
         return unsupported(ctx, "xslt/extends",
           "template inheritance has no XSLT equivalent", "");
+      case "import":
+        return unsupported(ctx, "xslt/import",
+          "import is only valid at stylesheet top level", "");
       case "block": case "yield": case "macro":
         // handled at stylesheet level; nested occurrence is a refusal
         return unsupported(ctx, `xslt/${node.kind}`,
@@ -7143,9 +9037,23 @@ function emitXslt(nodes: TplNode[], ctx: EmitCtx): string {
       ctx.losses.t1("xslt/block",
         "inheritance block bridged as named template");
       topLevel.push(`<xsl:template name="${node.name}">${emit(node.body)}</xsl:template>`);
+    } else if (node.kind === "import") {
+      if (node.names?.length)
+        ctx.losses.t1("xslt/import",
+          "from-import bridged as xsl:import of the whole stylesheet; names are unqualified in XSLT");
+      topLevel.unshift(`<xsl:import href="${node.path}"/>`);
+    } else if (node.kind === "raw" && node.lang === "xslt" &&
+        node.source.trimStart().startsWith("<xsl:function")) {
+      topLevel.push(node.source); // code-embed function: stylesheet level
     } else body.push(node);
   }
-  return `<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">` +
+  const all = JSON.stringify(nodes);
+  const v3 = all.includes("<xsl:try") || all.includes("err:");
+  const v2 = v3 || all.includes("<xsl:function");
+  const version = v3 ? "3.0" : v2 ? "2.0" : "1.0";
+  const xmlns = (v2 ? ` xmlns:slop="urn:slop"` : "") +
+    (v3 ? ` xmlns:err="http://www.w3.org/2005/xqt-errors"` : "");
+  return `<xsl:stylesheet version="${version}" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"${xmlns}>` +
     `<xsl:template match="/">${emit(body)}</xsl:template>` +
     topLevel.join("") + "</xsl:stylesheet>";
 }
@@ -7252,7 +9160,7 @@ function emitIndent(nodes: TplNode[], ctx: EmitCtx): string {
           return;
         }
         line(depth, lang === "pug"
-          ? `- var ${node.name} = ${exprStr(node.expr!, ctx)}`
+          ? `- ${node.assign ? "" : "var "}${node.name} = ${exprStr(node.expr!, ctx)}`
           : `- ${node.name} = ${exprStr(node.expr!, ctx)}`);
         return;
       case "include":
@@ -7277,8 +9185,20 @@ function emitIndent(nodes: TplNode[], ctx: EmitCtx): string {
         return;
       case "block":
         if (lang === "pug") {
-          line(depth, `block ${node.name}`);
-          emit(node.body, depth + 1);
+          const isSuper = (n: TplNode | undefined) =>
+            n?.kind === "output" && n.expr.kind === "call" &&
+            n.expr.callee.kind === "name" &&
+            n.expr.callee.name === "$super";
+          if (isSuper(node.body[0])) {
+            line(depth, `block append ${node.name}`);
+            emit(node.body.slice(1), depth + 1);
+          } else if (isSuper(node.body[node.body.length - 1])) {
+            line(depth, `block prepend ${node.name}`);
+            emit(node.body.slice(0, -1), depth + 1);
+          } else {
+            line(depth, `block ${node.name}`);
+            emit(node.body, depth + 1);
+          }
         } else {
           line(depth, `- content_for :${node.name} do`);
           emit(node.body, depth + 1);
@@ -7292,6 +9212,17 @@ function emitIndent(nodes: TplNode[], ctx: EmitCtx): string {
           line(depth, "//- slop T2 yield");
         } else line(depth, `= yield${node.name ? ` :${node.name}` : ""}`);
         return;
+      case "import":
+        if (lang === "pug") {
+          ctx.losses.t1("pug/import",
+            "macro import bridged as include; imported mixins are unqualified in Pug");
+          line(depth, `include ${node.path}`);
+        } else {
+          unsupported(ctx, `${lang}/import`,
+            `macro imports have no ${ctx.cfg.name} equivalent`, "");
+          line(depth, "-# slop T2 import");
+        }
+        return;
       case "macro":
         if (lang === "pug") {
           line(depth, `mixin ${node.name}(${paramsStr(node.params, ctx)})`);
@@ -7301,6 +9232,9 @@ function emitIndent(nodes: TplNode[], ctx: EmitCtx): string {
             `macros have no ${ctx.cfg.name} equivalent (define a helper)`, "");
           line(depth, "-# slop T2 macro");
         }
+        return;
+      case "break": case "continue":
+        line(depth, `- ${node.kind}`);
         return;
       case "fragment": emit(node.body, depth); return;
       case "comment":
@@ -7388,21 +9322,32 @@ function emitAstro(nodes: TplNode[], ctx: EmitCtx): string {
       case "raw": return rawStr(node, ctx, `{/* slop T2 raw ${node.lang} */}`);
     }
   };
-  // top-level set nodes become frontmatter (hoisted; T1 if not leading)
-  const sets: Extract<TplNode, { kind: "set" }>[] = [];
+  // top-level set nodes + code-embed raw chunks become frontmatter
+  // (hoisted in relative order; T1 if not leading)
+  const frontLines: string[] = [];
   const rest: TplNode[] = [];
-  nodes.forEach((node, idx) => {
+  let verbatimFront: string | null = null;
+  nodes.forEach((node) => {
     if (node.kind === "set" && node.expr) {
-      if (idx > 0 && rest.length)
+      if (rest.length)
         ctx.losses.t1("astro/set",
           "assignment hoisted to frontmatter (runs before rendering)");
-      sets.push(node as Extract<TplNode, { kind: "set" }>);
+      frontLines.push(`${node.assign ? "" : "const "}${node.name} = ${exprStr(node.expr, ctx)};`);
+    } else if (node.kind === "raw" && node.lang === "astro") {
+      if (rest.length)
+        ctx.losses.t1("astro/code-hoist",
+          "code embed hoisted to frontmatter (runs before rendering)");
+      const m = /^---\n([\s\S]*?)\n---\n?$/.exec(node.source);
+      if (m && !frontLines.length && verbatimFront === null) {
+        verbatimFront = node.source; // lifted frontmatter: keep verbatim
+        frontLines.push(m[1]!);
+      } else frontLines.push(m ? m[1]! : node.source);
     } else rest.push(node);
   });
-  const front = sets.length
-    ? `---\n${sets.map((s) =>
-        `const ${s.name} = ${exprStr(s.expr!, ctx)};`).join("\n")}\n---\n`
-    : "";
+  if (verbatimFront !== null && frontLines.length === 1)
+    return verbatimFront + emit(rest);
+  const front = frontLines.length
+    ? `---\n${frontLines.join("\n")}\n---\n` : "";
   return front + emit(rest);
 }
 
@@ -7460,6 +9405,9 @@ function emitSvelte(nodes: TplNode[], ctx: EmitCtx): string {
         if (node.body)
           return unsupported(ctx, "svelte/capture",
             "capture blocks have no Svelte equivalent", "");
+        if (node.assign)
+          return unsupported(ctx, "svelte/assign",
+            "reassignment in template body has no Svelte equivalent (use <script>)", "");
         return `{@const ${node.name} = ${exprStr(node.expr!, ctx)}}`;
       case "include":
         return unsupported(ctx, "svelte/include",
@@ -7484,7 +9432,23 @@ function emitSvelte(nodes: TplNode[], ctx: EmitCtx): string {
       case "raw": return rawStr(node, ctx, `<!-- slop T2 raw ${node.lang} -->`);
     }
   };
-  return emit(nodes);
+  // code-embed chunks + lifted script must be ONE <script> block
+  const scriptInner: string[] = [];
+  let scriptAt = -1;
+  const merged = nodes.filter((node, idx) => {
+    const m = node.kind === "raw" && node.lang === "svelte"
+      ? /^<script[^>]*>([\s\S]*)<\/script>$/.exec(node.source.trim()) : null;
+    if (!m) return true;
+    if (scriptAt < 0) scriptAt = idx;
+    scriptInner.push(m[1]!.trim());
+    return false;
+  });
+  if (scriptInner.length === 1) return emit(nodes); // verbatim round-trip
+  if (scriptInner.length)
+    merged.splice(Math.min(scriptAt, merged.length), 0,
+      { kind: "raw", lang: "svelte",
+        source: `<script>\n${scriptInner.join("\n")}\n</script>` });
+  return emit(merged);
 }
 
 // ------------------------------------------- Vue emit
@@ -7564,29 +9528,40 @@ function emitVue(nodes: TplNode[], ctx: EmitCtx): string {
       case "raw": return rawStr(node, ctx, `<!-- slop T2 raw ${node.lang} -->`);
     }
   };
-  // raw script/style blocks and leading sets live outside <template>
+  // raw script/style blocks and leading sets live outside <template>;
+  // code-embed chunks + sets merge into ONE <script setup> in order
   const outside: string[] = [];
   const inside: TplNode[] = [];
   let leading = true;
-  const sets: Extract<TplNode, { kind: "set" }>[] = [];
+  const scriptLines: string[] = [];
+  let verbatimScript: string | null = null;
+  let setCount = 0;
   for (const node of nodes) {
     if (node.kind === "raw" && node.lang === "vue") {
-      outside.push(node.source);
+      const m = /^<script setup[^>]*>([\s\S]*)<\/script>$/
+        .exec(node.source.trim());
+      if (m) {
+        if (verbatimScript === null && !scriptLines.length)
+          verbatimScript = node.source;
+        scriptLines.push(m[1]!.trim());
+      } else outside.push(node.source);
       continue;
     }
     if (node.kind === "set" && node.expr) {
       if (!leading)
         ctx.losses.t1("vue/set",
           "assignment hoisted to <script setup> (runs before rendering)");
-      sets.push(node as Extract<TplNode, { kind: "set" }>);
+      setCount++;
+      scriptLines.push(`${node.assign ? "" : "const "}${node.name} = ${exprStr(node.expr, ctx)};`);
       continue;
     }
     if (node.kind !== "comment") leading = false;
     inside.push(node);
   }
-  if (sets.length)
-    outside.unshift(`<script setup>\n${sets.map((s) =>
-      `const ${s.name} = ${exprStr(s.expr!, ctx)};`).join("\n")}\n</script>`);
+  if (verbatimScript !== null && scriptLines.length === 1 && !setCount)
+    outside.unshift(verbatimScript);
+  else if (scriptLines.length)
+    outside.unshift(`<script setup>\n${scriptLines.join("\n")}\n</script>`);
   return `<template>${emit(inside)}</template>` +
     (outside.length ? "\n" + outside.join("\n") : "") + "\n";
 }
@@ -7602,6 +9577,11 @@ const LIFTERS: Record<LangId, (src: string, cfg: Cfg, losses: Losses) => TplNode
   astro: liftAstro, svelte: liftSvelte, vue: liftVue,
 };
 
+const IMPORT_CAPABLE = new Set<LangId>(
+  ["jinja", "twig", "nunjucks", "liquid", "freemarker", "xslt", "pug"]);
+const BREAK_CAPABLE = new Set<LangId>(
+  ["jinja", "twig", "nunjucks", "liquid", "ejs", "erb", "blade", "smarty",
+   "velocity", "freemarker", "razor", "pug", "haml", "slim"]);
 const EMITTERS: Record<LangId, (nodes: TplNode[], ctx: EmitCtx) => string> = {
   jinja: emitBraceTag, twig: emitBraceTag, nunjucks: emitBraceTag,
   liquid: emitBraceTag, mustache: emitMustacheLike,
@@ -7612,27 +9592,1863 @@ const EMITTERS: Record<LangId, (nodes: TplNode[], ctx: EmitCtx) => string> = {
   astro: emitAstro, svelte: emitSvelte, vue: emitVue,
 };
 
-/** Extract template nodes from a module; refuse/bridge the rest loudly. */
-function moduleNodes(module: Module, cfg: Cfg, losses: Losses): TplNode[] {
-  const nodes: TplNode[] = [];
-  let hasTemplate = false;
-  for (const d of module.decls) {
-    switch (d.kind) {
-      case "template": hasTemplate = true; nodes.push(...d.nodes); break;
-      case "comment": nodes.push({ kind: "comment", text: d.text }); break;
-      case "native":
-        if (isTemplateMarker(d) && hasTemplate) break;
-        nodes.push({ kind: "raw", lang: d.lang, source: d.source });
-        break;
-      case "doc":
-        losses.t2("template/doc",
-          `document decl cannot emit as ${cfg.name} template`);
-        break;
-      default:
-        losses.t2(`template/${d.kind}`,
-          `code declaration (${d.kind}) cannot emit as ${cfg.name} template`);
+// ------------------------------------------------------- code-embed lowering
+// Code decls -> template nodes, per engine (see header). Invariant: every
+// decl either embeds with a T1 naming the bridge, or refuses T2 naming
+// the construct and comment-preserves what was dropped. Never silent,
+// never a rendering that computes a different value than the source
+// (macro render-return used as a number is the canonical trap: T2).
+type Host = "js" | "ruby" | "php" | "csharp";
+type FnKind = "value" | "render" | "none";
+const FN_KIND: Record<LangId, FnKind> = {
+  jinja: "render", twig: "render", nunjucks: "render", liquid: "none",
+  mustache: "none", handlebars: "none", ejs: "value", erb: "value",
+  blade: "value", smarty: "render", velocity: "render",
+  freemarker: "value", razor: "value", thymeleaf: "render",
+  xslt: "value", pug: "value", haml: "value", slim: "value",
+  astro: "value", svelte: "value", vue: "value",
+};
+const HOST: Partial<Record<LangId, Host>> = {
+  ejs: "js", erb: "ruby", blade: "php", razor: "csharp", pug: "js",
+  haml: "ruby", slim: "ruby", astro: "js", svelte: "js", vue: "js",
+};
+const SCRIPT_ENGINES = new Set<LangId>(["astro", "svelte", "vue"]);
+
+type CodeCtx = {
+  cfg: Cfg; losses: Losses; ctx: EmitCtx;
+  fns: Map<string, { params: Param[]; kind: FnKind; async?: boolean }>;
+  classes: Set<string>; structs: Set<string>;
+  enums: Map<string, string[]>;
+  /** jinja: var assigned inside a loop -> namespace holder name */
+  nsVars: Map<string, string>;
+  /** simple name renames (jinja/twig variadic param -> varargs) */
+  renames: Map<string, string>;
+  shadow: Set<string>;
+  inFn: boolean; loopDepth: number; loopKind?: "for" | "while";
+  rubyClass?: boolean; inStatic?: boolean;
+  returnMode: "render" | "main" | "freemarker" | "xslt" | "host";
+  seen: Set<string>; budget: { n: number }; state: { discard: boolean };
+};
+const subCtx = (cc: CodeCtx, over: Partial<CodeCtx>): CodeCtx =>
+  ({ ...cc, ...over });
+function codeCtxFor(ctx: EmitCtx): CodeCtx {
+  return ctx.code ?? {
+    cfg: ctx.cfg, losses: ctx.losses, ctx, fns: new Map(),
+    classes: new Set(), structs: new Set(), enums: new Map(), nsVars: new Map(),
+    renames: new Map(), shadow: new Set(), inFn: true, loopDepth: 0,
+    returnMode: "host", seen: new Set(), budget: { n: 4000 },
+    state: { discard: false },
+  };
+}
+function ccLoss(cc: CodeCtx, tier: "T1" | "T2", construct: string,
+                message: string) {
+  const key = `${tier}:${construct}:${message}`;
+  if (cc.seen.has(key)) return;
+  cc.seen.add(key);
+  if (tier === "T1") cc.losses.t1(construct, message);
+  else cc.losses.t2(construct, message);
+}
+const ccT1 = (cc: CodeCtx, c: string, m: string) => ccLoss(cc, "T1", c, m);
+const ccT2 = (cc: CodeCtx, c: string, m: string) => ccLoss(cc, "T2", c, m);
+const langOf = (cc: CodeCtx) => cc.cfg.id;
+
+/** Compact source-ish rendering for comment preservation (never parsed). */
+function describeExpr(e: Expr): string {
+  switch (e.kind) {
+    case "int": case "float": case "bool": return String(e.value);
+    case "string": return JSON.stringify(e.value);
+    case "null": return "null";
+    case "name": return e.name;
+    case "interp": return "`" + e.parts.map((p) =>
+      typeof p === "string" ? p : "${" + describeExpr(p) + "}").join("") + "`";
+    case "array": return `[${e.items.map(describeExpr).join(", ")}]`;
+    case "map": return `{${e.entries.map((en) =>
+      `${describeExpr(en.key)}: ${describeExpr(en.value)}`).join(", ")}}`;
+    case "binary": return `${describeExpr(e.left)} ${e.op} ${describeExpr(e.right)}`;
+    case "unary": return `${e.op}${describeExpr(e.expr)}`;
+    case "ternary": return `${describeExpr(e.cond)} ? ${describeExpr(e.then)} : ${describeExpr(e.else)}`;
+    case "call": return `${describeExpr(e.callee)}(${e.args.map(describeExpr).join(", ")})`;
+    case "member": return `${describeExpr(e.object)}.${e.name}`;
+    case "index": return `${describeExpr(e.object)}[${describeExpr(e.index)}]`;
+    case "lambda": return `(${e.params.map((p) => p.name).join(", ")}) => ...`;
+    case "await": return `await ${describeExpr(e.expr)}`;
+    case "new": return `new ${describeExpr(e.callee)}(${e.args.map(describeExpr).join(", ")})`;
+    case "native": return e.source;
+  }
+}
+function describeStmts(stmts: Stmt[], indent = ""): string {
+  const lines: string[] = [];
+  for (const st of stmts) {
+    switch (st.kind) {
+      case "let": lines.push(`${indent}${st.mutable ? "let" : "const"} ${st.name}` +
+        (st.init ? ` = ${describeExpr(st.init)}` : "")); break;
+      case "assign": lines.push(`${indent}${describeExpr(st.target)} ${st.op} ${describeExpr(st.value)}`); break;
+      case "return": lines.push(`${indent}return${st.value ? " " + describeExpr(st.value) : ""}`); break;
+      case "expr": lines.push(`${indent}${describeExpr(st.expr)}`); break;
+      case "if":
+        lines.push(`${indent}if (${describeExpr(st.cond)}) {`);
+        lines.push(describeStmts(st.then, indent + "  "));
+        if (st.else) { lines.push(`${indent}} else {`);
+          lines.push(describeStmts(st.else, indent + "  ")); }
+        lines.push(`${indent}}`); break;
+      case "while":
+        lines.push(`${indent}while (${describeExpr(st.cond)}) {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        lines.push(`${indent}}`); break;
+      case "forRange":
+        lines.push(`${indent}for ${st.name} in ${describeExpr(st.from)}..${describeExpr(st.to)} {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        lines.push(`${indent}}`); break;
+      case "forEach":
+        lines.push(`${indent}for ${st.keyName ? st.keyName + ", " : ""}${st.name} in ${describeExpr(st.iter)} {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        lines.push(`${indent}}`); break;
+      case "forC": lines.push(`${indent}for (...) {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        lines.push(`${indent}}`); break;
+      case "try":
+        lines.push(`${indent}try {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        if (st.catchBody) { lines.push(`${indent}} catch (${st.catchName ?? ""}) {`);
+          lines.push(describeStmts(st.catchBody, indent + "  ")); }
+        if (st.finallyBody) { lines.push(`${indent}} finally {`);
+          lines.push(describeStmts(st.finallyBody, indent + "  ")); }
+        lines.push(`${indent}}`); break;
+      case "throw": lines.push(`${indent}throw ${st.value ? describeExpr(st.value) : ""}`); break;
+      case "break": lines.push(`${indent}break`); break;
+      case "continue": lines.push(`${indent}continue`); break;
+      case "comment": lines.push(`${indent}// ${st.text}`); break;
+      case "native": lines.push(`${indent}${st.source}`); break;
     }
   }
+  return lines.filter(Boolean).join("\n").slice(0, 1200);
+}
+const commentNode = (text: string): TplNode => ({ kind: "comment", text });
+const rawNode = (lang: string, source: string): TplNode =>
+  ({ kind: "raw", lang, source });
+
+const isPrintCall = (e: Expr): e is Extract<Expr, { kind: "call" }> =>
+  e.kind === "call" && e.callee.kind === "name" && e.callee.name === "print";
+function stmtsHavePrint(stmts: Stmt[]): boolean {
+  return JSON.stringify(stmts).includes('"name":"print"');
+}
+function collectShadow(stmts: Stmt[], into: Set<string>) {
+  for (const st of stmts) {
+    if (st.kind === "let") into.add(st.name);
+    if (st.kind === "forEach" || st.kind === "forRange") into.add(st.name);
+    if (st.kind === "forEach" && st.keyName) into.add(st.keyName);
+    const bodies: Stmt[][] = st.kind === "if" ? [st.then, st.else ?? []]
+      : st.kind === "while" || st.kind === "forRange" ||
+        st.kind === "forEach" || st.kind === "forC" ? [st.body]
+      : st.kind === "try" ? [st.body, st.catchBody ?? [], st.finallyBody ?? []]
+      : [];
+    bodies.forEach((b) => collectShadow(b, into));
+    if (st.kind === "forC" && st.init) collectShadow([st.init], into);
+  }
+}
+
+/** Prepare a code expression for the target dialect: canonical-marker
+ *  desugars, builtin renames, and named T2s for shapes the engine cannot
+ *  compute (render-macro result as a value, liquid arithmetic/calls,
+ *  logic-less arithmetic, map/array literals with no literal form...).
+ *  renderOk = position where rendered text is the value (output root,
+ *  string concatenation, interpolation part). */
+function prepExpr(e0: Expr, cc: CodeCtx, renderOk = false): Expr {
+  const lang = langOf(cc), d = cc.cfg.dialect;
+  const prep = (e: Expr, ok = false) => prepExpr(e, cc, ok);
+  const name = (n: string): Expr => ({ kind: "name", name: n });
+  const call = (fn: string, args: Expr[]): Expr =>
+    ({ kind: "call", callee: name(fn), args });
+  const filter = (fname: string, input: Expr, args: Expr[] = []): Expr =>
+    call(`$filter:${fname}`, [input, ...args]);
+  const native = (source: string): Expr =>
+    ({ kind: "native", source, lang: d });
+  const e = e0;
+  switch (e.kind) {
+    case "name": {
+      if (cc.nsVars.has(e.name))
+        return { kind: "member", object: name(cc.nsVars.get(e.name)!),
+          name: "value" };
+      if (cc.renames.has(e.name)) return name(cc.renames.get(e.name)!);
+      if (e.name === "this" && cc.inStatic &&
+          (d === "php" || d === "csharp" || d === "smarty"))
+        ccT2(cc, `${lang}/static-this`,
+          `"this" in a static method has no ${cc.cfg.name} equivalent`);
+      return e;
+    }
+    case "member": {
+      if (e.object.kind === "name" && cc.enums.has(e.object.name) &&
+          cc.enums.get(e.object.name)!.includes(e.name))
+        return name(`${e.object.name}_${e.name}`);
+      if (e.object.kind === "name" && e.object.name === "this" &&
+          d === "ruby" && cc.rubyClass && !cc.inStatic)
+        return name(`@${e.name}`);
+      return { ...e, object: prep(e.object) };
+    }
+    case "index": {
+      const object = prep(e.object);
+      if (lang === "xslt") {
+        if (e.index.kind === "string") {
+          ccT2(cc, "xslt/index",
+            `string-key index [${JSON.stringify(e.index.value)}] has no XSLT equivalent (no map lookup in the subset)`);
+          return { ...e, object, index: prep(e.index) };
+        }
+        // XPath predicates are 1-based; code indexes are 0-based
+        ccT1(cc, "xslt/index-base",
+          "0-based code index bridged as 1-based XPath predicate (+1)");
+        const idx = prep(e.index);
+        return { ...e, object, index: idx.kind === "int"
+          ? { kind: "int", value: idx.value + 1 }
+          : { kind: "binary", op: "+", left: idx,
+              right: { kind: "int", value: 1 } } };
+      }
+      return { ...e, object, index: prep(e.index) };
+    }
+    case "array": {
+      const items = e.items.map((i) =>
+        i.kind === "call" && i.callee.kind === "name" &&
+        i.callee.name === "__spread" && i.args[0]
+          ? { kind: "unary", op: "...", expr: prep(i.args[0]) } as Expr
+          : prep(i));
+      if (lang === "liquid" || lang === "thymeleaf")
+        ccT2(cc, `${lang}/array-literal`,
+          `array literal has no ${cc.cfg.name} literal form in the subset`);
+      if (d === "csharp")
+        return native(`new dynamic[] { ${items.map((i) =>
+          exprStr(i, cc.ctx)).join(", ")} }`);
+      return { ...e, items };
+    }
+    case "map": {
+      const entries = e.entries.map((en) => {
+        if (en.key.kind === "call" && en.key.callee.kind === "name" &&
+            en.key.callee.name === "__spread") {
+          ccT2(cc, `${lang}/spread`,
+            `map spread has no ${cc.cfg.name} equivalent in the subset`);
+          return { key: { kind: "string", value: "__spread" } as Expr,
+            value: prep(en.value) };
+        }
+        return { key: prep(en.key), value: prep(en.value) };
+      });
+      if (lang === "liquid" || lang === "xslt")
+        ccT2(cc, `${lang}/map-literal`,
+          `map/dict literal has no ${cc.cfg.name} literal form in the subset`);
+      if (d === "csharp")
+        return native(`new Dictionary<string, dynamic> { ${entries.map((en) =>
+          `[${exprStr(en.key, cc.ctx)}] = ${exprStr(en.value, cc.ctx)}`)
+          .join(", ")} }`);
+      return { ...e, entries };
+    }
+    case "interp": {
+      const parts = e.parts.map((p) =>
+        typeof p === "string" ? p : prep(p, true));
+      for (const p of e.parts)
+        if (typeof p !== "string" && p.kind === "call" &&
+            p.callee.kind === "name" &&
+            cc.fns.get(p.callee.name)?.kind === "render" &&
+            ["velocity", "smarty", "thymeleaf"].includes(lang))
+          ccT2(cc, `${lang}/fn-value`,
+            `macro/fragment result interpolated into a string has no ` +
+            `${cc.cfg.name} equivalent (invocation is a statement, not an expression)`);
+      if (lang === "liquid") {
+        let acc: Expr = { kind: "string", value: "" };
+        parts.forEach((p, i) => {
+          const part: Expr = typeof p === "string"
+            ? { kind: "string", value: p } : p;
+          if (i === 0 && typeof p === "string") acc = part;
+          else acc = filter("append", acc, [part]);
+        });
+        return acc;
+      }
+      return { ...e, parts };
+    }
+    case "binary": {
+      if (e.left.kind === "int" && e.right.kind === "int" &&
+          ["+", "-", "*"].includes(e.op))
+        return { kind: "int", value: e.op === "+" ? e.left.value + e.right.value
+          : e.op === "-" ? e.left.value - e.right.value
+          : e.left.value * e.right.value };
+      if (lang === "liquid" && e.op === ".." &&
+          ![e.left, e.right].every((x) =>
+            x.kind === "int" || x.kind === "name" ||
+            (x.kind === "binary" && x.left.kind === "int" &&
+             x.right.kind === "int")))
+        ccT2(cc, "liquid/range-endpoint",
+          "Liquid range endpoints must be literals or variables; computed endpoint has no equivalent");
+      const strSide = e.left.kind === "string" || e.right.kind === "string" ||
+        e.left.kind === "interp" || e.right.kind === "interp";
+      // php/twig/smarty: + is numeric; string concat is . / ~
+      const op = e.op === "+" && strSide &&
+          (d === "php" || d === "smarty" || lang === "twig") ? "~" : e.op;
+      if (lang === "liquid" && ["+", "-", "*", "/", "%"].includes(op)) {
+        const fname = { "+": "plus", "-": "minus", "*": "times",
+          "/": "divided_by", "%": "modulo" }[op]!;
+        return filter(fname, prep(e.left), [prep(e.right)]);
+      }
+      if ((lang === "mustache" || lang === "handlebars") &&
+          ["+", "-", "*", "/", "%", "**", "//", "~"].includes(op))
+        ccT2(cc, `${lang}/arithmetic`,
+          `operator ${op} cannot emit as ${cc.cfg.name} (logic-less/helper-only expressions)`);
+      const ok = renderOk && (op === "~" || (op === "+" && strSide));
+      const left = prep(e.left, ok), right = prep(e.right, ok);
+      if (left.kind === "int" && right.kind === "int" &&
+          ["+", "-", "*"].includes(op))
+        return { kind: "int", value: op === "+" ? left.value + right.value
+          : op === "-" ? left.value - right.value
+          : left.value * right.value };
+      if ((op === "+" || op === "-") && right.kind === "int") {
+        if (right.value === 0) return left;
+        if (left.kind === "binary" && (left.op === "+" || left.op === "-") &&
+            left.right.kind === "int") {
+          const total = (left.op === "+" ? left.right.value
+            : -left.right.value) + (op === "+" ? right.value : -right.value);
+          return total === 0 ? left.left
+            : { kind: "binary", op: total > 0 ? "+" : "-",
+                left: left.left,
+                right: { kind: "int", value: Math.abs(total) } };
+        }
+      }
+      return { ...e, op, left, right };
+    }
+    case "unary":
+      return { ...e, expr: prep(e.expr) };
+    case "ternary":
+      return { ...e, cond: prep(e.cond),
+        then: prep(e.then, renderOk), else: prep(e.else, renderOk) };
+    case "await":
+      return { ...e, expr: prep(e.expr) };
+    case "lambda": {
+      const shadow = new Set(cc.shadow);
+      e.params.forEach((p) => shadow.add(p.name));
+      const inner = subCtx(cc, { shadow, nsVars: new Map(),
+        renames: new Map() });
+      const body = Array.isArray(e.body)
+        ? e.body.map((st) => prepStmtExprs(st, inner))
+        : prepExpr(e.body, inner);
+      return { ...e, body,
+        params: e.params.map((p) => ({ ...p,
+          default: p.default ? prep(p.default) : undefined })) };
+    }
+    case "new":
+      return { ...e, callee: prep(e.callee),
+        args: e.args.map((a) => prep(a)) };
+    case "call": {
+      const calleeName = e.callee.kind === "name" ? e.callee.name : null;
+      const args = e.args.map((a) =>
+        a.kind === "call" && a.callee.kind === "name" &&
+        a.callee.name === "__spread" && a.args[0]
+          ? { kind: "unary", op: "...", expr: prep(a.args[0]) } as Expr
+          : prep(a));
+      if (calleeName === "print") {
+        ccT2(cc, `${lang}/print`,
+          `print() used as a value has no ${cc.cfg.name} equivalent`);
+        return call("print", args);
+      }
+      if (calleeName === "slice" && args.length >= 2) {
+        if (args[3] && args[3].kind !== "null")
+          ccT2(cc, `${lang}/slice-step`,
+            `slice step has no ${cc.cfg.name} equivalent in the subset`);
+        return { kind: "index", object: args[0]!,
+          index: { kind: "binary", op: ":",
+            left: args[1] ?? { kind: "null" },
+            right: args[2] ?? { kind: "null" } } };
+      }
+      if (calleeName?.startsWith("__")) {
+        ccT2(cc, `${lang}/${calleeName.slice(2)}`,
+          `canonical marker ${calleeName}() has no ${cc.cfg.name} equivalent in this position`);
+        return { kind: "null" };
+      }
+      if (calleeName && (cc.classes.has(calleeName) ||
+          cc.structs.has(calleeName)) && !cc.shadow.has(calleeName))
+        // python-style construction Counter(10) is `new Counter(10)` in
+        // host dialects; exprStr T2s `new` where it has no equivalent
+        return { kind: "new", callee: name(calleeName), args };
+      if (calleeName && cc.fns.has(calleeName)) {
+        const fn = cc.fns.get(calleeName)!;
+        if (fn.kind === "render" && !renderOk)
+          ccT2(cc, `${lang}/fn-value`,
+            `${calleeName}() is a ${cc.cfg.name} macro/fragment: it renders text, ` +
+            `so using its result as a value (arithmetic/assignment/condition) ` +
+            `would compute a different value`);
+        if (fn.kind === "none")
+          ccT2(cc, `${lang}/fn`,
+            `${calleeName}() cannot be defined in ${cc.cfg.name} (no macro/function/host code)`);
+        // XSLT functions must be namespace-qualified
+        const callee = lang === "xslt" ? name(`slop:${calleeName}`)
+          : name(calleeName);
+        return { ...e, callee, args };
+      }
+      if (calleeName && !cc.shadow.has(calleeName) && args.length === 1) {
+        const x = args[0]!;
+        const memberCall = (obj: Expr, m: string): Expr =>
+          ({ kind: "call", callee: { kind: "member", object: obj, name: m },
+            args: [] });
+        switch (calleeName) {
+          case "len":
+            if (["jinja", "twig", "nunjucks", "liquid", "smarty",
+                 "freemarker"].includes(lang)) return filter("length", x);
+            if (d === "js" || d === "ruby")
+              return { kind: "member", object: x, name: "length" };
+            if (d === "php") return call("count", [x]);
+            if (lang === "velocity") return memberCall(x, "size");
+            if (lang === "thymeleaf")
+              return native(`#lists.size(${exprStr(x, cc.ctx)})`);
+            if (lang === "xslt") return call("count", [x]);
+            if (d === "csharp") {
+              ccT2(cc, "razor/len",
+                "len() is ambiguous in Razor (Length vs Count); no bridge");
+              return call("len", args);
+            }
+            return call("len", args); // mustache/handlebars: shape check T2s
+          case "str":
+            if (lang === "liquid") return filter("append", x,
+              [{ kind: "string", value: "" }]);
+            if (lang === "smarty") return filter("cat", x,
+              [{ kind: "string", value: "" }]);
+            if (lang === "freemarker") return filter("string", x);
+            if (d === "js") return call("String", [x]);
+            if (d === "ruby") return memberCall(x, "to_s");
+            if (d === "php") return call("strval", [x]);
+            if (d === "csharp") return memberCall(x, "ToString");
+            if (lang === "velocity") return memberCall(x, "toString");
+            if (lang === "xslt") return call("string", [x]);
+            if (lang === "thymeleaf")
+              return native(`#strings.toString(${exprStr(x, cc.ctx)})`);
+            return { kind: "binary", op: "~", left: x,
+              right: { kind: "string", value: "" } };
+          case "int": case "float": {
+            const isInt = calleeName === "int";
+            if (["jinja", "twig", "nunjucks", "freemarker"].includes(lang))
+              return filter(calleeName, x);
+            if (d === "js") return isInt
+              ? { kind: "call", callee: { kind: "member",
+                  object: name("Math"), name: "trunc" },
+                  args: [call("Number", [x])] }
+              : call("Number", [x]);
+            if (d === "ruby") return memberCall(x, isInt ? "to_i" : "to_f");
+            if (d === "php" || d === "smarty")
+              return native(`(${isInt ? "int" : "float"}) ${exprStr(x, cc.ctx)}`);
+            if (d === "csharp")
+              return { kind: "call", callee: { kind: "member",
+                object: name("Convert"),
+                name: isInt ? "ToInt32" : "ToDouble" }, args: [x] };
+            if (lang === "xslt") return isInt
+              ? call("xs:integer", [x]) : call("number", [x]);
+            ccT2(cc, `${lang}/${calleeName}`,
+              `${calleeName}() conversion has no ${cc.cfg.name} equivalent in the subset`);
+            return call(calleeName, args);
+          }
+          case "abs":
+            if (["jinja", "twig", "nunjucks", "liquid", "smarty",
+                 "freemarker"].includes(lang)) return filter("abs", x);
+            if (d === "js") return { kind: "call", callee: { kind: "member",
+              object: name("Math"), name: "abs" }, args: [x] };
+            if (d === "ruby") return memberCall(x, "abs");
+            if (d === "php") return call("abs", [x]);
+            if (d === "csharp") return { kind: "call",
+              callee: { kind: "member", object: name("Math"), name: "Abs" },
+              args: [x] };
+            if (lang === "xslt") return call("abs", [x]);
+            return call("abs", args);
+        }
+      }
+      if (calleeName === "range" && !cc.shadow.has("range") &&
+          args.length >= 1 && args.length <= 3) {
+        const [a, b, step] = args.length === 1
+          ? [{ kind: "int", value: 0 } as Expr, args[0]!, undefined]
+          : [args[0]!, args[1]!, args[2]];
+        if (step && !["jinja", "twig", "nunjucks", "blade", "smarty"]
+            .includes(lang)) {
+          ccT2(cc, `${lang}/range-step`,
+            `range() step has no ${cc.cfg.name} equivalent in the subset`);
+          return call("range", args);
+        }
+        const last: Expr = { kind: "binary", op: "-",
+          left: b!, right: { kind: "int", value: 1 } };
+        if (lang === "liquid" || lang === "velocity" ||
+            lang === "freemarker" || lang === "thymeleaf" ||
+            lang === "xslt")
+          return { kind: "binary", op: "..", left: a!, right: last };
+        if (d === "js")
+          return native(`Array.from({ length: (${exprStr(b!, cc.ctx)}) - (${exprStr(a!, cc.ctx)}` +
+            `${step ? `) / (${exprStr(step, cc.ctx)})` : ""}) }, (_, __k) => ` +
+            `(${exprStr(a!, cc.ctx)}) + __k${step ? ` * (${exprStr(step, cc.ctx)})` : ""})`);
+        if (d === "ruby")
+          return native(`(${exprStr(a!, cc.ctx)}...${exprStr(b!, cc.ctx)}).to_a`);
+        if (d === "csharp")
+          return native(`Enumerable.Range(${exprStr(a!, cc.ctx)}, ` +
+            `(${exprStr(b!, cc.ctx)}) - (${exprStr(a!, cc.ctx)}))`);
+        if (lang === "mustache" || lang === "handlebars") {
+          ccT2(cc, `${lang}/range`,
+            `range() has no ${cc.cfg.name} equivalent`);
+          return call("range", args);
+        }
+        return call("range", args); // jinja/twig/nunjucks/php/smarty native
+      }
+      if (lang === "liquid" && calleeName) {
+        ccT2(cc, "liquid/call",
+          `function call ${calleeName}() has no Liquid equivalent (filters only)`);
+        return call(calleeName, args);
+      }
+      if (e.callee.kind === "member") {
+        // python-style string methods -> dialect filter/host method;
+        // engines with no method-call form refuse by name
+        const m = e.callee.name;
+        const obj = prep(e.callee.object);
+        const noArg: Record<string, string> = {
+          upper: "upper", lower: "lower", strip: "trim", trim: "trim",
+          title: "title", capitalize: "capitalize" };
+        if (m in noArg && args.length === 0) {
+          if (["twig", "nunjucks", "liquid", "smarty", "freemarker"]
+              .includes(lang)) return filter(noArg[m]!, obj);
+          if (d === "js") return { kind: "call", callee: { kind: "member",
+            object: obj, name: { upper: "toUpperCase", lower: "toLowerCase",
+              strip: "trim", trim: "trim" }[m] ?? m }, args: [] };
+          if (d === "ruby") return { kind: "call", callee: { kind: "member",
+            object: obj, name: { upper: "upcase", lower: "downcase" }[m] ?? m },
+            args: [] };
+          if (d === "php") return call(
+            { upper: "strtoupper", lower: "strtolower", strip: "trim",
+              trim: "trim", capitalize: "ucfirst", title: "ucwords" }[m] ?? m,
+            [obj]);
+          if (d === "csharp") return { kind: "call",
+            callee: { kind: "member", object: obj,
+              name: { upper: "ToUpper", lower: "ToLower", strip: "Trim",
+                trim: "Trim" }[m] ?? m }, args: [] };
+        }
+        if ((m === "split" && args.length === 1) ||
+            (m === "replace" && args.length === 2)) {
+          if (["jinja", "twig", "nunjucks", "liquid", "smarty",
+               "freemarker"].includes(lang))
+            return filter(m, obj, args);
+          if (d === "php" && m === "split") return call("explode",
+            [args[0]!, obj]);
+          if (d === "php" && m === "replace") return call("str_replace",
+            [args[0]!, args[1]!, obj]);
+          if (d === "js" && m === "replace")
+            return { kind: "call", callee: { kind: "member", object: obj,
+              name: "replaceAll" }, args };
+          if (d === "ruby" && m === "replace")
+            return { kind: "call", callee: { kind: "member", object: obj,
+              name: "gsub" }, args };
+          if (d === "csharp" && m === "replace")
+            return { kind: "call", callee: { kind: "member", object: obj,
+              name: "Replace" }, args };
+        }
+        if (["liquid", "handlebars", "xslt", "freemarker"].includes(lang)) {
+          ccT2(cc, `${lang}/method-call`,
+            `method call .${m}() has no ${cc.cfg.name} equivalent in the subset`);
+          return { ...e, callee: prep(e.callee), args };
+        }
+      }
+      return { ...e, callee: prep(e.callee), args };
+    }
+    default:
+      return e;
+  }
+}
+/** Prep every expression inside a statement (host renderer path). */
+function prepStmtExprs(st: Stmt, cc: CodeCtx): Stmt {
+  const p = (e?: Expr) => e ? prepExpr(e, cc) : undefined;
+  const body = (ss?: Stmt[]) => ss?.map((s) => prepStmtExprs(s, cc));
+  switch (st.kind) {
+    case "let": return { ...st, init: p(st.init) };
+    case "assign": return { ...st, target: prepExpr(st.target, cc),
+      value: prepExpr(st.value, cc) };
+    case "return": return { ...st, value: p(st.value) };
+    case "expr": return { ...st, expr: isPrintCall(st.expr) ? st.expr
+      : prepExpr(st.expr, cc) };
+    case "if": return { ...st, cond: prepExpr(st.cond, cc),
+      then: body(st.then)!, else: body(st.else) };
+    case "while": return { ...st, cond: prepExpr(st.cond, cc),
+      body: body(st.body)! };
+    case "forRange": return { ...st, from: prepExpr(st.from, cc),
+      to: prepExpr(st.to, cc), body: body(st.body)! };
+    case "forEach": return { ...st, iter: prepExpr(st.iter, cc),
+      body: body(st.body)! };
+    case "forC": return { ...st,
+      init: st.init ? prepStmtExprs(st.init, cc) : undefined,
+      cond: p(st.cond),
+      step: st.step ? prepStmtExprs(st.step, cc) : undefined,
+      body: body(st.body)! };
+    case "try": return { ...st, body: body(st.body)!,
+      catchBody: body(st.catchBody), finallyBody: body(st.finallyBody),
+      catches: st.catches?.map((c) => ({ ...c, body: body(c.body)! })) };
+    case "throw": return { ...st, value: p(st.value) };
+    default: return st;
+  }
+}
+
+// ---------------------------------------------------------- host renderer
+// Real host-language statements for engines with a code block. Exprs go
+// through prepExpr + exprStr in the host dialect; statement syntax is
+// per host family. mode: fn (return = return), lambda (ruby return =
+// next), main-script (print accumulates __slop_out; top-level return
+// refuses), class-method (same as fn).
+type HostMode = "fn" | "lambda" | "main-script";
+function hostParams(params: Param[], cc: CodeCtx, host: Host): string {
+  return params.map((p) => {
+    const def = p.default ? prepExpr(p.default, cc) : undefined;
+    switch (host) {
+      case "js": return `${p.variadic ? "..." : ""}${p.name}` +
+        (def ? ` = ${exprStr(def, cc.ctx)}` : "");
+      case "ruby": return `${p.variadic ? "*" : ""}${p.name}` +
+        (def ? ` = ${exprStr(def, cc.ctx)}` : p.optional ? " = nil" : "");
+      case "php": return `${p.variadic ? "..." : ""}$${p.name}` +
+        (def ? ` = ${exprStr(def, cc.ctx)}` : "");
+      case "csharp": {
+        if (p.variadic) return `params dynamic[] ${p.name}`;
+        if (def && !["int", "float", "string", "bool", "null"]
+            .includes(def.kind)) {
+          ccT2(cc, "razor/param-default",
+            `non-constant parameter default for ${p.name} has no Razor @functions equivalent; dropped`);
+          return `dynamic ${p.name}`;
+        }
+        return `dynamic ${p.name}` +
+          (def ? ` = ${exprStr(def, cc.ctx)}` : "");
+      }
+    }
+  }).join(", ");
+}
+const CATCH_TYPE_MAP: Record<string, Partial<Record<Host, string>>> = {
+  ZeroDivisionError: { csharp: "DivideByZeroException" },
+  ValueError: { csharp: "ArgumentException", ruby: "ArgumentError",
+    php: "InvalidArgumentException" },
+  KeyError: { csharp: "KeyNotFoundException", ruby: "KeyError" },
+  IndexError: { csharp: "IndexOutOfRangeException", ruby: "IndexError" },
+  TypeError: { csharp: "InvalidOperationException", ruby: "TypeError",
+    php: "TypeError" },
+  RuntimeError: { csharp: "Exception", ruby: "RuntimeError",
+    php: "RuntimeException" },
+  Exception: { csharp: "Exception", ruby: "StandardError",
+    php: "Exception" },
+};
+function hostStmts(stmtsIn: Stmt[], cc0: CodeCtx, indent: string,
+                   mode: HostMode): string[] {
+  const host = HOST[langOf(cc0)] ?? "js";
+  const cc = subCtx(cc0, { returnMode: "host" });
+  const lines: string[] = [];
+  const L = (s: string) => lines.push(indent + s);
+  const sub = (ss: Stmt[], over: Partial<CodeCtx> = {}) =>
+    hostStmts(ss, subCtx(cc, over), indent + "  ", mode);
+  const ex = (e: Expr) => exprStr(prepExpr(e, cc), cc.ctx);
+  const semi = host === "ruby" ? "" : ";";
+  for (const st of stmtsIn) {
+    switch (st.kind) {
+      case "let": {
+        const init = st.init ? ex(st.init)
+          : host === "ruby" ? "nil" : "null";
+        if (host === "js") L(`${st.mutable ? "let" : "const"} ${st.name} = ${init};`);
+        else if (host === "ruby") L(`${st.name} = ${init}`);
+        else if (host === "php") L(`$${st.name} = ${init};`);
+        else L(`dynamic ${st.name} = ${init};`);
+        break;
+      }
+      case "assign": {
+        const target = ex(st.target);
+        let op = st.op;
+        if (host === "php" && op === "+=" &&
+            (st.value.kind === "string" || st.value.kind === "interp"))
+          op = ".=";
+        L(`${target} ${op} ${ex(st.value)}${semi}`);
+        break;
+      }
+      case "return": {
+        if (mode === "main-script") {
+          ccT2(cc, `${langOf(cc)}/return-main`,
+            `top-level return has no ${cc.cfg.name} script equivalent; ` +
+            `rest of top-level code dropped`);
+          return lines;
+        }
+        const v = st.value ? ex(st.value) : "";
+        if (host === "ruby" && mode === "lambda")
+          L(v ? `next (${v})` : "next");
+        else L(`return${v ? " " + v : ""}${semi}`);
+        break;
+      }
+      case "expr": {
+        if (isPrintCall(st.expr)) {
+          const args = st.expr.args.map((a) => ex(a));
+          if (mode === "main-script" || SCRIPT_ENGINES.has(langOf(cc))) {
+            // script engines accumulate; rendered once via __slop_out
+            const parts = args.length ? args : ['""'];
+            L(`__slop_out += ${parts.map((a) => `String(${a})`)
+              .join(' + " " + ')} + "\\n";`);
+          } else {
+            ccT2(cc, `${langOf(cc)}/print-in-fn`,
+              `print() inside a function cannot write to the ${cc.cfg.name} ` +
+              `render buffer; bridged to host console/log (refused)`);
+            if (host === "js") L(`console.log(${args.join(", ")});`);
+            else if (host === "ruby") L(`puts ${args.join(", ") || '""'}`);
+            else if (host === "php")
+              L(`echo ${args.join(' . " " . ') || '""'} . "\\n";`);
+            else L(`Console.WriteLine(${args.join(' + " " + ') || '""'});`);
+          }
+          break;
+        }
+        if (st.expr.kind === "lambda" && st.expr.name) {
+          const lam = ex(st.expr);
+          if (host === "js") L(`const ${st.expr.name} = ${lam};`);
+          else if (host === "ruby") L(`${st.expr.name} = ${lam}`);
+          else if (host === "php") L(`$${st.expr.name} = ${lam};`);
+          else L(`var ${st.expr.name} = ${lam};`);
+          break;
+        }
+        const marker = st.expr.kind === "call" &&
+          st.expr.callee.kind === "name" ? st.expr.callee.name : null;
+        if (marker === "__class" || marker === "__interface" ||
+            marker === "__enum") {
+          const decl = markerDecl(st.expr as Extract<Expr,
+            { kind: "call" }>, cc);
+          if (decl) lines.push(...hostDeclLines(decl, cc, indent));
+          break;
+        }
+        if (marker === "__using" || marker === "__awaitUsing") {
+          ccT2(cc, `${langOf(cc)}/using`,
+            `using/dispose has no ${cc.cfg.name} host equivalent in the subset; ` +
+            `resource preserved as comment`);
+          L(host === "ruby" ? `# ${describeExpr(st.expr)}`
+            : `/* ${describeExpr(st.expr)} */`);
+          break;
+        }
+        if (mode === "main-script" && st.expr.kind === "call" &&
+            st.expr.callee.kind === "name" &&
+            cc.fns.get(st.expr.callee.name)?.async) {
+          if (langOf(cc) === "svelte") {
+            ccT2(cc, "svelte/async-main",
+              `top-level call to async ${st.expr.callee.name}() cannot be ` +
+              `awaited in a Svelte instance script; output ordering is not preserved (refused)`);
+            L(`${ex(st.expr)};`);
+          } else {
+            ccT1(cc, `${langOf(cc)}/async-main`,
+              `top-level call to async ${st.expr.callee.name}() awaited in ` +
+              `${cc.cfg.name} script/frontmatter to preserve output ordering`);
+            L(`await ${ex(st.expr)};`);
+          }
+          break;
+        }
+        L(`${ex(st.expr)}${semi}`);
+        break;
+      }
+      case "if": {
+        const branches: { cond: Expr; body: Stmt[] }[] = [];
+        let cur: Stmt = st;
+        let elseBody: Stmt[] | undefined;
+        while (cur.kind === "if") {
+          branches.push({ cond: cur.cond, body: cur.then });
+          if (cur.else?.length === 1 && cur.else[0]!.kind === "if")
+            cur = cur.else[0]!;
+          else { elseBody = cur.else; break; }
+        }
+        branches.forEach((b, i) => {
+          if (host === "ruby")
+            L(i === 0 ? `if ${ex(b.cond)}` : `elsif ${ex(b.cond)}`);
+          else if (host === "php")
+            L(i === 0 ? `if (${ex(b.cond)}) {` : `} elseif (${ex(b.cond)}) {`);
+          else L(i === 0 ? `if (${ex(b.cond)}) {` : `} else if (${ex(b.cond)}) {`);
+          lines.push(...sub(b.body));
+        });
+        if (elseBody) {
+          L(host === "ruby" ? "else" : "} else {");
+          lines.push(...sub(elseBody));
+        }
+        L(host === "ruby" ? "end" : "}");
+        break;
+      }
+      case "while":
+        L(host === "ruby" ? `while ${ex(st.cond)}`
+          : `while (${ex(st.cond)}) {`);
+        lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+          loopKind: "while" }));
+        L(host === "ruby" ? "end" : "}");
+        break;
+      case "forRange": {
+        const from = ex(st.from), to = ex(st.to);
+        const cmp = st.inclusive ? "<=" : "<";
+        if (host === "ruby")
+          L(`(${from}${st.inclusive ? ".." : "..."}${to}).each do |${st.name}|`);
+        else if (host === "php")
+          L(`for ($${st.name} = ${from}; $${st.name} ${cmp} ${to}; $${st.name}++) {`);
+        else if (host === "csharp")
+          L(`for (var ${st.name} = ${from}; ${st.name} ${cmp} ${to}; ${st.name}++) {`);
+        else L(`for (let ${st.name} = ${from}; ${st.name} ${cmp} ${to}; ${st.name}++) {`);
+        lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+          loopKind: "for" }));
+        L(host === "ruby" ? "end" : "}");
+        break;
+      }
+      case "forEach": {
+        const iter = ex(st.iter);
+        if (host === "js")
+          L(st.keyName
+            ? `for (const [${st.keyName}, ${st.name}] of Object.entries(${iter})) {`
+            : `for (const ${st.name} of ${iter}) {`);
+        else if (host === "ruby")
+          L(`${iter}.each do |${st.keyName ? `${st.keyName}, ` : ""}${st.name}|`);
+        else if (host === "php")
+          L(`foreach (${iter} as ${st.keyName ? `$${st.keyName} => ` : ""}$${st.name}) {`);
+        else {
+          if (st.keyName)
+            ccT2(cc, "razor/foreach-key",
+              "key/value iteration has no Razor foreach equivalent in the subset; key dropped");
+          L(`foreach (var ${st.name} in ${iter}) {`);
+        }
+        if (st.async && host !== "js")
+          ccT2(cc, `${langOf(cc)}/async-for`,
+            `async for has no ${cc.cfg.name} host equivalent`);
+        lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+          loopKind: "for" }));
+        L(host === "ruby" ? "end" : "}");
+        break;
+      }
+      case "forC": {
+        if (host === "ruby") {
+          if (st.init) lines.push(...hostStmts([st.init], cc, indent, mode));
+          L(`while ${st.cond ? ex(st.cond) : "true"}`);
+          lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+            loopKind: "while" }));
+          if (st.step)
+            lines.push(...hostStmts([st.step], cc, indent + "  ", mode));
+          L("end");
+        } else {
+          const init = st.init
+            ? hostStmts([st.init], cc, "", mode).join(" ").replace(/;$/, "")
+            : "";
+          const step = st.step
+            ? hostStmts([st.step], cc, "", mode).join(" ").replace(/;$/, "")
+            : "";
+          L(`for (${init}; ${st.cond ? ex(st.cond) : ""}; ${step}) {`);
+          lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+            loopKind: "for" }));
+          L("}");
+        }
+        break;
+      }
+      case "try": {
+        const catches = st.catches?.length ? st.catches
+          : st.catchBody ? [{ name: st.catchName, type: st.catchType,
+              body: st.catchBody }] : [];
+        if (host === "js" && catches.length > 1)
+          ccT2(cc, `${langOf(cc)}/multi-catch`,
+            `multiple typed catch clauses have no JS equivalent; ` +
+            `only the first is emitted, the rest are comment-preserved`);
+        if (host === "ruby") {
+          L("begin");
+          lines.push(...sub(st.body));
+          for (const c of catches) {
+            const type = c.type
+              ? CATCH_TYPE_MAP[c.type]?.ruby ?? c.type : null;
+            if (c.type) ccT1(cc, `${langOf(cc)}/catch-type`,
+              `catch type ${c.type} carried as ${type} in ${cc.cfg.name} host code`);
+            L(`rescue${type ? " " + type : ""}${c.name ? " => " + c.name : ""}`);
+            lines.push(...sub(c.body));
+          }
+          if (st.finallyBody) { L("ensure");
+            lines.push(...sub(st.finallyBody)); }
+          L("end");
+        } else {
+          L("try {");
+          lines.push(...sub(st.body));
+          for (const c of catches.slice(0, host === "js" ? 1 : undefined)) {
+            if (host === "js") {
+              if (c.type) ccT1(cc, `${langOf(cc)}/catch-type`,
+                `catch type ${c.type} is not enforced in JS host code (single catch)`);
+              L(`} catch${c.name ? ` (${c.name})` : ""} {`);
+            } else if (host === "php") {
+              const type = c.type
+                ? CATCH_TYPE_MAP[c.type]?.php ?? c.type : "Exception";
+              if (c.type) ccT1(cc, `${langOf(cc)}/catch-type`,
+                `catch type ${c.type} carried as ${type} in ${cc.cfg.name} host code`);
+              L(`} catch (${type}${c.name ? " $" + c.name : ""}) {`);
+            } else {
+              const type = c.type
+                ? CATCH_TYPE_MAP[c.type]?.csharp ?? c.type : "Exception";
+              if (c.type) ccT1(cc, `${langOf(cc)}/catch-type`,
+                `catch type ${c.type} carried as ${type} in ${cc.cfg.name} host code`);
+              L(`} catch (${type}${c.name ? " " + c.name : ""}) {`);
+            }
+            lines.push(...sub(c.body));
+          }
+          if (host === "js" && catches.length > 1)
+            L(`/* slop: extra catch clauses preserved: ${
+              catches.slice(1).map((c) =>
+                `catch (${c.type ?? ""} ${c.name ?? ""}) { ${
+                  describeStmts(c.body)} }`).join(" ")} */`);
+          if (st.finallyBody) { L("} finally {");
+            lines.push(...sub(st.finallyBody)); }
+          L("}");
+        }
+        break;
+      }
+      case "throw": {
+        const v = st.value ? ex(st.value) : null;
+        if (host === "ruby") L(v ? `raise ${v}` : "raise");
+        else if (host === "php")
+          L(v ? `throw ${st.value!.kind === "name" ? v
+            : `new Exception(strval(${v}))`};` : "throw new Exception();");
+        else if (host === "csharp")
+          L(v ? `throw ${st.value!.kind === "name" ? v
+            : `new Exception(Convert.ToString(${v}))`};`
+            : "throw new Exception();");
+        else L(v ? `throw ${v};` : "throw new Error();");
+        break;
+      }
+      case "break": L(`break${semi}`); break;
+      case "continue":
+        if (host === "ruby") {
+          if (cc.loopKind === "while") {
+            ccT2(cc, `${langOf(cc)}/continue-while`,
+              `continue inside a while loop has no Ruby equivalent in the subset`);
+            L("# slop T2 continue");
+          } else L("next");
+        } else L("continue;");
+        break;
+      case "comment":
+        L(host === "ruby" ? `# ${st.text}` : `// ${st.text}`); break;
+      case "native":
+        ccT2(cc, `native/${st.lang}`,
+          `native ${st.lang} statement cannot emit as ${cc.cfg.name} host code; comment-preserved`);
+        L(host === "ruby" ? `# ${st.source}` : `/* ${st.source} */`);
+        break;
+    }
+  }
+  return lines;
+}
+
+/** Nested __class/__interface/__enum marker -> Decl (mirrors lowerModule). */
+function markerDecl(e: Extract<Expr, { kind: "call" }>,
+                    cc: CodeCtx): Decl | null {
+  const marker = e.callee.kind === "name" ? e.callee.name : "";
+  const strArg = (x?: Expr) => x?.kind === "string" ? x.value : "";
+  const members = (x?: Expr) => x?.kind === "map" ? x.entries.map((en) => ({
+    name: en.key.kind === "string" ? en.key.value : describeExpr(en.key),
+    value: en.value })) : [];
+  if (marker === "__class") {
+    const name = strArg(e.args[0]) || "Anonymous";
+    ccT1(cc, `${langOf(cc)}/nested-class`,
+      `nested class ${name} hoisted to ${cc.cfg.name} host code at this position`);
+    return { kind: "class", name,
+      extends: strArg(e.args[1]) || undefined,
+      fields: members(e.args[3]).map((f) => ({
+        name: f.name.replace(/^static:/, ""),
+        init: f.value.kind === "null" ? undefined : f.value })),
+      methods: members(e.args[2]).flatMap((m) =>
+        m.value.kind === "lambda" ? [{
+          name: m.name.replace(/^static:/, ""),
+          params: m.value.params, ret: m.value.ret,
+          body: Array.isArray(m.value.body) ? m.value.body
+            : [{ kind: "return" as const, value: m.value.body }],
+          async: m.value.async, static: m.name.startsWith("static:"),
+          isConstructor: ["constructor", "__init__"].includes(m.name),
+        }] : []) };
+  }
+  if (marker === "__interface") {
+    const name = strArg(e.args[0]);
+    ccT1(cc, `${langOf(cc)}/nested-interface`,
+      `nested interface ${name} lowered to struct; method signatures dropped`);
+    return { kind: "struct", name,
+      fields: members(e.args[2]).map((f) => ({ name: f.name })) };
+  }
+  if (marker === "__enum") {
+    return { kind: "enum", name: strArg(e.args[0]),
+      variants: members(e.args[1]).map((v) => v.name) };
+  }
+  return null;
+}
+
+function hostFnLines(d: Extract<Decl, { kind: "fn" }>, cc: CodeCtx,
+                     indent = ""): string[] {
+  const host = HOST[langOf(cc)]!;
+  const shadow = new Set(cc.shadow);
+  d.params.forEach((p) => shadow.add(p.name));
+  collectShadow(d.body, shadow);
+  const inner = subCtx(cc, { shadow, inFn: true, nsVars: new Map(),
+    renames: new Map(), loopDepth: 0 });
+  const params = hostParams(d.params, inner, host);
+  if (d.async && host !== "js" && host !== "csharp")
+    ccT2(cc, `${langOf(cc)}/async`,
+      `async function ${d.name} has no ${cc.cfg.name} host equivalent; emitted synchronous (refused)`);
+  const body = hostStmts(d.body, inner, indent + "  ",
+    host === "ruby" && langOf(cc) !== "erb" ? "lambda" : "fn");
+  switch (host) {
+    case "js": return [`${indent}${d.async ? "async " : ""}function ${d.name}(${params}) {`,
+      ...body, `${indent}}`];
+    case "ruby":
+      if (langOf(cc) === "erb")
+        return [`${indent}def ${d.name}(${params})`, ...body, `${indent}end`];
+      return [`${indent}${d.name} = ->(${params}) { ${
+        body.map((l) => l.trim()).filter(Boolean).join("; ")} }`];
+    case "php": return [`${indent}function ${d.name}(${params}) {`,
+      ...body, `${indent}}`];
+    case "csharp": return [
+      `${indent}${d.async ? "async Task<dynamic>" : "dynamic"} ${d.name}(${params}) {`,
+      ...body, `${indent}}`];
+  }
+}
+
+function hostClassLines(d: Extract<Decl, { kind: "class" }>, cc: CodeCtx,
+                        indent = ""): string[] {
+  const host = HOST[langOf(cc)]!;
+  const lines: string[] = [];
+  const methodLines = (m: Method, rubySingleLine: boolean): string[] => {
+    const shadow = new Set(cc.shadow);
+    m.params.forEach((p) => shadow.add(p.name));
+    collectShadow(m.body, shadow);
+    const inner = subCtx(cc, { shadow, inFn: true, nsVars: new Map(),
+      renames: new Map(), loopDepth: 0, rubyClass: true,
+      inStatic: !!m.static });
+    const params = hostParams(m.params, inner, host);
+    if (m.async && host !== "js" && host !== "csharp")
+      ccT2(cc, `${langOf(cc)}/async`,
+        `async method ${d.name}.${m.name} has no ${cc.cfg.name} host equivalent; emitted synchronous (refused)`);
+    const body = hostStmts(m.body, inner, indent + "    ", "fn");
+    const name = m.isConstructor
+      ? host === "php" ? "__construct"
+        : host === "ruby" ? "initialize"
+        : host === "csharp" ? d.name : "constructor"
+      : m.name;
+    switch (host) {
+      case "js": return [`${indent}  ${m.static ? "static " : ""}${m.async ? "async " : ""}${name}(${params}) {`,
+        ...body, `${indent}  }`];
+      case "ruby": {
+        const def = `def ${m.static ? "self." : ""}${name}(${params})`;
+        if (rubySingleLine)
+          return [`${def}; ${body.map((l) => l.trim()).filter(Boolean).join("; ")}; end`];
+        return [`${indent}  ${def}`, ...body, `${indent}  end`];
+      }
+      case "php": return [
+        `${indent}  public ${m.static ? "static " : ""}function ${name}(${params}) {`,
+        ...body, `${indent}  }`];
+      case "csharp": return [
+        `${indent}  public ${m.static ? "static " : ""}${m.isConstructor ? "" :
+          m.async ? "async Task<dynamic> " : "dynamic "}${name}(${params}) {`,
+        ...body, `${indent}  }`];
+    }
+  };
+  const ctor = d.methods.find((m) => m.isConstructor);
+  const synthCtor: Method | null = ctor ? null : {
+    name: "constructor",
+    params: d.fields.map((f) => ({ name: f.name, type: f.type })),
+    body: d.fields.map((f): Stmt => ({ kind: "assign",
+      target: { kind: "member", object: { kind: "name", name: "this" },
+        name: f.name }, op: "=",
+      value: f.init ?? { kind: "name", name: f.name } })),
+    isConstructor: true,
+  };
+  const methods = [...(synthCtor ? [synthCtor] : []), ...d.methods];
+  if (host === "js") {
+    lines.push(`${indent}class ${d.name}${d.extends ? ` extends ${d.extends}` : ""} {`);
+    for (const f of d.fields)
+      lines.push(`${indent}  ${f.name}${f.init
+        ? ` = ${exprStr(prepExpr(f.init, cc), cc.ctx)}` : ""};`);
+    for (const m of methods) lines.push(...methodLines(m, false));
+    lines.push(`${indent}}`);
+  } else if (host === "ruby" && langOf(cc) === "erb") {
+    lines.push(`${indent}class ${d.name}${d.extends ? ` < ${d.extends}` : ""}`);
+    if (d.fields.length)
+      lines.push(`${indent}  attr_accessor ${d.fields.map((f) => `:${f.name}`).join(", ")}`);
+    for (const m of methods) lines.push(...methodLines(m, false));
+    lines.push(`${indent}end`);
+  } else if (host === "ruby") {
+    const parts: string[] = [];
+    if (d.fields.length)
+      parts.push(`attr_accessor ${d.fields.map((f) => `:${f.name}`).join(", ")}`);
+    for (const m of methods) parts.push(...methodLines(m, true));
+    lines.push(`${indent}${d.name} = Class.new${d.extends ? `(${d.extends})` : ""} do ${parts.join("; ")} end`);
+  } else if (host === "php") {
+    lines.push(`${indent}class ${d.name}${d.extends ? ` extends ${d.extends}` : ""} {`);
+    for (const f of d.fields)
+      lines.push(`${indent}  public $${f.name}${f.init
+        ? ` = ${exprStr(prepExpr(f.init, cc), cc.ctx)}` : ""};`);
+    for (const m of methods) lines.push(...methodLines(m, false));
+    lines.push(`${indent}}`);
+  } else {
+    lines.push(`${indent}class ${d.name}${d.extends ? ` : ${d.extends}` : ""} {`);
+    for (const f of d.fields)
+      lines.push(`${indent}  public dynamic ${f.name}${f.init
+        ? ` = ${exprStr(prepExpr(f.init, cc), cc.ctx)}` : ""};`);
+    for (const m of methods) lines.push(...methodLines(m, false));
+    lines.push(`${indent}}`);
+  }
+  return lines;
+}
+
+/** Host-code lines for a fn/class/struct decl (struct = fields-only class). */
+function hostDeclLines(d: Decl, cc: CodeCtx, indent = ""): string[] {
+  if (d.kind === "fn") return hostFnLines(d, cc, indent);
+  if (d.kind === "class") return hostClassLines(d, cc, indent);
+  if (d.kind === "struct")
+    return hostClassLines({ kind: "class", name: d.name,
+      fields: d.fields, methods: [] }, cc, indent);
+  return [];
+}
+
+/** Wrap host code lines in the engine's code-block syntax as a raw node. */
+function wrapHost(cc: CodeCtx, lines: string[]): TplNode {
+  const code = lines.join("\n");
+  switch (langOf(cc)) {
+    case "ejs": case "erb": return rawNode(langOf(cc), `<%\n${code}\n%>`);
+    case "blade": return rawNode("blade", `@php\n${code}\n@endphp`);
+    case "razor": return rawNode("razor", `@functions {\n${code}\n}`);
+    case "pug": return rawNode("pug",
+      `-\n${lines.map((l) => "  " + l).join("\n")}`);
+    case "haml": case "slim": return rawNode(langOf(cc), `- ${code}`);
+    case "astro": return rawNode("astro", code);
+    case "svelte": return rawNode("svelte", `<script>\n${code}\n</script>`);
+    case "vue": return rawNode("vue", `<script setup>\n${code}\n</script>`);
+    default: return rawNode(langOf(cc), code);
+  }
+}
+
+// ------------------------------------------------------- stmt -> tpl nodes
+/** Invocation of a known fn as rendered output, or null if not a fn call.
+ *  Handles the engines whose macro/fragment call is not an output expr:
+ *  thymeleaf fragment insert, xslt call-template, smarty {call} named
+ *  args, velocity #macro (unescaped output), pug function call. */
+function invocationNodes(e: Expr, cc: CodeCtx): TplNode[] | null {
+  if (e.kind !== "call" || e.callee.kind !== "name") return null;
+  const fn = cc.fns.get(e.callee.name);
+  if (!fn) return null;
+  const lang = langOf(cc);
+  const args = e.args.map((a) => prepExpr(a, cc));
+  const namedArgs = (): Record<string, Expr> => {
+    const out: Record<string, Expr> = {};
+    args.forEach((a, i) => {
+      const p = fn.params[i];
+      if (p) out[p.name] = a;
+      else ccT2(cc, `${lang}/fn-arity`,
+        `extra argument ${i + 1} to ${e.callee.kind === "name" ? e.callee.name : "fn"}() has no parameter to bind in ${cc.cfg.name}`);
+    });
+    return out;
+  };
+  if (fn.kind === "render" && lang === "thymeleaf")
+    return [{ kind: "include", path: `#${e.callee.name}`,
+      args: namedArgs() }];
+  if (fn.kind === "value" && lang === "xslt")
+    return [{ kind: "include", path: e.callee.name, args: namedArgs() }];
+  if (fn.kind === "render" && lang === "smarty")
+    return [{ kind: "output", escaped: false,
+      expr: { kind: "call", callee: e.callee,
+        args: [{ kind: "map", entries: Object.entries(namedArgs())
+          .map(([k, v]) => ({ key: { kind: "string", value: k } as Expr,
+            value: v })) }] } }];
+  const callExpr: Expr = { kind: "call",
+    callee: lang === "xslt" ? { kind: "name", name: `slop:${e.callee.name}` }
+      : e.callee, args };
+  if (lang === "pug")
+    // pug output of a bare call is a mixin invocation (+name); a host
+    // function call must be nested so it renders as an expression
+    return [{ kind: "output", escaped: true,
+      expr: { kind: "binary", op: "+", left: callExpr,
+        right: { kind: "string", value: "" } } }];
+  return [{ kind: "output", escaped: fn.kind === "value",
+    expr: callExpr }];
+}
+
+/** Output of a computed expr; Velocity cannot compute in a reference
+ *  (${a + b} is not VTL), so compute into #set first there. */
+function outputNodes(expr: Expr, escaped: boolean, cc: CodeCtx): TplNode[] {
+  if (langOf(cc) === "velocity" &&
+      ["binary", "unary", "ternary", "interp"].includes(expr.kind)) {
+    const assign = cc.state.discard;
+    cc.state.discard = true;
+    return [{ kind: "set", name: "__slop_ret", assign, expr },
+      { kind: "output", escaped,
+        expr: { kind: "name", name: "__slop_ret" } }];
+  }
+  return [{ kind: "output", escaped, expr }];
+}
+
+function printNodes(e: Extract<Expr, { kind: "call" }>,
+                    cc: CodeCtx): TplNode[] {
+  const nodes: TplNode[] = [];
+  e.args.forEach((arg, i) => {
+    if (i) nodes.push({ kind: "text", text: " " });
+    if (arg.kind === "interp") {
+      // split so macro/fragment invocations stay statements, not exprs
+      arg.parts.forEach((p, j) => {
+        if (j % 2 === 0) {
+          if (p) nodes.push({ kind: "text", text: p as string });
+          return;
+        }
+        const inv = invocationNodes(p as Expr, cc);
+        if (inv) nodes.push(...inv);
+        else nodes.push(...outputNodes(prepExpr(p as Expr, cc, true),
+          true, cc));
+      });
+      return;
+    }
+    const inv = invocationNodes(arg, cc);
+    if (inv) nodes.push(...inv);
+    else nodes.push(...outputNodes(prepExpr(arg, cc, true), true, cc));
+  });
+  nodes.push({ kind: "text", text: "\n" });
+  return nodes;
+}
+
+function discardNodes(e: Expr, cc: CodeCtx): TplNode[] {
+  const lang = langOf(cc);
+  if (lang === "mustache" || lang === "handlebars") {
+    ccT2(cc, `${lang}/expr-stmt`,
+      `expression statement ${describeExpr(e)} has no ${cc.cfg.name} equivalent; comment-preserved`);
+    return [commentNode(`slop: ${describeExpr(e)}`)];
+  }
+  if (lang === "svelte") {
+    ccT1(cc, "svelte/expr-stmt",
+      "expression statement hoisted to <script> (runs before rendering)");
+    return [wrapHost(cc, [`${exprStr(prepExpr(e, cc), cc.ctx)};`])];
+  }
+  const assign = cc.state.discard;
+  cc.state.discard = true;
+  return [{ kind: "set", name: "__slop_discard", assign,
+    expr: prepExpr(e, cc) }];
+}
+
+/** Jinja namespace holders for vars assigned inside loops in this scope. */
+function jinjaNamespaces(stmts: Stmt[], params: Param[],
+                         cc: CodeCtx): { nsVars: Map<string, string>;
+                                          prepend: string[] } {
+  const nsVars = new Map<string, string>();
+  const prepend: string[] = [];
+  if (langOf(cc) !== "jinja") return { nsVars, prepend };
+  const assignedInLoop = new Set<string>();
+  const loopVars = new Set<string>();
+  const letVars = new Set<string>();
+  const walk = (ss: Stmt[], inLoop: boolean) => {
+    for (const st of ss) {
+      if (st.kind === "let") letVars.add(st.name);
+      if (st.kind === "assign" && inLoop && st.target.kind === "name")
+        assignedInLoop.add(st.target.name);
+      if (st.kind === "forEach" || st.kind === "forRange") {
+        loopVars.add(st.name);
+        if (st.kind === "forEach" && st.keyName) loopVars.add(st.keyName);
+        walk(st.body, true);
+      } else if (st.kind === "while" || st.kind === "forC")
+        walk(st.body, true);
+      else if (st.kind === "if") { walk(st.then, inLoop);
+        if (st.else) walk(st.else, inLoop); }
+      else if (st.kind === "try") { walk(st.body, inLoop);
+        if (st.catchBody) walk(st.catchBody, inLoop);
+        if (st.finallyBody) walk(st.finallyBody, inLoop); }
+      if (st.kind === "forC" && st.init) walk([st.init], inLoop);
+    }
+  };
+  walk(stmts, false);
+  for (const v of assignedInLoop) {
+    if (loopVars.has(v)) {
+      ccT2(cc, "jinja/loop-assign",
+        `variable ${v} is both a loop variable and assigned inside a loop; ` +
+        `Jinja loop scoping cannot preserve it`);
+      continue;
+    }
+    nsVars.set(v, `__ns_${v}`);
+    if (!letVars.has(v)) prepend.push(v);
+  }
+  if (nsVars.size)
+    ccT1(cc, "jinja/loop-assign",
+      `variable(s) ${[...nsVars.keys()].join(", ")} assigned inside a loop ` +
+      `bridged via Jinja namespace() (loop scope would drop plain set)`);
+  void params;
+  return { nsVars, prepend };
+}
+
+const BREAK_RAW: Partial<Record<LangId, { break?: string;
+  continue?: string }>> = {
+  liquid: { break: "{% break %}", continue: "{% continue %}" },
+  blade: { break: "@break", continue: "@continue" },
+  smarty: { break: "{break}", continue: "{continue}" },
+  velocity: { break: "#break" },
+  freemarker: { break: "<#break>" },
+  ejs: { break: "<% break; %>", continue: "<% continue; %>" },
+  erb: { break: "<% break %>", continue: "<% next %>" },
+  razor: { break: "@{ break; }", continue: "@{ continue; }" },
+  pug: { break: "- break", continue: "- continue" },
+  haml: { break: "- break", continue: "- next" },
+  slim: { break: "- break", continue: "- next" },
+};
+
+/** Statements -> template nodes with return-continuation: a return in a
+ *  branch drops the continuation for that branch only (macro/fragment
+ *  bodies have no return statement; the rest is nested into the paths
+ *  that fall through). */
+function stmtsToNodes(stmts: Stmt[], cc: CodeCtx,
+                      cont: TplNode[] = []): TplNode[] {
+  if (!stmts.length) return cont;
+  if (--cc.budget.n < 0) {
+    ccT2(cc, "template/fn-size",
+      "return-continuation expansion exceeded the node budget; body truncated (refused)");
+    return [commentNode("slop T2 fn-size: body truncated")];
+  }
+  const [st, ...rest] = stmts as [Stmt, ...Stmt[]];
+  const lang = langOf(cc);
+  const tail = () => stmtsToNodes(rest, cc, cont);
+  const withTail = (nodes: TplNode[]) => [...nodes, ...tail()];
+  switch (st.kind) {
+    case "return": {
+      if (cc.loopDepth > 0 && cc.returnMode !== "host")
+        ccT2(cc, `${lang}/return-in-loop`,
+          `return inside a loop has no ${cc.cfg.name} macro/fragment equivalent ` +
+          `(no break-with-value); rendered in place (refused)`);
+      if (cc.returnMode === "main") {
+        if (st.value) {
+          ccT1(cc, `${lang}/return-main`,
+            "top-level return bridged as end of render body; value discarded");
+          return discardNodes(st.value, cc);
+        }
+        return [];
+      }
+      if (!st.value) return [];
+      if (cc.returnMode === "freemarker")
+        return [rawNode("freemarker",
+          `<#return ${exprStr(prepExpr(st.value, cc), cc.ctx)}>`)];
+      if (cc.returnMode === "xslt")
+        return [rawNode("xslt",
+          `<xsl:sequence select="${exprStr(prepExpr(st.value, cc), cc.ctx)
+            .replace(/"/g, "&quot;")}"/>`)];
+      const inv = invocationNodes(st.value, cc);
+      if (inv) return inv;
+      return outputNodes(prepExpr(st.value, cc, true), false, cc);
+    }
+    case "let": {
+      if (cc.nsVars.has(st.name)) {
+        const init = st.init ? exprStr(prepExpr(st.init, cc), cc.ctx)
+          : "none";
+        return withTail([rawNode("jinja",
+          `{% set ${cc.nsVars.get(st.name)} = namespace(value=${init}) %}`)]);
+      }
+      return withTail([{ kind: "set", name: st.name,
+        expr: st.init ? prepExpr(st.init, cc) : { kind: "null" } }]);
+    }
+    case "assign": {
+      if (st.target.kind === "name" && cc.nsVars.has(st.target.name)) {
+        const ns = cc.nsVars.get(st.target.name)!;
+        const value: Expr = st.op === "=" ? st.value
+          : { kind: "binary", op: st.op.slice(0, -1),
+              left: { kind: "name", name: st.target.name },
+              right: st.value };
+        return withTail([rawNode("jinja",
+          `{% set ${ns}.value = ${exprStr(prepExpr(value, cc), cc.ctx)} %}`)]);
+      }
+      if (st.target.kind !== "name") {
+        ccT2(cc, `${lang}/assign-target`,
+          `assignment to ${describeExpr(st.target)} has no ${cc.cfg.name} ` +
+          `equivalent (only plain names assign); comment-preserved`);
+        return withTail([commentNode(
+          `slop: ${describeExpr(st.target)} ${st.op} ${describeExpr(st.value)}`)]);
+      }
+      if (lang === "thymeleaf" && cc.loopDepth > 0) {
+        ccT2(cc, "thymeleaf/loop-assign",
+          `assignment to ${st.target.name} inside a loop has no Thymeleaf ` +
+          `equivalent (th:with scope is the element subtree); comment-preserved`);
+        return withTail([commentNode(
+          `slop: ${st.target.name} ${st.op} ${describeExpr(st.value)}`)]);
+      }
+      if (lang === "xslt") {
+        ccT2(cc, "xslt/assign",
+          `reassignment of ${st.target.name} has no XSLT equivalent (variables are immutable); comment-preserved`);
+        return withTail([commentNode(
+          `slop: ${st.target.name} ${st.op} ${describeExpr(st.value)}`)]);
+      }
+      const value: Expr = st.op === "=" ? st.value
+        : { kind: "binary", op: st.op.slice(0, -1),
+            left: { kind: "name", name: st.target.name }, right: st.value };
+      return withTail([{ kind: "set", name: st.target.name, assign: true,
+        expr: prepExpr(value, cc) }]);
+    }
+    case "expr": {
+      if (isPrintCall(st.expr)) {
+        if (cc.inFn && cc.returnMode !== "render" &&
+            cc.returnMode !== "main") {
+          ccT2(cc, `${lang}/print-in-fn`,
+            `print() inside a function cannot write to the ${cc.cfg.name} ` +
+            `render buffer; comment-preserved (refused)`);
+          return withTail([commentNode(
+            `slop: print(${st.expr.args.map(describeExpr).join(", ")})`)]);
+        }
+        return withTail(printNodes(st.expr, cc));
+      }
+      const marker = st.expr.kind === "call" &&
+        st.expr.callee.kind === "name" ? st.expr.callee.name : null;
+      if (marker === "__class" || marker === "__interface" ||
+          marker === "__enum") {
+        const decl = markerDecl(st.expr as Extract<Expr,
+          { kind: "call" }>, cc);
+        return withTail(decl ? declToNodes(decl, cc) : []);
+      }
+      if (marker === "__using" || marker === "__awaitUsing") {
+        ccT2(cc, `${lang}/using`,
+          `using/dispose has no ${cc.cfg.name} equivalent in the subset; comment-preserved`);
+        return withTail([commentNode(`slop: ${describeExpr(st.expr)}`)]);
+      }
+      if (st.expr.kind === "lambda" && st.expr.name)
+        return withTail([{ kind: "set", name: st.expr.name,
+          expr: prepExpr(st.expr, cc) }]);
+      const inv = invocationNodes(st.expr, cc);
+      if (inv) return withTail(inv);
+      return withTail(discardNodes(st.expr, cc));
+    }
+    case "if": {
+      const branches: { cond: Expr; body: TplNode[] }[] = [];
+      let cur: Stmt = st;
+      let elseBody: Stmt[] | undefined;
+      const contNodes = tail();
+      while (cur.kind === "if") {
+        branches.push({ cond: prepExpr(cur.cond, cc),
+          body: stmtsToNodes(cur.then, cc, contNodes) });
+        if (cur.else?.length === 1 && cur.else[0]!.kind === "if")
+          cur = cur.else[0]!;
+        else { elseBody = cur.else; break; }
+      }
+      return [{ kind: "if", branches,
+        else: elseBody ? stmtsToNodes(elseBody, cc, contNodes)
+          : contNodes.length ? contNodes : undefined }];
+    }
+    case "while":
+      return withTail([{ kind: "while", cond: prepExpr(st.cond, cc),
+        body: stmtsToNodes(st.body,
+          subCtx(cc, { loopDepth: cc.loopDepth + 1, loopKind: "while" })) }]);
+    case "forRange": {
+      const to: Expr = st.inclusive ? st.to
+        : { kind: "binary", op: "-", left: st.to,
+            right: { kind: "int", value: 1 } };
+      return withTail([{ kind: "for", name: st.name,
+        iter: prepExpr({ kind: "binary", op: "..",
+          left: st.from, right: to }, cc),
+        body: stmtsToNodes(st.body,
+          subCtx(cc, { loopDepth: cc.loopDepth + 1, loopKind: "for" })) }]);
+    }
+    case "forEach": {
+      if (st.async)
+        ccT2(cc, `${lang}/async-for`,
+          `async for has no ${cc.cfg.name} equivalent`);
+      return withTail([{ kind: "for", name: st.name, keyName: st.keyName,
+        iter: prepExpr(st.iter, cc),
+        body: stmtsToNodes(st.body,
+          subCtx(cc, { loopDepth: cc.loopDepth + 1, loopKind: "for" })) }]);
+    }
+    case "forC": {
+      // simple counter pattern -> range for (definable everywhere for is)
+      const init = st.init?.kind === "let" ? st.init : null;
+      const step = st.step?.kind === "assign" &&
+        st.step.target.kind === "name" ? st.step : null;
+      if (init && step && st.cond?.kind === "binary" &&
+          st.cond.left.kind === "name" &&
+          st.cond.left.name === init.name &&
+          step.target.kind === "name" && step.target.name === init.name &&
+          (st.cond.op === "<" || st.cond.op === "<=") &&
+          ((step.op === "+=" && step.value.kind === "int" &&
+            step.value.value === 1) ||
+           (step.op === "=" && step.value.kind === "binary" &&
+            step.value.op === "+" &&
+            step.value.right.kind === "int" &&
+            step.value.right.value === 1))) {
+        return stmtsToNodes([{ kind: "forRange", name: init.name,
+          from: init.init ?? { kind: "int", value: 0 }, to: st.cond.right,
+          inclusive: st.cond.op === "<=", body: st.body }, ...rest],
+          cc, cont);
+      }
+      const nodes: TplNode[] = [];
+      if (st.init) nodes.push(...stmtsToNodes([st.init], cc));
+      nodes.push({ kind: "while",
+        cond: st.cond ? prepExpr(st.cond, cc) : { kind: "bool", value: true },
+        body: stmtsToNodes([...st.body, ...(st.step ? [st.step] : [])],
+          subCtx(cc, { loopDepth: cc.loopDepth + 1, loopKind: "while" })) });
+      return withTail(nodes);
+    }
+    case "try": {
+      const catches = st.catches?.length ? st.catches
+        : st.catchBody ? [{ name: st.catchName, type: st.catchType,
+            body: st.catchBody }] : [];
+      const catchTypeNote = () => {
+        for (const c of catches) if (c.type)
+          ccT1(cc, `${lang}/catch-type`,
+            `catch type ${c.type} is not enforced in ${cc.cfg.name} (single catch clause)`);
+      };
+      const finallyNodes = st.finallyBody
+        ? stmtsToNodes(st.finallyBody, cc) : [];
+      const returnInTry = JSON.stringify(st.body)
+        .includes('"kind":"return"');
+      const finallyNote = () => {
+        if (!st.finallyBody) return;
+        if (returnInTry)
+          ccT2(cc, `${lang}/finally`,
+            `finally after a return in try has no ${cc.cfg.name} equivalent; finally emitted after the try (refused)`);
+        else ccT1(cc, `${lang}/finally`,
+          `finally bridged as statements after the ${cc.cfg.name} try construct`);
+      };
+      if (lang === "freemarker" || lang === "xslt") {
+        catchTypeNote(); finallyNote();
+        const open = lang === "freemarker" ? "<#attempt>" : "<xsl:try>";
+        const mid = lang === "freemarker" ? "<#recover>" : "<xsl:catch>";
+        const close = lang === "freemarker" ? "</#attempt>" : "</xsl:try>";
+        const nodes: TplNode[] = [rawNode(lang, open),
+          ...stmtsToNodes(st.body, cc), rawNode(lang, mid)];
+        for (const c of catches) {
+          if (c.name)
+            nodes.push(lang === "freemarker"
+              ? { kind: "set", name: c.name,
+                  expr: { kind: "native", source: ".error",
+                    lang: "freemarker" } }
+              : rawNode("xslt",
+                  `<xsl:variable name="${c.name}" select="$err:description"/>`));
+          nodes.push(...stmtsToNodes(c.body, cc));
+        }
+        if (lang === "xslt") nodes.push(rawNode("xslt", "</xsl:catch>"));
+        nodes.push(rawNode(lang, close), ...finallyNodes);
+        return withTail(nodes);
+      }
+      if (lang === "ejs" || lang === "erb" || lang === "blade" ||
+          lang === "razor") {
+        catchTypeNote();
+        const wrap = (code: string) => lang === "ejs" ? `<% ${code} %>`
+          : lang === "erb" ? `<% ${code} %>`
+          : lang === "blade" ? `@php ${code} @endphp`
+          : code;
+        const open = lang === "erb" ? "begin"
+          : lang === "razor" ? "@try {" : "try {";
+        const nodes: TplNode[] = [rawNode(lang, wrap(open)),
+          ...stmtsToNodes(st.body, cc)];
+        for (const c of catches) {
+          const mid = lang === "erb"
+            ? `rescue${c.name ? " => " + c.name : ""}`
+            : lang === "blade"
+              ? `} catch (Exception${c.name ? " $" + c.name : ""}) {`
+              : lang === "razor"
+                ? `} catch (Exception${c.name ? " " + c.name : ""}) {`
+                : `} catch${c.name ? ` (${c.name})` : ""} {`;
+          nodes.push(rawNode(lang, wrap(mid)),
+            ...stmtsToNodes(c.body, cc));
+        }
+        if (st.finallyBody) {
+          nodes.push(rawNode(lang, wrap(lang === "erb" ? "ensure"
+            : "} finally {")), ...finallyNodes);
+        }
+        nodes.push(rawNode(lang, wrap(lang === "erb" ? "end" : "}")));
+        return withTail(nodes);
+      }
+      ccT2(cc, `${lang}/try`,
+        `try/catch has no ${cc.cfg.name} equivalent; body emitted, ` +
+        `catch/finally comment-preserved (refused)`);
+      const nodes: TplNode[] = [...stmtsToNodes(st.body, cc)];
+      for (const c of catches)
+        nodes.push(commentNode(
+          `slop catch (${c.type ?? ""} ${c.name ?? ""}):\n${describeStmts(c.body)}`));
+      if (st.finallyBody)
+        nodes.push(commentNode(
+          `slop finally:\n${describeStmts(st.finallyBody)}`));
+      return withTail(nodes);
+    }
+    case "throw": {
+      if (lang === "freemarker") {
+        ccT1(cc, "freemarker/throw",
+          "throw bridged as <#stop> (halts template processing)");
+        return withTail([rawNode("freemarker",
+          `<#stop${st.value
+            ? ` ${exprStr(prepExpr(st.value, cc), cc.ctx)}` : ""}>`)]);
+      }
+      if (lang === "xslt") {
+        ccT1(cc, "xslt/throw",
+          "throw bridged as <xsl:message terminate=\"yes\">");
+        return withTail([rawNode("xslt",
+          `<xsl:message terminate="yes">${st.value
+            ? `<xsl:value-of select="${exprStr(prepExpr(st.value, cc), cc.ctx).replace(/"/g, "&quot;")}"/>`
+            : ""}</xsl:message>`)]);
+      }
+      const hostThrow: Partial<Record<LangId, string>> = {
+        ejs: `<% throw ${st.value ? exprStr(prepExpr(st.value, cc), cc.ctx) : "new Error()"}; %>`,
+        erb: `<% raise${st.value ? " " + exprStr(prepExpr(st.value, cc), cc.ctx) : ""} %>`,
+        blade: `@php throw ${st.value ? exprStr(prepExpr(st.value, cc), cc.ctx) : "new Exception()"}; @endphp`,
+        razor: `@{ throw ${st.value ? exprStr(prepExpr(st.value, cc), cc.ctx) : "new Exception()"}; }`,
+        pug: `- throw ${st.value ? exprStr(prepExpr(st.value, cc), cc.ctx) : "new Error()"}`,
+        haml: `- raise${st.value ? " " + exprStr(prepExpr(st.value, cc), cc.ctx) : ""}`,
+        slim: `- raise${st.value ? " " + exprStr(prepExpr(st.value, cc), cc.ctx) : ""}`,
+      };
+      if (hostThrow[lang])
+        return withTail([rawNode(lang, hostThrow[lang]!)]);
+      ccT2(cc, `${lang}/throw`,
+        `throw has no ${cc.cfg.name} equivalent; comment-preserved (refused)`);
+      return withTail([commentNode(
+        `slop: throw ${st.value ? describeExpr(st.value) : ""}`)]);
+    }
+    case "break": case "continue": {
+      const raw = BREAK_RAW[lang]?.[st.kind];
+      if (raw && !(lang === "erb" && st.kind === "continue" &&
+          cc.loopKind === "while") &&
+          !((lang === "haml" || lang === "slim") &&
+            st.kind === "continue" && cc.loopKind === "while"))
+        return withTail([rawNode(lang, raw)]);
+      ccT2(cc, `${lang}/${st.kind}`,
+        `${st.kind} has no ${cc.cfg.name} equivalent in the subset; comment-preserved (refused)`);
+      return withTail([commentNode(`slop: ${st.kind}`)]);
+    }
+    case "comment":
+      return withTail([commentNode(st.text)]);
+    case "native":
+      return withTail([rawNode(st.lang, st.source)]);
+  }
+}
+
+/** Scope setup for a fn/_main body: shadow set, jinja namespaces,
+ *  variadic renames; returns ctx + nodes to prepend. */
+function bodyCtx(stmts: Stmt[], params: Param[], cc: CodeCtx,
+                 over: Partial<CodeCtx>): { cc: CodeCtx; prepend: TplNode[] } {
+  const shadow = new Set(cc.shadow);
+  params.forEach((p) => shadow.add(p.name));
+  collectShadow(stmts, shadow);
+  const { nsVars, prepend } = jinjaNamespaces(stmts, params, cc);
+  const renames = new Map<string, string>();
+  for (const p of params) if (p.variadic) {
+    if (langOf(cc) === "jinja" || langOf(cc) === "twig") {
+      renames.set(p.name, "varargs");
+      ccT1(cc, `${langOf(cc)}/variadic`,
+        `variadic parameter ${p.name} bridged as ${cc.cfg.name} macro varargs`);
+    } else if (langOf(cc) !== "freemarker" && !HOST[langOf(cc)])
+      ccT2(cc, `${langOf(cc)}/variadic`,
+        `variadic parameter ${p.name} has no ${cc.cfg.name} equivalent in the subset`);
+  }
+  const inner = subCtx(cc, { shadow, nsVars, renames, loopDepth: 0,
+    state: { discard: false }, ...over });
+  const prependNodes = prepend.map((v) => {
+    const isParam = params.some((p) => p.name === v);
+    return rawNode("jinja",
+      `{% set __ns_${v} = namespace(value=${isParam ? v : "none"}) %}`);
+  });
+  return { cc: inner, prepend: prependNodes };
+}
+
+// ------------------------------------------------------- decl -> tpl nodes
+const IDENT = /^[A-Za-z_$][\w$]*$/;
+function declToNodes(d: Decl, cc: CodeCtx,
+                     mainInfo?: { isLastMain: boolean;
+                                  anyPrint: boolean }): TplNode[] {
+  const lang = langOf(cc);
+  switch (d.kind) {
+    case "template": return [...d.nodes];
+    case "comment": return [commentNode(d.text)];
+    case "native": return [rawNode(d.lang, d.source)];
+    case "doc": {
+      ccT1(cc, "template/doc",
+        `document bridged as literal HTML in ${cc.cfg.name} template ` +
+        `(static content; no template logic added)`);
+      const html = docBlocksToHtmlFragment(d.blocks, cc.losses);
+      return html ? [{ kind: "text", text: html + "\n" }] : [];
+    }
+    case "alias":
+      ccT1(cc, `${lang}/alias`,
+        `type alias ${d.name} preserved as comment (types are not enforced in ${cc.cfg.name})`);
+      return [commentNode(`slop: type ${d.name}`)];
+    case "const": {
+      if (!["astro", "vue", "ejs"].includes(lang))
+        ccT1(cc, `${lang}/const`,
+          `const ${d.name} bridged as template assignment (mutability not enforced)`);
+      return [{ kind: "set", name: d.name, expr: prepExpr(d.value, cc) }];
+    }
+    case "enum": {
+      ccT1(cc, `${lang}/enum`,
+        `enum ${d.name} bridged as ordinal assignments ${d.name}_<Variant> ` +
+        `(variant values were not in the IR; assumed 0-based ordinals)`);
+      if (lang === "mustache" || lang === "handlebars")
+        return [commentNode(
+          `slop: enum ${d.name} { ${d.variants.join(", ")} }`)];
+      return d.variants.map((v, i) => ({ kind: "set" as const,
+        name: `${d.name}_${v}`, expr: { kind: "int", value: i } as Expr }));
+    }
+    case "struct": {
+      if (HOST[lang]) {
+        ccT1(cc, `${lang}/struct`,
+          `struct ${d.name} bridged as host class with field constructor (types erased)`);
+        return [wrapHost(cc, hostDeclLines(d, cc))];
+      }
+      ccT1(cc, `${lang}/struct`,
+        `struct ${d.name} preserved as comment (type-only decl; ` +
+        `construction via new refuses separately)`);
+      return [commentNode(
+        `slop: struct ${d.name} { ${d.fields.map((f) => f.name).join(", ")} }`)];
+    }
+    case "import": {
+      if (SCRIPT_ENGINES.has(lang)) {
+        ccT1(cc, `${lang}/import`,
+          `import from ${JSON.stringify(d.source)} embedded in ${cc.cfg.name} ` +
+          `script/frontmatter (module resolution is the host app's)`);
+        const names = (d.names ?? []).map((n) =>
+          d.aliases?.[n] ? `${n} as ${d.aliases[n]}` : n);
+        const clause = d.namespace && d.alias ? `* as ${d.alias}`
+          : names.length ? `{ ${names.join(", ")} }`
+          : d.alias ?? "";
+        return [wrapHost(cc, [
+          `import ${clause ? clause + " from " : ""}${JSON.stringify(d.source)};`])];
+      }
+      ccT2(cc, `${lang}/import`,
+        `import from ${JSON.stringify(d.source)} has no ${cc.cfg.name} equivalent; comment-preserved (refused)`);
+      return [commentNode(
+        `slop: import ${d.names?.join(", ") ?? d.alias ?? ""} from ${JSON.stringify(d.source)}`)];
+    }
+    case "class": {
+      if (!IDENT.test(d.name)) {
+        ccT2(cc, `${lang}/class-name`,
+          `class name ${d.name} is not a valid ${cc.cfg.name} identifier; comment-preserved`);
+        return [commentNode(`slop: class ${d.name}`)];
+      }
+      if (HOST[lang]) {
+        ccT1(cc, `${lang}/class-embed`,
+          `class ${d.name} embedded as host ${HOST[lang]} class in ${cc.cfg.name} ` +
+          `(types erased${d.extends ? `; extends ${d.extends} carried verbatim` : ""}` +
+          `${d.exported ? "; not exported from the template" : ""})`);
+        return [wrapHost(cc, hostDeclLines(d, cc))];
+      }
+      ccT2(cc, `${lang}/class`,
+        `class ${d.name} has no ${cc.cfg.name} equivalent (no definable ` +
+        `object/method form); comment-preserved (refused)`);
+      return [commentNode(
+        `slop: class ${d.name}${d.extends ? ` extends ${d.extends}` : ""} {\n` +
+        d.fields.map((f) => `  ${f.name}`).join("\n") +
+        (d.fields.length ? "\n" : "") +
+        d.methods.map((m) =>
+          `  ${m.name}(${m.params.map((p) => p.name).join(", ")}) {\n` +
+          `${describeStmts(m.body, "    ")}\n  }`).join("\n") + "\n}")];
+    }
+    case "fn": {
+      if (d.name === "_main") {
+        if (SCRIPT_ENGINES.has(lang)) {
+          const shadow = new Set(cc.shadow);
+          collectShadow(d.body, shadow);
+          const inner = subCtx(cc, { shadow, inFn: false,
+            nsVars: new Map(), renames: new Map(), loopDepth: 0 });
+          const lines = hostStmts(d.body, inner, "", "main-script");
+          const nodes: TplNode[] = lines.length
+            ? [wrapHost(cc, lines)] : [];
+          if (mainInfo?.isLastMain && mainInfo.anyPrint)
+            nodes.push({ kind: "output", escaped: true,
+              expr: { kind: "name", name: "__slop_out" } });
+          return nodes;
+        }
+        const { cc: inner, prepend } = bodyCtx(d.body, [], cc,
+          { inFn: false, returnMode: "main" });
+        return [...prepend, ...stmtsToNodes(d.body, inner)];
+      }
+      if (!IDENT.test(d.name)) {
+        ccT2(cc, `${lang}/fn-name`,
+          `function name ${d.name} is not a valid ${cc.cfg.name} identifier; comment-preserved`);
+        return [commentNode(
+          `slop: fn ${d.name}(${d.params.map((p) => p.name).join(", ")}) {\n${describeStmts(d.body)}\n}`)];
+      }
+      const kind = FN_KIND[lang];
+      if (kind === "none") {
+        ccT2(cc, `${lang}/fn`,
+          `function ${d.name} cannot be defined in ${cc.cfg.name} ` +
+          `(no macro/function/host code); comment-preserved (refused)`);
+        return [commentNode(
+          `slop: fn ${d.name}(${d.params.map((p) => p.name).join(", ")}) {\n${describeStmts(d.body)}\n}`)];
+      }
+      if (HOST[lang]) {
+        if (lang === "ejs" && d.async)
+          ccT1(cc, "ejs/async-render",
+            `async function ${d.name} in EJS requires compiling with async: true`);
+        ccT1(cc, `${lang}/fn-embed`,
+          `function ${d.name} embedded as host ${HOST[lang]} function in ` +
+          `${cc.cfg.name} (types erased; return value preserved` +
+          `${d.exported ? "; not exported from the template" : ""})`);
+        return [wrapHost(cc, hostDeclLines(d, cc))];
+      }
+      if (d.async)
+        ccT2(cc, `${lang}/async`,
+          `async function ${d.name} has no ${cc.cfg.name} equivalent; emitted synchronous (refused)`);
+      if (lang === "freemarker") {
+        ccT1(cc, "freemarker/fn-embed",
+          `function ${d.name} embedded as FreeMarker <#function> (return value preserved; types erased)`);
+        const { cc: inner, prepend } = bodyCtx(d.body, d.params, cc,
+          { inFn: true, returnMode: "freemarker" });
+        const params = d.params.map((p) =>
+          `${p.name}${p.variadic ? "..." : ""}${p.default
+            ? `=${exprStr(prepExpr(p.default, inner), cc.ctx)}` : ""}`)
+          .join(" ");
+        return [rawNode("freemarker",
+            `<#function ${d.name}${params ? " " + params : ""}>`),
+          ...prepend, ...stmtsToNodes(d.body, inner),
+          rawNode("freemarker", "</#function>")];
+      }
+      if (lang === "xslt") {
+        ccT1(cc, "xslt/fn-embed",
+          `function ${d.name} embedded as XSLT 2.0 xsl:function slop:${d.name} ` +
+          `(return value preserved; types erased; stylesheet version bumped)`);
+        const { cc: inner, prepend } = bodyCtx(d.body, d.params, cc,
+          { inFn: true, returnMode: "xslt" });
+        const params = d.params.map((p) =>
+          `<xsl:param name="${p.name}"${p.default
+            ? ` select="${exprStr(prepExpr(p.default, inner), cc.ctx).replace(/"/g, "&quot;")}"`
+            : ""}/>`).join("");
+        const bodyNodes = [...prepend, ...stmtsToNodes(d.body, inner)];
+        // render body with the xslt node emitter, minus stylesheet wrap:
+        // emitXslt wraps in match="/" template; strip that wrapper
+        const wrapped = emitXslt(bodyNodes, cc.ctx);
+        const innerXml = wrapped
+          .replace(/^<xsl:stylesheet[^>]*><xsl:template match="\/">/, "")
+          .replace(/<\/xsl:template>(<xsl:template[\s\S]*)?<\/xsl:stylesheet>$/, "");
+        return [rawNode("xslt",
+          `<xsl:function name="slop:${d.name}">${params}${innerXml}</xsl:function>`)];
+      }
+      // render-returning macro/fragment
+      ccT1(cc, `${lang}/fn-embed`,
+        `function ${d.name} bridged as ${cc.cfg.name} macro/fragment ` +
+        `(return = rendered text, not a typed value; types erased` +
+        `${d.exported ? "; not exported from the template" : ""})`);
+      if (lang === "thymeleaf" && d.params.some((p) => p.default))
+        ccT1(cc, "thymeleaf/macro-defaults",
+          `macro parameter defaults for ${d.name} dropped (fragment parameters have none)`);
+      const { cc: inner, prepend } = bodyCtx(d.body, d.params, cc,
+        { inFn: true, returnMode: "render" });
+      return [{ kind: "macro", name: d.name, params: d.params,
+        body: [...prepend, ...stmtsToNodes(d.body, inner)] }];
+    }
+  }
+}
+
+/** Extract template nodes from a module; code decls embed per engine
+ *  (declToNodes), the rest refuse/bridge loudly. */
+function moduleNodes(module: Module, cfg: Cfg, losses: Losses): TplNode[] {
+  const ctx = makeCtx(cfg, losses);
+  const cc: CodeCtx = {
+    cfg, losses, ctx, fns: new Map(), classes: new Set(),
+    structs: new Set(), enums: new Map(), nsVars: new Map(), renames: new Map(),
+    shadow: new Set(), inFn: false, loopDepth: 0, returnMode: "main",
+    seen: new Set(), budget: { n: 4000 }, state: { discard: false },
+  };
+  ctx.code = cc;
+  let hasTemplate = false;
+  let hasDoc = false;
+  let mainCount = 0;
+  let anyPrint = false;
+  for (const d of module.decls) {
+    if (d.kind === "template") hasTemplate = true;
+    if (d.kind === "doc") hasDoc = true;
+    if (d.kind === "fn" && d.name === "_main") mainCount++;
+    else if (d.kind === "fn")
+      cc.fns.set(d.name, { params: d.params, kind: FN_KIND[cfg.id],
+        async: d.async });
+    if (d.kind === "class") cc.classes.add(d.name);
+    if (d.kind === "struct") cc.structs.add(d.name);
+    if (d.kind === "enum") cc.enums.set(d.name, d.variants);
+    if (d.kind === "fn" && stmtsHavePrint(d.body)) anyPrint = true;
+    if (d.kind === "class" &&
+        d.methods.some((m) => stmtsHavePrint(m.body))) anyPrint = true;
+  }
+  const nodes: TplNode[] = [];
+  if (SCRIPT_ENGINES.has(cfg.id) && anyPrint)
+    nodes.push(wrapHost(cc, [`let __slop_out = "";`]));
+  let mainSeen = 0;
+  for (const d of module.decls) {
+    if (d.kind === "native" && isTemplateMarker(d) && hasTemplate)
+      continue;
+    if (d.kind === "native" && isDocMarker(d) && hasDoc)
+      continue;
+    if (d.kind === "fn" && d.name === "_main") {
+      mainSeen++;
+      nodes.push(...declToNodes(d, cc,
+        { isLastMain: mainSeen === mainCount, anyPrint }));
+    } else nodes.push(...declToNodes(d, cc));
+  }
+  if (SCRIPT_ENGINES.has(cfg.id) && anyPrint && mainCount === 0)
+    nodes.push({ kind: "output", escaped: true,
+      expr: { kind: "name", name: "__slop_out" } });
   return nodes;
 }
 
@@ -7650,7 +11466,31 @@ for (const cfg of CFGS) {
     },
     emit(module) {
       const losses = new Losses();
-      const nodes = moduleNodes(module, cfg, losses);
+      let nodes = moduleNodes(module, cfg, losses);
+      if (!IMPORT_CAPABLE.has(cfg.id) || !BREAK_CAPABLE.has(cfg.id)) {
+        // emitters without a macro namespace: import -> raw so their
+        // raw case refuses T2 raw/import instead of dropping silently
+        const gate = (ns: TplNode[]): TplNode[] => ns.map((n): TplNode => {
+          if ((n.kind === "break" || n.kind === "continue") &&
+              !BREAK_CAPABLE.has(cfg.id))
+            return { kind: "raw", lang: n.kind, source: n.kind };
+          if (n.kind === "import" && !IMPORT_CAPABLE.has(cfg.id))
+            return { kind: "raw", lang: "import",
+              source: `import '${n.path}'` +
+                (n.alias ? ` as ${n.alias}` : "") +
+                (n.names?.length
+                  ? ` (${n.names.map((x) => x.name).join(", ")})` : "") };
+          if (n.kind === "if")
+            return { ...n,
+              branches: n.branches.map((b) => ({ ...b, body: gate(b.body) })),
+              else: n.else ? gate(n.else) : undefined };
+          if ("body" in n && n.body)
+            return { ...n, body: gate(n.body),
+              ...("else" in n && n.else ? { else: gate(n.else) } : {}) } as TplNode;
+          return n;
+        });
+        nodes = gate(nodes);
+      }
       const code = EMITTERS[cfg.id](nodes, makeCtx(cfg, losses));
       return { code, losses };
     },

@@ -19,13 +19,13 @@ const notes = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/note").map((e) => e.message);
 
 describe("megacook3 registry", () => {
-  test("232 base + 2606 pairs = 2838; every category pair alias+notes bearing", () => {
+  test("498 base + 4552 pairs = 5050; every category pair alias+notes bearing", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(232); // was 178, before that 101
-    expect(pairs.length).toBe(2606); // was 1938, before that 1016
-    expect(all.length).toBe(2838);
+    expect(base.length).toBe(498); // was 317 before megacook7
+    expect(pairs.length).toBe(4552); // was 3094 before megacook7
+    expect(all.length).toBe(5050);
     const ids = new Set(all.map((f) => f.id));
     let derived = 0;
     for (const members of Object.values(FRAMEWORK_GROUPS))
@@ -34,11 +34,11 @@ describe("megacook3 registry", () => {
         derived++;
         expect(ids.has(`fw/${a}->${b}`)).toBe(true);
       }
-    // Category pairs sum to 2608; cypress<->playwright counted in both
+    // Category pairs sum to 4554; cypress<->playwright counted in both
     // testing and e2e, and every former hand pair (zod/valibot, lodash,
     // axios/requests/httpx, polars/pandas, click/typer, moment/dayjs)
-    // now lives inside a category, so 2608 - 2 = 2606 exactly.
-    expect(derived).toBe(2608);
+    // now lives inside a category, so 4554 - 2 = 4552 exactly.
+    expect(derived).toBe(4554);
     for (const p of pairs) {
       expect(Object.keys(p.imports).length).toBeGreaterThan(0);
       expect(Object.keys(p.aliases ?? {}).length).toBeGreaterThan(0);
@@ -46,15 +46,21 @@ describe("megacook3 registry", () => {
       expect(p.lang).toBe(getFramework(p.id.split("->")[1]!).lang);
     }
     expect(Object.keys(FRAMEWORK_GROUPS).sort()).toEqual([
-      "animation", "auth", "backend", "build", "charts", "cli", "css-in-js",
-      "css-preprocessor", "css-utility", "data", "dates", "e2e", "forms",
-      "frontend", "graphics", "http", "i18n", "maps", "meta", "mobile",
-      "orm", "query", "routing", "state", "testing", "ui", "utility",
-      "validation",
+      "analytics", "animation", "auth", "backend", "build", "cache",
+      "charts", "cli", "compression", "cron", "css-in-js",
+      "css-preprocessor", "css-utility", "csv", "data", "dates",
+      "dbdriver", "decimal", "di", "e2e", "editor", "email",
+      "errortracking", "featureflags", "forms", "frontend", "graphics",
+      "graphql", "hashing", "http", "i18n", "idgen", "image", "jwt",
+      "llm", "logging", "maps", "markdown", "messaging", "meta", "ml",
+      "mobile", "mocking", "orm", "payments", "pdf", "query", "queue",
+      "realtime", "routing", "rpc", "search", "serialization", "sms",
+      "spreadsheet", "state", "storage", "templating", "terminalui",
+      "testing", "ui", "utility", "validation", "vectordb",
     ]);
-    expect(FRAMEWORK_GROUPS.frontend!.length).toBe(10);
-    expect(FRAMEWORK_GROUPS.backend!.length).toBe(26);
-    expect(FRAMEWORK_GROUPS.orm!.length).toBe(24);
+    expect(FRAMEWORK_GROUPS.frontend!.length).toBe(12);
+    expect(FRAMEWORK_GROUPS.backend!.length).toBe(30);
+    expect(FRAMEWORK_GROUPS.orm!.length).toBe(26);
     expect(FRAMEWORK_GROUPS.http!.length).toBe(10);
     expect(FRAMEWORK_GROUPS.ui!.length).toBe(8);
     // Cross-category pairs still have no preset, reported not faked.

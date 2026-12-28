@@ -33,12 +33,22 @@ export type TplNode =
   | { kind: "section"; path: Expr; inverted?: boolean; body: TplNode[] }
   // mustache/handlebars context section: iterate-or-truthy, body names are
   // context-relative. Kept distinct from "for" — the semantics differ.
-  | { kind: "set"; name: string; expr?: Expr; body?: TplNode[] } // assign/capture
+  | { kind: "set"; name: string; expr?: Expr; body?: TplNode[];
+      // code-embed lowering: true = reassignment of an existing binding
+      // (host-code emitters must not redeclare: const/var), absent = declare
+      assign?: boolean } // assign/capture
   | { kind: "include"; path: string; args?: Record<string, Expr> }
   | { kind: "extends"; path: string }
   | { kind: "block"; name: string; body: TplNode[] } // inheritance block/section
   | { kind: "yield"; name: string }
   | { kind: "macro"; name: string; params: Param[]; body: TplNode[] }
+  // macro-library import: {% import 'm' as ns %} (alias) or
+  // {% from 'm' import foo as bar %} (names). Emitters without a macro
+  // namespace refuse T2 (templates.ts gates them to raw/import).
+  | { kind: "import"; path: string; alias?: string;
+      names?: { name: string; alias?: string }[];
+      withContext?: boolean }
+  | { kind: "break" } | { kind: "continue" } // loop control; gated T2 where unsupported
   | { kind: "fragment"; body: TplNode[] } // transparent grouping
   | { kind: "comment"; text: string }
   | { kind: "raw"; lang: string; source: string }; // verbatim; T2 cross-format

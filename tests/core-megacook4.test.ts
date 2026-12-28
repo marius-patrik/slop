@@ -146,8 +146,8 @@ describe("try/finally, multi-catch, with/using", () => {
       `        except ValueError as e:\n            return -1\n` +
       `        except KeyError:\n            return -2\n        finally:\n            print("done")\n` +
       `    return f()\nprint(outer(1))\n`, "python", "ts");
-    expect(ts.code).toContain("e instanceof ValueError");
-    expect(ts.code).toContain("else if (e instanceof KeyError)");
+    expect(ts.code).toContain('e.message === "ValueError"'); // no TS ValueError class: message dispatch (m8)
+    expect(ts.code).toContain('else if (e instanceof Error && (e.message === "KeyError"');
     expect(ts.code).toContain("throw e;");
     differential(
       `def outer(kind):\n    def f():\n        try:\n            if kind == 1:\n` +
@@ -228,19 +228,18 @@ describe("async/await common forms", () => {
 });
 
 describe("still T2 (honest refusal, not silent)", () => {
-  test("generator function*, static block, labelled break, decorator", () => {
-    expect(refused(
-      `export function outer(): any { function* gen() { yield 1; } return gen; }`,
-      "ts", "python")).toBe(true);
-    expect(refused(
-      `export function outer(): any { class A { static { init(); } } return A; }`,
-      "ts", "python")).toBe(true);
+  test("labelled break, computed member, member decorator", () => {
+    // generator function* megacook5; static block + nested decorator
+    // megacook6 core (desugars in parse/emit)
     expect(refused(
       `export function outer(): number { function f(): number {\n` +
       `  outer: for (let i = 0; i < 3; i++) { break outer; } return 1; } return f(); }`,
       "ts", "python")).toBe(true);
     expect(refused(
-      `def outer():\n    @decorator\n    def inner():\n        return 1\n    return inner\n`,
+      `export function outer(): any { class A { [key]() { return 1; } } return A; }`,
+      "ts", "python")).toBe(true);
+    expect(refused(
+      `def outer():\n    class A:\n        @log\n        def m(self):\n            return 1\n    return A\n`,
       "python", "ts")).toBe(true);
   });
 });

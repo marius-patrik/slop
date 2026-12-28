@@ -61,10 +61,14 @@ function canonicalForRange(decls: Decl[]): Decl[] {
       if (st.kind === "forC" && st.init?.kind === "let" && st.init.init &&
           st.cond?.kind === "binary" && (st.cond.op === "<" || st.cond.op === "<=") &&
           st.cond.left.kind === "name" && st.cond.left.name === st.init.name &&
-          st.step?.kind === "expr" && st.step.expr.kind === "binary" &&
-          st.step.expr.op === "+=" && st.step.expr.left.kind === "name" &&
-          st.step.expr.left.name === st.init.name &&
-          st.step.expr.right.kind === "int" && st.step.expr.right.value === 1) {
+          ((st.step?.kind === "assign" && st.step.op === "+=" &&
+            st.step.target.kind === "name" &&
+            st.step.target.name === st.init.name &&
+            st.step.value.kind === "int" && st.step.value.value === 1) ||
+           (st.step?.kind === "expr" && st.step.expr.kind === "binary" &&
+            st.step.expr.op === "+=" && st.step.expr.left.kind === "name" &&
+            st.step.expr.left.name === st.init.name &&
+            st.step.expr.right.kind === "int" && st.step.expr.right.value === 1))) {
         out.push({ kind: "forRange", name: st.init.name, from: st.init.init,
           to: st.cond.right, inclusive: st.cond.op === "<=", body: fix(st.body) });
         continue;
@@ -131,7 +135,21 @@ function makeEx(cfg: ExprCfg): (e: Expr) => string {
             (e.left.kind === "string" || e.right.kind === "string" ||
              e.left.kind === "interp" || e.right.kind === "interp"))
           return `(${self(e.left)} ${cfg.concatOp} ${self(e.right)})`;
-        return `(${self(e.left)} ${cfg.op?.[e.op] ?? e.op} ${self(e.right)})`;
+
+        if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+        if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
+        if (e.op === "mod" && !cfg.op?.["mod"]) {
+          const pct = cfg.op?.["%"] ?? "%";
+          const a = self(e.left), b = self(e.right);
+          return `((${a} ${pct} ${b}) + ${b}) ${pct} ${b}`;
+        }
+        if (e.op === ">>>" && !cfg.op?.[">>>"]) {
+          const pct = cfg.op?.["%"] ?? "%";
+          const shr = cfg.op?.[">>"] ?? ">>";
+          const a = self(e.left), b = self(e.right);
+          return `((((${a} ${pct} 4294967296) + 4294967296) ${pct} 4294967296) ${shr} (${b} ${pct} 32))`;
+        }
+        return `(${self(e.left)} ${cfg.op?.[e.op] ?? (e.op === ":=" ? "=" : e.op)} ${self(e.right)})`;
       }
       case "unary": return `${cfg.op?.[e.op] ?? e.op}${self(e.expr)}`;
       case "ternary": return cfg.ternaryFn ? cfg.ternaryFn(e, self)
@@ -1570,7 +1588,8 @@ export const raku = bracePreset({
       .replace(/\bloop\s*\(/g, "for (")
       .replace(/\blast\s*;/g, "break;").replace(/\bnext\s*;/g, "continue;")
       .replace(/-->/g, "->")
-      .replace(/^(\s*)say\s+(.+);$/gm, "$1print($2);");
+      .replace(/(^|[;{]\s*)say\s+([^;{}]+);/gm, "$1print($2);")
+      .replace(/(^|[;{]\s*)note\s+([^;{}]+);/gm, "$1print($2);");
   },
   scans: [
     [/\bgrammar\b|\btoken\b|\brule\b/, "T2", "raku/grammar", "grammars not in subset"],
@@ -1688,6 +1707,7 @@ export const moonscript = linePreset({
   forRange: /^for\s+([A-Za-z_]\w*)\s*=\s*(.+?)\s*,\s*(.+?)(?:\s+do)?$/,
   forEach: /^for\s+([A-Za-z_]\w*)\s+in\s+(.+?)(?:\s+do)?$/, forEnd: /^end$/,
   letRe: /^local\s+([A-Za-z_]\w*)\s*(?:=\s*(.+))?$/,
+  printRe: /^print\s+(.+)$/,
   opMap: { and: "&&", or: "||", not: "!" },
   keywords: { ...kwBool, nil: { kind: "null" } },
   scans: [[/\bwith\b|\bswitch\b/, "T2", "moonscript/with-switch", "with/switch not in subset"]],
@@ -1785,7 +1805,7 @@ export const vba = linePreset({
   forRange: /^For\s+([A-Za-z_]\w*)\s*=\s*(.+?)\s+To\s+(.+)$/i,
   forEach: /^For\s+Each\s+([A-Za-z_]\w*)\s+In\s+(.+)$/i, forEnd: /^Next(?:\s+\w+)?$/i,
   letRe: /^Dim\s+([A-Za-z_]\w*)(?:\s+As\s+\w+)?(?:\s*=\s*(.+))?$/i,
-  printRe: /^Debug\.Print\s+(.+)$/i,
+  printRe: /^(?:Debug\.Print|MsgBox)\s+(.+)$/i,
   assignFix: (line) => {
     const m = line.match(/^([A-Za-z_]\w*)\s*=\s*(.+)$/);
     return null; // resolved in bodyFix (needs fn name); placeholder keeps shape

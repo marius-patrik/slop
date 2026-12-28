@@ -17,13 +17,13 @@ const notes = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/note").map((e) => e.message);
 
 describe("megacook4 registry", () => {
-  test("232 base + 2606 pairs = 2838 (was 178/1938); registry valid", () => {
+  test("498 base + 4552 pairs = 5050 (was 364/3370 before megacook8); registry valid", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(232);
-    expect(pairs.length).toBe(2606);
-    expect(all.length).toBe(2838);
+    expect(base.length).toBe(498);
+    expect(pairs.length).toBe(4552);
+    expect(all.length).toBe(5050);
     expect(validateFrameworkRegistry()).toEqual([]);
     // New categories and deepened memberships.
     expect(FRAMEWORK_GROUPS.auth).toEqual([
@@ -37,13 +37,13 @@ describe("megacook4 registry", () => {
     expect(FRAMEWORK_GROUPS.state!.length).toBe(14); // was 11
     expect(FRAMEWORK_GROUPS.forms!.length).toBe(7); // was 4
     expect(FRAMEWORK_GROUPS.testing!.length).toBe(17); // was 14
-    expect(FRAMEWORK_GROUPS.e2e!.length).toBe(4); // was 3
-    expect(FRAMEWORK_GROUPS.orm!.length).toBe(24); // was 20
+    expect(FRAMEWORK_GROUPS.e2e!.length).toBe(6); // was 4 before megacook9
+    expect(FRAMEWORK_GROUPS.orm!.length).toBe(26); // was 24 before megacook8
     expect(FRAMEWORK_GROUPS.charts!.length).toBe(12); // was 8
     let derived = 0;
     for (const members of Object.values(FRAMEWORK_GROUPS))
       derived += members.length * (members.length - 1);
-    expect(derived).toBe(2608); // 2606 unique + cypress<->playwright x2
+    expect(derived).toBe(4554); // 4552 unique + cypress<->playwright x2
     expect(getFramework("djangoauth").lang).toBe("python");
     expect(getFramework("devise").lang).toBe("ruby");
     expect(getFramework("sqlx").lang).toBe("rust");

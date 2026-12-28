@@ -82,7 +82,21 @@ function exprWith(e: Expr, h: ExprHooks): string {
     case "binary": {
       const custom = h.binFn?.(e.op, e.left, e.right, self);
       if (custom !== null && custom !== undefined) return custom;
-      return `(${self(e.left)} ${h.op?.[e.op] ?? e.op} ${self(e.right)})`;
+
+      if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+      if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
+      if (e.op === "mod" && !h.op?.["mod"]) {
+        const pct = h.op?.["%"] ?? "%";
+        const a = self(e.left), b = self(e.right);
+        return `((${a} ${pct} ${b}) + ${b}) ${pct} ${b}`;
+      }
+      if (e.op === ">>>" && !h.op?.[">>>"]) {
+        const pct = h.op?.["%"] ?? "%";
+        const shr = h.op?.[">>"] ?? ">>";
+        const a = self(e.left), b = self(e.right);
+        return `((((${a} ${pct} 4294967296) + 4294967296) ${pct} 4294967296) ${shr} (${b} ${pct} 32))`;
+      }
+      return `(${self(e.left)} ${h.op?.[e.op] ?? (e.op === ":=" ? "=" : e.op)} ${self(e.right)})`;
     }
     case "unary": return `${h.op?.[e.op] ?? e.op}${self(e.expr)}`;
     case "call": {
@@ -201,6 +215,29 @@ function matlabLift(source: string) {
       losses.t1("matlab/matrix", "matrix literal lowered to array of row arrays; column-major layout not preserved");
       return { kind: "array", items: items.map((r) => ({ kind: "array", items: r } as Expr)) };
     }
+    // scoped index xs(1:2) / xs(end) / xs(:): colon args the generic
+    // call parser cannot take; parse as index with range tails.
+    if (pp.peek().kind === "ident" && scope.has(pp.peek().value) &&
+        pp.peek(1).value === "(") {
+      const nm = pp.next().value;
+      pp.next();
+      const args: Expr[] = [];
+      if (!pp.is(")")) {
+        do {
+          if (pp.is(":")) { pp.next(); args.push(name(":")); continue; }
+          let a = pp.parseExpr();
+          if (pp.is(":")) {
+            pp.next();
+            const b = pp.peek().value === "end"
+              ? (pp.next(), call("len", [name(nm)])) : pp.parseExpr();
+            a = call("range", [a, bin("+", b, { kind: "int", value: 1 })]);
+          }
+          args.push(a);
+        } while (pp.match(","));
+      }
+      pp.expect(")");
+      return call(nm, args);
+    }
     if (pp.is("{")) { // cell array {1, 2}
       pp.next();
       const items: Expr[] = [];
@@ -237,13 +274,34 @@ function matlabLift(source: string) {
         return call("print", e.args.map(fix));
       }
       if (n === "length" || n === "numel") return call("len", e.args.map(fix));
-      if (n === "num2str") return call("str", e.args.map(fix));
+      if (n === "num2str" || n === "string") return call("str", e.args.map(fix));
+      if (n === "strcat" && e.args.length)
+        return e.args.map(fix).reduce((a, b) => bin("+", a, b));
+      if ((n === "upper" || n === "lower") && e.args[0])
+        return { kind: "call",
+          callee: { kind: "member", object: fix(e.args[0]), name: n },
+          args: [] };
+      if (n === "strcmp" && e.args.length === 2)
+        return bin("==", fix(e.args[0]!), fix(e.args[1]!));
       if (n === "mod" && e.args.length === 2) return bin("%", fix(e.args[0]!), fix(e.args[1]!));
       if (scope.has(n)) {
         if (!indexNoted) { indexNoted = true;
           losses.t1("matlab/index-base", "MATLAB indexing is 1-based; indexes cross unrebased"); }
         let r: Expr = { kind: "name", name: n };
-        for (const a of e.args) r = { kind: "index", object: r, index: fix(a) };
+        for (const a of e.args) {
+          const fa = fix(a);
+          if (fa.kind === "name" && fa.name === "end") {
+            losses.t1("matlab/end-index", "xs(end) lowered to xs[len(xs)] (unrebased)");
+            r = { kind: "index", object: r, index: call("len", [r]) };
+          } else if (fa.kind === "call" && fa.callee.kind === "name" &&
+              fa.callee.name === "range" && fa.args.length === 2) {
+            losses.t1("matlab/slice", "xs(a:b) lowered to slice()");
+            r = call("slice", [r, fa.args[0]!, fa.args[1]!]);
+          } else if (fa.kind === "name" && fa.name === ":") {
+            r = call("slice", [r, { kind: "int", value: 0 },
+              { kind: "null" }]);
+          } else r = { kind: "index", object: r, index: fa };
+        }
         return r;
       }
     }

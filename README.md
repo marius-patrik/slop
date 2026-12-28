@@ -18,7 +18,7 @@ machine-model subsets. Taxonomy registry
 knows **455 formats** (`list --all`, docs/TAXONOMY.md): 0 registered-but-
 unimplemented — every known format has a subset preset; native-only
 constructs refuse T2 per-preset, never fake-translated.
-**232 framework/lib presets, 2606 ordered pair mappings** (frontend/meta/backend/orm/testing/e2e/state/css/build/mobile concept tables, docs/FRAMEWORKS.md) with alias rename maps; unmapped names stay verbatim, reported T1. T0 exact /
+**498 framework/lib presets, 4552 ordered pair mappings** (64 category concept tables incl. graphql/dbdriver/mocking/di/rpc/serialization/compression/decimal, docs/FRAMEWORKS.md) with alias rename maps; unmapped names stay verbatim, reported T1. T0 exact /
 T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
 differential verify; missing toolchain = skipped and named (docs/VERIFY.md).
 Deepened subsets (MEGACOOK track C): IR now carries class/try/throw/new/
@@ -45,7 +45,10 @@ folder / .zip / GitHub repo), `framework`, `verify`, `corpus`, `list
 `eject --check <dir>` (standalone project), `params <manifest.json>
 --src <dir>` (dead-parameter report), `schema-hash <value.json>`,
 `incremental --to <lang> <dir> --out <dir> [--cache <file>]`, and
-`file --to <lang> <file>` (single-file API with diagnostics). Exit
+`file --to <lang> <file>` (single-file API with diagnostics), and
+`tsx-rune <file.tsx> [--out <file.rs>] [--ir]` (drop-in TSX -> Rune
+IR / self-contained Rust: hooks state, Tailwind subset, pure TS
+functions, Rust fn registry; docs/TSX-RUNE.md). Exit
 codes: 0 ok · 1 usage/IO · 2 refused/invalid/dead/mismatch · verify
 3 failed / 4 skipped-or-incomplete. Library entry `src/index.ts`
 re-exports every module; name collisions are aliased there
@@ -54,7 +57,8 @@ incremental, `EjectImportRef`).
 
 ## Docs
 
-- [Frameworks](docs/FRAMEWORKS.md) — 232 presets, 2606 pair mappings, concept-table derivation
+- [TSX -> Rune](docs/TSX-RUNE.md) — drop-in TSX transpiler subset, registry, refusals
+- [Frameworks](docs/FRAMEWORKS.md) — 498 presets, 4552 pair mappings, concept-table derivation
 - [Alignment index](docs/slop-alignment-index.md) — index, ADR approval order, contradictions resolved
 - [PRD](docs/slop-prd.md)
 - [Contracts](docs/slop-contracts.md) — exact schemas, normative for shapes

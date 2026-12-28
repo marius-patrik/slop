@@ -320,12 +320,12 @@ def f(xs, d, x):
     return label
 `;
   const expectIn: Record<string, string[]> = {
-    typescript: ["? \"pos\"", "?? 42", ".entries()", "Object.entries"],
+    typescript: ["? \"pos\"", '"k" in d ? d["k"] : 42', ".entries()", "Object.entries"],
     rust: ["if (x > 0)", "unwrap_or(42)", "enumerate()"],
     go: ["func() interface{}", "for i, n := range", "for k, val := range"],
     java: ["? \"pos\"", "getOrDefault", "entrySet()"],
     csharp: ["? \"pos\"", "TryGetValue", "using System.Linq;"],
-    php: ["? \"pos\"", "?? 42", "foreach ($xs as $i => $n)", "array_map"],
+    php: ["? \"pos\"", 'array_key_exists("k", $d) ? $d["k"] : 42', "foreach ($xs as $i => $n)", "array_map"],
     ruby: ["? \"pos\"", "fetch(\"k\", 42)", "each_with_index", "select {"],
   };
   for (const [lang, needles] of Object.entries(expectIn)) {

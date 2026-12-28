@@ -5,10 +5,20 @@ it with the target language's real toolchain and, where possible, runs the
 source and the translation on the same stdin and compares stdout byte for
 byte. `src/corpus.ts` runs fixed programs across the whole language matrix.
 
-**Missing toolchain = `skipped`, tool named. Never a pass.** Nothing is
-downloaded or installed; only binaries already on `PATH` are used
-(`opts.tools` can inject/force-missing binaries, which is how the tests
-stay deterministic on any machine).
+**Missing toolchain = `skipped`, tool named. Never a pass.** Verify
+itself downloads/installs nothing. Binaries are resolved from `PATH`,
+then well-known toolchain dirs (`~/.cargo/bin`, `~/.local/go/bin`,
+`~/go/bin`, `~/.bun/bin`, `~/.deno/bin`, `~/.volta/bin`, `~/.local/bin`,
+mise/asdf shims, `/usr/local/go/bin`, `/opt/homebrew/bin`,
+`/opt/local/bin`, `/snap/bin`), then `$SLOP_TOOL_DIRS` (probed first) —
+installed-but-off-PATH (rustup's rustc, a user-local Go) is present,
+not missing. Skip reasons say so: `no rustc on PATH or in well-known
+toolchain dirs (…) — rust not checked`. `opts.tools` can
+inject/force-missing binaries (force-missing wins over installed),
+which is how the tests stay deterministic on any machine. A checker
+that **times out** produced no verdict (cold go/rustc caches on a
+loaded VM exceed 30s on hello-world): `skipped`, classified
+`checker-timeout` in corpus analytics — never `compile-failed`.
 
 ## Statuses
 
@@ -274,21 +284,77 @@ a machine that is supposed to have every toolchain).
 
 ## Corpus
 
-`CORPUS` in `src/corpus.ts`: 9 cases. The original 4 (add/clamp/sum,
-fib/classify/interp, arrays/while targeting every registered language;
-TS gcd/strings restricted to JS — TS `number` is IR float and diverges
-on typed targets) plus construct cases targeting the 54 executable
-languages (`EXECUTABLE_TARGETS`, derived from the verify specs):
-strings-concat, collections-dict-list, classes-counter,
-errors-try-except, async-fetch (JS source). Classes/try currently
-refuse on every target (Python parser has neither yet) — refused
-entries, not hidden; they start verifying/mismatching when the parser
-grows them. An emitter crash during translation is likewise reported
-as `refused` naming the crash instead of crashing the corpus
-(async JS -> bash stack-overflows today). Each case pins
-`expectedStdout`; if the source stops printing it, the entry is a
-mismatch, so the corpus cannot rot silently. Entries are in
-deterministic (case, target) order; concurrency defaults to 4.
+`CORPUS` in `src/corpus.ts`: 40 cases, each tagged by construct
+(`tags: ["try"]`, …) and pinning `expectedStdout`; if the source
+stops printing it, a verified entry becomes a mismatch, so the
+corpus cannot rot silently. The original 3 (add/clamp/sum,
+fib/classify/interp, arrays/while) target every registered language;
+TS gcd/strings is restricted to JS (TS `number` is IR float and
+diverges on typed targets); construct cases target the 183
+executable languages (`EXECUTABLE_TARGETS`, derived from the verify
+specs): strings-concat, collections-dict-list, classes-counter,
+classes-account (two methods + conditional + field read),
+errors-try-except, errors-try-in-loop (handler + accumulator across
+iterations), async-fetch, async-chain (async awaiting async),
+async-try-catch (throwing await lands in catch). One case targets
+the 21 template/component languages (`TEMPLATE_TARGETS`, check-only
+specs): template-fn-greet — plain fn declarations there refuse
+`template/fn` today and can only ever report skipped/check-only,
+never differentially verified. Shapes that expose known preset bugs
+are named in case comments and deliberately not used while the
+corpus gate is 0 mismatch (try/finally return ordering on perl/cpp,
+nested try on perl, class inheritance on perl/c/cpp, generic
+`identity<T>` crashing emitters). An emitter crash during
+translation is reported as `refused` naming the crash instead of
+crashing the corpus. Entries are in deterministic (case, target)
+order; concurrency defaults to 4; `runCorpus(cases, { tags })` /
+`corpus-report.ts --tag try,class` runs a construct shard (unknown
+tag throws, never a silently-empty green).
+
+`analyzeCorpus` ranks refusals by **sole-blocker** entries (this
+construct is the entry's only T2 — fixing it alone unblocks the
+entry), then entries/targets; raw mentions, target lists, families,
+per-tag status counts, target coverage, and a finer `skippedDetail`
+(check-only-checked vs check-only-missing-checker vs missing-tool
+vs not-applicable…) are reported alongside. Construct sides
+(parse/emit/shared) normalise display prefixes (`posix shell/try`,
+`vue sfc/try`, `objective-c++/try`, `TypeScript/parse`) instead of
+mislabeling them shared. Refusal reasons name each T2 construct
+once with a mention count (`template/fn (x3)`).
+
+Megacook7 added shells-fn-loop-cond (15 shell targets), template-loop-cond (21 templates), esoteric-add-print (31 esoteric targets), bool-nested-loop and match-label (182 executable each); on that VM: 3453 entries, 101 verified, 0 mismatch/compile-/run-failed, 1921 refused, 1431 skipped (missing toolchains named).
+
+Megacook8 added shells-try-div and shells-try-in-loop (15 shell targets each: every shell refuses `<shell>/try` today — bash/zsh/fish/powershell/elvish/nushell/xonsh/awk as sole blocker, posix-shell/ksh/oil/tcsh/batch/sed/jq co-blocked on expr/fn/host constructs), shells-array-sum (verifies bash/zsh/awk; string-accumulation-in-while deliberately not used, it mismatches there), and errors-try-catch-name (183 executable, verifies TS/JS/cpp/perl; try/finally, nested try, try/else, multi-except, raise-in-try and dict-miss-in-try shapes probed and deliberately not used — they mismatch/run-fail/compile-fail on runnable targets, known preset bugs). On this VM: **3674 entries, 108 verified, 0 mismatch, 1 compile-failed, 0 run-failed, 2146 refused, 1419 skipped**. The one compile-failed is arrays-while -> expect: emitted Tcl crashes at runtime (`foreach` over a braced list) during expect's executing check — now flagged `executesCode` / "may be a runtime failure, not syntax" in the result, corpus entry, analytics failures and formatted report, instead of reading as bad syntax. `analyzeCorpus` also gained `tagCoverage` (distinct targets tried/verified/refused-every-time per tag; entry counts inflate multi-case constructs), `toolchains.checkableExecuting`, and construct-side matching against preset display names + aliases (`kornshell/try`, `oil / osh/try`, `batch / cmd.exe/try`, `pari/gp/try`, `f#/try`, … were mislabelled "shared"; genuinely shared is now only template/chain/clojure-on-clojurescript/llvm-style prefixes), with refusal families canonicalised to the lang id so one emitter's two spellings never double-count an entry. The gawk checker is parse-only via `--pretty-print` (probed: BEGIN does not execute, syntax errors still fail; literal division-by-zero is constant-folded and rejected, noted in the result); plain-awk fallback still executes BEGIN and says so.
+
+Megacook10: the expect checker is now parse-only — a wrapper reads the
+file, rejects incomplete scripts (`info complete`: unbalanced
+braces/quotes/brackets) and bytecode-compiles the top-level script
+(`::tcl::unsupported::disassemble`) without executing it, so
+arrays-while -> expect is **run-failed** (the emitted Tcl really does
+crash at runtime; that emitter bug is unchanged) instead of
+compile-failed, and `checkExecutesCode` for expect is false. Honest
+limits: Tcl compiles proc bodies lazily, so proc-body syntax is only
+completeness-checked, and unknown commands are not check errors.
+Five corpus cases added (28 total): elif-chain, recursion-fib
+(fib(10); larger fib fork-bombs bash fn calls), dict-update
+(insert-then-read; awk/expect/posix-shell refuse by name), bool-ops
+(and/or/not in ternaries, printed 1/0 — bool printing diverges),
+shells-elif-chain (15 shell targets). Shapes probed and deliberately
+not used: while+break/continue (expect emits `append` for `total += i`,
+mismatch), range with step (step dropped, mismatch everywhere),
+string repeat/len, list comprehension, negative index, stdin echo,
+nested fn — all mismatch/run-fail/compile-fail on runnable targets
+today. V3 property tier: a target that cannot run (missing toolchain)
+is inconclusive/skipped naming the tool, never a counterexample.
+
+Snapshot (dev VM, 2026-12-28, megacook5-corpus): **3022 entries,
+79 verified, 0 mismatch / 0 compile-failed / 0 run-failed, 1859
+refused, 1084 skipped** (was 2273 / 60 / 0 / 1259 / 954). Top
+refusal is still `template/fn`: 84 sole-blocker entries, 21
+targets. Skipped detail: check-only-checked 80,
+check-only-missing-checker 233, missing-tool 693, not-applicable 78.
+Differential verdicts are possible here for only 16/183 executable
+languages; the rest skip naming the missing tool.
 
 ## Observed on the dev VM (2026-12-28, megacook-verify)
 

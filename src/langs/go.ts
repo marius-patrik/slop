@@ -6,7 +6,8 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
-import { canonicalizeMethods, fixAppendStmts, flattenName, indent, isSpread, isSpreadEntry, mapExprs, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
+import { isInterfaceClass, markerInfo } from "./megacook-shared";
+import { canonicalizeMethods, fixAppendStmts, flattenName, incdecAssign, indent, isSpread, isSpreadEntry, mapExprs, mapVarNames, mergeMainDecls, splitKwargs, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, truncIntDivLiterals, type StmtOpts } from "../emit";
 
 // ---------------------------------------------------------------- types
 
@@ -202,7 +203,14 @@ class GoParser extends Parser {
       if (this.match("(")) {
         const args: Expr[] = [];
         if (!this.is(")")) {
-          do { args.push(this.parseExpr()); } while (this.match(",") && !this.is(")"));
+          do {
+            const arg = this.parseExpr();
+            if (this.match("...")) { // f(xs...) variadic spread
+              if (!this.losses.entries.some((e) => e.construct === "go/variadic-spread"))
+                this.losses.t1("go/variadic-spread", "variadic spread f(xs...) bridged as spread argument");
+              args.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [arg] });
+            } else args.push(arg);
+          } while (this.match(",") && !this.is(")"));
         }
         this.expect(")");
         e = { kind: "call", callee: e, args };
@@ -419,8 +427,10 @@ function parseParams(p: Parser, losses: Losses): Param[] {
         p.next(); names.push(p.ident());
         if (p.peek().value !== ",") break;
       }
+      const variadic = p.is("...");
       const type = parseGoType(p, losses);
-      for (const n of names) params.push({ name: n, type });
+      names.forEach((n, i) => params.push(
+        { name: n, type, variadic: variadic && i === names.length - 1 }));
     }
     if (!p.match(",")) break;
   }
@@ -429,7 +439,11 @@ function parseParams(p: Parser, losses: Losses): Param[] {
 }
 
 function parseRet(p: Parser, losses: Losses): Type | undefined {
-  if (p.is("{") || p.is(";") || p.eof() || p.is(")")) return undefined;
+  if (p.is("{") || p.is(";") || p.is("}") || p.eof() || p.is(")")) return undefined;
+  // return type must be on same line as `)` (interface methods are
+  // newline-separated; next line's method name is not a return type)
+  const prev = p.toks[p.pos - 1];
+  if (prev && p.peek().span.line !== prev.span.line) return undefined;
   if (p.is("(")) {
     p.next();
     const types: Type[] = [];
@@ -452,6 +466,7 @@ function parseRet(p: Parser, losses: Losses): Type | undefined {
   return parseGoType(p, losses);
 }
 
+let deferSeq = 0;
 function parseBlock(p: Parser, losses: Losses): Stmt[] {
   if (!p.is("{")) return parseStmt(p, losses); // robustness; Go requires braces
   p.expect("{");
@@ -462,8 +477,22 @@ function parseBlock(p: Parser, losses: Losses): Stmt[] {
       p.next();
       const call = p.parseExpr();
       p.match(";");
-      deferred.unshift({ kind: "expr", expr: call }); // LIFO
-      losses.t1("go/defer", "defer lowered to try/finally at block end; args evaluated at defer time in Go, at exit here");
+      // Go evaluates the deferred call's arguments NOW, runs it at
+      // exit: capture each non-trivial argument into a temp here.
+      let deferredCall = call;
+      if (call.kind === "call") {
+        const args = call.args.map((a) => {
+          // names too: the variable may be reassigned before exit
+          if (["int", "float", "string", "bool", "null"].includes(a.kind))
+            return a;
+          const tmp = `__defer${deferSeq++}`;
+          body.push({ kind: "let", name: tmp, mutable: false, init: a });
+          return { kind: "name", name: tmp } as Expr;
+        });
+        deferredCall = { ...call, args };
+      }
+      deferred.unshift({ kind: "expr", expr: deferredCall }); // LIFO
+      losses.t1("go/defer", "defer lowered to try/finally at block end; arguments captured at defer time");
       continue;
     }
     body.push(...parseStmt(p, losses));
@@ -475,6 +504,18 @@ function parseBlock(p: Parser, losses: Losses): Stmt[] {
 }
 
 type VarItem = { name: string; type?: Type; init?: Expr; raw?: Expr };
+
+function zeroValue(t?: Type): Expr | undefined {
+  switch (t?.kind) {
+    case "int": return { kind: "int", value: 0 };
+    case "float": return { kind: "float", value: 0 };
+    case "bool": return { kind: "bool", value: false };
+    case "string": return { kind: "string", value: "" };
+    case "array": return { kind: "array", items: [] };
+    case "map": return { kind: "map", entries: [] };
+    default: return undefined;
+  }
+}
 
 function replaceIota(e: Expr, value: number): Expr {
   if (e.kind === "name" && e.name === "iota") return { kind: "int", value };
@@ -521,7 +562,9 @@ function parseVarConst(p: Parser, losses: Losses, kw: "var" | "const", keepSemi 
       losses.t1("go/multiple-return", "multi-value assignment bridged; only first target keeps the value");
     return names.map((name, i) => ({
       name, type, raw: rawValues?.[i] ?? rawValues?.[0],
-      init: values ? (values[i] ?? (i === 0 ? values[0] : { kind: "null" } as Expr)) : undefined,
+      // Go zero values: var x int is 0, not undefined/null
+      init: values ? (values[i] ?? (i === 0 ? values[0] : { kind: "null" } as Expr))
+        : kw === "var" ? zeroValue(type) : undefined,
     }));
   };
   if (p.match("(")) {
@@ -671,7 +714,32 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
     // optional init: switch x := f(); x { } / tagless switch { case cond: }
     let init: Stmt[] = [];
     let subject: Expr | null = null;
+    let typeSwitchBind: string | undefined;
+    let isTypeSwitch = false;
     if (!p.is("{")) {
+      // type switch: switch v := x.(type) / switch x.(type)
+      let scan = 0, depth = 0;
+      while (p.peek(scan).kind !== "eof") {
+        const v = p.peek(scan).value;
+        if (["(", "[", "{"].includes(v)) depth++;
+        else if ([")", "]", "}"].includes(v)) { if (depth === 0) break; depth--; }
+        if (depth === 0 && (v === ";" )) break;
+        if (v === "." && p.peek(scan + 1).value === "(" &&
+            p.peek(scan + 2).value === "type" && p.peek(scan + 3).value === ")") {
+          isTypeSwitch = true; break;
+        }
+        scan++;
+        if (scan > 200) break;
+      }
+      if (isTypeSwitch) {
+        if (p.peek().kind === "ident" && p.peek(1).value === ":=") {
+          typeSwitchBind = p.ident(); p.expect(":=");
+        }
+        subject = p.parseExpr(); // .(type) assertion consumed by GoParser
+        losses.t1("go/type-switch", "type switch lowered to instanceof if/else chain; bound variable keeps unasserted value");
+      }
+    }
+    if (!isTypeSwitch && !p.is("{")) {
       const save = p.pos, lossMark = losses.entries.length;
       try {
         const got = parseStmt(p, losses, true);
@@ -681,19 +749,32 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
         } else { p.pos = save; losses.entries.length = lossMark; subject = p.parseExpr(); }
       } catch { p.pos = save; losses.entries.length = lossMark; subject = p.parseExpr(); }
     }
-    if (subject && subject.kind === "call" && subject.callee.kind === "member" &&
-        subject.callee.name === "type") {
-      losses.t2("go/type-switch", "type switch is native-only");
-    }
     p.expect("{");
     const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
     while (!p.is("}") && !p.eof()) {
       p.skipSemis();
       if (p.is("}")) break;
       if (p.match("case")) {
-        const values = parseExprList(p);
+        let values: Expr[];
+        if (isTypeSwitch && subject) {
+          values = [];
+          do {
+            if (p.match("nil")) {
+              values.push({ kind: "binary", op: "==", left: subject, right: { kind: "null" } });
+            } else {
+              const ty = parseGoType(p, losses);
+              const tname = ty.kind === "named" ? ty.name
+                : ty.kind === "array" ? "[]" + (ty.of.kind === "named" ? ty.of.name : ty.of.kind)
+                : ty.kind;
+              values.push({ kind: "binary", op: "instanceof", left: subject,
+                right: { kind: "name", name: tname } });
+            }
+          } while (p.match(","));
+        } else values = parseExprList(p);
         p.expect(":");
-        cases.push({ values, body: [] });
+        const bindBody: Stmt[] = typeSwitchBind && subject
+          ? [{ kind: "let", name: typeSwitchBind, mutable: true, init: subject }] : [];
+        cases.push({ values, body: bindBody });
       } else if (p.match("default")) {
         p.expect(":");
         cases.push({ values: null, body: [] });
@@ -714,7 +795,8 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
       }
     }
     losses.t1("go/switch", "switch lowered to if/else chain");
-    return [...init, ...switchToIf(subject, cases, { losses, construct: "go/switch" })];
+    return [...init, ...switchToIf(isTypeSwitch ? null : subject, cases,
+      { losses, construct: "go/switch" })];
   }
   if (t.value === "break" || t.value === "continue") {
     p.next();
@@ -757,16 +839,39 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
     if (op !== ":=" && op !== "=") throw new Error(`go: expected := or = got "${op}" line ${t.span.line}`);
     const values = parseExprList(p);
     semi();
-    if (values.length === 1 && targets.length > 1)
-      losses.t1("go/multiple-return", "multi-value assignment bridged; only first target keeps the value");
-    if (op === "=" && targets.length > 1 && values.length > 1)
-      losses.t1("go/multi-assign", "parallel assignment bridged as sequential assignments; swap semantics not preserved");
-    return targets.map((target, idx) => {
-      const value = values[idx] ?? (idx === 0 ? values[0]! : { kind: "null" } as Expr);
-      return op === ":=" && target.kind === "name"
-        ? { kind: "let" as const, name: target.name, mutable: true, init: value }
-        : { kind: "assign" as const, target, op: "=", value };
-    });
+    const bind = (target: Expr, value: Expr): Stmt =>
+      op === ":=" && target.kind === "name"
+        ? { kind: "let", name: target.name, mutable: true, init: value }
+        : { kind: "assign", target, op: "=", value };
+    if (values.length === 1 && targets.length === 2 &&
+        values[0]!.kind === "index") {
+      // map ok-idiom: v, ok := m[k] (ok was bound to null before)
+      const idx = values[0] as Extract<Expr, { kind: "index" }>;
+      return [bind(targets[0]!, idx),
+        bind(targets[1]!, { kind: "call",
+          callee: { kind: "name", name: "__has" },
+          args: [idx.object, idx.index] })];
+    }
+    if (values.length === 1 && targets.length > 1) {
+      // multi-value call bridged as array: unpack it once
+      losses.t1("go/multiple-return", "multi-value assignment bridged as array unpack");
+      const tmp = `__mv${deferSeq++}`;
+      return [{ kind: "let", name: tmp, mutable: false, init: values[0]! },
+        ...targets.map((target, idx) => bind(target,
+          { kind: "index", object: { kind: "name", name: tmp },
+            index: { kind: "int", value: idx } }))];
+    }
+    if (targets.length > 1 && values.length > 1) {
+      // parallel assignment: evaluate all RHS first (swap-safe)
+      const tmp = `__mv${deferSeq++}`;
+      return [{ kind: "let", name: tmp, mutable: false,
+          init: { kind: "array", items: values } },
+        ...targets.map((target, idx) => bind(target,
+          { kind: "index", object: { kind: "name", name: tmp },
+            index: { kind: "int", value: idx } }))];
+    }
+    return targets.map((target, idx) =>
+      bind(target, values[idx] ?? { kind: "null" } as Expr));
   }
   if (p.is(":=") && first.kind === "name") {
     p.next();
@@ -789,7 +894,7 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
   semi();
   if (first.kind === "binary" && (first.op === "+=" || first.op === "-="))
     return [{ kind: "assign", target: first.left, op: first.op, value: first.right }];
-  return [{ kind: "expr", expr: first }];
+  return [incdecAssign(first) ?? { kind: "expr", expr: first }];
 }
 
 // ---------------------------------------------------------------- emit
@@ -840,6 +945,7 @@ export const go = definePreset({
   lift(source) {
     const losses = new Losses();
     const p = new GoParser(lex(source), "go");
+    p.onLoss = (tier, construct, detail) => losses.add(tier, construct, detail);
     p.losses = losses;
     p.keywords = {
       true: { kind: "bool", value: true },
@@ -932,10 +1038,34 @@ export const go = definePreset({
             decls.push({ kind: "struct", name, fields, exported: /^[A-Z]/.test(name) });
             if (typeParams) structTypeParams.set(name, typeParams);
           } else if (p.is("interface")) {
-            const from = p.pos;
-            parseGoType(p, losses);
-            losses.t2("go/interface", `interface type ${name} is native-only`);
-            decls.push({ kind: "native", source: `type ${name} ${tokenText(p, from, p.pos)}`, lang: "go" });
+            p.next();
+            p.expect("{");
+            const methods: Method[] = [];
+            let extendsName: string | undefined;
+            while (!p.is("}") && !p.eof()) {
+              p.skipSemis();
+              if (p.is("}")) break;
+              if (p.peek().kind === "comment") { p.next(); continue; }
+              const mname = p.ident();
+              if (p.is("(")) {
+                const params = parseParams(p, losses);
+                const ret = parseRet(p, losses);
+                methods.push({ name: mname, params, ret, body: [] });
+              } else {
+                // embedded interface (possibly pkg.Name / ~T / T | U)
+                let embedded = mname;
+                while (p.match(".")) embedded = p.ident();
+                if (!extendsName) extendsName = embedded;
+                else losses.t1("go/interface-embed",
+                  `embedded interface ${embedded} in ${name} dropped`);
+                while (!p.is(";") && !p.is("}") && !p.eof() &&
+                       p.peek().span.line === p.toks[p.pos - 1]!.span.line) p.next();
+              }
+              p.match(";");
+            }
+            p.expect("}");
+            decls.push({ kind: "class", name, fields: [], methods,
+              extends: extendsName, exported: /^[A-Z]/.test(name) });
           } else {
             const type = parseGoType(p, losses);
             if (!isAlias) losses.t1("go/defined-type", `defined type ${name} bridged as alias`);
@@ -1001,20 +1131,40 @@ export const go = definePreset({
         case "strings.Contains": return a && b ? member(a, "contains", [b]) : undefined;
         case "strings.HasPrefix": return a && b ? member(a, "startsWith", [b]) : undefined;
         case "strings.HasSuffix": return a && b ? member(a, "endsWith", [b]) : undefined;
-        case "strings.ReplaceAll": return a && b && e.args[2] ? member(a, "replace", [b, e.args[2]]) : undefined;
+        case "strings.ReplaceAll": return a && b && e.args[2] ? member(a, "replaceAll", [b, e.args[2]]) : undefined;
         case "slices.Contains": return a && b ? member(a, "contains", [b]) : undefined;
-        case "append": return a ? member(a, "append", e.args.slice(1)) : undefined;
+        // Go append is a VALUE (new slice): canonical __append, not
+        // member append whose value is None/length in Python/TS
+        case "append": return a
+          ? { kind: "call", callee: { kind: "name", name: "__append" }, args: e.args }
+          : undefined;
         default: return undefined;
       }
     }));
-    return { module, losses };
+    return { module: truncIntDivLiterals(module), losses };
   },
 
   emit(module0) {
     const module = fixAppendStmts(module0, "assign-bare");
     const losses = new Losses();
     scanLosses(module, losses);
-    const flags = { fmt: false, math: false, strings: false };
+    const flags = { fmt: false, math: false, strings: false, sort: false };
+    const goMapVars = mapVarNames(module);
+    const goElemVars = new Map<string, string>();
+    const scanElem = (v: unknown): void => {
+      if (Array.isArray(v)) { v.forEach(scanElem); return; }
+      if (!v || typeof v !== "object") return;
+      const o = v as Record<string, unknown>;
+      if ((o.kind === "let" || o.kind === "const") && typeof o.name === "string") {
+        const init = (o.init ?? o.value) as Expr | undefined;
+        if (init?.kind === "array" && init.items[0])
+          goElemVars.set(o.name, inferGoType(init.items[0]));
+        const t = o.type as Type | undefined;
+        if (t?.kind === "array") goElemVars.set(o.name, goType(t.of));
+      }
+      Object.values(o).forEach(scanElem);
+    };
+    scanElem(module);
     const declared = new Set<string>();
     let stmtOpts: StmtOpts;
 
@@ -1070,13 +1220,31 @@ export const go = definePreset({
           if (e.op === "??")
             return `func() interface{} { if ${expr(e.left)} != nil { return ${expr(e.left)} }; return ${expr(e.right)} }()`;
           if (e.op === "in" || e.op === "not in") {
+            const isMap = e.right.kind === "map" ||
+              (e.right.kind === "name" && goMapVars.has(e.right.name));
+            if (isMap) {
+              const c = `func() bool { _, __ok := ${expr(e.right)}[${expr(e.left)}]; return __ok }()`;
+              return e.op === "in" ? c : `!${c}`;
+            }
+            if (e.right.kind === "array") {
+              const c = `func() bool { for _, __x := range ${expr(e.right)} { if __x == ${expr(e.left)} { return true } }; return false }()`;
+              return e.op === "in" ? c : `!${c}`;
+            }
             flags.strings = true;
             const c = `strings.Contains(${expr(e.right)}, ${expr(e.left)})`;
             return e.op === "in" ? c : `!${c}`;
           }
+          if (e.op === "instanceof")
+            return `func() bool { _, __ok := ${expr(e.left)}.(${expr(e.right)}); return __ok }()`;
           if (e.op === "is" || e.op === "is not")
             return `(${expr(e.left)} ${e.op === "is" ? "==" : "!="} ${expr(e.right)})`;
           if (e.op === ":=") return `(${expr(e.left)} = ${expr(e.right)})`;
+          if (e.op === "mod")
+            return `(((${expr(e.left)} % ${expr(e.right)}) + ${expr(e.right)}) % ${expr(e.right)})`;
+          if (e.op === ">>>")
+            return `((uint32(${expr(e.left)}) >> (uint32(${expr(e.right)}) % 32)))`;
+          if (["post++", "post--", "pre++", "pre--"].includes(e.op))
+            return `${expr(e.left)} ${e.op.endsWith("++") ? "+=" : "-="} 1`;
           const op = e.op === "//" ? "/" : e.op === "===" ? "==" : e.op === "!==" ? "!=" : e.op;
           if (op === "+=" || op === "-=") return `${expr(e.left)} ${op} ${expr(e.right)}`;
           return `(${expr(e.left)} ${op} ${expr(e.right)})`;
@@ -1084,11 +1252,24 @@ export const go = definePreset({
         case "unary": return `${e.op === "~" ? "^" : e.op}${expr(e.expr)}`;
         case "call": {
           const flat = flattenName(e.callee);
-          const args = e.args.map(expr).join(", ");
+          const args = e.args.map((a) => isSpread(a) ? `${expr(spreadArg(a))}...` : expr(a)).join(", ");
           if (flat === "print" || flat === "fmt.Println" || flat === "fmt.Print") {
             flags.fmt = true;
             return `fmt.Println(${args})`;
           }
+          if (flat === "__append" && e.args[0])
+            return `append(${expr(e.args[0])}${e.args.length > 1 ? ", " + e.args.slice(1).map((a) =>
+              isSpread(a) ? `${expr(spreadArg(a))}...` : expr(a)).join(", ") : ""})`;
+          if (flat === "__at" && e.args[0] && e.args[1])
+            return `${expr(e.args[0])}[len(${expr(e.args[0])}) + (${expr(e.args[1])})]`;
+          if (flat === "__has" && e.args[0] && e.args[1])
+            return `func() bool { _, __ok := ${expr(e.args[0])}[${expr(e.args[1])}]; return __ok }()`;
+          if (flat === "__repeat" && e.args[0] && e.args[1]) {
+            flags.strings = true;
+            return `strings.Repeat(${expr(e.args[0])}, ${expr(e.args[1])})`;
+          }
+          if (flat === "__arrayOf" && e.args[0])
+            return `make([]interface{}, ${expr(e.args[0])})`;
           if (flat === "str") { flags.fmt = true; return `fmt.Sprint(${args})`; }
           if (flat === "int") return `int64(${args})`;
           if (flat === "float") return `float64(${args})`;
@@ -1097,13 +1278,53 @@ export const go = definePreset({
             const part = (x: Expr) => x.kind === "null" ? "" : expr(x);
             return `${expr(e.args[0]!)}[${part(e.args[1]!)}:${part(e.args[2]!)}]`;
           }
+          if (flat === "sorted" && e.args[0]) {
+            const { pos, kw } = splitKwargs(e.args);
+            const rev = kw.get("reverse"), key = kw.get("key");
+            if (key && key.kind !== "null")
+              losses.t2("go/sorted-key",
+                "sorted(key=...) has no exact Go form in this subset");
+            flags.sort = true;
+            const elem = pos[0]?.kind === "array" && pos[0].items[0]
+              ? inferGoType(pos[0].items[0])
+              : pos[0]?.kind === "name"
+                ? goElemVars.get(pos[0].name) ?? "interface{}"
+                : "interface{}";
+            if (elem === "interface{}")
+              losses.t1("go/sorted", "sorted() element type unknown; result is []interface{}");
+            const less = rev?.kind === "bool" && rev.value
+              ? "__v[__j] < __v[__i]" : "__v[__i] < __v[__j]";
+            const revCheck = rev && rev.kind !== "bool"
+              ? `if ${expr(rev)} { sort.Slice(__v, func(__i, __j int) bool { return __v[__j] < __v[__i] }) } else `
+              : "";
+            return `func() []${elem} { __v := append([]${elem}{}, ${expr(pos[0]!)}...); ` +
+              `${revCheck}sort.Slice(__v, func(__i, __j int) bool { return ${less} }); return __v }()`;
+          }
+          if ((flat === "any" || flat === "all") && e.args[0]) {
+            losses.t1(`go/${flat}`, `${flat}() assumes bool elements`);
+            return flat === "any"
+              ? `func() bool { for _, __x := range ${expr(e.args[0])} { if __x { return true } }; return false }()`
+              : `func() bool { for _, __x := range ${expr(e.args[0])} { if !__x { return false } }; return true }()`;
+          }
+          if (flat === "divmod" && e.args[0] && e.args[1])
+            return `func() []int64 { __a, __b := int64(${expr(e.args[0])}), int64(${expr(e.args[1])}); ` +
+              `__r := ((__a % __b) + __b) % __b; return []int64{(__a - __r) / __b, __r} }()`;
+          if (flat === "isinstance") {
+            losses.t2("go/isinstance",
+              "isinstance() type test has no exact Go form in this subset");
+            return "false";
+          }
           if (flat?.startsWith("fmt.")) flags.fmt = true;
           if (flat?.startsWith("math.")) flags.math = true;
           if (e.callee.kind === "member") {
             const obj = expr(e.callee.object);
             const str = (fn: string, rest: string) => { flags.strings = true; return `strings.${fn}(${rest})`; };
             switch (e.callee.name) {
-              case "split": return str("Split", `${obj}, ${args}`);
+              case "split":
+                if (!e.args.length) return str("Fields", obj);
+                return e.args[1]
+                  ? str("SplitN", `${obj}, ${expr(e.args[0]!)}, int(${expr(e.args[1])}) + 1`)
+                  : str("Split", `${obj}, ${args}`);
               case "join": return str("Join", `${obj}, ${args}`);
               case "upper": return str("ToUpper", obj);
               case "lower": return str("ToLower", obj);
@@ -1112,7 +1333,8 @@ export const go = definePreset({
               case "startsWith": return str("HasPrefix", `${obj}, ${args}`);
               case "endsWith": return str("HasSuffix", `${obj}, ${args}`);
               case "replace": return str("ReplaceAll", `${obj}, ${args}`);
-              case "append": return `append(${obj}${args ? ", " + args : ""})`;
+              case "append": case "appendVoid": return `append(${obj}${args ? ", " + args : ""})`;
+              case "sortNumeric": flags.sort = true; return `sort.Slice(${obj}, func(__i, __j int) bool { return ${obj}[__i] < ${obj}[__j] })`;
               case "toString": flags.fmt = true; return `fmt.Sprint(${obj})`;
               case "map": case "filter": case "find": case "some": case "every": {
                 losses.t1("go/iterator", `${e.callee.name} lowered to loop IIFE`);
@@ -1156,7 +1378,7 @@ export const go = definePreset({
         case "lambda": {
           const saved = new Set(declared);
           e.params.forEach((x) => declared.add(x.name));
-          const params = e.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ");
+          const params = e.params.map((x) => `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`).join(", ");
           const ret = e.ret && e.ret.kind !== "void" ? ` ${goType(e.ret)}` : "";
           const body = Array.isArray(e.body)
             ? (e.body.length ? `\n${indent(stmtsStr(e.body, stmtOpts))}\n` : "")
@@ -1169,7 +1391,7 @@ export const go = definePreset({
           losses.t1("go/new", `new ${name}(...) bridged as &${name}{...} composite literal`);
           return e.fields?.length
             ? `&${name}{${e.fields.map((f, i) => `${f}: ${expr(e.args[i]!)}`).join(", ")}}`
-            : `&${name}{${e.args.map(expr).join(", ")}}`;
+            : `&${name}{${e.args.map((a) => isSpread(a) ? expr(spreadArg(a)) : expr(a)).join(", ")}}`;
         }
         case "await": return expr(e.expr);
         case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;
@@ -1235,7 +1457,48 @@ export const go = definePreset({
     };
 
     // split _main fragments merge into one main (never two)
-    const decls = mergeMainDecls(module.decls);
+    // Nested-decl markers -> Go local declarations (core generic marker
+    // rendering is not Go syntax and must not leak).
+    const lowerMarkers = (ss: Stmt[]): Stmt[] => ss.flatMap((s): Stmt[] => {
+      const rec = (b: Stmt[]) => lowerMarkers(b);
+      switch (s.kind) {
+        case "expr": {
+          const mk = markerInfo(s.expr);
+          if (!mk) return [s];
+          losses.t1(`go/nested-${mk.kind}`,
+            `nested ${mk.kind} ${mk.name} lowered to local declarations`);
+          if (mk.kind === "enum")
+            return mk.variants.map((v, i) => ({ kind: "let" as const,
+              name: v.name, mutable: false,
+              init: v.value.kind !== "null" ? v.value
+                : { kind: "int" as const, value: i } }));
+          return [
+            { kind: "comment", text: `${mk.kind} ${mk.name}${mk.extends ? ` extends ${mk.extends}` : ""}` },
+            ...mk.methods.map((m) => ({ kind: "let" as const,
+              name: `${mk.name}_${m.name}`, mutable: false,
+              init: { ...m.lambda, body: Array.isArray(m.lambda.body) &&
+                !m.lambda.body.length
+                ? [{ kind: "throw" as const,
+                    value: { kind: "string" as const, value: "not implemented" } }]
+                : m.lambda.body } })),
+          ];
+        }
+        case "if": return [{ ...s, then: rec(s.then),
+          else: s.else ? rec(s.else) : undefined }];
+        case "while": case "forRange": case "forEach": case "forC":
+          return [{ ...s, body: rec(s.body) }];
+        case "try": return [{ ...s, body: rec(s.body),
+          catchBody: s.catchBody ? rec(s.catchBody) : undefined,
+          catches: s.catches?.map((c) => ({ ...c, body: rec(c.body) })),
+          finallyBody: s.finallyBody ? rec(s.finallyBody) : undefined }];
+        default: return [s];
+      }
+    });
+    const decls = mergeMainDecls(module.decls).map((d) =>
+      d.kind === "fn" ? { ...d, body: lowerMarkers(d.body) }
+      : d.kind === "class" ? { ...d, methods: d.methods.map((m) =>
+          ({ ...m, body: lowerMarkers(m.body) })) }
+      : d);
 
     const imports: { source: string; alias?: string; names?: string[] }[] = [];
     const out: string[] = [];
@@ -1250,7 +1513,7 @@ export const go = definePreset({
           d.params.forEach((x) => declared.add(x.name));
           const params = d.params.map((x) => {
             if (x.default) losses.t1("go/default-param", `default value for ${x.name} dropped; Go has no default parameters`);
-            return `${x.name} ${goType(x.type)}`;
+            return `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`;
           }).join(", ");
           const ret = d.ret && d.ret.kind !== "void" ? ` ${goType(d.ret)}` : "";
           const name = d.name === "_main" ? "main" : d.name;
@@ -1266,6 +1529,16 @@ export const go = definePreset({
             : `type ${d.name} struct{}`);
           break;
         case "class": {
+          if (isInterfaceClass(d)) {
+            const members = [
+              ...(d.extends ? [`\t${d.extends}`] : []),
+              ...d.methods.map((m) => `\t${m.name}(${m.params.map((x) => `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`).join(", ")})${m.ret && m.ret.kind !== "void" ? " " + goType(m.ret) : ""}`),
+            ];
+            out.push(`type ${d.name} interface {\n${members.join("\n")}\n}`);
+            break;
+          }
+          if (d.methods.some((m) => m.async))
+            losses.t1("go/async", "async method emitted as plain method; goroutine model is native-only");
           const tp = d.typeParams?.length ? `[${d.typeParams.map((t) => `${t} any`).join(", ")}]` : "";
           out.push(d.fields.length
             ? `type ${d.name}${tp} struct {\n${d.fields.map((f) => `\t${f.name} ${goType(f.type)}`).join("\n")}\n}`
@@ -1273,10 +1546,10 @@ export const go = definePreset({
           for (const m of d.methods) {
             if (m.isConstructor) {
               losses.t1("go/constructor", `constructor of ${d.name} bridged as New${d.name} factory`);
-              const params = m.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ");
+              const params = m.params.map((x) => `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`).join(", ");
               out.push(`func New${d.name}(${params}) *${d.name} {\n${indent(`this := &${d.name}{}\n${stmtsStr(m.body, stmtOpts)}\nreturn this`)}\n}`);
             } else {
-              const params = m.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ");
+              const params = m.params.map((x) => `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`).join(", ");
               const ret = m.ret && m.ret.kind !== "void" ? ` ${goType(m.ret)}` : "";
               out.push(`func (this *${d.name}) ${m.name}(${params})${ret} {\n${indent(stmtsStr(m.body, stmtOpts))}\n}`);
             }
@@ -1308,6 +1581,7 @@ export const go = definePreset({
     if (flags.fmt && !imports.some((x) => x.source === "fmt")) imports.push({ source: "fmt" });
     if (flags.math && !imports.some((x) => x.source === "math")) imports.push({ source: "math" });
     if (flags.strings && !imports.some((x) => x.source === "strings")) imports.push({ source: "strings" });
+    if (flags.sort && !imports.some((x) => x.source === "sort")) imports.push({ source: "sort" });
     const importLines: string[] = [];
     const dropped: string[] = [];
     for (const imp of imports) {

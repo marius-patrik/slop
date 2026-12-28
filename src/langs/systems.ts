@@ -6,7 +6,10 @@
 // (+= -= *= /=), if/else, while, forRange, forEach, forC, break/continue,
 // calls, print/len (IR-neutral), literals, array/map/index/member, binary/
 // unary, interpolation, lambda (where the language has one), const, import,
-// struct/enum/alias (where idiomatic), comments, top-level stmts (_main).
+// struct/enum/alias (where idiomatic), comments, top-level stmts (_main),
+// case/switch/match (lowered to if/else chains; C-style fallthrough is
+// duplicated exactly, T1), try/catch/finally + throw/raise where the
+// language has them (emit to a language without them is a named T2).
 //
 // Never silent: anything outside the subset is a T2 loss entry (refusal),
 // anything bridged with a semantic delta is T1. Native decls from other
@@ -39,6 +42,47 @@ function scanT2(src: string, lang: string, losses: Losses,
   const code = stripStrings(src);
   for (const [re, construct, message] of rules)
     if (re.test(code)) t2(losses, `${lang}/${construct}`, message);
+}
+
+/** One case/switch/match arm; cond null = default/else/others arm. */
+export type CaseArm = { cond: Expr | null; body: Stmt[] };
+export const eqCond = (scrut: Expr, label: Expr): Expr =>
+  ({ kind: "binary", op: "==", left: scrut, right: label });
+export const orConds = (conds: Expr[]): Expr =>
+  conds.reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b } as Expr));
+export const rangeCond = (scrut: Expr, lo: Expr, hi: Expr): Expr =>
+  ({ kind: "binary", op: "&&",
+    left: { kind: "binary", op: ">=", left: scrut, right: lo },
+    right: { kind: "binary", op: "<=", left: scrut, right: hi } });
+/** Arms -> nested if/else. Default arm is the final else wherever it sat. */
+export function caseChain(arms: CaseArm[]): Stmt[] {
+  const def = arms.find((a) => a.cond === null);
+  const rest = arms.filter((a) => a.cond !== null);
+  const build = (i: number): Stmt[] => {
+    if (i >= rest.length) return def ? def.body : [];
+    const arm = rest[i]!;
+    const els = build(i + 1);
+    return [{ kind: "if", cond: arm.cond!, then: arm.body,
+      else: els.length ? els : undefined }];
+  };
+  return build(0);
+}
+/** C-style fallthrough: each arm body gains following arms until a
+ * break-terminated arm (breaks stripped; return/continue also stop). */
+export function fallthroughArms(arms: CaseArm[]): CaseArm[] {
+  const stops = (body: Stmt[]) => {
+    const last = body[body.length - 1];
+    return last !== undefined && ["break", "return", "continue", "throw"].includes(last.kind);
+  };
+  return arms.map((arm, i) => {
+    if (stops(arm.body)) return { ...arm, body: arm.body.filter((x) => x.kind !== "break") };
+    const body = [...arm.body];
+    for (let j = i + 1; j < arms.length; j++) {
+      body.push(...arms[j]!.body.filter((x) => x.kind !== "break"));
+      if (stops(arms[j]!.body)) break;
+    }
+    return { ...arm, body };
+  });
 }
 
 /** Blank out string contents (keep quotes/newlines) for safe regex scans. */
@@ -160,6 +204,13 @@ function walkStmts(ss: Stmt[], fn: (e: Expr) => void) {
         if (s.cond) walkExpr(s.cond, fn);
         if (s.step) walkStmts([s.step], fn);
         walkStmts(s.body, fn); break;
+      case "try":
+        walkStmts(s.body, fn);
+        if (s.catchBody) walkStmts(s.catchBody, fn);
+        s.catches?.forEach((c) => walkStmts(c.body, fn));
+        if (s.finallyBody) walkStmts(s.finallyBody, fn);
+        break;
+      case "throw": if (s.value) walkExpr(s.value, fn); break;
       default: break;
     }
   }
@@ -176,6 +227,7 @@ function emitGate(m: Module, lang: string, losses: Losses, opts: {
   lambda?: boolean; map?: boolean; await?: boolean; async?: boolean;
   struct?: boolean; enum?: boolean; alias?: boolean; import?: boolean;
   continueKw?: boolean; breakKw?: boolean;
+  try?: boolean; throw?: boolean;
 }) {
   walkModule(m, (e) => {
     if (e.kind === "lambda" && !opts.lambda)
@@ -195,9 +247,19 @@ function emitGate(m: Module, lang: string, losses: Losses, opts: {
         t2(losses, `${lang}/break`, "no break statement; restructure the loop");
       if (s.kind === "native")
         t2(losses, `native/${s.lang}`, `native block cannot emit as ${lang}`);
+      if (s.kind === "try" && !opts.try)
+        t2(losses, `${lang}/try`, "try/catch has no form in this subset");
+      if (s.kind === "throw" && !opts.throw)
+        t2(losses, `${lang}/throw`, "throw/raise has no form in this subset");
       if (s.kind === "if") { stmtGate(s.then); if (s.else) stmtGate(s.else); }
       if (s.kind === "while" || s.kind === "forRange" || s.kind === "forEach" || s.kind === "forC")
         stmtGate(s.body);
+      if (s.kind === "try") {
+        stmtGate(s.body);
+        if (s.catchBody) stmtGate(s.catchBody);
+        s.catches?.forEach((c) => stmtGate(c.body));
+        if (s.finallyBody) stmtGate(s.finallyBody);
+      }
     }
   };
   for (const d of m.decls) {
@@ -294,6 +356,8 @@ function bodyEnv(params: Param[], body: Stmt[], sigs: Map<string, Extract<Decl, 
       }
       if (s.kind === "if") { scan(s.then); if (s.else) scan(s.else); }
       if (s.kind === "while" || s.kind === "forC") scan(s.body);
+      if (s.kind === "try") { scan(s.body); if (s.catchBody) scan(s.catchBody);
+        s.catches?.forEach((c) => scan(c.body)); if (s.finallyBody) scan(s.finallyBody); }
     }
   };
   scan(body);
@@ -330,6 +394,8 @@ function collectVars(body: Stmt[], sigs: Map<string, Extract<Decl, { kind: "fn" 
       if (s.kind === "if") { scan(s.then); if (s.else) scan(s.else); }
       if (s.kind === "while" || s.kind === "forRange" || s.kind === "forEach" || s.kind === "forC")
         scan(s.body);
+      if (s.kind === "try") { scan(s.body); if (s.catchBody) scan(s.catchBody);
+        s.catches?.forEach((c) => scan(c.body)); if (s.finallyBody) scan(s.finallyBody); }
     }
   };
   scan(body);
@@ -347,6 +413,8 @@ function retType(d: Extract<Decl, { kind: "fn" }>,
       if (s.kind === "if") { scan(s.then); if (s.else) scan(s.else); }
       if (s.kind === "while" || s.kind === "forRange" || s.kind === "forEach" || s.kind === "forC")
         scan(s.body);
+      if (s.kind === "try") { scan(s.body); if (s.catchBody) scan(s.catchBody);
+        s.catches?.forEach((c) => scan(c.body)); if (s.finallyBody) scan(s.finallyBody); }
     }
   };
   scan(d.body);
@@ -368,6 +436,11 @@ function mapModuleExprs(m: Module, fn: (e: Expr) => Expr): Module {
       case "forRange": return { ...s, from: fix(s.from), to: fix(s.to), body: fixStmts(s.body) };
       case "forEach": return { ...s, iter: fix(s.iter), body: fixStmts(s.body) };
       case "forC": return { ...s, body: fixStmts(s.body) };
+      case "try": return { ...s, body: fixStmts(s.body),
+        catchBody: s.catchBody ? fixStmts(s.catchBody) : undefined,
+        catches: s.catches?.map((c) => ({ ...c, body: fixStmts(c.body) })),
+        finallyBody: s.finallyBody ? fixStmts(s.finallyBody) : undefined };
+      case "throw": return { ...s, value: s.value ? fix(s.value) : undefined };
       default: return s;
     }
   });
@@ -448,6 +521,11 @@ function prepModule(m: Module): Module {
           break;
         }
         case "forC": out.push({ ...s, body: stmts(s.body, [...scopes, scope]) }); break;
+        case "try": out.push({ ...s, body: stmts(s.body, [...scopes, scope]),
+          catchBody: s.catchBody ? stmts(s.catchBody, [...scopes, scope]) : undefined,
+          catches: s.catches?.map((c) => ({ ...c, body: stmts(c.body, [...scopes, scope]) })),
+          finallyBody: s.finallyBody ? stmts(s.finallyBody, [...scopes, scope]) : undefined }); break;
+        case "throw": out.push({ ...s, value: s.value ? clean(s.value) : undefined }); break;
         default: out.push(s);
       }
     }
@@ -568,7 +646,21 @@ export function emitExpr(e: Expr, cfg: ExprCfg): string {
     case "binary": {
       const over = cfg.binary?.(e, self);
       if (over !== null && over !== undefined) return over;
-      const op = cfg.op?.[e.op] ?? e.op;
+
+        if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+        if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
+        if (e.op === "mod" && !cfg.op?.["mod"]) {
+          const pct = cfg.op?.["%"] ?? "%";
+          const a = self(e.left), b = self(e.right);
+          return `((${a} ${pct} ${b}) + ${b}) ${pct} ${b}`;
+        }
+        if (e.op === ">>>" && !cfg.op?.[">>>"]) {
+          const pct = cfg.op?.["%"] ?? "%";
+          const shr = cfg.op?.[">>"] ?? ">>";
+          const a = self(e.left), b = self(e.right);
+          return `((((${a} ${pct} 4294967296) + 4294967296) ${pct} 4294967296) ${shr} (${b} ${pct} 32))`;
+        }
+      const op = cfg.op?.[e.op] ?? (e.op === ":=" ? "=" : e.op);
       return `(${self(e.left)} ${op} ${self(e.right)})`;
     }
     case "unary": {
@@ -618,6 +710,9 @@ export type StmtCfg = {
   forEach: (s: Extract<Stmt, { kind: "forEach" }>, body: string) => string;
   forC?: (s: Extract<Stmt, { kind: "forC" }>, body: string) => string;
   breakKw?: string; continueKw?: string;
+  /** try/catch/finally form; absent = comment placeholder (gate names T2) */
+  tryStmt?: (s: Extract<Stmt, { kind: "try" }>, body: (ss: Stmt[]) => string) => string;
+  throwStmt?: (s: Extract<Stmt, { kind: "throw" }>) => string;
   /** transform a whole stmt list (hoisted-decl langs turn let into assign) */
   mapStmts?: (ss: Stmt[]) => Stmt[];
 };
@@ -655,6 +750,12 @@ export function emitStmt(s: Stmt, cfg: StmtCfg): string {
     }
     case "break": return `${cfg.breakKw ?? "break"}${semi}`;
     case "continue": return `${cfg.continueKw ?? "continue"}${semi}`;
+    case "try":
+      return cfg.tryStmt ? cfg.tryStmt(s, body)
+        : cfg.comment("slop T2 try/catch (no form in this subset)");
+    case "throw":
+      return cfg.throwStmt ? cfg.throwStmt(s)
+        : cfg.comment("slop T2 throw (no form in this subset)");
     case "comment": return cfg.comment(s.text);
     case "native": return cfg.comment(`slop T2 native ${s.lang}: ${s.source}`);
   }
@@ -672,6 +773,10 @@ function letsToAssign(ss: Stmt[]): Stmt[] {
       case "while": case "forRange": case "forEach":
         return { ...s, body: letsToAssign(s.body) } as Stmt;
       case "forC": return { ...s, body: letsToAssign(s.body) };
+      case "try": return { ...s, body: letsToAssign(s.body),
+        catchBody: s.catchBody ? letsToAssign(s.catchBody) : undefined,
+        catches: s.catches?.map((c) => ({ ...c, body: letsToAssign(c.body) })),
+        finallyBody: s.finallyBody ? letsToAssign(s.finallyBody) : undefined };
       default: return s;
     }
   }).filter((s) => !(s.kind === "comment" && s.text.startsWith("decl ")));
@@ -686,6 +791,14 @@ function braceStmts(cfg: Partial<StmtCfg> & Pick<StmtCfg, "expr" | "comment" | "
     whileStmt: (c, b) => `while (${c}) {\n${indent(b)}\n}`,
     forRange: (s, b) => `for (int ${s.name} = ${cfg.expr(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${cfg.expr(s.to)}; ${s.name}++) {\n${indent(b)}\n}`,
     forEach: (s, b) => `foreach (${s.name}; ${cfg.expr(s.iter)}) {\n${indent(b)}\n}`,
+    tryStmt: (s, body) => {
+      const catches = s.catches?.length ? s.catches
+        : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+      return `try {\n${indent(body(s.body))}\n}` +
+        catches.map((c) => ` catch (${c.type ?? "Exception"} ${c.name ?? "e"}) {\n${indent(body(c.body))}\n}`).join("") +
+        (s.finallyBody ? ` finally {\n${indent(body(s.finallyBody))}\n}` : "");
+    },
+    throwStmt: (s) => `throw${s.value ? " " + cfg.expr(s.value) : ""}${semi}`,
     ...cfg,
   } as StmtCfg;
 }
@@ -914,7 +1027,12 @@ function parseParamsG(p: Parser, style: "name-type" | "type-name" | "name-type-s
       "Optional", "mut", "static", "nonatomic"].includes(p.peek().value)) p.next();
     if (p.is(")")) break;
     let name: string, type: Type | undefined;
-    if (style === "type-name") {
+    if (style === "type-name" && p.peek().kind === "ident" &&
+        [",", ")", "="].includes(p.peek(1).value) &&
+        !(p.peek().value in typeOpts.kinds)) {
+      // untyped param: Groovy `def f(x)` — name only, no type word
+      name = p.ident();
+    } else if (style === "type-name") {
       type = parseTypeG(p, typeOpts);
       name = p.ident();
       if (p.is("[") && p.peek(1).value === "]") { p.next(); p.next(); type = T.array(type); }
@@ -974,7 +1092,6 @@ function nimLift(source: string) {
   scanT2(source, "nim", losses, [
     [/\b(template|macro)\s+\w+/, "macro", "template/macro definitions are native-only"],
     [/\biterator\s+\w+/, "iterator", "iterators are native-only in this subset"],
-    [/\bcase\b[\s\S]*?\bof\b/, "case", "case/of is native-only in this subset"],
     [/\b(asm|emit)\b/, "emit", "asm/emit blocks are native-only"],
     [/\bptr\b|\baddr\b|\bunsafeAddr\b/, "pointer", "raw pointers are native-only"],
   ]);
@@ -1051,6 +1168,71 @@ function nimLift(source: string) {
       if (p.is("elif")) els = [stmt(known)!];
       else if (p.match("else")) els = suite(new Set(known));
       return { kind: "if", cond, then, else: els };
+    }
+    if (t.value === "case") {
+      p.next(); const scrut = expr(p);
+      p.skipNewlines();
+      const indented = p.peek().kind === "indent";
+      if (indented) p.next();
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipNewlines();
+        if (p.peek().kind === "dedent" || p.eof()) break;
+        if (p.match("of")) {
+          const conds: Expr[] = [];
+          for (;;) {
+            const lo = expr(p);
+            if (p.is("..")) {
+              p.next();
+              conds.push(rangeCond(scrut, lo, expr(p)));
+            } else conds.push(eqCond(scrut, lo));
+            if (!p.match(",")) break;
+          }
+          arms.push({ cond: orConds(conds), body: suite(new Set(known)) });
+          continue;
+        }
+        if (p.match("else")) {
+          arms.push({ cond: null, body: suite(new Set(known)) });
+          continue;
+        }
+        break;
+      }
+      if (indented && p.peek().kind === "dedent") p.next();
+      t1(losses, "nim/case", "case/of lowered to if/else chain");
+      const chain = caseChain(arms);
+      if (chain.length > 1) pending.push(...chain.slice(1));
+      return chain[0] ?? { kind: "comment", text: "empty case" };
+    }
+    if (t.value === "try") {
+      p.next();
+      const body = suite(new Set(known));
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      let finallyBody: Stmt[] | undefined;
+      for (;;) {
+        p.skipNewlines();
+        if (p.match("except")) {
+          const types: string[] = [];
+          while (!p.is(":") && p.peek().kind !== "newline" && !p.eof()) {
+            if (p.peek().kind === "ident") types.push(p.next().value);
+            else p.next();
+          }
+          catches.push({ type: types.join(", ") || undefined,
+            body: suite(new Set(known)) });
+          continue;
+        }
+        if (p.match("finally")) { finallyBody = suite(new Set(known)); continue; }
+        break;
+      }
+      return { kind: "try", body, catchName: catches[0]?.name,
+        catchType: catches[0]?.type, catchBody: catches[0]?.body,
+        catches: catches.length > 1 ? catches : undefined, finallyBody };
+    }
+    if (t.value === "raise") {
+      p.next();
+      const v = p.peek().kind === "newline" || p.peek().kind === "dedent" || p.eof()
+        ? undefined : expr(p);
+      p.skipNewlines();
+      return { kind: "throw", value: v };
     }
     if (t.value === "while") { p.next(); const cond = expr(p); return { kind: "while", cond, body: suite(new Set(known)) }; }
     if (t.value === "for") {
@@ -1134,6 +1316,10 @@ function nimLift(source: string) {
     }
     if (s.kind === "if") return { ...s, then: fixRanges(s.then), else: s.else ? fixRanges(s.else) : undefined };
     if (s.kind === "while") return { ...s, body: fixRanges(s.body) };
+    if (s.kind === "try") return { ...s, body: fixRanges(s.body),
+      catchBody: s.catchBody ? fixRanges(s.catchBody) : undefined,
+      catches: s.catches?.map((c) => ({ ...c, body: fixRanges(c.body) })),
+      finallyBody: s.finallyBody ? fixRanges(s.finallyBody) : undefined };
     return s;
   });
 
@@ -1257,7 +1443,7 @@ function nimLift(source: string) {
 function nimEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "nim", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "nim", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const needsTables = JSON.stringify(module).includes('"kind":"map"');
   const exprCfg = (env: Env): ExprCfg => ({
@@ -1300,6 +1486,14 @@ function nimEmit(module: Module) {
       whileStmt: (c, b) => `while ${c}:\n${indent(b || "discard")}`,
       forRange: (s, b) => `for ${s.name} in ${expr(s.from)} ${s.inclusive ? ".." : "..<"} ${expr(s.to)}:\n${indent(b || "discard")}`,
       forEach: (s, b) => `for ${s.name} in ${expr(s.iter)}:\n${indent(b || "discard")}`,
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `try:\n${indent(body(s.body) || "discard")}` +
+          catches.map((c) => `\nexcept${c.type ? " " + c.type : ""}:\n${indent(body(c.body) || "discard")}`).join("") +
+          (s.finallyBody ? `\nfinally:\n${indent(body(s.finallyBody) || "discard")}` : "");
+      },
+      throwStmt: (s) => `raise${s.value ? " " + expr(s.value) : ""}`,
     };
   };
   const out: string[] = [];
@@ -1361,7 +1555,6 @@ function crystalLift(source: string) {
     [/\bspawn\b|\bChannel\b/, "fiber", "spawn/Channel concurrency is native-only in this subset"],
     [/\bpointerof\b|\bPointer\b/, "pointer", "raw pointers are native-only"],
     [/(?<![\w.:\"]):[a-z_]\w*(?![\w])/, "symbol", "symbols are native-only in this subset"],
-    [/\bcase\b[\s\S]*?\bwhen\b/, "case", "case/when is native-only in this subset"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = commentsToSlash(source.replace(/^#!.*$/m, ""), ["#"]);
@@ -1437,7 +1630,7 @@ function crystalLift(source: string) {
     }
     return e;
   };
-  const ENDS = ["end", "else", "elsif"];
+  const ENDS = ["end", "else", "elsif", "when", "rescue", "ensure"];
 
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
@@ -1489,6 +1682,95 @@ function crystalLift(source: string) {
       const body = block(new Set(known));
       p.expect("end");
       return { kind: "while", cond: { kind: "bool", value: true }, body };
+    }
+    if (t.value === "case") {
+      p.next();
+      // case scrut / case (bare, when conds are booleans)
+      const scrut = p.is("when") ? undefined : expr(p);
+      const arms: CaseArm[] = [];
+      let typeArm = false;
+      for (;;) {
+        p.skipSemis();
+        if (p.match("when")) {
+          const conds: Expr[] = [];
+          for (;;) {
+            const label = expr(p);
+            if (!scrut) conds.push(label);
+            else if (label.kind === "binary" && (label.op === ".." || label.op === "..."))
+              conds.push(label.op === ".."
+                ? rangeCond(scrut, label.left, label.right)
+                : { kind: "binary", op: "&&",
+                    left: { kind: "binary", op: ">=", left: scrut, right: label.left },
+                    right: { kind: "binary", op: "<", left: scrut, right: label.right } });
+            else if (label.kind === "name" && /^[A-Z]/.test(label.name)) {
+              typeArm = true; conds.push(eqCond(scrut, label));
+            } else conds.push(eqCond(scrut, label));
+            if (!p.match(",")) break;
+          }
+          p.match("then");
+          arms.push({ cond: orConds(conds), body: block(new Set(known)) });
+          continue;
+        }
+        if (p.match("else")) {
+          arms.push({ cond: null, body: block(new Set(known)) });
+          continue;
+        }
+        break;
+      }
+      p.expect("end");
+      if (typeArm) {
+        t2(losses, "crystal/case-type",
+          "case/when Type (type dispatch) is native-only in this subset");
+        return { kind: "native", source: "case/when Type", lang: "crystal" };
+      }
+      t1(losses, "crystal/case", "case/when lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty case" };
+    }
+    if (t.value === "begin") {
+      p.next();
+      const body = block(new Set(known));
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      let finallyBody: Stmt[] | undefined;
+      for (;;) {
+        p.skipSemis();
+        const rescueLine = p.peek().span.line;
+        if (p.match("rescue")) {
+          // rescue / rescue ex / rescue ex : Type / rescue Type / rescue A | B
+          let cname: string | undefined, ctype: string | undefined;
+          if (p.peek().kind === "ident" && !ENDS.includes(p.peek().value) &&
+              p.peek().span.line === rescueLine) {
+            const first = p.ident();
+            if (p.match(":")) { cname = first; ctype = p.ident(); }
+            else if (/^[A-Z]/.test(first)) ctype = first;
+            else cname = first;
+          }
+          while (p.match("|")) {
+            const extra = p.ident();
+            ctype = ctype ? `${ctype} | ${extra}` : extra;
+          }
+          catches.push({ name: cname, type: ctype, body: block(new Set(known)) });
+          continue;
+        }
+        if (p.match("else")) {
+          t2(losses, "crystal/begin-else",
+            "begin/else (no-exception clause) is native-only in this subset");
+          block(new Set(known));
+          continue;
+        }
+        if (p.match("ensure")) { finallyBody = block(new Set(known)); continue; }
+        break;
+      }
+      p.expect("end");
+      return { kind: "try", body, catchName: catches[0]?.name,
+        catchType: catches[0]?.type, catchBody: catches[0]?.body,
+        catches: catches.length > 1 ? catches : undefined, finallyBody };
+    }
+    if (t.value === "raise") {
+      p.next();
+      const v = p.peek().span.line === t.span.line && !ENDS.includes(p.peek().value)
+        ? expr(p) : undefined;
+      return { kind: "throw", value: v };
     }
     if (t.value === "break") { p.next(); return { kind: "break" }; }
     if (t.value === "next") { p.next(); return { kind: "continue" }; }
@@ -1555,7 +1837,29 @@ function crystalLift(source: string) {
       const params = p.is("(") ? parseParamsG(p, "name-type", crystalTypeOpts(losses)) : [];
       const ret = p.match(":") ? parseTypeG(p, crystalTypeOpts(losses)) : undefined;
       const known = new Set(params.map((x) => x.name));
-      const body = block(known);
+      let body = block(known);
+      if (p.is("rescue") || p.is("ensure")) {
+        // def-level rescue/ensure wraps the whole body (implicit begin)
+        const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+        let finallyBody: Stmt[] | undefined;
+        for (;;) {
+          p.skipSemis();
+          if (p.match("rescue")) {
+            let cname: string | undefined, ctype: string | undefined;
+            if (p.peek().kind === "ident" && !ENDS.includes(p.peek().value)) {
+              const first = p.ident();
+              if (/^[A-Z]/.test(first)) ctype = first; else cname = first;
+            }
+            catches.push({ name: cname, type: ctype, body: block(new Set(known)) });
+            continue;
+          }
+          if (p.match("ensure")) { finallyBody = block(new Set(known)); continue; }
+          break;
+        }
+        body = [{ kind: "try", body, catchName: catches[0]?.name,
+          catchType: catches[0]?.type, catchBody: catches[0]?.body,
+          catches: catches.length > 1 ? catches : undefined, finallyBody }];
+      }
       p.expect("end");
       decls.push({ kind: "fn", name, params, ret, body, exported: true });
     } else if (p.is("struct") || p.is("class") || p.is("record")) {
@@ -1638,7 +1942,7 @@ function crystalLift(source: string) {
 function crystalEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "crystal", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "crystal", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   let immutableNoted = false;
   const exprCfg = (env: Env): ExprCfg => ({
@@ -1687,6 +1991,14 @@ function crystalEmit(module: Module) {
       forRange: (s, b) => `(${expr(s.from)}${s.inclusive ? ".." : "..."}${expr(s.to)}).each do |${s.name}|\n${indent(b)}\nend`,
       forEach: (s, b) => `${expr(s.iter)}.each do |${s.name}|\n${indent(b)}\nend`,
       continueKw: "next",
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `begin\n${indent(body(s.body))}` +
+          catches.map((c) => `\nrescue${c.name ? " " + c.name : ""}${c.type ? " : " + c.type : ""}\n${indent(body(c.body))}`).join("") +
+          (s.finallyBody ? `\nensure\n${indent(body(s.finallyBody))}` : "") + `\nend`;
+      },
+      throwStmt: (s) => `raise${s.value ? " " + expr(s.value) : ""}`,
     };
   };
   const out: string[] = [];
@@ -1814,6 +2126,103 @@ function braceStmt(p: Parser, cfg: BraceCfg, known: Set<string>): Stmt | null {
       return { kind: "forRange", name: init.name, from: init.init, to: cond.right,
         inclusive: cond.op === "<=", body };
     return { kind: "forC", init, cond, step, body };
+  }
+  if (t.value === "switch") {
+    // switch (scrut) { case a: case b: stmts; break; default: stmts }
+    // D also: case a: .. case b: (range). Fallthrough duplicated exactly.
+    p.next(); p.expect("(");
+    const scrut = cfg.expr(p); p.expect(")");
+    p.expect("{");
+    const arms: CaseArm[] = [];
+    let pendingConds: Expr[] = [];
+    let pendingDefault = false;
+    const flushEmpty = () => {
+      if (pendingConds.length || pendingDefault) {
+        arms.push({ cond: pendingDefault ? null : orConds(pendingConds), body: [] });
+        pendingConds = []; pendingDefault = false;
+      }
+    };
+    while (!p.is("}") && !p.eof()) {
+      p.skipSemis();
+      if (p.is("}")) break;
+      if (p.is("case") || p.is("default")) {
+        const isDef = p.is("default");
+        p.next();
+        if (isDef) { p.expect(":"); pendingDefault = true; }
+        else {
+          const lo = cfg.expr(p);
+          if (p.is("..")) { // D range case: case 1: .. case 3:
+            p.next(); p.expect("case");
+            const hi = cfg.expr(p); p.expect(":");
+            pendingConds.push(rangeCond(scrut, lo, hi));
+          } else {
+            p.expect(":");
+            pendingConds.push(eqCond(scrut, lo));
+          }
+        }
+        // another label immediately? empty arm shares next body via
+        // fallthrough duplication; keep collecting labels into one arm
+        p.skipSemis();
+        if (p.is("case") || p.is("default") || p.is("}")) continue;
+        const body: Stmt[] = [];
+        while (!p.is("case") && !p.is("default") && !p.is("}") && !p.eof()) {
+          const st = braceStmt(p, cfg, new Set(known));
+          if (st) body.push(st);
+          p.skipSemis();
+        }
+        arms.push({ cond: pendingDefault ? null : orConds(pendingConds), body });
+        pendingConds = []; pendingDefault = false;
+        continue;
+      }
+      // statement before first label: dead in C-family; keep, named T1
+      t1(cfg.losses, `${cfg.lang}/switch-prelude`,
+        "statements before first case label kept before the chain");
+      const st = braceStmt(p, cfg, new Set(known));
+      if (st) arms.unshift({ cond: { kind: "bool", value: true }, body: [st] });
+    }
+    flushEmpty();
+    p.expect("}");
+    t1(cfg.losses, `${cfg.lang}/switch`,
+      "switch lowered to if/else chain; fallthrough duplicated");
+    const chain = caseChain(fallthroughArms(arms));
+    return chain[0] ?? { kind: "comment", text: "empty switch" };
+  }
+  if (t.value === "try") {
+    p.next();
+    const body = braceBlock(p, cfg, new Set(known));
+    const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+    let finallyBody: Stmt[] | undefined;
+    for (;;) {
+      p.skipSemis();
+      if (p.match("catch")) {
+        let cname: string | undefined, ctype: string | undefined;
+        if (p.match("(")) {
+          // (Type name) / (name) / (Type) — last ident is the name when 2+
+          const words: string[] = [];
+          while (!p.is(")") && !p.eof()) {
+            if (p.peek().kind === "ident") words.push(p.next().value);
+            else p.next();
+          }
+          p.expect(")");
+          if (words.length >= 2) { ctype = words.slice(0, -1).join(" "); cname = words[words.length - 1]; }
+          else if (words.length === 1) ctype = words[0];
+        }
+        catches.push({ name: cname, type: ctype, body: braceBlock(p, cfg, new Set(known)) });
+        continue;
+      }
+      if (p.match("finally")) { finallyBody = braceBlock(p, cfg, new Set(known)); continue; }
+      break;
+    }
+    return { kind: "try", body,
+      catchName: catches[0]?.name, catchType: catches[0]?.type,
+      catchBody: catches[0]?.body,
+      catches: catches.length > 1 ? catches : undefined, finallyBody };
+  }
+  if (t.value === "throw") {
+    p.next();
+    const v = p.is(";") || p.is("}") ? undefined : cfg.expr(p);
+    p.skipSemis();
+    return { kind: "throw", value: v };
   }
   if (t.value === "return") {
     p.next();
@@ -2108,16 +2517,7 @@ function dLift(source: string) {
       }
       return null;
     },
-    extraStmt: (pp) => {
-      if (pp.is("switch")) {
-        t2(losses, "d/switch", "switch is native-only in this subset");
-        pp.next();
-        if (pp.is("(")) skipBalanced(pp, "(", ")");
-        if (pp.is("{")) skipBalanced(pp, "{", "}");
-        return { kind: "comment", text: "slop T2 d/switch" };
-      }
-      return undefined;
-    },
+    extraStmt: () => undefined,
   };
   // ~ concat: rewrite token ~ between operands to + (T1 once)
   let concatNoted = false;
@@ -2149,7 +2549,7 @@ function fixMemberCalls(m: Module, _map: Record<string, string | null>,
 function dEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "d", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "d", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const { main, userMain } = splitModule(module);
   const exprCfg = (env: Env): ExprCfg => ({
@@ -2325,12 +2725,39 @@ function vLift(source: string) {
         void condSave;
         return null;
       }
-      if (pp.is("match")) {
-        t2(losses, "v/match", "match is native-only in this subset");
-        pp.next();
-        while (!pp.is("{") && !pp.eof()) pp.next();
-        if (pp.is("{")) skipBalanced(pp, "{", "}");
-        return { kind: "comment", text: "slop T2 v/match" };
+      if (pp.is("match") || (pp.is("return") && pp.peek(1).value === "match")) {
+        // match scrut { 1 { stmts } 2, 3 { stmts } else { stmts } }
+        // value arms { expr } in return position become returns.
+        const isReturn = pp.match("return");
+        pp.expect("match");
+        const scrut = expr(pp);
+        pp.expect("{");
+        const arms: CaseArm[] = [];
+        while (!pp.is("}") && !pp.eof()) {
+          pp.skipSemis();
+          if (pp.is("}")) break;
+          let cond: Expr | null = null;
+          if (!pp.match("else")) {
+            const conds: Expr[] = [];
+            for (;;) {
+              const lo = expr(pp);
+              if (pp.is("..")) { pp.next(); conds.push(rangeCond(scrut, lo, expr(pp))); }
+              else conds.push(eqCond(scrut, lo));
+              if (!pp.match(",")) break;
+            }
+            cond = orConds(conds);
+          }
+          const body = braceBlock(pp, cfg, new Set(known));
+          arms.push({ cond, body: isReturn
+            ? body.map((st) => st.kind === "expr"
+                ? { kind: "return", value: st.expr } as Stmt : st)
+            : body });
+          pp.skipSemis();
+        }
+        pp.expect("}");
+        t1(losses, "v/match", "match lowered to if/else chain");
+        const chain = caseChain(arms);
+        return chain[0] ?? { kind: "comment", text: "empty match" };
       }
       return undefined;
     },
@@ -2591,7 +3018,8 @@ function groovyLift(source: string) {
       return null;
     },
     extraStmt: (pp, known) => {
-      if (["for", "if", "while", "return", "break", "continue"].includes(pp.peek().value))
+      if (["for", "if", "while", "return", "break", "continue",
+        "switch", "try", "throw"].includes(pp.peek().value))
         return undefined;
       if (["println", "print"].includes(pp.peek().value) &&
           pp.peek(1).value !== "(" && pp.peek(1).span.line === pp.peek().span.line) {
@@ -2676,7 +3104,7 @@ function groovyLift(source: string) {
 function groovyEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "groovy", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "groovy", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const exprCfg = (env: Env): ExprCfg => ({
     lang: "groovy", nullLit: "null", trueLit: "true", falseLit: "false",
@@ -2877,8 +3305,47 @@ function objcLift(source: string) {
     lang: "objc", losses, typeOpts: objcTypeOpts(losses),
     letKws: {}, paramStyle: "type-name", structKws: [],
     importKw: "import", mainName: "main", typedLet: true, expr,
-    extraStmt: (pp) => {
+    extraStmt: (pp, known) => {
       if (pending.length) return pending.shift()!;
+      if (pp.is("@") && pp.peek(1).value === "try") {
+        pp.next(); pp.next();
+        const body = braceBlock(pp, cfg, new Set(known));
+        const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+        let finallyBody: Stmt[] | undefined;
+        for (;;) {
+          if (pp.is("@") && pp.peek(1).value === "catch") {
+            pp.next(); pp.next();
+            let cname: string | undefined, ctype: string | undefined;
+            if (pp.match("(")) {
+              const words: string[] = [];
+              while (!pp.is(")") && !pp.eof()) {
+                if (pp.peek().kind === "ident") words.push(pp.next().value);
+                else pp.next();
+              }
+              pp.expect(")");
+              if (words.length >= 2) { ctype = words.slice(0, -1).join(" "); cname = words[words.length - 1]; }
+              else if (words.length === 1) ctype = words[0];
+            }
+            catches.push({ name: cname, type: ctype, body: braceBlock(pp, cfg, new Set(known)) });
+            continue;
+          }
+          if (pp.is("@") && pp.peek(1).value === "finally") {
+            pp.next(); pp.next();
+            finallyBody = braceBlock(pp, cfg, new Set(known));
+            continue;
+          }
+          break;
+        }
+        return { kind: "try", body, catchName: catches[0]?.name,
+          catchType: catches[0]?.type, catchBody: catches[0]?.body,
+          catches: catches.length > 1 ? catches : undefined, finallyBody };
+      }
+      if (pp.is("@") && pp.peek(1).value === "throw") {
+        pp.next(); pp.next();
+        const v = pp.is(";") ? undefined : expr(pp);
+        pp.skipSemis();
+        return { kind: "throw", value: v };
+      }
       if (pp.is("@") && pp.peek(1).value === "autoreleasepool") {
         pp.next(); pp.next();
         const body = braceBlock(pp, cfg, new Set());
@@ -2983,7 +3450,7 @@ function objcLift(source: string) {
 function objcEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "objc", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "objc", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const { main, userMain } = splitModule(module);
   const box = (e: Expr, self: (x: Expr) => string, env: Env): string => {
@@ -3081,6 +3548,14 @@ function objcEmit(module: Module) {
           ? `${decl} ${s.name} = ${conv};\n${b}` : b;
         return `for (id ${s.name}Obj in ${expr(s.iter)}) {\n${indent(inner)}\n}`;
       },
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `@try {\n${indent(body(s.body))}\n}` +
+          catches.map((c) => ` @catch (${c.type ?? "NSException *"}${c.name ? " " + c.name : ""}) {\n${indent(body(c.body))}\n}`).join("") +
+          (s.finallyBody ? ` @finally {\n${indent(body(s.finallyBody))}\n}` : "");
+      },
+      throwStmt: (s) => `@throw${s.value ? " " + expr(s.value) : ""};`,
     });
   };
   const out: string[] = ["#import <Foundation/Foundation.h>"];
@@ -3162,7 +3637,6 @@ function pascalLift(source: string) {
   scanT2(source, "pascal", losses, [
     [/\bgoto\b/i, "goto", "goto/labels are native-only"],
     [/\bwith\b[\s\S]*?\bdo\b/i, "with", "with blocks are native-only in this subset"],
-    [/\bcase\b[\s\S]*?\bof\b/i, "case", "case/of is native-only in this subset"],
     [/\bclass\s+function\b|\bproperty\b/i, "class", "classes/properties are native-only in this subset"],
     [/\^|@\w/, "pointer", "pointers are native-only"],
   ]);
@@ -3189,7 +3663,7 @@ function pascalLift(source: string) {
     else if (t.value === ":=") t.value = "=";
   }
   const expr = (pp: Parser) => pp.parseExpr();
-  const STOPS = ["end", "else", "until"];
+  const STOPS = ["end", "else", "until", "except", "finally"];
 
   function block(known: Set<string>): Stmt[] {
     if (p.match("begin")) {
@@ -3253,6 +3727,82 @@ function pascalLift(source: string) {
       // But our emit writes `to - 1` for exclusive IR, so lift inclusive=true
       // only when the bound is not already `x - 1` shaped... keep exact:
       return { kind: "forRange", name, from, to, inclusive: true, body };
+    }
+    if (t.value === "case") {
+      p.next(); const scrut = expr(p); p.expect("of");
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("end") || p.eof()) break;
+        if (p.match("else")) {
+          const body: Stmt[] = [];
+          while (!p.is("end") && !p.eof()) {
+            const st = stmt(known); if (st) body.push(st);
+            p.match(";");
+          }
+          arms.push({ cond: null, body });
+          break;
+        }
+        const conds: Expr[] = [];
+        for (;;) {
+          const lo = expr(p);
+          if (p.is("..")) { p.next(); conds.push(rangeCond(scrut, lo, expr(p))); }
+          else conds.push(eqCond(scrut, lo));
+          if (!p.match(",")) break;
+        }
+        p.expect(":");
+        arms.push({ cond: orConds(conds), body: block(new Set(known)) });
+        p.match(";");
+      }
+      p.expect("end");
+      t1(losses, "pascal/case", "case/of lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty case" };
+    }
+    if (t.value === "try") {
+      p.next();
+      const until = (stops: string[]): Stmt[] => {
+        const body: Stmt[] = [];
+        while (!stops.includes(p.peek().value) && !p.eof()) {
+          const st = stmt(known); if (st) body.push(st);
+          p.match(";");
+        }
+        return body;
+      };
+      const body = until(["except", "finally", "end"]);
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      let finallyBody: Stmt[] | undefined;
+      if (p.match("except")) {
+        // on E: T do stmt; ... | plain stmts | else stmts
+        for (;;) {
+          p.skipSemis();
+          if (p.is("end") || p.eof()) break;
+          if (p.match("on")) {
+            const cname = p.ident(); p.expect(":");
+            const ctype = p.ident(); p.expect("do");
+            catches.push({ name: cname, type: ctype, body: block(new Set(known)) });
+            p.match(";");
+            continue;
+          }
+          if (p.match("else")) {
+            catches.push({ body: until(["end"]) });
+            break;
+          }
+          catches.push({ body: until(["end"]) });
+          break;
+        }
+      } else if (p.match("finally")) {
+        finallyBody = until(["end"]);
+      }
+      p.expect("end");
+      return { kind: "try", body, catchName: catches[0]?.name,
+        catchType: catches[0]?.type, catchBody: catches[0]?.body,
+        catches: catches.length > 1 ? catches : undefined, finallyBody };
+    }
+    if (t.value === "raise") {
+      p.next();
+      const v = p.is(";") || p.is("end") ? undefined : expr(p);
+      return { kind: "throw", value: v };
     }
     if (t.value === "break" || t.value === "continue") {
       p.next(); return { kind: t.value as "break" };
@@ -3400,7 +3950,7 @@ function pascalLift(source: string) {
 function pascalEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "pascal", losses, { lambda: false, map: false, struct: true, enum: true, alias: true });
+  emitGate(module, "pascal", losses, { lambda: false, map: false, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const { fns, main } = splitModule(module);
   const exprCfg = (env: Env): ExprCfg => ({
@@ -3447,6 +3997,21 @@ function pascalEmit(module: Module) {
       forRange: (s, b) => `for ${s.name} := ${expr(s.from)} to ${s.inclusive ? expr(s.to) : `(${expr(s.to)} - 1)`} do ${blockOf(b)}`,
       forEach: (s, b) => `for ${s.name} in ${expr(s.iter)} do ${blockOf(b)}`,
       breakKw: "Break", continueKw: "Continue",
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        // Pascal: try..except..end XOR try..finally..end; both = nest
+        let core = `try\n${indent(body(s.body))}`;
+        if (catches.length)
+          core += `\nexcept\n${indent(catches.map((c) =>
+            c.type && c.name ? `on ${c.name}: ${c.type} do ${blockOf(body(c.body))}`
+            : body(c.body)).join("\n"))}`;
+        core += `\nend;`;
+        if (s.finallyBody)
+          core = `try\n${indent(core)}\nfinally\n${indent(body(s.finallyBody))}\nend;`;
+        return core;
+      },
+      throwStmt: (s) => `raise${s.value ? " " + expr(s.value) : ""};`,
     };
   };
   const varSection = (vars: { name: string; type: Type }[]) =>
@@ -3556,7 +4121,7 @@ function adaLift(source: string) {
     // 'Image / 'Length attributes: lexed as ' ident
     return e;
   };
-  const STOPS = ["end", "else", "elsif"];
+  const STOPS = ["end", "else", "elsif", "when"];
 
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
@@ -3632,6 +4197,38 @@ function adaLift(source: string) {
       const v = p.is(";") ? undefined : expr(p);
       p.match(";");
       return { kind: "return", value: v };
+    }
+    if (t.value === "case") {
+      p.next(); const scrut = expr(p); p.expect("is");
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("end") || p.eof()) break;
+        p.expect("when");
+        let cond: Expr | null = null;
+        if (!p.match("others")) {
+          const conds: Expr[] = [];
+          for (;;) {
+            const lo = expr(p);
+            if (p.is("..")) { p.next(); conds.push(rangeCond(scrut, lo, expr(p))); }
+            else conds.push(eqCond(scrut, lo));
+            if (!p.match("|")) break;
+          }
+          cond = orConds(conds);
+        }
+        if (!p.match("=>")) { p.expect("="); p.expect(">"); }
+        arms.push({ cond, body: block(new Set(known)) });
+      }
+      p.expect("end"); p.expect("case"); p.match(";");
+      t1(losses, "ada/case", "case/when lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty case" };
+    }
+    if (t.value === "raise") {
+      p.next();
+      const v = p.is(";") ? undefined : expr(p);
+      p.match(";");
+      return { kind: "throw", value: v };
     }
     if (t.value === "declare") {
       t2(losses, "ada/declare", "declare blocks are native-only in this subset");
@@ -3810,7 +4407,7 @@ function adaEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
   emitGate(module, "ada", losses, { lambda: false, map: false, struct: true, enum: true,
-    alias: true, continueKw: false });
+    alias: true, continueKw: false, throw: true });
   const sigs = fnSigs(module);
   const { fns, main } = splitModule(module);
   const needsArrays = JSON.stringify(module).includes('"kind":"array"');
@@ -3868,6 +4465,7 @@ function adaEmit(module: Module) {
       forRange: (s, b) => `for ${s.name} in ${expr(s.from)} .. ${s.inclusive ? expr(s.to) : `(${expr(s.to)} - 1)`} loop\n${indent(b)}\nend loop;`,
       forEach: (s, b) => `for ${s.name} of ${expr(s.iter)} loop\n${indent(b)}\nend loop;`,
       breakKw: "exit", continueKw: "null",
+      throwStmt: (s) => `raise${s.value ? " " + expr(s.value) : ""};`,
     };
   };
   const declSection = (vars: { name: string; type: Type; init?: Expr }[]) =>
@@ -3958,7 +4556,6 @@ function fortranLift(source: string) {
     [/\bgoto\b/i, "goto", "goto/labels are native-only"],
     [/\bcommon\b/i, "common", "COMMON blocks are native-only"],
     [/\bpointer\b|\btarget\b/i, "pointer", "pointers are native-only in this subset"],
-    [/\bselect\s+case\b/i, "select-case", "select case is native-only in this subset"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = source;
@@ -3980,7 +4577,7 @@ function fortranLift(source: string) {
   p.toks = mergeToks(p.toks, { "/\0=": "!=" });
   // array constructor [1, 2] / (/ 1, 2 /) : [/ lexes as [ /
   const expr = (pp: Parser) => pp.parseExpr();
-  const STOPS = ["end", "else"];
+  const STOPS = ["end", "else", "case"];
 
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
@@ -4041,6 +4638,47 @@ function fortranLift(source: string) {
       const body = block(new Set(known));
       p.expect("end"); p.expect("do");
       return { kind: "while", cond: { kind: "bool", value: true }, body };
+    }
+    if (t.value === "select") {
+      p.next();
+      if (!p.match("case")) {
+        t2(losses, "fortran/select-type", "select type/rank is native-only in this subset");
+        while (!p.is("end") && !p.eof()) p.next();
+        p.expect("end"); p.expect("select");
+        return { kind: "native", source: "select type", lang: "fortran" };
+      }
+      p.expect("("); const scrut = expr(p); p.expect(")");
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("end") || p.eof()) break;
+        p.expect("case");
+        let cond: Expr | null = null;
+        if (!p.match("default")) {
+          p.expect("(");
+          const conds: Expr[] = [];
+          for (;;) {
+            if (p.match(":")) { // case (:hi)
+              conds.push({ kind: "binary", op: "<=", left: scrut, right: expr(p) });
+            } else {
+              const lo = expr(p);
+              if (p.match(":")) {
+                conds.push(p.is(")") || p.is(",")
+                  ? { kind: "binary", op: ">=", left: scrut, right: lo }
+                  : rangeCond(scrut, lo, expr(p)));
+              } else conds.push(eqCond(scrut, lo));
+            }
+            if (!p.match(",")) break;
+          }
+          p.expect(")");
+          cond = orConds(conds);
+        }
+        arms.push({ cond, body: block(new Set(known)) });
+      }
+      p.expect("end"); p.expect("select");
+      t1(losses, "fortran/select-case", "select case lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty select case" };
     }
     if (t.value === "exit") { p.next(); return { kind: "break" }; }
     if (t.value === "cycle") { p.next(); return { kind: "continue" }; }
@@ -4520,7 +5158,6 @@ function vbLift(source: string) {
   scanT2(source, "vb", losses, [
     [/\bGoTo\b|\bOn\s+Error\b/i, "goto", "GoTo/On Error are native-only"],
     [/\bWith\b[\s\S]*?\bEnd\s+With\b/i, "with", "With blocks are native-only in this subset"],
-    [/\bSelect\s+Case\b/i, "select-case", "Select Case is native-only in this subset"],
     [/\bFrom\s+\w+\s+In\b/i, "linq", "LINQ queries are native-only"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
@@ -4579,7 +5216,7 @@ function vbLift(source: string) {
     return null;
   };
   const expr = (pp: Parser) => pp.parseExpr();
-  const STOPS = ["End", "Else", "ElseIf", "Next", "Loop"];
+  const STOPS = ["End", "Else", "ElseIf", "Next", "Loop", "Case", "Catch", "Finally"];
 
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
@@ -4656,6 +5293,70 @@ function vbLift(source: string) {
       p.expect("Next");
       if (p.peek().kind === "ident") p.next();
       return { kind: "forRange", name, from, to, inclusive: true, body };
+    }
+    if (t.value === "Select") {
+      p.next(); p.expect("Case");
+      const scrut = expr(p);
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("End") || p.eof()) break;
+        p.expect("Case");
+        let cond: Expr | null = null;
+        if (!p.match("Else")) {
+          const conds: Expr[] = [];
+          for (;;) {
+            if (p.match("Is")) {
+              const op = p.next().value;
+              conds.push({ kind: "binary", op, left: scrut, right: expr(p) });
+            } else {
+              const lo = expr(p);
+              if (p.match("To")) conds.push(rangeCond(scrut, lo, expr(p)));
+              else conds.push(eqCond(scrut, lo));
+            }
+            if (!p.match(",")) break;
+          }
+          cond = orConds(conds);
+        }
+        arms.push({ cond, body: block(new Set(known)) });
+      }
+      endBlock("Select");
+      t1(losses, "vb/select-case", "Select Case lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty Select Case" };
+    }
+    if (t.value === "Try") {
+      p.next();
+      const body = block(new Set(known));
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      let finallyBody: Stmt[] | undefined;
+      for (;;) {
+        p.skipSemis();
+        if (p.match("Catch")) {
+          let cname: string | undefined, ctype: string | undefined;
+          if (p.peek().kind === "ident" && !STOPS.includes(p.peek().value)) {
+            cname = p.ident();
+            if (p.match("As")) ctype = p.ident();
+          }
+          if (p.match("When")) {
+            t2(losses, "vb/catch-when", "Catch When filter is native-only in this subset");
+            expr(p);
+          }
+          catches.push({ name: cname, type: ctype, body: block(new Set(known)) });
+          continue;
+        }
+        if (p.match("Finally")) { finallyBody = block(new Set(known)); continue; }
+        break;
+      }
+      endBlock("Try");
+      return { kind: "try", body, catchName: catches[0]?.name,
+        catchType: catches[0]?.type, catchBody: catches[0]?.body,
+        catches: catches.length > 1 ? catches : undefined, finallyBody };
+    }
+    if (t.value === "Throw") {
+      p.next();
+      const v = STOPS.includes(p.peek().value) || p.is(";") ? undefined : expr(p);
+      return { kind: "throw", value: v };
     }
     if (t.value === "Return") {
       p.next();
@@ -4807,7 +5508,7 @@ function vbEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
   emitGate(module, "vb", losses, { lambda: true, map: true, struct: true, enum: true,
-    alias: false, async: true });
+    alias: false, async: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const { fns, main } = splitModule(module);
   const needsDict = JSON.stringify(module).includes('"kind":"map"');
@@ -4857,6 +5558,14 @@ function vbEmit(module: Module) {
       forRange: (s, b) => `For ${s.name} As Integer = ${expr(s.from)} To ${s.inclusive ? expr(s.to) : `(${expr(s.to)} - 1)`}\n${indent(b)}\nNext ${s.name}`,
       forEach: (s, b) => `For Each ${s.name} In ${expr(s.iter)}\n${indent(b)}\nNext ${s.name}`,
       breakKw: "Exit For", continueKw: "Continue For",
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `Try\n${indent(body(s.body))}` +
+          catches.map((c) => `\nCatch${c.name ? " " + c.name : ""}${c.type ? " As " + c.type : ""}\n${indent(body(c.body))}`).join("") +
+          (s.finallyBody ? `\nFinally\n${indent(body(s.finallyBody))}` : "") + `\nEnd Try`;
+      },
+      throwStmt: (s) => `Throw${s.value ? " " + expr(s.value) : ""}`,
     };
   };
   const out: string[] = ["Imports System"];
@@ -4942,6 +5651,8 @@ function bashEmit(module: Module) {
             ? `\${#${arith(a, env)}}` : `\${#${arith(a, env)}[@]}`;
         }
         if (flat === "int") return arith(e.args[0]!, env);
+        if (flat === "__at" && e.args[0]?.kind === "name" && e.args[1])
+          return `\${${e.args[0].name}[${arith(e.args[1], env)}]}`;
         if (flat && fnNames.has(flat))
           return `$( ${flat} ${callArgs(flat, e.args, env)} )`.replace("$( ", "$(").replace(" )", ")");
         return `$( ${emitExpr(e.callee, exprCfg(env))} ${e.args.map((a) => val(a, env)).join(" ")} )`.replace("$( ", "$(").replace(" )", ")");
@@ -4961,7 +5672,54 @@ function bashEmit(module: Module) {
         : expansion(x, env)).join("") + '"';
     return `"${expansion(e, env)}"`;
   };
+  // IR shapes that are exactly a Bash parameter expansion:
+  // x || d -> ${x:-d}, x ?? d -> ${x-d}, x != "" ? a : "" -> ${x:+a},
+  // x.replace(a,b)/replaceAll -> ${x/a/b}/${x//a/b}, case mods, slice.
+  const paramWord = (e: Expr, env: Env): string | null =>
+    e.kind === "string" && /^[A-Za-z0-9_./:=@%+-]*$/.test(e.value) ? e.value
+    : e.kind === "name" ? `$${e.name}`
+    : e.kind === "int" ? String(e.value) : null;
+  const paramExpansion = (e: Expr, env: Env): string | null => {
+    if (e.kind === "binary" && (e.op === "||" || e.op === "??") &&
+        e.left.kind === "name") {
+      const w = paramWord(e.right, env);
+      if (w !== null) return `\${${e.left.name}${e.op === "||" ? ":-" : "-"}${w}}`;
+    }
+    if (e.kind === "ternary" && e.cond.kind === "binary" &&
+        e.cond.left.kind === "name" && e.else.kind === "string" &&
+        e.else.value === "") {
+      const w = paramWord(e.then, env);
+      if (w !== null && e.cond.op === "!=" && e.cond.right.kind === "string" &&
+          e.cond.right.value === "")
+        return `\${${e.cond.left.name}:+${w}}`;
+      if (w !== null && e.cond.op === "!=" && e.cond.right.kind === "null")
+        return `\${${e.cond.left.name}+${w}}`;
+    }
+    if (e.kind === "call" && e.callee.kind === "member" &&
+        e.callee.object.kind === "name") {
+      const obj = e.callee.object.name, m = e.callee.name;
+      if (["upper", "toUpperCase"].includes(m) && !e.args.length) return `\${${obj}^^}`;
+      if (["lower", "toLowerCase"].includes(m) && !e.args.length) return `\${${obj},,}`;
+      if ((m === "replace" || m === "replaceAll") && e.args.length === 2) {
+        const a = paramWord(e.args[0]!, env), b = paramWord(e.args[1]!, env);
+        if (a !== null && b !== null && !a.includes("/") && !b.includes("/"))
+          return `\${${obj}${m === "replaceAll" ? "//" : "/"}${a}/${b}}`;
+      }
+    }
+    if (e.kind === "call" && flattenName(e.callee) === "slice" &&
+        e.args[0]?.kind === "name" && e.args[1]) {
+      const off = paramWord(e.args[1], env);
+      const to = e.args[2];
+      if (off !== null && (!to || to.kind === "null"))
+        return `\${${e.args[0].name}:${off}}`;
+      if (off !== null && to?.kind === "int" && e.args[1].kind === "int")
+        return `\${${e.args[0].name}:${off}:${to.value - e.args[1].value}}`;
+    }
+    return null;
+  };
   const expansion = (e: Expr, env: Env): string => {
+    const pe = paramExpansion(e, env);
+    if (pe) return pe;
     switch (e.kind) {
       case "string": return e.value.replace(/"/g, '\\"').replace(/\$/g, "\\$");
       case "name": return `\${${e.name}}`;
@@ -4969,6 +5727,8 @@ function bashEmit(module: Module) {
       case "int": case "float": return String(e.value);
       case "bool": return e.value ? "true" : "false";
       case "call": {
+        const canon = canonVal(e, env);
+        if (canon !== null) return canon.replace(/^"|"$/g, "");
         const flat = flattenName(e.callee);
         if (flat === "len") return arith(e, env);
         if (flat === "str") return expansion(e.args[0]!, env);
@@ -4981,6 +5741,15 @@ function bashEmit(module: Module) {
   };
   // value context: assignment RHS / command argument
   const val = (e: Expr, env: Env): string => {
+    const canon = canonVal(e, env);
+    if (canon !== null) return canon;
+    const pe = paramExpansion(e, env);
+    if (pe) return `"${pe}"`;
+    if (e.kind === "call" && e.callee.kind === "member" &&
+        ["startsWith", "endsWith", "includes", "contains"].includes(e.callee.name)) {
+      t1(losses, "bash/glob-test", "string predicate emitted as [[ glob ]] test");
+      return `"$( ${cond(e, env)} && echo 1 || echo 0 )"`;
+    }
     if (isStringy(e, env, sigs) || e.kind === "interp" || e.kind === "string")
       return str(e, env);
     switch (e.kind) {
@@ -4995,7 +5764,8 @@ function bashEmit(module: Module) {
       case "index": return `"\${${arith(e.object, env)}[${arith(e.index, env)}]}"`;
       case "call": {
         const flat = flattenName(e.callee);
-        if (flat === "len") return `"\${#${arith(e.args[0]!, env)}[@]}"`;
+        if (flat === "len") return infer(e.args[0]!, env, sigs).kind === "string"
+          ? `"\${#${arith(e.args[0]!, env)}}"` : `"\${#${arith(e.args[0]!, env)}[@]}"`;
         if (flat === "str") return str(e.args[0]!, env);
         if (flat === "int") return `"$(( ${arith(e.args[0]!, env)} ))"`;
         if (flat && fnNames.has(flat))
@@ -5005,6 +5775,61 @@ function bashEmit(module: Module) {
       default: return `"$(( ${arith(e, env)} ))"`;
     }
   };
+  // Canonical constructs with exact Bash forms: __at (native negative
+  // subscript), __repeat (string loop; array repeat is named T2),
+  // member join (loop, any separator length). sorted/any/all/divmod/
+  // isinstance have no exact Bash value form here: named T2, never a
+  // call to an undefined command.
+  const canonVal = (e: Expr, env: Env): string | null => {
+    if (e.kind !== "call") return null;
+    const flat = flattenName(e.callee);
+    if (flat === "__at" && e.args[0] && e.args[1]) {
+      const obj = e.args[0], idx = e.args[1];
+      if (obj.kind === "array" && idx.kind === "unary" && idx.expr.kind === "int") {
+        const item = obj.items[obj.items.length - idx.expr.value];
+        if (item) return val(item, env);
+      }
+      if (obj.kind === "name") {
+        if (infer(obj, env, sigs).kind === "string")
+          return `"\${${obj.name}:(${arith(idx, env)}):1}"`;
+        return `"\${${obj.name}[${arith(idx, env)}]}"`;
+      }
+      t2(losses, "bash/negative-index",
+        "negative index on a non-name receiver has no Bash form in this subset");
+      return '""';
+    }
+    if (flat === "__repeat" && e.args[0] && e.args[1]) {
+      if (e.args[0].kind === "array" || infer(e.args[0], env, sigs).kind === "array") {
+        t2(losses, "bash/repeat-array",
+          "array repetition has no Bash value form in this subset");
+        return '""';
+      }
+      return `"$(__v=${val(e.args[0], env)}; __s=''; __i=0; __n=$(( ${arith(e.args[1], env)} )); ` +
+        `while [ $__i -lt $__n ]; do __s="$__s$__v"; __i=$((__i + 1)); done; printf %s "$__s")"`;
+    }
+    if (e.callee.kind === "member" && e.callee.name === "join") {
+      const obj = e.callee.object;
+      const sep = e.args[0] ? val(e.args[0], env) : '","';
+      const items = obj.kind === "array"
+        ? obj.items.map((i) => val(i, env)).join(" ")
+        : obj.kind === "name" ? `"\${${obj.name}[@]}"` : null;
+      if (items === null) {
+        t2(losses, "bash/join",
+          "join on a non-name/non-literal receiver has no Bash form in this subset");
+        return '""';
+      }
+      if (obj.kind === "array" && !obj.items.length) return '""';
+      return `"$(__s=''; __f=1; for __x in ${items}; do ` +
+        `if [ $__f = 1 ]; then __s="$__x"; __f=0; else __s="$__s"${sep}"$__x"; fi; ` +
+        `done; printf %s "$__s")"`;
+    }
+    if (flat && ["sorted", "any", "all", "divmod", "isinstance"].includes(flat) &&
+        !fnNames.has(flat)) {
+      t2(losses, `bash/${flat}`, `${flat}() has no exact Bash value form in this subset`);
+      return '""';
+    }
+    return null;
+  };
   const callArgs = (fnName: string, args: Expr[], env: Env): string => {
     const sig = sigs.get(fnName);
     return args.map((a, i) =>
@@ -5012,6 +5837,20 @@ function bashEmit(module: Module) {
         ? a.name : val(a, env)).join(" ");
   };
   const cond = (e: Expr, env: Env): string => {
+    if (e.kind === "call" && e.callee.kind === "member" &&
+        ["startsWith", "endsWith", "includes", "contains"].includes(e.callee.name) &&
+        e.args[0]?.kind === "string") {
+      const pat = e.args[0].value.replace(/([*?\[\]])/g, "\\$1");
+      const glob = e.callee.name === "startsWith" ? `${pat}*`
+        : e.callee.name === "endsWith" ? `*${pat}` : `*${pat}*`;
+      return `[[ ${val(e.callee.object, env)} == ${glob} ]]`;
+    }
+    if (e.kind === "binary" && e.op === "!=" && e.right.kind === "string" &&
+        e.right.value === "")
+      return `[[ -n ${val(e.left, env)} ]]`;
+    if (e.kind === "binary" && e.op === "==" && e.right.kind === "string" &&
+        e.right.value === "")
+      return `[[ -z ${val(e.left, env)} ]]`;
     if (e.kind === "binary" && (e.op === "&&" || e.op === "||"))
       return `${cond(e.left, env)} ${e.op} ${cond(e.right, env)}`;
     if (e.kind === "unary" && e.op === "!") return `! ${cond(e.expr, env)}`;
@@ -5019,6 +5858,13 @@ function bashEmit(module: Module) {
         (isStringy(e.left, env, sigs) || isStringy(e.right, env, sigs)))
       return `[[ ${val(e.left, env)} ${e.op} ${val(e.right, env)} ]]`;
     if (e.kind === "bool") return e.value ? "true" : "false";
+    if (e.kind === "call") {
+      const flat = flattenName(e.callee);
+      if (flat === "print")
+        return `echo ${e.args.map((a) => val(a, env)).join(" ")}`;
+      if (flat && flat !== "len")
+        return `${flat} ${e.args.map((a) => val(a, env)).join(" ")}`.trimEnd();
+    }
     return `(( ${arith(e, env)} ))`;
   };
   const exprCfg = (env: Env): ExprCfg => ({
@@ -5045,6 +5891,15 @@ function bashEmit(module: Module) {
       return `${local}${s.name}=${s.init ? val(s.init, env) : '""'}`;
     },
     assign: (s) => {
+      // String/array += must not go through (( )): arithmetic on a
+      // string's text yields 0 (s += "ab" printed 0). Target kind
+      // wins when known; else a stringy/array value decides.
+      if (s.op === "+=" && s.target.kind === "name" &&
+          (env.get(s.target.name)?.kind === "string" ||
+           env.get(s.target.name)?.kind === "array" ||
+           (!["int", "float", "bool"].includes(env.get(s.target.name)?.kind ?? "") &&
+            (isStringy(s.value, env, sigs) || s.value.kind === "array"))))
+        return `${s.target.name}+=${val(s.value, env)}`;
       if (s.op !== "=" && s.target.kind === "name")
         return `(( ${s.target.name} ${s.op} ${arith(s.value, env)} ))`;
       if (s.target.kind === "index")
@@ -5072,6 +5927,12 @@ function bashEmit(module: Module) {
         if (flat && fnNames.has(flat))
           return `${flat} ${callArgs(flat, e.args, env)}`;
       }
+      if (e.kind === "binary" && e.op === "+=" && e.left.kind === "name" &&
+          (env.get(e.left.name)?.kind === "string" ||
+           env.get(e.left.name)?.kind === "array" ||
+           (!["int", "float", "bool"].includes(env.get(e.left.name)?.kind ?? "") &&
+            (isStringy(e.right, env, sigs) || e.right.kind === "array"))))
+        return `${e.left.name}+=${val(e.right, env)}`;
       if (e.kind === "binary" && (e.op === "+=" || e.op === "-=") && e.left.kind === "name")
         return `(( ${e.left.name} ${e.op} ${arith(e.right, env)} ))`;
       return val(e, env);
@@ -5183,22 +6044,95 @@ function bashLift(source: string) {
     [/\btrap\b/, "trap", "trap is native-only"],
     [/\bcoproc\b/, "coproc", "coprocesses are native-only"],
     [/\bselect\s+\w+\s+in\b/, "select", "select menus are native-only"],
-    [/\bcase\b[\s\S]*?\besac\b/, "case", "case/esac is native-only in this subset"],
     [/<\(|>\(/, "process-sub", "process substitution is native-only"],
+    [/\bgetopts\b/, "getopts", "getopts option parsing is native-only in this subset"],
+    [/(^|[;\n]|\bthen\s+|\bdo\s+)\s*shift\b/, "shift",
+      "shift mutates positional parameters; native-only in this subset"],
+    [/(^|[;\n]|\bthen\s+|\bdo\s+)\s*read\b/, "read",
+      "read consumes stdin into variables; native-only in this subset"],
+    [/(?:&&|\|\|)\s*\{/, "and-or-group",
+      "and-or with a { } group is native-only in this subset"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = source.replace(/^#!.*$/m, "");
+  // heredocs: only `cat <<EOF` / `cat <<<word` lower (to print, T1);
+  // any other heredoc target is a named T2, never a dropped body.
+  {
+    const linesIn = src.split("\n");
+    const outLines: string[] = [];
+    for (let li = 0; li < linesIn.length; li++) {
+      const line = linesIn[li]!;
+      const hm = /^(\s*)cat\s+<<(-)?(['"]?)([A-Za-z_]\w*)\3\s*$/.exec(line);
+      const hs = /^(\s*)cat\s+<<<\s+(.+)$/.exec(line);
+      if (hm) {
+        const body: string[] = [];
+        li++;
+        while (li < linesIn.length && linesIn[li]!.trim() !== hm[4]) {
+          body.push(hm[2] ? linesIn[li]!.replace(/^\t+/, "") : linesIn[li]!);
+          li++;
+        }
+        t1(losses, "bash/heredoc", "cat heredoc lowered to print of its body");
+        const text = body.join("\n") + (body.length ? "\n" : "");
+        // quoted delimiter: no expansion at all; carry the literal
+        // body base64 in a marker call (rewritten to a string after parse)
+        outLines.push(hm[1] + "echo " + (hm[3]
+          ? `$(__heredoc_literal "${Buffer.from(text, "utf8").toString("base64")}")`
+          : '"' + text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+              .replace(/\n/g, "\\n") + '"'));
+        continue;
+      }
+      if (hs) {
+        t1(losses, "bash/heredoc", "cat herestring lowered to print");
+        outLines.push(`${hs[1]}echo ${hs[2]}`);
+        continue;
+      }
+      if (/(^|\s)<<-?['"]?[A-Za-z_]/.test(line) && !line.includes("<<<"))
+        t2(losses, "bash/heredoc",
+          "heredoc feeding a non-cat command is native-only in this subset");
+      outLines.push(line);
+    }
+    src = outLines.join("\n");
+    if (losses.tier === "T2") return { module: { decls: [] }, losses };
+  }
   src = commentsToSlash(src, ["#"]);
-  // "$x" / "${x}" / "hi $x" -> backtick template; plain "str" stays
+  // ${x//a/b} would lex as a comment; mark the all-replace form.
+  src = src.replace(/\$\{([A-Za-z_]\w*)\/\//g, "${$1/__ALL__/");
+  // "$x" / "${x}" / "hi $x" -> backtick template; plain "str" stays.
+  // Complex ${...} inside quotes becomes a marker call the template
+  // parser can read; markers are rewritten to real IR after parsing.
   src = mapStrings(src, (content, q) => {
     if (q !== '"' || !content.includes("$")) return null;
-    const tpl = content
+    let c = content;
+    const word = (w: string) => /^\$([A-Za-z_]\w*)$/.test(w)
+      ? w.slice(1) : /^\d+$/.test(w) ? w : JSON.stringify(w);
+    c = c.replace(/\$\{([A-Za-z_]\w*)(:-|-|:\+|\+)([^}]*)\}/g,
+      (_m, n, op, w) => "${" + (op === ":-" ? "__param_default"
+        : op === "-" ? "__param_default_unset"
+        : op === ":+" ? "__param_alt" : "__param_alt_unset") +
+        `(${n}, ${word(w)})}`);
+    c = c.replace(/\$\{([A-Za-z_]\w*)\/(\/)?([^/}]*)\/([^}]*)\}/g,
+      (_m, n, all, a, b) =>
+        "${" + (all ? "__param_replace_all" : "__param_replace") +
+        `(${n}, ${JSON.stringify(a)}, ${JSON.stringify(b)})}`);
+    c = c.replace(/\$\{([A-Za-z_]\w*)(\^\^|,,)\}/g,
+      (_m, n, op) => "${" + (op === "^^" ? "__param_upper" : "__param_lower") +
+        `(${n})}`);
+    c = c.replace(/\$\{([A-Za-z_]\w*):(-?\d+)(?::(-?\d+))?\}/g,
+      (_m, n, off, len) => "${__param_substr(" + n + ", " + off +
+        (len !== undefined ? ", " + len : "") + ")}");
+    if (/\$\{[^}]*([#%@]|:\?|:=)/.test(
+        c.replace(/\$\{#[A-Za-z_]\w*(\[@\])?\}/g, "")
+          .replace(/\[[@*]\]/g, "[]")))
+      t2(losses, "bash/param-expansion",
+        "parameter expansion form (#/% trim, @ transform, :?/: =) is native-only in this subset");
+    const tpl = c
       .replace(/\$\(([^)]*)\)/g, "${$($1)}")
       .replace(/\$\{([^}]*)\}/g, "${$1}")
       .replace(/\$([A-Za-z_]\w*)/g, "${$1}")
       .replace(/\$([0-9])/g, "${__arg$1}");
     return "`" + tpl + "`";
   });
+  if (losses.tier === "T2") return { module: { decls: [] }, losses };
   const p = makeParser(src, "bash");
   p.toks = expandDollarToks(p.toks);
   p.keywords = { true: { kind: "bool", value: true }, false: { kind: "bool", value: false } };
@@ -5215,6 +6149,15 @@ function bashLift(source: string) {
       if (pp.is("[") && pp.peek(1).value === "@") { pp.next(); pp.next(); pp.expect("]"); }
       return { kind: "call", callee: { kind: "name", name: "len" },
         args: [{ kind: "name", name }] };
+    }
+    if (pp.peek().kind === "ident" && pp.peek(1).value === "[" &&
+        (pp.peek(2).kind === "num" || pp.peek(2).kind === "ident") &&
+        pp.peek(3).value === "]") {
+      const name = pp.ident();
+      pp.next();
+      const idx = pp.parseExpr();
+      pp.expect("]");
+      return { kind: "index", object: { kind: "name", name }, index: idx };
     }
     if (pp.peek().kind === "ident" && pp.peek(1).value === "[" &&
         pp.peek(2).value === "@") {
@@ -5241,6 +6184,15 @@ function bashLift(source: string) {
       }
       if (n.value === "{") { // ${...}
         pp.next(); pp.next();
+        if (pp.is("!")) {
+          pp.next();
+          const name = pp.ident();
+          while (!pp.eof() && !pp.is("}")) pp.next();
+          pp.expect("}");
+          t2(losses, "bash/param-expansion",
+            `\${!${name}} indirect expansion is native-only in this subset`);
+          return { kind: "name", name };
+        }
         if (pp.match("#")) { // ${#xs[@]} / ${#s}
           const name = pp.ident();
           if (pp.is("[") ) { pp.next(); pp.next(); pp.expect("]"); } // [@]
@@ -5254,15 +6206,142 @@ function bashLift(source: string) {
           return { kind: "name", name: `__arg${idx}` };
         }
         const name = pp.ident();
+        const self: Expr = { kind: "name", name };
         if (pp.match("[")) {
-          if (pp.match("@")) { pp.expect("]"); pp.expect("}");
-            return { kind: "name", name }; }
+          if (pp.match("@") || pp.match("*")) {
+            pp.expect("]");
+            if (pp.match(":")) { // ${xs[@]:off:len} slice
+              const off = pp.parseExpr();
+              let to: Expr = { kind: "null" };
+              if (pp.match(":")) {
+                const len = pp.parseExpr();
+                to = off.kind === "int" && len.kind === "int"
+                  ? { kind: "int", value: off.value + len.value }
+                  : { kind: "binary", op: "+", left: off, right: len };
+              }
+              pp.expect("}");
+              t1(losses, "bash/param-slice", "array slice expansion lowered to slice()");
+              return { kind: "call", callee: { kind: "name", name: "slice" },
+                args: [self, off, to] };
+            }
+            pp.expect("}");
+            return self;
+          }
           const idx = pp.parseExpr();
           pp.expect("]"); pp.expect("}");
-          return { kind: "index", object: { kind: "name", name }, index: idx };
+          return { kind: "index", object: self, index: idx };
+        }
+        // parameter expansion operators
+        const wordArg = (stopSlash = false): Expr => {
+          // bare word / number / $var / "str" until } (or / in replace)
+          if (pp.is("$")) return pp.parseUnary();
+          const t = pp.peek();
+          if (t.kind === "str" || t.kind === "interp") return pp.parseUnary();
+          let value = "";
+          while (!pp.eof() && pp.peek().value !== "}" &&
+                 !(stopSlash && pp.peek().value === "/"))
+            value += pp.next().value;
+          return /^-?\d+$/.test(value)
+            ? { kind: "int", value: parseInt(value, 10) }
+            : { kind: "string", value };
+        };
+        // ${x:-d} vs ${x: -1}: the - must touch the colon for default;
+        // a spaced - is a negative substring offset.
+        if (pp.is(":") && ["-", "+", "?", "="].includes(pp.peek(1).value) &&
+            pp.peek(1).span.start === pp.peek().span.end) {
+          pp.next();
+          const op = pp.next().value;
+          const w = wordArg();
+          pp.expect("}");
+          if (op === "-") {
+            t1(losses, "bash/param-default",
+              "${x:-d} lowered to x || d (unset and empty both take the default)");
+            return { kind: "binary", op: "||", left: self, right: w };
+          }
+          if (op === "+") {
+            t1(losses, "bash/param-alt",
+              "${x:+a} lowered to a ternary on non-empty");
+            return { kind: "ternary",
+              cond: { kind: "binary", op: "!=", left: self,
+                right: { kind: "string", value: "" } },
+              then: w, else: { kind: "string", value: "" } };
+          }
+          t2(losses, "bash/param-expansion",
+            `\${${name}:${op}...} (${op === "?" ? "error-if-unset" : "assign-default"}) is native-only in this subset`);
+          return self;
+        }
+        if (pp.is("-") || pp.is("+")) {
+          const op = pp.next().value;
+          const w = wordArg();
+          pp.expect("}");
+          if (op === "-") {
+            t1(losses, "bash/param-default",
+              "${x-d} lowered to x ?? d (only unset takes the default)");
+            return { kind: "binary", op: "??", left: self, right: w };
+          }
+          t1(losses, "bash/param-alt", "${x+a} lowered to a ternary on set");
+          return { kind: "ternary",
+            cond: { kind: "binary", op: "!=", left: self,
+              right: { kind: "null" } },
+            then: w, else: { kind: "string", value: "" } };
+        }
+        if (pp.is("/")) {
+          pp.next();
+          let all = false;
+          if (pp.is("__ALL__")) { pp.next(); all = true; pp.expect("/"); }
+          const a = wordArg(true);
+          pp.expect("/");
+          const b = wordArg();
+          pp.expect("}");
+          t1(losses, "bash/param-replace",
+            `\${${name}${all ? "//" : "/"}a/b} lowered to ${all ? "replaceAll" : "replace"} (literal pattern)`);
+          return { kind: "call",
+            callee: { kind: "member", object: self,
+              name: all ? "replaceAll" : "replace" }, args: [a, b] };
+        }
+        if (pp.is("^") || pp.is(",")) {
+          const up = pp.is("^");
+          const mark = pp.next().value;
+          if (!pp.match(mark)) {
+            while (!pp.eof() && !pp.is("}")) pp.next();
+            pp.expect("}");
+            t2(losses, "bash/param-expansion",
+              `\${${name}${mark}} first-character case change is native-only in this subset`);
+            return self;
+          }
+          pp.expect("}");
+          t1(losses, "bash/param-case",
+            `\${${name}${up ? "^^" : ",,"}} lowered to ${up ? "toUpperCase" : "toLowerCase"}()`);
+          return { kind: "call",
+            callee: { kind: "member", object: self,
+              name: up ? "upper" : "lower" }, args: [] };
+        }
+        if (pp.is(":")) { // ${x:off[:len]} substring
+          pp.next();
+          const off = pp.parseExpr();
+          let to: Expr = { kind: "null" };
+          if (pp.match(":")) {
+            const len = pp.parseExpr();
+            to = off.kind === "int" && len.kind === "int"
+              ? { kind: "int", value: off.value + len.value }
+              : { kind: "binary", op: "+", left: off, right: len };
+          }
+          pp.expect("}");
+          t1(losses, "bash/param-substring",
+            "${x:off:len} lowered to slice() (byte offsets in Bash)");
+          return { kind: "call", callee: { kind: "name", name: "slice" },
+            args: [self, off, to] };
+        }
+        if (["#", "%", "@"].includes(pp.peek().value)) {
+          const op = pp.next().value;
+          while (!pp.eof() && !pp.is("}")) pp.next();
+          pp.expect("}");
+          t2(losses, "bash/param-expansion",
+            `\${${name}${op}...} (${op === "@" ? "@ transform" : "prefix/suffix trim"}) is native-only in this subset`);
+          return self;
         }
         pp.expect("}");
-        return { kind: "name", name };
+        return self;
       }
       if (n.kind === "ident") { pp.next(); return { kind: "name", name: pp.ident() }; }
       if (n.kind === "num") { pp.next(); return { kind: "name", name: `__arg${pp.next().value}` }; }
@@ -5305,9 +6384,17 @@ function bashLift(source: string) {
   /** One command argument: $var, "str", number, bare word -> string. */
   function commandArg(pp: Parser): Expr {
     const t = pp.peek();
-    if (t.kind === "ident" && pp.peek(1).span.line === t.span.line &&
-        !["then", "do", "fi", "done", "else", "elif"].includes(t.value) &&
-        pp.toks[pp.pos - 1]?.value !== "(") {
+    if (t.kind === "num" || t.kind === "str") {
+      // literal only: parseUnary would read a following [..]/(..) as
+      // index/call (assoc values, next-line (( )), case patterns)
+      pp.next();
+      return t.kind === "num"
+        ? { kind: t.value.includes(".") ? "float" : "int",
+            value: parseFloat(t.value) } as Expr
+        : { kind: "string", value: t.value };
+    }
+    if (t.kind === "ident" && !t.value.startsWith("$") &&
+        !["then", "do", "fi", "done", "else", "elif"].includes(t.value)) {
       // bare word argument (echo hi) — but a lone ident could be a var in
       // arithmetic contexts; commandArg is only used in command position.
       pp.next();
@@ -5315,18 +6402,62 @@ function bashLift(source: string) {
     }
     return pp.parseUnary();
   }
-  const STOPS = ["fi", "done", "else", "elif", "}"];
+  /** Assignment RHS: lone bare word/path = string, else expression. */
+  function assignValue(pp: Parser): Expr {
+    const t = pp.peek();
+    // x=5 then (( x++ )) on the next line: do not let parseExpr read
+    // the (( as a call on the literal.
+    if ((t.kind === "num" || t.kind === "str") &&
+        pp.peek(1).span.line !== t.span.line) {
+      pp.next();
+      return t.kind === "num"
+        ? { kind: "int", value: parseInt(t.value, 10) }
+        : { kind: "string", value: t.value };
+    }
+    if (t.kind === "ident" && !["true", "false"].includes(t.value)) {
+      const n = pp.peek(1);
+      const endsValue = pp.eof() || n.span.line !== t.span.line ||
+        [";", "}", "then", "do", "fi", "done", "else", "elif"].includes(n.value);
+      if (endsValue) { pp.next(); return { kind: "string", value: t.value }; }
+      // path-like run: foo/bar.txt, ./run.sh pieces joined without spaces
+      if (["/", ".", "-", "_"].includes(n.value) &&
+          n.span.start === t.span.end) {
+        let value = pp.next().value;
+        while (!pp.eof() && pp.peek().span.start ===
+               pp.toks[pp.pos - 1]!.span.end &&
+               (pp.peek().kind === "ident" || pp.peek().kind === "num" ||
+                ["/", ".", "-", "_", ":"].includes(pp.peek().value)))
+          value += pp.next().value;
+        return { kind: "string", value };
+      }
+    }
+    return expr(pp);
+  }
+  const STOPS = ["fi", "done", "else", "elif", "}", "esac"];
 
+  const pending: Stmt[] = []; // statements to emit after the current one
+  const prePending: Stmt[] = []; // statements to emit before it
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
     for (;;) {
       p.skipSemis();
       if (p.eof() || STOPS.includes(p.peek().value)) break;
-      const s = stmt(known); if (s) body.push(s);
+      const s = stmt(known);
+      body.push(...prePending.splice(0));
+      if (s) body.push(s);
+      body.push(...pending.splice(0));
     }
     return body;
   }
   function condition(known: Set<string>): Expr {
+    let e = conditionOne(known);
+    while (p.is("&&") || p.is("||")) {
+      const op = p.next().value;
+      e = { kind: "binary", op, left: e, right: conditionOne(known) };
+    }
+    return e;
+  }
+  function conditionOne(known: Set<string>): Expr {
     p.skipSemis();
     if (p.is("(") && p.peek(1).value === "(") { // (( arith ))
       p.next(); p.next();
@@ -5348,39 +6479,137 @@ function bashLift(source: string) {
     }
     if (p.is("test")) { p.next(); return testExpr(); }
     // command condition: name args -> call, truthiness T1
-    const s = stmt(known);
+    const s = stmtInner(known);
     t1(losses, "bash/command-cond", "command exit-status condition lowered to call truthiness");
     return s?.kind === "expr" ? s.expr : { kind: "bool", value: true };
   }
   function testExpr(): Expr {
-    if (p.match("!")) return { kind: "unary", op: "!", expr: testExpr() };
+    let e = testOne();
+    for (;;) {
+      if (p.is("&&") || p.is("||")) {
+        const op = p.next().value;
+        e = { kind: "binary", op, left: e, right: testOne() };
+      } else if (p.is("-") && ["a", "o"].includes(p.peek(1).value)) {
+        p.next();
+        const op = p.next().value === "a" ? "&&" : "||";
+        t1(losses, "bash/test-combinator", "-a/-o lowered to &&/||");
+        e = { kind: "binary", op, left: e, right: testOne() };
+      } else return e;
+    }
+  }
+  function testOne(): Expr {
+    if (p.match("!")) return { kind: "unary", op: "!", expr: testOne() };
+    if (p.is("(")) {
+      p.next();
+      const e = testExpr();
+      p.expect(")");
+      return e;
+    }
+    // unary test flags: -z/-n lower; file/variable tests refuse by name
+    if (p.is("-") && p.peek(1).kind === "ident" &&
+        /^[a-zA-Z]$/.test(p.peek(1).value)) {
+      const flag = p.peek(1).value;
+      if (flag === "z" || flag === "n") {
+        p.next(); p.next();
+        const operand = p.parseUnary();
+        return { kind: "binary", op: flag === "z" ? "==" : "!=",
+          left: operand, right: { kind: "string", value: "" } };
+      }
+      p.next(); p.next();
+      const operand = p.parseUnary();
+      t2(losses, "bash/file-test",
+        `test -${flag} (file/variable state) is native-only in this subset`);
+      return operand;
+    }
     const left = p.parseUnary();
     const t = p.peek();
     if (t.value === "-" && p.peek(1).kind === "ident" &&
         TEST_OPS[`-${p.peek(1).value}`]) {
       p.next();
       const op = TEST_OPS[`-${p.next().value}`]!;
-      const right = p.parseUnary();
-      let e: Expr = { kind: "binary", op, left, right };
-      if (p.is("&&") || p.is("||")) {
-        const lop = p.next().value;
-        e = { kind: "binary", op: lop, left: e, right: testExpr() };
+      return { kind: "binary", op, left, right: p.parseUnary() };
+    }
+    if (t.value === "=" && p.peek(1).value === "~") {
+      p.next(); p.next();
+      while (!p.eof() && !["]", "&&", "||"].includes(p.peek().value)) p.next();
+      t2(losses, "bash/regex-test", "[[ =~ ]] regex match is native-only in this subset");
+      return left;
+    }
+    if (["==", "=", "!=", "<", ">"].includes(t.value)) {
+      const op = p.next().value;
+      // glob RHS: h* / *h / *h* / *.txt lower to string predicates;
+      // any other glob shape refuses by name.
+      const save = p.pos;
+      let pat = "";
+      let glob = false;
+      while (!p.eof() && !["]", "&&", "||", ";"].includes(p.peek().value) &&
+             (p.peek().kind === "ident" || p.peek().kind === "str" ||
+              p.peek().kind === "num" ||
+              ["*", "?", ".", "-", "_", "/"].includes(p.peek().value))) {
+        if (["*", "?"].includes(p.peek().value)) glob = true;
+        pat += p.next().value;
       }
-      return e;
-    }
-    if (["==", "=", "!="].includes(t.value)) {
-      p.next();
-      const right = p.parseUnary();
-      return { kind: "binary", op: t.value === "!=" ? "!=" : "==", left, right };
-    }
-    if (p.is("&&") || p.is("||")) {
-      const lop = p.next().value;
-      return { kind: "binary", op: lop, left, right: testExpr() };
+      if (glob && (op === "==" || op === "=" || op === "!=")) {
+        const neg = op === "!=";
+        const core = pat.replace(/^\*/, "").replace(/\*$/, "");
+        const method = pat.startsWith("*") && pat.endsWith("*") && pat.length > 1
+          ? "contains" : pat.endsWith("*") ? "startsWith"
+          : pat.startsWith("*") ? "endsWith" : null;
+        if (method && !/[*?\[]/.test(core)) {
+          t1(losses, "bash/glob-test",
+            `[[ == ${pat} ]] lowered to ${method}()`);
+          const pred: Expr = { kind: "call",
+            callee: { kind: "member", object: left, name: method },
+            args: [{ kind: "string", value: core }] };
+          return neg ? { kind: "unary", op: "!", expr: pred } : pred;
+        }
+        t2(losses, "bash/glob-test",
+          `glob pattern ${pat} in [[ ]] is native-only in this subset`);
+        return left;
+      }
+      p.pos = save;
+      return { kind: "binary", op: op === "=" ? "==" : op,
+        left, right: p.parseUnary() };
     }
     return left;
   }
 
   function stmt(known: Set<string>): Stmt | null {
+    let s = stmtInner(known);
+    // cmd1 && cmd2 / cmd || exit 1 / [ test ] && echo: short-circuit
+    // chains lower to ifs (exit-status truthiness is T1, named).
+    while (s && (p.is("&&") || p.is("||"))) {
+      const op = p.next().value;
+      const rhs = stmtInner(known);
+      if (!rhs) break;
+      t1(losses, "bash/and-or",
+        `${op} chain lowered to a conditional (exit-status truthiness)`);
+      const lhs: Stmt = s;
+      if (lhs.kind === "expr" && lhs.expr.kind === "call" &&
+          flattenName(lhs.expr.callee) !== "print") {
+        // command lhs: evaluated once, as the condition
+        s = { kind: "if",
+          cond: op === "&&" ? lhs.expr
+            : { kind: "unary", op: "!", expr: lhs.expr },
+          then: [rhs] };
+      } else if (lhs.kind === "expr" &&
+          !(lhs.expr.kind === "call" &&
+            flattenName(lhs.expr.callee) === "print")) {
+        // pure test / predicate lhs
+        s = { kind: "if",
+          cond: op === "&&" ? lhs.expr
+            : { kind: "unary", op: "!", expr: lhs.expr },
+          then: [rhs] };
+      } else {
+        // assignment/print/etc lhs always runs first, then the guard
+        prePending.push(lhs);
+        s = { kind: "if",
+          cond: { kind: "bool", value: op === "&&" }, then: [rhs] };
+      }
+    }
+    return s;
+  }
+  function stmtInner(known: Set<string>): Stmt | null {
     p.skipSemis();
     const t = p.peek();
     if (t.kind === "comment") { p.next(); return { kind: "comment", text: t.value }; }
@@ -5390,6 +6619,78 @@ function bashLift(source: string) {
       const line = t.span.line;
       while (!p.eof() && p.peek().span.line === line) p.next();
       return { kind: "comment", text: `slop T2 bash/operator ${t.value}` };
+    }
+    if (t.value === "[") {
+      const e = conditionOne(known);
+      return { kind: "expr", expr: e };
+    }
+    if (t.value === "case") {
+      p.next();
+      const subject = p.parseUnary();
+      p.skipSemis(); p.expect("in");
+      const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("esac")) { p.next(); break; }
+        if (p.eof()) break;
+        p.match("(");
+        const values: Expr[] = [];
+        let isDefault = false;
+        for (;;) {
+          // one pattern: tokens up to | or )
+          let pat = "";
+          let quoted = false;
+          while (!p.eof() && !["|", ")"].includes(p.peek().value)) {
+            if (p.peek().kind === "str") quoted = true;
+            pat += p.next().value;
+          }
+          if (pat === "*" && !quoted) isDefault = true;
+          else if (!quoted && /[*?\[]/.test(pat))
+            t2(losses, "bash/case-glob",
+              `case glob pattern ${pat} is native-only in this subset`);
+          else values.push(/^-?\d+$/.test(pat)
+            ? { kind: "int", value: parseInt(pat, 10) }
+            : { kind: "string", value: pat });
+          if (!p.match("|")) break;
+        }
+        p.expect(")");
+        const body: Stmt[] = [];
+        for (;;) {
+          if (p.is(";") && p.peek(1).value === ";") {
+            p.next(); p.next();
+            if (p.is("&")) {
+              t2(losses, "bash/case-fallthrough",
+                "case ;& / ;;& fallthrough is native-only in this subset");
+              while (p.is("&") || p.is(";")) p.next();
+            }
+            break;
+          }
+          if (p.is(";")) { p.next(); continue; }
+          if (p.eof() || p.is("esac")) break;
+          const bs = stmt(known);
+          body.push(...prePending.splice(0));
+          if (bs) body.push(bs);
+          body.push(...pending.splice(0));
+        }
+        cases.push({ values: isDefault ? null : values, body });
+      }
+      t1(losses, "bash/case", "case/esac lowered to an if/else chain");
+      let chain: Stmt[] | undefined =
+        cases.find((c) => c.values === null)?.body;
+      for (let ci = cases.length - 1; ci >= 0; ci--) {
+        const c = cases[ci]!;
+        if (c.values === null) continue;
+        const cond: Expr = c.values.length ? c.values
+          .map((v): Expr => ({ kind: "binary", op: "==",
+            left: subject, right: v }))
+          .reduce((a, b): Expr => ({ kind: "binary", op: "||",
+            left: a, right: b }))
+          : { kind: "bool", value: false };
+        chain = [{ kind: "if", cond, then: c.body, else: chain }];
+      }
+      if (!chain?.length) return { kind: "comment", text: "case (no arms)" };
+      if (chain.length > 1) pending.push(...chain.slice(1));
+      return chain[0]!;
     }
     if (t.value === "if") {
       p.next();
@@ -5498,7 +6799,10 @@ function bashLift(source: string) {
           const entries: { key: Expr; value: Expr }[] = [];
           while (!p.is(")") && !p.eof()) {
             p.expect("[");
-            const key = p.parseExpr(); p.expect("]");
+            const key = p.peek().kind === "ident" && p.peek(1).value === "]"
+              ? { kind: "string", value: p.ident() } as Expr
+              : p.parseExpr();
+            p.expect("]");
             p.expect("=");
             entries.push({ key, value: commandArg(p) });
           }
@@ -5506,7 +6810,7 @@ function bashLift(source: string) {
           known.add(name);
           return { kind: "let", name, mutable: true, init: { kind: "map", entries } };
         }
-        const init = expr(p);
+        const init = assignValue(p);
         known.add(name);
         return { kind: "let", name, mutable: kw !== "readonly", init };
       }
@@ -5529,6 +6833,21 @@ function bashLift(source: string) {
     }
     if (t.value === "(" && p.peek(1).value === "(") { // (( x += 1 )) / (( x++ ))
       p.next(); p.next();
+      if (p.peek().kind === "ident" && ["++", "--"].includes(p.peek(1).value)) {
+        const name = p.ident();
+        const op = p.next().value === "++" ? "+=" : "-=";
+        p.expect(")"); p.expect(")");
+        return { kind: "assign", target: { kind: "name", name }, op,
+          value: { kind: "int", value: 1 } };
+      }
+      if (["++", "--"].includes(p.peek().value) &&
+          p.peek(1).kind === "ident") {
+        const op = p.next().value === "++" ? "+=" : "-=";
+        const name = p.ident();
+        p.expect(")"); p.expect(")");
+        return { kind: "assign", target: { kind: "name", name }, op,
+          value: { kind: "int", value: 1 } };
+      }
       if (p.peek().kind === "ident" &&
           ["=", "+=", "-=", "*=", "/="].includes(p.peek(1).value)) {
         const name = p.ident();
@@ -5548,7 +6867,7 @@ function bashLift(source: string) {
         p.peek(1).span.start === t.span.end) {
       const name = p.ident();
       const op = p.next().value;
-      const value = expr(p);
+      const value = op === "=" ? assignValue(p) : expr(p);
       if (op === "=" && !known.has(name)) {
         known.add(name);
         return { kind: "let", name, mutable: true, init: value };
@@ -5574,6 +6893,7 @@ function bashLift(source: string) {
       const args: Expr[] = [];
       while (!p.eof() && p.peek().span.line === line &&
              !STOPS.includes(p.peek().value) && p.peek().value !== ";" &&
+             p.peek().value !== "&&" && p.peek().value !== "||" &&
              p.peek().value !== "then" && p.peek().value !== "do") {
         if (["|", ">", "<", "&"].includes(p.peek().value)) {
           t2(losses, "bash/operator", "pipe/redirection/background is native-only in this subset");
@@ -5646,6 +6966,7 @@ function bashLift(source: string) {
     }
     p.pos = save;
     const s = stmt(knownTop);
+    for (const pre of prePending.splice(0)) pushMain(decls, pre);
     if (s) {
       if (s.kind === "expr" && s.expr.kind === "call" &&
           flattenName(s.expr.callee) === "__import" &&
@@ -5653,8 +6974,67 @@ function bashLift(source: string) {
         decls.push({ kind: "import", source: (s.expr.args[0] as { value: string }).value });
       else pushMain(decls, s);
     }
+    for (const post of pending.splice(0)) pushMain(decls, post);
   }
-  return { module: unwrapInterp({ decls }), losses };
+  // quoted-${...} markers -> the same IR the unquoted hook builds
+  const fixMarkers = (node: unknown): unknown => {
+    if (Array.isArray(node)) return node.map(fixMarkers);
+    if (!node || typeof node !== "object") return node;
+    const o = node as Record<string, unknown>;
+    const fixed: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(o)) fixed[k] = fixMarkers(v);
+    if (fixed.kind === "call" &&
+        (fixed.callee as { kind?: string })?.kind === "name") {
+      const fn = (fixed.callee as { name: string }).name;
+      const args = fixed.args as Expr[];
+      const self = args[0]!;
+      if (fn === "__heredoc_literal" && self.kind === "string")
+        return { kind: "string",
+          value: Buffer.from(self.value, "base64").toString("utf8") };
+      if (fn === "__param_default" || fn === "__param_default_unset") {
+        t1(losses, "bash/param-default",
+          "parameter default lowered to || / ?? (unset vs empty preserved)");
+        return { kind: "binary",
+          op: fn === "__param_default" ? "||" : "??",
+          left: self, right: args[1] };
+      }
+      if (fn === "__param_alt" || fn === "__param_alt_unset") {
+        t1(losses, "bash/param-alt", "parameter alternate lowered to a ternary");
+        return { kind: "ternary",
+          cond: { kind: "binary", op: "!=", left: self,
+            right: fn === "__param_alt"
+              ? { kind: "string", value: "" } : { kind: "null" } },
+          then: args[1], else: { kind: "string", value: "" } };
+      }
+      if (fn === "__param_replace" || fn === "__param_replace_all") {
+        t1(losses, "bash/param-replace",
+          "parameter replacement lowered to replace/replaceAll (literal pattern)");
+        return { kind: "call",
+          callee: { kind: "member", object: self,
+            name: fn === "__param_replace_all" ? "replaceAll" : "replace" },
+          args: args.slice(1) };
+      }
+      if (fn === "__param_upper" || fn === "__param_lower") {
+        t1(losses, "bash/param-case", "parameter case change lowered to a method call");
+        return { kind: "call",
+          callee: { kind: "member", object: self,
+            name: fn === "__param_upper" ? "upper" : "lower" },
+          args: [] };
+      }
+      if (fn === "__param_substr") {
+        t1(losses, "bash/param-substring",
+          "parameter substring lowered to slice() (byte offsets in Bash)");
+        const off = args[1]!, len = args[2];
+        return { kind: "call", callee: { kind: "name", name: "slice" },
+          args: [self, off, len && off.kind === "int" && len.kind === "int"
+            ? { kind: "int", value: off.value + len.value }
+            : len ? { kind: "binary", op: "+", left: off, right: len }
+            : { kind: "null" }] };
+      }
+    }
+    return fixed;
+  };
+  return { module: unwrapInterp(fixMarkers({ decls }) as Module), losses };
 }
 
 export const bash = definePreset({
@@ -5686,17 +7066,79 @@ function psLift(source: string) {
     [/\bInvoke-Expression\b|\biex\b/, "invoke-expression", "Invoke-Expression is native-only"],
     [/\bInvoke-Command\b|\bEnter-PSSession\b/, "remoting", "remoting is native-only"],
     [/\|\s*(Where-Object|ForEach-Object|Select-Object|Sort-Object)\b/, "pipeline", "object pipelines are native-only in this subset"],
+    [/(^|[^|])\|(?![|])/, "pipeline", "object pipelines are native-only in this subset"],
+    [/(^|\s)(>>?|\d+>|\*>)/, "redirect", "redirection is native-only in this subset (PowerShell comparison is -gt, not >)"],
+    [/-(match|notmatch)\b/, "regex-match", "-match regex matching is native-only in this subset"],
+    [/-(is|isnot|as)\b/, "type-test", "-is/-as type tests are native-only in this subset"],
+    [/(^|[;\n{])\s*trap\b/, "trap", "trap is native-only in this subset"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = commentsToSlash(source, ["#"]);
+  // $ErrorActionPreference = 'Stop' is set -e-like: dropped, named T1.
+  if (/\$ErrorActionPreference\s*=/.test(src)) {
+    t1(losses, "powershell/error-action",
+      "$ErrorActionPreference dropped; fail-fast mode is not modelled");
+    src = src.replace(/^.*\$ErrorActionPreference\s*=.*$/m, "");
+  }
+  // integer ranges 1..3 expand when literal+bounded (named T1);
+  // non-literal ranges refuse by name instead of misparsing.
+  src = src.replace(/(\d+)\.\.(\d+)/g, (_m, a: string, b: string) => {
+    const from = parseInt(a, 10), to = parseInt(b, 10);
+    if (Math.abs(to - from) > 1000) {
+      t2(losses, "powershell/range", `range ${a}..${b} too large to expand`);
+      return "@()";
+    }
+    t1(losses, "powershell/range", `range ${a}..${b} expanded to an array literal`);
+    const items: number[] = [];
+    for (let v = from; from <= to ? v <= to : v >= to; v += from <= to ? 1 : -1)
+      items.push(v);
+    return `@(${items.join(", ")})`;
+  });
+  if (/\$\w+\.\./.test(src) || /\.\.\$\w+/.test(src))
+    t2(losses, "powershell/range",
+      "non-literal range is native-only in this subset");
+  // $y = if (cond) { a } else { b } -> ternary (simple branches only)
+  src = src.replace(
+    /(\$\w+\s*=\s*)if\s*\(([^()]*)\)\s*\{\s*([^{}]+?)\s*\}\s*else\s*\{\s*([^{}]+?)\s*\}/g,
+    (_m, pre: string, cond: string, a: string, b: string) => {
+      t1(losses, "powershell/if-expr", "if-expression lowered to a ternary");
+      return `${pre}(${cond} ? ${a} : ${b})`;
+    });
+  if (losses.tier === "T2") return { module: { decls: [] }, losses };
+  // Operator forms with no IR operator spelling, simple-operand forms
+  // only: $x -like 'h*', $xs -contains 'a', 'a' -in $xs, $xs -join ',',
+  // $s -split ',', $s -replace 'a','b'. Anything left over refuses.
+  {
+    const operand = String.raw`(\$[A-Za-z_]\w*(?:\[[^\]]*\])?|'[^']*'|"[^"]*"|-?\d+)`;
+    const ops: [string, string][] = [
+      ["notlike", "__ps_notlike"], ["like", "__ps_like"],
+      ["notcontains", "__ps_notcontains"], ["contains", "__ps_contains"],
+      ["notin", "__ps_notin"], ["in", "__ps_in"],
+      ["join", "__ps_join"], ["split", "__ps_split"],
+    ];
+    for (const [op, marker] of ops)
+      src = src.replace(new RegExp(`${operand}\\s+-${op}\\s+${operand}`, "g"),
+        `${marker}($1, $2)`);
+    src = src.replace(new RegExp(
+      `${operand}\\s+-replace\\s+('[^']*'|"[^"]*")\\s*,\\s*('[^']*'|"[^"]*")`, "g"),
+      "__ps_replace($1, $2, $3)");
+    if (/-(like|notlike|contains|notcontains|in|notin|join|split|replace)\b/.test(src))
+      t2(losses, "powershell/operator-form",
+        "operator form with a complex operand is native-only in this subset");
+    if (losses.tier === "T2") return { module: { decls: [] }, losses };
+  }
   src = mapStrings(src, (content, q) => {
     if (q !== '"' || !content.includes("$")) return null;
     const tpl = content
+      .replace(/\$\(([^()]*)\)/g, (_m, inner: string) =>
+        "${" + inner.replace(/\$([A-Za-z_]\w*)/g, "$1") + "}")
       .replace(/\$\{([^}]*)\}/g, "${$1}")
       .replace(/\$([A-Za-z_]\w*)/g, "${$1}");
     return "`" + tpl + "`";
   });
   const p = makeParser(src, "powershell");
+  p.bitwise = true; // -shl/-shr/-band/-bor/-bxor token-transformed below
+  p.ternary = true; // if-expression transform above
   p.toks = expandDollarToks(p.toks);
   p.keywords = { true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
     null: { kind: "null" } };
@@ -5719,7 +7161,8 @@ function psLift(source: string) {
     if (t.value === "-" && n?.kind === "ident") {
       const ops: Record<string, string> = {
         eq: "==", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=",
-        and: "&&", or: "||", not: "!", join: "+", contains: "==",
+        and: "&&", or: "||", not: "!",
+        shl: "<<", shr: ">>", band: "&", bor: "|", bxor: "^", bnot: "~",
       };
       if (ops[n.value]) { toks.push({ ...t, value: ops[n.value]! }); i++; continue; }
     }
@@ -5780,6 +7223,103 @@ function psLift(source: string) {
     letKws: {}, paramStyle: "bare", structKws: ["class"],
     importKw: "Import-Module", typedLet: false, expr,
     extraStmt: (pp, known) => {
+      if (pp.is("switch")) {
+        pp.next();
+        while (pp.is("-")) {
+          pp.next();
+          const flag = pp.ident();
+          if (flag.toLowerCase() === "regex")
+            t2(losses, "powershell/switch-regex",
+              "switch -Regex is native-only in this subset");
+          else if (flag.toLowerCase() !== "exact")
+            t1(losses, "powershell/switch-flag",
+              `switch -${flag} dropped; matching is exact/literal here`);
+        }
+        pp.expect("(");
+        const subject = expr(pp);
+        pp.expect(")");
+        pp.expect("{");
+        const cases: { value: Expr | null; body: Stmt[] }[] = [];
+        while (!pp.is("}") && !pp.eof()) {
+          pp.skipSemis();
+          if (pp.is("}")) break;
+          if (pp.is("{")) {
+            t2(losses, "powershell/switch-scriptblock",
+              "switch scriptblock condition arms are native-only in this subset");
+            skipBalanced(pp, "{", "}");
+            cases.push({ value: null,
+              body: braceBlock(pp, cfg, new Set(known)) });
+            continue;
+          }
+          const value = pp.is("default") ? (pp.next(), null) : pp.parseUnary();
+          const body = braceBlock(pp, cfg, new Set(known))
+            .filter((st) => st.kind !== "break");
+          cases.push({ value, body });
+        }
+        pp.expect("}");
+        t1(losses, "powershell/switch",
+          "switch lowered to an if/else chain (no fallthrough in PowerShell)");
+        let chain: Stmt[] | undefined =
+          cases.find((c) => c.value === null)?.body;
+        for (let ci = cases.length - 1; ci >= 0; ci--) {
+          const c = cases[ci]!;
+          if (c.value === null) continue;
+          chain = [{ kind: "if",
+            cond: { kind: "binary", op: "==", left: subject, right: c.value },
+            then: c.body, else: chain }];
+        }
+        return chain?.[0] ?? { kind: "comment", text: "switch (no arms)" };
+      }
+      if (pp.is("try")) {
+        pp.next();
+        const body = braceBlock(pp, cfg, new Set(known));
+        let catchBody: Stmt[] | undefined;
+        let finallyBody: Stmt[] | undefined;
+        pp.skipSemis();
+        if (pp.is("catch")) {
+          pp.next();
+          if (pp.is("[")) { // [ExceptionType]
+            while (!pp.is("]") && !pp.eof()) pp.next();
+            pp.expect("]");
+            t1(losses, "powershell/catch-type",
+              "typed catch lowered to an untyped catch");
+          }
+          catchBody = braceBlock(pp, cfg, new Set(known));
+          pp.skipSemis();
+        }
+        if (pp.is("finally")) {
+          pp.next();
+          finallyBody = braceBlock(pp, cfg, new Set(known));
+        }
+        return { kind: "try", body, catchName: "_", catchBody, finallyBody };
+      }
+      if (pp.is("do")) {
+        pp.next();
+        const body = braceBlock(pp, cfg, new Set(known));
+        pp.skipSemis();
+        const kw = pp.next().value; // while | until
+        pp.expect("(");
+        let cond = expr(pp);
+        pp.expect(")");
+        if (kw === "until")
+          cond = { kind: "unary", op: "!", expr: cond };
+        if (/"continue"/.test(JSON.stringify(body)))
+          t2(losses, "powershell/do-while",
+            "do/while with continue is native-only in this subset (continue would skip the condition check)");
+        t1(losses, "powershell/do-while",
+          `do/${kw} lowered to while(true) with a trailing condition guard`);
+        return { kind: "while", cond: { kind: "bool", value: true },
+          body: [...body, { kind: "if",
+            cond: { kind: "unary", op: "!", expr: cond },
+            then: [{ kind: "break" }] }] };
+      }
+      if (pp.is("throw")) {
+        pp.next();
+        const value = pp.is(";") || pp.is("}") || pp.eof()
+          ? undefined : expr(pp);
+        pp.skipSemis();
+        return { kind: "throw", value };
+      }
       if (pp.is("if")) {
         pp.next(); pp.expect("(");
         const cond = expr(pp); pp.expect(")");
@@ -5817,6 +7357,12 @@ function psLift(source: string) {
       return undefined;
     },
     extraTop: (pp, decls) => {
+      if (pp.is("switch") || pp.is("try") || pp.is("do") || pp.is("throw")) {
+        // switch ($x) { } otherwise reads as a function declaration
+        const st = cfg.extraStmt!(pp, new Set());
+        if (st) pushMain(decls, st);
+        return true;
+      }
       if (pp.is("function")) {
         pp.next();
         const name = pp.ident();
@@ -5904,6 +7450,84 @@ function psLift(source: string) {
         ["Count", "Length"].includes(v.name))
       return { kind: "call", callee: { kind: "name", name: "len" }, args: [v.object] };
     if (v && typeof v === "object" && v.kind === "call" &&
+        v.callee?.kind === "member") {
+      const canon: Record<string, string> = {
+        ToUpper: "upper", ToLower: "lower", Trim: "trim",
+        Contains: "contains", StartsWith: "startsWith",
+        EndsWith: "endsWith", Replace: "replaceAll", Split: "split",
+        Join: "join", IndexOf: "indexOf",
+      };
+      if (canon[v.callee.name])
+        return { ...v, callee: { ...v.callee, name: canon[v.callee.name] } };
+      if (v.callee.name === "Substring" && v.args.length >= 1) {
+        const off = v.args[0];
+        const to = v.args[1]
+          ? off.kind === "int" && v.args[1].kind === "int"
+            ? { kind: "int", value: off.value + v.args[1].value }
+            : { kind: "binary", op: "+", left: off, right: v.args[1] }
+          : { kind: "null" };
+        return { kind: "call", callee: { kind: "name", name: "slice" },
+          args: [v.callee.object, off, to] };
+      }
+    }
+    if (v && typeof v === "object" && v.kind === "call" &&
+        v.callee?.kind === "name" &&
+        String(v.callee.name).startsWith("__ps_")) {
+      const [a, b, c] = v.args;
+      const globPred = (neg: boolean) => {
+        if (b?.kind !== "string") return v;
+        const pat = b.value as string;
+        const core = pat.replace(/^\*/, "").replace(/\*$/, "");
+        const method = pat.startsWith("*") && pat.endsWith("*") && pat.length > 1
+          ? "contains" : pat.endsWith("*") ? "startsWith"
+          : pat.startsWith("*") ? "endsWith" : null;
+        if (!method || /[*?\[]/.test(core)) {
+          t2(losses, "powershell/like",
+            `-like pattern ${pat} is native-only in this subset`);
+          return a;
+        }
+        t1(losses, "powershell/like", `-like '${pat}' lowered to ${method}()`);
+        const pred = { kind: "call",
+          callee: { kind: "member", object: a, name: method },
+          args: [{ kind: "string", value: core }] };
+        return neg ? { kind: "unary", op: "!", expr: pred } : pred;
+      };
+      switch (v.callee.name) {
+        case "__ps_like": return globPred(false);
+        case "__ps_notlike": return globPred(true);
+        case "__ps_contains": case "__ps_notcontains": {
+          t1(losses, "powershell/contains", "-contains lowered to contains()");
+          const pred = { kind: "call",
+            callee: { kind: "member", object: a, name: "contains" },
+            args: [b] };
+          return v.callee.name === "__ps_notcontains"
+            ? { kind: "unary", op: "!", expr: pred } : pred;
+        }
+        case "__ps_in": case "__ps_notin": {
+          t1(losses, "powershell/contains", "-in lowered to contains()");
+          const pred = { kind: "call",
+            callee: { kind: "member", object: b, name: "contains" },
+            args: [a] };
+          return v.callee.name === "__ps_notin"
+            ? { kind: "unary", op: "!", expr: pred } : pred;
+        }
+        case "__ps_join":
+          t1(losses, "powershell/join", "-join lowered to join()");
+          return { kind: "call",
+            callee: { kind: "member", object: a, name: "join" }, args: [b] };
+        case "__ps_split":
+          t1(losses, "powershell/split", "-split lowered to split() (regex separator in PowerShell)");
+          return { kind: "call",
+            callee: { kind: "member", object: a, name: "split" }, args: [b] };
+        case "__ps_replace":
+          t1(losses, "powershell/replace",
+            "-replace lowered to replaceAll() (regex pattern in PowerShell)");
+          return { kind: "call",
+            callee: { kind: "member", object: a, name: "replaceAll" },
+            args: [b, c] };
+      }
+    }
+    if (v && typeof v === "object" && v.kind === "call" &&
         v.callee?.kind === "name" && ["Write-Host", "Write-Output"].includes(v.callee.name))
       return { ...v, callee: { kind: "name", name: "print" } };
     return v;
@@ -5915,18 +7539,41 @@ function psEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
   emitGate(module, "powershell", losses, { lambda: false, map: true, struct: true,
-    enum: true, alias: false });
+    enum: true, alias: false, try: true, throw: true });
   const sigs = fnSigs(module);
   if (hasTypes(module))
     t1(losses, "powershell/untyped", "most type annotations dropped; PowerShell is dynamic");
   const exprCfg = (env: Env): ExprCfg => ({
     lang: "powershell", nullLit: "$null", trueLit: "$true", falseLit: "$false",
     op: { "==": "-eq", "!=": "-ne", "<": "-lt", "<=": "-le", ">": "-gt",
-      ">=": "-ge", "&&": "-and", "||": "-or", "//": "/", "**": "**" },
+      ">=": "-ge", "&&": "-and", "||": "-or", "//": "/", "**": "**",
+      "<<": "-shl", ">>": "-shr", "&": "-band", "|": "-bor", "^": "-bxor" },
     comment: (t) => `# ${t}`,
     name: (n) => `$${n}`,
-    unary: (op, inner) => op === "!" ? `-not ${inner}` : `${op}${inner}`,
+    unary: (op, inner) => op === "!" ? `-not ${inner}`
+      : op === "~" ? `-bnot ${inner}` : `${op}${inner}`,
     call: (name, args, self) => {
+      if (name.includes(".")) {
+        const dot = name.lastIndexOf(".");
+        const obj = name.slice(0, dot), method = name.slice(dot + 1);
+        const psObj = obj.includes(".") ? obj : `$${obj}`;
+        const argStr = args.map(self).join(", ");
+        const methods: Record<string, string> = {
+          upper: "ToUpper", toUpperCase: "ToUpper",
+          lower: "ToLower", toLowerCase: "ToLower", trim: "Trim",
+          contains: "Contains", includes: "Contains",
+          startsWith: "StartsWith", endsWith: "EndsWith",
+          replace: "Replace", replaceAll: "Replace",
+          split: "Split", indexOf: "IndexOf",
+        };
+        if (method === "join")
+          return `(${psObj} -join ${args[0] ? self(args[0]) : '","'})`;
+        if (method === "push" || method === "append")
+          return `${psObj} += ${args[0] ? self(args[0]) : "$null"}`;
+        if (methods[method])
+          return `${psObj}.${methods[method]}(${argStr})`;
+        return `${psObj}.${method}(${argStr})`;
+      }
       // lazy: eager args[0] crashed zero-arg unknown calls
       const std: Record<string, () => string> = {
         print: () => `Write-Output ${args.map(self).join(", ")}`,
@@ -5934,6 +7581,12 @@ function psEmit(module: Module) {
         str: () => `[string]${self(args[0]!)}`,
         int: () => `[int]${self(args[0]!)}`,
         float: () => `[double]${self(args[0]!)}`,
+        slice: () => args[2] && args[2].kind !== "null"
+          ? `${self(args[0]!)}.Substring(${self(args[1]!)}, ` +
+            `${args[1]!.kind === "int" && args[2].kind === "int"
+              ? args[2].value - args[1].value
+              : `(${self(args[2])} - ${self(args[1]!)})`})`
+          : `${self(args[0]!)}.Substring(${self(args[1]!)})`,
       };
       if (std[name]) return std[name]!();
       return `(${name} ${args.map(self).join(" ")})`;
@@ -5977,6 +7630,14 @@ function psEmit(module: Module) {
       forRange: (s, b) => `for ($${s.name} = ${expr(s.from)}; $${s.name} ${s.inclusive ? "-le" : "-lt"} ${expr(s.to)}; $${s.name}++) {\n${indent(b)}\n}`,
       forEach: (s, b) => `foreach ($${s.name} in ${expr(s.iter)}) {\n${indent(b)}\n}`,
       breakKw: "break", continueKw: "continue",
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `try {\n${indent(body(s.body))}\n}` +
+          catches.map((c) => ` catch${c.type ? ` [${c.type}]` : ""} {\n${indent(body(c.body))}\n}`).join("") +
+          (s.finallyBody ? ` finally {\n${indent(body(s.finallyBody))}\n}` : "");
+      },
+      throwStmt: (s) => `throw${s.value ? " " + expr(s.value) : ""}`,
     });
   };
   const out: string[] = [];
@@ -6038,7 +7699,10 @@ function fishEmit(module: Module) {
       case "binary": return `(${math(e.left, env)} ${e.op === "//" ? "/" : e.op} ${math(e.right, env)})`;
       case "unary": return `${e.op}${math(e.expr, env)}`;
       case "index": return `$${arithName(e.object)}[${index1(e.index, env)}]`;
-      case "member": return `$${arithName(e.object)}_${e.name}`;
+      case "member":
+        return ["length", "count"].includes(e.name)
+          ? `(count $${arithName(e.object)})`
+          : `$${arithName(e.object)}_${e.name}`;
       case "call": {
         const flat = flattenName(e.callee);
         if (flat === "len") return `(count $${arithName(e.args[0]!)})`;
@@ -6053,6 +7717,34 @@ function fishEmit(module: Module) {
   const index1 = (e: Expr, env: Env): string =>
     e.kind === "int" ? String(e.value + 1) : `(math ${math(e, env)} + 1)`;
   const val = (e: Expr, env: Env): string => {
+    if (e.kind === "call" && e.callee.kind === "name" &&
+        e.callee.name === "slice" && e.args[0] && e.args[1]?.kind === "int") {
+      const start = e.args[1].value + 1;
+      const len = e.args[2]?.kind === "int"
+        ? e.args[2].value - e.args[1].value : null;
+      return `(string sub -s ${start}${len !== null ? ` -l ${len}` : ""} ${val(e.args[0], env)})`;
+    }
+    if (e.kind === "call" && e.callee.kind === "member" &&
+        ["upper", "toUpperCase", "lower", "toLowerCase", "trim", "replace", "replaceAll", "join", "split"]
+          .includes(e.callee.name)) {
+      const obj = val(e.callee.object, env);
+      if (["upper", "toUpperCase"].includes(e.callee.name)) return `(string upper ${obj})`;
+      if (["lower", "toLowerCase"].includes(e.callee.name)) return `(string lower ${obj})`;
+      if (e.callee.name === "trim") return `(string trim ${obj})`;
+      if (e.callee.name === "join")
+        return `(string join ${e.args[0] ? val(e.args[0], env) : '","'} ${obj})`;
+      if (e.callee.name === "split")
+        return `(string split ${e.args[0] ? val(e.args[0], env) : '","'} ${obj})`;
+      return `(string replace ${e.callee.name === "replaceAll" ? "-a " : ""}` +
+        `${e.args.map((a) => val(a, env)).join(" ")} ${obj})`;
+    }
+    if ((e.kind === "binary" && ["||", "&&", "??"].includes(e.op) &&
+         (isStringy(e.left, env, sigs) || isStringy(e.right, env, sigs))) ||
+        e.kind === "ternary") {
+      t2(losses, "fish/conditional-expr",
+        "conditional/default expression has no Fish value form in this subset");
+      return '""';
+    }
     if (e.kind === "string") return JSON.stringify(e.value);
     if (e.kind === "interp" || concatParts(e, env, sigs)) {
       const parts = e.kind === "interp" ? e.parts : concatParts(e, env, sigs)!;
@@ -6083,6 +7775,20 @@ function fishEmit(module: Module) {
     }
   };
   const cond = (e: Expr, env: Env): string => {
+    if (e.kind === "call" && e.callee.kind === "member" &&
+        ["startsWith", "endsWith", "includes", "contains"].includes(e.callee.name) &&
+        e.args[0]?.kind === "string") {
+      const pat = e.args[0].value;
+      const glob = e.callee.name === "startsWith" ? `${pat}*`
+        : e.callee.name === "endsWith" ? `*${pat}` : `*${pat}*`;
+      return ["includes", "contains"].includes(e.callee.name) &&
+          infer(e.callee.object, env, sigs).kind === "array"
+        ? `contains ${JSON.stringify(pat)} ${val(e.callee.object, env)}`
+        : `string match -q ${JSON.stringify(glob)} ${val(e.callee.object, env)}`;
+    }
+    if (e.kind === "binary" && e.right.kind === "string" &&
+        e.right.value === "" && ["==", "!="].includes(e.op))
+      return `test ${e.op === "==" ? "-z" : "-n"} ${val(e.left, env)}`;
     if (e.kind === "binary" && e.op === "&&")
       return `${cond(e.left, env)}; and ${cond(e.right, env)}`;
     if (e.kind === "binary" && e.op === "||")
@@ -6129,6 +7835,10 @@ function fishEmit(module: Module) {
       }
       case "expr": {
         const e = s.expr;
+        if (e.kind === "call" && e.callee.kind === "member" &&
+            ["push", "append", "unshift"].includes(e.callee.name) &&
+            e.callee.object.kind === "name")
+          return `set ${e.callee.name === "unshift" ? "-p" : "-a"} ${e.callee.object.name} ${e.args.map((a) => val(a, env)).join(" ")}`;
         if (e.kind === "call") {
           const flat = flattenName(e.callee);
           if (flat === "print") return `echo ${e.args.map((a) => val(a, env)).join(" ")}`;
@@ -6211,8 +7921,9 @@ function fishLift(source: string) {
   const losses = new Losses();
   scanT2(source, "fish", losses, [
     [/\beval\b/, "eval", "eval is native-only"],
-    [/\bswitch\b/, "switch", "switch/case is native-only in this subset"],
+    [/\bargparse\b/, "argparse", "argparse option parsing is native-only in this subset"],
     [/\bfunction\s+\w+\s+--on-event\b/, "event", "event handlers are native-only"],
+    [/(^|[;\n])\s*trap\b/, "trap", "trap is native-only (fish has no trap; --on-signal is the native form)"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = source.replace(/^#!.*$/m, "");
@@ -6272,6 +7983,83 @@ function fishLift(source: string) {
       }
       if (pp.peek().kind === "ident") {
         const cmd = pp.ident();
+        if (cmd === "string") {
+          const sub = pp.ident();
+          let all = false;
+          const flags: Record<string, Expr> = {};
+          const sargs: Expr[] = [];
+          while (!pp.is(")") && !pp.eof()) {
+            if (pp.is("-")) {
+              pp.next();
+              if (pp.is("-")) pp.next();
+              const flag = pp.ident();
+              if (flag === "a" || flag === "all") all = true;
+              else if (["s", "start", "l", "length", "e", "end", "m", "max"]
+                  .includes(flag))
+                flags[flag] = pp.parseUnary();
+              else if (flag !== "q" && flag !== "quiet")
+                flags[flag] = { kind: "bool", value: true };
+              continue;
+            }
+            if (pp.is(",")) {
+              pp.next();
+              sargs.push({ kind: "string", value: "," });
+              continue;
+            }
+            sargs.push(commandArg(pp));
+          }
+          pp.expect(")");
+          const obj = sargs[sargs.length - 1]!;
+          t1(losses, "fish/string-builtin",
+            `string ${sub} lowered to a string method/len`);
+          if (sub === "upper") return { kind: "call",
+            callee: { kind: "member", object: obj, name: "upper" }, args: [] };
+          if (sub === "lower") return { kind: "call",
+            callee: { kind: "member", object: obj, name: "lower" }, args: [] };
+          if (sub === "trim") return { kind: "call",
+            callee: { kind: "member", object: obj, name: "trim" }, args: [] };
+          if (sub === "length") return { kind: "call",
+            callee: { kind: "name", name: "len" }, args: [obj] };
+          if (sub === "replace" && sargs.length === 3) return { kind: "call",
+            callee: { kind: "member", object: obj,
+              name: all ? "replaceAll" : "replace" },
+            args: [sargs[0]!, sargs[1]!] };
+          if (sub === "sub") {
+            const startE = flags.s ?? flags.start;
+            const lenE = flags.l ?? flags.length;
+            const endE = flags.e ?? flags.end;
+            const start = startE?.kind === "int" ? startE.value - 1 : 0;
+            const to = endE?.kind === "int" ? endE.value
+              : lenE?.kind === "int" ? start + lenE.value : null;
+            return { kind: "call",
+              callee: { kind: "name", name: "slice" },
+              args: [obj, { kind: "int", value: start },
+                to !== null ? { kind: "int", value: to }
+                  : { kind: "null" }] };
+          }
+          if (sub === "join" && sargs.length >= 2) return { kind: "call",
+            callee: { kind: "member", object: obj, name: "join" },
+            args: [sargs[0]!] };
+          if (sub === "split" && sargs.length >= 2 && !flags.m && !flags.max)
+            return { kind: "call",
+              callee: { kind: "member", object: obj, name: "split" },
+              args: [sargs[0]!] };
+          if (sub === "match" && sargs.length >= 2 &&
+              sargs[0]!.kind === "string") {
+            const pat = (sargs[0] as { value: string }).value;
+            const core = pat.replace(/^\*/, "").replace(/\*$/, "");
+            const method = pat.startsWith("*") && pat.endsWith("*") &&
+                pat.length > 1 ? "contains"
+              : pat.endsWith("*") ? "startsWith"
+              : pat.startsWith("*") ? "endsWith" : null;
+            if (method && !/[*?[\]]/.test(core)) return { kind: "call",
+              callee: { kind: "member", object: obj, name: method },
+              args: [{ kind: "string", value: core }] };
+          }
+          t2(losses, "fish/string-builtin",
+            `string ${sub} is native-only in this subset`);
+          return obj;
+        }
         const args: Expr[] = [];
         while (!pp.is(")") && !pp.eof()) args.push(commandArg(pp));
         pp.expect(")");
@@ -6286,26 +8074,68 @@ function fishLift(source: string) {
   };
   function commandArg(pp: Parser): Expr {
     const t = pp.peek();
-    if (t.kind === "ident" && !["end", "else"].includes(t.value)) {
+    if (t.kind === "ident" && !t.value.startsWith("$") &&
+        !["end", "else"].includes(t.value)) {
       pp.next();
       return { kind: "string", value: t.value };
     }
     return pp.parseUnary();
   }
-  const STOPS = ["end", "else"];
+  const STOPS = ["end", "else", "case"];
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
     for (;;) {
       p.skipSemis();
       if (p.eof() || STOPS.includes(p.peek().value)) break;
+      // `cmd; and stmt` / `cmd; or stmt`: conditional on previous exit status
+      if (["and", "or"].includes(p.peek().value) && body.length) {
+        const op = p.next().value;
+        const prev = body.pop()!;
+        const condExpr: Expr = prev.kind === "expr" ? prev.expr
+          : prev.kind === "if" ? prev.cond : { kind: "bool", value: true };
+        const next = stmt(known);
+        t1(losses, "fish/and-or",
+          `${op} chain lowered to a conditional; exit status is the truth value`);
+        body.push({ kind: "if",
+          cond: op === "and" ? condExpr
+            : { kind: "unary", op: "!", expr: condExpr },
+          then: next ? [next] : [] });
+        continue;
+      }
+      const before = p.pos;
       const s = stmt(known); if (s) body.push(s);
+      if (p.pos === before) p.next(); // never spin on an unparseable token
     }
     return body;
   }
   function condition(): Expr {
     if (p.match("not")) return { kind: "unary", op: "!", expr: condition() };
+    if (p.is("contains")) {
+      p.next();
+      if (p.is("-")) { p.next(); p.next(); } // --
+      const needle = commandArg(p);
+      const hay = p.parseUnary();
+      t1(losses, "fish/contains", "contains lowered to includes()");
+      return { kind: "call",
+        callee: { kind: "member", object: hay, name: "contains" },
+        args: [needle] };
+    }
     if (p.is("test")) {
       p.next();
+      if (p.is("-") && p.peek(1).kind === "ident" &&
+          /^[a-zA-Z]$/.test(p.peek(1).value)) {
+        const flag = p.peek(1).value;
+        if (flag === "z" || flag === "n") {
+          p.next(); p.next();
+          return { kind: "binary", op: flag === "z" ? "==" : "!=",
+            left: p.parseUnary(), right: { kind: "string", value: "" } };
+        }
+        p.next(); p.next();
+        const operand = p.parseUnary();
+        t2(losses, "fish/file-test",
+          `test -${flag} (file/variable state) is native-only in this subset`);
+        return operand;
+      }
       const left = p.parseUnary();
       const t = p.peek();
       const testOps: Record<string, string> = {
@@ -6318,8 +8148,9 @@ function fishLift(source: string) {
       }
       if (["=", "==", "!="].includes(t.value)) {
         p.next();
+        // bare words in test are strings, not variables: test $x = hello
         return { kind: "binary", op: t.value === "!=" ? "!=" : "==",
-          left, right: p.parseUnary() };
+          left, right: commandArg(p) };
       }
       return left;
     }
@@ -6342,6 +8173,56 @@ function fishLift(source: string) {
       const line = t.span.line;
       while (!p.eof() && p.peek().span.line === line) p.next();
       return { kind: "comment", text: "slop T2 fish/operator" };
+    }
+    if (t.value === "switch") {
+      p.next();
+      const subject = commandArg(p);
+      const cases: { cond: Expr | null; body: Stmt[] }[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("end")) { p.next(); break; }
+        if (p.eof()) break;
+        p.expect("case");
+        const pats: Expr[] = [];
+        const line = p.toks[p.pos - 1]!.span.line;
+        while (!p.eof() && p.peek().span.line === line &&
+               p.peek().value !== ";")
+          pats.push(commandArg(p));
+        const body = block(new Set(known));
+        const conds = pats.map((pat): Expr | null => {
+          if (pat.kind !== "string") return { kind: "binary", op: "==",
+            left: subject, right: pat };
+          if (pat.value === "*") return null;
+          const core = pat.value.replace(/^\*/, "").replace(/\*$/, "");
+          if (/[*?]/.test(pat.value) && !/[*?\[]/.test(core)) {
+            const method = pat.value.startsWith("*") && pat.value.endsWith("*")
+              ? "contains" : pat.value.endsWith("*") ? "startsWith" : "endsWith";
+            t1(losses, "fish/switch-glob",
+              `case ${pat.value} lowered to ${method}()`);
+            return { kind: "call",
+              callee: { kind: "member", object: subject, name: method },
+              args: [{ kind: "string", value: core }] };
+          }
+          if (/[*?\[]/.test(pat.value))
+            t2(losses, "fish/switch-glob",
+              `case glob pattern ${pat.value} is native-only in this subset`);
+          return { kind: "binary", op: "==", left: subject, right: pat };
+        });
+        cases.push({
+          cond: conds.includes(null) ? null
+            : conds.reduce((a, b) => ({ kind: "binary", op: "||",
+                left: a!, right: b! }) as Expr),
+          body });
+      }
+      t1(losses, "fish/switch", "switch/case lowered to an if/else chain");
+      let chain: Stmt[] | undefined =
+        cases.find((c) => c.cond === null)?.body;
+      for (let ci = cases.length - 1; ci >= 0; ci--) {
+        const c = cases[ci]!;
+        if (c.cond === null) continue;
+        chain = [{ kind: "if", cond: c.cond, then: c.body, else: chain }];
+      }
+      return chain?.[0] ?? { kind: "comment", text: "switch (no arms)" };
     }
     if (t.value === "if") {
       p.next();
@@ -6378,7 +8259,13 @@ function fishLift(source: string) {
       p.next();
       const name = p.ident();
       p.expect("in");
-      const iter = p.parseUnary();
+      const forLine = t.span.line;
+      const iterItems: Expr[] = [];
+      while (!p.eof() && p.peek().span.line === forLine &&
+             p.peek().value !== ";")
+        iterItems.push(commandArg(p));
+      const iter: Expr = iterItems.length === 1 ? iterItems[0]!
+        : { kind: "array", items: iterItems };
       const body = block(new Set([...known, name]));
       p.expect("end");
       if (iter.kind === "call" && flattenName(iter.callee) === "__seq" &&
@@ -6394,9 +8281,23 @@ function fishLift(source: string) {
       }
       return { kind: "forEach", name, iter, body };
     }
+    if (t.value === "not") {
+      // not cmd / not test ... as a statement (exit-status negation)
+      const cond = condition();
+      return { kind: "expr", expr: cond };
+    }
     if (t.value === "set") {
       p.next();
-      while (p.is("-")) { p.next(); p.ident(); }
+      let append = false, prepend = false;
+      while (p.is("-")) {
+        p.next();
+        if (p.is("-")) p.next();
+        const flag = p.ident();
+        if (flag === "a" || flag === "append") append = true;
+        if (flag === "p" || flag === "prepend") prepend = true;
+        if (flag === "e" || flag === "erase")
+          t2(losses, "fish/set-erase", "set -e (erase) is native-only in this subset");
+      }
       const name = p.ident();
       if (p.match("[")) {
         const idx = p.parseExpr(); p.expect("]");
@@ -6411,6 +8312,13 @@ function fishLift(source: string) {
       const values: Expr[] = [];
       while (!p.eof() && p.peek().span.line === line && p.peek().value !== ";")
         values.push(commandArg(p));
+      if (append || prepend) {
+        known.add(name);
+        return { kind: "expr", expr: { kind: "call",
+          callee: { kind: "member", object: { kind: "name", name },
+            name: append ? "push" : "unshift" },
+          args: values } };
+      }
       const init = values.length > 1 ? { kind: "array", items: values } as Expr
         : values[0];
       if (!known.has(name)) {
@@ -6470,12 +8378,25 @@ function fishLift(source: string) {
       const name = p.ident();
       // skip flags/--argument-names
       const argNames: string[] = [];
-      while (p.is("-")) {
-        p.next(); p.next();
-        const flag = p.ident();
+      while ((p.is("-") || p.is("--")) && p.peek().span.line === t.span.line) {
+        p.next();
+        if (p.is("-")) p.next();
+        let flag = p.ident();
+        while (p.is("-") && p.peek(1).kind === "ident" &&
+               p.peek().span.line === t.span.line) {
+          p.next();
+          flag += "-" + p.ident();
+        }
         if (flag === "argument-names") {
           while (p.peek().kind === "ident" && p.peek().span.line === t.span.line)
             argNames.push(p.ident());
+        } else if (flag === "description" || flag === "wraps" ||
+                   flag === "inherit-variable") {
+          if (p.peek().span.line === t.span.line &&
+              !p.is("-")) p.next(); // flag value
+        } else if (flag.startsWith("on-")) {
+          t2(losses, "fish/event", "event handlers are native-only");
+          if (p.peek().span.line === t.span.line && !p.is("-")) p.next();
         }
       }
       const known = new Set<string>();
@@ -6496,6 +8417,27 @@ function fishLift(source: string) {
       for (let i = params.length + 1; i <= maxArg; i++) params.push({ name: `arg${i}` });
       const fixedBody = JSON.parse(JSON.stringify(rest).replace(/__arg(\d+)/g, "arg$1")) as Stmt[];
       decls.push({ kind: "fn", name, params, body: fixedBody, exported: true });
+      continue;
+    }
+    if (["and", "or"].includes(p.peek().value)) {
+      const op = p.next().value;
+      const main = decls[decls.length - 1];
+      const prev = main?.kind === "fn" && main.name === "_main"
+        ? main.body.pop() : undefined;
+      const next = stmt(knownTop);
+      if (prev && next) {
+        t1(losses, "fish/and-or",
+          `${op} chain lowered to a conditional; exit status is the truth value`);
+        const condExpr: Expr = prev.kind === "expr" ? prev.expr
+          : { kind: "bool", value: true };
+        pushMain(decls, { kind: "if",
+          cond: op === "and" ? condExpr
+            : { kind: "unary", op: "!", expr: condExpr },
+          then: [next] });
+        continue;
+      }
+      if (prev) pushMain(decls, prev);
+      if (next) pushMain(decls, next);
       continue;
     }
     const s = stmt(knownTop);
@@ -7368,7 +9310,6 @@ function cobolEmit(module: Module) {
 function cobolLift(source: string) {
   const losses = new Losses();
   scanT2(source, "cobol", losses, [
-    [/\bEVALUATE\b/i, "evaluate", "EVALUATE is native-only in this subset"],
     [/\bGO\s+TO\b/i, "goto", "GO TO is native-only"],
     [/\bCALL\s+"/i, "call", "CALL to external programs is native-only in this subset"],
     [/\bACCEPT\b/i, "accept", "ACCEPT (input) is native-only in this subset"],
@@ -7420,7 +9361,8 @@ function cobolLift(source: string) {
   const skipPeriods = () => { while (p.peek().value === "." || p.peek().kind === "newline") p.next(); };
   const VERBS = ["move", "compute", "add", "subtract", "multiply", "divide",
     "display", "if", "else", "end_if", "perform", "end_perform", "exit",
-    "stop", "goback", "continue", "string", "call", "evaluate", "accept"];
+    "stop", "goback", "continue", "string", "call", "evaluate", "accept",
+    "when", "end_evaluate"];
 
   type CobolVar = { name: string; type: Type; level: number; value?: Expr; occurs?: number };
   function parseDataSection(): CobolVar[] {
@@ -7621,6 +9563,33 @@ function cobolLift(source: string) {
       const para = p.ident();
       t2(losses, "cobol/perform-para", `PERFORM ${para} (paragraph) is native-only in this subset`);
       return { kind: "comment", text: `slop T2 cobol/perform-para ${para}` };
+    }
+    if (t.value === "evaluate") {
+      p.next();
+      const scrut = expr(p);
+      const arms: CaseArm[] = [];
+      for (;;) {
+        skipPeriods();
+        if (p.is("end_evaluate") || p.eof()) break;
+        if (!p.match("when")) break;
+        let cond: Expr | null = null;
+        if (!p.match("other")) {
+          const lo = expr(p);
+          if (scrut.kind === "bool" && scrut.value === true) cond = lo;
+          else if (p.match("thru") || p.match("through"))
+            cond = rangeCond(scrut, lo, expr(p));
+          else cond = eqCond(scrut, lo);
+        }
+        arms.push({ cond, body: block(new Set(known), ["when", "end_evaluate"]) });
+      }
+      p.match("end_evaluate");
+      if (!arms.length) {
+        t2(losses, "cobol/evaluate", "EVALUATE without WHEN arms is native-only");
+        return { kind: "comment", text: "slop T2 cobol/evaluate" };
+      }
+      t1(losses, "cobol/evaluate", "EVALUATE lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty EVALUATE" };
     }
     if (t.value === "exit") {
       p.next();

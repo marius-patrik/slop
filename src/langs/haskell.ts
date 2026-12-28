@@ -209,7 +209,7 @@ const BIN: Record<string, { prec: number; right?: boolean; ir: string }> = {
   ":": { prec: 5, right: true, ir: ":" },
   "+": { prec: 6, ir: "+" }, "-": { prec: 6, ir: "-" },
   "*": { prec: 7, ir: "*" }, "/": { prec: 7, ir: "/" },
-  "`div`": { prec: 7, ir: "//" }, "`mod`": { prec: 7, ir: "%" },
+  "`div`": { prec: 7, ir: "//" }, "`mod`": { prec: 7, ir: "mod" },
   "`quot`": { prec: 7, ir: "//" }, "`rem`": { prec: 7, ir: "%" },
   "^": { prec: 8, right: true, ir: "**" }, "**": { prec: 8, right: true, ir: "**" },
   "!!": { prec: 9, ir: "!!" },
@@ -267,8 +267,8 @@ function parseExpr(p: P, minPrec = 0): Expr {
         ? { kind: "binary", op: "in", left, right }
         : call(calleeOf(fn), [left, right]);
     } else {
-      if (t.value === "`quot`" || t.value === "`rem`")
-        p.losses.t1("haskell/quot", "quot/rem truncate toward zero; IR // and % may floor in targets");
+      if (t.value === "`quot`")
+        p.losses.t1("haskell/quot", "quot truncates toward zero; IR // floors in targets");
       left = { kind: "binary", op: info.ir, left, right };
     }
   }
@@ -667,7 +667,8 @@ function expr(e: Expr, losses: Losses): string {
         `(${self(key)}, ${self(value)})`).join(", ")}]`;
     case "binary": {
       if (e.op === "//") return `(${self(e.left)} \`div\` ${self(e.right)})`;
-      if (e.op === "%") return `(${self(e.left)} \`mod\` ${self(e.right)})`;
+      if (e.op === "mod") return `(${self(e.left)} \`mod\` ${self(e.right)})`;
+      if (e.op === "%") return `(${self(e.left)} \`rem\` ${self(e.right)})`;
       if (e.op === "in") return `(${self(e.left)} \`elem\` ${self(e.right)})`;
       if (e.op === "+" && (isStr(e.left) || isStr(e.right)))
         return `(${self(e.left)} ++ ${self(e.right)})`;

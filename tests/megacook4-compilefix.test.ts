@@ -24,7 +24,7 @@ const constructs = (r: { report: { entries: { tier: string; construct: string }[
 describe("megacook4 compilefix: corpus targets", () => {
   test("no compile-failed for amaranth/makefile/systemd-unit/objective-cpp", async () => {
     const report = await runCorpus(CORPUS, { targets: TARGETS });
-    expect(report.summary.total).toBe(36);
+    expect(report.summary.total).toBe(CORPUS.length * 4);
     expect(report.summary["compile-failed"]).toBe(0);
     expect(report.summary.mismatch).toBe(0);
     expect(report.summary["run-failed"]).toBe(0);
@@ -32,8 +32,11 @@ describe("megacook4 compilefix: corpus targets", () => {
       report.entries.filter((e) => e.to === to).map((e) => e.status);
     // check-only: compile check passes, differential honestly skipped
     for (const to of ["makefile", "systemd-unit"]) {
-      expect(byTarget(to).filter((s) => s === "skipped").length, to).toBe(8);
-      expect(byTarget(to).filter((s) => s === "refused").length, to).toBe(1);
+      // every case skipped (check-only) or refused (no try form)
+      expect(byTarget(to).filter((s) => s === "skipped" || s === "refused").length, to)
+        .toBe(CORPUS.length);
+      expect(byTarget(to).filter((s) => s === "refused").length, to)
+        .toBeGreaterThan(0);
     }
     expect(byTarget("amaranth").every((s) => s === "refused")).toBe(true);
     // objective-cpp: skipped (Foundation env) or refused, never failed

@@ -9,7 +9,8 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
-import { canonicalizeMethods, indent, isSpread, isSpreadEntry, matchToTernary, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
+import { declToMarker, enumValueDecls, isInterfaceClass } from "./megacook-shared";
+import { canonicalizeMethods, incdecAssign, indent, isSpread, isSpreadEntry, matchToTernary, mergeMainDecls, mapVarNames, renameCalls, splitKwargs, spreadArg, stmtStr, stmtsStr, switchToIf, truncIntDivLiterals, type StmtOpts } from "../emit";
 
 type Cfg = {
   id: string; name: string; extensions: string[]; semantics: Semantics;
@@ -117,7 +118,8 @@ function skipAngles(p: Parser) {
  * Parse a Java/C# type. Returns undefined for `var` (inferred).
  * int/String/boolean/double/List<T>/Map<K,V>/int[] and C# spellings.
  */
-export function parseBraceType(p: Parser, losses: Losses, cs: boolean, allowSize = false): Type | undefined {
+export function parseBraceType(p: Parser, losses: Losses, cs: boolean,
+    allowSize = false, sizeOut?: { size?: Expr }): Type | undefined {
   skipAnnotations(p, losses, cs);
   if (p.is("(")) { // C# tuple type
     p.next();
@@ -182,8 +184,8 @@ export function parseBraceType(p: Parser, losses: Losses, cs: boolean, allowSize
     if (p.is("[")) { // int[] (also C# int[,], new int[3])
       p.next();
       if (allowSize && !p.is("]") && !p.is(",")) {
-        p.parseExpr();
-        t1Once(losses, `${cs ? "csharp" : "java"}/array-size`, "array allocation size dropped; empty array in IR");
+        const size = p.parseExpr();
+        if (sizeOut && !sizeOut.size) sizeOut.size = size;
       }
       while (p.match(",")) t1Once(losses, "csharp/multidim-array", "multi-dimensional array lowered to nested array");
       p.expect("]");
@@ -210,12 +212,13 @@ function parseParams(p: Parser, losses: Losses, cs: boolean): Param[] {
     if (mods.has("ref") || mods.has("out") || mods.has("in"))
       t1Once(losses, "csharp/ref-param", "ref/out/in parameter lowered to plain parameter; aliasing lost");
     let type = parseBraceType(p, losses, cs);
-    if (p.match("...")) type = T.array(type ?? T.any); // Java varargs
+    const variadic = p.match("...") || mods.has("params");
+    if (variadic) type = T.array(type ?? T.any); // Java varargs / C# params
     if (p.is("@")) p.next(); // C# verbatim name
     const name = p.ident();
     while (p.is("[")) { p.next(); p.expect("]"); type = T.array(type ?? T.any); } // int xs[]
     const def = p.match("=") ? p.parseExpr() : undefined;
-    params.push({ name, type, default: def });
+    params.push({ name, type, default: def, variadic });
   } while (p.match(","));
   p.expect(")");
   return params;
@@ -304,6 +307,25 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
   if (t.kind === "comment") { p.next(); return [{ kind: "comment", text: t.value }]; }
   skipAnnotations(p, losses, cs);
   if (p.is("{")) return parseBlock(p, losses, cs); // bare block, flattened
+  { // local type declaration -> nested-decl marker statement
+    const save = p.pos;
+    skipModifiers(p);
+    if (["class", "interface", "enum", "record"].includes(p.peek().value)) {
+      p.pos = save;
+      const decls = parseTypeDecl(p, losses, cs);
+      const out: Stmt[] = [];
+      for (const d of decls) {
+        if (d.kind === "const") out.push({ kind: "let", name: d.name,
+          mutable: false, init: d.value });
+        else if (d.kind === "fn") out.push({ kind: "let", name: d.name,
+          mutable: false, init: { kind: "lambda", params: d.params,
+            ret: d.ret, body: d.body, async: d.async } });
+        else out.push({ kind: "expr", expr: declToMarker(d) });
+      }
+      return out;
+    }
+    p.pos = save;
+  }
 
   const kw = p.peek().value;
   if (kw === "return") {
@@ -332,16 +354,26 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
   }
   if (kw === "if") {
     p.next(); p.expect("(");
+    const binds = ((p as unknown as { __binds?: { name: string; subject: Expr }[] })
+      .__binds ??= []);
+    const mark = binds.length;
     const cond = p.parseExpr(); p.expect(")");
-    const then = parseBody(p, losses, cs);
+    const pre = binds.splice(mark).map((b): Stmt =>
+      ({ kind: "let", name: b.name, mutable: false, init: b.subject }));
+    const then = [...pre, ...parseBody(p, losses, cs)];
     let els: Stmt[] | undefined;
     if (p.match("else")) els = parseBody(p, losses, cs);
     return [{ kind: "if", cond, then, else: els }];
   }
   if (kw === "while") {
     p.next(); p.expect("(");
+    const binds = ((p as unknown as { __binds?: { name: string; subject: Expr }[] })
+      .__binds ??= []);
+    const mark = binds.length;
     const cond = p.parseExpr(); p.expect(")");
-    return [{ kind: "while", cond, body: parseBody(p, losses, cs) }];
+    const pre = binds.splice(mark).map((b): Stmt =>
+      ({ kind: "let", name: b.name, mutable: false, init: b.subject }));
+    return [{ kind: "while", cond, body: [...pre, ...parseBody(p, losses, cs)] }];
   }
   if (kw === "do") {
     p.next();
@@ -393,34 +425,66 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
   }
   if (kw === "try") {
     p.next();
-    if (p.is("(")) { // try-with-resources: declarations dropped, T1
-      skipBalanced(p, "(", ")");
-      t1Once(losses, `${cs ? "csharp" : "java"}/try-resources`, "try-with-resources declarations dropped; disposal not in IR");
+    const resources: Stmt[] = [];
+    const closers: Stmt[] = [];
+    if (p.is("(")) { // try-with-resources / C# using declaration in try
+      p.next();
+      while (!p.is(")") && !p.eof()) {
+        skipAnnotations(p, losses, cs);
+        const decl = tryTypedDecl(p, losses, cs);
+        let name: string;
+        let init: Expr | undefined;
+        if (decl) {
+          name = decl.name;
+          if (p.match("=")) init = p.parseExpr();
+          resources.push({ kind: "let", name, type: decl.type,
+            mutable: false, init });
+        } else {
+          // Java 9: try (existingVar) — no declaration
+          const e = p.parseExpr();
+          name = e.kind === "name" ? e.name : "__resource";
+          if (e.kind !== "name")
+            resources.push({ kind: "let", name, mutable: false, init: e });
+        }
+        closers.unshift({ kind: "expr", expr: { kind: "call",
+          callee: { kind: "member", object: { kind: "name", name },
+            name: cs ? "Dispose" : "close" }, args: [] } });
+        if (!p.match(";")) break;
+      }
+      p.expect(")");
+      t1Once(losses, `${cs ? "csharp" : "java"}/try-resources`,
+        "try-with-resources lowered to let + try/finally close()");
     }
     const body = parseBody(p, losses, cs);
-    let catchName: string | undefined, catchType: string | undefined;
-    let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
+    let finallyBody: Stmt[] | undefined;
+    const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
     while (p.is("catch")) {
       p.next();
-      let name: string | undefined, type: string | undefined;
+      let name: string | undefined;
+      const types: (string | undefined)[] = [];
       if (p.is("(")) {
         p.next();
         if (!p.is(")")) {
           const t = parseBraceType(p, losses, cs);
-          type = t?.kind === "named" ? t.name : t?.kind;
-          while (p.match("|")) parseBraceType(p, losses, cs); // multi-catch
+          types.push(t?.kind === "named" ? t.name : t?.kind);
+          while (p.match("|")) { // multi-catch: one clause per type
+            const t2 = parseBraceType(p, losses, cs);
+            types.push(t2?.kind === "named" ? t2.name : t2?.kind);
+          }
           if (p.peek().kind === "ident") name = p.ident();
         }
         p.expect(")");
       }
       const b = parseBody(p, losses, cs);
-      if (catchBody) {
-        t1Once(losses, `${cs ? "csharp" : "java"}/catch`, "additional catch clause merged into first catch");
-        catchBody.push(...b);
-      } else { catchBody = b; catchName = name; catchType = type; }
+      for (const type of types.length ? types : [undefined])
+        catches.push({ name, type, body: b });
     }
     if (p.match("finally")) finallyBody = parseBody(p, losses, cs);
-    return [{ kind: "try", body, catchName, catchType, catchBody, finallyBody }];
+    const first = catches[0];
+    return [...resources, { kind: "try", body, catchName: first?.name, catchType: first?.type,
+      catchBody: first?.body, catches: catches.length > 1 ? catches : undefined,
+      finallyBody: closers.length
+        ? [...closers, ...(finallyBody ?? [])] : finallyBody }];
   }
   if (kw === "switch") {
     p.next(); p.expect("(");
@@ -556,7 +620,7 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
     return [{ kind: "assign", target: e, op, value }];
   }
   p.match(";");
-  return [{ kind: "expr", expr: e }];
+  return [incdecAssign(e) ?? { kind: "expr", expr: e }];
 }
 
 /** C# interpolated string body -> IR interp parts ($"hi {name}"). */
@@ -592,6 +656,7 @@ function parseInterpBody(p: Parser, losses: Losses, cs: boolean, body: string): 
 
 function makeParser(source: string, losses: Losses, cs: boolean): Parser {
   const p = new Parser(lex(source), cs ? "csharp" : "java");
+  p.onLoss = (tier, construct, detail) => losses.add(tier, construct, detail);
   p.keywords = {
     true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
     null: { kind: "null" },
@@ -621,11 +686,15 @@ function makeParser(source: string, losses: Losses, cs: boolean): Parser {
         }
         const type = parseBraceType(p, losses, cs);
         const typeName = type?.kind === "named" ? type.name : (type?.kind ?? "Object");
-        // pattern binding: o instanceof String s / o is string s
+        // pattern binding: o instanceof String s / o is string s —
+        // bound at the start of the if/while branch (parseStmt)
         if (p.peek().kind === "ident" && !["&&", "||", ")", ";", ",", "?", ":"].includes(p.peek().value)) {
           const bind = p.ident();
+          const binds = ((p as unknown as { __binds?: { name: string; subject: Expr }[] })
+            .__binds ??= []);
+          binds.push({ name: bind, subject: e });
           t1Once(losses, `${cs ? "csharp" : "java"}/pattern-binding`,
-            `pattern variable ${bind} not bound in IR; type test kept`);
+            `pattern variable ${bind} bound in branch; use inside the condition itself is not bound`);
         }
         t1Once(losses, `${cs ? "csharp" : "java"}/${op}`, `${op} type test bridged as binary op`);
         e = { kind: "binary", op: cs ? "is" : "instanceof", left: e, right: { kind: "name", name: typeName } };
@@ -766,7 +835,13 @@ function makeParser(source: string, losses: Losses, cs: boolean): Parser {
     }
     if (t.value === "++" || t.value === "--") { // prefix increment
       pp.next();
-      return { kind: "binary", op: t.value === "++" ? "+=" : "-=", left: pp.parseUnary(), right: { kind: "int", value: 1 } };
+      const target = pp.parseUnary();
+      if (target.kind === "name")
+        return { kind: "binary", op: ":=", left: target,
+          right: { kind: "binary", op: t.value === "++" ? "+" : "-",
+            left: target, right: { kind: "int", value: 1 } } };
+      return { kind: "binary", op: t.value === "++" ? "pre++" : "pre--",
+        left: target, right: { kind: "int", value: 1 } };
     }
     if (t.value === "default" && cs) { pp.next(); if (pp.is("(")) skipBalanced(pp, "(", ")"); return { kind: "null" }; }
     if (t.value === "new") {
@@ -776,7 +851,8 @@ function makeParser(source: string, losses: Losses, cs: boolean): Parser {
         pp.next(); pp.expect("]");
         return pp.is("{") ? parseBraceInit(pp, losses, cs) : { kind: "array", items: [] };
       }
-      const type = parseBraceType(pp, losses, cs, true);
+      const sizeOut: { size?: Expr } = {};
+      const type = parseBraceType(pp, losses, cs, true, sizeOut);
       const baseName = type?.kind === "named" ? type.name
         : type?.kind === "array" ? "Array" : type?.kind === "map" ? "Map" : "Object";
       if (pp.is("{")) return parseBraceInit(pp, losses, cs); // new List<int>{...} / new Foo{...}
@@ -799,14 +875,47 @@ function makeParser(source: string, losses: Losses, cs: boolean): Parser {
         return { kind: "new", callee: { kind: "name", name: baseName }, args,
           typeArgs: type?.kind === "named" ? type.args : undefined };
       }
-      if (type?.kind === "array") { // new int[3] (size was consumed as [] by type parser only when empty)
-        t1Once(losses, `${cs ? "csharp" : "java"}/array-size`, "array allocation size dropped; empty array in IR");
+      if (type?.kind === "array") { // new int[3]: zero-filled allocation
+        if (sizeOut.size) {
+          const elem = type.of;
+          const fill: Expr = elem.kind === "int" || elem.kind === "float"
+            ? { kind: elem.kind, value: 0 }
+            : elem.kind === "bool" ? { kind: "bool", value: false }
+            : { kind: "null" };
+          return { kind: "call", callee: { kind: "name", name: "__arrayOf" },
+            args: [sizeOut.size, fill] };
+        }
         return { kind: "array", items: [] };
       }
       return { kind: "new", callee: { kind: "name", name: baseName }, args: [],
         typeArgs: type?.kind === "named" ? type.args : undefined };
     }
     if (t.value === "{") return parseBraceInit(pp, losses, cs);
+    if (t.kind === "ident" || t.value === "this" || t.value === "super") {
+      // method reference: String::length / this::run / a.b.C::new
+      let i = 1;
+      while (pp.peek(i).value === "." && pp.peek(i + 1).kind === "ident") i += 2;
+      if (pp.peek(i).value === "::" &&
+          (pp.peek(i + 1).kind === "ident" || pp.peek(i + 1).value === "new")) {
+        const parts = [pp.next().value];
+        while (pp.match(".")) parts.push(pp.ident());
+        pp.expect("::");
+        const mname = pp.next().value;
+        const obj: Expr = parts.length === 1
+          ? { kind: "name", name: parts[0] === "super" ? "this" : parts[0]! }
+          : { kind: "member", object: { kind: "name", name: parts[0]! },
+              name: parts.slice(1).join(".") };
+        t1Once(losses, `${cs ? "csharp" : "java"}/method-reference`,
+          `method reference ${parts.join(".")}::${mname} lowered to variadic lambda; arity/unbound-receiver not in IR`);
+        const spread: Expr = { kind: "call", callee: { kind: "name", name: "__spread" },
+          args: [{ kind: "name", name: "__args" }] };
+        return { kind: "lambda", params: [{ name: "__args", variadic: true }],
+          body: mname === "new"
+            ? { kind: "new", callee: obj, args: [spread] }
+            : { kind: "call", callee: { kind: "member", object: obj, name: mname },
+                args: [spread] } };
+      }
+    }
     if (t.kind === "ident" && (pp.peek(1).value === "->" || pp.peek(1).value === "=>")) {
       const name = pp.next().value; pp.next(); // x -> ... / x => ...
       const body = pp.is("{") ? parseBlock(pp, losses, cs) : pp.parseExpr();
@@ -880,6 +989,23 @@ function rewriteCalls<T>(node: T, losses: Losses, cs: boolean): T {
         if (m === "Where") return member("filter") as T;
         if (m === "First" || m === "FirstOrDefault" || m === "findFirst") return member("find") as T;
         if (m === "getOrDefault") return member("getOrDefault") as T;
+        if (m === "length" && !args.length)
+          return { kind: "member", object: callee.object, name: "length" } as T;
+        if ((m === "equals" || m === "Equals") && args.length === 1)
+          return { kind: "binary", op: "==", left: callee.object, right: args[0] } as T;
+        if (callee.object.kind === "name") {
+          const o = callee.object.name;
+          if ((o === "Integer" || o === "Long" || o === "int") &&
+              (m === "parseInt" || m === "Parse" || m === "valueOf"))
+            return { kind: "call", callee: { kind: "name", name: "parseInt" },
+              args: [args[0]!, { kind: "int", value: 10 }] } as T;
+          if ((o === "Double" || o === "Float" || o === "double") &&
+              (m === "parseDouble" || m === "parseFloat" || m === "Parse"))
+            return { kind: "call", callee: { kind: "name", name: "parseFloat" },
+              args: [args[0]!] } as T;
+          if ((o === "String" || o === "string") && m === "valueOf")
+            return { kind: "call", callee: { kind: "name", name: "str" }, args } as T;
+        }
         if (m === "keySet") return member("keys", []) as T;
         if (m === "entrySet") return member("items", []) as T;
         if (m === "addAll") return member("extend") as T;
@@ -1112,14 +1238,23 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
   if (kw === "enum") {
     while (!p.is("{") && !p.eof()) p.next(); // implements etc.
     p.expect("{");
-    const variants: string[] = [];
+    const variants: { name: string; value?: Expr }[] = [];
     while (!p.is("}") && !p.is(";") && !p.eof()) {
       skipAnnotations(p, losses, cs);
       if (p.peek().kind === "ident") {
-        variants.push(p.ident());
-        if (p.is("(")) skipBalanced(p, "(", ")");
+        const vname = p.ident();
+        let value: Expr | undefined;
+        if (p.is("(")) { // Java enum ctor args: UP(5) -> value 5
+          p.next();
+          if (!p.is(")")) {
+            value = p.parseExpr();
+            while (p.match(",")) p.parseExpr();
+          }
+          p.expect(")");
+        }
         if (p.is("{")) skipBalanced(p, "{", "}");
-        if (p.match("=")) p.parseExpr();
+        if (p.match("=")) value = p.parseExpr();
+        variants.push({ name: vname, value });
       } else p.next();
       p.match(",");
     }
@@ -1128,7 +1263,7 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
       while (depth > 0 && !p.eof()) { const v = p.next().value; if (v === "{") depth++; else if (v === "}") depth--; }
       t1Once(losses, `${cs ? "csharp" : "java"}/enum-members`, `enum ${name} members/methods dropped`);
     } else p.expect("}");
-    return [{ kind: "enum", name, variants, exported: mods.has("public") }];
+    return enumValueDecls(name, variants, cs ? "csharp" : "java", losses, mods.has("public"));
   }
   if (kw === "record") {
     let fields: { name: string; type?: Type }[] = [];
@@ -1145,9 +1280,33 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
     }
     while (!p.is("{") && !p.is(";") && !p.eof()) p.next();
     const members = p.is("{") ? parseClassBody(p, losses, cs, name) : (p.match(";"), [] as Decl[]);
-    const methods = members.filter((d) => d.kind === "fn");
-    if (methods.length) t1Once(losses, `${cs ? "csharp" : "java"}/record-methods`, `record ${name} methods unwrapped alongside the struct`);
-    return [{ kind: "struct", name, fields, exported: mods.has("public") }, ...methods];
+    const methods = members.filter((d) => d.kind === "fn")
+      .map((d) => { const fn = d as Extract<Decl, { kind: "fn" }>;
+        return { name: fn.name, params: fn.params, ret: fn.ret, body: fn.body,
+          async: fn.async, static: fn.static, typeParams: fn.typeParams } as Method; });
+    // A record is a class: canonical constructor + component accessors
+    // (the old struct lowering lost both — new Point(1,2) and p.x()
+    // had nothing to call). equals/hashCode/toString are not in IR.
+    t1Once(losses, `${cs ? "csharp" : "java"}/record`,
+      `record ${name} lowered to class with constructor + accessors; equals/hashCode/toString not preserved`);
+    // Backing fields are __name: in JS/Python a field x and accessor
+    // x() share one namespace and the field would shadow the method.
+    const ctor: Method = {
+      name: "constructor", isConstructor: true,
+      params: fields.map((fld) => ({ name: fld.name, type: fld.type })),
+      body: fields.map((fld): Stmt => ({ kind: "assign",
+        target: { kind: "member", object: { kind: "name", name: "this" }, name: `__${fld.name}` },
+        op: "=", value: { kind: "name", name: fld.name } })),
+    };
+    const accessors: Method[] = fields
+      .filter((fld) => !methods.some((m) => m.name === fld.name))
+      .map((fld) => ({ name: fld.name, params: [], ret: fld.type,
+        body: [{ kind: "return", value: { kind: "member",
+          object: { kind: "name", name: "this" }, name: `__${fld.name}` } }] }));
+    return [{ kind: "class", name,
+      fields: fields.map((fld) => ({ ...fld, name: `__${fld.name}` })),
+      methods: [ctor, ...accessors, ...methods],
+      exported: mods.has("public") }];
   }
   // class / struct / interface: skip extends/implements/:/where/permits + primary ctor
   let primaryFields: { name: string; type?: Type }[] = [];
@@ -1174,8 +1333,21 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
   if (p.match(";")) return [{ kind: "struct", name, fields: primaryFields, exported: mods.has("public") }];
   const members = parseClassBody(p, losses, cs, name);
   if (kw === "interface") {
-    t1Once(losses, `${cs ? "csharp" : "java"}/interface`, `interface ${name} lowered to its method signatures`);
-    return members;
+    const methods: Method[] = members
+      .filter((d) => d.kind === "fn")
+      .map((d) => { const f = d as Extract<Decl, { kind: "fn" }>;
+        return { name: f.name, params: f.params, ret: f.ret, body: f.body,
+          async: f.async, static: f.static, typeParams: f.typeParams }; });
+    const fields = members.filter((d) => d.kind === "const")
+      .map((d) => { const c = d as Extract<Decl, { kind: "const" }>;
+        return { name: c.name, type: c.type,
+          init: c.value.kind === "null" ? undefined : c.value }; });
+    const others = members.filter((d) => d.kind !== "fn" && d.kind !== "const");
+    if (!methods.length && !fields.length && !others.length)
+      return [{ kind: "class", name, fields, methods, extends: extendsName,
+        typeParams: classTypeParams, exported: mods.has("public") }];
+    return [{ kind: "class", name, fields, methods, extends: extendsName,
+      typeParams: classTypeParams, exported: mods.has("public") }, ...others];
   }
   const methods = members.filter((d) => d.kind === "fn");
   const fields = members.filter((d) => d.kind === "const") as Extract<Decl, { kind: "const" }>[];
@@ -1205,6 +1377,8 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
       fields: [...primaryFields, ...fields.map((f) => ({ name: f.name, type: f.type }))],
     }, ...others];
   }
+  if (!methods.length && !fields.length && !primaryFields.length && !members.length && !isWrapper)
+    return [{ kind: "struct", name, fields: [], exported: mods.has("public") }];
   return [...primaryFields.map((f): Decl => ({ kind: "const", name: f.name, type: f.type, value: { kind: "null" } })),
     ...members];
 }
@@ -1325,6 +1499,8 @@ const METHOD_RENAMES: Record<string, [string, string]> = { // [java, csharp]
   replace: ["replace", "Replace"],
 };
 
+let javaMapVars = new Set<string>();
+let javaArrayVars = new Set<string>();
 function makeExpr(losses: Losses, cs: boolean, printCall: string) {
   const self = (e: Expr): string => {
     switch (e.kind) {
@@ -1371,16 +1547,30 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
       case "ternary": return `(${self(e.cond)} ? ${self(e.then)} : ${self(e.else)})`;
       case "binary": {
         if (e.op === "**") return `${cs ? "Math.Pow" : "Math.pow"}(${self(e.left)}, ${self(e.right)})`;
-        if (e.op === "//") return `(${self(e.left)} / ${self(e.right)})`; // trunc division both
+        if (e.op === "//") return cs
+          ? `(${self(e.left)} / ${self(e.right)})`
+          : `Math.floorDiv(${self(e.left)}, ${self(e.right)})`;
+        if (e.op === "mod")
+          return `(((${self(e.left)} % ${self(e.right)}) + ${self(e.right)}) % ${self(e.right)})`;
+        if (["post++", "post--", "pre++", "pre--"].includes(e.op))
+          return e.op.startsWith("post")
+            ? `${self(e.left)}${e.op.slice(4)}` : `${e.op.slice(3)}${self(e.left)}`;
         if (e.op === "??") return cs
           ? `(${self(e.left)} ?? ${self(e.right)})`
           : `(${self(e.left)} != null ? ${self(e.left)} : ${self(e.right)})`;
-        if (e.op === "in") return cs
-          ? `${self(e.right)}.Contains(${self(e.left)})`
-          : `${self(e.right)}.contains(${self(e.left)})`;
-        if (e.op === "not in") return cs
-          ? `!${self(e.right)}.Contains(${self(e.left)})`
-          : `!${self(e.right)}.contains(${self(e.left)})`;
+        if (e.op === "in" || e.op === "not in") {
+          const neg = e.op === "not in" ? "!" : "";
+          const isMap = e.right.kind === "map" ||
+            (e.right.kind === "name" && javaMapVars.has(e.right.name));
+          if (isMap) return cs
+            ? `${neg}${self(e.right)}.ContainsKey(${self(e.left)})`
+            : `${neg}${self(e.right)}.containsKey(${self(e.left)})`;
+          if (e.right.kind === "string" || e.right.kind === "interp")
+            return `${neg}${self(e.right)}.contains(${self(e.left)})`;
+          return cs
+            ? `${neg}${self(e.right)}.Contains(${self(e.left)})`
+            : `${neg}java.util.Arrays.asList(${self(e.right)}).contains(${self(e.left)})`;
+        }
         if (e.op === "is" || e.op === "is not")
           return cs ? `(${self(e.left)} ${e.op === "is" ? "is" : "is not"} ${self(e.right)})`
             : `(${self(e.left)} instanceof ${self(e.right)})`;
@@ -1390,7 +1580,7 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
       }
       case "unary": return `${e.op}${self(e.expr)}`;
       case "call": {
-        const args = e.args.map(self).join(", ");
+        const args = e.args.map((a) => isSpread(a) ? self(spreadArg(a)) : self(a)).join(", ");
         if (e.callee.kind === "name") {
           switch (e.callee.name) {
             case "print": return `${printCall}(${args})`;
@@ -1404,6 +1594,63 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
             case "range":
               t1Once(losses, `${cs ? "csharp" : "java"}/range`, "range() call has no direct equivalent");
               return `range(${args})`;
+            case "__at":
+              return `${self(e.args[0]!)}[${self(e.args[0]!)}.${cs ? "Length" : "length"} + (${self(e.args[1]!)})]`;
+            case "__has":
+              return cs ? `${self(e.args[0]!)}.ContainsKey(${self(e.args[1]!)})`
+                : `${self(e.args[0]!)}.containsKey(${self(e.args[1]!)})`;
+            case "__append":
+              t1Once(losses, `${cs ? "csharp" : "java"}/append-value`,
+                "append value bridged as the list itself; mutation timing differs");
+              return self(e.args[0]!);
+            case "__arrayOf":
+              return cs ? `new object[${self(e.args[0]!)}]`
+                : `new Object[${self(e.args[0]!)}]`;
+            case "__repeat":
+              return cs ? `string.Concat(System.Linq.Enumerable.Repeat(${self(e.args[0]!)}, ${self(e.args[1]!)}))`
+                : `${self(e.args[0]!)}.repeat(${self(e.args[1]!)})`;
+            case "sorted": {
+              const { pos, kw } = splitKwargs(e.args);
+              const rev = kw.get("reverse"), key = kw.get("key");
+              if (key && key.kind !== "null")
+                t1Once(losses, `${cs ? "csharp" : "java"}/sorted-key`,
+                  "sorted(key=...) key function dropped");
+              const src = self(pos[0]!);
+              if (cs)
+                return rev?.kind === "bool" && rev.value
+                  ? `${src}.OrderByDescending(__x => __x).ToList()`
+                  : `${src}.OrderBy(__x => __x).ToList()`;
+              const stream = pos[0]?.kind === "array"
+                ? `java.util.stream.Stream.of(${pos[0].items.map(self).join(", ")})`
+                : pos[0]?.kind === "name" && javaArrayVars.has(pos[0].name)
+                  ? `java.util.Arrays.stream(${src}).boxed()`
+                  : `${src}.stream()`;
+              return rev?.kind === "bool" && rev.value
+                ? `${stream}.sorted(java.util.Comparator.reverseOrder()).toArray()`
+                : `${stream}.sorted().toArray()`;
+            }
+            case "any": case "all": {
+              const src = self(e.args[0]!);
+              if (cs) return e.callee.name === "any"
+                ? `${src}.Any(__x => __x)` : `${src}.All(__x => __x)`;
+              const stream = e.args[0]?.kind === "array"
+                ? `java.util.stream.Stream.of(${e.args[0].items.map(self).join(", ")})`
+                : `${src}.stream()`;
+              return e.callee.name === "any"
+                ? `${stream}.anyMatch(__x -> __x)` : `${stream}.allMatch(__x -> __x)`;
+            }
+            case "divmod":
+              return cs
+                ? `new long[] { (long)Math.Floor((double)${self(e.args[0]!)} / ${self(e.args[1]!)}), (((${self(e.args[0]!)} % ${self(e.args[1]!)}) + ${self(e.args[1]!)}) % ${self(e.args[1]!)} ) }`
+                : `new long[] { Math.floorDiv(${self(e.args[0]!)}, ${self(e.args[1]!)}), Math.floorMod(${self(e.args[0]!)}, ${self(e.args[1]!)} ) }`;
+            case "isinstance": {
+              const t = e.args[1]?.kind === "name" ? e.args[1].name : "";
+              const jt: Record<string, string> = { int: "Integer", float: "Double",
+                str: "String", bool: "Boolean", list: "java.util.List",
+                dict: "java.util.Map", set: "java.util.Set" };
+              return cs ? `(${self(e.args[0]!)} is ${jt[t] ?? t})`
+                : `(${self(e.args[0]!)} instanceof ${jt[t] ?? t})`;
+            }
           }
         }
         if (e.callee.kind === "name" && e.callee.name === "slice" && e.args[0]) {
@@ -1436,6 +1683,9 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
             case "keys": return cs ? `${obj}.Keys` : `${obj}.keySet()`;
             case "values": return cs ? `${obj}.Values` : `${obj}.values()`;
             case "items": case "entries": return cs ? obj : `${obj}.entrySet()`;
+            case "appendVoid": return cs ? `${obj}.Add(${args})` : `${obj}.add(${args})`;
+            case "sortNumeric":
+              return cs ? `${obj}.Sort()` : `java.util.Collections.sort(${obj})`;
             case "insert": return cs ? `${obj}.Insert(${args})` : `${obj}.add(${args})`;
             case "remove": return cs ? `${obj}.Remove(${args})` : `${obj}.remove(${args})`;
             case "extend": return cs ? `${obj}.AddRange(${args})` : `${obj}.addAll(${args})`;
@@ -1460,6 +1710,16 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
               return `${obj}.substring(${from}${to ? `, ${to}` : ""})`;
             }
           }
+          if (e.callee.name === "split") {
+            if (!e.args.length)
+              return cs ? `${obj}.Split(new char[0], StringSplitOptions.RemoveEmptyEntries)`
+                : `${obj}.trim().split("\\s+")`;
+            // Java split(regex, limit): limit = maxsplit + 1 keeps remainder
+            return e.args[1]
+              ? `${obj}.split(java.util.regex.Pattern.quote(${self(e.args[0]!)}), ${self(e.args[1])} + 1)`
+              : cs ? `${obj}.Split(${args})`
+              : `${obj}.split(java.util.regex.Pattern.quote(${self(e.args[0]!)}), -1)`;
+          }
           const rename = METHOD_RENAMES[e.callee.name];
           if (rename) return `${obj}${opt}${rename[cs ? 1 : 0]}(${args})`;
           if (e.callee.name === "join" && e.args.length === 1) // xs.join(sep)
@@ -1482,7 +1742,7 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
         const targs = e.typeArgs?.length ? `<${e.typeArgs.map((t) => boxed(t, cs)).join(", ")}>` : "";
         if (e.fields?.length && cs)
           return `new ${name}${targs} { ${e.fields.map((f, i) => `${f} = ${self(e.args[i]!)}`).join(", ")} }`;
-        return `new ${name}${targs}(${e.args.map(self).join(", ")})`;
+        return `new ${name}${targs}(${e.args.map((a) => isSpread(a) ? self(spreadArg(a)) : self(a)).join(", ")})`;
       }
       case "await":
         if (!cs) t1Once(losses, "java/await", "await dropped; Java has no async/await in this preset");
@@ -1595,6 +1855,19 @@ function typeVars(d: Extract<Decl, { kind: "fn" }>): string[] {
 function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } {
   const cs = !!cfg.csharp;
   const losses = new Losses();
+  javaMapVars = mapVarNames(module);
+  javaArrayVars = new Set();
+  const scanArrayVars = (v: unknown): void => {
+    if (Array.isArray(v)) { v.forEach(scanArrayVars); return; }
+    if (!v || typeof v !== "object") return;
+    const o = v as Record<string, unknown>;
+    if ((o.kind === "let" || o.kind === "const") && typeof o.name === "string") {
+      const init = (o.init ?? o.value) as { kind?: string } | undefined;
+      if (init?.kind === "array") javaArrayVars.add(o.name);
+    }
+    Object.values(o).forEach(scanArrayVars);
+  };
+  scanArrayVars(module);
   const expr = makeExpr(losses, cs, cfg.printCall);
   const stmtOpts = makeStmtOpts(losses, cs, cfg.printCall);
 
@@ -1702,6 +1975,16 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
         siblings.push(`class ${d.name} {\n${d.fields.map((f) => `  public ${fmtType(f.type, cs, losses)} ${f.name};`).join("\n")}\n}`);
         break;
       case "class": {
+        if (isInterfaceClass(d)) {
+          const members = [
+            ...d.fields.map((f) => `  ${fmtType(f.type, cs, losses)} ${f.name}${cs ? " { get; set; }" : ";"} ` .trimEnd()),
+            ...d.methods.map((m) => `  ${cs && m.async ? "async " : ""}${fmtType(m.ret, cs, losses)} ${m.name}(${m.params.map((x) => `${fmtType(x.type, cs, losses)} ${x.name}`).join(", ")});`),
+          ];
+          if (!cs && d.methods.some((m) => m.async))
+            t1Once(losses, "java/async", "async interface method dropped; Java preset async model is none");
+          siblings.push(`interface ${d.name}${d.extends ? (cs ? ` : ${d.extends}` : ` extends ${d.extends}`) : ""} {\n${members.join("\n")}\n}`);
+          break;
+        }
         const members = [
           ...d.fields.map((f) => `  public ${fmtType(f.type, cs, losses)} ${f.name}${f.init ? ` = ${expr(f.init)}` : ""};`),
           ...d.methods.map((m) => {
@@ -1757,6 +2040,67 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
   return { code, losses };
 }
 
+/** Java text blocks / C# raw strings: """...""" -> ordinary string
+ *  literal. The shared lexer otherwise reads them as "" + "..." + ""
+ *  and the content becomes garbage statements. Indidental indentation
+ *  (the closing delimiter's indent) is stripped per spec. */
+export function preprocessTextBlocks(src: string, cs: boolean): string {
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (c === '"' && src.startsWith('"""', i)) {
+      let quotes = 0;
+      while (src[i + quotes] === '"') quotes++;
+      const close = src.indexOf('"'.repeat(quotes), i + quotes);
+      if (close < 0) { out += src.slice(i); break; }
+      let content = src.slice(i + quotes, close);
+      if (content.startsWith("\r\n")) content = content.slice(2);
+      else if (content.startsWith("\n")) content = content.slice(1);
+      const lines = content.split("\n");
+      const last = lines[lines.length - 1]!;
+      if (lines.length > 1 && /^\s*$/.test(last)) {
+        const indent = last;
+        content = lines.slice(0, -1)
+          .map((l) => l.startsWith(indent) ? l.slice(indent.length) : l)
+          .join("\n") + "\n";
+      }
+      if (!cs) {
+        // Java escape sequences still apply inside text blocks
+        content = content.replace(/\\\n\s*/g, "")
+          .replace(/\\(.)/g, (_m, ch: string) =>
+            ({ n: "\n", t: "\t", r: "\r", '"': '"', "'": "'", "\\": "\\" } as Record<string, string>)[ch] ?? ch);
+      }
+      out += JSON.stringify(content);
+      i = close + quotes;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      // copy ordinary string/char literal whole
+      let j = i + 1;
+      while (j < src.length && src[j] !== c && src[j] !== "\n") {
+        if (src[j] === "\\") j++;
+        j++;
+      }
+      out += src.slice(i, Math.min(j + 1, src.length));
+      i = j + 1;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "/") {
+      const end = src.indexOf("\n", i);
+      const stop = end < 0 ? src.length : end;
+      out += src.slice(i, stop); i = stop; continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      const stop = end < 0 ? src.length : end + 2;
+      out += src.slice(i, stop); i = stop; continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+
 export function defineBracePreset(cfg: Cfg): LanguagePreset {
   const cs = !!cfg.csharp;
   return definePreset({
@@ -1768,13 +2112,13 @@ export function defineBracePreset(cfg: Cfg): LanguagePreset {
     emitCalls: { print: cfg.printCall },
     lift(source) {
       const losses = new Losses();
-      const p = makeParser(source, losses, cs);
+      const p = makeParser(preprocessTextBlocks(source, cs), losses, cs);
       const decls = parseDecls(p, losses, cs, false);
       const module = rewriteCalls<Module>({ decls }, losses, cs);
       const renamed = renameCalls<Module>(module, cs
         ? { "Console.WriteLine": "print", "Console.Write": "print", WriteLine: "print" }
         : { "System.out.println": "print", "System.out.print": "print", "System.err.println": "print", println: "print" });
-      return { module: canonicalizeMethods(renamed), losses };
+      return { module: truncIntDivLiterals(canonicalizeMethods(renamed)), losses };
     },
     emit(module) { return emitModule(module, cfg); },
   });

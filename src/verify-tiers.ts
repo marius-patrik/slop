@@ -289,7 +289,17 @@ export async function replayCounterexample(
 const STRONG_MODES = new Set(["typecheck", "compile"]);
 
 function compileSummary(c: CompileResult): string {
-  return `${c.lang}: ${c.status}${c.mode ? ` (${c.mode} via ${c.tool})` : ""} — ${c.reason}`;
+  // An executing checker (jq/esoteric interpreters) failing may be a
+  // runtime crash during the check, not a parse failure — V0 evidence
+  // must not read as "does not parse" when the checker ran the code.
+  // (expect left this class: its checker no longer executes, so an
+  // expect V0 failure is structural and its runtime crashes land in V2.)
+  const caveat = c.executesCode && c.status === "failed"
+    ? " [executing checker — may be a runtime failure, not parse]"
+    : c.executesCode && c.status === "ok"
+      ? " [executing checker — code ran during the check]"
+      : "";
+  return `${c.lang}: ${c.status}${c.mode ? ` (${c.mode} via ${c.tool})` : ""} — ${c.reason}${caveat}`;
 }
 
 /**
@@ -443,6 +453,15 @@ export async function runVerifyTiers(
         const sRun = await runCode(source, from, { ...vopts, stdin: input });
         if (sRun.status !== "ok") { inconclusive++; continue; }
         const tRun = await runCode(code, to, { ...vopts, stdin: input });
+        // Target could not run at all (missing toolchain / no entry
+        // point): inconclusive, never a counterexample — a skipped run
+        // is absence of evidence, not evidence of divergence. The
+        // reason is kept so the V3 stamp names the missing tool.
+        if (tRun.status === "skipped") {
+          inconclusive++;
+          if (!failReason) failReason = `target not run: ${tRun.reason}`;
+          continue;
+        }
         const prop = opts.property?.(input, sRun.stdout, tRun.stdout);
         const propFail = prop === false || typeof prop === "string";
         if (tRun.status !== "ok" || tRun.stdout !== sRun.stdout || propFail) {
@@ -471,7 +490,7 @@ export async function runVerifyTiers(
       else if (inconclusive > 0)
         done(stampEvidence(tier, "skipped",
           `${passed}/${inputs.length} inputs matched but ${inconclusive} were ` +
-          `inconclusive (source did not run ok) — V3 not earned on partial evidence`,
+          `inconclusive (${failReason || "source did not run ok"}) — V3 not earned on partial evidence`,
           { durationMs: ms, data }));
       else
         done(stampEvidence(tier, "pass",

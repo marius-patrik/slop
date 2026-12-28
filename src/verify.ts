@@ -16,10 +16,15 @@
 //     sides, run both on the same stdin, compare stdout byte for byte.
 //
 // Missing toolchain = status "skipped" with the missing tool named, never
-// a silent pass. Nothing is downloaded or installed: only binaries already
-// on PATH (or explicitly injected via opts.tools) are used.
+// a silent pass. Nothing is downloaded or installed by verify itself:
+// binaries on PATH, in well-known toolchain dirs (rustup's ~/.cargo/bin,
+// a user-local Go in ~/.local/go/bin, Homebrew, mise/asdf shims, … —
+// installed-but-off-PATH is present, not missing), in $SLOP_TOOL_DIRS,
+// or explicitly injected via opts.tools are used. A checker that times
+// out produced no verdict: that is "skipped", never "compile-failed".
+import { accessSync, constants } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Refusal, type LossReport } from "./loss";
 import { getPreset } from "./preset";
@@ -39,6 +44,12 @@ export type CompileResult = {
   stderr: string;
   reason: string;
   durationMs: number;
+  /** true when the checker itself executed the code (no parse-only mode:
+   *  jq, most esoteric interpreters, elixir compile, perl BEGIN).
+   *  A "failed" from such a checker may be a runtime failure, not a
+   *  syntax/compile error — analytics must not read it as the latter.
+   *  false when the checker only parsed/compiled, or never ran. */
+  executesCode: boolean;
 };
 
 export type RunResult = {
@@ -115,9 +126,59 @@ function specId(lang: string): string {
   return lang in SPECS ? lang : canonicalLang(lang);
 }
 
-function resolveTool(name: string, opts?: VerifyOptions): string | null {
+/** Dirs toolchains install into without touching PATH: rustup
+ *  (~/.cargo/bin — rustc was "missing" on a machine that had it),
+ *  user-local Go (~/.local/go/bin, ~/go/bin), bun/deno/volta, mise/asdf
+ *  shims, Homebrew/MacPorts, snap. $SLOP_TOOL_DIRS (colon-separated)
+ *  is probed first so CI/custom installs win. Only executable files
+ *  count; a non-executable namesake is not a toolchain. */
+export function wellKnownToolDirs(): string[] {
+  const home = homedir();
+  const extra = (process.env.SLOP_TOOL_DIRS ?? "").split(":").filter(Boolean);
+  return [...extra,
+    join(home, ".cargo", "bin"), join(home, ".local", "go", "bin"),
+    join(home, "go", "bin"), join(home, ".bun", "bin"),
+    join(home, ".deno", "bin"), join(home, ".volta", "bin"),
+    join(home, ".local", "bin"),
+    join(home, ".local", "share", "mise", "shims"),
+    join(home, ".asdf", "shims"),
+    "/usr/local/go/bin", "/opt/homebrew/bin", "/opt/local/bin", "/snap/bin",
+  ];
+}
+
+const toolCache = new Map<string, string | null>();
+/** Resolve a bare tool name to an executable path: opts.tools override
+ *  first (null = force missing, even if installed), then PATH, then
+ *  wellKnownToolDirs(). Cached per PATH/$SLOP_TOOL_DIRS/$HOME so a
+ *  5k-entry corpus does not re-stat a dozen dirs per entry; a changed
+ *  environment re-resolves. Names with a slash are never probed. */
+export function resolveToolPath(name: string, opts?: VerifyOptions): string | null {
   if (opts?.tools && name in opts.tools) return opts.tools[name] ?? null;
-  return Bun.which(name);
+  if (!name || name.includes("/")) return null;
+  const key = `${name}\0${process.env.PATH ?? ""}\0${process.env.SLOP_TOOL_DIRS ?? ""}\0${homedir()}`;
+  const hit = toolCache.get(key);
+  if (hit !== undefined) return hit;
+  let found = Bun.which(name);
+  if (!found) for (const dir of wellKnownToolDirs()) {
+    const candidate = join(dir, name);
+    try { accessSync(candidate, constants.X_OK); found = candidate; break; }
+    catch { /* not there / not executable: keep probing */ }
+  }
+  toolCache.set(key, found);
+  return found;
+}
+
+function resolveTool(name: string, opts?: VerifyOptions): string | null {
+  return resolveToolPath(name, opts);
+}
+
+/** Honest missing-tool phrasing, shared by checker and runner skips.
+ *  Keeps the "no <tool> on PATH" prefix corpus analytics parses, and
+ *  names the extra dirs that were also probed. */
+export function missingToolReason(tool: string): string {
+  return `no ${tool} on PATH or in well-known toolchain dirs ` +
+    `(~/.cargo/bin, ~/.local/go/bin, /usr/local/go/bin, /opt/homebrew/bin, ` +
+    `mise/asdf shims, $SLOP_TOOL_DIRS)`;
 }
 
 type RunCtx = {
@@ -135,6 +196,10 @@ type Checker = {
   notApplicableReason?: string;
   /** appended to the ok/failed reason when the mode label needs a caveat */
   note?: string;
+  /** checker executes the code it checks. Absent = derived from the note
+   *  (specs are required to say so there); set explicitly when the note
+   *  cannot carry it (factor) or must override the derivation. */
+  executes?: boolean;
   /** checker ran but its environment is incomplete (e.g. clang without
    *  Foundation headers): return the skip reason, never a compile verdict
    *  on code the checker could not even read */
@@ -166,8 +231,22 @@ const script = () => true;
 /** Checker shorthand; argv[0] is replaced by the resolved tool path. */
 function chk(tool: string, mode: CheckMode,
   argv: (file: string, dir: string, code: string) => string[],
-  note?: string): Checker {
-  return { tool, mode, argv, note };
+  note?: string, executes?: boolean): Checker {
+  return { tool, mode, argv, note, executes };
+}
+
+/** Does this checker run the code it checks? Explicit flag wins; else the
+ *  note is the contract (every executing checker says so — see the spec
+ *  comments). Negations ("nothing executed", "executes nothing") are
+ *  parse-only checkers describing themselves, never executing ones. */
+const EXECUTES_NOTE_RE =
+  /execut|runs BEGIN|checker runs|elaborates and runs|loads\/executes/i;
+const NOT_EXECUTES_NOTE_RE =
+  /nothing (?:is )?executed|executes nothing|not executed|nothing to execute/i;
+function checkerExecutes(c: Checker): boolean {
+  if (c.executes !== undefined) return c.executes;
+  const note = c.note ?? "";
+  return EXECUTES_NOTE_RE.test(note) && !NOT_EXECUTES_NOTE_RE.test(note);
 }
 
 /** python3 stdlib parser checker (data formats with no dedicated CLI on
@@ -220,7 +299,12 @@ async function exec(
     stdin: o.stdin !== undefined ? new TextEncoder().encode(o.stdin) : "ignore",
     stdout: "pipe", stderr: "pipe",
     env: {
-      ...process.env, NO_COLOR: "1", TERM: "dumb",
+      // Well-known toolchain dirs on the child's PATH too: a rustc/go
+      // found off-PATH spawns helpers (linker, compile/link tools)
+      // by name, and without its own dir present it fails spuriously.
+      ...process.env,
+      PATH: [...wellKnownToolDirs(), process.env.PATH ?? ""].join(":"),
+      NO_COLOR: "1", TERM: "dumb",
       DOTNET_CLI_TELEMETRY_OPTOUT: "1", DOTNET_NOLOGO: "1",
       PYTHONDONTWRITEBYTECODE: "1",
     },
@@ -301,7 +385,7 @@ async function runArgv(ctx: RunCtx, tool: string, argv: string[]): Promise<RunRe
 function interp(tool: string, argv: (file: string) => string[]) {
   return async (ctx: RunCtx): Promise<RunResult> => {
     const path = resolveTool(tool, ctx.opts);
-    if (!path) return skippedRun(ctx.lang, `no ${tool} on PATH`);
+    if (!path) return skippedRun(ctx.lang, missingToolReason(tool));
     return runArgv(ctx, tool, [path, ...argv(ctx.file).slice(1)]);
   };
 }
@@ -326,9 +410,9 @@ function buildThenRun(
 ) {
   return async (ctx: RunCtx): Promise<RunResult> => {
     const toolPath = resolveTool(tool, ctx.opts);
-    if (!toolPath) return skippedRun(ctx.lang, `no ${tool} on PATH`);
+    if (!toolPath) return skippedRun(ctx.lang, missingToolReason(tool));
     for (const t of extraTools)
-      if (!resolveTool(t, ctx.opts)) return skippedRun(ctx.lang, `no ${t} on PATH`);
+      if (!resolveTool(t, ctx.opts)) return skippedRun(ctx.lang, missingToolReason(t));
     const argv = buildArgv(ctx, toolPath);
     const build = await exec(argv, { cwd: ctx.dir, timeoutMs: ctx.timeoutMs });
     if (build.exitCode !== 0) return { lang: ctx.lang, status: build.timedOut ? "timeout" : "failed",
@@ -433,7 +517,7 @@ const SPECS: Record<string, LangSpec> = {
     runner: async (ctx) => {
       const dotnet = resolveTool("dotnet", ctx.opts);
       if (!dotnet) return skippedRun(ctx.lang,
-        "no dotnet on PATH (csc/mcs output is not directly runnable here)");
+        `${missingToolReason("dotnet")} (csc/mcs output is not directly runnable here)`);
       const dll = await dotnetScaffold(ctx.dir, dotnet);
       if (!dll) return skippedRun(ctx.lang, "could not read dotnet SDK version");
       const build = await exec([dotnet, "build", "--nologo", "-v:q", "-o", join(ctx.dir, "out"),
@@ -579,7 +663,8 @@ const SPECS: Record<string, LangSpec> = {
         applies: (c) => !isPlpgsql(c),
         notApplicableReason:
           "emitted SQL is PostgreSQL plpgsql — sqlite3 cannot parse it and " +
-          "no PostgreSQL checker is wired; SQL not checked",
+          "no PostgreSQL checker is wired (psql needs a live server, so " +
+          "installing psql alone does not unlock this); SQL not checked",
         argv: (f) => ["sqlite3", "-bail", ":memory:", `.read ${f}`],
         note: "executed against an empty in-memory DB (schema-free SQL only)" },
     ],
@@ -1012,8 +1097,10 @@ const SPECS: Record<string, LangSpec> = {
     file: "main.awk", hasEntry: script, entryName: "BEGIN/top-level",
     runnerToolSets: [["awk"]],
     checkers: [
-      chk("gawk", "syntax", (f) => ["gawk", "--lint", "-f", f, "/dev/null"],
-        "gawk --lint still runs BEGIN blocks"),
+      chk("gawk", "syntax", (f, dir) => ["gawk",
+          `--pretty-print=${join(dir, "pretty.awk")}`, "-f", f, "/dev/null"],
+        "gawk --pretty-print parses without running BEGIN " +
+        "(constant folding can still reject a literal division by zero)"),
       chk("awk", "syntax", (f) => ["awk", "-f", f, "/dev/null"],
         "awk has no parse-only mode; BEGIN blocks execute"),
     ],
@@ -1430,8 +1517,24 @@ const SPECS: Record<string, LangSpec> = {
   emojicode: compiledSpec("main.emojic", [chk("emojicodec", "compile", (f, dir) => ["emojicodec", f, "-o", join(dir, "app")])], "emojicodec", (f, dir) => ["emojicodec", f, "-o", join(dir, "app")], script, "top-level"),
   erb: checkOnly("main.erb", [chk("erb", "syntax", (f) => ["erb", "-x", "-T", "-", f], "erb -x emits Ruby; the generated Ruby is not itself checked")], "template; needs a host app to render with data"),
   "event-b": checkOnly("Slop.bum", [chk("probcli", "typecheck", (f) => ["probcli", f], "ProB checks Event-B machines")], "proof language; no program entry to run"),
-  expect: interpSpec("main.exp", [chk("expect", "syntax", (f) => ["expect", f], "expect has no parse-only mode; top-level code executes")], "expect", (f) => ["expect", f]),
-  factor: interpSpec("main.factor", [chk("factor-lang", "syntax", (f) => ["factor-lang", f], "named factor-lang because /usr/bin/factor is coreutils prime-factorisation, not the Factor VM")], "factor-lang", (f) => ["factor-lang", f]),
+  // expect/Tcl checker is parse-only (megacook10): running the file as the
+  // "check" executed top-level code, so a runtime crash (arrays-while:
+  // foreach over a braced list) was mislabelled compile-failed. The wrapper
+  // reads the file, rejects incomplete scripts (unbalanced braces/quotes/
+  // brackets via `info complete`), and bytecode-compiles the top-level
+  // script via ::tcl::unsupported::disassemble when present — neither
+  // executes it. Honest limits: proc bodies compile lazily in Tcl, so
+  // syntax inside a proc is only completeness-checked; unknown commands
+  // are not errors until run. A runtime crash now surfaces as run-failed
+  // in the differential run, where it belongs.
+  expect: interpSpec("main.exp", [chk("expect", "syntax", (f) => ["expect", "-c",
+    `set fh [open {${f.replace(/\\/g, "\\\\").replace(/[{}]/g, "\\$&")}}]; set s [read $fh]; close $fh; ` +
+    `if {![info complete $s]} { puts stderr "incomplete Tcl script (unbalanced braces/quotes/brackets)"; exit 1 }; ` +
+    `if {[llength [info commands ::tcl::unsupported::disassemble]] && ` +
+    `[catch {::tcl::unsupported::disassemble script $s} e]} { puts stderr $e; exit 1 }`],
+    "info complete + bytecode-compile of top-level script; top-level code is not run (proc bodies only completeness-checked)", false)],
+    "expect", (f) => ["expect", f]),
+  factor: interpSpec("main.factor", [chk("factor-lang", "syntax", (f) => ["factor-lang", f], "named factor-lang because /usr/bin/factor is coreutils prime-factorisation, not the Factor VM", true)], "factor-lang", (f) => ["factor-lang", f]),
   false: interpSpec("main.false", [chk("false-interpreter", "syntax", (f) => ["false-interpreter", f], "false-interpreter interpreter executes the program (no parse-only mode); named false-interpreter because /usr/bin/false is coreutils, not FALSE")], "false-interpreter", (f) => ["false-interpreter", f]),
   flatbuffers: checkOnly("main.fbs", [chk("flatc", "compile", (f, dir) => ["flatc", "--cpp", "-o", dir, f])], "schema; nothing to execute"),
   flix: checkOnly("main.flix", [chk("flix", "compile", (f) => ["flix", "build"], "cm3/flix build the project in the temp dir; absent scaffold fails honestly")], "Flix; needs a project scaffold to build+run"),
@@ -1470,7 +1573,21 @@ const SPECS: Record<string, LangSpec> = {
   "iso-gql": checkOnly("main.gql", [chk("gql", "syntax", (f) => ["gql", f])], "query language; needs a database/server to run"),
   janet: interpSpec("main.janet", [chk("janet", "compile", (f) => ["janet", "-c", f])], "janet", (f) => ["janet", f]),
   jelly: interpSpec("main.jelly", [chk("jelly", "syntax", (f) => ["jelly", f], "jelly interpreter executes the program (no parse-only mode)")], "jelly", (f) => ["jelly", f]),
-  jinja: checkOnly("main.jinja", [chk("jinja2", "syntax", (f) => ["jinja2", f])], "template; needs a host app to render with data"),
+  jinja: checkOnly("main.jinja", [
+    chk("jinja2", "syntax", (f) => ["jinja2", f]),
+    // No jinja2 CLI on most machines, but the Python module parses for
+    // real (Environment.parse, nothing rendered). python3 existing is
+    // not enough: a missing jinja2 module is a named skip via
+    // missingEnv, never a compile verdict and never a fake pass.
+    { tool: "python3", mode: "syntax",
+      argv: (f) => ["python3", "-c",
+        "import jinja2,sys; jinja2.Environment().parse(open(sys.argv[1]).read())", f],
+      note: "jinja2 Environment.parse only; nothing rendered",
+      missingEnv: (stderr) => /No module named 'jinja2'/.test(stderr)
+        ? "python3 present but jinja2 module absent — jinja not checked " +
+          "(install the jinja2 module or jinja2 CLI to check it)"
+        : null },
+  ], "template; needs a host app to render with data"),
   jmespath: checkOnly("main.jmespath", [chk("jmespath", "syntax", (f) => ["jmespath", f])], "query expression; needs JSON input to evaluate against"),
   jq: interpSpec("main.jq", [chk("jq", "syntax", (f) => ["jq", "-n", "-f", f], "jq -n -f executes the filter on null input")], "jq", (f) => ["jq", "-n", "-f", f]),
   json5: checkOnly("main.json5", [chk("json5", "syntax", (f) => ["json5", f], "json5 CLI parses to JSON")], "data; nothing to execute"),
@@ -1701,6 +1818,10 @@ export type ToolchainInfo = {
   /** strongest check available right now, null = cannot check at all */
   checkMode: CheckMode | null;
   checkTool: string | null;
+  /** usable checker executes the code it checks (no parse-only mode);
+   *  null when no checker is present here. A checkable language whose
+   *  checker executes is weaker evidence than the mode alone suggests. */
+  checkExecutesCode?: boolean | null;
   /** checker tools this language could use, with resolved path or null */
   tools: { name: string; path: string | null }[];
   /** runner tools (any-of sets flattened), null = check-only/undeclared */
@@ -1709,6 +1830,12 @@ export type ToolchainInfo = {
    *  missing (checker may still exist — checkable ≠ runnable);
    *  null = check-only or runner tools undeclared, never guessed */
   runnable: boolean | null;
+  /** spec entry point name; for check-only specs this is WHY it cannot
+   *  run ("template; needs a host app to render with data", …) — the
+   *  reason a skipped entry is check-only, without parsing prose.
+   *  Optional in the type for hand-built inventories in tests;
+   *  toolchainInventory always sets it (null = no spec). */
+  entryName?: string | null;
 };
 
 /** What verification is actually possible on this machine, per language. */
@@ -1722,14 +1849,16 @@ export function toolchainInventory(
     try { presetRegistered = getPreset(`lang/${lang}`).id === `lang/${lang}`; }
     catch { /* spec-only language */ }
     if (!spec) return { lang, executable: false, presetRegistered,
-      checkMode: null, checkTool: null, tools: [], runnerTools: null, runnable: null };
+      checkMode: null, checkTool: null, checkExecutesCode: null,
+      tools: [], runnerTools: null, runnable: null, entryName: null };
     const names = [...new Set(spec.checkers.map((c) => c.tool))];
     const tools = names.map((name) => ({ name, path: resolveTool(name, opts) }));
     const usable = spec.checkers.find((c) => resolveTool(c.tool, opts));
     const executable = spec.executable !== false;
     const sets = executable ? spec.runnerToolSets : undefined;
-    return { lang, executable, presetRegistered,
-      checkMode: usable?.mode ?? null, checkTool: usable?.tool ?? null, tools,
+    return { lang, executable, presetRegistered, entryName: spec.entryName,
+      checkMode: usable?.mode ?? null, checkTool: usable?.tool ?? null,
+      checkExecutesCode: usable ? checkerExecutes(usable) : null, tools,
       runnerTools: sets
         ? [...new Set(sets.flat())].map((name) => ({ name, path: resolveTool(name, opts) }))
         : null,
@@ -1755,16 +1884,19 @@ export async function compileCheck(
   const id = specId(lang);
   const spec = SPECS[id];
   const base = { lang: id, mode: null, tool: null, command: null,
-    exitCode: null, stdout: "", stderr: "", durationMs: 0 } as const;
+    exitCode: null, stdout: "", stderr: "", durationMs: 0,
+    executesCode: false } as const;
   if (!spec) return { ...base, status: "skipped",
-    reason: `no toolchain spec for "${lang}" (not one of: ${VERIFIABLE_LANGS.join(", ")})` };
+    reason: `no toolchain spec for "${lang}" — no checker is wired for it ` +
+      `in src/verify.ts, so installing a tool cannot unlock this; ` +
+      `${id} not checked` };
   const applicable = spec.checkers.filter((c) => c.applies?.(code) ?? true);
   if (!applicable.length) return { ...base, status: "skipped",
     reason: spec.checkers.find((c) => c.notApplicableReason)?.notApplicableReason
       ?? `no checker applies to this ${id} code — not checked` };
   const checker = applicable.find((c) => resolveTool(c.tool, opts));
   if (!checker) return { ...base, status: "skipped",
-    reason: `no ${[...new Set(applicable.map((c) => c.tool))].join("/")} on PATH — ${id} not checked` };
+    reason: `${missingToolReason([...new Set(applicable.map((c) => c.tool))].join("/"))} — ${id} not checked` };
   const toolPath = resolveTool(checker.tool, opts)!;
   return withTempDir(async (dir) => {
     const file = join(dir, spec.file);
@@ -1776,23 +1908,36 @@ export async function compileCheck(
         : [toolPath, ...checker.argv(file, dir, code).slice(1)];
     } catch (e) {
       return { ...base, status: "skipped" as const, tool: checker.tool,
+        executesCode: checkerExecutes(checker),
         reason: `${checker.tool} present but unusable: ${(e as Error).message}` };
     }
     const timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const r = await exec(argv, { cwd: dir, timeoutMs });
     const ok = !r.timedOut && r.exitCode === 0;
     const missing = !ok && !r.timedOut ? checker.missingEnv?.(r.stderr) : null;
+    // Checker timeout = no verdict (cold go/rustc caches on a loaded
+    // VM exceed 30s on hello-world): skipped, never compile-failed.
+    // The code may be fine or broken — this run does not know.
+    if (r.timedOut) return { lang: id, status: "skipped" as const,
+      executesCode: checkerExecutes(checker),
+      mode: checker.mode, tool: checker.tool, command: argv,
+      exitCode: null, stdout: r.stdout, stderr: r.stderr,
+      durationMs: r.durationMs,
+      reason: `${checker.tool} timed out after ${timeoutMs}ms — ${id} not checked ` +
+        `(checker timeout is not a compile verdict; warm the toolchain ` +
+        `cache or raise timeoutMs)` };
     if (missing) return { lang: id, status: "skipped" as const,
+      executesCode: checkerExecutes(checker),
       mode: checker.mode, tool: checker.tool, command: argv,
       exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr,
       durationMs: r.durationMs, reason: missing };
     return {
       lang: id, status: ok ? "ok" as const : "failed" as const,
+      executesCode: checkerExecutes(checker),
       mode: checker.mode, tool: checker.tool, command: argv,
       exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr,
       durationMs: r.durationMs,
-      reason: (r.timedOut ? `${checker.tool} timed out after ${timeoutMs}ms`
-        : ok ? `${checker.mode} ok via ${checker.tool}`
+      reason: (ok ? `${checker.mode} ok via ${checker.tool}`
         : `${checker.mode} failed via ${checker.tool} (exit ${r.exitCode})`)
         + (checker.note ? ` (${checker.note})` : ""),
     };
@@ -1805,7 +1950,9 @@ export async function runCode(
 ): Promise<RunResult> {
   const id = specId(lang);
   const spec = SPECS[id];
-  if (!spec) return skippedRun(id, `no toolchain spec for "${lang}"`);
+  if (!spec) return skippedRun(id,
+    `no toolchain spec for "${lang}" — no runner is wired for it in ` +
+    `src/verify.ts, so installing a tool cannot unlock this; ${id} not run`);
   if (spec.executable === false)
     return skippedRun(id, `not executable: ${spec.entryName}`);
   if (!spec.hasEntry(code))
@@ -1841,9 +1988,19 @@ export async function verifyTranslation(
     const r = translate(source, from, to, { quietSemantics: true, allowLossy: opts.allowLossy });
     code = r.code; report = r.report;
   } catch (e) {
-    if (e instanceof Refusal)
+    if (e instanceof Refusal) {
+      // T2 constructs only, deduped: the raw entry list repeats a
+      // construct per occurrence (template/fn per fn decl) and mixes
+      // in T1 bridges, which made refusal reasons unreadable and
+      // construct counts in logs disagree with analyzeCorpus.
+      const mentions = new Map<string, number>();
+      for (const x of e.report.entries)
+        if (x.tier === "T2") mentions.set(x.construct, (mentions.get(x.construct) ?? 0) + 1);
+      const named = [...mentions.entries()]
+        .map(([c, n]) => n > 1 ? `${c} (x${n})` : c).join(", ");
       return { verified: false, status: "refused", code: "", from: fromId, to: toId,
-        report: e.report, reason: `translation refused (T2): ${e.report.entries.map((x) => x.construct).join(", ")}` };
+        report: e.report, reason: `translation refused (T2): ${named}` };
+    }
     // Spec-only language (kotlin/swift: verify spec, no translator
     // preset): not an emitter crash — name the actual gap so corpus
     // analytics ranks it as missing-preset, not as a bug to debug.
@@ -1876,12 +2033,21 @@ export async function verifyTranslation(
   ]);
   const partial = { code, from: fromId, to: toId, report, sourceCompile, targetCompile };
 
+  // An executing checker (jq/esoteric interpreters) failing is
+  // not proof the code does not parse — it may have crashed at runtime
+  // during the check. (expect used to be one; its checker is parse-only
+  // since megacook10, so expect runtime crashes are run-failed.)
+  // The status stays compile-failed (no differential run happened), but
+  // the reason and executesCode flag say which kind of failure this is.
+  const execCaveat = (c: CompileResult) => c.executesCode
+    ? " (checker executes top-level code — this may be a runtime failure, not syntax)"
+    : "";
   if (targetCompile.status === "failed")
     return { ...partial, verified: false, status: "compile-failed",
-      reason: `emitted ${toId} does not ${targetCompile.mode ?? "compile"}: ${targetCompile.reason}` };
+      reason: `emitted ${toId} does not ${targetCompile.mode ?? "compile"}: ${targetCompile.reason}${execCaveat(targetCompile)}` };
   if (sourceCompile.status === "failed")
     return { ...partial, verified: false, status: "compile-failed",
-      reason: `source ${fromId} does not ${sourceCompile.mode ?? "compile"}: ${sourceCompile.reason}` };
+      reason: `source ${fromId} does not ${sourceCompile.mode ?? "compile"}: ${sourceCompile.reason}${execCaveat(sourceCompile)}` };
 
   if (opts.mode === "compile") {
     const skipped = [sourceCompile, targetCompile].filter((c) => c.status === "skipped");
