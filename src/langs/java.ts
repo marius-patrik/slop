@@ -9,7 +9,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
-import { canonicalizeMethods, indent, mergeMainDecls, renameCalls, stmtStr, stmtsStr, type StmtOpts } from "../emit";
+import { canonicalizeMethods, indent, isSpread, isSpreadEntry, matchToTernary, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 type Cfg = {
   id: string; name: string; extensions: string[]; semantics: Semantics;
@@ -319,6 +319,11 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
     p.match(";");
     return [{ kind: "throw", value: v }];
   }
+  if (kw === "yield" && !cs) { // Java switch yield
+    p.next();
+    const v = p.parseExpr(); p.match(";");
+    return [{ kind: "expr", expr: { kind: "call", callee: { kind: "name", name: "yield" }, args: [v] } }];
+  }
   if (kw === "yield") { // C# yield return
     p.next(); p.match("return");
     const v = p.parseExpr(); p.match(";");
@@ -418,14 +423,57 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
     return [{ kind: "try", body, catchName, catchType, catchBody, finallyBody }];
   }
   if (kw === "switch") {
-    // No IR home: capture verbatim as native (T2, refused unless allowLossy).
-    const start = p.pos;
-    p.next();
-    if (p.is("(")) skipBalanced(p, "(", ")");
-    if (p.is("{")) skipBalanced(p, "{", "}");
-    const source = p.toks.slice(start, p.pos).map((x) => x.value).join(" ");
-    losses.t2(`${cs ? "csharp" : "java"}/${kw}`, `${kw} has no IR equivalent; kept as native block`);
-    return [{ kind: "native", source, lang: cs ? "csharp" : "java" }];
+    p.next(); p.expect("(");
+    const subject = p.parseExpr(); p.expect(")"); p.expect("{");
+    const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+    let arrow = false;
+    while (!p.is("}") && !p.eof()) {
+      p.skipSemis();
+      if (p.is("}")) break;
+      if (p.match("case")) {
+        const values = [p.parseExpr()];
+        while (p.match(",")) values.push(p.parseExpr());
+        if (p.match("when")) { // C# guard
+          const guard = p.parseExpr();
+          t1Once(losses, "csharp/switch-guard", "switch guard lowered to if inside case");
+          if (p.match(":")) cases.push({ values, body: [{ kind: "if", cond: guard, then: [] }] });
+          else if (p.match("=>")) { arrow = true; cases.push({ values, body: [{ kind: "if", cond: guard, then: [] }] }); }
+          continue;
+        }
+        if (p.match("->")) { // Java arrow case: expr; | { block } | throw
+          arrow = true;
+          const body = p.is("{") ? parseBlock(p, losses, cs)
+            : p.is("throw") ? parseStmt(p, losses, cs)
+            : [{ kind: "expr", expr: p.parseExpr() } as Stmt];
+          p.match(";");
+          cases.push({ values, body });
+        } else {
+          p.expect(":");
+          cases.push({ values, body: [] });
+        }
+      } else if (p.match("default")) {
+        if (p.match("->")) {
+          arrow = true;
+          const body = p.is("{") ? parseBlock(p, losses, cs)
+            : [{ kind: "expr", expr: p.parseExpr() } as Stmt];
+          p.match(";");
+          cases.push({ values: null, body });
+        } else { p.expect(":"); cases.push({ values: null, body: [] }); }
+      } else {
+        const body = parseStmt(p, losses, cs);
+        const cur = cases[cases.length - 1];
+        if (cur) {
+          // guard wrapper: append into the if-then
+          const last = cur.body[cur.body.length - 1];
+          if (last?.kind === "if" && last.then.length === 0 && body.length) last.then.push(...body);
+          else cur.body.push(...body);
+        }
+      }
+    }
+    p.expect("}");
+    t1Once(losses, `${cs ? "csharp" : "java"}/switch`, "switch lowered to if/else chain (fallthrough duplicated)");
+    return switchToIf(subject, cases, { fallthrough: !arrow, losses,
+      construct: `${cs ? "csharp" : "java"}/switch` });
   }
   if (kw === "synchronized" || kw === "lock" || kw === "checked" || kw === "unchecked" || kw === "unsafe") {
     p.next();
@@ -548,21 +596,155 @@ function makeParser(source: string, losses: Losses, cs: boolean): Parser {
     true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
     null: { kind: "null" },
   };
-  p.opMap = { "??": "||" };
+  p.opMap = {};
+  p.ternary = true; p.coalesce = true; p.bitwise = true; p.spread = true;
   const origExpr = p.parseExpr.bind(p);
-  p.parseExpr = () => { // instanceof / is / as have no shared-parser slot
+  p.parseExpr = () => { // instanceof / is / as / C# switch-expr: no shared slot
     let e = origExpr();
-    while (["instanceof", "is", "as"].includes(p.peek().value)) {
-      const op = p.next().value;
-      const type = parseBraceType(p, losses, cs);
-      const typeName = type?.kind === "named" ? type.name : (type?.kind ?? "Object");
-      t1Once(losses, `${cs ? "csharp" : "java"}/${op}`, `${op} type test bridged as binary op`);
-      e = { kind: "binary", op: cs ? "is" : "instanceof", left: e, right: { kind: "name", name: typeName } };
+    for (;;) {
+      if (["instanceof", "is", "as"].includes(p.peek().value)) {
+        const op = p.next().value;
+        // C# patterns: is null / is not null / is > 0
+        if (cs && p.match("not")) {
+          const rhs = p.parseExpr();
+          e = { kind: "binary", op: "!=", left: e, right: rhs };
+          continue;
+        }
+        if (cs && ["<", ">", "<=", ">="].includes(p.peek().value)) {
+          const cmp = p.next().value;
+          e = { kind: "binary", op: cmp, left: e, right: p.parseExpr() };
+          continue;
+        }
+        if (cs && (p.is("null") || p.peek().kind === "num" || p.peek().kind === "str")) {
+          e = { kind: "binary", op: "==", left: e, right: p.parseExpr() };
+          continue;
+        }
+        const type = parseBraceType(p, losses, cs);
+        const typeName = type?.kind === "named" ? type.name : (type?.kind ?? "Object");
+        // pattern binding: o instanceof String s / o is string s
+        if (p.peek().kind === "ident" && !["&&", "||", ")", ";", ",", "?", ":"].includes(p.peek().value)) {
+          const bind = p.ident();
+          t1Once(losses, `${cs ? "csharp" : "java"}/pattern-binding`,
+            `pattern variable ${bind} not bound in IR; type test kept`);
+        }
+        t1Once(losses, `${cs ? "csharp" : "java"}/${op}`, `${op} type test bridged as binary op`);
+        e = { kind: "binary", op: cs ? "is" : "instanceof", left: e, right: { kind: "name", name: typeName } };
+        continue;
+      }
+      if (cs && p.is("switch")) { // C# switch expression: x switch { 1 => "a", _ => "b" }
+        p.next(); p.expect("{");
+        const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+        let fallback: Expr = { kind: "null" };
+        while (!p.is("}") && !p.eof()) {
+          if (p.match("_") || p.is("var")) {
+            if (p.is("var")) p.next();
+            p.expect("=>");
+            fallback = p.parseExpr();
+            cases.push({ values: null, body: [{ kind: "expr", expr: fallback }] });
+          } else if (["<", ">", "<=", ">="].includes(p.peek().value)) {
+            const cmp = p.next().value;
+            const rhs = origExpr();
+            p.expect("=>");
+            const val = p.parseExpr();
+            cases.push({ values: null, body: [] }); // placeholder replaced below
+            cases[cases.length - 1] = { values: [{ kind: "binary", op: cmp, left: e, right: rhs } as unknown as Expr], body: [{ kind: "expr", expr: val }] };
+            // relational arm encoded as values=[cond] with subject null trick:
+            (cases[cases.length - 1] as { relational?: boolean }).relational = true;
+          } else {
+            const values = [p.parseExpr()];
+            while (p.match("or")) values.push(p.parseExpr());
+            if (p.match("when")) {
+              p.parseExpr();
+              t1Once(losses, "csharp/switch-guard", "switch-expression guard dropped");
+            }
+            p.expect("=>");
+            cases.push({ values, body: [{ kind: "expr", expr: p.parseExpr() }] });
+          }
+          if (!p.match(",")) break;
+        }
+        p.expect("}");
+        t1Once(losses, "csharp/switch-expr", "switch expression lowered to ternary chain");
+        // relational arms: values[0] is already a full condition
+        let out = fallback;
+        for (let i = cases.length - 1; i >= 0; i--) {
+          const c = cases[i]!;
+          if (c.values === null) continue;
+          const cond = (c as { relational?: boolean }).relational
+            ? c.values[0]!
+            : c.values.map((v): Expr => ({ kind: "binary", op: "==", left: e, right: v }))
+                .reduce((a, b): Expr => ({ kind: "binary", op: "||", left: a, right: b }));
+          const val = (c.body[0] as Extract<Stmt, { kind: "expr" }>).expr;
+          out = { kind: "ternary", cond, then: val, else: out };
+        }
+        e = out;
+        continue;
+      }
+      if (p.is("?")) { // ternary whose cond was an instanceof/is test
+        p.next();
+        const then = p.parseExpr();
+        p.expect(":");
+        e = { kind: "ternary", cond: e, then, else: p.parseExpr() };
+        continue;
+      }
+      return e;
     }
-    return e;
   };
   p.primaryHook = (pp) => {
     const t = pp.peek();
+    if (!cs && t.value === "switch" && pp.peek(1).value === "(") {
+      // Java switch expression: switch (x) { case 1 -> v; default -> w; }
+      pp.next(); pp.expect("(");
+      const subject = pp.parseExpr(); pp.expect(")"); pp.expect("{");
+      const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+      let fallback: Expr = { kind: "null" };
+      while (!pp.is("}") && !pp.eof()) {
+        pp.skipSemis();
+        if (pp.is("}")) break;
+        let values: Expr[] | null;
+        if (pp.match("case")) {
+          values = [pp.parseExpr()];
+          while (pp.match(",")) values.push(pp.parseExpr());
+        } else if (pp.match("default")) values = null;
+        else throw new Error(`java: expected case in switch expression line ${pp.peek().span.line}`);
+        if (pp.match("->")) {
+          if (pp.is("{")) {
+            const body = parseBlock(pp, losses, cs);
+            // yield v; inside block
+            const yi = body.findIndex((x) => x.kind === "expr" &&
+              x.expr.kind === "call" && x.expr.callee.kind === "name" && x.expr.callee.name === "yield");
+            const val: Expr = yi >= 0
+              ? (body[yi] as Extract<Stmt, { kind: "expr" }>).expr.kind === "call"
+                ? ((body[yi] as Extract<Stmt, { kind: "expr" }>).expr as Extract<Expr, { kind: "call" }>).args[0]!
+                : { kind: "null" }
+              : { kind: "call", callee: { kind: "lambda", params: [], body }, args: [] };
+            if (values === null) fallback = val;
+            cases.push({ values, body: [{ kind: "expr", expr: val }] });
+          } else if (pp.is("throw")) {
+            cases.push({ values, body: parseStmt(pp, losses, cs) });
+          } else {
+            const val = pp.parseExpr(); pp.match(";");
+            if (values === null) fallback = val;
+            cases.push({ values, body: [{ kind: "expr", expr: val }] });
+          }
+        } else {
+          pp.expect(":");
+          // colon form with yield
+          const body: Stmt[] = [];
+          while (!pp.is("case") && !pp.is("default") && !pp.is("}") && !pp.eof())
+            body.push(...parseStmt(pp, losses, cs));
+          const yi = body.findIndex((x) => x.kind === "expr" &&
+            x.expr.kind === "call" && x.expr.callee.kind === "name" && x.expr.callee.name === "yield");
+          if (yi >= 0) {
+            const val = ((body[yi] as Extract<Stmt, { kind: "expr" }>).expr as Extract<Expr, { kind: "call" }>).args[0]!;
+            if (values === null) fallback = val;
+            cases.push({ values, body: [{ kind: "expr", expr: val }] });
+          } else cases.push({ values, body });
+        }
+      }
+      pp.expect("}");
+      t1Once(losses, "java/switch-expr", "switch expression lowered to ternary chain");
+      return matchToTernary(subject, cases, fallback);
+    }
     // C# $"..." / $@"..." / @$"..." and verbatim @"..." / @name
     if (cs && (t.value === "$" || t.value === "@")) {
       const save = pp.pos;
@@ -685,9 +867,46 @@ function rewriteCalls<T>(node: T, losses: Losses, cs: boolean): T {
     if (o.kind === "call") {
       const callee = o.callee as Expr;
       const args = o.args as Expr[];
+      if (callee.kind === "member") {
+        const m = callee.name;
+        const member = (name: string, a: Expr[] = args): Expr =>
+          ({ kind: "call", callee: { kind: "member", object: callee.object, name }, args: a });
+        // stream / LINQ pipelines -> canonical map/filter/find/some/every
+        if (["stream", "collect", "toList", "ToList", "ToArray"].includes(m)) return callee.object as T;
+        if (m === "anyMatch" || m === "Any") return member("some") as T;
+        if (m === "allMatch" || m === "All") return member("every") as T;
+        if (m === "noneMatch") return { kind: "unary", op: "!", expr: member("some") } as T;
+        if (m === "Select") return member("map") as T;
+        if (m === "Where") return member("filter") as T;
+        if (m === "First" || m === "FirstOrDefault" || m === "findFirst") return member("find") as T;
+        if (m === "getOrDefault") return member("getOrDefault") as T;
+        if (m === "keySet") return member("keys", []) as T;
+        if (m === "entrySet") return member("items", []) as T;
+        if (m === "addAll") return member("extend") as T;
+        if (m === "AddRange") return member("extend") as T;
+        if (m === "putAll") return member("update") as T;
+        if ((m === "of" || m === "asList") && callee.object.kind === "member" &&
+            ["List", "Set", "Arrays"].includes(callee.object.name))
+          return { kind: "array", items: args } as T;
+        if (m === "of" && callee.object.kind === "member" && callee.object.name === "Map") {
+          const entries = [];
+          for (let i = 0; i + 1 < args.length; i += 2) entries.push({ key: args[i]!, value: args[i + 1]! });
+          return { kind: "map", entries } as T;
+        }
+        if (m === "substring" || m === "Substring") {
+          // substring(a, b) end-index = slice; C# Substring(a, len) differs
+          if (cs && args.length > 1) {
+            t1Once(losses, "csharp/substring", "Substring(start, length) bridged as slice(start, start+length)");
+            return { kind: "call", callee: { kind: "name", name: "slice" },
+              args: [callee.object, args[0]!, { kind: "binary", op: "+", left: args[0]!, right: args[1]! }] } as T;
+          }
+          return { kind: "call", callee: { kind: "name", name: "slice" },
+            args: [callee.object, args[0] ?? { kind: "int", value: 0 }, args[1] ?? { kind: "null" }] } as T;
+        }
+      }
       if (callee.kind === "member" && callee.object.kind === "name") {
         const obj = callee.object.name, m = callee.name;
-        if ((obj === "List" || obj === "Set" || obj === "Arrays") && (m === "of" || m === "asList")) {
+        if ((obj === "List" || obj === "Set" || obj === "Arrays") && (m === "of" || m === "asList" || m === "ofEntries")) {
           if (obj === "Set") t1Once(losses, "java/set", "Set.of lowered to array; uniqueness lost");
           return { kind: "array", items: args } as T;
         }
@@ -1126,6 +1345,13 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
         return `(${segs.join(" + ")})`; // string concatenation
       }
       case "array": {
+        if (e.items.some(isSpread)) {
+          if (cs) return `[${e.items.map((i) => isSpread(i) ? `..${self(spreadArg(i))}` : self(i)).join(", ")}]`;
+          t1Once(losses, "java/spread", "spread array lowered to Stream.concat(...).toList()");
+          const parts = e.items.map((i) => isSpread(i)
+            ? `${self(spreadArg(i))}.stream()` : `java.util.stream.Stream.of(${self(i)})`);
+          return parts.reduce((a, b) => `java.util.stream.Stream.concat(${a}, ${b})`) + ".toList()";
+        }
         const items = e.items.map(self).join(", ");
         if (cs) return e.items.length ? `new[] { ${items} }` : "new object[] { }";
         const elem = inferType(e);
@@ -1133,13 +1359,32 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
         return `new ${elemName}[] { ${items} }`;
       }
       case "map": {
+        if (e.entries.some(isSpreadEntry)) {
+          t1Once(losses, `${cs ? "csharp" : "java"}/spread`, "map spread lowered to base map; merged entries dropped");
+          const base = e.entries.find(isSpreadEntry)!;
+          return self(base.value);
+        }
         if (!e.entries.length) return cs ? "new Dictionary<object, object>()" : "Map.of()";
         if (cs) return `new Dictionary<object, object> { ${e.entries.map(({ key, value }) => `[${self(key)}] = ${self(value)}`).join(", ")} }`;
         return `Map.of(${e.entries.map(({ key, value }) => `${self(key)}, ${self(value)}`).join(", ")})`;
       }
+      case "ternary": return `(${self(e.cond)} ? ${self(e.then)} : ${self(e.else)})`;
       case "binary": {
         if (e.op === "**") return `${cs ? "Math.Pow" : "Math.pow"}(${self(e.left)}, ${self(e.right)})`;
         if (e.op === "//") return `(${self(e.left)} / ${self(e.right)})`; // trunc division both
+        if (e.op === "??") return cs
+          ? `(${self(e.left)} ?? ${self(e.right)})`
+          : `(${self(e.left)} != null ? ${self(e.left)} : ${self(e.right)})`;
+        if (e.op === "in") return cs
+          ? `${self(e.right)}.Contains(${self(e.left)})`
+          : `${self(e.right)}.contains(${self(e.left)})`;
+        if (e.op === "not in") return cs
+          ? `!${self(e.right)}.Contains(${self(e.left)})`
+          : `!${self(e.right)}.contains(${self(e.left)})`;
+        if (e.op === "is" || e.op === "is not")
+          return cs ? `(${self(e.left)} ${e.op === "is" ? "is" : "is not"} ${self(e.right)})`
+            : `(${self(e.left)} instanceof ${self(e.right)})`;
+        if (e.op === ":=") return `(${self(e.left)} = ${self(e.right)})`;
         if (e.op === "+=" || e.op === "-=") return `${self(e.left)} ${e.op} ${self(e.right)}`;
         return `(${self(e.left)} ${e.op} ${self(e.right)})`;
       }
@@ -1161,16 +1406,71 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
               return `range(${args})`;
           }
         }
+        if (e.callee.kind === "name" && e.callee.name === "slice" && e.args[0]) {
+          const obj = self(e.args[0]);
+          const from = e.args[1] && e.args[1].kind !== "null" ? self(e.args[1]) : "0";
+          const to = e.args[2] && e.args[2].kind !== "null" ? self(e.args[2]) : undefined;
+          if (e.args[3] && e.args[3].kind !== "null")
+            t1Once(losses, `${cs ? "csharp" : "java"}/slice-step`, "slice step dropped");
+          if (cs) return `${obj}[${from}..${to ?? ""}]`;
+          t1Once(losses, "java/slice", "slice emitted as substring; wrong for lists (subList)");
+          return `${obj}.substring(${from}${to ? `, ${to}` : ""})`;
+        }
         if (e.callee.kind === "member") {
+          const obj = self(e.callee.object);
+          const opt = e.callee.optional ? "?." : ".";
+          switch (e.callee.name) {
+            case "map": return cs ? `${obj}.Select(${args}).ToList()`
+              : `${obj}.stream().map(${args}).collect(java.util.stream.Collectors.toList())`;
+            case "filter": return cs ? `${obj}.Where(${args}).ToList()`
+              : `${obj}.stream().filter(${args}).collect(java.util.stream.Collectors.toList())`;
+            case "find": return cs ? `${obj}.FirstOrDefault(${args})`
+              : `${obj}.stream().filter(${args}).findFirst().orElse(null)`;
+            case "some": return cs ? `${obj}.Any(${args})` : `${obj}.stream().anyMatch(${args})`;
+            case "every": return cs ? `${obj}.All(${args})` : `${obj}.stream().allMatch(${args})`;
+            case "forEach": return cs ? `${obj}.ForEach(${args})` : `${obj}.forEach(${args})`;
+            case "getOrDefault": return e.args.length > 1
+              ? cs ? `(${obj}.TryGetValue(${self(e.args[0]!)}, out var __v) ? __v : ${self(e.args[1]!)})`
+                : `${obj}.getOrDefault(${args})`
+              : cs ? `${obj}[${args}]` : `${obj}.get(${args})`;
+            case "keys": return cs ? `${obj}.Keys` : `${obj}.keySet()`;
+            case "values": return cs ? `${obj}.Values` : `${obj}.values()`;
+            case "items": case "entries": return cs ? obj : `${obj}.entrySet()`;
+            case "insert": return cs ? `${obj}.Insert(${args})` : `${obj}.add(${args})`;
+            case "remove": return cs ? `${obj}.Remove(${args})` : `${obj}.remove(${args})`;
+            case "extend": return cs ? `${obj}.AddRange(${args})` : `${obj}.addAll(${args})`;
+            case "update": return cs ? `${args}` : `${obj}.putAll(${args})`;
+            case "pop": return cs ? `${obj}[^1]` : `${obj}.remove(${obj}.size() - 1)`;
+            case "repeat": return cs
+              ? `string.Concat(System.Linq.Enumerable.Repeat(${obj}, ${args}))`
+              : `${obj}.repeat(${args})`;
+            case "padStart": return cs ? `${obj}.PadLeft(${args})` : `${obj}.repeat(0) + ${obj}`;
+            case "padEnd": return cs ? `${obj}.PadRight(${args})` : obj;
+            case "title": case "capitalize":
+              t1Once(losses, `${cs ? "csharp" : "java"}/title`, "title/capitalize emitted as-is (no stdlib equivalent)");
+              return `${obj}.${e.callee.name}(${args})`;
+            case "count": return cs ? `${obj}.Count(__x => __x.Equals(${args}))`
+              : `${obj}.stream().filter(__x -> __x.equals(${args})).count()`;
+            case "containsKey": return cs ? `${obj}.ContainsKey(${args})` : `${obj}.containsKey(${args})`;
+            case "slice": {
+              const from = e.args[0] ? self(e.args[0]) : "0";
+              const to = e.args[1] ? self(e.args[1]) : undefined;
+              if (cs) return `${obj}[${from}..${to ?? ""}]`;
+              t1Once(losses, "java/slice", "slice emitted as substring; wrong for lists (subList)");
+              return `${obj}.substring(${from}${to ? `, ${to}` : ""})`;
+            }
+          }
           const rename = METHOD_RENAMES[e.callee.name];
-          if (rename) return `${self(e.callee.object)}.${rename[cs ? 1 : 0]}(${args})`;
+          if (rename) return `${obj}${opt}${rename[cs ? 1 : 0]}(${args})`;
           if (e.callee.name === "join" && e.args.length === 1) // xs.join(sep)
-            return cs ? `string.Join(${args}, ${self(e.callee.object)})`
-              : `String.join(${args}, ${self(e.callee.object)})`;
+            return cs ? `string.Join(${args}, ${obj})`
+              : `String.join(${args}, ${obj})`;
         }
         return `${self(e.callee)}(${args})`;
       }
-      case "member": return `${self(e.object)}.${e.name}`;
+      case "member": return e.optional && !cs
+        ? `(${self(e.object)} != null ? ${self(e.object)}.${e.name} : null)`
+        : `${self(e.object)}${e.optional ? "?." : "."}${e.name}`;
       case "index": return `${self(e.object)}[${self(e.index)}]`;
       case "lambda": {
         const params = e.params.map((x) => x.type ? `${fmtType(x.type, cs, losses)} ${x.name}` : x.name).join(", ");
@@ -1180,6 +1480,8 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
       case "new": {
         const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
         const targs = e.typeArgs?.length ? `<${e.typeArgs.map((t) => boxed(t, cs)).join(", ")}>` : "";
+        if (e.fields?.length && cs)
+          return `new ${name}${targs} { ${e.fields.map((f, i) => `${f} = ${self(e.args[i]!)}`).join(", ")} }`;
         return `new ${name}${targs}(${e.args.map(self).join(", ")})`;
       }
       case "await":
@@ -1221,7 +1523,21 @@ function makeStmtOpts(losses: Losses, cs: boolean, printCall: string): StmtOpts 
     ifStmt: (c, t, e) => `${brace(`if (${c})`, t)}${e ? ` else {\n${indent(e)}\n}` : ""}`,
     whileStmt: (c, b) => brace(`while (${c})`, b),
     forRange: (s, b) => brace(`for (int ${s.name} = ${expr(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${expr(s.to)}; ${s.name}++)`, b),
-    forEach: (s, b) => brace(cs ? `foreach (var ${s.name} in ${expr(s.iter)})` : `for (var ${s.name} : ${expr(s.iter)})`, b),
+    forEach: (s, b) => {
+      if (s.keyName && s.keyKind === "index")
+        return brace(`for (int ${s.keyName} = 0; ${s.keyName} < ${expr(s.iter)}.${cs ? "Count" : "size()"}; ${s.keyName}++)`,
+          `var ${s.name} = ${expr(s.iter)}[${s.keyName}];\n${b}`);
+      if (s.keyName)
+        return cs
+          ? brace(`foreach (var __kv in ${expr(s.iter)})`,
+              `var ${s.keyName} = __kv.Key;\nvar ${s.name} = __kv.Value;\n${b}`)
+          : brace(`for (var __kv : ${expr(s.iter)}.entrySet())`,
+              `var ${s.keyName} = __kv.getKey();\nvar ${s.name} = __kv.getValue();\n${b}`);
+      if (s.keyKind === "key")
+        return brace(cs ? `foreach (var ${s.name} in ${expr(s.iter)}.Keys)`
+          : `for (var ${s.name} : ${expr(s.iter)}.keySet())`, b);
+      return brace(cs ? `foreach (var ${s.name} in ${expr(s.iter)})` : `for (var ${s.name} : ${expr(s.iter)})`, b);
+    },
     comment: (t) => `// ${t}`,
     tryStmt: (s, b, c, f) => `try {\n${indent(b)}\n}` +
       (c !== undefined ? ` catch (${s.catchType ?? (cs ? "Exception" : "Exception")} ${s.catchName ?? "e"}) {\n${indent(c)}\n}` : "") +
@@ -1383,6 +1699,7 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
     importLines.unshift("using System;");
     if (/Dictionary<|List</.test(code)) importLines.push("using System.Collections.Generic;");
     if (/Task</.test(code) || /\basync\b/.test(code)) importLines.push("using System.Threading.Tasks;");
+    if (/\.(Where|Select|Any|All|FirstOrDefault)\(/.test(code)) importLines.push("using System.Linq;");
   } else {
     const needed: [RegExp, string][] = [
       [/\bMap[.<]/, "import java.util.Map;"], [/\bList[.<]/, "import java.util.List;"],
