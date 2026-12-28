@@ -25,6 +25,10 @@ Memory: `gc` except Lean `rc`. String: `utf8` except Coq/Isabelle `bytes`
 
 ## Supported subset (lift + emit, IR-hash round-trip tested)
 
+- Literal/wildcard/variable `match`/`case` lowers to an if-chain
+  (`match x with | 0 => 1 | _ => 2` → `if x == 0 …`); constructor
+  patterns and guards stay T2, non-exhaustive match is
+  `…/match-nonexhaustive`.
 - Pure functions: typed params/return, `if-then-else`, `let … in`,
   arithmetic/comparison/boolean ops, application calls `f a b`
   (Dafny `f(a, b)`), recursion, literal-pattern equations
@@ -45,7 +49,7 @@ Memory: `gc` except Lean `rc`. String: `utf8` except Coq/Isabelle `bytes`
 
 | Construct | Examples | Entry |
 |---|---|---|
-| Theorems/lemmas + tactic proofs | Lean `theorem … := by`, Coq `Theorem … Proof. Qed.`, Isabelle `lemma … by`, F* `Lemma` type, Dafny `lemma` | `<lang>/theorem`, `…/tactic`, `…/lemma-type` |
+| Theorems/lemmas + tactic proofs | Lean `theorem … := by`, Coq `Theorem … Proof. Qed.`, Isabelle `lemma … by`, F* `Lemma` type, Dafny `lemma` | `<lang>/theorem`, `…/lemma-type`, plus one named entry per tactic used: `lean/tactic-omega`, `coq/tactic-induction`, `isabelle/tactic-sledgehammer`, … (`TACTICS` in `src/langs/proof.ts`) |
 | Proof terms / equality types | Agda `refl : 1 ≡ 1`, Idris `Refl` | `…/proof-term`, `…/proof-type` |
 | Unfinished proofs | `sorry`, `admit`/`Admitted`, holes `{?}`/`?x` | `…/hole` |
 | Axioms | `axiom`, `postulate`, `assume`, `Parameter` | `…/axiom` etc. |
@@ -54,7 +58,7 @@ Memory: `gc` except Lean `rc`. String: `utf8` except Coq/Isabelle `bytes`
 | Refinement/subset types | F* `x:int{x > 0}`, Dafny subset `type`, Lean subtype | `…/refinement` |
 | Implicit/instance binders | Idris `{a : Type}`, Lean `[inst]`/`{a}` | `…/implicit-binder` |
 | Quantifiers, ghost, predicates | `forall`/`exists`, Dafny `ghost`/`predicate` | `…/quantifier`, `dafny/predicate` |
-| Pattern matching beyond literals | `match`/`case`, constructor patterns, payload ADTs | `…/match`, `…/pattern`, `…/inductive` |
+| Pattern matching beyond literals | constructor patterns, guards, payload ADTs | `…/match`, `…/match-pattern`, `…/pattern`, `…/inductive` |
 | Typeclasses/interfaces, effects, modules-as-values | Lean `class`/`instance`, Idris `interface`, F* `new_effect`, Coq `Ltac`/`Notation` | `…/typeclass`, `…/effect`, … |
 | Bodyless declarations | F* `val`, Agda signature without equations | `fstar/val`, `…/signature-only` |
 | Map literals, `await`, native blocks from other languages | | `…/map-literal`, `…/await`, `native/<lang>` |
@@ -85,5 +89,8 @@ emitted as `int`, Coq notation scopes `%Z` dropped.
 - Float in Coq/Isabelle/Dafny emits exact `real` (T1); F* float is a named
   placeholder type (T1) — F* has no core float.
 
-Tests: `tests/proof.test.ts` (30 tests: metadata, per-language round-trip
-IR-hash stability, cross-language, every T2 class above, T1 bridges).
+Tests: `tests/proof.test.ts` (metadata, per-language round-trip
+IR-hash stability, cross-language, every T2 class above, T1 bridges),
+`tests/megacook-proof-hw.test.ts` (named tactics, literal match).
+Formal neighbours TLA+/Alloy/SMT-LIB/K/Why3/SPARK/Frama-C:
+docs/FORMAL-HW-CHAIN.md.

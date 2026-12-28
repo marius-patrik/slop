@@ -238,7 +238,12 @@ describe("proof constructs are native T2, never silent", () => {
     refusedWith("module M\nval add : a:int -> b:int -> Tot int\n", "fstar", "fstar/val");
   });
   test("match and payload ADTs", () => {
-    refusedWith("def f (x : Int) : Int := match x with | 0 => 1 | _ => 2\n", "lean", "lean/match");
+    // literal/wildcard match lowers to an if-chain (megacook deepen);
+    // constructor patterns stay native T2
+    expect(translate("def f (x : Int) : Int := match x with | 0 => 1 | _ => 2\n",
+      "lean", "python").code).toContain("if (x == 0):");
+    refusedWith("def f (x : Int) : Int := match x with | .none => 1 | .some n => n\n",
+      "lean", "lean/match");
     refusedWith("Inductive T := Leaf | Node (x : Z) (l : T).\n", "coq", "coq/inductive");
     refusedWith("datatype T = Leaf | Node int\n", "dafny", "dafny/datatype");
   });

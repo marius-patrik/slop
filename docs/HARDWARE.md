@@ -77,6 +77,11 @@ register-named locals stay in their (caller-saved) register, expression
 evaluation in `rax`/`x0` with the accumulator preserved around
 condition/assignment evaluation, comparisons branch directly.
 
+Deepen: x86 `bswap`/`rol`/`ror`/`xchg` and ARM64 `csinc`/`csneg`/
+`csinv` (conditional select with increment/negate/invert false arm),
+`ror`/`rev`/`clz`/`rbit`, `ubfx`/`sbfx`/`bfi`/`bfxil` lift T1 named.
+RISC-V asm, LLVM IR, MLIR: docs/FORMAL-HW-CHAIN.md.
+
 T2: syscalls/traps (`x86_64/trap`, `arm64/trap`), memory operands through
 pointers (`*/memory-operand`), `idiv`/`div` register pairs, SIMD/float
 instructions, indirect jumps/calls, unstructured `goto`, data directives.
@@ -95,9 +100,15 @@ export names not in IR). Pure named operations (`select`, conversions,
 Emit: folded expressions, `block`/`loop`/`br_if` loops, unknown callees
 become `"slop"` host imports (T1).
 
-T2: linear-memory `load`/`store`, atomics, SIMD `v128`, tables/elem/data/
-start sections, `call_indirect`, `unreachable`, struct (needs Wasm GC or
-a memory layout — not synthesized).
+Linear memory bridges T1: `(memory …)` → IR `memory: array<int> = []`
+(`wat/linear-memory`), `i32.load`/`i32.store` (all widths) →
+`memory[addr]` / `memory[addr] = v` (`wat/memory-index`), and back;
+byte addressing, access width, sign extension and page limits are not
+modelled. `memory.size`/`memory.grow` bridge to calls T1.
+
+T2: atomics, SIMD `v128`, tables/elem/data/start sections,
+`call_indirect`, `unreachable`, struct (needs Wasm GC or a memory
+layout — not synthesized).
 
 ### Shaders / GPU (GLSL, HLSL, WGSL, CUDA, OpenCL, Metal)
 
@@ -115,7 +126,7 @@ fragment `discard` and derivatives, CUDA `<<<grid, block>>>` launch and
 runtime calls, pointer dereference/address-of (aliasing has no IR
 equivalent — indexing `a[i]` lifts fine), `switch` (fallthrough).
 
-### Chain (Solidity, Move, Cairo)
+### Chain (Solidity, Move, Cairo; Vyper/Fe/Noir/Cadence in docs/FORMAL-HW-CHAIN.md)
 
 T1: contract/module flattening, `mapping` as IR map, visibility/entry/
 abilities/`acquires`, `require`/`assert` as calls (rollback not
@@ -129,7 +140,12 @@ T2: `msg.sender`/`msg.value`, `tx.*`, value transfer and external calls
 (`.transfer`, `.call`, …), `selfdestruct`, events/`emit`, `revert`,
 inline Yul assembly, interfaces, Move `abort` and global-storage access
 (`borrow_global`, `move_to`, …), Cairo `panic!`, `match`/`impl`/`trait`
-in Cairo, `switch`/`match` generally.
+in Cairo, `switch`/`match` generally. Named scans also cover Solidity
+`receive`/`fallback`, `gasleft`, `create` (T2) and `payable`/`immutable`/
+user-defined value types/crypto builtins/`abi.encode`/`virtual`+`override`/
+`unchecked` (T1); Move `spec`, event emit, framework accounts (T2) and
+`entry`/`friend`/`acquires`/vector ops (T1); Cairo storage/syscalls/
+impl-trait/match (T2) and entry points/hash builtins (T1).
 
 ### HDL (Verilog, VHDL, Chisel)
 
@@ -143,7 +159,9 @@ would be silent loss. Emit is combinational only (`always_comb`,
 after that local.
 
 T1: clocking (`always_ff @(posedge clk)`, `rising_edge`, `Reg`/`RegInit`
-→ variable), nonblocking `<=` / signal assignment (delta cycles not
+→ variable; Chisel `RegNext(x)`/`WireDefault(x, …)` → `x`,
+`chisel/reg-next`/`chisel/wire-default`, one-cycle delay/init/default
+not in IR; `ShiftRegister`/`Pipe`, arbiters and `MuxCase` are named T2), nonblocking `<=` / signal assignment (delta cycles not
 modelled), `case`/`switch` → if/else chain, bit/part-select, sized
 literals (`8'hFF`, `2'b00`, `16#FF#`), `std_logic` (9-valued) as bool,
 generics/parameters as constants, Chisel `when`/`elsewhen`/`otherwise`,
@@ -152,7 +170,7 @@ generics/parameters as constants, Chisel `when`/`elsewhen`/`otherwise`,
 
 T2: `#delay` and `wait`, submodule/component/`Module(...)`
 instantiation, generate blocks, `casex`/`casez`, replication `{n{x}}`,
-X/Z literals, VHDL aggregates and `'event`, Chisel `RegNext`, `Mem`/
+X/Z literals, VHDL aggregates and `'event`, Chisel `Mem`/
 `Queue`/handshake interfaces, `DontCare`, `printf`, `while`/`break`/
 `continue` on Chisel emit (host-only constructs), float on Chisel emit.
 

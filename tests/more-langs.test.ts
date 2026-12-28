@@ -322,8 +322,8 @@ describe("more-langs metadata", () => {
     for (const p of ALL) {
       expect(Object.keys(p.semantics).sort()).toEqual(
         ["async", "division", "intOverflow", "memory", "null", "string", "truthiness"]);
-      expect(getPreset(p.id)).toBe(p);
-      expect(listPresets()).toContain(p);
+      expect(getPreset(p.id).id).toBe(p.id); // cadence/noir/vyper replaced by megacook H chain2
+      expect(listPresets().map((x) => x.id)).toContain(p.id);
     }
     expect(odin.extensions).toEqual(["odin"]);
     expect(delphi.extensions).toEqual(["dpr"]); // .pas stays Pascal
@@ -395,7 +395,7 @@ describe("native-only constructs refuse T2", () => {
     ["leo", "program main.aleo {\n  record Token {\n    owner: address,\n  }\n}\n", "leo/record"],
     ["tact", "contract Main {\n  receive(msg: String) {}\n}\n", "tact/message"],
     ["cadence", "access(all) resource NFT {}\n", "cadence/resource"],
-    ["vyper", "@external\ndef go():\n    assert msg.sender == self.owner\n", "vyper/storage"],
+    ["vyper", "@external\ndef go():\n    assert msg.sender == self.owner\n", "vyper/storage-access"],
     ["clarity", "(define-public (go) (stx-transfer? u1 tx-sender 'SP123))\n", "clarity/transfer"],
     ["pact", "(defcap GOV () true)\n", "pact/capability"],
     ["delphi", "program M;\ntype TFoo = class\nend;\nbegin\nend.\n", "delphi/class"],

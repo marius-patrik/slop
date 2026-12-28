@@ -41,3 +41,10 @@ import "./formats";
 import "./more-langs";
 import "./templates";
 import "./markup-data";
+// Megacook H (#32): formal/hardware2/chain2 are deeper than the formats/
+// more-langs versions of alloy/tla/why3/k-framework/amaranth/spinalhdl/
+// bluespec/cadence/noir/vyper, so they register last and win duplicates;
+// new presets fe/frama-c/llvm-ir/mlir/riscv/smtlib/spark also land here.
+import "./formal";
+import "./hardware2";
+import "./chain2";

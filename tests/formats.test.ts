@@ -309,10 +309,10 @@ describe("hardware", () => {
       "    val en = in Bool()\n    val out = out Bool()\n  }\n  io.out := io.en\n}";
     const ama = translate(spinal, "spinalhdl", "amaranth");
     expect(ama.code).toContain("class C(Elaboratable)");
-    expect(ama.code).toContain("m.d.comb += out.eq(en)");
+    expect(ama.code).toContain("m.d.comb += self.out.eq(self.en)"); // megacook H hardware2
     const bsv = translate(spinal, "spinalhdl", "bluespec");
-    expect(bsv.code).toContain("module C(Empty);");
-    expect(bsv.code).toContain("return en;");
+    expect(bsv.code).toContain("function Bool C(Bool en);");
+    expect(bsv.code).toContain("return out;");
     const back = translate(
       "class C(Elaboratable):\n    def elaborate(self, platform):\n" +
       "        m = Module()\n        out = Signal()\n" +
@@ -334,7 +334,7 @@ describe("proof", () => {
   test("tla/alloy/why3 definitions cross-translate", () => {
     const why = translate("---- MODULE M ----\nDouble(x) == x + x\n====",
       "tla", "why3");
-    expect(why.code).toContain("function Double (x: int): int");
+    expect(why.code).toContain("let Double (x : int) = (x + x)"); // megacook H formal
     const alloy = translate(
       "module M\n  type user = { name: string; age: int }\nend",
       "why3", "alloy");
@@ -356,7 +356,7 @@ describe("proof", () => {
     const home = tryTranslate(kRule, "k-framework", "k-framework",
       { allowLossy: true });
     expect("code" in home && home.code).toContain("rule <k>");
-    expect("code" in home && home.code).toContain('syntax Color ::= "Red" | "Blue"');
+    expect("code" in home && home.code).toContain('syntax Color ::= "red" | "blue"');
   });
   test("k-framework syntax enum + imports", () => {
     const r = translate(

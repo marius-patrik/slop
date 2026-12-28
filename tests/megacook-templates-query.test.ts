@@ -14,16 +14,16 @@ const refusedWith = (src: string, from: string, to: string, construct: string) =
 describe("batch counts", () => {
   test("megacook A survivors: mongo/elastic/malbolge/piet on mainline counts", () => {
     // >=123: other test files register fixture presets in-process
-    expect(listPresets().length).toBeGreaterThanOrEqual(281);
+    expect(listPresets().length).toBeGreaterThanOrEqual(288);
     const presetIds = new Set(listPresets().map((p) => p.id));
     for (const id of ["jinja", "blade", "thymeleaf", "cypher", "promql",
       "mongodb-aggregation", "elasticsearch-dsl", "brainfuck", "piet"])
       expect(presetIds.has(`lang/${id}`), id).toBe(true);
     const s = taxonomyStats();
-    expect(s.total).toBe(452);
-    expect(s.implemented).toBe(279);
+    expect(s.total).toBe(455);
+    expect(s.implemented).toBe(286);
     expect(s.spec).toBe(2);
-    expect(s.registered).toBe(171);
+    expect(s.registered).toBe(167);
     for (const id of ["jinja", "twig", "handlebars", "mustache", "ejs", "erb",
       "liquid", "nunjucks", "smarty", "velocity", "freemarker", "razor",
       "blade", "thymeleaf", "pug", "haml", "slim",

@@ -1,7 +1,7 @@
 # Taxonomy — every known format, implemented or not
 
-slop knows **452 formats by name**: 279 implemented presets,
-2 spec-driven presets, 171 registered-but-unimplemented.
+slop knows **455 formats by name**: 286 implemented presets,
+2 spec-driven presets, 167 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -210,6 +210,7 @@ Reported, not resolved. `.ext — claimants`:
 ## Full registry (443)
 ## Full registry (424)
 ## Full registry (429)
+## Full registry (425)
 
 ### language
 
@@ -268,6 +269,7 @@ Reported, not resolved. `.ext — claimants`:
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
 | arm64 | ARM64 Assembly | implemented | lang/arm64 | .arm64 .aarch64 | imperative/low-level |
+| riscv | RISC-V Assembly | implemented | lang/riscv | .riscv | imperative/low-level |
 | x86-64 | x86-64 Assembly | implemented | lang/x86_64 | .asm .x86 | imperative/low-level |
 
 ### language
@@ -340,10 +342,10 @@ Reported, not resolved. `.ext — claimants`:
 | livescript | LiveScript | implemented | lang/livescript | .ls | functional |
 | lobster | Lobster | registered | — | .lobster | imperative/game |
 | logo | Logo | registered | — | .lgo | functional/educational |
-| llvm-ir | LLVM IR | registered | — | .ll | imperative/low-level |
+| llvm-ir | LLVM IR | implemented | lang/llvm-ir | .ll | imperative/low-level |
 | mercury | Mercury | registered | — | .m | logic/functional |
 | miranda | Miranda | registered | — | .m | functional/lazy |
-| mlir | MLIR | registered | — | .mlir | imperative/compiler-ir |
+| mlir | MLIR | implemented | lang/mlir | .mlir | imperative/compiler-ir |
 | modula-2 | Modula-2 | implemented | lang/modula-2 | .mod .def | imperative/modular |
 | modula-3 | Modula-3 | implemented | lang/modula-3 | .m3 .i3 | imperative/modular |
 | mojo | Mojo | implemented | lang/mojo | .mojo | imperative/scientific |
@@ -427,7 +429,7 @@ Reported, not resolved. `.ext — claimants`:
 | cadence | Cadence | implemented | lang/cadence | .cdc | object-oriented/smart-contract |
 | cairo | Cairo | implemented | lang/cairo | .cairo | imperative/smart-contract |
 | clarity | Clarity | implemented | lang/clarity | .clar | functional/smart-contract |
-| fe | Fe | registered | — | .fe | imperative/smart-contract |
+| fe | Fe | implemented | lang/fe | .fe | imperative/smart-contract |
 | func | FunC | implemented | lang/func | .fc .func | imperative/smart-contract |
 | huff | Huff | registered | — | .huff | imperative/smart-contract |
 | leo | Leo | implemented | lang/leo | .leo | imperative/smart-contract |
@@ -648,7 +650,7 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| amaranth | Amaranth HDL | implemented | lang/amaranth | — | python-embedded |
+| amaranth | Amaranth HDL | implemented | lang/amaranth | .amaranth | python-embedded |
 | bluespec | Bluespec SystemVerilog | implemented | lang/bluespec | .bsv | rule-based |
 | chisel | Chisel | implemented | lang/chisel | — | scala-embedded |
 | gdsii | GDSII | registered | — | .gds | layout |
@@ -657,7 +659,7 @@ Reported, not resolved. `.ext — claimants`:
 | liberty | Liberty | registered | — | .lib | eda/timing |
 | sdc | Synopsys Design Constraints | registered | — | .sdc | eda/timing |
 | spice | SPICE | registered | — | .cir .sp | analog-simulation |
-| spinalhdl | SpinalHDL | implemented | lang/spinalhdl | — | scala-embedded |
+| spinalhdl | SpinalHDL | implemented | lang/spinalhdl | .spinalhdl | scala-embedded |
 | systemc | SystemC | registered | — | — | c++-embedded |
 | systemverilog | SystemVerilog | registered | — | .sv .svh | imperative/concurrent |
 | verilog | Verilog | implemented | lang/verilog | .v .sv | imperative/concurrent |
@@ -677,6 +679,7 @@ Reported, not resolved. `.ext — claimants`:
 | dedukti | Dedukti | registered | — | .dk | lambda-pi |
 | event-b | Event-B | registered | — | .bum .buc | refinement |
 | fstar | F* | implemented | lang/fstar | .fst .fstar | verified-programming |
+| frama-c | Frama-C | implemented | lang/frama-c | .frama-c | verified-programming |
 | hol-light | HOL Light | registered | — | — | theorem-proving |
 | idris | Idris | implemented | lang/idris2 | .idr .idris | dependent-types |
 | isabelle | Isabelle/HOL | implemented | lang/isabelle | .thy | theorem-proving |
@@ -688,8 +691,9 @@ Reported, not resolved. `.ext — claimants`:
 | prism | PRISM | registered | — | .pm .smg | probabilistic-model |
 | promela | Promela | registered | — | .pml | model-checking |
 | pvs | PVS | registered | — | .pvs | theorem-proving |
+| smtlib | SMT-LIB | implemented | lang/smtlib | .smt2 | smt-solver |
 | smv | SMV | registered | — | .smv | model-checking |
-| spark | SPARK | registered | — | .ads .adb | verified-programming |
+| spark | SPARK | implemented | lang/spark | .spark .ads .adb | verified-programming |
 | tla | TLA+ | implemented | lang/tla | .tla | temporal-logic |
 | twelf | Twelf | registered | — | .elf | logical-framework |
 | viper | Viper | registered | — | .vpr | intermediate-verification |
