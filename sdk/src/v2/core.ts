@@ -30,8 +30,14 @@ export interface ActionDef<I = any, R = any> {
   /** Rust function name — the implementation. Generated signature in codegen. */
   rust: string;
   args: Record<string, Bind>;
-  /** state path the result is written to; omit = result only, state untouched */
+  /** state path the result is written to; "." = replace whole state
+   *  (result must be the full state schema); omit = result only */
   applyTo?: string;
+  /** Named effects this action needs (e.g. "write", "clock", "network").
+   *  Data, so every surface can project/refuse them: a host/surface that
+   *  does not grant an effect refuses by name BEFORE calling the Rust fn,
+   *  never silently. Auth scopes (surfaces/auth.ts) reuse these names. */
+  effects?: readonly string[];
   returns: Schema<R>;
   /** optional TS fallback, same contract as the Rust fn */
   ts?: (args: Record<string, unknown>) => R | Promise<R>;
@@ -60,6 +66,8 @@ export function defineComponent<P, Pa, St, A extends Record<string, ActionDef>>(
   for (const [name, a] of Object.entries(def.actions)) {
     if (!a.rust?.trim()) throw new Error(`${def.name}.${name}: rust fn name required (logic lives in Rust)`);
     if (a.input.kind !== "object") throw new Error(`${def.name}.${name}: input must be s.object(...)`);
+    for (const e of a.effects ?? [])
+      if (!/^[a-z][a-z0-9:_-]*$/.test(e)) throw new Error(`${def.name}.${name}: bad effect name ${JSON.stringify(e)}`);
   }
   return def;
 }
@@ -68,6 +76,17 @@ export function defineComponent<P, Pa, St, A extends Record<string, ActionDef>>(
 export interface FunctionHost {
   call(fn: string, args: Record<string, unknown>): Promise<unknown>;
   readonly kind: string;
+  /** Effects this host grants. Undefined = grants all (local/trusted host,
+   *  the pre-effects behaviour); a list = allowlist, refusal is named. */
+  readonly capabilities?: readonly string[];
+}
+
+/** Named refusal: action needs an effect the host/surface does not grant. */
+export class CapabilityError extends Error {
+  constructor(public component: string, public action: string, public missing: string[]) {
+    super(`${component}.${action}: missing capabilit${missing.length === 1 ? "y" : "ies"} ${missing.join(", ")} (refused before dispatch)`);
+    this.name = "CapabilityError";
+  }
 }
 
 export interface Event {
@@ -113,6 +132,11 @@ export class Instance<P = any, Pa = any, St = any, A extends Record<string, Acti
     const run = async () => {
       const def = this.def.actions[action];
       if (!def) throw new Error(`Unknown action "${action}" on ${this.def.name} (known: ${Object.keys(this.def.actions).join(", ")})`);
+      const granted = this.host.capabilities;
+      if (granted) {
+        const missing = (def.effects ?? []).filter((e) => !granted.includes(e) && !granted.includes("*"));
+        if (missing.length) throw new CapabilityError(this.def.name, action, missing);
+      }
       const validInput = validate(def.input, input ?? {});
       const sources = { input: validInput, state: this.state, props: this.props, params: this.params };
       const args: Record<string, unknown> = {};
@@ -120,7 +144,9 @@ export class Instance<P = any, Pa = any, St = any, A extends Record<string, Acti
         args[arg] = bind.from === "const" ? bind.value : structuredClone(getPath(sources[bind.from], bind.path));
       const raw = await this.host.call(def.rust, args);
       const result = validate(def.returns, raw);
-      if (def.applyTo) {
+      if (def.applyTo === ".") {
+        this.state = validate(this.def.state, structuredClone(result));
+      } else if (def.applyTo) {
         const next = structuredClone(this.state) as any;
         setPath(next, def.applyTo, structuredClone(result));
         this.state = validate(this.def.state, next); // invariant: state always schema-valid
@@ -148,6 +174,7 @@ export class Instance<P = any, Pa = any, St = any, A extends Record<string, Acti
       name: `${this.def.name}.${name}`,
       description: a.description ?? "",
       inputSchema: toJsonSchema(a.input),
+      effects: [...(a.effects ?? [])],
     }));
   }
 }
@@ -158,6 +185,7 @@ export function tsHost(defs: ComponentDef[]): FunctionHost {
   for (const d of defs) for (const a of Object.values(d.actions) as ActionDef[]) if (a.ts) fns.set(a.rust, a.ts);
   return {
     kind: "ts",
+    capabilities: [...new Set(defs.flatMap((d) => (Object.values(d.actions) as ActionDef[]).flatMap((a) => [...(a.effects ?? [])])))],
     async call(fn, args) {
       const impl = fns.get(fn);
       if (!impl) throw new Error(`tsHost: no TS fallback for ${fn} (build the Rust artifact)`);

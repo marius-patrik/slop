@@ -74,6 +74,8 @@ export function exprStr(e: Expr, o: {
         const a = self(e.left), b = self(e.right);
         return `((((${a} ${pct} 4294967296) + 4294967296) ${pct} 4294967296) ${shr} (${b} ${pct} 32))`;
       }
+      // Python matmul: verbatim @ is invalid in brace targets.
+      if (e.op === "@" && !(o.nullLit === "None" && o.trueLit === "True")) return `matmul(${self(e.left)}, ${self(e.right)})`;
       // walrus: Python keeps :=, assignment-expression targets get =
       const op = o.op?.[e.op] ??
         (e.op === ":=" && !(o.nullLit === "None" && o.trueLit === "True") ? "=" : e.op);
@@ -86,6 +88,20 @@ export function exprStr(e: Expr, o: {
       return `(${left} ${op} ${right})`;
     }
     case "unary": {
+      // void/delete are JS-only spellings; verbatim they emitted
+      // invalid Python. void x evaluates x, yields None; delete
+      // becomes a named helper (dict/object removal, returns bool).
+      if (o.nullLit === "None" && o.trueLit === "True") {
+        if (e.op === "void") return `(${self(e.expr)}, None)[1]`;
+        if (e.op === "delete") {
+          const t = e.expr;
+          if (t.kind === "member")
+            return `__delete(${obj(t.object)}, ${JSON.stringify(t.name)})`;
+          if (t.kind === "index")
+            return `__delete(${obj(t.object)}, ${self(t.index)})`;
+          return `__delete(${self(t)})`;
+        }
+      }
       const op = o.op?.[e.op] ?? e.op;
       const operand = e.expr.kind === "lambda" ? `(${self(e.expr)})` : self(e.expr);
       // word operators need separation: typeof x, void 0, delete o.b
@@ -128,6 +144,9 @@ export function exprStr(e: Expr, o: {
           out = `${self(d)}(${out})`;
         return out;
       }
+      if (e.callee.kind === "name" && e.callee.name === "__dynamicImport" &&
+          !(o.nullLit === "None" && o.trueLit === "True"))
+        return `import(${e.args.map(self).join(", ")})`;
       // Canonical calls (see ir.ts): generic spellings; core presets
       // override with exact native forms before reaching exprStr.
       if (e.callee.kind === "name" && e.args[0]) {
@@ -156,6 +175,9 @@ export function exprStr(e: Expr, o: {
       return `new ${obj(e.callee)}${targs}(${e.args.map((a) => isSpread(a) ? `...${self(spreadArg(a))}` : self(a)).join(", ")})`;
     }
     case "member":
+      if (e.object.kind === "name" && e.object.name === "__importMeta" &&
+          !(o.nullLit === "None" && o.trueLit === "True"))
+        return `import.meta.${e.name}`;
       // canonical super.m -> Python super().m
       if (e.object.kind === "name" && e.object.name === "super" &&
           o.nullLit === "None" && o.trueLit === "True")
@@ -746,7 +768,13 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
   const body = (ss: Stmt[]) => stmtsStr(ss, o);
   switch (s.kind) {
     case "let": return o.letDecl(s);
-    case "assign": return `${o.expr(s.target)} ${s.op} ${o.expr(s.value)}${o.semi}`;
+    case "assign": {
+      if (s.op === "@=" && !isPythonOpts(o))
+        return `${o.expr(s.target)} = matmul(${o.expr(s.target)}, ${o.expr(s.value)})${o.semi}`;
+      if (s.op === ">>>=" && isPythonOpts(o))
+        return `${o.expr(s.target)} = ((int(${o.expr(s.target)}) & 4294967295) >> (int(${o.expr(s.value)}) & 31))`;
+      return `${o.expr(s.target)} ${s.op} ${o.expr(s.value)}${o.semi}`;
+    }
     case "return": return `${o.returnKw ?? "return"}${s.value ? " " + o.expr(s.value) : ""}${o.semi}`;
     case "expr":
       if (isMarker(s.expr, "__del") && s.expr.kind === "call" && s.expr.args[0])

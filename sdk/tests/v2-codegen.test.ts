@@ -92,16 +92,16 @@ test("enum: invalid value sets fail loud, never generate broken Rust", () => {
 test("snapshot: generated Rust + TS signatures (enum fixture)", () => {
   const sig = genSignatures(Task);
   expect(sig.rust).toEqual([
-    "pub fn task_set_status(current: TaskSetStatusCurrent, status: TaskSetStatusStatus, note: Option<String>) -> TaskSetStatusResult",
+    "pub fn task_set_status(current: TaskSetStatusCurrent, status: TaskSetStatusCurrent, note: Option<String>) -> TaskSetStatusCurrent",
     "pub fn task_assign(assignee: String, labels: Vec<TaskAssignLabels>) -> TaskAssignResult",
   ]);
   expect(sig.ts).toEqual([
-    `declare function task_set_status(current: "open" | "in-progress" | "done", status: "open" | "in-progress" | "done", note: string | undefined): "open" | "in-progress" | "done";`,
-    `declare function task_assign(assignee: string, labels: ("bug" | "feature")[]): TaskAssignResult;`,
+    `declare function task_set_status(current: TaskSetStatusCurrent, status: TaskSetStatusCurrent, note: string | undefined): TaskSetStatusCurrent;`,
+    `declare function task_assign(assignee: string, labels: TaskAssignLabels[]): TaskAssignResult;`,
   ]);
+  // shape-canonical: the same enum value set is ONE type everywhere
   expect(sig.enums.map((e) => e.name)).toEqual([
-    "TaskSetStatusCurrent", "TaskSetStatusStatus", "TaskSetStatusResult",
-    "TaskAssignLabels", "TaskAssignResultLevel", "TaskAssignResultHistory",
+    "TaskSetStatusCurrent", "TaskAssignLabels", "TaskAssignResultLevel", "TaskAssignResultHistory",
   ]);
   expect(sig.structs).toEqual(["TaskAssignResult"]);
 });
@@ -126,15 +126,15 @@ test("snapshot: TS type declarations for generated enums/structs", () => {
   expect(ts).toContain(`export type TaskAssignLabels = "bug" | "feature";`);
   expect(ts).toContain(`export interface TaskAssignResult {
   ownerName: string;
-  level: "low" | "high";
-  history: ("open" | "done")[];
+  level: TaskAssignResultLevel;
+  history: TaskAssignResultHistory[];
 }`);
 });
 
 test("crate: enum-aware lib.rs, serde renames, dispatch arms", () => {
   const { cargoToml, libRs, functionsStub } = genRustCrateWithEnums(Task);
   expect(cargoToml).toContain(`name = "slop-task"`);
-  expect(libRs).toContain("pub enum TaskSetStatusStatus {");
+  expect(libRs).toContain("pub enum TaskSetStatusCurrent {");
   expect(libRs).toContain(`#[serde(rename = "in-progress")]`);
   // camelCase schema field keeps its wire name over snake_case Rust field
   expect(libRs).toContain(`#[serde(rename = "ownerName")] pub owner_name: String,`);
@@ -218,4 +218,35 @@ test("diff: component actions removed/renamed/added + input narrowing", () => {
     "actions.archive:action-added:non-breaking",
   ]);
   expect(isBreaking(changes)).toBe(true);
+});
+
+// --- shape-canonical types + const binds (sdk3) ------------------------------
+import { Todo } from "../examples/components/Todo.tsx";
+import { Timer } from "../examples/components/Timer.tsx";
+
+test("canonical: Todo whole-state in/out is one struct, priority one enum", () => {
+  const sig = genSignatures(Todo as never);
+  expect(sig.rust[0]).toBe(
+    "pub fn todo_add(state: TodoAddState, title: String, priority: TodoAddStateItemsPriority) -> TodoAddState");
+  expect(sig.structs).toEqual(["TodoAddState", "TodoAddStateItems"]);
+  expect(sig.enums.map((e) => e.name)).toEqual(["TodoAddStateItemsPriority"]);
+  const { libRs } = genRustCrateWithEnums(Todo as never);
+  expect(libRs).toContain(`#[serde(rename = "nextId")] pub next_id: i64,`);
+  expect(libRs).toContain("pub priority: TodoAddStateItemsPriority,");
+  expect(libRs).not.toContain("TodoToggleState");
+  const timer = genSignatures(Timer as never);
+  expect(timer.enums.map((e) => e.values)).toEqual([["idle", "running", "paused"]]);
+  expect(timer.rust[0]).toContain("state: TimerStartState, now: i64) -> TimerStartState");
+});
+
+test("const binds are generated parameters, not silently dropped", () => {
+  const def = {
+    name: "Consty", props: s.object({}), params: s.object({}), state: s.object({ n: s.integer() }),
+    actions: { bump: {
+      input: s.object({}), rust: "consty_bump",
+      args: { value: { from: "state", path: "n" }, by: { from: "const", value: 5 }, tag: { from: "const", value: "x" } },
+      returns: s.integer(),
+    } },
+  } as unknown as ComponentDef;
+  expect(genSignatures(def).rust).toEqual(["pub fn consty_bump(value: i64, by: i64, tag: String) -> i64"]);
 });

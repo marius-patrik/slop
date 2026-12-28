@@ -50,7 +50,7 @@ describe("proof presets", () => {
     expect(translate(
       "def headOr (xs : List Int) : Int := match xs with | [] => 0 | x :: _ => x",
       "lean", "python").code).toBe(
-      "def headOr(xs: list[int]) -> int:\n  if (xs == []):\n    return 0\n" +
+      "def headOr(xs: list[int]) -> int:\n  if (len(xs) == 0):\n    return 0\n" +
       "  else:\n    x = xs[0]\n    return x\n");
     expect(translate(
       "def getOr (o : Option Int) : Int := match o with | none => 0 | some x => x",
