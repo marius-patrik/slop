@@ -29,7 +29,10 @@ export function parsePyType(p: Parser, losses: Losses): Type {
       if (p.match("[")) { const args = [parsePyType(p, losses)]; while (p.match(",")) args.push(parsePyType(p, losses)); p.expect("]"); t = T.named(name, args); }
       else t = T.named(name);
   }
-  if (p.match("|")) { const o = p.next().value; t = o === "None" ? T.option(t) : T.any; }
+  while (p.match("|")) {
+    if (p.is("None")) { p.next(); if (t.kind !== "any") t = T.option(t); }
+    else { parsePyType(p, losses); losses.t1("python/union", "union type lowered to Any"); t = T.any; }
+  }
   return t;
 }
 
@@ -245,6 +248,15 @@ function hoistWalrus(e: Expr, out: Stmt[]): Expr {
 }
 
 export function parseStmt(p: Parser, losses: Losses): Stmt[] {
+  const out = parseStmtOne(p, losses);
+  while (p.is(";")) { // simple statements separated by ;
+    p.next();
+    if (p.peek().kind === "newline" || p.peek().kind === "dedent" || p.eof()) break;
+    out.push(...parseStmtOne(p, losses));
+  }
+  return out;
+}
+function parseStmtOne(p: Parser, losses: Losses): Stmt[] {
   p.skipNewlines();
   const t = p.peek();
   if (t.kind === "comment") { p.next(); p.skipNewlines(); return [{ kind: "comment", text: t.value }]; }
@@ -957,6 +969,11 @@ export const python = definePreset({
         p.skipNewlines();
         decls.push({ kind: "import", source, names,
           aliases: Object.keys(aliases).length ? aliases : undefined });
+      } else if (p.is("type") && p.peek(1).kind === "ident" && p.peek(2).value === "=") {
+        p.next(); const name = p.ident(); p.expect("=");
+        const type = parsePyType(p, losses);
+        p.skipNewlines();
+        decls.push({ kind: "alias", name, type });
       } else if (p.is("def") || (p.is("async") && p.peek(1).value === "def")) {
         const isAsync = p.match("async"); p.expect("def");
         const name = p.ident();

@@ -1173,6 +1173,96 @@ function skipPattern(p: Parser, ctx: Ctx, construct: string, pickLast = false): 
   return name;
 }
 
+
+type PatBind = { name: string; mutable: boolean; access: (tmp: Expr) => Expr };
+/** Tuple/struct/slice pattern -> binds reading from a temp, or null when the
+ *  pattern is refutable/complex (caller falls back to T2 skipPattern).
+ *  Consumes the pattern only on success. */
+function parsePatternBinds(p: Parser, ctx: Ctx): PatBind[] | null {
+  const save = p.pos, lossMark = ctx.losses.entries.length;
+  const fail = (): null => { p.pos = save; ctx.losses.entries.length = lossMark; return null; };
+  const parsePat = (access: (tmp: Expr) => Expr): PatBind[] | null => {
+    const mutable = p.match("mut");
+    p.match("ref");
+    if (p.is("_")) { p.next(); return []; }
+    if (p.match("(")) { // tuple pattern
+      const out: PatBind[] = [];
+      let i = 0;
+      while (!p.is(")") && !p.eof()) {
+        if (p.match("..")) { /* rest ignored */ }
+        else {
+          const at = i;
+          const sub = parsePat((tmp) => ({ kind: "index", object: access(tmp), index: { kind: "int", value: at } }));
+          if (!sub) return null;
+          out.push(...sub);
+        }
+        i++;
+        if (!p.match(",")) break;
+      }
+      if (!p.match(")")) return null;
+      return out;
+    }
+    if (p.match("[")) { // slice pattern [a, b, ..rest] / [first, ..]
+      const out: PatBind[] = [];
+      let i = 0;
+      while (!p.is("]") && !p.eof()) {
+        if (p.match("..")) {
+          if (p.peek().kind === "ident" && p.peek().value !== "_") {
+            const at = i, name = p.ident();
+            out.push({ name, mutable: false, access: (tmp) => ({ kind: "call",
+              callee: { kind: "name", name: "slice" },
+              args: [access(tmp), { kind: "int", value: at }, { kind: "null" }] }) });
+          }
+        } else {
+          const at = i;
+          const sub = parsePat((tmp) => ({ kind: "index", object: access(tmp), index: { kind: "int", value: at } }));
+          if (!sub) return null;
+          out.push(...sub);
+        }
+        i++;
+        if (!p.match(",")) break;
+      }
+      if (!p.match("]")) return null;
+      return out;
+    }
+    if (p.peek().kind === "ident") {
+      const name = p.next().value;
+      // Struct pattern: Point { x, y: z, .. } (capitalised, then {)
+      if (/^[A-Z]/.test(name) && p.is("{")) {
+        p.next();
+        const out: PatBind[] = [];
+        while (!p.is("}") && !p.eof()) {
+          if (p.match("..")) { /* ignore rest */ }
+          else {
+            p.match("mut"); p.match("ref");
+            if (p.peek().kind !== "ident") return null;
+            const field = p.ident();
+            if (p.match(":")) {
+              const sub = parsePat((tmp) => ({ kind: "member", object: access(tmp), name: field }));
+              if (!sub) return null;
+              out.push(...sub);
+            } else if (field !== "_") {
+              out.push({ name: field, mutable, access: (tmp) =>
+                ({ kind: "member", object: access(tmp), name: field }) });
+            }
+          }
+          if (!p.match(",")) break;
+        }
+        if (!p.match("}")) return null;
+        return out;
+      }
+      if (["Some", "Ok", "Err", "None"].includes(name)) return null; // refutable
+      if (p.is("(") || p.is("@") || p.is("|")) return null;
+      return name === "_" ? [] : [{ name, mutable, access }];
+    }
+    return null;
+  };
+  const binds = parsePat((tmp) => tmp);
+  if (!binds || !binds.length) return fail();
+  return binds;
+}
+let patSeq = 0;
+
 /** Some(x) / Ok(x) / x pattern -> capture name, else null (T2 via skipPattern). */
 function parseLetPattern(p: Parser, ctx: Ctx, construct: string): string | null {
   if (["Some", "Ok"].includes(p.peek().value) && p.peek(1).value === "(") {
@@ -1235,6 +1325,24 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
   if (t.value === "let") {
     p.next();
     const mutable = p.match("mut");
+    if (!(p.peek().kind === "ident" && [":", "=", ";"].includes(p.peek(1).value))) {
+      const binds = parsePatternBinds(p, ctx);
+      if (binds) {
+        const type = p.match(":") ? parseType(p, ctx) : undefined;
+        void type;
+        const init = p.match("=") ? p.parseExpr() : undefined;
+        if (p.match("else")) { t2(l, "rust/let-else", "let-else is native-only"); parseBlock(p, ctx, false); }
+        p.match(";");
+        if (!init) return binds.map((b) => ({ kind: "let" as const, name: b.name,
+          mutable: b.mutable || mutable, init: { kind: "null" } as Expr }));
+        t1(l, "rust/destructure", "tuple/struct/slice pattern lowered to temp + member/index lets");
+        const tmp = `__pat${patSeq++}`;
+        return [{ kind: "let", name: tmp, mutable: false, init },
+          ...binds.map((b) => ({ kind: "let" as const, name: b.name,
+            mutable: b.mutable || mutable,
+            init: b.access({ kind: "name", name: tmp }) }))];
+      }
+    }
     let name: string;
     if (p.peek().kind === "ident" && [":", "=", ";"].includes(p.peek(1).value)) name = p.ident();
     else name = skipPattern(p, ctx, "rust/pattern");
@@ -1281,13 +1389,32 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
   if (t.value === "for") {
     p.next(); p.match("mut"); p.match("ref");
     let name: string;
+    let binds: PatBind[] | null = null;
     if (p.peek().kind === "ident" && p.peek(1).value === "in") name = p.ident();
-    else name = skipPattern(p, ctx, "rust/pattern", true);
+    else {
+      binds = parsePatternBinds(p, ctx);
+      name = binds ? `__pat${patSeq++}` : skipPattern(p, ctx, "rust/pattern", true);
+    }
     p.expect("in");
     ctx.noStruct++;
     const iter = p.parseExpr();
     ctx.noStruct--;
-    const body = parseBlock(p, ctx, false);
+    const body0 = parseBlock(p, ctx, false);
+    if (binds) {
+      // for (i, v) in xs.enumerate() -> forEach with index key
+      if (binds.length === 2 && iter.kind === "call" &&
+          iter.callee.kind === "name" && iter.callee.name === "enumerate" && iter.args[0]) {
+        t1(l, "rust/destructure", "enumerate tuple pattern lowered to indexed forEach");
+        return [{ kind: "forEach", name: binds[1]!.name, keyName: binds[0]!.name,
+          keyKind: "index" as const, iter: iter.args[0], body: body0 }];
+      }
+      t1(l, "rust/destructure", "for pattern lowered to temp + member/index lets in body");
+      const tmp: Expr = { kind: "name", name };
+      const body = [...binds.map((b) => ({ kind: "let" as const, name: b.name,
+        mutable: b.mutable, init: b.access(tmp) })), ...body0];
+      return [{ kind: "forEach", name, iter, body }];
+    }
+    const body = body0;
     if (iter.kind === "binary" && (iter.op === ".." || iter.op === "..="))
       return [{ kind: "forRange", name, from: iter.left, to: iter.right, inclusive: iter.op === "..=", body }];
     return [{ kind: "forEach", name, iter, body }];

@@ -832,6 +832,31 @@ function makeParser(source: string, losses: Losses, cs: boolean): Parser {
         typeArgs: type?.kind === "named" ? type.args : undefined };
     }
     if (t.value === "{") return parseBraceInit(pp, losses, cs);
+    if (t.kind === "ident" || t.value === "this" || t.value === "super") {
+      // method reference: String::length / this::run / a.b.C::new
+      let i = 1;
+      while (pp.peek(i).value === "." && pp.peek(i + 1).kind === "ident") i += 2;
+      if (pp.peek(i).value === "::" &&
+          (pp.peek(i + 1).kind === "ident" || pp.peek(i + 1).value === "new")) {
+        const parts = [pp.next().value];
+        while (pp.match(".")) parts.push(pp.ident());
+        pp.expect("::");
+        const mname = pp.next().value;
+        const obj: Expr = parts.length === 1
+          ? { kind: "name", name: parts[0] === "super" ? "this" : parts[0]! }
+          : { kind: "member", object: { kind: "name", name: parts[0]! },
+              name: parts.slice(1).join(".") };
+        t1Once(losses, `${cs ? "csharp" : "java"}/method-reference`,
+          `method reference ${parts.join(".")}::${mname} lowered to variadic lambda; arity/unbound-receiver not in IR`);
+        const spread: Expr = { kind: "call", callee: { kind: "name", name: "__spread" },
+          args: [{ kind: "name", name: "__args" }] };
+        return { kind: "lambda", params: [{ name: "__args", variadic: true }],
+          body: mname === "new"
+            ? { kind: "new", callee: obj, args: [spread] }
+            : { kind: "call", callee: { kind: "member", object: obj, name: mname },
+                args: [spread] } };
+      }
+    }
     if (t.kind === "ident" && (pp.peek(1).value === "->" || pp.peek(1).value === "=>")) {
       const name = pp.next().value; pp.next(); // x -> ... / x => ...
       const body = pp.is("{") ? parseBlock(pp, losses, cs) : pp.parseExpr();
@@ -1218,7 +1243,9 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
         return { name: c.name, type: c.type,
           init: c.value.kind === "null" ? undefined : c.value }; });
     const others = members.filter((d) => d.kind !== "fn" && d.kind !== "const");
-    if (!methods.length && !fields.length) return [...others];
+    if (!methods.length && !fields.length && !others.length)
+      return [{ kind: "class", name, fields, methods, extends: extendsName,
+        typeParams: classTypeParams, exported: mods.has("public") }];
     return [{ kind: "class", name, fields, methods, extends: extendsName,
       typeParams: classTypeParams, exported: mods.has("public") }, ...others];
   }
@@ -1250,6 +1277,8 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
       fields: [...primaryFields, ...fields.map((f) => ({ name: f.name, type: f.type }))],
     }, ...others];
   }
+  if (!methods.length && !fields.length && !primaryFields.length && !members.length && !isWrapper)
+    return [{ kind: "struct", name, fields: [], exported: mods.has("public") }];
   return [...primaryFields.map((f): Decl => ({ kind: "const", name: f.name, type: f.type, value: { kind: "null" } })),
     ...members];
 }
@@ -1435,7 +1464,7 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
       }
       case "unary": return `${e.op}${self(e.expr)}`;
       case "call": {
-        const args = e.args.map(self).join(", ");
+        const args = e.args.map((a) => isSpread(a) ? self(spreadArg(a)) : self(a)).join(", ");
         if (e.callee.kind === "name") {
           switch (e.callee.name) {
             case "print": return `${printCall}(${args})`;
@@ -1527,7 +1556,7 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
         const targs = e.typeArgs?.length ? `<${e.typeArgs.map((t) => boxed(t, cs)).join(", ")}>` : "";
         if (e.fields?.length && cs)
           return `new ${name}${targs} { ${e.fields.map((f, i) => `${f} = ${self(e.args[i]!)}`).join(", ")} }`;
-        return `new ${name}${targs}(${e.args.map(self).join(", ")})`;
+        return `new ${name}${targs}(${e.args.map((a) => isSpread(a) ? self(spreadArg(a)) : self(a)).join(", ")})`;
       }
       case "await":
         if (!cs) t1Once(losses, "java/await", "await dropped; Java has no async/await in this preset");

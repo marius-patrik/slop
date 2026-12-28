@@ -21,12 +21,9 @@
 // - Both: strict-bool conditions, null, UTF-16 strings (Dart String and
 //   JVM String are UTF-16 code-unit sequences), Future-based async, GC.
 //
-// Native-only (T2, refused, never silent): Dart generators, mixins,
-// cascade `..`, extension methods, factory constructors, records,
-// collection if/for/spread, switch, ternary (no IR conditional expr);
-// Scala implicits/given/using + context bounds, macros/inline/quoted,
-// extension methods, opaque types, match, pattern bindings,
-// placeholder lambdas, for-yield comprehensions, break/continue on
+// Native-only (T2, refused, never silent): Dart cascade `..`, Scala
+// implicits/given/using + context bounds, macros/inline/quoted,
+// Scala extension methods, opaque types, break/continue on
 // emit (Scala has neither).
 // Modelled: Dart async/await (Future), try/on/catch/finally both,
 // Scala trait / Dart abstract class as interface-class, class decl
@@ -40,7 +37,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
-import { indent } from "../emit";
+import { indent, isSpread, spreadArg, switchToIf } from "../emit";
 import { declToMarker, enumValueDecls, isInterfaceClass } from "./megacook-shared";
 
 export type Cfg = {
@@ -418,6 +415,36 @@ const KEYWORDS = new Set([
   "package", "derives", "end", "macro", "quote",
 ]);
 
+
+let phSeq = 0;
+/** Scala placeholder lambda: `_ * 2` / `_.length` / `_ + _` in an argument
+ *  or initializer -> lambda with one param per `_` occurrence. */
+function wrapPlaceholder(e: Expr, losses: Losses): Expr {
+  let count = 0;
+  const has = (n: unknown): boolean => {
+    if (Array.isArray(n)) return n.some(has);
+    if (!n || typeof n !== "object") return false;
+    const o = n as Record<string, unknown>;
+    if (o.kind === "lambda") return false;
+    if (o.kind === "name" && o.name === "_") return true;
+    return Object.values(o).some(has);
+  };
+  if (!has(e)) return e;
+  const rename = (n: unknown): unknown => {
+    if (Array.isArray(n)) return n.map(rename);
+    if (!n || typeof n !== "object") return n;
+    const o = { ...(n as Record<string, unknown>) };
+    if (o.kind === "lambda") return o;
+    if (o.kind === "name" && o.name === "_") return { kind: "name", name: `__ph${count++}` };
+    for (const k of Object.keys(o)) o[k] = rename(o[k]);
+    return o;
+  };
+  const body = rename(e) as Expr;
+  t1(losses, "scala/placeholder", "placeholder lambda _ lowered to explicit lambda");
+  return { kind: "lambda",
+    params: Array.from({ length: count }, (_, i) => ({ name: `__ph${i}` })), body };
+}
+
 class DSParser extends Parser {
   curryOk = false;
   constructor(toks: Tok[], public cfg: Cfg, public losses: Losses) {
@@ -476,13 +503,11 @@ class DSParser extends Parser {
         this.next();
         l = { kind: "binary", op: "??", left: l, right: this.parseExpr() };
       } else if (v === "?" && this.lang === "dart") {
-        // ternary — no IR conditional expression (cf. C preset)
         this.next();
         const then = this.parseExpr();
         this.expect(":");
         const els = this.parseExpr();
-        t2(this.losses, "dart/ternary", "ternary ?: has no IR equivalent; kept for same-language emit");
-        l = { kind: "binary", op: "?:", left: l, right: { kind: "binary", op: ":", left: then, right: els } };
+        l = { kind: "ternary", cond: l, then, else: els };
       } else if (v === ".." || v === "?..") {
         // Dart cascade: a..b()..c = 1 — native-only, base kept for allowLossy
         t2(this.losses, "dart/cascade", "cascade notation .. is native-only");
@@ -530,10 +555,7 @@ class DSParser extends Parser {
         l = { kind: "binary", op: "as", left: l, right: { kind: "name", name: typeName(this.cfg, ty) } };
       } else if (v === "match" && this.lang === "scala") {
         this.next();
-        const from = this.pos;
-        if (this.is("{")) skipBalanced(this, "{", "}");
-        t2(this.losses, "scala/match", "pattern matching is native-only");
-        void from;
+        l = parseScalaMatch(this, l);
       } else if (this.lang === "scala" && this.peek().kind === "ident" &&
                  this.sameLine(this.peek()) &&
                  (v === "until" || v === "to") &&
@@ -564,8 +586,9 @@ class DSParser extends Parser {
     while (!this.is(")") && !this.eof()) {
       if (this.is("...")) {
         this.next();
-        t2(this.losses, `${this.lang}/spread`, "spread argument is native-only");
-        args.push(this.parseExpr());
+        t1(this.losses, `${this.lang}/spread`, "spread argument bridged as spread call argument");
+        args.push({ kind: "call", callee: { kind: "name", name: "__spread" },
+          args: [this.parseExpr()] });
       } else if (this.peek().kind === "ident" && !KEYWORDS.has(this.peek().value) &&
                  ((this.lang === "dart" && this.peek(1).value === ":") ||
                   (this.lang === "scala" && this.peek(1).value === "="))) {
@@ -575,11 +598,11 @@ class DSParser extends Parser {
         args.push(this.parseExpr());
       } else {
         const arg = this.parseExpr();
-        if (this.is(":") && this.peek(1).value === "*") { // Scala xs: _*
-          this.next(); this.next();
-          t2(this.losses, "scala/spread", "repeated-argument spread : _* is native-only");
-        }
-        args.push(arg);
+        if (this.is(":") && this.peek(1).value === "_" && this.peek(2).value === "*") {
+          this.next(); this.next(); this.next(); // Scala xs: _*
+          t1(this.losses, "scala/spread", "repeated-argument spread : _* bridged as spread call argument");
+          args.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [arg] });
+        } else args.push(wrapPlaceholder(arg, this.losses));
       }
       if (!this.match(",")) break;
     }
@@ -741,7 +764,7 @@ class DSParser extends Parser {
     }
     if (t.value === "yield") {
       this.next(); this.match("*");
-      t2(this.losses, `${lang}/yield`, "yield/generator is native-only");
+      t1(this.losses, `${lang}/yield`, "yield lowered to yield() call; generator semantics not in IR");
       const v = this.sameLine(this.peek()) && !this.is(";") && !this.is("}")
         ? this.parseExpr() : { kind: "null" } as Expr;
       return { kind: "call", callee: { kind: "name", name: "yield" }, args: [v] };
@@ -754,12 +777,21 @@ class DSParser extends Parser {
       return callee;
     }
     if (lang === "scala" && t.value === "if") return this.parseIfExpr();
-    if ((lang === "dart" && t.value === "switch") || (lang === "scala" && t.value === "match")) {
+    if (lang === "dart" && t.value === "switch") return parseDartSwitchExpr(this);
+    if (lang === "scala" && t.value === "for" &&
+        (this.peek(1).value === "(" || this.peek(1).value === "{")) {
+      this.next();
+      const steps = parseScalaGenerators(this);
+      if (this.match("yield")) return scalaForYield(this, steps, this.parseExpr());
+      const body = parseBody(this);
+      return { kind: "call", callee: { kind: "lambda", params: [],
+        body: scalaForStmt(this, steps, body) }, args: [] };
+    }
+    if (lang === "scala" && t.value === "match") {
       const from = this.pos;
       this.next();
-      if (this.is("(")) skipBalanced(this, "(", ")");
       if (this.is("{")) skipBalanced(this, "{", "}");
-      t2(this.losses, `${lang}/${t.value}`, `${t.value} expression is native-only`);
+      t2(this.losses, "scala/match", "partial-function match without subject is native-only");
       return { kind: "native", source: tokenText(this, from, this.pos), lang };
     }
     if (t.value === "try") {
@@ -779,7 +811,6 @@ class DSParser extends Parser {
     if (lang === "scala" && t.value === "_" &&
         (this.peek(1).value !== "." )) {
       this.next();
-      t2(this.losses, "scala/placeholder", "placeholder lambda _ is native-only");
       return { kind: "name", name: "_" };
     }
     if (lang === "dart" && t.value === "#" && this.peek(1).kind === "ident") {
@@ -834,7 +865,7 @@ class DSParser extends Parser {
           isAsync = this.is("async");
           this.next();
           if (this.match("*"))
-            t2(this.losses, "dart/generator", "generator function is native-only in this subset");
+            t1(this.losses, "dart/generator", "generator function lowered to plain function; yield lowered to yield() call");
           else if (isAsync)
             t1(this.losses, "dart/async", "async lambda lifted as IR async lambda");
         }
@@ -868,7 +899,7 @@ class DSParser extends Parser {
           // single item is the expression itself
           return items[0] ?? { kind: "map", entries };
         }
-        t2(this.losses, `${lang}/record`, `${lang === "dart" ? "record" : "tuple"} literal is native-only`);
+        t1(this.losses, `${lang}/record`, `${lang === "dart" ? "record" : "tuple"} literal lowered to ${entries.length && !items.length ? "map" : "array"}; record/tuple identity not in IR`);
         return entries.length && !items.length
           ? { kind: "map", entries } : { kind: "array", items: [...items, ...entries.map((e) => e.value)] };
       } catch { this.pos = save; this.losses.entries.length = mark; return null; }
@@ -923,26 +954,39 @@ class DSParser extends Parser {
     const then = branch();
     let els: Expr = { kind: "null" };
     if (this.match("else")) els = this.is("if") ? this.parseIfExpr() : branch();
-    t2(this.losses, "scala/if-expr", "if as expression has no IR equivalent; kept as ternary encoding");
-    return { kind: "binary", op: "?:", left: cond,
-             right: { kind: "binary", op: ":", left: then, right: els } };
+    return { kind: "ternary", cond, then, else: els };
   }
 
   parseArrayLit(): Expr {
     this.expect("[");
     const items: Expr[] = [];
     while (!this.is("]") && !this.eof()) {
-      if (this.is("...") || this.is("if") || this.is("for")) {
-        const kw = this.next().value;
-        t2(this.losses, `${this.lang}/collection-${kw === "..." ? "spread" : kw}`,
-          `collection ${kw} element is native-only`);
-        if (kw === "if") { this.expect("("); this.parseExpr(); this.expect(")"); }
-        if (kw === "for") {
-          this.expect("(");
-          while (!this.is(")") && !this.eof()) this.next();
-          this.expect(")");
-        }
-        items.push(this.parseExpr());
+      if (this.is("...") || this.is("...?")) {
+        this.next();
+        t1(this.losses, `${this.lang}/collection-spread`, "collection spread lowered to spread element");
+        items.push({ kind: "call", callee: { kind: "name", name: "__spread" },
+          args: [this.parseExpr()] });
+      } else if (this.is("if")) {
+        this.next(); this.expect("(");
+        const cond = this.parseExpr(); this.expect(")");
+        t1(this.losses, `${this.lang}/collection-if`, "collection-if lowered to spread of conditional one-element list");
+        items.push({ kind: "call", callee: { kind: "name", name: "__spread" },
+          args: [{ kind: "ternary", cond,
+            then: { kind: "array", items: [this.parseExpr()] },
+            else: { kind: "array", items: [] } }] });
+      } else if (this.is("for")) {
+        this.next(); this.expect("(");
+        if (["var", "final", "const"].includes(this.peek().value)) this.next();
+        else if (this.peek().kind === "ident" && this.peek(1).kind === "ident") this.next();
+        const varName = this.ident();
+        this.expect("in");
+        const iter = this.parseExpr(); this.expect(")");
+        t1(this.losses, `${this.lang}/collection-for`, "collection-for lowered to spread of mapped list");
+        items.push({ kind: "call", callee: { kind: "name", name: "__spread" },
+          args: [{ kind: "call",
+            callee: { kind: "member", object: iter, name: "map" },
+            args: [{ kind: "lambda", params: [{ name: varName }],
+              body: this.parseExpr() }] }] });
       } else items.push(this.parseExpr());
       if (!this.match(",")) break;
     }
@@ -956,17 +1000,34 @@ class DSParser extends Parser {
     const items: Expr[] = [];
     const entries: { key: Expr; value: Expr }[] = [];
     while (!this.is("}") && !this.eof()) {
-      if (this.is("...") || this.is("if") || this.is("for")) {
-        const kw = this.next().value;
-        t2(this.losses, `dart/collection-${kw === "..." ? "spread" : kw}`,
-          `collection ${kw} element is native-only`);
-        if (kw === "if") { this.expect("("); this.parseExpr(); this.expect(")"); }
-        if (kw === "for") {
-          this.expect("(");
-          while (!this.is(")") && !this.eof()) this.next();
-          this.expect(")");
-        }
-        items.push(this.parseExpr());
+      if (this.is("...") || this.is("...?")) {
+        this.next();
+        t1(this.losses, "dart/collection-spread", "collection spread lowered to spread entry/element");
+        const v = this.parseExpr();
+        entries.push({ key: { kind: "string", value: "__spread" }, value: v });
+        items.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [v] });
+      } else if (this.is("if")) {
+        this.next(); this.expect("(");
+        const cond = this.parseExpr(); this.expect(")");
+        t1(this.losses, "dart/collection-if", "collection-if in set/map literal lowered to conditional spread; entry form approximated");
+        const v = this.parseExpr();
+        const condList: Expr = { kind: "ternary", cond,
+          then: { kind: "array", items: [v] }, else: { kind: "array", items: [] } };
+        entries.push({ key: { kind: "string", value: "__spread" }, value: condList });
+        items.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [condList] });
+      } else if (this.is("for")) {
+        this.next(); this.expect("(");
+        if (["var", "final", "const"].includes(this.peek().value)) this.next();
+        else if (this.peek().kind === "ident" && this.peek(1).kind === "ident") this.next();
+        const varName = this.ident();
+        this.expect("in");
+        const iter = this.parseExpr(); this.expect(")");
+        t1(this.losses, "dart/collection-for", "collection-for in set/map literal lowered to spread of mapped list");
+        const mapped: Expr = { kind: "call",
+          callee: { kind: "member", object: iter, name: "map" },
+          args: [{ kind: "lambda", params: [{ name: varName }], body: this.parseExpr() }] };
+        entries.push({ key: { kind: "string", value: "__spread" }, value: mapped });
+        items.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [mapped] });
       } else {
         const first = this.parseExpr();
         if (this.match(":")) entries.push({ key: first, value: this.parseExpr() });
@@ -975,10 +1036,15 @@ class DSParser extends Parser {
       if (!this.match(",")) break;
     }
     this.expect("}");
-    if (entries.length && items.length) {
+    const realEntries = entries.filter((en) =>
+      !(en.key.kind === "string" && en.key.value === "__spread"));
+    const realItems = items.filter((i) => !isSpread(i));
+    if (realEntries.length && realItems.length) {
       t2(this.losses, "dart/mixed-literal", "mixed set/map literal is native-only");
       return { kind: "map", entries };
     }
+    if (realEntries.length || (entries.length && !realItems.length))
+      return { kind: "map", entries };
     if (items.length) {
       t1(this.losses, "dart/set", "set literal bridged as array; uniqueness semantics lost");
       return { kind: "array", items };
@@ -1052,6 +1118,388 @@ function interpFromString(p: DSParser, value: string, format = false): Expr {
 
 function makeParser(cfg: Cfg, source: string, losses: Losses): DSParser {
   return new DSParser(mergeToks(lex(preprocess(source, cfg))), cfg, losses);
+}
+
+
+// ------------------------------------------------- match / switch / for
+type PatBind = { name: string; value: Expr };
+/** One pattern (Scala match arm / Dart switch case) -> condition + binds.
+ *  cond null means always matches. Subject is re-evaluated per arm. */
+function parsePatternCond(p: DSParser, subject: Expr):
+    { cond: Expr | null; binds: PatBind[] } {
+  const alt = (): { cond: Expr | null; binds: PatBind[] } => {
+    const t = p.peek();
+    if (p.match("_")) return { cond: null, binds: [] };
+    if (t.kind === "num" || t.kind === "str" ||
+        ["true", "false", "null"].includes(t.value) ||
+        (t.value === "-" && p.peek(1).kind === "num")) {
+      const neg = p.match("-");
+      const tok = p.next();
+      const v: Expr = tok.kind === "num"
+        ? { kind: tok.value.includes(".") ? "float" : "int",
+            value: (neg ? -1 : 1) * Number(tok.value) }
+        : tok.kind === "str" ? { kind: "string", value: tok.value }
+        : tok.value === "null" ? { kind: "null" }
+        : { kind: "bool", value: tok.value === "true" };
+      return { cond: { kind: "binary", op: "==", left: subject, right: v }, binds: [] };
+    }
+    if (p.match("(")) { // tuple pattern
+      const binds: PatBind[] = [];
+      const conds: Expr[] = [];
+      let i = 0;
+      while (!p.is(")") && !p.eof()) {
+        const sub = parsePatternCond(p, { kind: "index", object: subject,
+          index: { kind: "int", value: i } });
+        if (sub.cond) conds.push(sub.cond);
+        binds.push(...sub.binds);
+        i++;
+        if (!p.match(",")) break;
+      }
+      p.expect(")");
+      return { cond: conds.length
+        ? conds.reduce((a, b): Expr => ({ kind: "binary", op: "&&", left: a, right: b }))
+        : null, binds };
+    }
+    if (t.kind === "ident") {
+      // Dart typed binding: case int x / Scala typed: case x: Int
+      if (p.cfg.lang === "dart" && /^[A-Z]/.test(t.value) === false &&
+          ["int", "double", "bool", "String", "num"].includes(t.value) &&
+          p.peek(1).kind === "ident") {
+        const ty = p.next().value;
+        const name = p.ident();
+        return { cond: { kind: "binary", op: "is", left: subject,
+          right: { kind: "name", name: ty } }, binds: [{ name, value: subject }] };
+      }
+      const name = p.next().value;
+      if (name === "None")
+        return { cond: { kind: "binary", op: "==", left: subject,
+          right: { kind: "null" } }, binds: [] };
+      if (p.is("(")) { // constructor pattern Some(x) / Point(a, b)
+        p.next();
+        const binds: PatBind[] = [];
+        const conds: Expr[] = [name === "Some"
+          ? { kind: "binary", op: "!=", left: subject, right: { kind: "null" } }
+          : { kind: "binary", op: "is", left: subject,
+              right: { kind: "name", name } }];
+        let i = 0;
+        while (!p.is(")") && !p.eof()) {
+          const sub = parsePatternCond(p, name === "Some" && i === 0 ? subject
+            : { kind: "index", object: subject, index: { kind: "int", value: i } });
+          if (sub.cond) conds.push(sub.cond);
+          binds.push(...sub.binds);
+          i++;
+          if (!p.match(",")) break;
+        }
+        p.expect(")");
+        return { cond: conds.reduce((a, b): Expr =>
+          ({ kind: "binary", op: "&&", left: a, right: b })), binds };
+      }
+      if (p.match(":")) { // typed binding x: Int (ident-only: => is arm)
+        let tyName = p.ident();
+        while (p.match(".")) tyName = p.ident();
+        if (p.is("[") || p.is("<")) skipBalanced(p, p.peek().value, p.is("[") ? "]" : ">");
+        return { cond: { kind: "binary", op: "is", left: subject,
+          right: { kind: "name", name: tyName } },
+          binds: [{ name, value: subject }] };
+      }
+      if (/^[A-Z]/.test(name)) // stable identifier / enum case
+        return { cond: { kind: "binary", op: "==", left: subject,
+          right: { kind: "name", name } }, binds: [] };
+      return { cond: null, binds: [{ name, value: subject }] };
+    }
+    // fallback: expression pattern compared for equality
+    const v = p.parseExpr();
+    return { cond: { kind: "binary", op: "==", left: subject, right: v }, binds: [] };
+  };
+  let out = alt();
+  // cons pattern head :: tail
+  if (p.is("::")) {
+    p.next();
+    const headBinds = out.binds.map((b) => ({ name: b.name,
+      value: { kind: "index", object: subject, index: { kind: "int", value: 0 } } as Expr }));
+    const tail = parsePatternCond(p, { kind: "call",
+      callee: { kind: "name", name: "slice" },
+      args: [subject, { kind: "int", value: 1 }, { kind: "null" }] });
+    const cond: Expr = { kind: "binary", op: ">",
+      left: { kind: "call", callee: { kind: "name", name: "len" }, args: [subject] },
+      right: { kind: "int", value: 0 } };
+    out = { cond: tail.cond
+      ? { kind: "binary", op: "&&", left: cond, right: tail.cond } : cond,
+      binds: [...headBinds, ...tail.binds] };
+  }
+  while (p.match("|") || p.match("||")) {
+    const other = alt();
+    out = { cond: !out.cond || !other.cond ? null
+      : { kind: "binary", op: "||", left: out.cond, right: other.cond },
+      binds: out.binds.length ? out.binds : other.binds };
+  }
+  return out;
+}
+
+function bindWrap(binds: PatBind[], body: Expr): Expr {
+  if (!binds.length) return body;
+  return { kind: "call",
+    callee: { kind: "lambda", params: binds.map((b) => ({ name: b.name })), body },
+    args: binds.map((b) => b.value) };
+}
+
+/** Scala `subject match { case pat if guard => expr ... }` -> ternary chain. */
+function parseScalaMatch(p: DSParser, subject: Expr): Expr {
+  p.expect("{");
+  const arms: { cond: Expr | null; binds: PatBind[]; body: Expr }[] = [];
+  while (!p.is("}") && !p.eof()) {
+    p.skipSemis();
+    if (p.is("}")) break;
+    p.expect("case");
+    const pat = parsePatternCond(p, subject);
+    let cond = pat.cond;
+    if (p.match("if")) {
+      const guard = p.parseExpr();
+      cond = cond ? { kind: "binary", op: "&&", left: cond, right: guard } : guard;
+      if (pat.binds.length)
+        t1(p.losses, "scala/match-guard", "match guard referencing pattern bindings may not resolve in lowered form");
+    }
+    p.expect("=>");
+    let body: Expr;
+    if (p.is("{")) {
+      p.next();
+      const stmts = parseBlockStmts(p);
+      p.expect("}");
+      const last = stmts[stmts.length - 1];
+      body = last?.kind === "expr"
+        ? { kind: "call", callee: { kind: "lambda", params: [],
+            body: [...stmts.slice(0, -1), { kind: "return", value: last.expr }] }, args: [] }
+        : { kind: "call", callee: { kind: "lambda", params: [], body: stmts }, args: [] };
+    } else body = p.parseExpr();
+    arms.push({ cond, binds: pat.binds, body });
+    p.skipSemis();
+  }
+  p.expect("}");
+  t1(p.losses, "scala/match", "match lowered to ternary chain; exhaustiveness/MatchError not preserved");
+  let out: Expr = { kind: "call", callee: { kind: "name", name: "throw" },
+    args: [{ kind: "string", value: "MatchError" }] };
+  for (let i = arms.length - 1; i >= 0; i--) {
+    const arm = arms[i]!;
+    const body = bindWrap(arm.binds, arm.body);
+    out = arm.cond ? { kind: "ternary", cond: arm.cond, then: body, else: out } : body;
+  }
+  return out;
+}
+
+/** Dart switch expression: switch (x) { 1 => "a", _ => "b" } */
+function parseDartSwitchExpr(p: DSParser): Expr {
+  p.expect("switch");
+  p.expect("(");
+  const subject = p.parseExpr();
+  p.expect(")"); p.expect("{");
+  const arms: { cond: Expr | null; binds: PatBind[]; body: Expr }[] = [];
+  while (!p.is("}") && !p.eof()) {
+    p.skipSemis();
+    if (p.is("}")) break;
+    const pat = parsePatternCond(p, subject);
+    let cond = pat.cond;
+    if (p.match("when")) {
+      const guard = p.parseExpr();
+      cond = cond ? { kind: "binary", op: "&&", left: cond, right: guard } : guard;
+    }
+    p.expect("=>");
+    arms.push({ cond, binds: pat.binds, body: p.parseExpr() });
+    p.match(",");
+  }
+  p.expect("}");
+  t1(p.losses, "dart/switch", "switch expression lowered to ternary chain");
+  let out: Expr = { kind: "null" };
+  for (let i = arms.length - 1; i >= 0; i--) {
+    const arm = arms[i]!;
+    const body = bindWrap(arm.binds, arm.body);
+    out = arm.cond ? { kind: "ternary", cond: arm.cond, then: body, else: out } : body;
+  }
+  return out;
+}
+
+type ForStep =
+  | { kind: "gen"; name: string; iter: Expr }
+  | { kind: "guard"; cond: Expr }
+  | { kind: "def"; name: string; init: Expr };
+
+/** Scala for generators: for (x <- xs; if cond; y <- ys) / for { ... } */
+function parseScalaGenerators(p: DSParser): ForStep[] {
+  const close = p.is("{") ? "}" : ")";
+  p.next();
+  const steps: ForStep[] = [];
+  for (;;) {
+    p.skipSemis();
+    if (p.is(close) || p.eof()) break;
+    if (p.match("if")) {
+      steps.push({ kind: "guard", cond: p.parseExpr() });
+    } else if (p.peek().kind === "ident" && p.peek(1).value === "<-") {
+      const name = p.ident(); p.expect("<-");
+      steps.push({ kind: "gen", name, iter: p.parseExpr() });
+    } else if (p.peek().kind === "ident" && p.peek(1).value === "=") {
+      const name = p.ident(); p.expect("=");
+      steps.push({ kind: "def", name, init: p.parseExpr() });
+    } else if (p.is("(")) {
+      // tuple generator (k, v) <- pairs: bind first, drop second (reported)
+      skipBalanced(p, "(", ")");
+      p.expect("<-");
+      const iter = p.parseExpr();
+      t1(p.losses, "scala/for-pair", "tuple generator bridged as single-variable forEach");
+      steps.push({ kind: "gen", name: "_pair", iter });
+    } else {
+      t2(p.losses, "scala/for-comprehension", "unrecognised for-comprehension clause is native-only");
+      while (!p.is(close) && !p.is(";") && !p.eof()) p.next();
+    }
+    p.skipSemis();
+    if (p.is(close)) break;
+  }
+  p.expect(close);
+  return steps;
+}
+
+function scalaForStmt(p: DSParser, steps: ForStep[], body: Stmt[]): Stmt[] {
+  const build = (i: number): Stmt[] => {
+    if (i >= steps.length) return body;
+    const step = steps[i]!;
+    if (step.kind === "guard")
+      return [{ kind: "if", cond: step.cond, then: build(i + 1) }];
+    if (step.kind === "def")
+      return [{ kind: "let", name: step.name, mutable: false, init: step.init },
+        ...build(i + 1)];
+    const iter = step.iter;
+    if (iter.kind === "call" && iter.callee.kind === "name" &&
+        iter.callee.name === "range" && iter.args.length === 2) {
+      const to = iter.args[1]!;
+      const inclusive = to.kind === "binary" && to.op === "+" &&
+        to.right.kind === "int" && to.right.value === 1;
+      return [{ kind: "forRange", name: step.name, from: iter.args[0]!,
+        to: inclusive ? (to as Extract<Expr, { kind: "binary" }>).left : to,
+        inclusive, body: build(i + 1) }];
+    }
+    return [{ kind: "forEach", name: step.name, iter, body: build(i + 1) }];
+  };
+  if (steps.some((s) => s.kind !== "gen"))
+    t1(p.losses, "scala/for-comprehension", "for guards/value definitions lowered to nested if/let");
+  return build(0);
+}
+
+function scalaForYield(p: DSParser, steps: ForStep[], value: Expr): Expr {
+  // group guards/defs onto the preceding generator
+  type Gen = { name: string; iter: Expr; guards: Expr[]; defs: ForStep[] };
+  const gens: Gen[] = [];
+  for (const step of steps) {
+    if (step.kind === "gen") gens.push({ name: step.name, iter: step.iter, guards: [], defs: [] });
+    else if (gens.length && step.kind === "guard") gens[gens.length - 1]!.guards.push(step.cond);
+    else if (gens.length) gens[gens.length - 1]!.defs.push(step);
+  }
+  const build = (i: number): Expr => {
+    if (i >= gens.length) return value;
+    const gen = gens[i]!;
+    let iter = gen.iter;
+    for (const guard of gen.guards)
+      iter = { kind: "call", callee: { kind: "member", object: iter, name: "filter" },
+        args: [{ kind: "lambda", params: [{ name: gen.name }], body: guard }] };
+    const defStmts: Stmt[] = gen.defs
+      .filter((d): d is Extract<ForStep, { kind: "def" }> => d.kind === "def")
+      .map((d) => ({ kind: "let", name: d.name, mutable: false, init: d.init }));
+    const inner = build(i + 1);
+    const lamBody: Expr | Stmt[] = defStmts.length
+      ? [...defStmts, { kind: "return", value: inner }] : inner;
+    const method = i + 1 < gens.length ? "flatMap" : "map";
+    return { kind: "call", callee: { kind: "member", object: iter, name: method },
+      args: [{ kind: "lambda", params: [{ name: gen.name }], body: lamBody }] };
+  };
+  t1(p.losses, "scala/for-yield", "for-yield lowered to map/flatMap/filter chain; collection type not preserved");
+  return build(0);
+}
+
+let patSeq2 = 0;
+/** Destructuring pattern binds reading from temp: (a, b) / [a, ..rest] /
+ *  Point(x, y) / {x: a} / Some(x). Null when unsupported. */
+function parsePatternBindsDS(p: DSParser, tmp: Expr):
+    { name: string; value: Expr }[] | null {
+  const save = p.pos, mark = p.losses.entries.length;
+  const fail = (): null => { p.pos = save; p.losses.entries.length = mark; return null; };
+  const parsePat = (access: Expr): { name: string; value: Expr }[] | null => {
+    if (p.match("_")) return [];
+    if (p.is("(") || p.is("[")) {
+      const close = p.is("(") ? ")" : "]";
+      p.next();
+      const out: { name: string; value: Expr }[] = [];
+      let i = 0;
+      while (!p.is(close) && !p.eof()) {
+        if (p.match("...")) {
+          if (p.peek().kind === "ident") {
+            const name = p.ident();
+            out.push({ name, value: { kind: "call",
+              callee: { kind: "name", name: "slice" },
+              args: [access, { kind: "int", value: i }, { kind: "null" }] } });
+          }
+        } else {
+          // Dart typed element: int a ; Scala typed: a: Int ; named: x: a
+          if (p.peek().kind === "ident" && p.peek(1).kind === "ident" &&
+              p.cfg.lang === "dart") p.next();
+          if (p.peek().kind === "ident" && p.peek(1).value === ":") {
+            const field = p.ident(); p.next();
+            const sub = parsePat({ kind: "member", object: access, name: field });
+            if (!sub) return null;
+            out.push(...sub);
+          } else {
+            const sub = parsePat({ kind: "index", object: access,
+              index: { kind: "int", value: i } });
+            if (!sub) return null;
+            out.push(...sub);
+            if (p.match(":")) parseType(p); // Scala typed element
+          }
+        }
+        i++;
+        if (!p.match(",")) break;
+      }
+      if (!p.match(close)) return null;
+      return out;
+    }
+    if (p.is("{")) {
+      p.next();
+      const out: { name: string; value: Expr }[] = [];
+      while (!p.is("}") && !p.eof()) {
+        if (p.peek().kind !== "ident") return null;
+        const field = p.ident();
+        if (p.match(":")) {
+          const sub = parsePat({ kind: "member", object: access, name: field });
+          if (!sub) return null;
+          out.push(...sub);
+        } else out.push({ name: field,
+          value: { kind: "member", object: access, name: field } });
+        if (!p.match(",")) break;
+      }
+      if (!p.match("}")) return null;
+      return out;
+    }
+    if (p.peek().kind === "ident") {
+      const name = p.next().value;
+      if (/^[A-Z]/.test(name) && p.is("(")) { // Some(x) / Point(a, b)
+        p.next();
+        const out: { name: string; value: Expr }[] = [];
+        let i = 0;
+        while (!p.is(")") && !p.eof()) {
+          const sub = parsePat(name === "Some" && i === 0 ? access
+            : { kind: "index", object: access, index: { kind: "int", value: i } });
+          if (!sub) return null;
+          out.push(...sub);
+          i++;
+          if (!p.match(",")) break;
+        }
+        if (!p.match(")")) return null;
+        t1(p.losses, `${p.lang}/pattern`,
+          `${name}(...) pattern lowered to index binds; refutability/constructor identity not checked`);
+        return out;
+      }
+      return [{ name, value: access }];
+    }
+    return null;
+  };
+  const binds = parsePat(tmp);
+  if (!binds || !binds.length) return fail();
+  return binds;
 }
 
 /** try { } (on Type)? (catch (e[, st]))? { } ... finally { }  (Dart)
@@ -1208,10 +1656,19 @@ function parseParams(p: DSParser): Param[] {
     if (p.cfg.lang === "scala") {
       const name = p.ident();
       let type: Type | undefined;
-      if (p.match(":")) type = parseType(p);
+      let variadic = false;
+      if (p.match(":")) {
+        if (p.match("=>")) t1(p.losses, "scala/by-name", "by-name parameter bridged as plain parameter; re-evaluation not preserved");
+        type = parseType(p);
+        if (p.match("*")) {
+          variadic = true;
+          type = T.array(type);
+          t1(p.losses, "scala/variadic", "repeated parameter T* bridged as variadic array parameter");
+        }
+      }
       let def: Expr | undefined;
       if (p.match("=")) def = p.parseExpr();
-      params.push({ name, type, default: def });
+      params.push({ name, type, default: def, variadic: variadic || undefined });
     } else {
       // Dart: [Type] name [= default]; type present iff two idents / generic
       const save = p.pos, mark = p.losses.entries.length;
@@ -1269,7 +1726,7 @@ function dartFnBody(p: DSParser, ret: Type | undefined):
     isAsync = p.is("async");
     p.next();
     if (p.match("*"))
-      t2(p.losses, "dart/generator", "generator function is native-only in this subset");
+      t1(p.losses, "dart/generator", "generator function lowered to plain function; yield lowered to yield() call");
     else if (isAsync)
       t1(p.losses, "dart/async", "async function lifted as IR async; Future scheduling not in IR");
   }
@@ -1422,7 +1879,7 @@ function parseStmt(p: DSParser, keepSemi = false): Stmt[] {
     t1(p.losses, "dart/do-while", "do-while lowered to while; body-runs-once not preserved");
     return [{ kind: "while", cond, body }];
   }
-  if (t.value === "for") return [parseFor(p)];
+  if (t.value === "for") return parseFor(p);
   if (t.value === "return") {
     p.next();
     if (p.is(";") || p.is("}") || p.eof() || !p.sameLine(p.peek())) {
@@ -1464,14 +1921,50 @@ function parseStmt(p: DSParser, keepSemi = false): Stmt[] {
     if (!keepSemi) p.match(";");
     return [{ kind: "throw", value: v }];
   }
+  if (t.value === "switch" && lang === "dart") {
+    p.next(); p.expect("(");
+    const subject = p.parseExpr();
+    p.expect(")"); p.expect("{");
+    const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+    while (!p.is("}") && !p.eof()) {
+      p.skipSemis();
+      if (p.is("}")) break;
+      if (p.match("default")) {
+        p.expect(":");
+        cases.push({ values: null, body: [] });
+      } else if (p.match("case")) {
+        const pat = parsePatternCond(p, subject);
+        let cond = pat.cond;
+        if (p.match("when")) {
+          const guard = p.parseExpr();
+          cond = cond ? { kind: "binary", op: "&&", left: cond, right: guard } : guard;
+        }
+        p.expect(":");
+        const bindStmts: Stmt[] = pat.binds.map((b) =>
+          ({ kind: "let", name: b.name, mutable: false, init: b.value }));
+        cases.push({ values: cond ? [cond] : null, body: bindStmts });
+      } else {
+        const body = parseStmt(p);
+        if (cases.length) cases[cases.length - 1]!.body.push(...body);
+      }
+    }
+    p.expect("}");
+    // Dart: non-empty case breaks implicitly; empty case falls through
+    for (const c of cases) {
+      const last = c.body[c.body.length - 1];
+      if (c.body.length && last && !["break", "return", "throw", "continue"].includes(last.kind))
+        c.body.push({ kind: "break" });
+    }
+    t1(p.losses, "dart/switch", "switch statement lowered to if/else chain");
+    return switchToIf(null, cases, { fallthrough: true, losses: p.losses,
+      construct: "dart/switch" });
+  }
   if (t.value === "switch") {
     const from = p.pos;
-    {
-      p.next();
-      if (p.is("(")) skipBalanced(p, "(", ")");
-      if (p.is("{")) skipBalanced(p, "{", "}");
-    }
-    t2(p.losses, `${lang}/${t.value}`, `${t.value} statement is native-only`);
+    p.next();
+    if (p.is("(")) skipBalanced(p, "(", ")");
+    if (p.is("{")) skipBalanced(p, "{", "}");
+    t2(p.losses, `${lang}/switch`, "switch statement is native-only");
     return [{ kind: "native", source: tokenText(p, from, p.pos), lang }];
   }
   if (t.value === "synchronized" && lang === "scala") {
@@ -1509,7 +2002,7 @@ function parseStmt(p: DSParser, keepSemi = false): Stmt[] {
   return [{ kind: "expr", expr: first }];
 }
 
-function parseFor(p: DSParser): Stmt {
+function parseFor(p: DSParser): Stmt[] {
   const lang = p.lang;
   p.expect("for");
   let awaitFor = false;
@@ -1518,54 +2011,13 @@ function parseFor(p: DSParser): Stmt {
     awaitFor = true;
     t1(p.losses, "dart/await-for", "await for lifted as async forEach");
   }
-  p.expect("(");
   if (lang === "scala") {
-    // for (x <- xs) / for (i <- 0 until n) / guards + multiple generators T2
-    if (p.is("{")) { /* handled below via brace form */ }
-    const name = p.ident();
-    if (p.match(",")) {
-      p.ident();
-      t1(p.losses, "scala/for-pair", "second for variable dropped");
-    }
-    if (!p.match("<-")) {
-      // for (x = expr) value definition in comprehension
-      t2(p.losses, "scala/for-comprehension", "for-comprehension value definitions are native-only");
-      while (!p.is(")") && !p.eof()) p.next();
-      p.expect(")");
-      return { kind: "native", source: "for (...)", lang };
-    }
-    const iter = p.parseExpr();
-    let extra = false;
-    while (p.match(";")) {
-      extra = true;
-      // guard `if cond` or another generator `y <- ys`
-      let depth = 0;
-      while (!p.eof() && !(depth === 0 && (p.is(")") || p.is(";")))) {
-        if (["(", "[", "{"].includes(p.peek().value)) depth++;
-        if ([")", "]", "}"].includes(p.peek().value)) depth--;
-        p.next();
-      }
-    }
-    p.expect(")");
-    if (extra)
-      t2(p.losses, "scala/for-comprehension", "multiple generators/guards are native-only");
-    if (p.match("yield")) {
-      t2(p.losses, "scala/for-yield", "for-yield comprehension is native-only");
-      const v = p.parseExpr();
-      return { kind: "expr", expr: v };
-    }
-    const body = parseBody(p);
-    if (iter.kind === "call" && iter.callee.kind === "name" &&
-        iter.callee.name === "range" && iter.args.length === 2) {
-      const to = iter.args[1]!;
-      const inclusive = to.kind === "binary" && to.op === "+" &&
-        to.right.kind === "int" && to.right.value === 1;
-      return { kind: "forRange", name, from: iter.args[0]!,
-               to: inclusive ? (to as Extract<Expr, { kind: "binary" }>).left : to,
-               inclusive, body };
-    }
-    return { kind: "forEach", name, iter, body };
+    const steps = parseScalaGenerators(p);
+    if (p.match("yield"))
+      return [{ kind: "expr", expr: scalaForYield(p, steps, p.parseExpr()) }];
+    return scalaForStmt(p, steps, parseBody(p));
   }
+  p.expect("(");
   // Dart: for (var x in xs) | for (init; cond; step)
   const save = p.pos, mark = p.losses.entries.length;
   try {
@@ -1578,7 +2030,7 @@ function parseFor(p: DSParser): Stmt {
     if (p.match("in")) {
       const iter = p.parseExpr();
       p.expect(")");
-      return { kind: "forEach", name, iter, body: parseBody(p), async: awaitFor || undefined };
+      return [{ kind: "forEach", name, iter, body: parseBody(p), async: awaitFor || undefined }];
     }
     throw new Error("not for-in");
   } catch { p.pos = save; p.losses.entries.length = mark; }
@@ -1610,9 +2062,9 @@ function parseFor(p: DSParser): Stmt {
       step?.kind === "assign" && step.target.kind === "name" &&
       step.target.name === initName && step.op === "+=" &&
       step.value.kind === "int" && step.value.value === 1)
-    return { kind: "forRange", name: initName, from, to: cond.right,
-             inclusive: cond.op === "<=", body };
-  return { kind: "forC", init, cond, step, body };
+    return [{ kind: "forRange", name: initName, from, to: cond.right,
+             inclusive: cond.op === "<=", body }];
+  return [{ kind: "forC", init, cond, step, body }];
 }
 
 /** val/var/final/const/Type name [= init]; local def/fn; pattern binding T2.
@@ -1638,9 +2090,20 @@ function tryLocalDecl(p: DSParser, keepSemi = false): Stmt[] | null {
       t1(p.losses, "scala/lazy", "lazy val bridged as val; deferred evaluation not preserved");
     }
     const kw = p.next().value;
-    if (p.is("(") || p.is("{") || (p.peek().kind === "ident" && /^[A-Z]/.test(p.peek().value) &&
-        p.peek(1).value === "(")) {
+    if (p.is("(") || p.is("{") || p.is("[") ||
+        (p.peek().kind === "ident" && /^[A-Z]/.test(p.peek().value) &&
+         p.peek(1).value === "(")) {
       // pattern binding: val (a, b) = pair / val Some(x) = opt
+      const tmp = `__pat${patSeq2++}`;
+      const binds = parsePatternBindsDS(p, { kind: "name", name: tmp });
+      if (binds && p.match("=")) {
+        const init = p.parseExpr();
+        if (!keepSemi) p.match(";");
+        t1(p.losses, "scala/pattern", "pattern binding lowered to temp + index/member lets");
+        return [{ kind: "let", name: tmp, mutable: false, init },
+          ...binds.map((b): Stmt => ({ kind: "let", name: b.name,
+            mutable: kw === "var", init: b.value }))];
+      }
       let depth = 0;
       while (!p.eof() && !(depth === 0 && p.is("="))) {
         if (["(", "[", "{"].includes(p.peek().value)) depth++;
@@ -1657,7 +2120,7 @@ function tryLocalDecl(p: DSParser, keepSemi = false): Stmt[] | null {
     let type: Type | undefined;
     if (p.match(":")) type = parseType(p);
     let init: Expr | undefined;
-    if (p.match("=")) init = p.parseExpr();
+    if (p.match("=")) init = wrapPlaceholder(p.parseExpr(), p.losses);
     if (!keepSemi) p.match(";");
     return [{ kind: "let", name, type, mutable: kw === "var", init }];
   }
@@ -1681,15 +2144,28 @@ function tryLocalDecl(p: DSParser, keepSemi = false): Stmt[] | null {
     // [Type] name [= init] (, name2 [= init2])* ;
     const save = p.pos, mark = p.losses.entries.length;
     let type: Type | undefined;
-    try {
-      const ty = parseType(p);
-      if (p.peek().kind === "ident" && !KEYWORDS.has(p.peek().value)) type = ty;
-      else throw new Error("not a typed declaration");
-    } catch { p.pos = save; p.losses.entries.length = mark; }
+    if (!(sawKw && ["(", "[", "{"].includes(p.peek().value))) {
+      try {
+        const ty = parseType(p);
+        if (p.peek().kind === "ident" && !KEYWORDS.has(p.peek().value)) type = ty;
+        else throw new Error("not a typed declaration");
+      } catch { p.pos = save; p.losses.entries.length = mark; }
+    }
     if (!sawKw && !type) return null;
-    if (p.is("(")) {
-      // pattern declaration: var (a, b) = record
-      skipBalanced(p, "(", ")");
+    if (p.is("(") || p.is("[") || p.is("{")) {
+      // pattern declaration: var (a, b) = record / var [x, ...rest] = xs
+      const tmp = `__pat${patSeq2++}`;
+      const binds = parsePatternBindsDS(p, { kind: "name", name: tmp });
+      if (binds && p.match("=")) {
+        const init = p.parseExpr();
+        if (!keepSemi) p.match(";");
+        t1(p.losses, "dart/pattern", "pattern declaration lowered to temp + index/member lets");
+        return [{ kind: "let", name: tmp, mutable: false, init },
+          ...binds.map((b): Stmt => ({ kind: "let", name: b.name, mutable, init: b.value }))];
+      }
+      if (p.is("(")) skipBalanced(p, "(", ")");
+      else if (p.is("[")) skipBalanced(p, "[", "]");
+      else if (p.is("{")) skipBalanced(p, "{", "}");
       p.expect("=");
       const init = p.parseExpr();
       if (!keepSemi) p.match(";");
@@ -1893,10 +2369,15 @@ function heritage(p: DSParser, cls: string) {
     } else if (p.is("with")) {
       p.next();
       const mix = parseType(p);
-      if (p.lang === "dart")
-        t2(p.losses, "dart/mixin", `mixin ${typeName(p.cfg, mix)} applied with 'with' is native-only`);
-      else
-        t2(p.losses, "scala/trait", `trait ${typeName(p.cfg, mix)} mixed in with 'with' is native-only`);
+      t1(p.losses, p.lang === "dart" ? "dart/mixin" : "scala/trait",
+        `${typeName(p.cfg, mix)} mixed in with 'with' dropped; composition/linearisation not in IR`);
+      while (p.match(",")) parseType(p);
+    } else if (p.is("on")) {
+      p.next();
+      const on = parseType(p);
+      t1(p.losses, `${p.lang}/extension-on`,
+        `extension/mixin on ${typeName(p.cfg, on)} lowered to plain class; receiver type not in IR`);
+      while (p.match(",")) parseType(p);
     } else if (p.is("implements")) {
       p.next();
       parseType(p);
@@ -1983,8 +2464,20 @@ function parseClass(p: DSParser, modifiers: Set<string>): Decl[] {
     }
     if (p.is("factory")) {
       p.next();
-      skipDecl(p);
-      t2(p.losses, "dart/factory-constructor", "factory constructor is native-only");
+      // factory Name[.named](params) (=> expr; | { body } | = redirect;)
+      if (p.peek().kind === "ident") p.next();
+      let named: string | undefined;
+      if (p.match(".")) named = p.ident();
+      const params = p.is("(") ? parseParams(p) : [];
+      let body: Stmt[] = [];
+      if (p.match("=>")) { body = [{ kind: "return", value: p.parseExpr() }]; p.match(";"); }
+      else if (p.match("=")) { body = [{ kind: "return", value: p.parseExpr() }]; p.match(";"); }
+      else if (p.is("{")) { p.next(); body = parseBlockStmts(p); p.expect("}"); }
+      else p.match(";");
+      t1(p.losses, "dart/factory-constructor",
+        "factory constructor lowered to static method; caching/identity not preserved");
+      members.push({ kind: "staticMethod", name: named ?? "create",
+        params, ret: T.named(name), body });
       continue;
     }
     if (p.is("type") && lang === "scala") {
@@ -2271,12 +2764,25 @@ function parseTypeDecl(p: DSParser, modifiers: Set<string>): Decl[] {
   }
   if (p.is("mixin") || p.is("extension") || p.is("trait")) {
     const kw = p.peek().value;
-    const text = skipDecl(p);
-    t2(p.losses, `${lang}/${kw}`,
-      kw === "mixin" ? "mixin declaration is native-only"
-      : kw === "trait" ? "trait is native-only in this subset"
-      : "extension methods are native-only");
-    return [{ kind: "native", source: text, lang }];
+    // Scala extension (x: T) def ... stays native; named Dart
+    // mixin/extension and trait lift as classes (composition T1).
+    if (kw === "extension" && p.peek(1).value === "(") {
+      const text = skipDecl(p);
+      t2(p.losses, `${lang}/extension`, "extension methods are native-only");
+      return [{ kind: "native", source: text, lang }];
+    }
+    const save = p.pos, mark = p.losses.entries.length;
+    try {
+      const decls = parseClass(p, modifiers);
+      t1(p.losses, `${lang}/${kw}`,
+        `${kw} declaration lowered to class; composition/receiver semantics not in IR`);
+      return decls;
+    } catch {
+      p.pos = save; p.losses.entries.length = mark;
+      const text = skipDecl(p);
+      t2(p.losses, `${lang}/${kw}`, `${kw} declaration is native-only in this subset`);
+      return [{ kind: "native", source: text, lang }];
+    }
   }
   throw new Error(`${lang}: expected type declaration got "${p.peek().value}" line ${p.peek().span.line}`);
 }
@@ -2594,7 +3100,25 @@ function exprStr2(ec: EmitCtx, e: Expr): string {
         typeof x === "string" ? escInterpLit(cfg, x) : "${" + self(x) + "}").join("");
       return dart ? `"${body}"` : `s"${body}"`;
     }
+    case "ternary":
+      return dart ? `(${self(e.cond)} ? ${self(e.then)} : ${self(e.else)})`
+                  : `(if (${self(e.cond)}) ${self(e.then)} else ${self(e.else)})`;
     case "array": {
+      if (e.items.some(isSpread)) {
+        if (dart)
+          return `[${e.items.map((i) => isSpread(i) ? `...${self(spreadArg(i))}` : self(i)).join(", ")}]`;
+        t1(losses, "scala/spread", "spread array emitted as List concatenation");
+        const parts: string[] = [];
+        let run: Expr[] = [];
+        for (const i of e.items) {
+          if (isSpread(i)) {
+            if (run.length) { parts.push(`List(${run.map(self).join(", ")})`); run = []; }
+            parts.push(self(spreadArg(i)));
+          } else run.push(i);
+        }
+        if (run.length) parts.push(`List(${run.map(self).join(", ")})`);
+        return `(${parts.join(" ++ ")})`;
+      }
       const items = e.items.map(self).join(", ");
       return dart ? `[${items}]` : `List(${items})`;
     }
@@ -2666,7 +3190,9 @@ function exprStr2(ec: EmitCtx, e: Expr): string {
     case "unary":
       return e.op === "not" ? `(!${wrap(e.expr)})` : `${e.op}${wrap(e.expr)}`;
     case "call": {
-      const args = e.args.map(self);
+      const args = e.args.map((a) => isSpread(a)
+        ? dart ? `...${self(spreadArg(a))}` : `${self(spreadArg(a))}: _*`
+        : self(a));
       if (e.callee.kind === "name") {
         const a0 = e.args[0];
         switch (e.callee.name) {

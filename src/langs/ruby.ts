@@ -437,6 +437,7 @@ export function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt |
   return core;
 }
 
+let multiSeq = 0;
 function parseCore(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
   const t = p.peek();
   if (t.value === "if" || t.value === "unless" || t.value === "elsif") return parseIf(p, losses, scope);
@@ -550,28 +551,62 @@ function parseCore(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
     while (!p.eof() && p.peek().span.line === line && !p.is(";")) p.next();
     return { kind: "comment", text: `slop: ruby ${t.value} outside class` };
   }
-  // multiple assignment: a, b = 1, 2
-  if ((t.kind === "ident" || t.value === "@") && p.peek(1).value === ",") {
+  // multiple assignment: a, b = 1, 2 / a, b = b, a / first, *rest = xs
+  if ((t.kind === "ident" || t.value === "@" || t.value === "*") &&
+      [",", "="].includes(p.peek(1).value) &&
+      (p.peek(1).value === "," || t.value === "*")) {
     const save = p.pos;
     const names: string[] = [];
     let ok = true;
     for (;;) {
-      if (p.match("@")) names.push("@" + p.ident());
+      if (p.match("*")) names.push("*" + (p.peek().kind === "ident" ? p.ident() : ""));
+      else if (p.match("@")) names.push("@" + p.ident());
       else if (p.peek().kind === "ident") names.push(p.next().value);
       else { ok = false; break; }
       if (!p.match(",")) break;
+      if (p.is("=")) break; // trailing comma: a, = xs
     }
-    if (ok && p.match("=")) {
-      const values = parseArgList(p, losses, scope);
-      const stmts: Stmt[] = names.map((n, i) => {
-        const value = values[i] ?? { kind: "null" } as Expr;
-        if (n.startsWith("@"))
-          return { kind: "assign", target: { kind: "member", object: { kind: "name", name: "this" }, name: n.slice(1) }, op: "=", value };
-        const fresh = !scope.has(n); scope.add(n);
-        return fresh ? { kind: "let", name: n, mutable: true, init: value }
-                     : { kind: "assign", target: { kind: "name", name: n }, op: "=", value };
-      });
-      return { kind: "if", cond: { kind: "bool", value: true }, then: stmts };
+    if (ok && names.length > 1 || ok && names[0]?.startsWith("*")) {
+      if (p.match("=")) {
+        const values = parseArgList(p, losses, scope);
+        // RHS evaluated once into a temp first: swap-safe, splat-aware
+        const tmp = `__ma${multiSeq++}`;
+        const rhs: Expr = values.length === 1 && !isSpread(values[0]!)
+          ? values[0]! : { kind: "array", items: values };
+        const stmts: Stmt[] = [{ kind: "let", name: tmp, mutable: false, init: rhs }];
+        names.forEach((n, i) => {
+          if (!n || n === "*") return;
+          const starred = n.startsWith("*");
+          const clean = starred ? n.slice(1) : n;
+          const after = names.length - 1 - i;
+          const value: Expr = starred
+            ? { kind: "call", callee: { kind: "name", name: "slice" },
+                args: [{ kind: "name", name: tmp }, { kind: "int", value: i },
+                  after > 0
+                    ? { kind: "binary", op: "-",
+                        left: { kind: "call", callee: { kind: "name", name: "len" },
+                          args: [{ kind: "name", name: tmp }] },
+                        right: { kind: "int", value: after } }
+                    : { kind: "null" }] }
+            : { kind: "index", object: { kind: "name", name: tmp },
+                index: names.some((x, j) => x.startsWith("*") && j < i)
+                  ? { kind: "binary", op: "-",
+                      left: { kind: "call", callee: { kind: "name", name: "len" },
+                        args: [{ kind: "name", name: tmp }] },
+                      right: { kind: "int", value: names.length - i } }
+                  : { kind: "int", value: i } };
+          if (clean.startsWith("@")) {
+            stmts.push({ kind: "assign",
+              target: { kind: "member", object: { kind: "name", name: "this" },
+                name: clean.slice(1) }, op: "=", value });
+          } else {
+            const fresh = !scope.has(clean); scope.add(clean);
+            stmts.push(fresh ? { kind: "let", name: clean, mutable: true, init: value }
+                             : { kind: "assign", target: { kind: "name", name: clean }, op: "=", value });
+          }
+        });
+        return { kind: "if", cond: { kind: "bool", value: true }, then: stmts };
+      }
     }
     p.pos = save;
   }

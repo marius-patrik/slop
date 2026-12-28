@@ -12,8 +12,19 @@ import { canonicalizeMethods, indent, isSpread, isSpreadEntry, mapExprs, matchTo
 
 const stripVar = (n: string) => n.replace(/^\$+/, "");
 
-/** Strip php open/close tags and hash comments. */
-function preprocess(src: string): string {
+/** Strip php open/close tags and hash comments; heredoc/nowdoc -> quoted. */
+function preprocess(src: string, losses?: Losses): string {
+  // <<<EOT ... EOT / <<<'EOT' ... EOT (flexible indentation, PHP 7.3+)
+  src = src.replace(/<<<('?)([A-Za-z_]\w*)\1[^\S\n]*\n([\s\S]*?)\n([ \t]*)\2(?=[;\),\]]|$)/g,
+    (_m, q: string, _tag: string, body: string, indentStr: string) => {
+      losses?.t1("php/heredoc", "heredoc/nowdoc lowered to quoted string");
+      const lines = body.split("\n").map((l) =>
+        indentStr && l.startsWith(indentStr) ? l.slice(indentStr.length) : l);
+      const text = lines.join("\n") + "\n";
+      return q ? text.split("$").map((part) => JSON.stringify(part)).join(' . "$" . ')
+               : '"' + text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+                   .replace(/\n/g, "\\n") + '"';
+    });
   src = src.replace(/<\?=\s*([\s\S]*?)\?>/g, "echo $1;");
   src = src.replace(/<\?php\b/g, " ").replace(/<\?/g, " ").replace(/\?>/g, " ");
   let out = "", i = 0, quote: string | null = null;
@@ -70,6 +81,9 @@ function phpToks(src: string): Tok[] {
         src.slice(t.span.end, n.span.start) === "\\") { // Foo\Bar namespace
       out.push({ ...t, value: `${t.value}_${n.value}`, span: { ...t.span, end: n.span.end } });
       i++; continue;
+    }
+    if (t.value === "<=" && n?.value === ">" && t.span.end === n.span.start) {
+      out.push({ ...t, value: "<=>", span: { ...t.span, end: n.span.end } }); i++; continue;
     }
     if (t.value === "?" && n?.value === "->") { out.push({ ...t, value: "?." }); i++; continue; }
     if (t.value === "->" || t.value === "::") { out.push({ ...t, value: "." }); continue; }
@@ -576,6 +590,22 @@ function makeParser(source: string, losses: Losses): Parser {
   };
   p.opMap = { "===": "==", "!==": "!=", and: "&&", or: "||", xor: "||" };
   p.ternary = true; p.elvis = true; p.coalesce = true; p.bitwise = true; p.spread = true;
+  const origExpr = p.parseExpr.bind(p);
+  p.parseExpr = () => { // $a <=> $b -> ternary chain (operands re-evaluated)
+    let e = origExpr();
+    while (p.is("<=>")) {
+      p.next();
+      const rhs = origExpr();
+      losses.t1("php/spaceship", "spaceship <=> lowered to ternary chain; operands re-evaluated");
+      e = { kind: "ternary",
+        cond: { kind: "binary", op: "<", left: e, right: rhs },
+        then: { kind: "int", value: -1 },
+        else: { kind: "ternary",
+          cond: { kind: "binary", op: ">", left: e, right: rhs },
+          then: { kind: "int", value: 1 }, else: { kind: "int", value: 0 } } };
+    }
+    return e;
+  };
   p.primaryHook = (pp) => {
     const t = pp.peek();
     if (t.kind === "str" && t.value.includes("$")) { pp.next(); return interpFromString(t.value, losses); }
@@ -921,7 +951,7 @@ export const php = definePreset({
   emitCalls: { print: "echo", len: "count" },
   lift(source) {
     const losses = new Losses();
-    const p = makeParser(preprocess(source), losses);
+    const p = makeParser(preprocess(source, losses), losses);
     const decls: Decl[] = [];
     const scope = new Set<string>();
     const pushMain = (s: Stmt) => {

@@ -203,7 +203,14 @@ class GoParser extends Parser {
       if (this.match("(")) {
         const args: Expr[] = [];
         if (!this.is(")")) {
-          do { args.push(this.parseExpr()); } while (this.match(",") && !this.is(")"));
+          do {
+            const arg = this.parseExpr();
+            if (this.match("...")) { // f(xs...) variadic spread
+              if (!this.losses.entries.some((e) => e.construct === "go/variadic-spread"))
+                this.losses.t1("go/variadic-spread", "variadic spread f(xs...) bridged as spread argument");
+              args.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [arg] });
+            } else args.push(arg);
+          } while (this.match(",") && !this.is(")"));
         }
         this.expect(")");
         e = { kind: "call", callee: e, args };
@@ -676,7 +683,32 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
     // optional init: switch x := f(); x { } / tagless switch { case cond: }
     let init: Stmt[] = [];
     let subject: Expr | null = null;
+    let typeSwitchBind: string | undefined;
+    let isTypeSwitch = false;
     if (!p.is("{")) {
+      // type switch: switch v := x.(type) / switch x.(type)
+      let scan = 0, depth = 0;
+      while (p.peek(scan).kind !== "eof") {
+        const v = p.peek(scan).value;
+        if (["(", "[", "{"].includes(v)) depth++;
+        else if ([")", "]", "}"].includes(v)) { if (depth === 0) break; depth--; }
+        if (depth === 0 && (v === ";" )) break;
+        if (v === "." && p.peek(scan + 1).value === "(" &&
+            p.peek(scan + 2).value === "type" && p.peek(scan + 3).value === ")") {
+          isTypeSwitch = true; break;
+        }
+        scan++;
+        if (scan > 200) break;
+      }
+      if (isTypeSwitch) {
+        if (p.peek().kind === "ident" && p.peek(1).value === ":=") {
+          typeSwitchBind = p.ident(); p.expect(":=");
+        }
+        subject = p.parseExpr(); // .(type) assertion consumed by GoParser
+        losses.t1("go/type-switch", "type switch lowered to instanceof if/else chain; bound variable keeps unasserted value");
+      }
+    }
+    if (!isTypeSwitch && !p.is("{")) {
       const save = p.pos, lossMark = losses.entries.length;
       try {
         const got = parseStmt(p, losses, true);
@@ -686,19 +718,32 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
         } else { p.pos = save; losses.entries.length = lossMark; subject = p.parseExpr(); }
       } catch { p.pos = save; losses.entries.length = lossMark; subject = p.parseExpr(); }
     }
-    if (subject && subject.kind === "call" && subject.callee.kind === "member" &&
-        subject.callee.name === "type") {
-      losses.t2("go/type-switch", "type switch is native-only");
-    }
     p.expect("{");
     const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
     while (!p.is("}") && !p.eof()) {
       p.skipSemis();
       if (p.is("}")) break;
       if (p.match("case")) {
-        const values = parseExprList(p);
+        let values: Expr[];
+        if (isTypeSwitch && subject) {
+          values = [];
+          do {
+            if (p.match("nil")) {
+              values.push({ kind: "binary", op: "==", left: subject, right: { kind: "null" } });
+            } else {
+              const ty = parseGoType(p, losses);
+              const tname = ty.kind === "named" ? ty.name
+                : ty.kind === "array" ? "[]" + (ty.of.kind === "named" ? ty.of.name : ty.of.kind)
+                : ty.kind;
+              values.push({ kind: "binary", op: "instanceof", left: subject,
+                right: { kind: "name", name: tname } });
+            }
+          } while (p.match(","));
+        } else values = parseExprList(p);
         p.expect(":");
-        cases.push({ values, body: [] });
+        const bindBody: Stmt[] = typeSwitchBind && subject
+          ? [{ kind: "let", name: typeSwitchBind, mutable: true, init: subject }] : [];
+        cases.push({ values, body: bindBody });
       } else if (p.match("default")) {
         p.expect(":");
         cases.push({ values: null, body: [] });
@@ -719,7 +764,8 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
       }
     }
     losses.t1("go/switch", "switch lowered to if/else chain");
-    return [...init, ...switchToIf(subject, cases, { losses, construct: "go/switch" })];
+    return [...init, ...switchToIf(isTypeSwitch ? null : subject, cases,
+      { losses, construct: "go/switch" })];
   }
   if (t.value === "break" || t.value === "continue") {
     p.next();
@@ -1103,6 +1149,8 @@ export const go = definePreset({
             const c = `strings.Contains(${expr(e.right)}, ${expr(e.left)})`;
             return e.op === "in" ? c : `!${c}`;
           }
+          if (e.op === "instanceof")
+            return `func() bool { _, __ok := ${expr(e.left)}.(${expr(e.right)}); return __ok }()`;
           if (e.op === "is" || e.op === "is not")
             return `(${expr(e.left)} ${e.op === "is" ? "==" : "!="} ${expr(e.right)})`;
           if (e.op === ":=") return `(${expr(e.left)} = ${expr(e.right)})`;
@@ -1113,7 +1161,7 @@ export const go = definePreset({
         case "unary": return `${e.op === "~" ? "^" : e.op}${expr(e.expr)}`;
         case "call": {
           const flat = flattenName(e.callee);
-          const args = e.args.map(expr).join(", ");
+          const args = e.args.map((a) => isSpread(a) ? `${expr(spreadArg(a))}...` : expr(a)).join(", ");
           if (flat === "print" || flat === "fmt.Println" || flat === "fmt.Print") {
             flags.fmt = true;
             return `fmt.Println(${args})`;
@@ -1198,7 +1246,7 @@ export const go = definePreset({
           losses.t1("go/new", `new ${name}(...) bridged as &${name}{...} composite literal`);
           return e.fields?.length
             ? `&${name}{${e.fields.map((f, i) => `${f}: ${expr(e.args[i]!)}`).join(", ")}}`
-            : `&${name}{${e.args.map(expr).join(", ")}}`;
+            : `&${name}{${e.args.map((a) => isSpread(a) ? expr(spreadArg(a)) : expr(a)).join(", ")}}`;
         }
         case "await": return expr(e.expr);
         case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;

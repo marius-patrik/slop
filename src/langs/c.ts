@@ -1,14 +1,15 @@
 // C preset + shared C-family core (C++ is a thin config in cpp.ts, like
 // java.ts/csharp.ts). Lift: #include/#define, fn/struct/union/enum/typedef,
 // pointers bridged as option (T1), printf/puts <-> print, for/while/do-while,
-// switch/goto/malloc/ternary/macros: T2 loss entries, never silent drops.
+// goto/malloc/macros: T2 loss entries, never silent drops.
+// switch (fallthrough preserved) and ternary lower exactly/T1.
 import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type Semantics } from "../preset";
 import { declToMarker, enumValueDecls, isInterfaceClass, markerInfo } from "./megacook-shared";
-import { exprStr, indent, mergeMainDecls, stmtStr, stmtsStr, type StmtOpts } from "../emit";
+import { exprStr, indent, mergeMainDecls, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 export type CFamilyOpts = {
   id: string; name: string; extensions: string[]; semantics: Semantics; cpp?: boolean;
@@ -73,7 +74,7 @@ function parseType(p: Parser, ctx: Ctx): ParsedType {
     t = T.int; // bare `long x` / `unsigned x`: next ident is the declarator
   } else if (v === "struct" || v === "enum" || v === "class" || v === "union") {
     p.next();
-    if (v === "union") t2(l, `${lang}/union`, "union type is native-only; lowered to struct shape");
+    if (v === "union") t1(l, `${lang}/union`, "union lowered to struct shape; member overlap not preserved");
     if (p.peek().kind === "ident") t = T.named(p.next().value);
     else { // anonymous struct/enum in type position
       if (p.is("{")) skipBalanced(p, "{", "}");
@@ -379,13 +380,15 @@ function parseCExpr(p: Parser, ctx: Ctx, minPrec = 0): Expr {
   let left = p.parseUnary();
   for (;;) {
     const v = p.peek().value;
-    if (v === "?" && minPrec === 0) { // ternary: parsed, T2, kept as ?: binary
+    if (v === "?" && minPrec === 0) { // ternary -> IR ternary (exact)
       p.next();
-      const then = p.is(":") ? left : parseCExpr(p, ctx); // GNU a ?: b
+      const gnu = p.is(":");
+      const then = gnu ? left : parseCExpr(p, ctx); // GNU a ?: b
       p.expect(":");
       const els = parseCExpr(p, ctx);
-      t2(ctx.losses, `${ctx.lang}/ternary`, "ternary ?: has no IR equivalent; kept verbatim for same-language emit");
-      left = { kind: "binary", op: "?:", left, right: { kind: "binary", op: ":", left: then, right: els } };
+      if (gnu) t1(ctx.losses, `${ctx.lang}/ternary`,
+        "GNU a ?: b lowered to IR ternary; condition evaluated twice");
+      left = { kind: "ternary", cond: left, then, else: els };
       continue;
     }
     const assign = ASSIGN_OPS.has(v) ||
@@ -704,7 +707,9 @@ function parseParams(p: Parser, ctx: Ctx): Param[] {
   if (p.is("void") && p.peek(1).value === ")") { p.next(); p.next(); return params; }
   do {
     if (p.match("...")) {
-      t2(ctx.losses, `${ctx.lang}/variadic`, "variadic ... parameters are native-only");
+      t1(ctx.losses, `${ctx.lang}/variadic`,
+        "variadic ... parameter bridged as variadic args; va_list access not preserved");
+      params.push({ name: "args", variadic: true });
       break;
     }
     // function-pointer parameter: ret (*name)(params)
@@ -720,7 +725,7 @@ function parseParams(p: Parser, ctx: Ctx): Param[] {
       const name = p.peek().kind === "ident" ? p.next().value : "_cb";
       p.expect(")");
       const inner = parseParams(p, ctx);
-      t2(ctx.losses, `${ctx.lang}/fn-pointer`, "function pointer parameter is native-only");
+      t1(ctx.losses, `${ctx.lang}/fn-pointer`, "function pointer parameter bridged as function type");
       params.push({ name, type: { kind: "fn", params: inner.map((x) => x.type ?? T.any), ret: ty } });
       continue;
     }
@@ -773,7 +778,7 @@ function parseDeclarator(p: Parser, ctx: Ctx, base: Type, opts: { fnOk?: boolean
     const name = p.peek().kind === "ident" ? p.next().value : "_fp";
     p.expect(")");
     const params = parseParams(p, ctx);
-    t2(ctx.losses, `${ctx.lang}/fn-pointer`, "function pointer is native-only");
+    t1(ctx.losses, `${ctx.lang}/fn-pointer`, "function pointer bridged as function type");
     return { name, type: { kind: "fn", params: params.map((x) => x.type ?? T.any), ret: ty } };
   }
   let name = "";
@@ -998,7 +1003,7 @@ function streamStmt(e: Expr, ctx: Ctx): Stmt[] | null {
     const parts = spine(e, "<<");
     const head = flat(parts[0]!);
     if (head === "std.cout" || head === "cout" || head === "std.cerr" || head === "cerr") {
-      if (head.includes("cerr")) t2(ctx.losses, "cpp/cerr", "std::cerr lowered to print (stdout)");
+      if (head.includes("cerr")) t1(ctx.losses, "cpp/cerr", "std::cerr lowered to print (stdout); stream distinction not preserved");
       const segs = parts.slice(1).filter((a) => flat(a) !== "std.endl" && flat(a) !== "endl");
       const interpParts: (string | Expr)[] = [];
       for (const seg of segs) {
@@ -1014,7 +1019,7 @@ function streamStmt(e: Expr, ctx: Ctx): Stmt[] | null {
     const parts = spine(e, ">>");
     const head = flat(parts[0]!);
     if (head === "std.cin" || head === "cin") {
-      t2(ctx.losses, "cpp/cin", "std::cin input is native-only; lowered to input()");
+      t1(ctx.losses, "cpp/cin", "std::cin lowered to input(); formatted extraction/typing not preserved");
       return parts.slice(1).map((target) => ({ kind: "assign" as const, target, op: "=",
         value: { kind: "call" as const, callee: { kind: "name" as const, name: "input" }, args: [] } }));
     }
@@ -1031,7 +1036,8 @@ function exprToStmt(e: Expr, ctx: Ctx): Stmt[] {
 }
 
 function parseSwitch(p: Parser, ctx: Ctx): Stmt[] {
-  t2(ctx.losses, `${ctx.lang}/switch`, "switch has no IR equivalent; lowered to if/else (fallthrough lost)");
+  t1(ctx.losses, `${ctx.lang}/switch`,
+    "switch lowered to if/else chain; fallthrough preserved, Duff's device not modelled");
   p.expect("(");
   const disc = parseCExpr(p, ctx);
   p.expect(")");
@@ -1049,20 +1055,12 @@ function parseSwitch(p: Parser, ctx: Ctx): Stmt[] {
       cur = { values: null, body: [] }; cases.push(cur);
     } else {
       const stmts = parseStmt(p, ctx);
-      if (cur) cur.body.push(...stmts.filter((s) => s.kind !== "break"));
+      if (cur) cur.body.push(...stmts); // keep break: fallthrough semantics
     }
   }
   p.expect("}");
-  let els: Stmt[] | undefined;
-  for (let i = cases.length - 1; i >= 0; i--) {
-    const c = cases[i]!;
-    if (!c.values) { els = c.body; continue; }
-    const cond = c.values.map((val): Expr =>
-      ({ kind: "binary", op: "==", left: disc, right: val }))
-      .reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b }));
-    els = [{ kind: "if", cond, then: c.body, else: els }];
-  }
-  return els ?? [];
+  return switchToIf(disc, cases, { fallthrough: true, losses: ctx.losses,
+    construct: `${ctx.lang}/switch` });
 }
 
 function parseStmt(p: Parser, ctx: Ctx): Stmt[] {
@@ -1502,7 +1500,7 @@ function parseTypeDecl(p: Parser, ctx: Ctx, opts: { typedef?: boolean } = {}): D
   }
   const name = p.peek().kind === "ident" ? p.next().value : "";
   p.match("final");
-  if (kw === "union") t2(l, `${lang}/union`, "union is native-only; lowered to struct shape");
+  if (kw === "union") t1(l, `${lang}/union`, "union lowered to struct shape; member overlap not preserved");
   if (p.match(":")) { // inheritance
     t2(l, "cpp/inheritance", "base classes are native-only; dropped");
     while (!p.eof() && !p.is("{") && !p.is(";")) p.next();
@@ -2882,7 +2880,8 @@ function emitC(module0: Module, cpp: boolean) {
         }
         const paramStrs: string[] = [];
         for (const pp of fnSig.params) {
-          let s = !cpp && pp.name === "this" && methodFor.has(d.name)
+          let s = pp.variadic ? "..."
+            : !cpp && pp.name === "this" && methodFor.has(d.name)
             ? `${methodFor.get(d.name)} *this_`
             : declarator(cName(pp.name, ec), pp.type, cpp, losses);
           if (pp.default) {

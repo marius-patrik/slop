@@ -13,8 +13,8 @@ import { markerInfo } from "./megacook-shared";
 // inference (unknown-typed print/arithmetic assumes int, reported T1 —
 // a wrong guess is a loud compile error, never silent). break/continue are
 // encoded with local exceptions Slop_break/Slop_continue.
-// match, objects/classes, modules/functors,
-// if-expressions in value position, :: cons, labeled args: T2.
+// objects/classes, functors, external: T2. Match/modules/labeled
+// args/cons/if-expressions lower with T1 where semantics differ.
 
 const KW = new Set(["let", "rec", "in", "if", "then", "else", "fun", "function",
   "match", "with", "try", "begin", "end", "do", "done", "while", "for", "to",
@@ -56,14 +56,12 @@ function preprocess(src: string, losses: Losses): string {
     }
     out += c; i++;
   }
-  if (/\bmatch\b/.test(out)) losses.t2("ocaml/match", "match pattern matching is native-only");
+  if (/'[a-z][\w]*(?![\w'])/.test(out)) {
+    losses.t1("ocaml/type-var", "polymorphic type variable bridged as any");
+    out = out.replace(/'[a-z][\w]*(?![\w'])/g, "any");
+  }
   if (/\b(object|class|method|inherit)\b/.test(out))
     losses.t2("ocaml/object", "objects/classes are native-only");
-  if (/\bmodule\b/.test(out)) losses.t2("ocaml/module", "modules/functors are native-only");
-  if (/\braise\b/.test(out) && !/raise\s+Slop_/.test(out))
-    losses.t2("ocaml/raise", "raise is native-only in this subset");
-  if (/\blazy\b/.test(out)) losses.t2("ocaml/lazy", "lazy values are native-only");
-  if (/~[A-Za-z_]\w*\s*:/.test(out)) losses.t2("ocaml/labeled-arg", "labeled arguments ~x: are native-only");
   if (/\bexternal\b/.test(out)) losses.t2("ocaml/external", "external declarations are native-only");
   return out;
 }
@@ -114,6 +112,11 @@ function ocamlToks(src: string, losses: Losses): Tok[] {
  *  mod/land/lor, |> pipe. (Binding = is consumed by the let parser first.) */
 function parseE(p: Parser, losses: Losses): Expr {
   let e = p.parseExpr();
+  if (e.kind === "lambda" && atomStart(p)) {
+    const args: Expr[] = [];
+    while (atomStart(p)) args.push(parseAtom(p, losses));
+    e = { kind: "call", callee: e, args };
+  }
   for (;;) {
     if (p.is("=")) {
       p.next();
@@ -127,8 +130,9 @@ function parseE(p: Parser, losses: Losses): Expr {
       e = { kind: "binary", op: "+", left: e, right: parseE(p, losses) };
     } else if (p.is("::")) {
       p.next();
-      losses.t2("ocaml/cons", ":: cons is native-only in this subset");
-      e = { kind: "binary", op: "+", left: e, right: parseE(p, losses) };
+      losses.t1("ocaml/cons", ":: cons lowered to [head] + tail");
+      e = { kind: "binary", op: "+",
+        left: { kind: "array", items: [e] }, right: parseE(p, losses) };
     } else if (p.is("mod")) {
       p.next();
       e = { kind: "binary", op: "%", left: e, right: parseE(p, losses) };
@@ -170,7 +174,7 @@ function parseType(p: Parser, losses: Losses): Type {
   if (p.is("'")) { // 'a type variable
     p.next();
     p.ident();
-    losses.t2("ocaml/type-var", "polymorphic type variables are native-only");
+    losses.t1("ocaml/type-var", "polymorphic type variable bridged as any");
     return T.any;
   }
   if (p.is("(")) {
@@ -246,6 +250,7 @@ function parseSeq(p: Parser, losses: Losses, scope: Set<string>): Stmt[] {
 
 /** let binding(s) in a sequence; consumes trailing `in` if present.
  *  Returns stmts (let / expr / if-wrapper for nested fn). */
+let patSeq = 0;
 function parseLet(p: Parser, losses: Losses, scope: Set<string>, top: boolean,
   state?: { hadIn: boolean }): Stmt[] {
   p.expect("let");
@@ -264,16 +269,28 @@ function parseLet(p: Parser, losses: Losses, scope: Set<string>, top: boolean,
           if (stmt) out.push(stmt);
         } else out.push(exprStmt(parseE(p, losses), losses));
       } else {
-        const names = [p.ident()];
-        while (p.match(",")) names.push(p.ident());
-        p.expect(")");
+        p.pos--; // rewind to '(' for pattern parser
+        const tmp = `__pat${String.fromCharCode(97 + (patSeq++ % 26))}`;
+        const pat = parseOCamlPattern(p, losses, { kind: "name", name: tmp });
         p.expect("=");
         const value = parseE(p, losses);
-        losses.t1("ocaml/destructure", "tuple destructuring lowered to sequential lets from one value");
-        for (const n of names) {
-          scope.add(n);
-          out.push({ kind: "let", name: n, mutable: true, init: value });
+        losses.t1("ocaml/destructure", "tuple destructuring lowered to temp + index lets");
+        out.push({ kind: "let", name: tmp, mutable: false, init: value });
+        for (const b of pat.binds) {
+          scope.add(b.name);
+          out.push({ kind: "let", name: b.name, mutable: true, init: b.value });
         }
+      }
+    } else if (p.is("{")) {
+      const tmp = `__pat${String.fromCharCode(97 + (patSeq++ % 26))}`;
+      const pat = parseOCamlPattern(p, losses, { kind: "name", name: tmp });
+      p.expect("=");
+      const value = parseE(p, losses);
+      losses.t1("ocaml/destructure", "record pattern lowered to temp + member lets");
+      out.push({ kind: "let", name: tmp, mutable: false, init: value });
+      for (const b of pat.binds) {
+        scope.add(b.name);
+        out.push({ kind: "let", name: b.name, mutable: true, init: b.value });
       }
     } else if (p.is("_")) {
       p.next();
@@ -282,9 +299,21 @@ function parseLet(p: Parser, losses: Losses, scope: Set<string>, top: boolean,
     } else {
       const name = p.ident();
       const params: Param[] = [];
-      while (atomStart(p) && !p.is("=") &&
-          (p.peek().kind === "ident" || p.is("("))) {
-        if (p.is("(")) {
+      while ((atomStart(p) && !p.is("=") &&
+          (p.peek().kind === "ident" || p.is("("))) || p.is("~") || p.is("?")) {
+        if (p.is("~") || p.is("?")) {
+          const optional = p.next().value === "?";
+          losses.t1("ocaml/labeled-arg", "labeled/optional parameter bridged as positional parameter");
+          if (p.is("(")) {
+            p.next();
+            const pname = p.ident();
+            const type = p.match(":") ? parseType(p, losses) : undefined;
+            let def: Expr | undefined;
+            if (p.match("=")) def = parseE(p, losses);
+            p.expect(")");
+            params.push({ name: pname, type, default: def, optional });
+          } else params.push({ name: p.ident(), optional });
+        } else if (p.is("(")) {
           p.next();
           if (p.is(")")) { p.next(); continue; } // unit param
           const pname = p.ident();
@@ -421,8 +450,13 @@ function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
     const body = parseSeq(p, losses, new Set([...scope, name]));
     p.expect("done");
     if (downto) {
-      losses.t2("ocaml/downto", "for ... downto has no IR equivalent");
-      return { kind: "forRange", name, from, to, inclusive: true, body };
+      losses.t1("ocaml/downto", "for ... downto lowered to C-style descending loop");
+      return { kind: "forC",
+        init: { kind: "let", name, mutable: true, init: from },
+        cond: { kind: "binary", op: ">=", left: { kind: "name", name }, right: to },
+        step: { kind: "assign", target: { kind: "name", name }, op: "-=",
+          value: { kind: "int", value: 1 } },
+        body };
     }
     return { kind: "forRange", name, from, to, inclusive: true, body };
   }
@@ -497,6 +531,178 @@ function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
   return exprStmt(first, losses);
 }
 
+
+type OPatBind = { name: string; value: Expr };
+function parseOCamlPattern(p: Parser, losses: Losses, subject: Expr):
+    { cond: Expr | null; binds: OPatBind[] } {
+  const t = p.peek();
+  if (p.match("_")) return { cond: null, binds: [] };
+  if (p.match("[")) { // [] empty list / [a; b] list pattern
+    if (p.match("]"))
+      return { cond: { kind: "binary", op: "==",
+        left: { kind: "call", callee: { kind: "name", name: "len" }, args: [subject] },
+        right: { kind: "int", value: 0 } }, binds: [] };
+    const binds: OPatBind[] = [];
+    const conds: Expr[] = [];
+    let i = 0;
+    while (!p.is("]") && !p.eof()) {
+      const sub = parseOCamlPattern(p, losses, { kind: "index", object: subject,
+        index: { kind: "int", value: i } });
+      if (sub.cond) conds.push(sub.cond);
+      binds.push(...sub.binds);
+      i++;
+      if (!p.match(";")) break;
+    }
+    p.expect("]");
+    return { cond: conds.length
+      ? conds.reduce((a, b): Expr => ({ kind: "binary", op: "&&", left: a, right: b }))
+      : null, binds };
+  }
+  if (p.match("{")) { // record pattern { x; y = z }
+    const binds: OPatBind[] = [];
+    while (!p.is("}") && !p.eof()) {
+      const field = p.ident();
+      if (p.match("=")) {
+        const sub = parseOCamlPattern(p, losses,
+          { kind: "member", object: subject, name: field });
+        binds.push(...sub.binds);
+      } else binds.push({ name: field,
+        value: { kind: "member", object: subject, name: field } });
+      if (!p.match(";")) break;
+    }
+    p.expect("}");
+    return { cond: null, binds };
+  }
+  if (p.match("(")) { // tuple pattern / parenthesised
+    if (p.match(")"))
+      return { cond: { kind: "binary", op: "==", left: subject,
+        right: { kind: "name", name: "__unit" } }, binds: [] };
+    const first = parseOCamlPattern(p, losses,
+      { kind: "index", object: subject, index: { kind: "int", value: 0 } });
+    if (!p.match(",")) { p.expect(")"); return first; }
+    const binds = [...first.binds];
+    const conds: Expr[] = first.cond ? [first.cond] : [];
+    let i = 1;
+    for (;;) {
+      const sub = parseOCamlPattern(p, losses, { kind: "index", object: subject,
+        index: { kind: "int", value: i } });
+      if (sub.cond) conds.push(sub.cond);
+      binds.push(...sub.binds);
+      i++;
+      if (!p.match(",")) break;
+    }
+    p.expect(")");
+    return { cond: conds.length
+      ? conds.reduce((a, b): Expr => ({ kind: "binary", op: "&&", left: a, right: b }))
+      : null, binds };
+  }
+  if (t.kind === "num" || t.kind === "str" || ["true", "false"].includes(t.value) ||
+      (t.value === "-" && p.peek(1).kind === "num")) {
+    const neg = p.match("-");
+    const tok = p.next();
+    const v: Expr = tok.kind === "num"
+      ? { kind: tok.value.includes(".") ? "float" : "int",
+          value: (neg ? -1 : 1) * Number(tok.value) }
+      : tok.kind === "str" ? { kind: "string", value: tok.value }
+      : { kind: "bool", value: tok.value === "true" };
+    return { cond: { kind: "binary", op: "==", left: subject, right: v }, binds: [] };
+  }
+  if (t.kind === "ident") {
+    const name = p.next().value;
+    if (name === "None")
+      return { cond: { kind: "binary", op: "==", left: subject,
+        right: { kind: "null" } }, binds: [] };
+    if (/^[A-Z]/.test(name)) {
+      // constructor pattern: Some x / Circle r / Point (a, b)
+      if (atomStart(p) && !p.is("->") && !p.is("when") && !p.is("|")) {
+        const sub = parseOCamlPattern(p, losses, subject);
+        const cond: Expr = name === "Some"
+          ? { kind: "binary", op: "!=", left: subject, right: { kind: "null" } }
+          : { kind: "binary", op: "is", left: subject,
+              right: { kind: "name", name } };
+        return { cond: sub.cond
+          ? { kind: "binary", op: "&&", left: cond, right: sub.cond } : cond,
+          binds: sub.binds };
+      }
+      return { cond: { kind: "binary", op: "==", left: subject,
+        right: { kind: "name", name } }, binds: [] };
+    }
+    if (p.is("::")) { // head :: tail (handled by caller too)
+      p.next();
+      const tail = parseOCamlPattern(p, losses, { kind: "call",
+        callee: { kind: "name", name: "slice" },
+        args: [subject, { kind: "int", value: 1 }, { kind: "null" }] });
+      const cond: Expr = { kind: "binary", op: ">",
+        left: { kind: "call", callee: { kind: "name", name: "len" }, args: [subject] },
+        right: { kind: "int", value: 0 } };
+      return { cond: tail.cond
+        ? { kind: "binary", op: "&&", left: cond, right: tail.cond } : cond,
+        binds: [{ name, value: { kind: "index", object: subject,
+          index: { kind: "int", value: 0 } } }, ...tail.binds] };
+    }
+    return { cond: null, binds: [{ name, value: subject }] };
+  }
+  const v = parseE(p, losses);
+  return { cond: { kind: "binary", op: "==", left: subject, right: v }, binds: [] };
+}
+
+/** match arms after `with` (or function): | pat when guard -> seq ... */
+function parseMatchArms(p: Parser, losses: Losses, subject: Expr,
+                         scope: Set<string>): Expr {
+  const arms: { cond: Expr | null; binds: OPatBind[]; body: Expr }[] = [];
+  for (;;) {
+    p.match("|");
+    if (SEQ_END.includes(p.peek().value) && p.peek().value !== "|") break;
+    if (p.eof()) break;
+    const pat = parseOCamlPattern(p, losses, subject);
+    let cond = pat.cond;
+    if (p.match("when")) {
+      let guard = parseE(p, losses);
+      // guard may reference pattern binds; substitute their values
+      const subst = (e: Expr): Expr => {
+        if (e.kind === "name") {
+          const b = pat.binds.find((x) => x.name === e.name);
+          return b ? b.value : e;
+        }
+        const o = { ...e } as Record<string, unknown>;
+        for (const k of Object.keys(o)) {
+          const v = o[k];
+          if (v && typeof v === "object" && "kind" in (v as object))
+            o[k] = subst(v as Expr);
+          else if (Array.isArray(v))
+            o[k] = v.map((x) => x && typeof x === "object" && "kind" in x ? subst(x as Expr) : x);
+        }
+        return o as Expr;
+      };
+      guard = subst(guard);
+      cond = cond ? { kind: "binary", op: "&&", left: cond, right: guard } : guard;
+    }
+    p.expect("->");
+    const stmts = parseSeq(p, losses,
+      new Set([...scope, ...pat.binds.map((b) => b.name)]));
+    const last = stmts[stmts.length - 1];
+    const body: Expr = stmts.length === 1 && last?.kind === "expr" ? last.expr
+      : { kind: "call", callee: { kind: "lambda", params: [],
+          body: tailReturns([...stmts]) }, args: [] };
+    arms.push({ cond, binds: pat.binds, body });
+    if (!p.is("|")) break;
+  }
+  losses.t1("ocaml/match", "match lowered to ternary chain; exhaustiveness/Match_failure not preserved");
+  let out: Expr = { kind: "call", callee: { kind: "name", name: "throw" },
+    args: [{ kind: "string", value: "Match_failure" }] };
+  for (let i = arms.length - 1; i >= 0; i--) {
+    const arm = arms[i]!;
+    const body = arm.binds.length
+      ? { kind: "call",
+          callee: { kind: "lambda",
+            params: arm.binds.map((b) => ({ name: b.name })), body: arm.body },
+          args: arm.binds.map((b) => b.value) } as Expr
+      : arm.body;
+    out = arm.cond ? { kind: "ternary", cond: arm.cond, then: body, else: out } : body;
+  }
+  return out;
+}
+
 function makeParser(source: string, losses: Losses): Parser {
   const p = new Parser(ocamlToks(preprocess(source, losses), losses), "ocaml");
   p.keywords = {
@@ -505,11 +711,36 @@ function makeParser(source: string, losses: Losses): Parser {
   };
   let someNoted = false;
   p.primaryHook = (pp) => {
+    if (pp.is("(") && ["for", "while", "begin", "try", "let", "ignore"].includes(pp.peek(1).value)) {
+      pp.next();
+      const body = parseSeq(pp, losses, new Set());
+      pp.expect(")");
+      const last = body[body.length - 1];
+      if (body.length === 1 && last?.kind === "expr") return last.expr;
+      return { kind: "call", callee: { kind: "lambda", params: [],
+        body: tailReturns([...body]) }, args: [] };
+    }
+    if (pp.is("[")) { // [| a; b |] array / [a; b] list literal
+      pp.next();
+      const bar = pp.match("|");
+      const items: Expr[] = [];
+      while (!pp.is("]") && !(bar && pp.is("|")) && !pp.eof()) {
+        items.push(parseE(pp, losses));
+        if (!pp.match(";") && !pp.match(",")) break;
+      }
+      if (bar) pp.expect("|");
+      pp.expect("]");
+      return { kind: "array", items };
+    }
     if (pp.is("fun")) {
       pp.next();
       const params: Param[] = [];
-      while (atomStart(pp) && !pp.is("->")) {
-        if (pp.is("(")) {
+      while ((atomStart(pp) && !pp.is("->")) || pp.is("~") || pp.is("?")) {
+        if (pp.is("~") || pp.is("?")) {
+          pp.next();
+          losses.t1("ocaml/labeled-arg", "labeled/optional parameter bridged as positional parameter");
+          params.push({ name: pp.ident() });
+        } else if (pp.is("(")) {
           pp.next();
           if (pp.is(")")) { pp.next(); continue; }
           const pname = pp.ident();
@@ -525,21 +756,30 @@ function makeParser(source: string, losses: Losses): Parser {
         ? { kind: "lambda", params, body: done[0]!.value }
         : { kind: "lambda", params, body: done };
     }
-    if (pp.is("function")) {
-      losses.t2("ocaml/function-match", "function | pattern matching is native-only");
+    if (pp.is("match")) {
       pp.next();
-      return { kind: "null" };
+      const subject = parseE(pp, losses);
+      pp.expect("with");
+      return parseMatchArms(pp, losses, subject, new Set());
+    }
+    if (pp.is("function")) {
+      pp.next();
+      return { kind: "lambda", params: [{ name: "__match" }],
+        body: parseMatchArms(pp, losses, { kind: "name", name: "__match" }, new Set()) };
+    }
+    if (pp.is("lazy")) {
+      pp.next();
+      losses.t1("ocaml/lazy", "lazy value lowered to eager value; deferred evaluation not preserved");
+      return parseAtom(pp, losses);
     }
     if (pp.is("if")) {
-      losses.t2("ocaml/if-expr", "if-expression in value position is native-only in this subset");
       pp.next();
       const cond = parseE(pp, losses);
       pp.expect("then");
       const then = parseE(pp, losses);
       let els: Expr = { kind: "null" };
       if (pp.match("else")) els = parseE(pp, losses);
-      void then; void els;
-      return cond;
+      return { kind: "ternary", cond, then, else: els };
     }
     if (pp.is("begin")) {
       pp.next();
@@ -547,8 +787,9 @@ function makeParser(source: string, losses: Losses): Parser {
       pp.expect("end");
       const last = body[body.length - 1];
       if (body.length === 1 && last?.kind === "expr") return last.expr;
-      losses.t2("ocaml/begin-expr", "begin/end block in value position is native-only in this subset");
-      return last?.kind === "expr" ? last.expr : { kind: "null" };
+      losses.t1("ocaml/begin-expr", "begin/end block lowered to immediately-invoked lambda");
+      return { kind: "call", callee: { kind: "lambda", params: [],
+        body: tailReturns([...body]) }, args: [] };
     }
     if (pp.is("!")) {
       pp.next();
@@ -597,8 +838,10 @@ function makeParser(source: string, losses: Losses): Parser {
       const entries: { key: Expr; value: Expr }[] = [];
       while (!pp.is("}") && !pp.eof()) {
         if (pp.peek().kind === "ident" && pp.peek(1).value === "with") {
-          losses.t2("ocaml/record-update", "{ r with ... } record update is native-only");
-          pp.next(); pp.next();
+          losses.t1("ocaml/record-update", "{ r with ... } lowered to spread map with overridden fields");
+          entries.push({ key: { kind: "string", value: "__spread" },
+            value: { kind: "name", name: pp.next().value } });
+          pp.next();
           continue;
         }
         const field = pp.ident();
@@ -616,12 +859,20 @@ function makeParser(source: string, losses: Losses): Parser {
         pp.next();
         callee = { kind: "member", object: callee, name: pp.next().value };
       }
-      if (!atomStart(pp)) return callee;
+      if (!atomStart(pp) && !pp.is("~") && !pp.is("?")) return callee;
       // xs.(i) / xs.[i] became xs[i]: adjacent [ is indexing, not an arg
       if (pp.is("[") && pp.peek().span.start === pp.toks[pp.pos - 1]!.span.end)
         return callee;
       const args: Expr[] = [];
-      while (atomStart(pp)) args.push(parseAtom(pp, losses));
+      while (atomStart(pp) || pp.is("~") || pp.is("?")) {
+        if (pp.is("~") || pp.is("?")) {
+          pp.next();
+          const label = pp.ident();
+          losses.t1("ocaml/labeled-arg", `labeled argument ~${label} positional-ised; label not in IR`);
+          if (pp.match(":")) args.push(parseAtom(pp, losses));
+          else args.push({ kind: "name", name: label }); // punning ~x
+        } else args.push(parseAtom(pp, losses));
+      }
       return applyCall(callee, args, losses, () => { someNoted = true; }, () => someNoted);
     }
     return null;
@@ -795,7 +1046,7 @@ function expr(e: Expr, env: Env, ctx: Ctx): string {
     case "interp":
       return "(" + (e.parts.map((x) => typeof x === "string"
         ? JSON.stringify(x) : show(x, env, ctx)).filter((s) => s !== '""').join(" ^ ") || '""') + ")";
-    case "array": return `[|${e.items.map(self).join("; ")}|]`;
+    case "array": return e.items.length ? `[|${e.items.map(self).join("; ")}|]` : "[| |]";
     case "map": {
       if (!e.entries.length) return "(Hashtbl.create 16)";
       const adds = e.entries.map(({ key, value }) =>
@@ -845,6 +1096,8 @@ function expr(e: Expr, env: Env, ctx: Ctx): string {
     }
     case "unary":
       return e.op === "!" ? `(not ${self(e.expr)})` : `(${e.op}${self(e.expr)})`;
+    case "ternary":
+      return `(if ${self(e.cond)} then ${self(e.then)} else ${self(e.else)})`;
     case "call": {
       if (e.callee.kind === "name") {
         const name = e.callee.name;
@@ -863,6 +1116,8 @@ function expr(e: Expr, env: Env, ctx: Ctx): string {
             return `(${f} ${args[0] ? self(args[0]) : "[||]"})`;
           }
           case "str": return show(args[0] ?? { kind: "string", value: "" }, env, ctx);
+          case "throw":
+            return `(raise (Failure ${args[0] ? self(args[0]) : '""'}))`;
           case "int": {
             const k = args[0] ? infer(args[0], env, ctx) : "unknown";
             const a = args[0] ? self(args[0]) : "0";
@@ -1216,6 +1471,16 @@ function loopExpr(s: Stmt, env: Env, ctx: Ctx): string {
     } else {
       core = `Array.iter (fun ${vName(s.name)} -> ${bodyE}) ${atom(s.iter, env, ctx)}`;
     }
+  } else if (s.kind === "forC" && s.init?.kind === "let" && s.init.init &&
+      s.cond?.kind === "binary" && s.cond.op === ">=" &&
+      s.cond.left.kind === "name" && s.cond.left.name === s.init.name &&
+      s.step?.kind === "assign" && s.step.op === "-=") {
+    body = s.body;
+    const inner = cloneEnv(env);
+    inner.declared.add(s.init.name);
+    inner.refs.delete(s.init.name);
+    core = `for ${vName(s.init.name)} = ${expr(s.init.init, env, ctx)} downto ` +
+      `${expr(s.cond.right, env, ctx)} do ${wrapCont(bodyExpr(body, inner, ctx, true))} done`;
   } else if (s.kind === "forC") {
     body = s.body;
     const inner = cloneEnv(env);
@@ -1244,9 +1509,65 @@ export const ocaml = definePreset({
       if (prev?.kind === "fn" && prev.name === "_main") prev.body.push(s);
       else decls.push({ kind: "fn", name: "_main", params: [], body: [s] });
     };
+    const processDecls = (untilEnd: boolean): void => {
     while (!p.eof()) {
       while (p.match(";;") || p.match(";")) { /* separators */ }
       if (p.eof()) break;
+      if (untilEnd && p.is("end")) { p.next(); return; }
+      if (p.is("module")) {
+        p.next();
+        if (p.match("type")) {
+          losses.t2("ocaml/module-type", "module types/signatures are native-only");
+          const nm = p.ident();
+          if (p.match("=")) { // sig ... end
+            let depth = 0;
+            while (!p.eof()) {
+              if (p.is("sig") || p.is("struct") || p.is("begin") || p.is("object")) depth++;
+              if (p.is("end")) { depth--; p.next(); if (depth <= 0) break; continue; }
+              p.next();
+            }
+          }
+          decls.push({ kind: "native", name: nm, source: `module type ${nm}` });
+          continue;
+        }
+        const modName = p.ident();
+        // functor params (X : S) -> native
+        if (p.is("(")) {
+          losses.t2("ocaml/functor", "functors are native-only");
+          let depth = 0;
+          while (!p.eof()) {
+            if (["struct", "sig", "begin", "object", "("].includes(p.peek().value)) depth++;
+            if (p.is("end") || p.is(")")) { depth--; p.next(); if (depth <= 0 && !p.is("=")) break; continue; }
+            p.next();
+          }
+          decls.push({ kind: "native", name: modName, source: `module ${modName} (functor)` });
+          continue;
+        }
+        p.expect("=");
+        if (p.match("struct")) {
+          losses.t1("ocaml/module", `module ${modName} flattened into top level; namespace and name collisions not preserved`);
+          processDecls(true);
+        } else {
+          losses.t1("ocaml/module", `module alias ${modName} dropped`);
+          while (!p.eof() && !p.is(";;") && !p.is("let") && !p.is("type") &&
+                 !p.is("module") && !p.is("open")) p.next();
+        }
+        continue;
+      }
+      if (p.is("class") || p.is("object") || p.is("external")) {
+        const kw = p.next().value;
+        losses.t2(`ocaml/${kw}`, `${kw} declarations are native-only`);
+        const nm = p.peek().kind === "ident" ? p.ident() : kw;
+        let depth = 0;
+        while (!p.eof()) {
+          if (["struct", "sig", "begin", "object", "class"].includes(p.peek().value)) depth++;
+          if (p.is("end")) { depth--; p.next(); if (depth <= 0) break; continue; }
+          if (depth === 0 && p.is(";;")) break;
+          p.next();
+        }
+        decls.push({ kind: "native", name: nm, source: `${kw} ${nm}` });
+        continue;
+      }
       if (p.is("open")) {
         p.next();
         let mod = p.ident();
@@ -1257,16 +1578,32 @@ export const ocaml = definePreset({
       if (p.is("exception")) {
         p.next();
         const name = p.ident();
-        if (!name.startsWith("Slop_"))
-          losses.t2("ocaml/exception", "exception declarations are native-only");
         if (p.match("of")) parseType(p, losses);
+        if (!name.startsWith("Slop_")) {
+          losses.t1("ocaml/exception", `exception ${name} lowered to string constant; raise/catch by identity not preserved`);
+          decls.push({ kind: "const", name, exported: true,
+            value: { kind: "string", value: name } });
+        }
         continue;
       }
       if (p.is("type")) {
         p.next();
-        if (p.is("'")) { // type 'a name = ...
-          losses.t2("ocaml/parametric-type", "parametric type declarations are native-only");
+        while (p.is("any") && p.peek(1).kind === "ident" &&
+               !["=", "of"].includes(p.peek(1).value)) {
+          // type 'a name (type var bridged to any in preprocess)
+          losses.t1("ocaml/parametric-type", "parametric type declaration lowered without type parameters");
+          p.next();
+          p.match(",");
+        }
+        while (p.is("'")) { // type 'a name = ...
+          losses.t1("ocaml/parametric-type", "parametric type declaration lowered without type parameters");
           p.next(); p.ident();
+          p.match(",");
+        }
+        if (p.match("(")) { // type ('a, 'b) name
+          losses.t1("ocaml/parametric-type", "parametric type declaration lowered without type parameters");
+          while (!p.is(")") && !p.eof()) p.next();
+          p.expect(")");
         }
         const name = capName(p.ident());
         p.expect("=");
@@ -1288,8 +1625,9 @@ export const ocaml = definePreset({
             p.match("|");
             variants.push(p.ident());
             if (p.match("of")) {
-              losses.t2("ocaml/variant-payload", "variant constructors with payloads are native-only");
+              losses.t1("ocaml/variant-payload", "variant constructor payload type dropped; enum case kept");
               parseType(p, losses);
+              while (p.match("*")) parseType(p, losses);
             }
             if (!p.is("|")) break;
           }
@@ -1319,6 +1657,8 @@ export const ocaml = definePreset({
       if (p.pos === before)
         throw new Error(`ocaml: unexpected "${p.peek().value}" line ${p.peek().span.line}`);
     }
+    };
+    processDecls(false);
     return { module: cleanup<Module>({ decls }), losses };
   },
   emit(module) {

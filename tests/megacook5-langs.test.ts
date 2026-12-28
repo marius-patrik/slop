@@ -223,3 +223,137 @@ describe("source lift: interface/enum values/multi-catch/async", () => {
     expect(findTry(module).catches).toHaveLength(2);
   });
 });
+
+// MEGACOOK6 langs deepen: constructs that were T2/crash/silent-drop now
+// lower T1 (named delta) or exactly; own emit -> relift stays T2-free.
+// Still-T2 constructs remain named refusals, never crashes.
+describe("MEGACOOK6 deepenings", () => {
+  const t1 = (l: { entries: { tier: string; construct: string }[] }) =>
+    l.entries.filter((e) => e.tier === "T1").map((e) => e.construct);
+  const liftOk = (lang: string, src: string, constructs: string[] = []) => {
+    const preset = getPreset(lang);
+    const { module, losses } = preset.lift(src);
+    expect(t2(losses)).toEqual([]);
+    for (const c of constructs) expect(t1(losses)).toContain(c);
+    const emitted = preset.emit(module);
+    expect(t2(preset.lift(emitted.code).losses)).toEqual([]);
+    return { module, losses, code: emitted.code };
+  };
+
+  test("typescript: type alias / #private / label / generator", () => {
+    liftOk("typescript",
+      "type ID = string | number;\ntype Point = { x: number; y: number };\n" +
+      "class C { #secret = 1; get() { return this.#secret; } }\n" +
+      "function* gen() { yield 1; }\n" +
+      "function f(xs: number[]) { outer: for (const x of xs) { break outer; } }",
+      ["typescript/union", "typescript/private-name", "typescript/label",
+       "typescript/generator"]);
+  });
+  test("python: semicolons / type alias / union", () => {
+    liftOk("python",
+      "x = 1; y = 2\ntype ID = int\ndef f(v: int | str):\n    a = 1; b = 2\n    return a + b\n",
+      ["python/union"]);
+  });
+  test("rust: tuple/struct/slice destructure + enumerate", () => {
+    liftOk("rust",
+      "fn f(xs: Vec<i32>) -> i32 {\n" +
+      "  let (a, mut b) = (1, 2);\n" +
+      "  let [first, ..rest] = xs;\n" +
+      "  let mut total = a + b + first;\n" +
+      "  for (i, v) in xs.iter().enumerate() { total += v; }\n" +
+      "  total\n}",
+      ["rust/destructure"]);
+  });
+  test("go: variadic spread + type switch", () => {
+    liftOk("go",
+      "package main\nfunc sum(xs ...int) int { return len(xs) }\n" +
+      "func f(xs []int, x interface{}) int {\n" +
+      "  n := sum(xs...)\n" +
+      "  switch v := x.(type) {\n" +
+      "  case int: return n + v\n" +
+      "  case string: return n\n" +
+      "  default: return 0\n  }\n}",
+      ["go/variadic-spread", "go/type-switch"]);
+  });
+  test("java: method references + empty interface", () => {
+    liftOk("java",
+      "interface Empty {}\nclass C {\n" +
+      "  int f(String s) { java.util.function.ToIntFunction<String> g = String::length; return g.applyAsInt(s); }\n}",
+      ["java/method-reference"]);
+  });
+  test("php: heredoc + spaceship", () => {
+    liftOk("php",
+      "<?php\n$s = <<<EOT\nhello $name\nEOT;\n" +
+      "function cmp($a, $b) { return $a <=> $b; }",
+      ["php/heredoc", "php/spaceship"]);
+  });
+  test("ruby: parallel assignment swap + splat", () => {
+    liftOk("ruby",
+      "a = 1\nb = 2\na, b = b, a\nfirst, *rest = [1, 2, 3]\n" +
+      "head, *mid, tail = [1, 2, 3, 4]\n");
+  });
+  test("dart: ternary/switch/collection/mixin/factory/pattern", () => {
+    liftOk("dart",
+      "mixin M { void hi() {} }\n" +
+      "class A with M { int x = 0; factory A.make() => A(); }\n" +
+      "int f(bool c) => c ? 1 : 2;\n" +
+      "void main() {\n  var ys = [1, 2];\n  var xs = [...ys, 3];\n" +
+      "  var (a, b) = (1, 2);\n" +
+      "  switch (a) { case 1: print(a); break; default: print(0); }\n}");
+  });
+  test("scala: match/placeholder/if-expr/for-guard/pattern", () => {
+    liftOk("scala",
+      "def f(x: Int): Int = x match { case 1 => 2; case n if n > 0 => n; case _ => 0 }\n" +
+      "val doubled = List(1, 2).map(_ * 2)\n" +
+      "val y = if (true) 1 else 2\n" +
+      "def g(): Int = { val (a, b) = (1, 2); a + b }");
+  });
+  test("perl: regex/subst/heredoc/bless/package/while-decl", () => {
+    liftOk("perl",
+      "package Foo;\nmy $x = \"abc123\";\n" +
+      "if ($x =~ /(\\d+)/) { print \"yes\\n\"; }\n" +
+      "$x =~ s/\\d+/N/g;\n" +
+      "sub new { my ($class) = @_; return bless {}, $class; }\n" +
+      "while (my $line = <STDIN>) { chomp $line; print $line; }",
+      ["perl/regex", "perl/bless", "perl/package", "perl/while-decl"]);
+    liftOk("perl", "my $s = <<EOF;\nhello $name\nEOF\nprint $s;",
+      ["perl/heredoc"]);
+  });
+  test("ocaml: match/function/cons/module/labeled/downto", () => {
+    liftOk("ocaml",
+      "let f x = match x with | 0 -> \"zero\" | n when n > 0 -> \"pos\" | _ -> \"neg\"\n" +
+      "let g = function | [] -> 0 | head :: tail -> head\n" +
+      "let xs = 1 :: 2 :: []\n" +
+      "module M = struct let double x = x * 2 end\n" +
+      "let greet ~name ~age = name\n" +
+      "let a = greet ~name:\"bob\" ~age:3\n" +
+      "let () = for i = 10 downto 1 do print_int i done",
+      ["ocaml/match", "ocaml/cons", "ocaml/module", "ocaml/labeled-arg",
+       "ocaml/downto"]);
+  });
+  test("c: switch fallthrough / ternary / union / variadic / fn-pointer", () => {
+    const { code } = liftOk("c",
+      "union U { int i; float f; };\n" +
+      "int f(int x) { switch (x) { case 1: x += 10; case 2: x += 1; break; default: x = 0; } return x > 0 ? x : 0; }\n" +
+      "int sum(int n, ...) { return n; }\n" +
+      "int apply(int (*cb)(int), int v) { return cb(v); }",
+      ["c/switch", "c/union", "c/variadic", "c/fn-pointer"]);
+    expect(code).toContain("...");
+  });
+
+  test("still T2, named, never crash", () => {
+    const cases: [string, string, string][] = [
+      ["rust", "fn f() -> Result<i32, String> { let x = g()?; Ok(x) }", "rust/result"],
+      ["go", "package main\nfunc main() { go f() }", "go/goroutine"],
+      ["dart", "void main() { var xs = [1]; xs..add(2); }", "dart/cascade"],
+      ["scala", "given ordering: Ordering[Int] = Ordering.Int", "scala/given"],
+      ["perl", "goto END; print 1; END: print 2;", "perl/goto"],
+      ["ocaml", "external foo : int -> int = \"foo\"", "ocaml/external"],
+      ["c", "int f(void) { goto end; end: return 1; }", "c/goto"],
+    ];
+    for (const [lang, src, construct] of cases) {
+      const { losses } = getPreset(lang).lift(src);
+      expect(t2(losses)).toContain(construct);
+    }
+  });
+});

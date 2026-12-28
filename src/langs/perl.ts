@@ -12,7 +12,7 @@ import { markerInfo } from "./megacook-shared";
 // operands), eq/ne -> ==/!= (emit restores eq/ne for string operands),
 // scalar(@xs)/length -> len, qw(...) -> string array.
 // Truthiness: undef/0/""/"0" falsy; schema "c-like" is closest ("0" delta).
-// Regex =~, bless/tie, goto, eval, here-docs, ternary, references: T2.
+// goto, eval-string, tie: T2. Regex/bless/heredoc/references: T1.
 
 const BARE_CALLS = ["print", "say", "die", "warn", "push", "pop", "shift",
   "unshift", "chomp", "return", "last", "next"];
@@ -27,6 +27,26 @@ const BUILTINS = new Set(["abs", "sqrt", "exp", "log", "sin", "cos", "atan2",
 /** Strip # comments (string-aware); rewrite "...$x..." interpolation to
  *  backtick templates the shared lexer understands; qw(a b) -> ["a","b"]. */
 function preprocess(src: string, losses: Losses): string {
+  // heredoc: <<EOF / <<~EOF / <<'EOF' ... EOF -> quoted string in place
+  src = src.replace(/<<(~)?(['"]?)([A-Za-z_]\w*)\2([^\n]*)\n([\s\S]*?)\n([ \t]*)\3(?=\n|;|$)/g,
+    (_m, squiggly: string, q: string, _tag: string, rest: string,
+     body: string, indentStr: string) => {
+      losses.t1("perl/heredoc", "heredoc lowered to quoted string");
+      let lines = body.split("\n");
+      if (squiggly) {
+        const indents = lines.filter((l) => l.trim())
+          .map((l) => l.match(/^[ \t]*/)![0].length);
+        const cut = indents.length ? Math.min(...indents) : 0;
+        lines = lines.map((l) => l.slice(cut));
+      } else if (indentStr)
+        lines = lines.map((l) => l.startsWith(indentStr) ? l.slice(indentStr.length) : l);
+      const text = lines.join("\n") + "\n";
+      const lit = q === "'"
+        ? text.split("$").map((part) => JSON.stringify(part)).join(' . "$" . ')
+        : '"' + text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+            .replace(/\n/g, "\\n") + '"';
+      return lit + rest;
+    });
   let out = "", i = 0;
   while (i < src.length) {
     const c = src[i]!;
@@ -61,6 +81,42 @@ function preprocess(src: string, losses: Losses): string {
       i = j + 1; continue;
     }
     if (c === "#") { while (i < src.length && src[i] !== "\n") i++; continue; }
+    if (c === "\\" && "$@%&".includes(src[i + 1] ?? "")) {
+      losses.t1("perl/reference", "explicit reference lowered to the referenced value; aliasing not preserved");
+      i++; continue;
+    }
+    {
+      const rest = src.slice(i);
+      const prevCh = i > 0 ? src[i - 1]! : " ";
+      const m = /^(s|tr|y|m|qr)\//.exec(rest);
+      if (m && !/[A-Za-z0-9_$]/.test(prevCh)) {
+        const kind = m[1]!;
+        let j = i + kind.length + 1;
+        const readPart = (): string | null => {
+          let part = "";
+          while (j < src.length && src[j] !== "/") {
+            if (src[j] === "\n") return null;
+            if (src[j] === "\\" && j + 1 < src.length) { part += src.slice(j, j + 2); j += 2; continue; }
+            part += src[j++];
+          }
+          if (j >= src.length) return null;
+          j++;
+          return part;
+        };
+        const first = readPart();
+        const second = first !== null && ["s", "tr", "y"].includes(kind) ? readPart() : "";
+        if (first !== null && second !== null) {
+          let flags = "";
+          while (j < src.length && /[a-z]/.test(src[j]!)) flags += src[j++];
+          losses.t1("perl/regex", "regex match/substitute lowered to regexMatch/replace; capture variables and regex flavour not preserved");
+          out += ["s", "tr", "y"].includes(kind)
+            ? `__subst(${JSON.stringify(first)}, ${JSON.stringify(second)}, ${JSON.stringify(flags)})`
+            : `__regex(${JSON.stringify(first)}, ${JSON.stringify(flags)})`;
+          i = j;
+          continue;
+        }
+      }
+    }
     if (c === "$" && /[A-Za-z_]/.test(src[i + 1] ?? "")) { i++; continue; } // $name -> name
     if (c === "$" && src[i + 1] === "@") { out += "__error"; i += 2; continue; } // $@ error var
     if (src.startsWith("qw", i) && !/[A-Za-z0-9_]/.test(src[i - 1] ?? " ") &&
@@ -76,12 +132,9 @@ function preprocess(src: string, losses: Losses): string {
     }
     out += c; i++;
   }
-  if (/=~|!~/.test(out)) losses.t2("perl/regex", "regex match/substitute =~ is native-only");
-  if (/\b(bless|tie|tied)\b/.test(out)) losses.t2("perl/bless", "bless/tie object system is native-only");
+  if (/\b(tie|tied)\b/.test(out)) losses.t2("perl/tie", "tie object system is native-only");
   if (/\bgoto\b/.test(out)) losses.t2("perl/goto", "goto is native-only");
   if (/\beval\s*[(\"]/.test(out)) losses.t2("perl/eval", "eval string/expr is native-only; eval {} is try");
-  if (/<<~?['"]?[A-Za-z_]/.test(out)) losses.t2("perl/heredoc", "here-docs are native-only in this subset");
-  if (/\\[$@%&]/.test(out)) losses.t2("perl/reference", "explicit references \\$x/\\@xs are native-only");
   if (/\b__(?:DATA|END)__\b/.test(out)) losses.t2("perl/data", "__DATA__/__END__ sections are native-only");
   return out;
 }
@@ -118,8 +171,12 @@ function perlToks(src: string, losses: Losses): Tok[] {
         eq: "==", ne: "!=", lt: "<", gt: ">", le: "<=", ge: ">=",
         and: "&&", or: "||", not: "!",
       };
-      if (t.value === "x" && out.length && /[)\]}"']$/.test(out[out.length - 1]!.value)) {
-        losses.t2("perl/repeat", "x repetition operator is native-only");
+      if (t.value === "x" && out.length &&
+          (["str", "num", "ident"].includes(out[out.length - 1]!.kind) ||
+           [")", "]"].includes(out[out.length - 1]!.value)) &&
+          (n?.kind === "num" || n?.value === "(") &&
+          !["my", "our", "return", "if", "while", "print", "say"].includes(out[out.length - 1]!.value)) {
+        losses.t1("perl/repeat", "x repetition operator lowered to *; string/list repetition semantics not preserved");
         out.push({ ...t, value: "*" }); continue;
       }
       if (map[t.value] && out.length && !["(", ",", "=", "==", "!=", "&&", "||", "return", "if", "while", "elsif", "unless", "until"].includes(out[out.length - 1]!.value)) {
@@ -131,15 +188,8 @@ function perlToks(src: string, losses: Losses): Tok[] {
     if (t.value === "//") { out.push({ ...t, value: "??" }); continue; } // defined-or
     if ((t.value === "=" || t.value === "!") && n?.value === "~" &&
         n.span.start === t.span.end) {
-      out.push({ ...t, value: t.value === "=" ? "==" : "!=" }); i++; continue;
-    }
-    if (t.value === "/" && out[out.length - 1]?.value === "==") {
-      // regex literal /pat/ after =~ -> string placeholder (T2 already noted)
-      let pat = "";
-      i++;
-      while (i < raw.length && raw[i]!.value !== "/") pat += raw[i++]!.value;
-      out.push({ ...t, kind: "str", value: pat });
-      continue;
+      out.push({ ...t, value: t.value === "=" ? "=~" : "!~",
+        span: { ...t.span, end: n.span.end } }); i++; continue;
     }
     out.push(t);
   }
@@ -153,6 +203,35 @@ const sameLine = (p: Parser, t: Tok) =>
 /** Expression plus Perl tails: a .. b range, bareword => pairs handled by caller. */
 function parseE(p: Parser, losses: Losses): Expr {
   let e = p.parseExpr();
+  if (p.is("=") && ["name", "member", "index"].includes(e.kind)) {
+    p.next();
+    e = { kind: "binary", op: "=", left: e, right: parseE(p, losses) };
+  }
+  if (p.is("=~") || p.is("!~")) {
+    const neg = p.next().value === "!~";
+    const rhs = p.parseExpr();
+    losses.t1("perl/regex", "regex match/substitute lowered to regexMatch/replace; capture variables and regex flavour not preserved");
+    if (rhs.kind === "call" && rhs.callee.kind === "name" &&
+        rhs.callee.name === "__subst") {
+      const [oldPat, newPat, flags] = rhs.args;
+      const replaced: Expr = { kind: "call",
+        callee: { kind: "member", object: e, name: "replace" },
+        args: [oldPat!, newPat!] };
+      return flags?.kind === "string" && flags.value.includes("r") ? replaced
+        : { kind: "binary", op: "=~s", left: e, right: replaced };
+    }
+    if ((rhs.kind === "call" && rhs.callee.kind === "name" &&
+         rhs.callee.name === "__regex") ||
+        (rhs.kind === "new" && rhs.callee.kind === "name" &&
+         rhs.callee.name === "RegExp")) {
+      const m: Expr = { kind: "call", callee: { kind: "name", name: "regexMatch" },
+        args: [e, rhs.args[0]!] };
+      return neg ? { kind: "unary", op: "!", expr: m } : m;
+    }
+    const m: Expr = { kind: "call", callee: { kind: "name", name: "regexMatch" },
+      args: [e, rhs] };
+    return neg ? { kind: "unary", op: "!", expr: m } : m;
+  }
   if (p.is("..")) {
     p.next();
     const to = p.parseExpr();
@@ -252,8 +331,12 @@ function parseSubBody(p: Parser, losses: Losses, name?: string):
   if (p.is("(")) { // signature sub f ($a, $b = 1) { }
     p.next();
     while (!p.is(")") && !p.eof()) {
-      if (p.is("@") || p.is("%")) { p.next(); losses.t2("perl/slurpy", "slurpy signature parameter is native-only"); }
-      params.push({ name: p.ident() });
+      let variadic = false;
+      if (p.is("@") || p.is("%")) {
+        p.next(); variadic = true;
+        losses.t1("perl/slurpy", "slurpy signature parameter bridged as variadic parameter");
+      }
+      params.push({ name: p.ident(), variadic: variadic || undefined });
       if (p.match("=")) params[params.length - 1]!.default = parseE(p, losses);
       if (!p.match(",")) break;
     }
@@ -323,7 +406,27 @@ function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
   }
   if (t.value === "while" || t.value === "until") {
     p.next(); p.expect("(");
-    const cond = parseE(p, losses); p.expect(")");
+    let cond: Expr;
+    if (["my", "our", "local"].includes(p.peek().value)) {
+      p.next();
+      const vname = p.ident();
+      scope.add(vname);
+      p.expect("=");
+      const init = parseE(p, losses);
+      losses.t1("perl/while-decl", "while (my $x = ...) lowered to assignment tested against undef");
+      cond = { kind: "binary", op: "!=",
+        left: { kind: "binary", op: "=", left: { kind: "name", name: vname }, right: init },
+        right: { kind: "null" } };
+    } else {
+      cond = parseE(p, losses);
+      if (p.is("=") && cond.kind === "name") {
+        p.next();
+        cond = { kind: "binary", op: "!=",
+          left: { kind: "binary", op: "=", left: cond, right: parseE(p, losses) },
+          right: { kind: "null" } };
+      }
+    }
+    p.expect(")");
     const body = parseBlock(p, losses, new Set(scope));
     const c = t.value === "until" ? { kind: "unary", op: "!", expr: cond } as Expr : cond;
     return { kind: "while", cond: c, body };
@@ -382,13 +485,13 @@ function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
       losses.t1("perl/multi-return", "list return lowered to an array");
     return modifier(p, losses, { kind: "return", value });
   }
-  if (t.value === "last") { p.next(); if (p.peek().kind === "ident") { losses.t2("perl/label", "labelled last/next is native-only"); p.next(); } return modifier(p, losses, { kind: "break" }); }
-  if (t.value === "next") { p.next(); if (p.peek().kind === "ident") { losses.t2("perl/label", "labelled last/next is native-only"); p.next(); } return modifier(p, losses, { kind: "continue" }); }
+  if (t.value === "last") { p.next(); if (p.peek().kind === "ident") { losses.t1("perl/label", "labelled last/next lowered to plain break/continue; outer-loop target not in IR"); p.next(); } return modifier(p, losses, { kind: "break" }); }
+  if (t.value === "next") { p.next(); if (p.peek().kind === "ident") { losses.t1("perl/label", "labelled last/next lowered to plain break/continue; outer-loop target not in IR"); p.next(); } return modifier(p, losses, { kind: "continue" }); }
   if (t.value === "redo") { p.next(); losses.t2("perl/redo", "redo is native-only"); return { kind: "comment", text: "slop T2 perl/redo" }; }
 
   if (["my", "our", "local", "state"].includes(t.value)) {
     const kw = p.next().value;
-    if (kw === "state") losses.t2("perl/state", "state variables are native-only");
+    if (kw === "state") losses.t1("perl/state", "state variable lowered to lexical let; persistence across calls not preserved");
     if (kw === "local") losses.t1("perl/local", "local (dynamic scope) lowered to lexical let");
     if (p.is("(")) { // my ($a, $b) = ...;
       p.next();
@@ -432,8 +535,37 @@ function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
     return modifier(p, losses, bareCall(name, args, losses));
   }
 
+  if (t.kind === "ident" && p.peek(1).value === ":" && p.peek(2).value !== ":") {
+    const label = p.ident();
+    p.expect(":");
+    losses.t2("perl/label", `label ${label}: is native-only (goto target)`);
+    return { kind: "comment", text: `slop: label ${label}` };
+  }
+  if (t.value === "package") {
+    p.next();
+    let mod = p.ident();
+    while (p.match("::")) mod += "::" + p.ident();
+    p.match(";");
+    losses.t1("perl/package", `package ${mod} dropped; module namespace not modelled`);
+    return { kind: "comment", text: `slop: package ${mod}` };
+  }
   // expression / assignment
   const first = p.is("(") ? parseList(p, losses) : parseE(p, losses);
+  if (first.kind === "binary" && ["=", "+=", "-=", "*=", "/="].includes(first.op))
+    return modifier(p, losses, { kind: "assign", target: first.left, op: first.op, value: first.right });
+  if (first.kind === "binary" && first.op === "=~s")
+    return modifier(p, losses, { kind: "assign", target: first.left, op: "=", value: first.right });
+  if (first.kind === "call" && first.callee.kind === "name" &&
+      first.callee.name === "__subst") {
+    // bare s/old/new/ applies to $_
+    const [oldPat, newPat] = first.args;
+    losses.t1("perl/regex", "bare substitution on $_ lowered to replace assignment");
+    return modifier(p, losses, { kind: "assign",
+      target: { kind: "name", name: "_" }, op: "=",
+      value: { kind: "call",
+        callee: { kind: "member", object: { kind: "name", name: "_" }, name: "replace" },
+        args: [oldPat!, newPat!] } });
+  }
   if (["=", "+=", "-=", "*=", "/=", "%=", "**="].includes(p.peek().value)) {
     const op = p.next().value;
     const value = p.is("(") ? parseList(p, losses) : parseE(p, losses);
@@ -509,6 +641,26 @@ function makeParser(source: string, losses: Losses): Parser {
       if (pp.peek().kind === "ident") pp.next();
       const { params, body } = parseSubBody(pp, losses);
       return { kind: "lambda", params, body };
+    }
+    if (pp.is("bless")) {
+      pp.next();
+      const obj = parseE(pp, losses);
+      if (pp.match(",")) parseE(pp, losses); // class name dropped
+      losses.t1("perl/bless", "bless lowered to plain hashref; class/method dispatch not in IR");
+      return obj;
+    }
+    if (pp.is("<") && pp.peek(1).kind === "ident" && pp.peek(2).value === ">") {
+      pp.next();
+      const handle = pp.ident();
+      pp.expect(">");
+      losses.t1("perl/diamond", `<${handle}> lowered to readline(${handle})`);
+      return { kind: "call", callee: { kind: "name", name: "readline" },
+        args: [{ kind: "name", name: handle }] };
+    }
+    if (pp.is("<") && pp.peek(1).value === ">") {
+      pp.next(); pp.next();
+      losses.t1("perl/diamond", "<> lowered to readline()");
+      return { kind: "call", callee: { kind: "name", name: "readline" }, args: [] };
     }
     if (pp.is("{")) { // hashref { k => v } (block context handled by stmt parser)
       pp.next();
@@ -618,6 +770,12 @@ function expr(e: Expr, ctx: Ctx): string {
           case "int": return `int(${args[0] ?? "0"})`;
           case "float": return `(0 + (${args[0] ?? "0"}))`;
           case "bool": return `((${args[0] ?? "undef"}) ? 1 : 0)`;
+          case "regexMatch": {
+            const pat = e.args[1]?.kind === "string" ? e.args[1].value : null;
+            return pat !== null
+              ? `(${args[0]} =~ /${pat.replace(/\//g, "\\/")}/)`
+              : `(${args[0]} =~ ${args[1]})`;
+          }
           case "range": {
             const [a, b] = e.args;
             if (a && b) return `[(${self(a)}) .. ((${self(b)}) - 1)]`;
@@ -630,6 +788,12 @@ function expr(e: Expr, ctx: Ctx): string {
               return `${e.callee.name}(${args.join(", ")})`;
             return `$${e.callee.name}->(${args.join(", ")})`;
         }
+      }
+      if (e.callee.kind === "member" && e.callee.name === "replace" &&
+          e.args[0]?.kind === "string" && e.args[1]?.kind === "string") {
+        const oldPat = e.args[0].value.replace(/\//g, "\\/");
+        const newPat = e.args[1].value.replace(/\//g, "\\/");
+        return `(${self(e.callee.object)} =~ s/${oldPat}/${newPat}/gr)`;
       }
       if (e.callee.kind === "member")
         return `${self(e.callee.object)}->${e.callee.name}(${args.join(", ")})`;

@@ -309,14 +309,10 @@ describe("cross-language", () => {
 });
 
 describe("T2 refusals (native-only, never silent/crash)", () => {
+  // MEGACOOK6: mixin/extension/collection-spread/ternary/switch now
+  // lower T1 (see tests/megacook5-langs.test.ts); cascade stays T2.
   const dartT2: [string, string][] = [
-    ["mixin M { void hi() {} }", "dart/mixin"],
-    ["class A with M { int x; }", "dart/mixin"],
     ["void main() { var xs = [1]; xs..add(2)..add(3); }", "dart/cascade"],
-    ["extension E on String { int twice() => 2; }", "dart/extension"],
-    ["void main() { var ys = [1]; var xs = [...ys, 2]; }", "dart/collection-spread"],
-    ["int f(bool c) => c ? 1 : 2;", "dart/ternary"],
-    ["void main() { switch (1) { case 1: print(1); break; default: print(0); } }", "dart/switch"],
   ];
   for (const [src, construct] of dartT2) {
     test(`dart refuses ${construct}`, () => {
@@ -330,10 +326,7 @@ describe("T2 refusals (native-only, never silent/crash)", () => {
     ["given ordering: Ordering[Int] = Ordering.Int", "scala/given"],
     ["implicit val x: Int = 1", "scala/implicit"],
     ["inline def f(x: Int): Int = x + 1", "scala/inline"],
-    ["def f(x: Int): Int = x match { case 1 => 2; case _ => 0 }", "scala/match"],
-    ["def f(): Int = { val (a, b) = (1, 2); a }", "scala/pattern"],
-    ["val f = List(1, 2).map(_ + 1)", "scala/placeholder"],
-    ["val x = if (true) 1 else 2", "scala/if-expr"],
+    // MEGACOOK6: match/pattern/placeholder/if-expr now lower T1.
     ["def f[T: Ordering](x: T): T = x", "scala/context-bound"],
     ["def f(x: Int)(using y: Int): Int = x + y", "scala/using"],
     ["extension (s: String) def twice: String = s + s", "scala/extension"],
@@ -371,10 +364,10 @@ describe("T2 refusals (native-only, never silent/crash)", () => {
 
   test("allowLossy emits with the T2 entries kept", () => {
     const r = translate(
-      "mixin M { void hi() {} }", "dart", "python",
+      "void main() { var xs = [1]; xs..add(2)..add(3); }", "dart", "python",
       { allowLossy: true });
     expect(r.report.tier).toBe("T2");
-    expect(r.report.entries.map((e) => e.construct)).toContain("dart/mixin");
+    expect(r.report.entries.map((e) => e.construct)).toContain("dart/cascade");
 
     const s = translate(
       "given ordering: Ordering[Int] = Ordering.Int", "scala", "python",

@@ -8,6 +8,23 @@ import { canonicalizeMethods, fixAppendStmts, exprStr, indent, isSpread, isSprea
 
 export function parseTsType(p: Parser, losses: Losses): Type {
   let t: Type;
+  if (p.is("{")) { // object type in type position: fields not in Type IR
+    let depth = 0;
+    do { const v = p.next().value; if (v === "{") depth++; else if (v === "}") depth--; }
+    while (depth > 0 && !p.eof());
+    losses.t1("typescript/object-type", "object type lowered to map<string, any>; field types dropped");
+    t = T.map(T.string, T.any);
+  } else if (p.is("[")) { // tuple type -> array of first/any
+    p.next(); const first = p.is("]") ? T.any : parseTsType(p, losses);
+    while (p.match(",")) parseTsType(p, losses);
+    p.expect("]");
+    losses.t1("typescript/tuple-type", "tuple type lowered to array; arity/positions dropped");
+    t = T.array(first);
+  } else if (p.peek().kind === "string" || p.peek().kind === "number") {
+    const lit = p.next();
+    losses.t1("typescript/literal-type", `literal type ${lit.value} lowered to its base type`);
+    t = lit.kind === "string" ? T.string : T.float;
+  } else {
   const name = p.next().value;
   switch (name) {
     case "number": t = T.float; break;
@@ -25,11 +42,16 @@ export function parseTsType(p: Parser, losses: Losses): Type {
       if (p.match("<")) { const args = [parseTsType(p, losses)]; while (p.match(",")) args.push(parseTsType(p, losses)); p.expect(">"); t = T.named(name, args); }
       else t = T.named(name);
   }
+  }
   while (p.match("[")) { p.expect("]"); t = T.array(t); }
-  if (p.match("|")) { // union: null|undefined -> option, else any+T1
-    const other = p.next().value;
-    if (other === "null" || other === "undefined") t = T.option(t);
-    else { losses.t1("typescript/union", `union with ${other} lowered to any`); t = T.any; }
+  for (;;) {
+    if (p.match("|")) { // union: null|undefined -> option, else any+T1
+      if (p.is("null") || p.is("undefined")) { p.next(); if (t.kind !== "any") t = T.option(t); }
+      else { parseTsType(p, losses); losses.t1("typescript/union", "union type lowered to any"); t = T.any; }
+    } else if (p.match("&")) {
+      parseTsType(p, losses);
+      losses.t1("typescript/intersection", "intersection type lowered to first member");
+    } else break;
   }
   return t;
 }
@@ -393,7 +415,19 @@ export function parseStmt(p: Parser, losses: Losses): Stmt | Stmt[] | null {
           : { kind: "expr", expr: stepExpr } : undefined;
     return { kind: "forC", init, cond, step, body: p.is("{") ? parseBlock(p, losses) : one(p, losses) };
   }
-  if (t.value === "break" || t.value === "continue") { p.next(); p.match(";"); return { kind: t.value }; }
+  if (t.value === "break" || t.value === "continue") {
+    p.next();
+    if (p.peek().kind === "ident" && p.peek().span.line === t.span.line) {
+      losses.t1("typescript/label", `${t.value} ${p.next().value} lowered to plain ${t.value}; outer-loop target not in IR`);
+    }
+    p.match(";"); return { kind: t.value };
+  }
+  if (t.kind === "ident" && p.peek(1).value === ":" &&
+      !["case", "default"].includes(t.value)) { // label: stmt
+    p.next(); p.next();
+    losses.t1("typescript/label", `label ${t.value} dropped; break/continue to it lowered to plain break/continue`);
+    return parseStmt(p, losses);
+  }
   if (t.value === "throw") { p.next(); const v = p.parseExpr(); p.match(";"); return { kind: "throw", value: v }; }
   if (t.value === "try") {
     p.next();
@@ -450,10 +484,16 @@ function parseClass(p: Parser, losses: Losses, exported: boolean): Decl {
            "let", "var", "func", "function", "fun", "final", "open", "internal"].includes(p.peek().value)) p.next();
       else if (p.is("static")) { p.next(); isStatic = true; }
       else if (p.is("async")) { p.next(); isAsync = true; }
-      else if (p.is("get") || p.is("set")) { losses.t1("typescript/accessor", `${p.next().value} accessor lowered to plain method`); }
+      else if ((p.is("get") || p.is("set")) && p.peek(1).value !== "(") { losses.t1("typescript/accessor", `${p.next().value} accessor lowered to plain method`); }
       else break;
     }
     if (p.is("}")) break;
+    if (isStatic && p.is("{")) { // static initialization block
+      losses.t1("typescript/static-block", "static block lowered to static method __static_init; run timing differs");
+      methods.push({ name: "__static_init", params: [], body: parseBlock(p, losses), static: true });
+      continue;
+    }
+    if (p.match("*")) losses.t1("typescript/generator", "generator method lowered to plain method; yield lowered to yield() call");
     const rawName = p.ident();
     const mname = rawName === "init" ? "constructor" : rawName;
     const mTypeParams = parseTypeParams(p, losses);
@@ -484,11 +524,44 @@ export const typescript = definePreset({
   semantics: { intOverflow: "float53", division: "float", truthiness: "c-like", null: "null", string: "utf16", async: "promise", memory: "gc" },
   lift(source) {
     const losses = new Losses();
+    // #private names -> _private (string/comment aware); privacy is T1.
+    {
+      let out = "", i = 0, quote: string | null = null, replaced = false;
+      while (i < source.length) {
+        const c = source[i]!;
+        if (quote) {
+          out += c;
+          if (c === "\\" && i + 1 < source.length) { out += source[i + 1]; i += 2; continue; }
+          if (c === quote) quote = null;
+          i++; continue;
+        }
+        if (c === '"' || c === "'" || c === "`") { quote = c; out += c; i++; continue; }
+        if (c === "/" && source[i + 1] === "/") {
+          while (i < source.length && source[i] !== "\n") out += source[i++];
+          continue;
+        }
+        if (c === "#" && /[A-Za-z_$]/.test(source[i + 1] ?? "")) {
+          out += "_"; i++; replaced = true; continue;
+        }
+        out += c; i++;
+      }
+      if (replaced) losses.t1("typescript/private-name", "#private name lowered to _private; hard privacy not in IR");
+      source = out;
+    }
     const p = new Parser(lex(source), "typescript");
     p.keywords = { true: { kind: "bool", value: true }, false: { kind: "bool", value: false }, null: { kind: "null" }, undefined: { kind: "null" } };
     p.opMap = { "===": "==", "!==": "!=" };
     p.ternary = true; p.coalesce = true; p.bitwise = true; p.spread = true;
     p.primaryHook = (pp) => {
+      if (pp.is("yield")) {
+        pp.next();
+        const from = pp.match("*");
+        losses.t1(from ? "typescript/yield-from" : "typescript/yield",
+          "yield lowered to yield() call; generator semantics not in IR");
+        const arg = pp.is(";") || pp.is(")") || pp.is("}") || pp.is(",")
+          ? { kind: "null" } as Expr : pp.parseExpr();
+        return { kind: "call", callee: { kind: "name", name: "yield" }, args: [arg] };
+      }
       if (pp.is("typeof") || pp.is("void") || pp.is("delete")) {
         const op = pp.next().value;
         return { kind: "unary", op, expr: pp.parseUnary() };
@@ -588,15 +661,24 @@ export const typescript = definePreset({
         decls.push(parseClass(p, losses, exported));
       } else if (p.is("function") || (p.is("async") && p.peek(1).value === "function")) {
         const isAsync = p.match("async"); p.expect("function");
+        if (p.match("*")) losses.t1("typescript/generator", "generator function lowered to plain function; yield lowered to yield() call");
         const name = p.ident();
         const typeParams = parseTypeParams(p, losses);
         const params = parseParams(p, losses);
         const ret0 = p.match(":") ? parseTsType(p, losses) : undefined;
         const ret = isAsync ? unwrapPromise(ret0) : ret0;
         decls.push({ kind: "fn", name, params, ret, body: parseBlock(p, losses), async: isAsync, exported, typeParams });
-      } else if (p.is("interface") || (p.is("type") && p.peek(2).value === "{")) {
+      } else if (p.is("interface") ||
+          (p.is("type") && p.peek(1).kind === "ident" &&
+           ["=", "<", "extends"].includes(p.peek(2).value))) {
         const isIface = p.is("interface");
         p.next(); const name = p.ident(); parseTypeParams(p, losses); p.match("=");
+        if (!isIface && !p.is("{")) { // type ID = string | number / type Fn = ...
+          const type = parseTsType(p, losses);
+          p.match(";");
+          decls.push({ kind: "alias", name, type });
+          continue;
+        }
         let ext: string | undefined;
         if (p.match("extends")) { ext = p.ident(); parseTypeParams(p, losses);
           while (p.match(",")) { p.ident(); parseTypeParams(p, losses);
