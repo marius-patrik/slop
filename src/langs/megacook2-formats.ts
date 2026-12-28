@@ -9424,6 +9424,25 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
   (decls, losses) => {
     const out: string[] = [];
     const noteE = once(losses);
+    // Vars holding a map/dict value: string-index on them is dict
+    // get/set, not Tcl array syntax a(k) (mixing them crashes: the
+    // dict value is not an array variable).
+    const dictVars = new Set<string>();
+    const scanDict = (x: unknown): void => {
+      if (Array.isArray(x)) { x.forEach(scanDict); return; }
+      if (!x || typeof x !== "object") return;
+      const o = x as Record<string, unknown>;
+      const val = (o.init ?? o.value) as { kind?: string } | undefined;
+      if (val?.kind === "map") {
+        if (o.kind === "let" && typeof o.name === "string")
+          dictVars.add(o.name);
+        const t = o.target as { kind?: string; name?: string } | undefined;
+        if (o.kind === "assign" && t?.kind === "name" && t.name)
+          dictVars.add(t.name);
+      }
+      Object.values(o).forEach(scanDict);
+    };
+    scanDict(decls);
     const escQuoted = (s: string): string =>
       s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
         .replace(/\$/g, "\\$").replace(/\[/g, "\\[")
@@ -9569,6 +9588,9 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           return '""';
         }
         case "index": {
+          if (e.object.kind === "name" && e.index.kind === "string" &&
+              dictVars.has(e.object.name))
+            return `[dict get $${e.object.name} ${arg(e.index)}]`;
           if (e.object.kind === "name" && e.index.kind === "string")
             return `$${e.object.name}(${e.index.value})`;
           if (e.index.kind === "string")
@@ -9602,6 +9624,10 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           const value = s.kind === "let" ? s.init : s.value;
           if (s.kind === "assign" && s.target.kind === "index") {
             const t = s.target;
+            if (t.object.kind === "name" && t.index.kind === "string" &&
+                dictVars.has(t.object.name))
+              return [`${pad}dict set ${t.object.name} ${arg(t.index)} ` +
+                `${value ? arg(value) : '""'}`];
             if (t.object.kind === "name" && t.index.kind === "string")
               return [`${pad}set ${t.object.name}(${t.index.value}) ` +
                 `${value ? arg(value) : '""'}`];

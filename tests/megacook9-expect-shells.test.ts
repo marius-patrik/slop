@@ -133,7 +133,7 @@ describe("expect values: dict/list/string/expr", () => {
     expect(ts.code).toContain("d.a");
     expect(ts.code).toContain('xs.join(",")');
     expect(ts.code).toContain('s.split(",")');
-    expect(ts.code).toContain("[...xs].sort()");
+    expect(ts.code).toContain("[...xs].sort((__a, __b) =>"); // comparator: JS default sort is lexicographic
     expect(ts.code).toContain('x.startsWith("h")');
     const back = roundtrip(src, "expect");
     expect(back).toContain("[dict create");
