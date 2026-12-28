@@ -1,29 +1,56 @@
 # slop Rust SDK spike
 
-Std-only Rust (no external crates, no network) function registry +
-JSON-lines stdio server, plus a TypeScript bridge (`sdk/src/rust-bridge.ts`).
+Declare a Rust function once with `#[slop::function]`; the proc-macro
+generates its signature metadata and its JSON dispatch. A registry +
+JSON-lines stdio server exposes them, plus a TypeScript bridge
+(`sdk/src/rust-bridge.ts`).
 
-> **Not compiled on the authoring VM:** `cargo`/`rustc` are absent there, so
-> the Rust below is carefully written std Rust with unit tests included, but
-> it has **not** been compiled or run. The TypeScript bridge is tested
-> (`bun test sdk/tests/rust-bridge.test.ts`) against an inline Bun JSON-lines
-> server speaking the same protocol. First step on a machine with Rust:
-> run the `cargo test` commands below and fix anything the compiler flags.
+> **Compiled + tested 2026-12-28 on the desktop** (cargo/rustc 1.97.1,
+> `--offline`, syn 2.0.119 / quote 1.0.47 / proc-macro2 1.0.107 from the
+> local cargo cache): `slop-sdk` 7 unit + 5 macro integration tests,
+> `counter-server` 3 tests, all passing, and the counter binary smoke-run
+> over JSON-lines (manifest / increment / add / unknown / missing param).
+> The authoring VM and Mac still have no usable cargo (VM: absent; Mac:
+> SSH host-key failure), so this is desktop evidence only. First build on
+> a fresh machine needs network (or a warm cargo cache) for
+> syn/quote/proc-macro2 — the runtime crates themselves are std-only.
 
 ## Layout
 
-- `slop/` — crate `slop-sdk` (edition 2021, zero dependencies)
+- `slop-macros/` — proc-macro crate (syn + quote). `#[slop::function]`
+  on a free fn or a method generates:
+  - `<NAME>_SLOP_DEF: FunctionDef` — name, description, and per-param
+    `{name, kind, required}` read off the signature (`Option<T>` params
+    are not required);
+  - `<name>_slop_dispatch(params: &Json) -> Result<Json, String>` —
+    extracts/validates params (`missing required param: x`,
+    `invalid param: x (expected number)`), calls the fn, converts the
+    return. On a method both are associated items, state stays in `self`.
+- `slop/` — crate `slop-sdk` (edition 2021)
   - `src/json.rs` — minimal JSON value (`Null`/`Bool`/`Int(i64)`/`Num(f64)`/
     `Str`/`Arr`/`Obj`), parser + serializer, std-only.
-  - `src/lib.rs` — `Registry`, `FunctionDef`, `ParamDef`, the
-    `slop_function!` registration macro, `dispatch`, and `serve_stdio`.
+  - `src/lib.rs` — `Registry`, `FunctionDef`, `ParamDef`, `dispatch`,
+    `serve_stdio`, the `FromJson`/`IntoJson` conversion traits, the legacy
+    declarative `slop_function!` registration macro, and the re-export
+    that makes `#[slop_sdk::function]` (alias `#[slop::function]`) work.
 - `counter/` — example binary crate `counter-server`, depends on
-  `../slop` by path. Stateful counter kept in the handler closure.
+  `../slop` by path. Every function is one `#[slop::function]` method.
+
+Supported macro types — params: `i64`, `i32`, `u64`, `u32`, `usize`,
+`f64`, `bool`, `String`, `&str`, `Json`, `Option<T>` of those; returns:
+`()`, those, `Option<T>`, `Result<T, String>`. Anything else (incl.
+async/unsafe/const/generic fns) is a compile error naming the supported
+set. Attribute args: `name = "..."` (default: fn name),
+`description = "..."` (default: first doc-comment line).
+
+Honest limits: registration + the method-name match are still hand wiring
+(no auto-registry; that wants an impl-level macro or inventory), and
+generated code refers to `::slop_sdk`, so renaming that dependency breaks
+expansion.
 
 ## Build / test / run
 
 ```sh
-# unit tests (json roundtrip, dispatch, counter add/reset/unknown)
 cargo test --manifest-path sdk/rust/slop/Cargo.toml
 cargo test --manifest-path sdk/rust/counter/Cargo.toml
 
@@ -59,30 +86,47 @@ Counter functions: `counter_increment{amount?}` (default 1),
 ## Defining a server
 
 ```rust
-use slop_sdk::{serve_stdio, slop_function, Handler, Json, Registry};
+use slop_sdk as slop;
+use slop_sdk::{serve_stdio, Handler, Json, Registry};
+
+#[derive(Default)]
+struct Counter { count: i64 }
+
+impl Counter {
+    #[slop::function(name = "counter_add", description = "Add amount to the count")]
+    fn add(&mut self, amount: i64) -> Json {
+        self.count += amount;
+        Json::obj(vec![("count".to_string(), Json::Int(self.count))])
+    }
+
+    #[slop::function(name = "counter_get", description = "Return the current count")]
+    fn get(&self) -> Json {
+        Json::obj(vec![("count".to_string(), Json::Int(self.count))])
+    }
+
+    fn handle(&mut self, method: &str, params: &Json) -> Result<Json, String> {
+        match method {
+            "counter_add" => self.add_slop_dispatch(params),
+            "counter_get" => self.get_slop_dispatch(params),
+            other => Err(format!("unknown method: {other}")),
+        }
+    }
+}
 
 let mut registry = Registry::new();
-slop_function!(registry, "counter_add", "Add amount to the count",
-               [("amount", "number", true)]);
-slop_function!(registry, "counter_get", "Return the current count");
+registry.register(Counter::ADD_SLOP_DEF);
+registry.register(Counter::GET_SLOP_DEF);
 
-let mut count: i64 = 0;
-let mut handler: Handler = Box::new(move |method, params| match method {
-    "counter_add" => {
-        let amount = params.get("amount").and_then(Json::as_i64)
-            .ok_or_else(|| "missing required param: amount".to_string())?;
-        count += amount;
-        Ok(Json::obj(vec![("count".to_string(), Json::Int(count))]))
-    }
-    "counter_get" => Ok(Json::obj(vec![("count".to_string(), Json::Int(count))])),
-    other => Err(format!("unknown method: {other}")),
-});
-
+let mut counter = Counter::default();
+let mut handler: Handler =
+    Box::new(move |method, params| counter.handle(method, params));
 serve_stdio(&registry, &mut *handler).expect("serve_stdio");
 ```
 
 Handler type: `Box<dyn FnMut(&str, &Json) -> Result<Json, String>>` —
-state lives in the closure.
+state lives in the closure (here, the `Counter` it owns). The full
+example is `counter/src/main.rs`; macro behaviour is pinned by
+`slop/tests/function_macro.rs`.
 
 ## TypeScript bridge
 
