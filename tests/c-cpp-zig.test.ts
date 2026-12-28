@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { translate, tryTranslate, getPreset } from "../src/index";
+import { translate, tryTranslate, getPreset, verifyTranslation, CORPUS } from "../src/index";
 
 const C_SRC = `#include <stdio.h>
 #define MAX 100
@@ -301,5 +301,149 @@ describe.skipIf(!cxx)("emitted C++ compiles and runs", () => {
   test("Python -> C++ program", async () => {
     const out = await compileRun(cxx!, "prog.cpp", translate(PY_SRC, "python", "cpp").code);
     expect(out).toBe("total=10\n11\n");
+  });
+});
+
+// Regression: differential corpus found print(stringFn()) emitted %lld
+// (pointer printed as a number) and array parameters lost their length
+// (sizeof on a decayed pointer). Emit now tracks IR types + array
+// lengths; unknown lengths / unprintable values are T2, never guessed.
+const STR_PY = `def greet(name: str) -> str:
+    msg = "hi " + name
+    return msg
+s = greet("patrik")
+print(s)
+print(len(s))
+print(f"{greet("a")} / {greet("b")}")
+print(greet("x") == "hi x")
+`;
+
+const ARR_PY = `def count_even(xs: list[int]) -> int:
+    n = 0
+    for x in xs:
+        if x % 2 == 0:
+            n += 1
+    return n
+def twice(xs: list[int]) -> int:
+    return count_even(xs) * 2
+nums = [3, 8, 15, 16, 23, 42]
+print(count_even(nums))
+print(twice(nums))
+print(count_even([5, 6, 7]))
+print(len(nums))
+nums = [10, 20]
+print(count_even(nums))
+print(len(nums))
+`;
+
+const NESTED_PY = `def row_total(grid: list[list[int]]) -> int:
+    n = 0
+    for row in grid:
+        for v in row:
+            n += v
+    return n
+def show(words: list[str]) -> int:
+    for w in words:
+        print(w)
+    return len(words)
+grid = [[1, 2], [3, 4, 5]]
+print(row_total(grid))
+print(row_total([[7], [8, 9]]))
+print(show(["a", "bb"]))
+for row in grid:
+    print(len(row))
+`;
+
+describe("C string/array type tracking (emitted code)", () => {
+  test("print of string-returning call / string var is %s, not %lld", () => {
+    const r = translate(STR_PY, "python", "c");
+    expect(r.code).toContain('printf("%s\\n", (s));');
+    expect(r.code).toContain('printf("%s / %s\\n", (greet("a")), (greet("b")));');
+    expect(r.code).not.toContain("(long long)(greet");
+    expect(r.code).toContain("strcmp(greet(\"x\"), \"hi x\")");
+  });
+  test("interp of string parameter is %s", () => {
+    const r = translate(
+      'export function greet(name: string): string { return `hello ${name}`; }\nconsole.log(greet("slop"));',
+      "typescript", "c");
+    expect(r.code).toContain('"hello %s"');
+    expect(r.code).toContain('printf("%s\\n", (greet("slop")));');
+  });
+  test("array parameter carries hidden length, call sites fill it", () => {
+    const r = translate(ARR_PY, "python", "c");
+    expect(r.code).toContain("long long count_even(long long xs[], long long xs_len) {");
+    expect(r.code).toContain("count_even(nums, nums_len)");
+    expect(r.code).toContain("count_even(xs, xs_len)"); // forwarded parameter
+    expect(r.code).toContain("count_even((long long[]){5, 6, 7}, 3)"); // literal
+    expect(r.code).not.toContain("sizeof(xs)");
+    expect(r.report.entries.some((e) => e.construct === "c/array-param")).toBe(true);
+  });
+  test("C++ array parameter stays std::vector, no hidden length", () => {
+    const r = translate(ARR_PY, "python", "cpp");
+    expect(r.code).toContain("std::vector<long long> xs");
+    expect(r.code).not.toContain("xs_len");
+  });
+  test("C array-parameter round-trip is second-cycle stable", () => {
+    const src = `#include <stdio.h>
+long long total(long long xs[]) {
+  long long n = 0;
+  for (long long i = 0; i < 3; i++) { n += xs[i]; }
+  return n;
+}
+int main(void) {
+  long long nums[] = {1, 2, 3};
+  printf("%lld\\n", total(nums));
+  return 0;
+}
+`;
+    const once = translate(src, "c", "c");
+    expect(once.code).toContain("long long total(long long xs[], long long xs_len) {");
+    expect(once.code).toContain("total(nums, nums_len)");
+    const twice = translate(once.code, "c", "c");
+    expect(twice.code).toBe(once.code);
+    expect(twice.irHash).toBe(once.irHash);
+  });
+});
+
+describe("C unknown length / unprintable value: T2 refusal", () => {
+  const cases: [string, string][] = [
+    ["def make() -> list[int]:\n    return [1, 2]\nfor x in make():\n    print(x)\n",
+      "c/array-length"],
+    ["def make() -> list[int]:\n    return [1, 2]\ndef total(xs: list[int]) -> int:\n    return len(xs)\nprint(total(make()))\n",
+      "c/array-length"],
+    ["def f(xs):\n    for x in xs:\n        print(x)\nf([1, 2])\n", "c/array-length"],
+    ["xs = [1, 2]\nprint(xs)\n", "c/print-unsupported"],
+    ['for ch in "abc":\n    print(ch)\n', "c/for-each-string"],
+  ];
+  for (const [src, construct] of cases) {
+    test(`${construct} refused`, () => {
+      const r = tryTranslate(src, "python", "c");
+      expect("refused" in r && r.refused).toBe(true);
+      if ("refused" in r)
+        expect(r.report.entries.some(
+          (e) => e.tier === "T2" && e.construct === construct)).toBe(true);
+    });
+  }
+});
+
+describe.skipIf(!cc)("C string/array differential (compile + run)", () => {
+  test("string fn/var/concat/interp/eq/len", async () => {
+    const out = await compileRun(cc!, "prog.c", translate(STR_PY, "python", "c").code);
+    expect(out).toBe("hi patrik\n9\nhi a / hi b\n1\n");
+  });
+  test("array param length: local, forwarded, literal, len, rebind", async () => {
+    const out = await compileRun(cc!, "prog.c", translate(ARR_PY, "python", "c").code);
+    expect(out).toBe("3\n6\n1\n6\n2\n2\n");
+  });
+  test("nested arrays + string array", async () => {
+    const out = await compileRun(cc!, "prog.c", translate(NESTED_PY, "python", "c").code);
+    expect(out).toBe("15\n24\na\nbb\n2\n2\n3\n");
+  });
+  test("built-in corpus: every case verifies python/ts -> c", async () => {
+    for (const c of CORPUS) {
+      const r = await verifyTranslation(c.source, c.from, "c");
+      expect(`${c.name}:${r.status}`).toBe(`${c.name}:verified`);
+      expect(r.targetOut).toBe(c.expectedStdout);
+    }
   });
 });

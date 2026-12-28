@@ -730,6 +730,27 @@ function parseParams(p: Parser, ctx: Ctx): Param[] {
     params.push(param);
   } while (p.match(","));
   p.expect(")");
+  if (!ctx.cpp) {
+    // C emit passes array lengths as a hidden `<name>_len` parameter right
+    // after each array parameter; fold that pair back into one array param
+    // so emitted C re-lifts to the same IR (body uses of `<name>_len`
+    // resolve to the hidden parameter again on emit).
+    for (let i = 0; i + 1 < params.length; i++) {
+      const a = params[i]!, b = params[i + 1]!;
+      if (a.type?.kind === "array" && b.name === `${a.name}_len` && b.type?.kind === "int") {
+        params.splice(i + 1, 1);
+        t1(ctx.losses, "c/array-param",
+          `hidden length parameter ${b.name} folded into array parameter ${a.name}`);
+        const c = params[i + 1];
+        if (a.type.of.kind === "array" && c?.name === `${a.name}_lens` &&
+            c.type?.kind === "array") {
+          params.splice(i + 1, 1);
+          t1(ctx.losses, "c/array-param",
+            `hidden inner-lengths parameter ${c.name} folded into array parameter ${a.name}`);
+        }
+      }
+    }
+  }
   return params;
 }
 
@@ -790,6 +811,21 @@ function parseDeclarator(p: Parser, ctx: Ctx, base: Type, opts: { fnOk?: boolean
   return { name, type: ty };
 }
 
+/** C emit lowers an array local to `elem * name = (elem[]){...}` plus a
+ *  length companion; lift that shape back to an array-typed declaration
+ *  so emitted C re-lifts to the same IR. */
+function arrayLocalType(type: Type, init: Expr | undefined, ctx: Ctx): Type {
+  if (ctx.cpp || init?.kind !== "array") return type;
+  if (type.kind !== "option" && type.kind !== "string") return type;
+  let leaf: Type = type;
+  while (leaf.kind === "option") leaf = leaf.of;
+  const build = (e: Expr): Type =>
+    e.kind === "array" ? T.array(e.items.length ? build(e.items[0]!) : leaf) : leaf;
+  t1(ctx.losses, "c/array-local",
+    "pointer to array literal lifted as array; length companion folded");
+  return build(init);
+}
+
 function skipAttributes(p: Parser, ctx: Ctx) {
   for (;;) {
     if (p.is("[") && p.peek(1).value === "[") {
@@ -827,6 +863,34 @@ function parseBlock(p: Parser, ctx: Ctx): Stmt[] {
     if (p.pos === before) p.next();
   }
   p.expect("}");
+  if (!ctx.cpp) {
+    // fold C-emit length companions (`long long xs_len = 3;` /
+    // `long long * grid_lens = (long long[]){2, 3};`) following the
+    // array declaration they belong to; emit regenerates them
+    for (let i = out.length - 1; i > 0; i--) {
+      const s = out[i]!;
+      if (s.kind !== "let" || !s.init) continue;
+      for (let j = i - 1; j >= Math.max(0, i - 2); j--) {
+        const prev = out[j]!;
+        if (prev.kind !== "let" || prev.type?.kind !== "array" ||
+            prev.init?.kind !== "array") continue;
+        const isLen = s.name === `${prev.name}_len` && s.init.kind === "int" &&
+          s.init.value === prev.init.items.length;
+        const isLens = s.name === `${prev.name}_lens` && s.init.kind === "array" &&
+          s.init.items.length === prev.init.items.length &&
+          s.init.items.every((it, k) => it.kind === "int" &&
+            prev.init!.kind === "array" &&
+            prev.init.items[k]?.kind === "array" &&
+            it.value === (prev.init.items[k] as { items: Expr[] }).items.length);
+        if (isLen || isLens) {
+          out.splice(i, 1);
+          t1(ctx.losses, "c/array-local",
+            `length companion ${s.name} folded into array ${prev.name}`);
+          break;
+        }
+      }
+    }
+  }
   return out;
 }
 function parseBody(p: Parser, ctx: Ctx): Stmt[] {
@@ -909,7 +973,7 @@ function parseDeclStmts(p: Parser, ctx: Ctx): Stmt[] {
     if (d.params) { // local prototype
       t1(l, `${ctx.lang}/prototype`, `local prototype ${d.name} dropped`);
     } else {
-      out.push({ kind: "let", name: d.name, type: d.type, mutable: !pt.isConst, init: d.init });
+      out.push({ kind: "let", name: d.name, type: arrayLocalType(d.type, d.init, ctx), mutable: !pt.isConst, init: d.init });
     }
     if (!p.match(",")) break;
   }
@@ -1578,7 +1642,7 @@ function parseDecl(p: Parser, ctx: Ctx): Decl[] {
     }
     if (isExtern && !d.init)
       t1(l, `${lang}/extern`, `extern declaration ${d.name} lowered to definition`);
-    out.push({ kind: "const", name: d.name, type: d.type,
+    out.push({ kind: "const", name: d.name, type: arrayLocalType(d.type, d.init, ctx),
       value: d.init ?? { kind: "null" }, exported: !pt.isStatic });
     if (!p.match(",")) break;
   }
@@ -1631,11 +1695,80 @@ function liftC(source: string, cpp: boolean) {
     seenProto.add(d.name);
     return true;
   }) };
+  if (!cpp) {
+    // Fold explicit length arguments at call sites to known functions
+    // (`total(nums, nums_len)` / `total((long long[]){1,2}, 2)`): the
+    // length is part of the array argument in IR, emit re-inserts it.
+    const sigs = new Map<string, Param[]>();
+    for (const d of module.decls) if (d.kind === "fn") sigs.set(d.name, d.params);
+    const walk = (n: unknown): void => {
+      if (Array.isArray(n)) return n.forEach(walk);
+      if (!n || typeof n !== "object") return;
+      const o = n as Record<string, unknown>;
+      if (o.kind === "call") {
+        const callee = o.callee as Expr;
+        const args = o.args as Expr[];
+        const params = callee.kind === "name" ? sigs.get(callee.name) : undefined;
+        if (params) {
+          let ai = 0;
+          for (let pi = 0; pi < params.length && ai < args.length; pi++, ai++) {
+            const pt = params[pi]!.type;
+            if (pt?.kind !== "array") continue;
+            const arg = args[ai]!, next = args[ai + 1];
+            const isLenArg = next && (
+              (arg.kind === "name" && next.kind === "name" &&
+                next.name === `${arg.name}_len`) ||
+              (arg.kind === "array" && next.kind === "int" &&
+                next.value === arg.items.length));
+            if (isLenArg) {
+              args.splice(ai + 1, 1);
+              t1(losses, "c/array-param",
+                `explicit length argument folded into array argument ${pi + 1} of ${callee.kind === "name" ? callee.name : "fn"}()`);
+              const inner = args[ai + 1];
+              if (pt.of.kind === "array" && inner && arg.kind === "name" &&
+                  inner.kind === "name" && inner.name === `${arg.name}_lens`)
+                args.splice(ai + 1, 1);
+            }
+          }
+        }
+      }
+      Object.values(o).forEach(walk);
+    };
+    walk(module.decls);
+  }
   return { module, losses };
 }
 
 // ---------- emit ----------
-type ECtx = { losses: Losses; cpp: boolean; lang: "c" | "cpp"; enums: Set<string>; structs: Set<string> };
+// Emit carries a type environment (fn signatures, variable types, array
+// lengths) so printf format specifiers and C array lengths come from the
+// IR types, not from expression shape: print(stringFn()) is %s, and a C
+// array parameter gets a hidden `<name>_len` parameter that call sites
+// fill from the argument's known length. Lengths that cannot be known
+// (array returned from a call, struct field, ...) are T2, never guessed.
+type FnSig = { params: Param[]; ret?: Type };
+type ECtx = {
+  losses: Losses; cpp: boolean; lang: "c" | "cpp";
+  enums: Set<string>; structs: Set<string>;
+  fields: Map<string, Map<string, Type | undefined>>;
+  aliases: Map<string, Type>;
+  fns: Map<string, FnSig>;
+  /** variable name -> declared/inferred type (globals + current fn scope) */
+  vars: Map<string, Type | undefined>;
+  /** array variable name -> C expression for its length; `var` set when
+   *  that expression is an assignable companion variable, `fixed` when
+   *  the array itself is a C array declaration (not rebindable) */
+  lens: Map<string, { expr: string; var?: string; fixed?: boolean }>;
+  /** array-of-arrays variable name -> C expression for an array of the
+   *  inner lengths (companion `<name>_lens` / hidden parameter) */
+  elemLens: Map<string, string>;
+  /** names declared in the current function, with block depth: a second
+   *  `let` at the same depth is a rebinding (Python-style assignment
+   *  lifts to let), a deeper one is a C shadow declaration */
+  declared: Map<string, number>;
+  depth: number;
+  bufSeq: number;
+};
 
 const RESERVED = new Set([
   "class", "new", "delete", "template", "namespace", "operator", "private", "public",
@@ -1650,13 +1783,178 @@ function cName(name: string, ec: ECtx): string {
   return n;
 }
 
-function fmtSpec(e: Expr): { spec: string; cast: string } {
+/** Resolve alias chains (typedef) to the underlying type. */
+function resolveType(t: Type | undefined, ec: ECtx): Type | undefined {
+  let cur = t;
+  for (let i = 0; i < 8 && cur?.kind === "named" && ec.aliases.has(cur.name); i++)
+    cur = ec.aliases.get(cur.name);
+  return cur;
+}
+
+/** Best-effort IR type of an expression in the current emit scope. */
+function typeOf(e: Expr | undefined, ec: ECtx): Type | undefined {
+  if (!e) return undefined;
   switch (e.kind) {
-    case "string": case "interp": return { spec: "%s", cast: "" };
+    case "int": return T.int;
+    case "float": return T.float;
+    case "bool": return T.bool;
+    case "string": case "interp": return T.string;
+    case "null": return undefined;
+    case "name": return resolveType(ec.vars.get(e.name), ec);
+    case "array": return T.array(typeOf(e.items[0], ec) ?? T.int);
+    case "map": return T.map(typeOf(e.entries[0]?.key, ec) ?? T.string,
+      typeOf(e.entries[0]?.value, ec) ?? T.int);
+    case "index": {
+      const obj = typeOf(e.object, ec);
+      if (obj?.kind === "array") return resolveType(obj.of, ec);
+      if (obj?.kind === "map") return resolveType(obj.value, ec);
+      if (obj?.kind === "string") return T.int; // C: s[i] is a char code
+      return undefined;
+    }
+    case "member": {
+      if (e.name === "length" || e.name === "size") return T.int;
+      const obj = typeOf(e.object, ec);
+      if (obj?.kind === "named") return resolveType(ec.fields.get(obj.name)?.get(e.name), ec);
+      return undefined;
+    }
+    case "unary":
+      if (e.op === "!") return T.bool;
+      if (e.op === "&" || e.op === "*") return undefined;
+      return typeOf(e.expr, ec);
+    case "binary": {
+      if (["==", "!=", "<", "<=", ">", ">=", "&&", "||", "in"].includes(e.op)) return T.bool;
+      if (ASSIGN_OPS.has(e.op) || e.op === "<<=" || e.op === ">>=") return typeOf(e.left, ec);
+      if (e.op === "?:") {
+        const r = e.right as Extract<Expr, { kind: "binary" }>;
+        return typeOf(r.left, ec) ?? typeOf(r.right, ec);
+      }
+      const lt = typeOf(e.left, ec), rt = typeOf(e.right, ec);
+      if (e.op === "+" && (lt?.kind === "string" || rt?.kind === "string")) return T.string;
+      if (lt?.kind === "float" || rt?.kind === "float" || e.op === "**") return T.float;
+      return T.int;
+    }
+    case "call": {
+      if (e.callee.kind === "name") {
+        switch (e.callee.name) {
+          case "str": return T.string;
+          case "len": case "int": case "sizeof": return T.int;
+          case "float": return T.float;
+          case "bool": return T.bool;
+          case "print": return T.void;
+          case "input": return T.string;
+        }
+        const sig = ec.fns.get(e.callee.name);
+        if (sig) return resolveType(sig.ret, ec);
+        if (ec.structs.has(e.callee.name)) return T.named(e.callee.name);
+        const vt = resolveType(ec.vars.get(e.callee.name), ec);
+        if (vt?.kind === "fn") return resolveType(vt.ret, ec);
+        return undefined;
+      }
+      if (e.callee.kind === "member" &&
+          ["size", "length", "indexOf", "index_of"].includes(e.callee.name)) return T.int;
+      if (e.callee.kind === "member" &&
+          ["toString", "to_string", "join"].includes(e.callee.name)) return T.string;
+      return undefined;
+    }
+    case "lambda": return { kind: "fn", params: e.params.map((pp) => pp.type ?? T.any), ret: e.ret ?? T.any };
+    case "await": return typeOf(e.expr, ec);
+    case "native": return undefined;
+  }
+}
+
+const isStringType = (t: Type | undefined) => t?.kind === "string";
+
+/** printf specifier for a value, from its IR type. Values with no C
+ *  printf form (array/map/struct/pointer) are T2: printing their address
+ *  as a number would be silently wrong. Unknown type falls back to %lld,
+ *  matching the `long long` default declaration for untyped values. */
+function fmtSpec(e: Expr, ec: ECtx): { spec: string; cast: string } {
+  const t = typeOf(e, ec);
+  switch (t?.kind) {
+    case "string": return { spec: "%s", cast: "" };
     case "float": return { spec: "%g", cast: "" };
     case "bool": return { spec: "%d", cast: "(int)" };
+    case "array": case "map": case "option": case "any": case "fn": case "void":
+      t2(ec.losses, "c/print-unsupported",
+        `print of ${t.kind} value has no C printf form`);
+      return { spec: "%lld", cast: "(long long)" };
+    case "named":
+      if (ec.structs.has(t.name)) {
+        t2(ec.losses, "c/print-unsupported",
+          `print of struct ${t.name} has no C printf form`);
+        return { spec: "%lld", cast: "(long long)" };
+      }
+      return { spec: "%lld", cast: "(long long)" }; // enum / typedef'd int
     default: return { spec: "%lld", cast: "(long long)" };
   }
+}
+
+/** C expression for an array value's length, or null (T2 recorded) when
+ *  the length is not tracked: guessing (sizeof on a decayed pointer)
+ *  silently iterates the wrong number of elements. */
+function arrayLength(e: Expr, ec: ECtx, what: string): string | null {
+  if (e.kind === "array") return String(e.items.length);
+  if (e.kind === "null") return "0";
+  if (e.kind === "name") {
+    const known = ec.lens.get(e.name);
+    if (known) return known.expr;
+  }
+  t2(ec.losses, "c/array-length",
+    `length of array ${what} is not tracked (only literals, locals, globals and parameters carry one); refusing to guess`);
+  return null;
+}
+
+/** C expression for an array-of-arrays value's inner lengths, or null
+ *  when not tracked (caller records T2 where a length is required). */
+function elemLengths(e: Expr, ec: ECtx): string | null {
+  if (e.kind === "name") return ec.elemLens.get(e.name) ?? null;
+  if (e.kind !== "array") return null;
+  const parts: string[] = [];
+  for (const item of e.items) {
+    if (item.kind === "array") parts.push(String(item.items.length));
+    else if (item.kind === "null") parts.push("0");
+    else if (item.kind === "name" && ec.lens.has(item.name))
+      parts.push(ec.lens.get(item.name)!.expr);
+    else return null;
+  }
+  return `(long long[]){${parts.join(", ") || "0"}}`;
+}
+
+const isNestedArray = (t: Type | undefined, ec: ECtx) =>
+  resolveType(t, ec)?.kind === "array" &&
+  resolveType((resolveType(t, ec) as { of: Type }).of, ec)?.kind === "array";
+
+/** Fresh `<base>_len` name not colliding with anything in scope. */
+function lenName(base: string, ec: ECtx): string {
+  let name = `${base}_len`;
+  for (let i = 2; ec.vars.has(name) || ec.fns.has(name) ||
+       [...ec.lens.values()].some((l) => l.var === name); i++)
+    name = `${base}_len_${i}`;
+  return name;
+}
+
+/** snprintf into a fresh heap buffer per evaluation: a static buffer
+ *  would be clobbered when the same site is evaluated twice in one
+ *  expression (f"{greet(a)} {greet(b)}"). Never freed (reported T1 by
+ *  callers); capped at 512 bytes. */
+function snprintfBuf(fmt: string, args: string[], ec: ECtx): string {
+  const buf = `_buf${ec.bufSeq++}`;
+  return `({ char *${buf} = malloc(512); snprintf(${buf}, 512, "${fmt}"${args.length ? ", " + args.join(", ") : ""}); ${buf}; })`;
+}
+
+/** String concatenation / interpolation body: fmt + typed args. */
+function stringBuild(parts: (string | Expr)[], ec: ECtx): string {
+  let fmt = "";
+  const fmtArgs: string[] = [];
+  for (const part of parts) {
+    if (typeof part === "string") fmt += escFmt(part);
+    else {
+      const { spec, cast } = fmtSpec(part, ec);
+      fmt += spec;
+      fmtArgs.push(`${cast}(${exprC(part, ec)})`);
+    }
+  }
+  return snprintfBuf(fmt, fmtArgs, ec);
 }
 const escFmt = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
   .replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/%/g, "%%");
@@ -1686,10 +1984,10 @@ function printExpr(args: Expr[], ec: ECtx): string {
     if (a.kind === "interp") {
       for (const part of a.parts) {
         if (typeof part === "string") fmt += escFmt(part);
-        else { const { spec, cast } = fmtSpec(part); fmt += spec; fmtArgs.push(`${cast}(${exprC(part, ec)})`); }
+        else { const { spec, cast } = fmtSpec(part, ec); fmt += spec; fmtArgs.push(`${cast}(${exprC(part, ec)})`); }
       }
     } else {
-      const { spec, cast } = fmtSpec(a);
+      const { spec, cast } = fmtSpec(a, ec);
       fmt += spec; fmtArgs.push(`${cast}(${exprC(a, ec)})`);
     }
   });
@@ -1713,16 +2011,11 @@ function exprC(e: Expr, ec: ECtx): string {
           typeof part === "string" ? JSON.stringify(part) : self(part)).join(" << ");
         return `([&] { std::ostringstream _s; _s << ${chain}; return _s.str(); }())`;
       }
-      let fmt = ""; const fmtArgs: string[] = [];
-      for (const part of e.parts) {
-        if (typeof part === "string") fmt += escFmt(part);
-        else { const { spec, cast } = fmtSpec(part); fmt += spec; fmtArgs.push(`${cast}(${self(part)})`); }
-      }
-      t1(l, "c/interp", "string interpolation lowered to snprintf into a static buffer");
-      return `({ static char _buf[512]; snprintf(_buf, sizeof _buf, "${fmt}"${fmtArgs.length ? ", " + fmtArgs.join(", ") : ""}); _buf; })`;
+      t1(l, "c/interp", "string interpolation lowered to snprintf into a heap buffer (512-byte cap, never freed)");
+      return stringBuild(e.parts, ec);
     }
     case "array": {
-      const elem = inferType(e.items[0]) ?? T.int;
+      const elem = typeOf(e.items[0], ec) ?? T.int;
       const items = e.items.map(self).join(", ");
       return ec.cpp ? `std::vector<${cType(elem, true, l)}>{${items}}`
         : `(${cType(elem, false, l)}[]){${items}}`;
@@ -1739,20 +2032,37 @@ function exprC(e: Expr, ec: ECtx): string {
         const r = e.right as Extract<Expr, { kind: "binary" }>;
         return `(${self(e.left)} ? ${self(r.left)} : ${self(r.right)})`;
       }
+      const lt = typeOf(e.left, ec), rt = typeOf(e.right, ec);
+      const stringy = isStringType(lt) || isStringType(rt);
+      if (!ec.cpp && e.op === "+=" && isStringType(lt)) {
+        t1(l, "c/string-concat", "string concatenation lowered to snprintf into a heap buffer (512-byte cap, never freed)");
+        return `${self(e.left)} = ${stringBuild([e.left, e.right], ec)}`;
+      }
       if (ASSIGN_OPS.has(e.op) || e.op === "<<=" || e.op === ">>=")
         return `${self(e.left)} ${e.op} ${self(e.right)}`;
       if (e.op === "**") { t1(l, `${lang}/pow`, "** emitted as pow()"); return `pow((double)(${self(e.left)}), (double)(${self(e.right)}))`; }
+      if (e.op === "%" && (lt?.kind === "float" || rt?.kind === "float")) {
+        t1(l, `${lang}/float-mod`, "float % emitted as fmod (sign of dividend)");
+        return `fmod(${self(e.left)}, ${self(e.right)})`;
+      }
       if (e.op === "//") { t1(l, `${lang}/floor-div`, "// floor division emitted as truncating /"); return `(${self(e.left)} / ${self(e.right)})`; }
       if (e.op === "??") { t1(l, `${lang}/null-coalesce`, "?? emitted as ternary; left evaluated twice");
         return `(${self(e.left)} ? ${self(e.left)} : ${self(e.right)})`; }
       if (e.op === "in") { t2(l, `${lang}/in`, "membership `in` has no C/C++ equivalent"); return "false"; }
       if (e.op === ".." || e.op === "..=") { t2(l, `${lang}/range`, "range expression has no C/C++ equivalent"); return self(e.left); }
-      if (!ec.cpp && (e.op === "==" || e.op === "!=") &&
-          (e.left.kind === "string" || e.right.kind === "string"))
-        return `(strcmp(${self(e.left)}, ${self(e.right)}) ${e.op === "==" ? "==" : "!="} 0)`;
-      if (!ec.cpp && e.op === "+" && (e.left.kind === "string" || e.right.kind === "string" ||
-          e.left.kind === "interp" || e.right.kind === "interp")) {
-        t2(l, "c/string-concat", "string concatenation has no C stdlib form; left operand kept");
+      if (!ec.cpp && stringy && ["==", "!=", "<", "<=", ">", ">="].includes(e.op))
+        return `(strcmp(${self(e.left)}, ${self(e.right)}) ${e.op} 0)`;
+      if (!ec.cpp && e.op === "+" && stringy) {
+        t1(l, "c/string-concat", "string concatenation lowered to snprintf into a heap buffer (512-byte cap, never freed)");
+        // flatten a + b + c into one snprintf so nested sites cannot
+        // overwrite a buffer an outer operand still reads
+        const flat = (x: Expr): Expr[] =>
+          x.kind === "binary" && x.op === "+" && isStringType(typeOf(x, ec))
+            ? [...flat(x.left), ...flat(x.right)] : [x];
+        return stringBuild(flat(e), ec);
+      }
+      if (!ec.cpp && e.op === "*" && stringy) {
+        t2(l, "c/string-repeat", "string repetition has no C stdlib form");
         return self(e.left);
       }
       return `(${self(e.left)} ${e.op} ${self(e.right)})`;
@@ -1768,16 +2078,29 @@ function exprC(e: Expr, ec: ECtx): string {
       let cachedArgs: string[] | null = null;
       const args = () => cachedArgs ??= e.args.map(self);
       if (flat === "print") return printExpr(e.args, ec);
-      if (flat === "len" && e.args[0])
-        return ec.cpp ? `std::size(${args()[0]})` : (t1(l, "c/len", "len lowered to strlen"), `strlen(${args()[0]})`);
-      if (flat === "str" && e.args[0]) {
-        if (e.args[0].kind === "string") return args()[0]!;
-        if (ec.cpp) return `std::to_string(${args()[0]})`;
-        t1(l, "c/str", "str() lowered to snprintf into a static buffer");
-        return `({ static char _buf[64]; snprintf(_buf, sizeof _buf, "%lld", (long long)(${args()[0]})); _buf; })`;
+      if (flat === "len" && e.args[0]) {
+        if (ec.cpp) return `std::size(${args()[0]})`;
+        const at = typeOf(e.args[0], ec);
+        if (at?.kind === "array")
+          return `(${arrayLength(e.args[0], ec, "passed to len()") ?? "0"})`;
+        t1(l, "c/len", "len lowered to strlen");
+        return `(long long)strlen(${args()[0]})`;
       }
-      if (flat === "int" && e.args[0]) return `(long long)(${args()[0]})`;
-      if (flat === "float" && e.args[0]) return `(double)(${args()[0]})`;
+      if (flat === "str" && e.args[0]) {
+        const at = typeOf(e.args[0], ec);
+        if (isStringType(at)) return args()[0]!;
+        if (ec.cpp) return `std::to_string(${args()[0]})`;
+        if (at?.kind === "bool")
+          return `(${args()[0]} ? "true" : "false")`;
+        t1(l, "c/str", "str() lowered to snprintf into a heap buffer (512-byte cap, never freed)");
+        return stringBuild([e.args[0]], ec);
+      }
+      if (flat === "int" && e.args[0])
+        return isStringType(typeOf(e.args[0], ec)) && !ec.cpp
+          ? `atoll(${args()[0]})` : `(long long)(${args()[0]})`;
+      if (flat === "float" && e.args[0])
+        return isStringType(typeOf(e.args[0], ec)) && !ec.cpp
+          ? `atof(${args()[0]})` : `(double)(${args()[0]})`;
       if (flat === "bool" && e.args[0]) return `(bool)(${args()[0]})`;
       if (flat === "range") { t1(l, `${lang}/range`, "range() kept verbatim outside for-loop"); return `range(${args().join(", ")})`; }
       if (flat === "panic" || flat === "throw")
@@ -1793,8 +2116,13 @@ function exprC(e: Expr, ec: ECtx): string {
           return ec.cpp ? `${obj}.push_back(${args().join(", ")})`
             : (t2(l, "c/push", "dynamic array push has no C stdlib form"), "0");
         if (m === "pop") return ec.cpp ? `${obj}.pop_back()` : (t2(l, "c/pop", "pop has no C stdlib form"), "0");
-        if (m === "size" || m === "length")
-          return ec.cpp ? `${obj}.size()` : (t1(l, "c/len", "size/length lowered to strlen"), `strlen(${obj})`);
+        if (m === "size" || m === "length") {
+          if (ec.cpp) return `${obj}.size()`;
+          if (typeOf(e.callee.object, ec)?.kind === "array")
+            return `(${arrayLength(e.callee.object, ec, "whose size is taken") ?? "0"})`;
+          t1(l, "c/len", "size/length lowered to strlen");
+          return `(long long)strlen(${obj})`;
+        }
         if (m === "toString" || m === "to_string")
           return ec.cpp ? `std::to_string(${obj})` : self({ kind: "call", callee: { kind: "name", name: "str" }, args: [e.callee.object] });
       }
@@ -1808,11 +2136,36 @@ function exprC(e: Expr, ec: ECtx): string {
         return ec.cpp ? `${cName(e.callee.name, ec)}{${args().join(", ")}}`
           : `(${cName(e.callee.name, ec)}){${args().join(", ")}}`;
       }
+      // C: fill the hidden `<name>_len` parameter after each array argument
+      if (!ec.cpp && e.callee.kind === "name" && ec.fns.has(e.callee.name)) {
+        const sig = ec.fns.get(e.callee.name)!;
+        const out: string[] = [];
+        e.args.forEach((arg, i) => {
+          out.push(self(arg));
+          if (resolveType(sig.params[i]?.type, ec)?.kind === "array") {
+            out.push(arrayLength(arg, ec,
+              `passed as argument ${i + 1} to ${e.callee.kind === "name" ? e.callee.name : "fn"}()`) ?? "0");
+            if (isNestedArray(sig.params[i]?.type, ec)) {
+              const inner = elemLengths(arg, ec);
+              if (inner === null)
+                t2(l, "c/array-length",
+                  `inner lengths of nested array passed as argument ${i + 1} are not tracked; refusing to guess`);
+              out.push(inner ?? "NULL");
+            }
+          }
+        });
+        return `${self(e.callee)}(${out.join(", ")})`;
+      }
       return `${self(e.callee)}(${args().join(", ")})`;
     }
     case "member": {
-      if (e.name === "length")
-        return ec.cpp ? `${self(e.object)}.size()` : (t1(l, "c/len", "length lowered to strlen"), `strlen(${self(e.object)})`);
+      if (e.name === "length") {
+        if (ec.cpp) return `${self(e.object)}.size()`;
+        if (typeOf(e.object, ec)?.kind === "array")
+          return `(${arrayLength(e.object, ec, "whose length is taken") ?? "0"})`;
+        t1(l, "c/len", "length lowered to strlen");
+        return `(long long)strlen(${self(e.object)})`;
+      }
       if (e.object.kind === "name" && ec.enums.has(e.object.name))
         return ec.cpp ? `${e.object.name}::${e.name}` : e.name;
       if (e.object.kind === "name" && (e.object.name === "std" || /^[A-Z]/.test(e.object.name)))
@@ -1823,8 +2176,14 @@ function exprC(e: Expr, ec: ECtx): string {
     case "lambda": {
       if (!ec.cpp) { t2(l, "c/lambda", "lambda has no C equivalent"); return "NULL"; }
       const params = e.params.map((pp) => declarator(pp.name, pp.type, true, l)).join(", ");
+      const saved = new Map(ec.vars), savedDecl = new Map(ec.declared);
+      for (const pp of e.params) {
+        ec.vars.set(pp.name, pp.type);
+        ec.declared.set(pp.name, ec.depth);
+      }
       const body = Array.isArray(e.body)
         ? `{\n${indent(stmtsC(e.body, ec))}\n}` : `{ return ${self(e.body)}; }`;
+      ec.vars = saved; ec.declared = savedDecl;
       return `[&](${params})${e.ret ? ` -> ${cType(e.ret, true, l)}` : ""} ${body}`;
     }
     case "await": t2(l, `${lang}/await`, "await has no C/C++ equivalent in this preset"); return self(e.expr);
@@ -1847,20 +2206,133 @@ function renderInit(init: Expr, type: Type | undefined, ec: ECtx): string {
 
 function stmtC(s: Stmt, ec: ECtx): string {
   const l = ec.losses;
-  const body = (ss: Stmt[]) => stmtsC(ss, ec);
+  // Block bodies get a snapshot scope: lets inside do not leak type/length
+  // info to siblings (matching C block scope).
+  const body = (ss: Stmt[]) => {
+    const savedVars = new Map(ec.vars), savedLens = new Map(ec.lens);
+    const savedElem = new Map(ec.elemLens), savedDecl = new Map(ec.declared);
+    ec.depth++;
+    const out = stmtsC(ss, ec);
+    ec.depth--;
+    ec.vars = savedVars; ec.lens = savedLens;
+    ec.elemLens = savedElem; ec.declared = savedDecl;
+    return out;
+  };
   switch (s.kind) {
     case "let": {
-      const type = s.type ?? inferType(s.init) ??
+      if (ec.declared.get(s.name) === ec.depth) {
+        // second let at same depth: rebinding, not a C redeclaration
+        return s.init
+          ? stmtC({ kind: "assign", target: { kind: "name", name: s.name }, op: "=", value: s.init }, ec)
+          : "";
+      }
+      ec.declared.set(s.name, ec.depth);
+      const type = s.type ?? typeOf(s.init, ec) ??
         (s.init?.kind === "call" && s.init.callee.kind === "name" && ec.structs.has(s.init.callee.name)
           ? T.named(s.init.callee.name) : undefined);
-      const decl = declarator(cName(s.name, ec), type, ec.cpp, l);
+      const resolved = resolveType(type, ec);
       const kw = s.mutable ? "" : "const ";
-      return `${kw}${decl}${s.init ? ` = ${renderInit(s.init, type, ec)}` : ""};`;
+      if (!ec.cpp && resolved?.kind === "array") {
+        // C array local: element pointer + companion length variable, so
+        // the length survives passing to functions and rebinding.
+        const initStr = s.init ? exprC(s.init, ec) : "NULL";
+        ec.vars.set(s.name, type);
+        ec.lens.delete(s.name); ec.elemLens.delete(s.name);
+        const decl = `${kw}${cType(resolved.of, false, l)} * ${cName(s.name, ec)} = ${initStr};`;
+        const knownLen = !s.init ? "0"
+          : s.init.kind === "array" ? String(s.init.items.length)
+          : s.init.kind === "null" ? "0"
+          : s.init.kind === "name" ? ec.lens.get(s.init.name)?.expr
+          : undefined;
+        t1(l, "c/array-local",
+          "array local lowered to element pointer + length variable; sizeof(array) in source is not preserved");
+        const lines = [decl];
+        if (knownLen !== undefined) {
+          const lv = lenName(s.name, ec);
+          ec.lens.set(s.name, { expr: lv, var: lv });
+          ec.vars.set(lv, T.int);
+          ec.declared.set(lv, ec.depth);
+          lines.push(`long long ${lv} = ${knownLen};`);
+        } // else length unknown: uses T2
+        if (s.init && isNestedArray(type, ec)) {
+          const inner = elemLengths(s.init, ec);
+          if (inner !== null) {
+            let lv = `${s.name}_lens`;
+            for (let i = 2; ec.vars.has(lv); i++) lv = `${s.name}_lens_${i}`;
+            ec.elemLens.set(s.name, lv);
+            ec.vars.set(lv, T.array(T.int));
+            ec.declared.set(lv, ec.depth);
+            lines.push(`long long * ${lv} = ${inner};`);
+          }
+        }
+        return lines.join("\n");
+      }
+      const decl = declarator(cName(s.name, ec), type, ec.cpp, l);
+      const out = `${kw}${decl}${s.init ? ` = ${renderInit(s.init, type, ec)}` : ""};`;
+      ec.vars.set(s.name, type);
+      ec.lens.delete(s.name); ec.elemLens.delete(s.name);
+      return out;
     }
-    case "assign":
+    case "assign": {
       if (s.target.kind === "name" && s.target.name === "_")
         return `(void)(${exprC(s.value, ec)});`;
+      if (!ec.cpp && s.target.kind === "name") {
+        const targetType = resolveType(ec.vars.get(s.target.name), ec);
+        if (s.op === "+=" && isStringType(targetType)) {
+          t1(l, "c/string-concat", "string concatenation lowered to snprintf into a heap buffer (512-byte cap, never freed)");
+          return `${exprC(s.target, ec)} = ${stringBuild([s.target, s.value], ec)};`;
+        }
+        if (s.op === "+=" && targetType?.kind === "array") {
+          t2(l, "c/array-append", "array append (+=) has no C stdlib form");
+          return `${exprC(s.target, ec)} += ${exprC(s.value, ec)};`;
+        }
+        if (s.op === "=" && (targetType?.kind === "array" || s.value.kind === "array")) {
+          const name = s.target.name;
+          const knownLen = s.value.kind === "array" ? String(s.value.items.length)
+            : s.value.kind === "null" ? "0"
+            : s.value.kind === "name" ? ec.lens.get(s.value.name)?.expr
+            : undefined;
+          const inner = isNestedArray(targetType, ec) || isNestedArray(typeOf(s.value, ec), ec)
+            ? elemLengths(s.value, ec) : null;
+          const valueStr = exprC(s.value, ec);
+          const existing = ec.lens.get(name);
+          if (existing?.fixed) {
+            t2(l, "c/array-assign", `rebinding array ${name} declared as a C array is not assignable`);
+            return `${exprC(s.target, ec)} = ${valueStr};`;
+          }
+          if (knownLen === undefined) {
+            t2(l, "c/array-length",
+              `length of array assigned to ${name} is not tracked; refusing to guess`);
+            ec.lens.delete(name); ec.elemLens.delete(name);
+            return `${exprC(s.target, ec)} = ${valueStr};`;
+          }
+          const lines = [`${exprC(s.target, ec)} = ${valueStr};`];
+          if (existing?.var) lines.push(`${existing.var} = ${knownLen};`);
+          else {
+            const lv = lenName(name, ec);
+            ec.lens.set(name, { expr: lv, var: lv });
+            ec.vars.set(lv, T.int);
+            ec.declared.set(lv, ec.depth);
+            lines.push(`long long ${lv} = ${knownLen};`);
+          }
+          if (targetType?.kind !== "array") ec.vars.set(name, typeOf(s.value, ec));
+          // inner-length companion for nested arrays
+          const existingInner = ec.elemLens.get(name);
+          if (inner !== null && existingInner && ec.vars.has(existingInner))
+            lines.push(`${existingInner} = ${inner};`);
+          else if (inner !== null) {
+            let lv = `${name}_lens`;
+            for (let i = 2; ec.vars.has(lv); i++) lv = `${name}_lens_${i}`;
+            ec.elemLens.set(name, lv);
+            ec.vars.set(lv, T.array(T.int));
+            ec.declared.set(lv, ec.depth);
+            lines.push(`long long * ${lv} = ${inner};`);
+          } else ec.elemLens.delete(name);
+          return lines.join("\n");
+        }
+      }
       return `${exprC(s.target, ec)} ${s.op} ${exprC(s.value, ec)};`;
+    }
     case "return": return `return${s.value ? " " + exprC(s.value, ec) : ""};`;
     case "expr": return `${exprC(s.expr, ec)};`;
     case "if": {
@@ -1871,19 +2343,59 @@ function stmtC(s: Stmt, ec: ECtx): string {
       return `if (${exprC(s.cond, ec)}) {\n${indent(body(s.then))}\n}${els}`;
     }
     case "while": return `while (${exprC(s.cond, ec)}) {\n${indent(body(s.body))}\n}`;
-    case "forRange":
-      return `for (long long ${cName(s.name, ec)} = ${exprC(s.from, ec)}; ${cName(s.name, ec)} ${s.inclusive ? "<=" : "<"} ${exprC(s.to, ec)}; ${cName(s.name, ec)}++) {\n${indent(body(s.body))}\n}`;
+    case "forRange": {
+      const from = exprC(s.from, ec), to = exprC(s.to, ec);
+      const savedVars = new Map(ec.vars);
+      ec.vars.set(s.name, T.int);
+      const inner = body(s.body);
+      ec.vars = savedVars;
+      return `for (long long ${cName(s.name, ec)} = ${from}; ${cName(s.name, ec)} ${s.inclusive ? "<=" : "<"} ${to}; ${cName(s.name, ec)}++) {\n${indent(inner)}\n}`;
+    }
     case "forEach": {
-      if (ec.cpp)
-        return `for (auto ${cName(s.name, ec)} : ${exprC(s.iter, ec)}) {\n${indent(body(s.body))}\n}`;
-      t1(l, "c/for-each", "for-each lowered to index loop using sizeof (array length must be known)");
+      const iterType = typeOf(s.iter, ec);
+      const elemType = iterType?.kind === "array" ? resolveType(iterType.of, ec) : undefined;
+      if (ec.cpp) {
+        const iter = exprC(s.iter, ec);
+        const savedVars = new Map(ec.vars);
+        ec.vars.set(s.name, elemType);
+        const inner = body(s.body);
+        ec.vars = savedVars;
+        return `for (auto ${cName(s.name, ec)} : ${iter}) {\n${indent(inner)}\n}`;
+      }
       const iter = exprC(s.iter, ec);
-      return `for (long long _i = 0; _i < (long long)(sizeof(${iter}) / sizeof((${iter})[0])); _i++) {\n${indent(`__typeof__((${iter})[0]) ${cName(s.name, ec)} = (${iter})[_i];\n${body(s.body)}`)}\n}`;
+      let len: string;
+      if (isStringType(iterType)) {
+        t2(l, "c/for-each-string",
+          "for-each over a string yields 1-char strings, which C char iteration cannot represent");
+        len = `(long long)strlen(${iter})`;
+      } else {
+        len = arrayLength(s.iter, ec, "iterated by for-each") ?? "0";
+      }
+      t1(l, "c/for-each", "for-each lowered to index loop over the tracked array length");
+      const idx = `_i${ec.bufSeq++}`;
+      const savedVars = new Map(ec.vars), savedLens = new Map(ec.lens);
+      const savedElem = new Map(ec.elemLens);
+      ec.vars.set(s.name, elemType);
+      ec.lens.delete(s.name); ec.elemLens.delete(s.name);
+      // nested array: the row's length comes from the inner-lengths array
+      const innerLens = s.iter.kind === "name" ? ec.elemLens.get(s.iter.name)
+        : elemType?.kind === "array" ? elemLengths(s.iter, ec) : null;
+      if (elemType?.kind === "array" && innerLens)
+        ec.lens.set(s.name, { expr: `${innerLens}[${idx}]` });
+      const inner = body(s.body);
+      ec.vars = savedVars; ec.lens = savedLens; ec.elemLens = savedElem;
+      return `for (long long ${idx} = 0; ${idx} < ${len}; ${idx}++) {\n${indent(`__typeof__((${iter})[0]) ${cName(s.name, ec)} = (${iter})[${idx}];\n${inner}`)}\n}`;
     }
     case "forC": {
+      const savedVars = new Map(ec.vars), savedLens = new Map(ec.lens);
+      const savedElem = new Map(ec.elemLens), savedDecl = new Map(ec.declared);
       const init = s.init ? stmtC(s.init, ec).replace(/;$/, "") : "";
       const step = s.step ? stmtC(s.step, ec).replace(/;$/, "") : "";
-      return `for (${init}; ${s.cond ? exprC(s.cond, ec) : ""}; ${step}) {\n${indent(body(s.body))}\n}`;
+      const inner = body(s.body);
+      const out = `for (${init}; ${s.cond ? exprC(s.cond, ec) : ""}; ${step}) {\n${indent(inner)}\n}`;
+      ec.vars = savedVars; ec.lens = savedLens;
+      ec.elemLens = savedElem; ec.declared = savedDecl;
+      return out;
     }
     case "break": return "break;";
     case "continue": return "continue;";
@@ -1928,11 +2440,65 @@ function importHeader(source: string, ec: ECtx): string | null {
 function emitC(module: Module, cpp: boolean) {
   const losses = new Losses();
   const ec: ECtx = { losses, cpp, lang: cpp ? "cpp" : "c",
-    enums: new Set(), structs: new Set() };
+    enums: new Set(), structs: new Set(), fields: new Map(), aliases: new Map(),
+    fns: new Map(), vars: new Map(), lens: new Map(), elemLens: new Map(),
+    declared: new Map(), depth: 0, bufSeq: 0 };
   for (const d of module.decls) {
     if (d.kind === "enum") ec.enums.add(d.name);
-    if (d.kind === "struct") ec.structs.add(d.name);
+    if (d.kind === "struct") {
+      ec.structs.add(d.name);
+      ec.fields.set(d.name, new Map(d.fields.map((f) => [f.name, f.type])));
+    }
+    if (d.kind === "alias") ec.aliases.set(d.name, d.type);
+    if (d.kind === "fn")
+      ec.fns.set(d.name, {
+        params: d.params.map((pp) => ({ ...pp, type: pp.type ?? typeOf(pp.default, ec) })),
+        ret: d.ret,
+      });
   }
+  // globals: types + array lengths, visible inside every function
+  for (const d of module.decls) {
+    if (d.kind !== "const") continue;
+    const type = d.type ?? typeOf(d.value, ec);
+    ec.vars.set(d.name, type);
+    if (!cpp && resolveType(type, ec)?.kind === "array") {
+      if (d.value.kind === "array") {
+        ec.lens.set(d.name, {
+          expr: `(long long)(sizeof(${cName(d.name, ec)}) / sizeof(${cName(d.name, ec)}[0]))`,
+          fixed: true,
+        });
+        const inner = isNestedArray(type, ec) ? elemLengths(d.value, ec) : null;
+        if (inner) ec.elemLens.set(d.name, inner);
+      } else if (d.value.kind === "name" && ec.lens.has(d.value.name))
+        ec.lens.set(d.name, { expr: ec.lens.get(d.value.name)!.expr });
+    }
+  }
+  const globalVars = new Map(ec.vars), globalLens = new Map(ec.lens);
+  const globalElem = new Map(ec.elemLens);
+  // infer unannotated return types from return statements (two rounds so
+  // callees inferred in round one type callers in round two)
+  const collectReturns = (ss: Stmt[], acc: Expr[]) => {
+    for (const s of ss) {
+      if (s.kind === "return" && s.value) acc.push(s.value);
+      else if (s.kind === "if") { collectReturns(s.then, acc); if (s.else) collectReturns(s.else, acc); }
+      else if (s.kind === "while" || s.kind === "forRange" || s.kind === "forEach" || s.kind === "forC")
+        collectReturns(s.body, acc);
+    }
+  };
+  for (let round = 0; round < 2; round++)
+    for (const d of module.decls) {
+      if (d.kind !== "fn") continue;
+      const sig = ec.fns.get(d.name)!;
+      if (d.ret) continue; // declared; inferred rets may refine in round two
+      ec.vars = new Map(globalVars);
+      for (const pp of sig.params) ec.vars.set(pp.name, pp.type);
+      const rets: Expr[] = [];
+      collectReturns(d.body, rets);
+      sig.ret = rets.map((r) => typeOf(r, ec)).find((t) => t !== undefined)
+        ?? (rets.length ? T.int : T.void);
+    }
+  ec.vars = new Map(globalVars);
+  ec.lens = new Map(globalLens);
   const includes = new Set<string>();
   const out: string[] = [];
   for (const d of module.decls) {
@@ -1964,7 +2530,7 @@ function emitC(module: Module, cpp: boolean) {
           : `typedef ${declarator(d.name, d.type, false, losses)};`);
         break;
       case "const": {
-        const type = d.type ?? inferType(d.value);
+        const type = d.type ?? ec.vars.get(d.name) ?? typeOf(d.value, ec);
         if (d.value.kind === "null") {
           out.push(`${declarator(cName(d.name, ec), type, cpp, losses)};`);
         } else {
@@ -1980,23 +2546,69 @@ function emitC(module: Module, cpp: boolean) {
         const isMain = d.name === "main" || d.name === "_main";
         if (d.name === "_main") t1(losses, `${ec.lang}/main`, "_main emitted as main");
         const name = isMain ? "main" : cName(d.name, ec);
-        const params = d.params.map((pp) => {
+        const fnSig = ec.fns.get(d.name)!;
+        // scope: globals + params (+ hidden array-length parameters in C)
+        ec.vars = new Map(globalVars);
+        ec.lens = new Map(globalLens);
+        ec.elemLens = new Map(globalElem);
+        ec.declared = new Map();
+        ec.depth = 0;
+        for (const pp of fnSig.params) {
+          ec.vars.set(pp.name, pp.type);
+          ec.declared.set(pp.name, 0);
+        }
+        const paramStrs: string[] = [];
+        for (const pp of fnSig.params) {
           let s = declarator(cName(pp.name, ec), pp.type, cpp, losses);
           if (pp.default) {
             if (cpp) s += ` = ${exprC(pp.default, ec)}`;
             else t1(losses, "c/default-param", "default parameter dropped (C has none)");
           }
-          return s;
-        }).join(", ");
-        let ret = d.ret;
-        if (!ret) {
-          const retStmt = d.body.find((s) => s.kind === "return" && s.value);
-          ret = retStmt?.kind === "return" ? inferType(retStmt.value) ?? T.int : T.void;
+          paramStrs.push(s);
+          if (!cpp && resolveType(pp.type, ec)?.kind === "array") {
+            if (isMain) {
+              // main's argv length is argc; no hidden parameter possible
+              const argc = fnSig.params.find((q) => q.name === "argc");
+              if (argc) ec.lens.set(pp.name, { expr: cName(argc.name, ec) });
+            } else {
+              const lv = lenName(pp.name, ec);
+              ec.lens.set(pp.name, { expr: lv, var: lv });
+              ec.vars.set(lv, T.int);
+              ec.declared.set(lv, 0);
+              paramStrs.push(`long long ${lv}`);
+              t1(losses, "c/array-param",
+                `array parameter ${pp.name} carries a hidden length parameter ${lv}; signature changed`);
+              if (isNestedArray(pp.type, ec)) {
+                let ev = `${pp.name}_lens`;
+                for (let i = 2; ec.vars.has(ev); i++) ev = `${pp.name}_lens_${i}`;
+                ec.elemLens.set(pp.name, ev);
+                ec.vars.set(ev, T.array(T.int));
+                ec.declared.set(ev, 0);
+                paramStrs.push(`long long ${ev}[]`);
+              }
+            }
+          }
         }
+        const params = paramStrs.join(", ");
+        const ret = fnSig.ret;
+        if (!cpp && !isMain && resolveType(ret, ec)?.kind === "array")
+          t1(losses, "c/array-return",
+            "array return carries no length; callers can index but not iterate or pass it on");
         const retStr = isMain ? "int" : cType(ret, cpp, losses);
         const sig = `${d.exported === false && !isMain ? "static " : ""}${retStr} ${name}(${params || (cpp ? "" : "void")})`;
-        if (!d.body.length) { out.push(`${sig};`); break; } // prototype
+        if (!d.body.length) { // prototype
+          out.push(`${sig};`);
+          ec.vars = new Map(globalVars);
+          ec.lens = new Map(globalLens);
+          ec.elemLens = new Map(globalElem);
+          ec.declared = new Map();
+          break;
+        }
         let bodyStr = stmtsC(d.body, ec);
+        ec.vars = new Map(globalVars);
+        ec.lens = new Map(globalLens);
+        ec.elemLens = new Map(globalElem);
+        ec.declared = new Map();
         if (isMain && !d.body.some((s) => s.kind === "return"))
           bodyStr += `${bodyStr ? "\n" : ""}return 0;`;
         out.push(`${sig} {\n${bodyStr ? indent(bodyStr) + "\n" : ""}}`);
@@ -2012,9 +2624,9 @@ function emitC(module: Module, cpp: boolean) {
   // headers the emitted code actually needs
   const need: [RegExp, string, string][] = [
     [/\b(printf|puts|snprintf|fprintf|FILE)\b/, "stdio.h", "cstdio"],
-    [/\b(malloc|calloc|realloc|free|exit|abort|NULL)\b/, "stdlib.h", "cstdlib"],
+    [/\b(malloc|calloc|realloc|free|exit|abort|NULL|atoll|atof)\b/, "stdlib.h", "cstdlib"],
     [/\b(strlen|strcmp|strcpy|strcat|memcpy|memset)\b/, "string.h", "cstring"],
-    [/\b(pow|sqrt|fabs|floor|ceil|sin|cos|tan|log|exp)\s*\(/, "math.h", "cmath"],
+    [/\b(pow|sqrt|fabs|floor|ceil|sin|cos|tan|log|exp|fmod)\s*\(/, "math.h", "cmath"],
     [/\bassert\s*\(/, "assert.h", "cassert"],
     [/\bstd::cout\b|\bstd::cin\b|\bstd::cerr\b/, "", "iostream"],
     [/\bstd::string\b/, "", "string"],
