@@ -10,9 +10,9 @@ refusal, never silent loss.
 ## Status
 
 Translator engine core BUILT 2026-12-28 (Patrik order superseding ADR gate
-for this slice; rest of slop design still gated). 18 languages any->any via
+for this slice; rest of slop design still gated). 20 languages any->any via
 IR presets: TypeScript, JavaScript, Python, Rust, Go, Java, C#, PHP, Ruby,
-Haskell, Elixir, Lua, SQL, C, C++, Zig, Kotlin + Swift (spec-driven). 25 framework/lib presets + 40 pair mappings with alias
+Haskell, Elixir, Lua, SQL, C, C++, Zig, Dart, Scala, Kotlin + Swift (spec-driven). 34 framework/lib presets + 60 pair mappings with alias
 rename maps (express/fastify/koa/fastapi/flask/django/gin/echo/fiber/axum/actix,
 react/vue/svelte/angular, lodash/underscore, requests/httpx/axios): import
 specifiers, default aliases and use sites renamed together, unmapped names
@@ -28,7 +28,7 @@ bun src/cli.ts translate --from python --to go - < examples/add.py
 bun src/cli.ts framework --from express --to fastify app.ts
 bun src/cli.ts verify --from python --to rust examples/add.py
 bun src/cli.ts corpus            # fixed programs x every target language
-bun test   # 187 pass, 18 languages
+bun test   # 253 pass, 20 languages
 ```
 
 API: `translate(src, from, to)`, `tryTranslate`, `translateFramework`,
