@@ -47,7 +47,7 @@ describe("matchGlob", () => {
   test("presetForPath detects by extension, dotfiles have none", () => {
     expect(presetForPath("a/b.PY")?.id).toBe("lang/python");
     expect(presetForPath(".gitignore")).toBeUndefined();
-    expect(presetForPath("README.md")).toBeUndefined();
+    expect(presetForPath("README.md")?.id).toBe("lang/markdown");
   });
 });
 

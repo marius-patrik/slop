@@ -10,36 +10,22 @@ refusal, never silent loss.
 ## Status
 
 Translator engine core BUILT 2026-12-28 (Patrik order superseding ADR gate
-for this slice; rest of slop design still gated). 24 languages any->any via
-IR presets: TypeScript, JavaScript, Python, Rust, Go, Java, C#, PHP, Ruby,
-Haskell, Elixir, Lua, SQL, C, C++, Zig, Dart, Scala, Kotlin + Swift (spec-driven), R, Perl, Julia, OCaml. 48 framework/lib presets + 76 pair mappings with alias
-rename maps (express/fastify/koa/fastapi/flask/django/gin/echo/fiber/axum/actix,
-react/vue/svelte/angular, lodash/underscore, requests/httpx/axios, jest/vitest, prisma/drizzle, preact/solid, sqlalchemy/peewee, click/typer, puppeteer/playwright, moment/dayjs): import
-specifiers, default aliases and use sites renamed together, unmapped names
-reported T1, never silent. T0 exact / T1 bridged+reported /
-T2 refused, never silent loss. Compile-verify emitted code with each
-language's real toolchain + differential verify (run both, compare stdout);
-missing toolchain = skipped and named, never a pass (docs/VERIFY.md).
-
-```sh
-bun src/cli.ts list
-bun src/cli.ts translate --to rust examples/add.py
-bun src/cli.ts translate --from python --to go - < examples/add.py
-bun src/cli.ts framework --from express --to fastify app.ts
-bun src/cli.ts verify --from python --to rust examples/add.py
-bun src/cli.ts corpus            # fixed programs x every target language
-bun src/cli.ts translate --to rust ./myproject --out ./myproject-rs  # folder
-bun src/cli.ts translate --to go app.zip --out app-go.zip            # zip
-bun src/cli.ts translate --to python owner/repo --out ./repo-py      # public GitHub repo
-bun test   # 441 pass
-```
-
-API: `translate(src, from, to)`, `tryTranslate`, `translateFramework`,
-`getAliasMap` / `applyAliasMap`,
-`definePreset` (hand), `presetFromSpec` (new language as data),
-`verifyTranslation`, `compileCheck`, `runCorpus`. Docs: [TRANSLATOR](docs/TRANSLATOR.md),
-[VERIFY](docs/VERIFY.md), [PROJECTS](docs/PROJECTS.md),
-[ADDING-A-LANGUAGE](docs/ADDING-A-LANGUAGE.md). Honest limit: subset
+for this slice; rest of slop design still gated). **93 presets any->any via
+IR** (91 hand + Kotlin/Swift spec-driven): code (TS/JS/Python/Rust/Go/Java/
+C#/PHP/Ruby/Haskell/Elixir/Lua/SQL/C/C++/Zig/Dart/Scala/R/Perl/Julia/OCaml/
+F#/Erlang/Gleam/Elm/PureScript/Reason/ReScript/Lisp/Scheme/Racket/Clojure/
+Nim/Crystal/D/V/Nix/Bash/PowerShell/Fish/ObjC/Pascal/Ada/Fortran/COBOL/VB/
+Groovy/MATLAB/Wolfram/Prolog/Smalltalk/APL), markup/data/style via Doc IR
+(Markdown/HTML/LaTeX/Typst/RST/AsciiDoc/Org/XML/CSS/SCSS/JSON/YAML/TOML),
+proof (Lean4/Coq/Agda/Idris2/Isabelle/F*/Dafny), hardware/GPU/chain/HDL
+(x86-64/ARM64/WAT/GLSL/HLSL/WGSL/CUDA/OpenCL/Metal/Solidity/Move/Cairo/
+Verilog/VHDL/Chisel), schema (GraphQL/Protobuf/Thrift). Taxonomy registry
+knows **422 formats** (`list --all`, docs/TAXONOMY.md): 329 registered-but-
+unimplemented refuse T2 naming what a preset needs, never fake-translated.
+Framework/lib presets + pair mappings with alias rename maps. T0 exact /
+T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
+differential verify; missing toolchain = skipped and named (docs/VERIFY.md).
+Honest limit: subset
 translators, not full compilers — unsupported constructs refuse (T2)
 instead of emitting wrong code.
 

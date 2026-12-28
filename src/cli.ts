@@ -75,18 +75,15 @@ Options:
   --input <text>  verify: stdin fed to both source and translation.
   --fail-on-skip  corpus: skipped entries (missing toolchain) also fail.
   --json          verify/corpus: machine-readable result on stdout.
-<<<<<<< HEAD
   --out <path>    project input: output dir, or .zip file. Default <name>-<to>.
                   single file: write code there instead of stdout.
   --ref <ref>     GitHub repo branch/tag (default: repo default branch).
   --include <glob> project: only matching paths translate (repeatable).
   --exclude <glob> project: matching paths ignored (repeatable).
   --no-copy       project: drop untranslated files instead of copying them.
-=======
   --all           list: also print the full taxonomy (every known language/
                   markup/data/query/config/hardware/proof/esoteric format,
                   implemented|spec|registered; registered refuse, never fake).
->>>>>>> origin/agent/slop-all-taxonomy
 
 Exit codes: 0 ok · 1 usage/IO/unknown name · 2 refused (T2 without --allow-lossy)
 verify: 0 verified/compile-ok · 3 mismatch/compile-/run-failed · 4 skipped
@@ -117,11 +114,7 @@ class UsageError extends Error {}
 
 function parseArgs(argv: string[]): Args {
   const args: Args = { command: "", allowLossy: false, report: false,
-<<<<<<< HEAD
-    compileOnly: false, failOnSkip: false, json: false, include: [], exclude: [], noCopy: false };
-=======
-    compileOnly: false, failOnSkip: false, json: false, all: false };
->>>>>>> origin/agent/slop-all-taxonomy
+    compileOnly: false, failOnSkip: false, json: false, all: false, include: [], exclude: [], noCopy: false };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -322,11 +315,9 @@ async function run(argv: string[]): Promise<number> {
   if (!args.file)
     throw new UsageError(`${args.command} needs an input file (or "-" for stdin)`);
 
-<<<<<<< HEAD
   if (args.command === "translate" && isProjectInput(args.file))
     return runProject(args);
 
-=======
   // Registered-but-unimplemented taxonomy entries refuse honestly (T2,
   // naming what a preset needs) instead of "unknown language".
   for (const named of args.command === "framework" ? [] : [args.from, args.to]) {
@@ -334,7 +325,6 @@ async function run(argv: string[]): Promise<number> {
     const entry = lookupTaxonomy(named);
     if (entry && !isImplemented(entry)) assertImplemented(named);
   }
->>>>>>> origin/agent/slop-all-taxonomy
   let from = args.from;
   if (!from) {
     if (args.command === "framework")
