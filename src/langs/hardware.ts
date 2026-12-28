@@ -1552,7 +1552,7 @@ export const move = rPreset({
     [/\b(move_to|borrow_global|borrow_global_mut|exists|move_from)\s*[<(]/, "T2", "move/global-storage", "global storage access (resources) has no IR equivalent"],
     [/\bsigner::address_of\s*\(/, "T1", "move/signer", "signer preserved as call; authorization semantics not in IR"],
     [/\bhas\s+(key|store|copy|drop)\b/, "T1", "move/abilities", "resource abilities not in IR"],
-    [/\bspec\s+(module|fun|schema)?\s*\{/, "T2", "move/spec", "Move spec (formal verification) block is proof, native-only"],
+    [/\bspec\s+(module|fun|schema|let|const)\b|\bspec\s*\{/, "T2", "move/spec", "Move spec (formal verification) block is proof, native-only"],
     [/\bpublic\s+entry\s+fun\b|\bentry\s+fun\b/, "T1", "move/entry", "entry function lifted as fn; transaction entry/ABI not in IR"],
     [/\bfriend\b/, "T1", "move/friend", "friend declaration dropped; module trust boundary not in IR"],
     [/\bacquires\b/, "T1", "move/acquires", "acquires annotation dropped; global-storage access set not in IR"],
