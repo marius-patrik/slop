@@ -23,12 +23,93 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
-import { exprStr, flattenName, indent } from "../emit";
+import { exprStr, flattenName, indent, lowerModule } from "../emit";
 import {
   BraceParser, makeExpr, makeOnce, makeStmts, parseExprStr, renameLiftCalls,
   runScans, scanEmit, stripComments, typeStr,
   type LiftCfg, type Scan, type TypeTable,
 } from "./megacook-shared";
+
+
+// let x (no init) immediately followed by x = v  ->  let x = v
+function mergeLetAssign(decls: Decl[]): Decl[] {
+  const fix = (ss: Stmt[]): Stmt[] => {
+    const out: Stmt[] = [];
+    for (const st of ss) {
+      const prev = out[out.length - 1];
+      if (st.kind === "assign" && st.op === "=" && st.target.kind === "name" &&
+          prev?.kind === "let" && !prev.init && prev.name === st.target.name) {
+        out[out.length - 1] = { ...prev, init: st.value };
+        continue;
+      }
+      const copy: any = { ...st };
+      for (const key of ["then", "else", "body"])
+        if (Array.isArray(copy[key])) copy[key] = fix(copy[key]);
+      out.push(copy);
+    }
+    return out;
+  };
+  return decls.map((d) => d.kind === "fn" ? { ...d, body: fix(d.body) } : d);
+}
+
+// Canonical counting loop lifted as let+while+inc (C-style for) -> forRange.
+// Exact, and keeps `continue` from skipping the increment.
+function canonicalForRange(decls: Decl[]): Decl[] {
+  const fix = (ss: Stmt[]): Stmt[] => {
+    const out: Stmt[] = [];
+    for (let k = 0; k < ss.length; k++) {
+      const st = ss[k]!;
+      const prev = out[out.length - 1];
+      if (st.kind === "while" && st.cond.kind === "binary" &&
+          (st.cond.op === "<" || st.cond.op === "<=") &&
+          st.cond.left.kind === "name" && prev &&
+          ((prev.kind === "let" && prev.name === st.cond.left.name && prev.init) ||
+           (prev.kind === "assign" && prev.op === "=" &&
+            prev.target.kind === "name" && prev.target.name === st.cond.left.name))) {
+        const varName = st.cond.left.name;
+        const body = [...st.body];
+        const last = body[body.length - 1];
+        const isInc = last?.kind === "assign" && last.target.kind === "name" &&
+          last.target.name === varName &&
+          ((last.op === "+=" && last.value.kind === "int" && last.value.value === 1) ||
+           (last.op === "=" && last.value.kind === "binary" && last.value.op === "+" &&
+            last.value.left.kind === "name" && last.value.left.name === varName &&
+            last.value.right.kind === "int" && last.value.right.value === 1));
+        if (isInc) {
+          out.pop();
+          out.push({ kind: "forRange", name: varName,
+            from: prev.kind === "let" ? prev.init! : (prev as Extract<Stmt, { kind: "assign" }>).value,
+            to: st.cond.right, inclusive: st.cond.op === "<=",
+            body: fix(body.slice(0, -1)) });
+          continue;
+        }
+      }
+      if (st.kind === "forC" && st.cond?.kind === "binary" &&
+          (st.cond.op === "<" || st.cond.op === "<=") &&
+          st.cond.left.kind === "name" &&
+          st.step?.kind === "expr" && st.step.expr.kind === "binary" &&
+          st.step.expr.op === "+=" && st.step.expr.left.kind === "name" &&
+          st.step.expr.left.name === st.cond.left.name &&
+          st.step.expr.right.kind === "int" && st.step.expr.right.value === 1 &&
+          ((st.init?.kind === "let" && st.init.init && st.init.name === st.cond.left.name) ||
+           (st.init?.kind === "assign" && st.init.op === "=" &&
+            st.init.target.kind === "name" && st.init.target.name === st.cond.left.name))) {
+        out.push({ kind: "forRange", name: st.cond.left.name,
+          from: st.init.kind === "let" ? st.init.init! : st.init.value,
+          to: st.cond.right, inclusive: st.cond.op === "<=", body: fix(st.body) });
+        continue;
+      }
+      const copy: any = { ...st };
+      for (const key of ["then", "else", "body"])
+        if (Array.isArray(copy[key])) copy[key] = fix(copy[key]);
+      out.push(copy);
+    }
+    return out;
+  };
+  return decls.map((d) => d.kind === "fn" ? { ...d, body: fix(d.body) }
+    : d.kind === "class" ? { ...d, methods: d.methods.map((m) => ({ ...m, body: fix(m.body) })) }
+    : d);
+}
 
 // ---------------------------------------------------------------- helpers
 const sem = (s: Semantics): Semantics => s;
@@ -122,6 +203,9 @@ function emitGate(m: Module, lang: string, losses: Losses, opts: {
   breakContinue?: boolean;
   map?: boolean;
   nullLit?: boolean;
+  array?: boolean;
+  member?: boolean;
+  newExpr?: boolean;
 } = {}) {
   const once = makeOnce(losses);
   for (const d of m.decls) {
@@ -171,6 +255,12 @@ function emitGate(m: Module, lang: string, losses: Losses, opts: {
     if (e.kind === "await") once("T2", `${lang}/await`, `await has no form in the ${lang} subset`);
     if (e.kind === "map" && opts.map === false)
       once("T2", `${lang}/map`, `map literal has no form in the ${lang} subset`);
+    if (e.kind === "array" && opts.array === false)
+      once("T2", `${lang}/array`, `array/list literal has no form in the ${lang} subset`);
+    if (e.kind === "member" && opts.member === false)
+      once("T2", `${lang}/member`, `member access has no form in the ${lang} subset`);
+    if (e.kind === "new" && opts.newExpr === false)
+      once("T2", `${lang}/new`, `constructor call has no form in the ${lang} subset`);
     if (e.kind === "null" && opts.nullLit === false)
       once("T2", `${lang}/null`, `${lang} subset has no null value`);
     if (e.kind === "call" && flattenName(e.callee) === "print" && opts.print === false)
@@ -219,6 +309,56 @@ const hasReturnValue = (ss: Stmt[]): boolean => ss.some((st) =>
   (st.kind === "if" && (hasReturnValue(st.then) || hasReturnValue(st.else ?? []))) ||
   ((st.kind === "while" || st.kind === "forRange" || st.kind === "forEach") &&
     hasReturnValue(st.body)));
+
+
+/** Expand `x += v` to `x = x + v` for languages without compound assign.
+ * Only simple targets (name / member / index of a name) are expanded;
+ * anything else keeps its op so the caller can T2 it rather than
+ * double-evaluating a complex target. */
+function expandCompound(ss: Stmt[]): Stmt[] {
+  return ss.map((st) => {
+    if (st.kind === "assign" && st.op !== "=" && st.op.endsWith("=")) {
+      const t = st.target;
+      const simple = t.kind === "name" ||
+        (t.kind === "member" && t.object.kind === "name") ||
+        (t.kind === "index" && t.object.kind === "name");
+      if (simple)
+        return { kind: "assign", target: t, op: "=",
+          value: { kind: "binary", op: st.op.slice(0, -1), left: t, right: st.value } } as Stmt;
+      return st;
+    }
+    if (st.kind === "if") return { ...st, then: expandCompound(st.then),
+      else: st.else ? expandCompound(st.else) : undefined };
+    if (st.kind === "while" || st.kind === "forRange" || st.kind === "forEach" || st.kind === "forC")
+      return { ...st, body: expandCompound(st.body) };
+    if (st.kind === "try") return { ...st, body: expandCompound(st.body),
+      catchBody: st.catchBody ? expandCompound(st.catchBody) : undefined,
+      finallyBody: st.finallyBody ? expandCompound(st.finallyBody) : undefined };
+    return st;
+  });
+}
+const expandCompoundModule = (m: Module): Module => ({
+  ...m,
+  decls: m.decls.map((d) => d.kind === "fn" ? { ...d, body: expandCompound(d.body) }
+    : d.kind === "class" ? { ...d, methods: d.methods.map((me) => ({ ...me, body: expandCompound(me.body) })) }
+    : d),
+});
+/** Lower class/ternary/new/try/throw to subset shapes before emit
+ * (class -> struct + Class_method fns T1, ternary stmt -> if/else,
+ * new -> X_new T1, try/throw T2 with body). await/async stay T2 here:
+ * these subsets have no async form, so gate them before lowering
+ * would silently synchronise them. */
+function lowerForEmit(m: Module, lang: string, losses: Losses): Module {
+  const once = makeOnce(losses);
+  walkModule(m, (e) => {
+    if (e.kind === "await") once("T2", `${lang}/await`, `await has no form in the ${lang} subset`);
+  });
+  for (const d of m.decls)
+    if (d.kind === "fn" && d.async)
+      once("T2", `${lang}/async-fn`, "async function has no form in the subset");
+  return lowerModule(m, losses, lang);
+}
+const isStringy = (e: Expr) => e.kind === "string" || e.kind === "interp";
 
 /** Rename bare name exprs (Hack $vars, Logo :vars) without touching calls. */
 function renameNames<T>(node: T, f: (name: string) => string, skipCalls = true): T {
@@ -274,6 +414,12 @@ type BraceCfg = {
   scans: T2Pat[];
   gate?: Parameters<typeof emitGate>[3];
   constKw?: string;
+  concatOp?: string;          // string + x lowers to this operator
+  mapStyle?: "brace" | "dict" | "ceylon" | "none";
+  arrayStyle?: "bracket" | "brace" | "vec" | "none";
+  lambdaStyle?: "function" | "arrow" | "arrow1" | "fun" | "ceylon";
+  varKw?: string;             // untyped let keyword (Ballerina var)
+  compound?: boolean;         // false = expand += to x = x + v
   assignOp?: string;          // Koka :=
   paramDefault?: boolean;     // untyped params get int type
   retDefault?: boolean;       // return-value fns get int return type
@@ -292,8 +438,183 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
       [cfg.nullLit ?? "null"]: { kind: "null" },
     },
     opMap: cfg.opMap,
+    primaryHook: (pp) => {
+      const save = pp.pos;
+      const tryLambda = (params: Param[], body: () => Expr | Stmt[] | null): Expr | null => {
+        const b = body();
+        return b === null ? null : { kind: "lambda", params, body: b };
+      };
+      const parseParams = (): Param[] | null => {
+        if (!pp.match("(")) return null;
+        const out: Param[] = [];
+        while (!pp.is(")") && !pp.eof()) {
+          // $name (Hack) / Type name / name: Type / name
+          pp.match("$");
+          if (pp.peek().kind === "ident" && pp.peek(1).kind === "ident") {
+            const ty = pp.next().value;
+            out.push({ name: pp.ident(), type: cfg.types[ty] ?? T.named(ty) });
+          } else if (pp.peek().kind === "ident") {
+            const nm = pp.ident();
+            let type: Type | undefined;
+            if (pp.match(":")) {
+              const ty = pp.ident();
+              type = cfg.types[ty] ?? T.named(ty);
+            }
+            out.push({ name: nm, type });
+          } else return null;
+          if (!pp.match(",")) break;
+        }
+        if (!pp.match(")")) return null;
+        return out;
+      };
+      const lambdaBody = (): Expr | Stmt[] | null => {
+        if (pp.is("{")) {
+          // brace body via a fresh BraceParser sharing tokens is not
+          // available; parse statements with the shared parser by
+          // re-entering through bp is impossible here, so only
+          // single return/expr bodies are claimed.
+          pp.next();
+          if (pp.match("return")) {
+            const e = pp.parseExpr();
+            pp.match(";");
+            if (pp.match("}")) return e;
+            return null;
+          }
+          const e = pp.parseExpr();
+          pp.match(";");
+          if (pp.match("}")) return e;
+          return null;
+        }
+        return pp.parseExpr();
+      };
+      // {1, 2, 3} array/sequence literal (AngelScript/Ceylon): claim
+      // only when no top-level ':' makes it a map literal.
+      if (pp.is("{")) {
+        let depth = 0, isMap = false;
+        for (let k = pp.pos; k < pp.toks.length; k++) {
+          const v = pp.toks[k]!.value;
+          if (v === "{" || v === "[" || v === "(") depth++;
+          else if (v === "}" || v === "]" || v === ")") { depth--; if (depth === 0) break; }
+          else if (depth === 1 && v === ":") { isMap = true; break; }
+          else if (depth === 1 && v === "=>") { isMap = true; break; }
+        }
+        if (!isMap && cfg.arrayStyle === "brace") {
+          pp.next();
+          const items: Expr[] = [];
+          while (!pp.is("}") && !pp.eof()) {
+            items.push(pp.parseExpr());
+            if (!pp.match(",")) break;
+          }
+          if (!pp.match("}")) { pp.pos = save; return null; }
+          return { kind: "array", items };
+        }
+        return null;
+      }
+      // dict[...] / vec[...] (Hack collections)
+      if ((pp.is("dict") || pp.is("vec")) && pp.peek(1).value === "[") {
+        const isDict = pp.next().value === "dict";
+        pp.next(); // [
+        if (isDict) {
+          const entries: { key: Expr; value: Expr }[] = [];
+          while (!pp.is("]") && !pp.eof()) {
+            const key = pp.parseExpr();
+            if (!pp.match("=>")) { pp.pos = save; return null; }
+            entries.push({ key, value: pp.parseExpr() });
+            if (!pp.match(",")) break;
+          }
+          if (!pp.match("]")) { pp.pos = save; return null; }
+          return { kind: "map", entries };
+        }
+        const items: Expr[] = [];
+        while (!pp.is("]") && !pp.eof()) {
+          items.push(pp.parseExpr());
+          if (!pp.match(",")) break;
+        }
+        if (!pp.match("]")) { pp.pos = save; return null; }
+        return { kind: "array", items };
+      }
+      // map { k -> v } (Ceylon)
+      if (pp.is("map") && pp.peek(1).value === "{") {
+        pp.next(); pp.next();
+        const entries: { key: Expr; value: Expr }[] = [];
+        while (!pp.is("}") && !pp.eof()) {
+          const key = pp.parseExpr();
+          if (!pp.match("->")) { pp.pos = save; return null; }
+          entries.push({ key, value: pp.parseExpr() });
+          if (!pp.match(",")) break;
+        }
+        if (!pp.match("}")) { pp.pos = save; return null; }
+        return { kind: "map", entries };
+      }
+      if (!cfg.lambdaStyle) return null;
+      // function(params) [returns T] { ... } / fun(params) { ... }
+      if ((pp.is("function") || pp.is("fun")) && pp.peek(1).value === "(") {
+        pp.next();
+        const params = parseParams();
+        if (!params) { pp.pos = save; return null; }
+        if (pp.is("returns")) { pp.next(); pp.ident(); }
+        if (pp.match(":")) pp.ident();
+        const lam = tryLambda(params, lambdaBody);
+        if (!lam) pp.pos = save;
+        return lam;
+      }
+      // (params) => body / (params) ==> body
+      if (pp.is("(")) {
+        const params = parseParams();
+        if (params && (pp.match("=>") || pp.match("==>"))) {
+          const lam = tryLambda(params, lambdaBody);
+          if (!lam) pp.pos = save;
+          return lam;
+        }
+        pp.pos = save;
+        return null;
+      }
+      // param => body / param -> body (Flix/Grain single-param)
+      // param ==> body (Hack; lexer splits ==> into == >)
+      if (pp.peek().kind === "ident" &&
+          (pp.peek(1).value === "=>" || pp.peek(1).value === "->" ||
+           pp.peek(1).value === "==>" ||
+           (pp.peek(1).value === "==" && pp.peek(2).value === ">"))) {
+        const nm = pp.ident();
+        pp.next();
+        if (pp.is(">")) pp.next();
+        const lam = tryLambda([{ name: nm }], lambdaBody);
+        if (!lam) pp.pos = save;
+        return lam;
+      }
+      return null;
+    },
     stmtHook: (bp) => {
       const p = bp.p;
+      if ((p.is("variable") || p.is("value")) && p.peek(1).kind === "ident" &&
+          p.peek(2).kind === "ident") {
+        const save = p.pos;
+        try {
+          const mutable = p.next().value === "variable";
+          const type = bp.type();
+          const name = p.ident();
+          let init: Expr | undefined;
+          if (p.match("=")) init = bp.expr();
+          p.match(";");
+          return [{ kind: "let", name, type, mutable, init }];
+        } catch { p.pos = save; }
+      }
+      // Type[] name = ... / Type* name = ... (BraceParser type-first
+      // check requires an ident right after the type word)
+      if (p.peek().kind === "ident" &&
+          (p.peek().value in cfg.types || /^[A-Z]/.test(p.peek().value)) &&
+          ["[", "*", "<"].includes(p.peek(1).value)) {
+        const save = p.pos;
+        try {
+          const type = bp.type();
+          while (p.match("*")) { /* pointer bridged to value */ }
+          const name = p.ident();
+          let init: Expr | undefined;
+          if (p.match("=")) init = bp.expr();
+          p.match(";");
+          return [{ kind: "let", name, type, mutable: true, init }];
+        } catch { p.pos = save; }
+      }
       // foreach (Type x in xs) / foreach (x : xs) / foreach (xs as x)
       if (p.is("foreach") && (p.peek(1).value === "(" || p.peek(1).kind === "ident")) {
         p.next();
@@ -305,13 +626,24 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
           name = p.ident().replace(/^\$/, "");
         } else {
           // optional type word before the loop variable
-          if (p.peek().kind === "ident" && p.peek(1).kind === "ident") bp.type();
+          if (p.peek().kind === "ident" && p.peek(1).kind === "ident" &&
+              !["in", "of", "as"].includes(p.peek(1).value)) bp.type();
           name = p.ident().replace(/^\$/, "");
           if (!(p.match("in") || p.match(":"))) {
             bp.once("T2", `${lang}/foreach`, "foreach form not in subset");
             return [{ kind: "native", source: "foreach", lang }];
           }
           iter = bp.expr();
+          // foreach int k in 0 ..< 3 / 0 ... 3 / 0 .. 3 (Ballerina ranges)
+          if (p.is("..") || p.is("...")) {
+            const op = p.next().value;
+            const exclusive = p.match("<");
+            const to = bp.expr();
+            if (paren) p.expect(")");
+            const body = p.is("{") ? bp.block() : bp.stmt();
+            return [{ kind: "forRange", name, from: iter, to,
+              inclusive: op === ".." && !exclusive, body }];
+          }
         }
         if (paren) p.expect(")");
         const body = p.is("{") ? bp.block() : bp.stmt();
@@ -344,17 +676,47 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
     return last.kind === "expr"
       ? [...body.slice(0, -1), { kind: "return", value: last.expr }] : body;
   };
-  const expr = makeExpr({
+  const baseExpr = makeExpr({
     op: cfg.emitOp,
     calls: { print: cfg.printEmit },
     nullLit: cfg.nullLit ?? "null",
     trueLit: cfg.trueLit ?? "true", falseLit: cfg.falseLit ?? "false",
-    lambda: cfg.lambdaEmit
-      ? (e, s) => cfg.lambdaEmit!(
-          e.params.map((p) => p.name),
-          Array.isArray(e.body) ? "{ ... }" : s(e.body))
+    mapLit: (entries, s2) => cfg.mapStyle === "dict"
+      ? `dict[${entries.map((en) => `${s2(en.key)} => ${s2(en.value)}`).join(", ")}]`
+      : cfg.mapStyle === "ceylon"
+        ? `map { ${entries.map((en) => `${s2(en.key)} -> ${s2(en.value)}`).join(", ")} }`
+        : cfg.mapStyle === "brace"
+          ? `{${entries.map((en) => `${s2(en.key)}: ${s2(en.value)}`).join(", ")}}`
+          : (cfg.nullLit ?? "null"),
+    arrayLit: cfg.arrayStyle === "brace" ? (items) => `{${items.join(", ")}}`
+      : cfg.arrayStyle === "vec" ? (items) => `vec[${items.join(", ")}]`
       : undefined,
+    lambda: (e, s2) => {
+      const body = Array.isArray(e.body)
+        ? (e.body.length === 1 && e.body[0]!.kind === "return"
+            ? s2((e.body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" })
+            : "{ ... }")
+        : s2(e.body);
+      const ps = e.params.map((p) => p.name).join(", ");
+      switch (cfg.lambdaStyle) {
+        case "function": return `function(${ps}) { return ${body}; }`;
+        case "fun": return `fun(${ps}) { ${body} }`;
+        case "arrow1": return e.params.length === 1 ? `${ps} -> ${body}` : `(${ps}) -> ${body}`;
+        case "ceylon": return `(${e.params.map((p) => `${typeStr(p.type, cfg.typeTable)} ${p.name}`).join(", ")}) => ${body}`;
+        default: return cfg.lambdaEmit ? cfg.lambdaEmit(e.params.map((p) => p.name), body)
+          : `(${ps}) => ${body}`;
+      }
+    },
   });
+  const expr = (e: Expr): string => {
+    if (e.kind === "binary" && e.op === "+" && cfg.concatOp &&
+        (isStringy(e.left) || isStringy(e.right)))
+      return `(${expr(e.left)} ${cfg.concatOp} ${expr(e.right)})`;
+    if (e.kind === "interp" && cfg.concatOp)
+      return e.parts.map((p) => typeof p === "string" ? JSON.stringify(p) : expr(p))
+        .join(` ${cfg.concatOp} `);
+    return baseExpr(e);
+  };
   const type = (t?: Type) => typeStr(t, cfg.typeTable);
   const semi = cfg.semi === false ? "" : ";";
   const stmts = makeStmts({
@@ -365,6 +727,7 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
       : undefined,
     letDecl: (s, ex, ty) => {
       const init = s.init ? ` = ${ex(s.init)}` : "";
+      if (cfg.varKw && !s.type) return `${cfg.varKw} ${s.name}${init}${semi}`;
       switch (cfg.letStyle) {
         case "type-first": return `${ty(s.type)} ${s.name}${s.init ? init : ""}${semi}`;
         case "var": return `var ${s.name}${s.type ? `: ${ty(s.type)}` : ""}${init}${semi}`;
@@ -379,6 +742,8 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
       }
     },
     forEach: (s, body) => {
+      if (cfg.gate?.forEach === false)
+        return `${cfg.comment ?? "//"} slop T2 for-each (no form in ${lang} subset)`;
       const head = cfg.forEachStyle === "foreach-in" ? `foreach ${type({ kind: "int" })} ${s.name} in ${expr(s.iter)}`
         : cfg.forEachStyle === "foreach-as" ? `foreach (${expr(s.iter)} as $${s.name})`
         : cfg.forEachStyle === "foreach-colon" ? `foreach (${s.name} : ${expr(s.iter)})`
@@ -386,8 +751,10 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
       return `${head} {\n${indent(body)}\n}`;
     },
     forRange: (s, body) => {
+      if (cfg.gate?.forRange === false)
+        return `${cfg.comment ?? "//"} slop T2 for-range (no form in ${lang} subset)`;
       if (cfg.forRangeStyle === "foreach-range")
-        return `foreach (${type({ kind: "int" })} ${s.name} in ${expr(s.from)} ${s.inclusive ? "..." : "..<"} ${expr(s.to)}) {\n${indent(body)}\n}`;
+        return `foreach ${type({ kind: "int" })} ${s.name} in ${expr(s.from)} ${s.inclusive ? "..." : "..<"} ${expr(s.to)} {\n${indent(body)}\n}`;
       if (cfg.forRangeStyle === "for-range-in")
         return `for (${s.name} in ${expr(s.from)}..${s.inclusive ? expr(s.to) : `(${expr(s.to)} - 1)`}) {\n${indent(body)}\n}`;
       if (cfg.forRangeStyle === "while") {
@@ -642,11 +1009,18 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
       }
       if (cfg.printNote && hasPrint({ decls }))
         losses.t1(`${lang}/print`, cfg.printNote);
-      return { module: { decls }, losses };
+      return { module: { decls: canonicalForRange(decls) }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
-      emitGate(module, lang, losses, { lambda: cfg.lambda ?? false, ...cfg.gate });
+      let module = lowerForEmit(module0, lang, losses);
+      if (cfg.compound === false) module = expandCompoundModule(module);
+      emitGate(module, lang, losses, {
+        lambda: cfg.lambda ?? !!cfg.lambdaStyle,
+        map: !!cfg.mapStyle && cfg.mapStyle !== "none",
+        array: cfg.arrayStyle !== "none",
+        ...cfg.gate,
+      });
       if (cfg.printNote && hasPrint(module))
         losses.t1(`${lang}/print`, cfg.printNote);
       const { main, rest } = splitEntry(module);
@@ -718,6 +1092,10 @@ type IndentCfg = {
   comment: string;
   scans: T2Pat[];
   gate?: Parameters<typeof emitGate>[3];
+  lambda?: boolean;   // GDScript func(y): return ...
+  map?: boolean;      // GDScript dictionary literal
+  ternary?: boolean;  // a if cond else b (GDScript/Bend)
+  concatOp?: string;
 };
 
 function indentPreset(cfg: IndentCfg): LanguagePreset {
@@ -730,13 +1108,66 @@ function indentPreset(cfg: IndentCfg): LanguagePreset {
       null: { kind: "null" }, None: { kind: "null" }, nil: { kind: "null" },
     },
     opMap: { and: "&&", or: "||", not: "!" },
+    primaryHook: (pp) => {
+      if (!cfg.lambda || !pp.is("func") || pp.peek(1).value !== "(") return null;
+      const save = pp.pos;
+      pp.next(); pp.next();
+      const params: Param[] = [];
+      while (!pp.is(")") && !pp.eof()) {
+        params.push({ name: pp.ident() });
+        if (pp.match(":")) pp.ident();
+        if (!pp.match(",")) break;
+      }
+      if (!pp.match(")") || !pp.match(":")) { pp.pos = save; return null; }
+      pp.match("return");
+      return { kind: "lambda", params, body: pp.parseExpr() };
+    },
   };
-  const expr = makeExpr({
+  const baseExpr = makeExpr({
     calls: { print: "print" }, nullLit: cfg.nullLit,
     trueLit: cfg.trueLit, falseLit: cfg.falseLit,
     op: { "&&": "and", "||": "or", "!": "not " },
+    mapLit: (entries, s2) => cfg.map
+      ? `{${entries.map((en) => `${s2(en.key)}: ${s2(en.value)}`).join(", ")}}`
+      : cfg.nullLit,
+    lambda: (e, s2) => {
+      const body = Array.isArray(e.body)
+        ? (e.body.length === 1 && e.body[0]!.kind === "return"
+            ? s2((e.body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" })
+            : cfg.nullLit)
+        : s2(e.body);
+      return `func(${e.params.map((pp) => pp.name).join(", ")}): return ${body}`;
+    },
   });
+  const expr = (e: Expr): string => {
+    if (e.kind === "ternary" && cfg.ternary)
+      return `(${expr(e.then)} if ${expr(e.cond)} else ${expr(e.else)})`;
+    if (e.kind === "binary" && e.op === "+" && cfg.concatOp &&
+        (isStringy(e.left) || isStringy(e.right)))
+      return `(${expr(e.left)} ${cfg.concatOp} ${expr(e.right)})`;
+    return baseExpr(e);
+  };
   const type = (t?: Type) => typeStr(t, cfg.typeTable);
+  const parseE = (src: string, _cfg: LiftCfg, losses: Losses): Expr => {
+    if (cfg.ternary) {
+      let t = src.trim();
+      while (t.startsWith("(") && t.endsWith(")")) {
+        let depth = 0, wraps = true;
+        for (let k = 0; k < t.length; k++) {
+          if (t[k] === "(") depth++;
+          if (t[k] === ")") depth--;
+          if (depth === 0 && k < t.length - 1) { wraps = false; break; }
+        }
+        if (!wraps) break;
+        t = t.slice(1, -1).trim();
+      }
+      const m = t.match(/^(.+?)\s+if\s+(.+?)\s+else\s+(.+)$/);
+      if (m && !/^(if|while|for)\b/.test(t))
+        return { kind: "ternary", cond: parseE(m[2]!, _cfg, losses),
+          then: parseE(m[1]!, _cfg, losses), else: parseE(m[3]!, _cfg, losses) };
+    }
+    return parseExprStr(src, liftCfg, losses);
+  };
 
   type Line = { indent: number; text: string };
   const linesOf = (src: string): Line[] => {
@@ -769,7 +1200,7 @@ function indentPreset(cfg: IndentCfg): LanguagePreset {
       let m: RegExpMatchArray | null;
       if ((m = text.match(/^if\s+(.+?):\s*(.*)$/))) {
         i.n++;
-        const cond = parseExprStr(m[1]!, liftCfg, losses);
+        const cond = parseE(m[1]!, liftCfg, losses);
         const then = subBlock(m[2]);
         let els: Stmt[] | undefined;
         // elif chain / else
@@ -778,7 +1209,7 @@ function indentPreset(cfg: IndentCfg): LanguagePreset {
                /^elif\s+.+:\s*/.test(lines[i.n]!.text)) {
           const em = lines[i.n]!.text.match(/^elif\s+(.+?):\s*(.*)$/)!;
           i.n++;
-          chain.push({ cond: parseExprStr(em[1]!, liftCfg, losses), body: subBlock(em[2]) });
+          chain.push({ cond: parseE(em[1]!, liftCfg, losses), body: subBlock(em[2]) });
         }
         if (i.n < lines.length && lines[i.n]!.indent === line.indent &&
             /^else\s*:\s*(.*)$/.test(lines[i.n]!.text)) {
@@ -792,25 +1223,25 @@ function indentPreset(cfg: IndentCfg): LanguagePreset {
         out.push(node);
       } else if ((m = text.match(/^while\s+(.+?):\s*(.*)$/))) {
         i.n++;
-        out.push({ kind: "while", cond: parseExprStr(m[1]!, liftCfg, losses), body: subBlock(m[2]) });
+        out.push({ kind: "while", cond: parseE(m[1]!, liftCfg, losses), body: subBlock(m[2]) });
       } else if ((m = text.match(/^for\s+([A-Za-z_]\w*)\s+in\s+(.+?):\s*(.*)$/))) {
         i.n++;
         const iterSrc = m[2]!.trim();
         const range = iterSrc.match(/^range\((.*)\)$/);
         const body = subBlock(m[3]);
         if (range) {
-          const args = range[1]!.split(",").map((a) => parseExprStr(a.trim(), liftCfg, losses));
+          const args = range[1]!.split(",").map((a) => parseE(a.trim(), liftCfg, losses));
           out.push({
             kind: "forRange", name: m[1]!,
             from: args.length > 1 ? args[0]! : { kind: "int", value: 0 },
             to: args.length > 1 ? args[1]! : args[0]!, body,
           });
         } else {
-          out.push({ kind: "forEach", name: m[1]!, iter: parseExprStr(iterSrc, liftCfg, losses), body });
+          out.push({ kind: "forEach", name: m[1]!, iter: parseE(iterSrc, liftCfg, losses), body });
         }
       } else if ((m = text.match(/^return(?:\s+(.+))?$/))) {
         i.n++;
-        out.push({ kind: "return", value: m[1] ? parseExprStr(m[1], liftCfg, losses) : undefined });
+        out.push({ kind: "return", value: m[1] ? parseE(m[1], liftCfg, losses) : undefined });
       } else if (text === "break" || text === "continue" || text === "pass") {
         i.n++;
         if (text !== "pass") out.push({ kind: text });
@@ -819,18 +1250,18 @@ function indentPreset(cfg: IndentCfg): LanguagePreset {
         out.push({
           kind: "let", name: m[1]!, mutable: !text.startsWith("const"),
           type: m[2] ? cfg.types[m[2]] ?? T.named(m[2]) : undefined,
-          init: m[3] ? parseExprStr(m[3], liftCfg, losses) : undefined,
+          init: m[3] ? parseE(m[3], liftCfg, losses) : undefined,
         });
       } else if ((m = text.match(/^([A-Za-z_][\w.]*)\s*(\+|-|\*|\/)?=(?!=)\s*(.+)$/))) {
         i.n++;
-        const target = parseExprStr(m[1]!, liftCfg, losses);
+        const target = parseE(m[1]!, liftCfg, losses);
         out.push({
           kind: "assign", target, op: m[2] ? `${m[2]}=` : "=",
-          value: parseExprStr(m[3]!, liftCfg, losses),
+          value: parseE(m[3]!, liftCfg, losses),
         });
       } else {
         i.n++;
-        out.push({ kind: "expr", expr: parseExprStr(text.replace(/;$/, ""), liftCfg, losses) });
+        out.push({ kind: "expr", expr: parseE(text.replace(/;$/, ""), liftCfg, losses) });
       }
     }
     return out;
@@ -848,7 +1279,11 @@ function indentPreset(cfg: IndentCfg): LanguagePreset {
           break;
         case "assign": out.push(`${pad}${expr(s.target)} ${s.op} ${expr(s.value)}`); break;
         case "return": out.push(`${pad}return${s.value ? ` ${expr(s.value)}` : ""}`); break;
-        case "expr": out.push(`${pad}${expr(s.expr)}`); break;
+        case "expr":
+          if (!cfg.print && s.expr.kind === "call" && flattenName(s.expr.callee) === "print")
+            out.push(`${pad}${cfg.comment} slop T2 output (effect-threaded)`);
+          else out.push(`${pad}${expr(s.expr)}`);
+          break;
         case "if": {
           out.push(`${pad}if ${expr(s.cond)}:`);
           out.push(...emitStmts(s.then.length ? s.then : [{ kind: "expr", expr: { kind: "name", name: "pass" } }], depth + 1));
@@ -865,14 +1300,17 @@ function indentPreset(cfg: IndentCfg): LanguagePreset {
           break;
         }
         case "while":
+          if (!cfg.loop) { out.push(`${pad}${cfg.comment} slop T2 iteration (recursion required)`); break; }
           out.push(`${pad}while ${expr(s.cond)}:`);
           out.push(...emitStmts(s.body, depth + 1));
           break;
         case "forRange":
+          if (!cfg.loop) { out.push(`${pad}${cfg.comment} slop T2 counted iteration (recursion required)`); break; }
           out.push(`${pad}for ${s.name} in range(${expr(s.from)}, ${s.inclusive ? `(${expr(s.to)} + 1)` : expr(s.to)}):`);
           out.push(...emitStmts(s.body, depth + 1));
           break;
         case "forEach":
+          if (!cfg.loop) { out.push(`${pad}${cfg.comment} slop T2 collection iteration (recursion required)`); break; }
           out.push(`${pad}for ${s.name} in ${expr(s.iter)}:`);
           out.push(...emitStmts(s.body, depth + 1));
           break;
@@ -942,10 +1380,12 @@ function indentPreset(cfg: IndentCfg): LanguagePreset {
       }
       return { module: { decls }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
+      const module = cfg.ternary ? module0 : lowerForEmit(module0, lang, losses);
       emitGate(module, lang, losses, {
-        print: cfg.print, loop: cfg.loop, lambda: false, ...cfg.gate,
+        print: cfg.print, loop: cfg.loop,
+        lambda: !!cfg.lambda, map: !!cfg.map, ...cfg.gate,
       });
       const { main, rest } = splitEntry(module);
       const out: string[] = [];
@@ -1077,6 +1517,13 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
         losses.t1(`${lang}/keyword`, `keyword/symbol ${x} lifted as string`);
         return { kind: "string", value: x.replace(/^[:']/, "") };
       }
+      const parts = x.split(".");
+      if (parts.length > 1 && parts.every((pp) => /^[A-Za-z_]\w*$/.test(pp))) {
+        let acc: Expr = { kind: "name", name: parts[0]!.replace(/-/g, "_") };
+        for (const pp of parts.slice(1))
+          acc = { kind: "member", object: acc, name: pp.replace(/-/g, "_") };
+        return acc;
+      }
       return { kind: "name", name: x.replace(/-/g, "_") };
     }
     if (isVec(x)) return { kind: "array", items: x.slice(1).map((i) => toExpr(i, losses)) };
@@ -1099,8 +1546,23 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
       }
       if (h === "not") return { kind: "unary", op: "!", expr: toExpr(args[0]!, losses) };
       if (h === "if") {
-        losses.t2(`${lang}/if-expr`, "if in expression position is outside the subset");
-        return { kind: "native", source: "(if ...)", lang };
+        return { kind: "ternary", cond: toExpr(args[0]!, losses),
+          then: toExpr(args[1]!, losses),
+          else: args[2] !== undefined ? toExpr(args[2], losses) : { kind: "null" } };
+      }
+      if (h === "cond") {
+        // (cond (c1 v1) (else v2)) -> nested ternary
+        let acc: Expr = { kind: "null" };
+        for (let k = args.length - 1; k >= 0; k--) {
+          const clause = args[k]!;
+          if (!isList(clause)) continue;
+          const c = clause[1];
+          const v = clause[2] !== undefined ? toExpr(clause[2], losses) : { kind: "null" } as Expr;
+          acc = c === "else" || c === "t" || c === true as unknown
+            ? v
+            : { kind: "ternary", cond: toExpr(c as Sexpr, losses), then: v, else: acc };
+        }
+        return acc;
       }
       if (h === "fn" || h === "lambda") {
         const paramsRaw = isVec(args[0]!) || isList(args[0]!) ? args[0]!.slice(1) : [];
@@ -1112,6 +1574,13 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
           kind: "lambda", params,
           body: body.length === 1 ? toExpr(body[0]!, losses) : toStmts(body, losses),
         };
+      }
+      if ((h === "get" || h === "aref") && args.length === 2) {
+        const obj = toExpr(args[0]!, losses);
+        const key = toExpr(args[1]!, losses);
+        if (key.kind === "string" && /^[A-Za-z_]\w*$/.test(key.value) && h === "get")
+          return { kind: "member", object: obj, name: key.value };
+        return { kind: "index", object: obj, index: key };
       }
       if (h && cfg.printLift.includes(h))
         return { kind: "call", callee: { kind: "name", name: "print" },
@@ -1202,6 +1671,8 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
         case "return":
           out.push({ kind: "return", value: args[0] !== undefined ? toExpr(args[0], losses) : undefined });
           break;
+        case "break": out.push({ kind: "break" }); break;
+        case "continue": out.push({ kind: "continue" }); break;
         case "do": case "progn": case "begin":
           out.push(...toStmts(args, losses));
           break;
@@ -1232,7 +1703,11 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
         return cfg.paramBrackets === "[]" ? `[${e.items.map(exprStrL).join(" ")}]`
           : `(vector ${e.items.map(exprStrL).join(" ")})`;
       case "map":
-        return `{${e.entries.map((en) => `${exprStrL(en.key)} ${exprStrL(en.value)}`).join(" ")}}`;
+        return cfg.id === "hy" || cfg.id === "janet"
+          ? `{${e.entries.map((en) => `${exprStrL(en.key)} ${exprStrL(en.value)}`).join(" ")}}`
+          : cfg.nullLit; // carp/emacs: map T2-gated, placeholder
+      case "ternary":
+        return `(if ${exprStrL(e.cond)} ${exprStrL(e.then)} ${exprStrL(e.else)})`;
       case "binary": return `(${OP_EMIT[e.op] ?? e.op} ${exprStrL(e.left)} ${exprStrL(e.right)})`;
       case "unary": return e.op === "!" ? `(not ${exprStrL(e.expr)})` : `(- ${exprStrL(e.expr)})`;
       case "call": {
@@ -1240,7 +1715,11 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
         const callee = flat === "print" ? cfg.printEmit : exprStrL(e.callee);
         return `(${callee}${e.args.length ? " " + e.args.map(exprStrL).join(" ") : ""})`;
       }
-      case "member": return `${exprStrL(e.object)}.${e.name}`;
+      case "member":
+        return cfg.id === "hy" ? `${exprStrL(e.object)}.${e.name}`
+          : cfg.id === "janet" ? `(get ${exprStrL(e.object)} :${e.name})`
+          : cfg.id === "emacs-lisp" ? `(oref ${exprStrL(e.object)} ${e.name})`
+          : `(${e.name} ${exprStrL(e.object)})`; // carp accessor
       case "index": return cfg.id === "emacs-lisp"
         ? `(aref ${exprStrL(e.object)} ${exprStrL(e.index)})`
         : `(get ${exprStrL(e.object)} ${exprStrL(e.index)})`;
@@ -1267,9 +1746,12 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
         case "let":
           out.push(`(${cfg.defKw} ${s.name}${s.init ? ` ${exprStrL(s.init)}` : ""})`);
           break;
-        case "assign":
-          out.push(`(${cfg.setKw} ${exprStrL(s.target)} ${exprStrL(s.value)})`);
+        case "assign": {
+          const val = s.op === "=" ? s.value
+            : { kind: "binary", op: s.op.slice(0, -1), left: s.target, right: s.value } as Expr;
+          out.push(`(${cfg.setKw} ${exprStrL(s.target)} ${exprStrL(val)})`);
           break;
+        }
         case "return":
           if (cfg.returnKw) out.push(`(${cfg.returnKw}${s.value ? ` ${exprStrL(s.value)}` : ""})`);
           else if (last && tailReturn) out.push(s.value ? exprStrL(s.value) : cfg.nullLit);
@@ -1300,8 +1782,12 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
             out.push(`(for [${s.name} (range ${exprStrL(s.from)} ${s.inclusive ? `(+ ${exprStrL(s.to)} 1)` : exprStrL(s.to)})] ${emitStmts(s.body).join(" ")})`);
           else if (cfg.forStyle === "janet")
             out.push(`(for ${s.name} ${exprStrL(s.from)} ${s.inclusive ? `(+ ${exprStrL(s.to)} 1)` : exprStrL(s.to)} ${emitStmts(s.body).join(" ")})`);
-          else if (cfg.forStyle === "dolist")
-            out.push(`(dotimes (${s.name} ${exprStrL(s.to)}) ${emitStmts(s.body).join(" ")})`);
+          else if (cfg.forStyle === "dolist") {
+            if (s.from.kind === "int" && s.from.value === 0 && !s.inclusive)
+              out.push(`(dotimes (${s.name} ${exprStrL(s.to)}) ${emitStmts(s.body).join(" ")})`);
+            else
+              out.push(`(let ((${s.name} ${exprStrL(s.from)})) (while (${s.inclusive ? "<=" : "<"} ${s.name} ${exprStrL(s.to)}) ${emitStmts(s.body).join(" ")} (setq ${s.name} (+ ${s.name} 1))))`);
+          }
           else
             out.push(`(for [${s.name} ${exprStrL(s.from)} ${exprStrL(s.to)}] ${emitStmts(s.body).join(" ")})`);
           break;
@@ -1311,7 +1797,7 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
           break;
         }
         case "break": out.push(cfg.id === "janet" ? "(break)" : cfg.nullLit); break;
-        case "continue": out.push(cfg.nullLit); break;
+        case "continue": out.push(cfg.id === "janet" ? "(continue)" : cfg.nullLit); break;
         case "comment": out.push(`${cfg.comment} ${s.text}`); break;
         case "native": out.push(`${cfg.comment} slop T2 native ${s.lang}: ${s.source}`); break;
         default: out.push(`${cfg.comment} slop T2 ${s.kind}`);
@@ -1359,6 +1845,20 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
           if (body.length && body[body.length - 1]!.kind === "expr") {
             const lastStmt = body[body.length - 1] as Extract<Stmt, { kind: "expr" }>;
             body[body.length - 1] = { kind: "return", value: lastStmt.expr };
+          } else if (body.length && body[body.length - 1]!.kind === "if") {
+            const tailIf = (st: Extract<Stmt, { kind: "if" }>): Stmt => {
+              const branch = (ss: Stmt[]): Stmt[] => {
+                const last = ss[ss.length - 1];
+                if (!last) return ss;
+                if (last.kind === "expr")
+                  return [...ss.slice(0, -1), { kind: "return", value: last.expr }];
+                if (last.kind === "if") return [...ss.slice(0, -1), tailIf(last)];
+                return ss;
+              };
+              return { ...st, then: branch(st.then),
+                else: st.else ? branch(st.else) : undefined };
+            };
+            body[body.length - 1] = tailIf(body[body.length - 1] as Extract<Stmt, { kind: "if" }>);
           }
           decls.push({ kind: "fn", name, params, body });
         } else if (h === "def" || h === "var" || h === "defvar" || h === "defconst") {
@@ -1377,7 +1877,8 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
     emit(module) {
       const losses = new Losses();
       emitGate(module, lang, losses, {
-        lambda: true, breakContinue: cfg.id === "janet", ...cfg.gate,
+        lambda: true, breakContinue: cfg.id === "janet",
+        map: cfg.id === "hy" || cfg.id === "janet", ...cfg.gate,
       });
       if (cfg.printNote && hasPrint(module)) losses.t1(`${lang}/print`, cfg.printNote);
       if (cfg.id === "emacs-lisp")
@@ -1554,9 +2055,9 @@ function kwPreset(cfg: KwCfg): LanguagePreset {
           out.push({ kind: "assign",
             target: parseE(target, losses), op: "=", value: parseE(m[2]!, losses) });
         }
-      } else if (/^(break|continue|exit\s+(do|for|while|repeat))$/i.test(line)) {
+      } else if (/^(break|continue|exit(\s+(do|for|while|repeat))?|loop|next\s+repeat)$/i.test(line)) {
         i.n++;
-        out.push({ kind: /continue/i.test(line) ? "continue" : "break" });
+        out.push({ kind: /continue|loop|next/i.test(line) ? "continue" : "break" });
       } else {
         i.n++;
         const e = parseE(line.replace(/;$/, ""), losses);
@@ -1606,8 +2107,14 @@ function kwPreset(cfg: KwCfg): LanguagePreset {
           out.push(...cfg.emitWhile(s.cond ? expr(s.cond) : cfg.trueLit, body).map((l) => pad + l));
           break;
         }
-        case "break": out.push(pad + "break"); break;
-        case "continue": out.push(pad + "continue"); break;
+        case "break":
+          out.push(pad + (lang === "applescript" || lang === "livecode" ? "exit repeat"
+            : lang === "basic" ? "EXIT DO" : "EXIT"));
+          break;
+        case "continue":
+          out.push(pad + (lang === "dbase" || lang === "harbour" ? "LOOP"
+            : lang === "livecode" ? "next repeat" : "continue"));
+          break;
         case "comment": out.push(`${pad}${cfg.comment} ${s.text}`); break;
         case "native": out.push(`${pad}${cfg.comment} slop T2 native ${s.lang}: ${s.source}`); break;
         default: out.push(`${pad}${cfg.comment} slop T2 ${s.kind}`);
@@ -1652,11 +2159,16 @@ function kwPreset(cfg: KwCfg): LanguagePreset {
           for (const s of stmts) pushMain(decls, s);
         }
       }
-      return { module: { decls }, losses };
+      const ordered = [...decls.filter((d) => !(d.kind === "fn" && d.name === "_main")),
+        ...decls.filter((d) => d.kind === "fn" && d.name === "_main")];
+      return { module: { decls: canonicalForRange(mergeLetAssign(ordered)) }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
-      emitGate(module, lang, losses, { lambda: false, ...cfg.gate });
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses));
+      emitGate(module, lang, losses, {
+        lambda: false, map: lang === "applescript", ...cfg.gate,
+      });
       const out: string[] = [];
       const decls = cfg.mainFirst
         ? [...module.decls.filter((d) => d.kind === "fn" && d.name === "_main"),
@@ -1883,9 +2395,11 @@ export const ats = ((): LanguagePreset => {
       }
       return { module: { decls }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
-      emitGate(module, lang, losses, { lambda: false, forEach: false, breakContinue: false });
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses));
+      emitGate(module, lang, losses, { lambda: false, forEach: false, breakContinue: false,
+        map: false, array: false });
       const type = (t?: Type) => typeStr(t, { int: "int", float: "double", bool: "bool",
         void: "void", string: "string", any: "int" });
       const out: string[] = [];
@@ -2063,9 +2577,11 @@ export const austral = ((): LanguagePreset => {
       }
       return { module: { decls }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
-      emitGate(module, lang, losses, { lambda: false, forEach: false, nullLit: false });
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses));
+      emitGate(module, lang, losses, { lambda: false, forEach: false, nullLit: false,
+        map: false, array: false, breakContinue: false });
       const type = (t?: Type) => typeStr(t, { int: "Int", float: "Float64", bool: "Bool",
         void: "Unit", string: "String", any: "Int" });
       const fns: string[] = [];
@@ -2108,8 +2624,14 @@ export const clarion = ((): LanguagePreset => {
   };
   const fix = kwExprFix({ amp: true, eq: true });
   const parseE = (src: string, losses: Losses) => parseExprStr(fix(src), liftCfg, losses);
-  const expr = makeExpr({ calls: { print: "MESSAGE" }, nullLit: "0",
+  const baseExpr = makeExpr({ calls: { print: "MESSAGE" }, nullLit: "0",
     trueLit: "TRUE", falseLit: "FALSE", op: { "&&": "AND", "||": "OR", "==": "=", "!=": "<>" } });
+  const expr = (e: Expr): string =>
+    e.kind === "binary" && e.op === "+" && (isStringy(e.left) || isStringy(e.right))
+      ? `(${expr(e.left)} & ${expr(e.right)})`
+      : e.kind === "interp"
+        ? e.parts.map((pp) => typeof pp === "string" ? JSON.stringify(pp) : expr(pp)).join(" & ")
+        : baseExpr(e);
   const clarionType = (t?: Type) => typeStr(t, { int: "LONG", float: "REAL", bool: "BYTE",
     void: "LONG", string: "STRING(255)", any: "LONG" });
 
@@ -2223,7 +2745,9 @@ export const clarion = ((): LanguagePreset => {
         [/\bTHREAD\b|\bBIND\b/, "thread", "threads/bind are outside the subset"],
       ]);
       const lines = source.split("\n")
-        .map((l) => l.replace(/!.*$/, "").trim()).filter(Boolean);
+        .map((l) => l.split(/("(?:\\.|[^"\\])*")/g)
+          .map((part, idx) => idx % 2 === 1 ? part : part.replace(/!.*$/, ""))
+          .join("").trim()).filter(Boolean);
       const decls: Decl[] = [];
       const prototypes = new Map<string, { params: Type[]; ret?: Type }>();
       const i = { n: 0 };
@@ -2235,11 +2759,11 @@ export const clarion = ((): LanguagePreset => {
           i.n++;
           while (i.n < lines.length && !/^END$/i.test(lines[i.n]!)) {
             const pm = lines[i.n]!.match(
-              /^([A-Za-z_]\w*)\s+PROCEDURE\(([^)]*)\)(?:\s*,\s*([A-Za-z]+))?/i);
+              /^([A-Za-z_]\w*)\s+PROCEDURE\((.*)\)(?:\s*,\s*([A-Za-z]+(?:\(\d+\))?))?$/i);
             if (pm) {
               prototypes.set(pm[1]!.toLowerCase(), {
                 params: pm[2]!.trim() ? pm[2]!.split(",").map((t) =>
-                  liftCfg.types[t.trim().toUpperCase()] ?? T.any) : [],
+                  liftCfg.types[t.trim().toUpperCase().replace(/\(.*\)/, "")] ?? T.any) : [],
                 ret: pm[3] ? liftCfg.types[pm[3].toUpperCase()] : undefined,
               });
             }
@@ -2248,7 +2772,7 @@ export const clarion = ((): LanguagePreset => {
           i.n++; // END
           continue;
         }
-        const fm = line.match(/^([A-Za-z_]\w*)\s+PROCEDURE\(([^)]*)\)/i);
+        const fm = line.match(/^([A-Za-z_]\w*)\s+PROCEDURE\((.*)\)$/i);
         if (fm) {
           i.n++;
           const proto = prototypes.get(fm[1]!.toLowerCase());
@@ -2257,7 +2781,8 @@ export const clarion = ((): LanguagePreset => {
                 const parts = p.trim().split(/\s+/);
                 const name = parts[parts.length - 1]!;
                 const ty = parts.length > 1
-                  ? liftCfg.types[parts[0]!.toUpperCase()] : proto?.params[idx];
+                  ? liftCfg.types[parts[0]!.toUpperCase().replace(/\(.*\)/, "")]
+                  : proto?.params[idx];
                 return { name, type: ty };
               })
             : [];
@@ -2291,9 +2816,11 @@ export const clarion = ((): LanguagePreset => {
       }
       return { module: { decls }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
-      emitGate(module, lang, losses, { lambda: false, forEach: false, map: false, nullLit: false });
+      const module = lowerForEmit(module0, lang, losses);
+      emitGate(module, lang, losses, { lambda: false, forEach: false, map: false, nullLit: false,
+        array: false });
       const { main, rest } = splitEntry(module);
       const fns = rest.filter((d): d is FnDecl => d.kind === "fn");
       const out: string[] = ["PROGRAM", "MAP"];
@@ -2360,7 +2887,7 @@ export const logo = ((): LanguagePreset => {
     // arity table: defined procedures + builtins in subset
     const arity = new Map<string, number>([
       ["print", 1], ["show", 1], ["type", 1], ["output", 1],
-      ["count", 1], ["first", 1], ["last", 1], ["abs", 1], ["sqrt", 1],
+      ["count", 1], ["first", 1], ["last", 1], ["abs", 1], ["sqrt", 1], ["item", 2],
       ["int", 1], ["round", 1], ["random", 1], ["sum", 2], ["difference", 2],
       ["product", 2], ["quotient", 2], ["remainder", 2], ["power", 2],
       ["and", 2], ["or", 2], ["not", 1],
@@ -2412,6 +2939,12 @@ export const logo = ((): LanguagePreset => {
       }
       if (/^-?\d+$/.test(t)) return { kind: "int", value: parseInt(t) };
       if (/^-?\d+\.\d+$/.test(t)) return { kind: "float", value: parseFloat(t) };
+      if (t === "[") {
+        const items: Expr[] = [];
+        while (peek() !== "]" && peek() !== undefined) items.push(parseExpr());
+        if (peek() === "]") next();
+        return { kind: "array", items };
+      }
       if (t.startsWith(":")) return { kind: "name", name: t.slice(1) };
       if (t.startsWith('"')) return { kind: "string", value: t.slice(1) };
       if (t === "true") return { kind: "bool", value: true };
@@ -2438,6 +2971,7 @@ export const logo = ((): LanguagePreset => {
         const n = arity.get(t.toLowerCase())!;
         const args: Expr[] = [];
         for (let k = 0; k < n; k++) args.push(parseExpr());
+        if (t === "item") return { kind: "index", object: args[1]!, index: args[0]! };
         return { kind: "call",
           callee: { kind: "name", name: ["print", "show", "type"].includes(t) ? "print" : t },
           args };
@@ -2493,6 +3027,16 @@ export const logo = ((): LanguagePreset => {
           const to = parseExpr();
           if (peek() === "]") next();
           out.push({ kind: "forRange", name, from, to, inclusive: true, body: parseBlock() });
+        } else if (t === "foreach") {
+          next();
+          const iter = parseExpr();
+          const varTok = peek();
+          // foreach [list] [body] with ? as element, or foreach list "x [body]
+          let name = "_item";
+          if (varTok?.startsWith('"')) { name = next()!.slice(1); }
+          const body = parseBlock();
+          out.push({ kind: "forEach", name, iter, body });
+          losses.t1("logo/foreach", "foreach lifted as forEach; element variable bridged");
         } else if (t === "repeat") {
           next();
           const count = parseExpr();
@@ -2530,7 +3074,7 @@ export const logo = ((): LanguagePreset => {
     switch (e.kind) {
       case "int": case "float": return String(e.value);
       case "bool": return e.value ? "true" : "false";
-      case "string": return `"${e.value}`;
+      case "string": return /\s/.test(e.value) ? `[${e.value}]` : `"${e.value}`;
       case "null": return '""';
       case "name": return `:${e.name}`;
       case "interp": return e.parts.map((p) =>
@@ -2550,7 +3094,8 @@ export const logo = ((): LanguagePreset => {
         const name = flat === "print" ? "print" : expr(e.callee).replace(/^:/, "");
         return `(${name}${e.args.length ? " " + e.args.map(expr).join(" ") : ""})`;
       }
-      case "member": return `:${e.name}`;
+      case "member": return `:${e.name}`; // T2-gated
+      case "ternary": return `(ifelse ${expr(e.cond)} [${expr(e.then)}] [${expr(e.else)}])`;
       case "index": return `(item ${expr(e.index)} ${expr(e.object)})`;
       case "lambda": return '""';
       case "await": return expr(e.expr);
@@ -2576,6 +3121,10 @@ export const logo = ((): LanguagePreset => {
         `for [${s.name} ${expr(s.from)} ${s.inclusive ? expr(s.to) : `(${expr(s.to)} - 1)`}] [`,
         ...emitStmts(s.body).map((l) => "  " + l), "]",
       ];
+      case "forEach": return [
+        `foreach ${expr(s.iter)} "${s.name} [`,
+        ...emitStmts(s.body).map((l) => "  " + l), "]",
+      ];
       case "comment": return [`; ${s.text}`];
       case "native": return [`; slop T2 native ${s.lang}: ${s.source}`];
       default: return [`; slop T2 ${s.kind}`];
@@ -2591,14 +3140,15 @@ export const logo = ((): LanguagePreset => {
         [/\b(fd|forward|bk|back|rt|right|lt|left|penup|pendown|pu|pd|home|clearscreen|cs|setxy|setpos|arc|circle)\b/,
           "turtle", "turtle graphics are native-only"],
         [/\b(run|eval|apply|invoke)\b/, "eval", "eval/run is outside the subset"],
-        [/\b(foreach|map|filter|reduce)\b/, "higher-order", "higher-order list ops are outside the subset"],
+        [/\b(map|filter|reduce)\b/, "higher-order", "higher-order list ops are outside the subset"],
       ]);
       return { module: { decls: parseProgram(source, losses) }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
-      emitGate(module, lang, losses, { lambda: false, forEach: false, map: false,
-        nullLit: false, breakContinue: false });
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses));
+      emitGate(module, lang, losses, { lambda: false, map: false,
+        nullLit: false, breakContinue: false, member: false });
       const out: string[] = [];
       for (const d of module.decls) {
         if (d.kind === "fn" && d.name === "_main") out.push(...emitStmts(d.body));
@@ -2754,9 +3304,23 @@ export const kap = ((): LanguagePreset => {
           params.set("⍵", "x");
           paramList.push({ name: "x" });
         }
-        const value = parseLineExpr(tokenize(bodySrc), params);
-        decls.push({ kind: "fn", name: dfn[1]!, params: paramList,
-                     body: [{ kind: "return", value }] });
+        const segments = bodySrc.split("⋄").map((x) => x.trim()).filter(Boolean);
+        const body: Stmt[] = [];
+        for (const seg of segments) {
+          let gm: RegExpMatchArray | null;
+          if ((gm = seg.match(/^([A-Za-z_]\w*)\s*←\s*(.+)$/))) {
+            body.push({ kind: "let", name: gm[1]!, mutable: true,
+              init: parseLineExpr(tokenize(gm[2]!), params) });
+          } else if ((gm = seg.match(/^(.+?):\s*(.+)$/)) && segments.length > 1 &&
+                     seg !== segments[segments.length - 1]) {
+            body.push({ kind: "if",
+              cond: parseLineExpr(tokenize(gm[1]!), params),
+              then: [{ kind: "return", value: parseLineExpr(tokenize(gm[2]!), params) }] });
+          } else {
+            body.push({ kind: "return", value: parseLineExpr(tokenize(seg), params) });
+          }
+        }
+        decls.push({ kind: "fn", name: dfn[1]!, params: paramList, body });
         continue;
       }
       const assign = line.match(/^([A-Za-z_]\w*)\s*←\s*(.+)$/);
@@ -2811,16 +3375,20 @@ export const kap = ((): LanguagePreset => {
       ]);
       return { module: { decls: parseKap(source, losses) }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
+      const module = expandCompoundModule(module0);
       emitGate(module, lang, losses, { print: false, loop: false, lambda: false,
-        map: false, nullLit: false, breakContinue: false });
+        map: false, nullLit: false, breakContinue: false, member: false });
       const out: string[] = [];
       for (const d of module.decls) {
         if (d.kind === "fn" && d.name === "_main") {
           for (const s of d.body) {
             if (s.kind === "let") out.push(`${s.name} ← ${s.init ? expr(s.init) : "0"}`);
             else if (s.kind === "assign") out.push(`${expr(s.target)} ← ${expr(s.value)}`);
+            else if (s.kind === "expr" && s.expr.kind === "call" &&
+                     flattenName(s.expr.callee) === "print")
+              out.push("⍝ slop T2 output (effect outside subset)");
             else if (s.kind === "expr") out.push(expr(s.expr));
             else {
               losses.t2(`kap/${s.kind}`, `${s.kind} has no form in the Kap subset`);
@@ -2828,13 +3396,39 @@ export const kap = ((): LanguagePreset => {
             }
           }
         } else if (d.kind === "fn") {
-          const ret = d.body.length === 1 && d.body[0]!.kind === "return"
-            ? (d.body[0] as Extract<Stmt, { kind: "return" }>).value : undefined;
-          if (!ret) {
-            losses.t2("kap/fn-body", "Kap dfn subset is a single expression body");
+          const paramMap0 = new Map<string, string>();
+          if (d.params.length >= 2) {
+            paramMap0.set(d.params[0]!.name, "⍺");
+            paramMap0.set(d.params[1]!.name, "⍵");
+          } else if (d.params.length === 1) paramMap0.set(d.params[0]!.name, "⍵");
+          const segments: string[] = [];
+          let kapOk = d.body.length > 0;
+          for (const st of d.body) {
+            if (st.kind === "let")
+              segments.push(`${st.name} ← ${st.init ? expr(st.init, paramMap0) : "0"}`);
+            else if (st.kind === "assign" && st.target.kind === "name")
+              segments.push(`${st.target.name} ← ${expr(st.value, paramMap0)}`);
+            else if (st.kind === "return")
+              segments.push(expr(st.value ?? { kind: "int", value: 0 }, paramMap0));
+            else if (st.kind === "if" && st.then.length === 1 &&
+                     st.then[0]!.kind === "return" && !st.else?.length)
+              segments.push(`${expr(st.cond, paramMap0)}: ${expr((st.then[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "int", value: 0 }, paramMap0)}`);
+            else if (st.kind === "if" && st.then.length === 1 && st.else?.length === 1 &&
+                     st.then[0]!.kind === "return" && st.else[0]!.kind === "return") {
+              segments.push(`${expr(st.cond, paramMap0)}: ${expr((st.then[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "int", value: 0 }, paramMap0)}`);
+              segments.push(expr((st.else[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "int", value: 0 }, paramMap0));
+            } else kapOk = false;
+          }
+          if (!kapOk) {
+            losses.t2("kap/fn-body", "Kap dfn subset is lets/guards/tail expression (⋄ segments)");
             out.push(`⍝ slop T2 fn ${d.name}`);
             continue;
           }
+          if (d.params.length > 2)
+            losses.t2("kap/params", "dfns take at most two arguments (⍺/⍵)");
+          out.push(`${d.name} ← {${segments.join(" ⋄ ")}}`);
+          continue;
+          const ret = undefined;
           const paramMap = new Map<string, string>();
           if (d.params.length >= 2) {
             paramMap.set(d.params[0]!.name, "⍺");
@@ -2871,6 +3465,7 @@ export const angelscript = bracePreset({
   retStyle: "none", letStyle: "type-first", typeFirst: true, entry: "main", mainRet: "void",
   printLift: ["print"], printEmit: "print",
   printNote: "AngelScript has no standard print; host must register print()",
+  arrayStyle: "brace", lambdaStyle: "function", gate: { forEach: false },
   scans: [
     [/@\s*[A-Za-z_]/, "handle", "object handles (@) are native-only"],
     [/\bforeach\b/, "foreach", "foreach over dictionary/array is outside the subset"],
@@ -2884,7 +3479,7 @@ export const ballerina = bracePreset({
   id: "ballerina", name: "Ballerina", extensions: ["bal"],
   semantics: sem({ intOverflow: "wrap", division: "trunc", truthiness: "strict-bool",
     null: "nil", string: "utf8", async: "coroutine", memory: "gc" }),
-  types: { int: T.int, float: T.float, boolean: T.bool, string: T.string, decimal: T.float },
+  types: { int: T.int, float: T.float, boolean: T.bool, string: T.string, decimal: T.float, anydata: T.any },
   typeTable: { int: "int", float: "float", bool: "boolean", void: "()", string: "string", any: "anydata" },
   fnStyle: "ballerina", fnKw: "function", paramStyle: "type-first", retStyle: "returns", retDefault: true,
   letStyle: "type-first", typeFirst: true, entry: "main",
@@ -2894,6 +3489,7 @@ export const ballerina = bracePreset({
   nullLit: "()",
   keywords: { true: { kind: "bool", value: true }, false: { kind: "bool", value: false } },
   forEachStyle: "foreach-in", forRangeStyle: "foreach-range",
+  mapStyle: "brace", varKw: "var", lambdaStyle: "function",
   scans: [
     [/\bcheck\b|\bcheckpanic\b/, "check", "check error propagation is native-only"],
     [/\berror\b|\bfail\b/, "error", "error values are outside the subset"],
@@ -2938,6 +3534,7 @@ export const ceylon = bracePreset({
   letStyle: "value", typeFirst: true, entry: "run",
   printLift: ["print"], printEmit: "print",
   forEachStyle: "in", forRangeStyle: "for-range-in",
+  mapStyle: "ceylon", arrayStyle: "brace", lambdaStyle: "ceylon", compound: false,
   scans: [
     [/\bclass\b|\binterface\b|\bobject\b/, "class", "classes/interfaces/objects are outside the subset"],
     [/\bswitch\b|\bcase\b/, "switch", "switch/case is outside the subset"],
@@ -2957,6 +3554,7 @@ export const cone = bracePreset({
   letStyle: "let", entry: "main", paramDefault: true, retDefault: true,
   printLift: ["println"], printEmit: "println",
   printNote: "println bridged; Cone IO is library-provided, check import",
+  gate: { forEach: false },
   scans: [
     [/\bregion\b|\bperm\b|\bref\b/, "permission", "permissions/regions are native-only"],
     [/\bstruct\b|\btrait\b|\bimpl\b/, "struct", "structs/traits are outside the subset"],
@@ -2972,6 +3570,7 @@ export const cyclone = bracePreset({
   retStyle: "none", letStyle: "type-first", typeFirst: true, entry: "main", mainRet: "int",
   printLift: ["printf"], printEmit: "printf",
   printNote: "printf is format-based; format string not synthesized",
+  arrayStyle: "none", gate: { forEach: false },
   scans: [
     [/@\s*(region|fat|thin|zeroterm)/, "region", "region/pointer qualifiers are native-only"],
     [/\bregion\b|\brnew\b/, "region", "regions are native-only"],
@@ -2992,6 +3591,8 @@ export const flix = bracePreset({
   letStyle: "let-mut", entry: "main", mainRet: "Unit", paramDefault: true, retDefault: true,
   printLift: ["println"], printEmit: "println",
   forRangeStyle: "while",
+  lambdaStyle: "arrow1", concatOp: "++", compound: false,
+  preLift: (s) => s.replace(/\s\+\+\s/g, " + "),
   gate: { forEach: false },
   scans: [
     [/\beff\b|\\\s*(IO|Pure)\b/, "effect", "effect annotations are native-only"],
@@ -3013,6 +3614,7 @@ export const gml = bracePreset({
   keywords: { true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
     undefined: { kind: "null" }, noone: { kind: "null" } },
   printLift: ["show_debug_message"], printEmit: "show_debug_message",
+  mapStyle: "brace", lambdaStyle: "function",
   gate: { forEach: false },
   scans: [
     [/\bwith\s*\(/, "with", "with/instance scope is native-only"],
@@ -3031,6 +3633,7 @@ export const grain = bracePreset({
   fnStyle: "let-arrow", paramStyle: "bare", retStyle: "none",
   letStyle: "let-mut", entry: "top", tailReturn: true,
   printLift: ["print"], printEmit: "print",
+  lambdaStyle: "arrow", compound: false,
   header: "module Main",
   preLift: (s) => s.replace(/^\s*module\s+\w+\s*$/m, ""),
   gate: { forEach: false },
@@ -3052,10 +3655,15 @@ export const hack = bracePreset({
   letStyle: "assign", entry: "entrypoint", varPrefix: "$", retDefault: true,
   printLift: ["echo"], printEmit: "echo",
   header: "// strict",
-  preLift: (s) => s.replace(/^\s*\/\/\s*strict\s*$/m, "").replace(/^\s*<\?hh.*$/m, ""),
+  preLift: (s) => s.replace(/^\s*\/\/\s*strict\s*$/m, "").replace(/^\s*<\?hh.*$/m, "")
+    .replace(/\s\.\s/g, " + "), // spaced . is concat; member access is unspaced
   forEachStyle: "foreach-as",
+  mapStyle: "dict", arrayStyle: "vec", concatOp: ".",
+  lambdaStyle: "arrow",
+  lambdaEmit: (ps, body) => ps.length === 1 ? `$${ps[0]} ==> ${body}`
+    : `(${ps.map((n) => `$${n}`).join(", ")}) ==> ${body}`,
   scans: [
-    [/\bvec\[|\bdict\[|\bkeyset\[/, "collection", "vec/dict/keyset literals are outside the subset"],
+    [/\bkeyset\[/, "collection", "keyset literals are outside the subset"],
     [/\basync\b|\bawait\b|\bAwaitable\b/, "async", "async/Awaitable is outside the subset"],
     [/\bclass\b|\binterface\b|\btrait\b|\bshape\b/, "class", "classes/shapes are outside the subset"],
     [/\b===\b|\b!==\b/, "strict-eq", "=== strict equality bridged check needed"],
@@ -3076,6 +3684,8 @@ export const holyc = bracePreset({
     NULL: { kind: "null" }, true: { kind: "bool", value: true }, false: { kind: "bool", value: false } },
   printLift: ["Print"], printEmit: "Print",
   printNote: "Print bridged; HolyC native output is printf-style string statements",
+  arrayStyle: "none", gate: { forEach: false },
+  preLift: (s) => s.replace(/\b(U8|I64|I32|U64|U32|F64)\s*\*/g, "$1"),
   scans: [
     [/\bclass\b|\bunion\b/, "class", "class/union are outside the subset"],
     [/\basm\b|\bimport\b/, "asm", "inline asm/import are native-only"],
@@ -3118,8 +3728,10 @@ export const koka = bracePreset({
   printLift: ["println"], printEmit: "println",
   preLift: (s) => s
     .replace(/\bwhile\s*\{([^{}]*)\}\s*\{/g, "while ($1) {")
-    .replace(/^(\s*[A-Za-z_]\w*)\s*:=/gm, "$1 ="),
+    .replace(/^(\s*[A-Za-z_]\w*)\s*:=/gm, "$1 =")
+    .replace(/\s\+\+\s/g, " + "),
   forRangeStyle: "while",
+  lambdaStyle: "fun", concatOp: "++", compound: false,
   gate: { forEach: false },
   scans: [
     [/<[a-z][\w\s,]*>/, "effect", "effect rows <...> are native-only"],
@@ -3135,6 +3747,7 @@ export const gdscript = indentPreset({
   semantics: sem({ intOverflow: "wrap", division: "trunc", truthiness: "python",
     null: "null", string: "utf8", async: "coroutine", memory: "rc" }),
   fnKw: "func", letKw: "var", entry: "ready", print: true, loop: true,
+  lambda: true, map: true, ternary: true,
   trueLit: "true", falseLit: "false", nullLit: "null", comment: "#",
   types: { int: T.int, float: T.float, bool: T.bool, String: T.string, void: T.void },
   typeTable: { int: "int", float: "float", bool: "bool", void: "void", string: "String", any: "Variant" },
@@ -3151,7 +3764,7 @@ export const bend = indentPreset({
   id: "bend", name: "Bend", extensions: ["bend"],
   semantics: sem({ intOverflow: "wrap", division: "float", truthiness: "strict-bool",
     null: "none", string: "utf8", async: "none", memory: "gc" }),
-  fnKw: "def", entry: "main", print: false, loop: false,
+  fnKw: "def", entry: "main", print: false, loop: false, ternary: true,
   trueLit: "True", falseLit: "False", nullLit: "None", comment: "#",
   types: { u24: T.int, i24: T.int, f24: T.float, bool: T.bool },
   typeTable: { int: "u24", float: "f24", bool: "bool", void: "None", string: "String", any: "u24" },
