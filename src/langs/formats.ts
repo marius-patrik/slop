@@ -148,6 +148,21 @@ function blockPlain(b: DocBlock): string {
   }
 }
 
+/** Doc-embed value from blocksToData: code/document bridged into a data
+ *  format. Serializers for formats whose syntax cannot hold it as data
+ *  (makefile, systemd-unit) render it as a commented listing instead of
+ *  invalid variables (`$slop = doc`, `blocks = [object Object]`). */
+const isDocEmbed = (v: DocData): v is Record<string, DocData> =>
+  isObj(v) && v.$slop === "doc" && Array.isArray(v.blocks);
+function docEmbedComments(v: Record<string, DocData>, comment: string): string[] {
+  const out = [`${comment} slop doc embed: source document/code listing ` +
+    `(not executable in this format; see loss report)`];
+  for (const b of v.blocks as unknown as DocBlock[])
+    for (const line of blockPlain(b).split("\n"))
+      out.push(line ? `${comment} ${line}` : comment);
+  return out;
+}
+
 // ------------------------------------------------------------ inline core
 type InlineRule = {
   re: RegExp;
@@ -1428,7 +1443,7 @@ function emitIni(v: DocData, lang: string, losses: Losses): string {
   const scalar = (x: DocData): string => {
     if (typeof x === "string") return x;
     losses.t1(`${lang}/type`, `${typeof x} value stringified (${lang} values are strings)`);
-    return x === null ? "" : String(x);
+    return x === null ? "" : typeof x === "object" ? JSON.stringify(x) : String(x);
   };
   const out: string[] = [];
   const section = (name: string | null, obj: Record<string, DocData>) => {
@@ -1460,10 +1475,50 @@ export const editorconfig = dataPreset("lang/editorconfig", "EditorConfig",
   ["editorconfig"],
   (s, l) => parseIni(s, "editorconfig", l),
   (v, l) => emitIni(v, "editorconfig", l));
+/** systemd-analyze verify refuses a .service with assignments outside a
+ *  section or no ExecStart=/ExecStop=/SuccessAction=. Emit a loadable
+ *  unit always: doc embeds become a commented listing over a no-op
+ *  service; flat keys move into [Unit]; a missing service command
+ *  defaults to /bin/true. Every invention is a named T1. */
+function emitSystemdUnit(v: DocData, losses: Losses): string {
+  if (isDocEmbed(v)) {
+    losses.t1("systemd-unit/doc-embed",
+      "document/code listing kept as comments over a no-op service " +
+      "(ExecStart=/bin/true); it does not run the source");
+    return [...docEmbedComments(v, ";"), "",
+      "[Unit]", "Description=slop doc embed (see comments above)", "",
+      "[Service]", "ExecStart=/bin/true", "",
+      "[Install]", "WantedBy=multi-user.target", ""].join("\n");
+  }
+  const root: Record<string, DocData> = {};
+  if (isObj(v)) {
+    const flat: Record<string, DocData> = {};
+    for (const [k, x] of Object.entries(v))
+      if (isObj(x)) root[k] = { ...x }; else flat[k] = x;
+    if (Object.keys(flat).length) {
+      losses.t1("systemd-unit/flat-keys",
+        "top-level keys moved into [Unit] (assignments outside a section are invalid)");
+      root.Unit = { ...flat, ...(isObj(root.Unit) ? root.Unit : {}) };
+    }
+  } else {
+    losses.t1("systemd-unit/scalar", "non-object value kept as [Unit] Description");
+    root.Unit = { Description: typeof v === "string" ? v : JSON.stringify(v) };
+  }
+  const service = isObj(root.Service) ? root.Service : {};
+  if (!("ExecStart" in service) && !("ExecStop" in service) &&
+      !("SuccessAction" in service)) {
+    losses.t1("systemd-unit/exec-start-default",
+      "no ExecStart=/ExecStop=/SuccessAction= in source; ExecStart=/bin/true " +
+      "added so the unit loads (it runs nothing)");
+    service.ExecStart = "/bin/true";
+  }
+  root.Service = service;
+  return emitIni(root, "systemd-unit", losses);
+}
 export const systemdUnit = dataPreset("lang/systemd-unit", "systemd Unit",
   ["service", "unit"],
   (s, l) => parseIni(s, "systemd-unit", l),
-  (v, l) => emitIni(v, "systemd-unit", l));
+  (v, l) => emitSystemdUnit(v, l));
 
 // ---- Java Properties --------------------------------------------------------
 function parseProperties(src: string, losses: Losses): DocData {
@@ -1887,13 +1942,43 @@ export const makefile = dataPreset("lang/makefile", "Makefile", ["mk"],
     return buildValue(vars, targets);
   },
   (v, l) => {
+    // `make -n` refuses a makefile with no target ("No targets"), and a
+    // doc embed is not make data: render it as a commented listing over
+    // a no-op default target instead of `$slop = doc` / JSON variables.
+    if (isDocEmbed(v)) {
+      l.t1("makefile/doc-embed",
+        "document/code listing kept as comments over a no-op `all` target; " +
+        "it does not build or run the source");
+      return [...docEmbedComments(v, "#"), "",
+        ".PHONY: all", "all:", "\t@true", ""].join("\n");
+    }
     const { vars, targets, extra } = readBuild(v, "makefile", l);
     if (extra.length)
       l.t1("makefile/extra", `${extra.length} foreign build command(s) dropped`);
     const out: string[] = [];
-    for (const [k, x] of Object.entries(vars))
-      out.push(`${k} = ${typeof x === "string" ? x : JSON.stringify(x)}`);
+    for (const [k, x] of Object.entries(vars)) {
+      // Plain-object keys/values are not necessarily make syntax: a key
+      // with spaces/`:`/`#`/`=` breaks the assignment, `#` in a value
+      // starts a comment, and `$(...)` would expand if the var is used.
+      const name = k.replace(/[^A-Za-z0-9_.-]/g, "_");
+      if (name !== k)
+        l.t1("makefile/var-name", `variable name ${JSON.stringify(k)} sanitized to ${name}`);
+      let value = typeof x === "string" ? x : JSON.stringify(x);
+      if (/[#\n]|\$\(|\$\{/.test(value)) {
+        l.t1("makefile/var-escape",
+          `value of ${name} escaped for make (#, newline, $(...) expansion)`);
+        value = value.replace(/\$/g, "$$$$").replace(/#/g, "\\#")
+          .replace(/\s*\n\s*/g, " ");
+      }
+      out.push(`${name} = ${value}`);
+    }
     if (Object.keys(vars).length) out.push("");
+    if (!targets.length) {
+      l.t1("makefile/default-target",
+        "no targets in source; no-op `all` target added (make refuses " +
+        "a target-less makefile)");
+      out.push(".PHONY: all", "all:", "\t@true", "");
+    }
     for (const t of targets) {
       const deps = [...t.deps, ...(t.srcs ?? [])];
       if (t.srcs?.length)

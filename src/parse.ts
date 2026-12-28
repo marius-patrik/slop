@@ -1,5 +1,32 @@
 // Shared lexer + expression parser. Language files supply statement/decl grammar.
-import type { Expr, Span } from "./ir";
+import type { Expr, Param, Span, Stmt, Type } from "./ir";
+import { T } from "./ir";
+import { switchToIf } from "./emit";
+
+const switchToIfCore = (subject: Expr, cases: { values: Expr[] | null; body: Stmt[] }[]): Stmt[] =>
+  switchToIf(subject, cases, { fallthrough: true });
+
+/** Build a try stmt, mirroring the first handler into the legacy fields. */
+function tryStmtOf(body: Stmt[],
+  catches: { name?: string; type?: string; body: Stmt[] }[],
+  finallyBody?: Stmt[]): Stmt {
+  const first = catches[0];
+  return { kind: "try", body,
+    catchName: first?.name, catchType: first?.type, catchBody: first?.body,
+    catches: catches.length > 1 ? catches : undefined, finallyBody };
+}
+
+/** Rename bare self/cls to canonical this (Python method bodies). */
+function renameSelf<T>(node: T): T {
+  if (Array.isArray(node)) return node.map(renameSelf) as T;
+  if (node && typeof node === "object") {
+    const o = { ...(node as Record<string, unknown>) };
+    if (o.kind === "name" && (o.name === "self" || o.name === "cls")) o.name = "this";
+    for (const k of Object.keys(o)) o[k] = renameSelf(o[k]);
+    return o as T;
+  }
+  return node;
+}
 
 export type Tok = {
   kind: "num" | "str" | "interp" | "regex" | "ident" | "punct" | "comment" | "newline" | "indent" | "dedent" | "eof";
@@ -321,6 +348,16 @@ export class Parser {
   bitwiseHigh = false; // python/ruby: & | ^ bind tighter than comparisons
   sliceIndex = false; // xs[a:b:c] -> slice(xs, a|null, b|null, c?)
   spread = false;     // ...x in array/call -> __spread(x); {...m} -> __spread entry
+  /** Loss sink for shared-grammar approximations (async-for, dispose
+   *  protocol, dropped type text...). Language files should wire this to
+   *  their Losses; until they do, these approximations are unreported —
+   *  the constructs were previously T2 refusals or silent drops. */
+  onLoss?: (tier: "T1" | "T2", construct: string, detail: string) => void;
+  /** Nested Python class names seen so far: calls to them are
+   *  constructor calls (IR `new`), like top-level class instantiation. */
+  classNames = new Set<string>();
+  private tempSeq = 0;
+  private paramPrelude: Stmt[] = [];
 
   parseExpr(): Expr {
     const e = this.parseCoalesce();
@@ -456,7 +493,20 @@ export class Parser {
     if (["!", "-", "+", "~"].includes(op) && (t.kind === "punct" || t.value in this.opMap)) {
       this.next(); return { kind: "unary", op, expr: this.parsePow() };
     }
-    if (t.value === "await") { this.next(); return { kind: "await", expr: this.parseUnary() }; }
+    if (t.value === "await") {
+      // await using x = e (TS explicit resource management): statement
+      // marker, see ir.ts __awaitUsing. Only the declaration pattern;
+      // `await using(...)` / `await using.x` stay ordinary expressions.
+      if ((this.lang === "typescript" || this.lang === "javascript") &&
+          this.peek(1).value === "using" && this.peek(2).kind === "ident" &&
+          this.peek(3).value === "=") {
+        this.next(); this.next();
+        const name = this.ident(); this.expect("=");
+        return { kind: "call", callee: { kind: "name", name: "__awaitUsing" },
+          args: [{ kind: "string", value: name }, this.parseExpr()] };
+      }
+      this.next(); return { kind: "await", expr: this.parseUnary() };
+    }
     if (t.value === "new") {
       const hooked = this.primaryHook?.(this); // lang-specific new (Java/PHP/...)
       if (hooked) return this.parsePostfix(hooked); // new X(1).method()
@@ -599,7 +649,10 @@ export class Parser {
       }
       let e = b;
       for (const link of ls) {
-        if (link.kind === "call") e = { kind: "call", callee: e, args: link.args };
+        if (link.kind === "call")
+          e = this.lang === "python" && e.kind === "name" && this.classNames.has(e.name)
+            ? { kind: "new", callee: e, args: link.args }
+            : { kind: "call", callee: e, args: link.args };
         else if (link.kind === "member") e = { kind: "member", object: e, name: link.name, optional: link.optional };
         else if (link.kind === "index") e = { kind: "index", object: e, index: link.index };
         else if (link.kind === "slice")
@@ -674,8 +727,22 @@ export class Parser {
   }
   parsePrimary(): Expr {
     this.skipComments();
+    // Nested declarations / function expressions: statement parsers in
+    // the language files fall through to parseExpr for these, so the
+    // shared parser claims them here (named lambda / marker calls, see
+    // ir.ts). Patterns are guarded so ordinary identifiers named
+    // function/class/interface/enum/using still parse as names.
+    const nested = this.parseNestedDecl();
+    if (nested) return nested;
+    const startTok = this.peek().value;
     const hooked = this.primaryHook?.(this);
-    if (hooked) return hooked;
+    if (hooked) {
+      // Hooks that parse async arrows/lambdas historically dropped the
+      // async flag (await then landed in a sync target function).
+      if (startTok === "async" && hooked.kind === "lambda" && !hooked.async)
+        return { ...hooked, async: true };
+      return hooked;
+    }
     const t = this.next();
     if (t.kind === "num") {
       const isFloat = /[.eE]/.test(t.value) && !/^0[xX]/.test(t.value);
@@ -755,6 +822,18 @@ export class Parser {
           this.skipComments();
           if (this.spread && this.match("...")) {
             entries.push({ key: { kind: "string", value: "__spread" }, value: this.parseExpr() });
+          } else if ((this.lang === "typescript" || this.lang === "javascript") &&
+              this.peek().kind === "ident" &&
+              ((this.peek(1).value === "(") ||
+               (this.is("async") && this.peek(1).kind === "ident" && this.peek(2).value === "("))) {
+            // object method shorthand { m(x) {..}, async n() {..} }
+            const isAsync = this.match("async");
+            const mname = this.ident();
+            const params = this.parseGenericParams();
+            const ret = this.match(":") ? this.parseGenericType() : undefined;
+            const body = this.parseBraceBlock();
+            entries.push({ key: { kind: "string", value: mname },
+              value: { kind: "lambda", params, ret, body, async: isAsync || undefined, name: mname } });
           } else {
             const kt = this.peek();
             // shorthand {x, y: 1}
@@ -783,12 +862,937 @@ export class Parser {
     }
     throw new Error(`${this.lang}: unexpected "${t.value}" line ${t.span.line}`);
   }
+  // ---- nested declarations & generic body grammar ----
+  // Statement parsers in language files cover their top level; nested
+  // def/function/class bodies that fall through to parseExpr are parsed
+  // here with a shared subset grammar (brace + Python suites). Anything
+  // outside the subset throws, which lift() reports as T2 — never a
+  // silent drop. Encodings: see ir.ts (named lambda, __class etc.).
+
+  private marker(name: string, args: Expr[]): Expr {
+    return { kind: "call", callee: { kind: "name", name }, args };
+  }
+  private strMap(entries: { key: string; value: Expr }[]): Expr {
+    return { kind: "map", entries: entries.map((e) => ({
+      key: { kind: "string" as const, value: e.key }, value: e.value })) };
+  }
+
+  /** Claim nested decl / fn-expr patterns, or return null. */
+  parseNestedDecl(): Expr | null {
+    const v = this.peek().value;
+    if (this.lang === "python") {
+      if (v === "def" && this.peek(1).kind === "ident") return this.parsePyDef(false);
+      if (v === "async" && this.peek(1).value === "def" && this.peek(2).kind === "ident") {
+        this.next(); return this.parsePyDef(true);
+      }
+      if (v === "class" && this.peek(1).kind === "ident" &&
+          ["(", ":", "["].includes(this.peek(2).value)) return this.parsePyClass();
+      return null;
+    }
+    if (this.lang !== "typescript" && this.lang !== "javascript") return null;
+    // async x => body (single-param async arrow; hooks cover async (..) =>)
+    if (v === "async" && this.peek(1).kind === "ident" && this.peek(2).value === "=>") {
+      this.next(); const name = this.ident(); this.expect("=>");
+      const body = this.is("{") ? this.parseBraceBlock() : this.parseExpr();
+      return { kind: "lambda", params: [{ name }], body, async: true };
+    }
+    if (v === "function" && (this.peek(1).kind === "ident" || this.peek(1).value === "(" || this.peek(1).value === "*"))
+      return this.parseFnExpr(false);
+    if (v === "async" && this.peek(1).value === "function") {
+      this.next(); return this.parseFnExpr(true);
+    }
+    if (v === "class" && (this.peek(1).kind === "ident" || this.peek(1).value === "{" || this.peek(1).value === "extends"))
+      return this.parseClassExpr();
+    if (v === "interface" && this.peek(1).kind === "ident" &&
+        ["{", "extends", "<"].includes(this.peek(2).value)) return this.parseInterfaceDecl();
+    if (v === "enum" && this.peek(1).kind === "ident" && this.peek(2).value === "{")
+      return this.parseEnumDecl();
+    if (v === "using" && this.peek(1).kind === "ident" && this.peek(2).value === "=") {
+      this.next(); const name = this.ident(); this.expect("=");
+      return this.marker("__using", [{ kind: "string", value: name }, this.parseExpr()]);
+    }
+    return null;
+  }
+
+  private parseFnExpr(isAsync: boolean): Expr {
+    this.expect("function");
+    if (this.is("*")) throw new Error(`${this.lang}: generator function* not in IR (T2)`);
+    const name = this.peek().kind === "ident" ? this.ident() : undefined;
+    this.skipTypeParams();
+    const params = this.parseGenericParams();
+    const ret0 = this.match(":") ? this.parseGenericType() : undefined;
+    const ret = isAsync && ret0?.kind === "named" && ret0.name === "Promise" && ret0.args?.[0]
+      ? ret0.args[0] : ret0;
+    const body = [...this.paramPrelude, ...this.parseBraceBlock()];
+    this.paramPrelude = [];
+    return { kind: "lambda", params, ret, body, async: isAsync || undefined, name };
+  }
+
+  private skipTypeParams() {
+    if (!this.is("<")) return;
+    let depth = 0;
+    do {
+      const t = this.next().value;
+      if (t === "<") depth++;
+      else if (t === ">") depth--;
+      else if (t === ">>") depth -= 2;
+    } while (depth > 0 && !this.eof());
+  }
+
+  private skipBalanced(open: string, close: string) {
+    let depth = 0;
+    do {
+      const t = this.next().value;
+      if (t === open) depth++;
+      else if (t === close) depth--;
+    } while (depth > 0 && !this.eof());
+  }
+
+  /** Subset type parser for nested signatures: common names, generics,
+   *  arrays, unions (lowered to any), object/tuple/fn types (any).
+   *  Consumes exactly one type; used for TS + Python annotations. */
+  parseGenericType(): Type {
+    this.skipComments();
+    const t = this.peek();
+    if (["readonly", "keyof", "unique", "abstract", "infer"].includes(t.value)) {
+      this.next(); return this.parseGenericType();
+    }
+    if (t.value === "typeof") { this.next(); this.ident(); return T.any; }
+    if (t.value === "(") { // fn type or parenthesised
+      this.skipBalanced("(", ")");
+      if (this.match("=>")) { this.parseGenericType(); return T.any; }
+      return this.typePostfix(T.any);
+    }
+    if (t.value === "{") { this.skipBalanced("{", "}"); return this.typePostfix(T.any); }
+    if (t.value === "[") { this.skipBalanced("[", "]"); return this.typePostfix(T.array(T.any)); }
+    if (t.kind === "str" || t.kind === "num") { this.next(); return this.typePostfix(T.any); }
+    if (t.value === "-" && this.peek(1).kind === "num") { this.next(); this.next(); return T.any; }
+    let name = this.ident();
+    while (this.is(".") && this.peek(1).kind === "ident") { this.next(); name = this.ident(); }
+    let args: Type[] | undefined;
+    if (this.is("<")) {
+      this.next(); args = [this.parseGenericType()];
+      while (this.match(",")) args.push(this.parseGenericType());
+      if (!this.match(">")) { if (this.peek().value === ">>") this.next(); else this.expect(">"); }
+    } else if (this.is("[") && this.peek(1).value !== "]" && this.lang === "python") {
+      this.next(); args = [this.parseGenericType()];
+      while (this.match(",")) args.push(this.parseGenericType());
+      this.expect("]");
+    }
+    const base: Type =
+      ["number", "float", "double"].includes(name) ? T.float
+      : ["int", "long", "short", "byte"].includes(name) ? T.int
+      : ["string", "str", "char"].includes(name) ? T.string
+      : ["boolean", "bool"].includes(name) ? T.bool
+      : ["void", "None", "never", "undefined"].includes(name) ? T.void
+      : ["any", "Any", "unknown", "object", "Object"].includes(name) ? T.any
+      : ["Array", "list", "List", "Iterable", "Sequence"].includes(name)
+        ? T.array(args?.[0] ?? T.any)
+      : ["Map", "dict", "Dict", "Record"].includes(name)
+        ? T.map(args?.[0] ?? T.string, args?.[1] ?? T.any)
+      : ["Optional", "Option"].includes(name) ? T.option(args?.[0] ?? T.any)
+      : ["Set", "set"].includes(name) ? T.array(args?.[0] ?? T.any)
+      : T.named(name, args);
+    return this.typePostfix(base);
+  }
+  private typePostfix(base: Type): Type {
+    let t = base;
+    for (;;) {
+      if (this.is("[") && this.peek(1).value === "]") {
+        this.next(); this.next(); t = T.array(t); continue;
+      }
+      if (this.is("|") || this.is("&")) {
+        // union/intersection: consume the rest, lower to any (null/void
+        // arm becomes option when the other side is a single type)
+        this.next();
+        const other = this.parseGenericType();
+        t = other.kind === "void" || other.kind === "any" && false
+          ? T.option(t) : T.any;
+        continue;
+      }
+      return t;
+    }
+  }
+
+  /** Parameter list for nested signatures (TS + Python spellings). */
+  parseGenericParams(opts: { dropSelf?: boolean } = {}): Param[] {
+    this.expect("(");
+    const params: Param[] = [];
+    this.paramPrelude = [];
+    while (!this.is(")") && !this.eof()) {
+      this.skipComments();
+      if (this.lang === "python" && (this.is("/") || (this.is("*") && this.peek(1).value === ","))) {
+        this.next(); this.match(","); continue;
+      }
+      const variadic = this.match("...") || this.match("*") || this.match("**");
+      // parameter properties / modifiers
+      while (["public", "private", "protected", "readonly", "override"].includes(this.peek().value))
+        this.next();
+      if (this.is("{") || this.is("[")) {
+        const tmp = `__arg${this.tempSeq++}`;
+        this.paramPrelude.push(...this.parsePatternBinds({ kind: "name", name: tmp }));
+        const type = this.match(":") ? this.parseGenericType() : undefined;
+        const def = this.match("=") ? this.parseExpr() : undefined;
+        params.push({ name: tmp, type, default: def, variadic: variadic || undefined });
+      } else {
+        const name = this.ident();
+        const optional = this.match("?");
+        const type = this.match(":") ? this.parseGenericType() : undefined;
+        const def = this.match("=") ? this.parseExpr() : undefined;
+        if (!(opts.dropSelf && (name === "self" || name === "cls")))
+          params.push({ name, type, default: def, optional: optional || undefined,
+            variadic: variadic || undefined });
+      }
+      if (!this.match(",")) break;
+      this.skipComments();
+    }
+    this.expect(")");
+    return params;
+  }
+
+  /** Destructuring pattern binds against a source expr (let/param/for). */
+  parsePatternBinds(src: Expr): Stmt[] {
+    const out: Stmt[] = [];
+    const withDefault = (access: Expr): Expr =>
+      this.match("=") ? { kind: "binary", op: "??", left: access, right: this.parseExpr() } : access;
+    if (this.match("{")) {
+      while (!this.is("}") && !this.eof()) {
+        this.skipComments();
+        if (this.is("...")) throw new Error(`${this.lang}: object rest pattern not in IR (T2)`);
+        const keyTok = this.next();
+        const key = keyTok.value;
+        const access: Expr = { kind: "member", object: src, name: key };
+        if (this.match(":")) {
+          if (this.is("{") || this.is("[")) out.push(...this.parsePatternBinds(access));
+          else out.push({ kind: "let", name: this.ident(), mutable: true, init: withDefault(access) });
+        } else {
+          out.push({ kind: "let", name: key, mutable: true, init: withDefault(access) });
+        }
+        if (!this.match(",")) break;
+        this.skipComments();
+      }
+      this.expect("}");
+      return out;
+    }
+    this.expect("[");
+    let idx = 0;
+    while (!this.is("]") && !this.eof()) {
+      if (this.match(",")) { idx++; continue; }
+      if (this.match("...")) {
+        const name = this.ident();
+        out.push({ kind: "let", name, mutable: true, init: { kind: "call",
+          callee: { kind: "name", name: "slice" },
+          args: [src, { kind: "int", value: idx }, { kind: "null" }] } });
+      } else {
+        const access: Expr = { kind: "index", object: src, index: { kind: "int", value: idx } };
+        if (this.is("{") || this.is("[")) out.push(...this.parsePatternBinds(access));
+        else out.push({ kind: "let", name: this.ident(), mutable: true, init: withDefault(access) });
+      }
+      idx++;
+      if (!this.match(",")) break;
+      this.skipComments();
+    }
+    this.expect("]");
+    return out;
+  }
+
+  /** Brace block with the generic statement grammar. */
+  parseBraceBlock(): Stmt[] {
+    this.expect("{");
+    const body: Stmt[] = [];
+    while (!this.is("}") && !this.eof()) body.push(...this.parseGenericStmt());
+    this.expect("}");
+    return body;
+  }
+  private genericBlockOrOne(): Stmt[] {
+    return this.is("{") ? this.parseBraceBlock() : this.parseGenericStmt();
+  }
+
+  parseGenericStmt(): Stmt[] {
+    this.skipSemis();
+    const t = this.peek();
+    if (t.kind === "comment") { this.next(); return [{ kind: "comment", text: t.value }]; }
+    if (this.is("}")) return [];
+    if (["const", "let", "var"].includes(t.value)) {
+      const mutable = t.value !== "const";
+      this.next();
+      const out: Stmt[] = [];
+      for (;;) {
+        if (this.is("{") || this.is("[")) {
+          const tmp = `__d${this.tempSeq++}`;
+          const binds = this.parsePatternBinds({ kind: "name", name: tmp });
+          const init = this.match("=") ? this.parseExpr() : undefined;
+          out.push({ kind: "let", name: tmp, mutable: false, init }, ...binds);
+        } else {
+          const name = this.ident();
+          const type = this.match(":") ? this.parseGenericType() : undefined;
+          const init = this.match("=") ? this.parseExpr() : undefined;
+          out.push({ kind: "let", name, type, mutable, init });
+        }
+        if (!this.match(",")) break;
+      }
+      this.match(";");
+      return out;
+    }
+    if (t.value === "return") {
+      this.next();
+      const v = this.is(";") || this.is("}") ? undefined : this.parseExpr();
+      this.match(";");
+      return [{ kind: "return", value: v }];
+    }
+    if (t.value === "if") {
+      this.next(); this.expect("(");
+      const cond = this.parseExpr(); this.expect(")");
+      const then = this.genericBlockOrOne();
+      let els: Stmt[] | undefined;
+      if (this.match("else")) els = this.genericBlockOrOne();
+      return [{ kind: "if", cond, then, else: els }];
+    }
+    if (t.value === "while") {
+      this.next(); this.expect("(");
+      const cond = this.parseExpr(); this.expect(")");
+      return [{ kind: "while", cond, body: this.genericBlockOrOne() }];
+    }
+    if (t.value === "do") {
+      this.next();
+      const body = this.genericBlockOrOne();
+      this.expect("while"); this.expect("(");
+      const cond = this.parseExpr(); this.expect(")"); this.match(";");
+      this.onLoss?.("T1", `${this.lang}/do-while`, "do-while lowered to body + while");
+      return [...body, { kind: "while", cond, body }];
+    }
+    if (t.value === "for") return this.parseGenericFor();
+    if (t.value === "switch") {
+      this.next(); this.expect("(");
+      const subject = this.parseExpr(); this.expect(")"); this.expect("{");
+      const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+      while (!this.is("}") && !this.eof()) {
+        if (this.match("case")) {
+          const v = this.parseExpr(); this.expect(":");
+          cases.push({ values: [v], body: [] });
+        } else if (this.match("default")) {
+          this.expect(":");
+          cases.push({ values: null, body: [] });
+        } else if (cases.length) cases[cases.length - 1]!.body.push(...this.parseGenericStmt());
+        else throw new Error(`${this.lang}: statement before first switch case (T2)`);
+      }
+      this.expect("}");
+      return switchToIfCore(subject, cases);
+    }
+    if (t.value === "try") {
+      this.next();
+      const body = this.parseBraceBlock();
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      while (this.match("catch")) {
+        let name: string | undefined; const types: string[] = [];
+        if (this.match("(")) {
+          // TS: catch (e) / catch (e: unknown); Java-style: catch (A | B e)
+          const first = this.ident();
+          if (this.match(":")) { this.parseGenericType(); name = first; }
+          else if (this.is("|") || this.peek().kind === "ident") {
+            types.push(first);
+            while (this.match("|")) types.push(this.ident());
+            name = this.peek().kind === "ident" ? this.ident() : undefined;
+          } else name = first;
+          this.expect(")");
+        }
+        const cbody = this.parseBraceBlock();
+        if (types.length > 1) for (const ty of types) catches.push({ name, type: ty, body: cbody });
+        else catches.push({ name, type: types[0], body: cbody });
+      }
+      const finallyBody = this.match("finally") ? this.parseBraceBlock() : undefined;
+      return [tryStmtOf(body, catches, finallyBody)];
+    }
+    if (t.value === "throw") {
+      this.next(); const v = this.parseExpr(); this.match(";");
+      return [{ kind: "throw", value: v }];
+    }
+    if (t.value === "break" || t.value === "continue") {
+      this.next();
+      if (this.peek().kind === "ident")
+        throw new Error(`${this.lang}: labelled ${t.value} not in IR (T2)`);
+      this.match(";");
+      return [{ kind: t.value as "break" }];
+    }
+    if (t.value === "{") return this.parseBraceBlock();
+    if (t.kind === "ident" && this.peek(1).value === ":" &&
+        !["case", "default"].includes(t.value))
+      throw new Error(`${this.lang}: labelled statement not in IR (T2)`);
+    const e = this.parseExpr();
+    const AUG = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>="];
+    if (AUG.includes(this.peek().value)) {
+      const op = this.next().value; const value = this.parseExpr(); this.match(";");
+      return [{ kind: "assign", target: e, op, value }];
+    }
+    if (["&&=", "||=", "??="].includes(this.peek().value)) {
+      const op = this.next().value.slice(0, 2); const value = this.parseExpr(); this.match(";");
+      return [{ kind: "assign", target: e, op: "=",
+        value: { kind: "binary", op, left: e, right: value } }];
+    }
+    this.match(";");
+    if (e.kind === "binary" && (e.op === "+=" || e.op === "-="))
+      return [{ kind: "assign", target: e.left, op: e.op, value: e.right }];
+    return [{ kind: "expr", expr: e }];
+  }
+
+  private parseGenericFor(): Stmt[] {
+    this.expect("for");
+    const isAsync = this.match("await");
+    this.expect("(");
+    const declKw = ["const", "let", "var"].includes(this.peek().value);
+    if (declKw && (this.peek(1).value === "[" || this.peek(1).value === "{")) {
+      this.next();
+      const tmp = `__d${this.tempSeq++}`;
+      const binds = this.parsePatternBinds({ kind: "name", name: tmp });
+      if (!this.match("of") && !this.match("in"))
+        throw new Error(`${this.lang}: destructuring for-init not in IR (T2)`);
+      const iter = this.parseExpr(); this.expect(")");
+      return [{ kind: "forEach", name: tmp, iter, async: isAsync || undefined,
+        body: [...binds, ...this.genericBlockOrOne()] }];
+    }
+    if (declKw && this.peek(1).kind === "ident" &&
+        ["of", "in"].includes(this.peek(2).value)) {
+      this.next(); const name = this.ident(); const kw = this.next().value;
+      const iter = this.parseExpr(); this.expect(")");
+      return [{ kind: "forEach", name, iter, async: isAsync || undefined,
+        keyKind: kw === "in" ? "key" as const : undefined,
+        body: this.genericBlockOrOne() }];
+    }
+    if (!declKw && this.peek().kind === "ident" && ["of", "in"].includes(this.peek(1).value)) {
+      const name = this.ident(); const kw = this.next().value;
+      const iter = this.parseExpr(); this.expect(")");
+      return [{ kind: "forEach", name, iter, async: isAsync || undefined,
+        keyKind: kw === "in" ? "key" as const : undefined,
+        body: this.genericBlockOrOne() }];
+    }
+    const initStmts = this.is(";") ? [] : this.parseGenericStmt();
+    if (initStmts.length > 1)
+      throw new Error(`${this.lang}: multiple for-init statements not in IR (T2)`);
+    const cond = this.is(";") ? undefined : this.parseExpr();
+    this.expect(";");
+    let step: Stmt | undefined;
+    if (!this.is(")")) {
+      const se = this.parseExpr();
+      if (["=", "+=", "-=", "*=", "/="].includes(this.peek().value)) {
+        const op = this.next().value;
+        step = { kind: "assign", target: se, op, value: this.parseExpr() };
+      } else if (se.kind === "binary" && (se.op === "+=" || se.op === "-="))
+        step = { kind: "assign", target: se.left, op: se.op, value: se.right };
+      else step = { kind: "expr", expr: se };
+    }
+    this.expect(")");
+    return [{ kind: "forC", init: initStmts[0], cond, step, body: this.genericBlockOrOne() }];
+  }
+
+  /** class Name? extends Base { members } as __class marker. */
+  private parseClassExpr(): Expr {
+    this.expect("class");
+    const name = this.peek().kind === "ident" && this.peek().value !== "extends"
+      ? this.ident() : "";
+    this.skipTypeParams();
+    let ext = "";
+    if (this.match("extends")) {
+      ext = this.ident();
+      this.skipTypeParams();
+      while (this.match(".")) ext = this.ident();
+    }
+    if (this.match("implements")) {
+      this.onLoss?.("T1", `${this.lang}/implements`, "implements clause dropped");
+      while (!this.is("{") && !this.eof()) this.next();
+    }
+    this.expect("{");
+    const methods: { key: string; value: Expr }[] = [];
+    const fields: { key: string; value: Expr }[] = [];
+    while (!this.is("}") && !this.eof()) {
+      this.skipSemis();
+      if (this.is("}")) break;
+      if (this.peek().kind === "comment") { this.next(); continue; }
+      if (this.is("static") && this.peek(1).value === "{") {
+        // static initialization block: run as a static method body is
+        // wrong timing; refuse honestly.
+        throw new Error(`${this.lang}: static initialization block not in IR (T2)`);
+      }
+      let isStatic = false, isAsync = false, isAccessor = false;
+      for (;;) {
+        const w = this.peek().value;
+        if (["public", "private", "protected", "readonly", "abstract",
+             "override", "declare", "final"].includes(w)) this.next();
+        else if (w === "static") { this.next(); isStatic = true; }
+        else if (w === "async" && this.peek(1).value !== "(" && this.peek(1).value !== "=") {
+          this.next(); isAsync = true;
+        } else if ((w === "get" || w === "set") && this.peek(1).kind === "ident" &&
+                   this.peek(2).value === "(") {
+          this.next(); isAccessor = true;
+          this.onLoss?.("T1", `${this.lang}/accessor`, "accessor lowered to plain method");
+        } else break;
+      }
+      if (this.is("}")) break;
+      if (this.is("#")) throw new Error(`${this.lang}: #private member not in IR (T2)`);
+      if (this.is("*"))
+        throw new Error(`${this.lang}: generator class member not in IR (T2)`);
+      let mname: string;
+      if (this.is("[")) {
+        // [Symbol.dispose]() / [Symbol.asyncDispose]() -> canonical close
+        this.next();
+        const sym = this.ident();
+        this.expect(".");
+        const which = this.ident();
+        this.expect("]");
+        if (sym !== "Symbol" || !["dispose", "asyncDispose"].includes(which))
+          throw new Error(`${this.lang}: computed class member not in IR (T2)`);
+        mname = "close";
+        if (which === "asyncDispose") isAsync = true;
+      } else {
+        mname = this.peek().kind === "str" ? this.next().value : this.ident();
+      }
+      this.skipTypeParams();
+      if (this.is("(")) {
+        const params = this.parseGenericParams();
+        const ret0 = this.match(":") ? this.parseGenericType() : undefined;
+        const ret = isAsync && ret0?.kind === "named" && ret0.name === "Promise" && ret0.args?.[0]
+          ? ret0.args[0] : ret0;
+        const body = this.is("{") ? [...this.paramPrelude, ...this.parseBraceBlock()]
+          : (this.match(";"), [] as Stmt[]);
+        this.paramPrelude = [];
+        void isAccessor;
+        methods.push({ key: isStatic ? `static:${mname}` : mname,
+          value: { kind: "lambda", params, ret, body, async: isAsync || undefined, name: mname } });
+      } else {
+        this.match("?"); this.match("!");
+        if (this.match(":")) this.parseGenericType();
+        const init = this.match("=") ? this.parseExpr() : null;
+        this.match(";");
+        fields.push({ key: isStatic ? `static:${mname}` : mname,
+          value: init ?? { kind: "null" } });
+      }
+    }
+    this.expect("}");
+    return this.marker("__class", [
+      { kind: "string", value: name }, { kind: "string", value: ext },
+      this.strMap(methods), this.strMap(fields)]);
+  }
+
+  private parseInterfaceDecl(): Expr {
+    this.expect("interface");
+    const name = this.ident();
+    this.skipTypeParams();
+    let ext = "";
+    if (this.match("extends")) {
+      const bases = [this.ident()];
+      this.skipTypeParams();
+      while (this.match(",")) { bases.push(this.ident()); this.skipTypeParams(); }
+      ext = bases.join(", ");
+    }
+    this.expect("{");
+    const fields: { key: string; value: Expr }[] = [];
+    const methods: { key: string; value: Expr }[] = [];
+    while (!this.is("}") && !this.eof()) {
+      this.skipSemis();
+      if (this.is("}")) break;
+      if (this.peek().kind === "comment") { this.next(); continue; }
+      if (this.is("[")) throw new Error(`${this.lang}: interface index signature not in IR (T2)`);
+      this.match("readonly");
+      const mname = this.peek().kind === "str" ? this.next().value : this.ident();
+      this.match("?");
+      this.skipTypeParams();
+      if (this.is("(")) {
+        const params = this.parseGenericParams();
+        const ret = this.match(":") ? this.parseGenericType() : undefined;
+        methods.push({ key: mname, value: { kind: "lambda", params, ret, body: [], name: mname } });
+      } else {
+        let typeText: Expr = { kind: "null" };
+        if (this.match(":")) {
+          const start = this.pos;
+          this.parseGenericType();
+          typeText = { kind: "string",
+            value: this.toks.slice(start, this.pos).map((x) => x.value).join(" ") };
+        }
+        fields.push({ key: mname, value: typeText });
+      }
+      this.skipSemis(); this.match(",");
+    }
+    this.expect("}");
+    this.match(";");
+    return this.marker("__interface", [
+      { kind: "string", value: name }, { kind: "string", value: ext },
+      this.strMap(fields), this.strMap(methods)]);
+  }
+
+  private parseEnumDecl(): Expr {
+    this.expect("enum");
+    const name = this.ident();
+    this.expect("{");
+    const variants: { key: string; value: Expr }[] = [];
+    while (!this.is("}") && !this.eof()) {
+      this.skipSemis();
+      if (this.is("}")) break;
+      const vname = this.peek().kind === "str" ? this.next().value : this.ident();
+      const value = this.match("=") ? this.parseExpr() : { kind: "null" as const };
+      variants.push({ key: vname, value });
+      this.match(",");
+    }
+    this.expect("}");
+    this.match(";");
+    return this.marker("__enum", [
+      { kind: "string", value: name }, this.strMap(variants)]);
+  }
+
+  // ---- Python nested def/class (suite grammar subset) ----
+
+  private parsePyDef(isAsync: boolean, dropSelf = false): Expr {
+    this.expect("def");
+    const name = this.ident();
+    if (this.is("[")) this.skipBalanced("[", "]"); // PEP 695 type params
+    const params = this.parseGenericParams({ dropSelf });
+    const ret = this.match("->") ? this.parseGenericType() : undefined;
+    const outerClass = this.inPyClass;
+    this.inPyClass = false; // nested defs in a method body are not methods
+    let suite: Stmt[];
+    try { suite = this.parsePySuite(); }
+    finally { this.inPyClass = outerClass; }
+    const body = [...this.paramPrelude, ...suite];
+    this.paramPrelude = [];
+    const renamed = dropSelf ? renameSelf(body) : body;
+    return { kind: "lambda", params, ret, body: renamed,
+      async: isAsync || undefined, name };
+  }
+
+  private parsePyClass(): Expr {
+    this.expect("class");
+    const name = this.ident();
+    this.classNames.add(name);
+    if (this.is("[")) this.skipBalanced("[", "]");
+    let ext = "";
+    if (this.match("(")) {
+      const bases: string[] = [];
+      while (!this.is(")") && !this.eof()) {
+        const b = this.parseExpr();
+        if (b.kind === "name") bases.push(b.name);
+        else if (b.kind === "member") bases.push(b.name);
+        if (this.match("=")) this.parseExpr(); // metaclass=...
+        if (!this.match(",")) break;
+      }
+      this.expect(")");
+      ext = bases.find((b) => b !== "object" && b !== "Generic") ?? "";
+      if (bases.length > 1)
+        this.onLoss?.("T1", "python/multiple-inheritance", `class ${name}: extra bases dropped`);
+    }
+    const outerClass = this.inPyClass;
+    this.inPyClass = true;
+    let suite: Stmt[];
+    try { suite = this.parsePySuiteRaw(); }
+    finally { this.inPyClass = outerClass; }
+    const methods: { key: string; value: Expr }[] = [];
+    const fields: { key: string; value: Expr }[] = [];
+    for (const s of suite) {
+      if (s.kind === "expr" && s.expr.kind === "lambda" && s.expr.name)
+        methods.push({ key: s.expr.name, value: s.expr });
+      else if (s.kind === "let")
+        fields.push({ key: s.name, value: s.init ?? { kind: "null" } });
+      else if (s.kind === "expr" && s.expr.kind === "call" &&
+               s.expr.callee.kind === "name" && s.expr.callee.name === "__class" &&
+               s.expr.args[0]?.kind === "string")
+        fields.push({ key: (s.expr.args[0] as { value: string }).value, value: s.expr });
+      else if (s.kind === "comment") continue;
+      else throw new Error(`python: class body statement not in IR subset (T2): ${s.kind}`);
+    }
+    return this.marker("__class", [
+      { kind: "string", value: name }, { kind: "string", value: ext },
+      this.strMap(methods), this.strMap(fields)]);
+  }
+
+  /** Suite after ':' — indented block or same-line simple statements.
+   *  Class bodies need method self-dropping, so raw suite stmts keep
+   *  def as named-lambda expr and parsePyClass re-reads them; method
+   *  bodies were parsed with dropSelf via parsePyStmt's class flag. */
+  private inPyClass = false;
+  private parsePySuite(): Stmt[] { return this.parsePySuiteRaw(); }
+  private parsePySuiteRaw(): Stmt[] {
+    this.expect(":");
+    if (this.peek().kind === "newline") {
+      this.next();
+      if (this.peek().kind !== "indent")
+        throw new Error(`python: expected indent line ${this.peek().span.line}`);
+      this.next();
+      const body: Stmt[] = [];
+      while (this.peek().kind !== "dedent" && !this.eof()) {
+        this.skipNewlines();
+        if (this.peek().kind === "dedent" || this.eof()) break;
+        body.push(...this.parsePyStmt());
+      }
+      this.next(); // dedent
+      return body;
+    }
+    const body: Stmt[] = [];
+    for (;;) {
+      body.push(...this.parsePyStmt());
+      if (!this.match(";")) break;
+    }
+    this.skipNewlines();
+    return body;
+  }
+
+  parsePyStmt(): Stmt[] {
+    this.skipNewlines();
+    const t = this.peek();
+    if (t.kind === "comment") { this.next(); this.skipNewlines(); return [{ kind: "comment", text: t.value }]; }
+    if (t.value === "def" && this.peek(1).kind === "ident") {
+      const lam = this.parsePyDef(false, this.inPyClass);
+      this.skipNewlines();
+      return [{ kind: "expr", expr: lam }];
+    }
+    if (t.value === "async" && this.peek(1).value === "def") {
+      this.next();
+      const lam = this.parsePyDef(true, this.inPyClass);
+      this.skipNewlines();
+      return [{ kind: "expr", expr: lam }];
+    }
+    if (t.value === "class" && this.peek(1).kind === "ident") {
+      const outer = this.inPyClass;
+      this.inPyClass = true;
+      try {
+        const marker = this.parsePyClass();
+        this.skipNewlines();
+        return [{ kind: "expr", expr: marker }];
+      } finally { this.inPyClass = outer; }
+    }
+    if (t.value === "@")
+      throw new Error("python: decorator on nested def/class not in IR subset (T2)");
+    if (t.value === "return") {
+      this.next();
+      if (["newline", "dedent", ";"].includes(this.peek().kind === "newline" ? "newline" : this.peek().value)) {
+        this.skipNewlines(); return [{ kind: "return" }];
+      }
+      const first = this.parseExpr();
+      if (this.match(",")) {
+        const items = [first];
+        while (this.peek().kind !== "newline" && this.peek().kind !== "dedent" && !this.eof()) {
+          if (this.is(";")) break;
+          items.push(this.parseExpr());
+          if (!this.match(",")) break;
+        }
+        this.skipNewlines();
+        return [{ kind: "return", value: { kind: "array", items } }];
+      }
+      this.skipNewlines();
+      return [{ kind: "return", value: first }];
+    }
+    if (t.value === "if" || t.value === "elif") {
+      this.next();
+      const cond = this.parseExpr();
+      const then = this.parsePySuite();
+      this.skipNewlines();
+      let els: Stmt[] | undefined;
+      if (this.is("elif")) els = this.parsePyStmt();
+      else if (this.match("else")) els = this.parsePySuite();
+      this.skipNewlines();
+      return [{ kind: "if", cond, then, else: els }];
+    }
+    if (t.value === "while") {
+      this.next();
+      const cond = this.parseExpr();
+      const body = this.parsePySuite();
+      this.skipNewlines();
+      if (this.is("else")) throw new Error("python: while/else not in IR subset (T2)");
+      return [{ kind: "while", cond, body }];
+    }
+    if (t.value === "for" || (t.value === "async" && this.peek(1).value === "for")) {
+      const isAsync = t.value === "async";
+      if (isAsync) { this.next(); this.onLoss?.("T1", "python/async-for", "async for kept as async forEach"); }
+      this.next();
+      const names: string[] = [];
+      const paren = this.match("(");
+      for (;;) {
+        if (this.match("*")) names.push("*" + this.ident());
+        else names.push(this.ident());
+        if (!this.match(",")) break;
+        if (this.is("in") || this.is(")")) break;
+      }
+      if (paren) this.expect(")");
+      this.expect("in");
+      let iter = this.parseExpr();
+      let keyName: string | undefined, keyKind: "index" | "key" | undefined;
+      let name = names[0] ?? "_";
+      let pre: Stmt[] = [];
+      if (names.length === 1 && iter.kind === "call" && iter.callee.kind === "name" &&
+          iter.callee.name === "range" && iter.args.length >= 1 && iter.args.length <= 2) {
+        const from = iter.args.length === 2 ? iter.args[0]! : { kind: "int" as const, value: 0 };
+        const to = iter.args.length === 2 ? iter.args[1]! : iter.args[0]!;
+        const body = this.parsePySuite();
+        this.skipNewlines();
+        if (this.is("else")) throw new Error("python: for/else not in IR subset (T2)");
+        return [{ kind: "forRange", name, from, to, body }];
+      }
+      if (names.length === 2 && iter.kind === "call" && iter.callee.kind === "name" &&
+          iter.callee.name === "enumerate" && iter.args[0]) {
+        keyName = names[0]; keyKind = "index"; name = names[1]!; iter = iter.args[0];
+      } else if (names.length === 2 && iter.kind === "call" && iter.callee.kind === "member" &&
+                 iter.callee.name === "items") {
+        keyName = names[0]; keyKind = "key"; name = names[1]!; iter = iter.callee.object;
+      } else if (names.length > 1) {
+        const tmp = `__u${this.tempSeq++}`;
+        name = tmp;
+        pre = names.map((n, i) => ({ kind: "let" as const, name: n.replace(/^\*/, ""),
+          mutable: true, init: { kind: "index" as const,
+            object: { kind: "name" as const, name: tmp }, index: { kind: "int" as const, value: i } } }));
+      }
+      const body = this.parsePySuite();
+      this.skipNewlines();
+      if (this.is("else")) throw new Error("python: for/else not in IR subset (T2)");
+      return [{ kind: "forEach", name, keyName, keyKind, iter,
+        async: isAsync || undefined, body: [...pre, ...body] }];
+    }
+    if (t.value === "with" || (t.value === "async" && this.peek(1).value === "with")) {
+      const isAsync = t.value === "async";
+      if (isAsync) this.next();
+      this.expect("with");
+      const lets: Stmt[] = [];
+      const closers: Stmt[] = [];
+      for (;;) {
+        const e = this.parseExpr();
+        if (this.match("as")) {
+          const name = this.ident();
+          lets.push({ kind: "let", name, mutable: true,
+            init: isAsync ? { kind: "await", expr: e } : e });
+          const close: Expr = { kind: "call",
+            callee: { kind: "member", object: { kind: "name", name }, name: "close" }, args: [] };
+          closers.push({ kind: "expr", expr: isAsync ? { kind: "await", expr: close } : close });
+        } else lets.push({ kind: "expr", expr: isAsync ? { kind: "await", expr: e } : e });
+        if (!this.match(",")) break;
+      }
+      const body = this.parsePySuite();
+      this.onLoss?.("T1", isAsync ? "python/async-with" : "python/with",
+        "with lowered to let + try/finally close()");
+      return [...lets, { kind: "try", body, finallyBody: closers.length ? closers : undefined }];
+    }
+    if (t.value === "try") {
+      this.next();
+      const body = this.parsePySuite();
+      this.skipNewlines();
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      while (this.is("except")) {
+        this.next(); this.match("*");
+        let ctype: string | undefined, cname: string | undefined;
+        if (!this.is(":")) {
+          const ct = this.parseExpr();
+          const types = ct.kind === "array" ? ct.items : [ct];
+          if (this.match("as")) cname = this.ident();
+          const cbody = this.parsePySuite();
+          for (const ty of types)
+            catches.push({ name: cname,
+              type: ty.kind === "name" ? ty.name : ty.kind === "member" ? ty.name : undefined,
+              body: cbody });
+        } else {
+          catches.push({ body: this.parsePySuite() });
+        }
+        this.skipNewlines();
+      }
+      if (this.is("else")) throw new Error("python: try/else not in IR subset (T2)");
+      const finallyBody = this.match("finally") ? this.parsePySuite() : undefined;
+      this.skipNewlines();
+      return [tryStmtOf(body, catches, finallyBody)];
+    }
+    if (t.value === "raise") {
+      this.next();
+      let v = this.peek().kind === "newline" || this.peek().kind === "dedent"
+        ? undefined : this.parseExpr();
+      // raise ValueError("x") is a constructor call in brace targets
+      if (v?.kind === "call" && v.callee.kind === "name" &&
+          /^[A-Z]/.test(v.callee.name))
+        v = { kind: "new", callee: v.callee, args: v.args };
+      if (this.match("from")) { this.parseExpr();
+        this.onLoss?.("T1", "python/raise-from", "raise-from chaining dropped"); }
+      this.skipNewlines();
+      return [{ kind: "throw", value: v }];
+    }
+    if (t.value === "assert") {
+      this.next();
+      const cond = this.parseExpr();
+      const msg = this.match(",") ? this.parseExpr()
+        : { kind: "string" as const, value: "assertion failed" };
+      this.skipNewlines();
+      return [{ kind: "if", cond: { kind: "unary", op: "!", expr: cond },
+        then: [{ kind: "throw", value: { kind: "new",
+          callee: { kind: "name", name: "AssertionError" }, args: [msg] } }] }];
+    }
+    if (t.value === "break" || t.value === "continue" || t.value === "pass") {
+      this.next(); this.skipNewlines();
+      return t.value === "pass" ? [] : [{ kind: t.value as "break" }];
+    }
+    if (t.value === "global" || t.value === "nonlocal") {
+      const kw = this.next().value;
+      const names: string[] = [];
+      while (this.peek().kind === "ident") { names.push(this.ident()); if (!this.match(",")) break; }
+      this.skipNewlines();
+      this.onLoss?.("T1", `python/${kw}`, `${kw} ${names.join(", ")} dropped; scoping not in IR`);
+      return [{ kind: "comment", text: `slop: ${kw} ${names.join(", ")}` }];
+    }
+    if (t.value === "import" || t.value === "from" || t.value === "match" || t.value === "del")
+      throw new Error(`python: ${t.value} in nested body not in IR subset (T2)`);
+    // tuple unpack: a, b = ...
+    if (t.kind === "ident" && this.peek(1).value === ",") {
+      const save = this.pos;
+      const names: string[] = [];
+      let ok = true;
+      for (;;) {
+        if (this.match("*")) names.push("*" + this.ident());
+        else if (this.peek().kind === "ident") names.push(this.ident());
+        else { ok = false; break; }
+        if (!this.match(",")) break;
+        if (this.is("=")) break;
+      }
+      if (ok && this.match("=")) {
+        const value = this.parseExpr();
+        this.skipNewlines();
+        const tmp = `__u${this.tempSeq++}`;
+        return [{ kind: "let", name: tmp, mutable: true, init: value },
+          ...names.map((n, i) => ({ kind: "let" as const, name: n.replace(/^\*/, ""),
+            mutable: true, init: { kind: "index" as const,
+              object: { kind: "name" as const, name: tmp },
+              index: { kind: "int" as const, value: i } } }))];
+      }
+      this.pos = save;
+    }
+    const e = this.parseExpr();
+    if (this.is(":") && e.kind === "name") { // annotated assign
+      this.next(); const type = this.parseGenericType();
+      const init = this.match("=") ? this.parseExpr() : undefined;
+      this.skipNewlines();
+      return [{ kind: "let", name: e.name, type, mutable: true, init }];
+    }
+    const AUG = ["=", "+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>="];
+    if (AUG.includes(this.peek().value)) {
+      const op = this.next().value;
+      let value = this.parseExpr();
+      const chain: Expr[] = [e];
+      while (op === "=" && this.is("=")) { this.next(); chain.push(value); value = this.parseExpr(); }
+      if (this.match(",")) {
+        const items = [value];
+        while (this.peek().kind !== "newline" && this.peek().kind !== "dedent" && !this.eof()) {
+          items.push(this.parseExpr());
+          if (!this.match(",")) break;
+        }
+        value = { kind: "array", items };
+      }
+      this.skipNewlines();
+      return chain.map((target) =>
+        op === "=" && target.kind === "name"
+          ? { kind: "let", name: target.name, mutable: true, init: value } as Stmt
+          : { kind: "assign", target, op, value } as Stmt);
+    }
+    this.skipNewlines();
+    if (e.kind === "binary" && (e.op === "+=" || e.op === "-="))
+      return [{ kind: "assign", target: e.left, op: e.op, value: e.right }];
+    return [{ kind: "expr", expr: e }];
+  }
+
   withHooks(other: Parser): Parser {
     this.primaryHook = other.primaryHook; this.keywords = other.keywords; this.opMap = other.opMap;
     this.ternary = other.ternary; this.elvis = other.elvis; this.condExpr = other.condExpr;
     this.coalesce = other.coalesce; this.bitwise = other.bitwise;
     this.bitwiseHigh = other.bitwiseHigh; this.sliceIndex = other.sliceIndex;
     this.spread = other.spread; this.postfixSameLine = other.postfixSameLine;
+    this.onLoss = other.onLoss;
     return this;
   }
 }

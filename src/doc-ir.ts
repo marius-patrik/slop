@@ -190,19 +190,44 @@ export function dataToBlocks(value: DocData): DocBlock[] {
 // scalars (| >), comments. Anchors/aliases/tags/multi-doc: T2, not guessed.
 
 export function parseYaml(src: string, losses: Losses): DocData {
+  const normalized = src.replace(/\r\n?/g, "\n");
+  const docChunks: string[] = [];
+  let cur: string[] = [];
+  let sawSep = false;
+  for (const l of normalized.split("\n")) {
+    if (/^---(\s|$)/.test(l)) {
+      if (sawSep || cur.some((x) => x.trim())) docChunks.push(cur.join("\n"));
+      sawSep = true;
+      cur = [];
+      const rest = l.replace(/^---\s*/, "");
+      if (rest) cur.push(rest);
+      continue;
+    }
+    if (/^\.\.\.(\s|$)/.test(l)) continue;
+    cur.push(l);
+  }
+  if (sawSep || cur.some((x) => x.trim())) docChunks.push(cur.join("\n"));
+  const docs = docChunks.filter((d) => d.trim());
+  if (docs.length > 1) {
+    losses.t1("yaml/multi-doc",
+      "multiple YAML documents bridged as an array of documents");
+    return docs.map((d) => parseYamlDoc(d, losses));
+  }
+  return parseYamlDoc(docs[0] ?? "", losses);
+}
+
+function parseYamlDoc(src: string, losses: Losses): DocData {
   const rawLines = src.replace(/\r\n?/g, "\n").split("\n");
   type Line = { indent: number; text: string; raw: string; no: number };
   const lines: Line[] = [];
-  let docs = 0;
   rawLines.forEach((raw, i) => {
-    if (/^---(\s|$)/.test(raw)) { docs++; return; }
+    if (/^---(\s|$)/.test(raw)) return;
     if (/^\.\.\.(\s|$)/.test(raw)) return;
     const stripped = stripYamlComment(raw);
     if (!stripped.trim()) return;
     lines.push({ indent: stripped.length - stripped.trimStart().length,
       text: stripped.trim(), raw, no: i + 1 });
   });
-  if (docs > 1) losses.t2("yaml/multi-doc", "multiple YAML documents; only the first is lifted");
   if (/(^|\s)[&*][A-Za-z0-9_-]+/.test(src) || /<<\s*:/.test(src))
     losses.t2("yaml/anchor", "YAML anchors/aliases/merge keys are not modelled");
   if (!lines.length) return null;
@@ -212,6 +237,24 @@ export function parseYaml(src: string, losses: Losses): DocData {
 
   function scalar(s: string): DocData {
     s = s.trim();
+    const tagM = /^(!{1,2}[A-Za-z0-9_-]+)\s+([\s\S]+)$/.exec(s);
+    if (tagM) {
+      const tag = tagM[1]!;
+      const inner = scalar(tagM[2]!);
+      switch (tag) {
+        case "!!str": return String(inner);
+        case "!!int": return typeof inner === "number" ? Math.trunc(inner)
+          : parseInt(String(inner), 10);
+        case "!!float": return typeof inner === "number" ? inner
+          : parseFloat(String(inner));
+        case "!!bool": return inner === true || inner === "true";
+        case "!!null": return null;
+        case "!!seq": case "!!map": return inner;
+        default:
+          losses.t2("yaml/tag", `custom YAML tag ${tag} is not modelled`);
+          return inner;
+      }
+    }
     if (s.startsWith("[") || s.startsWith("{")) {
       const [v, end] = parseFlow(s, 0);
       if (s.slice(end).trim()) losses.t1("yaml/flow", `trailing content after flow value: ${s.slice(end).trim()}`);
@@ -293,21 +336,52 @@ export function parseYaml(src: string, losses: Losses): DocData {
     return { key: m[1]!.trim(), rest: m[2] ?? "" };
   }
 
-  function blockScalar(header: string, parentIndent: number): string {
+  function blockScalar(header: string, parentIndent: number,
+      headerLineNo: number): string {
     const folded = header.startsWith(">");
     const keep = header.includes("+"), strip = header.includes("-");
-    const body: string[] = [];
-    let base = -1;
-    // consume from raw lines is complex after comment stripping; use lines[]
-    while (pos < lines.length && lines[pos]!.indent > parentIndent) {
-      if (base < 0) base = lines[pos]!.indent;
-      body.push(" ".repeat(Math.max(0, lines[pos]!.indent - base)) + lines[pos]!.text);
-      pos++;
+    const digitM = /[|>][+-]?(\d)|[|>](\d)[+-]?/.exec(header);
+    const indicator = digitM ? parseInt(digitM[1] ?? digitM[2]!, 10) : 0;
+    const rawBody: string[] = [];
+    let lastNo = headerLineNo;
+    for (let j = headerLineNo; j < rawLines.length; j++) {
+      const raw = rawLines[j]!;
+      const indent = raw.length - raw.trimStart().length;
+      if (raw.trim() && indent <= parentIndent) break;
+      rawBody.push(raw);
+      lastNo = j + 1;
     }
-    let out = folded ? body.join(" ").replace(/ {2,}/g, " ") : body.join("\n");
-    if (!strip && body.length) out += "\n";
-    if (keep) out += "\n";
-    return out;
+    while (pos < lines.length && lines[pos]!.no <= lastNo) pos++;
+    const firstNonBlank = rawBody.find((l) => l.trim());
+    const base = indicator ? parentIndent + indicator
+      : firstNonBlank
+        ? firstNonBlank.length - firstNonBlank.trimStart().length
+        : parentIndent + 1;
+    const body = rawBody.map((l) =>
+      l.trim() ? l.slice(Math.min(base, l.length)) : "");
+    while (body.length && !body[body.length - 1]!.trim() &&
+           rawBody[body.length - 1] !== undefined &&
+           body.length > 0 && lastNo >= rawLines.length)
+      body.pop();
+    // trailing blank lines are chomping input, not content lines beyond
+    // the final newline: count them, then trim for clip/strip
+    let trailing = 0;
+    while (body.length && body[body.length - 1] === "") {
+      body.pop();
+      trailing++;
+    }
+    let out: string;
+    if (folded) {
+      out = "";
+      body.forEach((l, idx) => {
+        if (idx === 0) { out = l; return; }
+        if (!l) { out += "\n"; return; }
+        out += (body[idx - 1] ? " " : "") + l;
+      });
+    } else out = body.join("\n");
+    if (strip) return out;
+    if (keep) return out + "\n" + "\n".repeat(trailing);
+    return body.length ? out + "\n" : out;
   }
 
   function parseNode(minIndent: number): DocData {
@@ -320,6 +394,11 @@ export function parseYaml(src: string, losses: Losses): DocData {
              (peek()!.text === "-" || peek()!.text.startsWith("- "))) {
         const cur = peek()!;
         const rest = cur.text.slice(1).trim();
+        if (/^[|>][+-]?\d?$/.test(rest)) {
+          pos++;
+          arr.push(blockScalar(rest, indent, cur.no));
+          continue;
+        }
         if (!rest) { pos++; arr.push(parseNode(indent + 1)); continue; }
         // inline first entry of a nested map/seq: rewrite line in place
         const virtualIndent = indent + (cur.text.length - cur.text.slice(1).trimStart().length);
@@ -335,9 +414,10 @@ export function parseYaml(src: string, losses: Losses): DocData {
         const entry = splitKey(peek()!.text);
         if (!entry) break;
         pos++;
-        if (entry.rest === "|" || entry.rest === ">" ||
-            /^[|>][+-]?$/.test(entry.rest)) {
-          obj[entry.key] = blockScalar(entry.rest, indent);
+        if (/^[|>][+-]?\d?$/.test(entry.rest) ||
+            /^[|>][+-]?\d?$/.test(entry.rest.trim())) {
+          obj[entry.key] = blockScalar(entry.rest.trim(), indent,
+            lines[pos - 1]!.no);
         } else if (entry.rest) {
           obj[entry.key] = scalar(entry.rest);
         } else if (peek() && peek()!.indent > indent) {
@@ -353,9 +433,13 @@ export function parseYaml(src: string, losses: Losses): DocData {
     return scalar(line.text);
   }
 
+  if (lines[0]!.text.startsWith("? "))
+    losses.t2("yaml/complex-key", "YAML complex mapping keys are not modelled");
   const value = parseNode(lines[0]!.indent);
   if (pos < lines.length)
-    losses.t2("yaml/parse", `unparsed YAML from line ${lines[pos]!.no}: ${lines[pos]!.text}`);
+    losses.t2(lines[pos]!.text.startsWith("? ")
+        ? "yaml/complex-key" : "yaml/parse",
+      `unparsed YAML from line ${lines[pos]!.no}: ${lines[pos]!.text}`);
   return value;
 }
 

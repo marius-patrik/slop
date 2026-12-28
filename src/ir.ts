@@ -11,6 +11,25 @@
 // - adjacent string literals "a" "b" (Python/C/Ruby)  ->  one literal
 // - slice xs[a:b:c]  ->  slice(xs, a|null, b|null, c?) call (see Expr)
 // - spread ...x / *x / **x  ->  __spread(x) call / __spread map entry
+// - nested fn declaration (def/function inside a body)  ->  expr statement
+//     holding a named lambda; emitters bind the name (let/def). A named
+//     lambda in value position keeps `name` for recursion where the
+//     target supports it.
+// - nested class/interface/enum declaration  ->  expr statement holding a
+//     canonical marker call (like __spread):
+//       __class(name, extends|"", {method: lambda, "static:m": lambda},
+//               {field: init|null})
+//       __interface(name, extends|"", {field: "type text"|null},
+//                   {method: lambda /* signature, empty body */})
+//       __enum(name, {Variant: valueExpr|null /* null = auto */})
+//     stmtsStr renders these as declarations; lowerModule converts them
+//     to Decl for presets without native class/interface/enum. Presets
+//     with their own statement emitter must handle the markers or the
+//     call leaks verbatim (known: php/ruby/rust statement emitters).
+// - `using x = e` / `await using x = e` (TS)  ->  expr statement holding
+//     __using("x", e) / __awaitUsing("x", e); emitters bind x and wrap
+//     the REST of the block in try/finally dispose (close() canonical,
+//     StmtOpts.dispose overrides). Same leak caveat as above.
 
 export type Span = { start: number; end: number; line: number };
 
@@ -51,7 +70,7 @@ export type Expr =
   // __spread(x) as array item / call arg / map value = ...x / *x / **x
   | { kind: "member"; object: Expr; name: string; optional?: boolean; span?: Span } // optional: ?. / &. / ?->
   | { kind: "index"; object: Expr; index: Expr; span?: Span }
-  | { kind: "lambda"; params: Param[]; ret?: Type; body: Expr | Stmt[]; span?: Span }
+  | { kind: "lambda"; params: Param[]; ret?: Type; body: Expr | Stmt[]; async?: boolean; name?: string; span?: Span }
   | { kind: "await"; expr: Expr; span?: Span }
   | { kind: "new"; callee: Expr; args: Expr[]; typeArgs?: Type[]; fields?: string[]; span?: Span } // new X<T>(...) / struct literal P{x:1} (fields parallel to args)
   | { kind: "native"; source: string; lang: string; span?: Span }; // T2, stays home
@@ -64,9 +83,13 @@ export type Stmt =
   | { kind: "if"; cond: Expr; then: Stmt[]; else?: Stmt[]; span?: Span }
   | { kind: "while"; cond: Expr; body: Stmt[]; span?: Span }
   | { kind: "forRange"; name: string; from: Expr; to: Expr; inclusive?: boolean; body: Stmt[]; span?: Span }
-  | { kind: "forEach"; name: string; keyName?: string; keyKind?: "index" | "key"; iter: Expr; body: Stmt[]; span?: Span } // keyName: range i,v / foreach k=>v / items()
+  | { kind: "forEach"; name: string; keyName?: string; keyKind?: "index" | "key"; iter: Expr; body: Stmt[]; async?: boolean; span?: Span } // keyName: range i,v / foreach k=>v / items(); async: for await / async for
   | { kind: "forC"; init?: Stmt; cond?: Expr; step?: Stmt; body: Stmt[]; span?: Span }
-  | { kind: "try"; body: Stmt[]; catchName?: string; catchType?: string; catchBody?: Stmt[]; finallyBody?: Stmt[]; span?: Span }
+  // catches: multiple typed handlers (Python except A / except B, Java
+  // multi-catch). When present, catchName/catchType/catchBody mirror the
+  // FIRST handler so legacy emitters render at least that one; emitters
+  // that understand `catches` render all and ignore the mirror.
+  | { kind: "try"; body: Stmt[]; catchName?: string; catchType?: string; catchBody?: Stmt[]; catches?: { name?: string; type?: string; body: Stmt[] }[]; finallyBody?: Stmt[]; span?: Span }
   | { kind: "throw"; value?: Expr; span?: Span }
   | { kind: "break"; span?: Span }
   | { kind: "continue"; span?: Span }
