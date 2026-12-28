@@ -85,7 +85,18 @@ export type VerifyOptions = {
   allowLossy?: boolean;
   /** binary overrides for tests/CI: tool name -> path, or null = force missing */
   tools?: Record<string, string | null>;
+  /** Shared source-side cache (corpus: one source × hundreds of targets).
+   *  Source compile/run do not depend on the target, so re-running them
+   *  per target was ~90% of full-corpus wall time. Keyed by
+   *  lang+stdin+source; only share a cache across calls with the same
+   *  tools/timeout options. Cached promises also dedupe concurrent calls. */
+  sourceCache?: SourceCache;
 };
+
+export type SourceCache = Map<string, {
+  compile: Promise<CompileResult>;
+  run?: Promise<RunResult>;
+}>;
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_CAPTURE = 65_536;
@@ -138,6 +149,13 @@ type LangSpec = {
   hasEntry: (code: string) => boolean;
   entryName: string;
   runner: (ctx: RunCtx) => Promise<RunResult>;
+  /** Tools the runner needs, as any-of sets of all-required tools
+   *  ([["javac","java"]] needs both, [["bun"],["node"]] either).
+   *  Declared separately from checkers because they differ (ocamlc
+   *  checks, ocaml runs): inventory must not call a language runnable
+   *  just because its checker exists. Absent on an executable spec =
+   *  undeclared, reported as runnable:null, never guessed. */
+  runnerToolSets?: string[][];
   /** false = markup/data/schema/proof/hardware: compile-check only, a
    *  differential run is impossible and reports skipped, never mismatch */
   executable?: boolean;
@@ -163,6 +181,7 @@ function pyChk(body: string, note: string): Checker {
 function interpSpec(file: string, checkers: Checker[], runnerTool: string,
   runArgv: (file: string) => string[] = (f) => [runnerTool, f]): LangSpec {
   return { file, checkers, hasEntry: script, entryName: "top-level",
+    runnerToolSets: [[runnerTool]],
     runner: interp(runnerTool, runArgv) };
 }
 
@@ -174,6 +193,7 @@ function compiledSpec(file: string, checkers: Checker[], buildTool: string,
     async (ctx) => [join(ctx.dir, "app")],
   extraTools: string[] = []): LangSpec {
   return { file, checkers, hasEntry, entryName,
+    runnerToolSets: [[buildTool, ...extraTools]],
     runner: buildThenRun(buildTool,
       (ctx, p) => [p, ...buildArgv(ctx.file, ctx.dir).slice(1)], runArgv, extraTools) };
 }
@@ -214,28 +234,48 @@ async function exec(
   // after exit/timeout: grandchildren can inherit the stdout pipe and
   // hold it open long after the direct child is SIGKILLed (emitted bash
   // fib forks command-substitution subshells exponentially — awaiting
-  // Response.text() hung the whole corpus past every timeout).
-  const collect = async (stream: ReadableStream<Uint8Array>) => {
+  // Response.text() hung the whole corpus past every timeout). On grace
+  // expiry return what was buffered so far, not "" — partial stdout is
+  // evidence (and a timed-out run that printed the right answer before
+  // hanging must not look like it printed nothing).
+  const collect = (stream: ReadableStream<Uint8Array>) => {
     const chunks: Uint8Array[] = [];
     let size = 0;
-    try {
-      for await (const chunk of stream) {
-        if (size < MAX_CAPTURE) { chunks.push(chunk); size += chunk.length; }
-      }
-    } catch { /* pipe torn down on kill */ }
-    return Buffer.concat(chunks).toString("utf8").slice(0, MAX_CAPTURE);
+    const done = (async () => {
+      try {
+        for await (const chunk of stream) {
+          if (size < MAX_CAPTURE) {
+            const part = chunk.subarray(0, MAX_CAPTURE - size);
+            chunks.push(part); size += part.length;
+          }
+        }
+      } catch { /* pipe torn down on kill */ }
+    })();
+    return { done, text: () => Buffer.concat(chunks).toString("utf8") };
   };
   try {
-    const stdoutP = collect(proc.stdout as ReadableStream<Uint8Array>);
-    const stderrP = collect(proc.stderr as ReadableStream<Uint8Array>);
-    const exitCode = await proc.exited;
-    const grace = new Promise<string>((r) => setTimeout(() => r(""), 2_000));
-    const [stdout, stderr] = await Promise.all([
-      Promise.race([stdoutP, grace]), Promise.race([stderrP, grace]),
+    const out = collect(proc.stdout as ReadableStream<Uint8Array>);
+    const err = collect(proc.stderr as ReadableStream<Uint8Array>);
+    // Hard deadline: even if the kill somehow fails to reap the child,
+    // exec() returns at timeout+grace instead of hanging the corpus.
+    // Timers are cleared/unref'd: a pending 32s timer otherwise keeps
+    // the CLI process alive long after the result printed.
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const exitCode = await Promise.race([
+      proc.exited,
+      new Promise<null>((r) => { deadline = setTimeout(() => r(null), o.timeoutMs + 2_000); }),
     ]);
+    clearTimeout(deadline);
+    if (exitCode === null) timedOut = true;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all([out.done, err.done]),
+      new Promise((r) => { grace = setTimeout(r, 2_000); }),
+    ]);
+    clearTimeout(grace);
     return {
       exitCode: timedOut ? null : exitCode,
-      stdout, stderr,
+      stdout: out.text(), stderr: err.text(),
       timedOut, durationMs: Math.round(performance.now() - t0),
     };
   } finally { clearTimeout(timer); }
@@ -303,6 +343,7 @@ function buildThenRun(
 const SPECS: Record<string, LangSpec> = {
   typescript: {
     file: "main.ts", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["bun"],["node"]],
     checkers: [
       { tool: "tsc", mode: "typecheck",
         argv: (f) => ["tsc", "--noEmit", "--target", "es2022", "--module", "esnext",
@@ -316,6 +357,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   javascript: {
     file: "main.mjs", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["bun"],["node"]],
     checkers: [
       { tool: "node", mode: "syntax", argv: (f) => ["node", "--check", f] },
       { tool: "bun", mode: "transpile",
@@ -327,6 +369,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   python: {
     file: "main.py", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["python3"]],
     checkers: [
       { tool: "python3", mode: "compile", argv: (f) => ["python3", "-m", "py_compile", f] },
     ],
@@ -334,6 +377,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   go: {
     file: "main.go", entryName: "func main()",
+    runnerToolSets: [["go"]],
     hasEntry: (c) => /\bfunc\s+main\s*\(/.test(c),
     checkers: [
       // With a main: full build+link. Without: vet typechecks the package
@@ -347,6 +391,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   rust: {
     file: "main.rs", entryName: "fn main()",
+    runnerToolSets: [["rustc"]],
     hasEntry: (c) => /\bfn\s+main\s*\(/.test(c),
     checkers: [
       { tool: "rustc", mode: "compile",
@@ -360,6 +405,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   java: {
     file: "Main.java", entryName: "public static void main",
+    runnerToolSets: [["javac","java"]],
     hasEntry: (c) => /\bstatic\s+void\s+main\s*\(/.test(c),
     checkers: [
       { tool: "javac", mode: "compile", argv: (f, dir) => ["javac", "-d", dir, f] },
@@ -372,6 +418,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   csharp: {
     file: "Program.cs", entryName: "static void Main",
+    runnerToolSets: [["dotnet"]],
     hasEntry: (c) => /\bstatic\s+(?:async\s+)?(?:void|int|Task(?:<int>)?)\s+Main\s*\(/.test(c),
     checkers: [
       { tool: "csc", mode: "compile", argv: (f, dir) => ["csc", "/nologo", `/out:${join(dir, "app.exe")}`, f] },
@@ -400,16 +447,19 @@ const SPECS: Record<string, LangSpec> = {
   },
   php: {
     file: "main.php", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["php"]],
     checkers: [{ tool: "php", mode: "syntax", argv: (f) => ["php", "-l", f] }],
     runner: interp("php", (f) => ["php", f]),
   },
   ruby: {
     file: "main.rb", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["ruby"]],
     checkers: [{ tool: "ruby", mode: "syntax", argv: (f) => ["ruby", "-c", f] }],
     runner: interp("ruby", (f) => ["ruby", f]),
   },
   kotlin: {
     file: "Main.kt", entryName: "fun main()",
+    runnerToolSets: [["kotlinc","java"]],
     hasEntry: (c) => /\bfun\s+main\s*\(/.test(c),
     checkers: [
       { tool: "kotlinc", mode: "compile",
@@ -422,6 +472,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   swift: {
     file: "main.swift", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["swift"]],
     checkers: [
       { tool: "swiftc", mode: "typecheck", argv: (f) => ["swiftc", "-typecheck", f] },
       { tool: "swift", mode: "typecheck", argv: (f) => ["swift", "-typecheck", f] },
@@ -430,6 +481,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   c: {
     file: "main.c", entryName: "int main(...)",
+    runnerToolSets: [["gcc"]],
     hasEntry: (c) => /\bmain\s*\(/.test(c),
     checkers: [
       // With a main: compile+link. Without: compile the TU only (-c),
@@ -445,6 +497,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   cpp: {
     file: "main.cpp", entryName: "int main(...)",
+    runnerToolSets: [["g++"]],
     hasEntry: (c) => /\bmain\s*\(/.test(c),
     checkers: [
       { tool: "g++", mode: "compile",
@@ -458,6 +511,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   zig: {
     file: "main.zig", entryName: "pub fn main()",
+    runnerToolSets: [["zig"]],
     hasEntry: (c) => /\bfn\s+main\s*\(/.test(c),
     checkers: [
       // build-exe typechecks + links (needs main); ast-check only parses,
@@ -474,6 +528,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   haskell: {
     file: "Main.hs", entryName: "main = ...",
+    runnerToolSets: [["runhaskell"],["ghc"]],
     hasEntry: (c) => /^\s*main\s*(::|=)/m.test(c),
     checkers: [
       // -fno-code: full parse + typecheck, no link (no main required).
@@ -487,6 +542,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   elixir: {
     file: "main.exs", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["elixir"]],
     checkers: [
       // elixirc compiles modules; top-level expressions execute at compile
       // time in Elixir, so this also exercises the script body.
@@ -501,6 +557,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   lua: {
     file: "main.lua", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["lua"]],
     checkers: [
       { tool: "luac", mode: "syntax", argv: (f) => ["luac", "-p", f] },
       { tool: "lua", mode: "syntax",
@@ -510,6 +567,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   sql: {
     file: "main.sql", hasEntry: script, entryName: "top-level statements",
+    runnerToolSets: [["sqlite3"]],
     checkers: [
       // Emitted SQL is PostgreSQL plpgsql (CREATE FUNCTION ... $$ ...
       // LANGUAGE plpgsql, DO/RAISE NOTICE). sqlite3 cannot parse that and
@@ -532,6 +590,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   dart: {
     file: "main.dart", entryName: "void main()",
+    runnerToolSets: [["dart"]],
     hasEntry: hasDartMain,
     checkers: [
       // With a main: full AOT compile+link. Without: dart analyze
@@ -552,6 +611,7 @@ const SPECS: Record<string, LangSpec> = {
     // Array[String])` (see langs/dart-scala.ts) compiles to a runnable
     // class named after the file. @main / object shapes name their own.
     file: "Main.scala", entryName: "@main / object ... extends App / def main",
+    runnerToolSets: [["scalac","scala"]],
     hasEntry: (c) => /@main\b/.test(c)
       || /\bobject\s+\w+\s+extends\s+App\b/.test(c)
       || /\bdef\s+main\s*\(/.test(c),
@@ -572,6 +632,7 @@ const SPECS: Record<string, LangSpec> = {
   // so these work before the preset lands and keep working after.
   r: {
     file: "main.R", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["Rscript"]],
     checkers: [
       // R has no compile step; parse() is the honest syntax check and
       // executes nothing.
@@ -583,6 +644,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   perl: {
     file: "main.pl", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["perl"]],
     checkers: [
       { tool: "perl", mode: "syntax", argv: (f) => ["perl", "-c", f],
         note: "perl -c; BEGIN/use blocks still execute" },
@@ -591,6 +653,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   julia: {
     file: "main.jl", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["julia"]],
     checkers: [
       // Meta.parseall (Julia >= 1.10) parses the whole file without
       // executing it; :error/:incomplete nodes are the failure signal.
@@ -608,6 +671,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   ocaml: {
     file: "main.ml", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["ocaml"]],
     checkers: [
       { tool: "ocamlc", mode: "compile",
         argv: (f, dir) => ["ocamlc", "-o", join(dir, "app"), f] },
@@ -646,11 +710,13 @@ const SPECS: Record<string, LangSpec> = {
     "guile"),
   racket: {
     file: "main.rkt", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["racket"]],
     checkers: [chk("raco", "compile", (f) => ["raco", "make", f])],
     runner: interp("racket", (f) => ["racket", f]),
   },
   groovy: {
     file: "main.groovy", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["groovy"]],
     checkers: [chk("groovyc", "compile", (f, dir) => ["groovyc", "-d", dir, f])],
     runner: interp("groovy", (f) => ["groovy", f]),
   },
@@ -664,6 +730,7 @@ const SPECS: Record<string, LangSpec> = {
     "octave-cli", (f) => ["octave-cli", "--no-gui", "--quiet", f]),
   prolog: {
     file: "main.pro", entryName: "main :- ...",
+    runnerToolSets: [["swipl"]],
     hasEntry: (c) => /^main\s*:-/m.test(c),
     checkers: [chk("swipl", "syntax", (f) => ["swipl", "-q", "-s", f, "-g", "halt"],
       "loads the file (directives execute); main not called")],
@@ -687,17 +754,20 @@ const SPECS: Record<string, LangSpec> = {
     "dotnet", (f) => ["dotnet", "fsi", f]),
   crystal: {
     file: "main.cr", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["crystal"]],
     checkers: [chk("crystal", "typecheck",
       (f) => ["crystal", "build", "--no-codegen", f])],
     runner: interp("crystal", (f) => ["crystal", "run", f]),
   },
   nim: {
     file: "main.nim", hasEntry: script, entryName: "top-level",
+    runnerToolSets: [["nim"]],
     checkers: [chk("nim", "typecheck", (f) => ["nim", "check", "--hints:off", f])],
     runner: interp("nim", (f) => ["nim", "r", "--hints:off", "--warnings:off", f]),
   },
   d: {
     file: "main.d", entryName: "void main()",
+    runnerToolSets: [["rdmd"],["dmd"]],
     hasEntry: (c) => /\bvoid\s+main\s*\(/.test(c),
     checkers: [
       chk("dmd", "compile", (f, dir) => ["dmd", "-c", `-of=${join(dir, "app.o")}`, f]),
@@ -711,6 +781,7 @@ const SPECS: Record<string, LangSpec> = {
   },
   v: {
     file: "main.v", entryName: "fn main()",
+    runnerToolSets: [["v"]],
     hasEntry: (c) => /\bfn\s+main\s*\(/.test(c),
     checkers: [chk("v", "syntax", (f) => ["v", "vet", f],
       "v vet is lint/parse, not a full typecheck")],
@@ -761,6 +832,7 @@ const SPECS: Record<string, LangSpec> = {
     (c) => /\bmain\s*\(/.test(c), "int main(...)"),
   lean4: {
     file: "Main.lean", entryName: "def main",
+    runnerToolSets: [["lean"]],
     hasEntry: (c) => /^\s*def\s+main\b/m.test(c),
     checkers: [chk("lean", "typecheck", (f) => ["lean", f])],
     runner: interp("lean", (f) => ["lean", "--run", f]),
@@ -772,6 +844,7 @@ const SPECS: Record<string, LangSpec> = {
     async (ctx) => [join(ctx.dir, "build", "exec", "app")]),
   dafny: {
     file: "main.dfy", entryName: "method Main",
+    runnerToolSets: [["dafny"]],
     hasEntry: (c) => /\bmethod\s+Main\s*\(/.test(c),
     checkers: [chk("dafny", "typecheck", (f) => ["dafny", "verify", f])],
     runner: interp("dafny", (f) => ["dafny", "run", f]),
@@ -937,6 +1010,7 @@ const SPECS: Record<string, LangSpec> = {
   // top-level code because the language has no parse-only mode says so.
   awk: {
     file: "main.awk", hasEntry: script, entryName: "BEGIN/top-level",
+    runnerToolSets: [["awk"]],
     checkers: [
       chk("gawk", "syntax", (f) => ["gawk", "--lint", "-f", f, "/dev/null"],
         "gawk --lint still runs BEGIN blocks"),
@@ -1000,6 +1074,7 @@ const SPECS: Record<string, LangSpec> = {
     "csi", (f) => ["csi", "-script", f]),
   roc: {
     file: "main.roc", entryName: "main",
+    runnerToolSets: [["roc"]],
     hasEntry: (c) => /^main\b/m.test(c),
     checkers: [chk("roc", "typecheck", (f) => ["roc", "check", f])],
     runner: interp("roc", (f) => ["roc", "run", f]),
@@ -1015,6 +1090,7 @@ const SPECS: Record<string, LangSpec> = {
     (c) => /\bmain\s*::\s*proc/.test(c), "main :: proc()"),
   mojo: {
     file: "main.mojo", entryName: "def main()",
+    runnerToolSets: [["mojo"]],
     hasEntry: (c) => /^def\s+main\s*\(/m.test(c),
     checkers: [chk("mojo", "compile", (f, dir) =>
       ["mojo", "build", f, "-o", join(dir, "app")])],
@@ -1448,6 +1524,7 @@ const SPECS: Record<string, LangSpec> = {
   nunjucks: checkOnly("main.njk", [chk("nunjucks-precompile", "compile", (f) => ["nunjucks-precompile", f])], "template; needs a host app to render with data"),
   "objective-cpp": {
     file: "main.mm", entryName: "int main(...)",
+    runnerToolSets: [["clang"]],
     hasEntry: (c) => /\bmain\s*\(/.test(c),
     checkers: [
       { tool: "clang", mode: "syntax",
@@ -1616,11 +1693,22 @@ export type ToolchainInfo = {
   lang: string;
   /** false = check-only kind (markup/data/schema/proof/hardware) */
   executable: boolean;
+  /** a translator preset is registered for this spec. false = spec-only
+   *  (kotlin/swift today): translation to it cannot even start, so it
+   *  must never count toward coverage. Depends on what the entry point
+   *  imported — import langs/index for the full registry. */
+  presetRegistered: boolean;
   /** strongest check available right now, null = cannot check at all */
   checkMode: CheckMode | null;
   checkTool: string | null;
-  /** tools this language could use, with resolved path or null */
+  /** checker tools this language could use, with resolved path or null */
   tools: { name: string; path: string | null }[];
+  /** runner tools (any-of sets flattened), null = check-only/undeclared */
+  runnerTools: { name: string; path: string | null }[] | null;
+  /** true = some runner tool set is fully present; false = declared but
+   *  missing (checker may still exist — checkable ≠ runnable);
+   *  null = check-only or runner tools undeclared, never guessed */
+  runnable: boolean | null;
 };
 
 /** What verification is actually possible on this machine, per language. */
@@ -1630,12 +1718,24 @@ export function toolchainInventory(
   return langs.map((raw) => {
     const lang = specId(raw);
     const spec = SPECS[lang];
-    if (!spec) return { lang, executable: false, checkMode: null, checkTool: null, tools: [] };
+    let presetRegistered = false;
+    try { presetRegistered = getPreset(`lang/${lang}`).id === `lang/${lang}`; }
+    catch { /* spec-only language */ }
+    if (!spec) return { lang, executable: false, presetRegistered,
+      checkMode: null, checkTool: null, tools: [], runnerTools: null, runnable: null };
     const names = [...new Set(spec.checkers.map((c) => c.tool))];
     const tools = names.map((name) => ({ name, path: resolveTool(name, opts) }));
     const usable = spec.checkers.find((c) => resolveTool(c.tool, opts));
-    return { lang, executable: spec.executable !== false,
-      checkMode: usable?.mode ?? null, checkTool: usable?.tool ?? null, tools };
+    const executable = spec.executable !== false;
+    const sets = executable ? spec.runnerToolSets : undefined;
+    return { lang, executable, presetRegistered,
+      checkMode: usable?.mode ?? null, checkTool: usable?.tool ?? null, tools,
+      runnerTools: sets
+        ? [...new Set(sets.flat())].map((name) => ({ name, path: resolveTool(name, opts) }))
+        : null,
+      runnable: sets
+        ? sets.some((set) => set.every((name) => resolveTool(name, opts)))
+        : null };
   });
 }
 
@@ -1744,6 +1844,16 @@ export async function verifyTranslation(
     if (e instanceof Refusal)
       return { verified: false, status: "refused", code: "", from: fromId, to: toId,
         report: e.report, reason: `translation refused (T2): ${e.report.entries.map((x) => x.construct).join(", ")}` };
+    // Spec-only language (kotlin/swift: verify spec, no translator
+    // preset): not an emitter crash — name the actual gap so corpus
+    // analytics ranks it as missing-preset, not as a bug to debug.
+    const unregistered = [from, to].find((l) => {
+      try { getPreset(l); return false; } catch { return true; }
+    });
+    if (unregistered !== undefined)
+      return { verified: false, status: "refused", code: "", from: fromId, to: toId,
+        reason: `no preset registered for "${unregistered}" — verify spec exists ` +
+          `but translator does not; not checked, not a T2 refusal` };
     // An emitter crash (e.g. async JS -> bash stack-overflows in
     // systems.ts infer/isStringy) is a failed translation, not a reason
     // to crash the whole corpus: report it as refused, naming the crash.
@@ -1751,8 +1861,19 @@ export async function verifyTranslation(
       reason: `translation crashed (emitter bug, not T2): ${(e as Error).name}: ${(e as Error).message}` };
   }
 
-  const sourceCompile = await compileCheck(source, fromId, opts);
-  const targetCompile = await compileCheck(code, toId, opts);
+  // Source side is target-independent: cache it when the caller shares
+  // a cache (corpus). Both compiles run in parallel — sequential
+  // source+target+source-run+target-run was 4 process latencies/entry.
+  const cacheKey = `${fromId}\0${opts.stdin ?? ""}\0${source}`;
+  let cached = opts.sourceCache?.get(cacheKey);
+  if (opts.sourceCache && !cached) {
+    cached = { compile: compileCheck(source, fromId, opts) };
+    opts.sourceCache.set(cacheKey, cached);
+  }
+  const [sourceCompile, targetCompile] = await Promise.all([
+    cached ? cached.compile : compileCheck(source, fromId, opts),
+    compileCheck(code, toId, opts),
+  ]);
   const partial = { code, from: fromId, to: toId, report, sourceCompile, targetCompile };
 
   if (targetCompile.status === "failed")
@@ -1784,8 +1905,11 @@ export async function verifyTranslation(
         `${sourceCompile.status === "skipped" ? ` (${sourceCompile.reason})` : ""}; ` +
         `differential run impossible, not a mismatch` };
 
-  const sourceRun = await runCode(source, fromId, opts);
-  const targetRun = await runCode(code, toId, opts);
+  if (cached && !cached.run) cached.run = runCode(source, fromId, opts);
+  const [sourceRun, targetRun] = await Promise.all([
+    cached?.run ?? runCode(source, fromId, opts),
+    runCode(code, toId, opts),
+  ]);
   const full = { ...partial, sourceRun, targetRun,
     sourceOut: sourceRun.stdout, targetOut: targetRun.stdout };
 
