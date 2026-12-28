@@ -9,6 +9,7 @@
 // one error shape, tests declared at the definition run via
 // registry.runDefinitionTests() / CLI `test` / POST .../tests.
 export * from "./registry.ts";
+export * from "./auth.ts";
 export * from "./cli.ts";
 export * from "./mcp.ts";
 export * from "./api.ts";
