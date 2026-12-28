@@ -6,3 +6,6 @@ import "./java";
 import "./csharp";
 import "./php";
 import "./ruby";
+import "./c";
+import "./cpp";
+import "./zig";
