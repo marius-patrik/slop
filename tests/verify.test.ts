@@ -180,11 +180,15 @@ describe("verifyTranslation", () => {
     expect(r.targetOut).toBe("2\n");
   });
 
-  test("emitted kotlin _main never called: mismatch even without kotlinc", async () => {
+  test("emitted kotlin has fun main entry: skipped without kotlinc, not mismatch", async () => {
     const r = await verifyTranslation("print(2 + 3)\n", "python", "kotlin",
       { tools: { kotlinc: null, java: null } });
-    expect(r.status).toBe("mismatch");
-    expect(r.reason).toContain("no entry point");
+    expect(r.status).toBe("skipped");
+    expect(r.verified).toBe(false);
+    expect(r.reason).toContain("kotlinc");
+    expect(r.code).toContain("fun main()");
+    expect(r.code).toContain("println((2 + 3))");
+    expect(r.code).not.toContain("_main");
   });
 
   test("missing target toolchain: skipped, source still checked", async () => {
@@ -386,8 +390,8 @@ describe("corpus runner", () => {
     // >= 17: 18 langs minus python source (other test files may register
     // extra presets into the shared registry when the full suite runs)
     expect(tos.length).toBeGreaterThanOrEqual(17);
-    // kotlin _main bug is caught without a toolchain
-    expect(byTo.kotlin).toBe("mismatch");
+    // kotlin emits fun main() now: no kotlinc -> honest skip, not mismatch
+    expect(byTo.kotlin).toBe("skipped");
     expect(report.summary.total).toBe(report.entries.length);
     expect(report.toolchains.find((t) => t.lang === "rust")?.checkTool).toBeNull();
   }, 60_000);
@@ -412,15 +416,23 @@ describe("cli verify/corpus", () => {
     return { out, err, code };
   }
 
-  test("verify ok=0, mismatch=3, skipped depends on toolchain", async () => {
+  test("verify ok=0, kotlin skipped=4 without kotlinc (never mismatch)", async () => {
     const ok = await cli(["verify", "--from", "python", "--to", "typescript", "-"],
       "print(2 + 3)\n");
     expect(ok.code).toBe(0);
     expect(ok.out).toContain("verified");
-    const bad = await cli(["verify", "--from", "python", "--to", "kotlin", "-"],
+    // kotlin emits fun main() now: verified with kotlinc+java, else
+    // skipped (4, kotlinc named) — never the old no-entry mismatch (3)
+    const kt = await cli(["verify", "--from", "python", "--to", "kotlin", "-"],
       "print(2 + 3)\n");
-    expect(bad.code).toBe(3);
-    expect(bad.out).toContain("mismatch");
+    expect(kt.out).not.toContain("mismatch");
+    if (!toolchainInventory(["kotlin"])[0]!.checkTool) {
+      expect(kt.code).toBe(4);
+      expect(kt.out).toContain("skipped");
+      expect(kt.out).toContain("kotlinc");
+    } else {
+      expect([0, 4]).toContain(kt.code);
+    }
   }, 30_000);
 
   test("corpus --to typescript,javascript exits 0, --json parses", async () => {
