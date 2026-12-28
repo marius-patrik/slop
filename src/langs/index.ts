@@ -26,3 +26,4 @@ import "./functional";
 import "./hardware";
 import "./misc";
 import "./esoteric";
+import "./query";
