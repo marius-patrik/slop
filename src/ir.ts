@@ -43,8 +43,8 @@
 //   (Python + TS class decorators); generic member decorators are T2.
 // - __rest(src, "a", ...) = object rest pattern (src minus named keys);
 //   __del(target) statement = Python del / TS delete.
-// - Python match (literal/or/capture/wildcard/guard/as) desugars to an
-//   if/else chain over a temp; structural patterns are T2.
+// - Python match desugars to an if/else chain over a temp (see the
+//   generic-bounds/match note below for the structural subset).
 // - #private members rename to __private_name at decl + access sites;
 //   auto-accessor `accessor x` = backing field + get/set pair.
 // - tagged template tag`a${x}b` -> tag(["a", "b"], x).
@@ -53,6 +53,18 @@
 // - exception filters (C# catch when) desugar to a rethrow guard at
 //   the top of the handler; bare raise/throw; resolves to throwing
 //   the handler binding (synthesized __excN when none was declared).
+// - generic bounds: lambda/Decl/Method typeParams (names) +
+//   typeParamBounds {T: "bound type text"}; nested class/interface
+//   markers carry bounds as an optional 5th map arg {T: "bound"}.
+//   Bounds are type text, never runtime checks: emitters that cannot
+//   spell them drop them with a T1/comment, never silently. Type-param
+//   defaults/variance (const/in/out, PEP 695 *Ts/**P) are T1 at lift.
+// - Python match desugars recursively (nested sequence/mapping/class
+//   keyword patterns, or-patterns binding identical names, guards fall
+//   through to the next arm). Sequence/mapping arms first check
+//   __isSeq(x) / __hasKey(x, k) canonical calls so a str/dict subject
+//   cannot silently match a sequence arm (or vice versa); class
+//   positional subpatterns need __match_args__ and stay T2.
 // - `using x = e` / `await using x = e` (TS)  ->  expr statement holding
 //     __using("x", e) / __awaitUsing("x", e); emitters bind x and wrap
 //     the REST of the block in try/finally dispose (close() canonical,
@@ -97,7 +109,7 @@ export type Expr =
   // __spread(x) as array item / call arg / map value = ...x / *x / **x
   | { kind: "member"; object: Expr; name: string; optional?: boolean; span?: Span } // optional: ?. / &. / ?->
   | { kind: "index"; object: Expr; index: Expr; span?: Span }
-  | { kind: "lambda"; params: Param[]; ret?: Type; body: Expr | Stmt[]; async?: boolean; generator?: boolean; accessor?: "get" | "set"; name?: string; span?: Span }
+  | { kind: "lambda"; params: Param[]; ret?: Type; body: Expr | Stmt[]; async?: boolean; generator?: boolean; accessor?: "get" | "set"; name?: string; typeParams?: string[]; typeParamBounds?: Record<string, string>; span?: Span }
   | { kind: "await"; expr: Expr; span?: Span }
   | { kind: "yield"; value?: Expr; delegate?: boolean; span?: Span } // yield v / yield* v / yield from v
   | { kind: "new"; callee: Expr; args: Expr[]; typeArgs?: Type[]; fields?: string[]; span?: Span } // new X<T>(...) / struct literal P{x:1} (fields parallel to args)
@@ -133,6 +145,7 @@ export type Method = {
   name: string; params: Param[]; ret?: Type; body: Stmt[];
   async?: boolean; static?: boolean; isConstructor?: boolean; typeParams?: string[];
   generator?: boolean; accessor?: "get" | "set"; classMethod?: boolean;
+  typeParamBounds?: Record<string, string>;
   abstract?: boolean; cached?: boolean; deleter?: boolean;
 };
 
@@ -140,8 +153,8 @@ export type { DocBlock, DocData, DocInline, DocListItem } from "./doc-ir";
 export type { TplFilter, TplNode } from "./template-ir";
 
 export type Decl =
-  | { kind: "fn"; name: string; params: Param[]; ret?: Type; body: Stmt[]; async?: boolean; generator?: boolean; exported?: boolean; typeParams?: string[]; static?: boolean; span?: Span }
-  | { kind: "class"; name: string; fields: { name: string; type?: Type; init?: Expr }[]; methods: Method[]; extends?: string; typeParams?: string[]; exported?: boolean; span?: Span }
+  | { kind: "fn"; name: string; params: Param[]; ret?: Type; body: Stmt[]; async?: boolean; generator?: boolean; exported?: boolean; typeParams?: string[]; typeParamBounds?: Record<string, string>; static?: boolean; span?: Span }
+  | { kind: "class"; name: string; fields: { name: string; type?: Type; init?: Expr }[]; methods: Method[]; extends?: string; typeParams?: string[]; typeParamBounds?: Record<string, string>; exported?: boolean; span?: Span }
   | { kind: "struct"; name: string; fields: { name: string; type?: Type }[]; exported?: boolean; span?: Span }
   | { kind: "enum"; name: string; variants: string[]; exported?: boolean; span?: Span }
   | { kind: "const"; name: string; type?: Type; value: Expr; exported?: boolean; span?: Span }

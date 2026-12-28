@@ -451,6 +451,20 @@ export class Parser {
    *  their Losses; until they do, these approximations are unreported —
    *  the constructs were previously T2 refusals or silent drops. */
   onLoss?: (tier: "T1" | "T2", construct: string, detail: string) => void;
+  /** T1 notes for constructs core itself drops (type-param
+   *  default/variance, base type arguments). No language file wires
+   *  onLoss yet, so these also ride the IR as comment statements /
+   *  marker note args — visible in output, never silent. */
+  private pendingNotes: string[] = [];
+  private noteLoss(construct: string, detail: string) {
+    this.onLoss?.("T1", construct, detail);
+    this.pendingNotes.push(`slop T1 ${construct}: ${detail}`);
+  }
+  private drainNotes(): Stmt[] {
+    const notes = this.pendingNotes;
+    this.pendingNotes = [];
+    return notes.map((text) => ({ kind: "comment" as const, text }));
+  }
   /** Nested Python class names seen so far: calls to them are
    *  constructor calls (IR `new`), like top-level class instantiation. */
   classNames = new Set<string>();
@@ -1169,7 +1183,7 @@ export class Parser {
     this.expect("function");
     const isGen = this.match("*");
     const name = this.peek().kind === "ident" ? this.ident() : undefined;
-    this.skipTypeParams();
+    const tp = this.parseTypeParamsCore();
     const params = this.parseGenericParams();
     const ret0 = this.match(":") ? this.parseGenericType() : undefined;
     const ret = isAsync && ret0?.kind === "named" && ret0.name === "Promise" && ret0.args?.[0]
@@ -1178,10 +1192,110 @@ export class Parser {
     this.yieldExpr = isGen;
     let block: Stmt[];
     try { block = this.parseBraceBlock(); } finally { this.yieldExpr = prevYield; }
-    const body = [...this.paramPrelude, ...block];
+    const body = [...this.drainNotes(), ...this.paramPrelude, ...block];
     this.paramPrelude = [];
     return { kind: "lambda", params, ret, body, async: isAsync || undefined,
-      generator: isGen || undefined, name };
+      generator: isGen || undefined, name,
+      typeParams: tp?.names, typeParamBounds: tp && Object.keys(tp.bounds).length ? tp.bounds : undefined };
+  }
+
+  /** Capture raw type text until a depth-0 stop token (not consumed).
+   *  Bounds stay textual: they are never runtime checks in any target. */
+  private captureTypeText(stops: string[]): string {
+    const toks: string[] = [];
+    let depth = 0;
+    for (;;) {
+      const v = this.peek().value;
+      if (this.eof()) break;
+      if (depth === 0 && stops.includes(v)) break;
+      if (v === "<" || v === "[" || v === "(" || v === "{") depth++;
+      else if (v === ">" || v === "]" || v === ")" || v === "}") {
+        if (depth === 0) break;
+        depth--;
+      } else if (v === ">>") {
+        if (depth < 2) break;
+        depth -= 2;
+      }
+      toks.push(this.next().value);
+    }
+    return toks.join(" ").replace(/ ([<>,.\[\](){}|&?:])/g, "$1")
+      .replace(/([<(.\[{|&]) /g, "$1").replace(/,([^ ])/g, ", $1").trim();
+  }
+
+  /** TS/Java/C# `<T extends B = D, const U, out V>`: names + bounds kept
+   *  in IR; defaults/variance have no IR slot and are T1, never silent
+   *  (previously the whole list was skipped with no loss at all). */
+  parseTypeParamsCore(): { names: string[]; bounds: Record<string, string> } | undefined {
+    if (!this.is("<")) return undefined;
+    this.next();
+    const names: string[] = [], bounds: Record<string, string> = {};
+    while (!this.is(">") && !this.eof()) {
+      if (["const", "in", "out"].includes(this.peek().value) &&
+          this.peek(1).kind === "ident") {
+        this.noteLoss(`${this.lang}/type-param-variance`,
+          `type parameter modifier "${this.peek().value}" dropped`);
+        this.next();
+      }
+      const name = this.ident();
+      names.push(name);
+      if (this.match("extends")) bounds[name] = this.captureTypeText([",", ">", "="]);
+      if (this.match("=")) {
+        this.captureTypeText([",", ">"]);
+        this.noteLoss(`${this.lang}/type-param-default`,
+          `default for type parameter ${name} dropped`);
+      }
+      if (!this.match(",")) break;
+    }
+    this.expect(">");
+    return { names, bounds };
+  }
+
+  /** PEP 695 `[T: B, *Ts, **P, U = D]`: same IR shape as TS bounds. */
+  parsePyTypeParamsCore(): { names: string[]; bounds: Record<string, string> } | undefined {
+    if (!this.is("[")) return undefined;
+    this.next();
+    const names: string[] = [], bounds: Record<string, string> = {};
+    while (!this.is("]") && !this.eof()) {
+      const variadic = this.match("*") || this.match("**");
+      const name = this.ident();
+      names.push(name);
+      if (variadic)
+        this.noteLoss("python/type-param-variadic",
+          `variadic type parameter ${name} lowered to plain type parameter`);
+      if (this.match(":")) bounds[name] = this.captureTypeText([",", "]", "="]);
+      if (this.match("=")) {
+        this.captureTypeText([",", "]"]);
+        this.noteLoss("python/type-param-default",
+          `default for type parameter ${name} dropped`);
+      }
+      if (!this.match(",")) break;
+    }
+    this.expect("]");
+    return { names, bounds };
+  }
+
+  /** Marker extra args: [bounds map] or [bounds map, notes map].
+   *  Bounds map: every param name -> bound string | null. Notes map:
+   *  T1 note text -> null (see pendingNotes). */
+  private boundsArg(tp?: { names: string[]; bounds: Record<string, string> }): Expr[] {
+    const notes = this.drainNotes();
+    if (!tp?.names.length && !notes.length) return [];
+    const bounds = this.strMap((tp?.names ?? []).map((n) => ({
+      key: n,
+      value: tp!.bounds[n] ? { kind: "string" as const, value: tp!.bounds[n]! }
+        : { kind: "null" as const } })));
+    if (!notes.length) return [bounds];
+    return [bounds, this.strMap(notes.map((s) => ({
+      key: s.kind === "comment" ? s.text : "",
+      value: { kind: "null" as const } })))];
+  }
+
+  /** `extends Base<T>` type arguments: only the base name is in IR. */
+  private skipTypeArgs() {
+    if (!this.is("<")) return;
+    this.skipTypeParams();
+    this.noteLoss(`${this.lang}/generics-extends-args`,
+      "generic type arguments on base type dropped; base name kept");
   }
 
   private skipTypeParams() {
@@ -1649,11 +1763,11 @@ export class Parser {
     this.expect("class");
     const name = this.peek().kind === "ident" && this.peek().value !== "extends"
       ? this.ident() : "";
-    this.skipTypeParams();
+    const tp = this.parseTypeParamsCore();
     let ext = "";
     if (this.match("extends")) {
       ext = this.ident();
-      this.skipTypeParams();
+      this.skipTypeArgs();
       while (this.match(".")) ext = this.ident();
     }
     if (this.match("implements")) {
@@ -1727,7 +1841,7 @@ export class Parser {
       } else {
         mname = this.peek().kind === "str" ? this.next().value : this.ident();
       }
-      this.skipTypeParams();
+      const mtp = this.parseTypeParamsCore();
       if (this.is("(")) {
         const params = this.parseGenericParams();
         const ret0 = this.match(":") ? this.parseGenericType() : undefined;
@@ -1739,12 +1853,14 @@ export class Parser {
         try {
           block = this.is("{") ? this.parseBraceBlock() : (this.match(";"), [] as Stmt[]);
         } finally { this.yieldExpr = prevYield; }
-        const body = [...this.paramPrelude, ...block];
+        const body = [...this.drainNotes(), ...this.paramPrelude, ...block];
         this.paramPrelude = [];
         const prefix = `${isStatic ? "static:" : ""}${accessor ? `${accessor}:` : ""}${isGen ? "gen:" : ""}`;
         methods.push({ key: `${prefix}${mname}`,
           value: { kind: "lambda", params, ret, body, async: isAsync || undefined,
-            generator: isGen || undefined, accessor, name: mname } });
+            generator: isGen || undefined, accessor, name: mname,
+            typeParams: mtp?.names,
+            typeParamBounds: mtp && Object.keys(mtp.bounds).length ? mtp.bounds : undefined } });
       } else {
         this.match("?"); this.match("!");
         if (this.match(":")) this.parseGenericType();
@@ -1777,18 +1893,18 @@ export class Parser {
     this.expect("}");
     return this.marker("__class", [
       { kind: "string", value: name }, { kind: "string", value: ext },
-      this.strMap(methods), this.strMap(fields)]);
+      this.strMap(methods), this.strMap(fields), ...this.boundsArg(tp)]);
   }
 
   private parseInterfaceDecl(): Expr {
     this.expect("interface");
     const name = this.ident();
-    this.skipTypeParams();
+    const tp = this.parseTypeParamsCore();
     let ext = "";
     if (this.match("extends")) {
       const bases = [this.ident()];
-      this.skipTypeParams();
-      while (this.match(",")) { bases.push(this.ident()); this.skipTypeParams(); }
+      this.skipTypeArgs();
+      while (this.match(",")) { bases.push(this.ident()); this.skipTypeArgs(); }
       ext = bases.join(", ");
     }
     this.expect("{");
@@ -1802,11 +1918,13 @@ export class Parser {
       this.match("readonly");
       const mname = this.peek().kind === "str" ? this.next().value : this.ident();
       this.match("?");
-      this.skipTypeParams();
+      const mtp = this.parseTypeParamsCore();
       if (this.is("(")) {
         const params = this.parseGenericParams();
         const ret = this.match(":") ? this.parseGenericType() : undefined;
-        methods.push({ key: mname, value: { kind: "lambda", params, ret, body: [], name: mname } });
+        methods.push({ key: mname, value: { kind: "lambda", params, ret, body: [], name: mname,
+          typeParams: mtp?.names,
+          typeParamBounds: mtp && Object.keys(mtp.bounds).length ? mtp.bounds : undefined } });
       } else {
         let typeText: Expr = { kind: "null" };
         if (this.match(":")) {
@@ -1823,7 +1941,7 @@ export class Parser {
     this.match(";");
     return this.marker("__interface", [
       { kind: "string", value: name }, { kind: "string", value: ext },
-      this.strMap(fields), this.strMap(methods)]);
+      this.strMap(fields), this.strMap(methods), ...this.boundsArg(tp)]);
   }
 
   private parseEnumDecl(): Expr {
@@ -1850,7 +1968,7 @@ export class Parser {
   private parsePyDef(isAsync: boolean, dropSelf = false): Expr {
     this.expect("def");
     const name = this.ident();
-    if (this.is("[")) this.skipBalanced("[", "]"); // PEP 695 type params
+    const tp = this.parsePyTypeParamsCore(); // PEP 695 type params
     const params = this.parseGenericParams({ dropSelf });
     const ret = this.match("->") ? this.parseGenericType() : undefined;
     const outerClass = this.inPyClass;
@@ -1860,19 +1978,21 @@ export class Parser {
     let suite: Stmt[];
     try { suite = this.parsePySuite(); }
     finally { this.inPyClass = outerClass; this.yieldExpr = prevYield; }
-    const body = [...this.paramPrelude, ...suite];
+    const body = [...this.drainNotes(), ...this.paramPrelude, ...suite];
     this.paramPrelude = [];
     const renamed = dropSelf ? renameSelf(body) : body;
     return { kind: "lambda", params, ret, body: renamed,
       async: isAsync || undefined,
-      generator: containsYield(renamed) || undefined, name };
+      generator: containsYield(renamed) || undefined, name,
+      typeParams: tp?.names,
+      typeParamBounds: tp && Object.keys(tp.bounds).length ? tp.bounds : undefined };
   }
 
   private parsePyClass(): Expr {
     this.expect("class");
     const name = this.ident();
     this.classNames.add(name);
-    if (this.is("[")) this.skipBalanced("[", "]");
+    const tp = this.parsePyTypeParamsCore();
     let ext = "";
     if (this.match("(")) {
       const bases: string[] = [];
@@ -1915,7 +2035,7 @@ export class Parser {
     }
     return this.marker("__class", [
       { kind: "string", value: name }, { kind: "string", value: ext },
-      this.strMap(methods), this.strMap(fields)]);
+      this.strMap(methods), this.strMap(fields), ...this.boundsArg(tp)]);
   }
 
   /** Suite after ':' — indented block or same-line simple statements.
@@ -1962,10 +2082,248 @@ export class Parser {
       { kind: "if", cond: { kind: "name", name: flag }, then: elseBody }];
   }
 
+  /** One match pattern against a subject expr -> conds + binds.
+   *  Recursive: nested sequence/mapping/class-keyword patterns, `as`,
+   *  or-patterns without captures (capturing or-patterns are split into
+   *  separate arms by parsePyMatch at the top level; nested capturing
+   *  or stays T2 because its binds cannot hoist past the arm cond).
+   *  Sequence/mapping arms type-check first (__isSeq/__isMap): without
+   *  it a str/dict subject silently matched `case [a, b]` by length. */
+  private parsePyPattern(subject: Expr, top = false): {
+    conds: Expr[]; binds: Stmt[]; captures: Set<string>;
+  } {
+    const conds: Expr[] = [], binds: Stmt[] = [], captures = new Set<string>();
+    const bind = (name: string, init: Expr) => {
+      if (captures.has(name))
+        throw new Error(`python: match duplicate capture "${name}" not in IR subset (T2)`);
+      captures.add(name);
+      binds.push({ kind: "let", name, mutable: true, init });
+    };
+    const merge = (sub: { conds: Expr[]; binds: Stmt[]; captures: Set<string> }) => {
+      conds.push(...sub.conds);
+      for (const b of sub.binds)
+        if (b.kind === "let") bind(b.name, b.init!);
+    };
+    const literal = (): Expr | null => {
+      const pt = this.peek();
+      if (pt.value === "-" && this.peek(1).kind === "num") {
+        this.next();
+        const n = this.next();
+        return { kind: "unary", op: "-",
+          expr: /[.eE]/.test(n.value)
+            ? { kind: "float", value: parseFloat(n.value) }
+            : { kind: "int", value: parseInt(n.value) } };
+      }
+      if (pt.kind === "num") {
+        this.next();
+        return /[.eE]/.test(pt.value)
+          ? { kind: "float", value: parseFloat(pt.value) }
+          : { kind: "int", value: parseInt(pt.value) };
+      }
+      if (pt.kind === "str") { this.next(); return { kind: "string", value: pt.value }; }
+      return null;
+    };
+    const one = (): void => {
+      const pt = this.peek();
+      if (pt.value === "_") { this.next(); return; }
+      if (["True", "False", "None"].includes(pt.value)) {
+        // identity, not equality: `case True` must not match subject 1
+        this.next();
+        conds.push({ kind: "binary", op: "is", left: subject,
+          right: pt.value === "None" ? { kind: "null" }
+            : { kind: "bool", value: pt.value === "True" } });
+        return;
+      }
+      const lit = literal();
+      if (lit) {
+        conds.push({ kind: "binary", op: "==", left: subject, right: lit });
+        return;
+      }
+      if (pt.value === "(") {
+        // grouping unless a top-level comma makes it a sequence
+        let depth = 0, isSeq = false;
+        for (let k = this.pos; k < this.toks.length; k++) {
+          const v = this.toks[k]!.value;
+          if (["(", "[", "{"].includes(v)) depth++;
+          else if ([")", "]", "}"].includes(v)) { depth--; if (depth === 0) break; }
+          else if (v === "," && depth === 1) { isSeq = true; break; }
+        }
+        if (!isSeq && this.peek(1).value !== ")") {
+          this.next();
+          merge(this.parsePyPattern(subject));
+          this.expect(")");
+          return;
+        }
+      }
+      if (pt.value === "[" || pt.value === "(") {
+        const close = pt.value === "[" ? "]" : ")";
+        this.next();
+        const elems: { star?: string }[] = [];
+        const subs: { at: (i: number, starIdx: number) => Expr;
+          conds: Expr[]; binds: Stmt[]; captures: Set<string> }[] = [];
+        // Element subjects depend on the star position (tail indexing),
+        // known only after the whole list: parse into placeholders by
+        // recording each element's pattern against a temp subject name,
+        // then rewrite the temp to the real index expr.
+        while (!this.is(close) && !this.eof()) {
+          if (this.match("*")) {
+            if (this.is("_")) { this.next(); elems.push({ star: "_" }); }
+            else elems.push({ star: this.ident() });
+          } else {
+            const tmpName = `__pat${this.tempSeq++}`;
+            const sub = this.parsePyPattern({ kind: "name", name: tmpName });
+            subs.push({ ...sub, at: () => ({ kind: "name", name: tmpName }) });
+            elems.push({});
+          }
+          if (!this.match(",")) break;
+          if (this.is(close)) break;
+        }
+        this.expect(close);
+        const starIdx = elems.findIndex((e) => e.star);
+        const lenSubj: Expr = { kind: "call",
+          callee: { kind: "name", name: "len" }, args: [subject] };
+        conds.push({ kind: "call", callee: { kind: "name", name: "__isSeq" },
+          args: [subject] });
+        conds.push({ kind: "binary", op: starIdx >= 0 ? ">=" : "==",
+          left: lenSubj,
+          right: { kind: "int",
+            value: starIdx >= 0 ? elems.length - 1 : elems.length } });
+        const indexAt = (i: number): Expr => starIdx >= 0 && i > starIdx
+          ? { kind: "index", object: subject, index: { kind: "binary", op: "-",
+              left: lenSubj, right: { kind: "int", value: elems.length - i } } }
+          : { kind: "index", object: subject, index: { kind: "int", value: i } };
+        const rewrite = <X,>(node: X, tmpName: string, real: Expr): X => {
+          if (Array.isArray(node)) return node.map((n) => rewrite(n, tmpName, real)) as X;
+          if (node && typeof node === "object") {
+            const o = node as Record<string, unknown>;
+            if (o.kind === "name" && o.name === tmpName) return real as X;
+            const out: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(o)) out[k] = rewrite(v, tmpName, real);
+            return out as X;
+          }
+          return node;
+        };
+        let subIdx = 0;
+        elems.forEach((el, i) => {
+          if (el.star) {
+            if (el.star === "_") return;
+            const tail = elems.length - i - 1;
+            bind(el.star, { kind: "call", callee: { kind: "name", name: "slice" },
+              args: [subject, { kind: "int", value: i },
+                tail ? { kind: "binary", op: "-", left: lenSubj,
+                  right: { kind: "int", value: tail } } : { kind: "null" }] });
+          } else {
+            const sub = subs[subIdx++]!;
+            const tmpName = (sub.at(0, 0) as { name: string }).name;
+            merge({ conds: rewrite(sub.conds, tmpName, indexAt(i)),
+              binds: rewrite(sub.binds, tmpName, indexAt(i)),
+              captures: sub.captures });
+          }
+        });
+        return;
+      }
+      if (pt.value === "{") {
+        this.next();
+        conds.push({ kind: "call", callee: { kind: "name", name: "__isMap" },
+          args: [subject] });
+        const keys: Expr[] = [];
+        let rest: string | undefined;
+        while (!this.is("}") && !this.eof()) {
+          if (this.match("**")) {
+            if (this.is("_")) this.next();
+            else rest = this.ident();
+          } else {
+            let keyExpr: Expr;
+            const keyLit = literal();
+            if (keyLit) keyExpr = keyLit;
+            else if (["True", "False", "None"].includes(this.peek().value)) {
+              const v = this.next().value;
+              keyExpr = v === "None" ? { kind: "null" }
+                : { kind: "bool", value: v === "True" };
+            }
+            else if (this.peek().kind === "ident" && this.peek(1).value === ".") {
+              let dotted: Expr = { kind: "name", name: this.ident() };
+              while (this.match(".")) dotted = { kind: "member", object: dotted, name: this.ident() };
+              keyExpr = dotted;
+            } else
+              throw new Error(`python: match mapping key "${this.peek().value}" not in IR subset (T2)`);
+            this.expect(":");
+            keys.push(keyExpr);
+            conds.push({ kind: "call", callee: { kind: "name", name: "__hasKey" },
+              args: [subject, keyExpr] });
+            merge(this.parsePyPattern(
+              { kind: "index", object: subject, index: keyExpr }));
+          }
+          if (!this.match(",")) break;
+          if (this.is("}")) break;
+        }
+        this.expect("}");
+        if (rest) bind(rest, { kind: "call",
+          callee: { kind: "name", name: "__rest" },
+          args: [subject, ...keys] });
+        return;
+      }
+      if (pt.kind === "ident") {
+        // class pattern: Name(...) / mod.Name(...) — keyword subpatterns
+        // only; positional needs __match_args__, unknown statically (T2)
+        let cls: Expr = { kind: "name", name: this.ident() };
+        while (this.is(".") && this.peek(1).kind === "ident") {
+          this.next();
+          cls = { kind: "member", object: cls, name: this.ident() };
+        }
+        if (this.match("(")) {
+          conds.push({ kind: "call", callee: { kind: "name", name: "isinstance" },
+            args: [subject, cls] });
+          while (!this.is(")") && !this.eof()) {
+            if (!(this.peek().kind === "ident" && this.peek(1).value === "="))
+              throw new Error("python: match class positional subpattern not in IR subset (T2: needs __match_args__)");
+            const attr = this.ident();
+            this.expect("=");
+            merge(this.parsePyPattern(
+              { kind: "member", object: subject, name: attr }));
+            if (!this.match(",")) break;
+            if (this.is(")")) break;
+          }
+          this.expect(")");
+          return;
+        }
+        if (cls.kind === "member") {
+          conds.push({ kind: "binary", op: "==", left: subject, right: cls });
+          return;
+        }
+        bind((cls as { name: string }).name, subject); // capture
+        return;
+      }
+      throw new Error(`python: match pattern "${pt.value}" not in IR subset (T2)`);
+    };
+    one();
+    if (top) return { conds, binds, captures }; // arm loop owns | / as
+    if (this.match("as")) bind(this.ident(), subject);
+    if (this.is("|")) {
+      // nested or-pattern: only capture-free alternatives can merge
+      const altConds: Expr[][] = [[...conds]];
+      const firstCaptures = new Set(captures);
+      while (this.match("|")) {
+        const sub = this.parsePyPattern(subject);
+        if (sub.captures.size || firstCaptures.size)
+          throw new Error("python: match nested or-pattern with captures not in IR subset (T2)");
+        altConds.push(sub.conds);
+      }
+      conds.length = 0;
+      if (altConds.every((c) => c.length))
+        conds.push(altConds
+          .map((c) => c.reduce((a, b): Expr => ({ kind: "binary", op: "&&", left: a, right: b })))
+          .reduce((a, b): Expr => ({ kind: "binary", op: "||", left: a, right: b })));
+      // an alternative with no conds matches everything: no cond at all
+    }
+    return { conds, binds, captures };
+  }
+
   /** match subject: case pat [if guard]: suite ... -> if/else chain.
-   *  Subset: literal / dotted-name / or-patterns, capture name, _,
-   *  `pat as name`, guards. Structural patterns (class/sequence/mapping)
-   *  stay a named T2. Subject evaluated once into a temp. */
+   *  Guard failure falls through to the next arm (exact). Top-level
+   *  or-patterns split into one arm per alternative (same body/guard),
+   *  so captures bind per alternative; alternatives must bind the
+   *  same names (Python rule), else T2. Subject evaluated once. */
   private parsePyMatch(): Stmt[] {
     this.expect("match");
     const subject = this.parseExpr();
@@ -1977,150 +2335,46 @@ export class Parser {
       throw new Error("python: match suite not in IR subset (T2)");
     this.next();
     const tmp = `__match${this.tempSeq++}`;
+    const tmpExpr: Expr = { kind: "name", name: tmp };
     type Arm = { cond: Expr | null; binds: Stmt[]; guard?: Expr; body: Stmt[] };
     const arms: Arm[] = [];
     while (this.peek().kind !== "dedent" && !this.eof()) {
       this.skipNewlines();
       if (this.peek().kind === "dedent" || this.eof()) break;
       this.expect("case");
-      let capture: string | undefined;
-      const armBinds: Stmt[] = [];
-      const alternatives: Expr[][] = [[]];
-      const conds = () => alternatives[alternatives.length - 1]!;
-      const tmpExpr: Expr = { kind: "name", name: tmp };
-      const lenTmp: Expr = { kind: "call", callee: { kind: "name", name: "len" }, args: [tmpExpr] };
-      for (;;) {
-        const pt = this.peek();
-        if (pt.value === "_") { this.next(); }
-        else if (pt.kind === "num" || pt.kind === "str" ||
-            ["True", "False", "None"].includes(pt.value) ||
-            (pt.value === "-" && this.peek(1).kind === "num")) {
-          // token-level literal: parseExpr would eat `1 | 2` as bitwise-or
-          let lit: Expr;
-          if (pt.value === "-") {
-            this.next();
-            const n = this.next();
-            lit = { kind: "unary", op: "-", expr: { kind: "float", value: parseFloat(n.value) } };
-            if (Number.isInteger(parseFloat(n.value)))
-              lit = { kind: "unary", op: "-", expr: { kind: "int", value: parseInt(n.value) } };
-          } else if (pt.kind === "num") {
-            this.next();
-            lit = /[.eE]/.test(pt.value)
-              ? { kind: "float", value: parseFloat(pt.value) }
-              : { kind: "int", value: parseInt(pt.value) };
-          } else if (pt.kind === "str") {
-            this.next(); lit = { kind: "string", value: pt.value };
-          } else {
-            this.next();
-            lit = pt.value === "None" ? { kind: "null" }
-              : { kind: "bool", value: pt.value === "True" };
-          }
-          conds().push({ kind: "binary", op: "==", left: tmpExpr, right: lit });
-        } else if (pt.value === "[" || pt.value === "(") {
-          // sequence pattern: case [1, x, *rest] / case (a, b)
-          const close = pt.value === "[" ? "]" : ")";
-          this.next();
-          const elems: { star?: string; capture?: string; lit?: Expr }[] = [];
-          while (!this.is(close) && !this.eof()) {
-            if (this.match("*")) elems.push({ star: this.ident() });
-            else if (this.is("_")) { this.next(); elems.push({}); }
-            else if (this.peek().kind === "ident" &&
-                [",", close].includes(this.peek(1).value))
-              elems.push({ capture: this.ident() });
-            else if (this.peek().kind === "num" || this.peek().kind === "str" ||
-                ["True", "False", "None"].includes(this.peek().value) ||
-                (this.is("-") && this.peek(1).kind === "num"))
-              elems.push({ lit: this.parseExpr() });
-            else throw new Error(`python: match sequence element "${this.peek().value}" not in IR subset (T2)`);
-            if (!this.match(",")) break;
-          }
-          this.expect(close);
-          const starIdx = elems.findIndex((e) => e.star);
-          conds().push({ kind: "binary", op: starIdx >= 0 ? ">=" : "==",
-            left: lenTmp, right: { kind: "int", value: starIdx >= 0 ? elems.length - 1 : elems.length } });
-          elems.forEach((el, i) => {
-            const at: Expr = starIdx >= 0 && i > starIdx
-              ? { kind: "index", object: tmpExpr, index: { kind: "binary", op: "-",
-                  left: lenTmp, right: { kind: "int", value: elems.length - i } } }
-              : { kind: "index", object: tmpExpr, index: { kind: "int", value: i } };
-            if (el.lit) conds().push({ kind: "binary", op: "==", left: at, right: el.lit });
-            else if (el.capture) armBinds.push({ kind: "let", name: el.capture, mutable: true, init: at });
-            else if (el.star) {
-              const tail = elems.length - i - 1;
-              armBinds.push({ kind: "let", name: el.star, mutable: true, init: {
-                kind: "call", callee: { kind: "name", name: "slice" },
-                args: [tmpExpr, { kind: "int", value: i },
-                  tail ? { kind: "binary", op: "-", left: lenTmp,
-                    right: { kind: "int", value: tail } } : { kind: "null" }] } });
-            }
-          });
-        } else if (pt.value === "{") {
-          // mapping pattern: case {"k": v, **rest}
-          this.next();
-          const keys: string[] = [];
-          while (!this.is("}") && !this.eof()) {
-            if (this.match("**")) {
-              const rest = this.ident();
-              armBinds.push({ kind: "let", name: rest, mutable: true, init: {
-                kind: "call", callee: { kind: "name", name: "__rest" },
-                args: [tmpExpr, ...keys.map((k): Expr => ({ kind: "string", value: k }))] } });
-            } else {
-              const key = this.parseExpr();
-              this.expect(":");
-              if (key.kind === "string") keys.push(key.value);
-              conds().push({ kind: "binary", op: "in", left: key, right: tmpExpr });
-              const at: Expr = { kind: "index", object: tmpExpr, index: key };
-              if (this.is("_")) this.next();
-              else if (this.peek().kind === "ident" && [",", "}"].includes(this.peek(1).value))
-                armBinds.push({ kind: "let", name: this.ident(), mutable: true, init: at });
-              else if (this.peek().kind === "num" || this.peek().kind === "str")
-                conds().push({ kind: "binary", op: "==", left: at, right: this.parseExpr() });
-              else throw new Error(`python: match mapping value "${this.peek().value}" not in IR subset (T2)`);
-            }
-            if (!this.match(",")) break;
-          }
-          this.expect("}");
-        } else if (pt.kind === "ident" && this.peek(1).value === "(") {
-          // class pattern without subpatterns: case str() / case Point()
-          const cls = this.ident();
-          this.expect("(");
-          if (!this.is(")"))
-            throw new Error(`python: match class subpatterns ${cls}(...) not in IR subset (T2)`);
-          this.expect(")");
-          conds().push({ kind: "call", callee: { kind: "name", name: "isinstance" },
-            args: [tmpExpr, { kind: "name", name: cls }] });
-        } else if (pt.kind === "ident" && this.peek(1).value === ".") {
-          let dotted: Expr = { kind: "name", name: this.ident() };
-          while (this.match(".")) dotted = { kind: "member", object: dotted, name: this.ident() };
-          conds().push({ kind: "binary", op: "==", left: tmpExpr, right: dotted });
-        } else if (pt.kind === "ident" &&
-            ["|", "if", ":", "as"].includes(this.peek(1).value)) {
-          capture = this.ident();
-        } else {
-          throw new Error(`python: match pattern "${pt.value}" not in IR subset (T2)`);
+      const alts = [this.parsePyPattern(tmpExpr, true)];
+      while (this.match("|")) alts.push(this.parsePyPattern(tmpExpr, true));
+      const capSets = alts.map((a) => [...a.captures].sort().join(","));
+      if (capSets.some((c) => c !== capSets[0]))
+        throw new Error("python: match or-pattern alternatives bind different names not in IR subset (T2)");
+      if (this.match("as")) {
+        const whole = this.ident();
+        for (const alt of alts) {
+          if (alt.captures.has(whole))
+            throw new Error(`python: match duplicate capture "${whole}" not in IR subset (T2)`);
+          alt.captures.add(whole);
+          alt.binds.push({ kind: "let", name: whole, mutable: true, init: tmpExpr });
         }
-        if (!this.match("|")) break;
-        if (capture || armBinds.length)
-          throw new Error("python: match capture in or-pattern not in IR subset (T2)");
-        alternatives.push([]);
       }
-      if (this.match("as")) capture = this.ident();
       const guard = this.match("if") ? this.parseExpr() : undefined;
       const body = this.parsePySuite();
       this.skipNewlines();
-      const binds: Stmt[] = [
-        ...(capture ? [{ kind: "let" as const, name: capture, mutable: true,
-            init: tmpExpr }] : []),
-        ...armBinds];
-      const altConds = alternatives
-        .map((list) => list.length
-          ? list.reduce((a, b): Expr => ({ kind: "binary", op: "&&", left: a, right: b }))
-          : null)
-        .filter((c): c is Expr => c !== null);
-      const cond = altConds.length === alternatives.length && altConds.length
-        ? altConds.reduce((a, b): Expr => ({ kind: "binary", op: "||", left: a, right: b }))
-        : null;
-      arms.push({ cond, binds, guard, body });
+      if (alts.length > 1 && alts.every((a) => !a.binds.length)) {
+        // capture-free alternatives merge into one OR arm (no body dup)
+        const altConds = alts.map((a) => a.conds.length
+          ? a.conds.reduce((x, y): Expr => ({ kind: "binary", op: "&&", left: x, right: y }))
+          : null);
+        arms.push({
+          cond: altConds.every((c) => c !== null)
+            ? altConds.reduce((x, y): Expr => ({ kind: "binary", op: "||", left: x!, right: y! }))
+            : null,
+          binds: [], guard, body });
+      } else for (const alt of alts)
+        arms.push({
+          cond: alt.conds.length
+            ? alt.conds.reduce((a, b): Expr => ({ kind: "binary", op: "&&", left: a, right: b }))
+            : null,
+          binds: alt.binds, guard, body });
     }
     this.next(); // dedent
     this.skipNewlines();
