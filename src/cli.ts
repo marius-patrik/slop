@@ -6,18 +6,27 @@
 //   bun src/cli.ts translate --from ts --to python -    # read stdin
 //   bun src/cli.ts framework --from express --to fastify file.ts [--allow-lossy] [--report]
 //   bun src/cli.ts list                                 # languages + frameworks + pairs
+//   bun src/cli.ts verify --from python --to rust file.py [--compile-only] [--input text] [--json]
+//   bun src/cli.ts corpus [--to rust,go] [--compile-only] [--fail-on-skip] [--json]
 //
 // Contract: translated code -> stdout. Loss report JSON -> stderr, only with
 // --report, except on refusal where the report always goes to stderr.
 // Exit codes: 0 ok (T0/T1, or T2 with --allow-lossy) · 1 usage/IO/unknown
 // language or framework · 2 refused (T2, no --allow-lossy).
+// verify: 0 verified/compile-ok · 2 refused · 3 mismatch/compile- or
+// run-failed · 4 skipped (toolchain missing — named, never a pass).
+// corpus: 0 no failures (skips printed) · 3 failures, or skips with
+// --fail-on-skip.
 import {
   Refusal,
   getPreset,
   listFrameworks,
   listPresets,
+  formatCorpusReport,
+  runCorpus,
   translate,
   translateFramework,
+  verifyTranslation,
   type LossReport,
 } from "./index";
 
@@ -27,6 +36,8 @@ T0 exact · T1 bridged (reported) · T2 refused (never silent)
 Usage:
   bun src/cli.ts translate --from <lang> --to <lang> <file|-> [--allow-lossy] [--report]
   bun src/cli.ts framework --from <fw>   --to <fw>   <file|-> [--allow-lossy] [--report]
+  bun src/cli.ts verify    --from <lang> --to <lang> <file|-> [--compile-only] [--input <text>] [--json]
+  bun src/cli.ts corpus    [--to <lang,lang,...>] [--compile-only] [--fail-on-skip] [--json]
   bun src/cli.ts list
   bun src/cli.ts --help
 
@@ -38,8 +49,14 @@ Options:
   --allow-lossy   emit T2 constructs anyway; still reported, exit 0.
   --report        write the loss report (JSON, schema slop.loss/1) to stderr.
                   On refusal the report is written to stderr regardless.
+  --compile-only  verify/corpus: compile-check emitted code, do not run it.
+  --input <text>  verify: stdin fed to both source and translation.
+  --fail-on-skip  corpus: skipped entries (missing toolchain) also fail.
+  --json          verify/corpus: machine-readable result on stdout.
 
 Exit codes: 0 ok · 1 usage/IO/unknown name · 2 refused (T2 without --allow-lossy)
+verify: 0 verified/compile-ok · 3 mismatch/compile-/run-failed · 4 skipped
+corpus: 0 no failures · 3 failures (or skips with --fail-on-skip)
 Code goes to stdout; reports and errors go to stderr, so stdout stays pipeable.
 `;
 
@@ -50,12 +67,17 @@ type Args = {
   file?: string;
   allowLossy: boolean;
   report: boolean;
+  compileOnly: boolean;
+  failOnSkip: boolean;
+  json: boolean;
+  input?: string;
 };
 
 class UsageError extends Error {}
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { command: "", allowLossy: false, report: false };
+  const args: Args = { command: "", allowLossy: false, report: false,
+    compileOnly: false, failOnSkip: false, json: false };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -73,6 +95,10 @@ function parseArgs(argv: string[]): Args {
       case "--to": args.to = value("--to"); break;
       case "--allow-lossy": args.allowLossy = true; break;
       case "--report": args.report = true; break;
+      case "--compile-only": args.compileOnly = true; break;
+      case "--fail-on-skip": args.failOnSkip = true; break;
+      case "--json": args.json = true; break;
+      case "--input": args.input = value("--input"); break;
       case "--help": case "-h": positional.push("--help"); break;
       default:
         if (a.startsWith("-") && a !== "-") throw new UsageError(`unknown option "${a}"`);
@@ -135,8 +161,20 @@ async function run(argv: string[]): Promise<number> {
     list();
     return 0;
   }
-  if (args.command !== "translate" && args.command !== "framework")
-    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | list)`);
+  if (args.command === "corpus") {
+    if (args.file) throw new UsageError("corpus takes no input file");
+    const report = await runCorpus(undefined, {
+      targets: args.to?.split(",").map((t) => t.trim()).filter(Boolean),
+      mode: args.compileOnly ? "compile" : "differential",
+      allowLossy: args.allowLossy,
+    });
+    console.log(args.json ? JSON.stringify(report, null, 2) : formatCorpusReport(report));
+    const s = report.summary;
+    const failures = s.mismatch + s["compile-failed"] + s["run-failed"] + s.refused;
+    return failures > 0 || (args.failOnSkip && s.skipped > 0) ? 3 : 0;
+  }
+  if (args.command !== "translate" && args.command !== "framework" && args.command !== "verify")
+    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | verify | corpus | list)`);
   if (!args.to) throw new UsageError(`--to is required for ${args.command}`);
   if (!args.file)
     throw new UsageError(`${args.command} needs an input file (or "-" for stdin)`);
@@ -151,6 +189,29 @@ async function run(argv: string[]): Promise<number> {
   }
 
   const source = await readInput(args.file);
+  if (args.command === "verify") {
+    const r = await verifyTranslation(source, from, args.to, {
+      allowLossy: args.allowLossy,
+      mode: args.compileOnly ? "compile" : "differential",
+      stdin: args.input,
+    });
+    if (args.json) console.log(JSON.stringify(r, null, 2));
+    else {
+      console.log(`${r.status}  ${r.from} -> ${r.to}  ${r.reason}`);
+      for (const c of [r.sourceCompile, r.targetCompile])
+        if (c) console.log(`  compile ${c.lang}: ${c.status}${c.mode ? ` (${c.mode} via ${c.tool})` : ""} — ${c.reason}`);
+      if (r.status === "mismatch" || r.status === "run-failed") {
+        console.log(`  source stdout: ${JSON.stringify(r.sourceOut ?? "")}`);
+        console.log(`  target stdout: ${JSON.stringify(r.targetOut ?? "")}`);
+      }
+      const failed = [r.sourceCompile, r.targetCompile].find((c) => c?.status === "failed");
+      if (failed?.stderr) console.error(failed.stderr.trimEnd());
+    }
+    if (r.status === "verified" || r.status === "compile-ok") return 0;
+    if (r.status === "refused") return 2;
+    if (r.status === "skipped") return 4;
+    return 3;
+  }
   const opts = { allowLossy: args.allowLossy };
   const result = args.command === "translate"
     ? translate(source, from, args.to, opts)
