@@ -34,8 +34,20 @@
 //   super.m = base member. Python super().__init__(args)/super().m and
 //   TS super(args)/super.m both lift to this; emitters re-spell.
 // - class marker method keys carry prefixes: "static:", "class:"
-//   (classmethod), "get:", "set:", "gen:" (generator), combinable
-//   e.g. "static:get:v". Bare name = instance method.
+//   (classmethod), "get:", "set:", "gen:" (generator), "abstract:",
+//   "cached:" (cached_property), "del:" (property deleter), combinable
+//   e.g. "static:get:v". Bare name = instance method. A static
+//   initialization block is "static:__staticInit", called by stmtsStr
+//   right after the class declaration.
+// - decorators on nested def/class desugar to name = deco(name)
+//   (Python + TS class decorators); generic member decorators are T2.
+// - __rest(src, "a", ...) = object rest pattern (src minus named keys);
+//   __del(target) statement = Python del / TS delete.
+// - Python match (literal/or/capture/wildcard/guard/as) desugars to an
+//   if/else chain over a temp; structural patterns are T2.
+// - #private members rename to __private_name at decl + access sites;
+//   auto-accessor `accessor x` = backing field + get/set pair.
+// - tagged template tag`a${x}b` -> tag(["a", "b"], x).
 // - Python try/else and while/for-else desugar in core parse to a flag
 //   + conditional (exact: else skipped on break/return/exception).
 // - `using x = e` / `await using x = e` (TS)  ->  expr statement holding
@@ -115,6 +127,7 @@ export type Method = {
   name: string; params: Param[]; ret?: Type; body: Stmt[];
   async?: boolean; static?: boolean; isConstructor?: boolean; typeParams?: string[];
   generator?: boolean; accessor?: "get" | "set"; classMethod?: boolean;
+  abstract?: boolean; cached?: boolean; deleter?: boolean;
 };
 
 export type { DocBlock, DocData, DocInline, DocListItem } from "./doc-ir";

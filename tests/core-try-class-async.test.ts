@@ -74,9 +74,13 @@ describe("class accessors / static / super / abstract", () => {
     expect(r.code).toContain("set v(x)");
   });
 
-  test("unknown Python decorator is named T2, not dropped", () => {
-    const r = tryTranslate(
+  test("cached_property supported since megacook6; generic member decorator T2", () => {
+    const ok = translate(
       `def outer():\n    class A:\n        @cached_property\n        def v(self):\n            return 1\n    return A\n`,
+      "python", "python");
+    expect(ok.code).toContain("@cached_property");
+    const r = tryTranslate(
+      `def outer():\n    class A:\n        @log\n        def v(self):\n            return 1\n    return A\n`,
       "python", "typescript");
     expect("refused" in r && r.refused).toBe(true);
   });

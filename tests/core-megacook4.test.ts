@@ -228,17 +228,18 @@ describe("async/await common forms", () => {
 });
 
 describe("still T2 (honest refusal, not silent)", () => {
-  test("static block, labelled break, decorator", () => {
-    // generator function* supported since megacook5 core (yield IR)
-    expect(refused(
-      `export function outer(): any { class A { static { init(); } } return A; }`,
-      "ts", "python")).toBe(true);
+  test("labelled break, computed member, member decorator", () => {
+    // generator function* megacook5; static block + nested decorator
+    // megacook6 core (desugars in parse/emit)
     expect(refused(
       `export function outer(): number { function f(): number {\n` +
       `  outer: for (let i = 0; i < 3; i++) { break outer; } return 1; } return f(); }`,
       "ts", "python")).toBe(true);
     expect(refused(
-      `def outer():\n    @decorator\n    def inner():\n        return 1\n    return inner\n`,
+      `export function outer(): any { class A { [key]() { return 1; } } return A; }`,
+      "ts", "python")).toBe(true);
+    expect(refused(
+      `def outer():\n    class A:\n        @log\n        def m(self):\n            return 1\n    return A\n`,
       "python", "ts")).toBe(true);
   });
 });
