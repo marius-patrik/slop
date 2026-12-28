@@ -25,9 +25,10 @@ import { lex, Parser } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
 import { exprStr, flattenName, indent, lowerModule } from "../emit";
 import {
-  BraceParser, makeExpr, makeOnce, makeStmts, parseExprStr, renameLiftCalls,
-  runScans, scanEmit, stripComments, typeStr,
-  type LiftCfg, type Scan, type TypeTable,
+  BraceParser, expandCompoundAssign, lowerNestedDecls, makeExpr, makeOnce,
+  makeStmts, parseExprStr, renameLiftCalls, runScans, scanEmit,
+  stripComments, stubUnsupported, typeStr,
+  type LiftCfg, type NestedOpts, type Scan, type TypeTable,
 } from "./megacook-shared";
 
 
@@ -311,44 +312,19 @@ const hasReturnValue = (ss: Stmt[]): boolean => ss.some((st) =>
     hasReturnValue(st.body)));
 
 
-/** Expand `x += v` to `x = x + v` for languages without compound assign.
- * Only simple targets (name / member / index of a name) are expanded;
- * anything else keeps its op so the caller can T2 it rather than
- * double-evaluating a complex target. */
-function expandCompound(ss: Stmt[]): Stmt[] {
-  return ss.map((st) => {
-    if (st.kind === "assign" && st.op !== "=" && st.op.endsWith("=")) {
-      const t = st.target;
-      const simple = t.kind === "name" ||
-        (t.kind === "member" && t.object.kind === "name") ||
-        (t.kind === "index" && t.object.kind === "name");
-      if (simple)
-        return { kind: "assign", target: t, op: "=",
-          value: { kind: "binary", op: st.op.slice(0, -1), left: t, right: st.value } } as Stmt;
-      return st;
-    }
-    if (st.kind === "if") return { ...st, then: expandCompound(st.then),
-      else: st.else ? expandCompound(st.else) : undefined };
-    if (st.kind === "while" || st.kind === "forRange" || st.kind === "forEach" || st.kind === "forC")
-      return { ...st, body: expandCompound(st.body) };
-    if (st.kind === "try") return { ...st, body: expandCompound(st.body),
-      catchBody: st.catchBody ? expandCompound(st.catchBody) : undefined,
-      finallyBody: st.finallyBody ? expandCompound(st.finallyBody) : undefined };
-    return st;
-  });
-}
-const expandCompoundModule = (m: Module): Module => ({
-  ...m,
-  decls: m.decls.map((d) => d.kind === "fn" ? { ...d, body: expandCompound(d.body) }
-    : d.kind === "class" ? { ...d, methods: d.methods.map((me) => ({ ...me, body: expandCompound(me.body) })) }
-    : d),
-});
+const expandCompoundModule = (m: Module): Module =>
+  expandCompoundAssign(m, { all: true });
 /** Lower class/ternary/new/try/throw to subset shapes before emit
  * (class -> struct + Class_method fns T1, ternary stmt -> if/else,
  * new -> X_new T1, try/throw T2 with body). await/async stay T2 here:
  * these subsets have no async form, so gate them before lowering
  * would silently synchronise them. */
-function lowerForEmit(m: Module, lang: string, losses: Losses): Module {
+type LowerOpts = NestedOpts & {
+  lambda?: boolean; map?: boolean; array?: boolean;
+  placeholder?: Expr; skipLowerModule?: boolean;
+};
+function lowerForEmit(m: Module, lang: string, losses: Losses,
+  opts: LowerOpts = {}): Module {
   const once = makeOnce(losses);
   walkModule(m, (e) => {
     if (e.kind === "await") once("T2", `${lang}/await`, `await has no form in the ${lang} subset`);
@@ -356,7 +332,15 @@ function lowerForEmit(m: Module, lang: string, losses: Losses): Module {
   for (const d of m.decls)
     if (d.kind === "fn" && d.async)
       once("T2", `${lang}/async-fn`, "async function has no form in the subset");
-  return lowerModule(m, losses, lang);
+  // enum/struct/record/class/interface -> consts/ctor/fns (T1), then the
+  // core lowering (new/ternary/try), non-basic compound ops expanded,
+  // and unsupported lambda/map/array stubbed to a parseable placeholder
+  // (T2-declared) so our own emit always lifts back without parse T2.
+  let module = lowerNestedDecls(m, lang, losses, opts);
+  if (!opts.skipLowerModule) module = lowerModule(module, losses, lang);
+  module = expandCompoundAssign(module);
+  module = stubUnsupported(module, lang, losses, opts);
+  return module;
 }
 const isStringy = (e: Expr) => e.kind === "string" || e.kind === "interp";
 
@@ -438,7 +422,7 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
       [cfg.nullLit ?? "null"]: { kind: "null" },
     },
     opMap: cfg.opMap,
-    primaryHook: (pp) => {
+    primaryHook: (pp, once) => {
       const save = pp.pos;
       const tryLambda = (params: Param[], body: () => Expr | Stmt[] | null): Expr | null => {
         const b = body();
@@ -469,34 +453,27 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
       };
       const lambdaBody = (): Expr | Stmt[] | null => {
         if (pp.is("{")) {
-          // brace body via a fresh BraceParser sharing tokens is not
-          // available; parse statements with the shared parser by
-          // re-entering through bp is impossible here, so only
-          // single return/expr bodies are claimed.
-          pp.next();
-          if (pp.match("return")) {
-            const e = pp.parseExpr();
-            pp.match(";");
-            if (pp.match("}")) return e;
-            return null;
-          }
-          const e = pp.parseExpr();
-          pp.match(";");
-          if (pp.match("}")) return e;
-          return null;
+          // full statement block (nested lets/compound assign/return)
+          const body = BraceParser.wrap(pp, liftCfg, once).block();
+          return body.length === 1 && body[0]!.kind === "return"
+            ? (body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" }
+            : body;
         }
         return pp.parseExpr();
       };
       // {1, 2, 3} array/sequence literal (AngelScript/Ceylon): claim
       // only when no top-level ':' makes it a map literal.
       if (pp.is("{")) {
-        let depth = 0, isMap = false;
+        let depth = 0, isMap = false, sawParen = false;
         for (let k = pp.pos; k < pp.toks.length; k++) {
           const v = pp.toks[k]!.value;
+          if (v === "(" && depth === 1) sawParen = true;
           if (v === "{" || v === "[" || v === "(") depth++;
           else if (v === "}" || v === "]" || v === ")") { depth--; if (depth === 0) break; }
           else if (depth === 1 && v === ":") { isMap = true; break; }
-          else if (depth === 1 && v === "=>") { isMap = true; break; }
+          // `=>` is a map arrow only when it does not follow a lambda
+          // parameter list: {(y) => y} is an array of one lambda
+          else if (depth === 1 && v === "=>" && !sawParen) { isMap = true; break; }
         }
         if (!isMap && cfg.arrayStyle === "brace") {
           pp.next();
@@ -692,12 +669,24 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
       : cfg.arrayStyle === "vec" ? (items) => `vec[${items.join(", ")}]`
       : undefined,
     lambda: (e, s2) => {
-      const body = Array.isArray(e.body)
-        ? (e.body.length === 1 && e.body[0]!.kind === "return"
-            ? s2((e.body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" })
-            : "{ ... }")
-        : s2(e.body);
       const ps = e.params.map((p) => p.name).join(", ");
+      if (Array.isArray(e.body) &&
+          !(e.body.length === 1 && e.body[0]!.kind === "return")) {
+        const inner = indent(stmts(dedupeLets(e.body)));
+        switch (cfg.lambdaStyle) {
+          case "function": return `function(${ps}) {\n${inner}\n}`;
+          case "fun": return `fun(${ps}) {\n${inner}\n}`;
+          case "ceylon":
+            return `(${e.params.map((p) => `${typeStr(p.type, cfg.typeTable)} ${p.name}`).join(", ")}) => {\n${inner}\n}`;
+          default:
+            return cfg.lambdaEmit
+              ? cfg.lambdaEmit(e.params.map((p) => p.name), `{\n${inner}\n}`)
+              : `(${ps}) => {\n${inner}\n}`;
+        }
+      }
+      const body = Array.isArray(e.body)
+        ? s2((e.body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" })
+        : s2(e.body);
       switch (cfg.lambdaStyle) {
         case "function": return `function(${ps}) { return ${body}; }`;
         case "fun": return `fun(${ps}) { ${body} }`;
@@ -1013,7 +1002,17 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
     },
     emit(module0) {
       const losses = new Losses();
-      let module = lowerForEmit(module0, lang, losses);
+      const caps = {
+        lambda: cfg.lambda ?? !!cfg.lambdaStyle,
+        map: !!cfg.mapStyle && cfg.mapStyle !== "none",
+        array: cfg.arrayStyle !== "none",
+        ...(cfg.gate?.lambda !== undefined ? { lambda: cfg.gate.lambda } : {}),
+        ...(cfg.gate?.map !== undefined ? { map: cfg.gate.map } : {}),
+        ...(cfg.gate?.array !== undefined ? { array: cfg.gate.array } : {}),
+      };
+      let module = lowerForEmit(module0, lang, losses, {
+        ...caps, repr: caps.map ? "map" : caps.array ? "array" : "none",
+      });
       if (cfg.compound === false) module = expandCompoundModule(module);
       emitGate(module, lang, losses, {
         lambda: cfg.lambda ?? !!cfg.lambdaStyle,
@@ -1382,7 +1381,11 @@ function indentPreset(cfg: IndentCfg): LanguagePreset {
     },
     emit(module0) {
       const losses = new Losses();
-      const module = cfg.ternary ? module0 : lowerForEmit(module0, lang, losses);
+      const module = lowerForEmit(module0, lang, losses, {
+        lambda: !!cfg.lambda, map: !!cfg.map, array: true,
+        repr: cfg.map ? "map" : "array",
+        skipLowerModule: !!cfg.ternary,
+      });
       emitGate(module, lang, losses, {
         print: cfg.print, loop: cfg.loop,
         lambda: !!cfg.lambda, map: !!cfg.map, ...cfg.gate,
@@ -1495,7 +1498,7 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
     "+": "+", "-": "-", "*": "*", "/": "/", "%": "%", "mod": "%",
     "=": "==", "==": "==", "!=": "!=", "not=": "!=", "<": "<", ">": ">",
     "<=": "<=", ">=": ">=", "and": "&&", "or": "||",
-    "eq": "==", "equal": "==", "string=": "==",
+    "eq": "==", "equal": "==", "string=": "==", "**": "**", "pow": "**",
   };
   const OP_EMIT: Record<string, string> = {
     "==": cfg.id === "hy" ? "=" : cfg.id === "emacs-lisp" ? "=" : "=",
@@ -1536,6 +1539,11 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
     if (isList(x)) {
       const h = head(x);
       const args = x.slice(2);
+      if (!h && (isList(x[1]!) || isVec(x[1]!)))
+        return { kind: "call", callee: toExpr(x[1]!, losses),
+                 args: args.map((a) => toExpr(a, losses)) };
+      if (h === "vector" || h === "list")
+        return { kind: "array", items: args.map((a) => toExpr(a, losses)) };
       if (h && h in BINOPS) {
         if (args.length === 1 && h === "-")
           return { kind: "unary", op: "-", expr: toExpr(args[0]!, losses) };
@@ -1874,8 +1882,13 @@ function lispPreset(cfg: LispCfg): LanguagePreset {
       }
       return { module: { decls }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
+      const module = lowerForEmit(module0, lang, losses, {
+        lambda: true, map: cfg.id === "hy" || cfg.id === "janet", array: true,
+        repr: cfg.id === "hy" || cfg.id === "janet" ? "map" : "array",
+        skipLowerModule: true,
+      });
       emitGate(module, lang, losses, {
         lambda: true, breakContinue: cfg.id === "janet",
         map: cfg.id === "hy" || cfg.id === "janet", ...cfg.gate,
@@ -2165,7 +2178,11 @@ function kwPreset(cfg: KwCfg): LanguagePreset {
     },
     emit(module0) {
       const losses = new Losses();
-      const module = expandCompoundModule(lowerForEmit(module0, lang, losses));
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses, {
+        lambda: false, map: lang === "applescript", array: true,
+        repr: lang === "applescript" ? "map" : "array",
+        placeholder: { kind: "int", value: 0 },
+      }));
       emitGate(module, lang, losses, {
         lambda: false, map: lang === "applescript", ...cfg.gate,
       });
@@ -2397,7 +2414,10 @@ export const ats = ((): LanguagePreset => {
     },
     emit(module0) {
       const losses = new Losses();
-      const module = expandCompoundModule(lowerForEmit(module0, lang, losses));
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses, {
+        lambda: false, map: false, array: false, repr: "none",
+        placeholder: { kind: "int", value: 0 },
+      }));
       emitGate(module, lang, losses, { lambda: false, forEach: false, breakContinue: false,
         map: false, array: false });
       const type = (t?: Type) => typeStr(t, { int: "int", float: "double", bool: "bool",
@@ -2565,7 +2585,13 @@ export const austral = ((): LanguagePreset => {
           decls.push({ kind: "fn", name: m[1] === "main" ? "_main" : m[1]!, params,
                        ret: m[3] && m[3] !== "ExitCode" ? liftCfg.types[m[3]] ?? T.named(m[3]) : undefined,
                        body });
-        } else if (/^(type|record|union|constant)\b/.test(line)) {
+        } else if (/^constant\s+([A-Za-z_]\w*)\s*:\s*[A-Za-z_]\w*\s*:=\s*(.+);?$/.test(line)) {
+          const cm = line.match(/^constant\s+([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)\s*:=\s*(.+);?$/);
+          decls.push({ kind: "const", name: cm![1]!,
+            type: liftCfg.types[cm![2]!] ?? T.named(cm![2]!),
+            value: parseE(cm![3]!.replace(/;$/, ""), losses) });
+          i.n++;
+        } else if (/^(type|record|union)\b/.test(line)) {
           losses.t2(`austral/${line.split(/\s/)[0]}`, "declaration outside the subset");
           decls.push({ kind: "native", source: line, lang });
           i.n++;
@@ -2579,7 +2605,10 @@ export const austral = ((): LanguagePreset => {
     },
     emit(module0) {
       const losses = new Losses();
-      const module = expandCompoundModule(lowerForEmit(module0, lang, losses));
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses, {
+        lambda: false, map: false, array: false, repr: "none",
+        placeholder: { kind: "int", value: 0 },
+      }));
       emitGate(module, lang, losses, { lambda: false, forEach: false, nullLit: false,
         map: false, array: false, breakContinue: false });
       const type = (t?: Type) => typeStr(t, { int: "Int", float: "Float64", bool: "Bool",
@@ -2818,7 +2847,10 @@ export const clarion = ((): LanguagePreset => {
     },
     emit(module0) {
       const losses = new Losses();
-      const module = lowerForEmit(module0, lang, losses);
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses, {
+        lambda: false, map: false, array: false, repr: "none",
+        placeholder: { kind: "int", value: 0 },
+      }));
       emitGate(module, lang, losses, { lambda: false, forEach: false, map: false, nullLit: false,
         array: false });
       const { main, rest } = splitEntry(module);
@@ -2962,6 +2994,15 @@ export const logo = ((): LanguagePreset => {
             callee: { kind: "name", name: name === "print" || name === "show" ? "print" : name },
             args };
         }
+        // (name args...) user-procedure call, unless an operator follows
+        if (inner && /^[A-Za-z_]\w*$/.test(inner) &&
+            !["+", "-", "*", "/", "=", "<", ">", "<>", "and", "or"].includes(toks[pos + 1] ?? "")) {
+          const name = next()!;
+          const args: Expr[] = [];
+          while (peek() !== ")" && peek() !== undefined) args.push(parseExpr());
+          next(); // )
+          return { kind: "call", callee: { kind: "name", name }, args };
+        }
         pos = save;
         const e = parseExpr();
         if (peek() === ")") next();
@@ -2972,6 +3013,9 @@ export const logo = ((): LanguagePreset => {
         const args: Expr[] = [];
         for (let k = 0; k < n; k++) args.push(parseExpr());
         if (t === "item") return { kind: "index", object: args[1]!, index: args[0]! };
+        if (t === "power") return { kind: "binary", op: "**", left: args[0]!, right: args[1]! };
+        if (t === "remainder") return { kind: "binary", op: "%", left: args[0]!, right: args[1]! };
+        if (t === "quotient") return { kind: "binary", op: "//", left: args[0]!, right: args[1]! };
         return { kind: "call",
           callee: { kind: "name", name: ["print", "show", "type"].includes(t) ? "print" : t },
           args };
@@ -2990,7 +3034,14 @@ export const logo = ((): LanguagePreset => {
       const out: Stmt[] = [];
       while (pos < toks.length && peek() !== "]" && peek() !== "end") {
         const t = peek()!;
-        if (t === "make" || t === "localmake") {
+        if (t === "setitem") {
+          next();
+          const index = parseExpr();
+          const object = parseExpr();
+          const value = parseExpr();
+          out.push({ kind: "assign",
+            target: { kind: "index", object, index }, op: "=", value });
+        } else if (t === "make" || t === "localmake") {
           next();
           const nameTok = next() ?? "";
           const name = nameTok.replace(/^"/, "");
@@ -3082,6 +3133,9 @@ export const logo = ((): LanguagePreset => {
       case "array": return `[${e.items.map(expr).join(" ")}]`;
       case "map": return `[${e.entries.map((en) => `${expr(en.key)} ${expr(en.value)}`).join(" ")}]`;
       case "binary": {
+        if (e.op === "**") return `(power ${expr(e.left)} ${expr(e.right)})`;
+        if (e.op === "%") return `(remainder ${expr(e.left)} ${expr(e.right)})`;
+        if (e.op === "//") return `(quotient ${expr(e.left)} ${expr(e.right)})`;
         const op = e.op === "==" ? "=" : e.op === "!=" ? "<>"
           : e.op === "&&" ? "and" : e.op === "||" ? "or" : e.op;
         if (op === "and" || op === "or")
@@ -3091,7 +3145,10 @@ export const logo = ((): LanguagePreset => {
       case "unary": return e.op === "!" ? `(not ${expr(e.expr)})` : `(- ${expr(e.expr)})`;
       case "call": {
         const flat = flattenName(e.callee);
-        const name = flat === "print" ? "print" : expr(e.callee).replace(/^:/, "");
+        // fn-valued callee (lambda/index/call result): no Logo form in
+        // subset and lambda is T2-gated; parseable placeholder, not junk
+        if (!flat) return "0";
+        const name = flat === "print" ? "print" : flat;
         return `(${name}${e.args.length ? " " + e.args.map(expr).join(" ") : ""})`;
       }
       case "member": return `:${e.name}`; // T2-gated
@@ -3106,7 +3163,10 @@ export const logo = ((): LanguagePreset => {
   const emitStmts = (ss: Stmt[]): string[] => ss.flatMap((s): string[] => {
     switch (s.kind) {
       case "let": return [`make "${s.name} ${s.init ? expr(s.init) : '""'}`];
-      case "assign": return [`make "${s.target.kind === "name" ? s.target.name : "x"} ${expr(s.value)}`];
+      case "assign":
+        if (s.target.kind === "index")
+          return [`setitem ${expr(s.target.index)} ${expr(s.target.object)} ${expr(s.value)}`];
+        return [`make "${s.target.kind === "name" ? s.target.name : "x"} ${expr(s.value)}`];
       case "return": return [s.value ? `output ${expr(s.value)}` : "stop"];
       case "expr": return [expr(s.expr).replace(/^\((print) /, "$1 ").replace(/\)$/, "")];
       case "if": return s.else?.length
@@ -3146,7 +3206,10 @@ export const logo = ((): LanguagePreset => {
     },
     emit(module0) {
       const losses = new Losses();
-      const module = expandCompoundModule(lowerForEmit(module0, lang, losses));
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses, {
+        lambda: false, map: false, array: true, repr: "array",
+        placeholder: { kind: "int", value: 0 },
+      }));
       emitGate(module, lang, losses, { lambda: false, map: false,
         nullLit: false, breakContinue: false, member: false });
       const out: string[] = [];
@@ -3252,7 +3315,7 @@ export const kap = ((): LanguagePreset => {
       const startsPrimary = (t?: string) =>
         t !== undefined && (/^[0-9"]/.test(t) || t === "(" || t === "[" ||
           t === "⍺" || t === "⍵" || /^[A-Za-z_]/.test(t));
-      const parsePrimary = (): Expr => {
+      const parseAtom = (): Expr => {
         const t = toks[pos++];
         if (t === undefined) {
           losses.t2("kap/parse", "unexpected end of expression");
@@ -3276,11 +3339,22 @@ export const kap = ((): LanguagePreset => {
           pos++;
           return { kind: "array", items };
         }
-        if (fnNames.has(t) && startsPrimary(peek()))
+        if (/^[A-Za-z_]/.test(t) && startsPrimary(peek()) &&
+            (fnNames.has(t) || peek() === "(" || peek() === "⍺" || peek() === "⍵" || /^[0-9]/.test(peek() ?? "")))
           return { kind: "call", callee: { kind: "name", name: t }, args: [parseUnary()] };
         if (/^[A-Za-z_]/.test(t)) return { kind: "name", name: t };
         losses.t2("kap/glyph", `glyph "${t}" is outside the arithmetic subset`);
         return { kind: "native", source: t, lang };
+      };
+      const parsePrimary = (): Expr => {
+        let e = parseAtom();
+        while (peek() === "[") {
+          pos++;
+          const index = parseCmp();
+          if (peek() === "]") pos++;
+          e = { kind: "index", object: e, index };
+        }
+        return e;
       };
       const e = parseCmp();
       if (pos < toks.length)
@@ -3347,7 +3421,9 @@ export const kap = ((): LanguagePreset => {
       case "binary": return `(${expr(e.left, paramMap)}${GLYPH_EMIT[e.op] ?? e.op}${expr(e.right, paramMap)})`;
       case "unary": return e.op === "!" ? `¬${expr(e.expr, paramMap)}` : `-${expr(e.expr, paramMap)}`;
       case "call": {
-        const name = flattenName(e.callee) ?? "f";
+        const flat = flattenName(e.callee);
+        if (!flat) return "0"; // fn-valued callee: lambda T2-gated
+        const name = flat;
         if (e.args.length === 2)
           return `(${expr(e.args[0]!, paramMap)} ${name} ${expr(e.args[1]!, paramMap)})`;
         if (e.args.length === 1) return `(${name} ${expr(e.args[0]!, paramMap)})`;
@@ -3377,7 +3453,10 @@ export const kap = ((): LanguagePreset => {
     },
     emit(module0) {
       const losses = new Losses();
-      const module = expandCompoundModule(module0);
+      const module = expandCompoundModule(lowerForEmit(module0, lang, losses, {
+        lambda: false, map: false, array: true, repr: "none",
+        placeholder: { kind: "int", value: 0 }, skipLowerModule: true,
+      }));
       emitGate(module, lang, losses, { print: false, loop: false, lambda: false,
         map: false, nullLit: false, breakContinue: false, member: false });
       const out: string[] = [];

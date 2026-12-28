@@ -20,8 +20,10 @@ import { Losses } from "../loss";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
 import { indent, lowerModule, mergeMainDecls } from "../emit";
 import {
-  BraceParser, makeOnce, nativeDecl, parseExprStr, runScans, scanEmit,
-  stripComments, typeStr, type LiftCfg, type Once, type Scan, type TypeTable,
+  BraceParser, expandCompoundAssign, hoistBlockLambdas, lowerNestedDecls,
+  makeOnce, nativeDecl, parseExprStr, runScans, scanEmit, stripComments,
+  stubUnsupported, typeStr, type LiftCfg, type Once, type Scan,
+  type TypeTable,
 } from "./megacook-shared";
 
 // Canonical counting loop lifted as let+while+inc (C-style for) -> forRange.
@@ -706,7 +708,18 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
     emit(module) {
       const losses = new Losses();
       const once = makeOnce(losses);
-      let lowered = lowerModule(module, losses, cfg.id);
+      // enum -> ordinal consts; class -> array-repr fns where maps are
+      // unsupported (struct stays native via structLine). objective-cpp
+      // is another track's preset: leave its emit exactly as-is.
+      const nested = cfg.id === "objective-cpp" ? module
+        : lowerNestedDecls(module, cfg.id, losses, {
+            repr: cfg.caps?.map ? "map" : "array",
+            struct: !cfg.structLine,
+            class: !cfg.caps?.map || !cfg.structLine,
+          });
+      let lowered = expandCompoundAssign(lowerModule(nested, losses, cfg.id));
+      if (cfg.id !== "objective-cpp")
+        lowered = hoistBlockLambdas(lowered, cfg.id, losses);
       if (cfg.lowerForRange) {
         const lowerRange = (ss: Stmt[]): Stmt[] => ss.flatMap((st): Stmt[] => {
           if (st.kind === "forRange") {
@@ -801,16 +814,21 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
       });
       let wrapped: string;
       if (cfg.classWrap && cfg.mainStyle === "unwrap") {
-        const inside = lowered.decls.filter((d) => !(d.kind === "fn" && d.name === "_main") && d.kind !== "import");
-        const outside = lowered.decls.filter((d) => (d.kind === "fn" && d.name === "_main") || d.kind === "import");
+        const inside = lowered.decls.filter((d) => !(d.kind === "fn" && d.name === "_main") && d.kind !== "import" && d.kind !== "const");
+        const outside = lowered.decls.filter((d) => (d.kind === "fn" && d.name === "_main") || d.kind === "import" || d.kind === "const");
         const inBody = renderModule({ decls: inside });
         const outBody = renderModule({ decls: outside });
         wrapped = (inBody.trim() ? `class ${cfg.classWrap} {\n${indent(inBody.trimEnd())}\n}\n` : "") +
           (outBody.trim() ? "\n" + outBody : "");
+      } else if (cfg.classWrap) {
+        const inside = lowered.decls.filter((d) => d.kind !== "const");
+        const outside = lowered.decls.filter((d) => d.kind === "const");
+        const inBody = renderModule({ decls: inside });
+        const outBody = renderModule({ decls: outside });
+        wrapped = (outBody.trim() ? outBody.trimEnd() + "\n\n" : "") +
+          (inBody.trim() ? `class ${cfg.classWrap} {\n${indent(inBody.trimEnd())}\n}\n` : "");
       } else {
-        const body = renderModule(lowered);
-        wrapped = cfg.classWrap && body.trim()
-          ? `class ${cfg.classWrap} {\n${indent(body.trimEnd())}\n}\n` : body;
+        wrapped = renderModule(lowered);
       }
       return { code: (cfg.header ? cfg.header + "\n" : "") + wrapped, losses };
     },
@@ -999,7 +1017,7 @@ function linePreset(cfg: LineCfg): LanguagePreset {
             continue;
           }
           // assign: target (=|+=|...) expr   (top-level operator)
-          const am = line.match(/^(?:set\s+|let\s+)?([A-Za-z_][\w.[\]]*)\s*(\+:=|-:=|\*:=|\/:=|\+=|-=|\*=|\/=|:=|=)\s*(.+)$/);
+          const am = line.match(/^(?:set\s+|let\s+)?([A-Za-z_][\w.[\]"']*)\s*(\*\*:=|\/\/:=|%:=|\+:=|-:=|\*:=|\/:=|\*\*=|\/\/=|%=|\+=|-=|\*=|\/=|&=|\|=|\^=|<<=|>>=|:=|=)\s*(.+)$/);
           if (am && !/^(if|while|for)\b/i.test(line)) {
             const target = ex(am[1]!);
             out.push({ kind: "assign", target,
@@ -1062,7 +1080,12 @@ function linePreset(cfg: LineCfg): LanguagePreset {
     emit(module) {
       const losses = new Losses();
       const once = makeOnce(losses);
-      const lowered = lowerModule(module, losses, cfg.id);
+      const nested = lowerNestedDecls(module, cfg.id, losses, {
+        repr: cfg.caps?.map ? "map" : "array",
+      });
+      const lowered = hoistBlockLambdas(
+        expandCompoundAssign(lowerModule(nested, losses, cfg.id)),
+        cfg.id, losses);
       scanEmit(lowered, { lang: cfg.id, string: true, float: true,
         map: cfg.caps?.map ?? false, lambda: cfg.caps?.lambda ?? false,
         null: cfg.caps?.null ?? true, noStmts: cfg.caps?.noStmts }, losses);
@@ -1202,9 +1225,33 @@ export const pike = bracePreset({
   letKws: ["int", "string", "float", "mixed"],
   keywords: { true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
     UNDEFINED: { kind: "null" } },
-  preprocess: (src, once) => stripFmtPrint(/\bwrite\s*\(\s*"(?:[^"\\]|\\.)*"\s*,\s*/g, "pike/write-format")(src, once)
-    .replace(/\(\{/g, "[").replace(/\}\)/g, "]")
-    .replace(/\(\[/g, "{").replace(/\]\)/g, "}"),
+  preprocess: (src, once) => {
+    const stripped = stripFmtPrint(/\bwrite\s*\(\s*"(?:[^"\\]|\\.)*"\s*,\s*/g, "pike/write-format")(src, once);
+    // ({...}) array / ([...]) mapping literals, nested either way:
+    // a naive replace leaves a stray paren on nested literals
+    let out = "";
+    const stack: string[] = [];
+    for (let i = 0; i < stripped.length; i++) {
+      const c = stripped[i]!;
+      if (c === '"') {
+        let j = i + 1;
+        while (j < stripped.length && stripped[j] !== '"') { if (stripped[j] === "\\") j++; j++; }
+        out += stripped.slice(i, j + 1); i = j; continue;
+      }
+      if (c === "(" && stripped[i + 1] === "{") { out += "["; stack.push("array"); i++; continue; }
+      if (c === "(" && stripped[i + 1] === "[") { out += "{"; stack.push("map"); i++; continue; }
+      if (c === "}" && stripped[i + 1] === ")" && stack[stack.length - 1] === "array") {
+        out += "]"; stack.pop(); i++; continue;
+      }
+      if (c === "]" && stripped[i + 1] === ")" && stack[stack.length - 1] === "map") {
+        out += "}"; stack.pop(); i++; continue;
+      }
+      if ("([{".includes(c)) stack.push(c);
+      else if (")]}".includes(c)) stack.pop();
+      out += c;
+    }
+    return out;
+  },
   scans: [
     [/\bcatch\s*\{/, "T2", "pike/catch", "catch{} not in subset"],
     [/->\s*\w+\s*\(/, "T2", "pike/arrow-call", "-> call syntax not in subset"],
@@ -1297,7 +1344,7 @@ export const wren = bracePreset({
   scans: [
     [/\bFiber\b/, "T2", "wren/fiber", "fibers not in subset"],
     [/\bforeign\b/, "T2", "wren/foreign", "foreign methods not in subset"],
-    [/_[A-Za-z]\w*\s*=/, "T2", "wren/field", "instance fields not in subset"],
+    [/(?<![\w])_[A-Za-z]\w*\s*=/, "T2", "wren/field", "instance fields not in subset"],
   ],
   classWrap: "Main", mainStyle: "unwrap", qualifyCalls: "Main",
   letLine: (s, ex) => `var ${s.name}${s.init ? ` = ${ex(s.init)}` : ""}`,
@@ -1713,16 +1760,20 @@ export const xojo = linePreset({
     op: { "&&": "And", "||": "Or", "!": "Not ", "!=": "<>", "==": "=" } },
   caps: { map: true },
   exprFix: (s0) => {
-    const s = s0.replace(/(?<![<>=!])=(?!=)/g, "==");
-    const at = s.indexOf("New Dictionary(");
-    if (at < 0) return s;
-    let depth = 1;
-    for (let k = at + 15; k < s.length; k++) {
-      if (s[k] === "(") depth++;
-      if (s[k] === ")" && --depth === 0)
-        return s.slice(0, at) + "{" + s.slice(at + 15, k) + "}" + s.slice(k + 1);
+    let s = s0.replace(/(?<![<>=!])=(?!=)/g, "==");
+    for (;;) { // nested dictionaries: convert one layer per pass
+      const at = s.indexOf("New Dictionary(");
+      if (at < 0) return s;
+      let depth = 1, done = false;
+      for (let k = at + 15; k < s.length; k++) {
+        if (s[k] === "(") depth++;
+        if (s[k] === ")" && --depth === 0) {
+          s = s.slice(0, at) + "{" + s.slice(at + 15, k) + "}" + s.slice(k + 1);
+          done = true; break;
+        }
+      }
+      if (!done) return s;
     }
-    return s;
   },
 });
 
@@ -1830,7 +1881,9 @@ export const rpg = linePreset({
   expr: { trueLit: "*on", falseLit: "*off", nullLit: "*null",
     op: { "&&": "and", "||": "or", "!": "not ", "==": "=" } },
   opMap: { and: "&&", or: "||", not: "!" },
-  exprFix: (s) => s.replace(/(?<![<>=!])=(?!=)/g, "=="),
+  exprFix: (s) => s.replace(/\*null\b/gi, "0").replace(/\*off\b/gi, "false")
+    .replace(/\*on\b/gi, "true")
+    .replace(/(?<![<>=!])=(?!=)/g, "=="),
 });
 
 export const vimscript = linePreset({
@@ -1985,9 +2038,18 @@ export const verse = linePreset({
   forEach: /^for\s*\(\s*([A-Za-z_]\w*)\s*:=\s*(.+)\)\s*:$/, forEnd: /^end$/,
   letRe: /^var\s+([A-Za-z_]\w*)(?:\s*:\s*\w+)?\s*(?::=\s*(.+))?$/,
   printRe: /^Print\s*\((.+)\)$/,
-  exprFix: (s) => s.replace(/^set\s+/, "")
-    .replace(/\bmap\{/g, "{").replace(/\barray\{/g, "[").replace(/\}/g, "]")
-    .replace(/=>/g, ":"),
+  exprFix: (s) => {
+    // map{...} -> {...}, array{...} -> [...], nested either way
+    let out = "", depth: string[] = [];
+    for (let i = 0; i < s.length; i++) {
+      if (s.startsWith("map{", i)) { out += "{"; depth.push("}"); i += 3; continue; }
+      if (s.startsWith("array{", i)) { out += "["; depth.push("]"); i += 5; continue; }
+      if (s[i] === "{") depth.push("}");
+      if (s[i] === "}" && depth.length) { out += depth.pop(); continue; }
+      out += s[i];
+    }
+    return out.replace(/^set\s+/, "").replace(/=>/g, ":");
+  },
   scans: [
     [/<decides>|<transacts>|<suspends>/, "T2", "verse/effect", "effect specifiers not in subset"],
     [/\?\s*$/, "T2", "verse/failure", "failure contexts not in subset"],
@@ -2135,6 +2197,19 @@ function customPreset(cfg: {
 }
 const exprOf = (lang: string, losses: Losses, extra: Partial<LiftCfg> = {}) =>
   (s: string) => parseExprStr(s, { lang, types: {}, ...extra }, losses);
+/** Nested decls + compound expansion + block-lambda hoisting for the
+ * custom presets, with each preset's honest caps. */
+function prepCustom(module: Module, lang: string, losses: Losses,
+  opts: { repr?: "map" | "array" | "none"; enum?: boolean;
+          lambda?: boolean; map?: boolean; array?: boolean }): Module {
+  const nested = lowerNestedDecls(module, lang, losses, {
+    repr: opts.repr ?? "array", enum: opts.enum });
+  const lowered = lowerModule(nested, losses, lang);
+  const stubbed = stubUnsupported(lowered, lang, losses, {
+    lambda: opts.lambda, map: opts.map, array: opts.array,
+    placeholder: { kind: "int", value: 0 } });
+  return hoistBlockLambdas(expandCompoundAssign(stubbed), lang, losses);
+}
 
 // ---- SuperCollider: ~name = { |a, b| ^a + b };  expr.postln
 export const supercollider = customPreset({
@@ -2170,16 +2245,18 @@ export const supercollider = customPreset({
       let s = s0.replace(/~([A-Za-z_]\w*)\s*\./g, "$1")
         .replace(/\s\+\+\s/g, " + ")
         .replace(/\\([A-Za-z_]\w*)\s*:/g, '"$1":');
-      const at = s.indexOf('("');
-      if (at >= 0 && /^\(\s*"(?:[^"\\]|\\.)*"\s*:/.test(s.slice(at))) {
-        let depth = 0;
+      for (;;) { // nested event maps: one layer per pass
+        const at = s.indexOf('("');
+        if (at < 0 || !/^\(\s*"(?:[^"\\]|\\.)*"\s*:/.test(s.slice(at))) break;
+        let depth = 0, done = false;
         for (let k = at; k < s.length; k++) {
           if (s[k] === "(") depth++;
           if (s[k] === ")" && --depth === 0) {
             s = s.slice(0, at) + "{" + s.slice(at + 1, k) + "}" + s.slice(k + 1);
-            break;
+            done = true; break;
           }
         }
+        if (!done) break;
       }
       return exRaw(s);
     };
@@ -2283,10 +2360,12 @@ export const supercollider = customPreset({
   },
   emit(module) {
     const losses = new Losses(); const once = makeOnce(losses);
-    const lowered = lowerModule(module, losses, "supercollider");
+    const lowered = prepCustom(module, "supercollider", losses, { repr: "map" });
     scanEmit(lowered, { lang: "supercollider", string: true, float: true, map: true, lambda: true, null: true }, losses);
     const ex = makeEx({ lang: "supercollider", once, nullLit: "nil", concatOp: "++",
-      mapFn: (es, self) => `(\\${es.map((e) => `${e.key.kind === "string" ? e.key.value : self(e.key)}: ${self(e.value)}`).join(", \\")})`,
+      mapFn: (es, self) => es.length
+        ? `(\\${es.map((e) => `${e.key.kind === "string" ? e.key.value : self(e.key)}: ${self(e.value)}`).join(", \\")})`
+        : "nil",
       callFn: (callee, args, self) => {
         if (callee.kind !== "name") return null;
         if (callee.name === "print") return `${self(args[0] ?? { kind: "string", value: "" })}.postln`;
@@ -2382,9 +2461,9 @@ export const mumps = customPreset({
       rest = rest.slice(dotPrefix.length);
       if (rest.startsWith(";")) continue;
       let m: RegExpMatchArray | null;
-      if ((m = rest.match(/^(?:set|s)\s+([A-Za-z%][\w%]*)\s*=\s*(.+)$/i))) {
-        varNames.add(m[1]!);
-        pushStmt({ kind: "assign", target: name(m[1]!), op: "=", value: ex(m[2]!) }, dots);
+      if ((m = rest.match(/^(?:set|s)\s+([A-Za-z%][\w%]*(?:\([^)]*\))*)\s*=\s*(.+)$/i))) {
+        varNames.add(m[1]!.split("(")[0]!);
+        pushStmt({ kind: "assign", target: ex(m[1]!), op: "=", value: ex(m[2]!) }, dots);
       }
       else if ((m = rest.match(/^(?:write|w)\s+(.+?)(?:\s*,\s*!)?$/i)))
         pushStmt({ kind: "expr", expr: callE("print", [ex(m[1]!)]) }, dots);
@@ -2451,7 +2530,7 @@ export const mumps = customPreset({
   },
   emit(module) {
     const losses = new Losses(); const once = makeOnce(losses);
-    const lowered = lowerModule(module, losses, "mumps");
+    const lowered = prepCustom(module, "mumps", losses, { repr: "array", lambda: false, map: false });
     scanEmit(lowered, { lang: "mumps", string: true, float: true, map: false, lambda: false, null: false }, losses);
     const ex = makeEx({ lang: "mumps", once, nullLit: '""', trueLit: "1", falseLit: "0",
       indexFn: (obj, idx, self) => `${self(obj)}(${self(idx)})`,
@@ -2538,10 +2617,16 @@ export const snobol = customPreset({
       [/:\s*\(\s*(?!RETURN|END)[A-Za-z]/, "T2", "snobol/goto", "goto labels other than RETURN/END not in subset"],
     ], once);
     const exRaw = exprOf("snobol", losses);
-    const ex = (s0: string) => exRaw(s0
-      .replace(/([A-Za-z_]\w*)<([^<>\s]+)>/g, "$1[$2]")
-      .replace(/([\w")])\s+(")/g, "$1 + $2")
-      .replace(/(")\s+([A-Za-z_(])/g, "$1 + $2"));
+    const ex = (s0: string) => {
+      let s = s0;
+      for (;;) { // chained indexes T<"a"><"b">
+        const next = s.replace(/([\w\])])<([^<>]+)>/g, "$1[$2]");
+        if (next === s) break;
+        s = next;
+      }
+      return exRaw(s.replace(/([\w")])\s+(")/g, "$1 + $2")
+        .replace(/(")\s+([A-Za-z_(])/g, "$1 + $2"));
+    };
     const decls: Decl[] = [];
     const main: Stmt[] = [];
     let cur: Extract<Decl, { kind: "fn" }> | null = null;
@@ -2564,8 +2649,8 @@ export const snobol = customPreset({
         target.push({ kind: "expr", expr: callE("print", [ex(m[1]!.toLowerCase())]) });
       else if (cur && (m = stmt.match(new RegExp(`^${cur.name}\\s*=\\s*(.+?)(?:\\s+:\\(RETURN\\))?$`, "i"))))
         target.push({ kind: "return", value: ex(m[1]!.toLowerCase()) });
-      else if ((m = stmt.match(/^([A-Za-z]\w*)\s*=\s*(.+)$/)))
-        target.push({ kind: "assign", target: name(m[1]!.toLowerCase()), op: "=", value: ex(m[2]!.toLowerCase()) });
+      else if ((m = stmt.match(/^([A-Za-z]\w*(?:<[^<>]+>|\.[A-Za-z_]\w*)*)\s*=\s*(.+)$/)))
+        target.push({ kind: "assign", target: ex(m[1]!.toLowerCase()), op: "=", value: ex(m[2]!.toLowerCase()) });
       else if (/:\(RETURN\)/.test(stmt) && cur)
         target.push({ kind: "return" });
       else {
@@ -2579,7 +2664,7 @@ export const snobol = customPreset({
   },
   emit(module) {
     const losses = new Losses(); const once = makeOnce(losses);
-    const lowered = lowerModule(module, losses, "snobol");
+    const lowered = prepCustom(module, "snobol", losses, { repr: "none", lambda: false, map: false, array: false });
     scanEmit(lowered, { lang: "snobol", string: true, float: true, map: false, lambda: false, null: false,
       noStmts: ["while", "forRange", "forEach", "if"] }, losses);
     const ex = makeEx({ lang: "snobol", once, nullLit: '""', trueLit: "1", falseLit: "0",
@@ -2641,6 +2726,7 @@ export const mercury = customPreset({
     ], once);
     const exRaw = exprOf("mercury", losses, { keywords: { yes: { kind: "bool", value: true }, no: { kind: "bool", value: false } } });
     const ex = (s0: string) => exRaw(s0.replace(/\+\+/g, "+")
+      .replace(/\bmod\b/g, "%")
       .replace(/\b([A-Z]\w*)\b/g, (v) => v.toLowerCase()));
     const preds = new Map<string, { params: Param[]; hasOut: boolean; isMain: boolean }>();
     const decls: Decl[] = [];
@@ -2658,6 +2744,12 @@ export const mercury = customPreset({
         continue;
       }
       if (/^:-\s*(module|interface|implementation|import_module|end_module)/.test(clause)) continue;
+      if ((m = clause.match(/^:-\s*func\s+([A-Za-z_]\w*)\s*=\s*\w+$/))) continue;
+      if ((m = clause.match(/^([A-Za-z_]\w*)\s*=\s*([\s\S]+)$/)) &&
+          !clause.includes(":-")) {
+        decls.push({ kind: "const", name: m[1]!, value: ex(m[2]!) });
+        continue;
+      }
       if ((m = clause.match(/^([a-z]\w*)\s*(?:\(([^)]*)\))?\s*:-\s*([\s\S]+)$/))) {
         const fname = m[1]!;
         const args = (m[2] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -2700,7 +2792,10 @@ export const mercury = customPreset({
               (g = goal.match(/^io\.print_line\s*\(\s*(.+?)\s*,\s*!IO\s*\)$/)))
             out.push({ kind: "expr", expr: callE("print", [ex(g[1]!)]) });
           else if (/^io\.nl\s*\(\s*!IO\s*\)$/.test(goal) || goal === "true") continue;
-          else if ((g = goal.match(/^([A-Z]\w*)\s*=\s*(.+)$/s))) {
+          else if ((g = goal.match(/^([A-Z]\w*(?:\[[^\]]+\])+)\s*=\s*(.+)$/s))) {
+            out.push({ kind: "assign", target: ex(g[1]!), op: "=",
+              value: ex(g[2]!) });
+          } else if ((g = goal.match(/^([A-Z]\w*)\s*=\s*(.+)$/s))) {
             const value = ex(g[2]!);
             if (outArg && g[1] === outArg) out.push({ kind: "return", value });
             else out.push({ kind: "let", name: g[1]!.toLowerCase(), mutable: false, init: value });
@@ -2726,14 +2821,15 @@ export const mercury = customPreset({
   },
   emit(module) {
     const losses = new Losses(); const once = makeOnce(losses);
-    const lowered = lowerModule(module, losses, "mercury");
+    const lowered = prepCustom(module, "mercury", losses, { repr: "array", lambda: false, map: false });
     scanEmit(lowered, { lang: "mercury", string: true, float: true, map: false, lambda: false, null: false,
       noStmts: ["while", "forRange", "forEach"] }, losses);
     const cap = (n: string) => n.charAt(0).toUpperCase() + n.slice(1);
+    const fnName = (n: string) => n.charAt(0).toLowerCase() + n.slice(1);
     const ex = makeEx({ lang: "mercury", once, nullLit: "no", trueLit: "yes", falseLit: "no",
-      nameFn: cap, concatOp: "++",
+      nameFn: cap, concatOp: "++", op: { "%": "mod" },
       callFn: (callee, args, self) => callee.kind === "name"
-        ? `${callee.name}(${args.map(self).join(", ")})` : null });
+        ? `${fnName(callee.name)}(${args.map(self).join(", ")})` : null });
     let temp = 0;
     const goals = (ss: Stmt[], outVar?: string): string[] => ss.flatMap((s) => {
       switch (s.kind) {
@@ -2779,9 +2875,9 @@ export const mercury = customPreset({
         const mty = (t?: Type) => t?.kind === "string" ? "string" : t?.kind === "float" ? "float" : t?.kind === "bool" ? "bool" : "int";
         const sig = [...d.params.map((pp) => `${mty(pp.type)}::in`),
           ...(hasRet ? [`${mty(d.ret)}::out`] : [])].join(", ");
-        parts.push(`:- pred ${d.name}(${sig}) is det.`);
+        parts.push(`:- pred ${fnName(d.name)}(${sig}) is det.`);
         const args = [...d.params.map((p) => cap(p.name)), ...(hasRet ? ["Result"] : [])].join(", ");
-        parts.push(`${d.name}(${args}) :-\n    ${goals(d.body, hasRet ? "Result" : undefined).join(",\n    ") || "true"}.`);
+        parts.push(`${fnName(d.name)}(${args}) :-\n    ${goals(d.body, hasRet ? "Result" : undefined).join(",\n    ") || "true"}.`);
       } else if (d.kind === "const") {
         parts.push(`:- func ${d.name} = int.`, `${d.name} = ${ex(d.value)}.`);
       } else if (d.kind === "comment") parts.push(`% ${d.text}`);
@@ -2805,8 +2901,8 @@ export const miranda = customPreset({
     ], once);
     const exRaw = exprOf("miranda", losses, { keywords: kwBool,
       primaryHook: (pp) => {
-        if (!pp.is("(") || pp.peek(1).value !== "\\") return null;
-        const save = pp.pos; pp.next(); pp.next();
+        if (!pp.is("(") || pp.peek(1).kind !== "ident") return null;
+        const save = pp.pos; pp.next();
         const params: Param[] = [];
         while (pp.peek().kind === "ident") params.push({ name: pp.ident() });
         if (!params.length || !pp.match("->")) { pp.pos = save; return null; }
@@ -2814,8 +2910,15 @@ export const miranda = customPreset({
         if (!pp.match(")")) { pp.pos = save; return null; }
         return { kind: "lambda", params, body };
       } });
-    const ex = (s0: string) => exRaw(s0.replace(/\+\+/g, "+")
-      .replace(/([A-Za-z_]\w*)!([A-Za-z0-9_]+)/g, "$1[$2]"));
+    const ex = (s0: string) => {
+      let s = s0.replace(/\+\+/g, "+");
+      for (;;) { // chained indexes g!0!1
+        const next = s.replace(/([\w\]])!("[^"]*"|[A-Za-z0-9_]+)/g, "$1[$2]");
+        if (next === s) break;
+        s = next;
+      }
+      return exRaw(s);
+    };
     // juxtaposition calls: f a b -> f(a, b) for known fn names (two passes)
     const lines = src.split("\n").map((l) => l.trim()).filter(Boolean);
     const fnNames = new Set<string>();
@@ -2828,6 +2931,17 @@ export const miranda = customPreset({
       for (const f of fnNames)
         out = out.replace(new RegExp(`\\b${f}\\s+((?:[A-Za-z0-9_]+|"(?:[^"\\\\]|\\\\.)*")(?:\\s+(?:[A-Za-z0-9_]+|"(?:[^"\\\\]|\\\\.)*"))*)`, "g"),
           (_m, args: string) => `${f}(${[...args.matchAll(/"(?:[^"\\]|\\.)*"|[A-Za-z0-9_]+/g)].map((x) => x[0]).join(", ")})`);
+      // (f a) -> f(a): parenthesised juxtaposition (where-bound fns too)
+      out = out.replace(/\(([a-z]\w*)\s+([A-Za-z0-9_]+)\)/g, "$1($2)");
+      // (f a) b -> f(a)(b): call of a call result
+      for (;;) {
+        const next = out.replace(/\(([a-z]\w*)\s+([A-Za-z0-9_]+)\)\s*\(([A-Za-z0-9_]+)\)/,
+          "$1($2)($3)")
+          .replace(/\(([a-z]\w*)\s+([A-Za-z0-9_]+)\)\s+([A-Za-z0-9_]+)/,
+            "$1($2)($3)");
+        if (next === out) break;
+        out = next;
+      }
       const at = out.indexOf("show (");
       if (at >= 0) {
         let depth = 0;
@@ -2873,7 +2987,7 @@ export const miranda = customPreset({
         decls.push({ kind: "fn", name: m[1]!,
           params: m[2]!.trim().split(/\s+/).map((n) => ({ name: n })),
           body: [{ kind: "return", value: ex(fixCalls(m[3]!)) }] });
-      } else if ((m = line.match(/^([a-z]\w*)\s*=\s*(.+)$/))) {
+      } else if ((m = line.match(/^([A-Za-z_]\w*)\s*=\s*(.+)$/))) {
         if (m[1] === "main") {
           const e = ex(fixCalls(m[2]!));
           decls.push({ kind: "fn", name: "_main", params: [],
@@ -2889,21 +3003,63 @@ export const miranda = customPreset({
   },
   emit(module) {
     const losses = new Losses(); const once = makeOnce(losses);
-    const lowered = lowerModule(module, losses, "miranda");
+    const lowered = prepCustom(module, "miranda", losses, { repr: "array", map: false });
     scanEmit(lowered, { lang: "miranda", string: true, float: true, map: false, lambda: true, null: false,
       noStmts: ["while", "forRange", "forEach"] }, losses);
+    const fnName = (n: string) => n.charAt(0).toLowerCase() + n.slice(1);
     const ex = makeEx({ lang: "miranda", once, nullLit: "[]", concatOp: "++",
       indexFn: (obj, idx, self) => `${self(obj)}!${self(idx)}`,
       callFn: (callee, args, self) => {
         if (callee.kind !== "name") return null;
         if (callee.name === "print") return `show (${args.map(self).join(", ")})`;
         if (callee.name === "str") return `show (${args.map(self).join(", ")})`;
-        return args.length ? `(${callee.name} ${args.map((a) => a.kind === "binary" || a.kind === "call" ? `(${self(a)})` : self(a)).join(" ")})` : callee.name;
+        return args.length ? `(${fnName(callee.name)} ${args.map((a) => a.kind === "binary" || a.kind === "call" ? `(${self(a)})` : self(a)).join(" ")})` : fnName(callee.name);
       },
       lambdaFn: (l, self) => `(\\${l.params.map((p) => p.name).join(" ")} -> ${Array.isArray(l.body) ? "0" : self(l.body)})`,
       arrayFn: (items) => `[${items.join(", ")}]`,
     });
     const fnBody = (d: Extract<Decl, { kind: "fn" }>): string => {
+      // sequential let/assign + return: versioned where-bindings
+      // (z = init; z = z + 1; return z  ->  z1 where z0 = init; z1 = z0 + 1)
+      const seq = d.body.slice(0, -1);
+      const last = d.body[d.body.length - 1];
+      if (last?.kind === "return" && seq.length &&
+          seq.every((st) => st.kind === "let" ||
+            (st.kind === "assign" && st.target.kind === "name"))) {
+        const versions = new Map<string, string>();
+        let n = 0;
+        const rename = (e: Expr): Expr => {
+          const out: any = { ...e };
+          if (e.kind === "name" && versions.has(e.name))
+            return { kind: "name", name: versions.get(e.name)! };
+          for (const k of Object.keys(out)) {
+            const v = out[k];
+            if (v && typeof v === "object" && "kind" in v) out[k] = rename(v);
+            if (Array.isArray(v)) out[k] = v.map((x: any) =>
+              x && typeof x === "object" && "kind" in x ? rename(x) : x);
+          }
+          return out;
+        };
+        const binds: string[] = [];
+        for (const st of seq) {
+          const name0 = st.kind === "let" ? st.name
+            : (st as Extract<Stmt, { kind: "assign" }>).target.kind === "name"
+              ? ((st as Extract<Stmt, { kind: "assign" }>).target as Extract<Expr, { kind: "name" }>).name : "";
+          const raw = st.kind === "let" ? st.init
+            : (st as Extract<Stmt, { kind: "assign" }>).op === "="
+              ? (st as Extract<Stmt, { kind: "assign" }>).value
+              : { kind: "binary" as const,
+                  op: (st as Extract<Stmt, { kind: "assign" }>).op.slice(0, -1),
+                  left: (st as Extract<Stmt, { kind: "assign" }>).target,
+                  right: (st as Extract<Stmt, { kind: "assign" }>).value };
+          const value = raw ? ex(rename(raw)) : "0";
+          const versioned = `${name0}_${n++}`;
+          binds.push(`${versioned} = ${value}`);
+          versions.set(name0, versioned);
+        }
+        once("T1", "miranda/let", "sequential locals bridged via versioned where clause");
+        return `${ex(rename(last.value ?? { kind: "int", value: 0 }))} where ${binds.join("; ")}`;
+      }
       const lets = d.body.filter((s) => s.kind === "let");
       const rest = d.body.filter((s) => s.kind !== "let");
       let core: string;
@@ -2913,7 +3069,7 @@ export const miranda = customPreset({
         const s = rest[0] as Extract<Stmt, { kind: "if" }>;
         const thenRet = s.then.find((x) => x.kind === "return") as Extract<Stmt, { kind: "return" }> | undefined;
         const elseRet = s.else?.find((x) => x.kind === "return") as Extract<Stmt, { kind: "return" }> | undefined;
-        core = `${ex(thenRet?.value ?? { kind: "int", value: 0 })}, if ${ex(s.cond)}\n${d.name} ${d.params.map((p) => p.name).join(" ")} = ${ex(elseRet?.value ?? { kind: "int", value: 0 })}, otherwise`;
+        core = `${ex(thenRet?.value ?? { kind: "int", value: 0 })}, if ${ex(s.cond)}\n${fnName(d.name)} ${d.params.map((p) => p.name).join(" ")} = ${ex(elseRet?.value ?? { kind: "int", value: 0 })}, otherwise`;
       } else {
         once("T2", "miranda/fn-body", "multi-statement body has no Miranda form in subset");
         core = 'error "slop T2 fn-body"';
@@ -2936,7 +3092,7 @@ export const miranda = customPreset({
         return `main = ${prints.map((s) => ex((s as Extract<Stmt, { kind: "expr" }>).expr)).join(" ++ ")}`;
       }
       if (d.kind === "fn")
-        return `${d.name} ${d.params.map((p) => p.name).join(" ")}${d.params.length ? " " : ""}= ${fnBody(d)}`;
+        return `${fnName(d.name)} ${d.params.map((p) => p.name).join(" ")}${d.params.length ? " " : ""}= ${fnBody(d)}`;
       if (d.kind === "const") return `${d.name} = ${ex(d.value)}`;
       if (d.kind === "comment") return `|| ${d.text}`;
       once("T2", `miranda/${d.kind}`, `${d.kind} decl has no form in subset`);
@@ -3036,7 +3192,7 @@ export const shen = customPreset({
   },
   emit(module) {
     const losses = new Losses(); const once = makeOnce(losses);
-    const lowered = lowerModule(module, losses, "shen");
+    const lowered = prepCustom(module, "shen", losses, { repr: "array", map: false });
     scanEmit(lowered, { lang: "shen", string: true, float: true, map: false, lambda: true, null: false,
       noStmts: ["while", "forRange", "forEach"] }, losses);
     const cap = (n: string) => /^[a-z]$/.test(n) ? n.toUpperCase() : n;
@@ -3272,7 +3428,7 @@ export const assembly = customPreset({
   },
   emit(module) {
     const losses = new Losses(); const once = makeOnce(losses);
-    const lowered = lowerModule(module, losses, "assembly");
+    const lowered = prepCustom(module, "assembly", losses, { repr: "none", enum: false, lambda: false, map: false, array: false });
     scanEmit(lowered, { lang: "assembly", string: false, float: false, map: false, lambda: false, null: false }, losses);
     let labelN = 0;
     const emitFn = (d: Extract<Decl, { kind: "fn" }>): string => {
@@ -3574,7 +3730,7 @@ export const scratch = customPreset({
   },
   emit(module) {
     const losses = new Losses(); const once = makeOnce(losses);
-    const lowered = lowerModule(module, losses, "scratch");
+    const lowered = prepCustom(module, "scratch", losses, { repr: "none", lambda: false, map: false, array: false });
     scanEmit(lowered, { lang: "scratch", string: true, float: true, map: false, lambda: false, null: false }, losses);
     once("T1", "scratch/textual-listing", "emitted as textual block listing; .sb3 binary project not produced");
     const ex = makeEx({ lang: "scratch", once, nullLit: '""',

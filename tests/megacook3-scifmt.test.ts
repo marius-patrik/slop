@@ -132,7 +132,7 @@ describe("sci: expression deepen", () => {
       "  let total = 0;\n  for (const x of xs) { total += x; }\n" +
       "  return total;\n}\n";
     const sq = translate(ts, "typescript", "squirrel").code;
-    expect(sq).toContain("total = total + x");
+    expect(sq).toContain("total = (total + x)");
     expect(sq).toContain("foreach (x in xs)");
   });
 });

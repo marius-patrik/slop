@@ -245,6 +245,8 @@ export type LiftCfg = {
   widthWords?: Set<string>;
   keywords?: Record<string, Expr>;
   opMap?: Record<string, string>;
+  /** ^ is power in this language (Ox/Singular/Aiken/Squirrel), not xor */
+  powCaret?: boolean;
   /** return non-null to claim the current primary */
   primaryHook?: (p: Parser, once: Once) => Expr | null;
   /** claim a whole statement; return null to fall through */
@@ -261,7 +263,9 @@ export type LiftCfg = {
 
 export function parseExprStr(src: string, cfg: LiftCfg, losses: Losses): Expr {
   const once = makeOnce(losses);
-  const p = new Parser(lex(src), cfg.lang);
+  const toks = lex(src);
+  if (cfg.powCaret) for (const t of toks) if (t.value === "^") t.value = "**";
+  const p = new Parser(toks, cfg.lang);
   p.keywords = cfg.keywords ?? { true: { kind: "bool", value: true }, false: { kind: "bool", value: false } };
   if (cfg.opMap) p.opMap = cfg.opMap;
   if (cfg.primaryHook) p.primaryHook = (pp) => cfg.primaryHook!(pp, once);
@@ -294,7 +298,9 @@ export class BraceParser {
   p: Parser;
   once: Once;
   constructor(src: string, public cfg: LiftCfg, public losses: Losses) {
-    this.p = new Parser(lex(src), cfg.lang);
+    const toks = lex(src);
+    if (cfg.powCaret) for (const t of toks) if (t.value === "^") t.value = "**";
+    this.p = new Parser(toks, cfg.lang);
     this.once = makeOnce(losses);
     this.p.keywords = cfg.keywords ??
       { true: { kind: "bool", value: true }, false: { kind: "bool", value: false } };
@@ -302,6 +308,13 @@ export class BraceParser {
     if (cfg.primaryHook) this.p.primaryHook = (pp) => cfg.primaryHook!(pp, this.once);
   }
   expr(): Expr { return renameLiftCalls(this.p.parseExpr(), this.cfg.liftCalls); }
+  /** Wrap an in-flight core Parser (lambda block bodies in primary hooks). */
+  static wrap(p: Parser, cfg: LiftCfg, once: Once): BraceParser {
+    const bp = Object.create(BraceParser.prototype) as BraceParser;
+    bp.p = p; bp.cfg = cfg; bp.once = once;
+    bp.losses = undefined as unknown as Losses;
+    return bp;
+  }
   /** Type in `name`, `name<args>`, `name[]`, `[n]name`, `&name`, `name?`, `(a, b)` form. */
   type(): Type {
     const p = this.p;
@@ -507,9 +520,57 @@ export class BraceParser {
       p.match(";");
       return [{ kind: "let", name, type, mutable: true, init }];
     }
+    // nested def: fn/fun/function/def name(params) [: ret] { body }
+    //   -> let name = lambda(params, body)  (IR has no nested fn stmt)
+    if (["fn", "fun", "function", "def"].includes(p.peek().value) &&
+        p.peek(1).kind === "ident" && p.peek(2).value === "(") {
+      p.next();
+      const name = p.ident();
+      const params = this.params("colon");
+      if (p.match(":") || p.match("->")) this.type();
+      let body: Stmt[];
+      if (p.is("{")) body = this.block();
+      else if (p.match("=>") || p.match("=")) {
+        body = [{ kind: "return", value: this.expr() }];
+        p.match(";");
+      } else throw new Error(`nested def ${name} has no body`);
+      this.once("T1", `${cfg.lang}/nested-def`,
+        `nested def ${name} lifted as a lambda binding`);
+      return [{ kind: "let", name, mutable: true,
+        init: { kind: "lambda", params, body } }];
+    }
+    // nested enum: enum Name { A, B = 4, C } -> let Name_A = 0; ...
+    if (p.is("enum") && p.peek(1).kind === "ident" && p.peek(2).value === "{") {
+      p.next();
+      const name = p.ident();
+      p.expect("{");
+      const out: Stmt[] = [];
+      let nextVal = 0;
+      while (!p.is("}") && !p.eof()) {
+        if (p.match(",") || p.match(";")) continue;
+        const variant = p.ident();
+        let value = nextVal;
+        if (p.match("=")) {
+          const e = this.expr();
+          if (e.kind === "int") value = e.value;
+          else this.once("T1", `${cfg.lang}/enum-value`,
+            `enum ${name}.${variant} non-literal value bridged to ordinal`);
+        }
+        out.push({ kind: "let", name: `${name}_${variant}`, mutable: false,
+          init: { kind: "int", value } });
+        nextVal = value + 1;
+        p.match(",");
+      }
+      p.expect("}");
+      p.match(";");
+      this.once("T1", `${cfg.lang}/enum`,
+        `nested enum ${name} lifted as ordinal constants`);
+      return out;
+    }
     // expression / assignment statement
     const e = this.expr();
-    if (["=", "+=", "-=", "*=", "/=", "%="].includes(p.peek().value)) {
+    if (["=", "+=", "-=", "*=", "/=", "%=", "**=", "//=", "&=", "|=", "^=",
+         "<<=", ">>=", "??=", "||=", "&&="].includes(p.peek().value)) {
       const op = p.next().value;
       const value = this.expr();
       p.match(";");
@@ -525,5 +586,523 @@ export class BraceParser {
     p.match(";");
     return [{ kind: "expr", expr: e }];
   }
+}
+// ------------------------------------------------- nested decl lowering
+// enum / struct / record / class / interface decls have no form in most
+// subset presets, but they lower exactly-ish to shapes every preset
+// already emits, so refusing them T2 wastes a whole module:
+//   enum Color { Red, Green }  -> const Color_Red = 0; const Color_Green = 1
+//                                 (Color.Green references rewritten)
+//   struct/record Point { x, y } -> fn Point_new(x, y) { return {"x": x, ...} }
+//                                 (or [x, y] where maps are unsupported;
+//                                  p.x on a known Point rewritten to p["x"]/p[0])
+//   class Counter { total; add(n) {...} }
+//                              -> Counter_new(total) + Counter_add(this, n)
+//                                 (self/this.total rewritten to index form;
+//                                  empty-body methods = interface stubs)
+// Every lowering is T1-reported; nothing is silent.
+export type NestedOpts = {
+  /** instance representation; "none" keeps struct/class for caller T2 */
+  repr?: "map" | "array" | "none";
+  enum?: boolean;   // default true
+  struct?: boolean; // default repr !== "none"
+  class?: boolean;  // default repr !== "none" (fieldless always lowers)
+};
+type Field = { name: string; type?: Type; init?: Expr };
+const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+export function lowerNestedDecls(module0: Module, lang: string,
+  losses: Losses, opts: NestedOpts = {}): Module {
+  const repr = opts.repr ?? "map";
+  const doEnum = opts.enum ?? true;
+  const doStruct = opts.struct ?? repr !== "none";
+  const doClass = opts.class ?? repr !== "none";
+  const module = clone(module0);
+  const once = makeOnce(losses);
+  const enums = new Map<string, string[]>();
+  const fieldsOf = new Map<string, Field[]>();
+  for (const d of module.decls) {
+    if (d.kind === "enum" && doEnum) enums.set(d.name, d.variants);
+    if (d.kind === "struct" && doStruct) fieldsOf.set(d.name, d.fields);
+    if (d.kind === "class" && (doClass || d.fields.length === 0))
+      fieldsOf.set(d.name, d.fields);
+  }
+  if (!enums.size && !fieldsOf.size) return module;
+  const reprExpr = (typeName: string, values: Expr[]): Expr =>
+    repr === "none" ? { kind: "int", value: 0 }
+    : repr === "array"
+      ? { kind: "array", items: values }
+      : { kind: "map", entries: (fieldsOf.get(typeName) ?? []).map((f, i) => ({
+          key: { kind: "string" as const, value: f.name }, value: values[i]! })) };
+  const fieldIndex = (obj: Expr, typeName: string, field: string): Expr | null => {
+    const fields = fieldsOf.get(typeName);
+    if (!fields) return null;
+    const pos = fields.findIndex((f) => f.name === field);
+    if (pos < 0) return null;
+    return { kind: "index", object: obj,
+      index: repr === "array" || (repr === "none" && fields.length === 0)
+        ? { kind: "int", value: pos }
+        : { kind: "string", value: field } };
+  };
+  const typeOfInit = (e: Expr | undefined): string | undefined => {
+    if (!e) return undefined;
+    if (e.kind === "new" && e.callee.kind === "name" && fieldsOf.has(e.callee.name))
+      return e.callee.name;
+    if (e.kind === "call" && e.callee.kind === "name" &&
+        e.callee.name.endsWith("_new") &&
+        fieldsOf.has(e.callee.name.slice(0, -4)))
+      return e.callee.name.slice(0, -4);
+    return undefined;
+  };
+  // Rewrite member/enum references; env maps local name -> decl type name.
+  const rwExpr = (e: Expr, env: Map<string, string>): Expr => {
+    switch (e.kind) {
+      case "member": {
+        if (e.object.kind === "name" && enums.has(e.object.name) &&
+            enums.get(e.object.name)!.includes(e.name))
+          return { kind: "name", name: `${e.object.name}_${e.name}` };
+        const obj = rwExpr(e.object, env);
+        const t = e.object.kind === "name" ? env.get(e.object.name)
+          : typeOfInit(e.object);
+        if (t) { const ix = fieldIndex(obj, t, e.name); if (ix) return ix; }
+        return { ...e, object: obj };
+      }
+      case "lambda": {
+        const inner = new Map(env);
+        for (const p of e.params)
+          if (p.type?.kind === "named" && fieldsOf.has(p.type.name))
+            inner.set(p.name, p.type.name);
+        return { ...e, body: Array.isArray(e.body)
+          ? rwStmts(e.body, inner) : rwExpr(e.body, inner) };
+      }
+      case "binary": return { ...e, left: rwExpr(e.left, env), right: rwExpr(e.right, env) };
+      case "unary": case "await": return { ...e, expr: rwExpr(e.expr, env) };
+      case "new":
+        if (e.callee.kind === "name" && fieldsOf.has(e.callee.name))
+          return { kind: "call",
+            callee: { kind: "name", name: `${e.callee.name}_new` },
+            args: e.args.map((a) => rwExpr(a, env)) };
+        return { ...e, callee: rwExpr(e.callee, env),
+          args: e.args.map((a) => rwExpr(a, env)) };
+      case "call":
+        return { ...e, callee: rwExpr(e.callee, env),
+          args: e.args.map((a) => rwExpr(a, env)) };
+      case "index":
+        return { ...e, object: rwExpr(e.object, env), index: rwExpr(e.index, env) };
+      case "array": return { ...e, items: e.items.map((a) => rwExpr(a, env)) };
+      case "map":
+        return { ...e, entries: e.entries.map((en) => ({
+          key: rwExpr(en.key, env), value: rwExpr(en.value, env) })) };
+      case "ternary":
+        return { ...e, cond: rwExpr(e.cond, env), then: rwExpr(e.then, env),
+          else: rwExpr(e.else, env) };
+      case "interp":
+        return { ...e, parts: e.parts.map((p) =>
+          typeof p === "string" ? p : rwExpr(p, env)) };
+      default: return e;
+    }
+  };
+  const rwStmts = (ss: Stmt[], env: Map<string, string>): Stmt[] =>
+    ss.map((s): Stmt => {
+      switch (s.kind) {
+        case "let": {
+          const init = s.init ? rwExpr(s.init, env) : undefined;
+          const t = (s.type?.kind === "named" && fieldsOf.has(s.type.name)
+            ? s.type.name : undefined) ?? typeOfInit(s.init);
+          if (t) env.set(s.name, t);
+          return { ...s, init };
+        }
+        case "assign": {
+          const value = rwExpr(s.value, env);
+          const target = rwExpr(s.target, env);
+          if (s.target.kind === "name") {
+            const t = typeOfInit(s.value);
+            if (t) env.set(s.target.name, t);
+          }
+          return { ...s, target, value };
+        }
+        case "return": return { ...s, value: s.value ? rwExpr(s.value, env) : undefined };
+        case "expr": return { ...s, expr: rwExpr(s.expr, env) };
+        case "throw": return { ...s, value: s.value ? rwExpr(s.value, env) : undefined };
+        case "if":
+          return { ...s, cond: rwExpr(s.cond, env),
+            then: rwStmts(s.then, new Map(env)),
+            else: s.else ? rwStmts(s.else, new Map(env)) : undefined };
+        case "while":
+          return { ...s, cond: rwExpr(s.cond, env), body: rwStmts(s.body, new Map(env)) };
+        case "forRange":
+          return { ...s, from: rwExpr(s.from, env), to: rwExpr(s.to, env),
+            body: rwStmts(s.body, new Map(env)) };
+        case "forEach":
+          return { ...s, iter: rwExpr(s.iter, env), body: rwStmts(s.body, new Map(env)) };
+        case "forC":
+          return { ...s,
+            init: s.init ? rwStmts([s.init], env)[0] : undefined,
+            cond: s.cond ? rwExpr(s.cond, env) : undefined,
+            step: s.step ? rwStmts([s.step], env)[0] : undefined,
+            body: rwStmts(s.body, new Map(env)) };
+        case "try":
+          return { ...s, body: rwStmts(s.body, new Map(env)),
+            catchBody: s.catchBody ? rwStmts(s.catchBody, new Map(env)) : undefined,
+            finallyBody: s.finallyBody ? rwStmts(s.finallyBody, new Map(env)) : undefined };
+        default: return s;
+      }
+    });
+  const envFor = (params: Param[]): Map<string, string> => {
+    const env = new Map<string, string>();
+    for (const p of params)
+      if (p.type?.kind === "named" && fieldsOf.has(p.type.name))
+        env.set(p.name, p.type.name);
+    return env;
+  };
+  const decls: Decl[] = [];
+  for (const d of module.decls) {
+    if (d.kind === "enum" && doEnum) {
+      once("T1", `${lang}/enum`,
+        `enum ${d.name} lowered to ordinal constants ${d.name}_*`);
+      d.variants.forEach((v, i) => decls.push({
+        kind: "const", name: `${d.name}_${v}`, type: T.int,
+        value: { kind: "int", value: i }, exported: d.exported }));
+    } else if (d.kind === "struct" && doStruct) {
+      once("T1", `${lang}/struct`,
+        `struct/record ${d.name} lowered to ${d.name}_new returning a ` +
+        `${repr === "array" ? "positional array" : "field map"}`);
+      decls.push({ kind: "fn", name: `${d.name}_new`, exported: d.exported,
+        params: d.fields.map((f) => ({ name: f.name, type: f.type })),
+        ret: T.named(d.name),
+        body: [{ kind: "return", value: reprExpr(d.name,
+          d.fields.map((f) => ({ kind: "name" as const, name: f.name }))) }] });
+    } else if (d.kind === "class" && (doClass || d.fields.length === 0)) {
+      const isIface = d.fields.length === 0 &&
+        d.methods.every((m) => m.body.length === 0);
+      once("T1", `${lang}/${isIface ? "interface" : "class"}`,
+        `${isIface ? "interface" : "class"} ${d.name} lowered to ` +
+        `${d.name}_* functions` +
+        (d.extends ? `; inheritance from ${d.extends} dropped` : ""));
+      let hasCtor = false;
+      for (const m of d.methods) {
+        const env = envFor(m.params);
+        env.set("this", d.name);
+        env.set("self", d.name);
+        // self -> this so the added receiver param is the one referenced
+        const renamed = clone(m.body);
+        walk(renamed, (o) => {
+          if (o.kind === "name" && o.name === "self") o.name = "this";
+        });
+        const body = rwStmts(renamed, env);
+        if (m.isConstructor) {
+          hasCtor = true;
+          decls.push({ kind: "fn", name: `${d.name}_new`, params: m.params,
+            ret: T.named(d.name), exported: d.exported,
+            body: [
+              { kind: "let", name: "this", type: T.named(d.name), mutable: true,
+                init: reprExpr(d.name, d.fields.map((f) =>
+                  f.init ? rwExpr(f.init, new Map()) : { kind: "null" as const })) },
+              ...body,
+              { kind: "return", value: { kind: "name", name: "this" } },
+            ] });
+        } else {
+          if (body.length === 0)
+            once("T1", `${lang}/interface`,
+              `method ${d.name}.${m.name} has no body; stub returns 0`);
+          decls.push({ kind: "fn", name: `${d.name}_${m.name}`,
+            exported: d.exported,
+            params: m.static ? m.params
+              : [{ name: "this", type: T.named(d.name) }, ...m.params],
+            ret: m.ret,
+            body: body.length ? body
+              : [{ kind: "return", value: { kind: "int", value: 0 } }] });
+        }
+      }
+      if (!hasCtor)
+        decls.push({ kind: "fn", name: `${d.name}_new`, exported: d.exported,
+          params: d.fields.map((f) => ({ name: f.name, type: f.type,
+            default: f.init ? rwExpr(f.init, new Map()) : undefined })),
+          ret: T.named(d.name),
+          body: [{ kind: "return", value: reprExpr(d.name,
+            d.fields.map((f) => ({ kind: "name" as const, name: f.name }))) }] });
+    } else if (d.kind === "fn") {
+      decls.push({ ...d, body: rwStmts(d.body, envFor(d.params)) });
+    } else if (d.kind === "const") {
+      decls.push({ ...d, value: rwExpr(d.value, new Map()) });
+    } else decls.push(d);
+  }
+  return { ...module, decls };
+}
+
+/** Expand compound assignment to plain assignment where the target is
+ * pure (name/member/index chain over pure indexes: no double-eval).
+ * Default: only ops most subsets lack (**= //= &= |= ^= <<= >>= ??=
+ * ||= &&=); `all` also expands += -= *= /= %=. Exact for pure targets. */
+const BASIC_COMPOUND = new Set(["+=", "-=", "*=", "/=", "%="]);
+function pureTarget(e: Expr): boolean {
+  switch (e.kind) {
+    case "name": case "int": case "float": case "string": case "bool":
+    case "null": return true;
+    case "member": return pureTarget(e.object);
+    case "index": return pureTarget(e.object) && pureTarget(e.index);
+    case "binary": return pureTarget(e.left) && pureTarget(e.right);
+    case "unary": return pureTarget(e.expr);
+    default: return false;
+  }
+}
+export function expandCompoundAssign(module0: Module,
+  opts: { all?: boolean } = {}): Module {
+  const module = clone(module0);
+  const rwExpr = (e: Expr): Expr => {
+    switch (e.kind) {
+      case "lambda":
+        return { ...e, body: Array.isArray(e.body) ? rwStmts(e.body) : rwExpr(e.body) };
+      case "binary": return { ...e, left: rwExpr(e.left), right: rwExpr(e.right) };
+      case "unary": case "await": return { ...e, expr: rwExpr(e.expr) };
+      case "call": case "new":
+        return { ...e, callee: rwExpr(e.callee), args: e.args.map(rwExpr) };
+      case "member": return { ...e, object: rwExpr(e.object) };
+      case "index": return { ...e, object: rwExpr(e.object), index: rwExpr(e.index) };
+      case "array": return { ...e, items: e.items.map(rwExpr) };
+      case "map":
+        return { ...e, entries: e.entries.map((en) => ({
+          key: rwExpr(en.key), value: rwExpr(en.value) })) };
+      case "ternary":
+        return { ...e, cond: rwExpr(e.cond), then: rwExpr(e.then), else: rwExpr(e.else) };
+      case "interp":
+        return { ...e, parts: e.parts.map((p) => typeof p === "string" ? p : rwExpr(p)) };
+      default: return e;
+    }
+  };
+  const rwStmts = (ss: Stmt[]): Stmt[] => ss.map((s): Stmt => {
+    switch (s.kind) {
+      case "assign": {
+        const target = rwExpr(s.target), value = rwExpr(s.value);
+        if (s.op !== "=" && s.op.endsWith("=") &&
+            (opts.all || !BASIC_COMPOUND.has(s.op)) && pureTarget(target))
+          return { kind: "assign", target, op: "=",
+            value: { kind: "binary", op: s.op.slice(0, -1),
+              left: clone(target), right: value } };
+        return { ...s, target, value };
+      }
+      case "let": return { ...s, init: s.init ? rwExpr(s.init) : undefined };
+      case "return": return { ...s, value: s.value ? rwExpr(s.value) : undefined };
+      case "expr": return { ...s, expr: rwExpr(s.expr) };
+      case "throw": return { ...s, value: s.value ? rwExpr(s.value) : undefined };
+      case "if":
+        return { ...s, cond: rwExpr(s.cond), then: rwStmts(s.then),
+          else: s.else ? rwStmts(s.else) : undefined };
+      case "while": return { ...s, cond: rwExpr(s.cond), body: rwStmts(s.body) };
+      case "forRange":
+        return { ...s, from: rwExpr(s.from), to: rwExpr(s.to), body: rwStmts(s.body) };
+      case "forEach": return { ...s, iter: rwExpr(s.iter), body: rwStmts(s.body) };
+      case "forC":
+        return { ...s, init: s.init ? rwStmts([s.init])[0] : undefined,
+          cond: s.cond ? rwExpr(s.cond) : undefined,
+          step: s.step ? rwStmts([s.step])[0] : undefined, body: rwStmts(s.body) };
+      case "try":
+        return { ...s, body: rwStmts(s.body),
+          catchBody: s.catchBody ? rwStmts(s.catchBody) : undefined,
+          finallyBody: s.finallyBody ? rwStmts(s.finallyBody) : undefined };
+      default: return s;
+    }
+  });
+  return { ...module, decls: module.decls.map((d) =>
+    d.kind === "fn" ? { ...d, body: rwStmts(d.body) }
+    : d.kind === "class" ? { ...d, methods: d.methods.map((m) => ({
+        ...m, body: rwStmts(m.body) })) }
+    : d.kind === "const" ? { ...d, value: rwExpr(d.value) }
+    : d) };
+}
+
+/** Replace expressions the target subset cannot hold with `null`,
+ * T2-declared once per construct. Emitting the unsupported syntax
+ * anyway (the old behaviour) made our own emit unliftable: a declared
+ * refusal must still produce parseable output. */
+export function stubUnsupported(module0: Module, lang: string,
+  losses: Losses, caps: { lambda?: boolean; map?: boolean; array?: boolean;
+    placeholder?: Expr }): Module {
+  if (caps.lambda !== false && caps.map !== false && caps.array !== false)
+    return module0;
+  const module = clone(module0);
+  const once = makeOnce(losses);
+  const rwExpr = (e: Expr): Expr => {
+    if ((e.kind === "lambda" && caps.lambda === false) ||
+        (e.kind === "map" && caps.map === false) ||
+        (e.kind === "array" && caps.array === false)) {
+      once("T2", `${lang}/${e.kind}`,
+        `${e.kind} literal has no form in the ${lang} subset; emitted as null`);
+      return clone(caps.placeholder ?? { kind: "null" });
+    }
+    switch (e.kind) {
+      case "lambda":
+        return { ...e, body: Array.isArray(e.body) ? rwStmts(e.body) : rwExpr(e.body) };
+      case "binary": return { ...e, left: rwExpr(e.left), right: rwExpr(e.right) };
+      case "unary": case "await": return { ...e, expr: rwExpr(e.expr) };
+      case "call": case "new":
+        return { ...e, callee: rwExpr(e.callee), args: e.args.map(rwExpr) };
+      case "member": return { ...e, object: rwExpr(e.object) };
+      case "index": return { ...e, object: rwExpr(e.object), index: rwExpr(e.index) };
+      case "array": return { ...e, items: e.items.map(rwExpr) };
+      case "map":
+        return { ...e, entries: e.entries.map((en) => ({
+          key: rwExpr(en.key), value: rwExpr(en.value) })) };
+      case "ternary":
+        return { ...e, cond: rwExpr(e.cond), then: rwExpr(e.then), else: rwExpr(e.else) };
+      case "interp":
+        return { ...e, parts: e.parts.map((p) => typeof p === "string" ? p : rwExpr(p)) };
+      default: return e;
+    }
+  };
+  const rwStmts = (ss: Stmt[]): Stmt[] => ss.map((s): Stmt => {
+    switch (s.kind) {
+      case "let": return { ...s, init: s.init ? rwExpr(s.init) : undefined };
+      case "assign": return { ...s, target: rwExpr(s.target), value: rwExpr(s.value) };
+      case "return": return { ...s, value: s.value ? rwExpr(s.value) : undefined };
+      case "expr": return { ...s, expr: rwExpr(s.expr) };
+      case "throw": return { ...s, value: s.value ? rwExpr(s.value) : undefined };
+      case "if":
+        return { ...s, cond: rwExpr(s.cond), then: rwStmts(s.then),
+          else: s.else ? rwStmts(s.else) : undefined };
+      case "while": return { ...s, cond: rwExpr(s.cond), body: rwStmts(s.body) };
+      case "forRange":
+        return { ...s, from: rwExpr(s.from), to: rwExpr(s.to), body: rwStmts(s.body) };
+      case "forEach": return { ...s, iter: rwExpr(s.iter), body: rwStmts(s.body) };
+      case "forC":
+        return { ...s, init: s.init ? rwStmts([s.init])[0] : undefined,
+          cond: s.cond ? rwExpr(s.cond) : undefined,
+          step: s.step ? rwStmts([s.step])[0] : undefined, body: rwStmts(s.body) };
+      case "try":
+        return { ...s, body: rwStmts(s.body),
+          catchBody: s.catchBody ? rwStmts(s.catchBody) : undefined,
+          finallyBody: s.finallyBody ? rwStmts(s.finallyBody) : undefined };
+      default: return s;
+    }
+  });
+  return { ...module, decls: module.decls.map((d) =>
+    d.kind === "fn" ? { ...d, body: rwStmts(d.body) }
+    : d.kind === "class" ? { ...d, methods: d.methods.map((m) => ({
+        ...m, body: rwStmts(m.body) })) }
+    : d.kind === "const" ? { ...d, value: rwExpr(d.value) }
+    : d) };
+}
+/** Block-bodied lambdas have no form in most subset lambda syntaxes
+ * (emitters used to print `{ ... }` / empty bodies — silently wrong).
+ * Hoist each capture-free block lambda to a top-level fn (T1) and
+ * reference it by name; a capturing one refuses T2 and stubs to null.
+ * Single-return blocks become expression lambdas exactly. */
+export function hoistBlockLambdas(module0: Module, lang: string,
+  losses: Losses): Module {
+  const module = clone(module0);
+  const once = makeOnce(losses);
+  const globals = new Set<string>(["print"]);
+  for (const d of module.decls)
+    if (d.kind === "fn" || d.kind === "const" || d.kind === "enum" ||
+        d.kind === "struct" || d.kind === "class") globals.add(d.name);
+  const hoisted: Decl[] = [];
+  let counter = 0;
+  const freeVars = (body: Stmt[], bound: Set<string>): Set<string> => {
+    const free = new Set<string>();
+    const visit = (node: unknown, boundNow: Set<string>) => {
+      if (Array.isArray(node)) {
+        // statement lists bind sequentially: a let covers later siblings
+        const seq = new Set(boundNow);
+        for (const n of node) {
+          visit(n, seq);
+          const o = n as Record<string, unknown>;
+          if (o && (o.kind === "let" || o.kind === "forRange" ||
+              o.kind === "forEach") && typeof o.name === "string")
+            seq.add(o.name);
+        }
+        return;
+      }
+      if (!node || typeof node !== "object") return;
+      const o = node as Record<string, unknown>;
+      if (o.kind === "name" && typeof o.name === "string" &&
+          !boundNow.has(o.name)) free.add(o.name);
+      if (o.kind === "lambda" && Array.isArray(o.params)) {
+        const inner = new Set(boundNow);
+        for (const p of o.params as Param[]) inner.add(p.name);
+        visit(o.body, inner);
+        return;
+      }
+      const inner = new Set(boundNow);
+      if ((o.kind === "let" || o.kind === "forRange" || o.kind === "forEach") &&
+          typeof o.name === "string") inner.add(o.name);
+      for (const k of Object.keys(o)) if (k !== "span") visit(o[k], inner);
+    };
+    visit(body, bound);
+    return free;
+  };
+  const rwExpr = (e: Expr): Expr => {
+    switch (e.kind) {
+      case "lambda": {
+        if (!Array.isArray(e.body))
+          return { ...e, body: rwExpr(e.body) };
+        const body = rwStmts(e.body);
+        if (body.length === 1 && body[0]!.kind === "return")
+          return { ...e, body: (body[0] as Extract<Stmt, { kind: "return" }>).value
+            ?? { kind: "null" } };
+        const bound = new Set(e.params.map((p) => p.name));
+        const captures = [...freeVars(body, bound)]
+          .filter((n) => !globals.has(n));
+        if (captures.length) {
+          once("T2", `${lang}/lambda-block`,
+            `block lambda captures ${captures.join(", ")}; no closure form in subset`);
+          return { kind: "null" };
+        }
+        const fname = `lambda_${counter++}`;
+        globals.add(fname);
+        hoisted.push({ kind: "fn", name: fname, params: e.params,
+          ret: e.ret, body });
+        once("T1", `${lang}/lambda-block`,
+          "block lambda hoisted to a top-level function");
+        return { kind: "name", name: fname };
+      }
+      case "binary": return { ...e, left: rwExpr(e.left), right: rwExpr(e.right) };
+      case "unary": case "await": return { ...e, expr: rwExpr(e.expr) };
+      case "call": case "new":
+        return { ...e, callee: rwExpr(e.callee), args: e.args.map(rwExpr) };
+      case "member": return { ...e, object: rwExpr(e.object) };
+      case "index": return { ...e, object: rwExpr(e.object), index: rwExpr(e.index) };
+      case "array": return { ...e, items: e.items.map(rwExpr) };
+      case "map":
+        return { ...e, entries: e.entries.map((en) => ({
+          key: rwExpr(en.key), value: rwExpr(en.value) })) };
+      case "ternary":
+        return { ...e, cond: rwExpr(e.cond), then: rwExpr(e.then), else: rwExpr(e.else) };
+      case "interp":
+        return { ...e, parts: e.parts.map((p) => typeof p === "string" ? p : rwExpr(p)) };
+      default: return e;
+    }
+  };
+  const rwStmts = (ss: Stmt[]): Stmt[] => ss.map((s): Stmt => {
+    switch (s.kind) {
+      case "let": return { ...s, init: s.init ? rwExpr(s.init) : undefined };
+      case "assign": return { ...s, target: rwExpr(s.target), value: rwExpr(s.value) };
+      case "return": return { ...s, value: s.value ? rwExpr(s.value) : undefined };
+      case "expr": return { ...s, expr: rwExpr(s.expr) };
+      case "throw": return { ...s, value: s.value ? rwExpr(s.value) : undefined };
+      case "if":
+        return { ...s, cond: rwExpr(s.cond), then: rwStmts(s.then),
+          else: s.else ? rwStmts(s.else) : undefined };
+      case "while": return { ...s, cond: rwExpr(s.cond), body: rwStmts(s.body) };
+      case "forRange":
+        return { ...s, from: rwExpr(s.from), to: rwExpr(s.to), body: rwStmts(s.body) };
+      case "forEach": return { ...s, iter: rwExpr(s.iter), body: rwStmts(s.body) };
+      case "forC":
+        return { ...s, init: s.init ? rwStmts([s.init])[0] : undefined,
+          cond: s.cond ? rwExpr(s.cond) : undefined,
+          step: s.step ? rwStmts([s.step])[0] : undefined, body: rwStmts(s.body) };
+      case "try":
+        return { ...s, body: rwStmts(s.body),
+          catchBody: s.catchBody ? rwStmts(s.catchBody) : undefined,
+          finallyBody: s.finallyBody ? rwStmts(s.finallyBody) : undefined };
+      default: return s;
+    }
+  });
+  const decls = module.decls.map((d) =>
+    d.kind === "fn" ? { ...d, body: rwStmts(d.body) }
+    : d.kind === "class" ? { ...d, methods: d.methods.map((m) => ({
+        ...m, body: rwStmts(m.body) })) }
+    : d.kind === "const" ? { ...d, value: rwExpr(d.value) }
+    : d);
+  return { ...module, decls: [...decls, ...hoisted] };
 }
 export type { Decl, Expr, Module, Param, Stmt, Type };
