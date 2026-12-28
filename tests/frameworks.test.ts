@@ -315,3 +315,331 @@ const a = useState(0);
       expect(ids).toContain(id);
   });
 });
+
+describe("next frameworks registry counts", () => {
+  test("34 base frameworks/libs + 60 ordered pairs = 94 entries", () => {
+    const all = listFrameworks();
+    const base = all.filter((f) => !f.id.includes("->"));
+    const pairs = all.filter((f) => f.id.includes("->"));
+    expect(base.length).toBe(34);
+    expect(pairs.length).toBe(60);
+    expect(all.length).toBe(94);
+    for (const id of ["fw/hono", "fw/nestjs", "fw/zod", "fw/valibot",
+      "fw/polars", "fw/chi", "fw/warp", "fw/rails", "fw/phoenix",
+      "fw/hono->express", "fw/express->hono", "fw/hono->fastify",
+      "fw/fastify->hono", "fw/nestjs->express", "fw/express->nestjs",
+      "fw/zod->valibot", "fw/valibot->zod", "fw/polars->pandas",
+      "fw/pandas->polars", "fw/chi->gin", "fw/gin->chi", "fw/chi->echo",
+      "fw/echo->chi", "fw/warp->axum", "fw/axum->warp", "fw/warp->actix",
+      "fw/actix->warp", "fw/rails->phoenix", "fw/phoenix->rails"])
+      expect(all.map((f) => f.id)).toContain(id);
+    expect(getFramework("hono").lang).toBe("typescript");
+    expect(getFramework("polars").lang).toBe("python");
+    expect(getFramework("chi").lang).toBe("go");
+    expect(getFramework("warp").lang).toBe("rust");
+    expect(getFramework("rails").lang).toBe("ruby");
+    expect(getFramework("phoenix").lang).toBe("elixir");
+    expect(getAliasMap("hono", "express")?.Hono).toBe("express");
+    expect(getAliasMap("polars", "pandas")?.DataFrame).toBe("DataFrame");
+  });
+});
+
+describe("hono / nestjs <-> express / fastify", () => {
+  test("hono -> express: import specifier, constructor call and c.json rename; Context unmapped", () => {
+    const r = translateFramework(
+      `import { Hono, Context } from "hono";\nconst app = new Hono();\napp.get("/health", (c) => c.json({ ok: true }));\n`,
+      "hono", "express");
+    expect(r.code).toContain(`import { express, Context } from "express"`);
+    expect(r.code).toContain("express()");
+    expect(r.code).toContain("res.json({ ok: true })");
+    expect(r.code).not.toContain("Hono");
+    expect(r.code).not.toContain("c.json");
+    expect(aliasEntries(r).map((e) => e.message)).toContain("Hono -> express (2 uses)");
+    expect(aliasEntries(r).map((e) => e.message)).toContain("c.json -> res.json (1 use)");
+    expect(r.report.entries.some(
+      (e) => e.construct === "fw/alias-unmapped" && e.message.startsWith("Context has no express alias"),
+    )).toBe(true);
+    expect(r.report.tier).toBe("T1");
+  });
+
+  test("express -> hono and hono <-> fastify response-call renames", () => {
+    const hono = translateFramework(
+      `import express from "express";\nconst app = express();\napp.get("/health", (req, res) => { res.json({ ok: true }); });\n`,
+      "express", "hono");
+    expect(hono.code).toContain(`import Hono from "hono"`);
+    expect(hono.code).toContain("Hono()");
+    expect(hono.code).toContain("c.json({ ok: true })");
+    const fastify = translateFramework(
+      `import { Hono } from "hono";\nconst app = new Hono();\napp.get("/health", (c) => c.json({ ok: true }));\n`,
+      "hono", "fastify");
+    expect(fastify.code).toContain(`import { fastify } from "fastify"`);
+    expect(fastify.code).toContain("reply.send({ ok: true })");
+    const back = translateFramework(
+      `import fastify from "fastify";\nconst app = fastify();\napp.get("/health", (request, reply) => { reply.send({ ok: true }); });\n`,
+      "fastify", "hono");
+    expect(back.code).toContain(`import Hono from "hono"`);
+    expect(back.code).toContain("c.json({ ok: true })");
+  });
+
+  test("nestjs -> express: NestFactory renames, DI/decorator names unmapped, never faked", () => {
+    const r = translateFramework(
+      `import { NestFactory } from "@nestjs/core";\nimport { Module, Controller, Get } from "@nestjs/common";\nconst app = NestFactory.create(AppModule);\n`,
+      "nestjs", "express");
+    expect(r.code).toContain(`import { express } from "express"`);
+    expect(r.code).toContain("express.create(AppModule)");
+    const unmapped = r.report.entries
+      .filter((e) => e.construct === "fw/alias-unmapped")
+      .map((e) => e.message.split(" ")[0]);
+    expect(unmapped).toEqual(["Controller", "Get", "Module"]);
+    const back = translateFramework(
+      `import express from "express";\nconst app = express();\n`, "express", "nestjs");
+    expect(back.code).toContain(`import NestFactory from "@nestjs/core"`);
+    expect(back.code).toContain("NestFactory()");
+  });
+
+  test("shadowed Hono import: local references kept and reported", () => {
+    const r = translateFramework(
+      `import { Hono } from "hono";\nfunction f(Hono) { return Hono(); }\n`,
+      "hono", "express");
+    expect(r.code).toContain("return Hono();");
+    expect(r.report.entries.some((e) => e.construct === "fw/alias-shadowed")).toBe(true);
+  });
+});
+
+describe("zod <-> valibot", () => {
+  test("zod -> valibot: z.* builders rename, z namespace itself unmapped", () => {
+    const r = translateFramework(
+      `import { z } from "zod";\nconst s = z.string();\nconst o = z.object({ name: z.string() });\nconst e = z.enum(["a", "b"]);\n`,
+      "zod", "valibot");
+    expect(r.code).toContain(`from "valibot"`);
+    expect(r.code).toContain("const s = string();");
+    expect(r.code).toContain("object({ name: string() })");
+    expect(r.code).toContain(`picklist(["a", "b"])`);
+    expect(r.code).not.toContain("z.string");
+    expect(aliasEntries(r).map((e) => e.message)).toContain("z.string -> string (2 uses)");
+    expect(r.report.entries.some(
+      (e) => e.construct === "fw/alias-unmapped" && e.message.startsWith("z has no valibot alias"),
+    )).toBe(true);
+  });
+
+  test("valibot -> zod: bare builders become z.*, specifiers/parse unmapped", () => {
+    const r = translateFramework(
+      `import { string, number, object, parse } from "valibot";\nconst s = string();\nconst o = object({ name: string() });\n`,
+      "valibot", "zod");
+    expect(r.code).toContain(`from "zod"`);
+    expect(r.code).toContain("z.string()");
+    expect(r.code).toContain("z.object({ name: z.string() })");
+    // Dotted z.* targets cannot rename import specifiers; that gap and
+    // parse (no z.parse equivalent) are reported, not silently kept.
+    const unmapped = r.report.entries
+      .filter((e) => e.construct === "fw/alias-unmapped")
+      .map((e) => e.message.split(" ")[0]);
+    expect(unmapped).toEqual(["number", "object", "parse", "string"]);
+  });
+
+  test("shadowed valibot builder: kept and reported", () => {
+    const r = translateFramework(
+      `import { string } from "valibot";\nfunction f(string) { return string(); }\n`,
+      "valibot", "zod");
+    expect(r.code).toContain("return string();");
+    expect(r.report.entries.some((e) => e.construct === "fw/alias-shadowed")).toBe(true);
+  });
+});
+
+describe("polars <-> pandas", () => {
+  test("polars -> pandas: module alias follows, identity names silent, LazyFrame unmapped", () => {
+    const r = translateFramework(
+      `from polars import DataFrame, LazyFrame\nimport polars as pl\ndf = pl.read_csv("data.csv")\nframe = DataFrame({})\n`,
+      "polars", "pandas");
+    expect(r.code).toContain("from pandas import DataFrame, LazyFrame");
+    expect(r.code).toContain(`pandas.read_csv("data.csv")`);
+    expect(r.code).toContain("DataFrame({})");
+    expect(r.code).not.toContain("pl.");
+    // Identity entry: DataFrame is same-name in pandas, no alias report.
+    expect(aliasEntries(r).map((e) => e.message)).not.toContain(
+      expect.stringContaining("DataFrame"));
+    expect(r.report.entries.some(
+      (e) => e.construct === "fw/alias-unmapped" && e.message.startsWith("LazyFrame has no pandas alias"),
+    )).toBe(true);
+  });
+
+  test("pandas -> polars: reverse renames, to_datetime unmapped", () => {
+    const r = translateFramework(
+      `from pandas import DataFrame, to_datetime\nimport pandas as pd\ndf = pd.read_csv("data.csv")\n`,
+      "pandas", "polars");
+    expect(r.code).toContain("from polars import DataFrame, to_datetime");
+    expect(r.code).toContain(`polars.read_csv("data.csv")`);
+    expect(r.report.entries.some(
+      (e) => e.construct === "fw/alias-unmapped" && e.message.startsWith("to_datetime has no polars alias"),
+    )).toBe(true);
+  });
+
+  test("shadowed polars module alias: references kept and reported", () => {
+    const r = translateFramework(
+      `import polars as pl\ndef f(pl):\n    return pl.read_csv("data.csv")\n`,
+      "polars", "pandas");
+    expect(r.code).toContain(`return pl.read_csv("data.csv")`);
+    expect(r.report.entries.some((e) => e.construct === "fw/alias-shadowed")).toBe(true);
+  });
+});
+
+describe("chi <-> gin / echo", () => {
+  test("chi -> gin: import alias, NewRouter and Title-case methods rename", () => {
+    const r = translateFramework(
+      `package main\nimport chi "github.com/go-chi/chi/v5"\nfunc main() { r := chi.NewRouter(); r.Get("/health", handler); r.Post("/x", handler) }\n`,
+      "chi", "gin");
+    expect(r.code).toContain(`import gin "github.com/gin-gonic/gin"`);
+    expect(r.code).toContain("gin.Default()");
+    expect(r.code).toContain(`r.GET("/health", handler)`);
+    expect(r.code).toContain(`r.POST("/x", handler)`);
+    expect(aliasEntries(r).map((e) => e.message)).toContain("chi.NewRouter -> gin.Default (1 use)");
+    expect(r.report.entries.some(
+      (e) => e.construct === "fw/import"
+        && e.message === "github.com/go-chi/chi/v5 -> github.com/gin-gonic/gin",
+    )).toBe(true);
+  });
+
+  test("gin -> chi, chi -> echo, echo -> chi", () => {
+    const chi = translateFramework(
+      `package main\nimport gin "github.com/gin-gonic/gin"\nfunc main() { r := gin.Default(); r.GET("/health", handler) }\n`,
+      "gin", "chi");
+    expect(chi.code).toContain(`import chi "github.com/go-chi/chi/v5"`);
+    expect(chi.code).toContain("chi.NewRouter()");
+    expect(chi.code).toContain(`r.Get("/health", handler)`);
+    const echo = translateFramework(
+      `package main\nimport chi "github.com/go-chi/chi/v5"\nfunc main() { r := chi.NewRouter(); r.Get("/health", handler) }\n`,
+      "chi", "echo");
+    expect(echo.code).toContain(`import echo "github.com/labstack/echo/v4"`);
+    expect(echo.code).toContain("echo.New()");
+    expect(echo.code).toContain(`e.GET("/health", handler)`);
+    const back = translateFramework(
+      `package main\nimport echo "github.com/labstack/echo/v4"\nfunc main() { e := echo.New(); e.GET("/health", handler) }\n`,
+      "echo", "chi");
+    expect(back.code).toContain(`import chi "github.com/go-chi/chi/v5"`);
+    expect(back.code).toContain("chi.NewRouter()");
+    expect(back.code).toContain(`r.Get("/health", handler)`);
+  });
+
+  test("unmapped chi middleware package stays verbatim, only chi import rewrites", () => {
+    // Go imports carry no named specifiers in the IR, so there is no
+    // fw/alias-unmapped entry to emit; the middleware import is simply
+    // not in the pair's import map and is kept as-is.
+    const r = translateFramework(
+      `package main\nimport (\n  "github.com/go-chi/chi/v5"\n  "github.com/go-chi/chi/v5/middleware"\n)\nfunc main() { r := chi.NewRouter(); r.Use(middleware.Logger) }\n`,
+      "chi", "gin");
+    expect(r.code).toContain(`"github.com/go-chi/chi/v5/middleware"`);
+    expect(r.code).toContain("r.Use(middleware.Logger)");
+    expect(r.code).toContain("gin.Default()");
+    expect(r.report.entries.filter((e) => e.construct === "fw/import")
+      .map((e) => e.message)).toEqual([
+        "github.com/go-chi/chi/v5 -> github.com/gin-gonic/gin",
+      ]);
+  });
+});
+
+describe("warp <-> axum / actix", () => {
+  test("warp -> axum: serve renames, Filter unmapped (no axum counterpart)", () => {
+    const r = translateFramework(
+      `use warp::Filter;\nfn main() { let s = warp::serve(routes); }\n`,
+      "warp", "axum");
+    expect(r.code).toContain("use axum::Filter;");
+    expect(r.code).toContain("axum.serve(routes)");
+    expect(r.report.entries.some(
+      (e) => e.construct === "fw/alias-unmapped" && e.message.startsWith("Filter has no axum alias"),
+    )).toBe(true);
+  });
+
+  test("axum -> warp: serve renames back, Router unmapped", () => {
+    const r = translateFramework(
+      `use axum::Router;\nfn main() { let app = Router::new(); let s = axum::serve(listener, app); }\n`,
+      "axum", "warp");
+    expect(r.code).toContain("use warp::Router;");
+    expect(r.code).toContain("warp.serve(listener, app)");
+    expect(r.code).toContain("Router::new()");
+    expect(r.report.entries.some(
+      (e) => e.construct === "fw/alias-unmapped" && e.message.startsWith("Router has no warp alias"),
+    )).toBe(true);
+  });
+
+  test("warp -> actix and actix -> warp: HttpServer entrypoint, App unmapped", () => {
+    const actix = translateFramework(
+      `use warp::Filter;\nfn main() { let s = warp::serve(routes); }\n`,
+      "warp", "actix");
+    expect(actix.code).toContain("use actix_web::Filter;");
+    expect(actix.code).toContain("HttpServer::new(routes)");
+    const warp = translateFramework(
+      `use actix_web::{App, HttpServer};\nfn main() { let s = HttpServer::new(app); }\n`,
+      "actix", "warp");
+    expect(warp.code).toContain("use warp::{App, HttpServer};");
+    expect(warp.code).toContain("warp.serve(app)");
+    const unmapped = warp.report.entries
+      .filter((e) => e.construct === "fw/alias-unmapped")
+      .map((e) => e.message.split(" ")[0]);
+    expect(unmapped).toEqual(["App", "HttpServer"]);
+  });
+});
+
+describe("rails <-> phoenix (cross-language ruby/elixir)", () => {
+  const PHX = `defmodule MyAppWeb.UserController do
+  use Phoenix.Controller
+  def index(conn, params) do
+    json(conn, users)
+  end
+  def show(conn, params) do
+    redirect(conn, to: "/users")
+  end
+end
+`;
+  const RAILS = `require "action_controller"
+class UsersController < ActionController::Base
+  def index
+    render json: users
+  end
+  def show
+    redirect_to "/users"
+  end
+end
+`;
+
+  test("phoenix -> rails emits ruby: require, def/end, json->render, redirect->redirect_to", () => {
+    const r = translateFramework(PHX, "phoenix", "rails");
+    expect(r.report.source).toBe("fw/phoenix");
+    expect(r.report.target).toBe("fw/rails");
+    expect(r.code).toContain(`require "action_controller"`);
+    expect(r.code).toContain("def index(conn, params)");
+    expect(r.code).toContain("render(conn, users)");
+    expect(r.code).toContain(`redirect_to(conn, {to: "/users"})`);
+    expect(r.code).not.toContain("defmodule");
+    expect(r.code).not.toContain("Phoenix.Controller");
+    expect(r.report.entries.some(
+      (e) => e.construct === "fw/import" && e.message === "Phoenix.Controller -> action_controller",
+    )).toBe(true);
+    expect(r.report.tier).toBe("T1");
+  });
+
+  test("rails -> phoenix emits elixir: defmodule, render->json, redirect_to->redirect", () => {
+    const r = translateFramework(RAILS, "rails", "phoenix");
+    expect(r.report.source).toBe("fw/rails");
+    expect(r.report.target).toBe("fw/phoenix");
+    expect(r.code).toContain("alias Phoenix.Controller");
+    expect(r.code).toContain("defmodule");
+    expect(r.code).toContain("json(%{json: users})");
+    expect(r.code).toContain(`redirect("/users")`);
+    expect(r.code).not.toContain("render");
+    expect(r.code).not.toContain("redirect_to");
+    expect(r.report.entries.some(
+      (e) => e.construct === "fw/import" && e.message === "action_controller -> Phoenix.Controller",
+    )).toBe(true);
+  });
+
+  test("locally bound json param is not renamed into render", () => {
+    // json here is a parameter, not the Phoenix helper: the IR has no
+    // scope info and json is not an imported name, so the reference is
+    // kept verbatim with no alias entry rather than guessed at.
+    const r = translateFramework(
+      `defmodule MyAppWeb.UserController do\n  use Phoenix.Controller\n  def index(json, params) do\n    json(conn, users)\n  end\nend\n`,
+      "phoenix", "rails");
+    expect(r.code).toContain("json(conn, users)");
+    expect(aliasEntries(r)).toEqual([]);
+  });
+});
