@@ -50,6 +50,9 @@
 // - tagged template tag`a${x}b` -> tag(["a", "b"], x).
 // - Python try/else and while/for-else desugar in core parse to a flag
 //   + conditional (exact: else skipped on break/return/exception).
+// - exception filters (C# catch when) desugar to a rethrow guard at
+//   the top of the handler; bare raise/throw; resolves to throwing
+//   the handler binding (synthesized __excN when none was declared).
 // - `using x = e` / `await using x = e` (TS)  ->  expr statement holding
 //     __using("x", e) / __awaitUsing("x", e); emitters bind x and wrap
 //     the REST of the block in try/finally dispose (close() canonical,
@@ -115,6 +118,9 @@ export type Stmt =
   // FIRST handler so legacy emitters render at least that one; emitters
   // that understand `catches` render all and ignore the mirror.
   | { kind: "try"; body: Stmt[]; catchName?: string; catchType?: string; catchBody?: Stmt[]; catches?: { name?: string; type?: string; body: Stmt[] }[]; finallyBody?: Stmt[]; span?: Span }
+  // throw with no value = bare rethrow (Python raise / C# throw;);
+  // core parse resolves it against the enclosing handler binding, so
+  // it only survives outside a handler (invalid source, T1-reported)
   | { kind: "throw"; value?: Expr; span?: Span }
   | { kind: "break"; span?: Span }
   | { kind: "continue"; span?: Span }
