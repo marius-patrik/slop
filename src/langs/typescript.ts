@@ -3,7 +3,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
-import { canonicalizeMethods, fixAppendStmts, exprStr, indent, mapExprs, renameCalls, stmtsStr, type StmtOpts } from "../emit";
+import { canonicalizeMethods, fixAppendStmts, exprStr, indent, isSpread, isSpreadEntry, mapExprs, renameCalls, mapStmts, spreadArg, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 export function parseTsType(p: Parser, losses: Losses): Type {
   let t: Type;
@@ -52,9 +52,61 @@ const expr = (e: Expr): string => {
     return `${expr(e.args[0])}.length`;
   if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "str" && e.args[0])
     return `String(${expr(e.args[0])})`;
+  if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "slice" && e.args[0]) {
+    const [obj, from, to, step] = e.args;
+    const a = from && from.kind !== "null" ? expr(from) : "0";
+    const base = `${expr(obj!)}.slice(${a}${to && to.kind !== "null" ? `, ${expr(to)}` : ""})`;
+    return step && step.kind !== "null"
+      ? `${base}.filter((_, __i) => __i % ${expr(step)} === 0)` : base;
+  }
   if (e.kind === "binary" && e.op === "in")
     return `${expr(e.right)}.includes(${expr(e.left)})`;
+  if (e.kind === "binary" && e.op === "not in")
+    return `!${expr(e.right)}.includes(${expr(e.left)})`;
+  if (e.kind === "binary" && (e.op === "is" || e.op === "is not"))
+    return `(${expr(e.left)} ${e.op === "is" ? "===" : "!=="} ${expr(e.right)})`;
+  if (e.kind === "binary" && e.op === ":=")
+    return `(${expr(e.left)} = ${expr(e.right)})`;
+  if (e.kind === "call" && e.callee.kind === "name") {
+    const a0 = e.args[0] ? expr(e.args[0]) : "";
+    switch (e.callee.name) {
+      case "sorted": return `[...${a0}].sort()`;
+      case "reversed": return `[...${a0}].reverse()`;
+      case "sum": return `${a0}.reduce((__a, __b) => __a + __b, 0)`;
+      case "min": return e.args.length > 1 ? `Math.min(${e.args.map(expr).join(", ")})` : `Math.min(...${a0})`;
+      case "max": return e.args.length > 1 ? `Math.max(${e.args.map(expr).join(", ")})` : `Math.max(...${a0})`;
+      case "abs": return `Math.abs(${a0})`;
+      case "round": return `Math.round(${a0})`;
+      case "enumerate": return `${a0}.map((__v, __i) => [__i, __v])`;
+      case "zip": return `${a0}.map((__v, __i) => [__v, ${e.args[1] ? expr(e.args[1]) : "[]"}[__i]])`;
+      case "list": return e.args[0] ? `[...${a0}]` : "[]";
+      case "dict": return e.args[0] ? `Object.fromEntries(${a0})` : "{}";
+      case "set": return e.args[0] ? `[...new Set(${a0})]` : "[]";
+      case "input": return `prompt(${a0})`;
+    }
+  }
+  if (e.kind === "call" && e.callee.kind === "member") {
+    const obj = expr(e.callee.object);
+    const args = e.args.map(expr);
+    switch (e.callee.name) {
+      case "getOrDefault": return args[1] !== undefined ? `(${obj}[${args[0]}] ?? ${args[1]})` : `${obj}[${args[0]}]`;
+      case "keys": return `Object.keys(${obj})`;
+      case "values": return `Object.values(${obj})`;
+      case "items": case "entries": return `Object.entries(${obj})`;
+      case "title": return `${obj}.toLowerCase().split(" ").map((__w) => __w.charAt(0).toUpperCase() + __w.slice(1)).join(" ")`;
+      case "capitalize": return `(${obj}.charAt(0).toUpperCase() + ${obj}.slice(1).toLowerCase())`;
+      case "insert": return `${obj}.splice(${args[0]}, 0, ${args[1]})`;
+      case "remove": return `${obj}.splice(${obj}.indexOf(${args[0]}), 1)`;
+      case "extend": return `${obj}.push(...${args[0]})`;
+      case "update": return `Object.assign(${obj}, ${args[0]})`;
+      case "clear": return `(${obj}.length = 0)`;
+      case "count": return `${obj}.filter((__x) => __x === ${args[0]}).length`;
+      case "mapEntries": // dict comprehension canonical form
+        return `Object.fromEntries(${obj}.map(${args[0]}))`;
+    }
+  }
   return exprStr(e, {
+    recurse: expr,
   op: {}, calls: { print: "console.log" },
   binary: (e, self) => e.op === "//"
     // floor division (Python semantics): JS / is float and x/0 is
@@ -66,9 +118,10 @@ const expr = (e: Expr): string => {
   nullLit: "null", trueLit: "true", falseLit: "false",
   interp: (parts, self) => "`" + parts.map((p) => typeof p === "string" ? p : "${" + self(p) + "}").join("") + "`",
   mapLit: (es, self) => es.length
-    ? `{ ${es.map(({ key, value }) => `${key.kind === "string" && /^[A-Za-z_$][\w$]*$/.test(key.value) ? key.value : `[${self(key)}]`}: ${self(value)}`).join(", ")} }`
+    ? `{ ${es.map((en) => isSpreadEntry(en) ? `...${self(en.value)}`
+        : `${en.key.kind === "string" && /^[A-Za-z_$][\w$]*$/.test(en.key.value) ? en.key.value : `[${self(en.key)}]`}: ${self(en.value)}`).join(", ")} }`
     : "{}",
-  lambda: (e, self) => `(${e.params.map((p) => p.name).join(", ")}) => ${Array.isArray(e.body) ? "{\n" + indent(stmtsStr(e.body, stmtOpts)) + "\n}" : self(e.body)}`,
+  lambda: (e, self) => `(${e.params.map((p) => `${p.variadic ? "..." : ""}${p.name}${p.default ? ` = ${self(p.default)}` : ""}`).join(", ")}) => ${Array.isArray(e.body) ? "{\n" + indent(stmtsStr(e.body, stmtOpts)) + "\n}" : self(e.body)}`,
   });
 };
 
@@ -78,7 +131,13 @@ const stmtOpts: StmtOpts = {
   ifStmt: (c, t, e) => `if (${c}) {\n${indent(t)}\n}${e ? ` else {\n${indent(e)}\n}` : ""}`,
   whileStmt: (c, b) => `while (${c}) {\n${indent(b)}\n}`,
   forRange: (s, b) => `for (let ${s.name} = ${expr(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${expr(s.to)}; ${s.name}++) {\n${indent(b)}\n}`,
-  forEach: (s, b) => `for (const ${s.name} of ${expr(s.iter)}) {\n${indent(b)}\n}`,
+  forEach: (s, b) => s.keyName
+    ? s.keyKind === "index"
+      ? `for (const [${s.keyName}, ${s.name}] of ${expr(s.iter)}.entries()) {\n${indent(b)}\n}`
+      : `for (const [${s.keyName}, ${s.name}] of Object.entries(${expr(s.iter)})) {\n${indent(b)}\n}`
+    : s.keyKind === "key"
+      ? `for (const ${s.name} in ${expr(s.iter)}) {\n${indent(b)}\n}`
+      : `for (const ${s.name} of ${expr(s.iter)}) {\n${indent(b)}\n}`,
   comment: (t) => `// ${t}`,
 };
 
@@ -117,38 +176,206 @@ export function parseTypeParams(p: Parser, losses: Losses): string[] | undefined
 function parseBlock(p: Parser, losses: Losses): Stmt[] {
   p.expect("{");
   const body: Stmt[] = [];
-  while (!p.is("}") && !p.eof()) { const s = parseStmt(p, losses); if (s) body.push(s); }
+  while (!p.is("}") && !p.eof()) body.push(...asStmts(parseStmt(p, losses)));
   p.expect("}");
   return body;
 }
 
-export function parseStmt(p: Parser, losses: Losses): Stmt | null {
+export const asStmts = (s: Stmt | Stmt[] | null): Stmt[] =>
+  s === null ? [] : Array.isArray(s) ? s : [s];
+const one = (p: Parser, losses: Losses): Stmt[] => asStmts(parseStmt(p, losses));
+
+let tempSeq = 0;
+/** const {a, b: c = 1, ...rest} = o / const [x, , y = 2] = xs -> temp + lets */
+function parseDestructure(p: Parser, losses: Losses, mutable: boolean): Stmt[] {
+  const isObj = p.is("{");
+  p.next();
+  const binds: { name: string; access: (tmp: Expr) => Expr; def?: Expr }[] = [];
+  let idx = 0;
+  while (!p.is(isObj ? "}" : "]") && !p.eof()) {
+    if (p.match(",")) { idx++; continue; } // array hole
+    if (p.match("...")) {
+      const name = p.ident();
+      binds.push({ name, access: (tmp) => isObj
+        ? { kind: "call", callee: { kind: "member", object: { kind: "name", name: "Object" }, name: "assign" }, args: [{ kind: "map", entries: [] }, tmp] }
+        : { kind: "call", callee: { kind: "name", name: "slice" }, args: [tmp, { kind: "int", value: idx }, { kind: "null" }] } });
+      if (isObj) losses.t1("typescript/rest-destructure", "object rest lowered to shallow copy including named keys");
+    } else if (isObj) {
+      const keyTok = p.next();
+      const key = keyTok.value;
+      const name = p.match(":") ? p.ident() : key;
+      const def = p.match("=") ? p.parseExpr() : undefined;
+      // index access: IR object literals are maps, so tmp["a"] executes in
+      // Python/dict targets where tmp.a would not
+      binds.push({ name, def, access: (tmp) =>
+        ({ kind: "index", object: tmp, index: { kind: "string", value: key } }) });
+    } else if (p.is("{") || p.is("[")) {
+      // nested pattern: bind temp then recurse via a synthetic let
+      const nested = parseDestructurePatternOnly(p, losses, mutable);
+      const at = idx;
+      binds.push({ name: nested.tmp, access: (tmp) =>
+        ({ kind: "index", object: tmp, index: { kind: "int", value: at } }) });
+      binds.push(...nested.binds);
+    } else {
+      const name = p.ident();
+      const def = p.match("=") ? p.parseExpr() : undefined;
+      const at = idx;
+      binds.push({ name, def, access: (tmp) =>
+        ({ kind: "index", object: tmp, index: { kind: "int", value: at } }) });
+    }
+    idx++;
+    if (!p.match(",")) break;
+  }
+  p.expect(isObj ? "}" : "]");
+  const type = p.match(":") ? parseTsType(p, losses) : undefined;
+  void type;
+  p.expect("=");
+  const init = p.parseExpr();
+  p.match(";");
+  const tmp = `__d${tempSeq++}`;
+  const out: Stmt[] = [{ kind: "let", name: tmp, mutable: false, init }];
+  for (const b of binds) {
+    const access = b.access({ kind: "name", name: tmp });
+    out.push({ kind: "let", name: b.name, mutable,
+      init: b.def ? { kind: "binary", op: "??", left: access, right: b.def } : access });
+  }
+  return out;
+}
+function parseDestructurePatternOnly(p: Parser, losses: Losses, mutable: boolean):
+  { tmp: string; binds: { name: string; access: (t: Expr) => Expr; def?: Expr }[] } {
+  // nested pattern without init: reuse parseDestructure by faking = tmp
+  const tmp = `__d${tempSeq++}`;
+  const save = p.pos;
+  // scan to matching close to splice in `= ${tmp}` — simpler: parse manually
+  void save;
+  const isObj = p.is("{");
+  p.next();
+  const binds: { name: string; access: (t: Expr) => Expr; def?: Expr }[] = [];
+  let idx = 0;
+  while (!p.is(isObj ? "}" : "]") && !p.eof()) {
+    if (p.match(",")) { idx++; continue; }
+    if (isObj) {
+      const key = p.next().value;
+      const name = p.match(":") ? p.ident() : key;
+      const def = p.match("=") ? p.parseExpr() : undefined;
+      binds.push({ name, def, access: () =>
+        ({ kind: "index", object: { kind: "name", name: tmp }, index: { kind: "string", value: key } }) });
+    } else {
+      const name = p.ident();
+      const def = p.match("=") ? p.parseExpr() : undefined;
+      const at = idx;
+      binds.push({ name, def, access: () =>
+        ({ kind: "index", object: { kind: "name", name: tmp }, index: { kind: "int", value: at } }) });
+    }
+    idx++;
+    if (!p.match(",")) break;
+  }
+  p.expect(isObj ? "}" : "]");
+  void mutable;
+  return { tmp, binds };
+}
+
+export function parseStmt(p: Parser, losses: Losses): Stmt | Stmt[] | null {
   p.skipSemis();
   const t = p.peek();
   if (t.kind === "comment") { p.next(); return { kind: "comment", text: t.value }; }
   if (t.value === "const" || t.value === "let" || t.value === "var") {
-    p.next(); const name = p.ident();
+    p.next();
+    if (p.is("{") || p.is("[")) return parseDestructure(p, losses, t.value !== "const");
+    const name = p.ident();
     const type = p.match(":") ? parseTsType(p, losses) : undefined;
     const init = p.match("=") ? p.parseExpr() : undefined;
+    // multiple declarators: let a = 1, b = 2
+    if (p.match(",")) {
+      const out: Stmt[] = [{ kind: "let", name, type, mutable: t.value !== "const", init }];
+      do {
+        if (p.is("{") || p.is("[")) { out.push(...parseDestructure(p, losses, t.value !== "const")); continue; }
+        const n2 = p.ident();
+        const t2 = p.match(":") ? parseTsType(p, losses) : undefined;
+        const i2 = p.match("=") ? p.parseExpr() : undefined;
+        out.push({ kind: "let", name: n2, type: t2, mutable: t.value !== "const", init: i2 });
+      } while (p.match(","));
+      p.match(";");
+      return out;
+    }
     p.match(";");
     return { kind: "let", name, type, mutable: t.value !== "const", init };
+  }
+  if (t.value === "switch") {
+    p.next(); p.expect("(");
+    const subject = p.parseExpr(); p.expect(")"); p.expect("{");
+    const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+    while (!p.is("}") && !p.eof()) {
+      if (p.match("case")) {
+        const v = p.parseExpr(); p.expect(":");
+        cases.push({ values: [v], body: [] });
+      } else if (p.match("default")) {
+        p.expect(":");
+        cases.push({ values: null, body: [] });
+      } else {
+        const body = one(p, losses);
+        if (cases.length) cases[cases.length - 1]!.body.push(...body);
+        else losses.t1("typescript/switch", "statement before first case dropped");
+      }
+    }
+    p.expect("}");
+    losses.t1("typescript/switch", "switch lowered to if/else chain (fallthrough duplicated)");
+    return switchToIf(subject, cases, { fallthrough: true, losses, construct: "typescript/switch" });
+  }
+  if (t.value === "do") {
+    p.next();
+    const body = p.is("{") ? parseBlock(p, losses) : one(p, losses);
+    p.expect("while"); p.expect("(");
+    const cond = p.parseExpr(); p.expect(")"); p.match(";");
+    losses.t1("typescript/do-while", "do-while lowered to body + while; break/continue in first pass target the while");
+    return [...body, { kind: "while", cond, body }];
   }
   if (t.value === "return") { p.next(); const v = p.is(";") || p.is("}") ? undefined : p.parseExpr(); p.match(";"); return { kind: "return", value: v }; }
   if (t.value === "if") {
     p.next(); p.expect("("); const cond = p.parseExpr(); p.expect(")");
-    const then = p.is("{") ? parseBlock(p, losses) : [parseStmt(p, losses)!];
+    const then = p.is("{") ? parseBlock(p, losses) : one(p, losses);
     let els: Stmt[] | undefined;
-    if (p.match("else")) els = p.is("if") ? [parseStmt(p, losses)!] : p.is("{") ? parseBlock(p, losses) : [parseStmt(p, losses)!];
+    if (p.match("else")) els = p.is("{") ? parseBlock(p, losses) : one(p, losses);
     return { kind: "if", cond, then, else: els };
   }
-  if (t.value === "while") { p.next(); p.expect("("); const cond = p.parseExpr(); p.expect(")"); return { kind: "while", cond, body: parseBlock(p, losses) }; }
+  if (t.value === "while") {
+    p.next(); p.expect("("); const cond = p.parseExpr(); p.expect(")");
+    return { kind: "while", cond, body: p.is("{") ? parseBlock(p, losses) : one(p, losses) };
+  }
   if (t.value === "for") {
     p.next(); p.expect("(");
-    if (["const", "let", "var"].includes(p.peek().value) && p.peek(2).value === "of") {
-      p.next(); const name = p.ident(); p.expect("of"); const iter = p.parseExpr(); p.expect(")");
-      return { kind: "forEach", name, iter, body: parseBlock(p, losses) };
+    const declKw = ["const", "let", "var"].includes(p.peek().value);
+    if (declKw && (p.peek(2).value === "of" || p.peek(2).value === "in")) {
+      p.next(); const name = p.ident();
+      const kw = p.next().value;
+      const iter = p.parseExpr(); p.expect(")");
+      const body = p.is("{") ? parseBlock(p, losses) : one(p, losses);
+      return kw === "in"
+        ? { kind: "forEach", name, keyKind: "key" as const, iter, body }
+        : { kind: "forEach", name, iter, body };
     }
-    const init = parseStmt(p, losses) ?? undefined;
+    if (declKw && (p.peek(1).value === "[" || p.peek(1).value === "{")) {
+      // for (const [k, v] of entries) / for (const {a} of xs)
+      p.next();
+      const tmp = `__d${tempSeq++}`;
+      const isObj = p.is("{");
+      const nested = parseDestructurePatternOnly(p, losses, false);
+      // pattern binds read from nested.tmp; rename that temp to our loop var
+      const pre: Stmt[] = [{ kind: "let", name: nested.tmp, mutable: false, init: { kind: "name", name: tmp } }];
+      for (const b of nested.binds) {
+        const access = b.access({ kind: "name", name: nested.tmp });
+        pre.push({ kind: "let", name: b.name, mutable: false,
+          init: b.def ? { kind: "binary", op: "??", left: access, right: b.def } : access });
+      }
+      void isObj;
+      p.expect("of");
+      const iter = p.parseExpr(); p.expect(")");
+      const body = p.is("{") ? parseBlock(p, losses) : one(p, losses);
+      return { kind: "forEach", name: tmp, iter, body: [...pre, ...body] };
+    }
+    const initStmts = asStmts(parseStmt(p, losses));
+    const init = initStmts[0];
+    if (initStmts.length > 1) losses.t1("typescript/for-init", "extra for-init statements dropped");
     const cond = p.is(";") ? undefined : p.parseExpr(); p.expect(";");
     let stepExpr = p.is(")") ? undefined : p.parseExpr();
     if (stepExpr && ["+=", "-=", "="].includes(p.peek().value)) {
@@ -163,7 +390,7 @@ export function parseStmt(p: Parser, losses: Losses): Stmt | null {
         : stepExpr.kind === "binary" && stepExpr.op === "="
           ? { kind: "assign", target: stepExpr.left, op: "=", value: stepExpr.right }
           : { kind: "expr", expr: stepExpr } : undefined;
-    return { kind: "forC", init, cond, step, body: parseBlock(p, losses) };
+    return { kind: "forC", init, cond, step, body: p.is("{") ? parseBlock(p, losses) : one(p, losses) };
   }
   if (t.value === "break" || t.value === "continue") { p.next(); p.match(";"); return { kind: t.value }; }
   if (t.value === "throw") { p.next(); const v = p.parseExpr(); p.match(";"); return { kind: "throw", value: v }; }
@@ -183,11 +410,19 @@ export function parseStmt(p: Parser, losses: Losses): Stmt | null {
     return { kind: "try", body, catchName, catchBody, finallyBody };
   }
   const e = p.parseExpr();
-  if (["=", "+=", "-=", "*=", "/="].includes(p.peek().value)) {
+  const AUG = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>="];
+  if (AUG.includes(p.peek().value)) {
     const op = p.next().value; const value = p.parseExpr(); p.match(";");
     return { kind: "assign", target: e, op, value };
   }
+  if (["&&=", "||=", "??="].includes(p.peek().value)) {
+    const op = p.next().value.slice(0, 2); const value = p.parseExpr(); p.match(";");
+    return { kind: "assign", target: e, op: "=",
+      value: { kind: "binary", op, left: e, right: value } };
+  }
   p.match(";");
+  if (e.kind === "binary" && (e.op === "+=" || e.op === "-="))
+    return { kind: "assign", target: e.left, op: e.op, value: e.right };
   return { kind: "expr", expr: e };
 }
 
@@ -250,8 +485,13 @@ export const typescript = definePreset({
     const losses = new Losses();
     const p = new Parser(lex(source), "typescript");
     p.keywords = { true: { kind: "bool", value: true }, false: { kind: "bool", value: false }, null: { kind: "null" }, undefined: { kind: "null" } };
-    p.opMap = { "===": "==", "!==": "!=", "??": "||" };
+    p.opMap = { "===": "==", "!==": "!=" };
+    p.ternary = true; p.coalesce = true; p.bitwise = true; p.spread = true;
     p.primaryHook = (pp) => {
+      if (pp.is("typeof") || pp.is("void") || pp.is("delete")) {
+        const op = pp.next().value;
+        return { kind: "unary", op, expr: pp.parseUnary() };
+      }
       if (pp.is("(")) { // arrow fn lookahead: (a, b) => ...
         const save = pp.pos;
         try {
@@ -371,16 +611,17 @@ export const typescript = definePreset({
         p.expect("}");
         decls.push({ kind: "enum", name, variants, exported });
       } else if (["const", "let", "var"].includes(p.peek().value)) {
-        const s = parseStmt(p, losses)!;
-        if (s.kind === "let" && s.init && s.init.kind === "lambda")
-          decls.push({ kind: "fn", name: s.name, params: s.init.params, ret: s.init.ret, body: Array.isArray(s.init.body) ? s.init.body : [{ kind: "return", value: s.init.body }], exported });
-        else if (s.kind === "let" && s.init)
-          decls.push({ kind: "const", name: s.name, type: s.type, value: s.init, exported });
-        else if (s.kind === "let") decls.push({ kind: "const", name: s.name, type: s.type, value: { kind: "null" }, exported });
+        for (const s of asStmts(parseStmt(p, losses))) {
+          if (s.kind === "let" && s.init && s.init.kind === "lambda")
+            decls.push({ kind: "fn", name: s.name, params: s.init.params, ret: s.init.ret, body: Array.isArray(s.init.body) ? s.init.body : [{ kind: "return", value: s.init.body }], exported });
+          else if (s.kind === "let" && s.init)
+            decls.push({ kind: "const", name: s.name, type: s.type, value: s.init, exported });
+          else if (s.kind === "let") decls.push({ kind: "const", name: s.name, type: s.type, value: { kind: "null" }, exported });
+          else decls.push({ kind: "fn", name: "_main", params: [], body: [s] });
+        }
       } else {
-        const s = parseStmt(p, losses);
-        if (s?.kind === "expr") decls.push({ kind: "fn", name: "_main", params: [], body: [s] });
-        else if (s) decls.push({ kind: "fn", name: "_main", params: [], body: [s] });
+        const body = asStmts(parseStmt(p, losses));
+        if (body.length) decls.push({ kind: "fn", name: "_main", params: [], body });
       }
     }
     // merge consecutive _main
@@ -390,15 +631,33 @@ export const typescript = definePreset({
       if (d.kind === "fn" && d.name === "_main" && prev?.kind === "fn" && prev.name === "_main") prev.body.push(...d.body);
       else merged.push(d);
     }
-    const module = canonicalizeMethods(renameCalls<Module>({ decls: merged },
-      { "console.log": "print", "console.error": "print" }));
+    const renamed = renameCalls<Module>({ decls: merged },
+      { "console.log": "print", "console.error": "print" });
+    // Object.keys/values/entries, Array.isArray -> canonical member calls
+    const module = canonicalizeMethods(mapExprs(renamed, (e) => {
+      if (e.kind !== "call" || e.callee.kind !== "member" || e.callee.object.kind !== "name" || !e.args[0])
+        return undefined;
+      const obj = e.callee.object.name, m = e.callee.name;
+      if (obj === "Object" && ["keys", "values", "entries"].includes(m))
+        return { kind: "call", callee: { kind: "member", object: e.args[0], name: m }, args: [] };
+      if (obj === "Object" && m === "assign" && e.args[1])
+        return { kind: "call", callee: { kind: "member", object: e.args[0], name: "update" }, args: [e.args[1]] };
+      if (obj === "Array" && m === "isArray")
+        return { kind: "call", callee: { kind: "name", name: "isArray" }, args: e.args };
+      return undefined;
+    }));
     return { module, losses };
   },
   emit(module0) {
     const losses = new Losses();
     const classNames = new Set(module0.decls
       .filter((d) => d.kind === "class").map((d) => d.name));
-    const module = mapExprs(fixAppendStmts(module0, "drop-assign"), (e) => {
+    const noFloorAssign = mapStmts(module0, (st) =>
+      st.kind === "assign" && st.op === "//="
+        ? { kind: "assign", target: st.target, op: "=",
+            value: { kind: "binary", op: "//", left: st.target, right: st.value } }
+        : st);
+    const module = mapExprs(fixAppendStmts(noFloorAssign, "drop-assign"), (e) => {
       if (e.kind === "call" && e.callee.kind === "name" && classNames.has(e.callee.name))
         return { kind: "new", callee: e.callee, args: e.args, typeArgs: e.typeArgs };
       if (e.kind === "binary" && e.op === "in")

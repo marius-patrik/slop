@@ -8,7 +8,8 @@ export type Tok = {
   span: Span;
 };
 
-const PUNCTS = ["===", "!==", "...", "**=", "//=", "->", "=>", "==", "!=", "<=", ">=", "&&", "||",
+const PUNCTS = ["===", "!==", "...", "**=", "//=", "??=", "||=", "&&=", "<<=", ">>=",
+  "&=", "|=", "^=", "?->", "->", "=>", "==", "!=", "<=", ">=", "&&", "||",
   "+=", "-=", "*=", "/=", "%=", "++", "--", "**", "//", "::", "..=", "..", "?.", "??", ":=",
   "<<", ">>", "(", ")", "{", "}", "[", "]", ";", ",", ":", ".", "?", "+", "-", "*", "/", "%",
   "<", ">", "=", "!", "&", "|", "^", "~", "@", "#", "$"];
@@ -50,14 +51,19 @@ export function lex(src: string, opts: { python?: boolean } = {}): Tok[] {
       i += 2; push("comment", src.slice(start, i).replace(/^\/\*|\*\/$/g, "").trim(), start); continue;
     }
     // strings (incl. python f"", TS ``, rust format handled at call level)
-    const fstr = opts.python && (c === "f" || c === "F") && (src[i + 1] === '"' || src[i + 1] === "'");
-    if (c === '"' || c === "'" || c === "`" || fstr) {
-      const q = fstr ? src[i + 1]! : c;
-      i += fstr ? 2 : 1;
+    const prefix = opts.python ? /^[rRbBuUfF]{1,2}(?=["'])/.exec(src.slice(i, i + 3))?.[0] : undefined;
+    const fstr = !!prefix && /[fF]/.test(prefix);
+    if (c === '"' || c === "'" || c === "`" || prefix) {
+      const q = prefix ? src[i + prefix.length]! : c;
+      i += prefix ? prefix.length + 1 : 1;
+      const triple = opts.python && q !== "`" && src.startsWith(q.repeat(2), i);
+      if (triple) i += 2;
       let val = ""; const parts: string[] = []; let cur = "";
       const interp = q === "`" || fstr;
-      while (i < src.length && src[i] !== q) {
+      while (i < src.length && (triple ? !src.startsWith(q.repeat(3), i) : src[i] !== q)) {
         if (src[i] === "\\") { const n = src[i + 1]; val += n === "n" ? "\n" : n === "t" ? "\t" : n; cur += val.slice(-1); i += 2; continue; }
+        if (fstr && src[i] === "{" && src[i + 1] === "{") { val += "{"; cur += "{"; i += 2; continue; }
+        if (fstr && src[i] === "}" && src[i + 1] === "}") { val += "}"; cur += "}"; i += 2; continue; }
         if (interp && ((q === "`" && src[i] === "$" && src[i + 1] === "{") || (fstr && src[i] === "{"))) {
           parts.push(cur); cur = "";
           i += q === "`" ? 2 : 1;
@@ -72,7 +78,7 @@ export function lex(src: string, opts: { python?: boolean } = {}): Tok[] {
         if (src[i] === "\n") line++;
         val += src[i]; cur += src[i]; i++;
       }
-      i++; // closing quote
+      i += triple ? 3 : 1; // closing quote(s)
       if (interp && parts.length) { parts.push(cur); push("interp", val, start, parts); }
       else push("str", val, start);
       continue;
@@ -141,8 +147,39 @@ export class Parser {
   postfixSameLine = false; // ruby: '(' on next line is a new statement, not a call
   keywords: Record<string, Expr> = {};       // true/false/null/None...
   opMap: Record<string, string> = {};        // and->&&, ===->==, etc.
+  // opt-in grammar extensions (default off: other presets' grammars rely on
+  // parseExpr stopping at ? / | / & / : etc.)
+  ternary = false;    // cond ? a : b  (php elvis ?: when elvis=true)
+  condExpr = false;   // python: a if cond else b
+  elvis = false;
+  coalesce = false;   // a ?? b -> binary "??" (never ||)
+  bitwise = false;    // & | ^ << >> levels
+  bitwiseHigh = false; // python/ruby: & | ^ bind tighter than comparisons
+  sliceIndex = false; // xs[a:b:c] -> slice(xs, a|null, b|null, c?)
+  spread = false;     // ...x in array/call -> __spread(x); {...m} -> __spread entry
 
-  parseExpr(): Expr { return this.parseOr(); }
+  parseExpr(): Expr {
+    const e = this.parseCoalesce();
+    if (this.condExpr && this.is("if")) {
+      this.next();
+      const cond = this.parseCoalesce();
+      this.expect("else");
+      return { kind: "ternary", cond, then: e, else: this.parseExpr() };
+    }
+    if (this.ternary && this.is("?")) {
+      this.next();
+      const then = this.elvis && this.is(":") ? e : this.parseExpr();
+      this.expect(":");
+      return { kind: "ternary", cond: e, then, else: this.parseExpr() };
+    }
+    return e;
+  }
+  private parseCoalesce(): Expr {
+    let l = this.parseOr();
+    if (!this.coalesce) return l;
+    while (this.is("??")) { this.next(); l = { kind: "binary", op: "??", left: l, right: this.parseOr() }; }
+    return l;
+  }
   private bin(next: () => Expr, ops: string[]): Expr {
     let l = next();
     for (;;) {
@@ -157,14 +194,48 @@ export class Parser {
     }
   }
   parseOr() { return this.bin(() => this.parseAnd(), ["||"]); }
-  parseAnd() { return this.bin(() => this.parseEq(), ["&&"]); }
-  parseEq() { return this.bin(() => this.parseCmp(), ["==", "!="]); }
-  parseCmp() {
-    // `in` is membership only in TS/Python; OCaml/F#/etc use it as syntax.
-    const ops = ["typescript", "python"].includes(this.lang)
-      ? ["<", "<=", ">", ">=", "in"] : ["<", "<=", ">", ">="];
-    return this.bin(() => this.parseAdd(), ops);
+  parseAnd() { return this.bin(() => this.bitwiseHigh ? this.parseEq() : this.parseBitOr(), ["&&"]); }
+  parseBitOr() {
+    if (!this.bitwise) return this.parseEq();
+    return this.bin(() => this.parseBitXor(), ["|"]);
   }
+  parseBitXor() { return this.bin(() => this.parseBitAnd(), ["^"]); }
+  parseBitAnd() { return this.bin(() => this.bitwiseHigh ? this.parseShift() : this.parseEq(), ["&"]); }
+  parseEq() { return this.bin(() => this.parseCmp(), ["==", "!="]); }
+  parseCmp(): Expr {
+    // `in` is membership only in TS/Python; OCaml/F#/etc use it as syntax.
+    const ops = this.lang === "typescript"
+      ? ["<", "<=", ">", ">=", "in", "instanceof"]
+      : this.lang === "python" ? ["<", "<=", ">", ">=", "in"]
+      : ["<", "<=", ">", ">="];
+    const operand = () => this.bitwiseHigh && this.bitwise ? this.parseBitOr() : this.parseShift();
+    if (this.lang !== "python") return this.bin(operand, ops);
+    // Python: chained comparisons 0 < x < 10, `not in`, `is` / `is not`.
+    let l = operand();
+    const cmpOp = (): string | null => {
+      const v = this.peek().value;
+      if (ops.includes(v)) { this.next(); return v; }
+      if (v === "not" && this.peek(1).value === "in") { this.next(); this.next(); return "not in"; }
+      if (v === "is") {
+        this.next();
+        if (this.match("not")) return "is not";
+        return "is";
+      }
+      return null;
+    };
+    let op = cmpOp();
+    if (!op) return l;
+    let out: Expr | null = null;
+    while (op) {
+      const r = operand();
+      const node: Expr = { kind: "binary", op, left: l, right: r };
+      out = out ? { kind: "binary", op: "&&", left: out, right: node } : node;
+      l = r; // middle operand shared (name/literal in practice; re-evaluated if complex)
+      op = cmpOp();
+    }
+    return out!;
+  }
+  parseShift() { return this.bitwise ? this.bin(() => this.parseAdd(), ["<<", ">>"]) : this.parseAdd(); }
   parseAdd() { return this.bin(() => this.parseMul(), ["+", "-"]); }
   parseMul() { return this.bin(() => this.parsePow(), ["*", "/", "%", "//"]); }
   parsePow(): Expr {
@@ -191,6 +262,10 @@ export class Parser {
       return this.parsePostfix(made);
     }
     if (t.value === "not") { this.next(); return { kind: "unary", op: "!", expr: this.parseUnary() }; }
+    if (t.value === "++" || t.value === "--") {
+      this.next();
+      return { kind: "binary", op: t.value === "++" ? "+=" : "-=", left: this.parseUnary(), right: { kind: "int", value: 1 } };
+    }
     return this.parsePostfix();
   }
   parsePostfix(start?: Expr): Expr {
@@ -200,14 +275,53 @@ export class Parser {
           this.peek().span.line !== this.toks[Math.max(0, this.pos - 1)]!.span.line) return e;
       if (this.match("(")) {
         const args: Expr[] = [];
-        if (!this.is(")")) { do { args.push(this.parseExpr()); } while (this.match(",")); }
+        if (!this.is(")")) {
+          do {
+            if (this.spread && this.match("..."))
+              args.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [this.parseExpr()] });
+            else if (this.lang === "python" && (this.is("*") || this.is("**")) &&
+                     this.peek(1).value !== "=") {
+              this.next();
+              args.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [this.parseExpr()] });
+            } else if (this.lang === "python" && this.peek().kind === "ident" &&
+                       this.peek(1).value === "=") { // keyword argument f(k=1)
+              const key = this.next().value; this.expect("=");
+              args.push({ kind: "map", entries: [{ key: { kind: "string", value: key }, value: this.parseExpr() }] });
+            } else args.push(this.parseExpr());
+          } while (this.match(",") && !this.is(")"));
+        }
         this.expect(")");
         e = { kind: "call", callee: e, args };
-      } else if (this.match(".") || this.match("?.")) {
+      } else if (this.match("?->") || this.match("?.")) {
+        e = { kind: "member", object: e, name: this.ident(), optional: true };
+      } else if (this.match(".")) {
         e = { kind: "member", object: e, name: this.ident() };
       } else if (this.match("[")) {
-        const idx = this.parseExpr(); this.expect("]");
-        e = { kind: "index", object: e, index: idx };
+        if (this.sliceIndex && (this.is(":") || this.is("]"))) {
+          const part = (): Expr => this.is(":") || this.is("]")
+            ? { kind: "null" } : this.parseExpr();
+          const from: Expr = this.is(":") ? { kind: "null" } : part();
+          this.expect(":");
+          const to = part();
+          const args = [e, from, to];
+          if (this.match(":")) args.push(part());
+          this.expect("]");
+          e = { kind: "call", callee: { kind: "name", name: "slice" }, args };
+        } else {
+          const idx = this.parseExpr();
+          if (this.sliceIndex && this.is(":")) {
+            this.next();
+            const part = (): Expr => this.is(":") || this.is("]")
+              ? { kind: "null" } : this.parseExpr();
+            const args = [e, idx, part()];
+            if (this.match(":")) args.push(part());
+            this.expect("]");
+            e = { kind: "call", callee: { kind: "name", name: "slice" }, args };
+          } else {
+            this.expect("]");
+            e = { kind: "index", object: e, index: idx };
+          }
+        }
       } else if (this.is("++") || this.is("--")) {
         const op = this.next().value;
         e = { kind: "binary", op: op === "++" ? "+=" : "-=", left: e, right: { kind: "int", value: 1 } };
@@ -224,14 +338,30 @@ export class Parser {
     }
     if (t.kind === "str") return { kind: "string", value: t.value };
     if (t.kind === "interp") {
-      const parts: (string | Expr)[] = (t.parts ?? []).map((p, idx) =>
-        idx % 2 === 0 ? p : new Parser(lex(p, { python: this.lang === "python" }), this.lang).withHooks(this).parseExpr());
+      const parts: (string | Expr)[] = (t.parts ?? []).map((p, idx) => {
+        if (idx % 2 === 0) return p;
+        // python f-string: {x!r:>10.2f} / {x=} — format spec not in IR
+        let src = p;
+        if (this.lang === "python") {
+          const cut = src.search(/![rsa](?::|$)|:(?![=])|=$/);
+          // only strip when the tail really looks like a format spec
+          if (cut > 0 && /^[!:=]/.test(src.slice(cut)) && !/[()[\]{}]/.test(src.slice(cut)))
+            src = src.slice(0, cut);
+        }
+        return new Parser(lex(src, { python: this.lang === "python" }), this.lang).withHooks(this).parseExpr();
+      });
       return { kind: "interp", parts };
     }
     if (t.value === "(") { const e = this.parseExpr(); this.expect(")"); return e; }
     if (t.value === "[") {
       const items: Expr[] = [];
-      if (!this.is("]")) { do { items.push(this.parseExpr()); } while (this.match(",")); }
+      if (!this.is("]")) {
+        do {
+          if (this.spread && this.match("..."))
+            items.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [this.parseExpr()] });
+          else items.push(this.parseExpr());
+        } while (this.match(",") && !this.is("]"));
+      }
       this.expect("]");
       return { kind: "array", items };
     }
@@ -239,12 +369,22 @@ export class Parser {
       const entries: { key: Expr; value: Expr }[] = [];
       if (!this.is("}")) {
         do {
+          if (this.spread && this.match("...")) {
+            entries.push({ key: { kind: "string", value: "__spread" }, value: this.parseExpr() });
+            continue;
+          }
           const kt = this.peek();
+          // shorthand {x, y: 1}
+          if (kt.kind === "ident" && [",", "}"].includes(this.peek(1).value)) {
+            this.next();
+            entries.push({ key: { kind: "string", value: kt.value }, value: { kind: "name", name: kt.value } });
+            continue;
+          }
           const key: Expr = kt.kind === "ident" && this.peek(1).value === ":"
             ? { kind: "string", value: this.next().value } : this.parseExpr();
           this.expect(":");
           entries.push({ key, value: this.parseExpr() });
-        } while (this.match(","));
+        } while (this.match(",") && !this.is("}"));
       }
       this.expect("}");
       return { kind: "map", entries };
@@ -257,6 +397,10 @@ export class Parser {
   }
   withHooks(other: Parser): Parser {
     this.primaryHook = other.primaryHook; this.keywords = other.keywords; this.opMap = other.opMap;
+    this.ternary = other.ternary; this.elvis = other.elvis; this.condExpr = other.condExpr;
+    this.coalesce = other.coalesce; this.bitwise = other.bitwise;
+    this.bitwiseHigh = other.bitwiseHigh; this.sliceIndex = other.sliceIndex;
+    this.spread = other.spread; this.postfixSameLine = other.postfixSameLine;
     return this;
   }
 }
