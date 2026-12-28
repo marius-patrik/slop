@@ -1,0 +1,13 @@
+[package]
+name = "counter-server"
+version = "0.1.0"
+edition = "2021"
+description = "Example slop-sdk server: stateful counter over JSON-lines stdio"
+license = "MIT"
+
+[[bin]]
+name = "counter-server"
+path = "src/main.rs"
+
+[dependencies]
+slop-sdk = { path = "../slop" }

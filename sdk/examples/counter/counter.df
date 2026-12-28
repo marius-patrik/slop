@@ -1,0 +1,15 @@
+# Counter parameters (.df)
+#
+# Format: [Section] headers, then key=value lines.
+# Only parameters declared by the component may appear here.
+# An undeclared key is a dead parameter: checkDeadParams() rejects it
+# at startup instead of silently ignoring it. Rename or remove the key,
+# or declare the parameter on the component first.
+#
+# Declared by Counter: step, accent. Nothing else belongs in this section.
+
+[Counter]
+# Amount added by one increment / subtracted by one decrement.
+step=1
+# Accent colour used by the GUI/TUI surfaces (hex string, quoted).
+accent="#a3a3a3"
