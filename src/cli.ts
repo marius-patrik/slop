@@ -11,6 +11,19 @@
 //   bun src/cli.ts list [--all]                         # languages + frameworks + pairs; --all adds full taxonomy
 //   bun src/cli.ts verify --from python --to rust file.py [--compile-only] [--input text] [--json]
 //   bun src/cli.ts corpus [--to rust,go] [--compile-only] [--fail-on-skip] [--json]
+//   bun src/cli.ts presets [ref] [--json]               # preset-registry packages
+//   bun src/cli.ts lsp-bootstrap harvest.json [--out draft.json] [--json]
+//   bun src/cli.ts stitch app.json [--allow-lossy] [--manifest] [--json]
+//   bun src/cli.ts stitch --capabilities [--json]
+//   bun src/cli.ts loss report.json [more.json...] [--compose] [--explain]
+//                  [--budget-max-tier T1] [--budget-max-entries N] [--json]
+//   bun src/cli.ts verify-tiers --from python --to rust file.py [--up-to V2] [--json]
+//   bun src/cli.ts eject <dir> --out <dir> [--name n] [--kind app|library] [--force]
+//   bun src/cli.ts eject --check <dir> [--json]
+//   bun src/cli.ts params manifest.json [--src <dir>] [--json]
+//   bun src/cli.ts schema-hash value.json [--version 1.0.0] [--expect-hash <hex>]
+//   bun src/cli.ts incremental --to rust <dir> --out <dir> [--cache cache.json]
+//   bun src/cli.ts file --to python [--from ts] file.ts [--out file.py] [--json]
 //
 // Contract: translated code -> stdout. Loss report JSON -> stderr, only with
 // --report, except on refusal where the report always goes to stderr.
@@ -20,6 +33,9 @@
 // run-failed · 4 skipped (toolchain missing — named, never a pass).
 // corpus: 0 no failures (skips printed) · 3 failures, or skips with
 // --fail-on-skip.
+// verify-tiers: 0 passed-requested · 2 refused · 3 failed · 4 incomplete.
+// loss/params/schema-hash --expect-hash/eject --check: 0 clean ·
+// 2 refused/budget-exceeded/invalid/dead/mismatch/not-standalone.
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
@@ -43,7 +59,18 @@ import {
   fetchGitHubRepo,
   parseGitHubRepo,
   stripRepoRoot,
-  type LossReport,
+  PresetRegistry, packageFromLanguagePreset, presetHash, presetPin,
+  bootstrapFromLsp, parseLspHarvestJson,
+  capabilityMatrix, manifestJson, tryPlanStitch,
+  checkBudget, composeChain, explainReport, mergeReports,
+  runVerifyTiers,
+  checkEject, ejectToDirectory,
+  detectDeadParams, extractConsumedParams, validateParamManifest,
+  schemaFingerprint,
+  TranslationCache, executeIncremental,
+  translateFile,
+  type LossBudget, type LossReport, type ParamManifest, type StitchApp,
+  type Tier, type VerifyTier,
   type TreeFile,
 } from "./index";
 import {
@@ -61,6 +88,24 @@ Usage:
   bun src/cli.ts verify    --from <lang> --to <lang> <file|-> [--compile-only] [--input <text>] [--json]
   bun src/cli.ts corpus    [--to <lang,lang,...>] [--compile-only] [--fail-on-skip] [--json]
   bun src/cli.ts list [--all]
+  bun src/cli.ts presets [ref] [--json]
+  bun src/cli.ts lsp-bootstrap <harvest.json|-> [--out <draft.json>] [--json]
+  bun src/cli.ts stitch <app.json|-> [--allow-lossy] [--manifest] [--json]
+  bun src/cli.ts stitch --capabilities [--json]
+  bun src/cli.ts loss <report.json|-> [more.json...] [--compose] [--explain]
+                      [--budget-max-tier <T0|T1|T2>] [--budget-max-entries <n>] [--json]
+  bun src/cli.ts verify-tiers --from <lang> --to <lang> <file|-> [--up-to <V0..V4>]
+                      [--input <text>] [--allow-lossy] [--json]
+  bun src/cli.ts eject <dir> --out <dir> [--name <n>] [--kind app|library]
+                      [--runtime bun|node] [--force] [--json]
+  bun src/cli.ts eject --check <dir> [--json]
+  bun src/cli.ts params <manifest.json|-> [--src <dir>] [--json]
+  bun src/cli.ts schema-hash <value.json|-> [--version <x.y.z>] [--expect-hash <hex>]
+  bun src/cli.ts incremental --to <lang> <dir> --out <dir>
+                      [--cache <cache.json>] [--mode interpret-dev|compile-release]
+                      [--allow-lossy] [--json]
+  bun src/cli.ts file --to <lang> [--from <lang>] <file> [--out <path>]
+                      [--allow-lossy] [--report] [--json]
   bun src/cli.ts --help
 
 Options:
@@ -81,6 +126,25 @@ Options:
   --include <glob> project: only matching paths translate (repeatable).
   --exclude <glob> project: matching paths ignored (repeatable).
   --no-copy       project: drop untranslated files instead of copying them.
+  --json          (all commands) machine-readable result on stdout.
+  --capabilities  stitch: print the seam/language capability matrix.
+  --manifest      stitch: print only the stitch manifest JSON.
+  --compose       loss: compose reports as a chain (endpoints must match)
+                  instead of merging them.
+  --explain       loss: human-readable explanation instead of JSON.
+  --budget-max-tier / --budget-max-entries
+                  loss: fail (exit 2) when the merged report exceeds it.
+  --up-to <V0..V4> verify-tiers: highest tier to attempt (default V4;
+                  V4 is an honest stub, so verdict is then incomplete).
+  --name/--kind/--runtime/--force
+                  eject: package name, app|library, bun|node, write into a
+                  non-empty --out dir. --check verifies a tree stands alone.
+  --src <dir>     params: scan this tree for consumed parameters; without
+                  it every declared param is reported dead (named, not hidden).
+  --version <x.y.z> schema-hash: declared schema version to fingerprint with.
+  --expect-hash <hex> schema-hash: exit 2 unless semantic hash matches.
+  --cache <path>  incremental: load/save the translation cache (slop.cache/1).
+  --mode <m>      incremental: interpret-dev (default) | compile-release.
   --all           list: also print the full taxonomy (every known language/
                   markup/data/query/config/hardware/proof/esoteric format,
                   implemented|spec|registered; registered refuse, never fake).
@@ -88,6 +152,8 @@ Options:
 Exit codes: 0 ok · 1 usage/IO/unknown name · 2 refused (T2 without --allow-lossy)
 verify: 0 verified/compile-ok · 3 mismatch/compile-/run-failed · 4 skipped
 corpus: 0 no failures · 3 failures (or skips with --fail-on-skip)
+verify-tiers: 0 passed-requested · 2 refused · 3 failed · 4 incomplete
+loss/params/schema-hash/eject --check: 0 clean · 2 refused/invalid/dead/mismatch
 Code goes to stdout; reports and errors go to stderr, so stdout stays pipeable.
 `;
 
@@ -108,13 +174,34 @@ type Args = {
   include: string[];
   exclude: string[];
   noCopy: boolean;
+  /** extra positionals (loss: additional report files) */
+  rest: string[];
+  capabilities: boolean;
+  manifest: boolean;
+  compose: boolean;
+  explain: boolean;
+  check: boolean;
+  force: boolean;
+  budgetMaxTier?: string;
+  budgetMaxEntries?: string;
+  upTo?: string;
+  name?: string;
+  kind?: string;
+  runtime?: string;
+  src?: string;
+  version?: string;
+  expectHash?: string;
+  cache?: string;
+  mode?: string;
 };
 
 class UsageError extends Error {}
 
 function parseArgs(argv: string[]): Args {
   const args: Args = { command: "", allowLossy: false, report: false,
-    compileOnly: false, failOnSkip: false, json: false, all: false, include: [], exclude: [], noCopy: false };
+    compileOnly: false, failOnSkip: false, json: false, all: false, include: [], exclude: [], noCopy: false,
+    rest: [], capabilities: false, manifest: false, compose: false, explain: false,
+    check: false, force: false };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -142,6 +229,23 @@ function parseArgs(argv: string[]): Args {
       case "--include": args.include.push(value("--include")); break;
       case "--exclude": args.exclude.push(value("--exclude")); break;
       case "--no-copy": args.noCopy = true; break;
+      case "--capabilities": args.capabilities = true; break;
+      case "--manifest": args.manifest = true; break;
+      case "--compose": args.compose = true; break;
+      case "--explain": args.explain = true; break;
+      case "--check": args.check = true; break;
+      case "--force": args.force = true; break;
+      case "--budget-max-tier": args.budgetMaxTier = value("--budget-max-tier"); break;
+      case "--budget-max-entries": args.budgetMaxEntries = value("--budget-max-entries"); break;
+      case "--up-to": args.upTo = value("--up-to"); break;
+      case "--name": args.name = value("--name"); break;
+      case "--kind": args.kind = value("--kind"); break;
+      case "--runtime": args.runtime = value("--runtime"); break;
+      case "--src": args.src = value("--src"); break;
+      case "--version": args.version = value("--version"); break;
+      case "--expect-hash": args.expectHash = value("--expect-hash"); break;
+      case "--cache": args.cache = value("--cache"); break;
+      case "--mode": args.mode = value("--mode"); break;
       case "--help": case "-h": positional.push("--help"); break;
       default:
         if (a.startsWith("-") && a !== "-") throw new UsageError(`unknown option "${a}"`);
@@ -150,8 +254,9 @@ function parseArgs(argv: string[]): Args {
   }
   args.command = positional[0] ?? "";
   args.file = positional[1];
-  if (positional.length > 2)
-    throw new UsageError(`unexpected extra argument "${positional[2]}" (one input file only)`);
+  args.rest = positional.slice(2);
+  if (args.rest.length && args.command !== "loss")
+    throw new UsageError(`unexpected extra argument "${args.rest[0]}" (one input file only)`);
   return args;
 }
 
@@ -286,6 +391,290 @@ async function runProject(args: Args): Promise<number> {
   return c.refused > 0 ? 2 : 0;
 }
 
+
+// ------------------------------------------------- megacook module commands
+// preset-registry / lsp-bootstrap / stitch / loss-algebra / verify-tiers /
+// eject / params / schema-hash / incremental / file-api, wired as
+// subcommands. JSON inputs are files or "-" (stdin); results go to stdout
+// (--json where a human form exists), diagnostics to stderr.
+
+async function readJsonInput(file: string): Promise<unknown> {
+  const text = await readInput(file);
+  try { return JSON.parse(text); }
+  catch (e) { throw new UsageError(`${file}: invalid JSON: ${(e as Error).message}`); }
+}
+
+function needFile(args: Args, what: string): string {
+  if (!args.file) throw new UsageError(`${args.command} needs ${what}`);
+  return args.file;
+}
+
+/** Registry seeded with every built-in language preset as a package. */
+function seededRegistry(): PresetRegistry {
+  const registry = new PresetRegistry();
+  for (const preset of listPresets())
+    registry.register(packageFromLanguagePreset(preset, { version: "0.1.0" }),
+      { allowSharedExtension: true });
+  return registry;
+}
+
+function runPresets(args: Args): number {
+  const registry = seededRegistry();
+  if (args.file) { // resolve one ref: id, id@range, name, or extension
+    const pkg = registry.get(args.file);
+    const out = { ...pkg, pin: presetPin(pkg), hash: presetHash(pkg) };
+    if (args.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(`${out.pin}  ${pkg.name}  ${pkg.kind}  ${pkg.conformance}  ` +
+      `.${(pkg.extensions ?? []).join(" .")}  hash ${out.hash}`);
+    return 0;
+  }
+  const pkgs = registry.list();
+  if (args.json)
+    console.log(JSON.stringify(pkgs.map((pkg) =>
+      ({ ...pkg, pin: presetPin(pkg), hash: presetHash(pkg) })), null, 2));
+  else for (const pkg of pkgs)
+    console.log(`${presetPin(pkg).padEnd(28)} ${pkg.name.padEnd(16)} ${pkg.conformance}  .${(pkg.extensions ?? []).join(" .")}`);
+  return 0;
+}
+
+async function runLspBootstrap(args: Args): Promise<number> {
+  const file = needFile(args, "a harvest JSON file (or \"-\" for stdin)");
+  const result = bootstrapFromLsp(parseLspHarvestJson(await readInput(file)));
+  if (args.out) {
+    mkdirSync(dirname(args.out) || ".", { recursive: true });
+    writeFileSync(args.out, JSON.stringify(result.packageDraft, null, 2) + "\n");
+    console.error(`slop: draft preset package -> ${args.out} (P0, unconfirmed, semantics undeclared)`);
+  }
+  if (args.json) console.log(JSON.stringify(result, null, 2));
+  else {
+    console.log(`${result.language.id} (${result.language.name}): ` +
+      `${result.proposals.length} mapping proposal(s), unconfirmed`);
+    for (const w of result.warnings) console.error(`slop: [${w.code}] ${w.message}`);
+    if (result.specMissing.length)
+      console.log(`spec still missing: ${result.specMissing.join(", ")}`);
+    console.log(result.honesty.note);
+  }
+  return 0;
+}
+
+async function runStitch(args: Args): Promise<number> {
+  if (args.capabilities) {
+    const matrix = capabilityMatrix();
+    if (args.json) console.log(JSON.stringify(matrix, null, 2));
+    else {
+      for (const seam of matrix.seams)
+        console.log(`${seam.seam.padEnd(18)} isolation ${seam.isolation.padEnd(10)} ` +
+          `~${seam.latencyUsTypical}us  platforms ${seam.platforms.join(",")}`);
+      console.log(`\nlanguages with capability rows: ${matrix.languages.map((l) => l.lang).join(", ")}`);
+    }
+    return 0;
+  }
+  const file = needFile(args, "an app JSON file (or \"-\" for stdin), or --capabilities");
+  const plan = tryPlanStitch(await readJsonInput(file) as StitchApp);
+  if (args.manifest) process.stdout.write(manifestJson(plan));
+  else if (args.json) console.log(JSON.stringify(plan, null, 2));
+  else {
+    console.log(`${plan.name}: tier ${plan.tier}${plan.refused ? " (REFUSED)" : ""}`);
+    for (const seam of plan.seams)
+      console.log(`  ${seam.from} -> ${seam.to}  ${seam.seam}  ${seam.tier}`);
+    for (const glue of plan.glue) console.log(`  glue ${glue.path}`);
+  }
+  if (plan.refused && !args.allowLossy) {
+    printReport(plan.report);
+    return 2;
+  }
+  if (args.report) printReport(plan.report);
+  return 0;
+}
+
+async function runLoss(args: Args): Promise<number> {
+  const files = [needFile(args, "at least one loss report JSON file (or \"-\")"), ...args.rest];
+  const reports: LossReport[] = [];
+  for (const f of files) {
+    const value = await readJsonInput(f) as LossReport;
+    if (!value || value.schema !== "slop.loss/1" || !Array.isArray(value.entries))
+      throw new UsageError(`${f}: not a slop.loss/1 report`);
+    reports.push(value);
+  }
+  const report = args.compose ? composeChain(reports) : mergeReports(reports);
+  const budget: LossBudget = {};
+  if (args.budgetMaxTier !== undefined) {
+    if (!["T0", "T1", "T2"].includes(args.budgetMaxTier))
+      throw new UsageError(`--budget-max-tier must be T0|T1|T2, got "${args.budgetMaxTier}"`);
+    budget.maxTier = args.budgetMaxTier as Tier;
+  }
+  if (args.budgetMaxEntries !== undefined) {
+    const n = Number(args.budgetMaxEntries);
+    if (!Number.isInteger(n) || n < 0)
+      throw new UsageError(`--budget-max-entries must be a non-negative integer, got "${args.budgetMaxEntries}"`);
+    budget.maxEntries = n;
+  }
+  const budgetResult = Object.keys(budget).length ? checkBudget(report, budget) : undefined;
+  if (args.explain) {
+    console.log(explainReport(report));
+    for (const v of budgetResult?.violations ?? []) console.log(`  budget: ${v.message}`);
+  } else {
+    console.log(JSON.stringify(
+      budgetResult ? { report, budget: budgetResult } : report, null, 2));
+  }
+  if (budgetResult && !budgetResult.ok) return 2;
+  return report.refused ? 2 : 0;
+}
+
+async function runVerifyTiersCmd(args: Args): Promise<number> {
+  if (!args.to) throw new UsageError("--to is required for verify-tiers");
+  const file = needFile(args, "an input file (or \"-\" for stdin)");
+  let from = args.from;
+  if (!from) {
+    if (file === "-") throw new UsageError("--from is required when reading from stdin (\"-\")");
+    from = inferFrom(file);
+  }
+  if (args.upTo !== undefined && !["V0", "V1", "V2", "V3", "V4"].includes(args.upTo))
+    throw new UsageError(`--up-to must be V0..V4, got "${args.upTo}"`);
+  const result = await runVerifyTiers(await readInput(file), from, args.to, {
+    upTo: args.upTo as VerifyTier | undefined,
+    stdin: args.input, allowLossy: args.allowLossy,
+  });
+  if (args.json) console.log(JSON.stringify(result, null, 2));
+  else {
+    console.log(result.summary);
+    for (const e of result.evidence)
+      console.log(`  ${e.tier} ${e.status.padEnd(8)} ${e.detail}`);
+    for (const c of result.counterexamples)
+      console.log(`  counterexample ${c.tier}: stdin ${JSON.stringify(c.stdin)} ` +
+        `source ${JSON.stringify(c.sourceStdout)} target ${JSON.stringify(c.targetStdout)}`);
+  }
+  return result.verdict === "passed-requested" ? 0
+    : result.verdict === "refused" ? 2
+    : result.verdict === "failed" ? 3 : 4;
+}
+
+function runEject(args: Args): number {
+  const dir = needFile(args, "a directory");
+  if (!existsSync(dir) || !statSync(dir).isDirectory())
+    throw new UsageError(`eject: not a directory: ${dir}`);
+  if (args.check) {
+    const check = checkEject(walkDirectory(dir).files);
+    if (args.json) console.log(JSON.stringify(check, null, 2));
+    else if (check.ok) console.log(`standalone: ${check.counts.files} files, ${check.counts.imports} imports, no slop dependency`);
+    else for (const issue of check.issues)
+      console.error(`slop: [${issue.code}] ${issue.path ?? ""} ${issue.message}`);
+    return check.ok ? 0 : 2;
+  }
+  if (!args.out) throw new UsageError("eject needs --out <dir> (or --check to verify in place)");
+  if (args.kind !== undefined && args.kind !== "app" && args.kind !== "library")
+    throw new UsageError(`--kind must be app|library, got "${args.kind}"`);
+  if (args.runtime !== undefined && args.runtime !== "bun" && args.runtime !== "node")
+    throw new UsageError(`--runtime must be bun|node, got "${args.runtime}"`);
+  const { files } = walkDirectory(dir, { include: args.include, exclude: args.exclude });
+  const { written, report } = ejectToDirectory(args.out, {
+    files, name: args.name ?? basename(dir.replace(/\/+$/, "")),
+    kind: args.kind as "app" | "library" | undefined,
+    runtime: args.runtime as "bun" | "node" | undefined,
+  }, { force: args.force });
+  if (args.json) console.log(JSON.stringify({ written, report }, null, 2));
+  else console.error(`slop: ejected ${report.name}@${report.version} (${report.kind}, ${report.runtime}) ` +
+    `${written.length} files -> ${args.out}; standalone check ${report.check.ok ? "ok" : "FAILED"}`);
+  return report.check.ok ? 0 : 2;
+}
+
+async function runParams(args: Args): Promise<number> {
+  const file = needFile(args, "a parameter manifest JSON file (or \"-\" for stdin)");
+  const manifest = await readJsonInput(file) as ParamManifest;
+  const issues = validateParamManifest(manifest);
+  if (issues.length) {
+    if (args.json) console.log(JSON.stringify({ schema: "slop.params-report/1", ok: false, issues }, null, 2));
+    else for (const i of issues) console.error(`slop: [${i.code}] ${i.param ?? ""} ${i.message}`);
+    return 2;
+  }
+  let consumed: ReturnType<typeof extractConsumedParams> = [];
+  if (args.src) {
+    if (!existsSync(args.src) || !statSync(args.src).isDirectory())
+      throw new UsageError(`params: --src is not a directory: ${args.src}`);
+    const textFiles = walkDirectory(args.src).files
+      .filter((f) => typeof f.content === "string")
+      .map((f) => ({ path: f.path, content: f.content as string }));
+    consumed = extractConsumedParams(textFiles, manifest);
+  } else {
+    console.error("slop: no --src given: nothing scanned, every declared param counts as unconsumed");
+  }
+  const report = detectDeadParams(manifest, consumed);
+  if (args.json) console.log(JSON.stringify(report, null, 2));
+  else {
+    console.log(`${report.counts.declared} declared, ${report.counts.alive} alive, ` +
+      `${report.counts.dead} dead, ${report.counts.unknownConsumed} unknown consumed`);
+    for (const d of report.dead) console.log(`  dead ${d.name}: ${d.reason} — ${d.detail}`);
+    for (const u of report.unknownConsumed) console.log(`  unknown consumed ${u.name}`);
+  }
+  return report.ok ? 0 : 2;
+}
+
+async function runSchemaHash(args: Args): Promise<number> {
+  const file = needFile(args, "a JSON value file (or \"-\" for stdin)");
+  const fingerprint = schemaFingerprint(await readJsonInput(file), args.version);
+  console.log(JSON.stringify(fingerprint, null, 2));
+  if (args.expectHash !== undefined && args.expectHash !== fingerprint.semanticHash) {
+    console.error(`slop: semantic hash mismatch: expected ${args.expectHash}, got ${fingerprint.semanticHash}`);
+    return 2;
+  }
+  return 0;
+}
+
+function runIncremental(args: Args): number {
+  if (!args.to) throw new UsageError("--to is required for incremental");
+  const dir = needFile(args, "a source directory");
+  if (!existsSync(dir) || !statSync(dir).isDirectory())
+    throw new UsageError(`incremental: not a directory: ${dir}`);
+  if (!args.out) throw new UsageError("incremental needs --out <dir>");
+  if (args.mode !== undefined && args.mode !== "interpret-dev" && args.mode !== "compile-release")
+    throw new UsageError(`--mode must be interpret-dev|compile-release, got "${args.mode}"`);
+  let cache = new TranslationCache();
+  if (args.cache && existsSync(args.cache))
+    cache = TranslationCache.deserialize(readFileSync(args.cache, "utf8"));
+  const { files, ignored } = walkDirectory(dir, { include: args.include, exclude: args.exclude });
+  const result = executeIncremental(files, {
+    to: args.to, from: args.from, allowLossy: args.allowLossy,
+    mode: args.mode as "interpret-dev" | "compile-release" | undefined, cache,
+  });
+  writeTree(args.out, result.files);
+  if (args.cache) {
+    mkdirSync(dirname(args.cache) || ".", { recursive: true });
+    writeFileSync(args.cache, cache.serialize());
+  }
+  const c = result.counts;
+  console.error(`slop: ${c.translated} translated, ${c.cached} cached, ${c.copied} copied, ` +
+    `${c.refused} refused, ${ignored.length} ignored -> ${args.out} ` +
+    `(cache ${result.cacheStats.hits} hits, ${result.cacheStats.misses} misses)`);
+  if (args.json) console.log(JSON.stringify(
+    { ...result, files: result.files.map((f) => f.path) }, null, 2));
+  return result.ok ? 0 : 2;
+}
+
+function runFile(args: Args): number {
+  if (!args.to) throw new UsageError("--to is required for file");
+  const file = needFile(args, "an input file");
+  if (file === "-") throw new UsageError("file needs a real path (use translate - for stdin)");
+  const result = translateFile(file, {
+    to: args.to, from: args.from, allowLossy: args.allowLossy,
+  });
+  if (args.json) {
+    const { ir: _ir, ...rest } = result;
+    console.log(JSON.stringify(rest, null, 2));
+  } else if (result.ok && result.code !== undefined) {
+    const code = result.code.endsWith("\n") ? result.code : result.code + "\n";
+    if (args.out) {
+      mkdirSync(dirname(args.out) || ".", { recursive: true });
+      writeFileSync(args.out, code);
+    } else process.stdout.write(code);
+  }
+  for (const d of result.diagnostics)
+    if (d.severity !== "info" || args.report)
+      console.error(`slop: [${d.code}] ${d.severity} ${d.message}`);
+  if (args.report && result.report) printReport(result.report);
+  if (result.ok) return 0;
+  return result.report?.refused ? 2 : 1;
+}
+
 async function run(argv: string[]): Promise<number> {
   const args = parseArgs(argv);
 
@@ -309,8 +698,20 @@ async function run(argv: string[]): Promise<number> {
     const failures = s.mismatch + s["compile-failed"] + s["run-failed"] + s.refused;
     return failures > 0 || (args.failOnSkip && s.skipped > 0) ? 3 : 0;
   }
+  switch (args.command) {
+    case "presets": return runPresets(args);
+    case "lsp-bootstrap": return runLspBootstrap(args);
+    case "stitch": return runStitch(args);
+    case "loss": return runLoss(args);
+    case "verify-tiers": return runVerifyTiersCmd(args);
+    case "eject": return runEject(args);
+    case "params": return runParams(args);
+    case "schema-hash": return runSchemaHash(args);
+    case "incremental": return runIncremental(args);
+    case "file": return runFile(args);
+  }
   if (args.command !== "translate" && args.command !== "framework" && args.command !== "verify")
-    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | verify | corpus | list)`);
+    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | verify | corpus | list | presets | lsp-bootstrap | stitch | loss | verify-tiers | eject | params | schema-hash | incremental | file)`);
   if (!args.to) throw new UsageError(`--to is required for ${args.command}`);
   if (!args.file)
     throw new UsageError(`${args.command} needs an input file (or "-" for stdin)`);
