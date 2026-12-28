@@ -117,3 +117,22 @@ and deploy multi-user — without Patrik or an agent in the loop.
   bound. Tier boundaries above are the control: a capability enters a
   tier only with its surfaces, tests, and refusal behaviour, or it
   waits.
+
+## Update 2026-12-28 (sdk3, main 83eda4f)
+
+Landed since Tier 0/1 estimate: v2 schema-first core (actions as data,
+Rust logic once, WASM+native hosts), registry surfaces CLI/MCP/API/TUI,
+React+Vite GUI with component registry/multi-instance/persisted settings,
+event-log persistence, enum/shape-canonical codegen, Todo/Notes/Timer
+components, effects/capabilities with named refusal, bearer auth
+(scopes = effects), raw-terminal TUI, hot-reload definition replace.
+152 sdk tests + 10 GUI tests pass; GUI vite build ok. NOT verified in
+Patrik's live view. Rust for Todo/Notes/Timer + proc-macro uncompiled
+(no cargo on agent VM); only Counter wasm is a real Rust artifact.
+
+Revised: usable SDK (Tier 1 exit) ~1-3 weeks wall-clock max-parallel —
+remaining: cargo CI + compile all Rust crates/wasm for new components,
+consolidate duplicate Todo/Timer examples (examples/components vs
+examples/todo-v2) and duplicate auth PR #98 vs merged #99, async/streaming
+actions, nested composition, API freeze + Patrik live-view rounds.
+Full framework (Tier 2): still 3-6 months, ADR-gated.
