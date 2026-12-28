@@ -19,13 +19,13 @@ const notes = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/note").map((e) => e.message);
 
 describe("megacook3 registry", () => {
-  test("232 base + 2606 pairs = 2838; every category pair alias+notes bearing", () => {
+  test("276 base + 2888 pairs = 3164; every category pair alias+notes bearing", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(232); // was 178, before that 101
-    expect(pairs.length).toBe(2606); // was 1938, before that 1016
-    expect(all.length).toBe(2838);
+    expect(base.length).toBe(276); // was 232, before that 178
+    expect(pairs.length).toBe(2888); // was 2606, before that 1938
+    expect(all.length).toBe(3164);
     const ids = new Set(all.map((f) => f.id));
     let derived = 0;
     for (const members of Object.values(FRAMEWORK_GROUPS))
@@ -34,11 +34,11 @@ describe("megacook3 registry", () => {
         derived++;
         expect(ids.has(`fw/${a}->${b}`)).toBe(true);
       }
-    // Category pairs sum to 2608; cypress<->playwright counted in both
+    // Category pairs sum to 2890; cypress<->playwright counted in both
     // testing and e2e, and every former hand pair (zod/valibot, lodash,
     // axios/requests/httpx, polars/pandas, click/typer, moment/dayjs)
-    // now lives inside a category, so 2608 - 2 = 2606 exactly.
-    expect(derived).toBe(2608);
+    // now lives inside a category, so 2890 - 2 = 2888 exactly.
+    expect(derived).toBe(2890);
     for (const p of pairs) {
       expect(Object.keys(p.imports).length).toBeGreaterThan(0);
       expect(Object.keys(p.aliases ?? {}).length).toBeGreaterThan(0);
@@ -46,10 +46,11 @@ describe("megacook3 registry", () => {
       expect(p.lang).toBe(getFramework(p.id.split("->")[1]!).lang);
     }
     expect(Object.keys(FRAMEWORK_GROUPS).sort()).toEqual([
-      "animation", "auth", "backend", "build", "charts", "cli", "css-in-js",
-      "css-preprocessor", "css-utility", "data", "dates", "e2e", "forms",
-      "frontend", "graphics", "http", "i18n", "maps", "meta", "mobile",
-      "orm", "query", "routing", "state", "testing", "ui", "utility",
+      "animation", "auth", "backend", "build", "cache", "charts", "cli",
+      "css-in-js", "css-preprocessor", "css-utility", "data", "dates", "e2e",
+      "email", "forms", "frontend", "graphics", "http", "i18n", "maps",
+      "meta", "mobile", "orm", "payments", "query", "queue", "realtime",
+      "routing", "search", "state", "testing", "ui", "utility",
       "validation",
     ]);
     expect(FRAMEWORK_GROUPS.frontend!.length).toBe(10);
