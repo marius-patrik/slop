@@ -1,7 +1,7 @@
 # Framework/lib pairs
 
-**434 base frameworks/libs, 4156 ordered pair mappings** (4590 registry
-entries; was 317 / 3094, before that 276 / 2888). Counts are generated
+**498 base frameworks/libs, 4552 ordered pair mappings** (5050 registry
+entries; was 434 / 4156, before that 317 / 3094). Counts are generated
 by `frameworkPairCoverage()` and asserted in tests, not hand-maintained. Every pair rewrites
 imports and renames aliases at import specifiers and use sites; anything
 without a counterpart stays verbatim and is reported
@@ -73,29 +73,29 @@ renamed or left unmapped. Note text is prefixed by severity:
 
 | Category | Members | Ordered pairs |
 |---|---|---|
-| frontend | react, vue, svelte, angular, solid, preact, qwik, lit, ember, mithril | 90 |
+| frontend | react, vue, svelte, angular, solid, preact, qwik, lit, ember, mithril, inferno, stencil | 132 |
 | meta | next, nuxt, sveltekit, remix, astro, gatsby, solidstart | 42 |
-| backend | express, fastify, koa, hono, nestjs, fastapi, flask, django, gin, echo, fiber, chi, axum, actix, rocket, warp, rails, laravel, spring, aspnet, phoenix, starlette, tornado, slim, ktor, vapor | 650 |
-| orm | prisma, drizzle, typeorm, sequelize, mongoose, knex, kysely, sqlalchemy, peewee, gorm, diesel, seaorm, hibernate, efcore, activerecord, ecto, eloquent, mikroorm, tortoise, djangoorm, objection, doctrine, sqlx, sqlmodel | 552 |
+| backend | express, fastify, koa, hono, nestjs, fastapi, flask, django, gin, echo, fiber, chi, axum, actix, rocket, warp, rails, laravel, spring, aspnet, phoenix, starlette, tornado, slim, ktor, vapor, litestar, sanic, sinatra, symfony | 870 |
+| orm | prisma, drizzle, typeorm, sequelize, mongoose, knex, kysely, sqlalchemy, peewee, gorm, diesel, seaorm, hibernate, efcore, activerecord, ecto, eloquent, mikroorm, tortoise, djangoorm, objection, doctrine, sqlx, sqlmodel, bookshelf, ponyorm | 650 |
 | testing | jest, vitest, mocha, pytest, unittest, rspec, junit, xunit, phpunit, exunit, cypress, playwright, ava, jasmine, chai, buntest, nodetest | 272 |
-| e2e | cypress, playwright, puppeteer, testinglibrary | 12 |
+| e2e | cypress, playwright, puppeteer, webdriverio, testcafe, testinglibrary | 30 |
 | state | redux, zustand, mobx, pinia, vuex, ngrx, jotai, xstate, recoil, valtio, nanostores, effector, tanstackstore, preactsignals | 182 |
 | css-utility | tailwind, unocss, windicss | 6 |
-| css-preprocessor | sass, less, stylus (JS compile APIs; stylesheet syntax goes through the css/scss language presets) | 6 |
-| build | vite, webpack, rollup, esbuild, parcel, turbopack, rspack | 42 |
-| mobile | reactnative, flutter, swiftui, compose, ionic | 20 |
+| css-preprocessor | sass, less, stylus, postcss, lightningcss | 20 |
+| build | vite, webpack, rollup, esbuild, parcel, turbopack, rspack, rolldown, farm, tsup | 90 |
+| mobile | reactnative, flutter, swiftui, compose, ionic, nativescript, capacitor | 42 |
 | http | axios, got, ky, superagent, requests, httpx, aiohttp, reqwest, faraday, guzzle | 90 |
-| validation | zod, valibot, yup, joi, arktype, ajv, pydantic, marshmallow | 56 |
-| dates | moment, dayjs, datefns, luxon, tempo | 20 |
+| validation | zod, valibot, yup, joi, arktype, ajv, pydantic, marshmallow, superstruct, classvalidator, typia | 110 |
+| dates | moment, dayjs, datefns, luxon, tempo, spacetime, jsjoda, chrono | 56 |
 | cli | click, typer, commander, yargs, argparse, cobra, clap, thor | 56 |
 | charts | chartjs, echarts, recharts, d3, plotly, matplotlib, highcharts, apexcharts, victory, nivo, seaborn, altair | 132 |
 | ui | mui, antd, chakra, mantine, radix, vuetify, elementplus, primereact | 56 |
 | routing | reactrouter, tanstackrouter, vuerouter, wouter, angularrouter, svelterouter | 30 |
 | forms | reacthookform, formik, veevalidate, tanstackform, finalform, angularforms, superforms | 42 |
-| query | reactquery, swr, apollo, urql | 12 |
-| utility | lodash, underscore, ramda, radash | 12 |
-| data | numpy, pandas, polars, xarray | 12 |
-| css-in-js | styledcomponents, emotion, stitches, pandacss | 12 |
+| query | reactquery, swr, apollo, urql, vuequery, sveltequery, relay | 42 |
+| utility | lodash, underscore, ramda, radash, estoolkit, remeda | 30 |
+| data | numpy, pandas, polars, danfojs, arquero, xarray | 30 |
+| css-in-js | styledcomponents, emotion, stitches, vanillaextract, linaria, pandacss | 30 |
 | auth | nextauth, clerk, auth0, betterauth, supabase, firebase, passport, djangoauth, devise | 72 |
 | i18n | i18next, reacti18next, vuei18n, nextintl, reactintl, lingui, sveltei18n | 42 |
 | animation | framermotion, reactspring, gsap, animejs, motion, lottie | 30 |
@@ -110,19 +110,61 @@ renamed or left unmapped. Note text is prefixed by severity:
 | logging | winston, pino, bunyan, log4js, loguru, structlog, zap, logrus | 56 |
 | storage | s3, gcs, azureblob, minio, cloudinary, boto3 | 30 |
 | sms | twilio, vonage, messagebird, plivo, telnyx, sns | 30 |
-| analytics | posthog, mixpanel, amplitude, segment, rudderstack | 20 |
-| errortracking | sentry, bugsnag, rollbar, airbrake, honeybadger | 20 |
+| analytics | posthog, mixpanel, amplitude, segment, plausible, fathom, rudderstack | 42 |
+| errortracking | sentry, bugsnag, rollbar, airbrake, appsignal, newrelic, honeybadger | 42 |
 | pdf | jspdf, pdfkit, pdfmake, reactpdf, weasyprint, reportlab | 30 |
-| image | sharp, jimp, pillow, nodecanvas, gm | 20 |
+| image | sharp, jimp, pillow, nodecanvas, skimage, opencv, gm | 42 |
+| templating | ejs, pug, handlebars, nunjucks, mustache, jinja2, twig, erb, liquidjs | 72 |
+| llm | openai, anthropic, vercelai, langchain, llamaindex, ollama, cohere | 42 |
+| vectordb | pinecone, weaviate, qdrant, chroma, milvus, lancedb | 30 |
+| messaging | kafkajs, amqplib, nats, zeromq, pulsar, mqtt | 30 |
+| editor | codemirror, monaco, tiptap, quill, lexical, slate, prosemirror | 42 |
+| spreadsheet | exceljs, sheetjs, openpyxl, excelize, poi, phpspreadsheet | 30 |
+| hashing | bcrypt, bcryptjs, argon2, passlib, hashlib, libsodium | 30 |
+| markdown | marked, markdownit, remark, micromark, showdown, pythonmarkdown | 30 |
+| idgen | uuid, nanoid, ulid, cuid2, ksuid, shortuuid | 30 |
+| jwt | jsonwebtoken, jose, pyjwt, golangjwt, jjwt, firebasejwt | 30 |
+| featureflags | launchdarkly, growthbook, unleash, openfeature, splitio, configcat | 30 |
+| terminalui | ink, blessed, textual, bubbletea, ratatui, tview | 30 |
+| ml | scikitlearn, pytorch, tensorflow, keras, xgboost, lightgbm | 30 |
+| cron | nodecron, croner, apscheduler, quartz, robfigcron, schedulepy | 30 |
+| csv | papaparse, csvparse, fastcsv, d3dsv, pycsv, encodingcsv | 30 |
+| graphql | graphqljs, apolloserver, yogagraphql, mercurius, strawberry, ariadne | 30 |
+| dbdriver | pg, mysql2, bettersqlite3, mongodb, psycopg, rusqlite | 30 |
+| mocking | sinon, msw, nock, unittestmock, mockito, gomock | 30 |
+| di | inversify, tsyringe, awilix, dependencyinjector, guice, phpdi | 30 |
+| rpc | trpc, orpc, tsrest, grpcjs, connectrpc, grpcio | 30 |
+| serialization | protobufjs, msgpack, avrojs, cborx, flatbuffers, bson | 30 |
+| compression | pako, fflate, lzstring, nodezlib, zlibpy, flate2 | 30 |
+| decimal | decimaljs, bignumberjs, bigjs, dinero, currencyjs, pydecimal | 30 |
 
-Category pairs sum to 3372; cypress↔playwright is counted in both
+Category pairs sum to 4554; cypress↔playwright is counted in both
 testing and e2e, and every former hand pair outside the categories
 (zod↔valibot, lodash↔underscore, axios/requests/httpx, polars↔pandas,
 click↔typer, moment↔dayjs) now lives inside one, so the registry holds
-exactly 4158 − 2 = 4156 pairs. Puppeteer is a browser driver, not a
+exactly 4554 − 2 = 4552 pairs. Puppeteer is a browser driver, not a
 test runner, so it pairs only in e2e — `jest->puppeteer` has no pair
 preset and reports `fw/no-pair-preset` T1, as do cross-category pairs
 like `express->vue` or `axios->vue`.
+
+Megacook9 categories: graphql (schema-first vs code-first vs server
+framework T2, buildSchema unmapped against apollo), dbdriver (wire
+protocol/parameter binding/pooling T2, mongodb find/insert unmapped
+against SQL drivers), mocking (function doubles vs module vs HTTP
+interception T2, sinon stub unmapped against msw), di (registration/
+scope models T2), rpc (transport/schema/codegen T2, ts-rest is
+contract-first REST), serialization (wire formats mutually unreadable,
+identity encode is same spelling not compatibility), compression
+(gzip/zlib/deflate/LZ formats not interchangeable by rename), decimal
+(arbitrary-precision vs money-in-minor-units T2 at entry, identity
+Decimal is same spelling only). Deepened: e2e (webdriverio,
+testcafe), css-preprocessor (postcss plugin pipeline, lightningcss),
+mobile (nativescript, capacitor bridge — no widget names), data
+(danfojs, arquero), css-in-js (vanillaextract, linaria), analytics
+(plausible, fathom), errortracking (appsignal, newrelic), image
+(skimage, opencv — BGR/dtype not bridged by rename). New members add
+no many-to-one source collapse; +13 collision-inventory entries are
+pre-existing synonyms landing on new targets (665 total).
 
 Megacook6 categories: logging (sink/format T2, fatal-exit semantics
 flagged, loguru has no factory — preconfigured singleton), storage
@@ -190,4 +232,6 @@ automatically. `FRAMEWORK_GROUPS` exports the category membership.
 Tests: `tests/frameworks.test.ts`, `tests/frameworks-megacook.test.ts`,
 `tests/megacook3-frameworks.test.ts`, `tests/megacook4-frameworks.test.ts`,
 `tests/megacook5-frameworks.test.ts`,
-`tests/megacook6-frameworks.test.ts`.
+`tests/megacook6-frameworks.test.ts`,
+`tests/megacook7-frameworks.test.ts`, `tests/megacook8-frameworks.test.ts`,
+`tests/megacook9-frameworks.test.ts`.

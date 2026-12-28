@@ -1844,6 +1844,19 @@ defineGroup("e2e", [
   // Testing Library: DOM queries by role/text, no browser. It pairs
   // here on the query concept only; render/fireEvent/waitFor have no
   // browser-driver counterpart and stay unmapped against all three.
+  // WebdriverIO: browser/$ globals, WebDriver protocol (not CDP).
+  M("webdriverio", "typescript", ["webdriverio", "@wdio/globals"], {
+    browser: "browser", visit: "browser.url", get: "$",
+    screenshot: "browser.saveScreenshot", evaluate: "browser.execute",
+    waitFor: "browser.waitUntil",
+  }),
+  // TestCafe: fixture/test controller t, Selector queries, no
+  // WebDriver/CDP; page-object model differs from all drivers above.
+  M("testcafe", "typescript", ["testcafe"], {
+    visit: "t.navigateTo", get: "Selector",
+    screenshot: "t.takeScreenshot", evaluate: "ClientFunction",
+    fixture: "fixture", waitFor: "t.wait",
+  }),
   M("testinglibrary", "typescript", ["@testing-library/react", "@testing-library/dom"], {
     render: "render", screen: "screen", get: "screen.getByText",
     queryBy: "screen.queryByText", findBy: "screen.findByText",
@@ -1854,6 +1867,10 @@ defineGroup("e2e", [
   visit: "T1 e2e navigation: auto-waiting/retry semantics differ (cypress/playwright retry, puppeteer does not)",
   get: "T1 e2e selector: selector engines and strictness differ; flakiness profile changes",
   browser: "T2 browser driver: contexts, CDP access and test-runner integration differ fundamentally; manual rewrite required",
+  screenshot: "T1 e2e screenshot: full-page/element capture, masking and baseline comparison differ per driver",
+  evaluate: "T2 e2e evaluate: in-page execution context, serialisation and CSP handling differ fundamentally; manual rewrite required",
+  waitFor: "T1 e2e wait: polling vs auto-wait/retry semantics differ; fixed waits stay flaky after rename",
+  fixture: "T2 e2e fixture: TestCafe fixture/page declaration has no driver equivalent; manual rewrite required",
 });
 
 // State management. Store/atom/machine models differ; only the
@@ -1970,8 +1987,26 @@ defineGroup("css-preprocessor", [
   M("stylus", "typescript", ["stylus"], {
     compile: ["stylus.render", "stylus"],
   }),
+  // PostCSS is a plugin pipeline over plain CSS, not a preprocessor
+  // language: compile bridges entry only, plugins are T2 below.
+  M("postcss", "typescript", ["postcss"], {
+    compile: "postcss", process: "processor.process",
+    plugin: "plugin", parse: "postcss.parse",
+  }),
+  // Lightning CSS: native transformer/minifier, targets/features
+  // config instead of a plugin chain.
+  M("lightningcss", "typescript", ["lightningcss"], {
+    compile: "transform", bundle: "bundle",
+    compose: "composeVisitors", browserslist: "browserslistToTargets",
+  }),
 ], {
   compile: "T1 css compile: stylesheet syntax goes through css/scss language presets; compile options/source-maps differ",
+  process: "T1 postcss process: plugin order, async plugins and source-map chaining differ per pipeline",
+  plugin: "T2 postcss plugin: AST visitor API has no preprocessor equivalent; manual rewrite required",
+  parse: "T2 css parse: AST node shapes differ fundamentally; manual rewrite required",
+  bundle: "T2 lightningcss bundle: @import bundling and dependency analysis are tool-specific; manual rewrite required",
+  compose: "T2 lightningcss visitors: visitor composition is tool-specific; manual rewrite required",
+  browserslist: "T1 browserslist targets: target query resolution and feature lowering differ per tool",
 });
 
 // Build tools (config/build/dev entrypoints). Turbopack has no
@@ -2071,10 +2106,33 @@ defineGroup("mobile", [
     navigation: "IonRouterOutlet", column: "IonCol", row: "IonRow",
     stack: "IonGrid",
   }),
+  M("nativescript", "typescript", ["@nativescript/core"], {
+    app: "Application", view: "Page", text: "Label",
+    image: "Image", button: "Button", list: "ListView",
+    scroll: "ScrollView", input: "TextField",
+    navigation: "Frame", column: "StackLayout", row: "FlexboxLayout",
+    stack: "GridLayout", alert: "Dialogs.alert", platform: "Device",
+  }),
+  // Capacitor is a native bridge for web apps, not a widget toolkit:
+  // only app/platform/alert bridge; view/text/button stay unmapped.
+  M("capacitor", "typescript", ["@capacitor/core", "@capacitor/dialog"], {
+    app: "Capacitor", platform: "Capacitor.getPlatform",
+    alert: "Dialog.alert", registerPlugin: "registerPlugin",
+    isNative: "Capacitor.isNativePlatform",
+  }),
 ], {
   view: "T1 view: layout systems (flexbox/constraints/CSS) differ; visual parity not implied",
   state: "T1 state: widget state/lifecycle models differ per toolkit",
   navigation: "T2 navigation: stack/router models differ fundamentally; manual rewrite required",
+  app: "T2 mobile app entry: lifecycle, root-view mounting and native-bridge registration differ fundamentally; manual rewrite required",
+  text: "T1 mobile text: typography, accessibility and text-layout defaults differ per toolkit",
+  button: "T1 mobile button: press states, accessibility roles and platform styling differ per toolkit",
+  list: "T1 mobile list: virtualisation/recycling, item templates and scroll performance differ per toolkit",
+  input: "T1 mobile input: keyboard, autocorrect and focus/return-key semantics differ per toolkit",
+  platform: "T1 mobile platform: platform detection values and OS-version semantics differ per toolkit",
+  alert: "T1 mobile alert: dialog presentation, button roles and dismissal semantics differ per toolkit",
+  registerPlugin: "T2 capacitor plugin: native plugin registration/bridge has no widget-toolkit equivalent; manual rewrite required",
+  isNative: "T1 capacitor isNative: web vs native-shell detection differs from platform checks elsewhere",
 });
 
 // ---- MEGACOOK3: gap categories (http/cli/validation/dates/charts/ui/
@@ -2961,6 +3019,20 @@ defineGroup("data", [
     melt: "df.unpivot", toCsv: "df.write_csv", apply: "df.map_elements",
     select: "df.select", filter: "df.filter",
   }),
+  M("danfojs", "typescript", ["danfojs", "danfojs-node"], {
+    dataframe: "DataFrame", series: "Series", readCsv: "readCSV",
+    readJson: "readJSON", readExcel: "readExcel",
+    concat: "concat", merge: "merge", groupby: "df.groupby",
+    mean: "df.mean", toCsv: "df.toCSV", apply: "df.apply",
+    loc: "df.loc", iloc: "df.iloc",
+  }),
+  // Arquero: column tables + verbs/op expressions, no index/Series.
+  M("arquero", "typescript", ["arquero"], {
+    dataframe: "table", readCsv: "loadCSV", readJson: "loadJSON",
+    concat: "concat", merge: "join", groupby: "groupby",
+    mean: "op.mean", filter: "filter", select: "select",
+    rollup: "rollup", derive: "derive",
+  }),
   M("xarray", "python", ["xarray"], {
     dataframe: "Dataset", series: "DataArray",
     readDataset: "open_dataset", concat: "xr.concat",
@@ -2975,6 +3047,16 @@ defineGroup("data", [
   array: "T1 array: dtype/shape/broadcasting semantics differ",
   mean: "T1 aggregation: null/NaN handling and axis semantics differ",
   readCsv: "T1 io: type inference, date parsing and null values differ per reader",
+  series: "T1 series: index alignment, dtype coercion and labelled-dimension semantics differ per library",
+  readJson: "T1 io: record orientation, nested flattening and type inference differ per reader",
+  readExcel: "T1 io: sheet selection, header rows and date/number coercion differ per reader",
+  concat: "T1 concat: axis, index/column alignment and dtype promotion differ per library",
+  toCsv: "T1 io write: index inclusion, quoting and float formatting differ per writer",
+  apply: "T2 apply: row/column callback model and vectorisation differ fundamentally; manual rewrite required",
+  filter: "T1 filter: predicate expression model (mask vs verb vs op) and null handling differ per library",
+  select: "T1 select: column selection/renaming and expression semantics differ per library",
+  rollup: "T2 arquero rollup: aggregation verb has no direct equivalent elsewhere; manual rewrite required",
+  derive: "T2 arquero derive: column-expression verb has no direct equivalent elsewhere; manual rewrite required",
 });
 
 // CSS-in-JS. Runtime (styled/emotion) vs zero-runtime (stitches/panda
@@ -2995,6 +3077,17 @@ defineGroup("css-in-js", [
     keyframes: "keyframes", global: "globalCss", theme: "createTheme",
     getCssText: "getCssText",
   }),
+  // vanilla-extract: build-time .css.ts, style() not styled().
+  M("vanillaextract", "typescript",
+    ["@vanilla-extract/css", "@vanilla-extract/recipes"], {
+    css: "style", keyframes: "keyframes", global: "globalStyle",
+    theme: "createTheme", variants: "styleVariants",
+    contract: "createThemeContract", vars: "createVar",
+  }),
+  // Linaria: zero-runtime extraction of styled/css template literals.
+  M("linaria", "typescript", ["@linaria/react", "@linaria/core"], {
+    styled: "styled", css: "css", cx: "cx",
+  }),
   M("pandacss", "typescript", ["@pandacss/dev", "styled-system/css"], {
     config: "defineConfig", css: "css", cva: "cva",
     styled: "styled", keyframes: "defineKeyframes",
@@ -3005,6 +3098,14 @@ defineGroup("css-in-js", [
   styled: "T1 styled: prop filtering, theme access and SSR extraction differ per library",
   css: "T2 css runtime: runtime vs zero-runtime extraction changes cascade/SSR fundamentally; manual review required",
   provider: "T1 theme provider: theme shape and token system differ",
+  keyframes: "T1 keyframes: name scoping, SSR emission and animation-name references differ per library",
+  global: "T2 global styles: global selector/cascade behaviour differs fundamentally; manual review required",
+  theme: "T2 theme: runtime theme object vs build-time contract/vars differ fundamentally; manual rewrite required",
+  config: "T2 css-in-js config: build extraction, token and recipe models differ fundamentally; manual rewrite required",
+  variants: "T2 style variants: variant recipe model is library-specific; manual rewrite required",
+  contract: "T2 theme contract: build-time theme contract has no runtime equivalent; manual rewrite required",
+  vars: "T2 css vars: scoped variable creation is library-specific; manual rewrite required",
+  cx: "T1 cx: class merging/conflict resolution differs per library",
 });
 
 // ---- MEGACOOK4: auth / i18n / animation / graphics / maps, plus
@@ -3871,6 +3972,13 @@ defineGroup("analytics", [
     group: "analytics.group", alias: "analytics.alias",
     flush: "analytics.flush", screen: "analytics.screen",
   }),
+  M("plausible", "typescript", ["@plausible-analytics/tracker"], {
+    init: "init", track: "track", page: "trackPageview",
+  }),
+  M("fathom", "typescript", ["fathom-client"], {
+    init: "load", track: "trackEvent", page: "trackPageview",
+    setSite: "setSite",
+  }),
   M("rudderstack", "typescript", ["@rudderstack/rudder-sdk-node"], {
     client: "Analytics", track: "client.track",
     identify: "client.identify", page: "client.page",
@@ -3887,6 +3995,11 @@ defineGroup("analytics", [
   optOut: "T2 analytics opt-out: consent persistence and legal basis handling differ fundamentally; manual rewrite required",
   flush: "T1 analytics flush: batch size/interval and flush-on-unload semantics differ",
   alias: "T1 analytics alias: alias direction and merge timing differ per vendor",
+  screen: "T1 analytics screen: screen naming and previous-screen attribution differ per vendor",
+  setPerson: "T2 analytics person properties: profile merge and property persistence differ fundamentally; manual rewrite required",
+  setUser: "T2 analytics set user: identity merge rules differ fundamentally; manual rewrite required",
+  featureFlag: "T2 analytics feature flag: flag evaluation/allocation is vendor-specific; manual rewrite required",
+  setSite: "T2 fathom setSite: site-id switching is vendor-specific; manual rewrite required",
 });
 
 // Error tracking. Grouping/fingerprinting, source-map upload, PII
@@ -3915,6 +4028,18 @@ defineGroup("errortracking", [
     client: "Notifier", capture: "notifier.notify",
     filter: "notifier.addFilter",
   }),
+  M("appsignal", "typescript", ["@appsignal/javascript"], {
+    client: "Appsignal", capture: "appsignal.sendError",
+    breadcrumb: "appsignal.addBreadcrumb",
+    context: "appsignal.setTags",
+  }),
+  // New Relic agent is instrumentation-first: noticeError bridges
+  // capture, transactions/spans have no name here and stay unmapped.
+  M("newrelic", "typescript", ["newrelic"], {
+    client: "newrelic", capture: "newrelic.noticeError",
+    user: "newrelic.setUserId", context: "newrelic.addCustomAttribute",
+    transaction: "newrelic.startWebTransaction",
+  }),
   M("honeybadger", "typescript", ["@honeybadger-io/js"], {
     init: "Honeybadger.configure", capture: "Honeybadger.notify",
     context: "Honeybadger.setContext",
@@ -3929,6 +4054,11 @@ defineGroup("errortracking", [
   breadcrumb: "T1 breadcrumb: category vocabulary, buffer size and auto-instrumentation differ per vendor",
   context: "T1 error context: context/tag/metadata scoping and merge order differ per vendor",
   configure: "T2 error-tracking configure: payload/person/environment model differs fundamentally; manual rewrite required",
+  tag: "T1 error tag: tag cardinality, indexing and scoping differ per vendor",
+  span: "T2 error span: tracing/transaction model differs fundamentally; manual rewrite required",
+  featureFlag: "T2 error feature flag: flag context attached to errors is vendor-specific; manual rewrite required",
+  filter: "T2 error filter: pre-send filtering/scrubbing hooks differ fundamentally; manual rewrite required",
+  transaction: "T2 newrelic transaction: APM transaction model has no error-tracker equivalent; manual rewrite required",
 });
 
 // PDF generation. Layout models are T2 apart (imperative cursor vs
@@ -4008,6 +4138,18 @@ defineGroup("image", [
     buffer: "canvas.toBuffer", draw: "ctx.drawImage",
     text: "ctx.fillText", context: "canvas.getContext",
   }),
+  M("skimage", "python", ["skimage"], {
+    open: "io.imread", save: "io.imsave", resize: "transform.resize",
+    convert: "color.rgb2gray", rotate: "transform.rotate",
+    crop: "util.crop", threshold: "filters.threshold_otsu",
+  }),
+  // OpenCV arrays are BGR uint8 by default: convert/open renames do
+  // not bridge channel order or dtype range (T1 notes say so).
+  M("opencv", "python", ["cv2"], {
+    open: "cv2.imread", save: "cv2.imwrite", resize: "cv2.resize",
+    convert: "cv2.cvtColor", blur: "cv2.GaussianBlur",
+    edges: "cv2.Canny", threshold: "cv2.threshold",
+  }),
   M("gm", "typescript", ["gm"], {
     factory: "gm", resize: "image.resize", format: "image.setFormat",
     save: "image.write", buffer: "image.toBuffer",
@@ -4023,6 +4165,17 @@ defineGroup("image", [
   rotate: "T1 image rotate: EXIF auto-rotation, background fill and angle direction differ per library",
   crop: "T1 image crop/extract: coordinate origin, box vs region-object argument shape, bounds checking and pre/post-resize ordering differ per library",
   convert: "T1 image convert: colour-mode vocabulary and palette handling differ per library",
+  metadata: "T1 image metadata: EXIF/ICC fields exposed and orientation handling differ per library",
+  composite: "T1 image composite: blend modes, gravity/positioning and alpha handling differ per library",
+  flip: "T1 image flip: axis naming (flip vs flop) and EXIF interaction differ per library",
+  draw: "T2 image draw: canvas drawing surface has no pipeline equivalent; manual rewrite required",
+  text: "T2 image text: font rendering/layout differs fundamentally; manual rewrite required",
+  context: "T2 image context: canvas 2d context has no pipeline equivalent; manual rewrite required",
+  size: "T1 image size: header-only vs decoded dimensions and orientation handling differ per library",
+  thumbnail: "T1 image thumbnail: in-place vs new-image and aspect-ratio semantics differ per library",
+  threshold: "T1 image threshold: Otsu vs fixed threshold, return shape and dtype range differ per library",
+  blur: "T1 image blur: kernel/border handling and dtype range differ per library",
+  edges: "T2 image edges: Canny parameters/hysteresis are algorithm-specific; manual rewrite required",
 });
 
 // ---- MEGACOOK7: templating / llm / vectordb / messaging / editor /
@@ -5233,4 +5386,531 @@ defineGroup("csv", [
   read: "T1 read record: EOF/error signalling differs per library",
   write: "T1 write record: quoting policy and buffering differ per library",
   flush: "T1 csv flush: buffering model differs per library",
+});
+
+// ---- MEGACOOK9: graphql / dbdriver / mocking / di / rpc /
+// serialization / compression / decimal, plus deepened e2e,
+// css-preprocessor, mobile, data, css-in-js, analytics,
+// errortracking, image above ----
+// Same honesty rules: identity name = same spelling in target, not
+// T0 equivalence; a shared concept is a T1 rename for review; a
+// concept only one side has stays verbatim and is reported
+// fw/alias-unmapped with its T2 note. Every concept in the new
+// tables carries a note, and every member declares an entry/client
+// concept so no pair is alias-empty -- that bridge is a signpost
+// for manual rewrite (T2), never equivalence. No synonyms in the
+// new tables: new members introduce no many-to-one source collapse
+// (frameworkAliasCollisions inventory asserted in tests).
+
+// GraphQL servers/execution. Schema language, resolver context,
+// directives, federation and subscription transports are T2 apart;
+// only entry, schema construction, execute, parse/print and type
+// names bridge. strawberry/ariadne are code-first/SDL-first Python,
+// apolloserver/yogagraphql/mercurius are server frameworks over
+// graphql-js: entry renames between those shapes are not equivalence.
+defineGroup("graphql", [
+  M("graphqljs", "typescript", ["graphql"], {
+    entry: "graphql", buildSchema: "buildSchema", parse: "parse",
+    print: "print", validate: "validate", schema: "GraphQLSchema",
+    objectType: "GraphQLObjectType", stringType: "GraphQLString",
+    nonNull: "GraphQLNonNull", listType: "GraphQLList",
+    execute: "execute", subscribe: "subscribe",
+  }),
+  M("apolloserver", "typescript", ["@apollo/server"], {
+    entry: "ApolloServer", start: "startStandaloneServer",
+    execute: "server.executeOperation", schema: "typeDefs",
+    resolvers: "resolvers", plugin: "ApolloServerPluginLandingPageLocalDefault",
+  }),
+  M("yogagraphql", "typescript", ["graphql-yoga"], {
+    entry: "createYoga", schema: "createSchema",
+    resolvers: "resolvers", pubsub: "createPubSub",
+    maskedErrors: "maskError",
+  }),
+  M("mercurius", "typescript", ["mercurius"], {
+    entry: "mercurius", schema: "schema", resolvers: "resolvers",
+    loaders: "loaders", subscription: "subscription",
+  }),
+  M("strawberry", "python", ["strawberry"], {
+    entry: "strawberry.Schema",
+    type: "strawberry.type", field: "strawberry.field",
+    execute: "schema.execute_sync", federation: "strawberry.federation.Schema",
+  }),
+  M("ariadne", "python", ["ariadne"], {
+    entry: "make_executable_schema", queryType: "QueryType",
+    mutationType: "MutationType", execute: "graphql_sync",
+    loadSchema: "load_schema_from_path", snakeCase: "snake_case_fallback_resolvers",
+  }),
+], {
+  entry: "T2 graphql entry: schema-first vs code-first, server framework vs execution library and transport differ fundamentally; manual rewrite required",
+  buildSchema: "T1 graphql buildSchema: SDL parsing, directive handling and resolver attachment differ per library",
+  parse: "T1 graphql parse: AST node shapes and location info differ per library",
+  print: "T1 graphql print: formatting, directive ordering and description handling differ per library",
+  validate: "T1 graphql validate: rule set and error shapes differ per library",
+  schema: "T2 graphql schema: type system, directives, federation and resolver wiring differ fundamentally; manual rewrite required",
+  objectType: "T2 graphql object type: programmatic type construction has no SDL/code-first equivalent; manual rewrite required",
+  stringType: "T1 graphql string scalar: coercion/serialisation of non-string values differs per library",
+  nonNull: "T1 graphql non-null: null propagation and error paths differ per executor",
+  listType: "T1 graphql list: item nullability and iterable handling differ per executor",
+  execute: "T1 graphql execute: context, variable coercion, error format and async execution differ per library",
+  subscribe: "T2 graphql subscribe: subscription transport (WS/SSE) and async iterator model differ fundamentally; manual rewrite required",
+  start: "T2 apollo start: standalone HTTP server setup has no equivalent in execution libraries; manual rewrite required",
+  resolvers: "T2 graphql resolvers: resolver signature, context and parent/args shape differ fundamentally; manual rewrite required",
+  plugin: "T2 apollo plugin: server plugin lifecycle is Apollo-specific; manual rewrite required",
+  pubsub: "T2 yoga pubsub: in-memory pub/sub scaling and subscription delivery are library-specific; manual rewrite required",
+  maskedErrors: "T2 yoga masked errors: error masking policy is library-specific; manual rewrite required",
+  loaders: "T2 mercurius loaders: batched loader declaration is mercurius-specific; manual rewrite required",
+  subscription: "T2 mercurius subscription: pub/sub broker and transport are library-specific; manual rewrite required",
+  type: "T2 strawberry type: dataclass-based type definition has no SDL equivalent; manual rewrite required",
+  field: "T2 strawberry field: resolver/field declaration is code-first specific; manual rewrite required",
+  federation: "T2 strawberry federation: entity/key directive model is federation-specific; manual rewrite required",
+  queryType: "T2 ariadne query type: bindable resolver registration is ariadne-specific; manual rewrite required",
+  mutationType: "T2 ariadne mutation type: bindable resolver registration is ariadne-specific; manual rewrite required",
+  loadSchema: "T1 ariadne load schema: SDL file loading/globbing differs per library",
+  snakeCase: "T2 ariadne snake case: fallback resolver naming is ariadne-specific; manual rewrite required",
+});
+
+// Database drivers (below ORMs). Wire protocol, parameter binding
+// ($1 vs ? vs named), pooling, transaction isolation and type
+// mapping are T2 apart; only client/connect, query/execute,
+// transaction and close names bridge. mongodb is a document store:
+// find/insertOne have no SQL counterpart and stay unmapped against
+// SQL drivers. bettersqlite3/rusqlite are embedded and synchronous.
+defineGroup("dbdriver", [
+  M("pg", "typescript", ["pg"], {
+    entry: "Pool", client: "Client", connect: "pool.connect",
+    query: "pool.query", end: "pool.end", types: "types",
+  }),
+  M("mysql2", "typescript", ["mysql2/promise", "mysql2"], {
+    entry: "createPool", connect: "createConnection",
+    query: "pool.query", execute: "pool.execute", end: "pool.end",
+    format: "format",
+  }),
+  M("bettersqlite3", "typescript", ["better-sqlite3"], {
+    entry: "Database", prepare: "db.prepare", get: "stmt.get",
+    all: "stmt.all", run: "stmt.run", transaction: "db.transaction",
+    exec: "db.exec", pragma: "db.pragma", close: "db.close",
+  }),
+  M("mongodb", "typescript", ["mongodb"], {
+    entry: "MongoClient", connect: "client.connect",
+    collection: "db.collection", find: "collection.find",
+    insertOne: "collection.insertOne", updateOne: "collection.updateOne",
+    deleteOne: "collection.deleteOne", close: "client.close",
+    objectId: "ObjectId",
+  }),
+  M("psycopg", "python", ["psycopg"], {
+    entry: "psycopg.connect",
+    execute: "conn.execute", cursor: "conn.cursor",
+    commit: "conn.commit", rollback: "conn.rollback",
+    close: "conn.close", pipeline: "conn.pipeline",
+  }),
+  M("rusqlite", "rust", ["rusqlite"], {
+    entry: "Connection", connect: "Connection.open",
+    execute: "conn.execute", prepare: "conn.prepare",
+    queryRow: "conn.query_row", transaction: "conn.transaction",
+    close: "conn.close",
+  }),
+], {
+  entry: "T2 db driver entry: wire protocol, pooling, embedded vs server and credentials differ fundamentally; manual rewrite required",
+  client: "T2 db client: single-connection vs pool checkout semantics differ fundamentally; manual rewrite required",
+  connect: "T2 db connect: connection string, TLS, pooling and checkout/release differ fundamentally; manual rewrite required",
+  query: "T1 db query: parameter binding syntax, row shape and type mapping differ per driver",
+  end: "T1 db pool end: draining in-flight queries and idle-client handling differ per driver",
+  types: "T2 pg types: Postgres type-parser registry is driver-specific; manual rewrite required",
+  execute: "T1 db execute: prepared-statement vs simple-query protocol and parameter binding differ per driver",
+  format: "T2 mysql format: client-side SQL interpolation/escaping is mysql2-specific and unsafe to carry over; manual rewrite required",
+  prepare: "T1 db prepare: statement caching, parameter binding and lifetime differ per driver",
+  get: "T1 db get row: missing-row representation (undefined vs error) differs per driver",
+  all: "T1 db all rows: row shape, column naming and memory materialisation differ per driver",
+  run: "T1 db run: last-insert-id/changes reporting differs per driver",
+  transaction: "T2 db transaction: isolation, savepoints, nesting and retry-on-serialization differ fundamentally; manual rewrite required",
+  exec: "T1 db exec: multi-statement execution and error reporting differ per driver",
+  pragma: "T2 sqlite pragma: SQLite pragmas have no server-database equivalent; manual rewrite required",
+  close: "T1 db close: in-flight work draining and use-after-close errors differ per driver",
+  collection: "T2 mongodb collection: document collection has no SQL table equivalent; manual rewrite required",
+  find: "T2 mongodb find: filter document, cursor and projection model differ fundamentally from SQL; manual rewrite required",
+  insertOne: "T2 mongodb insertOne: document shape, _id generation and write concern differ fundamentally; manual rewrite required",
+  updateOne: "T2 mongodb updateOne: update operators and upsert semantics differ fundamentally; manual rewrite required",
+  deleteOne: "T2 mongodb deleteOne: filter matching and write concern differ fundamentally; manual rewrite required",
+  objectId: "T2 mongodb ObjectId: id generation/ordering has no SQL key equivalent; manual rewrite required",
+  cursor: "T1 db cursor: server-side vs client-side cursor, iteration and row factory differ per driver",
+  commit: "T1 db commit: autocommit defaults and transaction state after commit differ per driver",
+  rollback: "T1 db rollback: savepoint and aborted-transaction state differ per driver",
+  pipeline: "T2 psycopg pipeline: Postgres pipeline mode is driver-specific; manual rewrite required",
+  queryRow: "T1 db query_row: missing-row error and row mapping differ per driver",
+});
+
+// Mocking/test doubles. Hoisting, module registry interception,
+// network interception and strictness/verification models are T2
+// apart; only entry, mock/stub/spy, patch, verify and restore names
+// bridge. msw/nock intercept HTTP, they do not mock functions:
+// handler/server names stay unmapped against sinon/mockito.
+defineGroup("mocking", [
+  M("sinon", "typescript", ["sinon"], {
+    entry: "sinon", stub: "stub", spy: "spy", mock: "mock",
+    fake: "fake", restore: "restore", fakeTimers: "useFakeTimers",
+    sandbox: "createSandbox",
+  }),
+  M("msw", "typescript", ["msw", "msw/node"], {
+    entry: "setupServer", http: "http", response: "HttpResponse",
+    listen: "server.listen", close: "server.close",
+    resetHandlers: "server.resetHandlers", delay: "delay",
+  }),
+  M("nock", "typescript", ["nock"], {
+    entry: "nock", reply: "scope.reply", get: "scope.get",
+    cleanAll: "cleanAll", disableNetConnect: "disableNetConnect",
+    isDone: "scope.isDone",
+  }),
+  M("unittestmock", "python", ["unittest.mock"], {
+    entry: "unittest.mock", mock: "Mock", magicMock: "MagicMock",
+    patch: "patch", call: "call", assertCalled: "mock.assert_called_with",
+    createAutospec: "create_autospec", sentinel: "sentinel",
+  }),
+  M("mockito", "java", ["org.mockito.Mockito"], {
+    entry: "Mockito", mock: "Mockito.mock", spy: "Mockito.spy",
+    when: "Mockito.when", verify: "Mockito.verify",
+    any: "ArgumentMatchers.any", captor: "ArgumentCaptor.forClass",
+  }),
+  M("gomock", "go", ["go.uber.org/mock/gomock"], {
+    entry: "gomock", controller: "gomock.NewController",
+    expect: "mock.EXPECT", finish: "ctrl.Finish", any: "gomock.Any",
+    inOrder: "gomock.InOrder",
+  }),
+], {
+  entry: "T2 mocking entry: function doubles vs module interception vs HTTP interception differ fundamentally; manual rewrite required",
+  stub: "T1 mock stub: programmable behaviour, call recording and restore semantics differ per library",
+  spy: "T1 mock spy: call-through vs replacement and argument recording differ per library",
+  mock: "T1 mock object: strictness, auto-speccing and unexpected-call behaviour differ per library",
+  fake: "T1 sinon fake: fake callback/returns behaviour is sinon-shaped; review after rename",
+  restore: "T1 mock restore: what is restored (stubbed methods, timers, handlers) differs per library",
+  fakeTimers: "T2 fake timers: clock faking scope (Date, setTimeout, rAF) differs fundamentally; manual rewrite required",
+  sandbox: "T2 sinon sandbox: grouped fake/restore lifecycle is sinon-specific; manual rewrite required",
+  http: "T2 msw http: request handler declaration has no function-mock equivalent; manual rewrite required",
+  response: "T2 msw response: mocked HTTP response construction is msw-specific; manual rewrite required",
+  listen: "T2 msw listen: network interception startup and unhandled-request policy differ fundamentally; manual rewrite required",
+  close: "T1 mock close: interception teardown and pending-request handling differ per library",
+  resetHandlers: "T2 msw resetHandlers: runtime handler reset is msw-specific; manual rewrite required",
+  delay: "T1 msw delay: artificial latency units and real-timer interaction differ per library",
+  reply: "T2 nock reply: HTTP interceptor reply chain has no function-mock equivalent; manual rewrite required",
+  get: "T2 nock get: HTTP verb interceptor declaration is nock-specific; manual rewrite required",
+  cleanAll: "T1 nock cleanAll: interceptor cleanup scope differs per library",
+  disableNetConnect: "T2 nock disableNetConnect: real-network blocking policy is nock-specific; manual rewrite required",
+  isDone: "T1 nock isDone: pending-interceptor assertion semantics differ per library",
+  magicMock: "T2 MagicMock: magic-method support is Python-specific; manual rewrite required",
+  patch: "T2 mock patch: patch-target resolution (where looked up vs where defined) differs fundamentally; manual rewrite required",
+  call: "T1 mock call: expected-call representation and ordering assertions differ per library",
+  assertCalled: "T1 mock assert called: argument equality and call-count semantics differ per library",
+  createAutospec: "T2 autospec: signature-checked mock creation is Python-specific; manual rewrite required",
+  sentinel: "T2 sentinel: unique sentinel objects are unittest.mock-specific; manual rewrite required",
+  when: "T1 mockito when: stubbing strictness and argument matching differ per library",
+  verify: "T1 mock verify: verification mode, ordering and no-more-interactions semantics differ per library",
+  any: "T1 mock any matcher: type checking of the any-matcher differs per library",
+  captor: "T2 argument captor: captured-argument model is mockito-specific; manual rewrite required",
+  controller: "T2 gomock controller: generated mocks and controller lifecycle are gomock-specific; manual rewrite required",
+  expect: "T2 gomock EXPECT: generated EXPECT recorder has no handwritten-mock equivalent; manual rewrite required",
+  finish: "T1 gomock finish: expectation checking timing (deferred vs explicit) differs per library",
+  inOrder: "T1 mock inOrder: ordering constraint scope differs per library",
+});
+
+// Dependency injection. Registration models (decorators vs modules
+// vs providers dict vs codegen), scopes/lifetimes and resolution
+// errors are T2 apart; only container/entry, bind/register,
+// resolve/get, inject and singleton names bridge.
+defineGroup("di", [
+  M("inversify", "typescript", ["inversify"], {
+    entry: "Container", injectable: "injectable",
+    inject: "inject", bind: "container.bind", resolve: "container.get",
+    unbind: "container.unbind",
+  }),
+  M("tsyringe", "typescript", ["tsyringe"], {
+    entry: "container", injectable: "injectable",
+    inject: "inject", register: "container.register",
+    resolve: "container.resolve", singleton: "singleton",
+    autoInjectable: "autoInjectable",
+  }),
+  M("awilix", "typescript", ["awilix"], {
+    entry: "createContainer", register: "container.register",
+    resolve: "container.resolve", asClass: "asClass",
+    asFunction: "asFunction", asValue: "asValue", scope: "container.createScope",
+  }),
+  M("dependencyinjector", "python", ["dependency_injector"], {
+    entry: "containers.DeclarativeContainer",
+    factory: "providers.Factory", singleton: "providers.Singleton",
+    configuration: "providers.Configuration",
+    resource: "providers.Resource", wiring: "container.wire",
+  }),
+  M("guice", "java", ["com.google.inject.Guice"], {
+    entry: "Guice.createInjector", module: "AbstractModule",
+    inject: "Inject", resolve: "injector.getInstance",
+    bind: "binder.bind", singleton: "Singleton",
+  }),
+  M("phpdi", "php", ["DI\\ContainerBuilder", "php-di/php-di"], {
+    entry: "ContainerBuilder", resolve: "container.get",
+    autowire: "autowire", create: "create", definitions: "addDefinitions",
+  }),
+], {
+  entry: "T2 di entry: decorator vs module vs provider-dict vs builder registration differ fundamentally; manual rewrite required",
+  injectable: "T1 di injectable: metadata emission (reflect-metadata/decorators) and marking requirements differ per library",
+  inject: "T1 di inject: token/key resolution and optional/property injection differ per library",
+  bind: "T1 di bind: binding DSL, scope/lifetime and constant/provider variants differ per library",
+  resolve: "T1 di resolve: missing-binding errors, circular-dependency detection and scope differ per library",
+  unbind: "T2 inversify unbind: binding removal/snapshot model is inversify-specific; manual rewrite required",
+  register: "T1 di register: token, provider shape and lifetime options differ per library",
+  singleton: "T1 di singleton: singleton scope root (container vs injector vs process) differs per library",
+  autoInjectable: "T2 tsyringe autoInjectable: constructor auto-resolution is tsyringe-specific; manual rewrite required",
+  asClass: "T2 awilix asClass: resolver builder chain is awilix-specific; manual rewrite required",
+  asFunction: "T2 awilix asFunction: resolver builder chain is awilix-specific; manual rewrite required",
+  asValue: "T1 awilix asValue: value registration vs constant binding semantics differ per library",
+  scope: "T2 awilix scope: scoped container lifetime/disposal is awilix-specific; manual rewrite required",
+  factory: "T1 di factory provider: argument overriding and provider composition differ per library",
+  configuration: "T2 dependency-injector configuration: config provider/env loading is library-specific; manual rewrite required",
+  resource: "T2 dependency-injector resource: init/shutdown resource lifecycle is library-specific; manual rewrite required",
+  wiring: "T2 dependency-injector wiring: @inject wiring into modules is library-specific; manual rewrite required",
+  module: "T2 guice module: module configure/bind DSL has no decorator equivalent; manual rewrite required",
+  autowire: "T1 php-di autowire: autowiring heuristics and definition compilation differ per library",
+  create: "T1 php-di create: object-creation definition semantics differ per library",
+  definitions: "T2 php-di definitions: definition file/array format is php-di-specific; manual rewrite required",
+});
+
+// RPC frameworks. Transport (HTTP/JSON vs HTTP/2 protobuf vs
+// contract-first REST), schema/codegen and error models are T2
+// apart; only entry, router/procedure, client and server names
+// bridge. ts-rest is contract-first REST, not RPC: contract/client
+// bridge as signposts only.
+defineGroup("rpc", [
+  M("trpc", "typescript", ["@trpc/server", "@trpc/client"], {
+    entry: "initTRPC", router: "router", procedure: "publicProcedure",
+    client: "createTRPCProxyClient", input: "procedure.input",
+    query: "procedure.query", mutation: "procedure.mutation",
+    middleware: "middleware",
+  }),
+  M("orpc", "typescript", ["@orpc/server", "@orpc/client"], {
+    entry: "os", procedure: "os.handler", router: "os.router",
+    client: "createORPCClient", implement: "implement",
+    input: "os.input", output: "os.output",
+  }),
+  M("tsrest", "typescript", ["@ts-rest/core", "@ts-rest/express"], {
+    entry: "initContract",
+    client: "initClient", router: "contract.router",
+    endpoints: "createExpressEndpoints",
+  }),
+  M("grpcjs", "typescript", ["@grpc/grpc-js", "@grpc/proto-loader"], {
+    entry: "Server",
+    loadPackage: "loadPackageDefinition", credentials: "credentials",
+    clientConstructor: "makeClientConstructor",
+    status: "status",
+  }),
+  M("connectrpc", "typescript",
+    ["@connectrpc/connect", "@connectrpc/connect-node"], {
+    entry: "createClient",
+    transport: "createConnectTransport", error: "ConnectError",
+    routerTransport: "createRouterTransport", code: "Code",
+  }),
+  M("grpcio", "python", ["grpc"], {
+    entry: "grpc.server",
+    channel: "grpc.insecure_channel", secureChannel: "grpc.secure_channel",
+    credentials: "grpc.ssl_channel_credentials",
+    statusCode: "grpc.StatusCode",
+  }),
+], {
+  entry: "T2 rpc entry: transport, schema/codegen and error model differ fundamentally; manual rewrite required",
+  router: "T2 rpc router: procedure nesting, merging and path derivation differ fundamentally; manual rewrite required",
+  procedure: "T2 rpc procedure: input validation, middleware chain and handler signature differ fundamentally; manual rewrite required",
+  client: "T1 rpc client: proxy vs generated stub, batching and transport options differ per library",
+  input: "T1 rpc input: validator library and input coercion differ per framework",
+  query: "T1 trpc query: query vs mutation HTTP semantics/caching differ per framework",
+  mutation: "T1 trpc mutation: mutation invalidation and HTTP semantics differ per framework",
+  middleware: "T2 rpc middleware: context extension and next/opts shape differ fundamentally; manual rewrite required",
+  implement: "T2 orpc implement: contract implementation binding is orpc-specific; manual rewrite required",
+  output: "T1 orpc output: output validation/serialisation differs per framework",
+  endpoints: "T2 ts-rest endpoints: express endpoint wiring is ts-rest-specific; manual rewrite required",
+  loadPackage: "T2 grpc loadPackage: proto loading/codegen model is grpc-specific; manual rewrite required",
+  credentials: "T2 rpc credentials: TLS/channel credentials differ fundamentally; manual rewrite required",
+  clientConstructor: "T2 grpc clientConstructor: generated client constructor is grpc-specific; manual rewrite required",
+  status: "T1 grpc status: status-code vocabulary mapping differs per framework",
+  transport: "T2 connect transport: Connect/gRPC/gRPC-Web protocol selection is connect-specific; manual rewrite required",
+  error: "T1 rpc error: error code/details/metadata shape differs per framework",
+  routerTransport: "T2 connect routerTransport: in-process transport is connect-specific; manual rewrite required",
+  code: "T1 connect code: error-code vocabulary mapping differs per framework",
+  channel: "T2 grpc channel: channel options, load balancing and retry policy differ fundamentally; manual rewrite required",
+  secureChannel: "T2 grpc secureChannel: TLS credentials and authority override differ fundamentally; manual rewrite required",
+  statusCode: "T1 grpc statusCode: status-code vocabulary mapping differs per framework",
+});
+
+// Binary serialization. Wire format compatibility is never implied
+// by a rename: protobuf/avro need schemas, msgpack/cbor/bson are
+// schemaless but mutually unreadable, flatbuffers is zero-copy
+// builder-based. Only entry, encode/decode and schema names bridge.
+defineGroup("serialization", [
+  M("protobufjs", "typescript", ["protobufjs"], {
+    entry: "protobuf", root: "Root", load: "protobuf.load", lookupType: "root.lookupType",
+    encode: "message.encode", decode: "message.decode",
+    verify: "message.verify", create: "message.create",
+  }),
+  M("msgpack", "typescript", ["@msgpack/msgpack"], {
+    entry: "ExtensionCodec", encode: "encode", decode: "decode",
+    encoder: "Encoder", decoder: "Decoder",
+  }),
+  M("avrojs", "typescript", ["avro-js"], {
+    entry: "avro.Type", schema: "avro.parse", type: "Type",
+    encode: "type.toBuffer", decode: "type.fromBuffer",
+    isValid: "type.isValid",
+  }),
+  M("cborx", "typescript", ["cbor-x"], {
+    entry: "addExtension", encode: "encode", decode: "decode",
+    encoder: "Encoder", decoder: "Decoder",
+  }),
+  M("flatbuffers", "typescript", ["flatbuffers"], {
+    entry: "Builder", finish: "builder.finish",
+    byteBuffer: "ByteBuffer", createString: "builder.createString",
+  }),
+  M("bson", "typescript", ["bson"], {
+    entry: "BSON", encode: "serialize", decode: "deserialize",
+    objectId: "ObjectId", decimal128: "Decimal128", binary: "Binary",
+  }),
+], {
+  entry: "T2 serialization entry: wire formats are mutually unreadable and schema requirements differ fundamentally; manual rewrite required",
+  load: "T1 protobuf load: .proto loading, import resolution and keepCase options differ per library",
+  root: "T2 protobuf root: reflection namespace/schema loading is protobuf-specific; manual rewrite required",
+  lookupType: "T2 protobuf lookupType: schema type resolution is protobuf-specific; manual rewrite required",
+  encode: "T1 serialization encode: wire format, type mapping (dates, bigint, undefined) and options differ; output bytes are not interchangeable",
+  decode: "T1 serialization decode: type revival (dates, maps, bigint) and malformed-input errors differ per format",
+  verify: "T1 protobuf verify: message verification strictness differs per library",
+  create: "T1 protobuf create: default-field population differs per library",
+  encoder: "T1 serialization encoder: streaming/reuse and extension registration differ per library",
+  decoder: "T1 serialization decoder: streaming, partial-input and type-revival behaviour differ per library",
+  schema: "T2 avro schema: schema evolution/compatibility rules are avro-specific; manual rewrite required",
+  type: "T2 avro type: compiled schema type has no schemaless equivalent; manual rewrite required",
+  isValid: "T1 avro isValid: validation strictness and error detail differ per library",
+  finish: "T2 flatbuffers finish: root-table finalisation is flatbuffers-specific; manual rewrite required",
+  byteBuffer: "T2 flatbuffers ByteBuffer: zero-copy read buffer is flatbuffers-specific; manual rewrite required",
+  createString: "T2 flatbuffers createString: offset-based string creation is flatbuffers-specific; manual rewrite required",
+  objectId: "T2 bson ObjectId: MongoDB id type has no generic serialization equivalent; manual rewrite required",
+  decimal128: "T2 bson Decimal128: decimal128 representation is BSON-specific; manual rewrite required",
+  binary: "T1 bson Binary: binary subtype handling differs per format",
+});
+
+// Compression. Formats (gzip/zlib/deflate/brotli/LZ-string) are
+// not interchangeable by rename; streaming vs sync, dictionary and
+// window options are T1/T2. Only entry, compress/decompress and
+// gzip/deflate/inflate names bridge.
+defineGroup("compression", [
+  M("pako", "typescript", ["pako"], {
+    compress: "deflate", decompress: "inflate",
+    gzip: "gzip", ungzip: "ungzip", deflateRaw: "deflateRaw",
+    inflateRaw: "inflateRaw", deflater: "Deflate", inflater: "Inflate",
+  }),
+  M("fflate", "typescript", ["fflate"], {
+    compress: "gzipSync", decompress: "gunzipSync",
+    zlib: "zlibSync", unzlib: "unzlibSync", deflate: "deflateSync",
+    inflate: "inflateSync", zip: "zipSync", unzip: "unzipSync",
+  }),
+  M("lzstring", "typescript", ["lz-string"], {
+    compress: "compress", decompress: "decompress",
+    compressBase64: "compressToBase64",
+    decompressBase64: "decompressFromBase64",
+    compressUri: "compressToEncodedURIComponent",
+    decompressUri: "decompressFromEncodedURIComponent",
+  }),
+  M("nodezlib", "typescript", ["node:zlib"], {
+    compress: "gzipSync", decompress: "gunzipSync",
+    deflate: "deflateSync", inflate: "inflateSync",
+    brotliCompress: "brotliCompressSync",
+    brotliDecompress: "brotliDecompressSync", createGzip: "createGzip",
+  }),
+  M("zlibpy", "python", ["zlib"], {
+    compress: "zlib.compress",
+    decompress: "zlib.decompress", compressObj: "zlib.compressobj",
+    decompressObj: "zlib.decompressobj", crc32: "zlib.crc32",
+    adler32: "zlib.adler32",
+  }),
+  M("flate2", "rust", ["flate2"], {
+    compress: "GzEncoder", decompress: "GzDecoder",
+    zlibEncoder: "ZlibEncoder", deflateEncoder: "DeflateEncoder",
+    compression: "Compression",
+  }),
+], {
+  compress: "T1 compression compress: format, level scale, dictionary and sync-vs-streaming differ per library; output bytes differ",
+  decompress: "T1 compression decompress: format detection, trailing-data and corrupt-input errors differ per library",
+  gzip: "T1 gzip: header fields (mtime, filename) and level scale differ per library",
+  ungzip: "T1 gunzip: multi-member gzip handling differs per library",
+  deflateRaw: "T1 deflateRaw: raw deflate window/dictionary handling differs per library",
+  inflateRaw: "T1 inflateRaw: raw inflate window/dictionary handling differs per library",
+  deflater: "T2 pako Deflate: streaming chunk/flush model is pako-specific; manual rewrite required",
+  inflater: "T2 pako Inflate: streaming chunk/flush model is pako-specific; manual rewrite required",
+  zlib: "T1 zlib format: wrapper/checksum handling differs per library",
+  unzlib: "T1 unzlib: wrapper/checksum validation differs per library",
+  deflate: "T1 deflate: zlib-wrapper vs raw distinction and level scale differ per library",
+  inflate: "T1 inflate: zlib-wrapper vs raw distinction and dictionary handling differ per library",
+  zip: "T2 fflate zip: archive container (entries, timestamps) has no single-stream equivalent; manual rewrite required",
+  unzip: "T2 fflate unzip: archive extraction/filtering is library-specific; manual rewrite required",
+  compressBase64: "T2 lz-string base64: LZ-string encoding is not gzip/deflate; manual rewrite required",
+  decompressBase64: "T2 lz-string base64 decode: LZ-string encoding is not gzip/deflate; manual rewrite required",
+  compressUri: "T2 lz-string URI: URI-safe LZ encoding is library-specific; manual rewrite required",
+  decompressUri: "T2 lz-string URI decode: URI-safe LZ encoding is library-specific; manual rewrite required",
+  brotliCompress: "T1 brotli compress: quality/window/mode options differ per library",
+  brotliDecompress: "T1 brotli decompress: streaming and corrupt-input errors differ per library",
+  createGzip: "T2 node createGzip: Node stream transform lifecycle has no sync equivalent; manual rewrite required",
+  compressObj: "T2 zlib compressobj: incremental compression object/flush semantics are Python-specific; manual rewrite required",
+  decompressObj: "T2 zlib decompressobj: incremental decompression/unused-data semantics are Python-specific; manual rewrite required",
+  crc32: "T1 crc32: signedness of the returned checksum differs per library",
+  adler32: "T1 adler32: signedness of the returned checksum differs per library",
+  zlibEncoder: "T2 flate2 ZlibEncoder: writer-ownership/flush model is Rust-specific; manual rewrite required",
+  deflateEncoder: "T2 flate2 DeflateEncoder: writer-ownership/flush model is Rust-specific; manual rewrite required",
+  compression: "T1 flate2 Compression: level scale mapping differs per library",
+});
+
+// Decimal/money arithmetic. Precision/rounding modes, exponent
+// handling and currency allocation are T1/T2; identity names
+// (Decimal, plus, toFixed) are same spelling, not equivalence.
+// dinero/currencyjs are money (minor units, currency), the rest
+// are arbitrary-precision decimals: entry bridges as signpost.
+defineGroup("decimal", [
+  M("decimaljs", "typescript", ["decimal.js"], {
+    entry: "Decimal", add: "d.plus", subtract: "d.minus",
+    multiply: "d.times", divide: "d.dividedBy", toFixed: "d.toFixed",
+    sqrt: "d.sqrt", setConfig: "Decimal.set",
+  }),
+  M("bignumberjs", "typescript", ["bignumber.js"], {
+    entry: "BigNumber", add: "n.plus", subtract: "n.minus",
+    multiply: "n.multipliedBy", divide: "n.dividedBy",
+    toFixed: "n.toFixed", sqrt: "n.sqrt", config: "BigNumber.config",
+  }),
+  M("bigjs", "typescript", ["big.js"], {
+    entry: "Big", add: "n.plus", subtract: "n.minus",
+    multiply: "n.times", divide: "n.div", toFixed: "n.toFixed",
+    sqrt: "n.sqrt",
+  }),
+  M("dinero", "typescript", ["dinero.js"], {
+    entry: "dinero", add: "add", subtract: "subtract",
+    multiply: "multiply", allocate: "allocate",
+    toDecimal: "toDecimal", currency: "USD",
+  }),
+  M("currencyjs", "typescript", ["currency.js"], {
+    entry: "currency", add: "c.add", subtract: "c.subtract",
+    multiply: "c.multiply", divide: "c.divide", format: "c.format",
+    distribute: "c.distribute",
+  }),
+  M("pydecimal", "python", ["decimal"], {
+    entry: "Decimal", quantize: "d.quantize",
+    getContext: "getcontext", localContext: "localcontext",
+    sqrt: "d.sqrt",
+  }),
+], {
+  entry: "T2 decimal entry: arbitrary-precision decimal vs money-in-minor-units models differ fundamentally; manual rewrite required",
+  add: "T1 decimal add: precision, rounding and exponent handling differ per library",
+  subtract: "T1 decimal subtract: precision, rounding and exponent handling differ per library",
+  multiply: "T1 decimal multiply: precision/rounding of the product differs per library",
+  divide: "T1 decimal divide: division precision and rounding mode differ per library; results can differ in last digits",
+  toFixed: "T1 decimal toFixed: rounding mode and exponent notation thresholds differ per library",
+  sqrt: "T1 decimal sqrt: precision and rounding of irrational results differ per library",
+  setConfig: "T2 Decimal.set: global precision/rounding config is decimal.js-specific; manual rewrite required",
+  config: "T2 BigNumber.config: global config (decimal places, rounding) is bignumber.js-specific; manual rewrite required",
+  allocate: "T2 dinero allocate: remainder distribution across ratios is money-specific; manual rewrite required",
+  toDecimal: "T1 dinero toDecimal: scale/formatting of the decimal string differs per library",
+  currency: "T2 dinero currency: currency object (code, base, exponent) is dinero-specific; manual rewrite required",
+  format: "T1 currency format: symbol placement, grouping and negative formatting differ per library",
+  distribute: "T2 currency distribute: penny distribution remainder handling is money-specific; manual rewrite required",
+  quantize: "T2 pydecimal quantize: exponent quantisation with context traps is Python-specific; manual rewrite required",
+  getContext: "T2 pydecimal getcontext: thread context/precision/traps are Python-specific; manual rewrite required",
+  localContext: "T2 pydecimal localcontext: context manager scoping is Python-specific; manual rewrite required",
 });

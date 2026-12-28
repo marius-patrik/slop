@@ -18,7 +18,7 @@ machine-model subsets. Taxonomy registry
 knows **455 formats** (`list --all`, docs/TAXONOMY.md): 0 registered-but-
 unimplemented — every known format has a subset preset; native-only
 constructs refuse T2 per-preset, never fake-translated.
-**434 framework/lib presets, 4156 ordered pair mappings** (56 category concept tables incl. logging/storage/sms/analytics/errortracking/pdf/image/templating/llm/vectordb/messaging/editor/spreadsheet/hashing, docs/FRAMEWORKS.md) with alias rename maps; unmapped names stay verbatim, reported T1. T0 exact /
+**498 framework/lib presets, 4552 ordered pair mappings** (64 category concept tables incl. graphql/dbdriver/mocking/di/rpc/serialization/compression/decimal, docs/FRAMEWORKS.md) with alias rename maps; unmapped names stay verbatim, reported T1. T0 exact /
 T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
 differential verify; missing toolchain = skipped and named (docs/VERIFY.md).
 Deepened subsets (MEGACOOK track C): IR now carries class/try/throw/new/
@@ -54,7 +54,7 @@ incremental, `EjectImportRef`).
 
 ## Docs
 
-- [Frameworks](docs/FRAMEWORKS.md) — 434 presets, 4156 pair mappings, concept-table derivation
+- [Frameworks](docs/FRAMEWORKS.md) — 498 presets, 4552 pair mappings, concept-table derivation
 - [Alignment index](docs/slop-alignment-index.md) — index, ADR approval order, contradictions resolved
 - [PRD](docs/slop-prd.md)
 - [Contracts](docs/slop-contracts.md) — exact schemas, normative for shapes

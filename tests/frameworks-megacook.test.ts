@@ -16,12 +16,12 @@ const aliasMsgs = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/alias").map((e) => e.message);
 
 describe("megacook registry", () => {
-  test("434 base + 4156 pairs; every category pair exists, alias-bearing", () => {
+  test("498 base + 4552 pairs; every category pair exists, alias-bearing", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(434); // was 317 before megacook7
-    expect(pairs.length).toBe(4156); // was 3094
+    expect(base.length).toBe(498); // was 317 before megacook7
+    expect(pairs.length).toBe(4552); // was 3094
     const ids = new Set(all.map((f) => f.id));
     let derived = 0;
     for (const members of Object.values(FRAMEWORK_GROUPS))
@@ -33,7 +33,7 @@ describe("megacook registry", () => {
     // 42+20+420+272+132+6+56+6+6+30+12 category pairs, cypress<->
     // playwright counted in both testing and e2e; the rest of the 1016
     // are hand pairs outside the categories (zod, lodash, ...).
-    expect(derived).toBe(4158); // 4156 unique + cypress<->playwright in testing+e2e
+    expect(derived).toBe(4554); // 4552 unique + cypress<->playwright in testing+e2e
     for (const p of pairs) {
       expect(Object.keys(p.imports).length).toBeGreaterThan(0);
       expect(Object.keys(p.aliases ?? {}).length).toBeGreaterThan(0);

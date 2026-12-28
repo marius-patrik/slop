@@ -19,13 +19,13 @@ const notes = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/note").map((e) => e.message);
 
 describe("megacook3 registry", () => {
-  test("434 base + 4156 pairs = 4590; every category pair alias+notes bearing", () => {
+  test("498 base + 4552 pairs = 5050; every category pair alias+notes bearing", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(434); // was 317 before megacook7
-    expect(pairs.length).toBe(4156); // was 3094 before megacook7
-    expect(all.length).toBe(4590);
+    expect(base.length).toBe(498); // was 317 before megacook7
+    expect(pairs.length).toBe(4552); // was 3094 before megacook7
+    expect(all.length).toBe(5050);
     const ids = new Set(all.map((f) => f.id));
     let derived = 0;
     for (const members of Object.values(FRAMEWORK_GROUPS))
@@ -34,11 +34,11 @@ describe("megacook3 registry", () => {
         derived++;
         expect(ids.has(`fw/${a}->${b}`)).toBe(true);
       }
-    // Category pairs sum to 4158; cypress<->playwright counted in both
+    // Category pairs sum to 4554; cypress<->playwright counted in both
     // testing and e2e, and every former hand pair (zod/valibot, lodash,
     // axios/requests/httpx, polars/pandas, click/typer, moment/dayjs)
-    // now lives inside a category, so 4158 - 2 = 4156 exactly.
-    expect(derived).toBe(4158);
+    // now lives inside a category, so 4554 - 2 = 4552 exactly.
+    expect(derived).toBe(4554);
     for (const p of pairs) {
       expect(Object.keys(p.imports).length).toBeGreaterThan(0);
       expect(Object.keys(p.aliases ?? {}).length).toBeGreaterThan(0);
@@ -47,14 +47,16 @@ describe("megacook3 registry", () => {
     }
     expect(Object.keys(FRAMEWORK_GROUPS).sort()).toEqual([
       "analytics", "animation", "auth", "backend", "build", "cache",
-      "charts", "cli", "cron", "css-in-js", "css-preprocessor",
-      "css-utility", "csv", "data", "dates", "e2e", "editor", "email",
+      "charts", "cli", "compression", "cron", "css-in-js",
+      "css-preprocessor", "css-utility", "csv", "data", "dates",
+      "dbdriver", "decimal", "di", "e2e", "editor", "email",
       "errortracking", "featureflags", "forms", "frontend", "graphics",
-      "hashing", "http", "i18n", "idgen", "image", "jwt", "llm",
-      "logging", "maps", "markdown", "messaging", "meta", "ml", "mobile",
-      "orm", "payments", "pdf", "query", "queue", "realtime", "routing",
-      "search", "sms", "spreadsheet", "state", "storage", "templating",
-      "terminalui", "testing", "ui", "utility", "validation", "vectordb",
+      "graphql", "hashing", "http", "i18n", "idgen", "image", "jwt",
+      "llm", "logging", "maps", "markdown", "messaging", "meta", "ml",
+      "mobile", "mocking", "orm", "payments", "pdf", "query", "queue",
+      "realtime", "routing", "rpc", "search", "serialization", "sms",
+      "spreadsheet", "state", "storage", "templating", "terminalui",
+      "testing", "ui", "utility", "validation", "vectordb",
     ]);
     expect(FRAMEWORK_GROUPS.frontend!.length).toBe(12);
     expect(FRAMEWORK_GROUPS.backend!.length).toBe(30);
