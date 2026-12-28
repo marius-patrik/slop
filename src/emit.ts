@@ -19,6 +19,8 @@ export function exprStr(e: Expr, o: {
   newExpr?: (e: Extract<Expr, { kind: "new" }>, self: (e: Expr) => string) => string;
   /** render a type (for new X<T>); default: named types only */
   typeStr?: (t: Type) => string;
+  /** custom binary rendering; return undefined for default */
+  binary?: (e: Extract<Expr, { kind: "binary" }>, self: (e: Expr) => string) => string | undefined;
 }): string {
   const self = (x: Expr): string => exprStr(x, o);
   switch (e.kind) {
@@ -31,6 +33,8 @@ export function exprStr(e: Expr, o: {
     case "array": return `[${e.items.map(self).join(", ")}]`;
     case "map": return o.mapLit(e.entries, self);
     case "binary": {
+      const custom = o.binary?.(e, self);
+      if (custom !== undefined) return custom;
       if (e.op === "+=" || e.op === "-=") return `${self(e.left)} ${e.op} ${self(e.right)}`;
       const op = o.op?.[e.op] ?? e.op;
       return `(${self(e.left)} ${op} ${self(e.right)})`;

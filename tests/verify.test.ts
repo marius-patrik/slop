@@ -221,7 +221,7 @@ describe("verifyTranslation", () => {
   });
 
   test("T2 translation: refused as data, no code", async () => {
-    const r = await verifyTranslation("print(7 // 2)\n", "python", "typescript");
+    const r = await verifyTranslation("<p>{{ x }}</p>", "jinja", "python"); // template->code refuses
     expect(r.status).toBe("refused");
     expect(r.code).toBe("");
     expect(r.report?.refused).toBe(true);

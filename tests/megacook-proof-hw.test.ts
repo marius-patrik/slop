@@ -210,7 +210,8 @@ describe("megacook proof/hw/chain presets", () => {
       const p = getPreset(lookup);
       expect(p.id, lookup).toBe(id);
       expect(p.extensions, id).toContain(ext);
-      expect(getPreset(ext).id, `.${ext}`).toBe(id);
+      if (id !== "lang/k-framework") // .k shared with K language; name wins
+        expect(getPreset(ext).id, `.${ext}`).toBe(id);
       for (const k of ["intOverflow", "division", "truthiness", "null",
         "string", "async", "memory"] as const)
         expect(p.semantics[k], `${id} ${k}`).toBeTruthy();
