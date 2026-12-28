@@ -815,7 +815,7 @@ function expr(e: Expr, losses: Losses): string {
           case "some": return `array_any(${obj}, ${args[0]})`;
           case "every": return `array_all(${obj}, ${args[0]})`;
           case "forEach": return `array_walk(${obj}, ${args[0]})`;
-          case "getOrDefault": return e.args.length > 1 ? `(${obj}[${args[0]}] ?? ${args[1]})` : `${obj}[${args[0]}]`;
+          case "getOrDefault": return e.args.length > 1 ? `(array_key_exists(${args[0]}, ${obj}) ? ${obj}[${args[0]}] : ${args[1]})` : `${obj}[${args[0]}]`;
           case "keys": return `array_keys(${obj})`;
           case "values": return `array_values(${obj})`;
           case "items": case "entries": losses.t1("php/items", "items() emitted as the array itself; foreach gives key => value"); return obj;
