@@ -6,6 +6,8 @@ slop knows **422 formats by name**: 112 implemented presets,
 2 spec-driven presets, 308 registered-but-unimplemented.
 slop knows **422 formats by name**: 131 implemented presets,
 2 spec-driven presets, 289 registered-but-unimplemented.
+slop knows **422 formats by name**: 114 implemented presets,
+2 spec-driven presets, 306 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -213,12 +215,12 @@ Reported, not resolved. `.ext — claimants`:
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
 | rescript | ReScript | implemented | lang/rescript | .res .resi | functional |
-| abap | ABAP | registered | — | .abap | imperative/business |
-| actionscript | ActionScript | registered | — | .as | object-oriented |
+| abap | ABAP | implemented | lang/abap | .abap | imperative/business |
+| actionscript | ActionScript | implemented | lang/actionscript | .as | object-oriented |
 | ada | Ada | implemented | lang/ada | .adb .ads | imperative/concurrent |
 | algol | ALGOL | registered | — | .alg .a68 | imperative |
 | angelscript | AngelScript | registered | — | .as | imperative/embeddable |
-| apex | Apex | registered | — | .cls .trigger | object-oriented/business |
+| apex | Apex | implemented | lang/apex | .cls .trigger | object-oriented/business |
 | applescript | AppleScript | registered | — | .applescript .scpt | scripting |
 | assembly | Assembly | registered | — | .asm .s | imperative/low-level |
 | ats | ATS | registered | — | .dats .sats | functional/dependent-types |
@@ -228,22 +230,22 @@ Reported, not resolved. `.ext — claimants`:
 | bend | Bend | registered | — | .bend | functional/parallel |
 | bqn | BQN | registered | — | .bqn | array/tacit |
 | c3 | C3 | registered | — | .c3 | imperative/systems |
-| carbon | Carbon | registered | — | .carbon | imperative/systems |
+| carbon | Carbon | implemented | lang/carbon | .carbon | imperative/systems |
 | carp | Carp | registered | — | .carp | functional/lisp |
 | ceylon | Ceylon | registered | — | .ceylon | object-oriented |
-| chapel | Chapel | registered | — | .chpl | parallel |
+| chapel | Chapel | implemented | lang/chapel | .chpl | parallel |
 | clarion | Clarion | registered | — | .clw | imperative/business |
 | clojure | Clojure | implemented | lang/clojure | .clj .cljc | functional/lisp |
 | clojurescript | ClojureScript | registered | — | .cljs | functional/lisp |
 | cobol | COBOL | implemented | lang/cobol | .cob .cbl | imperative/business |
-| coffeescript | CoffeeScript | registered | — | .coffee | multi-paradigm |
+| coffeescript | CoffeeScript | implemented | lang/coffeescript | .coffee | multi-paradigm |
 | common-lisp | Common Lisp | implemented | lang/common-lisp | .lisp .cl | multi-paradigm/lisp |
 | cone | Cone | registered | — | .cone | imperative/systems |
 | crystal | Crystal | implemented | lang/crystal | .cr | object-oriented |
 | cyclone | Cyclone | registered | — | .cyc | imperative/safe-c |
 | d | D | implemented | lang/d | .d | multi-paradigm/systems |
 | dbase | dBASE | registered | — | .prg .dbf | imperative/database |
-| delphi | Delphi / Object Pascal | registered | — | .pas .dpr | object-oriented |
+| delphi | Delphi / Object Pascal | implemented | lang/delphi | .pas .dpr | object-oriented |
 | dylan | Dylan | registered | — | .dylan .lid | object-oriented/functional |
 | eiffel | Eiffel | registered | — | .e | object-oriented/contracts |
 | elm | Elm | implemented | lang/elm | .elm | functional/web |
@@ -260,19 +262,19 @@ Reported, not resolved. `.ext — claimants`:
 | groovy | Groovy | implemented | lang/groovy | .groovy .gvy | object-oriented/scripting |
 | hack | Hack | registered | — | .hack .hh | object-oriented/web |
 | harbour | Harbour | registered | — | .prg .hb | imperative/business |
-| haxe | Haxe | registered | — | .hx | object-oriented |
+| haxe | Haxe | implemented | lang/haxe | .hx | object-oriented |
 | holyc | HolyC | registered | — | .hc | imperative/systems |
 | hy | Hy | registered | — | .hy | functional/lisp |
 | inko | Inko | registered | — | .inko | object-oriented/concurrent |
 | io | Io | registered | — | .io | object-oriented/prototype |
 | j | J | registered | — | .j .ijt | array/tacit |
-| jakt | Jakt | registered | — | .jakt | imperative/systems |
+| jakt | Jakt | implemented | lang/jakt | .jakt | imperative/systems |
 | janet | Janet | registered | — | .janet | functional/lisp |
 | k | K | registered | — | .k | array/tacit |
 | kap | Kap | registered | — | .kap | array |
 | koka | Koka | registered | — | .kk | functional/effects |
 | livecode | LiveCode | registered | — | .livecode | scripting |
-| livescript | LiveScript | registered | — | .ls | functional |
+| livescript | LiveScript | implemented | lang/livescript | .ls | functional |
 | lobster | Lobster | registered | — | .lobster | imperative/game |
 | logo | Logo | registered | — | .lgo | functional/educational |
 | llvm-ir | LLVM IR | registered | — | .ll | imperative/low-level |
@@ -281,7 +283,7 @@ Reported, not resolved. `.ext — claimants`:
 | mlir | MLIR | registered | — | .mlir | imperative/compiler-ir |
 | modula-2 | Modula-2 | registered | — | .mod .def | imperative/modular |
 | modula-3 | Modula-3 | registered | — | .m3 .i3 | imperative/modular |
-| mojo | Mojo | registered | — | .mojo | imperative/scientific |
+| mojo | Mojo | implemented | lang/mojo | .mojo | imperative/scientific |
 | moonscript | MoonScript | registered | — | .moon | object-oriented/scripting |
 | mumps | MUMPS / M | registered | — | .m .cos | imperative/database |
 | nemerle | Nemerle | registered | — | .n | multi-paradigm |
@@ -289,7 +291,7 @@ Reported, not resolved. `.ext — claimants`:
 | oberon | Oberon | registered | — | .ob .lim | imperative/modular |
 | objective-c | Objective-C | implemented | lang/objective-c | .m .mm .h | object-oriented |
 | objective-cpp | Objective-C++ | registered | — | .mm | object-oriented |
-| odin | Odin | registered | — | .odin | imperative/systems |
+| odin | Odin | implemented | lang/odin | .odin | imperative/systems |
 | onyx | Onyx | registered | — | .onyx | imperative/systems |
 | pascal | Pascal | implemented | lang/pascal | .pas .pp | imperative |
 | pike | Pike | registered | — | .pike .pmod | object-oriented/scripting |
@@ -311,10 +313,10 @@ Reported, not resolved. `.ext — claimants`:
 | self | Self | registered | — | .self | object-oriented/prototype |
 | shen | Shen | registered | — | .shen | functional/lisp |
 | simula | Simula | registered | — | .sim | object-oriented |
-| sml | Standard ML | registered | — | .sml | functional |
+| sml | Standard ML | implemented | lang/sml | .sml | functional |
 | snobol | SNOBOL | registered | — | .sno | imperative/string |
 | supercollider | SuperCollider | registered | — | .sc .scd | object-oriented/audio |
-| tcl | Tcl | registered | — | .tcl | scripting |
+| tcl | Tcl | implemented | lang/tcl | .tcl | scripting |
 | terra | Terra | registered | — | .t | imperative/systems |
 | uiua | Uiua | registered | — | .ua | array/tacit |
 | unison | Unison | registered | — | .u | functional |
@@ -357,21 +359,21 @@ Reported, not resolved. `.ext — claimants`:
 | spir-v | SPIR-V | registered | — | .spv | imperative/low-level |
 | wgsl | WGSL | implemented | lang/wgsl | .wgsl | imperative/shader |
 | aiken | Aiken | registered | — | .ak | functional/smart-contract |
-| cadence | Cadence | registered | — | .cdc | object-oriented/smart-contract |
+| cadence | Cadence | implemented | lang/cadence | .cdc | object-oriented/smart-contract |
 | cairo | Cairo | implemented | lang/cairo | .cairo | imperative/smart-contract |
-| clarity | Clarity | registered | — | .clar | functional/smart-contract |
+| clarity | Clarity | implemented | lang/clarity | .clar | functional/smart-contract |
 | fe | Fe | registered | — | .fe | imperative/smart-contract |
-| func | FunC | registered | — | .fc .func | imperative/smart-contract |
+| func | FunC | implemented | lang/func | .fc .func | imperative/smart-contract |
 | huff | Huff | registered | — | .huff | imperative/smart-contract |
-| leo | Leo | registered | — | .leo | imperative/smart-contract |
+| leo | Leo | implemented | lang/leo | .leo | imperative/smart-contract |
 | michelson | Michelson | registered | — | .tz | stack/smart-contract |
 | move | Move | implemented | lang/move | .move | imperative/smart-contract |
-| noir | Noir | registered | — | .nr | imperative/smart-contract |
-| pact | Pact | registered | — | .pact | functional/smart-contract |
+| noir | Noir | implemented | lang/noir | .nr | imperative/smart-contract |
+| pact | Pact | implemented | lang/pact | .pact | functional/smart-contract |
 | scilla | Scilla | registered | — | .scilla | functional/smart-contract |
 | solidity | Solidity | implemented | lang/solidity | .sol | object-oriented/smart-contract |
-| tact | Tact | registered | — | .tact | object-oriented/smart-contract |
-| vyper | Vyper | registered | — | .vy | imperative/smart-contract |
+| tact | Tact | implemented | lang/tact | .tact | object-oriented/smart-contract |
+| vyper | Vyper | implemented | lang/vyper | .vy | imperative/smart-contract |
 | yul | Yul | registered | — | .yul | imperative/smart-contract |
 | choicescript | ChoiceScript | registered | — | — | narrative |
 | dialog | Dialog | registered | — | .dg | logic/interactive-fiction |
@@ -546,7 +548,7 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| awk | AWK | registered | — | .awk | pattern-action |
+| awk | AWK | implemented | lang/awk | .awk | pattern-action |
 | bash | Bash | implemented | lang/bash | .sh .bash | imperative |
 | batch | Batch / cmd.exe | registered | — | .bat .cmd | imperative |
 | elvish | Elvish | implemented | lang/elvish | .elv | imperative/structured |
