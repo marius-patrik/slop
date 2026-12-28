@@ -4239,7 +4239,143 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
     flushDecls();
     return blocks;
   };
-  return parseBlocks(false);
+  const top = parseBlocks(false);
+  if (lang !== "scss") return top;
+  // ---- SCSS mixin/include/extend expansion (same-file, honest subset)
+  type Mixin = { params: { name: string; def?: string }[]; body: DocBlock[] };
+  const mixins = new Map<string, Mixin>();
+  const vars = new Map<string, string>();
+  for (const b of top) {
+    if (b.kind === "var") vars.set(b.name, b.value);
+    if (b.kind === "raw") {
+      const mm = /^@mixin\s+([\w-]+)\s*(?:\(([^)]*)\))?\s*\{([\s\S]*)\}$/
+        .exec(b.source.trim());
+      if (mm) {
+        const params = (mm[2] ?? "").split(",").map((x) => x.trim())
+          .filter(Boolean).map((x) => {
+            const pm = /^\$([\w-]+)\s*(?::\s*([\s\S]+))?$/.exec(x);
+            return { name: pm?.[1] ?? x, def: pm?.[2]?.trim() };
+          });
+        mixins.set(mm[1]!, { params,
+          body: liftStylesheet(mm[3]!, "scss", losses) });
+      }
+    }
+  }
+  const subst = (text: string, bindings: Map<string, string>): string =>
+    text.replace(/\$([\w-]+)/g, (whole, name: string) =>
+      bindings.get(name) ?? whole)
+      .replace(/#\{\s*\$([\w-]+)\s*\}/g, (whole, name: string) =>
+        bindings.get(name) ?? vars.get(name) ?? whole);
+  const expandBlocks = (blocks: DocBlock[],
+      bindings: Map<string, string>, content: DocBlock[]): DocBlock[] => {
+    const out: DocBlock[] = [];
+    for (const b of blocks) {
+      if (b.kind === "raw") {
+        const inc = /^@include\s+([\w-]+)\s*(?:\(([^)]*)\))?\s*;$/
+          .exec(b.source.trim());
+        if (inc && mixins.has(inc[1]!)) {
+          const mixin = mixins.get(inc[1]!)!;
+          const args = (inc[2] ?? "").split(",").map((x) => x.trim())
+            .filter(Boolean);
+          const local = new Map(bindings);
+          mixin.params.forEach((param, idx) => {
+            const named = args.find((a) =>
+              a.startsWith(`$${param.name}:`));
+            const value = named
+              ? named.slice(param.name.length + 2).trim()
+              : args[idx] && !/^\$[\w-]+:/.test(args[idx]!)
+                ? args[idx] : param.def;
+            if (value !== undefined) local.set(param.name, subst(value, bindings));
+          });
+          losses.t1("scss/include",
+            `@include ${inc[1]} expanded from same-file @mixin`);
+          out.push(...expandBlocks(mixin.body, local, content));
+          continue;
+        }
+        if (/^@content\s*;?$/.test(b.source.trim())) {
+          out.push(...content);
+          continue;
+        }
+        out.push(b);
+        continue;
+      }
+      if (b.kind === "rule") {
+        const inc = /^@include\s+([\w-]+)\s*(?:\(([^)]*)\))?$/
+          .exec(b.selector.trim());
+        if (inc && mixins.has(inc[1]!)) {
+          const mixin = mixins.get(inc[1]!)!;
+          const args = (inc[2] ?? "").split(",").map((x) => x.trim())
+            .filter(Boolean);
+          const local = new Map(bindings);
+          mixin.params.forEach((param, idx) => {
+            const value = args[idx] ?? param.def;
+            if (value !== undefined) local.set(param.name, subst(value, bindings));
+          });
+          losses.t1("scss/include",
+            `@include ${inc[1]} expanded from same-file @mixin`);
+          out.push(...expandBlocks(mixin.body, local,
+            expandBlocks(b.children ?? [], bindings, content)));
+          continue;
+        }
+        out.push({ ...b,
+          selector: subst(b.selector, bindings),
+          declarations: b.declarations.map((d) => ({
+            prop: d.prop, value: subst(d.value, bindings) })),
+          children: b.children
+            ? expandBlocks(b.children, bindings, content) : undefined });
+        continue;
+      }
+      out.push(b);
+    }
+    return out;
+  };
+  const usedMixins = new Set<string>();
+  const scanIncludes = (blocks: DocBlock[]) => {
+    for (const b of blocks) {
+      if (b.kind === "raw") {
+        const inc = /^@include\s+([\w-]+)/.exec(b.source.trim());
+        if (inc) usedMixins.add(inc[1]!);
+      }
+      if (b.kind === "rule") {
+        const inc = /^@include\s+([\w-]+)/.exec(b.selector.trim());
+        if (inc) usedMixins.add(inc[1]!);
+        if (b.children) scanIncludes(b.children);
+      }
+    }
+  };
+  scanIncludes(top);
+  let expanded = expandBlocks(top.filter((b) => {
+    if (b.kind !== "raw") return true;
+    const mm = /^@mixin\s+([\w-]+)/.exec(b.source.trim());
+    return !(mm && usedMixins.has(mm[1]!));
+  }), new Map(), []);
+  if ([...usedMixins].some((name) => mixins.has(name)))
+    losses.t1("scss/mixin",
+      "@mixin definitions expanded at @include sites and dropped");
+  // @extend of a simple same-file selector: copy declarations
+  const ruleBySelector = new Map<string, Extract<DocBlock, { kind: "rule" }>>();
+  for (const b of expanded)
+    if (b.kind === "rule" && !b.selector.includes(","))
+      ruleBySelector.set(b.selector.trim(), b);
+  const applyExtend = (blocks: DocBlock[]): DocBlock[] => blocks.map((b) => {
+    if (b.kind !== "rule") return b;
+    const children: DocBlock[] = [];
+    let declarations = [...b.declarations];
+    for (const child of b.children ?? []) {
+      const ext = child.kind === "raw"
+        ? /^@extend\s+([^;]+);$/.exec(child.source.trim()) : null;
+      const target = ext ? ruleBySelector.get(ext[1]!.trim()) : undefined;
+      if (ext && target) {
+        losses.t1("scss/extend",
+          `@extend ${ext[1]!.trim()} bridged by copying its declarations`);
+        declarations = [...target.declarations, ...declarations];
+      } else children.push(child);
+    }
+    return { ...b, declarations,
+      children: children.length ? applyExtend(children) : undefined };
+  });
+  expanded = applyExtend(expanded);
+  return expanded;
 }
 
 function emitStylesheet(blocksIn: DocBlock[], lang: "css" | "scss",
@@ -4276,6 +4412,23 @@ function emitStylesheet(blocksIn: DocBlock[], lang: "css" | "scss",
       return `var(--${name})`;
     });
   };
+  const splitSelectors = (sel: string): string[] => {
+    const out: string[] = [];
+    let depth = 0, cur = "";
+    for (const ch of sel) {
+      if ("([".includes(ch)) depth++;
+      if (")]".includes(ch)) depth--;
+      if (ch === "," && depth === 0) { out.push(cur.trim()); cur = ""; continue; }
+      cur += ch;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  };
+  const combineSelectors = (parent: string, child: string): string =>
+    splitSelectors(parent).flatMap((par) =>
+      splitSelectors(child).map((ch) =>
+        ch.includes("&") ? ch.replace(/&/g, par) : `${par} ${ch}`))
+      .join(", ");
   const renderRule = (b: Extract<DocBlock, { kind: "rule" }>,
       parentSelector: string | null, indent: number): string[] => {
     const pad = "  ".repeat(indent);
@@ -4288,7 +4441,17 @@ function emitStylesheet(blocksIn: DocBlock[], lang: "css" | "scss",
     const declLines = b.declarations.map((d) => `${pad}  ${d.prop}: ${value(d.value)};`);
     if (lang === "scss" || isAtRule || !b.children?.length) {
       lines.push(`${pad}${b.selector} {`, ...declLines);
-      for (const child of b.children ?? []) lines.push(...renderBlock(child, b.selector, indent + 1));
+      for (const child of b.children ?? []) {
+        if (lang === "css" && isAtRule && parentSelector &&
+            child.kind === "rule" && !child.selector.startsWith("@")) {
+          const combined = combineSelectors(parentSelector, child.selector);
+          losses.t1("css/nesting",
+            `nested rule ${child.selector} flattened to ${combined}`);
+          lines.push(...renderRule({ ...child, selector: combined },
+            null, indent + 1));
+        } else lines.push(...renderBlock(child,
+          isAtRule ? parentSelector : b.selector, indent + 1));
+      }
       lines.push(`${pad}}`);
       return lines;
     }
@@ -4297,9 +4460,7 @@ function emitStylesheet(blocksIn: DocBlock[], lang: "css" | "scss",
       lines.push(`${pad}${b.selector} {`, ...declLines, `${pad}}`);
     for (const child of b.children ?? []) {
       if (child.kind === "rule" && !child.selector.startsWith("@")) {
-        const combined = child.selector.includes("&")
-          ? child.selector.replace(/&/g, b.selector)
-          : `${b.selector} ${child.selector}`;
+        const combined = combineSelectors(b.selector, child.selector);
         losses.t1("css/nesting", `nested rule ${child.selector} flattened to ${combined}`);
         lines.push(...renderRule({ ...child, selector: combined }, null, indent));
       } else lines.push(...renderBlock(child, b.selector, indent));
