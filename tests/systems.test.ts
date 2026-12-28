@@ -57,7 +57,9 @@ describe("preset metadata", () => {
     expect(meta["Nim"]!.extensions).toEqual(["nim", "nims"]);
     expect(meta["Crystal"]!.extensions).toEqual(["cr"]);
     expect(meta["D"]!.id).toBe("lang/d");
-    expect(meta["V"]!.extensions).toEqual(["v", "vsh"]);
+    expect(meta["Vlang"]!.id).toBe("lang/v");
+    // .v belongs to Coq (proof.ts); V is reached as vlang/vsh/lang/v
+    expect(meta["Vlang"]!.extensions).toEqual(["vsh"]);
     expect(meta["Nix"]!.extensions).toEqual(["nix"]);
     expect(meta["Bash"]!.extensions).toEqual(["bash", "sh"]);
     expect(meta["PowerShell"]!.extensions).toEqual(["ps1", "psm1"]);
@@ -106,7 +108,7 @@ describe("Python -> systems (emit)", () => {
     ["nim", ["proc add", "echo", "for x in xs:", "elif", "len(xs)"]],
     ["crystal", ["def add(a : Int32", "puts", "xs.each do |x|", "elsif", "xs.size"]],
     ["d", ["int add(int a, int b)", "writeln", "foreach (x; xs)", "xs.length"]],
-    ["v", ["fn add(a int, b int) int", "println", "for x in xs", "xs.len"]],
+    ["vlang", ["fn add(a int, b int) int", "println", "for x in xs", "xs.len"]],
     ["nix", ["add = a: b:", "builtins.trace", "builtins.length", "inherit add main"]],
     ["bash", ["add() {", "local a=", "for x in", "elif", "${#xs[@]}"]],
     ["powershell", ["function add($a, $b)", "Write-Output", "foreach ($x in $xs)", "elseif", "$xs.Count"]],
@@ -214,7 +216,7 @@ void main() {
   writeln(xs.length);
 }
 `,
-  v: `fn add(a int, b int) int {
+  vlang: `fn add(a int, b int) int {
   total := a + b
   println('hi \${total}')
   return total
@@ -592,7 +594,7 @@ describe("T2 refusal, never silent", () => {
     ["nim", "macro m(): untyped = discard\n", "nim/macro"],
     ["crystal", "macro m\nend\n", "crystal/macro"],
     ["d", "void main() { mixin(\"int x;\"); }\n", "d/mixin"],
-    ["v", "fn main() { unsafe { } }\n", "v/unsafe"],
+    ["vlang", "fn main() { unsafe { } }\n", "v/unsafe"],
     ["nix", "with import <nixpkgs> {}; hello\n", "nix/with"],
     ["bash", "eval \"echo hi\"\n", "bash/eval"],
     ["bash", "echo hi | grep h\n", "bash/operator"],
@@ -630,7 +632,7 @@ describe("T2 refusal, never silent", () => {
       const r = tryTranslate(src, "python", lang);
       expect("refused" in r && r.refused).toBe(true);
     }
-    for (const lang of ["nim", "crystal", "d", "v", "nix", "bash",
+    for (const lang of ["nim", "crystal", "d", "vlang", "nix", "bash",
       "powershell", "objective-c", "vb", "groovy"]) {
       const r = tryTranslate(src, "python", lang);
       expect("refused" in r).toBe(false);

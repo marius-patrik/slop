@@ -2449,8 +2449,11 @@ function vEmit(module: Module) {
   return { code: out.filter(Boolean).join("\n\n") + "\n", losses };
 }
 
+// Name is "Vlang": the .v extension and the bare "v" registry key belong
+// to Coq (proof.ts, landed first). Reach this preset as "vlang", "vsh",
+// or "lang/v".
 export const v = definePreset({
-  schema: "slop.preset/1", id: "lang/v", name: "V", extensions: ["v", "vsh"],
+  schema: "slop.preset/1", id: "lang/v", name: "Vlang", extensions: ["vsh"],
   // autofree memory ~ rc; option/none for absence
   semantics: { intOverflow: "wrap", division: "trunc", truthiness: "strict-bool",
     null: "option", string: "utf8", async: "coroutine", memory: "rc" },
