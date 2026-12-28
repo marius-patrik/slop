@@ -25,6 +25,9 @@ import "./markup";
 import "./functional";
 import "./hardware";
 import "./misc";
+// Megacook B (#31): imported early, mainline wins duplicates; its 34 new
+// languages survive registration.
+import "./megacook-b";
 // Megacook A (#30) parallel templates/query/esoteric: imported first so
 // mainline implementations win duplicates (atomic replacement, recorded in
 // presetReplacements); only its new presets survive registration

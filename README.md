@@ -10,12 +10,12 @@ refusal, never silent loss.
 ## Status
 
 Translator engine core BUILT 2026-12-28 (Patrik order superseding ADR gate
-for this slice; rest of slop design still gated). **247 presets any->any via
-IR** (245 hand + Kotlin/Swift spec-driven) across code, markup/data/style
+for this slice; rest of slop design still gated). **281 presets any->any via
+IR** (279 hand + Kotlin/Swift spec-driven) across code, markup/data/style
 (Doc IR), templates/components (Template IR), query, schema, config, build,
 shell, proof, hardware, diagram, regex, grammar, music and esoteric
 machine-model subsets. Taxonomy registry
-knows **445 formats** (`list --all`, docs/TAXONOMY.md): 198 registered-but-
+knows **452 formats** (`list --all`, docs/TAXONOMY.md): 171 registered-but-
 unimplemented refuse T2 naming what a preset needs, never fake-translated.
 **101 framework/lib presets, 1016 ordered pair mappings** (frontend/meta/backend/orm/testing/e2e/state/css/build/mobile concept tables, docs/FRAMEWORKS.md) with alias rename maps; unmapped names stay verbatim, reported T1. T0 exact /
 T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
