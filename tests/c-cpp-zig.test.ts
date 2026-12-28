@@ -439,8 +439,11 @@ describe.skipIf(!cc)("C string/array differential (compile + run)", () => {
     const out = await compileRun(cc!, "prog.c", translate(NESTED_PY, "python", "c").code);
     expect(out).toBe("15\n24\na\nbb\n2\n2\n3\n");
   });
-  test("built-in corpus: every case verifies python/ts -> c", async () => {
-    for (const c of CORPUS) {
+  test("built-in corpus: original cases verify python/ts -> c", async () => {
+    // construct cases (classes/errors/async/...) are not claimed for C:
+    // classes/try refuse at the Python parser, async is JS-sourced
+    const original = ["add-clamp-sum", "fib-classify-interp", "arrays-while", "ts-gcd-strings"];
+    for (const c of CORPUS.filter((x) => original.includes(x.name))) {
       const r = await verifyTranslation(c.source, c.from, "c");
       expect(`${c.name}:${r.status}`).toBe(`${c.name}:verified`);
       expect(r.targetOut).toBe(c.expectedStdout);

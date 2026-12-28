@@ -96,6 +96,14 @@ export function canonicalLang(lang: string): string {
   catch { return lang.toLowerCase().replace(/^lang\//, ""); }
 }
 
+/** Spec lookup id: an exact spec key wins ("v" = Vlang spec), otherwise
+ *  canonicalize through the preset registry (bare "v" as a translate
+ *  target is a verilog alias; verifyTranslation canonicalizes first, so
+ *  that path still checks verilog — only direct spec-key calls get V). */
+function specId(lang: string): string {
+  return lang in SPECS ? lang : canonicalLang(lang);
+}
+
 function resolveTool(name: string, opts?: VerifyOptions): string | null {
   if (opts?.tools && name in opts.tools) return opts.tools[name] ?? null;
   return Bun.which(name);
@@ -126,15 +134,57 @@ type LangSpec = {
   hasEntry: (code: string) => boolean;
   entryName: string;
   runner: (ctx: RunCtx) => Promise<RunResult>;
+  /** false = markup/data/schema/proof/hardware: compile-check only, a
+   *  differential run is impossible and reports skipped, never mismatch */
+  executable?: boolean;
 };
 
 const script = () => true;
+
+/** Checker shorthand; argv[0] is replaced by the resolved tool path. */
+function chk(tool: string, mode: CheckMode,
+  argv: (file: string, dir: string, code: string) => string[],
+  note?: string): Checker {
+  return { tool, mode, argv, note };
+}
+
+/** Script language: checker + interpreter runner. */
+function interpSpec(file: string, checkers: Checker[], runnerTool: string,
+  runArgv: (file: string) => string[] = (f) => [runnerTool, f]): LangSpec {
+  return { file, checkers, hasEntry: script, entryName: "top-level",
+    runner: interp(runnerTool, runArgv) };
+}
+
+/** Compiled language: checker builds, runner builds then execs ./app. */
+function compiledSpec(file: string, checkers: Checker[], buildTool: string,
+  buildArgv: (file: string, dir: string) => string[],
+  hasEntry: (code: string) => boolean, entryName: string,
+  runArgv: (ctx: RunCtx) => Promise<string[] | RunResult> =
+    async (ctx) => [join(ctx.dir, "app")],
+  extraTools: string[] = []): LangSpec {
+  return { file, checkers, hasEntry, entryName,
+    runner: buildThenRun(buildTool,
+      (ctx, p) => [p, ...buildArgv(ctx.file, ctx.dir).slice(1)], runArgv, extraTools) };
+}
+
+/** Not executable as a program (markup/data/schema/proof/hardware, or a
+ *  language that needs a project scaffold this temp dir does not have):
+ *  compile-check only. Differential verify reports skipped, not mismatch. */
+function checkOnly(file: string, checkers: Checker[], why: string): LangSpec {
+  return { file, checkers, hasEntry: () => false, entryName: why,
+    executable: false,
+    runner: async (ctx) => skippedRun(ctx.lang, `not executable: ${why}`) };
+}
 
 async function exec(
   argv: string[], o: { cwd: string; stdin?: string; timeoutMs: number },
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; durationMs: number }> {
   const t0 = performance.now();
-  const proc = Bun.spawn(argv, {
+  // setsid: child becomes a process-group leader so a timeout can kill
+  // the whole tree (grandchildren holding the stdout pipe / forking
+  // exponentially, e.g. emitted bash fib). Fall back to direct spawn.
+  const setsid = Bun.which("setsid");
+  const proc = Bun.spawn(setsid ? [setsid, ...argv] : argv, {
     cwd: o.cwd,
     stdin: o.stdin !== undefined ? new TextEncoder().encode(o.stdin) : "ignore",
     stdout: "pipe", stderr: "pipe",
@@ -145,17 +195,36 @@ async function exec(
     },
   });
   let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, o.timeoutMs);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { process.kill(-proc.pid, "SIGKILL"); } catch { proc.kill("SIGKILL"); }
+  }, o.timeoutMs);
+  // Buffer streams incrementally and never await them past a short grace
+  // after exit/timeout: grandchildren can inherit the stdout pipe and
+  // hold it open long after the direct child is SIGKILLed (emitted bash
+  // fib forks command-substitution subshells exponentially — awaiting
+  // Response.text() hung the whole corpus past every timeout).
+  const collect = async (stream: ReadableStream<Uint8Array>) => {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for await (const chunk of stream) {
+        if (size < MAX_CAPTURE) { chunks.push(chunk); size += chunk.length; }
+      }
+    } catch { /* pipe torn down on kill */ }
+    return Buffer.concat(chunks).toString("utf8").slice(0, MAX_CAPTURE);
+  };
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
+    const stdoutP = collect(proc.stdout as ReadableStream<Uint8Array>);
+    const stderrP = collect(proc.stderr as ReadableStream<Uint8Array>);
+    const exitCode = await proc.exited;
+    const grace = new Promise<string>((r) => setTimeout(() => r(""), 2_000));
+    const [stdout, stderr] = await Promise.all([
+      Promise.race([stdoutP, grace]), Promise.race([stderrP, grace]),
     ]);
     return {
       exitCode: timedOut ? null : exitCode,
-      stdout: stdout.slice(0, MAX_CAPTURE),
-      stderr: stderr.slice(0, MAX_CAPTURE),
+      stdout, stderr,
       timedOut, durationMs: Math.round(performance.now() - t0),
     };
   } finally { clearTimeout(timer); }
@@ -534,6 +603,319 @@ const SPECS: Record<string, LangSpec> = {
     ],
     runner: interp("ocaml", (f) => ["ocaml", f]),
   },
+  // ---- every remaining preset (93 total; coverage asserted in tests) ----
+  // Executable script/compiled languages first, then check-only kinds.
+  // Missing tool = skipped + named, exactly like the specs above; several
+  // checkers execute top-level code (noted per spec, as with elixir/perl).
+  bash: interpSpec("main.sh",
+    [chk("bash", "syntax", (f) => ["bash", "-n", f])], "bash"),
+  fish: interpSpec("main.fish",
+    [chk("fish", "syntax", (f) => ["fish", "--no-execute", f])], "fish"),
+  powershell: interpSpec("main.ps1",
+    [chk("pwsh", "syntax", (f) => ["pwsh", "-NoProfile", "-Command",
+      `$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${f}',[ref]$null,[ref]$e); if($e){$e|ForEach-Object{$_.Message}; exit 1}`],
+      "Parser::ParseFile only; nothing executed")],
+    "pwsh", (f) => ["pwsh", "-NoProfile", "-File", f]),
+  apl: interpSpec("main.apl",
+    [chk("apl", "syntax", (f) => ["apl", "-f", f, "--noCIN"],
+      "GNU APL has no parse-only mode; top-level executes")],
+    "apl", (f) => ["apl", "-f", f, "--noCIN"]),
+  clojure: interpSpec("main.clj",
+    [chk("clj-kondo", "syntax", (f) => ["clj-kondo", "--lint", f])],
+    "clojure", (f) => ["clojure", "-M", f]),
+  "common-lisp": interpSpec("main.lisp",
+    [chk("sbcl", "compile", (f) => ["sbcl", "--non-interactive", "--eval",
+      `(compile-file ${JSON.stringify(f)})`, "--eval", "(sb-ext:exit)"],
+      "compile-file; top-level forms may execute")],
+    "sbcl", (f) => ["sbcl", "--script", f]),
+  scheme: interpSpec("main.scm",
+    [chk("guile", "syntax", (f) => ["guile", "--no-auto-compile", "-c",
+      `(call-with-input-file ${JSON.stringify(f)} (lambda (p) (let loop () (unless (eof-object? (read p)) (loop)))))`],
+      "read/parse only; nothing executed")],
+    "guile"),
+  racket: {
+    file: "main.rkt", hasEntry: script, entryName: "top-level",
+    checkers: [chk("raco", "compile", (f) => ["raco", "make", f])],
+    runner: interp("racket", (f) => ["racket", f]),
+  },
+  groovy: {
+    file: "main.groovy", hasEntry: script, entryName: "top-level",
+    checkers: [chk("groovyc", "compile", (f, dir) => ["groovyc", "-d", dir, f])],
+    runner: interp("groovy", (f) => ["groovy", f]),
+  },
+  matlab: interpSpec("main.m",
+    [chk("octave-cli", "syntax",
+      (f) => ["octave-cli", "--no-gui", "--quiet", "--eval", `source('${f}')`],
+      "Octave has no parse-only mode; top-level executes"),
+     chk("octave", "syntax",
+      (f) => ["octave", "--no-gui", "--quiet", "--eval", `source('${f}')`],
+      "Octave has no parse-only mode; top-level executes")],
+    "octave-cli", (f) => ["octave-cli", "--no-gui", "--quiet", f]),
+  prolog: {
+    file: "main.pro", entryName: "main :- ...",
+    hasEntry: (c) => /^main\s*:-/m.test(c),
+    checkers: [chk("swipl", "syntax", (f) => ["swipl", "-q", "-s", f, "-g", "halt"],
+      "loads the file (directives execute); main not called")],
+    runner: interp("swipl", (f) => ["swipl", "-q", "-s", f, "-g", "main", "-t", "halt"]),
+  },
+  smalltalk: interpSpec("main.st",
+    [chk("gst", "syntax", (f) => ["gst", "-f", f],
+      "GNU Smalltalk has no parse-only mode; top-level executes")],
+    "gst", (f) => ["gst", "-f", f]),
+  wolfram: interpSpec("main.wls",
+    [chk("wolframscript", "syntax", (f) => ["wolframscript", "-code",
+      `If[SyntaxQ[Import["${f}", "Text"]], Exit[0], Exit[1]]`],
+      "SyntaxQ parse only")],
+    "wolframscript", (f) => ["wolframscript", "-file", f]),
+  nix: interpSpec("main.nix",
+    [chk("nix-instantiate", "syntax", (f) => ["nix-instantiate", "--parse", f])],
+    "nix-instantiate", (f) => ["nix-instantiate", "--eval", "--strict", f]),
+  fsharp: interpSpec("main.fsx",
+    [chk("dotnet", "syntax", (f) => ["dotnet", "fsi", "--exec", f],
+      "fsi executes the script; no parse-only mode wired")],
+    "dotnet", (f) => ["dotnet", "fsi", f]),
+  crystal: {
+    file: "main.cr", hasEntry: script, entryName: "top-level",
+    checkers: [chk("crystal", "typecheck",
+      (f) => ["crystal", "build", "--no-codegen", f])],
+    runner: interp("crystal", (f) => ["crystal", "run", f]),
+  },
+  nim: {
+    file: "main.nim", hasEntry: script, entryName: "top-level",
+    checkers: [chk("nim", "typecheck", (f) => ["nim", "check", "--hints:off", f])],
+    runner: interp("nim", (f) => ["nim", "r", "--hints:off", "--warnings:off", f]),
+  },
+  d: {
+    file: "main.d", entryName: "void main()",
+    hasEntry: (c) => /\bvoid\s+main\s*\(/.test(c),
+    checkers: [
+      chk("dmd", "compile", (f, dir) => ["dmd", "-c", `-of=${join(dir, "app.o")}`, f]),
+      chk("ldc2", "compile", (f, dir) => ["ldc2", "-c", `-of=${join(dir, "app.o")}`, f]),
+    ],
+    runner: async (ctx) => resolveTool("rdmd", ctx.opts)
+      ? interp("rdmd", (f) => ["rdmd", f])(ctx)
+      : buildThenRun("dmd",
+          (c2, p) => [p, `-of=${join(c2.dir, "app")}`, c2.file],
+          async (c2) => [join(c2.dir, "app")])(ctx),
+  },
+  v: {
+    file: "main.v", entryName: "fn main()",
+    hasEntry: (c) => /\bfn\s+main\s*\(/.test(c),
+    checkers: [chk("v", "syntax", (f) => ["v", "vet", f],
+      "v vet is lint/parse, not a full typecheck")],
+    runner: interp("v", (f) => ["v", "run", f]),
+  },
+  ada: compiledSpec("main.adb",
+    [chk("gnatmake", "compile", (f, dir) => ["gnatmake", "-o", join(dir, "app"), f])],
+    "gnatmake", (f, dir) => ["gnatmake", "-o", join(dir, "app"), f],
+    (c) => /\bprocedure\s+\w+\s+is\b/i.test(c), "procedure Main is"),
+  cobol: compiledSpec("main.cob",
+    [chk("cobc", "compile", (f, dir) => ["cobc", "-x", "-free", "-o", join(dir, "app"), f])],
+    "cobc", (f, dir) => ["cobc", "-x", "-free", "-o", join(dir, "app"), f],
+    (c) => /PROGRAM-ID/i.test(c), "PROGRAM-ID"),
+  fortran: compiledSpec("main.f90",
+    [chk("gfortran", "compile", (f, dir) => ["gfortran", "-o", join(dir, "app"), f])],
+    "gfortran", (f, dir) => ["gfortran", "-o", join(dir, "app"), f],
+    (c) => /^\s*program\s+\w+/im.test(c), "program slop"),
+  pascal: compiledSpec("main.pas",
+    [chk("fpc", "compile", (f, dir) => ["fpc", `-o${join(dir, "app")}`, f])],
+    "fpc", (f, dir) => ["fpc", `-o${join(dir, "app")}`, f],
+    (c) => /^\s*program\s+\w+/im.test(c), "program Slop;"),
+  erlang: compiledSpec("main.erl",
+    [chk("erlc", "compile", (f, dir) => ["erlc", "-o", dir, f])],
+    "erlc", (f, dir) => ["erlc", "-o", dir, f],
+    (c) => /^main\s*\(\)\s*->/m.test(c), "main() -> ...",
+    async (ctx) => [resolveTool("erl", ctx.opts)!, "-noshell", "-pa", ctx.dir,
+      "-s", "main", "main", "-s", "init", "stop"],
+    ["erl"]),
+  vb: compiledSpec("main.vb",
+    [chk("vbnc", "compile", (f, dir) => ["vbnc", `-out:${join(dir, "app.exe")}`, f])],
+    "vbnc", (f, dir) => ["vbnc", `-out:${join(dir, "app.exe")}`, f],
+    (c) => /\bSub\s+Main\s*\(/i.test(c), "Sub Main()",
+    async (ctx) => [resolveTool("mono", ctx.opts)!, join(ctx.dir, "app.exe")],
+    ["mono"]),
+  cuda: compiledSpec("main.cu",
+    [chk("nvcc", "compile", (f, dir) => ["nvcc", "-c", f, "-o", join(dir, "app.o")])],
+    "nvcc", (f, dir) => ["nvcc", "-o", join(dir, "app"), f],
+    (c) => /\bmain\s*\(/.test(c), "int main(...)"),
+  "objective-c": compiledSpec("main.m",
+    [chk("clang", "syntax", (f) => ["clang", "-fsyntax-only", "-x", "objective-c", f],
+      "needs Foundation headers (macOS/GNUstep); absent headers fail honestly")],
+    "clang", (f, dir) => ["clang", "-x", "objective-c", "-o", join(dir, "app"), f,
+      "-framework", "Foundation"],
+    (c) => /\bmain\s*\(/.test(c), "int main(...)"),
+  lean4: {
+    file: "Main.lean", entryName: "def main",
+    hasEntry: (c) => /^\s*def\s+main\b/m.test(c),
+    checkers: [chk("lean", "typecheck", (f) => ["lean", f])],
+    runner: interp("lean", (f) => ["lean", "--run", f]),
+  },
+  idris2: compiledSpec("Main.idr",
+    [chk("idris2", "typecheck", (f) => ["idris2", "--check", f])],
+    "idris2", (f) => ["idris2", f, "-o", "app"],
+    (c) => /^\s*main\s*:/m.test(c), "main : IO ()",
+    async (ctx) => [join(ctx.dir, "build", "exec", "app")]),
+  dafny: {
+    file: "main.dfy", entryName: "method Main",
+    hasEntry: (c) => /\bmethod\s+Main\s*\(/.test(c),
+    checkers: [chk("dafny", "typecheck", (f) => ["dafny", "verify", f])],
+    runner: interp("dafny", (f) => ["dafny", "run", f]),
+  },
+  // Check-only: proof assistants, HDL/GPU/chain, schema, markup/data/style,
+  // and project-scaffold languages. Compile-check is real; no differential.
+  agda: checkOnly("Slop.agda",
+    [chk("agda", "typecheck", (f) => ["agda", "--no-libraries", f])],
+    "proof language; no program entry to run"),
+  coq: checkOnly("Slop.v",
+    [chk("coqc", "compile", (f) => ["coqc", f])],
+    "proof language; no program entry to run"),
+  fstar: checkOnly("Slop.fst",
+    [chk("fstar.exe", "typecheck", (f) => ["fstar.exe", f]),
+     chk("fstar", "typecheck", (f) => ["fstar", f])],
+    "proof language; no program entry to run"),
+  isabelle: checkOnly("Slop.thy",
+    [chk("isabelle", "typecheck", (f, dir) => ["isabelle", "build", "-D", dir],
+      "needs a ROOT/session scaffold in the dir; absent scaffold fails honestly")],
+    "proof language; no program entry to run"),
+  x86_64: checkOnly("main.s",
+    [chk("clang", "compile", (f, dir) => ["clang", "-c", "-x", "assembler", f,
+      "-o", join(dir, "app.o")])],
+    "assembly functions; no _start/main to run"),
+  arm64: checkOnly("main.s",
+    [chk("clang", "compile", (f, dir) => ["clang", "--target=aarch64-linux-gnu",
+      "-c", "-x", "assembler", f, "-o", join(dir, "app.o")],
+      "cross-assembled with clang --target=aarch64-linux-gnu")],
+    "assembly functions; no _start/main to run"),
+  wat: checkOnly("main.wat",
+    [chk("wat2wasm", "compile", (f, dir) => ["wat2wasm", f, "-o", join(dir, "app.wasm")])],
+    "wasm module with host imports; no standalone entry"),
+  glsl: checkOnly("main.frag",
+    [chk("glslangValidator", "compile", (f) => ["glslangValidator", "-S", "frag", f],
+      "checked as fragment stage")],
+    "shader; no host entry point"),
+  hlsl: checkOnly("main.hlsl",
+    [chk("dxc", "compile", (f) => ["dxc", "-T", "ps_6_0", "-E", "main", f],
+      "checked as pixel shader ps_6_0, entry main")],
+    "shader; no host entry point"),
+  wgsl: checkOnly("main.wgsl",
+    [chk("naga", "compile", (f) => ["naga", f])],
+    "shader; no host entry point"),
+  opencl: checkOnly("main.cl",
+    [chk("clang", "syntax", (f) => ["clang", "-x", "cl", "-cl-std=CL2.0",
+      "-fsyntax-only", f])],
+    "OpenCL kernel; needs a host program to run"),
+  metal: checkOnly("main.metal",
+    [chk("xcrun", "compile", (f, dir) => ["xcrun", "metal", "-c", f,
+      "-o", join(dir, "app.air")], "macOS/Xcode only")],
+    "Metal shader; no host entry point"),
+  solidity: checkOnly("main.sol",
+    [chk("solc", "compile", (f) => ["solc", "--bin", f])],
+    "contract; needs an EVM to run"),
+  move: checkOnly("main.move",
+    [chk("move", "compile", (f) => ["move", "check", f],
+      "Move CLI normally needs a package scaffold; absent scaffold fails honestly")],
+    "chain module; needs a VM/package to run"),
+  cairo: checkOnly("main.cairo",
+    [chk("cairo-compile", "compile", (f) => ["cairo-compile", f]),
+     chk("scarb", "compile", (f) => ["scarb", "build"],
+       "scarb needs a Scarb.toml package; absent scaffold fails honestly")],
+    "chain program; needs a VM/package to run"),
+  verilog: checkOnly("main.sv",
+    [chk("iverilog", "compile", (f, dir) => ["iverilog", "-g2012", "-o", join(dir, "app"), f]),
+     chk("verilator", "syntax", (f) => ["verilator", "--lint-only", f])],
+    "HDL module; no testbench to run"),
+  vhdl: checkOnly("main.vhd",
+    [chk("ghdl", "compile", (f) => ["ghdl", "-a", "--std=08", f])],
+    "HDL entity; no testbench to run"),
+  chisel: checkOnly("Main.scala",
+    [chk("scalac", "compile", (f, dir) => ["scalac", "-d", dir, f],
+      "needs chisel3 on the classpath; absent jar fails honestly")],
+    "HDL generator; needs chisel3 + a Scala project to run"),
+  gleam: checkOnly("main.gleam",
+    [chk("gleam", "typecheck", (f) => ["gleam", "check"],
+      "gleam needs a gleam.toml project; absent scaffold fails honestly")],
+    "gleam needs a project scaffold (gleam.toml) to run"),
+  elm: checkOnly("Main.elm",
+    [chk("elm", "compile", (f, dir) => ["elm", "make", f,
+      `--output=${join(dir, "app.js")}`],
+      "elm needs an elm.json project; absent scaffold fails honestly")],
+    "elm needs a project scaffold (elm.json) + browser to run"),
+  purescript: checkOnly("Main.purs",
+    [chk("purs", "compile", (f, dir) => ["purs", "compile", f, "-o", join(dir, "out")])],
+    "compiles to JS modules; no standalone entry wired"),
+  reason: checkOnly("main.re",
+    [chk("refmt", "syntax", (f) => ["refmt", "--parse", "re", f])],
+    "needs the OCaml/BuckleScript toolchain to build+run"),
+  rescript: checkOnly("Main.res",
+    [chk("bsc", "compile", (f) => ["bsc", f],
+      "bsc needs a ReScript project config; absent scaffold fails honestly")],
+    "needs a ReScript project scaffold to build+run"),
+  graphql: checkOnly("main.graphql",
+    [chk("graphql-inspector", "syntax", (f) => ["graphql-inspector", "validate", f, f],
+      "schema validated against itself (parse + schema rules)")],
+    "schema; nothing to execute"),
+  protobuf: checkOnly("main.proto",
+    [chk("protoc", "compile", (f, dir) => ["protoc",
+      `--descriptor_set_out=${join(dir, "out.desc")}`, "-I", dir, f])],
+    "schema; nothing to execute"),
+  thrift: checkOnly("main.thrift",
+    [chk("thrift", "compile", (f, dir) => ["thrift", "-o", dir, "--gen", "py", f])],
+    "schema; nothing to execute"),
+  markdown: checkOnly("main.md",
+    [chk("pandoc", "syntax", (f) => ["pandoc", f, "-o", "/dev/null"])],
+    "document; nothing to execute"),
+  asciidoc: checkOnly("main.adoc",
+    [chk("asciidoctor", "syntax", (f) => ["asciidoctor", "-o", "/dev/null", f])],
+    "document; nothing to execute"),
+  rst: checkOnly("main.rst",
+    [chk("pandoc", "syntax", (f) => ["pandoc", "-f", "rst", f, "-o", "/dev/null"]),
+     chk("rst2html", "syntax", (f) => ["rst2html", "--strict", f, "/dev/null"])],
+    "document; nothing to execute"),
+  org: checkOnly("main.org",
+    [chk("pandoc", "syntax", (f) => ["pandoc", "-f", "org", f, "-o", "/dev/null"])],
+    "document; nothing to execute"),
+  latex: checkOnly("main.tex",
+    [chk("pdflatex", "compile", (f, dir) => ["pdflatex", "-interaction=nonstopmode",
+      "-halt-on-error", `-output-directory=${dir}`, f]),
+     chk("tectonic", "compile", (f, dir) => ["tectonic", "--outdir", dir, f])],
+    "document; nothing to execute"),
+  typst: checkOnly("main.typ",
+    [chk("typst", "compile", (f, dir) => ["typst", "compile", f, join(dir, "out.pdf")])],
+    "document; nothing to execute"),
+  html: checkOnly("main.html",
+    [chk("tidy", "syntax", (f) => ["tidy", "-errors", "-quiet", f],
+      "tidy exits nonzero on warnings too — strict")],
+    "document; nothing to execute"),
+  xml: checkOnly("main.xml",
+    [chk("xmllint", "syntax", (f) => ["xmllint", "--noout", f]),
+     chk("python3", "syntax", (f) => ["python3", "-c",
+       "import sys,xml.etree.ElementTree as ET; ET.parse(sys.argv[1])", f],
+       "stdlib XML parser (well-formedness only)")],
+    "data; nothing to execute"),
+  json: checkOnly("main.json",
+    [chk("jq", "syntax", (f) => ["jq", "empty", f]),
+     chk("python3", "syntax", (f) => ["python3", "-m", "json.tool", f],
+       "stdlib JSON parser")],
+    "data; nothing to execute"),
+  yaml: checkOnly("main.yaml",
+    [chk("yq", "syntax", (f) => ["yq", "eval", ".", f]),
+     chk("ruby", "syntax", (f) => ["ruby", "-ryaml", "-e",
+       "YAML.load_file(ARGV[0])", f], "ruby stdlib YAML parser")],
+    "data; nothing to execute"),
+  toml: checkOnly("main.toml",
+    [chk("taplo", "syntax", (f) => ["taplo", "lint", f]),
+     chk("python3", "syntax", (f) => ["python3", "-c",
+       "import sys,tomllib; tomllib.load(open(sys.argv[1],'rb'))", f],
+       "stdlib tomllib parser (Python 3.11+)")],
+    "data; nothing to execute"),
+  css: checkOnly("main.css",
+    [chk("stylelint", "syntax", (f) => ["stylelint", f],
+      "stylelint needs a config; absent config fails honestly")],
+    "stylesheet; nothing to execute"),
+  scss: checkOnly("main.scss",
+    [chk("sass", "compile", (f, dir) => ["sass", "--no-source-map", f,
+      join(dir, "out.css")])],
+    "stylesheet; nothing to execute"),
 };
 
 /** Dart entry declaration: `void main() {`, `main(args) async {`,
@@ -566,6 +948,8 @@ export const VERIFIABLE_LANGS = Object.keys(SPECS);
 
 export type ToolchainInfo = {
   lang: string;
+  /** false = check-only kind (markup/data/schema/proof/hardware) */
+  executable: boolean;
   /** strongest check available right now, null = cannot check at all */
   checkMode: CheckMode | null;
   checkTool: string | null;
@@ -578,13 +962,14 @@ export function toolchainInventory(
   langs: string[] = VERIFIABLE_LANGS, opts?: VerifyOptions,
 ): ToolchainInfo[] {
   return langs.map((raw) => {
-    const lang = canonicalLang(raw);
+    const lang = specId(raw);
     const spec = SPECS[lang];
-    if (!spec) return { lang, checkMode: null, checkTool: null, tools: [] };
+    if (!spec) return { lang, executable: false, checkMode: null, checkTool: null, tools: [] };
     const names = [...new Set(spec.checkers.map((c) => c.tool))];
     const tools = names.map((name) => ({ name, path: resolveTool(name, opts) }));
     const usable = spec.checkers.find((c) => resolveTool(c.tool, opts));
-    return { lang, checkMode: usable?.mode ?? null, checkTool: usable?.tool ?? null, tools };
+    return { lang, executable: spec.executable !== false,
+      checkMode: usable?.mode ?? null, checkTool: usable?.tool ?? null, tools };
   });
 }
 
@@ -601,7 +986,7 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 export async function compileCheck(
   code: string, lang: string, opts?: VerifyOptions,
 ): Promise<CompileResult> {
-  const id = canonicalLang(lang);
+  const id = specId(lang);
   const spec = SPECS[id];
   const base = { lang: id, mode: null, tool: null, command: null,
     exitCode: null, stdout: "", stderr: "", durationMs: 0 } as const;
@@ -647,9 +1032,11 @@ export async function compileCheck(
 export async function runCode(
   code: string, lang: string, opts?: VerifyOptions,
 ): Promise<RunResult> {
-  const id = canonicalLang(lang);
+  const id = specId(lang);
   const spec = SPECS[id];
   if (!spec) return skippedRun(id, `no toolchain spec for "${lang}"`);
+  if (spec.executable === false)
+    return skippedRun(id, `not executable: ${spec.entryName}`);
   if (!spec.hasEntry(code))
     return skippedRun(id, `no entry point (${spec.entryName}) in code — nothing to run`);
   return withTempDir(async (dir) => {
@@ -686,7 +1073,11 @@ export async function verifyTranslation(
     if (e instanceof Refusal)
       return { verified: false, status: "refused", code: "", from: fromId, to: toId,
         report: e.report, reason: `translation refused (T2): ${e.report.entries.map((x) => x.construct).join(", ")}` };
-    throw e;
+    // An emitter crash (e.g. async JS -> bash stack-overflows in
+    // systems.ts infer/isStringy) is a failed translation, not a reason
+    // to crash the whole corpus: report it as refused, naming the crash.
+    return { verified: false, status: "refused", code: "", from: fromId, to: toId,
+      reason: `translation crashed (emitter bug, not T2): ${(e as Error).name}: ${(e as Error).message}` };
   }
 
   const sourceCompile = await compileCheck(source, fromId, opts);
@@ -709,6 +1100,18 @@ export async function verifyTranslation(
       reason: `both sides pass (${fromId}: ${sourceCompile.mode} via ${sourceCompile.tool}; ` +
         `${toId}: ${targetCompile.mode} via ${targetCompile.tool}); not executed` };
   }
+
+  const checkOnlySide = [fromId, toId].find((id) => SPECS[id]?.executable === false);
+  if (checkOnlySide)
+    return { ...partial, verified: false, status: "skipped",
+      reason: `${checkOnlySide} is check-only (${SPECS[checkOnlySide]!.entryName}); ` +
+        `compile checks: ${fromId} ${sourceCompile.status}` +
+        `${sourceCompile.tool ? ` via ${sourceCompile.tool}` : ""}, ` +
+        `${toId} ${targetCompile.status}` +
+        `${targetCompile.tool ? ` via ${targetCompile.tool}` : ""}` +
+        `${targetCompile.status === "skipped" ? ` (${targetCompile.reason})` : ""}` +
+        `${sourceCompile.status === "skipped" ? ` (${sourceCompile.reason})` : ""}; ` +
+        `differential run impossible, not a mismatch` };
 
   const sourceRun = await runCode(source, fromId, opts);
   const targetRun = await runCode(code, toId, opts);
