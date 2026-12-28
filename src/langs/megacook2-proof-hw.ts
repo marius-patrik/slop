@@ -23,10 +23,26 @@ import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
 import {
-  BraceParser, indent, makeExpr, makeOnce, makeStmts, nativeDecl, noStrings,
-  scanEmit, splitTop, stripComments, takeBraced, topIndex, trim,
-  typeStr, type Scan, type TypeTable,
+  BraceParser, expandCompoundAssign, indent, lowerNestedDecls, makeExpr,
+  makeOnce, makeStmts, nativeDecl, noStrings,
+  scanEmit, splitTop, stripComments, stubUnsupported, takeBraced, topIndex,
+  trim, typeStr, type Scan, type TypeTable,
 } from "./megacook-shared";
+/** Nested decls -> consts/array-ctor fns where no native form; lambda/map
+ * stubbed parseably (T2 declared). Native enum/struct forms preserved
+ * via lowerEnum/lowerStruct=false. */
+function prepProof(module: Module, lang: string, losses: Losses,
+  opts: { lowerEnum?: boolean; lowerStruct?: boolean; lowerClass?: boolean;
+          repr?: "map" | "array" | "none" } = {}): Module {
+  const nested = lowerNestedDecls(module, lang, losses, {
+    repr: opts.repr ?? "array",
+    enum: opts.lowerEnum ?? true,
+    struct: opts.lowerStruct ?? true,
+    class: opts.lowerClass ?? true });
+  return expandCompoundAssign(stubUnsupported(nested, lang, losses, {
+    lambda: false, map: false, placeholder: { kind: "int", value: 0 } }),
+    { all: true });
+}
 
 // ---------------------------------------------------------------- helpers
 const sem = (p: Partial<Semantics>): Semantics => ({
@@ -114,6 +130,11 @@ export function exprOf(src: string, lang: string, losses: Losses,
 export function bodyOf(src: string, lang: string, losses: Losses,
   opts: Parameters<typeof exprOf>[3] = {}): Stmt[] {
   const s = trim(src).replace(/;$/, "");
+  const letM = s.match(/^let\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*([\s\S]+?)\s+in\s+([\s\S]+)$/);
+  if (letM)
+    return [{ kind: "let", name: letM[1]!, mutable: false,
+      init: exprOf(letM[2]!, lang, losses, opts) },
+      ...bodyOf(letM[3]!, lang, losses, opts)];
   const ifM = s.match(/^if\s+(.+?)\s+then\s+(.+?)(?:\s+else\s+(.+))?$/s);
   if (ifM && topIndex(s, " then ") > 0)
     return [{ kind: "if", cond: exprOf(ifM[1]!, lang, losses, opts),
@@ -179,11 +200,13 @@ export function sorryEmitScan(module: Module, lang: string, losses: Losses): voi
       "sorry/admit would introduce an unproved axiom; flagged, never introduced silently");
 }
 /** Generic emit: scanEmit caps + native handling; caller renders decls. */
-export function emitWith(module: Module, lang: string,
+export function emitWith(module0: Module, lang: string,
   caps: Parameters<typeof scanEmit>[1],
   render: (d: Decl, losses: Losses) => string | null,
-  header = ""): { code: string; losses: Losses } {
+  header = "",
+  prep?: (m: Module, losses: Losses) => Module): { code: string; losses: Losses } {
   const losses = new Losses();
+  const module = prep ? prep(module0, losses) : module0;
   scanEmit(module, caps, losses);
   sorryEmitScan(module, lang, losses);
   const parts: string[] = header ? [header] : [];
@@ -226,6 +249,7 @@ type BraceCfg = {
   enumEmit?: (d: Extract<Decl, { kind: "enum" }>, ctx: BraceEmitCtx) => string | null;
   aliasEmit?: (d: Extract<Decl, { kind: "alias" }>, ctx: BraceEmitCtx) => string | null;
   caps?: Parameters<typeof scanEmit>[1];
+  lowerEnum?: boolean; lowerStruct?: boolean;
 };
 type BraceEmitCtx = { expr: (e: Expr) => string; stmts: (s: Stmt[]) => string;
   type: (t?: Type) => string; losses: Losses };
@@ -416,7 +440,9 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
           case "comment": return `// ${d.text}`;
           default: return null;
         }
-      }));
+      }, "",
+      (m, losses) => prepProof(m, cfg.lang, losses, {
+        lowerEnum: cfg.lowerEnum, lowerStruct: cfg.lowerStruct })));
 }
 
 const specScans = (lang: string, words: string[]): Scan[] =>
@@ -434,7 +460,7 @@ export const boogie = bracePreset({
     ["requires", "ensures", "modifies", "invariant", "axiom", "forall", "exists"]),
     [/\bcall\b/, "T2", "boogie/call-stmt", "procedure call statement with spec is native-only"]],
   letEmit: (s, e, ty) => `var ${s.name}: ${ty(s.type)};${s.init ? `\n${s.name} := ${e(s.init)};` : ""}`,
-  structEmit: () => null,
+  structEmit: () => null, lowerEnum: false,
   enumEmit: (d) => `datatype ${d.name} { ${d.variants.map((v) => `${v}()`).join(", ")} }`,
   fnEmit: (d, c) => d.ret && d.ret.kind !== "void"
     ? `function ${d.name}(${d.params.map((p) => `${p.name}: ${c.type(p.type)}`).join(", ")})` +
@@ -452,6 +478,7 @@ export const viper = bracePreset({
      "inhale", "exhale", "fold", "unfold", "perm", "wildcard", "domain", "axiom"]),
     [/\bfield\b/, "T2", "viper/field", "heap field declaration is permission machinery, native-only"]],
   structEmit: () => null, enumEmit: () => null, aliasEmit: () => null,
+  lowerEnum: true, lowerStruct: true,
   fnEmit: (d, c) => {
     const body = d.body.map((s): Stmt => s.kind === "return" && s.value
       ? { kind: "assign", target: nameE("res"), op: ":=", value: s.value }
@@ -476,6 +503,7 @@ export const promela = bracePreset({
     [/\bif\b[\s\S]*::/, "T2", "promela/guarded-if", "guarded :: choice is native-only"],
     [/[A-Za-z_]\w*\s*[!?]\s*[A-Za-z_(]/, "T2", "promela/channel-op", "channel send/receive is native-only"]],
   letEmit: (s, e, ty) => `${ty(s.type)} ${s.name}${s.init ? ` = ${e(s.init)}` : ""};`,
+  lowerEnum: false, lowerStruct: false,
   enumEmit: (d) => `mtype = {${d.variants.join(", ")}};`,
   aliasEmit: () => null,
   fnEmit: (d, c) => {
@@ -504,10 +532,11 @@ type MlCfg = {
   aliasEmit?: (d: Extract<Decl, { kind: "alias" }>, c: BraceEmitCtx) => string | null;
   header?: string;
   caps?: Parameters<typeof scanEmit>[1];
+  lowerEnum?: boolean; lowerStruct?: boolean;
 };
 function mlPreset(cfg: MlCfg): LanguagePreset {
   const expr = makeExpr({ calls: cfg.printEmit ? { print: cfg.printEmit } : {},
-    op: { "&&": "&&", "||": "||" } });
+    op: { "&&": "&&", "||": "||", "%": "mod" } });
   const type = (t?: Type) => typeStr(t, cfg.types);
   const stmts = makeStmts({ expr, type, semi: "",
     letDecl: (s, e, ty) => `let ${s.name} : ${ty(s.type)} = ${s.init ? e(s.init) : "0"}` });
@@ -531,7 +560,10 @@ function mlPreset(cfg: MlCfg): LanguagePreset {
           case "comment": return `-- ${d.text}`;
           default: return null;
         }
-      }, cfg.header));
+      }, cfg.header,
+      (m, losses) => prepProof(m, cfg.lang, losses, {
+        lowerEnum: cfg.lowerEnum ?? false,
+        lowerStruct: cfg.lowerStruct ?? false })));
 }
 /** Split decls on a terminator at depth 0 (strings preserved). */
 function splitDecls(src: string, term: string): string[] {
@@ -619,10 +651,34 @@ export const dedukti = mlPreset({
   aliasEmit: (d, c) => d.type.kind === "named" && d.type.name === "Type"
     ? `${d.name} : Type.` : `def ${d.name} : Type := ${c.type(d.type)}.`,
   enumEmit: () => null, structEmit: () => null,
+  lowerEnum: true, lowerStruct: true,
 });
 function fnBodyExpr(d: Extract<Decl, { kind: "fn" }>, c: BraceEmitCtx): string {
   const ret = d.body.find((s) => s.kind === "return");
   if (ret?.kind === "return" && ret.value && d.body.length === 1) return c.expr(ret.value);
+  // sequential let/assign + return -> nested let-in (assign shadows)
+  const seq = d.body.slice(0, -1);
+  const last = d.body[d.body.length - 1];
+  if (last?.kind === "return" && last.value && seq.length &&
+      seq.every((st) => st.kind === "let" || st.kind === "assign")) {
+    let core = c.expr(last.value);
+    for (const st of [...seq].reverse()) {
+      if (st.kind === "assign" && st.target.kind !== "name") {
+        c.losses.t2("emit/fn-body",
+          "indexed/member assignment has no let-in form; declared, not emitted");
+        continue;
+      }
+      const name0 = st.kind === "let" ? st.name
+        : (st.target as Extract<Expr, { kind: "name" }>).name;
+      const value = st.kind === "let"
+        ? (st.init ? c.expr(st.init) : "0")
+        : c.expr(st.op === "=" ? st.value
+          : { kind: "binary", op: st.op.slice(0, -1),
+              left: st.target, right: st.value });
+      core = `let ${name0} = ${value} in ${core}`;
+    }
+    return core;
+  }
   c.losses.t1("emit/fn-body", "multi-statement body emitted as statement block, check target syntax");
   return c.stmts(d.body);
 }
@@ -681,7 +737,7 @@ export const lambdapi = mlPreset({
       "constructor argument types not in IR; emitted nullary constructors");
     return `inductive ${d.name} : TYPE ≔ ${d.variants.map((v) => `${v} : ${d.name}`).join(" | ")};`;
   },
-  structEmit: () => null,
+  structEmit: () => null, lowerStruct: true,
 });
 // Twelf: LF signatures; %mode/%worlds/%total and constructor families native.
 export const twelf = mlPreset({
@@ -713,6 +769,7 @@ export const twelf = mlPreset({
   constEmit: (d, c) => `${d.name} : ${c.type(d.type)} = ${c.expr(d.value)}.`,
   aliasEmit: (d) => `${d.name} : type.`,
   enumEmit: () => null, structEmit: () => null,
+  lowerEnum: true, lowerStruct: true,
 });
 // HOL Light: OCaml host; int arbitrary, div floors, string = char list.
 export const holLight = mlPreset({
@@ -965,7 +1022,9 @@ export const maude = mlPreset({
         const sig = ops.get(m[1]!) ?? [];
         const args = m[2] ? splitTop(m[2], ",") : [];
         // pattern equation: ctor/literal/nested args are matching, not params
-        if (args.some((a) => !/^[A-Z][A-Za-z0-9_']*$/.test(trim(a))) ||
+        const ctorNames = new Set([...ctors.values()].flat());
+        if (args.some((a) => !/^[A-Za-z_][A-Za-z0-9_']*$/.test(trim(a)) ||
+              ctorNames.has(trim(a))) ||
             /\sif\s/.test(m[3]!)) {
           decls.push(nativeDecl(losses, "maude", "pattern-eq", chunk + " .",
             "pattern-matching/conditional equation is native-only"));
@@ -997,7 +1056,7 @@ export const maude = mlPreset({
   aliasEmit: (d) => `sort ${d.name} .`,
   enumEmit: (d) => [`sort ${d.name} .`,
     ...d.variants.map((v) => `op ${v} : -> ${d.name} [ctor] .`)].join("\n"),
-  structEmit: () => null,
+  structEmit: () => null, lowerStruct: true,
 });
 
 // ---------------------------------------------------------------- ACL2
@@ -1060,6 +1119,9 @@ function sxExpr(s: Sexpr, lang: string, losses: Losses): Expr {
     return Array.isArray(q) ? { kind: "array", items: q.map((x) => sxExpr(x, lang, losses)) }
       : sxExpr(q, lang, losses);
   }
+  if (head === "nth" && args.length === 2)
+    return { kind: "index", object: sxExpr(args[1]!, lang, losses),
+      index: sxExpr(args[0]!, lang, losses) };
   if (["car", "cdr", "cons", "list", "append", "length", "abs", "min", "max"].includes(head))
     return callE(head, ...args.map((a) => sxExpr(a, lang, losses)));
   if (head === "cond" && Array.isArray(s)) {
@@ -1125,6 +1187,7 @@ function exprSx(e: Expr, losses: Losses): string {
     case "string": return JSON.stringify(e.value);
     case "null": return "nil";
     case "name": return e.name;
+    case "index": return `(nth ${exprSx(e.index, losses)} ${exprSx(e.object, losses)})`;
     case "array": return `(list ${e.items.map((x) => exprSx(x, losses)).join(" ")})`;
     case "binary": {
       const op = { "==": "equal", "!=": "/=", "&&": "and", "||": "or", "%": "mod" }[e.op] ?? e.op;
@@ -1192,6 +1255,10 @@ export const acl2 = preset("acl2", "ACL2", ["acl2"],
             if (!first) return "nil";
             if (first.kind === "let" && first.init)
               return `(let ((${first.name} ${exprSx(first.init, losses)})) ${bodySx(rest)})`;
+            if (first.kind === "assign" && first.target.kind === "name")
+              return `(let ((${first.target.name} ${exprSx(first.op === "=" ? first.value
+                : { kind: "binary", op: first.op.slice(0, -1),
+                    left: first.target, right: first.value }, losses)})) ${bodySx(rest)})`;
             if (first.kind === "if")
               return `(if ${exprSx(first.cond, losses)} ${bodySx(first.then)} ${first.else ? bodySx(first.else) : "nil"})`;
             if (first.kind === "return" && first.value && !rest.length)
@@ -1206,7 +1273,8 @@ export const acl2 = preset("acl2", "ACL2", ["acl2"],
         case "comment": return `; ${d.text}`;
         default: return null;
       }
-    }, "(in-package \"ACL2\")"));
+    }, "(in-package \"ACL2\")",
+    (m, losses) => prepProof(m, "acl2", losses)));
 
 // ------------------------------------------- B / Event-B / Z / model chk
 // Machines/schemas: variables+operations lift; invariants, guards,
@@ -1215,32 +1283,40 @@ type MachineCfg = {
   lang: string; name: string; ext: string[]; sem: Semantics;
   lift: (src: string, losses: Losses) => Decl[];
   emit: (module: Module, losses: Losses) => string;
+  prep?: { lowerEnum?: boolean; lowerStruct?: boolean };
 };
 function machinePreset(cfg: MachineCfg): LanguagePreset {
   return preset(cfg.lang, cfg.name, cfg.ext, cfg.sem,
     (source) => { const losses = new Losses();
       return { module: { decls: cfg.lift(source, losses) }, losses }; },
-    (module) => { const losses = new Losses();
+    (module0) => { const losses = new Losses();
+      const module = prepProof(module0, cfg.lang, losses, {
+        repr: "none", lowerEnum: cfg.prep?.lowerEnum ?? false,
+        lowerStruct: cfg.prep?.lowerStruct ?? false });
       scanEmit(module, { lang: cfg.lang, string: true, float: true }, losses);
       sorryEmitScan(module, cfg.lang, losses);
       return { code: cfg.emit(module, losses), losses }; });
 }
 const assignStmts = (src: string, lang: string, losses: Losses): Stmt[] =>
   splitTop(src, ";").map((part): Stmt => {
-    const m = trim(part).match(/^([A-Za-z_]\w*)\s*(?::=|≔|=)\s*(.+)$/s);
-    if (m) return { kind: "assign", target: nameE(m[1]!), op: "=",
+    const m = trim(part).match(/^([A-Za-z_]\w*(?:\s*\[[^\]]*\])*)\s*(?::=|≔|=)\s*(.+)$/s);
+    if (m) return { kind: "assign",
+      target: exprOf(m[1]!, lang, losses), op: "=",
       value: exprOf(m[2]!, lang, losses, { opMap: { "=": "==" } }) };
     losses.t2(`${lang}/operation-stmt`, `operation statement "${trim(part)}" outside subset`);
     return { kind: "native", source: trim(part), lang };
   });
 const stmtText = (s: Stmt, expr: (e: Expr) => string): string =>
-  s.kind === "assign" ? `${s.target.kind === "name" ? s.target.name : expr(s.target)} := ${expr(s.value)}`
-  : s.kind === "return" && s.value ? expr(s.value)
+  s.kind === "assign" ? `${expr(s.target)} := ${expr(s.op === "=" ? s.value
+    : { kind: "binary", op: s.op.slice(0, -1), left: s.target, right: s.value })}`
+  : s.kind === "let" ? `${s.name} := ${s.init ? expr(s.init) : "0"}`
+  : s.kind === "return" && s.value ? `result := ${expr(s.value)}`
   : s.kind === "expr" ? expr(s.expr) : s.kind;
 const plainExpr = makeExpr({});
 
 export const bMethod = machinePreset({
   lang: "b-method", name: "B Method", ext: ["mch", "imp"],
+  prep: { lowerEnum: true },
   sem: sem({ division: "trunc" }),
   lift(src, losses) {
     const decls: Decl[] = [];
@@ -1257,6 +1333,12 @@ export const bMethod = machinePreset({
       decls.push({ kind: "fn", name: "_init", params: [],
         body: assignStmts(init, "b-method", losses) });
     }
+    const constSec = src.match(/\bCONSTANTS\b([\s\S]*?)(?=\b(?:VARIABLES|INVARIANT|INITIALISATION|OPERATIONS|END)\b)/)?.[1];
+    if (constSec) for (const line of constSec.split("\n").map(trim).filter(Boolean)) {
+      const cm = line.match(/^([A-Za-z_]\w*)\s*=\s*(.+)$/);
+      if (cm) decls.push({ kind: "const", name: cm[1]!,
+        value: exprOf(cm[2]!, "b-method", losses) });
+    }
     const ops = src.match(/\bOPERATIONS\b([\s\S]*?)\bEND\s*$/)?.[1] ?? "";
     for (const m of ops.matchAll(/([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?\s*=\s*(PRE[\s\S]*?THEN\s*)?BEGIN([\s\S]*?)END/g)) {
       if (m[3]) { // PRE guard: whole operation native, guard not dropped
@@ -1269,7 +1351,7 @@ export const bMethod = machinePreset({
         params: m[2] ? splitTop(m[2], ",").map((n) => ({ name: trim(n) })) : [],
         body: assignStmts(m[4]!, "b-method", losses) });
     }
-    for (const kw of ["SETS", "CONSTANTS", "PROPERTIES", "ASSERTIONS",
+    for (const kw of ["SETS", "PROPERTIES", "ASSERTIONS",
         "REFINES", "SEES", "INCLUDES", "PROMOTES", "EXTENDS"]) {
       const sec = src.match(new RegExp(
         `\\b${kw}\\b([\\s\\S]*?)(?=\\b(?:VARIABLES|INVARIANT|INITIALISATION|OPERATIONS|SETS|CONSTANTS|PROPERTIES|ASSERTIONS|END)\\b)`))?.[1];
@@ -1286,14 +1368,21 @@ export const bMethod = machinePreset({
     const parts = [`MACHINE ${struct?.kind === "struct" ? struct.name : "Machine"}`];
     if (struct?.kind === "struct")
       parts.push(`VARIABLES ${struct.fields.map((f) => f.name).join(", ")}`);
+    const consts = module.decls.filter((d) => d.kind === "const");
+    if (consts.length) parts.push("CONSTANTS\n" + consts.map((d) =>
+      d.kind === "const" ? `  ${d.name} = ${plainExpr(d.value)}` : "").join("\n"));
     const fns = module.decls.filter((d) => d.kind === "fn");
     if (fns.length) parts.push("OPERATIONS\n" + fns.map((d) => d.kind === "fn"
-      ? `  ${d.name}${d.params.length ? `(${d.params.map((p) => p.name).join(", ")})` : ""} =\n  BEGIN\n${indent(d.body.map((s) => stmtText(s, plainExpr)).join(" ;\n"), 2)}\n  END` : "").join("\n"));
+      ? `  ${d.name}${d.params.length ? `(${d.params.map((p) => p.name).join(", ")})` : ""} =\n  BEGIN\n${indent(d.body.filter((st) => {
+          if (st.kind === "expr") { losses.t2("b-method/print",
+            "expression/print statement has no B operation form"); return false; }
+          return true;
+        }).map((s) => stmtText(s, plainExpr)).join(" ;\n"), 2)}\n  END` : "").join("\n"));
     for (const d of module.decls) {
       if (d.kind === "native") { if (d.lang !== "b-method")
         losses.t2(`native/${d.lang}`, `native ${d.lang} block cannot emit as b-method`);
         parts.push(d.source); }
-      else if (d.kind !== "struct" && d.kind !== "fn")
+      else if (d.kind !== "struct" && d.kind !== "fn" && d.kind !== "const")
         losses.t2(`b-method/emit-${d.kind}`, `${d.kind} decl has no B subset form`);
     }
     parts.push("END");
@@ -1302,6 +1391,7 @@ export const bMethod = machinePreset({
 });
 export const eventB = machinePreset({
   lang: "event-b", name: "Event-B", ext: ["bum", "buc"], sem: sem({ division: "trunc" }),
+  prep: { lowerEnum: true },
   lift(src, losses) {
     const decls: Decl[] = [];
     const name = src.match(/\bMACHINE\s+([A-Za-z_]\w*)/)?.[1] ?? "Machine";
@@ -1309,6 +1399,12 @@ export const eventB = machinePreset({
     const fields = vars ? trim(vars).split(/\s+/).filter(Boolean)
       .map((v) => ({ name: v, type: T.int })) : [];
     if (fields.length) decls.push({ kind: "struct", name, fields });
+    const constSec = src.match(/\bCONSTANTS\b([\s\S]*?)(?=\b(?:VARIABLES|INVARIANTS|EVENTS|END)\b)/)?.[1];
+    if (constSec) for (const line of constSec.split("\n").map(trim).filter(Boolean)) {
+      const cm = line.match(/^([A-Za-z_]\w*)\s*=\s*(.+)$/);
+      if (cm) decls.push({ kind: "const", name: cm[1]!,
+        value: exprOf(cm[2]!, "event-b", losses) });
+    }
     const inv = src.match(/\bINVARIANTS\b([\s\S]*?)(?=\b(?:EVENTS|END)\b)/)?.[1];
     if (inv && trim(inv)) decls.push(nativeDecl(losses, "event-b", "invariant",
       `INVARIANTS ${trim(inv)}`, "invariant predicates are native-only"));
@@ -1342,14 +1438,21 @@ export const eventB = machinePreset({
     const parts = [`MACHINE ${struct?.kind === "struct" ? struct.name : "Machine"}`];
     if (struct?.kind === "struct")
       parts.push(`VARIABLES\n${indent(struct.fields.map((f) => f.name).join("\n"))}`);
+    const consts = module.decls.filter((d) => d.kind === "const");
+    if (consts.length) parts.push("CONSTANTS\n" + consts.map((d) =>
+      d.kind === "const" ? `  ${d.name} = ${plainExpr(d.value)}` : "").join("\n"));
     const fns = module.decls.filter((d) => d.kind === "fn");
     if (fns.length) parts.push("EVENTS\n" + fns.map((d) => d.kind === "fn"
-      ? `  EVENT ${d.name}\n  THEN\n${indent(d.body.map((s) => stmtText(s, plainExpr)).join("\n"), 2)}\n  END` : "").join("\n"));
+      ? `  EVENT ${d.name}\n  THEN\n${indent(d.body.filter((st) => {
+          if (st.kind === "expr") { losses.t2("event-b/print",
+            "expression/print statement has no Event-B form"); return false; }
+          return true;
+        }).map((s) => stmtText(s, plainExpr)).join(" ;\n"), 2)}\n  END` : "").join("\n"));
     for (const d of module.decls) {
       if (d.kind === "native") { if (d.lang !== "event-b")
         losses.t2(`native/${d.lang}`, `native ${d.lang} block cannot emit as event-b`);
         parts.push(d.source); }
-      else if (d.kind !== "struct" && d.kind !== "fn")
+      else if (d.kind !== "struct" && d.kind !== "fn" && d.kind !== "const")
         losses.t2(`event-b/emit-${d.kind}`, `${d.kind} decl has no Event-B subset form`);
     }
     parts.push("END");
@@ -1424,7 +1527,7 @@ export const zNotation = machinePreset({
 });
 // PRISM: bounded ints (wrap declared), probabilistic transitions native.
 export const prism = machinePreset({
-  lang: "prism", name: "PRISM", ext: ["smg"],
+  lang: "prism", name: "PRISM", ext: ["smg"], prep: { lowerEnum: true },
   sem: sem({ intOverflow: "wrap", division: "float", truthiness: "c-like",
     null: "null", memory: "manual" }),
   lift(src, losses) {
@@ -1484,7 +1587,7 @@ export const prism = machinePreset({
 });
 // SMV (NuSMV): bounded vars, next/TRANS/spec native.
 export const smv = machinePreset({
-  lang: "smv", name: "SMV", ext: ["smv"],
+  lang: "smv", name: "SMV", ext: ["smv"], prep: { lowerEnum: true },
   sem: sem({ intOverflow: "wrap", division: "trunc", truthiness: "c-like",
     null: "null", memory: "manual" }),
   lift(src, losses) {
@@ -1760,9 +1863,13 @@ export const sdc = preset("sdc", "Synopsys Design Constraints", ["sdc"], dataSem
   (module) => { const losses = new Losses(); const parts: string[] = [];
     for (const d of module.decls) {
       if (d.kind === "fn") for (const s of d.body) {
-        if (s.kind === "expr" && s.expr.kind === "call" && s.expr.callee.kind === "name")
+        if (s.kind === "expr" && s.expr.kind === "call" &&
+            s.expr.callee.kind === "name" && SDC_CMDS.has(s.expr.callee.name))
           parts.push(`${s.expr.callee.name} ${s.expr.args.map((a) =>
             a.kind === "string" ? a.value : plainExpr(a)).join(" ")}`);
+        else if (s.kind === "expr")
+          losses.t2("sdc/emit-stmt",
+            "non-SDC call/statement has no SDC constraint form; declared, not emitted");
         else if (s.kind === "native" && s.lang === "sdc") parts.push(s.source);
         else losses.t2("sdc/emit-stmt", `${s.kind} statement has no SDC subset form`);
       }
@@ -1914,7 +2021,9 @@ export const systemc = preset("systemc", "SystemC", ["systemc"],
         return `void ${d.name}(${d.params.map((p) => `int ${p.name}`).join(", ")}) {\n${indent(stmts(d.body))}\n}`;
       if (d.kind === "const") return `const int ${d.name} = ${expr(d.value)};`;
       return null;
-    }, '#include <systemc.h>\nusing namespace sc_core;'));
+    }, '#include <systemc.h>\nusing namespace sc_core;',
+    (m, losses) => prepProof(m, "systemc", losses,
+      { lowerClass: false })));
 // SystemVerilog: module/ports/assign/function subset; always_*/initial/
 // fork/join concurrency + timing (#delay, @edge) native. .sv stays Verilog's.
 export const systemverilog = preset("systemverilog", "SystemVerilog", ["svh"],
@@ -2043,8 +2152,10 @@ export const systemverilog = preset("systemverilog", "SystemVerilog", ["svh"],
       trim(source).slice(0, 200), "no module/ports/assign/function subset found"));
     return { module: { decls }, losses };
   },
-  (module) => {
+  (module0) => {
     const losses = new Losses();
+    const module = prepProof(module0, "systemverilog", losses, {
+      lowerEnum: false, lowerStruct: false, lowerClass: false });
     scanEmit(module, { lang: "systemverilog", string: true }, losses);
     sorryEmitScan(module, "systemverilog", losses);
     const expr = makeExpr({});
@@ -2446,8 +2557,11 @@ export const emojicode = preset("emojicode", "Emojicode", ["emojic"],
     }
     return { module: { decls: [mainFn(body)] }, losses };
   },
-  (module) => {
+  (module0) => {
     const losses = new Losses(); const lines: string[] = [];
+    const module = expandCompoundAssign(stubUnsupported(module0,
+      "emojicode", losses, { lambda: false, map: false,
+        placeholder: { kind: "int", value: 0 } }), { all: true });
     const emo = (e: Expr): string => e.kind === "string" ? `🔤${e.value}🔤`
       : e.kind === "binary" ? `${emo(e.left)} ${{ "+": "➕", "-": "➖", "*": "✖️", "/": "➗", "%": "🚮" }[e.op] ?? e.op} ${emo(e.right)}`
       : plainExpr(e);
@@ -2584,8 +2698,11 @@ export const trumpscript = preset("trumpscript", "TrumpScript", ["tr"],
     }
     return { module: { decls: [mainFn(body)] }, losses };
   },
-  (module) => {
+  (module0) => {
     const losses = new Losses(); const lines: string[] = [];
+    const module = expandCompoundAssign(stubUnsupported(module0,
+      "trumpscript", losses, { lambda: false, map: false,
+        placeholder: { kind: "int", value: 0 } }), { all: true });
     const words = (e: Expr): string => e.kind === "binary"
       ? `${words(e.left)} ${{ "+": "plus", "-": "minus", "*": "times", "/": "over" }[e.op] ?? e.op} ${words(e.right)}`
       : plainExpr(e);
