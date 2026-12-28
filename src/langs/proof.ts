@@ -698,7 +698,7 @@ function doStmts(lang: ProofLang, lines: string[], losses: Losses): Stmt[] {
   }
   return out;
 }
-const isMainName = (n: string) => n === "main" || n === "Main";
+const isMainName = (n: string) => n === "main" || n === "Main" || n === "_main";
 
 // ---------- Lean4 ----------
 function liftLean(src: string): { module: Module; losses: Losses } {
@@ -1301,6 +1301,10 @@ function dafnyStmts(src: string, losses: Losses): Stmt[] {
         init: m[3] ? parseExprStr("dafny", m[3], losses) : undefined });
     else if ((m = st.match(/^print\s+(.+)$/s))) {
       const args = splitTop(m[1]!, ",").map((a) => parseExprStr("dafny", a, losses));
+      // canonical IR print adds the newline Dafny print does not:
+      // a trailing "\n" arg is that newline, not a second argument
+      const last = args[args.length - 1];
+      if (last?.kind === "string" && last.value === "\n") args.pop();
       out.push({ kind: "expr", expr: { kind: "call", callee: { kind: "name", name: "print" }, args } });
     }
     else if ((m = st.match(/^return\s*(.*)$/s)))
@@ -1567,6 +1571,12 @@ function emitExpr(lang: ProofLang, e: Expr, losses: Losses): string {
         return `(${self(e.left)} div ${self(e.right)})`;
       if ((lang === "agda" || lang === "idris" || lang === "isabelle") && e.op === "%")
         return `(${self(e.left)} mod ${self(e.right)})`;
+      // string concatenation: ++ in Lean/Idris/Agda (String + is not
+      // concatenation there), + only in Dafny
+      const stringy = (x: Expr) => x.kind === "string" || x.kind === "interp" ||
+        (x.kind === "binary" && x.op === "+" && (stringy(x.left) || stringy(x.right)));
+      if (e.op === "+" && stringy(e) && ["lean", "idris", "agda"].includes(lang))
+        return `(${self(e.left)} ++ ${self(e.right)})`;
       const op = OP_EMIT[lang][e.op] ?? e.op;
       return `(${self(e.left)} ${op} ${self(e.right)})`;
     }
@@ -1582,7 +1592,17 @@ function emitExpr(lang: ProofLang, e: Expr, losses: Losses): string {
         if (lang === "coq" || lang === "isabelle")
           losses.t1(`${lang}/print`, `${lang} has no runtime print in the logic; emitted as ${PRINT_EMIT[lang]} placeholder`);
         const args = e.args.length ? e.args : [{ kind: "string", value: "" } as Expr];
-        if (lang === "dafny") return `print ${args.map(self).join(", ")}`;
+        if (lang === "dafny") {
+          // Dafny print adds no newline; IR print does. Interp parts
+          // print as separate args (int + string is not a Dafny +).
+          const flat = args.flatMap((a) => a.kind === "interp"
+            ? a.parts.filter((p) => p !== "")
+                .map((p) => typeof p === "string" ? JSON.stringify(p) : self(p))
+            : [self(a)]);
+          const last = args[args.length - 1];
+          const hasNl = last?.kind === "string" && last.value.endsWith("\n");
+          return `print ${hasNl ? flat.join(", ") : [...flat, '"\\n"'].join(", ")}`;
+        }
         return `${PRINT_EMIT[lang]} ${args.map(atom).join(" ")}`;
       }
       if (flat === "len") {
@@ -1631,12 +1651,22 @@ function emitBodyExpr(lang: ProofLang, body: Stmt[], losses: Losses): string {
       return `${bind} ${lang === "dafny" ? ";" : "in"} ${emitBodyExpr(lang, rest, losses)}`;
     }
     case "if": {
-      const then = emitBodyExpr(lang, first.then, losses);
-      const els = first.else ? emitBodyExpr(lang, first.else, losses)
-        : (losses.t1(`${lang}/if-no-else`, "if without else emitted with unit else"), "()");
-      const tail = rest.length ? emitBodyExpr(lang, rest, losses) : null;
-      const ifExpr = `if ${emitExpr(lang, first.cond, losses)} then ${then} else ${els}`;
-      return tail ? `let _ = (${ifExpr}) ${lang === "dafny" ? ";" : "in"} ${tail}` : ifExpr;
+      // Continuation semantics: a branch that returns yields its value;
+      // a branch that falls through continues with `rest`. The old
+      // `let _ = (if ...); rest` discarded every branch return, so
+      // clamp/fib/classify always yielded the fallthrough value.
+      const returns = (ss: Stmt[]): boolean => {
+        const last = ss[ss.length - 1];
+        if (!last) return false;
+        if (last.kind === "return") return true;
+        if (last.kind === "if") return returns(last.then) && !!last.else && returns(last.else);
+        return false;
+      };
+      const branch = (ss: Stmt[]) =>
+        emitBodyExpr(lang, returns(ss) ? ss : [...ss, ...rest], losses);
+      const then = branch(first.then);
+      const els = branch(first.else ?? []);
+      return `if ${emitExpr(lang, first.cond, losses)} then ${then} else ${els}`;
     }
     case "return": return first.value ? emitExpr(lang, first.value, losses) : "()";
     case "comment": return emitBodyExpr(lang, rest, losses);
@@ -1653,7 +1683,38 @@ function emitBodyExpr(lang: ProofLang, body: Stmt[], losses: Losses): string {
 const commentLine = (lang: ProofLang, text: string) =>
   lang === "coq" || lang === "fstar" || lang === "isabelle" ? `(* ${text.replace(/\*\)/g, "* )")} *)`
     : `${META[lang].comment} ${text.replace(/\n/g, " ")}`;
-function emitMain(lang: ProofLang, d: Extract<Decl, { kind: "fn" }>, losses: Losses): string {
+/** Dafny methods cannot be called inside expressions; extract such calls
+ *  to temp assignments before the statement that uses their value. */
+let dafnyTempSeq = 0;
+function dafnyExtract(e: Expr, methods: Set<string>, losses: Losses):
+  { pre: string[]; expr: Expr } {
+  const pre: string[] = [];
+  const walk = (x: Expr): Expr => {
+    switch (x.kind) {
+      case "call": {
+        const args = x.args.map(walk);
+        const flat = x.callee.kind === "name" ? x.callee.name : null;
+        if (flat && methods.has(flat)) {
+          const tmp = `_slop_r${dafnyTempSeq++}`;
+          pre.push(`var ${tmp} := ${emitExpr("dafny", { ...x, args }, losses)};`);
+          return { kind: "name", name: tmp };
+        }
+        return { ...x, args };
+      }
+      case "binary": return { ...x, left: walk(x.left), right: walk(x.right) };
+      case "unary": return { ...x, expr: walk(x.expr) };
+      case "interp": return { ...x, parts: x.parts.map((q) =>
+        typeof q === "string" ? q : walk(q)) };
+      case "index": return { ...x, object: walk(x.object), index: walk(x.index) };
+      case "member": return { ...x, object: walk(x.object) };
+      case "array": return { ...x, items: x.items.map(walk) };
+      default: return x;
+    }
+  };
+  return { pre, expr: walk(e) };
+}
+function emitMain(lang: ProofLang, d: Extract<Decl, { kind: "fn" }>, losses: Losses,
+  methods: Set<string> = new Set()): string {
   const lines: string[] = [];
   for (const s of d.body) {
     switch (s.kind) {
@@ -1661,7 +1722,13 @@ function emitMain(lang: ProofLang, d: Extract<Decl, { kind: "fn" }>, losses: Los
         ? `let ${s.mutable ? "mut " : ""}${s.name} := ${s.init ? emitExpr(lang, s.init, losses) : "0"}`
         : lang === "dafny" ? `var ${s.name} := ${s.init ? emitExpr(lang, s.init, losses) : "0"};`
         : `let ${s.name} = ${s.init ? emitExpr(lang, s.init, losses) : "0"}`); break;
-      case "expr": lines.push(emitExpr(lang, s.expr, losses) + (lang === "dafny" ? ";" : "")); break;
+      case "expr": {
+        if (lang === "dafny") {
+          const { pre, expr } = dafnyExtract(s.expr, methods, losses);
+          lines.push(...pre, emitExpr(lang, expr, losses) + ";");
+        } else lines.push(emitExpr(lang, s.expr, losses));
+        break;
+      }
       case "return": if (s.value) lines.push(lang === "dafny"
         ? `return ${emitExpr(lang, s.value, losses)};` : `return ${emitExpr(lang, s.value, losses)}`); break;
       case "assign":
@@ -1671,7 +1738,7 @@ function emitMain(lang: ProofLang, d: Extract<Decl, { kind: "fn" }>, losses: Los
         break;
       case "comment": lines.push(commentLine(lang, s.text)); break;
       default:
-        if (lang === "dafny") lines.push(emitDafnyStmt(s, losses));
+        if (lang === "dafny") lines.push(emitDafnyStmt(s, losses, methods));
         else { losses.t2(`${lang}/${s.kind}`, `${s.kind} in main is native-only for ${META[lang].name}`);
           lines.push(commentLine(lang, `slop T2 ${s.kind}`)); }
     }
@@ -1689,17 +1756,27 @@ function emitMain(lang: ProofLang, d: Extract<Decl, { kind: "fn" }>, losses: Los
       return `definition main :: "unit" where\n  "main = ()"`;
   }
 }
-function emitDafnyStmt(s: Stmt, losses: Losses): string {
-  const body = (ss: Stmt[]) => ss.map((x) => emitDafnyStmt(x, losses)
+function emitDafnyStmt(s: Stmt, losses: Losses, methods: Set<string> = new Set()): string {
+  const body = (ss: Stmt[]) => ss.map((x) => emitDafnyStmt(x, losses, methods)
     .split("\n").map((l) => "  " + l).join("\n")).join("\n");
   switch (s.kind) {
     case "let": return `var ${s.name}${s.type ? `: ${emitType("dafny", s.type, losses)}` : ""}${s.init ? ` := ${emitExpr("dafny", s.init, losses)}` : ""};`;
-    case "assign": return `${emitExpr("dafny", s.target, losses)} ${s.op === "=" ? ":=" : s.op} ${emitExpr("dafny", s.value, losses)};`;
-    case "return": return `return${s.value ? " " + emitExpr("dafny", s.value, losses) : ""};`;
-    case "expr": return `${emitExpr("dafny", s.expr, losses)};`;
+    case "assign": return s.op === "="
+      ? `${emitExpr("dafny", s.target, losses)} := ${emitExpr("dafny", s.value, losses)};`
+      // Dafny has no compound assignment; expand x += e to x := x + e
+      : `${emitExpr("dafny", s.target, losses)} := ${emitExpr("dafny", s.target, losses)} ${s.op.slice(0, -1)} ${emitExpr("dafny", s.value, losses)};`;
+    case "return": {
+      if (!s.value) return "return;";
+      const { pre, expr } = dafnyExtract(s.value, methods, losses);
+      return [...pre, `return ${emitExpr("dafny", expr, losses)};`].join("\n");
+    }
+    case "expr": {
+      const { pre, expr } = dafnyExtract(s.expr, methods, losses);
+      return [...pre, `${emitExpr("dafny", expr, losses)};`].join("\n");
+    }
     case "if": return `if ${emitExpr("dafny", s.cond, losses)} {\n${body(s.then)}\n}${s.else ? ` else {\n${body(s.else)}\n}` : ""}`;
     case "while": return `while ${emitExpr("dafny", s.cond, losses)} {\n${body(s.body)}\n}`;
-    case "forRange": return `for ${s.name} := ${emitExpr("dafny", s.from, losses)} to ${emitExpr("dafny", s.to, losses)} {\n${body(s.body)}\n}`;
+    case "forRange": return `for ${s.name} := ${emitExpr("dafny", s.from, losses)} to ${s.inclusive ? `(${emitExpr("dafny", s.to, losses)} + 1)` : emitExpr("dafny", s.to, losses)} {\n${body(s.body)}\n}`;
     case "forEach": losses.t1("dafny/forEach", "forEach lowered to index loop placeholder");
       return `for ${s.name} := 0 to |${emitExpr("dafny", s.iter, losses)}| {\n${body(s.body)}\n}`;
     case "break": return "break;";
@@ -1710,7 +1787,7 @@ function emitDafnyStmt(s: Stmt, losses: Losses): string {
     case "forC": losses.t2("dafny/forC", "C-style for is native-only"); return "// slop T2 forC";
   }
 }
-function emitDecl(lang: ProofLang, d: Decl, losses: Losses): string {
+function emitDecl(lang: ProofLang, d: Decl, losses: Losses, methods: Set<string> = new Set()): string {
   const E = (e: Expr) => emitExpr(lang, e, losses);
   const Ty = (t?: Type) => emitType(lang, t, losses);
   switch (d.kind) {
@@ -1763,7 +1840,7 @@ function emitDecl(lang: ProofLang, d: Decl, losses: Losses): string {
     case "fn": {
       if (d.async) losses.t2(`${lang}/async`, "async fn has no proof-lang equivalent");
       if (isMainName(d.name) && (d.ret?.kind === "void" || !d.ret ||
-          d.body.some((s) => s.kind === "expr"))) return emitMain(lang, d, losses);
+          d.body.some((s) => s.kind === "expr"))) return emitMain(lang, d, losses, methods);
       const body = lang === "dafny" && (d.ret?.kind === "void" ||
         d.body.some((s) => ["while", "assign", "forRange"].includes(s.kind)))
         ? "" : emitBodyExpr(lang, d.body, losses);
@@ -1782,8 +1859,13 @@ function emitDecl(lang: ProofLang, d: Decl, losses: Losses): string {
         }
         case "fstar": return `let ${d.name}${ps.map((p) => ` (${p.name} : ${Ty(p.type)})`).join("")}${d.ret ? ` : ${Ty(d.ret)}` : ""} =\n  ${body}`;
         case "dafny": {
-          if (d.ret?.kind === "void" || d.body.some((s) => ["while", "assign", "forRange"].includes(s.kind)))
-            return `method ${d.name}(${ps.map((p) => `${p.name}: ${Ty(p.type)}`).join(", ")}) {\n${d.body.map((s) => "  " + emitDafnyStmt(s, losses)).join("\n")}\n}`;
+          if (methods.has(d.name)) {
+            const returnsValue = d.body.some((s) => s.kind === "return" && s.value) ||
+              (d.ret && d.ret.kind !== "void");
+            const ret = returnsValue
+              ? ` returns (result: ${Ty(d.ret && d.ret.kind !== "void" ? d.ret : undefined)})` : "";
+            return `method ${d.name}(${ps.map((p) => `${p.name}: ${Ty(p.type)}`).join(", ")})${ret} {\n${d.body.map((s) => "  " + emitDafnyStmt(s, losses, methods).split("\n").join("\n  ")).join("\n")}\n}`;
+          }
           return `function ${d.name}(${ps.map((p) => `${p.name}: ${Ty(p.type)}`).join(", ")})${d.ret ? `: ${Ty(d.ret)}` : ""} {\n  ${body}\n}`;
         }
       }
@@ -1791,6 +1873,7 @@ function emitDecl(lang: ProofLang, d: Decl, losses: Losses): string {
   }
 }
 function emitModule(lang: ProofLang, module: Module): { code: string; losses: Losses } {
+  dafnyTempSeq = 0; // deterministic temp names per emit
   const losses = new Losses();
   const parts: string[] = [];
   if (lang === "isabelle") {
@@ -1802,7 +1885,16 @@ function emitModule(lang: ProofLang, module: Module): { code: string; losses: Lo
   } else {
     if (lang === "fstar") parts.push(`module ${module.name ?? "Slop"}`);
     if (lang === "agda") parts.push(`module ${module.name ?? "Slop"} where`);
-    for (const d of module.decls) parts.push(emitDecl(lang, d, losses));
+    // Dafny: imperative fns are methods (callable only as statements /
+    // assignment RHS), pure fns are functions (callable in expressions)
+    const methods = new Set<string>();
+    if (lang === "dafny")
+      for (const d of module.decls)
+        if (d.kind === "fn" && !isMainName(d.name) &&
+            (d.ret?.kind === "void" ||
+             d.body.some((s) => ["while", "assign", "forRange", "forEach"].includes(s.kind))))
+          methods.add(d.name);
+    for (const d of module.decls) parts.push(emitDecl(lang, d, losses, methods));
   }
   return { code: parts.filter(Boolean).join("\n\n") + "\n", losses };
 }

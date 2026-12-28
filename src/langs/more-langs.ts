@@ -3495,25 +3495,62 @@ function awkEmit(module: Module): { code: string; losses: Losses } {
   emitGate(module, "awk", losses, { lambda: false, struct: false, enum: false,
     alias: false, map: false });
   t1(losses, "awk/types", "AWK is dynamic (number/string duality); IR types dropped, indices emitted 1-based");
-  const expr = (e: Expr): string => exprStr(e, {
-    calls: { print: "print", len: "length" },
-    nullLit: '""', trueLit: "1", falseLit: "0",
-    op: { "&&": "&&", "||": "||" },
-    interp: (parts, self) => parts.map((pt) =>
-      typeof pt === "string" ? (pt ? JSON.stringify(pt) : null) : self(pt))
-      .filter(Boolean).join(" ") || '""',
-    mapLit: () => '""',
-    lambda: () => '""',
-  });
-  // index +1 (1-based), array literal via split in let
-  const exprIdx = (e: Expr): string =>
-    e.kind === "index"
-      ? `${exprIdx(e.object)}[${e.index.kind === "int" ? e.index.value + 1 : `${exprIdx(e.index)} + 1`}]`
-      : expr(e);
+  // Recursive expr: index +1 (1-based) at ANY depth (print(nums[0] +
+  // nums[5]) used to skip the shift), string + is juxtaposition
+  // (s + "!" is numeric addition in AWK and yields 0).
+  const strVars = new Set<string>();
+  const fnRets = new Map(module.decls.filter((d) => d.kind === "fn")
+    .map((d) => { const f = d as Extract<Decl, { kind: "fn" }>;
+      return [f.name, f.ret?.kind] as [string, string | undefined]; }));
+  const isStr = (e: Expr): boolean =>
+    e.kind === "string" || e.kind === "interp" ||
+    (e.kind === "binary" && e.op === "+" && (isStr(e.left) || isStr(e.right))) ||
+    (e.kind === "name" && strVars.has(e.name)) ||
+    (e.kind === "call" && e.callee.kind === "name" &&
+      (e.callee.name === "str" || fnRets.get(e.callee.name) === "string"));
+  const exprIdx = (e: Expr): string => {
+    switch (e.kind) {
+      case "int": case "float": return String(e.value);
+      case "bool": return e.value ? "1" : "0";
+      case "string": return JSON.stringify(e.value);
+      case "null": return '""';
+      case "name": return e.name;
+      case "interp": return "(" + (e.parts
+        .map((pt) => typeof pt === "string" ? (pt ? JSON.stringify(pt) : null) : exprIdx(pt))
+        .filter(Boolean).join(" ") || '""') + ")";
+      case "array": return '""';
+      case "map": return '""';
+      case "binary":
+        if (e.op === "+" && isStr(e))
+          return `(${exprIdx(e.left)} ${exprIdx(e.right)})`;
+        if (e.op === "//")
+          return `int(${exprIdx(e.left)} / ${exprIdx(e.right)})`;
+        return `(${exprIdx(e.left)} ${e.op} ${exprIdx(e.right)})`;
+      case "unary": return `${e.op === "!" ? "!" : e.op}${exprIdx(e.expr)}`;
+      case "call": {
+        const flat = flattenName(e.callee);
+        if (flat === "print") return `print(${e.args.map(exprIdx).join(", ")})`;
+        if (flat === "len") return `length(${e.args.map(exprIdx).join(", ")})`;
+        if (flat === "str") return `(${exprIdx(e.args[0] ?? { kind: "string", value: "" })} "")`;
+        return `${exprIdx(e.callee)}(${e.args.map(exprIdx).join(", ")})`;
+      }
+      case "member": return `${exprIdx(e.object)}["${e.name}"]`;
+      case "index":
+        return e.index.kind === "string"
+          ? `${exprIdx(e.object)}[${JSON.stringify(e.index.value)}]`
+          : `${exprIdx(e.object)}[${e.index.kind === "int" ? e.index.value + 1 : `${exprIdx(e.index)} + 1`}]`;
+      case "lambda": return '""';
+      case "new": return `${exprIdx(e.callee)}(${e.args.map(exprIdx).join(", ")})`;
+      case "await": return exprIdx(e.expr);
+      case "native": return '""';
+    }
+  };
+  let forEachSeq = 0;
   const stmts = (ss: Stmt[]): string => ss.map(stmt).join("\n");
   function stmt(s: Stmt): string {
     switch (s.kind) {
       case "let":
+        if (s.type?.kind === "string" || (s.init && isStr(s.init))) strVars.add(s.name);
         if (s.init?.kind === "array" && s.init.items.every((x) => x.kind === "int" || x.kind === "float" || x.kind === "string"))
           return `split(${JSON.stringify(s.init.items.map((x) => String((x as { value: unknown }).value)).join(" "))}, ${s.name})`;
         return `${s.name} = ${s.init ? exprIdx(s.init) : '""'}`;
@@ -3526,7 +3563,11 @@ function awkEmit(module: Module): { code: string; losses: Losses } {
       case "if": return `if (${exprIdx(s.cond)}) {\n${indent(stmts(s.then))}\n}${s.else ? ` else {\n${indent(stmts(s.else))}\n}` : ""}`;
       case "while": return `while (${exprIdx(s.cond)}) {\n${indent(stmts(s.body))}\n}`;
       case "forRange": return `for (${s.name} = ${exprIdx(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${exprIdx(s.to)}; ${s.name}++) {\n${indent(stmts(s.body))}\n}`;
-      case "forEach": return `for (${s.name} in ${exprIdx(s.iter)}) {\n${indent(stmts(s.body))}\n}`;
+      case "forEach": {
+        // AWK for (x in xs) iterates KEYS (1..n), not values
+        const key = `_k${forEachSeq++}`;
+        return `for (${key} in ${exprIdx(s.iter)}) {\n${indent(`${s.name} = ${exprIdx(s.iter)}[${key}]\n${stmts(s.body)}`)}\n}`;
+      }
       case "forC": return `for (${s.init ? stmt(s.init) : ""}; ${s.cond ? exprIdx(s.cond) : ""}; ${s.step ? stmt(s.step) : ""}) {\n${indent(stmts(s.body))}\n}`;
       case "break": return "break";
       case "continue": return "continue";
@@ -3537,10 +3578,14 @@ function awkEmit(module: Module): { code: string; losses: Losses } {
   const out: string[] = [];
   for (const d of module.decls) {
     switch (d.kind) {
-      case "fn":
+      case "fn": {
+        const savedStr = new Set(strVars);
+        for (const pp of d.params) if (pp.type?.kind === "string") strVars.add(pp.name);
         if (d.name === "_main") out.push(`BEGIN {\n${indent(stmts(d.body))}\n}`);
         else out.push(`function ${d.name}(${d.params.map((x) => x.name).join(", ")}) {\n${indent(stmts(d.body))}\n}`);
+        strVars.clear(); for (const v of savedStr) strVars.add(v);
         break;
+      }
       case "const": out.push(`BEGIN { ${d.name} = ${exprIdx(d.value)} }`); break;
       case "import": out.push(`@include ${JSON.stringify(d.source)}`); break;
       case "comment": out.push(`# ${d.text}`); break;
