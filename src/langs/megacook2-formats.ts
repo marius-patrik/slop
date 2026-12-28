@@ -5681,7 +5681,7 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
     case "null": return '""';
     case "interp":
       return `"${e.parts.map((p) => typeof p === "string" ? p
-        : p.kind === "name" ? `$${p.name}`
+        : p.kind === "name" ? `\${${p.name}}`
         : p.kind === "call" ? `$(${exprToShell(p, lang, losses)})`
         : exprToShell(p, lang, losses, true)).join("")}"`;
     case "binary": {
@@ -5699,7 +5699,7 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
         (x.kind === "binary" && x.op === "+" && (stringy(x.left) || stringy(x.right)));
       if (e.op === "+" && (stringy(e.left) || stringy(e.right))) {
         const part = (x: Expr): string => x.kind === "string" ? x.value
-          : x.kind === "name" ? `$${x.name}`
+          : x.kind === "name" ? `\${${x.name}}`
           : x.kind === "interp" ? x.parts.map((q) =>
               typeof q === "string" ? q : part(q)).join("")
           : x.kind === "binary" && x.op === "+"
@@ -6287,6 +6287,58 @@ function shellCond(src: string, lang: string, known: Set<string>,
 function emitPosixFamily(decls: Decl[], lang: string,
   losses: Losses): string {
   const out: string[] = [];
+  // Variable kinds, so string += concatenates instead of doing
+  // arithmetic on the string's text (s += "ab" used to print 0).
+  const kinds = new Map<string, string>();
+  const kindOf = (e: Expr): string => {
+    switch (e.kind) {
+      case "string": case "interp": return "string";
+      case "int": case "float": case "bool": return "number";
+      case "array": return "array";
+      case "name": return kinds.get(e.name) ?? "unknown";
+      case "binary":
+        if (e.op === "+" &&
+            (kindOf(e.left) === "string" || kindOf(e.right) === "string"))
+          return "string";
+        return "number";
+      case "unary": return "number";
+      case "call":
+        if (e.callee.kind === "member" &&
+            ["upper", "lower", "trim", "replace", "replaceAll"]
+              .includes(e.callee.name)) return "string";
+        if (e.callee.kind === "name" && e.callee.name === "len")
+          return "number";
+        if (e.callee.kind === "name" && e.callee.name === "str")
+          return "string";
+        return "unknown";
+      case "ternary": {
+        const t = kindOf(e.then);
+        return t === kindOf(e.else) ? t : "unknown";
+      }
+      default: return "unknown";
+    }
+  };
+  const typeKind = (t?: { kind: string }): string =>
+    t?.kind === "string" ? "string"
+    : t && ["int", "float", "bool"].includes(t.kind) ? "number"
+    : t?.kind === "array" ? "array" : "unknown";
+  // Render a value as a segment inside double quotes (for s="${s}...").
+  const segment = (e: Expr): string => {
+    switch (e.kind) {
+      case "string":
+        return e.value.replace(/([\\"$`])/g, "\\$1");
+      case "name": return `\${${e.name}}`;
+      case "int": case "float": return String(e.value);
+      case "interp":
+        return e.parts.map((p) => typeof p === "string"
+          ? p.replace(/([\\"$`])/g, "\\$1") : segment(p)).join("");
+      case "binary":
+        if (e.op === "+" && kindOf(e) === "string")
+          return segment(e.left) + segment(e.right);
+        return exprToShell(e, lang, losses, true);
+      default: return exprToShell(e, lang, losses, true);
+    }
+  };
   const condStr = (e: Expr): string => {
     if (e.kind === "binary" && (e.op === "&&" || e.op === "||"))
       return `${condStr(e.left)} ${e.op} ${condStr(e.right)}`;
@@ -6308,6 +6360,8 @@ function emitPosixFamily(decls: Decl[], lang: string,
     switch (s.kind) {
       case "comment": return [`${pad}# ${s.text}`];
       case "let":
+        kinds.set(s.name, s.type ? typeKind(s.type)
+          : s.init ? kindOf(s.init) : "unknown");
         if (s.init?.kind === "array" && lang !== "oil") {
           if (lang === "posix-shell") {
             losses.t2(`${lang}/array`,
@@ -6325,6 +6379,15 @@ function emitPosixFamily(decls: Decl[], lang: string,
           : `${pad}${s.name}=${s.init ? exprToShell(s.init, lang, losses, true) : '""'}`];
       case "assign": {
         const target = s.target.kind === "name" ? s.target.name : "x";
+        if (s.op === "+=" && lang !== "oil" &&
+            (kinds.get(target) === "string" ||
+             ((kinds.get(target) ?? "unknown") === "unknown" &&
+              kindOf(s.value) === "string"))) {
+          losses.t1(`${lang}/compound-assign`,
+            "+= on a string bridged as concatenation");
+          kinds.set(target, "string");
+          return [`${pad}${target}="\${${target}}${segment(s.value)}"`];
+        }
         if (s.op !== "=") {
           losses.t1(`${lang}/compound-assign`,
             `${s.op} bridged as arithmetic assignment`);
@@ -6334,6 +6397,7 @@ function emitPosixFamily(decls: Decl[], lang: string,
           return [`${pad}${target}=$(( ${target} ${s.op[0]} ` +
             `${exprToShell(s.value, lang, losses).replace(/^\$([A-Za-z_])/, "$1")} ))`];
         }
+        kinds.set(target, kindOf(s.value));
         return [lang === "oil"
           ? `${pad}setvar ${target} = ${exprToShell(s.value, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")}`
           : `${pad}${target}=${exprToShell(s.value, lang, losses, true)}`];
@@ -6392,6 +6456,8 @@ function emitPosixFamily(decls: Decl[], lang: string,
           ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}done`];
       // (binary conds render as [ a -lt b ] via exprToShell)
       case "forEach": {
+        kinds.set(s.name, s.iter.kind === "array" && s.iter.items[0]
+          ? kindOf(s.iter.items[0]) : "unknown");
         const iter = s.iter.kind === "array"
           ? s.iter.items.map((x) => exprToShell(x, lang, losses)).join(" ")
           : exprToShell(s.iter, lang, losses);
@@ -6402,6 +6468,7 @@ function emitPosixFamily(decls: Decl[], lang: string,
           ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}done`];
       }
       case "forRange":
+        kinds.set(s.name, "number");
         losses.t1(`${lang}/for-range`, "range loop bridged as while loop");
         return [
           ...stmt({ kind: "let", name: s.name, mutable: true, init: s.from },
@@ -6442,15 +6509,18 @@ function emitPosixFamily(decls: Decl[], lang: string,
         if (d.params.length && lang !== "oil")
           losses.t1(`${lang}/params`,
             `parameters of ${d.name} are positional ($1..) in ${lang}`);
-        if (lang === "oil")
-          out.push(`proc ${d.name}` +
-            (d.params.length
-              ? ` (${d.params.map((x) => x.name).join(", ")})` : "") + " {",
-            ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
-        else
-          out.push(`${d.name}() {`,
-            ...d.params.map((p, idx) => `  local ${p.name}="$${idx + 1}"`),
-            ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
+        { const saved = new Map(kinds);
+          for (const p of d.params) kinds.set(p.name, typeKind(p.type));
+          if (lang === "oil")
+            out.push(`proc ${d.name}` +
+              (d.params.length
+                ? ` (${d.params.map((x) => x.name).join(", ")})` : "") + " {",
+              ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
+          else
+            out.push(`${d.name}() {`,
+              ...d.params.map((p, idx) => `  local ${p.name}="$${idx + 1}"`),
+              ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
+          kinds.clear(); for (const [k, v] of saved) kinds.set(k, v); }
         break;
       case "native":
         if (d.lang === lang) out.push(d.source);
@@ -7432,6 +7502,41 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
   },
   (decls, losses) => {
     const out: string[] = [];
+    // Variable kinds, so numeric += is incr/expr and only string +=
+    // is append (total += x used to append digits: "1456", not 16).
+    const kinds = new Map<string, string>();
+    const kindOf = (e: Expr): string => {
+      switch (e.kind) {
+        case "string": case "interp": return "string";
+        case "int": case "float": case "bool": return "number";
+        case "array": return "array";
+        case "name": return kinds.get(e.name) ?? "unknown";
+        case "binary":
+          if (e.op === "+" &&
+              (kindOf(e.left) === "string" || kindOf(e.right) === "string"))
+            return "string";
+          return "number";
+        case "unary": return "number";
+        case "call":
+          if (e.callee.kind === "member" &&
+              ["upper", "lower", "trim"].includes(e.callee.name))
+            return "string";
+          if (e.callee.kind === "name" && e.callee.name === "len")
+            return "number";
+          if (e.callee.kind === "name" && e.callee.name === "slice")
+            return "string";
+          return "unknown";
+        case "ternary": {
+          const t = kindOf(e.then);
+          return t === kindOf(e.else) ? t : "unknown";
+        }
+        default: return "unknown";
+      }
+    };
+    const typeKind = (t?: { kind: string }): string =>
+      t?.kind === "string" ? "string"
+      : t && ["int", "float", "bool"].includes(t.kind) ? "number"
+      : t?.kind === "array" ? "array" : "unknown";
     const arg = (e: Expr): string => {
       switch (e.kind) {
         case "string": return JSON.stringify(e.value);
@@ -7439,17 +7544,14 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
         case "int": case "float": return String(e.value);
         case "interp":
           return `"${e.parts.map((p) => typeof p === "string" ? p
-            : p.kind === "name" ? `$${p.name}` : arg(p)).join("")}"`;
+            : p.kind === "name" ? `\${${p.name}}` : arg(p)).join("")}"`;
         case "bool": return e.value ? "1" : "0";
         case "null": return '""';
         case "binary": {
-          const stringy = (x: Expr): boolean => x.kind === "string" ||
-            x.kind === "interp" ||
-            (x.kind === "binary" && x.op === "+" &&
-              (stringy(x.left) || stringy(x.right)));
+          const stringy = (x: Expr): boolean => kindOf(x) === "string";
           if (e.op === "+" && (stringy(e.left) || stringy(e.right))) {
             const part = (x: Expr): string => x.kind === "string" ? x.value
-              : x.kind === "name" ? `$${x.name}`
+              : x.kind === "name" ? `\${${x.name}}`
               : x.kind === "interp" ? x.parts.map((q) =>
                   typeof q === "string" ? q : part(q)).join("")
               : x.kind === "binary" && x.op === "+"
@@ -7475,7 +7577,9 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           }
           if (e.callee.kind === "name" && e.callee.name === "len" &&
               e.args[0])
-            return `[llength ${arg(e.args[0])}]`;
+            return kindOf(e.args[0]) === "string"
+              ? `[string length ${arg(e.args[0])}]`
+              : `[llength ${arg(e.args[0])}]`;
           if (e.callee.kind === "name" && e.callee.name === "slice" &&
               e.args[0] && e.args[1]?.kind === "int" &&
               e.args[2]?.kind === "int")
@@ -7500,17 +7604,38 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           const name = s.kind === "let" ? s.name
             : s.target.kind === "name" ? s.target.name : "x";
           const value = s.kind === "let" ? s.init : s.value;
-          if (s.kind === "assign" && s.op === "+=" &&
-              value?.kind === "int")
-            return [`${pad}incr ${name}${value.value === 1 ? "" : " " + value.value}`];
-          if (s.kind === "assign" && s.op === "+=" && value &&
-              (value.kind === "string" || value.kind === "name" ||
-               value.kind === "interp"))
+          if (s.kind === "assign" && s.op === "+=" && value) {
+            const tk = kinds.get(name) ?? "unknown";
+            const vk = kindOf(value);
+            if (tk === "string" || (tk === "unknown" && vk === "string")) {
+              kinds.set(name, "string");
+              return [`${pad}append ${name} ${arg(value)}`];
+            }
+            if (tk === "number" || vk === "number") {
+              kinds.set(name, "number");
+              return value.kind === "int"
+                ? [`${pad}incr ${name}${value.value === 1 ? "" : " " + value.value}`]
+                : [`${pad}set ${name} [expr {$${name} + ${arg(value)}}]`];
+            }
+            // Untyped both sides: append (legacy), but name it —
+            // a numeric accumulator here needs a typed/initialised var.
+            losses.t1("expect/compound-assign",
+              "+= on untyped variables emitted as append (string); " +
+              "numeric accumulation needs an initialised/typed target");
             return [`${pad}append ${name} ${arg(value)}`];
-          if (value?.kind === "array")
-            return [`${pad}set ${name} {${value.items
-              .map((x) => x.kind === "string" ? x.value : arg(x))
-              .join(" ")}}`];
+          }
+          kinds.set(name, s.kind === "let" && s.type
+            ? typeKind(s.type) : value ? kindOf(value) : "unknown");
+          if (value?.kind === "array") {
+            const plain = value.items.every((x) =>
+              x.kind === "int" || x.kind === "float" ||
+              (x.kind === "string" && !/[\s{}$[\]";\\]/.test(x.value)));
+            return plain
+              ? [`${pad}set ${name} {${value.items
+                  .map((x) => x.kind === "string" ? x.value : arg(x))
+                  .join(" ")}}`]
+              : [`${pad}set ${name} ${arg(value)}`];
+          }
           if (s.kind === "assign" && s.op !== "=")
             return [`${pad}set ${name} [expr {$${name} ${s.op[0]} ${value ? arg(value) : "0"}}]`];
           return [`${pad}set ${name} ${value ? arg(value) : '""'}`];
@@ -7555,10 +7680,21 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
         }
         case "forEach": {
-          const iter = s.iter.kind === "array"
-            ? s.iter.items.map((x) => x.kind === "string" ? x.value : arg(x)).join(" ")
+          kinds.set(s.name, s.iter.kind === "array" && s.iter.items[0]
+            ? kindOf(s.iter.items[0]) : "unknown");
+          // Braces suppress substitution: foreach x {$xs} iterates the
+          // literal string "$xs" once. Only a plain literal list may
+          // be braced; a variable/call list stays unbraced.
+          const plain = s.iter.kind === "array" &&
+            s.iter.items.every((x) => x.kind === "int" ||
+              x.kind === "float" ||
+              (x.kind === "string" && !/[\s{}$[\]";\\]/.test(x.value)));
+          const iter = plain && s.iter.kind === "array"
+            ? `{${s.iter.items
+                .map((x) => x.kind === "string" ? x.value : arg(x))
+                .join(" ")}}`
             : arg(s.iter);
-          return [`${pad}foreach ${s.name} {${iter}} {`,
+          return [`${pad}foreach ${s.name} ${iter} {`,
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
         }
         case "break": case "continue": return [`${pad}${s.kind}`];
@@ -7574,9 +7710,13 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
     for (const d of decls) {
       if (d.kind === "fn" && (d.name === "main" || d.name === "_main"))
         out.push(...d.body.flatMap((s) => stmt(s, 0)));
-      else if (d.kind === "fn")
+      else if (d.kind === "fn") {
+        const saved = new Map(kinds);
+        for (const p of d.params) kinds.set(p.name, typeKind(p.type));
         out.push(`proc ${d.name} {${d.params.map((p) => p.name).join(" ")}} {`,
           ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
+        kinds.clear(); for (const [k, v] of saved) kinds.set(k, v);
+      }
       else if (d.kind === "comment") out.push(`# ${d.text}`);
       else if (d.kind === "const")
         out.push(...stmt({ kind: "let", name: d.name, mutable: false,

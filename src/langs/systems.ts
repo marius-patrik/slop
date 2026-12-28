@@ -5121,6 +5121,15 @@ function bashEmit(module: Module) {
       return `${local}${s.name}=${s.init ? val(s.init, env) : '""'}`;
     },
     assign: (s) => {
+      // String/array += must not go through (( )): arithmetic on a
+      // string's text yields 0 (s += "ab" printed 0). Target kind
+      // wins when known; else a stringy/array value decides.
+      if (s.op === "+=" && s.target.kind === "name" &&
+          (env.get(s.target.name)?.kind === "string" ||
+           env.get(s.target.name)?.kind === "array" ||
+           (!["int", "float", "bool"].includes(env.get(s.target.name)?.kind ?? "") &&
+            (isStringy(s.value, env, sigs) || s.value.kind === "array"))))
+        return `${s.target.name}+=${val(s.value, env)}`;
       if (s.op !== "=" && s.target.kind === "name")
         return `(( ${s.target.name} ${s.op} ${arith(s.value, env)} ))`;
       if (s.target.kind === "index")
@@ -5148,6 +5157,12 @@ function bashEmit(module: Module) {
         if (flat && fnNames.has(flat))
           return `${flat} ${callArgs(flat, e.args, env)}`;
       }
+      if (e.kind === "binary" && e.op === "+=" && e.left.kind === "name" &&
+          (env.get(e.left.name)?.kind === "string" ||
+           env.get(e.left.name)?.kind === "array" ||
+           (!["int", "float", "bool"].includes(env.get(e.left.name)?.kind ?? "") &&
+            (isStringy(e.right, env, sigs) || e.right.kind === "array"))))
+        return `${e.left.name}+=${val(e.right, env)}`;
       if (e.kind === "binary" && (e.op === "+=" || e.op === "-=") && e.left.kind === "name")
         return `(( ${e.left.name} ${e.op} ${arith(e.right, env)} ))`;
       return val(e, env);

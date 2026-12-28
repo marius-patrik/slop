@@ -3551,12 +3551,32 @@ function awkEmit(module: Module): { code: string; losses: Losses } {
     switch (s.kind) {
       case "let":
         if (s.type?.kind === "string" || (s.init && isStr(s.init))) strVars.add(s.name);
+        else strVars.delete(s.name);
         if (s.init?.kind === "array" && s.init.items.every((x) => x.kind === "int" || x.kind === "float" || x.kind === "string"))
           return `split(${JSON.stringify(s.init.items.map((x) => String((x as { value: unknown }).value)).join(" "))}, ${s.name})`;
         return `${s.name} = ${s.init ? exprIdx(s.init) : '""'}`;
-      case "assign": return `${exprIdx(s.target)} ${s.op} ${exprIdx(s.value)}`;
+      case "assign": {
+        // String += is juxtaposition in AWK; s += "ab" is numeric
+        // addition and prints 0.
+        if (s.op === "+=" && s.target.kind === "name" &&
+            (strVars.has(s.target.name) || isStr(s.value))) {
+          strVars.add(s.target.name);
+          return `${s.target.name} = (${s.target.name} ${exprIdx(s.value)})`;
+        }
+        if (s.op === "=" && s.target.kind === "name") {
+          if (isStr(s.value)) strVars.add(s.target.name);
+          else strVars.delete(s.target.name);
+        }
+        return `${exprIdx(s.target)} ${s.op} ${exprIdx(s.value)}`;
+      }
       case "return": return `return${s.value ? " " + exprIdx(s.value) : ""}`;
       case "expr":
+        if (s.expr.kind === "binary" && s.expr.op === "+=" &&
+            s.expr.left.kind === "name" &&
+            (strVars.has(s.expr.left.name) || isStr(s.expr.right))) {
+          strVars.add(s.expr.left.name);
+          return `${s.expr.left.name} = (${s.expr.left.name} ${exprIdx(s.expr.right)})`;
+        }
         return s.expr.kind === "call" && flattenName(s.expr.callee) === "print"
           ? `print ${s.expr.args.map(exprIdx).join(", ")}`
           : exprIdx(s.expr);
@@ -3564,8 +3584,21 @@ function awkEmit(module: Module): { code: string; losses: Losses } {
       case "while": return `while (${exprIdx(s.cond)}) {\n${indent(stmts(s.body))}\n}`;
       case "forRange": return `for (${s.name} = ${exprIdx(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${exprIdx(s.to)}; ${s.name}++) {\n${indent(stmts(s.body))}\n}`;
       case "forEach": {
-        // AWK for (x in xs) iterates KEYS (1..n), not values
+        // AWK for (x in xs) iterates KEYS (1..n), not values.
+        // A literal list needs a temp array first: exprIdx(array)
+        // is "" (no array value form), so for (_k in "") never ran.
         const key = `_k${forEachSeq++}`;
+        if (s.iter.kind === "array") {
+          const tmp = `_a${forEachSeq}`;
+          if (s.iter.items[0] && isStr(s.iter.items[0])) strVars.add(s.name);
+          const fill = s.iter.items.every((x) =>
+            x.kind === "int" || x.kind === "float" || x.kind === "string")
+            ? `split(${JSON.stringify(s.iter.items.map((x) => String((x as { value: unknown }).value)).join(" "))}, ${tmp})`
+            : s.iter.items.map((x, i) => `${tmp}[${i + 1}] = ${exprIdx(x)}`).join("\n");
+          // Index loop, not for-in: AWK iteration order is
+          // unspecified, which would break break/continue semantics.
+          return `${fill}\nfor (${key} = 1; ${key} <= ${s.iter.items.length}; ${key}++) {\n${indent(`${s.name} = ${tmp}[${key}]\n${stmts(s.body)}`)}\n}`;
+        }
         return `for (${key} in ${exprIdx(s.iter)}) {\n${indent(`${s.name} = ${exprIdx(s.iter)}[${key}]\n${stmts(s.body)}`)}\n}`;
       }
       case "forC": return `for (${s.init ? stmt(s.init) : ""}; ${s.cond ? exprIdx(s.cond) : ""}; ${s.step ? stmt(s.step) : ""}) {\n${indent(stmts(s.body))}\n}`;
