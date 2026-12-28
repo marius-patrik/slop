@@ -3,8 +3,8 @@
 // failures, slowest entries.
 //
 // Usage: bun scripts/corpus-report.ts [--json] [--to rust,go]
-//        [--case add-clamp-sum,fib-classify-interp] [--concurrency 4]
-//        [--timeout-ms 30000] [--shard 0/4] [--top 25]
+//        [--case add-clamp-sum,fib-classify-interp] [--tag try,class]
+//        [--concurrency 4] [--timeout-ms 30000] [--shard 0/4] [--top 25]
 // Exit: 0 no failures · 3 mismatch/compile-failed/run-failed present
 //       2 usage error. Refused/skipped never fail the run — they are
 //       reported, ranked, and named, not hidden and not green.
@@ -25,14 +25,15 @@ function flag(name: string): string | undefined {
 function usage(msg: string): never {
   console.error(`corpus-report: ${msg}`);
   console.error("usage: bun scripts/corpus-report.ts [--json] [--to a,b] [--case a,b] " +
-    "[--concurrency N] [--timeout-ms N] [--shard i/n] [--top N]");
+    "[--tag try,class] [--concurrency N] [--timeout-ms N] [--shard i/n] [--top N]");
   process.exit(2);
 }
-const known = new Set(["--json", "--to", "--case", "--concurrency", "--timeout-ms", "--shard", "--top"]);
+const known = new Set(["--json", "--to", "--case", "--tag", "--concurrency", "--timeout-ms", "--shard", "--top"]);
 for (const a of args) if (a.startsWith("--") && !known.has(a)) usage(`unknown flag ${a}`);
 
 const json = args.includes("--json");
 const targets = flag("--to")?.split(",").filter(Boolean);
+const tags = flag("--tag")?.split(",").filter(Boolean);
 const caseNames = flag("--case")?.split(",").filter(Boolean);
 const cases = caseNames ? CORPUS.filter((c) => caseNames.includes(c.name)) : undefined;
 if (caseNames && cases!.length !== caseNames.length)
@@ -55,16 +56,21 @@ if (shardArg !== undefined) {
 }
 
 let lastProgress = 0;
-const report = await runCorpus(cases, {
-  targets, concurrency, timeoutMs, shard,
-  onProgress: json ? undefined : (done, total) => {
-    // stderr, throttled: stdout stays the report.
-    if (done === total || done - lastProgress >= 250) {
-      lastProgress = done;
-      console.error(`corpus: ${done}/${total}`);
-    }
-  },
-});
+let report;
+try {
+  report = await runCorpus(cases, {
+    targets, tags, concurrency, timeoutMs, shard,
+    onProgress: json ? undefined : (done, total) => {
+      // stderr, throttled: stdout stays the report.
+      if (done === total || done - lastProgress >= 250) {
+        lastProgress = done;
+        console.error(`corpus: ${done}/${total}`);
+      }
+    },
+  });
+} catch (e) {
+  usage((e as Error).message);
+}
 const a = analyzeCorpus(report);
 const present = report.toolchains.filter((t) => t.checkMode !== null).map((t) => t.lang);
 const missing = report.toolchains.filter((t) => t.checkMode === null).map((t) => t.lang);
@@ -73,11 +79,15 @@ if (json) {
   console.log(JSON.stringify({
     summary: report.summary, durationMs: report.durationMs,
     totalJobs: report.totalJobs, shard: report.shard,
-    byCase: a.byCase, byTarget: a.byTarget,
+    byCase: a.byCase, byTarget: a.byTarget, byTag: a.byTag,
     refusals: a.refusals.slice(0, top),
+    refusalsByFamily: a.refusalsByFamily.slice(0, top),
     refusalConstructsTotal: a.refusals.length,
+    refusedEntries: a.refusedEntries,
     fullyRefusedTargets: a.fullyRefusedTargets,
+    targetCoverage: a.targetCoverage,
     skippedByTool: a.skippedByTool, skippedByKind: a.skippedByKind,
+    skippedDetail: a.skippedDetail,
     failures: a.failures, slowest: a.slowest,
     toolchains: a.toolchains,
     toolchainsPresent: present, toolchainsMissing: missing,
@@ -98,13 +108,19 @@ if (json) {
     `(${t.pythonParserOnly} via python3 stdlib parser only)`);
   console.log(`differential verdict possible here for ${t.differentialPossible}/${t.executable} ` +
     `executable languages (preset + checker + runner all present)`);
-  console.log(`top refusals (entries / targets / side / construct):`);
+  console.log(`by tag: ${Object.entries(a.byTag).sort(([x], [y]) => x.localeCompare(y))
+    .map(([tag, c]) => `${tag}[${Object.entries(c).map(([k, n]) => `${k} ${n}`).join(", ")}]`)
+    .join("  ")}`);
+  console.log(`top refusals (sole-blocker / entries / targets / side / construct):`);
   for (const r of a.refusals.slice(0, top))
-    console.log(`  ${r.entries}\t${r.targets} targets\t${r.side}\t${r.construct} — ${r.example.slice(0, 110)}`);
-  console.log(`refusal constructs total: ${a.refusals.length}; ` +
-    `targets refused on every case: ${a.fullyRefusedTargets.length}`);
+    console.log(`  ${r.soleBlockerEntries} sole\t${r.entries} entries\t${r.targets} targets\t${r.side}\t${r.construct} — ${r.example.slice(0, 110)}`);
+  console.log(`refusal constructs total: ${a.refusals.length} over ${a.refusedEntries} refused entries; ` +
+    `targets refused on every case: ${a.fullyRefusedTargets.length}; ` +
+    `targets verified at least once: ${a.targetCoverage.verifiedAtLeastOnce.length}/${a.targetCoverage.tried}`);
   console.log(`skipped by kind: check-only ${a.skippedByKind["check-only"]}, ` +
     `missing-tool ${a.skippedByKind["missing-tool"]}, other ${a.skippedByKind.other}`);
+  console.log(`skipped detail: ${Object.entries(a.skippedDetail)
+    .filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join(", ")}`);
   if (a.skippedByTool.length) {
     console.log("skipped by missing tool (install = unlock):");
     for (const g of a.skippedByTool.slice(0, top))
