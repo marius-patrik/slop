@@ -296,8 +296,13 @@ function emitXmlNode(n: XmlNode, depth: number): string {
   if (!kids.length) return `${pad}<${n.tag}${attrs}/>`;
   if (kids.every((c) => typeof c === "string"))
     return `${pad}<${n.tag}${attrs}>${escXml(kids.join("").trim())}</${n.tag}>`;
-  const inner = kids.map((c) => typeof c === "string"
-    ? `${pad}  ${escXml(c.trim())}` : emitXmlNode(c, depth + 1)).join("\n");
+  if (kids.some((c) => typeof c === "string")) {
+    // mixed content: keep inline order/spacing on one line
+    const inner = kids.map((c) => typeof c === "string"
+      ? escXml(c) : emitXmlNode(c, 0).trim()).join("");
+    return `${pad}<${n.tag}${attrs}>${inner.trim()}</${n.tag}>`;
+  }
+  const inner = kids.map((c) => emitXmlNode(c as XmlNode, depth + 1)).join("\n");
   return `${pad}<${n.tag}${attrs}>\n${inner}\n${pad}</${n.tag}>`;
 }
 
@@ -609,6 +614,11 @@ type XmlEmitCfg = {
   lang: string;
   root: (body: XmlNode[], meta: Record<string, DocData>, losses: Losses) => XmlNode;
   heading: (level: number) => string;
+  /** level>1 heading wrapper (section) for title-only vocabularies */
+  sectionTag?: string;
+  strongAttrs?: Record<string, string>;
+  hrOk?: boolean; // false: no <hr> in vocabulary (DITA/DocBook)
+  codeAttrs?: (lang: string) => Record<string, string>;
   para: string; strong: string; em: string; codeInline: string;
   codeBlock: string; quote: string; listU: string; listO: string;
   item: string; link: (href: string, kids: XmlNode[]) => XmlNode;
@@ -623,7 +633,8 @@ function xmlEmitInlines(nodes: DocInline[], cfg: XmlEmitCfg,
   for (const n of nodes) {
     switch (n.kind) {
       case "text": out.push(n.text); break;
-      case "strong": out.push({ tag: cfg.strong, attrs: {},
+      case "strong": out.push({ tag: cfg.strong,
+        attrs: { ...(cfg.strongAttrs ?? {}) },
         children: xmlEmitInlines(n.children, cfg, losses) }); break;
       case "emphasis": out.push({ tag: cfg.em, attrs: {},
         children: xmlEmitInlines(n.children, cfg, losses) }); break;
@@ -633,10 +644,9 @@ function xmlEmitInlines(nodes: DocInline[], cfg: XmlEmitCfg,
           children: xmlEmitInlines(n.children, cfg, losses) }); break;
       case "code": out.push({ tag: cfg.codeInline, attrs: {}, children: [n.text] }); break;
       case "link": {
+        // keep inline order: text and elements interleaved as authored
         const kids = xmlEmitInlines(n.children, cfg, losses);
-        out.push(cfg.link(n.href, kids.filter((k): k is XmlNode => typeof k !== "string")
-          .concat(kids.filter((k): k is string => typeof k === "string")
-            .map((s) => ({ tag: "#text", attrs: {}, children: [s] })))));
+        out.push(cfg.link(n.href, kids as XmlNode[]));
         break;
       }
       case "image": out.push(cfg.image(n.src, n.alt)); break;
@@ -662,9 +672,13 @@ function xmlEmitBlocks(blocks: DocBlock[], cfg: XmlEmitCfg,
   const out: XmlNode[] = [];
   for (const b of blocks) {
     switch (b.kind) {
-      case "heading":
-        out.push({ tag: cfg.heading(b.level), attrs: {},
-          children: xmlEmitInlines(b.children, cfg, losses) }); break;
+      case "heading": {
+        const title: XmlNode = { tag: cfg.heading(b.level), attrs: {},
+          children: xmlEmitInlines(b.children, cfg, losses) };
+        out.push(b.level > 1 && cfg.sectionTag
+          ? { tag: cfg.sectionTag, attrs: {}, children: [title] } : title);
+        break;
+      }
       case "para":
         out.push({ tag: cfg.para, attrs: {},
           children: xmlEmitInlines(b.children, cfg, losses) }); break;
@@ -683,13 +697,20 @@ function xmlEmitBlocks(blocks: DocBlock[], cfg: XmlEmitCfg,
           }) }); break;
       case "code":
         out.push({ tag: cfg.codeBlock,
-          attrs: b.lang ? { language: b.lang } : {}, children: [b.text] }); break;
+          attrs: b.lang ? (cfg.codeAttrs?.(b.lang) ?? { language: b.lang }) : {},
+          children: [b.text] }); break;
       case "quote":
         out.push({ tag: cfg.quote, attrs: {},
           children: xmlEmitBlocks(b.blocks, cfg, losses) }); break;
       case "table":
         out.push(cfg.table(b, (c) => xmlEmitInlines(c, cfg, losses))); break;
-      case "hr": out.push({ tag: "hr", attrs: {}, children: [] }); break;
+      case "hr":
+        if (cfg.hrOk === false) {
+          note("T1", `${cfg.lang}/hr`,
+            `thematic break has no ${cfg.lang} element; dropped, not faked as <hr>`);
+          out.push({ tag: "#comment", attrs: {}, children: ["---"] });
+        } else out.push({ tag: "hr", attrs: {}, children: [] });
+        break;
       case "math": out.push(texToMathml(b.tex, losses)); break;
       case "footnoteDef":
         note("T1", `${cfg.lang}/footnote`, `footnote def [${b.id}] emitted as quote`);
@@ -775,7 +796,8 @@ export const dita = xmlDocPreset("lang/dita", "DITA", ["dita", "ditamap"],
         isTitle ? first : { tag: "title", attrs: {}, children: [title] },
         { tag: "body", attrs: {}, children: isTitle ? rest : body }] };
     },
-    heading: () => "title", para: "p", strong: "b", em: "i",
+    heading: () => "title", sectionTag: "section", hrOk: false,
+    para: "p", strong: "b", em: "i",
     codeInline: "codeph", codeBlock: "codeblock", quote: "note",
     listU: "ul", listO: "ol", item: "li",
     link: (href, kids) => ({ tag: "xref", attrs: { href }, children: kids }),
@@ -839,7 +861,9 @@ export const docbook = xmlDocPreset("lang/docbook", "DocBook", ["dbk"],
               children: [typeof meta.title === "string" ? meta.title : "Article"] },
           ...(isTitle ? rest : body)] };
     },
-    heading: () => "title", para: "para", strong: "emphasis", em: "emphasis",
+    heading: () => "title", sectionTag: "section", hrOk: false,
+    para: "para", strong: "emphasis", strongAttrs: { role: "bold" },
+    em: "emphasis",
     codeInline: "literal", codeBlock: "programlisting", quote: "blockquote",
     listU: "itemizedlist", listO: "orderedlist", item: "listitem",
     link: (href, kids) => ({ tag: "link", attrs: { "xlink:href": href }, children: kids }),
@@ -922,7 +946,9 @@ export const xhtml = docPreset("lang/xhtml", "XHTML", ["xhtml"],
             { tag: "title", attrs: {},
               children: [typeof meta.title === "string" ? meta.title : "Document"] }] },
           { tag: "body", attrs: {}, children: body }] }),
-      heading: (l) => `h${Math.min(l, 6)}`, para: "p", strong: "strong",
+      heading: (l) => `h${Math.min(l, 6)}`,
+      codeAttrs: (lang) => ({ class: `language-${lang}` }),
+      para: "p", strong: "strong",
       em: "em", codeInline: "code", codeBlock: "pre", quote: "blockquote",
       listU: "ul", listO: "ol", item: "li",
       link: (href, kids) => ({ tag: "a", attrs: { href }, children: kids }),
@@ -1028,8 +1054,13 @@ export const smil = docPreset("lang/smil", "SMIL", ["smi", "smil"],
       children: [
         { tag: "head", attrs: {}, children: Object.entries(meta).map(([k, v]) =>
           ({ tag: "meta", attrs: { name: k, content: String(v) }, children: [] })) },
-        { tag: "body", attrs: {}, children: [
-          { tag: "seq", attrs: {}, children: blocks.flatMap(mediaOf) }] }] };
+        { tag: "body", attrs: {}, children: (() => {
+          const media = blocks.flatMap(mediaOf);
+          return media.length === 1 &&
+              ["par", "seq", "excl", "switch"].includes(localTag(media[0]!.tag))
+            ? media
+            : [{ tag: "seq", attrs: {}, children: media }];
+        })() }] };
     return `<?xml version="1.0" encoding="UTF-8"?>\n` + emitXmlNode(root, 0) + "\n";
   });
 
@@ -1542,11 +1573,19 @@ export const jupyter = docPreset("lang/jupyter", "Jupyter Notebook", ["ipynb"],
     }
     flushMd();
     const kernel = typeof meta.kernel === "string" ? meta.kernel : "python3";
+    const codeLangs = [...new Set(blocks
+      .filter((b) => b.kind === "code")
+      .map((b) => (b as Extract<DocBlock, { kind: "code" }>).lang)
+      .filter(Boolean))];
+    if (codeLangs.length > 1)
+      losses.t1("jupyter/multi-language",
+        `code cells in [${codeLangs.join(", ")}]; notebook kernel is one language`);
+    const language = codeLangs[0] ?? "python";
     return JSON.stringify({
       cells,
       metadata: {
-        kernelspec: { display_name: kernel, language: "python", name: kernel },
-        language_info: { name: "python" },
+        kernelspec: { display_name: kernel, language, name: kernel },
+        language_info: { name: language },
         ...(typeof meta.title === "string" ? { title: meta.title } : {}),
       },
       nbformat: 4, nbformat_minor: 5,
@@ -1752,8 +1791,12 @@ export const rtf = docPreset("lang/rtf", "Rich Text Format", ["rtf"],
           case "list":
             if (b.ordered)
               losses.t1("rtf/ordered-list", "ordered list emitted with bullets");
-            for (const it of b.items)
+            for (const it of b.items) {
+              if (it.blocks.some((x) => x.kind === "list"))
+                losses.t1("rtf/nested-list",
+                  "nested list flattened into the parent item paragraph");
               out.push(`\\pard\\bullet\\tab ${it.blocks.map(blockPlain).map(esc).join(" ")}\\par`);
+            }
             break;
           case "code":
             out.push(`\\pard\\f1 ${esc(b.text).replace(/\n/g, "\\line ")}\\f0\\par`);
@@ -1848,6 +1891,21 @@ export const tex = docPreset("lang/tex", "Plain TeX", [],
             : m[1] === "it" ? { kind: "emphasis", children: inner }
             : { kind: "code", text: plainText(inner) });
           i = s.length;
+        } else if ((m = /^\\(textbf|textit|texttt|emph)\{/.exec(rest))) {
+          flush();
+          note("T1", `tex/${m[1]}`,
+            `\\${m[1]}{...} is LaTeX syntax in a plain-TeX file; bridged`);
+          let depth = 1, j = m[0].length;
+          while (j < rest.length && depth > 0) {
+            if (rest[j] === "{") depth++;
+            else if (rest[j] === "}") depth--;
+            if (depth > 0) j++;
+          }
+          const inner = inlinesOf(rest.slice(m[0].length, j));
+          out.push(m[1] === "textbf" ? { kind: "strong", children: inner }
+            : m[1] === "texttt" ? { kind: "code", text: plainText(inner) }
+            : { kind: "emphasis", children: inner });
+          i += j + 1;
         } else if ((m = /^\\([%&#$_^{}~\\])/.exec(rest))) {
           buf += m[1] === "\\" ? "\n" : m[1];
           i += m[0].length;
@@ -1944,6 +2002,9 @@ export const tex = docPreset("lang/tex", "Plain TeX", [],
         case "list":
           if (b.ordered)
             losses.t1("tex/ordered-list", "ordered list emitted as \\item bullets");
+          if (b.items.some((it) => it.blocks.some((x) => x.kind === "list")))
+            losses.t1("tex/nested-list",
+              "nested list flattened into the parent \\item");
           out.push(b.items.map((it) =>
             `\\item{--} ${it.blocks.map(blockPlain).map(esc).join(" ")}`).join("\n"));
           break;
@@ -2014,6 +2075,18 @@ class ByteReader {
       throw new Error(`${this.lang}: ${this.buf.length - this.pos} trailing byte(s)`);
   }
 }
+/** Strict UTF-8: invalid sequences refuse, never U+FFFD-mangled. */
+function utf8Strict(bytes: Uint8Array, lang: string): string {
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+  catch { throw new Error(`${lang}: invalid UTF-8 in text string; refused`); }
+}
+/** Non-finite floats have no JSON form: report, never silent null. */
+function finiteOrReport(v: number, lang: string, losses: Losses): number {
+  if (!Number.isFinite(v))
+    losses.t1(`${lang}/non-finite`,
+      `${v} has no JSON representation; kept in IR, JSON targets emit null`);
+  return v;
+}
 class ByteWriter {
   out: number[] = [];
   u8(n: number) { this.out.push(n & 0xff); }
@@ -2027,37 +2100,50 @@ class ByteWriter {
 // key: T2 with the exact type name.
 function bsonDecode(bytes: Uint8Array, losses: Losses): DocData {
   const r = new ByteReader(bytes, "bson");
-  const readDoc = (isArray: boolean): DocData => {
+  const readDoc = (isArray: boolean, depth = 0): DocData => {
+    if (depth > 512) throw new Error("bson: nesting deeper than 512; refused");
     const len = r.view(4).getInt32(0, true);
+    if (len < 5) throw new Error(`bson: document length ${len} < 5; corrupt`);
     const start = r.pos - 4;
     const obj: Obj = {};
     const arr: DocData[] = [];
     for (;;) {
       const type = r.u8();
       if (type === 0) break;
-      let key = "";
-      for (;;) { const c = r.u8(); if (c === 0) break; key += String.fromCharCode(c); }
-      const value = readValue(type, key);
-      if (isArray) arr[parseInt(key, 10)] = value;
-      else obj[key] = value;
+      const keyBytes: number[] = [];
+      for (;;) { const c = r.u8(); if (c === 0) break; keyBytes.push(c); }
+      const key = utf8Strict(new Uint8Array(keyBytes), "bson");
+      const value = readValue(type, key, depth);
+      if (isArray) {
+        if (key !== String(arr.length))
+          throw new Error(
+            `bson: array key "${key}" out of sequence (expected ${arr.length}); corrupt`);
+        arr.push(value);
+      } else {
+        if (key in obj)
+          losses.t1("bson/duplicate-key",
+            `duplicate key "${key}"; last value wins`);
+        obj[key] = value;
+      }
     }
     if (r.pos - start !== len)
       throw new Error(`bson: document length ${len} != consumed ${r.pos - start}`);
     return isArray ? arr : obj;
   };
-  const readValue = (type: number, key: string): DocData => {
+  const readValue = (type: number, key: string, depth = 0): DocData => {
     switch (type) {
-      case 0x01: return r.view(8).getFloat64(0, true);
+      case 0x01: return finiteOrReport(r.view(8).getFloat64(0, true), "bson", losses);
       case 0x02: case 0x0e: {
         if (type === 0x0e)
           losses.t1("bson/symbol", `symbol at ${key} bridged as string`);
         const len = r.view(4).getInt32(0, true);
-        const s = new TextDecoder().decode(r.bytes(len - 1));
+        if (len < 1) throw new Error(`bson: string length ${len} at ${key}; corrupt`);
+        const s = utf8Strict(r.bytes(len - 1), "bson");
         if (r.u8() !== 0) throw new Error("bson: string missing NUL terminator");
         return s;
       }
-      case 0x03: return readDoc(false);
-      case 0x04: return readDoc(true);
+      case 0x03: return readDoc(false, depth + 1);
+      case 0x04: return readDoc(true, depth + 1);
       case 0x05: {
         const len = r.view(4).getInt32(0, true);
         const subtype = r.u8();
@@ -2071,9 +2157,18 @@ function bsonDecode(bytes: Uint8Array, losses: Losses): DocData {
         losses.t1("bson/objectid", `ObjectId at ${key} bridged as hex string`);
         return hex;
       }
-      case 0x08: return r.u8() !== 0;
+      case 0x08: {
+        const b = r.u8();
+        if (b > 1) throw new Error(`bson: bool byte ${b} at ${key}; corrupt`);
+        return b !== 0;
+      }
       case 0x09: {
         const ms = Number(r.view(8).getBigInt64(0, true));
+        if (!Number.isSafeInteger(ms) || Math.abs(ms) > 8.64e15) {
+          losses.t2("bson/datetime-range",
+            `datetime ${ms}ms at ${key} outside Date range; refused`);
+          return null;
+        }
         losses.t1("bson/datetime", `datetime at ${key} bridged as ISO string`);
         return new Date(ms).toISOString();
       }
@@ -2081,6 +2176,11 @@ function bsonDecode(bytes: Uint8Array, losses: Losses): DocData {
       case 0x10: return r.view(4).getInt32(0, true);
       case 0x11: {
         const v = r.view(8).getBigUint64(0, true);
+        if (v > BigInt(Number.MAX_SAFE_INTEGER)) {
+          losses.t2("bson/timestamp-range",
+            `timestamp at ${key} exceeds JS safe range; refused`);
+          return 0;
+        }
         losses.t1("bson/timestamp", `timestamp at ${key} bridged as number`);
         return Number(v);
       }
@@ -2191,7 +2291,8 @@ function cborDecode(bytes: Uint8Array, losses: Losses): DocData {
     }
     return Number(v);
   };
-  const read = (): DocData => {
+  const read = (depth = 0): DocData => {
+    if (depth > 512) throw new Error("cbor: nesting deeper than 512; refused");
     const ib = r.u8();
     const major = ib >> 5, info = ib & 0x1f;
     switch (major) {
@@ -2203,39 +2304,44 @@ function cborDecode(bytes: Uint8Array, losses: Losses): DocData {
           for (;;) {
             const next = r.buf[r.pos]!;
             if (next === 0xff) { r.pos++; break; }
-            const v = read();
-            chunks.push(typeof v === "string"
-              ? new TextEncoder().encode(v)
-              : new Uint8Array(Buffer.from(String(v), "base64")));
+            if ((next >> 5) !== major || (next & 0x1f) === 31)
+              throw new Error(
+                "cbor: indefinite string chunk must be a definite string of the same major type; corrupt");
+            const v = read(depth + 1);
+            chunks.push(major === 3
+              ? new TextEncoder().encode(v as string)
+              : new Uint8Array(Buffer.from(v as string, "base64")));
           }
         } else chunks.push(r.bytes(Number(readArg(info))));
         const all = Buffer.concat(chunks.map((c) => Buffer.from(c)));
-        if (major === 3) return all.toString("utf8");
+        if (major === 3) return utf8Strict(new Uint8Array(all), "cbor");
         losses.t1("cbor/bytes", "byte string bridged as base64 string");
         return all.toString("base64");
       }
       case 4: {
         const arr: DocData[] = [];
         if (info === 31) {
-          while (r.buf[r.pos] !== 0xff) arr.push(read());
+          while (r.buf[r.pos] !== 0xff) arr.push(read(depth + 1));
           r.pos++;
         } else {
           const n = Number(readArg(info));
-          for (let k = 0; k < n; k++) arr.push(read());
+          for (let k = 0; k < n; k++) arr.push(read(depth + 1));
         }
         return arr;
       }
       case 5: {
         const obj: Obj = {};
         const entry = () => {
-          const k = read();
+          const k = read(depth + 1);
           if (typeof k !== "string") {
             losses.t2("cbor/map-key",
               `non-string map key ${JSON.stringify(k)} has no DocData form; refused`);
-            read();
+            read(depth + 1);
             return;
           }
-          obj[k] = read();
+          if (k in obj)
+            losses.t1("cbor/duplicate-key", `duplicate key "${k}"; last wins`);
+          obj[k] = read(depth + 1);
         };
         if (info === 31) {
           while (r.buf[r.pos] !== 0xff) entry();
@@ -2249,7 +2355,7 @@ function cborDecode(bytes: Uint8Array, losses: Losses): DocData {
       case 6: {
         const tag = readArg(info);
         losses.t1("cbor/tag", `tag ${tag} unwrapped; tagged value kept`);
-        return read();
+        return read(depth + 1);
       }
       case 7: {
         if (info === 20) return false;
@@ -2265,11 +2371,15 @@ function cborDecode(bytes: Uint8Array, losses: Losses): DocData {
           const sign = (bits >> 15) & 1, exp = (bits >> 10) & 0x1f,
             frac = bits & 0x3ff;
           if (exp === 0) return (sign ? -1 : 1) * (frac / 1024) * 2 ** -14;
-          if (exp === 31) return frac ? NaN : (sign ? -Infinity : Infinity);
+          if (exp === 31)
+            return finiteOrReport(frac ? NaN : (sign ? -Infinity : Infinity),
+              "cbor", losses);
           return (sign ? -1 : 1) * (1 + frac / 1024) * 2 ** (exp - 15);
         }
-        if (info === 26) return r.view(4).getFloat32(0, false);
-        if (info === 27) return r.view(8).getFloat64(0, false);
+        if (info === 26)
+          return finiteOrReport(r.view(4).getFloat32(0, false), "cbor", losses);
+        if (info === 27)
+          return finiteOrReport(r.view(8).getFloat64(0, false), "cbor", losses);
         if (info === 24) {
           const simple = r.u8();
           losses.t2("cbor/simple", `simple value ${simple} not modelled; refused`);
@@ -2308,8 +2418,8 @@ function cborEncode(value: DocData, losses: Losses): Uint8Array {
     else if (v === false) w.u8(0xf4);
     else if (v === true) w.u8(0xf5);
     else if (typeof v === "number") {
-      if (Number.isInteger(v) && v >= 0) head(0, v);
-      else if (Number.isInteger(v)) head(1, -1 - v);
+      if (Number.isSafeInteger(v) && v >= 0) head(0, v);
+      else if (Number.isSafeInteger(v)) head(1, -1 - v);
       else {
         w.u8(0xfb);
         const b = new Uint8Array(8);
@@ -2338,12 +2448,13 @@ export const cbor = dataPreset("lang/cbor", "CBOR", ["cbor"],
 // ---- MessagePack -------------------------------------------------------------
 function msgpackDecode(bytes: Uint8Array, losses: Losses): DocData {
   const r = new ByteReader(bytes, "messagepack");
-  const read = (): DocData => {
+  const read = (depth = 0): DocData => {
+    if (depth > 512) throw new Error("messagepack: nesting deeper than 512; refused");
     const b = r.u8();
     if (b <= 0x7f) return b;
     if (b >= 0xe0) return b - 256;
-    if ((b & 0xf0) === 0x80) return readMap(b & 0x0f);
-    if ((b & 0xf0) === 0x90) return readArray(b & 0x0f);
+    if ((b & 0xf0) === 0x80) return readMap(b & 0x0f, depth);
+    if ((b & 0xf0) === 0x90) return readArray(b & 0x0f, depth);
     if ((b & 0xe0) === 0xa0) return readStr(b & 0x1f);
     switch (b) {
       case 0xc0: return null;
@@ -2356,8 +2467,10 @@ function msgpackDecode(bytes: Uint8Array, losses: Losses): DocData {
         losses.t1("messagepack/bin", "bin payload bridged as base64 string");
         return Buffer.from(r.bytes(len)).toString("base64");
       }
-      case 0xca: return r.view(4).getFloat32(0, false);
-      case 0xcb: return r.view(8).getFloat64(0, false);
+      case 0xca:
+        return finiteOrReport(r.view(4).getFloat32(0, false), "messagepack", losses);
+      case 0xcb:
+        return finiteOrReport(r.view(8).getFloat64(0, false), "messagepack", losses);
       case 0xcc: return r.u8();
       case 0xcd: return r.view(2).getUint16(0, false);
       case 0xce: return r.view(4).getUint32(0, false);
@@ -2384,10 +2497,10 @@ function msgpackDecode(bytes: Uint8Array, losses: Losses): DocData {
       case 0xd9: return readStr(r.u8());
       case 0xda: return readStr(r.view(2).getUint16(0, false));
       case 0xdb: return readStr(r.view(4).getUint32(0, false));
-      case 0xdc: return readArray(r.view(2).getUint16(0, false));
-      case 0xdd: return readArray(r.view(4).getUint32(0, false));
-      case 0xde: return readMap(r.view(2).getUint16(0, false));
-      case 0xdf: return readMap(r.view(4).getUint32(0, false));
+      case 0xdc: return readArray(r.view(2).getUint16(0, false), depth);
+      case 0xdd: return readArray(r.view(4).getUint32(0, false), depth);
+      case 0xde: return readMap(r.view(2).getUint16(0, false), depth);
+      case 0xdf: return readMap(r.view(4).getUint32(0, false), depth);
       case 0xc1:
         throw new Error("messagepack: 0xc1 is never used; corrupt input");
       default:
@@ -2396,19 +2509,23 @@ function msgpackDecode(bytes: Uint8Array, losses: Losses): DocData {
           `is application-defined and not modelled; refused`);
     }
   };
-  const readStr = (len: number) => new TextDecoder().decode(r.bytes(len));
-  const readArray = (n: number) => Array.from({ length: n }, () => read());
-  const readMap = (n: number) => {
+  const readStr = (len: number) => utf8Strict(r.bytes(len), "messagepack");
+  const readArray = (n: number, depth: number) =>
+    Array.from({ length: n }, () => read(depth + 1));
+  const readMap = (n: number, depth: number) => {
     const obj: Obj = {};
     for (let k = 0; k < n; k++) {
-      const key = read();
+      const key = read(depth + 1);
       if (typeof key !== "string") {
         losses.t2("messagepack/map-key",
           `non-string map key ${JSON.stringify(key)} has no DocData form; refused`);
-        read();
+        read(depth + 1);
         continue;
       }
-      obj[key] = read();
+      if (key in obj)
+        losses.t1("messagepack/duplicate-key",
+          `duplicate key "${key}"; last wins`);
+      obj[key] = read(depth + 1);
     }
     return obj;
   };
@@ -2442,7 +2559,7 @@ function msgpackEncode(value: DocData): Uint8Array {
         w.u8(0xd1);
         const b = new Uint8Array(2);
         new DataView(b.buffer).setInt16(0, v, false); w.bytes(b);
-      } else if (Number.isInteger(v)) {
+      } else if (Number.isSafeInteger(v)) {
         w.u8(0xd3);
         const b = new Uint8Array(8);
         new DataView(b.buffer).setBigInt64(0, BigInt(v), false); w.bytes(b);
@@ -2496,10 +2613,14 @@ function midiDecode(bytes: Uint8Array, losses: Losses): DocData {
   };
   tag("MThd");
   const headerLen = r.view(4).getUint32(0, false);
+  if (headerLen < 6)
+    throw new Error(`midi: header length ${headerLen} < 6; corrupt`);
   const format = r.view(2).getUint16(0, false);
   const nTracks = r.view(2).getUint16(0, false);
   const division = r.view(2).getUint16(0, false);
   if (headerLen > 6) r.bytes(headerLen - 6);
+  if (division === 0)
+    throw new Error("midi: division 0 (ticks per quarter); corrupt");
   if (division & 0x8000)
     losses.t2("midi/smpte-division",
       "SMPTE time division not modelled; ticks are frame-based");
@@ -2517,7 +2638,8 @@ function midiDecode(bytes: Uint8Array, losses: Losses): DocData {
     let tempo: number | undefined;
     const vlq = () => {
       let v = 0;
-      for (;;) {
+      for (let n = 0; ; n++) {
+        if (n === 4) throw new Error("midi: variable-length quantity over 4 bytes; corrupt");
         const b = r.u8();
         v = (v << 7) | (b & 0x7f);
         if (!(b & 0x80)) return v;
@@ -2527,7 +2649,11 @@ function midiDecode(bytes: Uint8Array, losses: Losses): DocData {
       tick += vlq();
       let status = r.buf[r.pos]!;
       if (status & 0x80) { r.pos++; running = status; }
-      else status = running;
+      else {
+        if (!running)
+          throw new Error("midi: data byte with no running status; corrupt");
+        status = running;
+      }
       if (status === 0xff) {
         const type = r.u8();
         const mlen = vlq();
@@ -2550,6 +2676,9 @@ function midiDecode(bytes: Uint8Array, losses: Losses): DocData {
       const kind = status & 0xf0, channel = status & 0x0f;
       const d1 = r.u8();
       const d2 = kind === 0xc0 || kind === 0xd0 ? 0 : r.u8();
+      if (d1 & 0x80 || d2 & 0x80)
+        throw new Error(
+          `midi: data byte >= 0x80 in status 0x${status.toString(16)} event; corrupt`);
       if (kind === 0x90 && d2 > 0) {
         const key = `${channel}:${d1}`;
         if (!open.has(key)) open.set(key, []);
@@ -2584,6 +2713,15 @@ function midiDecode(bytes: Uint8Array, losses: Losses): DocData {
       notes: notes as unknown as DocData,
     });
   }
+  // unknown trailing chunks: skip with a report, never silent
+  while (r.pos < bytes.length) {
+    if (bytes.length - r.pos < 8)
+      throw new Error(`midi: ${bytes.length - r.pos} trailing byte(s); corrupt`);
+    const chunkTag = new TextDecoder().decode(r.bytes(4));
+    const chunkLen = r.view(4).getUint32(0, false);
+    losses.t1("midi/chunk", `unknown chunk "${chunkTag}" (${chunkLen} bytes) skipped`);
+    r.bytes(chunkLen);
+  }
   for (const [kind, count] of dropped)
     losses.t1(`midi/${kind}`,
       `${count} ${kind} event(s) not modelled; notes/timing only`);
@@ -2596,9 +2734,18 @@ function midiEncode(value: DocData, losses: Losses): Uint8Array {
       "channel}]}]}; code IR has no note model — refusing, not fake notes");
     value = { tracks: [] };
   }
-  const tpq = typeof value.ticksPerQuarter === "number"
+  let tpq = typeof value.ticksPerQuarter === "number"
     ? value.ticksPerQuarter : 480;
+  if (!Number.isInteger(tpq) || tpq < 1 || tpq > 0x7fff) {
+    losses.t2("midi/ticks-per-quarter",
+      `ticksPerQuarter ${tpq} outside 1..32767; refused`);
+    tpq = 480;
+  }
   const trackList = value.tracks as DocData[];
+  if (typeof value.format === "number" &&
+      value.format !== (trackList.length > 1 ? 1 : 0))
+    losses.t1("midi/format",
+      `format ${value.format} recomputed from track count (${trackList.length})`);
   const w = new ByteWriter();
   const u16 = (n: number) => { w.u8(n >> 8); w.u8(n); };
   const u32 = (n: number) => { w.u8(n >> 24); w.u8(n >> 16); w.u8(n >> 8); w.u8(n); };
@@ -2622,10 +2769,13 @@ function midiEncode(value: DocData, losses: Losses): Uint8Array {
     }
     if (typeof tr.tempoUsPerQuarter === "number") {
       const tempo = tr.tempoUsPerQuarter;
+      if (!Number.isInteger(tempo) || tempo < 1 || tempo > 0xffffff)
+        losses.t2("midi/tempo", `tempoUsPerQuarter ${tempo} outside 1..16777215`);
       vlq(tw, 0);
       tw.bytes([0xff, 0x51, 0x03, tempo >> 16, tempo >> 8, tempo]);
     }
-    type Ev = { tick: number; bytes: number[]; off: boolean };
+    type Ev = { tick: number; bytes: number[]; off: boolean; seq: number };
+    let evSeq = 0;
     const events: Ev[] = [];
     const notes = Array.isArray(tr.notes) ? tr.notes : [];
     for (const n of notes as DocData[]) {
@@ -2636,13 +2786,29 @@ function midiEncode(value: DocData, losses: Losses): Uint8Array {
       const start = typeof n.start === "number" ? n.start : 0;
       const duration = typeof n.duration === "number" ? n.duration : tpq;
       const velocity = typeof n.velocity === "number" ? n.velocity : 64;
-      const channel = typeof n.channel === "number" ? n.channel & 0x0f : 0;
-      events.push({ tick: start, off: false,
-        bytes: [0x90 | channel, n.pitch & 0x7f, velocity & 0x7f] });
-      events.push({ tick: start + duration, off: true,
-        bytes: [0x80 | channel, n.pitch & 0x7f, 0] });
+      const channel = typeof n.channel === "number" ? n.channel : 0;
+      const bad = !Number.isInteger(n.pitch) || n.pitch < 0 || n.pitch > 127
+        ? `pitch ${n.pitch} outside 0..127`
+        : !Number.isInteger(velocity) || velocity < 1 || velocity > 127
+          ? `velocity ${velocity} outside 1..127 (0 is note-off)`
+          : !Number.isInteger(channel) || channel < 0 || channel > 15
+            ? `channel ${channel} outside 0..15`
+            : !Number.isInteger(start) || start < 0
+              ? `start ${start} is not a non-negative tick`
+              : !Number.isInteger(duration) || duration < 0
+                ? `duration ${duration} is not a non-negative tick count`
+                : null;
+      if (bad) { losses.t2("midi/note-range", bad + "; refused, not masked"); continue; }
+      events.push({ tick: start, off: false, seq: evSeq++,
+        bytes: [0x90 | channel, n.pitch, velocity] });
+      events.push({ tick: start + duration, off: true, seq: evSeq++,
+        bytes: [0x80 | channel, n.pitch, 0] });
     }
-    events.sort((a, b) => a.tick - b.tick || Number(b.off) - Number(a.off));
+    // offs before ons at a tick (retrigger), except a zero-duration
+    // note whose off follows its own on (seq order within the pair)
+    events.sort((a, b) => a.tick - b.tick ||
+      (a.off !== b.off && Math.abs(a.seq - b.seq) > 1
+        ? Number(b.off) - Number(a.off) : a.seq - b.seq));
     let last = 0;
     for (const ev of events) {
       vlq(tw, Math.max(0, ev.tick - last));
@@ -2682,7 +2848,7 @@ function parseHjson(src: string, losses: Losses): DocData {
       break;
     }
   };
-  const parseValue = (rootLevel: boolean): DocData => {
+  const parseValue = (rootLevel: boolean, inArray = false): DocData => {
     skipWsComments();
     const c = src[i];
     if (c === "{") return parseObject();
@@ -2706,9 +2872,10 @@ function parseHjson(src: string, losses: Losses): DocData {
       try { return JSON.parse(raw) as string; }
       catch { losses.t2("hjson/parse", `bad quoted string ${raw}`); return raw; }
     }
-    // quoteless: to end of line (or , } ] at root of array/object value)
+    // quoteless: to end of line; in an array also stops at , or ]
     let j = i;
-    while (j < src.length && src[j] !== "\n") j++;
+    while (j < src.length && src[j] !== "\n" &&
+           !(inArray && (src[j] === "," || src[j] === "]"))) j++;
     let text = src.slice(i, j).trim();
     // trailing comment in quoteless string is part of it per spec;
     // but a trailing , } ] separator is not
@@ -2754,7 +2921,7 @@ function parseHjson(src: string, losses: Losses): DocData {
       skipWsComments();
       if (i >= src.length) { losses.t2("hjson/parse", "unterminated array"); break; }
       if (src[i] === "]") { i++; break; }
-      arr.push(parseValue(false));
+      arr.push(parseValue(false, true));
     }
     return arr;
   };
@@ -2994,6 +3161,27 @@ function parseKdl(src: string, losses: Losses): KdlNode[] {
   return parseNodes(false);
 }
 function emitKdl(value: DocData, losses: Losses): string {
+  if (isObj(value)) {
+    // plain object bridges to nodes: key scalar -> arg, key object ->
+    // children, key array -> repeated nodes / multiple args (T1: the
+    // node model is not the object model, round-trip is not identity)
+    losses.t1("kdl/object-bridge",
+      "object bridged to KDL nodes (keys become node names); " +
+      "kdl -> json returns the node model, not the object");
+    const toNodes = (obj: Obj): DocData[] =>
+      Object.entries(obj).flatMap(([k, v]): DocData[] => {
+        if (isObj(v))
+          return [{ name: k, args: [], props: {}, children: toNodes(v) }];
+        if (Array.isArray(v) && v.some((x) => isObj(x) || Array.isArray(x)))
+          return v.map((x) => isObj(x)
+            ? { name: k, args: [], props: {}, children: toNodes(x) }
+            : { name: k, args: [x], props: {}, children: [] });
+        if (Array.isArray(v))
+          return [{ name: k, args: v, props: {}, children: [] }];
+        return [{ name: k, args: [v], props: {}, children: [] }];
+      });
+    value = toNodes(value);
+  }
   if (!Array.isArray(value)) {
     shapeT2(losses, "kdl", "an array of nodes [{name,args,props,children}]", value);
     return "";
@@ -3017,6 +3205,11 @@ function emitKdl(value: DocData, losses: Losses): string {
         continue;
       }
       const pad = "    ".repeat(indent);
+      const extra = Object.keys(n).filter((k) =>
+        !["name", "args", "props", "children"].includes(k));
+      if (extra.length)
+        losses.t2("kdl/shape",
+          `node "${n.name}" has unmodelled keys [${extra.join(", ")}]; refused`);
       const args = Array.isArray(n.args) ? n.args : [];
       const props = isObj(n.props) ? n.props : {};
       const children = Array.isArray(n.children) ? n.children : [];
@@ -3147,7 +3340,7 @@ function parseRon(src: string, losses: Losses): DocData {
       }
       return obj;
     }
-    const m = /^[A-Za-z_][\w:]*/.exec(src.slice(i));
+    const m = /^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*/.exec(src.slice(i));
     if (m) {
       const name = m[0];
       i += name.length;
@@ -3204,7 +3397,7 @@ function emitRon(value: DocData, losses: Losses, indent = 0): string {
   if (type && Array.isArray(value.$tuple))
     return `${type}(${value.$tuple.map((v) => emitRon(v, losses, indent)).join(", ")})`;
   const entries = Object.entries(value).filter(([k]) => k !== "$type");
-  if (!entries.length) return type ? `${type}()` : "()";
+  if (!entries.length) return type ? `${type}()` : "{}"; // RON map, not unit
   const body = entries.map(([k, v]) =>
     padIn + (/^[A-Za-z_]\w*$/.test(k) ? k : JSON.stringify(k)) +
     ": " + emitRon(v, losses, indent + 1) + ",").join("\n");
@@ -3441,26 +3634,30 @@ function parseNickel(src: string, losses: Losses): DocData {
     losses.t2("nickel/parse", `trailing content: ${src.slice(i, i + 40)}`);
   return value;
 }
-function emitNickel(value: DocData, indent = 0): string {
+function emitNickel(value: DocData, losses: Losses, indent = 0): string {
   const pad = "  ".repeat(indent);
   const padIn = "  ".repeat(indent + 1);
-  if (value === null) return "null";
+  if (value === null) {
+    // Nickel has no null; emitting the identifier would be a program
+    losses.t2("nickel/null", "Nickel has no null value; refused, not faked");
+    return "null";
+  }
   if (typeof value === "boolean" || typeof value === "number")
     return String(value);
   if (typeof value === "string") return JSON.stringify(value);
   if (Array.isArray(value)) {
     if (!value.length) return "[]";
     return "[\n" + value.map((v) =>
-      padIn + emitNickel(v, indent + 1) + ",").join("\n") + "\n" + pad + "]";
+      padIn + emitNickel(v, losses, indent + 1) + ",").join("\n") + "\n" + pad + "]";
   }
   const entries = Object.entries(value);
   if (!entries.length) return "{}";
   return "{\n" + entries.map(([k, v]) =>
     padIn + (/^[A-Za-z_][\w-]*$/.test(k) ? k : JSON.stringify(k)) +
-    " = " + emitNickel(v, indent + 1) + ",").join("\n") + "\n" + pad + "}";
+    " = " + emitNickel(v, losses, indent + 1) + ",").join("\n") + "\n" + pad + "}";
 }
 export const nickel = dataPreset("lang/nickel", "Nickel", ["ncl"],
-  parseNickel, (v) => emitNickel(v) + "\n");
+  parseNickel, (v, l) => emitNickel(v, l) + "\n");
 
 // ---- Cedar -----------------------------------------------------------------
 // Policy subset: @annotations, permit/forbid (principal, action, resource)
@@ -3976,11 +4173,18 @@ export const gradle = dataPreset("lang/gradle", "Gradle", ["gradle"],
       if (!t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*"))
         continue;
       let m: RegExpExecArray | null;
+      // single-line block: plugins { java } / dependencies { impl 'x' }
+      if ((m = /^(plugins|repositories|dependencies)\s*\{\s*(.+)\}\s*$/.exec(t))) {
+        ls.splice(i, 0, `${m[1]} {`,
+          ...m[2]!.split(";").map((x) => x.trim()).filter(Boolean), "}");
+        continue;
+      }
       if (/^plugins\s*\{$/.test(t)) {
         for (const l of collectBlock()) {
           const lt = l.trim();
           if (!lt) continue;
-          const pm = /^id\s+['"]([^'"]+)['"](?:\s+version\s+['"]([^'"]+)['"])?/.exec(lt);
+          const pm = /^id\s*\(?\s*['"]([^'"]+)['"]\)?(?:\s+version\s+['"]([^'"]+)['"])?/.exec(lt) ??
+            /^([A-Za-z][\w-]*)$/.exec(lt); // Kotlin DSL: plugins { java }
           if (pm) (result.plugins as DocData[]).push(
             { id: pm[1]!, ...(pm[2] ? { version: pm[2] } : {}) });
           else losses.t2("gradle/plugins", `unparsed plugin line: ${lt}`);
@@ -4114,6 +4318,28 @@ export const meson = dataPreset("lang/meson", "Meson", [],
       }
     };
     const parseValue = (): DocData => {
+      skip();
+      const startAt = i;
+      const value = parsePrimary();
+      // binary/method/index continuation: keep verbatim as {$expr} (T1),
+      // never a parse refusal for ordinary build expressions
+      skip();
+      if (/^(\+|-|\*|\/|%|==|!=|<=|>=|<|>|and\b|or\b|\.|\[)/.test(src.slice(i))) {
+        let depth = 0;
+        while (i < src.length) {
+          const ch = src[i]!;
+          if ("([{".includes(ch)) depth++;
+          else if (")]}".includes(ch)) { if (depth === 0) break; depth--; }
+          else if (depth === 0 && (ch === "," || ch === "\n")) break;
+          i++;
+        }
+        losses.t1("meson/expression",
+          `expression kept verbatim: ${src.slice(startAt, i).trim().slice(0, 60)}`);
+        return { $expr: src.slice(startAt, i).trim() };
+      }
+      return value;
+    };
+    const parsePrimary = (): DocData => {
       skip();
       const c = src[i];
       if (c === "'") {
@@ -4249,6 +4475,7 @@ export const meson = dataPreset("lang/meson", "Meson", [],
       if (typeof v === "boolean" || typeof v === "number") return String(v);
       if (typeof v === "string") return `'${v.replace(/'/g, "\\'")}'`;
       if (Array.isArray(v)) return `[${v.map(scalar).join(", ")}]`;
+      if (typeof v.$expr === "string") return v.$expr;
       if (typeof v.$call === "string")
         return callStr(v.$call, Array.isArray(v.args) ? v.args : [],
           isObj(v.kwargs) ? v.kwargs : {});
@@ -4871,8 +5098,30 @@ export const relaxng = declPreset("lang/relaxng", "RELAX NG", ["rng", "rnc"],
       }
       if (tag === "start") {
         const ref = xmlKids(n).find((k) => localTag(k.tag) === "ref");
-        if (ref) decls.push({ kind: "comment",
-          text: `start: ${ref.attrs.name}` });
+        if (ref) {
+          decls.push({ kind: "comment", text: `start: ${ref.attrs.name}` });
+          return;
+        }
+        // start directly holds the root element pattern (no define):
+        // lift it as a struct named after the element, never empty
+        const element = xmlKids(n).find((k) => localTag(k.tag) === "element");
+        if (element) {
+          const name = element.attrs.name ?? "Root";
+          const inner = xmlKids(element).filter((k) =>
+            localTag(k.tag) !== "name");
+          decls.push({ kind: "struct",
+            name: String(name).replace(/^[a-z]/, (c) => c.toUpperCase()),
+            fields: inner.flatMap((k) => fieldsOf(k, false)),
+            exported: true });
+          decls.push({ kind: "comment",
+            text: `start: ${String(name).replace(/^[a-z]/, (c) => c.toUpperCase())}` });
+        } else if (xmlKids(n).length) {
+          losses.t1("relaxng/start",
+            "start pattern without element/ref lowered to struct fields");
+          decls.push({ kind: "struct", name: "Root",
+            fields: xmlKids(n).flatMap((k) => fieldsOf(k, false)),
+            exported: true });
+        }
         return;
       }
       xmlKids(n).forEach(walk);
@@ -5222,6 +5471,8 @@ function exprToShell(e: Expr, lang: string, losses: Losses): string {
     case "int": case "float": return String(e.value);
     case "bool": return e.value ? "true" : "false";
     case "string":
+      // Oil var/setvar take expressions: bare words are not strings
+      if (lang === "oil") return JSON.stringify(e.value);
       return /^[A-Za-z0-9_./:=@%+-]+$/.test(e.value) ? e.value
         : JSON.stringify(e.value);
     case "name": return `$${e.name}`;
@@ -5233,8 +5484,14 @@ function exprToShell(e: Expr, lang: string, losses: Losses): string {
       if (["+", "-", "*", "/", "%"].includes(e.op))
         return `$(( ${exprToShell(e.left, lang, losses).replace(/^\$/, "")} ` +
           `${e.op} ${exprToShell(e.right, lang, losses).replace(/^\$/, "")} ))`;
-      return `[ ${exprToShell(e.left, lang, losses)} ${e.op} ` +
-        `${exprToShell(e.right, lang, losses)} ]`;
+      // test(1) operators: < > would be redirection inside [ ]
+      const testOp = { "==": "=", "!=": "!=", "<": "-lt", "<=": "-le",
+        ">": "-gt", ">=": "-ge" }[e.op];
+      if (testOp)
+        return `[ ${exprToShell(e.left, lang, losses)} ${testOp} ` +
+          `${exprToShell(e.right, lang, losses)} ]`;
+      losses.t2(`${lang}/expr`, `operator ${e.op} has no shell test form`);
+      return "false";
     case "unary": return `${e.op}${exprToShell(e.expr, lang, losses)}`;
     case "call": {
       const callee = e.callee.kind === "name" ? e.callee.name : "cmd";
@@ -5244,8 +5501,10 @@ function exprToShell(e: Expr, lang: string, losses: Losses): string {
     }
     case "array":
       return e.items.map((x) => exprToShell(x, lang, losses)).join(" ");
-    case "member": return exprToShell(e.object, lang, losses);
-    case "index": return exprToShell(e.object, lang, losses);
+    case "member": case "index":
+      losses.t2(`${lang}/expr`,
+        `${e.kind} access has no shell form; refused, not dropped to the object`);
+      return '""';
     case "map": case "lambda": case "await": case "new":
       losses.t2(`${lang}/expr`, `${e.kind} expression has no shell form`);
       return '""';
@@ -5466,6 +5725,7 @@ function emitPosixFamily(decls: Decl[], lang: string,
       case "while":
         return [`${pad}while ${exprToShell(s.cond, lang, losses)}; do`,
           ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}done`];
+      // (binary conds render as [ a -lt b ] via exprToShell)
       case "forEach": {
         const iter = s.iter.kind === "array"
           ? s.iter.items.map((x) => exprToShell(x, lang, losses)).join(" ")
@@ -5475,12 +5735,15 @@ function emitPosixFamily(decls: Decl[], lang: string,
       }
       case "forRange":
         losses.t1(`${lang}/for-range`, "range loop bridged as while loop");
-        return stmt({ kind: "while",
-          cond: { kind: "binary", op: s.inclusive ? "<=" : "<",
-            left: { kind: "name", name: s.name }, right: s.to },
-          body: [...s.body, { kind: "assign",
-            target: { kind: "name", name: s.name }, op: "+=",
-            value: { kind: "int", value: 1 } }] }, depth);
+        return [
+          ...stmt({ kind: "let", name: s.name, mutable: true, init: s.from },
+            depth),
+          ...stmt({ kind: "while",
+            cond: { kind: "binary", op: s.inclusive ? "<=" : "<",
+              left: { kind: "name", name: s.name }, right: s.to },
+            body: [...s.body, { kind: "assign",
+              target: { kind: "name", name: s.name }, op: "+=",
+              value: { kind: "int", value: 1 } }] }, depth)];
       case "forC":
         losses.t2(`${lang}/for-c`, "C-style for loop has no POSIX shell form");
         return [`${pad}# slop T2 forC`];
@@ -5503,7 +5766,7 @@ function emitPosixFamily(decls: Decl[], lang: string,
           init: d.value }, 0));
         break;
       case "fn":
-        if (d.name === "main" && d.params.length === 0) {
+        if ((d.name === "main" || d.name === "_main") && d.params.length === 0) {
           out.push(...d.body.flatMap((s) => stmt(s, 0)));
           break;
         }
@@ -5679,10 +5942,15 @@ export const tcsh = declPreset("lang/tcsh", "tcsh", ["tcsh", "csh"],
         }
         case "forRange":
           losses.t1("tcsh/for-range", "range loop bridged as while loop");
-          return stmt({ kind: "while",
-            cond: { kind: "binary", op: s.inclusive ? "<=" : "<",
-              left: { kind: "name", name: s.name }, right: s.to },
-            body: s.body }, depth);
+          return [
+            ...stmt({ kind: "let", name: s.name, mutable: true,
+              init: s.from }, depth),
+            ...stmt({ kind: "while",
+              cond: { kind: "binary", op: s.inclusive ? "<=" : "<",
+                left: { kind: "name", name: s.name }, right: s.to },
+              body: s.body }, depth).slice(0, -1),
+            `${pad}  @ ${s.name} = $${s.name} + 1`,
+            `${pad}end`];
         case "forC": case "try": case "throw":
           losses.t2(`tcsh/${s.kind}`, `${s.kind} has no tcsh form`);
           return [`${pad}# slop T2 ${s.kind}`];
@@ -5693,7 +5961,7 @@ export const tcsh = declPreset("lang/tcsh", "tcsh", ["tcsh", "csh"],
       }
     };
     for (const d of decls) {
-      if (d.kind === "fn" && d.name === "main") {
+      if (d.kind === "fn" && (d.name === "main" || d.name === "_main")) {
         out.push(...d.body.flatMap((s) => stmt(s, 0)));
       } else if (d.kind === "fn") {
         losses.t2("tcsh/fn",
@@ -5747,6 +6015,55 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
         losses.t2("batch/goto",
           "goto/labels are unstructured control flow; refused");
         top.push({ kind: "native", source: t, lang: "batch" });
+        continue;
+      }
+      if ((m = /^for\s+(\/L\s+)?%%([A-Za-z])\s+in\s+\(([^)]*)\)\s+do\s+(.+)$/i.exec(t))) {
+        const varName = m[2]!;
+        const bodySrc = m[4]!.replace(new RegExp(`%%${varName}`, "g"),
+          `%${varName}%`);
+        const body: Stmt[] = [];
+        const echoM = /^echo(?:\s+(.*))?$/i.exec(bodySrc);
+        if (echoM) {
+          const text = echoM[1] ?? "";
+          const parts: (string | Expr)[] = [];
+          const re = /%([A-Za-z_]\w*)%/g;
+          let last = 0, vm: RegExpExecArray | null;
+          while ((vm = re.exec(text))) {
+            if (vm.index > last) parts.push(text.slice(last, vm.index));
+            parts.push({ kind: "name", name: vm[1]! });
+            last = vm.index + vm[0].length;
+          }
+          if (last < text.length) parts.push(text.slice(last));
+          body.push({ kind: "expr", expr: { kind: "call",
+            callee: { kind: "name", name: "print" },
+            args: parts.length === 1 && typeof parts[0] === "string"
+              ? [{ kind: "string", value: parts[0] }]
+              : parts.length ? [{ kind: "interp", parts }] : [] } });
+        } else {
+          const st = shellCommandStmt(
+            bodySrc.replace(new RegExp(`%${varName}%`, "g"), `$${varName}`),
+            "batch", known, losses);
+          if (st) body.push(st);
+        }
+        if (m[1]) { // for /L %%i in (start,step,end)
+          const nums = m[3]!.split(",").map((x) => parseInt(x.trim(), 10));
+          if (nums.length === 3 && nums.every((n) => Number.isFinite(n)) &&
+              nums[1] === 1)
+            top.push({ kind: "forRange", name: varName,
+              from: { kind: "int", value: nums[0]! },
+              to: { kind: "int", value: nums[2]! }, inclusive: true, body });
+          else {
+            losses.t2("batch/for",
+              `for /L range (${m[3]}) with step != 1 not in subset`);
+            top.push({ kind: "native", source: t, lang: "batch" });
+          }
+        } else {
+          top.push({ kind: "forEach", name: varName,
+            iter: { kind: "array", items: m[3]!.trim().split(/\s+/)
+              .filter(Boolean)
+              .map((w) => ({ kind: "string", value: w } as Expr)) },
+            body });
+        }
         continue;
       }
       if (/^if\b/i.test(t) || /^for\b/i.test(t)) {
@@ -5808,8 +6125,43 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
           return [`set ${s.name}=${s.init ? arg(s.init) : ""}`];
         case "assign": {
           const name = s.target.kind === "name" ? s.target.name : "x";
+          if (s.op !== "=")
+            return [`set /a ${name}${s.op}${arg(s.value)}`];
           return [`set ${name}=${arg(s.value)}`];
         }
+        case "forRange": {
+          const to = s.inclusive ? arg(s.to)
+            : s.to.kind === "int" ? String(s.to.value - 1) : arg(s.to);
+          if (!s.inclusive && s.to.kind !== "int")
+            losses.t1("batch/for-range",
+              "exclusive range end bridged as inclusive (non-literal end)");
+          return [`for /L %%${s.name[0]} in (${arg(s.from)},1,${to}) do (`,
+            ...s.body.flatMap(stmt).map((l) => "  " + l), ")"];
+        }
+        case "forEach": {
+          const items = s.iter.kind === "array"
+            ? s.iter.items.map(arg).join(" ") : arg(s.iter);
+          return [`for %%${s.name[0]} in (${items}) do (`,
+            ...s.body.flatMap(stmt).map((l) => "  " + l), ")"];
+        }
+        case "if": {
+          const c = s.cond;
+          if (c.kind === "binary" && (c.op === "==" || c.op === "!=")) {
+            const cond = `if ${c.op === "!=" ? "not " : ""}` +
+              `"${arg(c.left)}"=="${arg(c.right)}" (`;
+            return [cond, ...s.then.flatMap(stmt).map((l) => "  " + l),
+              ...(s.else?.length
+                ? [") else (", ...s.else.flatMap(stmt).map((l) => "  " + l)]
+                : []), ")"];
+          }
+          losses.t2("batch/if",
+            "batch if needs an equality condition in this subset");
+          return ["REM slop T2 if"];
+        }
+        case "break": case "continue":
+          losses.t2(`batch/${s.kind}`,
+            `batch has no ${s.kind} outside goto labels; refused`);
+          return [`REM slop T2 ${s.kind}`];
         case "return":
           return [`exit /b ${s.value ? arg(s.value) : "0"}`];
         case "expr": {
@@ -5833,7 +6185,7 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
       }
     };
     for (const d of decls) {
-      if (d.kind === "fn" && d.name === "main")
+      if (d.kind === "fn" && (d.name === "main" || d.name === "_main"))
         out.push(...d.body.flatMap(stmt));
       else if (d.kind === "fn") {
         losses.t2("batch/fn",
@@ -5902,7 +6254,9 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
               `Tcl substitution in ${cmd} kept verbatim`);
           const args: Expr[] = rest
             ? [{ kind: "string",
-                 value: rest.replace(/^"|"$/g, "").replace(/\\r$/, "") }]
+                 value: rest.replace(/^"|"$/g, "")
+                   .replace(/\\r/g, "\r").replace(/\\n/g, "\n")
+                   .replace(/\\t/g, "\t") }]
             : [];
           out.push({ kind: "expr", expr: { kind: "call",
             callee: { kind: "name",
@@ -5973,7 +6327,7 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
       }
     };
     for (const d of decls) {
-      if (d.kind === "fn" && d.name === "main")
+      if (d.kind === "fn" && (d.name === "main" || d.name === "_main"))
         out.push(...d.body.flatMap((s) => stmt(s, 0)));
       else if (d.kind === "fn")
         out.push(`proc ${d.name} {${d.params.map((p) => p.name).join(" ")}} {`,
