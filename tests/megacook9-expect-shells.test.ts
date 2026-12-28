@@ -61,7 +61,7 @@ describe("expect pattern-action blocks", () => {
     expect(ts.code).toContain('puts("stderr", "oops")');
     const back = roundtrip(src, "expect");
     expect(back).toContain("-re");
-    expect(back).toContain('send -- "$pw\\r"');
+    expect(back).toContain('send -- "${pw}\\r"'); // braced interp name (orch-s3b)
     expect(back).toContain('puts stderr "oops"');
     expect(back).toContain('puts -nonewline "prompt: "');
   });
