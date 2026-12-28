@@ -128,6 +128,24 @@ const expr = (e: Expr): string => {
     if (t === "bool" || t === "Boolean") return `(typeof ${expr(e.left)} === "boolean")`;
     if (t === "array" || t === "Array") return `Array.isArray(${expr(e.left)})`;
   }
+  if (e.kind === "index") {
+    // Canonical index is Python-style: xs[-1] is the last element, but
+    // JS xs[-1] is a "-1" property lookup (undefined). Rewrite negative
+    // indices length-relative (valid as an assignment target too when
+    // the object is a plain name/member/index; .at() otherwise).
+    const idx = e.index;
+    const negLit = idx.kind === "int" && idx.value < 0 ? -idx.value
+      : idx.kind === "unary" && idx.op === "-" && idx.expr.kind === "int" && idx.expr.value > 0
+        ? idx.expr.value : undefined;
+    const simpleObj = ["name", "member", "index"].includes(e.object.kind);
+    const o = expr(e.object);
+    if (negLit !== undefined)
+      return simpleObj ? `${o}[${o}.length - ${negLit}]` : `${o}.at(-${negLit})`;
+    if (idx.kind === "unary" && idx.op === "-") {
+      const ix = expr(idx);
+      return simpleObj ? `${o}[(${ix}) < 0 ? ${o}.length + (${ix}) : (${ix})]` : `${o}.at(${ix})`;
+    }
+  }
   if (e.kind === "binary" && e.op === "in")
     return `${expr(e.right)}.includes(${expr(e.left)})`;
   if (e.kind === "binary" && e.op === "not in")
@@ -385,49 +403,80 @@ export const asStmts = (s: Stmt | Stmt[] | null): Stmt[] =>
 const one = (p: Parser, losses: Losses): Stmt[] => asStmts(parseStmt(p, losses));
 
 let tempSeq = 0;
-/** const {a, b: c = 1, ...rest} = o / const [x, , y = 2] = xs -> temp + lets */
-function parseDestructure(p: Parser, losses: Losses, mutable: boolean): Stmt[] {
+type Bind = { name: string; access: (src: Expr) => Expr; def?: Expr };
+
+/** Destructure pattern at the cursor ({...} or [...]) -> binds against a
+ * source expr. Rest starts AT its position ([x, ...tail] -> slice from
+ * 1, not 2); object rest is the canonical __rest(src, ...siblingKeys)
+ * so named keys are excluded, not copied. */
+function parsePattern(p: Parser, losses: Losses): Bind[] {
   const isObj = p.is("{");
   p.next();
-  const binds: { name: string; access: (tmp: Expr) => Expr; def?: Expr }[] = [];
-  const keys: string[] = []; // named keys, excluded from object rest
+  const binds: Bind[] = [];
+  const keys: string[] = []; // sibling keys, complete before access() runs
   let idx = 0;
+  const nestedBinds = (access: (src: Expr) => Expr) => {
+    const nested = parsePattern(p, losses);
+    const def = p.match("=") ? p.parseExpr() : undefined;
+    if (def) { // default applies to the whole nested source, once
+      const tmp = `__d${tempSeq++}`;
+      binds.push({ name: tmp, def, access });
+      for (const nb of nested)
+        binds.push({ name: nb.name, def: nb.def,
+          access: () => nb.access({ kind: "name", name: tmp }) });
+    } else {
+      for (const nb of nested)
+        binds.push({ name: nb.name, def: nb.def,
+          access: (src) => nb.access(access(src)) });
+    }
+  };
   while (!p.is(isObj ? "}" : "]") && !p.eof()) {
     if (p.match(",")) { idx++; continue; } // array hole
     if (p.match("...")) {
       const name = p.ident();
       const at = idx;
-      binds.push({ name, access: (tmp) => isObj
-        // __rest excludes the named keys (the old Object.assign copy
-        // kept them, and {}.update() in Python returned None)
+      binds.push({ name, access: (src) => isObj
         ? { kind: "call", callee: { kind: "name", name: "__rest" },
-            args: [tmp, ...keys.map((k): Expr => ({ kind: "string", value: k }))] }
-        : { kind: "call", callee: { kind: "name", name: "slice" }, args: [tmp, { kind: "int", value: at }, { kind: "null" }] } });
+            args: [src, ...keys.map((k): Expr => ({ kind: "string", value: k }))] }
+        : { kind: "call", callee: { kind: "name", name: "slice" },
+            args: [src, { kind: "int", value: at }, { kind: "null" }] } });
+      // rest consumes no further slot: idx is its start, not start + 1
     } else if (isObj) {
-      const keyTok = p.next();
-      const key = keyTok.value;
+      const key = p.next().value;
       keys.push(key);
-      const name = p.match(":") ? p.ident() : key;
-      const def = p.match("=") ? p.parseExpr() : undefined;
-      if (def) losses.t1("typescript/destructure-default",
-        "destructuring default also triggers on null in IR (undefined/null conflated)");
+      // index access: IR object literals are maps, so tmp["a"] executes in
+      // Python/dict targets where tmp.a would not
       // __get: missing key is undefined in TS, KeyError via tmp["a"]
-      // in Python/dict targets
-      binds.push({ name, def, access: (tmp) =>
+      // in Python/dict targets (main); nested binds compose over it
+      const access = (src: Expr): Expr =>
         ({ kind: "call", callee: { kind: "name", name: "__get" },
-           args: [tmp, { kind: "string", value: key }] }) });
+           args: [src, { kind: "string", value: key }] });
+      if (p.match(":")) {
+        if (p.is("{") || p.is("[")) nestedBinds(access);
+        else {
+          const name = p.ident();
+          const def = p.match("=") ? p.parseExpr() : undefined;
+          if (def) losses.t1("typescript/destructure-default",
+            "destructuring default exact in TS (undefined-only); other targets may conflate undefined/null");
+          binds.push({ name, def, access });
+        }
+      } else {
+        const def = p.match("=") ? p.parseExpr() : undefined;
+        if (def) losses.t1("typescript/destructure-default",
+          "destructuring default exact in TS (undefined-only); other targets may conflate undefined/null");
+        binds.push({ name: key, def, access });
+      }
+      idx++;
     } else if (p.is("{") || p.is("[")) {
-      // nested pattern: bind temp then recurse via a synthetic let
-      const nested = parseDestructurePatternOnly(p, losses, mutable);
       const at = idx;
-      binds.push({ name: nested.tmp, access: (tmp) =>
-        ({ kind: "index", object: tmp, index: { kind: "int", value: at } }) });
-      binds.push(...nested.binds);
+      nestedBinds((src) =>
+        ({ kind: "index", object: src, index: { kind: "int", value: at } }));
+      idx++;
     } else {
       const name = p.ident();
       const def = p.match("=") ? p.parseExpr() : undefined;
       if (def) losses.t1("typescript/destructure-default",
-        "destructuring default also triggers on null in IR (undefined/null conflated)");
+        "destructuring default exact in TS (undefined-only); other targets may conflate undefined/null");
       const at = idx;
       binds.push({ name, def, access: (tmp) => def
         // __get: out-of-range index is undefined in TS (default
@@ -435,60 +484,46 @@ function parseDestructure(p: Parser, losses: Losses, mutable: boolean): Stmt[] {
         ? { kind: "call", callee: { kind: "name", name: "__get" },
             args: [tmp, { kind: "int", value: at }] }
         : { kind: "index", object: tmp, index: { kind: "int", value: at } } });
+      idx++;
     }
-    idx++;
     if (!p.match(",")) break;
   }
   p.expect(isObj ? "}" : "]");
-  const type = p.match(":") ? parseTsType(p, losses) : undefined;
-  void type;
+  return binds;
+}
+
+/** Binds -> lets. A destructure default fires only on undefined, NOT on
+ * null, so `access ?? def` is a mistranslation ({a = 1} = {a: null}
+ * keeps null). Bind the access to a temp once, then typeof-guard it:
+ * exact in TS, and in Python type(x).__name__ is never "undefined", so
+ * a present null is likewise preserved. */
+function bindStmts(binds: Bind[], src: Expr, mutable: boolean): Stmt[] {
+  const out: Stmt[] = [];
+  for (const b of binds) {
+    const access = b.access(src);
+    if (!b.def) { out.push({ kind: "let", name: b.name, mutable, init: access }); continue; }
+    const tmp = `__d${tempSeq++}`;
+    out.push({ kind: "let", name: tmp, mutable: false, init: access });
+    out.push({ kind: "let", name: b.name, mutable, init: {
+      kind: "ternary",
+      cond: { kind: "binary", op: "==",
+        left: { kind: "unary", op: "typeof", expr: { kind: "name", name: tmp } },
+        right: { kind: "string", value: "undefined" } },
+      then: b.def, else: { kind: "name", name: tmp } } });
+  }
+  return out;
+}
+
+/** const {a, b: c = 1, ...rest} = o / const [x, , y = 2] = xs -> temp + lets */
+function parseDestructure(p: Parser, losses: Losses, mutable: boolean): Stmt[] {
+  const binds = parsePattern(p, losses);
+  if (p.match(":")) parseTsType(p, losses);
   p.expect("=");
   const init = p.parseExpr();
   p.match(";");
   const tmp = `__d${tempSeq++}`;
-  const out: Stmt[] = [{ kind: "let", name: tmp, mutable: false, init }];
-  for (const b of binds) {
-    const access = b.access({ kind: "name", name: tmp });
-    out.push({ kind: "let", name: b.name, mutable,
-      init: b.def ? { kind: "binary", op: "??", left: access, right: b.def } : access });
-  }
-  return out;
-}
-function parseDestructurePatternOnly(p: Parser, losses: Losses, mutable: boolean):
-  { tmp: string; binds: { name: string; access: (t: Expr) => Expr; def?: Expr }[] } {
-  // nested pattern without init: reuse parseDestructure by faking = tmp
-  const tmp = `__d${tempSeq++}`;
-  const save = p.pos;
-  // scan to matching close to splice in `= ${tmp}` — simpler: parse manually
-  void save;
-  const isObj = p.is("{");
-  p.next();
-  const binds: { name: string; access: (t: Expr) => Expr; def?: Expr }[] = [];
-  let idx = 0;
-  while (!p.is(isObj ? "}" : "]") && !p.eof()) {
-    if (p.match(",")) { idx++; continue; }
-    if (isObj) {
-      const key = p.next().value;
-      const name = p.match(":") ? p.ident() : key;
-      const def = p.match("=") ? p.parseExpr() : undefined;
-      binds.push({ name, def, access: () =>
-        ({ kind: "call", callee: { kind: "name", name: "__get" },
-           args: [{ kind: "name", name: tmp }, { kind: "string", value: key }] }) });
-    } else {
-      const name = p.ident();
-      const def = p.match("=") ? p.parseExpr() : undefined;
-      const at = idx;
-      binds.push({ name, def, access: () => def
-        ? { kind: "call", callee: { kind: "name", name: "__get" },
-            args: [{ kind: "name", name: tmp }, { kind: "int", value: at }] }
-        : { kind: "index", object: { kind: "name", name: tmp }, index: { kind: "int", value: at } } });
-    }
-    idx++;
-    if (!p.match(",")) break;
-  }
-  p.expect(isObj ? "}" : "]");
-  void mutable;
-  return { tmp, binds };
+  return [{ kind: "let", name: tmp, mutable: false, init },
+    ...bindStmts(binds, { kind: "name", name: tmp }, mutable)];
 }
 
 // Labelled break/continue: plain break/continue is exact only when
@@ -588,16 +623,8 @@ export function parseStmt(p: Parser, losses: Losses): Stmt | Stmt[] | null {
       // for (const [k, v] of entries) / for (const {a} of xs)
       p.next();
       const tmp = `__d${tempSeq++}`;
-      const isObj = p.is("{");
-      const nested = parseDestructurePatternOnly(p, losses, false);
-      // pattern binds read from nested.tmp; rename that temp to our loop var
-      const pre: Stmt[] = [{ kind: "let", name: nested.tmp, mutable: false, init: { kind: "name", name: tmp } }];
-      for (const b of nested.binds) {
-        const access = b.access({ kind: "name", name: nested.tmp });
-        pre.push({ kind: "let", name: b.name, mutable: false,
-          init: b.def ? { kind: "binary", op: "??", left: access, right: b.def } : access });
-      }
-      void isObj;
+      const binds = parsePattern(p, losses);
+      const pre = bindStmts(binds, { kind: "name", name: tmp }, false);
       p.expect("of");
       const iter = p.parseExpr(); p.expect(")");
       const body = loopBody(p, losses);
@@ -930,7 +957,9 @@ export const typescript = definePreset({
             : { kind: "struct", name, fields, exported });
         }
       } else if (p.is("enum") || (p.is("const") && p.peek(1).value === "enum")) {
-        p.match("const"); p.next(); const name = p.ident(); p.expect("{");
+        if (p.match("const"))
+          losses.t1("typescript/const-enum", "const enum lowered to plain enum; use-site inlining not in IR");
+        p.next(); const name = p.ident(); p.expect("{");
         const variants: { name: string; value?: Expr }[] = [];
         while (!p.is("}") && !p.eof()) {
           p.skipSemis(); if (p.is("}")) break;
@@ -1007,8 +1036,36 @@ export const typescript = definePreset({
         return { kind: "call", callee: { kind: "name", name: "String" }, args: e.args };
       return undefined;
     });
+    // Enum explicit values ride in IR as ordinal enum + following
+    // Name_Variant consts (enumValueDecls). Fold that contiguous run
+    // back into the enum declaration; emitting the bare enum would
+    // silently renumber Red = 5 to 0. Non-constant values cannot be
+    // TS enum initializers: keep the const and report T1.
+    const folded = new Set<Decl>();
+    const enumValues = new Map<Decl, Map<string, Expr>>();
+    const foldable = (v: Expr): boolean =>
+      ["int", "float", "string", "unary", "binary", "member", "name"].includes(v.kind);
+    module.decls.forEach((d, i) => {
+      if (d.kind !== "enum") return;
+      const vals = new Map<string, Expr>();
+      for (let j = i + 1; j < module.decls.length; j++) {
+        const c = module.decls[j]!;
+        if (c.kind !== "const") break;
+        const variant = d.variants.find((v) => c.name === `${d.name}_${v}`);
+        if (!variant) break;
+        if (!foldable(c.value)) {
+          losses.t1("typescript/enum-value",
+            `enum ${d.name}.${variant} value is not a constant initializer; kept as ${c.name} const, variant is ordinal in the enum decl`);
+          continue;
+        }
+        vals.set(variant, c.value);
+        folded.add(c);
+      }
+      if (vals.size) enumValues.set(d, vals);
+    });
     const out: string[] = [];
     for (const d of module.decls) {
+      if (folded.has(d)) continue;
       switch (d.kind) {
         case "import": {
           const named = d.names?.length
@@ -1057,7 +1114,12 @@ export const typescript = definePreset({
         case "struct":
           out.push(`export interface ${d.name} {\n${d.fields.map((f) => `  ${f.name}: ${tsType(f.type)};`).join("\n")}\n}`);
           break;
-        case "enum": out.push(`export enum ${d.name} { ${d.variants.join(", ")} }`); break;
+        case "enum": {
+          const vals = enumValues.get(d);
+          out.push(`export enum ${d.name} { ${d.variants
+            .map((v) => vals?.has(v) ? `${v} = ${expr(vals.get(v)!)}` : v).join(", ")} }`);
+          break;
+        }
         case "const": out.push(`export const ${d.name}${d.type ? `: ${tsType(d.type)}` : ""} = ${expr(d.value)};`); break;
         case "alias": out.push(`export type ${d.name} = ${tsType(d.type)};`); break;
         case "comment": out.push(`// ${d.text}`); break;
