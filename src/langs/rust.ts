@@ -312,6 +312,11 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
         return `(${self(e.left)} ${e.op.endsWith("++") ? "+=" : "-="} 1)`;
       let op = e.op;
       if (op === "//") { t1(losses, "rust/floor-div", "// floor division emitted as truncating /"); op = "/"; }
+      // string concatenation: "a" + x / x + "a" has no + impl in Rust;
+      // format! is the exact equivalent (JS coerces the other side).
+      if (op === "+" && (e.left.kind === "string" || e.left.kind === "interp" ||
+          e.right.kind === "string" || e.right.kind === "interp"))
+        return `format!("{}{}", ${self(e.left)}, ${self(e.right)})`;
       const right = e.right.kind === "string" ? expr(e.right, losses, true) : self(e.right);
       return `(${self(e.left)} ${op} ${right})`;
     }

@@ -26,6 +26,7 @@ export * from "./loss-algebra";
 export * from "./verify-tiers";
 export * from "./params";
 export * from "./schema-hash";
+export * from "./tsx-rune/index";
 
 // preset-registry (Diagnostic -> PresetDiagnostic)
 export {
