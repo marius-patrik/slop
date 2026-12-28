@@ -23,12 +23,58 @@ export interface SchemaChange {
   kind: ChangeKind;
   severity: "breaking" | "non-breaking";
   detail: string;
+  /** Deterministic, actionable migration step for this change. */
+  migration: string;
+}
+
+/**
+ * Migration hint per change kind. Derived only from path/kind/detail,
+ * so the same diff always yields byte-identical hints. Hints say what
+ * to do to persisted payloads / callers, not just that it broke.
+ */
+export function migrationHint(path: string, kind: ChangeKind, detail: string): string {
+  const renamedTo = detail.match(/^renamed to (\S+)/)?.[1];
+  const enumValue = detail.match(/^value ("(?:[^"\\]|\\.)*")/)?.[1];
+  switch (kind) {
+    case "field-removed":
+      return `drop ${path} from persisted payloads and callers before deploying; archive its values first if they are still needed`;
+    case "field-renamed":
+      return `rename persisted/caller key ${path} to ${renamedTo ?? "<new name>"} (same shape, value carried over unchanged); accept the old key during the transition if old payloads must keep loading`;
+    case "field-added":
+      return `no migration required for ${path}: old payloads load unchanged; backfill only if a value is wanted for existing records`;
+    case "required-added":
+      return `backfill ${path} for every persisted payload and update every caller to send it before deploying, or give it a default/optional in the schema`;
+    case "required-removed":
+      return `no migration required for ${path}: existing payloads stay valid; callers may stop sending it`;
+    case "type-narrowed":
+      return `validate/coerce existing ${path} values (${detail}) and fix or drop values the narrower type rejects before deploying`;
+    case "type-widened":
+      return `no migration required for ${path} (${detail}): existing values stay valid; consumers must tolerate the wider set of values`;
+    case "type-changed":
+      return `rewrite ${path} values from the old type to the new one (${detail}) in persisted payloads and callers; there is no automatic coercion`;
+    case "enum-value-removed":
+      return `map persisted ${path} = ${enumValue ?? "the removed value"} to a surviving value (or a new field) before deploying; payloads still carrying it will be rejected`;
+    case "enum-value-added":
+      return `no payload migration for ${path}: update exhaustive consumers (match/switch over its values) to handle ${enumValue ?? "the new value"}`;
+    case "bound-narrowed":
+      return `clamp or fix persisted ${path} values outside the new bound (${detail}) before deploying`;
+    case "bound-widened":
+      return `no migration required for ${path} (${detail}): previously valid values stay valid`;
+    case "default-changed":
+      return `no payload migration for ${path}; only payloads omitting it see the new value (${detail}) — backfill explicitly where the old default must be kept`;
+    case "action-removed":
+      return `remove or redirect callers of ${path} before deploying; replaying event logs that contain it needs a compatibility handler`;
+    case "action-renamed":
+      return `rename callers of ${path} to ${renamedTo ?? "<new name>"}; keep an alias if persisted event logs/schedules still reference the old name`;
+    case "action-added":
+      return `no migration required for ${path}: existing callers and payloads are unaffected`;
+  }
 }
 
 const breaking = (path: string, kind: ChangeKind, detail: string): SchemaChange =>
-  ({ path, kind, severity: "breaking", detail });
+  ({ path, kind, severity: "breaking", detail, migration: migrationHint(path, kind, detail) });
 const ok = (path: string, kind: ChangeKind, detail: string): SchemaChange =>
-  ({ path, kind, severity: "non-breaking", detail });
+  ({ path, kind, severity: "non-breaking", detail, migration: migrationHint(path, kind, detail) });
 
 const isRequired = (s: Schema<unknown>) => s.kind !== "optional" && s.default === undefined;
 
@@ -172,4 +218,24 @@ export function diffComponents(oldDef: ComponentDef, newDef: ComponentDef): Sche
     diffSchemas(aA[k]!.returns, bA[k]!.returns, `actions.${k}.returns`, out);
   }
   return out;
+}
+
+/** Just the migration steps, in diff order (deterministic). */
+export function migrationHints(changes: SchemaChange[]): { path: string; kind: ChangeKind; severity: SchemaChange["severity"]; migration: string }[] {
+  return changes.map(({ path, kind, severity, migration }) => ({ path, kind, severity, migration }));
+}
+
+/**
+ * Deterministic migration report: breaking steps first (they gate the
+ * deploy), then non-breaking, each group in diff order.
+ */
+export function formatMigrationReport(changes: SchemaChange[]): string {
+  if (!changes.length) return "no schema changes: no migration required\n";
+  const line = (c: SchemaChange) => `- [${c.severity}] ${c.path} (${c.kind}): ${c.migration}`;
+  const breaking = changes.filter((c) => c.severity === "breaking");
+  const rest = changes.filter((c) => c.severity !== "breaking");
+  const parts: string[] = [];
+  if (breaking.length) parts.push(`breaking — migrate before deploying:\n${breaking.map(line).join("\n")}`);
+  if (rest.length) parts.push(`non-breaking:\n${rest.map(line).join("\n")}`);
+  return parts.join("\n\n") + "\n";
 }
