@@ -195,3 +195,56 @@ test("app: boots on wasm, step/accent/label/host/settings all consumed", async (
     globalThis.fetch = realFetch;
   }
 });
+
+// --- persistence + multi-instance -------------------------------------------
+import { Instance, tsHost } from "../../src/v2/core.ts";
+import { Todo } from "../../examples/components/Todo.tsx";
+import { loadSnapshot, persistOnDispatch, saveInstance, type StorageLike } from "../src/persist.ts";
+
+const memStorage = (): StorageLike & { map: Map<string, string> } => {
+  const map = new Map<string, string>();
+  return { map, getItem: (k) => map.get(k) ?? null, setItem: (k, v) => { map.set(k, v); }, removeItem: (k) => { map.delete(k); } };
+};
+
+test("persist: snapshot round-trips per instance, corrupt/drift named", async () => {
+  const storage = memStorage();
+  const todo = new Instance(Todo as never, tsHost([Todo as never]), { id: "todo" });
+  persistOnDispatch(storage, todo);
+  await todo.dispatch("add" as never, { title: "persist me" } as never);
+  const snap = loadSnapshot(storage, Todo as never, "todo")!;
+  expect(snap.state).toMatchObject({ items: [{ title: "persist me" }] });
+  expect(snap.events.length).toBe(1);
+  expect(loadSnapshot(storage, Todo as never, "nope")).toBeNull();
+  storage.setItem("slop-sdk-gui:v1:todo", "{broken");
+  expect(() => loadSnapshot(storage, Todo as never, "todo")).toThrow(/corrupt JSON/);
+  storage.setItem("slop-sdk-gui:v1:todo", JSON.stringify({ component: "Todo", props: {}, params: {}, state: { items: "x", nextId: 1 }, events: [] }));
+  expect(() => loadSnapshot(storage, Todo as never, "todo")).toThrow(/schema drift/);
+  saveInstance(storage, todo);
+  expect(loadSnapshot(storage, Todo as never, "todo")!.state).toMatchObject({ nextId: 2 });
+});
+
+test("app: hash routing to todo instance, add persists", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(wasmBytes)) as unknown as typeof fetch;
+  try {
+    const { App } = await import("../src/App.tsx");
+    const { container, render } = mount(createElement(App));
+    await render(); await flush(); await flush();
+    const todoLink = [...container.querySelectorAll("a")].find((a) => a.textContent === "todo")!;
+    await click(todoLink);
+    await flush();
+    expect(container.textContent).toContain("slop SDK · Todo");
+    expect(container.textContent).toContain("ts-fallback (named fallback)");
+    const input = container.querySelector('input[type="text"]') as unknown as HTMLInputElement;
+    await act(async () => setValue(input, "from gui"));
+    await flush();
+    const addBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "add")!;
+    await click(addBtn);
+    expect(container.textContent).toContain("from gui (normal)");
+    const stored = win.localStorage.getItem("slop-sdk-gui:v1:todo");
+    expect(stored).toContain("from gui");
+  } finally {
+    globalThis.fetch = realFetch;
+    win.location.hash = "";
+  }
+});

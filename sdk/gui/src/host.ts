@@ -21,6 +21,7 @@ export interface Booted {
 }
 
 interface Preserve {
+  id?: string;
   props: unknown;
   params: unknown;
   state: unknown;
@@ -28,6 +29,7 @@ interface Preserve {
 }
 
 const preserveOf = (i: CounterInstance): Preserve => ({
+  id: i.id,
   props: structuredClone(i.props),
   params: structuredClone(i.params),
   state: structuredClone(i.state),
@@ -35,7 +37,8 @@ const preserveOf = (i: CounterInstance): Preserve => ({
 });
 
 function instantiate(host: FunctionHost, preserve?: Preserve): CounterInstance {
-  const instance = new Instance(Counter, host, preserve ?? {}) as CounterInstance;
+  const instance = new Instance(Counter, host,
+    preserve ? { id: preserve.id, props: preserve.props, params: preserve.params, state: preserve.state } : {}) as CounterInstance;
   // Event log is public append-only state on the instance; carry it
   // across a host switch so history is not lost when the host changes.
   if (preserve) instance.events = preserve.events;

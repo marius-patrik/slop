@@ -10,3 +10,8 @@ createRoot(root).render(
     <App />
   </StrictMode>,
 );
+
+// Hot reload: instance state/settings persist to localStorage on every
+// dispatch, so accepting HMR (full reload) loses nothing. Definition-
+// level hot swap without reload: Registry.replace (sdk/src/v2/surfaces).
+if (import.meta.hot) import.meta.hot.accept(() => location.reload());
