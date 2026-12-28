@@ -151,6 +151,16 @@ describe("toolchain specs for all 93 presets", () => {
       expect((await compileCheck("a = \n", "toml", noTaplo)).status).toBe("failed");
   });
 
+  test("v (Vlang) and verilog are distinct specs, not aliases", async () => {
+    const v = await compileCheck("fn main() {}\n", "v", { tools: { v: null } });
+    expect(v.lang).toBe("v");
+    expect(v.reason).toContain("no v on PATH");
+    const verilog = await compileCheck("module m; endmodule\n", "verilog",
+      { tools: { iverilog: null, verilator: null } });
+    expect(verilog.lang).toBe("verilog");
+    expect(verilog.reason).toContain("iverilog");
+  });
+
   test("bash really runs when present, named skip when not", async () => {
     if (!toolchainInventory(["bash"])[0]!.checkTool) {
       const r = await runCode("echo hi\n", "bash");
@@ -200,10 +210,11 @@ describe("expanded differential corpus", () => {
   }, 60_000);
 
   test("EXECUTABLE_TARGETS: programs in, documents/schemas out", () => {
-    for (const lang of ["bash", "ada", "lean4", "python", "rust"])
+    for (const lang of ["bash", "ada", "lean4", "python", "rust", "kotlin", "swift", "v"])
       expect(EXECUTABLE_TARGETS).toContain(lang);
-    for (const lang of ["json", "markdown", "solidity", "protobuf", "css"])
+    for (const lang of ["json", "markdown", "solidity", "protobuf", "css", "verilog"])
       expect(EXECUTABLE_TARGETS).not.toContain(lang);
+    expect(EXECUTABLE_TARGETS.length).toBe(54);
   });
 
   test("emitter crash is refused data, never throws (async JS -> bash)", async () => {

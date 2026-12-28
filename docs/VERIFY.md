@@ -47,7 +47,7 @@ stay deterministic on any machine).
 
 ## All 93 presets have a toolchain spec
 
-51 executable (differential run possible), 42 check-only
+54 executable (differential run possible), 39 check-only
 (markup/data/schema/proof/hardware/shader/HDL, plus project-scaffold
 languages — gleam/elm/rescript/chisel/move/cairo — where a bare temp dir
 cannot run them). Check-only targets report `skipped` in differential
@@ -201,7 +201,7 @@ a machine that is supposed to have every toolchain).
 `CORPUS` in `src/corpus.ts`: 9 cases. The original 4 (add/clamp/sum,
 fib/classify/interp, arrays/while targeting every registered language;
 TS gcd/strings restricted to JS — TS `number` is IR float and diverges
-on typed targets) plus construct cases targeting the 51 executable
+on typed targets) plus construct cases targeting the 54 executable
 languages (`EXECUTABLE_TARGETS`, derived from the verify specs):
 strings-concat, collections-dict-list, classes-counter,
 errors-try-except, async-fetch (JS source). Classes/try currently
@@ -226,7 +226,7 @@ Scala/Haskell/Elixir/Zig/Julia/OCaml/R/C#/every check-only tool except
 jq/xmllint/clang/stdlib parsers) remain **skipped, tool named** — their
 argv wiring is fake-tool tested only, none are verified here.
 
-Corpus is now 9 cases / 527 entries. A full differential run did not
+Corpus is now 9 cases / 542 entries. A full differential run did not
 complete on this VM (OOM-killed at concurrency 4, then timed out under
 load even chunked) — no full-run counts are claimed. What is observed:
 the ts/js slice is 16 entries = 12 verified + 4 refused
