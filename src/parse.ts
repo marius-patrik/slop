@@ -170,7 +170,7 @@ function decodeEscape(src: string, i: number, python: boolean): [string, number]
   return python ? ["\\" + n, 2] : [n, 2];
 }
 
-const PUNCTS = ["===", "!==", "...", "**=", "//=", "??=", "||=", "&&=", "<<=", ">>=",
+const PUNCTS = ["===", "!==", "...", "**=", "//=", "??=", "||=", "&&=", "<<=", ">>>=", ">>=", "@=", ">>>",
   "&=", "|=", "^=", "?->", "->", "=>", "==", "!=", "<=", ">=", "&&", "||",
   "+=", "-=", "*=", "/=", "%=", "++", "--", "**", "//", "::", "..=", "..", "?.", "??", ":=",
   "<<", ">>", "(", ")", "{", "}", "[", "]", ";", ",", ":", ".", "?", "+", "-", "*", "/", "%",
@@ -262,6 +262,10 @@ export function lex(src: string, opts: { python?: boolean } = {}): Tok[] {
     }
     // strings (incl. python f"", TS ``, rust format handled at call level)
     const prefix = opts.python ? /^[rRbBuUfF]{1,2}(?=["'])/.exec(src.slice(i, i + 3))?.[0] : undefined;
+    // bytes literal b"..." has no IR string equivalent: dropping the b
+    // silently turned bytes into str (indexing/iteration differ) — T2.
+    if (prefix && /[bB]/.test(prefix))
+      throw new Error("python: bytes literal not in IR subset (T2)");
     const fstr = !!prefix && /[fF]/.test(prefix);
     const raw = !!prefix && /[rR]/.test(prefix);
     if (c === '"' || c === "'" || c === "`" || prefix) {
@@ -372,8 +376,12 @@ export function lex(src: string, opts: { python?: boolean } = {}): Tok[] {
           if (m) { num += m[0]; i += m[0].length; }
         }
       }
-      // rust/go/js suffixes (u64, f32, L, n for bigint)
-      while (i < src.length && /[a-zA-Z]/.test(src[i]!)) i++;
+      // rust/go/js suffixes (u64, f32, L) are type annotations, dropped;
+      // n (JS bigint) and j/i (complex) change the VALUE's kind, so keep
+      // them on the token for parsePrimary instead of silently erasing.
+      let suffix = "";
+      while (i < src.length && /[a-zA-Z]/.test(src[i]!)) suffix += src[i++];
+      if (["n", "j", "J", "i"].includes(suffix)) num += suffix;
       push("num", num.replace(/_/g, ""), start); continue;
     }
     if (IDENT_START.test(c)) {
@@ -580,9 +588,9 @@ export class Parser {
     }
     return out!;
   }
-  parseShift() { return this.bitwise ? this.bin(() => this.parseAdd(), ["<<", ">>"]) : this.parseAdd(); }
+  parseShift() { return this.bitwise ? this.bin(() => this.parseAdd(), ["<<", ">>", ">>>"]) : this.parseAdd(); }
   parseAdd() { return this.bin(() => this.parseMul(), ["+", "-"]); }
-  parseMul() { return this.bin(() => this.parsePow(), ["*", "/", "%", "//"]); }
+  parseMul() { return this.bin(() => this.parsePow(), this.lang === "python" ? ["*", "/", "%", "//", "@"] : ["*", "/", "%", "//"]); }
   parsePow(): Expr {
     // ** binds tighter than a leading unary on its left (Python -2**2 is
     // -(2**2); JS forbids the unparenthesised form outright), while the
@@ -655,6 +663,65 @@ export class Parser {
     }
     return this.parsePostfix();
   }
+  /** Rest of a Python generator expression after its element:
+   *  `for names in iter (if cond)* (for ...)*`, lowered to the same
+   *  eager map/filter/flatMap chain as comprehensions (T1: laziness
+   *  lost, reported via onLoss). */
+  private parseGenexpRest(elt: Expr): Expr {
+    const clauses: { names: (string | null)[]; iter: Expr; conds: Expr[] }[] = [];
+    while (this.is("for")) {
+      this.next();
+      const names: (string | null)[] = [];
+      const paren = this.match("(");
+      for (;;) {
+        names.push(this.peek().kind === "ident" ? this.ident() : (this.next(), null));
+        if (!this.match(",")) break;
+        if (paren && this.is(")")) break;
+      }
+      if (paren) this.expect(")");
+      this.expect("in");
+      const saveCond = this.condExpr; this.condExpr = false;
+      const iter = this.parseExpr();
+      const conds: Expr[] = [];
+      while (this.match("if")) conds.push(this.parseExpr());
+      this.condExpr = saveCond;
+      clauses.push({ names, iter, conds });
+    }
+    this.onLoss?.("T1", "python/genexp",
+      "generator expression lowered to eager map/filter");
+    const subst = (names: (string | null)[], tmp: string, e: Expr): Expr => {
+      const map = new Map<string, number>();
+      names.forEach((n, i) => { if (n) map.set(n, i); });
+      const walk = (n: unknown): unknown => {
+        if (Array.isArray(n)) return n.map(walk);
+        if (!n || typeof n !== "object") return n;
+        const o = { ...(n as Record<string, unknown>) };
+        if (o.kind === "name" && map.has(o.name as string))
+          return { kind: "index", object: { kind: "name", name: tmp },
+            index: { kind: "int", value: map.get(o.name as string)! } };
+        for (const k of Object.keys(o)) o[k] = walk(o[k]);
+        return o;
+      };
+      return walk(e) as Expr;
+    };
+    const build = (i: number): Expr => {
+      const c = clauses[i]!;
+      const last = i === clauses.length - 1;
+      let base = c.iter;
+      const varName = c.names.length === 1 ? (c.names[0] ?? "_") : `__u${this.tempSeq++}`;
+      for (const cond of c.conds) {
+        base = { kind: "call", callee: { kind: "member", object: base, name: "filter" },
+          args: [{ kind: "lambda", params: [{ name: varName }],
+            body: c.names.length > 1 ? subst(c.names, varName, cond) : cond }] };
+      }
+      const inner: Expr = last ? elt : build(i + 1);
+      const body: Expr = c.names.length > 1 && last ? subst(c.names, varName, inner) : inner;
+      return { kind: "call",
+        callee: { kind: "member", object: base, name: last ? "map" : "flatMap" },
+        args: [{ kind: "lambda", params: [{ name: varName }], body }] };
+    };
+    return build(0);
+  }
   parsePostfix(start?: Expr): Expr {
     const base = start ?? this.parsePrimary();
     type Link =
@@ -681,7 +748,14 @@ export class Parser {
                      this.peek(1).value === "=") { // keyword argument f(k=1)
             const key = this.next().value; this.expect("=");
             args.push({ kind: "map", entries: [{ key: { kind: "string", value: key }, value: this.parseExpr() }] });
-          } else args.push(this.parseExpr());
+          } else {
+            let arg = this.parseExpr();
+            // Python generator expression as a call argument:
+            // sum(x*x for x in xs) — the parenthesised form goes through
+            // the lang hook, this bare form reaches core parseArgs.
+            if (this.lang === "python" && this.is("for")) arg = this.parseGenexpRest(arg);
+            args.push(arg);
+          }
           if (this.peekPastComments() === "," || this.peekPastComments() === ")") this.skipComments();
           if (!this.match(",")) break;
           this.skipComments();
@@ -794,6 +868,18 @@ export class Parser {
       }
       let e = b;
       for (const link of ls) {
+        // import.meta / import(x) (TS/JS): `import` is not a value name;
+        // verbatim it emitted invalid Python. Canonical markers, emit
+        // re-spells for brace targets (see ir.ts).
+        if (tsLike && link.kind === "member" && link.name === "meta" &&
+            e.kind === "name" && e.name === "import") {
+          e = { kind: "name", name: "__importMeta" }; continue;
+        }
+        if (tsLike && link.kind === "call" &&
+            e.kind === "name" && e.name === "import") {
+          e = { kind: "call", callee: { kind: "name", name: "__dynamicImport" },
+            args: link.args }; continue;
+        }
         // Canonical super (see ir.ts): Python super().m / super(B, self).m
         // -> super.m; super().__init__(args) -> super(args).
         if (link.kind === "member" && e.kind === "call" &&
@@ -908,9 +994,27 @@ export class Parser {
     }
     const t = this.next();
     if (t.kind === "num") {
+      if (/[jJi]$/.test(t.value))
+        throw new Error(`${this.lang}: complex literal ${t.value} not in IR subset (T2)`);
+      if (t.value.endsWith("n")) { // JS bigint: exact only within IR number
+        const v = BigInt(t.value.slice(0, -1));
+        if (v > BigInt(Number.MAX_SAFE_INTEGER))
+          throw new Error(`${this.lang}: bigint literal ${t.value} exceeds IR number range (T2)`);
+        return { kind: "int", value: Number(v) };
+      }
+      // Leading-zero octal (C/C++/Java/Go/PHP/Ruby/Perl/Groovy): 017 is
+      // 15, not 17 — parseInt silently mistranslated it. Python rejects
+      // the form outright; other languages read it as decimal.
+      if (/^0[0-7]+$/.test(t.value) &&
+          ["c", "cpp", "java", "go", "php", "ruby", "perl", "groovy"].includes(this.lang))
+        return { kind: "int", value: parseInt(t.value, 8) };
+      if (this.lang === "python" && /^0[0-9]+$/.test(t.value))
+        throw new Error(`python: leading-zero integer ${t.value} not in IR subset (T2)`);
       const isFloat = /[.eE]/.test(t.value) && !/^0[xX]/.test(t.value);
       return isFloat ? { kind: "float", value: parseFloat(t.value) } : { kind: "int", value: parseInt(t.value) };
     }
+    if (t.value === "..." && this.lang === "python")
+      return { kind: "name", name: "Ellipsis" };
     if (t.kind === "regex") {
       // Canonical form: new RegExp(pattern, flags) — exact in JS/TS,
       // an obvious named constructor elsewhere (never a silent literal
@@ -956,8 +1060,7 @@ export class Parser {
                 conv = tail[1];
                 if (tail[2] === ":") spec = tail.slice(3);
               } else spec = tail.slice(1);
-              if (spec && /[{}]/.test(spec))
-                throw new Error("python: f-string nested format spec not in IR subset (T2)");
+              // nested spec {x:>{w}} handled below via specParts
             }
           }
           let expr: Expr = new Parser(lex(src, { python: this.lang === "python" }), this.lang).withHooks(this).parseExpr();
@@ -965,9 +1068,29 @@ export class Parser {
             expr = { kind: "call",
               callee: { kind: "name", name: conv === "r" ? "repr" : conv === "s" ? "str" : "ascii" },
               args: [expr] };
-          if (spec !== undefined)
+          if (spec !== undefined) {
+            // Nested replacement fields in the spec (f"{x:>{w}.{p}f}")
+            // become an interp spec argument: format(x, f">{w}.{p}f").
+            let specExpr: Expr = { kind: "string", value: spec };
+            if (/[{}]/.test(spec)) {
+              const parts: (string | Expr)[] = [];
+              let rest = spec;
+              for (;;) {
+                const open = rest.indexOf("{");
+                if (open < 0) { parts.push(rest.replace(/\}\}/g, "}")); break; }
+                const close = rest.indexOf("}", open);
+                if (close < 0 || rest.slice(open + 1, close).includes("{"))
+                  throw new Error("python: f-string nested format spec not in IR subset (T2)");
+                parts.push(rest.slice(0, open).replace(/\{\{/g, "{"));
+                parts.push(new Parser(lex(rest.slice(open + 1, close),
+                  { python: true }), this.lang).withHooks(this).parseExpr());
+                rest = rest.slice(close + 1);
+              }
+              specExpr = { kind: "interp", parts };
+            }
             expr = { kind: "call", callee: { kind: "name", name: "format" },
-              args: [expr, { kind: "string", value: spec }] };
+              args: [expr, specExpr] };
+          }
           if (debug) {
             // {x=} renders "x=" + repr(x): fold the label into the
             // preceding literal part by returning a concat expression
@@ -1579,7 +1702,7 @@ export class Parser {
         !["case", "default"].includes(t.value))
       throw new Error(`${this.lang}: labelled statement not in IR (T2)`);
     const e = this.parseExpr();
-    const AUG = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>="];
+    const AUG = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", ">>>="];
     if (AUG.includes(this.peek().value)) {
       const op = this.next().value; const value = this.parseExpr(); this.match(";");
       return [{ kind: "assign", target: e, op, value }];
@@ -2587,7 +2710,7 @@ export class Parser {
       this.skipNewlines();
       return init ? [{ kind: "assign", target: e, op: "=", value: init }] : [];
     }
-    const AUG = ["=", "+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>="];
+    const AUG = ["=", "+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", "@="];
     if (AUG.includes(this.peek().value)) {
       const op = this.next().value;
       let value = this.parseExpr();
@@ -2602,10 +2725,19 @@ export class Parser {
         value = { kind: "array", items };
       }
       this.skipNewlines();
-      return chain.map((target) =>
+      // a = b = g() evaluates g() once; rendering the shared value node
+      // per target would call it per target.
+      const pre: Stmt[] = [];
+      if (chain.length > 1 &&
+          !["int", "float", "string", "bool", "null", "name"].includes(value.kind)) {
+        const tmp = `__u${this.tempSeq++}`;
+        pre.push({ kind: "let", name: tmp, mutable: true, init: value });
+        value = { kind: "name", name: tmp };
+      }
+      return [...pre, ...chain.map((target) =>
         op === "=" && target.kind === "name"
           ? { kind: "let", name: target.name, mutable: true, init: value } as Stmt
-          : { kind: "assign", target, op, value } as Stmt);
+          : { kind: "assign", target, op, value } as Stmt)];
     }
     this.skipNewlines();
     if (e.kind === "binary" && (e.op === "+=" || e.op === "-="))

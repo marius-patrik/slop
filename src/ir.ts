@@ -53,6 +53,17 @@
 // - exception filters (C# catch when) desugar to a rethrow guard at
 //   the top of the handler; bare raise/throw; resolves to throwing
 //   the handler binding (synthesized __excN when none was declared).
+// - Python matmul a @ b = binary "@" (brace targets render matmul(a, b));
+//   a @= b = assign op "@=". JS/Java a >>> b = binary ">>>" (Python
+//   renders the ToUint32 shift formula); >>>= likewise.
+// - import.meta -> member on __importMeta; import(x) -> __dynamicImport(x)
+//   call; brace emitters re-spell, Python keeps the helper names.
+// - Python Ellipsis ... -> name "Ellipsis". Bytes literals and complex
+//   literals are T2 (no IR kind); JS bigint within safe-integer range
+//   lifts to int, beyond it T2. Leading-zero octal (C/Java/Go/...) lifts
+//   to its octal value.
+// - Python generator expression in call position sum(x for x in xs)
+//   lowers to the eager map/filter chain, like comprehensions (T1).
 // - `using x = e` / `await using x = e` (TS)  ->  expr statement holding
 //     __using("x", e) / __awaitUsing("x", e); emitters bind x and wrap
 //     the REST of the block in try/finally dispose (close() canonical,
