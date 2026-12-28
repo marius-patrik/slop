@@ -33,7 +33,10 @@ export type TplNode =
   | { kind: "section"; path: Expr; inverted?: boolean; body: TplNode[] }
   // mustache/handlebars context section: iterate-or-truthy, body names are
   // context-relative. Kept distinct from "for" — the semantics differ.
-  | { kind: "set"; name: string; expr?: Expr; body?: TplNode[] } // assign/capture
+  | { kind: "set"; name: string; expr?: Expr; body?: TplNode[];
+      // code-embed lowering: true = reassignment of an existing binding
+      // (host-code emitters must not redeclare: const/var), absent = declare
+      assign?: boolean } // assign/capture
   | { kind: "include"; path: string; args?: Record<string, Expr> }
   | { kind: "extends"; path: string }
   | { kind: "block"; name: string; body: TplNode[] } // inheritance block/section

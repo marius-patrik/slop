@@ -229,9 +229,18 @@ describe("refusals are honest (T2, never silent wrong output)", () => {
       expect(constructs(r)).toContain("native/template");
   });
 
-  test("code -> template refuses", () => {
-    const r = tryTranslate("def f():\n    return 1\n", "python", "jinja");
-    expect("refused" in r && r.refused).toBe(true);
+  test("code -> template embeds where definable, refuses where not", () => {
+    // jinja: fn bridges as a render-returning macro (T1, named)
+    const r = translate("def f():\n    return 1\n", "python", "jinja");
+    expect(r.code).toContain("{% macro f() %}");
+    expect(constructs(r)).toContain("jinja/fn-embed");
+    // liquid/mustache/handlebars: no definable form, comment + T2
+    for (const to of ["liquid", "mustache", "handlebars"]) {
+      const refused = tryTranslate("def f():\n    return 1\n", "python", to);
+      expect("refused" in refused && refused.refused, to).toBe(true);
+      if ("refused" in refused)
+        expect(constructs(refused)).toContain(`${to}/fn`);
+    }
   });
 
   test("unclosed block is a parse refusal, not a guess", () => {
