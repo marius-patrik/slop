@@ -96,6 +96,14 @@ export function canonicalLang(lang: string): string {
   catch { return lang.toLowerCase().replace(/^lang\//, ""); }
 }
 
+/** Spec lookup id: an exact spec key wins ("v" = Vlang spec), otherwise
+ *  canonicalize through the preset registry (bare "v" as a translate
+ *  target is a verilog alias; verifyTranslation canonicalizes first, so
+ *  that path still checks verilog — only direct spec-key calls get V). */
+function specId(lang: string): string {
+  return lang in SPECS ? lang : canonicalLang(lang);
+}
+
 function resolveTool(name: string, opts?: VerifyOptions): string | null {
   if (opts?.tools && name in opts.tools) return opts.tools[name] ?? null;
   return Bun.which(name);
@@ -931,7 +939,7 @@ export function toolchainInventory(
   langs: string[] = VERIFIABLE_LANGS, opts?: VerifyOptions,
 ): ToolchainInfo[] {
   return langs.map((raw) => {
-    const lang = canonicalLang(raw);
+    const lang = specId(raw);
     const spec = SPECS[lang];
     if (!spec) return { lang, executable: false, checkMode: null, checkTool: null, tools: [] };
     const names = [...new Set(spec.checkers.map((c) => c.tool))];
@@ -955,7 +963,7 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 export async function compileCheck(
   code: string, lang: string, opts?: VerifyOptions,
 ): Promise<CompileResult> {
-  const id = canonicalLang(lang);
+  const id = specId(lang);
   const spec = SPECS[id];
   const base = { lang: id, mode: null, tool: null, command: null,
     exitCode: null, stdout: "", stderr: "", durationMs: 0 } as const;
@@ -1001,7 +1009,7 @@ export async function compileCheck(
 export async function runCode(
   code: string, lang: string, opts?: VerifyOptions,
 ): Promise<RunResult> {
-  const id = canonicalLang(lang);
+  const id = specId(lang);
   const spec = SPECS[id];
   if (!spec) return skippedRun(id, `no toolchain spec for "${lang}"`);
   if (spec.executable === false)

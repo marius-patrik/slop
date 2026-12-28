@@ -4,7 +4,7 @@
 // without it reports "skipped" and names the missing tool — never green.
 import { listPresets } from "./preset";
 import {
-  canonicalLang, toolchainInventory, verifyTranslation,
+  VERIFIABLE_LANGS, canonicalLang, toolchainInventory, verifyTranslation,
   type ToolchainInfo, type VerifyOptions, type VerifyResult, type VerifyStatus,
 } from "./verify";
 
@@ -47,9 +47,11 @@ export type CorpusOptions = VerifyOptions & {
 
 /** Presets that can execute a program (not markup/data/schema/proof/HDL).
  *  Derived from the verify specs so the two never drift. */
-export const EXECUTABLE_TARGETS: string[] = toolchainInventory(
-  listPresets().map((p) => canonicalLang(p.id)),
-).filter((t) => t.executable).map((t) => t.lang);
+// Derived from the verify SPECS, not listPresets(): spec-driven presets
+// (kotlin/swift) register lazily depending on import order, which made
+// this list 51 or 53 depending on the entry point. Specs are static.
+export const EXECUTABLE_TARGETS: string[] = toolchainInventory(VERIFIABLE_LANGS)
+  .filter((t) => t.executable).map((t) => t.lang);
 
 /** Built-in corpus. Sources are Python/TypeScript/JavaScript so they run
  *  anywhere bun + python3 exist; the first cases target the full language
@@ -261,12 +263,19 @@ export async function runCorpus(
 ): Promise<CorpusReport> {
   const t0 = performance.now();
   const allLangs = listPresets().map((p) => canonicalLang(p.id));
-  const jobs: { c: CorpusCase; to: string }[] = [];
+  // Keep the preset REF alongside the label: bare "v" is a verilog alias
+  // in the preset registry, so Vlang is only reachable as "lang/v" —
+  // canonicalizing first would silently turn the v entry into a second
+  // verilog entry. Same for EXECUTABLE_TARGETS' "v".
+  const jobs: { c: CorpusCase; to: string; ref: string }[] = [];
   for (const c of cases) {
-    const targets = (opts.targets ?? c.to ?? allLangs)
-      .map(canonicalLang)
-      .filter((to) => to !== canonicalLang(c.from));
-    for (const to of [...new Set(targets)].sort()) jobs.push({ c, to });
+    const refs = opts.targets ?? c.to ?? listPresets().map((p) => p.id);
+    const seen = new Set<string>();
+    const targets = refs
+      .map((r) => ({ ref: r === "v" ? "lang/v" : r, to: canonicalLang(r === "v" ? "lang/v" : r) }))
+      .filter(({ to }) => to !== canonicalLang(c.from) && !seen.has(to) && seen.add(to))
+      .sort((a, b) => a.to.localeCompare(b.to));
+    for (const t of targets) jobs.push({ c, ...t });
   }
 
   const entries: CorpusEntry[] = new Array(jobs.length);
@@ -276,8 +285,8 @@ export async function runCorpus(
     async () => {
       while (next < jobs.length) {
         const i = next++;
-        const { c, to } = jobs[i]!;
-        let result = await verifyTranslation(c.source, c.from, to,
+        const { c, to, ref } = jobs[i]!;
+        let result = await verifyTranslation(c.source, c.from, ref,
           { ...opts, stdin: c.stdin ?? opts.stdin });
         // Corpus rot guard: source itself must print what the case claims.
         if (c.expectedStdout !== undefined && result.sourceOut !== undefined
