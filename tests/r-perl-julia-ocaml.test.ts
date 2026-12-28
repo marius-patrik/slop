@@ -328,7 +328,7 @@ describe("R -> Python (lift) + round-trip", () => {
     expect(code).toContain("print(xs[1])"); // R xs[[2]] -> IR xs[1]
     expect(code).toContain("print(len(xs))");
     expect(code).toContain('m = {"a": 1}');
-    expect(code).toContain("print(m.a)");
+    expect(code).toContain('print(m["a"])'); // m is a dict in Python emit
   });
   test("round-trip IR hash stable for index rebase", () => {
     const once = r.lift("xs <- c(1, 2, 3)\nprint(xs[[2]])\n");
@@ -508,7 +508,7 @@ describe("OCaml -> Python (lift) + round-trip", () => {
     expect(code).toContain("print(xs[1])");
     expect(code).toContain('print(("hello " + name))');
     expect(code).toContain("class Point:");
-    expect(code).toContain("print(p.x)");
+    expect(code).toContain('print(p["x"])'); // p is a dict in Python emit
   });
   test("round-trip: OCaml -> OCaml keeps refs and record type", () => {
     const back = translate(src, ocaml, ocaml).code;

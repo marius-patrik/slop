@@ -10,7 +10,7 @@ import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
 import { declToMarker, enumValueDecls, isInterfaceClass } from "./megacook-shared";
-import { canonicalizeMethods, incdecAssign, indent, isSpread, isSpreadEntry, matchToTernary, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, truncIntDivLiterals, type StmtOpts } from "../emit";
+import { canonicalizeMethods, incdecAssign, indent, isSpread, isSpreadEntry, matchToTernary, mergeMainDecls, mapVarNames, renameCalls, splitKwargs, spreadArg, stmtStr, stmtsStr, switchToIf, truncIntDivLiterals, type StmtOpts } from "../emit";
 
 type Cfg = {
   id: string; name: string; extensions: string[]; semantics: Semantics;
@@ -1499,6 +1499,8 @@ const METHOD_RENAMES: Record<string, [string, string]> = { // [java, csharp]
   replace: ["replace", "Replace"],
 };
 
+let javaMapVars = new Set<string>();
+let javaArrayVars = new Set<string>();
 function makeExpr(losses: Losses, cs: boolean, printCall: string) {
   const self = (e: Expr): string => {
     switch (e.kind) {
@@ -1556,12 +1558,19 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
         if (e.op === "??") return cs
           ? `(${self(e.left)} ?? ${self(e.right)})`
           : `(${self(e.left)} != null ? ${self(e.left)} : ${self(e.right)})`;
-        if (e.op === "in") return cs
-          ? `${self(e.right)}.Contains(${self(e.left)})`
-          : `${self(e.right)}.contains(${self(e.left)})`;
-        if (e.op === "not in") return cs
-          ? `!${self(e.right)}.Contains(${self(e.left)})`
-          : `!${self(e.right)}.contains(${self(e.left)})`;
+        if (e.op === "in" || e.op === "not in") {
+          const neg = e.op === "not in" ? "!" : "";
+          const isMap = e.right.kind === "map" ||
+            (e.right.kind === "name" && javaMapVars.has(e.right.name));
+          if (isMap) return cs
+            ? `${neg}${self(e.right)}.ContainsKey(${self(e.left)})`
+            : `${neg}${self(e.right)}.containsKey(${self(e.left)})`;
+          if (e.right.kind === "string" || e.right.kind === "interp")
+            return `${neg}${self(e.right)}.contains(${self(e.left)})`;
+          return cs
+            ? `${neg}${self(e.right)}.Contains(${self(e.left)})`
+            : `${neg}java.util.Arrays.asList(${self(e.right)}).contains(${self(e.left)})`;
+        }
         if (e.op === "is" || e.op === "is not")
           return cs ? `(${self(e.left)} ${e.op === "is" ? "is" : "is not"} ${self(e.right)})`
             : `(${self(e.left)} instanceof ${self(e.right)})`;
@@ -1600,6 +1609,48 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
             case "__repeat":
               return cs ? `string.Concat(System.Linq.Enumerable.Repeat(${self(e.args[0]!)}, ${self(e.args[1]!)}))`
                 : `${self(e.args[0]!)}.repeat(${self(e.args[1]!)})`;
+            case "sorted": {
+              const { pos, kw } = splitKwargs(e.args);
+              const rev = kw.get("reverse"), key = kw.get("key");
+              if (key && key.kind !== "null")
+                t1Once(losses, `${cs ? "csharp" : "java"}/sorted-key`,
+                  "sorted(key=...) key function dropped");
+              const src = self(pos[0]!);
+              if (cs)
+                return rev?.kind === "bool" && rev.value
+                  ? `${src}.OrderByDescending(__x => __x).ToList()`
+                  : `${src}.OrderBy(__x => __x).ToList()`;
+              const stream = pos[0]?.kind === "array"
+                ? `java.util.stream.Stream.of(${pos[0].items.map(self).join(", ")})`
+                : pos[0]?.kind === "name" && javaArrayVars.has(pos[0].name)
+                  ? `java.util.Arrays.stream(${src}).boxed()`
+                  : `${src}.stream()`;
+              return rev?.kind === "bool" && rev.value
+                ? `${stream}.sorted(java.util.Comparator.reverseOrder()).toArray()`
+                : `${stream}.sorted().toArray()`;
+            }
+            case "any": case "all": {
+              const src = self(e.args[0]!);
+              if (cs) return e.callee.name === "any"
+                ? `${src}.Any(__x => __x)` : `${src}.All(__x => __x)`;
+              const stream = e.args[0]?.kind === "array"
+                ? `java.util.stream.Stream.of(${e.args[0].items.map(self).join(", ")})`
+                : `${src}.stream()`;
+              return e.callee.name === "any"
+                ? `${stream}.anyMatch(__x -> __x)` : `${stream}.allMatch(__x -> __x)`;
+            }
+            case "divmod":
+              return cs
+                ? `new long[] { (long)Math.Floor((double)${self(e.args[0]!)} / ${self(e.args[1]!)}), (((${self(e.args[0]!)} % ${self(e.args[1]!)}) + ${self(e.args[1]!)}) % ${self(e.args[1]!)} ) }`
+                : `new long[] { Math.floorDiv(${self(e.args[0]!)}, ${self(e.args[1]!)}), Math.floorMod(${self(e.args[0]!)}, ${self(e.args[1]!)} ) }`;
+            case "isinstance": {
+              const t = e.args[1]?.kind === "name" ? e.args[1].name : "";
+              const jt: Record<string, string> = { int: "Integer", float: "Double",
+                str: "String", bool: "Boolean", list: "java.util.List",
+                dict: "java.util.Map", set: "java.util.Set" };
+              return cs ? `(${self(e.args[0]!)} is ${jt[t] ?? t})`
+                : `(${self(e.args[0]!)} instanceof ${jt[t] ?? t})`;
+            }
           }
         }
         if (e.callee.kind === "name" && e.callee.name === "slice" && e.args[0]) {
@@ -1658,6 +1709,16 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
               t1Once(losses, "java/slice", "slice emitted as substring; wrong for lists (subList)");
               return `${obj}.substring(${from}${to ? `, ${to}` : ""})`;
             }
+          }
+          if (e.callee.name === "split") {
+            if (!e.args.length)
+              return cs ? `${obj}.Split(new char[0], StringSplitOptions.RemoveEmptyEntries)`
+                : `${obj}.trim().split("\\s+")`;
+            // Java split(regex, limit): limit = maxsplit + 1 keeps remainder
+            return e.args[1]
+              ? `${obj}.split(java.util.regex.Pattern.quote(${self(e.args[0]!)}), ${self(e.args[1])} + 1)`
+              : cs ? `${obj}.Split(${args})`
+              : `${obj}.split(java.util.regex.Pattern.quote(${self(e.args[0]!)}), -1)`;
           }
           const rename = METHOD_RENAMES[e.callee.name];
           if (rename) return `${obj}${opt}${rename[cs ? 1 : 0]}(${args})`;
@@ -1794,6 +1855,19 @@ function typeVars(d: Extract<Decl, { kind: "fn" }>): string[] {
 function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } {
   const cs = !!cfg.csharp;
   const losses = new Losses();
+  javaMapVars = mapVarNames(module);
+  javaArrayVars = new Set();
+  const scanArrayVars = (v: unknown): void => {
+    if (Array.isArray(v)) { v.forEach(scanArrayVars); return; }
+    if (!v || typeof v !== "object") return;
+    const o = v as Record<string, unknown>;
+    if ((o.kind === "let" || o.kind === "const") && typeof o.name === "string") {
+      const init = (o.init ?? o.value) as { kind?: string } | undefined;
+      if (init?.kind === "array") javaArrayVars.add(o.name);
+    }
+    Object.values(o).forEach(scanArrayVars);
+  };
+  scanArrayVars(module);
   const expr = makeExpr(losses, cs, cfg.printCall);
   const stmtOpts = makeStmtOpts(losses, cs, cfg.printCall);
 

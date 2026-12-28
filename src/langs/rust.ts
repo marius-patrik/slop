@@ -10,7 +10,7 @@ import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
 import { declToMarker, enumValueDecls, isInterfaceClass } from "./megacook-shared";
-import { canonicalizeMethods, flattenName, incdecAssign, indent, isSpread, isSpreadEntry, mapExprs, matchToTernary, mergeMainDecls, spreadArg, switchToIf, truncIntDivLiterals } from "../emit";
+import { canonicalizeMethods, flattenName, incdecAssign, indent, isSpread, isSpreadEntry, mapExprs, mapVarNames, matchToTernary, splitKwargs, mergeMainDecls, spreadArg, switchToIf, truncIntDivLiterals } from "../emit";
 
 type Ctx = { losses: Losses; source: string; noStruct: number; parseAdd?: () => Expr };
 
@@ -248,6 +248,7 @@ function fmtParts(parts: (string | Expr)[], losses: Losses): { fmt: string; args
   return { fmt, args };
 }
 
+let rustMapVars = new Set<string>();
 function expr(e: Expr, losses: Losses, plainString = false): string {
   const self = (x: Expr) => expr(x, losses);
   switch (e.kind) {
@@ -293,7 +294,11 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
         return `(${self(e.left)}).pow(${self(e.right)} as u32)`; }
       if (e.op === "??") return `${self(e.left)}.clone().unwrap_or(${self(e.right)})`;
       if (e.op === "in" || e.op === "not in") {
-        const c = `${self(e.right)}.contains(&${self(e.left)})`;
+        const isMap = e.right.kind === "map" ||
+          (e.right.kind === "name" && rustMapVars.has(e.right.name));
+        const c = isMap
+          ? `${self(e.right)}.contains_key(&${self(e.left)})`
+          : `${self(e.right)}.contains(&${self(e.left)})`;
         return e.op === "in" ? c : `!${c}`;
       }
       if (e.op === "is" || e.op === "is not")
@@ -336,6 +341,36 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
       if (flat === "__repeat" && e.args[0] && e.args[1])
         return `${self(e.args[0])}.repeat(${self(e.args[1])} as usize)`;
       if (flat === "len" && e.args[0]) return `${self(e.args[0])}.len()`;
+      if (flat === "sorted" && e.args[0]) {
+        const { pos, kw } = splitKwargs(e.args);
+        const key = kw.get("key"), rev = kw.get("reverse");
+        const keyOf = (v: string) => !key || key.kind === "null" ? v
+          : key.kind === "name" && key.name === "len" ? `${v}.len()`
+          : `(${self(key)})(${v}.clone())`;
+        const cmp = key && key.kind !== "null"
+          ? `${keyOf("__a")}.cmp(&${keyOf("__b")})` : "__a.cmp(__b)";
+        const rcmp = cmp.replace(/__a/g, "__tmp").replace(/__b/g, "__a")
+          .replace(/__tmp/g, "__b");
+        const sort = rev?.kind === "bool" && rev.value
+          ? `__v.sort_by(|__a, __b| ${rcmp});`
+          : rev && rev.kind !== "bool"
+            ? `if ${self(rev)} { __v.sort_by(|__a, __b| ${rcmp}); } else { __v.sort_by(|__a, __b| ${cmp}); }`
+            : key && key.kind !== "null"
+              ? `__v.sort_by(|__a, __b| ${cmp});` : "__v.sort();";
+        return `{ let mut __v = ${self(pos[0]!)}.clone(); ${sort} __v }`;
+      }
+      if ((flat === "any" || flat === "all") && e.args[0]) {
+        t1(losses, `rust/${flat}`, `${flat}() assumes bool elements`);
+        return `${self(e.args[0])}.iter().${flat}(|__x| *__x)`;
+      }
+      if (flat === "divmod" && e.args[0] && e.args[1])
+        return `(${self(e.args[0])}.div_euclid(${self(e.args[1])}), ` +
+          `${self(e.args[0])}.rem_euclid(${self(e.args[1])}))`;
+      if (flat === "isinstance") {
+        t2(losses, "rust/isinstance",
+          "isinstance() type test has no exact Rust form in this subset");
+        return "false";
+      }
       if (flat === "str" && e.args[0]) return `${self(e.args[0])}.to_string()`;
       if (flat === "int" && e.args[0]) return `(${self(e.args[0])} as i64)`;
       if (flat === "float" && e.args[0]) return `(${self(e.args[0])} as f64)`;
@@ -354,7 +389,23 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
           case "upper": return `${obj}.to_uppercase()`;
           case "lower": return `${obj}.to_lowercase()`;
           case "append": case "appendVoid": return `${obj}.push(${args.join(", ")})`;
-          case "sortNumeric": return `${obj}.sort()`;
+          case "sortNumeric": {
+            const { kw } = splitKwargs(e.args);
+            const rev = kw.get("reverse");
+            if (rev?.kind === "bool" && rev.value)
+              return `${obj}.sort_by(|__a, __b| __b.cmp(__a))`;
+            return `${obj}.sort()`;
+          }
+          case "join":
+            return `${obj}.join(${e.args[0] ? expr(e.args[0], losses, true) : '","'})`;
+          case "split": {
+            if (!e.args.length)
+              return `${obj}.split_whitespace().map(|__s| __s.to_string()).collect::<Vec<_>>()`;
+            const sep = expr(e.args[0]!, losses, true);
+            return e.args[1]
+              ? `${obj}.splitn((${self(e.args[1])} + 1) as usize, ${sep}).map(|__s| __s.to_string()).collect::<Vec<_>>()`
+              : `${obj}.split(${sep}).map(|__s| __s.to_string()).collect::<Vec<_>>()`;
+          }
           case "startsWith": return `${obj}.starts_with(${args.join(", ")})`;
           case "endsWith": return `${obj}.ends_with(${args.join(", ")})`;
           case "indexOf":
@@ -2002,6 +2053,7 @@ export const rust = definePreset({
   },
   emit(module) {
     const losses = new Losses();
+    rustMapVars = mapVarNames(module);
     const decls = mergeMainDecls(module.decls);
     const out: string[] = [];
     for (const d of decls) {

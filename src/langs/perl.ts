@@ -2,7 +2,7 @@ import type { Decl, Expr, Module, Param, Stmt } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset } from "../preset";
-import { indent, renameCalls } from "../emit";
+import { indent, renameCalls, splitKwargs } from "../emit";
 import { markerInfo } from "./megacook-shared";
 
 // Perl preset. $x/@xs/%m sigils -> plain IR names (array/hash values are
@@ -701,7 +701,7 @@ function makeParser(source: string, losses: Losses): Parser {
 // ---- emit ----
 
 type Ctx = { losses: Losses; fns: Set<string>; declared: Set<string>;
-  classes: Set<string>; strVars: Set<string>; fnRets: Map<string, string | undefined>;
+  classes: Set<string>; strVars: Set<string>; mapVars?: Set<string>; fnRets: Map<string, string | undefined>;
   inFn: boolean; trySeq: { n: number };
   inTry?: { ret: string; has: string } };
 /** String-shaped expr, recursively: ("hello" . "-") + $name is concat,
@@ -745,6 +745,14 @@ function expr(e: Expr, ctx: Ctx): string {
         ctx.losses.t1("perl/floordiv", "// floor division lowered to int(a / b) (truncates toward zero)");
         return `int((${self(e.left)}) / (${self(e.right)}))`;
       }
+      if (e.op === "in" || e.op === "not in") {
+        // membership: hash key / array element / substring by ref type
+        const l = self(e.left), r = self(e.right);
+        const c = `(ref(${r}) eq "HASH" ? exists ${r}->{${l}} : ` +
+          `ref(${r}) eq "ARRAY" ? (grep { $_ eq ${l} } @{${r}}) : ` +
+          `index(${r}, ${l}) >= 0)`;
+        return e.op === "in" ? c : `(!${c})`;
+      }
       if (e.op === ">>>") return `((((${self(e.left)} % 4294967296) + 4294967296) % 4294967296) >> (${self(e.right)} % 32))`;
       if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
       if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
@@ -764,7 +772,11 @@ function expr(e: Expr, ctx: Ctx): string {
           }
           case "len": {
             const a = e.args[0];
-            if (a?.kind === "name") return `scalar(@$${a.name})`;
+            if (a?.kind === "map") return `scalar(keys %{${args[0]}})`;
+            if (a?.kind === "name" && ctx.mapVars?.has(a.name))
+              return `scalar(keys %$${a.name})`;
+            if (a?.kind === "name" && !ctx.strVars.has(a.name))
+              return `scalar(@$${a.name})`;
             if (isStr(a, ctx)) return `length(${args[0]})`;
             return `scalar(@{${args[0] ?? "[]"}})`;
           }
@@ -782,9 +794,54 @@ function expr(e: Expr, ctx: Ctx): string {
           case "__at": return `${args[0]}->[${args[1]}]`;
           case "__get": return `${args[0]}->{${args[1]}}`;
           case "__has": return `exists ${args[0]}->{${args[1]}}`;
-          case "__repeat":
-            ctx.losses.t1("perl/repeat", "sequence repetition emitted as x; array receivers differ");
+          case "__repeat": {
+            const a = e.args[0];
+            if (a?.kind === "array")
+              return `[((${a.items.map(self).join(", ")}) x ${args[1]})]`;
+            if (isStr(a, ctx)) return `(${args[0]} x ${args[1]})`;
+            ctx.losses.t1("perl/repeat",
+              "sequence repetition emitted as x; non-string receivers differ");
             return `(${args[0]} x ${args[1]})`;
+          }
+          case "sorted": {
+            if (ctx.fns.has("sorted")) return `sorted(${args.join(", ")})`;
+            const { pos, kw } = splitKwargs(e.args);
+            const src = pos[0];
+            const list = !src ? "()"
+              : src.kind === "string" || isStr(src, ctx)
+                ? `split(//, ${self(src)})` : `@{${self(src)}}`;
+            const numRe = "/^-?\\d+(\\.\\d+)?([eE][-+]?\\d+)?$/";
+            const cmpOf = (x: string, y: string) =>
+              `((${x} =~ ${numRe} && ${y} =~ ${numRe}) ? (${x} <=> ${y}) : (${x} cmp ${y}))`;
+            const key = kw.get("key");
+            const rev = kw.get("reverse");
+            const sortWith = (neg: boolean) => key && key.kind !== "null"
+              ? `do { my $__k = ${key.kind === "name" && key.name === "len"
+                  ? "sub { ref($_[0]) eq \"ARRAY\" ? scalar(@{$_[0]}) : length($_[0]) }"
+                  : self(key)}; ` +
+                `[sort { ${neg ? "-" : ""}${cmpOf("$__k->($a)", "$__k->($b)")} } ${list}] }`
+              : `[sort { ${neg ? "-" : ""}${cmpOf("$a", "$b")} } ${list}]`;
+            if (!rev || (rev.kind === "bool" && !rev.value)) return sortWith(false);
+            if (rev.kind === "bool" && rev.value) return sortWith(true);
+            return `((${self(rev)}) ? ${sortWith(true)} : ${sortWith(false)})`;
+          }
+          case "any": case "all": {
+            if (ctx.fns.has(e.callee.name)) return `${e.callee.name}(${args.join(", ")})`;
+            ctx.losses.t1(`perl/${e.callee.name}`,
+              `${e.callee.name}() truthiness is Perl's (\"0\" is falsy)`);
+            const list = e.args[0]?.kind === "string" || isStr(e.args[0], ctx)
+              ? `split(//, ${args[0]})` : `@{${args[0] ?? "[]"}}`;
+            return e.callee.name === "any"
+              ? `((grep { $_ } ${list}) ? 1 : 0)`
+              : `((grep { !$_ } ${list}) ? 0 : 1)`;
+          }
+          case "divmod":
+            return `do { my $__a = ${args[0]}; my $__b = ${args[1]}; ` +
+              `my $__r = $__a % $__b; [($__a - $__r) / $__b, $__r] }`;
+          case "isinstance":
+            ctx.losses.t2("perl/isinstance",
+              "isinstance() type test has no exact Perl form in this subset");
+            return "0";
           case "__append": return `[@{${args[0]}}, ${args.slice(1).join(", ")}]`;
           case "__arrayOf": return `[(${args[1]}) x ${args[0]}]`;
           case "__chars": return `[split //, ${args[0]}]`;
@@ -812,8 +869,38 @@ function expr(e: Expr, ctx: Ctx): string {
         const newPat = e.args[1].value.replace(/\//g, "\\/");
         return `(${self(e.callee.object)} =~ s/${oldPat}/${newPat}/gr)`;
       }
-      if (e.callee.kind === "member")
-        return `${self(e.callee.object)}->${e.callee.name}(${args.join(", ")})`;
+      if (e.callee.kind === "member") {
+        const obj = self(e.callee.object), m = e.callee.name;
+        switch (m) {
+          case "join": return `join(${args[0] ?? '","'}, @{${obj}})`;
+          case "split": {
+            const sep = e.args[0];
+            const pat = !sep ? '" "'
+              : sep.kind === "string"
+                ? `/\Q${sep.value.replace(/\//g, "\\/")}\E/` : args[0];
+            const lim = e.args[1] && !(e.args[1].kind === "unary")
+              ? `, (${args[1]}) + 1` : "";
+            return `[split(${pat}, ${obj}${lim})]`;
+          }
+          case "keys": return `[keys %{${obj}}]`;
+          case "values": return `[values %{${obj}}]`;
+          case "getOrDefault":
+            return args[1] !== undefined
+              ? `(exists ${obj}->{${args[0]}} ? ${obj}->{${args[0]}} : ${args[1]})`
+              : `${obj}->{${args[0]}}`;
+          case "upper": case "toUpperCase": return `uc(${obj})`;
+          case "lower": case "toLowerCase": return `lc(${obj})`;
+          case "trim": return `(${obj} =~ s/^\\s+|\\s+$//gr)`;
+          case "startsWith": return `(index(${obj}, ${args[0]}) == 0)`;
+          case "endsWith":
+            return `(substr(${obj}, length(${obj}) - length(${args[0]})) eq ${args[0]})`;
+          case "contains": case "includes":
+            return `(ref(${obj}) eq "ARRAY" ? (grep { $_ eq ${args[0]} } @{${obj}}) ` +
+              `: index(${obj}, ${args[0]}) >= 0)`;
+          case "indexOf": return `index(${obj}, ${args[0]})`;
+        }
+        return `${obj}->${m}(${args.join(", ")})`;
+      }
       return `${self(e.callee)}->(${args.join(", ")})`;
     }
     case "member": return `${self(e.object)}->{${JSON.stringify(e.name)}}`;
@@ -850,6 +937,8 @@ function stmt(s: Stmt, ctx: Ctx): string {
     case "let": {
       if (s.type?.kind === "string" || (s.init && isStr(s.init, ctx)))
         ctx.strVars.add(s.name);
+      if (s.type?.kind === "map" || s.init?.kind === "map")
+        (ctx.mapVars ??= new Set()).add(s.name);
       if (ctx.declared.has(s.name)) // re-let (Python reassignment) -> assign
         return `$${s.name} = ${s.init ? self(s.init) : "undef"};`;
       ctx.declared.add(s.name);
