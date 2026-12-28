@@ -1,7 +1,7 @@
 # Taxonomy — every known format, implemented or not
 
-slop knows **422 formats by name**: 91 implemented presets,
-2 spec-driven presets, 329 registered-but-unimplemented.
+slop knows **443 formats by name**: 128 implemented presets,
+2 spec-driven presets, 313 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -55,6 +55,23 @@ target, so program corpus cases now **refuse** (honestly, counted as
 `refused`) against the three schema presets and Prolog loops. Corpus target
 selection is outside this slice's scope; use `corpus --to <langs>`.
 
+## Markup/data/schema/diagram/regex/grammar presets (MEGACOOK track G)
+
+37 presets in `src/langs/markup-data.ts`, five shared models, same
+subset/T1/T2 contract. MIDI stays registered: Standard MIDI Files are
+binary and the preset surface is text; a hex/base64 wrapper would be
+fake translation, so its registry entry names the binary channel it needs.
+
+| model | presets | subset / refuses (T2) |
+|---|---|---|
+| data value (Doc IR) | BibTeX, CSV, TSV, INI, dotenv, properties, plist (XML), iCalendar, vCard, GeoJSON | header-row tables (strings only, no invented numbers); sections/flat keys (nested flattened T1); binary plist, ragged rows, shape mismatches |
+| element tree (Doc IR) | SVG, KML, GPX | full element/attr/text tree; wrong root; KML/GPX also convert to/from GeoJSON features (Placemark/Point/LineString/Polygon, wpt/trk) |
+| graph `{kind,nodes,edges}` | Mermaid, PlantUML, Graphviz DOT, D2 | flowchart + sequence (Mermaid/PlantUML); other diagram types, sequence control blocks |
+| regex `{pattern,flags}` | PCRE, JS, Python, Rust, Go, RE2 | named groups/backrefs canonicalised; lookaround/backrefs/atomic/possessive/`\p{}` gated per flavor (linear-time engines refuse) |
+| grammar `{name?,rules}` | EBNF, PEG, ANTLR, tree-sitter | seq/alt/opt/rep/term/ref/class expr AST; PEG predicates, ANTLR actions, tree-sitter JS helpers |
+| schema decls (IR struct/enum/alias/fn) | JSON Schema, OpenAPI, AsyncAPI, Avro, Cap'n Proto, FlatBuffers, Parquet schema | same model as GraphQL/Protobuf/Thrift, so all ten cross; operations = fn declarations, fn bodies T2; width/logical types T1 |
+| music `{notes:[{pitch,duration}]}` | ABC, LilyPond, MusicXML | single melodic line, duration in quarter notes; chords/tuplets/multi-voice T2 or T1-dropped chord tones |
+
 ## What a registered entry needs
 
 Per category, `assertImplemented` names it concretely. In short: a lift
@@ -105,7 +122,7 @@ Reported, not resolved. `.ext — claimants`:
 - `.v` — coq, v, verilog
 - `.xml` — docbook, xml
 
-## Full registry (422)
+## Full registry (443)
 
 ### language
 
@@ -345,31 +362,31 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| abc-notation | ABC Notation | registered | — | .abc | music |
+| abc-notation | ABC Notation | implemented | lang/abc-notation | .abc | music |
 | asciidoc | AsciiDoc | implemented | lang/asciidoc | .adoc .asciidoc | document |
 | bbcode | BBCode | registered | — | — | document |
 | creole | Creole | registered | — | .creole | wiki |
 | dita | DITA | registered | — | .dita .ditamap | document |
 | docbook | DocBook | registered | — | .dbk .xml | document |
-| graphviz-dot | Graphviz DOT | registered | — | .gv .dot | graph |
+| graphviz-dot | Graphviz DOT | implemented | lang/graphviz-dot | .gv .dot | graph |
 | html | HTML | implemented | lang/html | .html .htm | document |
 | jupyter | Jupyter Notebook | registered | — | .ipynb | notebook |
 | latex | LaTeX | implemented | lang/latex | .tex .latex .cls | document/typesetting |
-| lilypond | LilyPond | registered | — | .ly | music |
+| lilypond | LilyPond | implemented | lang/lilypond | .ly | music |
 | markdown | Markdown | implemented | lang/markdown | .md .markdown | document |
 | mathml | MathML | registered | — | .mml | math |
 | mdx | MDX | registered | — | .mdx | document/component |
-| mermaid | Mermaid | registered | — | .mmd .mermaid | diagram |
-| musicxml | MusicXML | registered | — | .musicxml .mxl | music |
+| mermaid | Mermaid | implemented | lang/mermaid | .mmd .mermaid | diagram |
+| musicxml | MusicXML | implemented | lang/musicxml | .musicxml .mxl | music |
 | org | Org Mode | implemented | lang/org | .org | document |
-| plantuml | PlantUML | registered | — | .puml .plantuml | diagram |
+| plantuml | PlantUML | implemented | lang/plantuml | .puml .plantuml | diagram |
 | pod | POD | registered | — | .pod | document |
 | quarto | Quarto | registered | — | .qmd | document |
 | restructuredtext | reStructuredText | implemented | lang/rst | .rst | document |
 | rmarkdown | R Markdown | registered | — | .rmd | document |
 | rtf | Rich Text Format | registered | — | .rtf | document |
 | smil | SMIL | registered | — | .smi .smil | multimedia |
-| svg | SVG | registered | — | .svg | vector-graphics |
+| svg | SVG | implemented | lang/svg | .svg | vector-graphics |
 | tex | TeX | registered | — | .tex | document/typesetting |
 | textile | Textile | registered | — | .textile | document |
 | typst | Typst | implemented | lang/typst | .typ | document/typesetting |
@@ -409,20 +426,20 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | bson | BSON | registered | — | .bson | binary-document |
 | cbor | CBOR | registered | — | .cbor | binary |
-| csv | CSV | registered | — | .csv | tabular |
+| csv | CSV | implemented | lang/csv | .csv | tabular |
 | edn | EDN | registered | — | .edn | lisp-data |
 | hjson | HJSON | registered | — | .hjson | document |
-| ini | INI | registered | — | .ini .cfg | key-value |
+| ini | INI | implemented | lang/ini | .ini .cfg | key-value |
 | json | JSON | implemented | lang/json | .json | document |
 | json5 | JSON5 | registered | — | .json5 | document |
 | jsonc | JSONC | registered | — | .jsonc | document |
 | json-lines | JSON Lines | registered | — | .jsonl .ndjson | streaming-document |
 | kdl | KDL | registered | — | .kdl | document |
 | messagepack | MessagePack | registered | — | .msgpack | binary |
-| properties | Java Properties | registered | — | .properties | key-value |
+| properties | Java Properties | implemented | lang/properties | .properties | key-value |
 | ron | RON | registered | — | .ron | document |
 | toml | TOML | implemented | lang/toml | .toml | key-value |
-| tsv | TSV | registered | — | .tsv | tabular |
+| tsv | TSV | implemented | lang/tsv | .tsv | tabular |
 | yaml | YAML | implemented | lang/yaml | .yaml .yml | document |
 
 ### schema
@@ -430,11 +447,11 @@ Reported, not resolved. `.ext — claimants`:
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
 | asn1 | ASN.1 | registered | — | .asn | declarative/serialization |
-| avro | Apache Avro | registered | — | .avsc | declarative/serialization |
-| capnproto | Cap'n Proto | registered | — | .capnp | declarative/serialization |
-| flatbuffers | FlatBuffers | registered | — | .fbs | declarative/serialization |
-| json-schema | JSON Schema | registered | — | — | declarative/validation |
-| openapi | OpenAPI | registered | — | — | declarative/api |
+| avro | Apache Avro | implemented | lang/avro | .avsc | declarative/serialization |
+| capnproto | Cap'n Proto | implemented | lang/capnproto | .capnp | declarative/serialization |
+| flatbuffers | FlatBuffers | implemented | lang/flatbuffers | .fbs | declarative/serialization |
+| json-schema | JSON Schema | implemented | lang/json-schema | — | declarative/validation |
+| openapi | OpenAPI | implemented | lang/openapi | — | declarative/api |
 | relaxng | RELAX NG | registered | — | .rng .rnc | declarative/xml |
 | xml-schema | XML Schema | registered | — | .xsd | declarative/xml |
 
@@ -473,7 +490,7 @@ Reported, not resolved. `.ext — claimants`:
 | cue | CUE | registered | — | .cue | declarative/constraint |
 | dhall | Dhall | registered | — | .dhall | functional |
 | dockerfile | Dockerfile | registered | — | .dockerfile | container-build |
-| dotenv | dotenv | registered | — | .env | key-value |
+| dotenv | dotenv | implemented | lang/dotenv | .env | key-value |
 | editorconfig | EditorConfig | registered | — | .editorconfig | key-value |
 | gitignore | gitignore | registered | — | .gitignore | path-patterns |
 | hcl | HCL / Terraform | registered | — | .tf .hcl | declarative/infrastructure |
@@ -582,6 +599,62 @@ Reported, not resolved. `.ext — claimants`:
 | viper | Viper | registered | — | .vpr | intermediate-verification |
 | why3 | Why3 | registered | — | .why .mlw | verified-programming |
 | z-notation | Z Notation | registered | — | .zed | specification |
+
+### markup
+
+| id | name | status | preset | extensions | paradigm |
+|---|---|---|---|---|---|
+| bibtex | BibTeX | implemented | lang/bibtex | .bib | bibliography |
+| d2 | D2 | implemented | lang/d2 | .d2 | diagram |
+
+### data
+
+| id | name | status | preset | extensions | paradigm |
+|---|---|---|---|---|---|
+| plist | Property List | implemented | lang/plist | .plist | document |
+| icalendar | iCalendar | implemented | lang/icalendar | .ics | calendar |
+| vcard | vCard | implemented | lang/vcard | .vcf | contact |
+| geojson | GeoJSON | implemented | lang/geojson | .geojson | geospatial |
+
+### markup
+
+| id | name | status | preset | extensions | paradigm |
+|---|---|---|---|---|---|
+| kml | KML | implemented | lang/kml | .kml | geospatial |
+| gpx | GPX | implemented | lang/gpx | .gpx | geospatial |
+
+### schema
+
+| id | name | status | preset | extensions | paradigm |
+|---|---|---|---|---|---|
+| asyncapi | AsyncAPI | implemented | lang/asyncapi | — | declarative/api |
+| parquet-schema | Parquet Schema | implemented | lang/parquet-schema | — | declarative/serialization |
+
+### regex
+
+| id | name | status | preset | extensions | paradigm |
+|---|---|---|---|---|---|
+| regex-pcre | PCRE Regex | implemented | lang/regex-pcre | — | pattern/backtracking |
+| regex-js | JavaScript RegExp | implemented | lang/regex-js | — | pattern/backtracking |
+| regex-python | Python Regex | implemented | lang/regex-python | — | pattern/backtracking |
+| regex-rust | Rust Regex | implemented | lang/regex-rust | — | pattern/linear-time |
+| regex-go | Go Regexp | implemented | lang/regex-go | — | pattern/linear-time |
+| regex-re2 | RE2 Regex | implemented | lang/regex-re2 | — | pattern/linear-time |
+
+### grammar
+
+| id | name | status | preset | extensions | paradigm |
+|---|---|---|---|---|---|
+| ebnf | EBNF | implemented | lang/ebnf | .ebnf | grammar/iso-14977 |
+| peg | PEG | implemented | lang/peg | .peg | grammar/parsing-expression |
+| antlr | ANTLR | implemented | lang/antlr | .g4 | grammar/parser-generator |
+| tree-sitter | tree-sitter | implemented | lang/tree-sitter | — | grammar/incremental-parser |
+
+### markup
+
+| id | name | status | preset | extensions | paradigm |
+|---|---|---|---|---|---|
+| midi | MIDI | registered | — | .mid .midi | music/binary |
 
 ### esoteric
 

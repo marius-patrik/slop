@@ -23,7 +23,7 @@ import { Losses, Refusal } from "./loss";
 export type TaxonomyCategory =
   | "language" | "markup" | "template" | "data" | "schema" | "query"
   | "config" | "build" | "shell" | "stylesheet" | "hardware" | "proof"
-  | "esoteric";
+  | "esoteric" | "regex" | "grammar";
 
 export type TaxonomyStatus = "implemented" | "spec" | "registered";
 
@@ -94,6 +94,13 @@ const NEEDS: Record<TaxonomyCategory, string> = {
     "an esoteric preset: lift the machine model (tape/stack/grid) to IR " +
     "explicitly instead of pattern-matching idioms, emit back, semantics " +
     "block, tests",
+  regex:
+    "a regex preset: lift pattern+flags, gate flavor features " +
+    "(lookaround/backrefs/atomic/unicode properties) T2 per engine, " +
+    "semantics block, tests",
+  grammar:
+    "a grammar preset: lift rules to a shared expr AST " +
+    "(seq/alt/opt/rep/term/ref), emit back, semantics block, tests",
 };
 
 type Raw = [
@@ -327,31 +334,31 @@ export const TAXONOMY: TaxonomyEntry[] = [
   reg(["zil", "ZIL", "language", "functional/interactive-fiction", ["zil"]]),
 
   // ---- markup / document (registered) ----
-  reg(["abc-notation", "ABC Notation", "markup", "music", ["abc"]]),
+  impl(["abc-notation", "ABC Notation", "markup", "music", ["abc"]], "lang/abc-notation"),
   impl(["asciidoc", "AsciiDoc", "markup", "document", ["adoc", "asciidoc"]], "lang/asciidoc"),
   reg(["bbcode", "BBCode", "markup", "document", []]),
   reg(["creole", "Creole", "markup", "wiki", ["creole"]]),
   reg(["dita", "DITA", "markup", "document", ["dita", "ditamap"]]),
   reg(["docbook", "DocBook", "markup", "document", ["dbk", "xml"]]),
-  reg(["graphviz-dot", "Graphviz DOT", "markup", "graph", ["gv", "dot"], ["dot"]]),
+  impl(["graphviz-dot", "Graphviz DOT", "markup", "graph", ["gv", "dot"], ["dot"]], "lang/graphviz-dot"),
   impl(["html", "HTML", "markup", "document", ["html", "htm"]], "lang/html"),
   reg(["jupyter", "Jupyter Notebook", "markup", "notebook", ["ipynb"]]),
   impl(["latex", "LaTeX", "markup", "document/typesetting", ["tex", "latex", "cls"]], "lang/latex"),
-  reg(["lilypond", "LilyPond", "markup", "music", ["ly"]]),
+  impl(["lilypond", "LilyPond", "markup", "music", ["ly"]], "lang/lilypond"),
   impl(["markdown", "Markdown", "markup", "document", ["md", "markdown"], ["md"]], "lang/markdown"),
   reg(["mathml", "MathML", "markup", "math", ["mml"]]),
   reg(["mdx", "MDX", "markup", "document/component", ["mdx"]]),
-  reg(["mermaid", "Mermaid", "markup", "diagram", ["mmd", "mermaid"]]),
-  reg(["musicxml", "MusicXML", "markup", "music", ["musicxml", "mxl"]]),
+  impl(["mermaid", "Mermaid", "markup", "diagram", ["mmd", "mermaid"]], "lang/mermaid"),
+  impl(["musicxml", "MusicXML", "markup", "music", ["musicxml", "mxl"]], "lang/musicxml"),
   impl(["org", "Org Mode", "markup", "document", ["org"], ["org-mode"]], "lang/org"),
-  reg(["plantuml", "PlantUML", "markup", "diagram", ["puml", "plantuml"]]),
+  impl(["plantuml", "PlantUML", "markup", "diagram", ["puml", "plantuml"]], "lang/plantuml"),
   reg(["pod", "POD", "markup", "document", ["pod"]]),
   reg(["quarto", "Quarto", "markup", "document", ["qmd"]]),
   impl(["restructuredtext", "reStructuredText", "markup", "document", ["rst"], ["rst"]], "lang/rst"),
   reg(["rmarkdown", "R Markdown", "markup", "document", ["rmd"]]),
   reg(["rtf", "Rich Text Format", "markup", "document", ["rtf"], ["rtf"]]),
   reg(["smil", "SMIL", "markup", "multimedia", ["smi", "smil"]]),
-  reg(["svg", "SVG", "markup", "vector-graphics", ["svg"]]),
+  impl(["svg", "SVG", "markup", "vector-graphics", ["svg"]], "lang/svg"),
   reg(["tex", "TeX", "markup", "document/typesetting", ["tex"]]),
   reg(["textile", "Textile", "markup", "document", ["textile"]]),
   impl(["typst", "Typst", "markup", "document/typesetting", ["typ"]], "lang/typst"),
@@ -385,29 +392,29 @@ export const TAXONOMY: TaxonomyEntry[] = [
   // ---- data formats (registered) ----
   reg(["bson", "BSON", "data", "binary-document", ["bson"]]),
   reg(["cbor", "CBOR", "data", "binary", ["cbor"]]),
-  reg(["csv", "CSV", "data", "tabular", ["csv"]]),
+  impl(["csv", "CSV", "data", "tabular", ["csv"]], "lang/csv"),
   reg(["edn", "EDN", "data", "lisp-data", ["edn"]]),
   reg(["hjson", "HJSON", "data", "document", ["hjson"]]),
-  reg(["ini", "INI", "data", "key-value", ["ini", "cfg"]]),
+  impl(["ini", "INI", "data", "key-value", ["ini", "cfg"]], "lang/ini"),
   impl(["json", "JSON", "data", "document", ["json"]], "lang/json"),
   reg(["json5", "JSON5", "data", "document", ["json5"]]),
   reg(["jsonc", "JSONC", "data", "document", ["jsonc"]]),
   reg(["json-lines", "JSON Lines", "data", "streaming-document", ["jsonl", "ndjson"], ["ndjson"]]),
   reg(["kdl", "KDL", "data", "document", ["kdl"]]),
   reg(["messagepack", "MessagePack", "data", "binary", ["msgpack"]]),
-  reg(["properties", "Java Properties", "data", "key-value", ["properties"]]),
+  impl(["properties", "Java Properties", "data", "key-value", ["properties"]], "lang/properties"),
   reg(["ron", "RON", "data", "document", ["ron"]]),
   impl(["toml", "TOML", "data", "key-value", ["toml"]], "lang/toml"),
-  reg(["tsv", "TSV", "data", "tabular", ["tsv"]]),
+  impl(["tsv", "TSV", "data", "tabular", ["tsv"]], "lang/tsv"),
   impl(["yaml", "YAML", "data", "document", ["yaml", "yml"], ["yml"]], "lang/yaml"),
 
   // ---- schemas / IDL (registered; GraphQL/Protobuf/Thrift above) ----
   reg(["asn1", "ASN.1", "schema", "declarative/serialization", ["asn"], ["asn.1"]]),
-  reg(["avro", "Apache Avro", "schema", "declarative/serialization", ["avsc"], ["avro"]]),
-  reg(["capnproto", "Cap'n Proto", "schema", "declarative/serialization", ["capnp"], ["capnp"]]),
-  reg(["flatbuffers", "FlatBuffers", "schema", "declarative/serialization", ["fbs"]]),
-  reg(["json-schema", "JSON Schema", "schema", "declarative/validation", []]),
-  reg(["openapi", "OpenAPI", "schema", "declarative/api", [], ["swagger"]]),
+  impl(["avro", "Apache Avro", "schema", "declarative/serialization", ["avsc"], ["avro"]], "lang/avro"),
+  impl(["capnproto", "Cap'n Proto", "schema", "declarative/serialization", ["capnp"], ["capnp"]], "lang/capnproto"),
+  impl(["flatbuffers", "FlatBuffers", "schema", "declarative/serialization", ["fbs"]], "lang/flatbuffers"),
+  impl(["json-schema", "JSON Schema", "schema", "declarative/validation", []], "lang/json-schema"),
+  impl(["openapi", "OpenAPI", "schema", "declarative/api", [], ["swagger"]], "lang/openapi"),
   reg(["relaxng", "RELAX NG", "schema", "declarative/xml", ["rng", "rnc"]]),
   reg(["xml-schema", "XML Schema", "schema", "declarative/xml", ["xsd"], ["xsd"]]),
 
@@ -440,7 +447,7 @@ export const TAXONOMY: TaxonomyEntry[] = [
   reg(["cue", "CUE", "config", "declarative/constraint", ["cue"]]),
   reg(["dhall", "Dhall", "config", "functional", ["dhall"]]),
   reg(["dockerfile", "Dockerfile", "config", "container-build", ["dockerfile"]]),
-  reg(["dotenv", "dotenv", "config", "key-value", ["env"]]),
+  impl(["dotenv", "dotenv", "config", "key-value", ["env"]], "lang/dotenv"),
   reg(["editorconfig", "EditorConfig", "config", "key-value", ["editorconfig"]]),
   reg(["gitignore", "gitignore", "config", "path-patterns", ["gitignore"]]),
   reg(["hcl", "HCL / Terraform", "config", "declarative/infrastructure", ["tf", "hcl"], ["terraform"]]),
@@ -534,6 +541,33 @@ export const TAXONOMY: TaxonomyEntry[] = [
   reg(["viper", "Viper", "proof", "intermediate-verification", ["vpr"]]),
   reg(["why3", "Why3", "proof", "verified-programming", ["why", "mlw"]]),
   reg(["z-notation", "Z Notation", "proof", "specification", ["zed"]]),
+
+  // ---- markup/data/schema/diagram/regex/grammar (MEGACOOK track G) ----
+  impl(["bibtex", "BibTeX", "markup", "bibliography", ["bib"]], "lang/bibtex"),
+  impl(["d2", "D2", "markup", "diagram", ["d2"]], "lang/d2"),
+  impl(["plist", "Property List", "data", "document", ["plist"]], "lang/plist"),
+  impl(["icalendar", "iCalendar", "data", "calendar", ["ics"], ["ical"]], "lang/icalendar"),
+  impl(["vcard", "vCard", "data", "contact", ["vcf"]], "lang/vcard"),
+  impl(["geojson", "GeoJSON", "data", "geospatial", ["geojson"]], "lang/geojson"),
+  impl(["kml", "KML", "markup", "geospatial", ["kml"]], "lang/kml"),
+  impl(["gpx", "GPX", "markup", "geospatial", ["gpx"]], "lang/gpx"),
+  impl(["asyncapi", "AsyncAPI", "schema", "declarative/api", []], "lang/asyncapi"),
+  impl(["parquet-schema", "Parquet Schema", "schema", "declarative/serialization", []], "lang/parquet-schema"),
+  impl(["regex-pcre", "PCRE Regex", "regex", "pattern/backtracking", [], ["pcre"]], "lang/regex-pcre"),
+  impl(["regex-js", "JavaScript RegExp", "regex", "pattern/backtracking", [], ["js-regex", "ecmascript-regex"]], "lang/regex-js"),
+  impl(["regex-python", "Python Regex", "regex", "pattern/backtracking", [], ["python-re"]], "lang/regex-python"),
+  impl(["regex-rust", "Rust Regex", "regex", "pattern/linear-time", [], ["rust-regex"]], "lang/regex-rust"),
+  impl(["regex-go", "Go Regexp", "regex", "pattern/linear-time", [], ["go-regexp"]], "lang/regex-go"),
+  impl(["regex-re2", "RE2 Regex", "regex", "pattern/linear-time", [], ["re2"]], "lang/regex-re2"),
+  impl(["ebnf", "EBNF", "grammar", "grammar/iso-14977", ["ebnf"]], "lang/ebnf"),
+  impl(["peg", "PEG", "grammar", "grammar/parsing-expression", ["peg"]], "lang/peg"),
+  impl(["antlr", "ANTLR", "grammar", "grammar/parser-generator", ["g4"]], "lang/antlr"),
+  impl(["tree-sitter", "tree-sitter", "grammar", "grammar/incremental-parser", []], "lang/tree-sitter"),
+  { ...reg(["midi", "MIDI", "markup", "music/binary", ["mid", "midi"]]),
+    needs: "a binary channel first: Standard MIDI Files are binary and the " +
+      "preset surface is text — hex/base64 wrappers would be fake " +
+      "translation. Needs byte-level lift/emit in the preset contract, " +
+      "note/track model, semantics block, tests" },
 
   // ---- esoteric / golfing (registered) ----
   reg(["abe05", "05AB1E", "esoteric", "stack/golfing", ["05ab1e"], ["05ab1e"]]),
