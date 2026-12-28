@@ -1,0 +1,25 @@
+{
+  "repo": {
+    "identity": {
+      "owner": "marius-patrik",
+      "repo": "slop",
+      "display_name": "slop",
+      "project_title": "slop",
+      "default_branch": "main",
+      "development_branch": "main"
+    },
+    "upstream": {
+      "repo": "marius-patrik/DarkFactory",
+      "ref": "5a8689105998a4c8224067e299bf029139d4bd38"
+    },
+    "board": {
+      "global": "Global",
+      "boards": [
+        "Global",
+        "slop"
+      ]
+    }
+  },
+  "docs": {},
+  "providers": {}
+}
