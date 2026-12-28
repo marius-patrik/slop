@@ -20,6 +20,13 @@ unimplemented refuse T2 naming what a preset needs, never fake-translated.
 **101 framework/lib presets, 1016 ordered pair mappings** (frontend/meta/backend/orm/testing/e2e/state/css/build/mobile concept tables, docs/FRAMEWORKS.md) with alias rename maps; unmapped names stay verbatim, reported T1. T0 exact /
 T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
 differential verify; missing toolchain = skipped and named (docs/VERIFY.md).
+Deepened subsets (MEGACOOK track C): IR now carries class/try/throw/new/
+generics; TS/Python/Rust/Go/Java/C#/PHP/Ruby/Kotlin/Swift lift+emit
+classes/OOP, async/await, generics, exceptions, imports (aliases/namespace),
+and canonical string/collection methods (upper/lower/trim/split/join/
+contains/append...). Presets without native support get a reported
+lowering (class -> struct + functions T1, try/throw T2) instead of
+crashing or silently dropping. Bool print canonicalises to true/false.
 Honest limit: subset
 translators, not full compilers — unsupported constructs refuse (T2)
 instead of emitting wrong code.

@@ -57,7 +57,7 @@ export type AliasResult = {
   collisions: string[];     // rename targets colliding with a top-level binding
 };
 
-const BINDING_KINDS = new Set(["fn", "struct", "enum", "const", "alias", "let", "forRange", "forEach"]);
+const BINDING_KINDS = new Set(["fn", "struct", "class", "enum", "const", "alias", "let", "forRange", "forEach"]);
 
 function collectBound(node: unknown, bound: Set<string>): void {
   if (Array.isArray(node)) { for (const n of node) collectBound(n, bound); return; }
@@ -201,10 +201,11 @@ export function applyAliasMap(
         }
         return { ...o, object: walk(o.object) };
       }
-      case "call": {
+      case "call": case "new": {
         const flat = flattenName(o.callee as Expr);
         const renamed = flat ? renameChain(flat, { ...effective, ...calls }) : null;
-        return { ...o, callee: renamed ?? walk(o.callee), args: (o.args as unknown[]).map(walk) };
+        return { ...o, callee: renamed ?? walk(o.callee), args: (o.args as unknown[]).map(walk),
+          typeArgs: o.typeArgs ? walk(o.typeArgs) : o.typeArgs };
       }
       case "map":
         // Keys are property names, not references: never renamed.

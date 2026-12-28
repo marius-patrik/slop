@@ -1,9 +1,9 @@
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
+import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
-import { exprStr, indent, renameCalls, stmtsStr, type StmtOpts } from "../emit";
+import { canonicalizeMethods, fixAppendStmts, exprStr, indent, mapExprs, renameCalls, stmtsStr, type StmtOpts } from "../emit";
 
 export function parseTsType(p: Parser, losses: Losses): Type {
   let t: Type;
@@ -52,8 +52,12 @@ const expr = (e: Expr): string => {
     return `${expr(e.args[0])}.length`;
   if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "str" && e.args[0])
     return `String(${expr(e.args[0])})`;
+  if (e.kind === "binary" && e.op === "in")
+    return `${expr(e.right)}.includes(${expr(e.left)})`;
   return exprStr(e, {
   op: { "//": "/" }, calls: { print: "console.log" },
+  methods: { upper: "toUpperCase", lower: "toLowerCase", append: "push", contains: "includes" },
+  typeStr: tsType,
   nullLit: "null", trueLit: "true", falseLit: "false",
   interp: (parts, self) => "`" + parts.map((p) => typeof p === "string" ? p : "${" + self(p) + "}").join("") + "`",
   mapLit: (es, self) => es.length
@@ -77,13 +81,32 @@ function parseParams(p: Parser, losses: Losses): Param[] {
   p.expect("(");
   const params: Param[] = [];
   if (!p.is(")")) do {
+    const variadic = p.match("...");
     const name = p.ident();
+    const optional = p.match("?");
     const type = p.match(":") ? parseTsType(p, losses) : undefined;
     const def = p.match("=") ? p.parseExpr() : undefined;
-    params.push({ name, type, default: def });
+    params.push({ name, type, default: def, optional, variadic });
   } while (p.match(","));
   p.expect(")");
   return params;
+}
+
+/** <T, U extends X> -> ["T","U"] (bounds dropped, T1). */
+export function parseTypeParams(p: Parser, losses: Losses): string[] | undefined {
+  if (!p.is("<")) return undefined;
+  p.next();
+  const out: string[] = [];
+  if (!p.is(">")) do {
+    out.push(p.ident());
+    if (p.match("extends") || p.match("=")) {
+      parseTsType(p, losses);
+      losses.t1("typescript/generic-bound", "generic bound/default dropped; type parameter kept");
+    }
+  } while (p.match(","));
+  // nested >> lexes as one token in bounds; plain case ends with >
+  if (!p.match(">")) { if (p.peek().value === ">>") p.next(); else p.expect(">"); }
+  return out;
 }
 
 function parseBlock(p: Parser, losses: Losses): Stmt[] {
@@ -138,6 +161,22 @@ export function parseStmt(p: Parser, losses: Losses): Stmt | null {
     return { kind: "forC", init, cond, step, body: parseBlock(p, losses) };
   }
   if (t.value === "break" || t.value === "continue") { p.next(); p.match(";"); return { kind: t.value }; }
+  if (t.value === "throw") { p.next(); const v = p.parseExpr(); p.match(";"); return { kind: "throw", value: v }; }
+  if (t.value === "try") {
+    p.next();
+    const body = parseBlock(p, losses);
+    let catchName: string | undefined, catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
+    if (p.match("catch")) {
+      if (p.match("(")) {
+        catchName = p.ident();
+        if (p.match(":")) parseTsType(p, losses);
+        p.expect(")");
+      }
+      catchBody = parseBlock(p, losses);
+    }
+    if (p.match("finally")) finallyBody = parseBlock(p, losses);
+    return { kind: "try", body, catchName, catchBody, finallyBody };
+  }
   const e = p.parseExpr();
   if (["=", "+=", "-=", "*=", "/="].includes(p.peek().value)) {
     const op = p.next().value; const value = p.parseExpr(); p.match(";");
@@ -146,6 +185,58 @@ export function parseStmt(p: Parser, losses: Losses): Stmt | null {
   p.match(";");
   return { kind: "expr", expr: e };
 }
+
+/** class Name<T> extends Base { fields; constructor(..){} methods } */
+function parseClass(p: Parser, losses: Losses, exported: boolean): Decl {
+  p.expect("class");
+  const name = p.ident();
+  const typeParams = parseTypeParams(p, losses);
+  let ext: string | undefined;
+  if (p.match("extends")) { ext = p.ident(); parseTypeParams(p, losses); while (p.match(".")) ext = p.ident(); }
+  if (p.match("implements")) {
+    losses.t1("typescript/implements", "implements clause dropped; interface conformance not in IR");
+    while (!p.is("{") && !p.eof()) p.next();
+  }
+  p.expect("{");
+  const fields: { name: string; type?: Type; init?: Expr }[] = [];
+  const methods: Method[] = [];
+  while (!p.is("}") && !p.eof()) {
+    p.skipSemis(); if (p.is("}")) break;
+    if (p.peek().kind === "comment") { p.next(); continue; }
+    let isStatic = false, isAsync = false;
+    for (;;) {
+      if (["public", "private", "protected", "readonly", "abstract", "override", "declare",
+           "let", "var", "func", "function", "fun", "final", "open", "internal"].includes(p.peek().value)) p.next();
+      else if (p.is("static")) { p.next(); isStatic = true; }
+      else if (p.is("async")) { p.next(); isAsync = true; }
+      else if (p.is("get") || p.is("set")) { losses.t1("typescript/accessor", `${p.next().value} accessor lowered to plain method`); }
+      else break;
+    }
+    if (p.is("}")) break;
+    const rawName = p.ident();
+    const mname = rawName === "init" ? "constructor" : rawName;
+    const mTypeParams = parseTypeParams(p, losses);
+    if (p.is("(")) {
+      // constructor param properties: constructor(private x: number)
+      const params = parseParams(p, losses);
+      const ret = p.match(":") ? parseTsType(p, losses) : undefined;
+      const body = p.is("{") ? parseBlock(p, losses) : (p.match(";"), [] as Stmt[]);
+      methods.push({ name: mname, params, ret, body, async: isAsync, static: isStatic,
+        isConstructor: mname === "constructor", typeParams: mTypeParams });
+    } else {
+      p.match("?"); p.match("!");
+      const type = p.match(":") ? parseTsType(p, losses) : undefined;
+      const init = p.match("=") ? p.parseExpr() : undefined;
+      p.match(";");
+      fields.push({ name: mname, type, init });
+    }
+  }
+  p.expect("}");
+  return { kind: "class", name, fields, methods, extends: ext, typeParams, exported };
+}
+
+const unwrapPromise = (t?: Type): Type | undefined =>
+  t?.kind === "named" && t.name === "Promise" && t.args?.[0] ? t.args[0] : t;
 
 export const typescript = definePreset({
   schema: "slop.preset/1", id: "lang/typescript", name: "TypeScript", extensions: ["ts", "tsx", "mts"],
@@ -168,6 +259,42 @@ export const typescript = definePreset({
         } catch { /* not lambda */ }
         pp.pos = save;
       }
+      if (pp.is("async") && pp.peek(1).value === "(") {
+        const save = pp.pos;
+        try {
+          pp.next();
+          const params = parseParams(pp, losses);
+          const ret = pp.match(":") ? parseTsType(pp, losses) : undefined;
+          if (pp.match("=>"))
+            return { kind: "lambda", params, ret: unwrapPromise(ret),
+              body: pp.is("{") ? parseBlock(pp, losses) : pp.parseExpr() };
+        } catch { /* not async arrow */ }
+        pp.pos = save;
+      }
+      // generic call / isConstructor: id<T>(x), new Map<K, V>() handled via
+      // new -> parsePostfix -> this hook on the callee name
+      if (pp.peek().kind === "ident" && pp.peek(1).value === "<") {
+        const save = pp.pos;
+        try {
+          const name = pp.ident();
+          pp.expect("<");
+          const typeArgs = [parseTsType(pp, losses)];
+          while (pp.match(",")) typeArgs.push(parseTsType(pp, losses));
+          if (!pp.match(">")) throw new Error("not generic call");
+          if (!pp.is("(")) throw new Error("not generic call");
+          pp.next();
+          const args: Expr[] = [];
+          if (!pp.is(")")) do { args.push(pp.parseExpr()); } while (pp.match(","));
+          pp.expect(")");
+          return { kind: "call", callee: { kind: "name", name }, args, typeArgs };
+        } catch { pp.pos = save; }
+      }
+      // labeled argument: Point(x: 1) -> map entry (call-arg position only)
+      if (pp.peek().kind === "ident" && pp.peek(1).value === ":" &&
+          ["(", ","].includes(pp.toks[pp.pos - 1]?.value ?? "")) {
+        const key = pp.next().value; pp.expect(":");
+        return { kind: "map", entries: [{ key: { kind: "string", value: key }, value: pp.parseExpr() }] };
+      }
       if (pp.peek().kind === "ident" && pp.peek(1).value === "=>") {
         const name = pp.next().value; pp.next();
         return { kind: "lambda", params: [{ name }], body: pp.is("{") ? parseBlock(pp, losses) : pp.parseExpr() };
@@ -184,20 +311,45 @@ export const typescript = definePreset({
       p.match("default");
       if (p.is("import")) {
         p.next();
+        p.match("type");
         let names: string[] | undefined; let alias: string | undefined;
-        if (p.match("{")) { names = []; do { names.push(p.ident()); if (p.match("as")) p.ident(); } while (p.match(",")); p.expect("}"); }
-        else if (p.peek().kind === "ident") alias = p.ident();
+        let namespace = false; const aliases: Record<string, string> = {};
+        const named = () => {
+          names = [];
+          do {
+            p.match("type");
+            const n = p.ident(); names.push(n);
+            if (p.match("as")) aliases[n] = p.ident();
+          } while (p.match(","));
+          p.expect("}");
+        };
+        if (p.match("{")) named();
+        else if (p.match("*")) { p.expect("as"); alias = p.ident(); namespace = true; }
+        else if (p.peek().kind === "ident") {
+          alias = p.ident();
+          if (p.match(",")) {
+            if (p.match("{")) named();
+            else if (p.match("*")) { p.expect("as"); alias = p.ident(); namespace = true; }
+          }
+        }
         p.match("from");
         const src = p.next().value;
         p.match(";");
-        decls.push({ kind: "import", source: src, names, alias });
+        decls.push({ kind: "import", source: src, names, alias, namespace,
+          aliases: Object.keys(aliases).length ? aliases : undefined });
+      } else if (p.is("class") || (p.is("abstract") && p.peek(1).value === "class")) {
+        p.match("abstract");
+        decls.push(parseClass(p, losses, exported));
       } else if (p.is("function") || (p.is("async") && p.peek(1).value === "function")) {
         const isAsync = p.match("async"); p.expect("function");
-        const name = p.ident(); const params = parseParams(p, losses);
-        const ret = p.match(":") ? parseTsType(p, losses) : undefined;
-        decls.push({ kind: "fn", name, params, ret, body: parseBlock(p, losses), async: isAsync, exported });
+        const name = p.ident();
+        const typeParams = parseTypeParams(p, losses);
+        const params = parseParams(p, losses);
+        const ret0 = p.match(":") ? parseTsType(p, losses) : undefined;
+        const ret = isAsync ? unwrapPromise(ret0) : ret0;
+        decls.push({ kind: "fn", name, params, ret, body: parseBlock(p, losses), async: isAsync, exported, typeParams });
       } else if (p.is("interface") || (p.is("type") && p.peek(2).value === "{")) {
-        p.next(); const name = p.ident(); p.match("=");
+        p.next(); const name = p.ident(); parseTypeParams(p, losses); p.match("=");
         p.expect("{"); const fields: { name: string; type?: Type }[] = [];
         while (!p.is("}") && !p.eof()) {
           p.skipSemis(); if (p.is("}")) break;
@@ -233,22 +385,62 @@ export const typescript = definePreset({
       if (d.kind === "fn" && d.name === "_main" && prev?.kind === "fn" && prev.name === "_main") prev.body.push(...d.body);
       else merged.push(d);
     }
-    const module = renameCalls<Module>({ decls: merged }, { "console.log": "print", "console.error": "print" });
+    const module = canonicalizeMethods(renameCalls<Module>({ decls: merged },
+      { "console.log": "print", "console.error": "print" }));
     return { module, losses };
   },
-  emit(module) {
+  emit(module0) {
     const losses = new Losses();
+    const classNames = new Set(module0.decls
+      .filter((d) => d.kind === "class").map((d) => d.name));
+    const module = mapExprs(fixAppendStmts(module0, "drop-assign"), (e) => {
+      if (e.kind === "call" && e.callee.kind === "name" && classNames.has(e.callee.name))
+        return { kind: "new", callee: e.callee, args: e.args, typeArgs: e.typeArgs };
+      if (e.kind === "binary" && e.op === "in")
+        return { kind: "call", callee: { kind: "member", object: e.right, name: "contains" }, args: [e.left] };
+      if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "len" && e.args[0])
+        return { kind: "member", object: e.args[0], name: "length" };
+      if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "str" && e.args[0])
+        return { kind: "call", callee: { kind: "name", name: "String" }, args: e.args };
+      return undefined;
+    });
     const out: string[] = [];
     for (const d of module.decls) {
       switch (d.kind) {
-        case "import":
-          out.push(d.names?.length ? `import { ${d.names.join(", ")} } from ${JSON.stringify(d.source)};`
-            : `import ${d.alias ?? d.source.replace(/[^A-Za-z0-9]/g, "_")} from ${JSON.stringify(d.source)};`);
+        case "import": {
+          const named = d.names?.length
+            ? `{ ${d.names.map((n) => d.aliases?.[n] ? `${n} as ${d.aliases[n]}` : n).join(", ")} }` : "";
+          const head = d.namespace ? `* as ${d.alias}`
+            : [d.alias && !d.names?.length ? d.alias : d.alias && d.names?.length ? d.alias : "", named]
+                .filter(Boolean).join(", ");
+          const fallback = /^[./]/.test(d.source) ? ""
+            : d.source.split(/[./]/).filter(Boolean).pop()!.replace(/[^A-Za-z0-9_$]/g, "_");
+          out.push(head || fallback ? `import ${head || fallback} from ${JSON.stringify(d.source)};`
+            : `import ${JSON.stringify(d.source)};`);
           break;
+        }
         case "fn": {
           if (d.name === "_main") { out.push(stmtsStr(d.body, stmtOpts)); break; }
-          const params = d.params.map((pp) => `${pp.name}: ${tsType(pp.type)}${pp.default ? ` = ${expr(pp.default)}` : ""}`).join(", ");
-          out.push(`${d.exported ? "export " : ""}${d.async ? "async " : ""}function ${d.name}(${params})${d.ret ? `: ${tsType(d.ret)}` : ""} {\n${indent(stmtsStr(d.body, stmtOpts))}\n}`);
+          const params = d.params.map((pp) => `${pp.variadic ? "..." : ""}${pp.name}${pp.optional ? "?" : ""}: ${tsType(pp.type)}${pp.default ? ` = ${expr(pp.default)}` : ""}`).join(", ");
+          const tp = d.typeParams?.length ? `<${d.typeParams.join(", ")}>` : "";
+          const ret = d.ret ? (d.async && !(d.ret.kind === "named" && d.ret.name === "Promise")
+            ? `Promise<${tsType(d.ret)}>` : tsType(d.ret)) : "";
+          out.push(`${d.exported ? "export " : ""}${d.async ? "async " : ""}function ${d.name}${tp}(${params})${ret ? `: ${ret}` : ""} {\n${indent(stmtsStr(d.body, stmtOpts))}\n}`);
+          break;
+        }
+        case "class": {
+          const members: string[] = [
+            ...d.fields.map((f) => `${f.name}: ${tsType(f.type)}${f.init ? ` = ${expr(f.init)}` : ""};`),
+            ...d.methods.map((m) => {
+              const params = m.params.map((pp) => `${pp.variadic ? "..." : ""}${pp.name}${pp.optional ? "?" : ""}: ${tsType(pp.type)}${pp.default ? ` = ${expr(pp.default)}` : ""}`).join(", ");
+              const tp = m.typeParams?.length ? `<${m.typeParams.join(", ")}>` : "";
+              const ret = m.isConstructor ? "" : m.ret
+                ? `: ${m.async && !(m.ret.kind === "named" && m.ret.name === "Promise") ? `Promise<${tsType(m.ret)}>` : tsType(m.ret)}` : "";
+              return `${m.static ? "static " : ""}${m.async ? "async " : ""}${m.isConstructor ? "constructor" : m.name}${tp}(${params})${ret} {\n${indent(stmtsStr(m.body, stmtOpts))}\n}`;
+            }),
+          ];
+          const tp = d.typeParams?.length ? `<${d.typeParams.join(", ")}>` : "";
+          out.push(`${d.exported ? "export " : ""}class ${d.name}${tp}${d.extends ? ` extends ${d.extends}` : ""} {\n${indent(members.join("\n"))}\n}`);
           break;
         }
         case "struct":

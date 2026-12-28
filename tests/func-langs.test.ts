@@ -254,7 +254,7 @@ describe("Lua -> Python", () => {
   const { code, report } = translate(src, lua, python);
 
   test("tables/for/elseif/concat/# lift", () => {
-    expect(code).toContain("import json as json");
+    expect(code).toContain("import json"); // alias==name collapsed
     expect(code).toContain("def add(a, b):");
     expect(code).toContain('print(("hi " + total))');
     expect(code).toContain('m = {"a": 1}');

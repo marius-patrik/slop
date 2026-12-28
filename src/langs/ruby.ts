@@ -1,8 +1,8 @@
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
+import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset } from "../preset";
-import { indent, renameCalls } from "../emit";
+import { canonicalizeMethods, indent, renameCalls } from "../emit";
 
 // Ruby preset. puts -> neutral print, nil -> null, @x / self -> this.x / this,
 // Foo.new -> call Foo (emitted back as Foo.new), symbols -> strings.
@@ -253,35 +253,47 @@ function parseParenParams(p: Parser, losses: Losses): Param[] {
   return params;
 }
 
-type Method = { name: string; params: Param[]; body: Stmt[] };
-function parseMethod(p: Parser, losses: Losses): Method {
+type RubyMethod = { name: string; params: Param[]; body: Stmt[]; static?: boolean };
+function parseMethod(p: Parser, losses: Losses): RubyMethod {
   p.expect("def");
   let name: string;
+  let isStatic = false;
   if (p.is("self") && p.peek(1).value === ".") {
-    p.next(); p.next(); name = p.ident();
-    losses.t1("ruby/singleton-method", `singleton method self.${name} lowered to plain fn`);
+    p.next(); p.next(); name = p.ident(); isStatic = true;
   } else if (p.peek().kind === "ident") name = p.next().value;
   else name = p.next().value.replace(/[^A-Za-z0-9_]/g, "_"); // operator method
   const params = p.is("(") ? parseParenParams(p, losses) : [];
   const scope = new Set(params.map((x) => x.name));
   if (p.match("=")) { // endless def
     const v = maybeCommand(p, losses, scope, maybeRange(p, p.parseExpr()));
-    return { name, params, body: [{ kind: "return", value: v }] };
+    return { name, params, body: [{ kind: "return", value: v }], static: isStatic };
   }
   let body = parseBlock(p, losses, scope);
+  let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
+  let catchName: string | undefined, catchType: string | undefined;
   while (["rescue", "else", "ensure"].includes(p.peek().value)) {
     const kw = p.next().value;
-    while (sameLine(p, p.peek()) && !p.is(";") && !BLOCK_STOPS.includes(p.peek().value)) p.next();
-    losses.t1(`ruby/${kw}`, `method ${kw} section lowered into body sequence`);
-    body = [...body, ...parseBlock(p, losses, scope)];
+    const lineToks: string[] = [];
+    while (sameLine(p, p.peek()) && !p.is(";") && !BLOCK_STOPS.includes(p.peek().value))
+      lineToks.push(p.next().value);
+    const section = parseBlock(p, losses, scope);
+    if (kw === "rescue") {
+      catchBody = section;
+      const arrow = lineToks.indexOf("=>");
+      catchType = lineToks.find((x) => /^[A-Z]/.test(x));
+      catchName = arrow >= 0 ? lineToks[arrow + 1] : undefined;
+    } else if (kw === "ensure") finallyBody = section;
+    else body = [...body, ...section];
   }
+  if (catchBody || finallyBody)
+    body = [{ kind: "try", body, catchName, catchType, catchBody, finallyBody }];
   p.expect("end");
   // implicit return: last expression statement (unless it is a print)
   const last = body[body.length - 1];
   if (last?.kind === "expr" &&
       !(last.expr.kind === "call" && last.expr.callee.kind === "name" && last.expr.callee.name === "print"))
     body[body.length - 1] = { kind: "return", value: last.expr };
-  return { name, params, body };
+  return { name, params, body, static: isStatic };
 }
 
 function collectThisFields(stmts: Stmt[], fields: { name: string; type?: Type }[]) {
@@ -299,17 +311,18 @@ function collectThisFields(stmts: Stmt[], fields: { name: string; type?: Type }[
 function parseClassDecl(p: Parser, losses: Losses): Decl[] {
   const kw = p.next().value; // class | module
   let name = "Anonymous";
+  let extendsName: string | undefined;
   if (p.match("<<")) { p.next(); losses.t1("ruby/singleton-class", "class << self lowered to struct"); }
   else {
     name = p.ident();
     while (p.is(".") && p.peek(1).kind === "ident") { p.next(); name += "_" + p.ident(); }
     if (p.match("<")) { // superclass
-      const sup = p.next().value;
-      losses.t1("ruby/inheritance", `${name} < ${sup}: inheritance dropped in IR struct`);
+      extendsName = p.next().value;
       while (p.is(".") && p.peek(1).kind === "ident") { p.next(); p.next(); }
     }
   }
   const fields: { name: string; type?: Type }[] = [];
+  const methods: Method[] = [];
   const extra: Decl[] = [];
   const scope = new Set<string>();
   const addField = (f: string) => { if (!fields.some((x) => x.name === f)) fields.push({ name: f }); };
@@ -331,10 +344,9 @@ function parseClassDecl(p: Parser, losses: Losses): Decl[] {
     if (p.is("def")) {
       const m = parseMethod(p, losses);
       if (m.name === "initialize") collectThisFields(m.body, fields);
-      else {
-        losses.t1("ruby/method", `method ${name}#${m.name} lowered to fn ${name}_${m.name}`);
-        extra.push({ kind: "fn", name: `${name}_${m.name}`, params: m.params, body: m.body, exported: true });
-      }
+      methods.push({ name: m.name === "initialize" ? "constructor" : m.name,
+        params: m.params, body: m.body, static: m.static,
+        isConstructor: m.name === "initialize" });
       continue;
     }
     if (["private", "protected", "public"].includes(p.peek().value) &&
@@ -357,7 +369,11 @@ function parseClassDecl(p: Parser, losses: Losses): Decl[] {
     else if (s) losses.t1("ruby/class-body", `class-level statement in ${name} dropped`);
   }
   p.expect("end");
-  return [{ kind: "struct", name, fields, exported: true }, ...extra];
+  const onlyInit = methods.length === 1 && methods[0]!.isConstructor &&
+    methods[0]!.body.every((st) => st.kind === "assign");
+  if (kw === "module" || !methods.length || onlyInit)
+    return [{ kind: "struct", name, fields, exported: true }, ...extra];
+  return [{ kind: "class", name, fields, methods, extends: extendsName, exported: true }, ...extra];
 }
 
 function parseIf(p: Parser, losses: Losses, scope: Set<string>): Stmt {
@@ -424,17 +440,25 @@ function parseCore(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
   }
   if (t.value === "begin") {
     p.next();
-    let body = parseBlock(p, losses, scope);
-    let handler: Stmt[] = [];
+    const body = parseBlock(p, losses, scope);
+    let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
+    let catchName: string | undefined, catchType: string | undefined;
     while (["rescue", "else", "ensure"].includes(p.peek().value)) {
       const kw = p.next().value;
-      while (sameLine(p, p.peek()) && !p.is(";") && !BLOCK_STOPS.includes(p.peek().value)) p.next();
+      const lineToks: string[] = [];
+      while (sameLine(p, p.peek()) && !p.is(";") && !BLOCK_STOPS.includes(p.peek().value))
+        lineToks.push(p.next().value);
       const section = parseBlock(p, losses, scope);
-      if (kw === "ensure") body = [...body, ...section]; else handler = [...handler, ...section];
-      losses.t1(`ruby/${kw}`, `begin/${kw} lowered to if/else shape; exception flow not preserved`);
+      if (kw === "rescue") {
+        catchBody = catchBody ? [...catchBody, ...section] : section;
+        const arrow = lineToks.indexOf("=>");
+        catchType = lineToks.find((x) => /^[A-Z]/.test(x)) ?? catchType;
+        catchName = arrow >= 0 ? lineToks[arrow + 1] : catchName;
+      } else if (kw === "ensure") finallyBody = section;
+      else body.push(...section);
     }
     p.expect("end");
-    return { kind: "if", cond: { kind: "bool", value: true }, then: body, else: handler.length ? handler : undefined };
+    return { kind: "try", body, catchName, catchType, catchBody, finallyBody };
   }
   if (t.value === "case") {
     p.next();
@@ -484,11 +508,12 @@ function parseCore(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
     if (argStart(p.peek()) && sameLine(p, p.peek())) { p.parseExpr(); losses.t1(`ruby/${t.value}-value`, `${t.value} value dropped`); }
     return { kind: t.value === "next" ? "continue" : "break" };
   }
-  if (["puts", "print", "p", "pp", "raise"].includes(t.value) && p.peek(1).value !== "(") {
+  if (["puts", "print", "p", "pp", "raise"].includes(t.value) && p.peek(1).value !== "(" &&
+      !["=", "+=", "-=", "*=", "/=", ",", "."].includes(p.peek(1).value)) {
     p.next();
     const args = argStart(p.peek()) && sameLine(p, p.peek()) ? parseArgList(p, losses, scope) : [];
-    const callee = t.value === "raise" ? "throw" : "print";
-    return { kind: "expr", expr: { kind: "call", callee: { kind: "name", name: callee }, args } };
+    if (t.value === "raise") return { kind: "throw", value: args[0] };
+    return { kind: "expr", expr: { kind: "call", callee: { kind: "name", name: "print" }, args } };
   }
   if (["attr_accessor", "attr_reader", "attr_writer"].includes(t.value)) {
     const line = t.span.line;
@@ -670,7 +695,9 @@ function transform<T>(node: T): T {
     const o = { ...(node as Record<string, unknown>) };
     if (o.kind === "call") {
       const callee = o.callee as Expr;
-      if (callee.kind === "member" && callee.name === "new") o.callee = callee.object;
+      if (callee.kind === "member" && callee.name === "new")
+        return { kind: "new", callee: transform(callee.object),
+          args: (o.args as unknown[]).map((a) => transform(a)) } as T;
     }
     if (o.kind === "member" && (o.name === "length" || o.name === "size") &&
         !((o.object as Expr).kind === "name" && (o.object as Extract<Expr, { kind: "name" }>).name === "this"))
@@ -733,6 +760,14 @@ function expr(e: Expr, losses: Losses): string {
         }
       }
       if (e.callee.kind === "lambda") return `(${self(e.callee)}).call(${args.join(", ")})`;
+      if (e.callee.kind === "member") {
+        const renames: Record<string, string> = {
+          upper: "upcase", lower: "downcase", trim: "strip", append: "push",
+          contains: "include?", toString: "to_s",
+        };
+        const m = renames[e.callee.name];
+        if (m) return `${self(e.callee.object)}.${m}(${args.join(", ")})`;
+      }
       return `${self(e.callee)}(${args.join(", ")})`;
     }
     case "member":
@@ -747,6 +782,10 @@ function expr(e: Expr, losses: Losses): string {
       return Array.isArray(e.body)
         ? `->(${params}) { ${e.body.map((s) => stmt(s, losses)).join("; ")} }`
         : `->(${params}) { ${self(e.body)} }`;
+    }
+    case "new": {
+      const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
+      return `${name}.new(${e.args.map(self).join(", ")})`;
     }
     case "await": losses.t1("ruby/await", "await dropped; Ruby has no async model here"); return self(e.expr);
     case "native": losses.t2(`native/${e.lang}`, "native block cannot emit as Ruby"); return `# slop T2 native ${e.lang}: ${e.source}`;
@@ -786,6 +825,11 @@ function stmt(s: Stmt, losses: Losses): string {
       const step = s.step ? "\n" + indent(stmt(s.step, losses)) : "";
       return `${init}while ${s.cond ? expr(s.cond, losses) : "true"}\n${indent(stmts(s.body, losses))}${step}\nend`;
     }
+    case "try":
+      return `begin\n${indent(stmts(s.body, losses))}` +
+        (s.catchBody ? `\nrescue${s.catchType ? ` ${s.catchType}` : ""}${s.catchName ? ` => ${s.catchName}` : ""}\n${indent(stmts(s.catchBody, losses))}` : "") +
+        (s.finallyBody ? `\nensure\n${indent(stmts(s.finallyBody, losses))}` : "") + "\nend";
+    case "throw": return `raise ${s.value ? expr(s.value, losses) : '"error"'}`;
     case "break": return "break";
     case "continue": return "next";
     case "comment": return `# ${s.text}`;
@@ -853,8 +897,9 @@ export const ruby = definePreset({
       const s = parseStmt(p, losses, scope);
       if (s) pushMain(s);
     }
-    const module = renameCalls<Module>(transform<Module>({ decls }),
-      { puts: "print", p: "print", raise: "throw" });
+    const module = canonicalizeMethods(renameCalls<Module>(transform<Module>({ decls }),
+      { puts: "print", p: "print", raise: "throw" }),
+      { include: "contains", "include?": "contains" });
     return { module, losses };
   },
   emit(module) {
@@ -883,6 +928,18 @@ export const ruby = definePreset({
             `  def initialize(${names.join(", ")})\n` +
             names.map((n) => `    @${n} = ${n}`).join("\n") +
             `\n  end\nend`);
+          break;
+        }
+        case "class": {
+          const names = d.fields.map((f) => f.name);
+          const members = [
+            ...(names.length ? [`  attr_accessor ${names.map((n) => `:${n}`).join(", ")}`] : []),
+            ...d.methods.map((m) => {
+              const params = m.params.map((x) => `${x.name}${x.default ? ` = ${expr(x.default, losses)}` : ""}`).join(", ");
+              return `  def ${m.static ? "self." : ""}${m.isConstructor ? "initialize" : m.name}(${params})\n${indent(stmts(m.body, losses), 2)}\n  end`;
+            }),
+          ];
+          out.push(`class ${d.name}${d.extends ? ` < ${d.extends}` : ""}\n${members.join("\n\n")}\nend`);
           break;
         }
         case "enum":

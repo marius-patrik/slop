@@ -34,11 +34,12 @@ export type Expr =
   | { kind: "map"; entries: { key: Expr; value: Expr }[]; span?: Span }
   | { kind: "binary"; op: string; left: Expr; right: Expr; span?: Span }
   | { kind: "unary"; op: string; expr: Expr; span?: Span }
-  | { kind: "call"; callee: Expr; args: Expr[]; span?: Span }
+  | { kind: "call"; callee: Expr; args: Expr[]; typeArgs?: Type[]; span?: Span }
   | { kind: "member"; object: Expr; name: string; span?: Span }
   | { kind: "index"; object: Expr; index: Expr; span?: Span }
   | { kind: "lambda"; params: Param[]; ret?: Type; body: Expr | Stmt[]; span?: Span }
   | { kind: "await"; expr: Expr; span?: Span }
+  | { kind: "new"; callee: Expr; args: Expr[]; typeArgs?: Type[]; span?: Span } // new X<T>(...) / X(...) ctor
   | { kind: "native"; source: string; lang: string; span?: Span }; // T2, stays home
 
 export type Stmt =
@@ -51,22 +52,30 @@ export type Stmt =
   | { kind: "forRange"; name: string; from: Expr; to: Expr; inclusive?: boolean; body: Stmt[]; span?: Span }
   | { kind: "forEach"; name: string; iter: Expr; body: Stmt[]; span?: Span }
   | { kind: "forC"; init?: Stmt; cond?: Expr; step?: Stmt; body: Stmt[]; span?: Span }
+  | { kind: "try"; body: Stmt[]; catchName?: string; catchType?: string; catchBody?: Stmt[]; finallyBody?: Stmt[]; span?: Span }
+  | { kind: "throw"; value?: Expr; span?: Span }
   | { kind: "break"; span?: Span }
   | { kind: "continue"; span?: Span }
   | { kind: "comment"; text: string; span?: Span }
   | { kind: "native"; source: string; lang: string; span?: Span };
 
-export type Param = { name: string; type?: Type; default?: Expr };
+export type Param = { name: string; type?: Type; default?: Expr; optional?: boolean; variadic?: boolean };
+
+export type Method = {
+  name: string; params: Param[]; ret?: Type; body: Stmt[];
+  async?: boolean; static?: boolean; isConstructor?: boolean; typeParams?: string[];
+};
 
 export type { DocBlock, DocData, DocInline, DocListItem } from "./doc-ir";
 export type { TplFilter, TplNode } from "./template-ir";
 
 export type Decl =
-  | { kind: "fn"; name: string; params: Param[]; ret?: Type; body: Stmt[]; async?: boolean; exported?: boolean; span?: Span }
+  | { kind: "fn"; name: string; params: Param[]; ret?: Type; body: Stmt[]; async?: boolean; exported?: boolean; typeParams?: string[]; static?: boolean; span?: Span }
+  | { kind: "class"; name: string; fields: { name: string; type?: Type; init?: Expr }[]; methods: Method[]; extends?: string; typeParams?: string[]; exported?: boolean; span?: Span }
   | { kind: "struct"; name: string; fields: { name: string; type?: Type }[]; exported?: boolean; span?: Span }
   | { kind: "enum"; name: string; variants: string[]; exported?: boolean; span?: Span }
   | { kind: "const"; name: string; type?: Type; value: Expr; exported?: boolean; span?: Span }
-  | { kind: "import"; source: string; names?: string[]; alias?: string; span?: Span }
+  | { kind: "import"; source: string; names?: string[]; alias?: string; namespace?: boolean; aliases?: Record<string, string>; span?: Span }
   | { kind: "alias"; name: string; type: Type; span?: Span }
   | { kind: "comment"; text: string; span?: Span }
   | { kind: "doc"; blocks: import("./doc-ir").DocBlock[]; span?: Span }
