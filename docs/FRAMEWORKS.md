@@ -1,9 +1,10 @@
 # Framework/lib pairs
 
-**178 base frameworks/libs, 1938 ordered pair mappings** (2116 registry
-entries; was 101 / 1016). Every pair rewrites imports and renames aliases
-at import specifiers and use sites; anything without a counterpart stays
-verbatim and is reported `fw/alias-unmapped` T1. Alias-level only —
+**232 base frameworks/libs, 2606 ordered pair mappings** (2838 registry
+entries; was 178 / 1938, before that 101 / 1016). Every pair rewrites
+imports and renames aliases at import specifiers and use sites; anything
+without a counterpart stays verbatim and is reported
+`fw/alias-unmapped` T1. Alias-level only —
 semantics (hooks vs signals vs runes, DI, ORM unit-of-work, loader
 shapes, chart models) differ and every rename is a T1 entry for review,
 never a proof of equivalence.
@@ -49,7 +50,13 @@ renamed or left unmapped. Note text is prefixed by severity:
 - Many-to-one collapse exercised in one module (`useState` + `useRef`
   both → `ref`) is reported `fw/alias-collision`; the import dedupe no
   longer drops a name silently. Synonyms in the table are fine until
-  two are used together.
+  two are used together. An identity name plus another name renaming
+  onto it (`auth` + `getServerSession` → `auth`) is a collapse too.
+  `frameworkAliasCollisions()` lists every many-to-one target in the
+  registry; `validateFrameworkRegistry()` returns invariant violations
+  (empty when valid: endpoints exist, every pair import/alias/notes
+  bearing, notes T1/T2-prefixed, category pairs all derived). A
+  category table redefined or listing a member twice throws at load.
 - Orphaned default alias: `import plt` / `import _` whose dotted uses
   renamed (`plt.plot -> LineChart`, `_.map -> map`) but whose binding
   has no alias entry is reported `fw/alias-unmapped` instead of keeping
@@ -63,10 +70,10 @@ renamed or left unmapped. Note text is prefixed by severity:
 | frontend | react, vue, svelte, angular, solid, preact, qwik, lit, ember, mithril | 90 |
 | meta | next, nuxt, sveltekit, remix, astro, gatsby, solidstart | 42 |
 | backend | express, fastify, koa, hono, nestjs, fastapi, flask, django, gin, echo, fiber, chi, axum, actix, rocket, warp, rails, laravel, spring, aspnet, phoenix, starlette, tornado, slim, ktor, vapor | 650 |
-| orm | prisma, drizzle, typeorm, sequelize, mongoose, knex, kysely, sqlalchemy, peewee, gorm, diesel, seaorm, hibernate, efcore, activerecord, ecto, eloquent, mikroorm, tortoise, djangoorm | 380 |
-| testing | jest, vitest, mocha, pytest, unittest, rspec, junit, xunit, phpunit, exunit, cypress, playwright, ava, jasmine | 182 |
-| e2e | cypress, playwright, puppeteer | 6 |
-| state | redux, zustand, mobx, pinia, vuex, ngrx, jotai, xstate, recoil, valtio, nanostores | 110 |
+| orm | prisma, drizzle, typeorm, sequelize, mongoose, knex, kysely, sqlalchemy, peewee, gorm, diesel, seaorm, hibernate, efcore, activerecord, ecto, eloquent, mikroorm, tortoise, djangoorm, objection, doctrine, sqlx, sqlmodel | 552 |
+| testing | jest, vitest, mocha, pytest, unittest, rspec, junit, xunit, phpunit, exunit, cypress, playwright, ava, jasmine, chai, buntest, nodetest | 272 |
+| e2e | cypress, playwright, puppeteer, testinglibrary | 12 |
+| state | redux, zustand, mobx, pinia, vuex, ngrx, jotai, xstate, recoil, valtio, nanostores, effector, tanstackstore, preactsignals | 182 |
 | css-utility | tailwind, unocss, windicss | 6 |
 | css-preprocessor | sass, less, stylus (JS compile APIs; stylesheet syntax goes through the css/scss language presets) | 6 |
 | build | vite, webpack, rollup, esbuild, parcel, turbopack, rspack | 42 |
@@ -75,23 +82,39 @@ renamed or left unmapped. Note text is prefixed by severity:
 | validation | zod, valibot, yup, joi, arktype, ajv, pydantic, marshmallow | 56 |
 | dates | moment, dayjs, datefns, luxon, tempo | 20 |
 | cli | click, typer, commander, yargs, argparse, cobra, clap, thor | 56 |
-| charts | chartjs, echarts, recharts, d3, plotly, matplotlib, highcharts, apexcharts | 56 |
+| charts | chartjs, echarts, recharts, d3, plotly, matplotlib, highcharts, apexcharts, victory, nivo, seaborn, altair | 132 |
 | ui | mui, antd, chakra, mantine, radix, vuetify, elementplus, primereact | 56 |
-| routing | reactrouter, tanstackrouter, vuerouter, wouter | 12 |
-| forms | reacthookform, formik, veevalidate, tanstackform | 12 |
+| routing | reactrouter, tanstackrouter, vuerouter, wouter, angularrouter, svelterouter | 30 |
+| forms | reacthookform, formik, veevalidate, tanstackform, finalform, angularforms, superforms | 42 |
 | query | reactquery, swr, apollo, urql | 12 |
 | utility | lodash, underscore, ramda, radash | 12 |
 | data | numpy, pandas, polars, xarray | 12 |
 | css-in-js | styledcomponents, emotion, stitches, pandacss | 12 |
+| auth | nextauth, clerk, auth0, betterauth, supabase, firebase, passport, djangoauth, devise | 72 |
+| i18n | i18next, reacti18next, vuei18n, nextintl, reactintl, lingui, sveltei18n | 42 |
+| animation | framermotion, reactspring, gsap, animejs, motion, lottie | 30 |
+| graphics | three, babylon, pixi, playcanvas, konva, fabric | 30 |
+| maps | leaflet, maplibre, mapbox, openlayers, googlemaps, deckgl | 30 |
 
-Category pairs sum to 1940; cypress↔playwright is counted in both
+Category pairs sum to 2608; cypress↔playwright is counted in both
 testing and e2e, and every former hand pair outside the categories
 (zod↔valibot, lodash↔underscore, axios/requests/httpx, polars↔pandas,
 click↔typer, moment↔dayjs) now lives inside one, so the registry holds
-exactly 1940 − 2 = 1938 pairs. Puppeteer is a browser driver, not a
+exactly 2608 − 2 = 2606 pairs. Puppeteer is a browser driver, not a
 test runner, so it pairs only in e2e — `jest->puppeteer` has no pair
 preset and reports `fw/no-pair-preset` T1, as do cross-category pairs
 like `express->vue` or `axios->vue`.
+
+Megacook4 categories: auth (session models T2; passport middleware vs
+hosted-IdP helpers are signposts, not equivalence), i18n (message
+format T2), animation (declarative vs imperative vs WAAPI vs keyframe
+playback T2), graphics (scene graph/renderer/material T2; konva/fabric
+are 2D canvas), maps (basemap/style/projection T2; deck.gl is an
+overlay, not a basemap). Deepened: routing (angularrouter,
+svelterouter), state (effector, tanstackstore, preactsignals), forms
+(finalform, angularforms, superforms), testing (chai, buntest,
+nodetest), e2e (testinglibrary, query concept only), orm (objection,
+doctrine, sqlx, sqlmodel), charts (victory, nivo, seaborn, altair).
 
 Richer concept coverage (megacook3): lifecycle (`mount`/`unmount`/
 `update`/`tick`, angular `OnInit`/`OnDestroy`, solid `onCleanup`),
@@ -123,4 +146,4 @@ Add one `M(name, lang, imports, concepts)` row to its category in
 `src/frameworks.ts`; all ordered pairs against the category derive
 automatically. `FRAMEWORK_GROUPS` exports the category membership.
 Tests: `tests/frameworks.test.ts`, `tests/frameworks-megacook.test.ts`,
-`tests/megacook3-frameworks.test.ts`.
+`tests/megacook3-frameworks.test.ts`, `tests/megacook4-frameworks.test.ts`.
