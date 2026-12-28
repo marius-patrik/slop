@@ -356,11 +356,10 @@ describe("new7 toolchains (c/cpp/zig/haskell/elixir/lua/sql)", () => {
 describe("corpus runner", () => {
   test("built-in corpus: ts/js targets — all verified (deepen landed class/try)", async () => {
     const report = await runCorpus(CORPUS, { targets: ["typescript", "javascript"] });
-    // 42 entries (23 cases x ts/js where applicable; megacook7 added 5
-    // cases, megacook8 added 4 shells/try cases),
-    // all verified after deepen (class/try/async/template-fn cases)
-    expect(report.summary.total).toBe(42);
-    expect(report.summary.verified).toBe(42);
+    // 68 entries (36 cases x ts/js where applicable; +5 core cases
+    // 2026-12-28), all verified (class/try/async/template-fn/core)
+    expect(report.summary.total).toBe(68);
+    expect(report.summary.verified).toBe(68);
     expect(report.summary.refused).toBe(0);
     expect(report.summary.skipped).toBe(0);
     for (const e of report.entries.filter((x) => x.status === "verified")) {
@@ -369,7 +368,7 @@ describe("corpus runner", () => {
     }
     const text = formatCorpusReport(report);
     expect(text).toContain("toolchains");
-    expect(text).toContain("verified 42");
+    expect(text).toContain("verified 68");
   }, 60_000);
 
   test("full matrix shape: deterministic order, honest skips", async () => {
@@ -443,8 +442,8 @@ describe("cli verify/corpus", () => {
     const r = await cli(["corpus", "--to", "typescript,javascript", "--json"]);
     expect(r.code).toBe(0);
     const report = JSON.parse(r.out);
-    expect(report.summary.total).toBe(42);
-    expect(report.summary.verified).toBe(42);
+    expect(report.summary.total).toBe(68);
+    expect(report.summary.verified).toBe(68);
     expect(report.summary.refused).toBe(0);
   }, 60_000);
 });

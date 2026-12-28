@@ -16,10 +16,15 @@
 //     sides, run both on the same stdin, compare stdout byte for byte.
 //
 // Missing toolchain = status "skipped" with the missing tool named, never
-// a silent pass. Nothing is downloaded or installed: only binaries already
-// on PATH (or explicitly injected via opts.tools) are used.
+// a silent pass. Nothing is downloaded or installed by verify itself:
+// binaries on PATH, in well-known toolchain dirs (rustup's ~/.cargo/bin,
+// a user-local Go in ~/.local/go/bin, Homebrew, mise/asdf shims, … —
+// installed-but-off-PATH is present, not missing), in $SLOP_TOOL_DIRS,
+// or explicitly injected via opts.tools are used. A checker that times
+// out produced no verdict: that is "skipped", never "compile-failed".
+import { accessSync, constants } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Refusal, type LossReport } from "./loss";
 import { getPreset } from "./preset";
@@ -121,9 +126,59 @@ function specId(lang: string): string {
   return lang in SPECS ? lang : canonicalLang(lang);
 }
 
-function resolveTool(name: string, opts?: VerifyOptions): string | null {
+/** Dirs toolchains install into without touching PATH: rustup
+ *  (~/.cargo/bin — rustc was "missing" on a machine that had it),
+ *  user-local Go (~/.local/go/bin, ~/go/bin), bun/deno/volta, mise/asdf
+ *  shims, Homebrew/MacPorts, snap. $SLOP_TOOL_DIRS (colon-separated)
+ *  is probed first so CI/custom installs win. Only executable files
+ *  count; a non-executable namesake is not a toolchain. */
+export function wellKnownToolDirs(): string[] {
+  const home = homedir();
+  const extra = (process.env.SLOP_TOOL_DIRS ?? "").split(":").filter(Boolean);
+  return [...extra,
+    join(home, ".cargo", "bin"), join(home, ".local", "go", "bin"),
+    join(home, "go", "bin"), join(home, ".bun", "bin"),
+    join(home, ".deno", "bin"), join(home, ".volta", "bin"),
+    join(home, ".local", "bin"),
+    join(home, ".local", "share", "mise", "shims"),
+    join(home, ".asdf", "shims"),
+    "/usr/local/go/bin", "/opt/homebrew/bin", "/opt/local/bin", "/snap/bin",
+  ];
+}
+
+const toolCache = new Map<string, string | null>();
+/** Resolve a bare tool name to an executable path: opts.tools override
+ *  first (null = force missing, even if installed), then PATH, then
+ *  wellKnownToolDirs(). Cached per PATH/$SLOP_TOOL_DIRS/$HOME so a
+ *  5k-entry corpus does not re-stat a dozen dirs per entry; a changed
+ *  environment re-resolves. Names with a slash are never probed. */
+export function resolveToolPath(name: string, opts?: VerifyOptions): string | null {
   if (opts?.tools && name in opts.tools) return opts.tools[name] ?? null;
-  return Bun.which(name);
+  if (!name || name.includes("/")) return null;
+  const key = `${name}\0${process.env.PATH ?? ""}\0${process.env.SLOP_TOOL_DIRS ?? ""}\0${homedir()}`;
+  const hit = toolCache.get(key);
+  if (hit !== undefined) return hit;
+  let found = Bun.which(name);
+  if (!found) for (const dir of wellKnownToolDirs()) {
+    const candidate = join(dir, name);
+    try { accessSync(candidate, constants.X_OK); found = candidate; break; }
+    catch { /* not there / not executable: keep probing */ }
+  }
+  toolCache.set(key, found);
+  return found;
+}
+
+function resolveTool(name: string, opts?: VerifyOptions): string | null {
+  return resolveToolPath(name, opts);
+}
+
+/** Honest missing-tool phrasing, shared by checker and runner skips.
+ *  Keeps the "no <tool> on PATH" prefix corpus analytics parses, and
+ *  names the extra dirs that were also probed. */
+export function missingToolReason(tool: string): string {
+  return `no ${tool} on PATH or in well-known toolchain dirs ` +
+    `(~/.cargo/bin, ~/.local/go/bin, /usr/local/go/bin, /opt/homebrew/bin, ` +
+    `mise/asdf shims, $SLOP_TOOL_DIRS)`;
 }
 
 type RunCtx = {
@@ -244,7 +299,12 @@ async function exec(
     stdin: o.stdin !== undefined ? new TextEncoder().encode(o.stdin) : "ignore",
     stdout: "pipe", stderr: "pipe",
     env: {
-      ...process.env, NO_COLOR: "1", TERM: "dumb",
+      // Well-known toolchain dirs on the child's PATH too: a rustc/go
+      // found off-PATH spawns helpers (linker, compile/link tools)
+      // by name, and without its own dir present it fails spuriously.
+      ...process.env,
+      PATH: [...wellKnownToolDirs(), process.env.PATH ?? ""].join(":"),
+      NO_COLOR: "1", TERM: "dumb",
       DOTNET_CLI_TELEMETRY_OPTOUT: "1", DOTNET_NOLOGO: "1",
       PYTHONDONTWRITEBYTECODE: "1",
     },
@@ -325,7 +385,7 @@ async function runArgv(ctx: RunCtx, tool: string, argv: string[]): Promise<RunRe
 function interp(tool: string, argv: (file: string) => string[]) {
   return async (ctx: RunCtx): Promise<RunResult> => {
     const path = resolveTool(tool, ctx.opts);
-    if (!path) return skippedRun(ctx.lang, `no ${tool} on PATH`);
+    if (!path) return skippedRun(ctx.lang, missingToolReason(tool));
     return runArgv(ctx, tool, [path, ...argv(ctx.file).slice(1)]);
   };
 }
@@ -350,9 +410,9 @@ function buildThenRun(
 ) {
   return async (ctx: RunCtx): Promise<RunResult> => {
     const toolPath = resolveTool(tool, ctx.opts);
-    if (!toolPath) return skippedRun(ctx.lang, `no ${tool} on PATH`);
+    if (!toolPath) return skippedRun(ctx.lang, missingToolReason(tool));
     for (const t of extraTools)
-      if (!resolveTool(t, ctx.opts)) return skippedRun(ctx.lang, `no ${t} on PATH`);
+      if (!resolveTool(t, ctx.opts)) return skippedRun(ctx.lang, missingToolReason(t));
     const argv = buildArgv(ctx, toolPath);
     const build = await exec(argv, { cwd: ctx.dir, timeoutMs: ctx.timeoutMs });
     if (build.exitCode !== 0) return { lang: ctx.lang, status: build.timedOut ? "timeout" : "failed",
@@ -457,7 +517,7 @@ const SPECS: Record<string, LangSpec> = {
     runner: async (ctx) => {
       const dotnet = resolveTool("dotnet", ctx.opts);
       if (!dotnet) return skippedRun(ctx.lang,
-        "no dotnet on PATH (csc/mcs output is not directly runnable here)");
+        `${missingToolReason("dotnet")} (csc/mcs output is not directly runnable here)`);
       const dll = await dotnetScaffold(ctx.dir, dotnet);
       if (!dll) return skippedRun(ctx.lang, "could not read dotnet SDK version");
       const build = await exec([dotnet, "build", "--nologo", "-v:q", "-o", join(ctx.dir, "out"),
@@ -1833,7 +1893,7 @@ export async function compileCheck(
       ?? `no checker applies to this ${id} code — not checked` };
   const checker = applicable.find((c) => resolveTool(c.tool, opts));
   if (!checker) return { ...base, status: "skipped",
-    reason: `no ${[...new Set(applicable.map((c) => c.tool))].join("/")} on PATH — ${id} not checked` };
+    reason: `${missingToolReason([...new Set(applicable.map((c) => c.tool))].join("/"))} — ${id} not checked` };
   const toolPath = resolveTool(checker.tool, opts)!;
   return withTempDir(async (dir) => {
     const file = join(dir, spec.file);
@@ -1852,6 +1912,17 @@ export async function compileCheck(
     const r = await exec(argv, { cwd: dir, timeoutMs });
     const ok = !r.timedOut && r.exitCode === 0;
     const missing = !ok && !r.timedOut ? checker.missingEnv?.(r.stderr) : null;
+    // Checker timeout = no verdict (cold go/rustc caches on a loaded
+    // VM exceed 30s on hello-world): skipped, never compile-failed.
+    // The code may be fine or broken — this run does not know.
+    if (r.timedOut) return { lang: id, status: "skipped" as const,
+      executesCode: checkerExecutes(checker),
+      mode: checker.mode, tool: checker.tool, command: argv,
+      exitCode: null, stdout: r.stdout, stderr: r.stderr,
+      durationMs: r.durationMs,
+      reason: `${checker.tool} timed out after ${timeoutMs}ms — ${id} not checked ` +
+        `(checker timeout is not a compile verdict; warm the toolchain ` +
+        `cache or raise timeoutMs)` };
     if (missing) return { lang: id, status: "skipped" as const,
       executesCode: checkerExecutes(checker),
       mode: checker.mode, tool: checker.tool, command: argv,
@@ -1863,8 +1934,7 @@ export async function compileCheck(
       mode: checker.mode, tool: checker.tool, command: argv,
       exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr,
       durationMs: r.durationMs,
-      reason: (r.timedOut ? `${checker.tool} timed out after ${timeoutMs}ms`
-        : ok ? `${checker.mode} ok via ${checker.tool}`
+      reason: (ok ? `${checker.mode} ok via ${checker.tool}`
         : `${checker.mode} failed via ${checker.tool} (exit ${r.exitCode})`)
         + (checker.note ? ` (${checker.note})` : ""),
     };

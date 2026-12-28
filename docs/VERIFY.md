@@ -5,10 +5,20 @@ it with the target language's real toolchain and, where possible, runs the
 source and the translation on the same stdin and compares stdout byte for
 byte. `src/corpus.ts` runs fixed programs across the whole language matrix.
 
-**Missing toolchain = `skipped`, tool named. Never a pass.** Nothing is
-downloaded or installed; only binaries already on `PATH` are used
-(`opts.tools` can inject/force-missing binaries, which is how the tests
-stay deterministic on any machine).
+**Missing toolchain = `skipped`, tool named. Never a pass.** Verify
+itself downloads/installs nothing. Binaries are resolved from `PATH`,
+then well-known toolchain dirs (`~/.cargo/bin`, `~/.local/go/bin`,
+`~/go/bin`, `~/.bun/bin`, `~/.deno/bin`, `~/.volta/bin`, `~/.local/bin`,
+mise/asdf shims, `/usr/local/go/bin`, `/opt/homebrew/bin`,
+`/opt/local/bin`, `/snap/bin`), then `$SLOP_TOOL_DIRS` (probed first) —
+installed-but-off-PATH (rustup's rustc, a user-local Go) is present,
+not missing. Skip reasons say so: `no rustc on PATH or in well-known
+toolchain dirs (…) — rust not checked`. `opts.tools` can
+inject/force-missing binaries (force-missing wins over installed),
+which is how the tests stay deterministic on any machine. A checker
+that **times out** produced no verdict (cold go/rustc caches on a
+loaded VM exceed 30s on hello-world): `skipped`, classified
+`checker-timeout` in corpus analytics — never `compile-failed`.
 
 ## Statuses
 
