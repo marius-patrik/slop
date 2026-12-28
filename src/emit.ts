@@ -21,8 +21,11 @@ export function exprStr(e: Expr, o: {
   typeStr?: (t: Type) => string;
   /** custom binary rendering; return undefined for default */
   binary?: (e: Extract<Expr, { kind: "binary" }>, self: (e: Expr) => string) => string | undefined;
+  /** per-language expr wrapper: children recurse through it so canonical
+   *  method rewrites apply at any depth, not only at statement top level */
+  recurse?: (e: Expr) => string;
 }): string {
-  const self = (x: Expr): string => exprStr(x, o);
+  const self = (x: Expr): string => o.recurse ? o.recurse(x) : exprStr(x, o);
   switch (e.kind) {
     case "int": case "float": return String(e.value);
     case "bool": return e.value ? o.trueLit : o.falseLit;
@@ -30,8 +33,9 @@ export function exprStr(e: Expr, o: {
     case "null": return o.nullLit;
     case "name": return e.name;
     case "interp": return o.interp(e.parts, self);
-    case "array": return `[${e.items.map(self).join(", ")}]`;
+    case "array": return `[${e.items.map((i) => isSpread(i) ? `...${self(spreadArg(i))}` : self(i)).join(", ")}]`;
     case "map": return o.mapLit(e.entries, self);
+    case "ternary": return `(${self(e.cond)} ? ${self(e.then)} : ${self(e.else)})`;
     case "binary": {
       const custom = o.binary?.(e, self);
       if (custom !== undefined) return custom;
@@ -42,12 +46,13 @@ export function exprStr(e: Expr, o: {
     case "unary": return `${o.op?.[e.op] ?? e.op}${self(e.expr)}`;
     case "call": {
       let callee = e.callee;
+      const argStr = e.args.map((a) => isSpread(a) ? `...${self(spreadArg(a))}` : self(a)).join(", ");
       // rename dotted/plain calls via table (print, len, console.log...)
       const flat = flattenName(callee);
-      if (flat && o.calls?.[flat]) return `${o.calls[flat]}(${e.args.map(self).join(", ")})`;
+      if (flat && o.calls?.[flat]) return `${o.calls[flat]}(${argStr})`;
       if (callee.kind === "member" && o.methods?.[callee.name])
-        return `${self(callee.object)}.${o.methods[callee.name]}(${e.args.map(self).join(", ")})`;
-      return `${self(callee)}(${e.args.map(self).join(", ")})`;
+        return `${self(callee.object)}${callee.optional ? "?." : "."}${o.methods[callee.name]}(${argStr})`;
+      return `${self(callee)}(${argStr})`;
     }
     case "new": {
       if (o.newExpr) return o.newExpr(e, self);
@@ -55,13 +60,20 @@ export function exprStr(e: Expr, o: {
         ? `<${e.typeArgs.map((t) => o.typeStr?.(t) ?? (t.kind === "named" ? t.name : t.kind)).join(", ")}>` : "";
       return `new ${self(e.callee)}${targs}(${e.args.map(self).join(", ")})`;
     }
-    case "member": return `${self(e.object)}.${e.name}`;
+    case "member": return `${self(e.object)}${e.optional ? "?." : "."}${e.name}`;
     case "index": return `${self(e.object)}[${self(e.index)}]`;
     case "lambda": return o.lambda(e, self);
     case "await": return `await ${self(e.expr)}`;
     case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;
   }
 }
+
+export const isSpread = (e: Expr): boolean =>
+  e.kind === "call" && e.callee.kind === "name" && e.callee.name === "__spread" && !!e.args[0];
+export const spreadArg = (e: Expr): Expr =>
+  (e as Extract<Expr, { kind: "call" }>).args[0]!;
+export const isSpreadEntry = (en: { key: Expr; value: Expr }): boolean =>
+  en.key.kind === "string" && en.key.value === "__spread";
 
 export function flattenName(e: Expr): string | null {
   if (e.kind === "name") return e.name;
@@ -140,7 +152,19 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
     case "native": return o.comment(`slop T2 native ${s.lang}: ${s.source}`);
   }
 }
-export const stmtsStr = (ss: Stmt[], o: StmtOpts) => ss.map((s) => stmtStr(s, o)).join("\n");
+export const stmtsStr = (ss: Stmt[], o: StmtOpts) => {
+  // Python/Ruby-style re-binding lifts as repeated let; brace languages
+  // reject redeclaration in one block, so later lets render as assigns.
+  const seen = new Set<string>();
+  return ss.map((s) => {
+    if (s.kind === "let") {
+      if (seen.has(s.name) && s.init)
+        return stmtStr({ kind: "assign", target: { kind: "name", name: s.name }, op: "=", value: s.init }, o);
+      seen.add(s.name);
+    }
+    return stmtStr(s, o);
+  }).join("\n");
+};
 
 /**
  * Merge every IR `_main` (top-level statements) into one entry point.
@@ -176,11 +200,15 @@ export const CANONICAL_METHODS: Record<string, string> = {
   toUpperCase: "upper", to_uppercase: "upper", upcase: "upper", ToUpper: "upper",
   toLowerCase: "lower", to_lowercase: "lower", downcase: "lower", ToLower: "lower",
   strip: "trim", Trim: "trim", trimSpace: "trim",
-  includes: "contains", Contains: "contains",
+  includes: "contains", Contains: "contains", "include?": "contains",
   push: "append", add: "append", Add: "append",
-  starts_with: "startsWith", StartsWith: "startsWith",
-  ends_with: "endsWith", EndsWith: "endsWith",
+  starts_with: "startsWith", StartsWith: "startsWith", "start_with?": "startsWith",
+  ends_with: "endsWith", EndsWith: "endsWith", "end_with?": "endsWith",
   toString: "toString", to_string: "toString",
+  IndexOf: "indexOf", index_of: "indexOf",
+  Replace: "replace", Split: "split", Join: "join",
+  select: "filter", collect: "map", // ruby/rust iterator spellings
+  each: "forEach",
 };
 
 export function canonicalizeMethods<T>(node: T, extra: Record<string, string> = {}): T {
@@ -217,6 +245,94 @@ export function mapExprs<T>(node: T, f: (e: Expr) => Expr | undefined): T {
   return walk(node) as T;
 }
 
+export type SwitchCase = { values: Expr[] | null; body: Stmt[] }; // null = default
+
+const hasNestedBreak = (ss: Stmt[]): boolean => ss.some((s) =>
+  s.kind === "if" ? hasNestedBreak(s.then) || hasNestedBreak(s.else ?? [])
+  : s.kind === "try" ? hasNestedBreak(s.body) || hasNestedBreak(s.catchBody ?? []) ||
+      hasNestedBreak(s.finallyBody ?? [])
+  : false);
+const hasContinue = (ss: Stmt[]): boolean => ss.some((s) =>
+  s.kind === "continue" ||
+  (s.kind === "if" && (hasContinue(s.then) || hasContinue(s.else ?? []))) ||
+  (s.kind === "try" && (hasContinue(s.body) || hasContinue(s.catchBody ?? []))));
+
+/**
+ * switch/match/case -> if/else chain (exact semantics, works in every
+ * preset; no IR switch kind needed). Subject evaluated once via a temp
+ * when it is not a name/literal. C-like fallthrough (fallthrough=true):
+ * a case body not ending in break/return/throw/continue flows into the
+ * next case body. Top-level `break` = switch exit, stripped. A break
+ * nested in if/try targets the switch too: the chain is wrapped in
+ * while(true){...;break} so it still exits the switch — unless a
+ * `continue` (outer-loop target) is present, which the wrapper would
+ * capture; then it is reported T1 instead.
+ */
+export function switchToIf(
+  subject: Expr | null, cases: SwitchCase[],
+  opts: { fallthrough?: boolean; losses?: Losses; construct?: string } = {},
+): Stmt[] {
+  const simple = !subject || ["name", "int", "float", "string", "bool", "null"].includes(subject.kind);
+  const subj: Expr = subject && simple ? subject : { kind: "name", name: "__switch" };
+  // effective bodies with fallthrough + top-level break stripping
+  const bodies: Stmt[][] = cases.map(() => []);
+  for (let i = cases.length - 1; i >= 0; i--) {
+    const raw = cases[i]!.body;
+    const brk = raw.findIndex((s) => s.kind === "break");
+    const own = brk >= 0 ? raw.slice(0, brk) : raw;
+    const last = own[own.length - 1];
+    const terminates = brk >= 0 || (last && ["return", "throw", "continue"].includes(last.kind));
+    bodies[i] = opts.fallthrough && !terminates && i + 1 < cases.length
+      ? [...own, ...bodies[i + 1]!] : own;
+  }
+  let chain: Stmt[] | undefined;
+  const defIdx = cases.findIndex((c) => c.values === null);
+  if (defIdx >= 0) chain = bodies[defIdx];
+  for (let i = cases.length - 1; i >= 0; i--) {
+    const c = cases[i]!;
+    if (c.values === null) continue;
+    const cond = c.values
+      .map((v): Expr => subject
+        ? { kind: "binary", op: "==", left: subj, right: v } : v)
+      .reduce((a, b): Expr => ({ kind: "binary", op: "||", left: a, right: b }));
+    chain = [{ kind: "if", cond, then: bodies[i]!, else: chain }];
+  }
+  const out: Stmt[] = [];
+  if (subject && !simple)
+    out.push({ kind: "let", name: "__switch", mutable: false, init: subject });
+  const all = bodies.flat();
+  if (hasNestedBreak(all) && !hasContinue(all)) {
+    out.push({ kind: "while", cond: { kind: "bool", value: true },
+      body: [...(chain ?? []), { kind: "break" }] });
+  } else {
+    if (hasNestedBreak(all) && opts.losses)
+      opts.losses.t1(opts.construct ?? "switch/break",
+        "break nested in switch case with continue present; break may target enclosing loop");
+    out.push(...(chain ?? []));
+  }
+  return out;
+}
+
+/** match/switch expression arms -> nested ternary (default arm required by caller). */
+export function matchToTernary(subject: Expr, cases: SwitchCase[], fallback: Expr): Expr {
+  let out = fallback;
+  for (let i = cases.length - 1; i >= 0; i--) {
+    const c = cases[i]!;
+    if (c.values === null) continue;
+    const cond = c.values
+      .map((v): Expr => ({ kind: "binary", op: "==", left: subject, right: v }))
+      .reduce((a, b): Expr => ({ kind: "binary", op: "||", left: a, right: b }));
+    const body = c.body;
+    const value: Expr = body.length === 1 && body[0]!.kind === "return"
+      ? (body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" }
+      : body.length === 1 && body[0]!.kind === "expr"
+        ? (body[0] as Extract<Stmt, { kind: "expr" }>).expr
+        : { kind: "call", callee: { kind: "lambda", params: [], body }, args: [] };
+    out = { kind: "ternary", cond, then: value, else: out };
+  }
+  return out;
+}
+
 /**
  * Lower IR constructs a preset does not natively emit, so no preset ever
  * crashes or silently drops class/try/throw/new/generics. Native presets
@@ -229,7 +345,9 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
   // No-op unless a lowerable construct is present: doc/markup modules and
   // plain fn/struct modules must reach their emitter byte-identical.
   const raw = JSON.stringify(module.decls);
-  if (!/"kind":"(class|try|throw|new|await)"/.test(raw) && !raw.includes('"typeParams"'))
+  if (!/"kind":"(class|try|throw|new|await|ternary)"/.test(raw) &&
+      !raw.includes('"typeParams"') && !raw.includes("__spread") &&
+      !raw.includes('"keyName"') && !raw.includes('"optional":true'))
     return module;
   const typeParams = new Set<string>();
   for (const d of module.decls) {
@@ -265,7 +383,24 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
     }
     return undefined;
   });
+  // ternary in statement position -> if/else (exact); nested ternary is
+  // lowered to (cond && then) || else below with a T1 (falsy-then caveat)
+  const ternaryStmt = (st: Stmt): Stmt[] | null => {
+    const val = st.kind === "let" ? st.init
+      : st.kind === "assign" || st.kind === "return" || st.kind === "expr"
+        ? (st.kind === "expr" ? st.expr : st.value) : undefined;
+    if (!val || val.kind !== "ternary") return null;
+    const withVal = (v: Expr): Stmt =>
+      st.kind === "let" ? { ...st, init: v }
+      : st.kind === "assign" ? { ...st, value: v }
+      : st.kind === "return" ? { ...st, value: v }
+      : { kind: "expr", expr: v };
+    return [{ kind: "if", cond: val.cond, then: lowerStmts([withVal(val.then)]),
+      else: lowerStmts([withVal(val.else)]) }];
+  };
   const lowerStmts = (stmts: Stmt[]): Stmt[] => stmts.flatMap((st): Stmt[] => {
+    const t = ternaryStmt(st);
+    if (t) return t;
     switch (st.kind) {
       case "try": {
         losses.t2(`${lang}/try`, "try/catch not modelled by this preset; body+finally emitted, catch dropped");
@@ -331,7 +466,52 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
   if (sawGenerics) losses.t1(`${lang}/generics`, "generic type parameters erased");
   if (sawNew) losses.t1(`${lang}/new`, "new X(...) lowered to X_new(...)");
   if (sawAsync) losses.t1(`${lang}/async`, "async/await lowered to synchronous call");
-  return { decls };
+  // remaining nested ternary / spread / optional-chain / forEach key:
+  // lower to shapes every preset emits, reported T1 (never silent)
+  let sawTernary = false, sawSpread = false, sawOptional = false, sawKey = false;
+  const lowered = mapExprs({ decls }, (e) => {
+    if (e.kind === "ternary") {
+      sawTernary = true;
+      return { kind: "binary", op: "||",
+        left: { kind: "binary", op: "&&", left: e.cond, right: e.then }, right: e.else };
+    }
+    if (e.kind === "array" && e.items.some(isSpread)) {
+      sawSpread = true;
+      const parts: Expr[] = [];
+      let run: Expr[] = [];
+      for (const i of e.items) {
+        if (isSpread(i)) {
+          if (run.length) { parts.push({ kind: "array", items: run }); run = []; }
+          parts.push(spreadArg(i));
+        } else run.push(i);
+      }
+      if (run.length) parts.push({ kind: "array", items: run });
+      return parts.reduce((a, b): Expr => ({ kind: "binary", op: "+", left: a, right: b }));
+    }
+    if (e.kind === "call" && e.args.some(isSpread)) {
+      sawSpread = true;
+      return { ...e, args: e.args.map((a) => isSpread(a) ? spreadArg(a) : a) };
+    }
+    if (e.kind === "member" && e.optional) {
+      sawOptional = true;
+      const { optional: _o, ...rest } = e;
+      return rest;
+    }
+    return undefined;
+  });
+  const noKey = mapStmts(lowered, (st) => {
+    if (st.kind === "forEach" && st.keyName) {
+      sawKey = true;
+      const { keyName: _k, keyKind: _kk, ...rest } = st;
+      return rest;
+    }
+    return st;
+  });
+  if (sawTernary) losses.t1(`${lang}/ternary`, "nested ternary lowered to (cond && then) || else; falsy then-branch may fall through");
+  if (sawSpread) losses.t1(`${lang}/spread`, "spread lowered to concatenation / plain argument");
+  if (sawOptional) losses.t1(`${lang}/optional-chain`, "optional chaining lowered to plain member access; null receiver not guarded");
+  if (sawKey) losses.t1(`${lang}/foreach-key`, "forEach key/index binding dropped");
+  return noKey;
 }
 
 /** Recursive statement rewrite over a module (pure). */

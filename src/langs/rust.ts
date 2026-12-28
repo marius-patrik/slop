@@ -1,13 +1,13 @@
 // Rust preset. Lift: fn/let/const/struct/enum/if/for-range+each/while/return,
 // println!/format!/vec!, closures, Option/HashMap/Vec types, &str borrow (T1).
-// match / unsafe / async fn / spawn / Result / `?` / unknown macros: T2 loss
+// match (literal/or/range/Some patterns) lowers to if/ternary; unsafe/async/spawn/Result/`?`: T2
 // entries (never a crash) — translate() refuses unless allowLossy.
 import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
-import { canonicalizeMethods, flattenName, indent, mapExprs, mergeMainDecls } from "../emit";
+import { canonicalizeMethods, flattenName, indent, isSpread, isSpreadEntry, mapExprs, matchToTernary, mergeMainDecls, spreadArg, switchToIf } from "../emit";
 
 type Ctx = { losses: Losses; source: string; noStruct: number; parseAdd?: () => Expr };
 
@@ -256,15 +256,46 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
       return `format!("${fmt}"${args.length ? ", " + args.join(", ") : ""})`; }
     case "null": return "None";
     case "name": return e.name;
-    case "array": return `vec![${e.items.map(self).join(", ")}]`;
-    case "map": return e.entries.length
-      ? `HashMap::from([${e.entries.map(({ key, value }) => `(${self(key)}, ${self(value)})`).join(", ")}])`
-      : "HashMap::new()";
+    case "array": {
+      if (e.items.some(isSpread)) {
+        t1(losses, "rust/spread", "spread array emitted as vec + extend chain");
+        const parts: string[] = [];
+        let run: Expr[] = [];
+        for (const i of e.items) {
+          if (isSpread(i)) {
+            if (run.length) { parts.push(`vec![${run.map(self).join(", ")}]`); run = []; }
+            parts.push(`${self(spreadArg(i))}.clone()`);
+          } else run.push(i);
+        }
+        if (run.length) parts.push(`vec![${run.map(self).join(", ")}]`);
+        return `{ let mut __v = ${parts[0]}; ${parts.slice(1).map((pp) => `__v.extend(${pp});`).join(" ")} __v }`;
+      }
+      return `vec![${e.items.map(self).join(", ")}]`;
+    }
+    case "ternary":
+      return `(if ${self(e.cond)} { ${self(e.then)} } else { ${self(e.else)} })`;
+    case "map": {
+      if (e.entries.some(isSpreadEntry)) {
+        t1(losses, "rust/spread", "map spread emitted as base map; merged entries dropped");
+        return self(e.entries.find(isSpreadEntry)!.value);
+      }
+      return e.entries.length
+        ? `HashMap::from([${e.entries.map(({ key, value }) => `(${self(key)}, ${self(value)})`).join(", ")}])`
+        : "HashMap::new()";
+    }
     case "binary": {
       if (e.op === "+=" || e.op === "-=") return `${self(e.left)} ${e.op} ${self(e.right)}`;
       if (e.op === ".." || e.op === "..=") return `${self(e.left)}${e.op}${self(e.right)}`;
       if (e.op === "**") { t1(losses, "rust/pow", "** emitted as .pow(.. as u32)");
         return `(${self(e.left)}).pow(${self(e.right)} as u32)`; }
+      if (e.op === "??") return `${self(e.left)}.clone().unwrap_or(${self(e.right)})`;
+      if (e.op === "in" || e.op === "not in") {
+        const c = `${self(e.right)}.contains(&${self(e.left)})`;
+        return e.op === "in" ? c : `!${c}`;
+      }
+      if (e.op === "is" || e.op === "is not")
+        return `(${self(e.left)} ${e.op === "is" ? "==" : "!="} ${self(e.right)})`;
+      if (e.op === ":=") return `(${self(e.left)} = ${self(e.right)})`;
       let op = e.op;
       if (op === "//") { t1(losses, "rust/floor-div", "// floor division emitted as truncating /"); op = "/"; }
       const right = e.right.kind === "string" ? expr(e.right, losses, true) : self(e.right);
@@ -295,10 +326,62 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
       if (flat === "range" && e.args.length >= 2) return `${self(e.args[0]!)}..${self(e.args[1]!)}`;
       if (["panic", "assert", "assert_eq", "assert_ne"].includes(flat ?? ""))
         return `${flat}!(${e.args.map((a) => expr(a, losses, true)).join(", ")})`;
+      if (flat === "slice" && e.args[0]) {
+        const from = e.args[1] && e.args[1].kind !== "null" ? self(e.args[1]) : "";
+        const to = e.args[2] && e.args[2].kind !== "null" ? self(e.args[2]) : "";
+        t1(losses, "rust/slice", "slice emitted as &obj[from..to]; type differs for Vec/String");
+        return `&${self(e.args[0])}[${from}..${to}]`;
+      }
+      if (e.callee.kind === "member") {
+        const obj = self(e.callee.object), m = e.callee.name;
+        switch (m) {
+          case "upper": return `${obj}.to_uppercase()`;
+          case "lower": return `${obj}.to_lowercase()`;
+          case "append": return `${obj}.push(${args.join(", ")})`;
+          case "startsWith": return `${obj}.starts_with(${args.join(", ")})`;
+          case "endsWith": return `${obj}.ends_with(${args.join(", ")})`;
+          case "indexOf":
+            t1(losses, "rust/index-of", "indexOf emitted as .find(); returns Option<usize>, not -1");
+            return `${obj}.find(${args.join(", ")})`;
+          case "map": return `${obj}.into_iter().map(${args.join(", ")}).collect::<Vec<_>>()`;
+          case "filter": return `${obj}.into_iter().filter(${args.join(", ")}).collect::<Vec<_>>()`;
+          case "flatMap": return `${obj}.into_iter().flat_map(${args.join(", ")}).collect::<Vec<_>>()`;
+          case "find": return `${obj}.into_iter().find(${args.join(", ")})`;
+          case "some": return `${obj}.iter().any(${args.join(", ")})`;
+          case "every": return `${obj}.iter().all(${args.join(", ")})`;
+          case "forEach": return `${obj}.into_iter().for_each(${args.join(", ")})`;
+          case "reduce": return e.args.length > 1
+            ? `${obj}.into_iter().fold(${self(e.args[1]!)}, ${self(e.args[0]!)})`
+            : `${obj}.into_iter().reduce(${args.join(", ")})`;
+          case "getOrDefault": return e.args.length > 1
+            ? `${obj}.get(${self(e.args[0]!)}).cloned().unwrap_or(${self(e.args[1]!)})`
+            : `${obj}.get(${args.join(", ")})`;
+          case "keys": return `${obj}.keys().cloned().collect::<Vec<_>>()`;
+          case "values": return `${obj}.values().cloned().collect::<Vec<_>>()`;
+          case "items": case "entries": return `${obj}.iter().collect::<Vec<_>>()`;
+          case "slice": {
+            const from = e.args[0] && e.args[0].kind !== "null" ? self(e.args[0]) : "";
+            const to = e.args[1] && e.args[1].kind !== "null" ? self(e.args[1]) : "";
+            return `&${obj}[${from}..${to}]`;
+          }
+          case "extend": return `${obj}.extend(${args.join(", ")})`;
+          case "update": return `${obj}.extend(${args.join(", ")})`;
+          case "count": return e.args.length
+            ? `${obj}.iter().filter(|__x| *__x == ${self(e.args[0]!)}).count()` : `${obj}.len()`;
+          case "containsKey": return `${obj}.contains_key(${args.join(", ")})`;
+          case "title": case "capitalize":
+            t1(losses, "rust/title", `${m} has no Rust std equivalent; emitted as-is`);
+            return `${obj}.${m}(${args.join(", ")})`;
+        }
+      }
       return `${self(e.callee)}(${args.join(", ")})`;
     }
     case "member": {
       if (e.name === "length") return `${self(e.object)}.len()`;
+      if (e.optional) {
+        t1(losses, "rust/optional-chain", "optional chaining emitted as plain member access");
+        return `${self(e.object)}.${e.name}`;
+      }
       const flat = flattenName(e);
       if (flat) {
         const segs = flat.split(".");
@@ -320,7 +403,9 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
     }
     case "new": {
       const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
-      return `${name}::new(${e.args.map(self).join(", ")})`;
+      return e.fields?.length
+        ? `${name} { ${e.fields.map((f, i) => `${f}: ${self(e.args[i]!)}`).join(", ")} }`
+        : `${name}::new(${e.args.map(self).join(", ")})`;
     }
     case "await": return `${self(e.expr)}.await`;
     case "native":
@@ -366,8 +451,16 @@ function renderStmt(s: Stmt, losses: Losses, assigned: Set<string>): string {
     case "while": return `while ${expr(s.cond, losses)} {\n${indent(body(s.body))}\n}`;
     case "forRange":
       return `for ${assigned.has(s.name) ? "mut " : ""}${s.name} in ${expr(s.from, losses)}${s.inclusive ? "..=" : ".."}${expr(s.to, losses)} {\n${indent(body(s.body))}\n}`;
-    case "forEach":
-      return `for ${assigned.has(s.name) ? "mut " : ""}${s.name} in ${expr(s.iter, losses)} {\n${indent(body(s.body))}\n}`;
+    case "forEach": {
+      const mut = assigned.has(s.name) ? "mut " : "";
+      if (s.keyName && s.keyKind === "index")
+        return `for (${s.keyName}, ${mut}${s.name}) in ${expr(s.iter, losses)}.into_iter().enumerate() {\n${indent(body(s.body))}\n}`;
+      if (s.keyName)
+        return `for (${s.keyName}, ${mut}${s.name}) in &${expr(s.iter, losses)} {\n${indent(body(s.body))}\n}`;
+      if (s.keyKind === "key")
+        return `for ${s.name} in ${expr(s.iter, losses)}.keys() {\n${indent(body(s.body))}\n}`;
+      return `for ${mut}${s.name} in ${expr(s.iter, losses)} {\n${indent(body(s.body))}\n}`;
+    }
     case "forC": {
       // for (let i = a; i < b; i++) -> for i in a..b ; otherwise while-loop
       const init = s.init?.kind === "let" ? s.init : null;
@@ -572,6 +665,131 @@ function blockToExpr(stmts: Stmt[], ctx: Ctx, construct: string, forceLambda = f
   return { kind: "call", callee: { kind: "lambda", params: [], body: stmts }, args: [] };
 }
 
+type MatchCase = { values: Expr[] | null; body: Stmt[]; cond?: Expr; capture?: string };
+
+/** match subject { pat => expr, pat if guard => { stmts } } — literal/or/
+ *  range/Some(x)/Ok(x)/binding patterns; struct/tuple patterns stay T2. */
+function parseMatch(p: Parser, ctx: Ctx): { subject: Expr; cases: MatchCase[] } {
+  const l = ctx.losses;
+  p.expect("match");
+  ctx.noStruct++;
+  const subject = p.parseExpr();
+  ctx.noStruct--;
+  p.expect("{");
+  const cases: MatchCase[] = [];
+  while (!p.is("}") && !p.eof()) {
+    // pattern alternatives separated by |
+    let values: Expr[] | null = [];
+    let cond: Expr | undefined;
+    let capture: string | undefined;
+    for (;;) {
+      const t = p.peek();
+      if (t.value === "_") { p.next(); values = null; }
+      else if (["Some", "Ok"].includes(t.value) && p.peek(1).value === "(") {
+        p.next(); p.expect("(");
+        if (p.peek().kind === "ident" && p.peek().value !== "_") capture = p.ident();
+        else p.next();
+        p.expect(")");
+        values = null;
+        cond = { kind: "binary", op: "!=", left: subject, right: { kind: "null" } };
+        t1(l, "rust/match-option", `${t.value}(x) pattern lowered to subject != null with x = subject`);
+      } else if (t.value === "Err" && p.peek(1).value === "(") {
+        p.next(); skipBalanced(p, "(", ")");
+        t2(l, "rust/result", "Err(e) match arm is native-only");
+        values = null;
+        cond = { kind: "bool", value: false };
+      } else if (t.value === "None") {
+        p.next();
+        values!.push({ kind: "null" });
+      } else if (t.kind === "num" || t.kind === "str" || t.value === "-") {
+        // literal only: parseExpr would eat `2 | 3` / `0..=9` as operators
+        let first: Expr;
+        if (p.match("-")) {
+          const n = p.next();
+          first = { kind: n.value.includes(".") ? "float" : "int", value: -parseFloat(n.value) };
+        } else {
+          const tok = p.next();
+          first = tok.kind === "str" ? { kind: "string", value: tok.value }
+            : { kind: tok.value.includes(".") ? "float" : "int", value: parseFloat(tok.value) };
+        }
+        if (p.is("..=") || p.is("..")) {
+          const inclusive = p.next().value === "..=";
+          const hiTok = p.next();
+          const hi: Expr = hiTok.value === "-"
+            ? { kind: "int", value: -parseFloat(p.next().value) }
+            : { kind: "int", value: parseFloat(hiTok.value) };
+          const rangeCond: Expr = { kind: "binary", op: "&&",
+            left: { kind: "binary", op: ">=", left: subject, right: first },
+            right: { kind: "binary", op: inclusive ? "<=" : "<", left: subject, right: hi } };
+          cond = cond ? { kind: "binary", op: "||", left: cond, right: rangeCond } : rangeCond;
+          values = null;
+        } else values!.push(first);
+      } else if (t.kind === "ident" && p.peek(1).value === "::") {
+        values!.push(p.parseExpr()); // Color::Red
+      } else if (t.kind === "ident" && ["=>", "if", "|"].includes(p.peek(1).value)) {
+        if (/^[A-Z]/.test(t.value)) values!.push(p.parseExpr()); // unit variant
+        else { capture = p.ident(); values = null; }
+      } else {
+        t2(l, "rust/match-pattern", `match pattern at line ${t.span.line} is native-only (struct/tuple/slice patterns)`);
+        // skip to =>
+        let depth = 0;
+        while (!p.eof() && !(depth === 0 && p.is("=>"))) {
+          const v = p.next().value;
+          if (["(", "[", "{"].includes(v)) depth++;
+          else if ([")", "]", "}"].includes(v)) depth--;
+        }
+        values = null;
+        cond = { kind: "bool", value: false };
+        break;
+      }
+      if (!p.match("|")) break;
+    }
+    if (p.match("if")) {
+      const guard = p.parseExpr();
+      cond = cond ? { kind: "binary", op: "&&", left: cond, right: guard } : guard;
+      if (values && values.length) {
+        // literal + guard: fold literal test into cond
+        const litCond = values
+          .map((v): Expr => ({ kind: "binary", op: "==", left: subject, right: v }))
+          .reduce((a, b): Expr => ({ kind: "binary", op: "||", left: a, right: b }));
+        cond = { kind: "binary", op: "&&", left: litCond, right: cond };
+        values = null;
+      }
+    }
+    p.expect("=>");
+    let body: Stmt[];
+    if (p.is("{")) body = parseBlock(p, ctx, true);
+    else {
+      const e = allowed(ctx, () => p.parseExpr());
+      body = [{ kind: "expr", expr: e }];
+    }
+    p.match(",");
+    if (capture)
+      body = [{ kind: "let", name: capture, mutable: false, init: subject }, ...body];
+    cases.push({ values, body, cond, capture });
+  }
+  p.expect("}");
+  t1(l, "rust/match", "match lowered to if/ternary chain");
+  return { subject, cases };
+}
+
+function matchCasesToIf(subject: Expr, cases: MatchCase[], losses: Losses): Stmt[] {
+  // cond-carrying cases (range/Some/guard) become values=null with an
+  // if-wrapper; convert to switchToIf shape via subject=null trick:
+  // each case becomes a boolean-valued case on a synthetic subject.
+  const hasCond = cases.some((c) => c.cond);
+  if (!hasCond) return switchToIf(subject, cases, { losses, construct: "rust/match" });
+  const boolCases = cases.map((c) => {
+    if (c.cond) return { values: [c.cond], body: c.body };
+    if (c.values === null) return { values: null, body: c.body };
+    const cond = c.values
+      .map((v): Expr => ({ kind: "binary", op: "==", left: subject, right: v }))
+      .reduce((a, b): Expr => ({ kind: "binary", op: "||", left: a, right: b }));
+    return { values: [cond], body: c.body };
+  });
+  return switchToIf(null, boolCases, { losses, construct: "rust/match" });
+}
+
 function primaryHook(p: Parser, ctx: Ctx): Expr | null {
   const t = p.peek(), l = ctx.losses;
   if (t.value === "|" || t.value === "||") return parseClosure(p, ctx);
@@ -630,13 +848,26 @@ function primaryHook(p: Parser, ctx: Ctx): Expr | null {
     return blockToExpr(parseBlock(p, ctx, true), ctx, "rust/unsafe");
   }
   if (t.value === "match") {
-    const start = t.span.start;
-    p.next();
-    ctx.noStruct++; p.parseExpr(); ctx.noStruct--;
-    skipBalanced(p, "{", "}");
-    const end = p.toks[p.pos - 1]?.span.end ?? start;
-    t2(l, "rust/match", "match (patterns/guards) is native-only");
-    return { kind: "native", source: ctx.source.slice(start, end), lang: "rust" };
+    const { subject, cases } = parseMatch(p, ctx);
+    const def = cases.find((c) => c.values === null && !c.cond);
+    const fallback: Expr = def && def.body.length === 1 && def.body[0]!.kind === "expr"
+      ? (def.body[0] as Extract<Stmt, { kind: "expr" }>).expr
+      : def ? { kind: "call", callee: { kind: "lambda", params: [], body: def.body }, args: [] }
+      : { kind: "null" };
+    if (!cases.some((c) => c.cond)) return matchToTernary(subject, cases, fallback);
+    let out = fallback;
+    for (let i = cases.length - 1; i >= 0; i--) {
+      const c = cases[i]!;
+      if (c.values === null && !c.cond) continue;
+      const cond = c.cond ?? c.values!
+        .map((v): Expr => ({ kind: "binary", op: "==", left: subject, right: v }))
+        .reduce((a, b): Expr => ({ kind: "binary", op: "||", left: a, right: b }));
+      const val: Expr = c.body.length === 1 && c.body[0]!.kind === "expr"
+        ? (c.body[0] as Extract<Stmt, { kind: "expr" }>).expr
+        : { kind: "call", callee: { kind: "lambda", params: [], body: c.body }, args: [] };
+      out = { kind: "ternary", cond, then: val, else: out };
+    }
+    return out;
   }
   if (t.value === "if") { // if-expression (statement if handled in parseOne)
     const stmt = parseIf(p, ctx, true);
@@ -669,8 +900,10 @@ function primaryHook(p: Parser, ctx: Ctx): Expr | null {
       if (!p.match(",")) break;
     }
     p.expect("}");
-    t1(l, "rust/struct-literal", `struct literal ${typeName} { .. } lowered to map; type name dropped`);
-    return { kind: "map", entries };
+    t1(l, "rust/struct-literal", `struct literal ${typeName} { .. } bridged as constructor with named fields`);
+    return { kind: "new", callee: { kind: "name", name: typeName },
+      fields: entries.map((en) => (en.key as Extract<Expr, { kind: "string" }>).value),
+      args: entries.map((en) => en.value) };
   }
   return null;
 }
@@ -723,13 +956,37 @@ function rewriteCall(e: Expr, ctx: Ctx): Expr {
       return obj;
     }
     if (m === "unwrap_or" && arg0) {
-      t1(l, "rust/unwrap-or", ".unwrap_or(d) lowered to value || d");
-      return { kind: "binary", op: "||", left: obj, right: arg0 };
+      t1(l, "rust/unwrap-or", ".unwrap_or(d) lowered to value ?? d");
+      return { kind: "binary", op: "??", left: obj, right: arg0 };
     }
-    if (["iter", "iter_mut", "into_iter", "collect", "ok", "enumerate"].includes(m)) {
+    if (m === "unwrap_or_else" && arg0) {
+      t1(l, "rust/unwrap-or", ".unwrap_or_else(f) lowered to value ?? f()");
+      return { kind: "binary", op: "??", left: obj,
+        right: { kind: "call", callee: arg0, args: [] } };
+    }
+    if (["iter", "iter_mut", "into_iter", "collect", "ok", "cloned", "copied", "chars", "bytes"].includes(m)) {
       t1(l, "rust/iterator", `.${m}() lowered to value; iterator adapter dropped`);
       return obj;
     }
+    if (m === "enumerate")
+      return { kind: "call", callee: { kind: "name", name: "enumerate" }, args: [obj] };
+    if (m === "zip" && arg0)
+      return { kind: "call", callee: { kind: "name", name: "zip" }, args: [obj, arg0] };
+    if (m === "fold" && arg0 && e.args[1])
+      return { kind: "call", callee: { kind: "member", object: obj, name: "reduce" },
+        args: [e.args[1], arg0] };
+    if (m === "any") return { kind: "call", callee: { kind: "member", object: obj, name: "some" }, args: e.args };
+    if (m === "all") return { kind: "call", callee: { kind: "member", object: obj, name: "every" }, args: e.args };
+    if (m === "count" && !e.args.length)
+      return { kind: "call", callee: { kind: "name", name: "len" }, args: [obj] };
+    if (["sum", "min", "max"].includes(m) && !e.args.length)
+      return { kind: "call", callee: { kind: "name", name: m }, args: [obj] };
+    if (m === "rev")
+      return { kind: "call", callee: { kind: "name", name: "reversed" }, args: [obj] };
+    if (m === "is_empty")
+      return { kind: "binary", op: "==",
+        left: { kind: "call", callee: { kind: "name", name: "len" }, args: [obj] },
+        right: { kind: "int", value: 0 } };
   }
   return e;
 }
@@ -783,7 +1040,7 @@ function transformTail(stmts: Stmt[]) {
   const last = stmts[stmts.length - 1];
   if (!last) return;
   if (last.kind === "expr") stmts[stmts.length - 1] = { kind: "return", value: last.expr };
-  else if (last.kind === "if" && last.else?.length) { transformTail(last.then); transformTail(last.else); }
+  else if (last.kind === "if") { transformTail(last.then); if (last.else) transformTail(last.else); }
 }
 
 function parseBlock(p: Parser, ctx: Ctx, tailReturn: boolean): Stmt[] {
@@ -825,17 +1082,40 @@ function skipPattern(p: Parser, ctx: Ctx, construct: string, pickLast = false): 
   return name;
 }
 
+/** Some(x) / Ok(x) / x pattern -> capture name, else null (T2 via skipPattern). */
+function parseLetPattern(p: Parser, ctx: Ctx, construct: string): string | null {
+  if (["Some", "Ok"].includes(p.peek().value) && p.peek(1).value === "(") {
+    p.next(); p.expect("(");
+    const name = p.peek().kind === "ident" && p.peek().value !== "_" ? p.ident() : (p.next(), null);
+    p.expect(")");
+    t1(ctx.losses, construct, "if-let/while-let lowered to != null check with binding");
+    return name;
+  }
+  if (p.peek().kind === "ident" && p.peek(1).value === "=") {
+    t1(ctx.losses, construct, "let-pattern lowered to != null check with binding");
+    return p.ident();
+  }
+  skipPattern(p, ctx, construct);
+  return null;
+}
+
 function parseIf(p: Parser, ctx: Ctx, tailReturn = false): Stmt {
   p.expect("if");
   let cond: Expr;
+  let capture: string | null = null;
+  let subject: Expr | undefined;
   if (p.match("let")) {
-    skipPattern(p, ctx, "rust/if-let");
+    capture = parseLetPattern(p, ctx, "rust/if-let");
     p.expect("=");
-    ctx.noStruct++; cond = p.parseExpr(); ctx.noStruct--;
+    ctx.noStruct++; subject = p.parseExpr(); ctx.noStruct--;
+    cond = { kind: "binary", op: "!=", left: subject, right: { kind: "null" } };
   } else {
     ctx.noStruct++; cond = p.parseExpr(); ctx.noStruct--;
   }
-  const then = parseBlock(p, ctx, tailReturn);
+  const then0 = parseBlock(p, ctx, tailReturn);
+  const then = capture && subject
+    ? [{ kind: "let", name: capture, mutable: false, init: subject } as Stmt, ...then0]
+    : then0;
   let els: Stmt[] | undefined;
   if (p.match("else")) {
     if (p.is("if")) els = [parseIf(p, ctx, tailReturn)];
@@ -893,12 +1173,19 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
   if (t.value === "while") {
     p.next();
     let cond: Expr;
+    let capture: string | null = null;
+    let subject: Expr | undefined;
     if (p.match("let")) {
-      skipPattern(p, ctx, "rust/while-let");
+      capture = parseLetPattern(p, ctx, "rust/while-let");
       p.expect("=");
-      ctx.noStruct++; cond = p.parseExpr(); ctx.noStruct--;
+      ctx.noStruct++; subject = p.parseExpr(); ctx.noStruct--;
+      cond = { kind: "binary", op: "!=", left: subject, right: { kind: "null" } };
     } else { ctx.noStruct++; cond = p.parseExpr(); ctx.noStruct--; }
-    return [{ kind: "while", cond, body: parseBlock(p, ctx, false) }];
+    const body0 = parseBlock(p, ctx, false);
+    const body = capture && subject
+      ? [{ kind: "let", name: capture, mutable: false, init: subject } as Stmt, ...body0]
+      : body0;
+    return [{ kind: "while", cond, body }];
   }
   if (t.value === "for") {
     p.next(); p.match("mut"); p.match("ref");
@@ -919,9 +1206,10 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
     return [{ kind: "while", cond: { kind: "bool", value: true }, body: parseBlock(p, ctx, false) }];
   }
   if (t.value === "match") {
-    const e = p.parseExpr();
+    const { subject, cases } = parseMatch(p, ctx);
     p.match(";");
-    return [{ kind: "native", source: e.kind === "native" ? e.source : "match", lang: "rust" }];
+    // arm exprs become expr statements; return-valued arms keep return
+    return matchCasesToIf(subject, cases, l);
   }
   if (t.value === "unsafe" && p.peek(1).value === "{") {
     p.next(); t2(l, "rust/unsafe", "unsafe block is native-only");
