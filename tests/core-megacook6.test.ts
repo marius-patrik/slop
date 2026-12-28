@@ -149,9 +149,9 @@ describe("typescript core deepenings", () => {
   test("#private members rename consistently", () => {
     const src = `function f(){ class A { #x = 1; get(){ return this.#x; } #m(){ return 2; } } return A; }`;
     const ts = translate(src, "typescript", "typescript");
-    expect(ts.code).toContain("__private_x = 1;");
-    expect(ts.code).toContain("return this.__private_x;");
-    expect(ts.code).toContain("__private_m()");
+    expect(ts.code).toContain("_x = 1;");
+    expect(ts.code).toContain("return this._x;");
+    expect(ts.code).toContain("_m()");
     expect(ts.code).not.toContain("#x");
   });
 

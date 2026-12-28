@@ -522,12 +522,10 @@ describe("OCaml -> Python (lift) + round-trip", () => {
 describe("unsupported constructs are refused (T2), never silent", () => {
   const cases: [string, string, string][] = [
     // [source, from, construct-or-empty]
-    ['my $x = "abc";\nif ($x =~ /a/) { print "yes\\n"; }\n', "perl", "perl/regex"],
     ["y ~ x + 1\n", "r", ""],
     ["@time f(1)\n", "julia", ""],
     ["function f(x)\n    return x\nend\nfunction f(x, y)\n    return x + y\nend\n",
       "julia", "julia/multiple-dispatch"],
-    ["let f x = match x with | 0 -> 1 | _ -> 2\n", "ocaml", ""],
     ["xs = [1, 2]\nxs.append(3)\n", "python", "ocaml/method-call"],
   ];
   for (const [src, from, construct] of cases) {

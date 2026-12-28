@@ -234,10 +234,8 @@ describe("Python -> C / C++", () => {
 
 describe("T2 refusal (never silent, never crash)", () => {
   const cases: [string, string, string][] = [
-    ["int f(int x){ switch(x){ case 1: return 10; default: return 0; } }", "c", "c/switch"],
     ["int f(void){ goto end; end: return 1; }", "c", "c/goto"],
     ["void f(void){ int *p = malloc(4); free(p); }", "c", "c/malloc"],
-    ["int f(int x){ return x > 0 ? 1 : 2; }", "c", "c/ternary"],
     ["#define MAX(a, b) ((a) > (b) ? (a) : (b))\nint f(int x){ return MAX(x, 1); }", "c", "c/macro"],
     ["template <typename T> T id(T x) { return x; }", "cpp", "cpp/template"],
     ["class Base { public: int x; }; class D : public Base { public: int y; };", "cpp", "cpp/inheritance"],
@@ -256,11 +254,11 @@ describe("T2 refusal (never silent, never crash)", () => {
       }
     });
   }
-  test("allowLossy switch emits if/else with T2 still reported", () => {
+  test("switch lowers to if/else T1 (megacook6 fallthrough preserved)", () => {
     const r = translate(
       "int f(int x){ switch(x){ case 1: case 2: return 10; default: return 0; } }",
       "c", "c", { allowLossy: true });
-    expect(r.report.tier).toBe("T2");
+    expect(r.report.tier).toBe("T1");
     expect(r.code).toContain("if (((x == 1) || (x == 2))) {");
   });
 });

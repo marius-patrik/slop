@@ -111,18 +111,16 @@ describe("megacook5 corpus cases", () => {
       // skipped check-only. Either way never a differential verdict.
       expect(["refused", "skipped"], `${e.to}: ${e.reason}`).toContain(e.status);
       if (e.status === "refused")
-        expect(e.reason, e.to).toContain("template/fn");
+        // megacook5 template embed: only liquid/mustache/handlebars still
+        // refuse fn, named per-engine (liquid/fn etc.), never template/fn
+        expect(e.reason, e.to).toMatch(/\/fn/);
     }
     const a = analyzeCorpus(report);
     expect(a.byTag["template-fn"]!.refused ?? 0)
       .toBe(report.summary.refused);
-    if (report.summary.refused > 0) {
-      const g = a.refusals.find((r) => r.construct === "template/fn")!;
-      expect(g.side).toBe("shared");
-      expect(g.soleBlockerEntries).toBe(g.entries);
-      expect(g.mentions).toBe(g.entries * 3); // greet + shout + _main
-      expect(g.targetList).toEqual([...TEMPLATE_TARGETS].sort());
-    }
+    // 18/21 embed now; 3 refuse per-engine fn constructs
+    expect(report.summary.refused).toBe(3);
+    expect(a.refusals.some((r) => r.construct === "template/fn")).toBe(false);
   }, 60_000);
 });
 

@@ -44,8 +44,8 @@ describe("corpus refusal delta (template/fn)", () => {
               (byConstruct.get(e.construct) ?? 0) + 1);
       }
     }
-    expect(total).toBe(189);
-    expect(refused).toBeLessThan(90); // measured 82 at landing
+    expect(total).toBe(294); // corpus grew 9->14 cases in megacook5-corpus
+    expect(refused).toBeLessThan(160); // measured 147/294 integrated
     expect(byConstruct.get("template/fn") ?? 0).toBe(0);
     expect(byConstruct.get("template/struct") ?? 0).toBe(0);
   });
