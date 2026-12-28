@@ -25,3 +25,6 @@ import "./markup";
 import "./functional";
 import "./hardware";
 import "./misc";
+import "./formal";
+import "./hardware2";
+import "./chain2";

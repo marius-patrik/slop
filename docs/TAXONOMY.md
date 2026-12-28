@@ -1,7 +1,7 @@
 # Taxonomy — every known format, implemented or not
 
-slop knows **422 formats by name**: 91 implemented presets,
-2 spec-driven presets, 329 registered-but-unimplemented.
+slop knows **425 formats by name**: 108 implemented presets,
+2 spec-driven presets, 315 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -105,7 +105,7 @@ Reported, not resolved. `.ext — claimants`:
 - `.v` — coq, v, verilog
 - `.xml` — docbook, xml
 
-## Full registry (422)
+## Full registry (425)
 
 ### language
 
@@ -164,6 +164,7 @@ Reported, not resolved. `.ext — claimants`:
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
 | arm64 | ARM64 Assembly | implemented | lang/arm64 | .arm64 .aarch64 | imperative/low-level |
+| riscv | RISC-V Assembly | implemented | lang/riscv | .riscv | imperative/low-level |
 | x86-64 | x86-64 Assembly | implemented | lang/x86_64 | .asm .x86 | imperative/low-level |
 
 ### language
@@ -233,10 +234,10 @@ Reported, not resolved. `.ext — claimants`:
 | livescript | LiveScript | registered | — | .ls | functional |
 | lobster | Lobster | registered | — | .lobster | imperative/game |
 | logo | Logo | registered | — | .lgo | functional/educational |
-| llvm-ir | LLVM IR | registered | — | .ll | imperative/low-level |
+| llvm-ir | LLVM IR | implemented | lang/llvm-ir | .ll | imperative/low-level |
 | mercury | Mercury | registered | — | .m | logic/functional |
 | miranda | Miranda | registered | — | .m | functional/lazy |
-| mlir | MLIR | registered | — | .mlir | imperative/compiler-ir |
+| mlir | MLIR | implemented | lang/mlir | .mlir | imperative/compiler-ir |
 | modula-2 | Modula-2 | registered | — | .mod .def | imperative/modular |
 | modula-3 | Modula-3 | registered | — | .m3 .i3 | imperative/modular |
 | mojo | Mojo | registered | — | .mojo | imperative/scientific |
@@ -315,21 +316,21 @@ Reported, not resolved. `.ext — claimants`:
 | spir-v | SPIR-V | registered | — | .spv | imperative/low-level |
 | wgsl | WGSL | implemented | lang/wgsl | .wgsl | imperative/shader |
 | aiken | Aiken | registered | — | .ak | functional/smart-contract |
-| cadence | Cadence | registered | — | .cdc | object-oriented/smart-contract |
+| cadence | Cadence | implemented | lang/cadence | .cdc | object-oriented/smart-contract |
 | cairo | Cairo | implemented | lang/cairo | .cairo | imperative/smart-contract |
 | clarity | Clarity | registered | — | .clar | functional/smart-contract |
-| fe | Fe | registered | — | .fe | imperative/smart-contract |
+| fe | Fe | implemented | lang/fe | .fe | imperative/smart-contract |
 | func | FunC | registered | — | .fc .func | imperative/smart-contract |
 | huff | Huff | registered | — | .huff | imperative/smart-contract |
 | leo | Leo | registered | — | .leo | imperative/smart-contract |
 | michelson | Michelson | registered | — | .tz | stack/smart-contract |
 | move | Move | implemented | lang/move | .move | imperative/smart-contract |
-| noir | Noir | registered | — | .nr | imperative/smart-contract |
+| noir | Noir | implemented | lang/noir | .nr | imperative/smart-contract |
 | pact | Pact | registered | — | .pact | functional/smart-contract |
 | scilla | Scilla | registered | — | .scilla | functional/smart-contract |
 | solidity | Solidity | implemented | lang/solidity | .sol | object-oriented/smart-contract |
 | tact | Tact | registered | — | .tact | object-oriented/smart-contract |
-| vyper | Vyper | registered | — | .vy | imperative/smart-contract |
+| vyper | Vyper | implemented | lang/vyper | .vy | imperative/smart-contract |
 | yul | Yul | registered | — | .yul | imperative/smart-contract |
 | choicescript | ChoiceScript | registered | — | — | narrative |
 | dialog | Dialog | registered | — | .dg | logic/interactive-fiction |
@@ -535,8 +536,8 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| amaranth | Amaranth HDL | registered | — | — | python-embedded |
-| bluespec | Bluespec SystemVerilog | registered | — | .bsv | rule-based |
+| amaranth | Amaranth HDL | implemented | lang/amaranth | .amaranth | python-embedded |
+| bluespec | Bluespec SystemVerilog | implemented | lang/bluespec | .bsv | rule-based |
 | chisel | Chisel | implemented | lang/chisel | — | scala-embedded |
 | gdsii | GDSII | registered | — | .gds | layout |
 | kicad | KiCad Schematic/PCB | registered | — | .kicad_sch .kicad_pcb | eda |
@@ -544,7 +545,7 @@ Reported, not resolved. `.ext — claimants`:
 | liberty | Liberty | registered | — | .lib | eda/timing |
 | sdc | Synopsys Design Constraints | registered | — | .sdc | eda/timing |
 | spice | SPICE | registered | — | .cir .sp | analog-simulation |
-| spinalhdl | SpinalHDL | registered | — | — | scala-embedded |
+| spinalhdl | SpinalHDL | implemented | lang/spinalhdl | .spinalhdl | scala-embedded |
 | systemc | SystemC | registered | — | — | c++-embedded |
 | systemverilog | SystemVerilog | registered | — | .sv .svh | imperative/concurrent |
 | verilog | Verilog | implemented | lang/verilog | .v .sv | imperative/concurrent |
@@ -556,7 +557,7 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | acl2 | ACL2 | registered | — | .lisp | theorem-proving/lisp |
 | agda | Agda | implemented | lang/agda | .agda | dependent-types |
-| alloy | Alloy | registered | — | .als | relational-model |
+| alloy | Alloy | implemented | lang/alloy | .als | relational-model |
 | b-method | B Method | registered | — | .mch .imp | refinement |
 | boogie | Boogie | registered | — | .bpl | intermediate-verification |
 | coq | Coq / Rocq | implemented | lang/coq | .v | theorem-proving |
@@ -564,10 +565,11 @@ Reported, not resolved. `.ext — claimants`:
 | dedukti | Dedukti | registered | — | .dk | lambda-pi |
 | event-b | Event-B | registered | — | .bum .buc | refinement |
 | fstar | F* | implemented | lang/fstar | .fst .fstar | verified-programming |
+| frama-c | Frama-C | implemented | lang/frama-c | .frama-c | verified-programming |
 | hol-light | HOL Light | registered | — | — | theorem-proving |
 | idris | Idris | implemented | lang/idris2 | .idr .idris | dependent-types |
 | isabelle | Isabelle/HOL | implemented | lang/isabelle | .thy | theorem-proving |
-| k-framework | K Framework | registered | — | .k | semantics |
+| k-framework | K Framework | implemented | lang/k-framework | .k | semantics |
 | lambdapi | Lambdapi | registered | — | .lp | lambda-pi |
 | lean | Lean | implemented | lang/lean4 | .lean | theorem-proving |
 | liquid-haskell | Liquid Haskell | registered | — | — | refinement-types |
@@ -575,12 +577,13 @@ Reported, not resolved. `.ext — claimants`:
 | prism | PRISM | registered | — | .pm .smg | probabilistic-model |
 | promela | Promela | registered | — | .pml | model-checking |
 | pvs | PVS | registered | — | .pvs | theorem-proving |
+| smtlib | SMT-LIB | implemented | lang/smtlib | .smt2 | smt-solver |
 | smv | SMV | registered | — | .smv | model-checking |
-| spark | SPARK | registered | — | .ads .adb | verified-programming |
-| tla | TLA+ | registered | — | .tla | temporal-logic |
+| spark | SPARK | implemented | lang/spark | .spark .ads .adb | verified-programming |
+| tla | TLA+ | implemented | lang/tla | .tla | temporal-logic |
 | twelf | Twelf | registered | — | .elf | logical-framework |
 | viper | Viper | registered | — | .vpr | intermediate-verification |
-| why3 | Why3 | registered | — | .why .mlw | verified-programming |
+| why3 | Why3 | implemented | lang/why3 | .why .mlw | verified-programming |
 | z-notation | Z Notation | registered | — | .zed | specification |
 
 ### esoteric
