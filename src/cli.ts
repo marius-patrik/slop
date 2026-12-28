@@ -118,7 +118,7 @@ function list(): void {
   console.log("\nFrameworks/libs (name -> host language):");
   for (const f of base) console.log(`  ${f.name.padEnd(12)} ${f.id.padEnd(18)} ${f.lang}`);
 
-  console.log("\nFramework pair presets (import/call mappings):");
+  console.log("\nFramework pair presets (import/alias/call mappings):");
   for (const f of pairs) console.log(`  ${f.name.padEnd(24)} ${f.id}`);
   console.log("\nNo pair preset? Still translates the host language, API kept verbatim, reported T1.");
   console.log("Pair whose host language has no preset yet fails as unknown language (see docs/TRANSLATOR.md).");
