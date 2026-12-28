@@ -5562,7 +5562,7 @@ function shellArgExpr(word: string, known: Set<string>,
  * ((..)), batch set /a, Tcl expr). Bare names are variables here, unlike
  * shell command words. Throws on anything outside the subset. */
 function shellArithExpr(text: string): Expr {
-  const toks = text.match(/'[^']*'|"[^"]*"|\$\{?[A-Za-z_]\w*\}?|[A-Za-z_]\w*|\d+(?:\.\d+)?|==|!=|<=|>=|&&|\|\||[-+*\/%<>!()]/g) ?? [];
+  const toks = text.match(/'[^']*'|"[^"]*"|\$\{?[A-Za-z_]\w*\}?|[A-Za-z_]\w*|\d+(?:\.\d+)?|\*\*|<<|>>|==|!=|<=|>=|&&|\|\||[-+*\/%<>!()&|^~?:]/g) ?? [];
   if (toks.join(" ").replace(/\s/g, "") !== text.replace(/\s/g, ""))
     throw new Error(`outside arithmetic subset: ${text}`);
   let i = 0;
@@ -5571,7 +5571,8 @@ function shellArithExpr(text: string): Expr {
     const t = toks[i++];
     if (t === undefined) throw new Error("unexpected end");
     if (t === "(") { const e = or(); if (toks[i++] !== ")") throw new Error(")"); return e; }
-    if (t === "-" || t === "!") return { kind: "unary", op: t, expr: primary() };
+    if (t === "-" || t === "!" || t === "~")
+      return { kind: "unary", op: t, expr: primary() };
     if (/^\d/.test(t)) return t.includes(".")
       ? { kind: "float", value: parseFloat(t) } : { kind: "int", value: parseInt(t, 10) };
     if (t.startsWith("'") || t.startsWith('"'))
@@ -5588,12 +5589,27 @@ function shellArithExpr(text: string): Expr {
     }
     return l;
   };
-  const mul = () => level(primary, ["*", "/", "%"]);
+  const pow = () => level(primary, ["**"]);
+  const mul = () => level(pow, ["*", "/", "%"]);
   const add = () => level(mul, ["+", "-"]);
-  const cmp = () => level(add, ["==", "!=", "<", "<=", ">", ">="]);
-  const and = () => level(cmp, ["&&"]);
+  const shift = () => level(add, ["<<", ">>"]);
+  const cmp = () => level(shift, ["==", "!=", "<", "<=", ">", ">="]);
+  const bitAnd = () => level(cmp, ["&"]);
+  const bitXor = () => level(bitAnd, ["^"]);
+  const bitOr = () => level(bitXor, ["|"]);
+  const and = () => level(bitOr, ["&&"]);
   const or = () => level(and, ["||"]);
-  const e = or();
+  const ternary = (): Expr => {
+    const cond = or();
+    if (peek() === "?") {
+      i++;
+      const then = ternary();
+      if (toks[i++] !== ":") throw new Error("expected : in ternary");
+      return { kind: "ternary", cond, then, else: ternary() };
+    }
+    return cond;
+  };
+  const e = ternary();
   if (i !== toks.length) throw new Error(`trailing tokens in ${text}`);
   return e;
 }
@@ -5603,7 +5619,11 @@ function shellValueExpr(raw: string, lang: string, known: Set<string>,
     losses?: Losses): Expr {
   const t = raw.trim();
   const arith = /^\$\(\((.*)\)\)$/.exec(t);
-  if (arith) return shellArithExpr(arith[1]!);
+  if (arith) {
+    if (lang === "posix-shell" && arith[1]!.includes("**"))
+      losses?.t2(`${lang}/pow`, "** has no POSIX sh arithmetic form");
+    return shellArithExpr(arith[1]!);
+  }
   if (lang === "oil") {
     // YSH var/setvar/const take expressions: bare name = variable,
     // 'str'/"str" strings, operators are real operators.
@@ -5690,9 +5710,14 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
       }
       if (lang === "oil" && value && ["+", "-", "*", "/", "%"].includes(e.op))
         return `${exprToShell(e.left, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")} ${e.op} ${exprToShell(e.right, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")}`;
-      if (["+", "-", "*", "/", "%"].includes(e.op))
+      if (["+", "-", "*", "/", "%", "**", "<<", ">>", "&", "|", "^"].includes(e.op)) {
+        if (lang === "posix-shell" && e.op === "**") {
+          losses.t2(`${lang}/pow`, "** has no POSIX sh arithmetic form");
+          return '""';
+        }
         return `$(( ${exprToShell(e.left, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")} ` +
           `${e.op} ${exprToShell(e.right, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")} ))`;
+      }
       // test(1) operators: < > would be redirection inside [ ]
       const testOp = { "==": "=", "!=": "!=", "<": "-lt", "<=": "-le",
         ">": "-gt", ">=": "-ge" }[e.op];
@@ -5708,6 +5733,11 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
           e.else.value === "" && e.then.kind === "string")
         return `\${${e.cond.left.name}` +
           `${e.cond.right.kind === "null" ? "+" : ":+"}${e.then.value}}`;
+      if (lang !== "posix-shell" &&
+          e.then.kind !== "string" && e.else.kind !== "string")
+        return `$(( ${exprToShell(e.cond, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")} ? ` +
+          `${exprToShell(e.then, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")} : ` +
+          `${exprToShell(e.else, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")} ))`;
       losses.t2(`${lang}/expr`, "ternary has no shell value form in this subset");
       return '""';
     }
@@ -5746,6 +5776,7 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
       }
       if (e.callee.kind === "name" && e.callee.name === "len" &&
           e.args[0]?.kind === "name") {
+        if (lang === "posix-shell") return `\${#${e.args[0].name}}`;
         losses.t1(`${lang}/len-form`,
           "len emitted as ${#name[@]} (array length form)");
         return `\${#${e.args[0].name}[@]}`;
@@ -5782,6 +5813,9 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
       return '""';
     }
     case "member":
+      if (["length", "count"].includes(e.name) && e.object.kind === "name")
+        return lang === "posix-shell"
+          ? `\${#${e.object.name}}` : `\${#${e.object.name}[@]}`;
       losses.t2(`${lang}/expr`,
         "member access has no shell form; refused, not dropped to the object");
       return '""';
@@ -5865,15 +5899,25 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
           body, exported: true });
         continue;
       }
-      // function definitions: name() { / function name { / function name() {
-      if ((m = /^(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{\s*$/.exec(t)) ||
-          (m = /^function\s+([A-Za-z_][\w-]*)\s*\{\s*$/.exec(t))) {
-        const body = parseBlock([/^\}$/], new Set());
-        i++;
-        losses.t1(`${lang}/params`,
-          `parameters of ${m[1]} are positional ($1..) in ${lang}`);
+      // function definitions: name() { / function name { / one-line tail
+      if ((m = /^(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{\s*(.*)$/.exec(t)) ||
+          (m = /^function\s+([A-Za-z_][\w-]*)\s*\{\s*(.*)$/.exec(t))) {
+        const tail = (m[2] ?? "").trim();
+        if (tail && tail !== "}") ls.splice(i, 0, tail.replace(/\}$/, "").trim());
+        const body = tail.endsWith("}") && tail !== "}"
+          ? parseBlock([/^\}$/], new Set(), 1)
+          : parseBlock([/^\}$/], new Set());
+        if (!(tail.endsWith("}") && tail !== "}")) i++;
+        const maxArg = Math.max(0,
+          ...[...JSON.stringify(body).matchAll(/"arg(\d+)"/g)]
+            .map((x) => Number(x[1])));
+        if (maxArg)
+          losses.t1(`${lang}/params`,
+            `parameters of ${m[1]} are positional ($1..) in ${lang}`);
         decls.push({ kind: "fn", name: m[1]!.replace(/-/g, "_"),
-          params: [], body, exported: true });
+          params: Array.from({ length: maxArg },
+            (_, k) => ({ name: `arg${k + 1}` })),
+          body, exported: true });
         continue;
       }
       if (t === "do" || t === "then") continue; // segment-split header tail
@@ -6058,6 +6102,38 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
         losses.t2(`${lang}/${kw}`,
           `${kw} is native-only in this subset`);
         out.push({ kind: "native", source: t, lang });
+        continue;
+      }
+      // set -e / set -o pipefail: fail-fast flags, dropped but named T1
+      if (/^set\s+[-+][a-zA-Z]/.test(t) || /^set\s+-o\b/.test(t)) {
+        losses.t1(`${lang}/set`,
+          `shell option setting dropped, not modelled: ${t.slice(0, 60)}`);
+        continue;
+      }
+      // and-or chains: make && echo ok / cmd || exit 1
+      {
+        const bare = t.replace(/"[^"]*"|'[^']*'/g, "");
+        const ao = /\s(&&|\|\|)\s/.exec(bare);
+        if (ao && !/^(if|while|until)\b/.test(t) &&
+            !bare.includes("|", ao.index + ao[0].length)) {
+          const left = t.slice(0, ao.index).trim();
+          const right = t.slice(ao.index + ao[0].length).trim();
+          const cond = shellCond(left, lang, knownLocal, losses);
+          ls.splice(i, 0, right);
+          const thenBody = parseBlock([], knownLocal, 1);
+          losses.t1(`${lang}/and-or`,
+            `${ao[1]} chain lowered to a conditional; exit status is the truth value`);
+          out.push({ kind: "if",
+            cond: ao[1] === "&&" ? cond
+              : { kind: "unary", op: "!", expr: cond },
+            then: thenBody });
+          continue;
+        }
+      }
+      if ((m = /^exit(?:\s+(.*))?$/.exec(t))) {
+        out.push({ kind: "return",
+          ...(m[1] ? { value: shellArgExpr(shellWords(m[1])[0] ?? m[1],
+            knownLocal, lang, losses) } : {}) });
         continue;
       }
       // assignments: NAME=value / export NAME=value / local NAME=value /
@@ -6270,6 +6346,17 @@ function emitPosixFamily(decls: Decl[], lang: string,
           : [`${pad}return 0`];
       case "break": case "continue": return [`${pad}${s.kind}`];
       case "expr":
+        if (s.expr.kind === "call" && s.expr.callee.kind === "member" &&
+            ["push", "append"].includes(s.expr.callee.name) &&
+            s.expr.callee.object.kind === "name") {
+          if (lang === "posix-shell") {
+            losses.t2(`${lang}/array-append`,
+              "array append has no POSIX sh form");
+            return [`${pad}# slop T2 array-append`];
+          }
+          return [`${pad}${s.expr.callee.object.name}+=(${s.expr.args
+            .map((a) => exprToShell(a, lang, losses)).join(" ")})`];
+        }
         if (s.expr.kind === "call" && s.expr.callee.kind === "name" &&
             (s.expr.callee.name === "main" || s.expr.callee.name === "_main"))
           return []; // main body is inlined at top level
