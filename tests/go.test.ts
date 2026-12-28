@@ -207,7 +207,7 @@ describe("losses", () => {
     "",
   ].join("\n");
 
-  test("goroutine/channel/defer are T2 and refuse by default", () => {
+  test("goroutine/channel are T2 and refuse by default (defer now lowered)", () => {
     expect(() => translate(native, "go", "typescript")).toThrow(/refused/);
   });
 
@@ -217,7 +217,7 @@ describe("losses", () => {
     const constructs = report.entries.filter((e) => e.tier === "T2").map((e) => e.construct);
     expect(constructs).toContain("go/goroutine");
     expect(constructs).toContain("go/channel");
-    expect(constructs).toContain("go/defer");
+    expect(constructs).not.toContain("go/defer"); // defer -> try/finally (megacook2-deepen)
   });
 
   test("pointer is T1, bridged as option", () => {

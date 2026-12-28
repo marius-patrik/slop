@@ -550,6 +550,7 @@ function expr(e: Expr, ctx: Ctx): string {
     case "array": return `[${e.items.map(self).join(", ")}]`;
     case "map":
       return `{${e.entries.map(({ key, value }) => `${self(key)} => ${self(value)}`).join(", ")}}`;
+    case "ternary": return `((${self(e.cond)}) ? (${self(e.then)}) : (${self(e.else)}))`;
     case "binary": {
       if (e.op === "+" && (isStr(e.left, ctx) || isStr(e.right, ctx)))
         return `(${self(e.left)} . ${self(e.right)})`;

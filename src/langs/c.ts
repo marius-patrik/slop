@@ -2072,6 +2072,7 @@ function exprC(e: Expr, ec: ECtx): string {
       return `std::map<${cType(k, true, l)}, ${cType(v, true, l)}>{${e.entries
         .map(({ key, value }) => `{${self(key)}, ${self(value)}}`).join(", ")}}`;
     }
+    case "ternary": return `(${self(e.cond)} ? ${self(e.then)} : ${self(e.else)})`;
     case "binary": {
       if (e.op === "?:") {
         const r = e.right as Extract<Expr, { kind: "binary" }>;

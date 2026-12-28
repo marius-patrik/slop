@@ -94,7 +94,7 @@ const constructs = (r: { report: { entries: { construct: string }[] } }) =>
   r.report.entries.map((e) => e.construct);
 
 describe("registry", () => {
-  test("37 new presets resolve; taxonomy agrees; MIDI stays registered", () => {
+  test("37 new presets resolve; taxonomy agrees; MIDI now implemented", () => {
     const ids = listPresets().map((p) => p.id);
     for (const lang of Object.keys(SAMPLES)) {
       expect(ids, lang).toContain(`lang/${lang}`);
@@ -103,10 +103,10 @@ describe("registry", () => {
       expect(lookupTaxonomy(lang)?.preset, lang).toBe(`lang/${lang}`);
     }
     expect(Object.keys(SAMPLES).length).toBe(37);
-    // MIDI is binary; the text preset surface refuses by registration,
-    // not by pretending hex/base64 is MIDI.
-    expect(lookupTaxonomy("midi")?.status).toBe("registered");
-    expect(() => getPreset("midi")).toThrow(/unknown language/);
+    // MIDI is binary; megacook2 shipped a real SMF codec (base64 surface,
+    // T1-reported), so it is implemented, not registered.
+    expect(lookupTaxonomy("midi")?.status).toBe("implemented");
+    expect(getPreset("midi").id).toBe("lang/midi");
   });
 });
 

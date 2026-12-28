@@ -157,14 +157,11 @@ def show(n: int):
 });
 
 describe("T2 refusal / loss (never crash)", () => {
-  test("match refused with rust/match entry", () => {
+  test("literal match lowers to python (megacook2-deepen), not refused", () => {
     const r = tryTranslate(
       "fn f(x: i64) -> i64 { match x { 0 => 1, _ => 2 } }", "rust", "python");
-    expect("refused" in r && r.refused).toBe(true);
-    if ("refused" in r) {
-      expect(r.report.tier).toBe("T2");
-      expect(r.report.entries.some((e) => e.tier === "T2" && e.construct === "rust/match")).toBe(true);
-    }
+    expect("refused" in r && r.refused).toBe(false);
+    if (!("refused" in r)) expect(r.code).toContain("def f");
   });
 
   test("async fn + spawn + unsafe are T2; allowLossy emits with report", () => {
