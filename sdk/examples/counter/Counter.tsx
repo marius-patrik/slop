@@ -31,7 +31,7 @@ export const Counter = defineComponent({
     accent: { type: "string", default: "#a3a3a3", description: "Accent color (CSS)" },
   },
 
-  initialState: ({ props }: any) => ({ count: props?.initial ?? 0 }),
+  initialState: (props: any) => ({ count: props?.initial ?? 0 }),
 
   // Action run ctx is { state, params } where params are the action's
   // own params (defaults merged by the runtime). That is why the amount
@@ -94,13 +94,11 @@ export const Counter = defineComponent({
   tests: [
     {
       name: "increment twice",
-      steps: [{ action: "increment" }, { action: "increment" }],
-      expectState: { count: 2 },
+      steps: [{ action: "increment" }, { action: "increment", expectState: { count: 2 } }],
     },
     {
       name: "add then reset",
-      steps: [{ action: "add", params: { amount: 5 } }, { action: "reset" }],
-      expectState: { count: 0 },
+      steps: [{ action: "add", params: { amount: 5 }, expectState: { count: 5 } }, { action: "reset", expectState: { count: 0 } }],
     },
   ],
 });

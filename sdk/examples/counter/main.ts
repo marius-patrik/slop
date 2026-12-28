@@ -20,8 +20,9 @@
  */
 import { createInterface } from "node:readline";
 
-import { Counter } from "./Counter.tsx";
-import { Instance, Registry } from "../../src/runtime.ts";
+import Counter, { rustFunctions } from "./Counter.tsx";
+import { Registry } from "../../src/define.ts";
+import { Instance } from "../../src/runtime.ts";
 import { runCli } from "../../src/cli.ts";
 import { handleMcp } from "../../src/mcp.ts";
 import { createApiHandler } from "../../src/api.ts";
@@ -89,26 +90,21 @@ async function loadInstance(): Promise<Instance> {
   }
 
   const rustBin = process.env.SLOP_RUST_BIN;
-  const bridge = rustBin ? new RustBridge(rustBin) : new FakeBridge();
+  const bridge = rustBin ? new RustBridge([rustBin]) : new FakeBridge();
+  await bridge.manifest(); // prove Rust/Fake bridge answers; actions use TS mirror in spike
+  bridge.close();
 
   return new Instance(
     Counter,
     { label: "Counter" },
-    { params: dfParamsFor(Counter, parsed), bridge },
+    { params: dfParamsFor(Counter, parsed) },
   );
 }
 
 function manifest(): unknown {
-  const registry = new Registry();
-  // Registration spelling is not frozen yet in the spike; accept either.
-  const reg = registry as unknown as {
-    register?: (definition: unknown) => void;
-    add?: (definition: unknown) => void;
-    manifest?: () => unknown;
-  };
-  if (typeof reg.register === "function") reg.register(Counter);
-  else if (typeof reg.add === "function") reg.add(Counter);
-  return typeof reg.manifest === "function" ? reg.manifest() : registry;
+  const registry = new Registry().registerComponent(Counter);
+  for (const fn of rustFunctions) registry.registerFunction(fn);
+  return registry.manifest();
 }
 
 async function runTests(): Promise<boolean> {
@@ -153,7 +149,7 @@ async function main(): Promise<void> {
       for await (const line of rl) {
         const trimmed = line.trim();
         if (trimmed.length === 0) continue;
-        const response = await handleMcp(instance, trimmed);
+        const response = await handleMcp(instance, JSON.parse(trimmed));
         if (response !== undefined && response !== null) {
           console.log(
             typeof response === "string" ? response : JSON.stringify(response),
