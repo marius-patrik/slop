@@ -1595,6 +1595,56 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
         return { nodes: [{ kind: "image", src: latexUnescape(file.inner), alt: "" }],
           end: file.end };
       }
+      if ((m = /^\\verb\*?(.)/.exec(rest))) {
+        const delim = m[1]!;
+        const end = rest.indexOf(delim, m[0].length);
+        if (end > 0)
+          return { nodes: [{ kind: "code",
+            text: rest.slice(m[0].length, end) }], end: pos + end + 1 };
+      }
+      if ((m = /^\\label\s*/.exec(rest))) {
+        const b = brace(src, pos + m[0].length);
+        if (b) {
+          losses.t1("latex/label",
+            `\\label{${b.inner}} anchor dropped (no document-IR equivalent)`);
+          return { nodes: [], end: b.end };
+        }
+      }
+      if ((m = /^\\(ref|eqref|pageref|autoref|cref|Cref)\s*/.exec(rest))) {
+        const b = brace(src, pos + m[0].length);
+        if (b) {
+          losses.t1(`latex/${m[1]}`,
+            `\\${m[1]}{${b.inner}} bridged as link to #${b.inner}`);
+          return { nodes: [{ kind: "link", href: `#${b.inner}`,
+            children: [{ kind: "text", text: b.inner }] }], end: b.end };
+        }
+      }
+      if ((m = /^\\caption(\[[^\]]*\])?\s*/.exec(rest))) {
+        const b = brace(src, pos + m[0].length);
+        if (b) return { nodes: parse(b.inner), end: b.end };
+      }
+      if ((m = /^\\(textcolor|colorbox|fcolorbox)\s*/.exec(rest))) {
+        let cur = pos + m[0].length;
+        let b = brace(src, cur);
+        while (b && src[b.end] === "{") { cur = b.end; b = brace(src, cur); }
+        if (b) {
+          losses.t1(`latex/${m[1]}`, `\\${m[1]} colour dropped`);
+          return { nodes: parse(b.inner), end: b.end };
+        }
+      }
+      if ((m = /^\\(fbox|mbox|enquote|textsuperscript|textsubscript)\s*/.exec(rest))) {
+        const b = brace(src, pos + m[0].length);
+        if (b) {
+          if (m[1] === "textsuperscript" || m[1] === "textsubscript")
+            losses.t1(`latex/${m[1]}`,
+              `\\${m[1]} flattened to plain text`);
+          const inner = parse(b.inner);
+          return { nodes: m[1] === "enquote"
+            ? [{ kind: "text", text: "\u201c" }, ...inner,
+               { kind: "text", text: "\u201d" }]
+            : inner, end: b.end };
+        }
+      }
       if ((m = /^\\footnote\s*/.exec(rest))) {
         const b = brace(src, pos + m[0].length);
         if (!b) return null;
@@ -1711,13 +1761,18 @@ function latexBlocks(src: string, losses: Losses, footnoteDefs: DocBlock[]): Doc
       blocks.push(meta ? { kind: "meta", entries: meta } : { kind: "comment", text });
       i++; continue;
     }
-    if ((m = /^\\(part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?\s*/.exec(trimmed))) {
+    if ((m = /^\\(part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?\s*(\[[^\]]*\])?\s*/.exec(trimmed))) {
       flushPara();
       const b = brace(trimmed, m[0].length);
       if (m[1] === "part" || m[1] === "chapter")
         losses.t1(`latex/${m[1]}`, `\\${m[1]} bridged as level-1 heading`);
+      if (m[2])
+        losses.t1("latex/heading-short",
+          `short heading ${m[2]} dropped`);
       blocks.push({ kind: "heading", level: LATEX_SECTIONS[m[1]!]!,
         children: latexInlines(b?.inner ?? "", losses, footnoteDefs) });
+      const remainder = b ? trimmed.slice(b.end).trim() : "";
+      if (remainder) para.push(remainder);
       i++; continue;
     }
     if (/^\\(maketitle|tableofcontents|newpage|clearpage|pagebreak)\b/.test(trimmed)) {
@@ -1754,7 +1809,8 @@ function latexBlocks(src: string, losses: Losses, footnoteDefs: DocBlock[]): Doc
           break;
         }
         case "equation": case "displaymath": case "align": case "gather":
-          if (env === "align" || env === "gather")
+        case "multline": case "eqnarray": case "flalign": case "alignat":
+          if (!["equation", "displaymath"].includes(env))
             losses.t1(`latex/${env}`, `${env} bridged as display math`);
           blocks.push({ kind: "math", tex: inner.trim() });
           break;
@@ -1762,19 +1818,19 @@ function latexBlocks(src: string, losses: Losses, footnoteDefs: DocBlock[]): Doc
           blocks.push({ kind: "meta", entries: {
             abstract: plainText(latexInlines(inner.replace(/\n/g, " "), losses, footnoteDefs)) } });
           break;
-        case "figure": case "table": case "center": {
+        case "figure": case "table": {
           const innerBlocks = latexBlocks(inner, losses, footnoteDefs);
           // \caption{...} lines become raw/para; convert caption to para
           blocks.push(...innerBlocks.map((b) => {
             if (b.kind === "raw" && b.source.startsWith("\\caption")) {
-              const cb = brace(b.source, "\\caption".length);
+              const optM = /^\\caption(\[[^\]]*\])?\s*/.exec(b.source);
+              const cb = brace(b.source, optM?.[0].length ?? "\\caption".length);
               return { kind: "para" as const,
                 children: latexInlines(cb?.inner ?? "", losses, footnoteDefs) };
             }
             return b;
           }));
-          if (env !== "center")
-            losses.t1(`latex/${env}`, `${env} float bridged as its content in place`);
+          losses.t1(`latex/${env}`, `${env} float bridged as its content in place`);
           break;
         }
         case "tabular": case "longtable":
@@ -1783,6 +1839,24 @@ function latexBlocks(src: string, losses: Losses, footnoteDefs: DocBlock[]): Doc
         case "document":
           blocks.push(...latexBlocks(inner, losses, footnoteDefs));
           break;
+        case "minipage": case "flushleft": case "flushright":
+        case "framed": case "mdframed": case "tcolorbox": case "adjustbox":
+        case "landscape": case "appendices": case "center":
+          losses.t1(`latex/${env}`,
+            `${env} environment bridged as its content blocks`);
+          blocks.push(...latexBlocks(inner, losses, footnoteDefs));
+          break;
+        case "thebibliography": {
+          const items: DocListItem[] = [];
+          for (const part of inner.split(/\\bibitem(?:\[[^\]]*\])?\s*\{[^}]*\}/).slice(1)) {
+            const text = part.trim();
+            if (text) items.push({ blocks: latexBlocks(text, losses, footnoteDefs) });
+          }
+          losses.t1("latex/thebibliography",
+            "bibliography bridged as ordered list; citation keys dropped");
+          blocks.push({ kind: "list", ordered: true, items });
+          break;
+        }
         default:
           blocks.push({ kind: "raw", lang: "latex",
             source: `\\begin{${m[1]}}${rest}\n${inner}\n\\end{${m[1]}}` });
@@ -1870,10 +1944,24 @@ function latexTable(colsSpec: string, inner: string,
   const headerAfterFirst = rawRows.length > 1 &&
     /^\\(midrule|hline)/.test(rawRows[1]!);
   rawRows.forEach((raw, idx) => {
-    const cleaned = raw.replace(/\\(hline|toprule|midrule|bottomrule)/g, "").trim();
+    const cleaned = raw
+      .replace(/\\(hline|toprule|midrule|bottomrule)/g, "")
+      .replace(/\\(cmidrule|cline)(\([^)]*\))?\{[^}]*\}/g, "")
+      .replace(/\\(rowcolor|cellcolor)(\[[^\]]*\])?\{[^}]*\}/g, "")
+      .trim();
     if (!cleaned) return;
-    const cells = cleaned.split(/(?<!\\)&/)
-      .map((c) => latexInlines(c.trim(), losses, footnoteDefs));
+    const cells: DocInline[][] = [];
+    for (const c of cleaned.split(/(?<!\\)&/)) {
+      const spanM = /^\s*\\(multicolumn|multirow)\s*\{(\d+)\}\s*(\{[^}]*\})?\s*/.exec(c);
+      if (spanM) {
+        const b = brace(c, spanM[0].length);
+        const span = Math.max(1, parseInt(spanM[2]!, 10) || 1);
+        losses.t1(`latex/${spanM[1]}`,
+          `\\${spanM[1]}{${span}} bridged with empty filler cells`);
+        cells.push(latexInlines(b?.inner ?? "", losses, footnoteDefs));
+        for (let k = 1; k < span; k++) cells.push([]);
+      } else cells.push(latexInlines(c.trim(), losses, footnoteDefs));
+    }
     if (idx === 0 && headerAfterFirst) header = cells;
     else rows.push(cells);
   });
