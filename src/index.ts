@@ -6,3 +6,6 @@ export * from "./frameworks";
 export * from "./spec";
 export * from "./verify";
 export * from "./corpus";
+export * from "./project";
+export * from "./zip";
+export * from "./github";

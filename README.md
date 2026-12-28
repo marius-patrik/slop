@@ -28,14 +28,17 @@ bun src/cli.ts translate --from python --to go - < examples/add.py
 bun src/cli.ts framework --from express --to fastify app.ts
 bun src/cli.ts verify --from python --to rust examples/add.py
 bun src/cli.ts corpus            # fixed programs x every target language
-bun test   # 325 pass, 24 languages
+bun src/cli.ts translate --to rust ./myproject --out ./myproject-rs  # folder
+bun src/cli.ts translate --to go app.zip --out app-go.zip            # zip
+bun src/cli.ts translate --to python owner/repo --out ./repo-py      # public GitHub repo
+bun test   # 441 pass
 ```
 
 API: `translate(src, from, to)`, `tryTranslate`, `translateFramework`,
 `getAliasMap` / `applyAliasMap`,
 `definePreset` (hand), `presetFromSpec` (new language as data),
 `verifyTranslation`, `compileCheck`, `runCorpus`. Docs: [TRANSLATOR](docs/TRANSLATOR.md),
-[VERIFY](docs/VERIFY.md),
+[VERIFY](docs/VERIFY.md), [PROJECTS](docs/PROJECTS.md),
 [ADDING-A-LANGUAGE](docs/ADDING-A-LANGUAGE.md). Honest limit: subset
 translators, not full compilers — unsupported constructs refuse (T2)
 instead of emitting wrong code.
