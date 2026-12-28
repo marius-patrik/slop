@@ -22,8 +22,10 @@ import { Losses } from "../loss";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
 import { lex, Parser } from "../parse";
 import {
-  BraceParser, makeExpr, makeOnce, nativeDecl, noStrings, parseExprStr,
-  runScans, scanEmit, splitTop, stripComments, takeBraced, topIndex, trim,
+  BraceParser, expandCompoundAssign, lowerNestedDecls,
+  makeExpr, makeOnce, nativeDecl, noStrings, parseExprStr,
+  runScans, scanEmit, splitTop, stripComments, stubUnsupported, takeBraced,
+  topIndex, trim,
   type LiftCfg, type Once, type Scan,
 } from "./megacook-shared";
 
@@ -71,7 +73,8 @@ function matchParen(src: string, i: number): number {
 }
 /** Word-boundary scan outside strings; returns [word, index] pairs. */
 function words(src: string): [string, number][] {
-  const clean = noStrings(src);
+  const clean = src.replace(/"(?:\\.|[^"\\])*"/g,
+    (m) => '"' + " ".repeat(Math.max(0, m.length - 2)) + '"');
   const out: [string, number][] = [];
   for (const m of clean.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g))
     out.push([m[0], m.index!]);
@@ -396,7 +399,7 @@ function sciStmt(cfg: SciCfg, losses: Losses, help: SciHelp, src: string,
         value: aug[3] ? expr(aug[3]) : intE(1) }], rest];
   }
   // assignment: name/index/member assign-op expr (top-level)
-  const assignOps = cfg.assign === ":=" ? [":="] : ["=", ":="];
+  const assignOps = [...new Set([cfg.assign, "=", ":="])];
   for (const op of assignOps) {
     const idx = topIndex(chunk, op);
     if (idx > 0 && !(op === "=" && (chunk[idx + 1] === "=" || "<>!".includes(chunk[idx - 1] ?? "")))) {
@@ -630,7 +633,13 @@ function sciPreset(cfg: SciCfg): LanguagePreset {
     lift(source) {
       const losses = new Losses();
       const once = makeOnce(losses);
-      let src = stripComments(source, cfg.line, cfg.block);
+      // "*" is a comment only at line start in GAMS/SAS/SPSS/Stata;
+      // elsewhere it is multiplication and must survive
+      let src = cfg.line.includes("*")
+        ? stripComments(source.split("\n").map((l) =>
+            /^\s*\*/.test(l) ? "" : l).join("\n"),
+            cfg.line.filter((c) => c !== "*"), cfg.block)
+        : stripComments(source, cfg.line, cfg.block);
       runScans(src, cfg.scans, once);
       const help: SciHelp = {
         cfg, losses, once, expr: sciExpr(cfg, losses),
@@ -680,8 +689,17 @@ function sciPreset(cfg: SciCfg): LanguagePreset {
       if (main.length) decls.push({ kind: "fn", name: "_main", params: [], body: main });
       return { module: { decls }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
+      // nested decls -> ordinal consts / array-repr ctor fns; unsupported
+      // lambda/map stubbed parseably (T2 declared, never emitted raw)
+      const nested = lowerNestedDecls(module0, cfg.id, losses, {
+        repr: cfg.fnEmit ? "array" : "none",
+        struct: !!cfg.fnEmit, class: !!cfg.fnEmit });
+      const module = expandCompoundAssign(stubUnsupported(nested, cfg.id,
+        losses, { lambda: cfg.caps?.lambda ?? false,
+          map: cfg.caps?.map ?? false,
+          placeholder: { kind: "int", value: 0 } }), { all: true });
       scanEmit(module, { lang: cfg.id, string: true, float: true,
         map: cfg.caps?.map ?? false, lambda: cfg.caps?.lambda ?? false,
         null: cfg.caps?.null ?? true, noStmts: ["try", "throw"] }, losses);
@@ -832,6 +850,20 @@ export const axiom = sciPreset({
   preLift: chainPre(
     (src, h) => { // drop signature lines (T1 scanned above)
       return [[], src.replace(/^\s*[A-Za-z_]\w*\s*:\s*\([^\n]*$/gm, "")];
+    },
+    (src, h) => { // indented multi-statement fn
+      const decls: Decl[] = []; const lines = src.split("\n");
+      const out: string[] = [];
+      for (let i = 0; i < lines.length; i++) {
+        const m = lines[i]!.match(/^([A-Za-z_]\w*)\(([^)]*)\)\s*==\s*$/);
+        if (!m) { out.push(lines[i]!); continue; }
+        const body: string[] = [];
+        while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1]!))
+          body.push(lines[++i]!.trim());
+        decls.push({ kind: "fn", name: m[1]!, params: h.params(m[2]!),
+          body: h.stmts(body.join("\n")) });
+      }
+      return [decls, out.join("\n")];
     },
     extractExprFns(/^\s*([A-Za-z_]\w*)\(([^)]*)\)\s*==\s*(.+)$/m),
   ),
@@ -1105,8 +1137,14 @@ export const ox = sciPreset({
       if (!m || m.index === undefined) break;
       const braceAt = m.index + m[0].length - 1;
       const [inner, after] = takeBraced(rest.slice(braceAt));
-      const bp = new BraceParser(inner, { lang: "ox", types: SCI_TYPES,
-        letKws: ["decl"], liftCalls: { println: "print", print: "print" },
+      let innerM = inner, prevM = "";
+      while (prevM !== innerM) { // matrix [1,2;3,4] -> nested array
+        prevM = innerM;
+        innerM = innerM.replace(/\[([^\[\]]*);([^\[\]]*)\]/g, "[[$1],[$2]]");
+      }
+      const bp = new BraceParser(innerM, { lang: "ox", types: SCI_TYPES,
+        letKws: ["decl"], powCaret: true,
+        liftCalls: { println: "print", print: "print" },
         keywords: { TRUE: { kind: "bool", value: true }, FALSE: { kind: "bool", value: false } } },
         h.losses);
       const body = bp.stmts();
@@ -1380,7 +1418,7 @@ export const singular = sciPreset({
       const braceAt = m.index + m[0].length - 1;
       const [inner, after] = takeBraced(rest.slice(braceAt));
       const bp = new BraceParser(inner, { lang: "singular", types: SCI_TYPES,
-        typeFirst: true, liftCalls: { print: "print" },
+        typeFirst: true, powCaret: true, liftCalls: { print: "print" },
         keywords: { true: { kind: "bool", value: true }, false: { kind: "bool", value: false } } },
         h.losses);
       decls.push({ kind: "fn", name: m[1]!,
@@ -1478,6 +1516,8 @@ function braceFnPreset(opts: {
   liftCfg: LiftCfg; scans: Scan[]; comment: string;
   caps?: { float?: boolean; string?: boolean; null?: boolean };
   mainEmit?: (body: string) => string;
+  constEmit?: (name: string, value: string) => string;
+  topLevelMain?: boolean;
 }): LanguagePreset {
   return definePreset({
     schema: "slop.preset/1", id: `lang/${opts.id}`, name: opts.name,
@@ -1488,6 +1528,14 @@ function braceFnPreset(opts: {
       let src = stripComments(source, ["//"], [["/*", "*/"]]);
       runScans(src, opts.scans, once);
       const decls: Decl[] = [];
+      if (opts.constEmit) {
+        src = src.replace(/^const\s+([A-Za-z_]\w*)\s*=\s*([^;]+);/gm,
+          (_m, n: string, v: string) => {
+            decls.push({ kind: "const", name: n,
+              value: parseExprStr(v, opts.liftCfg, losses) });
+            return "";
+          });
+      }
       for (;;) {
         const m = src.match(opts.headerRe);
         if (!m || m.index === undefined) break;
@@ -1508,22 +1556,41 @@ function braceFnPreset(opts: {
         src = (src.slice(0, m.index) + "\n" + after).trim();
       }
       const rest = trim(src.replace(/^[;}\s]+|[;}\s]+$/g, ""));
-      if (rest) {
+      if (rest && opts.topLevelMain) {
+        try {
+          const bp = new BraceParser(rest, opts.liftCfg, losses);
+          decls.push({ kind: "fn", name: "_main", params: [], body: bp.stmts() });
+        } catch {
+          once("T2", `${opts.id}/toplevel`,
+            `top-level construct not in subset: ${rest.slice(0, 60)}`);
+          decls.push(nativeDecl(losses, opts.id, "toplevel", rest,
+            "top-level construct not in subset"));
+        }
+      } else if (rest) {
         once("T2", `${opts.id}/toplevel`, `top-level construct not in subset: ${rest.slice(0, 60)}`);
         decls.push(nativeDecl(losses, opts.id, "toplevel", rest,
           "top-level construct not in subset"));
       }
       return { module: { decls }, losses };
     },
-    emit(module) {
+    emit(module0) {
       const losses = new Losses();
+      const nested = lowerNestedDecls(module0, opts.id, losses, {
+        repr: "array", enum: !!opts.constEmit });
+      const module = expandCompoundAssign(stubUnsupported(nested, opts.id,
+        losses, { lambda: false, map: false,
+          placeholder: { kind: "int", value: 0 } }), { all: true });
       scanEmit(module, { lang: opts.id, string: opts.caps?.string ?? true,
         float: opts.caps?.float ?? false,
         map: false, lambda: false, null: opts.caps?.null ?? false,
         noStmts: ["try", "throw"] }, losses);
       const parts: string[] = [];
       for (const d of module.decls) {
-        if (d.kind === "fn") {
+        if (d.kind === "const" && opts.constEmit) {
+          parts.push(opts.constEmit(d.name,
+            makeExpr({ trueLit: "true", falseLit: "false",
+              nullLit: "null" })(d.value)));
+        } else if (d.kind === "fn") {
           const body = opts.stmtEmit(d.body, losses);
           parts.push(d.name === "_main" || d.name === "main"
             ? (opts.mainEmit ? opts.mainEmit(body) : opts.fnEmit({ ...d, name: "main" }, body))
@@ -1621,7 +1688,7 @@ export const aiken = braceFnPreset({
     lang: "aiken", loops: "none",
     ret: (v) => v ? `${v};` : "" }),
   liftCfg: { lang: "aiken", types: { Int: T.int, Bool: T.bool, ByteArray: T.string },
-    letKws: ["let"], tailReturn: true,
+    letKws: ["let"], tailReturn: true, powCaret: true,
     keywords: { True: { kind: "bool", value: true }, False: { kind: "bool", value: false },
       true: { kind: "bool", value: true }, false: { kind: "bool", value: false } } },
   scans: [
@@ -1631,10 +1698,11 @@ export const aiken = braceFnPreset({
     [/\buse\s+[a-z_]+\//, "T1", "aiken/use", "module import bridged away; names kept unqualified"],
   ],
   comment: "//",
+  constEmit: (n, v) => `const ${n} = ${v};`,
 });
 const yulExpr = (e: Expr): string => {
   const binops: Record<string, string> = { "+": "add", "-": "sub", "*": "mul",
-    "/": "div", "%": "mod", "<": "lt", ">": "gt", "==": "eq", "&&": "and", "||": "or" };
+    "/": "div", "%": "mod", "**": "exp", "<": "lt", ">": "gt", "==": "eq", "&&": "and", "||": "or" };
   if (e.kind === "binary" && binops[e.op])
     return `${binops[e.op]}(${yulExpr(e.left)}, ${yulExpr(e.right)})`;
   if (e.kind === "unary") return `not(${yulExpr(e.expr)})`;
@@ -1660,7 +1728,7 @@ export const yul = braceFnPreset({
       // builtin add(a,b)/sub/mul/div/mod/lt/gt/eq -> binary; state ops T2
       const t = p.peek();
       const binops: Record<string, string> = { add: "+", sub: "-", mul: "*",
-        div: "/", mod: "%", lt: "<", gt: ">", eq: "==", and: "&&", or: "||" };
+        div: "/", mod: "%", exp: "**", lt: "<", gt: ">", eq: "==", and: "&&", or: "||" };
       if (t.kind === "ident" && p.peek(1).value === "(") {
         if (["sstore", "sload", "mstore", "mload", "call", "delegatecall",
              "create", "selfdestruct", "log0", "return", "revert"].includes(t.value)) {
@@ -1668,6 +1736,16 @@ export const yul = braceFnPreset({
           return null;
         }
         if (binops[t.value]) {
+          // only a builtin when parens hold two args: add(x)(1) is a
+          // call of a call result, not the builtin
+          let depth = 0, commas = 0, isBuiltin = false;
+          for (let k = p.pos + 1; k < p.toks.length; k++) {
+            const v = p.toks[k]!.value;
+            if (v === "(") depth++;
+            else if (v === ")") { if (--depth === 0) { isBuiltin = commas >= 1; break; } }
+            else if (v === "," && depth === 1) commas++;
+          }
+          if (!isBuiltin) return null;
           p.next(); p.expect("(");
           const l = p.parseExpr(); p.expect(","); const r = p.parseExpr(); p.expect(")");
           return binE(binops[t.value]!, l, r);
@@ -1783,7 +1861,7 @@ function foldStack(ops: { op: string; arg?: string }[],
       const r = stack.pop(), l = stack.pop();
       if (!l || !r) { once("T2", `${id}/stack-underflow`, `${op} with empty stack`); continue; }
       stack.push(binE(binops[op]!, l, r));
-    } else if (op === "dup" || op === "DUP") {
+    } else if (op === "dup" || op === "DUP" || op === "dup1") {
       if (stack.length) stack.push(stack[stack.length - 1]!);
     } else if (op === "swap" || op === "SWAP") {
       const a = stack.pop(), b = stack.pop();
@@ -1852,16 +1930,21 @@ export const michelson = stackPreset({
     [/\bIF\b|\bLOOP\b|\bITER\b/, "T2", "michelson/control", "Michelson control flow not in subset"],
   ],
   lift(src, losses) {
-    const codeM = src.match(/code\s*\{([\s\S]*)\}\s*$/);
-    const inner = codeM ? codeM[1]! : src.replace(/^\s*\{|\}\s*$/g, "");
-    const ops = inner.split(";").map(trim).filter(Boolean).map((t) => {
-      const pm = t.match(/^PUSH\s+\w+\s+(.+)$/);
-      return pm ? { op: "push", arg: pm[1]! } : { op: t.split(/\s+/)[0]! };
+    const blocks = [...src.matchAll(/code\s*\{([\s\S]*?)\}/g)]
+      .map((m) => m[1]!);
+    const inners = blocks.length ? blocks
+      : [src.replace(/^\s*\{|\}\s*$/g, "")];
+    return inners.map((inner, k) => {
+      const ops = inner.split(";").map(trim).filter(Boolean).map((t) => {
+        const pm = t.match(/^PUSH\s+\w+\s+(.+)$/);
+        return pm ? { op: "push", arg: pm[1]! } : { op: t.split(/\s+/)[0]! };
+      });
+      const body = foldStack(ops, { ADD: "+", SUB: "-", MUL: "*", EDIV: "/" },
+        "michelson", losses, (a) => /^-?\d+$/.test(a) ? intE(parseInt(a))
+          : { kind: "string", value: a.replace(/^"|"$/g, "") });
+      return { kind: "fn" as const, name: k ? `main_${k}` : "main",
+        params: [], body };
     });
-    const body = foldStack(ops, { ADD: "+", SUB: "-", MUL: "*", EDIV: "/" },
-      "michelson", losses, (a) => /^-?\d+$/.test(a) ? intE(parseInt(a))
-        : { kind: "string", value: a.replace(/^"|"$/g, "") });
-    return [{ kind: "fn", name: "main", params: [], body }];
   },
 });
 export const spirV = definePreset({
@@ -2051,8 +2134,12 @@ export const scilla = definePreset({
         "no Scilla let/transition in subset"));
     return { module: { decls }, losses };
   },
-  emit(module) {
+  emit(module0) {
     const losses = new Losses();
+    const module = expandCompoundAssign(stubUnsupported(
+      lowerNestedDecls(module0, "scilla", losses, { repr: "array" }),
+      "scilla", losses, { lambda: false, map: false,
+        placeholder: { kind: "int", value: 0 } }), { all: true });
     scanEmit(module, { lang: "scilla", string: true, float: false,
       map: false, lambda: false, null: false }, losses);
     const ex = (e: Expr, operand = false): string => {
@@ -2072,6 +2159,10 @@ export const scilla = definePreset({
     const parts: string[] = [];
     for (const d of module.decls) {
       if (d.kind === "comment") continue;
+      if (d.kind === "const") {
+        parts.push(`let ${d.name} = ${ex(d.value)}`);
+        continue;
+      }
       if (d.kind !== "fn") {
         losses.t2(`scilla/${d.kind}`, `${d.kind} declaration has no Scilla form in this subset`);
         continue;
@@ -2604,6 +2695,7 @@ export const squirrel = braceFnPreset({
     lang: "squirrel", loops: "squirrel",
     ret: (v) => `return ${v ?? ""};`.replace(" ;", ";") }),
   liftCfg: { lang: "squirrel", types: {}, letKws: ["local"],
+    powCaret: true,
     keywords: { true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
       null: { kind: "null" } },
     liftCalls: { print: "print" } },
@@ -2615,6 +2707,8 @@ export const squirrel = braceFnPreset({
   comment: "//",
   caps: { float: true, string: true, null: true },
   mainEmit: (body) => body,
+  constEmit: (n, v) => `const ${n} = ${v};`,
+  topLevelMain: true,
 });
 export const sciGamePresets: LanguagePreset[] = [
   ampl, axiom, gams, gap, gauss, magma, maple, maxima, minizinc, opl, ox,
