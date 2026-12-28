@@ -3,14 +3,15 @@
 // schema), unknown component/action, and error codes are identical on
 // every surface. Surfaces only translate transport <-> {component,
 // action, input}; they never re-implement action logic or validation.
-import { Instance, type ComponentDef, type FunctionHost } from "../core.ts";
-import { SchemaError, toJsonSchema, type Schema } from "../schema.ts";
+import { Instance, CapabilityError, type ComponentDef, type FunctionHost } from "../core.ts";
+import { SchemaError, toJsonSchema, validate, type Schema } from "../schema.ts";
 
 export type SurfaceMode = "cli" | "mcp" | "api" | "tui";
 export const SURFACE_MODES: readonly SurfaceMode[] = ["cli", "mcp", "api", "tui"];
 
 export type SurfaceErrorCode =
-  | "unknown_component" | "unknown_action" | "validation" | "dispatch" | "usage";
+  | "unknown_component" | "unknown_action" | "validation" | "dispatch" | "usage"
+  | "unauthorized" | "forbidden" | "capability";
 
 export class SurfaceError extends Error {
   constructor(public code: SurfaceErrorCode, message: string) {
@@ -24,6 +25,7 @@ export class SurfaceError extends Error {
 export function asSurfaceError(e: unknown): SurfaceError {
   if (e instanceof SurfaceError) return e;
   if (e instanceof SchemaError) return new SurfaceError("validation", e.message);
+  if (e instanceof CapabilityError) return new SurfaceError("capability", e.message);
   return new SurfaceError("dispatch", e instanceof Error ? e.message : String(e));
 }
 
@@ -34,7 +36,7 @@ interface Entry {
 }
 
 export interface DispatchResult {
-  component: string; action: string; result: unknown; state: unknown;
+  component: string; id: string; action: string; result: unknown; state: unknown;
 }
 
 export interface DefinitionTestResult {
@@ -42,30 +44,39 @@ export interface DefinitionTestResult {
 }
 
 export class Registry {
-  #entries = new Map<string, Entry>(); // by component name
-  #byId = new Map<string, Entry>();
+  #byId = new Map<string, Entry>(); // instance id -> entry (multi-instance)
 
+  /** Register an instance. Same definition may register many times under
+   *  distinct ids (default id = component name); duplicate id refused. */
   register(def: ComponentDef, host: FunctionHost, opts: RegisterOpts = {}): Instance {
-    if (this.#entries.has(def.name))
-      throw new SurfaceError("usage", `component "${def.name}" already registered`);
     const instance = new Instance(def, host, opts);
     if (this.#byId.has(instance.id))
-      throw new SurfaceError("usage", `instance id "${instance.id}" already registered`);
-    const entry: Entry = { def, host, opts, instance };
-    this.#entries.set(def.name, entry);
-    this.#byId.set(instance.id, entry);
+      throw new SurfaceError("usage", `instance id "${instance.id}" already registered (ids: ${this.names().join(", ")})`);
+    this.#byId.set(instance.id, { def, host, opts, instance });
     return instance;
   }
 
-  names(): string[] { return [...this.#entries.keys()]; }
+  /** Instance ids, registration order. Single-instance registries: id = name. */
+  names(): string[] { return [...this.#byId.keys()]; }
+  instances(): { id: string; component: string }[] {
+    return [...this.#byId.values()].map((e) => ({ id: e.instance.id, component: e.def.name }));
+  }
+  entries(): Entry[] { return [...this.#byId.values()]; }
 
+  /** Resolve by instance id, or by component name when unambiguous. */
   entry(nameOrId: string): Entry {
-    const e = this.#entries.get(nameOrId) ?? this.#byId.get(nameOrId);
-    if (!e) throw new SurfaceError(
+    const byId = this.#byId.get(nameOrId);
+    if (byId) return byId;
+    const matches = [...this.#byId.values()].filter((e) => e.def.name === nameOrId);
+    if (matches.length === 1) return matches[0]!;
+    if (matches.length > 1) throw new SurfaceError(
+      "usage",
+      `component "${nameOrId}" is ambiguous (${matches.length} instances: ${matches.map((e) => e.instance.id).join(", ")}) — address by instance id`,
+    );
+    throw new SurfaceError(
       "unknown_component",
       `unknown component "${nameOrId}" (known: ${this.names().join(", ") || "none"})`,
     );
-    return e;
   }
 
   instance(nameOrId: string): Instance { return this.entry(nameOrId).instance; }
@@ -82,8 +93,32 @@ export class Registry {
       throw new SurfaceError("validation", `${action} input: expected object`);
     try {
       const result = await e.instance.dispatch(action as never, input as never);
-      return { component: e.def.name, action, result: result ?? null, state: structuredClone(e.instance.state) };
+      return { component: e.def.name, id: e.instance.id, action, result: result ?? null, state: structuredClone(e.instance.state) };
     } catch (err) { throw asSurfaceError(err); }
+  }
+
+  /**
+   * Hot reload: swap an instance's definition (new view/actions/schema)
+   * preserving id/state/props/params/event log. State/props/params must
+   * validate against the NEW schemas (defaults fill new fields); if not,
+   * refuse by name and leave the old instance fully untouched — a reload
+   * never silently drops or corrupts live state.
+   */
+  replace(id: string, def: ComponentDef, host?: FunctionHost): Instance {
+    const e = this.entry(id);
+    let props: unknown, params: unknown, state: unknown;
+    try {
+      props = validate(def.props as Schema<unknown>, structuredClone(e.instance.props));
+      params = validate(def.params as Schema<unknown>, structuredClone(e.instance.params));
+      state = validate(def.state as Schema<unknown>, structuredClone(e.instance.state));
+    } catch (err) {
+      throw new SurfaceError("usage",
+        `hot reload ${e.instance.id} -> ${def.name} refused: existing state does not fit new schema (${asSurfaceError(err).message}); old definition kept`);
+    }
+    const instance = new Instance(def, host ?? e.host, { id: e.instance.id, props, params, state });
+    instance.events = structuredClone(e.instance.events);
+    this.#byId.set(e.instance.id, { def, host: host ?? e.host, opts: e.opts, instance });
+    return instance;
   }
 
   state(component: string): unknown { return structuredClone(this.instance(component).state); }
@@ -92,7 +127,7 @@ export class Registry {
   manifest() {
     return {
       surfaces: [...SURFACE_MODES],
-      components: [...this.#entries.values()].map(({ def, instance }) => ({
+      components: [...this.#byId.values()].map(({ def, instance }) => ({
         name: def.name,
         id: instance.id,
         description: def.description ?? "",
@@ -102,6 +137,7 @@ export class Registry {
         actions: Object.fromEntries(Object.entries(def.actions).map(([name, a]) => [name, {
           description: a.description ?? "",
           rust: a.rust,
+          effects: [...(a.effects ?? [])],
           input: toJsonSchema(a.input as Schema<unknown>),
           returns: toJsonSchema(a.returns as Schema<unknown>),
         }])),
@@ -117,7 +153,7 @@ export class Registry {
    * registry), steps dispatched in order, expectState deep-compared.
    */
   async runDefinitionTests(component?: string): Promise<DefinitionTestResult[]> {
-    const entries = component ? [this.entry(component)] : [...this.#entries.values()];
+    const entries = component ? [this.entry(component)] : [...this.#byId.values()];
     const out: DefinitionTestResult[] = [];
     for (const e of entries) {
       for (const t of e.def.tests ?? []) {

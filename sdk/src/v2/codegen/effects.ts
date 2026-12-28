@@ -1,10 +1,22 @@
 // Effects / capabilities declaration for codegen metadata.
 //
 // An action may declare the host capabilities its Rust implementation
-// needs, either on the action itself (`effects: [...]`, read
-// structurally so this works before/without a core.ts field) or via
-// the codegen options map (which wins). Absence is reported as
-// "undeclared" in metadata — never silently upgraded to "pure".
+// needs, either on the action itself (`effects: [...]`) or via the
+// codegen options map (which wins for host effects). Absence is
+// reported as "undeclared" in metadata — never silently upgraded
+// to "pure".
+//
+// Merge note (core.ts effects landed in parallel): core action
+// `effects` are open-ended surface/auth scopes ("write", "clock",
+// "network", custom names) — the Rust logic stays pure JSON in/out
+// (e.g. Timer receives `now` as input), so those are NOT wasm host
+// imports and must not refuse codegen. They are carried in metadata
+// as `scopes`. Only the closed host vocabulary below (fs.*, net,
+// env, random, process, stdio, pure) declared on an action, or any
+// entry in the options map, is a host-effect declaration subject to
+// wasm refusal. In particular an on-action "clock" is the core
+// scope; a Rust fn that truly reads a host clock declares "clock"
+// via the options map.
 //
 // The wasm host instantiates the generated crate with no imports
 // (hosts.ts: WebAssembly.instantiate(wasm, {})), so every host
@@ -68,12 +80,19 @@ export class WasmUnsupportedEffectError extends Error {
 export interface ResolvedEffects {
   action: string;
   rust: string;
-  /** False = nothing declared; effects is [] but purity is NOT claimed. */
+  /** False = no host effects declared; effects is [] but purity is NOT claimed. */
   declared: boolean;
   effects: Effect[];
+  /** Core surface/auth scopes from the action (not host imports). */
+  scopes: string[];
   wasm: "supported" | "unsupported" | "undeclared";
   refusals: EffectRefusal[];
 }
+
+/** Core scope names that are never host imports, even on an action. */
+const SCOPE_NAMES = new Set(["write", "read", "clock", "network"]);
+const isHostEffect = (e: string): boolean =>
+  (EFFECTS as readonly string[]).includes(e) && !SCOPE_NAMES.has(e);
 
 function normalize(component: string, action: string, raw: readonly string[]): Effect[] {
   const seen = new Set<Effect>();
@@ -103,8 +122,11 @@ export function resolveEffects(def: ComponentDef, opts: CodegenOptions = {}): Re
   return Object.entries(def.actions)
     .map(([action, a]) => {
       const onAction = (a as { effects?: readonly string[]; capabilities?: readonly string[] });
-      const raw = opts.effects?.[action] ?? onAction.effects ?? onAction.capabilities;
-      const effects = raw === undefined ? [] : normalize(def.name, action, raw);
+      const declaredOnAction = onAction.effects ?? onAction.capabilities ?? [];
+      const scopes = [...new Set(declaredOnAction.filter((e) => !isHostEffect(e)))].sort();
+      const fromOpts = opts.effects?.[action];
+      const raw = fromOpts ?? declaredOnAction.filter(isHostEffect);
+      const effects = raw.length === 0 ? [] : normalize(def.name, action, raw);
       const refusals: EffectRefusal[] = effects
         .filter((e) => !WASM_SUPPORTED_EFFECTS.includes(e))
         .map((effect) => ({
@@ -113,8 +135,8 @@ export function resolveEffects(def: ComponentDef, opts: CodegenOptions = {}): Re
         }));
       return {
         action, rust: (a as { rust: string }).rust,
-        declared: raw !== undefined, effects,
-        wasm: raw === undefined ? "undeclared" as const
+        declared: fromOpts !== undefined || raw.length > 0, effects, scopes,
+        wasm: fromOpts === undefined && raw.length === 0 ? "undeclared" as const
           : refusals.length ? "unsupported" as const : "supported" as const,
         refusals,
       };

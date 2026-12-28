@@ -37,17 +37,18 @@ const Doc = {
 test("enum default: genRustCrate/signatures/TS need no opt-in flag", () => {
   const crate = genRustCrate(Doc, { target: "native" });
   expect(crate.libRs).toContain("pub enum DocLoadResult {");
-  expect(crate.libRs).toContain("pub enum DocSaveStatus {");
+  // shape-canonical: save's identical status enum is the same type, not a duplicate
+  expect(crate.libRs).not.toContain("DocSaveStatus");
   expect(crate.libRs).not.toContain("status: String");
   expect(crate.signatures.rust).toEqual([
     "pub fn doc_load(path: String) -> DocLoadResult",
-    "pub fn doc_save(status: DocSaveStatus) -> bool",
+    "pub fn doc_save(status: DocLoadResult) -> bool",
     "pub fn doc_ping() -> bool",
   ]);
   expect(crate.signatures.ts[1]).toBe(
-    `declare function doc_save(status: "open" | "in-progress" | "done"): boolean;`);
+    `declare function doc_save(status: DocLoadResult): boolean;`);
   expect(genTsTypes(Doc, { target: "native" }))
-    .toContain(`export type DocSaveStatus = "open" | "in-progress" | "done";`);
+    .toContain(`export type DocLoadResult = "open" | "in-progress" | "done";`);
   // legacy name is the same function, not a different mode
   expect(genRustCrateWithEnums).toBe(genRustCrate);
 });
@@ -60,11 +61,10 @@ test("effects: metadata declares per-action capabilities, undeclared != pure", (
     schemaVersion: 1, component: "Doc", target: "native",
     enums: [
       { name: "DocLoadResult", values: ["open", "in-progress", "done"] },
-      { name: "DocSaveStatus", values: ["open", "in-progress", "done"] },
     ],
     structs: [],
     actions: [
-      { action: "load", rust: "doc_load", declared: true, effects: ["fs.read", "net"],
+      { action: "load", rust: "doc_load", declared: true, effects: ["fs.read", "net"], scopes: [],
         wasm: "unsupported",
         refusals: [
           { action: "load", effect: "fs.read", code: "codegen/wasm-unsupported-effect",
@@ -72,9 +72,9 @@ test("effects: metadata declares per-action capabilities, undeclared != pure", (
           { action: "load", effect: "net", code: "codegen/wasm-unsupported-effect",
             reason: "wasm host provides no network imports" },
         ] },
-      { action: "ping", rust: "doc_ping", declared: true, effects: ["pure"],
+      { action: "ping", rust: "doc_ping", declared: true, effects: ["pure"], scopes: [],
         wasm: "supported", refusals: [] },
-      { action: "save", rust: "doc_save", declared: false, effects: [],
+      { action: "save", rust: "doc_save", declared: false, effects: [], scopes: [],
         wasm: "undeclared", refusals: [] },
     ],
   });
@@ -118,6 +118,27 @@ test("effects: unknown / contradictory / stray declarations fail loud", () => {
     .toThrow("codegen/contradictory-effects");
   expect(() => genCodegenMetadata(Doc, { target: "native", effects: { nope: ["pure"] } }))
     .toThrow("codegen/unknown-action");
+});
+
+test("effects: core scopes (write/clock) are metadata, not wasm host refusals", () => {
+  // core.ts action effects are surface/auth scopes; Rust stays pure
+  // (Timer-style: `now` arrives as input), so default codegen must not refuse.
+  const Scoped = {
+    ...Doc, name: "Scoped",
+    actions: {
+      tick: { input: s.object({ now: s.integer() }), rust: "scoped_tick",
+        args: { now: { from: "input" } }, returns: s.boolean(), effects: ["write", "clock"] },
+    },
+  } as unknown as ComponentDef;
+  const meta = genCodegenMetadata(Scoped); // default target "all": no refusal
+  expect(meta.actions).toEqual([
+    { action: "tick", rust: "scoped_tick", declared: false, effects: [],
+      scopes: ["clock", "write"], wasm: "undeclared", refusals: [] },
+  ]);
+  expect(genSignatures(Scoped).rust).toEqual(["pub fn scoped_tick(now: i64) -> bool"]);
+  // a true host clock is declared via the options map and still refuses wasm
+  expect(() => genCodegenMetadata(Scoped, { target: "wasm", effects: { tick: ["clock"] } }))
+    .toThrow("tick -> clock");
 });
 
 // --- schema diff migration hints ---------------------------------------------

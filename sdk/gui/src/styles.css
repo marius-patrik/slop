@@ -1,5 +1,7 @@
 /* OLED: true black background, grayscale surfaces, 1px borders.
-   Accent comes from the Counter `accent` param (--accent). */
+   Accent comes from the selected instance's `accent` param (--accent).
+   Icons: exactly three sizes exist (--icon-s/m/l tokens, adjustable in
+   Settings and persisted). No other icon size may be introduced. */
 :root {
   color-scheme: dark;
   --bg: #000;
@@ -12,6 +14,10 @@
   --radius: 10px;
   --pad: 18px;
   --count-size: 3rem;
+  --icon-s: 14px;
+  --icon-m: 18px;
+  --icon-l: 24px;
+  --sidebar-width: 260px;
 }
 
 * { box-sizing: border-box; }
@@ -24,19 +30,26 @@ body {
 }
 
 .shell {
-  max-width: 860px;
+  max-width: 1280px;
   margin: 0 auto;
-  padding: 24px 16px 48px;
+  padding: 20px 16px 48px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
 
-h1 { font-size: 1.05rem; font-weight: 600; margin: 0; }
-h2 { font-size: 0.95rem; font-weight: 600; margin: 0 0 12px; }
+h1 { font-size: 1.05rem; font-weight: 600; margin: 0; display: flex; align-items: center; gap: 8px; }
+h2 { font-size: 0.95rem; font-weight: 600; margin: 0 0 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .muted { color: var(--muted); }
+.hint { font-size: 0.82rem; margin: 10px 0 0; }
 code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.85em; }
 pre { overflow-x: auto; margin: 0; color: var(--muted); }
+
+/* The only three icon sizes in the UI. */
+.icon { flex: none; vertical-align: -0.2em; }
+.icon-s { width: var(--icon-s); height: var(--icon-s); }
+.icon-m { width: var(--icon-m); height: var(--icon-m); }
+.icon-l { width: var(--icon-l); height: var(--icon-l); }
 
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .spread { justify-content: space-between; }
@@ -48,6 +61,7 @@ pre { overflow-x: auto; margin: 0; color: var(--muted); }
   font-size: 0.8rem;
   color: var(--muted);
   background: var(--surface);
+  white-space: nowrap;
 }
 .badge[data-host="wasm"] { color: var(--text); border-color: var(--accent); }
 
@@ -66,6 +80,44 @@ pre { overflow-x: auto; margin: 0; color: var(--muted); }
   border-radius: var(--radius);
   padding: var(--pad);
 }
+
+/* Registry layout: sidebar (drag-resizable) + content, one tree that
+   reflows to a single column on narrow screens. */
+.layout {
+  display: grid;
+  grid-template-columns: var(--sidebar-width) 6px minmax(0, 1fr);
+  gap: 0;
+  align-items: start;
+}
+.sidebar { position: sticky; top: 16px; }
+.sidebar-divider {
+  align-self: stretch;
+  cursor: col-resize;
+  border-radius: 3px;
+  margin: 0 2px;
+  min-height: 120px;
+}
+.sidebar-divider:hover { background: var(--border); }
+.content { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
+.nav-list { list-style: none; margin: 0 0 16px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.nav-link {
+  display: flex; align-items: center; gap: 8px;
+  background: transparent; border-color: transparent;
+  padding: 6px 8px; text-align: left; min-width: 0;
+}
+.nav-link[aria-current="true"] { background: var(--surface-2); border-color: var(--accent); }
+.instance-item { display: flex; align-items: center; gap: 2px; border-radius: var(--radius); }
+.instance-item.drop-target { outline: 1px solid var(--accent); outline-offset: -1px; }
+.instance-link { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grip { color: var(--muted); cursor: grab; display: flex; padding: 4px 2px; }
+.iconbtn { padding: 5px 7px; display: inline-flex; }
+
+.instance-card {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  text-align: left; padding: var(--pad); height: 100%;
+}
+div.instance-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); }
 
 /* The VNode view rendered by React: section.counter > h2, output, buttons */
 .vnode-view .counter {
@@ -86,6 +138,10 @@ pre { overflow-x: auto; margin: 0; color: var(--muted); }
   font-variant-numeric: tabular-nums;
 }
 
+.actions { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.action-row { align-items: flex-end; }
+.action-row .field { min-width: 110px; }
+
 button, input, select {
   background: var(--surface-2);
   color: var(--text);
@@ -94,10 +150,11 @@ button, input, select {
   padding: 7px 14px;
   font: inherit;
 }
-button { cursor: pointer; }
+button { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
 button:hover { border-color: var(--accent); }
 button:active { background: #1f1f1f; }
 button:disabled { opacity: 0.5; cursor: default; }
+button.danger:hover { border-color: #7f1d1d; color: #fca5a5; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 input[type="number"] { width: 6.5em; }
@@ -113,10 +170,33 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .field { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 0.85rem; }
 .field.inline { flex-direction: row; align-items: center; }
 .field.check { flex-direction: row; align-items: center; gap: 8px; }
+.settings-foot { margin-top: 14px; }
 
 .events { margin: 0; padding-left: 1.4em; color: var(--muted); }
 .events li { padding: 2px 0; }
 
-@media (max-width: 560px) {
-  .shell { padding: 16px 10px 32px; }
+/* Custom context menu (instance right-click). */
+.context-menu {
+  position: fixed;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 4px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.8);
+}
+.context-menu button {
+  background: transparent; border-color: transparent;
+  justify-content: flex-start; padding: 7px 10px;
+}
+.context-menu button:hover { background: var(--surface); border-color: var(--border); }
+
+@media (max-width: 760px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { position: static; }
+  .sidebar-divider { display: none; }
+  .shell { padding: 14px 10px 32px; }
 }

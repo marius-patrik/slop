@@ -427,15 +427,19 @@ describe("megacook deepen: proof tactics + literal match", () => {
       .toContain("T2 isabelle/tactic-simp");
   });
 
-  test("literal match lowers, constructor match refuses", () => {
+  test("literal match lowers, Nat constructor match lowers (orch-s2)", () => {
     const lit = translate(
       "def f (x : Nat) : Nat := match x with | 0 => 1 | _ => 2\n",
       "lean4", "python");
     expect(lit.code).toContain("if (x == 0):");
-    const ctor = constructs(
+    // Nat.zero/Nat.succ now lower exactly (was T2 lean/match pre-#81)
+    const ctor = translate(
       "def f (x : Nat) : Nat := match x with | Nat.zero => 1 | Nat.succ n => n\n",
-      "lean4");
-    expect(ctor).toContain("T2 lean/match");
+      "lean4", "python");
+    expect(ctor.code).toContain("if (x == 0):");
+    expect(ctor.code).toContain("n = (x - 1)");
+    expect(ctor.report.entries.map((e) => `${e.tier} ${e.construct}`))
+      .not.toContain("T2 lean/match");
   });
 });
 

@@ -50,7 +50,7 @@ function fakeReport(entries: CorpusEntry[]): CorpusReport {
 
 describe("megacook8 corpus cases", () => {
   test("new cases present, tagged, source stdout pinned and true", async () => {
-    expect(CORPUS.length).toBe(31);
+    expect(CORPUS.length).toBe(35);
     for (const name of NEW_CASES) {
       const c = corpusCase(name);
       expect(c.tags?.length, name).toBeGreaterThan(0);
@@ -204,7 +204,7 @@ describe("megacook8 construct-side analytics", () => {
 describe("megacook8 executing-checker honesty", () => {
   test("compileCheck flags checkers that execute the code", async () => {
     const cases: [string, string, Record<string, string | null> | undefined, boolean][] = [
-      ["puts hi\n", "expect", undefined, true],
+      ["puts hi\n", "expect", undefined, false], // parse-only checker (megacook10/orch-s3)
       [".\n", "jq", undefined, true],
       ["print 1;\n", "perl", undefined, true],
       ["echo hi\n", "bash", undefined, false],
@@ -227,7 +227,7 @@ describe("megacook8 executing-checker honesty", () => {
     if (byLang.awk!.checkTool === "gawk")
       expect(byLang.awk!.checkExecutesCode).toBe(false);
     if (byLang.expect!.checkTool)
-      expect(byLang.expect!.checkExecutesCode).toBe(true);
+      expect(byLang.expect!.checkExecutesCode).toBe(false);
     expect(byLang.rust!.checkExecutesCode ?? null).toBeNull();
   }, 60_000);
 

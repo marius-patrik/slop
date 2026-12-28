@@ -26,11 +26,11 @@ export function cliHelp(registry: Registry): string {
     "",
     "Actions: <Component> <action> [--field value ... | --json '{...}']",
   ];
-  for (const name of registry.names()) {
-    const def = registry.def(name);
-    lines.push("", `${def.name}${def.description ? ` - ${def.description}` : ""}`);
+  for (const { id, component } of registry.instances()) {
+    const def = registry.def(id);
+    lines.push("", `${id}${id !== component ? ` (${component})` : ""}${def.description ? ` - ${def.description}` : ""}`);
     for (const [action, a] of Object.entries(def.actions)) {
-      lines.push(`  ${def.name} ${action}${a.description ? ` - ${a.description}` : ""}`);
+      lines.push(`  ${id} ${action}${a.description ? ` - ${a.description}` : ""}`);
       for (const [fname, f] of inputFields(def, action))
         lines.push(`      ${fieldUsage(fname, f)}`);
     }
@@ -54,7 +54,7 @@ export async function runCliV2(registry: Registry, argv: string[], io: CliIo = {
     if (["help", "--help", "-h"].includes(command)) { print(cliHelp(registry)); return 0; }
     if (command === "list") {
       if (rest.length) throw new SurfaceError("usage", `"list" takes no arguments`);
-      print(registry.names().join("\n") || "(none)"); return 0;
+      print(registry.instances().map((i) => i.id === i.component ? i.id : `${i.id} (${i.component})`).join("\n") || "(none)"); return 0;
     }
     if (command === "manifest") {
       if (rest.length) throw new SurfaceError("usage", `"manifest" takes no arguments`);
