@@ -243,8 +243,31 @@ export function applyAliasMap(
     }
   }
 
+  const walked = walk(module) as Module;
+  // Many-to-one collapse actually exercised in this module (useState +
+  // useRef both -> ref): the import dedupe would otherwise drop one name
+  // silently. Synonyms declared in a concept table are fine in the map;
+  // using two of them in one module is a collision to review.
+  const byTarget = new Map<string, Set<string>>();
+  for (const r of renames.values()) {
+    const froms = byTarget.get(r.to) ?? new Set<string>();
+    froms.add(r.from); byTarget.set(r.to, froms);
+  }
+  for (const [to, froms] of byTarget) if (froms.size > 1) collisions.add(to);
+  // Orphaned default alias: import plt / import _ whose dotted uses
+  // were renamed (plt.plot -> LineChart) but the binding itself has no
+  // alias entry. The rewritten import would keep a dead/wrong name
+  // silently; report it. A user alias with no dotted renames is a
+  // consistent local binding and stays unreported.
+  for (const d of module.decls) {
+    if (d.kind !== "import" || !d.alias || !isRewrittenImport(d.source)) continue;
+    if (effective[d.alias] && !effective[d.alias]!.includes(".")) continue;
+    if ([...renames.keys()].some((k) => k.split("\0")[0]!.startsWith(`${d.alias}.`)))
+      unmapped.add(d.alias);
+  }
+
   return {
-    module: walk(module) as Module,
+    module: walked,
     renames: [...renames.values()].sort((a, b) => a.from.localeCompare(b.from)),
     unmapped: [...unmapped].sort(),
     shadowed: [...shadowed].sort(),
@@ -266,7 +289,14 @@ function applyMap(module: Module, pair: FrameworkPreset, to: FrameworkPreset, lo
   for (const name of result.shadowed)
     losses.t1("fw/alias-shadowed", `${name} is bound locally as well as imported; references kept verbatim`);
   for (const name of result.collisions)
-    losses.t1("fw/alias-collision", `renaming to ${name} collides with a local top-level binding of the same name`);
+    losses.t1("fw/alias-collision", `renaming to ${name} collides with a local top-level binding of the same name, or two source names collapse onto it in this module`);
+  // Per-concept notes (lifecycle/hooks/routing/middleware semantics):
+  // emitted only for names this module actually renamed or left unmapped.
+  const noted = new Set<string>();
+  for (const name of [...result.renames.map((r) => r.from), ...result.unmapped]) {
+    const note = pair.notes?.[name];
+    if (note && !noted.has(note)) { noted.add(note); losses.t1("fw/note", note); }
+  }
   const m = result.module;
   for (const d of m.decls) {
     if (d.kind === "import" && pair.imports[d.source]) {
@@ -311,11 +341,12 @@ export function translateFramework(
 export function definePair(
   from: string, to: string, calls: Record<string, string>,
   imports: Record<string, string> = {}, aliases: AliasMap = {},
+  notes: Record<string, string> = {},
 ) {
   const f = getFramework(from), t = getFramework(to);
   return defineFramework({
     id: `fw/${f.name.toLowerCase()}->${t.name.toLowerCase()}`,
-    name: `${f.name}->${t.name}`, lang: t.lang, calls, imports, aliases,
+    name: `${f.name}->${t.name}`, lang: t.lang, calls, imports, aliases, notes,
   });
 }
 
@@ -696,7 +727,13 @@ export const FRAMEWORK_GROUPS: Record<string, string[]> = {};
 
 const memberDefs = new Map<string, Member>();
 
-function defineGroup(category: string, declared: Member[]): void {
+/** concept -> note text, prefixed T1 (bridged, review) or T2 (no
+ *  equivalent: name kept verbatim, manual rewrite required). Notes are
+ *  stored per source alias name on each derived pair and surface as
+ *  fw/note T1 entries only when that name is renamed/unmapped. */
+type ConceptNotes = Record<string, string>;
+
+function defineGroup(category: string, declared: Member[], notes: ConceptNotes = {}): void {
   FRAMEWORK_GROUPS[category] = declared.map((m) => m.name);
   // A member in two categories (cypress/playwright: testing + e2e)
   // keeps its earlier concept table; later declarations extend it.
@@ -718,6 +755,20 @@ function defineGroup(category: string, declared: Member[]): void {
   }
   const canon = (v: string | string[]) => (Array.isArray(v) ? v[0]! : v);
   const syns = (v: string | string[]) => (Array.isArray(v) ? v : [v]);
+  // Alias-collision guard: one source name may belong to exactly one
+  // concept per member. Two concepts claiming it (e.g. `state` as both
+  // state and initialState) would rename ambiguously depending on which
+  // concepts the target happens to have; fail at load, not in output.
+  for (const m of members) {
+    const claimed = new Map<string, string>();
+    for (const [concept, v] of Object.entries(m.concepts))
+      for (const s of syns(v)) {
+        const prior = claimed.get(s);
+        if (prior && prior !== concept)
+          throw new Error(`framework alias collision ${m.name}: "${s}" claimed by concepts ${prior} and ${concept}`);
+        claimed.set(s, concept);
+      }
+  }
   for (const a of members) for (const b of members) {
     if (a === b) continue;
     const aliases: AliasMap = {};
@@ -736,6 +787,12 @@ function defineGroup(category: string, declared: Member[]): void {
     }
     const imports: Record<string, string> = {};
     for (const src of a.imports) imports[src] = b.imports[0]!;
+    const pairNotes: Record<string, string> = {};
+    for (const [concept, note] of Object.entries(notes)) {
+      const src = a.concepts[concept];
+      if (src === undefined) continue;
+      for (const s of syns(src)) pairNotes[s] = note;
+    }
     const id = `fw/${a.name}->${b.name}`;
     const hand = fw.get(id);
     defineFramework({
@@ -743,6 +800,7 @@ function defineGroup(category: string, declared: Member[]): void {
       calls: hand?.calls ?? {},
       imports: { ...imports, ...(hand?.imports ?? {}) },
       aliases: { ...aliases, ...(hand?.aliases ?? {}) },
+      notes: { ...pairNotes, ...(hand?.notes ?? {}) },
     });
   }
 }
@@ -755,7 +813,10 @@ defineGroup("frontend", [
     reducer: "useReducer", callback: "useCallback", transition: "useTransition",
     contextCreate: "createContext", contextUse: "useContext",
     element: "createElement", fragment: "Fragment", id: "useId",
-    component: "Component",
+    component: "Component", suspense: "Suspense", lazy: "lazy",
+    memoComponent: "memo", strict: "StrictMode", portal: "createPortal",
+    externalStore: "useSyncExternalStore", deferred: "useDeferredValue",
+    layoutEffect: "useLayoutEffect", imperative: "useImperativeHandle",
   }, ["React"]),
   M("vue", "", ["vue"], {
     state: "ref", effect: ["watchEffect", "watch"], memo: "computed",
@@ -763,32 +824,77 @@ defineGroup("frontend", [
     element: "h", fragment: "Fragment", id: "useId",
     mount: "onMounted", unmount: "onUnmounted",
     props: "defineProps", emits: "defineEmits",
+    beforeMount: "onBeforeMount", update: "onUpdated",
+    beforeUpdate: "onBeforeUpdate", tick: "nextTick",
+    suspense: "Suspense", lazy: "defineAsyncComponent",
+    component: "defineComponent", app: "createApp",
+    readonly: "readonly", shallow: "shallowRef", trigger: "triggerRef",
   }),
   M("svelte", "", ["svelte"], {
     state: "state", effect: "effect", memo: "derived",
     contextCreate: "setContext", contextUse: "getContext",
     mount: "onMount", unmount: "onDestroy", props: "props",
+    beforeUpdate: "beforeUpdate", update: "afterUpdate", tick: "tick",
+    dispatch: "createEventDispatcher", store: "writable",
+    readable: "readable", bindable: "bindable", snippet: "Snippet",
   }),
   M("angular", "", ["@angular/core"], {
     state: "signal", memo: "computed", effect: "effect",
     contextUse: "inject", props: "input", emits: "output",
-    component: "Component",
+    component: "Component", mount: "OnInit", unmount: "OnDestroy",
+    update: "OnChanges", injectable: "Injectable", module: "NgModule",
+    directive: "Directive", pipe: "Pipe", hostListener: "HostListener",
+    viewChild: "viewChild", contentChild: "contentChild",
+    linked: "linkedSignal", resource: "resource",
   }),
   M("solid", "", ["solid-js"], {
     state: "createSignal", effect: "createEffect", memo: "createMemo",
     contextCreate: "createContext", contextUse: "useContext",
-    mount: "onMount", resource: "createResource", show: "Show", each: "For",
+    mount: "onMount", unmount: "onCleanup", resource: "createResource",
+    show: "Show", each: "For", suspense: "Suspense", lazy: "lazy",
+    batch: "batch", untrack: "untrack", errorBoundary: "ErrorBoundary",
+    store: "createStore", selector: "createSelector", deferred: "createDeferred",
   }),
   M("preact", "", ["preact"], {
     element: "h", fragment: "Fragment", contextCreate: "createContext",
     component: "Component", ref: "createRef", render: "render",
+    clone: "cloneElement", toChildArray: "toChildArray",
   }),
   M("qwik", "typescript", ["@builder.io/qwik"], {
     state: "useSignal", memo: "useComputed$", effect: ["useTask$", "useVisibleTask$"],
     contextCreate: "createContextId", contextUse: "useContext",
     component: "component$", store: "useStore", resource: "useResource$",
+    props: "useProps", styles: "useStyles$", route: "useLocation",
   }),
-]);
+  // Lit: web components; state/property are lit/decorators (subpath
+  // import collapses to "lit"). html/css are template tag functions.
+  M("lit", "typescript", ["lit", "lit/decorators.js"], {
+    component: "LitElement", element: "html", style: "css",
+    state: "state", props: "property", customElement: "customElement",
+    query: "query", unsafeHtml: "unsafeHTML",
+  }),
+  // Ember: tracked properties + Glimmer components; services/routing
+  // are DI/container concepts with no hooks equivalent (unmapped T2).
+  M("ember", "typescript", ["@ember/component", "@glimmer/tracking", "@ember/routing/route"], {
+    component: "Component", state: "tracked", action: "action",
+    route: "Route", service: "service", inject: "inject",
+  }),
+  // Mithril: hyperscript m() + mount/route; no component class.
+  M("mithril", "typescript", ["mithril"], {
+    element: "m", mount: "m.mount", route: "m.route",
+    request: "m.request", redraw: "m.redraw", trust: "m.trust",
+  }),
+], {
+  state: "T1 lifecycle/state: hook vs signal vs rune vs tracked semantics differ (deps, tracking, run-once); rename only, review reactivity",
+  effect: "T1 lifecycle: effect timing/cleanup differ per framework; deps arrays and tracking scopes are not translated",
+  mount: "T1 lifecycle: mount hooks fire at different phases (SSR, hydration); ordering not preserved by rename",
+  unmount: "T1 lifecycle: cleanup/unmount semantics differ; subscriptions must be re-checked by hand",
+  contextUse: "T1 context: provider scoping and default values differ; missing-provider behaviour is not equivalent",
+  suspense: "T1 suspense: fallback/boundary semantics differ; data-fetching integration is not translated",
+  element: "T1 element creation: JSX/hyperscript/template semantics differ; children/props shapes not translated",
+  component: "T1 component model: class/function/web-component lifecycles differ",
+  resource: "T2 resource: async resource models differ fundamentally; manual rewrite of fetching/caching required",
+});
 
 // Meta-frameworks. Subpath imports (next/link, $app/navigation, ...)
 // collapse to the primary import on rewrite; that loss is the fw/import
@@ -799,28 +905,54 @@ defineGroup("meta", [
     pathname: "usePathname", searchParams: "useSearchParams",
     head: "Head", image: "Image", redirect: "redirect",
     notFound: "notFound", loader: "getServerSideProps",
+    middleware: "NextResponse", revalidate: "revalidatePath",
+    cookies: "cookies", headers: "headers", draft: "draftMode",
   }),
   M("nuxt", "typescript", ["#app", "#components", "vue-router"], {
     link: "NuxtLink", router: "useRouter", route: "useRoute",
     head: "useHead", data: ["useFetch", "useAsyncData"],
     navigate: "navigateTo", image: "NuxtImg", props: "defineProps",
-    state: "useState",
+    state: "useState", middleware: "defineNuxtRouteMiddleware",
+    plugin: "defineNuxtPlugin", error: "createError",
+    runtimeConfig: "useRuntimeConfig", cookie: "useCookie",
   }),
   M("sveltekit", "typescript", ["@sveltejs/kit", "$app/navigation", "$app/state"], {
     navigate: "goto", loader: "load", redirect: "redirect",
     error: "error", props: "props", route: "page",
+    middleware: "handle", action: "actions", invalidate: "invalidateAll",
+    enhance: "enhance", applyAction: "applyAction",
   }),
   M("remix", "typescript", ["@remix-run/react", "@remix-run/node"], {
     link: "Link", navigate: "useNavigate", params: "useParams",
     loader: "loader", action: "action", redirect: "redirect",
     head: "Meta", form: "Form", data: "useLoaderData",
+    error: "useRouteError", fetcher: "useFetcher", defer: "defer",
+    cookie: "createCookie", session: "createSession",
   }),
   M("astro", "typescript", ["astro:content", "astro:transitions"], {
     props: "Astro.props", data: "getCollection", redirect: "Astro.redirect",
     params: "Astro.params", url: "Astro.url", glob: "Astro.glob",
     navigate: "navigate", loader: "getStaticPaths",
+    middleware: "defineMiddleware", action: "defineAction",
+    session: "Astro.session", cookies: "Astro.cookies",
   }),
-]);
+  M("gatsby", "typescript", ["gatsby", "gatsby-plugin-image"], {
+    link: "Link", navigate: "navigate", data: "useStaticQuery",
+    image: "GatsbyImage", head: "Head", graphql: "graphql",
+    loader: "createPages",
+  }),
+  M("solidstart", "typescript", ["@solidjs/start", "@solidjs/router"], {
+    link: "A", navigate: "useNavigate", params: "useParams",
+    route: "useLocation", data: "createAsync", loader: "query",
+    action: "action", redirect: "redirect",
+    middleware: "createMiddleware", head: "Title",
+  }),
+], {
+  loader: "T1 routing/data: loader execution (server/client, caching, serialization) differs; return shapes not translated",
+  middleware: "T1 middleware: edge/server middleware ordering and matcher config differ; review request pipeline by hand",
+  redirect: "T1 routing: redirect status/throw-vs-return semantics differ per framework",
+  data: "T2 data: data-fetching/cache invalidation models differ; manual rewrite required",
+});
 
 // Backend, any host language to any other. Receiver names are the
 // conventional ones (app/r/e/c/ctx/res/reply); nest/spring route
@@ -831,87 +963,118 @@ defineGroup("backend", [
     factory: "express", get: "app.get", post: "app.post", put: "app.put",
     delete: "app.delete", patch: "app.patch", listen: "app.listen",
     use: "app.use", json: "res.json", redirect: "res.redirect",
-    router: "express.Router",
+    router: "express.Router", static: "express.static",
   }),
   M("fastify", "", ["fastify"], {
     factory: "fastify", get: "app.get", post: "app.post", put: "app.put",
     delete: "app.delete", patch: "app.patch", listen: "app.listen",
     use: "app.use", json: "reply.send", redirect: "reply.redirect",
+    plugin: "app.register", errorHandler: "app.setErrorHandler",
+    hook: "app.addHook",
   }),
   M("koa", "", ["koa"], {
     factory: "Koa", listen: "app.listen", use: "app.use",
-    json: "ctx.body", redirect: "ctx.redirect",
+    json: "ctx.body", redirect: "ctx.redirect", router: "Router",
+    errorHandler: "app.on", static: "serve",
   }),
   M("hono", "", ["hono"], {
     factory: "Hono", get: "app.get", post: "app.post", put: "app.put",
     delete: "app.delete", patch: "app.patch", listen: "serve",
     use: "app.use", json: "c.json", redirect: "c.redirect",
+    router: "app.route", cors: "cors", static: "serveStatic",
+    errorHandler: "app.onError", validator: "validator",
   }),
   M("nestjs", "", ["@nestjs/common", "@nestjs/core"], {
     factory: "NestFactory", listen: "app.listen", use: "app.use",
     routeGet: "Get", routePost: "Post", routePut: "Put",
     routeDelete: "Delete", routePatch: "Patch",
     json: "res.json", redirect: "res.redirect",
+    router: "RouterModule", guard: "UseGuards",
+    interceptor: "UseInterceptors", pipe: "UsePipes",
+    errorHandler: "ExceptionFilter", module: "Module",
+    injectable: "Injectable", controller: "Controller",
   }),
   M("fastapi", "", ["fastapi"], {
     factory: "FastAPI", get: "app.get", post: "app.post", put: "app.put",
     delete: "app.delete", patch: "app.patch", listen: "uvicorn.run",
     use: "app.add_middleware", redirect: "RedirectResponse",
+    router: "APIRouter", errorHandler: "app.add_exception_handler",
+    depends: "Depends", background: "BackgroundTasks",
+    static: "StaticFiles", cors: "CORSMiddleware",
   }),
   M("flask", "", ["flask"], {
     factory: "Flask", get: ["app.get", "app.route"], post: "app.post",
     put: "app.put", delete: "app.delete", patch: "app.patch",
     listen: "app.run", use: "app.before_request", json: "jsonify",
-    redirect: "redirect",
+    redirect: "redirect", router: "Blueprint",
+    errorHandler: "app.errorhandler", static: "send_from_directory",
+    cors: "CORS", session: "session",
   }),
   M("django", "", ["django.http", "django.shortcuts", "django.urls"], {
     json: "JsonResponse", response: "HttpResponse", route: "path",
-    redirect: "redirect",
+    redirect: "redirect", router: "include",
+    errorHandler: "handler500", static: "static",
+    middleware: "MiddlewareMixin", loginRequired: "login_required",
   }),
   M("gin", "", ["github.com/gin-gonic/gin"], {
     factory: ["gin.Default", "gin.New"], get: "r.GET", post: "r.POST",
     put: "r.PUT", delete: "r.DELETE", patch: "r.PATCH", listen: "r.Run",
     use: "r.Use", json: "c.JSON", redirect: "c.Redirect",
+    router: "r.Group", static: "r.Static", cors: "cors.Default",
+    errorHandler: "gin.Recovery", binding: "c.ShouldBindJSON",
   }),
   M("echo", "", ["github.com/labstack/echo/v4"], {
     factory: "echo.New", get: "e.GET", post: "e.POST", put: "e.PUT",
     delete: "e.DELETE", patch: "e.PATCH", listen: "e.Start",
     use: "e.Use", json: "c.JSON", redirect: "c.Redirect",
+    router: "e.Group", static: "e.Static", cors: "middleware.CORS",
+    errorHandler: "e.HTTPErrorHandler", binding: "c.Bind",
   }),
   M("fiber", "", ["github.com/gofiber/fiber/v2"], {
     factory: "fiber.New", get: "app.Get", post: "app.Post", put: "app.Put",
     delete: "app.Delete", patch: "app.Patch", listen: "app.Listen",
     use: "app.Use", json: "c.JSON", redirect: "c.Redirect",
+    router: "app.Group", static: "app.Static", cors: "cors.New",
+    errorHandler: "app.UseErrorHandler", binding: "c.BodyParser",
   }),
   M("chi", "", ["github.com/go-chi/chi/v5"], {
     factory: "chi.NewRouter", get: "r.Get", post: "r.Post", put: "r.Put",
     delete: "r.Delete", patch: "r.Patch", listen: "http.ListenAndServe",
-    use: "r.Use", redirect: "http.Redirect",
+    use: "r.Use", redirect: "http.Redirect", router: "r.Mount",
+    static: "http.FileServer",
+    errorHandler: "middleware.Recoverer", logger: "middleware.Logger",
   }),
   M("axum", "", ["axum"], {
     factory: "Router", json: "Json", listen: "axum.serve",
-    redirect: "Redirect",
+    redirect: "Redirect", router: "Router.nest", use: "Router.layer",
+    static: "ServeDir", cors: "CorsLayer",
   }),
   M("actix", "", ["actix_web"], {
     factory: "App", get: "web.get", post: "web.post", put: "web.put",
     delete: "web.delete", patch: "web.patch", json: "web.Json",
-    listen: "HttpServer.new",
+    listen: "HttpServer.new", router: "web.scope", use: "App.wrap",
+    static: "Files", cors: "Cors", errorHandler: "ErrorHandlers",
   }),
   M("rocket", "", ["rocket"], {
     factory: "rocket.build", route: "routes", json: "Json",
     listen: "rocket.launch", redirect: "Redirect",
+    router: "rocket.mount", static: "FileServer", cors: "Cors",
   }),
   M("warp", "", ["warp"], {
     listen: "warp.serve", route: "warp.path", redirect: "warp.redirect",
+    cors: "warp.cors", static: "warp.fs.dir",
   }),
   M("rails", "", ["action_controller", "active_record"], {
     json: "render", redirect: "redirect_to", get: "get", post: "post",
     put: "put", delete: "delete", patch: "patch",
+    router: "resources", use: "before_action",
+    errorHandler: "rescue_from", static: "send_file",
   }),
   M("laravel", "", ["Illuminate\\Support\\Facades\\Route", "Illuminate\\Http\\Request", "Facades_Route", "Request"], {
     get: "Route.get", post: "Route.post", put: "Route.put",
     delete: "Route.delete", patch: "Route.patch", json: "JsonResponse",
     redirect: "redirect", use: "Route.middleware",
+    router: "Route.group", errorHandler: "Handler",
   }),
   M("spring", "", ["org.springframework.boot.SpringApplication",
     "org.springframework.web.bind.annotation.GetMapping",
@@ -923,18 +1086,73 @@ defineGroup("backend", [
     routePost: "PostMapping", routePut: "PutMapping",
     routeDelete: "DeleteMapping", routePatch: "PatchMapping",
     json: "ResponseEntity", redirect: "RedirectView",
+    router: "RequestMapping", use: "OncePerRequestFilter",
+    errorHandler: "ExceptionHandler", cors: "CrossOrigin",
+    controller: "RestController", service: "Service",
   }),
   M("aspnet", "csharp", ["Microsoft.AspNetCore.Builder", "Microsoft.AspNetCore.Http"], {
     factory: "WebApplication", get: "app.MapGet", post: "app.MapPost",
     put: "app.MapPut", delete: "app.MapDelete", patch: "app.MapPatch",
     listen: "app.Run", use: "app.Use", json: "Results.Json",
     redirect: "Results.Redirect", router: "app.MapGroup",
+    static: "app.UseStaticFiles", cors: "app.UseCors",
+    errorHandler: "app.UseExceptionHandler",
   }),
   M("phoenix", "", ["Phoenix.Controller", "Phoenix.Router"], {
     json: "json", redirect: "redirect", get: "get", post: "post",
     put: "put", delete: "delete", patch: "patch", use: "plug",
+    router: "scope", errorHandler: "action_fallback",
+    static: "Plug.Static", live: "live",
   }),
-]);
+  // Starlette: ASGI toolkit (FastAPI sits on it); routes are a list,
+  // no decorator verbs, so get/post stay unmapped against routers.
+  M("starlette", "python", ["starlette.applications", "starlette.responses", "starlette.routing"], {
+    factory: "Starlette", route: "Route", json: "JSONResponse",
+    redirect: "RedirectResponse", router: "Router",
+    use: "Middleware", static: "StaticFiles",
+    errorHandler: "exception_handlers", websocket: "WebSocketRoute",
+  }),
+  M("tornado", "python", ["tornado.web", "tornado.ioloop"], {
+    factory: "Application", handler: "RequestHandler",
+    get: "self.get", post: "self.post", put: "self.put",
+    delete: "self.delete", patch: "self.patch",
+    json: "self.write", redirect: "self.redirect",
+    listen: "app.listen", static: "StaticFileHandler",
+    errorHandler: "self.write_error",
+  }),
+  M("slim", "php", ["Slim\\Factory\\AppFactory", "AppFactory"], {
+    factory: "AppFactory.create", get: "app.get", post: "app.post",
+    put: "app.put", delete: "app.delete", patch: "app.patch",
+    listen: "app.run", use: "app.addMiddleware",
+    json: "response.withJson", router: "app.group",
+    errorHandler: "app.addErrorMiddleware",
+  }),
+  // Ktor: routing DSL verbs are bare get/post inside routing {};
+  // plugins install() instead of middleware use().
+  M("ktor", "kotlin", ["io.ktor.server.engine", "io.ktor.server.routing", "io.ktor.server.application"], {
+    factory: "embeddedServer", get: "get", post: "post", put: "put",
+    delete: "delete", patch: "patch", listen: "server.start",
+    use: "install", json: "call.respond",
+    redirect: "call.respondRedirect", router: "routing",
+    static: "staticResources", cors: "CORS",
+  }),
+  M("vapor", "swift", ["Vapor"], {
+    factory: "Application", get: "app.get", post: "app.post",
+    put: "app.put", delete: "app.delete", patch: "app.patch",
+    listen: "app.execute", use: "app.middleware.use",
+    redirect: "req.redirect", router: "app.grouped",
+    static: "FileMiddleware", errorHandler: "ErrorMiddleware",
+    cors: "CORSMiddleware",
+  }),
+], {
+  use: "T1 middleware: ordering, error propagation and short-circuit semantics differ; pipeline must be re-reviewed",
+  router: "T1 routing: prefix/group scoping and parameter syntax differ; route patterns are not translated",
+  json: "T1 response: status/headers/content-type defaults differ per framework",
+  errorHandler: "T1 errors: exception-to-response mapping differs; status codes must be re-checked",
+  cors: "T1 cors: origin/credentials defaults differ; security review required, not a rename-only change",
+  static: "T1 static files: path traversal, caching and index handling differ per server",
+  factory: "T2 bootstrap: app construction/DI/lifecycle differ fundamentally; manual rewrite of startup required",
+});
 
 // ORM/DB. Schema/query models differ fundamentally (generated client,
 // active record, unit of work, query builder); only entrypoint, base
@@ -942,19 +1160,22 @@ defineGroup("backend", [
 defineGroup("orm", [
   M("prisma", "", ["@prisma/client"], {
     client: "PrismaClient", transaction: "prisma.$transaction",
-    raw: "prisma.$queryRaw",
+    raw: "prisma.$queryRaw", hook: "prisma.$use",
+    connect: "prisma.$connect", disconnect: "prisma.$disconnect",
   }),
   M("drizzle", "", ["drizzle-orm"], {
     client: "drizzle", table: ["pgTable", "mysqlTable", "sqliteTable"],
     string: "varchar", text: "text", int: "integer", float: "real",
     bool: "boolean", datetime: "timestamp", date: "date", json: "jsonb",
     pk: "serial", transaction: "db.transaction", raw: "sql",
+    relations: "relations", index: "index", unique: "uniqueIndex",
   }),
   M("typeorm", "typescript", ["typeorm"], {
     client: "DataSource", base: "BaseEntity", entity: "Entity",
     column: "Column", pk: "PrimaryGeneratedColumn", fk: "JoinColumn",
     repository: "getRepository", transaction: "dataSource.transaction",
-    raw: "dataSource.query", hasMany: "OneToMany",
+    raw: "dataSource.query", hook: "BeforeInsert",
+    afterHook: "AfterInsert", hasMany: "OneToMany",
     belongsTo: "ManyToOne", hasOne: "OneToOne", manyToMany: "ManyToMany",
   }),
   M("sequelize", "typescript", ["sequelize"], {
@@ -963,13 +1184,16 @@ defineGroup("orm", [
     int: "DataTypes.INTEGER", float: "DataTypes.FLOAT",
     bool: "DataTypes.BOOLEAN", datetime: "DataTypes.DATE",
     json: "DataTypes.JSON", transaction: "sequelize.transaction",
-    raw: "sequelize.query", hasMany: "hasMany", belongsTo: "belongsTo",
+    raw: "sequelize.query", hook: "beforeCreate", afterHook: "afterCreate",
+    hasMany: "hasMany", belongsTo: "belongsTo",
     hasOne: "hasOne", manyToMany: "belongsToMany",
   }),
   M("mongoose", "typescript", ["mongoose"], {
     client: "mongoose", schema: "Schema", model: "mongoose.model",
     connect: "mongoose.connect", pk: "ObjectId",
-    transaction: "mongoose.startSession",
+    transaction: "mongoose.startSession", hook: "schema.pre",
+    afterHook: "schema.post", virtual: "schema.virtual",
+    index: "schema.index",
   }),
   M("knex", "typescript", ["knex"], {
     client: "knex", raw: "knex.raw", table: "knex.schema.createTable",
@@ -984,7 +1208,9 @@ defineGroup("orm", [
     base: "declarative_base", column: "Column", string: "String",
     text: "Text", int: "Integer", float: "Float", bool: "Boolean",
     datetime: "DateTime", date: "Date", fk: "ForeignKey", json: "JSON",
-    transaction: "session.begin", raw: "text",
+    transaction: "session.begin", raw: "text", hook: "event.listens_for",
+    relationship: "relationship", mapped: "mapped_column",
+    session: "Session", engine: "create_engine",
   }),
   M("peewee", "", ["peewee"], {
     base: "Model", string: "CharField", text: "TextField",
@@ -1028,6 +1254,8 @@ defineGroup("orm", [
     belongsTo: "belongs_to", hasOne: "has_one",
     manyToMany: "has_and_belongs_to_many",
     transaction: "ActiveRecord.Base.transaction", raw: "find_by_sql",
+    hook: "before_save", afterHook: "after_save",
+    validate: "validates", scope: "scope",
   }),
   M("ecto", "elixir", ["Ecto.Schema", "Ecto.Query"], {
     schema: "Ecto.Schema", column: "field", query: "from",
@@ -1041,9 +1269,46 @@ defineGroup("orm", [
     base: "Model", table: "DB.table", find: "find", create: "create",
     hasMany: "hasMany", belongsTo: "belongsTo", hasOne: "hasOne",
     manyToMany: "belongsToMany", transaction: "DB.transaction",
-    raw: "DB.raw",
+    raw: "DB.raw", hook: "booted", scope: "scope",
+    fillable: "fillable", casts: "casts",
   }),
-]);
+  M("mikroorm", "typescript", ["@mikro-orm/core"], {
+    client: "MikroORM", entity: "Entity", column: "Property",
+    pk: "PrimaryKey", belongsTo: "ManyToOne", hasMany: "OneToMany",
+    hasOne: "OneToOne", manyToMany: "ManyToMany",
+    find: "em.find", create: "em.create", delete: "em.remove",
+    transaction: "em.transactional", raw: "em.execute",
+    hook: "BeforeCreate", afterHook: "AfterCreate",
+  }),
+  M("tortoise", "python", ["tortoise", "tortoise.models", "tortoise.fields"], {
+    client: "Tortoise.init", base: "Model", string: "fields.CharField",
+    text: "fields.TextField", int: "fields.IntField",
+    float: "fields.FloatField", bool: "fields.BooleanField",
+    datetime: "fields.DatetimeField", date: "fields.DateField",
+    fk: "fields.ForeignKeyField",
+    transaction: "in_transaction", find: "Model.get",
+    create: "Model.create", all: "Model.all",
+  }),
+  // Django ORM is distinct from the django backend preset: models.*
+  // field classes + manager API (objects.filter/get/create).
+  M("djangoorm", "python", ["django.db", "django.db.models"], {
+    base: "models.Model", string: "models.CharField",
+    text: "models.TextField", int: "models.IntegerField",
+    float: "models.FloatField", bool: "models.BooleanField",
+    datetime: "models.DateTimeField", date: "models.DateField",
+    fk: "models.ForeignKey", hasOne: "models.OneToOneField",
+    manyToMany: "models.ManyToManyField", json: "models.JSONField",
+    query: "Model.objects.filter", find: "Model.objects.get",
+    create: "Model.objects.create", all: "Model.objects.all",
+    transaction: "transaction.atomic", raw: "Model.objects.raw",
+    hook: "post_save", migrate: "makemigrations",
+  }),
+], {
+  transaction: "T1 transaction: isolation, nesting/savepoints and rollback-on-error differ per ORM",
+  hook: "T1 lifecycle hook: firing order and whether bulk operations trigger hooks differ; review side effects",
+  raw: "T2 raw SQL: dialect/parameter binding differ; manual rewrite and injection review required",
+  client: "T2 client/schema: schema definition and migrations are not name-translatable; manual rewrite required",
+});
 
 // Testing. describe/it/expect names mostly coincide; mocking, fixtures
 // and assertion styles do not. Cypress/playwright are test runners and
@@ -1127,7 +1392,28 @@ defineGroup("testing", [
     only: "test.only", screenshot: "page.screenshot",
     evaluate: "page.evaluate",
   }),
-]);
+  // AVA: test is the default export; assertions are t.* methods.
+  M("ava", "typescript", ["ava"], {
+    test: "test", beforeEach: "test.beforeEach",
+    afterEach: "test.afterEach", beforeAll: "test.before",
+    afterAll: "test.after", skip: "test.skip", only: "test.only",
+    assertion: "t.is", plan: "t.plan", serial: "test.serial",
+    todo: "test.todo",
+  }),
+  M("jasmine", "typescript", ["jasmine"], {
+    describe: "describe", test: "it", assertion: "expect",
+    beforeEach: "beforeEach", afterEach: "afterEach",
+    beforeAll: "beforeAll", afterAll: "afterAll",
+    mockFn: "jasmine.createSpy", spy: "spyOn", skip: "xit",
+    only: "fit", clock: "jasmine.clock",
+  }),
+], {
+  mockFn: "T1 mocking: hoisting, auto-mock and restore semantics differ; mocks must be re-reviewed",
+  fixture: "T2 fixtures: setup/teardown scoping differs fundamentally; manual rewrite required",
+  describe: "T1 test structure: grouping, parallelism and isolation differ per runner",
+  test: "T1 test definition: async/timeout/retry semantics differ per runner",
+  assertion: "T1 assertions: equality/matcher semantics differ (deep vs strict, async)",
+});
 defineGroup("e2e", [
   M("cypress", "", ["cypress"], {}),
   M("playwright", "", ["@playwright/test", "playwright"], {}),
@@ -1136,7 +1422,11 @@ defineGroup("e2e", [
     launch: "puppeteer.launch", visit: "page.goto", get: "page.$",
     screenshot: "page.screenshot", evaluate: "page.evaluate",
   }),
-]);
+], {
+  visit: "T1 e2e navigation: auto-waiting/retry semantics differ (cypress/playwright retry, puppeteer does not)",
+  get: "T1 e2e selector: selector engines and strictness differ; flakiness profile changes",
+  browser: "T2 browser driver: contexts, CDP access and test-runner integration differ fundamentally; manual rewrite required",
+});
 
 // State management. Store/atom/machine models differ; only the
 // creation, action, selector and hook entrypoint names map.
@@ -1184,7 +1474,25 @@ defineGroup("state", [
     useStore: "useMachine", action: "assign", effect: "spawn",
     provider: "createActorContext", initialState: "context",
   }),
-]);
+  M("recoil", "typescript", ["recoil"], {
+    atom: "atom", selector: "selector",
+    useStore: ["useRecoilState", "useRecoilValue", "useSetRecoilState"],
+    provider: "RecoilRoot", effect: "atomEffect",
+    snapshot: "useRecoilSnapshot", family: "atomFamily",
+  }),
+  M("valtio", "typescript", ["valtio"], {
+    store: "proxy", useStore: "useSnapshot", effect: "subscribe",
+    snapshot: "snapshot", subscribeKey: "subscribeKey",
+  }),
+  M("nanostores", "typescript", ["nanostores"], {
+    atom: "atom", selector: "computed", effect: "onMount",
+    action: "action", map: "map", deepMap: "deepMap",
+  }),
+], {
+  store: "T1 store: update/notification granularity differs; re-render behaviour must be re-checked",
+  atom: "T1 atom: identity, families and persistence semantics differ per library",
+  effect: "T1 effects/subscriptions: timing and cleanup differ; leaks possible after rename",
+});
 
 // CSS utility frameworks (config/plugin APIs; utility class names in
 // markup are not code and are not renamed).
@@ -1199,7 +1507,10 @@ defineGroup("css-utility", [
   M("windicss", "typescript", ["windicss/helpers", "windicss/plugin"], {
     config: "defineConfig", plugin: "plugin",
   }),
-]);
+], {
+  plugin: "T2 css utility: utility class names in markup are not renamed; config/preset models differ fundamentally",
+  config: "T1 css config: theme/token scales differ; generated utilities must be diffed",
+});
 
 // CSS preprocessors, JS compile APIs. Stylesheet syntax itself goes
 // through the css/scss language presets, not these name maps.
@@ -1211,7 +1522,9 @@ defineGroup("css-preprocessor", [
   M("stylus", "typescript", ["stylus"], {
     compile: ["stylus.render", "stylus"],
   }),
-]);
+], {
+  compile: "T1 css compile: stylesheet syntax goes through css/scss language presets; compile options/source-maps differ",
+});
 
 // Build tools (config/build/dev entrypoints). Turbopack has no
 // standalone config API: its config is the NextConfig turbopack key,
@@ -1237,7 +1550,14 @@ defineGroup("build", [
     config: "InitialParcelOptions", build: "Parcel",
   }),
   M("turbopack", "typescript", ["next"], { config: "NextConfig" }),
-]);
+  M("rspack", "typescript", ["@rspack/core"], {
+    config: "RspackOptions", build: "rspack", pluginType: "RspackPluginInstance",
+    dev: "RspackDevServer",
+  }),
+], {
+  config: "T2 config: bundler config schemas differ fundamentally; manual rewrite required",
+  build: "T1 build: plugin/loader ecosystems are not interchangeable by rename",
+});
 
 // Mobile UI. Widget/view names map; layout, state and lifecycle models
 // do not (flutter build(), swiftui body, compose recomposition, RN
@@ -1277,4 +1597,632 @@ defineGroup("mobile", [
     theme: "MaterialTheme", alert: "AlertDialog", navigation: "NavHost",
     context: "LocalContext",
   }),
-]);
+  M("ionic", "typescript", ["@ionic/react", "@ionic/angular", "@ionic/vue"], {
+    app: "IonApp", view: "IonContent", text: "IonText",
+    image: "IonImg", button: "IonButton", list: "IonList",
+    input: "IonInput",
+    scaffold: "IonPage", alert: "IonAlert",
+    navigation: "IonRouterOutlet", column: "IonCol", row: "IonRow",
+    stack: "IonGrid",
+  }),
+], {
+  view: "T1 view: layout systems (flexbox/constraints/CSS) differ; visual parity not implied",
+  state: "T1 state: widget state/lifecycle models differ per toolkit",
+  navigation: "T2 navigation: stack/router models differ fundamentally; manual rewrite required",
+});
+
+// ---- MEGACOOK3: gap categories (http/cli/validation/dates/charts/ui/
+// routing/forms/query/utility/data/css-in-js) ----
+// Same honesty rules: alias-level only, every rename T1, concepts with
+// no counterpart stay verbatim + fw/alias-unmapped, notes classify the
+// semantic gap T1 (bridged, review) vs T2 (manual rewrite). Receiver
+// names are conventional (app/client/session/chart/d/schema/parser).
+
+// HTTP clients. Verb methods map dotted; error shapes, interceptors,
+// retry/streaming and sync-vs-async models do not. aiohttp/reqwest are
+// async-only, requests sync-only: that gap is T2, not a rename.
+defineGroup("http", [
+  M("axios", "", ["axios"], {
+    root: "axios", client: "axios.create", get: "axios.get", post: "axios.post",
+    put: "axios.put", delete: "axios.delete", patch: "axios.patch",
+    head: "axios.head", request: "axios.request",
+    intercept: "axios.interceptors", error: "AxiosError",
+    cancel: "axios.CancelToken", defaults: "axios.defaults",
+  }),
+  M("got", "typescript", ["got"], {
+    root: "got", client: "got.extend", get: "got.get", post: "got.post",
+    put: "got.put", delete: "got.delete", patch: "got.patch",
+    head: "got.head", error: "RequestError",
+    stream: "got.stream", paginate: "got.paginate",
+  }),
+  M("ky", "typescript", ["ky"], {
+    root: "ky", client: "ky.create", get: "ky.get", post: "ky.post",
+    put: "ky.put", delete: "ky.delete", patch: "ky.patch",
+    head: "ky.head", error: "HTTPError", timeout: "TimeoutError",
+  }),
+  M("superagent", "typescript", ["superagent"], {
+    root: "superagent", client: "superagent.agent", get: "superagent.get",
+    post: "superagent.post", put: "superagent.put",
+    delete: "superagent.delete", patch: "superagent.patch",
+    head: "superagent.head",
+  }),
+  M("requests", "", ["requests"], {
+    root: "requests", client: "requests.Session", get: "requests.get",
+    post: "requests.post", put: "requests.put",
+    delete: "requests.delete", patch: "requests.patch",
+    head: "requests.head", request: "requests.request",
+    error: "RequestException", auth: "HTTPBasicAuth",
+  }),
+  M("httpx", "", ["httpx"], {
+    root: "httpx", client: "httpx.Client", asyncClient: "httpx.AsyncClient",
+    get: "httpx.get", post: "httpx.post", put: "httpx.put",
+    delete: "httpx.delete", patch: "httpx.patch",
+    head: "httpx.head", request: "httpx.request",
+    error: "HTTPStatusError", transport: "httpx.MockTransport",
+  }),
+  M("aiohttp", "python", ["aiohttp"], {
+    root: "aiohttp", client: "aiohttp.ClientSession", get: "session.get",
+    post: "session.post", put: "session.put",
+    delete: "session.delete", patch: "session.patch",
+    head: "session.head", error: "ClientError",
+    timeout: "aiohttp.ClientTimeout", connector: "aiohttp.TCPConnector",
+  }),
+  M("reqwest", "rust", ["reqwest"], {
+    root: "reqwest", client: "reqwest.Client", get: "reqwest.get",
+    post: "client.post", put: "client.put", delete: "client.delete",
+    patch: "client.patch", head: "client.head",
+    request: "client.request", error: "reqwest.Error",
+  }),
+  M("faraday", "ruby", ["faraday"], {
+    root: "Faraday", client: "Faraday.new", get: "Faraday.get", post: "Faraday.post",
+    put: "Faraday.put", delete: "Faraday.delete",
+    patch: "Faraday.patch", head: "Faraday.head",
+    request: "conn.run_request", error: "Faraday.Error",
+  }),
+  M("guzzle", "php", ["GuzzleHttp\\Client", "GuzzleClient"], {
+    root: "GuzzleHttp", client: "GuzzleHttp.Client", get: "client.get",
+    post: "client.post", put: "client.put", delete: "client.delete",
+    patch: "client.patch", head: "client.head",
+    request: "client.request", error: "GuzzleException",
+    pool: "Pool",
+  }),
+], {
+  get: "T1 http: response/error shapes, JSON parsing and status handling differ per client",
+  client: "T1 http client: base URL, headers, timeout and retry defaults differ; re-review config",
+  intercept: "T2 interceptors/hooks: middleware chains have no name-level equivalent; manual rewrite required",
+  error: "T1 http errors: exception hierarchy and retryable-status classification differ",
+});
+
+// Validation. Builder names map; composition (chaining vs wrapping),
+// coercion, error formats and inference do not. ajv is JSON-Schema
+// compile/validate, arktype string-syntax types: both T2 vs builders.
+defineGroup("validation", [
+  M("zod", "", ["zod"], {
+    root: "z", string: "z.string", number: "z.number", boolean: "z.boolean",
+    object: "z.object", array: "z.array", literal: "z.literal",
+    enum: "z.enum", optional: "z.optional", nullable: "z.nullable",
+    union: "z.union", record: "z.record", tuple: "z.tuple",
+    validate: "schema.parse", safeValidate: "schema.safeParse",
+    error: "ZodError", coerce: "z.coerce", date: "z.date",
+    discriminated: "z.discriminatedUnion", refine: "schema.refine",
+  }),
+  M("valibot", "", ["valibot"], {
+    string: "string", number: "number", boolean: "boolean",
+    object: "object", array: "array", literal: "literal",
+    enum: "picklist", optional: "optional", nullable: "nullable",
+    union: "union", record: "record", tuple: "tuple",
+    validate: "parse", safeValidate: "safeParse",
+    error: "ValiError", date: "date", discriminated: "variant",
+    pipe: "pipe",
+  }),
+  M("yup", "typescript", ["yup"], {
+    string: "string", number: "number", boolean: "boolean",
+    object: "object", array: "array", date: "date", mixed: "mixed",
+    validate: "schema.validate", safeValidate: "schema.isValid",
+    error: "ValidationError", enum: "schema.oneOf",
+    literal: "schema.equals", tuple: "tuple", lazy: "lazy",
+  }),
+  M("joi", "typescript", ["joi"], {
+    root: "Joi", string: "Joi.string", number: "Joi.number", boolean: "Joi.boolean",
+    object: "Joi.object", array: "Joi.array", date: "Joi.date",
+    validate: "schema.validate", error: "ValidationError",
+    enum: "schema.valid", union: "Joi.alternatives",
+  }),
+  M("arktype", "typescript", ["arktype"], {
+    schema: "type", validate: "schema.assert", error: "ArkErrors",
+    scope: "scope", match: "match", module: "module",
+  }),
+  M("ajv", "typescript", ["ajv"], {
+    client: "Ajv", validate: "ajv.validate", compile: "ajv.compile",
+    addSchema: "ajv.addSchema", error: "ajv.errors",
+    formats: "addFormats",
+  }),
+  M("pydantic", "python", ["pydantic"], {
+    base: "BaseModel", field: "Field",
+    validate: "BaseModel.model_validate", error: "ValidationError",
+    config: "ConfigDict", fieldValidator: "field_validator",
+    modelValidator: "model_validator", adapter: "TypeAdapter",
+    root: "RootModel",
+  }),
+  M("marshmallow", "python", ["marshmallow"], {
+    base: "Schema", field: "fields.Field", string: "fields.String",
+    number: "fields.Float", int: "fields.Integer",
+    boolean: "fields.Boolean", date: "fields.Date",
+    validate: "schema.load", safeValidate: "schema.validate",
+    error: "ValidationError", postLoad: "post_load",
+    preLoad: "pre_load", validates: "validates",
+  }),
+], {
+  validate: "T1 validation: throw-vs-return-errors, coercion and error message formats differ",
+  string: "T1 schema builder: composition style (chain vs wrap) and defaults differ; arguments carried verbatim",
+  schema: "T2 schema syntax: string/JSON-schema definitions have no builder equivalent; manual rewrite required",
+  error: "T1 validation errors: issue paths/codes differ; consumers of error shape must be re-checked",
+});
+
+// Dates. Moment/dayjs objects mutable-vs-immutable and plugin models
+// differ; date-fns is pure functions; luxon DateTime is zone-aware.
+// Format tokens are mostly, not wholly, compatible (T1).
+defineGroup("dates", [
+  M("moment", "", ["moment"], {
+    parse: "moment", format: "d.format", add: "d.add",
+    subtract: "d.subtract", diff: "d.diff", valid: "d.isValid",
+    type: "Moment", utc: "moment.utc", duration: "moment.duration",
+    unix: "moment.unix", clone: "d.clone", startOf: "d.startOf",
+    endOf: "d.endOf", fromNow: "d.fromNow",
+  }),
+  M("dayjs", "", ["dayjs"], {
+    parse: "dayjs", format: "d.format", add: "d.add",
+    subtract: "d.subtract", diff: "d.diff", valid: "d.isValid",
+    type: "Dayjs", utc: "dayjs.utc", unix: "dayjs.unix",
+    clone: "d.clone", startOf: "d.startOf", endOf: "d.endOf",
+    fromNow: "d.fromNow", extend: "dayjs.extend",
+  }),
+  M("datefns", "typescript", ["date-fns"], {
+    parse: "parseISO", format: "format",
+    add: ["add", "addDays", "addMonths", "addYears"],
+    subtract: ["sub", "subDays", "subMonths"],
+    diff: "differenceInDays", valid: "isValid",
+    startOf: "startOfDay", endOf: "endOfDay",
+    fromNow: "formatDistanceToNow", parseFormat: "parse",
+    isBefore: "isBefore", isAfter: "isAfter",
+  }),
+  M("luxon", "typescript", ["luxon"], {
+    parse: "DateTime.fromISO", format: "d.toFormat", add: "d.plus",
+    subtract: "d.minus", diff: "d.diff", valid: "d.isValid",
+    type: "DateTime", utc: "DateTime.utc", duration: "Duration",
+    interval: "Interval", zone: "d.setZone", startOf: "d.startOf",
+    endOf: "d.endOf", fromNow: "d.toRelative",
+  }),
+  M("tempo", "typescript", ["@formkit/tempo"], {
+    parse: "parse", format: "format", add: "addDay",
+    diff: "diffDays", valid: "isValid",
+    fromNow: "relative", range: "range",
+  }),
+], {
+  format: "T1 date format: format tokens differ (moment/dayjs vs date-fns vs luxon); output must be snapshot-checked",
+  add: "T1 date arithmetic: DST/month-end clamping and mutability differ per library",
+  parse: "T1 date parse: strictness, timezone default and invalid-date handling differ",
+});
+
+// CLI. Decorator (click) vs annotation (typer) vs builder (commander/
+// clap/cobra) vs argparse: option/argument names map, help generation,
+// completion and exit-code behaviour do not.
+defineGroup("cli", [
+  M("click", "", ["click"], {
+    command: "click.command", group: "click.group",
+    option: ["option", "click.option"],
+    argument: ["argument", "click.argument"],
+    echo: ["echo", "click.echo"], confirm: "click.confirm",
+    prompt: "click.prompt", progress: "click.progressbar",
+    testing: "CliRunner",
+  }),
+  M("typer", "", ["typer"], {
+    app: "Typer", command: "app.command",
+    option: ["Option", "typer.Option"],
+    argument: ["Argument", "typer.Argument"],
+    echo: ["echo", "typer.echo"], confirm: "typer.confirm",
+    prompt: "typer.prompt", progress: "typer.progressbar",
+    testing: "CliRunner",
+  }),
+  M("commander", "typescript", ["commander"], {
+    app: "Command", command: "program.command", option: "Option",
+    argument: "Argument", parse: "program.parse",
+    version: "program.version", help: "program.help",
+    action: "program.action", hook: "program.hook",
+  }),
+  M("yargs", "typescript", ["yargs"], {
+    app: "yargs", command: "parser.command", option: "parser.option",
+    argument: "parser.positional", parse: "parser.parse",
+    version: "parser.version", help: "parser.help",
+    demand: "parser.demandCommand", middleware: "parser.middleware",
+  }),
+  M("argparse", "python", ["argparse"], {
+    app: "ArgumentParser", argument: "parser.add_argument",
+    parse: "parser.parse_args", group: "parser.add_argument_group",
+    subparsers: "parser.add_subparsers", help: "parser.print_help",
+    error: "parser.error", namespace: "Namespace",
+  }),
+  M("cobra", "go", ["github.com/spf13/cobra"], {
+    command: "cobra.Command", option: "cmd.Flags",
+    parse: "cmd.Execute", help: "cmd.Help", version: "cmd.Version",
+    echo: "cmd.Println", group: "cmd.AddGroup",
+    addCommand: "rootCmd.AddCommand", completion: "cmd.GenBashCompletion",
+  }),
+  M("clap", "rust", ["clap"], {
+    command: "Command", argument: "Arg",
+    parse: "cmd.get_matches", derive: "Parser", subcommand: "Subcommand",
+    valueEnum: "ValueEnum",
+  }),
+  M("thor", "ruby", ["thor"], {
+    app: "Thor", option: "option", argument: "argument",
+    parse: "Thor.start", echo: "say", group: "Thor::Group",
+    help: "Thor.help", desc: "desc",
+  }),
+], {
+  option: "T1 cli option: defaults, env fallback, prompting and type coercion differ per library",
+  command: "T1 cli command: subcommand dispatch, help and completion generation differ",
+  parse: "T1 cli parse: error messages, exit codes and unknown-flag handling differ",
+});
+
+// Charts. Imperative canvas (chartjs/echarts/highcharts/apex),
+// declarative components (recharts), grammar (d3), figure (matplotlib)
+// and trace (plotly) models are T2 apart; only entrypoint, chart-type
+// component and lifecycle (render/update/destroy) names map.
+defineGroup("charts", [
+  M("chartjs", "typescript", ["chart.js"], {
+    root: "Chart", update: "chart.update", destroy: "chart.destroy",
+    register: "Chart.register", resize: "chart.resize",
+    type: "ChartType",
+  }),
+  M("echarts", "typescript", ["echarts"], {
+    root: "echarts.init", render: "chart.setOption",
+    destroy: "chart.dispose", resize: "chart.resize",
+    registerTheme: "echarts.registerTheme", connect: "echarts.connect",
+  }),
+  M("recharts", "typescript", ["recharts"], {
+    root: "ResponsiveContainer", line: "LineChart", bar: "BarChart",
+    pie: "PieChart", scatter: "ScatterChart", area: "AreaChart",
+    axis: "XAxis", yAxis: "YAxis", tooltip: "Tooltip",
+    legend: "Legend", cartesianGrid: "CartesianGrid", cell: "Cell",
+  }),
+  M("d3", "typescript", ["d3"], {
+    root: ["d3.select", "select"], line: "line", area: "area",
+    pie: "pie", axis: "axisBottom", scale: "scaleLinear",
+    scaleBand: "scaleBand", scaleTime: "scaleTime",
+    transition: "transition", brush: "brush", zoom: "zoom",
+  }),
+  M("plotly", "typescript", ["plotly.js", "react-plotly.js"], {
+    root: "Plotly.newPlot", destroy: "Plotly.purge",
+    update: "Plotly.react", component: "Plot",
+    addTraces: "Plotly.addTraces", relayout: "Plotly.relayout",
+  }),
+  M("matplotlib", "python", ["matplotlib.pyplot"], {
+    root: "plt.figure", line: "plt.plot", bar: "plt.bar",
+    scatter: "plt.scatter", pie: "plt.pie", render: "plt.show",
+    subplot: "plt.subplots", xlabel: "plt.xlabel",
+    ylabel: "plt.ylabel", title: "plt.title", legend: "plt.legend",
+    save: "plt.savefig", axis: "plt.axis",
+  }),
+  M("highcharts", "typescript", ["highcharts"], {
+    root: "Highcharts.chart", update: "chart.update",
+    destroy: "chart.destroy", setOptions: "Highcharts.setOptions",
+    stock: "Highcharts.stockChart",
+  }),
+  M("apexcharts", "typescript", ["apexcharts"], {
+    root: "ApexCharts", render: "chart.render",
+    destroy: "chart.destroy", update: "chart.updateOptions",
+    appendData: "chart.appendData",
+  }),
+], {
+  root: "T2 chart root: imperative/declarative/grammar chart models differ fundamentally; manual rewrite required",
+  line: "T1 chart type: data shape, scales and animation defaults differ per library",
+  destroy: "T1 chart lifecycle: disposal/listener cleanup semantics differ",
+});
+
+// UI component libraries. Component names map; props, theming,
+// accessibility behaviour and controlled/uncontrolled models do not.
+// Radix is unstyled primitives (subpath imports collapse); shadcn is
+// copy-paste source, deliberately not a member.
+defineGroup("ui", [
+  M("mui", "typescript", ["@mui/material"], {
+    button: "Button", input: "TextField", dialog: "Dialog",
+    select: "Select", checkbox: "Checkbox", switch: "Switch",
+    table: "Table", card: "Card", tabs: "Tabs", tooltip: "Tooltip",
+    alert: "Alert", avatar: "Avatar", badge: "Badge", menu: "Menu",
+    drawer: "Drawer", provider: "ThemeProvider", slider: "Slider",
+    radio: "Radio", progress: "LinearProgress", snackbar: "Snackbar",
+    autocomplete: "Autocomplete", pagination: "Pagination",
+  }),
+  M("antd", "typescript", ["antd"], {
+    button: "Button", input: "Input", dialog: "Modal",
+    select: "Select", checkbox: "Checkbox", switch: "Switch",
+    table: "Table", card: "Card", tabs: "Tabs", tooltip: "Tooltip",
+    alert: "Alert", avatar: "Avatar", badge: "Badge", menu: "Menu",
+    drawer: "Drawer", provider: "ConfigProvider", slider: "Slider",
+    radio: "Radio", progress: "Progress", snackbar: "message",
+    autocomplete: "AutoComplete", pagination: "Pagination",
+    form: "Form", upload: "Upload", tree: "Tree",
+  }),
+  M("chakra", "typescript", ["@chakra-ui/react"], {
+    button: "Button", input: "Input", dialog: "Modal",
+    select: "Select", checkbox: "Checkbox", switch: "Switch",
+    table: "Table", card: "Card", tabs: "Tabs", tooltip: "Tooltip",
+    alert: "Alert", avatar: "Avatar", badge: "Badge", menu: "Menu",
+    drawer: "Drawer", provider: "ChakraProvider", slider: "Slider",
+    radio: "Radio", progress: "Progress", snackbar: "useToast",
+    pagination: "Pagination",
+  }),
+  M("mantine", "typescript", ["@mantine/core"], {
+    button: "Button", input: "TextInput", dialog: "Modal",
+    select: "Select", checkbox: "Checkbox", switch: "Switch",
+    table: "Table", card: "Card", tabs: "Tabs", tooltip: "Tooltip",
+    alert: "Alert", avatar: "Avatar", badge: "Badge", menu: "Menu",
+    drawer: "Drawer", provider: "MantineProvider", slider: "Slider",
+    radio: "Radio", progress: "Progress", autocomplete: "Autocomplete",
+    pagination: "Pagination", form: "useForm",
+  }),
+  M("radix", "typescript", ["@radix-ui/react-dialog", "@radix-ui/react-select", "@radix-ui/react-tabs"], {
+    dialog: "Dialog", select: "Select", checkbox: "Checkbox",
+    switch: "Switch", tabs: "Tabs", tooltip: "Tooltip",
+    avatar: "Avatar", menu: "DropdownMenu", slider: "Slider",
+    radio: "RadioGroup", progress: "Progress", alert: "AlertDialog",
+    popover: "Popover", accordion: "Accordion", separator: "Separator",
+  }),
+  M("vuetify", "typescript", ["vuetify", "vuetify/components"], {
+    button: "VBtn", input: "VTextField", dialog: "VDialog",
+    select: "VSelect", checkbox: "VCheckbox", switch: "VSwitch",
+    table: "VDataTable", card: "VCard", tabs: "VTabs",
+    tooltip: "VTooltip", alert: "VAlert", avatar: "VAvatar",
+    badge: "VBadge", menu: "VMenu", drawer: "VNavigationDrawer",
+    provider: "createVuetify", slider: "VSlider", radio: "VRadio",
+    progress: "VProgressLinear", snackbar: "VSnackbar",
+    autocomplete: "VAutocomplete", pagination: "VPagination",
+    form: "VForm",
+  }),
+  M("elementplus", "typescript", ["element-plus"], {
+    button: "ElButton", input: "ElInput", dialog: "ElDialog",
+    select: "ElSelect", checkbox: "ElCheckbox", switch: "ElSwitch",
+    table: "ElTable", card: "ElCard", tabs: "ElTabs",
+    tooltip: "ElTooltip", alert: "ElAlert", avatar: "ElAvatar",
+    badge: "ElBadge", menu: "ElMenu", drawer: "ElDrawer",
+    provider: "ElConfigProvider", slider: "ElSlider", radio: "ElRadio",
+    progress: "ElProgress", snackbar: "ElMessage",
+    autocomplete: "ElAutocomplete", pagination: "ElPagination",
+    form: "ElForm", upload: "ElUpload", tree: "ElTree",
+  }),
+  M("primereact", "typescript", ["primereact"], {
+    button: "Button", input: "InputText", dialog: "Dialog",
+    select: "Dropdown", checkbox: "Checkbox", switch: "InputSwitch",
+    table: "DataTable", card: "Card", tabs: "TabView",
+    tooltip: "Tooltip", alert: "Message", avatar: "Avatar",
+    badge: "Badge", menu: "Menu", drawer: "Sidebar",
+    slider: "Slider", radio: "RadioButton", progress: "ProgressBar",
+    snackbar: "Toast", autocomplete: "AutoComplete",
+    pagination: "Paginator", tree: "Tree",
+  }),
+], {
+  button: "T1 ui component: props/variants/theming differ per library; name rename only",
+  dialog: "T1 dialog: focus trap, portal and open-state models differ; accessibility must be re-checked",
+  provider: "T1 theme provider: theme shape and CSS-variable strategy differ fundamentally",
+  table: "T2 data table: sorting/filtering/pagination/virtualization models differ; manual rewrite required",
+});
+
+// Routing (client). Link/params/navigate names map; route definition,
+// data loading, guards and history models do not.
+defineGroup("routing", [
+  M("reactrouter", "typescript", ["react-router-dom", "react-router"], {
+    provider: "BrowserRouter", routes: "Routes", route: "Route",
+    link: "Link", navLink: "NavLink", navigate: "useNavigate",
+    params: "useParams", location: "useLocation", outlet: "Outlet",
+    data: "useLoaderData", redirect: "redirect",
+    searchParams: "useSearchParams", match: "useMatch",
+    blocker: "useBlocker", fetcher: "useFetcher",
+  }),
+  M("tanstackrouter", "typescript", ["@tanstack/react-router"], {
+    provider: "RouterProvider", router: "createRouter",
+    route: "createRoute", link: "Link", navigate: "useNavigate",
+    params: "useParams", location: "useRouterState",
+    outlet: "Outlet", redirect: "redirect",
+    searchParams: "useSearch", match: "useMatch",
+    blocker: "useBlocker", rootRoute: "createRootRoute",
+  }),
+  M("vuerouter", "typescript", ["vue-router"], {
+    router: "createRouter", link: "RouterLink", outlet: "RouterView",
+    routeHook: "useRoute", routerHook: "useRouter",
+    history: "createWebHistory", hashHistory: "createWebHashHistory",
+    guard: "beforeEach", params: "route.params",
+  }),
+  M("wouter", "typescript", ["wouter"], {
+    provider: "Router", routes: "Switch", route: "Route",
+    link: "Link", location: "useLocation", params: "useParams",
+    redirect: "Redirect", match: "useRoute", searchParams: "useSearch",
+  }),
+], {
+  link: "T1 routing link: active-state, prefetch and relative-resolution semantics differ",
+  params: "T1 route params: typing/validation and decoding differ per router",
+  redirect: "T1 redirect: throw-vs-return and status semantics differ",
+  route: "T2 route definition: file-based vs config vs JSX route trees differ fundamentally; manual rewrite required",
+});
+
+// Forms. useForm/field names map; validation timing, dirty/touched
+// tracking and submission models do not.
+defineGroup("forms", [
+  M("reacthookform", "typescript", ["react-hook-form"], {
+    useForm: "useForm", controller: "Controller",
+    provider: "FormProvider", fieldArray: "useFieldArray",
+    watch: "useWatch", formState: "useFormState",
+    register: "register", handleSubmit: "handleSubmit",
+  }),
+  M("formik", "typescript", ["formik"], {
+    useForm: "useFormik", form: "Formik", field: "Field",
+    formElement: "Form", error: "ErrorMessage",
+    fieldArray: "FieldArray", connect: "connect",
+  }),
+  M("veevalidate", "typescript", ["vee-validate"], {
+    useForm: "useForm", field: "useField", formElement: "Form",
+    fieldComponent: "Field", error: "ErrorMessage",
+    rule: "defineRule", fieldArray: "useFieldArray",
+    watch: "useFieldValue",
+  }),
+  M("tanstackform", "typescript", ["@tanstack/react-form"], {
+    useForm: "useForm", field: "form.Field", subscribe: "form.Subscribe",
+    validator: "formOptions", store: "useStore",
+  }),
+], {
+  useForm: "T1 form state: validation timing, dirty/touched and reset semantics differ",
+  field: "T1 field binding: controlled vs uncontrolled and ref registration differ",
+  fieldArray: "T1 field arrays: key identity and move/swap semantics differ",
+});
+
+// Data fetching / server state. Query/mutation hook names map; cache
+// keys, invalidation, retry and suspense models do not (T2 cache).
+defineGroup("query", [
+  M("reactquery", "typescript", ["@tanstack/react-query"], {
+    query: "useQuery", mutation: "useMutation", client: "QueryClient",
+    provider: "QueryClientProvider", clientHook: "useQueryClient",
+    invalidate: "queryClient.invalidateQueries",
+    suspenseQuery: "useSuspenseQuery", infinite: "useInfiniteQuery",
+    mutationState: "useMutationState", isFetching: "useIsFetching",
+  }),
+  M("swr", "typescript", ["swr"], {
+    query: "useSWR", mutation: "useSWRMutation", provider: "SWRConfig",
+    invalidate: "mutate", infinite: "useSWRInfinite",
+    subscription: "useSWRSubscription",
+  }),
+  M("apollo", "typescript", ["@apollo/client"], {
+    query: "useQuery", mutation: "useMutation", client: "ApolloClient",
+    provider: "ApolloProvider", tag: "gql", cache: "InMemoryCache",
+    subscription: "useSubscription", lazyQuery: "useLazyQuery",
+    fragment: "useFragment",
+  }),
+  M("urql", "typescript", ["urql"], {
+    query: "useQuery", mutation: "useMutation", client: "Client",
+    provider: "Provider", tag: "gql", cache: "cacheExchange",
+    subscription: "useSubscription", exchange: "fetchExchange",
+  }),
+], {
+  query: "T1 query hook: cache key, stale/retry and suspense semantics differ per library",
+  mutation: "T1 mutation: optimistic update and invalidation models differ",
+  cache: "T2 cache: normalized vs key-based cache models differ fundamentally; manual rewrite required",
+});
+
+// Utility. Bare names (map/filter/get) are generic: shadow protection
+// keeps locally bound names, everything else renames T1. Ramda is
+// curried/data-last, lodash data-first: argument order is T2.
+defineGroup("utility", [
+  M("lodash", "", ["lodash"], {
+    root: "_", map: ["_.map", "map"], filter: ["_.filter", "filter"],
+    reduce: ["_.reduce", "reduce"], cloneDeep: ["_.cloneDeep", "cloneDeep"],
+    debounce: ["_.debounce", "debounce"], throttle: ["_.throttle", "throttle"],
+    groupBy: ["_.groupBy", "groupBy"], uniq: ["_.uniq", "uniq"],
+    flatten: ["_.flatten", "flatten"], get: ["_.get", "get"],
+    set: ["_.set", "set"], merge: ["_.merge", "merge"],
+    pick: ["_.pick", "pick"], omit: ["_.omit", "omit"],
+    curry: ["_.curry", "curry"], compose: ["_.flowRight", "flowRight"],
+    pipe: ["_.flow", "flow"], chunk: ["_.chunk", "chunk"],
+    sortBy: ["_.sortBy", "sortBy"], keyBy: ["_.keyBy", "keyBy"],
+  }),
+  M("underscore", "", ["underscore"], {
+    root: "_", map: ["_.map", "map"], filter: ["_.filter", "filter"],
+    reduce: ["_.reduce", "reduce"], debounce: ["_.debounce", "debounce"],
+    throttle: ["_.throttle", "throttle"], groupBy: ["_.groupBy", "groupBy"],
+    uniq: ["_.uniq", "uniq"], flatten: ["_.flatten", "flatten"],
+    pick: ["_.pick", "pick"], omit: ["_.omit", "omit"],
+    compose: ["_.compose", "compose"], chunk: ["_.chunk", "chunk"],
+    sortBy: ["_.sortBy", "sortBy"], keyBy: ["_.indexBy", "indexBy"],
+    template: ["_.template", "template"],
+  }),
+  M("ramda", "typescript", ["ramda"], {
+    map: "map", filter: "filter", reduce: "reduce", cloneDeep: "clone",
+    groupBy: "groupBy", uniq: "uniq", flatten: "flatten",
+    get: "prop", set: "assoc", merge: "mergeDeepRight",
+    pick: "pick", omit: "omit", curry: "curry", compose: "compose",
+    pipe: "pipe", sortBy: "sortBy", lens: "lensProp",
+    evolve: "evolve", when: "when", unless: "unless",
+  }),
+  M("radash", "typescript", ["radash"], {
+    map: "map", filter: "filter", cloneDeep: "clone",
+    debounce: "debounce", throttle: "throttle", groupBy: "group",
+    uniq: "unique", flatten: "flat", get: "get", set: "set",
+    pick: "pick", omit: "omit", compose: "compose", chunk: "cluster",
+    sortBy: "sort", keyBy: "objectify", retry: "retry",
+    parallel: "parallel", tryit: "tryit",
+  }),
+], {
+  map: "T1 utility: argument order/currying differs (lodash data-first vs ramda data-last); call sites must be re-checked",
+  get: "T1 utility get: path syntax and default-value semantics differ",
+  cloneDeep: "T1 clone: deep-clone handling of functions/class instances differs",
+});
+
+// Data frames / arrays. Eager (pandas) vs lazy (polars) vs labelled
+// N-d (xarray) vs ndarray (numpy): names map, execution model is T2.
+defineGroup("data", [
+  M("numpy", "", ["numpy"], {
+    array: "np.array", mean: "np.mean", sum: "np.sum",
+    zeros: "np.zeros", ones: "np.ones", arange: "np.arange",
+    concat: "np.concatenate", reshape: "arr.reshape",
+    transpose: "np.transpose", dot: "np.dot", load: "np.load",
+    save: "np.save", random: "np.random.default_rng",
+  }),
+  M("pandas", "", ["pandas"], {
+    dataframe: "DataFrame", series: "Series", readCsv: "read_csv",
+    readParquet: "read_parquet", readJson: "read_json",
+    readExcel: "read_excel", concat: "pd.concat", merge: "pd.merge",
+    groupby: "df.groupby", mean: "df.mean", pivot: "df.pivot_table",
+    melt: "df.melt", toCsv: "df.to_csv", apply: "df.apply",
+    loc: "df.loc", iloc: "df.iloc",
+  }),
+  M("polars", "", ["polars"], {
+    dataframe: "DataFrame", series: "Series", readCsv: "read_csv",
+    readParquet: "read_parquet", readJson: "read_json",
+    readExcel: "read_excel", concat: "pl.concat", merge: "df.join",
+    groupby: "df.group_by", mean: "df.mean", col: "pl.col",
+    lazy: "LazyFrame", scanCsv: "scan_csv", pivot: "df.pivot",
+    melt: "df.unpivot", toCsv: "df.write_csv", apply: "df.map_elements",
+    select: "df.select", filter: "df.filter",
+  }),
+  M("xarray", "python", ["xarray"], {
+    dataframe: "Dataset", series: "DataArray",
+    readDataset: "open_dataset", concat: "xr.concat",
+    merge: "xr.merge", groupby: "ds.groupby", mean: "ds.mean",
+    sel: "ds.sel", isel: "ds.isel", toNetcdf: "ds.to_netcdf",
+    apply: "xr.apply_ufunc",
+  }),
+], {
+  dataframe: "T2 data model: eager/lazy/labelled execution and index semantics differ fundamentally; manual rewrite required",
+  groupby: "T1 groupby: aggregation, null handling and ordering semantics differ",
+  merge: "T1 join/merge: key matching, suffixes and row-order semantics differ",
+  array: "T1 array: dtype/shape/broadcasting semantics differ",
+  mean: "T1 aggregation: null/NaN handling and axis semantics differ",
+  readCsv: "T1 io: type inference, date parsing and null values differ per reader",
+});
+
+// CSS-in-JS. Runtime (styled/emotion) vs zero-runtime (stitches/panda
+// extraction): styled/css names map, SSR and cascade behaviour T2.
+defineGroup("css-in-js", [
+  M("styledcomponents", "typescript", ["styled-components"], {
+    styled: "styled", css: "css", keyframes: "keyframes",
+    provider: "ThemeProvider", global: "createGlobalStyle",
+    theme: "useTheme", serverSheet: "ServerStyleSheet",
+  }),
+  M("emotion", "typescript", ["@emotion/styled", "@emotion/react"], {
+    styled: "styled", css: "css", keyframes: "keyframes",
+    provider: "ThemeProvider", global: "Global", theme: "useTheme",
+    cache: "createCache", classNames: "ClassNames",
+  }),
+  M("stitches", "typescript", ["@stitches/react"], {
+    config: "createStitches", styled: "styled", css: "css",
+    keyframes: "keyframes", global: "globalCss", theme: "createTheme",
+    getCssText: "getCssText",
+  }),
+  M("pandacss", "typescript", ["@pandacss/dev", "styled-system/css"], {
+    config: "defineConfig", css: "css", cva: "cva",
+    styled: "styled", keyframes: "defineKeyframes",
+    global: "defineGlobalStyles", token: "token",
+    patterns: "definePattern",
+  }),
+], {
+  styled: "T1 styled: prop filtering, theme access and SSR extraction differ per library",
+  css: "T2 css runtime: runtime vs zero-runtime extraction changes cascade/SSR fundamentally; manual review required",
+  provider: "T1 theme provider: theme shape and token system differ",
+});
