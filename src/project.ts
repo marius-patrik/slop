@@ -264,13 +264,16 @@ export function translateTree(
     if (detected) base.from = detected.id;
 
     // Untranslated bucket: binary, unknown extension, or other language.
+    const DOC = new Set(["lang/markdown","lang/html","lang/latex","lang/typst","lang/rst","lang/asciidoc","lang/org","lang/xml","lang/css","lang/scss","lang/json","lang/yaml","lang/toml","lang/graphql","lang/protobuf","lang/thrift"]);
     const untranslatedReason = isBinaryContent(file.content)
       ? "binary content"
       : !detected
         ? "unknown extension"
         : onlyFrom && detected.id !== onlyFrom.id
           ? `source language ${detected.id} != from ${onlyFrom.id}`
-          : undefined;
+          : DOC.has(detected.id) && !DOC.has(target.id)
+            ? `document/data file, target ${target.id} is code`
+            : undefined;
     if (untranslatedReason) {
       if (!copyUntranslated) {
         skip({ ...base, reason: `${untranslatedReason}; copyUntranslated=false` });

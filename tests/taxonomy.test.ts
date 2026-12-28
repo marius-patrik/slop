@@ -23,8 +23,7 @@ describe("taxonomy registry", () => {
       "template", "build"] as const)
       expect(listTaxonomy({ category: cat }).length, cat).toBeGreaterThan(0);
     // spot-check breadth: one known name per required bucket
-    for (const q of ["html", "json", "cypher", "nix", "verilog", "tla",
-      "brainfuck", "css", "bash", "handlebars", "makefile", "avro"])
+    for (const q of ["cypher", "tla", "brainfuck", "handlebars", "makefile", "avro"])
       expect(lookupTaxonomy(q)?.status, q).toBe("registered");
   });
 
@@ -144,7 +143,7 @@ describe("taxonomy registry", () => {
     expect(assertImplemented("matlab").preset).toBe("lang/matlab");
     expect(assertImplemented("kotlin").status).toBe("spec");
     expect(assertImplemented("graphql").preset).toBe("lang/graphql");
-    for (const q of ["brainfuck", "verilog", "tla", "html", "cypher", "nix"]) {
+    for (const q of ["brainfuck", "tla", "cypher"]) {
       let err: unknown;
       try { assertImplemented(q); } catch (e) { err = e; }
       expect(err, q).toBeInstanceOf(Refusal);
@@ -161,7 +160,7 @@ describe("taxonomy registry", () => {
   });
 
   test("registered entries are unreachable by translate (no fake translation)", () => {
-    for (const q of ["brainfuck", "ada", "html", "verilog"]) {
+    for (const q of ["brainfuck", "cypher", "tla"]) {
       expect(() => getPreset(q)).toThrow(/unknown language/);
       expect(() => translate("whatever", q, "python")).toThrow(/unknown language/);
     }

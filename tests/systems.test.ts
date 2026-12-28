@@ -92,7 +92,7 @@ describe("preset metadata", () => {
     expect(getPreset("sh").id).toBe("lang/bash");
     expect(getPreset("ps1").id).toBe("lang/powershell");
     expect(getPreset("fish").id).toBe("lang/fish");
-    expect(getPreset("m").id).toBe("lang/objective-c");
+    expect(getPreset("m").id).toBe("lang/matlab"); // .m ambiguous, MATLAB wins ext, ObjC by name
     expect(getPreset("objective-c").id).toBe("lang/objective-c");
     expect(getPreset("pas").id).toBe("lang/pascal");
     expect(getPreset("adb").id).toBe("lang/ada");

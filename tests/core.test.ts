@@ -178,13 +178,13 @@ describe("refusal (T2, never silent)", () => {
 
 describe("unknown language", () => {
   test("translate throws, naming the known languages", () => {
-    expect(() => translate(TS_ADD, "cobol", "python")).toThrow(/unknown language "cobol"/);
-    expect(() => translate(TS_ADD, "ts", "cobol")).toThrow(/known:.*TypeScript/);
-    expect(() => getPreset("cobol")).toThrow(/definePreset/);
+    expect(() => translate(TS_ADD, "klingon", "python")).toThrow(/unknown language "klingon"/);
+    expect(() => translate(TS_ADD, "ts", "klingon")).toThrow(/known:.*TypeScript/);
+    expect(() => getPreset("klingon")).toThrow(/definePreset/);
   });
 
   test("tryTranslate does not swallow unknown-language errors as refusals", () => {
-    expect(() => tryTranslate(TS_ADD, "cobol", "python")).toThrow(/unknown language/);
+    expect(() => tryTranslate(TS_ADD, "klingon", "python")).toThrow(/unknown language/);
   });
 });
 
