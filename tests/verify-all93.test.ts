@@ -161,6 +161,15 @@ describe("toolchain specs for all 93 presets", () => {
     expect(verilog.reason).toContain("iverilog");
   });
 
+  test("timeout kills the process tree, pipe-holding grandchildren included", async () => {
+    if (!toolchainInventory(["bash"])[0]!.checkTool) return;
+    const t0 = Date.now();
+    const r = await runCode("(sleep 30) & echo hi; wait\n", "bash", { timeoutMs: 500 });
+    expect(r.status).toBe("timeout");
+    expect(r.stdout).toBe("hi\n");
+    expect(Date.now() - t0).toBeLessThan(10_000);
+  }, 30_000);
+
   test("bash really runs when present, named skip when not", async () => {
     if (!toolchainInventory(["bash"])[0]!.checkTool) {
       const r = await runCode("echo hi\n", "bash");

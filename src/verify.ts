@@ -180,7 +180,11 @@ async function exec(
   argv: string[], o: { cwd: string; stdin?: string; timeoutMs: number },
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; durationMs: number }> {
   const t0 = performance.now();
-  const proc = Bun.spawn(argv, {
+  // setsid: child becomes a process-group leader so a timeout can kill
+  // the whole tree (grandchildren holding the stdout pipe / forking
+  // exponentially, e.g. emitted bash fib). Fall back to direct spawn.
+  const setsid = Bun.which("setsid");
+  const proc = Bun.spawn(setsid ? [setsid, ...argv] : argv, {
     cwd: o.cwd,
     stdin: o.stdin !== undefined ? new TextEncoder().encode(o.stdin) : "ignore",
     stdout: "pipe", stderr: "pipe",
@@ -191,17 +195,36 @@ async function exec(
     },
   });
   let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, o.timeoutMs);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { process.kill(-proc.pid, "SIGKILL"); } catch { proc.kill("SIGKILL"); }
+  }, o.timeoutMs);
+  // Buffer streams incrementally and never await them past a short grace
+  // after exit/timeout: grandchildren can inherit the stdout pipe and
+  // hold it open long after the direct child is SIGKILLed (emitted bash
+  // fib forks command-substitution subshells exponentially — awaiting
+  // Response.text() hung the whole corpus past every timeout).
+  const collect = async (stream: ReadableStream<Uint8Array>) => {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for await (const chunk of stream) {
+        if (size < MAX_CAPTURE) { chunks.push(chunk); size += chunk.length; }
+      }
+    } catch { /* pipe torn down on kill */ }
+    return Buffer.concat(chunks).toString("utf8").slice(0, MAX_CAPTURE);
+  };
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
+    const stdoutP = collect(proc.stdout as ReadableStream<Uint8Array>);
+    const stderrP = collect(proc.stderr as ReadableStream<Uint8Array>);
+    const exitCode = await proc.exited;
+    const grace = new Promise<string>((r) => setTimeout(() => r(""), 2_000));
+    const [stdout, stderr] = await Promise.all([
+      Promise.race([stdoutP, grace]), Promise.race([stderrP, grace]),
     ]);
     return {
       exitCode: timedOut ? null : exitCode,
-      stdout: stdout.slice(0, MAX_CAPTURE),
-      stderr: stderr.slice(0, MAX_CAPTURE),
+      stdout, stderr,
       timedOut, durationMs: Math.round(performance.now() - t0),
     };
   } finally { clearTimeout(timer); }
