@@ -224,7 +224,7 @@ describe("expanded differential corpus", () => {
       expect(EXECUTABLE_TARGETS).toContain(lang);
     for (const lang of ["json", "markdown", "solidity", "protobuf", "css", "verilog"])
       expect(EXECUTABLE_TARGETS).not.toContain(lang);
-    expect(EXECUTABLE_TARGETS.length).toBe(54);
+    expect(EXECUTABLE_TARGETS.length).toBe(81); // +27 megacook2 executable specs
   });
 
   test("emitter crash is refused data, never throws (async JS -> bash)", async () => {

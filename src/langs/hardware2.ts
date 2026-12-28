@@ -1952,6 +1952,22 @@ function emitLlvm(module: Module): { code: string; losses: Losses } {
     mapOf: (k, v) => "ptr",
   });
   const out: string[] = [];
+  // calls to functions not defined here (print, externs) need a declare
+  // or the module does not assemble at all
+  const defined = new Set(module.decls.filter((d) => d.kind === "fn")
+    .map((d) => (d as Extract<Decl, { kind: "fn" }>).name));
+  const externs = new Map<string, number>();
+  walk(module, (o) => {
+    if (o.kind !== "call") return;
+    const callee = o.callee as Expr;
+    if (callee.kind === "name" && !defined.has(callee.name) &&
+        callee.name !== "select" && !externs.has(callee.name))
+      externs.set(callee.name, (o.args as Expr[]).length);
+  });
+  for (const [name, argc] of externs) {
+    once("T1", "llvm/extern", `call to undefined @${name} declared as i64 @${name}(i64...)`);
+    out.push(`declare i64 @${name}(${Array.from({ length: argc }, () => "i64").join(", ")})`);
+  }
   for (const d of module.decls) {
     switch (d.kind) {
       case "import":
@@ -1977,9 +1993,14 @@ function emitLlvm(module: Module): { code: string; losses: Losses } {
         break;
       case "doc": once("T2", "llvm/doc", "doc decl has no LLVM equivalent"); break;
       case "fn": {
-        out.push(`define ${ty(d.ret)} @${d.name}(${d.params.map((p) =>
+        // untyped ret defaults to i64 in ty(), but a body with no
+        // value-return (e.g. _main) must be void or `ret void` mismatches
+        const returnsValue = JSON.stringify(d.body).includes('"kind":"return"') &&
+          d.body.some((s) => s.kind === "return" && s.value);
+        const effRet = d.ret ?? (returnsValue ? T.int : T.void);
+        out.push(`define ${ty(effRet)} @${d.name}(${d.params.map((p) =>
           `${ty(p.type)} %${p.name}`).join(", ")}) {`);
-        out.push(...emitLlvmBody(d, ty, once));
+        out.push(...emitLlvmBody({ ...d, ret: effRet }, ty, once));
         out.push("}");
         break;
       }

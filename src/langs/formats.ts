@@ -1965,7 +1965,16 @@ export const cmake = dataPreset("lang/cmake", "CMake", ["cmake"],
       out.push(`project(${vars.PROJECT_NAME})`);
     for (const [k, x] of Object.entries(vars)) {
       if (k === "CMAKE_MINIMUM_REQUIRED" || k === "PROJECT_NAME") continue;
-      out.push(`set(${k} ${typeof x === "string" ? x : JSON.stringify(x)})`);
+      const raw = typeof x === "string" ? x : JSON.stringify(x);
+      // Unquoted JSON / ${...} in a set() argument is parsed by CMake
+      // (variable expansion, syntax errors on ${fib(10)}); a bracket
+      // argument is literal. Plain tokens keep the plain form.
+      if (/^[A-Za-z0-9_./:+-]+$/.test(raw)) out.push(`set(${k} ${raw})`);
+      else {
+        let eq = "=";
+        while (raw.includes(`]${eq}]`)) eq += "=";
+        out.push(`set(${k} [${eq}[${raw}]${eq}])`);
+      }
     }
     for (const t of targets) {
       const srcDeps = t.srcs?.length ? []
@@ -3575,7 +3584,277 @@ function liftXonsh(src: string, losses: Losses): Decl[] {
 }
 
 // ---- shell emit ------------------------------------------------------------------
+// Zsh emit: function return value via stdout (echo + return, like bash),
+// arithmetic in (( )), string concat via interpolation, 1-based arrays,
+// associative arrays for maps. The generic shell emit produced
+// `return $(( a + b ))` (exit status), `echo add(2, 3)` (parse error),
+// and `[[ ($x % 2) == 0 ]]` (parse error) — none of it ran.
+function emitZsh(decls: Decl[], losses: Losses): string {
+  const fnNames = new Set(decls.filter((d) => d.kind === "fn")
+    .map((d) => (d as Extract<Decl, { kind: "fn" }>).name));
+  const fnRets = new Map(decls.filter((d) => d.kind === "fn")
+    .map((d) => { const f = d as Extract<Decl, { kind: "fn" }>;
+      return [f.name, f.ret?.kind] as [string, string | undefined]; }));
+  const strVars = new Set<string>();
+  const arrayVars = new Set<string>();
+  const mapVars = new Set<string>();
+  let inFn = false;
+  const isStr = (e: Expr): boolean =>
+    e.kind === "string" || e.kind === "interp" ||
+    (e.kind === "binary" && e.op === "+" && (isStr(e.left) || isStr(e.right))) ||
+    (e.kind === "name" && strVars.has(e.name)) ||
+    (e.kind === "call" && e.callee.kind === "name" &&
+      (e.callee.name === "str" || fnRets.get(e.callee.name) === "string"));
+  const callArg = (e: Expr): string =>
+    // zsh has no namerefs: array arguments expand to positional params
+    e.kind === "name" && arrayVars.has(e.name) ? `"\${${e.name}[@]}"` : val(e);
+  const callStr = (name: string, args: Expr[]): string =>
+    `${name}${args.length ? " " + args.map(callArg).join(" ") : ""}`;
+  /** arithmetic context: bare names, calls via $(...) */
+  const arith = (e: Expr): string => {
+    switch (e.kind) {
+      case "int": case "float": return String(Math.trunc(e.value));
+      case "bool": return e.value ? "1" : "0";
+      case "name": return e.name;
+      case "binary": {
+        const op = e.op === "//" ? "/" : e.op;
+        return `(${arith(e.left)} ${op} ${arith(e.right)})`;
+      }
+      case "unary": return `${e.op}${arith(e.expr)}`;
+      case "call": {
+        const flat = e.callee.kind === "name" ? e.callee.name : null;
+        if (flat === "len" && e.args[0]?.kind === "name")
+          return `\${#${e.args[0].name}[@]}`;
+        if (flat && fnNames.has(flat)) return `$(${callStr(flat, e.args)})`;
+        return `$(${val(e)})`;
+      }
+      case "index":
+        if (e.object.kind === "name" && mapVars.has(e.object.name))
+          return `${e.object.name}[${e.index.kind === "string" ? e.index.value : arith(e.index)}]`;
+        return e.object.kind === "name"
+          ? `${e.object.name}[${e.index.kind === "int" ? e.index.value + 1 : `${arith(e.index)} + 1`}]`
+          : "0";
+      case "await": return arith(e.expr);
+      default: return val(e);
+    }
+  };
+  /** expansion inside double quotes */
+  const expand = (e: Expr): string => {
+    switch (e.kind) {
+      case "string": return e.value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$");
+      case "name": return `\${${e.name}}`;
+      case "int": case "float": return String(e.value);
+      case "call": {
+        const flat = e.callee.kind === "name" ? e.callee.name : null;
+        if (flat && fnNames.has(flat)) return `$(${callStr(flat, e.args)})`;
+        if (flat === "str") return expand(e.args[0]!);
+        return `$(${val(e)})`;
+      }
+      case "interp": return e.parts.map((p) =>
+        typeof p === "string" ? expand({ kind: "string", value: p }) : expand(p)).join("");
+      case "binary":
+        if (e.op === "+" && isStr(e)) return expand(e.left) + expand(e.right);
+        return `$(( ${arith(e)} ))`;
+      case "index": return val(e).replace(/^"|"$/g, "");
+      default: return `$(( ${arith(e)} ))`;
+    }
+  };
+  /** value context */
+  const val = (e: Expr): string => {
+    switch (e.kind) {
+      case "int": case "float": return String(e.value);
+      case "bool": return e.value ? "1" : "0";
+      case "string": return JSON.stringify(e.value);
+      case "null": return '""';
+      case "name": return `"$${e.name}"`;
+      case "interp": return `"${expand(e)}"`;
+      case "array": return `(${e.items.map(val).join(" ")})`;
+      case "map": return `(${e.entries.map(({ key, value }) =>
+        `${val(key)} ${val(value)}`).join(" ")})`;
+      case "binary":
+        if (e.op === "+" && isStr(e)) return `"${expand(e)}"`;
+        return `"$(( ${arith(e)} ))"`;
+      case "unary": return `"$(( ${arith(e)} ))"`;
+      case "call": {
+        const flat = e.callee.kind === "name" ? e.callee.name : null;
+        if (flat === "print") return `echo ${e.args.map(val).join(" ")}`;
+        if (flat === "len" && e.args[0]?.kind === "name")
+          return arrayVars.has(e.args[0].name)
+            ? `"\${#${e.args[0].name}[@]}"` : `"\${#${e.args[0].name}}"`;
+        if (flat === "str") return `"${expand(e.args[0]!)}"`;
+        if (flat && fnNames.has(flat)) return `"$(${callStr(flat, e.args)})"`;
+        return `"$(${flat ?? val(e.callee)}${e.args.length ? " " + e.args.map(callArg).join(" ") : ""})"`;
+      }
+      case "index": {
+        if (e.object.kind === "name" && mapVars.has(e.object.name))
+          return e.index.kind === "string"
+            ? `"\${${e.object.name}[${e.index.value}]}"`
+            : `"\${${e.object.name}[$${e.index.kind === "name" ? e.index.name : ""}]}"`;
+        if (e.object.kind === "name")
+          return `"\${${e.object.name}[${e.index.kind === "int" ? e.index.value + 1 : `$(( ${arith(e.index)} + 1 ))`}]}"`;
+        return '""';
+      }
+      case "member": return `"\${${e.object.kind === "name" ? e.object.name : ""}[${e.name}]}"`;
+      case "await": return val(e.expr);
+      default: return '""';
+    }
+  };
+  const cond = (e: Expr): string => {
+    if (e.kind === "binary" && (e.op === "&&" || e.op === "||"))
+      return `${cond(e.left)} ${e.op} ${cond(e.right)}`;
+    if (e.kind === "unary" && e.op === "!") return `! ${cond(e.expr)}`;
+    if (e.kind === "binary" && ["==", "!="].includes(e.op) &&
+        (isStr(e.left) || isStr(e.right)))
+      return `[[ ${val(e.left)} ${e.op} ${val(e.right)} ]]`;
+    if (e.kind === "bool") return e.value ? "true" : "false";
+    return `(( ${arith(e)} ))`;
+  };
+  const stmt = (s: Stmt, depth: number): string[] => {
+    const ind = "  ".repeat(depth);
+    switch (s.kind) {
+      case "comment": return [`${ind}# ${s.text}`];
+      case "let": {
+        if (s.type?.kind === "string" || (s.init && isStr(s.init))) strVars.add(s.name);
+        if (s.init?.kind === "array") {
+          arrayVars.add(s.name);
+          return [`${ind}${s.name}=(${s.init.items.map(val).join(" ")})`];
+        }
+        if (s.init?.kind === "map") {
+          mapVars.add(s.name);
+          return [`${ind}typeset -A ${s.name}=(` +
+            s.init.entries.map(({ key, value }) => `${val(key)} ${val(value)}`).join(" ") + ")"];
+        }
+        if (s.type?.kind === "array") arrayVars.add(s.name);
+        if (s.type?.kind === "map") mapVars.add(s.name);
+        return [`${ind}${s.name}=${s.init ? val(s.init) : '""'}`];
+      }
+      case "assign": {
+        if (s.target.kind === "index" && s.target.object.kind === "name") {
+          const name = s.target.object.name;
+          const idx = mapVars.has(name)
+            ? (s.target.index.kind === "string" ? s.target.index.value : val(s.target.index))
+            : s.target.index.kind === "int" ? String(s.target.index.value + 1)
+            : `$(( ${arith(s.target.index)} + 1 ))`;
+          return [`${ind}${name}[${idx}]=${val(s.value)}`];
+        }
+        const target = s.target.kind === "name" ? s.target.name : val(s.target);
+        if (s.op !== "=") {
+          if (isStr(s.value) || strVars.has(target))
+            return [`${ind}${target}+=${val(s.value)}`];
+          return [`${ind}(( ${target} ${s.op} ${arith(s.value)} ))`];
+        }
+        return [`${ind}${target}=${val(s.value)}`];
+      }
+      case "return":
+        if (!inFn) return s.value ? [`${ind}echo ${val(s.value)}`] : [];
+        losses.t1("zsh/return-stdout",
+          "function return value emitted via stdout; call sites capture with $(...)");
+        return s.value ? [`${ind}echo ${val(s.value)}`, `${ind}return 0`]
+          : [`${ind}return 0`];
+      case "break": case "continue": return [`${ind}${s.kind}`];
+      case "expr": {
+        const e = s.expr;
+        if (e.kind === "call" && e.callee.kind === "name") {
+          if (e.callee.name === "print")
+            return [`${ind}echo${e.args.length ? " " + e.args.map(val).join(" ") : ""}`];
+          return [`${ind}${callStr(e.callee.name, e.args)}`];
+        }
+        return [`${ind}${val(e)}`];
+      }
+      case "if": {
+        const lines = [`${ind}if ${cond(s.cond)}; then`,
+          ...s.then.flatMap((x) => stmt(x, depth + 1))];
+        if (s.else?.length === 1 && s.else[0]!.kind === "if") {
+          const inner = stmt(s.else[0]!, depth);
+          lines.push(inner[0]!.replace("if ", "elif "), ...inner.slice(1, -1));
+        } else if (s.else?.length) {
+          lines.push(`${ind}else`, ...s.else.flatMap((x) => stmt(x, depth + 1)));
+        }
+        lines.push(`${ind}fi`);
+        return lines;
+      }
+      case "while":
+        return [`${ind}while ${cond(s.cond)}; do`,
+          ...s.body.flatMap((x) => stmt(x, depth + 1)), `${ind}done`];
+      case "forRange":
+        return [`${ind}${s.name}=${val(s.from)}`,
+          `${ind}while (( ${s.name} ${s.inclusive ? "<=" : "<"} ${arith(s.to)} )); do`,
+          ...s.body.flatMap((x) => stmt(x, depth + 1)),
+          `${ind}  (( ${s.name}++ ))`, `${ind}done`];
+      case "forEach": {
+        const iter = s.iter.kind === "name" && arrayVars.has(s.iter.name)
+          ? `"\${${s.iter.name}[@]}"`
+          : s.iter.kind === "array" ? s.iter.items.map(val).join(" ")
+          : val(s.iter);
+        return [`${ind}for ${s.name} in ${iter}; do`,
+          ...s.body.flatMap((x) => stmt(x, depth + 1)), `${ind}done`];
+      }
+      case "forC":
+        losses.t2("zsh/for-c", "C-style for loop has no shell form");
+        return [`${ind}# slop T2 forC`];
+      case "native":
+        if (s.lang === "zsh") return s.source.split("\n").map((l) => ind + l);
+        losses.t2(`native/${s.lang}`, `native ${s.lang} statement cannot emit as zsh`);
+        return [`${ind}# slop T2 native ${s.lang}`];
+      default:
+        losses.t2(`zsh/${s.kind}`, `${s.kind} statement has no zsh form in this subset`);
+        return [`${ind}# slop T2 ${s.kind}`];
+    }
+  };
+  const out: string[] = [];
+  // a user main() that top-level code calls stays a function; otherwise
+  // main/_main bodies are the top level
+  const mainCalled = decls.some((d) => d.kind === "fn" && d.name === "_main" &&
+    d.body.some((s) => s.kind === "expr" && s.expr.kind === "call" &&
+      s.expr.callee.kind === "name" && s.expr.callee.name === "main"));
+  for (const d of decls) {
+    switch (d.kind) {
+      case "comment": out.push(`# ${d.text}`); break;
+      case "import": out.push(`source ${d.source}`); break;
+      case "const":
+        out.push(...stmt({ kind: "let", name: d.name, mutable: false, init: d.value }, 0));
+        break;
+      case "fn": {
+        if (d.name === "_main" || (d.name === "main" && d.params.length === 0 && !mainCalled)) {
+          inFn = false;
+          out.push(...d.body.flatMap((s) => stmt(s, 0)));
+          break;
+        }
+        if (d.params.some((p) => p.type))
+          losses.t1("zsh/param-types", "parameter types dropped (untyped shell)");
+        if (d.params.length)
+          losses.t1("zsh/params", `parameters of ${d.name} are positional ($1..) in zsh`);
+        const savedStr = new Set(strVars);
+        for (const p of d.params) {
+          if (p.type?.kind === "string") strVars.add(p.name);
+          if (p.type?.kind === "array") arrayVars.add(p.name);
+          if (p.type?.kind === "map") mapVars.add(p.name);
+        }
+        inFn = true;
+        out.push(`${d.name}() {`,
+          ...d.params.map((p, i) => p.type?.kind === "array"
+            ? `  local -a ${p.name}=("$@")`
+            : `  local ${p.name}="$${i + 1}"`),
+          ...d.body.flatMap((s) => stmt(s, 1)), "}");
+        inFn = false;
+        strVars.clear(); for (const v of savedStr) strVars.add(v);
+        break;
+      }
+      case "native":
+        if (d.lang === "zsh") out.push(d.source);
+        else { losses.t2(`native/${d.lang}`, `native ${d.lang} block cannot emit as zsh`);
+          out.push(`# slop T2 native ${d.lang}`); }
+        break;
+      default:
+        losses.t2(`zsh/${d.kind}`, `${d.kind} decl has no shell form`);
+        out.push(`# slop T2 ${d.kind}`);
+    }
+  }
+  return out.join("\n").trimEnd() + "\n";
+}
+
 function emitShell(decls: Decl[], lang: ShellLang, losses: Losses): string {
+  if (lang === "zsh") return emitZsh(decls, losses);
   const nameRef = lang === "xonsh" ? (n: string) => n : (n: string) => `$${n}`;
   const expr = (e: Expr): string => {
     if (lang === "zsh" && e.kind === "binary" &&
