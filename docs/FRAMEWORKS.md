@@ -164,7 +164,7 @@ mobile (nativescript, capacitor bridge — no widget names), data
 (plausible, fathom), errortracking (appsignal, newrelic), image
 (skimage, opencv — BGR/dtype not bridged by rename). New members add
 no many-to-one source collapse; +13 collision-inventory entries are
-pre-existing synonyms landing on new targets (665 total).
+pre-existing synonyms landing on new targets (665 total then; 715 after the idiom deepening below).
 
 Megacook6 categories: logging (sink/format T2, fatal-exit semantics
 flagged, loguru has no factory — preconfigured singleton), storage
@@ -207,6 +207,45 @@ hooks (`suspense`/`lazy`/`resource`, orm `hook`/`afterHook`), routing
 `outlet`), middleware (`use`/`plug`/`install`, `cors`, `static`,
 `errorHandler`, nest guards/interceptors/pipes, fastapi `Depends`).
 
+Idiom deepening (2026-12-28, frontend + backend concept tables only;
+base/pairs/categories unchanged at 498/4552/64): alias entries
+22987 -> 30100, note entries 32360 -> 65624, call renames 60 -> 58
+(express->axum `app.get` now aliases to the axum routing fn `get`
+instead of a hand call rename to `Router.route`; the path argument
+still has no rename-only home). Real API idioms, not just entrypoints:
+react `createPortal`/`useOptimistic`/`useActionState`/`cache`/`use`,
+vue `defineModel`/`defineSlots`/`defineExpose`/`useTemplateRef`/
+`Teleport`/`KeepAlive`/`onErrorCaptured`, svelte runes as written
+(`$state`/`$derived`/`$effect`/`$props`/`$bindable` now rename, plus
+`$derived.by`/`$effect.root`/`$state.snapshot` T2 gaps), angular
+`model`/`InjectionToken`/`DestroyRef`/`ErrorHandler`/
+`bootstrapApplication`, solid `Portal`/`children`/`createUniqueId`;
+backend request/response idioms (`req.params`/`request.params`/
+`ctx.params`/`c.req.param`/`c.Param`/`c.Params`/`chi.URLParam`,
+query/body/headers, `res.status`/`reply.code`/`c.status`/`put_status`,
+cookie/session/flash with security-review notes), binding decorators
+and extractors (nest `Param`/`Body`/`Query`/`Headers` <-> spring
+`PathVariable`/`RequestBody`/`RequestParam`/`RequestHeader` <->
+fastapi `Path`/`Query`/`Body`/`Header`/`Cookie`/`Form`/`UploadFile`
+<-> axum/actix `Path`/`Query`/`State`/`Data`), guards
+(`UseGuards` <-> `PreAuthorize` <-> `login_required`, T2), HTTP errors
+(`HTTPException`/`Http404`/`abort`/`NotFoundException`/`NewError`),
+`url_for`/`reverse`/`route`, template render, logger middleware
+(`middleware.Logger` -> `gin.Logger`). Every shared frontend/backend
+concept now carries a named T1/T2 note, as do core unique gaps
+(`useOptimistic`, `KeepAlive`, `defineOptions`, `$effect.root`,
+`ChangeDetectionStrategy`, `server$`, guards, sessions, CSRF, DI,
+transactions): a renamed or unmapped name surfaces its note, never a
+silent equivalence. Honest gaps stay unmapped: preact/inferno hooks
+(subpath packages, identity rename would hide the import move),
+`get_object_or_404` against flask, `UploadFile` against django,
+`NotFoundException` against spring, `Show`/`createResource` against
+react. Subpath-collapse import decls landing on one target source now
+merge (names unioned) instead of emitting a duplicate import;
+conflicting default aliases stay separate. A duplicate concept key in
+a member table collapses silently in JS, so
+`tests/frameworks-idioms-1228.test.ts` checks the table source.
+
 Deliberate non-mappings (unmapped T1, never faked): preact hooks
 (they live in `preact/hooks`, not core), nest/spring route decorators
 against express-style routers, turbopack build/dev (no standalone
@@ -234,4 +273,5 @@ Tests: `tests/frameworks.test.ts`, `tests/frameworks-megacook.test.ts`,
 `tests/megacook5-frameworks.test.ts`,
 `tests/megacook6-frameworks.test.ts`,
 `tests/megacook7-frameworks.test.ts`, `tests/megacook8-frameworks.test.ts`,
-`tests/megacook9-frameworks.test.ts`.
+`tests/megacook9-frameworks.test.ts`,
+`tests/frameworks-idioms-1228.test.ts`.

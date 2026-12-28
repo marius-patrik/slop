@@ -88,7 +88,7 @@ describe("meta: next/nuxt/sveltekit/remix/astro", () => {
     const r = translateFramework(
       `import Link from "next/link";\nimport { useRouter, useParams } from "next/navigation";\nconst el = Link({});\n`,
       "next", "nuxt");
-    expect(r.code).toContain(`import NuxtLink from "#app"`);
+    expect(r.code).toContain(`import NuxtLink, { useRouter, useParams } from "#app"`); // collapsed imports merge
     expect(r.code).toContain("NuxtLink({})");
     expect(unmapped(r)).toEqual(["useParams"]);
   });
@@ -176,7 +176,7 @@ describe("orm/db", () => {
     const knex = translateFramework(
       `import mongoose from "mongoose";\nimport { Schema } from "mongoose";\nconst s = Schema({});\n`,
       "mongoose", "knex");
-    expect(knex.code).toContain(`import knex from "knex"`);
+    expect(knex.code).toContain(`import knex, { Schema } from "knex"`); // collapsed imports merge
     expect(unmapped(knex)).toEqual(["Schema"]);
     const kysely = translateFramework(
       `import knex from "knex";\nconst db = knex({});\nconst t = knex.transaction();\n`,
@@ -322,7 +322,7 @@ describe("build", () => {
     const turbo = translateFramework(
       `import webpack from "webpack";\nimport { Configuration } from "webpack";\nconst c = webpack({});\n`,
       "webpack", "turbopack");
-    expect(turbo.code).toContain(`import { NextConfig } from "next"`);
+    expect(turbo.code).toContain(`import webpack, { NextConfig } from "next"`); // collapsed imports merge
     expect(unmapped(turbo)).toEqual(["webpack"]);
   });
 });
