@@ -214,27 +214,28 @@ as `refused` naming the crash instead of crashing the corpus
 mismatch, so the corpus cannot rot silently. Entries are in
 deterministic (case, target) order; concurrency defaults to 4.
 
-## Observed on the dev VM (2026-12-28)
+## Observed on the dev VM (2026-12-28, megacook-verify)
 
-Toolchains present: `bun`, `node`, `python3`, `gcc`, `g++`, `sqlite3`.
-All 18 languages now have a toolchain spec. Full corpus (52 entries):
+Toolchains present before: `bun`, `node`, `python3`, `perl`, `gcc`,
+`g++`, `clang`, `bash`, `sqlite3`. Installed via apt during this track:
+`lua5.4`/`luac`, `php-cli`, `ruby`, `jq`, `libxml2-utils` (`xmllint`) —
+so PHP/Ruby/Lua/JSON/XML/YAML(ruby fallback) now really check+run.
+`golang-go` + `rustc` install was attempted twice and OOM-killed under
+parallel-track memory pressure; Go/Rust (and Java/Kotlin/Swift/Dart/
+Scala/Haskell/Elixir/Zig/Julia/OCaml/R/C#/every check-only tool except
+jq/xmllint/clang/stdlib parsers) remain **skipped, tool named** — their
+argv wiring is fake-tool tested only, none are verified here.
 
-- Compile-only: **13 compile-ok, 37 skipped, 2 refused** (was 7/43/2
-  before C/C++/Zig/Haskell/Elixir/Lua/SQL specs; +6 = 3 Python cases ×
-  C/C++ now really compiled by gcc/g++).
-- Differential: **11 verified, 5 mismatch, 34 skipped, 2 refused.**
-  Verified adds Python → C++ (all 3 cases) and Python → C
-  (add-clamp-sum) on top of TypeScript/JavaScript.
-- Mismatch (real bugs, exposed by actually running the C):
-  Python → C fib-classify-interp prints a garbage integer instead of
-  `fizzbuzz` (string result printed as `%lld`); arrays-while
-  `count_even` returns 0. C++ passes both. Python → Kotlin still emits
-  `fun _main()` which is never called (caught without kotlinc).
-- Skipped, tool named: Zig/Haskell/Elixir/Lua (no `zig`/`ghc`/
-  `elixirc`/`luac` here — argv wiring is fake-tool tested only),
-  Go/Rust/Java/C#/PHP/Ruby/Swift/Kotlin, and SQL: sqlite3 is present
-  but the emitted plpgsql is a named skip, **not** a pass. None of
-  these are verified.
+Corpus is now 9 cases / 527 entries. A full differential run did not
+complete on this VM (OOM-killed at concurrency 4, then timed out under
+load even chunked) — no full-run counts are claimed. What is observed:
+the ts/js slice is 16 entries = 12 verified + 4 refused
+(classes/errors, Python parser gap), asserted in tests; strings/
+collections also verified to Ruby/Bash, collections/async to Perl,
+async to Lua/Ruby; strings->Perl mismatches (`hello-slop` vs `0`),
+strings/collections->Lua run-fail, async->Python mismatches (prints
+nothing), async->Bash emitter-crash refused. Deterministic
+refused/skipped accounting for all 527 entries is in the PR report.
 
 Suspected from reading emitted code, **not** compiler-observed (no
 toolchain here) — the corpus will confirm or clear each on a full machine:
@@ -247,3 +248,5 @@ toolchain here) — the corpus will confirm or clear each on a full machine:
   expression.
 - Bool/float printing diverges (`True`/`true`, `2.0`/`2`) — asserted as
   mismatches in `tests/verify.test.ts`, not hidden.
+- `len()`/`append()` emit untranslated (`len(nums)`, `nums.append(9)`)
+  and run-fail on TS/JS/Perl — collections case avoids them on purpose.
