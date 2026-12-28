@@ -4453,7 +4453,14 @@ function emitStylesheet(blocksIn: DocBlock[], lang: "css" | "scss",
     const lines: string[] = [];
     const declLines = b.declarations.map((d) => `${pad}  ${d.prop}: ${value(d.value)};`);
     if (lang === "scss" || isAtRule || !b.children?.length) {
-      lines.push(`${pad}${b.selector} {`, ...declLines);
+      lines.push(`${pad}${b.selector} {`);
+      if (lang === "css" && isAtRule && parentSelector && declLines.length) {
+        losses.t1("css/nesting",
+          `declarations under ${b.selector} wrapped in ${parentSelector}`);
+        lines.push(`${pad}  ${parentSelector} {`,
+          ...b.declarations.map((d) => `${pad}    ${d.prop}: ${value(d.value)};`),
+          `${pad}  }`);
+      } else lines.push(...declLines);
       for (const child of b.children ?? []) {
         if (lang === "css" && isAtRule && parentSelector &&
             child.kind === "rule" && !child.selector.startsWith("@")) {
