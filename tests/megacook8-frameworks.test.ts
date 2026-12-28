@@ -5,7 +5,7 @@
 // query vuequery/sveltequery/relay, utility es-toolkit/remeda) and
 // 8 new categories markdown/idgen/jwt/featureflags/terminalui/ml/
 // cron/csv (+48 base, +240 pairs). Total +70 base, +786 pairs:
-// 364/3370/48 categories -> 434/4156/56. Every concept in the new
+// 364/3370/48 categories -> 434/4156/56 (megacook9: 498/4552/64). Every concept in the new
 // tables carries a T1/T2 note, asserted per derived pair; identity
 // aliases are same spelling, not T0 equivalence. Alias-collision
 // check: new members introduce no many-to-one source collapse; the
@@ -41,18 +41,18 @@ const NEW_MEMBERS = [
 ];
 
 describe("megacook8 registry", () => {
-  test("434 base + 4156 pairs = 4590 (was 364/3370); coverage generated", () => {
+  test("498 base + 4552 pairs = 5050 (was 364/3370); coverage generated", () => {
     const cov = frameworkPairCoverage();
-    expect(cov.base).toBe(434); // +70
-    expect(cov.pairs).toBe(4156); // +786
+    expect(cov.base).toBe(498); // was 434 before megacook9
+    expect(cov.pairs).toBe(4552); // was 4156 before megacook9
     expect(cov.base + cov.pairs).toBe(listFrameworks().length);
-    expect(cov.derivedPairs).toBe(4158); // + cypress<->playwright x2
+    expect(cov.derivedPairs).toBe(4554); // + cypress<->playwright x2
     expect(cov.overlaps).toEqual([
       { pair: "cypress->playwright", categories: ["e2e", "testing"] },
       { pair: "playwright->cypress", categories: ["e2e", "testing"] },
     ]);
     expect(cov.derivedPairs - cov.pairs).toBe(cov.overlaps.length);
-    expect(Object.keys(cov.categories).length).toBe(56); // was 48
+    expect(Object.keys(cov.categories).length).toBe(64); // was 56 before megacook9
     expect(validateFrameworkRegistry()).toEqual([]);
     // Existing categories grew; new categories are 6 members each.
     expect(cov.categories.frontend).toEqual({ members: 12, derivedPairs: 132 });
@@ -104,7 +104,7 @@ describe("megacook8 registry", () => {
 
   test("alias-collision check: new members add no many-to-one source collapse", () => {
     const collisions = frameworkAliasCollisions();
-    expect(collisions.length).toBe(652); // was 577 before megacook8
+    expect(collisions.length).toBe(665); // was 652 before megacook9
     const fresh = new Set(NEW_MEMBERS);
     // No collapse originates from a new member's own concept table...
     expect(collisions.filter((c) => fresh.has(c.pair.split("->")[0])))

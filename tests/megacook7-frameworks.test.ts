@@ -26,18 +26,18 @@ const NEW_CATEGORIES = [
 ] as const;
 
 describe("megacook7 registry", () => {
-  test("434 base + 4156 pairs = 4590 (was 364/3370 before megacook8); coverage generated", () => {
+  test("498 base + 4552 pairs = 5050 (was 364/3370 before megacook8); coverage generated", () => {
     const cov = frameworkPairCoverage();
-    expect(cov.base).toBe(434); // +47
-    expect(cov.pairs).toBe(4156); // +276
+    expect(cov.base).toBe(498); // was 434 before megacook9
+    expect(cov.pairs).toBe(4552); // was 4156 before megacook9
     expect(cov.base + cov.pairs).toBe(listFrameworks().length);
-    expect(cov.derivedPairs).toBe(4158); // + cypress<->playwright x2
+    expect(cov.derivedPairs).toBe(4554); // + cypress<->playwright x2
     expect(cov.overlaps).toEqual([
       { pair: "cypress->playwright", categories: ["e2e", "testing"] },
       { pair: "playwright->cypress", categories: ["e2e", "testing"] },
     ]);
     expect(cov.derivedPairs - cov.pairs).toBe(cov.overlaps.length);
-    expect(Object.keys(cov.categories).length).toBe(56); // was 48 before megacook8
+    expect(Object.keys(cov.categories).length).toBe(64); // was 56 before megacook9
     expect(validateFrameworkRegistry()).toEqual([]);
     expect(FRAMEWORK_GROUPS.templating).toEqual([
       "ejs", "pug", "handlebars", "nunjucks", "mustache", "jinja2",

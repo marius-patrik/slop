@@ -19,18 +19,18 @@ const notes = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/note").map((e) => e.message);
 
 describe("megacook6 registry", () => {
-  test("434 base + 4156 pairs = 4590 (was 364/3370 before megacook8); coverage generated", () => {
+  test("498 base + 4552 pairs = 5050 (was 364/3370 before megacook8); coverage generated", () => {
     const cov = frameworkPairCoverage();
-    expect(cov.base).toBe(434);
-    expect(cov.pairs).toBe(4156);
+    expect(cov.base).toBe(498);
+    expect(cov.pairs).toBe(4552);
     expect(cov.base + cov.pairs).toBe(listFrameworks().length);
-    expect(cov.derivedPairs).toBe(4158); // + cypress<->playwright x2
+    expect(cov.derivedPairs).toBe(4554); // + cypress<->playwright x2
     expect(cov.overlaps).toEqual([
       { pair: "cypress->playwright", categories: ["e2e", "testing"] },
       { pair: "playwright->cypress", categories: ["e2e", "testing"] },
     ]);
     expect(cov.derivedPairs - cov.pairs).toBe(cov.overlaps.length);
-    expect(Object.keys(cov.categories).length).toBe(56); // was 48 before megacook8
+    expect(Object.keys(cov.categories).length).toBe(64); // was 56 before megacook9
     expect(validateFrameworkRegistry()).toEqual([]);
     expect(FRAMEWORK_GROUPS.logging).toEqual([
       "winston", "pino", "bunyan", "log4js", "loguru", "structlog",
@@ -38,11 +38,11 @@ describe("megacook6 registry", () => {
     expect(cov.categories.logging).toEqual({ members: 8, derivedPairs: 56 });
     expect(cov.categories.storage).toEqual({ members: 6, derivedPairs: 30 });
     expect(cov.categories.sms).toEqual({ members: 6, derivedPairs: 30 });
-    expect(cov.categories.analytics).toEqual({ members: 5, derivedPairs: 20 });
+    expect(cov.categories.analytics).toEqual({ members: 7, derivedPairs: 42 });
     expect(cov.categories.errortracking)
-      .toEqual({ members: 5, derivedPairs: 20 });
+      .toEqual({ members: 7, derivedPairs: 42 });
     expect(cov.categories.pdf).toEqual({ members: 6, derivedPairs: 30 });
-    expect(cov.categories.image).toEqual({ members: 5, derivedPairs: 20 });
+    expect(cov.categories.image).toEqual({ members: 7, derivedPairs: 42 });
     expect(getFramework("zap").lang).toBe("go");
     expect(getFramework("logrus").lang).toBe("go");
     expect(getFramework("loguru").lang).toBe("python");
