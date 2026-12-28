@@ -8,6 +8,8 @@ slop knows **422 formats by name**: 131 implemented presets,
 2 spec-driven presets, 289 registered-but-unimplemented.
 slop knows **422 formats by name**: 114 implemented presets,
 2 spec-driven presets, 306 registered-but-unimplemented.
+slop knows **422 formats by name**: 112 implemented presets,
+2 spec-driven presets, 308 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -425,27 +427,27 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| astro | Astro | registered | — | .astro | component |
-| blade | Blade | registered | — | — | web |
-| ejs | EJS | registered | — | .ejs | web |
-| erb | ERB | registered | — | .erb | web |
-| freemarker | FreeMarker | registered | — | .ftl | web |
-| haml | Haml | registered | — | .haml | web |
-| handlebars | Handlebars | registered | — | .hbs .handlebars | web |
-| jinja | Jinja | registered | — | .jinja .jinja2 .j2 | web |
-| liquid | Liquid | registered | — | .liquid | web |
-| mustache | Mustache | registered | — | .mustache | web |
-| nunjucks | Nunjucks | registered | — | .njk | web |
-| pug | Pug | registered | — | .pug .jade | web |
-| razor | Razor | registered | — | .cshtml .razor | web |
-| slim | Slim | registered | — | .slim | web |
-| smarty | Smarty | registered | — | .tpl | web |
-| svelte | Svelte | registered | — | .svelte | component |
-| thymeleaf | Thymeleaf | registered | — | — | web |
-| twig | Twig | registered | — | .twig | web |
-| velocity | Velocity | registered | — | .vm .vtl | web |
-| vue | Vue SFC | registered | — | .vue | component |
-| xslt | XSLT | registered | — | .xsl .xslt | xml-transform |
+| astro | Astro | implemented | lang/astro | .astro | component |
+| blade | Blade | implemented | lang/blade | — | web |
+| ejs | EJS | implemented | lang/ejs | .ejs | web |
+| erb | ERB | implemented | lang/erb | .erb | web |
+| freemarker | FreeMarker | implemented | lang/freemarker | .ftl | web |
+| haml | Haml | implemented | lang/haml | .haml | web |
+| handlebars | Handlebars | implemented | lang/handlebars | .hbs .handlebars | web |
+| jinja | Jinja | implemented | lang/jinja | .jinja .jinja2 .j2 | web |
+| liquid | Liquid | implemented | lang/liquid | .liquid | web |
+| mustache | Mustache | implemented | lang/mustache | .mustache | web |
+| nunjucks | Nunjucks | implemented | lang/nunjucks | .njk | web |
+| pug | Pug | implemented | lang/pug | .pug .jade | web |
+| razor | Razor | implemented | lang/razor | .cshtml .razor | web |
+| slim | Slim | implemented | lang/slim | .slim | web |
+| smarty | Smarty | implemented | lang/smarty | .tpl | web |
+| svelte | Svelte | implemented | lang/svelte | .svelte | component |
+| thymeleaf | Thymeleaf | implemented | lang/thymeleaf | — | web |
+| twig | Twig | implemented | lang/twig | .twig | web |
+| velocity | Velocity | implemented | lang/velocity | .vm .vtl | web |
+| vue | Vue SFC | implemented | lang/vue | .vue | component |
+| xslt | XSLT | implemented | lang/xslt | .xsl .xslt | xml-transform |
 
 ### data
 

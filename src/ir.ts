@@ -59,6 +59,7 @@ export type Stmt =
 export type Param = { name: string; type?: Type; default?: Expr };
 
 export type { DocBlock, DocData, DocInline, DocListItem } from "./doc-ir";
+export type { TplFilter, TplNode } from "./template-ir";
 
 export type Decl =
   | { kind: "fn"; name: string; params: Param[]; ret?: Type; body: Stmt[]; async?: boolean; exported?: boolean; span?: Span }
@@ -69,6 +70,7 @@ export type Decl =
   | { kind: "alias"; name: string; type: Type; span?: Span }
   | { kind: "comment"; text: string; span?: Span }
   | { kind: "doc"; blocks: import("./doc-ir").DocBlock[]; span?: Span }
+  | { kind: "template"; nodes: import("./template-ir").TplNode[]; span?: Span }
   | { kind: "native"; source: string; lang: string; span?: Span };
 
 export type Module = { name?: string; decls: Decl[] };
