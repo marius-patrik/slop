@@ -6,3 +6,7 @@ import "./java";
 import "./csharp";
 import "./php";
 import "./ruby";
+import "./haskell";
+import "./elixir";
+import "./lua";
+import "./sql";

@@ -125,6 +125,31 @@ TypeScript `number` is IR `float`, Python `int` is IR `int`, so
 (reported); a TypeScript-first cycle is hash-stable (see
 `tests/core.test.ts`).
 
+### Haskell, Elixir, Lua, SQL (hand presets, 2026-12-28)
+
+- **Haskell** `.hs .lhs`: equations + guards + literal-pattern equations
+  (if chains), signatures, `data` record -> struct / payload-free sum ->
+  enum, `do` blocks, tail `if`/`case`, list comprehensions/ranges, `let`/
+  `where`, lambdas. Nested if/case expressions, constructor patterns,
+  payload ADTs, typeclasses, monad operators: T2.
+- **Elixir** `.ex .exs`: `defmodule` flattened (`defstruct` -> struct,
+  `def`/`defp` -> fn, `@attr` -> const), `cond`/`case` (literal patterns),
+  comprehensions -> forEach, pipe, maps/keyword lists/atoms/tuples,
+  `IO.puts` -> print. Guards, multi-clause/pattern params, macros,
+  processes: T2. Emit: while/break/continue T2 (recursion required).
+- **Lua** `.lua`: `local function`/`function`, tables -> array/map,
+  numeric + generic `for`, `elseif`, `while`/`repeat`, `require` ->
+  import, `#xs` -> len, `..` -> +. Goto, metatables, coroutines,
+  varargs, non-1 for-step: T2; emit `continue` T2. 1-based indexing is
+  reported T1, not rebased.
+- **SQL** `.sql` (Postgres-flavoured): `CREATE TABLE` -> struct,
+  `CREATE TYPE AS ENUM` -> enum, `CREATE FUNCTION` (plpgsql/sql body) ->
+  fn, view -> const. Queries/DML lift to structured IR calls
+  (`select({columns, from, where, orderBy, limit})`, `insert`/`update`/
+  `delete` likewise) and emit back to SQL; `CASE` -> `caseWhen(...)`.
+  CTEs, subqueries, UNION, transactions, most other DDL: T2. NULL
+  three-valued logic is not modelled.
+
 ## Frameworks / libraries
 
 A framework preset is a name + host language; a **pair preset** adds import
