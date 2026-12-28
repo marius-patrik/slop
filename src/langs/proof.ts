@@ -1,6 +1,10 @@
 // Proof languages: Lean4, Coq, Agda, Idris2, Isabelle, F*, Dafny.
 // Shared subset engine (pure fns/consts/structs/enums/aliases/imports/main-print,
 // Dafny imperative stmts, Lean/Idris/Agda do-main) + per-language syntax tables.
+// Pattern equations/match arms lower to if-chains for literal, wildcard,
+// variable, Nat (zero/suc/S/Suc/n+1), list (nil/cons/::) and option
+// (none/some) patterns — exact over the IR int/array/option lowering,
+// bindings become lets. Other constructor patterns stay named T2.
 // INVARIANT: proof terms, tactics, theorems/lemmas, spec clauses
 // (requires/ensures/invariant/decreases), dependent/refinement types, axioms,
 // sorry/admit/holes are native T2 — never silently dropped or approximated.
@@ -387,6 +391,116 @@ function parseExprStr(lang: ProofLang, src: string, losses: Losses): Expr {
     losses.t2(`${lang}/parse`, `unparsed expression tail: ${p.toks.slice(p.pos).map((t) => t.v).join(" ")}`);
   return e;
 }
+/** Split a pattern list on top-level whitespace: `(suc n) (x :: xs)` -> 2. */
+function splitPats(s: string): string[] {
+  const out: string[] = []; let depth = 0, cur = "", inStr = false;
+  for (const c of trim(s)) {
+    if (inStr) { cur += c; if (c === '"') inStr = false; continue; }
+    if (c === '"') { inStr = true; cur += c; continue; }
+    if ("([{".includes(c)) depth++;
+    if (")]}".includes(c)) depth--;
+    if (depth === 0 && /\s/.test(c)) { if (cur) out.push(cur); cur = ""; continue; }
+    cur += c;
+  }
+  if (cur) out.push(cur);
+  // `n + 1` is one Nat pattern, not three
+  const merged: string[] = [];
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] === "+" && merged.length && i + 1 < out.length) {
+      merged[merged.length - 1] += ` + ${out[++i]}`;
+    } else merged.push(out[i]!);
+  }
+  return merged;
+}
+/** Pattern class for exhaustiveness: zero+succ / nil+cons / none+some
+ * cover their type; var/wildcard cover everything. */
+function patClass(pat: string): string {
+  const p = trim(pat).replace(/^\((.*)\)$/s, "$1").trim();
+  if (p === "_" || isVarPat(p)) return "any";
+  if (["zero", "Z", "O", "Nat.zero", "0"].includes(p)) return "zero";
+  if (/^(suc|S|Suc|Nat\.succ)\b/.test(p) || /^[A-Za-z_][\w']*\s*\+\s*1$/.test(p)) return "succ";
+  if (["[]", "nil", "Nil", "List.nil"].includes(p)) return "nil";
+  if (/::/.test(p) || /^cons\b/.test(p)) return "cons";
+  if (["none", "None", "nothing", "Nothing"].includes(p)) return "none";
+  if (/^(some|Some|just|Just)\b/.test(p)) return "some";
+  return "literal";
+}
+const patsCover = (pats: string[]): boolean => {
+  const classes = new Set(pats.map(patClass));
+  return classes.has("any") ||
+    (classes.has("zero") && classes.has("succ")) ||
+    (classes.has("nil") && classes.has("cons")) ||
+    (classes.has("none") && classes.has("some"));
+};
+const CTOR_WORDS = new Set(["zero", "suc", "nil", "none", "some", "just",
+  "Z", "S", "Suc", "O", "Nil", "None", "Some", "Just", "Nothing", "cons"]);
+const isVarPat = (p: string) => /^[a-z_][\w']*$/.test(p) && p !== "_" && !CTOR_WORDS.has(p);
+type PatResult = { cond?: Expr; binds: { name: string; init: Expr }[] };
+/** Pattern -> condition + bindings over scrutinee, or null (constructor
+ * pattern outside the Nat/list/option subset: caller refuses T2). */
+function patternCond(lang: ProofLang, rawPat: string, scrut: Expr,
+  losses: Losses): PatResult | null {
+  let pat = trim(rawPat);
+  if (pat.startsWith("(") && pat.endsWith(")") &&
+      topIndex(pat.slice(1, -1), ",") < 0)
+    pat = trim(pat.slice(1, -1));
+  const eq = (v: Expr): PatResult =>
+    ({ cond: { kind: "binary", op: "==", left: scrut, right: v }, binds: [] });
+  const int = (value: number): Expr => ({ kind: "int", value });
+  const len = (e: Expr): Expr =>
+    ({ kind: "call", callee: { kind: "name", name: "len" }, args: [e] });
+  if (pat === "_") return { binds: [] };
+  if (/^-?\d+(\.\d+)?$/.test(pat) || /^(true|false|True|False)$/.test(pat) ||
+      /^"(?:\\.|[^"\\])*"$/.test(pat))
+    return eq(parseExprStr(lang, pat, losses));
+  if (isVarPat(pat))
+    return { binds: scrut.kind === "name" && scrut.name === pat
+      ? [] : [{ name: pat, init: scrut }] };
+  // Nat zero
+  if (["zero", "Z", "O", "Nat.zero"].includes(pat)) return eq(int(0));
+  // Nat succ: suc n / S n / Suc n / Nat.succ n / n + 1 (recursive)
+  const succM = pat.match(/^(?:suc|S|Suc|Nat\.succ)\s+(.+)$/s) ??
+    pat.match(/^([A-Za-z_][\w']*|_)\s*\+\s*1$/);
+  if (succM) {
+    const inner: Expr = { kind: "binary", op: "-", left: scrut, right: int(1) };
+    const sub = patternCond(lang, succM[1]!, inner, losses);
+    if (!sub) return null;
+    const cond: Expr = { kind: "binary", op: ">=", left: scrut, right: int(1) };
+    return { cond: sub.cond
+      ? { kind: "binary", op: "&&", left: cond, right: sub.cond } : cond,
+      binds: sub.binds };
+  }
+  // list nil / cons
+  if (["[]", "nil", "Nil", "List.nil"].includes(pat))
+    return { cond: { kind: "binary", op: "==", left: len(scrut), right: int(0) }, binds: [] };
+  const consM = pat.match(/^(.+?)\s*::\s*(.+)$/s) ??
+    pat.match(/^cons\s+(\S+)\s+(.+)$/s);
+  if (consM) {
+    const head = patternCond(lang, consM[1]!,
+      { kind: "index", object: scrut, index: int(0) }, losses);
+    const tail = patternCond(lang, consM[2]!,
+      { kind: "call", callee: { kind: "name", name: "slice" },
+        args: [scrut, int(1), { kind: "null" }] }, losses);
+    if (!head || !tail) return null;
+    let cond: Expr = { kind: "binary", op: ">=", left: len(scrut), right: int(1) };
+    for (const c of [head.cond, tail.cond])
+      if (c) cond = { kind: "binary", op: "&&", left: cond, right: c };
+    return { cond, binds: [...head.binds, ...tail.binds] };
+  }
+  // option none / some
+  if (["none", "None", "nothing", "Nothing"].includes(pat))
+    return eq({ kind: "null" });
+  const someM = pat.match(/^(?:some|Some|just|Just)\s+(.+)$/s);
+  if (someM) {
+    const sub = patternCond(lang, someM[1]!, scrut, losses);
+    if (!sub) return null;
+    const cond: Expr = { kind: "binary", op: "!=", left: scrut, right: { kind: "null" } };
+    return { cond: sub.cond
+      ? { kind: "binary", op: "&&", left: cond, right: sub.cond } : cond,
+      binds: sub.binds };
+  }
+  return null;
+}
 /** Literal/wildcard/variable match|case -> if-chain (T0 computational).
  * Constructor patterns, guards, or-patterns: null (caller refuses T2).
  * Forms: match x with | 0 => a | _ => b   (Lean/Coq/F* ->, Dafny case)
@@ -411,31 +525,37 @@ function lowerLiteralMatch(lang: ProofLang, s: string, losses: Losses): Stmt[] |
     const pat = trim(a.slice(0, cut)).replace(/^case\s+/, "");
     const body = trim(a.slice(cut + 2));
     if (!pat || !body || /\bwhen\b|\bif\b/.test(noStrings(pat))) return null;
-    if (!(/^-?\d+(\.\d+)?$/.test(pat) || /^(true|false|True|False|_)$/.test(pat) ||
-          /^"(?:\\.|[^"\\])*"$/s.test(pat) || /^[a-z_][\w']*$/.test(pat))) {
-      losses.t2(`${lang}/match-pattern`, `constructor pattern "${pat}" in match/case is native-only`);
-      return null;
-    }
     arms.push({ pat, body });
   }
   const scrut = parseExprStr(lang, scrutinee, losses);
+  // validate patterns first: one bad constructor pattern refuses the match
+  const compiled: (PatResult | null)[] = arms.map((a) =>
+    patternCond(lang, a.pat, scrut, losses));
+  const bad = arms.findIndex((_, i) => compiled[i] === null);
+  if (bad >= 0) {
+    losses.t2(`${lang}/match-pattern`,
+      `constructor pattern "${arms[bad]!.pat}" in match/case is native-only`);
+    return null;
+  }
   const build = (i: number): Stmt[] => {
     if (i >= arms.length) {
+      if (patsCover(arms.map((a) => a.pat))) return [];
       losses.t2(`${lang}/match-nonexhaustive`,
         "match/case has no wildcard/variable arm; fallthrough has no IR equivalent");
       return [{ kind: "native", source: trim(s), lang }];
     }
     const { pat, body } = arms[i]!;
-    if (pat === "_") return parseBody(lang, body, losses);
-    if (/^[a-z_][\w']*$/.test(pat)) {
-      // variable pattern binds the scrutinee for the arm body
-      const stmts = parseBody(lang, body, losses);
-      return scrut.kind === "name" && scrut.name === pat ? stmts
-        : [{ kind: "let", name: pat, mutable: false, init: scrut }, ...stmts];
+    const pc = compiled[i]!;
+    const stmts: Stmt[] = [
+      ...pc.binds.map((b): Stmt => ({ kind: "let", name: b.name, mutable: false, init: b.init })),
+      ...parseBody(lang, body, losses)];
+    if (!pc.cond) {
+      if (i < arms.length - 1)
+        losses.t1(`${lang}/match-unreachable`,
+          `arms after wildcard/variable pattern "${pat}" are unreachable; dropped`);
+      return stmts;
     }
-    const cond: Expr = { kind: "binary", op: "==", left: scrut,
-      right: parseExprStr(lang, pat, losses) };
-    return [{ kind: "if", cond, then: parseBody(lang, body, losses), else: build(i + 1) }];
+    return [{ kind: "if", cond: pc.cond, then: stmts, else: build(i + 1) }];
   };
   return build(0);
 }
@@ -633,40 +753,52 @@ function renameName<T>(node: T, from: string, to: string): T {
   }
   return node;
 }
-/** Pattern equations (literal/var patterns) -> if-chain body. Constructor patterns T2. */
+/** Pattern equations -> if-chain body. Literal/var/Nat/list/option
+ * patterns lower (patternCond); other constructor patterns T2. */
 function equationsBody(lang: ProofLang, name: string, params: Param[],
   eqs: { pats: string[]; body: string }[], losses: Losses): Stmt[] {
-  if (eqs.length === 1 && eqs[0]!.pats.every((p) => /^[A-Za-z_][\w']*$/.test(p))) {
-    eqs[0]!.pats.forEach((p, i) => { if (params[i]) params[i]!.name = p; });
+  if (eqs.length === 1 && eqs[0]!.pats.every((p) => isVarPat(p) || p === "_")) {
+    eqs[0]!.pats.forEach((p, i) => {
+      if (params[i] && p !== "_") params[i]!.name = p;
+    });
     return parseBody(lang, eqs[0]!.body, losses);
   }
   const build = (i: number): Stmt[] => {
     if (i >= eqs.length) {
+      if (eqs.every((e) => e.pats.length === 1) &&
+          patsCover(eqs.map((e) => e.pats[0]!))) return [];
       losses.t2(`${lang}/pattern`, "non-exhaustive pattern equations have no IR fallthrough");
       return [{ kind: "native", source: `${name} equations`, lang }];
     }
     const eq = eqs[i]!;
     const conds: Expr[] = [];
+    const binds: { name: string; init: Expr }[] = [];
     let ok = true;
     eq.pats.forEach((p, j) => {
       const param = params[j]?.name ?? `p${j}`;
-      if (/^-?\d+$/.test(p) || /^(true|false|True|False)$/.test(p) || /^"/.test(p))
-        conds.push({ kind: "binary", op: "==", left: { kind: "name", name: param },
-          right: parseExprStr(lang, p, losses) });
-      else if (p === "_") { /* wildcard */ }
-      else if (/^[A-Za-z_][\w']*$/.test(p) && /^[a-z_]/.test(p)) { /* variable binding */ }
-      else ok = false; // constructor pattern
+      const pc = patternCond(lang, p, { kind: "name", name: param }, losses);
+      if (!pc) { ok = false; return; }
+      if (pc.cond) conds.push(pc.cond);
+      binds.push(...pc.binds);
     });
     if (!ok) {
       losses.t2(`${lang}/pattern`, `constructor pattern in ${name} equation is native-only`);
       return [{ kind: "native", source: `${name} ${eq.pats.join(" ")} = ${eq.body}`, lang }];
     }
     let body = parseBody(lang, eq.body, losses);
-    eq.pats.forEach((p, j) => {
-      const param = params[j]?.name ?? `p${j}`;
-      if (/^[a-z_]/.test(p) && p !== param) body = renameName(body, p, param);
-    });
-    if (conds.length === 0) return body;
+    // plain variable binds rename (no let needed); constructor binds let
+    const lets: Stmt[] = [];
+    for (const b of binds) {
+      if (b.init.kind === "name") body = renameName(body, b.name, b.init.name);
+      else lets.push({ kind: "let", name: b.name, mutable: false, init: b.init });
+    }
+    body = [...lets, ...body];
+    if (conds.length === 0) {
+      if (i < eqs.length - 1)
+        losses.t1(`${lang}/pattern-unreachable`,
+          `equations after a variable/wildcard equation of ${name} are unreachable; dropped`);
+      return body;
+    }
     const cond = conds.reduce((a, b) => ({ kind: "binary", op: "&&", left: a, right: b } as Expr));
     return [{ kind: "if", cond, then: body, else: build(i + 1) }];
   };
@@ -768,11 +900,20 @@ function liftLean(src: string): { module: Module; losses: Losses } {
     if (!dm) { decls.push(nativeDecl(losses, "lean", "decl", block, "unrecognised Lean declaration")); continue; }
     const [, kindKw, name, after] = dm as unknown as [string, string, string, string];
     const assignIdx = topIndex(after, ":=");
-    const sigPart = assignIdx >= 0 ? after.slice(0, assignIdx) : after;
-    const bodyPart = assignIdx >= 0 ? after.slice(assignIdx + 2) : "";
+    // equation def without := :  def f : Nat -> Nat | 0 => 1 | n + 1 => n
+    const armIdx = assignIdx < 0 ? topIndex(after, "|") : -1;
+    const sigPart = assignIdx >= 0 ? after.slice(0, assignIdx)
+      : armIdx >= 0 ? after.slice(0, armIdx) : after;
+    const bodyPart = assignIdx >= 0 ? after.slice(assignIdx + 2)
+      : armIdx >= 0 ? after.slice(armIdx) : "";
     const { params, rest: sigRest } = parseBinders("lean", sigPart, losses);
     const retStr = trim(sigRest.replace(/^:/, ""));
-    const ret = /^IO\b/.test(retStr) ? T.void : retStr ? parseType("lean", retStr, losses) : undefined;
+    let ret = /^IO\b/.test(retStr) ? T.void : retStr ? parseType("lean", retStr, losses) : undefined;
+    if (armIdx >= 0 && params.length === 0 && ret?.kind === "fn") {
+      // arrow signature carries the parameters: Nat -> Nat = (p0 : Nat) : Nat
+      ret.params.forEach((t, i) => params.push({ name: `p${i}`, type: t }));
+      ret = ret.ret;
+    }
     if (/\bby\b/.test(noStrings(bodyPart)) || scanProof("lean", bodyPart, losses)) {
       if (/\bby\b/.test(noStrings(bodyPart))) losses.t2("lean/tactic", "tactic proof (by ...) is native-only");
       scanTactics("lean", block, losses);
@@ -792,7 +933,7 @@ function liftLean(src: string): { module: Module; losses: Losses } {
     if (bodyPart.trim().startsWith("|")) { // pattern equations
       const eqs = splitTop(bodyPart, "|").map((part) => {
         const ai = topIndex(part, "=>");
-        return { pats: trim(part.slice(0, ai)).split(/\s+/).filter(Boolean), body: part.slice(ai + 2) };
+        return { pats: splitPats(part.slice(0, ai)), body: part.slice(ai + 2) };
       });
       decls.push({ kind: "fn", name, params, ret, body: equationsBody("lean", name, params, eqs, losses) });
       continue;
@@ -913,10 +1054,12 @@ function liftAgdaIdris(lang: "agda" | "idris", src: string): { module: Module; l
   const rawBlocks = blocks(clean, start);
   const merged: string[] = [];
   for (const b of rawBlocks) {
-    const eqName = b.match(/^([A-Za-z_][\w']*)\b[^:\n]*\s=\s/)?.[1];
+    // equation head: name pats = ... (pats may contain :: cons, not a
+    // signature colon)
+    const eqName = b.match(/^([A-Za-z_][\w']*)\b(?:[^:\n]|::)*?\s=\s/)?.[1];
     const prev = merged[merged.length - 1];
-    const prevName = prev?.match(/^([A-Za-z_][\w']*)\s*:/)?.[1] ??
-      prev?.match(/^([A-Za-z_][\w']*)\b[^:\n]*\s=\s/)?.[1];
+    const prevName = prev?.match(/^([A-Za-z_][\w']*)\s*:(?!:)/)?.[1] ??
+      prev?.match(/^([A-Za-z_][\w']*)\b(?:[^:\n]|::)*?\s=\s/)?.[1];
     if (eqName && prev && prevName === eqName) merged[merged.length - 1] = prev + "\n" + b;
     else merged.push(b);
   }
@@ -1039,7 +1182,7 @@ function finishEquations(lang: "agda" | "idris", name: string, sig: string | und
   const eqs = eqLines.map((l) => {
     const ai = topIndex(l, " = ");
     const lhs = ai >= 0 ? l.slice(0, ai) : l;
-    return { pats: trim(lhs).split(/\s+/).slice(1), body: ai >= 0 ? l.slice(ai + 3) : "" };
+    return { pats: splitPats(lhs).slice(1), body: ai >= 0 ? l.slice(ai + 3) : "" };
   });
   const whole = eqLines.join("\n");
   if (scanProof(lang, whole, losses) || /\bRefl\b|\brefl\b/.test(whole) ||
@@ -1057,12 +1200,12 @@ function finishEquations(lang: "agda" | "idris", name: string, sig: string | und
   if (sig) {
     if (/\{[^}]*:/.test(sig)) losses.t2(`${lang}/implicit-binder`, "implicit binder in signature is native-only");
     const patNames = (eqs[0]?.pats ?? []).map((_, i) =>
-      eqs.map((e) => e.pats[i]).find((p) => p && /^[a-z_]/.test(p)) ?? `p${i}`);
+      eqs.map((e) => e.pats[i]).find((p) => p && isVarPat(p)) ?? `p${i}`);
     const parsed = sigToParams(lang, sig.replace(/\{[^}]*\}\s*->\s*/g, ""), losses, patNames);
     params = parsed.params;
     ret = parsed.ret.kind === "named" && parsed.ret.name === "IO" ? T.void : parsed.ret;
   } else {
-    params = (eqs[0]?.pats ?? []).map((p, i) => ({ name: /^[a-z_]/.test(p) ? p : `p${i}` }));
+    params = (eqs[0]?.pats ?? []).map((p, i) => ({ name: isVarPat(p) ? p : `p${i}` }));
   }
   // alias: name : Set/Type ; name = Int
   if (sig && /^(Set|Type|Type\s+\d+)$/.test(trim(sig)) && eqs.length === 1 && eqs[0]!.pats.length === 0)
@@ -1148,12 +1291,11 @@ function liftIsabelle(src: string): { module: Module; losses: Losses } {
       decls.push({ kind: "native", source: trim(block), lang: "isabelle" }); continue;
     }
     let params: Param[] = [], ret: Type | undefined;
-    if (sigM) { const p = sigToParams("isabelle", sigM[1]!, losses); params = p.params; ret = p.ret; }
+    if (sigM) { const p = sigToParams("isabelle", sigM[1]!.replace(/=>/g, "->"), losses); params = p.params; ret = p.ret; }
     const eqs = eqStrs.map((q) => {
       const ai = topIndex(q, " = ");
       const lhs = ai >= 0 ? q.slice(0, ai) : q;
-      const lhsParts = trim(lhs).split(/\s+/);
-      return { pats: lhsParts.slice(1), body: ai >= 0 ? q.slice(ai + 3) : "" };
+      return { pats: splitPats(lhs).slice(1), body: ai >= 0 ? q.slice(ai + 3) : "" };
     }).filter((e) => e.body);
     if (eqs.length === 0) {
       decls.push(nativeDecl(losses, "isabelle", "definition", block, "definition without equation is native-only")); continue;
@@ -1161,7 +1303,7 @@ function liftIsabelle(src: string): { module: Module; losses: Losses } {
     if (params.length === 0 && eqs[0]!.pats.length === 0)
       decls.push({ kind: "const", name, type: ret, value: parseExprStr("isabelle", eqs[0]!.body, losses) });
     else {
-      if (params.length === 0) params = eqs[0]!.pats.map((p, i) => ({ name: /^[a-z_]/.test(p) ? p : `p${i}` }));
+      if (params.length === 0) params = eqs[0]!.pats.map((p, i) => ({ name: isVarPat(p) ? p : `p${i}` }));
       decls.push({ kind: "fn", name, params, ret, body: equationsBody("isabelle", name, params, eqs, losses) });
     }
   }
@@ -1417,15 +1559,30 @@ function liftDafny(src: string): { module: Module; losses: Losses } {
         return pm ? { name: pm[1]!, type: parseType("dafny", pm[2]!, losses) } : { name: p };
       });
       let ret: Type | undefined = fm[5] ? parseType("dafny", trim(fm[5]), losses) : undefined;
+      const namedReturns: { name: string; type: Type }[] = [];
       if (fm[4]) {
-        const rm = fm[4]!.match(/^([A-Za-z_][\w']*)\s*:\s*(.+)$/s);
-        if (rm) ret = parseType("dafny", rm[2]!, losses);
-        losses.t1("dafny/returns", "named return parameter lowered to return type");
+        for (const part of splitTop(fm[4]!, ",")) {
+          const rm = part.match(/^([A-Za-z_][\w']*)\s*:\s*(.+)$/s);
+          if (rm) namedReturns.push({ name: rm[1]!, type: parseType("dafny", rm[2]!, losses) });
+        }
+        if (namedReturns.length > 1)
+          losses.t2("dafny/multi-return",
+            "multiple named returns have no single IR return value; first is returned");
+        if (namedReturns.length) ret = namedReturns[0]!.type;
+        losses.t1("dafny/returns", "named return parameter lowered to let + return");
       }
       scanProof("dafny", header, losses); // requires/ensures/decreases -> T2, fn still lifted
-      const body = headKw === "function"
+      let body = headKw === "function"
         ? parseBody("dafny", trim(bodySrc), losses)
         : dafnyStmts(bodySrc, losses);
+      if (namedReturns.length && headKw === "method") {
+        body = [
+          ...namedReturns.map((r): Stmt =>
+            ({ kind: "let", name: r.name, type: r.type, mutable: true })),
+          ...body,
+          { kind: "return", value: { kind: "name", name: namedReturns[0]!.name } },
+        ];
+      }
       decls.push({ kind: "fn", name, params, ret: ret ?? (headKw === "method" ? T.void : undefined), body });
       continue;
     }
@@ -1756,8 +1913,9 @@ function emitMain(lang: ProofLang, d: Extract<Decl, { kind: "fn" }>, losses: Los
       return `definition main :: "unit" where\n  "main = ()"`;
   }
 }
-function emitDafnyStmt(s: Stmt, losses: Losses, methods: Set<string> = new Set()): string {
-  const body = (ss: Stmt[]) => ss.map((x) => emitDafnyStmt(x, losses, methods)
+function emitDafnyStmt(s: Stmt, losses: Losses, methods: Set<string> = new Set(),
+  resultName?: string): string {
+  const body = (ss: Stmt[]) => ss.map((x) => emitDafnyStmt(x, losses, methods, resultName)
     .split("\n").map((l) => "  " + l).join("\n")).join("\n");
   switch (s.kind) {
     case "let": return `var ${s.name}${s.type ? `: ${emitType("dafny", s.type, losses)}` : ""}${s.init ? ` := ${emitExpr("dafny", s.init, losses)}` : ""};`;
@@ -1768,8 +1926,13 @@ function emitDafnyStmt(s: Stmt, losses: Losses, methods: Set<string> = new Set()
     case "return": {
       if (!s.value) return "return;";
       const { pre, expr } = dafnyExtract(s.value, methods, losses);
+      // Dafny methods return via named result, not `return expr;`
+      if (resultName)
+        return [...pre, `${resultName} := ${emitExpr("dafny", expr, losses)};`, "return;"].join("\n");
       return [...pre, `return ${emitExpr("dafny", expr, losses)};`].join("\n");
     }
+    case "try": losses.t2("dafny/try", "try/catch has no Dafny form"); return "// slop T2 try";
+    case "throw": losses.t2("dafny/throw", "throw has no Dafny form"); return "// slop T2 throw";
     case "expr": {
       const { pre, expr } = dafnyExtract(s.expr, methods, losses);
       return [...pre, `${emitExpr("dafny", expr, losses)};`].join("\n");
@@ -1864,7 +2027,7 @@ function emitDecl(lang: ProofLang, d: Decl, losses: Losses, methods: Set<string>
               (d.ret && d.ret.kind !== "void");
             const ret = returnsValue
               ? ` returns (result: ${Ty(d.ret && d.ret.kind !== "void" ? d.ret : undefined)})` : "";
-            return `method ${d.name}(${ps.map((p) => `${p.name}: ${Ty(p.type)}`).join(", ")})${ret} {\n${d.body.map((s) => "  " + emitDafnyStmt(s, losses, methods).split("\n").join("\n  ")).join("\n")}\n}`;
+            return `method ${d.name}(${ps.map((p) => `${p.name}: ${Ty(p.type)}`).join(", ")})${ret} {\n${d.body.map((s) => "  " + emitDafnyStmt(s, losses, methods, returnsValue ? "result" : undefined).split("\n").join("\n  ")).join("\n")}\n}`;
           }
           return `function ${d.name}(${ps.map((p) => `${p.name}: ${Ty(p.type)}`).join(", ")})${d.ret ? `: ${Ty(d.ret)}` : ""} {\n  ${body}\n}`;
         }

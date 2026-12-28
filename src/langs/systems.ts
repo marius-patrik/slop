@@ -6,7 +6,10 @@
 // (+= -= *= /=), if/else, while, forRange, forEach, forC, break/continue,
 // calls, print/len (IR-neutral), literals, array/map/index/member, binary/
 // unary, interpolation, lambda (where the language has one), const, import,
-// struct/enum/alias (where idiomatic), comments, top-level stmts (_main).
+// struct/enum/alias (where idiomatic), comments, top-level stmts (_main),
+// case/switch/match (lowered to if/else chains; C-style fallthrough is
+// duplicated exactly, T1), try/catch/finally + throw/raise where the
+// language has them (emit to a language without them is a named T2).
 //
 // Never silent: anything outside the subset is a T2 loss entry (refusal),
 // anything bridged with a semantic delta is T1. Native decls from other
@@ -39,6 +42,47 @@ function scanT2(src: string, lang: string, losses: Losses,
   const code = stripStrings(src);
   for (const [re, construct, message] of rules)
     if (re.test(code)) t2(losses, `${lang}/${construct}`, message);
+}
+
+/** One case/switch/match arm; cond null = default/else/others arm. */
+export type CaseArm = { cond: Expr | null; body: Stmt[] };
+export const eqCond = (scrut: Expr, label: Expr): Expr =>
+  ({ kind: "binary", op: "==", left: scrut, right: label });
+export const orConds = (conds: Expr[]): Expr =>
+  conds.reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b } as Expr));
+export const rangeCond = (scrut: Expr, lo: Expr, hi: Expr): Expr =>
+  ({ kind: "binary", op: "&&",
+    left: { kind: "binary", op: ">=", left: scrut, right: lo },
+    right: { kind: "binary", op: "<=", left: scrut, right: hi } });
+/** Arms -> nested if/else. Default arm is the final else wherever it sat. */
+export function caseChain(arms: CaseArm[]): Stmt[] {
+  const def = arms.find((a) => a.cond === null);
+  const rest = arms.filter((a) => a.cond !== null);
+  const build = (i: number): Stmt[] => {
+    if (i >= rest.length) return def ? def.body : [];
+    const arm = rest[i]!;
+    const els = build(i + 1);
+    return [{ kind: "if", cond: arm.cond!, then: arm.body,
+      else: els.length ? els : undefined }];
+  };
+  return build(0);
+}
+/** C-style fallthrough: each arm body gains following arms until a
+ * break-terminated arm (breaks stripped; return/continue also stop). */
+export function fallthroughArms(arms: CaseArm[]): CaseArm[] {
+  const stops = (body: Stmt[]) => {
+    const last = body[body.length - 1];
+    return last !== undefined && ["break", "return", "continue", "throw"].includes(last.kind);
+  };
+  return arms.map((arm, i) => {
+    if (stops(arm.body)) return { ...arm, body: arm.body.filter((x) => x.kind !== "break") };
+    const body = [...arm.body];
+    for (let j = i + 1; j < arms.length; j++) {
+      body.push(...arms[j]!.body.filter((x) => x.kind !== "break"));
+      if (stops(arms[j]!.body)) break;
+    }
+    return { ...arm, body };
+  });
 }
 
 /** Blank out string contents (keep quotes/newlines) for safe regex scans. */
@@ -160,6 +204,13 @@ function walkStmts(ss: Stmt[], fn: (e: Expr) => void) {
         if (s.cond) walkExpr(s.cond, fn);
         if (s.step) walkStmts([s.step], fn);
         walkStmts(s.body, fn); break;
+      case "try":
+        walkStmts(s.body, fn);
+        if (s.catchBody) walkStmts(s.catchBody, fn);
+        s.catches?.forEach((c) => walkStmts(c.body, fn));
+        if (s.finallyBody) walkStmts(s.finallyBody, fn);
+        break;
+      case "throw": if (s.value) walkExpr(s.value, fn); break;
       default: break;
     }
   }
@@ -176,6 +227,7 @@ function emitGate(m: Module, lang: string, losses: Losses, opts: {
   lambda?: boolean; map?: boolean; await?: boolean; async?: boolean;
   struct?: boolean; enum?: boolean; alias?: boolean; import?: boolean;
   continueKw?: boolean; breakKw?: boolean;
+  try?: boolean; throw?: boolean;
 }) {
   walkModule(m, (e) => {
     if (e.kind === "lambda" && !opts.lambda)
@@ -195,9 +247,19 @@ function emitGate(m: Module, lang: string, losses: Losses, opts: {
         t2(losses, `${lang}/break`, "no break statement; restructure the loop");
       if (s.kind === "native")
         t2(losses, `native/${s.lang}`, `native block cannot emit as ${lang}`);
+      if (s.kind === "try" && !opts.try)
+        t2(losses, `${lang}/try`, "try/catch has no form in this subset");
+      if (s.kind === "throw" && !opts.throw)
+        t2(losses, `${lang}/throw`, "throw/raise has no form in this subset");
       if (s.kind === "if") { stmtGate(s.then); if (s.else) stmtGate(s.else); }
       if (s.kind === "while" || s.kind === "forRange" || s.kind === "forEach" || s.kind === "forC")
         stmtGate(s.body);
+      if (s.kind === "try") {
+        stmtGate(s.body);
+        if (s.catchBody) stmtGate(s.catchBody);
+        s.catches?.forEach((c) => stmtGate(c.body));
+        if (s.finallyBody) stmtGate(s.finallyBody);
+      }
     }
   };
   for (const d of m.decls) {
@@ -294,6 +356,8 @@ function bodyEnv(params: Param[], body: Stmt[], sigs: Map<string, Extract<Decl, 
       }
       if (s.kind === "if") { scan(s.then); if (s.else) scan(s.else); }
       if (s.kind === "while" || s.kind === "forC") scan(s.body);
+      if (s.kind === "try") { scan(s.body); if (s.catchBody) scan(s.catchBody);
+        s.catches?.forEach((c) => scan(c.body)); if (s.finallyBody) scan(s.finallyBody); }
     }
   };
   scan(body);
@@ -330,6 +394,8 @@ function collectVars(body: Stmt[], sigs: Map<string, Extract<Decl, { kind: "fn" 
       if (s.kind === "if") { scan(s.then); if (s.else) scan(s.else); }
       if (s.kind === "while" || s.kind === "forRange" || s.kind === "forEach" || s.kind === "forC")
         scan(s.body);
+      if (s.kind === "try") { scan(s.body); if (s.catchBody) scan(s.catchBody);
+        s.catches?.forEach((c) => scan(c.body)); if (s.finallyBody) scan(s.finallyBody); }
     }
   };
   scan(body);
@@ -347,6 +413,8 @@ function retType(d: Extract<Decl, { kind: "fn" }>,
       if (s.kind === "if") { scan(s.then); if (s.else) scan(s.else); }
       if (s.kind === "while" || s.kind === "forRange" || s.kind === "forEach" || s.kind === "forC")
         scan(s.body);
+      if (s.kind === "try") { scan(s.body); if (s.catchBody) scan(s.catchBody);
+        s.catches?.forEach((c) => scan(c.body)); if (s.finallyBody) scan(s.finallyBody); }
     }
   };
   scan(d.body);
@@ -368,6 +436,11 @@ function mapModuleExprs(m: Module, fn: (e: Expr) => Expr): Module {
       case "forRange": return { ...s, from: fix(s.from), to: fix(s.to), body: fixStmts(s.body) };
       case "forEach": return { ...s, iter: fix(s.iter), body: fixStmts(s.body) };
       case "forC": return { ...s, body: fixStmts(s.body) };
+      case "try": return { ...s, body: fixStmts(s.body),
+        catchBody: s.catchBody ? fixStmts(s.catchBody) : undefined,
+        catches: s.catches?.map((c) => ({ ...c, body: fixStmts(c.body) })),
+        finallyBody: s.finallyBody ? fixStmts(s.finallyBody) : undefined };
+      case "throw": return { ...s, value: s.value ? fix(s.value) : undefined };
       default: return s;
     }
   });
@@ -448,6 +521,11 @@ function prepModule(m: Module): Module {
           break;
         }
         case "forC": out.push({ ...s, body: stmts(s.body, [...scopes, scope]) }); break;
+        case "try": out.push({ ...s, body: stmts(s.body, [...scopes, scope]),
+          catchBody: s.catchBody ? stmts(s.catchBody, [...scopes, scope]) : undefined,
+          catches: s.catches?.map((c) => ({ ...c, body: stmts(c.body, [...scopes, scope]) })),
+          finallyBody: s.finallyBody ? stmts(s.finallyBody, [...scopes, scope]) : undefined }); break;
+        case "throw": out.push({ ...s, value: s.value ? clean(s.value) : undefined }); break;
         default: out.push(s);
       }
     }
@@ -618,6 +696,9 @@ export type StmtCfg = {
   forEach: (s: Extract<Stmt, { kind: "forEach" }>, body: string) => string;
   forC?: (s: Extract<Stmt, { kind: "forC" }>, body: string) => string;
   breakKw?: string; continueKw?: string;
+  /** try/catch/finally form; absent = comment placeholder (gate names T2) */
+  tryStmt?: (s: Extract<Stmt, { kind: "try" }>, body: (ss: Stmt[]) => string) => string;
+  throwStmt?: (s: Extract<Stmt, { kind: "throw" }>) => string;
   /** transform a whole stmt list (hoisted-decl langs turn let into assign) */
   mapStmts?: (ss: Stmt[]) => Stmt[];
 };
@@ -655,6 +736,12 @@ export function emitStmt(s: Stmt, cfg: StmtCfg): string {
     }
     case "break": return `${cfg.breakKw ?? "break"}${semi}`;
     case "continue": return `${cfg.continueKw ?? "continue"}${semi}`;
+    case "try":
+      return cfg.tryStmt ? cfg.tryStmt(s, body)
+        : cfg.comment("slop T2 try/catch (no form in this subset)");
+    case "throw":
+      return cfg.throwStmt ? cfg.throwStmt(s)
+        : cfg.comment("slop T2 throw (no form in this subset)");
     case "comment": return cfg.comment(s.text);
     case "native": return cfg.comment(`slop T2 native ${s.lang}: ${s.source}`);
   }
@@ -672,6 +759,10 @@ function letsToAssign(ss: Stmt[]): Stmt[] {
       case "while": case "forRange": case "forEach":
         return { ...s, body: letsToAssign(s.body) } as Stmt;
       case "forC": return { ...s, body: letsToAssign(s.body) };
+      case "try": return { ...s, body: letsToAssign(s.body),
+        catchBody: s.catchBody ? letsToAssign(s.catchBody) : undefined,
+        catches: s.catches?.map((c) => ({ ...c, body: letsToAssign(c.body) })),
+        finallyBody: s.finallyBody ? letsToAssign(s.finallyBody) : undefined };
       default: return s;
     }
   }).filter((s) => !(s.kind === "comment" && s.text.startsWith("decl ")));
@@ -686,6 +777,14 @@ function braceStmts(cfg: Partial<StmtCfg> & Pick<StmtCfg, "expr" | "comment" | "
     whileStmt: (c, b) => `while (${c}) {\n${indent(b)}\n}`,
     forRange: (s, b) => `for (int ${s.name} = ${cfg.expr(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${cfg.expr(s.to)}; ${s.name}++) {\n${indent(b)}\n}`,
     forEach: (s, b) => `foreach (${s.name}; ${cfg.expr(s.iter)}) {\n${indent(b)}\n}`,
+    tryStmt: (s, body) => {
+      const catches = s.catches?.length ? s.catches
+        : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+      return `try {\n${indent(body(s.body))}\n}` +
+        catches.map((c) => ` catch (${c.type ?? "Exception"} ${c.name ?? "e"}) {\n${indent(body(c.body))}\n}`).join("") +
+        (s.finallyBody ? ` finally {\n${indent(body(s.finallyBody))}\n}` : "");
+    },
+    throwStmt: (s) => `throw${s.value ? " " + cfg.expr(s.value) : ""}${semi}`,
     ...cfg,
   } as StmtCfg;
 }
@@ -914,7 +1013,12 @@ function parseParamsG(p: Parser, style: "name-type" | "type-name" | "name-type-s
       "Optional", "mut", "static", "nonatomic"].includes(p.peek().value)) p.next();
     if (p.is(")")) break;
     let name: string, type: Type | undefined;
-    if (style === "type-name") {
+    if (style === "type-name" && p.peek().kind === "ident" &&
+        [",", ")", "="].includes(p.peek(1).value) &&
+        !(p.peek().value in typeOpts.kinds)) {
+      // untyped param: Groovy `def f(x)` — name only, no type word
+      name = p.ident();
+    } else if (style === "type-name") {
       type = parseTypeG(p, typeOpts);
       name = p.ident();
       if (p.is("[") && p.peek(1).value === "]") { p.next(); p.next(); type = T.array(type); }
@@ -974,7 +1078,6 @@ function nimLift(source: string) {
   scanT2(source, "nim", losses, [
     [/\b(template|macro)\s+\w+/, "macro", "template/macro definitions are native-only"],
     [/\biterator\s+\w+/, "iterator", "iterators are native-only in this subset"],
-    [/\bcase\b[\s\S]*?\bof\b/, "case", "case/of is native-only in this subset"],
     [/\b(asm|emit)\b/, "emit", "asm/emit blocks are native-only"],
     [/\bptr\b|\baddr\b|\bunsafeAddr\b/, "pointer", "raw pointers are native-only"],
   ]);
@@ -1051,6 +1154,71 @@ function nimLift(source: string) {
       if (p.is("elif")) els = [stmt(known)!];
       else if (p.match("else")) els = suite(new Set(known));
       return { kind: "if", cond, then, else: els };
+    }
+    if (t.value === "case") {
+      p.next(); const scrut = expr(p);
+      p.skipNewlines();
+      const indented = p.peek().kind === "indent";
+      if (indented) p.next();
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipNewlines();
+        if (p.peek().kind === "dedent" || p.eof()) break;
+        if (p.match("of")) {
+          const conds: Expr[] = [];
+          for (;;) {
+            const lo = expr(p);
+            if (p.is("..")) {
+              p.next();
+              conds.push(rangeCond(scrut, lo, expr(p)));
+            } else conds.push(eqCond(scrut, lo));
+            if (!p.match(",")) break;
+          }
+          arms.push({ cond: orConds(conds), body: suite(new Set(known)) });
+          continue;
+        }
+        if (p.match("else")) {
+          arms.push({ cond: null, body: suite(new Set(known)) });
+          continue;
+        }
+        break;
+      }
+      if (indented && p.peek().kind === "dedent") p.next();
+      t1(losses, "nim/case", "case/of lowered to if/else chain");
+      const chain = caseChain(arms);
+      if (chain.length > 1) pending.push(...chain.slice(1));
+      return chain[0] ?? { kind: "comment", text: "empty case" };
+    }
+    if (t.value === "try") {
+      p.next();
+      const body = suite(new Set(known));
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      let finallyBody: Stmt[] | undefined;
+      for (;;) {
+        p.skipNewlines();
+        if (p.match("except")) {
+          const types: string[] = [];
+          while (!p.is(":") && p.peek().kind !== "newline" && !p.eof()) {
+            if (p.peek().kind === "ident") types.push(p.next().value);
+            else p.next();
+          }
+          catches.push({ type: types.join(", ") || undefined,
+            body: suite(new Set(known)) });
+          continue;
+        }
+        if (p.match("finally")) { finallyBody = suite(new Set(known)); continue; }
+        break;
+      }
+      return { kind: "try", body, catchName: catches[0]?.name,
+        catchType: catches[0]?.type, catchBody: catches[0]?.body,
+        catches: catches.length > 1 ? catches : undefined, finallyBody };
+    }
+    if (t.value === "raise") {
+      p.next();
+      const v = p.peek().kind === "newline" || p.peek().kind === "dedent" || p.eof()
+        ? undefined : expr(p);
+      p.skipNewlines();
+      return { kind: "throw", value: v };
     }
     if (t.value === "while") { p.next(); const cond = expr(p); return { kind: "while", cond, body: suite(new Set(known)) }; }
     if (t.value === "for") {
@@ -1134,6 +1302,10 @@ function nimLift(source: string) {
     }
     if (s.kind === "if") return { ...s, then: fixRanges(s.then), else: s.else ? fixRanges(s.else) : undefined };
     if (s.kind === "while") return { ...s, body: fixRanges(s.body) };
+    if (s.kind === "try") return { ...s, body: fixRanges(s.body),
+      catchBody: s.catchBody ? fixRanges(s.catchBody) : undefined,
+      catches: s.catches?.map((c) => ({ ...c, body: fixRanges(c.body) })),
+      finallyBody: s.finallyBody ? fixRanges(s.finallyBody) : undefined };
     return s;
   });
 
@@ -1257,7 +1429,7 @@ function nimLift(source: string) {
 function nimEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "nim", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "nim", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const needsTables = JSON.stringify(module).includes('"kind":"map"');
   const exprCfg = (env: Env): ExprCfg => ({
@@ -1300,6 +1472,14 @@ function nimEmit(module: Module) {
       whileStmt: (c, b) => `while ${c}:\n${indent(b || "discard")}`,
       forRange: (s, b) => `for ${s.name} in ${expr(s.from)} ${s.inclusive ? ".." : "..<"} ${expr(s.to)}:\n${indent(b || "discard")}`,
       forEach: (s, b) => `for ${s.name} in ${expr(s.iter)}:\n${indent(b || "discard")}`,
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `try:\n${indent(body(s.body) || "discard")}` +
+          catches.map((c) => `\nexcept${c.type ? " " + c.type : ""}:\n${indent(body(c.body) || "discard")}`).join("") +
+          (s.finallyBody ? `\nfinally:\n${indent(body(s.finallyBody) || "discard")}` : "");
+      },
+      throwStmt: (s) => `raise${s.value ? " " + expr(s.value) : ""}`,
     };
   };
   const out: string[] = [];
@@ -1361,7 +1541,6 @@ function crystalLift(source: string) {
     [/\bspawn\b|\bChannel\b/, "fiber", "spawn/Channel concurrency is native-only in this subset"],
     [/\bpointerof\b|\bPointer\b/, "pointer", "raw pointers are native-only"],
     [/(?<![\w.:\"]):[a-z_]\w*(?![\w])/, "symbol", "symbols are native-only in this subset"],
-    [/\bcase\b[\s\S]*?\bwhen\b/, "case", "case/when is native-only in this subset"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = commentsToSlash(source.replace(/^#!.*$/m, ""), ["#"]);
@@ -1437,7 +1616,7 @@ function crystalLift(source: string) {
     }
     return e;
   };
-  const ENDS = ["end", "else", "elsif"];
+  const ENDS = ["end", "else", "elsif", "when", "rescue", "ensure"];
 
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
@@ -1489,6 +1668,95 @@ function crystalLift(source: string) {
       const body = block(new Set(known));
       p.expect("end");
       return { kind: "while", cond: { kind: "bool", value: true }, body };
+    }
+    if (t.value === "case") {
+      p.next();
+      // case scrut / case (bare, when conds are booleans)
+      const scrut = p.is("when") ? undefined : expr(p);
+      const arms: CaseArm[] = [];
+      let typeArm = false;
+      for (;;) {
+        p.skipSemis();
+        if (p.match("when")) {
+          const conds: Expr[] = [];
+          for (;;) {
+            const label = expr(p);
+            if (!scrut) conds.push(label);
+            else if (label.kind === "binary" && (label.op === ".." || label.op === "..."))
+              conds.push(label.op === ".."
+                ? rangeCond(scrut, label.left, label.right)
+                : { kind: "binary", op: "&&",
+                    left: { kind: "binary", op: ">=", left: scrut, right: label.left },
+                    right: { kind: "binary", op: "<", left: scrut, right: label.right } });
+            else if (label.kind === "name" && /^[A-Z]/.test(label.name)) {
+              typeArm = true; conds.push(eqCond(scrut, label));
+            } else conds.push(eqCond(scrut, label));
+            if (!p.match(",")) break;
+          }
+          p.match("then");
+          arms.push({ cond: orConds(conds), body: block(new Set(known)) });
+          continue;
+        }
+        if (p.match("else")) {
+          arms.push({ cond: null, body: block(new Set(known)) });
+          continue;
+        }
+        break;
+      }
+      p.expect("end");
+      if (typeArm) {
+        t2(losses, "crystal/case-type",
+          "case/when Type (type dispatch) is native-only in this subset");
+        return { kind: "native", source: "case/when Type", lang: "crystal" };
+      }
+      t1(losses, "crystal/case", "case/when lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty case" };
+    }
+    if (t.value === "begin") {
+      p.next();
+      const body = block(new Set(known));
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      let finallyBody: Stmt[] | undefined;
+      for (;;) {
+        p.skipSemis();
+        const rescueLine = p.peek().span.line;
+        if (p.match("rescue")) {
+          // rescue / rescue ex / rescue ex : Type / rescue Type / rescue A | B
+          let cname: string | undefined, ctype: string | undefined;
+          if (p.peek().kind === "ident" && !ENDS.includes(p.peek().value) &&
+              p.peek().span.line === rescueLine) {
+            const first = p.ident();
+            if (p.match(":")) { cname = first; ctype = p.ident(); }
+            else if (/^[A-Z]/.test(first)) ctype = first;
+            else cname = first;
+          }
+          while (p.match("|")) {
+            const extra = p.ident();
+            ctype = ctype ? `${ctype} | ${extra}` : extra;
+          }
+          catches.push({ name: cname, type: ctype, body: block(new Set(known)) });
+          continue;
+        }
+        if (p.match("else")) {
+          t2(losses, "crystal/begin-else",
+            "begin/else (no-exception clause) is native-only in this subset");
+          block(new Set(known));
+          continue;
+        }
+        if (p.match("ensure")) { finallyBody = block(new Set(known)); continue; }
+        break;
+      }
+      p.expect("end");
+      return { kind: "try", body, catchName: catches[0]?.name,
+        catchType: catches[0]?.type, catchBody: catches[0]?.body,
+        catches: catches.length > 1 ? catches : undefined, finallyBody };
+    }
+    if (t.value === "raise") {
+      p.next();
+      const v = p.peek().span.line === t.span.line && !ENDS.includes(p.peek().value)
+        ? expr(p) : undefined;
+      return { kind: "throw", value: v };
     }
     if (t.value === "break") { p.next(); return { kind: "break" }; }
     if (t.value === "next") { p.next(); return { kind: "continue" }; }
@@ -1555,7 +1823,29 @@ function crystalLift(source: string) {
       const params = p.is("(") ? parseParamsG(p, "name-type", crystalTypeOpts(losses)) : [];
       const ret = p.match(":") ? parseTypeG(p, crystalTypeOpts(losses)) : undefined;
       const known = new Set(params.map((x) => x.name));
-      const body = block(known);
+      let body = block(known);
+      if (p.is("rescue") || p.is("ensure")) {
+        // def-level rescue/ensure wraps the whole body (implicit begin)
+        const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+        let finallyBody: Stmt[] | undefined;
+        for (;;) {
+          p.skipSemis();
+          if (p.match("rescue")) {
+            let cname: string | undefined, ctype: string | undefined;
+            if (p.peek().kind === "ident" && !ENDS.includes(p.peek().value)) {
+              const first = p.ident();
+              if (/^[A-Z]/.test(first)) ctype = first; else cname = first;
+            }
+            catches.push({ name: cname, type: ctype, body: block(new Set(known)) });
+            continue;
+          }
+          if (p.match("ensure")) { finallyBody = block(new Set(known)); continue; }
+          break;
+        }
+        body = [{ kind: "try", body, catchName: catches[0]?.name,
+          catchType: catches[0]?.type, catchBody: catches[0]?.body,
+          catches: catches.length > 1 ? catches : undefined, finallyBody }];
+      }
       p.expect("end");
       decls.push({ kind: "fn", name, params, ret, body, exported: true });
     } else if (p.is("struct") || p.is("class") || p.is("record")) {
@@ -1638,7 +1928,7 @@ function crystalLift(source: string) {
 function crystalEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "crystal", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "crystal", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   let immutableNoted = false;
   const exprCfg = (env: Env): ExprCfg => ({
@@ -1687,6 +1977,14 @@ function crystalEmit(module: Module) {
       forRange: (s, b) => `(${expr(s.from)}${s.inclusive ? ".." : "..."}${expr(s.to)}).each do |${s.name}|\n${indent(b)}\nend`,
       forEach: (s, b) => `${expr(s.iter)}.each do |${s.name}|\n${indent(b)}\nend`,
       continueKw: "next",
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `begin\n${indent(body(s.body))}` +
+          catches.map((c) => `\nrescue${c.name ? " " + c.name : ""}${c.type ? " : " + c.type : ""}\n${indent(body(c.body))}`).join("") +
+          (s.finallyBody ? `\nensure\n${indent(body(s.finallyBody))}` : "") + `\nend`;
+      },
+      throwStmt: (s) => `raise${s.value ? " " + expr(s.value) : ""}`,
     };
   };
   const out: string[] = [];
@@ -1814,6 +2112,103 @@ function braceStmt(p: Parser, cfg: BraceCfg, known: Set<string>): Stmt | null {
       return { kind: "forRange", name: init.name, from: init.init, to: cond.right,
         inclusive: cond.op === "<=", body };
     return { kind: "forC", init, cond, step, body };
+  }
+  if (t.value === "switch") {
+    // switch (scrut) { case a: case b: stmts; break; default: stmts }
+    // D also: case a: .. case b: (range). Fallthrough duplicated exactly.
+    p.next(); p.expect("(");
+    const scrut = cfg.expr(p); p.expect(")");
+    p.expect("{");
+    const arms: CaseArm[] = [];
+    let pendingConds: Expr[] = [];
+    let pendingDefault = false;
+    const flushEmpty = () => {
+      if (pendingConds.length || pendingDefault) {
+        arms.push({ cond: pendingDefault ? null : orConds(pendingConds), body: [] });
+        pendingConds = []; pendingDefault = false;
+      }
+    };
+    while (!p.is("}") && !p.eof()) {
+      p.skipSemis();
+      if (p.is("}")) break;
+      if (p.is("case") || p.is("default")) {
+        const isDef = p.is("default");
+        p.next();
+        if (isDef) { p.expect(":"); pendingDefault = true; }
+        else {
+          const lo = cfg.expr(p);
+          if (p.is("..")) { // D range case: case 1: .. case 3:
+            p.next(); p.expect("case");
+            const hi = cfg.expr(p); p.expect(":");
+            pendingConds.push(rangeCond(scrut, lo, hi));
+          } else {
+            p.expect(":");
+            pendingConds.push(eqCond(scrut, lo));
+          }
+        }
+        // another label immediately? empty arm shares next body via
+        // fallthrough duplication; keep collecting labels into one arm
+        p.skipSemis();
+        if (p.is("case") || p.is("default") || p.is("}")) continue;
+        const body: Stmt[] = [];
+        while (!p.is("case") && !p.is("default") && !p.is("}") && !p.eof()) {
+          const st = braceStmt(p, cfg, new Set(known));
+          if (st) body.push(st);
+          p.skipSemis();
+        }
+        arms.push({ cond: pendingDefault ? null : orConds(pendingConds), body });
+        pendingConds = []; pendingDefault = false;
+        continue;
+      }
+      // statement before first label: dead in C-family; keep, named T1
+      t1(cfg.losses, `${cfg.lang}/switch-prelude`,
+        "statements before first case label kept before the chain");
+      const st = braceStmt(p, cfg, new Set(known));
+      if (st) arms.unshift({ cond: { kind: "bool", value: true }, body: [st] });
+    }
+    flushEmpty();
+    p.expect("}");
+    t1(cfg.losses, `${cfg.lang}/switch`,
+      "switch lowered to if/else chain; fallthrough duplicated");
+    const chain = caseChain(fallthroughArms(arms));
+    return chain[0] ?? { kind: "comment", text: "empty switch" };
+  }
+  if (t.value === "try") {
+    p.next();
+    const body = braceBlock(p, cfg, new Set(known));
+    const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+    let finallyBody: Stmt[] | undefined;
+    for (;;) {
+      p.skipSemis();
+      if (p.match("catch")) {
+        let cname: string | undefined, ctype: string | undefined;
+        if (p.match("(")) {
+          // (Type name) / (name) / (Type) — last ident is the name when 2+
+          const words: string[] = [];
+          while (!p.is(")") && !p.eof()) {
+            if (p.peek().kind === "ident") words.push(p.next().value);
+            else p.next();
+          }
+          p.expect(")");
+          if (words.length >= 2) { ctype = words.slice(0, -1).join(" "); cname = words[words.length - 1]; }
+          else if (words.length === 1) ctype = words[0];
+        }
+        catches.push({ name: cname, type: ctype, body: braceBlock(p, cfg, new Set(known)) });
+        continue;
+      }
+      if (p.match("finally")) { finallyBody = braceBlock(p, cfg, new Set(known)); continue; }
+      break;
+    }
+    return { kind: "try", body,
+      catchName: catches[0]?.name, catchType: catches[0]?.type,
+      catchBody: catches[0]?.body,
+      catches: catches.length > 1 ? catches : undefined, finallyBody };
+  }
+  if (t.value === "throw") {
+    p.next();
+    const v = p.is(";") || p.is("}") ? undefined : cfg.expr(p);
+    p.skipSemis();
+    return { kind: "throw", value: v };
   }
   if (t.value === "return") {
     p.next();
@@ -2108,16 +2503,7 @@ function dLift(source: string) {
       }
       return null;
     },
-    extraStmt: (pp) => {
-      if (pp.is("switch")) {
-        t2(losses, "d/switch", "switch is native-only in this subset");
-        pp.next();
-        if (pp.is("(")) skipBalanced(pp, "(", ")");
-        if (pp.is("{")) skipBalanced(pp, "{", "}");
-        return { kind: "comment", text: "slop T2 d/switch" };
-      }
-      return undefined;
-    },
+    extraStmt: () => undefined,
   };
   // ~ concat: rewrite token ~ between operands to + (T1 once)
   let concatNoted = false;
@@ -2149,7 +2535,7 @@ function fixMemberCalls(m: Module, _map: Record<string, string | null>,
 function dEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "d", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "d", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const { main, userMain } = splitModule(module);
   const exprCfg = (env: Env): ExprCfg => ({
@@ -2325,12 +2711,39 @@ function vLift(source: string) {
         void condSave;
         return null;
       }
-      if (pp.is("match")) {
-        t2(losses, "v/match", "match is native-only in this subset");
-        pp.next();
-        while (!pp.is("{") && !pp.eof()) pp.next();
-        if (pp.is("{")) skipBalanced(pp, "{", "}");
-        return { kind: "comment", text: "slop T2 v/match" };
+      if (pp.is("match") || (pp.is("return") && pp.peek(1).value === "match")) {
+        // match scrut { 1 { stmts } 2, 3 { stmts } else { stmts } }
+        // value arms { expr } in return position become returns.
+        const isReturn = pp.match("return");
+        pp.expect("match");
+        const scrut = expr(pp);
+        pp.expect("{");
+        const arms: CaseArm[] = [];
+        while (!pp.is("}") && !pp.eof()) {
+          pp.skipSemis();
+          if (pp.is("}")) break;
+          let cond: Expr | null = null;
+          if (!pp.match("else")) {
+            const conds: Expr[] = [];
+            for (;;) {
+              const lo = expr(pp);
+              if (pp.is("..")) { pp.next(); conds.push(rangeCond(scrut, lo, expr(pp))); }
+              else conds.push(eqCond(scrut, lo));
+              if (!pp.match(",")) break;
+            }
+            cond = orConds(conds);
+          }
+          const body = braceBlock(pp, cfg, new Set(known));
+          arms.push({ cond, body: isReturn
+            ? body.map((st) => st.kind === "expr"
+                ? { kind: "return", value: st.expr } as Stmt : st)
+            : body });
+          pp.skipSemis();
+        }
+        pp.expect("}");
+        t1(losses, "v/match", "match lowered to if/else chain");
+        const chain = caseChain(arms);
+        return chain[0] ?? { kind: "comment", text: "empty match" };
       }
       return undefined;
     },
@@ -2591,7 +3004,8 @@ function groovyLift(source: string) {
       return null;
     },
     extraStmt: (pp, known) => {
-      if (["for", "if", "while", "return", "break", "continue"].includes(pp.peek().value))
+      if (["for", "if", "while", "return", "break", "continue",
+        "switch", "try", "throw"].includes(pp.peek().value))
         return undefined;
       if (["println", "print"].includes(pp.peek().value) &&
           pp.peek(1).value !== "(" && pp.peek(1).span.line === pp.peek().span.line) {
@@ -2676,7 +3090,7 @@ function groovyLift(source: string) {
 function groovyEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "groovy", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "groovy", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const exprCfg = (env: Env): ExprCfg => ({
     lang: "groovy", nullLit: "null", trueLit: "true", falseLit: "false",
@@ -2877,8 +3291,47 @@ function objcLift(source: string) {
     lang: "objc", losses, typeOpts: objcTypeOpts(losses),
     letKws: {}, paramStyle: "type-name", structKws: [],
     importKw: "import", mainName: "main", typedLet: true, expr,
-    extraStmt: (pp) => {
+    extraStmt: (pp, known) => {
       if (pending.length) return pending.shift()!;
+      if (pp.is("@") && pp.peek(1).value === "try") {
+        pp.next(); pp.next();
+        const body = braceBlock(pp, cfg, new Set(known));
+        const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+        let finallyBody: Stmt[] | undefined;
+        for (;;) {
+          if (pp.is("@") && pp.peek(1).value === "catch") {
+            pp.next(); pp.next();
+            let cname: string | undefined, ctype: string | undefined;
+            if (pp.match("(")) {
+              const words: string[] = [];
+              while (!pp.is(")") && !pp.eof()) {
+                if (pp.peek().kind === "ident") words.push(pp.next().value);
+                else pp.next();
+              }
+              pp.expect(")");
+              if (words.length >= 2) { ctype = words.slice(0, -1).join(" "); cname = words[words.length - 1]; }
+              else if (words.length === 1) ctype = words[0];
+            }
+            catches.push({ name: cname, type: ctype, body: braceBlock(pp, cfg, new Set(known)) });
+            continue;
+          }
+          if (pp.is("@") && pp.peek(1).value === "finally") {
+            pp.next(); pp.next();
+            finallyBody = braceBlock(pp, cfg, new Set(known));
+            continue;
+          }
+          break;
+        }
+        return { kind: "try", body, catchName: catches[0]?.name,
+          catchType: catches[0]?.type, catchBody: catches[0]?.body,
+          catches: catches.length > 1 ? catches : undefined, finallyBody };
+      }
+      if (pp.is("@") && pp.peek(1).value === "throw") {
+        pp.next(); pp.next();
+        const v = pp.is(";") ? undefined : expr(pp);
+        pp.skipSemis();
+        return { kind: "throw", value: v };
+      }
       if (pp.is("@") && pp.peek(1).value === "autoreleasepool") {
         pp.next(); pp.next();
         const body = braceBlock(pp, cfg, new Set());
@@ -2983,7 +3436,7 @@ function objcLift(source: string) {
 function objcEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "objc", losses, { lambda: true, map: true, struct: true, enum: true, alias: true });
+  emitGate(module, "objc", losses, { lambda: true, map: true, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const { main, userMain } = splitModule(module);
   const box = (e: Expr, self: (x: Expr) => string, env: Env): string => {
@@ -3081,6 +3534,14 @@ function objcEmit(module: Module) {
           ? `${decl} ${s.name} = ${conv};\n${b}` : b;
         return `for (id ${s.name}Obj in ${expr(s.iter)}) {\n${indent(inner)}\n}`;
       },
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `@try {\n${indent(body(s.body))}\n}` +
+          catches.map((c) => ` @catch (${c.type ?? "NSException *"}${c.name ? " " + c.name : ""}) {\n${indent(body(c.body))}\n}`).join("") +
+          (s.finallyBody ? ` @finally {\n${indent(body(s.finallyBody))}\n}` : "");
+      },
+      throwStmt: (s) => `@throw${s.value ? " " + expr(s.value) : ""};`,
     });
   };
   const out: string[] = ["#import <Foundation/Foundation.h>"];
@@ -3162,7 +3623,6 @@ function pascalLift(source: string) {
   scanT2(source, "pascal", losses, [
     [/\bgoto\b/i, "goto", "goto/labels are native-only"],
     [/\bwith\b[\s\S]*?\bdo\b/i, "with", "with blocks are native-only in this subset"],
-    [/\bcase\b[\s\S]*?\bof\b/i, "case", "case/of is native-only in this subset"],
     [/\bclass\s+function\b|\bproperty\b/i, "class", "classes/properties are native-only in this subset"],
     [/\^|@\w/, "pointer", "pointers are native-only"],
   ]);
@@ -3189,7 +3649,7 @@ function pascalLift(source: string) {
     else if (t.value === ":=") t.value = "=";
   }
   const expr = (pp: Parser) => pp.parseExpr();
-  const STOPS = ["end", "else", "until"];
+  const STOPS = ["end", "else", "until", "except", "finally"];
 
   function block(known: Set<string>): Stmt[] {
     if (p.match("begin")) {
@@ -3253,6 +3713,82 @@ function pascalLift(source: string) {
       // But our emit writes `to - 1` for exclusive IR, so lift inclusive=true
       // only when the bound is not already `x - 1` shaped... keep exact:
       return { kind: "forRange", name, from, to, inclusive: true, body };
+    }
+    if (t.value === "case") {
+      p.next(); const scrut = expr(p); p.expect("of");
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("end") || p.eof()) break;
+        if (p.match("else")) {
+          const body: Stmt[] = [];
+          while (!p.is("end") && !p.eof()) {
+            const st = stmt(known); if (st) body.push(st);
+            p.match(";");
+          }
+          arms.push({ cond: null, body });
+          break;
+        }
+        const conds: Expr[] = [];
+        for (;;) {
+          const lo = expr(p);
+          if (p.is("..")) { p.next(); conds.push(rangeCond(scrut, lo, expr(p))); }
+          else conds.push(eqCond(scrut, lo));
+          if (!p.match(",")) break;
+        }
+        p.expect(":");
+        arms.push({ cond: orConds(conds), body: block(new Set(known)) });
+        p.match(";");
+      }
+      p.expect("end");
+      t1(losses, "pascal/case", "case/of lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty case" };
+    }
+    if (t.value === "try") {
+      p.next();
+      const until = (stops: string[]): Stmt[] => {
+        const body: Stmt[] = [];
+        while (!stops.includes(p.peek().value) && !p.eof()) {
+          const st = stmt(known); if (st) body.push(st);
+          p.match(";");
+        }
+        return body;
+      };
+      const body = until(["except", "finally", "end"]);
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      let finallyBody: Stmt[] | undefined;
+      if (p.match("except")) {
+        // on E: T do stmt; ... | plain stmts | else stmts
+        for (;;) {
+          p.skipSemis();
+          if (p.is("end") || p.eof()) break;
+          if (p.match("on")) {
+            const cname = p.ident(); p.expect(":");
+            const ctype = p.ident(); p.expect("do");
+            catches.push({ name: cname, type: ctype, body: block(new Set(known)) });
+            p.match(";");
+            continue;
+          }
+          if (p.match("else")) {
+            catches.push({ body: until(["end"]) });
+            break;
+          }
+          catches.push({ body: until(["end"]) });
+          break;
+        }
+      } else if (p.match("finally")) {
+        finallyBody = until(["end"]);
+      }
+      p.expect("end");
+      return { kind: "try", body, catchName: catches[0]?.name,
+        catchType: catches[0]?.type, catchBody: catches[0]?.body,
+        catches: catches.length > 1 ? catches : undefined, finallyBody };
+    }
+    if (t.value === "raise") {
+      p.next();
+      const v = p.is(";") || p.is("end") ? undefined : expr(p);
+      return { kind: "throw", value: v };
     }
     if (t.value === "break" || t.value === "continue") {
       p.next(); return { kind: t.value as "break" };
@@ -3400,7 +3936,7 @@ function pascalLift(source: string) {
 function pascalEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
-  emitGate(module, "pascal", losses, { lambda: false, map: false, struct: true, enum: true, alias: true });
+  emitGate(module, "pascal", losses, { lambda: false, map: false, struct: true, enum: true, alias: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const { fns, main } = splitModule(module);
   const exprCfg = (env: Env): ExprCfg => ({
@@ -3447,6 +3983,21 @@ function pascalEmit(module: Module) {
       forRange: (s, b) => `for ${s.name} := ${expr(s.from)} to ${s.inclusive ? expr(s.to) : `(${expr(s.to)} - 1)`} do ${blockOf(b)}`,
       forEach: (s, b) => `for ${s.name} in ${expr(s.iter)} do ${blockOf(b)}`,
       breakKw: "Break", continueKw: "Continue",
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        // Pascal: try..except..end XOR try..finally..end; both = nest
+        let core = `try\n${indent(body(s.body))}`;
+        if (catches.length)
+          core += `\nexcept\n${indent(catches.map((c) =>
+            c.type && c.name ? `on ${c.name}: ${c.type} do ${blockOf(body(c.body))}`
+            : body(c.body)).join("\n"))}`;
+        core += `\nend;`;
+        if (s.finallyBody)
+          core = `try\n${indent(core)}\nfinally\n${indent(body(s.finallyBody))}\nend;`;
+        return core;
+      },
+      throwStmt: (s) => `raise${s.value ? " " + expr(s.value) : ""};`,
     };
   };
   const varSection = (vars: { name: string; type: Type }[]) =>
@@ -3556,7 +4107,7 @@ function adaLift(source: string) {
     // 'Image / 'Length attributes: lexed as ' ident
     return e;
   };
-  const STOPS = ["end", "else", "elsif"];
+  const STOPS = ["end", "else", "elsif", "when"];
 
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
@@ -3632,6 +4183,38 @@ function adaLift(source: string) {
       const v = p.is(";") ? undefined : expr(p);
       p.match(";");
       return { kind: "return", value: v };
+    }
+    if (t.value === "case") {
+      p.next(); const scrut = expr(p); p.expect("is");
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("end") || p.eof()) break;
+        p.expect("when");
+        let cond: Expr | null = null;
+        if (!p.match("others")) {
+          const conds: Expr[] = [];
+          for (;;) {
+            const lo = expr(p);
+            if (p.is("..")) { p.next(); conds.push(rangeCond(scrut, lo, expr(p))); }
+            else conds.push(eqCond(scrut, lo));
+            if (!p.match("|")) break;
+          }
+          cond = orConds(conds);
+        }
+        if (!p.match("=>")) { p.expect("="); p.expect(">"); }
+        arms.push({ cond, body: block(new Set(known)) });
+      }
+      p.expect("end"); p.expect("case"); p.match(";");
+      t1(losses, "ada/case", "case/when lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty case" };
+    }
+    if (t.value === "raise") {
+      p.next();
+      const v = p.is(";") ? undefined : expr(p);
+      p.match(";");
+      return { kind: "throw", value: v };
     }
     if (t.value === "declare") {
       t2(losses, "ada/declare", "declare blocks are native-only in this subset");
@@ -3810,7 +4393,7 @@ function adaEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
   emitGate(module, "ada", losses, { lambda: false, map: false, struct: true, enum: true,
-    alias: true, continueKw: false });
+    alias: true, continueKw: false, throw: true });
   const sigs = fnSigs(module);
   const { fns, main } = splitModule(module);
   const needsArrays = JSON.stringify(module).includes('"kind":"array"');
@@ -3868,6 +4451,7 @@ function adaEmit(module: Module) {
       forRange: (s, b) => `for ${s.name} in ${expr(s.from)} .. ${s.inclusive ? expr(s.to) : `(${expr(s.to)} - 1)`} loop\n${indent(b)}\nend loop;`,
       forEach: (s, b) => `for ${s.name} of ${expr(s.iter)} loop\n${indent(b)}\nend loop;`,
       breakKw: "exit", continueKw: "null",
+      throwStmt: (s) => `raise${s.value ? " " + expr(s.value) : ""};`,
     };
   };
   const declSection = (vars: { name: string; type: Type; init?: Expr }[]) =>
@@ -3958,7 +4542,6 @@ function fortranLift(source: string) {
     [/\bgoto\b/i, "goto", "goto/labels are native-only"],
     [/\bcommon\b/i, "common", "COMMON blocks are native-only"],
     [/\bpointer\b|\btarget\b/i, "pointer", "pointers are native-only in this subset"],
-    [/\bselect\s+case\b/i, "select-case", "select case is native-only in this subset"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = source;
@@ -3980,7 +4563,7 @@ function fortranLift(source: string) {
   p.toks = mergeToks(p.toks, { "/\0=": "!=" });
   // array constructor [1, 2] / (/ 1, 2 /) : [/ lexes as [ /
   const expr = (pp: Parser) => pp.parseExpr();
-  const STOPS = ["end", "else"];
+  const STOPS = ["end", "else", "case"];
 
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
@@ -4041,6 +4624,47 @@ function fortranLift(source: string) {
       const body = block(new Set(known));
       p.expect("end"); p.expect("do");
       return { kind: "while", cond: { kind: "bool", value: true }, body };
+    }
+    if (t.value === "select") {
+      p.next();
+      if (!p.match("case")) {
+        t2(losses, "fortran/select-type", "select type/rank is native-only in this subset");
+        while (!p.is("end") && !p.eof()) p.next();
+        p.expect("end"); p.expect("select");
+        return { kind: "native", source: "select type", lang: "fortran" };
+      }
+      p.expect("("); const scrut = expr(p); p.expect(")");
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("end") || p.eof()) break;
+        p.expect("case");
+        let cond: Expr | null = null;
+        if (!p.match("default")) {
+          p.expect("(");
+          const conds: Expr[] = [];
+          for (;;) {
+            if (p.match(":")) { // case (:hi)
+              conds.push({ kind: "binary", op: "<=", left: scrut, right: expr(p) });
+            } else {
+              const lo = expr(p);
+              if (p.match(":")) {
+                conds.push(p.is(")") || p.is(",")
+                  ? { kind: "binary", op: ">=", left: scrut, right: lo }
+                  : rangeCond(scrut, lo, expr(p)));
+              } else conds.push(eqCond(scrut, lo));
+            }
+            if (!p.match(",")) break;
+          }
+          p.expect(")");
+          cond = orConds(conds);
+        }
+        arms.push({ cond, body: block(new Set(known)) });
+      }
+      p.expect("end"); p.expect("select");
+      t1(losses, "fortran/select-case", "select case lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty select case" };
     }
     if (t.value === "exit") { p.next(); return { kind: "break" }; }
     if (t.value === "cycle") { p.next(); return { kind: "continue" }; }
@@ -4520,7 +5144,6 @@ function vbLift(source: string) {
   scanT2(source, "vb", losses, [
     [/\bGoTo\b|\bOn\s+Error\b/i, "goto", "GoTo/On Error are native-only"],
     [/\bWith\b[\s\S]*?\bEnd\s+With\b/i, "with", "With blocks are native-only in this subset"],
-    [/\bSelect\s+Case\b/i, "select-case", "Select Case is native-only in this subset"],
     [/\bFrom\s+\w+\s+In\b/i, "linq", "LINQ queries are native-only"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
@@ -4579,7 +5202,7 @@ function vbLift(source: string) {
     return null;
   };
   const expr = (pp: Parser) => pp.parseExpr();
-  const STOPS = ["End", "Else", "ElseIf", "Next", "Loop"];
+  const STOPS = ["End", "Else", "ElseIf", "Next", "Loop", "Case", "Catch", "Finally"];
 
   function block(known: Set<string>): Stmt[] {
     const body: Stmt[] = [];
@@ -4656,6 +5279,70 @@ function vbLift(source: string) {
       p.expect("Next");
       if (p.peek().kind === "ident") p.next();
       return { kind: "forRange", name, from, to, inclusive: true, body };
+    }
+    if (t.value === "Select") {
+      p.next(); p.expect("Case");
+      const scrut = expr(p);
+      const arms: CaseArm[] = [];
+      for (;;) {
+        p.skipSemis();
+        if (p.is("End") || p.eof()) break;
+        p.expect("Case");
+        let cond: Expr | null = null;
+        if (!p.match("Else")) {
+          const conds: Expr[] = [];
+          for (;;) {
+            if (p.match("Is")) {
+              const op = p.next().value;
+              conds.push({ kind: "binary", op, left: scrut, right: expr(p) });
+            } else {
+              const lo = expr(p);
+              if (p.match("To")) conds.push(rangeCond(scrut, lo, expr(p)));
+              else conds.push(eqCond(scrut, lo));
+            }
+            if (!p.match(",")) break;
+          }
+          cond = orConds(conds);
+        }
+        arms.push({ cond, body: block(new Set(known)) });
+      }
+      endBlock("Select");
+      t1(losses, "vb/select-case", "Select Case lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty Select Case" };
+    }
+    if (t.value === "Try") {
+      p.next();
+      const body = block(new Set(known));
+      const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+      let finallyBody: Stmt[] | undefined;
+      for (;;) {
+        p.skipSemis();
+        if (p.match("Catch")) {
+          let cname: string | undefined, ctype: string | undefined;
+          if (p.peek().kind === "ident" && !STOPS.includes(p.peek().value)) {
+            cname = p.ident();
+            if (p.match("As")) ctype = p.ident();
+          }
+          if (p.match("When")) {
+            t2(losses, "vb/catch-when", "Catch When filter is native-only in this subset");
+            expr(p);
+          }
+          catches.push({ name: cname, type: ctype, body: block(new Set(known)) });
+          continue;
+        }
+        if (p.match("Finally")) { finallyBody = block(new Set(known)); continue; }
+        break;
+      }
+      endBlock("Try");
+      return { kind: "try", body, catchName: catches[0]?.name,
+        catchType: catches[0]?.type, catchBody: catches[0]?.body,
+        catches: catches.length > 1 ? catches : undefined, finallyBody };
+    }
+    if (t.value === "Throw") {
+      p.next();
+      const v = STOPS.includes(p.peek().value) || p.is(";") ? undefined : expr(p);
+      return { kind: "throw", value: v };
     }
     if (t.value === "Return") {
       p.next();
@@ -4807,7 +5494,7 @@ function vbEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
   emitGate(module, "vb", losses, { lambda: true, map: true, struct: true, enum: true,
-    alias: false, async: true });
+    alias: false, async: true, try: true, throw: true });
   const sigs = fnSigs(module);
   const { fns, main } = splitModule(module);
   const needsDict = JSON.stringify(module).includes('"kind":"map"');
@@ -4857,6 +5544,14 @@ function vbEmit(module: Module) {
       forRange: (s, b) => `For ${s.name} As Integer = ${expr(s.from)} To ${s.inclusive ? expr(s.to) : `(${expr(s.to)} - 1)`}\n${indent(b)}\nNext ${s.name}`,
       forEach: (s, b) => `For Each ${s.name} In ${expr(s.iter)}\n${indent(b)}\nNext ${s.name}`,
       breakKw: "Exit For", continueKw: "Continue For",
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `Try\n${indent(body(s.body))}` +
+          catches.map((c) => `\nCatch${c.name ? " " + c.name : ""}${c.type ? " As " + c.type : ""}\n${indent(body(c.body))}`).join("") +
+          (s.finallyBody ? `\nFinally\n${indent(body(s.finallyBody))}` : "") + `\nEnd Try`;
+      },
+      throwStmt: (s) => `Throw${s.value ? " " + expr(s.value) : ""}`,
     };
   };
   const out: string[] = ["Imports System"];
@@ -6754,7 +7449,7 @@ function psEmit(module: Module) {
   module = prepModule(module);
   const losses = new Losses();
   emitGate(module, "powershell", losses, { lambda: false, map: true, struct: true,
-    enum: true, alias: false });
+    enum: true, alias: false, try: true, throw: true });
   const sigs = fnSigs(module);
   if (hasTypes(module))
     t1(losses, "powershell/untyped", "most type annotations dropped; PowerShell is dynamic");
@@ -6845,6 +7540,14 @@ function psEmit(module: Module) {
       forRange: (s, b) => `for ($${s.name} = ${expr(s.from)}; $${s.name} ${s.inclusive ? "-le" : "-lt"} ${expr(s.to)}; $${s.name}++) {\n${indent(b)}\n}`,
       forEach: (s, b) => `foreach ($${s.name} in ${expr(s.iter)}) {\n${indent(b)}\n}`,
       breakKw: "break", continueKw: "continue",
+      tryStmt: (s, body) => {
+        const catches = s.catches?.length ? s.catches
+          : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+        return `try {\n${indent(body(s.body))}\n}` +
+          catches.map((c) => ` catch${c.type ? ` [${c.type}]` : ""} {\n${indent(body(c.body))}\n}`).join("") +
+          (s.finallyBody ? ` finally {\n${indent(body(s.finallyBody))}\n}` : "");
+      },
+      throwStmt: (s) => `throw${s.value ? " " + expr(s.value) : ""}`,
     });
   };
   const out: string[] = [];
@@ -8517,7 +9220,6 @@ function cobolEmit(module: Module) {
 function cobolLift(source: string) {
   const losses = new Losses();
   scanT2(source, "cobol", losses, [
-    [/\bEVALUATE\b/i, "evaluate", "EVALUATE is native-only in this subset"],
     [/\bGO\s+TO\b/i, "goto", "GO TO is native-only"],
     [/\bCALL\s+"/i, "call", "CALL to external programs is native-only in this subset"],
     [/\bACCEPT\b/i, "accept", "ACCEPT (input) is native-only in this subset"],
@@ -8569,7 +9271,8 @@ function cobolLift(source: string) {
   const skipPeriods = () => { while (p.peek().value === "." || p.peek().kind === "newline") p.next(); };
   const VERBS = ["move", "compute", "add", "subtract", "multiply", "divide",
     "display", "if", "else", "end_if", "perform", "end_perform", "exit",
-    "stop", "goback", "continue", "string", "call", "evaluate", "accept"];
+    "stop", "goback", "continue", "string", "call", "evaluate", "accept",
+    "when", "end_evaluate"];
 
   type CobolVar = { name: string; type: Type; level: number; value?: Expr; occurs?: number };
   function parseDataSection(): CobolVar[] {
@@ -8770,6 +9473,33 @@ function cobolLift(source: string) {
       const para = p.ident();
       t2(losses, "cobol/perform-para", `PERFORM ${para} (paragraph) is native-only in this subset`);
       return { kind: "comment", text: `slop T2 cobol/perform-para ${para}` };
+    }
+    if (t.value === "evaluate") {
+      p.next();
+      const scrut = expr(p);
+      const arms: CaseArm[] = [];
+      for (;;) {
+        skipPeriods();
+        if (p.is("end_evaluate") || p.eof()) break;
+        if (!p.match("when")) break;
+        let cond: Expr | null = null;
+        if (!p.match("other")) {
+          const lo = expr(p);
+          if (scrut.kind === "bool" && scrut.value === true) cond = lo;
+          else if (p.match("thru") || p.match("through"))
+            cond = rangeCond(scrut, lo, expr(p));
+          else cond = eqCond(scrut, lo);
+        }
+        arms.push({ cond, body: block(new Set(known), ["when", "end_evaluate"]) });
+      }
+      p.match("end_evaluate");
+      if (!arms.length) {
+        t2(losses, "cobol/evaluate", "EVALUATE without WHEN arms is native-only");
+        return { kind: "comment", text: "slop T2 cobol/evaluate" };
+      }
+      t1(losses, "cobol/evaluate", "EVALUATE lowered to if/else chain");
+      const chain = caseChain(arms);
+      return chain[0] ?? { kind: "comment", text: "empty EVALUATE" };
     }
     if (t.value === "exit") {
       p.next();
