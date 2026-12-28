@@ -226,16 +226,23 @@ Scala/Haskell/Elixir/Zig/Julia/OCaml/R/C#/every check-only tool except
 jq/xmllint/clang/stdlib parsers) remain **skipped, tool named** — their
 argv wiring is fake-tool tested only, none are verified here.
 
-Corpus is now 9 cases / 542 entries. A full differential run did not
-complete on this VM (OOM-killed at concurrency 4, then timed out under
-load even chunked) — no full-run counts are claimed. What is observed:
-the ts/js slice is 16 entries = 12 verified + 4 refused
-(classes/errors, Python parser gap), asserted in tests; strings/
-collections also verified to Ruby/Bash, collections/async to Perl,
-async to Lua/Ruby; strings->Perl mismatches (`hello-slop` vs `0`),
-strings/collections->Lua run-fail, async->Python mismatches (prints
-nothing), async->Bash emitter-crash refused. Deterministic
-refused/skipped accounting for all 527 entries is in the PR report.
+Corpus is now 9 cases / 542 entries. Full-matrix counts, combining
+real runs for every present-toolchain target (83 entries) with
+deterministic refused/skipped accounting for missing-tool targets
+(translate + entry-point check, no spawn): **28 verified, 9 mismatch,
+10 compile-failed, 1 run-failed, 219 refused, 275 skipped.** A single
+`runCorpus()` over all 542 was OOM-killed at concurrency 4 under
+parallel-track load, hence the split method; the ts/js slice
+(16 = 12 verified + 4 refused classes/errors) is asserted in tests.
+Real bugs exposed: bash sum_to returns 15 not 55 and bash fib forks
+exponentially (run timeout — and it wedged verify itself until timeout
+learned to kill the process tree, see below); strings->Perl
+`hello-slop` vs `0`; strings->C++ and collections->C compile-fail;
+async->Python prints nothing; async->Bash emitter-crash refused;
+arm64/x86-64/OpenCL/ObjC emitted code fails clang (ObjC: no Foundation
+headers on Linux). Earlier in the track, before a VM restart dropped
+the apt installs, strings/collections also verified to Ruby/Bash and
+async to Lua/Ruby; strings/collections->Lua run-failed.
 
 Suspected from reading emitted code, **not** compiler-observed (no
 toolchain here) — the corpus will confirm or clear each on a full machine:
