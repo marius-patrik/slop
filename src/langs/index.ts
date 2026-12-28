@@ -25,3 +25,6 @@ import "./markup";
 import "./functional";
 import "./hardware";
 import "./misc";
+import "./templates";
+import "./query";
+import "./esoteric";

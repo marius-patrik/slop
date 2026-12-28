@@ -1,7 +1,7 @@
 # Taxonomy — every known format, implemented or not
 
-slop knows **422 formats by name**: 91 implemented presets,
-2 spec-driven presets, 329 registered-but-unimplemented.
+slop knows **424 formats by name**: 121 implemented presets,
+2 spec-driven presets, 301 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -16,7 +16,7 @@ Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 
 ```sh
 bun src/cli.ts list --all     # full taxonomy + extension conflicts
-bun src/cli.ts translate --from brainfuck --to python prog.bf   # T2 refusal, exit 2
+bun src/cli.ts translate --from tla --to python spec.tla   # T2 refusal, exit 2
 ```
 
 Lookup (`lookupTaxonomy`) resolves id, name, or alias (case/spacing/`-`/`_`
@@ -54,6 +54,45 @@ Known consequence: `bun src/cli.ts corpus` defaults to every preset as a
 target, so program corpus cases now **refuse** (honestly, counted as
 `refused`) against the three schema presets and Prolog loops. Corpus target
 selection is outside this slice's scope; use `corpus --to <langs>`.
+
+## Template / query / esoteric presets (MEGACOOK track A)
+
+30 presets: 17 templates, 8 query dialects (GraphQL already existed),
+5 esoteric. Same subset/T1/T2 contract; native-only constructs refuse
+by name (`jinja/block`, `kql/join`, `befunge/conditional`, …).
+
+**Templates** (`src/langs/templates.ts`): Jinja, Twig, Nunjucks, Liquid,
+Handlebars, Mustache, EJS, ERB, Smarty, Velocity, FreeMarker, Razor,
+Blade, Thymeleaf, Pug, Haml, Slim. A template lifts to one `_render`
+fn building `out` explicitly; escaping is in the IR
+(`out += escapeHtml(x)` = escaped interpolation, bare `out += x` = raw),
+filters lift to calls (`x|upper` → `upper(x)`, `x|length` → `len(x)`),
+ternary/coalesce/range lift to `ifElse`/`coalesce`/`range` calls.
+Subset: text, interpolation, if/elif/else, for (for/else via a
+`len(iter) > 0` guard, T1), set, comments; while/break where the host
+has them. Inheritance/include/block/macro/partial/component and
+context-pushing sections (Handlebars `{{#with}}`) are T2. Liquid,
+Velocity and Smarty do not autoescape, so their plain interpolation
+lifts raw; Mustache is path-only on emit.
+
+**Query** (`src/langs/query.ts`): Cypher, SPARQL, Gremlin, KQL, PromQL,
+LogQL, MongoDB aggregation (`lang/mongodb-aggregation`, new taxonomy
+entry), Elasticsearch Query DSL (`lang/elasticsearch-dsl`, new entry).
+Shared algebra: source + ordered stages (filter/project/extend/sort/
+limit/offset/aggregate/distinct/unwind/traverse/triple/line-filter/
+parse/range/rate) as a structured `query({...})` call, mirroring SQL's
+`select({...})` — simple tabular queries lift *as* `select({...})`, so
+they cross into SQL, and SQL crosses back into every dialect here.
+Relationship traversal and time-series (selector + range/rate) stages
+refuse T2 into tabular dialects instead of flattening silently.
+
+**Esoteric** (`src/langs/esoteric.ts`): Brainfuck (explicit tape/ptr
+statements), Whitespace + Befunge-93 + Piet (explicit stack-machine
+statements; Piet is ASCII PPM P3 in/out), Malbolge (explicit VM
+interpreter lift over `malbolgeInit`/`crazy`/`rotr`/`xlat` helpers,
+T1 shim — generating Malbolge from arbitrary IR refuses T2).
+Conditional direction changes, self-modifying put/get, pointer/switch/
+roll and loops in Befunge/Piet refuse T2 by name.
 
 ## What a registered entry needs
 
@@ -105,7 +144,7 @@ Reported, not resolved. `.ext — claimants`:
 - `.v` — coq, v, verilog
 - `.xml` — docbook, xml
 
-## Full registry (422)
+## Full registry (424)
 
 ### language
 
@@ -382,24 +421,24 @@ Reported, not resolved. `.ext — claimants`:
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
 | astro | Astro | registered | — | .astro | component |
-| blade | Blade | registered | — | — | web |
-| ejs | EJS | registered | — | .ejs | web |
-| erb | ERB | registered | — | .erb | web |
-| freemarker | FreeMarker | registered | — | .ftl | web |
-| haml | Haml | registered | — | .haml | web |
-| handlebars | Handlebars | registered | — | .hbs .handlebars | web |
-| jinja | Jinja | registered | — | .jinja .jinja2 .j2 | web |
-| liquid | Liquid | registered | — | .liquid | web |
-| mustache | Mustache | registered | — | .mustache | web |
-| nunjucks | Nunjucks | registered | — | .njk | web |
-| pug | Pug | registered | — | .pug .jade | web |
-| razor | Razor | registered | — | .cshtml .razor | web |
-| slim | Slim | registered | — | .slim | web |
-| smarty | Smarty | registered | — | .tpl | web |
+| blade | Blade | implemented | lang/blade | .blade.php | web |
+| ejs | EJS | implemented | lang/ejs | .ejs | web |
+| erb | ERB | implemented | lang/erb | .erb | web |
+| freemarker | FreeMarker | implemented | lang/freemarker | .ftl | web |
+| haml | Haml | implemented | lang/haml | .haml | web |
+| handlebars | Handlebars | implemented | lang/handlebars | .hbs .handlebars | web |
+| jinja | Jinja | implemented | lang/jinja | .jinja .jinja2 .j2 | web |
+| liquid | Liquid | implemented | lang/liquid | .liquid | web |
+| mustache | Mustache | implemented | lang/mustache | .mustache | web |
+| nunjucks | Nunjucks | implemented | lang/nunjucks | .njk | web |
+| pug | Pug | implemented | lang/pug | .pug .jade | web |
+| razor | Razor | implemented | lang/razor | .cshtml .razor | web |
+| slim | Slim | implemented | lang/slim | .slim | web |
+| smarty | Smarty | implemented | lang/smarty | .tpl | web |
 | svelte | Svelte | registered | — | .svelte | component |
-| thymeleaf | Thymeleaf | registered | — | — | web |
-| twig | Twig | registered | — | .twig | web |
-| velocity | Velocity | registered | — | .vm .vtl | web |
+| thymeleaf | Thymeleaf | implemented | lang/thymeleaf | — | web |
+| twig | Twig | implemented | lang/twig | .twig | web |
+| velocity | Velocity | implemented | lang/velocity | .vm .vtl | web |
 | vue | Vue SFC | registered | — | .vue | component |
 | xslt | XSLT | registered | — | .xsl .xslt | xml-transform |
 
@@ -442,24 +481,26 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| cypher | Cypher | registered | — | .cypher .cyp | graph |
+| cypher | Cypher | implemented | lang/cypher | .cypher .cyp | graph |
 | datalog | Datalog | registered | — | .dl | logic |
 | flux | Flux | registered | — | .flux | time-series |
 | iso-gql | GQL (ISO graph query) | registered | — | .gql | graph |
-| gremlin | Gremlin | registered | — | .gremlin | graph-traversal |
+| gremlin | Gremlin | implemented | lang/gremlin | .gremlin | graph-traversal |
 | hiveql | HiveQL | registered | — | .hql | relational |
 | jmespath | JMESPath | registered | — | — | json-path |
 | jq | jq | registered | — | .jq | json-filter |
 | jsonpath | JSONPath | registered | — | — | json-path |
-| kql | Kusto Query Language | registered | — | .kql .csl | log-analytics |
-| logql | LogQL | registered | — | — | log |
+| kql | Kusto Query Language | implemented | lang/kql | .kql .csl | log-analytics |
+| logql | LogQL | implemented | lang/logql | — | log |
 | lucene | Lucene Query Syntax | registered | — | — | search |
+| mongodb-aggregation | MongoDB Aggregation | implemented | lang/mongodb-aggregation | — | document-pipeline |
+| elasticsearch-dsl | Elasticsearch Query DSL | implemented | lang/elasticsearch-dsl | — | search-dsl |
 | pig-latin | Pig Latin | registered | — | .pig | dataflow |
 | pl-pgsql | PL/pgSQL | registered | — | .sql | procedural-sql |
 | pl-sql | PL/SQL | registered | — | .sql .pks .pkb | procedural-sql |
-| promql | PromQL | registered | — | .promql | time-series |
+| promql | PromQL | implemented | lang/promql | .promql | time-series |
 | soql | SOQL | registered | — | .soql | relational |
-| sparql | SPARQL | registered | — | .rq .sparql | rdf-graph |
+| sparql | SPARQL | implemented | lang/sparql | .rq .sparql | rdf-graph |
 | t-sql | Transact-SQL | registered | — | .sql | procedural-sql |
 | xpath | XPath | registered | — | — | xml-path |
 | xquery | XQuery | registered | — | .xq .xquery | xml |
@@ -589,9 +630,9 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | abe05 | 05AB1E | registered | — | .05ab1e | stack/golfing |
 | arnoldc | ArnoldC | registered | — | .arnoldc | imperative |
-| befunge | Befunge | registered | — | .bf .befunge | 2d-stack |
+| befunge | Befunge | implemented | lang/befunge | .bf .befunge | 2d-stack |
 | binary-lambda | Binary Lambda Calculus | registered | — | .blc | lambda |
-| brainfuck | Brainfuck | registered | — | .bf .b | tape |
+| brainfuck | Brainfuck | implemented | lang/brainfuck | .bf .b | tape |
 | chef | Chef | registered | — | .chef | stack |
 | chicken | Chicken | registered | — | .chicken | stack |
 | cjam | CJam | registered | — | .cjam | stack/golfing |
@@ -606,9 +647,9 @@ Reported, not resolved. `.ext — claimants`:
 | kipple | Kipple | registered | — | .kip | stack |
 | lazy-k | Lazy K | registered | — | .lazy | combinatory |
 | lolcode | LOLCODE | registered | — | .lol | imperative |
-| malbolge | Malbolge | registered | — | .mal | self-modifying |
+| malbolge | Malbolge | implemented | lang/malbolge | .mal | self-modifying |
 | ook | Ook! | registered | — | .ook | tape |
-| piet | Piet | registered | — | .piet .ppm | 2d-stack |
+| piet | Piet | implemented | lang/piet | .piet .ppm | 2d-stack |
 | pyth | Pyth | registered | — | .pyth | imperative/golfing |
 | rockstar | Rockstar | registered | — | .rock | imperative |
 | shakespeare | Shakespeare Programming Language | registered | — | .spl | imperative |
@@ -617,4 +658,4 @@ Reported, not resolved. `.ext — claimants`:
 | underload | Underload | registered | — | .ul | stack |
 | unlambda | Unlambda | registered | — | .unl | combinatory |
 | vyxal | Vyxal | registered | — | .vyxal | stack/golfing |
-| whitespace | Whitespace | registered | — | .ws | stack |
+| whitespace | Whitespace | implemented | lang/whitespace | .ws | stack |
