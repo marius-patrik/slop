@@ -1975,12 +1975,12 @@ function liftOpenApi(src: string, losses: Losses): Decl[] {
         const po = asObj(p);
         if (!po || typeof po["name"] !== "string") continue;
         const t = jsonSchemaType(po["schema"] ?? {}, "openapi", losses, decls,
-          `${cap(name)}${cap(camel(po["name"]))}`);
-        params.push({ name: po["name"],
+          `${cap(name)}${cap(camel(String(po["name"])))}`);
+        params.push({ name: String(po["name"]),
           type: po["required"] === true ? t : T.option(t) });
       }
       const body = asObj(op["requestBody"]);
-      const bodySchema = body ? asObj(asObj(body["content"])?.["application/json"])?.["schema"] : undefined;
+      const bodySchema = body ? asObj(asObj(body["content"] ?? {})?.["application/json"] ?? {})?.["schema"] : undefined;
       if (bodySchema !== undefined) {
         const t = jsonSchemaType(bodySchema, "openapi", losses, decls, `${cap(name)}Body`);
         params.push({ name: "body", type: body?.["required"] === true ? t : T.option(t) });
@@ -1989,7 +1989,7 @@ function liftOpenApi(src: string, losses: Losses): Decl[] {
       const responses = asObj(op["responses"]) ?? {};
       const okKey = Object.keys(responses).find((k) => /^2/.test(k)) ?? "default";
       const ok = asObj(responses[okKey]);
-      const okSchema = ok ? asObj(asObj(ok["content"])?.["application/json"])?.["schema"] : undefined;
+      const okSchema = ok ? asObj(asObj(ok["content"] ?? {})?.["application/json"] ?? {})?.["schema"] : undefined;
       if (okSchema !== undefined)
         ret = jsonSchemaType(okSchema, "openapi", losses, decls, `${cap(name)}Result`);
       const other = Object.keys(responses).filter((k) => k !== okKey);
@@ -2093,10 +2093,10 @@ function liftAsyncApi(src: string, losses: Losses): Decl[] {
       const t = payload !== undefined
         ? jsonSchemaType(payload, "asyncapi", losses, decls, `${cap(name)}Message`)
         : T.any;
-      const headerProps = asObj(asObj(msgObj?.["headers"])?.["properties"]) ?? {};
+      const headerProps = asObj(asObj(msgObj?.["headers"] ?? {})?.["properties"] ?? {}) ?? {};
       const headerParams: Param[] = Object.entries(headerProps).map(([hn, hs]) => ({
         name: hn,
-        type: jsonSchemaType(hs, "asyncapi", losses, decls, `${cap(name)}${cap(camel(hn))}`),
+        type: jsonSchemaType(hs ?? {}, "asyncapi", losses, decls, `${cap(name)}${cap(camel(hn))}`),
       }));
       decls.push(verb === "publish"
         ? { kind: "fn", name, params: headerParams, ret: t, body: [], exported: true }
