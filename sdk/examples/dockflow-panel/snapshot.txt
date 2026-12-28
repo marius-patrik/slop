@@ -1,0 +1,21 @@
+ok   renders file groups
+ok   renders all 4 diagnostics — 4 rows
+ok   severity icons + tailwind classes pass through
+ok   toolbar contributions captured
+ok   search filters to 1 row
+ok   severity=error filters to 1 row
+ok   toolbar refresh refetches
+ok   click opens file at line — {"opened":["src/panels/ProblemsPanel.tsx"],"revealed":[{"path":"src/panels/ProblemsPanel.tsx","line":42}]}
+ok   empty state
+ok   loading state
+ok   error state
+ok   error retry refetches
+ok   signed-out state
+
+--- renderText snapshot ---
+                    ProblemsPanel.tsx         src/panels/ProblemsPanel.tsx         2               Cannot find name 'diagnostics'.         ts  (2304)  [ 42 ,   11 ]               'search' is declared but never read.         ts  (6133)  [ 34 ,   10 ]                   trpc.ts         src/lib/trpc.ts         2               Unexpected any. Specify a different type.         eslint  (no-explicit-any)  [ 8 ,   23 ]               Consider using a more specific type.         [ 13 ,   5 ]
+
+--- renderHtml snapshot ---
+<div className="flex h-full min-h-0 flex-col"><div className="p-2"><input value="" placeholder="Filter problems…" aria-label="Filter problems…"></input></div><div className="min-h-0 flex-1 overflow-auto pb-2"><div><div className="flex items-baseline gap-2 px-3 py-1 text-xs font-medium"><span className="truncate">ProblemsPanel.tsx</span><span className="truncate text-muted-foreground">src/panels/ProblemsPanel.tsx</span><span className="ml-auto text-muted-foreground">2</span></div><button type="button" className="flex w-full items-start gap-2 px-3 py-1 text-left text-sm hover:bg-accent"><span data-icon="CircleAlert" class="mt-0.5 size-4 shrink-0 text-destructive"></span><span className="min-w-0 flex-1">Cannot find name 'diagnostics'.</span><span className="shrink-0 text-xs text-muted-foreground">ts (2304) [42, 11]</span></button><button type="button" className="flex w-full items-start gap-2 px-3 py-1 text-left text-sm hover:bg-accent"><span data-icon="TriangleAlert" class="mt-0.5 size-4 shrink-0 text-warning"></span><span className="min-w-0 flex-1">'search' is declared but never read.</span><span className="shrink-0 text-xs text-muted-foreground">ts (6133) [34, 10]</span></button></div><div><div className="flex items-baseline gap-2 px-3 py-1 text-xs font-medium"><span className="truncate">trpc.ts</span><span className="truncate text-muted-foreground">src/lib/trpc.ts</span><span className="ml-auto text-muted-foreground">2</span></div><button type="button" className="flex w-full items-start gap-2 px-3 py-1 text-left text-sm hover:bg-accent"><span data-icon="TriangleAlert" class="mt-0.5 size-4 shrink-0 text-warning"></span><span className="min-w-0 flex-1">Unexpected any. Specify a different type.</span><span className="shrink-0 text-xs text-muted-foreground">eslint (no-explicit-any) [8, 23]</span></button><button type="button" className="flex w-full items-start gap-2 px-3 py-1 text-left text-sm hover:bg-accent"><span data-icon="Info" class="mt-0.5 size-4 shrink-0 text-muted-foreground"></span><span className="min-w-0 flex-1">Consider using a more specific type.</span><span className="shrink-0 text-xs text-muted-foreground">[13, 5]</span></button></div></div></div>
+
+all checks passed
