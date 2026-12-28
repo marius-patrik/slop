@@ -186,7 +186,11 @@ const expr = (e: Expr): string => {
         // Python repr: strings single-quoted, True/False/None spelled
         return `(typeof ${a0} === "string" ? "'" + ${a0}.replace(/\\\\/g, "\\\\\\\\").replace(/'/g, "\\\\'") + "'" : ${a0} === null || ${a0} === undefined ? "None" : ${a0} === true ? "True" : ${a0} === false ? "False" : String(${a0}))`;
       case "format": {
-        // Python format spec subset: .Nf/.Ne/.N%/g, width + align
+        // Python format spec subset: .Nf/.Ne/.N%/g, width + align.
+        // Dynamic spec (f-string nested fields f"{x:>{w}.{p}f}") must
+        // not silently drop to String(x): same subset at runtime.
+        if (e.args[1] && e.args[1].kind !== "string")
+          return `((__v, __s) => { const m = String(__s).match(/^(?:(.)?([<>=^]))?(\d+)?(?:\.(\d+))?([fFeEgG%])?$/); if (!m) return String(__v); const align = m[2], width = m[3], prec = m[4], kind = m[5]; let core; if (kind === "f" || kind === "F") core = Number(__v).toFixed(prec ?? 6); else if (kind === "e" || kind === "E") core = Number(__v).toExponential(prec ?? 6); else if (kind === "%") core = (Number(__v) * 100).toFixed(prec ?? 6) + "%"; else if (prec !== undefined) core = Number(__v).toPrecision(prec); else core = String(__v); return width ? core[align === "<" ? "padEnd" : "padStart"](Number(width), " ") : core; })(${a0}, ${expr(e.args[1])})`;
         const spec = e.args[1]?.kind === "string" ? e.args[1].value : "";
         const m = spec.match(/^(?:(.)?([<>=^]))?(\d+)?(?:\.(\d+))?([fFeEgG%])?$/);
         if (!m) return `String(${a0})`;
@@ -275,6 +279,7 @@ const expr = (e: Expr): string => {
     // floored modulo: JS % is the truncating remainder (-7 % 3 = -1,
     // Python -7 % 3 = 2); correct the sign, raise on zero
     ? `((${self(e.right)}) === 0 ? (() => { throw new Error("ZeroDivisionError"); })() : (((${self(e.left)}) % (${self(e.right)})) + (${self(e.right)})) % (${self(e.right)}))`
+    : e.op === ">>>" ? `(${self(e.left)} >>> ${self(e.right)})`
     : e.op === "in" ? `${self(e.right)}.includes(${self(e.left)})` : undefined,
   methods: { upper: "toUpperCase", lower: "toLowerCase", append: "push", contains: "includes" },
   typeStr: tsType,
