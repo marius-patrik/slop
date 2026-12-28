@@ -21,3 +21,4 @@ import "./julia";
 import "./ocaml";
 import "./systems";
 import "./proof";
+import "./markup";
