@@ -1768,6 +1768,17 @@ type ECtx = {
   declared: Map<string, number>;
   depth: number;
   bufSeq: number;
+  /** IR classes lowered for C: method names per class, ctor presence */
+  classes: Map<string, { methods: Set<string>; staticMethods: Set<string>; hasCtor: boolean }>;
+  /** lowered fn name -> class name (constructor / method) */
+  ctorFor: Map<string, string>;
+  methodFor: Map<string, string>;
+  /** true while emitting a lowered method body: `this` is a pointer */
+  thisPtr: boolean;
+  /** C map locals (parallel entry array + length var) by variable name */
+  mapVars: Map<string, { key: Type; value: Type; lenVar: string; cap: number }>;
+  /** generated map helper typedefs/functions, keyed by type combo */
+  mapHelpers: Map<string, string>;
 };
 
 const RESERVED = new Set([
@@ -2002,6 +2013,33 @@ function printExpr(args: Expr[], ec: ECtx): string {
   return `printf("${fmt}\\n"${fmtArgs.length ? ", " + fmtArgs.join(", ") : ""})`;
 }
 
+/** C map lowering: entry-array + linear-search helpers, generated once
+ *  per key/value type combo. Missing key yields the value default
+ *  (reported T1; Python would raise KeyError). */
+function mapHelper(key: Type, value: Type, ec: ECtx): { entry: string; get: string; ref: string } {
+  const tag = (t: Type) => t.kind === "string" ? "str" : t.kind === "float" ? "dbl"
+    : t.kind === "bool" ? "bool" : "ll";
+  const id = `${tag(key)}_${tag(value)}`;
+  const entry = `SlopMapEntry_${id}`;
+  if (!ec.mapHelpers.has(id)) {
+    const kT = cType(key, false, ec.losses), vT = cType(value, false, ec.losses);
+    const eq = key.kind === "string" ? "strcmp(entries[i].key, key) == 0" : "entries[i].key == key";
+    const dflt = value.kind === "string" ? '""' : value.kind === "float" ? "0.0"
+      : value.kind === "bool" ? "false" : "0";
+    t1(ec.losses, "c/map", "map lowered to entry array + linear search; missing key yields default, insertion capacity is fixed");
+    ec.mapHelpers.set(id,
+      `typedef struct { ${kT} key; ${vT} value; } ${entry};\n` +
+      `static ${vT} slop_map_get_${id}(const ${entry} *entries, long long len, ${kT} key) {\n` +
+      `  for (long long i = 0; i < len; i++) if (${eq}) return entries[i].value;\n` +
+      `  return ${dflt};\n}\n` +
+      `static ${vT} *slop_map_ref_${id}(${entry} *entries, long long *len, long long cap, ${kT} key) {\n` +
+      `  for (long long i = 0; i < *len; i++) if (${eq}) return &entries[i].value;\n` +
+      `  if (*len < cap) { entries[*len].key = key; entries[*len].value = ${dflt}; return &entries[(*len)++].value; }\n` +
+      `  return &entries[0].value;\n}`);
+  }
+  return { entry, get: `slop_map_get_${id}`, ref: `slop_map_ref_${id}` };
+}
+
 function exprC(e: Expr, ec: ECtx): string {
   const l = ec.losses, lang = ec.lang;
   const self = (x: Expr) => exprC(x, ec);
@@ -2052,6 +2090,16 @@ function exprC(e: Expr, ec: ECtx): string {
         t1(l, `${lang}/float-mod`, "float % emitted as fmod (sign of dividend)");
         return `fmod(${self(e.left)}, ${self(e.right)})`;
       }
+      if (e.op === "//" && lt?.kind === "int" && rt?.kind === "int") {
+        // floor division: truncating quotient adjusted when the
+        // remainder's sign differs; C++ also throws on /0 (see below)
+        t1(l, `${lang}/floor-div`, "// floor division emitted as adjusted truncating division; operands evaluated more than once");
+        const a = self(e.left), b = self(e.right);
+        const floored = `((${a} / ${b}) - (((${a} % ${b}) != 0 && ((${a} < 0) != (${b} < 0))) ? 1 : 0))`;
+        return ec.cpp
+          ? `((${b}) == 0 ? throw std::runtime_error("division by zero") : ${floored})`
+          : floored;
+      }
       if (e.op === "//") { t1(l, `${lang}/floor-div`, "// floor division emitted as truncating /"); return `(${self(e.left)} / ${self(e.right)})`; }
       if (e.op === "??") { t1(l, `${lang}/null-coalesce`, "?? emitted as ternary; left evaluated twice");
         return `(${self(e.left)} ? ${self(e.left)} : ${self(e.right)})`; }
@@ -2067,6 +2115,20 @@ function exprC(e: Expr, ec: ECtx): string {
           x.kind === "binary" && x.op === "+" && isStringType(typeOf(x, ec))
             ? [...flat(x.left), ...flat(x.right)] : [x];
         return stringBuild(flat(e), ec);
+      }
+      if (ec.cpp && e.op === "+" && stringy) {
+        // "ab" + "cd" is pointer arithmetic in C++; a string literal
+        // operand must become std::string first
+        const wrap = (x: Expr) => x.kind === "string"
+          ? `std::string(${JSON.stringify(x.value)})` : self(x);
+        return `(${wrap(e.left)} + ${wrap(e.right)})`;
+      }
+      if (ec.cpp && (e.op === "/" || e.op === "%") &&
+          lt?.kind === "int" && rt?.kind === "int") {
+        // integer /0 is UB (SIGFPE), not an exception: check explicitly
+        // so try/catch (Python ZeroDivisionError) can actually catch it
+        t1(l, "cpp/checked-div", "integer division/modulo by zero throws std::runtime_error instead of UB");
+        return `((${self(e.right)}) == 0 ? throw std::runtime_error("division by zero") : (${self(e.left)} ${e.op} ${self(e.right)}))`;
       }
       if (!ec.cpp && e.op === "*" && stringy) {
         t2(l, "c/string-repeat", "string repetition has no C stdlib form");
@@ -2117,6 +2179,20 @@ function exprC(e: Expr, ec: ECtx): string {
         return e.args[0].kind === "string" ? `sizeof(${e.args[0].value})` : `sizeof(${args()[0]})`;
       if (flat === "delete" && e.args[0]) return ec.cpp ? `delete ${args()[0]}` : `free(${args()[0]})`;
       if (flat === "input") { t2(l, `${lang}/input`, "input() has no C/C++ equivalent here"); return ec.cpp ? `std::string{}` : `""`; }
+      if (e.callee.kind === "member" && !ec.cpp) {
+        // lowered class method: c.bump(5) -> Counter_bump(&c, 5)
+        const objType = typeOf(e.callee.object, ec);
+        const cls = objType?.kind === "named" ? ec.classes.get(objType.name) : undefined;
+        if (cls && objType?.kind === "named" &&
+            (cls.methods.has(e.callee.name) || cls.staticMethods.has(e.callee.name))) {
+          const fnName = `${objType.name}_${e.callee.name}`;
+          if (cls.staticMethods.has(e.callee.name))
+            return `${fnName}(${args().join(", ")})`;
+          const selfArg = e.callee.object.kind === "name" && e.callee.object.name === "this"
+            ? "this_" : `&(${self(e.callee.object)})`;
+          return `${fnName}(${[selfArg, ...args()].join(", ")})`;
+        }
+      }
       if (e.callee.kind === "member") {
         const obj = self(e.callee.object), m = e.callee.name;
         if (m === "push" || m === "append")
@@ -2133,6 +2209,9 @@ function exprC(e: Expr, ec: ECtx): string {
         if (m === "toString" || m === "to_string")
           return ec.cpp ? `std::to_string(${obj})` : self({ kind: "call", callee: { kind: "name", name: "str" }, args: [e.callee.object] });
       }
+      if (e.callee.kind === "name" && !ec.cpp &&
+          ec.classes.get(e.callee.name)?.hasCtor)
+        return `${e.callee.name}_new(${args().join(", ")})`;
       if (e.callee.kind === "name" && ec.structs.has(e.callee.name)) {
         if (e.args.length === 1 && e.args[0]!.kind === "map") {
           const designated = e.args[0].entries.map(({ key, value }) =>
@@ -2177,11 +2256,20 @@ function exprC(e: Expr, ec: ECtx): string {
         return ec.cpp ? `${e.object.name}::${e.name}` : e.name;
       if (ec.cpp && e.object.kind === "name" && e.object.name === "this")
         return `this->${cName(e.name, ec)}`;
+      if (!ec.cpp && e.object.kind === "name" && e.object.name === "this")
+        return ec.thisPtr ? `this_->${cName(e.name, ec)}` : `this_.${cName(e.name, ec)}`;
       if (e.object.kind === "name" && (e.object.name === "std" || /^[A-Z]/.test(e.object.name)))
         return ec.cpp ? `${e.object.name}::${e.name}` : `${e.object.name}.${e.name}`;
       return `${self(e.object)}.${cName(e.name, ec)}`;
     }
-    case "index": return `${self(e.object)}[${self(e.index)}]`;
+    case "index": {
+      if (!ec.cpp && e.object.kind === "name" && ec.mapVars.has(e.object.name)) {
+        const mv = ec.mapVars.get(e.object.name)!;
+        const helper = mapHelper(mv.key, mv.value, ec);
+        return `${helper.get}(${cName(e.object.name, ec)}, ${mv.lenVar}, ${self(e.index)})`;
+      }
+      return `${self(e.object)}[${self(e.index)}]`;
+    }
     case "lambda": {
       if (!ec.cpp) { t2(l, "c/lambda", "lambda has no C equivalent"); return "NULL"; }
       const params = e.params.map((pp) => declarator(pp.name, pp.type, true, l)).join(", ");
@@ -2198,6 +2286,8 @@ function exprC(e: Expr, ec: ECtx): string {
     case "new": {
       const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
       if (ec.cpp) return `new ${name}(${e.args.map(self).join(", ")})`;
+      if (ec.classes.get(name)?.hasCtor)
+        return `${name}_new(${e.args.map(self).join(", ")})`;
       if (ec.structs.has(name))
         return `(${name}){${e.args.map(self).join(", ")}}`;
       t2(l, "c/new", `new ${name}(...) has no C equivalent; emitted as plain call`);
@@ -2230,11 +2320,12 @@ function stmtC(s: Stmt, ec: ECtx): string {
   const body = (ss: Stmt[]) => {
     const savedVars = new Map(ec.vars), savedLens = new Map(ec.lens);
     const savedElem = new Map(ec.elemLens), savedDecl = new Map(ec.declared);
+    const savedMaps = new Map(ec.mapVars);
     ec.depth++;
     const out = stmtsC(ss, ec);
     ec.depth--;
     ec.vars = savedVars; ec.lens = savedLens;
-    ec.elemLens = savedElem; ec.declared = savedDecl;
+    ec.elemLens = savedElem; ec.declared = savedDecl; ec.mapVars = savedMaps;
     return out;
   };
   switch (s.kind) {
@@ -2251,6 +2342,21 @@ function stmtC(s: Stmt, ec: ECtx): string {
           ? T.named(s.init.callee.name) : undefined);
       const resolved = resolveType(type, ec);
       const kw = s.mutable ? "" : "const ";
+      if (!ec.cpp && s.init?.kind === "map" && resolved?.kind === "map" &&
+          ["string", "int"].includes(resolved.key.kind) &&
+          ["int", "float", "string", "bool"].includes(resolved.value.kind)) {
+        const helper = mapHelper(resolved.key, resolved.value, ec);
+        const cap = Math.max(16, s.init.entries.length * 2);
+        const lenVar = lenName(s.name, ec);
+        ec.vars.set(s.name, type);
+        ec.mapVars.set(s.name, { key: resolved.key, value: resolved.value, lenVar, cap });
+        ec.vars.set(lenVar, T.int);
+        ec.declared.set(lenVar, ec.depth);
+        const entries = s.init.entries.map(({ key, value }) =>
+          `{${exprC(key, ec)}, ${exprC(value, ec)}}`).join(", ");
+        return `${helper.entry} ${cName(s.name, ec)}[${cap}] = {${entries || "{0}"}};\n` +
+          `long long ${lenVar} = ${s.init.entries.length};`;
+      }
       if (!ec.cpp && resolved?.kind === "array") {
         // C array local: element pointer + companion length variable, so
         // the length survives passing to functions and rebinding.
@@ -2293,6 +2399,12 @@ function stmtC(s: Stmt, ec: ECtx): string {
       return out;
     }
     case "assign": {
+      if (!ec.cpp && s.target.kind === "index" &&
+          s.target.object.kind === "name" && ec.mapVars.has(s.target.object.name)) {
+        const mv = ec.mapVars.get(s.target.object.name)!;
+        const helper = mapHelper(mv.key, mv.value, ec);
+        return `*${helper.ref}(${cName(s.target.object.name, ec)}, &${mv.lenVar}, ${mv.cap}, ${exprC(s.target.index, ec)}) ${s.op} ${exprC(s.value, ec)};`;
+      }
       if (s.target.kind === "name" && s.target.name === "_")
         return `(void)(${exprC(s.value, ec)});`;
       if (!ec.cpp && s.target.kind === "name") {
@@ -2421,8 +2533,18 @@ function stmtC(s: Stmt, ec: ECtx): string {
         t2(l, "c/try", "try/catch has no C equivalent; body emitted, catch dropped");
         return body(s.body);
       }
+      // Python/JS builtin exception names have no C++ type; the checked
+      // division above throws std::runtime_error, so catch that family
+      const BUILTIN_EXC = new Set(["ZeroDivisionError", "ValueError", "KeyError",
+        "IndexError", "TypeError", "RuntimeError", "Exception", "Error",
+        "OverflowError", "AttributeError", "NameError", "StopIteration"]);
+      const catchType = !s.catchType ? "std::exception"
+        : BUILTIN_EXC.has(s.catchType) && !ec.structs.has(s.catchType)
+          ? (t1(l, "cpp/exception-type", `${s.catchType} caught as std::exception (no C++ type by that name)`),
+             "std::exception")
+          : s.catchType;
       return `try {\n${indent(body(s.body))}\n}` +
-        (s.catchBody ? ` catch (${s.catchType ?? "std::exception"}& ${s.catchName ?? "e"}) {\n${indent(body(s.catchBody))}\n}` : "") +
+        (s.catchBody ? ` catch (${catchType}& ${s.catchName ?? "e"}) {\n${indent(body(s.catchBody))}\n}` : "") +
         (s.finallyBody ? ` /* finally: ${body(s.finallyBody).replace(/\n/g, " ")} */` : "");
     }
     case "throw":
@@ -2475,6 +2597,20 @@ function emitC(module0: Module, cpp: boolean) {
   // one entry point: split _main fragments (Python/TS top-level code
   // around declarations) merge into a single main, never two.
   const merged = mergeMainDecls(module0.decls);
+  const classes = new Map<string, { methods: Set<string>; staticMethods: Set<string>; hasCtor: boolean }>();
+  const ctorFor = new Map<string, string>();
+  const methodFor = new Map<string, string>();
+  for (const d of merged) {
+    if (d.kind !== "class") continue;
+    classes.set(d.name, {
+      methods: new Set(d.methods.filter((m) => !m.isConstructor && !m.static).map((m) => m.name)),
+      staticMethods: new Set(d.methods.filter((m) => !m.isConstructor && m.static).map((m) => m.name)),
+      hasCtor: d.methods.some((m) => m.isConstructor),
+    });
+    if (!cpp) for (const m of d.methods)
+      (m.isConstructor ? ctorFor : methodFor).set(
+        `${d.name}_${m.isConstructor ? "new" : m.name}`, d.name);
+  }
   const decls: Decl[] = [];
   for (const d of merged) {
     if (d.kind === "class" && !cpp) {
@@ -2491,12 +2627,38 @@ function emitC(module0: Module, cpp: boolean) {
   const ec: ECtx = { losses, cpp, lang: cpp ? "cpp" : "c",
     enums: new Set(), structs: new Set(), fields: new Map(), aliases: new Map(),
     fns: new Map(), vars: new Map(), lens: new Map(), elemLens: new Map(),
-    declared: new Map(), depth: 0, bufSeq: 0 };
+    declared: new Map(), depth: 0, bufSeq: 0,
+    classes, ctorFor, methodFor, thisPtr: false,
+    mapVars: new Map(), mapHelpers: new Map() };
   for (const d of module.decls) {
     if (d.kind === "enum") ec.enums.add(d.name);
     if (d.kind === "struct" || d.kind === "class") {
       ec.structs.add(d.name);
-      ec.fields.set(d.name, new Map(d.fields.map((f) => [f.name, f.type])));
+      const fieldTypes = new Map(d.fields.map((f) => [f.name, f.type]));
+      // untyped field (Python self.value = start): infer from the
+      // constructor assignment / field initializer, never emit `auto x;`
+      for (const f of d.fields)
+        if (!fieldTypes.get(f.name) && f.init) fieldTypes.set(f.name, typeOf(f.init, ec));
+      if (d.kind === "class")
+        for (const m of d.methods) {
+          const saved = ec.vars;
+          ec.vars = new Map(m.params.map((pp) => [pp.name, pp.type]));
+          const scan = (n: unknown): void => {
+            if (Array.isArray(n)) return n.forEach(scan);
+            if (!n || typeof n !== "object") return;
+            const o = n as Record<string, unknown>;
+            if (o.kind === "assign") {
+              const target = o.target as Expr;
+              if (target.kind === "member" && target.object.kind === "name" &&
+                  target.object.name === "this" && !fieldTypes.get(target.name))
+                fieldTypes.set(target.name, typeOf(o.value as Expr, ec));
+            }
+            Object.values(o).forEach(scan);
+          };
+          scan(m.body);
+          ec.vars = saved;
+        }
+      ec.fields.set(d.name, fieldTypes);
     }
     if (d.kind === "alias") ec.aliases.set(d.name, d.type);
     if (d.kind === "fn")
@@ -2521,6 +2683,10 @@ function emitC(module0: Module, cpp: boolean) {
       } else if (d.value.kind === "name" && ec.lens.has(d.value.name))
         ec.lens.set(d.name, { expr: ec.lens.get(d.value.name)!.expr });
     }
+  }
+  for (const [fnName, cls] of ctorFor) {
+    const sig = ec.fns.get(fnName);
+    if (sig) sig.ret = T.named(cls);
   }
   const globalVars = new Map(ec.vars), globalLens = new Map(ec.lens);
   const globalElem = new Map(ec.elemLens);
@@ -2564,7 +2730,7 @@ function emitC(module0: Module, cpp: boolean) {
           out.push(`typedef struct ${d.name} {\n  int _empty;\n} ${d.name};`);
         } else {
           out.push(`typedef struct ${d.name} {\n${d.fields
-            .map((f) => `  ${declarator(cName(f.name, ec), f.type, cpp, losses)};`).join("\n")}\n} ${d.name};`);
+            .map((f) => `  ${declarator(cName(f.name, ec), ec.fields.get(d.name)?.get(f.name) ?? f.type, cpp, losses)};`).join("\n")}\n} ${d.name};`);
         }
         break;
       }
@@ -2608,7 +2774,9 @@ function emitC(module0: Module, cpp: boolean) {
         }
         const paramStrs: string[] = [];
         for (const pp of fnSig.params) {
-          let s = declarator(cName(pp.name, ec), pp.type, cpp, losses);
+          let s = !cpp && pp.name === "this" && methodFor.has(d.name)
+            ? `${methodFor.get(d.name)} *this_`
+            : declarator(cName(pp.name, ec), pp.type, cpp, losses);
           if (pp.default) {
             if (cpp) s += ` = ${exprC(pp.default, ec)}`;
             else t1(losses, "c/default-param", "default parameter dropped (C has none)");
@@ -2643,7 +2811,9 @@ function emitC(module0: Module, cpp: boolean) {
         if (!cpp && !isMain && resolveType(ret, ec)?.kind === "array")
           t1(losses, "c/array-return",
             "array return carries no length; callers can index but not iterate or pass it on");
-        const retStr = isMain ? "int" : cType(ret, cpp, losses);
+        const retStr = isMain ? "int"
+          : ctorFor.has(d.name) ? ctorFor.get(d.name)!
+          : cType(ret, cpp, losses);
         const sig = `${d.exported === false && !isMain ? "static " : ""}${retStr} ${name}(${params || (cpp ? "" : "void")})`;
         if (!d.body.length) { // prototype
           out.push(`${sig};`);
@@ -2653,7 +2823,14 @@ function emitC(module0: Module, cpp: boolean) {
           ec.declared = new Map();
           break;
         }
+        ec.thisPtr = methodFor.has(d.name);
         let bodyStr = stmtsC(d.body, ec);
+        ec.thisPtr = false;
+        if (ctorFor.has(d.name)) {
+          const cls = ctorFor.get(d.name)!;
+          bodyStr = `${cls} this_ = {0};${bodyStr ? "\n" + bodyStr : ""}` +
+            (d.body.some((s) => s.kind === "return") ? "" : "\nreturn this_;");
+        }
         ec.vars = new Map(globalVars);
         ec.lens = new Map(globalLens);
         ec.elemLens = new Map(globalElem);
@@ -2665,7 +2842,7 @@ function emitC(module0: Module, cpp: boolean) {
       }
       case "class": { // C++ only; C lowered above
         const members = [
-          ...d.fields.map((f) => `  ${declarator(cName(f.name, ec), f.type, cpp, losses)}${f.init ? ` = ${exprC(f.init, ec)}` : ""};`),
+          ...d.fields.map((f) => `  ${declarator(cName(f.name, ec), ec.fields.get(d.name)?.get(f.name) ?? f.type, cpp, losses)}${f.init ? ` = ${exprC(f.init, ec)}` : ""};`),
           ...d.methods.map((m) => {
             const params = m.params.map((pp) => declarator(cName(pp.name, ec), pp.type, cpp, losses)).join(", ");
             const head = m.isConstructor ? `${d.name}(${params})`
@@ -2682,7 +2859,7 @@ function emitC(module0: Module, cpp: boolean) {
         break;
     }
   }
-  const code = out.join("\n\n");
+  const code = [...ec.mapHelpers.values(), ...out].join("\n\n");
   // headers the emitted code actually needs
   const need: [RegExp, string, string][] = [
     [/\b(printf|puts|snprintf|fprintf|FILE)\b/, "stdio.h", "cstdio"],

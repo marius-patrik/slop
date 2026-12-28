@@ -1229,6 +1229,32 @@ function makeStmtOpts(losses: Losses, cs: boolean, printCall: string): StmtOpts 
   };
 }
 
+/** Untyped parameter used arithmetically / as string: object/Object
+ *  cannot do n * 2, so infer int/double/string from the body usage. */
+function inferParamType(body: Stmt[], name: string): Type | undefined {
+  let found: Type | undefined;
+  const isName = (e: Expr) => e.kind === "name" && e.name === name;
+  const walk = (n: unknown): void => {
+    if (found || !n || typeof n !== "object") return;
+    if (Array.isArray(n)) return n.forEach(walk);
+    const o = n as Record<string, unknown>;
+    if (o.kind === "binary") {
+      const l = o.left as Expr, r = o.right as Expr, op = o.op as string;
+      const other = isName(l) ? r : isName(r) ? l : undefined;
+      if (other) {
+        if (op === "+" && (other.kind === "string" || other.kind === "interp"))
+          found = T.string;
+        else if (["+", "-", "*", "/", "%", "<", "<=", ">", ">="].includes(op) &&
+                 (other.kind === "int" || other.kind === "float"))
+          found = other.kind === "float" ? T.float : T.int;
+      }
+    }
+    Object.values(o).forEach(walk);
+  };
+  walk(body);
+  return found;
+}
+
 function returnsValue(stmts: Stmt[]): boolean {
   return stmts.some((s) =>
     (s.kind === "return" && s.value !== undefined) ||
@@ -1258,12 +1284,29 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
 
   // merge _main into an explicit main/Main when both exist (split
   // top-level fragments must not emit two mains)
-  const decls = mergeMainDecls(module.decls)
+  // Strip the top-level entry invocation before merging: mergeMainDecls
+  // folds _main into user main, after which `main();` is indistinguishable
+  // from recursion and would call the entry point from inside itself.
+  const hasUserMain = module.decls.some((d) => d.kind === "fn" &&
+    (d.name === "main" || d.name === "Main"));
+  const preDecls = hasUserMain ? module.decls.map((d) =>
+    d.kind === "fn" && d.name === "_main"
+      ? { ...d, body: d.body.filter((s) => !(s.kind === "expr" &&
+          s.expr.kind === "call" && s.expr.callee.kind === "name" &&
+          (s.expr.callee.name === "main" || s.expr.callee.name === "Main"))) }
+      : d) : module.decls;
+  const decls = mergeMainDecls(preDecls)
     .map((d) => d.kind === "fn" ? { ...d, body: [...d.body] } : d);
   const mainFn = decls.find((d) => d.kind === "fn" && (d.name === "main" || d.name === "Main")) as
     Extract<Decl, { kind: "fn" }> | undefined;
   const topLevel = decls.filter((d) => d.kind === "fn" && d.name === "_main") as Extract<Decl, { kind: "fn" }>[];
-  if (mainFn && topLevel.length) mainFn.body.push(...topLevel.flatMap((d) => d.body));
+  if (mainFn && topLevel.length)
+    // drop the entry invocation itself (JS `main();`): mainFn IS the
+    // entry point now, calling it again would recurse / not compile
+    mainFn.body.push(...topLevel.flatMap((d) => d.body).filter((s) =>
+      !(s.kind === "expr" && s.expr.kind === "call" &&
+        s.expr.callee.kind === "name" &&
+        (s.expr.callee.name === "main" || s.expr.callee.name === "Main"))));
 
   const members: string[] = [];
   const siblings: string[] = [];
@@ -1295,7 +1338,7 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
             ? cs ? ` = ${expr(x.default)}`
               : (t1Once(losses, "java/default-param", "default parameter value dropped; Java has no defaults"), "")
             : "";
-          return `${fmtType(x.type, cs, losses)} ${x.name}${def}`;
+          return `${fmtType(x.type ?? inferParamType(d.body, x.name), cs, losses)} ${x.name}${def}`;
         }).join(", ");
         const vars = d.typeParams?.length ? d.typeParams : typeVars(d);
         let head: string;
@@ -1346,7 +1389,7 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
         const members = [
           ...d.fields.map((f) => `  public ${fmtType(f.type, cs, losses)} ${f.name}${f.init ? ` = ${expr(f.init)}` : ""};`),
           ...d.methods.map((m) => {
-            const params = m.params.map((x) => `${fmtType(x.type, cs, losses)} ${x.name}`).join(", ");
+            const params = m.params.map((x) => `${fmtType(x.type ?? inferParamType(m.body, x.name), cs, losses)} ${x.name}`).join(", ");
             const tp = m.typeParams?.length ? `<${m.typeParams.join(", ")}>` : "";
             const head = m.isConstructor ? `public ${d.name}(${params})`
               : cs ? `public ${m.static ? "static " : ""}${m.async ? "async " : ""}${fmtType(m.ret, cs, losses)} ${m.name}${tp}(${params})`

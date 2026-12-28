@@ -747,7 +747,44 @@ function emitC(module: Module, cfg: CFam): { code: string; losses: Losses } {
         return cfg.emitTypes.any;
     }
   };
-  const expr = (e: Expr): string => exprStr(braceExpr(e, cfg.caps), {
+  // untyped let: infer from the initializer instead of the any/float
+  // default (OpenCL `float total = 0` for an integer accumulator)
+  const inferTy = (e?: Expr): string => {
+    if (!e) return cfg.emitTypes.any;
+    switch (e.kind) {
+      case "int": return cfg.emitTypes.int;
+      case "float": return cfg.emitTypes.float;
+      case "bool": return cfg.emitTypes.bool;
+      case "string": case "interp": return cfg.emitTypes.string;
+      case "binary":
+        if (["==", "!=", "<", "<=", ">", ">=", "&&", "||"].includes(e.op))
+          return cfg.emitTypes.bool;
+        return inferTy(e.left) === cfg.emitTypes.float ||
+          inferTy(e.right) === cfg.emitTypes.float
+          ? cfg.emitTypes.float : inferTy(e.left);
+      case "unary": return e.op === "!" ? cfg.emitTypes.bool : inferTy(e.expr);
+      case "call": {
+        if (e.callee.kind !== "name") return cfg.emitTypes.any;
+        const fn = module.decls.find((d) => d.kind === "fn" && d.name === e.callee.name);
+        return fn && fn.kind === "fn" && fn.ret ? ty(fn.ret) : cfg.emitTypes.int;
+      }
+      default: return cfg.emitTypes.any;
+    }
+  };
+  const expr = (e: Expr): string => exprStr(mapExpr(braceExpr(e, cfg.caps), (x) => {
+    // OpenCL/CUDA device printf is the print equivalent; bare print()
+    // is undeclared there. Format from the argument shape.
+    if ((cfg.caps.lang === "opencl" || cfg.caps.lang === "cuda") &&
+        x.kind === "call" && x.callee.kind === "name" && x.callee.name === "print") {
+      once("T1", `${cfg.caps.lang}/print`, "print lowered to device printf");
+      const fmt = x.args.map((a) =>
+        inferTy(a) === cfg.emitTypes.float ? "%f" :
+        inferTy(a) === cfg.emitTypes.string ? "%s" : "%d").join(" ") + "\n";
+      return { kind: "call", callee: { kind: "name", name: "printf" },
+        args: [{ kind: "string", value: fmt }, ...x.args] };
+    }
+    return x;
+  }), {
     op: {}, calls: {}, nullLit: "0", trueLit: "true", falseLit: "false",
     interp: (parts, self) => parts.map((x) => typeof x === "string" ? JSON.stringify(x) : self(x)).join(" + "),
     mapLit: (es, self) => `{${es.map(({ key, value }) => `${self(key)}: ${self(value)}`).join(", ")}}`,
@@ -755,7 +792,7 @@ function emitC(module: Module, cfg: CFam): { code: string; losses: Losses } {
   });
   const stmtOpts: StmtOpts = {
     expr, type: ty, semi: ";",
-    letDecl: (s) => `${ty(s.type)} ${s.name}${s.init ? ` = ${expr(s.init)}` : ""};`,
+    letDecl: (s) => `${s.type ? ty(s.type) : inferTy(s.init)} ${s.name}${s.init ? ` = ${expr(s.init)}` : ""};`,
     ifStmt: (c, t, e) => `if (${c}) {\n${indent(t)}\n}${e ? ` else {\n${indent(e)}\n}` : ""}`,
     whileStmt: (c, b) => `while (${c}) {\n${indent(b)}\n}`,
     forRange: (s, b) =>
@@ -777,7 +814,10 @@ function emitC(module: Module, cfg: CFam): { code: string; losses: Losses } {
         else { once("T2", `${cfg.caps.lang}/import`, "no import/include mechanism in target"); out.push(`// slop T2 import ${d.source}`); }
         break;
       case "fn": {
-        const name = d.name === "_main" ? "main" : d.name;
+        // OpenCL forbids a function named main; top-level code becomes a
+        // kernel the host launches
+        const name = d.name === "_main"
+          ? (cfg.caps.lang === "opencl" ? "slop_main" : "main") : d.name;
         if (d.name === "_main") once("T1", `${cfg.caps.lang}/entry-point`, "top-level statements emitted as main(); entry/stage semantics not synthesized");
         const params = d.params.map((pp) => `${ty(pp.type)} ${pp.name}${pp.default ? ` = ${expr(pp.default)}` : ""}`).join(", ");
         const ret = d.name === "_main" ? cfg.emitTypes.void : ty(d.ret);
@@ -786,7 +826,7 @@ function emitC(module: Module, cfg: CFam): { code: string; losses: Losses } {
         else if (cfg.solidity)
           out.push(`function ${name}(${params}) public${ret !== "void" ? ` returns (${ret})` : ""} {\n${indent(body(d.body))}\n}`);
         else
-          out.push(`${cfg.fnPrefix ?? ""}${ret} ${name}(${params}) {\n${indent(body(d.body))}\n}`);
+          out.push(`${cfg.caps.lang === "opencl" && d.name === "_main" ? "__kernel " : cfg.fnPrefix ?? ""}${ret} ${name}(${params}) {\n${indent(body(d.body))}\n}`);
         break;
       }
       case "struct":
@@ -2443,7 +2483,9 @@ function emitAsm(module: Module, arch: Arch): { code: string; losses: Losses } {
     });
     const lines: string[] = [];
     let labelCount = 0;
-    const newLabel = () => `.L${labelCount++}`;
+    // labels are file-scope in the assembler: prefix with the function
+    // name or two functions both defining .L0 fail to assemble
+    const newLabel = () => `.L${d.name.replace(/[^A-Za-z0-9_]/g, "_")}_${labelCount++}`;
     const R = arch.retReg;
     // Register-named locals (from lifting asm) stay in their register;
     // scratch TMP avoids clobbering a live register local when possible.

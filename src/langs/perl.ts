@@ -515,8 +515,18 @@ function makeParser(source: string, losses: Losses): Parser {
 
 // ---- emit ----
 
-type Ctx = { losses: Losses; fns: Set<string>; declared: Set<string> };
-const isStr = (e: Expr) => e.kind === "string" || e.kind === "interp";
+type Ctx = { losses: Losses; fns: Set<string>; declared: Set<string>;
+  classes: Set<string>; strVars: Set<string>; fnRets: Map<string, string | undefined>;
+  inFn: boolean; trySeq: { n: number };
+  inTry?: { ret: string; has: string } };
+/** String-shaped expr, recursively: ("hello" . "-") + $name is concat,
+ *  not numeric addition (the nested case used to emit + and yield 0). */
+const isStr = (e: Expr, ctx?: Ctx): boolean =>
+  e.kind === "string" || e.kind === "interp" ||
+  (e.kind === "binary" && e.op === "+" && (isStr(e.left, ctx) || isStr(e.right, ctx))) ||
+  (e.kind === "name" && !!ctx?.strVars.has(e.name)) ||
+  (e.kind === "call" && e.callee.kind === "name" &&
+    (e.callee.name === "str" || ctx?.fnRets.get(e.callee.name) === "string"));
 /** Bool-shaped expr: canonical print is true/false, never Perl 1/"" . */
 const isBool = (e: Expr): boolean =>
   e.kind === "bool" ||
@@ -541,9 +551,9 @@ function expr(e: Expr, ctx: Ctx): string {
     case "map":
       return `{${e.entries.map(({ key, value }) => `${self(key)} => ${self(value)}`).join(", ")}}`;
     case "binary": {
-      if (e.op === "+" && (isStr(e.left) || isStr(e.right)))
+      if (e.op === "+" && (isStr(e.left, ctx) || isStr(e.right, ctx)))
         return `(${self(e.left)} . ${self(e.right)})`;
-      if ((e.op === "==" || e.op === "!=") && (isStr(e.left) || isStr(e.right)))
+      if ((e.op === "==" || e.op === "!=") && (isStr(e.left, ctx) || isStr(e.right, ctx)))
         return `(${self(e.left)} ${e.op === "==" ? "eq" : "ne"} ${self(e.right)})`;
       if (e.op === "//") {
         ctx.losses.t1("perl/floordiv", "// floor division lowered to int(a / b) (truncates toward zero)");
@@ -566,7 +576,7 @@ function expr(e: Expr, ctx: Ctx): string {
           case "len": {
             const a = e.args[0];
             if (a?.kind === "name") return `scalar(@$${a.name})`;
-            if (a?.kind === "string" || a?.kind === "interp") return `length(${args[0]})`;
+            if (isStr(a, ctx)) return `length(${args[0]})`;
             return `scalar(@{${args[0] ?? "[]"}})`;
           }
           case "str": return e.args[0] && isBool(e.args[0])
@@ -580,6 +590,8 @@ function expr(e: Expr, ctx: Ctx): string {
             return `[0 .. ((${args[0] ?? "0"}) - 1)]`;
           }
           default:
+            if (ctx.classes.has(e.callee.name))
+              return `${e.callee.name}->new(${args.join(", ")})`;
             if (ctx.fns.has(e.callee.name) || BUILTINS.has(e.callee.name))
               return `${e.callee.name}(${args.join(", ")})`;
             return `$${e.callee.name}->(${args.join(", ")})`;
@@ -598,7 +610,7 @@ function expr(e: Expr, ctx: Ctx): string {
     }
     case "lambda": {
       const params = e.params.map((x) => x.name);
-      const inner: Ctx = { ...ctx, declared: new Set(params) };
+      const inner: Ctx = { ...ctx, declared: new Set(params), inFn: true, inTry: undefined };
       const head = params.length ? `my (${params.map((n) => "$" + n).join(", ")}) = @_;\n` : "";
       return Array.isArray(e.body)
         ? `sub {\n${indent(head + stmts(e.body, inner))}\n}`
@@ -621,16 +633,25 @@ function stmt(s: Stmt, ctx: Ctx): string {
   const self = (x: Expr) => expr(x, ctx);
   switch (s.kind) {
     case "let": {
+      if (s.type?.kind === "string" || (s.init && isStr(s.init, ctx)))
+        ctx.strVars.add(s.name);
       if (ctx.declared.has(s.name)) // re-let (Python reassignment) -> assign
         return `$${s.name} = ${s.init ? self(s.init) : "undef"};`;
       ctx.declared.add(s.name);
       return `my $${s.name}${s.init ? ` = ${self(s.init)}` : ""};`;
     }
     case "assign": {
-      const op = s.op === "+=" && isStr(s.value) ? ".=" : s.op;
+      const op = s.op === "+=" && (isStr(s.value, ctx) ||
+        (s.target.kind === "name" && ctx.strVars.has(s.target.name))) ? ".=" : s.op;
       return `${self(s.target)} ${op} ${self(s.value)};`;
     }
-    case "return": return `return${s.value ? " " + self(s.value) : ""};`;
+    case "return":
+      // return inside eval{} only exits the eval, not the sub: capture
+      // the value and die with a sentinel the try wrapper recognises
+      if (ctx.inTry && ctx.inFn)
+        return `$${ctx.inTry.ret} = ${s.value ? self(s.value) : "undef"}; ` +
+          `$${ctx.inTry.has} = 1; die "__SLOP_RETURN__\\n";`;
+      return `return${s.value ? " " + self(s.value) : ""};`;
     case "expr": return `${self(s.expr)};`;
     case "if": {
       let out = `if (${self(s.cond)}) {\n${indent(stmts(s.then, blockCtx(ctx)))}\n}`;
@@ -668,11 +689,16 @@ function stmt(s: Stmt, ctx: Ctx): string {
       return `for (${init}; ${s.cond ? self(s.cond) : "1"}; ${step}) {\n${indent(stmts(s.body, inner))}\n}`;
     }
     case "try": {
+      const n = ctx.trySeq.n++;
+      const ret = `__slop_ret_${n}`, has = `__slop_has_ret_${n}`;
       const inner = blockCtx(ctx);
-      let out = `eval {\n${indent(stmts(s.body, inner))}\n};`;
+      inner.inTry = ctx.inFn ? { ret, has } : undefined;
+      let out = `my $${ret}; my $${has} = 0;\n` +
+        `eval {\n${indent(stmts(s.body, inner))}\n};`;
       if (s.catchBody)
-        out += `\nif ($@) {\n${indent(`my $${s.catchName ?? "e"} = $@;\n${stmts(s.catchBody, blockCtx(ctx))}`)}\n}`;
+        out += `\nif ($@ && !$${has}) {\n${indent(`my $${s.catchName ?? "e"} = $@;\n${stmts(s.catchBody, blockCtx(ctx))}`)}\n}`;
       if (s.finallyBody) out += `\n{\n${indent(stmts(s.finallyBody, blockCtx(ctx)))}\n}`;
+      if (ctx.inFn) out += `\nif ($${has}) { return $${ret}; }`;
       return out;
     }
     case "throw": return `die ${s.value ? self(s.value) : '"error"'};`;
@@ -755,7 +781,13 @@ export const perl = definePreset({
     const losses = new Losses();
     const fns = new Set(module.decls.filter((d) => d.kind === "fn" && d.name !== "_main")
       .map((d) => (d as Extract<Decl, { kind: "fn" }>).name));
-    const ctx: Ctx = { losses, fns, declared: new Set() };
+    const classes = new Set(module.decls.filter((d) => d.kind === "class")
+      .map((d) => (d as Extract<Decl, { kind: "class" }>).name));
+    const fnRets = new Map(module.decls.filter((d) => d.kind === "fn")
+      .map((d) => { const f = d as Extract<Decl, { kind: "fn" }>;
+        return [f.name, f.ret?.kind] as [string, string | undefined]; }));
+    const ctx: Ctx = { losses, fns, declared: new Set(), classes, fnRets,
+      strVars: new Set(), inFn: false, trySeq: { n: 0 } };
     const out: string[] = ["use strict;", "use warnings;"];
     for (const d of module.decls) {
       switch (d.kind) {
@@ -770,7 +802,9 @@ export const perl = definePreset({
         case "fn": {
           if (d.name === "_main") { out.push(stmts(d.body, ctx)); break; }
           if (d.async) losses.t1("perl/async", "async fn emitted as plain sub");
-          const inner: Ctx = { losses, fns, declared: new Set(d.params.map((x) => x.name)) };
+          const inner: Ctx = { ...ctx, declared: new Set(d.params.map((x) => x.name)),
+            strVars: new Set(d.params.filter((x) => x.type?.kind === "string").map((x) => x.name)),
+            inFn: true, inTry: undefined };
           const head = d.params.length
             ? `my (${d.params.map((x) => "$" + x.name).join(", ")}) = @_;` : "";
           const defaults = d.params.filter((x) => x.default)
@@ -792,7 +826,9 @@ export const perl = definePreset({
         case "class": {
           losses.t1("perl/class", `class ${d.name} lowered to package + blessed hashref`);
           const subs = d.methods.map((m) => {
-            const inner: Ctx = { losses, fns, declared: new Set(["this", ...m.params.map((x) => x.name)]) };
+            const inner: Ctx = { ...ctx, declared: new Set(["this", ...m.params.map((x) => x.name)]),
+              strVars: new Set(m.params.filter((x) => x.type?.kind === "string").map((x) => x.name)),
+              inFn: true, inTry: undefined };
             const head = `my (${["$this", ...m.params.map((x) => "$" + x.name)].join(", ")}) = @_;`;
             const body = m.isConstructor
               ? `my (${["$class", ...m.params.map((x) => "$" + x.name)].join(", ")}) = @_;\nmy $this = bless {${d.fields.map((f) => `${JSON.stringify(f.name)} => undef`).join(", ")}}, $class;\n${stmts(m.body, inner)}\nreturn $this;`

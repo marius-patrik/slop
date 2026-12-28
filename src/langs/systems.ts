@@ -5060,7 +5060,9 @@ function bashEmit(module: Module) {
         t1(losses, "bash/return-stdout",
           "function return value emitted via stdout; call sites capture with $(...)");
       }
-      return s.value ? `echo ${val(s.value, env)}` : "return 0";
+      // echo alone falls through: a return in a branch must also exit
+      // the function, else later statements print too (clamp/fib bug)
+      return s.value ? `echo ${val(s.value, env)}\nreturn 0` : "return 0";
     },
     exprStmt: (s) => {
       const e = s.expr;
