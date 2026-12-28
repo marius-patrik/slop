@@ -73,6 +73,10 @@ export function exprStr(e: Expr, o: {
       return /^[a-z]+$/.test(op) ? `${op} ${operand}` : `${op}${operand}`;
     }
     case "call": {
+      // canonical super(args) -> Python super().__init__(args)
+      if (e.callee.kind === "name" && e.callee.name === "super" &&
+          o.nullLit === "None" && o.trueLit === "True")
+        return `super().__init__(${e.args.map(self).join(", ")})`;
       // nested class in value position (const A = class {...}): brace
       // class-expression text; statement position is stmtsStr's job.
       if (isMarker(e, "__class") && !(o.nullLit === "None" && o.trueLit === "True"))
@@ -92,9 +96,29 @@ export function exprStr(e: Expr, o: {
         ? `<${e.typeArgs.map((t) => o.typeStr?.(t) ?? (t.kind === "named" ? t.name : t.kind)).join(", ")}>` : "";
       return `new ${obj(e.callee)}${targs}(${e.args.map(self).join(", ")})`;
     }
-    case "member": return `${obj(e.object)}${e.optional ? "?." : "."}${e.name}`;
+    case "member":
+      // canonical super.m -> Python super().m
+      if (e.object.kind === "name" && e.object.name === "super" &&
+          o.nullLit === "None" && o.trueLit === "True")
+        return `super().${e.name}`;
+      return `${obj(e.object)}${e.optional ? "?." : "."}${e.name}`;
     case "index": return `${obj(e.object)}[${self(e.index)}]`;
     case "lambda": {
+      // Generator function expression (brace targets): arrows cannot
+      // be generators, so render function* with generic brace stmts.
+      // Python-shaped targets hoist these to def in stmtsStr; a value-
+      // position Python generator lambda has no spelling (falls
+      // through to the lang lambda, body yield kept visible).
+      if (e.generator && !(o.nullLit === "None" && o.trueLit === "True")) {
+        const params = e.params.map((p) =>
+          `${p.variadic ? "..." : ""}${p.name}` +
+          (p.type && o.typeStr?.(p.type) ? `: ${o.typeStr(p.type)}` : "") +
+          (p.default ? ` = ${self(p.default)}` : "")).join(", ");
+        const body = Array.isArray(e.body)
+          ? stmtsStr(e.body, genericBraceOpts(self))
+          : `return ${self(e.body)};`;
+        return `${e.async ? "async " : ""}function*${e.name ? ` ${e.name}` : ""}(${params}) {\n${indent(body)}\n}`;
+      }
       // Targets whose lambda has no block body (Python `lambda: None`
       // was a silent body drop): a single-return block is exactly an
       // expression lambda. Multi-statement blocks are hoisted to a
@@ -111,6 +135,11 @@ export function exprStr(e: Expr, o: {
       return o.nullLit === "None" && o.trueLit === "True" ? rendered : `async ${rendered}`;
     }
     case "await": return `await ${e.expr.kind === "lambda" ? `(${self(e.expr)})` : self(e.expr)}`;
+    case "yield": {
+      const py = o.nullLit === "None" && o.trueLit === "True";
+      const kw = e.delegate ? (py ? "yield from" : "yield*") : "yield";
+      return e.value ? `${kw} ${self(e.value)}` : kw;
+    }
     case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;
   }
 }
@@ -242,7 +271,27 @@ export function fnDeclStr(name: string, lam: Extract<Expr, { kind: "lambda" }>, 
   if (o.fnDecl) return o.fnDecl(name, lam, body);
   if (isPythonOpts(o))
     return `${lam.async ? "async " : ""}def ${name}(${paramList(lam, o)}):\n${indent(body || "pass")}`;
+  if (lam.generator)
+    return `${lam.async ? "async " : ""}function* ${name}(${paramList(lam, o, { typed: true })}) {\n${indent(body)}\n}`;
   return o.letDecl({ kind: "let", name, mutable: false, init: lam });
+}
+
+/** Split class-marker method key prefixes (see ir.ts). */
+export function markerKey(key: string): {
+  name: string; isStatic: boolean; isClass: boolean;
+  accessor?: "get" | "set"; generator: boolean;
+} {
+  let name = key, isStatic = false, isClass = false, generator = false;
+  let accessor: "get" | "set" | undefined;
+  for (;;) {
+    if (name.startsWith("static:")) { isStatic = true; name = name.slice(7); }
+    else if (name.startsWith("class:")) { isClass = true; name = name.slice(6); }
+    else if (name.startsWith("get:")) { accessor = "get"; name = name.slice(4); }
+    else if (name.startsWith("set:")) { accessor = "set"; name = name.slice(4); }
+    else if (name.startsWith("gen:")) { generator = true; name = name.slice(4); }
+    else break;
+  }
+  return { name, isStatic, isClass, accessor, generator };
 }
 
 export function classMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): string {
@@ -263,11 +312,17 @@ export function classMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): str
     }
     for (const m of methods) {
       if (m.value.kind !== "lambda") continue;
-      const isStatic = m.name.startsWith("static:");
-      const mname0 = m.name.replace(/^static:/, "");
-      const mname = mname0 === "constructor" ? "__init__" : mname0;
+      const k = markerKey(m.name);
+      const mname = k.name === "constructor" ? "__init__" : k.name;
       const body = lambdaBodyStr(m.value, o);
-      members.push(`${isStatic ? "@staticmethod\n" : ""}${m.value.async ? "async " : ""}def ${mname}(${paramList(m.value, o, { self: !isStatic })}):\n${indent(body || "pass")}`);
+      const deco = k.isStatic ? "@staticmethod\n"
+        : k.isClass ? "@classmethod\n"
+        : k.accessor === "get" ? "@property\n"
+        : k.accessor === "set" ? `@${mname}.setter\n` : "";
+      const params = k.isClass
+        ? ["cls", ...m.value.params.map((p) => p.name)].join(", ")
+        : paramList(m.value, o, { self: !k.isStatic });
+      members.push(`${deco}${m.value.async ? "async " : ""}def ${mname}(${params}):\n${indent(body || "pass")}`);
     }
     return `class ${name}${ext ? `(${ext})` : ""}:\n${indent(members.join("\n") || "pass")}`;
   }
@@ -287,20 +342,24 @@ export function classMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): str
   }
   for (const m of methods) {
     if (m.value.kind !== "lambda") continue;
-    const isStatic = m.name.startsWith("static:");
-    const mname0 = m.name.replace(/^static:/, "");
-    const mname = mname0 === "__init__" ? "constructor" : mname0;
+    const k = markerKey(m.name);
+    const isStatic = k.isStatic || k.isClass;
+    const mname = k.name === "__init__" ? "constructor" : k.name;
     const body = lambdaBodyStr(m.value, o);
     if (tsLike) {
       const ret = m.value.ret && o.type(m.value.ret) ? `: ${o.type(m.value.ret)}` : "";
-      members.push(`${isStatic ? "static " : ""}${m.value.async ? "async " : ""}${mname}(${paramList(m.value, o, { typed: true })})${ret} {\n${indent(body)}\n}`);
+      members.push(`${isStatic ? "static " : ""}${m.value.async ? "async " : ""}${k.accessor ? `${k.accessor} ` : ""}${k.generator ? "*" : ""}${mname}(${paramList(m.value, o, { typed: true })})${ret} {\n${indent(body)}\n}`);
     } else {
-      // Java/C# type-first signature; constructor has no return type
+      // Java/C# type-first signature; constructor has no return type.
+      // Accessors become getX/setX (no duplicate-name collision);
+      // generator/yield has no spelling here (native preset limit).
+      const jname = k.accessor
+        ? `${k.accessor}${mname.charAt(0).toUpperCase()}${mname.slice(1)}` : mname;
       const ret = mname === "constructor" ? ""
         : `${(m.value.ret && o.type(m.value.ret)) || "Object"} `;
       const params = m.value.params.map((p) =>
         `${(p.type && o.type(p.type)) || "Object"} ${p.name}`).join(", ");
-      members.push(`${isStatic ? "static " : ""}${ret}${mname}(${params}) {\n${indent(body)}\n}`);
+      members.push(`${isStatic ? "static " : ""}${ret}${jname}(${params}) {\n${indent(body)}\n}`);
     }
   }
   return `class ${name}${ext ? ` extends ${ext}` : ""} {\n${indent(members.join("\n"))}\n}`;
@@ -468,7 +527,7 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
 }
 type Lambda = Extract<Expr, { kind: "lambda" }>;
 const needsDecl = (e: Expr): e is Lambda =>
-  e.kind === "lambda" && (!!e.async || Array.isArray(e.body));
+  e.kind === "lambda" && (!!e.async || !!e.generator || Array.isArray(e.body));
 
 /** Hoist block/async lambdas out of one expression (not descending into
  *  other lambda bodies — those hoist when their own body renders). */
@@ -832,6 +891,8 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       !raw.includes("__class") && !raw.includes("__interface") &&
       !raw.includes("__enum") && !raw.includes("__using") &&
       !raw.includes("__awaitUsing") && !raw.includes('"catches"') &&
+      !raw.includes('"kind":"yield"') && !raw.includes('"generator"') &&
+      !raw.includes('"accessor"') &&
       !/"kind":"lambda"[^}]*"(async|name)":/.test(raw))
     return module;
   const typeParams = new Set<string>();
@@ -853,10 +914,20 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
     return out;
   };
   let sawGenerics = false, sawNew = false, sawAsync = false, sawBlockLambda = false;
+  let sawYield = false;
   const lowerExprs = <X,>(node: X): X => mapExprs(node, (e) => {
+    if (e.kind === "yield") {
+      sawYield = true;
+      return { kind: "call", callee: { kind: "name", name: "yield" },
+        args: e.value ? [e.value] : [] };
+    }
     if (e.kind === "lambda") {
       let lam = e;
       if (lam.async) { sawAsync = true; lam = { ...lam, async: undefined }; }
+      if (lam.generator || lam.accessor) {
+        sawYield = true;
+        lam = { ...lam, generator: undefined, accessor: undefined };
+      }
       if (Array.isArray(lam.body)) {
         if (lam.body.length === 1 && lam.body[0]!.kind === "return")
           lam = { ...lam, body: (lam.body[0] as Extract<Stmt, { kind: "return" }>).value ?? { kind: "null" } };
@@ -966,15 +1037,21 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
         fields: mapMembers(e.args[3]).map((f) => ({
           name: f.name.replace(/^static:/, ""),
           init: f.value.kind === "null" ? undefined : f.value })),
-        methods: mapMembers(e.args[2]).flatMap((mm) =>
-          mm.value.kind === "lambda" ? [{
-            name: mm.name.replace(/^static:/, ""),
+        methods: mapMembers(e.args[2]).flatMap((mm) => {
+          if (mm.value.kind !== "lambda") return [];
+          const k = markerKey(mm.name);
+          return [{
+            name: k.name,
             params: mm.value.params, ret: mm.value.ret,
             body: Array.isArray(mm.value.body) ? mm.value.body
               : [{ kind: "return" as const, value: mm.value.body }],
-            async: mm.value.async, static: mm.name.startsWith("static:"),
-            isConstructor: ["constructor", "__init__"].includes(mm.name),
-          }] : []) };
+            async: mm.value.async, static: k.isStatic || k.isClass,
+            generator: k.generator || mm.value.generator,
+            accessor: k.accessor ?? mm.value.accessor,
+            classMethod: k.isClass || undefined,
+            isConstructor: ["constructor", "__init__"].includes(k.name),
+          }];
+        }) };
     }
     if (m === "__interface") {
       const name = nameOverride || strArg(e.args[0]);
@@ -1029,10 +1106,12 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       decls.push({ kind: "struct", name: d.name, fields: d.fields, exported: d.exported });
       for (const m of d.methods) {
         if (m.typeParams?.length) sawGenerics = true;
+        if (m.generator || m.accessor) sawYield = true;
         const isCtor = !!m.isConstructor;
         const body = lowerStmts(m.body);
         decls.push({ kind: "fn",
-          name: isCtor ? `${d.name}_new` : `${d.name}_${m.name}`,
+          name: isCtor ? `${d.name}_new`
+            : `${d.name}_${m.accessor ? `${m.accessor}_` : ""}${m.name}`,
           params: isCtor || m.static ? m.params
             : [{ name: "this", type: T.named(d.name) }, ...m.params],
           ret: isCtor ? T.named(d.name) : m.ret,
@@ -1056,7 +1135,8 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
           exported: d.exported });
     } else if (d.kind === "fn") {
       if (d.typeParams?.length) sawGenerics = true;
-      const { typeParams: _tp, ...rest } = d; // keep async: emitters T2 it themselves
+      if (d.generator) sawYield = true;
+      const { typeParams: _tp, generator: _gen, ...rest } = d; // keep async: emitters T2 it themselves
       decls.push({ ...rest, body: lowerStmts(d.body),
         params: d.params.map(({ optional: _o, variadic: _v, ...p }) => p) });
     } else if (d.kind === "import") {
@@ -1067,6 +1147,8 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
   if (sawGenerics) losses.t1(`${lang}/generics`, "generic type parameters erased");
   if (sawNew) losses.t1(`${lang}/new`, "new X(...) lowered to X_new(...)");
   if (sawAsync) losses.t1(`${lang}/async`, "async/await lowered to synchronous call");
+  if (sawYield) losses.t1(`${lang}/generator`,
+    "generator/accessor lowered: yield becomes yield() call, accessor a plain method");
   if (sawBlockLambda) losses.t1(`${lang}/block-lambda`,
     "multi-statement lambda body kept as block; this preset's lambda may not render it");
   // remaining nested ternary / spread / optional-chain / forEach key:
