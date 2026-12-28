@@ -6,7 +6,9 @@
 //     csc|dotnet / php -l / ruby -c / kotlinc / swiftc -typecheck /
 //     gcc / g++ / zig build-exe|ast-check / ghc -fno-code / elixirc /
 //     luac -p / sqlite3 for plain SQL — plpgsql emission is skipped,
-//     sqlite cannot parse it and that is never reported as a pass).
+//     sqlite cannot parse it and that is never reported as a pass /
+//     dart compile exe|analyze / scalac / Rscript parse / perl -c /
+//     julia Meta.parseall / ocamlc).
 //     The check MODE is reported honestly: "typecheck" and "compile" are
 //     strong, "syntax" (php -l, ruby -c, node --check) and "transpile"
 //     (bun build when tsc is absent) only prove the text parses.
@@ -448,7 +450,109 @@ const SPECS: Record<string, LangSpec> = {
           "emitted SQL is PostgreSQL plpgsql — sqlite3 cannot run it; SQL not run")
       : interp("sqlite3", (f) => ["sqlite3", "-bail", ":memory:", `.read ${f}`])(ctx),
   },
+  dart: {
+    file: "main.dart", entryName: "void main()",
+    hasEntry: hasDartMain,
+    checkers: [
+      // With a main: full AOT compile+link. Without: dart analyze
+      // (typecheck-ish; a missing main is not a code bug, and
+      // compile exe would fail on exactly that).
+      { tool: "dart", mode: "compile",
+        applies: hasDartMain,
+        argv: (f, dir) => ["dart", "compile", "exe", f, "-o", join(dir, "app")] },
+      { tool: "dart", mode: "typecheck",
+        argv: (f) => ["dart", "analyze", f],
+        note: "analyze only (no void main to compile)" },
+    ],
+    // `dart <file>`, not `dart run`: the temp dir has no pubspec/package.
+    runner: interp("dart", (f) => ["dart", f]),
+  },
+  scala: {
+    // Main.scala matters: emitted Scala 3 top-level `def main(args:
+    // Array[String])` (see langs/dart-scala.ts) compiles to a runnable
+    // class named after the file. @main / object shapes name their own.
+    file: "Main.scala", entryName: "@main / object ... extends App / def main",
+    hasEntry: (c) => /@main\b/.test(c)
+      || /\bobject\s+\w+\s+extends\s+App\b/.test(c)
+      || /\bdef\s+main\s*\(/.test(c),
+    checkers: [
+      // scalac only: `scala <file>` executes, so it is the runner, never
+      // a checker. Emitted top-level defs need Scala 3; a Scala 2 scalac
+      // rejecting them is a real compile failure, reported as such.
+      { tool: "scalac", mode: "compile", argv: (f, dir) => ["scalac", "-d", dir, f] },
+    ],
+    runner: buildThenRun("scalac",
+      (ctx, p) => [p, "-d", ctx.dir, ctx.file],
+      async (ctx) => [resolveTool("scala", ctx.opts)!, "-cp", ctx.dir,
+        scalaEntryClass(ctx.code)],
+      ["scala"]),
+  },
+  // r/perl/julia/ocaml: specs keyed by lang id ahead of their presets
+  // (parallel track). canonicalLang passes unknown ids through lowercased,
+  // so these work before the preset lands and keep working after.
+  r: {
+    file: "main.R", hasEntry: script, entryName: "top-level",
+    checkers: [
+      // R has no compile step; parse() is the honest syntax check and
+      // executes nothing.
+      { tool: "Rscript", mode: "syntax",
+        argv: (f) => ["Rscript", "-e", `invisible(parse(file=${JSON.stringify(f)}))`],
+        note: "parse only; R has no compile step" },
+    ],
+    runner: interp("Rscript", (f) => ["Rscript", f]),
+  },
+  perl: {
+    file: "main.pl", hasEntry: script, entryName: "top-level",
+    checkers: [
+      { tool: "perl", mode: "syntax", argv: (f) => ["perl", "-c", f],
+        note: "perl -c; BEGIN/use blocks still execute" },
+    ],
+    runner: interp("perl", (f) => ["perl", f]),
+  },
+  julia: {
+    file: "main.jl", hasEntry: script, entryName: "top-level",
+    checkers: [
+      // Meta.parseall (Julia >= 1.10) parses the whole file without
+      // executing it; :error/:incomplete nodes are the failure signal.
+      // No --project: the temp dir is not a Julia project, and the
+      // checker must not depend on the user's default environment.
+      { tool: "julia", mode: "syntax",
+        argv: (f) => ["julia", "--startup-file=no", "-e",
+          "function _bad(e) e isa Expr && " +
+          "(e.head in (:error, :incomplete) || any(_bad, e.args)) end; " +
+          `exit(_bad(Meta.parseall(read(${JSON.stringify(f)}, String))) ? 1 : 0)`],
+        note: "Meta.parseall only; nothing executed" },
+    ],
+    // --startup-file=no: a user startup.jl must not pollute stdout.
+    runner: interp("julia", (f) => ["julia", "--startup-file=no", f]),
+  },
+  ocaml: {
+    file: "main.ml", hasEntry: script, entryName: "top-level",
+    checkers: [
+      { tool: "ocamlc", mode: "compile",
+        argv: (f, dir) => ["ocamlc", "-o", join(dir, "app"), f] },
+    ],
+    runner: interp("ocaml", (f) => ["ocaml", f]),
+  },
 };
+
+/** Dart entry declaration: `void main() {`, `main(args) async {`,
+ *  `Future<void> main() => ...`. A call `main();` is not a declaration. */
+function hasDartMain(code: string): boolean {
+  return /^\s*(?:void\s+|Future(?:<[^>\n]+>)?\s+)?main\s*\([^)]*\)\s*(?:async\s*)?(?:\{|=>)/m
+    .test(code);
+}
+
+/** Runnable class for compiled Scala: @main def name, else the object
+ *  extending App / holding def main, else "Main" (top-level def main in
+ *  Main.scala — the emitted shape). */
+function scalaEntryClass(code: string): string {
+  return /@main\s+(?:def\s+)?(\w+)/.exec(code)?.[1]
+    ?? /\bobject\s+(\w+)\s+extends\s+App\b/.exec(code)?.[1]
+    ?? (/\bdef\s+main\s*\(/.test(code)
+      ? /\bobject\s+(\w+)/.exec(code)?.[1] : undefined)
+    ?? "Main";
+}
 
 /** PostgreSQL plpgsql markers in emitted SQL (see sql spec). A plain-SQL
  *  string literal containing "$$" also matches: that skips honestly
