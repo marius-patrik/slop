@@ -23,7 +23,7 @@ describe("taxonomy registry", () => {
       "template", "build"] as const)
       expect(listTaxonomy({ category: cat }).length, cat).toBeGreaterThan(0);
     // spot-check breadth: one known name per required bucket
-    for (const q of ["cypher", "tla", "brainfuck", "handlebars", "makefile", "avro"])
+    for (const q of ["cypher", "tla", "brainfuck", "handlebars", "gradle", "avro"])
       expect(lookupTaxonomy(q)?.status, q).toBe("registered");
   });
 
