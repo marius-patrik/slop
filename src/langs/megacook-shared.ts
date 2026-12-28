@@ -1,0 +1,529 @@
+// Shared engine for megacook track H presets (formal / hardware-2 / chain-2).
+// Same contract as every preset: lift -> IR -> emit, T0 exact / T1 bridged
+// and reported / T2 refused, loss report never silent. Language files own
+// their declaration grammar + native-construct scans; this file owns the
+// brace-statement grammar, expression emit, and emit-capability scan that
+// Fe/Noir/Cadence/Frama-C/SPARK-ish bodies share.
+import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
+import { T } from "../ir";
+import { Losses } from "../loss";
+import { lex, Parser } from "../parse";
+import { exprStr, indent, stmtStr, type StmtOpts } from "../emit";
+
+export { indent, T };
+export type Once = (tier: "T1" | "T2", construct: string, message: string) => void;
+export function makeOnce(losses: Losses): Once {
+  const seen = new Set<string>();
+  return (tier, construct, message) => {
+    if (seen.has(construct)) return;
+    seen.add(construct);
+    losses.add(tier, construct, message);
+  };
+}
+export function walk(node: unknown, fn: (o: Record<string, unknown>) => void): void {
+  if (Array.isArray(node)) { for (const n of node) walk(n, fn); return; }
+  if (node && typeof node === "object") {
+    const o = node as Record<string, unknown>;
+    if (typeof o.kind === "string") fn(o);
+    for (const k of Object.keys(o)) if (k !== "span") walk(o[k], fn);
+  }
+}
+export const trim = (s: string) => s.trim();
+export const noStrings = (s: string) => s.replace(/"(?:\\.|[^"\\])*"/g, '""');
+
+export function splitTop(s: string, sep: string): string[] {
+  const parts: string[] = []; let depth = 0, cur = "", inStr = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (inStr) { cur += c; if (c === "\\") cur += s[++i] ?? ""; else if (c === '"') inStr = false; continue; }
+    if (c === '"') { inStr = true; cur += c; continue; }
+    if ("([{<".includes(c)) depth++;
+    if (")]}>".includes(c)) depth = Math.max(0, depth - 1);
+    if (depth === 0 && s.startsWith(sep, i)) { parts.push(cur); cur = ""; i += sep.length - 1; continue; }
+    cur += c;
+  }
+  parts.push(cur);
+  return parts.map(trim).filter((p) => p.length > 0);
+}
+export function topIndex(s: string, sep: string): number {
+  let depth = 0, inStr = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (inStr) { if (c === "\\") i++; else if (c === '"') inStr = false; continue; }
+    if (c === '"') { inStr = true; continue; }
+    if (depth === 0 && s.startsWith(sep, i)) return i;
+    if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) depth--;
+  }
+  return -1;
+}
+/** Strip line/block comments, preserving strings and newlines. */
+export function stripComments(src: string, line: string[], block: [string, string][]): string {
+  let out = "", i = 0;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') { if (src[j] === "\\") j++; j++; }
+      out += src.slice(i, Math.min(j + 1, src.length)); i = j + 1; continue;
+    }
+    const b = block.find(([o]) => src.startsWith(o, i));
+    if (b) {
+      let depth = 1; i += b[0].length;
+      while (i < src.length && depth > 0) {
+        if (src.startsWith(b[0], i)) { depth++; i += b[0].length; }
+        else if (src.startsWith(b[1], i)) { depth--; i += b[1].length; }
+        else { if (src[i] === "\n") out += "\n"; i++; }
+      }
+      out += " "; continue;
+    }
+    if (line.some((p) => src.startsWith(p, i))) {
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+/** src starts at "{"; returns [inner, rest-after-matching-}] */
+export function takeBraced(src: string): [string, string] {
+  let depth = 0, inStr = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if (inStr) { if (c === "\\") i++; else if (c === '"') inStr = false; continue; }
+    if (c === '"') inStr = true;
+    else if (c === "{") depth++;
+    else if (c === "}") { depth--; if (depth === 0) return [src.slice(1, i), src.slice(i + 1)]; }
+  }
+  return [src.slice(1), ""];
+}
+export const nativeDecl = (losses: Losses, lang: string, construct: string,
+  source: string, msg: string): Decl => {
+  losses.t2(`${lang}/${construct}`, msg);
+  return { kind: "native", source: trim(source), lang };
+};
+export type Scan = [RegExp, "T1" | "T2", string, string];
+export function runScans(src: string, scans: Scan[], once: Once): void {
+  const clean = noStrings(src);
+  for (const [re, tier, construct, msg] of scans)
+    if (re.test(clean)) once(tier, construct, msg);
+}
+
+// ------------------------------------------------------------- emit scan
+export type Caps = {
+  lang: string; string?: boolean; float?: boolean; map?: boolean;
+  lambda?: boolean; null?: boolean; widthNote?: string;
+  /** stmt kinds the target cannot hold, e.g. ["while","forRange"] */
+  noStmts?: string[];
+};
+export function scanEmit(module: Module, caps: Caps, losses: Losses): void {
+  const once = makeOnce(losses);
+  let sawNum = false;
+  walk(module, (o) => {
+    switch (o.kind) {
+      case "string": case "interp":
+        if (!caps.string) once("T2", `${caps.lang}/string`, "no string type in target subset");
+        break;
+      case "float":
+        if (!caps.float) once("T2", `${caps.lang}/float`, "no floating point in target subset");
+        break;
+      case "int": sawNum = true; break;
+      case "null":
+        if (!caps.null) once("T2", `${caps.lang}/null`, "no null value in target subset");
+        break;
+      case "map":
+        if (!caps.map) once("T2", `${caps.lang}/map`, "no map literal in target subset");
+        break;
+      case "lambda":
+        if (!caps.lambda) once("T2", `${caps.lang}/lambda`, "no closures in target subset");
+        break;
+      case "await":
+        once("T2", `${caps.lang}/await`, "no async/await in target subset");
+        break;
+      case "native":
+        if (o.lang !== caps.lang)
+          once("T2", `native/${o.lang}`, `native ${o.lang} block cannot emit as ${caps.lang}`);
+        else once("T1", `${caps.lang}/native-verbatim`, "native block emitted verbatim, not translated");
+        break;
+      case "fn":
+        if (o.async) once("T2", `${caps.lang}/async-fn`, "async function has no equivalent in target subset");
+        break;
+      default:
+        if (caps.noStmts?.includes(o.kind as string))
+          once("T2", `${caps.lang}/${o.kind}`, `${o.kind} has no equivalent in target subset`);
+    }
+    if ((o.kind === "int" || o.kind === "float") && !("value" in o)) sawNum = true;
+  });
+  if (sawNum && caps.widthNote) once("T1", `${caps.lang}/int-width`, caps.widthNote);
+}
+
+// ------------------------------------------------------------- type emit
+export type TypeTable = {
+  int: string; float: string; bool: string; void: string; string: string; any: string;
+  arrayOf?: (of: string) => string;
+  optionOf?: (of: string) => string;
+  mapOf?: (k: string, v: string) => string;
+  fnOf?: (params: string[], ret: string) => string;
+};
+export function typeStr(t: Type | undefined, table: TypeTable): string {
+  if (!t) return table.any;
+  switch (t.kind) {
+    case "int": case "float": case "bool": case "void": case "string": case "any":
+      return table[t.kind];
+    case "array": return table.arrayOf ? table.arrayOf(typeStr(t.of, table)) : `${typeStr(t.of, table)}[]`;
+    case "option": return table.optionOf ? table.optionOf(typeStr(t.of, table)) : `Option<${typeStr(t.of, table)}>`;
+    case "map": return table.mapOf ? table.mapOf(typeStr(t.key, table), typeStr(t.value, table))
+      : `Map<${typeStr(t.key, table)}, ${typeStr(t.value, table)}>`;
+    case "named": return t.args?.length ? `${t.name}<${t.args.map((a) => typeStr(a, table)).join(", ")}>` : t.name;
+    case "fn": return table.fnOf ? table.fnOf(t.params.map((p) => typeStr(p, table)), typeStr(t.ret, table))
+      : `(${t.params.map((p) => typeStr(p, table)).join(", ")}) -> ${typeStr(t.ret, table)}`;
+  }
+}
+
+// ------------------------------------------------------------- expr emit
+export type ExprCfg = {
+  op?: Record<string, string>;
+  calls?: Record<string, string>;
+  nullLit?: string; trueLit?: string; falseLit?: string;
+  mapLit?: (entries: { key: Expr; value: Expr }[], self: (e: Expr) => string) => string;
+  lambda?: (e: Extract<Expr, { kind: "lambda" }>, self: (e: Expr) => string) => string;
+  interp?: (parts: (string | Expr)[], self: (e: Expr) => string) => string;
+  arrayLit?: (items: string[]) => string;
+};
+export function makeExpr(cfg: ExprCfg): (e: Expr) => string {
+  const self = (e: Expr): string => {
+    if (e.kind === "array" && cfg.arrayLit) return cfg.arrayLit(e.items.map(self));
+    return exprStr(e, {
+      op: cfg.op, calls: cfg.calls,
+      nullLit: cfg.nullLit ?? "null",
+      trueLit: cfg.trueLit ?? "true", falseLit: cfg.falseLit ?? "false",
+      interp: cfg.interp ?? ((parts, s) =>
+        parts.map((p) => typeof p === "string" ? JSON.stringify(p) : s(p)).join(" + ")),
+      mapLit: cfg.mapLit ?? ((entries, s) =>
+        `{${entries.map((en) => `${s(en.key)}: ${s(en.value)}`).join(", ")}}`),
+      lambda: cfg.lambda ?? ((l, s) =>
+        `(${l.params.map((p) => p.name).join(", ")}) => ${Array.isArray(l.body) ? "{ ... }" : s(l.body)}`),
+    });
+  };
+  return self;
+}
+
+// ------------------------------------------------------------- stmt emit
+export type StmtCfg = {
+  expr: (e: Expr) => string;
+  type: (t?: Type) => string;
+  semi?: string;
+  letDecl: (s: Extract<Stmt, { kind: "let" }>, expr: (e: Expr) => string, type: (t?: Type) => string) => string;
+  ifStmt?: StmtOpts["ifStmt"];
+  whileStmt?: StmtOpts["whileStmt"];
+  forRange?: StmtOpts["forRange"];
+  forEach?: StmtOpts["forEach"];
+  comment?: (text: string) => string;
+  returnKw?: string;
+};
+export function makeStmts(cfg: StmtCfg): (ss: Stmt[]) => string {
+  const brace = (head: string, body: string, els?: string) =>
+    `${head} {\n${indent(body)}\n}${els !== undefined ? ` else {\n${indent(els)}\n}` : ""}`;
+  const opts: StmtOpts = {
+    expr: cfg.expr, type: cfg.type, semi: cfg.semi ?? ";",
+    letDecl: (s) => cfg.letDecl(s, cfg.expr, cfg.type),
+    ifStmt: cfg.ifStmt ?? ((cond, then, els) => brace(`if (${cond})`, then, els)),
+    whileStmt: cfg.whileStmt ?? ((cond, body) => brace(`while (${cond})`, body)),
+    forRange: cfg.forRange ?? ((s, body) =>
+      brace(`for (let ${s.name} = ${cfg.expr(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${cfg.expr(s.to)}; ${s.name}++)`, body)),
+    forEach: cfg.forEach ?? ((s, body) => brace(`for (const ${s.name} of ${cfg.expr(s.iter)})`, body)),
+    comment: cfg.comment ?? ((t) => `// ${t}`),
+    returnKw: cfg.returnKw,
+  };
+  return (ss) => ss.map((s) => stmtStr(s, opts)).join("\n");
+}
+
+// ------------------------------------------------------------- expr lift
+export type LiftCfg = {
+  lang: string;
+  types: Record<string, Type>;
+  widthWords?: Set<string>;
+  keywords?: Record<string, Expr>;
+  opMap?: Record<string, string>;
+  /** return non-null to claim the current primary */
+  primaryHook?: (p: Parser, once: Once) => Expr | null;
+  /** claim a whole statement; return null to fall through */
+  stmtHook?: (bp: BraceParser) => Stmt[] | null;
+  /** type-first declarations (C family): `int x = 1;` */
+  typeFirst?: boolean;
+  /** last bare expression in a block is a return value */
+  tailReturn?: boolean;
+  /** words that declare a local: let/var/const/... */
+  letKws?: string[];
+  /** rename calls on lift: lang name -> IR-neutral */
+  liftCalls?: Record<string, string>;
+};
+
+export function parseExprStr(src: string, cfg: LiftCfg, losses: Losses): Expr {
+  const once = makeOnce(losses);
+  const p = new Parser(lex(src), cfg.lang);
+  p.keywords = cfg.keywords ?? { true: { kind: "bool", value: true }, false: { kind: "bool", value: false } };
+  if (cfg.opMap) p.opMap = cfg.opMap;
+  if (cfg.primaryHook) p.primaryHook = (pp) => cfg.primaryHook!(pp, once);
+  try {
+    const e = p.parseExpr();
+    return renameLiftCalls(e, cfg.liftCalls);
+  } catch (err) {
+    losses.t2(`${cfg.lang}/parse`, `unparsed expression "${trim(src)}": ${(err as Error).message}`);
+    return { kind: "native", source: trim(src), lang: cfg.lang };
+  }
+}
+export function renameLiftCalls<T>(node: T, table?: Record<string, string>): T {
+  if (!table || !Object.keys(table).length) return node;
+  if (Array.isArray(node)) return node.map((n) => renameLiftCalls(n, table)) as T;
+  if (node && typeof node === "object") {
+    const o = { ...(node as Record<string, unknown>) };
+    if (o.kind === "call") {
+      const callee = o.callee as Expr;
+      if (callee.kind === "name" && table[callee.name])
+        o.callee = { kind: "name", name: table[callee.name]! };
+    }
+    for (const k of Object.keys(o)) o[k] = renameLiftCalls(o[k], table);
+    return o as T;
+  }
+  return node;
+}
+
+/** Brace-body statement parser shared by Fe/Noir/Cadence/Frama-C/Bluespec. */
+export class BraceParser {
+  p: Parser;
+  once: Once;
+  constructor(src: string, public cfg: LiftCfg, public losses: Losses) {
+    this.p = new Parser(lex(src), cfg.lang);
+    this.once = makeOnce(losses);
+    this.p.keywords = cfg.keywords ??
+      { true: { kind: "bool", value: true }, false: { kind: "bool", value: false } };
+    if (cfg.opMap) this.p.opMap = cfg.opMap;
+    if (cfg.primaryHook) this.p.primaryHook = (pp) => cfg.primaryHook!(pp, this.once);
+  }
+  expr(): Expr { return renameLiftCalls(this.p.parseExpr(), this.cfg.liftCalls); }
+  /** Type in `name`, `name<args>`, `name[]`, `[n]name`, `&name`, `name?`, `(a, b)` form. */
+  type(): Type {
+    const p = this.p;
+    while (["&", "mut", "ref", "const", "pub", "access"].includes(p.peek().value)) {
+      if (p.is("&")) this.once("T1", `${this.cfg.lang}/reference`, "reference type bridged to value type");
+      p.next();
+      if (p.is("(")) { p.next(); while (!p.is(")") && !p.eof()) p.next(); p.expect(")"); }
+    }
+    if (p.is("[")) { // [n]T or []T
+      p.next();
+      if (!p.is("]")) this.expr();
+      p.expect("]");
+      return T.array(this.type());
+    }
+    if (p.is("(")) {
+      p.next();
+      const parts: Type[] = [];
+      if (!p.is(")")) { do { parts.push(this.type()); } while (p.match(",")); }
+      p.expect(")");
+      if (parts.length === 0) return T.void;
+      if (parts.length === 1) return parts[0]!;
+      this.once("T1", `${this.cfg.lang}/tuple-type`, "tuple type lowered to named Tuple");
+      return T.named("Tuple", parts);
+    }
+    let name = p.ident();
+    while (p.is("::") || (p.is(".") && p.peek(1).kind === "ident")) {
+      p.next(); name = p.ident();
+    }
+    let args: Type[] = [];
+    if (p.is("<")) {
+      p.next();
+      if (!p.is(">")) { do { args.push(this.type()); } while (p.match(",")); }
+      p.expect(">");
+    }
+    let t: Type;
+    const base = this.cfg.types[name];
+    if (this.cfg.widthWords?.has(name))
+      this.once("T1", `${this.cfg.lang}/int-width`, `${name} lifted as IR int/float; width not in IR`);
+    if (["Vec", "vector", "Array", "List", "Seq"].includes(name) && args.length)
+      t = T.array(args[0]!);
+    else if (["Option", "Optional", "Maybe"].includes(name) && args.length)
+      t = T.option(args[0]!);
+    else if (["Map", "Dictionary", "HashMap", "mapping"].includes(name) && args.length >= 2)
+      t = T.map(args[0]!, args[1]!);
+    else if (base) t = base;
+    else t = T.named(name, args.length ? args : undefined);
+    while (p.is("[") && p.peek(1).value === "]") { p.next(); p.next(); t = T.array(t); }
+    if (p.is("?")) { p.next(); t = T.option(t); }
+    return t;
+  }
+  /** `(a: T, b: U)` or `(T a, U b)` param list; caller consumed nothing. */
+  params(style: "colon" | "type-first" | "space"): Param[] {
+    const p = this.p;
+    p.expect("(");
+    const out: Param[] = [];
+    while (!p.is(")") && !p.eof()) {
+      while (["pub", "mut", "ref", "const", "access"].includes(p.peek().value)) {
+        p.next();
+        if (p.is("(")) { p.next(); while (!p.is(")") && !p.eof()) p.next(); p.expect(")"); }
+      }
+      if (p.is(")")) break;
+      if (style === "colon") {
+        const name = p.ident();
+        let type: Type | undefined;
+        if (p.match(":")) type = this.type();
+        out.push({ name, type });
+      } else if (style === "type-first") {
+        const type = this.type();
+        const name = p.is(")") || p.is(",") ? `p${out.length}` : p.ident();
+        out.push({ name, type });
+      } else { // space: name Type | name: Type both seen
+        const name = p.ident();
+        if (p.match(":")) out.push({ name, type: this.type() });
+        else if (!p.is(",") && !p.is(")")) out.push({ name, type: this.type() });
+        else out.push({ name });
+      }
+      if (p.match("=")) { // default value: not in IR param beyond default expr
+        out[out.length - 1]!.default = this.expr();
+      }
+      if (!p.match(",")) break;
+    }
+    p.expect(")");
+    return out;
+  }
+  block(): Stmt[] {
+    this.p.expect("{");
+    const body = this.stmts();
+    this.p.expect("}");
+    return body;
+  }
+  stmts(): Stmt[] {
+    const out: Stmt[] = [];
+    while (!this.p.is("}") && !this.p.eof()) {
+      const before = this.p.pos;
+      out.push(...this.stmt());
+      if (this.p.pos === before) { // never spin on an unclaimed token
+        const bad = this.p.next();
+        this.once("T2", `${this.cfg.lang}/parse`, `unrecognised token "${bad.value}" line ${bad.span.line}`);
+        out.push({ kind: "native", source: bad.value, lang: this.cfg.lang });
+      }
+    }
+    if (this.cfg.tailReturn && out.length) {
+      const last = out[out.length - 1]!;
+      if (last.kind === "expr") out[out.length - 1] = { kind: "return", value: last.expr };
+    }
+    return out;
+  }
+  stmt(): Stmt[] {
+    const p = this.p, cfg = this.cfg;
+    const hooked = cfg.stmtHook?.(this);
+    if (hooked) return hooked;
+    if (p.match(";")) return [];
+    if (p.peek().kind === "comment") {
+      const t = p.next(); return [{ kind: "comment", text: t.value }];
+    }
+    const letKws = cfg.letKws ?? ["let", "var", "const"];
+    if (letKws.includes(p.peek().value) && p.peek(1).kind === "ident") {
+      const kw = p.next().value;
+      let mutable = kw === "var";
+      if (p.is("mut")) { p.next(); mutable = true; }
+      const name = p.ident();
+      let type: Type | undefined;
+      if (p.match(":")) type = this.type();
+      let init: Expr | undefined;
+      if (p.match("=") || p.match(":=")) init = this.expr();
+      p.match(";");
+      return [{ kind: "let", name, type, mutable, init }];
+    }
+    if (p.is("return")) {
+      p.next();
+      const value = p.is(";") || p.is("}") ? undefined : this.expr();
+      p.match(";");
+      return [{ kind: "return", value }];
+    }
+    if (p.is("if")) {
+      p.next();
+      const paren = p.match("(");
+      const cond = this.expr();
+      if (paren) p.expect(")");
+      const then = p.is("{") ? this.block() : this.stmt();
+      let els: Stmt[] | undefined;
+      if (p.is("else")) {
+        p.next();
+        els = p.is("if") ? this.stmt() : p.is("{") ? this.block() : this.stmt();
+      }
+      return [{ kind: "if", cond, then, else: els }];
+    }
+    if (p.is("while")) {
+      p.next();
+      const paren = p.match("(");
+      const cond = this.expr();
+      if (paren) p.expect(")");
+      const body = p.is("{") ? this.block() : this.stmt();
+      return [{ kind: "while", cond, body }];
+    }
+    if (p.is("for")) {
+      p.next();
+      const paren = p.match("(");
+      // C-style: for (init; cond; step)
+      const save = p.pos;
+      try {
+        const initStmts = this.stmt();
+        if (p.pos > save && initStmts.length && !p.is("in")) {
+          const cond = p.is(";") ? undefined : this.expr();
+          p.match(";");
+          const stepStmts = p.is(")") ? [] : this.stmt();
+          if (paren) p.expect(")");
+          const body = p.is("{") ? this.block() : this.stmt();
+          return [{ kind: "forC", init: initStmts[0], cond, step: stepStmts[0], body }];
+        }
+      } catch { p.pos = save; }
+      p.pos = save;
+      const name = p.ident();
+      if (p.is("in") || p.is("of") || p.is(":")) {
+        p.next();
+        let iter = this.expr();
+        if (p.is("..") || p.is("..=")) {
+          const op = p.next().value;
+          iter = { kind: "binary", op, left: iter, right: this.expr() };
+        }
+        if (paren) p.expect(")");
+        const body = p.is("{") ? this.block() : this.stmt();
+        // a..b / a..=b range expr arrives as binary .. from some lexers
+        if (iter.kind === "binary" && (iter.op === ".." || iter.op === "..="))
+          return [{ kind: "forRange", name, from: iter.left, to: iter.right,
+            inclusive: iter.op === "..=", body }];
+        return [{ kind: "forEach", name, iter, body }];
+      }
+      this.once("T2", `${cfg.lang}/for`, "for loop form not in subset");
+      return [{ kind: "native", source: `for ${name}`, lang: cfg.lang }];
+    }
+    if (p.is("break")) { p.next(); p.match(";"); return [{ kind: "break" }]; }
+    if (p.is("continue")) { p.next(); p.match(";"); return [{ kind: "continue" }]; }
+    if (p.is("{")) return this.block();
+    // type-first declaration: int x = 1;  Point p;
+    if (cfg.typeFirst && p.peek().kind === "ident" &&
+        (p.peek().value in cfg.types || /^[A-Z]/.test(p.peek().value)) &&
+        p.peek(1).kind === "ident" && ["=", ";", ",", "["].includes(p.peek(2).value)) {
+      const type = this.type();
+      const name = p.ident();
+      let init: Expr | undefined;
+      if (p.match("=")) init = this.expr();
+      p.match(";");
+      return [{ kind: "let", name, type, mutable: true, init }];
+    }
+    // expression / assignment statement
+    const e = this.expr();
+    if (["=", "+=", "-=", "*=", "/=", "%="].includes(p.peek().value)) {
+      const op = p.next().value;
+      const value = this.expr();
+      p.match(";");
+      return [{ kind: "assign", target: e, op, value }];
+    }
+    if (p.match(":=")) {
+      const value = this.expr();
+      p.match(";");
+      return e.kind === "name"
+        ? [{ kind: "let", name: e.name, mutable: true, init: value }]
+        : [{ kind: "assign", target: e, op: "=", value }];
+    }
+    p.match(";");
+    return [{ kind: "expr", expr: e }];
+  }
+}
+export type { Decl, Expr, Module, Param, Stmt, Type };
