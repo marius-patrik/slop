@@ -156,6 +156,82 @@ language reports `skipped` naming its tool.
 | yaml | `yq` / `ruby` | check-only |
 | zig | `zig` | run |
 
+## megacook3: every preset has a spec (455 specs)
+
+The 270 presets that had no toolchain spec now have one:
+**185 -> 455 specs** (453 preset-backed + kotlin/swift spec-first),
+**183 executable** (differential run possible: shells incl. POSIX sh/ksh/
+tcsh/oil, sed/jq/yq filters, expect, raku/hy/janet/moonscript/pike/ring/
+squirrel/wren, compiled ATS/Austral/BASIC/C3/Cone/Cyclone/Emojicode/
+Harbour/Mercury/PL-I/Simula/Vala/Vale, CAS GAP/Maxima/PARI/Magma/Maple/
+Sage/Scilab, and the esoteric/golf interpreters) and **272 check-only**
+(data/config/markup/schema/proof/HDL/chain/query/template/build/
+project-scaffold kinds). Coverage + all-tools-missing honesty asserted
+in `tests/verify-megacook3.test.ts`.
+
+Checker honesty rules for the new specs:
+
+- A checker that executes top-level code because the language has no
+  parse-only mode says so in its note (most esoteric interpreters,
+  `cmd /c`, `gs`, CAS batch modes, ...). `sed` checks against empty
+  input, `jq -n -f` executes the filter on null, `make -n` dry-runs
+  (but `$(shell ...)` still expands), `ssh -G` resolves config without
+  connecting, `systemd-analyze verify` loads the unit without starting it.
+- Data formats with no dedicated CLI fall back to python3 stdlib parsers
+  labelled `syntax` (INI/EditorConfig via configparser, dotenv/properties
+  line grammars, JSONC comment-strip + JSON, Jupyter notebook shape,
+  XML family via ElementTree, iCalendar/vCard wrappers, BBCode tag
+  balance, RTF header/braces, regex-python/js/pcre via the real
+  re/RegExp/qr compilers). BSON/CBOR/MessagePack/MIDI are emitted as
+  base64 text: the checker base64-decodes and walks the structure
+  (BSON framing, CBOR/MessagePack item walk, MIDI `MThd` header).
+  These are shallow by design and say so; they reject garbage
+  (valid/invalid pairs are tested for every checker present on the VM).
+- Tool-name collisions are avoided on purpose, because a wrong binary
+  on PATH would fake a verdict: FALSE is `false-interpreter` (not
+  coreutils `false`), Factor is `factor-lang` (not coreutils `factor`),
+  Grass is `grass-lang` (not GRASS GIS), Yarn Spinner is `ysc` (not
+  yarn-the-package-manager), VBA is `vba` (not `vbnc`, which is VB.NET),
+  Flux is `flux-lang` (a bare `flux` binary is as likely an image model).
+  Those report skipped naming the wanted tool until a real one is
+  installed under that name.
+- Project-scaffold checkers (aiken, clarinet, flix, cm3, astro,
+  svelte-check, vue-tsc, tree-sitter, t3make, blade/artisan, renpy)
+  run in the temp dir and fail honestly when the scaffold is absent —
+  same convention as gleam/elm/move/cairo before them.
+- `tex` has a direct spec (`pdftex`), but translate targets canonicalize
+  `tex` to the `latex` preset, so `verifyTranslation(..., "tex")`
+  checks with the latex spec; only direct `compileCheck(code, "tex")`
+  uses the tex spec. Same shape as the pre-existing `v`/verilog alias.
+- Objective-C++ mirrors Objective-C: clang syntax check, Foundation
+  headers absent = skipped naming Foundation, never a compile verdict
+  on code clang could not read. SystemC likewise: `systemc.h` absent
+  = skipped naming the headers.
+- A target with no entry point is only a `mismatch` when its toolchain
+  could actually check it; with the tool missing the verdict is
+  `skipped` naming the tool (before this guard, harbour/pl-i reported
+  mismatch via missing hbmk2/plic).
+
+Observed on the dev VM (2026-12-28, megacook3): toolchains present are
+`bun`, `node`, `python3`, `perl`, `gcc`, `g++`, `clang`, `bash`, `zsh`,
+`sh`, `sed`, `jq`, `expect`, `awk/gawk`, `sqlite3`, `make`, `cmake`,
+`ssh`, `systemd-analyze`. **73 of 455 specs can check on this machine**
+(was 33); the rest skip naming their tool. New real verdicts exposed
+emitter bugs, not hidden: emitted POSIX shell and Expect never call
+`_main` (differential mismatch, empty stdout); emitted Makefile and
+systemd unit are doc-embeds that `make`/`systemd-analyze` really
+reject; emitted Amaranth is not valid Python; emitted Objective-C++
+uses `NSLog` with no Foundation import.
+
+Corpus (full matrix, concurrency 4, 2273 entries): **54 verified, 6 mismatch, 12 compile-failed, 0 run-failed, 944 skipped, 1257 refused.** All 6 mismatches are the posix-shell/expect `_main`-never-called bug above; all 12 compile-failed are the amaranth/makefile/objective-cpp/systemd-unit/expect emissions above. Everything else either verified for real or skipped/refused with the tool/construct named.
+
+Honest limits: argv wiring for absent toolchains is fake-tool tested
+for a representative sample only, not all 270 — a wrong flag on a
+machine that has the tool would surface as `compile-failed` with the
+tool's stderr, never as a pass. Scaffold checkers and shallow stdlib
+parsers prove less than a full toolchain; the mode/note in every
+result says exactly what ran.
+
 SQL caveat: emitted SQL is PostgreSQL **plpgsql** (`CREATE OR REPLACE
 FUNCTION ... $$ ... LANGUAGE plpgsql`, `DO`/`RAISE NOTICE`). sqlite3
 cannot parse that, and there is no parse-only `psql` without a server, so
