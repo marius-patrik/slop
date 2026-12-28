@@ -93,6 +93,12 @@ const FILTER_ALIAS: Record<string, string> = {
   url_encode: "urlEncode", urlencode: "urlEncode", json_encode: "jsonEncode",
   striptags: "stripTags", nl2br: "nl2br", upper_case: "upper",
   lower_case: "lower", cap_first: "capitalize", string: "str",
+  // megacook7 sync with templates.ts canonical names
+  date_format: "date", cat: "append", count_words: "wordcount",
+  merge: "concat", chunk: "batch", uniq: "unique",
+  strip_newlines: "stripNewlines", remove_first: "removeFirst",
+  replace_first: "replaceFirst", wordcount: "wordcount",
+  has_content: "hasContent",
 };
 
 /** Parse one template expression (dialect surface already stripped of its
@@ -128,8 +134,10 @@ export function parseTemplateExpr(
       if (!m) throw new Error(`${lang}: unsupported filter "${seg.trim()}"`);
       const fname = FILTER_ALIAS[m[1]!] ?? m[1]!;
       const argSrc = m[2] ?? m[3];
+      // Smarty filter args are colon-separated: truncate:5:'...'
+      const argSep = lang === "smarty" && m[3] !== undefined ? ":" : ",";
       const args = argSrc?.trim()
-        ? (splitTop(argSrc, [","])?.parts ?? [argSrc])
+        ? (splitTop(argSrc, [argSep])?.parts ?? [argSrc])
             .map((a) => parseTemplateExpr(a, lang, losses))
         : [];
       expr = fname === "__raw" ? call("__raw", [expr]) : call(fname, [expr, ...args]);
