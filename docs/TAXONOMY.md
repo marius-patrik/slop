@@ -1,7 +1,7 @@
 # Taxonomy — every known format, implemented or not
 
-slop knows **422 formats by name**: 91 implemented presets,
-2 spec-driven presets, 329 registered-but-unimplemented.
+slop knows **422 formats by name**: 108 implemented presets,
+2 spec-driven presets, 312 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -16,7 +16,7 @@ Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 
 ```sh
 bun src/cli.ts list --all     # full taxonomy + extension conflicts
-bun src/cli.ts translate --from brainfuck --to python prog.bf   # T2 refusal, exit 2
+bun src/cli.ts translate --from malbolge --to python prog.mal   # T2 refusal, exit 2
 ```
 
 Lookup (`lookupTaxonomy`) resolves id, name, or alias (case/spacing/`-`/`_`
@@ -585,36 +585,46 @@ Reported, not resolved. `.ext — claimants`:
 
 ### esoteric
 
+17 of 31 implemented in `src/langs/esoteric.ts` as machine-model subsets
+(tape: Brainfuck/Ook! exact both ways; stack+heap: Whitespace, tape IR
+compiles to it; stack: Befunge-linear/FALSE/GolfScript/CJam/Chicken/
+Underload; statement: LOLCODE/ArnoldC/Rockstar/INTERCAL/HQ9+; combinatory:
+Unlambda/Lazy K/Binary Lambda). Outside each named subset = T2 refusal.
+The 14 registered remainder (Malbolge, Piet, Shakespeare, Chef, Jelly,
+05AB1E, Husk, Vyxal, Pyth, Grass, Kipple, Emojicode, SNUSP, TrumpScript)
+each name their specific blocker in the registry `needs` field.
+
+
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
 | abe05 | 05AB1E | registered | — | .05ab1e | stack/golfing |
-| arnoldc | ArnoldC | registered | — | .arnoldc | imperative |
-| befunge | Befunge | registered | — | .bf .befunge | 2d-stack |
-| binary-lambda | Binary Lambda Calculus | registered | — | .blc | lambda |
-| brainfuck | Brainfuck | registered | — | .bf .b | tape |
+| arnoldc | ArnoldC | implemented | lang/arnoldc | .arnoldc | imperative |
+| befunge | Befunge | implemented | lang/befunge | .bf .befunge | 2d-stack |
+| binary-lambda | Binary Lambda Calculus | implemented | lang/binary-lambda | .blc | lambda |
+| brainfuck | Brainfuck | implemented | lang/brainfuck | .bf .b | tape |
 | chef | Chef | registered | — | .chef | stack |
-| chicken | Chicken | registered | — | .chicken | stack |
-| cjam | CJam | registered | — | .cjam | stack/golfing |
+| chicken | Chicken | implemented | lang/chicken | .chicken | stack |
+| cjam | CJam | implemented | lang/cjam | .cjam | stack/golfing |
 | emojicode | Emojicode | registered | — | .emojic | object-oriented |
-| false | FALSE | registered | — | .f | stack |
-| golfscript | GolfScript | registered | — | .gs | stack/golfing |
+| false | FALSE | implemented | lang/false | .f | stack |
+| golfscript | GolfScript | implemented | lang/golfscript | .gs | stack/golfing |
 | grass | Grass | registered | — | .grass | lambda |
-| hq9 | HQ9+ | registered | — | .hq9 | imperative |
+| hq9 | HQ9+ | implemented | lang/hq9 | .hq9 | imperative |
 | husk | Husk | registered | — | .husk | functional/golfing |
-| intercal | INTERCAL | registered | — | .i | imperative |
+| intercal | INTERCAL | implemented | lang/intercal | .i | imperative |
 | jelly | Jelly | registered | — | .jelly | tacit/golfing |
 | kipple | Kipple | registered | — | .kip | stack |
-| lazy-k | Lazy K | registered | — | .lazy | combinatory |
-| lolcode | LOLCODE | registered | — | .lol | imperative |
+| lazy-k | Lazy K | implemented | lang/lazy-k | .lazy | combinatory |
+| lolcode | LOLCODE | implemented | lang/lolcode | .lol | imperative |
 | malbolge | Malbolge | registered | — | .mal | self-modifying |
-| ook | Ook! | registered | — | .ook | tape |
+| ook | Ook! | implemented | lang/ook | .ook | tape |
 | piet | Piet | registered | — | .piet .ppm | 2d-stack |
 | pyth | Pyth | registered | — | .pyth | imperative/golfing |
-| rockstar | Rockstar | registered | — | .rock | imperative |
+| rockstar | Rockstar | implemented | lang/rockstar | .rock | imperative |
 | shakespeare | Shakespeare Programming Language | registered | — | .spl | imperative |
 | snusp | SNUSP | registered | — | .snusp | 2d-tape |
 | trumpscript | TrumpScript | registered | — | .tr | imperative |
-| underload | Underload | registered | — | .ul | stack |
-| unlambda | Unlambda | registered | — | .unl | combinatory |
+| underload | Underload | implemented | lang/underload | .ul | stack |
+| unlambda | Unlambda | implemented | lang/unlambda | .unl | combinatory |
 | vyxal | Vyxal | registered | — | .vyxal | stack/golfing |
-| whitespace | Whitespace | registered | — | .ws | stack |
+| whitespace | Whitespace | implemented | lang/whitespace | .ws | stack |
