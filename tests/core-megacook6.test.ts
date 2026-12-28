@@ -57,7 +57,7 @@ describe("python match (if/else desugar over a temp)", () => {
     const ts = translate(src, "python", "typescript");
     expect(ts.code).toContain("(__match0 == 1) || (__match0 == 2)");
     expect(ts.code).not.toContain("(1 | 2)");
-    expect(ts.code).toContain("isinstance(__match0, str)");
+    expect(ts.code).toContain('(typeof __match0 === "string")');
     expect(ts.code).toContain("let s = __match0;");
     expect(ts.code).toContain("let y = __match0;");
   });

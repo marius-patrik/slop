@@ -4,7 +4,7 @@ import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
 import { enumValueDecls, isInterfaceClass } from "./megacook-shared";
-import { canonicalizeMethods, fixAppendStmts, exprStr, indent, isSpread, isSpreadEntry, incdecAssign, mapExprs, mapStmts, spreadArg, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
+import { canonicalizeMethods, fixAppendStmts, exprStr, indent, isSpread, isSpreadEntry, incdecAssign, mapExprs, mapStmts, spreadArg, stmtStr, stmtsStr, type StmtOpts } from "../emit";
 
 export function parsePyType(p: Parser, losses: Losses): Type {
   const name = p.next().value;
@@ -71,6 +71,10 @@ const lambdaComp = (obj: string, f: Expr | undefined, kind: "map" | "filter" | "
   }
 };
 
+// Names bound to map literals in the module being emitted: member
+// access on them is dict access (expect dict get lifts to member),
+// not attribute access. Set by emit() before rendering.
+let pyMapVars = new Set<string>();
 const expr = (e: Expr): string => {
   if (e.kind === "name" && e.name === "this") return "self";
   if (e.kind === "name" && e.name === "NaN") return "float('nan')";
@@ -131,6 +135,11 @@ const expr = (e: Expr): string => {
   if (e.kind === "member" && e.optional)
     return `(${expr(e.object)}.${e.name} if ${expr(e.object)} is not None else None)`;
   if (e.kind === "member" && e.name === "length") return `len(${expr(e.object)})`;
+  if (e.kind === "member" && e.object.kind === "name" &&
+      pyMapVars.has(e.object.name) &&
+      !["keys", "values", "items", "get", "pop", "update", "clear",
+        "copy", "setdefault"].includes(e.name))
+    return `${expr(e.object)}[${JSON.stringify(e.name)}]`;
   if (e.kind === "array" && e.items.some(isSpread))
     return `[${e.items.map((i) => isSpread(i) ? `*${expr(spreadArg(i))}` : expr(i)).join(", ")}]`;
   if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "slice" && e.args[0]) {
@@ -460,7 +469,8 @@ function parseStmtOne(p: Parser, losses: Losses): Stmt[] {
     p.skipNewlines();
     if (p.peek().kind !== "indent") throw new Error(`python: expected indent after match line ${t.span.line}`);
     p.next();
-    const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+    const cases: { values: Expr[] | null; body: Stmt[];
+      capture?: string; guard?: Expr; t2?: boolean }[] = [];
     while (p.peek().kind !== "dedent" && !p.eof()) {
       p.skipNewlines();
       if (p.peek().kind === "dedent" || p.eof()) break;
@@ -469,6 +479,7 @@ function parseStmtOne(p: Parser, losses: Losses): Stmt[] {
       let values: Expr[] | null = [];
       let capture: string | undefined;
       let guard: Expr | undefined;
+      let t2Pattern = false;
       for (;;) {
         if (p.is("_")) { p.next(); values = null; }
         else if (p.peek().kind === "ident" && !["True", "False", "None"].includes(p.peek().value) &&
@@ -482,6 +493,7 @@ function parseStmtOne(p: Parser, losses: Losses): Stmt[] {
           losses.t2("python/match-pattern", `match pattern at line ${p.peek().span.line} is native-only (class/sequence/mapping patterns)`);
           while (!p.is(":") && p.peek().kind !== "newline" && !p.eof()) p.next();
           values = null;
+          t2Pattern = true;
           break;
         }
         if (!p.match("|")) break;
@@ -489,16 +501,48 @@ function parseStmtOne(p: Parser, losses: Losses): Stmt[] {
       if (p.match("if")) guard = p.parseExpr();
       const body = suite(p, losses);
       p.skipNewlines();
-      const pre: Stmt[] = capture
-        ? [{ kind: "let", name: capture, mutable: true, init: subject }] : [];
-      if (guard) {
-        losses.t1("python/match-guard", "match guard lowered to if inside case; fallthrough to next case not preserved");
-        cases.push({ values, body: [...pre, { kind: "if", cond: guard, then: body }] });
-      } else cases.push({ values, body: [...pre, ...body] });
+      cases.push({ values, body, capture, guard, t2: t2Pattern });
     }
     p.next(); // dedent
     losses.t1("python/match", "match lowered to if/else chain");
-    return switchToIf(subject, cases, { losses, construct: "python/match" });
+    // Order-preserving chain: switchToIf treats the first values=null
+    // case as the default else, which reorders a capture+guard arm
+    // after later literal arms and drops the wildcard. Build the
+    // chain directly: literal arms test equality, capture arms bind
+    // then test the guard (falling through on false), wildcard is
+    // the else. Subject evaluated once when it is not a plain name.
+    const simple = ["name", "int", "float", "string", "bool", "null"]
+      .includes(subject.kind);
+    const subj: Expr = simple ? subject
+      : { kind: "name", name: `__match${pyTemp++}` };
+    let chain: Stmt[] | undefined;
+    for (let i = cases.length - 1; i >= 0; i--) {
+      const c = cases[i]!;
+      const pre: Stmt[] = c.capture
+        ? [{ kind: "let", name: c.capture, mutable: true, init: subj }] : [];
+      if (c.values === null && !c.guard) {
+        // wildcard / bare capture / T2 pattern (refused anyway):
+        // unconditional arm; earlier arms wrap it as their else
+        chain = [...pre, ...c.body];
+        continue;
+      }
+      let cond: Expr | undefined;
+      if (c.values && c.values.length)
+        cond = c.values
+          .map((v): Expr => ({ kind: "binary", op: "==", left: subj, right: v }))
+          .reduce((a, b): Expr => ({ kind: "binary", op: "||", left: a, right: b }));
+      if (c.guard)
+        cond = cond ? { kind: "binary", op: "&&", left: cond, right: c.guard }
+          : c.guard;
+      chain = [...pre, { kind: "if", cond: cond ?? { kind: "bool", value: true },
+        then: c.body, else: chain }];
+    }
+    const out: Stmt[] = [];
+    if (!simple)
+      out.push({ kind: "let", name: (subj as { name: string }).name,
+        mutable: false, init: subject });
+    out.push(...(chain ?? []));
+    return out;
   }
   if (t.value === "with" || (t.value === "async" && p.peek(1).value === "with")) {
     if (t.value === "async") { p.next(); losses.t1("python/async-with", "async with lowered to with"); }
@@ -1132,11 +1176,57 @@ export const python = definePreset({
         default: return undefined;
       }
     });
-    return { module: canonicalizeMethods(rewritten,
+    // Keyword arguments to a fn declared in this module bind to its
+    // parameters positionally (exact); left as a trailing map they
+    // silently became a dict argument in TS/Rust/Go/Java/Perl.
+    // **kwargs fns and unknown callees (sorted/print/...) keep the map.
+    const fnDecls = new Map(decls.filter((d) => d.kind === "fn")
+      .map((d) => { const f = d as Extract<Decl, { kind: "fn" }>;
+        return [f.name, f] as const; }));
+    const bound = mapExprs(rewritten, (e) => {
+      if (e.kind !== "call" || e.callee.kind !== "name") return undefined;
+      const fn = fnDecls.get(e.callee.name);
+      if (!fn || fn.params.some((pp) => pp.kwargs || pp.variadic))
+        return undefined;
+      const last = e.args[e.args.length - 1];
+      if (!last || last.kind !== "map" || !last.entries.length ||
+          !last.entries.every((en) => en.key.kind === "string"))
+        return undefined;
+      const kw = new Map(last.entries.map((en) =>
+        [(en.key as { value: string }).value, en.value] as const));
+      const pos = e.args.slice(0, -1);
+      if (pos.length > fn.params.length) return undefined;
+      if (![...kw.keys()].every((k) =>
+        fn.params.slice(pos.length).some((pp) => pp.name === k)))
+        return undefined;
+      const args = [...pos];
+      for (let i = pos.length; i < fn.params.length; i++) {
+        const pp = fn.params[i]!;
+        if (kw.has(pp.name)) args.push(kw.get(pp.name)!);
+        else if (pp.default) args.push(pp.default);
+        else return undefined; // missing required: leave for refusal paths
+      }
+      return { ...e, args };
+    });
+    return { module: canonicalizeMethods(bound,
       { sort: "sortNumeric", replace: "replaceAll", append: "appendVoid" }), losses };
   },
   emit(module0) {
     const losses = new Losses();
+    pyMapVars = new Set();
+    const scanMapVars = (v: unknown): void => {
+      if (Array.isArray(v)) { v.forEach(scanMapVars); return; }
+      if (!v || typeof v !== "object") return;
+      const o = v as Record<string, unknown>;
+      if ((o.kind === "let" || o.kind === "const") &&
+          typeof o.name === "string") {
+        const init = (o.init ?? o.value) as { kind?: string } | undefined;
+        if (init?.kind === "map" || (o.type as { kind?: string })?.kind === "map")
+          pyMapVars.add(o.name);
+      }
+      Object.values(o).forEach(scanMapVars);
+    };
+    scanMapVars(module0);
     const expanded = mapStmts(module0, (st) =>
       st.kind === "assign" && st.op === "%="
         ? { kind: "assign", target: st.target, op: "=",

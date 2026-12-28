@@ -1248,6 +1248,44 @@ export function matchToTernary(subject: Expr, cases: SwitchCase[], fallback: Exp
   return out;
 }
 
+/** Names bound to map literals / map-typed decls in a module.
+ *  Emitters use this to tell dict operations (len/in/member) from
+ *  list/string ones when the IR carries no type at the use site. */
+export function mapVarNames(module: unknown): Set<string> {
+  const out = new Set<string>();
+  const scan = (v: unknown): void => {
+    if (Array.isArray(v)) { v.forEach(scan); return; }
+    if (!v || typeof v !== "object") return;
+    const o = v as Record<string, unknown>;
+    if ((o.kind === "let" || o.kind === "const") && typeof o.name === "string") {
+      const init = (o.init ?? o.value) as { kind?: string } | undefined;
+      if (init?.kind === "map" || (o.type as { kind?: string })?.kind === "map")
+        out.add(o.name);
+    }
+    Object.values(o).forEach(scan);
+  };
+  scan(module);
+  return out;
+}
+
+/** Trailing keyword-argument map (Python f(k=1) / sorted(xs,
+ *  reverse=True) lift to a trailing {k: v} map arg): split positional
+ *  args from the keyword map. Shared by core emitters. */
+export function splitKwargs(args: Expr[]): { pos: Expr[]; kw: Map<string, Expr> } {
+  const kw = new Map<string, Expr>();
+  const pos = [...args];
+  while (pos.length) {
+    const last = pos[pos.length - 1]!;
+    if (last.kind !== "map" || !last.entries.length ||
+        !last.entries.every((en) => en.key.kind === "string" && !isSpreadEntry(en)))
+      break;
+    pos.pop();
+    for (const en of last.entries)
+      kw.set((en.key as Extract<Expr, { kind: "string" }>).value, en.value);
+  }
+  return { pos, kw };
+}
+
 /**
  * Lower IR constructs a preset does not natively emit, so no preset ever
  * crashes or silently drops class/try/throw/new/generics. Native presets
@@ -1626,6 +1664,10 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       const [a, b] = e.args;
       switch (e.callee.name) {
         case "__at":
+          // bash/zsh/awk emitters render __at exactly (native negative
+          // subscript / length-relative); keep the canonical form so a
+          // plain TS xs[-1] (undefined) is never conflated with it.
+          if (["bash", "zsh", "awk"].includes(lang)) return undefined;
           canon("negative-index", "t1", "negative index lowered to plain index; target may not count from the end");
           return a && b ? { kind: "index", object: a, index: b } : { kind: "null" };
         case "__get":
@@ -1634,6 +1676,9 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
         case "__has":
           return a && b ? { kind: "binary", op: "in", left: b, right: a } : { kind: "bool", value: false };
         case "__repeat":
+          // bash/zsh/awk emitters render string repetition exactly
+          // (loop/helper); keep canonical form vs plain numeric *.
+          if (["bash", "zsh", "awk"].includes(lang)) return undefined;
           canon("repeat", "t1", "sequence repetition lowered to *; target may not repeat sequences");
           return a && b ? { kind: "binary", op: "*", left: a, right: b } : { kind: "null" };
         case "__append":

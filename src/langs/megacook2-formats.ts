@@ -8550,6 +8550,11 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
         case "dict": {
           const sub = args[0] ? wordText(args[0]) : null;
           if (sub === "create") {
+            if ((args.length - 1) % 2 !== 0) {
+              losses.t2("expect/dict",
+                "dict create with an odd number of arguments is an error in Tcl");
+              return { kind: "map", entries: [] };
+            }
             note("T1", "expect/dict", "dict create lowered to a map");
             const entries: { key: Expr; value: Expr }[] = [];
             for (let k = 1; k + 1 < args.length; k += 2)
@@ -8568,16 +8573,42 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
             }
             return obj;
           }
-          if (sub === "exists") {
-            note("T1", "expect/dict",
-              "dict exists lowered to a null check on the key");
-            return { kind: "binary", op: "!=",
-              left: { kind: "index", object: argE(1), index: argE(2) },
-              right: { kind: "null" } };
-          }
+          if (sub === "exists")
+            // canonical __has: exact key-presence (a null check is
+            // wrong when the stored value itself is empty/null)
+            return { kind: "call",
+              callee: { kind: "name", name: "__has" },
+              args: [argE(1), argE(2)] };
           if (sub === "size")
+            // len(dict) is .length (undefined) in TS; len(keys) is exact
             return { kind: "call", callee: { kind: "name", name: "len" },
-              args: [argE(1)] };
+              args: [{ kind: "call",
+                callee: { kind: "member", object: argE(1), name: "keys" },
+                args: [] }] };
+          if (sub === "keys" || sub === "values") {
+            // dict keys ?pattern? : pattern filtering is native-only
+            if (args.length > 2) {
+              losses.t2("expect/dict",
+                `dict ${sub} with a pattern is native-only in this subset`);
+              return { kind: "array", items: [] };
+            }
+            return { kind: "call",
+              callee: { kind: "member", object: argE(1), name: sub },
+              args: [] };
+          }
+          if (sub === "getdef")
+            return { kind: "call",
+              callee: { kind: "member", object: argE(1),
+                name: "getOrDefault" },
+              args: [argE(2), argE(3)] };
+          if (sub === "merge") {
+            // later dicts win: map spread in order
+            const entries = args.slice(1).map((w) => ({
+              key: { kind: "string", value: "__spread" } as Expr,
+              value: wordExpr(w) }));
+            note("T1", "expect/dict", "dict merge lowered to map spread");
+            return { kind: "map", entries };
+          }
           losses.t2("expect/dict",
             `dict ${sub ?? "?"} is native-only in this subset`);
           return { kind: "string", value: "" };
@@ -9333,6 +9364,67 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
                 break;
               }
             }
+            if (sub === "for" && args.length === 4) {
+              const varWords = args[1]!.k === "braced"
+                ? listWords(args[1]!.text) : [args[1]!];
+              if (varWords.length === 2) {
+                const keyName = sanitize(wordText(varWords[0]!) ?? "k");
+                const name = sanitize(wordText(varWords[1]!) ?? "v");
+                known.add(keyName); known.add(name);
+                note("T1", "expect/dict",
+                  "dict for lowered to key/value iteration");
+                out.push({ kind: "forEach", name, keyName, keyKind: "key",
+                  iter: wordExpr(args[2]!),
+                  body: scriptStmts(args[3]!, known) });
+                break;
+              }
+            }
+            if (sub && ["unset", "incr", "append", "lappend"].includes(sub) &&
+                args.length >= 3) {
+              const name = argText(1);
+              if (name) {
+                const vname = sanitize(name);
+                known.add(vname);
+                let target: Expr = { kind: "name", name: vname };
+                const keyWords = sub === "unset" ? args.slice(2)
+                  : args.slice(2, -1).length && sub !== "incr" && args.length > 4
+                    ? args.slice(2, -1) : args.slice(2, 3);
+                for (const w of keyWords)
+                  target = { kind: "index", object: target,
+                    index: wordExpr(w) };
+                const cur: Expr = { kind: "call",
+                  callee: { kind: "member",
+                    object: target.kind === "index" ? target.object : target,
+                    name: "getOrDefault" },
+                  args: [target.kind === "index" ? target.index
+                      : { kind: "string", value: "" },
+                    sub === "incr" ? { kind: "int", value: 0 }
+                    : sub === "lappend" ? { kind: "array", items: [] }
+                    : { kind: "string", value: "" }] };
+                note("T1", "expect/dict", `dict ${sub} lowered to index update`);
+                if (sub === "unset")
+                  out.push({ kind: "expr", expr: { kind: "call",
+                    callee: { kind: "name", name: "__del" },
+                    args: [target] } });
+                else if (sub === "incr")
+                  out.push({ kind: "assign", target, op: "=",
+                    value: { kind: "binary", op: "+", left: cur,
+                      right: args.length > 3 ? wordExpr(args[3]!)
+                        : { kind: "int", value: 1 } } });
+                else if (sub === "append")
+                  out.push({ kind: "assign", target, op: "=",
+                    value: { kind: "binary", op: "+", left: cur,
+                      right: wordExpr(args[args.length - 1]!) } });
+                else
+                  out.push({ kind: "assign", target, op: "=",
+                    value: { kind: "array", items: [
+                      { kind: "call",
+                        callee: { kind: "name", name: "__spread" },
+                        args: [cur] },
+                      wordExpr(args[args.length - 1]!)] } });
+                break;
+              }
+            }
             if (sub && ["unset", "incr", "append", "lappend", "with",
                 "update", "for", "map", "filter"].includes(sub)) {
               losses.t2("expect/dict",
@@ -9418,7 +9510,9 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
       return [{ kind: "native", source: src.trim(), lang: "expect" }];
     }
     if (top.length)
-      decls.push({ kind: "fn", name: "main", params: [], body: top });
+      // _main is the canonical entry decl: "main" emitted to TS/Python
+      // as an uncalled function main() and silently printed nothing
+      decls.push({ kind: "fn", name: "_main", params: [], body: top });
     return decls;
   },
   (decls, losses) => {
@@ -9552,6 +9646,12 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
               return `[join ${obj} ${e.args[0] ? arg(e.args[0]) : '" "'}]`;
             if (method === "split" && e.args[0])
               return `[split ${obj} ${arg(e.args[0])}]`;
+            if (method === "keys" || method === "values")
+              return `[dict ${method} ${obj}]`;
+            if (method === "getOrDefault" && e.args[0])
+              return e.args[1]
+                ? `[dict getdef ${obj} ${arg(e.args[0])} ${arg(e.args[1])}]`
+                : `[dict get ${obj} ${arg(e.args[0])}]`;
             if (["contains", "includes"].includes(method) && e.args[0])
               return `[expr {${operand(e.args[0])} in ${operand(e.callee.object)}}]`;
             if (method === "startsWith" && e.args[0]?.kind === "string")
@@ -9587,6 +9687,8 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
               return `[string repeat ${arg(e.args[0])} ${arg(e.args[1])}]`;
             if (name === "len" && e.args[0])
               return `[llength ${arg(e.args[0])}]`;
+            if (name === "__has" && e.args[0] && e.args[1])
+              return `[dict exists ${arg(e.args[0])} ${arg(e.args[1])}]`;
             if (name === "sorted" && e.args[0])
               return `[lsort ${arg(e.args[0])}]`;
             if (name === "slice" && e.args[0] && e.args[1]) {
@@ -9622,9 +9724,20 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
         }
         case "array":
           return `[list${e.items.length ? " " + e.items.map(arg).join(" ") : ""}]`;
-        case "map":
+        case "map": {
+          const spread = e.entries.filter((en) =>
+            en.key.kind === "string" && en.key.value === "__spread");
+          if (spread.length) {
+            const plain = e.entries.filter((en) => !spread.includes(en));
+            const parts = spread.map((en) => arg(en.value));
+            if (plain.length)
+              parts.push(`[dict create ${plain
+                .map((en) => `${arg(en.key)} ${arg(en.value)}`).join(" ")}]`);
+            return `[dict merge ${parts.join(" ")}]`;
+          }
           return `[dict create${e.entries.length ? " " + e.entries
             .map((en) => `${arg(en.key)} ${arg(en.value)}`).join(" ") : ""}]`;
+        }
         case "member":
           if (["length", "count", "size"].includes(e.name))
             return `[llength ${arg(e.object)}]`;
@@ -9688,6 +9801,11 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           if (e.kind === "call" && e.callee.kind === "name" &&
               (e.callee.name === "main" || e.callee.name === "_main"))
             return [];
+          if (e.kind === "call" && e.callee.kind === "name" &&
+              e.callee.name === "__del" && e.args[0]?.kind === "index" &&
+              e.args[0].object.kind === "name")
+            return [`${pad}dict unset ${e.args[0].object.name} ` +
+              `${arg(e.args[0].index)}`];
           if (e.kind === "call" && e.callee.kind === "member" &&
               ["append", "push"].includes(e.callee.name) &&
               e.callee.object.kind === "name")

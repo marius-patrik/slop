@@ -103,9 +103,20 @@ function sortComparator(kw: Map<string, Expr>): string {
   return `(__a, __b) => (${expr(rev)} ? -${cmp} : ${cmp})`;
 }
 
+// Names bound to map literals in the module being emitted (set by
+// emit()): len()/in on them are dict operations, not .length/includes.
+let tsMapVars = new Set<string>();
+const isMapish = (e: Expr): boolean =>
+  e.kind === "map" || (e.kind === "name" && tsMapVars.has(e.name));
+const pyTruthy = (v: string): string =>
+  `!(${v} === null || ${v} === undefined || ${v} === false || ${v} === 0 || ` +
+  `${v} === "" || (Array.isArray(${v}) && ${v}.length === 0) || ` +
+  `(typeof ${v} === "object" && Object.keys(${v}).length === 0))`;
 const expr = (e: Expr): string => {
   if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "len" && e.args[0])
-    return `${expr(e.args[0])}.length`;
+    return isMapish(e.args[0])
+      ? `Object.keys(${expr(e.args[0])}).length`
+      : `${expr(e.args[0])}.length`;
   if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "str" && e.args[0])
     return `String(${expr(e.args[0])})`;
   if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "slice" && e.args[0]) {
@@ -128,10 +139,17 @@ const expr = (e: Expr): string => {
     if (t === "bool" || t === "Boolean") return `(typeof ${expr(e.left)} === "boolean")`;
     if (t === "array" || t === "Array") return `Array.isArray(${expr(e.left)})`;
   }
-  if (e.kind === "binary" && e.op === "in")
-    return `${expr(e.right)}.includes(${expr(e.left)})`;
-  if (e.kind === "binary" && e.op === "not in")
-    return `!${expr(e.right)}.includes(${expr(e.left)})`;
+  if (e.kind === "binary" && (e.op === "in" || e.op === "not in")) {
+    const neg = e.op === "not in" ? "!" : "";
+    if (isMapish(e.right))
+      return `${neg}(${expr(e.left)} in ${expr(e.right)})`;
+    if (["array", "string", "interp"].includes(e.right.kind))
+      return `${neg}${expr(e.right)}.includes(${expr(e.left)})`;
+    // unknown receiver: dict key / list element / substring by type
+    return `${neg}((__l, __r) => Array.isArray(__r) || typeof __r === "string" ` +
+      `? __r.includes(__l) : __r instanceof Set || __r instanceof Map ` +
+      `? __r.has(__l) : __l in Object(__r))(${expr(e.left)}, ${expr(e.right)})`;
+  }
   if (e.kind === "binary" && (e.op === "is" || e.op === "is not"))
     return `(${expr(e.left)} ${e.op === "is" ? "===" : "!=="} ${expr(e.right)})`;
   if (e.kind === "binary" && e.op === ":=")
@@ -176,8 +194,18 @@ const expr = (e: Expr): string => {
         const nd = pos[1] ? expr(pos[1]) : "0";
         return `((__x, __n) => { const __f = 10 ** __n; const __y = __x * __f; const __fl = Math.floor(__y); const __d = __y - __fl; const __r = __d > 0.5 ? __fl + 1 : __d < 0.5 ? __fl : (__fl % 2 === 0 ? __fl : __fl + 1); return __r / __f; })(${a0}, ${nd})`;
       }
-      case "int":
-        return pos[1] ? `parseInt(${a0}, ${expr(pos[1])})` : `Math.trunc(Number(${a0}))`;
+      case "int": {
+        if (pos[1]) return `parseInt(${a0}, ${expr(pos[1])})`;
+        // Python int("zz")/int("4.5")/int("") raise ValueError;
+        // Math.trunc(Number(...)) silently yields NaN/4/0.
+        if (pos[0] && ["int", "float", "bool"].includes(pos[0].kind) ||
+            (pos[0]?.kind === "unary" && pos[0].expr.kind !== "string"))
+          return `Math.trunc(Number(${a0}))`;
+        return `((__x) => typeof __x === "string" ` +
+          `? (/^\\s*[+-]?\\d+\\s*$/.test(__x) ? parseInt(__x, 10) ` +
+          `: (() => { throw new Error("ValueError: invalid literal for int()"); })()) ` +
+          `: Math.trunc(Number(__x)))(${a0})`;
+      }
       case "float": return `Number(${a0})`;
       case "bool":
         // Python truthiness: [] / {} / "" / 0 / None / False are falsy
@@ -228,6 +256,26 @@ const expr = (e: Expr): string => {
       case "list": return e.args[0] ? `[...${a0}]` : "[]";
       case "dict": return e.args[0] ? `Object.fromEntries(${a0})` : "{}";
       case "set": return e.args[0] ? `[...new Set(${a0})]` : "[]";
+      case "any": return `[...${a0}].some((__x) => ${pyTruthy("__x")})`;
+      case "all": return `[...${a0}].every((__x) => ${pyTruthy("__x")})`;
+      case "divmod":
+        return `((__a, __b) => { if (__b === 0) throw new Error("ZeroDivisionError"); ` +
+          `const __r = ((__a % __b) + __b) % __b; ` +
+          `return [Math.floor((__a - __r) / __b), __r]; })(${a0}, ${expr(pos[1]!)})`;
+      case "isinstance": {
+        const t = pos[1]?.kind === "name" ? pos[1].name : "";
+        const check: Record<string, string> = {
+          int: `(typeof ${a0} === "number" && Number.isInteger(${a0}))`,
+          float: `(typeof ${a0} === "number")`,
+          str: `(typeof ${a0} === "string")`,
+          bool: `(typeof ${a0} === "boolean")`,
+          list: `Array.isArray(${a0})`,
+          tuple: `Array.isArray(${a0})`,
+          dict: `(typeof ${a0} === "object" && ${a0} !== null && !Array.isArray(${a0}))`,
+          set: `(${a0} instanceof Set || Array.isArray(${a0}))`,
+        };
+        return check[t] ?? `(${a0} instanceof ${t || expr(pos[1]!)})`;
+      }
       case "input": return `prompt(${a0})`;
     }
   }
@@ -248,7 +296,11 @@ const expr = (e: Expr): string => {
           : `${obj}.pop()`;
       case "length": return args.length ? `${obj}.length` : `${obj}.length`;
       case "equals": return `(${obj} === ${args[0]})`;
-      case "getOrDefault": return args[1] !== undefined ? `(${obj}[${args[0]}] ?? ${args[1]})` : `${obj}[${args[0]}]`;
+      case "getOrDefault":
+        // present-but-null value must win over the default (dict.get)
+        return args[1] !== undefined
+          ? `(${args[0]} in ${obj} ? ${obj}[${args[0]}] : ${args[1]})`
+          : `${obj}[${args[0]}]`;
       case "keys": return `Object.keys(${obj})`;
       case "values": return `Object.values(${obj})`;
       case "items": case "entries": return `Object.entries(${obj})`;
@@ -260,6 +312,20 @@ const expr = (e: Expr): string => {
       case "update": return `Object.assign(${obj}, ${args[0]})`;
       case "clear": return `(${obj}.length = 0)`;
       case "count": return `${obj}.filter((__x) => __x === ${args[0]}).length`;
+      case "split": case "rsplit": {
+        const rsplit = e.callee.name === "rsplit";
+        if (!args.length)
+          return `(${obj}.trim() === "" ? [] : ${obj}.trim().split(/\s+/))`;
+        if (args.length === 1) return `${obj}.split(${args[0]})`;
+        // Python maxsplit keeps the remainder in the last piece;
+        // JS split(sep, limit) truncates it away.
+        return `((__s, __sep, __n) => { if (__n < 0) return __s.split(__sep); ` +
+          `const __p = __s.split(__sep); if (__p.length <= __n + 1) return __p; ` +
+          (rsplit
+            ? `return [__p.slice(0, __p.length - __n).join(__sep), ...__p.slice(__p.length - __n)]; `
+            : `return [...__p.slice(0, __n), __p.slice(__n).join(__sep)]; `) +
+          `})(${obj}, ${args[0]}, ${args[1]})`;
+      }
       case "mapEntries": // dict comprehension canonical form
         return `Object.fromEntries(${obj}.map(${args[0]}))`;
     }
@@ -975,6 +1041,20 @@ export const typescript = definePreset({
   },
   emit(module0) {
     const losses = new Losses();
+    tsMapVars = new Set();
+    const scanMapVars = (v: unknown): void => {
+      if (Array.isArray(v)) { v.forEach(scanMapVars); return; }
+      if (!v || typeof v !== "object") return;
+      const o = v as Record<string, unknown>;
+      if ((o.kind === "let" || o.kind === "const") &&
+          typeof o.name === "string") {
+        const init = (o.init ?? o.value) as { kind?: string } | undefined;
+        if (init?.kind === "map" || (o.type as { kind?: string })?.kind === "map")
+          tsMapVars.add(o.name);
+      }
+      Object.values(o).forEach(scanMapVars);
+    };
+    scanMapVars(module0);
     const classNames = new Set(module0.decls
       .filter((d) => d.kind === "class").map((d) => d.name));
     const noFloorAssign = mapStmts(module0, (st) => {
@@ -994,9 +1074,11 @@ export const typescript = definePreset({
     const module = mapExprs(fixAppendStmts(noFloorAssign, "drop-assign"), (e) => {
       if (e.kind === "call" && e.callee.kind === "name" && classNames.has(e.callee.name))
         return { kind: "new", callee: e.callee, args: e.args, typeArgs: e.typeArgs };
-      if (e.kind === "binary" && e.op === "in")
+      if (e.kind === "binary" && e.op === "in" &&
+          ["array", "string", "interp"].includes(e.right.kind))
         return { kind: "call", callee: { kind: "member", object: e.right, name: "contains" }, args: [e.left] };
-      if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "len" && e.args[0])
+      if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "len" &&
+          e.args[0] && !isMapish(e.args[0]))
         return { kind: "member", object: e.args[0], name: "length" };
       if (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "str" && e.args[0])
         return { kind: "call", callee: { kind: "name", name: "String" }, args: e.args };

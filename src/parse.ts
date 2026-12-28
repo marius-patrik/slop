@@ -691,7 +691,7 @@ export class Parser {
       const low = ["python", "ruby", "perl"].includes(this.lang);
       return { kind: "unary", op: "!", expr: low ? this.parseNotOperand() : this.parseUnary() };
     }
-    if (t.value === "++" || t.value === "--") {
+    if (t.kind === "punct" && (t.value === "++" || t.value === "--")) {
       this.next();
       const target = this.parseUnary();
       const delta: Expr = { kind: "binary", op: t.value === "++" ? "+" : "-",
@@ -822,7 +822,8 @@ export class Parser {
                  this.peek(1).kind !== "eof" &&
                  ![";", ",", ")", "]", "}", "=", "==", "!=", "&&", "||", "??", "?", ":"].includes(this.peek(1).value)) {
         this.next(); this.skipType(); // cast / satisfies — erased at runtime
-      } else if (this.is("++") || this.is("--")) {
+      } else if (this.peek().kind === "punct" &&
+                 (this.is("++") || this.is("--"))) {
         const op = this.next().value;
         links.push({ kind: "incdec", op });
       } else break;

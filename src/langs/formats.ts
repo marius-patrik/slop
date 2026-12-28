@@ -5051,6 +5051,8 @@ function emitZsh(decls: Decl[], losses: Losses): string {
         const flat = e.callee.kind === "name" ? e.callee.name : null;
         if (flat === "len" && e.args[0]?.kind === "name")
           return `\${#${e.args[0].name}[@]}`;
+        if (flat === "__at" && e.args[0]?.kind === "name" && e.args[1])
+          return `\${${e.args[0].name}[${arith(e.args[1])}]}`;
         if (flat && fnNames.has(flat)) return `$(${callStr(flat, e.args)})`;
         return `$(${val(e)})`;
       }
@@ -5109,6 +5111,55 @@ function emitZsh(decls: Decl[], losses: Losses): string {
         }
         return `"$(( ${arith(e.cond)} ? ${arith(e.then)} : ${arith(e.else)} ))"`;
       case "call": {
+        // Canonical exact forms: __at (zsh negative subscript counts
+        // from the end; do NOT rebase +1 like a 0-based index),
+        // __repeat (string loop), member join (loop, any separator).
+        // sorted/any/all/divmod/isinstance: named T2, never an
+        // undefined command.
+        const flat0 = e.callee.kind === "name" ? e.callee.name : null;
+        if (flat0 === "__at" && e.args[0] && e.args[1]) {
+          const obj = e.args[0], idx = e.args[1];
+          if (obj.kind === "array" && idx.kind === "unary" && idx.expr.kind === "int") {
+            const item = obj.items[obj.items.length - idx.expr.value];
+            if (item) return val(item);
+          }
+          if (obj.kind === "name")
+            return `"\${${obj.name}[${arith(idx)}]}"`;
+          losses.t2("zsh/negative-index",
+            "negative index on a non-name receiver has no zsh form in this subset");
+          return '""';
+        }
+        if (flat0 === "__repeat" && e.args[0] && e.args[1]) {
+          if (e.args[0].kind === "array" ||
+              (e.args[0].kind === "name" && arrayVars.has(e.args[0].name))) {
+            losses.t2("zsh/repeat-array",
+              "array repetition has no zsh value form in this subset");
+            return '""';
+          }
+          return `"$(__v=${val(e.args[0])}; __s=''; __i=0; __n=$(( ${arith(e.args[1])} )); ` +
+            `while [ $__i -lt $__n ]; do __s="$__s$__v"; __i=$((__i + 1)); done; printf %s "$__s")"`;
+        }
+        if (e.callee.kind === "member" && e.callee.name === "join") {
+          const obj = e.callee.object;
+          const sep = e.args[0] ? val(e.args[0]) : '","';
+          const items = obj.kind === "array"
+            ? obj.items.map(val).join(" ")
+            : obj.kind === "name" ? `"\${${obj.name}[@]}"` : null;
+          if (items === null) {
+            losses.t2("zsh/join",
+              "join on a non-name/non-literal receiver has no zsh form in this subset");
+            return '""';
+          }
+          if (obj.kind === "array" && !obj.items.length) return '""';
+          return `"$(__s=''; __f=1; for __x in ${items}; do ` +
+            `if [ $__f = 1 ]; then __s="$__x"; __f=0; else __s="$__s"${sep}"$__x"; fi; ` +
+            `done; printf %s "$__s")"`;
+        }
+        if (flat0 && ["sorted", "any", "all", "divmod", "isinstance"].includes(flat0) &&
+            !fnNames.has(flat0)) {
+          losses.t2(`zsh/${flat0}`, `${flat0}() has no exact zsh value form in this subset`);
+          return '""';
+        }
         if (e.callee.kind === "member" && e.callee.object.kind === "name") {
           const obj = e.callee.object.name, method = e.callee.name;
           if (method === "upper" || method === "toUpperCase")

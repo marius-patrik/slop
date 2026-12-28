@@ -7,7 +7,7 @@ import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
 import { isInterfaceClass, markerInfo } from "./megacook-shared";
-import { canonicalizeMethods, fixAppendStmts, flattenName, incdecAssign, indent, isSpread, isSpreadEntry, mapExprs, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, truncIntDivLiterals, type StmtOpts } from "../emit";
+import { canonicalizeMethods, fixAppendStmts, flattenName, incdecAssign, indent, isSpread, isSpreadEntry, mapExprs, mapVarNames, mergeMainDecls, splitKwargs, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, truncIntDivLiterals, type StmtOpts } from "../emit";
 
 // ---------------------------------------------------------------- types
 
@@ -1149,6 +1149,22 @@ export const go = definePreset({
     const losses = new Losses();
     scanLosses(module, losses);
     const flags = { fmt: false, math: false, strings: false, sort: false };
+    const goMapVars = mapVarNames(module);
+    const goElemVars = new Map<string, string>();
+    const scanElem = (v: unknown): void => {
+      if (Array.isArray(v)) { v.forEach(scanElem); return; }
+      if (!v || typeof v !== "object") return;
+      const o = v as Record<string, unknown>;
+      if ((o.kind === "let" || o.kind === "const") && typeof o.name === "string") {
+        const init = (o.init ?? o.value) as Expr | undefined;
+        if (init?.kind === "array" && init.items[0])
+          goElemVars.set(o.name, inferGoType(init.items[0]));
+        const t = o.type as Type | undefined;
+        if (t?.kind === "array") goElemVars.set(o.name, goType(t.of));
+      }
+      Object.values(o).forEach(scanElem);
+    };
+    scanElem(module);
     const declared = new Set<string>();
     let stmtOpts: StmtOpts;
 
@@ -1204,6 +1220,16 @@ export const go = definePreset({
           if (e.op === "??")
             return `func() interface{} { if ${expr(e.left)} != nil { return ${expr(e.left)} }; return ${expr(e.right)} }()`;
           if (e.op === "in" || e.op === "not in") {
+            const isMap = e.right.kind === "map" ||
+              (e.right.kind === "name" && goMapVars.has(e.right.name));
+            if (isMap) {
+              const c = `func() bool { _, __ok := ${expr(e.right)}[${expr(e.left)}]; return __ok }()`;
+              return e.op === "in" ? c : `!${c}`;
+            }
+            if (e.right.kind === "array") {
+              const c = `func() bool { for _, __x := range ${expr(e.right)} { if __x == ${expr(e.left)} { return true } }; return false }()`;
+              return e.op === "in" ? c : `!${c}`;
+            }
             flags.strings = true;
             const c = `strings.Contains(${expr(e.right)}, ${expr(e.left)})`;
             return e.op === "in" ? c : `!${c}`;
@@ -1252,13 +1278,53 @@ export const go = definePreset({
             const part = (x: Expr) => x.kind === "null" ? "" : expr(x);
             return `${expr(e.args[0]!)}[${part(e.args[1]!)}:${part(e.args[2]!)}]`;
           }
+          if (flat === "sorted" && e.args[0]) {
+            const { pos, kw } = splitKwargs(e.args);
+            const rev = kw.get("reverse"), key = kw.get("key");
+            if (key && key.kind !== "null")
+              losses.t2("go/sorted-key",
+                "sorted(key=...) has no exact Go form in this subset");
+            flags.sort = true;
+            const elem = pos[0]?.kind === "array" && pos[0].items[0]
+              ? inferGoType(pos[0].items[0])
+              : pos[0]?.kind === "name"
+                ? goElemVars.get(pos[0].name) ?? "interface{}"
+                : "interface{}";
+            if (elem === "interface{}")
+              losses.t1("go/sorted", "sorted() element type unknown; result is []interface{}");
+            const less = rev?.kind === "bool" && rev.value
+              ? "__v[__j] < __v[__i]" : "__v[__i] < __v[__j]";
+            const revCheck = rev && rev.kind !== "bool"
+              ? `if ${expr(rev)} { sort.Slice(__v, func(__i, __j int) bool { return __v[__j] < __v[__i] }) } else `
+              : "";
+            return `func() []${elem} { __v := append([]${elem}{}, ${expr(pos[0]!)}...); ` +
+              `${revCheck}sort.Slice(__v, func(__i, __j int) bool { return ${less} }); return __v }()`;
+          }
+          if ((flat === "any" || flat === "all") && e.args[0]) {
+            losses.t1(`go/${flat}`, `${flat}() assumes bool elements`);
+            return flat === "any"
+              ? `func() bool { for _, __x := range ${expr(e.args[0])} { if __x { return true } }; return false }()`
+              : `func() bool { for _, __x := range ${expr(e.args[0])} { if !__x { return false } }; return true }()`;
+          }
+          if (flat === "divmod" && e.args[0] && e.args[1])
+            return `func() []int64 { __a, __b := int64(${expr(e.args[0])}), int64(${expr(e.args[1])}); ` +
+              `__r := ((__a % __b) + __b) % __b; return []int64{(__a - __r) / __b, __r} }()`;
+          if (flat === "isinstance") {
+            losses.t2("go/isinstance",
+              "isinstance() type test has no exact Go form in this subset");
+            return "false";
+          }
           if (flat?.startsWith("fmt.")) flags.fmt = true;
           if (flat?.startsWith("math.")) flags.math = true;
           if (e.callee.kind === "member") {
             const obj = expr(e.callee.object);
             const str = (fn: string, rest: string) => { flags.strings = true; return `strings.${fn}(${rest})`; };
             switch (e.callee.name) {
-              case "split": return str("Split", `${obj}, ${args}`);
+              case "split":
+                if (!e.args.length) return str("Fields", obj);
+                return e.args[1]
+                  ? str("SplitN", `${obj}, ${expr(e.args[0]!)}, int(${expr(e.args[1])}) + 1`)
+                  : str("Split", `${obj}, ${args}`);
               case "join": return str("Join", `${obj}, ${args}`);
               case "upper": return str("ToUpper", obj);
               case "lower": return str("ToLower", obj);

@@ -4956,6 +4956,8 @@ function bashEmit(module: Module) {
             ? `\${#${arith(a, env)}}` : `\${#${arith(a, env)}[@]}`;
         }
         if (flat === "int") return arith(e.args[0]!, env);
+        if (flat === "__at" && e.args[0]?.kind === "name" && e.args[1])
+          return `\${${e.args[0].name}[${arith(e.args[1], env)}]}`;
         if (flat && fnNames.has(flat))
           return `$( ${flat} ${callArgs(flat, e.args, env)} )`.replace("$( ", "$(").replace(" )", ")");
         return `$( ${emitExpr(e.callee, exprCfg(env))} ${e.args.map((a) => val(a, env)).join(" ")} )`.replace("$( ", "$(").replace(" )", ")");
@@ -5030,6 +5032,8 @@ function bashEmit(module: Module) {
       case "int": case "float": return String(e.value);
       case "bool": return e.value ? "true" : "false";
       case "call": {
+        const canon = canonVal(e, env);
+        if (canon !== null) return canon.replace(/^"|"$/g, "");
         const flat = flattenName(e.callee);
         if (flat === "len") return arith(e, env);
         if (flat === "str") return expansion(e.args[0]!, env);
@@ -5042,6 +5046,8 @@ function bashEmit(module: Module) {
   };
   // value context: assignment RHS / command argument
   const val = (e: Expr, env: Env): string => {
+    const canon = canonVal(e, env);
+    if (canon !== null) return canon;
     const pe = paramExpansion(e, env);
     if (pe) return `"${pe}"`;
     if (e.kind === "call" && e.callee.kind === "member" &&
@@ -5073,6 +5079,61 @@ function bashEmit(module: Module) {
       }
       default: return `"$(( ${arith(e, env)} ))"`;
     }
+  };
+  // Canonical constructs with exact Bash forms: __at (native negative
+  // subscript), __repeat (string loop; array repeat is named T2),
+  // member join (loop, any separator length). sorted/any/all/divmod/
+  // isinstance have no exact Bash value form here: named T2, never a
+  // call to an undefined command.
+  const canonVal = (e: Expr, env: Env): string | null => {
+    if (e.kind !== "call") return null;
+    const flat = flattenName(e.callee);
+    if (flat === "__at" && e.args[0] && e.args[1]) {
+      const obj = e.args[0], idx = e.args[1];
+      if (obj.kind === "array" && idx.kind === "unary" && idx.expr.kind === "int") {
+        const item = obj.items[obj.items.length - idx.expr.value];
+        if (item) return val(item, env);
+      }
+      if (obj.kind === "name") {
+        if (infer(obj, env, sigs).kind === "string")
+          return `"\${${obj.name}:(${arith(idx, env)}):1}"`;
+        return `"\${${obj.name}[${arith(idx, env)}]}"`;
+      }
+      t2(losses, "bash/negative-index",
+        "negative index on a non-name receiver has no Bash form in this subset");
+      return '""';
+    }
+    if (flat === "__repeat" && e.args[0] && e.args[1]) {
+      if (e.args[0].kind === "array" || infer(e.args[0], env, sigs).kind === "array") {
+        t2(losses, "bash/repeat-array",
+          "array repetition has no Bash value form in this subset");
+        return '""';
+      }
+      return `"$(__v=${val(e.args[0], env)}; __s=''; __i=0; __n=$(( ${arith(e.args[1], env)} )); ` +
+        `while [ $__i -lt $__n ]; do __s="$__s$__v"; __i=$((__i + 1)); done; printf %s "$__s")"`;
+    }
+    if (e.callee.kind === "member" && e.callee.name === "join") {
+      const obj = e.callee.object;
+      const sep = e.args[0] ? val(e.args[0], env) : '","';
+      const items = obj.kind === "array"
+        ? obj.items.map((i) => val(i, env)).join(" ")
+        : obj.kind === "name" ? `"\${${obj.name}[@]}"` : null;
+      if (items === null) {
+        t2(losses, "bash/join",
+          "join on a non-name/non-literal receiver has no Bash form in this subset");
+        return '""';
+      }
+      if (obj.kind === "array" && !obj.items.length) return '""';
+      return `"$(__s=''; __f=1; for __x in ${items}; do ` +
+        `if [ $__f = 1 ]; then __s="$__x"; __f=0; else __s="$__s"${sep}"$__x"; fi; ` +
+        `done; printf %s "$__s")"`;
+    }
+    if (flat && ["sorted", "any", "all", "divmod", "isinstance"].includes(flat) &&
+        !fnNames.has(flat)) {
+      t2(losses, `bash/${flat}`, `${flat}() has no exact Bash value form in this subset`);
+      return '""';
+    }
+    return null;
   };
   const callArgs = (fnName: string, args: Expr[], env: Env): string => {
     const sig = sigs.get(fnName);

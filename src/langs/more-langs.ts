@@ -3646,6 +3646,9 @@ function awkEmit(module: Module): { code: string; losses: Losses } {
     (e.kind === "name" && strVars.has(e.name)) ||
     (e.kind === "call" && e.callee.kind === "name" &&
       (e.callee.name === "str" || fnRets.get(e.callee.name) === "string"));
+  let needJoinHelper = false, needRepeatHelper = false;
+  const awkFnNames = new Set(module.decls.filter((d) => d.kind === "fn")
+    .map((d) => (d as Extract<Decl, { kind: "fn" }>).name));
   const exprIdx = (e: Expr): string => {
     switch (e.kind) {
       case "int": case "float": return String(e.value);
@@ -3670,6 +3673,60 @@ function awkEmit(module: Module): { code: string; losses: Losses } {
         if (flat === "print") return `print(${e.args.map(exprIdx).join(", ")})`;
         if (flat === "len") return `length(${e.args.map(exprIdx).join(", ")})`;
         if (flat === "str") return `(${exprIdx(e.args[0] ?? { kind: "string", value: "" })} "")`;
+        // Canonical exact forms: __at is length-relative (AWK arrays
+        // are 1-based with no negative subscript), __repeat/join via
+        // injected helpers. sorted/any/all/divmod/isinstance: T2.
+        if (flat === "__at" && e.args[0] && e.args[1]) {
+          const obj = e.args[0], idx = e.args[1];
+          if (obj.kind === "array" && idx.kind === "unary" && idx.expr.kind === "int") {
+            const item = obj.items[obj.items.length - idx.expr.value];
+            if (item) return exprIdx(item);
+          }
+          if (obj.kind === "name" && (strVars.has(obj.name)))
+            return `substr(${obj.name}, length(${obj.name}) + (${exprIdx(idx)}) + 1, 1)`;
+          if (obj.kind === "name")
+            return `${obj.name}[length(${obj.name}) + (${exprIdx(idx)}) + 1]`;
+          if (obj.kind === "string")
+            return `substr(${exprIdx(obj)}, length(${exprIdx(obj)}) + (${exprIdx(idx)}) + 1, 1)`;
+          t2(losses, "awk/negative-index",
+            "negative index on a non-name receiver has no AWK form in this subset");
+          return '""';
+        }
+        if (flat === "__repeat" && e.args[0] && e.args[1]) {
+          if (e.args[0].kind === "array") {
+            t2(losses, "awk/repeat-array",
+              "array repetition has no AWK value form in this subset");
+            return '""';
+          }
+          needRepeatHelper = true;
+          return `__slop_repeat(${exprIdx(e.args[0])}, ${exprIdx(e.args[1])})`;
+        }
+        if (e.callee.kind === "member" && e.callee.name === "join") {
+          const obj = e.callee.object;
+          const sep = e.args[0] ? exprIdx(e.args[0]) : '","';
+          if (obj.kind === "array") {
+            if (!obj.items.length) return '""';
+            return "(" + obj.items.map((i) => exprIdx(i)).join(` ${sep} `) + ")";
+          }
+          if (obj.kind === "name") {
+            needJoinHelper = true;
+            return `__slop_join(${obj.name}, ${sep})`;
+          }
+          t2(losses, "awk/join",
+            "join on a non-name/non-literal receiver has no AWK form in this subset");
+          return '""';
+        }
+        if (e.callee.kind === "member" &&
+            (e.callee.name === "upper" || e.callee.name === "toUpperCase"))
+          return `toupper(${exprIdx(e.callee.object)})`;
+        if (e.callee.kind === "member" &&
+            (e.callee.name === "lower" || e.callee.name === "toLowerCase"))
+          return `tolower(${exprIdx(e.callee.object)})`;
+        if (flat && ["sorted", "any", "all", "divmod", "isinstance"].includes(flat) &&
+            !awkFnNames.has(flat)) {
+          t2(losses, `awk/${flat}`, `${flat}() has no exact AWK value form in this subset`);
+          return '""';
+        }
         return `${exprIdx(e.callee)}(${e.args.map(exprIdx).join(", ")})`;
       }
       case "member": return `${exprIdx(e.object)}["${e.name}"]`;
@@ -3730,7 +3787,15 @@ function awkEmit(module: Module): { code: string; losses: Losses } {
       default: out.push(`# slop T2 ${d.kind}`); break;
     }
   }
-  return { code: out.filter(Boolean).join("\n\n") + "\n", losses };
+  const helpers: string[] = [];
+  if (needRepeatHelper)
+    helpers.push("function __slop_repeat(s, n,   r, i) { r = \"\"; " +
+      "for (i = 0; i < n; i++) r = r s; return r }");
+  if (needJoinHelper)
+    helpers.push("function __slop_join(a, sep,   i, n, r, k) { n = 0; " +
+      "for (k in a) n++; r = \"\"; " +
+      "for (i = 1; i <= n; i++) r = r (i > 1 ? sep : \"\") a[i]; return r }");
+  return { code: [...helpers, ...out.filter(Boolean)].join("\n\n") + "\n", losses };
 }
 export const awk = definePreset({
   schema: "slop.preset/1", id: "lang/awk", name: "AWK", extensions: ["awk"],
