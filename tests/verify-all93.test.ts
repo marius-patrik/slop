@@ -198,7 +198,7 @@ describe("expanded differential corpus", () => {
     }
   }, 60_000);
 
-  test("strings/collections verify to TS/JS; classes/errors refused (parser gap)", async () => {
+  test("strings/collections/classes/errors verify to TS/JS (deepen landed class/try)", async () => {
     for (const name of ["strings-concat", "collections-dict-list"]) {
       const c = CORPUS.find((x) => x.name === name)!;
       for (const to of ["typescript", "javascript"]) {
@@ -208,9 +208,10 @@ describe("expanded differential corpus", () => {
     }
     for (const name of ["classes-counter", "errors-try-except"]) {
       const c = CORPUS.find((x) => x.name === name)!;
-      const r = await verifyTranslation(c.source, c.from, "typescript");
-      expect(r.status, name).toBe("refused");
-      expect(r.reason, name).toContain("Python/parse");
+      for (const to of ["typescript", "javascript"]) {
+        const r = await verifyTranslation(c.source, c.from, to);
+        expect(r.status, `${name} -> ${to}`).toBe("verified");
+      }
     }
     const asyncCase = CORPUS.find((x) => x.name === "async-fetch")!;
     const r = await verifyTranslation(asyncCase.source, asyncCase.from, "typescript");

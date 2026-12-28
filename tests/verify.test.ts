@@ -354,24 +354,20 @@ describe("new7 toolchains (c/cpp/zig/haskell/elixir/lua/sql)", () => {
 });
 
 describe("corpus runner", () => {
-  test("built-in corpus: ts/js targets — verified except classes/errors refused", async () => {
+  test("built-in corpus: ts/js targets — all verified (deepen landed class/try)", async () => {
     const report = await runCorpus(CORPUS, { targets: ["typescript", "javascript"] });
-    // 3 python cases x2 + ts case -> js + strings/collections x2
-    // + classes/errors x2 (refused: Python parser has no class/try yet)
-    // + async js -> ts = 16 entries, 12 verified, 4 refused
+    // 16 entries, all verified after deepen (class/try + floor-div)
     expect(report.summary.total).toBe(16);
-    expect(report.summary.verified).toBe(12);
-    expect(report.summary.refused).toBe(4);
+    expect(report.summary.verified).toBe(16);
+    expect(report.summary.refused).toBe(0);
     expect(report.summary.skipped).toBe(0);
-    for (const e of report.entries.filter((x) => x.status === "refused"))
-      expect(["classes-counter", "errors-try-except"]).toContain(e.case);
     for (const e of report.entries.filter((x) => x.status === "verified")) {
       expect(e.result.sourceOut).toBe(
         CORPUS.find((c) => c.name === e.case)?.expectedStdout);
     }
     const text = formatCorpusReport(report);
     expect(text).toContain("toolchains");
-    expect(text).toContain("verified 12");
+    expect(text).toContain("verified 16");
   }, 60_000);
 
   test("full matrix shape: deterministic order, honest skips", async () => {
@@ -441,14 +437,12 @@ describe("cli verify/corpus", () => {
     }
   }, 30_000);
 
-  test("corpus --to typescript,javascript: classes/errors refused -> exit 3, --json parses", async () => {
+  test("corpus --to typescript,javascript: all verified -> exit 0, --json parses", async () => {
     const r = await cli(["corpus", "--to", "typescript,javascript", "--json"]);
-    // refused entries are failures for the CLI gate, honestly: the
-    // Python parser cannot do classes/try yet (see corpus.ts)
-    expect(r.code).toBe(3);
+    expect(r.code).toBe(0);
     const report = JSON.parse(r.out);
     expect(report.summary.total).toBe(16);
-    expect(report.summary.verified).toBe(12);
-    expect(report.summary.refused).toBe(4);
+    expect(report.summary.verified).toBe(16);
+    expect(report.summary.refused).toBe(0);
   }, 60_000);
 });

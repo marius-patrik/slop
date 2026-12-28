@@ -40,7 +40,8 @@ export function lex(src: string, opts: { python?: boolean } = {}): Tok[] {
     if (c === " " || c === "\t" || c === "\r") { i++; continue; }
     const start = i;
     // comments
-    if ((c === "/" && src[i + 1] === "/") || (opts.python && c === "#")) {
+    // python mode: // is floor division, # is the comment marker
+    if ((!opts.python && c === "/" && src[i + 1] === "/") || (opts.python && c === "#")) {
       while (i < src.length && src[i] !== "\n") i++;
       push("comment", src.slice(start, i).replace(/^\/\/|^#/, "").trim(), start); continue;
     }
