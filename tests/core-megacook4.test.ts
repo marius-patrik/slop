@@ -146,8 +146,8 @@ describe("try/finally, multi-catch, with/using", () => {
       `        except ValueError as e:\n            return -1\n` +
       `        except KeyError:\n            return -2\n        finally:\n            print("done")\n` +
       `    return f()\nprint(outer(1))\n`, "python", "ts");
-    expect(ts.code).toContain("e instanceof ValueError");
-    expect(ts.code).toContain("else if (e instanceof KeyError)");
+    expect(ts.code).toContain('e.message === "ValueError"'); // no TS ValueError class: message dispatch (m8)
+    expect(ts.code).toContain('else if (e instanceof Error && (e.message === "KeyError"');
     expect(ts.code).toContain("throw e;");
     differential(
       `def outer(kind):\n    def f():\n        try:\n            if kind == 1:\n` +
