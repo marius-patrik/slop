@@ -296,6 +296,9 @@ function renderExpr(e: Expr, cfg: ExprCfg, lang: string, losses: Losses): string
       const callee = fn ? cfg.varPrefix + fn : self(e.callee);
       return `${callee}(${e.args.map(self).join(", ")})`;
     }
+    default:
+      losses.t2(`${lang}/expr`, `expression form ${e.kind} has no ${lang} spelling`);
+      return "null";
   }
 }
 
