@@ -48,6 +48,10 @@ export function translate(
     "lang/jinja", "lang/twig", "lang/nunjucks", "lang/liquid",
     "lang/mustache", "lang/handlebars", "lang/ejs", "lang/erb",
     "lang/blade", "lang/smarty", "lang/velocity", "lang/freemarker",
+    // Expect emitter natively handles try/throw/ternary/foreach-key/
+    // block lambdas (catch/try/error, expect pattern-action blocks);
+    // lowerModule would drop catch (T2) and foreach keys before it runs.
+    "lang/expect", "lang/oil", // oil emitter natively handles try/ternary/func
     "lang/razor", "lang/thymeleaf", "lang/xslt", "lang/pug", "lang/haml",
     "lang/slim", "lang/astro", "lang/svelte", "lang/vue"]);
   const module = NATIVE.has(dst.id) ? lifted.module

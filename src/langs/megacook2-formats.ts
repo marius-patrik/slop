@@ -5528,27 +5528,91 @@ function shellArgExpr(word: string, known: Set<string>,
   }
   const varMatch = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(word);
   if (varMatch) return { kind: "name", name: varMatch[1]! };
+  // tcsh: $#name count, $name[i] 1-based, $?name defined, $name:r modifier
+  // ksh: $name[i] 0-based. oil: $[expr] substitution.
+  {
+    let m: RegExpExecArray | null;
+    if (lang === "oil" && (m = /^\$\[(.+)\]$/.exec(word))) {
+      try { return oilExprExpr(m[1]!, losses); }
+      catch {
+        losses?.t2("oil/expr", `$[${m[1]}] outside YSH expr subset`);
+        return { kind: "string", value: word };
+      }
+    }
+    if (lang === "tcsh" && (m = /^\$#([A-Za-z_]\w*)$/.exec(word))) {
+      known.add(m[1]!);
+      losses?.t1("tcsh/list", "$#name lowered to len()");
+      return { kind: "call", callee: { kind: "name", name: "len" },
+        args: [{ kind: "name", name: m[1]! }] };
+    }
+    if (lang === "tcsh" && (m = /^\$\?([A-Za-z_]\w*)$/.exec(word))) {
+      known.add(m[1]!);
+      losses?.t1("tcsh/defined", "$?name lowered to a null check");
+      return { kind: "binary", op: "!=",
+        left: { kind: "name", name: m[1]! }, right: { kind: "null" } };
+    }
+    if ((lang === "tcsh" || lang === "ksh") &&
+        (m = /^\$([A-Za-z_]\w*)\[([^\]]+)\]$/.exec(word))) {
+      known.add(m[1]!);
+      if (m[2] === "*" || m[2] === "@")
+        return { kind: "name", name: m[1]! };
+      if (/^\d+-\d+$/.test(m[2]!) || m[2]!.includes("-")) {
+        losses?.t2(`${lang}/list-range`,
+          `$${m[1]}[${m[2]}] range subscript is native-only in this subset`);
+        return { kind: "name", name: m[1]! };
+      }
+      if (lang === "tcsh")
+        losses?.t1("tcsh/index-base", "tcsh subscripts are 1-based; lowered to 0-based");
+      const idx = /^\d+$/.test(m[2]!)
+        ? { kind: "int",
+            value: parseInt(m[2]!, 10) - (lang === "tcsh" ? 1 : 0) } as Expr
+        : shellArgExpr(m[2]!.startsWith("$") ? m[2]! : "$" + m[2]!,
+            known, lang, losses);
+      return { kind: "index",
+        object: { kind: "name", name: m[1]! }, index: idx };
+    }
+    if (lang === "tcsh" &&
+        (m = /^\$([A-Za-z_]\w*):([a-z])(?![A-Za-z])/.exec(word))) {
+      known.add(m[1]!);
+      losses?.t2("tcsh/var-modifier",
+        `$${m[1]}:${m[2]} history-style modifier is native-only in this subset`);
+      return { kind: "name", name: m[1]! };
+    }
+  }
   const argMatch = /^\$\{?([1-9])\}?$/.exec(word) ??
     /^"\$\{?([1-9])\}?"$/.exec(word);
   if (argMatch) return { kind: "name", name: `arg${argMatch[1]}` };
   if (/^-?\d+$/.test(word)) return { kind: "int", value: parseInt(word, 10) };
   if (word.includes("$")) {
+    if (lang === "tcsh" && /\$[A-Za-z_]\w*:[rehtqx](?![A-Za-z])/.test(word))
+      losses?.t2("tcsh/var-modifier",
+        "history-style $name:r/:e/:h/:t modifier is native-only in this subset");
     const parts: (string | Expr)[] = [];
-    const re = /\$\{([^}]*)\}|\$([A-Za-z_]\w*)|\$([1-9])/g;
+    const re = /\$\[([^\]]*)\]|\$\{([^}]*)\}|\$([A-Za-z_]\w*)|\$([1-9])/g;
     let last = 0, m: RegExpExecArray | null;
     while ((m = re.exec(word))) {
       if (m.index > last) parts.push(word.slice(last, m.index));
       if (m[1] !== undefined) {
-        const e = expansion(m[1]) ??
-          (/^[A-Za-z_]\w*$/.test(m[1])
-            ? { kind: "name", name: m[1] } as Expr
+        if (lang !== "oil") {
+          parts.push({ kind: "string", value: m[0] });
+        } else {
+          try { parts.push(oilExprExpr(m[1], losses)); }
+          catch {
+            losses?.t2("oil/expr", `$[${m[1]}] outside YSH expr subset`);
+            parts.push({ kind: "string", value: m[0] });
+          }
+        }
+      } else if (m[2] !== undefined) {
+        const e = expansion(m[2]) ??
+          (/^[A-Za-z_]\w*$/.test(m[2])
+            ? { kind: "name", name: m[2] } as Expr
             : { kind: "string", value: m[0] } as Expr);
         parts.push(e);
         if (e.kind === "name") known.add(e.name);
-      } else if (m[2]) {
-        parts.push({ kind: "name", name: m[2] });
-        known.add(m[2]);
-      } else parts.push({ kind: "name", name: `arg${m[3]}` });
+      } else if (m[3]) {
+        parts.push({ kind: "name", name: m[3] });
+        known.add(m[3]);
+      } else parts.push({ kind: "name", name: `arg${m[4]}` });
       last = m.index + m[0].length;
     }
     if (last < word.length) parts.push(word.slice(last));
@@ -5613,6 +5677,170 @@ function shellArithExpr(text: string): Expr {
   if (i !== toks.length) throw new Error(`trailing tokens in ${text}`);
   return e;
 }
+
+/** YSH (oil) expression mode: var x = ['a'] / {a: 1} / len(xs) / d.a /
+ * xs[0] / "hi " ++ name / x > 0 ? 1 : 0. Bare names are variables,
+ * quoted strings are strings. Throws outside the subset. */
+function oilExprExpr(text: string, losses?: Losses): Expr {
+  type Tok = { t: string; v?: string };
+  const toks: Tok[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i]!;
+    if (/\s/.test(c)) { i++; continue; }
+    const rest = text.slice(i);
+    let m: RegExpExecArray | null;
+    if ((m = /^'([^']*)'/.exec(rest))) {
+      toks.push({ t: "str", v: m[1]! }); i += m[0].length;
+    } else if ((m = /^"((?:\\.|[^"\\])*)"/.exec(rest))) {
+      toks.push({ t: "dq", v: m[1]! }); i += m[0].length;
+    } else if ((m = /^\d+(?:\.\d+)?/.exec(rest))) {
+      toks.push({ t: "num", v: m[0] }); i += m[0].length;
+    } else if ((m = /^\$\[([^\]]*)\]/.exec(rest))) {
+      toks.push({ t: "sub", v: m[1]! }); i += m[0].length;
+    } else if ((m = /^\$([A-Za-z_]\w*)/.exec(rest))) {
+      toks.push({ t: "name", v: m[1]! }); i += m[0].length;
+    } else if ((m = /^[A-Za-z_]\w*/.exec(rest))) {
+      toks.push({ t: ["and", "or", "not", "true", "false", "null"]
+        .includes(m[0]) ? m[0] : "name", v: m[0] });
+      i += m[0].length;
+    } else if ((m = /^(\+\+|==|!=|<=|>=|&&|\|\||[-+*\/%<>!?:,()[\]{}:.])/
+        .exec(rest))) {
+      toks.push({ t: m[1]! }); i += m[0].length;
+    } else throw new Error(`oil expr token at ${rest.slice(0, 20)}`);
+  }
+  let p = 0;
+  const peek = () => toks[p]?.t;
+  const expectTok = (t: string) => {
+    if (toks[p++]?.t !== t) throw new Error(`oil expr expected ${t}`);
+  };
+  const interpOf = (raw: string): Expr => {
+    const parts: (string | Expr)[] = [];
+    const re = /\$\[([^\]]*)\]|\$\{?([A-Za-z_]\w*)\}?/g;
+    let last = 0, vm: RegExpExecArray | null;
+    const unesc = (x: string) => x.replace(/\\(.)/g, "$1");
+    while ((vm = re.exec(raw))) {
+      if (vm.index > last) parts.push(unesc(raw.slice(last, vm.index)));
+      parts.push(vm[1] !== undefined
+        ? oilExprExpr(vm[1], losses)
+        : { kind: "name", name: vm[2]! });
+      last = vm.index + vm[0].length;
+    }
+    if (last < raw.length) parts.push(unesc(raw.slice(last)));
+    if (parts.length === 1 && typeof parts[0] !== "string") return parts[0]!;
+    return parts.every((x) => typeof x === "string")
+      ? { kind: "string", value: parts.join("") }
+      : { kind: "interp", parts };
+  };
+  const primary = (): Expr => {
+    const tok = toks[p++];
+    if (!tok) throw new Error("oil expr: unexpected end");
+    if (tok.t === "num")
+      return tok.v!.includes(".")
+        ? { kind: "float", value: parseFloat(tok.v!) }
+        : { kind: "int", value: parseInt(tok.v!, 10) };
+    if (tok.t === "str") return { kind: "string", value: tok.v! };
+    if (tok.t === "dq") return interpOf(tok.v!);
+    if (tok.t === "sub") return oilExprExpr(tok.v!, losses);
+    if (tok.t === "true" || tok.t === "false")
+      return { kind: "bool", value: tok.t === "true" };
+    if (tok.t === "null") return { kind: "null" };
+    if (tok.t === "name") return { kind: "name", name: tok.v! };
+    if (tok.t === "(") {
+      const e = ternary();
+      expectTok(")");
+      return e;
+    }
+    if (tok.t === "[") {
+      const items: Expr[] = [];
+      if (peek() !== "]") {
+        items.push(ternary());
+        while (peek() === ",") { p++; if (peek() !== "]") items.push(ternary()); }
+      }
+      expectTok("]");
+      return { kind: "array", items };
+    }
+    if (tok.t === "{") {
+      const entries: { key: Expr; value: Expr }[] = [];
+      if (peek() !== "}") {
+        for (;;) {
+          const kt = toks[p++];
+          if (!kt || !["name", "str"].includes(kt.t))
+            throw new Error("oil dict key");
+          expectTok(":");
+          entries.push({ key: { kind: "string", value: kt.v! },
+            value: ternary() });
+          if (peek() === ",") { p++; if (peek() === "}") break; continue; }
+          break;
+        }
+      }
+      expectTok("}");
+      return { kind: "map", entries };
+    }
+    if (tok.t === "-" || tok.t === "!" || tok.t === "not")
+      return { kind: "unary", op: tok.t === "not" ? "!" : tok.t,
+        expr: primary() };
+    throw new Error(`oil expr: ${tok.t}`);
+  };
+  const postfix = (): Expr => {
+    let e = primary();
+    for (;;) {
+      if (peek() === ".") {
+        p++;
+        const name = toks[p++];
+        if (!name || name.t !== "name") throw new Error("oil member");
+        e = { kind: "member", object: e, name: name.v! };
+      } else if (peek() === "[") {
+        p++;
+        const idx = ternary();
+        expectTok("]");
+        e = { kind: "index", object: e, index: idx };
+      } else if (peek() === "(") {
+        p++;
+        const args: Expr[] = [];
+        if (peek() !== ")") {
+          args.push(ternary());
+          while (peek() === ",") { p++; args.push(ternary()); }
+        }
+        expectTok(")");
+        e = { kind: "call", callee: e, args };
+      } else return e;
+    }
+  };
+  const level = (next: () => Expr, ops: Record<string, string>): Expr => {
+    let l = next();
+    while (peek() !== undefined && peek()! in ops) {
+      const op = ops[toks[p++]!.t]!;
+      const r = next();
+      if (op === "++") {
+        losses?.t1("oil/concat", "++ string concat lowered to +");
+        l = { kind: "binary", op: "+", left: l, right: r };
+      } else l = { kind: "binary", op, left: l, right: r };
+    }
+    return l;
+  };
+  const mul = () => level(postfix, { "*": "*", "/": "/", "%": "%" });
+  const add = () => level(mul, { "+": "+", "-": "-" });
+  const concat = () => level(add, { "++": "++" });
+  const cmp = () => level(concat,
+    { "<": "<", ">": ">", "<=": "<=", ">=": ">=" });
+  const eq = () => level(cmp, { "==": "==", "!=": "!=" });
+  const and = () => level(eq, { "&&": "&&", and: "&&" });
+  const or = () => level(and, { "||": "||", or: "||" });
+  const ternary = (): Expr => {
+    const cond = or();
+    if (peek() === "?") {
+      p++;
+      const then = ternary();
+      expectTok(":");
+      return { kind: "ternary", cond, then, else: ternary() };
+    }
+    return cond;
+  };
+  const e = ternary();
+  if (p !== toks.length) throw new Error("oil expr trailing tokens");
+  return e;
+}
 /** Assignment RHS: $((..)) arithmetic, oil expression mode, else one
  * shell word (bare word = string, $name = variable). */
 function shellValueExpr(raw: string, lang: string, known: Set<string>,
@@ -5626,8 +5854,8 @@ function shellValueExpr(raw: string, lang: string, known: Set<string>,
   }
   if (lang === "oil") {
     // YSH var/setvar/const take expressions: bare name = variable,
-    // 'str'/"str" strings, operators are real operators.
-    try { return shellArithExpr(t.replace(/\$([A-Za-z_]\w*)/g, "$1")); }
+    // 'str'/"str" strings, lists/dicts/calls/member/index are real.
+    try { return oilExprExpr(t, losses); }
     catch { /* fall through to word form */ }
   }
   return shellArgExpr(shellWords(t)[0] ?? t, known, lang, losses);
@@ -5662,13 +5890,17 @@ function shellCommandStmt(t: string, lang: string, known: Set<string>,
   const words = shellWords(t);
   if (!words.length) return null;
   const [cmd, ...args] = words;
+  if (cmd === "printf")
+    losses.t1(`${lang}/printf`,
+      "printf format string kept as first print argument; conversions not interpreted");
   const name = cmd === "echo" || cmd === "printf" ? "print"
     : cmd!.replace(/-/g, "_");
   return { kind: "expr", expr: { kind: "call",
     callee: { kind: "name", name },
     args: args.map((a) => shellArgExpr(a, known, lang, losses)) } };
 }
-function exprToShell(e: Expr, lang: string, losses: Losses, value = false): string {
+function exprToShell(e: Expr, lang: string, losses: Losses, value = false,
+    argPos = false): string {
   switch (e.kind) {
     case "int": case "float": return String(e.value);
     case "bool": return e.value ? "true" : "false";
@@ -5677,11 +5909,12 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
       if (lang === "oil") return JSON.stringify(e.value);
       return /^[A-Za-z0-9_./:=@%+-]+$/.test(e.value) ? e.value
         : JSON.stringify(e.value);
-    case "name": return `$${e.name}`;
+    case "name": return lang === "oil" && value ? e.name : `$${e.name}`;
     case "null": return '""';
     case "interp":
       return `"${e.parts.map((p) => typeof p === "string" ? p
         : p.kind === "name" ? `$${p.name}`
+        : lang === "oil" ? `$[${exprToShell(p, lang, losses, true)}]`
         : p.kind === "call" ? `$(${exprToShell(p, lang, losses)})`
         : exprToShell(p, lang, losses, true)).join("")}"`;
     case "binary": {
@@ -5708,8 +5941,14 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
           : `$(${exprToShell(x, lang, losses, true)})`;
         return `"${part(e.left)}${part(e.right)}"`;
       }
-      if (lang === "oil" && value && ["+", "-", "*", "/", "%"].includes(e.op))
-        return `${exprToShell(e.left, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")} ${e.op} ${exprToShell(e.right, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")}`;
+      if (lang === "oil") {
+        const bare = (x: Expr) => x.kind === "binary"
+          ? `(${exprToShell(x, lang, losses, true)})`
+          : exprToShell(x, lang, losses, true);
+        const op = e.op === "&&" ? "and" : e.op === "||" ? "or" : e.op;
+        const text = `${bare(e.left)} ${op} ${bare(e.right)}`;
+        return value ? text : `$[${text}]`;
+      }
       if (["+", "-", "*", "/", "%", "**", "<<", ">>", "&", "|", "^"].includes(e.op)) {
         if (lang === "posix-shell" && e.op === "**") {
           losses.t2(`${lang}/pow`, "** has no POSIX sh arithmetic form");
@@ -5728,6 +5967,12 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
       return "false";
     }
     case "ternary": {
+      if (lang === "oil") {
+        const text = `${exprToShell(e.cond, lang, losses, true)} ? ` +
+          `${exprToShell(e.then, lang, losses, true)} : ` +
+          `${exprToShell(e.else, lang, losses, true)}`;
+        return value ? text : `$[${text}]`;
+      }
       if (e.cond.kind === "binary" && e.cond.op === "!=" &&
           e.cond.left.kind === "name" && e.else.kind === "string" &&
           e.else.value === "" && e.then.kind === "string")
@@ -5742,10 +5987,26 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
       return '""';
     }
     case "unary":
+      if (lang === "oil") {
+        const text = `${e.op === "!" ? "not " : e.op}` +
+          `${exprToShell(e.expr, lang, losses, true)}`;
+        return value ? text : `$[${text}]`;
+      }
       if (e.op === "!" && e.expr.kind === "binary")
         return `! ${exprToShell(e.expr, lang, losses)}`;
       return `${e.op}${exprToShell(e.expr, lang, losses)}`;
     case "call": {
+      if (lang === "oil" && e.callee.kind === "name" &&
+          e.callee.name === "len" && e.args[0]) {
+        const text = `len(${exprToShell(e.args[0], lang, losses, true)})`;
+        return value ? text : `$[${text}]`;
+      }
+      if (lang === "oil" && e.callee.kind === "member") {
+        const text = `${exprToShell(e.callee.object, lang, losses, true)}` +
+          `.${e.callee.name}(${e.args.map((a) =>
+            exprToShell(a, lang, losses, true)).join(", ")})`;
+        return value ? text : `$[${text}]`;
+      }
       if (e.callee.kind === "member") {
         const obj = e.callee.object, method = e.callee.name;
         if (obj.kind === "name" &&
@@ -5776,6 +6037,7 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
       }
       if (e.callee.kind === "name" && e.callee.name === "len" &&
           e.args[0]?.kind === "name") {
+        if (lang === "tcsh") return `$#${e.args[0].name}`;
         if (lang === "posix-shell") return `\${#${e.args[0].name}}`;
         losses.t1(`${lang}/len-form`,
           "len emitted as ${#name[@]} (array length form)");
@@ -5794,16 +6056,37 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
           : `\${${e.args[0].name}:${e.args[1].value}}`;
       }
       const callee = e.callee.kind === "name" ? e.callee.name : "cmd";
+      if (lang === "oil" && value && callee !== "print")
+        return `${callee}(${e.args.map((a) =>
+          exprToShell(a, lang, losses, true)).join(", ")})`;
+      if (lang === "oil" && argPos && callee !== "print")
+        return `$[${callee}(${e.args.map((a) =>
+          exprToShell(a, lang, losses, true)).join(", ")})]`;
       const cmd = `${callee === "print" ? "echo" : callee}` +
         (e.args.length ? " " + e.args.map((a) =>
-          exprToShell(a, lang, losses, true)).join(" ") : "");
+          exprToShell(a, lang, losses, lang !== "oil", true)).join(" ") : "");
       // value position: capture stdout (fn return = echo, see return stmt)
       return value && callee !== "print" ? `$(${cmd})` : cmd;
     }
     case "array":
+      if (lang === "oil")
+        return `[${e.items.map((x) =>
+          exprToShell(x, lang, losses, true)).join(", ")}]`;
       return e.items.map((x) => exprToShell(x, lang, losses)).join(" ");
     case "index": {
+      if (lang === "oil") {
+        const text = `${exprToShell(e.object, lang, losses, true)}` +
+          `[${exprToShell(e.index, lang, losses, true)}]`;
+        return value ? text : `$[${text}]`;
+      }
       if (e.object.kind === "name") {
+        if (lang === "tcsh") {
+          losses.t1("tcsh/index-base",
+            "0-based index emitted as tcsh 1-based subscript");
+          return e.index.kind === "int"
+            ? `$${e.object.name}[${e.index.value + 1}]`
+            : `$${e.object.name}[${exprToShell(e.index, lang, losses)}]`;
+        }
         const idx = e.index.kind === "string" ? e.index.value
           : e.index.kind === "int" ? String(e.index.value)
           : e.index.kind === "name" ? e.index.name : null;
@@ -5813,13 +6096,26 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
       return '""';
     }
     case "member":
+      if (lang === "oil") {
+        const text = ["length", "count", "size"].includes(e.name)
+          ? `len(${exprToShell(e.object, lang, losses, true)})`
+          : `${exprToShell(e.object, lang, losses, true)}.${e.name}`;
+        return value ? text : `$[${text}]`;
+      }
       if (["length", "count"].includes(e.name) && e.object.kind === "name")
-        return lang === "posix-shell"
+        return lang === "tcsh" ? `$#${e.object.name}`
+          : lang === "posix-shell"
           ? `\${#${e.object.name}}` : `\${#${e.object.name}[@]}`;
       losses.t2(`${lang}/expr`,
         "member access has no shell form; refused, not dropped to the object");
       return '""';
-    case "map": case "lambda": case "await": case "new":
+    case "map":
+      if (lang === "oil")
+        return `{${e.entries.map((en) =>
+          `${en.key.kind === "string" ? en.key.value : exprToShell(en.key, lang, losses, true)}: ${exprToShell(en.value, lang, losses, true)}`).join(", ")}}`;
+      losses.t2(`${lang}/expr`, "map expression has no shell form here");
+      return '""';
+    case "lambda": case "await": case "new":
       losses.t2(`${lang}/expr`, `${e.kind} expression has no shell form`);
       return '""';
     case "native":
@@ -5866,6 +6162,8 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
     }
     src = outLines.join("\n");
   }
+  // case fallthrough terminators would be eaten by ; splitting
+  src = src.replace(/;;&|;&/g, "; __case_fallthrough__");
   const ls = lines(src).flatMap(shellSegments);
   const decls: Decl[] = [];
   const top: Stmt[] = [];
@@ -5888,6 +6186,25 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
         continue;
       }
       let m: RegExpExecArray | null;
+      // oil: func name(args) { return expr } / try { ... }
+      if (lang === "oil" &&
+          (m = /^func\s+([\w-]+)\s*\(([^)]*)\)\s*\{\s*$/.exec(t))) {
+        const params: Param[] = m[2]!.split(",").map((x) => x.trim())
+          .filter(Boolean).map((x) => ({ name: x.split(/[\s:=]/)[0]! }));
+        const body = parseBlock([/^\}$/], new Set(params.map((x) => x.name)));
+        i++; // }
+        decls.push({ kind: "fn", name: m[1]!.replace(/-/g, "_"), params,
+          body, exported: true });
+        continue;
+      }
+      if (lang === "oil" && /^try\s*\{\s*$/.test(t)) {
+        const body = parseBlock([/^\}$/], knownLocal);
+        i++; // }
+        losses.t1("oil/try",
+          "YSH try lowered to try/catch; _error status not modelled");
+        out.push({ kind: "try", body, catchBody: [] });
+        continue;
+      }
       // oil: proc name (args) { ... } / proc name { ... }
       if (lang === "oil" &&
           (m = /^proc\s+([\w-]+)\s*(?:\(([^)]*)\))?\s*\{\s*$/.exec(t))) {
@@ -5925,7 +6242,9 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
       // while (cond) { }
       if (lang === "oil" &&
           (m = /^if\s+\((.+)\)\s*\{\s*$/.exec(t))) {
-        const cond = shellArithExpr(m[1]!);
+        let cond: Expr;
+        try { cond = oilExprExpr(m[1]!, losses); }
+        catch { cond = shellArithExpr(m[1]!); }
         const thenBody = parseBlock([/^\}/], knownLocal);
         let elseBody: Stmt[] | undefined;
         const stopLine = ls[i]?.trim() ?? "";
@@ -5950,17 +6269,29 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
           (m = /^for\s+(\w+)\s+in\s+(.+?)\s*\{\s*$/.exec(t))) {
         const body = parseBlock([/^\}$/], new Set([...knownLocal, m[1]!]));
         i++;
-        out.push({ kind: "forEach", name: m[1]!,
-          iter: { kind: "array", items: shellWords(m[2]!)
-            .map((w) => shellArgExpr(w, knownLocal, lang, losses)) },
-          body });
+        const iterText = m[2]!.trim();
+        let iter: Expr;
+        if (/^(\$|\[|\()/.test(iterText)) {
+          try {
+            iter = oilExprExpr(iterText.replace(/^\((.*)\)$/, "$1"), losses);
+          } catch {
+            iter = { kind: "array", items: shellWords(iterText)
+              .map((w) => shellArgExpr(w, knownLocal, lang, losses)) };
+          }
+        } else
+          iter = { kind: "array", items: shellWords(iterText)
+            .map((w) => shellArgExpr(w, knownLocal, lang, losses)) };
+        out.push({ kind: "forEach", name: m[1]!, iter, body });
         continue;
       }
       if (lang === "oil" &&
           (m = /^while\s+\((.+)\)\s*\{\s*$/.exec(t))) {
         const body = parseBlock([/^\}$/], knownLocal);
         i++;
-        out.push({ kind: "while", cond: shellArithExpr(m[1]!), body });
+        let cond: Expr;
+        try { cond = oilExprExpr(m[1]!, losses); }
+        catch { cond = shellArithExpr(m[1]!); }
+        out.push({ kind: "while", cond, body });
         continue;
       }
       // (( name op= expr )) / (( name++ )) arithmetic command (ksh/oil;
@@ -5975,6 +6306,57 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
         else
           out.push({ kind: "assign", target: { kind: "name", name },
             op: m[2]!, value: shellArithExpr(m[3]!) });
+        continue;
+      }
+      if ((m = /^for\s+\(\(([^;]*);([^;]*);([^\)]*)\)\)\s*(?:;\s*do)?\s*$/.exec(t))) {
+        if (lang === "posix-shell") {
+          losses.t2("posix-shell/for-c", "for (( )) has no POSIX sh form");
+          out.push({ kind: "native", source: t, lang });
+          parseBlock([/^done\b/], knownLocal);
+          i++;
+          continue;
+        }
+        if (ls[i]?.trim() === "do") i++;
+        const body = parseBlock([/^done\b/], knownLocal);
+        i++;
+        const arithStmt = (text: string): Stmt | undefined => {
+          const am = /^\s*([A-Za-z_]\w*)\s*(\+\+|--|\+=|-=|=)\s*(.*)$/
+            .exec(text);
+          if (!am) return undefined;
+          const wasKnown = knownLocal.has(am[1]!);
+          knownLocal.add(am[1]!);
+          if (am[2] === "++" || am[2] === "--")
+            return { kind: "assign",
+              target: { kind: "name", name: am[1]! },
+              op: am[2] === "++" ? "+=" : "-=",
+              value: { kind: "int", value: 1 } };
+          const value = shellArithExpr(am[3]!);
+          return am[2] === "=" && !wasKnown
+            ? { kind: "let", name: am[1]!, mutable: true, init: value }
+            : { kind: "assign", target: { kind: "name", name: am[1]! },
+                op: am[2]!, value };
+        };
+        out.push({ kind: "forC", init: arithStmt(m[1]!),
+          cond: m[2]!.trim() ? shellArithExpr(m[2]!) : undefined,
+          step: arithStmt(m[3]!), body });
+        continue;
+      }
+      if (/^\(\(.*\)\)$/.test(t) && !/^(if|while|until)\b/.test(t)) {
+        // standalone (( expr )) arithmetic command (assign forms above)
+        if (lang === "posix-shell") {
+          losses.t2("posix-shell/arith-command",
+            "(( )) arithmetic command has no POSIX sh form");
+          out.push({ kind: "native", source: t, lang });
+        } else {
+          try {
+            out.push({ kind: "expr",
+              expr: shellArithExpr(t.replace(/^\(\(|\)\)$/g, "")) });
+          } catch {
+            losses.t2(`${lang}/arith-command`,
+              `(( )) outside arithmetic subset: ${t.slice(0, 60)}`);
+            out.push({ kind: "native", source: t, lang });
+          }
+        }
         continue;
       }
       if ((m = /^if\s+(.+?)(?:;\s*then|\s+then)?\s*$/.exec(t)) &&
@@ -6032,42 +6414,63 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
       if ((m = /^case\s+(.+?)\s+in\s*$/.exec(t))) {
         const subject = shellArgExpr(
           shellWords(m[1]!)[0] ?? m[1]!, knownLocal, lang, losses);
-        const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
-        const patRe = /^\(?([\w*?'"|.\-/]+)\)\s*(.*)$/;
+        const cases: { conds: Expr[] | null; body: Stmt[] }[] = [];
+        const patRe = /^\(?((?:"[^"]*"|'[^']*'|[\w*?|.\-\[\]])+)\s*\)\s*(.*)$/;
         while (i < ls.length) {
           const head = ls[i]!.trim();
           if (!head || head === ";;") { i++; continue; }
           if (/^esac\b/.test(head)) { i++; break; }
+          if (head === "__case_fallthrough__") {
+            losses.t2(`${lang}/case-fallthrough`,
+              "case ;& fallthrough is native-only in this subset");
+            i++;
+            continue;
+          }
           const pm = patRe.exec(head);
           if (!pm) { i++; continue; }
           i++;
           if (pm[2] && pm[2] !== ";;") ls.splice(i, 0, pm[2]);
           const body = parseBlock(
-            [/^esac\b/, /^\(?[\w*?'"|.\-/]+\)(\s|$)/], knownLocal);
+            [/^esac\b/, /^__case_fallthrough__$/,
+             /^\(?((?:"[^"]*"|'[^']*'|[\w*?|.\-\[\]])+)\s*\)(\s|$)/], knownLocal);
           const pats = pm[1]!.split("|").map((x) =>
             x.replace(/^['"]|['"]$/g, ""));
           const isDefault = pats.includes("*");
-          const values: Expr[] = [];
+          const conds: Expr[] = [];
           for (const pat of pats) {
             if (pat === "*") continue;
-            if (/[*?\[]/.test(pat))
-              losses.t2(`${lang}/case-glob`,
-                `case glob pattern ${pat} is native-only in this subset`);
-            else values.push(/^-?\d+$/.test(pat)
-              ? { kind: "int", value: parseInt(pat, 10) }
-              : { kind: "string", value: pat });
+            if (/[*?\[]/.test(pat)) {
+              const core = pat.replace(/^\*/, "").replace(/\*$/, "");
+              const method = pat.startsWith("*") && pat.endsWith("*") &&
+                    pat.length > 1 ? "contains"
+                : pat.endsWith("*") ? "startsWith"
+                : pat.startsWith("*") ? "endsWith" : null;
+              if (method && !/[*?[\]]/.test(core)) {
+                losses.t1(`${lang}/case-glob`,
+                  `case glob pattern ${pat} lowered to ${method}()`);
+                conds.push({ kind: "call",
+                  callee: { kind: "member", object: subject, name: method },
+                  args: [{ kind: "string", value: core }] });
+              } else {
+                losses.t2(`${lang}/case-glob`,
+                  `case glob pattern ${pat} is native-only in this subset`);
+                conds.push({ kind: "bool", value: false });
+              }
+            } else
+              conds.push({ kind: "binary", op: "==", left: subject,
+                right: /^-?\d+$/.test(pat)
+                  ? { kind: "int", value: parseInt(pat, 10) }
+                  : { kind: "string", value: pat } });
           }
-          cases.push({ values: isDefault ? null : values, body });
+          cases.push({ conds: isDefault ? null : conds, body });
         }
         losses.t1(`${lang}/case`, "case/esac lowered to an if/else chain");
         let chain: Stmt[] | undefined =
-          cases.find((c) => c.values === null)?.body;
+          cases.find((c) => c.conds === null)?.body;
         for (let ci = cases.length - 1; ci >= 0; ci--) {
           const c = cases[ci]!;
-          if (c.values === null) continue;
-          const cond: Expr = c.values.length ? c.values
-            .map((v): Expr => ({ kind: "binary", op: "==",
-              left: subject, right: v }))
+          if (c.conds === null) continue;
+          const cond: Expr = c.conds.length ? c.conds
             .reduce((a, b): Expr => ({ kind: "binary", op: "||",
               left: a, right: b }))
             : { kind: "bool", value: false };
@@ -6102,6 +6505,94 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
         losses.t2(`${lang}/${kw}`,
           `${kw} is native-only in this subset`);
         out.push({ kind: "native", source: t, lang });
+        if (kw === "select") {
+          parseBlock([/^done\b/], knownLocal);
+          i++;
+        }
+        continue;
+      }
+      if (/^nameref\b/.test(t) || /^(typeset|declare)\s+-n\b/.test(t)) {
+        losses.t2(`${lang}/nameref`,
+          "nameref aliasing is native-only in this subset");
+        out.push({ kind: "native", source: t, lang });
+        continue;
+      }
+      if (lang === "ksh" && /^print(\s|$)/.test(t)) {
+        const words = shellWords(t).slice(1);
+        let k = 0;
+        while (k < words.length &&
+            ["-n", "-r", "-R", "--"].includes(words[k]!)) k++;
+        if (k) losses.t1("ksh/print",
+          "print flags (-n/-r/--) dropped; lowered to print");
+        out.push({ kind: "expr", expr: { kind: "call",
+          callee: { kind: "name", name: "print" },
+          args: words.slice(k).map((w) =>
+            shellArgExpr(w, knownLocal, lang, losses)) } });
+        continue;
+      }
+      // decl without value: export PATH / local x / typeset -A m / readonly x
+      if ((m = /^(export|local|readonly|typeset|declare|integer)((?:\s+-\w+)*)\s+([A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*)$/.exec(t))) {
+        const kw = m[1]!;
+        const flags = m[2]!;
+        for (const name of m[3]!.split(/\s+/)) {
+          if (kw === "export" || kw === "readonly") {
+            losses.t1(`${lang}/${kw}`,
+              `${kw} ${name} dropped; environment/readonly state not modelled`);
+            knownLocal.add(name);
+          } else {
+            losses.t1(`${lang}/declare`,
+              `${kw}${flags} ${name} lowered to a plain variable`);
+            const init: Expr = flags.includes("A")
+              ? { kind: "map", entries: [] }
+              : flags.includes("a") ? { kind: "array", items: [] }
+              : kw === "integer" || flags.includes("i")
+                ? { kind: "int", value: 0 }
+                : { kind: "string", value: "" };
+            const isNew = !knownLocal.has(name);
+            knownLocal.add(name);
+            out.push(isNew
+              ? { kind: "let", name, mutable: true, init }
+              : { kind: "assign", target: { kind: "name", name },
+                  op: "=", value: init });
+          }
+        }
+        continue;
+      }
+      // index assignment m[a]=1 / xs[0]=x ; array append xs+=(a b)
+      if ((m = /^([A-Za-z_]\w*)\[([^\]]+)\](\+?=)(.*)$/.exec(t))) {
+        if (lang === "posix-shell") {
+          losses.t2("posix-shell/array",
+            "index assignment has no POSIX sh form");
+          out.push({ kind: "native", source: t, lang });
+          continue;
+        }
+        knownLocal.add(m[1]!);
+        const key = m[2]!;
+        const index: Expr = /^-?\d+$/.test(key)
+          ? { kind: "int", value: parseInt(key, 10) }
+          : key.startsWith("$")
+            ? shellArgExpr(key, knownLocal, lang, losses)
+            : { kind: "string", value: key.replace(/^['"]|['"]$/g, "") };
+        out.push({ kind: "assign",
+          target: { kind: "index",
+            object: { kind: "name", name: m[1]! }, index },
+          op: m[3]!,
+          value: shellValueExpr(m[4]!.trim(), lang, knownLocal, losses) });
+        continue;
+      }
+      if ((m = /^([A-Za-z_]\w*)\+=\((.*)\)$/.exec(t))) {
+        if (lang === "posix-shell") {
+          losses.t2("posix-shell/array",
+            "array append has no POSIX sh form");
+          out.push({ kind: "native", source: t, lang });
+          continue;
+        }
+        knownLocal.add(m[1]!);
+        for (const w of shellWords(m[2]!))
+          out.push({ kind: "expr", expr: { kind: "call",
+            callee: { kind: "member",
+              object: { kind: "name", name: m[1]! }, name: "push" },
+            args: [shellArgExpr(w, knownLocal, lang, losses)] } });
         continue;
       }
       // set -e / set -o pipefail: fail-fast flags, dropped but named T1
@@ -6138,7 +6629,7 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
       }
       // assignments: NAME=value / export NAME=value / local NAME=value /
       // typeset|integer|declare NAME=value / oil var|const|setvar
-      if ((m = /^(export\s+|local\s+|readonly\s+|typeset\s+(?:-\w+\s+)?|integer\s+|declare\s+(?:-\w+\s+)?)?([A-Za-z_]\w*)(\+?=)(.*)$/.exec(t)) ||
+      if ((m = /^((?:export|local|readonly|typeset|declare|integer)(?:\s+-\w+)*\s+)?([A-Za-z_]\w*)(\+?=)(.*)$/.exec(t)) ||
           (lang === "oil" &&
            (m = /^(var|const|setvar)\s+([A-Za-z_]\w*)\s*(\+?=)\s*(.*)$/.exec(t)))) {
         const prefix = (m[1] ?? "").trim();
@@ -6158,7 +6649,7 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
           ls.splice(i, 0, `${prefix} ${multi[2]}`);
           // fall through with only the first assignment
           t = `${prefix} ${name}${m[3]}${multi[1]}`;
-          m = /^(export\s+|local\s+|readonly\s+|typeset\s+(?:-\w+\s+)?|integer\s+|declare\s+(?:-\w+\s+)?)?([A-Za-z_]\w*)(\+?=)(.*)$/.exec(t)!;
+          m = /^((?:export|local|readonly|typeset|declare|integer)(?:\s+-\w+)*\s+)?([A-Za-z_]\w*)(\+?=)(.*)$/.exec(t)!;
         }
         const rawNow = m[4]!.trim();
         if (rawNow.startsWith("(")) {
@@ -6169,6 +6660,32 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
             continue;
           }
           const inner = rawNow.replace(/^\(|\)$/g, "").trim();
+          if (/-[A-Za-z]*A/.test(prefix)) {
+            // typeset -A m=([a]=1 [b]=2) or ksh pairs m=(a 1 b 2)
+            const words = inner ? shellWords(inner) : [];
+            const entries: { key: Expr; value: Expr }[] = [];
+            if (words.some((w) => /^\[[^\]]+\]=/.test(w))) {
+              for (const w of words) {
+                const em = /^\[([^\]]+)\]=(.*)$/.exec(w);
+                if (em) entries.push({
+                  key: { kind: "string",
+                    value: em[1]!.replace(/^['"]|['"]$/g, "") },
+                  value: shellArgExpr(em[2]!, knownLocal, lang, losses) });
+              }
+            } else
+              for (let e = 0; e + 1 < words.length; e += 2)
+                entries.push({
+                  key: { kind: "string", value: words[e]! },
+                  value: shellArgExpr(words[e + 1]!, knownLocal, lang, losses) });
+            const wasKnownMap = knownLocal.has(name);
+            knownLocal.add(name);
+            out.push(!wasKnownMap
+              ? { kind: "let", name, mutable: true,
+                  init: { kind: "map", entries } }
+              : { kind: "assign", target: { kind: "name", name }, op: "=",
+                  value: { kind: "map", entries } });
+            continue;
+          }
           const items = inner ? shellWords(inner)
             .map((w) => shellArgExpr(w, knownLocal, lang, losses)) : [];
           const wasKnown = knownLocal.has(name);
@@ -6203,9 +6720,19 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
         continue;
       }
       if ((m = /^return(?:\s+(.*))?$/.exec(t))) {
-        out.push({ kind: "return",
-          ...(m[1] ? { value: shellArgExpr(shellWords(m[1])[0] ?? m[1],
-            knownLocal, lang, losses) } : {}) });
+        let value: Expr | undefined;
+        if (m[1]) {
+          if (lang === "oil") {
+            try { value = oilExprExpr(m[1].trim(), losses); }
+            catch {
+              value = shellArgExpr(shellWords(m[1])[0] ?? m[1],
+                knownLocal, lang, losses);
+            }
+          } else
+            value = shellArgExpr(shellWords(m[1])[0] ?? m[1],
+              knownLocal, lang, losses);
+        }
+        out.push({ kind: "return", ...(value ? { value } : {}) });
         continue;
       }
       if (t === "break" || t === "continue") {
@@ -6225,6 +6752,23 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
 function shellCond(src: string, lang: string, known: Set<string>,
   losses: Losses): Expr {
   const trimmed = src.trim();
+  // (( arith )) condition (ksh/oil; POSIX sh has no (( )))
+  {
+    const am = /^\(\((.*)\)\)$/.exec(trimmed);
+    if (am) {
+      if (lang === "posix-shell") {
+        losses.t2("posix-shell/arith-command",
+          "(( )) arithmetic command has no POSIX sh form");
+        return { kind: "bool", value: true };
+      }
+      try { return shellArithExpr(am[1]!); }
+      catch {
+        losses.t2(`${lang}/condition`,
+          `(( ${am[1]} )) outside arithmetic subset`);
+        return { kind: "bool", value: true };
+      }
+    }
+  }
   // top-level && / || between tests/commands
   for (const op of ["&&", "||"]) {
     const idx = trimmed.indexOf(` ${op} `);
@@ -6248,10 +6792,29 @@ function shellCond(src: string, lang: string, known: Set<string>,
       `test -${m[1]} (file/variable state) is native-only in this subset`);
     return shellArgExpr(shellWords(m[2]!)[0] ?? m[2]!, known, lang, losses);
   }
-  if ((m = /^(.+?)\s+(-eq|-ne|-lt|-le|-gt|-ge|=|==|!=)\s+(.+)$/.exec(inner))) {
+  if ((m = /^(.+?)\s+(=~|!~)\s+(.+)$/.exec(inner))) {
+    const left = shellArgExpr(shellWords(m[1]!)[0] ?? m[1]!, known, lang, losses);
+    const pat = (shellWords(m[3]!)[0] ?? m[3]!).replace(/^['"]|['"]$/g, "");
+    const core = pat.replace(/^\*/, "").replace(/\*$/, "");
+    const method = pat.startsWith("*") && pat.endsWith("*") && pat.length > 1
+        ? "contains"
+      : pat.endsWith("*") ? "startsWith"
+      : pat.startsWith("*") ? "endsWith" : null;
+    if (method && !/[*?[\]\\^$+()|]/.test(core)) {
+      losses.t1(`${lang}/glob-match`, `=~ glob ${pat} lowered to ${method}()`);
+      const pred: Expr = { kind: "call",
+        callee: { kind: "member", object: left, name: method },
+        args: [{ kind: "string", value: core }] };
+      return m[2] === "!~" ? { kind: "unary", op: "!", expr: pred } : pred;
+    }
+    losses.t2(`${lang}/glob-match`,
+      `=~ pattern ${pat} is native-only in this subset`);
+    return left;
+  }
+  if ((m = /^(.+?)\s+(-eq|-ne|-lt|-le|-gt|-ge|=|==|!=|<=|>=|<|>)\s+(.+)$/.exec(inner))) {
     const ops: Record<string, string> = { "-eq": "==", "-ne": "!=",
       "-lt": "<", "-le": "<=", "-gt": ">", "-ge": ">=", "=": "==",
-      "==": "==", "!=": "!=" };
+      "==": "==", "!=": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">=" };
     const left = shellArgExpr(shellWords(m[1]!)[0] ?? m[1]!, known, lang, losses);
     const rhsWord = shellWords(m[3]!)[0] ?? m[3]!;
     // glob RHS in [[ == pat ]] / [ = pat ]
@@ -6308,6 +6871,10 @@ function emitPosixFamily(decls: Decl[], lang: string,
     switch (s.kind) {
       case "comment": return [`${pad}# ${s.text}`];
       case "let":
+        if (s.init?.kind === "map" && lang === "ksh")
+          return [`${pad}typeset -A ${s.name}=(` +
+            s.init.entries.map((en) =>
+              `[${en.key.kind === "string" ? en.key.value : exprToShell(en.key, lang, losses)}]=${exprToShell(en.value, lang, losses, true)}`).join(" ") + ")"];
         if (s.init?.kind === "array" && lang !== "oil") {
           if (lang === "posix-shell") {
             losses.t2(`${lang}/array`,
@@ -6317,13 +6884,29 @@ function emitPosixFamily(decls: Decl[], lang: string,
           return [`${pad}${s.name}=(${s.init.items
             .map((x) => exprToShell(x, lang, losses)).join(" ")})`];
         }
-        if (lang !== "oil" && !s.mutable)
-          losses.t1(`${lang}/readonly`,
-            `const ${s.name} emitted as a plain assignment; ${lang} readonly is not enforced here`);
         return [lang === "oil"
-          ? `${pad}${s.mutable ? "var" : "const"} ${s.name} = ${s.init ? exprToShell(s.init, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1") : '""'}`
-          : `${pad}${s.name}=${s.init ? exprToShell(s.init, lang, losses, true) : '""'}`];
+          ? `${pad}${s.mutable ? "var" : "const"} ${s.name} = ${s.init ? exprToShell(s.init, lang, losses, true) : '""'}`
+          : `${pad}${s.mutable ? "" : "readonly "}${s.name}=${s.init ? exprToShell(s.init, lang, losses, true) : '""'}`];
       case "assign": {
+        if (s.target.kind === "index") {
+          const t = s.target;
+          if (lang === "posix-shell") {
+            losses.t2("posix-shell/array",
+              "index assignment has no POSIX sh form");
+            return [`${pad}# slop T2 array`];
+          }
+          if (t.object.kind === "name") {
+            const key = t.index.kind === "string" ? t.index.value
+              : t.index.kind === "int" ? String(t.index.value)
+              : exprToShell(t.index, lang, losses);
+            return [lang === "oil"
+              ? `${pad}setvar ${t.object.name}[${exprToShell(t.index, lang, losses, true)}] = ${exprToShell(s.value, lang, losses, true)}`
+              : `${pad}${t.object.name}[${key}]${s.op}${exprToShell(s.value, lang, losses, true)}`];
+          }
+          losses.t2(`${lang}/assign`,
+            "nested index assignment has no shell form in this subset");
+          return [`${pad}# slop T2 assign`];
+        }
         const target = s.target.kind === "name" ? s.target.name : "x";
         if (s.op !== "=") {
           losses.t1(`${lang}/compound-assign`,
@@ -6335,10 +6918,12 @@ function emitPosixFamily(decls: Decl[], lang: string,
             `${exprToShell(s.value, lang, losses).replace(/^\$([A-Za-z_])/, "$1")} ))`];
         }
         return [lang === "oil"
-          ? `${pad}setvar ${target} = ${exprToShell(s.value, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")}`
+          ? `${pad}setvar ${target} = ${exprToShell(s.value, lang, losses, true)}`
           : `${pad}${target}=${exprToShell(s.value, lang, losses, true)}`];
       }
       case "return":
+        if (lang === "oil")
+          return [`${pad}return${s.value ? " " + exprToShell(s.value, lang, losses, true) : ""}`];
         // shell return is an exit status; value returns via stdout capture
         return s.value
           ? [`${pad}echo ${exprToShell(s.value, lang, losses, true)}`,
@@ -6363,11 +6948,8 @@ function emitPosixFamily(decls: Decl[], lang: string,
         return [`${pad}${exprToShell(s.expr, lang, losses)}`];
       case "if": {
         if (lang === "oil") {
-          const oc = (e: Expr): string => e.kind === "binary"
-            ? `${oc(e.left)} ${e.op} ${oc(e.right)}`
-            : e.kind === "name" ? e.name
-            : e.kind === "string" ? JSON.stringify(e.value)
-            : exprToShell(e, lang, losses, true);
+          const oc = (e: Expr): string =>
+            exprToShell(e, lang, losses, true);
           return [`${pad}if (${oc(s.cond)}) {`,
             ...s.then.flatMap((x) => stmt(x, depth + 1)),
             ...(s.else?.length
@@ -6385,18 +6967,21 @@ function emitPosixFamily(decls: Decl[], lang: string,
           `${pad}fi`];
       }
       case "while":
-        if (lang === "oil" && s.cond.kind === "binary")
-          return [`${pad}while (${s.cond.left.kind === "name" ? s.cond.left.name : exprToShell(s.cond.left, lang, losses, true)} ${s.cond.op} ${exprToShell(s.cond.right, lang, losses, true).replace(/^\$/, "")}) {`,
+        if (lang === "oil")
+          return [`${pad}while (${exprToShell(s.cond, lang, losses, true)}) {`,
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
         return [`${pad}while ${condStr(s.cond)}; do`,
           ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}done`];
       // (binary conds render as [ a -lt b ] via exprToShell)
       case "forEach": {
+        if (s.keyName)
+          losses.t1(`${lang}/foreach-key`,
+            "forEach key/index binding dropped; shell iterates values");
         const iter = s.iter.kind === "array"
           ? s.iter.items.map((x) => exprToShell(x, lang, losses)).join(" ")
           : exprToShell(s.iter, lang, losses);
         if (lang === "oil")
-          return [`${pad}for ${s.name} in ${iter} {`,
+          return [`${pad}for ${s.name} in ${s.iter.kind === "array" ? iter : `(${exprToShell(s.iter, lang, losses, true)})`} {`,
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
         return [`${pad}for ${s.name} in ${iter}; do`,
           ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}done`];
@@ -6412,12 +6997,48 @@ function emitPosixFamily(decls: Decl[], lang: string,
             body: [...s.body, { kind: "assign",
               target: { kind: "name", name: s.name }, op: "+=",
               value: { kind: "int", value: 1 } }] }, depth)];
-      case "forC":
-        losses.t2(`${lang}/for-c`, "C-style for loop has no POSIX shell form");
-        return [`${pad}# slop T2 forC`];
-      case "try": case "throw":
-        losses.t2(`${lang}/${s.kind}`, `${s.kind} has no shell form`);
-        return [`${pad}# slop T2 ${s.kind}`];
+      case "forC": {
+        if (lang === "posix-shell") {
+          losses.t2(`${lang}/for-c`, "C-style for loop has no POSIX shell form");
+          return [`${pad}# slop T2 forC`];
+        }
+        const arith = (x?: Stmt): string => {
+          if (!x) return "";
+          if (x.kind === "let")
+            return `${x.name} = ${x.init ? exprToShell(x.init, lang, losses, true).replace(/^\$/, "") : "0"}`;
+          if (x.kind === "assign" && x.target.kind === "name")
+            return x.op === "="
+              ? `${x.target.name} = ${exprToShell(x.value, lang, losses, true).replace(/^\$/, "")}`
+              : `${x.target.name} ${x.op} ${exprToShell(x.value, lang, losses, true).replace(/^\$/, "")}`;
+          losses.t2(`${lang}/for-c`, "for init/step outside arithmetic subset");
+          return "";
+        };
+        const condArith = (e: Expr): string => e.kind === "binary"
+          ? `${condArith(e.left)} ${e.op} ${condArith(e.right)}`
+          : e.kind === "unary" ? `${e.op}${condArith(e.expr)}`
+          : exprToShell(e, lang, losses, true).replace(/\$/g, "");
+        const cond = s.cond ? condArith(s.cond) : "1";
+        if (lang === "oil") {
+          losses.t1("oil/for-c", "C-style for bridged as YSH for (init; cond; step)");
+          return [`${pad}for (${arith(s.init)}; ${cond}; ${arith(s.step)}) {`,
+            ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
+        }
+        return [`${pad}for (( ${arith(s.init)}; ${cond}; ${arith(s.step)} )); do`,
+          ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}done`];
+      }
+      case "try":
+        if (lang === "oil") {
+          if (s.catchBody?.length || s.finallyBody?.length)
+            losses.t2("oil/try",
+              "YSH try has no catch/finally block in this subset; error is in _error");
+          return [`${pad}try {`,
+            ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
+        }
+        losses.t2(`${lang}/try`, "try has no shell form");
+        return [`${pad}# slop T2 try`];
+      case "throw":
+        losses.t2(`${lang}/throw`, "throw has no shell form");
+        return [`${pad}# slop T2 throw`];
       case "native":
         if (s.lang === lang) return s.source.split("\n").map((l) => pad + l);
         losses.t2(`native/${s.lang}`,
@@ -6442,11 +7063,27 @@ function emitPosixFamily(decls: Decl[], lang: string,
         if (d.params.length && lang !== "oil")
           losses.t1(`${lang}/params`,
             `parameters of ${d.name} are positional ($1..) in ${lang}`);
-        if (lang === "oil")
-          out.push(`proc ${d.name}` +
-            (d.params.length
-              ? ` (${d.params.map((x) => x.name).join(", ")})` : "") + " {",
+        if (lang === "oil") {
+          if (d.typeParams?.length)
+            losses.t1("oil/generics", "generic type parameters erased");
+          if (d.async)
+            losses.t2("oil/async", "async func has no YSH form in this subset");
+          const returnsValue = (ss: Stmt[]): boolean => ss.some((x) =>
+            (x.kind === "return" && x.value !== undefined &&
+              x.value.kind !== "int") ||
+            (x.kind === "if" && (returnsValue(x.then) ||
+              returnsValue(x.else ?? []))) ||
+            ((x.kind === "while" || x.kind === "forEach" ||
+              x.kind === "forRange" || x.kind === "forC") &&
+              returnsValue(x.body)));
+          const isFunc = returnsValue(d.body);
+          out.push(isFunc
+            ? `func ${d.name}(${d.params.map((x) => x.name).join(", ")}) {`
+            : `proc ${d.name}` +
+              (d.params.length
+                ? ` (${d.params.map((x) => x.name).join(", ")})` : "") + " {",
             ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
+        }
         else
           out.push(`${d.name}() {`,
             ...d.params.map((p, idx) => `  local ${p.name}="$${idx + 1}"`),
@@ -6493,9 +7130,10 @@ export const tcsh = declPreset("lang/tcsh", "tcsh", ["tcsh", "csh"],
     const decls: Decl[] = [];
     const known = new Set<string>();
     let i = 0;
-    const parseBlock = (stop: RegExp[]): Stmt[] => {
+    const parseBlock = (stop: RegExp[], limit = Infinity): Stmt[] => {
       const out: Stmt[] = [];
       while (i < ls.length) {
+        if (out.length >= limit) return out;
         const t = ls[i]!.trim();
         if (stop.some((re) => re.test(t))) return out;
         i++;
@@ -6505,15 +7143,33 @@ export const tcsh = declPreset("lang/tcsh", "tcsh", ["tcsh", "csh"],
           continue;
         }
         let m: RegExpExecArray | null;
-        if ((m = /^set\s+(\w+)\s*=\s*(.*)$/.exec(t)) ||
-            (m = /^setenv\s+(\w+)\s+(.*)$/.exec(t))) {
-          if (m[2]!.trim().startsWith("(")) {
-            losses.t2("tcsh/list", `word list ${m[1]} = (...) is native-only`);
-            out.push({ kind: "native", source: t, lang: "tcsh" });
-            continue;
+        const tcshCond = (text: string): Expr => {
+          const trimmed = text.trim();
+          const defined = /^(!\s*)?\$\?([A-Za-z_]\w*)$/.exec(trimmed);
+          if (defined) {
+            losses.t1("tcsh/defined", "$?name lowered to a null check");
+            const pred: Expr = { kind: "binary", op: "!=",
+              left: { kind: "name", name: defined[2]! },
+              right: { kind: "null" } };
+            return defined[1] ? { kind: "unary", op: "!", expr: pred } : pred;
           }
-          const value = shellArgExpr(
-            shellWords(m[2]!.trim())[0] ?? m[2]!.trim(), known);
+          return shellCond(trimmed, "tcsh", known, losses);
+        };
+        if ((m = /^set\s+(\w+)\s*=\s*(.*)$/.exec(t)) ||
+            (m = /^setenv\s+(\w+)\s+(.*)$/.exec(t)) ||
+            (m = /^set\s+(\w+)\s*$/.exec(t))) {
+          const rawVal = (m[2] ?? "").trim();
+          let value: Expr;
+          if (rawVal.startsWith("(") && rawVal.endsWith(")")) {
+            losses.t1("tcsh/list",
+              "word list lowered to an array (1-based subscripts adjusted)");
+            value = { kind: "array",
+              items: shellWords(rawVal.slice(1, -1))
+                .map((w) => shellArgExpr(w, known, "tcsh", losses)) };
+          } else if (!rawVal) value = { kind: "string", value: "" };
+          else
+            value = shellArgExpr(shellWords(rawVal)[0] ?? rawVal,
+              known, "tcsh", losses);
           const isNew = !known.has(m[1]!);
           known.add(m[1]!);
           out.push(isNew
@@ -6522,51 +7178,185 @@ export const tcsh = declPreset("lang/tcsh", "tcsh", ["tcsh", "csh"],
                 op: "=", value });
           continue;
         }
+        if ((m = /^(?:unset|unsetenv)\s+(\w+)\s*$/.exec(t))) {
+          losses.t1("tcsh/unset",
+            "unset lowered to assigning null (definedness not modelled)");
+          out.push({ kind: "assign",
+            target: { kind: "name", name: m[1]! }, op: "=",
+            value: { kind: "null" } });
+          continue;
+        }
         if ((m = /^foreach\s+(\w+)\s*\(([^)]*)\)/.exec(t))) {
           const body = parseBlock([/^end\b/]);
           i++;
-          out.push({ kind: "forEach", name: m[1]!,
-            iter: { kind: "array", items: shellWords(m[2]!)
-              .map((w) => shellArgExpr(w, known)) },
-            body });
+          const words = shellWords(m[2]!);
+          const iter: Expr = words.length === 1 && words[0]!.startsWith("$")
+            ? shellArgExpr(words[0]!, known, "tcsh", losses)
+            : { kind: "array", items: words
+                .map((w) => shellArgExpr(w, known, "tcsh", losses)) };
+          known.add(m[1]!);
+          out.push({ kind: "forEach", name: m[1]!, iter, body });
           continue;
         }
         if ((m = /^if\s*\((.+)\)\s*then\s*$/.exec(t))) {
+          const cond = tcshCond(m[1]!);
           const thenBody = parseBlock([/^else\b/, /^endif\b/]);
           let elseBody: Stmt[] | undefined;
-          if (/^else\b/.test(ls[i]?.trim() ?? "")) {
+          const elseLine = ls[i]?.trim() ?? "";
+          const elseIf = /^else\s+if\s*\((.+)\)\s*then\s*$/.exec(elseLine);
+          if (elseIf) {
+            ls[i] = `if (${elseIf[1]}) then`;
+            losses.t1("tcsh/else-if", "else if chain lowered to nested if");
+            elseBody = parseBlock([], 1);
+            // nested if consumed the shared endif
+            out.push({ kind: "if", cond, then: thenBody,
+              ...(elseBody.length ? { else: elseBody } : {}) });
+            continue;
+          }
+          if (/^else\b/.test(elseLine)) {
             i++;
             elseBody = parseBlock([/^endif\b/]);
           }
           i++;
-          out.push({ kind: "if",
-            cond: shellCond(m[1]!, "tcsh", known, losses),
-            then: thenBody,
+          out.push({ kind: "if", cond, then: thenBody,
             ...(elseBody?.length ? { else: elseBody } : {}) });
+          continue;
+        }
+        if ((m = /^if\s*\((.+)\)\s+(.+)$/.exec(t))) {
+          // single-line: if ($x == 1) echo one
+          const saved = ls.splice(0, ls.length);
+          const savedI = i;
+          ls.splice(0, ls.length, m[2]!);
+          i = 0;
+          const body = parseBlock([]);
+          ls.splice(0, ls.length, ...saved);
+          i = savedI;
+          out.push({ kind: "if", cond: tcshCond(m[1]!), then: body });
           continue;
         }
         if ((m = /^while\s*\((.+)\)\s*$/.exec(t))) {
           const body = parseBlock([/^end\b/]);
           i++;
-          out.push({ kind: "while",
-            cond: shellCond(m[1]!, "tcsh", known, losses), body });
+          out.push({ kind: "while", cond: tcshCond(m[1]!), body });
           continue;
         }
-        if (/^(alias|switch|goto|onintr)\b/.test(t)) {
-          losses.t2(`tcsh/${t.split(/\s/)[0]}`,
-            `${t.split(/\s/)[0]} is native-only in this subset`);
+        if ((m = /^switch\s*\(\s*(\$\w+|\w+)\s*\)\s*$/.exec(t))) {
+          const subject = shellArgExpr(
+            m[1]!.startsWith("$") ? m[1]! : "$" + m[1]!,
+            known, "tcsh", losses);
+          const cases: { cond: Expr | null; body: Stmt[] }[] = [];
+          while (i < ls.length) {
+            const head = ls[i]!.trim();
+            if (/^endsw\b/.test(head)) { i++; break; }
+            const cm = /^(?:case\s+(.+):|default\s*:)\s*$/.exec(head);
+            if (!cm) { i++; continue; }
+            i++;
+            const body = parseBlock(
+              [/^case\b/, /^default\b/, /^endsw\b/, /^breaksw\b/]);
+            if (/^breaksw\b/.test(ls[i]?.trim() ?? "")) i++;
+            const pat = cm[1]?.replace(/^['"]|['"]$/g, "");
+            let cond: Expr | null = null;
+            if (pat !== undefined) {
+              if (/[*?\[]/.test(pat)) {
+                const core = pat.replace(/^\*/, "").replace(/\*$/, "");
+                const method = pat.startsWith("*") && pat.endsWith("*") &&
+                      pat.length > 1 ? "contains"
+                  : pat.endsWith("*") ? "startsWith"
+                  : pat.startsWith("*") ? "endsWith" : null;
+                if (method && !/[*?[\]]/.test(core)) {
+                  losses.t1("tcsh/switch-glob",
+                    `switch glob pattern ${pat} lowered to ${method}()`);
+                  cond = { kind: "call",
+                    callee: { kind: "member", object: subject, name: method },
+                    args: [{ kind: "string", value: core }] };
+                } else {
+                  losses.t2("tcsh/switch-glob",
+                    `switch glob pattern ${pat} is native-only`);
+                  cond = { kind: "bool", value: false };
+                }
+              } else
+                cond = { kind: "binary", op: "==", left: subject,
+                  right: { kind: "string", value: pat } };
+            }
+            cases.push({ cond, body });
+          }
+          losses.t1("tcsh/switch", "switch/endsw lowered to an if/else chain");
+          let chain: Stmt[] | undefined =
+            cases.find((c) => c.cond === null)?.body;
+          for (let ci = cases.length - 1; ci >= 0; ci--) {
+            const c = cases[ci]!;
+            if (c.cond === null) continue;
+            chain = [{ kind: "if", cond: c.cond, then: c.body, else: chain }];
+          }
+          out.push(...(chain ?? []));
+          continue;
+        }
+        if ((m = /^repeat\s+(\d+)\s+(.+)$/.exec(t))) {
+          const saved = ls.splice(0, ls.length);
+          const savedI = i;
+          ls.splice(0, ls.length, m[2]!);
+          i = 0;
+          const body = parseBlock([]);
+          ls.splice(0, ls.length, ...saved);
+          i = savedI;
+          losses.t1("tcsh/repeat", "repeat lowered to a range loop");
+          out.push({ kind: "forRange", name: "i",
+            from: { kind: "int", value: 0 },
+            to: { kind: "int", value: parseInt(m[1]!, 10) },
+            body });
+          continue;
+        }
+        if (/^(alias|goto|onintr)\b/.test(t) || /^[A-Za-z_]\w*:\s*$/.test(t)) {
+          const kw = /^[A-Za-z_]\w*:\s*$/.test(t)
+            ? "goto" : t.split(/\s/)[0]!;
+          losses.t2(`tcsh/${kw}`,
+            `${kw} is native-only in this subset`);
           out.push({ kind: "native", source: t, lang: "tcsh" });
           continue;
         }
+        if (t === "break" || t === "breaksw") {
+          out.push({ kind: "break" });
+          continue;
+        }
+        if (t === "continue") {
+          out.push({ kind: "continue" });
+          continue;
+        }
+        if ((m = /^exit(?:\s+(\d+))?\s*$/.exec(t))) {
+          out.push({ kind: "return",
+            ...(m[1] ? { value: { kind: "int",
+              value: parseInt(m[1], 10) } as Expr } : {}) });
+          continue;
+        }
         if (t.startsWith("@")) {
-          losses.t1("tcsh/arithmetic", "@ arithmetic kept as assignment text");
-          const am = /^@\s*(\w+)\s*=\s*(.+)$/.exec(t);
+          const am = /^@\s*(\w+)\s*(\+\+|--|\+=|-=|=)\s*(.*)$/.exec(t);
           if (am) {
-            out.push({ kind: "assign",
-              target: { kind: "name", name: am[1]! }, op: "=",
-              value: { kind: "string", value: am[2]! } });
+            known.add(am[1]!);
+            if (am[2] === "++" || am[2] === "--")
+              out.push({ kind: "assign",
+                target: { kind: "name", name: am[1]! },
+                op: am[2] === "++" ? "+=" : "-=",
+                value: { kind: "int", value: 1 } });
+            else {
+              let value: Expr;
+              try {
+                value = shellArithExpr(am[3]!.replace(/\$/g, ""));
+              } catch {
+                losses.t2("tcsh/arithmetic",
+                  `@ expression outside subset: ${am[3]}`);
+                out.push({ kind: "native", source: t, lang: "tcsh" });
+                continue;
+              }
+              out.push({ kind: "assign",
+                target: { kind: "name", name: am[1]! },
+                op: am[2]!, value });
+            }
             continue;
           }
+          losses.t2("tcsh/arithmetic",
+            `@ form outside subset: ${t.slice(0, 60)}`);
+          out.push({ kind: "native", source: t, lang: "tcsh" });
+          continue;
         }
         const stmt = shellCommandStmt(t, "tcsh", known, losses);
         if (stmt) out.push(stmt);
@@ -6585,26 +7375,76 @@ export const tcsh = declPreset("lang/tcsh", "tcsh", ["tcsh", "csh"],
       switch (s.kind) {
         case "comment": return [`${pad}# ${s.text}`];
         case "let": case "assign": {
+          if (s.kind === "assign" && s.target.kind === "index") {
+            losses.t2("tcsh/assign",
+              "index assignment has no tcsh form in this subset");
+            return [`${pad}# slop T2 assign`];
+          }
           const name = s.kind === "let" ? s.name
             : s.target.kind === "name" ? s.target.name : "x";
           const value = s.kind === "let" ? s.init : s.value;
+          if (value?.kind === "array")
+            return [`${pad}set ${name} = (${value.items
+              .map((x) => exprToShell(x, "tcsh", losses)).join(" ")})`];
+          if (value?.kind === "binary" &&
+              ["+", "-", "*", "/", "%"].includes(value.op)) {
+            const arith = (e: Expr): string => e.kind === "binary"
+              ? `${arith(e.left)} ${e.op} ${arith(e.right)}`
+              : exprToShell(e, "tcsh", losses);
+            return [`${pad}@ ${name} = ${arith(value)}`];
+          }
+          if (s.kind === "assign" && s.op !== "=") {
+            if (value && (value.kind === "int" || value.kind === "float" ||
+                value.kind === "binary" || value.kind === "name") &&
+                s.op !== "+=")
+              return [`${pad}@ ${name} = $${name} ${s.op[0]} ${exprToShell(value, "tcsh", losses)}`];
+            if (s.op === "+=" && value?.kind === "int")
+              return [`${pad}@ ${name} = $${name} + ${value.value}`];
+            if (s.op === "+=")
+              return [`${pad}set ${name} = "$${name}${value?.kind === "string" ? value.value : value?.kind === "name" ? "$" + value.name : ""}"`];
+            return [`${pad}@ ${name} = $${name} ${s.op[0]} ${value ? exprToShell(value, "tcsh", losses) : "0"}`];
+          }
           return [`${pad}set ${name} = ${value ? exprToShell(value, "tcsh", losses) : '""'}`];
         }
         case "return":
           return [`${pad}exit ${s.value ? exprToShell(s.value, "tcsh", losses) : "0"}`];
         case "break": case "continue": return [`${pad}${s.kind}`];
         case "expr": return [`${pad}${exprToShell(s.expr, "tcsh", losses)}`];
-        case "if":
-          return [`${pad}if (${exprToShell(s.cond, "tcsh", losses)}) then`,
-            ...s.then.flatMap((x) => stmt(x, depth + 1)),
-            ...(s.else?.length
-              ? [`${pad}else`, ...s.else.flatMap((x) => stmt(x, depth + 1))]
-              : []),
-            `${pad}endif`];
-        case "while":
-          return [`${pad}while (${exprToShell(s.cond, "tcsh", losses)})`,
+        case "if": {
+          const cond = (e: Expr): string => e.kind === "binary" &&
+              ["==", "!=", "<", "<=", ">", ">="].includes(e.op)
+            ? `${exprToShell(e.left, "tcsh", losses)} ${e.op} ${exprToShell(e.right, "tcsh", losses)}`
+            : e.kind === "binary" && (e.op === "&&" || e.op === "||")
+              ? `${cond(e.left)} ${e.op} ${cond(e.right)}`
+            : e.kind === "unary" && e.op === "!"
+              ? `! (${cond(e.expr)})`
+            : exprToShell(e, "tcsh", losses);
+          const lines = [`${pad}if (${cond(s.cond)}) then`,
+            ...s.then.flatMap((x) => stmt(x, depth + 1))];
+          let elseBody = s.else;
+          while (elseBody?.length === 1 && elseBody[0]!.kind === "if") {
+            const inner = elseBody[0] as Extract<Stmt, { kind: "if" }>;
+            lines.push(`${pad}else if (${cond(inner.cond)}) then`,
+              ...inner.then.flatMap((x) => stmt(x, depth + 1)));
+            elseBody = inner.else;
+          }
+          if (elseBody?.length)
+            lines.push(`${pad}else`,
+              ...elseBody.flatMap((x) => stmt(x, depth + 1)));
+          lines.push(`${pad}endif`);
+          return lines;
+        }
+        case "while": {
+          const cond = s.cond.kind === "binary"
+            ? `${exprToShell(s.cond.left, "tcsh", losses)} ${s.cond.op} ${exprToShell(s.cond.right, "tcsh", losses)}`
+            : exprToShell(s.cond, "tcsh", losses);
+          return [`${pad}while (${cond})`,
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}end`];
+        }
         case "forEach": {
+          if (s.keyName)
+            losses.t1("tcsh/foreach-key",
+              "forEach key/index binding dropped; tcsh iterates values");
           const iter = s.iter.kind === "array"
             ? s.iter.items.map((x) => exprToShell(x, "tcsh", losses)).join(" ")
             : exprToShell(s.iter, "tcsh", losses);
@@ -6660,6 +7500,7 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
     const decls: Decl[] = [];
     const top: Stmt[] = [];
     const known = new Set<string>();
+    const noteB = once(losses);
     const allLines = lines(src);
     let bi = 0;
     // %VAR% / %VAR:~off,len% / %VAR:a=b% / %1 value forms
@@ -6686,19 +7527,46 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
         return { kind: "name", name: m[1]! };
       if ((m = /^%([1-9])$/.exec(text)))
         return { kind: "name", name: `arg${m[1]}` };
-      if (text.includes("%")) {
+      if (text.includes("%") || /![A-Za-z_]\w*!/.test(text)) {
         const parts: (string | Expr)[] = [];
-        const re = /%([A-Za-z_]\w*)%|%([1-9])/g;
+        const re = /%%([A-Za-z])|%~([a-zA-Z]*)([0-9])|%\*|%([A-Za-z_]\w*)%|%([1-9])|!([A-Za-z_]\w*)!/g;
         let last = 0, vm: RegExpExecArray | null;
         while ((vm = re.exec(text))) {
           if (vm.index > last) parts.push(text.slice(last, vm.index));
-          parts.push({ kind: "name",
-            name: vm[1] ?? `arg${vm[2]}` });
+          if (vm[1]) parts.push({ kind: "name", name: vm[1] });
+          else if (vm[3] !== undefined) {
+            if (vm[2]) {
+              losses.t2("batch/arg-modifier",
+                `%~${vm[2]}${vm[3]} path modifier is native-only in this subset`);
+              parts.push({ kind: "string", value: vm[0] });
+            } else {
+              noteB("T1", "batch/arg-modifier",
+                "%~1 lowered to arg1 (quote stripping not modelled)");
+              parts.push({ kind: "name", name: `arg${vm[3]}` });
+            }
+          } else if (vm[0] === "%*") {
+            noteB("T1", "batch/args-all", "%* lowered to args");
+            parts.push({ kind: "name", name: "args" });
+          } else if (vm[4]) {
+            if (["CD", "DATE", "TIME", "RANDOM", "ERRORLEVEL"]
+                .includes(vm[4])) {
+              noteB("T1", "batch/dynamic-var",
+                `%${vm[4]}% dynamic variable lowered to a plain name`);
+              parts.push({ kind: "name", name: vm[4].toLowerCase() });
+            } else parts.push({ kind: "name", name: vm[4] });
+          } else if (vm[5]) parts.push({ kind: "name", name: `arg${vm[5]}` });
+          else if (vm[6]) {
+            noteB("T1", "batch/delayed-expansion",
+              "!VAR! delayed expansion lowered to a plain variable");
+            parts.push({ kind: "name", name: vm[6] });
+          }
           last = vm.index + vm[0].length;
         }
         if (last < text.length) parts.push(text.slice(last));
         if (parts.length === 1 && typeof parts[0] !== "string")
           return parts[0]!;
+        if (parts.every((x) => typeof x === "string"))
+          return { kind: "string", value: parts.join("") };
         return { kind: "interp", parts };
       }
       return { kind: "string", value: text };
@@ -6718,6 +7586,23 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
       }
       if (/^echo\s+off$/i.test(t) || /^echo\s+on$/i.test(t)) {
         losses.t1("batch/echo-mode", `${t} is console state; dropped`);
+        continue;
+      }
+      if (/^set\s+\/p\b/i.test(t)) {
+        losses.t2("batch/set-prompt",
+          "set /p interactive prompt input is native-only in this subset");
+        out.push({ kind: "native", source: t, lang: "batch" });
+        continue;
+      }
+      if (/^(setlocal|endlocal)\b/i.test(t)) {
+        losses.t1("batch/setlocal",
+          `${t.split(/\s/)[0]} environment scoping dropped, not modelled`);
+        continue;
+      }
+      if (/^shift\b/i.test(t)) {
+        losses.t2("batch/shift",
+          "shift renumbers %1.. arguments; native-only in this subset");
+        out.push({ kind: "native", source: t, lang: "batch" });
         continue;
       }
       if ((m = /^set\s+(\/a\s+)?([A-Za-z_]\w*)(\+?=|-=|\*=)(.*)$/i.exec(t))) {
@@ -6800,11 +7685,14 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
               `for /L range (${m[3]}) with step != 1 not in subset`);
             out.push({ kind: "native", source: t, lang: "batch" });
           }
+        } else if (/[*?]/.test(m[3]!)) {
+          losses.t2("batch/for-glob",
+            `for set (${m[3]}) glob expansion is native-only in this subset`);
+          out.push({ kind: "native", source: t, lang: "batch" });
         } else {
           out.push({ kind: "forEach", name: varName,
             iter: { kind: "array", items: m[3]!.trim().split(/\s+/)
-              .filter(Boolean)
-              .map((w) => ({ kind: "string", value: w } as Expr)) },
+              .filter(Boolean).map((w) => batchValue(w)) },
             body });
         }
         continue;
@@ -6846,7 +7734,11 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
           ...(elseBody?.length ? { else: elseBody } : {}) });
         continue;
       }
-      if ((m = /^if\s+(?:not\s+)?"?%?([A-Za-z_]\w*)%?"?\s*(EQU|NEQ|LSS|LEQ|GTR|GEQ|==)\s*"?([^"\s]+)"?\s+(.+)$/i.exec(t))) {
+      if ((m = /^if\s+(\/i\s+)?(?:not\s+)?"?%?([A-Za-z_]\w*)%?"?\s*(EQU|NEQ|LSS|LEQ|GTR|GEQ|==)\s*"?([^"\s]+)"?\s+(.+)$/i.exec(t))) {
+        if (m[1])
+          losses.t1("batch/if-i",
+            "if /i case-insensitive comparison lowered to ==");
+        m = [m[0], m[2]!, m[3]!, m[4]!, m[5]!] as unknown as RegExpExecArray;
         const ops: Record<string, string> = { EQU: "==", NEQ: "!=", LSS: "<",
           LEQ: "<=", GTR: ">", GEQ: ">=", "==": "==" };
         const neg = /^if\s+not\b/i.test(t);
@@ -6881,29 +7773,30 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
           ...(elseBody?.length ? { else: elseBody } : {}) });
         continue;
       }
+      if (/^for\s+\/([a-z])\b/i.test(t)) {
+        const flag = /^for\s+\/([a-z])\b/i.exec(t)![1]!.toLowerCase();
+        losses.t2(`batch/for-${flag}`,
+          `for /${flag} is native-only in this subset`);
+        out.push({ kind: "native", source: t, lang: "batch" });
+        continue;
+      }
       if (/^if\b/i.test(t) || /^for\b/i.test(t)) {
         losses.t2(`batch/${t.split(/\s/)[0]!.toLowerCase()}`,
           `${t.split(/\s/)[0]} blocks are native-only in this subset`);
         out.push({ kind: "native", source: t, lang: "batch" });
         continue;
       }
-      if ((m = /^echo(?:\s+(.*))?$/i.exec(t))) {
-        const text = m[1] ?? "";
-        const parts: (string | Expr)[] = [];
-        const re = /%%([A-Za-z])|%([A-Za-z_]\w*)%|%([1-9])/g;
-        let last = 0, vm: RegExpExecArray | null;
-        while ((vm = re.exec(text))) {
-          if (vm.index > last) parts.push(text.slice(last, vm.index));
-          parts.push({ kind: "name",
-            name: vm[1] ?? vm[2] ?? `arg${vm[3]}` });
-          last = vm.index + vm[0].length;
-        }
-        if (last < text.length) parts.push(text.slice(last));
+      if (/^echo[.:;]\s*$/.test(t)) {
         out.push({ kind: "expr", expr: { kind: "call",
           callee: { kind: "name", name: "print" },
-          args: parts.length === 1 && typeof parts[0] === "string"
-            ? [{ kind: "string", value: parts[0] }]
-            : parts.length ? [{ kind: "interp", parts }] : [] } });
+          args: [{ kind: "string", value: "" }] } });
+        continue;
+      }
+      if ((m = /^echo(?:\s+(.*))?$/i.exec(t))) {
+        const text = m[1] ?? "";
+        out.push({ kind: "expr", expr: { kind: "call",
+          callee: { kind: "name", name: "print" },
+          args: text ? [batchValue(text)] : [] } });
         continue;
       }
       if ((m = /^exit(?:\s+\/b)?(?:\s+(\d+))?$/i.exec(t))) {
@@ -7004,6 +7897,9 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
               l.replaceAll(`%${s.name}%`, `%%${s.name[0]}`)), ")"];
         }
         case "forEach": {
+          if (s.iter.kind !== "array")
+            losses.t1("batch/for-items",
+              "for over a non-literal set bridged as a single item");
           const items = s.iter.kind === "array"
             ? s.iter.items.map(arg).join(" ") : arg(s.iter);
           return [`for %%${s.name[0]} in (${items}) do (`,
@@ -7095,475 +7991,1806 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
   });
 
 // ---- Expect (Tcl) ------------------------------------------------------------
-// spawn/send/expect/set/proc subset. Tcl substitution ($var, [cmd]) in
-// send/expect strings kept verbatim with T1 — patterns are the program.
+// Real Tcl word grammar: braced words are literal (no substitution),
+// quoted/bare words substitute $var, $arr(key), [command] and backslash
+// escapes; commands end at newline/; outside braces/brackets/quotes.
+// Subset: proc (defaults/args), set/append/lappend/incr/lset/lassign,
+// if/elseif/else, while, for, foreach, switch (-exact/-glob, fallthrough),
+// catch, try/finally/on-error, spawn/send/puts flags, single-pattern and
+// pattern-action block expect/interact (lowered to pattern + lambda args,
+// timeout/eof/default as bare names, -re/-glob/-exact/-nocase as wrapper
+// calls), [expr] with Tcl operators/functions, list/string/dict basics.
+// Script-taking or aliasing commands (eval/uplevel/namespace/apply/lmap/
+// vwait/after-script/scan/regsub-vars...) refuse T2 by name; unknown
+// commands stay generic calls with substituted args, never dropped.
 export const expect = declPreset("lang/expect", "Expect", ["exp"],
   { intOverflow: "bigint", division: "trunc", truthiness: "c-like",
     null: "none", string: "utf8", async: "none", memory: "gc" },
   (src, losses) => {
-    const ls = lines(src);
+    const note = once(losses);
     const decls: Decl[] = [];
-    const known = new Set<string>();
-    let i = 0;
-    // [llength $xs] / [lindex $xs 0] / [string toupper $s] / [list a b]
-    const bracketExpr = (inner: string): Expr | null => {
-      const words = shellWords(inner.trim());
-      const argOf = (w: string | undefined): Expr =>
-        shellArgExpr(w ?? "", known, "expect", losses);
-      if (words[0] === "llength" && words[1]) {
-        losses.t1("expect/list", "llength lowered to len()");
-        return { kind: "call", callee: { kind: "name", name: "len" },
-          args: [argOf(words[1])] };
-      }
-      if (words[0] === "lindex" && words[1] && words[2]) {
-        if (words[2] === "end") {
-          losses.t2("expect/list", "lindex end is native-only in this subset");
-          return argOf(words[1]);
-        }
-        losses.t1("expect/list", "lindex lowered to index access");
-        return { kind: "index", object: argOf(words[1]),
-          index: argOf(words[2]) };
-      }
-      if (words[0] === "list") {
-        losses.t1("expect/list", "[list ...] lowered to an array");
-        return { kind: "array", items: words.slice(1).map(argOf) };
-      }
-      if (words[0] === "string" && words[1]) {
-        const sub = words[1];
-        if (sub === "length" && words[2])
-          return { kind: "call", callee: { kind: "name", name: "len" },
-            args: [argOf(words[2])] };
-        if ((sub === "toupper" || sub === "tolower" || sub === "trim") &&
-            words[2]) {
-          losses.t1("expect/string", `string ${sub} lowered to a method call`);
-          return { kind: "call",
-            callee: { kind: "member", object: argOf(words[2]),
-              name: sub === "toupper" ? "upper"
-                : sub === "tolower" ? "lower" : "trim" }, args: [] };
-        }
-        if (sub === "range" && words[2] && words[3] && words[4] &&
-            /^\d+$/.test(words[3]) && /^\d+$/.test(words[4])) {
-          losses.t1("expect/string",
-            "string range (inclusive end) lowered to slice()");
-          return { kind: "call", callee: { kind: "name", name: "slice" },
-            args: [argOf(words[2]),
-              { kind: "int", value: parseInt(words[3], 10) },
-              { kind: "int", value: parseInt(words[4], 10) + 1 }] };
-        }
-        losses.t2("expect/string",
-          `string ${sub} is native-only in this subset`);
-        return argOf(words[2]);
-      }
-      return null;
-    };
-    const parseBlock = (stopBrace: boolean): Stmt[] => {
-      const out: Stmt[] = [];
-      while (i < ls.length) {
-        const t = ls[i]!.trim();
-        if (stopBrace && (t === "}" || /^\}\s+\w+$/.test(t))) {
-          i++; return out;
-        }
-        i++;
-        if (!t || t.startsWith("#")) {
-          if (t.startsWith("#") && !t.startsWith("#!"))
-            out.push({ kind: "comment", text: t.replace(/^#\s?/, "") });
-          continue;
-        }
-        let m: RegExpExecArray | null;
-        if ((m = /^proc\s+(\w+)\s*\{([^}]*)\}\s*\{\s*$/.exec(t))) {
-          const params: Param[] = m[2]!.trim().split(/\s+/).filter(Boolean)
-            .map((p) => ({ name: p }));
-          const body = parseBlock(true);
-          decls.push({ kind: "fn", name: m[1]!, params, body,
-            exported: true });
-          continue;
-        }
-        if ((m = /^set\s+(\w+)\s+(.+)$/.exec(t))) {
-          const rawVal = m[2]!.trim();
-          const exprM = /^\[expr\s+\{(.+)\}\]$/.exec(rawVal);
-          const bracketM = /^\[(.+)\]$/.exec(rawVal);
-          const listM = /^\{([^{}]*)\}$/.exec(rawVal);
-          const value = exprM
-            ? shellArithExpr(exprM[1]!.replace(/\$/g, ""))
-            : bracketM && bracketExpr(bracketM[1]!)
-              ? bracketExpr(bracketM[1]!)!
-            : listM && listM[1]!.trim().split(/\s+/).length > 1
-              ? (losses.t1("expect/list",
-                  "braced word list lowered to an array (Tcl lists are strings)"),
-                { kind: "array", items: shellWords(listM[1]!)
-                  .map((w) => shellArgExpr(w, known, "expect", losses)) } as Expr)
-            : shellArgExpr(shellWords(rawVal)[0] ?? rawVal, known,
-                "expect", losses);
-          const isNew = !known.has(m[1]!);
-          known.add(m[1]!);
-          out.push(isNew
-            ? { kind: "let", name: m[1]!, mutable: true, init: value }
-            : { kind: "assign", target: { kind: "name", name: m[1]! },
-                op: "=", value });
-          continue;
-        }
-        if ((m = /^(spawn|send|expect|puts|interact|close|wait|exp_continue)\b\s*(.*)$/.exec(t))) {
-          const cmd = m[1]!;
-          const rest = m[2]!.trim();
-          const bracketOnly = /^\[(.+)\]$/.exec(rest);
-          const bracketVal = bracketOnly ? bracketExpr(bracketOnly[1]!) : null;
-          if (bracketVal) {
-            out.push({ kind: "expr", expr: { kind: "call",
-              callee: { kind: "name", name: cmd === "puts" ? "print" : cmd },
-              args: [bracketVal] } });
-            continue;
+    type W = { k: "braced" | "quoted" | "bare"; text: string };
+    type Cmd = { words: W[] } | { comment: string };
+    const wordRaw = (w: W): string =>
+      w.k === "braced" ? `{${w.text}}` : w.k === "quoted" ? `"${w.text}"` : w.text;
+    // Tcl: backslash-newline + leading whitespace -> one space, everywhere
+    // (but \\ at EOL is an escaped backslash, then a real newline).
+    const joined = src.replace(/\r\n?/g, "\n")
+      .replace(/(^|[^\\])((?:\\\\)*)\\\n[ \t]*/g, "$1$2 ");
+    // ---- word scanner -------------------------------------------------
+    const scanWord = (s: string, start: number, listMode = false): [W, number] => {
+      const isSep = (c: string) => listMode ? /\s/.test(c) : /[\s;]/.test(c);
+      let i = start;
+      const segs: W[] = [];
+      while (i < s.length) {
+        const c = s[i]!;
+        if (segs.length && isSep(c)) break;
+        if (c === "{" && !segs.length) {
+          let depth = 1, j = i + 1;
+          while (j < s.length && depth > 0) {
+            if (s[j] === "\\") { j += 2; continue; }
+            if (s[j] === "{") depth++;
+            else if (s[j] === "}") { depth--; if (!depth) break; }
+            j++;
           }
-          if (/\[/.test(rest))
-            losses.t1("expect/substitution",
-              `Tcl command substitution in ${cmd} kept verbatim`);
-          const unesc = rest.replace(/^"|"$/g, "")
-            .replace(/\\r/g, "\r").replace(/\\n/g, "\n")
-            .replace(/\\t/g, "\t");
-          const parts: (string | Expr)[] = [];
-          {
-            const re = /\$\{?([A-Za-z_]\w*)\}?/g;
-            let last = 0, vm: RegExpExecArray | null;
-            while ((vm = re.exec(unesc))) {
-              if (vm.index > last) parts.push(unesc.slice(last, vm.index));
-              parts.push({ kind: "name", name: vm[1]! });
-              last = vm.index + vm[0].length;
-            }
-            if (last < unesc.length) parts.push(unesc.slice(last));
+          if (depth) throw new Error("unterminated braced word");
+          segs.push({ k: "braced", text: s.slice(i + 1, j) });
+          i = j + 1;
+        } else if (c === '"' && !segs.length) {
+          let j = i + 1;
+          while (j < s.length && s[j] !== '"') {
+            if (s[j] === "\\") j++;
+            j++;
           }
-          const args: Expr[] = rest
-            ? [parts.length === 1 && typeof parts[0] !== "string"
-                ? parts[0] as Expr
-                : parts.some((x) => typeof x !== "string")
-                  ? { kind: "interp", parts }
-                  : { kind: "string", value: unesc }]
-            : [];
-          out.push({ kind: "expr", expr: { kind: "call",
-            callee: { kind: "name",
-              name: cmd === "puts" ? "print" : cmd },
-            args } });
-          continue;
-        }
-        if ((m = /^append\s+(\w+)\s+(.+)$/.exec(t))) {
-          known.add(m[1]!);
-          losses.t1("expect/append", "append lowered to +=");
-          out.push({ kind: "assign",
-            target: { kind: "name", name: m[1]! }, op: "+=",
-            value: shellArgExpr(shellWords(m[2]!.trim())[0] ?? m[2]!.trim(),
-              known, "expect", losses) });
-          continue;
-        }
-        if ((m = /^lappend\s+(\w+)\s+(.+)$/.exec(t))) {
-          known.add(m[1]!);
-          losses.t1("expect/list", "lappend lowered to append()");
-          out.push({ kind: "expr", expr: { kind: "call",
-            callee: { kind: "member",
-              object: { kind: "name", name: m[1]! }, name: "append" },
-            args: [shellArgExpr(shellWords(m[2]!.trim())[0] ?? m[2]!.trim(),
-              known, "expect", losses)] } });
-          continue;
-        }
-        if ((m = /^switch\s+(?:--\s+)?\$?(\w+)\s*\{\s*$/.exec(t)) ||
-            (m = /^switch\s+(?:--\s+)?\$?(\w+)\s*\{(.+)\}\s*$/.exec(t))) {
-          const subject: Expr = { kind: "name", name: m[1]! };
-          const armLines: string[] = [];
-          if (m[2]) {
-            // one-line: hello { puts hi } default { puts other }
-            const re = /(\S+)\s*\{([^{}]*)\}/g;
-            let am: RegExpExecArray | null;
-            while ((am = re.exec(m[2])))
-              armLines.push(`${am[1]} {`, am[2]!.trim(), "}");
-          } else {
-            while (i < ls.length && ls[i]!.trim() !== "}")
-              armLines.push(ls[i++]!);
-            i++; // closing }
-          }
-          const cases: { value: Expr | null; body: Stmt[] }[] = [];
-          let ai = 0;
-          while (ai < armLines.length) {
-            const head = armLines[ai]!.trim();
-            ai++;
-            if (!head) continue;
-            const hm = /^(\S+)\s*\{\s*(.*)$/.exec(head);
-            if (!hm) continue;
-            const bodyLines: string[] = [];
-            if (hm[2] && hm[2] !== "}") bodyLines.push(hm[2].replace(/\}$/, ""));
-            else {
-              while (ai < armLines.length && armLines[ai]!.trim() !== "}")
-                bodyLines.push(armLines[ai++]!);
-              ai++;
-            }
-            const saved = ls.splice(0, ls.length);
-            const savedI = i;
-            ls.splice(0, ls.length, ...bodyLines);
-            i = 0;
-            const body = parseBlock(false);
-            ls.splice(0, ls.length, ...saved);
-            i = savedI;
-            const pat = hm[1]!.replace(/^['"]|['"]$/g, "");
-            if (/[*?\[]/.test(pat) && pat !== "default")
-              losses.t2("expect/switch-glob",
-                `switch glob pattern ${pat} is native-only in this subset`);
-            cases.push({
-              value: pat === "default" ? null
-                : { kind: "string", value: pat }, body });
-          }
-          losses.t1("expect/switch",
-            "switch lowered to an if/else chain (exact matching)");
-          let chain: Stmt[] | undefined =
-            cases.find((c) => c.value === null)?.body;
-          for (let ci = cases.length - 1; ci >= 0; ci--) {
-            const c = cases[ci]!;
-            if (c.value === null) continue;
-            chain = [{ kind: "if",
-              cond: { kind: "binary", op: "==", left: subject,
-                right: c.value },
-              then: c.body, else: chain }];
-          }
-          out.push(...(chain ?? []));
-          continue;
-        }
-        if ((m = /^catch\s*\{\s*$/.exec(t)) ||
-            (m = /^catch\s*\{([^{}]*)\}\s*(\w+)?\s*$/.exec(t))) {
-          let body: Stmt[];
-          let catchName: string | undefined;
-          if (m[1] !== undefined && t.includes("}")) {
-            catchName = m[2];
-            const saved = ls.splice(0, ls.length);
-            const savedI = i;
-            ls.splice(0, ls.length, m[1]);
-            i = 0;
-            body = parseBlock(false);
-            ls.splice(0, ls.length, ...saved);
-            i = savedI;
-          } else {
-            body = parseBlock(true);
-            const tail = ls[i - 1]?.trim() ?? "";
-            catchName = /^\}\s*(\w+)$/.exec(tail)?.[1];
-          }
-          losses.t1("expect/catch", "catch lowered to try/catch");
-          out.push({ kind: "try", body, catchName,
-            catchBody: [] });
-          continue;
-        }
-        // Tcl control flow: foreach f {a b} { }, if {cond} { } else { },
-        // while {cond} { }. Cond is an expr: eq/ne words, $vars.
-        const tclCond = (text: string): Expr => {
-          const cleaned = text.replace(/\$/g, "")
-            .replace(/\s+(eq|ne)\s+/g, (_, op: string) =>
-              op === "eq" ? " == " : " != ");
-          try { return shellArithExpr(cleaned); }
-          catch {
-            losses.t2("expect/condition",
-              `Tcl condition outside subset: ${text}`);
-            return { kind: "bool", value: true };
-          }
-        };
-        if ((m = /^foreach\s+(\w+)\s+\{([^}]*)\}\s*\{\s*$/.exec(t))) {
-          const body = parseBlock(true);
-          out.push({ kind: "forEach", name: m[1]!,
-            iter: { kind: "array", items: shellWords(m[2]!)
-              .map((w) => shellArgExpr(w, known)) },
-            body });
-          continue;
-        }
-        if ((m = /^if\s+\{(.+)\}\s*\{\s*$/.exec(t))) {
-          const cond = tclCond(m[1]!);
-          // Bounded sub-parse of the then-arm so `} else {` is not
-          // swallowed as a plain closing brace.
-          const collect = (): Stmt[] => {
-            const saved = ls.splice(0, ls.length);
-            let depth = 1, j = i;
-            const bodyLines: string[] = [];
-            while (j < saved.length) {
-              const lt = saved[j]!.trim();
-              if (lt === "}" || /^\}\s*else\s*\{\s*$/.test(lt)) {
-                depth--;
-                if (depth === 0) break;
+          if (j >= s.length) throw new Error("unterminated quoted word");
+          segs.push({ k: "quoted", text: s.slice(i + 1, j) });
+          i = j + 1;
+        } else {
+          // bare segment: brackets nest a script (braces/quotes inside
+          // shield ]); backslash escapes the next char.
+          let j = i, depth = 0;
+          while (j < s.length) {
+            const ch = s[j]!;
+            if (ch === "\\") { j += 2; continue; }
+            if (depth === 0 && isSep(ch)) break;
+            if (ch === "[") depth++;
+            else if (ch === "]" && depth > 0) depth--;
+            else if (ch === "{" && depth > 0) {
+              let d = 1; j++;
+              while (j < s.length && d > 0) {
+                if (s[j] === "\\") { j += 2; continue; }
+                if (s[j] === "{") d++;
+                else if (s[j] === "}") d--;
+                j++;
               }
-              if (/\{\s*$/.test(lt) && !lt.startsWith("}")) depth++;
-              bodyLines.push(saved[j]!);
+              continue;
+            } else if (ch === '"' && depth > 0) {
               j++;
+              while (j < s.length && s[j] !== '"') {
+                if (s[j] === "\\") j++;
+                j++;
+              }
             }
-            ls.splice(0, ls.length, ...bodyLines);
-            i = 0;
-            const body = parseBlock(false);
-            ls.splice(0, ls.length, ...saved);
-            i = j; // at } or } else {
-            return body;
-          };
-          const then2 = collect();
-          let elseBody: Stmt[] | undefined;
-          if (/^\}\s*else\s*\{\s*$/.test(ls[i]?.trim() ?? "")) {
-            i++;
-            elseBody = parseBlock(true);
-          } else i++; // }
-          out.push({ kind: "if", cond, then: then2,
-            ...(elseBody?.length ? { else: elseBody } : {}) });
+            j++;
+          }
+          if (j === i) break;
+          segs.push({ k: "bare", text: s.slice(i, j) });
+          i = j;
+        }
+        // adjacent segment (a{b}c, "a"b) continues the same word
+        if (i >= s.length || isSep(s[i]!)) break;
+      }
+      if (segs.length === 1) return [segs[0]!, i];
+      return [{ k: "bare", text: segs.map(wordRaw).join("") }, i];
+    };
+    const parseCommands = (s: string): Cmd[] => {
+      const out: Cmd[] = [];
+      let i = 0;
+      while (i < s.length) {
+        while (i < s.length && /[ \t\n;]/.test(s[i]!)) i++;
+        if (i >= s.length) break;
+        if (s[i] === "#") {
+          let j = s.indexOf("\n", i);
+          if (j < 0) j = s.length;
+          const text = s.slice(i + 1, j).trim();
+          if (!text.startsWith("!")) out.push({ comment: text });
+          i = j;
           continue;
         }
-        if ((m = /^while\s+\{(.+)\}\s*\{\s*$/.exec(t))) {
-          const cond = tclCond(m[1]!);
-          const body = parseBlock(true);
-          out.push({ kind: "while", cond, body });
-          continue;
+        const words: W[] = [];
+        while (i < s.length) {
+          while (i < s.length && /[ \t]/.test(s[i]!)) i++;
+          if (i >= s.length || s[i] === "\n" || s[i] === ";") break;
+          const [w, next] = scanWord(s, i);
+          if (next === i) break;
+          words.push(w);
+          i = next;
         }
-        if ((m = /^incr\s+(\w+)(?:\s+(-?\d+))?$/.exec(t))) {
-          known.add(m[1]!);
-          out.push({ kind: "assign", target: { kind: "name", name: m[1]! },
-            op: "+=", value: { kind: "int",
-              value: m[2] ? parseInt(m[2], 10) : 1 } });
-          continue;
-        }
-        if (/^for\b/.test(t)) {
-          losses.t2("expect/for",
-            "Tcl for (init/test/next scripts) is native-only in this subset");
-          out.push({ kind: "native", source: t, lang: "expect" });
-          continue;
-        }
-        const stmt = shellCommandStmt(t, "expect", known, losses);
-        if (stmt) out.push(stmt);
+        if (words.length) out.push({ words });
       }
       return out;
     };
-    const top = parseBlock(false);
+    /** Tcl list elements (whitespace-separated words, no ; separators). */
+    const listWords = (s: string): W[] => {
+      const out: W[] = [];
+      let i = 0;
+      while (i < s.length) {
+        while (i < s.length && /\s/.test(s[i]!)) i++;
+        if (i >= s.length) break;
+        const [w, next] = scanWord(s, i, true);
+        if (next === i) break;
+        out.push(w);
+        i = next;
+      }
+      return out;
+    };
+    const decodeEscapes = (text: string): string =>
+      text.replace(/\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|[0-7]{1,3}|.)/gs,
+        (_, e: string) => {
+          const map: Record<string, string> = { n: "\n", r: "\r", t: "\t",
+            a: "\x07", b: "\b", f: "\f", v: "\v", "0": "\0" };
+          if (e[0] === "x" || e[0] === "u")
+            return String.fromCharCode(parseInt(e.slice(1), 16));
+          if (/^[0-7]+$/.test(e))
+            return String.fromCharCode(parseInt(e, 8));
+          return map[e] ?? e;
+        });
+    /** Literal text of a word, or null when it substitutes. */
+    const wordText = (w: W): string | null => {
+      if (w.k === "braced") return w.text;
+      if (/(^|[^\\])[$[]/.test(w.text)) return null;
+      return decodeEscapes(w.text);
+    };
+    const sanitize = (name: string): string => {
+      const clean = name.replace(/::/g, "_").replace(/[^A-Za-z0-9_]/g, "_");
+      if (clean !== name)
+        note("T1", "expect/command-name",
+          `Tcl name ${name} lowered to ${clean} (namespaces/dashes have no IR form)`);
+      return clean;
+    };
+    // ---- substitution -> Expr -----------------------------------------
+    const substExpr = (text: string): Expr => {
+      const parts: (string | Expr)[] = [];
+      let buf = "";
+      const flush = () => { if (buf) { parts.push(buf); buf = ""; } };
+      let i = 0;
+      while (i < text.length) {
+        const c = text[i]!;
+        if (c === "\\" && i + 1 < text.length) {
+          const m = /^\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|[0-7]{1,3}|.)/s
+            .exec(text.slice(i))!;
+          buf += decodeEscapes(m[0]);
+          i += m[0].length;
+          continue;
+        }
+        if (c === "$") {
+          const rest = text.slice(i + 1);
+          const braced = /^\{([^}]*)\}/.exec(rest);
+          const plain = /^((?:::)?[A-Za-z_][\w]*(?:::[A-Za-z_][\w]*)*)/
+            .exec(rest);
+          if (braced) {
+            flush();
+            parts.push({ kind: "name", name: sanitize(braced[1]!) });
+            i += 1 + braced[0].length;
+            continue;
+          }
+          if (plain) {
+            flush();
+            const name = sanitize(plain[1]!);
+            i += 1 + plain[0].length;
+            if (text[i] === "(") {
+              let depth = 1, j = i + 1;
+              while (j < text.length && depth > 0) {
+                if (text[j] === "(") depth++;
+                else if (text[j] === ")") { depth--; if (!depth) break; }
+                j++;
+              }
+              const idxText = text.slice(i + 1, j);
+              const idx: Expr = /^\$/.test(idxText)
+                ? substExpr(idxText)
+                : { kind: "string", value: decodeEscapes(idxText) };
+              parts.push({ kind: "index",
+                object: { kind: "name", name }, index: idx });
+              i = j + 1;
+            } else parts.push({ kind: "name", name });
+            continue;
+          }
+          buf += "$"; i++;
+          continue;
+        }
+        if (c === "[") {
+          let depth = 1, j = i + 1;
+          while (j < text.length && depth > 0) {
+            const ch = text[j]!;
+            if (ch === "\\") { j += 2; continue; }
+            if (ch === "[") depth++;
+            else if (ch === "]") { depth--; if (!depth) break; }
+            else if (ch === "{") {
+              let d = 1; j++;
+              while (j < text.length && d > 0) {
+                if (text[j] === "\\") { j += 2; continue; }
+                if (text[j] === "{") d++;
+                else if (text[j] === "}") d--;
+                j++;
+              }
+              continue;
+            } else if (ch === '"') {
+              j++;
+              while (j < text.length && text[j] !== '"') {
+                if (text[j] === "\\") j++;
+                j++;
+              }
+            }
+            j++;
+          }
+          flush();
+          const inner = parseCommands(text.slice(i + 1, j));
+          if (inner.length === 1 && "words" in inner[0]!)
+            parts.push(commandExpr(inner[0].words));
+          else {
+            losses.t2("expect/command-subst",
+              "multi-command [..; ..] substitution is native-only in this subset");
+            parts.push({ kind: "string", value: "" });
+          }
+          i = j + 1;
+          continue;
+        }
+        buf += c;
+        i++;
+      }
+      flush();
+      if (!parts.length) return { kind: "string", value: "" };
+      if (parts.length === 1)
+        return typeof parts[0] === "string"
+          ? { kind: "string", value: parts[0] } : parts[0]!;
+      if (parts.every((p) => typeof p === "string"))
+        return { kind: "string", value: parts.join("") };
+      return { kind: "interp", parts };
+    };
+    const wordExpr = (w: W): Expr => {
+      if (w.k === "braced") return { kind: "string", value: w.text };
+      if (w.k === "bare" && /^-?\d+$/.test(w.text))
+        return { kind: "int", value: parseInt(w.text, 10) };
+      if (w.k === "bare" && /^-?\d+\.\d+$/.test(w.text))
+        return { kind: "float", value: parseFloat(w.text) };
+      return substExpr(w.text);
+    };
+    // ---- [expr] --------------------------------------------------------
+    const tclExpr = (text: string): Expr => {
+      type Tok = { t: string; e?: Expr };
+      const toks: Tok[] = [];
+      let i = 0;
+      while (i < text.length) {
+        const c = text[i]!;
+        if (/\s/.test(c)) { i++; continue; }
+        const rest = text.slice(i);
+        let m: RegExpExecArray | null;
+        if ((m = /^\d+(?:\.\d+)?/.exec(rest))) {
+          toks.push({ t: "num", e: m[0].includes(".")
+            ? { kind: "float", value: parseFloat(m[0]) }
+            : { kind: "int", value: parseInt(m[0], 10) } });
+          i += m[0].length;
+        } else if (c === '"' || c === "{" || c === "$" || c === "[") {
+          const [w, next] = scanWord(text, i);
+          // a $word/[cmd] scan may swallow following operator chars in
+          // bare mode; re-scan narrowly for $ and [
+          if (c === "$" || c === "[") {
+            const e = substExpr(text.slice(i, next));
+            toks.push({ t: "num", e });
+            i = next;
+          } else {
+            toks.push({ t: "num", e: wordExpr(w) });
+            i = next;
+          }
+        } else if ((m = /^(eq|ne|in|ni)\b/.exec(rest))) {
+          toks.push({ t: m[1]! });
+          i += m[0].length;
+        } else if ((m = /^[A-Za-z_][\w]*(?=\s*\()/.exec(rest))) {
+          toks.push({ t: "fn", e: { kind: "name", name: m[0] } });
+          i += m[0].length;
+        } else if ((m = /^(true|false|yes|no|on|off)\b/.exec(rest))) {
+          toks.push({ t: "num", e: { kind: "bool",
+            value: ["true", "yes", "on"].includes(m[1]!) } });
+          i += m[0].length;
+        } else if ((m = /^[A-Za-z_][\w]*/.exec(rest))) {
+          toks.push({ t: "num", e: { kind: "string", value: m[0] } });
+          i += m[0].length;
+        } else if ((m = /^(\*\*|<<|>>|<=|>=|==|!=|&&|\|\||[-+*\/%<>&|^!~?:(),])/
+            .exec(rest))) {
+          toks.push({ t: m[1]! });
+          i += m[0].length;
+        } else throw new Error(`tcl expr token at ${rest.slice(0, 20)}`);
+      }
+      let p = 0;
+      const peek = () => toks[p]?.t;
+      const primary = (): Expr => {
+        const tok = toks[p++];
+        if (!tok) throw new Error("tcl expr: unexpected end");
+        if (tok.t === "num") return tok.e!;
+        if (tok.t === "fn") {
+          if (toks[p++]?.t !== "(") throw new Error("tcl expr fn (");
+          const args: Expr[] = [];
+          if (peek() !== ")") {
+            args.push(ternary());
+            while (peek() === ",") { p++; args.push(ternary()); }
+          }
+          if (toks[p++]?.t !== ")") throw new Error("tcl expr fn )");
+          return { kind: "call", callee: tok.e!, args };
+        }
+        if (tok.t === "(") {
+          const e = ternary();
+          if (toks[p++]?.t !== ")") throw new Error("tcl expr )");
+          return e;
+        }
+        if (["-", "+", "!", "~"].includes(tok.t))
+          return tok.t === "+"
+            ? primary()
+            : { kind: "unary", op: tok.t, expr: primary() };
+        throw new Error(`tcl expr: ${tok.t}`);
+      };
+      const level = (next: () => Expr, ops: string[]): Expr => {
+        let l = next();
+        while (peek() !== undefined && ops.includes(peek()!)) {
+          const op = toks[p++]!.t;
+          const r = next();
+          if (op === "in" || op === "ni") {
+            note("T1", "expect/in",
+              `expr ${op} lowered to ${op === "ni" ? "!" : ""}contains()`);
+            const pred: Expr = { kind: "call",
+              callee: { kind: "member", object: r, name: "contains" },
+              args: [l] };
+            l = op === "ni" ? { kind: "unary", op: "!", expr: pred } : pred;
+          } else
+            l = { kind: "binary",
+              op: op === "eq" ? "==" : op === "ne" ? "!=" : op,
+              left: l, right: r };
+        }
+        return l;
+      };
+      const pow = () => level(primary, ["**"]);
+      const mul = () => level(pow, ["*", "/", "%"]);
+      const add = () => level(mul, ["+", "-"]);
+      const shift = () => level(add, ["<<", ">>"]);
+      const bitAnd = () => level(shift, ["&"]);
+      const bitXor = () => level(bitAnd, ["^"]);
+      const bitOr = () => level(bitXor, ["|"]);
+      const cmp = () => level(bitOr, ["<", ">", "<=", ">="]);
+      const eq = () => level(cmp, ["==", "!=", "eq", "ne", "in", "ni"]);
+      const and = () => level(eq, ["&&"]);
+      const or = () => level(and, ["||"]);
+      const ternary = (): Expr => {
+        const cond = or();
+        if (peek() === "?") {
+          p++;
+          const then = ternary();
+          if (toks[p++]?.t !== ":") throw new Error("tcl expr ?:");
+          return { kind: "ternary", cond, then, else: ternary() };
+        }
+        return cond;
+      };
+      const e = ternary();
+      if (p !== toks.length) throw new Error("tcl expr trailing tokens");
+      return e;
+    };
+    const condExpr = (w: W): Expr => {
+      if (w.k === "braced") {
+        try { return tclExpr(w.text); }
+        catch {
+          losses.t2("expect/condition",
+            `Tcl condition outside subset: ${w.text.slice(0, 60)}`);
+          return { kind: "bool", value: true };
+        }
+      }
+      return wordExpr(w);
+    };
+    // ---- [command] in value position -----------------------------------
+    const globPred = (pat: string, subject: Expr,
+        construct: string): Expr | null => {
+      const core = pat.replace(/^\*/, "").replace(/\*$/, "");
+      if (/[*?[\]\\]/.test(core)) return null;
+      const method = pat.startsWith("*") && pat.endsWith("*") &&
+          pat.length > 1 ? "contains"
+        : pat.endsWith("*") ? "startsWith"
+        : pat.startsWith("*") ? "endsWith" : null;
+      if (!method) return null;
+      note("T1", construct, `glob pattern ${pat} lowered to ${method}()`);
+      return { kind: "call",
+        callee: { kind: "member", object: subject, name: method },
+        args: [{ kind: "string", value: core }] };
+    };
+    function commandExpr(words: W[]): Expr {
+      const head = words.length ? wordText(words[0]!) : null;
+      const args = words.slice(1);
+      const argE = (idx: number): Expr =>
+        args[idx] ? wordExpr(args[idx]!) : { kind: "string", value: "" };
+      if (head === null) {
+        losses.t2("expect/dynamic-command",
+          "command name is substituted; native-only in this subset");
+        return { kind: "string", value: "" };
+      }
+      switch (head) {
+        case "expr": {
+          const text = args.map((w) => w.k === "braced" ? w.text
+            : wordRaw(w)).join(" ");
+          try { return tclExpr(text); }
+          catch {
+            losses.t2("expect/expr",
+              `expr outside subset: ${text.slice(0, 60)}`);
+            return { kind: "int", value: 0 };
+          }
+        }
+        case "set":
+          if (args.length === 1) {
+            const name = wordText(args[0]!);
+            if (name) return substExpr("$" + name);
+          }
+          losses.t2("expect/set-expr",
+            "[set var value] assignment in value position is native-only");
+          return { kind: "string", value: "" };
+        case "llength":
+          note("T1", "expect/list", "llength lowered to len()");
+          return { kind: "call", callee: { kind: "name", name: "len" },
+            args: [argE(0)] };
+        case "lindex": {
+          note("T1", "expect/list", "lindex lowered to index access");
+          let obj = argE(0);
+          for (let k = 1; k < args.length; k++) {
+            const idxText = wordText(args[k]!);
+            if (idxText === "end" || /^end-\d+$/.test(idxText ?? "")) {
+              const back = idxText === "end" ? 1
+                : parseInt(idxText!.slice(4), 10) + 1;
+              obj = { kind: "index", object: obj, index: { kind: "binary",
+                op: "-", left: { kind: "call",
+                  callee: { kind: "name", name: "len" }, args: [obj] },
+                right: { kind: "int", value: back } } };
+            } else
+              obj = { kind: "index", object: obj, index: argE(k) };
+          }
+          return obj;
+        }
+        case "lrange": {
+          note("T1", "expect/list", "lrange (inclusive end) lowered to slice()");
+          const endText = args[2] ? wordText(args[2]) : null;
+          return { kind: "call", callee: { kind: "name", name: "slice" },
+            args: [argE(0), argE(1),
+              endText === "end" ? { kind: "null" }
+              : args[2] && /^\d+$/.test(wordText(args[2]) ?? "")
+                ? { kind: "int",
+                    value: parseInt(wordText(args[2])!, 10) + 1 }
+              : argE(2)] };
+        }
+        case "lsort": {
+          const plain = args.filter((w) =>
+            !(wordText(w) ?? "").startsWith("-"));
+          if (plain.length !== args.length)
+            note("T1", "expect/list",
+              "lsort options dropped; plain sorted() lowering");
+          return { kind: "call", callee: { kind: "name", name: "sorted" },
+            args: [plain.length ? wordExpr(plain[0]!) : argE(0)] };
+        }
+        case "list":
+          note("T1", "expect/list", "[list ...] lowered to an array");
+          return { kind: "array", items: args.map(wordExpr) };
+        case "join":
+          note("T1", "expect/list", "join lowered to a method call");
+          return { kind: "call",
+            callee: { kind: "member", object: argE(0), name: "join" },
+            args: [args[1] ? argE(1) : { kind: "string", value: " " }] };
+        case "split":
+          note("T1", "expect/string", "split lowered to a method call");
+          if (!args[1] || wordText(args[1]) === "") {
+            losses.t2("expect/string",
+              "split into characters (no separator) is native-only");
+            return argE(0);
+          }
+          return { kind: "call",
+            callee: { kind: "member", object: argE(0), name: "split" },
+            args: [argE(1)] };
+        case "string": {
+          const sub = args[0] ? wordText(args[0]) : null;
+          const member = (obj: number, name: string, rest: Expr[] = []) => {
+            note("T1", "expect/string",
+              `string ${sub} lowered to a method call`);
+            return { kind: "call",
+              callee: { kind: "member", object: argE(obj), name },
+              args: rest } as Expr;
+          };
+          if (sub === "length")
+            return { kind: "call", callee: { kind: "name", name: "len" },
+              args: [argE(1)] };
+          if (sub === "toupper") return member(1, "upper");
+          if (sub === "tolower") return member(1, "lower");
+          if (sub === "trim") return member(1, "trim");
+          if (sub === "trimleft") return member(1, "trimStart");
+          if (sub === "trimright") return member(1, "trimEnd");
+          if (sub === "index") {
+            note("T1", "expect/string", "string index lowered to index access");
+            return { kind: "index", object: argE(1), index: argE(2) };
+          }
+          if (sub === "first") return member(2, "indexOf", [argE(1)]);
+          if (sub === "last") return member(2, "lastIndexOf", [argE(1)]);
+          if (sub === "repeat") return member(1, "repeat", [argE(2)]);
+          if (sub === "range") {
+            note("T1", "expect/string",
+              "string range (inclusive end) lowered to slice()");
+            const endText = args[3] ? wordText(args[3]) : null;
+            return { kind: "call", callee: { kind: "name", name: "slice" },
+              args: [argE(1), argE(2),
+                endText === "end" ? { kind: "null" }
+                : /^\d+$/.test(endText ?? "")
+                  ? { kind: "int", value: parseInt(endText!, 10) + 1 }
+                : argE(3)] };
+          }
+          if (sub === "equal") {
+            const plain = args.slice(1).filter((w) =>
+              !(wordText(w) ?? "").startsWith("-"));
+            if (plain.length !== args.length - 1)
+              note("T1", "expect/string",
+                "string equal options (e.g. -nocase) dropped");
+            return { kind: "binary", op: "==",
+              left: wordExpr(plain[0] ?? args[1]!),
+              right: wordExpr(plain[1] ?? args[2]!) };
+          }
+          if (sub === "match") {
+            const pat = args[1] ? wordText(args[1]) : null;
+            const pred = pat !== null && args[2]
+              ? globPred(pat, argE(2), "expect/string-match") : null;
+            if (pred) return pred;
+            if (pat !== null && !/[*?[\]]/.test(pat))
+              return { kind: "binary", op: "==",
+                left: argE(2), right: { kind: "string", value: pat } };
+            losses.t2("expect/string-match",
+              `string match pattern ${pat ?? "?"} is native-only in this subset`);
+            return { kind: "bool", value: false };
+          }
+          losses.t2("expect/string",
+            `string ${sub ?? "?"} is native-only in this subset`);
+          return { kind: "string", value: "" };
+        }
+        case "dict": {
+          const sub = args[0] ? wordText(args[0]) : null;
+          if (sub === "create") {
+            note("T1", "expect/dict", "dict create lowered to a map");
+            const entries: { key: Expr; value: Expr }[] = [];
+            for (let k = 1; k + 1 < args.length; k += 2)
+              entries.push({ key: wordExpr(args[k]!),
+                value: wordExpr(args[k + 1]!) });
+            return { kind: "map", entries };
+          }
+          if (sub === "get") {
+            note("T1", "expect/dict", "dict get lowered to member/index access");
+            let obj = argE(1);
+            for (let k = 2; k < args.length; k++) {
+              const key = wordText(args[k]!);
+              obj = k === 2 && key && /^[A-Za-z_]\w*$/.test(key)
+                ? { kind: "member", object: obj, name: key }
+                : { kind: "index", object: obj, index: argE(k) };
+            }
+            return obj;
+          }
+          if (sub === "exists") {
+            note("T1", "expect/dict",
+              "dict exists lowered to a null check on the key");
+            return { kind: "binary", op: "!=",
+              left: { kind: "index", object: argE(1), index: argE(2) },
+              right: { kind: "null" } };
+          }
+          if (sub === "size")
+            return { kind: "call", callee: { kind: "name", name: "len" },
+              args: [argE(1)] };
+          losses.t2("expect/dict",
+            `dict ${sub ?? "?"} is native-only in this subset`);
+          return { kind: "string", value: "" };
+        }
+        case "format": {
+          const fmt = args[0] ? wordText(args[0]) : null;
+          if (fmt !== null && /^([^%]|%%|%[-+ 0-9.]*[sdfxXoeEgGc])*$/
+              .test(fmt)) {
+            note("T1", "expect/format",
+              "format lowered to interpolation; field widths dropped");
+            const parts: (string | Expr)[] = [];
+            let ai = 1;
+            for (const piece of fmt.split(/(%[-+ 0-9.]*[sdfxXoeEgGc]|%%)/)) {
+              if (!piece) continue;
+              if (piece === "%%") parts.push("%");
+              else if (piece.startsWith("%")) parts.push(argE(ai++));
+              else parts.push(piece);
+            }
+            return parts.length === 1 && typeof parts[0] !== "string"
+              ? parts[0] as Expr : { kind: "interp", parts };
+          }
+          losses.t2("expect/format",
+            `format string ${fmt ?? "?"} is native-only in this subset`);
+          return { kind: "string", value: "" };
+        }
+        case "info": {
+          if (args[0] && wordText(args[0]) === "exists" && args[1]) {
+            note("T1", "expect/info-exists",
+              "info exists lowered to a null check");
+            const name = wordText(args[1]) ?? "";
+            return { kind: "binary", op: "!=",
+              left: substExpr("$" + name),
+              right: { kind: "null" } };
+          }
+          break;
+        }
+        case "file": {
+          const sub = args[0] ? wordText(args[0]) : null;
+          if (sub && ["exists", "isfile", "isdirectory", "readable",
+              "writable", "executable", "owned"].includes(sub)) {
+            losses.t2("expect/file",
+              `file ${sub} (filesystem state) is native-only in this subset`);
+            return { kind: "bool", value: false };
+          }
+          break;
+        }
+        case "regexp": case "regsub": {
+          const plain = args.filter((w) =>
+            !(wordText(w) ?? "").startsWith("-"));
+          if (plain.length > 2 || args.some((w) =>
+              ["-inline", "-all"].includes(wordText(w) ?? ""))) {
+            losses.t2(`expect/${head}`,
+              `${head} with match variables/-inline is native-only`);
+            return { kind: "string", value: "" };
+          }
+          break;
+        }
+        case "puts":
+          return { kind: "call", callee: { kind: "name", name: "print" },
+            args: args.filter((w) => wordText(w) !== "-nonewline")
+              .map(wordExpr) };
+        case "eval": case "uplevel": case "subst": case "apply":
+        case "catch": case "if": case "while": case "for": case "foreach":
+        case "incr": case "append": case "lappend": case "proc":
+        case "namespace": case "scan": case "lmap": case "time":
+          losses.t2(`expect/${head}`,
+            `[${head} ...] in value position is native-only in this subset`);
+          return { kind: "string", value: "" };
+      }
+      return { kind: "call",
+        callee: { kind: "name", name: sanitize(head) },
+        args: args.map(wordExpr) };
+    }
+    // ---- statements ------------------------------------------------------
+    const scriptStmts = (w: W, known: Set<string>): Stmt[] => {
+      if (w.k === "bare") {
+        losses.t2("expect/script",
+          "script body is a substituted word; native-only in this subset");
+        return [{ kind: "native", source: wordRaw(w), lang: "expect" }];
+      }
+      return parseStmts(parseCommands(w.text), known, false);
+    };
+    const declareVar = (known: Set<string>, name: string,
+        value: Expr): Stmt => {
+      const isNew = !known.has(name);
+      known.add(name);
+      return isNew
+        ? { kind: "let", name, mutable: true, init: value }
+        : { kind: "assign", target: { kind: "name", name }, op: "=",
+            value };
+    };
+    /** expect/interact: flags, then pattern(s) or pattern-action block. */
+    const expectStmt = (head: string, args: W[],
+        known: Set<string>): Stmt => {
+      let mode: string | null = null;
+      let nocase = false;
+      let spawnId: Expr | null = null;
+      let k = 0;
+      while (k < args.length) {
+        const f = wordText(args[k]!);
+        if (f === "-re" || f === "-glob" || f === "-exact") mode = f.slice(1);
+        else if (f === "-nocase") nocase = true;
+        else if (f === "-i" && args[k + 1]) {
+          spawnId = wordExpr(args[k + 1]!);
+          k++;
+        } else if (f === "--") { k++; break; }
+        else break;
+        k++;
+      }
+      const rest = args.slice(k);
+      const wrap = (pat: Expr, m: string | null, nc: boolean): Expr => {
+        let e = pat;
+        if (m) e = { kind: "call",
+          callee: { kind: "name", name: m }, args: [e] };
+        if (nc) e = { kind: "call",
+          callee: { kind: "name", name: "nocase" }, args: [e] };
+        return e;
+      };
+      const idArg: Expr[] = spawnId
+        ? [{ kind: "call", callee: { kind: "name", name: "spawn_id" },
+            args: [spawnId] }]
+        : [];
+      if (spawnId)
+        note("T1", "expect/spawn-id",
+          "-i spawn_id lowered to a spawn_id() argument");
+      const blockArgs = (armWords: W[]): Expr[] | null => {
+        const out: Expr[] = [...idArg];
+        let a = 0;
+        while (a < armWords.length) {
+          let m = mode, nc = nocase;
+          while (a < armWords.length) {
+            const f = wordText(armWords[a]!);
+            if (f === "-re" || f === "-glob" || f === "-exact") {
+              m = f.slice(1); a++;
+            } else if (f === "-nocase") { nc = true; a++; }
+            else if (f === "-i") {
+              losses.t2("expect/spawn-id",
+                "per-pattern -i spawn_id is native-only in this subset");
+              a += 2;
+            } else break;
+          }
+          if (a >= armWords.length) break;
+          const patWord = armWords[a++]!;
+          const patText = wordText(patWord);
+          const keyword = !m && patWord.k === "bare" && patText !== null &&
+            ["timeout", "eof", "default", "full_buffer"].includes(patText);
+          out.push(wrap(keyword
+            ? { kind: "name", name: patText! } : wordExpr(patWord), m, nc));
+          const body = a < armWords.length
+            ? scriptStmts(armWords[a++]!, known) : [];
+          out.push({ kind: "lambda", params: [], body });
+        }
+        return out.length > idArg.length ? out : null;
+      };
+      // single braced word = pattern-action block
+      const armCandidate = rest.length === 1 && rest[0]!.k === "braced"
+        ? listWords(rest[0]!.text) : null;
+      const isBlockArms = (ws: W[]): boolean => {
+        let a = 0, bodies = 0;
+        while (a < ws.length) {
+          while (a < ws.length &&
+              ["-re", "-glob", "-exact", "-nocase"]
+                .includes(wordText(ws[a]!) ?? "")) a++;
+          if (a < ws.length && wordText(ws[a]!) === "-i") a += 2;
+          if (a >= ws.length) return false;
+          a++; // pattern
+          if (a < ws.length) {
+            if (ws[a]!.k !== "braced") return false;
+            a++; bodies++;
+          }
+        }
+        return bodies > 0;
+      };
+      if (armCandidate && isBlockArms(armCandidate)) {
+        const arms = blockArgs(armCandidate);
+        if (arms) {
+          note("T1", "expect/block",
+            `${head} pattern-action block lowered to pattern + lambda args; ` +
+            "timeout/eof/default are bare names");
+          return { kind: "expr", expr: { kind: "call",
+            callee: { kind: "name", name: head }, args: arms } };
+        }
+      }
+      // pattern {body} pattern {body} without outer braces
+      if (rest.length >= 2 && rest.length % 2 === 0 &&
+          rest.some((w, idx) => idx % 2 === 1 && w.k === "braced")) {
+        const arms = blockArgs(rest);
+        if (arms) {
+          note("T1", "expect/block",
+            `${head} pattern-action pairs lowered to pattern + lambda args`);
+          return { kind: "expr", expr: { kind: "call",
+            callee: { kind: "name", name: head }, args: arms } };
+        }
+      }
+      if (!rest.length && head === "interact")
+        return { kind: "expr", expr: { kind: "call",
+          callee: { kind: "name", name: head }, args: idArg } };
+      if (!rest.length) {
+        losses.t2(`expect/${head}`, `${head} with no pattern`);
+        return { kind: "native", source: head, lang: "expect" };
+      }
+      return { kind: "expr", expr: { kind: "call",
+        callee: { kind: "name", name: head },
+        args: [...idArg, ...rest.map((w) => wrap(wordExpr(w), mode, nocase))] } };
+    };
+    function parseStmts(cmds: Cmd[], known: Set<string>,
+        topLevel: boolean): Stmt[] {
+      const out: Stmt[] = [];
+      for (const cmd of cmds) {
+        if ("comment" in cmd) {
+          out.push({ kind: "comment", text: cmd.comment });
+          continue;
+        }
+        const words = cmd.words;
+        const head = wordText(words[0]!);
+        const args = words.slice(1);
+        const raw = words.map(wordRaw).join(" ");
+        if (head === null || !/^[A-Za-z_][\w:.-]*$/.test(head)) {
+          losses.t2("expect/dynamic-command",
+            `command is substituted or malformed: ${raw.slice(0, 60)}`);
+          out.push({ kind: "native", source: raw, lang: "expect" });
+          continue;
+        }
+        const argText = (idx: number) =>
+          args[idx] ? wordText(args[idx]!) : null;
+        switch (head) {
+          case "proc": {
+            const name = argText(0);
+            if (!name || !args[1] || !args[2]) {
+              losses.t2("expect/proc", `malformed proc: ${raw.slice(0, 60)}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            const paramWords = listWords(
+              args[1]!.k === "bare" ? args[1]!.text : args[1]!.text);
+            const params: Param[] = paramWords.map((pw, idx) => {
+              if (pw.k === "braced" || pw.k === "quoted") {
+                const sub = listWords(pw.text);
+                const pname = sub[0] ? wordText(sub[0]) ?? "arg" : "arg";
+                return { name: sanitize(pname),
+                  ...(sub[1] ? { default: wordExpr(sub[1]) } : {}) };
+              }
+              const pname = wordText(pw) ?? `arg${idx + 1}`;
+              return pname === "args" && idx === paramWords.length - 1
+                ? { name: "args", variadic: true }
+                : { name: sanitize(pname) };
+            });
+            if (!topLevel)
+              note("T1", "expect/nested-proc",
+                `proc ${name} defined inside a body; lifted as a top-level fn`);
+            const bodyKnown = new Set(params.map((p) => p.name));
+            decls.push({ kind: "fn", name: sanitize(name), params,
+              body: scriptStmts(args[2]!, bodyKnown), exported: true });
+            break;
+          }
+          case "set": {
+            const name = argText(0);
+            if (!name) {
+              losses.t2("expect/set", `set with substituted name: ${raw}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            if (args.length === 1) {
+              out.push({ kind: "expr", expr: substExpr("$" + name) });
+              break;
+            }
+            if (args.length > 2) {
+              losses.t2("expect/set", `set with ${args.length} args`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            const valueWord = args[1]!;
+            let value: Expr;
+            if (valueWord.k === "braced" &&
+                listWords(valueWord.text).length > 1) {
+              note("T1", "expect/list",
+                "braced word list lowered to an array (Tcl lists are strings)");
+              value = { kind: "array",
+                items: listWords(valueWord.text).map(wordExpr) };
+            } else value = wordExpr(valueWord);
+            const elem = /^([A-Za-z_][\w:]*)\((.*)\)$/.exec(name);
+            if (elem) {
+              known.add(sanitize(elem[1]!));
+              out.push({ kind: "assign",
+                target: { kind: "index",
+                  object: { kind: "name", name: sanitize(elem[1]!) },
+                  index: substExpr(elem[2]!.includes("$")
+                    ? elem[2]! : "") .kind === "string" && !elem[2]!.includes("$")
+                    ? { kind: "string", value: elem[2]! }
+                    : substExpr(elem[2]!) },
+                op: "=", value });
+            } else out.push(declareVar(known, sanitize(name), value));
+            break;
+          }
+          case "append": case "lappend": {
+            const name = argText(0);
+            if (!name || args.length < 2) {
+              losses.t2(`expect/${head}`, `malformed ${head}: ${raw}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            known.add(sanitize(name));
+            if (head === "append") {
+              note("T1", "expect/append", "append lowered to +=");
+              const parts = args.slice(1).map(wordExpr);
+              const value: Expr = parts.length === 1 &&
+                  !["string", "interp"].includes(parts[0]!.kind)
+                ? { kind: "interp", parts: [parts[0]!] }
+                : parts.reduce((a, b): Expr => ({ kind: "binary", op: "+",
+                    left: a, right: b }));
+              out.push({ kind: "assign",
+                target: { kind: "name", name: sanitize(name) },
+                op: "+=", value });
+            } else {
+              note("T1", "expect/list", "lappend lowered to append()");
+              for (const w of args.slice(1))
+                out.push({ kind: "expr", expr: { kind: "call",
+                  callee: { kind: "member",
+                    object: { kind: "name", name: sanitize(name) },
+                    name: "append" },
+                  args: [wordExpr(w)] } });
+            }
+            break;
+          }
+          case "incr": {
+            const name = argText(0);
+            if (!name) {
+              losses.t2("expect/incr", `malformed incr: ${raw}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            known.add(sanitize(name));
+            out.push({ kind: "assign",
+              target: { kind: "name", name: sanitize(name) }, op: "+=",
+              value: args[1] ? wordExpr(args[1])
+                : { kind: "int", value: 1 } });
+            break;
+          }
+          case "lset": {
+            const name = argText(0);
+            if (!name || args.length < 3) {
+              losses.t2("expect/lset", `malformed lset: ${raw}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            let target: Expr = { kind: "name", name: sanitize(name) };
+            for (const w of args.slice(1, -1)) {
+              if ((wordText(w) ?? "").startsWith("end")) {
+                losses.t2("expect/lset",
+                  "lset with end index is native-only in this subset");
+                target = { kind: "name", name: sanitize(name) };
+                break;
+              }
+              target = { kind: "index", object: target,
+                index: wordExpr(w) };
+            }
+            out.push({ kind: "assign", target, op: "=",
+              value: wordExpr(args[args.length - 1]!) });
+            break;
+          }
+          case "lassign": {
+            if (args.length < 2) {
+              losses.t2("expect/lassign", `malformed lassign: ${raw}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            note("T1", "expect/lassign",
+              "lassign lowered to indexed assignments");
+            const list = wordExpr(args[0]!);
+            args.slice(1).forEach((w, idx) => {
+              const name = wordText(w) ?? `v${idx}`;
+              out.push(declareVar(known, sanitize(name),
+                { kind: "index", object: list,
+                  index: { kind: "int", value: idx } }));
+            });
+            break;
+          }
+          case "unset": {
+            const names = args.filter((w) =>
+              !(wordText(w) ?? "").startsWith("-"));
+            note("T1", "expect/unset",
+              "unset lowered to assigning null (definedness not modelled)");
+            for (const w of names) {
+              const name = wordText(w);
+              if (name)
+                out.push({ kind: "assign",
+                  target: { kind: "name", name: sanitize(name) },
+                  op: "=", value: { kind: "null" } });
+            }
+            break;
+          }
+          case "if": {
+            // if cond body ?elseif cond body? ?else body?
+            let k = 0;
+            const build = (): Stmt => {
+              const cond = condExpr(args[k++]!);
+              const then = args[k] ? scriptStmts(args[k++]!, known) : [];
+              let elseBody: Stmt[] | undefined;
+              const kw = args[k] ? wordText(args[k]!) : null;
+              if (kw === "elseif") {
+                k++;
+                elseBody = [build()];
+              } else if (kw === "else") {
+                k++;
+                elseBody = args[k] ? scriptStmts(args[k++]!, known) : [];
+              }
+              return { kind: "if", cond, then,
+                ...(elseBody?.length ? { else: elseBody } : {}) };
+            };
+            if (args.length < 2) {
+              losses.t2("expect/if", `malformed if: ${raw.slice(0, 60)}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+            } else out.push(build());
+            break;
+          }
+          case "while": {
+            if (args.length !== 2) {
+              losses.t2("expect/while", `malformed while: ${raw}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            out.push({ kind: "while", cond: condExpr(args[0]!),
+              body: scriptStmts(args[1]!, known) });
+            break;
+          }
+          case "for": {
+            if (args.length !== 4) {
+              losses.t2("expect/for", `malformed for: ${raw.slice(0, 60)}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            const init = scriptStmts(args[0]!, known);
+            const step = scriptStmts(args[2]!, known);
+            if (init.length > 1 || step.length > 1) {
+              losses.t2("expect/for",
+                "for with multi-statement init/next scripts is native-only");
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            note("T1", "expect/for", "Tcl for lowered to a C-style for");
+            out.push({ kind: "forC", init: init[0],
+              cond: condExpr(args[1]!), step: step[0],
+              body: scriptStmts(args[3]!, known) });
+            break;
+          }
+          case "foreach": {
+            if (args.length !== 3) {
+              losses.t2("expect/foreach",
+                "foreach with multiple var/list pairs is native-only");
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            const varWords = args[0]!.k === "braced"
+              ? listWords(args[0]!.text) : [args[0]!];
+            const listWord = args[1]!;
+            const iter: Expr = listWord.k === "braced"
+              ? { kind: "array",
+                  items: listWords(listWord.text).map(wordExpr) }
+              : wordExpr(listWord);
+            if (varWords.length === 1) {
+              const name = sanitize(wordText(varWords[0]!) ?? "item");
+              known.add(name);
+              out.push({ kind: "forEach", name, iter,
+                body: scriptStmts(args[2]!, known) });
+            } else if (varWords.length === 2) {
+              const keyName = sanitize(wordText(varWords[0]!) ?? "k");
+              const name = sanitize(wordText(varWords[1]!) ?? "v");
+              known.add(keyName); known.add(name);
+              let mapIter = iter;
+              if (iter.kind === "array") {
+                const entries: { key: Expr; value: Expr }[] = [];
+                for (let e = 0; e + 1 < iter.items.length; e += 2)
+                  entries.push({ key: iter.items[e]!,
+                    value: iter.items[e + 1]! });
+                mapIter = { kind: "map", entries };
+              }
+              note("T1", "expect/foreach",
+                "foreach {k v} lowered to key/value iteration");
+              out.push({ kind: "forEach", name, keyName, keyKind: "key",
+                iter: mapIter, body: scriptStmts(args[2]!, known) });
+            } else {
+              losses.t2("expect/foreach",
+                `foreach with ${varWords.length} variables is native-only`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+            }
+            break;
+          }
+          case "switch": {
+            let k = 0, mode = "exact", nocase = false;
+            while (k < args.length) {
+              const f = argText(k);
+              if (f === "-exact" || f === "-glob" || f === "-regexp") {
+                mode = f.slice(1); k++;
+              } else if (f === "-nocase") { nocase = true; k++; }
+              else if (f === "--") { k++; break; }
+              else break;
+            }
+            const subject = args[k] ? wordExpr(args[k]!) : null;
+            const armWords = args[k + 1] && args.length === k + 2 &&
+                args[k + 1]!.k === "braced"
+              ? listWords(args[k + 1]!.text) : args.slice(k + 1);
+            if (!subject || armWords.length < 2) {
+              losses.t2("expect/switch", `malformed switch: ${raw}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            if (mode === "regexp") {
+              losses.t2("expect/switch-regexp",
+                "switch -regexp patterns are native-only in this subset");
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            const cases: { cond: Expr | null; body: Stmt[] }[] = [];
+            let pending: Expr[] = [];
+            for (let a = 0; a + 1 < armWords.length; a += 2) {
+              const pat = wordText(armWords[a]!);
+              const bodyWord = armWords[a + 1]!;
+              let cond: Expr | null;
+              if (pat === "default") cond = null;
+              else if (mode === "glob" && pat !== null &&
+                  /[*?[]/.test(pat)) {
+                cond = globPred(pat, subject, "expect/switch-glob");
+                if (!cond) {
+                  losses.t2("expect/switch-glob",
+                    `switch glob pattern ${pat} is native-only`);
+                  cond = { kind: "bool", value: false };
+                }
+              } else {
+                const patExpr = wordExpr(armWords[a]!);
+                cond = { kind: "binary", op: "==",
+                  left: nocase
+                    ? { kind: "call", callee: { kind: "member",
+                        object: subject, name: "lower" }, args: [] }
+                    : subject,
+                  right: nocase && patExpr.kind === "string"
+                    ? { kind: "string", value: patExpr.value.toLowerCase() }
+                    : patExpr };
+              }
+              if (wordText(bodyWord) === "-") {
+                if (cond) pending.push(cond);
+                continue;
+              }
+              const body = scriptStmts(bodyWord, known);
+              const conds = [...pending, ...(cond ? [cond] : [])];
+              pending = [];
+              cases.push({
+                cond: cond === null && !conds.length ? null
+                  : conds.reduce((x, y): Expr => ({ kind: "binary",
+                      op: "||", left: x, right: y })),
+                body });
+            }
+            note("T1", "expect/switch",
+              `switch -${mode} lowered to an if/else chain`);
+            let chain: Stmt[] | undefined =
+              cases.find((c) => c.cond === null)?.body;
+            for (let ci = cases.length - 1; ci >= 0; ci--) {
+              const c = cases[ci]!;
+              if (c.cond === null) continue;
+              chain = [{ kind: "if", cond: c.cond, then: c.body,
+                else: chain }];
+            }
+            out.push(...(chain ?? []));
+            break;
+          }
+          case "catch": {
+            if (!args[0]) {
+              losses.t2("expect/catch", `malformed catch: ${raw}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            if (args[2])
+              note("T1", "expect/catch",
+                "catch options variable dropped, not modelled");
+            const catchName = args[1] ? argText(1) ?? undefined : undefined;
+            if (catchName) known.add(sanitize(catchName));
+            note("T1", "expect/catch", "catch lowered to try/catch");
+            out.push({ kind: "try", body: scriptStmts(args[0], known),
+              ...(catchName ? { catchName: sanitize(catchName) } : {}),
+              catchBody: [] });
+            break;
+          }
+          case "try": {
+            if (!args[0]) {
+              losses.t2("expect/try", `malformed try: ${raw}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            const body = scriptStmts(args[0], known);
+            let catchName: string | undefined;
+            let catchBody: Stmt[] | undefined;
+            let finallyBody: Stmt[] | undefined;
+            let bad = false;
+            for (let k = 1; k < args.length;) {
+              const kw = argText(k);
+              if (kw === "finally" && args[k + 1]) {
+                finallyBody = scriptStmts(args[k + 1]!, known);
+                k += 2;
+              } else if (kw === "on" && argText(k + 1) === "error" &&
+                  args[k + 2] && args[k + 3]) {
+                const vars = listWords(args[k + 2]!.text);
+                catchName = vars[0] ? wordText(vars[0]) ?? undefined
+                  : undefined;
+                if (vars.length > 1)
+                  note("T1", "expect/try",
+                    "try on error options variable dropped");
+                catchBody = scriptStmts(args[k + 3]!, known);
+                k += 4;
+              } else { bad = true; break; }
+            }
+            if (bad) {
+              losses.t2("expect/try",
+                "try on/trap handlers other than on error/finally are native-only");
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            note("T1", "expect/try", "try lowered to try/catch/finally");
+            out.push({ kind: "try", body,
+              ...(catchName ? { catchName: sanitize(catchName) } : {}),
+              ...(catchBody ? { catchBody } : {}),
+              ...(finallyBody ? { finallyBody } : {}) });
+            break;
+          }
+          case "expect": case "interact":
+            out.push(expectStmt(head, args, known));
+            break;
+          case "spawn": {
+            const exprs = args.map(wordExpr);
+            const joinedArg: Expr = exprs.every((e) =>
+                e.kind === "string" || e.kind === "int")
+              ? { kind: "string", value: exprs.map((e) =>
+                  e.kind === "string" ? e.value : String(
+                    (e as { value: number }).value)).join(" ") }
+              : { kind: "interp", parts: exprs.flatMap((e, idx) =>
+                  idx ? [" ", e] : [e]) };
+            out.push({ kind: "expr", expr: { kind: "call",
+              callee: { kind: "name", name: "spawn" },
+              args: exprs.length ? [joinedArg] : [] } });
+            break;
+          }
+          case "send": case "exp_send": case "send_user": case "send_tty":
+          case "send_log": case "puts": {
+            let k = 0;
+            const flags: Expr[] = [];
+            while (k < args.length) {
+              const f = argText(k);
+              if (f && /^--?$/.test(f) || f && /^-[a-z0-9]$/.test(f) ||
+                  f === "-nonewline") {
+                flags.push({ kind: "string", value: f! });
+                k++;
+                if (f === "-i" && args[k]) flags.push(wordExpr(args[k++]!));
+              } else break;
+            }
+            if (head === "puts" && k < args.length &&
+                ["stdout", "stderr"].includes(argText(k) ?? "")) {
+              flags.push({ kind: "string", value: argText(k)! });
+              k++;
+            }
+            const rest = args.slice(k).map(wordExpr);
+            if (head === "puts" && !flags.length)
+              out.push({ kind: "expr", expr: { kind: "call",
+                callee: { kind: "name", name: "print" }, args: rest } });
+            else
+              out.push({ kind: "expr", expr: { kind: "call",
+                callee: { kind: "name", name: head },
+                args: [...flags, ...rest] } });
+            break;
+          }
+          case "return": {
+            let k = 0, code: string | null = null;
+            while (k < args.length) {
+              const f = argText(k);
+              if (f === "-code" && args[k + 1]) {
+                code = argText(k + 1);
+                k += 2;
+              } else if (f === "-level" || f === "-options") {
+                losses.t2("expect/return",
+                  `return ${f} is native-only in this subset`);
+                k += 2;
+              } else break;
+            }
+            const value = args[k] ? wordExpr(args[k]!) : undefined;
+            if (code === "error")
+              out.push({ kind: "throw",
+                value: value ?? { kind: "string", value: "error" } });
+            else if (code === "break") out.push({ kind: "break" });
+            else if (code === "continue") out.push({ kind: "continue" });
+            else if (code && code !== "ok" && code !== "0") {
+              losses.t2("expect/return",
+                `return -code ${code} is native-only in this subset`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+            } else
+              out.push({ kind: "return",
+                ...(value ? { value } : {}) });
+            break;
+          }
+          case "error": case "throw":
+            out.push({ kind: "throw",
+              value: args[head === "throw" ? 1 : 0]
+                ? wordExpr(args[head === "throw" ? 1 : 0]!)
+                : { kind: "string", value: "error" } });
+            if (head === "throw")
+              note("T1", "expect/throw",
+                "throw type dropped; message kept");
+            break;
+          case "break": out.push({ kind: "break" }); break;
+          case "continue": out.push({ kind: "continue" }); break;
+          case "global": case "variable":
+            note("T1", "expect/global",
+              `${head} declaration dropped; variables are plain names in IR`);
+            break;
+          case "package": {
+            const sub = argText(0);
+            if (sub === "require") {
+              const name = args.find((w, idx) => idx > 0 &&
+                !(wordText(w) ?? "").startsWith("-") &&
+                !/^\d/.test(wordText(w) ?? ""));
+              note("T1", "expect/package",
+                "package require lowered to an import");
+              decls.push({ kind: "import",
+                source: name ? wordText(name) ?? "Expect" : "Expect" });
+            } else if (sub === "provide") {
+              note("T1", "expect/package",
+                "package provide dropped, not modelled");
+            } else
+              out.push({ kind: "expr", expr: commandExpr(words) });
+            break;
+          }
+          case "source": {
+            const file = argText(0);
+            if (file) {
+              note("T1", "expect/source", "source lowered to an import");
+              decls.push({ kind: "import", source: file });
+            } else {
+              losses.t2("expect/source",
+                "source with substituted path is native-only");
+              out.push({ kind: "native", source: raw, lang: "expect" });
+            }
+            break;
+          }
+          case "dict": {
+            const sub = argText(0);
+            if (sub === "set" && args.length >= 4) {
+              const name = argText(1);
+              if (name) {
+                known.add(sanitize(name));
+                let target: Expr = { kind: "name", name: sanitize(name) };
+                for (const w of args.slice(2, -1))
+                  target = { kind: "index", object: target,
+                    index: wordExpr(w) };
+                note("T1", "expect/dict", "dict set lowered to index assign");
+                out.push({ kind: "assign", target, op: "=",
+                  value: wordExpr(args[args.length - 1]!) });
+                break;
+              }
+            }
+            if (sub && ["unset", "incr", "append", "lappend", "with",
+                "update", "for", "map", "filter"].includes(sub)) {
+              losses.t2("expect/dict",
+                `dict ${sub} is native-only in this subset`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+              break;
+            }
+            out.push({ kind: "expr", expr: commandExpr(words) });
+            break;
+          }
+          case "array": {
+            const sub = argText(0);
+            if (sub === "set" && args[1] && args[2]) {
+              const name = argText(1);
+              const pairs = listWords(args[2]!.text);
+              const entries: { key: Expr; value: Expr }[] = [];
+              for (let e = 0; e + 1 < pairs.length; e += 2)
+                entries.push({ key: wordExpr(pairs[e]!),
+                  value: wordExpr(pairs[e + 1]!) });
+              note("T1", "expect/array", "array set lowered to a map");
+              if (name)
+                out.push(declareVar(known, sanitize(name),
+                  { kind: "map", entries }));
+              break;
+            }
+            out.push({ kind: "expr", expr: commandExpr(words) });
+            break;
+          }
+          case "expr": {
+            const text = args.map((w) => w.k === "braced" ? w.text
+              : wordRaw(w)).join(" ");
+            try {
+              out.push({ kind: "expr", expr: tclExpr(text) });
+            } catch {
+              losses.t2("expect/expr",
+                `expr outside subset: ${text.slice(0, 60)}`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+            }
+            break;
+          }
+          case "regexp": case "regsub": case "scan": {
+            const plain = args.filter((w) =>
+              !(wordText(w) ?? "").startsWith("-"));
+            const assignsVars = head === "scan" ? plain.length > 2
+              : plain.length > 2;
+            if (assignsVars) {
+              losses.t2(`expect/${head}`,
+                `${head} assigning match variables is native-only`);
+              out.push({ kind: "native", source: raw, lang: "expect" });
+            } else
+              out.push({ kind: "expr", expr: commandExpr(words) });
+            break;
+          }
+          case "eval": case "uplevel": case "upvar": case "apply":
+          case "lmap": case "time": case "vwait": case "trace":
+          case "rename": case "coroutine": case "namespace": {
+            losses.t2(`expect/${head}`,
+              `${head} (script/aliasing semantics) is native-only in this subset`);
+            out.push({ kind: "native", source: raw, lang: "expect" });
+            break;
+          }
+          case "after": {
+            if (args.length > 1 || ["idle", "cancel"].includes(argText(0) ?? "")) {
+              losses.t2("expect/after",
+                "after with a script (async) is native-only in this subset");
+              out.push({ kind: "native", source: raw, lang: "expect" });
+            } else
+              out.push({ kind: "expr", expr: commandExpr(words) });
+            break;
+          }
+          default:
+            out.push({ kind: "expr", expr: commandExpr(words) });
+        }
+      }
+      return out;
+    }
+    let top: Stmt[];
+    try {
+      top = parseStmts(parseCommands(joined), new Set(), true);
+    } catch (e) {
+      losses.t2("expect/parse",
+        `Tcl parse failed: ${e instanceof Error ? e.message : String(e)}`);
+      return [{ kind: "native", source: src.trim(), lang: "expect" }];
+    }
     if (top.length)
       decls.push({ kind: "fn", name: "main", params: [], body: top });
     return decls;
   },
   (decls, losses) => {
     const out: string[] = [];
-    const arg = (e: Expr): string => {
+    const noteE = once(losses);
+    const escQuoted = (s: string): string =>
+      s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+        .replace(/\$/g, "\\$").replace(/\[/g, "\\[")
+        .replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t");
+    const EXPR_FNS = ["abs", "int", "double", "round", "floor", "ceil",
+      "sqrt", "pow", "min", "max", "log", "log10", "exp", "sin", "cos",
+      "tan", "hypot", "fmod", "rand", "srand"];
+    const operand = (e: Expr): string => {
       switch (e.kind) {
-        case "string": return JSON.stringify(e.value);
         case "name": return `$${e.name}`;
         case "int": case "float": return String(e.value);
-        case "interp":
-          return `"${e.parts.map((p) => typeof p === "string" ? p
-            : p.kind === "name" ? `$${p.name}` : arg(p)).join("")}"`;
+        case "bool": return e.value ? "1" : "0";
+        case "string": return `"${escQuoted(e.value)}"`;
+        case "binary": return `(${condText(e)})`;
+        case "unary": return `${e.op}(${operand(e.expr)})`;
+        case "ternary":
+          return `(${condText(e.cond)} ? ${operand(e.then)} : ${operand(e.else)})`;
+        default: return arg(e);
+      }
+    };
+    const condText = (e: Expr): string => {
+      if (e.kind === "binary" && ["==", "!="].includes(e.op) &&
+          e.left.kind === "name" && e.right.kind === "null") {
+        noteE("T1", "expect/info-exists",
+          "null check emitted as info exists");
+        return `${e.op === "==" ? "!" : ""}[info exists ${e.left.name}]`;
+      }
+      if (e.kind === "binary") {
+        const stringy = (x: Expr) => x.kind === "string" ||
+          x.kind === "interp";
+        const op = e.op === "=="
+          ? (stringy(e.left) || stringy(e.right) ? "eq" : "==")
+          : e.op === "!="
+            ? (stringy(e.left) || stringy(e.right) ? "ne" : "!=")
+            : e.op;
+        return `${operand(e.left)} ${op} ${operand(e.right)}`;
+      }
+      if (e.kind === "unary" && e.op === "!")
+        return `!(${condText(e.expr)})`;
+      if (e.kind === "call" && e.callee.kind === "member" &&
+          ["contains", "includes"].includes(e.callee.name) && e.args[0])
+        return `${operand(e.args[0])} in ${operand(e.callee.object)}`;
+      return operand(e);
+    };
+    const arg = (e: Expr): string => {
+      switch (e.kind) {
+        case "string": return `"${escQuoted(e.value)}"`;
+        case "name": return `$${e.name}`;
+        case "int": case "float": return String(e.value);
         case "bool": return e.value ? "1" : "0";
         case "null": return '""';
+        case "interp":
+          return `"${e.parts.map((p) => typeof p === "string"
+            ? escQuoted(p)
+            : p.kind === "name" ? `$${p.name}` : arg(p)).join("")}"`;
         case "binary": {
           const stringy = (x: Expr): boolean => x.kind === "string" ||
             x.kind === "interp" ||
             (x.kind === "binary" && x.op === "+" &&
               (stringy(x.left) || stringy(x.right)));
           if (e.op === "+" && (stringy(e.left) || stringy(e.right))) {
-            const part = (x: Expr): string => x.kind === "string" ? x.value
+            const part = (x: Expr): string => x.kind === "string"
+              ? escQuoted(x.value)
               : x.kind === "name" ? `$${x.name}`
               : x.kind === "interp" ? x.parts.map((q) =>
-                  typeof q === "string" ? q : part(q)).join("")
+                  typeof q === "string" ? escQuoted(q) : part(q)).join("")
               : x.kind === "binary" && x.op === "+"
                 ? part(x.left) + part(x.right)
               : arg(x);
             return `"${part(e.left)}${part(e.right)}"`;
           }
-          return `[expr {${arg(e.left)} ${e.op === "==" ? "eq" : e.op === "!=" ? "ne" : e.op} ${arg(e.right)}}]`;
+          return `[expr {${condText(e)}}]`;
         }
-        case "unary": return `[expr {${e.op}${arg(e.expr)}}]`;
+        case "unary": return `[expr {${e.op}(${operand(e.expr)})}]`;
         case "ternary":
-          return `[expr {${arg(e.cond)} ? ${arg(e.then)} : ${arg(e.else)}}]`;
+          return `[expr {${condText(e.cond)} ? ${operand(e.then)} : ${operand(e.else)}}]`;
         case "call": {
           if (e.callee.kind === "member") {
             const obj = arg(e.callee.object);
             const method = e.callee.name;
-            if (method === "upper") return `[string toupper ${obj}]`;
-            if (method === "lower") return `[string tolower ${obj}]`;
-            if (method === "trim") return `[string trim ${obj}]`;
+            const simple: Record<string, string> = {
+              upper: "toupper", lower: "tolower", trim: "trim",
+              trimStart: "trimleft", trimEnd: "trimright" };
+            if (simple[method]) return `[string ${simple[method]} ${obj}]`;
+            if (method === "indexOf" && e.args[0])
+              return `[string first ${arg(e.args[0])} ${obj}]`;
+            if (method === "lastIndexOf" && e.args[0])
+              return `[string last ${arg(e.args[0])} ${obj}]`;
+            if (method === "repeat" && e.args[0])
+              return `[string repeat ${obj} ${arg(e.args[0])}]`;
+            if (method === "join")
+              return `[join ${obj} ${e.args[0] ? arg(e.args[0]) : '" "'}]`;
+            if (method === "split" && e.args[0])
+              return `[split ${obj} ${arg(e.args[0])}]`;
+            if (["contains", "includes"].includes(method) && e.args[0])
+              return `[expr {${operand(e.args[0])} in ${operand(e.callee.object)}}]`;
+            if (method === "startsWith" && e.args[0]?.kind === "string")
+              return `[string match "${escQuoted(e.args[0].value.replace(/[*?[\]\\]/g, "\\$&"))}*" ${obj}]`;
+            if (method === "endsWith" && e.args[0]?.kind === "string")
+              return `[string match "*${escQuoted(e.args[0].value.replace(/[*?[\]\\]/g, "\\$&"))}" ${obj}]`;
+            if (["replace", "replaceAll"].includes(method) &&
+                e.args[0]?.kind === "string" &&
+                e.args[1]?.kind === "string" &&
+                !/[\s{}]/.test(e.args[0].value + e.args[1].value)) {
+              losses.t1("expect/string-map",
+                `${method} emitted as string map (replaces all occurrences)`);
+              return `[string map {${e.args[0].value} ${e.args[1].value}} ${obj}]`;
+            }
+            if (method === "test" && e.callee.object.kind === "new" &&
+                e.callee.object.callee.kind === "name" &&
+                e.callee.object.callee.name === "RegExp" &&
+                e.callee.object.args[0] && e.args[0])
+              return `[regexp ${arg(e.callee.object.args[0])} ${arg(e.args[0])}]`;
             losses.t2("expect/expr",
               `method ${method} has no Expect form in this subset`);
             return '""';
           }
-          if (e.callee.kind === "name" && e.callee.name === "len" &&
-              e.args[0])
-            return `[llength ${arg(e.args[0])}]`;
-          if (e.callee.kind === "name" && e.callee.name === "slice" &&
-              e.args[0] && e.args[1]?.kind === "int" &&
-              e.args[2]?.kind === "int")
-            return `[string range ${arg(e.args[0])} ${e.args[1].value} ${e.args[2].value - 1}]`;
-          const callee = e.callee.kind === "name" ? e.callee.name : "cmd";
-          return `[${callee === "print" ? "puts" : callee}` +
-            (e.args.length ? " " + e.args.map(arg).join(" ") : "") + "]";
+          if (e.callee.kind === "name") {
+            const name = e.callee.name;
+            if (name === "len" && e.args[0])
+              return `[llength ${arg(e.args[0])}]`;
+            if (name === "sorted" && e.args[0])
+              return `[lsort ${arg(e.args[0])}]`;
+            if (name === "slice" && e.args[0] && e.args[1]) {
+              noteE("T1", "expect/slice",
+                "slice emitted as string range; list slice (lrange) is not distinguished in IR");
+              const to = e.args[2];
+              return `[string range ${arg(e.args[0])} ${arg(e.args[1])} ` +
+                `${to?.kind === "int" ? to.value - 1
+                  : !to || to.kind === "null" ? "end" : arg(to)}]`;
+            }
+            if (EXPR_FNS.includes(name))
+              return `[expr {${name}(${e.args.map(operand).join(", ")})}]`;
+            if (["re", "glob", "exact", "nocase", "spawn_id"].includes(name)) {
+              losses.t2("expect/pattern-wrapper",
+                `${name}() wrapper outside expect/interact has no form`);
+              return e.args[0] ? arg(e.args[0]) : '""';
+            }
+            return `[${name === "print" ? "puts" : name}` +
+              (e.args.length ? " " + e.args.map(arg).join(" ") : "") + "]";
+          }
+          losses.t2("expect/expr", "call has no Expect form in this subset");
+          return '""';
         }
-        case "index":
+        case "index": {
+          if (e.object.kind === "name" && e.index.kind === "string")
+            return `$${e.object.name}(${e.index.value})`;
+          if (e.index.kind === "string")
+            return `[dict get ${arg(e.object)} ${arg(e.index)}]`;
           return `[lindex ${arg(e.object)} ${arg(e.index)}]`;
-        case "array": return `[list ${e.items.map(arg).join(" ")}]`;
+        }
+        case "array":
+          return `[list${e.items.length ? " " + e.items.map(arg).join(" ") : ""}]`;
+        case "map":
+          return `[dict create${e.entries.length ? " " + e.entries
+            .map((en) => `${arg(en.key)} ${arg(en.value)}`).join(" ") : ""}]`;
+        case "member":
+          if (["length", "count", "size"].includes(e.name))
+            return `[llength ${arg(e.object)}]`;
+          return `[dict get ${arg(e.object)} "${e.name}"]`;
         default:
           losses.t2("expect/expr", `${e.kind} expression has no Expect form`);
           return '""';
       }
     };
+    const literalList = (items: Expr[]): string | null =>
+      items.every((x) => x.kind === "string" &&
+        !/[\s{}$[\]\\"]/.test(x.value) && x.value !== "")
+        ? `{${items.map((x) => (x as { value: string }).value).join(" ")}}`
+        : null;
     const stmt = (s: Stmt, depth: number): string[] => {
       const pad = "  ".repeat(depth);
       switch (s.kind) {
         case "comment": return [`${pad}# ${s.text}`];
         case "let": case "assign": {
+          const value = s.kind === "let" ? s.init : s.value;
+          if (s.kind === "assign" && s.target.kind === "index") {
+            const t = s.target;
+            if (t.object.kind === "name" && t.index.kind === "string")
+              return [`${pad}set ${t.object.name}(${t.index.value}) ` +
+                `${value ? arg(value) : '""'}`];
+            if (t.object.kind === "name")
+              return [`${pad}lset ${t.object.name} ${arg(t.index)} ` +
+                `${value ? arg(value) : '""'}`];
+            losses.t2("expect/assign",
+              "nested index assignment has no Expect form in this subset");
+            return [`${pad}# slop T2 assign`];
+          }
           const name = s.kind === "let" ? s.name
             : s.target.kind === "name" ? s.target.name : "x";
-          const value = s.kind === "let" ? s.init : s.value;
           if (s.kind === "assign" && s.op === "+=" &&
               value?.kind === "int")
             return [`${pad}incr ${name}${value.value === 1 ? "" : " " + value.value}`];
           if (s.kind === "assign" && s.op === "+=" && value &&
               (value.kind === "string" || value.kind === "name" ||
-               value.kind === "interp"))
+               value.kind === "interp" ||
+               (value.kind === "binary" && value.op === "+")))
             return [`${pad}append ${name} ${arg(value)}`];
-          if (value?.kind === "array")
-            return [`${pad}set ${name} {${value.items
-              .map((x) => x.kind === "string" ? x.value : arg(x))
-              .join(" ")}}`];
+          if (value?.kind === "array") {
+            const lit = literalList(value.items);
+            if (lit) return [`${pad}set ${name} ${lit}`];
+          }
           if (s.kind === "assign" && s.op !== "=")
-            return [`${pad}set ${name} [expr {$${name} ${s.op[0]} ${value ? arg(value) : "0"}}]`];
+            return [`${pad}set ${name} [expr {$${name} ${s.op[0]} ${value ? operand(value) : "0"}}]`];
           return [`${pad}set ${name} ${value ? arg(value) : '""'}`];
         }
         case "return":
           return [`${pad}return${s.value ? " " + arg(s.value) : ""}`];
+        case "throw":
+          return [`${pad}error ${s.value ? arg(s.value) : '"error"'}`];
         case "expr": {
           const e = s.expr;
           if (e.kind === "call" && e.callee.kind === "name" &&
               (e.callee.name === "main" || e.callee.name === "_main"))
-            return []; // main body inlined at top level
+            return [];
           if (e.kind === "call" && e.callee.kind === "member" &&
-              e.callee.name === "append" &&
+              ["append", "push"].includes(e.callee.name) &&
               e.callee.object.kind === "name")
             return [`${pad}lappend ${e.callee.object.name} ` +
               `${e.args.map(arg).join(" ")}`];
           if (e.kind === "call" && e.callee.kind === "name") {
             const name = e.callee.name === "print" ? "puts" : e.callee.name;
+            if ((name === "expect" || name === "interact") &&
+                e.args.some((a) => a.kind === "lambda")) {
+              const lines: string[] = [];
+              let rest = e.args;
+              let idPart = "";
+              if (rest[0]?.kind === "call" &&
+                  rest[0].callee.kind === "name" &&
+                  rest[0].callee.name === "spawn_id" && rest[0].args[0]) {
+                idPart = ` -i ${arg(rest[0].args[0])}`;
+                rest = rest.slice(1);
+              }
+              lines.push(`${pad}${name}${idPart} {`);
+              for (let a = 0; a + 1 < rest.length; a += 2) {
+                let pat = rest[a]!;
+                const flags: string[] = [];
+                while (pat.kind === "call" && pat.callee.kind === "name" &&
+                    ["re", "glob", "exact", "nocase"].includes(pat.callee.name) &&
+                    pat.args[0]) {
+                  flags.unshift("-" + pat.callee.name);
+                  pat = pat.args[0];
+                }
+                const patText = pat.kind === "name" &&
+                    ["timeout", "eof", "default", "full_buffer"]
+                      .includes(pat.name)
+                  ? pat.name : arg(pat);
+                const body = rest[a + 1]!;
+                const bodyStmts = body.kind === "lambda" &&
+                    Array.isArray(body.body) ? body.body : [];
+                if (!bodyStmts.length)
+                  lines.push(`${pad}  ${[...flags, patText].join(" ")} {}`);
+                else
+                  lines.push(
+                    `${pad}  ${[...flags, patText].join(" ")} {`,
+                    ...bodyStmts.flatMap((x) => stmt(x, depth + 2)),
+                    `${pad}  }`);
+              }
+              lines.push(`${pad}}`);
+              return lines;
+            }
+            if (name === "expect" || name === "interact") {
+              let rest = e.args;
+              const parts: string[] = [];
+              if (rest[0]?.kind === "call" &&
+                  rest[0].callee.kind === "name" &&
+                  rest[0].callee.name === "spawn_id" && rest[0].args[0]) {
+                parts.push("-i", arg(rest[0].args[0]));
+                rest = rest.slice(1);
+              }
+              for (const a of rest) {
+                let pat = a;
+                const flags: string[] = [];
+                while (pat.kind === "call" && pat.callee.kind === "name" &&
+                    ["re", "glob", "exact", "nocase"].includes(pat.callee.name) &&
+                    pat.args[0]) {
+                  flags.unshift("-" + pat.callee.name);
+                  pat = pat.args[0];
+                }
+                parts.push(...flags, arg(pat));
+              }
+              return [`${pad}${name}${parts.length ? " " + parts.join(" ") : ""}`];
+            }
+            if (name === "puts" && e.args.length > 1 &&
+                !(e.args[0]!.kind === "string" &&
+                  (/^-/.test(e.args[0]!.value) ||
+                   ["stdout", "stderr"].includes(e.args[0]!.value))) &&
+                e.args.every((a) => ["string", "name", "interp", "int"]
+                  .includes(a.kind)))
+              return [`${pad}puts "${e.args.map((a) => a.kind === "string"
+                ? escQuoted(a.value)
+                : a.kind === "name" ? `$${a.name}`
+                : a.kind === "int" ? String(a.value)
+                : arg(a).slice(1, -1)).join(" ")}"`];
+            const rendered = e.args.map((a, idx) =>
+              a.kind === "string" &&
+              (/^--?$/.test(a.value) || /^-[a-z0-9]$/.test(a.value) ||
+               a.value === "-nonewline" ||
+               (name === "puts" && idx === 0 &&
+                ["stdout", "stderr"].includes(a.value)))
+                ? a.value : arg(a));
             return [`${pad}${name}` +
-              (e.args.length ? " " + e.args.map(arg).join(" ") : "")];
+              (rendered.length ? " " + rendered.join(" ") : "")];
           }
           losses.t2("expect/expr", "expression has no Expect form");
           return [`${pad}# slop T2 expr`];
         }
         case "if": {
-          const cond = s.cond.kind === "binary"
-            ? `${arg(s.cond.left)} ${s.cond.op === "==" ? "eq" : s.cond.op === "!=" ? "ne" : s.cond.op} ${arg(s.cond.right)}`
-            : arg(s.cond);
-          return [`${pad}if {${cond}} {`,
-            ...s.then.flatMap((x) => stmt(x, depth + 1)),
-            ...(s.else?.length
-              ? [`${pad}} else {`,
-                 ...s.else.flatMap((x) => stmt(x, depth + 1))]
-              : []),
-            `${pad}}`];
+          const lines = [`${pad}if {${condText(s.cond)}} {`,
+            ...s.then.flatMap((x) => stmt(x, depth + 1))];
+          let elseBody = s.else;
+          while (elseBody?.length === 1 && elseBody[0]!.kind === "if") {
+            const inner = elseBody[0] as Extract<Stmt, { kind: "if" }>;
+            lines.push(`${pad}} elseif {${condText(inner.cond)}} {`,
+              ...inner.then.flatMap((x) => stmt(x, depth + 1)));
+            elseBody = inner.else;
+          }
+          if (elseBody?.length)
+            lines.push(`${pad}} else {`,
+              ...elseBody.flatMap((x) => stmt(x, depth + 1)));
+          lines.push(`${pad}}`);
+          return lines;
         }
-        case "while": {
-          const cond = s.cond.kind === "binary"
-            ? `${arg(s.cond.left)} ${s.cond.op} ${arg(s.cond.right)}`
-            : arg(s.cond);
-          return [`${pad}while {${cond}} {`,
+        case "while":
+          return [`${pad}while {${condText(s.cond)}} {`,
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
-        }
         case "forEach": {
           const iter = s.iter.kind === "array"
-            ? s.iter.items.map((x) => x.kind === "string" ? x.value : arg(x)).join(" ")
+            ? literalList(s.iter.items) ?? arg(s.iter)
             : arg(s.iter);
-          return [`${pad}foreach ${s.name} {${iter}} {`,
+          const vars = s.keyName ? `{${s.keyName} ${s.name}}` : s.name;
+          return [`${pad}foreach ${vars} ${iter} {`,
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
+        }
+        case "forC": {
+          const inline = (x?: Stmt) => x
+            ? stmt(x, 0).map((l) => l.trim()).join("; ") : "";
+          return [`${pad}for {${inline(s.init)}} ` +
+            `{${s.cond ? condText(s.cond) : "1"}} {${inline(s.step)}} {`,
+            ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
+        }
+        case "forRange":
+          losses.t1("expect/for-range", "range loop bridged as Tcl for");
+          return [`${pad}for {set ${s.name} ${arg(s.from)}} ` +
+            `{$${s.name} ${s.inclusive ? "<=" : "<"} ${operand(s.to)}} ` +
+            `{incr ${s.name}} {`,
+            ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
+        case "try": {
+          const bodyLines = s.body.flatMap((x) => stmt(x, depth + 1));
+          if (s.catchBody?.length || s.finallyBody?.length) {
+            const lines = [`${pad}try {`, ...bodyLines];
+            if (s.catchBody?.length)
+              lines.push(`${pad}} on error {${s.catchName ?? "msg"}} {`,
+                ...s.catchBody.flatMap((x) => stmt(x, depth + 1)));
+            if (s.finallyBody?.length)
+              lines.push(`${pad}} finally {`,
+                ...s.finallyBody.flatMap((x) => stmt(x, depth + 1)));
+            lines.push(`${pad}}`);
+            return lines;
+          }
+          return [`${pad}catch {`, ...bodyLines,
+            `${pad}}${s.catchName ? " " + s.catchName : ""}`];
         }
         case "break": case "continue": return [`${pad}${s.kind}`];
         case "native":
-          if (s.lang === "expect") return [pad + s.source];
+          if (s.lang === "expect")
+            return s.source.split("\n").map((l) => pad + l);
           losses.t2(`native/${s.lang}`, `native ${s.lang} cannot emit as expect`);
           return [`${pad}# slop T2 native ${s.lang}`];
         default:
@@ -7571,14 +9798,30 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           return [`${pad}# slop T2 ${s.kind}`];
       }
     };
-    for (const d of decls) {
+    const ordered = [...decls].sort((a, b) => {
+      const rank = (d: Decl) => d.kind === "import" ? 0
+        : d.kind === "fn" && d.name !== "main" && d.name !== "_main" ? 1 : 2;
+      return rank(a) - rank(b);
+    });
+    for (const d of ordered) {
       if (d.kind === "fn" && (d.name === "main" || d.name === "_main"))
         out.push(...d.body.flatMap((s) => stmt(s, 0)));
-      else if (d.kind === "fn")
-        out.push(`proc ${d.name} {${d.params.map((p) => p.name).join(" ")}} {`,
+      else if (d.kind === "fn") {
+        if (d.typeParams?.length)
+          losses.t1("expect/generics", "generic type parameters erased");
+        if (d.async)
+          losses.t2("expect/async", "async proc has no Expect form");
+        const params = d.params.map((p) => p.variadic ? "args"
+          : p.default ? `{${p.name} ${arg(p.default)}}` : p.name).join(" ");
+        out.push(`proc ${d.name} {${params}} {`,
           ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
-      else if (d.kind === "comment") out.push(`# ${d.text}`);
-      else if (d.kind === "const")
+      } else if (d.kind === "comment") out.push(`# ${d.text}`);
+      else if (d.kind === "import") {
+        losses.t1("expect/import",
+          `import ${d.source} emitted as package require/source`);
+        out.push(/[/.]/.test(d.source)
+          ? `source ${d.source}` : `package require ${d.source}`);
+      } else if (d.kind === "const")
         out.push(...stmt({ kind: "let", name: d.name, mutable: false,
           init: d.value }, 0));
       else if (d.kind === "native" && d.lang === "expect") out.push(d.source);
