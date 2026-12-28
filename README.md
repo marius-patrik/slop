@@ -45,7 +45,10 @@ folder / .zip / GitHub repo), `framework`, `verify`, `corpus`, `list
 `eject --check <dir>` (standalone project), `params <manifest.json>
 --src <dir>` (dead-parameter report), `schema-hash <value.json>`,
 `incremental --to <lang> <dir> --out <dir> [--cache <file>]`, and
-`file --to <lang> <file>` (single-file API with diagnostics). Exit
+`file --to <lang> <file>` (single-file API with diagnostics), and
+`tsx-rune <file.tsx> [--out <file.rs>] [--ir]` (drop-in TSX -> Rune
+IR / self-contained Rust: hooks state, Tailwind subset, pure TS
+functions, Rust fn registry; docs/TSX-RUNE.md). Exit
 codes: 0 ok · 1 usage/IO · 2 refused/invalid/dead/mismatch · verify
 3 failed / 4 skipped-or-incomplete. Library entry `src/index.ts`
 re-exports every module; name collisions are aliased there
@@ -54,6 +57,7 @@ incremental, `EjectImportRef`).
 
 ## Docs
 
+- [TSX -> Rune](docs/TSX-RUNE.md) — drop-in TSX transpiler subset, registry, refusals
 - [Frameworks](docs/FRAMEWORKS.md) — 498 presets, 4552 pair mappings, concept-table derivation
 - [Alignment index](docs/slop-alignment-index.md) — index, ADR approval order, contradictions resolved
 - [PRD](docs/slop-prd.md)

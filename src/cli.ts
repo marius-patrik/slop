@@ -24,6 +24,7 @@
 //   bun src/cli.ts schema-hash value.json [--version 1.0.0] [--expect-hash <hex>]
 //   bun src/cli.ts incremental --to rust <dir> --out <dir> [--cache cache.json]
 //   bun src/cli.ts file --to python [--from ts] file.ts [--out file.py] [--json]
+//   bun src/cli.ts tsx-rune Component.tsx [--out component.rs] [--ir] [--report]
 //
 // Contract: translated code -> stdout. Loss report JSON -> stderr, only with
 // --report, except on refusal where the report always goes to stderr.
@@ -69,6 +70,7 @@ import {
   schemaFingerprint,
   TranslationCache, executeIncremental,
   translateFile,
+  transpileTsx,
   type LossBudget, type LossReport, type ParamManifest, type StitchApp,
   type Tier, type VerifyTier,
   type TreeFile,
@@ -106,6 +108,8 @@ Usage:
                       [--allow-lossy] [--json]
   bun src/cli.ts file --to <lang> [--from <lang>] <file> [--out <path>]
                       [--allow-lossy] [--report] [--json]
+  bun src/cli.ts tsx-rune <file.tsx|-> [--out <file.rs>] [--ir]
+                      [--allow-lossy] [--report]
   bun src/cli.ts --help
 
 Options:
@@ -193,6 +197,7 @@ type Args = {
   expectHash?: string;
   cache?: string;
   mode?: string;
+  ir: boolean;
 };
 
 class UsageError extends Error {}
@@ -201,7 +206,7 @@ function parseArgs(argv: string[]): Args {
   const args: Args = { command: "", allowLossy: false, report: false,
     compileOnly: false, failOnSkip: false, json: false, all: false, include: [], exclude: [], noCopy: false,
     rest: [], capabilities: false, manifest: false, compose: false, explain: false,
-    check: false, force: false };
+    check: false, force: false, ir: false };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -246,6 +251,7 @@ function parseArgs(argv: string[]): Args {
       case "--expect-hash": args.expectHash = value("--expect-hash"); break;
       case "--cache": args.cache = value("--cache"); break;
       case "--mode": args.mode = value("--mode"); break;
+      case "--ir": args.ir = true; break;
       case "--help": case "-h": positional.push("--help"); break;
       default:
         if (a.startsWith("-") && a !== "-") throw new UsageError(`unknown option "${a}"`);
@@ -675,6 +681,22 @@ function runFile(args: Args): number {
   return result.report?.refused ? 2 : 1;
 }
 
+async function runTsxRune(args: Args): Promise<number> {
+  const file = needFile(args, "a .tsx input file");
+  const source = await readInput(file);
+  const result = transpileTsx(source, {
+    allowLossy: args.allowLossy,
+    sourceName: file === "-" ? "tsx" : basename(file),
+  });
+  const out = args.ir ? JSON.stringify(result.ir, null, 2) + "\n" : result.rust;
+  if (args.out) {
+    mkdirSync(dirname(args.out) || ".", { recursive: true });
+    writeFileSync(args.out, out);
+  } else process.stdout.write(out);
+  if (args.report) printReport(result.report);
+  return 0;
+}
+
 async function run(argv: string[]): Promise<number> {
   const args = parseArgs(argv);
 
@@ -709,9 +731,10 @@ async function run(argv: string[]): Promise<number> {
     case "schema-hash": return runSchemaHash(args);
     case "incremental": return runIncremental(args);
     case "file": return runFile(args);
+    case "tsx-rune": return runTsxRune(args);
   }
   if (args.command !== "translate" && args.command !== "framework" && args.command !== "verify")
-    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | verify | corpus | list | presets | lsp-bootstrap | stitch | loss | verify-tiers | eject | params | schema-hash | incremental | file)`);
+    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | verify | corpus | list | presets | lsp-bootstrap | stitch | loss | verify-tiers | eject | params | schema-hash | incremental | file | tsx-rune)`);
   if (!args.to) throw new UsageError(`--to is required for ${args.command}`);
   if (!args.file)
     throw new UsageError(`${args.command} needs an input file (or "-" for stdin)`);
