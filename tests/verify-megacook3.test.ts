@@ -196,9 +196,10 @@ describe("megacook3 real tools on this machine class (guarded)", () => {
     const src = "print(1)\n";
     for (const to of ["jsonc", "makefile", "ini"]) {
       const r = await verifyTranslation(src, "python", to);
-      // T2-refuse (ini) and compile-failed (emitted makefile is a doc
-      // embed, not make syntax — make really rejects it) are also honest
-      // verdicts; the invariant is never mismatch/verified for check-only
+      // T2-refuse (ini) is also an honest verdict; the makefile doc
+      // embed now emits a commented listing over a no-op target that
+      // make -n accepts (megacook4). The invariant is never
+      // mismatch/verified for check-only
       expect(["skipped", "refused", "compile-failed"],
         `${to}: ${r.reason}`).toContain(r.status);
       expect(r.verified).toBe(false);
