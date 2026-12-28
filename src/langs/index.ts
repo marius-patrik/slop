@@ -28,3 +28,4 @@ import "./misc";
 import "./esoteric";
 import "./query";
 import "./formats";
+import "./more-langs";

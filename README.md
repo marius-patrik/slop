@@ -14,6 +14,8 @@ for this slice; rest of slop design still gated). **110 presets any->any via
 IR** (108 hand + Kotlin/Swift spec-driven): code (TS/JS/Python/Rust/Go/Java/
 for this slice; rest of slop design still gated). **133 presets any->any via
 IR** (91 hand + Kotlin/Swift spec-driven): code (TS/JS/Python/Rust/Go/Java/
+for this slice; rest of slop design still gated). **116 presets any->any via
+IR** (114 hand + Kotlin/Swift spec-driven): code (TS/JS/Python/Rust/Go/Java/
 C#/PHP/Ruby/Haskell/Elixir/Lua/SQL/C/C++/Zig/Dart/Scala/R/Perl/Julia/OCaml/
 F#/Erlang/Gleam/Elm/PureScript/Reason/ReScript/Lisp/Scheme/Racket/Clojure/
 Nim/Crystal/D/V/Nix/Bash/PowerShell/Fish/ObjC/Pascal/Ada/Fortran/COBOL/VB/
@@ -27,6 +29,11 @@ LOLCODE/ArnoldC/Rockstar/HQ9+/INTERCAL/Unlambda/Lazy K/Binary Lambda). Taxonomy 
 knows **422 formats** (`list --all`, docs/TAXONOMY.md): 312 registered-but-
 Verilog/VHDL/Chisel), schema (GraphQL/Protobuf/Thrift). Taxonomy registry
 knows **422 formats** (`list --all`, docs/TAXONOMY.md): 289 registered-but-
+Verilog/VHDL/Chisel), schema (GraphQL/Protobuf/Thrift),
+more-langs batch (Odin/Carbon/Jakt/Chapel/Haxe/ActionScript/Apex/Noir/Leo/
+Tact/Cadence/FunC/Mojo/Vyper/CoffeeScript/LiveScript/Clarity/Pact/Delphi/
+ABAP/Standard ML/Tcl/AWK). Taxonomy registry
+knows **422 formats** (`list --all`, docs/TAXONOMY.md): 306 registered-but-
 unimplemented refuse T2 naming what a preset needs, never fake-translated.
 Framework/lib presets + pair mappings with alias rename maps. T0 exact /
 T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
