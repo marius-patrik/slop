@@ -515,7 +515,10 @@ describe("shells: loop init/compare, _main, batch for", () => {
       const code = translate(PY, "python", lang).code;
       expect(code).not.toContain("_main");
       expect(code).not.toContain("proc -main");
-      expect(code).toContain("[ $i -lt 3 ]");
+      // oil emits YSH brace form; posix/ksh emit [ -lt ] test form.
+      // Neither may emit `<` as redirection inside [ ].
+      if (lang === "oil") expect(code).toContain("while (i < 3) {");
+      else expect(code).toContain("[ $i -lt 3 ]");
       expect(code).not.toContain("[ $i < 3 ]");
       expect(code).toMatch(/i=0|var i = 0/);
     });

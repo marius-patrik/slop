@@ -6,6 +6,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
+import { isInterfaceClass, markerInfo } from "./megacook-shared";
 import { canonicalizeMethods, fixAppendStmts, flattenName, indent, isSpread, isSpreadEntry, mapExprs, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 // ---------------------------------------------------------------- types
@@ -202,7 +203,14 @@ class GoParser extends Parser {
       if (this.match("(")) {
         const args: Expr[] = [];
         if (!this.is(")")) {
-          do { args.push(this.parseExpr()); } while (this.match(",") && !this.is(")"));
+          do {
+            const arg = this.parseExpr();
+            if (this.match("...")) { // f(xs...) variadic spread
+              if (!this.losses.entries.some((e) => e.construct === "go/variadic-spread"))
+                this.losses.t1("go/variadic-spread", "variadic spread f(xs...) bridged as spread argument");
+              args.push({ kind: "call", callee: { kind: "name", name: "__spread" }, args: [arg] });
+            } else args.push(arg);
+          } while (this.match(",") && !this.is(")"));
         }
         this.expect(")");
         e = { kind: "call", callee: e, args };
@@ -429,7 +437,11 @@ function parseParams(p: Parser, losses: Losses): Param[] {
 }
 
 function parseRet(p: Parser, losses: Losses): Type | undefined {
-  if (p.is("{") || p.is(";") || p.eof() || p.is(")")) return undefined;
+  if (p.is("{") || p.is(";") || p.is("}") || p.eof() || p.is(")")) return undefined;
+  // return type must be on same line as `)` (interface methods are
+  // newline-separated; next line's method name is not a return type)
+  const prev = p.toks[p.pos - 1];
+  if (prev && p.peek().span.line !== prev.span.line) return undefined;
   if (p.is("(")) {
     p.next();
     const types: Type[] = [];
@@ -671,7 +683,32 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
     // optional init: switch x := f(); x { } / tagless switch { case cond: }
     let init: Stmt[] = [];
     let subject: Expr | null = null;
+    let typeSwitchBind: string | undefined;
+    let isTypeSwitch = false;
     if (!p.is("{")) {
+      // type switch: switch v := x.(type) / switch x.(type)
+      let scan = 0, depth = 0;
+      while (p.peek(scan).kind !== "eof") {
+        const v = p.peek(scan).value;
+        if (["(", "[", "{"].includes(v)) depth++;
+        else if ([")", "]", "}"].includes(v)) { if (depth === 0) break; depth--; }
+        if (depth === 0 && (v === ";" )) break;
+        if (v === "." && p.peek(scan + 1).value === "(" &&
+            p.peek(scan + 2).value === "type" && p.peek(scan + 3).value === ")") {
+          isTypeSwitch = true; break;
+        }
+        scan++;
+        if (scan > 200) break;
+      }
+      if (isTypeSwitch) {
+        if (p.peek().kind === "ident" && p.peek(1).value === ":=") {
+          typeSwitchBind = p.ident(); p.expect(":=");
+        }
+        subject = p.parseExpr(); // .(type) assertion consumed by GoParser
+        losses.t1("go/type-switch", "type switch lowered to instanceof if/else chain; bound variable keeps unasserted value");
+      }
+    }
+    if (!isTypeSwitch && !p.is("{")) {
       const save = p.pos, lossMark = losses.entries.length;
       try {
         const got = parseStmt(p, losses, true);
@@ -681,19 +718,32 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
         } else { p.pos = save; losses.entries.length = lossMark; subject = p.parseExpr(); }
       } catch { p.pos = save; losses.entries.length = lossMark; subject = p.parseExpr(); }
     }
-    if (subject && subject.kind === "call" && subject.callee.kind === "member" &&
-        subject.callee.name === "type") {
-      losses.t2("go/type-switch", "type switch is native-only");
-    }
     p.expect("{");
     const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
     while (!p.is("}") && !p.eof()) {
       p.skipSemis();
       if (p.is("}")) break;
       if (p.match("case")) {
-        const values = parseExprList(p);
+        let values: Expr[];
+        if (isTypeSwitch && subject) {
+          values = [];
+          do {
+            if (p.match("nil")) {
+              values.push({ kind: "binary", op: "==", left: subject, right: { kind: "null" } });
+            } else {
+              const ty = parseGoType(p, losses);
+              const tname = ty.kind === "named" ? ty.name
+                : ty.kind === "array" ? "[]" + (ty.of.kind === "named" ? ty.of.name : ty.of.kind)
+                : ty.kind;
+              values.push({ kind: "binary", op: "instanceof", left: subject,
+                right: { kind: "name", name: tname } });
+            }
+          } while (p.match(","));
+        } else values = parseExprList(p);
         p.expect(":");
-        cases.push({ values, body: [] });
+        const bindBody: Stmt[] = typeSwitchBind && subject
+          ? [{ kind: "let", name: typeSwitchBind, mutable: true, init: subject }] : [];
+        cases.push({ values, body: bindBody });
       } else if (p.match("default")) {
         p.expect(":");
         cases.push({ values: null, body: [] });
@@ -714,7 +764,8 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
       }
     }
     losses.t1("go/switch", "switch lowered to if/else chain");
-    return [...init, ...switchToIf(subject, cases, { losses, construct: "go/switch" })];
+    return [...init, ...switchToIf(isTypeSwitch ? null : subject, cases,
+      { losses, construct: "go/switch" })];
   }
   if (t.value === "break" || t.value === "continue") {
     p.next();
@@ -932,10 +983,34 @@ export const go = definePreset({
             decls.push({ kind: "struct", name, fields, exported: /^[A-Z]/.test(name) });
             if (typeParams) structTypeParams.set(name, typeParams);
           } else if (p.is("interface")) {
-            const from = p.pos;
-            parseGoType(p, losses);
-            losses.t2("go/interface", `interface type ${name} is native-only`);
-            decls.push({ kind: "native", source: `type ${name} ${tokenText(p, from, p.pos)}`, lang: "go" });
+            p.next();
+            p.expect("{");
+            const methods: Method[] = [];
+            let extendsName: string | undefined;
+            while (!p.is("}") && !p.eof()) {
+              p.skipSemis();
+              if (p.is("}")) break;
+              if (p.peek().kind === "comment") { p.next(); continue; }
+              const mname = p.ident();
+              if (p.is("(")) {
+                const params = parseParams(p, losses);
+                const ret = parseRet(p, losses);
+                methods.push({ name: mname, params, ret, body: [] });
+              } else {
+                // embedded interface (possibly pkg.Name / ~T / T | U)
+                let embedded = mname;
+                while (p.match(".")) embedded = p.ident();
+                if (!extendsName) extendsName = embedded;
+                else losses.t1("go/interface-embed",
+                  `embedded interface ${embedded} in ${name} dropped`);
+                while (!p.is(";") && !p.is("}") && !p.eof() &&
+                       p.peek().span.line === p.toks[p.pos - 1]!.span.line) p.next();
+              }
+              p.match(";");
+            }
+            p.expect("}");
+            decls.push({ kind: "class", name, fields: [], methods,
+              extends: extendsName, exported: /^[A-Z]/.test(name) });
           } else {
             const type = parseGoType(p, losses);
             if (!isAlias) losses.t1("go/defined-type", `defined type ${name} bridged as alias`);
@@ -1074,6 +1149,8 @@ export const go = definePreset({
             const c = `strings.Contains(${expr(e.right)}, ${expr(e.left)})`;
             return e.op === "in" ? c : `!${c}`;
           }
+          if (e.op === "instanceof")
+            return `func() bool { _, __ok := ${expr(e.left)}.(${expr(e.right)}); return __ok }()`;
           if (e.op === "is" || e.op === "is not")
             return `(${expr(e.left)} ${e.op === "is" ? "==" : "!="} ${expr(e.right)})`;
           if (e.op === ":=") return `(${expr(e.left)} = ${expr(e.right)})`;
@@ -1084,7 +1161,7 @@ export const go = definePreset({
         case "unary": return `${e.op === "~" ? "^" : e.op}${expr(e.expr)}`;
         case "call": {
           const flat = flattenName(e.callee);
-          const args = e.args.map(expr).join(", ");
+          const args = e.args.map((a) => isSpread(a) ? `${expr(spreadArg(a))}...` : expr(a)).join(", ");
           if (flat === "print" || flat === "fmt.Println" || flat === "fmt.Print") {
             flags.fmt = true;
             return `fmt.Println(${args})`;
@@ -1169,7 +1246,7 @@ export const go = definePreset({
           losses.t1("go/new", `new ${name}(...) bridged as &${name}{...} composite literal`);
           return e.fields?.length
             ? `&${name}{${e.fields.map((f, i) => `${f}: ${expr(e.args[i]!)}`).join(", ")}}`
-            : `&${name}{${e.args.map(expr).join(", ")}}`;
+            : `&${name}{${e.args.map((a) => isSpread(a) ? expr(spreadArg(a)) : expr(a)).join(", ")}}`;
         }
         case "await": return expr(e.expr);
         case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;
@@ -1235,7 +1312,48 @@ export const go = definePreset({
     };
 
     // split _main fragments merge into one main (never two)
-    const decls = mergeMainDecls(module.decls);
+    // Nested-decl markers -> Go local declarations (core generic marker
+    // rendering is not Go syntax and must not leak).
+    const lowerMarkers = (ss: Stmt[]): Stmt[] => ss.flatMap((s): Stmt[] => {
+      const rec = (b: Stmt[]) => lowerMarkers(b);
+      switch (s.kind) {
+        case "expr": {
+          const mk = markerInfo(s.expr);
+          if (!mk) return [s];
+          losses.t1(`go/nested-${mk.kind}`,
+            `nested ${mk.kind} ${mk.name} lowered to local declarations`);
+          if (mk.kind === "enum")
+            return mk.variants.map((v, i) => ({ kind: "let" as const,
+              name: v.name, mutable: false,
+              init: v.value.kind !== "null" ? v.value
+                : { kind: "int" as const, value: i } }));
+          return [
+            { kind: "comment", text: `${mk.kind} ${mk.name}${mk.extends ? ` extends ${mk.extends}` : ""}` },
+            ...mk.methods.map((m) => ({ kind: "let" as const,
+              name: `${mk.name}_${m.name}`, mutable: false,
+              init: { ...m.lambda, body: Array.isArray(m.lambda.body) &&
+                !m.lambda.body.length
+                ? [{ kind: "throw" as const,
+                    value: { kind: "string" as const, value: "not implemented" } }]
+                : m.lambda.body } })),
+          ];
+        }
+        case "if": return [{ ...s, then: rec(s.then),
+          else: s.else ? rec(s.else) : undefined }];
+        case "while": case "forRange": case "forEach": case "forC":
+          return [{ ...s, body: rec(s.body) }];
+        case "try": return [{ ...s, body: rec(s.body),
+          catchBody: s.catchBody ? rec(s.catchBody) : undefined,
+          catches: s.catches?.map((c) => ({ ...c, body: rec(c.body) })),
+          finallyBody: s.finallyBody ? rec(s.finallyBody) : undefined }];
+        default: return [s];
+      }
+    });
+    const decls = mergeMainDecls(module.decls).map((d) =>
+      d.kind === "fn" ? { ...d, body: lowerMarkers(d.body) }
+      : d.kind === "class" ? { ...d, methods: d.methods.map((m) =>
+          ({ ...m, body: lowerMarkers(m.body) })) }
+      : d);
 
     const imports: { source: string; alias?: string; names?: string[] }[] = [];
     const out: string[] = [];
@@ -1266,6 +1384,16 @@ export const go = definePreset({
             : `type ${d.name} struct{}`);
           break;
         case "class": {
+          if (isInterfaceClass(d)) {
+            const members = [
+              ...(d.extends ? [`\t${d.extends}`] : []),
+              ...d.methods.map((m) => `\t${m.name}(${m.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ")})${m.ret && m.ret.kind !== "void" ? " " + goType(m.ret) : ""}`),
+            ];
+            out.push(`type ${d.name} interface {\n${members.join("\n")}\n}`);
+            break;
+          }
+          if (d.methods.some((m) => m.async))
+            losses.t1("go/async", "async method emitted as plain method; goroutine model is native-only");
           const tp = d.typeParams?.length ? `[${d.typeParams.map((t) => `${t} any`).join(", ")}]` : "";
           out.push(d.fields.length
             ? `type ${d.name}${tp} struct {\n${d.fields.map((f) => `\t${f.name} ${goType(f.type)}`).join("\n")}\n}`

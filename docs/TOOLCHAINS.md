@@ -10,10 +10,12 @@ entry is `skipped` and names the missing tool — never a pass.
 ## Running the corpus
 
 - Local: `bun scripts/corpus-report.ts` — summary, toolchain honesty,
-  refusals ranked by entries/targets/side, skipped-by-missing-tool,
-  failures, slowest entries. Exit 3 on any
+  refusals ranked by sole-blocker/entries/targets/side, per-tag
+  counts, skipped detail + skipped-by-missing-tool, failures,
+  slowest entries. Exit 3 on any
   mismatch/compile-failed/run-failed, 2 on usage error.
   Flags: `--json`, `--to rust,go`, `--case add-clamp-sum,...`,
+  `--tag try,class,async,template-fn` (construct shard),
   `--concurrency N` (default 4), `--timeout-ms N` (per process,
   default 30000), `--top N`, `--shard i/n`.
 - Sharding: `--shard 0/4` … `--shard 3/4` partition all jobs
@@ -62,18 +64,21 @@ skipped-by-missing-tool list ranks installs by entries unlocked
 (pandoc 15, sqlfluff 12, clj-kondo/Rscript 10, fpc/scalac 9, then the
 8-entry single-language toolchains).
 
-## Corpus snapshot (dev VM, 2026-12-28)
+## Corpus snapshot (dev VM, 2026-12-28, megacook5-corpus)
 
-2273 entries: verified 60, compile-failed 13, refused 1263,
-skipped 937 (313 check-only by design, 569 missing tool, 55 other),
-mismatch/run-failed 0. Exit 3 is the 13 compile-failures:
-objective-cpp ×6 (clang present, Foundation headers absent — checker
-environment, not proven emitter bugs), makefile ×3, systemd-unit ×3,
-amaranth ×1.
+3022 entries (14 cases): verified 79, mismatch 0, compile-failed 0,
+run-failed 0, refused 1859, skipped 1084. Skipped detail:
+check-only-checked 80, check-only-missing-checker 233, missing-tool
+693, not-applicable 78 — the check-only split matters: 233 entries
+are two gaps (no differential possible AND checker absent), not one.
+Tag shard `--tag try,class,async,template-fn`: 1295 entries,
+35 verified, 0 failures, 1008 refused, 252 skipped.
 
-Refusals: 907 distinct T2 constructs, 188 targets refused on every
-case. Almost all are single-target emitter subsets (857 emit-side
-constructs). The one high-leverage shared construct is `template/fn`
-(63 entries, 21 template targets, 3 cases) — one fix there beats 21
-subset widenings. Next shared: `chain/print` (6 entries, 2 targets).
-No parse-side or crash refusals remain in the corpus.
+Refusals: 1034 distinct T2 constructs over 1859 refused entries
+(sum of per-construct entries is larger; entries carry several),
+191 targets refused on every case, 11/455 targets verified at
+least once here. Ranked by sole-blocker entries, the one
+high-leverage shared construct is still `template/fn` (84
+sole-blocker entries, 21 template targets) — one fix there beats
+21 subset widenings. Everything else in the top ranks is a
+single-target emitter subset (9 sole-blocker entries each).

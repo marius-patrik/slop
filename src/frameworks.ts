@@ -855,12 +855,62 @@ export function frameworkAliasCollisions(): FrameworkAliasCollision[] {
     : a.target < b.target ? -1 : a.target > b.target ? 1 : 0));
 }
 
+/** Generated registry accounting, so published counts are derived from
+ *  the tables, never hand-maintained: base presets, unique ordered
+ *  pairs, per-category derived pairs, and the pairs derived by more
+ *  than one category (counted once in `pairs`). `derivedPairs` is the
+ *  sum over categories; `pairs` is what the registry actually holds,
+ *  so derivedPairs - pairs must equal the overlap multiplicity. */
+export type FrameworkPairCoverage = {
+  base: number;
+  pairs: number;
+  derivedPairs: number;
+  categories: Record<string, { members: number; derivedPairs: number }>;
+  overlaps: { pair: string; categories: string[] }[];
+};
+export function frameworkPairCoverage(): FrameworkPairCoverage {
+  const all = listFrameworks();
+  const categories: FrameworkPairCoverage["categories"] = {};
+  const derivedBy = new Map<string, string[]>();
+  let derivedPairs = 0;
+  for (const [category, members] of Object.entries(FRAMEWORK_GROUPS)) {
+    const n = members.length * (members.length - 1);
+    categories[category] = { members: members.length, derivedPairs: n };
+    derivedPairs += n;
+    for (const a of members) for (const b of members)
+      if (a !== b)
+        derivedBy.set(`${a}->${b}`, [...(derivedBy.get(`${a}->${b}`) ?? []), category]);
+  }
+  return {
+    base: all.filter((f) => !f.id.includes("->")).length,
+    pairs: all.filter((f) => f.id.includes("->")).length,
+    derivedPairs,
+    categories,
+    overlaps: [...derivedBy.entries()]
+      .filter(([, cats]) => cats.length > 1)
+      .map(([pair, cats]) => ({ pair, categories: cats.sort() }))
+      .sort((a, b) => a.pair.localeCompare(b.pair)),
+  };
+}
+
+/** A rename name is dotted segments of identifier-ish text (ruby
+ *  `authenticate_user!` / `Thor::Group` included): no empty segment,
+ *  no whitespace, no leading/trailing dot. Anything else can never
+ *  match a flattened IR name and would be a dead, fake mapping. */
+const wellFormedName = (n: string) =>
+  n.length > 0 && n.split(".").every((s) => /^[A-Za-z_$][A-Za-z0-9_$]*(::[A-Za-z_$][A-Za-z0-9_$]*)*[?!]?$/.test(s));
+
 /** Registry invariants, as issue strings (empty = valid). Every pair
  *  must be import/alias/notes-bearing (a pair that renames nothing is a
  *  fake preset), endpoints must be registered base presets, the pair's
  *  host lang must be the target's, notes must carry their T1/T2
  *  severity prefix, and every category member must exist exactly once
- *  per category with all its ordered pairs derived. */
+ *  per category with all its ordered pairs derived. Megacook5 adds:
+ *  no identity import rewrite (rewriting an import to itself fakes a
+ *  pair), every alias/call/note name well-formed (a malformed name can
+ *  never match, so the mapping would be dead), and no name renamed
+ *  one way as an alias and another as a call (callee position would
+ *  silently disagree with every other position). */
 export function validateFrameworkRegistry(): string[] {
   const issues: string[] = [];
   const all = listFrameworks();
@@ -873,6 +923,7 @@ export function validateFrameworkRegistry(): string[] {
     baseNames.add(b.name.toLowerCase());
     if (b.id !== `fw/${b.name.toLowerCase()}`)
       issues.push(`base ${b.id}: id does not match name "${b.name}"`);
+    if (!b.lang) issues.push(`base ${b.id}: no host language`);
   }
   const pairIds = new Set(pairs.map((p) => p.id));
   for (const p of pairs) {
@@ -886,11 +937,27 @@ export function validateFrameworkRegistry(): string[] {
     if (!Object.keys(p.imports).length) issues.push(`${p.id}: no import rewrites`);
     if (!Object.keys(p.aliases ?? {}).length) issues.push(`${p.id}: no alias renames`);
     if (!Object.keys(p.notes ?? {}).length) issues.push(`${p.id}: no concept notes`);
-    for (const [name, note] of Object.entries(p.notes ?? {}))
+    for (const [name, note] of Object.entries(p.notes ?? {})) {
       if (!/^T[12] /.test(note))
         issues.push(`${p.id}: note for "${name}" lacks T1/T2 prefix`);
+      if (!wellFormedName(name))
+        issues.push(`${p.id}: note name "${name}" is malformed and can never match`);
+    }
+    for (const [src, dst] of Object.entries(p.imports)) {
+      if (!src || !dst) issues.push(`${p.id}: empty import rewrite`);
+      else if (src === dst)
+        issues.push(`${p.id}: import "${src}" rewrites to itself`);
+    }
     for (const [fromName, toName] of Object.entries(p.aliases ?? {}))
-      if (!fromName || !toName) issues.push(`${p.id}: empty alias entry`);
+      if (!wellFormedName(fromName) || !wellFormedName(toName))
+        issues.push(`${p.id}: malformed alias "${fromName}" -> "${toName}"`);
+    for (const [fromName, toName] of Object.entries(p.calls ?? {})) {
+      if (!wellFormedName(fromName) || !wellFormedName(toName))
+        issues.push(`${p.id}: malformed call rename "${fromName}" -> "${toName}"`);
+      const alias = p.aliases?.[fromName];
+      if (alias !== undefined && alias !== toName)
+        issues.push(`${p.id}: "${fromName}" renames to "${alias}" as alias but "${toName}" as call`);
+    }
   }
   for (const [category, members] of Object.entries(FRAMEWORK_GROUPS)) {
     if (new Set(members).size !== members.length)
@@ -2803,4 +2870,703 @@ defineGroup("maps", [
   geojson: "T1 geojson: source/layer split, styling and update semantics differ",
   control: "T1 map control: positioning and built-in control sets differ",
   latLng: "T1 coordinates: lat/lng argument order and projection differ per library — check every call site",
+});
+
+// ---- MEGACOOK5: realtime / queue / cache / search / payments / email ----
+// Same honesty rules: alias-level only, every rename T1, concepts with
+// no counterpart stay verbatim + fw/alias-unmapped, notes classify the
+// semantic gap T1 (bridged, review) vs T2 (manual rewrite). A member
+// is only listed where a real entrypoint/send-or-equivalent name
+// exists; deliberate gaps (paddle subscription creation, mollie
+// webhook signatures, lunr document deletion) stay unmapped.
+
+// Realtime. Rooms/channels, ack, presence, reconnection and hosting
+// models are T2 apart (self-hosted socket server vs hosted pub/sub
+// vs SignalR hubs); only factory, send, subscribe/join and
+// disconnect names map. sockjs handlers are property assignments,
+// not subscriptions, and are flagged as such.
+defineGroup("realtime", [
+  M("socketio", "typescript", ["socket.io", "socket.io-client"], {
+    factory: "Server", client: "io", on: ["io.on", "socket.on"],
+    send: "socket.emit", broadcast: "io.emit", join: "socket.join",
+    leave: "socket.leave", disconnect: "socket.disconnect",
+    namespace: "io.of",
+  }),
+  M("ws", "typescript", ["ws"], {
+    factory: "WebSocketServer", client: "WebSocket", on: "wss.on",
+    send: "ws.send", disconnect: "ws.close", ping: "ws.ping",
+    terminate: "ws.terminate",
+  }),
+  M("pusher", "typescript", ["pusher-js"], {
+    factory: "Pusher", subscribe: "pusher.subscribe", on: "channel.bind",
+    send: "channel.trigger", disconnect: "pusher.disconnect",
+    unsubscribe: "pusher.unsubscribe",
+  }),
+  M("ably", "typescript", ["ably"], {
+    factory: "Realtime", subscribe: "ably.channels.get",
+    on: "channel.subscribe", send: "channel.publish",
+    disconnect: "ably.close", history: "channel.history",
+    presence: "channel.presence.enter",
+  }),
+  M("signalr", "typescript", ["@microsoft/signalr"], {
+    factory: "HubConnectionBuilder", on: "connection.on",
+    send: "connection.send", invoke: "connection.invoke",
+    start: "connection.start", disconnect: "connection.stop",
+  }),
+  M("sockjs", "typescript", ["sockjs-client"], {
+    factory: "SockJS", send: "sock.send", disconnect: "sock.close",
+    on: "sock.onmessage", open: "sock.onopen", error: "sock.onerror",
+  }),
+  M("uwebsockets", "typescript", ["uWebSockets.js"], {
+    factory: "App", route: "app.ws", send: "ws.send",
+    subscribe: "ws.subscribe", broadcast: "ws.publish",
+    listen: "app.listen", disconnect: "ws.close",
+    unsubscribe: "ws.unsubscribe",
+  }),
+], {
+  factory: "T2 realtime bootstrap: self-hosted server vs hosted pub/sub vs hub connection, auth and scaling differ fundamentally; manual rewrite required",
+  send: "T1 send: event naming, serialisation, acknowledgement and client-event restrictions differ per library",
+  on: "T1 event handler: handler registration vs property assignment and reconnection replay differ; check every handler",
+  disconnect: "T1 disconnect: graceful close vs terminate, reason codes and reconnect policy differ",
+  subscribe: "T1 subscribe: channel naming, authorisation and presence semantics differ per service",
+  join: "T1 room join: rooms are server-side in socket.io and have no client pub/sub equivalent; membership must be re-modelled",
+  broadcast: "T1 broadcast: fan-out scope (all, room, topic subscribers) and ordering guarantees differ",
+  client: "T1 realtime client: transport fallback, reconnection backoff and auth handshake differ",
+});
+
+// Queue/jobs. Broker, delivery guarantee (at-least-once vs
+// exactly-once claims), retry/backoff and concurrency models are T2;
+// only enqueue, handler-registration and schedule names map.
+// bee-queue createJob does not enqueue until job.save(); the rename
+// is a signpost, flagged by the enqueue note. Sidekiq handler is the
+// perform instance method; celery handler is the app.task decorator.
+defineGroup("queue", [
+  M("bullmq", "typescript", ["bullmq"], {
+    queue: "Queue", handler: "Worker", add: "queue.add",
+    events: "QueueEvents", flow: "FlowProducer", pause: "queue.pause",
+  }),
+  M("bull", "typescript", ["bull"], {
+    queue: "Queue", add: "queue.add", handler: "queue.process",
+    on: "queue.on", pause: "queue.pause",
+  }),
+  M("agenda", "typescript", ["agenda"], {
+    queue: "Agenda", handler: "agenda.define", add: "agenda.now",
+    schedule: "agenda.schedule", every: "agenda.every",
+    start: "agenda.start", stop: "agenda.stop",
+  }),
+  M("pgboss", "typescript", ["pg-boss"], {
+    queue: "PgBoss", add: "boss.send", handler: "boss.work",
+    schedule: "boss.schedule", start: "boss.start", stop: "boss.stop",
+    createQueue: "boss.createQueue",
+  }),
+  M("beequeue", "typescript", ["bee-queue"], {
+    queue: "Queue", add: "queue.createJob", handler: "queue.process",
+    on: "queue.on",
+  }),
+  M("celery", "python", ["celery"], {
+    queue: "Celery", handler: "app.task",
+    add: ["task.delay", "app.send_task"], schedule: "task.apply_async",
+    shared: "shared_task",
+  }),
+  M("rq", "python", ["rq"], {
+    queue: "Queue", handler: "Worker", add: "queue.enqueue",
+    schedule: ["queue.enqueue_at", "queue.enqueue_in"],
+  }),
+  M("sidekiq", "ruby", ["sidekiq"], {
+    queue: "Sidekiq", handler: "perform", add: "perform_async",
+    schedule: ["perform_in", "perform_at"],
+  }),
+], {
+  queue: "T2 queue backend: broker/store (redis vs postgres vs mongo), delivery guarantees and job persistence differ fundamentally; manual rewrite required",
+  add: "T1 enqueue: payload serialisation, job-id deduplication, retry/backoff defaults and two-step create-then-save models differ",
+  handler: "T2 job handler: concurrency, acknowledgement, timeout and failure/retry semantics differ fundamentally; manual rewrite required",
+  schedule: "T1 scheduled job: delay vs absolute time, timezone and missed-run handling differ per library",
+  start: "T1 queue start: worker polling, leader election and graceful-shutdown semantics differ",
+  every: "T1 recurring job: cron syntax, timezone and overlap/skip policy differ; schedules must be re-checked",
+  events: "T1 queue events: event names and delivery (local vs distributed) differ per library",
+});
+
+// Cache/KV. Backend (redis vs in-process vs hosted HTTP), eviction
+// and consistency are T2; get/set/delete names map. TTL units differ
+// (seconds vs milliseconds) and are flagged on every expire rename.
+// Pub/sub exists only on the redis clients; keyv/cache-manager/
+// django/rails have no publish name here and stay unmapped.
+defineGroup("cache", [
+  M("ioredis", "typescript", ["ioredis"], {
+    factory: "Redis", get: "redis.get", set: "redis.set",
+    del: "redis.del", expire: "redis.expire", ttl: "redis.ttl",
+    publish: "redis.publish", subscribe: "redis.subscribe",
+    pipeline: "redis.pipeline", multi: "redis.multi", incr: "redis.incr",
+  }),
+  M("noderedis", "typescript", ["redis"], {
+    factory: "createClient", get: "client.get", set: "client.set",
+    del: "client.del", expire: "client.expire", ttl: "client.ttl",
+    publish: "client.publish", subscribe: "client.subscribe",
+    connect: "client.connect", multi: "client.multi", incr: "client.incr",
+  }),
+  M("upstash", "typescript", ["@upstash/redis"], {
+    factory: "Redis", get: "redis.get", set: "redis.set",
+    del: "redis.del", expire: "redis.expire", ttl: "redis.ttl",
+    pipeline: "redis.pipeline", incr: "redis.incr",
+  }),
+  M("keyv", "typescript", ["keyv"], {
+    factory: "Keyv", get: "keyv.get", set: "keyv.set",
+    del: "keyv.delete", clear: "keyv.clear", has: "keyv.has",
+    disconnect: "keyv.disconnect",
+  }),
+  M("cachemanager", "typescript", ["cache-manager"], {
+    factory: "caching", get: "cache.get", set: "cache.set",
+    del: "cache.del", clear: "cache.reset", wrap: "cache.wrap",
+    ttl: "cache.ttl",
+  }),
+  M("memcached", "typescript", ["memcached"], {
+    factory: "Memcached", get: "memcached.get", set: "memcached.set",
+    del: "memcached.del", clear: "memcached.flush",
+    expire: "memcached.touch", incr: "memcached.incr",
+  }),
+  M("djangocache", "python", ["django.core.cache"], {
+    get: "cache.get", set: "cache.set", del: "cache.delete",
+    clear: "cache.clear", addOnly: "cache.add", expire: "cache.touch",
+    wrap: "cache.get_or_set", incr: "cache.incr", ttl: "cache.ttl",
+  }),
+  M("railscache", "ruby", ["active_support"], {
+    get: "Rails.cache.read", set: "Rails.cache.write",
+    del: "Rails.cache.delete", clear: "Rails.cache.clear",
+    wrap: "Rails.cache.fetch", incr: "Rails.cache.increment",
+  }),
+], {
+  factory: "T2 cache backend: redis vs memcached vs in-process vs hosted HTTP, eviction and consistency differ fundamentally; manual rewrite required",
+  get: "T1 cache get: serialisation, miss sentinel (null vs undefined) and stampede behaviour differ",
+  set: "T1 cache set: TTL argument position/units and serialisation differ; check every call site",
+  del: "T1 cache delete: single vs multi-key and missing-key result differ per library",
+  expire: "T1 cache expire: TTL units differ (seconds vs milliseconds) and touch-vs-expire semantics differ; verify units by hand",
+  publish: "T2 cache pub/sub: redis pub/sub has no keyv/cache-manager/django/rails equivalent; manual rewrite required",
+  clear: "T2 cache clear: flush scope (own namespace vs whole server) differs fundamentally; manual rewrite required",
+  wrap: "T1 cache wrap/fetch: block evaluation, race/stampede protection and TTL handling differ",
+  incr: "T1 cache increment: atomicity, initial value and overflow behaviour differ per backend",
+});
+
+// Search. Hosted index vs in-memory index, query DSL and ranking are
+// T2; only client, search and document add/delete names map. Algolia
+// names are the v4 client surface (initIndex/saveObject); v5 renamed
+// them, so version must be checked by hand. Lunr indexes are
+// immutable once built: it has no delete concept and stays unmapped.
+defineGroup("search", [
+  M("elasticsearch", "typescript", ["@elastic/elasticsearch"], {
+    client: "Client", search: "client.search",
+    addDocument: "client.index", delete: "client.delete",
+    update: "client.update", getDoc: "client.get",
+    createIndex: "client.indices.create", count: "client.count",
+  }),
+  M("opensearch", "typescript", ["@opensearch-project/opensearch"], {
+    client: "Client", search: "client.search",
+    addDocument: "client.index", delete: "client.delete",
+    update: "client.update", getDoc: "client.get",
+    createIndex: "client.indices.create", count: "client.count",
+  }),
+  M("algolia", "typescript", ["algoliasearch"], {
+    client: "algoliasearch", search: "index.search",
+    addDocument: "index.saveObject", delete: "index.deleteObject",
+    update: "index.partialUpdateObject", getDoc: "index.getObject",
+    createIndex: "client.initIndex", clear: "index.clearObjects",
+  }),
+  M("meilisearch", "typescript", ["meilisearch"], {
+    client: "MeiliSearch", search: "index.search",
+    addDocument: "index.addDocuments", delete: "index.deleteDocument",
+    update: "index.updateDocuments", getDoc: "index.getDocument",
+    createIndex: "client.createIndex", settings: "index.updateSettings",
+  }),
+  M("typesense", "typescript", ["typesense"], {
+    client: "Client", search: "documents.search",
+    addDocument: "documents.create", delete: "documents.delete",
+    update: "documents.update", createIndex: "collections.create",
+  }),
+  M("lunr", "typescript", ["lunr"], {
+    client: "lunr", search: "idx.search", addDocument: "builder.add",
+    field: "builder.field", ref: "builder.ref",
+  }),
+  M("minisearch", "typescript", ["minisearch"], {
+    client: "MiniSearch", search: "miniSearch.search",
+    addDocument: "miniSearch.add", addMany: "miniSearch.addAll",
+    delete: ["miniSearch.remove", "miniSearch.discard"],
+    autoSuggest: "miniSearch.autoSuggest",
+  }),
+  M("fusejs", "typescript", ["fuse.js"], {
+    client: "Fuse", search: "fuse.search", addDocument: "fuse.add",
+    delete: "fuse.remove", replace: "fuse.setCollection",
+  }),
+], {
+  client: "T2 search client: hosted/clustered index vs in-memory index, credentials and scaling differ fundamentally; manual rewrite required",
+  search: "T2 search query: query DSL, ranking, typo tolerance, faceting and pagination differ fundamentally; queries must be rewritten by hand",
+  addDocument: "T1 index document: document-id field, partial vs replace semantics and indexing latency (sync vs async task) differ",
+  delete: "T1 delete document: missing-document behaviour and async deletion tasks differ per engine",
+  createIndex: "T2 index creation: schema/mapping, analyzers and settings have no name-level equivalent; manual rewrite required",
+  update: "T1 update document: partial-update merge semantics and scripted updates differ per engine",
+  getDoc: "T1 get document: realtime vs near-realtime visibility differs per engine",
+});
+
+// Payments. Money movement is T2 throughout: auth/capture, 3-D
+// Secure, idempotency, minor-unit amounts and webhook verification
+// have no rename-level equivalent. Only client, charge/order,
+// customer and refund names map as signposts. Deliberate gaps:
+// paddle subscriptions are created via checkout/transaction (no
+// create name), mollie has no webhook signature helper (fetch the
+// payment by id instead); both stay unmapped, never faked. Square
+// names are the paymentsApi-era SDK surface; check SDK version.
+defineGroup("payments", [
+  M("stripe", "typescript", ["stripe"], {
+    client: "Stripe", charge: "stripe.paymentIntents.create",
+    checkout: "stripe.checkout.sessions.create",
+    customer: "stripe.customers.create",
+    subscription: "stripe.subscriptions.create",
+    refund: "stripe.refunds.create",
+    webhook: "stripe.webhooks.constructEvent",
+    price: "stripe.prices.create", product: "stripe.products.create",
+  }),
+  M("paddle", "typescript", ["@paddle/paddle-node-sdk"], {
+    client: "Paddle", charge: "paddle.transactions.create",
+    customer: "paddle.customers.create",
+    refund: "paddle.adjustments.create",
+    webhook: "paddle.webhooks.unmarshal",
+    price: "paddle.prices.create", product: "paddle.products.create",
+  }),
+  M("razorpay", "typescript", ["razorpay"], {
+    client: "Razorpay", charge: "razorpay.orders.create",
+    customer: "razorpay.customers.create",
+    subscription: "razorpay.subscriptions.create",
+    refund: "razorpay.payments.refund",
+    webhook: "validateWebhookSignature", price: "razorpay.plans.create",
+  }),
+  M("square", "typescript", ["square"], {
+    client: "Client", charge: "client.paymentsApi.createPayment",
+    customer: "client.customersApi.createCustomer",
+    subscription: "client.subscriptionsApi.createSubscription",
+    refund: "client.refundsApi.refundPayment",
+    webhook: "WebhooksHelper.isValidWebhookEventSignature",
+  }),
+  M("braintree", "typescript", ["braintree"], {
+    client: "BraintreeGateway", charge: "gateway.transaction.sale",
+    customer: "gateway.customer.create",
+    subscription: "gateway.subscription.create",
+    refund: "gateway.transaction.refund",
+    webhook: "gateway.webhookNotification.parse",
+    clientToken: "gateway.clientToken.generate",
+  }),
+  M("mollie", "typescript", ["@mollie/api-client"], {
+    client: "createMollieClient", charge: "mollie.payments.create",
+    customer: "mollie.customers.create",
+    subscription: "mollie.customerSubscriptions.create",
+    refund: "mollie.paymentRefunds.create",
+  }),
+], {
+  client: "T2 payment client: credentials, environment (test/live) and merchant-of-record model differ fundamentally; manual rewrite required",
+  charge: "T2 charge: auth/capture flow, 3-D Secure, idempotency keys and minor-unit amounts differ fundamentally; manual rewrite required",
+  customer: "T1 payment customer: stored payment-method attachment and deduplication differ per provider",
+  subscription: "T2 subscription: billing cycles, proration, dunning and trial semantics differ fundamentally; manual rewrite required",
+  refund: "T1 refund: partial-refund limits, fee handling and settlement timing differ per provider",
+  webhook: "T2 webhook verification: signature scheme, timestamp tolerance and event catalogue differ fundamentally; manual rewrite required",
+  checkout: "T1 hosted checkout: redirect flow, success/cancel handling and tax collection differ per provider",
+  price: "T1 price/plan: recurring interval, currency and tax-inclusive modelling differ per provider",
+});
+
+// Email (transactional). Transport, deliverability, template and
+// domain-verification models are T2; only client and send names map.
+// Provider templates (postmark/SES) have no nodemailer/django
+// equivalent and stay unmapped against them.
+defineGroup("email", [
+  M("resend", "typescript", ["resend"], {
+    client: "Resend", send: "resend.emails.send",
+    get: "resend.emails.get", batch: "resend.batch.send",
+    domain: "resend.domains.create",
+  }),
+  M("sendgrid", "typescript", ["@sendgrid/mail"], {
+    client: "sgMail", send: "sgMail.send", batch: "sgMail.sendMultiple",
+    apiKey: "sgMail.setApiKey",
+  }),
+  M("mailgun", "typescript", ["mailgun.js"], {
+    client: "Mailgun", send: "mg.messages.create",
+    domain: "mg.domains.create",
+  }),
+  M("postmark", "typescript", ["postmark"], {
+    client: "ServerClient", send: "client.sendEmail",
+    template: "client.sendEmailWithTemplate",
+    batch: "client.sendEmailBatch",
+  }),
+  M("nodemailer", "typescript", ["nodemailer"], {
+    client: "createTransport", send: "transporter.sendMail",
+    verify: "transporter.verify", testAccount: "createTestAccount",
+  }),
+  M("ses", "typescript", ["@aws-sdk/client-ses"], {
+    client: "SESClient", send: "client.send",
+    command: "SendEmailCommand", template: "SendTemplatedEmailCommand",
+    verifyIdentity: "VerifyEmailIdentityCommand",
+  }),
+  M("djangoemail", "python", ["django.core.mail"], {
+    client: "get_connection", send: "send_mail",
+    message: "EmailMessage", multi: "EmailMultiAlternatives",
+    batch: "send_mass_mail",
+  }),
+], {
+  client: "T2 email transport: hosted API vs SMTP vs framework backend, credentials and sending limits differ fundamentally; manual rewrite required",
+  send: "T1 email send: message shape, attachment encoding, headers and error/bounce handling differ per provider",
+  batch: "T1 batch send: per-message personalisation, partial-failure and rate-limit semantics differ",
+  template: "T2 email template: provider-hosted templates vs local rendering have no name-level equivalent; manual rewrite required",
+  domain: "T2 sending domain: SPF/DKIM/DMARC verification flow differs fundamentally; manual DNS work required",
+  verify: "T1 transport verify: connection/auth check semantics differ per transport",
+});
+
+// ---- MEGACOOK6: logging / storage / sms / analytics / errortracking /
+// pdf / image ----
+// Same honesty rules: alias-level only, every rename T1, concepts with
+// no counterpart stay verbatim + fw/alias-unmapped, notes classify the
+// semantic gap T1 (bridged, review) vs T2 (manual rewrite). Deliberate
+// gaps stay unmapped: azureblob presign (SAS generation is not a
+// getSignedUrl), cloudinary get/presign (delivery-URL model, no object
+// fetch), posthog page (capture of a pageview event, no page name in
+// the table), reactpdf page/text against imperative pdf writers.
+
+// Logging. Sink/transport wiring, structured-field vs printf-style
+// arguments and level vocabularies are T2/T1 apart; only factory,
+// level-method, child/context and flush names map. loguru's warn is
+// logger.warning (no logger.warn in the table), zap/logrus level
+// methods are capitalised, and fatal differs: zap/logrus fatal exits
+// the process, winston/pino/bunyan fatal is just a level.
+defineGroup("logging", [
+  M("winston", "typescript", ["winston"], {
+    factory: "createLogger", info: "logger.info", warn: "logger.warn",
+    error: "logger.error", debug: "logger.debug",
+    verbose: "logger.verbose", child: "logger.child", add: "logger.add",
+  }),
+  M("pino", "typescript", ["pino"], {
+    factory: "pino", info: "logger.info", warn: "logger.warn",
+    error: "logger.error", debug: "logger.debug", fatal: "logger.fatal",
+    child: "logger.child", flush: "logger.flush",
+  }),
+  M("bunyan", "typescript", ["bunyan"], {
+    factory: "createLogger", info: "log.info", warn: "log.warn",
+    error: "log.error", debug: "log.debug", fatal: "log.fatal",
+    child: "log.child", add: "log.addStream",
+  }),
+  M("log4js", "typescript", ["log4js"], {
+    factory: "getLogger", configure: "configure", info: "logger.info",
+    warn: "logger.warn", error: "logger.error", debug: "logger.debug",
+    fatal: "logger.fatal",
+  }),
+  // loguru has no factory: a preconfigured `logger` singleton is
+  // imported ready-made, so createLogger/get_logger -> loguru stays
+  // unmapped instead of renaming the logger root itself.
+  M("loguru", "python", ["loguru"], {
+    info: "logger.info", warn: "logger.warning",
+    error: "logger.error", debug: "logger.debug",
+    success: "logger.success", child: "logger.bind", add: "logger.add",
+    exception: "logger.exception", catch: "logger.catch",
+  }),
+  M("structlog", "python", ["structlog"], {
+    factory: "get_logger", configure: "structlog.configure",
+    info: "logger.info", warn: "logger.warning", error: "logger.error",
+    debug: "logger.debug", child: "logger.bind",
+  }),
+  M("zap", "go", ["go.uber.org/zap"], {
+    factory: ["NewProduction", "NewDevelopment", "NewExample"],
+    info: "logger.Info", warn: "logger.Warn", error: "logger.Error",
+    debug: "logger.Debug", fatal: "logger.Fatal", child: "logger.With",
+    sugar: "logger.Sugar", flush: "logger.Sync", field: "zap.String",
+  }),
+  M("logrus", "go", ["github.com/sirupsen/logrus"], {
+    factory: "New", info: "log.Info", warn: ["log.Warn", "log.Warning"],
+    error: "log.Error", debug: "log.Debug", fatal: "log.Fatal",
+    child: ["log.WithField", "log.WithFields"], level: "log.SetLevel",
+    format: "log.SetFormatter",
+  }),
+], {
+  factory: "T2 logger bootstrap: sink/transport wiring, format/encoder and sampling differ fundamentally; manual rewrite required",
+  info: "T1 log info: structured fields vs printf-style arguments and message/field ordering differ per library",
+  warn: "T1 log warn: warning vs warn naming and level filtering differ; check the level is enabled in the target",
+  error: "T1 log error: error-object serialisation and stack capture differ per library",
+  debug: "T1 log debug: debug enablement (env/level) and call-site overhead differ per library",
+  fatal: "T1 log fatal: zap/logrus fatal exits the process, winston/pino/bunyan fatal is only a level; exit behaviour must be re-checked",
+  child: "T1 child logger: bound-field inheritance, mutability and context propagation differ per library",
+  add: "T2 log sink: transports/streams/handlers have no name-level equivalent; manual rewrite required",
+  configure: "T2 logger configuration: appenders/categories/processors differ fundamentally; manual rewrite required",
+  flush: "T1 log flush: buffered vs synchronous writes and flush-on-exit semantics differ",
+  exception: "T1 log exception: traceback capture and chaining differ per library",
+});
+
+// Object storage. Bucket/container model, consistency, versioning and
+// presigning are T2; only client and put/get/delete/list names map.
+// s3/boto3 put/get are command/object shapes, not execution (s3 needs
+// client.send), cloudinary has no object get/presign (delivery URLs),
+// and azureblob presign is omitted: SAS generation is a different
+// flow, not a signed-URL getter.
+defineGroup("storage", [
+  M("s3", "typescript", ["@aws-sdk/client-s3", "@aws-sdk/s3-request-presigner"], {
+    client: "S3Client", put: "PutObjectCommand", get: "GetObjectCommand",
+    del: "DeleteObjectCommand", list: "ListObjectsV2Command",
+    head: "HeadObjectCommand", presign: "getSignedUrl", send: "client.send",
+  }),
+  M("gcs", "typescript", ["@google-cloud/storage"], {
+    client: "Storage", bucket: "storage.bucket",
+    put: ["file.save", "bucket.upload"], get: "file.download",
+    del: "file.delete", list: "bucket.getFiles",
+    presign: "file.getSignedUrl", exists: "file.exists",
+  }),
+  M("azureblob", "typescript", ["@azure/storage-blob"], {
+    client: "BlobServiceClient",
+    container: "blobServiceClient.getContainerClient",
+    put: ["blockBlobClient.upload", "blockBlobClient.uploadData"],
+    get: "blobClient.download", del: "blobClient.delete",
+    list: "containerClient.listBlobsFlat", exists: "blobClient.exists",
+  }),
+  M("minio", "typescript", ["minio"], {
+    client: "Client", put: "minioClient.putObject",
+    get: "minioClient.getObject", del: "minioClient.removeObject",
+    list: "minioClient.listObjects",
+    presign: ["minioClient.presignedGetObject", "minioClient.presignedPutObject"],
+    createBucket: "minioClient.makeBucket",
+  }),
+  M("cloudinary", "typescript", ["cloudinary"], {
+    client: "v2", put: "cloudinary.uploader.upload",
+    del: "cloudinary.uploader.destroy", list: "cloudinary.api.resources",
+    rename: "cloudinary.uploader.rename",
+    sign: "cloudinary.utils.api_sign_request",
+  }),
+  M("boto3", "python", ["boto3"], {
+    client: ["boto3.client", "boto3.resource"], put: "s3.put_object",
+    get: "s3.get_object", del: "s3.delete_object",
+    list: "s3.list_objects_v2", head: "s3.head_object",
+    presign: "s3.generate_presigned_url", uploadFile: "s3.upload_file",
+    downloadFile: "s3.download_file",
+  }),
+], {
+  client: "T2 storage client: credentials, region/endpoint and bucket-vs-container model differ fundamentally; manual rewrite required",
+  put: "T1 object put: command construction vs direct upload, multipart thresholds and content-type defaults differ; s3 still needs client.send",
+  get: "T1 object get: stream vs buffer vs file download and range/conditional semantics differ per library",
+  del: "T1 object delete: versioning, soft-delete and missing-key behaviour differ per provider",
+  list: "T2 object list: pagination/continuation tokens, prefix/delimiter and eventual-consistency semantics differ fundamentally; manual rewrite required",
+  presign: "T2 presigned URL: signing scheme, expiry limits and method binding differ fundamentally; manual rewrite required",
+  exists: "T1 object exists: head-request cost and error-vs-false semantics differ per library",
+  head: "T1 object head/metadata: metadata field names and casing differ per provider",
+});
+
+// SMS. Sender-id/number provisioning, segment encoding, delivery
+// receipts and compliance are T2; only client and send names map.
+// sns send is a PublishCommand construction (needs client.send), and
+// telnyx call is omitted: its call-control model has no calls.create
+// equivalent in this table.
+defineGroup("sms", [
+  M("twilio", "typescript", ["twilio"], {
+    client: "Twilio", send: "client.messages.create",
+    call: "client.calls.create", list: "client.messages.list",
+  }),
+  M("vonage", "typescript", ["@vonage/server-sdk"], {
+    client: "Vonage", send: "vonage.sms.send",
+    call: "vonage.voice.createOutboundCall",
+  }),
+  M("messagebird", "typescript", ["messagebird"], {
+    client: "init", send: "messagebird.messages.create",
+    balance: "messagebird.balance.read",
+  }),
+  M("plivo", "typescript", ["plivo"], {
+    client: "Client", send: "client.messages.create",
+    call: "client.calls.create",
+  }),
+  M("telnyx", "typescript", ["telnyx"], {
+    client: "Telnyx", send: "telnyx.messages.create",
+  }),
+  M("sns", "typescript", ["@aws-sdk/client-sns"], {
+    client: "SNSClient", send: "PublishCommand",
+    topic: "CreateTopicCommand", subscribe: "SubscribeCommand",
+    sendCommand: "client.send",
+  }),
+], {
+  client: "T2 sms client: credentials, sender-id/number provisioning and regional compliance differ fundamentally; manual rewrite required",
+  send: "T1 sms send: sender format, segment/encoding rules, delivery receipts and error shapes differ; sns PublishCommand still needs client.send",
+  call: "T2 voice call: call-control/webhook models differ fundamentally; manual rewrite required",
+  list: "T1 message list: pagination and retention windows differ per provider",
+  subscribe: "T1 topic subscribe: protocol/confirmation flow differs per provider",
+});
+
+// Product analytics. Identity merging, consent/autocapture and event
+// schema are T2; only init/client, track, identify, page, group,
+// reset and flush names map. Amplitude's bare init/track/identify
+// rename wherever unbound (shadow-protected when locally bound).
+// posthog page is omitted: pageview is a captured event there, not a
+// page() name in this table.
+defineGroup("analytics", [
+  M("posthog", "typescript", ["posthog-js"], {
+    init: "posthog.init", track: "posthog.capture",
+    identify: "posthog.identify", reset: "posthog.reset",
+    group: "posthog.group", setPerson: "posthog.setPersonProperties",
+    optOut: "posthog.opt_out_capturing",
+    featureFlag: "posthog.isFeatureEnabled",
+  }),
+  M("mixpanel", "typescript", ["mixpanel-browser"], {
+    init: "mixpanel.init", track: "mixpanel.track",
+    identify: "mixpanel.identify", page: "mixpanel.track_pageview",
+    reset: "mixpanel.reset", setPerson: "mixpanel.people.set",
+    alias: "mixpanel.alias", optOut: "mixpanel.opt_out_tracking",
+  }),
+  M("amplitude", "typescript", ["@amplitude/analytics-browser"], {
+    init: "init", track: "track", identify: "identify", reset: "reset",
+    setUser: "setUserId", group: "groupIdentify", optOut: "setOptOut",
+    flush: "flush",
+  }),
+  M("segment", "typescript", ["@segment/analytics-node"], {
+    client: "Analytics", track: "analytics.track",
+    identify: "analytics.identify", page: "analytics.page",
+    group: "analytics.group", alias: "analytics.alias",
+    flush: "analytics.flush", screen: "analytics.screen",
+  }),
+  M("rudderstack", "typescript", ["@rudderstack/rudder-sdk-node"], {
+    client: "Analytics", track: "client.track",
+    identify: "client.identify", page: "client.page",
+    group: "client.group", alias: "client.alias", flush: "client.flush",
+  }),
+], {
+  init: "T2 analytics init: autocapture, consent defaults, session/device id and data residency differ fundamentally; manual rewrite required",
+  client: "T2 analytics client: write-key/source model, batching and destination routing differ fundamentally; manual rewrite required",
+  track: "T1 analytics track: event naming, property schema and timestamp/session attribution differ per vendor",
+  identify: "T2 analytics identify: anonymous-to-known identity merging and aliasing rules differ fundamentally; manual rewrite required",
+  page: "T1 analytics page: automatic vs explicit pageview and referrer/UTM capture differ per vendor",
+  group: "T1 analytics group: group traits, membership cardinality and identify-before-group ordering differ",
+  reset: "T1 analytics reset: device/session id regeneration and opt-out persistence differ per vendor",
+  optOut: "T2 analytics opt-out: consent persistence and legal basis handling differ fundamentally; manual rewrite required",
+  flush: "T1 analytics flush: batch size/interval and flush-on-unload semantics differ",
+  alias: "T1 analytics alias: alias direction and merge timing differ per vendor",
+});
+
+// Error tracking. Grouping/fingerprinting, source-map upload, PII
+// scrubbing and sampling are T2; only init/client, capture, message,
+// user/context and breadcrumb names map. rollbar capture covers both
+// error and critical levels (synonyms, collapse reported when both
+// are used in one module).
+defineGroup("errortracking", [
+  M("sentry", "typescript", ["@sentry/node"], {
+    init: "Sentry.init", capture: "Sentry.captureException",
+    message: "Sentry.captureMessage", user: "Sentry.setUser",
+    breadcrumb: "Sentry.addBreadcrumb", context: "Sentry.setContext",
+    tag: "Sentry.setTag", span: "Sentry.startSpan",
+  }),
+  M("bugsnag", "typescript", ["@bugsnag/js"], {
+    init: "Bugsnag.start", capture: "Bugsnag.notify",
+    breadcrumb: "Bugsnag.leaveBreadcrumb", user: "Bugsnag.setUser",
+    context: "Bugsnag.addMetadata",
+    featureFlag: "Bugsnag.addFeatureFlag",
+  }),
+  M("rollbar", "typescript", ["rollbar"], {
+    client: "Rollbar", capture: ["rollbar.error", "rollbar.critical"],
+    message: "rollbar.info", configure: "rollbar.configure",
+  }),
+  M("airbrake", "typescript", ["@airbrake/node"], {
+    client: "Notifier", capture: "notifier.notify",
+    filter: "notifier.addFilter",
+  }),
+  M("honeybadger", "typescript", ["@honeybadger-io/js"], {
+    init: "Honeybadger.configure", capture: "Honeybadger.notify",
+    context: "Honeybadger.setContext",
+    breadcrumb: "Honeybadger.addBreadcrumb",
+  }),
+], {
+  init: "T2 error-tracking init: DSN/project model, sampling, release/source-map wiring differ fundamentally; manual rewrite required",
+  client: "T2 error-tracking client: project/credential model and transport batching differ fundamentally; manual rewrite required",
+  capture: "T1 error capture: grouping/fingerprinting, severity mapping and handled-vs-unhandled classification differ per vendor",
+  message: "T1 error message: message grouping and level vocabulary differ per vendor",
+  user: "T2 error user context: PII fields, scrubbing defaults and retention differ fundamentally; manual rewrite required",
+  breadcrumb: "T1 breadcrumb: category vocabulary, buffer size and auto-instrumentation differ per vendor",
+  context: "T1 error context: context/tag/metadata scoping and merge order differ per vendor",
+  configure: "T2 error-tracking configure: payload/person/environment model differs fundamentally; manual rewrite required",
+});
+
+// PDF generation. Layout models are T2 apart (imperative cursor vs
+// document-definition vs component tree vs HTML/CSS vs flowables);
+// only factory, text, save/render and addPage names map. reactpdf
+// page/text/view have no imperative counterpart and stay unmapped
+// against jspdf/pdfkit; its render bridges to pdfmake getBuffer,
+// weasyprint write_pdf and reportlab build as output generation only.
+defineGroup("pdf", [
+  M("jspdf", "typescript", ["jspdf"], {
+    factory: "jsPDF", text: "doc.text", save: "doc.save",
+    addPage: "doc.addPage", image: "doc.addImage",
+    output: "doc.output", setFont: "doc.setFont",
+  }),
+  M("pdfkit", "typescript", ["pdfkit"], {
+    factory: "PDFDocument", text: "doc.text", addPage: "doc.addPage",
+    image: "doc.image", finish: "doc.end", setFont: "doc.font",
+    pipe: "doc.pipe",
+  }),
+  M("pdfmake", "typescript", ["pdfmake"], {
+    factory: "pdfMake.createPdf", save: "pdfDoc.download",
+    render: "pdfDoc.getBuffer", open: "pdfDoc.open",
+    print: "pdfDoc.print",
+  }),
+  M("reactpdf", "typescript", ["@react-pdf/renderer"], {
+    document: "Document", page: "Page", text: "Text", view: "View",
+    render: ["renderToFile", "renderToBuffer", "renderToStream"],
+    stylesheet: "StyleSheet",
+  }),
+  M("weasyprint", "python", ["weasyprint"], {
+    factory: "HTML", render: "html.write_pdf", css: "CSS",
+    fontConfig: "FontConfiguration",
+  }),
+  M("reportlab", "python", ["reportlab"], {
+    factory: "SimpleDocTemplate", render: "doc.build",
+    text: "Paragraph", spacer: "Spacer", table: "Table",
+    pageBreak: "PageBreak",
+  }),
+], {
+  factory: "T2 pdf document: page size/margins, font embedding and layout model differ fundamentally; manual rewrite required",
+  text: "T2 pdf text: cursor coordinates vs flowable/component layout, wrapping and font metrics differ fundamentally; manual rewrite required",
+  save: "T1 pdf save: browser download vs file write and filename handling differ per library",
+  render: "T1 pdf render/output: sync vs async, buffer vs file vs stream and error reporting differ per library",
+  addPage: "T1 pdf addPage: current-page cursor and margin reset semantics differ per library",
+  image: "T1 pdf image: format support, DPI scaling and embedding differ per library",
+  setFont: "T1 pdf font: built-in vs embedded fonts and style naming differ per library",
+  page: "T2 pdf page component: component-tree pagination has no imperative equivalent; manual rewrite required",
+});
+
+// Image processing. Native codec dependencies, colour management and
+// EXIF handling are T2; only factory/open, resize, format, save/
+// buffer, rotate and crop/extract names map. nodecanvas is a drawing
+// surface, not a pipeline: it shares only factory/open/buffer, and
+// resize/format against it stay unmapped.
+defineGroup("image", [
+  // sharp() opens an existing image into a pipeline, so it is the
+  // open concept (Jimp.read/Image.open), not a blank-canvas factory.
+  M("sharp", "typescript", ["sharp"], {
+    open: "sharp", resize: "image.resize", format: "image.toFormat",
+    save: "image.toFile", buffer: "image.toBuffer",
+    rotate: "image.rotate", crop: "image.extract",
+    metadata: "image.metadata", composite: "image.composite",
+  }),
+  M("jimp", "typescript", ["jimp"], {
+    open: "Jimp.read", resize: "image.resize",
+    save: ["image.write", "image.writeAsync"],
+    buffer: ["image.getBuffer", "image.getBufferAsync"],
+    rotate: "image.rotate", crop: "image.crop", flip: "image.flip",
+  }),
+  M("pillow", "python", ["PIL"], {
+    factory: "Image.new", open: "Image.open", resize: "image.resize",
+    save: "image.save", rotate: "image.rotate", crop: "image.crop",
+    convert: "image.convert", thumbnail: "image.thumbnail",
+  }),
+  M("nodecanvas", "typescript", ["canvas"], {
+    factory: "createCanvas", open: "loadImage",
+    buffer: "canvas.toBuffer", draw: "ctx.drawImage",
+    text: "ctx.fillText", context: "canvas.getContext",
+  }),
+  M("gm", "typescript", ["gm"], {
+    factory: "gm", resize: "image.resize", format: "image.setFormat",
+    save: "image.write", buffer: "image.toBuffer",
+    rotate: "image.rotate", crop: "image.crop", size: "image.size",
+  }),
+], {
+  factory: "T2 image factory: native codec dependencies, colour management and EXIF defaults differ fundamentally; manual rewrite required",
+  open: "T2 image open: native codec dependencies, format sniffing, animated/multi-frame handling and lazy vs eager decode differ fundamentally; manual rewrite required",
+  resize: "T1 image resize: fit modes, kernel/filter choice and aspect-ratio defaults differ per library",
+  format: "T1 image format: encoder options, quality scales and metadata stripping differ per library",
+  save: "T1 image save: format inference from extension, async/callback shape and overwrite semantics differ",
+  buffer: "T1 image buffer: output format argument position and mime naming differ per library",
+  rotate: "T1 image rotate: EXIF auto-rotation, background fill and angle direction differ per library",
+  crop: "T1 image crop/extract: coordinate origin, box vs region-object argument shape, bounds checking and pre/post-resize ordering differ per library",
+  convert: "T1 image convert: colour-mode vocabulary and palette handling differ per library",
 });

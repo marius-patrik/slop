@@ -274,21 +274,52 @@ a machine that is supposed to have every toolchain).
 
 ## Corpus
 
-`CORPUS` in `src/corpus.ts`: 9 cases. The original 4 (add/clamp/sum,
-fib/classify/interp, arrays/while targeting every registered language;
-TS gcd/strings restricted to JS — TS `number` is IR float and diverges
-on typed targets) plus construct cases targeting the 54 executable
-languages (`EXECUTABLE_TARGETS`, derived from the verify specs):
-strings-concat, collections-dict-list, classes-counter,
-errors-try-except, async-fetch (JS source). Classes/try currently
-refuse on every target (Python parser has neither yet) — refused
-entries, not hidden; they start verifying/mismatching when the parser
-grows them. An emitter crash during translation is likewise reported
-as `refused` naming the crash instead of crashing the corpus
-(async JS -> bash stack-overflows today). Each case pins
-`expectedStdout`; if the source stops printing it, the entry is a
-mismatch, so the corpus cannot rot silently. Entries are in
-deterministic (case, target) order; concurrency defaults to 4.
+`CORPUS` in `src/corpus.ts`: 14 cases, each tagged by construct
+(`tags: ["try"]`, …) and pinning `expectedStdout`; if the source
+stops printing it, a verified entry becomes a mismatch, so the
+corpus cannot rot silently. The original 3 (add/clamp/sum,
+fib/classify/interp, arrays/while) target every registered language;
+TS gcd/strings is restricted to JS (TS `number` is IR float and
+diverges on typed targets); construct cases target the 183
+executable languages (`EXECUTABLE_TARGETS`, derived from the verify
+specs): strings-concat, collections-dict-list, classes-counter,
+classes-account (two methods + conditional + field read),
+errors-try-except, errors-try-in-loop (handler + accumulator across
+iterations), async-fetch, async-chain (async awaiting async),
+async-try-catch (throwing await lands in catch). One case targets
+the 21 template/component languages (`TEMPLATE_TARGETS`, check-only
+specs): template-fn-greet — plain fn declarations there refuse
+`template/fn` today and can only ever report skipped/check-only,
+never differentially verified. Shapes that expose known preset bugs
+are named in case comments and deliberately not used while the
+corpus gate is 0 mismatch (try/finally return ordering on perl/cpp,
+nested try on perl, class inheritance on perl/c/cpp, generic
+`identity<T>` crashing emitters). An emitter crash during
+translation is reported as `refused` naming the crash instead of
+crashing the corpus. Entries are in deterministic (case, target)
+order; concurrency defaults to 4; `runCorpus(cases, { tags })` /
+`corpus-report.ts --tag try,class` runs a construct shard (unknown
+tag throws, never a silently-empty green).
+
+`analyzeCorpus` ranks refusals by **sole-blocker** entries (this
+construct is the entry's only T2 — fixing it alone unblocks the
+entry), then entries/targets; raw mentions, target lists, families,
+per-tag status counts, target coverage, and a finer `skippedDetail`
+(check-only-checked vs check-only-missing-checker vs missing-tool
+vs not-applicable…) are reported alongside. Construct sides
+(parse/emit/shared) normalise display prefixes (`posix shell/try`,
+`vue sfc/try`, `objective-c++/try`, `TypeScript/parse`) instead of
+mislabeling them shared. Refusal reasons name each T2 construct
+once with a mention count (`template/fn (x3)`).
+
+Snapshot (dev VM, 2026-12-28, megacook5-corpus): **3022 entries,
+79 verified, 0 mismatch / 0 compile-failed / 0 run-failed, 1859
+refused, 1084 skipped** (was 2273 / 60 / 0 / 1259 / 954). Top
+refusal is still `template/fn`: 84 sole-blocker entries, 21
+targets. Skipped detail: check-only-checked 80,
+check-only-missing-checker 233, missing-tool 693, not-applicable 78.
+Differential verdicts are possible here for only 16/183 executable
+languages; the rest skip naming the missing tool.
 
 ## Observed on the dev VM (2026-12-28, megacook-verify)
 

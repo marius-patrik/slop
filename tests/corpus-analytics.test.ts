@@ -13,7 +13,7 @@ const PY = "print(1 + 2)\n";
 
 function entry(partial: Partial<CorpusEntry>): CorpusEntry {
   return {
-    case: "c1", from: "python", to: "rust", status: "refused",
+    case: "c1", from: "python", to: "rust", tags: [], status: "refused",
     reason: "", checkMode: null, checkTool: null, durationMs: 1,
     result: { verified: false, status: "refused", reason: "", code: "",
       from: "python", to: "rust" },

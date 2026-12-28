@@ -38,9 +38,18 @@ export function translate(
 
   // Presets with native class/try/throw/new/generics emit; all others get
   // the shared lowering (reported T1/T2) instead of crashing/dropping.
+  // Template presets are native since megacook5: their code-embed lowering
+  // (src/langs/templates.ts) handles fn/class/try/... per engine and T2s
+  // the rest by name — lowerModule would pre-empt it (try catch dropped
+  // T2, class flattened) before the template emitter ever sees the decls.
   const NATIVE = new Set(["lang/typescript", "lang/javascript", "lang/python",
     "lang/rust", "lang/go", "lang/java", "lang/csharp", "lang/php", "lang/ruby",
-    "lang/kotlin", "lang/swift", "lang/c", "lang/cpp", "lang/perl"]);
+    "lang/kotlin", "lang/swift", "lang/c", "lang/cpp", "lang/perl",
+    "lang/jinja", "lang/twig", "lang/nunjucks", "lang/liquid",
+    "lang/mustache", "lang/handlebars", "lang/ejs", "lang/erb",
+    "lang/blade", "lang/smarty", "lang/velocity", "lang/freemarker",
+    "lang/razor", "lang/thymeleaf", "lang/xslt", "lang/pug", "lang/haml",
+    "lang/slim", "lang/astro", "lang/svelte", "lang/vue"]);
   const module = NATIVE.has(dst.id) ? lifted.module
     : lowerModule(lifted.module, losses, dst.name.toLowerCase());
   const emitted = dst.emit(module);

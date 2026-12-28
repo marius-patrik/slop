@@ -156,7 +156,7 @@ let add (a: int) (b: int) : int =
 let main _ =
     printfn "hi %d" (add 1 2)
     0
-`, ["class Point:", "X: int", "class Color:", "def add(a: int, b: int) -> int:",
+`, ["class Point:", "X: int", "class Color(Enum):", "def add(a: int, b: int) -> int:",
       "total = (a + b)", "return total", 'print(f"hi {add(1, 2)}")']],
     ["erlang", `-module(calc).
 -export([add/2, main/0]).
@@ -191,7 +191,7 @@ pub fn add(a: Int, b: Int) -> Int {
 pub fn main() {
   io.println("hi")
 }
-`, ["import gleam.io", "class Point:", "x: int", "class Color:",
+`, ["import gleam.io", "class Point:", "x: int", "class Color(Enum):",
       "def add(a: int, b: int) -> int:", 'print("hi")']],
     ["elm", `module Calc exposing (..)
 type alias Point = { x : Int, y : Int }
@@ -204,7 +204,7 @@ add a b =
     if total > 10 then total else 0
 main =
     Debug.log "hi" (add 1 2)
-`, ["class Point:", "class Color:", "def add(a: int, b: int) -> int:",
+`, ["class Point:", "class Color(Enum):", "def add(a: int, b: int) -> int:",
       "print(add(1, 2))"]],
     ["purescript", `module Calc where
 import Prelude
@@ -221,7 +221,7 @@ add a b =
 main :: Effect Unit
 main = do
   log "hi"
-`, ["class Point:", "class Color:", "def add(a: int, b: int) -> int:",
+`, ["class Point:", "class Color(Enum):", "def add(a: int, b: int) -> int:",
       'print("hi")']],
     ["reason", `type point = {x: int, y: int};
 type color = Red | Green | Blue;
@@ -230,7 +230,7 @@ let add = (a: int, b: int): int => {
   if (total > 10) { total; } else { 0; };
 };
 Js.log(add(1, 2));
-`, ["class Point:", "class Color:", "def add(a: int, b: int) -> int:",
+`, ["class Point:", "class Color(Enum):", "def add(a: int, b: int) -> int:",
       "print(add(1, 2))"]],
     ["rescript", `type point = {x: int, y: int}
 type color = Red | Green | Blue
@@ -239,7 +239,7 @@ let add = (a: int, b: int): int => {
   if total > 10 { total } else { 0 }
 }
 Console.log(add(1, 2))
-`, ["class Point:", "class Color:", "def add(a: int, b: int) -> int:",
+`, ["class Point:", "class Color(Enum):", "def add(a: int, b: int) -> int:",
       "print(add(1, 2))"]],
     ["common-lisp", `(defpackage :calc (:use :cl))
 (in-package :calc)

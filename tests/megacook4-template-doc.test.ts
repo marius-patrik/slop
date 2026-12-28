@@ -91,7 +91,7 @@ describe("templates: other families", () => {
     expect(r.code).toContain("range(0,");
   });
   test("smarty call / velocity macro / pug mixin call -> call expr", () => {
-    expect(ok("{call name=m x=2}", "smarty", "jinja").code).toContain("m({x: 2})");
+    expect(ok("{call name=m x=2}", "smarty", "jinja").code).toContain('m({"x": 2})');
     expect(ok("#m($y)", "velocity", "jinja").code).toContain("m(y)");
     expect(ok("+m(1)", "pug", "jinja").code).toContain("m(1)");
   });

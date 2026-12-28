@@ -3183,22 +3183,57 @@ function shellStmt(line: string, lang: ShellLang, known: Set<string>,
     losses.t2(`${lang}/${construct}`, msg);
     return { kind: "native", source: t, lang };
   };
-  if (/(^|\s)(\||>>?|<|2>|&>|\$\(|<\(|>\()/.test(t.replace(/"[^"]*"|'[^']*'/g, "")) &&
-      !/^\w+\s*=/.test(t) && !t.includes("||"))
-    return native("pipeline", "pipeline/redirection/substitution is native-only in this subset");
+  {
+    const bare = t.replace(/"[^"]*"|'[^']*'/g, "");
+    // `>`/`<` are comparisons in nushell/elvish/xonsh expression position
+    // and only redirection in command position (zsh) / o>/e> (nushell).
+    const redirect = lang === "nushell" ? /(^|\s)(o>|e>|out>|err>|>>)/.test(bare)
+      : lang === "elvish" ? /(^|\s)>>?\s*\S/.test(bare) &&
+          !/^(if|while|var|set)\b/.test(t) && !t.startsWith("(")
+      : /(^|\s)(>>?|<|2>|&>)/.test(bare) && !/^\$?\w+\s*[+\-*/]?=/.test(t) &&
+          !/^(if|while|return)\b/.test(t);
+    if ((/(^|\s)\|(?!\|)/.test(bare) || redirect ||
+        /\$\(|<\(|>\(/.test(bare)) && !t.includes("||"))
+      return native("pipeline", "pipeline/redirection/substitution is native-only in this subset");
+  }
+  if (lang === "xonsh" && /^\$[A-Z_][A-Z0-9_]*\s*=/.test(t))
+    losses.t1("xonsh/env-var",
+      "xonsh $NAME is an environment variable; lowered to a plain variable");
+  // zsh arithmetic command: (( x += 2 )) / (( x++ ))
+  if (lang === "zsh") {
+    const am = /^\(\(\s*([A-Za-z_]\w*)\s*(\+\+|--|\+=|-=|\*=|\/=|=)\s*(.*?)\s*\)\)$/.exec(t);
+    if (am) {
+      known.add(am[1]!);
+      if (am[2] === "++" || am[2] === "--")
+        return { kind: "assign", target: { kind: "name", name: am[1]! },
+          op: am[2] === "++" ? "+=" : "-=", value: { kind: "int", value: 1 } };
+      try {
+        return { kind: "assign", target: { kind: "name", name: am[1]! },
+          op: am[2]!, value: parseShellExpr(am[3]!) };
+      } catch { return native("arithmetic", `arithmetic outside subset: ${t}`); }
+    }
+  }
   if (lang === "xonsh" && /(@\(|\$\(|\$\[|!\[)/.test(t))
     return native("subprocess-capture", "xonsh capture syntax is native-only");
   let m: RegExpExecArray | null;
   // declarations: local/export/let/mut/var/set NAME = value
-  if ((m = /^(?:local|export|readonly|typeset|let|mut|var|set)\s+\$?([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(.+))?$/.exec(t))) {
-    const name = m[1]!;
+  if ((m = /^(local|export|readonly|typeset|let|mut|var|set)\s+((?:-\w+\s+)*)\$?([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(.+))?$/.exec(t))) {
+    const kw = m[1]!, name = m[3]!;
+    if (m[2]!.trim())
+      losses.t1(`${lang}/declare`,
+        `${kw} ${m[2]!.trim()} ${name} lowered to a plain variable; attributes are not modelled`);
+    if (kw === "export")
+      losses.t1(`${lang}/export`,
+        `export ${name} lowered to a plain variable; environment export is not modelled`);
+    const mutable = kw !== "let" && kw !== "readonly";
     const isNew = !known.has(name);
     known.add(name);
-    if (!m[2]) return { kind: "let", name, mutable: true };
+    if (!m[4]) return { kind: "let", name, mutable };
     let init: Expr;
-    try { init = parseShellValue(m[2]!, lang); }
-    catch { return native("value", `unparseable value: ${m[2]}`); }
-    return isNew ? { kind: "let", name, mutable: true, init }
+    try { init = parseShellValue(m[4]!, lang); }
+    catch { return native("value", `unparseable value: ${m[4]}`); }
+    return isNew || kw === "let" || kw === "mut" || kw === "var"
+      ? { kind: "let", name, mutable, init }
       : { kind: "assign", target: { kind: "name", name }, op: "=", value: init };
   }
   // assignment NAME=value / $NAME = value / NAME += value
@@ -3270,16 +3305,36 @@ function shellMainDecls(stmts: Stmt[], decls: Decl[]): Decl[] {
 
 // ---- zsh ---------------------------------------------------------------------
 function liftZsh(src: string, losses: Losses): Decl[] {
-  const ls = lines(src);
+  // split top-level `;` so one-line for/if/while parse like multi-line
+  const ls = lines(src).flatMap((line) => {
+    const out: string[] = [];
+    let cur = "", quote = "", depth = 0;
+    for (let k = 0; k < line.length; k++) {
+      const c = line[k]!;
+      if (quote) { cur += c; if (c === quote) quote = ""; continue; }
+      if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+      if (c === "(") depth++;
+      if (c === ")") depth = Math.max(0, depth - 1);
+      if (c === ";" && depth === 0) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = ""; continue;
+      }
+      cur += c;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out.length ? out : [line];
+  });
   let i = 0;
   function block(known: Set<string>, stops: string[]): Stmt[] {
     const out: Stmt[] = [];
     while (i < ls.length) {
-      const t = ls[i]!.trim();
+      let t = ls[i]!.trim();
       if (!t) { i++; continue; }
       const head = t.split(/[\s;]/)[0]!;
       if (stops.includes(head)) return out;
       i++;
+      if (t === "do" || t === "then") continue;
+      t = t.replace(/^(?:do|then)\s+/, "");
       let m: RegExpExecArray | null;
       if ((m = /^if\s+(.+?)(?:;\s*then)?$/.exec(t))) {
         let condText = m[1]!;
@@ -3445,12 +3500,33 @@ function liftBraceShell(src: string, lang: "nushell" | "elvish",
       const t = ls[i]!.trim();
       if (!t) { i++; continue; }
       let m: RegExpExecArray | null;
-      if ((m = /^if\s+(.+?)\s*\{\s*$/.exec(t)) ||
-          (lang === "elvish" && (m = /^if\s+(.+?)\s*\{\s*$/.exec(t)))) {
+      const braceCond = (text: string): Expr => {
+        // elvish comparison is a call: (> $x 0), (== $a $b)
+        const pm = /^\((==|!=|<=|>=|<|>)\s+(\S+)\s+(.+)\)$/.exec(text.trim());
+        if (pm)
+          return { kind: "binary", op: pm[1]!,
+            left: shellArg(pm[2]!), right: shellArg(pm[3]!.trim()) };
+        return parseShellExpr(text);
+      };
+      if ((m = /^if\s+(.+?)\s*\{\s*(.+?)\s*\}\s*else\s*\{\s*(.+?)\s*\}$/.exec(t)) ||
+          (m = /^if\s+(.+?)\s*\{\s*(.+?)\s*\}$/.exec(t))) {
+        let cond: Expr;
+        try { cond = braceCond(m[1]!); }
+        catch {
+          losses.t2(`${lang}/condition`, `condition outside subset: ${m[1]}`);
+          cond = { kind: "bool", value: true };
+        }
+        i++;
+        out.push({ kind: "if", cond,
+          then: parseBlock([m[2]!], new Set(known)),
+          ...(m[3] ? { else: parseBlock([m[3]], new Set(known)) } : {}) });
+        continue;
+      }
+      if ((m = /^if\s+(.+?)\s*\{\s*$/.exec(t))) {
         const { body, next } = collectBraced(ls, i);
         i = next;
         let cond: Expr;
-        try { cond = parseShellExpr(m[1]!); }
+        try { cond = braceCond(m[1]!); }
         catch {
           losses.t2(`${lang}/condition`, `condition outside subset: ${m[1]}`);
           cond = { kind: "bool", value: true };
@@ -3477,9 +3553,13 @@ function liftBraceShell(src: string, lang: "nushell" | "elvish",
           (m = /^for\s+\$?(\w+)\s+in\s+(.+?)\s*\{\s*$/.exec(t))) {
         const { body, next } = collectBraced(ls, i);
         i = next;
-        let iter: Expr;
-        try { iter = parseShellExpr(m[2]!); }
-        catch { iter = { kind: "array", items: shellWords(m[2]!).map(shellArg) }; }
+        const iterText = m[2]!.trim();
+        const iter: Expr = /^\[.*\]$/.test(iterText)
+          ? { kind: "array", items: shellWords(iterText.slice(1, -1))
+              .map(shellArg) }
+          : (() => { try { return parseShellExpr(iterText); }
+              catch { return { kind: "array",
+                items: shellWords(iterText).map(shellArg) } as Expr; } })();
         out.push({ kind: "forEach", name: m[1]!, iter,
           body: parseBlock(body, new Set([...known, m[1]!])) });
         continue;
@@ -3488,9 +3568,13 @@ function liftBraceShell(src: string, lang: "nushell" | "elvish",
           (m = /^for\s+(\w+)\s+(.+?)\s*\{\s*$/.exec(t))) {
         const { body, next } = collectBraced(ls, i);
         i = next;
-        let iter: Expr;
-        try { iter = parseShellExpr(m[2]!); }
-        catch { iter = { kind: "array", items: shellWords(m[2]!).map(shellArg) }; }
+        const iterText = m[2]!.trim();
+        const iter: Expr = /^\[.*\]$/.test(iterText)
+          ? { kind: "array", items: shellWords(iterText.slice(1, -1))
+              .map(shellArg) }
+          : (() => { try { return parseShellExpr(iterText); }
+              catch { return { kind: "array",
+                items: shellWords(iterText).map(shellArg) } as Expr; } })();
         out.push({ kind: "forEach", name: m[1]!, iter,
           body: parseBlock(body, new Set([...known, m[1]!])) });
         continue;
@@ -3499,7 +3583,7 @@ function liftBraceShell(src: string, lang: "nushell" | "elvish",
         const { body, next } = collectBraced(ls, i);
         i = next;
         let cond: Expr;
-        try { cond = parseShellExpr(m[1]!); }
+        try { cond = braceCond(m[1]!); }
         catch {
           losses.t2(`${lang}/condition`, `condition outside subset: ${m[1]}`);
           cond = { kind: "bool", value: true };
@@ -3973,7 +4057,8 @@ function emitShell(decls: Decl[], lang: ShellLang, losses: Losses): string {
       case "let": {
         const value = s.init ? expr(s.init) : lang === "xonsh" ? "None" : '""';
         if (lang === "zsh") return [`${indent}${s.name}=${value}`];
-        if (lang === "nushell") return [`${indent}mut ${s.name} = ${value}`];
+        if (lang === "nushell")
+          return [`${indent}${s.mutable ? "mut" : "let"} ${s.name} = ${value}`];
         if (lang === "elvish") return [`${indent}var ${s.name} = ${value}`];
         return [`${indent}${s.name} = ${value}`];
       }
@@ -4018,7 +4103,9 @@ function emitShell(decls: Decl[], lang: ShellLang, losses: Losses): string {
         return [`${indent}${expr(e)}`];
       }
       case "if": {
-        const cond = expr(s.cond);
+        const cond = lang === "elvish" && s.cond.kind === "binary"
+          ? `(${s.cond.op} ${arg(s.cond.left)} ${arg(s.cond.right)})`
+          : expr(s.cond);
         if (lang === "zsh")
           return [`${indent}if [[ ${cond} ]]; then`,
             ...s.then.flatMap((x) => stmt(x, depth + 1)),
@@ -4037,7 +4124,9 @@ function emitShell(decls: Decl[], lang: ShellLang, losses: Losses): string {
           `${indent}}`];
       }
       case "while": {
-        const cond = expr(s.cond);
+        const cond = lang === "elvish" && s.cond.kind === "binary"
+          ? `(${s.cond.op} ${arg(s.cond.left)} ${arg(s.cond.right)})`
+          : expr(s.cond);
         if (lang === "zsh")
           return [`${indent}while [[ ${cond} ]]; do`,
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${indent}done`];
@@ -4049,7 +4138,10 @@ function emitShell(decls: Decl[], lang: ShellLang, losses: Losses): string {
       }
       case "forEach": {
         const iter = s.iter.kind === "array"
-          ? s.iter.items.map(arg).join(" ") : expr(s.iter);
+          ? (lang === "nushell" || lang === "elvish"
+              ? `[${s.iter.items.map(arg).join(" ")}]`
+              : s.iter.items.map(arg).join(" "))
+          : expr(s.iter);
         if (lang === "zsh")
           return [`${indent}for ${s.name} in ${iter}; do`,
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${indent}done`];

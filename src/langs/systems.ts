@@ -5217,6 +5217,15 @@ function bashLift(source: string) {
         args: [{ kind: "name", name }] };
     }
     if (pp.peek().kind === "ident" && pp.peek(1).value === "[" &&
+        (pp.peek(2).kind === "num" || pp.peek(2).kind === "ident") &&
+        pp.peek(3).value === "]") {
+      const name = pp.ident();
+      pp.next();
+      const idx = pp.parseExpr();
+      pp.expect("]");
+      return { kind: "index", object: { kind: "name", name }, index: idx };
+    }
+    if (pp.peek().kind === "ident" && pp.peek(1).value === "[" &&
         pp.peek(2).value === "@") {
       // xs[@] inside a template part: whole array
       const name = pp.ident();
@@ -5305,15 +5314,36 @@ function bashLift(source: string) {
   /** One command argument: $var, "str", number, bare word -> string. */
   function commandArg(pp: Parser): Expr {
     const t = pp.peek();
-    if (t.kind === "ident" && pp.peek(1).span.line === t.span.line &&
-        !["then", "do", "fi", "done", "else", "elif"].includes(t.value) &&
-        pp.toks[pp.pos - 1]?.value !== "(") {
+    if (t.kind === "ident" && !t.value.startsWith("$") &&
+        !["then", "do", "fi", "done", "else", "elif"].includes(t.value)) {
       // bare word argument (echo hi) — but a lone ident could be a var in
       // arithmetic contexts; commandArg is only used in command position.
       pp.next();
       return { kind: "string", value: t.value };
     }
     return pp.parseUnary();
+  }
+  /** Assignment RHS: lone bare word/path = string, else expression. */
+  function assignValue(pp: Parser): Expr {
+    const t = pp.peek();
+    if (t.kind === "ident" && !["true", "false"].includes(t.value)) {
+      const n = pp.peek(1);
+      const endsValue = pp.eof() || n.span.line !== t.span.line ||
+        [";", "}", "then", "do", "fi", "done", "else", "elif"].includes(n.value);
+      if (endsValue) { pp.next(); return { kind: "string", value: t.value }; }
+      // path-like run: foo/bar.txt, ./run.sh pieces joined without spaces
+      if (["/", ".", "-", "_"].includes(n.value) &&
+          n.span.start === t.span.end) {
+        let value = pp.next().value;
+        while (!pp.eof() && pp.peek().span.start ===
+               pp.toks[pp.pos - 1]!.span.end &&
+               (pp.peek().kind === "ident" || pp.peek().kind === "num" ||
+                ["/", ".", "-", "_", ":"].includes(pp.peek().value)))
+          value += pp.next().value;
+        return { kind: "string", value };
+      }
+    }
+    return expr(pp);
   }
   const STOPS = ["fi", "done", "else", "elif", "}"];
 
@@ -5506,7 +5536,7 @@ function bashLift(source: string) {
           known.add(name);
           return { kind: "let", name, mutable: true, init: { kind: "map", entries } };
         }
-        const init = expr(p);
+        const init = assignValue(p);
         known.add(name);
         return { kind: "let", name, mutable: kw !== "readonly", init };
       }
@@ -5548,7 +5578,7 @@ function bashLift(source: string) {
         p.peek(1).span.start === t.span.end) {
       const name = p.ident();
       const op = p.next().value;
-      const value = expr(p);
+      const value = op === "=" ? assignValue(p) : expr(p);
       if (op === "=" && !known.has(name)) {
         known.add(name);
         return { kind: "let", name, mutable: true, init: value };
@@ -5686,6 +5716,8 @@ function psLift(source: string) {
     [/\bInvoke-Expression\b|\biex\b/, "invoke-expression", "Invoke-Expression is native-only"],
     [/\bInvoke-Command\b|\bEnter-PSSession\b/, "remoting", "remoting is native-only"],
     [/\|\s*(Where-Object|ForEach-Object|Select-Object|Sort-Object)\b/, "pipeline", "object pipelines are native-only in this subset"],
+    [/(^|[^|])\|(?![|])/, "pipeline", "object pipelines are native-only in this subset"],
+    [/(^|\s)(>>?|\d+>|\*>)/, "redirect", "redirection is native-only in this subset (PowerShell comparison is -gt, not >)"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = commentsToSlash(source, ["#"]);
@@ -6286,7 +6318,8 @@ function fishLift(source: string) {
   };
   function commandArg(pp: Parser): Expr {
     const t = pp.peek();
-    if (t.kind === "ident" && !["end", "else"].includes(t.value)) {
+    if (t.kind === "ident" && !t.value.startsWith("$") &&
+        !["end", "else"].includes(t.value)) {
       pp.next();
       return { kind: "string", value: t.value };
     }
@@ -6298,7 +6331,9 @@ function fishLift(source: string) {
     for (;;) {
       p.skipSemis();
       if (p.eof() || STOPS.includes(p.peek().value)) break;
+      const before = p.pos;
       const s = stmt(known); if (s) body.push(s);
+      if (p.pos === before) p.next(); // never spin on an unparseable token
     }
     return body;
   }
@@ -6378,7 +6413,13 @@ function fishLift(source: string) {
       p.next();
       const name = p.ident();
       p.expect("in");
-      const iter = p.parseUnary();
+      const forLine = t.span.line;
+      const iterItems: Expr[] = [];
+      while (!p.eof() && p.peek().span.line === forLine &&
+             p.peek().value !== ";")
+        iterItems.push(commandArg(p));
+      const iter: Expr = iterItems.length === 1 ? iterItems[0]!
+        : { kind: "array", items: iterItems };
       const body = block(new Set([...known, name]));
       p.expect("end");
       if (iter.kind === "call" && flattenName(iter.callee) === "__seq" &&
@@ -6470,12 +6511,25 @@ function fishLift(source: string) {
       const name = p.ident();
       // skip flags/--argument-names
       const argNames: string[] = [];
-      while (p.is("-")) {
-        p.next(); p.next();
-        const flag = p.ident();
+      while ((p.is("-") || p.is("--")) && p.peek().span.line === t.span.line) {
+        p.next();
+        if (p.is("-")) p.next();
+        let flag = p.ident();
+        while (p.is("-") && p.peek(1).kind === "ident" &&
+               p.peek().span.line === t.span.line) {
+          p.next();
+          flag += "-" + p.ident();
+        }
         if (flag === "argument-names") {
           while (p.peek().kind === "ident" && p.peek().span.line === t.span.line)
             argNames.push(p.ident());
+        } else if (flag === "description" || flag === "wraps" ||
+                   flag === "inherit-variable") {
+          if (p.peek().span.line === t.span.line &&
+              !p.is("-")) p.next(); // flag value
+        } else if (flag.startsWith("on-")) {
+          t2(losses, "fish/event", "event handlers are native-only");
+          if (p.peek().span.line === t.span.line && !p.is("-")) p.next();
         }
       }
       const known = new Set<string>();

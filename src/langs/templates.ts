@@ -14,6 +14,18 @@
 //   blocks. Script/style/frontmatter/code blocks are raw nodes: verbatim
 //   same-format, T2 cross-format. Filters: a known alias table crosses
 //   (upper/upcase/upper_case...); unknown filters refuse cross-format.
+// Code -> template (megacook5): code decls embed per engine, never silent.
+//   Host-code engines (EJS/ERB/Blade/Razor/Pug/Haml/Slim/Astro/Svelte/Vue)
+//   get real host functions/classes/try in their code block/frontmatter/
+//   script; FreeMarker/XSLT get value-returning <#function>/xsl:function;
+//   Jinja/Twig/Nunjucks/Smarty/Velocity/Thymeleaf get render-returning
+//   macros/fragments (return = rendered text; arithmetic on a macro
+//   result refuses T2 fn-value); Liquid/Mustache/Handlebars have no
+//   definable form: comment-preserved + T2. Top-level code (_main)
+//   inlines as the render body (print = output); Astro/Svelte/Vue run it
+//   in script accumulating __slop_out. Anything outside the definable
+//   subset (while/try/throw/break/class/assign-target/... per engine)
+//   is a named T2, with the construct comment-preserved where dropped.
 //   Expression dialects are parsed per host (python/php/js/ruby/java/
 //   csharp/OGNL/XPath...) into canonical ops; constructs a target cannot
 //   express (arithmetic in Mustache, helpers in Mustache, assignment in
@@ -23,7 +35,7 @@
 //   astro/svelte/vue, off for liquid/smarty/velocity/freemarker (all are
 //   config-dependent in reality; the output node's `escaped` flag is
 //   explicit and emitters use the target's raw/escaped form to keep it).
-import type { Decl, Expr, Module, Param } from "../ir";
+import type { Decl, Expr, Method, Module, Param, Stmt } from "../ir";
 import { Losses } from "../loss";
 import { definePreset, type Semantics } from "../preset";
 import {
@@ -865,7 +877,9 @@ const ESCAPE_FILTERS = new Set(["escape", "raw"]);
 
 // ---------------------------------------------------------- expression emit
 type Scope = { name?: string; keyName?: string; iter: Expr; indexName: string };
-type EmitCtx = { cfg: Cfg; losses: Losses; scopes: Scope[] };
+type EmitCtx = { cfg: Cfg; losses: Losses; scopes: Scope[];
+  /** code-embed context when emitting code decls (lambda block bodies) */
+  code?: CodeCtx };
 
 const isCallTo = (e: Expr, name: string): boolean =>
   e.kind === "call" && e.callee.kind === "name" && e.callee.name === name;
@@ -1059,6 +1073,7 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         return e.name.slice(2);
       }
       if (e.name.startsWith("../") || e.name.startsWith("@")) {
+        if (d === "ruby" && e.name.startsWith("@")) return e.name; // @ivar
         if (lang === "xslt" && e.name.startsWith("@")) return e.name;
         if (lang === "handlebars" || lang === "mustache") return e.name;
         if (e.name.startsWith("../") && ctx.scopes.length <= 1) {
@@ -1109,6 +1124,13 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         });
         return out + '"';
       }
+      if (d === "xpath") {
+        const segs = e.parts.map((p, i) =>
+          i % 2 === 0 ? (p ? `'${String(p).replace(/'/g, "''")}'` : null)
+            : parts[i]).filter(Boolean);
+        return segs.length > 1 ? `concat(${segs.join(", ")})`
+          : segs[0] ?? "''";
+      }
       // other dialects: string concatenation
       const segs = e.parts.map((p, i) =>
         i % 2 === 0 ? (p ? JSON.stringify(p) : null) : `(${parts[i]})`)
@@ -1129,7 +1151,7 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         if (d === "ruby")
           return k !== null && /^[A-Za-z_]\w*$/.test(k)
             ? `${k}: ${self(en.value)}` : `${self(en.key)} => ${self(en.value)}`;
-        return `${k !== null && /^[A-Za-z_$][\w$]*$/.test(k) && d !== "freemarker" && d !== "velocity"
+        return `${k !== null && /^[A-Za-z_$][\w$]*$/.test(k) && d !== "freemarker" && d !== "velocity" && d !== "jinja" && d !== "thymeleaf"
           ? k : JSON.stringify(k ?? self(en.key))}: ${self(en.value)}`;
       });
       return d === "php" || d === "smarty"
@@ -1206,7 +1228,18 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         else if (d === "xpath") return `contains(${self(e.left)}, ${self(e.right)})`;
         else return t2(`${lang}/contains`, `"contains" has no ${cfg.name} equivalent`);
       }
+      if ((op === "+" || op === "~") && d === "xpath" &&
+          (e.left.kind === "string" || e.right.kind === "string" ||
+           e.left.kind === "interp" || e.right.kind === "interp"))
+        return `concat(${self(e.left)}, ${self(e.right)})`;
       if (op === "..") {
+        if (d === "xpath") return `${self(e.left)} to ${self(e.right)}`;
+        if (d === "thymeleaf")
+          return `#numbers.sequence(${self(e.left)}, ${self(e.right)})`;
+        if (d === "csharp")
+          return `Enumerable.Range(${self(e.left)}, (${self(e.right)}) - (${self(e.left)}) + 1)`;
+        if (d === "js")
+          return `Array.from({ length: (${self(e.right)}) - (${self(e.left)}) + 1 }, (_, __k) => (${self(e.left)}) + __k)`;
         if (lang === "twig" || d === "ruby") spelling = "..";
         else if (lang === "liquid")
           return `(${self(e.left)}..${self(e.right)})`;
@@ -1223,11 +1256,20 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         if (d === "jinja" || d === "twig") spelling = "//";
         else if (d === "js") return `Math.floor(${self(e.left)} / ${self(e.right)})`;
         else if (d === "ruby") spelling = "/";
+        else if (d === "php" || d === "smarty")
+          return `intdiv(${self(e.left)}, ${self(e.right)})`;
+        else if (lang === "freemarker")
+          return `((${self(e.left)}) / (${self(e.right)}))?floor`;
+        else if (lang === "nunjucks")
+          return `((${self(e.left)}) / (${self(e.right)})) | round(0, "floor")`;
+        else if (d === "xpath")
+          return `${self(e.left, prec)} idiv ${self(e.right, prec + 1)}`;
+        else if (d === "csharp") spelling = "/";
         else return t2(`${lang}/floor-div`, `floor division // has no ${cfg.name} equivalent`);
       }
       if (op === "**") {
         if (d === "php" || d === "smarty" || d === "js" || d === "ruby" ||
-            d === "jinja" || d === "twig") spelling = "**";
+            d === "jinja" || d === "twig" || d === "nunjucks") spelling = "**";
         else return t2(`${lang}/pow`, `power ** has no ${cfg.name} equivalent`);
       }
       if (op === "??") {
@@ -1249,7 +1291,9 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         return word ? `not ${self(e.expr, 10)}` : `!${self(e.expr, 10)}`;
       }
       if (e.op === "...") {
-        if (d === "js") return `...${self(e.expr)}`;
+        if (d === "js" || d === "php" || d === "smarty")
+          return `...${self(e.expr)}`;
+        if (d === "ruby") return `*${self(e.expr)}`;
         return t2(`${lang}/spread`, `spread ... has no ${cfg.name} equivalent`);
       }
       return `${e.op}${self(e.expr, 10)}`;
@@ -1305,6 +1349,15 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
         losses.t1(`${lang}/attr`, `attribute ${e.name} bridged as member access`);
         return `${self(e.object, 11)}.${e.name.slice(1)}`;
       }
+      if (e.optional) {
+        if (d === "js" || d === "csharp")
+          return `${self(e.object, 11)}?.${e.name}`;
+        if (d === "php" || d === "smarty")
+          return `${self(e.object, 11)}?->${e.name}`;
+        if (d === "ruby") return `${self(e.object, 11)}&.${e.name}`;
+        return t2(`${lang}/optional-chain`,
+          `optional chaining ?. has no ${cfg.name} equivalent`);
+      }
       const sep = d === "php" ? "->" : d === "xpath" ? "/" : ".";
       return `${self(e.object, 11)}${sep}${e.name}`;
     }
@@ -1335,19 +1388,48 @@ function exprStr(e0: Expr, ctx: EmitCtx, parentPrec = 0): string {
       return `${self(e.object, 11)}[${self(e.index)}]`;
     }
     case "lambda": {
-      const params = e.params.map((p) => p.name).join(", ");
-      const body = Array.isArray(e.body)
-        ? t2(`${lang}/lambda`, "block lambda cannot emit in template expression")
-        : self(e.body as Expr);
-      if (d === "js") return `(${params}) => ${body}`;
+      const params = e.params.map((p) =>
+        p.variadic ? `...${p.name}` : p.name).join(", ");
+      if (Array.isArray(e.body)) {
+        // block lambda: only host-code dialects can carry statements;
+        // hostStmts is the code-embed renderer below (function hoisting)
+        const host = d === "js" ? "js" : d === "ruby" ? "ruby"
+          : d === "csharp" ? "csharp" : null;
+        if (!host || e.async && host !== "js")
+          return t2(`${lang}/lambda`,
+            `block lambda has no ${cfg.name} equivalent`);
+        const inner = hostStmts(e.body, codeCtxFor(ctx), "  ",
+          host === "ruby" ? "lambda" : "fn").join("\n");
+        if (host === "js")
+          return `${e.async ? "async " : ""}(${params}) => {\n${inner}\n}`;
+        if (host === "ruby") return `->(${params}) { ${inner.replace(/\n\s*/g, "; ")} }`;
+        return `(${e.params.map((p) => `dynamic ${p.name}`).join(", ")}) => {\n${inner}\n}`;
+      }
+      const body = self(e.body as Expr);
+      if (d === "js") return `${e.async ? "async " : ""}(${params}) => ${body}`;
       if (d === "ruby") return `->(${params}) { ${body} }`;
       if (d === "php" || d === "smarty")
         return `fn(${params.split(", ").map((p) => p ? `$${p}` : p).join(", ")}) => ${body}`;
+      if (d === "csharp")
+        return `(${e.params.map((p) => `dynamic ${p.name}`).join(", ")}) => ${body}`;
       return t2(`${lang}/lambda`, `lambda has no ${cfg.name} equivalent`);
     }
     case "await":
-      if (d === "js") return `await ${self(e.expr, 10)}`;
+      if (d === "js" || d === "csharp") return `await ${self(e.expr, 10)}`;
       return t2(`${lang}/await`, `await has no ${cfg.name} equivalent`);
+    case "ternary":
+      return self({ kind: "call", callee: { kind: "name", name: "$ternary" },
+        args: [e.cond, e.then, e.else] });
+    case "new": {
+      const args = e.args.map((a) => self(a)).join(", ");
+      if (d === "js" || d === "php" || d === "smarty" || d === "csharp")
+        return `new ${e.callee.kind === "name" &&
+          (d === "php" || d === "smarty") ? e.callee.name
+          : self(e.callee, 11)}(${args})`;
+      if (d === "ruby") return `${self(e.callee, 11)}.new(${args})`;
+      return t2(`${lang}/new`,
+        `"new" construction has no ${cfg.name} equivalent`);
+    }
     case "native":
       if (e.lang === d || e.lang === lang) return e.source;
       return t2(`native/${e.lang}`,
@@ -6040,6 +6122,10 @@ function checkExprShape(e: Expr, ctx: EmitCtx, mode: "path" | "helper" | "liquid
         return;
       case "call":
         if (mode === "path") { bad("function/helper call"); return; }
+        if (x.callee.kind === "name" &&
+            x.callee.name.startsWith("$filter:")) {
+          x.args.forEach((a) => walk(a)); return;
+        }
         if (x.callee.kind === "name" && x.callee.name.startsWith("$")) {
           bad(`expression form ${x.callee.name}`); return;
         }
@@ -6115,6 +6201,10 @@ function emitBraceTag(nodes: TplNode[], ctx: EmitCtx): string {
         if (liquid) checkExprShape(node.expr, ctx, "liquid");
         let inner = outputInner(node, ctx);
         if (node.escaped !== ctx.cfg.escaped) {
+          // filter binds tighter than operators: (a + b) | safe, not a + b | safe
+          if (!node.filters?.length &&
+              ["binary", "unary", "ternary", "interp"].includes(node.expr.kind))
+            inner = `(${inner})`;
           if (liquid) inner += " | escape";
           else if (lang === "twig") inner += node.escaped ? " | e" : " | raw";
           else if (lang === "nunjucks")
@@ -6464,7 +6554,7 @@ function emitAngle(nodes: TplNode[], ctx: EmitCtx): string {
             `capture blocks have no ${ctx.cfg.name} equivalent`, "");
         return stmt(erb
           ? `${node.name} = ${exprStr(node.expr!, ctx)}`
-          : `const ${node.name} = ${exprStr(node.expr!, ctx)};`);
+          : `${node.assign ? "" : "const "}${node.name} = ${exprStr(node.expr!, ctx)};`);
       case "include": {
         if (erb) {
           const locals = node.args
@@ -6591,7 +6681,12 @@ function emitSmarty(nodes: TplNode[], ctx: EmitCtx): string {
           return `{call name=${node.expr.callee.name}}`;
         }
         let inner = outputInner(node, ctx);
-        if (node.escaped) inner += "|escape";
+        if (node.escaped) {
+          if (!node.filters?.length &&
+              ["binary", "unary", "ternary", "interp"].includes(node.expr.kind))
+            inner = `(${inner})`;
+          inner += "|escape";
+        }
         return `{${inner}}`;
       }
       case "if": {
@@ -6898,7 +6993,7 @@ function emitRazor(nodes: TplNode[], ctx: EmitCtx): string {
         if (node.body)
           return unsupported(ctx, "razor/capture",
             "capture blocks have no Razor equivalent", "");
-        return `@{ var ${node.name} = ${exprStr(node.expr!, ctx)}; }`;
+        return `@{ ${node.assign ? "" : "var "}${node.name} = ${exprStr(node.expr!, ctx)}; }`;
       case "include": {
         if (node.args && Object.keys(node.args).length > 1)
           ctx.losses.t1("razor/include-args",
@@ -6922,7 +7017,22 @@ function emitRazor(nodes: TplNode[], ctx: EmitCtx): string {
       case "raw": return rawStr(node, ctx, `@* slop T2 raw ${node.lang} *@`);
     }
   };
-  return emit(nodes);
+  const fnInner: string[] = [];
+  let fnAt = -1;
+  const merged = nodes.filter((node, idx) => {
+    const m = node.kind === "raw" && node.lang === "razor"
+      ? /^@functions \{([\s\S]*)\}$/.exec(node.source.trim()) : null;
+    if (!m) return true;
+    if (fnAt < 0) fnAt = idx;
+    fnInner.push(m[1]!.trim());
+    return false;
+  });
+  if (fnInner.length === 1) return emit(nodes); // verbatim round-trip
+  if (fnInner.length)
+    merged.splice(Math.min(fnAt, merged.length), 0,
+      { kind: "raw", lang: "razor",
+        source: `@functions {\n${fnInner.join("\n")}\n}` });
+  return emit(merged);
 }
 
 // ------------------------------------------- Thymeleaf emit
@@ -7013,10 +7123,14 @@ function emitThymeleaf(nodes: TplNode[], ctx: EmitCtx): string {
         return `<th:block th:with="${node.name}=\${${exprStr(node.expr!, ctx)}}"></th:block>`;
       case "include": {
         const [tpl, frag] = node.path.split("#");
-        const ref = frag ? `~{${tpl} :: ${frag}}` : `~{${node.path}}`;
-        if (node.args)
+        const argVals = node.args ? Object.values(node.args) : [];
+        if (node.args && !frag)
           ctx.losses.t1("thymeleaf/include-args",
             "fragment arguments not passed (use th:with at call site)");
+        const ref = frag
+          ? `~{${tpl} :: ${frag}${argVals.length
+              ? `(${argVals.map((v) => exprStr(v, ctx)).join(", ")})` : ""}}`
+          : `~{${node.path}}`;
         return `<th:block th:insert="${ref}"></th:block>`;
       }
       case "extends":
@@ -7143,9 +7257,18 @@ function emitXslt(nodes: TplNode[], ctx: EmitCtx): string {
       ctx.losses.t1("xslt/block",
         "inheritance block bridged as named template");
       topLevel.push(`<xsl:template name="${node.name}">${emit(node.body)}</xsl:template>`);
+    } else if (node.kind === "raw" && node.lang === "xslt" &&
+        node.source.trimStart().startsWith("<xsl:function")) {
+      topLevel.push(node.source); // code-embed function: stylesheet level
     } else body.push(node);
   }
-  return `<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">` +
+  const all = JSON.stringify(nodes);
+  const v3 = all.includes("<xsl:try") || all.includes("err:");
+  const v2 = v3 || all.includes("<xsl:function");
+  const version = v3 ? "3.0" : v2 ? "2.0" : "1.0";
+  const xmlns = (v2 ? ` xmlns:slop="urn:slop"` : "") +
+    (v3 ? ` xmlns:err="http://www.w3.org/2005/xqt-errors"` : "");
+  return `<xsl:stylesheet version="${version}" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"${xmlns}>` +
     `<xsl:template match="/">${emit(body)}</xsl:template>` +
     topLevel.join("") + "</xsl:stylesheet>";
 }
@@ -7252,7 +7375,7 @@ function emitIndent(nodes: TplNode[], ctx: EmitCtx): string {
           return;
         }
         line(depth, lang === "pug"
-          ? `- var ${node.name} = ${exprStr(node.expr!, ctx)}`
+          ? `- ${node.assign ? "" : "var "}${node.name} = ${exprStr(node.expr!, ctx)}`
           : `- ${node.name} = ${exprStr(node.expr!, ctx)}`);
         return;
       case "include":
@@ -7388,21 +7511,32 @@ function emitAstro(nodes: TplNode[], ctx: EmitCtx): string {
       case "raw": return rawStr(node, ctx, `{/* slop T2 raw ${node.lang} */}`);
     }
   };
-  // top-level set nodes become frontmatter (hoisted; T1 if not leading)
-  const sets: Extract<TplNode, { kind: "set" }>[] = [];
+  // top-level set nodes + code-embed raw chunks become frontmatter
+  // (hoisted in relative order; T1 if not leading)
+  const frontLines: string[] = [];
   const rest: TplNode[] = [];
-  nodes.forEach((node, idx) => {
+  let verbatimFront: string | null = null;
+  nodes.forEach((node) => {
     if (node.kind === "set" && node.expr) {
-      if (idx > 0 && rest.length)
+      if (rest.length)
         ctx.losses.t1("astro/set",
           "assignment hoisted to frontmatter (runs before rendering)");
-      sets.push(node as Extract<TplNode, { kind: "set" }>);
+      frontLines.push(`${node.assign ? "" : "const "}${node.name} = ${exprStr(node.expr, ctx)};`);
+    } else if (node.kind === "raw" && node.lang === "astro") {
+      if (rest.length)
+        ctx.losses.t1("astro/code-hoist",
+          "code embed hoisted to frontmatter (runs before rendering)");
+      const m = /^---\n([\s\S]*?)\n---\n?$/.exec(node.source);
+      if (m && !frontLines.length && verbatimFront === null) {
+        verbatimFront = node.source; // lifted frontmatter: keep verbatim
+        frontLines.push(m[1]!);
+      } else frontLines.push(m ? m[1]! : node.source);
     } else rest.push(node);
   });
-  const front = sets.length
-    ? `---\n${sets.map((s) =>
-        `const ${s.name} = ${exprStr(s.expr!, ctx)};`).join("\n")}\n---\n`
-    : "";
+  if (verbatimFront !== null && frontLines.length === 1)
+    return verbatimFront + emit(rest);
+  const front = frontLines.length
+    ? `---\n${frontLines.join("\n")}\n---\n` : "";
   return front + emit(rest);
 }
 
@@ -7460,6 +7594,9 @@ function emitSvelte(nodes: TplNode[], ctx: EmitCtx): string {
         if (node.body)
           return unsupported(ctx, "svelte/capture",
             "capture blocks have no Svelte equivalent", "");
+        if (node.assign)
+          return unsupported(ctx, "svelte/assign",
+            "reassignment in template body has no Svelte equivalent (use <script>)", "");
         return `{@const ${node.name} = ${exprStr(node.expr!, ctx)}}`;
       case "include":
         return unsupported(ctx, "svelte/include",
@@ -7484,7 +7621,23 @@ function emitSvelte(nodes: TplNode[], ctx: EmitCtx): string {
       case "raw": return rawStr(node, ctx, `<!-- slop T2 raw ${node.lang} -->`);
     }
   };
-  return emit(nodes);
+  // code-embed chunks + lifted script must be ONE <script> block
+  const scriptInner: string[] = [];
+  let scriptAt = -1;
+  const merged = nodes.filter((node, idx) => {
+    const m = node.kind === "raw" && node.lang === "svelte"
+      ? /^<script[^>]*>([\s\S]*)<\/script>$/.exec(node.source.trim()) : null;
+    if (!m) return true;
+    if (scriptAt < 0) scriptAt = idx;
+    scriptInner.push(m[1]!.trim());
+    return false;
+  });
+  if (scriptInner.length === 1) return emit(nodes); // verbatim round-trip
+  if (scriptInner.length)
+    merged.splice(Math.min(scriptAt, merged.length), 0,
+      { kind: "raw", lang: "svelte",
+        source: `<script>\n${scriptInner.join("\n")}\n</script>` });
+  return emit(merged);
 }
 
 // ------------------------------------------- Vue emit
@@ -7564,29 +7717,40 @@ function emitVue(nodes: TplNode[], ctx: EmitCtx): string {
       case "raw": return rawStr(node, ctx, `<!-- slop T2 raw ${node.lang} -->`);
     }
   };
-  // raw script/style blocks and leading sets live outside <template>
+  // raw script/style blocks and leading sets live outside <template>;
+  // code-embed chunks + sets merge into ONE <script setup> in order
   const outside: string[] = [];
   const inside: TplNode[] = [];
   let leading = true;
-  const sets: Extract<TplNode, { kind: "set" }>[] = [];
+  const scriptLines: string[] = [];
+  let verbatimScript: string | null = null;
+  let setCount = 0;
   for (const node of nodes) {
     if (node.kind === "raw" && node.lang === "vue") {
-      outside.push(node.source);
+      const m = /^<script setup[^>]*>([\s\S]*)<\/script>$/
+        .exec(node.source.trim());
+      if (m) {
+        if (verbatimScript === null && !scriptLines.length)
+          verbatimScript = node.source;
+        scriptLines.push(m[1]!.trim());
+      } else outside.push(node.source);
       continue;
     }
     if (node.kind === "set" && node.expr) {
       if (!leading)
         ctx.losses.t1("vue/set",
           "assignment hoisted to <script setup> (runs before rendering)");
-      sets.push(node as Extract<TplNode, { kind: "set" }>);
+      setCount++;
+      scriptLines.push(`${node.assign ? "" : "const "}${node.name} = ${exprStr(node.expr, ctx)};`);
       continue;
     }
     if (node.kind !== "comment") leading = false;
     inside.push(node);
   }
-  if (sets.length)
-    outside.unshift(`<script setup>\n${sets.map((s) =>
-      `const ${s.name} = ${exprStr(s.expr!, ctx)};`).join("\n")}\n</script>`);
+  if (verbatimScript !== null && scriptLines.length === 1 && !setCount)
+    outside.unshift(verbatimScript);
+  else if (scriptLines.length)
+    outside.unshift(`<script setup>\n${scriptLines.join("\n")}\n</script>`);
   return `<template>${emit(inside)}</template>` +
     (outside.length ? "\n" + outside.join("\n") : "") + "\n";
 }
@@ -7612,27 +7776,1856 @@ const EMITTERS: Record<LangId, (nodes: TplNode[], ctx: EmitCtx) => string> = {
   astro: emitAstro, svelte: emitSvelte, vue: emitVue,
 };
 
-/** Extract template nodes from a module; refuse/bridge the rest loudly. */
-function moduleNodes(module: Module, cfg: Cfg, losses: Losses): TplNode[] {
-  const nodes: TplNode[] = [];
-  let hasTemplate = false;
-  for (const d of module.decls) {
-    switch (d.kind) {
-      case "template": hasTemplate = true; nodes.push(...d.nodes); break;
-      case "comment": nodes.push({ kind: "comment", text: d.text }); break;
-      case "native":
-        if (isTemplateMarker(d) && hasTemplate) break;
-        nodes.push({ kind: "raw", lang: d.lang, source: d.source });
-        break;
-      case "doc":
-        losses.t2("template/doc",
-          `document decl cannot emit as ${cfg.name} template`);
-        break;
-      default:
-        losses.t2(`template/${d.kind}`,
-          `code declaration (${d.kind}) cannot emit as ${cfg.name} template`);
+// ------------------------------------------------------- code-embed lowering
+// Code decls -> template nodes, per engine (see header). Invariant: every
+// decl either embeds with a T1 naming the bridge, or refuses T2 naming
+// the construct and comment-preserves what was dropped. Never silent,
+// never a rendering that computes a different value than the source
+// (macro render-return used as a number is the canonical trap: T2).
+type Host = "js" | "ruby" | "php" | "csharp";
+type FnKind = "value" | "render" | "none";
+const FN_KIND: Record<LangId, FnKind> = {
+  jinja: "render", twig: "render", nunjucks: "render", liquid: "none",
+  mustache: "none", handlebars: "none", ejs: "value", erb: "value",
+  blade: "value", smarty: "render", velocity: "render",
+  freemarker: "value", razor: "value", thymeleaf: "render",
+  xslt: "value", pug: "value", haml: "value", slim: "value",
+  astro: "value", svelte: "value", vue: "value",
+};
+const HOST: Partial<Record<LangId, Host>> = {
+  ejs: "js", erb: "ruby", blade: "php", razor: "csharp", pug: "js",
+  haml: "ruby", slim: "ruby", astro: "js", svelte: "js", vue: "js",
+};
+const SCRIPT_ENGINES = new Set<LangId>(["astro", "svelte", "vue"]);
+
+type CodeCtx = {
+  cfg: Cfg; losses: Losses; ctx: EmitCtx;
+  fns: Map<string, { params: Param[]; kind: FnKind; async?: boolean }>;
+  classes: Set<string>; structs: Set<string>;
+  enums: Map<string, string[]>;
+  /** jinja: var assigned inside a loop -> namespace holder name */
+  nsVars: Map<string, string>;
+  /** simple name renames (jinja/twig variadic param -> varargs) */
+  renames: Map<string, string>;
+  shadow: Set<string>;
+  inFn: boolean; loopDepth: number; loopKind?: "for" | "while";
+  rubyClass?: boolean; inStatic?: boolean;
+  returnMode: "render" | "main" | "freemarker" | "xslt" | "host";
+  seen: Set<string>; budget: { n: number }; state: { discard: boolean };
+};
+const subCtx = (cc: CodeCtx, over: Partial<CodeCtx>): CodeCtx =>
+  ({ ...cc, ...over });
+function codeCtxFor(ctx: EmitCtx): CodeCtx {
+  return ctx.code ?? {
+    cfg: ctx.cfg, losses: ctx.losses, ctx, fns: new Map(),
+    classes: new Set(), structs: new Set(), enums: new Map(), nsVars: new Map(),
+    renames: new Map(), shadow: new Set(), inFn: true, loopDepth: 0,
+    returnMode: "host", seen: new Set(), budget: { n: 4000 },
+    state: { discard: false },
+  };
+}
+function ccLoss(cc: CodeCtx, tier: "T1" | "T2", construct: string,
+                message: string) {
+  const key = `${tier}:${construct}:${message}`;
+  if (cc.seen.has(key)) return;
+  cc.seen.add(key);
+  if (tier === "T1") cc.losses.t1(construct, message);
+  else cc.losses.t2(construct, message);
+}
+const ccT1 = (cc: CodeCtx, c: string, m: string) => ccLoss(cc, "T1", c, m);
+const ccT2 = (cc: CodeCtx, c: string, m: string) => ccLoss(cc, "T2", c, m);
+const langOf = (cc: CodeCtx) => cc.cfg.id;
+
+/** Compact source-ish rendering for comment preservation (never parsed). */
+function describeExpr(e: Expr): string {
+  switch (e.kind) {
+    case "int": case "float": case "bool": return String(e.value);
+    case "string": return JSON.stringify(e.value);
+    case "null": return "null";
+    case "name": return e.name;
+    case "interp": return "`" + e.parts.map((p) =>
+      typeof p === "string" ? p : "${" + describeExpr(p) + "}").join("") + "`";
+    case "array": return `[${e.items.map(describeExpr).join(", ")}]`;
+    case "map": return `{${e.entries.map((en) =>
+      `${describeExpr(en.key)}: ${describeExpr(en.value)}`).join(", ")}}`;
+    case "binary": return `${describeExpr(e.left)} ${e.op} ${describeExpr(e.right)}`;
+    case "unary": return `${e.op}${describeExpr(e.expr)}`;
+    case "ternary": return `${describeExpr(e.cond)} ? ${describeExpr(e.then)} : ${describeExpr(e.else)}`;
+    case "call": return `${describeExpr(e.callee)}(${e.args.map(describeExpr).join(", ")})`;
+    case "member": return `${describeExpr(e.object)}.${e.name}`;
+    case "index": return `${describeExpr(e.object)}[${describeExpr(e.index)}]`;
+    case "lambda": return `(${e.params.map((p) => p.name).join(", ")}) => ...`;
+    case "await": return `await ${describeExpr(e.expr)}`;
+    case "new": return `new ${describeExpr(e.callee)}(${e.args.map(describeExpr).join(", ")})`;
+    case "native": return e.source;
+  }
+}
+function describeStmts(stmts: Stmt[], indent = ""): string {
+  const lines: string[] = [];
+  for (const st of stmts) {
+    switch (st.kind) {
+      case "let": lines.push(`${indent}${st.mutable ? "let" : "const"} ${st.name}` +
+        (st.init ? ` = ${describeExpr(st.init)}` : "")); break;
+      case "assign": lines.push(`${indent}${describeExpr(st.target)} ${st.op} ${describeExpr(st.value)}`); break;
+      case "return": lines.push(`${indent}return${st.value ? " " + describeExpr(st.value) : ""}`); break;
+      case "expr": lines.push(`${indent}${describeExpr(st.expr)}`); break;
+      case "if":
+        lines.push(`${indent}if (${describeExpr(st.cond)}) {`);
+        lines.push(describeStmts(st.then, indent + "  "));
+        if (st.else) { lines.push(`${indent}} else {`);
+          lines.push(describeStmts(st.else, indent + "  ")); }
+        lines.push(`${indent}}`); break;
+      case "while":
+        lines.push(`${indent}while (${describeExpr(st.cond)}) {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        lines.push(`${indent}}`); break;
+      case "forRange":
+        lines.push(`${indent}for ${st.name} in ${describeExpr(st.from)}..${describeExpr(st.to)} {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        lines.push(`${indent}}`); break;
+      case "forEach":
+        lines.push(`${indent}for ${st.keyName ? st.keyName + ", " : ""}${st.name} in ${describeExpr(st.iter)} {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        lines.push(`${indent}}`); break;
+      case "forC": lines.push(`${indent}for (...) {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        lines.push(`${indent}}`); break;
+      case "try":
+        lines.push(`${indent}try {`);
+        lines.push(describeStmts(st.body, indent + "  "));
+        if (st.catchBody) { lines.push(`${indent}} catch (${st.catchName ?? ""}) {`);
+          lines.push(describeStmts(st.catchBody, indent + "  ")); }
+        if (st.finallyBody) { lines.push(`${indent}} finally {`);
+          lines.push(describeStmts(st.finallyBody, indent + "  ")); }
+        lines.push(`${indent}}`); break;
+      case "throw": lines.push(`${indent}throw ${st.value ? describeExpr(st.value) : ""}`); break;
+      case "break": lines.push(`${indent}break`); break;
+      case "continue": lines.push(`${indent}continue`); break;
+      case "comment": lines.push(`${indent}// ${st.text}`); break;
+      case "native": lines.push(`${indent}${st.source}`); break;
     }
   }
+  return lines.filter(Boolean).join("\n").slice(0, 1200);
+}
+const commentNode = (text: string): TplNode => ({ kind: "comment", text });
+const rawNode = (lang: string, source: string): TplNode =>
+  ({ kind: "raw", lang, source });
+
+const isPrintCall = (e: Expr): e is Extract<Expr, { kind: "call" }> =>
+  e.kind === "call" && e.callee.kind === "name" && e.callee.name === "print";
+function stmtsHavePrint(stmts: Stmt[]): boolean {
+  return JSON.stringify(stmts).includes('"name":"print"');
+}
+function collectShadow(stmts: Stmt[], into: Set<string>) {
+  for (const st of stmts) {
+    if (st.kind === "let") into.add(st.name);
+    if (st.kind === "forEach" || st.kind === "forRange") into.add(st.name);
+    if (st.kind === "forEach" && st.keyName) into.add(st.keyName);
+    const bodies: Stmt[][] = st.kind === "if" ? [st.then, st.else ?? []]
+      : st.kind === "while" || st.kind === "forRange" ||
+        st.kind === "forEach" || st.kind === "forC" ? [st.body]
+      : st.kind === "try" ? [st.body, st.catchBody ?? [], st.finallyBody ?? []]
+      : [];
+    bodies.forEach((b) => collectShadow(b, into));
+    if (st.kind === "forC" && st.init) collectShadow([st.init], into);
+  }
+}
+
+/** Prepare a code expression for the target dialect: canonical-marker
+ *  desugars, builtin renames, and named T2s for shapes the engine cannot
+ *  compute (render-macro result as a value, liquid arithmetic/calls,
+ *  logic-less arithmetic, map/array literals with no literal form...).
+ *  renderOk = position where rendered text is the value (output root,
+ *  string concatenation, interpolation part). */
+function prepExpr(e0: Expr, cc: CodeCtx, renderOk = false): Expr {
+  const lang = langOf(cc), d = cc.cfg.dialect;
+  const prep = (e: Expr, ok = false) => prepExpr(e, cc, ok);
+  const name = (n: string): Expr => ({ kind: "name", name: n });
+  const call = (fn: string, args: Expr[]): Expr =>
+    ({ kind: "call", callee: name(fn), args });
+  const filter = (fname: string, input: Expr, args: Expr[] = []): Expr =>
+    call(`$filter:${fname}`, [input, ...args]);
+  const native = (source: string): Expr =>
+    ({ kind: "native", source, lang: d });
+  const e = e0;
+  switch (e.kind) {
+    case "name": {
+      if (cc.nsVars.has(e.name))
+        return { kind: "member", object: name(cc.nsVars.get(e.name)!),
+          name: "value" };
+      if (cc.renames.has(e.name)) return name(cc.renames.get(e.name)!);
+      if (e.name === "this" && cc.inStatic &&
+          (d === "php" || d === "csharp" || d === "smarty"))
+        ccT2(cc, `${lang}/static-this`,
+          `"this" in a static method has no ${cc.cfg.name} equivalent`);
+      return e;
+    }
+    case "member": {
+      if (e.object.kind === "name" && cc.enums.has(e.object.name) &&
+          cc.enums.get(e.object.name)!.includes(e.name))
+        return name(`${e.object.name}_${e.name}`);
+      if (e.object.kind === "name" && e.object.name === "this" &&
+          d === "ruby" && cc.rubyClass && !cc.inStatic)
+        return name(`@${e.name}`);
+      return { ...e, object: prep(e.object) };
+    }
+    case "index": {
+      const object = prep(e.object);
+      if (lang === "xslt") {
+        if (e.index.kind === "string") {
+          ccT2(cc, "xslt/index",
+            `string-key index [${JSON.stringify(e.index.value)}] has no XSLT equivalent (no map lookup in the subset)`);
+          return { ...e, object, index: prep(e.index) };
+        }
+        // XPath predicates are 1-based; code indexes are 0-based
+        ccT1(cc, "xslt/index-base",
+          "0-based code index bridged as 1-based XPath predicate (+1)");
+        const idx = prep(e.index);
+        return { ...e, object, index: idx.kind === "int"
+          ? { kind: "int", value: idx.value + 1 }
+          : { kind: "binary", op: "+", left: idx,
+              right: { kind: "int", value: 1 } } };
+      }
+      return { ...e, object, index: prep(e.index) };
+    }
+    case "array": {
+      const items = e.items.map((i) =>
+        i.kind === "call" && i.callee.kind === "name" &&
+        i.callee.name === "__spread" && i.args[0]
+          ? { kind: "unary", op: "...", expr: prep(i.args[0]) } as Expr
+          : prep(i));
+      if (lang === "liquid" || lang === "thymeleaf")
+        ccT2(cc, `${lang}/array-literal`,
+          `array literal has no ${cc.cfg.name} literal form in the subset`);
+      if (d === "csharp")
+        return native(`new dynamic[] { ${items.map((i) =>
+          exprStr(i, cc.ctx)).join(", ")} }`);
+      return { ...e, items };
+    }
+    case "map": {
+      const entries = e.entries.map((en) => {
+        if (en.key.kind === "call" && en.key.callee.kind === "name" &&
+            en.key.callee.name === "__spread") {
+          ccT2(cc, `${lang}/spread`,
+            `map spread has no ${cc.cfg.name} equivalent in the subset`);
+          return { key: { kind: "string", value: "__spread" } as Expr,
+            value: prep(en.value) };
+        }
+        return { key: prep(en.key), value: prep(en.value) };
+      });
+      if (lang === "liquid" || lang === "xslt")
+        ccT2(cc, `${lang}/map-literal`,
+          `map/dict literal has no ${cc.cfg.name} literal form in the subset`);
+      if (d === "csharp")
+        return native(`new Dictionary<string, dynamic> { ${entries.map((en) =>
+          `[${exprStr(en.key, cc.ctx)}] = ${exprStr(en.value, cc.ctx)}`)
+          .join(", ")} }`);
+      return { ...e, entries };
+    }
+    case "interp": {
+      const parts = e.parts.map((p) =>
+        typeof p === "string" ? p : prep(p, true));
+      for (const p of e.parts)
+        if (typeof p !== "string" && p.kind === "call" &&
+            p.callee.kind === "name" &&
+            cc.fns.get(p.callee.name)?.kind === "render" &&
+            ["velocity", "smarty", "thymeleaf"].includes(lang))
+          ccT2(cc, `${lang}/fn-value`,
+            `macro/fragment result interpolated into a string has no ` +
+            `${cc.cfg.name} equivalent (invocation is a statement, not an expression)`);
+      if (lang === "liquid") {
+        let acc: Expr = { kind: "string", value: "" };
+        parts.forEach((p, i) => {
+          const part: Expr = typeof p === "string"
+            ? { kind: "string", value: p } : p;
+          if (i === 0 && typeof p === "string") acc = part;
+          else acc = filter("append", acc, [part]);
+        });
+        return acc;
+      }
+      return { ...e, parts };
+    }
+    case "binary": {
+      if (e.left.kind === "int" && e.right.kind === "int" &&
+          ["+", "-", "*"].includes(e.op))
+        return { kind: "int", value: e.op === "+" ? e.left.value + e.right.value
+          : e.op === "-" ? e.left.value - e.right.value
+          : e.left.value * e.right.value };
+      if (lang === "liquid" && e.op === ".." &&
+          ![e.left, e.right].every((x) =>
+            x.kind === "int" || x.kind === "name" ||
+            (x.kind === "binary" && x.left.kind === "int" &&
+             x.right.kind === "int")))
+        ccT2(cc, "liquid/range-endpoint",
+          "Liquid range endpoints must be literals or variables; computed endpoint has no equivalent");
+      const strSide = e.left.kind === "string" || e.right.kind === "string" ||
+        e.left.kind === "interp" || e.right.kind === "interp";
+      // php/twig/smarty: + is numeric; string concat is . / ~
+      const op = e.op === "+" && strSide &&
+          (d === "php" || d === "smarty" || lang === "twig") ? "~" : e.op;
+      if (lang === "liquid" && ["+", "-", "*", "/", "%"].includes(op)) {
+        const fname = { "+": "plus", "-": "minus", "*": "times",
+          "/": "divided_by", "%": "modulo" }[op]!;
+        return filter(fname, prep(e.left), [prep(e.right)]);
+      }
+      if ((lang === "mustache" || lang === "handlebars") &&
+          ["+", "-", "*", "/", "%", "**", "//", "~"].includes(op))
+        ccT2(cc, `${lang}/arithmetic`,
+          `operator ${op} cannot emit as ${cc.cfg.name} (logic-less/helper-only expressions)`);
+      const ok = renderOk && (op === "~" || (op === "+" && strSide));
+      const left = prep(e.left, ok), right = prep(e.right, ok);
+      if (left.kind === "int" && right.kind === "int" &&
+          ["+", "-", "*"].includes(op))
+        return { kind: "int", value: op === "+" ? left.value + right.value
+          : op === "-" ? left.value - right.value
+          : left.value * right.value };
+      if ((op === "+" || op === "-") && right.kind === "int") {
+        if (right.value === 0) return left;
+        if (left.kind === "binary" && (left.op === "+" || left.op === "-") &&
+            left.right.kind === "int") {
+          const total = (left.op === "+" ? left.right.value
+            : -left.right.value) + (op === "+" ? right.value : -right.value);
+          return total === 0 ? left.left
+            : { kind: "binary", op: total > 0 ? "+" : "-",
+                left: left.left,
+                right: { kind: "int", value: Math.abs(total) } };
+        }
+      }
+      return { ...e, op, left, right };
+    }
+    case "unary":
+      return { ...e, expr: prep(e.expr) };
+    case "ternary":
+      return { ...e, cond: prep(e.cond),
+        then: prep(e.then, renderOk), else: prep(e.else, renderOk) };
+    case "await":
+      return { ...e, expr: prep(e.expr) };
+    case "lambda": {
+      const shadow = new Set(cc.shadow);
+      e.params.forEach((p) => shadow.add(p.name));
+      const inner = subCtx(cc, { shadow, nsVars: new Map(),
+        renames: new Map() });
+      const body = Array.isArray(e.body)
+        ? e.body.map((st) => prepStmtExprs(st, inner))
+        : prepExpr(e.body, inner);
+      return { ...e, body,
+        params: e.params.map((p) => ({ ...p,
+          default: p.default ? prep(p.default) : undefined })) };
+    }
+    case "new":
+      return { ...e, callee: prep(e.callee),
+        args: e.args.map((a) => prep(a)) };
+    case "call": {
+      const calleeName = e.callee.kind === "name" ? e.callee.name : null;
+      const args = e.args.map((a) =>
+        a.kind === "call" && a.callee.kind === "name" &&
+        a.callee.name === "__spread" && a.args[0]
+          ? { kind: "unary", op: "...", expr: prep(a.args[0]) } as Expr
+          : prep(a));
+      if (calleeName === "print") {
+        ccT2(cc, `${lang}/print`,
+          `print() used as a value has no ${cc.cfg.name} equivalent`);
+        return call("print", args);
+      }
+      if (calleeName === "slice" && args.length >= 2) {
+        if (args[3] && args[3].kind !== "null")
+          ccT2(cc, `${lang}/slice-step`,
+            `slice step has no ${cc.cfg.name} equivalent in the subset`);
+        return { kind: "index", object: args[0]!,
+          index: { kind: "binary", op: ":",
+            left: args[1] ?? { kind: "null" },
+            right: args[2] ?? { kind: "null" } } };
+      }
+      if (calleeName?.startsWith("__")) {
+        ccT2(cc, `${lang}/${calleeName.slice(2)}`,
+          `canonical marker ${calleeName}() has no ${cc.cfg.name} equivalent in this position`);
+        return { kind: "null" };
+      }
+      if (calleeName && (cc.classes.has(calleeName) ||
+          cc.structs.has(calleeName)) && !cc.shadow.has(calleeName))
+        // python-style construction Counter(10) is `new Counter(10)` in
+        // host dialects; exprStr T2s `new` where it has no equivalent
+        return { kind: "new", callee: name(calleeName), args };
+      if (calleeName && cc.fns.has(calleeName)) {
+        const fn = cc.fns.get(calleeName)!;
+        if (fn.kind === "render" && !renderOk)
+          ccT2(cc, `${lang}/fn-value`,
+            `${calleeName}() is a ${cc.cfg.name} macro/fragment: it renders text, ` +
+            `so using its result as a value (arithmetic/assignment/condition) ` +
+            `would compute a different value`);
+        if (fn.kind === "none")
+          ccT2(cc, `${lang}/fn`,
+            `${calleeName}() cannot be defined in ${cc.cfg.name} (no macro/function/host code)`);
+        // XSLT functions must be namespace-qualified
+        const callee = lang === "xslt" ? name(`slop:${calleeName}`)
+          : name(calleeName);
+        return { ...e, callee, args };
+      }
+      if (calleeName && !cc.shadow.has(calleeName) && args.length === 1) {
+        const x = args[0]!;
+        const memberCall = (obj: Expr, m: string): Expr =>
+          ({ kind: "call", callee: { kind: "member", object: obj, name: m },
+            args: [] });
+        switch (calleeName) {
+          case "len":
+            if (["jinja", "twig", "nunjucks", "liquid", "smarty",
+                 "freemarker"].includes(lang)) return filter("length", x);
+            if (d === "js" || d === "ruby")
+              return { kind: "member", object: x, name: "length" };
+            if (d === "php") return call("count", [x]);
+            if (lang === "velocity") return memberCall(x, "size");
+            if (lang === "thymeleaf")
+              return native(`#lists.size(${exprStr(x, cc.ctx)})`);
+            if (lang === "xslt") return call("count", [x]);
+            if (d === "csharp") {
+              ccT2(cc, "razor/len",
+                "len() is ambiguous in Razor (Length vs Count); no bridge");
+              return call("len", args);
+            }
+            return call("len", args); // mustache/handlebars: shape check T2s
+          case "str":
+            if (lang === "liquid") return filter("append", x,
+              [{ kind: "string", value: "" }]);
+            if (lang === "smarty") return filter("cat", x,
+              [{ kind: "string", value: "" }]);
+            if (lang === "freemarker") return filter("string", x);
+            if (d === "js") return call("String", [x]);
+            if (d === "ruby") return memberCall(x, "to_s");
+            if (d === "php") return call("strval", [x]);
+            if (d === "csharp") return memberCall(x, "ToString");
+            if (lang === "velocity") return memberCall(x, "toString");
+            if (lang === "xslt") return call("string", [x]);
+            if (lang === "thymeleaf")
+              return native(`#strings.toString(${exprStr(x, cc.ctx)})`);
+            return { kind: "binary", op: "~", left: x,
+              right: { kind: "string", value: "" } };
+          case "int": case "float": {
+            const isInt = calleeName === "int";
+            if (["jinja", "twig", "nunjucks", "freemarker"].includes(lang))
+              return filter(calleeName, x);
+            if (d === "js") return isInt
+              ? { kind: "call", callee: { kind: "member",
+                  object: name("Math"), name: "trunc" },
+                  args: [call("Number", [x])] }
+              : call("Number", [x]);
+            if (d === "ruby") return memberCall(x, isInt ? "to_i" : "to_f");
+            if (d === "php" || d === "smarty")
+              return native(`(${isInt ? "int" : "float"}) ${exprStr(x, cc.ctx)}`);
+            if (d === "csharp")
+              return { kind: "call", callee: { kind: "member",
+                object: name("Convert"),
+                name: isInt ? "ToInt32" : "ToDouble" }, args: [x] };
+            if (lang === "xslt") return isInt
+              ? call("xs:integer", [x]) : call("number", [x]);
+            ccT2(cc, `${lang}/${calleeName}`,
+              `${calleeName}() conversion has no ${cc.cfg.name} equivalent in the subset`);
+            return call(calleeName, args);
+          }
+          case "abs":
+            if (["jinja", "twig", "nunjucks", "liquid", "smarty",
+                 "freemarker"].includes(lang)) return filter("abs", x);
+            if (d === "js") return { kind: "call", callee: { kind: "member",
+              object: name("Math"), name: "abs" }, args: [x] };
+            if (d === "ruby") return memberCall(x, "abs");
+            if (d === "php") return call("abs", [x]);
+            if (d === "csharp") return { kind: "call",
+              callee: { kind: "member", object: name("Math"), name: "Abs" },
+              args: [x] };
+            if (lang === "xslt") return call("abs", [x]);
+            return call("abs", args);
+        }
+      }
+      if (calleeName === "range" && !cc.shadow.has("range") &&
+          args.length >= 1 && args.length <= 3) {
+        const [a, b, step] = args.length === 1
+          ? [{ kind: "int", value: 0 } as Expr, args[0]!, undefined]
+          : [args[0]!, args[1]!, args[2]];
+        if (step && !["jinja", "twig", "nunjucks", "blade", "smarty"]
+            .includes(lang)) {
+          ccT2(cc, `${lang}/range-step`,
+            `range() step has no ${cc.cfg.name} equivalent in the subset`);
+          return call("range", args);
+        }
+        const last: Expr = { kind: "binary", op: "-",
+          left: b!, right: { kind: "int", value: 1 } };
+        if (lang === "liquid" || lang === "velocity" ||
+            lang === "freemarker" || lang === "thymeleaf" ||
+            lang === "xslt")
+          return { kind: "binary", op: "..", left: a!, right: last };
+        if (d === "js")
+          return native(`Array.from({ length: (${exprStr(b!, cc.ctx)}) - (${exprStr(a!, cc.ctx)}` +
+            `${step ? `) / (${exprStr(step, cc.ctx)})` : ""}) }, (_, __k) => ` +
+            `(${exprStr(a!, cc.ctx)}) + __k${step ? ` * (${exprStr(step, cc.ctx)})` : ""})`);
+        if (d === "ruby")
+          return native(`(${exprStr(a!, cc.ctx)}...${exprStr(b!, cc.ctx)}).to_a`);
+        if (d === "csharp")
+          return native(`Enumerable.Range(${exprStr(a!, cc.ctx)}, ` +
+            `(${exprStr(b!, cc.ctx)}) - (${exprStr(a!, cc.ctx)}))`);
+        if (lang === "mustache" || lang === "handlebars") {
+          ccT2(cc, `${lang}/range`,
+            `range() has no ${cc.cfg.name} equivalent`);
+          return call("range", args);
+        }
+        return call("range", args); // jinja/twig/nunjucks/php/smarty native
+      }
+      if (lang === "liquid" && calleeName) {
+        ccT2(cc, "liquid/call",
+          `function call ${calleeName}() has no Liquid equivalent (filters only)`);
+        return call(calleeName, args);
+      }
+      if (e.callee.kind === "member") {
+        // python-style string methods -> dialect filter/host method;
+        // engines with no method-call form refuse by name
+        const m = e.callee.name;
+        const obj = prep(e.callee.object);
+        const noArg: Record<string, string> = {
+          upper: "upper", lower: "lower", strip: "trim", trim: "trim",
+          title: "title", capitalize: "capitalize" };
+        if (m in noArg && args.length === 0) {
+          if (["twig", "nunjucks", "liquid", "smarty", "freemarker"]
+              .includes(lang)) return filter(noArg[m]!, obj);
+          if (d === "js") return { kind: "call", callee: { kind: "member",
+            object: obj, name: { upper: "toUpperCase", lower: "toLowerCase",
+              strip: "trim", trim: "trim" }[m] ?? m }, args: [] };
+          if (d === "ruby") return { kind: "call", callee: { kind: "member",
+            object: obj, name: { upper: "upcase", lower: "downcase" }[m] ?? m },
+            args: [] };
+          if (d === "php") return call(
+            { upper: "strtoupper", lower: "strtolower", strip: "trim",
+              trim: "trim", capitalize: "ucfirst", title: "ucwords" }[m] ?? m,
+            [obj]);
+          if (d === "csharp") return { kind: "call",
+            callee: { kind: "member", object: obj,
+              name: { upper: "ToUpper", lower: "ToLower", strip: "Trim",
+                trim: "Trim" }[m] ?? m }, args: [] };
+        }
+        if ((m === "split" && args.length === 1) ||
+            (m === "replace" && args.length === 2)) {
+          if (["jinja", "twig", "nunjucks", "liquid", "smarty",
+               "freemarker"].includes(lang))
+            return filter(m, obj, args);
+          if (d === "php" && m === "split") return call("explode",
+            [args[0]!, obj]);
+          if (d === "php" && m === "replace") return call("str_replace",
+            [args[0]!, args[1]!, obj]);
+          if (d === "js" && m === "replace")
+            return { kind: "call", callee: { kind: "member", object: obj,
+              name: "replaceAll" }, args };
+          if (d === "ruby" && m === "replace")
+            return { kind: "call", callee: { kind: "member", object: obj,
+              name: "gsub" }, args };
+          if (d === "csharp" && m === "replace")
+            return { kind: "call", callee: { kind: "member", object: obj,
+              name: "Replace" }, args };
+        }
+        if (["liquid", "handlebars", "xslt", "freemarker"].includes(lang)) {
+          ccT2(cc, `${lang}/method-call`,
+            `method call .${m}() has no ${cc.cfg.name} equivalent in the subset`);
+          return { ...e, callee: prep(e.callee), args };
+        }
+      }
+      return { ...e, callee: prep(e.callee), args };
+    }
+    default:
+      return e;
+  }
+}
+/** Prep every expression inside a statement (host renderer path). */
+function prepStmtExprs(st: Stmt, cc: CodeCtx): Stmt {
+  const p = (e?: Expr) => e ? prepExpr(e, cc) : undefined;
+  const body = (ss?: Stmt[]) => ss?.map((s) => prepStmtExprs(s, cc));
+  switch (st.kind) {
+    case "let": return { ...st, init: p(st.init) };
+    case "assign": return { ...st, target: prepExpr(st.target, cc),
+      value: prepExpr(st.value, cc) };
+    case "return": return { ...st, value: p(st.value) };
+    case "expr": return { ...st, expr: isPrintCall(st.expr) ? st.expr
+      : prepExpr(st.expr, cc) };
+    case "if": return { ...st, cond: prepExpr(st.cond, cc),
+      then: body(st.then)!, else: body(st.else) };
+    case "while": return { ...st, cond: prepExpr(st.cond, cc),
+      body: body(st.body)! };
+    case "forRange": return { ...st, from: prepExpr(st.from, cc),
+      to: prepExpr(st.to, cc), body: body(st.body)! };
+    case "forEach": return { ...st, iter: prepExpr(st.iter, cc),
+      body: body(st.body)! };
+    case "forC": return { ...st,
+      init: st.init ? prepStmtExprs(st.init, cc) : undefined,
+      cond: p(st.cond),
+      step: st.step ? prepStmtExprs(st.step, cc) : undefined,
+      body: body(st.body)! };
+    case "try": return { ...st, body: body(st.body)!,
+      catchBody: body(st.catchBody), finallyBody: body(st.finallyBody),
+      catches: st.catches?.map((c) => ({ ...c, body: body(c.body)! })) };
+    case "throw": return { ...st, value: p(st.value) };
+    default: return st;
+  }
+}
+
+// ---------------------------------------------------------- host renderer
+// Real host-language statements for engines with a code block. Exprs go
+// through prepExpr + exprStr in the host dialect; statement syntax is
+// per host family. mode: fn (return = return), lambda (ruby return =
+// next), main-script (print accumulates __slop_out; top-level return
+// refuses), class-method (same as fn).
+type HostMode = "fn" | "lambda" | "main-script";
+function hostParams(params: Param[], cc: CodeCtx, host: Host): string {
+  return params.map((p) => {
+    const def = p.default ? prepExpr(p.default, cc) : undefined;
+    switch (host) {
+      case "js": return `${p.variadic ? "..." : ""}${p.name}` +
+        (def ? ` = ${exprStr(def, cc.ctx)}` : "");
+      case "ruby": return `${p.variadic ? "*" : ""}${p.name}` +
+        (def ? ` = ${exprStr(def, cc.ctx)}` : p.optional ? " = nil" : "");
+      case "php": return `${p.variadic ? "..." : ""}$${p.name}` +
+        (def ? ` = ${exprStr(def, cc.ctx)}` : "");
+      case "csharp": {
+        if (p.variadic) return `params dynamic[] ${p.name}`;
+        if (def && !["int", "float", "string", "bool", "null"]
+            .includes(def.kind)) {
+          ccT2(cc, "razor/param-default",
+            `non-constant parameter default for ${p.name} has no Razor @functions equivalent; dropped`);
+          return `dynamic ${p.name}`;
+        }
+        return `dynamic ${p.name}` +
+          (def ? ` = ${exprStr(def, cc.ctx)}` : "");
+      }
+    }
+  }).join(", ");
+}
+const CATCH_TYPE_MAP: Record<string, Partial<Record<Host, string>>> = {
+  ZeroDivisionError: { csharp: "DivideByZeroException" },
+  ValueError: { csharp: "ArgumentException", ruby: "ArgumentError",
+    php: "InvalidArgumentException" },
+  KeyError: { csharp: "KeyNotFoundException", ruby: "KeyError" },
+  IndexError: { csharp: "IndexOutOfRangeException", ruby: "IndexError" },
+  TypeError: { csharp: "InvalidOperationException", ruby: "TypeError",
+    php: "TypeError" },
+  RuntimeError: { csharp: "Exception", ruby: "RuntimeError",
+    php: "RuntimeException" },
+  Exception: { csharp: "Exception", ruby: "StandardError",
+    php: "Exception" },
+};
+function hostStmts(stmtsIn: Stmt[], cc0: CodeCtx, indent: string,
+                   mode: HostMode): string[] {
+  const host = HOST[langOf(cc0)] ?? "js";
+  const cc = subCtx(cc0, { returnMode: "host" });
+  const lines: string[] = [];
+  const L = (s: string) => lines.push(indent + s);
+  const sub = (ss: Stmt[], over: Partial<CodeCtx> = {}) =>
+    hostStmts(ss, subCtx(cc, over), indent + "  ", mode);
+  const ex = (e: Expr) => exprStr(prepExpr(e, cc), cc.ctx);
+  const semi = host === "ruby" ? "" : ";";
+  for (const st of stmtsIn) {
+    switch (st.kind) {
+      case "let": {
+        const init = st.init ? ex(st.init)
+          : host === "ruby" ? "nil" : "null";
+        if (host === "js") L(`${st.mutable ? "let" : "const"} ${st.name} = ${init};`);
+        else if (host === "ruby") L(`${st.name} = ${init}`);
+        else if (host === "php") L(`$${st.name} = ${init};`);
+        else L(`dynamic ${st.name} = ${init};`);
+        break;
+      }
+      case "assign": {
+        const target = ex(st.target);
+        let op = st.op;
+        if (host === "php" && op === "+=" &&
+            (st.value.kind === "string" || st.value.kind === "interp"))
+          op = ".=";
+        L(`${target} ${op} ${ex(st.value)}${semi}`);
+        break;
+      }
+      case "return": {
+        if (mode === "main-script") {
+          ccT2(cc, `${langOf(cc)}/return-main`,
+            `top-level return has no ${cc.cfg.name} script equivalent; ` +
+            `rest of top-level code dropped`);
+          return lines;
+        }
+        const v = st.value ? ex(st.value) : "";
+        if (host === "ruby" && mode === "lambda")
+          L(v ? `next (${v})` : "next");
+        else L(`return${v ? " " + v : ""}${semi}`);
+        break;
+      }
+      case "expr": {
+        if (isPrintCall(st.expr)) {
+          const args = st.expr.args.map((a) => ex(a));
+          if (mode === "main-script" || SCRIPT_ENGINES.has(langOf(cc))) {
+            // script engines accumulate; rendered once via __slop_out
+            const parts = args.length ? args : ['""'];
+            L(`__slop_out += ${parts.map((a) => `String(${a})`)
+              .join(' + " " + ')} + "\\n";`);
+          } else {
+            ccT2(cc, `${langOf(cc)}/print-in-fn`,
+              `print() inside a function cannot write to the ${cc.cfg.name} ` +
+              `render buffer; bridged to host console/log (refused)`);
+            if (host === "js") L(`console.log(${args.join(", ")});`);
+            else if (host === "ruby") L(`puts ${args.join(", ") || '""'}`);
+            else if (host === "php")
+              L(`echo ${args.join(' . " " . ') || '""'} . "\\n";`);
+            else L(`Console.WriteLine(${args.join(' + " " + ') || '""'});`);
+          }
+          break;
+        }
+        if (st.expr.kind === "lambda" && st.expr.name) {
+          const lam = ex(st.expr);
+          if (host === "js") L(`const ${st.expr.name} = ${lam};`);
+          else if (host === "ruby") L(`${st.expr.name} = ${lam}`);
+          else if (host === "php") L(`$${st.expr.name} = ${lam};`);
+          else L(`var ${st.expr.name} = ${lam};`);
+          break;
+        }
+        const marker = st.expr.kind === "call" &&
+          st.expr.callee.kind === "name" ? st.expr.callee.name : null;
+        if (marker === "__class" || marker === "__interface" ||
+            marker === "__enum") {
+          const decl = markerDecl(st.expr as Extract<Expr,
+            { kind: "call" }>, cc);
+          if (decl) lines.push(...hostDeclLines(decl, cc, indent));
+          break;
+        }
+        if (marker === "__using" || marker === "__awaitUsing") {
+          ccT2(cc, `${langOf(cc)}/using`,
+            `using/dispose has no ${cc.cfg.name} host equivalent in the subset; ` +
+            `resource preserved as comment`);
+          L(host === "ruby" ? `# ${describeExpr(st.expr)}`
+            : `/* ${describeExpr(st.expr)} */`);
+          break;
+        }
+        if (mode === "main-script" && st.expr.kind === "call" &&
+            st.expr.callee.kind === "name" &&
+            cc.fns.get(st.expr.callee.name)?.async) {
+          if (langOf(cc) === "svelte") {
+            ccT2(cc, "svelte/async-main",
+              `top-level call to async ${st.expr.callee.name}() cannot be ` +
+              `awaited in a Svelte instance script; output ordering is not preserved (refused)`);
+            L(`${ex(st.expr)};`);
+          } else {
+            ccT1(cc, `${langOf(cc)}/async-main`,
+              `top-level call to async ${st.expr.callee.name}() awaited in ` +
+              `${cc.cfg.name} script/frontmatter to preserve output ordering`);
+            L(`await ${ex(st.expr)};`);
+          }
+          break;
+        }
+        L(`${ex(st.expr)}${semi}`);
+        break;
+      }
+      case "if": {
+        const branches: { cond: Expr; body: Stmt[] }[] = [];
+        let cur: Stmt = st;
+        let elseBody: Stmt[] | undefined;
+        while (cur.kind === "if") {
+          branches.push({ cond: cur.cond, body: cur.then });
+          if (cur.else?.length === 1 && cur.else[0]!.kind === "if")
+            cur = cur.else[0]!;
+          else { elseBody = cur.else; break; }
+        }
+        branches.forEach((b, i) => {
+          if (host === "ruby")
+            L(i === 0 ? `if ${ex(b.cond)}` : `elsif ${ex(b.cond)}`);
+          else if (host === "php")
+            L(i === 0 ? `if (${ex(b.cond)}) {` : `} elseif (${ex(b.cond)}) {`);
+          else L(i === 0 ? `if (${ex(b.cond)}) {` : `} else if (${ex(b.cond)}) {`);
+          lines.push(...sub(b.body));
+        });
+        if (elseBody) {
+          L(host === "ruby" ? "else" : "} else {");
+          lines.push(...sub(elseBody));
+        }
+        L(host === "ruby" ? "end" : "}");
+        break;
+      }
+      case "while":
+        L(host === "ruby" ? `while ${ex(st.cond)}`
+          : `while (${ex(st.cond)}) {`);
+        lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+          loopKind: "while" }));
+        L(host === "ruby" ? "end" : "}");
+        break;
+      case "forRange": {
+        const from = ex(st.from), to = ex(st.to);
+        const cmp = st.inclusive ? "<=" : "<";
+        if (host === "ruby")
+          L(`(${from}${st.inclusive ? ".." : "..."}${to}).each do |${st.name}|`);
+        else if (host === "php")
+          L(`for ($${st.name} = ${from}; $${st.name} ${cmp} ${to}; $${st.name}++) {`);
+        else if (host === "csharp")
+          L(`for (var ${st.name} = ${from}; ${st.name} ${cmp} ${to}; ${st.name}++) {`);
+        else L(`for (let ${st.name} = ${from}; ${st.name} ${cmp} ${to}; ${st.name}++) {`);
+        lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+          loopKind: "for" }));
+        L(host === "ruby" ? "end" : "}");
+        break;
+      }
+      case "forEach": {
+        const iter = ex(st.iter);
+        if (host === "js")
+          L(st.keyName
+            ? `for (const [${st.keyName}, ${st.name}] of Object.entries(${iter})) {`
+            : `for (const ${st.name} of ${iter}) {`);
+        else if (host === "ruby")
+          L(`${iter}.each do |${st.keyName ? `${st.keyName}, ` : ""}${st.name}|`);
+        else if (host === "php")
+          L(`foreach (${iter} as ${st.keyName ? `$${st.keyName} => ` : ""}$${st.name}) {`);
+        else {
+          if (st.keyName)
+            ccT2(cc, "razor/foreach-key",
+              "key/value iteration has no Razor foreach equivalent in the subset; key dropped");
+          L(`foreach (var ${st.name} in ${iter}) {`);
+        }
+        if (st.async && host !== "js")
+          ccT2(cc, `${langOf(cc)}/async-for`,
+            `async for has no ${cc.cfg.name} host equivalent`);
+        lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+          loopKind: "for" }));
+        L(host === "ruby" ? "end" : "}");
+        break;
+      }
+      case "forC": {
+        if (host === "ruby") {
+          if (st.init) lines.push(...hostStmts([st.init], cc, indent, mode));
+          L(`while ${st.cond ? ex(st.cond) : "true"}`);
+          lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+            loopKind: "while" }));
+          if (st.step)
+            lines.push(...hostStmts([st.step], cc, indent + "  ", mode));
+          L("end");
+        } else {
+          const init = st.init
+            ? hostStmts([st.init], cc, "", mode).join(" ").replace(/;$/, "")
+            : "";
+          const step = st.step
+            ? hostStmts([st.step], cc, "", mode).join(" ").replace(/;$/, "")
+            : "";
+          L(`for (${init}; ${st.cond ? ex(st.cond) : ""}; ${step}) {`);
+          lines.push(...sub(st.body, { loopDepth: cc.loopDepth + 1,
+            loopKind: "for" }));
+          L("}");
+        }
+        break;
+      }
+      case "try": {
+        const catches = st.catches?.length ? st.catches
+          : st.catchBody ? [{ name: st.catchName, type: st.catchType,
+              body: st.catchBody }] : [];
+        if (host === "js" && catches.length > 1)
+          ccT2(cc, `${langOf(cc)}/multi-catch`,
+            `multiple typed catch clauses have no JS equivalent; ` +
+            `only the first is emitted, the rest are comment-preserved`);
+        if (host === "ruby") {
+          L("begin");
+          lines.push(...sub(st.body));
+          for (const c of catches) {
+            const type = c.type
+              ? CATCH_TYPE_MAP[c.type]?.ruby ?? c.type : null;
+            if (c.type) ccT1(cc, `${langOf(cc)}/catch-type`,
+              `catch type ${c.type} carried as ${type} in ${cc.cfg.name} host code`);
+            L(`rescue${type ? " " + type : ""}${c.name ? " => " + c.name : ""}`);
+            lines.push(...sub(c.body));
+          }
+          if (st.finallyBody) { L("ensure");
+            lines.push(...sub(st.finallyBody)); }
+          L("end");
+        } else {
+          L("try {");
+          lines.push(...sub(st.body));
+          for (const c of catches.slice(0, host === "js" ? 1 : undefined)) {
+            if (host === "js") {
+              if (c.type) ccT1(cc, `${langOf(cc)}/catch-type`,
+                `catch type ${c.type} is not enforced in JS host code (single catch)`);
+              L(`} catch${c.name ? ` (${c.name})` : ""} {`);
+            } else if (host === "php") {
+              const type = c.type
+                ? CATCH_TYPE_MAP[c.type]?.php ?? c.type : "Exception";
+              if (c.type) ccT1(cc, `${langOf(cc)}/catch-type`,
+                `catch type ${c.type} carried as ${type} in ${cc.cfg.name} host code`);
+              L(`} catch (${type}${c.name ? " $" + c.name : ""}) {`);
+            } else {
+              const type = c.type
+                ? CATCH_TYPE_MAP[c.type]?.csharp ?? c.type : "Exception";
+              if (c.type) ccT1(cc, `${langOf(cc)}/catch-type`,
+                `catch type ${c.type} carried as ${type} in ${cc.cfg.name} host code`);
+              L(`} catch (${type}${c.name ? " " + c.name : ""}) {`);
+            }
+            lines.push(...sub(c.body));
+          }
+          if (host === "js" && catches.length > 1)
+            L(`/* slop: extra catch clauses preserved: ${
+              catches.slice(1).map((c) =>
+                `catch (${c.type ?? ""} ${c.name ?? ""}) { ${
+                  describeStmts(c.body)} }`).join(" ")} */`);
+          if (st.finallyBody) { L("} finally {");
+            lines.push(...sub(st.finallyBody)); }
+          L("}");
+        }
+        break;
+      }
+      case "throw": {
+        const v = st.value ? ex(st.value) : null;
+        if (host === "ruby") L(v ? `raise ${v}` : "raise");
+        else if (host === "php")
+          L(v ? `throw ${st.value!.kind === "name" ? v
+            : `new Exception(strval(${v}))`};` : "throw new Exception();");
+        else if (host === "csharp")
+          L(v ? `throw ${st.value!.kind === "name" ? v
+            : `new Exception(Convert.ToString(${v}))`};`
+            : "throw new Exception();");
+        else L(v ? `throw ${v};` : "throw new Error();");
+        break;
+      }
+      case "break": L(`break${semi}`); break;
+      case "continue":
+        if (host === "ruby") {
+          if (cc.loopKind === "while") {
+            ccT2(cc, `${langOf(cc)}/continue-while`,
+              `continue inside a while loop has no Ruby equivalent in the subset`);
+            L("# slop T2 continue");
+          } else L("next");
+        } else L("continue;");
+        break;
+      case "comment":
+        L(host === "ruby" ? `# ${st.text}` : `// ${st.text}`); break;
+      case "native":
+        ccT2(cc, `native/${st.lang}`,
+          `native ${st.lang} statement cannot emit as ${cc.cfg.name} host code; comment-preserved`);
+        L(host === "ruby" ? `# ${st.source}` : `/* ${st.source} */`);
+        break;
+    }
+  }
+  return lines;
+}
+
+/** Nested __class/__interface/__enum marker -> Decl (mirrors lowerModule). */
+function markerDecl(e: Extract<Expr, { kind: "call" }>,
+                    cc: CodeCtx): Decl | null {
+  const marker = e.callee.kind === "name" ? e.callee.name : "";
+  const strArg = (x?: Expr) => x?.kind === "string" ? x.value : "";
+  const members = (x?: Expr) => x?.kind === "map" ? x.entries.map((en) => ({
+    name: en.key.kind === "string" ? en.key.value : describeExpr(en.key),
+    value: en.value })) : [];
+  if (marker === "__class") {
+    const name = strArg(e.args[0]) || "Anonymous";
+    ccT1(cc, `${langOf(cc)}/nested-class`,
+      `nested class ${name} hoisted to ${cc.cfg.name} host code at this position`);
+    return { kind: "class", name,
+      extends: strArg(e.args[1]) || undefined,
+      fields: members(e.args[3]).map((f) => ({
+        name: f.name.replace(/^static:/, ""),
+        init: f.value.kind === "null" ? undefined : f.value })),
+      methods: members(e.args[2]).flatMap((m) =>
+        m.value.kind === "lambda" ? [{
+          name: m.name.replace(/^static:/, ""),
+          params: m.value.params, ret: m.value.ret,
+          body: Array.isArray(m.value.body) ? m.value.body
+            : [{ kind: "return" as const, value: m.value.body }],
+          async: m.value.async, static: m.name.startsWith("static:"),
+          isConstructor: ["constructor", "__init__"].includes(m.name),
+        }] : []) };
+  }
+  if (marker === "__interface") {
+    const name = strArg(e.args[0]);
+    ccT1(cc, `${langOf(cc)}/nested-interface`,
+      `nested interface ${name} lowered to struct; method signatures dropped`);
+    return { kind: "struct", name,
+      fields: members(e.args[2]).map((f) => ({ name: f.name })) };
+  }
+  if (marker === "__enum") {
+    return { kind: "enum", name: strArg(e.args[0]),
+      variants: members(e.args[1]).map((v) => v.name) };
+  }
+  return null;
+}
+
+function hostFnLines(d: Extract<Decl, { kind: "fn" }>, cc: CodeCtx,
+                     indent = ""): string[] {
+  const host = HOST[langOf(cc)]!;
+  const shadow = new Set(cc.shadow);
+  d.params.forEach((p) => shadow.add(p.name));
+  collectShadow(d.body, shadow);
+  const inner = subCtx(cc, { shadow, inFn: true, nsVars: new Map(),
+    renames: new Map(), loopDepth: 0 });
+  const params = hostParams(d.params, inner, host);
+  if (d.async && host !== "js" && host !== "csharp")
+    ccT2(cc, `${langOf(cc)}/async`,
+      `async function ${d.name} has no ${cc.cfg.name} host equivalent; emitted synchronous (refused)`);
+  const body = hostStmts(d.body, inner, indent + "  ",
+    host === "ruby" && langOf(cc) !== "erb" ? "lambda" : "fn");
+  switch (host) {
+    case "js": return [`${indent}${d.async ? "async " : ""}function ${d.name}(${params}) {`,
+      ...body, `${indent}}`];
+    case "ruby":
+      if (langOf(cc) === "erb")
+        return [`${indent}def ${d.name}(${params})`, ...body, `${indent}end`];
+      return [`${indent}${d.name} = ->(${params}) { ${
+        body.map((l) => l.trim()).filter(Boolean).join("; ")} }`];
+    case "php": return [`${indent}function ${d.name}(${params}) {`,
+      ...body, `${indent}}`];
+    case "csharp": return [
+      `${indent}${d.async ? "async Task<dynamic>" : "dynamic"} ${d.name}(${params}) {`,
+      ...body, `${indent}}`];
+  }
+}
+
+function hostClassLines(d: Extract<Decl, { kind: "class" }>, cc: CodeCtx,
+                        indent = ""): string[] {
+  const host = HOST[langOf(cc)]!;
+  const lines: string[] = [];
+  const methodLines = (m: Method, rubySingleLine: boolean): string[] => {
+    const shadow = new Set(cc.shadow);
+    m.params.forEach((p) => shadow.add(p.name));
+    collectShadow(m.body, shadow);
+    const inner = subCtx(cc, { shadow, inFn: true, nsVars: new Map(),
+      renames: new Map(), loopDepth: 0, rubyClass: true,
+      inStatic: !!m.static });
+    const params = hostParams(m.params, inner, host);
+    if (m.async && host !== "js" && host !== "csharp")
+      ccT2(cc, `${langOf(cc)}/async`,
+        `async method ${d.name}.${m.name} has no ${cc.cfg.name} host equivalent; emitted synchronous (refused)`);
+    const body = hostStmts(m.body, inner, indent + "    ", "fn");
+    const name = m.isConstructor
+      ? host === "php" ? "__construct"
+        : host === "ruby" ? "initialize"
+        : host === "csharp" ? d.name : "constructor"
+      : m.name;
+    switch (host) {
+      case "js": return [`${indent}  ${m.static ? "static " : ""}${m.async ? "async " : ""}${name}(${params}) {`,
+        ...body, `${indent}  }`];
+      case "ruby": {
+        const def = `def ${m.static ? "self." : ""}${name}(${params})`;
+        if (rubySingleLine)
+          return [`${def}; ${body.map((l) => l.trim()).filter(Boolean).join("; ")}; end`];
+        return [`${indent}  ${def}`, ...body, `${indent}  end`];
+      }
+      case "php": return [
+        `${indent}  public ${m.static ? "static " : ""}function ${name}(${params}) {`,
+        ...body, `${indent}  }`];
+      case "csharp": return [
+        `${indent}  public ${m.static ? "static " : ""}${m.isConstructor ? "" :
+          m.async ? "async Task<dynamic> " : "dynamic "}${name}(${params}) {`,
+        ...body, `${indent}  }`];
+    }
+  };
+  const ctor = d.methods.find((m) => m.isConstructor);
+  const synthCtor: Method | null = ctor ? null : {
+    name: "constructor",
+    params: d.fields.map((f) => ({ name: f.name, type: f.type })),
+    body: d.fields.map((f): Stmt => ({ kind: "assign",
+      target: { kind: "member", object: { kind: "name", name: "this" },
+        name: f.name }, op: "=",
+      value: f.init ?? { kind: "name", name: f.name } })),
+    isConstructor: true,
+  };
+  const methods = [...(synthCtor ? [synthCtor] : []), ...d.methods];
+  if (host === "js") {
+    lines.push(`${indent}class ${d.name}${d.extends ? ` extends ${d.extends}` : ""} {`);
+    for (const f of d.fields)
+      lines.push(`${indent}  ${f.name}${f.init
+        ? ` = ${exprStr(prepExpr(f.init, cc), cc.ctx)}` : ""};`);
+    for (const m of methods) lines.push(...methodLines(m, false));
+    lines.push(`${indent}}`);
+  } else if (host === "ruby" && langOf(cc) === "erb") {
+    lines.push(`${indent}class ${d.name}${d.extends ? ` < ${d.extends}` : ""}`);
+    if (d.fields.length)
+      lines.push(`${indent}  attr_accessor ${d.fields.map((f) => `:${f.name}`).join(", ")}`);
+    for (const m of methods) lines.push(...methodLines(m, false));
+    lines.push(`${indent}end`);
+  } else if (host === "ruby") {
+    const parts: string[] = [];
+    if (d.fields.length)
+      parts.push(`attr_accessor ${d.fields.map((f) => `:${f.name}`).join(", ")}`);
+    for (const m of methods) parts.push(...methodLines(m, true));
+    lines.push(`${indent}${d.name} = Class.new${d.extends ? `(${d.extends})` : ""} do ${parts.join("; ")} end`);
+  } else if (host === "php") {
+    lines.push(`${indent}class ${d.name}${d.extends ? ` extends ${d.extends}` : ""} {`);
+    for (const f of d.fields)
+      lines.push(`${indent}  public $${f.name}${f.init
+        ? ` = ${exprStr(prepExpr(f.init, cc), cc.ctx)}` : ""};`);
+    for (const m of methods) lines.push(...methodLines(m, false));
+    lines.push(`${indent}}`);
+  } else {
+    lines.push(`${indent}class ${d.name}${d.extends ? ` : ${d.extends}` : ""} {`);
+    for (const f of d.fields)
+      lines.push(`${indent}  public dynamic ${f.name}${f.init
+        ? ` = ${exprStr(prepExpr(f.init, cc), cc.ctx)}` : ""};`);
+    for (const m of methods) lines.push(...methodLines(m, false));
+    lines.push(`${indent}}`);
+  }
+  return lines;
+}
+
+/** Host-code lines for a fn/class/struct decl (struct = fields-only class). */
+function hostDeclLines(d: Decl, cc: CodeCtx, indent = ""): string[] {
+  if (d.kind === "fn") return hostFnLines(d, cc, indent);
+  if (d.kind === "class") return hostClassLines(d, cc, indent);
+  if (d.kind === "struct")
+    return hostClassLines({ kind: "class", name: d.name,
+      fields: d.fields, methods: [] }, cc, indent);
+  return [];
+}
+
+/** Wrap host code lines in the engine's code-block syntax as a raw node. */
+function wrapHost(cc: CodeCtx, lines: string[]): TplNode {
+  const code = lines.join("\n");
+  switch (langOf(cc)) {
+    case "ejs": case "erb": return rawNode(langOf(cc), `<%\n${code}\n%>`);
+    case "blade": return rawNode("blade", `@php\n${code}\n@endphp`);
+    case "razor": return rawNode("razor", `@functions {\n${code}\n}`);
+    case "pug": return rawNode("pug",
+      `-\n${lines.map((l) => "  " + l).join("\n")}`);
+    case "haml": case "slim": return rawNode(langOf(cc), `- ${code}`);
+    case "astro": return rawNode("astro", code);
+    case "svelte": return rawNode("svelte", `<script>\n${code}\n</script>`);
+    case "vue": return rawNode("vue", `<script setup>\n${code}\n</script>`);
+    default: return rawNode(langOf(cc), code);
+  }
+}
+
+// ------------------------------------------------------- stmt -> tpl nodes
+/** Invocation of a known fn as rendered output, or null if not a fn call.
+ *  Handles the engines whose macro/fragment call is not an output expr:
+ *  thymeleaf fragment insert, xslt call-template, smarty {call} named
+ *  args, velocity #macro (unescaped output), pug function call. */
+function invocationNodes(e: Expr, cc: CodeCtx): TplNode[] | null {
+  if (e.kind !== "call" || e.callee.kind !== "name") return null;
+  const fn = cc.fns.get(e.callee.name);
+  if (!fn) return null;
+  const lang = langOf(cc);
+  const args = e.args.map((a) => prepExpr(a, cc));
+  const namedArgs = (): Record<string, Expr> => {
+    const out: Record<string, Expr> = {};
+    args.forEach((a, i) => {
+      const p = fn.params[i];
+      if (p) out[p.name] = a;
+      else ccT2(cc, `${lang}/fn-arity`,
+        `extra argument ${i + 1} to ${e.callee.kind === "name" ? e.callee.name : "fn"}() has no parameter to bind in ${cc.cfg.name}`);
+    });
+    return out;
+  };
+  if (fn.kind === "render" && lang === "thymeleaf")
+    return [{ kind: "include", path: `#${e.callee.name}`,
+      args: namedArgs() }];
+  if (fn.kind === "value" && lang === "xslt")
+    return [{ kind: "include", path: e.callee.name, args: namedArgs() }];
+  if (fn.kind === "render" && lang === "smarty")
+    return [{ kind: "output", escaped: false,
+      expr: { kind: "call", callee: e.callee,
+        args: [{ kind: "map", entries: Object.entries(namedArgs())
+          .map(([k, v]) => ({ key: { kind: "string", value: k } as Expr,
+            value: v })) }] } }];
+  const callExpr: Expr = { kind: "call",
+    callee: lang === "xslt" ? { kind: "name", name: `slop:${e.callee.name}` }
+      : e.callee, args };
+  if (lang === "pug")
+    // pug output of a bare call is a mixin invocation (+name); a host
+    // function call must be nested so it renders as an expression
+    return [{ kind: "output", escaped: true,
+      expr: { kind: "binary", op: "+", left: callExpr,
+        right: { kind: "string", value: "" } } }];
+  return [{ kind: "output", escaped: fn.kind === "value",
+    expr: callExpr }];
+}
+
+/** Output of a computed expr; Velocity cannot compute in a reference
+ *  (${a + b} is not VTL), so compute into #set first there. */
+function outputNodes(expr: Expr, escaped: boolean, cc: CodeCtx): TplNode[] {
+  if (langOf(cc) === "velocity" &&
+      ["binary", "unary", "ternary", "interp"].includes(expr.kind)) {
+    const assign = cc.state.discard;
+    cc.state.discard = true;
+    return [{ kind: "set", name: "__slop_ret", assign, expr },
+      { kind: "output", escaped,
+        expr: { kind: "name", name: "__slop_ret" } }];
+  }
+  return [{ kind: "output", escaped, expr }];
+}
+
+function printNodes(e: Extract<Expr, { kind: "call" }>,
+                    cc: CodeCtx): TplNode[] {
+  const nodes: TplNode[] = [];
+  e.args.forEach((arg, i) => {
+    if (i) nodes.push({ kind: "text", text: " " });
+    if (arg.kind === "interp") {
+      // split so macro/fragment invocations stay statements, not exprs
+      arg.parts.forEach((p, j) => {
+        if (j % 2 === 0) {
+          if (p) nodes.push({ kind: "text", text: p as string });
+          return;
+        }
+        const inv = invocationNodes(p as Expr, cc);
+        if (inv) nodes.push(...inv);
+        else nodes.push(...outputNodes(prepExpr(p as Expr, cc, true),
+          true, cc));
+      });
+      return;
+    }
+    const inv = invocationNodes(arg, cc);
+    if (inv) nodes.push(...inv);
+    else nodes.push(...outputNodes(prepExpr(arg, cc, true), true, cc));
+  });
+  nodes.push({ kind: "text", text: "\n" });
+  return nodes;
+}
+
+function discardNodes(e: Expr, cc: CodeCtx): TplNode[] {
+  const lang = langOf(cc);
+  if (lang === "mustache" || lang === "handlebars") {
+    ccT2(cc, `${lang}/expr-stmt`,
+      `expression statement ${describeExpr(e)} has no ${cc.cfg.name} equivalent; comment-preserved`);
+    return [commentNode(`slop: ${describeExpr(e)}`)];
+  }
+  if (lang === "svelte") {
+    ccT1(cc, "svelte/expr-stmt",
+      "expression statement hoisted to <script> (runs before rendering)");
+    return [wrapHost(cc, [`${exprStr(prepExpr(e, cc), cc.ctx)};`])];
+  }
+  const assign = cc.state.discard;
+  cc.state.discard = true;
+  return [{ kind: "set", name: "__slop_discard", assign,
+    expr: prepExpr(e, cc) }];
+}
+
+/** Jinja namespace holders for vars assigned inside loops in this scope. */
+function jinjaNamespaces(stmts: Stmt[], params: Param[],
+                         cc: CodeCtx): { nsVars: Map<string, string>;
+                                          prepend: string[] } {
+  const nsVars = new Map<string, string>();
+  const prepend: string[] = [];
+  if (langOf(cc) !== "jinja") return { nsVars, prepend };
+  const assignedInLoop = new Set<string>();
+  const loopVars = new Set<string>();
+  const letVars = new Set<string>();
+  const walk = (ss: Stmt[], inLoop: boolean) => {
+    for (const st of ss) {
+      if (st.kind === "let") letVars.add(st.name);
+      if (st.kind === "assign" && inLoop && st.target.kind === "name")
+        assignedInLoop.add(st.target.name);
+      if (st.kind === "forEach" || st.kind === "forRange") {
+        loopVars.add(st.name);
+        if (st.kind === "forEach" && st.keyName) loopVars.add(st.keyName);
+        walk(st.body, true);
+      } else if (st.kind === "while" || st.kind === "forC")
+        walk(st.body, true);
+      else if (st.kind === "if") { walk(st.then, inLoop);
+        if (st.else) walk(st.else, inLoop); }
+      else if (st.kind === "try") { walk(st.body, inLoop);
+        if (st.catchBody) walk(st.catchBody, inLoop);
+        if (st.finallyBody) walk(st.finallyBody, inLoop); }
+      if (st.kind === "forC" && st.init) walk([st.init], inLoop);
+    }
+  };
+  walk(stmts, false);
+  for (const v of assignedInLoop) {
+    if (loopVars.has(v)) {
+      ccT2(cc, "jinja/loop-assign",
+        `variable ${v} is both a loop variable and assigned inside a loop; ` +
+        `Jinja loop scoping cannot preserve it`);
+      continue;
+    }
+    nsVars.set(v, `__ns_${v}`);
+    if (!letVars.has(v)) prepend.push(v);
+  }
+  if (nsVars.size)
+    ccT1(cc, "jinja/loop-assign",
+      `variable(s) ${[...nsVars.keys()].join(", ")} assigned inside a loop ` +
+      `bridged via Jinja namespace() (loop scope would drop plain set)`);
+  void params;
+  return { nsVars, prepend };
+}
+
+const BREAK_RAW: Partial<Record<LangId, { break?: string;
+  continue?: string }>> = {
+  liquid: { break: "{% break %}", continue: "{% continue %}" },
+  blade: { break: "@break", continue: "@continue" },
+  smarty: { break: "{break}", continue: "{continue}" },
+  velocity: { break: "#break" },
+  freemarker: { break: "<#break>" },
+  ejs: { break: "<% break; %>", continue: "<% continue; %>" },
+  erb: { break: "<% break %>", continue: "<% next %>" },
+  razor: { break: "@{ break; }", continue: "@{ continue; }" },
+  pug: { break: "- break", continue: "- continue" },
+  haml: { break: "- break", continue: "- next" },
+  slim: { break: "- break", continue: "- next" },
+};
+
+/** Statements -> template nodes with return-continuation: a return in a
+ *  branch drops the continuation for that branch only (macro/fragment
+ *  bodies have no return statement; the rest is nested into the paths
+ *  that fall through). */
+function stmtsToNodes(stmts: Stmt[], cc: CodeCtx,
+                      cont: TplNode[] = []): TplNode[] {
+  if (!stmts.length) return cont;
+  if (--cc.budget.n < 0) {
+    ccT2(cc, "template/fn-size",
+      "return-continuation expansion exceeded the node budget; body truncated (refused)");
+    return [commentNode("slop T2 fn-size: body truncated")];
+  }
+  const [st, ...rest] = stmts as [Stmt, ...Stmt[]];
+  const lang = langOf(cc);
+  const tail = () => stmtsToNodes(rest, cc, cont);
+  const withTail = (nodes: TplNode[]) => [...nodes, ...tail()];
+  switch (st.kind) {
+    case "return": {
+      if (cc.loopDepth > 0 && cc.returnMode !== "host")
+        ccT2(cc, `${lang}/return-in-loop`,
+          `return inside a loop has no ${cc.cfg.name} macro/fragment equivalent ` +
+          `(no break-with-value); rendered in place (refused)`);
+      if (cc.returnMode === "main") {
+        if (st.value) {
+          ccT1(cc, `${lang}/return-main`,
+            "top-level return bridged as end of render body; value discarded");
+          return discardNodes(st.value, cc);
+        }
+        return [];
+      }
+      if (!st.value) return [];
+      if (cc.returnMode === "freemarker")
+        return [rawNode("freemarker",
+          `<#return ${exprStr(prepExpr(st.value, cc), cc.ctx)}>`)];
+      if (cc.returnMode === "xslt")
+        return [rawNode("xslt",
+          `<xsl:sequence select="${exprStr(prepExpr(st.value, cc), cc.ctx)
+            .replace(/"/g, "&quot;")}"/>`)];
+      const inv = invocationNodes(st.value, cc);
+      if (inv) return inv;
+      return outputNodes(prepExpr(st.value, cc, true), false, cc);
+    }
+    case "let": {
+      if (cc.nsVars.has(st.name)) {
+        const init = st.init ? exprStr(prepExpr(st.init, cc), cc.ctx)
+          : "none";
+        return withTail([rawNode("jinja",
+          `{% set ${cc.nsVars.get(st.name)} = namespace(value=${init}) %}`)]);
+      }
+      return withTail([{ kind: "set", name: st.name,
+        expr: st.init ? prepExpr(st.init, cc) : { kind: "null" } }]);
+    }
+    case "assign": {
+      if (st.target.kind === "name" && cc.nsVars.has(st.target.name)) {
+        const ns = cc.nsVars.get(st.target.name)!;
+        const value: Expr = st.op === "=" ? st.value
+          : { kind: "binary", op: st.op.slice(0, -1),
+              left: { kind: "name", name: st.target.name },
+              right: st.value };
+        return withTail([rawNode("jinja",
+          `{% set ${ns}.value = ${exprStr(prepExpr(value, cc), cc.ctx)} %}`)]);
+      }
+      if (st.target.kind !== "name") {
+        ccT2(cc, `${lang}/assign-target`,
+          `assignment to ${describeExpr(st.target)} has no ${cc.cfg.name} ` +
+          `equivalent (only plain names assign); comment-preserved`);
+        return withTail([commentNode(
+          `slop: ${describeExpr(st.target)} ${st.op} ${describeExpr(st.value)}`)]);
+      }
+      if (lang === "thymeleaf" && cc.loopDepth > 0) {
+        ccT2(cc, "thymeleaf/loop-assign",
+          `assignment to ${st.target.name} inside a loop has no Thymeleaf ` +
+          `equivalent (th:with scope is the element subtree); comment-preserved`);
+        return withTail([commentNode(
+          `slop: ${st.target.name} ${st.op} ${describeExpr(st.value)}`)]);
+      }
+      if (lang === "xslt") {
+        ccT2(cc, "xslt/assign",
+          `reassignment of ${st.target.name} has no XSLT equivalent (variables are immutable); comment-preserved`);
+        return withTail([commentNode(
+          `slop: ${st.target.name} ${st.op} ${describeExpr(st.value)}`)]);
+      }
+      const value: Expr = st.op === "=" ? st.value
+        : { kind: "binary", op: st.op.slice(0, -1),
+            left: { kind: "name", name: st.target.name }, right: st.value };
+      return withTail([{ kind: "set", name: st.target.name, assign: true,
+        expr: prepExpr(value, cc) }]);
+    }
+    case "expr": {
+      if (isPrintCall(st.expr)) {
+        if (cc.inFn && cc.returnMode !== "render" &&
+            cc.returnMode !== "main") {
+          ccT2(cc, `${lang}/print-in-fn`,
+            `print() inside a function cannot write to the ${cc.cfg.name} ` +
+            `render buffer; comment-preserved (refused)`);
+          return withTail([commentNode(
+            `slop: print(${st.expr.args.map(describeExpr).join(", ")})`)]);
+        }
+        return withTail(printNodes(st.expr, cc));
+      }
+      const marker = st.expr.kind === "call" &&
+        st.expr.callee.kind === "name" ? st.expr.callee.name : null;
+      if (marker === "__class" || marker === "__interface" ||
+          marker === "__enum") {
+        const decl = markerDecl(st.expr as Extract<Expr,
+          { kind: "call" }>, cc);
+        return withTail(decl ? declToNodes(decl, cc) : []);
+      }
+      if (marker === "__using" || marker === "__awaitUsing") {
+        ccT2(cc, `${lang}/using`,
+          `using/dispose has no ${cc.cfg.name} equivalent in the subset; comment-preserved`);
+        return withTail([commentNode(`slop: ${describeExpr(st.expr)}`)]);
+      }
+      if (st.expr.kind === "lambda" && st.expr.name)
+        return withTail([{ kind: "set", name: st.expr.name,
+          expr: prepExpr(st.expr, cc) }]);
+      const inv = invocationNodes(st.expr, cc);
+      if (inv) return withTail(inv);
+      return withTail(discardNodes(st.expr, cc));
+    }
+    case "if": {
+      const branches: { cond: Expr; body: TplNode[] }[] = [];
+      let cur: Stmt = st;
+      let elseBody: Stmt[] | undefined;
+      const contNodes = tail();
+      while (cur.kind === "if") {
+        branches.push({ cond: prepExpr(cur.cond, cc),
+          body: stmtsToNodes(cur.then, cc, contNodes) });
+        if (cur.else?.length === 1 && cur.else[0]!.kind === "if")
+          cur = cur.else[0]!;
+        else { elseBody = cur.else; break; }
+      }
+      return [{ kind: "if", branches,
+        else: elseBody ? stmtsToNodes(elseBody, cc, contNodes)
+          : contNodes.length ? contNodes : undefined }];
+    }
+    case "while":
+      return withTail([{ kind: "while", cond: prepExpr(st.cond, cc),
+        body: stmtsToNodes(st.body,
+          subCtx(cc, { loopDepth: cc.loopDepth + 1, loopKind: "while" })) }]);
+    case "forRange": {
+      const to: Expr = st.inclusive ? st.to
+        : { kind: "binary", op: "-", left: st.to,
+            right: { kind: "int", value: 1 } };
+      return withTail([{ kind: "for", name: st.name,
+        iter: prepExpr({ kind: "binary", op: "..",
+          left: st.from, right: to }, cc),
+        body: stmtsToNodes(st.body,
+          subCtx(cc, { loopDepth: cc.loopDepth + 1, loopKind: "for" })) }]);
+    }
+    case "forEach": {
+      if (st.async)
+        ccT2(cc, `${lang}/async-for`,
+          `async for has no ${cc.cfg.name} equivalent`);
+      return withTail([{ kind: "for", name: st.name, keyName: st.keyName,
+        iter: prepExpr(st.iter, cc),
+        body: stmtsToNodes(st.body,
+          subCtx(cc, { loopDepth: cc.loopDepth + 1, loopKind: "for" })) }]);
+    }
+    case "forC": {
+      // simple counter pattern -> range for (definable everywhere for is)
+      const init = st.init?.kind === "let" ? st.init : null;
+      const step = st.step?.kind === "assign" &&
+        st.step.target.kind === "name" ? st.step : null;
+      if (init && step && st.cond?.kind === "binary" &&
+          st.cond.left.kind === "name" &&
+          st.cond.left.name === init.name &&
+          step.target.kind === "name" && step.target.name === init.name &&
+          (st.cond.op === "<" || st.cond.op === "<=") &&
+          ((step.op === "+=" && step.value.kind === "int" &&
+            step.value.value === 1) ||
+           (step.op === "=" && step.value.kind === "binary" &&
+            step.value.op === "+" &&
+            step.value.right.kind === "int" &&
+            step.value.right.value === 1))) {
+        return stmtsToNodes([{ kind: "forRange", name: init.name,
+          from: init.init ?? { kind: "int", value: 0 }, to: st.cond.right,
+          inclusive: st.cond.op === "<=", body: st.body }, ...rest],
+          cc, cont);
+      }
+      const nodes: TplNode[] = [];
+      if (st.init) nodes.push(...stmtsToNodes([st.init], cc));
+      nodes.push({ kind: "while",
+        cond: st.cond ? prepExpr(st.cond, cc) : { kind: "bool", value: true },
+        body: stmtsToNodes([...st.body, ...(st.step ? [st.step] : [])],
+          subCtx(cc, { loopDepth: cc.loopDepth + 1, loopKind: "while" })) });
+      return withTail(nodes);
+    }
+    case "try": {
+      const catches = st.catches?.length ? st.catches
+        : st.catchBody ? [{ name: st.catchName, type: st.catchType,
+            body: st.catchBody }] : [];
+      const catchTypeNote = () => {
+        for (const c of catches) if (c.type)
+          ccT1(cc, `${lang}/catch-type`,
+            `catch type ${c.type} is not enforced in ${cc.cfg.name} (single catch clause)`);
+      };
+      const finallyNodes = st.finallyBody
+        ? stmtsToNodes(st.finallyBody, cc) : [];
+      const returnInTry = JSON.stringify(st.body)
+        .includes('"kind":"return"');
+      const finallyNote = () => {
+        if (!st.finallyBody) return;
+        if (returnInTry)
+          ccT2(cc, `${lang}/finally`,
+            `finally after a return in try has no ${cc.cfg.name} equivalent; finally emitted after the try (refused)`);
+        else ccT1(cc, `${lang}/finally`,
+          `finally bridged as statements after the ${cc.cfg.name} try construct`);
+      };
+      if (lang === "freemarker" || lang === "xslt") {
+        catchTypeNote(); finallyNote();
+        const open = lang === "freemarker" ? "<#attempt>" : "<xsl:try>";
+        const mid = lang === "freemarker" ? "<#recover>" : "<xsl:catch>";
+        const close = lang === "freemarker" ? "</#attempt>" : "</xsl:try>";
+        const nodes: TplNode[] = [rawNode(lang, open),
+          ...stmtsToNodes(st.body, cc), rawNode(lang, mid)];
+        for (const c of catches) {
+          if (c.name)
+            nodes.push(lang === "freemarker"
+              ? { kind: "set", name: c.name,
+                  expr: { kind: "native", source: ".error",
+                    lang: "freemarker" } }
+              : rawNode("xslt",
+                  `<xsl:variable name="${c.name}" select="$err:description"/>`));
+          nodes.push(...stmtsToNodes(c.body, cc));
+        }
+        if (lang === "xslt") nodes.push(rawNode("xslt", "</xsl:catch>"));
+        nodes.push(rawNode(lang, close), ...finallyNodes);
+        return withTail(nodes);
+      }
+      if (lang === "ejs" || lang === "erb" || lang === "blade" ||
+          lang === "razor") {
+        catchTypeNote();
+        const wrap = (code: string) => lang === "ejs" ? `<% ${code} %>`
+          : lang === "erb" ? `<% ${code} %>`
+          : lang === "blade" ? `@php ${code} @endphp`
+          : code;
+        const open = lang === "erb" ? "begin"
+          : lang === "razor" ? "@try {" : "try {";
+        const nodes: TplNode[] = [rawNode(lang, wrap(open)),
+          ...stmtsToNodes(st.body, cc)];
+        for (const c of catches) {
+          const mid = lang === "erb"
+            ? `rescue${c.name ? " => " + c.name : ""}`
+            : lang === "blade"
+              ? `} catch (Exception${c.name ? " $" + c.name : ""}) {`
+              : lang === "razor"
+                ? `} catch (Exception${c.name ? " " + c.name : ""}) {`
+                : `} catch${c.name ? ` (${c.name})` : ""} {`;
+          nodes.push(rawNode(lang, wrap(mid)),
+            ...stmtsToNodes(c.body, cc));
+        }
+        if (st.finallyBody) {
+          nodes.push(rawNode(lang, wrap(lang === "erb" ? "ensure"
+            : "} finally {")), ...finallyNodes);
+        }
+        nodes.push(rawNode(lang, wrap(lang === "erb" ? "end" : "}")));
+        return withTail(nodes);
+      }
+      ccT2(cc, `${lang}/try`,
+        `try/catch has no ${cc.cfg.name} equivalent; body emitted, ` +
+        `catch/finally comment-preserved (refused)`);
+      const nodes: TplNode[] = [...stmtsToNodes(st.body, cc)];
+      for (const c of catches)
+        nodes.push(commentNode(
+          `slop catch (${c.type ?? ""} ${c.name ?? ""}):\n${describeStmts(c.body)}`));
+      if (st.finallyBody)
+        nodes.push(commentNode(
+          `slop finally:\n${describeStmts(st.finallyBody)}`));
+      return withTail(nodes);
+    }
+    case "throw": {
+      if (lang === "freemarker") {
+        ccT1(cc, "freemarker/throw",
+          "throw bridged as <#stop> (halts template processing)");
+        return withTail([rawNode("freemarker",
+          `<#stop${st.value
+            ? ` ${exprStr(prepExpr(st.value, cc), cc.ctx)}` : ""}>`)]);
+      }
+      if (lang === "xslt") {
+        ccT1(cc, "xslt/throw",
+          "throw bridged as <xsl:message terminate=\"yes\">");
+        return withTail([rawNode("xslt",
+          `<xsl:message terminate="yes">${st.value
+            ? `<xsl:value-of select="${exprStr(prepExpr(st.value, cc), cc.ctx).replace(/"/g, "&quot;")}"/>`
+            : ""}</xsl:message>`)]);
+      }
+      const hostThrow: Partial<Record<LangId, string>> = {
+        ejs: `<% throw ${st.value ? exprStr(prepExpr(st.value, cc), cc.ctx) : "new Error()"}; %>`,
+        erb: `<% raise${st.value ? " " + exprStr(prepExpr(st.value, cc), cc.ctx) : ""} %>`,
+        blade: `@php throw ${st.value ? exprStr(prepExpr(st.value, cc), cc.ctx) : "new Exception()"}; @endphp`,
+        razor: `@{ throw ${st.value ? exprStr(prepExpr(st.value, cc), cc.ctx) : "new Exception()"}; }`,
+        pug: `- throw ${st.value ? exprStr(prepExpr(st.value, cc), cc.ctx) : "new Error()"}`,
+        haml: `- raise${st.value ? " " + exprStr(prepExpr(st.value, cc), cc.ctx) : ""}`,
+        slim: `- raise${st.value ? " " + exprStr(prepExpr(st.value, cc), cc.ctx) : ""}`,
+      };
+      if (hostThrow[lang])
+        return withTail([rawNode(lang, hostThrow[lang]!)]);
+      ccT2(cc, `${lang}/throw`,
+        `throw has no ${cc.cfg.name} equivalent; comment-preserved (refused)`);
+      return withTail([commentNode(
+        `slop: throw ${st.value ? describeExpr(st.value) : ""}`)]);
+    }
+    case "break": case "continue": {
+      const raw = BREAK_RAW[lang]?.[st.kind];
+      if (raw && !(lang === "erb" && st.kind === "continue" &&
+          cc.loopKind === "while") &&
+          !((lang === "haml" || lang === "slim") &&
+            st.kind === "continue" && cc.loopKind === "while"))
+        return withTail([rawNode(lang, raw)]);
+      ccT2(cc, `${lang}/${st.kind}`,
+        `${st.kind} has no ${cc.cfg.name} equivalent in the subset; comment-preserved (refused)`);
+      return withTail([commentNode(`slop: ${st.kind}`)]);
+    }
+    case "comment":
+      return withTail([commentNode(st.text)]);
+    case "native":
+      return withTail([rawNode(st.lang, st.source)]);
+  }
+}
+
+/** Scope setup for a fn/_main body: shadow set, jinja namespaces,
+ *  variadic renames; returns ctx + nodes to prepend. */
+function bodyCtx(stmts: Stmt[], params: Param[], cc: CodeCtx,
+                 over: Partial<CodeCtx>): { cc: CodeCtx; prepend: TplNode[] } {
+  const shadow = new Set(cc.shadow);
+  params.forEach((p) => shadow.add(p.name));
+  collectShadow(stmts, shadow);
+  const { nsVars, prepend } = jinjaNamespaces(stmts, params, cc);
+  const renames = new Map<string, string>();
+  for (const p of params) if (p.variadic) {
+    if (langOf(cc) === "jinja" || langOf(cc) === "twig") {
+      renames.set(p.name, "varargs");
+      ccT1(cc, `${langOf(cc)}/variadic`,
+        `variadic parameter ${p.name} bridged as ${cc.cfg.name} macro varargs`);
+    } else if (langOf(cc) !== "freemarker" && !HOST[langOf(cc)])
+      ccT2(cc, `${langOf(cc)}/variadic`,
+        `variadic parameter ${p.name} has no ${cc.cfg.name} equivalent in the subset`);
+  }
+  const inner = subCtx(cc, { shadow, nsVars, renames, loopDepth: 0,
+    state: { discard: false }, ...over });
+  const prependNodes = prepend.map((v) => {
+    const isParam = params.some((p) => p.name === v);
+    return rawNode("jinja",
+      `{% set __ns_${v} = namespace(value=${isParam ? v : "none"}) %}`);
+  });
+  return { cc: inner, prepend: prependNodes };
+}
+
+// ------------------------------------------------------- decl -> tpl nodes
+const IDENT = /^[A-Za-z_$][\w$]*$/;
+function declToNodes(d: Decl, cc: CodeCtx,
+                     mainInfo?: { isLastMain: boolean;
+                                  anyPrint: boolean }): TplNode[] {
+  const lang = langOf(cc);
+  switch (d.kind) {
+    case "template": return [...d.nodes];
+    case "comment": return [commentNode(d.text)];
+    case "native": return [rawNode(d.lang, d.source)];
+    case "doc":
+      ccT2(cc, "template/doc",
+        `document decl cannot emit as ${cc.cfg.name} template`);
+      return [commentNode("slop T2 doc decl")];
+    case "alias":
+      ccT1(cc, `${lang}/alias`,
+        `type alias ${d.name} preserved as comment (types are not enforced in ${cc.cfg.name})`);
+      return [commentNode(`slop: type ${d.name}`)];
+    case "const": {
+      if (!["astro", "vue", "ejs"].includes(lang))
+        ccT1(cc, `${lang}/const`,
+          `const ${d.name} bridged as template assignment (mutability not enforced)`);
+      return [{ kind: "set", name: d.name, expr: prepExpr(d.value, cc) }];
+    }
+    case "enum": {
+      ccT1(cc, `${lang}/enum`,
+        `enum ${d.name} bridged as ordinal assignments ${d.name}_<Variant> ` +
+        `(variant values were not in the IR; assumed 0-based ordinals)`);
+      if (lang === "mustache" || lang === "handlebars")
+        return [commentNode(
+          `slop: enum ${d.name} { ${d.variants.join(", ")} }`)];
+      return d.variants.map((v, i) => ({ kind: "set" as const,
+        name: `${d.name}_${v}`, expr: { kind: "int", value: i } as Expr }));
+    }
+    case "struct": {
+      if (HOST[lang]) {
+        ccT1(cc, `${lang}/struct`,
+          `struct ${d.name} bridged as host class with field constructor (types erased)`);
+        return [wrapHost(cc, hostDeclLines(d, cc))];
+      }
+      ccT1(cc, `${lang}/struct`,
+        `struct ${d.name} preserved as comment (type-only decl; ` +
+        `construction via new refuses separately)`);
+      return [commentNode(
+        `slop: struct ${d.name} { ${d.fields.map((f) => f.name).join(", ")} }`)];
+    }
+    case "import": {
+      if (SCRIPT_ENGINES.has(lang)) {
+        ccT1(cc, `${lang}/import`,
+          `import from ${JSON.stringify(d.source)} embedded in ${cc.cfg.name} ` +
+          `script/frontmatter (module resolution is the host app's)`);
+        const names = (d.names ?? []).map((n) =>
+          d.aliases?.[n] ? `${n} as ${d.aliases[n]}` : n);
+        const clause = d.namespace && d.alias ? `* as ${d.alias}`
+          : names.length ? `{ ${names.join(", ")} }`
+          : d.alias ?? "";
+        return [wrapHost(cc, [
+          `import ${clause ? clause + " from " : ""}${JSON.stringify(d.source)};`])];
+      }
+      ccT2(cc, `${lang}/import`,
+        `import from ${JSON.stringify(d.source)} has no ${cc.cfg.name} equivalent; comment-preserved (refused)`);
+      return [commentNode(
+        `slop: import ${d.names?.join(", ") ?? d.alias ?? ""} from ${JSON.stringify(d.source)}`)];
+    }
+    case "class": {
+      if (!IDENT.test(d.name)) {
+        ccT2(cc, `${lang}/class-name`,
+          `class name ${d.name} is not a valid ${cc.cfg.name} identifier; comment-preserved`);
+        return [commentNode(`slop: class ${d.name}`)];
+      }
+      if (HOST[lang]) {
+        ccT1(cc, `${lang}/class-embed`,
+          `class ${d.name} embedded as host ${HOST[lang]} class in ${cc.cfg.name} ` +
+          `(types erased${d.extends ? `; extends ${d.extends} carried verbatim` : ""}` +
+          `${d.exported ? "; not exported from the template" : ""})`);
+        return [wrapHost(cc, hostDeclLines(d, cc))];
+      }
+      ccT2(cc, `${lang}/class`,
+        `class ${d.name} has no ${cc.cfg.name} equivalent (no definable ` +
+        `object/method form); comment-preserved (refused)`);
+      return [commentNode(
+        `slop: class ${d.name}${d.extends ? ` extends ${d.extends}` : ""} {\n` +
+        d.fields.map((f) => `  ${f.name}`).join("\n") +
+        (d.fields.length ? "\n" : "") +
+        d.methods.map((m) =>
+          `  ${m.name}(${m.params.map((p) => p.name).join(", ")}) {\n` +
+          `${describeStmts(m.body, "    ")}\n  }`).join("\n") + "\n}")];
+    }
+    case "fn": {
+      if (d.name === "_main") {
+        if (SCRIPT_ENGINES.has(lang)) {
+          const shadow = new Set(cc.shadow);
+          collectShadow(d.body, shadow);
+          const inner = subCtx(cc, { shadow, inFn: false,
+            nsVars: new Map(), renames: new Map(), loopDepth: 0 });
+          const lines = hostStmts(d.body, inner, "", "main-script");
+          const nodes: TplNode[] = lines.length
+            ? [wrapHost(cc, lines)] : [];
+          if (mainInfo?.isLastMain && mainInfo.anyPrint)
+            nodes.push({ kind: "output", escaped: true,
+              expr: { kind: "name", name: "__slop_out" } });
+          return nodes;
+        }
+        const { cc: inner, prepend } = bodyCtx(d.body, [], cc,
+          { inFn: false, returnMode: "main" });
+        return [...prepend, ...stmtsToNodes(d.body, inner)];
+      }
+      if (!IDENT.test(d.name)) {
+        ccT2(cc, `${lang}/fn-name`,
+          `function name ${d.name} is not a valid ${cc.cfg.name} identifier; comment-preserved`);
+        return [commentNode(
+          `slop: fn ${d.name}(${d.params.map((p) => p.name).join(", ")}) {\n${describeStmts(d.body)}\n}`)];
+      }
+      const kind = FN_KIND[lang];
+      if (kind === "none") {
+        ccT2(cc, `${lang}/fn`,
+          `function ${d.name} cannot be defined in ${cc.cfg.name} ` +
+          `(no macro/function/host code); comment-preserved (refused)`);
+        return [commentNode(
+          `slop: fn ${d.name}(${d.params.map((p) => p.name).join(", ")}) {\n${describeStmts(d.body)}\n}`)];
+      }
+      if (HOST[lang]) {
+        if (lang === "ejs" && d.async)
+          ccT1(cc, "ejs/async-render",
+            `async function ${d.name} in EJS requires compiling with async: true`);
+        ccT1(cc, `${lang}/fn-embed`,
+          `function ${d.name} embedded as host ${HOST[lang]} function in ` +
+          `${cc.cfg.name} (types erased; return value preserved` +
+          `${d.exported ? "; not exported from the template" : ""})`);
+        return [wrapHost(cc, hostDeclLines(d, cc))];
+      }
+      if (d.async)
+        ccT2(cc, `${lang}/async`,
+          `async function ${d.name} has no ${cc.cfg.name} equivalent; emitted synchronous (refused)`);
+      if (lang === "freemarker") {
+        ccT1(cc, "freemarker/fn-embed",
+          `function ${d.name} embedded as FreeMarker <#function> (return value preserved; types erased)`);
+        const { cc: inner, prepend } = bodyCtx(d.body, d.params, cc,
+          { inFn: true, returnMode: "freemarker" });
+        const params = d.params.map((p) =>
+          `${p.name}${p.variadic ? "..." : ""}${p.default
+            ? `=${exprStr(prepExpr(p.default, inner), cc.ctx)}` : ""}`)
+          .join(" ");
+        return [rawNode("freemarker",
+            `<#function ${d.name}${params ? " " + params : ""}>`),
+          ...prepend, ...stmtsToNodes(d.body, inner),
+          rawNode("freemarker", "</#function>")];
+      }
+      if (lang === "xslt") {
+        ccT1(cc, "xslt/fn-embed",
+          `function ${d.name} embedded as XSLT 2.0 xsl:function slop:${d.name} ` +
+          `(return value preserved; types erased; stylesheet version bumped)`);
+        const { cc: inner, prepend } = bodyCtx(d.body, d.params, cc,
+          { inFn: true, returnMode: "xslt" });
+        const params = d.params.map((p) =>
+          `<xsl:param name="${p.name}"${p.default
+            ? ` select="${exprStr(prepExpr(p.default, inner), cc.ctx).replace(/"/g, "&quot;")}"`
+            : ""}/>`).join("");
+        const bodyNodes = [...prepend, ...stmtsToNodes(d.body, inner)];
+        // render body with the xslt node emitter, minus stylesheet wrap:
+        // emitXslt wraps in match="/" template; strip that wrapper
+        const wrapped = emitXslt(bodyNodes, cc.ctx);
+        const innerXml = wrapped
+          .replace(/^<xsl:stylesheet[^>]*><xsl:template match="\/">/, "")
+          .replace(/<\/xsl:template>(<xsl:template[\s\S]*)?<\/xsl:stylesheet>$/, "");
+        return [rawNode("xslt",
+          `<xsl:function name="slop:${d.name}">${params}${innerXml}</xsl:function>`)];
+      }
+      // render-returning macro/fragment
+      ccT1(cc, `${lang}/fn-embed`,
+        `function ${d.name} bridged as ${cc.cfg.name} macro/fragment ` +
+        `(return = rendered text, not a typed value; types erased` +
+        `${d.exported ? "; not exported from the template" : ""})`);
+      if (lang === "thymeleaf" && d.params.some((p) => p.default))
+        ccT1(cc, "thymeleaf/macro-defaults",
+          `macro parameter defaults for ${d.name} dropped (fragment parameters have none)`);
+      const { cc: inner, prepend } = bodyCtx(d.body, d.params, cc,
+        { inFn: true, returnMode: "render" });
+      return [{ kind: "macro", name: d.name, params: d.params,
+        body: [...prepend, ...stmtsToNodes(d.body, inner)] }];
+    }
+  }
+}
+
+/** Extract template nodes from a module; code decls embed per engine
+ *  (declToNodes), the rest refuse/bridge loudly. */
+function moduleNodes(module: Module, cfg: Cfg, losses: Losses): TplNode[] {
+  const ctx = makeCtx(cfg, losses);
+  const cc: CodeCtx = {
+    cfg, losses, ctx, fns: new Map(), classes: new Set(),
+    structs: new Set(), enums: new Map(), nsVars: new Map(), renames: new Map(),
+    shadow: new Set(), inFn: false, loopDepth: 0, returnMode: "main",
+    seen: new Set(), budget: { n: 4000 }, state: { discard: false },
+  };
+  ctx.code = cc;
+  let hasTemplate = false;
+  let mainCount = 0;
+  let anyPrint = false;
+  for (const d of module.decls) {
+    if (d.kind === "template") hasTemplate = true;
+    if (d.kind === "fn" && d.name === "_main") mainCount++;
+    else if (d.kind === "fn")
+      cc.fns.set(d.name, { params: d.params, kind: FN_KIND[cfg.id],
+        async: d.async });
+    if (d.kind === "class") cc.classes.add(d.name);
+    if (d.kind === "struct") cc.structs.add(d.name);
+    if (d.kind === "enum") cc.enums.set(d.name, d.variants);
+    if (d.kind === "fn" && stmtsHavePrint(d.body)) anyPrint = true;
+    if (d.kind === "class" &&
+        d.methods.some((m) => stmtsHavePrint(m.body))) anyPrint = true;
+  }
+  const nodes: TplNode[] = [];
+  if (SCRIPT_ENGINES.has(cfg.id) && anyPrint)
+    nodes.push(wrapHost(cc, [`let __slop_out = "";`]));
+  let mainSeen = 0;
+  for (const d of module.decls) {
+    if (d.kind === "native" && isTemplateMarker(d) && hasTemplate)
+      continue;
+    if (d.kind === "fn" && d.name === "_main") {
+      mainSeen++;
+      nodes.push(...declToNodes(d, cc,
+        { isLastMain: mainSeen === mainCount, anyPrint }));
+    } else nodes.push(...declToNodes(d, cc));
+  }
+  if (SCRIPT_ENGINES.has(cfg.id) && anyPrint && mainCount === 0)
+    nodes.push({ kind: "output", escaped: true,
+      expr: { kind: "name", name: "__slop_out" } });
   return nodes;
 }
 

@@ -1709,6 +1709,12 @@ export type ToolchainInfo = {
    *  missing (checker may still exist — checkable ≠ runnable);
    *  null = check-only or runner tools undeclared, never guessed */
   runnable: boolean | null;
+  /** spec entry point name; for check-only specs this is WHY it cannot
+   *  run ("template; needs a host app to render with data", …) — the
+   *  reason a skipped entry is check-only, without parsing prose.
+   *  Optional in the type for hand-built inventories in tests;
+   *  toolchainInventory always sets it (null = no spec). */
+  entryName?: string | null;
 };
 
 /** What verification is actually possible on this machine, per language. */
@@ -1722,13 +1728,14 @@ export function toolchainInventory(
     try { presetRegistered = getPreset(`lang/${lang}`).id === `lang/${lang}`; }
     catch { /* spec-only language */ }
     if (!spec) return { lang, executable: false, presetRegistered,
-      checkMode: null, checkTool: null, tools: [], runnerTools: null, runnable: null };
+      checkMode: null, checkTool: null, tools: [], runnerTools: null,
+      runnable: null, entryName: null };
     const names = [...new Set(spec.checkers.map((c) => c.tool))];
     const tools = names.map((name) => ({ name, path: resolveTool(name, opts) }));
     const usable = spec.checkers.find((c) => resolveTool(c.tool, opts));
     const executable = spec.executable !== false;
     const sets = executable ? spec.runnerToolSets : undefined;
-    return { lang, executable, presetRegistered,
+    return { lang, executable, presetRegistered, entryName: spec.entryName,
       checkMode: usable?.mode ?? null, checkTool: usable?.tool ?? null, tools,
       runnerTools: sets
         ? [...new Set(sets.flat())].map((name) => ({ name, path: resolveTool(name, opts) }))
@@ -1841,9 +1848,19 @@ export async function verifyTranslation(
     const r = translate(source, from, to, { quietSemantics: true, allowLossy: opts.allowLossy });
     code = r.code; report = r.report;
   } catch (e) {
-    if (e instanceof Refusal)
+    if (e instanceof Refusal) {
+      // T2 constructs only, deduped: the raw entry list repeats a
+      // construct per occurrence (template/fn per fn decl) and mixes
+      // in T1 bridges, which made refusal reasons unreadable and
+      // construct counts in logs disagree with analyzeCorpus.
+      const mentions = new Map<string, number>();
+      for (const x of e.report.entries)
+        if (x.tier === "T2") mentions.set(x.construct, (mentions.get(x.construct) ?? 0) + 1);
+      const named = [...mentions.entries()]
+        .map(([c, n]) => n > 1 ? `${c} (x${n})` : c).join(", ");
       return { verified: false, status: "refused", code: "", from: fromId, to: toId,
-        report: e.report, reason: `translation refused (T2): ${e.report.entries.map((x) => x.construct).join(", ")}` };
+        report: e.report, reason: `translation refused (T2): ${named}` };
+    }
     // Spec-only language (kotlin/swift: verify spec, no translator
     // preset): not an emitter crash — name the actual gap so corpus
     // analytics ranks it as missing-preset, not as a bug to debug.
