@@ -14,3 +14,4 @@ export * from "./cli.ts";
 export * from "./mcp.ts";
 export * from "./api.ts";
 export * from "./tui.ts";
+export * from "./tui-raw.ts";
