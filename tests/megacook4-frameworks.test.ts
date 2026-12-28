@@ -17,13 +17,13 @@ const notes = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/note").map((e) => e.message);
 
 describe("megacook4 registry", () => {
-  test("317 base + 3094 pairs = 3411 (was 276/2888); registry valid", () => {
+  test("364 base + 3370 pairs = 3734 (was 317/3094); registry valid", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(317);
-    expect(pairs.length).toBe(3094);
-    expect(all.length).toBe(3411);
+    expect(base.length).toBe(364);
+    expect(pairs.length).toBe(3370);
+    expect(all.length).toBe(3734);
     expect(validateFrameworkRegistry()).toEqual([]);
     // New categories and deepened memberships.
     expect(FRAMEWORK_GROUPS.auth).toEqual([
@@ -43,7 +43,7 @@ describe("megacook4 registry", () => {
     let derived = 0;
     for (const members of Object.values(FRAMEWORK_GROUPS))
       derived += members.length * (members.length - 1);
-    expect(derived).toBe(3096); // 3094 unique + cypress<->playwright x2
+    expect(derived).toBe(3372); // 3370 unique + cypress<->playwright x2
     expect(getFramework("djangoauth").lang).toBe("python");
     expect(getFramework("devise").lang).toBe("ruby");
     expect(getFramework("sqlx").lang).toBe("rust");

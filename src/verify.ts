@@ -1470,7 +1470,21 @@ const SPECS: Record<string, LangSpec> = {
   "iso-gql": checkOnly("main.gql", [chk("gql", "syntax", (f) => ["gql", f])], "query language; needs a database/server to run"),
   janet: interpSpec("main.janet", [chk("janet", "compile", (f) => ["janet", "-c", f])], "janet", (f) => ["janet", f]),
   jelly: interpSpec("main.jelly", [chk("jelly", "syntax", (f) => ["jelly", f], "jelly interpreter executes the program (no parse-only mode)")], "jelly", (f) => ["jelly", f]),
-  jinja: checkOnly("main.jinja", [chk("jinja2", "syntax", (f) => ["jinja2", f])], "template; needs a host app to render with data"),
+  jinja: checkOnly("main.jinja", [
+    chk("jinja2", "syntax", (f) => ["jinja2", f]),
+    // No jinja2 CLI on most machines, but the Python module parses for
+    // real (Environment.parse, nothing rendered). python3 existing is
+    // not enough: a missing jinja2 module is a named skip via
+    // missingEnv, never a compile verdict and never a fake pass.
+    { tool: "python3", mode: "syntax",
+      argv: (f) => ["python3", "-c",
+        "import jinja2,sys; jinja2.Environment().parse(open(sys.argv[1]).read())", f],
+      note: "jinja2 Environment.parse only; nothing rendered",
+      missingEnv: (stderr) => /No module named 'jinja2'/.test(stderr)
+        ? "python3 present but jinja2 module absent — jinja not checked " +
+          "(install the jinja2 module or jinja2 CLI to check it)"
+        : null },
+  ], "template; needs a host app to render with data"),
   jmespath: checkOnly("main.jmespath", [chk("jmespath", "syntax", (f) => ["jmespath", f])], "query expression; needs JSON input to evaluate against"),
   jq: interpSpec("main.jq", [chk("jq", "syntax", (f) => ["jq", "-n", "-f", f], "jq -n -f executes the filter on null input")], "jq", (f) => ["jq", "-n", "-f", f]),
   json5: checkOnly("main.json5", [chk("json5", "syntax", (f) => ["json5", f], "json5 CLI parses to JSON")], "data; nothing to execute"),

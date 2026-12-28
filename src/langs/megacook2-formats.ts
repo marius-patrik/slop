@@ -5428,21 +5428,131 @@ function shellWords(s: string): string[] {
   if (started || cur) out.push(cur);
   return out;
 }
-function shellArgExpr(word: string, known: Set<string>): Expr {
+function shellArgExpr(word: string, known: Set<string>,
+    lang = "posix-shell", losses?: Losses): Expr {
+  const wordVal = (w: string): Expr =>
+    /^\$([A-Za-z_]\w*)$/.test(w) ? { kind: "name", name: w.slice(1) }
+    : /^-?\d+$/.test(w) ? { kind: "int", value: parseInt(w, 10) }
+    : { kind: "string", value: w.replace(/^['"]|['"]$/g, "") };
+  // One ${...} expansion -> IR (or null if not an expansion form).
+  const expansion = (inner: string): Expr | null => {
+    let m: RegExpExecArray | null;
+    if ((m = /^#([A-Za-z_]\w*)(\[@\])?$/.exec(inner))) {
+      known.add(m[1]!);
+      return { kind: "call", callee: { kind: "name", name: "len" },
+        args: [{ kind: "name", name: m[1]! }] };
+    }
+    if ((m = /^([A-Za-z_]\w*)\[([@*]|[^\]]+)\]$/.exec(inner))) {
+      known.add(m[1]!);
+      if (m[2] === "@" || m[2] === "*")
+        return { kind: "name", name: m[1]! };
+      return { kind: "index", object: { kind: "name", name: m[1]! },
+        index: /^[A-Za-z_]\w*$/.test(m[2]!) && lang === "posix-shell"
+          ? { kind: "name", name: m[2]! } : wordVal(m[2]!) };
+    }
+    if ((m = /^([A-Za-z_]\w*)(:-|-|:\+|\+)(.*)$/.exec(inner))) {
+      known.add(m[1]!);
+      const self: Expr = { kind: "name", name: m[1]! };
+      const w = wordVal(m[3]!);
+      if (m[2] === ":-" || m[2] === "-") {
+        losses?.t1(`${lang}/param-default`,
+          `\${${m[1]}${m[2]}...} lowered to ${m[2] === ":-" ? "||" : "??"}`);
+        return { kind: "binary", op: m[2] === ":-" ? "||" : "??",
+          left: self, right: w };
+      }
+      losses?.t1(`${lang}/param-alt`,
+        `\${${m[1]}${m[2]}...} lowered to a ternary`);
+      return { kind: "ternary",
+        cond: { kind: "binary", op: "!=", left: self,
+          right: m[2] === ":+" ? { kind: "string", value: "" }
+            : { kind: "null" } },
+        then: w, else: { kind: "string", value: "" } };
+    }
+    if ((m = /^([A-Za-z_]\w*)(\/\/)([^/]*)\/(.*)$/.exec(inner)) ||
+        (m = /^([A-Za-z_]\w*)(\/)([^/]*)\/(.*)$/.exec(inner))) {
+      known.add(m[1]!);
+      if (lang === "posix-shell") {
+        losses?.t2(`${lang}/param-replace`,
+          "POSIX sh has no ${x/a/b} replacement; native-only in this subset");
+        return { kind: "name", name: m[1]! };
+      }
+      losses?.t1(`${lang}/param-replace`,
+        `\${${m[1]}${m[2]}a/b} lowered to ${m[2] === "//" ? "replaceAll" : "replace"} (literal pattern)`);
+      return { kind: "call",
+        callee: { kind: "member", object: { kind: "name", name: m[1]! },
+          name: m[2] === "//" ? "replaceAll" : "replace" },
+        args: [{ kind: "string", value: m[3]! },
+          { kind: "string", value: m[4]! }] };
+    }
+    if ((m = /^([A-Za-z_]\w*)(\^\^|,,)$/.exec(inner))) {
+      known.add(m[1]!);
+      if (lang === "posix-shell") {
+        losses?.t2(`${lang}/param-case`,
+          "POSIX sh has no ${x^^} case change; native-only in this subset");
+        return { kind: "name", name: m[1]! };
+      }
+      losses?.t1(`${lang}/param-case`, "parameter case change lowered to a method call");
+      return { kind: "call",
+        callee: { kind: "member", object: { kind: "name", name: m[1]! },
+          name: m[2] === "^^" ? "upper" : "lower" }, args: [] };
+    }
+    if ((m = /^([A-Za-z_]\w*):\s*(-?\d+)(?::(-?\d+))?$/.exec(inner))) {
+      known.add(m[1]!);
+      if (lang === "posix-shell") {
+        losses?.t2(`${lang}/param-substring`,
+          "POSIX sh has no ${x:off:len} substring; native-only in this subset");
+        return { kind: "name", name: m[1]! };
+      }
+      const off = parseInt(m[2]!, 10);
+      losses?.t1(`${lang}/param-substring`,
+        "${x:off:len} lowered to slice()");
+      return { kind: "call", callee: { kind: "name", name: "slice" },
+        args: [{ kind: "name", name: m[1]! }, { kind: "int", value: off },
+          m[3] !== undefined
+            ? { kind: "int", value: off + parseInt(m[3], 10) }
+            : { kind: "null" }] };
+    }
+    if (/^[A-Za-z_]\w*[#%@]/.test(inner) || /^!/.test(inner) ||
+        /^[A-Za-z_]\w*:(\?|=)/.test(inner)) {
+      losses?.t2(`${lang}/param-expansion`,
+        `\${${inner}} expansion form is native-only in this subset`);
+      const name = inner.replace(/^!/, "").match(/^[A-Za-z_]\w*/)?.[0] ?? "x";
+      return { kind: "name", name };
+    }
+    return null;
+  };
+  const whole = /^\$\{([^}]*)\}$/.exec(word);
+  if (whole) {
+    const e = expansion(whole[1]!);
+    if (e) return e;
+  }
   const varMatch = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(word);
   if (varMatch) return { kind: "name", name: varMatch[1]! };
+  const argMatch = /^\$\{?([1-9])\}?$/.exec(word) ??
+    /^"\$\{?([1-9])\}?"$/.exec(word);
+  if (argMatch) return { kind: "name", name: `arg${argMatch[1]}` };
   if (/^-?\d+$/.test(word)) return { kind: "int", value: parseInt(word, 10) };
   if (word.includes("$")) {
     const parts: (string | Expr)[] = [];
-    const re = /\$\{?([A-Za-z_]\w*)\}?/g;
+    const re = /\$\{([^}]*)\}|\$([A-Za-z_]\w*)|\$([1-9])/g;
     let last = 0, m: RegExpExecArray | null;
     while ((m = re.exec(word))) {
       if (m.index > last) parts.push(word.slice(last, m.index));
-      parts.push({ kind: "name", name: m[1]! });
+      if (m[1] !== undefined) {
+        const e = expansion(m[1]) ??
+          (/^[A-Za-z_]\w*$/.test(m[1])
+            ? { kind: "name", name: m[1] } as Expr
+            : { kind: "string", value: m[0] } as Expr);
+        parts.push(e);
+        if (e.kind === "name") known.add(e.name);
+      } else if (m[2]) {
+        parts.push({ kind: "name", name: m[2] });
+        known.add(m[2]);
+      } else parts.push({ kind: "name", name: `arg${m[3]}` });
       last = m.index + m[0].length;
-      known.add(m[1]!);
     }
     if (last < word.length) parts.push(word.slice(last));
+    if (parts.length === 1 && typeof parts[0] !== "string") return parts[0]!;
     return { kind: "interp", parts };
   }
   return { kind: "string", value: word };
@@ -5489,7 +5599,8 @@ function shellArithExpr(text: string): Expr {
 }
 /** Assignment RHS: $((..)) arithmetic, oil expression mode, else one
  * shell word (bare word = string, $name = variable). */
-function shellValueExpr(raw: string, lang: string, known: Set<string>): Expr {
+function shellValueExpr(raw: string, lang: string, known: Set<string>,
+    losses?: Losses): Expr {
   const t = raw.trim();
   const arith = /^\$\(\((.*)\)\)$/.exec(t);
   if (arith) return shellArithExpr(arith[1]!);
@@ -5499,7 +5610,7 @@ function shellValueExpr(raw: string, lang: string, known: Set<string>): Expr {
     try { return shellArithExpr(t.replace(/\$([A-Za-z_]\w*)/g, "$1")); }
     catch { /* fall through to word form */ }
   }
-  return shellArgExpr(shellWords(t)[0] ?? t, known);
+  return shellArgExpr(shellWords(t)[0] ?? t, known, lang, losses);
 }
 /** Split a line on top-level `;` (outside quotes/parens) so one-line
  * `for f in a b; do echo $f; done` parses like the multi-line form. */
@@ -5535,7 +5646,7 @@ function shellCommandStmt(t: string, lang: string, known: Set<string>,
     : cmd!.replace(/-/g, "_");
   return { kind: "expr", expr: { kind: "call",
     callee: { kind: "name", name },
-    args: args.map((a) => shellArgExpr(a, known)) } };
+    args: args.map((a) => shellArgExpr(a, known, lang, losses)) } };
 }
 function exprToShell(e: Expr, lang: string, losses: Losses, value = false): string {
   switch (e.kind) {
@@ -5553,7 +5664,16 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
         : p.kind === "name" ? `$${p.name}`
         : p.kind === "call" ? `$(${exprToShell(p, lang, losses)})`
         : exprToShell(p, lang, losses, true)).join("")}"`;
-    case "binary":
+    case "binary": {
+      const word = (x: Expr): string | null =>
+        x.kind === "string" && /^[A-Za-z0-9_./:=@%+-]*$/.test(x.value)
+          ? x.value : x.kind === "name" ? `$${x.name}`
+          : x.kind === "int" ? String(x.value) : null;
+      if ((e.op === "||" || e.op === "??") && e.left.kind === "name") {
+        const w = word(e.right);
+        if (w !== null)
+          return `\${${e.left.name}${e.op === "||" ? ":-" : "-"}${w}}`;
+      }
       const stringy = (x: Expr): boolean => x.kind === "string" ||
         x.kind === "interp" ||
         (x.kind === "binary" && x.op === "+" && (stringy(x.left) || stringy(x.right)));
@@ -5581,8 +5701,67 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
           `${exprToShell(e.right, lang, losses)} ]`;
       losses.t2(`${lang}/expr`, `operator ${e.op} has no shell test form`);
       return "false";
-    case "unary": return `${e.op}${exprToShell(e.expr, lang, losses)}`;
+    }
+    case "ternary": {
+      if (e.cond.kind === "binary" && e.cond.op === "!=" &&
+          e.cond.left.kind === "name" && e.else.kind === "string" &&
+          e.else.value === "" && e.then.kind === "string")
+        return `\${${e.cond.left.name}` +
+          `${e.cond.right.kind === "null" ? "+" : ":+"}${e.then.value}}`;
+      losses.t2(`${lang}/expr`, "ternary has no shell value form in this subset");
+      return '""';
+    }
+    case "unary":
+      if (e.op === "!" && e.expr.kind === "binary")
+        return `! ${exprToShell(e.expr, lang, losses)}`;
+      return `${e.op}${exprToShell(e.expr, lang, losses)}`;
     case "call": {
+      if (e.callee.kind === "member") {
+        const obj = e.callee.object, method = e.callee.name;
+        if (obj.kind === "name" &&
+            ["upper", "lower", "replace", "replaceAll"].includes(method)) {
+          if (lang === "posix-shell") {
+            losses.t2(`${lang}/param-expansion`,
+              `${method} has no POSIX sh parameter-expansion form`);
+            return `"$${obj.name}"`;
+          }
+          if (method === "upper") return `\${${obj.name}^^}`;
+          if (method === "lower") return `\${${obj.name},,}`;
+          const a = e.args[0], b = e.args[1];
+          if (a?.kind === "string" && b?.kind === "string")
+            return `\${${obj.name}${method === "replaceAll" ? "//" : "/"}${a.value}/${b.value}}`;
+        }
+        if (["startsWith", "endsWith", "contains"].includes(method) &&
+            e.args[0]?.kind === "string") {
+          const pat = e.args[0].value;
+          const glob = method === "startsWith" ? `${pat}*`
+            : method === "endsWith" ? `*${pat}` : `*${pat}*`;
+          losses.t1(`${lang}/glob-test`,
+            `${method}() emitted as a glob test`);
+          return `[ ${exprToShell(obj, lang, losses)} = ${glob} ]`;
+        }
+        losses.t2(`${lang}/expr`,
+          `method ${method} has no shell form in this subset`);
+        return '""';
+      }
+      if (e.callee.kind === "name" && e.callee.name === "len" &&
+          e.args[0]?.kind === "name") {
+        losses.t1(`${lang}/len-form`,
+          "len emitted as ${#name[@]} (array length form)");
+        return `\${#${e.args[0].name}[@]}`;
+      }
+      if (e.callee.kind === "name" && e.callee.name === "slice" &&
+          e.args[0]?.kind === "name" && e.args[1]?.kind === "int") {
+        if (lang === "posix-shell") {
+          losses.t2(`${lang}/param-substring`,
+            "slice has no POSIX sh substring form");
+          return `"$${e.args[0].name}"`;
+        }
+        const to = e.args[2];
+        return to?.kind === "int"
+          ? `\${${e.args[0].name}:${e.args[1].value}:${to.value - e.args[1].value}}`
+          : `\${${e.args[0].name}:${e.args[1].value}}`;
+      }
       const callee = e.callee.kind === "name" ? e.callee.name : "cmd";
       const cmd = `${callee === "print" ? "echo" : callee}` +
         (e.args.length ? " " + e.args.map((a) =>
@@ -5592,9 +5771,19 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
     }
     case "array":
       return e.items.map((x) => exprToShell(x, lang, losses)).join(" ");
-    case "member": case "index":
+    case "index": {
+      if (e.object.kind === "name") {
+        const idx = e.index.kind === "string" ? e.index.value
+          : e.index.kind === "int" ? String(e.index.value)
+          : e.index.kind === "name" ? e.index.name : null;
+        if (idx !== null) return `\${${e.object.name}[${idx}]}`;
+      }
+      losses.t2(`${lang}/expr`, "index access has no shell form here");
+      return '""';
+    }
+    case "member":
       losses.t2(`${lang}/expr`,
-        `${e.kind} access has no shell form; refused, not dropped to the object`);
+        "member access has no shell form; refused, not dropped to the object");
       return '""';
     case "map": case "lambda": case "await": case "new":
       losses.t2(`${lang}/expr`, `${e.kind} expression has no shell form`);
@@ -5609,6 +5798,40 @@ function exprToShell(e: Expr, lang: string, losses: Losses, value = false): stri
 // POSIX-family lift (posix-shell/ksh/oil share the core; oil adds
 // proc/var/const/setvar, ksh adds typeset/integer locals).
 function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
+  // cat heredoc/herestring lower to echo (T1); other targets T2.
+  {
+    const inLines = lines(src);
+    const outLines: string[] = [];
+    for (let li = 0; li < inLines.length; li++) {
+      const line = inLines[li]!;
+      const hm = /^(\s*)cat\s+<<(-)?(['"]?)([A-Za-z_]\w*)\3\s*$/.exec(line);
+      const hs = /^(\s*)cat\s+<<<\s+(.+)$/.exec(line);
+      if (hm) {
+        const body: string[] = [];
+        li++;
+        while (li < inLines.length && inLines[li]!.trim() !== hm[4]) {
+          body.push(inLines[li]!);
+          li++;
+        }
+        losses.t1(`${lang}/heredoc`, "cat heredoc lowered to echo of its body");
+        const text = body.join("\n") + (body.length ? "\n" : "");
+        // base64 marker line: body newlines/$vars survive line parsing
+        outLines.push(hm[1] + `__heredoc_echo ${hm[3] ? "literal" : "expand"} ` +
+          Buffer.from(text, "utf8").toString("base64"));
+        continue;
+      }
+      if (hs) {
+        losses.t1(`${lang}/heredoc`, "cat herestring lowered to echo");
+        outLines.push(`${hs[1]}echo ${hs[2]}`);
+        continue;
+      }
+      if (/(^|\s)<<-?['"]?[A-Za-z_]/.test(line) && !line.includes("<<<"))
+        losses.t2(`${lang}/heredoc`,
+          "heredoc feeding a non-cat command is native-only in this subset");
+      outLines.push(line);
+    }
+    src = outLines.join("\n");
+  }
   const ls = lines(src).flatMap(shellSegments);
   const decls: Decl[] = [];
   const top: Stmt[] = [];
@@ -5685,7 +5908,7 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
         i++;
         out.push({ kind: "forEach", name: m[1]!,
           iter: { kind: "array", items: shellWords(m[2]!)
-            .map((w) => shellArgExpr(w, knownLocal)) },
+            .map((w) => shellArgExpr(w, knownLocal, lang, losses)) },
           body });
         continue;
       }
@@ -5745,23 +5968,95 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
         const words = shellWords(m[2]!.replace(/;\s*do$/, ""));
         out.push({ kind: "forEach", name: m[1]!,
           iter: { kind: "array",
-            items: words.map((w) => shellArgExpr(w, knownLocal)) },
+            items: words.map((w) => shellArgExpr(w, knownLocal, lang, losses)) },
           body });
         continue;
       }
-      if ((m = /^while\s+(.+?)(?:;\s*do)?\s*$/.exec(t))) {
+      if ((m = /^(while|until)\s+(.+?)(?:;\s*do)?\s*$/.exec(t))) {
         if (ls[i]?.trim() === "do") i++;
         const body = parseBlock([/^done\b/], knownLocal);
         i++;
-        out.push({ kind: "while",
-          cond: shellCond(m[1]!.replace(/;\s*do$/, "").trim(), lang,
-            knownLocal, losses),
-          body });
+        let cond = shellCond(m[2]!.replace(/;\s*do$/, "").trim(), lang,
+          knownLocal, losses);
+        if (m[1] === "until") {
+          losses.t1(`${lang}/until`, "until lowered to while with negated condition");
+          cond = { kind: "unary", op: "!", expr: cond };
+        }
+        out.push({ kind: "while", cond, body });
         continue;
       }
-      if (/^(case|select|until)\b/.test(t)) {
-        losses.t2(`${lang}/${t.split(/\s/)[0]}`,
-          `${t.split(/\s/)[0]} is native-only in this subset`);
+      if ((m = /^case\s+(.+?)\s+in\s*$/.exec(t))) {
+        const subject = shellArgExpr(
+          shellWords(m[1]!)[0] ?? m[1]!, knownLocal, lang, losses);
+        const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+        const patRe = /^\(?([\w*?'"|.\-/]+)\)\s*(.*)$/;
+        while (i < ls.length) {
+          const head = ls[i]!.trim();
+          if (!head || head === ";;") { i++; continue; }
+          if (/^esac\b/.test(head)) { i++; break; }
+          const pm = patRe.exec(head);
+          if (!pm) { i++; continue; }
+          i++;
+          if (pm[2] && pm[2] !== ";;") ls.splice(i, 0, pm[2]);
+          const body = parseBlock(
+            [/^esac\b/, /^\(?[\w*?'"|.\-/]+\)(\s|$)/], knownLocal);
+          const pats = pm[1]!.split("|").map((x) =>
+            x.replace(/^['"]|['"]$/g, ""));
+          const isDefault = pats.includes("*");
+          const values: Expr[] = [];
+          for (const pat of pats) {
+            if (pat === "*") continue;
+            if (/[*?\[]/.test(pat))
+              losses.t2(`${lang}/case-glob`,
+                `case glob pattern ${pat} is native-only in this subset`);
+            else values.push(/^-?\d+$/.test(pat)
+              ? { kind: "int", value: parseInt(pat, 10) }
+              : { kind: "string", value: pat });
+          }
+          cases.push({ values: isDefault ? null : values, body });
+        }
+        losses.t1(`${lang}/case`, "case/esac lowered to an if/else chain");
+        let chain: Stmt[] | undefined =
+          cases.find((c) => c.values === null)?.body;
+        for (let ci = cases.length - 1; ci >= 0; ci--) {
+          const c = cases[ci]!;
+          if (c.values === null) continue;
+          const cond: Expr = c.values.length ? c.values
+            .map((v): Expr => ({ kind: "binary", op: "==",
+              left: subject, right: v }))
+            .reduce((a, b): Expr => ({ kind: "binary", op: "||",
+              left: a, right: b }))
+            : { kind: "bool", value: false };
+          chain = [{ kind: "if", cond, then: c.body, else: chain }];
+        }
+        out.push(...(chain ?? []));
+        continue;
+      }
+      if ((m = /^__heredoc_echo (literal|expand) (\S+)$/.exec(t))) {
+        const text = Buffer.from(m[2]!, "base64").toString("utf8");
+        let arg: Expr;
+        if (m[1] === "literal") arg = { kind: "string", value: text };
+        else {
+          const parts: (string | Expr)[] = [];
+          const re = /\$\{?([A-Za-z_]\w*)\}?/g;
+          let last = 0, vm: RegExpExecArray | null;
+          while ((vm = re.exec(text))) {
+            if (vm.index > last) parts.push(text.slice(last, vm.index));
+            parts.push({ kind: "name", name: vm[1]! });
+            last = vm.index + vm[0].length;
+          }
+          if (last < text.length) parts.push(text.slice(last));
+          arg = parts.some((x) => typeof x !== "string")
+            ? { kind: "interp", parts } : { kind: "string", value: text };
+        }
+        out.push({ kind: "expr", expr: { kind: "call",
+          callee: { kind: "name", name: "print" }, args: [arg] } });
+        continue;
+      }
+      if (/^(select|trap|getopts|shift|read|coproc)\b/.test(t)) {
+        const kw = t.split(/\s/)[0]!;
+        losses.t2(`${lang}/${kw}`,
+          `${kw} is native-only in this subset`);
         out.push({ kind: "native", source: t, lang });
         continue;
       }
@@ -5780,13 +6075,36 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
             prefix === "integer")
           losses.t1(`${lang}/declare`,
             `${prefix} ${name} lowered to a plain variable; attributes are not modelled`);
-        if (rawValue.startsWith("(")) {
-          losses.t2(`${lang}/array`,
-            `array assignment ${name}=(...) is native-only in this subset`);
-          out.push({ kind: "native", source: t, lang });
+        // local x=1 y=2 / export A=1 B=2: queue the rest as its own line
+        const multi = /^(.+?)\s+([A-Za-z_]\w*\+?=.*)$/.exec(rawValue);
+        if (prefix && multi && !rawValue.startsWith("(") &&
+            !rawValue.includes("$(") && !rawValue.includes('"')) {
+          ls.splice(i, 0, `${prefix} ${multi[2]}`);
+          // fall through with only the first assignment
+          t = `${prefix} ${name}${m[3]}${multi[1]}`;
+          m = /^(export\s+|local\s+|readonly\s+|typeset\s+(?:-\w+\s+)?|integer\s+|declare\s+(?:-\w+\s+)?)?([A-Za-z_]\w*)(\+?=)(.*)$/.exec(t)!;
+        }
+        const rawNow = m[4]!.trim();
+        if (rawNow.startsWith("(")) {
+          if (lang === "posix-shell") {
+            losses.t2(`${lang}/array`,
+              `array assignment ${name}=(...) is native-only in POSIX sh`);
+            out.push({ kind: "native", source: t, lang });
+            continue;
+          }
+          const inner = rawNow.replace(/^\(|\)$/g, "").trim();
+          const items = inner ? shellWords(inner)
+            .map((w) => shellArgExpr(w, knownLocal, lang, losses)) : [];
+          const wasKnown = knownLocal.has(name);
+          knownLocal.add(name);
+          out.push(!wasKnown
+            ? { kind: "let", name, mutable: true,
+                init: { kind: "array", items } }
+            : { kind: "assign", target: { kind: "name", name }, op: "=",
+                value: { kind: "array", items } });
           continue;
         }
-        const value = shellValueExpr(rawValue, lang, knownLocal);
+        const value = shellValueExpr(rawNow, lang, knownLocal, losses);
         const isNew = !knownLocal.has(name);
         knownLocal.add(name);
         if (m[3] === "+=") {
@@ -5811,7 +6129,7 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
       if ((m = /^return(?:\s+(.*))?$/.exec(t))) {
         out.push({ kind: "return",
           ...(m[1] ? { value: shellArgExpr(shellWords(m[1])[0] ?? m[1],
-            knownLocal) } : {}) });
+            knownLocal, lang, losses) } : {}) });
         continue;
       }
       if (t === "break" || t === "continue") {
@@ -5830,38 +6148,99 @@ function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
 }
 function shellCond(src: string, lang: string, known: Set<string>,
   losses: Losses): Expr {
-  const inner = src.replace(/^\[\[?\s*/, "").replace(/\s*\]\]?$/, "")
+  const trimmed = src.trim();
+  // top-level && / || between tests/commands
+  for (const op of ["&&", "||"]) {
+    const idx = trimmed.indexOf(` ${op} `);
+    if (idx > 0)
+      return { kind: "binary", op,
+        left: shellCond(trimmed.slice(0, idx), lang, known, losses),
+        right: shellCond(trimmed.slice(idx + 4), lang, known, losses) };
+  }
+  if (trimmed.startsWith("! "))
+    return { kind: "unary", op: "!",
+      expr: shellCond(trimmed.slice(2), lang, known, losses) };
+  const inner = trimmed.replace(/^\[\[?\s*/, "").replace(/\s*\]\]?$/, "")
     .replace(/^test\s+/, "");
-  const m = /^(.+?)\s+(-eq|-ne|-lt|-le|-gt|-ge|=|!=)\s+(.+)$/.exec(inner);
-  if (m) {
+  let m: RegExpExecArray | null;
+  if ((m = /^(-z|-n)\s+(.+)$/.exec(inner)))
+    return { kind: "binary", op: m[1] === "-z" ? "==" : "!=",
+      left: shellArgExpr(shellWords(m[2]!)[0] ?? m[2]!, known, lang, losses),
+      right: { kind: "string", value: "" } };
+  if ((m = /^-([a-zA-Z])\s+(.+)$/.exec(inner))) {
+    losses.t2(`${lang}/file-test`,
+      `test -${m[1]} (file/variable state) is native-only in this subset`);
+    return shellArgExpr(shellWords(m[2]!)[0] ?? m[2]!, known, lang, losses);
+  }
+  if ((m = /^(.+?)\s+(-eq|-ne|-lt|-le|-gt|-ge|=|==|!=)\s+(.+)$/.exec(inner))) {
     const ops: Record<string, string> = { "-eq": "==", "-ne": "!=",
       "-lt": "<", "-le": "<=", "-gt": ">", "-ge": ">=", "=": "==",
-      "!=": "!=" };
-    return { kind: "binary", op: ops[m[2]!]!,
-      left: shellArgExpr(shellWords(m[1]!)[0] ?? m[1]!, known),
-      right: shellArgExpr(shellWords(m[3]!)[0] ?? m[3]!, known) };
-  }
-  if (/^-[a-z]\s+/.test(inner)) {
-    losses.t1(`${lang}/test-flag`,
-      `test flag condition [ ${inner} ] kept as a call`);
-    return { kind: "call", callee: { kind: "name", name: "test" },
-      args: shellWords(inner).map((w) => shellArgExpr(w, known)) };
+      "==": "==", "!=": "!=" };
+    const left = shellArgExpr(shellWords(m[1]!)[0] ?? m[1]!, known, lang, losses);
+    const rhsWord = shellWords(m[3]!)[0] ?? m[3]!;
+    // glob RHS in [[ == pat ]] / [ = pat ]
+    if (/[*?]/.test(rhsWord) && ["=", "==", "!="].includes(m[2]!)) {
+      const core = rhsWord.replace(/^\*/, "").replace(/\*$/, "");
+      const method = rhsWord.startsWith("*") && rhsWord.endsWith("*") &&
+          rhsWord.length > 1 ? "contains"
+        : rhsWord.endsWith("*") ? "startsWith"
+        : rhsWord.startsWith("*") ? "endsWith" : null;
+      if (method && !/[*?[\]]/.test(core)) {
+        losses.t1(`${lang}/glob-test`,
+          `glob test ${rhsWord} lowered to ${method}()`);
+        const pred: Expr = { kind: "call",
+          callee: { kind: "member", object: left, name: method },
+          args: [{ kind: "string", value: core }] };
+        return m[2] === "!=" ? { kind: "unary", op: "!", expr: pred } : pred;
+      }
+      losses.t2(`${lang}/glob-test`,
+        `glob pattern ${rhsWord} in test is native-only in this subset`);
+      return left;
+    }
+    return { kind: "binary", op: ops[m[2]!]!, left,
+      right: shellArgExpr(rhsWord, known, lang, losses) };
   }
   losses.t1(`${lang}/condition`,
     `command condition "${src}" kept as a call; exit status is the truth value`);
-  const words = shellWords(src);
+  const words = shellWords(trimmed);
   return { kind: "call",
     callee: { kind: "name", name: (words[0] ?? "true").replace(/-/g, "_") },
-    args: words.slice(1).map((w) => shellArgExpr(w, known)) };
+    args: words.slice(1).map((w) => shellArgExpr(w, known, lang, losses)) };
 }
+
 function emitPosixFamily(decls: Decl[], lang: string,
   losses: Losses): string {
   const out: string[] = [];
+  const condStr = (e: Expr): string => {
+    if (e.kind === "binary" && (e.op === "&&" || e.op === "||"))
+      return `${condStr(e.left)} ${e.op} ${condStr(e.right)}`;
+    if (e.kind === "unary" && e.op === "!")
+      return `! ${condStr(e.expr)}`;
+    if (e.kind === "binary" && e.right.kind === "string" &&
+        e.right.value === "" && ["==", "!="].includes(e.op))
+      return `[ ${e.op === "==" ? "-z" : "-n"} ${exprToShell(e.left, lang, losses)} ]`;
+    if (e.kind === "binary" &&
+        ["==", "!=", "<", "<=", ">", ">="].includes(e.op))
+      return `[ ${exprToShell(e.left, lang, losses)} ` +
+        `${{ "==": "=", "!=": "!=", "<": "-lt", "<=": "-le",
+           ">": "-gt", ">=": "-ge" }[e.op]} ` +
+        `${exprToShell(e.right, lang, losses)} ]`;
+    return exprToShell(e, lang, losses);
+  };
   const stmt = (s: Stmt, depth: number): string[] => {
     const pad = "  ".repeat(depth);
     switch (s.kind) {
       case "comment": return [`${pad}# ${s.text}`];
       case "let":
+        if (s.init?.kind === "array" && lang !== "oil") {
+          if (lang === "posix-shell") {
+            losses.t2(`${lang}/array`,
+              "array literal has no POSIX sh form");
+            return [`${pad}# slop T2 array`];
+          }
+          return [`${pad}${s.name}=(${s.init.items
+            .map((x) => exprToShell(x, lang, losses)).join(" ")})`];
+        }
         if (lang !== "oil" && !s.mutable)
           losses.t1(`${lang}/readonly`,
             `const ${s.name} emitted as a plain assignment; ${lang} readonly is not enforced here`);
@@ -5910,12 +6289,7 @@ function emitPosixFamily(decls: Decl[], lang: string,
               : []),
             `${pad}}`];
         }
-        const cond = s.cond.kind === "binary"
-          ? `[ ${exprToShell(s.cond.left, lang, losses)} ` +
-            `${{ "==": "=", "!=": "!=", "<": "-lt", "<=": "-le",
-               ">": "-gt", ">=": "-ge" }[s.cond.op] ?? "="} ` +
-            `${exprToShell(s.cond.right, lang, losses)} ]`
-          : exprToShell(s.cond, lang, losses);
+        const cond = condStr(s.cond);
         return [`${pad}if ${cond}; then`,
           ...s.then.flatMap((x) => stmt(x, depth + 1)),
           ...(s.else?.length
@@ -5927,7 +6301,7 @@ function emitPosixFamily(decls: Decl[], lang: string,
         if (lang === "oil" && s.cond.kind === "binary")
           return [`${pad}while (${s.cond.left.kind === "name" ? s.cond.left.name : exprToShell(s.cond.left, lang, losses, true)} ${s.cond.op} ${exprToShell(s.cond.right, lang, losses, true).replace(/^\$/, "")}) {`,
             ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}}`];
-        return [`${pad}while ${exprToShell(s.cond, lang, losses)}; do`,
+        return [`${pad}while ${condStr(s.cond)}; do`,
           ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}done`];
       // (binary conds render as [ a -lt b ] via exprToShell)
       case "forEach": {
@@ -6199,12 +6573,60 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
     const decls: Decl[] = [];
     const top: Stmt[] = [];
     const known = new Set<string>();
-    for (const raw of lines(src)) {
-      const t = raw.trim().replace(/^@/, "");
-      if (!t) continue;
+    const allLines = lines(src);
+    let bi = 0;
+    // %VAR% / %VAR:~off,len% / %VAR:a=b% / %1 value forms
+    const batchValue = (text: string): Expr => {
+      let m: RegExpExecArray | null;
+      if ((m = /^%([A-Za-z_]\w*):~(-?\d+)(?:,(-?\d+))?%$/.exec(text))) {
+        losses.t1("batch/substring", "%VAR:~off,len% lowered to slice()");
+        const off = parseInt(m[2]!, 10);
+        return { kind: "call", callee: { kind: "name", name: "slice" },
+          args: [{ kind: "name", name: m[1]! }, { kind: "int", value: off },
+            m[3] !== undefined
+              ? { kind: "int", value: off + parseInt(m[3], 10) }
+              : { kind: "null" }] };
+      }
+      if ((m = /^%([A-Za-z_]\w*):([^=]+)=([^%]*)%$/.exec(text))) {
+        losses.t1("batch/replace", "%VAR:a=b% lowered to replaceAll()");
+        return { kind: "call",
+          callee: { kind: "member", object: { kind: "name", name: m[1]! },
+            name: "replaceAll" },
+          args: [{ kind: "string", value: m[2]! },
+            { kind: "string", value: m[3]! }] };
+      }
+      if ((m = /^%([A-Za-z_]\w*)%$/.exec(text)))
+        return { kind: "name", name: m[1]! };
+      if ((m = /^%([1-9])$/.exec(text)))
+        return { kind: "name", name: `arg${m[1]}` };
+      if (text.includes("%")) {
+        const parts: (string | Expr)[] = [];
+        const re = /%([A-Za-z_]\w*)%|%([1-9])/g;
+        let last = 0, vm: RegExpExecArray | null;
+        while ((vm = re.exec(text))) {
+          if (vm.index > last) parts.push(text.slice(last, vm.index));
+          parts.push({ kind: "name",
+            name: vm[1] ?? `arg${vm[2]}` });
+          last = vm.index + vm[0].length;
+        }
+        if (last < text.length) parts.push(text.slice(last));
+        if (parts.length === 1 && typeof parts[0] !== "string")
+          return parts[0]!;
+        return { kind: "interp", parts };
+      }
+      return { kind: "string", value: text };
+    };
+    const parseBatch = (inBlock: boolean): Stmt[] => {
+      const out: Stmt[] = [];
+      while (bi < allLines.length) {
+        const t = allLines[bi]!.trim().replace(/^@/, "");
+        if (inBlock && (t === ")" || /^\)\s*else\s*\($/i.test(t)))
+          return out;
+        bi++;
+        if (!t) continue;
       let m: RegExpExecArray | null;
       if (/^rem\b/i.test(t)) {
-        top.push({ kind: "comment", text: t.replace(/^rem\s*/i, "") });
+        out.push({ kind: "comment", text: t.replace(/^rem\s*/i, "") });
         continue;
       }
       if (/^echo\s+off$/i.test(t) || /^echo\s+on$/i.test(t)) {
@@ -6220,17 +6642,17 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
           try { value = shellArithExpr(m[4]!.trim()); }
           catch {
             losses.t2("batch/set-a", `set /a expression outside subset: ${m[4]}`);
-            top.push({ kind: "native", source: t, lang: "batch" });
+            out.push({ kind: "native", source: t, lang: "batch" });
             continue;
           }
-        } else value = { kind: "string", value: m[4]! };
+        } else value = batchValue(m[4]!);
         if (m[3] !== "=") {
-          top.push({ kind: "assign", target: { kind: "name", name: m[2]! },
+          out.push({ kind: "assign", target: { kind: "name", name: m[2]! },
             op: m[3]!, value });
           continue;
         }
         m = [m[0], m[2]!, m[4]!] as unknown as RegExpExecArray;
-        top.push(isNew
+        out.push(isNew
           ? { kind: "let", name: m[1]!, mutable: true, init: value }
           : { kind: "assign", target: { kind: "name", name: m[1]! },
               op: "=", value });
@@ -6239,16 +6661,25 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
       if (/^(goto|call\s+:|:)/i.test(t)) {
         losses.t2("batch/goto",
           "goto/labels are unstructured control flow; refused");
-        top.push({ kind: "native", source: t, lang: "batch" });
+        out.push({ kind: "native", source: t, lang: "batch" });
         continue;
       }
       if ((m = /^for\s+(\/L\s+)?%%([A-Za-z])\s+in\s+\(([^)]*)\)\s+do\s+(.+)$/i.exec(t))) {
         const varName = m[2]!;
         const bodySrc = m[4]!.replace(new RegExp(`%%${varName}`, "g"),
           `%${varName}%`);
-        const body: Stmt[] = [];
-        const echoM = /^echo(?:\s+(.*))?$/i.exec(bodySrc);
-        if (echoM) {
+        let body: Stmt[] = [];
+        if (bodySrc.trim() === "(") {
+          body = parseBatch(true);
+          bi++; // closing )
+          // loop variable references were %%f; rewrite %f% names already
+          // handled because echo interp reads %f% as name f
+        }
+        const isBlock = bodySrc.trim() === "(";
+        const echoM = isBlock ? null : /^echo(?:\s+(.*))?$/i.exec(bodySrc);
+        if (isBlock) {
+          // body already parsed above
+        } else if (echoM) {
           const text = echoM[1] ?? "";
           const parts: (string | Expr)[] = [];
           const re = /%([A-Za-z_]\w*)%/g;
@@ -6274,16 +6705,16 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
           const nums = m[3]!.split(",").map((x) => parseInt(x.trim(), 10));
           if (nums.length === 3 && nums.every((n) => Number.isFinite(n)) &&
               nums[1] === 1)
-            top.push({ kind: "forRange", name: varName,
+            out.push({ kind: "forRange", name: varName,
               from: { kind: "int", value: nums[0]! },
               to: { kind: "int", value: nums[2]! }, inclusive: true, body });
           else {
             losses.t2("batch/for",
               `for /L range (${m[3]}) with step != 1 not in subset`);
-            top.push({ kind: "native", source: t, lang: "batch" });
+            out.push({ kind: "native", source: t, lang: "batch" });
           }
         } else {
-          top.push({ kind: "forEach", name: varName,
+          out.push({ kind: "forEach", name: varName,
             iter: { kind: "array", items: m[3]!.trim().split(/\s+/)
               .filter(Boolean)
               .map((w) => ({ kind: "string", value: w } as Expr)) },
@@ -6291,44 +6722,97 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
         }
         continue;
       }
-      if ((m = /^if\s+(?:not\s+)?"?%?([A-Za-z_]\w*)%?"?\s+(EQU|NEQ|LSS|LEQ|GTR|GEQ|==)\s+"?([^"\s]+)"?\s+(.+)$/i.exec(t))) {
+      if ((m = /^if\s+(not\s+)?(defined|exist|errorlevel)\s+(\S+)(?:\s+(.+))?$/i.exec(t))) {
+        const neg = !!m[1];
+        const kind = m[2]!.toLowerCase();
+        if (kind !== "defined") {
+          losses.t2(`batch/${kind}`,
+            `if ${kind} (filesystem/exit-code state) is native-only in this subset`);
+          out.push({ kind: "native", source: t, lang: "batch" });
+          continue;
+        }
+        losses.t1("batch/defined", "if defined lowered to a null check");
+        let cond: Expr = { kind: "binary", op: "!=",
+          left: { kind: "name", name: m[3]! }, right: { kind: "null" } };
+        if (neg) cond = { kind: "unary", op: "!", expr: cond };
+        const inner = (m[4] ?? "").trim();
+        let body: Stmt[];
+        let elseBody: Stmt[] | undefined;
+        if (inner === "(") {
+          body = parseBatch(true);
+          const stop = allLines[bi]?.trim() ?? "";
+          bi++;
+          if (/^\)\s*else\s*\($/i.test(stop)) {
+            elseBody = parseBatch(true);
+            bi++;
+          }
+        } else {
+          const echoM = /^echo(?:\s+(.*))?$/i.exec(inner);
+          body = echoM
+            ? [{ kind: "expr", expr: { kind: "call",
+                callee: { kind: "name", name: "print" },
+                args: echoM[1] ? [batchValue(echoM[1])] : [] } }]
+            : [shellCommandStmt(inner, "batch", known, losses)]
+                .filter((x): x is Stmt => x !== null);
+        }
+        out.push({ kind: "if", cond, then: body,
+          ...(elseBody?.length ? { else: elseBody } : {}) });
+        continue;
+      }
+      if ((m = /^if\s+(?:not\s+)?"?%?([A-Za-z_]\w*)%?"?\s*(EQU|NEQ|LSS|LEQ|GTR|GEQ|==)\s*"?([^"\s]+)"?\s+(.+)$/i.exec(t))) {
         const ops: Record<string, string> = { EQU: "==", NEQ: "!=", LSS: "<",
           LEQ: "<=", GTR: ">", GEQ: ">=", "==": "==" };
         const neg = /^if\s+not\b/i.test(t);
         let cond: Expr = { kind: "binary", op: ops[m[2]!.toUpperCase()]!,
           left: { kind: "name", name: m[1]! },
           right: /^-?\d+$/.test(m[3]!) ? { kind: "int", value: parseInt(m[3]!, 10) }
-            : { kind: "string", value: m[3]!.replace(/^%|%$/g, "") } };
+            : /^%[A-Za-z_]\w*%$/.test(m[3]!)
+              ? { kind: "name", name: m[3]!.slice(1, -1) }
+            : { kind: "string", value: m[3]! } };
         if (neg) cond = { kind: "unary", op: "!", expr: cond };
         const inner = m[4]!.trim();
-        const echoM = /^echo(?:\s+(.*))?$/i.exec(inner);
-        const body: Stmt[] = echoM
-          ? [{ kind: "expr", expr: { kind: "call",
-              callee: { kind: "name", name: "print" },
-              args: echoM[1] ? [{ kind: "string", value: echoM[1] }] : [] } }]
-          : [shellCommandStmt(inner, "batch", known, losses)]
-              .filter((x): x is Stmt => x !== null);
-        top.push({ kind: "if", cond, then: body });
+        let body: Stmt[];
+        let elseBody: Stmt[] | undefined;
+        if (inner === "(") {
+          body = parseBatch(true);
+          const stop = allLines[bi]?.trim() ?? "";
+          bi++;
+          if (/^\)\s*else\s*\($/i.test(stop)) {
+            elseBody = parseBatch(true);
+            bi++;
+          }
+        } else {
+          const echoM = /^echo(?:\s+(.*))?$/i.exec(inner);
+          body = echoM
+            ? [{ kind: "expr", expr: { kind: "call",
+                callee: { kind: "name", name: "print" },
+                args: echoM[1] ? [batchValue(echoM[1])] : [] } }]
+            : [shellCommandStmt(inner, "batch", known, losses)]
+                .filter((x): x is Stmt => x !== null);
+        }
+        out.push({ kind: "if", cond, then: body,
+          ...(elseBody?.length ? { else: elseBody } : {}) });
         continue;
       }
       if (/^if\b/i.test(t) || /^for\b/i.test(t)) {
         losses.t2(`batch/${t.split(/\s/)[0]!.toLowerCase()}`,
           `${t.split(/\s/)[0]} blocks are native-only in this subset`);
-        top.push({ kind: "native", source: t, lang: "batch" });
+        out.push({ kind: "native", source: t, lang: "batch" });
         continue;
       }
       if ((m = /^echo(?:\s+(.*))?$/i.exec(t))) {
         const text = m[1] ?? "";
         const parts: (string | Expr)[] = [];
-        const re = /%([A-Za-z_]\w*)%/g;
+        const re = /%%([A-Za-z])|%([A-Za-z_]\w*)%|%([1-9])/g;
         let last = 0, vm: RegExpExecArray | null;
         while ((vm = re.exec(text))) {
           if (vm.index > last) parts.push(text.slice(last, vm.index));
-          parts.push({ kind: "name", name: vm[1]! });
+          parts.push({ kind: "name",
+            name: vm[1] ?? vm[2] ?? `arg${vm[3]}` });
           last = vm.index + vm[0].length;
         }
         if (last < text.length) parts.push(text.slice(last));
-        top.push({ kind: "expr", expr: { kind: "call",
+        out.push({ kind: "expr", expr: { kind: "call",
           callee: { kind: "name", name: "print" },
           args: parts.length === 1 && typeof parts[0] === "string"
             ? [{ kind: "string", value: parts[0] }]
@@ -6336,14 +6820,17 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
         continue;
       }
       if ((m = /^exit(?:\s+\/b)?(?:\s+(\d+))?$/i.exec(t))) {
-        top.push({ kind: "return",
+        out.push({ kind: "return",
           ...(m[1] ? { value: { kind: "int", value: parseInt(m[1], 10) } as Expr } : {}) });
         continue;
       }
       const stmt = shellCommandStmt(t.replace(/^call\s+/i, ""),
         "batch", known, losses);
-      if (stmt) top.push(stmt);
-    }
+      if (stmt) out.push(stmt);
+      }
+      return out;
+    };
+    top.push(...parseBatch(false));
     if (top.length)
       decls.push({ kind: "fn", name: "main", params: [], body: top });
     return decls;
@@ -6376,7 +6863,24 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
             "binary expression has no batch value form (set /a needed)");
           return "";
         }
-        case "call": case "unary": case "ternary":
+        case "call": {
+          if (e.callee.kind === "name" && e.callee.name === "slice" &&
+              e.args[0]?.kind === "name" && e.args[1]?.kind === "int") {
+            const to = e.args[2];
+            return to?.kind === "int"
+              ? `%${e.args[0].name}:~${e.args[1].value},${to.value - e.args[1].value}%`
+              : `%${e.args[0].name}:~${e.args[1].value}%`;
+          }
+          if (e.callee.kind === "member" &&
+              ["replaceAll", "replace"].includes(e.callee.name) &&
+              e.callee.object.kind === "name" &&
+              e.args[0]?.kind === "string" && e.args[1]?.kind === "string")
+            return `%${e.callee.object.name}:${e.args[0].value}=${e.args[1].value}%`;
+          losses.t2("batch/expr",
+            "call expression has no batch value form (set /a / call capture needed)");
+          return "";
+        }
+        case "unary": case "ternary":
           losses.t2("batch/expr",
             `${e.kind} expression has no batch value form (set /a / call capture needed)`);
           return "";
@@ -6409,16 +6913,33 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
             losses.t1("batch/for-range",
               "exclusive range end bridged as inclusive (non-literal end)");
           return [`for /L %%${s.name[0]} in (${arg(s.from)},1,${to}) do (`,
-            ...s.body.flatMap(stmt).map((l) => "  " + l), ")"];
+            ...s.body.flatMap(stmt).map((l) => "  " +
+              l.replaceAll(`%${s.name}%`, `%%${s.name[0]}`)), ")"];
         }
         case "forEach": {
           const items = s.iter.kind === "array"
             ? s.iter.items.map(arg).join(" ") : arg(s.iter);
           return [`for %%${s.name[0]} in (${items}) do (`,
-            ...s.body.flatMap(stmt).map((l) => "  " + l), ")"];
+            ...s.body.flatMap(stmt).map((l) => "  " +
+              l.replaceAll(`%${s.name}%`, `%%${s.name[0]}`)), ")"];
         }
         case "if": {
           const c = s.cond;
+          const definedName = c.kind === "binary" && c.op === "!=" &&
+              c.left.kind === "name" && c.right.kind === "null"
+            ? c.left.name
+            : c.kind === "unary" && c.expr.kind === "binary" &&
+              c.expr.op === "!=" && c.expr.left.kind === "name" &&
+              c.expr.right.kind === "null" ? null : undefined;
+          if (definedName !== undefined) {
+            const cond = definedName
+              ? `if defined ${definedName} (`
+              : `if not defined ${(c as { expr: { left: { name: string } } }).expr.left.name} (`;
+            return [cond, ...s.then.flatMap(stmt).map((l) => "  " + l),
+              ...(s.else?.length
+                ? [") else (", ...s.else.flatMap(stmt).map((l) => "  " + l)]
+                : []), ")"];
+          }
           if (c.kind === "binary" && (c.op === "==" || c.op === "!=")) {
             const cond = `if ${c.op === "!=" ? "not " : ""}` +
               `"${arg(c.left)}"=="${arg(c.right)}" (`;
@@ -6497,11 +7018,64 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
     const decls: Decl[] = [];
     const known = new Set<string>();
     let i = 0;
+    // [llength $xs] / [lindex $xs 0] / [string toupper $s] / [list a b]
+    const bracketExpr = (inner: string): Expr | null => {
+      const words = shellWords(inner.trim());
+      const argOf = (w: string | undefined): Expr =>
+        shellArgExpr(w ?? "", known, "expect", losses);
+      if (words[0] === "llength" && words[1]) {
+        losses.t1("expect/list", "llength lowered to len()");
+        return { kind: "call", callee: { kind: "name", name: "len" },
+          args: [argOf(words[1])] };
+      }
+      if (words[0] === "lindex" && words[1] && words[2]) {
+        if (words[2] === "end") {
+          losses.t2("expect/list", "lindex end is native-only in this subset");
+          return argOf(words[1]);
+        }
+        losses.t1("expect/list", "lindex lowered to index access");
+        return { kind: "index", object: argOf(words[1]),
+          index: argOf(words[2]) };
+      }
+      if (words[0] === "list") {
+        losses.t1("expect/list", "[list ...] lowered to an array");
+        return { kind: "array", items: words.slice(1).map(argOf) };
+      }
+      if (words[0] === "string" && words[1]) {
+        const sub = words[1];
+        if (sub === "length" && words[2])
+          return { kind: "call", callee: { kind: "name", name: "len" },
+            args: [argOf(words[2])] };
+        if ((sub === "toupper" || sub === "tolower" || sub === "trim") &&
+            words[2]) {
+          losses.t1("expect/string", `string ${sub} lowered to a method call`);
+          return { kind: "call",
+            callee: { kind: "member", object: argOf(words[2]),
+              name: sub === "toupper" ? "upper"
+                : sub === "tolower" ? "lower" : "trim" }, args: [] };
+        }
+        if (sub === "range" && words[2] && words[3] && words[4] &&
+            /^\d+$/.test(words[3]) && /^\d+$/.test(words[4])) {
+          losses.t1("expect/string",
+            "string range (inclusive end) lowered to slice()");
+          return { kind: "call", callee: { kind: "name", name: "slice" },
+            args: [argOf(words[2]),
+              { kind: "int", value: parseInt(words[3], 10) },
+              { kind: "int", value: parseInt(words[4], 10) + 1 }] };
+        }
+        losses.t2("expect/string",
+          `string ${sub} is native-only in this subset`);
+        return argOf(words[2]);
+      }
+      return null;
+    };
     const parseBlock = (stopBrace: boolean): Stmt[] => {
       const out: Stmt[] = [];
       while (i < ls.length) {
         const t = ls[i]!.trim();
-        if (stopBrace && t === "}") { i++; return out; }
+        if (stopBrace && (t === "}" || /^\}\s+\w+$/.test(t))) {
+          i++; return out;
+        }
         i++;
         if (!t || t.startsWith("#")) {
           if (t.startsWith("#") && !t.startsWith("#!"))
@@ -6518,10 +7092,21 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           continue;
         }
         if ((m = /^set\s+(\w+)\s+(.+)$/.exec(t))) {
-          const exprM = /^\[expr\s+\{(.+)\}\]$/.exec(m[2]!.trim());
+          const rawVal = m[2]!.trim();
+          const exprM = /^\[expr\s+\{(.+)\}\]$/.exec(rawVal);
+          const bracketM = /^\[(.+)\]$/.exec(rawVal);
+          const listM = /^\{([^{}]*)\}$/.exec(rawVal);
           const value = exprM
             ? shellArithExpr(exprM[1]!.replace(/\$/g, ""))
-            : shellArgExpr(shellWords(m[2]!.trim())[0] ?? m[2]!.trim(), known);
+            : bracketM && bracketExpr(bracketM[1]!)
+              ? bracketExpr(bracketM[1]!)!
+            : listM && listM[1]!.trim().split(/\s+/).length > 1
+              ? (losses.t1("expect/list",
+                  "braced word list lowered to an array (Tcl lists are strings)"),
+                { kind: "array", items: shellWords(listM[1]!)
+                  .map((w) => shellArgExpr(w, known, "expect", losses)) } as Expr)
+            : shellArgExpr(shellWords(rawVal)[0] ?? rawVal, known,
+                "expect", losses);
           const isNew = !known.has(m[1]!);
           known.add(m[1]!);
           out.push(isNew
@@ -6533,6 +7118,14 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
         if ((m = /^(spawn|send|expect|puts|interact|close|wait|exp_continue)\b\s*(.*)$/.exec(t))) {
           const cmd = m[1]!;
           const rest = m[2]!.trim();
+          const bracketOnly = /^\[(.+)\]$/.exec(rest);
+          const bracketVal = bracketOnly ? bracketExpr(bracketOnly[1]!) : null;
+          if (bracketVal) {
+            out.push({ kind: "expr", expr: { kind: "call",
+              callee: { kind: "name", name: cmd === "puts" ? "print" : cmd },
+              args: [bracketVal] } });
+            continue;
+          }
           if (/\[/.test(rest))
             losses.t1("expect/substitution",
               `Tcl command substitution in ${cmd} kept verbatim`);
@@ -6561,6 +7154,108 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
             callee: { kind: "name",
               name: cmd === "puts" ? "print" : cmd },
             args } });
+          continue;
+        }
+        if ((m = /^append\s+(\w+)\s+(.+)$/.exec(t))) {
+          known.add(m[1]!);
+          losses.t1("expect/append", "append lowered to +=");
+          out.push({ kind: "assign",
+            target: { kind: "name", name: m[1]! }, op: "+=",
+            value: shellArgExpr(shellWords(m[2]!.trim())[0] ?? m[2]!.trim(),
+              known, "expect", losses) });
+          continue;
+        }
+        if ((m = /^lappend\s+(\w+)\s+(.+)$/.exec(t))) {
+          known.add(m[1]!);
+          losses.t1("expect/list", "lappend lowered to append()");
+          out.push({ kind: "expr", expr: { kind: "call",
+            callee: { kind: "member",
+              object: { kind: "name", name: m[1]! }, name: "append" },
+            args: [shellArgExpr(shellWords(m[2]!.trim())[0] ?? m[2]!.trim(),
+              known, "expect", losses)] } });
+          continue;
+        }
+        if ((m = /^switch\s+(?:--\s+)?\$?(\w+)\s*\{\s*$/.exec(t)) ||
+            (m = /^switch\s+(?:--\s+)?\$?(\w+)\s*\{(.+)\}\s*$/.exec(t))) {
+          const subject: Expr = { kind: "name", name: m[1]! };
+          const armLines: string[] = [];
+          if (m[2]) {
+            // one-line: hello { puts hi } default { puts other }
+            const re = /(\S+)\s*\{([^{}]*)\}/g;
+            let am: RegExpExecArray | null;
+            while ((am = re.exec(m[2])))
+              armLines.push(`${am[1]} {`, am[2]!.trim(), "}");
+          } else {
+            while (i < ls.length && ls[i]!.trim() !== "}")
+              armLines.push(ls[i++]!);
+            i++; // closing }
+          }
+          const cases: { value: Expr | null; body: Stmt[] }[] = [];
+          let ai = 0;
+          while (ai < armLines.length) {
+            const head = armLines[ai]!.trim();
+            ai++;
+            if (!head) continue;
+            const hm = /^(\S+)\s*\{\s*(.*)$/.exec(head);
+            if (!hm) continue;
+            const bodyLines: string[] = [];
+            if (hm[2] && hm[2] !== "}") bodyLines.push(hm[2].replace(/\}$/, ""));
+            else {
+              while (ai < armLines.length && armLines[ai]!.trim() !== "}")
+                bodyLines.push(armLines[ai++]!);
+              ai++;
+            }
+            const saved = ls.splice(0, ls.length);
+            const savedI = i;
+            ls.splice(0, ls.length, ...bodyLines);
+            i = 0;
+            const body = parseBlock(false);
+            ls.splice(0, ls.length, ...saved);
+            i = savedI;
+            const pat = hm[1]!.replace(/^['"]|['"]$/g, "");
+            if (/[*?\[]/.test(pat) && pat !== "default")
+              losses.t2("expect/switch-glob",
+                `switch glob pattern ${pat} is native-only in this subset`);
+            cases.push({
+              value: pat === "default" ? null
+                : { kind: "string", value: pat }, body });
+          }
+          losses.t1("expect/switch",
+            "switch lowered to an if/else chain (exact matching)");
+          let chain: Stmt[] | undefined =
+            cases.find((c) => c.value === null)?.body;
+          for (let ci = cases.length - 1; ci >= 0; ci--) {
+            const c = cases[ci]!;
+            if (c.value === null) continue;
+            chain = [{ kind: "if",
+              cond: { kind: "binary", op: "==", left: subject,
+                right: c.value },
+              then: c.body, else: chain }];
+          }
+          out.push(...(chain ?? []));
+          continue;
+        }
+        if ((m = /^catch\s*\{\s*$/.exec(t)) ||
+            (m = /^catch\s*\{([^{}]*)\}\s*(\w+)?\s*$/.exec(t))) {
+          let body: Stmt[];
+          let catchName: string | undefined;
+          if (m[1] !== undefined && t.includes("}")) {
+            catchName = m[2];
+            const saved = ls.splice(0, ls.length);
+            const savedI = i;
+            ls.splice(0, ls.length, m[1]);
+            i = 0;
+            body = parseBlock(false);
+            ls.splice(0, ls.length, ...saved);
+            i = savedI;
+          } else {
+            body = parseBlock(true);
+            const tail = ls[i - 1]?.trim() ?? "";
+            catchName = /^\}\s*(\w+)$/.exec(tail)?.[1];
+          }
+          losses.t1("expect/catch", "catch lowered to try/catch");
+          out.push({ kind: "try", body, catchName,
+            catchBody: [] });
           continue;
         }
         // Tcl control flow: foreach f {a b} { }, if {cond} { } else { },
@@ -6681,10 +7376,29 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
         case "ternary":
           return `[expr {${arg(e.cond)} ? ${arg(e.then)} : ${arg(e.else)}}]`;
         case "call": {
+          if (e.callee.kind === "member") {
+            const obj = arg(e.callee.object);
+            const method = e.callee.name;
+            if (method === "upper") return `[string toupper ${obj}]`;
+            if (method === "lower") return `[string tolower ${obj}]`;
+            if (method === "trim") return `[string trim ${obj}]`;
+            losses.t2("expect/expr",
+              `method ${method} has no Expect form in this subset`);
+            return '""';
+          }
+          if (e.callee.kind === "name" && e.callee.name === "len" &&
+              e.args[0])
+            return `[llength ${arg(e.args[0])}]`;
+          if (e.callee.kind === "name" && e.callee.name === "slice" &&
+              e.args[0] && e.args[1]?.kind === "int" &&
+              e.args[2]?.kind === "int")
+            return `[string range ${arg(e.args[0])} ${e.args[1].value} ${e.args[2].value - 1}]`;
           const callee = e.callee.kind === "name" ? e.callee.name : "cmd";
           return `[${callee === "print" ? "puts" : callee}` +
             (e.args.length ? " " + e.args.map(arg).join(" ") : "") + "]";
         }
+        case "index":
+          return `[lindex ${arg(e.object)} ${arg(e.index)}]`;
         case "array": return `[list ${e.items.map(arg).join(" ")}]`;
         default:
           losses.t2("expect/expr", `${e.kind} expression has no Expect form`);
@@ -6702,6 +7416,14 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           if (s.kind === "assign" && s.op === "+=" &&
               value?.kind === "int")
             return [`${pad}incr ${name}${value.value === 1 ? "" : " " + value.value}`];
+          if (s.kind === "assign" && s.op === "+=" && value &&
+              (value.kind === "string" || value.kind === "name" ||
+               value.kind === "interp"))
+            return [`${pad}append ${name} ${arg(value)}`];
+          if (value?.kind === "array")
+            return [`${pad}set ${name} {${value.items
+              .map((x) => x.kind === "string" ? x.value : arg(x))
+              .join(" ")}}`];
           if (s.kind === "assign" && s.op !== "=")
             return [`${pad}set ${name} [expr {$${name} ${s.op[0]} ${value ? arg(value) : "0"}}]`];
           return [`${pad}set ${name} ${value ? arg(value) : '""'}`];
@@ -6713,6 +7435,11 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           if (e.kind === "call" && e.callee.kind === "name" &&
               (e.callee.name === "main" || e.callee.name === "_main"))
             return []; // main body inlined at top level
+          if (e.kind === "call" && e.callee.kind === "member" &&
+              e.callee.name === "append" &&
+              e.callee.object.kind === "name")
+            return [`${pad}lappend ${e.callee.object.name} ` +
+              `${e.args.map(arg).join(" ")}`];
           if (e.kind === "call" && e.callee.kind === "name") {
             const name = e.callee.name === "print" ? "puts" : e.callee.name;
             return [`${pad}${name}` +

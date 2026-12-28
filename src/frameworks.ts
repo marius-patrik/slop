@@ -757,6 +757,26 @@ function defineGroup(category: string, declared: Member[], notes: ConceptNotes =
       throw new Error(`framework category "${category}": member "${m.name}" listed twice`);
     seen.add(m.name);
   }
+  // MEGACOOK7 table-authoring guards, same fail-at-load rule: a category
+  // of <2 derives no pairs, a member with no imports/concepts derives
+  // fake pairs, a duplicated synonym is a dead entry, and a note keyed
+  // by a concept no member declares (typo) would never surface — the
+  // semantic-gap disclosure would silently not happen.
+  if (declared.length < 2)
+    throw new Error(`framework category "${category}": needs at least 2 members to derive pairs`);
+  const knownConcepts = new Set<string>();
+  for (const m of declared) {
+    if (m.imports.some((i) => !i))
+      throw new Error(`framework category "${category}": member "${m.name}" has an empty import source`);
+    for (const [concept, v] of Object.entries(m.concepts)) {
+      knownConcepts.add(concept);
+      const names = Array.isArray(v) ? v : [v];
+      if (!names.length || names.some((n) => !n))
+        throw new Error(`framework category "${category}": ${m.name} concept "${concept}" has an empty name`);
+      if (new Set(names).size !== names.length)
+        throw new Error(`framework alias collision ${m.name}: concept "${concept}" lists a synonym twice`);
+    }
+  }
   FRAMEWORK_GROUPS[category] = declared.map((m) => m.name);
   // A member in two categories (cypress/playwright: testing + e2e)
   // keeps its earlier concept table; later declarations extend it.
@@ -771,6 +791,21 @@ function defineGroup(category: string, declared: Member[], notes: ConceptNotes =
     memberDefs.set(m.name, merged);
     return merged;
   });
+  // Merged view: a member re-declared in a second category may rely on
+  // its earlier imports/concepts, so emptiness is judged after merging.
+  for (const m of members) {
+    if (!m.imports.length)
+      throw new Error(`framework category "${category}": member "${m.name}" has no import sources`);
+    if (!Object.keys(m.concepts).length)
+      throw new Error(`framework category "${category}": member "${m.name}" declares no concepts`);
+    for (const concept of Object.keys(m.concepts)) knownConcepts.add(concept);
+  }
+  for (const [concept, note] of Object.entries(notes)) {
+    if (!knownConcepts.has(concept))
+      throw new Error(`framework category "${category}": note for unknown concept "${concept}" would never surface`);
+    if (!/^T[12] /.test(note))
+      throw new Error(`framework category "${category}": note for "${concept}" lacks T1/T2 prefix`);
+  }
   for (const m of members) {
     if (fw.has(`fw/${m.name}`)) continue;
     if (!m.lang) throw new Error(`framework member ${m.name}: new base preset needs a lang`);
@@ -3569,4 +3604,642 @@ defineGroup("image", [
   rotate: "T1 image rotate: EXIF auto-rotation, background fill and angle direction differ per library",
   crop: "T1 image crop/extract: coordinate origin, box vs region-object argument shape, bounds checking and pre/post-resize ordering differ per library",
   convert: "T1 image convert: colour-mode vocabulary and palette handling differ per library",
+});
+
+// ---- MEGACOOK7: templating / llm / vectordb / messaging / editor /
+// spreadsheet / hashing ----
+// Same honesty rules: alias-level only, every rename T1, concepts with
+// no counterpart stay verbatim + fw/alias-unmapped, notes classify the
+// semantic gap T1 (bridged, review) vs T2 (manual rewrite). Every
+// concept in these tables carries a note, so every derived alias and
+// every unmapped concept name surfaces its gap. Deliberate gaps stay
+// unmapped: handlebars has no render (a compiled template is called),
+// jinja2/twig autoescaping is environment config not an escape call,
+// vercelai has no client class, hashlib digests are not password
+// hashes, monaco has no document model name in this table.
+
+// Templating. Syntax (delimiters, whitespace control, inheritance,
+// filters) is T2 apart and never rewritten; only render/compile,
+// environment/loader, escape, helper/filter registration and cache
+// names map. ejs/pug/mustache/nunjucks render a string directly,
+// jinja2/twig render through an environment, erb/liquidjs through an
+// instance, handlebars only compiles.
+defineGroup("templating", [
+  M("ejs", "typescript", ["ejs"], {
+    render: "render", compile: "compile", renderFile: "renderFile",
+    escape: "escapeXML", clearCache: "clearCache",
+  }),
+  M("pug", "typescript", ["pug"], {
+    render: "render", compile: "compile", renderFile: "renderFile",
+    compileFile: "compileFile", precompile: "compileClient",
+  }),
+  // No render: handlebars.compile returns the render function itself.
+  M("handlebars", "typescript", ["handlebars"], {
+    compile: "compile", precompile: "precompile",
+    registerHelper: "registerHelper", registerPartial: "registerPartial",
+    escape: "escapeExpression", safeString: "SafeString",
+  }),
+  M("nunjucks", "typescript", ["nunjucks"], {
+    render: "render", renderString: "renderString", compile: "compile",
+    configure: "configure", environment: "Environment",
+    loader: ["FileSystemLoader", "WebLoader"], template: "Template",
+    addFilter: "env.addFilter", addGlobal: "env.addGlobal",
+    getTemplate: "env.getTemplate",
+  }),
+  M("mustache", "typescript", ["mustache"], {
+    render: "render", compile: "parse", escape: "escape",
+    writer: "Writer", clearCache: "clearCache",
+  }),
+  M("jinja2", "python", ["jinja2"], {
+    environment: "Environment", template: "Template",
+    loader: ["FileSystemLoader", "DictLoader", "PackageLoader"],
+    autoescape: "select_autoescape", render: "template.render", compile: "env.from_string",
+    undefined: "Undefined",
+    strictUndefined: "StrictUndefined",
+  }),
+  M("twig", "php", ["twig/twig"], {
+    environment: "Environment",
+    loader: ["FilesystemLoader", "ArrayLoader", "ChainLoader"],
+    render: "twig.render", compile: "twig.createTemplate",
+    display: "twig.display",
+    addFilter: "twig.addFilter", addFunction: "twig.addFunction",
+    addGlobal: "twig.addGlobal", extension: "AbstractExtension",
+  }),
+  M("erb", "ruby", ["erb"], {
+    factory: "ERB", compile: "ERB.new", render: "erb.result",
+    resultWithHash: "erb.result_with_hash", escape: "html_escape",
+  }),
+  M("liquidjs", "typescript", ["liquidjs"], {
+    factory: "Liquid", compile: "engine.parse", render: "engine.render",
+    renderString: "engine.parseAndRender",
+    renderFile: "engine.renderFile",
+    addFilter: "engine.registerFilter", registerTag: "engine.registerTag",
+  }),
+], {
+  render: "T2 template render: template syntax, delimiters, whitespace control and inheritance differ fundamentally; the template body needs manual rewrite",
+  compile: "T1 template compile: compiled-template call signature (from_string/createTemplate/parse included), caching and source-map/debug output differ per engine",
+  renderFile: "T1 template renderFile: search paths, extension resolution and file caching differ per engine",
+  compileFile: "T1 template compileFile: file watching and dependency tracking differ per engine",
+  precompile: "T2 template precompile: precompiled output format and runtime version coupling differ fundamentally; manual rewrite required",
+  escape: "T1 template escape: escaped character set and already-safe marking differ per engine",
+  clearCache: "T1 template clearCache: what is cached (compiled fn vs parsed tokens) and cache keying differ",
+  registerHelper: "T2 template helper: helper argument/options shape and safe-string handling have no name-level equivalent in other engines; manual rewrite required",
+  registerPartial: "T2 template partial: partial resolution, context inheritance and indentation rules differ fundamentally; manual rewrite required",
+  safeString: "T2 template safe string: the no-escape marker type is engine-specific; manual rewrite required",
+  configure: "T2 template configure: loader chain, autoescape and cache settings differ fundamentally; manual rewrite required",
+  environment: "T2 template environment: loader, autoescape, undefined behaviour and extension registration differ fundamentally; manual rewrite required",
+  loader: "T2 template loader: search path, package/namespace resolution and reload semantics differ fundamentally; manual rewrite required",
+  template: "T1 template object: render argument shape and block/inheritance introspection differ per engine",
+  addFilter: "T1 template filter registration: filter argument shape and async support differ per engine",
+  addGlobal: "T1 template global: global visibility in included/extended templates differs per engine",
+  getTemplate: "T1 template getTemplate: name resolution and caching differ per engine",
+  writer: "T2 template writer: the render pipeline object is mustache-specific; manual rewrite required",
+  autoescape: "T2 template autoescape: per-extension autoescape selection is jinja2 environment config, not an escape call; manual rewrite required",
+  renderString: "T2 template renderString: template syntax differs fundamentally; the template body needs manual rewrite",
+  undefined: "T2 template undefined: missing-variable behaviour (empty vs error vs chainable) is engine config; manual rewrite required",
+  strictUndefined: "T2 template strict undefined: missing-variable behaviour is engine config; manual rewrite required",
+  display: "T1 template display: echo-vs-return output handling differs per engine",
+  addFunction: "T1 template function registration: function argument shape and safe marking differ per engine",
+  extension: "T2 template extension: the extension lifecycle (filters/functions/globals/token parsers) is engine-specific; manual rewrite required",
+  factory: "T2 template engine factory: syntax, delimiters and sandboxing differ fundamentally; manual rewrite required",
+  resultWithHash: "T1 template result_with_hash: local-binding exposure differs from context-object rendering",
+  registerTag: "T2 template tag: custom tag parse/render lifecycle is liquid-specific; manual rewrite required",
+});
+
+// LLM SDKs. Provider, model catalogue, request/response and tool-call
+// shapes are T2 apart; only client, chat/generate, embed, stream and
+// message/document names map. vercelai is provider-agnostic functions
+// with no client class, langchain/llamaindex are frameworks over
+// providers, ollama is a local server client: client/chat renames
+// between those shapes are entry-point bridges, not equivalence.
+defineGroup("llm", [
+  M("openai", "typescript", ["openai"], {
+    client: "OpenAI", azureClient: "AzureOpenAI",
+    chat: "client.chat.completions.create",
+    responses: "client.responses.create",
+    embed: "client.embeddings.create",
+    moderation: "client.moderations.create",
+    image: "client.images.generate",
+    transcribe: "client.audio.transcriptions.create",
+  }),
+  M("anthropic", "typescript", ["@anthropic-ai/sdk"], {
+    client: "Anthropic", chat: "client.messages.create",
+    stream: "client.messages.stream",
+    countTokens: "client.messages.countTokens",
+    batches: "client.messages.batches.create",
+  }),
+  // No client: provider is a model argument, not a constructed client.
+  M("vercelai", "typescript", ["ai"], {
+    generate: "generateText", stream: "streamText",
+    generateObject: "generateObject", streamObject: "streamObject",
+    embed: "embed", embedMany: "embedMany", tool: "tool",
+    generateImage: "generateImage",
+  }),
+  M("langchain", "typescript",
+    ["@langchain/openai", "@langchain/core/messages", "langchain"], {
+    chatModel: "ChatOpenAI", embedModel: "OpenAIEmbeddings",
+    humanMessage: "HumanMessage", systemMessage: "SystemMessage",
+    aiMessage: "AIMessage", promptTemplate: "PromptTemplate",
+    invoke: "model.invoke", stream: "model.stream",
+    embed: "embeddings.embedQuery",
+    embedDocuments: "embeddings.embedDocuments",
+  }),
+  M("llamaindex", "typescript", ["llamaindex"], {
+    client: "OpenAI", embedModel: "OpenAIEmbedding",
+    document: "Document", index: "VectorStoreIndex",
+    fromDocuments: "VectorStoreIndex.fromDocuments",
+    splitter: "SentenceSplitter", settings: "Settings",
+    embed: "embedding.getTextEmbedding",
+    embedDocuments: "embedding.getTextEmbeddings",
+    query: "queryEngine.query", chat: "chatEngine.chat",
+  }),
+  M("ollama", "typescript", ["ollama"], {
+    client: "Ollama", chat: "ollama.chat", generate: "ollama.generate",
+    embed: "ollama.embed", list: "ollama.list", pull: "ollama.pull",
+    show: "ollama.show",
+  }),
+  M("cohere", "typescript", ["cohere-ai"], {
+    client: "CohereClient", chat: "cohere.chat", embed: "cohere.embed",
+    rerank: "cohere.rerank", classify: "cohere.classify",
+    tokenize: "cohere.tokenize",
+  }),
+], {
+  client: "T2 llm client: credentials, base URL, provider/model catalogue and retry semantics differ fundamentally; manual rewrite required",
+  azureClient: "T2 llm azure client: deployment/resource routing is Azure-specific; manual rewrite required",
+  chat: "T2 llm chat: message shape, system-prompt placement, tool-call format and response object differ fundamentally; manual rewrite required",
+  responses: "T2 llm responses API: stateful response/thread model has no chat-completions equivalent; manual rewrite required",
+  embed: "T1 llm embed: model, dimensionality and input batching limits differ per provider; stored vectors are not portable",
+  moderation: "T2 llm moderation: category taxonomy and thresholds are provider-specific; manual rewrite required",
+  image: "T2 llm image generation: model, size/quality options and output format differ fundamentally; manual rewrite required",
+  transcribe: "T2 llm transcription: audio formats, diarization and timestamp granularity differ fundamentally; manual rewrite required",
+  stream: "T1 llm stream: event/chunk shape, tool-call deltas and abort semantics differ per SDK",
+  countTokens: "T1 llm countTokens: tokenizer is model-specific; counts do not transfer between providers",
+  batches: "T2 llm batches: batch file format, completion window and result retrieval differ fundamentally; manual rewrite required",
+  generate: "T2 llm generate: prompt vs messages, model argument and result object differ fundamentally; manual rewrite required",
+  generateObject: "T2 llm generateObject: schema enforcement (native structured output vs tool coercion) differs fundamentally; manual rewrite required",
+  streamObject: "T2 llm streamObject: partial-object streaming semantics differ fundamentally; manual rewrite required",
+  embedMany: "T1 llm embedMany: batching, parallelism and per-value error handling differ per SDK",
+  tool: "T2 llm tool definition: schema format and execute/approval lifecycle differ fundamentally; manual rewrite required",
+  generateImage: "T2 llm image generation: model and output options differ fundamentally; manual rewrite required",
+  chatModel: "T2 llm chat model: provider wrapper config, callbacks and runnable interface differ fundamentally; manual rewrite required",
+  embedModel: "T1 llm embedding model: model, dimensionality and batching differ; stored vectors are not portable",
+  humanMessage: "T1 llm human message: content-part shape (text/image/tool result) differs per framework",
+  systemMessage: "T1 llm system message: placement (message vs top-level param) differs per provider",
+  aiMessage: "T1 llm ai message: tool-call and reasoning-part representation differs per framework",
+  promptTemplate: "T2 llm prompt template: template syntax and partial-variable semantics are framework-specific; manual rewrite required",
+  invoke: "T2 llm invoke: runnable input/output types and config propagation differ fundamentally; manual rewrite required",
+  embedDocuments: "T1 llm embedDocuments: document-vs-query embedding asymmetry and batching differ per provider",
+  document: "T1 llm document: metadata, id generation and node parsing differ per framework",
+  index: "T2 llm index: storage, chunking and retrieval pipeline differ fundamentally; manual rewrite required",
+  fromDocuments: "T2 llm index fromDocuments: chunking, embedding and persistence pipeline differ fundamentally; manual rewrite required",
+  splitter: "T1 llm splitter: chunk size units, overlap and separator hierarchy differ per framework",
+  settings: "T2 llm settings: global model/embedding defaults are framework-specific; manual rewrite required",
+  query: "T2 llm query engine: retrieval, reranking and synthesis pipeline differ fundamentally; manual rewrite required",
+  list: "T1 llm list models: local model inventory vs provider catalogue are different sets",
+  pull: "T2 llm pull: downloading a local model has no hosted-provider equivalent; manual rewrite required",
+  show: "T1 llm show model: local model metadata shape differs per runtime",
+  rerank: "T1 llm rerank: model, top-n semantics and score scale differ per provider",
+  classify: "T2 llm classify: fine-tuned classifier model and label set are provider-specific; manual rewrite required",
+  tokenize: "T1 llm tokenize: tokenizer is model-specific; token ids do not transfer",
+});
+
+// Vector databases. Index/collection schema (dimensions, metric,
+// payload/metadata model), consistency and filtering are T2 apart;
+// only client/connect, create/get collection, insert/upsert,
+// query/search, delete and count names map. query (by vector/id) and
+// search (ranked retrieval) are kept as separate concepts where a
+// library distinguishes them.
+defineGroup("vectordb", [
+  M("pinecone", "typescript", ["@pinecone-database/pinecone"], {
+    client: "Pinecone", index: "pc.index",
+    createCollection: "pc.createIndex", listCollections: "pc.listIndexes",
+    upsert: "index.upsert", query: "index.query",
+    delete: ["index.deleteOne", "index.deleteMany", "index.deleteAll"],
+    fetch: "index.fetch", stats: "index.describeIndexStats",
+  }),
+  M("weaviate", "typescript", ["weaviate-client"], {
+    connect: ["weaviate.connectToWeaviateCloud", "weaviate.connectToLocal"],
+    collection: "client.collections.get",
+    createCollection: "client.collections.create",
+    collectionExists: "client.collections.exists",
+    insert: "collection.data.insert",
+    insertMany: "collection.data.insertMany",
+    query: ["collection.query.nearVector", "collection.query.nearText",
+      "collection.query.hybrid"],
+    delete: "collection.data.deleteById",
+  }),
+  M("qdrant", "typescript", ["@qdrant/js-client-rest"], {
+    client: "QdrantClient", createCollection: "client.createCollection",
+    getCollection: "client.getCollection", upsert: "client.upsert",
+    search: "client.search", query: "client.query",
+    delete: "client.delete", scroll: "client.scroll",
+    count: "client.count",
+  }),
+  M("chroma", "typescript", ["chromadb"], {
+    client: "ChromaClient", createCollection: "client.createCollection",
+    getOrCreateCollection: "client.getOrCreateCollection",
+    getCollection: "client.getCollection", insert: "collection.add",
+    upsert: "collection.upsert", query: "collection.query",
+    delete: "collection.delete", count: "collection.count",
+    peek: "collection.peek",
+  }),
+  M("milvus", "typescript", ["@zilliz/milvus2-sdk-node"], {
+    client: "MilvusClient", createCollection: "client.createCollection",
+    insert: "client.insert", upsert: "client.upsert",
+    search: "client.search", query: "client.query",
+    delete: "client.delete", flush: "client.flush",
+    loadCollection: "client.loadCollection", count: "client.count",
+  }),
+  M("lancedb", "typescript", ["@lancedb/lancedb"], {
+    connect: "connect", createCollection: "db.createTable",
+    getCollection: "db.openTable", insert: "table.add",
+    search: ["table.search", "table.vectorSearch"],
+    delete: "table.delete", count: "table.countRows",
+  }),
+], {
+  client: "T2 vectordb client: endpoint, credentials and tenancy model differ fundamentally; manual rewrite required",
+  connect: "T2 vectordb connect: cloud vs local/embedded deployment and auth differ fundamentally; manual rewrite required",
+  index: "T1 vectordb index handle: namespace/host resolution and eventual consistency differ per vendor",
+  createCollection: "T2 vectordb create collection: dimension, metric, schema/payload model and sharding differ fundamentally; manual rewrite required",
+  listCollections: "T1 vectordb list collections: pagination and metadata shape differ per vendor",
+  collection: "T1 vectordb collection handle: schema typing and tenant selection differ per vendor",
+  collectionExists: "T1 vectordb collection exists: error-vs-false semantics differ per vendor",
+  getCollection: "T1 vectordb get collection: missing-collection error shape differs per vendor",
+  getOrCreateCollection: "T1 vectordb get-or-create: embedding-function defaults on create differ per vendor",
+  upsert: "T1 vectordb upsert: id type, metadata/payload shape and partial-update semantics differ per vendor",
+  insert: "T1 vectordb insert: duplicate-id behaviour (error vs overwrite) and embedding generation differ per vendor",
+  insertMany: "T1 vectordb insert many: batch atomicity and per-item error reporting differ per vendor",
+  query: "T1 vectordb query: filter language, score direction (distance vs similarity) and result shape differ per vendor",
+  search: "T1 vectordb search: filter language, score direction and hybrid/rerank options differ per vendor",
+  delete: "T1 vectordb delete: delete-by-id vs by-filter, tombstoning and visibility latency differ per vendor",
+  fetch: "T1 vectordb fetch: missing-id representation and metadata inclusion differ per vendor",
+  stats: "T1 vectordb stats: reported counts are vendor-specific and often eventually consistent",
+  scroll: "T1 vectordb scroll: cursor/offset pagination semantics differ per vendor",
+  count: "T1 vectordb count: exact vs approximate and filter support differ per vendor",
+  peek: "T1 vectordb peek: sample ordering is unspecified and vendor-specific",
+  flush: "T2 vectordb flush: segment sealing/persistence model is milvus-specific; manual rewrite required",
+  loadCollection: "T2 vectordb load collection: in-memory loading/replica model is milvus-specific; manual rewrite required",
+});
+
+// Messaging / brokers. Delivery guarantees, ordering, partitioning,
+// ack/redelivery and topology declaration are T2 apart; only
+// client/connect, producer/consumer, publish/subscribe, send/receive
+// and ack names map. pulsar's client.subscribe creates a consumer, so
+// it is the consumer concept, not subscribe; zeromq has no broker, so
+// its socket types map only to each other and bind/connect stay
+// unmapped against broker clients.
+defineGroup("messaging", [
+  M("kafkajs", "typescript", ["kafkajs"], {
+    client: "Kafka", producer: "kafka.producer",
+    consumer: "kafka.consumer", admin: "kafka.admin",
+    send: "producer.send", sendBatch: "producer.sendBatch",
+    subscribe: "consumer.subscribe", run: "consumer.run",
+    connect: ["producer.connect", "consumer.connect"],
+    disconnect: ["producer.disconnect", "consumer.disconnect"],
+  }),
+  M("amqplib", "typescript", ["amqplib"], {
+    connect: "connect", channel: "connection.createChannel",
+    assertQueue: "channel.assertQueue",
+    assertExchange: "channel.assertExchange",
+    send: "channel.sendToQueue", publish: "channel.publish",
+    consume: "channel.consume", ack: "channel.ack",
+    nack: "channel.nack", prefetch: "channel.prefetch",
+    close: "connection.close",
+  }),
+  M("nats", "typescript", ["nats"], {
+    connect: "connect", publish: "nc.publish",
+    subscribe: "nc.subscribe", request: "nc.request",
+    codec: "StringCodec", jetstream: "nc.jetstream",
+    drain: "nc.drain", close: "nc.close",
+  }),
+  M("zeromq", "typescript", ["zeromq"], {
+    publisher: "Publisher", subscriber: "Subscriber",
+    requester: "Request", replier: "Reply",
+    dealer: "Dealer", router: "Router",
+    send: "socket.send", receive: "socket.receive",
+    bind: "socket.bind", connectSocket: "socket.connect",
+    subscribe: "socket.subscribe",
+  }),
+  M("pulsar", "typescript", ["pulsar-client"], {
+    client: "Client", producer: "client.createProducer",
+    consumer: "client.subscribe", send: "producer.send",
+    receive: "consumer.receive", ack: "consumer.acknowledge",
+    close: ["client.close", "producer.close", "consumer.close"],
+  }),
+  M("mqtt", "typescript", ["mqtt"], {
+    connect: "connect", publish: "client.publish",
+    subscribe: "client.subscribe", unsubscribe: "client.unsubscribe",
+    close: "client.end", reconnect: "client.reconnect",
+  }),
+], {
+  client: "T2 messaging client: broker discovery, auth and topology model differ fundamentally; manual rewrite required",
+  connect: "T2 messaging connect: endpoint, credentials, TLS and reconnect policy differ fundamentally; manual rewrite required",
+  producer: "T1 messaging producer: partitioning/keying, batching and idempotence defaults differ per broker",
+  consumer: "T2 messaging consumer: consumer-group, offset/ack and rebalance model differ fundamentally; manual rewrite required",
+  admin: "T2 messaging admin: topic/ACL administration is broker-specific; manual rewrite required",
+  send: "T1 messaging send: key/partition routing, headers/properties and delivery confirmation differ per broker",
+  sendBatch: "T1 messaging send batch: batch atomicity and per-message error reporting differ per broker",
+  subscribe: "T1 messaging subscribe: topic pattern syntax, QoS/durability and replay-from semantics differ per broker",
+  run: "T2 messaging consumer run: handler concurrency, offset commit and rebalance callbacks differ fundamentally; manual rewrite required",
+  disconnect: "T1 messaging disconnect: in-flight message draining on shutdown differs per broker",
+  channel: "T2 messaging channel: AMQP channel multiplexing has no equivalent in the other clients; manual rewrite required",
+  assertQueue: "T2 messaging assert queue: queue declaration arguments (durable, TTL, dead-letter) are AMQP-specific; manual rewrite required",
+  assertExchange: "T2 messaging assert exchange: exchange routing types are AMQP-specific; manual rewrite required",
+  publish: "T1 messaging publish: routing key/topic, QoS and retained-message semantics differ per broker",
+  consume: "T2 messaging consume: push delivery, prefetch and ack model differ fundamentally; manual rewrite required",
+  ack: "T1 messaging ack: ack scope (single vs cumulative) and redelivery behaviour differ per broker",
+  nack: "T1 messaging nack: requeue vs dead-letter behaviour differs per broker",
+  prefetch: "T1 messaging prefetch: in-flight window units and per-consumer vs per-channel scope differ",
+  close: "T1 messaging close: graceful drain vs immediate socket close (mqtt end) differs per client",
+  request: "T1 messaging request: reply inbox, timeout and no-responder semantics differ per broker",
+  codec: "T2 messaging codec: payload encoding helpers are client-specific; manual rewrite required",
+  jetstream: "T2 messaging jetstream: persistent stream/consumer model is NATS-specific; manual rewrite required",
+  drain: "T1 messaging drain: subscription draining and publish flushing order differ per client",
+  publisher: "T2 messaging publisher socket: brokerless socket pattern, no broker delivery guarantees; manual rewrite required",
+  subscriber: "T2 messaging subscriber socket: topic filtering is prefix-based and brokerless; manual rewrite required",
+  requester: "T2 messaging request socket: strict send/receive alternation is ZeroMQ-specific; manual rewrite required",
+  replier: "T2 messaging reply socket: strict receive/send alternation is ZeroMQ-specific; manual rewrite required",
+  dealer: "T2 messaging dealer socket: asynchronous request-reply framing is ZeroMQ-specific; manual rewrite required",
+  router: "T2 messaging router socket: identity framing is ZeroMQ-specific; manual rewrite required",
+  receive: "T1 messaging receive: blocking vs callback delivery and multipart framing differ per client",
+  bind: "T2 messaging bind: listening endpoint ownership is brokerless-socket specific; manual rewrite required",
+  connectSocket: "T2 messaging socket connect: endpoint and reconnect semantics are brokerless-socket specific; manual rewrite required",
+  unsubscribe: "T1 messaging unsubscribe: in-flight delivery after unsubscribe differs per broker",
+  reconnect: "T1 messaging reconnect: session resumption and resubscription differ per broker",
+});
+
+// Rich-text / code editors. Document model (immutable state vs DOM
+// contenteditable vs schema tree), selection and plugin systems are
+// T2 apart; only editor/view/state classes, createEditor, node/mark,
+// schema/plugin and content get/set names map. monaco is a code
+// editor with no rich-text document names here, quill's Delta and
+// lexical's $-functions stay unmapped against schema editors.
+defineGroup("editor", [
+  M("codemirror", "typescript",
+    ["@codemirror/view", "@codemirror/state", "codemirror"], {
+    view: "EditorView", state: "EditorState", basicSetup: "basicSetup",
+    keymap: "keymap", lineNumbers: "lineNumbers",
+    theme: "EditorView.theme", compartment: "Compartment",
+    stateField: "StateField", stateEffect: "StateEffect",
+    focus: "view.focus",
+  }),
+  M("monaco", "typescript", ["monaco-editor"], {
+    createEditor: "monaco.editor.create",
+    defineTheme: "monaco.editor.defineTheme",
+    createModel: "monaco.editor.createModel",
+    setModelLanguage: "monaco.editor.setModelLanguage",
+    registerLanguage: "monaco.languages.register",
+    completionProvider: "monaco.languages.registerCompletionItemProvider",
+    focus: "editor.focus",
+  }),
+  M("tiptap", "typescript", ["@tiptap/core", "@tiptap/react"], {
+    editor: "Editor", extension: "Extension", node: "Node",
+    mark: "Mark", useEditor: "useEditor",
+    editorContent: "EditorContent", generateHTML: "generateHTML",
+    focus: "editor.commands.focus",
+    generateJSON: "generateJSON",
+  }),
+  M("quill", "typescript", ["quill"], {
+    editor: "Quill", register: "Quill.register",
+    getContents: "quill.getContents", setContents: "quill.setContents",
+    getText: "quill.getText", setText: "quill.setText",
+    format: "quill.format", insertText: "quill.insertText",
+    focus: "quill.focus",
+    root: "quill.root",
+  }),
+  M("lexical", "typescript", ["lexical", "@lexical/react"], {
+    createEditor: "createEditor", root: "$getRoot",
+    selection: "$getSelection", paragraph: "$createParagraphNode",
+    textNode: "$createTextNode", composer: "LexicalComposer",
+    richTextPlugin: "RichTextPlugin", historyPlugin: "HistoryPlugin",
+    update: "editor.update",
+    registerUpdateListener: "editor.registerUpdateListener",
+    focus: "editor.focus",
+  }),
+  M("slate", "typescript", ["slate", "slate-react"], {
+    createEditor: "createEditor", editor: "Editor",
+    transforms: "Transforms", node: "Node", element: "Element",
+    text: "Text", range: "Range", point: "Point", path: "Path",
+    editable: "Editable", slateComponent: "Slate",
+    focus: "ReactEditor.focus",
+    withReact: "withReact",
+  }),
+  M("prosemirror", "typescript",
+    ["prosemirror-state", "prosemirror-view", "prosemirror-model"], {
+    state: "EditorState", view: "EditorView", schema: "Schema",
+    plugin: "Plugin", domParser: "DOMParser",
+    domSerializer: "DOMSerializer", node: "Node", mark: "Mark",
+    fragment: "Fragment", selection: "Selection", focus: "view.focus",
+    transaction: "Transaction",
+  }),
+], {
+  view: "T2 editor view: DOM ownership, decoration and event handling differ fundamentally; manual rewrite required",
+  state: "T2 editor state: immutable state, transaction and selection model differ fundamentally; manual rewrite required",
+  basicSetup: "T2 editor basic setup: bundled extension set is CodeMirror-specific; manual rewrite required",
+  keymap: "T1 editor keymap: keybinding precedence and platform key naming differ per editor",
+  lineNumbers: "T1 editor line numbers: gutter rendering differs per editor",
+  theme: "T2 editor theme: theme specification format differs fundamentally; manual rewrite required",
+  compartment: "T2 editor compartment: dynamic extension reconfiguration is CodeMirror-specific; manual rewrite required",
+  stateField: "T2 editor state field: state extension lifecycle is editor-specific; manual rewrite required",
+  stateEffect: "T2 editor state effect: effect dispatch semantics are editor-specific; manual rewrite required",
+  createEditor: "T2 editor create: mount element, initial document and plugin wiring differ fundamentally; manual rewrite required",
+  defineTheme: "T2 editor define theme: token colour rules are editor-specific; manual rewrite required",
+  createModel: "T2 editor model: text model, language mode and URI identity are monaco-specific; manual rewrite required",
+  setModelLanguage: "T1 editor set language: language id vocabulary differs per editor",
+  registerLanguage: "T2 editor register language: tokeniser contribution format is editor-specific; manual rewrite required",
+  completionProvider: "T2 editor completion provider: completion item shape and trigger semantics differ fundamentally; manual rewrite required",
+  editor: "T2 editor class: document model, commands and lifecycle differ fundamentally; manual rewrite required",
+  extension: "T2 editor extension: extension lifecycle and schema contribution differ fundamentally; manual rewrite required",
+  node: "T1 editor node: node spec, content expression and attribute model differ per editor",
+  mark: "T1 editor mark: mark exclusivity, inclusive behaviour and attribute model differ per editor",
+  useEditor: "T1 editor useEditor hook: instance lifecycle and re-render triggers differ per framework binding",
+  editorContent: "T1 editor content component: mount/unmount and portal behaviour differ per binding",
+  generateHTML: "T1 editor generate HTML: serialisation of custom nodes/marks differs per editor",
+  generateJSON: "T1 editor generate JSON: document JSON schema is editor-specific and not portable",
+  register: "T2 editor register: module/format registration is quill-specific; manual rewrite required",
+  getContents: "T2 editor get contents: Delta vs document tree representation differs fundamentally; manual rewrite required",
+  setContents: "T2 editor set contents: Delta vs document tree representation differs fundamentally; manual rewrite required",
+  getText: "T1 editor get text: block separator and embed representation differ per editor",
+  setText: "T1 editor set text: selection preservation after replace differs per editor",
+  format: "T1 editor format: format name vocabulary and range semantics differ per editor",
+  insertText: "T1 editor insert text: index units and format inheritance differ per editor",
+  root: "T1 editor root: root element ownership and contenteditable attributes differ per editor",
+  selection: "T2 editor selection: anchor/focus model and node selection differ fundamentally; manual rewrite required",
+  paragraph: "T1 editor paragraph node: node type identity is editor-schema-specific",
+  textNode: "T1 editor text node: text node creation and formatting flags differ per editor",
+  composer: "T2 editor composer: React context/plugin composition is lexical-specific; manual rewrite required",
+  richTextPlugin: "T2 editor rich text plugin: plugin composition model is editor-specific; manual rewrite required",
+  historyPlugin: "T1 editor history plugin: undo grouping and merge delay differ per editor",
+  update: "T2 editor update: update batching and discrete/tag semantics are lexical-specific; manual rewrite required",
+  registerUpdateListener: "T1 editor update listener: listener payload and dirty-element reporting differ per editor",
+  transforms: "T2 editor transforms: operation vocabulary and normalisation differ fundamentally; manual rewrite required",
+  element: "T1 editor element: element predicate and void/inline classification differ per editor",
+  text: "T1 editor text: text leaf shape and mark storage differ per editor",
+  range: "T2 editor range: anchor/focus point model differs fundamentally; manual rewrite required",
+  point: "T2 editor point: path/offset addressing is editor-specific; manual rewrite required",
+  path: "T2 editor path: tree addressing scheme is editor-specific; manual rewrite required",
+  editable: "T1 editor editable component: rendering and event handler props differ per binding",
+  slateComponent: "T2 editor Slate component: context provider shape is slate-specific; manual rewrite required",
+  withReact: "T2 editor withReact: plugin wrapping is slate-specific; manual rewrite required",
+  schema: "T2 editor schema: node/mark spec format differs fundamentally; manual rewrite required",
+  plugin: "T2 editor plugin: plugin state, props and view lifecycle differ fundamentally; manual rewrite required",
+  domParser: "T1 editor DOM parser: parse rules and whitespace handling differ per editor",
+  domSerializer: "T1 editor DOM serializer: serialised DOM shape for custom nodes differs per editor",
+  fragment: "T1 editor fragment: fragment slicing and replacement semantics differ per editor",
+  transaction: "T2 editor transaction: step model and mapping differ fundamentally; manual rewrite required",
+  focus: "T1 editor focus: focus placement (start/end/selection restore) and scroll behaviour differ per editor",
+});
+
+// Spreadsheets. File-format coverage (xlsx vs xls vs csv), styling,
+// formula evaluation and streaming are T2 apart; only workbook,
+// load/save, sheet create/get, row append, cell access and merge
+// names map. sheetjs is data-centric (no styling model in this
+// table), poi/phpspreadsheet are class-heavy, excelize is Go
+// error-return style: renames bridge entry points only.
+defineGroup("spreadsheet", [
+  M("exceljs", "typescript", ["exceljs"], {
+    workbook: "Workbook",
+    createSheet: "workbook.addWorksheet",
+    getSheet: "workbook.getWorksheet",
+    addRow: "worksheet.addRow", addRows: "worksheet.addRows",
+    save: "workbook.xlsx.writeFile",
+    load: ["workbook.xlsx.readFile", "workbook.xlsx.load"],
+    writeBuffer: "workbook.xlsx.writeBuffer",
+    cell: "worksheet.getCell", mergeCells: "worksheet.mergeCells",
+  }),
+  M("sheetjs", "typescript", ["xlsx"], {
+    newWorkbook: "utils.book_new",
+    createSheet: "utils.book_append_sheet",
+    load: ["readFile", "read"], save: "writeFile", write: "write",
+    jsonToSheet: "utils.json_to_sheet",
+    aoaToSheet: "utils.aoa_to_sheet",
+    sheetToJson: "utils.sheet_to_json",
+    encodeCell: "utils.encode_cell", decodeCell: "utils.decode_cell",
+  }),
+  M("openpyxl", "python", ["openpyxl"], {
+    workbook: "Workbook", load: "load_workbook",
+    worksheet: "Worksheet", createSheet: "wb.create_sheet",
+    activeSheet: "wb.active", addRow: "ws.append", save: "wb.save",
+    cell: "ws.cell", mergeCells: "ws.merge_cells",
+    iterRows: "ws.iter_rows",
+  }),
+  M("excelize", "go", ["github.com/xuri/excelize/v2"], {
+    newWorkbook: "NewFile", load: "OpenFile",
+    createSheet: "f.NewSheet", setCellValue: "f.SetCellValue",
+    getCellValue: "f.GetCellValue", getRows: "f.GetRows",
+    save: ["f.SaveAs", "f.Save"], addRow: "f.SetSheetRow",
+    mergeCells: "f.MergeCell",
+  }),
+  M("poi", "java", ["org.apache.poi"], {
+    workbook: ["XSSFWorkbook", "HSSFWorkbook"],
+    load: "WorkbookFactory.create", createSheet: "wb.createSheet",
+    getSheet: ["wb.getSheetAt", "wb.getSheet"],
+    addRow: "sheet.createRow", save: "wb.write", close: "wb.close",
+  }),
+  M("phpspreadsheet", "php", ["phpoffice/phpspreadsheet"], {
+    workbook: "Spreadsheet", ioFactory: "IOFactory",
+    load: "IOFactory::load",
+    createSheet: "spreadsheet.createSheet",
+    activeSheet: "spreadsheet.getActiveSheet",
+    setCellValue: "sheet.setCellValue", cell: "sheet.getCell",
+    writer: "Xlsx", save: "writer.save",
+  }),
+], {
+  workbook: "T2 spreadsheet workbook: format variant (xlsx/xls), styling and formula model differ fundamentally; manual rewrite required",
+  newWorkbook: "T1 spreadsheet new workbook: default sheet creation differs per library",
+  createSheet: "T1 spreadsheet create sheet: title validation, position argument and duplicate-title behaviour differ per library",
+  getSheet: "T1 spreadsheet get sheet: by-name vs by-index and missing-sheet behaviour differ per library",
+  addRow: "T1 spreadsheet add row: row index base, value coercion and style inheritance differ per library",
+  addRows: "T1 spreadsheet add rows: batch style application differs per library",
+  save: "T1 spreadsheet save: format inference from extension, async vs sync and overwrite semantics differ per library",
+  load: "T2 spreadsheet load: format detection, formula/data-only mode and memory model differ fundamentally; manual rewrite required",
+  writeBuffer: "T1 spreadsheet write buffer: buffer type and compression options differ per library",
+  write: "T1 spreadsheet write: output type option vocabulary is sheetjs-specific",
+  cell: "T1 spreadsheet cell access: address vs row/column addressing and cell creation on access differ per library",
+  mergeCells: "T1 spreadsheet merge cells: range argument shape and value retention differ per library",
+  worksheet: "T1 spreadsheet worksheet type: sheet object API surface differs per library",
+  activeSheet: "T1 spreadsheet active sheet: active-tab persistence differs per library",
+  iterRows: "T1 spreadsheet iter rows: bounds, values-only mode and empty-cell handling differ per library",
+  jsonToSheet: "T1 spreadsheet json to sheet: header derivation and date handling differ per library",
+  aoaToSheet: "T1 spreadsheet aoa to sheet: origin option and sparse array handling differ per library",
+  sheetToJson: "T1 spreadsheet sheet to json: header row, defval and raw-vs-formatted values differ per library",
+  encodeCell: "T1 spreadsheet encode cell: zero-based row/column convention differs per library",
+  decodeCell: "T1 spreadsheet decode cell: zero-based row/column convention differs per library",
+  setCellValue: "T1 spreadsheet set cell value: type inference for dates/formulas differs per library",
+  getCellValue: "T1 spreadsheet get cell value: formatted vs raw value and formula result handling differ per library",
+  getRows: "T1 spreadsheet get rows: trailing empty cell trimming differs per library",
+  ioFactory: "T2 spreadsheet IO factory: reader/writer identification is phpspreadsheet-specific; manual rewrite required",
+  writer: "T2 spreadsheet writer: per-format writer classes are phpspreadsheet-specific; manual rewrite required",
+  close: "T1 spreadsheet close: resource release and save-on-close behaviour differ per library",
+});
+
+// Password hashing. Algorithm, cost parameters and encoded-hash
+// format are T2 apart and hashes are NOT portable between libraries
+// unless the scheme matches; only hash/verify, salt generation,
+// sync variants and rehash-check names map. hashlib is general
+// digests/KDFs, not a password-hash format: its sha256/md5 names stay
+// unmapped against bcrypt/argon2; pbkdf2_hmac is its hash entry
+// point and bridges to hash only as a T2 manual-rewrite rename.
+defineGroup("hashing", [
+  M("bcrypt", "typescript", ["bcrypt"], {
+    hash: "hash", verify: "compare", salt: "genSalt",
+    hashSync: "hashSync", verifySync: "compareSync",
+    saltSync: "genSaltSync", getRounds: "getRounds",
+  }),
+  M("bcryptjs", "typescript", ["bcryptjs"], {
+    hash: "hash", verify: "compare", salt: "genSalt",
+    hashSync: "hashSync", verifySync: "compareSync",
+    saltSync: "genSaltSync", getRounds: "getRounds",
+  }),
+  M("argon2", "typescript", ["argon2"], {
+    hash: "hash", verify: "verify", needsRehash: "needsRehash",
+    argon2id: "argon2id", argon2i: "argon2i", argon2d: "argon2d",
+  }),
+  M("passlib", "python", ["passlib"], {
+    context: "CryptContext", hash: "pwd_context.hash",
+    verify: "pwd_context.verify", identify: "pwd_context.identify",
+    needsRehash: "pwd_context.needs_update", pbkdf2: "pbkdf2_sha256",
+  }),
+  M("hashlib", "python", ["hashlib"], {
+    hash: "pbkdf2_hmac", scrypt: "scrypt", sha256: "sha256",
+    sha512: "sha512", md5: "md5", blake2b: "blake2b",
+    sha3_256: "sha3_256", newDigest: "new",
+    algorithms: "algorithms_available",
+  }),
+  M("libsodium", "typescript", ["libsodium-wrappers"], {
+    ready: "ready", hash: "crypto_pwhash_str",
+    verify: "crypto_pwhash_str_verify",
+    generichash: "crypto_generichash",
+    randomBytes: "randombytes_buf",
+    saltBytes: "crypto_pwhash_SALTBYTES",
+    opsLimit: "crypto_pwhash_OPSLIMIT_INTERACTIVE",
+  }),
+], {
+  hash: "T2 password hash: algorithm, cost parameters and encoded format differ fundamentally; existing hashes need scheme-matched verification, manual rewrite required",
+  verify: "T1 password verify: timing behaviour and malformed-hash error vs false differ per library",
+  salt: "T2 password salt: salt generation/encoding is scheme-specific; most modern APIs generate it inside hash, manual rewrite required",
+  hashSync: "T1 password hash sync: blocking the event loop for the KDF duration; cost parameters differ per library",
+  verifySync: "T1 password verify sync: blocking behaviour and malformed-hash handling differ per library",
+  saltSync: "T1 password salt sync: blocking behaviour and salt encoding differ per library",
+  getRounds: "T1 password get rounds: cost extraction only works for bcrypt-format hashes",
+  needsRehash: "T1 password needs rehash: parameter comparison and target policy differ per library",
+  argon2id: "T2 argon2 variant constant: variant selection is argon2-specific; manual rewrite required",
+  argon2i: "T2 argon2 variant constant: variant selection is argon2-specific; manual rewrite required",
+  argon2d: "T2 argon2 variant constant: variant selection is argon2-specific; manual rewrite required",
+  context: "T2 password context: scheme list and deprecation policy are passlib-specific; manual rewrite required",
+  identify: "T1 password identify scheme: recognised hash formats differ per library",
+  pbkdf2: "T2 pbkdf2: iteration count, salt handling and encoded format differ fundamentally; manual rewrite required",
+  scrypt: "T2 scrypt: n/r/p parameters and encoded format differ fundamentally; manual rewrite required",
+  sha256: "T2 sha256 digest: a fast digest is not a password hash; manual rewrite required",
+  sha512: "T2 sha512 digest: a fast digest is not a password hash; manual rewrite required",
+  md5: "T2 md5 digest: broken fast digest, never a password hash; manual rewrite required",
+  blake2b: "T2 blake2b digest: keyed hashing parameters differ fundamentally; manual rewrite required",
+  sha3_256: "T2 sha3 digest: a fast digest is not a password hash; manual rewrite required",
+  newDigest: "T2 digest factory: algorithm name vocabulary is hashlib-specific; manual rewrite required",
+  algorithms: "T1 digest algorithms list: available set depends on the OpenSSL build",
+  ready: "T2 libsodium ready: WASM initialisation promise is libsodium-wrappers-specific; manual rewrite required",
+  generichash: "T2 generichash: keyed BLAKE2b parameters differ fundamentally; manual rewrite required",
+  randomBytes: "T1 random bytes: CSPRNG source and output type differ per library",
+  saltBytes: "T2 pwhash salt bytes constant: parameter sizing is libsodium-specific; manual rewrite required",
+  opsLimit: "T2 pwhash ops limit constant: cost parameter scale is libsodium-specific; manual rewrite required",
 });
