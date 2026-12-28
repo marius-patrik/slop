@@ -4,7 +4,7 @@
 // every surface. Surfaces only translate transport <-> {component,
 // action, input}; they never re-implement action logic or validation.
 import { Instance, CapabilityError, type ComponentDef, type FunctionHost } from "../core.ts";
-import { SchemaError, toJsonSchema, type Schema } from "../schema.ts";
+import { SchemaError, toJsonSchema, validate, type Schema } from "../schema.ts";
 
 export type SurfaceMode = "cli" | "mcp" | "api" | "tui";
 export const SURFACE_MODES: readonly SurfaceMode[] = ["cli", "mcp", "api", "tui"];
@@ -95,6 +95,30 @@ export class Registry {
       const result = await e.instance.dispatch(action as never, input as never);
       return { component: e.def.name, id: e.instance.id, action, result: result ?? null, state: structuredClone(e.instance.state) };
     } catch (err) { throw asSurfaceError(err); }
+  }
+
+  /**
+   * Hot reload: swap an instance's definition (new view/actions/schema)
+   * preserving id/state/props/params/event log. State/props/params must
+   * validate against the NEW schemas (defaults fill new fields); if not,
+   * refuse by name and leave the old instance fully untouched — a reload
+   * never silently drops or corrupts live state.
+   */
+  replace(id: string, def: ComponentDef, host?: FunctionHost): Instance {
+    const e = this.entry(id);
+    let props: unknown, params: unknown, state: unknown;
+    try {
+      props = validate(def.props as Schema<unknown>, structuredClone(e.instance.props));
+      params = validate(def.params as Schema<unknown>, structuredClone(e.instance.params));
+      state = validate(def.state as Schema<unknown>, structuredClone(e.instance.state));
+    } catch (err) {
+      throw new SurfaceError("usage",
+        `hot reload ${e.instance.id} -> ${def.name} refused: existing state does not fit new schema (${asSurfaceError(err).message}); old definition kept`);
+    }
+    const instance = new Instance(def, host ?? e.host, { id: e.instance.id, props, params, state });
+    instance.events = structuredClone(e.instance.events);
+    this.#byId.set(e.instance.id, { def, host: host ?? e.host, opts: e.opts, instance });
+    return instance;
   }
 
   state(component: string): unknown { return structuredClone(this.instance(component).state); }
