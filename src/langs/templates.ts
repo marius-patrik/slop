@@ -769,8 +769,8 @@ const FILTER_SPELLING: Record<string, Record<string, string>> = {
     number_format: "number_format", slice: "slice", split: "split",
     merge: "merge", filter: "filter", map: "map", reduce: "reduce",
     column: "column", batch: "batch", nl2br: "nl2br", spaceless: "spaceless",
-    format: "format", date_modify: "date_modify", abs: "abs",
-    convert_encoding: "convert_encoding", first: "first", last: "last" },
+    format: "format", date_modify: "date_modify",
+    convert_encoding: "convert_encoding" },
   nunjucks: { upper: "upper", lower: "lower", title: "title", capitalize: "capitalize",
     length: "length", join: "join", default: "default", replace: "replace",
     trim: "trim", first: "first", last: "last", reverse: "reverse", sort: "sort",
@@ -791,10 +791,10 @@ const FILTER_SPELLING: Record<string, Record<string, string>> = {
     map: "map", where: "where", uniq: "uniq", compact: "compact",
     newline_to_br: "newline_to_br", money: "money", handle: "handle",
     img_url: "img_url", asset_url: "asset_url", t: "t",
-    slice: "slice", sort_natural: "sort_natural", compact: "compact",
+    slice: "slice", sort_natural: "sort_natural",
     at_least: "at_least", at_most: "at_most", ceil: "ceil", floor: "floor",
     plus: "plus", minus: "minus", times: "times",
-    divided_by: "divided_by", modulo: "modulo", remove: "remove",
+    divided_by: "divided_by", modulo: "modulo",
     remove_first: "remove_first", replace_first: "replace_first",
     strip_newlines: "strip_newlines", truncatewords: "truncatewords",
     url_decode: "url_decode", base64_encode: "base64_encode",
@@ -814,7 +814,7 @@ const FILTER_SPELLING: Record<string, Record<string, string>> = {
     color_desaturate: "color_desaturate", color_mix: "color_mix",
     color_contrast: "color_contrast", color_difference: "color_difference",
     color_extract: "color_extract", brightness_difference: "brightness_difference",
-    date: "date", default_errors: "default_errors",
+    default_errors: "default_errors",
     default_pagination: "default_pagination", highlight_active_tag: "highlight_active_tag",
     link_to: "link_to", link_to_add_tag: "link_to_add_tag",
     link_to_remove_tag: "link_to_remove_tag", link_to_tag: "link_to_tag",
@@ -850,7 +850,7 @@ const FILTER_SPELLING: Record<string, Record<string, string>> = {
     right_pad: "right_pad", remove_beginning: "remove_beginning",
     remove_ending: "remove_ending", substring: "substring",
     is_nan: "is_nan", is_infinite: "is_infinite", floor: "floor",
-    ceiling: "ceiling", date: "date", time: "time", datetime: "datetime",
+    ceiling: "ceiling", time: "time", datetime: "datetime",
     iso_utc: "iso_utc", iso_local: "iso_local", number_to_date: "number_to_date",
     number_to_time: "number_to_time", number_to_datetime: "number_to_datetime",
     switch: "switch", then: "then", eval: "eval", namespace: "namespace",
@@ -5431,7 +5431,7 @@ function liftIndent(src: string, cfg: Cfg, losses: Losses): TplNode[] {
       case "include": return [{ kind: "include", path: unquote(rest) }];
       case "block": case "append": case "prepend": {
         let name = rest.trim();
-        let mode = word;
+        let mode: string = word;
         const mm = /^(append|prepend)\s+([\s\S]+)$/.exec(name);
         if (word === "block" && mm) { mode = mm[1]!; name = mm[2]!.trim(); }
         if (mode !== "block")
