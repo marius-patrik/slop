@@ -3214,3 +3214,359 @@ defineGroup("email", [
   domain: "T2 sending domain: SPF/DKIM/DMARC verification flow differs fundamentally; manual DNS work required",
   verify: "T1 transport verify: connection/auth check semantics differ per transport",
 });
+
+// ---- MEGACOOK6: logging / storage / sms / analytics / errortracking /
+// pdf / image ----
+// Same honesty rules: alias-level only, every rename T1, concepts with
+// no counterpart stay verbatim + fw/alias-unmapped, notes classify the
+// semantic gap T1 (bridged, review) vs T2 (manual rewrite). Deliberate
+// gaps stay unmapped: azureblob presign (SAS generation is not a
+// getSignedUrl), cloudinary get/presign (delivery-URL model, no object
+// fetch), posthog page (capture of a pageview event, no page name in
+// the table), reactpdf page/text against imperative pdf writers.
+
+// Logging. Sink/transport wiring, structured-field vs printf-style
+// arguments and level vocabularies are T2/T1 apart; only factory,
+// level-method, child/context and flush names map. loguru's warn is
+// logger.warning (no logger.warn in the table), zap/logrus level
+// methods are capitalised, and fatal differs: zap/logrus fatal exits
+// the process, winston/pino/bunyan fatal is just a level.
+defineGroup("logging", [
+  M("winston", "typescript", ["winston"], {
+    factory: "createLogger", info: "logger.info", warn: "logger.warn",
+    error: "logger.error", debug: "logger.debug",
+    verbose: "logger.verbose", child: "logger.child", add: "logger.add",
+  }),
+  M("pino", "typescript", ["pino"], {
+    factory: "pino", info: "logger.info", warn: "logger.warn",
+    error: "logger.error", debug: "logger.debug", fatal: "logger.fatal",
+    child: "logger.child", flush: "logger.flush",
+  }),
+  M("bunyan", "typescript", ["bunyan"], {
+    factory: "createLogger", info: "log.info", warn: "log.warn",
+    error: "log.error", debug: "log.debug", fatal: "log.fatal",
+    child: "log.child", add: "log.addStream",
+  }),
+  M("log4js", "typescript", ["log4js"], {
+    factory: "getLogger", configure: "configure", info: "logger.info",
+    warn: "logger.warn", error: "logger.error", debug: "logger.debug",
+    fatal: "logger.fatal",
+  }),
+  // loguru has no factory: a preconfigured `logger` singleton is
+  // imported ready-made, so createLogger/get_logger -> loguru stays
+  // unmapped instead of renaming the logger root itself.
+  M("loguru", "python", ["loguru"], {
+    info: "logger.info", warn: "logger.warning",
+    error: "logger.error", debug: "logger.debug",
+    success: "logger.success", child: "logger.bind", add: "logger.add",
+    exception: "logger.exception", catch: "logger.catch",
+  }),
+  M("structlog", "python", ["structlog"], {
+    factory: "get_logger", configure: "structlog.configure",
+    info: "logger.info", warn: "logger.warning", error: "logger.error",
+    debug: "logger.debug", child: "logger.bind",
+  }),
+  M("zap", "go", ["go.uber.org/zap"], {
+    factory: ["NewProduction", "NewDevelopment", "NewExample"],
+    info: "logger.Info", warn: "logger.Warn", error: "logger.Error",
+    debug: "logger.Debug", fatal: "logger.Fatal", child: "logger.With",
+    sugar: "logger.Sugar", flush: "logger.Sync", field: "zap.String",
+  }),
+  M("logrus", "go", ["github.com/sirupsen/logrus"], {
+    factory: "New", info: "log.Info", warn: ["log.Warn", "log.Warning"],
+    error: "log.Error", debug: "log.Debug", fatal: "log.Fatal",
+    child: ["log.WithField", "log.WithFields"], level: "log.SetLevel",
+    format: "log.SetFormatter",
+  }),
+], {
+  factory: "T2 logger bootstrap: sink/transport wiring, format/encoder and sampling differ fundamentally; manual rewrite required",
+  info: "T1 log info: structured fields vs printf-style arguments and message/field ordering differ per library",
+  warn: "T1 log warn: warning vs warn naming and level filtering differ; check the level is enabled in the target",
+  error: "T1 log error: error-object serialisation and stack capture differ per library",
+  debug: "T1 log debug: debug enablement (env/level) and call-site overhead differ per library",
+  fatal: "T1 log fatal: zap/logrus fatal exits the process, winston/pino/bunyan fatal is only a level; exit behaviour must be re-checked",
+  child: "T1 child logger: bound-field inheritance, mutability and context propagation differ per library",
+  add: "T2 log sink: transports/streams/handlers have no name-level equivalent; manual rewrite required",
+  configure: "T2 logger configuration: appenders/categories/processors differ fundamentally; manual rewrite required",
+  flush: "T1 log flush: buffered vs synchronous writes and flush-on-exit semantics differ",
+  exception: "T1 log exception: traceback capture and chaining differ per library",
+});
+
+// Object storage. Bucket/container model, consistency, versioning and
+// presigning are T2; only client and put/get/delete/list names map.
+// s3/boto3 put/get are command/object shapes, not execution (s3 needs
+// client.send), cloudinary has no object get/presign (delivery URLs),
+// and azureblob presign is omitted: SAS generation is a different
+// flow, not a signed-URL getter.
+defineGroup("storage", [
+  M("s3", "typescript", ["@aws-sdk/client-s3", "@aws-sdk/s3-request-presigner"], {
+    client: "S3Client", put: "PutObjectCommand", get: "GetObjectCommand",
+    del: "DeleteObjectCommand", list: "ListObjectsV2Command",
+    head: "HeadObjectCommand", presign: "getSignedUrl", send: "client.send",
+  }),
+  M("gcs", "typescript", ["@google-cloud/storage"], {
+    client: "Storage", bucket: "storage.bucket",
+    put: ["file.save", "bucket.upload"], get: "file.download",
+    del: "file.delete", list: "bucket.getFiles",
+    presign: "file.getSignedUrl", exists: "file.exists",
+  }),
+  M("azureblob", "typescript", ["@azure/storage-blob"], {
+    client: "BlobServiceClient",
+    container: "blobServiceClient.getContainerClient",
+    put: ["blockBlobClient.upload", "blockBlobClient.uploadData"],
+    get: "blobClient.download", del: "blobClient.delete",
+    list: "containerClient.listBlobsFlat", exists: "blobClient.exists",
+  }),
+  M("minio", "typescript", ["minio"], {
+    client: "Client", put: "minioClient.putObject",
+    get: "minioClient.getObject", del: "minioClient.removeObject",
+    list: "minioClient.listObjects",
+    presign: ["minioClient.presignedGetObject", "minioClient.presignedPutObject"],
+    createBucket: "minioClient.makeBucket",
+  }),
+  M("cloudinary", "typescript", ["cloudinary"], {
+    client: "v2", put: "cloudinary.uploader.upload",
+    del: "cloudinary.uploader.destroy", list: "cloudinary.api.resources",
+    rename: "cloudinary.uploader.rename",
+    sign: "cloudinary.utils.api_sign_request",
+  }),
+  M("boto3", "python", ["boto3"], {
+    client: ["boto3.client", "boto3.resource"], put: "s3.put_object",
+    get: "s3.get_object", del: "s3.delete_object",
+    list: "s3.list_objects_v2", head: "s3.head_object",
+    presign: "s3.generate_presigned_url", uploadFile: "s3.upload_file",
+    downloadFile: "s3.download_file",
+  }),
+], {
+  client: "T2 storage client: credentials, region/endpoint and bucket-vs-container model differ fundamentally; manual rewrite required",
+  put: "T1 object put: command construction vs direct upload, multipart thresholds and content-type defaults differ; s3 still needs client.send",
+  get: "T1 object get: stream vs buffer vs file download and range/conditional semantics differ per library",
+  del: "T1 object delete: versioning, soft-delete and missing-key behaviour differ per provider",
+  list: "T2 object list: pagination/continuation tokens, prefix/delimiter and eventual-consistency semantics differ fundamentally; manual rewrite required",
+  presign: "T2 presigned URL: signing scheme, expiry limits and method binding differ fundamentally; manual rewrite required",
+  exists: "T1 object exists: head-request cost and error-vs-false semantics differ per library",
+  head: "T1 object head/metadata: metadata field names and casing differ per provider",
+});
+
+// SMS. Sender-id/number provisioning, segment encoding, delivery
+// receipts and compliance are T2; only client and send names map.
+// sns send is a PublishCommand construction (needs client.send), and
+// telnyx call is omitted: its call-control model has no calls.create
+// equivalent in this table.
+defineGroup("sms", [
+  M("twilio", "typescript", ["twilio"], {
+    client: "Twilio", send: "client.messages.create",
+    call: "client.calls.create", list: "client.messages.list",
+  }),
+  M("vonage", "typescript", ["@vonage/server-sdk"], {
+    client: "Vonage", send: "vonage.sms.send",
+    call: "vonage.voice.createOutboundCall",
+  }),
+  M("messagebird", "typescript", ["messagebird"], {
+    client: "init", send: "messagebird.messages.create",
+    balance: "messagebird.balance.read",
+  }),
+  M("plivo", "typescript", ["plivo"], {
+    client: "Client", send: "client.messages.create",
+    call: "client.calls.create",
+  }),
+  M("telnyx", "typescript", ["telnyx"], {
+    client: "Telnyx", send: "telnyx.messages.create",
+  }),
+  M("sns", "typescript", ["@aws-sdk/client-sns"], {
+    client: "SNSClient", send: "PublishCommand",
+    topic: "CreateTopicCommand", subscribe: "SubscribeCommand",
+    sendCommand: "client.send",
+  }),
+], {
+  client: "T2 sms client: credentials, sender-id/number provisioning and regional compliance differ fundamentally; manual rewrite required",
+  send: "T1 sms send: sender format, segment/encoding rules, delivery receipts and error shapes differ; sns PublishCommand still needs client.send",
+  call: "T2 voice call: call-control/webhook models differ fundamentally; manual rewrite required",
+  list: "T1 message list: pagination and retention windows differ per provider",
+  subscribe: "T1 topic subscribe: protocol/confirmation flow differs per provider",
+});
+
+// Product analytics. Identity merging, consent/autocapture and event
+// schema are T2; only init/client, track, identify, page, group,
+// reset and flush names map. Amplitude's bare init/track/identify
+// rename wherever unbound (shadow-protected when locally bound).
+// posthog page is omitted: pageview is a captured event there, not a
+// page() name in this table.
+defineGroup("analytics", [
+  M("posthog", "typescript", ["posthog-js"], {
+    init: "posthog.init", track: "posthog.capture",
+    identify: "posthog.identify", reset: "posthog.reset",
+    group: "posthog.group", setPerson: "posthog.setPersonProperties",
+    optOut: "posthog.opt_out_capturing",
+    featureFlag: "posthog.isFeatureEnabled",
+  }),
+  M("mixpanel", "typescript", ["mixpanel-browser"], {
+    init: "mixpanel.init", track: "mixpanel.track",
+    identify: "mixpanel.identify", page: "mixpanel.track_pageview",
+    reset: "mixpanel.reset", setPerson: "mixpanel.people.set",
+    alias: "mixpanel.alias", optOut: "mixpanel.opt_out_tracking",
+  }),
+  M("amplitude", "typescript", ["@amplitude/analytics-browser"], {
+    init: "init", track: "track", identify: "identify", reset: "reset",
+    setUser: "setUserId", group: "groupIdentify", optOut: "setOptOut",
+    flush: "flush",
+  }),
+  M("segment", "typescript", ["@segment/analytics-node"], {
+    client: "Analytics", track: "analytics.track",
+    identify: "analytics.identify", page: "analytics.page",
+    group: "analytics.group", alias: "analytics.alias",
+    flush: "analytics.flush", screen: "analytics.screen",
+  }),
+  M("rudderstack", "typescript", ["@rudderstack/rudder-sdk-node"], {
+    client: "Analytics", track: "client.track",
+    identify: "client.identify", page: "client.page",
+    group: "client.group", alias: "client.alias", flush: "client.flush",
+  }),
+], {
+  init: "T2 analytics init: autocapture, consent defaults, session/device id and data residency differ fundamentally; manual rewrite required",
+  client: "T2 analytics client: write-key/source model, batching and destination routing differ fundamentally; manual rewrite required",
+  track: "T1 analytics track: event naming, property schema and timestamp/session attribution differ per vendor",
+  identify: "T2 analytics identify: anonymous-to-known identity merging and aliasing rules differ fundamentally; manual rewrite required",
+  page: "T1 analytics page: automatic vs explicit pageview and referrer/UTM capture differ per vendor",
+  group: "T1 analytics group: group traits, membership cardinality and identify-before-group ordering differ",
+  reset: "T1 analytics reset: device/session id regeneration and opt-out persistence differ per vendor",
+  optOut: "T2 analytics opt-out: consent persistence and legal basis handling differ fundamentally; manual rewrite required",
+  flush: "T1 analytics flush: batch size/interval and flush-on-unload semantics differ",
+  alias: "T1 analytics alias: alias direction and merge timing differ per vendor",
+});
+
+// Error tracking. Grouping/fingerprinting, source-map upload, PII
+// scrubbing and sampling are T2; only init/client, capture, message,
+// user/context and breadcrumb names map. rollbar capture covers both
+// error and critical levels (synonyms, collapse reported when both
+// are used in one module).
+defineGroup("errortracking", [
+  M("sentry", "typescript", ["@sentry/node"], {
+    init: "Sentry.init", capture: "Sentry.captureException",
+    message: "Sentry.captureMessage", user: "Sentry.setUser",
+    breadcrumb: "Sentry.addBreadcrumb", context: "Sentry.setContext",
+    tag: "Sentry.setTag", span: "Sentry.startSpan",
+  }),
+  M("bugsnag", "typescript", ["@bugsnag/js"], {
+    init: "Bugsnag.start", capture: "Bugsnag.notify",
+    breadcrumb: "Bugsnag.leaveBreadcrumb", user: "Bugsnag.setUser",
+    context: "Bugsnag.addMetadata",
+    featureFlag: "Bugsnag.addFeatureFlag",
+  }),
+  M("rollbar", "typescript", ["rollbar"], {
+    client: "Rollbar", capture: ["rollbar.error", "rollbar.critical"],
+    message: "rollbar.info", configure: "rollbar.configure",
+  }),
+  M("airbrake", "typescript", ["@airbrake/node"], {
+    client: "Notifier", capture: "notifier.notify",
+    filter: "notifier.addFilter",
+  }),
+  M("honeybadger", "typescript", ["@honeybadger-io/js"], {
+    init: "Honeybadger.configure", capture: "Honeybadger.notify",
+    context: "Honeybadger.setContext",
+    breadcrumb: "Honeybadger.addBreadcrumb",
+  }),
+], {
+  init: "T2 error-tracking init: DSN/project model, sampling, release/source-map wiring differ fundamentally; manual rewrite required",
+  client: "T2 error-tracking client: project/credential model and transport batching differ fundamentally; manual rewrite required",
+  capture: "T1 error capture: grouping/fingerprinting, severity mapping and handled-vs-unhandled classification differ per vendor",
+  message: "T1 error message: message grouping and level vocabulary differ per vendor",
+  user: "T2 error user context: PII fields, scrubbing defaults and retention differ fundamentally; manual rewrite required",
+  breadcrumb: "T1 breadcrumb: category vocabulary, buffer size and auto-instrumentation differ per vendor",
+  context: "T1 error context: context/tag/metadata scoping and merge order differ per vendor",
+  configure: "T2 error-tracking configure: payload/person/environment model differs fundamentally; manual rewrite required",
+});
+
+// PDF generation. Layout models are T2 apart (imperative cursor vs
+// document-definition vs component tree vs HTML/CSS vs flowables);
+// only factory, text, save/render and addPage names map. reactpdf
+// page/text/view have no imperative counterpart and stay unmapped
+// against jspdf/pdfkit; its render bridges to pdfmake getBuffer,
+// weasyprint write_pdf and reportlab build as output generation only.
+defineGroup("pdf", [
+  M("jspdf", "typescript", ["jspdf"], {
+    factory: "jsPDF", text: "doc.text", save: "doc.save",
+    addPage: "doc.addPage", image: "doc.addImage",
+    output: "doc.output", setFont: "doc.setFont",
+  }),
+  M("pdfkit", "typescript", ["pdfkit"], {
+    factory: "PDFDocument", text: "doc.text", addPage: "doc.addPage",
+    image: "doc.image", finish: "doc.end", setFont: "doc.font",
+    pipe: "doc.pipe",
+  }),
+  M("pdfmake", "typescript", ["pdfmake"], {
+    factory: "pdfMake.createPdf", save: "pdfDoc.download",
+    render: "pdfDoc.getBuffer", open: "pdfDoc.open",
+    print: "pdfDoc.print",
+  }),
+  M("reactpdf", "typescript", ["@react-pdf/renderer"], {
+    document: "Document", page: "Page", text: "Text", view: "View",
+    render: ["renderToFile", "renderToBuffer", "renderToStream"],
+    stylesheet: "StyleSheet",
+  }),
+  M("weasyprint", "python", ["weasyprint"], {
+    factory: "HTML", render: "html.write_pdf", css: "CSS",
+    fontConfig: "FontConfiguration",
+  }),
+  M("reportlab", "python", ["reportlab"], {
+    factory: "SimpleDocTemplate", render: "doc.build",
+    text: "Paragraph", spacer: "Spacer", table: "Table",
+    pageBreak: "PageBreak",
+  }),
+], {
+  factory: "T2 pdf document: page size/margins, font embedding and layout model differ fundamentally; manual rewrite required",
+  text: "T2 pdf text: cursor coordinates vs flowable/component layout, wrapping and font metrics differ fundamentally; manual rewrite required",
+  save: "T1 pdf save: browser download vs file write and filename handling differ per library",
+  render: "T1 pdf render/output: sync vs async, buffer vs file vs stream and error reporting differ per library",
+  addPage: "T1 pdf addPage: current-page cursor and margin reset semantics differ per library",
+  image: "T1 pdf image: format support, DPI scaling and embedding differ per library",
+  setFont: "T1 pdf font: built-in vs embedded fonts and style naming differ per library",
+  page: "T2 pdf page component: component-tree pagination has no imperative equivalent; manual rewrite required",
+});
+
+// Image processing. Native codec dependencies, colour management and
+// EXIF handling are T2; only factory/open, resize, format, save/
+// buffer, rotate and crop/extract names map. nodecanvas is a drawing
+// surface, not a pipeline: it shares only factory/open/buffer, and
+// resize/format against it stay unmapped.
+defineGroup("image", [
+  // sharp() opens an existing image into a pipeline, so it is the
+  // open concept (Jimp.read/Image.open), not a blank-canvas factory.
+  M("sharp", "typescript", ["sharp"], {
+    open: "sharp", resize: "image.resize", format: "image.toFormat",
+    save: "image.toFile", buffer: "image.toBuffer",
+    rotate: "image.rotate", crop: "image.extract",
+    metadata: "image.metadata", composite: "image.composite",
+  }),
+  M("jimp", "typescript", ["jimp"], {
+    open: "Jimp.read", resize: "image.resize",
+    save: ["image.write", "image.writeAsync"],
+    buffer: ["image.getBuffer", "image.getBufferAsync"],
+    rotate: "image.rotate", crop: "image.crop", flip: "image.flip",
+  }),
+  M("pillow", "python", ["PIL"], {
+    factory: "Image.new", open: "Image.open", resize: "image.resize",
+    save: "image.save", rotate: "image.rotate", crop: "image.crop",
+    convert: "image.convert", thumbnail: "image.thumbnail",
+  }),
+  M("nodecanvas", "typescript", ["canvas"], {
+    factory: "createCanvas", open: "loadImage",
+    buffer: "canvas.toBuffer", draw: "ctx.drawImage",
+    text: "ctx.fillText", context: "canvas.getContext",
+  }),
+  M("gm", "typescript", ["gm"], {
+    factory: "gm", resize: "image.resize", format: "image.setFormat",
+    save: "image.write", buffer: "image.toBuffer",
+    rotate: "image.rotate", crop: "image.crop", size: "image.size",
+  }),
+], {
+  factory: "T2 image factory: native codec dependencies, colour management and EXIF defaults differ fundamentally; manual rewrite required",
+  open: "T2 image open: native codec dependencies, format sniffing, animated/multi-frame handling and lazy vs eager decode differ fundamentally; manual rewrite required",
+  resize: "T1 image resize: fit modes, kernel/filter choice and aspect-ratio defaults differ per library",
+  format: "T1 image format: encoder options, quality scales and metadata stripping differ per library",
+  save: "T1 image save: format inference from extension, async/callback shape and overwrite semantics differ",
+  buffer: "T1 image buffer: output format argument position and mime naming differ per library",
+  rotate: "T1 image rotate: EXIF auto-rotation, background fill and angle direction differ per library",
+  crop: "T1 image crop/extract: coordinate origin, box vs region-object argument shape, bounds checking and pre/post-resize ordering differ per library",
+  convert: "T1 image convert: colour-mode vocabulary and palette handling differ per library",
+});
