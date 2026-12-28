@@ -9,8 +9,28 @@ refusal, never silent loss.
 
 ## Status
 
-Design / pre-build alignment. No build code yet.
-Build starts only after every ADR is explicitly approved.
+Translator engine core BUILT 2026-12-28 (Patrik order superseding ADR gate
+for this slice; rest of slop design still gated). 11 languages any->any via
+IR presets: TypeScript, JavaScript, Python, Rust, Go, Java, C#, PHP, Ruby,
+Kotlin + Swift (spec-driven). 43 framework/lib presets with pair mappings
+(express/fastify/koa/fastapi/flask/gin/axum, react/vue/svelte,
+lodash/underscore, requests/httpx/axios, ...). T0 exact / T1 bridged+reported /
+T2 refused, never silent loss. Differential verify (run both, compare stdout).
+
+```sh
+bun src/cli.ts list
+bun src/cli.ts translate --to rust examples/add.py
+bun src/cli.ts translate --from python --to go - < examples/add.py
+bun src/cli.ts framework --from express --to fastify app.ts
+bun test   # 82 pass
+```
+
+API: `translate(src, from, to)`, `tryTranslate`, `translateFramework`,
+`definePreset` (hand), `presetFromSpec` (new language as data),
+`verifyTranslation`. Docs: [TRANSLATOR](docs/TRANSLATOR.md),
+[ADDING-A-LANGUAGE](docs/ADDING-A-LANGUAGE.md). Honest limit: subset
+translators, not full compilers — unsupported constructs refuse (T2)
+instead of emitting wrong code.
 
 ## Docs
 

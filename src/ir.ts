@@ -1,0 +1,89 @@
+// slop IR — language-neutral module. Every preset lifts to this, emits from this.
+// A->B is lift(A) then emit(B): 2N adapters, never N^2.
+
+export type Span = { start: number; end: number; line: number };
+
+export type Type =
+  | { kind: "int" } | { kind: "float" } | { kind: "bool" }
+  | { kind: "string" } | { kind: "void" } | { kind: "any" }
+  | { kind: "array"; of: Type }
+  | { kind: "map"; key: Type; value: Type }
+  | { kind: "option"; of: Type }
+  | { kind: "named"; name: string; args?: Type[] }
+  | { kind: "fn"; params: Type[]; ret: Type };
+
+export const T = {
+  int: { kind: "int" } as Type, float: { kind: "float" } as Type,
+  bool: { kind: "bool" } as Type, string: { kind: "string" } as Type,
+  void: { kind: "void" } as Type, any: { kind: "any" } as Type,
+  array: (of: Type): Type => ({ kind: "array", of }),
+  map: (key: Type, value: Type): Type => ({ kind: "map", key, value }),
+  option: (of: Type): Type => ({ kind: "option", of }),
+  named: (name: string, args?: Type[]): Type => ({ kind: "named", name, args }),
+};
+
+export type Expr =
+  | { kind: "int"; value: number; span?: Span }
+  | { kind: "float"; value: number; span?: Span }
+  | { kind: "bool"; value: boolean; span?: Span }
+  | { kind: "string"; value: string; span?: Span }
+  | { kind: "interp"; parts: (string | Expr)[]; span?: Span } // f-string / template / format!
+  | { kind: "null"; span?: Span }
+  | { kind: "name"; name: string; span?: Span }
+  | { kind: "array"; items: Expr[]; span?: Span }
+  | { kind: "map"; entries: { key: Expr; value: Expr }[]; span?: Span }
+  | { kind: "binary"; op: string; left: Expr; right: Expr; span?: Span }
+  | { kind: "unary"; op: string; expr: Expr; span?: Span }
+  | { kind: "call"; callee: Expr; args: Expr[]; span?: Span }
+  | { kind: "member"; object: Expr; name: string; span?: Span }
+  | { kind: "index"; object: Expr; index: Expr; span?: Span }
+  | { kind: "lambda"; params: Param[]; ret?: Type; body: Expr | Stmt[]; span?: Span }
+  | { kind: "await"; expr: Expr; span?: Span }
+  | { kind: "native"; source: string; lang: string; span?: Span }; // T2, stays home
+
+export type Stmt =
+  | { kind: "let"; name: string; type?: Type; mutable: boolean; init?: Expr; span?: Span }
+  | { kind: "assign"; target: Expr; op: string; value: Expr; span?: Span } // op: = += -= *= /=
+  | { kind: "return"; value?: Expr; span?: Span }
+  | { kind: "expr"; expr: Expr; span?: Span }
+  | { kind: "if"; cond: Expr; then: Stmt[]; else?: Stmt[]; span?: Span }
+  | { kind: "while"; cond: Expr; body: Stmt[]; span?: Span }
+  | { kind: "forRange"; name: string; from: Expr; to: Expr; inclusive?: boolean; body: Stmt[]; span?: Span }
+  | { kind: "forEach"; name: string; iter: Expr; body: Stmt[]; span?: Span }
+  | { kind: "forC"; init?: Stmt; cond?: Expr; step?: Stmt; body: Stmt[]; span?: Span }
+  | { kind: "break"; span?: Span }
+  | { kind: "continue"; span?: Span }
+  | { kind: "comment"; text: string; span?: Span }
+  | { kind: "native"; source: string; lang: string; span?: Span };
+
+export type Param = { name: string; type?: Type; default?: Expr };
+
+export type Decl =
+  | { kind: "fn"; name: string; params: Param[]; ret?: Type; body: Stmt[]; async?: boolean; exported?: boolean; span?: Span }
+  | { kind: "struct"; name: string; fields: { name: string; type?: Type }[]; exported?: boolean; span?: Span }
+  | { kind: "enum"; name: string; variants: string[]; exported?: boolean; span?: Span }
+  | { kind: "const"; name: string; type?: Type; value: Expr; exported?: boolean; span?: Span }
+  | { kind: "import"; source: string; names?: string[]; alias?: string; span?: Span }
+  | { kind: "alias"; name: string; type: Type; span?: Span }
+  | { kind: "comment"; text: string; span?: Span }
+  | { kind: "native"; source: string; lang: string; span?: Span };
+
+export type Module = { name?: string; decls: Decl[] };
+
+/** Canonical JSON (sorted keys) — hash-equal IR across lift/emit round-trips. */
+export function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o).filter((k) => o[k] !== undefined && k !== "span").sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v) ?? "null";
+}
+
+export function irHash(m: Module): string {
+  let h = 0x811c9dc5;
+  const s = canonical(m);
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}

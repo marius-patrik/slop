@@ -1,0 +1,774 @@
+import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
+import { T } from "../ir";
+import { Losses } from "../loss";
+import { lex, Parser, type Tok } from "../parse";
+import { definePreset } from "../preset";
+import { indent, renameCalls } from "../emit";
+
+// PHP preset. Variables lose their $ in IR (name "x", "this" for $this);
+// echo becomes the neutral print call; "." concatenation becomes IR "+"
+// (re-emitted as "." when an operand is string-ish); -> / :: become member.
+
+const stripVar = (n: string) => n.replace(/^\$+/, "");
+
+/** Strip php open/close tags and hash comments. */
+function preprocess(src: string): string {
+  src = src.replace(/<\?=\s*([\s\S]*?)\?>/g, "echo $1;");
+  src = src.replace(/<\?php\b/g, " ").replace(/<\?/g, " ").replace(/\?>/g, " ");
+  let out = "", i = 0, quote: string | null = null;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (quote) {
+      out += c;
+      if (c === "\\" && i + 1 < src.length) { out += src[i + 1]; i += 2; continue; }
+      if (c === quote) quote = null;
+      i++; continue;
+    }
+    if (c === '"' || c === "'" || c === "`") { quote = c; out += c; i++; continue; }
+    if (c === "/" && src[i + 1] === "/") { // copy line comment for the lexer
+      while (i < src.length && src[i] !== "\n") out += src[i++];
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      out += "/*"; i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) out += src[i++];
+      out += "*/"; i += 2; continue;
+    }
+    if (c === "#") {
+      if (src[i + 1] === "[") { // attribute: drop balanced #[...]
+        let depth = 0;
+        while (i < src.length) {
+          if (src[i] === "[") depth++;
+          if (src[i] === "]") { depth--; i++; if (depth === 0) break; continue; }
+          if (src[i] === "\n") out += "\n";
+          i++;
+        }
+        out += " "; continue;
+      }
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+
+/** Token rewrites: -> and :: to member ".", "." concat to "+", ".=" to "+=". */
+function phpToks(src: string): Tok[] {
+  const raw = lex(src);
+  const out: Tok[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const t = raw[i]!, n = raw[i + 1];
+    const prev = out[out.length - 1];
+    if (t.kind === "ident" && t.value.startsWith("$") &&
+        (prev?.value === "." || prev?.value === "?.")) { // $obj->$prop / Foo::$prop
+      out.push({ ...t, value: stripVar(t.value) });
+      continue;
+    }
+    if (t.kind === "ident" && n?.kind === "ident" &&
+        src.slice(t.span.end, n.span.start) === "\\") { // Foo\Bar namespace
+      out.push({ ...t, value: `${t.value}_${n.value}`, span: { ...t.span, end: n.span.end } });
+      i++; continue;
+    }
+    if (t.value === "?" && n?.value === "->") { out.push({ ...t, value: "?." }); i++; continue; }
+    if (t.value === "->" || t.value === "::") { out.push({ ...t, value: "." }); continue; }
+    if (t.value === "." && n?.value === "=") { out.push({ ...t, value: "+=" }); i++; continue; }
+    if (t.value === ".") { out.push({ ...t, value: "+" }); continue; }
+    out.push(t);
+  }
+  return out;
+}
+
+function interpFromString(value: string, losses: Losses): Expr {
+  const parts: (string | Expr)[] = [];
+  let lit = "", i = 0, found = false;
+  const flush = () => { parts.push(lit); lit = ""; };
+  while (i < value.length) {
+    if (value.startsWith("{$", i)) {
+      const j = value.indexOf("}", i + 2);
+      if (j > i) {
+        flush(); found = true;
+        parts.push(parseExprSource(value.slice(i + 1, j), losses));
+        i = j + 1; continue;
+      }
+    }
+    const m = /^\$\{([A-Za-z_]\w*)\}|^\$([A-Za-z_]\w*(?:->[A-Za-z_]\w*|\[[^\]]*\])?)/.exec(value.slice(i));
+    if (m) {
+      flush(); found = true;
+      parts.push(m[1] ? { kind: "name", name: m[1] } : parseExprSource("$" + m[2], losses));
+      i += m[0].length; continue;
+    }
+    lit += value[i++];
+  }
+  if (!found) return { kind: "string", value };
+  flush();
+  return { kind: "interp", parts };
+}
+
+function parseExprSource(src: string, losses: Losses): Expr {
+  try { return makeParser(src, losses).parseExpr(); }
+  catch { return { kind: "name", name: stripVar(src.trim()) }; }
+}
+
+export function parsePhpType(p: Parser, losses: Losses): Type {
+  if (p.match("?")) return T.option(parsePhpType(p, losses));
+  const name = p.next().value;
+  let t: Type;
+  switch (name.toLowerCase()) {
+    case "int": t = T.int; break;
+    case "float": case "double": t = T.float; break;
+    case "string": t = T.string; break;
+    case "bool": t = T.bool; break;
+    case "void": case "never": t = T.void; break;
+    case "array": case "iterable": t = T.array(T.any); break;
+    case "mixed": case "object": t = T.any; break;
+    case "callable": t = { kind: "fn", params: [], ret: T.any }; break;
+    case "null": case "false": t = T.option(T.any); break;
+    default: t = T.named(name);
+  }
+  while (p.is("|")) {
+    p.next();
+    const other = p.next().value;
+    if (other.toLowerCase() === "null") t = T.option(t);
+    else { losses.t1("php/union-type", `union with ${other} lowered to any`); t = T.any; }
+  }
+  while (p.is("&") && p.peek(1).kind === "ident" && !p.peek(1).value.startsWith("$")) {
+    p.next(); p.next();
+    losses.t1("php/intersection-type", "intersection type lowered to any");
+    t = T.any;
+  }
+  return t;
+}
+
+function parseParams(p: Parser, losses: Losses): { params: Param[]; promoted: { name: string; type?: Type }[] } {
+  p.expect("(");
+  const params: Param[] = [], promoted: { name: string; type?: Type }[] = [];
+  while (!p.is(")") && !p.eof()) {
+    let isPromoted = false;
+    while (["public", "private", "protected", "readonly"].includes(p.peek().value)) {
+      if (p.peek().value !== "readonly") isPromoted = true;
+      p.next();
+    }
+    let type: Type | undefined;
+    const t = p.peek(), n = p.peek(1);
+    if (p.is("?") || (t.kind === "ident" && !t.value.startsWith("$") &&
+        (n.value.startsWith("$") || n.value === "|" || n.value === "&" || n.value === "...")))
+      type = parsePhpType(p, losses);
+    if (p.match("...")) losses.t1("php/variadic", "variadic parameter lowered to plain parameter");
+    p.match("&");
+    const name = stripVar(p.ident());
+    const def = p.match("=") ? p.parseExpr() : undefined;
+    params.push({ name, type, default: def });
+    if (isPromoted) promoted.push({ name, type });
+    if (!p.match(",")) break;
+  }
+  p.expect(")");
+  return { params, promoted };
+}
+
+function parseBlock(p: Parser, losses: Losses, scope: Set<string>): Stmt[] {
+  p.expect("{");
+  const body: Stmt[] = [];
+  while (!p.is("}") && !p.eof()) { const s = parseStmt(p, losses, scope); if (s) body.push(s); }
+  p.expect("}");
+  return body;
+}
+
+function parseBody(p: Parser, losses: Losses, scope: Set<string>): Stmt[] {
+  if (p.is("{")) return parseBlock(p, losses, scope);
+  if (p.match(";")) return [];
+  const s = parseStmt(p, losses, scope);
+  return s ? [s] : [];
+}
+
+function skipBalanced(p: Parser, open: string, close: string) {
+  p.expect(open);
+  let depth = 1;
+  while (!p.eof() && depth > 0) {
+    const v = p.next().value;
+    if (v === open) depth++;
+    if (v === close) depth--;
+  }
+}
+
+function skipToSemi(p: Parser) {
+  while (!p.eof() && !p.is(";") && !p.is("}")) p.next();
+  p.match(";");
+}
+
+function assignValue(p: Parser, losses: Losses, scope: Set<string>): Expr {
+  const e = p.parseExpr();
+  if (p.is("=") && e.kind === "name") { // chained $a = $b = 1
+    p.next(); scope.add(e.name);
+    losses.t1("php/chained-assign", "chained assignment flattened");
+    return assignValue(p, losses, scope);
+  }
+  return e;
+}
+
+export function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
+  p.skipSemis();
+  const t = p.peek();
+  if (p.eof() || p.is("}")) return null;
+  if (t.kind === "comment") { p.next(); return { kind: "comment", text: t.value }; }
+  if (t.value === "echo" || (t.value === "print" && p.peek(1).value !== "(")) {
+    p.next();
+    const args: Expr[] = [];
+    if (!p.is(";") && !p.is("}")) { do { args.push(p.parseExpr()); } while (p.match(",")); }
+    p.match(";");
+    return { kind: "expr", expr: { kind: "call", callee: { kind: "name", name: "print" }, args } };
+  }
+  if (t.value === "return") {
+    p.next();
+    const v = p.is(";") || p.is("}") ? undefined : p.parseExpr();
+    p.match(";");
+    return { kind: "return", value: v };
+  }
+  if (t.value === "if" || t.value === "elseif") {
+    p.next(); p.expect("("); const cond = p.parseExpr(); p.expect(")");
+    const then = parseBody(p, losses, scope);
+    let els: Stmt[] | undefined;
+    if (p.is("elseif")) els = [parseStmt(p, losses, scope)!];
+    else if (p.match("else")) els = (p.is("if") || p.is("elseif")) ? [parseStmt(p, losses, scope)!] : parseBody(p, losses, scope);
+    return { kind: "if", cond, then, else: els };
+  }
+  if (t.value === "while") {
+    p.next(); p.expect("("); const cond = p.parseExpr(); p.expect(")");
+    return { kind: "while", cond, body: parseBody(p, losses, scope) };
+  }
+  if (t.value === "do") {
+    p.next();
+    const body = parseBody(p, losses, scope);
+    p.expect("while"); p.expect("("); const cond = p.parseExpr(); p.expect(")"); p.match(";");
+    losses.t1("php/do-while", "do-while lowered to body + while (body duplicated in IR shape)");
+    return { kind: "if", cond: { kind: "bool", value: true }, then: [...body, { kind: "while", cond, body }] };
+  }
+  if (t.value === "for") {
+    p.next(); p.expect("(");
+    const init = p.match(";") ? undefined : parseStmt(p, losses, scope) ?? undefined;
+    const cond = p.is(";") ? undefined : p.parseExpr();
+    p.expect(";");
+    let step: Stmt | undefined;
+    if (!p.is(")")) {
+      const e = p.parseExpr();
+      while (p.match(",")) { p.parseExpr(); losses.t1("php/for-step", "extra for-step expression dropped"); }
+      step = e.kind === "binary" && (e.op === "+=" || e.op === "-=")
+        ? { kind: "assign", target: e.left, op: e.op, value: e.right }
+        : { kind: "expr", expr: e };
+    }
+    p.expect(")");
+    return { kind: "forC", init, cond, step, body: parseBody(p, losses, scope) };
+  }
+  if (t.value === "foreach") {
+    p.next(); p.expect("(");
+    const iter = p.parseExpr();
+    p.expect("as"); p.match("&");
+    const first = stripVar(p.ident());
+    let name = first;
+    if (p.match("=>")) {
+      p.match("&");
+      name = stripVar(p.ident());
+      losses.t1("php/foreach-key", `foreach key $${first} dropped in IR forEach`);
+    }
+    p.expect(")");
+    scope.add(name);
+    return { kind: "forEach", name, iter, body: parseBody(p, losses, scope) };
+  }
+  if (t.value === "switch") {
+    p.next(); skipBalanced(p, "(", ")");
+    if (p.is("{")) skipBalanced(p, "{", "}");
+    losses.t1("php/switch", "switch statement dropped (no IR switch)");
+    return { kind: "comment", text: "slop: php switch dropped" };
+  }
+  if (t.value === "try") {
+    p.next();
+    const body = parseBlock(p, losses, scope);
+    let handler: Stmt[] = [];
+    if (p.match("catch")) { if (p.is("(")) skipBalanced(p, "(", ")"); handler = parseBlock(p, losses, scope); }
+    if (p.match("finally")) handler = [...handler, ...parseBlock(p, losses, scope)];
+    losses.t1("php/try", "try/catch lowered to if/else shape; exception flow not preserved");
+    return { kind: "if", cond: { kind: "bool", value: true }, then: body, else: handler.length ? handler : undefined };
+  }
+  if (t.value === "throw") {
+    p.next(); const e = p.parseExpr(); p.match(";");
+    return { kind: "expr", expr: { kind: "call", callee: { kind: "name", name: "throw" }, args: [e] } };
+  }
+  if (t.value === "break" || t.value === "continue") {
+    p.next(); if (p.peek().kind === "num") p.next(); p.match(";");
+    return { kind: t.value };
+  }
+  if (t.value === "global" || t.value === "unset" || t.value === "declare") {
+    p.next(); skipToSemi(p);
+    return { kind: "comment", text: `slop: php ${t.value} dropped` };
+  }
+  if (t.value === "static" && p.peek(1).value !== "function" && p.peek(1).value !== "fn") {
+    p.next(); // static local: fall through to assignment
+    return parseStmt(p, losses, scope);
+  }
+  if (t.value === "function" && p.peek(1).kind === "ident") { // nested named fn
+    p.next(); p.match("&");
+    const name = p.ident();
+    const { params } = parseParams(p, losses);
+    const ret = p.match(":") ? parsePhpType(p, losses) : undefined;
+    const body = parseBlock(p, losses, new Set(params.map((x) => x.name)));
+    scope.add(name);
+    return { kind: "let", name, mutable: false, init: { kind: "lambda", params, ret, body } };
+  }
+  if (["class", "interface", "trait", "enum"].includes(t.value) ||
+      (["abstract", "final", "readonly"].includes(t.value) && p.peek(1).value === "class")) {
+    parseTypeDecl(p, losses);
+    losses.t1("php/nested-type", "type declared inside a block lowered away from statement position");
+    return { kind: "comment", text: "slop: php nested type declaration" };
+  }
+  const e = p.parseExpr();
+  if (["=", "+=", "-=", "*=", "/=", "%="].includes(p.peek().value)) {
+    const op = p.next().value;
+    const value = assignValue(p, losses, scope);
+    p.match(";");
+    if (op === "=" && e.kind === "name" && !scope.has(e.name)) {
+      scope.add(e.name);
+      return { kind: "let", name: e.name, mutable: true, init: value };
+    }
+    if (e.kind === "name") scope.add(e.name);
+    return { kind: "assign", target: e, op, value };
+  }
+  p.match(";");
+  if (e.kind === "binary" && (e.op === "+=" || e.op === "-="))
+    return { kind: "assign", target: e.left, op: e.op, value: e.right };
+  return { kind: "expr", expr: e };
+}
+
+function parseArrayLike(p: Parser, losses: Losses, end: string): Expr {
+  const items: Expr[] = [];
+  const entries: { key: Expr; value: Expr }[] = [];
+  let autoKey = 0;
+  if (p.match(end)) return { kind: "array", items };
+  for (;;) {
+    p.match("...");
+    p.match("&");
+    const first = p.parseExpr();
+    if (p.match("=>")) {
+      p.match("&");
+      const value = p.parseExpr();
+      entries.push({ key: first, value });
+      if (first.kind === "int") autoKey = Math.max(autoKey, first.value + 1);
+    } else if (entries.length) {
+      entries.push({ key: { kind: "int", value: autoKey++ }, value: first });
+    } else items.push(first);
+    if (p.match(",")) { if (p.is(end)) break; continue; }
+    break;
+  }
+  p.expect(end);
+  if (entries.length) {
+    const all = items.map((value, i) => ({ key: { kind: "int", value: i } as Expr, value })).concat(entries);
+    return { kind: "map", entries: all };
+  }
+  return { kind: "array", items };
+}
+
+function collectThisFields(stmts: Stmt[], fields: { name: string; type?: Type }[]) {
+  for (const s of stmts) {
+    const target = s.kind === "assign" ? s.target : null;
+    if (target?.kind === "member" && target.object.kind === "name" &&
+        target.object.name === "this" && !fields.some((f) => f.name === target.name))
+      fields.push({ name: target.name });
+    if (s.kind === "if") { collectThisFields(s.then, fields); if (s.else) collectThisFields(s.else, fields); }
+    if (s.kind === "while" || s.kind === "forEach" || s.kind === "forRange" || s.kind === "forC")
+      collectThisFields(s.body, fields);
+  }
+}
+
+function parseTypeDecl(p: Parser, losses: Losses): Decl[] {
+  while (["abstract", "final", "readonly"].includes(p.peek().value)) p.next();
+  const kw = p.next().value; // class | interface | trait | enum
+  const name = p.ident();
+  if (kw === "enum") {
+    if (p.match(":")) p.next(); // backing type
+    if (p.match("implements")) while (!p.is("{") && !p.eof()) p.next();
+    p.expect("{");
+    const variants: string[] = [];
+    while (!p.is("}") && !p.eof()) {
+      p.skipSemis();
+      if (p.is("}")) break;
+      if (p.match("case")) { variants.push(p.ident()); if (p.match("=")) p.parseExpr(); p.match(";"); }
+      else if (p.is("function") || ["public", "private", "protected", "static"].includes(p.peek().value)) {
+        losses.t1("php/enum-method", `enum ${name} method dropped`);
+        while (!p.is("{") && !p.is(";") && !p.eof()) p.next();
+        if (p.is("{")) skipBalanced(p, "{", "}"); else p.match(";");
+      } else skipToSemi(p);
+    }
+    p.expect("}");
+    return [{ kind: "enum", name, variants, exported: true }];
+  }
+  if (kw === "interface" || kw === "trait") {
+    while (!p.is("{") && !p.eof()) p.next();
+    if (p.is("{")) skipBalanced(p, "{", "}");
+    losses.t1(`php/${kw}`, `${kw} ${name} lowered to empty struct; members dropped`);
+    return [{ kind: "struct", name, fields: [], exported: true }];
+  }
+  // class
+  if (p.match("extends")) p.next();
+  if (p.match("implements")) while (!p.is("{") && !p.eof()) p.next();
+  p.expect("{");
+  const fields: { name: string; type?: Type }[] = [];
+  const extra: Decl[] = [];
+  const addField = (fname: string, type?: Type) => {
+    const f = fields.find((x) => x.name === fname);
+    if (f) { if (!f.type && type) f.type = type; } else fields.push({ name: fname, type });
+  };
+  while (!p.is("}") && !p.eof()) {
+    p.skipSemis();
+    if (p.is("}")) break;
+    if (p.peek().kind === "comment") { p.next(); continue; }
+    if (p.is("use")) { p.next(); skipToSemi(p); losses.t1("php/trait-use", `trait use in ${name} dropped`); continue; }
+    while (["public", "private", "protected", "static", "abstract", "final", "readonly", "var"].includes(p.peek().value)) p.next();
+    if (p.match("const")) {
+      const cname = p.ident();
+      const value = p.match("=") ? p.parseExpr() : { kind: "null" } as Expr;
+      p.match(";");
+      extra.push({ kind: "const", name: cname, value, exported: true });
+      continue;
+    }
+    if (p.is("function")) {
+      p.next(); p.match("&");
+      const mname = p.ident();
+      const { params, promoted } = parseParams(p, losses);
+      for (const f of promoted) addField(f.name, f.type);
+      const ret = p.match(":") ? parsePhpType(p, losses) : undefined;
+      const body = p.match(";") ? [] : parseBlock(p, losses, new Set(params.map((x) => x.name)));
+      if (mname === "__construct") collectThisFields(body, fields);
+      else {
+        losses.t1("php/method", `method ${name}::${mname} lowered to fn ${name}_${mname}`);
+        extra.push({ kind: "fn", name: `${name}_${mname}`, params, ret, body, exported: true });
+      }
+      continue;
+    }
+    // property: [type] $name [= default] (, $other)* ;
+    let type: Type | undefined;
+    const t = p.peek(), n = p.peek(1);
+    if (p.is("?") || (t.kind === "ident" && !t.value.startsWith("$") &&
+        (n.value.startsWith("$") || n.value === "|")))
+      type = parsePhpType(p, losses);
+    if (p.peek().value.startsWith("$")) {
+      for (;;) {
+        addField(stripVar(p.ident()), type);
+        if (p.match("=")) p.parseExpr();
+        if (!p.match(",")) break;
+      }
+      p.match(";");
+    } else skipToSemi(p);
+  }
+  p.expect("}");
+  return [{ kind: "struct", name, fields, exported: true }, ...extra];
+}
+
+function makeParser(source: string, losses: Losses): Parser {
+  const p = new Parser(phpToks(source), "php");
+  p.keywords = {
+    true: { kind: "bool", value: true }, True: { kind: "bool", value: true }, TRUE: { kind: "bool", value: true },
+    false: { kind: "bool", value: false }, False: { kind: "bool", value: false }, FALSE: { kind: "bool", value: false },
+    null: { kind: "null" }, Null: { kind: "null" }, NULL: { kind: "null" },
+  };
+  p.opMap = { "===": "==", "!==": "!=", "??": "||", and: "&&", or: "||", xor: "||", instanceof: "==" };
+  p.primaryHook = (pp) => {
+    const t = pp.peek();
+    if (t.kind === "str" && t.value.includes("$")) { pp.next(); return interpFromString(t.value, losses); }
+    if (t.kind === "ident" && t.value.startsWith("$"))
+      return { kind: "name", name: stripVar(pp.next().value) };
+    if (t.value === "static" && (pp.peek(1).value === "function" || pp.peek(1).value === "fn")) pp.next();
+    if (pp.is("function")) {
+      pp.next(); pp.match("&");
+      if (pp.peek().kind === "ident" && pp.peek(1).value === "(") pp.next(); // named, in expr position
+      const { params } = parseParams(pp, losses);
+      if (pp.match("use")) { skipBalanced(pp, "(", ")"); losses.t1("php/closure-use", "closure use-captures dropped"); }
+      const ret = pp.match(":") ? parsePhpType(pp, losses) : undefined;
+      const body = parseBlock(pp, losses, new Set(params.map((x) => x.name)));
+      return { kind: "lambda", params, ret, body };
+    }
+    if (pp.is("fn") && pp.peek(1).value === "(") {
+      pp.next();
+      const { params } = parseParams(pp, losses);
+      const ret = pp.match(":") ? parsePhpType(pp, losses) : undefined;
+      pp.expect("=>");
+      return { kind: "lambda", params, ret, body: pp.parseExpr() };
+    }
+    if (pp.is("new")) {
+      pp.next();
+      if (pp.is("class")) { // anonymous class
+        pp.next();
+        if (pp.is("(")) skipBalanced(pp, "(", ")");
+        while (!pp.is("{") && !pp.eof()) pp.next();
+        if (pp.is("{")) skipBalanced(pp, "{", "}");
+        losses.t1("php/anon-class", "anonymous class lowered to Anonymous() call");
+        return { kind: "call", callee: { kind: "name", name: "Anonymous" }, args: [] };
+      }
+      const cls = stripVar(pp.next().value);
+      const args: Expr[] = [];
+      if (pp.match("(")) {
+        if (!pp.is(")")) do { pp.match("..."); args.push(pp.parseExpr()); } while (pp.match(","));
+        pp.expect(")");
+      }
+      return { kind: "call", callee: { kind: "name", name: cls }, args };
+    }
+    if (pp.is("clone")) { pp.next(); return { kind: "call", callee: { kind: "name", name: "clone" }, args: [pp.parsePostfix()] }; }
+    if (pp.is("array") && pp.peek(1).value === "(") { pp.next(); pp.expect("("); return parseArrayLike(pp, losses, ")"); }
+    if (pp.is("[")) { pp.next(); return parseArrayLike(pp, losses, "]"); }
+    if (pp.is("(") && ["int", "float", "string", "bool", "array", "object"].includes(pp.peek(1).value) && pp.peek(2).value === ")") {
+      pp.next(); const cast = pp.next().value; pp.next();
+      return { kind: "call", callee: { kind: "name", name: cast }, args: [pp.parseUnary()] };
+    }
+    if (pp.is("match") && pp.peek(1).value === "(") {
+      pp.next(); skipBalanced(pp, "(", ")");
+      losses.t2("php/match", "match expression is native-only");
+      return { kind: "native", source: "match(...)", lang: "php" };
+    }
+    if (pp.is("...") && pp.peek(1).value === ")") { // first-class callable strlen(...)
+      pp.next(); losses.t1("php/first-class-callable", "first-class callable lowered to placeholder");
+      return { kind: "name", name: "_" };
+    }
+    if (pp.is("...") || pp.is("&")) { pp.next(); return pp.parseUnary(); }
+    // named argument: foo(name: 1) -> map entry arg
+    if (t.kind === "ident" && !t.value.startsWith("$") && pp.peek(1).value === ":" &&
+        ["(", ","].includes(pp.toks[pp.pos - 1]?.value ?? "")) {
+      const key = pp.next().value; pp.expect(":");
+      return { kind: "map", entries: [{ key: { kind: "string", value: key }, value: pp.parseExpr() }] };
+    }
+    return null;
+  };
+  return p;
+}
+
+// ---- emit ----
+
+export function phpType(t?: Type): string | null {
+  if (!t) return null;
+  switch (t.kind) {
+    case "int": return "int"; case "float": return "float";
+    case "string": return "string"; case "bool": return "bool";
+    case "void": return "void"; case "any": return null;
+    case "array": case "map": return "array";
+    case "option": { const inner = phpType(t.of); return inner && inner !== "void" ? `?${inner}` : null; }
+    case "named": return t.name;
+    case "fn": return "callable";
+  }
+}
+
+const escLit = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$");
+const stringish = (e: Expr): boolean =>
+  e.kind === "string" || e.kind === "interp" ||
+  (e.kind === "binary" && e.op === "+" && (stringish(e.left) || stringish(e.right)));
+const unparen = (s: string) => s.startsWith("(") && s.endsWith(")") ? s.slice(1, -1) : s;
+
+function expr(e: Expr, losses: Losses): string {
+  const self = (x: Expr) => expr(x, losses);
+  switch (e.kind) {
+    case "int": case "float": return String(e.value);
+    case "bool": return e.value ? "true" : "false";
+    case "string": return `"${escLit(e.value)}"`;
+    case "null": return "null";
+    case "name":
+      if (e.name === "this") return "$this";
+      return /^[A-Z][A-Z0-9_]*$/.test(e.name) ? e.name : `$${e.name}`;
+    case "interp": {
+      const simple = e.parts.every((x) => typeof x === "string" ||
+        x.kind === "name" || x.kind === "member" || x.kind === "index");
+      if (simple)
+        return '"' + e.parts.map((x) => typeof x === "string" ? escLit(x) : `{${self(x)}}`).join("") + '"';
+      const segs = e.parts
+        .filter((x) => !(typeof x === "string" && x === ""))
+        .map((x) => typeof x === "string" ? `"${escLit(x)}"` : self(x));
+      return segs.length ? segs.join(" . ") : '""';
+    }
+    case "array": return `[${e.items.map(self).join(", ")}]`;
+    case "map": return `[${e.entries.map(({ key, value }) => `${self(key)} => ${self(value)}`).join(", ")}]`;
+    case "binary": {
+      if (e.op === "//") return `intdiv(${self(e.left)}, ${self(e.right)})`;
+      const op = e.op === "==" ? "===" : e.op === "!=" ? "!==" :
+        e.op === "+" && (stringish(e.left) || stringish(e.right)) ? "." : e.op;
+      return `(${self(e.left)} ${op} ${self(e.right)})`;
+    }
+    case "unary": return `${e.op}${self(e.expr)}`;
+    case "call": {
+      const args = e.args.map(self);
+      if (e.callee.kind === "name") {
+        switch (e.callee.name) {
+          case "print": return `print ${args[0] ?? '""'}`;
+          case "len": return `count(${args[0] ?? "[]"})`;
+          case "str": return `(string)(${args[0] ?? '""'})`;
+          case "int": return `(int)(${args[0] ?? "0"})`;
+          case "float": return `(float)(${args[0] ?? "0"})`;
+          case "bool": return `(bool)(${args[0] ?? "false"})`;
+          case "range": return `range(${args[0] ?? "0"}, (${args[1] ?? "0"}) - 1)`;
+          default: return `${e.callee.name}(${args.join(", ")})`;
+        }
+      }
+      return `${self(e.callee)}(${args.join(", ")})`;
+    }
+    case "member":
+      // Capitalized receiver = class constant / static access in PHP idiom.
+      if (e.object.kind === "name" && /^[A-Z]/.test(e.object.name))
+        return `${e.object.name}::${e.name}`;
+      return `${self(e.object)}->${e.name}`;
+    case "index": return `${self(e.object)}[${self(e.index)}]`;
+    case "lambda": {
+      const params = e.params.map((x) => `${phpType(x.type) ? phpType(x.type) + " " : ""}$${x.name}`).join(", ");
+      return Array.isArray(e.body)
+        ? `function (${params}) {\n${indent(stmts(e.body, losses))}\n}`
+        : `fn (${params}) => ${self(e.body)}`;
+    }
+    case "await": losses.t1("php/await", "await dropped; PHP has no async model here"); return self(e.expr);
+    case "native": losses.t2(`native/${e.lang}`, "native block cannot emit as PHP"); return `/* slop T2 native ${e.lang}: ${e.source} */`;
+  }
+}
+
+function ifStr(s: Extract<Stmt, { kind: "if" }>, losses: Losses, kw: string): string {
+  let out = `${kw} (${unparen(expr(s.cond, losses))}) {\n${indent(stmts(s.then, losses))}\n}`;
+  if (s.else?.length === 1 && s.else[0]!.kind === "if")
+    out += " " + ifStr(s.else[0] as Extract<Stmt, { kind: "if" }>, losses, "elseif");
+  else if (s.else) out += ` else {\n${indent(stmts(s.else, losses))}\n}`;
+  return out;
+}
+
+function stmt(s: Stmt, losses: Losses): string {
+  switch (s.kind) {
+    case "let": return `$${s.name} = ${s.init ? expr(s.init, losses) : "null"};`;
+    case "assign": {
+      const op = s.op === "+=" && stringish(s.value) ? ".=" : s.op;
+      return `${expr(s.target, losses)} ${op} ${expr(s.value, losses)};`;
+    }
+    case "return": return `return${s.value ? " " + expr(s.value, losses) : ""};`;
+    case "expr": {
+      if (s.expr.kind === "call" && s.expr.callee.kind === "name" && s.expr.callee.name === "print") {
+        const args = s.expr.args.map((a) => expr(a, losses));
+        return args.length ? `echo ${args.join(' . " " . ')} . PHP_EOL;` : "echo PHP_EOL;";
+      }
+      return `${expr(s.expr, losses)};`;
+    }
+    case "if": return ifStr(s, losses, "if");
+    case "while": return `while (${unparen(expr(s.cond, losses))}) {\n${indent(stmts(s.body, losses))}\n}`;
+    case "forRange":
+      return `for ($${s.name} = ${expr(s.from, losses)}; $${s.name} ${s.inclusive ? "<=" : "<"} ${expr(s.to, losses)}; $${s.name}++) {\n${indent(stmts(s.body, losses))}\n}`;
+    case "forEach":
+      return `foreach (${expr(s.iter, losses)} as $${s.name}) {\n${indent(stmts(s.body, losses))}\n}`;
+    case "forC": {
+      const init = s.init ? stmt(s.init, losses).replace(/;$/, "") : "";
+      const step = s.step ? stmt(s.step, losses).replace(/;$/, "") : "";
+      return `for (${init}; ${s.cond ? unparen(expr(s.cond, losses)) : ""}; ${step}) {\n${indent(stmts(s.body, losses))}\n}`;
+    }
+    case "break": return "break;";
+    case "continue": return "continue;";
+    case "comment": return `// ${s.text}`;
+    case "native": losses.t2(`native/${s.lang}`, "native block cannot emit as PHP"); return `// slop T2 native ${s.lang}: ${s.source}`;
+  }
+}
+const stmts = (ss: Stmt[], losses: Losses) => ss.map((s) => stmt(s, losses)).join("\n");
+
+export const php = definePreset({
+  schema: "slop.preset/1", id: "lang/php", name: "PHP", extensions: ["php"],
+  semantics: { intOverflow: "float53", division: "float", truthiness: "c-like", null: "null", string: "utf8", async: "none", memory: "gc" },
+  liftCalls: { echo: "print", count: "len", strlen: "len", intval: "int", strval: "str", floatval: "float" },
+  emitCalls: { print: "echo", len: "count" },
+  lift(source) {
+    const losses = new Losses();
+    const p = makeParser(preprocess(source), losses);
+    const decls: Decl[] = [];
+    const scope = new Set<string>();
+    const pushMain = (s: Stmt) => {
+      const prev = decls[decls.length - 1];
+      if (prev?.kind === "fn" && prev.name === "_main") prev.body.push(s);
+      else decls.push({ kind: "fn", name: "_main", params: [], body: [s] });
+    };
+    while (!p.eof()) {
+      p.skipSemis();
+      if (p.eof()) break;
+      if (p.is("}")) { p.next(); continue; } // namespace block close
+      const t = p.peek();
+      if (t.kind === "comment") { p.next(); decls.push({ kind: "comment", text: t.value }); continue; }
+      if (p.is("namespace")) {
+        p.next();
+        while (!p.is(";") && !p.is("{") && !p.eof()) p.next();
+        p.match(";"); p.match("{");
+        continue;
+      }
+      if (p.is("use")) {
+        p.next();
+        const names: string[] = [];
+        while (!p.is(";") && !p.eof()) { const v = p.next().value; if (/^[A-Za-z_]/.test(v)) names.push(v); }
+        p.match(";");
+        const src = names[names.length - 1] ?? "";
+        decls.push({ kind: "import", source: src, names: src ? [src] : undefined });
+        continue;
+      }
+      if (["class", "interface", "trait", "enum", "abstract", "final", "readonly"].includes(t.value)) {
+        decls.push(...parseTypeDecl(p, losses));
+        continue;
+      }
+      if (p.is("function")) {
+        p.next(); p.match("&");
+        const name = p.ident();
+        const { params } = parseParams(p, losses);
+        const ret = p.match(":") ? parsePhpType(p, losses) : undefined;
+        decls.push({ kind: "fn", name, params, ret, body: parseBlock(p, losses, new Set(params.map((x) => x.name))), exported: true });
+        continue;
+      }
+      if (p.is("const")) {
+        p.next();
+        const name = p.ident();
+        const value = p.match("=") ? p.parseExpr() : { kind: "null" } as Expr;
+        p.match(";");
+        decls.push({ kind: "const", name, value, exported: true });
+        continue;
+      }
+      if (["require", "require_once", "include", "include_once"].includes(t.value)) {
+        p.next();
+        const e = p.parseExpr(); p.match(";");
+        decls.push({ kind: "import", source: e.kind === "string" ? e.value : e.kind === "name" ? e.name : "unknown" });
+        continue;
+      }
+      const s = parseStmt(p, losses, scope);
+      if (s) {
+        if (s.kind === "expr" && s.expr.kind === "call" && s.expr.callee.kind === "name" &&
+            s.expr.callee.name === "define" && s.expr.args[0]?.kind === "string" && s.expr.args[1])
+          decls.push({ kind: "const", name: (s.expr.args[0] as Extract<Expr, { kind: "string" }>).value, value: s.expr.args[1], exported: true });
+        else pushMain(s);
+      }
+    }
+    const module = renameCalls<Module>({ decls }, { count: "len", strlen: "len", intval: "int", strval: "str", floatval: "float" });
+    return { module, losses };
+  },
+  emit(module) {
+    const losses = new Losses();
+    const out: string[] = [];
+    for (const d of module.decls) {
+      switch (d.kind) {
+        case "import":
+          out.push(`require_once ${JSON.stringify(d.source)};${d.names?.length ? ` // ${d.names.join(", ")}` : ""}`);
+          break;
+        case "fn": {
+          if (d.name === "_main") { out.push(stmts(d.body, losses)); break; }
+          if (d.async) losses.t1("php/async", "async fn emitted as plain function");
+          const params = d.params.map((x) =>
+            `${phpType(x.type) ? phpType(x.type) + " " : ""}$${x.name}${x.default ? ` = ${expr(x.default, losses)}` : ""}`).join(", ");
+          const ret = phpType(d.ret);
+          out.push(`function ${d.name}(${params})${ret ? `: ${ret}` : ""} {\n${indent(stmts(d.body, losses))}\n}`);
+          break;
+        }
+        case "struct": {
+          const params = d.fields.map((f) => `public ${phpType(f.type) ? phpType(f.type) + " " : ""}$${f.name}`).join(", ");
+          out.push(params
+            ? `class ${d.name} {\n  public function __construct(${params}) {}\n}`
+            : `class ${d.name} {\n}`);
+          break;
+        }
+        case "enum":
+          out.push(`enum ${d.name} {\n${d.variants.map((v) => `  case ${v};`).join("\n")}\n}`);
+          break;
+        case "const": out.push(`const ${d.name} = ${expr(d.value, losses)};`); break;
+        case "alias": out.push(`// type ${d.name} = ${phpType(d.type) ?? "mixed"}`); break;
+        case "comment": out.push(`// ${d.text}`); break;
+        case "native": losses.t2(`native/${d.lang}`, "native block cannot emit as PHP"); out.push(`// slop T2 native ${d.lang}: ${d.source}`); break;
+      }
+    }
+    return { code: "<?php\n\n" + out.filter(Boolean).join("\n\n") + "\n", losses };
+  },
+});
