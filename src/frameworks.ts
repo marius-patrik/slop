@@ -530,3 +530,135 @@ definePair("rails", "phoenix", {}, { action_controller: "Phoenix.Controller" },
   { render: "json", redirect_to: "redirect" });
 definePair("phoenix", "rails", {}, { "Phoenix.Controller": "action_controller" },
   { json: "render", redirect: "redirect_to" });
+
+// ---- more frameworks/libs (appended; same honesty rules as above) ----
+// Every rename below is alias-level only and reported T1; anything not in
+// a map stays verbatim and, when imported, is reported fw/alias-unmapped.
+
+for (const [name, lang] of [
+  ["jest", "typescript"], ["vitest", "typescript"],
+  ["prisma", "typescript"], ["drizzle", "typescript"],
+  ["preact", "typescript"], ["solid", "typescript"],
+  ["sqlalchemy", "python"], ["peewee", "python"],
+  ["click", "python"], ["typer", "python"],
+  ["puppeteer", "typescript"], ["playwright", "typescript"],
+  ["moment", "typescript"], ["dayjs", "typescript"],
+] as const) defineFramework({ id: `fw/${name}`, name, lang, imports: {}, calls: {} });
+
+// Jest <-> Vitest. The @jest/globals names mostly coincide with vitest's
+// exports (identity entries), and the jest object is vi in vitest.
+// NOT equivalent underneath: mock hoisting, fake-timer and snapshot
+// behaviour, and config (jest config vs vite config) are not translated;
+// jest-only globals (xit/fit/xdescribe) and vitest-only ones (bench,
+// suite) have no counterpart export and are reported unmapped.
+const jestVitestIdentity: AliasMap = {
+  describe: "describe", test: "test", it: "it", expect: "expect",
+  beforeEach: "beforeEach", afterEach: "afterEach",
+  beforeAll: "beforeAll", afterAll: "afterAll",
+};
+definePair("jest", "vitest", {}, { "@jest/globals": "vitest" },
+  { ...jestVitestIdentity, jest: "vi" });
+definePair("vitest", "jest", {}, { vitest: "@jest/globals" },
+  { ...jestVitestIdentity, vi: "jest" });
+
+// Prisma <-> Drizzle. Only the client entrypoint maps: Prisma's generated
+// PrismaClient vs drizzle(), which is driver-specific in drizzle-orm
+// (drizzle-orm/node-postgres etc., not rewritten here). Schema definition
+// (schema.prisma vs TS tables), model delegates (prisma.user.findMany),
+// query builders and migrations have no name-level counterpart: the
+// Prisma namespace and drizzle operators (eq/sql/desc) are reported
+// unmapped when imported, never renamed into an API they are not.
+definePair("prisma", "drizzle", {}, { "@prisma/client": "drizzle-orm" },
+  { PrismaClient: "drizzle" });
+definePair("drizzle", "prisma", {}, { "drizzle-orm": "@prisma/client" },
+  { drizzle: "PrismaClient" });
+
+// React <-> Preact. Core only: createElement is h in preact, Fragment and
+// createContext/Component are same-name. Hooks are NOT same-module:
+// preact hooks live in preact/hooks, so useState/useEffect imported from
+// "react" stay verbatim and are reported unmapped rather than pointed at
+// a preact core export that does not exist; likewise preact's render
+// belongs to react-dom/client in React and is reported unmapped. The
+// preact/compat layer and JSX pragma settings are not translated.
+const reactPreact: AliasMap = {
+  createElement: "h", Fragment: "Fragment",
+  createContext: "createContext", Component: "Component",
+};
+definePair("react", "preact", {}, { react: "preact" },
+  { ...reactPreact, ...under("React", reactPreact) });
+definePair("preact", "react", {}, { preact: "react" },
+  { h: "createElement", Fragment: "Fragment",
+    createContext: "createContext", Component: "Component" });
+
+// React <-> Solid (solid-js). Name-level only, semantics differ sharply:
+// solid components run once, createSignal returns a getter/setter pair
+// (not value/setter), createEffect tracks reads instead of taking a deps
+// array. Solid control flow (Show/For) and createResource/onMount, and
+// react's useRef/useReducer, have no counterpart here and are reported
+// unmapped when imported.
+const reactSolid: AliasMap = {
+  useState: "createSignal", useEffect: "createEffect",
+  useMemo: "createMemo", createContext: "createContext",
+  useContext: "useContext",
+};
+definePair("react", "solid", {}, { react: "solid-js" },
+  { ...reactSolid, ...under("React", reactSolid) });
+definePair("solid", "react", {}, { "solid-js": "react" },
+  { createSignal: "useState", createEffect: "useEffect",
+    createMemo: "useMemo", createContext: "createContext",
+    useContext: "useContext" });
+
+// SQLAlchemy <-> Peewee (python ORM). Column types map to peewee field
+// classes, but the models do not: SQLAlchemy declarative mapping +
+// session/unit-of-work vs peewee Model active-record style, and
+// declarative_base() is a factory while Model is the base class itself.
+// The Column(...) wrapper, engines/sessions (create_engine, sessionmaker)
+// and peewee database classes (SqliteDatabase) have no counterpart name
+// and are reported unmapped; query APIs are not renamed.
+const sqlalchemyPeewee: AliasMap = {
+  String: "CharField", Text: "TextField", Integer: "IntegerField",
+  Float: "FloatField", Boolean: "BooleanField", DateTime: "DateTimeField",
+  Date: "DateField", ForeignKey: "ForeignKeyField",
+  declarative_base: "Model",
+};
+definePair("sqlalchemy", "peewee", {}, { sqlalchemy: "peewee" }, sqlalchemyPeewee);
+definePair("peewee", "sqlalchemy", {}, { peewee: "sqlalchemy" },
+  Object.fromEntries(Object.entries(sqlalchemyPeewee).map(([k, v]) => [v, k])));
+
+// Click <-> Typer (python CLI). option/argument are Option/Argument in
+// typer and echo is same-name, but the programming models differ: click
+// decorator stacking vs typer type-annotation inference, and the
+// option()/Option() argument shapes (defaults, prompts) are carried
+// verbatim for review. click's command/group decorators and typer's
+// Typer app class have no counterpart name and are reported unmapped.
+definePair("click", "typer", {}, { click: "typer" },
+  { click: "typer", option: "Option", argument: "Argument", echo: "echo",
+    "click.option": "typer.Option", "click.argument": "typer.Argument",
+    "click.echo": "typer.echo" });
+definePair("typer", "click", {}, { typer: "click" },
+  { typer: "click", Option: "option", Argument: "argument", echo: "echo",
+    "typer.Option": "click.option", "typer.Argument": "click.argument",
+    "typer.echo": "click.echo" });
+
+// Puppeteer <-> Playwright. Only the browser entrypoint maps: puppeteer's
+// default export is playwright's chromium launcher, and KnownDevices is
+// devices. The rest diverges (playwright browser contexts, auto-waiting
+// and its test runner vs puppeteer's CDP-level page API; firefox/webkit
+// launchers have no puppeteer counterpart) and is not renamed: firefox
+// and puppeteer's top-level launch are reported unmapped when imported.
+definePair("puppeteer", "playwright", {}, { puppeteer: "playwright" },
+  { puppeteer: "chromium", KnownDevices: "devices" });
+definePair("playwright", "puppeteer", {}, { playwright: "puppeteer" },
+  { chromium: "puppeteer", devices: "KnownDevices" });
+
+// Moment <-> Dayjs. Default export and the instance type map; the APIs
+// look alike but moment objects are mutable and dayjs objects immutable,
+// dayjs core is plugin-based (utc/duration/customParseFormat via
+// dayjs.extend, no moment counterpart) and format tokens are mostly, not
+// wholly, compatible. Duration (moment) and extend (dayjs) are reported
+// unmapped when imported; plugin imports (dayjs/plugin/utc) are not in
+// the import map and stay verbatim.
+definePair("moment", "dayjs", {}, { moment: "dayjs" },
+  { moment: "dayjs", Moment: "Dayjs" });
+definePair("dayjs", "moment", {}, { dayjs: "moment" },
+  { dayjs: "moment", Dayjs: "Moment" });

@@ -317,13 +317,13 @@ const a = useState(0);
 });
 
 describe("next frameworks registry counts", () => {
-  test("34 base frameworks/libs + 60 ordered pairs = 94 entries", () => {
+  test("48 base frameworks/libs + 76 ordered pairs = 124 entries", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(34);
-    expect(pairs.length).toBe(60);
-    expect(all.length).toBe(94);
+    expect(base.length).toBe(48);
+    expect(pairs.length).toBe(76);
+    expect(all.length).toBe(124);
     for (const id of ["fw/hono", "fw/nestjs", "fw/zod", "fw/valibot",
       "fw/polars", "fw/chi", "fw/warp", "fw/rails", "fw/phoenix",
       "fw/hono->express", "fw/express->hono", "fw/hono->fastify",
@@ -641,5 +641,209 @@ end
       "phoenix", "rails");
     expect(r.code).toContain("json(conn, users)");
     expect(aliasEntries(r)).toEqual([]);
+  });
+});
+
+describe("more frameworks registry (jest/vitest/prisma/drizzle/preact/solid/sqlalchemy/peewee/click/typer/puppeteer/playwright/moment/dayjs)", () => {
+  test("14 new base frameworks and 16 new ordered pairs are listed", () => {
+    const ids = listFrameworks().map((f) => f.id);
+    for (const id of ["fw/jest", "fw/vitest", "fw/prisma", "fw/drizzle",
+      "fw/preact", "fw/solid", "fw/sqlalchemy", "fw/peewee", "fw/click",
+      "fw/typer", "fw/puppeteer", "fw/playwright", "fw/moment", "fw/dayjs",
+      "fw/jest->vitest", "fw/vitest->jest", "fw/prisma->drizzle",
+      "fw/drizzle->prisma", "fw/react->preact", "fw/preact->react",
+      "fw/react->solid", "fw/solid->react", "fw/sqlalchemy->peewee",
+      "fw/peewee->sqlalchemy", "fw/click->typer", "fw/typer->click",
+      "fw/puppeteer->playwright", "fw/playwright->puppeteer",
+      "fw/moment->dayjs", "fw/dayjs->moment"])
+      expect(ids).toContain(id);
+    expect(getFramework("jest").lang).toBe("typescript");
+    expect(getFramework("sqlalchemy").lang).toBe("python");
+    expect(getFramework("click").lang).toBe("python");
+    expect(getAliasMap("jest", "vitest")?.jest).toBe("vi");
+    expect(getAliasMap("jest", "vitest")?.describe).toBe("describe");
+    expect(getAliasMap("peewee", "sqlalchemy")?.CharField).toBe("String");
+  });
+});
+
+const unmappedNames = (r: ReturnType<typeof translateFramework>) =>
+  r.report.entries.filter((e) => e.construct === "fw/alias-unmapped")
+    .map((e) => e.message.split(" ")[0]);
+
+describe("jest <-> vitest", () => {
+  test("jest -> vitest: identity globals silent, jest -> vi, xit unmapped", () => {
+    const r = translateFramework(
+      `import { describe, test, expect, jest, xit } from "@jest/globals";\nconst fn = jest.fn();\ndescribe("x", () => { test("y", () => { expect(1).toBe(1); }); });\n`,
+      "jest", "vitest");
+    expect(r.code).toContain(`import { describe, test, expect, vi, xit } from "vitest"`);
+    expect(r.code).toContain("vi.fn()");
+    expect(r.code).not.toContain("jest");
+    expect(aliasEntries(r).map((e) => e.message)).toContain("jest -> vi (2 uses)");
+    expect(unmappedNames(r)).toEqual(["xit"]);
+    expect(r.report.tier).toBe("T1");
+  });
+
+  test("vitest -> jest: vi -> jest, bench unmapped", () => {
+    const r = translateFramework(
+      `import { describe, vi, bench } from "vitest";\nconst fn = vi.fn();\nvi.mock("./m");\n`,
+      "vitest", "jest");
+    expect(r.code).toContain(`import { describe, jest, bench } from "@jest/globals"`);
+    expect(r.code).toContain("jest.fn()");
+    expect(r.code).toContain(`jest.mock("./m")`);
+    expect(unmappedNames(r)).toEqual(["bench"]);
+  });
+});
+
+describe("prisma <-> drizzle", () => {
+  test("prisma -> drizzle: PrismaClient -> drizzle, Prisma namespace unmapped", () => {
+    const r = translateFramework(
+      `import { PrismaClient, Prisma } from "@prisma/client";\nconst db = new PrismaClient();\n`,
+      "prisma", "drizzle");
+    expect(r.code).toContain(`import { drizzle, Prisma } from "drizzle-orm"`);
+    expect(aliasEntries(r).map((e) => e.message)).toContain("PrismaClient -> drizzle (2 uses)");
+    expect(unmappedNames(r)).toEqual(["Prisma"]);
+  });
+
+  test("drizzle -> prisma: drizzle -> PrismaClient, eq operator unmapped", () => {
+    const r = translateFramework(
+      `import { drizzle, eq } from "drizzle-orm";\nconst db = drizzle(url);\n`,
+      "drizzle", "prisma");
+    expect(r.code).toContain(`import { PrismaClient, eq } from "@prisma/client"`);
+    expect(r.code).toContain("PrismaClient(url)");
+    expect(unmappedNames(r)).toEqual(["eq"]);
+  });
+});
+
+describe("react <-> preact", () => {
+  test("react -> preact: createElement -> h, Fragment identity, useState unmapped (preact/hooks)", () => {
+    const r = translateFramework(
+      `import { createElement, Fragment, useState } from "react";\nconst el = createElement("div");\n`,
+      "react", "preact");
+    expect(r.code).toContain(`import { h, Fragment, useState } from "preact"`);
+    expect(r.code).toContain(`h("div")`);
+    expect(unmappedNames(r)).toEqual(["useState"]);
+  });
+
+  test("preact -> react: h -> createElement, render unmapped (react-dom/client)", () => {
+    const r = translateFramework(
+      `import { h, Fragment, render } from "preact";\nconst el = h("div");\nrender(el, root);\n`,
+      "preact", "react");
+    expect(r.code).toContain(`import { createElement, Fragment, render } from "react"`);
+    expect(r.code).toContain(`createElement("div")`);
+    expect(unmappedNames(r)).toEqual(["render"]);
+  });
+});
+
+describe("react <-> solid", () => {
+  test("react -> solid: useState/useEffect rename, useRef unmapped", () => {
+    const r = translateFramework(
+      `import { useState, useEffect, useRef } from "react";\nconst pair = useState(0);\nuseEffect(() => {});\n`,
+      "react", "solid");
+    expect(r.code).toContain(`import { createSignal, createEffect, useRef } from "solid-js"`);
+    expect(r.code).toContain("createSignal(0)");
+    expect(r.code).toContain("createEffect(");
+    expect(unmappedNames(r)).toEqual(["useRef"]);
+  });
+
+  test("solid -> react: createSignal/createEffect rename, Show unmapped", () => {
+    const r = translateFramework(
+      `import { createSignal, createEffect, Show } from "solid-js";\nconst pair = createSignal(0);\ncreateEffect(() => {});\n`,
+      "solid", "react");
+    expect(r.code).toContain(`import { useState, useEffect, Show } from "react"`);
+    expect(r.code).toContain("useState(0)");
+    expect(r.code).toContain("useEffect(");
+    expect(unmappedNames(r)).toEqual(["Show"]);
+  });
+});
+
+describe("sqlalchemy <-> peewee", () => {
+  test("sqlalchemy -> peewee: types rename, Column/create_engine unmapped", () => {
+    const r = translateFramework(
+      `from sqlalchemy import Column, String, Integer, create_engine\nname = Column(String)\nage = Column(Integer)\n`,
+      "sqlalchemy", "peewee");
+    expect(r.code).toContain("from peewee import Column, CharField, IntegerField, create_engine");
+    expect(r.code).toContain("Column(CharField)");
+    expect(r.code).toContain("Column(IntegerField)");
+    expect(unmappedNames(r)).toEqual(["Column", "create_engine"]);
+  });
+
+  test("peewee -> sqlalchemy: Model/fields rename, SqliteDatabase unmapped", () => {
+    const r = translateFramework(
+      `from peewee import Model, CharField, SqliteDatabase\nname = CharField()\n`,
+      "peewee", "sqlalchemy");
+    expect(r.code).toContain("from sqlalchemy import declarative_base, String, SqliteDatabase");
+    expect(r.code).toContain("String()");
+    expect(unmappedNames(r)).toEqual(["SqliteDatabase"]);
+  });
+});
+
+describe("click <-> typer", () => {
+  test("click -> typer: option/argument/echo rename, command unmapped; module members too", () => {
+    const r = translateFramework(
+      `from click import option, argument, echo, command\nname_opt = option("--name")\necho("hi")\n`,
+      "click", "typer");
+    expect(r.code).toContain("from typer import Option, Argument, echo, command");
+    expect(r.code).toContain(`Option("--name")`);
+    expect(unmappedNames(r)).toEqual(["command"]);
+    const mod = translateFramework(
+      `import click\nname_opt = click.option("--name")\nclick.echo("hi")\n`,
+      "click", "typer");
+    expect(mod.code).toContain("import typer");
+    expect(mod.code).toContain(`typer.Option("--name")`);
+    expect(mod.code).toContain(`typer.echo("hi")`);
+  });
+
+  test("typer -> click: Option/Argument/echo rename, Typer unmapped", () => {
+    const r = translateFramework(
+      `from typer import Option, Argument, echo, Typer\nname_opt = Option("--name")\necho("hi")\n`,
+      "typer", "click");
+    expect(r.code).toContain("from click import option, argument, echo, Typer");
+    expect(r.code).toContain(`option("--name")`);
+    expect(unmappedNames(r)).toEqual(["Typer"]);
+  });
+});
+
+describe("puppeteer <-> playwright", () => {
+  // Default+named in one import statement is refused by the TS lift, so
+  // these use two import statements (same module, same rename path).
+  test("puppeteer -> playwright: default -> chromium, KnownDevices -> devices, launch unmapped", () => {
+    const r = translateFramework(
+      `import puppeteer from "puppeteer";\nimport { KnownDevices, launch } from "puppeteer";\nconst browser = puppeteer.launch();\nconst phone = KnownDevices;\n`,
+      "puppeteer", "playwright");
+    expect(r.code).toContain(`import chromium from "playwright"`);
+    expect(r.code).toContain(`import { devices, launch } from "playwright"`);
+    expect(r.code).toContain("chromium.launch()");
+    expect(unmappedNames(r)).toEqual(["launch"]);
+  });
+
+  test("playwright -> puppeteer: chromium -> puppeteer, devices -> KnownDevices, firefox unmapped", () => {
+    const r = translateFramework(
+      `import { chromium, devices, firefox } from "playwright";\nconst browser = chromium.launch();\nconst phone = devices;\n`,
+      "playwright", "puppeteer");
+    expect(r.code).toContain(`import { puppeteer, KnownDevices, firefox } from "puppeteer"`);
+    expect(r.code).toContain("puppeteer.launch()");
+    expect(unmappedNames(r)).toEqual(["firefox"]);
+  });
+});
+
+describe("moment <-> dayjs", () => {
+  test("moment -> dayjs: default and Moment type rename, Duration unmapped", () => {
+    const r = translateFramework(
+      `import moment from "moment";\nimport { Moment, Duration } from "moment";\nconst now = moment();\n`,
+      "moment", "dayjs");
+    expect(r.code).toContain(`import dayjs from "dayjs"`);
+    expect(r.code).toContain(`import { Dayjs, Duration } from "dayjs"`);
+    expect(r.code).toContain("dayjs()");
+    expect(unmappedNames(r)).toEqual(["Duration"]);
+  });
+
+  test("dayjs -> moment: default and Dayjs type rename, extend unmapped", () => {
+    const r = translateFramework(
+      `import dayjs from "dayjs";\nimport { Dayjs, extend } from "dayjs";\nconst now = dayjs();\n`,
+      "dayjs", "moment");
+    expect(r.code).toContain(`import moment from "moment"`);
+    expect(r.code).toContain(`import { Moment, extend } from "moment"`);
+    expect(r.code).toContain("moment()");
+    expect(unmappedNames(r)).toEqual(["extend"]);
   });
 });
