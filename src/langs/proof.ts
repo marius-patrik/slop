@@ -214,6 +214,10 @@ function lexExpr(src: string): Tok[] {
       }
       toks.push({ v: src.slice(i, j), kind: "id" }); i = j; continue;
     }
+    if (c === "\\" && /[A-Za-z_(\s]/.test(src[i + 1] ?? "")) {
+      // Agda/Idris lambda: \x -> body / \x => body
+      toks.push({ v: "lambda", kind: "id" }); i++; continue;
+    }
     const op = ops.find((o) => src.startsWith(o, i));
     if (op) { toks.push({ v: op, kind: "op" }); i += op.length; continue; }
     i++; // skip unknown char; caller-level scans flag exotic constructs
@@ -227,7 +231,7 @@ const BIN: Record<string, number> = {
 };
 const OP_NORM: Record<string, string> = {
   "<>": "!=", "=?": "==", "<?": "<", ">?": ">", "<=?": "<=", ">=?": ">=",
-  "/\\": "&&", "\\/": "||", "@": "++", "**": "^",
+  "/\\": "&&", "\\/": "||", "@": "+", "++": "+", "**": "^",
 };
 class EP {
   pos = 0;
@@ -258,9 +262,9 @@ class EP {
         while (cur.kind === "binary" && cur.op === "::") { items.push(cur.left); cur = cur.right; }
         if (cur.kind === "array" && cur.items.length === 0 || cur.kind === "name" && (cur.name === "nil" || cur.name === "Nil"))
           { left = { kind: "array", items }; continue; }
-        items.push(cur);
-        this.losses.t1(`${this.lang}/cons`, "cons onto non-literal tail lowered to array of head+tail (tail wrapped)");
-        left = { kind: "array", items }; continue;
+        left = { kind: "binary", op: "+",
+          left: { kind: "array", items }, right: cur };
+        continue;
       }
       const right = this.expr(op === "^" ? prec : prec + 1);
       left = { kind: "binary", op: OP_NORM[op] ?? (op === "=" ? "==" : op), left, right };
@@ -289,12 +293,18 @@ class EP {
   application(): Expr {
     let e = this.atom();
     for (;;) {
+      const before = this.pos;
       const t = this.peek();
       if (t?.v === "(" && e.kind !== "native") { // f(a, b) paren call
         // only if paren group looks like arg list (comma or single) — always call here
         this.next();
         const args: Expr[] = [];
-        if (!this.is(")")) for (;;) { args.push(this.expr(0)); if (!this.eat(",")) break; }
+        if (!this.is(")")) for (;;) {
+          const before = this.pos;
+          args.push(this.expr(0));
+          if (!this.eat(",")) break;
+          if (this.pos === before) break;
+        }
         this.eat(")");
         e = this.call(e, args); continue;
       }
@@ -304,9 +314,24 @@ class EP {
         e = e.kind === "name" ? { kind: "name", name: `${e.name}.${name}` } : { kind: "member", object: e, name };
         continue;
       }
-      if (this.atomStart(t) && (e.kind === "name" || e.kind === "member" || e.kind === "call")) {
+      if (this.atomStart(t) && ["name", "member", "call", "lambda", "index", "ternary"].includes(e.kind)) {
         const arg = this.atom();
         e = this.call(e, [arg]); continue;
+      }
+      if (this.pos === before && t && e.kind === "native" &&
+          (t.v === "(" || this.atomStart(t))) {
+        // progress guarantee: a construct atom() refused (native) with a
+        // following argument group must never be re-parsed forever by
+        // the paren-call loop above; consume the group, stay refused
+        this.losses.t2(`${this.lang}/parse`, `argument to refused construct skipped: ${t.v}`);
+        if (t.v === "(") {
+          let depth = 0;
+          while (this.peek()) {
+            const v = this.next()!.v;
+            if (v === "(") depth++;
+            else if (v === ")" && --depth <= 0) break;
+          }
+        } else this.next();
       }
       break;
     }
@@ -324,7 +349,84 @@ class EP {
       return args.length === 2 ? { kind: "binary", op: "/", left: args[0]!, right: args[1]! } : { kind: "call", callee, args };
     if (flat === "Z.modulo" || flat === "Nat.modulo")
       return args.length === 2 ? { kind: "binary", op: "%", left: args[0]!, right: args[1]! } : { kind: "call", callee, args };
+    if (flat && ["suc", "succ", "S", "Nat.succ"].includes(flat) && args.length === 1)
+      return { kind: "binary", op: "+", left: args[0]!, right: { kind: "int", value: 1 } };
+    if (flat && ["some", "Some", "just", "Just"].includes(flat) && args.length === 1)
+      return args[0]!; // option representation: value itself, none = null
     return { kind: "call", callee, args };
+  }
+  /** fun x y => body | fun (x : Int) => body | lambda x. body | fun x -> body */
+  lambdaExpr(): Expr {
+    const params: Param[] = [];
+    for (;;) {
+      const t = this.peek();
+      if (!t || ["=>", "->", "."].includes(t.v)) break;
+      if (t.v === "(" || t.v === "{" || t.v === "[") {
+        const close = t.v === "(" ? ")" : t.v === "{" ? "}" : "]";
+        if (t.v !== "(")
+          this.losses.t2(`${this.lang}/${t.v === "{" ? "implicit" : "instance"}-binder`,
+            `${t.v === "{" ? "implicit" : "instance-implicit"} lambda binder is native-only`);
+        this.next();
+        const inner: Tok[] = [];
+        let depth = 1;
+        while (this.peek() && depth > 0) {
+          const tk = this.next()!;
+          if (tk.v === t.v) depth++;
+          else if (tk.v === close) { depth--; if (!depth) break; }
+          inner.push(tk);
+        }
+        const colon = inner.findIndex((x) => x.v === ":");
+        const names = (colon >= 0 ? inner.slice(0, colon) : inner)
+          .filter((x) => x.kind === "id").map((x) => x.v);
+        const type = colon >= 0
+          ? parseType(this.lang, inner.slice(colon + 1).map((x) => x.v).join(" "), this.losses)
+          : undefined;
+        for (const n of names) params.push({ name: n, type });
+        continue;
+      }
+      if (t.kind === "id") { params.push({ name: t.v }); this.next(); continue; }
+      break;
+    }
+    if (!(this.eat("=>") || this.eat("->") || this.eat(".")))
+      return this.native("lambda", "lambda without =>/->/. separator is native-only");
+    if (!params.length)
+      return this.native("lambda", "lambda without binders is native-only");
+    return { kind: "lambda", params, body: this.expr(0) };
+  }
+  /** let x := v in body -> (fun x => body) v (exact for pure bodies) */
+  letExpr(): Expr {
+    const nameTok = this.peek();
+    if (!nameTok || nameTok.kind !== "id") {
+      let depth = 0;
+      while (this.peek()) {
+        const v = this.peek()!.v;
+        if (depth === 0 && [")", "]", ",", ";"].includes(v)) break;
+        if (["(", "[", "{"].includes(v)) depth++;
+        if ([")", "]", "}"].includes(v)) depth--;
+        this.next();
+      }
+      return this.native("let-pattern", "let with a pattern binder is native-only");
+    }
+    this.next();
+    if (this.eat(":")) { // type ascription up to := / =
+      let depth = 0;
+      while (this.peek()) {
+        const v = this.peek()!.v;
+        if (depth === 0 && (v === ":=" || v === "=")) break;
+        if (["(", "[", "{"].includes(v)) depth++;
+        if ([")", "]", "}"].includes(v)) depth--;
+        this.next();
+      }
+    }
+    if (!(this.eat(":=") || this.eat("=")))
+      return this.native("let", "let without :=/= is native-only");
+    const value = this.expr(0);
+    if (!this.eat("in"))
+      return this.native("let", "let without `in` in expression position is native-only");
+    const body = this.expr(0);
+    return { kind: "call",
+      callee: { kind: "lambda", params: [{ name: nameTok.v }], body },
+      args: [value] };
   }
   atom(): Expr {
     const t = this.next();
@@ -354,8 +456,9 @@ class EP {
     if (t.v === "[") {
       const items: Expr[] = [];
       if (!this.is("]")) for (;;) {
+        const before = this.pos;
         items.push(this.expr(0));
-        if (this.eat(",") || this.eat(";")) continue;
+        if (this.eat(",") || this.eat(";")) { if (this.pos === before) break; continue; }
         break;
       }
       this.eat("]");
@@ -367,10 +470,33 @@ class EP {
     if (t.kind === "id") {
       if (["true", "True"].includes(t.v)) return { kind: "bool", value: true };
       if (["false", "False"].includes(t.v)) return { kind: "bool", value: false };
+      if ((t.v === "zero" || t.v === "Z") && !this.atomStart(this.peek()))
+        return { kind: "int", value: 0 };
       if (["none", "None", "nothing", "Nothing", "null", "nil", "Nil"].includes(t.v) && !this.atomStart(this.peek()))
         return t.v === "nil" || t.v === "Nil" ? { kind: "array", items: [] } : { kind: "null" };
-      if (["if", "let", "match", "case", "fun", "lambda", "forall", "exists", "by", "do", "begin"].includes(t.v)) {
-        this.pos--; // body-level constructs handled by parseBody; nested = native
+      if (t.v === "fun" || t.v === "lambda") return this.lambdaExpr();
+      if (t.v === "if") {
+        const cond = this.expr(0);
+        if (!this.eat("then")) return this.native("if", "if without then is native-only");
+        const then = this.expr(0);
+        if (!this.eat("else")) {
+          this.losses.t2(`${this.lang}/if`, "if without else has no pure-expression form");
+          return then;
+        }
+        return { kind: "ternary", cond, then, else: this.expr(0) };
+      }
+      if (t.v === "let") return this.letExpr();
+      if (["match", "case", "forall", "exists", "by", "do", "begin"].includes(t.v)) {
+        // consume the construct (balanced) so callers make progress;
+        // it stays native T2, never re-parsed or silently dropped
+        let depth = 0;
+        while (this.peek()) {
+          const v = this.peek()!.v;
+          if (depth === 0 && [")", "]", ",", ";"].includes(v)) break;
+          if (["(", "[", "{"].includes(v)) depth++;
+          if ([")", "]", "}"].includes(v)) depth--;
+          this.next();
+        }
         return this.native(t.v === "by" ? "tactic" : t.v,
           `nested ${t.v} expression is native-only in this subset`);
       }
@@ -387,6 +513,144 @@ function parseExprStr(lang: ProofLang, src: string, losses: Losses): Expr {
     losses.t2(`${lang}/parse`, `unparsed expression tail: ${p.toks.slice(p.pos).map((t) => t.v).join(" ")}`);
   return e;
 }
+/** Split a pattern list on whitespace, respecting ()/[]/{} nesting and
+ * merging `x :: xs` cons patterns into one pattern. */
+function splitPats(src: string): string[] {
+  const out: string[] = [];
+  let depth = 0, cur = "";
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if ("([{".includes(c)) depth++;
+    if (")]}".includes(c)) depth--;
+    if (depth === 0 && /\s/.test(c)) {
+      if (cur) out.push(cur);
+      cur = "";
+    } else cur += c;
+  }
+  if (cur) out.push(cur);
+  const merged: string[] = [];
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] === "::" && merged.length && i + 1 < out.length)
+      merged[merged.length - 1] += ` :: ${out[++i]}`;
+    else if (/^(Nat\.succ|succ|suc|S|some|Some|just|Just)$/.test(out[i]!) &&
+             i + 1 < out.length && /^[a-z_][\w']*$/.test(out[i + 1]!))
+      merged.push(`${out[i]} ${out[++i]}`);
+    else if (out[i] === "+" && merged.length && out[i + 1] === "1")
+      merged[merged.length - 1] += " + 1", i++;
+    else merged.push(out[i]!);
+  }
+  return merged;
+}
+
+type PatBind = { name: string; expr: Expr };
+/** One pattern against a scrutinee expression -> conditions + bindings,
+ * or null for a constructor pattern outside the subset (caller T2s).
+ * Nat succ / zero, option some/none, list nil/cons and tuple patterns
+ * lower exactly onto the IR representations (int / null / array). */
+function patternCond(lang: ProofLang, patIn: string, scrut: Expr,
+    losses: Losses): { conds: Expr[]; binds: PatBind[] } | null {
+  let pat = trim(patIn);
+  // strip one layer of parens that wraps the whole pattern
+  if (pat.startsWith("(") && pat.endsWith(")")) {
+    let depth = 0, wraps = true;
+    for (let i = 0; i < pat.length; i++) {
+      if (pat[i] === "(") depth++;
+      else if (pat[i] === ")") { depth--; if (!depth && i < pat.length - 1) wraps = false; }
+    }
+    if (wraps) pat = trim(pat.slice(1, -1));
+  }
+  const eq = (right: Expr): Expr => ({ kind: "binary", op: "==", left: scrut, right });
+  const nameE = (name: string): Expr => ({ kind: "name", name });
+  if (pat === "_") return { conds: [], binds: [] };
+  if (/^-?\d+(\.\d+)?$/.test(pat) || /^(true|false|True|False)$/.test(pat) ||
+      /^"(?:\\.|[^"\\])*"$/s.test(pat))
+    return { conds: [eq(parseExprStr(lang, pat, losses))], binds: [] };
+  if (/^(zero|Z)$/.test(pat))
+    return { conds: [eq({ kind: "int", value: 0 })], binds: [] };
+  if (/^(nil|Nil)$/.test(pat) || pat === "[]")
+    return { conds: [eq({ kind: "array", items: [] })], binds: [] };
+  if (/^(none|None|nothing|Nothing)$/.test(pat))
+    return { conds: [eq({ kind: "null" })], binds: [] };
+  let m: RegExpMatchArray | null;
+  if ((m = pat.match(/^(?:Nat\.succ|succ|suc|S)\s+([a-z_][\w']*)$/)) ||
+      (m = pat.match(/^([a-z_][\w']*)\s*\+\s*1$/))) {
+    return {
+      conds: [{ kind: "binary", op: ">=", left: scrut, right: { kind: "int", value: 1 } }],
+      binds: [{ name: m[1]!, expr: { kind: "binary", op: "-", left: scrut,
+        right: { kind: "int", value: 1 } } }],
+    };
+  }
+  if ((m = pat.match(/^(?:some|Some|just|Just)\s+([a-z_][\w']*)$/))) {
+    return {
+      conds: [{ kind: "binary", op: "!=", left: scrut, right: { kind: "null" } }],
+      binds: [{ name: m[1]!, expr: scrut }],
+    };
+  }
+  if ((m = pat.match(/^([a-z_][\w']*)\s*::\s*([a-z_][\w']*)$/))) {
+    return {
+      conds: [{ kind: "binary", op: ">",
+        left: { kind: "call", callee: nameE("len"), args: [scrut] },
+        right: { kind: "int", value: 0 } }],
+      binds: [
+        { name: m[1]!, expr: { kind: "index", object: scrut, index: { kind: "int", value: 0 } } },
+        { name: m[2]!, expr: { kind: "call", callee: nameE("slice"),
+          args: [scrut, { kind: "int", value: 1 }, { kind: "null" }] } },
+      ],
+    };
+  }
+  if (pat.includes(",")) { // tuple pattern (a, b) over the array lowering
+    const parts = splitTop(pat, ",").map(trim);
+    if (parts.length >= 2 && parts.every((x) => /^[a-z_][\w']*$/.test(x))) {
+      losses.t1(`${lang}/tuple-pattern`, "tuple pattern lowered over array representation");
+      return {
+        conds: [{ kind: "binary", op: "==",
+          left: { kind: "call", callee: nameE("len"), args: [scrut] },
+          right: { kind: "int", value: parts.length } }],
+        binds: parts.map((name, i) => ({ name,
+          expr: { kind: "index", object: scrut, index: { kind: "int", value: i } } as Expr })),
+      };
+    }
+    return null;
+  }
+  if (/^[a-z_][\w']*$/.test(pat))
+    return { conds: [], binds: [{ name: pat, expr: scrut }] };
+  return null;
+}
+
+/** Is a set of pattern rows exhaustive over one column (other columns
+ * all variable/wildcard)? Nat zero+succ, list nil+cons, option
+ * none+some, bool true+false. The last row then needs no condition:
+ * its body is the else branch (out-of-domain IR values are unreachable
+ * in the source type, e.g. negative Nat lowered to int). */
+function exhaustiveRows(patSets: string[][]): boolean {
+  if (!patSets.length) return false;
+  const cls = (pat: string): string => {
+    const q = trim(pat).replace(/^\((.*)\)$/s, "$1").trim();
+    if (/^(0|zero|Z)$/.test(q)) return "zero";
+    if (/^(?:Nat\.succ|succ|suc|S)\s+/.test(q) || /^[a-z_][\w']*\s*\+\s*1$/.test(q)) return "succ";
+    if (/^(nil|Nil|\[\])$/.test(q)) return "nil";
+    if (/^[a-z_][\w']*\s*::\s*[a-z_][\w']*$/.test(q)) return "cons";
+    if (/^(none|None|nothing|Nothing)$/.test(q)) return "none";
+    if (/^(?:some|Some|just|Just)\s+/.test(q)) return "some";
+    if (/^(true|True)$/.test(q)) return "true";
+    if (/^(false|False)$/.test(q)) return "false";
+    if (q === "_" || /^[a-z_][\w']*$/.test(q)) return "var";
+    return "other";
+  };
+  const width = Math.max(...patSets.map((r) => r.length));
+  for (let j = 0; j < width; j++) {
+    const col = patSets.map((r) => cls(r[j] ?? "_"));
+    const othersVar = patSets.every((r) =>
+      r.every((pat, k) => k === j || cls(pat) === "var"));
+    if (!othersVar) continue;
+    const set = new Set(col);
+    for (const pair of [["zero", "succ"], ["nil", "cons"], ["none", "some"], ["true", "false"]])
+      if (pair.every((x) => set.has(x)) && col.every((c) => pair.includes(c) || c === "var"))
+        return true;
+  }
+  return false;
+}
+
 /** Literal/wildcard/variable match|case -> if-chain (T0 computational).
  * Constructor patterns, guards, or-patterns: null (caller refuses T2).
  * Forms: match x with | 0 => a | _ => b   (Lean/Coq/F* ->, Dafny case)
@@ -411,11 +675,6 @@ function lowerLiteralMatch(lang: ProofLang, s: string, losses: Losses): Stmt[] |
     const pat = trim(a.slice(0, cut)).replace(/^case\s+/, "");
     const body = trim(a.slice(cut + 2));
     if (!pat || !body || /\bwhen\b|\bif\b/.test(noStrings(pat))) return null;
-    if (!(/^-?\d+(\.\d+)?$/.test(pat) || /^(true|false|True|False|_)$/.test(pat) ||
-          /^"(?:\\.|[^"\\])*"$/s.test(pat) || /^[a-z_][\w']*$/.test(pat))) {
-      losses.t2(`${lang}/match-pattern`, `constructor pattern "${pat}" in match/case is native-only`);
-      return null;
-    }
     arms.push({ pat, body });
   }
   const scrut = parseExprStr(lang, scrutinee, losses);
@@ -426,16 +685,23 @@ function lowerLiteralMatch(lang: ProofLang, s: string, losses: Losses): Stmt[] |
       return [{ kind: "native", source: trim(s), lang }];
     }
     const { pat, body } = arms[i]!;
-    if (pat === "_") return parseBody(lang, body, losses);
-    if (/^[a-z_][\w']*$/.test(pat)) {
-      // variable pattern binds the scrutinee for the arm body
-      const stmts = parseBody(lang, body, losses);
-      return scrut.kind === "name" && scrut.name === pat ? stmts
-        : [{ kind: "let", name: pat, mutable: false, init: scrut }, ...stmts];
+    const pc = patternCond(lang, pat, scrut, losses);
+    if (!pc) {
+      losses.t2(`${lang}/match-pattern`, `constructor pattern "${pat}" in match/case is native-only`);
+      losses.t2(`${lang}/match`, "match/case with constructor/guard patterns is native-only in this subset");
+      return [{ kind: "native", source: trim(s), lang }];
     }
-    const cond: Expr = { kind: "binary", op: "==", left: scrut,
-      right: parseExprStr(lang, pat, losses) };
-    return [{ kind: "if", cond, then: parseBody(lang, body, losses), else: build(i + 1) }];
+    const binds: Stmt[] = pc.binds
+      .filter((b) => b.name !== "_" &&
+        !(b.expr.kind === "name" && b.expr.name === b.name))
+      .map((b) => ({ kind: "let", name: b.name, mutable: false, init: b.expr } as Stmt));
+    const then = [...binds, ...parseBody(lang, body, losses)];
+    if (!pc.conds.length) return then;
+    if (i === arms.length - 1 && exhaustiveRows(arms.map((a) => [a.pat])))
+      return then; // exhaustive: last arm is the else branch
+    const cond = pc.conds.reduce((a, b) =>
+      ({ kind: "binary", op: "&&", left: a, right: b } as Expr));
+    return [{ kind: "if", cond, then, else: build(i + 1) }];
   };
   return build(0);
 }
@@ -623,20 +889,12 @@ function parseBinders(lang: ProofLang, s: string, losses: Losses): { params: Par
   }
   return { params, rest };
 }
-function renameName<T>(node: T, from: string, to: string): T {
-  if (Array.isArray(node)) return node.map((n) => renameName(n, from, to)) as T;
-  if (node && typeof node === "object") {
-    const o = { ...(node as Record<string, unknown>) };
-    if (o.kind === "name" && o.name === from) o.name = to;
-    for (const k of Object.keys(o)) if (k !== "name") o[k] = renameName(o[k], from, to);
-    return o as T;
-  }
-  return node;
-}
 /** Pattern equations (literal/var patterns) -> if-chain body. Constructor patterns T2. */
 function equationsBody(lang: ProofLang, name: string, params: Param[],
   eqs: { pats: string[]; body: string }[], losses: Losses): Stmt[] {
-  if (eqs.length === 1 && eqs[0]!.pats.every((p) => /^[A-Za-z_][\w']*$/.test(p))) {
+  if (eqs.length === 1 && eqs[0]!.pats.every((p) =>
+      /^[a-z_][\w']*$/.test(p) &&
+      !/^(zero|nil|none|nothing)$/.test(p))) {
     eqs[0]!.pats.forEach((p, i) => { if (params[i]) params[i]!.name = p; });
     return parseBody(lang, eqs[0]!.body, losses);
   }
@@ -647,26 +905,25 @@ function equationsBody(lang: ProofLang, name: string, params: Param[],
     }
     const eq = eqs[i]!;
     const conds: Expr[] = [];
+    const binds: Stmt[] = [];
     let ok = true;
     eq.pats.forEach((p, j) => {
       const param = params[j]?.name ?? `p${j}`;
-      if (/^-?\d+$/.test(p) || /^(true|false|True|False)$/.test(p) || /^"/.test(p))
-        conds.push({ kind: "binary", op: "==", left: { kind: "name", name: param },
-          right: parseExprStr(lang, p, losses) });
-      else if (p === "_") { /* wildcard */ }
-      else if (/^[A-Za-z_][\w']*$/.test(p) && /^[a-z_]/.test(p)) { /* variable binding */ }
-      else ok = false; // constructor pattern
+      const pc = patternCond(lang, p, { kind: "name", name: param }, losses);
+      if (!pc) { ok = false; return; }
+      conds.push(...pc.conds);
+      for (const b of pc.binds)
+        if (b.name !== "_" && !(b.expr.kind === "name" && b.expr.name === b.name))
+          binds.push({ kind: "let", name: b.name, mutable: false, init: b.expr });
     });
     if (!ok) {
       losses.t2(`${lang}/pattern`, `constructor pattern in ${name} equation is native-only`);
       return [{ kind: "native", source: `${name} ${eq.pats.join(" ")} = ${eq.body}`, lang }];
     }
-    let body = parseBody(lang, eq.body, losses);
-    eq.pats.forEach((p, j) => {
-      const param = params[j]?.name ?? `p${j}`;
-      if (/^[a-z_]/.test(p) && p !== param) body = renameName(body, p, param);
-    });
+    const body = [...binds, ...parseBody(lang, eq.body, losses)];
     if (conds.length === 0) return body;
+    if (i === eqs.length - 1 && exhaustiveRows(eqs.map((e) => e.pats)))
+      return body; // exhaustive: last equation is the else branch
     const cond = conds.reduce((a, b) => ({ kind: "binary", op: "&&", left: a, right: b } as Expr));
     return [{ kind: "if", cond, then: body, else: build(i + 1) }];
   };
@@ -766,10 +1023,90 @@ function liftLean(src: string): { module: Module; losses: Losses } {
     rest = rest.replace(/^unsafe\s+/, "");
     const dm = rest.match(/^(def|abbrev)\s+([A-Za-z_][\w.']*)\s*(.*)$/s);
     if (!dm) { decls.push(nativeDecl(losses, "lean", "decl", block, "unrecognised Lean declaration")); continue; }
-    const [, kindKw, name, after] = dm as unknown as [string, string, string, string];
+    const [, kindKw, name] = dm as unknown as [string, string, string, string];
+    let after = dm[3]!;
+    // `where` helpers: lift each as its own decl (scope widens, T1).
+    // Grouping uses the original block's indentation; flat text has none.
+    {
+      const blines = block.split("\n");
+      const wi = blines.findIndex((l) => /^\s*where\b/.test(l) ||
+        /\bwhere\s*$/.test(l));
+      const flatWhere = wi < 0 ? /\bwhere\s+(?=[A-Za-z_])/.exec(after) : null;
+      if (wi >= 0 || flatWhere) {
+        const helperTexts: string[] = [];
+        if (flatWhere) {
+          helperTexts.push(trim(after.slice(flatWhere.index + flatWhere[0].length)));
+          after = trim(after.slice(0, flatWhere.index));
+        } else {
+          const whereLine = blines[wi]!;
+          const firstHelper = trim(whereLine.replace(/^\s*where\b/, ""));
+          const restLines = blines.slice(wi + 1);
+          const indents = restLines.filter((l) => l.trim())
+            .map((l) => l.match(/^\s*/)![0].length);
+          const base = indents.length ? Math.min(...indents) : 0;
+          let cur: string[] = firstHelper ? [firstHelper] : [];
+          for (const l of restLines) {
+            const indent = l.match(/^\s*/)![0].length;
+            if (l.trim() && indent <= base && /^[A-Za-z_]/.test(trim(l)) && cur.length) {
+              helperTexts.push(joinLines(cur.join("\n")));
+              cur = [trim(l)];
+            } else if (l.trim()) cur.push(trim(l));
+          }
+          if (cur.length) helperTexts.push(joinLines(cur.join("\n")));
+          const mainFlat = joinLines([...blines.slice(0, wi),
+            whereLine.replace(/\bwhere\b[\s\S]*$/, "")].join("\n"));
+          const mainDm = mainFlat.match(/^(?:partial\s+|unsafe\s+)?(?:def|abbrev)\s+[A-Za-z_][\w.']*\s*(.*)$/s);
+          if (mainDm) after = mainDm[1]!;
+        }
+        for (const h of helperTexts) {
+          if (!h) continue;
+          losses.t1("lean/where",
+            `where-helper ${h.split(/\s+/)[0]} lifted as a top-level definition; scope widened`);
+          const sub = liftLean(`def ${h}`);
+          losses.merge(sub.losses);
+          decls.push(...sub.module.decls);
+        }
+      }
+    }
     const assignIdx = topIndex(after, ":=");
-    const sigPart = assignIdx >= 0 ? after.slice(0, assignIdx) : after;
-    const bodyPart = assignIdx >= 0 ? after.slice(assignIdx + 2) : "";
+    // equation-style def without :=  (def f : Nat -> Nat | 0 => 1 | n+1 => n)
+    if (assignIdx < 0 && after.includes("|")) {
+      const barIdx = after.indexOf("|");
+      const sigText = trim(after.slice(0, barIdx));
+      const armsText = after.slice(barIdx);
+      if (scanProof("lean", armsText, losses)) {
+        scanTactics("lean", block, losses);
+        decls.push({ kind: "native", source: trim(block), lang: "lean" }); continue;
+      }
+      const eqs = splitTop(armsText, "|").map((part) => {
+        const ai = topIndex(part, "=>");
+        return { pats: splitPats(trim(part.slice(0, ai))), body: part.slice(ai + 2) };
+      }).filter((e) => e.body.trim());
+      const { params: binderParams, rest: sigRest } =
+        parseBinders("lean", sigText, losses);
+      const sigType = trim(sigRest.replace(/^:/, ""));
+      let params = binderParams;
+      let ret: Type | undefined;
+      if (!params.length && sigType.includes("->")) {
+        const parsed = sigToParams("lean", sigType, losses,
+          (eqs[0]?.pats ?? []).map((_, i) => `p${i}`));
+        params = parsed.params; ret = parsed.ret;
+      } else {
+        ret = sigType ? parseType("lean", sigType, losses) : undefined;
+        if (!params.length)
+          params = (eqs[0]?.pats ?? []).map((_, i) => ({ name: `p${i}` }));
+      }
+      decls.push({ kind: "fn", name, params, ret,
+        body: equationsBody("lean", name, params, eqs, losses) });
+      continue;
+    }
+    if (assignIdx < 0) {
+      decls.push(nativeDecl(losses, "lean", "signature-only", block,
+        "definition without a body is native-only"));
+      continue;
+    }
+    const sigPart = after.slice(0, assignIdx);
+    const bodyPart = after.slice(assignIdx + 2);
     const { params, rest: sigRest } = parseBinders("lean", sigPart, losses);
     const retStr = trim(sigRest.replace(/^:/, ""));
     const ret = /^IO\b/.test(retStr) ? T.void : retStr ? parseType("lean", retStr, losses) : undefined;
@@ -792,7 +1129,7 @@ function liftLean(src: string): { module: Module; losses: Losses } {
     if (bodyPart.trim().startsWith("|")) { // pattern equations
       const eqs = splitTop(bodyPart, "|").map((part) => {
         const ai = topIndex(part, "=>");
-        return { pats: trim(part.slice(0, ai)).split(/\s+/).filter(Boolean), body: part.slice(ai + 2) };
+        return { pats: splitPats(trim(part.slice(0, ai))), body: part.slice(ai + 2) };
       });
       decls.push({ kind: "fn", name, params, ret, body: equationsBody("lean", name, params, eqs, losses) });
       continue;
@@ -1039,7 +1376,7 @@ function finishEquations(lang: "agda" | "idris", name: string, sig: string | und
   const eqs = eqLines.map((l) => {
     const ai = topIndex(l, " = ");
     const lhs = ai >= 0 ? l.slice(0, ai) : l;
-    return { pats: trim(lhs).split(/\s+/).slice(1), body: ai >= 0 ? l.slice(ai + 3) : "" };
+    return { pats: splitPats(trim(lhs)).slice(1), body: ai >= 0 ? l.slice(ai + 3) : "" };
   });
   const whole = eqLines.join("\n");
   if (scanProof(lang, whole, losses) || /\bRefl\b|\brefl\b/.test(whole) ||
@@ -1057,12 +1394,14 @@ function finishEquations(lang: "agda" | "idris", name: string, sig: string | und
   if (sig) {
     if (/\{[^}]*:/.test(sig)) losses.t2(`${lang}/implicit-binder`, "implicit binder in signature is native-only");
     const patNames = (eqs[0]?.pats ?? []).map((_, i) =>
-      eqs.map((e) => e.pats[i]).find((p) => p && /^[a-z_]/.test(p)) ?? `p${i}`);
+      eqs.map((e) => e.pats[i]).find((p) => p && /^[a-z_][\w']*$/.test(p) &&
+        !/^(zero|nil|none|nothing|true|false)$/.test(p)) ?? `p${i}`);
     const parsed = sigToParams(lang, sig.replace(/\{[^}]*\}\s*->\s*/g, ""), losses, patNames);
     params = parsed.params;
     ret = parsed.ret.kind === "named" && parsed.ret.name === "IO" ? T.void : parsed.ret;
   } else {
-    params = (eqs[0]?.pats ?? []).map((p, i) => ({ name: /^[a-z_]/.test(p) ? p : `p${i}` }));
+    params = (eqs[0]?.pats ?? []).map((p, i) => ({
+      name: /^[a-z_][\w']*$/.test(p) && !/^(zero|nil|none|nothing)$/.test(p) ? p : `p${i}` }));
   }
   // alias: name : Set/Type ; name = Int
   if (sig && /^(Set|Type|Type\s+\d+)$/.test(trim(sig)) && eqs.length === 1 && eqs[0]!.pats.length === 0)
@@ -1080,7 +1419,17 @@ function finishEquations(lang: "agda" | "idris", name: string, sig: string | und
       : doStmts(lang, bodyText.replace(/^do\s*/, "").split("\n"), losses);
     return [{ kind: "fn", name, params, ret: ret ?? T.void, body: stmts }];
   }
-  return [{ kind: "fn", name, params, ret, body: equationsBody(lang, name, params, eqs, losses) }];
+  const body = equationsBody(lang, name, params, eqs, losses);
+  // eta: f = \x -> body with a signature arity matching the lambda
+  const only = body.length === 1 ? body[0] : undefined;
+  if (only?.kind === "return" && only.value?.kind === "lambda" &&
+      params.length === only.value.params.length && params.length > 0 &&
+      typeof only.value.body === "object" && !Array.isArray(only.value.body)) {
+    only.value.params.forEach((lp, i) => { params[i]!.name = lp.name; });
+    return [{ kind: "fn", name, params, ret,
+      body: [{ kind: "return", value: only.value.body }] }];
+  }
+  return [{ kind: "fn", name, params, ret, body }];
 }
 
 // ---------- Isabelle/HOL ----------
@@ -1574,9 +1923,10 @@ function emitExpr(lang: ProofLang, e: Expr, losses: Losses): string {
       // string concatenation: ++ in Lean/Idris/Agda (String + is not
       // concatenation there), + only in Dafny
       const stringy = (x: Expr) => x.kind === "string" || x.kind === "interp" ||
+        x.kind === "array" ||
         (x.kind === "binary" && x.op === "+" && (stringy(x.left) || stringy(x.right)));
-      if (e.op === "+" && stringy(e) && ["lean", "idris", "agda"].includes(lang))
-        return `(${self(e.left)} ++ ${self(e.right)})`;
+      if (e.op === "+" && stringy(e) && lang !== "dafny")
+        return `(${self(e.left)} ${lang === "isabelle" || lang === "fstar" ? "@" : "++"} ${self(e.right)})`;
       const op = OP_EMIT[lang][e.op] ?? e.op;
       return `(${self(e.left)} ${op} ${self(e.right)})`;
     }
@@ -1604,6 +1954,20 @@ function emitExpr(lang: ProofLang, e: Expr, losses: Losses): string {
           return `print ${hasNl ? flat.join(", ") : [...flat, '"\\n"'].join(", ")}`;
         }
         return `${PRINT_EMIT[lang]} ${args.map(atom).join(" ")}`;
+      }
+      if (flat === "slice" && e.args.length >= 2) {
+        const [obj, from, to] = e.args as [Expr, Expr, Expr?];
+        if (lang === "dafny")
+          return `${atom(obj)}[${self(from)}..${to && to.kind !== "null" ? self(to) : ""}]`;
+        if (!to || to.kind === "null") {
+          const drop = { lean: "List.drop", coq: "skipn", agda: "drop",
+            idris: "drop", isabelle: "drop", fstar: "List.drop" }[lang]!;
+          return `(${drop} ${atom(from)} ${atom(obj)})`;
+        }
+        losses.t1(`${lang}/slice`, "bounded slice emitted as drop; upper bound dropped");
+        const drop = { lean: "List.drop", coq: "skipn", agda: "drop",
+          idris: "drop", isabelle: "drop", fstar: "List.drop" }[lang]!;
+        return `(${drop} ${atom(from)} ${atom(obj)})`;
       }
       if (flat === "len") {
         const lenName = { lean: "List.length", coq: "length", agda: "length", idris: "length",

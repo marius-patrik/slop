@@ -6,7 +6,8 @@
 // T2 (refused) cross-format. Nothing is silently dropped: code decls
 // emitted to markup bridge as a code listing (T1), document decls emitted
 // to code languages refuse via the native marker in docDecls() (T2).
-import type { Decl, Module } from "../ir";
+import type { Decl, Expr, Module } from "../ir";
+import type { TplNode } from "../template-ir";
 import { canonical } from "../ir";
 import {
   blocksToData, dataToBlocks, docDecls, emitToml, emitYaml, isDocMarker,
@@ -31,6 +32,142 @@ const ctx = (lang: string, losses: Losses, blocks: DocBlock[] = []): Ctx => ({
     .map((b) => [(b as Extract<DocBlock, { kind: "footnoteDef" }>).id, b])),
 });
 
+// ------------------------------------------------- template -> doc bridge
+/** Mini expression printer for template placeholders in documents. */
+function tplExprStr(e: Expr): string {
+  switch (e.kind) {
+    case "int": case "float": case "bool": return String(e.value);
+    case "string": return JSON.stringify(e.value);
+    case "null": return "null";
+    case "name": return e.name;
+    case "member": return `${tplExprStr(e.object)}.${e.name}`;
+    case "index": return `${tplExprStr(e.object)}[${tplExprStr(e.index)}]`;
+    case "call": return `${tplExprStr(e.callee)}(${e.args.map(tplExprStr).join(", ")})`;
+    case "binary": return `${tplExprStr(e.left)} ${e.op} ${tplExprStr(e.right)}`;
+    case "unary": return `${e.op}${tplExprStr(e.expr)}`;
+    case "ternary":
+      return `${tplExprStr(e.cond)} ? ${tplExprStr(e.then)} : ${tplExprStr(e.else)}`;
+    case "array": return `[${e.items.map(tplExprStr).join(", ")}]`;
+    case "map":
+      return `{${e.entries.map((en) =>
+        `${tplExprStr(en.key)}: ${tplExprStr(en.value)}`).join(", ")}}`;
+    case "lambda":
+      return `(${e.params.map((x) => x.name).join(", ")}) => ` +
+        (Array.isArray(e.body) ? "..." : tplExprStr(e.body));
+    case "interp":
+      return e.parts.map((x) => typeof x === "string" ? x
+        : `\${${tplExprStr(x)}}`).join("");
+    case "await": return `await ${tplExprStr(e.expr)}`;
+    case "yield": return "yield";
+    case "new": return `new ${tplExprStr(e.callee)}(${e.args.map(tplExprStr).join(", ")})`;
+    case "native": return e.source;
+  }
+}
+
+/**
+ * Template nodes -> document blocks (cross-kind bridge, T1 reported by
+ * caller): literal text keeps its structure (HTML text lifts to blocks,
+ * plain text to paragraphs), outputs become visible {{ expr }}
+ * placeholders, control constructs become named comments around their
+ * body blocks. Content is preserved; it is not executed.
+ */
+function templateToBlocks(nodes: TplNode[], losses: Losses): DocBlock[] {
+  const blocks: DocBlock[] = [];
+  let stream = "";
+  const flush = () => {
+    const text = stream;
+    stream = "";
+    if (!text.trim()) return;
+    if (/<[A-Za-z][^>]*>/.test(text)) {
+      const lifted = liftHtmlFragment(text, losses);
+      if (lifted && lifted.length) { blocks.push(...lifted); return; }
+    }
+    // plain-text template stream: Markdown structure (headings/lists)
+    // is document structure; {{ }} placeholders survive as text
+    blocks.push(...liftMarkdown(text, losses));
+  };
+  const comment = (text: string) => {
+    flush();
+    blocks.push({ kind: "comment", text: `slop template: ${text}` });
+  };
+  const walk = (ns: TplNode[]) => {
+    for (const n of ns) {
+      switch (n.kind) {
+        case "text": stream += n.text; break;
+        case "output": {
+          const filters = (n.filters ?? []).map((f) =>
+            ` | ${f.name}${f.args.length
+              ? `(${f.args.map(tplExprStr).join(", ")})` : ""}`).join("");
+          stream += `{{ ${tplExprStr(n.expr)}${filters} }}`;
+          break;
+        }
+        case "comment": comment(n.text); break;
+        case "raw":
+          flush();
+          blocks.push({ kind: "raw", lang: n.lang, source: n.source });
+          break;
+        case "if":
+          n.branches.forEach((b, i) => {
+            comment(`${i === 0 ? "if" : "elif"} ${tplExprStr(b.cond)}`);
+            walk(b.body);
+          });
+          if (n.else) { comment("else"); walk(n.else); }
+          comment("endif");
+          break;
+        case "for":
+          comment(`for ${n.keyName ? `${n.keyName}, ` : ""}${n.name ?? "item"} in ${tplExprStr(n.iter)}`);
+          walk(n.body);
+          if (n.else) { comment("for-else (empty)"); walk(n.else); }
+          comment("endfor");
+          break;
+        case "while":
+          comment(`while ${tplExprStr(n.cond)}`);
+          walk(n.body);
+          comment("endwhile");
+          break;
+        case "section":
+          comment(`${n.inverted ? "unless" : "section"} ${tplExprStr(n.path)}`);
+          walk(n.body);
+          comment("endsection");
+          break;
+        case "set":
+          comment(`set ${n.name}${n.expr ? ` = ${tplExprStr(n.expr)}` : ""}`);
+          if (n.body) walk(n.body);
+          break;
+        case "include":
+          comment(`include ${JSON.stringify(n.path)}` +
+            (n.args && Object.keys(n.args).length
+              ? ` with ${Object.entries(n.args).map(([k, v]) =>
+                  `${k}=${tplExprStr(v)}`).join(", ")}` : ""));
+          break;
+        case "extends": comment(`extends ${JSON.stringify(n.path)}`); break;
+        case "block":
+          comment(`block ${n.name}`);
+          walk(n.body);
+          comment(`endblock ${n.name}`);
+          break;
+        case "yield": comment(`yield ${n.name}`); break;
+        case "macro":
+          comment(`macro ${n.name}(${n.params.map((x) => x.name).join(", ")})`);
+          walk(n.body);
+          comment(`endmacro ${n.name}`);
+          break;
+        case "import":
+          comment(`import ${JSON.stringify(n.path)}` +
+            (n.alias ? ` as ${n.alias}` : "") +
+            (n.names?.length
+              ? ` (${n.names.map((x) => x.name).join(", ")})` : ""));
+          break;
+        case "break": case "continue": comment(n.kind); break;
+        case "fragment": walk(n.body); break;
+      }
+    }
+  };
+  walk(nodes);
+  flush();
+  return blocks;
+}
+
 // ------------------------------------------------------------ module -> blocks
 /** Extract doc blocks from a module; bridge/refuse everything else loudly. */
 function moduleBlocks(module: Module, lang: string, losses: Losses): DocBlock[] {
@@ -38,12 +175,20 @@ function moduleBlocks(module: Module, lang: string, losses: Losses): DocBlock[] 
   const codeDecls: Decl[] = [];
   let codeAt = -1;
   const hasDoc = module.decls.some((d) => d.kind === "doc");
+  const hasTemplate = module.decls.some((d) => d.kind === "template");
   for (const d of module.decls) {
     switch (d.kind) {
       case "doc": blocks.push(...d.blocks); break;
+      case "template":
+        losses.t1("template/doc",
+          `template bridged as document in ${lang}: literal structure kept, ` +
+          `outputs as {{ }} placeholders, control as named comments (not executed)`);
+        blocks.push(...templateToBlocks(d.nodes, losses));
+        break;
       case "comment": blocks.push({ kind: "comment", text: d.text }); break;
       case "native":
         if (isDocMarker(d) && hasDoc) break; // our marker, see docDecls()
+        if (d.lang === "template" && hasTemplate) break; // template marker
         blocks.push({ kind: "raw", lang: d.lang, source: d.source });
         break;
       default:
@@ -428,6 +573,7 @@ const mdRefKey = (label: string) =>
 function mdInlineCfg(losses: Losses, refs: MdRefs = new Map()): InlineCfg {
   return {
     lang: "markdown", losses, escape: "\\",
+    unescapeText: decodeEntities,
     strong: ["**", "__"], em: ["*", "_"], strike: ["~~"], code: ["``", "`"],
     math: [["\\(", "\\)"], ["\\[", "\\]"], ["$$", "$$"], ["$", "$"]],
     special(src, pos, parse) {
@@ -443,8 +589,10 @@ function mdInlineCfg(losses: Losses, refs: MdRefs = new Map()): InlineCfg {
         if (b) {
           const after = src.slice(b.end);
           const im = /^\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/.exec(after);
-          if (im) return { nodes: [{ kind: "image", src: im[1]!,
-            alt: b.inner, title: im[2] }], end: b.end + im[0].length };
+          if (im) return { nodes: [{ kind: "image",
+            src: decodeEntities(im[1]!), alt: decodeEntities(b.inner),
+            title: im[2] ? decodeEntities(im[2]) : undefined }],
+            end: b.end + im[0].length };
           const rm = /^\[([^\]]*)\]/.exec(after);
           const label = rm ? (rm[1] || b.inner) : b.inner;
           const ref = refs.get(mdRefKey(label));
@@ -475,8 +623,10 @@ function mdInlineCfg(losses: Losses, refs: MdRefs = new Map()): InlineCfg {
             const inside = src.slice(b.end + 1, close).trim();
             const lm = /^<([^>]+)>(?:\s+["'(]([\s\S]*?)["')])?$/.exec(inside) ??
               /^(\S+)(?:\s+["']([^"']*)["'])?$/.exec(inside);
-            if (lm) return { nodes: [{ kind: "link", href: lm[1]!,
-              title: lm[2], children: parse(b.inner) }], end: close + 1 };
+            if (lm) return { nodes: [{ kind: "link",
+              href: decodeEntities(lm[1]!),
+              title: lm[2] ? decodeEntities(lm[2]) : undefined,
+              children: parse(b.inner) }], end: close + 1 };
           }
         }
         if (b && src[b.end] === "[") {
@@ -1058,6 +1208,16 @@ function nodeText(n: HtmlNode): string {
   return isEl(n) ? n.children.map(nodeText).join("") : n.text;
 }
 
+/** Attributes with no Doc IR form: named T1 drop, never silent. */
+function droppedAttrs(
+  n: Extract<HtmlNode, { tag: string }>, allowed: string[],
+  losses: Losses, lang: string,
+) {
+  const dropped = Object.keys(n.attrs).filter((k) => !allowed.includes(k));
+  if (dropped.length)
+    losses.t1(`${lang}/attrs`,
+      `<${n.tag}> attributes dropped (${dropped.map((k) => `${k}="${n.attrs[k]}"`).join(", ")})`);
+}
 function htmlInlines(nodes: HtmlNode[], losses: Losses, lang: string): DocInline[] {
   const out: DocInline[] = [];
   for (const n of nodes) {
@@ -1071,6 +1231,7 @@ function htmlInlines(nodes: HtmlNode[], losses: Losses, lang: string): DocInline
       case "code": case "kbd": case "samp":
         out.push({ kind: "code", text: nodeText(n) }); break;
       case "a": {
+        droppedAttrs(n, ["href", "title", "class"], losses, lang);
         const href = n.attrs["href"] ?? "";
         const fn = /^#fn-?(.+)$/.exec(href);
         if (fn && n.attrs["class"]?.includes("footnote")) {
@@ -1080,6 +1241,7 @@ function htmlInlines(nodes: HtmlNode[], losses: Losses, lang: string): DocInline
         break;
       }
       case "img":
+        droppedAttrs(n, ["src", "alt", "title"], losses, lang);
         out.push({ kind: "image", src: n.attrs["src"] ?? "", alt: n.attrs["alt"] ?? "",
           title: n.attrs["title"] || undefined });
         break;
@@ -1103,6 +1265,7 @@ function htmlInlines(nodes: HtmlNode[], losses: Losses, lang: string): DocInline
         break;
       case "span": case "small": case "mark": case "abbr": case "cite":
       case "time": case "var": case "q": case "u": case "sub": case "sup": {
+        droppedAttrs(n, n.tag === "abbr" ? ["title"] : [], losses, lang);
         const isFootnoteSup = n.tag === "sup" && n.children.some((x) =>
           isEl(x) && x.tag === "a" && x.attrs["class"]?.includes("footnote"));
         if (!isFootnoteSup && n.tag !== "span")
@@ -1209,15 +1372,20 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
         blocks.push({ kind: "raw", lang: "html", source: serializeNode(n) });
         break;
       case "p": {
+        droppedAttrs(n, [], losses, lang);
         const inlines = htmlInlines(n.children, losses, lang);
         if (inlines.length) blocks.push({ kind: "para", children: inlines });
         break;
       }
-      case "hr": blocks.push({ kind: "hr" }); break;
+      case "hr":
+        droppedAttrs(n, [], losses, lang);
+        blocks.push({ kind: "hr" }); break;
       case "blockquote":
+        droppedAttrs(n, [], losses, lang);
         blocks.push({ kind: "quote", blocks: htmlBlocks(n.children, losses, lang, titleAsMeta) });
         break;
       case "pre": {
+        droppedAttrs(n, ["class"], losses, lang);
         const codeEl = n.children.find((x) => isEl(x) && x.tag === "code") as
           Extract<HtmlNode, { tag: string }> | undefined;
         const cls = codeEl?.attrs["class"] ?? n.attrs["class"] ?? "";
@@ -1227,9 +1395,11 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
         break;
       }
       case "ul": case "ol": {
+        droppedAttrs(n, ["start"], losses, lang);
         const items: DocListItem[] = [];
         for (const li of n.children) {
           if (!isEl(li) || li.tag !== "li") continue;
+          droppedAttrs(li, [], losses, lang);
           const checkbox = li.children.find((x) => isEl(x) && x.tag === "input" &&
             x.attrs["type"] === "checkbox") as Extract<HtmlNode, { tag: string }> | undefined;
           items.push({ blocks: htmlBlocks(
@@ -1243,6 +1413,7 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
         break;
       }
       case "dl": {
+        droppedAttrs(n, [], losses, lang);
         losses.t1(`${lang}/dl`, "definition list bridged as bullet list");
         const items: DocListItem[] = [];
         let terms: DocInline[][] = [];
@@ -1269,6 +1440,7 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
         break;
       }
       case "table": {
+        droppedAttrs(n, [], losses, lang);
         let header: DocInline[][] | undefined;
         const rows: DocInline[][][] = [];
         const align: ("left" | "center" | "right" | null)[] = [];
@@ -1311,6 +1483,8 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
               let col = 0;
               const taken = occupied.get(rowIdx) ?? new Set<number>();
               for (const cell of cells) {
+                droppedAttrs(cell, ["colspan", "rowspan", "align", "style"],
+                  losses, lang);
                 while (taken.has(col)) { row[col] = []; col++; }
                 const colspan = Math.max(1, parseInt(cell.attrs["colspan"] ?? "1", 10) || 1);
                 const rowspan = Math.max(1, parseInt(cell.attrs["rowspan"] ?? "1", 10) || 1);
@@ -1383,11 +1557,9 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
           break;
         }
         const inner = htmlBlocks(n.children, losses, lang, titleAsMeta);
-        const meaningfulAttrs = Object.keys(n.attrs)
-          .filter((k) => !["class", "id"].includes(k));
-        if (meaningfulAttrs.length || (n.attrs["class"] && lang === "xml"))
+        if (Object.keys(n.attrs).length)
           losses.t1(`${lang}/element`,
-            `<${n.tag}> wrapper flattened; attributes dropped (${Object.keys(n.attrs).join(", ")})`);
+            `<${n.tag}> wrapper flattened; attributes dropped (${Object.entries(n.attrs).map(([k, v]) => `${k}="${v}"`).join(", ")})`);
         blocks.push(...inner);
         break;
       }
@@ -1569,6 +1741,17 @@ function emitHtml(blocksIn: DocBlock[], losses: Losses): string {
     `</head>\n<body>\n${body}\n</body>\n</html>\n`;
 }
 
+/** Document blocks as an HTML fragment (doc -> template bridge in
+ * src/langs/templates.ts). Metadata rides in a slop-meta comment. */
+export function docBlocksToHtmlFragment(
+  blocksIn: DocBlock[], losses: Losses,
+): string {
+  const c = ctx("html", losses, blocksIn);
+  const blocks = proseBlocks(blocksIn, c).map((b) =>
+    b.kind === "meta" ? metaCommentBlock(b.entries) : b);
+  return emitHtmlBlocks(blocks, c, false).join("\n");
+}
+
 function emitXml(blocksIn: DocBlock[], losses: Losses): string {
   const c = ctx("xml", losses, blocksIn);
   const blocks = proseBlocks(blocksIn, c);
@@ -1605,7 +1788,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
       let m: RegExpExecArray | null;
       if ((m = /^\\\\(\[[^\]]*\])?/.exec(rest)))
         return { nodes: [{ kind: "break" }], end: pos + m[0].length };
-      if ((m = /^\\(textbf|textit|emph|texttt|textsc|underline|text|sout|st)\s*/.exec(rest))) {
+      if ((m = /^\\(textbf|textit|emph|texttt|textsc|underline|text|sout|st)(?![a-zA-Z])\s*/.exec(rest))) {
         const b = brace(src, pos + m[0].length);
         if (!b) return null;
         const cmd = m[1]!;
@@ -1618,7 +1801,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
           : { kind: "emphasis", children: parse(b.inner) };
         return { nodes: [node], end: b.end };
       }
-      if ((m = /^\\href\s*/.exec(rest))) {
+      if ((m = /^\\href(?![a-zA-Z])\s*/.exec(rest))) {
         const url = brace(src, pos + m[0].length);
         if (!url) return null;
         const label = brace(src, url.end);
@@ -1626,7 +1809,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
         return { nodes: [{ kind: "link", href: latexUnescape(url.inner),
           children: parse(label.inner) }], end: label.end };
       }
-      if ((m = /^\\url\s*/.exec(rest))) {
+      if ((m = /^\\url(?![a-zA-Z])\s*/.exec(rest))) {
         const url = brace(src, pos + m[0].length);
         if (!url) return null;
         const href = latexUnescape(url.inner);
@@ -1647,7 +1830,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
           return { nodes: [{ kind: "code",
             text: rest.slice(m[0].length, end) }], end: pos + end + 1 };
       }
-      if ((m = /^\\label\s*/.exec(rest))) {
+      if ((m = /^\\label(?![a-zA-Z])\s*/.exec(rest))) {
         const b = brace(src, pos + m[0].length);
         if (b) {
           losses.t1("latex/label",
@@ -1655,7 +1838,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
           return { nodes: [], end: b.end };
         }
       }
-      if ((m = /^\\(ref|eqref|pageref|autoref|cref|Cref)\s*/.exec(rest))) {
+      if ((m = /^\\(eqref|pageref|autoref|cref|Cref|ref)(?![a-zA-Z])\s*/.exec(rest))) {
         const b = brace(src, pos + m[0].length);
         if (b) {
           losses.t1(`latex/${m[1]}`,
@@ -1664,7 +1847,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
             children: [{ kind: "text", text: b.inner }] }], end: b.end };
         }
       }
-      if ((m = /^\\(cite|citep|citet|parencite|textcite|autocite|footcite|nocite)(\[[^\]]*\]){0,2}\s*/.exec(rest))) {
+      if ((m = /^\\(parencite|textcite|autocite|footcite|citep|citet|cite|nocite)(?![a-zA-Z])(\[[^\]]*\]){0,2}\s*/.exec(rest))) {
         const b = brace(src, pos + m[0].length);
         if (b) {
           losses.t1(`latex/${m[1]}`,
@@ -1682,11 +1865,11 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
           return { nodes: [], end: b.end };
         }
       }
-      if ((m = /^\\caption(\[[^\]]*\])?\s*/.exec(rest))) {
+      if ((m = /^\\caption(?![a-zA-Z])(\[[^\]]*\])?\s*/.exec(rest))) {
         const b = brace(src, pos + m[0].length);
         if (b) return { nodes: parse(b.inner), end: b.end };
       }
-      if ((m = /^\\(textcolor|colorbox|fcolorbox)\s*/.exec(rest))) {
+      if ((m = /^\\(textcolor|colorbox|fcolorbox)(?![a-zA-Z])\s*/.exec(rest))) {
         let cur = pos + m[0].length;
         let b = brace(src, cur);
         while (b && src[b.end] === "{") { cur = b.end; b = brace(src, cur); }
@@ -1695,7 +1878,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
           return { nodes: parse(b.inner), end: b.end };
         }
       }
-      if ((m = /^\\(fbox|mbox|enquote|textsuperscript|textsubscript)\s*/.exec(rest))) {
+      if ((m = /^\\(textsuperscript|textsubscript|fbox|mbox|enquote)(?![a-zA-Z])\s*/.exec(rest))) {
         const b = brace(src, pos + m[0].length);
         if (b) {
           if (m[1] === "textsuperscript" || m[1] === "textsubscript")
@@ -1708,7 +1891,7 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
             : inner, end: b.end };
         }
       }
-      if ((m = /^\\footnote\s*/.exec(rest))) {
+      if ((m = /^\\footnote(?![a-zA-Z])\s*/.exec(rest))) {
         const b = brace(src, pos + m[0].length);
         if (!b) return null;
         const id = `fn${++fnCount}`;
@@ -1729,8 +1912,15 @@ function latexInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
         // known no-op / spacing commands
         if (["noindent", "centering", "small", "large", "Large", "huge", "normalsize",
              "footnotesize", "scriptsize", "tiny", "bfseries", "itshape", "em",
+             "bf", "it", "rm", "tt", "sc", "sl", "sf", "md", "up", "normalfont",
+             "raggedright", "raggedleft", "justifying", "color",
              "maketitle", "tableofcontents", "newpage", "clearpage", "pagebreak",
              "hline", "toprule", "midrule", "bottomrule", "centering"].includes(m[1]!)) {
+          if (m[1] === "color") {
+            const cb = brace(src, pos + m[0].length);
+            losses.t1("latex/color", "\\color declaration dropped");
+            return { nodes: [], end: cb ? cb.end : pos + m[0].length };
+          }
           if (!["hline", "toprule", "midrule", "bottomrule"].includes(m[1]!))
             losses.t1(`latex/${m[1]}`, `\\${m[1]} is presentation; dropped`);
           return { nodes: [], end: pos + m[0].length };
@@ -1916,14 +2106,17 @@ function latexBlocks(src: string, losses: Losses, footnoteDefs: DocBlock[]): Doc
       blocks.push(meta ? { kind: "meta", entries: meta } : { kind: "comment", text });
       i++; continue;
     }
-    if ((m = /^\\(part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?\s*(\[[^\]]*\])?\s*/.exec(trimmed))) {
+    if ((m = /^\\(part|chapter|section|subsection|subsubsection|paragraph|subparagraph)(\*)?\s*(\[[^\]]*\])?\s*/.exec(trimmed))) {
       flushPara();
       const b = brace(trimmed, m[0].length);
+      if (m[2])
+        losses.t1("latex/section-star",
+          `\\${m[1]}* is unnumbered; numbering state dropped`);
       if (m[1] === "part" || m[1] === "chapter")
         losses.t1(`latex/${m[1]}`, `\\${m[1]} bridged as level-1 heading`);
-      if (m[2])
+      if (m[3])
         losses.t1("latex/heading-short",
-          `short heading ${m[2]} dropped`);
+          `short heading ${m[3]} dropped`);
       blocks.push({ kind: "heading", level: LATEX_SECTIONS[m[1]!]!,
         children: latexInlines(b?.inner ?? "", losses, footnoteDefs) });
       const remainder = b ? trimmed.slice(b.end).trim() : "";
@@ -2553,6 +2746,13 @@ function typstBlocks(lines: string[], losses: Losses, footnoteDefs: DocBlock[]):
       i++;
       const kind = /^#(list|enum|terms)/.exec(text)![1]!;
       const items: DocListItem[] = [];
+      const argsText = text.slice(0, text.indexOf("["));
+      const startM = /\bstart:\s*(\d+)/.exec(argsText);
+      const start = kind === "enum" && startM
+        ? parseInt(startM[1]!, 10) : undefined;
+      for (const arg of ["numbering", "marker", "tight", "spacing", "indent", "body-indent"])
+        if (new RegExp(`\\b${arg}:`).test(argsText))
+          losses.t1(`typst/${arg}`, `#${kind} ${arg}: argument dropped`);
       let cur = text.indexOf("[");
       while (cur >= 0) {
         const b = bracket(text, cur);
@@ -2573,7 +2773,8 @@ function typstBlocks(lines: string[], losses: Losses, footnoteDefs: DocBlock[]):
       }
       if (kind === "terms")
         losses.t1("typst/terms", "#terms bridged as list with strong term");
-      blocks.push({ kind: "list", ordered: kind === "enum", items });
+      blocks.push({ kind: "list", ordered: kind === "enum",
+        start: start && start !== 1 ? start : undefined, items });
       continue;
     }
     if (/^#(parbreak|pagebreak|colbreak|outline)\b/.test(trimmed)) {
@@ -4977,7 +5178,7 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
         }
         if (/^@(mixin|function)\b/.test(rawSrc)) {
           noteOnce("scss/mixin",
-            "@mixin/@function definitions expanded at use sites and dropped");
+            "@mixin/@function definitions are not preserved; same-file uses are expanded/evaluated");
           continue;
         }
         const inc = /^@include\s+([\w-]+)\s*(?:\(([^)]*)\))?\s*;?$/
@@ -5060,7 +5261,8 @@ function liftStylesheet(src: string, lang: "css" | "scss", losses: Losses): DocB
   };
   scanIncludes(top);
   let expanded = expandBlocks(top, new Map(), []);
-  if ([...usedMixins].some((name) => mixins.has(name)))
+  if ([...usedMixins].some((name) => mixins.has(name)) &&
+      !losses.entries.some((e) => e.construct === "scss/mixin"))
     losses.t1("scss/mixin",
       "@mixin definitions expanded at @include sites and dropped");
   // @extend of a simple same-file selector: copy declarations
@@ -5316,12 +5518,66 @@ defineMarkup({ id: "lang/css", name: "CSS", extensions: ["css"],
 defineMarkup({ id: "lang/scss", name: "SCSS", extensions: ["scss"],
   lift: (s, l) => liftStylesheet(s, "scss", l),
   emit: (b, l) => emitStylesheet(b, "scss", l) });
+/** Scan JSON text for what JSON.parse silently loses: integers beyond
+ * float53 precision and duplicate object keys (last wins). */
+function scanJsonLosses(src: string, losses: Losses) {
+  let i = 0;
+  const stack: (Set<string> | null)[] = [];
+  const readString = (): string => {
+    let out = "";
+    i++; // opening quote
+    while (i < src.length && src[i] !== '"') {
+      if (src[i] === "\\") {
+        const n = src[i + 1];
+        if (n === "u") {
+          out += String.fromCharCode(parseInt(src.slice(i + 2, i + 6), 16));
+          i += 6;
+        } else { out += n ?? ""; i += 2; }
+      } else out += src[i++];
+    }
+    i++; // closing quote
+    return out;
+  };
+  while (i < src.length) {
+    const c = src[i]!;
+    if (c === '"') {
+      const str = readString();
+      // a string followed by ':' inside an object is a key
+      let j = i;
+      while (j < src.length && /\s/.test(src[j]!)) j++;
+      const top = stack[stack.length - 1];
+      if (src[j] === ":" && top) {
+        if (top.has(str))
+          losses.t1("json/duplicate-key",
+            `duplicate key ${JSON.stringify(str)}; last value wins`);
+        top.add(str);
+      }
+      continue;
+    }
+    if (c === "{") { stack.push(new Set()); i++; continue; }
+    if (c === "[") { stack.push(null); i++; continue; }
+    if (c === "}" || c === "]") { stack.pop(); i++; continue; }
+    if (/[-0-9]/.test(c)) {
+      const m = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(src.slice(i));
+      if (m) {
+        const lit = m[0];
+        if (/^-?\d+$/.test(lit) &&
+            Math.abs(Number(lit)) > Number.MAX_SAFE_INTEGER)
+          losses.t1("json/bigint",
+            `integer ${lit} exceeds float53 precision; value may round`);
+        i += lit.length;
+        continue;
+      }
+    }
+    i++;
+  }
+}
 defineMarkup({ id: "lang/json", name: "JSON", extensions: ["json"],
   lift: (s, l) => {
     let value: DocData;
     try { value = JSON.parse(s) as DocData; }
     catch (e) { throw new Error(`invalid JSON: ${(e as Error).message}`); }
-    void l;
+    scanJsonLosses(s, l);
     return dataToBlocks(value);
   },
   emit: (b, l) => JSON.stringify(blocksToData(b, "json", l), null, 2) + "\n" });
