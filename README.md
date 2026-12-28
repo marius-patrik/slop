@@ -22,7 +22,7 @@ proof (Lean4/Coq/Agda/Idris2/Isabelle/F*/Dafny), hardware/GPU/chain/HDL
 Verilog/VHDL/Chisel), schema (GraphQL/Protobuf/Thrift). Taxonomy registry
 knows **422 formats** (`list --all`, docs/TAXONOMY.md): 329 registered-but-
 unimplemented refuse T2 naming what a preset needs, never fake-translated.
-Framework/lib presets + pair mappings with alias rename maps. T0 exact /
+**101 framework/lib presets, 1016 ordered pair mappings** (frontend/meta/backend/orm/testing/e2e/state/css/build/mobile concept tables, docs/FRAMEWORKS.md) with alias rename maps; unmapped names stay verbatim, reported T1. T0 exact /
 T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
 differential verify; missing toolchain = skipped and named (docs/VERIFY.md).
 Honest limit: subset
@@ -31,6 +31,7 @@ instead of emitting wrong code.
 
 ## Docs
 
+- [Frameworks](docs/FRAMEWORKS.md) — 101 presets, 1016 pair mappings, concept-table derivation
 - [Alignment index](docs/slop-alignment-index.md) — index, ADR approval order, contradictions resolved
 - [PRD](docs/slop-prd.md)
 - [Contracts](docs/slop-contracts.md) — exact schemas, normative for shapes

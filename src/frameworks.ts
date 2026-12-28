@@ -10,6 +10,7 @@ import { Losses, Refusal, type LossReport } from "./loss";
 import { flattenName } from "./emit";
 import { translate, type TranslateResult } from "./translate";
 import { getPreset } from "./preset";
+import "./spec"; // Swift/Kotlin host presets (swiftui/compose members below)
 
 /** Dotted-or-plain source name -> dotted-or-plain target name. Identity
  *  entries (useId -> useId) declare "same name in target": no rename, and
@@ -662,3 +663,617 @@ definePair("moment", "dayjs", {}, { moment: "dayjs" },
   { moment: "dayjs", Moment: "Dayjs" });
 definePair("dayjs", "moment", {}, { dayjs: "moment" },
   { dayjs: "moment", Dayjs: "Moment" });
+
+// ---- MEGACOOK: category concept tables -> every ordered pair ----
+// Declare once per framework: host lang, import sources (primary first),
+// and concept -> export name(s) (first = canonical target name, rest =
+// source synonyms that also rename to a target's canonical name). Every
+// ordered pair in a category is then derived: import sources rewrite to
+// the target's primary import (subpath imports collapse to it, T1), and
+// a concept present on both sides becomes an alias rename (import
+// specifier + every use site). A concept present only on the source
+// side has no alias: imported names stay verbatim and are reported
+// fw/alias-unmapped T1, never silently kept or faked into equivalence.
+// Hand-written pairs above merge over the derived ones (hand wins), so
+// curated specifics (chi method casing, res.json -> return, ...) stay.
+// Alias-level only throughout: semantics (hooks vs signals vs runes,
+// DI, ORM unit-of-work, ...) differ and every rename is a T1 entry.
+
+type Member = {
+  name: string;
+  lang: string;                    // "" = already registered above
+  imports: string[];               // primary import first
+  roots?: string[];                // namespace roots: React.useState
+  concepts: Record<string, string | string[]>;
+};
+const M = (name: string, lang: string, imports: string[],
+  concepts: Member["concepts"], roots?: string[]): Member =>
+  ({ name, lang, imports, concepts, roots });
+
+/** Category -> member names, in declaration order. */
+export const FRAMEWORK_GROUPS: Record<string, string[]> = {};
+
+const memberDefs = new Map<string, Member>();
+
+function defineGroup(category: string, declared: Member[]): void {
+  FRAMEWORK_GROUPS[category] = declared.map((m) => m.name);
+  // A member in two categories (cypress/playwright: testing + e2e)
+  // keeps its earlier concept table; later declarations extend it.
+  const members = declared.map((m) => {
+    const prior = memberDefs.get(m.name);
+    const merged: Member = prior
+      ? { ...prior, ...m, lang: m.lang || prior.lang,
+          imports: m.imports.length ? m.imports : prior.imports,
+          roots: m.roots ?? prior.roots,
+          concepts: { ...prior.concepts, ...m.concepts } }
+      : m;
+    memberDefs.set(m.name, merged);
+    return merged;
+  });
+  for (const m of members) {
+    if (fw.has(`fw/${m.name}`)) continue;
+    if (!m.lang) throw new Error(`framework member ${m.name}: new base preset needs a lang`);
+    defineFramework({ id: `fw/${m.name}`, name: m.name, lang: m.lang, imports: {}, calls: {} });
+  }
+  const canon = (v: string | string[]) => (Array.isArray(v) ? v[0]! : v);
+  const syns = (v: string | string[]) => (Array.isArray(v) ? v : [v]);
+  for (const a of members) for (const b of members) {
+    if (a === b) continue;
+    const aliases: AliasMap = {};
+    const put = (from: string, to: string) => {
+      if (aliases[from] !== undefined && aliases[from] !== to)
+        throw new Error(`framework concept conflict ${a.name}->${b.name}: ${from} -> ${aliases[from]} vs ${to}`);
+      aliases[from] = to;
+    };
+    for (const [concept, src] of Object.entries(a.concepts)) {
+      const dst = b.concepts[concept];
+      if (dst === undefined) continue;
+      for (const s of syns(src)) {
+        put(s, canon(dst));
+        if (!s.includes(".")) for (const root of a.roots ?? []) put(`${root}.${s}`, canon(dst));
+      }
+    }
+    const imports: Record<string, string> = {};
+    for (const src of a.imports) imports[src] = b.imports[0]!;
+    const id = `fw/${a.name}->${b.name}`;
+    const hand = fw.get(id);
+    defineFramework({
+      id, name: `${a.name}->${b.name}`, lang: getFramework(b.name).lang,
+      calls: hand?.calls ?? {},
+      imports: { ...imports, ...(hand?.imports ?? {}) },
+      aliases: { ...aliases, ...(hand?.aliases ?? {}) },
+    });
+  }
+}
+
+// Frontend core. preact hooks live in preact/hooks, so preact has no
+// state/effect concept: react useState -> preact stays unmapped T1.
+defineGroup("frontend", [
+  M("react", "", ["react"], {
+    state: "useState", effect: "useEffect", memo: "useMemo", ref: "useRef",
+    reducer: "useReducer", callback: "useCallback", transition: "useTransition",
+    contextCreate: "createContext", contextUse: "useContext",
+    element: "createElement", fragment: "Fragment", id: "useId",
+    component: "Component",
+  }, ["React"]),
+  M("vue", "", ["vue"], {
+    state: "ref", effect: ["watchEffect", "watch"], memo: "computed",
+    reactive: "reactive", contextCreate: "provide", contextUse: "inject",
+    element: "h", fragment: "Fragment", id: "useId",
+    mount: "onMounted", unmount: "onUnmounted",
+    props: "defineProps", emits: "defineEmits",
+  }),
+  M("svelte", "", ["svelte"], {
+    state: "state", effect: "effect", memo: "derived",
+    contextCreate: "setContext", contextUse: "getContext",
+    mount: "onMount", unmount: "onDestroy", props: "props",
+  }),
+  M("angular", "", ["@angular/core"], {
+    state: "signal", memo: "computed", effect: "effect",
+    contextUse: "inject", props: "input", emits: "output",
+    component: "Component",
+  }),
+  M("solid", "", ["solid-js"], {
+    state: "createSignal", effect: "createEffect", memo: "createMemo",
+    contextCreate: "createContext", contextUse: "useContext",
+    mount: "onMount", resource: "createResource", show: "Show", each: "For",
+  }),
+  M("preact", "", ["preact"], {
+    element: "h", fragment: "Fragment", contextCreate: "createContext",
+    component: "Component", ref: "createRef", render: "render",
+  }),
+  M("qwik", "typescript", ["@builder.io/qwik"], {
+    state: "useSignal", memo: "useComputed$", effect: ["useTask$", "useVisibleTask$"],
+    contextCreate: "createContextId", contextUse: "useContext",
+    component: "component$", store: "useStore", resource: "useResource$",
+  }),
+]);
+
+// Meta-frameworks. Subpath imports (next/link, $app/navigation, ...)
+// collapse to the primary import on rewrite; that loss is the fw/import
+// T1 entry. Loader/data shapes differ per framework, names only.
+defineGroup("meta", [
+  M("next", "typescript", ["next/link", "next/navigation", "next/head", "next/image", "next"], {
+    link: "Link", router: "useRouter", params: "useParams",
+    pathname: "usePathname", searchParams: "useSearchParams",
+    head: "Head", image: "Image", redirect: "redirect",
+    notFound: "notFound", loader: "getServerSideProps",
+  }),
+  M("nuxt", "typescript", ["#app", "#components", "vue-router"], {
+    link: "NuxtLink", router: "useRouter", route: "useRoute",
+    head: "useHead", data: ["useFetch", "useAsyncData"],
+    navigate: "navigateTo", image: "NuxtImg", props: "defineProps",
+    state: "useState",
+  }),
+  M("sveltekit", "typescript", ["@sveltejs/kit", "$app/navigation", "$app/state"], {
+    navigate: "goto", loader: "load", redirect: "redirect",
+    error: "error", props: "props", route: "page",
+  }),
+  M("remix", "typescript", ["@remix-run/react", "@remix-run/node"], {
+    link: "Link", navigate: "useNavigate", params: "useParams",
+    loader: "loader", action: "action", redirect: "redirect",
+    head: "Meta", form: "Form", data: "useLoaderData",
+  }),
+  M("astro", "typescript", ["astro:content", "astro:transitions"], {
+    props: "Astro.props", data: "getCollection", redirect: "Astro.redirect",
+    params: "Astro.params", url: "Astro.url", glob: "Astro.glob",
+    navigate: "navigate", loader: "getStaticPaths",
+  }),
+]);
+
+// Backend, any host language to any other. Receiver names are the
+// conventional ones (app/r/e/c/ctx/res/reply); nest/spring route
+// decorators are their own concept, so Get/GetMapping stay unmapped
+// against express-style routers instead of faking a route call.
+defineGroup("backend", [
+  M("express", "", ["express"], {
+    factory: "express", get: "app.get", post: "app.post", put: "app.put",
+    delete: "app.delete", patch: "app.patch", listen: "app.listen",
+    use: "app.use", json: "res.json", redirect: "res.redirect",
+    router: "express.Router",
+  }),
+  M("fastify", "", ["fastify"], {
+    factory: "fastify", get: "app.get", post: "app.post", put: "app.put",
+    delete: "app.delete", patch: "app.patch", listen: "app.listen",
+    use: "app.use", json: "reply.send", redirect: "reply.redirect",
+  }),
+  M("koa", "", ["koa"], {
+    factory: "Koa", listen: "app.listen", use: "app.use",
+    json: "ctx.body", redirect: "ctx.redirect",
+  }),
+  M("hono", "", ["hono"], {
+    factory: "Hono", get: "app.get", post: "app.post", put: "app.put",
+    delete: "app.delete", patch: "app.patch", listen: "serve",
+    use: "app.use", json: "c.json", redirect: "c.redirect",
+  }),
+  M("nestjs", "", ["@nestjs/common", "@nestjs/core"], {
+    factory: "NestFactory", listen: "app.listen", use: "app.use",
+    routeGet: "Get", routePost: "Post", routePut: "Put",
+    routeDelete: "Delete", routePatch: "Patch",
+    json: "res.json", redirect: "res.redirect",
+  }),
+  M("fastapi", "", ["fastapi"], {
+    factory: "FastAPI", get: "app.get", post: "app.post", put: "app.put",
+    delete: "app.delete", patch: "app.patch", listen: "uvicorn.run",
+    use: "app.add_middleware", redirect: "RedirectResponse",
+  }),
+  M("flask", "", ["flask"], {
+    factory: "Flask", get: ["app.get", "app.route"], post: "app.post",
+    put: "app.put", delete: "app.delete", patch: "app.patch",
+    listen: "app.run", use: "app.before_request", json: "jsonify",
+    redirect: "redirect",
+  }),
+  M("django", "", ["django.http", "django.shortcuts", "django.urls"], {
+    json: "JsonResponse", response: "HttpResponse", route: "path",
+    redirect: "redirect",
+  }),
+  M("gin", "", ["github.com/gin-gonic/gin"], {
+    factory: ["gin.Default", "gin.New"], get: "r.GET", post: "r.POST",
+    put: "r.PUT", delete: "r.DELETE", patch: "r.PATCH", listen: "r.Run",
+    use: "r.Use", json: "c.JSON", redirect: "c.Redirect",
+  }),
+  M("echo", "", ["github.com/labstack/echo/v4"], {
+    factory: "echo.New", get: "e.GET", post: "e.POST", put: "e.PUT",
+    delete: "e.DELETE", patch: "e.PATCH", listen: "e.Start",
+    use: "e.Use", json: "c.JSON", redirect: "c.Redirect",
+  }),
+  M("fiber", "", ["github.com/gofiber/fiber/v2"], {
+    factory: "fiber.New", get: "app.Get", post: "app.Post", put: "app.Put",
+    delete: "app.Delete", patch: "app.Patch", listen: "app.Listen",
+    use: "app.Use", json: "c.JSON", redirect: "c.Redirect",
+  }),
+  M("chi", "", ["github.com/go-chi/chi/v5"], {
+    factory: "chi.NewRouter", get: "r.Get", post: "r.Post", put: "r.Put",
+    delete: "r.Delete", patch: "r.Patch", listen: "http.ListenAndServe",
+    use: "r.Use", redirect: "http.Redirect",
+  }),
+  M("axum", "", ["axum"], {
+    factory: "Router", json: "Json", listen: "axum.serve",
+    redirect: "Redirect",
+  }),
+  M("actix", "", ["actix_web"], {
+    factory: "App", get: "web.get", post: "web.post", put: "web.put",
+    delete: "web.delete", patch: "web.patch", json: "web.Json",
+    listen: "HttpServer.new",
+  }),
+  M("rocket", "", ["rocket"], {
+    factory: "rocket.build", route: "routes", json: "Json",
+    listen: "rocket.launch", redirect: "Redirect",
+  }),
+  M("warp", "", ["warp"], {
+    listen: "warp.serve", route: "warp.path", redirect: "warp.redirect",
+  }),
+  M("rails", "", ["action_controller", "active_record"], {
+    json: "render", redirect: "redirect_to", get: "get", post: "post",
+    put: "put", delete: "delete", patch: "patch",
+  }),
+  M("laravel", "", ["Illuminate\\Support\\Facades\\Route", "Illuminate\\Http\\Request", "Facades_Route", "Request"], {
+    get: "Route.get", post: "Route.post", put: "Route.put",
+    delete: "Route.delete", patch: "Route.patch", json: "JsonResponse",
+    redirect: "redirect", use: "Route.middleware",
+  }),
+  M("spring", "", ["org.springframework.boot.SpringApplication",
+    "org.springframework.web.bind.annotation.GetMapping",
+    "org.springframework.web.bind.annotation.PostMapping",
+    "org.springframework.web.bind.annotation.PutMapping",
+    "org.springframework.web.bind.annotation.DeleteMapping",
+    "org.springframework.web.bind.annotation.PatchMapping"], {
+    factory: "SpringApplication", routeGet: "GetMapping",
+    routePost: "PostMapping", routePut: "PutMapping",
+    routeDelete: "DeleteMapping", routePatch: "PatchMapping",
+    json: "ResponseEntity", redirect: "RedirectView",
+  }),
+  M("aspnet", "csharp", ["Microsoft.AspNetCore.Builder", "Microsoft.AspNetCore.Http"], {
+    factory: "WebApplication", get: "app.MapGet", post: "app.MapPost",
+    put: "app.MapPut", delete: "app.MapDelete", patch: "app.MapPatch",
+    listen: "app.Run", use: "app.Use", json: "Results.Json",
+    redirect: "Results.Redirect", router: "app.MapGroup",
+  }),
+  M("phoenix", "", ["Phoenix.Controller", "Phoenix.Router"], {
+    json: "json", redirect: "redirect", get: "get", post: "post",
+    put: "put", delete: "delete", patch: "patch", use: "plug",
+  }),
+]);
+
+// ORM/DB. Schema/query models differ fundamentally (generated client,
+// active record, unit of work, query builder); only entrypoint, base
+// class, column-type and relation names map, the rest is unmapped T1.
+defineGroup("orm", [
+  M("prisma", "", ["@prisma/client"], {
+    client: "PrismaClient", transaction: "prisma.$transaction",
+    raw: "prisma.$queryRaw",
+  }),
+  M("drizzle", "", ["drizzle-orm"], {
+    client: "drizzle", table: ["pgTable", "mysqlTable", "sqliteTable"],
+    string: "varchar", text: "text", int: "integer", float: "real",
+    bool: "boolean", datetime: "timestamp", date: "date", json: "jsonb",
+    pk: "serial", transaction: "db.transaction", raw: "sql",
+  }),
+  M("typeorm", "typescript", ["typeorm"], {
+    client: "DataSource", base: "BaseEntity", entity: "Entity",
+    column: "Column", pk: "PrimaryGeneratedColumn", fk: "JoinColumn",
+    repository: "getRepository", transaction: "dataSource.transaction",
+    raw: "dataSource.query", hasMany: "OneToMany",
+    belongsTo: "ManyToOne", hasOne: "OneToOne", manyToMany: "ManyToMany",
+  }),
+  M("sequelize", "typescript", ["sequelize"], {
+    client: "Sequelize", base: "Model", model: "sequelize.define",
+    string: "DataTypes.STRING", text: "DataTypes.TEXT",
+    int: "DataTypes.INTEGER", float: "DataTypes.FLOAT",
+    bool: "DataTypes.BOOLEAN", datetime: "DataTypes.DATE",
+    json: "DataTypes.JSON", transaction: "sequelize.transaction",
+    raw: "sequelize.query", hasMany: "hasMany", belongsTo: "belongsTo",
+    hasOne: "hasOne", manyToMany: "belongsToMany",
+  }),
+  M("mongoose", "typescript", ["mongoose"], {
+    client: "mongoose", schema: "Schema", model: "mongoose.model",
+    connect: "mongoose.connect", pk: "ObjectId",
+    transaction: "mongoose.startSession",
+  }),
+  M("knex", "typescript", ["knex"], {
+    client: "knex", raw: "knex.raw", table: "knex.schema.createTable",
+    transaction: "knex.transaction",
+  }),
+  M("kysely", "typescript", ["kysely"], {
+    client: "Kysely", query: "db.selectFrom", insert: "db.insertInto",
+    update: "db.updateTable", delete: "db.deleteFrom",
+    transaction: "db.transaction", raw: "sql",
+  }),
+  M("sqlalchemy", "", ["sqlalchemy", "sqlalchemy.orm"], {
+    base: "declarative_base", column: "Column", string: "String",
+    text: "Text", int: "Integer", float: "Float", bool: "Boolean",
+    datetime: "DateTime", date: "Date", fk: "ForeignKey", json: "JSON",
+    transaction: "session.begin", raw: "text",
+  }),
+  M("peewee", "", ["peewee"], {
+    base: "Model", string: "CharField", text: "TextField",
+    int: "IntegerField", float: "FloatField", bool: "BooleanField",
+    datetime: "DateTimeField", date: "DateField", fk: "ForeignKeyField",
+    pk: "AutoField", transaction: "db.atomic",
+  }),
+  M("gorm", "go", ["gorm.io/gorm"], {
+    client: "gorm.Open", base: "gorm.Model", query: "db.Where",
+    create: "db.Create", find: "db.First", delete: "db.Delete",
+    migrate: "db.AutoMigrate", transaction: "db.Transaction",
+    raw: "db.Raw",
+  }),
+  M("diesel", "rust", ["diesel::prelude", "diesel"], {
+    client: ["PgConnection.establish", "SqliteConnection.establish",
+      "MysqlConnection.establish"],
+    table: "table", insert: "insert_into", update: "update",
+    delete: "delete", transaction: "connection.transaction",
+    raw: "sql_query",
+  }),
+  M("seaorm", "rust", ["sea_orm"], {
+    base: "Model", entity: "Entity", column: "Column",
+    pk: "PrimaryKey", find: "Entity.find", transaction: "db.transaction",
+  }),
+  M("hibernate", "java", ["org.hibernate.SessionFactory",
+    "jakarta.persistence.Entity", "jakarta.persistence.Column"], {
+    client: "SessionFactory", entity: "Entity", column: "Column",
+    pk: "Id", table: "Table", session: "Session",
+    transaction: "session.beginTransaction", raw: "createNativeQuery",
+  }),
+  M("efcore", "csharp", ["Microsoft.EntityFrameworkCore"], {
+    client: "DbContext", set: "DbSet", table: "Table", column: "Column",
+    pk: "Key", fk: "ForeignKey",
+    transaction: "Database.BeginTransaction", raw: "FromSqlRaw",
+  }),
+  M("activerecord", "ruby", ["active_record"], {
+    base: "ApplicationRecord", query: "where", find: "find",
+    create: "create", table: "create_table", string: "t.string",
+    text: "t.text", int: "t.integer", bool: "t.boolean",
+    datetime: "t.datetime", fk: "t.references", hasMany: "has_many",
+    belongsTo: "belongs_to", hasOne: "has_one",
+    manyToMany: "has_and_belongs_to_many",
+    transaction: "ActiveRecord.Base.transaction", raw: "find_by_sql",
+  }),
+  M("ecto", "elixir", ["Ecto.Schema", "Ecto.Query"], {
+    schema: "Ecto.Schema", column: "field", query: "from",
+    insert: "Repo.insert", find: "Repo.get", all: "Repo.all",
+    delete: "Repo.delete", changeset: "cast",
+    transaction: "Repo.transaction", raw: "Ecto.Adapters.SQL.query",
+    hasMany: "has_many",
+    belongsTo: "belongs_to", hasOne: "has_one", manyToMany: "many_to_many",
+  }),
+  M("eloquent", "php", ["Illuminate\\Database\\Eloquent\\Model", "Eloquent_Model"], {
+    base: "Model", table: "DB.table", find: "find", create: "create",
+    hasMany: "hasMany", belongsTo: "belongsTo", hasOne: "hasOne",
+    manyToMany: "belongsToMany", transaction: "DB.transaction",
+    raw: "DB.raw",
+  }),
+]);
+
+// Testing. describe/it/expect names mostly coincide; mocking, fixtures
+// and assertion styles do not. Cypress/playwright are test runners and
+// browser drivers; puppeteer is only a driver, so it pairs in e2e
+// below, not against unit frameworks it does not replace.
+defineGroup("testing", [
+  M("jest", "", ["@jest/globals"], {
+    describe: "describe", test: ["test", "it"], assertion: "expect",
+    beforeEach: "beforeEach", afterEach: "afterEach",
+    beforeAll: "beforeAll", afterAll: "afterAll", namespace: "jest",
+    mockFn: "jest.fn", mockModule: "jest.mock", spy: "jest.spyOn",
+    skip: "test.skip", only: "test.only", parametrize: "test.each",
+  }),
+  M("vitest", "", ["vitest"], {
+    describe: "describe", test: ["test", "it"], assertion: "expect",
+    beforeEach: "beforeEach", afterEach: "afterEach",
+    beforeAll: "beforeAll", afterAll: "afterAll", namespace: "vi",
+    mockFn: "vi.fn", mockModule: "vi.mock", spy: "vi.spyOn",
+    bench: "bench", skip: "test.skip", only: "test.only",
+    parametrize: "test.each",
+  }),
+  M("mocha", "typescript", ["mocha"], {
+    describe: "describe", test: ["it", "specify"],
+    beforeEach: "beforeEach", afterEach: "afterEach",
+    beforeAll: "before", afterAll: "after",
+    skip: ["it.skip", "describe.skip"], only: ["it.only", "describe.only"],
+  }),
+  M("pytest", "python", ["pytest"], {
+    fixture: ["fixture", "pytest.fixture"], raises: ["raises", "pytest.raises"],
+    mark: "pytest.mark", approx: "pytest.approx",
+    skip: ["pytest.skip", "skip"], parametrize: "pytest.mark.parametrize",
+    mock: "monkeypatch",
+  }),
+  M("unittest", "python", ["unittest"], {
+    base: "TestCase", assertion: "self.assertEqual",
+    assertTrue: "self.assertTrue", beforeEach: "setUp",
+    afterEach: "tearDown", main: "unittest.main", mock: "Mock",
+    patch: "patch",
+  }),
+  M("rspec", "ruby", ["rspec"], {
+    describe: "describe", test: "it", assertion: "expect",
+    beforeEach: "before", afterEach: "after", let: "let",
+    skip: "skip", only: "fit",
+    subject: "subject", context: "context",
+  }),
+  M("junit", "java", ["org.junit.jupiter.api.Test",
+    "org.junit.jupiter.api.BeforeEach", "org.junit.jupiter.api.Assertions"], {
+    test: "Test", beforeEach: "BeforeEach", afterEach: "AfterEach",
+    beforeAll: "BeforeAll", afterAll: "AfterAll",
+    assertion: "assertEquals", assertTrue: "assertTrue",
+    displayName: "DisplayName", skip: "Disabled",
+    parametrize: "ParameterizedTest",
+  }),
+  M("xunit", "csharp", ["Xunit"], {
+    test: ["Fact", "Theory"], assertion: "Assert.Equal",
+    parametrize: "InlineData",
+    assertTrue: "Assert.True", fixture: "IClassFixture",
+  }),
+  M("phpunit", "php", ["PHPUnit\\Framework\\TestCase", "TestCase"], {
+    base: "TestCase", assertion: "this.assertEquals",
+    assertTrue: "this.assertTrue", beforeEach: "setUp",
+    afterEach: "tearDown", test: "Test", mock: "this.createMock",
+    skip: "this.markTestSkipped", parametrize: "DataProvider",
+  }),
+  M("exunit", "elixir", ["ExUnit.Case"], {
+    describe: "describe", test: "test", assertion: "assert",
+    beforeEach: "setup", doctest: "doctest", skip: "skip",
+  }),
+  M("cypress", "typescript", ["cypress"], {
+    describe: "describe", test: "it", assertion: "expect",
+    beforeEach: "beforeEach", afterEach: "afterEach",
+    visit: "cy.visit", get: "cy.get", contains: "cy.contains",
+    intercept: "cy.intercept", skip: "it.skip", only: "it.only",
+    screenshot: "cy.screenshot",
+  }),
+  M("playwright", "", ["@playwright/test", "playwright"], {
+    describe: "test.describe", test: "test", assertion: "expect",
+    beforeEach: "test.beforeEach", afterEach: "test.afterEach",
+    visit: "page.goto", get: "page.locator",
+    browser: "chromium", devices: "devices", skip: "test.skip",
+    only: "test.only", screenshot: "page.screenshot",
+    evaluate: "page.evaluate",
+  }),
+]);
+defineGroup("e2e", [
+  M("cypress", "", ["cypress"], {}),
+  M("playwright", "", ["@playwright/test", "playwright"], {}),
+  M("puppeteer", "", ["puppeteer"], {
+    browser: "puppeteer", devices: "KnownDevices",
+    launch: "puppeteer.launch", visit: "page.goto", get: "page.$",
+    screenshot: "page.screenshot", evaluate: "page.evaluate",
+  }),
+]);
+
+// State management. Store/atom/machine models differ; only the
+// creation, action, selector and hook entrypoint names map.
+defineGroup("state", [
+  M("redux", "typescript", ["@reduxjs/toolkit", "react-redux"], {
+    store: ["configureStore", "createStore"], reducer: "createSlice",
+    action: "createAction", selector: "createSelector",
+    provider: "Provider", useStore: "useSelector", dispatch: "useDispatch",
+    initialState: "initialState",
+  }),
+  M("zustand", "typescript", ["zustand", "zustand/middleware"], {
+    store: "create", persist: "persist", devtools: "devtools",
+    effect: "subscribeWithSelector",
+  }),
+  M("mobx", "typescript", ["mobx", "mobx-react-lite"], {
+    atom: "observable", action: "action", selector: "computed",
+    effect: "autorun", reaction: "reaction",
+    makeObservable: "makeObservable", observer: "observer",
+    provider: "Provider", dispatch: "runInAction",
+  }),
+  M("pinia", "typescript", ["pinia"], {
+    store: "defineStore", provider: "createPinia",
+    activePinia: "setActivePinia", effect: "$subscribe",
+    initialState: "state",
+  }),
+  M("vuex", "typescript", ["vuex"], {
+    store: "createStore", useStore: "useStore", mapState: "mapState",
+    mapGetters: "mapGetters", mapActions: "mapActions",
+    dispatch: "store.dispatch", effect: "store.subscribe",
+    initialState: "state",
+  }),
+  M("ngrx", "typescript", ["@ngrx/store", "@ngrx/effects"], {
+    store: "provideStore", reducer: "createReducer",
+    action: ["createAction", "createActionGroup"],
+    selector: "createSelector", effect: "createEffect",
+    provider: "provideState", dispatch: "store.dispatch",
+    initialState: "initialState",
+  }),
+  M("jotai", "typescript", ["jotai"], {
+    atom: "atom", useStore: ["useAtom", "useAtomValue", "useSetAtom"],
+    provider: "Provider", effect: "atomEffect",
+  }),
+  M("xstate", "typescript", ["xstate", "@xstate/react"], {
+    machine: "createMachine", actor: ["createActor", "interpret"],
+    useStore: "useMachine", action: "assign", effect: "spawn",
+    provider: "createActorContext", initialState: "context",
+  }),
+]);
+
+// CSS utility frameworks (config/plugin APIs; utility class names in
+// markup are not code and are not renamed).
+defineGroup("css-utility", [
+  M("tailwind", "typescript", ["tailwindcss", "tailwindcss/plugin"], {
+    plugin: "plugin",
+  }),
+  M("unocss", "typescript", ["unocss"], {
+    config: "defineConfig", preset: "presetUno",
+    transformer: "transformerDirectives", plugin: "UnoCSS",
+  }),
+  M("windicss", "typescript", ["windicss/helpers", "windicss/plugin"], {
+    config: "defineConfig", plugin: "plugin",
+  }),
+]);
+
+// CSS preprocessors, JS compile APIs. Stylesheet syntax itself goes
+// through the css/scss language presets, not these name maps.
+defineGroup("css-preprocessor", [
+  M("sass", "typescript", ["sass"], {
+    compile: ["compileString", "compile"],
+  }),
+  M("less", "typescript", ["less"], { compile: "less.render" }),
+  M("stylus", "typescript", ["stylus"], {
+    compile: ["stylus.render", "stylus"],
+  }),
+]);
+
+// Build tools (config/build/dev entrypoints). Turbopack has no
+// standalone config API: its config is the NextConfig turbopack key,
+// so build/dev concepts are absent and stay unmapped against it.
+defineGroup("build", [
+  M("vite", "typescript", ["vite"], {
+    config: "defineConfig", build: "build", dev: "createServer",
+    preview: "preview", pluginType: "Plugin",
+  }),
+  M("webpack", "typescript", ["webpack", "webpack-dev-server"], {
+    config: "Configuration", build: "webpack", dev: "DevServer",
+    bannerPlugin: "BannerPlugin",
+  }),
+  M("rollup", "typescript", ["rollup"], {
+    config: "defineConfig", build: "rollup", dev: "watch",
+    pluginType: "Plugin",
+  }),
+  M("esbuild", "typescript", ["esbuild"], {
+    config: "BuildOptions", build: "build", dev: "serve",
+    pluginType: "Plugin",
+  }),
+  M("parcel", "typescript", ["@parcel/core"], {
+    config: "InitialParcelOptions", build: "Parcel",
+  }),
+  M("turbopack", "typescript", ["next"], { config: "NextConfig" }),
+]);
+
+// Mobile UI. Widget/view names map; layout, state and lifecycle models
+// do not (flutter build(), swiftui body, compose recomposition, RN
+// flexbox) and stay verbatim/T1.
+defineGroup("mobile", [
+  M("reactnative", "typescript", ["react-native", "@react-navigation/native"], {
+    app: "AppRegistry", view: "View", text: "Text", image: "Image",
+    button: "Button", list: ["FlatList", "SectionList"],
+    scroll: "ScrollView", input: "TextInput",
+    pressable: ["Pressable", "TouchableOpacity"], style: "StyleSheet",
+    platform: "Platform", alert: "Alert.alert",
+    navigation: "NavigationContainer",
+  }),
+  M("flutter", "dart", ["package:flutter/material.dart", "package:flutter/widgets.dart"], {
+    app: ["MaterialApp", "CupertinoApp", "WidgetsApp"], run: "runApp",
+    view: "Container", text: "Text", image: "Image",
+    button: ["ElevatedButton", "TextButton", "OutlinedButton"],
+    list: "ListView", scroll: "SingleChildScrollView", input: "TextField",
+    scaffold: "Scaffold", state: "StatefulWidget", context: "BuildContext",
+    column: "Column", row: "Row", stack: "Stack", padding: "Padding",
+    center: "Center", alert: "showDialog", navigation: "Navigator",
+  }),
+  M("swiftui", "swift", ["SwiftUI"], {
+    app: "App", view: "View", text: "Text", image: "Image",
+    button: "Button", list: "List", scroll: "ScrollView",
+    input: "TextField", state: "State", binding: "Binding",
+    observed: "ObservedObject", context: "Environment",
+    navigation: "NavigationStack", column: "VStack", row: "HStack",
+    stack: "ZStack", spacer: "Spacer",
+  }),
+  M("compose", "kotlin", ["androidx.compose.material3",
+    "androidx.compose.runtime", "androidx.compose.foundation.layout"], {
+    app: "setContent", text: "Text", image: "Image", button: "Button",
+    list: "LazyColumn", input: ["TextField", "OutlinedTextField"],
+    state: "remember", binding: "mutableStateOf", column: "Column",
+    row: "Row", stack: "Box", scaffold: "Scaffold", spacer: "Spacer",
+    theme: "MaterialTheme", alert: "AlertDialog", navigation: "NavHost",
+    context: "LocalContext",
+  }),
+]);
