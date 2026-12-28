@@ -92,6 +92,29 @@ export const TEMPLATE_TARGETS: string[] = [
   "thymeleaf", "xslt", "pug", "haml", "slim", "astro", "svelte", "vue",
 ];
 
+/** Shell targets (incl. shell-adjacent awk/sed/jq/batch): a fn+loop+cond
+ *  case aimed only at them separates "shell subset works" from the
+ *  full-matrix cases, where shell refusals drown in 455 targets.
+ *  Tests assert every entry is a registered executable preset. */
+export const SHELL_TARGETS: string[] = [
+  "bash", "zsh", "posix-shell", "fish", "powershell", "tcsh", "ksh",
+  "elvish", "nushell", "xonsh", "oil", "batch", "awk", "sed", "jq",
+];
+
+/** Esoteric / golf / array targets: the full-matrix cases refuse
+ *  `<lang>/emit` on all of them (constructs far beyond the subset),
+ *  which hides whether the emitter can do anything at all. A minimal
+ *  add-and-print case splits them into emits-but-no-toolchain
+ *  (skipped, tool named) vs refuses-even-this. Curated list; tests
+ *  assert every entry is a registered executable preset. */
+export const ESOTERIC_TARGETS: string[] = [
+  "brainfuck", "whitespace", "befunge", "lolcode", "chef", "shakespeare",
+  "intercal", "malbolge", "piet", "ook", "hq9", "arnoldc", "rockstar",
+  "emojicode", "unlambda", "false", "grass", "binary-lambda", "abe05",
+  "cjam", "golfscript", "jelly", "husk", "vyxal", "pyth", "uiua", "bqn",
+  "apl", "j", "k", "q",
+];
+
 /** Built-in corpus. Sources are Python/TypeScript/JavaScript so they run
  *  anywhere bun + python3 exist; the first cases target the full language
  *  matrix, the construct cases (classes/async/errors/collections/strings)
@@ -418,6 +441,112 @@ def shout(name: str) -> str:
 print(shout("slop"))
 `,
   },
+  {
+    // Shells only: fn + if + for-range into SHELL_TARGETS. Verifies
+    // where a shell exists here (bash/zsh/posix-shell/awk), refuses
+    // by construct where the subset cannot (batch/tcsh/sed/jq), skips
+    // naming the missing shell otherwise. Deliberately NOT a
+    // bash-source case and NOT a stdin case: probed 2026-12-28, bash
+    // fn-args mistranslate to every runnable target except
+    // posix-shell (mismatch) and input()/read mistranslate or
+    // compile-fail on all of them — known preset bugs for another
+    // track; adding either would break the corpus 0-failure gate.
+    name: "shells-fn-loop-cond",
+    tags: ["shell", "fn", "for-range"],
+    from: "python",
+    to: SHELL_TARGETS,
+    expectedStdout: "7\nbig\n15\n",
+    source: `def add(a: int, b: int) -> int:
+    return a + b
+
+print(add(3, 4))
+x = 10
+if x > 5:
+    print("big")
+total = 0
+for i in range(1, 6):
+    total += i
+print(total)
+`,
+  },
+  {
+    // Template loop+cond: string accumulation in a for-each plus an
+    // if, into TEMPLATE_TARGETS. Check-only targets can never
+    // differentially verify; entries refuse the constructs their
+    // subset lacks (handlebars/fn, thymeleaf/loop-assign, …) or skip
+    // check-only with the checker named/missing — never verified.
+    name: "template-loop-cond",
+    tags: ["template-loop", "for-each"],
+    from: "python",
+    to: TEMPLATE_TARGETS,
+    expectedStdout: "a\nb\nbig\n",
+    source: `def render(xs: list[str], n: int) -> str:
+    out = ""
+    for x in xs:
+        out += x + "\\n"
+    if n > 5:
+        out += "big"
+    return out
+
+print(render(["a", "b"], 10))
+`,
+  },
+  {
+    // Esoteric minimal: add-and-print into ESOTERIC_TARGETS. The
+    // full-matrix cases refuse emit on all of these; this case
+    // splits emits-but-no-toolchain (skipped, interpreter named)
+    // from refuses-even-this. No esoteric toolchain exists on a
+    // typical machine, so verified here would be a red flag, not
+    // a goal — the split itself is the signal.
+    name: "esoteric-add-print",
+    tags: ["esoteric"],
+    from: "python",
+    to: ESOTERIC_TARGETS,
+    expectedStdout: "5\n",
+    source: `print(2 + 3)
+`,
+  },
+  {
+    // Nested loops + boolean-and + ternary: none of the earlier
+    // cases combine nesting with a compound condition. Verifies on
+    // the runnable set probed 2026-12-28 (incl. c/cpp/perl/awk);
+    // posix-shell refuses the ternary by name (posix-shell/expr).
+    name: "bool-nested-loop",
+    tags: ["bool", "nested-loop", "for-range", "ternary"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "1\n1\n",
+    source: `total = 0
+for i in range(1, 4):
+    for j in range(1, 4):
+        if i < j and j % 2 == 0:
+            total += 1
+print(total)
+print(1 if total > 0 else 0)
+`,
+  },
+  {
+    // match/switch: pattern dispatch with a wildcard arm, a
+    // construct no earlier case exercises. Verifies on the runnable
+    // set probed 2026-12-28 (incl. expect/posix-shell); targets
+    // without a match form refuse it by name.
+    name: "match-label",
+    tags: ["match", "fn"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "two\n",
+    source: `def label(n: int) -> str:
+    match n:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            return "other"
+
+print(label(2))
+`,
+  },
 ];
 
 const STATUSES: VerifyStatus[] = [
@@ -630,8 +759,18 @@ function constructSide(
   return "shared";
 }
 
+/** Missing-tool mentions in skip reasons. compileCheck names every
+ *  alternative checker slash-joined ("no csc/mcs/dotnet on PATH"):
+ *  a regex that stops at the first "/" both misclassifies those
+ *  entries (they fell through to "not-applicable" via the trailing
+ *  "not checked") and undercounts skippedByTool. Module-absent
+ *  reasons ("jinja2 module absent") are the same actionable gap. */
+const MISSING_TOOL_RE = /\bno ([\w.+-]+(?:\/[\w.+-]+)*) on PATH/g;
+const MISSING_MODULE_RE = /\b([\w.+-]+) module absent/g;
+
 function classifySkip(reason: string): keyof CorpusAnalytics["skippedDetail"] {
-  const missingTool = /\bno [\w.+-]+ on PATH/.test(reason);
+  const missingTool = new RegExp(MISSING_TOOL_RE.source).test(reason)
+    || new RegExp(MISSING_MODULE_RE.source).test(reason);
   if (reason.includes("is check-only"))
     return missingTool ? "check-only-missing-checker" : "check-only-checked";
   if (missingTool) return "missing-tool";
@@ -700,13 +839,22 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
       failures.push({ case: e.case, from: e.from, to: e.to, status: e.status, reason: e.reason });
     if (e.status === "skipped") {
       if (e.reason.includes("is check-only")) skippedByKind["check-only"]++;
-      else if (/\bno [\w.+-]+ on PATH/.test(e.reason)) skippedByKind["missing-tool"]++;
+      else if (classifySkip(e.reason) === "missing-tool") skippedByKind["missing-tool"]++;
       else skippedByKind.other++;
       skippedDetail[classifySkip(e.reason)]++;
-      // "no rustc on PATH — rust not checked" / "no nu on PATH" etc.
-      for (const m of e.reason.matchAll(/\bno ([\w.+-]+) on PATH/g)) {
-        const g = skipTools.get(m[1]!) ?? { entries: 0, targetSet: new Set<string>() };
-        g.entries++; g.targetSet.add(e.to); skipTools.set(m[1]!, g);
+      // "no rustc on PATH — rust not checked"; slash-joined checker
+      // alternatives ("no csc/mcs/dotnet on PATH") credit EACH tool:
+      // installing any one of them unlocks the check, so each is an
+      // actionable "install X" unit. Sum over tools therefore exceeds
+      // the skipped-entry count — entries per tool is the leverage
+      // number, never a partition of skipped.
+      const named = new Set<string>();
+      for (const m of e.reason.matchAll(MISSING_TOOL_RE))
+        for (const tool of m[1]!.split("/")) named.add(tool);
+      for (const m of e.reason.matchAll(MISSING_MODULE_RE)) named.add(m[1]!);
+      for (const tool of named) {
+        const g = skipTools.get(tool) ?? { entries: 0, targetSet: new Set<string>() };
+        g.entries++; g.targetSet.add(e.to); skipTools.set(tool, g);
       }
     }
     if (e.status !== "refused") continue;
@@ -718,6 +866,16 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
       const g = groupFor(`${side}:${e.to}`, side, e.reason, e);
       g.entries++; g.mentions++; g.soleBlockerEntries++;
       g.caseSet.add(e.case); g.targetSet.add(e.to); g.fromSet.add(e.from);
+      // Family rollup includes crash/no-preset (family = side, as the
+      // RefusalFamily doc promises) so family entries sum to
+      // refusedEntries instead of silently dropping these.
+      const f = families.get(side) ?? { entries: 0, soleBlockerEntries: 0,
+        caseSet: new Set<string>(), targetSet: new Set<string>(),
+        constructSet: new Set<string>() };
+      f.entries++; f.soleBlockerEntries++;
+      f.caseSet.add(e.case); f.targetSet.add(e.to);
+      f.constructSet.add(`${side}:${e.to}`);
+      families.set(side, f);
       continue;
     }
     const distinct = [...new Set(t2.map((x) => x.construct))];
