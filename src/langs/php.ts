@@ -744,6 +744,10 @@ function expr(e: Expr, losses: Losses): string {
       ? `...${self(value)}` : `${self(key)} => ${self(value)}`).join(", ")}]`;
     case "ternary": return `(${self(e.cond)} ? ${self(e.then)} : ${self(e.else)})`;
     case "binary": {
+      if (e.op === "mod") return `(((${self(e.left)} % ${self(e.right)}) + ${self(e.right)}) % ${self(e.right)})`;
+      if (e.op === ">>>") return `((((${self(e.left)} % 4294967296) + 4294967296) % 4294967296) >> (${self(e.right)} % 32))`;
+      if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+      if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
       if (e.op === "//") return `intdiv(${self(e.left)}, ${self(e.right)})`;
       if (e.op === "in") return `in_array(${self(e.left)}, ${self(e.right)}, true)`;
       if (e.op === "not in") return `!in_array(${self(e.left)}, ${self(e.right)}, true)`;
@@ -766,6 +770,16 @@ function expr(e: Expr, losses: Losses): string {
           case "float": return `(float)(${args[0] ?? "0"})`;
           case "bool": return `(bool)(${args[0] ?? "false"})`;
           case "range": return `range(${args[0] ?? "0"}, (${args[1] ?? "0"}) - 1)`;
+          case "__at": return `${args[0]}[count(${args[0]}) + (${args[1]})]`;
+          case "__get": return `(${args[0]}[${args[1]}] ?? null)`;
+          case "__has": return `array_key_exists(${args[1]}, ${args[0]})`;
+          case "__repeat":
+            losses.t1("php/repeat", "sequence repetition emitted as str_repeat; array receivers differ");
+            return `str_repeat(${args[0]}, max(${args[1]}, 0))`;
+          case "__append": return `[...${args[0]}, ${args.slice(1).join(", ")}]`;
+          case "__arrayOf": return `array_fill(0, ${args[0]}, ${args[1]})`;
+          case "__chars": return `str_split(${args[0]})`;
+          case "__truncDiv": return `intdiv(${args[0]}, ${args[1]})`;
           case "slice": {
             const from = e.args[1] && e.args[1].kind !== "null" ? self(e.args[1]) : "0";
             const len = e.args[2] && e.args[2].kind !== "null"
@@ -787,6 +801,9 @@ function expr(e: Expr, losses: Losses): string {
           case "replace": return `str_replace(${args[0]}, ${args[1]}, ${obj})`;
           case "contains": return `in_array(${args[0]}, ${obj})`;
           case "append": return `array_push(${obj}, ${args.join(", ")})`;
+          case "appendVoid": return `(array_push(${obj}, ${args.join(", ")}) ? null : null)`;
+          case "sortNumeric": return `(sort(${obj}) ? null : null)`;
+          case "replaceAll": return `str_replace(${args[0]}, ${args[1]}, ${obj})`;
           case "startsWith": return `str_starts_with(${obj}, ${args[0]})`;
           case "endsWith": return `str_ends_with(${obj}, ${args[0]})`;
           case "length": return `count(${obj})`;

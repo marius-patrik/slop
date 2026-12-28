@@ -9,7 +9,7 @@ import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type Semantics } from "../preset";
 import { declToMarker, enumValueDecls, isInterfaceClass, markerInfo } from "./megacook-shared";
-import { exprStr, indent, mergeMainDecls, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
+import { exprStr, incdecAssign, indent, mergeMainDecls, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 export type CFamilyOpts = {
   id: string; name: string; extensions: string[]; semantics: Semantics; cpp?: boolean;
@@ -1030,6 +1030,8 @@ function streamStmt(e: Expr, ctx: Ctx): Stmt[] | null {
 function exprToStmt(e: Expr, ctx: Ctx): Stmt[] {
   const streamed = streamStmt(e, ctx);
   if (streamed) return streamed;
+  const inc = incdecAssign(e);
+  if (inc) return [inc];
   if (e.kind === "binary" && (ASSIGN_OPS.has(e.op) || e.op === "<<=" || e.op === ">>="))
     return [{ kind: "assign", target: e.left, op: e.op, value: e.right }];
   return [{ kind: "expr", expr: e }];
@@ -2158,6 +2160,19 @@ function exprC(e: Expr, ec: ECtx): string {
       if (e.op === "??") { t1(l, `${lang}/null-coalesce`, "?? emitted as ternary; left evaluated twice");
         return `(${self(e.left)} ? ${self(e.left)} : ${self(e.right)})`; }
       if (e.op === "in") { t2(l, `${lang}/in`, "membership `in` has no C/C++ equivalent"); return "false"; }
+      if (e.op === "mod") {
+        const a = self(e.left), b = self(e.right);
+        return ec.cpp
+          ? `((${b}) == 0 ? throw std::runtime_error("division by zero") : ((((${a} % ${b}) + ${b}) % ${b})))`
+          : `((((${a} % ${b}) + ${b}) % ${b}))`;
+      }
+      if (e.op === ">>>") {
+        const a = self(e.left), b = self(e.right);
+        return `((unsigned int)(${a}) >> ((${b}) % 32))`;
+      }
+      if (e.op === ":=") return `(${self(e.left)} = ${self(e.right)})`;
+      if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+      if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
       if (e.op === ".." || e.op === "..=") { t2(l, `${lang}/range`, "range expression has no C/C++ equivalent"); return self(e.left); }
       if (!ec.cpp && stringy && ["==", "!=", "<", "<=", ">", ">="].includes(e.op))
         return `(strcmp(${self(e.left)}, ${self(e.right)}) ${e.op} 0)`;
@@ -2226,6 +2241,19 @@ function exprC(e: Expr, ec: ECtx): string {
           ? `atof(${args()[0]})` : `(double)(${args()[0]})`;
       if (flat === "bool" && e.args[0]) return `(bool)(${args()[0]})`;
       if (flat === "range") { t1(l, `${lang}/range`, "range() kept verbatim outside for-loop"); return `range(${args().join(", ")})`; }
+      if (flat === "__at" && e.args[0] && e.args[1]) {
+        if (ec.cpp) return `${args()[0]}[${args()[0]}.size() + (${args()[1]})]`;
+        const len = arrayLength(e.args[0], ec, "indexed from the end");
+        return len ? `${args()[0]}[(${len}) + (${args()[1]})]` : "0";
+      }
+      if (flat === "__truncDiv" && e.args[0] && e.args[1])
+        return ec.cpp
+          ? `((${args()[1]}) == 0 ? throw std::runtime_error("division by zero") : ((${args()[0]}) / (${args()[1]})))`
+          : `((${args()[0]}) / (${args()[1]}))`;
+      if (flat && ["__get", "__has", "__repeat", "__append", "__arrayOf", "__chars"].includes(flat)) {
+        t2(l, `${lang}/${flat.slice(2)}`, `${flat} has no C/C++ equivalent in this subset`);
+        return ec.cpp ? "std::string{}" : "0";
+      }
       if (flat === "panic" || flat === "throw")
         return ec.cpp ? `throw std::runtime_error(${args()[0] ?? '""'})`
           : `(fprintf(stderr, "%s\\n", ${args()[0] ?? '""'}), exit(1))`;
@@ -2249,6 +2277,17 @@ function exprC(e: Expr, ec: ECtx): string {
       }
       if (e.callee.kind === "member") {
         const obj = self(e.callee.object), m = e.callee.name;
+        if (m === "sortNumeric") {
+          if (!ec.cpp) { t2(l, "c/sort", "numeric sort has no C stdlib form in this subset"); return "0"; }
+          return `(std::sort(${obj}.begin(), ${obj}.end()), nullptr)`;
+        }
+        if (m === "appendVoid")
+          return ec.cpp ? `(${obj}.push_back(${args().join(", ")}), nullptr)`
+            : (t2(l, "c/push", "dynamic array push has no C stdlib form"), "0");
+        if (m === "replaceAll") {
+          t2(l, `${lang}/replace-all`, "replace-all has no C/C++ stdlib form in this subset");
+          return obj;
+        }
         if (m === "push" || m === "append")
           return ec.cpp ? `${obj}.push_back(${args().join(", ")})`
             : (t2(l, "c/push", "dynamic array push has no C stdlib form"), "0");
@@ -2561,6 +2600,8 @@ function stmtC(s: Stmt, ec: ECtx): string {
           `${x.type ? cType(x.type, ec.cpp, l) : ec.cpp ? "auto" : "long long"} ${x.name}`).join(", ");
         return `${ec.cpp ? "" : "static "}${ret} ${lam.name}(${params}) {\n${indent(body(b))}\n}`;
       }
+      const inc = incdecAssign(s.expr);
+      if (inc) return stmtC(inc, ec);
       return `${exprC(s.expr, ec)};`;
     }
     case "if": {

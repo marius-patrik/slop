@@ -7,7 +7,7 @@ import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
 import { isInterfaceClass, markerInfo } from "./megacook-shared";
-import { canonicalizeMethods, fixAppendStmts, flattenName, indent, isSpread, isSpreadEntry, mapExprs, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
+import { canonicalizeMethods, fixAppendStmts, flattenName, incdecAssign, indent, isSpread, isSpreadEntry, mapExprs, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, truncIntDivLiterals, type StmtOpts } from "../emit";
 
 // ---------------------------------------------------------------- types
 
@@ -427,8 +427,10 @@ function parseParams(p: Parser, losses: Losses): Param[] {
         p.next(); names.push(p.ident());
         if (p.peek().value !== ",") break;
       }
+      const variadic = p.is("...");
       const type = parseGoType(p, losses);
-      for (const n of names) params.push({ name: n, type });
+      names.forEach((n, i) => params.push(
+        { name: n, type, variadic: variadic && i === names.length - 1 }));
     }
     if (!p.match(",")) break;
   }
@@ -464,6 +466,7 @@ function parseRet(p: Parser, losses: Losses): Type | undefined {
   return parseGoType(p, losses);
 }
 
+let deferSeq = 0;
 function parseBlock(p: Parser, losses: Losses): Stmt[] {
   if (!p.is("{")) return parseStmt(p, losses); // robustness; Go requires braces
   p.expect("{");
@@ -474,8 +477,22 @@ function parseBlock(p: Parser, losses: Losses): Stmt[] {
       p.next();
       const call = p.parseExpr();
       p.match(";");
-      deferred.unshift({ kind: "expr", expr: call }); // LIFO
-      losses.t1("go/defer", "defer lowered to try/finally at block end; args evaluated at defer time in Go, at exit here");
+      // Go evaluates the deferred call's arguments NOW, runs it at
+      // exit: capture each non-trivial argument into a temp here.
+      let deferredCall = call;
+      if (call.kind === "call") {
+        const args = call.args.map((a) => {
+          // names too: the variable may be reassigned before exit
+          if (["int", "float", "string", "bool", "null"].includes(a.kind))
+            return a;
+          const tmp = `__defer${deferSeq++}`;
+          body.push({ kind: "let", name: tmp, mutable: false, init: a });
+          return { kind: "name", name: tmp } as Expr;
+        });
+        deferredCall = { ...call, args };
+      }
+      deferred.unshift({ kind: "expr", expr: deferredCall }); // LIFO
+      losses.t1("go/defer", "defer lowered to try/finally at block end; arguments captured at defer time");
       continue;
     }
     body.push(...parseStmt(p, losses));
@@ -487,6 +504,18 @@ function parseBlock(p: Parser, losses: Losses): Stmt[] {
 }
 
 type VarItem = { name: string; type?: Type; init?: Expr; raw?: Expr };
+
+function zeroValue(t?: Type): Expr | undefined {
+  switch (t?.kind) {
+    case "int": return { kind: "int", value: 0 };
+    case "float": return { kind: "float", value: 0 };
+    case "bool": return { kind: "bool", value: false };
+    case "string": return { kind: "string", value: "" };
+    case "array": return { kind: "array", items: [] };
+    case "map": return { kind: "map", entries: [] };
+    default: return undefined;
+  }
+}
 
 function replaceIota(e: Expr, value: number): Expr {
   if (e.kind === "name" && e.name === "iota") return { kind: "int", value };
@@ -533,7 +562,9 @@ function parseVarConst(p: Parser, losses: Losses, kw: "var" | "const", keepSemi 
       losses.t1("go/multiple-return", "multi-value assignment bridged; only first target keeps the value");
     return names.map((name, i) => ({
       name, type, raw: rawValues?.[i] ?? rawValues?.[0],
-      init: values ? (values[i] ?? (i === 0 ? values[0] : { kind: "null" } as Expr)) : undefined,
+      // Go zero values: var x int is 0, not undefined/null
+      init: values ? (values[i] ?? (i === 0 ? values[0] : { kind: "null" } as Expr))
+        : kw === "var" ? zeroValue(type) : undefined,
     }));
   };
   if (p.match("(")) {
@@ -808,16 +839,39 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
     if (op !== ":=" && op !== "=") throw new Error(`go: expected := or = got "${op}" line ${t.span.line}`);
     const values = parseExprList(p);
     semi();
-    if (values.length === 1 && targets.length > 1)
-      losses.t1("go/multiple-return", "multi-value assignment bridged; only first target keeps the value");
-    if (op === "=" && targets.length > 1 && values.length > 1)
-      losses.t1("go/multi-assign", "parallel assignment bridged as sequential assignments; swap semantics not preserved");
-    return targets.map((target, idx) => {
-      const value = values[idx] ?? (idx === 0 ? values[0]! : { kind: "null" } as Expr);
-      return op === ":=" && target.kind === "name"
-        ? { kind: "let" as const, name: target.name, mutable: true, init: value }
-        : { kind: "assign" as const, target, op: "=", value };
-    });
+    const bind = (target: Expr, value: Expr): Stmt =>
+      op === ":=" && target.kind === "name"
+        ? { kind: "let", name: target.name, mutable: true, init: value }
+        : { kind: "assign", target, op: "=", value };
+    if (values.length === 1 && targets.length === 2 &&
+        values[0]!.kind === "index") {
+      // map ok-idiom: v, ok := m[k] (ok was bound to null before)
+      const idx = values[0] as Extract<Expr, { kind: "index" }>;
+      return [bind(targets[0]!, idx),
+        bind(targets[1]!, { kind: "call",
+          callee: { kind: "name", name: "__has" },
+          args: [idx.object, idx.index] })];
+    }
+    if (values.length === 1 && targets.length > 1) {
+      // multi-value call bridged as array: unpack it once
+      losses.t1("go/multiple-return", "multi-value assignment bridged as array unpack");
+      const tmp = `__mv${deferSeq++}`;
+      return [{ kind: "let", name: tmp, mutable: false, init: values[0]! },
+        ...targets.map((target, idx) => bind(target,
+          { kind: "index", object: { kind: "name", name: tmp },
+            index: { kind: "int", value: idx } }))];
+    }
+    if (targets.length > 1 && values.length > 1) {
+      // parallel assignment: evaluate all RHS first (swap-safe)
+      const tmp = `__mv${deferSeq++}`;
+      return [{ kind: "let", name: tmp, mutable: false,
+          init: { kind: "array", items: values } },
+        ...targets.map((target, idx) => bind(target,
+          { kind: "index", object: { kind: "name", name: tmp },
+            index: { kind: "int", value: idx } }))];
+    }
+    return targets.map((target, idx) =>
+      bind(target, values[idx] ?? { kind: "null" } as Expr));
   }
   if (p.is(":=") && first.kind === "name") {
     p.next();
@@ -840,7 +894,7 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
   semi();
   if (first.kind === "binary" && (first.op === "+=" || first.op === "-="))
     return [{ kind: "assign", target: first.left, op: first.op, value: first.right }];
-  return [{ kind: "expr", expr: first }];
+  return [incdecAssign(first) ?? { kind: "expr", expr: first }];
 }
 
 // ---------------------------------------------------------------- emit
@@ -891,6 +945,7 @@ export const go = definePreset({
   lift(source) {
     const losses = new Losses();
     const p = new GoParser(lex(source), "go");
+    p.onLoss = (tier, construct, detail) => losses.add(tier, construct, detail);
     p.losses = losses;
     p.keywords = {
       true: { kind: "bool", value: true },
@@ -1076,20 +1131,24 @@ export const go = definePreset({
         case "strings.Contains": return a && b ? member(a, "contains", [b]) : undefined;
         case "strings.HasPrefix": return a && b ? member(a, "startsWith", [b]) : undefined;
         case "strings.HasSuffix": return a && b ? member(a, "endsWith", [b]) : undefined;
-        case "strings.ReplaceAll": return a && b && e.args[2] ? member(a, "replace", [b, e.args[2]]) : undefined;
+        case "strings.ReplaceAll": return a && b && e.args[2] ? member(a, "replaceAll", [b, e.args[2]]) : undefined;
         case "slices.Contains": return a && b ? member(a, "contains", [b]) : undefined;
-        case "append": return a ? member(a, "append", e.args.slice(1)) : undefined;
+        // Go append is a VALUE (new slice): canonical __append, not
+        // member append whose value is None/length in Python/TS
+        case "append": return a
+          ? { kind: "call", callee: { kind: "name", name: "__append" }, args: e.args }
+          : undefined;
         default: return undefined;
       }
     }));
-    return { module, losses };
+    return { module: truncIntDivLiterals(module), losses };
   },
 
   emit(module0) {
     const module = fixAppendStmts(module0, "assign-bare");
     const losses = new Losses();
     scanLosses(module, losses);
-    const flags = { fmt: false, math: false, strings: false };
+    const flags = { fmt: false, math: false, strings: false, sort: false };
     const declared = new Set<string>();
     let stmtOpts: StmtOpts;
 
@@ -1154,6 +1213,12 @@ export const go = definePreset({
           if (e.op === "is" || e.op === "is not")
             return `(${expr(e.left)} ${e.op === "is" ? "==" : "!="} ${expr(e.right)})`;
           if (e.op === ":=") return `(${expr(e.left)} = ${expr(e.right)})`;
+          if (e.op === "mod")
+            return `(((${expr(e.left)} % ${expr(e.right)}) + ${expr(e.right)}) % ${expr(e.right)})`;
+          if (e.op === ">>>")
+            return `((uint32(${expr(e.left)}) >> (uint32(${expr(e.right)}) % 32)))`;
+          if (["post++", "post--", "pre++", "pre--"].includes(e.op))
+            return `${expr(e.left)} ${e.op.endsWith("++") ? "+=" : "-="} 1`;
           const op = e.op === "//" ? "/" : e.op === "===" ? "==" : e.op === "!==" ? "!=" : e.op;
           if (op === "+=" || op === "-=") return `${expr(e.left)} ${op} ${expr(e.right)}`;
           return `(${expr(e.left)} ${op} ${expr(e.right)})`;
@@ -1166,6 +1231,19 @@ export const go = definePreset({
             flags.fmt = true;
             return `fmt.Println(${args})`;
           }
+          if (flat === "__append" && e.args[0])
+            return `append(${expr(e.args[0])}${e.args.length > 1 ? ", " + e.args.slice(1).map((a) =>
+              isSpread(a) ? `${expr(spreadArg(a))}...` : expr(a)).join(", ") : ""})`;
+          if (flat === "__at" && e.args[0] && e.args[1])
+            return `${expr(e.args[0])}[len(${expr(e.args[0])}) + (${expr(e.args[1])})]`;
+          if (flat === "__has" && e.args[0] && e.args[1])
+            return `func() bool { _, __ok := ${expr(e.args[0])}[${expr(e.args[1])}]; return __ok }()`;
+          if (flat === "__repeat" && e.args[0] && e.args[1]) {
+            flags.strings = true;
+            return `strings.Repeat(${expr(e.args[0])}, ${expr(e.args[1])})`;
+          }
+          if (flat === "__arrayOf" && e.args[0])
+            return `make([]interface{}, ${expr(e.args[0])})`;
           if (flat === "str") { flags.fmt = true; return `fmt.Sprint(${args})`; }
           if (flat === "int") return `int64(${args})`;
           if (flat === "float") return `float64(${args})`;
@@ -1189,7 +1267,8 @@ export const go = definePreset({
               case "startsWith": return str("HasPrefix", `${obj}, ${args}`);
               case "endsWith": return str("HasSuffix", `${obj}, ${args}`);
               case "replace": return str("ReplaceAll", `${obj}, ${args}`);
-              case "append": return `append(${obj}${args ? ", " + args : ""})`;
+              case "append": case "appendVoid": return `append(${obj}${args ? ", " + args : ""})`;
+              case "sortNumeric": flags.sort = true; return `sort.Slice(${obj}, func(__i, __j int) bool { return ${obj}[__i] < ${obj}[__j] })`;
               case "toString": flags.fmt = true; return `fmt.Sprint(${obj})`;
               case "map": case "filter": case "find": case "some": case "every": {
                 losses.t1("go/iterator", `${e.callee.name} lowered to loop IIFE`);
@@ -1233,7 +1312,7 @@ export const go = definePreset({
         case "lambda": {
           const saved = new Set(declared);
           e.params.forEach((x) => declared.add(x.name));
-          const params = e.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ");
+          const params = e.params.map((x) => `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`).join(", ");
           const ret = e.ret && e.ret.kind !== "void" ? ` ${goType(e.ret)}` : "";
           const body = Array.isArray(e.body)
             ? (e.body.length ? `\n${indent(stmtsStr(e.body, stmtOpts))}\n` : "")
@@ -1368,7 +1447,7 @@ export const go = definePreset({
           d.params.forEach((x) => declared.add(x.name));
           const params = d.params.map((x) => {
             if (x.default) losses.t1("go/default-param", `default value for ${x.name} dropped; Go has no default parameters`);
-            return `${x.name} ${goType(x.type)}`;
+            return `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`;
           }).join(", ");
           const ret = d.ret && d.ret.kind !== "void" ? ` ${goType(d.ret)}` : "";
           const name = d.name === "_main" ? "main" : d.name;
@@ -1387,7 +1466,7 @@ export const go = definePreset({
           if (isInterfaceClass(d)) {
             const members = [
               ...(d.extends ? [`\t${d.extends}`] : []),
-              ...d.methods.map((m) => `\t${m.name}(${m.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ")})${m.ret && m.ret.kind !== "void" ? " " + goType(m.ret) : ""}`),
+              ...d.methods.map((m) => `\t${m.name}(${m.params.map((x) => `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`).join(", ")})${m.ret && m.ret.kind !== "void" ? " " + goType(m.ret) : ""}`),
             ];
             out.push(`type ${d.name} interface {\n${members.join("\n")}\n}`);
             break;
@@ -1401,10 +1480,10 @@ export const go = definePreset({
           for (const m of d.methods) {
             if (m.isConstructor) {
               losses.t1("go/constructor", `constructor of ${d.name} bridged as New${d.name} factory`);
-              const params = m.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ");
+              const params = m.params.map((x) => `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`).join(", ");
               out.push(`func New${d.name}(${params}) *${d.name} {\n${indent(`this := &${d.name}{}\n${stmtsStr(m.body, stmtOpts)}\nreturn this`)}\n}`);
             } else {
-              const params = m.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ");
+              const params = m.params.map((x) => `${x.name} ${x.variadic && x.type?.kind === "array" ? `...${goType(x.type.of)}` : goType(x.type)}`).join(", ");
               const ret = m.ret && m.ret.kind !== "void" ? ` ${goType(m.ret)}` : "";
               out.push(`func (this *${d.name}) ${m.name}(${params})${ret} {\n${indent(stmtsStr(m.body, stmtOpts))}\n}`);
             }
@@ -1436,6 +1515,7 @@ export const go = definePreset({
     if (flags.fmt && !imports.some((x) => x.source === "fmt")) imports.push({ source: "fmt" });
     if (flags.math && !imports.some((x) => x.source === "math")) imports.push({ source: "math" });
     if (flags.strings && !imports.some((x) => x.source === "strings")) imports.push({ source: "strings" });
+    if (flags.sort && !imports.some((x) => x.source === "sort")) imports.push({ source: "sort" });
     const importLines: string[] = [];
     const dropped: string[] = [];
     for (const imp of imports) {

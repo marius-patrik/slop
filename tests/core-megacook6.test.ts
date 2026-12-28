@@ -121,8 +121,9 @@ describe("python with / del / starred / f-string / walrus", () => {
   test("f-string conversion + format spec + debug = survive", () => {
     const src = `def outer():\n    def f(x):\n        return f"{x!r:>10} {x=}"\n    return f\n`;
     const ts = translate(src, "python", "typescript");
-    expect(ts.code).toContain('format(repr(x), ">10")');
-    expect(ts.code).toContain('"x=" + repr(x)');
+    expect(ts.code).toContain('.padStart(10, " ")');
+    expect(ts.code).not.toContain("format(repr(x)");
+    expect(ts.code).toContain('"x=" + (typeof x === "string"');
   });
 
   test("annotated member assign + for member target + return starred", () => {

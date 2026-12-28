@@ -568,7 +568,21 @@ export function emitExpr(e: Expr, cfg: ExprCfg): string {
     case "binary": {
       const over = cfg.binary?.(e, self);
       if (over !== null && over !== undefined) return over;
-      const op = cfg.op?.[e.op] ?? e.op;
+
+        if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+        if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
+        if (e.op === "mod" && !cfg.op?.["mod"]) {
+          const pct = cfg.op?.["%"] ?? "%";
+          const a = self(e.left), b = self(e.right);
+          return `((${a} ${pct} ${b}) + ${b}) ${pct} ${b}`;
+        }
+        if (e.op === ">>>" && !cfg.op?.[">>>"]) {
+          const pct = cfg.op?.["%"] ?? "%";
+          const shr = cfg.op?.[">>"] ?? ">>";
+          const a = self(e.left), b = self(e.right);
+          return `((((${a} ${pct} 4294967296) + 4294967296) ${pct} 4294967296) ${shr} (${b} ${pct} 32))`;
+        }
+      const op = cfg.op?.[e.op] ?? (e.op === ":=" ? "=" : e.op);
       return `(${self(e.left)} ${op} ${self(e.right)})`;
     }
     case "unary": {

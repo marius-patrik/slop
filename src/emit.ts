@@ -57,6 +57,23 @@ export function exprStr(e: Expr, o: {
       const custom = o.binary?.(e, self);
       if (custom !== undefined) return custom;
       if (e.op === "+=" || e.op === "-=") return `${self(e.left)} ${e.op} ${self(e.right)}`;
+      if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+      if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
+      // Floored modulo: exact form over the target's remainder op
+      // (mapped "%" may itself be floored — double-mod is identity —
+      // or truncating, where the formula corrects the sign).
+      if (e.op === "mod" && !o.op?.["mod"]) {
+        const pct = o.op?.["%"] ?? "%";
+        const a = self(e.left), b = self(e.right);
+        return `((${a} ${pct} ${b}) + ${b}) ${pct} ${b}`;
+      }
+      // Unsigned shift: exact 32-bit form over signed >> / floored mod.
+      if (e.op === ">>>" && !o.op?.[">>>"]) {
+        const pct = o.op?.["%"] ?? "%";
+        const shr = o.op?.[">>"] ?? ">>";
+        const a = self(e.left), b = self(e.right);
+        return `((((${a} ${pct} 4294967296) + 4294967296) ${pct} 4294967296) ${shr} (${b} ${pct} 32))`;
+      }
       // walrus: Python keeps :=, assignment-expression targets get =
       const op = o.op?.[e.op] ??
         (e.op === ":=" && !(o.nullLit === "None" && o.trueLit === "True") ? "=" : e.op);
@@ -110,6 +127,18 @@ export function exprStr(e: Expr, o: {
         for (const d of [...e.args.slice(2)].reverse())
           out = `${self(d)}(${out})`;
         return out;
+      }
+      // Canonical calls (see ir.ts): generic spellings; core presets
+      // override with exact native forms before reaching exprStr.
+      if (e.callee.kind === "name" && e.args[0]) {
+        const a0 = self(e.args[0]);
+        const a1 = e.args[1] ? self(e.args[1]) : "";
+        switch (e.callee.name) {
+          case "__at": return `${a0}[${a1}]`;
+          case "__get": return `${a0}[${a1}]`;
+          case "__repeat": return `(${a0} * ${a1})`;
+          case "__truncDiv": return `(${a0} / ${a1})`;
+        }
       }
       let callee = e.callee;
       const argStr = e.args.map((a) => isSpread(a) ? `...${self(spreadArg(a))}` : self(a)).join(", ");
@@ -1243,6 +1272,8 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       !raw.includes('"accessor"') && !raw.includes("__rest") &&
       !raw.includes("__del") && !raw.includes("__decorate") && !raw.includes('"abstract"') &&
       !raw.includes('"cached"') && !raw.includes('"deleter"') &&
+      !/"op":"(mod|>>>|post\+\+|post--|pre\+\+|pre--)"/.test(raw) &&
+      !/__at|__get|__has|__repeat|__append|__arrayOf|__chars|__truncDiv|sortNumeric|appendVoid|replaceAll/.test(raw) &&
       !/"kind":"lambda"[^}]*"(async|name)":/.test(raw))
     return module;
   const typeParams = new Set<string>();
@@ -1565,7 +1596,74 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
   // remaining nested ternary / spread / optional-chain / forEach key:
   // lower to shapes every preset emits, reported T1 (never silent)
   let sawTernary = false, sawSpread = false, sawOptional = false, sawKey = false;
+  // Canonical constructs (ir.ts) have no verbatim form in most presets:
+  // lower to generic shapes here, exact where the formula is exact
+  // (floored mod / unsigned shift over the target's % and >>), named
+  // T1/T2 where it is not. Never leak __at/sortNumeric/mod verbatim.
+  const sawCanon = new Set<string>();
+  const canon = (key: string, tier: "t1" | "t2", msg: string) => {
+    if (sawCanon.has(key)) return;
+    sawCanon.add(key);
+    losses[tier](`${lang}/${key}`, msg);
+  };
   const lowered = mapExprs({ decls }, (e) => {
+    if (e.kind === "binary" && e.op === "mod") {
+      const pct = (a: Expr, b: Expr): Expr => ({ kind: "binary", op: "%", left: a, right: b });
+      return pct({ kind: "binary", op: "+", left: pct(e.left, e.right), right: e.right }, e.right);
+    }
+    if (e.kind === "binary" && e.op === ">>>") {
+      const pct = (a: Expr, b: Expr): Expr => ({ kind: "binary", op: "%", left: a, right: b });
+      const M: Expr = { kind: "int", value: 4294967296 };
+      return { kind: "binary", op: ">>",
+        left: pct({ kind: "binary", op: "+", left: pct(e.left, M), right: M }, M),
+        right: pct(e.right, { kind: "int", value: 32 }) };
+    }
+    if (e.kind === "binary" && ["post++", "post--", "pre++", "pre--"].includes(e.op)) {
+      canon("incdec", "t2", "increment/decrement expression not modelled by this preset; update dropped");
+      return e.left;
+    }
+    if (e.kind === "call" && e.callee.kind === "name") {
+      const [a, b] = e.args;
+      switch (e.callee.name) {
+        case "__at":
+          canon("negative-index", "t1", "negative index lowered to plain index; target may not count from the end");
+          return a && b ? { kind: "index", object: a, index: b } : { kind: "null" };
+        case "__get":
+          canon("missing-key", "t1", "missing-key-safe access lowered to plain index; missing key may raise");
+          return a && b ? { kind: "index", object: a, index: b } : { kind: "null" };
+        case "__has":
+          return a && b ? { kind: "binary", op: "in", left: b, right: a } : { kind: "bool", value: false };
+        case "__repeat":
+          canon("repeat", "t1", "sequence repetition lowered to *; target may not repeat sequences");
+          return a && b ? { kind: "binary", op: "*", left: a, right: b } : { kind: "null" };
+        case "__append":
+          canon("append-value", "t1", "append value lowered to concatenation; mutation/aliasing differs");
+          return a ? { kind: "binary", op: "+", left: a,
+            right: { kind: "array", items: e.args.slice(1) } } : { kind: "null" };
+        case "__arrayOf":
+          canon("array-size", "t1", "zero-filled allocation lowered to empty array; size/fill dropped");
+          return { kind: "array", items: [] };
+        case "__chars":
+          canon("chars", "t1", "character list lowered to the string itself");
+          return a ?? { kind: "null" };
+        case "__truncDiv":
+          canon("trunc-div", "t1", "truncating integer division lowered to /; negative operands may floor");
+          return a && b ? { kind: "binary", op: "/", left: a, right: b } : { kind: "null" };
+      }
+    }
+    if (e.kind === "call" && e.callee.kind === "member") {
+      const rename: Record<string, [string, string]> = {
+        sortNumeric: ["sort", "numeric sort lowered to sort; ordering/comparator may differ"],
+        appendVoid: ["append", "append lowered to append; return value may differ"],
+        replaceAll: ["replace", "replace-all lowered to replace; target may replace first occurrence only"],
+      };
+      const r = rename[e.callee.name];
+      if (r && !(e.callee.name === "replaceAll" &&
+          ["bash", "zsh", "nushell"].includes(lang))) {
+        canon(e.callee.name, "t1", r[1]);
+        return { ...e, callee: { ...e.callee, name: r[0] } };
+      }
+    }
     if (e.kind === "ternary") {
       sawTernary = true;
       return { kind: "binary", op: "||",
@@ -1662,11 +1760,64 @@ const sameTarget = (a: Expr, b: Expr) =>
  */
 export function fixAppendStmts(module: Module, mode: "drop-assign" | "assign-bare"): Module {
   return mapStmts(module, (st) => {
-    if (mode === "drop-assign" && st.kind === "assign" && st.op === "=" &&
-        isAppendCall(st.value) && sameTarget(st.target, st.value.callee.object))
-      return { kind: "expr", expr: st.value };
+    if (mode === "drop-assign" && st.kind === "assign" && st.op === "=") {
+      if (isAppendCall(st.value) && sameTarget(st.target, st.value.callee.object))
+        return { kind: "expr", expr: st.value };
+      // Go value-append assigned back to itself: xs = append(xs, v)
+      // is a plain append statement in statement-append languages.
+      const v = st.value;
+      if (v.kind === "call" && v.callee.kind === "name" &&
+          v.callee.name === "__append" && v.args[0] &&
+          sameTarget(st.target, v.args[0]))
+        return { kind: "expr", expr: { kind: "call",
+          callee: { kind: "member", object: v.args[0], name: "appendVoid" },
+          args: v.args.slice(1) } };
+    }
     if (mode === "assign-bare" && st.kind === "expr" && isAppendCall(st.expr))
       return { kind: "assign", target: st.expr.callee.object, op: "=", value: st.expr };
     return st;
   });
+}
+
+/** Statement-position ++/-- desugar (walrus form, see parse.ts) back to
+ *  a plain compound assignment, for targets where an assignment
+ *  expression is not a statement (Go/Rust) or cleaner (TS/Java). */
+export function incdecAssign(e: Expr): Stmt | undefined {
+  if (e.kind === "binary" && ["post++", "post--", "pre++", "pre--"].includes(e.op))
+    return { kind: "assign", target: e.left,
+      op: e.op.endsWith("++") ? "+=" : "-=", value: { kind: "int", value: 1 } };
+  const walrus = (x: Expr): { name: string; op: string } | undefined => {
+    if (x.kind !== "binary" || x.op !== ":=" || x.left.kind !== "name") return undefined;
+    const r = x.right;
+    if (r.kind !== "binary" || (r.op !== "+" && r.op !== "-") ||
+        r.left.kind !== "name" || r.left.name !== x.left.name ||
+        r.right.kind !== "int" || r.right.value !== 1) return undefined;
+    return { name: x.left.name, op: r.op === "+" ? "+=" : "-=" };
+  };
+  const pre = walrus(e);
+  if (pre) return { kind: "assign", target: { kind: "name", name: pre.name },
+    op: pre.op, value: { kind: "int", value: 1 } };
+  if (e.kind === "binary" && (e.op === "-" || e.op === "+") &&
+      e.right.kind === "int" && e.right.value === 1) {
+    const post = walrus(e.left);
+    if (post && ((post.op === "+=" && e.op === "-") || (post.op === "-=" && e.op === "+")))
+      return { kind: "assign", target: { kind: "name", name: post.name },
+        op: post.op, value: { kind: "int", value: 1 } };
+  }
+  return undefined;
+}
+
+const isIntLiteral = (e: Expr): boolean =>
+  e.kind === "int" || (e.kind === "unary" && e.op === "-" && e.expr.kind === "int");
+
+/** Truncating-division sources (Rust/Go/Java/C#): int-literal / int-
+ *  literal is provably integer division (7 / 2 == 3), unlike a bare
+ *  "/" which float targets compute as 3.5. Canonical __truncDiv.
+ *  Non-literal operands keep "/" (type unknown; semantics T1). */
+export function truncIntDivLiterals<T>(node: T): T {
+  return mapExprs(node, (e) =>
+    e.kind === "binary" && e.op === "/" && isIntLiteral(e.left) && isIntLiteral(e.right)
+      ? { kind: "call", callee: { kind: "name", name: "__truncDiv" },
+          args: [e.left, e.right] }
+      : undefined);
 }

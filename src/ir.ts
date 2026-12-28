@@ -65,6 +65,25 @@
 //   __isSeq(x) / __hasKey(x, k) canonical calls so a str/dict subject
 //   cannot silently match a sequence arm (or vice versa); class
 //   positional subpatterns need __match_args__ and stay T2.
+// - binary "mod" is FLOORED modulo (sign follows divisor: Python %,
+//   Haskell `mod`, Lua/Ruby %); binary "%" is the TRUNCATING remainder
+//   (sign follows dividend: TS/Rust/Go/Java/C %). They differ for
+//   negative operands (-7 mod 3 = 2, -7 % 3 = -1) and must never be
+//   conflated. Emitters without a floored operator render the exact
+//   ((a % b) + b) % b form. Binary ">>>" is the unsigned (logical)
+//   right shift with 32-bit wrap (JS/Java); other targets render the
+//   ((a mod 2^32) >> (b mod 32)) form.
+// - __at(obj, idx) = index-from-end capable access (Python xs[-1]);
+//   __get(obj, key) = missing-key-safe access (destructuring default);
+//   __has(obj, key) = key-presence test (Go map ok-idiom);
+//   __repeat(x, n) = Python sequence repetition ('ab' * n, [0] * n);
+//   __append(xs, ...items) = Go append VALUE (new slice), distinct
+//   from member append/push whose value is None (Python, canonical
+//   appendVoid) or the new length (TS push, canonical append);
+//   __arrayOf(size, fill) = Java new T[size] zero-filled allocation.
+// - Param.kwargs marks a Python **kwargs parameter (a map), distinct
+//   from variadic *args (a list); call-site keyword arguments arrive
+//   as a trailing map argument.
 // - `using x = e` / `await using x = e` (TS)  ->  expr statement holding
 //     __using("x", e) / __awaitUsing("x", e); emitters bind x and wrap
 //     the REST of the block in try/finally dispose (close() canonical,
@@ -139,7 +158,7 @@ export type Stmt =
   | { kind: "comment"; text: string; span?: Span }
   | { kind: "native"; source: string; lang: string; span?: Span };
 
-export type Param = { name: string; type?: Type; default?: Expr; optional?: boolean; variadic?: boolean };
+export type Param = { name: string; type?: Type; default?: Expr; optional?: boolean; variadic?: boolean; kwargs?: boolean };
 
 export type Method = {
   name: string; params: Param[]; ret?: Type; body: Stmt[];

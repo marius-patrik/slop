@@ -10,7 +10,7 @@ import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
 import { declToMarker, enumValueDecls, isInterfaceClass } from "./megacook-shared";
-import { canonicalizeMethods, flattenName, indent, isSpread, isSpreadEntry, mapExprs, matchToTernary, mergeMainDecls, spreadArg, switchToIf } from "../emit";
+import { canonicalizeMethods, flattenName, incdecAssign, indent, isSpread, isSpreadEntry, mapExprs, matchToTernary, mergeMainDecls, spreadArg, switchToIf, truncIntDivLiterals } from "../emit";
 
 type Ctx = { losses: Losses; source: string; noStruct: number; parseAdd?: () => Expr };
 
@@ -299,6 +299,12 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
       if (e.op === "is" || e.op === "is not")
         return `(${self(e.left)} ${e.op === "is" ? "==" : "!="} ${self(e.right)})`;
       if (e.op === ":=") return `(${self(e.left)} = ${self(e.right)})`;
+      if (e.op === "mod")
+        return `(((${self(e.left)} % ${self(e.right)}) + ${self(e.right)}) % ${self(e.right)})`;
+      if (e.op === ">>>")
+        return `((((${self(e.left)} as i64) % 4294967296 + 4294967296) % 4294967296) >> (${self(e.right)} % 32))`;
+      if (["post++", "post--", "pre++", "pre--"].includes(e.op))
+        return `(${self(e.left)} ${e.op.endsWith("++") ? "+=" : "-="} 1)`;
       let op = e.op;
       if (op === "//") { t1(losses, "rust/floor-div", "// floor division emitted as truncating /"); op = "/"; }
       const right = e.right.kind === "string" ? expr(e.right, losses, true) : self(e.right);
@@ -322,6 +328,13 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
         const { fmt, args: fa } = fmtParts(parts, losses);
         return `println!("${fmt}", ${fa.join(", ")})`;
       }
+      if (flat === "__at" && e.args[0] && e.args[1])
+        return `${self(e.args[0])}[(${self(e.args[0])}.len() as i64 + (${self(e.args[1])})) as usize]`;
+      if (flat === "__append" && e.args[0])
+        return `{ let mut __v = ${self(e.args[0])}.clone(); ${e.args.slice(1).map((a) =>
+          isSpread(a) ? `__v.extend(${self(spreadArg(a))});` : `__v.push(${self(a)});`).join(" ")} __v }`;
+      if (flat === "__repeat" && e.args[0] && e.args[1])
+        return `${self(e.args[0])}.repeat(${self(e.args[1])} as usize)`;
       if (flat === "len" && e.args[0]) return `${self(e.args[0])}.len()`;
       if (flat === "str" && e.args[0]) return `${self(e.args[0])}.to_string()`;
       if (flat === "int" && e.args[0]) return `(${self(e.args[0])} as i64)`;
@@ -340,7 +353,8 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
         switch (m) {
           case "upper": return `${obj}.to_uppercase()`;
           case "lower": return `${obj}.to_lowercase()`;
-          case "append": return `${obj}.push(${args.join(", ")})`;
+          case "append": case "appendVoid": return `${obj}.push(${args.join(", ")})`;
+          case "sortNumeric": return `${obj}.sort()`;
           case "startsWith": return `${obj}.starts_with(${args.join(", ")})`;
           case "endsWith": return `${obj}.ends_with(${args.join(", ")})`;
           case "indexOf":
@@ -1055,7 +1069,9 @@ function rewriteCall(e: Expr, ctx: Ctx): Expr {
       return { kind: "binary", op: "??", left: obj,
         right: { kind: "call", callee: arg0, args: [] } };
     }
-    if (["iter", "iter_mut", "into_iter", "collect", "ok", "cloned", "copied", "chars", "bytes"].includes(m)) {
+    if (m === "chars")
+      return { kind: "call", callee: { kind: "name", name: "__chars" }, args: [obj] };
+    if (["iter", "iter_mut", "into_iter", "collect", "ok", "cloned", "copied", "bytes"].includes(m)) {
       t1(l, "rust/iterator", `.${m}() lowered to value; iterator adapter dropped`);
       return obj;
     }
@@ -1105,15 +1121,41 @@ function parsePostfix(p: Parser, ctx: Ctx): Expr {
       }
       e = { kind: "member", object: e, name };
     } else if (p.match("[")) {
+      if (p.is("..") || p.is("..=")) {
+        // a[..2] / a[..] open-start slice
+        const incl = p.next().value === "..=";
+        const to: Expr = p.is("]") ? { kind: "null" } : allowed(ctx, () => p.parseExpr());
+        p.expect("]");
+        e = { kind: "call", callee: { kind: "name", name: "slice" },
+          args: [e, { kind: "null" },
+            incl && to.kind !== "null"
+              ? { kind: "binary", op: "+", left: to, right: { kind: "int", value: 1 } } : to] };
+        continue;
+      }
       const index = allowed(ctx, () => p.parseExpr());
       p.expect("]");
-      e = { kind: "index", object: e, index };
+      // a[1..3] / a[1..] / a[1..=3] is a slice, not an index by a range
+      e = index.kind === "binary" && (index.op === ".." || index.op === "..=")
+        ? { kind: "call", callee: { kind: "name", name: "slice" },
+            args: [e, index.left,
+              index.right.kind === "name" && index.right.name === "MAX"
+                ? { kind: "null" }
+                : index.op === "..="
+                  ? { kind: "binary", op: "+", left: index.right, right: { kind: "int", value: 1 } }
+                  : index.right] }
+        : { kind: "index", object: e, index };
     } else if (p.is("::") && p.peek(1).value === "<") {
       p.next(); skipAngles(p);
       t1(ctx.losses, "rust/turbofish", "turbofish type arguments dropped");
     } else if (p.is("as")) {
-      p.next(); parseType(p, ctx);
-      t1(ctx.losses, "rust/cast", "as-cast dropped; numeric conversion not in IR");
+      p.next();
+      const castType = parseType(p, ctx);
+      // numeric casts convert: 3.9 as i32 == 3 (truncation), not 3.9
+      if (castType.kind === "int")
+        e = { kind: "call", callee: { kind: "name", name: "int" }, args: [e] };
+      else if (castType.kind === "float")
+        e = { kind: "call", callee: { kind: "name", name: "float" }, args: [e] };
+      else t1(ctx.losses, "rust/cast", "as-cast dropped; conversion not in IR");
     } else if (p.match("?")) {
       t2(ctx.losses, "rust/try-operator", "? error propagation is native-only");
     } else if (p.is("..") || p.is("..=")) {
@@ -1285,24 +1327,34 @@ function parseIf(p: Parser, ctx: Ctx, tailReturn = false): Stmt {
   let cond: Expr;
   let capture: string | null = null;
   let subject: Expr | undefined;
+  let temp: string | undefined;
   if (p.match("let")) {
     capture = parseLetPattern(p, ctx, "rust/if-let");
     p.expect("=");
     ctx.noStruct++; subject = p.parseExpr(); ctx.noStruct--;
-    cond = { kind: "binary", op: "!=", left: subject, right: { kind: "null" } };
+    // evaluate once: the old form called subject() in the condition
+    // AND again for the binding (it.next() advanced twice)
+    temp = `__let${patSeq++}`;
+    cond = { kind: "binary", op: "!=", left: { kind: "name", name: temp },
+      right: { kind: "null" } };
   } else {
     ctx.noStruct++; cond = p.parseExpr(); ctx.noStruct--;
   }
   const then0 = parseBlock(p, ctx, tailReturn);
-  const then = capture && subject
-    ? [{ kind: "let", name: capture, mutable: false, init: subject } as Stmt, ...then0]
+  const then = capture && temp
+    ? [{ kind: "let", name: capture, mutable: false,
+        init: { kind: "name", name: temp } } as Stmt, ...then0]
     : then0;
   let els: Stmt[] | undefined;
   if (p.match("else")) {
     if (p.is("if")) els = [parseIf(p, ctx, tailReturn)];
     else els = parseBlock(p, ctx, tailReturn);
   }
-  return { kind: "if", cond, then, else: els };
+  const ifStmt: Stmt = { kind: "if", cond, then, else: els };
+  return temp && subject
+    ? { kind: "if", cond: { kind: "bool", value: true },
+        then: [{ kind: "let", name: temp, mutable: false, init: subject }, ifStmt] }
+    : ifStmt;
 }
 
 const ASSIGN_OPS = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
@@ -1378,12 +1430,20 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
       capture = parseLetPattern(p, ctx, "rust/while-let");
       p.expect("=");
       ctx.noStruct++; subject = p.parseExpr(); ctx.noStruct--;
-      cond = { kind: "binary", op: "!=", left: subject, right: { kind: "null" } };
-    } else { ctx.noStruct++; cond = p.parseExpr(); ctx.noStruct--; }
-    const body0 = parseBlock(p, ctx, false);
-    const body = capture && subject
-      ? [{ kind: "let", name: capture, mutable: false, init: subject } as Stmt, ...body0]
-      : body0;
+      const body0 = parseBlock(p, ctx, false);
+      // evaluate once per iteration (old form: condition + binding
+      // each called subject(), advancing iterators twice)
+      const name = capture ?? `__let${patSeq++}`;
+      return [{ kind: "while", cond: { kind: "bool", value: true }, body: [
+        { kind: "let", name, mutable: false, init: subject },
+        { kind: "if",
+          cond: { kind: "binary", op: "==", left: { kind: "name", name },
+            right: { kind: "null" } },
+          then: [{ kind: "break" }] },
+        ...body0] }];
+    }
+    ctx.noStruct++; cond = p.parseExpr(); ctx.noStruct--;
+    const body = parseBlock(p, ctx, false);
     return [{ kind: "while", cond, body }];
   }
   if (t.value === "for") {
@@ -1735,9 +1795,15 @@ export const rust = definePreset({
   emitCalls: { print: "println!" },
   lift(source) {
     const losses = new Losses();
+    const noStr = source.replace(/"(?:\\.|[^"\\])*"/g, '""').replace(/\/\/.*$/gm, "");
+    if (/\b(?:break|continue)\s+'[a-z_]\w*/.test(noStr) ||
+        /'[a-z_]\w*\s*:\s*(?:loop|for|while)\b/.test(noStr))
+      losses.t2("rust/label",
+        "labelled break/continue targets an outer loop; plain break/continue would hit the inner loop");
     const src = preprocessRust(source, losses);
     const ctx: Ctx = { losses, source: src, noStruct: 0 };
     const p = new Parser(lex(src), "rust");
+    p.onLoss = (tier, construct, detail) => losses.add(tier, construct, detail);
     p.keywords = {
       true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
       None: { kind: "null" },
@@ -1918,7 +1984,21 @@ export const rust = definePreset({
         decls.push({ kind: "class", name: typeName, fields: [], methods: [method], exported: true });
       }
     }
-    return { module: canonicalizeMethods({ decls }), losses };
+    const rewritten = mapExprs({ decls }, (e) => {
+      if (e.kind !== "call" || e.callee.kind !== "member") return undefined;
+      const m = e.callee.name, obj = e.callee.object;
+      if (m === "pow" || m === "abs")
+        return { kind: "call", callee: { kind: "name", name: m },
+          args: [obj, ...e.args] };
+      if (m === "count" && !e.args.length && obj.kind === "call" &&
+          obj.callee.kind === "member" && obj.callee.name === "chars")
+        return { kind: "member",
+          object: { kind: "call", callee: { kind: "name", name: "__chars" },
+            args: [obj.callee.object] }, name: "length" };
+      return undefined;
+    });
+    return { module: truncIntDivLiterals(canonicalizeMethods(rewritten,
+      { sort: "sortNumeric", push: "appendVoid" })), losses };
   },
   emit(module) {
     const losses = new Losses();
