@@ -1,12 +1,12 @@
 // Go preset — lift Go to IR, emit gofmt-ish Go from IR.
-// Goroutines / channels / defer / select / switch are native-only (T2):
+// Goroutines / channels / select are native-only (T2); switch/defer lower to if/try:
 // reported, never silently dropped. Pointers bridge via IR option (T1).
 import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
-import { canonicalizeMethods, fixAppendStmts, flattenName, indent, mapExprs, mergeMainDecls, renameCalls, stmtStr, stmtsStr, type StmtOpts } from "../emit";
+import { canonicalizeMethods, fixAppendStmts, flattenName, indent, isSpread, isSpreadEntry, mapExprs, mergeMainDecls, renameCalls, spreadArg, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 // ---------------------------------------------------------------- types
 
@@ -378,10 +378,15 @@ function primaryHook(losses: Losses) {
         let qualified = name;
         while (p.match(".")) qualified += "." + p.ident();
         const body = parseCompositeBody(p, losses);
-        losses.t1("go/struct-literal", `struct literal ${qualified}{...} bridged as ${body.kind === "map" ? "map/object" : "positional call"}`);
-        return body.kind === "map"
-          ? body
-          : { kind: "call", callee: { kind: "name", name: qualified }, args: (body as { items: Expr[] }).items };
+        if (body.kind === "map" && body.entries.every((en) => en.key.kind === "string")) {
+          losses.t1("go/struct-literal", `struct literal ${qualified}{...} bridged as constructor with named fields`);
+          return { kind: "new", callee: { kind: "name", name: qualified },
+            fields: body.entries.map((en) => (en.key as Extract<Expr, { kind: "string" }>).value),
+            args: body.entries.map((en) => en.value) };
+        }
+        losses.t1("go/struct-literal", `struct literal ${qualified}{...} bridged as positional constructor`);
+        return body.kind === "map" ? body
+          : { kind: "new", callee: { kind: "name", name: qualified }, args: (body as { items: Expr[] }).items };
       }
     }
     return null;
@@ -451,8 +456,21 @@ function parseBlock(p: Parser, losses: Losses): Stmt[] {
   if (!p.is("{")) return parseStmt(p, losses); // robustness; Go requires braces
   p.expect("{");
   const body: Stmt[] = [];
-  while (!p.is("}") && !p.eof()) body.push(...parseStmt(p, losses));
+  const deferred: Stmt[] = [];
+  while (!p.is("}") && !p.eof()) {
+    if (p.is("defer")) {
+      p.next();
+      const call = p.parseExpr();
+      p.match(";");
+      deferred.unshift({ kind: "expr", expr: call }); // LIFO
+      losses.t1("go/defer", "defer lowered to try/finally at block end; args evaluated at defer time in Go, at exit here");
+      continue;
+    }
+    body.push(...parseStmt(p, losses));
+  }
   p.expect("}");
+  if (deferred.length)
+    return [{ kind: "try", body, finallyBody: deferred }];
   return body;
 }
 
@@ -596,11 +614,11 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
       p.next(); p.expect("range");
       const iter = p.parseExpr();
       const body = parseBlock(p, losses);
-      if (names.length > 1 && names[0] !== "_")
-        losses.t1("go/range-index", "range index/key dropped; IR forEach keeps value only");
-      if (names.length === 1)
-        losses.t1("go/range-index", "single-variable range yields index/key in Go; bridged as forEach value");
-      return [{ kind: "forEach", name: names[names.length - 1]!, iter, body }];
+      if (names.length > 1)
+        return [{ kind: "forEach", name: names[1]!, keyName: names[0] === "_" ? undefined : names[0],
+          keyKind: "index" as const, iter, body }];
+      // single-variable range yields index/key only
+      return [{ kind: "forEach", name: "_", keyName: names[0], keyKind: "index" as const, iter, body }];
     }
     if (p.is("range")) { // for range n (Go 1.22)
       p.next();
@@ -625,22 +643,78 @@ function parseStmt(p: Parser, losses: Losses, keepSemi = false): Stmt[] {
     const step = p.is("{") ? undefined : parseStmt(p, losses)[0];
     return [{ kind: "forC", init, cond, step, body: parseBlock(p, losses) }];
   }
-  if (t.value === "go" || t.value === "defer") {
+  if (t.value === "go") {
     const from = p.pos;
     p.next();
-    p.parseExpr(); // call (often func literal invocation)
+    p.parseExpr();
     semi();
-    losses.t2(t.value === "go" ? "go/goroutine" : "go/defer",
-      t.value === "go" ? "goroutine launch is native-only" : "defer is native-only");
+    losses.t2("go/goroutine", "goroutine launch is native-only");
     return [{ kind: "native", source: tokenText(p, from, p.pos), lang: "go" }];
   }
-  if (t.value === "select" || t.value === "switch") {
+  if (t.value === "defer") { // defer outside a block (rare): call now, T1
+    p.next();
+    const call = p.parseExpr();
+    semi();
+    losses.t1("go/defer", "defer outside block lowered to immediate call");
+    return [{ kind: "expr", expr: call }];
+  }
+  if (t.value === "select") {
     const from = p.pos;
     p.next();
     while (!p.is("{") && !p.eof()) p.next();
     if (p.is("{")) skipBalanced(p, "{", "}");
-    losses.t2(`go/${t.value}`, `${t.value} statement is native-only`);
+    losses.t2("go/select", "select statement is native-only");
     return [{ kind: "native", source: tokenText(p, from, p.pos), lang: "go" }];
+  }
+  if (t.value === "switch") {
+    p.next();
+    // optional init: switch x := f(); x { } / tagless switch { case cond: }
+    let init: Stmt[] = [];
+    let subject: Expr | null = null;
+    if (!p.is("{")) {
+      const save = p.pos, lossMark = losses.entries.length;
+      try {
+        const got = parseStmt(p, losses, true);
+        if (p.match(";")) {
+          init = got;
+          if (!p.is("{")) subject = p.parseExpr();
+        } else { p.pos = save; losses.entries.length = lossMark; subject = p.parseExpr(); }
+      } catch { p.pos = save; losses.entries.length = lossMark; subject = p.parseExpr(); }
+    }
+    if (subject && subject.kind === "call" && subject.callee.kind === "member" &&
+        subject.callee.name === "type") {
+      losses.t2("go/type-switch", "type switch is native-only");
+    }
+    p.expect("{");
+    const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+    while (!p.is("}") && !p.eof()) {
+      p.skipSemis();
+      if (p.is("}")) break;
+      if (p.match("case")) {
+        const values = parseExprList(p);
+        p.expect(":");
+        cases.push({ values, body: [] });
+      } else if (p.match("default")) {
+        p.expect(":");
+        cases.push({ values: null, body: [] });
+      } else {
+        const body = parseStmt(p, losses);
+        if (cases.length) cases[cases.length - 1]!.body.push(...body);
+      }
+    }
+    p.expect("}");
+    // explicit fallthrough: splice next case body, drop the marker
+    for (let i = cases.length - 2; i >= 0; i--) {
+      const body = cases[i]!.body;
+      const fi = body.findIndex((x) => x.kind === "native" && x.source.startsWith("fallthrough"));
+      if (fi >= 0) {
+        body.splice(fi, 1, ...cases[i + 1]!.body);
+        losses.entries = losses.entries.filter((e) => e.construct !== "go/fallthrough");
+        losses.t1("go/fallthrough", "fallthrough lowered by duplicating next case body");
+      }
+    }
+    losses.t1("go/switch", "switch lowered to if/else chain");
+    return [...init, ...switchToIf(subject, cases, { losses, construct: "go/switch" })];
   }
   if (t.value === "break" || t.value === "continue") {
     p.next();
@@ -959,10 +1033,31 @@ export const go = definePreset({
           return `fmt.Sprintf(${JSON.stringify(fmt)}${args.length ? ", " + args.map(expr).join(", ") : ""})`;
         }
         case "array": {
+          if (e.items.some(isSpread)) {
+            losses.t1("go/spread", "spread array lowered to append chain");
+            const parts: string[] = [];
+            let run: Expr[] = [];
+            for (const i of e.items) {
+              if (isSpread(i)) {
+                if (run.length) { parts.push(expr({ kind: "array", items: run })); run = []; }
+                parts.push(expr(spreadArg(i)));
+              } else run.push(i);
+            }
+            if (run.length) parts.push(expr({ kind: "array", items: run }));
+            return parts.reduce((a, b) => `append(${a}, ${b}...)`);
+          }
           const elem = e.items[0] ? inferGoType(e.items[0]) : "interface{}";
           return `[]${elem}{${e.items.map(expr).join(", ")}}`;
         }
+        case "ternary": {
+          losses.t1("go/ternary", "ternary lowered to immediately-called func; result type is interface{}");
+          return `func() interface{} { if ${expr(e.cond)} { return ${expr(e.then)} }; return ${expr(e.else)} }()`;
+        }
         case "map": {
+          if (e.entries.some(isSpreadEntry)) {
+            losses.t1("go/spread", "map spread lowered to base map; merged entries dropped");
+            return expr(e.entries.find(isSpreadEntry)!.value);
+          }
           const kt = e.entries[0] ? inferGoType(e.entries[0].key) : "string";
           const vt = e.entries[0] ? inferGoType(e.entries[0].value) : "interface{}";
           return `map[${kt}]${vt}{${e.entries.map(({ key, value }) => `${expr(key)}: ${expr(value)}`).join(", ")}}`;
@@ -972,6 +1067,16 @@ export const go = definePreset({
             flags.math = true;
             return `math.Pow(float64(${expr(e.left)}), float64(${expr(e.right)}))`;
           }
+          if (e.op === "??")
+            return `func() interface{} { if ${expr(e.left)} != nil { return ${expr(e.left)} }; return ${expr(e.right)} }()`;
+          if (e.op === "in" || e.op === "not in") {
+            flags.strings = true;
+            const c = `strings.Contains(${expr(e.right)}, ${expr(e.left)})`;
+            return e.op === "in" ? c : `!${c}`;
+          }
+          if (e.op === "is" || e.op === "is not")
+            return `(${expr(e.left)} ${e.op === "is" ? "==" : "!="} ${expr(e.right)})`;
+          if (e.op === ":=") return `(${expr(e.left)} = ${expr(e.right)})`;
           const op = e.op === "//" ? "/" : e.op === "===" ? "==" : e.op === "!==" ? "!=" : e.op;
           if (op === "+=" || op === "-=") return `${expr(e.left)} ${op} ${expr(e.right)}`;
           return `(${expr(e.left)} ${op} ${expr(e.right)})`;
@@ -1009,12 +1114,43 @@ export const go = definePreset({
               case "replace": return str("ReplaceAll", `${obj}, ${args}`);
               case "append": return `append(${obj}${args ? ", " + args : ""})`;
               case "toString": flags.fmt = true; return `fmt.Sprint(${obj})`;
+              case "map": case "filter": case "find": case "some": case "every": {
+                losses.t1("go/iterator", `${e.callee.name} lowered to loop IIFE`);
+                const f = e.args[0];
+                const v = f?.kind === "lambda" && f.params[0] ? f.params[0].name : "__x";
+                const body = f?.kind === "lambda" && !Array.isArray(f.body) ? expr(f.body) : `${expr(f!)}(${v})`;
+                switch (e.callee.name) {
+                  case "map": return `func() []interface{} { __out := []interface{}{}; for _, ${v} := range ${obj} { __out = append(__out, ${body}) }; return __out }()`;
+                  case "filter": return `func() []interface{} { __out := []interface{}{}; for _, ${v} := range ${obj} { if ${body} { __out = append(__out, ${v}) } }; return __out }()`;
+                  case "find": return `func() interface{} { for _, ${v} := range ${obj} { if ${body} { return ${v} } }; return nil }()`;
+                  case "some": return `func() bool { for _, ${v} := range ${obj} { if ${body} { return true } }; return false }()`;
+                  case "every": return `func() bool { for _, ${v} := range ${obj} { if !(${body}) { return false } }; return true }()`;
+                }
+                return obj;
+              }
+              case "getOrDefault": return e.args.length > 1
+                ? `func() interface{} { if __v, __ok := ${obj}[${expr(e.args[0]!)}]; __ok { return __v }; return ${expr(e.args[1]!)} }()`
+                : `${obj}[${args}]`;
+              case "repeat": return str("Repeat", `${obj}, ${args}`);
+              case "indexOf": return str("Index", `${obj}, ${args}`);
+              case "keys": losses.t1("go/keys", "keys() lowered to map itself; iterate with range"); return obj;
+              case "values": losses.t1("go/values", "values() lowered to map itself; iterate with range"); return obj;
+              case "items": case "entries": losses.t1("go/items", "items() lowered to map itself; iterate with range"); return obj;
+              case "slice": {
+                const from = e.args[0] ? expr(e.args[0]) : "";
+                const to = e.args[1] ? expr(e.args[1]) : "";
+                return `${obj}[${from}:${to}]`;
+              }
             }
           }
           return `${expr(e.callee)}(${args})`;
         }
         case "member":
           if (e.name === "length") return `len(${expr(e.object)})`;
+          if (e.optional) {
+            losses.t1("go/optional-chain", "optional chaining lowered to plain member access");
+            return `${expr(e.object)}.${e.name}`;
+          }
           return `${expr(e.object)}.${e.name}`;
         case "index": return `${expr(e.object)}[${expr(e.index)}]`;
         case "lambda": {
@@ -1031,7 +1167,9 @@ export const go = definePreset({
         case "new": {
           const name = e.callee.kind === "name" ? e.callee.name : expr(e.callee);
           losses.t1("go/new", `new ${name}(...) bridged as &${name}{...} composite literal`);
-          return `&${name}{${e.args.map(expr).join(", ")}}`;
+          return e.fields?.length
+            ? `&${name}{${e.fields.map((f, i) => `${f}: ${expr(e.args[i]!)}`).join(", ")}}`
+            : `&${name}{${e.args.map(expr).join(", ")}}`;
         }
         case "await": return expr(e.expr);
         case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;
@@ -1072,6 +1210,9 @@ export const go = definePreset({
       },
       forEach: (s, b) => {
         declared.add(s.name);
+        if (s.keyName) declared.add(s.keyName);
+        if (s.keyName) return `for ${s.keyName}, ${s.name} := range ${expr(s.iter)} {\n${indent(b)}\n}`;
+        if (s.keyKind === "key") return `for ${s.name} := range ${expr(s.iter)} {\n${indent(b)}\n}`;
         return `for _, ${s.name} := range ${expr(s.iter)} {\n${indent(b)}\n}`;
       },
       comment: (text) => `// ${text}`,

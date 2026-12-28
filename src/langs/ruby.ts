@@ -2,7 +2,7 @@ import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset } from "../preset";
-import { canonicalizeMethods, indent, renameCalls } from "../emit";
+import { canonicalizeMethods, indent, isSpread, isSpreadEntry, renameCalls, spreadArg } from "../emit";
 
 // Ruby preset. puts -> neutral print, nil -> null, @x / self -> this.x / this,
 // Foo.new -> call Foo (emitted back as Foo.new), symbols -> strings.
@@ -217,15 +217,25 @@ const isBlockStart = (p: Parser) =>
 /** Consume a do/{ } block after receiver e; returns a Stmt for each/times, else an Expr. */
 function applyBlock(p: Parser, losses: Losses, scope: Set<string>, e: Expr): Stmt | Expr {
   const { params, body } = parseRubyBlock(p, losses, scope);
-  const lambda: Expr = { kind: "lambda", params, body };
-  if (e.kind === "member" && ["each", "times", "each_with_index"].includes(e.name)) {
+  // single-expression block -> lambda expression body (map { |x| x * 2 })
+  const lambda: Expr = body.length === 1 && body[0]!.kind === "expr"
+    ? { kind: "lambda", params, body: (body[0] as Extract<Stmt, { kind: "expr" }>).expr }
+    : { kind: "lambda", params, body };
+  if (e.kind === "member" && ["each", "times", "each_with_index", "each_pair", "each_key"].includes(e.name)) {
     const name = params[0]?.name ?? "_";
     if (e.name === "times")
       return { kind: "forRange", name, from: { kind: "int", value: 0 }, to: e.object, body };
-    if (e.name === "each_with_index" && params[1])
-      losses.t1("ruby/each-with-index", "block index parameter dropped in IR forEach");
+    if (e.name === "each_with_index")
+      return { kind: "forEach", name, keyName: params[1]?.name, keyKind: "index" as const, iter: e.object, body };
+    if (e.name === "each_pair")
+      return { kind: "forEach", name: params[1]?.name ?? "_", keyName: name, keyKind: "key" as const, iter: e.object, body };
+    if (e.name === "each_key")
+      return { kind: "forEach", name, keyKind: "key" as const, iter: e.object, body };
     if (isRangeCall(e.object))
       return { kind: "forRange", name, from: e.object.args[0]!, to: e.object.args[1]!, body };
+    // hash.each { |k, v| } — two params means key+value
+    if (params.length > 1)
+      return { kind: "forEach", name: params[1]!.name, keyName: name, keyKind: "key" as const, iter: e.object, body };
     return { kind: "forEach", name, iter: e.object, body };
   }
   if (e.kind === "call") return { ...e, args: [...e.args, lambda] };
@@ -288,11 +298,20 @@ function parseMethod(p: Parser, losses: Losses): RubyMethod {
   if (catchBody || finallyBody)
     body = [{ kind: "try", body, catchName, catchType, catchBody, finallyBody }];
   p.expect("end");
-  // implicit return: last expression statement (unless it is a print)
-  const last = body[body.length - 1];
-  if (last?.kind === "expr" &&
-      !(last.expr.kind === "call" && last.expr.callee.kind === "name" && last.expr.callee.name === "print"))
-    body[body.length - 1] = { kind: "return", value: last.expr };
+  // implicit return: last expression statement (unless it is a print);
+  // recurse into if/case branches so case-as-value returns from each arm
+  const implicit = (stmts: Stmt[]) => {
+    const last = stmts[stmts.length - 1];
+    if (!last) return;
+    if (last.kind === "expr" &&
+        !(last.expr.kind === "call" && last.expr.callee.kind === "name" && last.expr.callee.name === "print"))
+      stmts[stmts.length - 1] = { kind: "return", value: last.expr };
+    else if (last.kind === "if") {
+      implicit(last.then);
+      if (last.else) implicit(last.else);
+    }
+  };
+  implicit(body);
   return { name, params, body, static: isStatic };
 }
 
@@ -548,9 +567,9 @@ function parseCore(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
   let e = maybeRange(p, p.parseExpr());
   if (["=", "+=", "-=", "*=", "/=", "%=", "||=", "&&="].includes(p.peek().value)) {
     const op = p.next().value;
-    let value = maybeCommand(p, losses, scope, maybeRange(p, p.parseExpr()));
-    if (isBlockStart(p)) {
-      const r = applyBlock(p, losses, scope, value);
+    let value = maybeRange(p, p.parseExpr());
+    {
+      const r = applyChain(p, losses, scope, value);
       if (r.kind === "forEach" || r.kind === "forRange") return r;
       value = r as Expr;
     }
@@ -568,21 +587,42 @@ function parseCore(p: Parser, losses: Losses, scope: Set<string>): Stmt | null {
     const appended = value.kind === "string" || value.kind === "interp" ? value : { kind: "array", items: [value] } as Expr;
     return { kind: "assign", target: e, op: "=", value: { kind: "binary", op: "+", left: e, right: appended } };
   }
-  if (isBlockStart(p)) {
-    const r = applyBlock(p, losses, scope, e);
+  {
+    const r = applyChain(p, losses, scope, e);
     if (r.kind === "forEach" || r.kind === "forRange") return r;
     e = r as Expr;
-  } else {
-    e = maybeCommand(p, losses, scope, e);
-    if (isBlockStart(p)) {
-      const r = applyBlock(p, losses, scope, e);
-      if (r.kind === "forEach" || r.kind === "forRange") return r;
-      e = r as Expr;
-    }
   }
   if (e.kind === "binary" && (e.op === "+=" || e.op === "-="))
     return { kind: "assign", target: e.left, op: e.op, value: e.right };
   return { kind: "expr", expr: e };
+}
+
+
+/** Apply chained blocks/members: xs.map { }.select { }, x.foo { }.bar */
+function applyChain(p: Parser, losses: Losses, scope: Set<string>, e: Expr): Stmt | Expr {
+  for (;;) {
+    if (isBlockStart(p)) {
+      const r = applyBlock(p, losses, scope, e);
+      if (r.kind === "forEach" || r.kind === "forRange") return r;
+      e = r as Expr;
+    } else {
+      e = maybeCommand(p, losses, scope, e);
+      if (isBlockStart(p)) continue;
+    }
+    if (p.is(".") && p.peek(1).kind === "ident") {
+      p.next();
+      e = { kind: "member", object: e, name: p.ident() };
+      if (p.is("(")) {
+        p.next();
+        const args = p.is(")") ? [] : parseArgList(p, losses, scope);
+        p.expect(")");
+        e = { kind: "call", callee: e, args };
+      }
+      continue;
+    }
+    break;
+  }
+  return e;
 }
 
 function makeParser(source: string, losses: Losses): Parser {
@@ -592,6 +632,7 @@ function makeParser(source: string, losses: Losses): Parser {
     nil: { kind: "null" }, self: { kind: "name", name: "this" },
   };
   p.opMap = { and: "&&", or: "||", "===": "==" };
+  p.ternary = true; p.bitwise = true; p.bitwiseHigh = true;
   p.primaryHook = (pp) => {
     const t = pp.peek();
     if (t.kind === "str" && t.value.includes("#")) { pp.next(); return interpFromString(t.value, losses); }
@@ -725,14 +766,22 @@ function expr(e: Expr, losses: Losses): string {
     case "name": return e.name === "this" ? "self" : e.name;
     case "interp":
       return '"' + e.parts.map((x) => typeof x === "string" ? escLit(x) : "#{" + self(x) + "}").join("") + '"';
-    case "array": return `[${e.items.map(self).join(", ")}]`;
+    case "array": return `[${e.items.map((i) => isSpread(i) ? `*${self(spreadArg(i))}` : self(i)).join(", ")}]`;
     case "map":
       return e.entries.length
-        ? `{${e.entries.map(({ key, value }) =>
-            key.kind === "string" && /^[A-Za-z_]\w*$/.test(key.value)
+        ? `{${e.entries.map(({ key, value }) => isSpreadEntry({ key, value })
+            ? `**${self(value)}`
+            : key.kind === "string" && /^[A-Za-z_]\w*$/.test(key.value)
               ? `${key.value}: ${self(value)}` : `${self(key)} => ${self(value)}`).join(", ")}}`
         : "{}";
+    case "ternary": return `(${self(e.cond)} ? ${self(e.then)} : ${self(e.else)})`;
     case "binary": {
+      if (e.op === "??") return `(!${self(e.left)}.nil? ? ${self(e.left)} : ${self(e.right)})`;
+      if (e.op === "in") return `${self(e.right)}.include?(${self(e.left)})`;
+      if (e.op === "not in") return `!${self(e.right)}.include?(${self(e.left)})`;
+      if (e.op === "is") return `(${self(e.left)} == ${self(e.right)})`;
+      if (e.op === "is not") return `(${self(e.left)} != ${self(e.right)})`;
+      if (e.op === ":=") return `(${self(e.left)} = ${self(e.right)})`;
       const op = e.op === "//" ? "/" : e.op;
       return `(${self(e.left)} ${op} ${self(e.right)})`;
     }
@@ -761,18 +810,63 @@ function expr(e: Expr, losses: Losses): string {
       }
       if (e.callee.kind === "lambda") return `(${self(e.callee)}).call(${args.join(", ")})`;
       if (e.callee.kind === "member") {
+        const obj = self(e.callee.object), mname = e.callee.name;
+        const block = (rb: string) => e.args[0]?.kind === "lambda"
+          ? `${obj}.${rb} { |${e.args[0].params.map((x) => x.name).join(", ")}| ${Array.isArray(e.args[0].body) ? e.args[0].body.map((x) => stmt(x, losses)).join("; ") : self(e.args[0].body)} }`
+          : `${obj}.${rb}(&${args[0]})`;
+        switch (mname) {
+          case "map": return block("map");
+          case "filter": return block("select");
+          case "find": return block("find");
+          case "some": return block("any?");
+          case "every": return block("all?");
+          case "forEach": return block("each");
+          case "flatMap": return block("flat_map");
+          case "reduce": return e.args.length > 1
+            ? `${obj}.inject(${self(e.args[1]!)}) { |${e.args[0]?.kind === "lambda" ? e.args[0].params.map((x) => x.name).join(", ") : "a, b"}| ${e.args[0]?.kind === "lambda" && !Array.isArray(e.args[0].body) ? self(e.args[0].body) : ""} }`
+            : block("inject");
+          case "getOrDefault": return e.args.length > 1 ? `${obj}.fetch(${args[0]}, ${args[1]})` : `${obj}[${args[0]}]`;
+          case "keys": return `${obj}.keys`;
+          case "values": return `${obj}.values`;
+          case "items": case "entries": return `${obj}.to_a`;
+          case "indexOf": return `(${obj}.index(${args[0]}) || -1)`;
+          case "repeat": return `(${obj} * ${args[0]})`;
+          case "padStart": return `${obj}.rjust(${args[0]}, ${args[1] ?? '" "'})`;
+          case "padEnd": return `${obj}.ljust(${args[0]}, ${args[1] ?? '" "'})`;
+          case "title": losses.t1("ruby/title", "title emitted as split/map/capitalize/join");
+            return `${obj}.split.map(&:capitalize).join(" ")`;
+          case "capitalize": return `${obj}.capitalize`;
+          case "insert": return `${obj}.insert(${args[0]}, ${args[1]})`;
+          case "remove": return `${obj}.delete(${args[0]})`;
+          case "extend": return `${obj}.concat(${args[0]})`;
+          case "update": return `${obj}.merge!(${args[0]})`;
+          case "containsKey": return `${obj}.key?(${args[0]})`;
+          case "count": return e.args.length ? `${obj}.count(${args[0]})` : `${obj}.length`;
+          case "slice": {
+            const from = e.args[0] && e.args[0].kind !== "null" ? self(e.args[0]) : "0";
+            const to = e.args[1] && e.args[1].kind !== "null" ? self(e.args[1]) : "";
+            return to ? `${obj}[${from}...${to}]` : `${obj}[${from}..]`;
+          }
+          case "startsWith": return `${obj}.start_with?(${args[0]})`;
+          case "endsWith": return `${obj}.end_with?(${args[0]})`;
+        }
         const renames: Record<string, string> = {
           upper: "upcase", lower: "downcase", trim: "strip", append: "push",
           contains: "include?", toString: "to_s",
         };
-        const m = renames[e.callee.name];
-        if (m) return `${self(e.callee.object)}.${m}(${args.join(", ")})`;
+        const m = renames[mname];
+        if (m) return `${obj}.${m}(${args.join(", ")})`;
+      }
+      if (e.callee.kind === "name" && e.callee.name === "slice" && e.args[0]) {
+        const from = e.args[1] && e.args[1].kind !== "null" ? self(e.args[1]) : "0";
+        const to = e.args[2] && e.args[2].kind !== "null" ? self(e.args[2]) : "";
+        return to ? `${self(e.args[0])}[${from}...${to}]` : `${self(e.args[0])}[${from}..]`;
       }
       return `${self(e.callee)}(${args.join(", ")})`;
     }
     case "member":
       if (e.object.kind === "name" && e.object.name === "this") return `@${e.name}`;
-      return `${self(e.object)}.${e.name}`;
+      return `${self(e.object)}${e.optional ? "&." : "."}${e.name}`;
     case "index":
       return e.index.kind === "string" && /^[A-Za-z_]\w*$/.test(e.index.value)
         ? `${self(e.object)}[:${e.index.value}]`
@@ -785,7 +879,9 @@ function expr(e: Expr, losses: Losses): string {
     }
     case "new": {
       const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
-      return `${name}.new(${e.args.map(self).join(", ")})`;
+      return e.fields?.length
+        ? `${name}.new(${e.fields.map((f, i) => `${f}: ${self(e.args[i]!)}`).join(", ")})`
+        : `${name}.new(${e.args.map(self).join(", ")})`;
     }
     case "await": losses.t1("ruby/await", "await dropped; Ruby has no async model here"); return self(e.expr);
     case "native": losses.t2(`native/${e.lang}`, "native block cannot emit as Ruby"); return `# slop T2 native ${e.lang}: ${e.source}`;
@@ -819,6 +915,12 @@ function stmt(s: Stmt, losses: Losses): string {
     case "forRange":
       return `(${expr(s.from, losses)}${s.inclusive ? ".." : "..."}${expr(s.to, losses)}).each do |${s.name}|\n${indent(stmts(s.body, losses))}\nend`;
     case "forEach":
+      if (s.keyName && s.keyKind === "index")
+        return `${expr(s.iter, losses)}.each_with_index do |${s.name}, ${s.keyName}|\n${indent(stmts(s.body, losses))}\nend`;
+      if (s.keyName)
+        return `${expr(s.iter, losses)}.each do |${s.keyName}, ${s.name}|\n${indent(stmts(s.body, losses))}\nend`;
+      if (s.keyKind === "key")
+        return `${expr(s.iter, losses)}.each_key do |${s.name}|\n${indent(stmts(s.body, losses))}\nend`;
       return `${expr(s.iter, losses)}.each do |${s.name}|\n${indent(stmts(s.body, losses))}\nend`;
     case "forC": {
       const init = s.init ? stmt(s.init, losses) + "\n" : "";

@@ -3,7 +3,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset } from "../preset";
-import { canonicalizeMethods, indent, mapExprs, renameCalls } from "../emit";
+import { canonicalizeMethods, indent, isSpread, isSpreadEntry, mapExprs, matchToTernary, renameCalls, spreadArg, switchToIf } from "../emit";
 
 // PHP preset. Variables lose their $ in IR (name "x", "this" for $this);
 // echo becomes the neutral print call; "." concatenation becomes IR "+"
@@ -263,22 +263,61 @@ export function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt |
     p.next(); p.expect("(");
     const iter = p.parseExpr();
     p.expect("as"); p.match("&");
+    if (p.is("[")) { // foreach ($rows as [$a, $b])
+      p.next();
+      const names: string[] = [];
+      while (!p.is("]") && !p.eof()) {
+        if (p.match(",")) { names.push("_"); continue; }
+        names.push(stripVar(p.ident()));
+        if (!p.match(",")) break;
+      }
+      p.expect("]"); p.expect(")");
+      const body = parseBody(p, losses, scope);
+      const prelude: Stmt[] = names.map((n, i) => ({
+        kind: "let", name: n, mutable: true,
+        init: { kind: "index", object: { kind: "name", name: "__item" },
+          index: { kind: "int", value: i } },
+      }));
+      names.forEach((n) => scope.add(n));
+      return { kind: "forEach", name: "__item", iter, body: [...prelude, ...body] };
+    }
     const first = stripVar(p.ident());
-    let name = first;
+    let name = first, keyName: string | undefined;
     if (p.match("=>")) {
       p.match("&");
+      keyName = first;
       name = stripVar(p.ident());
-      losses.t1("php/foreach-key", `foreach key $${first} dropped in IR forEach`);
     }
     p.expect(")");
     scope.add(name);
-    return { kind: "forEach", name, iter, body: parseBody(p, losses, scope) };
+    if (keyName) scope.add(keyName);
+    return { kind: "forEach", name, keyName, keyKind: keyName ? "key" as const : undefined, iter,
+      body: parseBody(p, losses, scope) };
   }
   if (t.value === "switch") {
-    p.next(); skipBalanced(p, "(", ")");
-    if (p.is("{")) skipBalanced(p, "{", "}");
-    losses.t1("php/switch", "switch statement dropped (no IR switch)");
-    return { kind: "comment", text: "slop: php switch dropped" };
+    p.next(); p.expect("(");
+    const subject = p.parseExpr();
+    p.expect(")"); p.expect("{");
+    const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+    while (!p.is("}") && !p.eof()) {
+      p.skipSemis();
+      if (p.is("}")) break;
+      if (p.match("case")) {
+        const v = p.parseExpr();
+        if (!p.match(":")) p.match(";");
+        cases.push({ values: [v], body: [] });
+      } else if (p.match("default")) {
+        if (!p.match(":")) p.match(";");
+        cases.push({ values: null, body: [] });
+      } else {
+        const stmt = parseStmt(p, losses, scope);
+        if (stmt && cases.length) cases[cases.length - 1]!.body.push(stmt);
+      }
+    }
+    p.expect("}");
+    losses.t1("php/switch", "switch lowered to if/else chain; PHP loose == comparison becomes strict in IR");
+    const chain = switchToIf(subject, cases, { losses, construct: "php/switch", fallthrough: true });
+    return chain[0] ?? { kind: "comment", text: "slop: empty php switch" };
   }
   if (t.value === "try") {
     p.next();
@@ -334,7 +373,7 @@ export function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt |
     return { kind: "comment", text: "slop: php nested type declaration" };
   }
   const e = p.parseExpr();
-  if (["=", "+=", "-=", "*=", "/=", "%="].includes(p.peek().value)) {
+  if (["=", "+=", "-=", "*=", "/=", "%=", "??=", "**=", "&=", "|=", "^=", "<<=", ">>="].includes(p.peek().value)) {
     const op = p.next().value;
     const value = assignValue(p, losses, scope);
     p.match(";");
@@ -357,9 +396,12 @@ function parseArrayLike(p: Parser, losses: Losses, end: string): Expr {
   let autoKey = 0;
   if (p.match(end)) return { kind: "array", items };
   for (;;) {
-    p.match("...");
+    const spread = p.match("...");
     p.match("&");
-    const first = p.parseExpr();
+    const raw = p.parseExpr();
+    const first = spread
+      ? { kind: "call", callee: { kind: "name", name: "__spread" }, args: [raw] } as Expr
+      : raw;
     if (p.match("=>")) {
       p.match("&");
       const value = p.parseExpr();
@@ -490,7 +532,8 @@ function makeParser(source: string, losses: Losses): Parser {
     false: { kind: "bool", value: false }, False: { kind: "bool", value: false }, FALSE: { kind: "bool", value: false },
     null: { kind: "null" }, Null: { kind: "null" }, NULL: { kind: "null" },
   };
-  p.opMap = { "===": "==", "!==": "!=", "??": "||", and: "&&", or: "||", xor: "||", instanceof: "==" };
+  p.opMap = { "===": "==", "!==": "!=", and: "&&", or: "||", xor: "||" };
+  p.ternary = true; p.elvis = true; p.coalesce = true; p.bitwise = true; p.spread = true;
   p.primaryHook = (pp) => {
     const t = pp.peek();
     if (t.kind === "str" && t.value.includes("$")) { pp.next(); return interpFromString(t.value, losses); }
@@ -539,9 +582,30 @@ function makeParser(source: string, losses: Losses): Parser {
       return { kind: "call", callee: { kind: "name", name: cast }, args: [pp.parseUnary()] };
     }
     if (pp.is("match") && pp.peek(1).value === "(") {
-      pp.next(); skipBalanced(pp, "(", ")");
-      losses.t2("php/match", "match expression is native-only");
-      return { kind: "native", source: "match(...)", lang: "php" };
+      pp.next(); pp.expect("(");
+      const subject = pp.parseExpr();
+      pp.expect(")"); pp.expect("{");
+      const cases: { values: Expr[] | null; body: Stmt[] }[] = [];
+      while (!pp.is("}") && !pp.eof()) {
+        if (pp.match("default")) {
+          pp.expect("=>");
+          cases.push({ values: null, body: [{ kind: "expr", expr: pp.parseExpr() }] });
+        } else {
+          const values = [pp.parseExpr()];
+          while (pp.match(",")) {
+            if (pp.is("=>")) break;
+            values.push(pp.parseExpr());
+          }
+          pp.expect("=>");
+          cases.push({ values, body: [{ kind: "expr", expr: pp.parseExpr() }] });
+        }
+        pp.match(",");
+      }
+      pp.expect("}");
+      losses.t1("php/match", "match lowered to ternary chain (strict comparison preserved)");
+      const def = cases.find((c) => c.values === null);
+      const fallback = def && def.body[0]?.kind === "expr" ? def.body[0].expr : { kind: "null" } as Expr;
+      return matchToTernary(subject, cases, fallback);
     }
     if (pp.is("...") && pp.peek(1).value === ")") { // first-class callable strlen(...)
       pp.next(); losses.t1("php/first-class-callable", "first-class callable lowered to placeholder");
@@ -577,6 +641,9 @@ export function phpType(t?: Type): string | null {
 const escLit = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$");
 const stringish = (e: Expr): boolean =>
   e.kind === "string" || e.kind === "interp" ||
+  (e.kind === "call" && e.callee.kind === "member" &&
+    ["upper", "lower", "trim", "title", "capitalize", "toString", "join", "repeat"].includes(e.callee.name)) ||
+  (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "str") ||
   (e.kind === "binary" && e.op === "+" && (stringish(e.left) || stringish(e.right)));
 const unparen = (s: string) => s.startsWith("(") && s.endsWith(")") ? s.slice(1, -1) : s;
 
@@ -600,10 +667,17 @@ function expr(e: Expr, losses: Losses): string {
         .map((x) => typeof x === "string" ? `"${escLit(x)}"` : self(x));
       return segs.length ? segs.join(" . ") : '""';
     }
-    case "array": return `[${e.items.map(self).join(", ")}]`;
-    case "map": return `[${e.entries.map(({ key, value }) => `${self(key)} => ${self(value)}`).join(", ")}]`;
+    case "array": return `[${e.items.map((i) => isSpread(i) ? `...${self(spreadArg(i))}` : self(i)).join(", ")}]`;
+    case "map": return `[${e.entries.map(({ key, value }) => isSpreadEntry({ key, value })
+      ? `...${self(value)}` : `${self(key)} => ${self(value)}`).join(", ")}]`;
+    case "ternary": return `(${self(e.cond)} ? ${self(e.then)} : ${self(e.else)})`;
     case "binary": {
       if (e.op === "//") return `intdiv(${self(e.left)}, ${self(e.right)})`;
+      if (e.op === "in") return `in_array(${self(e.left)}, ${self(e.right)}, true)`;
+      if (e.op === "not in") return `!in_array(${self(e.left)}, ${self(e.right)}, true)`;
+      if (e.op === "is") return `(${self(e.left)} === ${self(e.right)})`;
+      if (e.op === "is not") return `(${self(e.left)} !== ${self(e.right)})`;
+      if (e.op === ":=") return `(${self(e.left)} = ${self(e.right)})`;
       const op = e.op === "==" ? "===" : e.op === "!=" ? "!==" :
         e.op === "+" && (stringish(e.left) || stringish(e.right)) ? "." : e.op;
       return `(${self(e.left)} ${op} ${self(e.right)})`;
@@ -620,6 +694,13 @@ function expr(e: Expr, losses: Losses): string {
           case "float": return `(float)(${args[0] ?? "0"})`;
           case "bool": return `(bool)(${args[0] ?? "false"})`;
           case "range": return `range(${args[0] ?? "0"}, (${args[1] ?? "0"}) - 1)`;
+          case "slice": {
+            const from = e.args[1] && e.args[1].kind !== "null" ? self(e.args[1]) : "0";
+            const len = e.args[2] && e.args[2].kind !== "null"
+              ? `, (${self(e.args[2])}) - (${from})` : "";
+            losses.t1("php/slice", "slice emitted as array_slice; string receivers need substr");
+            return `array_slice(${args[0]}, ${from}${len})`;
+          }
           default: return `${e.callee.name}(${args.join(", ")})`;
         }
       }
@@ -637,22 +718,56 @@ function expr(e: Expr, losses: Losses): string {
           case "startsWith": return `str_starts_with(${obj}, ${args[0]})`;
           case "endsWith": return `str_ends_with(${obj}, ${args[0]})`;
           case "length": return `count(${obj})`;
+          case "indexOf": return `strpos(${obj}, ${args[0]})`;
+          case "repeat": return `str_repeat(${obj}, ${args[0]})`;
+          case "map": return `array_map(${args[0]}, ${obj})`;
+          case "filter": return `array_values(array_filter(${obj}, ${args[0]}))`;
+          case "find": return `array_find(${obj}, ${args[0]})`;
+          case "some": return `array_any(${obj}, ${args[0]})`;
+          case "every": return `array_all(${obj}, ${args[0]})`;
+          case "forEach": return `array_walk(${obj}, ${args[0]})`;
+          case "getOrDefault": return e.args.length > 1 ? `(${obj}[${args[0]}] ?? ${args[1]})` : `${obj}[${args[0]}]`;
+          case "keys": return `array_keys(${obj})`;
+          case "values": return `array_values(${obj})`;
+          case "items": case "entries": losses.t1("php/items", "items() emitted as the array itself; foreach gives key => value"); return obj;
+          case "pop": return `array_pop(${obj})`;
+          case "shift": return `array_shift(${obj})`;
+          case "insert": return `array_splice(${obj}, ${args[0]}, 0, [${args[1]}])`;
+          case "remove": return `array_splice(${obj}, array_search(${args[0]}, ${obj}, true), 1)`;
+          case "extend": return `${obj} = [...${obj}, ...${args[0]}]`;
+          case "update": return `${obj} = [...${obj}, ...${args[0]}]`;
+          case "title": return `ucwords(${obj})`;
+          case "capitalize": return `ucfirst(${obj})`;
+          case "padStart": return `str_pad(${obj}, ${args[0]}, ${args[1] ?? '" "'}, STR_PAD_LEFT)`;
+          case "padEnd": return `str_pad(${obj}, ${args[0]}, ${args[1] ?? '" "'})`;
+          case "count": return e.args.length
+            ? `count(array_filter(${obj}, fn ($__x) => $__x === ${args[0]}))` : `count(${obj})`;
+          case "containsKey": return `array_key_exists(${args[0]}, ${obj})`;
+          case "slice": {
+            const from = e.args[0] && e.args[0].kind !== "null" ? self(e.args[0]) : "0";
+            const len = e.args[1] && e.args[1].kind !== "null"
+              ? `, (${self(e.args[1])}) - (${from})` : "";
+            losses.t1("php/slice", "slice emitted as array_slice; string receivers need substr");
+            return `array_slice(${obj}, ${from}${len})`;
+          }
         }
       }
       return `${self(e.callee)}(${args.join(", ")})`;
     }
     case "new": {
       const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
-      return `new ${name}(${e.args.map(self).join(", ")})`;
+      return e.fields?.length
+        ? `new ${name}(${e.fields.map((f, i) => `${f}: ${self(e.args[i]!)}`).join(", ")})`
+        : `new ${name}(${e.args.map(self).join(", ")})`;
     }
     case "member":
       // Capitalized receiver = class constant / static access in PHP idiom.
       if (e.object.kind === "name" && /^[A-Z]/.test(e.object.name))
         return `${e.object.name}::${e.name}`;
-      return `${self(e.object)}->${e.name}`;
+      return `${self(e.object)}${e.optional ? "?->" : "->"}${e.name}`;
     case "index": return `${self(e.object)}[${self(e.index)}]`;
     case "lambda": {
-      const params = e.params.map((x) => `${phpType(x.type) ? phpType(x.type) + " " : ""}$${x.name}`).join(", ");
+      const params = e.params.map((x) => `${x.variadic ? "..." : ""}${phpType(x.type) ? phpType(x.type) + " " : ""}$${x.name}${x.default ? ` = ${self(x.default)}` : ""}`).join(", ");
       return Array.isArray(e.body)
         ? `function (${params}) {\n${indent(stmts(e.body, losses))}\n}`
         : `fn (${params}) => ${self(e.body)}`;
@@ -690,7 +805,11 @@ function stmt(s: Stmt, losses: Losses): string {
     case "forRange":
       return `for ($${s.name} = ${expr(s.from, losses)}; $${s.name} ${s.inclusive ? "<=" : "<"} ${expr(s.to, losses)}; $${s.name}++) {\n${indent(stmts(s.body, losses))}\n}`;
     case "forEach":
-      return `foreach (${expr(s.iter, losses)} as $${s.name}) {\n${indent(stmts(s.body, losses))}\n}`;
+      return s.keyName
+        ? `foreach (${expr(s.iter, losses)} as $${s.keyName} => $${s.name}) {\n${indent(stmts(s.body, losses))}\n}`
+        : s.keyKind === "key"
+          ? `foreach (array_keys(${expr(s.iter, losses)}) as $${s.name}) {\n${indent(stmts(s.body, losses))}\n}`
+          : `foreach (${expr(s.iter, losses)} as $${s.name}) {\n${indent(stmts(s.body, losses))}\n}`;
     case "forC": {
       const init = s.init ? stmt(s.init, losses).replace(/;$/, "") : "";
       const step = s.step ? stmt(s.step, losses).replace(/;$/, "") : "";
@@ -796,6 +915,21 @@ export const php = definePreset({
         case "array_push": return a ? member(a, "append", e.args.slice(1)) : undefined;
         case "str_starts_with": return a && b ? member(a, "startsWith", [b]) : undefined;
         case "str_ends_with": return a && b ? member(a, "endsWith", [b]) : undefined;
+        case "strpos": return a && b ? member(a, "indexOf", [b]) : undefined;
+        case "str_repeat": return a && b ? member(a, "repeat", [b]) : undefined;
+        case "array_map": return a && b ? member(b, "map", [a]) : undefined;
+        case "array_filter": return a && b ? member(a, "filter", [b]) : undefined;
+        case "array_keys": return a ? member(a, "keys", []) : undefined;
+        case "array_values": return a ? member(a, "values", []) : undefined;
+        case "array_pop": return a ? member(a, "pop", []) : undefined;
+        case "array_shift": return a ? member(a, "shift", []) : undefined;
+        case "ucwords": return a ? member(a, "title", []) : undefined;
+        case "ucfirst": return a ? member(a, "capitalize", []) : undefined;
+        case "str_pad": return a && b ? member(a, "padStart", [b, c ?? { kind: "string", value: " " }]) : undefined;
+        case "substr": return a && b ? { kind: "call", callee: { kind: "name", name: "slice" },
+          args: [a, b, c ? { kind: "binary", op: "+", left: b, right: c } : { kind: "null" }] } : undefined;
+        case "array_slice": return a && b ? { kind: "call", callee: { kind: "name", name: "slice" },
+          args: [a, b, c ? { kind: "binary", op: "+", left: b, right: c } : { kind: "null" }] } : undefined;
         default: return undefined;
       }
     }));

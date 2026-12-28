@@ -32,14 +32,17 @@ export type Expr =
   | { kind: "name"; name: string; span?: Span }
   | { kind: "array"; items: Expr[]; span?: Span }
   | { kind: "map"; entries: { key: Expr; value: Expr }[]; span?: Span }
-  | { kind: "binary"; op: string; left: Expr; right: Expr; span?: Span }
+  | { kind: "binary"; op: string; left: Expr; right: Expr; span?: Span } // incl. "??" null-coalesce (NOT ||: 0/""/false survive)
   | { kind: "unary"; op: string; expr: Expr; span?: Span }
+  | { kind: "ternary"; cond: Expr; then: Expr; else: Expr; span?: Span } // c ? a : b / a if c else b / if-expr
   | { kind: "call"; callee: Expr; args: Expr[]; typeArgs?: Type[]; span?: Span }
-  | { kind: "member"; object: Expr; name: string; span?: Span }
+  // canonical calls: slice(obj, from|null, to|null, step?) = obj[from:to];
+  // __spread(x) as array item / call arg / map value = ...x / *x / **x
+  | { kind: "member"; object: Expr; name: string; optional?: boolean; span?: Span } // optional: ?. / &. / ?->
   | { kind: "index"; object: Expr; index: Expr; span?: Span }
   | { kind: "lambda"; params: Param[]; ret?: Type; body: Expr | Stmt[]; span?: Span }
   | { kind: "await"; expr: Expr; span?: Span }
-  | { kind: "new"; callee: Expr; args: Expr[]; typeArgs?: Type[]; span?: Span } // new X<T>(...) / X(...) ctor
+  | { kind: "new"; callee: Expr; args: Expr[]; typeArgs?: Type[]; fields?: string[]; span?: Span } // new X<T>(...) / struct literal P{x:1} (fields parallel to args)
   | { kind: "native"; source: string; lang: string; span?: Span }; // T2, stays home
 
 export type Stmt =
@@ -50,7 +53,7 @@ export type Stmt =
   | { kind: "if"; cond: Expr; then: Stmt[]; else?: Stmt[]; span?: Span }
   | { kind: "while"; cond: Expr; body: Stmt[]; span?: Span }
   | { kind: "forRange"; name: string; from: Expr; to: Expr; inclusive?: boolean; body: Stmt[]; span?: Span }
-  | { kind: "forEach"; name: string; iter: Expr; body: Stmt[]; span?: Span }
+  | { kind: "forEach"; name: string; keyName?: string; keyKind?: "index" | "key"; iter: Expr; body: Stmt[]; span?: Span } // keyName: range i,v / foreach k=>v / items()
   | { kind: "forC"; init?: Stmt; cond?: Expr; step?: Stmt; body: Stmt[]; span?: Span }
   | { kind: "try"; body: Stmt[]; catchName?: string; catchType?: string; catchBody?: Stmt[]; finallyBody?: Stmt[]; span?: Span }
   | { kind: "throw"; value?: Expr; span?: Span }
