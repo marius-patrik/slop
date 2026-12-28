@@ -188,7 +188,7 @@ type StackOp =
   | { op: "dup" } | { op: "copy"; n: number } | { op: "swap" }
   | { op: "discard" } | { op: "slide"; n: number }
   | { op: "add" | "sub" | "mul" | "div" | "mod" }
-  | { op: "not" } | { op: "greater" }
+  | { op: "not" } | { op: "greater" } | { op: "roll" }
   | { op: "store" } | { op: "retrieve" }
   | { op: "outChar" } | { op: "outNum" } | { op: "inChar" } | { op: "inNum" }
   | { op: "label"; id: string } | { op: "call"; id: string }
@@ -305,6 +305,16 @@ function stackOpStmts(op: StackOp, lang: string, losses: Losses): Stmt[] {
       return [pushE(call("ord", [call("readChar", [])]))];
     case "inNum":
       return [pushE(call("readInt", []))];
+    case "roll": {
+      // Piet roll: pop rolls, pop depth, roll top depth items.
+      losses.t1("piet/roll", "roll lowered to roll(stack, depth, rolls) runtime helper");
+      return [
+        { kind: "let", name: "_rolls", mutable: true, init: pop() },
+        { kind: "let", name: "_depth", mutable: true, init: pop() },
+        { kind: "expr", expr: call("roll",
+          [name("stack"), name("_depth"), name("_rolls")]) },
+      ];
+    }
     case "native":
       losses.t2(`${lang}/native`, `native instruction: ${op.source}`);
       return [{ kind: "native", source: op.source, lang }];
@@ -321,6 +331,13 @@ function stmtsToStackOps(stmts: Stmt[], lang: string, losses: Losses): StackOp[]
   const walk = (list: Stmt[]) => {
     for (let i = 0; i < list.length; i++) {
       const s = list[i]!;
+      if (s.kind === "let" && s.name === "_rolls" &&
+          list[i + 1]?.kind === "let" &&
+          (list[i + 1] as Extract<Stmt, { kind: "let" }>).name === "_depth" &&
+          list[i + 2]?.kind === "expr" &&
+          isCall((list[i + 2] as Extract<Stmt, { kind: "expr" }>).expr, "roll")) {
+        ops.push({ op: "roll" }); i += 2; continue;
+      }
       const text = printText(s);
       if (text !== null) {
         for (const ch of text) {
@@ -374,6 +391,7 @@ function stmtsToStackOps(stmts: Stmt[], lang: string, losses: Losses): StackOp[]
               losses.t2(`${lang}/push`, "only literal/peek/input/heap pushes emit");
           } else if (isCall(e, "pop")) ops.push({ op: "discard" });
           else if (isCall(e, "swap")) ops.push({ op: "swap" });
+          else if (isCall(e, "roll")) ops.push({ op: "roll" });
           else if (isCall(e, "slide") &&
                    (e as Extract<Expr, { kind: "call" }>).args[1]?.kind === "int")
             ops.push({ op: "slide",
@@ -775,7 +793,7 @@ const PIET_COLORS: [number, number, number][][] = [
   [[192, 192, 255], [0, 0, 255], [0, 0, 192]],
   [[255, 192, 255], [255, 0, 255], [192, 0, 192]],
 ];
-const PIET_COMMANDS: Record<string, StackOp["op"] | "pointer" | "switch" | "roll"> = {
+const PIET_COMMANDS: Record<string, StackOp["op"] | "pointer" | "switch"> = {
   "0,1": "push", "0,2": "discard", // pop
   "1,0": "add", "1,1": "sub", "1,2": "mul",
   "2,0": "div", "2,1": "mod", "2,2": "not",
@@ -884,7 +902,7 @@ function liftPiet(source: string) {
             const cmd = PIET_COMMANDS[`${dh},${dl}`]!;
             if (cmd === "push")
               ops.push({ op: "push", value: block.cells.length });
-            else if (cmd === "pointer" || cmd === "switch" || cmd === "roll") {
+            else if (cmd === "pointer" || cmd === "switch") {
               losses.t2(`piet/${cmd}`,
                 `${cmd} depends on runtime stack values; native-only in this subset`);
               ops.push({ op: "native", source: cmd });
@@ -917,6 +935,7 @@ function emitPiet(module: Module, losses: Losses): string {
   const CMD_DELTA: Record<string, [number, number]> = {
     push: [0, 1], discard: [0, 2], add: [1, 0], sub: [1, 1], mul: [1, 2],
     div: [2, 0], mod: [2, 1], not: [2, 2], greater: [3, 0], dup: [4, 0],
+    roll: [4, 1],
     inNum: [4, 2], inChar: [5, 0], outNum: [5, 1], outChar: [5, 2],
   };
   // blocks in a row at y=1; first block also owns (0,0) so the IP starts
