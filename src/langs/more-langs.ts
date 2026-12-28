@@ -63,6 +63,8 @@ function scanT2(src: string, lang: string, losses: Losses,
 }
 const name = (n: string): Expr => ({ kind: "name", name: n });
 const callN = (n: string, args: Expr[]): Expr => ({ kind: "call", callee: name(n), args });
+const bin = (op: string, l: Expr, r: Expr): Expr =>
+  ({ kind: "binary", op, left: l, right: r });
 
 /** Walk every expr in a module (for emit gates / renames). */
 function walkExpr(e: Expr, fn: (e: Expr) => void) {
@@ -1521,6 +1523,38 @@ function indentLift(source: string, cfg: IndentCfg): { module: Module; losses: L
         return { kind: "let", name: nm, type: ty, mutable: true };
       }
       p.pos = save;
+    }
+    // Coffee/LiveScript implicit call: console.log x / add 1, 2
+    if (cfg.arrowFn && t.kind === "ident" &&
+        !["if", "while", "for", "return", "unless", "until"].includes(v)) {
+      const save = p.pos;
+      try {
+        const callee = p.parseExpr();
+        const nt = p.peek();
+        const isArgStart = (tk: { kind: string; value: string }) =>
+          tk.kind === "str" || tk.kind === "num" || tk.kind === "interp" ||
+          tk.kind === "ident" || ["[", "{", "-"].includes(tk.value);
+        if ((callee.kind === "name" || callee.kind === "member") &&
+            isArgStart(nt) && nt.value !== "then") {
+          // nested implicit: console.log add 1, 2 = log(add(1, 2))
+          const parseArg = (): Expr => {
+            const a = p.parseExpr();
+            if ((a.kind === "name" || a.kind === "member") &&
+                isArgStart(p.peek())) {
+              const inner: Expr[] = [parseArg()];
+              while (p.match(",")) inner.push(parseArg());
+              return { kind: "call", callee: a, args: inner };
+            }
+            return a;
+          };
+          const args: Expr[] = [parseArg()];
+          while (p.match(",")) args.push(parseArg());
+          endLine();
+          return { kind: "expr",
+            expr: { kind: "call", callee, args } };
+        }
+        p.pos = save;
+      } catch { p.pos = save; }
     }
     const e = p.parseExpr();
     if (["=", "+=", "-=", "*=", "/=", "%="].includes(p.peek().value)) {
@@ -3206,7 +3240,60 @@ function tclLift(source: string): { module: Module; losses: Losses } {
     const cmd = words[0]!.text;
     if (cmd === "expr") return exprFromBraced(words[1]!.text);
     if (cmd === "puts") return callN("print", words.slice(1).map(wordExpr));
-    if (cmd === "llength" || cmd === "string") return callN("len", words.slice(1).map(wordExpr));
+    if (cmd === "llength") return callN("len", words.slice(1).map(wordExpr));
+    if (cmd === "list")
+      return { kind: "array", items: words.slice(1).map(wordExpr) };
+    if (cmd === "lindex" && words[1] && words[2]) {
+      const obj = wordExpr(words[1]);
+      if (words[2].text === "end")
+        return { kind: "index", object: obj,
+          index: bin("-", callN("len", [obj]), { kind: "int", value: 1 }) };
+      const endM = /^end-(\d+)$/.exec(words[2].text);
+      if (endM)
+        return { kind: "index", object: obj,
+          index: bin("-", callN("len", [obj]),
+            { kind: "int", value: 1 + parseInt(endM[1]!, 10) }) };
+      return { kind: "index", object: obj, index: wordExpr(words[2]) };
+    }
+    if (cmd === "lrange" && words[1] && words[2] && words[3]) {
+      const obj = wordExpr(words[1]);
+      const endOf = (w: TclWord): Expr => w.text === "end"
+        ? callN("len", [obj]) : bin("+", wordExpr(w), { kind: "int", value: 1 });
+      t1(losses, "tcl/lrange", "lrange lowered to slice()");
+      return callN("slice", [obj, wordExpr(words[2]), endOf(words[3])]);
+    }
+    if (cmd === "string" && words[1]) {
+      const sub = words[1].text;
+      const arg = words[2] ? wordExpr(words[2]) : { kind: "string", value: "" } as Expr;
+      if (sub === "length") return callN("len", [arg]);
+      if (sub === "toupper" || sub === "tolower" || sub === "trim")
+        return { kind: "call",
+          callee: { kind: "member", object: arg,
+            name: sub === "toupper" ? "upper" : sub === "tolower" ? "lower" : "trim" },
+          args: [] };
+      if (sub === "cat")
+        return words.slice(2).map(wordExpr)
+          .reduce((a, b) => bin("+", a, b), { kind: "string", value: "" } as Expr);
+      t2(losses, "tcl/string", `string ${sub} is native-only in this subset`);
+      return { kind: "null" };
+    }
+    if (cmd === "dict" && words[1]) {
+      const sub = words[1].text;
+      if (sub === "create") {
+        const entries: { key: Expr; value: Expr }[] = [];
+        for (let k = 2; k + 1 < words.length; k += 2)
+          entries.push({ key: { kind: "string", value: words[k]!.text },
+            value: wordExpr(words[k + 1]!) });
+        return { kind: "map", entries };
+      }
+      if (sub === "get" && words[2] && words[3])
+        return { kind: "index", object: wordExpr(words[2]),
+          index: { kind: "string", value: words[3].text } };
+      if (sub === "size" && words[2])
+        return callN("len", [wordExpr(words[2])]);
+      t2(losses, "tcl/dict", `dict ${sub} is native-only in this subset`);
+      return { kind: "null" };
+    }
     return { kind: "call", callee: name(cmd), args: words.slice(1).map(wordExpr) };
   };
   const bodyStmts = (text: string): Stmt[] =>
@@ -3219,9 +3306,26 @@ function tclLift(source: string): { module: Module; losses: Losses } {
       case "set": {
         const nm = words[1]!.text;
         if (words.length === 2) return { kind: "expr", expr: name(nm) };
-        const value = wordExpr(words[2]!);
+        // set xs {1 2 3} / {a b c}: braced word list is a Tcl list
+        const braced = words[2]!.kind === "brace" &&
+          /^[-\w.]+(\s+[-\w.]+)+$/.test(words[2]!.text.trim())
+          ? words[2]!.text.trim().split(/\s+/) : null;
+        const value: Expr = braced
+          ? (t1(losses, "tcl/list-literal",
+              "braced word list lowered to an array"),
+            { kind: "array", items: braced.map((w) =>
+              /^-?\d+$/.test(w) ? { kind: "int", value: parseInt(w) } as Expr
+              : /^-?\d+\.\d+$/.test(w) ? { kind: "float", value: parseFloat(w) } as Expr
+              : { kind: "string", value: w } as Expr) })
+          : wordExpr(words[2]!);
         if (!known.has(nm)) { known.add(nm); return { kind: "let", name: nm, mutable: true, init: value }; }
         return { kind: "assign", target: name(nm), op: "=", value };
+      }
+      case "lappend": {
+        const nm = words[1]!.text;
+        return { kind: "expr", expr: { kind: "call",
+          callee: { kind: "member", object: name(nm), name: "push" },
+          args: words.slice(2).map(wordExpr) } };
       }
       case "puts": return { kind: "expr", expr: callN("print", words.slice(1).map(wordExpr)) };
       case "return": return { kind: "return", value: words[1] ? wordExpr(words[1]) : undefined };
@@ -3400,12 +3504,21 @@ function awkLift(source: string): { module: Module; losses: Losses } {
   const losses = new Losses();
   scanT2(source, "awk", losses, AWK_T2);
   // print expr, expr  ->  print(expr, expr);   printf fmt, args -> print(...)
-  const src = source.split("\n").map((line) => {
-    const m = line.match(/^(\s*)(print|printf)\s+(?!\()(.+?)\s*$/);
-    if (!m) return line;
-    if (m[2] === "printf") t1(losses, "awk/printf", "printf bridged to print (format dropped)");
-    return `${m[1]}print(${m[3]})`;
-  }).join("\n");
+  const src = source.split("\n").map((line) =>
+    // print expr / printf fmt, args anywhere a statement can start
+    // (line start, after { or ;), up to ; or }
+    line.replace(/(^|[;{]\s*)(print|printf)\s+(?!\()([^;}]+)/g,
+      (_all, pre: string, kw: string, rest: string) => {
+        if (kw === "printf")
+          t1(losses, "awk/printf", "printf bridged to print (format dropped)");
+        return `${pre}print(${rest.trim()})`;
+      })
+    // bare print = print $0 (record): named T2, prints empty in subset
+    .replace(/(^|[;{]\s*)print\s*(?=[;}]|$)/g, (_all, pre: string) => {
+      t2(losses, "awk/print-record",
+        "bare print prints $0 (the record); record processing is native-only");
+      return `${pre}print("")`;
+    })).join("\n");
   const p = braceParser(src.replace(/#[^\n]*/g, (m) => "//" + m.slice(1)), awkCfg);
   const decls: Decl[] = [];
   const mainBody: Stmt[] = [];
@@ -3461,7 +3574,32 @@ function awkLift(source: string): { module: Module; losses: Losses } {
         }
         case "binary": return { ...e, left: mapE(e.left), right: mapE(e.right) };
         case "unary": case "await": return { ...e, expr: mapE(e.expr) };
-        case "call": return { ...e, callee: mapE(e.callee), args: e.args.map(mapE) };
+        case "call": {
+          const flat = e.callee.kind === "name" ? e.callee.name : null;
+          const args = e.args.map(mapE);
+          if ((flat === "toupper" || flat === "tolower") && args[0])
+            return { kind: "call",
+              callee: { kind: "member", object: args[0],
+                name: flat === "toupper" ? "upper" : "lower" }, args: [] };
+          if (flat === "substr" && args.length >= 2) {
+            // substr(s, start[, len]) is 1-based -> slice(s, start-1, ...)
+            const start = args[1]!.kind === "int"
+              ? { kind: "int", value: args[1]!.value - 1 } as Expr
+              : { kind: "binary", op: "-", left: args[1]!,
+                  right: { kind: "int", value: 1 } } as Expr;
+            const end = args[2]
+              ? { kind: "binary", op: "+", left: start, right: args[2] } as Expr
+              : { kind: "null" } as Expr;
+            return { kind: "call",
+              callee: { kind: "name", name: "slice" },
+              args: [args[0]!, start, end] };
+          }
+          if (flat === "index" && args.length === 2)
+            return { kind: "call",
+              callee: { kind: "member", object: args[0]!, name: "indexOf" },
+              args: [args[1]!] };
+          return { ...e, callee: mapE(e.callee), args };
+        }
         case "member": return { ...e, object: mapE(e.object) };
         case "array": return { ...e, items: e.items.map(mapE) };
         case "map": return { ...e, entries: e.entries.map((en) => ({ key: mapE(en.key), value: mapE(en.value) })) };

@@ -3130,13 +3130,40 @@ function shellExpansion(inner: string, lang: ShellLang,
   if ((m = /^#([A-Za-z_]\w*)(\[@\])?$/.exec(inner)))
     return { kind: "call", callee: { kind: "name", name: "len" },
       args: [{ kind: "name", name: m[1]! }] };
-  if ((m = /^([A-Za-z_]\w*)\[([@*]|[^]]+)\]$/.exec(inner))) {
+  if ((m = /^([A-Za-z_]\w*)\[([@*]|[^\]]+)\]$/.exec(inner))) {
     if (m[2] === "@" || m[2] === "*") return { kind: "name", name: m[1]! };
+    const lenOf = (): Expr => ({ kind: "call",
+      callee: { kind: "name", name: "len" },
+      args: [{ kind: "name", name: m![1]! }] });
+    // zsh subscript range ${xs[2,3]} / ${xs[2,-1]}: slice (1-based incl.)
+    const rangeM = /^(-?\d+),(-?\d+)$/.exec(m[2]!);
+    if (rangeM && lang === "zsh") {
+      const a = parseInt(rangeM[1]!, 10), b = parseInt(rangeM[2]!, 10);
+      losses?.t1("zsh/subscript-range",
+        `\${${m[1]}[${a},${b}]} lowered to slice()`);
+      const start: Expr = a > 0 ? { kind: "int", value: a - 1 }
+        : { kind: "binary", op: "+", left: lenOf(),
+            right: { kind: "int", value: a } };
+      const end: Expr = b > 0 ? { kind: "int", value: b }
+        : { kind: "binary", op: "+", left: lenOf(),
+            right: { kind: "int", value: b + 1 } };
+      return { kind: "call", callee: { kind: "name", name: "slice" },
+        args: [{ kind: "name", name: m[1]! }, start, end] };
+    }
     if (/^-?\d+$/.test(m[2]!)) {
       const n = parseInt(m[2]!, 10);
+      if (n < 0 && lang === "zsh") {
+        losses?.t1("zsh/negative-index",
+          `\${${m[1]}[${n}]} lowered to ${m[1]}[len${n}]`);
+        return { kind: "index", object: { kind: "name", name: m[1]! },
+          index: { kind: "binary", op: "+", left: lenOf(),
+            right: { kind: "int", value: n } } };
+      }
       return { kind: "index", object: { kind: "name", name: m[1]! },
         index: { kind: "int", value: lang === "zsh" ? n - 1 : n } };
     }
+    if (/[()]/.test(m[2]!))
+      throw new Error(`param-expansion: \${${inner}}`);
     return { kind: "index", object: { kind: "name", name: m[1]! },
       index: /^[A-Za-z_]\w*$/.test(m[2]!)
         ? { kind: "string", value: m[2]! } : wordVal(m[2]!) };
@@ -3190,6 +3217,9 @@ function shellExpansion(inner: string, lang: ShellLang,
 function parseShellExpr(text: string, lang: ShellLang = "zsh",
   losses?: Losses): Expr {
   let s = text.trim();
+  if (lang === "nushell" &&
+      (splitShellPipeline(s) !== null || /^\(?\s*if\s/.test(s)))
+    return parseShellValue(s, lang, losses);
   // [[ a && b ]] / [ a ] test forms, incl. -z/-n and glob ==; file tests
   // and regex tests throw (caller names the T2), never silently pass.
   const testM = /^\[\[\s*(.*)\s*\]\]$/.exec(s) ?? /^\[\s+(.*)\s+\]$/.exec(s);
@@ -3315,6 +3345,20 @@ function shellWords(line: string): string[] {
       if (c === inStr && line[i - 1] !== "\\") inStr = "";
       continue;
     }
+    // $(( ... )) / ${ ... } / $( ... ) are one word even with spaces:
+    // echo $(( 2 ** 10 )) is one argument, not five.
+    if (c === "$" && (line[i + 1] === "(" || line[i + 1] === "{")) {
+      const open = line[i + 1]!, close = open === "(" ? ")" : "}";
+      let depth = 0;
+      while (i < line.length) {
+        const ch = line[i]!;
+        cur += ch; i++;
+        if (ch === open) depth++;
+        else if (ch === close) { depth--; if (!depth) break; }
+      }
+      i--;
+      continue;
+    }
     if (c === '"' || c === "'") { inStr = c; cur += c; continue; }
     if (/\s/.test(c)) {
       if (cur) { words.push(cur); cur = ""; }
@@ -3325,9 +3369,108 @@ function shellWords(line: string): string[] {
   if (cur) words.push(cur);
   return words;
 }
+/** Blank out quotes and balanced $((..))/${..}/[[..]] spans (same length,
+ * so offsets stay valid) for pipeline/and-or scanning. */
+function shellBlank(t: string): string {
+  const out = t.split("");
+  let i = 0;
+  const blank = (a: number, b: number) => {
+    for (let k = a; k < b && k < out.length; k++) out[k] = " ";
+  };
+  while (i < t.length) {
+    const c = t[i]!;
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < t.length && t[j] !== c) j++;
+      blank(i, Math.min(j + 1, t.length)); i = j + 1; continue;
+    }
+    const open = t.startsWith("$(( ", i) || t.startsWith("$((", i) ? "(("
+      : t.startsWith("${", i) ? "{"
+      : t.startsWith("[[", i) ? "[["
+      : t.startsWith("((", i) ? "((" : null;
+    if (open) {
+      const close = open === "[[" ? "]]" : open === "((" ? "))" : "}";
+      let depth = 0, j = i;
+      while (j < t.length) {
+        if (t.startsWith(open === "{" ? "{" : open, j)) { depth++; j += open.length; continue; }
+        if (t.startsWith(close, j)) {
+          depth--; j += close.length;
+          if (!depth) break;
+          continue;
+        }
+        j++;
+      }
+      blank(i, j); i = j; continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
+/** zsh brace expansion: {a,b,c}, pre{a,b}post, {1..3}, {a..c} (bounded). */
+function braceExpand(word: string): string[] | null {
+  const m = /^([^{}]*)\{([^{}]+)\}([^{}]*)$/.exec(word);
+  if (!m || /[$"'\\]/.test(word)) return null;
+  const [, pre, inner, post] = m as unknown as [string, string, string, string];
+  let items: string[] | null = null;
+  const range = /^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$/.exec(inner);
+  const alpha = /^([a-zA-Z])\.\.([a-zA-Z])$/.exec(inner);
+  if (range) {
+    const a = parseInt(range[1]!, 10), b = parseInt(range[2]!, 10);
+    const step = Math.abs(range[3] ? parseInt(range[3], 10) : 1) || 1;
+    if (Math.abs(b - a) / step > 100) return null;
+    items = [];
+    for (let v = a; a <= b ? v <= b : v >= b; v += a <= b ? step : -step)
+      items.push(String(v));
+  } else if (alpha) {
+    const a = alpha[1]!.charCodeAt(0), b = alpha[2]!.charCodeAt(0);
+    if (Math.abs(b - a) > 52) return null;
+    items = [];
+    for (let v = a; a <= b ? v <= b : v >= b; v += a <= b ? 1 : -1)
+      items.push(String.fromCharCode(v));
+  } else if (inner.includes(","))
+    items = inner.split(",");
+  if (!items) return null;
+  return items.flatMap((x) => braceExpand(pre + x + post) ?? [pre + x + post]);
+}
 function shellArg(word: string, lang: ShellLang = "zsh",
   losses?: Losses): Expr {
   if (/^\$\d$/.test(word)) return { kind: "name", name: `__arg${word[1]}` };
+  // nushell $"..." interpolation / xonsh f"..." as a command argument
+  if ((lang === "nushell" && /^\$"/.test(word)) ||
+      (lang === "xonsh" && /^f['"]/.test(word)))
+    return parseShellValue(word, lang, losses);
+  // zsh ANSI-C quoting $'a\nb'
+  if (/^\$'.*'$/.test(word)) {
+    losses?.t1(`${lang}/ansi-c-quote`, "$'...' lowered to a plain string");
+    return { kind: "string", value: word.slice(2, -1)
+      .replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\r/g, "\r")
+      .replace(/\\'/g, "'").replace(/\\\\/g, "\\") };
+  }
+  // concatenation "hi "$name / pre${x}post / 'a'"b" (elvish/zsh word join)
+  if (/["']/.test(word) &&
+      !/^"[^"]*"$/.test(word) && !/^'[^']*'$/.test(word)) {
+    const parts: (string | Expr)[] = [];
+    let rest = word, ok = true;
+    while (rest) {
+      const qm = /^"([^"]*)"|^'([^']*)'/.exec(rest);
+      if (qm) {
+        const inner = qm[1] ?? qm[2]!;
+        if (qm[1] !== undefined && /\$/.test(inner))
+          parts.push(shellArg(`"${inner}"`, lang, losses));
+        else if (inner) parts.push(inner);
+        rest = rest.slice(qm[0].length); continue;
+      }
+      const vm = /^\$\{[^}]*\}|^\$[A-Za-z_]\w*(?:\[[^\]]+\])?|^\$\d/.exec(rest);
+      if (vm) { parts.push(shellArg(vm[0], lang, losses));
+        rest = rest.slice(vm[0].length); continue; }
+      const bm = /^[^"'$]+/.exec(rest);
+      if (bm) { parts.push(bm[0]); rest = rest.slice(bm[0].length); continue; }
+      ok = false; break;
+    }
+    if (ok && parts.length)
+      return parts.length === 1 && typeof parts[0] !== "string"
+        ? parts[0]! : { kind: "interp", parts };
+  }
   const expM = /^\$\{([^}]*)\}$/.exec(word);
   if (expM) {
     const e = shellExpansion(expM[1]!, lang, losses);
@@ -3399,7 +3542,7 @@ function shellStmt(line: string, lang: ShellLang, known: Set<string>,
   // and-or chains (zsh/xonsh): make && echo ok / cmd || exit 1 lower to
   // if / if-not over the command call; exit status is the truth value.
   if (lang === "zsh" || lang === "xonsh") {
-    const bare0 = t.replace(/"[^"]*"|'[^']*'/g, "");
+    const bare0 = shellBlank(t);
     const ao = /\s(&&|\|\|)\s/.exec(bare0);
     if (ao && !/^(if|while|until)\b/.test(t)) {
       const idx = ao.index;
@@ -3407,6 +3550,7 @@ function shellStmt(line: string, lang: ShellLang, known: Set<string>,
       const right = shellStmt(t.slice(idx + ao[0].length).trim(), lang,
         known, losses);
       if (left?.kind === "expr" && right) {
+        // [[ a || b ]] && cmd: the || was inside [[ ]], blanked above
         losses.t1(`${lang}/and-or`,
           `${ao[1]} chain lowered to a conditional; exit status is the truth value`);
         return { kind: "if",
@@ -3417,19 +3561,52 @@ function shellStmt(line: string, lang: ShellLang, known: Set<string>,
       return native("and-or", `and-or chain outside subset: ${t.slice(0, 60)}`);
     }
   }
+  // nushell/elvish pipeline subset: $xs | length, "hi" | str upcase,
+  // $xs | each {|x| ... } — value stages in parseShellValue, each here.
+  if ((lang === "nushell" || lang === "elvish") && /\s\|\s/.test(shellBlank(t))) {
+    const eachM = /^(.+?)\s*\|\s*each\s+\{\|(\w+)\|\s*(.+?)\s*\}$/.exec(t);
+    // only value iterables ($xs, [..], (..)); `ls | each` is a command
+    // pipeline and stays T2 elvish/nushell/pipeline
+    if (eachM && /^[$[(]/.test(eachM[1]!.trim())) {
+      try {
+        const iter = parseShellValue(eachM[1]!.trim(), lang, losses);
+        losses.t1(`${lang}/pipeline-each`, "pipeline each lowered to a for-each loop");
+        const inner = shellStmt(eachM[3]!, lang,
+          new Set([...known, eachM[2]!]), losses);
+        return { kind: "forEach", name: eachM[2]!, iter,
+          body: inner ? [inner] : [] };
+      } catch { /* fall through to native pipeline */ }
+    } else if (!/^(let|mut|var|set|print|put|echo)\b/.test(t) &&
+        !/^\$?\w+\s*=/.test(t)) {
+      try {
+        const v = parseShellValue(t, lang, losses);
+        return { kind: "expr", expr: v };
+      } catch { /* fall through to native pipeline */ }
+    }
+  }
   {
     // strip arithmetic/test expansions: $(( a > b )) and [[ a > b ]] are
     // comparisons, not redirection; $(cmd) substitution stays T2.
-    const bare = t.replace(/"[^"]*"|'[^']*'/g, "")
-      .replace(/\$\(\([^)]*\)\)/g, "0").replace(/\[\[[^\]]*\]\]/g, "0");
+    const bare = shellBlank(t);
     const redirect = lang === "nushell" ? /(^|\s)(o>|e>|out>|err>|>>)/.test(bare)
       : lang === "elvish" ? /(^|\s)>>?\s*\S/.test(bare) &&
           !/^(if|while|var|set)\b/.test(t) && !t.startsWith("(")
       : /(^|\s)(>>?|<|2>|&>)/.test(bare) && !/^\$?\w+\s*[+\-*/]?=/.test(t) &&
           !/^(if|while|return)\b/.test(t) && !/^\(\(/.test(t);
     if (/(^|\s)\|(?!\|)/.test(bare) || redirect ||
-        /\$\(|<\(|>\(/.test(bare))
-      return native("pipeline", "pipeline/redirection/substitution is native-only in this subset");
+        /\$\(|<\(|>\(/.test(bare)) {
+      // nushell value pipeline in let/assign/print position parses below
+      let pipelineOk = false;
+      if ((lang === "nushell" || lang === "elvish") && !redirect) {
+        const rhs = t.replace(/^(?:let|mut|var|set)\s+\$?\w+\s*=\s*/, "")
+          .replace(/^\$?\w+\s*\+?=\s*/, "")
+          .replace(/^(?:print|put|echo)\s+/, "");
+        try { parseShellValue(rhs, lang, undefined); pipelineOk = true; }
+        catch { pipelineOk = false; }
+      }
+      if (!pipelineOk)
+        return native("pipeline", "pipeline/redirection/substitution is native-only in this subset");
+    }
   }
   // set -e / setopt / unsetopt: error-mode flags, dropped but named (T1);
   // the IR has no fail-fast mode to bridge to.
@@ -3469,6 +3646,13 @@ function shellStmt(line: string, lang: ShellLang, known: Set<string>,
         return { kind: "assign", target: { kind: "name", name: am[1]! },
           op: am[2]!, value: parseShellExpr(am[3]!, lang, losses) };
       } catch { return native("arithmetic", `arithmetic outside subset: ${t}`); }
+    }
+    const arithM = /^\(\(\s*(.+?)\s*\)\)$/.exec(t);
+    if (arithM) {
+      try {
+        return { kind: "expr",
+          expr: parseShellExpr(arithM[1]!, lang, losses) };
+      } catch { /* native below */ }
     }
     if (/^\(\(/.test(t))
       return native("arithmetic", `arithmetic command outside subset: ${t.slice(0, 60)}`);
@@ -3592,15 +3776,52 @@ function shellStmt(line: string, lang: ShellLang, known: Set<string>,
         args: argTexts.map((a) => parseShellValue(a.trim(), lang, losses)) } };
     } catch { return native("statement", `print outside subset: ${t.slice(0, 60)}`); }
   }
-  if ((m = /^(?:echo|print|put|printf)\b\s*(.*)$/.exec(t)) &&
+  if ((m = /^(echo|print|put|printf)\b\s*(.*)$/.exec(t)) &&
       !(lang === "xonsh" && t.startsWith("print("))) {
     try {
-      const rest = m[1]!.trim();
-      const words = shellWords(rest);
-      const args = /^\(.*\)$/.test(rest) && lang !== "zsh"
+      const cmd = m[1]!;
+      let rest = m[2]!.trim();
+      // echo -n/-e, print -l/-n/-r: output-mode flags, named T1
+      const flagM = /^(-[a-zA-Z]+)\s+/.exec(rest);
+      if (flagM && cmd !== "printf" && lang === "zsh") {
+        losses.t1(`zsh/${cmd}-flag`,
+          `${cmd} ${flagM[1]} flag dropped; newline/escape mode is not modelled`);
+        rest = rest.slice(flagM[0].length);
+      }
+      const words = shellWords(rest).flatMap((w) => {
+        if (lang !== "zsh") return [w];
+        const ex = braceExpand(w);
+        if (ex) losses.t1("zsh/brace-expansion",
+          `${w} expanded to ${ex.length} words`);
+        return ex ?? [w];
+      });
+      let args = /^\(.*\)$/.test(rest) && lang !== "zsh"
         ? [parseShellExpr(rest, lang, losses)]
         : words.length
           ? words.map((w) => shellArg(w, lang, losses)) : [];
+      if (cmd === "printf" && args[0]?.kind === "string") {
+        // printf "%s=%d\n" name 5 -> interp; %% literal, trailing \n dropped
+        const fmt = args[0].value;
+        const specs = [...fmt.matchAll(/%([sdif%])/g)]
+          .filter((x) => x[1] !== "%");
+        if (specs.length === args.length - 1) {
+          const parts: (string | Expr)[] = [];
+          let last = 0, ai = 1;
+          for (const sm of fmt.matchAll(/%([sdif%])/g)) {
+            if (sm.index! > last) parts.push(fmt.slice(last, sm.index));
+            if (sm[1] === "%") parts.push("%");
+            else parts.push(args[ai++]!);
+            last = sm.index! + sm[0].length;
+          }
+          const tail = fmt.slice(last).replace(/\\n$/, "");
+          if (tail) parts.push(tail);
+          losses.t1(`${lang}/printf-format`,
+            "printf format lowered to string interpolation");
+          args = [{ kind: "interp", parts }];
+        } else
+          losses.t1(`${lang}/printf-format`,
+            "printf format/argument count mismatch; format kept as an argument");
+      }
       return { kind: "expr", expr: { kind: "call",
         callee: { kind: "name", name: "print" }, args } };
     } catch (e) {
@@ -3645,7 +3866,13 @@ function shellStmt(line: string, lang: ShellLang, known: Set<string>,
     try {
       return { kind: "expr", expr: { kind: "call",
         callee: { kind: "name", name: words[0]!.replace(/-/g, "_") },
-        args: words.slice(1).map((w) => shellArg(w, lang, losses)) } };
+        args: words.slice(1).flatMap((w) => {
+          if (lang !== "zsh") return [shellArg(w, lang, losses)];
+          const ex = braceExpand(w);
+          if (ex) losses.t1("zsh/brace-expansion",
+            `${w} expanded to ${ex.length} words`);
+          return (ex ?? [w]).map((x) => shellArg(x, lang, losses));
+        }) } };
     } catch (e) {
       return native("param-expansion", (e as Error).message);
     }
@@ -3660,9 +3887,117 @@ function shellStmt(line: string, lang: ShellLang, known: Set<string>,
       `statement outside the ${lang} subset: ${t.slice(0, 60)}`);
   }
 }
+/** Split on top-level `|` (not ||, not inside quotes/brackets/closures). */
+function splitShellPipeline(tIn: string): string[] | null {
+  let t = tIn.trim();
+  // unwrap one balanced outer paren pair: ($xs | length)
+  if (t.startsWith("(") && t.endsWith(")")) {
+    let depth = 0, wraps = true;
+    for (let i = 0; i < t.length; i++) {
+      if (t[i] === "(") depth++;
+      else if (t[i] === ")") { depth--; if (!depth && i < t.length - 1) wraps = false; }
+    }
+    if (wraps && !depth) t = t.slice(1, -1).trim();
+  }
+  const blank = shellBlank(t);
+  const parts: string[] = [];
+  let depth = 0, last = 0;
+  for (let i = 0; i < t.length; i++) {
+    const c = blank[i]!;
+    if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) depth--;
+    else if (c === "|" && depth === 0 && blank[i + 1] !== "|" &&
+        blank[i - 1] !== "|") {
+      parts.push(t.slice(last, i)); last = i + 1;
+    }
+  }
+  if (!parts.length) return null;
+  parts.push(t.slice(last));
+  return parts.map((x) => x.trim().replace(/^\((.*)\)$/s, "$1").trim());
+}
 function parseShellValue(text: string, lang: ShellLang,
   losses?: Losses): Expr {
   const t = text.trim();
+  // nushell if-expression: if $x > 1 { 10 } else { 20 } -> ternary
+  if (lang === "nushell") {
+    const ifM = /^\(?\s*if\s+(.+?)\s*\{\s*(.+?)\s*\}\s*else\s*\{\s*(.+?)\s*\}\)?$/.exec(t);
+    if (ifM)
+      return { kind: "ternary",
+        cond: parseShellExpr(ifM[1]!, lang, losses),
+        then: parseShellValue(ifM[2]!, lang, losses),
+        else: parseShellValue(ifM[3]!, lang, losses) };
+    // pipeline value stages: ($xs | length), "hi" | str upcase, ...
+    const pipe = splitShellPipeline(t);
+    if (pipe && pipe.length > 1) {
+      let v = parseShellValue(pipe[0]!, lang, losses);
+      for (const stage of pipe.slice(1)) {
+        const st = stage.trim();
+        const member = (name: string, args: Expr[] = []): Expr =>
+          ({ kind: "call",
+            callee: { kind: "member", object: v, name }, args });
+        if (st === "length") v = { kind: "call",
+          callee: { kind: "name", name: "len" }, args: [v] };
+        else if (st === "str upcase") v = member("upper");
+        else if (st === "str downcase") v = member("lower");
+        else if (st === "str trim") v = member("trim");
+        else if (st === "str length") v = { kind: "call",
+          callee: { kind: "name", name: "len" }, args: [v] };
+        else if (st === "reverse") v = member("reverse");
+        else if (st === "sort") v = member("sort");
+        else if (st === "uniq") v = member("unique");
+        else if (st === "first") v = { kind: "index", object: v,
+          index: { kind: "int", value: 0 } };
+        else if (st === "last") v = { kind: "index", object: v,
+          index: { kind: "binary", op: "-",
+            left: { kind: "call", callee: { kind: "name", name: "len" },
+              args: [v] }, right: { kind: "int", value: 1 } } };
+        else if (/^str join\b/.test(st)) {
+          const sep = st.replace(/^str join\s*/, "").trim();
+          v = member("join", [sep ? shellArg(sep, lang, losses)
+            : { kind: "string", value: "" }]);
+        } else if (/^split row\b/.test(st)) {
+          const sep = st.replace(/^split row\s*/, "").trim();
+          v = member("split", [sep ? shellArg(sep, lang, losses)
+            : { kind: "string", value: "\n" }]);
+        } else if (/^where\s+\{\|(\w+)\|\s*(.+?)\s*\}$/.test(st)) {
+          const wm = /^where\s+\{\|(\w+)\|\s*(.+?)\s*\}$/.exec(st)!;
+          v = member("filter", [{ kind: "lambda",
+            params: [{ name: wm[1]! }],
+            body: parseShellExpr(wm[2]!, lang, losses) }]);
+        } else if (/^each\s+\{\|(\w+)\|\s*(.+?)\s*\}$/.test(st)) {
+          const em = /^each\s+\{\|(\w+)\|\s*(.+?)\s*\}$/.exec(st)!;
+          v = member("map", [{ kind: "lambda",
+            params: [{ name: em[1]! }],
+            body: parseShellValue(em[2]!, lang, losses) }]);
+        } else
+          throw new Error(`pipeline: stage "${st}" is native-only in this subset`);
+        losses?.t1("nushell/pipeline-stage",
+          `pipeline stage "${st}" lowered to a method/len call`);
+      }
+      return v;
+    }
+  }
+  // xonsh list comprehension [i * 2 for i in xs if i > 0] -> map/filter
+  if (lang === "xonsh") {
+    const compM = /^\[\s*(.+?)\s+for\s+(\w+)\s+in\s+(.+?)(?:\s+if\s+(.+?))?\]$/.exec(t);
+    if (compM) {
+      losses?.t1("xonsh/list-comprehension",
+        "list comprehension lowered to map/filter");
+      let iter = parseShellValue(compM[3]!, lang, losses);
+      if (compM[4])
+        iter = { kind: "call",
+          callee: { kind: "member", object: iter, name: "filter" },
+          args: [{ kind: "lambda", params: [{ name: compM[2]! }],
+            body: parseShellExpr(compM[4], lang, losses) }] };
+      return { kind: "call",
+        callee: { kind: "member", object: iter, name: "map" },
+        args: [{ kind: "lambda", params: [{ name: compM[2]! }],
+          body: parseShellExpr(compM[1]!, lang, losses) }] };
+    }
+    const dictM = /^\{\s*(.+?)\s*:\s*(.+?)\s+for\s+(\w+)\s+in\s+(.+?)\}$/.exec(t);
+    if (dictM)
+      throw new Error("dict-comprehension: native-only in this subset");
+  }
   if (/^\(.*\)$/.test(t) && lang === "zsh") {
     const inner = t.slice(1, -1).trim();
     return { kind: "array",
@@ -3809,8 +4144,10 @@ function liftZsh(src: string, losses: Losses): Decl[] {
           out.push({ kind: "if", cond, then, else: els });
           continue;
         }
-        if (ls[i]?.trim() === "else") {
+        if (/^else\b/.test(ls[i]?.trim() ?? "")) {
+          const rest = ls[i]!.trim().replace(/^else\s*/, "");
           i++;
+          if (rest) ls.splice(i, 0, rest);
           els = block(new Set(known), ["fi"]);
         }
         if (ls[i]?.trim() === "fi") i++;
@@ -4516,7 +4853,7 @@ function liftXonsh(src: string, losses: Losses): Decl[] {
       if ((m = /^(if|elif)\s+(.+):$/.exec(t))) {
         i++;
         let cond: Expr;
-        try { cond = parseShellExpr(m[2]!); }
+        try { cond = parseShellExpr(m[2]!, "xonsh", losses); }
         catch {
           losses.t2("xonsh/condition", `condition outside subset: ${m[2]}`);
           cond = { kind: "bool", value: true };
@@ -4541,7 +4878,7 @@ function liftXonsh(src: string, losses: Losses): Decl[] {
       if ((m = /^for\s+(\w+)\s+in\s+(.+):$/.exec(t))) {
         i++;
         let iter: Expr;
-        try { iter = parseShellExpr(m[2]!); }
+        try { iter = parseShellExpr(m[2]!, "xonsh", losses); }
         catch { iter = { kind: "name", name: m[2]!.trim() }; }
         const inner = parseBlock(i, ind + 1, new Set([...known, m[1]!]));
         i = inner.next;
@@ -4551,7 +4888,7 @@ function liftXonsh(src: string, losses: Losses): Decl[] {
       if ((m = /^while\s+(.+):$/.exec(t))) {
         i++;
         let cond: Expr;
-        try { cond = parseShellExpr(m[1]!); }
+        try { cond = parseShellExpr(m[1]!, "xonsh", losses); }
         catch {
           losses.t2("xonsh/condition", `condition outside subset: ${m[1]}`);
           cond = { kind: "bool", value: true };
