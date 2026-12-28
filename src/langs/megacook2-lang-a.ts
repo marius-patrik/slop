@@ -88,10 +88,14 @@ function canonicalForRange(decls: Decl[]): Decl[] {
       if (st.kind === "forC" && st.cond?.kind === "binary" &&
           (st.cond.op === "<" || st.cond.op === "<=") &&
           st.cond.left.kind === "name" &&
-          st.step?.kind === "expr" && st.step.expr.kind === "binary" &&
-          st.step.expr.op === "+=" && st.step.expr.left.kind === "name" &&
-          st.step.expr.left.name === st.cond.left.name &&
-          st.step.expr.right.kind === "int" && st.step.expr.right.value === 1 &&
+          ((st.step?.kind === "assign" && st.step.op === "+=" &&
+            st.step.target.kind === "name" &&
+            st.step.target.name === st.cond.left.name &&
+            st.step.value.kind === "int" && st.step.value.value === 1) ||
+           (st.step?.kind === "expr" && st.step.expr.kind === "binary" &&
+            st.step.expr.op === "+=" && st.step.expr.left.kind === "name" &&
+            st.step.expr.left.name === st.cond.left.name &&
+            st.step.expr.right.kind === "int" && st.step.expr.right.value === 1)) &&
           ((st.init?.kind === "let" && st.init.init && st.init.name === st.cond.left.name) ||
            (st.init?.kind === "assign" && st.init.op === "=" &&
             st.init.target.kind === "name" && st.init.target.name === st.cond.left.name))) {

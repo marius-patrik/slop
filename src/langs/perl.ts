@@ -745,7 +745,10 @@ function expr(e: Expr, ctx: Ctx): string {
         ctx.losses.t1("perl/floordiv", "// floor division lowered to int(a / b) (truncates toward zero)");
         return `int((${self(e.left)}) / (${self(e.right)}))`;
       }
-      const op = e.op === "??" ? "//" : e.op;
+      if (e.op === ">>>") return `((((${self(e.left)} % 4294967296) + 4294967296) % 4294967296) >> (${self(e.right)} % 32))`;
+      if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+      if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
+      const op = e.op === "??" ? "//" : e.op === "mod" ? "%" : e.op === ":=" ? "=" : e.op;
       return `(${self(e.left)} ${op} ${self(e.right)})`;
     }
     case "unary": return e.op === "!" ? `(!${self(e.expr)})` : `${e.op}${self(e.expr)}`;
@@ -776,6 +779,16 @@ function expr(e: Expr, ctx: Ctx): string {
               ? `(${args[0]} =~ /${pat.replace(/\//g, "\\/")}/)`
               : `(${args[0]} =~ ${args[1]})`;
           }
+          case "__at": return `${args[0]}->[${args[1]}]`;
+          case "__get": return `${args[0]}->{${args[1]}}`;
+          case "__has": return `exists ${args[0]}->{${args[1]}}`;
+          case "__repeat":
+            ctx.losses.t1("perl/repeat", "sequence repetition emitted as x; array receivers differ");
+            return `(${args[0]} x ${args[1]})`;
+          case "__append": return `[@{${args[0]}}, ${args.slice(1).join(", ")}]`;
+          case "__arrayOf": return `[(${args[1]}) x ${args[0]}]`;
+          case "__chars": return `[split //, ${args[0]}]`;
+          case "__truncDiv": return `int((${args[0]}) / (${args[1]}))`;
           case "range": {
             const [a, b] = e.args;
             if (a && b) return `[(${self(a)}) .. ((${self(b)}) - 1)]`;
@@ -789,7 +802,11 @@ function expr(e: Expr, ctx: Ctx): string {
             return `$${e.callee.name}->(${args.join(", ")})`;
         }
       }
-      if (e.callee.kind === "member" && e.callee.name === "replace" &&
+      if (e.callee.kind === "member" && e.callee.name === "sortNumeric")
+        return `do { my $__a = ${self(e.callee.object)}; @$__a = sort { $a <=> $b } @$__a; undef }`;
+      if (e.callee.kind === "member" && e.callee.name === "appendVoid")
+        return `do { push @{${self(e.callee.object)}}, ${args.join(", ")}; undef }`;
+      if (e.callee.kind === "member" && (e.callee.name === "replace" || e.callee.name === "replaceAll") &&
           e.args[0]?.kind === "string" && e.args[1]?.kind === "string") {
         const oldPat = e.args[0].value.replace(/\//g, "\\/");
         const newPat = e.args[1].value.replace(/\//g, "\\/");

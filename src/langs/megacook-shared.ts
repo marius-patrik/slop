@@ -8,7 +8,7 @@ import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
-import { exprStr, indent, stmtStr, type StmtOpts } from "../emit";
+import { exprStr, incdecAssign, indent, stmtStr, type StmtOpts } from "../emit";
 
 export { indent, T };
 export type Once = (tier: "T1" | "T2", construct: string, message: string) => void;
@@ -747,7 +747,7 @@ export class BraceParser {
         : [{ kind: "assign", target: e, op: "=", value }];
     }
     p.match(";");
-    return [{ kind: "expr", expr: e }];
+    return [incdecAssign(e) ?? { kind: "expr", expr: e }];
   }
 }
 // ------------------------------------------------- nested decl lowering

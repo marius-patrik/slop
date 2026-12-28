@@ -170,7 +170,7 @@ function decodeEscape(src: string, i: number, python: boolean): [string, number]
   return python ? ["\\" + n, 2] : [n, 2];
 }
 
-const PUNCTS = ["===", "!==", "...", "**=", "//=", "??=", "||=", "&&=", "<<=", ">>=",
+const PUNCTS = [">>>=", ">>>", "===", "!==", "...", "**=", "//=", "??=", "||=", "&&=", "<<=", ">>=",
   "&=", "|=", "^=", "?->", "->", "=>", "==", "!=", "<=", ">=", "&&", "||",
   "+=", "-=", "*=", "/=", "%=", "++", "--", "**", "//", "::", "..=", "..", "?.", "??", ":=",
   "<<", ">>", "(", ")", "{", "}", "[", "]", ";", ",", ":", ".", "?", "+", "-", "*", "/", "%",
@@ -594,9 +594,37 @@ export class Parser {
     }
     return out!;
   }
-  parseShift() { return this.bitwise ? this.bin(() => this.parseAdd(), ["<<", ">>"]) : this.parseAdd(); }
+  parseShift() { return this.bitwise ? this.bin(() => this.parseAdd(), ["<<", ">>", ">>>"]) : this.parseAdd(); }
   parseAdd() { return this.bin(() => this.parseMul(), ["+", "-"]); }
-  parseMul() { return this.bin(() => this.parsePow(), ["*", "/", "%", "//"]); }
+  parseMul(): Expr {
+    let l = this.parsePow();
+    for (;;) {
+      const ahead = this.peekPastComments();
+      if (["*", "/", "%", "//"].includes(this.opMap[ahead] ?? ahead)) this.skipComments();
+      const raw = this.peek().value;
+      const op = this.opMap[raw] ?? raw;
+      if (!["*", "/", "%", "//"].includes(op) || this.peek().kind === "eof") return l;
+      if (!["*", "/", "%", "//"].includes(raw) && !(raw in this.opMap)) return l;
+      this.next();
+      const r = this.parsePow();
+      if (["python", "ruby", "lua", "perl"].includes(this.lang) && op === "%") {
+        // % is floored modulo in Python/Ruby/Lua/Perl, not the
+        // truncating remainder: -7 % 3 == 2 there, -1 in TS/Rust/Go/Java.
+        // Canonical "mod".
+        l = { kind: "binary", op: "mod", left: l, right: r };
+      } else if (["python", "ruby"].includes(this.lang) && op === "*" &&
+          ((l.kind === "string" || l.kind === "array") ||
+           (r.kind === "string" || r.kind === "array"))) {
+        // Sequence repetition: 'ab' * 3 / [0] * n / n * 'ab'. Numeric
+        // multiplication of a string/array literal is repetition in
+        // Python and NaN/error elsewhere — never emit a bare *.
+        const seq = l.kind === "string" || l.kind === "array" ? l : r;
+        const count = seq === l ? r : l;
+        l = { kind: "call", callee: { kind: "name", name: "__repeat" },
+          args: [seq, count] };
+      } else l = { kind: "binary", op, left: l, right: r };
+    }
+  }
   parsePow(): Expr {
     // ** binds tighter than a leading unary on its left (Python -2**2 is
     // -(2**2); JS forbids the unparenthesised form outright), while the
@@ -665,7 +693,18 @@ export class Parser {
     }
     if (t.value === "++" || t.value === "--") {
       this.next();
-      return { kind: "binary", op: t.value === "++" ? "+=" : "-=", left: this.parseUnary(), right: { kind: "int", value: 1 } };
+      const target = this.parseUnary();
+      const delta: Expr = { kind: "binary", op: t.value === "++" ? "+" : "-",
+        left: target, right: { kind: "int", value: 1 } };
+      // ++x on a name is a walrus assignment expression: exact in
+      // Python ((x := x + 1)) and TS ((x = x + 1)), unlike a nested
+      // += which Python cannot parse. Member/index targets keep +=
+      // (statement position is exact; nested use is reported).
+      if (target.kind === "name")
+        return { kind: "binary", op: ":=", left: target, right: delta };
+      // member/index: canonical pre++/pre-- (new value)
+      return { kind: "binary", op: t.value === "++" ? "pre++" : "pre--",
+        left: target, right: { kind: "int", value: 1 } };
     }
     return this.parsePostfix();
   }
@@ -831,10 +870,28 @@ export class Parser {
             ? { kind: "new", callee: e, args: link.args }
             : { kind: "call", callee: e, args: link.args };
         else if (link.kind === "member") e = { kind: "member", object: e, name: link.name, optional: link.optional };
-        else if (link.kind === "index") e = { kind: "index", object: e, index: link.index };
+        else if (link.kind === "index")
+          // Python/Ruby negative index counts from the end (xs[-1] is
+          // the last element, not a "-1" property): canonical __at.
+          e = ["python", "ruby"].includes(this.lang) && link.index.kind === "unary" && link.index.op === "-"
+            ? { kind: "call", callee: { kind: "name", name: "__at" }, args: [e, link.index] }
+            : { kind: "index", object: e, index: link.index };
         else if (link.kind === "slice")
           e = { kind: "call", callee: { kind: "name", name: "slice" }, args: [e, ...link.rest] };
-        else e = { kind: "binary", op: link.op === "++" ? "+=" : "-=", left: e, right: { kind: "int", value: 1 } };
+        else if (e.kind === "name") {
+          // x++ yields the OLD value: (x := x + 1) - 1. The previous
+          // += form was invalid Python nested and yielded the new
+          // value everywhere.
+          const delta: Expr = { kind: "binary", op: link.op === "++" ? "+" : "-",
+            left: e, right: { kind: "int", value: 1 } };
+          e = { kind: "binary", op: link.op === "++" ? "-" : "+",
+            left: { kind: "binary", op: ":=", left: e, right: delta },
+            right: { kind: "int", value: 1 } };
+        } else {
+          // member/index: canonical post++/post-- (old value)
+          e = { kind: "binary", op: link.op === "++" ? "post++" : "post--",
+            left: e, right: { kind: "int", value: 1 } };
+        }
       }
       return e;
     };

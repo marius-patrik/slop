@@ -828,7 +828,12 @@ function expr(e: Expr, losses: Losses): string {
       if (e.op === "is") return `(${self(e.left)} == ${self(e.right)})`;
       if (e.op === "is not") return `(${self(e.left)} != ${self(e.right)})`;
       if (e.op === ":=") return `(${self(e.left)} = ${self(e.right)})`;
-      const op = e.op === "//" ? "/" : e.op;
+      if (e.op === ">>>") return `((((${self(e.left)} % 4294967296) + 4294967296) % 4294967296) >> (${self(e.right)} % 32))`;
+      if (["post++", "post--", "pre++", "pre--"].includes(e.op)) {
+        losses.t1("ruby/incdec", "++/-- lowered to +=/-= 1; old-value semantics lost");
+        return `(${self(e.left)} ${e.op.endsWith("++") ? "+=" : "-="} 1)`;
+      }
+      const op = e.op === "//" || e.op === "mod" ? (e.op === "mod" ? "%" : "/") : e.op;
       return `(${self(e.left)} ${op} ${self(e.right)})`;
     }
     case "unary": return `${e.op}${self(e.expr)}`;
@@ -848,6 +853,14 @@ function expr(e: Expr, losses: Losses): string {
           case "bool": return `(!!${args[0] ?? "nil"})`;
           case "throw": return `raise ${args[0] ?? '"error"'}`;
           case "range": return `(${args[0] ?? "0"}...${args[1] ?? "0"})`;
+          case "__at": return `${args[0]}[${args[1]}]`;
+          case "__get": return `${args[0]}[${args[1]}]`;
+          case "__has": return `${args[0]}.key?(${args[1]})`;
+          case "__repeat": return `(${args[0]} * [${args[1]}, 0].max)`;
+          case "__append": return `(${args[0]} + [${args.slice(1).join(", ")}])`;
+          case "__arrayOf": return `Array.new(${args[0]}) { ${args[1]} }`;
+          case "__chars": return `${args[0]}.chars`;
+          case "__truncDiv": return `((${args[0]} - (${args[0]}).remainder(${args[1]})) / ${args[1]})`;
           default:
             return /^[A-Z]/.test(e.callee.name)
               ? `${e.callee.name}.new(${args.join(", ")})`
@@ -896,6 +909,9 @@ function expr(e: Expr, losses: Losses): string {
           case "startsWith": return `${obj}.start_with?(${args[0]})`;
           case "endsWith": return `${obj}.end_with?(${args[0]})`;
         }
+        if (mname === "sortNumeric") return `(begin; ${obj}.sort!; nil; end)`;
+        if (mname === "appendVoid") return `(begin; ${obj}.push(${args.join(", ")}); nil; end)`;
+        if (mname === "replaceAll") return `${obj}.gsub(${args[0]}, ${args[1]})`;
         const renames: Record<string, string> = {
           upper: "upcase", lower: "downcase", trim: "strip", append: "push",
           contains: "include?", toString: "to_s",

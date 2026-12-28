@@ -82,7 +82,21 @@ function exprWith(e: Expr, h: ExprHooks): string {
     case "binary": {
       const custom = h.binFn?.(e.op, e.left, e.right, self);
       if (custom !== null && custom !== undefined) return custom;
-      return `(${self(e.left)} ${h.op?.[e.op] ?? e.op} ${self(e.right)})`;
+
+      if (e.op === "post++" || e.op === "post--") return `${self(e.left)}${e.op.slice(4)}`;
+      if (e.op === "pre++" || e.op === "pre--") return `${e.op.slice(3)}${self(e.left)}`;
+      if (e.op === "mod" && !h.op?.["mod"]) {
+        const pct = h.op?.["%"] ?? "%";
+        const a = self(e.left), b = self(e.right);
+        return `((${a} ${pct} ${b}) + ${b}) ${pct} ${b}`;
+      }
+      if (e.op === ">>>" && !h.op?.[">>>"]) {
+        const pct = h.op?.["%"] ?? "%";
+        const shr = h.op?.[">>"] ?? ">>";
+        const a = self(e.left), b = self(e.right);
+        return `((((${a} ${pct} 4294967296) + 4294967296) ${pct} 4294967296) ${shr} (${b} ${pct} 32))`;
+      }
+      return `(${self(e.left)} ${h.op?.[e.op] ?? (e.op === ":=" ? "=" : e.op)} ${self(e.right)})`;
     }
     case "unary": return `${h.op?.[e.op] ?? e.op}${self(e.expr)}`;
     case "call": {
