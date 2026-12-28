@@ -459,7 +459,7 @@ test("app: default registry + localStorage adapter boot on wasm", async () => {
     const c = container as unknown as Element;
     await waitFor(() => c.textContent?.includes("persistence:") ?? false, "default boot");
     expect(c.textContent).toContain("persistence: localStorage");
-    expect(c.textContent).toContain("registry: 1 component · 1 instance");
+    expect(c.textContent).toContain("registry: 4 components · 1 instance");
     await click(instanceLinks(c)[0]!);
     expect(c.querySelector(".badge[data-host]")?.textContent).toContain("wasm (Rust)");
     await click(c.querySelector('[data-action="increment"]')!);
@@ -475,3 +475,12 @@ test("app: default registry + localStorage adapter boot on wasm", async () => {
     win.location.hash = "#/";
   }
 }, 30_000);
+
+test("default registry: counter (wasm) + todo/notes/timer (named ts-fallback)", async () => {
+  const { createDefaultRegistry } = await import("../src/App.tsx");
+  const reg = createDefaultRegistry();
+  expect(reg.ids()).toEqual(["counter", "todo", "notes", "timer"]);
+  expect(reg.get("counter").loadWasm).toBeDefined();
+  expect(reg.get("todo").loadWasm).toBeUndefined();
+  expect(Object.keys(reg.get("timer").def.actions)).toContain("start");
+});

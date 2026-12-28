@@ -1,5 +1,5 @@
-// Codegen: schema -> Rust. NOTE: enum-aware canonical codegen lives in
-// codegen/signatures.ts (genRustCrateWithEnums) — use that; this module
+// Codegen: schema -> Rust. NOTE: enum-default canonical codegen lives in
+// codegen/signatures.ts (genRustCrate; genRustCrateWithEnums is its alias) — use that; this module
 // remains for Cargo.toml shape + back-compat (enums map to String here). The Rust fn signatures are GENERATED from the
 // same declaration that gives TS types + JSON Schema, so the three can
 // never drift (v1: hand-written in three places, already drifting).
