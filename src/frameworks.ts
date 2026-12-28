@@ -119,6 +119,10 @@ export function applyAliasMap(
     .map((d) => (d as { name: string }).name));
 
   const renames = new Map<string, AliasRename>();
+  // Identity names actually exercised (auth -> auth): alone they are
+  // silent, but combined with another name renaming onto them
+  // (getServerSession -> auth) two bindings collapse into one.
+  const exercisedIdentity = new Set<string>();
   const unmapped = new Set<string>();
   const shadowed = new Set<string>();
   const collisions = new Set<string>();
@@ -141,7 +145,7 @@ export function applyAliasMap(
       const key = parts.slice(0, k).join(".");
       const target = map[key];
       if (target === undefined) continue;
-      if (target === key) return null; // identity: declared same-name
+      if (target === key) { exercisedIdentity.add(key); return null; } // identity: declared same-name
       if (k === 1 && bound.has(parts[0]!)) {
         if (imported.has(parts[0]!)) shadowed.add(parts[0]!);
         return null;
@@ -155,6 +159,7 @@ export function applyAliasMap(
   function renameImportName(name: string): string {
     const target = effective[name];
     if (target && !target.includes(".")) {
+      if (target === name) exercisedIdentity.add(name);
       record(name, target);
       if (target !== name && topBound.has(target)) collisions.add(target);
       return target;
@@ -178,6 +183,7 @@ export function applyAliasMap(
         if (typeof o.alias === "string") {
           const target = effective[o.alias];
           if (target && !target.includes(".")) {
+            if (target === o.alias) exercisedIdentity.add(o.alias);
             record(o.alias, target);
             if (target !== o.alias && topBound.has(target)) collisions.add(target);
             out.alias = target;
@@ -214,6 +220,7 @@ export function applyAliasMap(
       case "named": { // named type reference
         const target = effective[o.name as string];
         if (target && !target.includes(".") && !bound.has(o.name as string)) {
+          if (target === o.name) exercisedIdentity.add(o.name as string);
           record(o.name as string, target);
           return { ...o, name: target, args: o.args ? walk(o.args) : o.args };
         }
@@ -252,6 +259,10 @@ export function applyAliasMap(
   for (const r of renames.values()) {
     const froms = byTarget.get(r.to) ?? new Set<string>();
     froms.add(r.from); byTarget.set(r.to, froms);
+  }
+  for (const name of exercisedIdentity) {
+    const froms = byTarget.get(name);
+    if (froms && ![...froms].every((f) => f === name)) froms.add(name);
   }
   for (const [to, froms] of byTarget) if (froms.size > 1) collisions.add(to);
   // Orphaned default alias: import plt / import _ whose dotted uses
@@ -734,6 +745,18 @@ const memberDefs = new Map<string, Member>();
 type ConceptNotes = Record<string, string>;
 
 function defineGroup(category: string, declared: Member[], notes: ConceptNotes = {}): void {
+  // Redefining a category would silently overwrite FRAMEWORK_GROUPS and
+  // re-derive only the new subset's pairs over the old ones; a member
+  // listed twice in one category would derive a self-pair. Both are
+  // table-authoring errors: fail at load, not in output.
+  if (FRAMEWORK_GROUPS[category])
+    throw new Error(`framework category "${category}" already defined; add members to its existing table`);
+  const seen = new Set<string>();
+  for (const m of declared) {
+    if (seen.has(m.name))
+      throw new Error(`framework category "${category}": member "${m.name}" listed twice`);
+    seen.add(m.name);
+  }
   FRAMEWORK_GROUPS[category] = declared.map((m) => m.name);
   // A member in two categories (cypress/playwright: testing + e2e)
   // keeps its earlier concept table; later declarations extend it.
@@ -803,6 +826,83 @@ function defineGroup(category: string, declared: Member[], notes: ConceptNotes =
       notes: { ...pairNotes, ...(hand?.notes ?? {}) },
     });
   }
+}
+
+/** One many-to-one alias collapse available in a pair: distinct source
+ *  names that all rename to the same target. Synonyms are deliberate in
+ *  the concept tables; the collapse is only a problem when one module
+ *  uses two of the sources together, which applyAliasMap reports as
+ *  fw/alias-collision. This lists every place that can happen. */
+export type FrameworkAliasCollision = {
+  pair: string;      // "react->vue"
+  target: string;    // "ref"
+  sources: string[]; // ["useRef", "useState"]
+};
+export function frameworkAliasCollisions(): FrameworkAliasCollision[] {
+  const out: FrameworkAliasCollision[] = [];
+  for (const p of listFrameworks()) {
+    if (!p.id.includes("->")) continue;
+    const byTarget = new Map<string, string[]>();
+    for (const [from, to] of Object.entries(p.aliases ?? {}))
+      byTarget.set(to, [...(byTarget.get(to) ?? []), from]);
+    for (const [target, sources] of byTarget)
+      // A lone identity entry (useId -> useId) is not a collapse; an
+      // identity name plus another name renaming onto it is.
+      if (sources.length > 1)
+        out.push({ pair: p.name, target, sources: sources.sort() });
+  }
+  return out.sort((a, b) => (a.pair < b.pair ? -1 : a.pair > b.pair ? 1
+    : a.target < b.target ? -1 : a.target > b.target ? 1 : 0));
+}
+
+/** Registry invariants, as issue strings (empty = valid). Every pair
+ *  must be import/alias/notes-bearing (a pair that renames nothing is a
+ *  fake preset), endpoints must be registered base presets, the pair's
+ *  host lang must be the target's, notes must carry their T1/T2
+ *  severity prefix, and every category member must exist exactly once
+ *  per category with all its ordered pairs derived. */
+export function validateFrameworkRegistry(): string[] {
+  const issues: string[] = [];
+  const all = listFrameworks();
+  const base = all.filter((f) => !f.id.includes("->"));
+  const pairs = all.filter((f) => f.id.includes("->"));
+  const baseNames = new Set<string>();
+  for (const b of base) {
+    if (baseNames.has(b.name.toLowerCase()))
+      issues.push(`duplicate base framework "${b.name}"`);
+    baseNames.add(b.name.toLowerCase());
+    if (b.id !== `fw/${b.name.toLowerCase()}`)
+      issues.push(`base ${b.id}: id does not match name "${b.name}"`);
+  }
+  const pairIds = new Set(pairs.map((p) => p.id));
+  for (const p of pairs) {
+    const [from, to] = p.id.slice(3).split("->");
+    if (!from || !to || from === to) issues.push(`${p.id}: malformed pair id`);
+    for (const end of [from, to])
+      if (end && !baseNames.has(end))
+        issues.push(`${p.id}: endpoint "${end}" is not a base framework`);
+    if (to && baseNames.has(to) && p.lang !== getFramework(to).lang)
+      issues.push(`${p.id}: lang ${p.lang} != target lang ${getFramework(to).lang}`);
+    if (!Object.keys(p.imports).length) issues.push(`${p.id}: no import rewrites`);
+    if (!Object.keys(p.aliases ?? {}).length) issues.push(`${p.id}: no alias renames`);
+    if (!Object.keys(p.notes ?? {}).length) issues.push(`${p.id}: no concept notes`);
+    for (const [name, note] of Object.entries(p.notes ?? {}))
+      if (!/^T[12] /.test(note))
+        issues.push(`${p.id}: note for "${name}" lacks T1/T2 prefix`);
+    for (const [fromName, toName] of Object.entries(p.aliases ?? {}))
+      if (!fromName || !toName) issues.push(`${p.id}: empty alias entry`);
+  }
+  for (const [category, members] of Object.entries(FRAMEWORK_GROUPS)) {
+    if (new Set(members).size !== members.length)
+      issues.push(`category "${category}": duplicate member`);
+    for (const m of members)
+      if (!baseNames.has(m))
+        issues.push(`category "${category}": member "${m}" is not a base framework`);
+    for (const a of members) for (const b of members)
+      if (a !== b && !pairIds.has(`fw/${a}->${b}`))
+        issues.push(`category "${category}": missing pair fw/${a}->${b}`);
+  }
+  return issues.sort();
 }
 
 // Frontend core. preact hooks live in preact/hooks, so preact has no
@@ -1303,11 +1403,42 @@ defineGroup("orm", [
     transaction: "transaction.atomic", raw: "Model.objects.raw",
     hook: "post_save", migrate: "makemigrations",
   }),
+  // Objection: knex-backed active-record-ish Model; relations are a
+  // relationMappings getter, schema lives in migrations/JSON schema.
+  M("objection", "typescript", ["objection"], {
+    base: "Model", client: "Model.knex", query: "Model.query",
+    transaction: "Model.transaction", relations: "relationMappings",
+    table: "tableName", hook: "$beforeInsert", afterHook: "$afterInsert",
+  }),
+  // Doctrine ORM (php): EntityManager + attribute/annotation mapping;
+  // flush/persist unit-of-work has no name counterpart in most ORMs.
+  M("doctrine", "php", ["Doctrine\\ORM\\EntityManager", "Doctrine\\ORM\\Mapping\\Entity"], {
+    client: "EntityManager", entity: "Entity", column: "Column",
+    pk: "Id", repository: "getRepository", query: "createQuery",
+    transaction: "em.transactional", persist: "em.persist",
+    flush: "em.flush", raw: "em.getConnection",
+  }),
+  // sqlx (rust): compile-time-checked SQL, no model layer at all;
+  // query macros and pool types are the whole surface.
+  M("sqlx", "rust", ["sqlx"], {
+    client: ["PgPool", "SqlitePool", "MySqlPool"],
+    query: "query", transaction: "pool.begin", migrate: "migrate",
+    connect: "PgPool.connect", raw: "raw_sql",
+  }),
+  // SQLModel (python): pydantic+SQLAlchemy hybrid; Field/Session/
+  // create_engine are SQLAlchemy names under a different model class.
+  M("sqlmodel", "python", ["sqlmodel"], {
+    base: "SQLModel", field: "Field", session: "Session",
+    engine: "create_engine", select: "select",
+    relationship: "Relationship", transaction: "session.begin",
+  }),
 ], {
   transaction: "T1 transaction: isolation, nesting/savepoints and rollback-on-error differ per ORM",
   hook: "T1 lifecycle hook: firing order and whether bulk operations trigger hooks differ; review side effects",
   raw: "T2 raw SQL: dialect/parameter binding differ; manual rewrite and injection review required",
   client: "T2 client/schema: schema definition and migrations are not name-translatable; manual rewrite required",
+  base: "T2 model base: active-record vs data-mapper vs declarative mapping differ fundamentally; manual rewrite required",
+  query: "T1 query builder: chaining, eager-loading and generated SQL differ per ORM",
 });
 
 // Testing. describe/it/expect names mostly coincide; mocking, fixtures
@@ -1331,12 +1462,13 @@ defineGroup("testing", [
     parametrize: "test.each",
   }),
   M("mocha", "typescript", ["mocha"], {
-    describe: "describe", test: ["it", "specify"],
+    root: "Mocha", describe: "describe", test: ["it", "specify"],
     beforeEach: "beforeEach", afterEach: "afterEach",
     beforeAll: "before", afterAll: "after",
     skip: ["it.skip", "describe.skip"], only: ["it.only", "describe.only"],
   }),
   M("pytest", "python", ["pytest"], {
+    root: "pytest",
     fixture: ["fixture", "pytest.fixture"], raises: ["raises", "pytest.raises"],
     mark: "pytest.mark", approx: "pytest.approx",
     skip: ["pytest.skip", "skip"], parametrize: "pytest.mark.parametrize",
@@ -1407,12 +1539,38 @@ defineGroup("testing", [
     mockFn: "jasmine.createSpy", spy: "spyOn", skip: "xit",
     only: "fit", clock: "jasmine.clock",
   }),
+  // Chai is assertions only (no runner): expect/assert/should styles.
+  // Against mocha/pytest only the root name maps; the runner half of
+  // those pairs stays unmapped, never faked from an assertion library.
+  M("chai", "typescript", ["chai"], {
+    root: "chai", assertion: "expect", assert: "assert",
+    should: "should", config: "chai.config", use: "chai.use",
+  }),
+  // Bun's built-in runner: jest-shaped globals from "bun:test".
+  M("buntest", "typescript", ["bun:test"], {
+    describe: "describe", test: ["test", "it"], assertion: "expect",
+    beforeEach: "beforeEach", afterEach: "afterEach",
+    beforeAll: "beforeAll", afterAll: "afterAll",
+    mockFn: "mock", spy: "spyOn", skip: "test.skip", only: "test.only",
+    parametrize: "test.each", setSystemTime: "setSystemTime",
+  }),
+  // Node's built-in runner: node:test + node:assert (assert import
+  // collapses to node:test primary). mock is an object, not a factory.
+  M("nodetest", "typescript", ["node:test", "node:assert"], {
+    describe: "describe", test: ["test", "it"],
+    beforeEach: "beforeEach", afterEach: "afterEach",
+    beforeAll: "before", afterAll: "after", mockFn: "mock.fn",
+    assertion: "assert.strictEqual", assertTrue: "assert.ok",
+    skip: "test.skip", only: "test.only",
+  }),
 ], {
   mockFn: "T1 mocking: hoisting, auto-mock and restore semantics differ; mocks must be re-reviewed",
   fixture: "T2 fixtures: setup/teardown scoping differs fundamentally; manual rewrite required",
   describe: "T1 test structure: grouping, parallelism and isolation differ per runner",
   test: "T1 test definition: async/timeout/retry semantics differ per runner",
   assertion: "T1 assertions: equality/matcher semantics differ (deep vs strict, async)",
+  root: "T2 runner/assertion split: assertion-only and runner-only libraries do not replace each other; the missing half is manual work",
+  skip: "T1 skip/only: focused-test behaviour in CI (fail-on-only) differs per runner",
 });
 defineGroup("e2e", [
   M("cypress", "", ["cypress"], {}),
@@ -1421,6 +1579,15 @@ defineGroup("e2e", [
     browser: "puppeteer", devices: "KnownDevices",
     launch: "puppeteer.launch", visit: "page.goto", get: "page.$",
     screenshot: "page.screenshot", evaluate: "page.evaluate",
+  }),
+  // Testing Library: DOM queries by role/text, no browser. It pairs
+  // here on the query concept only; render/fireEvent/waitFor have no
+  // browser-driver counterpart and stay unmapped against all three.
+  M("testinglibrary", "typescript", ["@testing-library/react", "@testing-library/dom"], {
+    render: "render", screen: "screen", get: "screen.getByText",
+    queryBy: "screen.queryByText", findBy: "screen.findByText",
+    fireEvent: "fireEvent", waitFor: "waitFor", cleanup: "cleanup",
+    act: "act", within: "within",
   }),
 ], {
   visit: "T1 e2e navigation: auto-waiting/retry semantics differ (cypress/playwright retry, puppeteer does not)",
@@ -1487,6 +1654,26 @@ defineGroup("state", [
   M("nanostores", "typescript", ["nanostores"], {
     atom: "atom", selector: "computed", effect: "onMount",
     action: "action", map: "map", deepMap: "deepMap",
+  }),
+  // Effector: store/event/effect units + sample wiring; no provider
+  // in core (effector-react's useUnit is a separate concept below).
+  M("effector", "typescript", ["effector", "effector-react"], {
+    store: "createStore", action: "createEvent", effect: "createEffect",
+    selector: "combine", sample: "sample", domain: "createDomain",
+    useStore: "useUnit", restore: "restore",
+  }),
+  // TanStack Store: framework-agnostic Store/Derived; the react
+  // binding's useStore collapses to the core primary import.
+  M("tanstackstore", "typescript", ["@tanstack/store", "@tanstack/react-store"], {
+    store: "Store", selector: "Derived", useStore: "useStore",
+    batch: "batch",
+  }),
+  // Preact Signals: signal/computed/effect/batch, fine-grained and
+  // framework-agnostic (also @preact/signals-react). Reading .value
+  // vs calling a getter is not a rename (T1 atom note).
+  M("preactsignals", "typescript", ["@preact/signals", "@preact/signals-react"], {
+    atom: "signal", selector: "computed", effect: "effect",
+    batch: "batch", untracked: "untracked",
   }),
 ], {
   store: "T1 store: update/notification granularity differs; re-render behaviour must be re-checked",
@@ -1872,12 +2059,15 @@ defineGroup("charts", [
   M("chartjs", "typescript", ["chart.js"], {
     root: "Chart", update: "chart.update", destroy: "chart.destroy",
     register: "Chart.register", resize: "chart.resize",
-    type: "ChartType",
+    type: "ChartType", line: "LineController", bar: "BarController",
+    pie: "PieController", scatter: "ScatterController",
   }),
   M("echarts", "typescript", ["echarts"], {
     root: "echarts.init", render: "chart.setOption",
     destroy: "chart.dispose", resize: "chart.resize",
     registerTheme: "echarts.registerTheme", connect: "echarts.connect",
+    line: "LineChart", bar: "BarChart", pie: "PieChart",
+    scatter: "ScatterChart",
   }),
   M("recharts", "typescript", ["recharts"], {
     root: "ResponsiveContainer", line: "LineChart", bar: "BarChart",
@@ -1906,12 +2096,43 @@ defineGroup("charts", [
   M("highcharts", "typescript", ["highcharts"], {
     root: "Highcharts.chart", update: "chart.update",
     destroy: "chart.destroy", setOptions: "Highcharts.setOptions",
-    stock: "Highcharts.stockChart",
+    stock: "Highcharts.stockChart", render: "chart.redraw",
   }),
   M("apexcharts", "typescript", ["apexcharts"], {
     root: "ApexCharts", render: "chart.render",
     destroy: "chart.destroy", update: "chart.updateOptions",
     appendData: "chart.appendData",
+  }),
+  // Victory: declarative components like recharts, Victory* prefixed.
+  M("victory", "typescript", ["victory"], {
+    root: "VictoryChart", line: "VictoryLine", bar: "VictoryBar",
+    pie: "VictoryPie", scatter: "VictoryScatter", area: "VictoryArea",
+    axis: "VictoryAxis", tooltip: "VictoryTooltip",
+    legend: "VictoryLegend", container: "VictoryContainer",
+    theme: "VictoryTheme",
+  }),
+  // Nivo: one Responsive* component per chart type, subpath packages
+  // (@nivo/line, @nivo/bar, ...) collapse to the line primary. The
+  // line component doubles as the root entrypoint name.
+  M("nivo", "typescript", ["@nivo/line", "@nivo/bar", "@nivo/pie", "@nivo/scatterplot"], {
+    root: "ResponsiveLine", bar: "ResponsiveBar", pie: "ResponsivePie",
+    scatter: "ResponsiveScatter", heatmap: "ResponsiveHeatMap",
+    theme: "useTheme",
+  }),
+  // Seaborn (python): statistical plots over matplotlib; root is the
+  // module, render/save are matplotlib's plt.* (different import).
+  M("seaborn", "python", ["seaborn"], {
+    root: ["seaborn", "sns"], line: "sns.lineplot", bar: "sns.barplot",
+    scatter: "sns.scatterplot", heatmap: "sns.heatmap",
+    histogram: "sns.histplot", box: "sns.boxplot",
+    theme: "sns.set_theme", render: "plt.show", save: "plt.savefig",
+  }),
+  // Altair (python): Vega-Lite grammar; mark_* methods on a Chart.
+  M("altair", "python", ["altair"], {
+    root: "alt.Chart", line: "chart.mark_line", bar: "chart.mark_bar",
+    scatter: "chart.mark_point", area: "chart.mark_area",
+    save: "chart.save", encode: "chart.encode",
+    transform: "chart.transform_filter",
   }),
 ], {
   root: "T2 chart root: imperative/declarative/grammar chart models differ fundamentally; manual rewrite required",
@@ -2037,18 +2258,37 @@ defineGroup("routing", [
     link: "Link", location: "useLocation", params: "useParams",
     redirect: "Redirect", match: "useRoute", searchParams: "useSearch",
   }),
+  // Angular Router: DI-provided, ActivatedRoute observables; guards
+  // and resolvers are classes/functions, not route-tree props.
+  M("angularrouter", "typescript", ["@angular/router"], {
+    provider: "provideRouter", module: "RouterModule",
+    router: "Router", routeHook: "ActivatedRoute",
+    link: "RouterLink", navLink: "RouterLinkActive",
+    outlet: "RouterOutlet", routes: "Routes",
+    guard: "CanActivateFn", resolver: "ResolveFn",
+  }),
+  // svelte-spa-router: hash routing, params/location are stores,
+  // link is an action (use:link), navigation is push/pop/replace.
+  M("svelterouter", "typescript", ["svelte-spa-router"], {
+    router: "Router", link: "link", params: "params",
+    location: "location", navigate: "push", back: "pop",
+    replace: "replace", querystring: "querystring",
+  }),
 ], {
   link: "T1 routing link: active-state, prefetch and relative-resolution semantics differ",
   params: "T1 route params: typing/validation and decoding differ per router",
   redirect: "T1 redirect: throw-vs-return and status semantics differ",
   route: "T2 route definition: file-based vs config vs JSX route trees differ fundamentally; manual rewrite required",
+  guard: "T2 route guards: guard/resolver execution, DI and redirect-on-deny models differ fundamentally; manual rewrite required",
+  navigate: "T1 navigation: history stack, scroll restoration and relative resolution differ per router",
+  outlet: "T1 outlet: nested-route rendering and context passing differ per router",
 });
 
 // Forms. useForm/field names map; validation timing, dirty/touched
 // tracking and submission models do not.
 defineGroup("forms", [
   M("reacthookform", "typescript", ["react-hook-form"], {
-    useForm: "useForm", controller: "Controller",
+    useForm: "useForm", form: "Form", controller: "Controller",
     provider: "FormProvider", fieldArray: "useFieldArray",
     watch: "useWatch", formState: "useFormState",
     register: "register", handleSubmit: "handleSubmit",
@@ -2067,6 +2307,25 @@ defineGroup("forms", [
   M("tanstackform", "typescript", ["@tanstack/react-form"], {
     useForm: "useForm", field: "form.Field", subscribe: "form.Subscribe",
     validator: "formOptions", store: "useStore",
+  }),
+  // React Final Form: Form/Field components + useForm/useField hooks
+  // over final-form's subscription model.
+  M("finalform", "typescript", ["react-final-form", "final-form"], {
+    useForm: "useForm", form: "Form", field: "Field",
+    useField: "useField", spy: "FormSpy", mutators: "arrayMutators",
+  }),
+  // Angular forms: reactive FormGroup/FormControl tree or template
+  // NgForm; validators are functions, dirty/touched are control state.
+  M("angularforms", "typescript", ["@angular/forms"], {
+    form: "FormGroup", field: "FormControl", builder: "FormBuilder",
+    validators: "Validators", formElement: "NgForm",
+    fieldArray: "FormArray", model: "NgModel",
+  }),
+  // SvelteKit Superforms: superForm over a server-validated form
+  // object; validation schema lives server-side (zod/valibot/...).
+  M("superforms", "typescript", ["sveltekit-superforms"], {
+    useForm: "superForm", form: "form", validate: "superValidate",
+    message: "message", defaults: "defaults", fieldProxy: "formFieldProxy",
   }),
 ], {
   useForm: "T1 form state: validation timing, dirty/touched and reset semantics differ",
@@ -2225,4 +2484,323 @@ defineGroup("css-in-js", [
   styled: "T1 styled: prop filtering, theme access and SSR extraction differ per library",
   css: "T2 css runtime: runtime vs zero-runtime extraction changes cascade/SSR fundamentally; manual review required",
   provider: "T1 theme provider: theme shape and token system differ",
+});
+
+// ---- MEGACOOK4: auth / i18n / animation / graphics / maps, plus
+// routing/state/forms/testing/orm/charts deepenings above ----
+// Same honesty rules: alias-level only, every rename T1, concepts with
+// no counterpart stay verbatim + fw/alias-unmapped, notes classify the
+// semantic gap T1 (bridged, review) vs T2 (manual rewrite).
+
+// Auth. Session/token models are T2 apart (cookie session vs JWT vs
+// hosted IdP vs BaaS auth); only entrypoint, session-read, sign-in/out
+// and provider names map. Every member declares a session concept so
+// no pair is alias-empty, but the rename is never equivalence: e.g.
+// passport.session (middleware) -> auth (Clerk server helper) is a
+// signpost for manual rewrite, flagged by the T2 session note.
+defineGroup("auth", [
+  M("nextauth", "typescript", ["next-auth", "next-auth/react"], {
+    factory: "NextAuth", provider: "SessionProvider",
+    sessionHook: "useSession", signIn: "signIn", signOut: "signOut",
+    session: ["getServerSession", "auth"], csrf: "getCsrfToken",
+    providers: "getProviders",
+    config: ["NextAuthOptions", "AuthOptions"],
+  }),
+  M("clerk", "typescript", ["@clerk/nextjs"], {
+    provider: "ClerkProvider", sessionHook: "useAuth",
+    userHook: "useUser", session: "auth", user: "currentUser",
+    middleware: "clerkMiddleware", signInButton: "SignInButton",
+    signOutButton: "SignOutButton", protect: "auth.protect",
+    organization: "useOrganization",
+  }),
+  M("auth0", "typescript", ["@auth0/nextjs-auth0"], {
+    provider: "UserProvider", userHook: "useUser",
+    session: "getSession", loginHandler: "handleLogin",
+    logoutHandler: "handleLogout", callbackHandler: "handleCallback",
+    accessToken: "getAccessToken", guard: "withPageAuthRequired",
+    apiGuard: "withApiAuthRequired",
+  }),
+  M("betterauth", "typescript", ["better-auth", "better-auth/react"], {
+    factory: "betterAuth", client: "createAuthClient",
+    session: "auth.api.getSession", sessionHook: "useSession",
+    signIn: "authClient.signIn", signOut: "authClient.signOut",
+    adapter: ["drizzleAdapter", "prismaAdapter"], plugin: "twoFactor",
+  }),
+  M("supabase", "typescript", ["@supabase/supabase-js"], {
+    client: "createClient", session: "supabase.auth.getSession",
+    signIn: "supabase.auth.signInWithPassword",
+    signOut: "supabase.auth.signOut", user: "supabase.auth.getUser",
+    oauth: "supabase.auth.signInWithOAuth",
+    sessionHook: "supabase.auth.onAuthStateChange",
+    resetPassword: "supabase.auth.resetPasswordForEmail",
+  }),
+  M("firebase", "typescript", ["firebase/auth", "firebase/app"], {
+    app: "initializeApp", auth: "getAuth",
+    signIn: "signInWithEmailAndPassword", signOut: "signOut",
+    sessionHook: "onAuthStateChanged", session: "auth.currentUser",
+    oauth: "signInWithPopup", oauthProvider: "GoogleAuthProvider",
+    createUser: "createUserWithEmailAndPassword",
+    resetPassword: "sendPasswordResetEmail",
+  }),
+  M("passport", "typescript", ["passport"], {
+    root: "passport", initialize: "passport.initialize",
+    session: "passport.session", authenticate: "passport.authenticate",
+    use: "passport.use", strategy: "Strategy",
+    serialize: "passport.serializeUser",
+    deserialize: "passport.deserializeUser",
+  }),
+  M("djangoauth", "python", ["django.contrib.auth"], {
+    signIn: "login", signOut: "logout", authenticate: "authenticate",
+    guard: "login_required", userModel: "get_user_model",
+    session: "request.session", user: "request.user",
+    createUser: "UserCreationForm",
+  }),
+  M("devise", "ruby", ["devise"], {
+    user: "current_user", signIn: "sign_in", signOut: "sign_out",
+    authenticate: "authenticate_user!", signedIn: "user_signed_in?",
+    session: "session", routes: "devise_for",
+  }),
+], {
+  session: "T2 session: cookie/JWT/hosted-IdP session models, expiry and revocation differ fundamentally; manual rewrite required",
+  signIn: "T1 sign-in: credential/OAuth flow, error shapes and redirect handling differ per provider",
+  signOut: "T1 sign-out: local vs federated logout and session invalidation differ",
+  provider: "T1 auth provider: context shape and loading states differ; consumers must be re-checked",
+  factory: "T2 auth config: providers, callbacks, adapter and secret handling have no name-level equivalent; manual rewrite required",
+  sessionHook: "T1 session hook: loading/unauthenticated states and refetch behaviour differ",
+  authenticate: "T1 authenticate: strategy/middleware ordering and failure handling differ",
+  middleware: "T2 auth middleware: route matching and redirect-on-deny models differ fundamentally; manual rewrite required",
+  guard: "T1 route guard: redirect target and return-url handling differ",
+  oauth: "T1 oauth: provider config, scopes and callback handling differ per library",
+  user: "T1 current user: user object shape and freshness (cached vs fetched) differ",
+});
+
+// i18n. Message format (ICU vs i18next plurals vs gettext), locale
+// negotiation and fallback chains are T2; hook/component/provider and
+// translate-function names map.
+defineGroup("i18n", [
+  M("i18next", "typescript", ["i18next"], {
+    instance: "i18next", init: "i18next.init",
+    create: "createInstance", t: "i18next.t",
+    changeLanguage: "i18next.changeLanguage", locale: "i18next.language",
+    resource: "i18next.addResourceBundle",
+  }),
+  M("reacti18next", "typescript", ["react-i18next"], {
+    hook: "useTranslation", component: "Trans",
+    provider: "I18nextProvider", init: "initReactI18next",
+    hoc: "withTranslation", instance: "getI18n",
+    changeLanguage: "i18n.changeLanguage",
+  }),
+  M("vuei18n", "typescript", ["vue-i18n"], {
+    init: "createI18n", hook: "useI18n", component: "I18nT",
+    legacy: "VueI18n",
+  }),
+  M("nextintl", "typescript", ["next-intl"], {
+    hook: "useTranslations", locale: "useLocale",
+    formatter: "useFormatter", provider: "NextIntlClientProvider",
+    messages: "useMessages", now: "useNow", timeZone: "useTimeZone",
+  }),
+  M("reactintl", "typescript", ["react-intl"], {
+    provider: "IntlProvider", hook: "useIntl",
+    component: "FormattedMessage", defineMessages: "defineMessages",
+    defineMessage: "defineMessage", create: "createIntl",
+    t: "intl.formatMessage", cache: "createIntlCache",
+    dateComponent: "FormattedDate", numberComponent: "FormattedNumber",
+  }),
+  M("lingui", "typescript", ["@lingui/react", "@lingui/core"], {
+    provider: "I18nProvider", hook: "useLingui", component: "Trans",
+    t: "t", instance: "i18n", changeLanguage: "i18n.activate",
+    load: "i18n.load", locale: "i18n.locale",
+    defineMessage: "defineMessage",
+  }),
+  M("sveltei18n", "typescript", ["svelte-i18n"], {
+    init: "init", locale: "locale", t: "t", messages: "addMessages",
+    loading: "isLoading", dateFormat: "date", numberFormat: "number",
+    timeFormat: "time",
+  }),
+], {
+  hook: "T1 i18n hook: namespace/key typing, suspense and fallback behaviour differ per library",
+  t: "T2 message format: ICU vs i18next plural/context syntax and interpolation differ fundamentally; messages must be rewritten by hand",
+  provider: "T1 i18n provider: locale/messages plumbing and SSR hydration differ",
+  init: "T2 i18n init: resource loading, fallback chains and locale detection have no name-level equivalent; manual rewrite required",
+  component: "T1 translated component: rich-text tag mapping and values interpolation differ",
+  locale: "T1 locale: negotiation, persistence and change propagation differ",
+  create: "T1 i18n instance: instance scoping and resource-store shape differ",
+  changeLanguage: "T1 language switch: async resource loading and re-render propagation differ",
+  instance: "T1 i18n instance: singleton vs scoped instance semantics differ",
+});
+
+// Animation. Declarative component (framer-motion/react-spring) vs
+// imperative timeline (gsap/anime) vs WAAPI helpers (motion) vs
+// keyframe playback (lottie): animate/spring/scroll names map,
+// easing, interruption and layout-animation models are T2.
+defineGroup("animation", [
+  M("framermotion", "typescript", ["framer-motion"], {
+    component: "motion", presence: "AnimatePresence",
+    spring: "useSpring", scroll: "useScroll", transform: "useTransform",
+    animate: "animate", controls: ["useAnimation", "useAnimationControls"],
+    inView: "useInView", reducedMotion: "useReducedMotion",
+    motionValue: "useMotionValue", layout: "LayoutGroup",
+    play: "controls.start", stop: "controls.stop",
+  }),
+  M("reactspring", "typescript", ["@react-spring/web"], {
+    component: "animated", spring: "useSpring",
+    transition: "useTransition", trail: "useTrail", chain: "useChain",
+    scroll: "useScroll", inView: "useInView",
+    reducedMotion: "useReducedMotion", play: "api.start",
+    pause: "api.pause", stop: "api.stop", config: "config",
+  }),
+  M("gsap", "typescript", ["gsap"], {
+    root: "gsap", animate: "gsap.to", from: "gsap.from",
+    timeline: "gsap.timeline", register: "gsap.registerPlugin",
+    scroll: "ScrollTrigger", ticker: "gsap.ticker", set: "gsap.set",
+    defaults: "gsap.defaults", utils: "gsap.utils",
+    context: "gsap.context", matchMedia: "gsap.matchMedia",
+  }),
+  // anime.js v3 surface (anime.*); v4 renamed these to bare
+  // animate/stagger/createTimeline — version must be checked by hand.
+  M("animejs", "typescript", ["animejs"], {
+    animate: "anime", timeline: "anime.timeline",
+    stagger: "anime.stagger", set: "anime.set", remove: "anime.remove",
+    play: "animation.play", pause: "animation.pause",
+    restart: "animation.restart", seek: "animation.seek",
+    speed: "anime.speed",
+  }),
+  M("motion", "typescript", ["motion"], {
+    animate: "animate", scroll: "scroll", inView: "inView",
+    timeline: "timeline", stagger: "stagger", hover: "hover",
+    press: "press", spring: "spring", glide: "glide",
+  }),
+  M("lottie", "typescript", ["lottie-web"], {
+    root: "lottie", animate: "lottie.loadAnimation",
+    play: "lottie.play", pause: "lottie.pause", stop: "lottie.stop",
+    destroy: "lottie.destroy", setSpeed: "lottie.setSpeed",
+    goToAndPlay: "lottie.goToAndPlay",
+  }),
+], {
+  animate: "T2 animation model: declarative vs imperative vs WAAPI vs keyframe playback differ fundamentally; manual rewrite required",
+  spring: "T1 spring: stiffness/damping/mass parameterisation and rest thresholds differ per library",
+  scroll: "T1 scroll animation: trigger points, scrubbing and pinning semantics differ",
+  component: "T1 animated component: prop/style interpolation and layout animation differ",
+  timeline: "T1 timeline: sequencing, labels and timeScale semantics differ",
+  presence: "T2 exit animation: unmount/exit coordination has no imperative equivalent; manual rewrite required",
+  play: "T1 playback control: interruption, reversal and completion callbacks differ",
+  root: "T1 animation root: global defaults and ticker/RAF ownership differ",
+  stagger: "T1 stagger: distribution, grid and easing of staggered delays differ",
+  inView: "T1 in-view trigger: threshold, once-vs-repeat and margin semantics differ",
+});
+
+// Graphics (3D + 2D canvas). Scene-graph, material/shader, asset
+// pipeline and render-loop ownership are T2; scene/group/texture/
+// camera/component names map. Konva/fabric are 2D canvas scene
+// graphs — they pair on scene/group/shape names only.
+defineGroup("graphics", [
+  M("three", "typescript", ["three"], {
+    scene: "Scene", camera: ["PerspectiveCamera", "OrthographicCamera"],
+    renderer: "WebGLRenderer", mesh: "Mesh", group: "Group",
+    vector: "Vector3", color: "Color", material: "MeshStandardMaterial",
+    geometry: "BoxGeometry", light: "DirectionalLight",
+    texture: "TextureLoader", raycaster: "Raycaster", clock: "Clock",
+    animation: "AnimationMixer", controls: "OrbitControls",
+  }),
+  M("babylon", "typescript", ["@babylonjs/core"], {
+    scene: "Scene", camera: ["FreeCamera", "ArcRotateCamera"],
+    renderer: "Engine", mesh: "Mesh", group: "TransformNode",
+    vector: "Vector3", color: "Color3", material: "StandardMaterial",
+    light: "DirectionalLight", texture: "Texture",
+    animation: "Animation", ray: "Ray",
+  }),
+  M("pixi", "typescript", ["pixi.js"], {
+    app: "Application", scene: "Container", sprite: "Sprite",
+    graphics: "Graphics", texture: "Texture", text: "Text",
+    renderer: ["Renderer", "WebGLRenderer"], ticker: "Ticker",
+    assets: "Assets", filter: "Filter",
+  }),
+  M("playcanvas", "typescript", ["playcanvas"], {
+    app: "Application", entity: "Entity", scene: "Scene",
+    vector: "Vec3", color: "Color", material: "StandardMaterial",
+    texture: "Texture", asset: "Asset", script: "createScript",
+    light: "LightComponent", camera: "CameraComponent",
+  }),
+  M("konva", "typescript", ["konva"], {
+    root: "Konva", scene: "Konva.Stage", layer: "Konva.Layer",
+    shape: "Konva.Rect", group: "Konva.Group", image: "Konva.Image",
+    text: "Konva.Text", animation: "Konva.Animation",
+    tween: "Konva.Tween", circle: "Konva.Circle", line: "Konva.Line",
+  }),
+  M("fabric", "typescript", ["fabric"], {
+    root: "fabric", scene: "fabric.Canvas", shape: "fabric.Rect",
+    group: "fabric.Group", image: "fabric.Image", text: "fabric.Text",
+    circle: "fabric.Circle", line: "fabric.Line", path: "fabric.Path",
+    activeSelection: "fabric.ActiveSelection",
+  }),
+], {
+  scene: "T2 scene graph: transform, culling, lighting and render-loop ownership differ fundamentally; manual rewrite required",
+  renderer: "T2 renderer: WebGL/WebGPU backend, context and resize handling differ fundamentally; manual rewrite required",
+  texture: "T1 texture: loading, colour space, mipmaps and disposal semantics differ",
+  animation: "T1 animation: mixer/clip vs tween vs canvas redraw models differ",
+  group: "T1 group node: transform inheritance and pivot semantics differ",
+  camera: "T1 camera: projection, controls and near/far conventions differ",
+  material: "T2 material/shader: PBR parameters and shader authoring have no name-level equivalent; manual rewrite required",
+  app: "T1 app bootstrap: canvas ownership, ticker and resize behaviour differ",
+  root: "T1 graphics root: global namespace vs module exports differ; import shape must be re-checked",
+  text: "T1 text rendering: font loading, layout and resolution scaling differ",
+});
+
+// Maps. Tile/vector basemap, style spec, projection and layer models
+// are T2 (Leaflet raster vs MapLibre/Mapbox GL vector styles vs
+// OpenLayers projections vs Google hosted); map/marker/popup names
+// map. deck.gl is a data-overlay layer system, not a basemap.
+defineGroup("maps", [
+  M("leaflet", "typescript", ["leaflet"], {
+    root: "L", map: "L.map", marker: "L.marker", popup: "L.popup",
+    tileLayer: "L.tileLayer", circle: "L.circle", polygon: "L.polygon",
+    polyline: "L.polyline", latLng: "L.latLng", control: "L.control",
+    icon: "L.icon", geojson: "L.geoJSON", layer: "L.layerGroup",
+  }),
+  M("maplibre", "typescript", ["maplibre-gl"], {
+    root: "maplibregl", map: ["maplibregl.Map", "Map"],
+    marker: ["maplibregl.Marker", "Marker"],
+    popup: ["maplibregl.Popup", "Popup"],
+    control: "maplibregl.NavigationControl",
+    lngLat: "maplibregl.LngLat", scale: "maplibregl.ScaleControl",
+    geolocate: "maplibregl.GeolocateControl",
+    attribution: "maplibregl.AttributionControl",
+  }),
+  M("mapbox", "typescript", ["mapbox-gl"], {
+    root: "mapboxgl", map: "mapboxgl.Map", marker: "mapboxgl.Marker",
+    popup: "mapboxgl.Popup", control: "mapboxgl.NavigationControl",
+    lngLat: "mapboxgl.LngLat", accessToken: "mapboxgl.accessToken",
+    scale: "mapboxgl.ScaleControl",
+    geolocate: "mapboxgl.GeolocateControl",
+  }),
+  M("openlayers", "typescript", ["ol"], {
+    map: "Map", view: "View", tileLayer: "Tile", source: "OSM",
+    feature: "Feature", popup: "Overlay", projection: "fromLonLat",
+    geojson: "GeoJSON", layer: "VectorLayer", control: "defaults",
+    icon: "Icon", style: "Style", point: "Point",
+  }),
+  M("googlemaps", "typescript", ["@googlemaps/js-api-loader"], {
+    loader: "Loader", map: "google.maps.Map",
+    marker: ["google.maps.Marker", "google.maps.marker.AdvancedMarkerElement"],
+    popup: "google.maps.InfoWindow", latLng: "google.maps.LatLng",
+    circle: "google.maps.Circle", polygon: "google.maps.Polygon",
+    polyline: "google.maps.Polyline", geocoder: "google.maps.Geocoder",
+    directions: "google.maps.DirectionsService",
+    places: "google.maps.places.PlacesService",
+  }),
+  M("deckgl", "typescript", ["@deck.gl/core", "@deck.gl/layers"], {
+    map: "Deck", layer: ["ScatterplotLayer", "GeoJsonLayer"],
+    view: "MapView", layerBase: "Layer",
+    coordinate: "COORDINATE_SYSTEM", controller: "MapController",
+  }),
+], {
+  map: "T2 basemap: tile/vector style spec, projection and layer model differ fundamentally; manual rewrite required",
+  marker: "T1 marker: DOM vs symbol-layer markers, anchoring and clustering differ",
+  popup: "T1 popup: anchoring, close behaviour and HTML sanitisation differ",
+  tileLayer: "T1 tile layer: URL template, attribution and retina handling differ",
+  layer: "T2 layer model: raster/vector/data layer composition has no name-level equivalent; manual rewrite required",
+  root: "T1 maps root: global namespace vs module exports differ; import shape must be re-checked",
+  geojson: "T1 geojson: source/layer split, styling and update semantics differ",
+  control: "T1 map control: positioning and built-in control sets differ",
+  latLng: "T1 coordinates: lat/lng argument order and projection differ per library — check every call site",
 });
