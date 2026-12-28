@@ -955,6 +955,16 @@ export const solidity = cPreset({
     [/\bselfdestruct\s*\(/, "T2", "solidity/selfdestruct", "selfdestruct has no IR equivalent"],
     [/\bmapping\s*\(/, "T1", "solidity/mapping", "mapping lifted as IR map; storage layout/gas not in IR"],
     [/\b(require|assert)\s*\(/, "T1", "solidity/require", "require/assert preserved as call; revert/rollback semantics not in IR"],
+    [/\b(receive|fallback)\s*\(/, "T2", "solidity/receive-fallback", "receive/fallback (ether entry points) have no IR equivalent"],
+    [/\bpayable\b/, "T1", "solidity/payable", "payable dropped; ether-value acceptance not in IR"],
+    [/\bimmutable\b/, "T1", "solidity/immutable", "immutable lifted as const/global; deployment-time assignment not in IR"],
+    [/^\s*type\s+\w+\s+is\s+/m, "T1", "solidity/user-defined-value-type", "user-defined value type lifted as alias; distinctness not in IR"],
+    [/\b(keccak256|sha256|ripemd160|ecrecover|blockhash)\s*\(/, "T1", "solidity/crypto-builtin", "crypto builtin preserved as call; EVM precompile semantics not in IR"],
+    [/\babi\.(encode|encodePacked|encodeWithSignature|decode)\s*\(/, "T1", "solidity/abi-encode", "abi encode/decode preserved as call; ABI layout not in IR"],
+    [/\bgasleft\s*\(/, "T2", "solidity/gasleft", "gasleft (execution metering) has no IR equivalent"],
+    [/\b(virtual|override)\b/, "T1", "solidity/virtual-override", "virtual/override dropped; dispatch not in IR"],
+    [/\bunchecked\s*\{/, "T1", "solidity/unchecked", "unchecked block lifted as block; overflow-check suppression not in IR"],
+    [/\b(create2|create)\s*\(/, "T2", "solidity/create", "contract creation (CREATE/CREATE2) has no IR equivalent"],
   ],
   caps: { lang: "solidity", string: true, float: false, map: true, powOp: true, widthNote: "IR int emitted as Solidity uint256 (checked arithmetic, wraps never); width/signedness not in IR" },
   emitTypes: { int: "uint256", float: "uint256", bool: "bool", void: "void", string: "string", any: "uint256" },
@@ -1542,6 +1552,13 @@ export const move = rPreset({
     [/\b(move_to|borrow_global|borrow_global_mut|exists|move_from)\s*[<(]/, "T2", "move/global-storage", "global storage access (resources) has no IR equivalent"],
     [/\bsigner::address_of\s*\(/, "T1", "move/signer", "signer preserved as call; authorization semantics not in IR"],
     [/\bhas\s+(key|store|copy|drop)\b/, "T1", "move/abilities", "resource abilities not in IR"],
+    [/\bspec\s+(module|fun|schema)?\s*\{/, "T2", "move/spec", "Move spec (formal verification) block is proof, native-only"],
+    [/\bpublic\s+entry\s+fun\b|\bentry\s+fun\b/, "T1", "move/entry", "entry function lifted as fn; transaction entry/ABI not in IR"],
+    [/\bfriend\b/, "T1", "move/friend", "friend declaration dropped; module trust boundary not in IR"],
+    [/\bacquires\b/, "T1", "move/acquires", "acquires annotation dropped; global-storage access set not in IR"],
+    [/\bevent::emit\s*\(/, "T2", "move/event-emit", "event emission has no IR equivalent"],
+    [/\bvector::(push_back|pop_back|borrow|length|empty|singleton)\s*\(/, "T1", "move/vector-op", "vector::* preserved as call; resource element semantics not in IR"],
+    [/\bcoin::|\baccount::/, "T2", "move/framework-account", "framework coin/account access has no IR equivalent"],
   ],
   caps: { lang: "move", float: false, widthNote: "IR int emitted as Move u64 (checked, aborts on overflow); width/signedness not in IR" },
   emitTypes: { int: "u64", float: "u64", bool: "bool", void: "()", string: "vector<u8>", any: "u64" },
@@ -1570,6 +1587,12 @@ export const cairo = rPreset({
     [/\b(get_caller_address|get_contract_address|get_block_timestamp|get_tx_info)\s*\(/, "T1", "cairo/chain-context", "chain context preserved as call; Starknet state not in IR"],
     [/#\[starknet::contract\]/, "T1", "cairo/contract", "starknet contract module; storage/ABI not in IR"],
     [/\bemit\s*\(/, "T1", "cairo/emit", "event emission preserved as call; log semantics not in IR"],
+    [/#\[(external|view)\(v0\)\]/, "T1", "cairo/entry-point", "external/view entry point lifted as fn; Starknet ABI not in IR"],
+    [/\bself\.storage\b|#\[storage\]/, "T2", "cairo/storage", "contract storage access has no IR equivalent"],
+    [/\b(pedersen|poseidon_hash_span|keccak_syscall)\s*\(/, "T1", "cairo/hash-builtin", "hash builtin preserved as call; field/hash semantics not in IR"],
+    [/\bsyscalls::|\bstarknet::syscalls\b/, "T2", "cairo/syscall", "Starknet syscall has no IR equivalent"],
+    [/^\s*(impl|trait)\s+\w+/m, "T2", "cairo/impl-trait", "impl/trait (typeclass) has no IR equivalent"],
+    [/\bmatch\s+\w+\s*\{/, "T2", "cairo/match", "match pattern matching not lifted in this subset"],
   ],
   caps: { lang: "cairo", float: false, widthNote: "IR int emitted as Cairo u64; felt252 field arithmetic/width not in IR" },
   emitTypes: { int: "u64", float: "u64", bool: "bool", void: "()", string: "felt252", any: "u64" },
@@ -1883,6 +1906,27 @@ function liftAsm(source: string, arch: Arch): { module: Module; losses: Losses }
           continue;
         }
       }
+      if (mn === "bswap" && dstName) {
+        once("T1", "x86_64/bswap", "bswap preserved as bswap() call; byte order not in IR");
+        pushInstr({ kind: "mov", dst: dstName, src: { kind: "call",
+          callee: { kind: "name", name: "bswap" }, args: [{ kind: "name", name: dstName }] } });
+        continue;
+      }
+      if ((mn === "rol" || mn === "ror") && dstName) {
+        once("T1", "x86_64/rotate", `${mn} preserved as ${mn === "rol" ? "rotl" : "rotr"}() call; rotate width not in IR`);
+        pushInstr({ kind: "mov", dst: dstName, src: { kind: "call",
+          callee: { kind: "name", name: mn === "rol" ? "rotl" : "rotr" },
+          args: [{ kind: "name", name: dstName }, operand(ops[1] ?? "1")] } });
+        continue;
+      }
+      if (mn === "xchg" && dstName && reg(ops[1] ?? "")) {
+        const other = reg(ops[1]!)!;
+        once("T1", "x86_64/xchg", "xchg lifted as swap through a temporary");
+        pushInstr({ kind: "mov", dst: "__xchg", src: { kind: "name", name: dstName } });
+        pushInstr({ kind: "mov", dst: dstName, src: { kind: "name", name: other } });
+        pushInstr({ kind: "mov", dst: other, src: { kind: "name", name: "__xchg" } });
+        continue;
+      }
       if (mn === "call") {
         if (/^[A-Za-z_.$][\w.$]*$/.test(ops[0]!)) pushInstr({ kind: "call", callee: ops[0]! });
         else native(line, "x86_64/indirect-call", "indirect call has no IR equivalent");
@@ -1974,6 +2018,32 @@ function liftAsm(source: string, arch: Arch): { module: Module; losses: Losses }
     if (mn === "csel" && dstName) {
       const cond = ops[3]!.trim().toLowerCase();
       if (cond in COND_OP) { pushInstr({ kind: "csel", cond, dst: dstName, a: operand(ops[1]!), b: operand(ops[2]!) }); continue; }
+    }
+    if ((mn === "csinc" || mn === "csneg" || mn === "csinv") && dstName) {
+      const cond = ops[3]!.trim().toLowerCase();
+      if (cond in COND_OP) {
+        const b0 = operand(ops[2]!);
+        const b: Expr = mn === "csinc"
+          ? { kind: "binary", op: "+", left: b0, right: { kind: "int", value: 1 } }
+          : { kind: "unary", op: mn === "csneg" ? "-" : "~", expr: b0 };
+        once("T1", `arm64/${mn}`, `${mn} lifted as conditional select with ${mn === "csinc" ? "increment" : mn === "csneg" ? "negate" : "invert"} on the false arm`);
+        pushInstr({ kind: "csel", cond, dst: dstName, a: operand(ops[1]!), b });
+        continue;
+      }
+    }
+    if ((mn === "ror" || mn === "rev" || mn === "clz" || mn === "rbit") && dstName) {
+      const fn = { ror: "rotr", rev: "bswap", clz: "clz", rbit: "bit_reverse" }[mn]!;
+      once("T1", `arm64/${mn}`, `${mn} preserved as ${fn}() call; width/bit semantics not in IR`);
+      pushInstr({ kind: "mov", dst: dstName, src: { kind: "call",
+        callee: { kind: "name", name: fn },
+        args: mn === "ror" ? [operand(ops[1]!), operand(ops[2]!)] : [operand(ops[1]!)] } });
+      continue;
+    }
+    if ((mn === "ubfx" || mn === "sbfx" || mn === "bfi" || mn === "bfxil") && dstName) {
+      once("T1", `arm64/${mn}`, `${mn} bitfield op preserved as ${mn}() call; bit positions not in IR`);
+      pushInstr({ kind: "mov", dst: dstName, src: { kind: "call",
+        callee: { kind: "name", name: mn }, args: ops.slice(1).map((o) => operand(o)) } });
+      continue;
     }
     if (mn === "cset" && dstName) {
       const cond = ops[1]!.trim().toLowerCase();
@@ -2982,8 +3052,13 @@ function liftWat(source: string): { module: Module; losses: Losses } {
       continue;
     }
     if (head === "memory") {
-      once("T1", "wat/linear-memory", "linear memory declared; load/store are T2, memory itself not in IR");
-      decls.push({ kind: "native", source: `(memory ${f.slice(1).map(String).join(" ")})`, lang: "wat" });
+      // Linear memory bridges to an IR array named `memory`: load/store
+      // become memory[addr] index/assign (byte addressing + access width
+      // are T1, reported at each access). Page count is not in IR.
+      once("T1", "wat/linear-memory",
+        "linear memory lifted as IR array `memory`; page count/limits not in IR");
+      decls.push({ kind: "const", name: "memory", type: T.array(T.int),
+        value: { kind: "array", items: [] }, exported: true });
       continue;
     }
     if (head === "type") {
@@ -3172,7 +3247,30 @@ function watSeq(items: Sexpr[], ctx: WatCtx): { stmts: Stmt[]; stack: Expr[] } {
         stmts.push({ kind: "native", source: "unreachable", lang: "wat" });
         return;
       default: {
-        if (/^(i32|i64|f32|f64)\.(load|store)/.test(op) || op.startsWith("memory.") ||
+        if (/^(i32|i64|f32|f64)\.load/.test(op)) {
+          const addr = pop();
+          once("T1", "wat/memory-index",
+            `${op} lifted as memory[addr]; byte addressing/access width/sign-extension not in IR`);
+          stack.push({ kind: "index", object: { kind: "name", name: "memory" }, index: addr });
+          return;
+        }
+        if (/^(i32|i64|f32|f64)\.store/.test(op)) {
+          const v = pop(), addr = pop();
+          once("T1", "wat/memory-index",
+            `${op} lifted as memory[addr] = v; byte addressing/access width not in IR`);
+          stmts.push({ kind: "assign",
+            target: { kind: "index", object: { kind: "name", name: "memory" }, index: addr },
+            op: "=", value: v });
+          return;
+        }
+        if (op === "memory.size" || op === "memory.grow") {
+          once("T1", "wat/memory-size",
+            `${op} preserved as ${op.replace(".", "_")}() call; page semantics not in IR`);
+          stack.push({ kind: "call", callee: { kind: "name", name: op.replace(".", "_") },
+            args: op === "memory.grow" ? [pop()] : [] });
+          return;
+        }
+        if (op.startsWith("memory.") ||
             op.includes("atomic") || ty === "v128" || op.startsWith("ref.") ||
             op === "call_indirect" || op === "return_call") {
           once("T2", "wat/memory", `${op} (linear memory/table/SIMD) has no IR equivalent`);
@@ -3339,8 +3437,11 @@ function emitWat(module: Module): { code: string; losses: Losses } {
         unknownCalls.set(callee.name, Math.max(unknownCalls.get(callee.name) ?? 0,
           (o.args as Expr[]).length));
     }
-    if (o.kind === "array" || o.kind === "member" || o.kind === "index")
+    if ((o.kind === "array" && Array.isArray(o.items) && (o.items as unknown[]).length > 0) || o.kind === "member" ||
+        (o.kind === "index" && (o.object as Expr).kind !== "name"))
       once("T2", "wat/memory-access", "array/member/index needs linear memory layout, not synthesized");
+    if (o.kind === "index" && (o.object as { name?: string }).name === "memory")
+      once("T1", "wat/memory-index", "memory[addr] emitted as i32.load; access width not in IR");
   });
 
   const out: string[] = ["(module"];
@@ -3356,6 +3457,11 @@ function emitWat(module: Module): { code: string; losses: Losses } {
         out.push(`  (import "slop" "${d.source.split(".").pop()}" (func $${d.names?.[0] ?? d.source.split(".").pop()}))`);
         break;
       case "const": {
+        if (d.name === "memory" && d.value.kind === "array") {
+          once("T1", "wat/linear-memory", "IR array `memory` emitted as 1-page linear memory");
+          out.push(`  (memory (export "memory") 1)`);
+          break;
+        }
         const isFloat = d.type?.kind === "float" || d.value.kind === "float";
         const v = d.value.kind === "int" || d.value.kind === "float" ? d.value.value : 0;
         if (d.value.kind !== "int" && d.value.kind !== "float")
@@ -3402,6 +3508,11 @@ function emitWat(module: Module): { code: string; losses: Losses } {
             case "float": return `(f64.const ${e.value})`;
             case "bool": once("T1", "wat/bool", "bool emitted as i32 0/1"); return `(i32.const ${e.value ? 1 : 0})`;
             case "name": return globalNames.has(e.name) ? `(global.get $${e.name})` : `(local.get $${e.name})`;
+            case "index":
+              if (e.object.kind === "name" && e.object.name === "memory")
+                return `(i32.load ${expr(e.index)})`;
+              once("T2", "wat/memory-access", "index of non-memory value needs a layout");
+              return "(i32.const 0)";
             case "unary":
               if (e.op === "-") return `(i32.sub (i32.const 0) ${expr(e.expr)})`;
               if (e.op === "!") return `(i32.eqz ${expr(e.expr)})`;
@@ -3454,6 +3565,12 @@ function emitWat(module: Module): { code: string; losses: Losses } {
               if (s.init) lines.push(`${pad}(local.set $${s.name} ${expr(s.init)})`);
               return;
             case "assign": {
+              if (s.target.kind === "index" && s.target.object.kind === "name" &&
+                  s.target.object.name === "memory" && s.op === "=") {
+                once("T1", "wat/memory-index", "memory[addr] = v emitted as i32.store; access width not in IR");
+                lines.push(`${pad}(i32.store ${expr(s.target.index)} ${expr(s.value)})`);
+                return;
+              }
               if (s.target.kind !== "name") {
                 once("T2", "wat/assign-target", "assignment to member/index needs linear memory");
                 lines.push(`${pad};; slop T2 assign target`);
@@ -3820,6 +3937,15 @@ class HP {
         if (this.lang === "chisel" && e.kind === "name" && e.name === "Mux" && args.length === 3) {
           this.once("T1", "chisel/mux", "Mux(cond, a, b) bridged to select(a, b, cond)");
           e = { kind: "call", callee: { kind: "name", name: "select" }, args: [args[1]!, args[2]!, args[0]!] };
+        } else if (this.lang === "chisel" && e.kind === "name" &&
+                   (e.name === "RegNext" || e.name === "WireDefault") && args.length >= 1) {
+          // Registered delay / defaulted wire bridge to the driven value;
+          // the clock edge (and reset/init value) is reported, not hidden.
+          this.once("T1", e.name === "RegNext" ? "chisel/reg-next" : "chisel/wire-default",
+            `${e.name}(x${args.length > 1 ? ", init" : ""}) bridged to x; ` +
+            (e.name === "RegNext" ? "one-cycle registered delay + init value not in IR"
+                                  : "default value when undriven not in IR"));
+          e = args[0]!;
         } else if (this.lang === "chisel" && e.kind === "name" && e.name === "Cat") {
           this.once("T1", "chisel/concat", "Cat(...) bridged to cat(...) call");
           e = { kind: "call", callee: { kind: "name", name: "cat" }, args };
@@ -4903,7 +5029,9 @@ function liftChisel(source: string): { module: Module; losses: Losses } {
   const losses = new Losses();
   const once = makeOnce(losses);
   for (const [re, tier, construct, msg] of [
-    [/\bRegNext\s*\(/, "T2", "chisel/reg-next", "RegNext (registered delay) has no IR equivalent"],
+    [/\b(ShiftRegister|Pipe)\s*\(/, "T2", "chisel/pipeline", "ShiftRegister/Pipe (multi-cycle pipeline) has no IR equivalent"],
+    [/\b(Arbiter|RRArbiter|LockingArbiter)\s*\(/, "T2", "chisel/arbiter", "arbiter (concurrent grant logic) has no IR equivalent"],
+    [/\bMuxCase\s*\(/, "T2", "chisel/mux-case", "MuxCase priority mux not lifted in this subset"],
     [/\b(SyncReadMem|Mem|Queue|Decoupled|Valid|Ready)\s*\(/, "T2", "chisel/mem-queue", "Mem/Queue/handshake interfaces have no IR equivalent"],
     [/\bDontCare\b/, "T2", "chisel/dont-care", "DontCare assignment has no IR equivalent"],
     [/\bprintf\s*\(/, "T2", "chisel/printf", "printf (simulation) has no IR equivalent"],
