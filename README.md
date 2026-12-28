@@ -17,20 +17,25 @@ rename maps (express/fastify/koa/fastapi/flask/django/gin/echo/fiber/axum/actix,
 react/vue/svelte/angular, lodash/underscore, requests/httpx/axios): import
 specifiers, default aliases and use sites renamed together, unmapped names
 reported T1, never silent. T0 exact / T1 bridged+reported /
-T2 refused, never silent loss. Differential verify (run both, compare stdout).
+T2 refused, never silent loss. Compile-verify emitted code with each
+language's real toolchain + differential verify (run both, compare stdout);
+missing toolchain = skipped and named, never a pass (docs/VERIFY.md).
 
 ```sh
 bun src/cli.ts list
 bun src/cli.ts translate --to rust examples/add.py
 bun src/cli.ts translate --from python --to go - < examples/add.py
 bun src/cli.ts framework --from express --to fastify app.ts
-bun test   # 99 pass
+bun src/cli.ts verify --from python --to rust examples/add.py
+bun src/cli.ts corpus            # fixed programs x every target language
+bun test
 ```
 
 API: `translate(src, from, to)`, `tryTranslate`, `translateFramework`,
 `getAliasMap` / `applyAliasMap`,
 `definePreset` (hand), `presetFromSpec` (new language as data),
-`verifyTranslation`. Docs: [TRANSLATOR](docs/TRANSLATOR.md),
+`verifyTranslation`, `compileCheck`, `runCorpus`. Docs: [TRANSLATOR](docs/TRANSLATOR.md),
+[VERIFY](docs/VERIFY.md),
 [ADDING-A-LANGUAGE](docs/ADDING-A-LANGUAGE.md). Honest limit: subset
 translators, not full compilers — unsupported constructs refuse (T2)
 instead of emitting wrong code.
