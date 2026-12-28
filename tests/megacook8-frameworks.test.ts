@@ -104,7 +104,7 @@ describe("megacook8 registry", () => {
 
   test("alias-collision check: new members add no many-to-one source collapse", () => {
     const collisions = frameworkAliasCollisions();
-    expect(collisions.length).toBe(665); // was 652 before megacook9
+    expect(collisions.length).toBe(715); // was 665 before idiom deepening 2026-12-28
     const fresh = new Set(NEW_MEMBERS);
     // No collapse originates from a new member's own concept table...
     expect(collisions.filter((c) => fresh.has(c.pair.split("->")[0])))

@@ -387,7 +387,7 @@ describe("hono / nestjs <-> express / fastify", () => {
     const r = translateFramework(
       `import { NestFactory } from "@nestjs/core";\nimport { Module, Controller, Get } from "@nestjs/common";\nconst app = NestFactory.create(AppModule);\n`,
       "nestjs", "express");
-    expect(r.code).toContain(`import { express } from "express"`);
+    expect(r.code).toContain(`import { express, Module, Controller, Get } from "express"`); // collapsed imports merge
     expect(r.code).toContain("express.create(AppModule)");
     const unmapped = r.report.entries
       .filter((e) => e.construct === "fw/alias-unmapped")
@@ -522,19 +522,22 @@ describe("chi <-> gin / echo", () => {
     expect(back.code).toContain(`r.Get("/health", handler)`);
   });
 
-  test("unmapped chi middleware package stays verbatim, only chi import rewrites", () => {
-    // Go imports carry no named specifiers in the IR, so there is no
-    // fw/alias-unmapped entry to emit; the middleware import is simply
-    // not in the pair's import map and is kept as-is.
+  test("chi middleware package collapses to gin, Logger maps, import dedupes", () => {
+    // chi/v5/middleware is a declared import source: it collapses to the
+    // target primary import (fw/import T1 each), middleware.Logger maps
+    // to gin.Logger, and the two collapsed import decls merge into one
+    // instead of emitting a duplicate gin import.
     const r = translateFramework(
       `package main\nimport (\n  "github.com/go-chi/chi/v5"\n  "github.com/go-chi/chi/v5/middleware"\n)\nfunc main() { r := chi.NewRouter(); r.Use(middleware.Logger) }\n`,
       "chi", "gin");
-    expect(r.code).toContain(`"github.com/go-chi/chi/v5/middleware"`);
-    expect(r.code).toContain("r.Use(middleware.Logger)");
+    expect(r.code).not.toContain("go-chi");
+    expect(r.code).toContain("r.Use(gin.Logger)");
     expect(r.code).toContain("gin.Default()");
+    expect(r.code.match(/github\.com\/gin-gonic\/gin/g)?.length).toBe(1);
     expect(r.report.entries.filter((e) => e.construct === "fw/import")
       .map((e) => e.message)).toEqual([
         "github.com/go-chi/chi/v5 -> github.com/gin-gonic/gin",
+        "github.com/go-chi/chi/v5/middleware -> github.com/gin-gonic/gin",
       ]);
   });
 });
@@ -815,8 +818,7 @@ describe("puppeteer <-> playwright", () => {
     const r = translateFramework(
       `import puppeteer from "puppeteer";\nimport { KnownDevices, launch } from "puppeteer";\nconst browser = puppeteer.launch();\nconst phone = KnownDevices;\n`,
       "puppeteer", "playwright");
-    expect(r.code).toContain(`import chromium from "playwright"`);
-    expect(r.code).toContain(`import { devices, launch } from "playwright"`);
+    expect(r.code).toContain(`import chromium, { devices, launch } from "playwright"`); // collapsed imports merge
     expect(r.code).toContain("chromium.launch()");
     expect(unmappedNames(r)).toEqual(["launch"]);
   });
@@ -836,8 +838,7 @@ describe("moment <-> dayjs", () => {
     const r = translateFramework(
       `import moment from "moment";\nimport { Moment, Duration } from "moment";\nconst now = moment();\n`,
       "moment", "dayjs");
-    expect(r.code).toContain(`import dayjs from "dayjs"`);
-    expect(r.code).toContain(`import { Dayjs, Duration } from "dayjs"`);
+    expect(r.code).toContain(`import dayjs, { Dayjs, Duration } from "dayjs"`); // collapsed imports merge
     expect(r.code).toContain("dayjs()");
     expect(unmappedNames(r)).toEqual(["Duration"]);
   });
@@ -846,8 +847,7 @@ describe("moment <-> dayjs", () => {
     const r = translateFramework(
       `import dayjs from "dayjs";\nimport { Dayjs, extend } from "dayjs";\nconst now = dayjs();\n`,
       "dayjs", "moment");
-    expect(r.code).toContain(`import moment from "moment"`);
-    expect(r.code).toContain(`import { Moment, extend } from "moment"`);
+    expect(r.code).toContain(`import moment, { Moment, extend } from "moment"`); // collapsed imports merge
     expect(r.code).toContain("moment()");
     expect(unmappedNames(r)).toEqual(["extend"]);
   });
