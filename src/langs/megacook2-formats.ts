@@ -1,0 +1,5998 @@
+// MEGACOOK2 formats track: 40 registered-but-unimplemented taxonomy ids.
+//
+//   dita docbook jupyter mathml mdx quarto rmarkdown rtf smil tex xhtml
+//   midi bson cbor hjson kdl messagepack ron asn1 relaxng xml-schema
+//   ansible cedar gitignore nickel puppet rego sentinel ssh-config
+//   gradle meson ninja batch expect ksh oil posix-shell tcsh postcss
+//
+// Shared cores, never N^2 converters:
+//   doc    DocBlock tree (src/doc-ir.ts): XML-family markup (DITA/DocBook/
+//          MathML/SMIL/XHTML), markdown-family (MDX/Quarto/R Markdown),
+//          RTF, plain TeX, Jupyter cells, PostCSS rules.
+//   data   DocData value: HJSON/KDL/RON/gitignore/SSH config/Ansible/
+//          Nickel/Cedar/Rego/Sentinel/Puppet/Gradle/Meson/Ninja and the
+//          binary codecs below, so all interconvert with JSON/YAML/TOML.
+//   schema IR struct/enum/alias decls: ASN.1, RELAX NG, XML Schema.
+//   shell  fn/call decls like formats.ts shells: Batch/Expect/KornShell/
+//          Oil/POSIX shell/tcsh. Pipelines/redirection/goto are native T2.
+//
+// Binary formats (BSON/CBOR/MessagePack/MIDI) get REAL pure-TS codecs:
+// lift decodes actual bytes, emit encodes actual bytes. The preset
+// surface is text, so bytes travel base64 — declared T1 on every use,
+// never disguised as a text syntax. Unsupported binary constructs
+// (BSON decimal128/regex, MessagePack ext, CBOR non-string map keys,
+// MIDI sysex payloads) refuse T2 with the exact reason.
+//
+// Contract as everywhere: named subset, T1 bridged+reported, T2 refused,
+// never silent. Extensions already owned elsewhere are NOT claimed:
+// .tex stays LaTeX (plain TeX preset is name "Plain TeX", no extension —
+// claiming name "TeX" would steal the .tex registry key), .xml stays XML
+// (DocBook keeps .dbk), .sh stays Bash (POSIX shell: no extension),
+// .pp stays Pascal (Puppet: no extension).
+import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
+import { T, canonical } from "../ir";
+import {
+  blocksToData, dataToBlocks, docDecls, emitYaml, isDocMarker,
+  normalizeInlines, parseYaml, plainText,
+  type DocBlock, type DocData, type DocInline, type DocListItem,
+} from "../doc-ir";
+import { Losses } from "../loss";
+import { definePreset, getPreset, type Semantics } from "../preset";
+
+const DOC_SEM: Semantics = {
+  intOverflow: "bigint", division: "float", truthiness: "strict-bool",
+  null: "null", string: "utf8", async: "none", memory: "gc",
+};
+const SCHEMA_SEM: Semantics = {
+  intOverflow: "wrap", division: "float", truthiness: "strict-bool",
+  null: "null", string: "utf8", async: "none", memory: "gc",
+};
+const SHELL_SEM: Semantics = {
+  intOverflow: "wrap", division: "trunc", truthiness: "c-like",
+  null: "none", string: "bytes", async: "none", memory: "manual",
+};
+
+type Obj = Record<string, DocData>;
+const isObj = (v: unknown): v is Obj =>
+  !!v && typeof v === "object" && !Array.isArray(v);
+const lines = (s: string) => s.replace(/\r\n?/g, "\n").split("\n");
+const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Report a construct once per lift/emit, however often it occurs. */
+function once(losses: Losses) {
+  const seen = new Set<string>();
+  return (tier: "T1" | "T2", construct: string, message: string) => {
+    if (seen.has(construct)) return;
+    seen.add(construct);
+    losses.add(tier, construct, message);
+  };
+}
+
+// ------------------------------------------------------------ module -> blocks
+function moduleBlocks(module: Module, lang: string, losses: Losses): DocBlock[] {
+  const blocks: DocBlock[] = [];
+  const codeDecls: Decl[] = [];
+  let codeAt = -1;
+  const hasDoc = module.decls.some((d) => d.kind === "doc");
+  for (const d of module.decls) {
+    switch (d.kind) {
+      case "doc": blocks.push(...d.blocks); break;
+      case "comment": blocks.push({ kind: "comment", text: d.text }); break;
+      case "native":
+        if (isDocMarker(d) && hasDoc) break;
+        blocks.push({ kind: "raw", lang: d.lang, source: d.source });
+        break;
+      default:
+        if (codeAt < 0) codeAt = blocks.length;
+        codeDecls.push(d);
+    }
+  }
+  if (codeDecls.length) {
+    losses.t1("doc/code-decl",
+      `${codeDecls.length} code declaration(s) (${codeDecls.map((d) => d.kind).join(", ")}) ` +
+      `bridged as a code listing in ${lang}`);
+    let listing: DocBlock;
+    try {
+      const emitted = getPreset("typescript").emit({ decls: codeDecls });
+      listing = { kind: "code", lang: "typescript", text: emitted.code.replace(/\n$/, "") };
+    } catch {
+      listing = { kind: "code", lang: "slop-ir",
+        text: codeDecls.map((d) => canonical(d)).join("\n") };
+    }
+    blocks.splice(codeAt, 0, listing);
+  }
+  return blocks;
+}
+
+function docPreset(id: string, name: string, extensions: string[],
+  lift: (src: string, losses: Losses) => DocBlock[],
+  emit: (blocks: DocBlock[], losses: Losses) => string,
+  semantics: Semantics = DOC_SEM) {
+  return definePreset({
+    schema: "slop.preset/1", id, name, extensions, semantics,
+    lift(source) {
+      const losses = new Losses();
+      return { module: { decls: docDecls(lift(source, losses)) }, losses };
+    },
+    emit(module) {
+      const losses = new Losses();
+      const lang = id.replace("lang/", "");
+      return { code: emit(moduleBlocks(module, lang, losses), losses), losses };
+    },
+  });
+}
+
+/** Data/config preset: value <-> DocData data block. */
+function dataPreset(id: string, name: string, extensions: string[],
+  parse: (src: string, losses: Losses) => DocData,
+  serialize: (value: DocData, losses: Losses) => string,
+  semantics: Semantics = DOC_SEM) {
+  const lang = id.replace("lang/", "");
+  return docPreset(id, name, extensions,
+    (s, l) => dataToBlocks(parse(s, l)),
+    (b, l) => serialize(blocksToData(b, lang, l), l),
+    semantics);
+}
+
+/** Decl preset: schema/shell. Emit guards doc/native/other decls T2. */
+function declPreset(id: string, name: string, extensions: string[],
+  semantics: Semantics,
+  lift: (src: string, losses: Losses) => Decl[],
+  emit: (decls: Decl[], losses: Losses) => string) {
+  return definePreset({
+    schema: "slop.preset/1", id, name, extensions, semantics,
+    lift(source) {
+      const losses = new Losses();
+      return { module: { decls: lift(source, losses) }, losses };
+    },
+    emit(module) {
+      const losses = new Losses();
+      return { code: emit(module.decls, losses), losses };
+    },
+  });
+}
+
+function nativeDecl(lang: string, construct: string, source: string,
+  msg: string, losses: Losses): Decl {
+  losses.t2(`${lang}/${construct}`, msg);
+  return { kind: "native", source: source.trim(), lang };
+}
+
+/** Raw block policy: verbatim same-format, T2 cross-format. */
+function rawText(lang: string, source: string, target: string,
+  losses: Losses, comment: (s: string) => string): string {
+  if (lang === target) return source;
+  losses.t2(`raw/${lang}`, `raw ${lang} construct cannot emit as ${target}: ${source.slice(0, 80)}`);
+  return comment(`slop T2 raw ${lang}: ${source.replace(/\n/g, " ").slice(0, 120)}`);
+}
+
+function blockPlain(b: DocBlock): string {
+  switch (b.kind) {
+    case "heading": case "para": return plainText(b.children);
+    case "code": return b.text;
+    case "list": return b.items.map((it) => it.blocks.map(blockPlain).join(" ")).join("\n");
+    case "quote": case "footnoteDef": case "element":
+      return b.blocks.map(blockPlain).join("\n");
+    case "table": return [...(b.header ? [b.header] : []), ...b.rows]
+      .map((r) => r.map(plainText).join(" | ")).join("\n");
+    case "meta": return Object.entries(b.entries)
+      .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
+    case "data": return JSON.stringify(b.value, null, 2);
+    case "rule": return `${b.selector} { ${b.declarations.map((d) => `${d.prop}: ${d.value};`).join(" ")} }`;
+    case "var": return `$${b.name}: ${b.value};`;
+    case "comment": return b.text;
+    case "math": return b.tex;
+    case "hr": return "---";
+    case "raw": return b.source;
+  }
+}
+
+const shapeT2 = (losses: Losses, lang: string, want: string, got: DocData) =>
+  losses.t2(`${lang}/shape`,
+    `${lang} needs ${want}; got ${Array.isArray(got) ? "array" : got === null ? "null" : typeof got}` +
+    (isObj(got) ? ` with keys [${Object.keys(got).slice(0, 8).join(", ")}]` : ""));
+
+// ================================================================ XML core
+// One small XML tree parser/emitter for DITA/DocBook/MathML/SMIL/XHTML/
+// RELAX NG/XML Schema. Namespaces kept as literal prefixes in tag names.
+type XmlNode = {
+  tag: string; attrs: Record<string, string>;
+  children: (XmlNode | string)[];
+};
+const localTag = (tag: string) => tag.split(":").pop()!.toLowerCase();
+
+export function decodeXmlEntities(s: string): string {
+  return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (m, e: string) => {
+    if (e.startsWith("#x")) return String.fromCodePoint(parseInt(e.slice(2), 16));
+    if (e.startsWith("#")) return String.fromCodePoint(parseInt(e.slice(1), 10));
+    return { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'",
+      nbsp: "\u00a0", copy: "©", reg: "®", trade: "™", hellip: "…",
+      mdash: "—", ndash: "–", laquo: "«", raquo: "»" }[e] ?? m;
+  });
+}
+const escXml = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const escXmlAttr = (s: string) => escXml(s).replace(/"/g, "&quot;");
+
+function parseXml(src: string, lang: string, losses: Losses): XmlNode[] {
+  const roots: XmlNode[] = [];
+  const stack: XmlNode[] = [];
+  const push = (n: XmlNode | string) => {
+    const top = stack[stack.length - 1];
+    if (top) top.children.push(n);
+    else if (typeof n !== "string" || n.trim()) roots.push(n as XmlNode);
+  };
+  let i = 0;
+  while (i < src.length) {
+    const lt = src.indexOf("<", i);
+    if (lt < 0) { push(decodeXmlEntities(src.slice(i))); break; }
+    if (lt > i) push(decodeXmlEntities(src.slice(i, lt)));
+    if (src.startsWith("<!--", lt)) {
+      const end = src.indexOf("-->", lt);
+      const body = src.slice(lt + 4, end < 0 ? src.length : end).trim();
+      push({ tag: "#comment", attrs: {}, children: [body] });
+      i = end < 0 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith("<![CDATA[", lt)) {
+      const end = src.indexOf("]]>", lt);
+      push(src.slice(lt + 9, end < 0 ? src.length : end));
+      i = end < 0 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith("<?", lt) || src.startsWith("<!", lt)) {
+      // PI / DOCTYPE: skipped, but never silently if it carries entities
+      const end = src.indexOf(">", lt);
+      const decl = src.slice(lt, end < 0 ? src.length : end + 1);
+      if (/<!ENTITY/.test(src.slice(lt, lt + 2000)) || decl.includes("["))
+        losses.t1(`${lang}/doctype`,
+          "DOCTYPE/internal subset skipped; entity definitions not modelled");
+      i = end < 0 ? src.length : end + 1;
+      continue;
+    }
+    const gt = src.indexOf(">", lt);
+    if (gt < 0) { losses.t2(`${lang}/parse`, "unterminated tag"); break; }
+    let inner = src.slice(lt + 1, gt);
+    i = gt + 1;
+    if (inner.startsWith("/")) {
+      const tag = inner.slice(1).trim();
+      // pop to matching open tag; mismatches reported, not guessed
+      let found = -1;
+      for (let k = stack.length - 1; k >= 0; k--)
+        if (stack[k]!.tag === tag) { found = k; break; }
+      if (found < 0) losses.t2(`${lang}/parse`, `closing </${tag}> with no open tag`);
+      else {
+        if (found !== stack.length - 1)
+          losses.t2(`${lang}/parse`,
+            `</${tag}> closes unclosed <${stack[stack.length - 1]!.tag}>`);
+        stack.length = found;
+      }
+      continue;
+    }
+    const selfClose = inner.endsWith("/");
+    if (selfClose) inner = inner.slice(0, -1);
+    const m = /^([^\s/>]+)([\s\S]*)$/.exec(inner.trim());
+    if (!m) continue;
+    const node: XmlNode = { tag: m[1]!, attrs: {}, children: [] };
+    const attrRe = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+    let am: RegExpExecArray | null;
+    while ((am = attrRe.exec(m[2]!)))
+      node.attrs[am[1]!] = decodeXmlEntities(am[2] ?? am[3] ?? am[4] ?? "");
+    push(node);
+    if (!selfClose) stack.push(node);
+  }
+  if (stack.length)
+    losses.t2(`${lang}/parse`,
+      `unclosed element(s): ${stack.map((n) => n.tag).join(", ")}`);
+  return roots.filter((r) => typeof r !== "string");
+}
+
+function emitXmlNode(n: XmlNode, depth: number): string {
+  const pad = "  ".repeat(depth);
+  if (n.tag === "#comment") return `${pad}<!-- ${n.children.join("")} -->`;
+  const attrs = Object.entries(n.attrs)
+    .map(([k, v]) => ` ${k}="${escXmlAttr(v)}"`).join("");
+  const kids = n.children.filter((c) => typeof c !== "string" || c.trim());
+  if (!kids.length) return `${pad}<${n.tag}${attrs}/>`;
+  if (kids.every((c) => typeof c === "string"))
+    return `${pad}<${n.tag}${attrs}>${escXml(kids.join("").trim())}</${n.tag}>`;
+  const inner = kids.map((c) => typeof c === "string"
+    ? `${pad}  ${escXml(c.trim())}` : emitXmlNode(c, depth + 1)).join("\n");
+  return `${pad}<${n.tag}${attrs}>\n${inner}\n${pad}</${n.tag}>`;
+}
+
+/** Text content of a node, recursively. */
+function xmlText(n: XmlNode): string {
+  return n.children.map((c) => typeof c === "string" ? c : xmlText(c)).join("");
+}
+const xmlKids = (n: XmlNode): XmlNode[] =>
+  n.children.filter((c): c is XmlNode => typeof c !== "string");
+
+// ------------------------------------------------ XML -> DocBlocks (shared)
+// Known document tags map to blocks; anything else becomes an `element`
+// block (tag+attrs+children preserved) with a T1 naming the tag — the
+// structure survives, the vocabulary semantics are reported, not faked.
+type XmlDocCfg = {
+  lang: string;
+  heading: Record<string, number>;       // tag -> level
+  para: string[]; strong: string[]; em: string[]; codeInline: string[];
+  codeBlock: string[]; quote: string[]; listU: string[]; listO: string[];
+  item: string[]; link: string[]; image: string[]; section: string[];
+  titleTag?: string;                     // section title -> heading
+  drop: string[];                        // head/metadata containers (T1)
+};
+function xmlInlines(nodes: (XmlNode | string)[], cfg: XmlDocCfg,
+  losses: Losses): DocInline[] {
+  const out: DocInline[] = [];
+  const note = once(losses);
+  for (const n of nodes) {
+    if (typeof n === "string") { out.push({ kind: "text", text: n }); continue; }
+    const tag = localTag(n.tag);
+    const kids = () => xmlInlines(n.children, cfg, losses);
+    if (cfg.strong.includes(tag)) out.push({ kind: "strong", children: kids() });
+    else if (cfg.em.includes(tag)) out.push({ kind: "emphasis", children: kids() });
+    else if (cfg.codeInline.includes(tag))
+      out.push({ kind: "code", text: xmlText(n) });
+    else if (tag === "s" || tag === "del" || tag === "strike")
+      out.push({ kind: "strike", children: kids() });
+    else if (tag === "br") out.push({ kind: "break" });
+    else if (cfg.link.includes(tag)) {
+      const href = n.attrs.href ?? n.attrs["xlink:href"] ?? n.attrs.url ?? "";
+      out.push({ kind: "link", href, children: kids().length ? kids()
+        : [{ kind: "text", text: href }] });
+    } else if (cfg.image.includes(tag)) {
+      out.push({ kind: "image",
+        src: n.attrs.src ?? n.attrs.href ?? n.attrs["xlink:href"] ?? "",
+        alt: n.attrs.alt ?? n.attrs.alttext ?? "" });
+    } else if (tag === "math") {
+      out.push({ kind: "math", tex: mathmlToTex(n, losses) });
+    } else {
+      note("T1", `${cfg.lang}/${tag}`,
+        `<${n.tag}> has no inline DocIR form; its text is kept, tag/attrs dropped`);
+      out.push(...kids());
+    }
+  }
+  return normalizeInlines(out);
+}
+
+function xmlBlocks(nodes: (XmlNode | string)[], cfg: XmlDocCfg,
+  losses: Losses, depth = 1): DocBlock[] {
+  const out: DocBlock[] = [];
+  const note = once(losses);
+  let inlineBuf: (XmlNode | string)[] = [];
+  const flush = () => {
+    const inlines = xmlInlines(inlineBuf, cfg, losses);
+    inlineBuf = [];
+    if (inlines.length) out.push({ kind: "para", children: inlines });
+  };
+  for (const n of nodes) {
+    if (typeof n === "string") {
+      if (n.trim()) inlineBuf.push(n);
+      continue;
+    }
+    const tag = localTag(n.tag);
+    if (tag === "#comment") {
+      flush();
+      out.push({ kind: "comment", text: xmlText(n) });
+    } else if (cfg.drop.includes(tag)) {
+      flush();
+      const text = xmlText(n).replace(/\s+/g, " ").trim();
+      note("T1", `${cfg.lang}/${tag}`,
+        `<${n.tag}> metadata not modelled${text ? `: ${text.slice(0, 80)}` : ""}`);
+      if (text) out.push({ kind: "meta", entries: { [tag]: text } });
+    } else if (cfg.heading[tag] !== undefined) {
+      flush();
+      out.push({ kind: "heading", level: cfg.heading[tag]!,
+        children: xmlInlines(n.children, cfg, losses) });
+    } else if (cfg.titleTag && tag === cfg.titleTag) {
+      flush();
+      out.push({ kind: "heading", level: Math.min(depth, 6),
+        children: xmlInlines(n.children, cfg, losses) });
+    } else if (cfg.section.includes(tag)) {
+      flush();
+      // body containers don't deepen heading levels; sections do
+      const bodyLike = ["body", "taskbody", "conbody", "refbody", "html",
+        "main", "map"].includes(tag);
+      out.push(...xmlBlocks(n.children, cfg, losses,
+        bodyLike ? depth : depth + 1));
+    } else if (cfg.para.includes(tag)) {
+      flush();
+      const inlines = xmlInlines(n.children, cfg, losses);
+      if (inlines.length) out.push({ kind: "para", children: inlines });
+      // block children inside a para (lists etc.) still lift
+      const blockKids = xmlKids(n).filter((k) =>
+        cfg.listU.includes(localTag(k.tag)) || cfg.listO.includes(localTag(k.tag)));
+      if (blockKids.length) out.push(...xmlBlocks(blockKids, cfg, losses, depth));
+    } else if (cfg.listU.includes(tag) || cfg.listO.includes(tag)) {
+      flush();
+      const items: DocListItem[] = xmlKids(n)
+        .filter((k) => cfg.item.includes(localTag(k.tag)) || true)
+        .map((k) => ({ blocks: xmlBlocks(k.children, cfg, losses, depth) }));
+      out.push({ kind: "list", ordered: cfg.listO.includes(tag), items });
+    } else if (cfg.codeBlock.includes(tag)) {
+      flush();
+      out.push({ kind: "code",
+        ...(n.attrs.language || n.attrs.lang
+          ? { lang: n.attrs.language ?? n.attrs.lang } : {}),
+        text: xmlText(n).replace(/^\n|\n$/g, "") });
+    } else if (cfg.quote.includes(tag)) {
+      flush();
+      out.push({ kind: "quote", blocks: xmlBlocks(n.children, cfg, losses, depth) });
+    } else if (tag === "table" || tag === "simpletable" || tag === "informaltable") {
+      flush();
+      out.push(xmlTable(n, cfg, losses));
+    } else if (tag === "hr") { flush(); out.push({ kind: "hr" }); }
+    else if (tag === "math") {
+      flush();
+      out.push({ kind: "math", tex: mathmlToTex(n, losses) });
+    } else if (cfg.image.includes(tag)) {
+      flush();
+      out.push({ kind: "para", children: xmlInlines([n], cfg, losses) });
+    } else if (["b", "strong", "i", "em", "code", "a", "span", "sub", "sup",
+      "u", "s", "del", "phrase", "term", "xref", "keyword", "varname",
+      "filename", "literal", "emphasis", "citetitle", "ulink", "link",
+      "menuchoice", "guilabel", "replaceable", "userinput", "systemitem",
+      "option", "command", "function", "parameter", "type", "constant",
+      "errorcode", "envar", "application", "firstterm", "wordasword",
+      "foreignphrase", "trademark", "abbrev", "acronym", "date", "personname"]
+      .includes(tag)) {
+      inlineBuf.push(n);
+    } else {
+      flush();
+      note("T1", `${cfg.lang}/${tag}`,
+        `<${n.tag}> kept as a generic element block; ${cfg.lang} semantics not modelled`);
+      out.push({ kind: "element", tag: n.tag, attrs: { ...n.attrs },
+        blocks: xmlBlocks(n.children, cfg, losses, depth) });
+    }
+  }
+  flush();
+  return out;
+}
+
+function xmlTable(n: XmlNode, cfg: XmlDocCfg, losses: Losses): DocBlock {
+  const rows: DocInline[][][] = [];
+  let header: DocInline[][] | undefined;
+  const walk = (node: XmlNode, inHead: boolean) => {
+    for (const k of xmlKids(node)) {
+      const t = localTag(k.tag);
+      if (t === "thead") walk(k, true);
+      else if (t === "tbody" || t === "tgroup") walk(k, inHead);
+      else if (t === "row" || t === "tr" || t === "strow") {
+        const cells = xmlKids(k).map((c) =>
+          xmlInlines(c.children, cfg, losses));
+        if (inHead || t === "strow" && !header && rows.length === 0 &&
+            xmlKids(k).some((c) => localTag(c.tag) === "th"))
+          header = cells;
+        else rows.push(cells);
+      } else if (t === "title" || t === "caption") {
+        losses.t1(`${cfg.lang}/table-caption`,
+          `table caption kept as a leading row: ${xmlText(k).trim().slice(0, 60)}`);
+        rows.unshift([[{ kind: "text", text: xmlText(k).trim() }]]);
+      }
+    }
+  };
+  walk(n, false);
+  return { kind: "table", ...(header ? { header } : {}), rows };
+}
+
+// ------------------------------------------------ MathML <-> TeX (subset)
+// Presentation MathML: mi/mn/mo/mtext, mrow, msup/msub/msubsup, mfrac,
+// msqrt/mroot, mfenced, mtable rows. Anything else: T1, children kept.
+function mathmlToTex(n: XmlNode, losses: Losses): string {
+  const note = once(losses);
+  const conv = (node: XmlNode): string => {
+    const tag = localTag(node.tag);
+    const kids = xmlKids(node);
+    const all = () => kids.map(conv).join(" ");
+    switch (tag) {
+      case "math": case "mrow": case "mstyle": case "mpadded":
+      case "semantics": return all();
+      case "mi": case "mn": case "mo": case "mtext": case "ms":
+        return xmlText(node).trim();
+      case "msup": return `${conv(kids[0]!)}^{${conv(kids[1]!)}}`;
+      case "msub": return `${conv(kids[0]!)}_{${conv(kids[1]!)}}`;
+      case "msubsup":
+        return `${conv(kids[0]!)}_{${conv(kids[1]!)}}^{${conv(kids[2]!)}}`;
+      case "mfrac": return `\\frac{${conv(kids[0]!)}}{${conv(kids[1]!)}}`;
+      case "msqrt": return `\\sqrt{${all()}}`;
+      case "mroot": return `\\sqrt[${conv(kids[1]!)}]{${conv(kids[0]!)}}`;
+      case "mfenced": {
+        const open = node.attrs.open ?? "(", close = node.attrs.close ?? ")";
+        return `${open}${kids.map(conv).join(", ")}${close}`;
+      }
+      case "mtable":
+        return `\\begin{matrix}${kids.map(conv).join(" \\\\ ")}\\end{matrix}`;
+      case "mtr": return kids.map(conv).join(" & ");
+      case "mtd": return all();
+      case "mspace": return "\\;";
+      case "annotation":
+        note("T1", "mathml/annotation",
+          `annotation (${node.attrs.encoding ?? "?"}) dropped; presentation kept`);
+        return "";
+      default:
+        note("T1", `mathml/${tag}`,
+          `<${node.tag}> has no TeX subset form; children kept in order`);
+        return all() || xmlText(node).trim();
+    }
+  };
+  return conv(n).replace(/\s+/g, " ").trim();
+}
+
+/** TeX subset -> MathML: identifiers, numbers, operators, ^ _ \frac \sqrt. */
+function texToMathml(tex: string, losses: Losses): XmlNode {
+  let i = 0;
+  const note = once(losses);
+  const parseGroup = (): XmlNode[] => {
+    const out: XmlNode[] = [];
+    while (i < tex.length && tex[i] !== "}") {
+      const c = tex[i]!;
+      if (/\s/.test(c)) { i++; continue; }
+      if (c === "^" || c === "_") {
+        i++;
+        const base = out.pop() ?? { tag: "mi", attrs: {}, children: [""] };
+        const arg = parseAtom();
+        const prev = base.tag;
+        if ((c === "^" && prev === "msub") || (c === "_" && prev === "msup")) {
+          const sub = c === "_" ? arg : base.children[1] as XmlNode;
+          const sup = c === "^" ? arg : base.children[1] as XmlNode;
+          out.push({ tag: "msubsup", attrs: {},
+            children: [base.children[0] as XmlNode, sub, sup] });
+        } else {
+          out.push({ tag: c === "^" ? "msup" : "msub", attrs: {},
+            children: [base, arg] });
+        }
+        continue;
+      }
+      out.push(parseAtom());
+    }
+    return out;
+  };
+  const parseAtom = (): XmlNode => {
+    while (i < tex.length && /\s/.test(tex[i]!)) i++;
+    const c = tex[i] ?? "";
+    if (c === "{") {
+      i++;
+      const kids = parseGroup();
+      if (tex[i] === "}") i++;
+      return kids.length === 1 ? kids[0]!
+        : { tag: "mrow", attrs: {}, children: kids };
+    }
+    if (c === "\\") {
+      const m = /^\\([a-zA-Z]+)/.exec(tex.slice(i));
+      const cmd = m?.[1] ?? "";
+      i += 1 + cmd.length;
+      if (cmd === "frac") {
+        const a = parseAtom(), b = parseAtom();
+        return { tag: "mfrac", attrs: {}, children: [a, b] };
+      }
+      if (cmd === "sqrt") {
+        if (tex[i] === "[") {
+          const end = tex.indexOf("]", i);
+          const idx = tex.slice(i + 1, end < 0 ? tex.length : end);
+          i = end < 0 ? tex.length : end + 1;
+          return { tag: "mroot", attrs: {}, children: [parseAtom(),
+            texToMathml(idx, losses).children[0] as XmlNode ??
+              { tag: "mn", attrs: {}, children: [idx] }] };
+        }
+        return { tag: "msqrt", attrs: {}, children: [parseAtom()] };
+      }
+      const GREEK: Record<string, string> = {
+        alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ε",
+        theta: "θ", lambda: "λ", mu: "μ", pi: "π", sigma: "σ", phi: "φ",
+        omega: "ω", infty: "∞", sum: "∑", prod: "∏", int: "∫",
+        cdot: "·", times: "×", leq: "≤", geq: "≥", neq: "≠", pm: "±",
+        rightarrow: "→", leftarrow: "←", in: "∈", subset: "⊂",
+      };
+      if (GREEK[cmd])
+        return { tag: /sum|prod|int|cdot|times|leq|geq|neq|pm|rightarrow|leftarrow|in|subset/.test(cmd)
+          ? "mo" : "mi", attrs: {}, children: [GREEK[cmd]!] };
+      note("T1", `mathml/tex-${cmd || "escape"}`,
+        `TeX \\${cmd} has no MathML subset form; kept as identifier text`);
+      return { tag: "mi", attrs: {}, children: [cmd] };
+    }
+    if (/[0-9]/.test(c)) {
+      const m = /^[0-9]+(\.[0-9]+)?/.exec(tex.slice(i))!;
+      i += m[0].length;
+      return { tag: "mn", attrs: {}, children: [m[0]] };
+    }
+    if (/[a-zA-Z]/.test(c)) { i++; return { tag: "mi", attrs: {}, children: [c] }; }
+    i++;
+    return { tag: "mo", attrs: {}, children: [c] };
+  };
+  const kids = parseGroup();
+  return { tag: "math", attrs: { xmlns: "http://www.w3.org/1998/Math/MathML" },
+    children: kids };
+}
+
+// ------------------------------------------------ DocBlocks -> XML (shared)
+type XmlEmitCfg = {
+  lang: string;
+  root: (body: XmlNode[], meta: Record<string, DocData>, losses: Losses) => XmlNode;
+  heading: (level: number) => string;
+  para: string; strong: string; em: string; codeInline: string;
+  codeBlock: string; quote: string; listU: string; listO: string;
+  item: string; link: (href: string, kids: XmlNode[]) => XmlNode;
+  image: (src: string, alt: string) => XmlNode;
+  table: (b: Extract<DocBlock, { kind: "table" }>,
+    cell: (c: DocInline[]) => (XmlNode | string)[]) => XmlNode;
+};
+function xmlEmitInlines(nodes: DocInline[], cfg: XmlEmitCfg,
+  losses: Losses): (XmlNode | string)[] {
+  const note = once(losses);
+  const out: (XmlNode | string)[] = [];
+  for (const n of nodes) {
+    switch (n.kind) {
+      case "text": out.push(n.text); break;
+      case "strong": out.push({ tag: cfg.strong, attrs: {},
+        children: xmlEmitInlines(n.children, cfg, losses) }); break;
+      case "emphasis": out.push({ tag: cfg.em, attrs: {},
+        children: xmlEmitInlines(n.children, cfg, losses) }); break;
+      case "strike":
+        note("T1", `${cfg.lang}/strike`, "strikethrough bridged as emphasis");
+        out.push({ tag: cfg.em, attrs: {},
+          children: xmlEmitInlines(n.children, cfg, losses) }); break;
+      case "code": out.push({ tag: cfg.codeInline, attrs: {}, children: [n.text] }); break;
+      case "link": {
+        const kids = xmlEmitInlines(n.children, cfg, losses);
+        out.push(cfg.link(n.href, kids.filter((k): k is XmlNode => typeof k !== "string")
+          .concat(kids.filter((k): k is string => typeof k === "string")
+            .map((s) => ({ tag: "#text", attrs: {}, children: [s] })))));
+        break;
+      }
+      case "image": out.push(cfg.image(n.src, n.alt)); break;
+      case "math": out.push(texToMathml(n.tex, losses)); break;
+      case "footnoteRef":
+        note("T1", `${cfg.lang}/footnote`, `footnote [${n.id}] kept as text`);
+        out.push(`[${n.id}]`); break;
+      case "break": out.push({ tag: "br", attrs: {}, children: [] }); break;
+      case "raw":
+        out.push(rawText(n.lang, n.source, cfg.lang, losses, (s) => s)); break;
+    }
+  }
+  // unwrap #text sentinels from link handling
+  const fix = (ns: (XmlNode | string)[]): (XmlNode | string)[] =>
+    ns.flatMap((x) => typeof x !== "string" && x.tag === "#text"
+      ? x.children : typeof x !== "string"
+        ? [{ ...x, children: fix(x.children) }] : [x]);
+  return fix(out);
+}
+function xmlEmitBlocks(blocks: DocBlock[], cfg: XmlEmitCfg,
+  losses: Losses): XmlNode[] {
+  const note = once(losses);
+  const out: XmlNode[] = [];
+  for (const b of blocks) {
+    switch (b.kind) {
+      case "heading":
+        out.push({ tag: cfg.heading(b.level), attrs: {},
+          children: xmlEmitInlines(b.children, cfg, losses) }); break;
+      case "para":
+        out.push({ tag: cfg.para, attrs: {},
+          children: xmlEmitInlines(b.children, cfg, losses) }); break;
+      case "list":
+        out.push({ tag: b.ordered ? cfg.listO : cfg.listU, attrs: {},
+          children: b.items.map((it) => {
+            if (it.checked !== undefined)
+              note("T1", `${cfg.lang}/task-list`,
+                "task-list checkbox dropped (no native form in subset)");
+            const inner = xmlEmitBlocks(it.blocks, cfg, losses);
+            // single para item unwraps to inline content
+            const only = it.blocks.length === 1 && it.blocks[0]!.kind === "para"
+              ? xmlEmitInlines((it.blocks[0] as Extract<DocBlock, { kind: "para" }>).children, cfg, losses)
+              : inner;
+            return { tag: cfg.item, attrs: {}, children: only };
+          }) }); break;
+      case "code":
+        out.push({ tag: cfg.codeBlock,
+          attrs: b.lang ? { language: b.lang } : {}, children: [b.text] }); break;
+      case "quote":
+        out.push({ tag: cfg.quote, attrs: {},
+          children: xmlEmitBlocks(b.blocks, cfg, losses) }); break;
+      case "table":
+        out.push(cfg.table(b, (c) => xmlEmitInlines(c, cfg, losses))); break;
+      case "hr": out.push({ tag: "hr", attrs: {}, children: [] }); break;
+      case "math": out.push(texToMathml(b.tex, losses)); break;
+      case "footnoteDef":
+        note("T1", `${cfg.lang}/footnote`, `footnote def [${b.id}] emitted as quote`);
+        out.push({ tag: cfg.quote, attrs: {},
+          children: xmlEmitBlocks(b.blocks, cfg, losses) }); break;
+      case "meta": break; // handled by root()
+      case "data":
+        note("T1", `${cfg.lang}/data`, "data value emitted as a code listing");
+        out.push({ tag: cfg.codeBlock, attrs: { language: "json" },
+          children: [JSON.stringify(b.value, null, 2)] }); break;
+      case "rule": case "var":
+        note("T1", `${cfg.lang}/stylesheet`, "stylesheet rule emitted as a code listing");
+        out.push({ tag: cfg.codeBlock, attrs: { language: "css" },
+          children: [blockPlain(b)] }); break;
+      case "element":
+        out.push({ tag: b.tag, attrs: { ...b.attrs },
+          children: xmlEmitBlocks(b.blocks, cfg, losses) }); break;
+      case "comment":
+        out.push({ tag: "#comment", attrs: {}, children: [b.text] }); break;
+      case "raw":
+        out.push({ tag: "#comment", attrs: {},
+          children: [rawText(b.lang, b.source, cfg.lang, losses, (s) => s)] }); break;
+    }
+  }
+  return out;
+}
+function xmlDocPreset(id: string, name: string, extensions: string[],
+  liftCfg: XmlDocCfg, emitCfg: XmlEmitCfg,
+  liftWrap?: (roots: XmlNode[], losses: Losses) => DocBlock[]) {
+  return docPreset(id, name, extensions,
+    (src, losses) => {
+      const roots = parseXml(src, liftCfg.lang, losses);
+      if (liftWrap) return liftWrap(roots, losses);
+      return roots.flatMap((r) => xmlBlocks(r.children, liftCfg, losses));
+    },
+    (blocks, losses) => {
+      const meta = Object.assign({}, ...blocks
+        .filter((b) => b.kind === "meta")
+        .map((b) => (b as Extract<DocBlock, { kind: "meta" }>).entries));
+      const body = xmlEmitBlocks(blocks, emitCfg, losses);
+      return `<?xml version="1.0" encoding="UTF-8"?>\n` +
+        emitXmlNode(emitCfg.root(body, meta, losses), 0) + "\n";
+    });
+}
+const stdTable = (tableTag: string, headTag: string, rowTag: string,
+  headCell: string, cell: string) =>
+  (b: Extract<DocBlock, { kind: "table" }>,
+   cellFn: (c: DocInline[]) => (XmlNode | string)[]): XmlNode => ({
+    tag: tableTag, attrs: {}, children: [
+      ...(b.header ? [{ tag: headTag, attrs: {}, children: [
+        { tag: rowTag, attrs: {}, children: b.header.map((c) =>
+          ({ tag: headCell, attrs: {}, children: cellFn(c) })) }] }] : []),
+      { tag: "tbody", attrs: {}, children: b.rows.map((r) =>
+        ({ tag: rowTag, attrs: {}, children: r.map((c) =>
+          ({ tag: cell, attrs: {}, children: cellFn(c) })) })) },
+    ] });
+
+// ---- DITA ------------------------------------------------------------------
+// topic/task/concept/reference/map subset: title->heading, body sections,
+// p/ul/ol/li, codeblock, note->quote, xref/image, simpletable. conref/
+// keyref specialization attributes: T1 (kept as element attrs only when
+// the element itself is unmodelled; on modelled elements reported).
+export const dita = xmlDocPreset("lang/dita", "DITA", ["dita", "ditamap"],
+  { lang: "dita", heading: {}, titleTag: "title",
+    para: ["p", "shortdesc", "abstract", "li"], strong: ["b"], em: ["i", "term"],
+    codeInline: ["codeph", "filepath", "varname", "userinput", "systemoutput"],
+    codeBlock: ["codeblock", "pre"], quote: ["note", "lq", "draft-comment"],
+    listU: ["ul", "sl"], listO: ["ol"], item: ["li", "sli"],
+    link: ["xref", "link"], image: ["image"],
+    section: ["topic", "task", "concept", "reference", "body", "taskbody",
+      "conbody", "refbody", "section", "example", "fig", "map", "topicref",
+      "steps", "step", "choices", "choice", "context", "result", "prereq",
+      "postreq", "cmd", "info", "stepresult", "substeps", "substep"],
+    drop: ["prolog", "metadata", "othermeta", "keywords", "author",
+      "publisher", "copyright", "critdates", "permissions", "audience",
+      "category", "prodinfo", "resourceid"] },
+  { lang: "dita",
+    root: (body, meta) => {
+      const title = typeof meta.title === "string" ? meta.title : "Topic";
+      const [first, ...rest] = body;
+      const isTitle = first && first.tag === "title";
+      return { tag: "topic", attrs: { id: "topic" }, children: [
+        isTitle ? first : { tag: "title", attrs: {}, children: [title] },
+        { tag: "body", attrs: {}, children: isTitle ? rest : body }] };
+    },
+    heading: () => "title", para: "p", strong: "b", em: "i",
+    codeInline: "codeph", codeBlock: "codeblock", quote: "note",
+    listU: "ul", listO: "ol", item: "li",
+    link: (href, kids) => ({ tag: "xref", attrs: { href }, children: kids }),
+    image: (src, alt) => ({ tag: "image", attrs: { href: src },
+      children: alt ? [{ tag: "alt", attrs: {}, children: [alt] }] : [] }),
+    table: stdTable("simpletable", "sthead", "strow", "stentry", "stentry") },
+  (roots, losses) => {
+    const cfg: XmlDocCfg = { lang: "dita", heading: {}, titleTag: "title",
+      para: ["p", "shortdesc", "abstract"], strong: ["b"], em: ["i", "term"],
+      codeInline: ["codeph", "filepath", "varname", "userinput"],
+      codeBlock: ["codeblock", "pre"], quote: ["note", "lq"],
+      listU: ["ul", "sl"], listO: ["ol"], item: ["li", "sli"],
+      link: ["xref", "link"], image: ["image"],
+      section: ["topic", "task", "concept", "reference", "body", "taskbody",
+        "conbody", "refbody", "section", "example", "fig", "map", "topicref",
+        "steps", "step", "choices", "choice", "context", "result", "prereq",
+        "postreq", "cmd", "info", "stepresult", "substeps", "substep"],
+      drop: ["prolog", "metadata", "othermeta", "keywords", "author"] };
+    const scan = (n: XmlNode) => {
+      for (const a of ["conref", "keyref", "conkeyref"])
+        if (n.attrs[a])
+          losses.t1(`dita/${a}`,
+            `${a}="${n.attrs[a]}" reference not resolved; local content only`);
+      xmlKids(n).forEach(scan);
+    };
+    roots.forEach(scan);
+    return roots.flatMap((r) => xmlBlocks([r], cfg, losses, 0));
+  });
+
+// ---- DocBook ---------------------------------------------------------------
+// book/article/chapter/section + title, para/simpara, itemizedlist/
+// orderedlist, programlisting/screen, blockquote, emphasis, literal,
+// ulink/link, imagedata, informaltable. info metadata -> meta/T1.
+export const docbook = xmlDocPreset("lang/docbook", "DocBook", ["dbk"],
+  { lang: "docbook", heading: {}, titleTag: "title",
+    para: ["para", "simpara", "formalpara"], strong: ["emphasis"],
+    em: ["citetitle", "firstterm", "wordasword", "foreignphrase"],
+    codeInline: ["literal", "code", "varname", "filename", "userinput",
+      "command", "option", "parameter", "function", "type", "constant",
+      "envar", "systemitem", "application", "replaceable", "errorcode"],
+    codeBlock: ["programlisting", "screen", "literallayout", "synopsis"],
+    quote: ["blockquote", "epigraph", "note", "warning", "caution", "tip",
+      "important"],
+    listU: ["itemizedlist", "simplelist", "variablelist"],
+    listO: ["orderedlist"], item: ["listitem", "member", "varlistentry"],
+    link: ["ulink", "link", "xref"], image: ["imagedata", "inlinegraphic"],
+    section: ["book", "article", "chapter", "section", "sect1", "sect2",
+      "sect3", "appendix", "preface", "part", "figure", "example",
+      "procedure", "step", "substeps", "mediaobject", "imageobject",
+      "inlinemediaobject", "term", "listitem"],
+    drop: ["info", "bookinfo", "articleinfo", "author", "editor", "pubdate",
+      "copyright", "legalnotice", "abstract", "keywordset", "subjectset"] },
+  { lang: "docbook",
+    root: (body, meta) => {
+      const [first, ...rest] = body;
+      const isTitle = first && first.tag === "title";
+      return { tag: "article",
+        attrs: { xmlns: "http://docbook.org/ns/docbook", version: "5.0" },
+        children: [isTitle ? first
+          : { tag: "title", attrs: {},
+              children: [typeof meta.title === "string" ? meta.title : "Article"] },
+          ...(isTitle ? rest : body)] };
+    },
+    heading: () => "title", para: "para", strong: "emphasis", em: "emphasis",
+    codeInline: "literal", codeBlock: "programlisting", quote: "blockquote",
+    listU: "itemizedlist", listO: "orderedlist", item: "listitem",
+    link: (href, kids) => ({ tag: "link", attrs: { "xlink:href": href }, children: kids }),
+    image: (src, alt) => ({ tag: "inlinemediaobject", attrs: {}, children: [
+      { tag: "imageobject", attrs: {}, children: [
+        { tag: "imagedata", attrs: { fileref: src }, children: [] }] },
+      ...(alt ? [{ tag: "textobject", attrs: {}, children: [
+        { tag: "phrase", attrs: {}, children: [alt] }] }] : [])] }),
+    table: stdTable("informaltable", "thead", "row", "entry", "entry") },
+  (roots, losses) => {
+    // emphasis role="bold" is strong, plain emphasis is em: normalise tags
+    const norm = (n: XmlNode) => {
+      if (localTag(n.tag) === "emphasis" && n.attrs.role === "bold")
+        n.tag = "strong";
+      xmlKids(n).forEach(norm);
+    };
+    roots.forEach(norm);
+    const cfg: XmlDocCfg = { lang: "docbook", heading: {}, titleTag: "title",
+      para: ["para", "simpara"], strong: ["strong"],
+      em: ["emphasis", "citetitle", "firstterm"],
+      codeInline: ["literal", "code", "varname", "filename", "userinput",
+        "command", "option", "parameter", "function", "type"],
+      codeBlock: ["programlisting", "screen", "literallayout"],
+      quote: ["blockquote", "note", "warning", "caution", "tip"],
+      listU: ["itemizedlist", "simplelist"], listO: ["orderedlist"],
+      item: ["listitem", "member"], link: ["ulink", "link"],
+      image: ["imagedata", "inlinegraphic"],
+      section: ["book", "article", "chapter", "section", "sect1", "sect2",
+        "appendix", "preface", "part", "figure", "example", "procedure",
+        "step", "mediaobject", "imageobject", "inlinemediaobject"],
+      drop: ["info", "bookinfo", "articleinfo", "author", "pubdate"] };
+    return roots.flatMap((r) => xmlBlocks([r], cfg, losses, 0));
+  });
+
+// ---- XHTML -----------------------------------------------------------------
+// Well-formed HTML subset: h1-h6/p/ul/ol/li/pre/blockquote/table/a/img/
+// strong/em/code. head -> meta title; script/style T2 (behaviour, not doc).
+export const xhtml = docPreset("lang/xhtml", "XHTML", ["xhtml"],
+  (src, losses) => {
+    const roots = parseXml(src, "xhtml", losses);
+    const cfg: XmlDocCfg = { lang: "xhtml",
+      heading: { h1: 1, h2: 2, h3: 3, h4: 4, h5: 5, h6: 6 },
+      para: ["p", "div", "figcaption", "caption", "dt", "dd", "summary"],
+      strong: ["strong", "b"], em: ["em", "i", "cite", "dfn", "var"],
+      codeInline: ["code", "kbd", "samp", "tt"],
+      codeBlock: ["pre"], quote: ["blockquote"],
+      listU: ["ul", "dl", "menu"], listO: ["ol"], item: ["li"],
+      link: ["a"], image: ["img"],
+      section: ["html", "body", "main", "article", "section", "header",
+        "footer", "nav", "aside", "figure", "details", "address"],
+      drop: ["head"] };
+    const scan = (n: XmlNode) => {
+      const t = localTag(n.tag);
+      if (t === "script" || t === "style")
+        losses.t2(`xhtml/${t}`,
+          `<${t}> is behaviour/presentation, not document content; refused`);
+      if (Object.keys(n.attrs).some((a) => a.startsWith("on")))
+        losses.t2("xhtml/event-handler",
+          `inline event handler on <${n.tag}> refused`);
+      xmlKids(n).forEach(scan);
+    };
+    roots.forEach(scan);
+    const title = roots.flatMap((r) => xmlKids(r))
+      .flatMap((r) => xmlKids(r)).find((n) => localTag(n.tag) === "title");
+    const blocks = roots.flatMap((r) => xmlBlocks([r], cfg, losses));
+    return title
+      ? [{ kind: "meta", entries: { title: xmlText(title).trim() } } as DocBlock,
+         ...blocks.filter((b) => b.kind !== "meta")]
+      : blocks;
+  },
+  (blocks, losses) => {
+    const meta = Object.assign({}, ...blocks
+      .filter((b) => b.kind === "meta")
+      .map((b) => (b as Extract<DocBlock, { kind: "meta" }>).entries));
+    const cfg: XmlEmitCfg = { lang: "xhtml",
+      root: (body) => ({ tag: "html",
+        attrs: { xmlns: "http://www.w3.org/1999/xhtml", "xml:lang": "en" },
+        children: [
+          { tag: "head", attrs: {}, children: [
+            { tag: "title", attrs: {},
+              children: [typeof meta.title === "string" ? meta.title : "Document"] }] },
+          { tag: "body", attrs: {}, children: body }] }),
+      heading: (l) => `h${Math.min(l, 6)}`, para: "p", strong: "strong",
+      em: "em", codeInline: "code", codeBlock: "pre", quote: "blockquote",
+      listU: "ul", listO: "ol", item: "li",
+      link: (href, kids) => ({ tag: "a", attrs: { href }, children: kids }),
+      image: (src, alt) => ({ tag: "img", attrs: { src, alt }, children: [] }),
+      table: stdTable("table", "thead", "tr", "th", "td") };
+    return `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" ` +
+      `"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n` +
+      emitXmlNode(cfg.root(xmlEmitBlocks(blocks, cfg, losses), meta, losses), 0) + "\n";
+  });
+
+// ---- SMIL ------------------------------------------------------------------
+// Timing/media document: par/seq/excl containers, audio/video/img/text/
+// animation media refs with begin/dur. Model: element blocks preserving
+// the timing tree; media refs also surface as image/link paras so text
+// targets see the content. Timing semantics reported T1, never faked
+// as document order equivalence.
+export const smil = docPreset("lang/smil", "SMIL", ["smi", "smil"],
+  (src, losses) => {
+    const roots = parseXml(src, "smil", losses);
+    const note = once(losses);
+    const MEDIA = ["audio", "video", "img", "text", "animation", "ref",
+      "textstream", "brush"];
+    const conv = (n: XmlNode): DocBlock[] => {
+      const tag = localTag(n.tag);
+      if (tag === "head" || tag === "layout" || tag === "root-layout" ||
+          tag === "region" || tag === "meta" || tag === "metadata") {
+        note("T1", `smil/${tag}`, `<${n.tag}> layout/metadata not modelled`);
+        return tag === "meta" && n.attrs.name
+          ? [{ kind: "meta", entries: { [n.attrs.name]: n.attrs.content ?? "" } }]
+          : [];
+      }
+      if (MEDIA.includes(tag)) {
+        const srcAttr = n.attrs.src ?? "";
+        note("T1", "smil/timing",
+          "SMIL timing (begin/dur/end) preserved as element attrs only; " +
+          "document order is not playback order");
+        const label = `${tag}: ${srcAttr}` +
+          (n.attrs.begin ? ` begin=${n.attrs.begin}` : "") +
+          (n.attrs.dur ? ` dur=${n.attrs.dur}` : "");
+        return [{ kind: "element", tag: n.tag, attrs: { ...n.attrs },
+          blocks: [{ kind: "para", children: tag === "img"
+            ? [{ kind: "image", src: srcAttr, alt: n.attrs.alt ?? label }]
+            : [{ kind: "link", href: srcAttr,
+                 children: [{ kind: "text", text: label }] }] }] }];
+      }
+      if (["smil", "body", "par", "seq", "excl", "switch", "a", "area"]
+          .includes(tag)) {
+        if (["par", "seq", "excl"].includes(tag))
+          note("T1", "smil/timing",
+            `<${tag}> timing container preserved as element block`);
+        const kids = xmlKids(n).flatMap(conv);
+        return ["par", "seq", "excl", "switch"].includes(tag)
+          ? [{ kind: "element", tag: n.tag, attrs: { ...n.attrs }, blocks: kids }]
+          : kids;
+      }
+      note("T1", `smil/${tag}`, `<${n.tag}> kept as generic element block`);
+      return [{ kind: "element", tag: n.tag, attrs: { ...n.attrs },
+        blocks: xmlKids(n).flatMap(conv) }];
+    };
+    return roots.flatMap(conv);
+  },
+  (blocks, losses) => {
+    const note = once(losses);
+    const mediaOf = (b: DocBlock): XmlNode[] => {
+      switch (b.kind) {
+        case "element":
+          if (["par", "seq", "excl", "switch", "audio", "video", "img",
+               "text", "animation", "ref"].includes(localTag(b.tag)))
+            return [{ tag: b.tag, attrs: { ...b.attrs },
+              children: ["par", "seq", "excl", "switch"].includes(localTag(b.tag))
+                ? b.blocks.flatMap(mediaOf) : [] }];
+          note("T1", `smil/${localTag(b.tag)}`,
+            `element <${b.tag}> has no SMIL timing form; children kept`);
+          return b.blocks.flatMap(mediaOf);
+        case "para": {
+          const img = b.children.find((c) => c.kind === "image");
+          const link = b.children.find((c) => c.kind === "link");
+          if (img && img.kind === "image")
+            return [{ tag: "img", attrs: { src: img.src, alt: img.alt }, children: [] }];
+          if (link && link.kind === "link")
+            return [{ tag: "ref", attrs: { src: link.href }, children: [] }];
+          note("T1", "smil/text", "prose paragraph has no SMIL media form; dropped from timing tree");
+          return [];
+        }
+        case "heading": case "list": case "table": case "code":
+        case "quote": case "math": case "data": case "rule": case "var":
+          note("T1", `smil/${b.kind}`,
+            `${b.kind} block has no SMIL media/timing form; not emitted`);
+          return [];
+        case "meta": case "comment": case "hr": case "footnoteDef":
+          return [];
+        case "raw":
+          losses.t2(`raw/${b.lang}`, `raw ${b.lang} cannot emit as smil`);
+          return [];
+      }
+    };
+    const meta = Object.assign({}, ...blocks
+      .filter((b) => b.kind === "meta")
+      .map((b) => (b as Extract<DocBlock, { kind: "meta" }>).entries));
+    const root: XmlNode = { tag: "smil",
+      attrs: { xmlns: "http://www.w3.org/ns/SMIL" },
+      children: [
+        { tag: "head", attrs: {}, children: Object.entries(meta).map(([k, v]) =>
+          ({ tag: "meta", attrs: { name: k, content: String(v) }, children: [] })) },
+        { tag: "body", attrs: {}, children: [
+          { tag: "seq", attrs: {}, children: blocks.flatMap(mediaOf) }] }] };
+    return `<?xml version="1.0" encoding="UTF-8"?>\n` + emitXmlNode(root, 0) + "\n";
+  });
+
+// ---- MathML ----------------------------------------------------------------
+// A MathML document is one display-math block (TeX canonical in DocIR).
+// Content MathML (apply/ci/cn) lifts through the same converter with T1s.
+export const mathml = docPreset("lang/mathml", "MathML", ["mml"],
+  (src, losses) => {
+    const roots = parseXml(src, "mathml", losses);
+    const math = roots.find((r) => localTag(r.tag) === "math") ?? roots[0];
+    if (!math) { losses.t2("mathml/parse", "no <math> root element"); return []; }
+    if (roots.length > 1)
+      losses.t1("mathml/multi-root",
+        `${roots.length} top-level elements; only the first <math> lifted`);
+    return [{ kind: "math", tex: mathmlToTex(math, losses) }];
+  },
+  (blocks, losses) => {
+    const maths = blocks.filter((b) => b.kind === "math");
+    const other = blocks.filter((b) => b.kind !== "math" && b.kind !== "meta" &&
+      b.kind !== "comment");
+    if (other.length)
+      losses.t1("mathml/document",
+        `${other.length} non-math block(s) (${other.map((b) => b.kind).join(", ")}) ` +
+        `have no MathML form; only math emitted`);
+    if (!maths.length) {
+      losses.t2("mathml/shape", "MathML needs a math block; none present");
+      return emitXmlNode(texToMathml("", losses), 0) + "\n";
+    }
+    if (maths.length > 1)
+      losses.t1("mathml/multi-math",
+        `${maths.length} math blocks joined with + into one <math>`);
+    const tex = maths.map((b) =>
+      (b as Extract<DocBlock, { kind: "math" }>).tex).join(" + ");
+    return `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      emitXmlNode(texToMathml(tex, losses), 0) + "\n";
+  });
+
+// ================================================================ markdown core
+// Small markdown subset for MDX/Quarto/R Markdown (the full Markdown
+// preset lives in markup.ts; these dialects need their own hooks for
+// JSX, executable cells, callouts and chunk options).
+function mdInlines(src: string, lang: string, losses: Losses): DocInline[] {
+  const out: DocInline[] = [];
+  let buf = "";
+  const flush = () => { if (buf) out.push({ kind: "text", text: buf }); buf = ""; };
+  let i = 0;
+  while (i < src.length) {
+    const rest = src.slice(i);
+    let m: RegExpExecArray | null;
+    if ((m = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/.exec(rest))) {
+      flush();
+      out.push({ kind: "image", src: m[2]!, alt: m[1]!,
+        ...(m[3] ? { title: m[3] } : {}) });
+      i += m[0].length;
+    } else if ((m = /^\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/.exec(rest))) {
+      flush();
+      out.push({ kind: "link", href: m[2]!,
+        ...(m[3] ? { title: m[3] } : {}),
+        children: mdInlines(m[1]!, lang, losses) });
+      i += m[0].length;
+    } else if ((m = /^`([^`]+)`/.exec(rest))) {
+      flush();
+      // R Markdown inline code `r expr` executes: keep raw, never as text
+      if (lang === "rmarkdown" && /^r\s/.test(m[1]!)) {
+        losses.t1("rmarkdown/inline-r",
+          "inline R expression kept raw; it executes at render time");
+        out.push({ kind: "raw", lang: "rmarkdown", source: m[0] });
+      } else out.push({ kind: "code", text: m[1]! });
+      i += m[0].length;
+    } else if ((m = /^\*\*([^*]+)\*\*/.exec(rest)) ||
+               (m = /^__([^_]+)__/.exec(rest))) {
+      flush();
+      out.push({ kind: "strong", children: mdInlines(m[1]!, lang, losses) });
+      i += m[0].length;
+    } else if ((m = /^\*([^*]+)\*/.exec(rest)) ||
+               (m = /^_([^_]+)_/.exec(rest))) {
+      flush();
+      out.push({ kind: "emphasis", children: mdInlines(m[1]!, lang, losses) });
+      i += m[0].length;
+    } else if ((m = /^~~([^~]+)~~/.exec(rest))) {
+      flush();
+      out.push({ kind: "strike", children: mdInlines(m[1]!, lang, losses) });
+      i += m[0].length;
+    } else if ((m = /^\$([^$]+)\$/.exec(rest))) {
+      flush();
+      out.push({ kind: "math", tex: m[1]! });
+      i += m[0].length;
+    } else if ((m = /^\[\^([^\]]+)\]/.exec(rest))) {
+      flush();
+      out.push({ kind: "footnoteRef", id: m[1]! });
+      i += m[0].length;
+    } else if (lang === "mdx" && rest.startsWith("{")) {
+      const end = rest.indexOf("}");
+      if (end > 0) {
+        flush();
+        losses.t1("mdx/expression",
+          "MDX {expression} kept raw; it evaluates at render time");
+        out.push({ kind: "raw", lang: "mdx", source: rest.slice(0, end + 1) });
+        i += end + 1;
+      } else { buf += rest[0]; i++; }
+    } else if (lang === "mdx" && /^<\/?[A-Z]/.test(rest)) {
+      const end = rest.indexOf(">");
+      if (end > 0) {
+        flush();
+        losses.t1("mdx/component",
+          "inline JSX component kept raw; props/children not modelled");
+        out.push({ kind: "raw", lang: "mdx", source: rest.slice(0, end + 1) });
+        i += end + 1;
+      } else { buf += rest[0]; i++; }
+    } else { buf += rest[0]; i++; }
+  }
+  flush();
+  return normalizeInlines(out);
+}
+
+type MdDialect = "mdx" | "quarto" | "rmarkdown";
+function liftMarkdownFamily(src: string, lang: MdDialect,
+  losses: Losses): DocBlock[] {
+  const ls = lines(src);
+  const blocks: DocBlock[] = [];
+  let i = 0;
+  // YAML frontmatter
+  if (ls[0]?.trim() === "---") {
+    const end = ls.findIndex((l, k) => k > 0 && (l.trim() === "---" || l.trim() === "..."));
+    if (end > 0) {
+      const entries = parseYaml(ls.slice(1, end).join("\n"), losses);
+      if (isObj(entries)) blocks.push({ kind: "meta", entries });
+      else losses.t1(`${lang}/frontmatter`, "frontmatter is not a mapping; dropped");
+      i = end + 1;
+    }
+  }
+  let para: string[] = [];
+  const flushPara = () => {
+    if (para.length) {
+      const inlines = mdInlines(para.join(" "), lang, losses);
+      if (inlines.length) blocks.push({ kind: "para", children: inlines });
+      para = [];
+    }
+  };
+  while (i < ls.length) {
+    const line = ls[i]!;
+    const t = line.trim();
+    let m: RegExpExecArray | null;
+    if (!t) { flushPara(); i++; continue; }
+    // fenced code / executable cell: ```{python} ```{r opts} ```js
+    if ((m = /^```+\s*(.*)$/.exec(t))) {
+      flushPara();
+      const info = m[1]!.trim();
+      const body: string[] = [];
+      i++;
+      while (i < ls.length && !/^```+\s*$/.test(ls[i]!.trim())) body.push(ls[i++]!);
+      i++; // closing fence
+      const cell = /^\{\s*([A-Za-z0-9_-]+)([^}]*)\}$/.exec(info);
+      if (cell) {
+        const opts = cell[2]!.trim();
+        // Quarto cell options live in leading #| lines
+        const hashOpts = body.filter((l) => l.trim().startsWith("#|"));
+        if (opts || hashOpts.length)
+          losses.t1(`${lang}/cell-options`,
+            `executable cell options not modelled: ${[opts, ...hashOpts].join(" ").slice(0, 80)}`);
+        blocks.push({ kind: "code", lang: cell[1]!,
+          text: body.filter((l) => !l.trim().startsWith("#|")).join("\n") });
+      } else {
+        blocks.push({ kind: "code",
+          ...(info ? { lang: info.split(/\s/)[0]! } : {}),
+          text: body.join("\n") });
+      }
+      continue;
+    }
+    // MDX import/export and block JSX components: raw, T2 cross-format
+    if (lang === "mdx" && /^(import|export)\s/.test(t)) {
+      flushPara();
+      losses.t1("mdx/module",
+        `${t.split(/\s/)[0]} statement kept raw; module scope not modelled`);
+      blocks.push({ kind: "raw", lang: "mdx", source: t });
+      i++;
+      continue;
+    }
+    if (lang === "mdx" && /^<[A-Z]/.test(t)) {
+      flushPara();
+      const body = [line];
+      const tag = /^<([A-Za-z][\w.]*)/.exec(t)![1]!;
+      i++;
+      if (!t.endsWith("/>") && !t.includes(`</${tag}>`))
+        while (i < ls.length) {
+          body.push(ls[i]!);
+          if (ls[i]!.includes(`</${tag}>`)) { i++; break; }
+          i++;
+        }
+      losses.t1("mdx/component",
+        `<${tag}> component kept raw; props/children not modelled`);
+      blocks.push({ kind: "raw", lang: "mdx", source: body.join("\n") });
+      continue;
+    }
+    // Quarto/Pandoc fenced div ::: {.callout-note} ... :::
+    if (lang !== "mdx" && (m = /^:::\s*(.*)$/.exec(t))) {
+      flushPara();
+      const spec = m[1]!.trim();
+      const body: string[] = [];
+      i++;
+      let depth = 1;
+      while (i < ls.length) {
+        if (/^:::\s*\S/.test(ls[i]!.trim())) depth++;
+        else if (/^:::\s*$/.test(ls[i]!.trim()) && --depth === 0) { i++; break; }
+        body.push(ls[i++]!);
+      }
+      const inner = liftMarkdownFamily(body.join("\n"), lang, losses);
+      const callout = /callout-(\w+)/.exec(spec);
+      if (callout) {
+        losses.t1("quarto/callout",
+          `callout-${callout[1]} bridged as quote with element wrapper`);
+        blocks.push({ kind: "element", tag: "callout",
+          attrs: { type: callout[1]! }, blocks: inner });
+      } else {
+        losses.t1(`${lang}/fenced-div`,
+          `fenced div (${spec || "plain"}) kept as element block`);
+        blocks.push({ kind: "element", tag: "div",
+          attrs: spec ? { class: spec.replace(/[{}]/g, "").trim() } : {},
+          blocks: inner });
+      }
+      continue;
+    }
+    if ((m = /^(#{1,6})\s+(.+)$/.exec(t))) {
+      flushPara();
+      blocks.push({ kind: "heading", level: m[1]!.length,
+        children: mdInlines(m[2]!.replace(/\s*\{#[^}]*\}\s*$/, ""), lang, losses) });
+      if (/\{#/.test(m[2]!))
+        losses.t1(`${lang}/heading-id`, "explicit heading id dropped");
+      i++;
+      continue;
+    }
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(t)) {
+      flushPara(); blocks.push({ kind: "hr" }); i++; continue;
+    }
+    if ((m = /^\[\^([^\]]+)\]:\s*(.*)$/.exec(t))) {
+      flushPara();
+      blocks.push({ kind: "footnoteDef", id: m[1]!,
+        blocks: [{ kind: "para", children: mdInlines(m[2]!, lang, losses) }] });
+      i++;
+      continue;
+    }
+    if (t.startsWith(">")) {
+      flushPara();
+      const body: string[] = [];
+      while (i < ls.length && ls[i]!.trim().startsWith(">"))
+        body.push(ls[i++]!.trim().replace(/^>\s?/, ""));
+      blocks.push({ kind: "quote",
+        blocks: liftMarkdownFamily(body.join("\n"), lang, losses) });
+      continue;
+    }
+    if (t.startsWith("$$")) {
+      flushPara();
+      const body = [t.replace(/^\$\$/, "")];
+      i++;
+      if (!t.endsWith("$$") || t.length <= 4)
+        while (i < ls.length) {
+          const l = ls[i++]!;
+          if (l.trim().endsWith("$$")) { body.push(l.replace(/\$\$\s*$/, "")); break; }
+          body.push(l);
+        }
+      else body[0] = body[0]!.replace(/\$\$$/, "");
+      blocks.push({ kind: "math", tex: body.join("\n").trim() });
+      continue;
+    }
+    // pipe table
+    if (t.includes("|") && i + 1 < ls.length &&
+        /^\|?[\s:|-]+\|?$/.test(ls[i + 1]!.trim()) &&
+        ls[i + 1]!.includes("-")) {
+      flushPara();
+      const cells = (s: string) => s.trim().replace(/^\||\|$/g, "")
+        .split("|").map((c) => mdInlines(c.trim(), lang, losses));
+      const header = cells(t);
+      i += 2;
+      const rows: DocInline[][][] = [];
+      while (i < ls.length && ls[i]!.includes("|") && ls[i]!.trim())
+        rows.push(cells(ls[i++]!));
+      blocks.push({ kind: "table", header, rows });
+      continue;
+    }
+    // lists (flat + one nesting level by indent)
+    if (/^(\s*)([-*+]|\d+[.)])\s+/.test(line)) {
+      flushPara();
+      const items: { level: number; ordered: boolean; checked?: boolean;
+        children: DocInline[] }[] = [];
+      while (i < ls.length) {
+        const lm = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(ls[i]!);
+        if (!lm) break;
+        let text = lm[3]!;
+        let checked: boolean | undefined;
+        const task = /^\[([ xX])\]\s+(.*)$/.exec(text);
+        if (task) { checked = task[1]!.toLowerCase() === "x"; text = task[2]!; }
+        items.push({ level: Math.floor(lm[1]!.length / 2),
+          ordered: /\d/.test(lm[2]!), ...(checked !== undefined ? { checked } : {}),
+          children: mdInlines(text, lang, losses) });
+        i++;
+      }
+      const root: DocListItem[] = [];
+      const stack: { level: number; items: DocListItem[] }[] =
+        [{ level: items[0]!.level, items: root }];
+      for (const it of items) {
+        while (stack.length > 1 && it.level < stack[stack.length - 1]!.level)
+          stack.pop();
+        if (it.level > stack[stack.length - 1]!.level) {
+          const parent = stack[stack.length - 1]!.items;
+          const last = parent[parent.length - 1];
+          if (last) {
+            const nested: DocBlock = { kind: "list", ordered: it.ordered, items: [] };
+            last.blocks.push(nested);
+            stack.push({ level: it.level, items: nested.items });
+          }
+        }
+        stack[stack.length - 1]!.items.push({
+          blocks: [{ kind: "para", children: it.children }],
+          ...(it.checked !== undefined ? { checked: it.checked } : {}) });
+      }
+      blocks.push({ kind: "list", ordered: items[0]!.ordered, items: root });
+      continue;
+    }
+    para.push(t);
+    i++;
+  }
+  flushPara();
+  return blocks;
+}
+
+function mdEmitInlines(nodes: DocInline[], lang: string,
+  losses: Losses): string {
+  return nodes.map((n): string => {
+    switch (n.kind) {
+      case "text": return n.text;
+      case "strong": return `**${mdEmitInlines(n.children, lang, losses)}**`;
+      case "emphasis": return `*${mdEmitInlines(n.children, lang, losses)}*`;
+      case "strike": return `~~${mdEmitInlines(n.children, lang, losses)}~~`;
+      case "code": return `\`${n.text}\``;
+      case "link":
+        return `[${mdEmitInlines(n.children, lang, losses)}](${n.href}` +
+          `${n.title ? ` "${n.title}"` : ""})`;
+      case "image": return `![${n.alt}](${n.src}${n.title ? ` "${n.title}"` : ""})`;
+      case "math": return `$${n.tex}$`;
+      case "footnoteRef": return `[^${n.id}]`;
+      case "break": return "  \n";
+      case "raw": return rawText(n.lang, n.source, lang, losses, (s) => s);
+    }
+  }).join("");
+}
+function emitMarkdownFamily(blocks: DocBlock[], lang: MdDialect,
+  losses: Losses): string {
+  const out: string[] = [];
+  const list = (b: Extract<DocBlock, { kind: "list" }>, depth: number): string[] =>
+    b.items.flatMap((it, idx) => {
+      const pad = "  ".repeat(depth);
+      const marker = b.ordered ? `${idx + 1}.` : "-";
+      const check = it.checked !== undefined ? `[${it.checked ? "x" : " "}] ` : "";
+      const first = it.blocks.find((x) => x.kind === "para" || x.kind === "heading");
+      const head = `${pad}${marker} ${check}` +
+        (first && "children" in first ? mdEmitInlines(first.children, lang, losses) : "");
+      const rest = it.blocks.filter((x) => x !== first).flatMap((x) =>
+        x.kind === "list" ? list(x, depth + 1)
+          : emitMarkdownFamily([x], lang, losses).split("\n")
+              .map((l) => "  ".repeat(depth + 1) + l));
+      return [head, ...rest];
+    });
+  for (const b of blocks) {
+    switch (b.kind) {
+      case "meta":
+        out.unshift(`---\n${emitYaml(b.entries).trimEnd()}\n---`);
+        break;
+      case "heading":
+        out.push(`${"#".repeat(b.level)} ${mdEmitInlines(b.children, lang, losses)}`);
+        break;
+      case "para": out.push(mdEmitInlines(b.children, lang, losses)); break;
+      case "list": out.push(list(b, 0).join("\n")); break;
+      case "code": {
+        // executable-cell dialects: quarto/rmarkdown code cells are {lang}
+        const info = b.lang
+          ? (lang === "mdx" ? b.lang : `{${b.lang}}`) : "";
+        out.push("```" + info + "\n" + b.text + "\n```");
+        break;
+      }
+      case "quote":
+        out.push(emitMarkdownFamily(b.blocks, lang, losses)
+          .split("\n").map((l) => `> ${l}`).join("\n"));
+        break;
+      case "table": {
+        const row = (r: DocInline[][]) =>
+          `| ${r.map((c) => mdEmitInlines(c, lang, losses)).join(" | ")} |`;
+        const head = b.header ?? b.rows[0] ?? [];
+        out.push([row(head),
+          `| ${head.map(() => "---").join(" | ")} |`,
+          ...(b.header ? b.rows : b.rows.slice(1)).map(row)].join("\n"));
+        break;
+      }
+      case "hr": out.push("---"); break;
+      case "math": out.push(`$$\n${b.tex}\n$$`); break;
+      case "footnoteDef":
+        out.push(`[^${b.id}]: ${b.blocks.map(blockPlain).join(" ")}`); break;
+      case "element":
+        if (b.tag === "callout" && lang === "quarto")
+          out.push(`::: {.callout-${b.attrs.type ?? "note"}}\n` +
+            emitMarkdownFamily(b.blocks, lang, losses) + "\n:::");
+        else if (b.tag === "div" && lang !== "mdx")
+          out.push(`::: {${b.attrs.class ?? ""}}\n` +
+            emitMarkdownFamily(b.blocks, lang, losses) + "\n:::");
+        else {
+          losses.t1(`${lang}/element`,
+            `element <${b.tag}> bridged as its contents`);
+          out.push(emitMarkdownFamily(b.blocks, lang, losses));
+        }
+        break;
+      case "data":
+        losses.t1(`${lang}/data`, "data value emitted as a JSON code fence");
+        out.push("```json\n" + JSON.stringify(b.value, null, 2) + "\n```");
+        break;
+      case "rule": case "var":
+        losses.t1(`${lang}/stylesheet`, "stylesheet emitted as a CSS code fence");
+        out.push("```css\n" + blockPlain(b) + "\n```");
+        break;
+      case "comment": out.push(`<!-- ${b.text} -->`); break;
+      case "raw": out.push(rawText(b.lang, b.source, lang, losses, (s) => s)); break;
+    }
+  }
+  return out.filter((s) => s !== "").join("\n\n") + "\n";
+}
+
+export const mdx = docPreset("lang/mdx", "MDX", ["mdx"],
+  (s, l) => liftMarkdownFamily(s, "mdx", l),
+  (b, l) => emitMarkdownFamily(b, "mdx", l));
+export const quarto = docPreset("lang/quarto", "Quarto", ["qmd"],
+  (s, l) => liftMarkdownFamily(s, "quarto", l),
+  (b, l) => emitMarkdownFamily(b, "quarto", l));
+export const rmarkdown = docPreset("lang/rmarkdown", "R Markdown", ["rmd"],
+  (s, l) => liftMarkdownFamily(s, "rmarkdown", l),
+  (b, l) => emitMarkdownFamily(b, "rmarkdown", l));
+
+// ---- Jupyter Notebook ------------------------------------------------------
+// nbformat 4 JSON: markdown cells lift through the markdown core, code
+// cells keep their language, raw cells stay raw. Outputs/execution_count
+// are runtime state: T1 on lift, never fabricated on emit.
+export const jupyter = docPreset("lang/jupyter", "Jupyter Notebook", ["ipynb"],
+  (src, losses) => {
+    let nb: DocData;
+    try { nb = JSON.parse(src) as DocData; }
+    catch (e) { throw new Error(`invalid notebook JSON: ${(e as Error).message}`); }
+    if (!isObj(nb) || !Array.isArray(nb.cells))
+      throw new Error("not a Jupyter notebook: no cells array");
+    const meta = isObj(nb.metadata) ? nb.metadata : {};
+    const kernel = isObj(meta.kernelspec) ? meta.kernelspec : {};
+    const langInfo = isObj(meta.language_info) ? meta.language_info : {};
+    const codeLang = typeof langInfo.name === "string" ? langInfo.name
+      : typeof kernel.language === "string" ? kernel.language : "python";
+    const blocks: DocBlock[] = [];
+    const entries: Record<string, DocData> = {};
+    if (typeof meta.title === "string") entries.title = meta.title;
+    entries.kernel = typeof kernel.name === "string" ? kernel.name : codeLang;
+    blocks.push({ kind: "meta", entries });
+    let outputs = 0;
+    for (const cell of nb.cells as DocData[]) {
+      if (!isObj(cell)) continue;
+      const source = Array.isArray(cell.source)
+        ? cell.source.map(String).join("")
+        : typeof cell.source === "string" ? cell.source : "";
+      if (cell.cell_type === "markdown")
+        blocks.push(...liftMarkdownFamily(source, "quarto", losses));
+      else if (cell.cell_type === "code") {
+        if (Array.isArray(cell.outputs) && cell.outputs.length)
+          outputs += cell.outputs.length;
+        blocks.push({ kind: "code", lang: codeLang,
+          text: source.replace(/\n$/, "") });
+      } else if (cell.cell_type === "raw") {
+        losses.t1("jupyter/raw-cell", "raw cell kept verbatim");
+        blocks.push({ kind: "raw", lang: "jupyter", source });
+      } else
+        losses.t1("jupyter/cell-type",
+          `unknown cell_type ${String(cell.cell_type)} kept as raw`);
+    }
+    if (outputs)
+      losses.t1("jupyter/outputs",
+        `${outputs} cell output(s) are runtime state and are not lifted`);
+    return blocks;
+  },
+  (blocks, losses) => {
+    const meta = Object.assign({}, ...blocks
+      .filter((b) => b.kind === "meta")
+      .map((b) => (b as Extract<DocBlock, { kind: "meta" }>).entries));
+    const cells: DocData[] = [];
+    let mdBuf: DocBlock[] = [];
+    const flushMd = () => {
+      if (!mdBuf.length) return;
+      const text = emitMarkdownFamily(mdBuf, "quarto", losses);
+      cells.push({ cell_type: "markdown", metadata: {},
+        source: text.split("\n").map((l, k, a) => k < a.length - 1 ? l + "\n" : l)
+          .filter((l) => l !== "") });
+      mdBuf = [];
+    };
+    for (const b of blocks) {
+      if (b.kind === "meta") continue;
+      if (b.kind === "code") {
+        flushMd();
+        cells.push({ cell_type: "code", execution_count: null, metadata: {},
+          outputs: [],
+          source: (b.text + "\n").split("\n")
+            .map((l, k, a) => k < a.length - 1 ? l + "\n" : l)
+            .filter((l) => l !== "") });
+      } else if (b.kind === "raw") {
+        flushMd();
+        if (b.lang !== "jupyter")
+          losses.t2(`raw/${b.lang}`, `raw ${b.lang} cannot emit as a notebook cell`);
+        cells.push({ cell_type: "raw", metadata: {}, source: [b.source] });
+      } else mdBuf.push(b);
+    }
+    flushMd();
+    const kernel = typeof meta.kernel === "string" ? meta.kernel : "python3";
+    return JSON.stringify({
+      cells,
+      metadata: {
+        kernelspec: { display_name: kernel, language: "python", name: kernel },
+        language_info: { name: "python" },
+        ...(typeof meta.title === "string" ? { title: meta.title } : {}),
+      },
+      nbformat: 4, nbformat_minor: 5,
+    }, null, 1) + "\n";
+  });
+
+// ---- RTF -------------------------------------------------------------------
+// Subset: {\rtf1 groups, \par paragraphs, \b/\i/\ul runs, \fs sizes
+// (heading heuristic: \fs>=32 bold line -> heading), \bullet lists,
+// \tab, \'hh (cp1252-ish), \uN unicode, \line. Font/color/stylesheet
+// tables and unknown destinations are skipped with one T1 each;
+// embedded objects/pictures refuse T2 (binary payloads).
+export const rtf = docPreset("lang/rtf", "Rich Text Format", ["rtf"],
+  (src, losses) => {
+    if (!src.trimStart().startsWith("{\\rtf"))
+      throw new Error("not RTF: missing {\\rtf header");
+    const note = once(losses);
+    type Run = { text: string; bold: boolean; italic: boolean; size: number };
+    const paras: Run[][] = [[]];
+    const SKIP_DEST = new Set(["fonttbl", "colortbl", "stylesheet", "info",
+      "themedata", "colorschememapping", "latentstyles", "datastore",
+      "generator", "filetbl", "revtbl", "rsidtbl", "listtable",
+      "listoverridetable", "pgptbl", "protusertbl"]);
+    let bold = false, italic = false, size = 24;
+    const stack: { bold: boolean; italic: boolean; size: number;
+      skip: boolean }[] = [];
+    let skipDepth = 0;
+    let i = 0;
+    const pushText = (text: string) => {
+      if (!text || skipDepth > 0) return;
+      paras[paras.length - 1]!.push({ text, bold, italic, size });
+    };
+    while (i < src.length) {
+      const c = src[i]!;
+      if (c === "{") {
+        stack.push({ bold, italic, size, skip: skipDepth > 0 });
+        i++;
+        continue;
+      }
+      if (c === "}") {
+        const prev = stack.pop();
+        if (prev) { bold = prev.bold; italic = prev.italic; size = prev.size;
+          if (!prev.skip) skipDepth = 0; }
+        i++;
+        continue;
+      }
+      if (c === "\\") {
+        const rest = src.slice(i + 1);
+        let m: RegExpExecArray | null;
+        if ((m = /^'([0-9a-fA-F]{2})/.exec(rest))) {
+          pushText(String.fromCharCode(parseInt(m[1]!, 16)));
+          i += 1 + m[0].length;
+          continue;
+        }
+        if ((m = /^([a-zA-Z]+)(-?\d+)? ?/.exec(rest))) {
+          const word = m[1]!, arg = m[2] ? parseInt(m[2], 10) : undefined;
+          i += 1 + m[0].length;
+          if (SKIP_DEST.has(word)) {
+            if (skipDepth === 0) {
+              note("T1", `rtf/${word}`, `\\${word} table not modelled`);
+              skipDepth = stack.length;
+            }
+            continue;
+          }
+          if (skipDepth > 0) continue;
+          switch (word) {
+            case "par": case "sect": paras.push([]); break;
+            case "line": pushText("\n"); break;
+            case "tab": pushText("\t"); break;
+            case "bullet": pushText("• "); break;
+            case "b": bold = arg !== 0; break;
+            case "i": italic = arg !== 0; break;
+            case "ul": case "ulnone":
+              note("T1", "rtf/underline", "underline has no DocIR form; text kept");
+              break;
+            case "fs": if (arg) size = arg; break;
+            case "u":
+              if (arg !== undefined)
+                pushText(String.fromCodePoint(arg < 0 ? arg + 65536 : arg));
+              // skip the fallback char
+              if (src[i] === "?") i++;
+              break;
+            case "pict": case "object": case "objdata":
+              losses.t2(`rtf/${word}`,
+                `\\${word} embeds a binary payload; refused, not approximated`);
+              skipDepth = stack.length;
+              break;
+            case "rtf": case "ansi": case "ansicpg": case "deff":
+            case "pard": case "plain": case "f": case "cf": case "cb":
+            case "ql": case "qr": case "qc": case "qj": case "li": case "ri":
+            case "fi": case "sb": case "sa": case "sl": case "viewkind":
+            case "uc": case "paperw": case "paperh": case "margl":
+            case "margr": case "margt": case "margb": case "s": case "cs":
+            case "ts": case "ls": case "ilvl": case "pntext": case "pnlvlblt":
+              if (word === "plain") { bold = false; italic = false; size = 24; }
+              break;
+            default:
+              note("T1", `rtf/${word}`, `control word \\${word} not modelled`);
+          }
+          continue;
+        }
+        // escaped literal \{ \} \\ or \* destination marker
+        const sym = rest[0] ?? "";
+        if (sym === "*") {
+          // ignorable destination: skip this group unless known
+          const dest = /^\\\*\\([a-zA-Z]+)/.exec(src.slice(i));
+          if (dest && skipDepth === 0) {
+            note("T1", `rtf/${dest[1]}`,
+              `\\*\\${dest[1]} destination not modelled`);
+            skipDepth = stack.length;
+          }
+          i += 2;
+          continue;
+        }
+        pushText(sym);
+        i += 2;
+        continue;
+      }
+      if (c === "\r" || c === "\n") { i++; continue; }
+      // plain text run
+      let j = i;
+      while (j < src.length && !"\\{}".includes(src[j]!) &&
+             src[j] !== "\r" && src[j] !== "\n") j++;
+      pushText(src.slice(i, j));
+      i = j;
+    }
+    const blocks: DocBlock[] = [];
+    let listItems: DocListItem[] = [];
+    const flushList = () => {
+      if (listItems.length) {
+        blocks.push({ kind: "list", ordered: false, items: listItems });
+        listItems = [];
+      }
+    };
+    for (const runs of paras) {
+      const text = runs.map((r) => r.text).join("");
+      if (!text.trim()) continue;
+      const inlines: DocInline[] = [];
+      for (const r of runs) {
+        let node: DocInline = { kind: "text", text: r.text };
+        if (r.italic) node = { kind: "emphasis", children: [node] };
+        if (r.bold) node = { kind: "strong", children: [node] };
+        inlines.push(node);
+      }
+      const norm = normalizeInlines(inlines);
+      const maxSize = Math.max(...runs.map((r) => r.size));
+      if (text.trimStart().startsWith("•")) {
+        const stripped = norm.map((n) => n.kind === "text"
+          ? { ...n, text: n.text.replace(/^•\s*/, "") } : n);
+        listItems.push({ blocks: [{ kind: "para",
+          children: normalizeInlines(stripped) }] });
+        continue;
+      }
+      flushList();
+      if (maxSize >= 36)
+        blocks.push({ kind: "heading", level: 1, children: norm });
+      else if (maxSize >= 30)
+        blocks.push({ kind: "heading", level: 2, children: norm });
+      else blocks.push({ kind: "para", children: norm });
+    }
+    flushList();
+    return blocks;
+  },
+  (blocks, losses) => {
+    const esc = (s: string) => [...s].map((ch) => {
+      const code = ch.codePointAt(0)!;
+      if (ch === "\\" || ch === "{" || ch === "}") return "\\" + ch;
+      if (code < 128) return ch;
+      return `\\u${code > 32767 ? code - 65536 : code}?`;
+    }).join("");
+    const inlines = (nodes: DocInline[]): string => nodes.map((n): string => {
+      switch (n.kind) {
+        case "text": return esc(n.text);
+        case "strong": return `{\\b ${inlines(n.children)}}`;
+        case "emphasis": return `{\\i ${inlines(n.children)}}`;
+        case "strike":
+          losses.t1("rtf/strike", "strikethrough emitted as italic");
+          return `{\\i ${inlines(n.children)}}`;
+        case "code": return `{\\f1 ${esc(n.text)}}`;
+        case "link":
+          losses.t1("rtf/link", `link to ${n.href} emitted as text + URL`);
+          return `${inlines(n.children)} (${esc(n.href)})`;
+        case "image":
+          losses.t1("rtf/image", `image ${n.src} emitted as alt text`);
+          return esc(n.alt || n.src);
+        case "math":
+          losses.t1("rtf/math", "math emitted as TeX text");
+          return esc(n.tex);
+        case "footnoteRef": return esc(`[${n.id}]`);
+        case "break": return "\\line ";
+        case "raw": return esc(rawText(n.lang, n.source, "rtf", losses, (s) => s));
+      }
+    }).join("");
+    const out: string[] = [];
+    const emitBlocks = (bs: DocBlock[]) => {
+      for (const b of bs) {
+        switch (b.kind) {
+          case "heading":
+            out.push(`\\pard\\fs${b.level === 1 ? 36 : b.level === 2 ? 30 : 26}` +
+              `\\b ${inlines(b.children)}\\b0\\fs24\\par`);
+            break;
+          case "para": out.push(`\\pard ${inlines(b.children)}\\par`); break;
+          case "list":
+            if (b.ordered)
+              losses.t1("rtf/ordered-list", "ordered list emitted with bullets");
+            for (const it of b.items)
+              out.push(`\\pard\\bullet\\tab ${it.blocks.map(blockPlain).map(esc).join(" ")}\\par`);
+            break;
+          case "code":
+            out.push(`\\pard\\f1 ${esc(b.text).replace(/\n/g, "\\line ")}\\f0\\par`);
+            break;
+          case "quote":
+            losses.t1("rtf/quote", "quote emitted as indented paragraphs");
+            emitBlocks(b.blocks);
+            break;
+          case "table":
+            losses.t1("rtf/table", "table emitted as tab-joined paragraphs");
+            for (const r of [...(b.header ? [b.header] : []), ...b.rows])
+              out.push(`\\pard ${r.map((c) => inlines(c)).join("\\tab ")}\\par`);
+            break;
+          case "hr": out.push("\\pard ---\\par"); break;
+          case "math":
+            losses.t1("rtf/math", "display math emitted as TeX text");
+            out.push(`\\pard ${esc(b.tex)}\\par`);
+            break;
+          case "meta": break;
+          case "data": case "rule": case "var":
+            losses.t1("rtf/data", `${b.kind} emitted as plain text`);
+            out.push(`\\pard\\f1 ${esc(blockPlain(b))}\\f0\\par`);
+            break;
+          case "element": emitBlocks(b.blocks); break;
+          case "comment": break;
+          case "footnoteDef":
+            out.push(`\\pard [${b.id}] ${b.blocks.map(blockPlain).map(esc).join(" ")}\\par`);
+            break;
+          case "raw":
+            out.push(`\\pard ${esc(rawText(b.lang, b.source, "rtf", losses, (s) => s))}\\par`);
+            break;
+        }
+      }
+    };
+    emitBlocks(blocks);
+    const meta = Object.assign({}, ...blocks
+      .filter((b) => b.kind === "meta")
+      .map((b) => (b as Extract<DocBlock, { kind: "meta" }>).entries));
+    const info = typeof meta.title === "string"
+      ? `{\\info{\\title ${esc(meta.title)}}}` : "";
+    return `{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0 Times New Roman;}` +
+      `{\\f1 Courier New;}}${info}\\fs24\n${out.join("\n")}\n}\n`;
+  });
+
+// ---- plain TeX -------------------------------------------------------------
+// NOT LaTeX (lang/latex owns .tex). Subset: paragraphs, {\bf } {\it }
+// {\tt } groups, $..$ / $$..$$ math, \item lists, \% \& escapes, \bye.
+// Macro definitions (\def/\let/\newcount...) and layout primitives are
+// raw T2 — TeX is a programming language, not faked as markup.
+export const tex = docPreset("lang/tex", "Plain TeX", [],
+  (src, losses) => {
+    const note = once(losses);
+    const blocks: DocBlock[] = [];
+    // split display math and macro-def lines first
+    const chunks = src.split(/(\$\$[\s\S]*?\$\$)/g);
+    const inlinesOf = (s: string): DocInline[] => {
+      const out: DocInline[] = [];
+      let i = 0, buf = "";
+      const flush = () => {
+        if (buf) out.push({ kind: "text", text: buf.replace(/\s+/g, " ") });
+        buf = "";
+      };
+      while (i < s.length) {
+        const rest = s.slice(i);
+        let m: RegExpExecArray | null;
+        if ((m = /^\$([^$]+)\$/.exec(rest))) {
+          flush();
+          out.push({ kind: "math", tex: m[1]! });
+          i += m[0].length;
+        } else if ((m = /^\{\\(bf|it|sl|tt|rm)\s+/.exec(rest))) {
+          flush();
+          let depth = 1, j = m[0].length;
+          while (j < rest.length && depth > 0) {
+            if (rest[j] === "{") depth++;
+            else if (rest[j] === "}") depth--;
+            if (depth > 0) j++;
+          }
+          const inner = inlinesOf(rest.slice(m[0].length, j));
+          if (m[1] === "bf") out.push({ kind: "strong", children: inner });
+          else if (m[1] === "it" || m[1] === "sl")
+            out.push({ kind: "emphasis", children: inner });
+          else if (m[1] === "tt")
+            out.push({ kind: "code", text: plainText(inner) });
+          else out.push(...inner);
+          i += j + 1;
+        } else if ((m = /^\\(bf|it|tt)\s+/.exec(rest))) {
+          note("T1", "tex/font-switch",
+            `\\${m[1]} switch without group; applied to rest of paragraph`);
+          flush();
+          const inner = inlinesOf(rest.slice(m[0].length));
+          out.push(m[1] === "bf" ? { kind: "strong", children: inner }
+            : m[1] === "it" ? { kind: "emphasis", children: inner }
+            : { kind: "code", text: plainText(inner) });
+          i = s.length;
+        } else if ((m = /^\\([%&#$_^{}~\\])/.exec(rest))) {
+          buf += m[1] === "\\" ? "\n" : m[1];
+          i += m[0].length;
+        } else if ((m = /^\\([a-zA-Z]+)\s?/.exec(rest))) {
+          const cmd = m[1]!;
+          if (["bye", "end", "par", "noindent", "indent", "smallskip",
+               "medskip", "bigskip", "vskip", "hskip", "break", "hfil",
+               "hfill", "centerline"].includes(cmd)) {
+            if (cmd === "centerline")
+              note("T1", "tex/centerline", "\\centerline layout dropped");
+            i += m[0].length;
+          } else {
+            note("T1", `tex/${cmd}`,
+              `\\${cmd} not modelled; command dropped, argument text kept`);
+            i += m[0].length;
+          }
+        } else if (rest.startsWith("%")) {
+          const nl = rest.indexOf("\n");
+          i += nl < 0 ? rest.length : nl;
+        } else { buf += rest[0]; i++; }
+      }
+      flush();
+      return normalizeInlines(out);
+    };
+    for (const chunk of chunks) {
+      if (chunk.startsWith("$$")) {
+        blocks.push({ kind: "math", tex: chunk.slice(2, -2).trim() });
+        continue;
+      }
+      for (const para of chunk.split(/\n\s*\n/)) {
+        const t = para.trim();
+        if (!t) continue;
+        if (/^\\(def|let|newcount|newdimen|newskip|newbox|newtoks|input|font)\b/m.test(t)) {
+          losses.t2("tex/macro",
+            "TeX macro/register definitions are programs, not document text; refused");
+          blocks.push({ kind: "raw", lang: "tex", source: t });
+          continue;
+        }
+        const itemLines = t.split("\n").filter((l) => /^\\item\b/.test(l.trim()));
+        if (itemLines.length && itemLines.length >= t.split("\n").filter((l) => l.trim()).length - 1) {
+          const items: DocListItem[] = [];
+          for (const part of t.split(/^\\item\s*/m).slice(1)) {
+            const label = /^\{([^}]*)\}\s*/.exec(part.trim());
+            if (label)
+              note("T1", "tex/item-label",
+                `\\item label {${label[1]}} dropped`);
+            items.push({ blocks: [{ kind: "para",
+              children: inlinesOf(part.trim().replace(/^\{[^}]*\}\s*/, "")) }] });
+          }
+          blocks.push({ kind: "list", ordered: false, items });
+          continue;
+        }
+        const inlines = inlinesOf(t.replace(/\\bye\s*$/, ""));
+        if (inlines.length) blocks.push({ kind: "para", children: inlines });
+      }
+    }
+    return blocks;
+  },
+  (blocks, losses) => {
+    const esc = (s: string) => s.replace(/([%&#$_^{}~\\])/g, "\\$1");
+    const inlines = (nodes: DocInline[]): string => nodes.map((n): string => {
+      switch (n.kind) {
+        case "text": return esc(n.text);
+        case "strong": return `{\\bf ${inlines(n.children)}}`;
+        case "emphasis": return `{\\it ${inlines(n.children)}}`;
+        case "strike":
+          losses.t1("tex/strike", "strikethrough emitted as italic");
+          return `{\\it ${inlines(n.children)}}`;
+        case "code": return `{\\tt ${esc(n.text)}}`;
+        case "link":
+          losses.t1("tex/link", `link to ${n.href} emitted as text + URL`);
+          return `${inlines(n.children)} (${esc(n.href)})`;
+        case "image":
+          losses.t1("tex/image", `image ${n.src} has no plain-TeX form; alt kept`);
+          return esc(n.alt || n.src);
+        case "math": return `$${n.tex}$`;
+        case "footnoteRef":
+          losses.t1("tex/footnote", `footnote [${n.id}] kept as text`);
+          return esc(`[${n.id}]`);
+        case "break": return "\\break\n";
+        case "raw": return rawText(n.lang, n.source, "tex", losses,
+          (s) => `% ${s}`);
+      }
+    }).join("");
+    const out: string[] = [];
+    for (const b of blocks) {
+      switch (b.kind) {
+        case "heading":
+          losses.t1("tex/heading",
+            "plain TeX has no headings; emitted as bold paragraph");
+          out.push(`{\\bf ${inlines(b.children)}}`);
+          break;
+        case "para": out.push(inlines(b.children)); break;
+        case "list":
+          if (b.ordered)
+            losses.t1("tex/ordered-list", "ordered list emitted as \\item bullets");
+          out.push(b.items.map((it) =>
+            `\\item{--} ${it.blocks.map(blockPlain).map(esc).join(" ")}`).join("\n"));
+          break;
+        case "code":
+          losses.t1("tex/code", "code block emitted as {\\tt} paragraph");
+          out.push(`{\\tt ${esc(b.text).replace(/\n/g, "\\break\n")}}`);
+          break;
+        case "quote":
+          out.push(b.blocks.map((x) => blockPlain(x)).map(esc).join("\n\n"));
+          break;
+        case "table":
+          losses.t1("tex/table", "table emitted as &-joined rows (no \\halign)");
+          out.push([...(b.header ? [b.header] : []), ...b.rows]
+            .map((r) => r.map((c) => inlines(c)).join(" & ")).join("\\cr\n"));
+          break;
+        case "hr": out.push("\\hrule"); break;
+        case "math": out.push(`$$\n${b.tex}\n$$`); break;
+        case "meta": break;
+        case "data": case "rule": case "var":
+          losses.t1("tex/data", `${b.kind} emitted as {\\tt} text`);
+          out.push(`{\\tt ${esc(blockPlain(b))}}`);
+          break;
+        case "element":
+          losses.t1("tex/element", `element <${b.tag}> bridged as contents`);
+          out.push(b.blocks.map(blockPlain).map(esc).join("\n\n"));
+          break;
+        case "comment": out.push(`% ${b.text}`); break;
+        case "footnoteDef":
+          out.push(`\\footnote{${b.id}}{${b.blocks.map(blockPlain).map(esc).join(" ")}}`);
+          break;
+        case "raw": out.push(rawText(b.lang, b.source, "tex", losses, (s) => `% ${s}`)); break;
+      }
+    }
+    return out.filter(Boolean).join("\n\n") + "\n\n\\bye\n";
+  });
+
+// ================================================================ binary codecs
+// Real bytes, base64 surface (T1 every use). Decoders are strict:
+// trailing bytes, bad lengths and unsupported type tags refuse T2.
+function b64decode(src: string, lang: string, losses: Losses): Uint8Array {
+  const clean = src.replace(/\s+/g, "");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean) || clean.length % 4 === 1)
+    throw new Error(`${lang}: input is not base64 (the preset surface is ` +
+      `text; feed base64 of the raw ${lang} bytes)`);
+  losses.t1(`${lang}/base64-surface`,
+    `binary ${lang} bytes travel base64 over the text preset surface; ` +
+    `the codec itself is byte-exact`);
+  return new Uint8Array(Buffer.from(clean, "base64"));
+}
+function b64encode(bytes: Uint8Array, lang: string, losses: Losses): string {
+  losses.t1(`${lang}/base64-surface`,
+    `binary ${lang} bytes travel base64 over the text preset surface; ` +
+    `the codec itself is byte-exact`);
+  return Buffer.from(bytes).toString("base64") + "\n";
+}
+class ByteReader {
+  pos = 0;
+  constructor(public buf: Uint8Array, public lang: string) {}
+  need(n: number) {
+    if (this.pos + n > this.buf.length)
+      throw new Error(`${this.lang}: truncated input at byte ${this.pos}`);
+  }
+  u8() { this.need(1); return this.buf[this.pos++]!; }
+  bytes(n: number) { this.need(n); const b = this.buf.slice(this.pos, this.pos + n); this.pos += n; return b; }
+  view(n: number) { return new DataView(this.bytes(n).buffer); }
+  done() {
+    if (this.pos !== this.buf.length)
+      throw new Error(`${this.lang}: ${this.buf.length - this.pos} trailing byte(s)`);
+  }
+}
+class ByteWriter {
+  out: number[] = [];
+  u8(n: number) { this.out.push(n & 0xff); }
+  bytes(b: Uint8Array | number[]) { for (const x of b) this.out.push(x & 0xff); }
+  done() { return new Uint8Array(this.out); }
+}
+
+// ---- BSON ------------------------------------------------------------------
+// double/string/document/array/binary(0x00)/ObjectId/bool/datetime/null/
+// int32/int64. decimal128, regex, JS code, DBPointer, symbol, min/max
+// key: T2 with the exact type name.
+function bsonDecode(bytes: Uint8Array, losses: Losses): DocData {
+  const r = new ByteReader(bytes, "bson");
+  const readDoc = (isArray: boolean): DocData => {
+    const len = r.view(4).getInt32(0, true);
+    const start = r.pos - 4;
+    const obj: Obj = {};
+    const arr: DocData[] = [];
+    for (;;) {
+      const type = r.u8();
+      if (type === 0) break;
+      let key = "";
+      for (;;) { const c = r.u8(); if (c === 0) break; key += String.fromCharCode(c); }
+      const value = readValue(type, key);
+      if (isArray) arr[parseInt(key, 10)] = value;
+      else obj[key] = value;
+    }
+    if (r.pos - start !== len)
+      throw new Error(`bson: document length ${len} != consumed ${r.pos - start}`);
+    return isArray ? arr : obj;
+  };
+  const readValue = (type: number, key: string): DocData => {
+    switch (type) {
+      case 0x01: return r.view(8).getFloat64(0, true);
+      case 0x02: case 0x0e: {
+        if (type === 0x0e)
+          losses.t1("bson/symbol", `symbol at ${key} bridged as string`);
+        const len = r.view(4).getInt32(0, true);
+        const s = new TextDecoder().decode(r.bytes(len - 1));
+        if (r.u8() !== 0) throw new Error("bson: string missing NUL terminator");
+        return s;
+      }
+      case 0x03: return readDoc(false);
+      case 0x04: return readDoc(true);
+      case 0x05: {
+        const len = r.view(4).getInt32(0, true);
+        const subtype = r.u8();
+        const data = r.bytes(len);
+        losses.t1("bson/binary",
+          `binary subtype 0x${subtype.toString(16)} at ${key} bridged as base64 string`);
+        return Buffer.from(data).toString("base64");
+      }
+      case 0x07: {
+        const hex = [...r.bytes(12)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        losses.t1("bson/objectid", `ObjectId at ${key} bridged as hex string`);
+        return hex;
+      }
+      case 0x08: return r.u8() !== 0;
+      case 0x09: {
+        const ms = Number(r.view(8).getBigInt64(0, true));
+        losses.t1("bson/datetime", `datetime at ${key} bridged as ISO string`);
+        return new Date(ms).toISOString();
+      }
+      case 0x0a: return null;
+      case 0x10: return r.view(4).getInt32(0, true);
+      case 0x11: {
+        const v = r.view(8).getBigUint64(0, true);
+        losses.t1("bson/timestamp", `timestamp at ${key} bridged as number`);
+        return Number(v);
+      }
+      case 0x12: {
+        const v = r.view(8).getBigInt64(0, true);
+        if (v > BigInt(Number.MAX_SAFE_INTEGER) ||
+            v < BigInt(Number.MIN_SAFE_INTEGER)) {
+          losses.t2("bson/int64-range",
+            `int64 at ${key} exceeds JS safe integer range; refused`);
+          return 0;
+        }
+        return Number(v);
+      }
+      default: {
+        const names: Record<number, string> = {
+          0x06: "undefined", 0x0b: "regex", 0x0c: "dbpointer",
+          0x0d: "javascript code", 0x0f: "code with scope",
+          0x13: "decimal128", 0xff: "minkey", 0x7f: "maxkey",
+        };
+        throw new Error(`bson: type 0x${type.toString(16)} ` +
+          `(${names[type] ?? "unknown"}) at ${key} is not modelled; refused`);
+      }
+    }
+  };
+  const value = readDoc(false);
+  r.done();
+  return value;
+}
+function bsonEncode(value: DocData, losses: Losses): Uint8Array {
+  let root: Obj;
+  if (isObj(value)) root = value;
+  else {
+    losses.t1("bson/root", "BSON root must be a document; value wrapped as {value}");
+    root = { value };
+  }
+  const enc = new TextEncoder();
+  const writeDoc = (obj: Obj | DocData[]): Uint8Array => {
+    const body = new ByteWriter();
+    const entries: [string, DocData][] = Array.isArray(obj)
+      ? obj.map((v, k) => [String(k), v]) : Object.entries(obj);
+    for (const [key, v] of entries) {
+      if (key.includes("\0")) {
+        losses.t2("bson/key", `key ${JSON.stringify(key)} contains NUL`);
+        continue;
+      }
+      const keyBytes = [...enc.encode(key), 0];
+      if (v === null) { body.u8(0x0a); body.bytes(keyBytes); }
+      else if (typeof v === "boolean") {
+        body.u8(0x08); body.bytes(keyBytes); body.u8(v ? 1 : 0);
+      } else if (typeof v === "number") {
+        if (Number.isInteger(v) && v >= -2147483648 && v <= 2147483647) {
+          body.u8(0x10); body.bytes(keyBytes);
+          const b = new Uint8Array(4);
+          new DataView(b.buffer).setInt32(0, v, true);
+          body.bytes(b);
+        } else if (Number.isInteger(v) && Number.isSafeInteger(v)) {
+          body.u8(0x12); body.bytes(keyBytes);
+          const b = new Uint8Array(8);
+          new DataView(b.buffer).setBigInt64(0, BigInt(v), true);
+          body.bytes(b);
+        } else {
+          body.u8(0x01); body.bytes(keyBytes);
+          const b = new Uint8Array(8);
+          new DataView(b.buffer).setFloat64(0, v, true);
+          body.bytes(b);
+        }
+      } else if (typeof v === "string") {
+        body.u8(0x02); body.bytes(keyBytes);
+        const sb = enc.encode(v);
+        const len = new Uint8Array(4);
+        new DataView(len.buffer).setInt32(0, sb.length + 1, true);
+        body.bytes(len); body.bytes(sb); body.u8(0);
+      } else if (Array.isArray(v)) {
+        body.u8(0x04); body.bytes(keyBytes); body.bytes(writeDoc(v));
+      } else {
+        body.u8(0x03); body.bytes(keyBytes); body.bytes(writeDoc(v));
+      }
+    }
+    const total = body.out.length + 5;
+    const out = new ByteWriter();
+    const len = new Uint8Array(4);
+    new DataView(len.buffer).setInt32(0, total, true);
+    out.bytes(len); out.bytes(body.out); out.u8(0);
+    return out.done();
+  };
+  return writeDoc(root);
+}
+export const bson = dataPreset("lang/bson", "BSON", ["bson"],
+  (s, l) => bsonDecode(b64decode(s, "bson", l), l),
+  (v, l) => b64encode(bsonEncode(v, l), "bson", l));
+
+// ---- CBOR (RFC 8949 subset) -------------------------------------------------
+function cborDecode(bytes: Uint8Array, losses: Losses): DocData {
+  const r = new ByteReader(bytes, "cbor");
+  const readArg = (info: number): bigint => {
+    if (info < 24) return BigInt(info);
+    if (info === 24) return BigInt(r.u8());
+    if (info === 25) return BigInt(r.view(2).getUint16(0, false));
+    if (info === 26) return BigInt(r.view(4).getUint32(0, false));
+    if (info === 27) return r.view(8).getBigUint64(0, false);
+    throw new Error(`cbor: reserved additional info ${info}`);
+  };
+  const toNum = (v: bigint): number => {
+    if (v > BigInt(Number.MAX_SAFE_INTEGER) ||
+        v < BigInt(Number.MIN_SAFE_INTEGER)) {
+      losses.t2("cbor/int-range", `integer ${v} exceeds JS safe range; refused`);
+      return 0;
+    }
+    return Number(v);
+  };
+  const read = (): DocData => {
+    const ib = r.u8();
+    const major = ib >> 5, info = ib & 0x1f;
+    switch (major) {
+      case 0: return toNum(readArg(info));
+      case 1: return toNum(-1n - readArg(info));
+      case 2: case 3: {
+        const chunks: Uint8Array[] = [];
+        if (info === 31) {
+          for (;;) {
+            const next = r.buf[r.pos]!;
+            if (next === 0xff) { r.pos++; break; }
+            const v = read();
+            chunks.push(typeof v === "string"
+              ? new TextEncoder().encode(v)
+              : new Uint8Array(Buffer.from(String(v), "base64")));
+          }
+        } else chunks.push(r.bytes(Number(readArg(info))));
+        const all = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+        if (major === 3) return all.toString("utf8");
+        losses.t1("cbor/bytes", "byte string bridged as base64 string");
+        return all.toString("base64");
+      }
+      case 4: {
+        const arr: DocData[] = [];
+        if (info === 31) {
+          while (r.buf[r.pos] !== 0xff) arr.push(read());
+          r.pos++;
+        } else {
+          const n = Number(readArg(info));
+          for (let k = 0; k < n; k++) arr.push(read());
+        }
+        return arr;
+      }
+      case 5: {
+        const obj: Obj = {};
+        const entry = () => {
+          const k = read();
+          if (typeof k !== "string") {
+            losses.t2("cbor/map-key",
+              `non-string map key ${JSON.stringify(k)} has no DocData form; refused`);
+            read();
+            return;
+          }
+          obj[k] = read();
+        };
+        if (info === 31) {
+          while (r.buf[r.pos] !== 0xff) entry();
+          r.pos++;
+        } else {
+          const n = Number(readArg(info));
+          for (let k = 0; k < n; k++) entry();
+        }
+        return obj;
+      }
+      case 6: {
+        const tag = readArg(info);
+        losses.t1("cbor/tag", `tag ${tag} unwrapped; tagged value kept`);
+        return read();
+      }
+      case 7: {
+        if (info === 20) return false;
+        if (info === 21) return true;
+        if (info === 22) return null;
+        if (info === 23) {
+          losses.t1("cbor/undefined", "undefined bridged as null");
+          return null;
+        }
+        if (info === 25) {
+          // float16
+          const bits = r.view(2).getUint16(0, false);
+          const sign = (bits >> 15) & 1, exp = (bits >> 10) & 0x1f,
+            frac = bits & 0x3ff;
+          if (exp === 0) return (sign ? -1 : 1) * (frac / 1024) * 2 ** -14;
+          if (exp === 31) return frac ? NaN : (sign ? -Infinity : Infinity);
+          return (sign ? -1 : 1) * (1 + frac / 1024) * 2 ** (exp - 15);
+        }
+        if (info === 26) return r.view(4).getFloat32(0, false);
+        if (info === 27) return r.view(8).getFloat64(0, false);
+        if (info === 24) {
+          const simple = r.u8();
+          losses.t2("cbor/simple", `simple value ${simple} not modelled; refused`);
+          return null;
+        }
+        throw new Error(`cbor: unsupported simple/float info ${info}`);
+      }
+      default: throw new Error(`cbor: bad major type ${major}`);
+    }
+  };
+  const value = read();
+  r.done();
+  return value;
+}
+function cborEncode(value: DocData, losses: Losses): Uint8Array {
+  const w = new ByteWriter();
+  const head = (major: number, arg: number) => {
+    if (arg < 24) w.u8((major << 5) | arg);
+    else if (arg < 256) { w.u8((major << 5) | 24); w.u8(arg); }
+    else if (arg < 65536) {
+      w.u8((major << 5) | 25);
+      const b = new Uint8Array(2);
+      new DataView(b.buffer).setUint16(0, arg, false); w.bytes(b);
+    } else if (arg < 4294967296) {
+      w.u8((major << 5) | 26);
+      const b = new Uint8Array(4);
+      new DataView(b.buffer).setUint32(0, arg, false); w.bytes(b);
+    } else {
+      w.u8((major << 5) | 27);
+      const b = new Uint8Array(8);
+      new DataView(b.buffer).setBigUint64(0, BigInt(arg), false); w.bytes(b);
+    }
+  };
+  const write = (v: DocData) => {
+    if (v === null) w.u8(0xf6);
+    else if (v === false) w.u8(0xf4);
+    else if (v === true) w.u8(0xf5);
+    else if (typeof v === "number") {
+      if (Number.isInteger(v) && v >= 0) head(0, v);
+      else if (Number.isInteger(v)) head(1, -1 - v);
+      else {
+        w.u8(0xfb);
+        const b = new Uint8Array(8);
+        new DataView(b.buffer).setFloat64(0, v, false); w.bytes(b);
+      }
+    } else if (typeof v === "string") {
+      const sb = new TextEncoder().encode(v);
+      head(3, sb.length); w.bytes(sb);
+    } else if (Array.isArray(v)) {
+      head(4, v.length);
+      v.forEach(write);
+    } else {
+      const entries = Object.entries(v);
+      head(5, entries.length);
+      for (const [k, val] of entries) { write(k); write(val); }
+    }
+  };
+  void losses;
+  write(value);
+  return w.done();
+}
+export const cbor = dataPreset("lang/cbor", "CBOR", ["cbor"],
+  (s, l) => cborDecode(b64decode(s, "cbor", l), l),
+  (v, l) => b64encode(cborEncode(v, l), "cbor", l));
+
+// ---- MessagePack -------------------------------------------------------------
+function msgpackDecode(bytes: Uint8Array, losses: Losses): DocData {
+  const r = new ByteReader(bytes, "messagepack");
+  const read = (): DocData => {
+    const b = r.u8();
+    if (b <= 0x7f) return b;
+    if (b >= 0xe0) return b - 256;
+    if ((b & 0xf0) === 0x80) return readMap(b & 0x0f);
+    if ((b & 0xf0) === 0x90) return readArray(b & 0x0f);
+    if ((b & 0xe0) === 0xa0) return readStr(b & 0x1f);
+    switch (b) {
+      case 0xc0: return null;
+      case 0xc2: return false;
+      case 0xc3: return true;
+      case 0xc4: case 0xc5: case 0xc6: {
+        const len = b === 0xc4 ? r.u8()
+          : b === 0xc5 ? r.view(2).getUint16(0, false)
+          : r.view(4).getUint32(0, false);
+        losses.t1("messagepack/bin", "bin payload bridged as base64 string");
+        return Buffer.from(r.bytes(len)).toString("base64");
+      }
+      case 0xca: return r.view(4).getFloat32(0, false);
+      case 0xcb: return r.view(8).getFloat64(0, false);
+      case 0xcc: return r.u8();
+      case 0xcd: return r.view(2).getUint16(0, false);
+      case 0xce: return r.view(4).getUint32(0, false);
+      case 0xcf: {
+        const v = r.view(8).getBigUint64(0, false);
+        if (v > BigInt(Number.MAX_SAFE_INTEGER)) {
+          losses.t2("messagepack/int-range", `uint64 ${v} exceeds JS safe range`);
+          return 0;
+        }
+        return Number(v);
+      }
+      case 0xd0: return r.view(1).getInt8(0);
+      case 0xd1: return r.view(2).getInt16(0, false);
+      case 0xd2: return r.view(4).getInt32(0, false);
+      case 0xd3: {
+        const v = r.view(8).getBigInt64(0, false);
+        if (v > BigInt(Number.MAX_SAFE_INTEGER) ||
+            v < BigInt(Number.MIN_SAFE_INTEGER)) {
+          losses.t2("messagepack/int-range", `int64 ${v} exceeds JS safe range`);
+          return 0;
+        }
+        return Number(v);
+      }
+      case 0xd9: return readStr(r.u8());
+      case 0xda: return readStr(r.view(2).getUint16(0, false));
+      case 0xdb: return readStr(r.view(4).getUint32(0, false));
+      case 0xdc: return readArray(r.view(2).getUint16(0, false));
+      case 0xdd: return readArray(r.view(4).getUint32(0, false));
+      case 0xde: return readMap(r.view(2).getUint16(0, false));
+      case 0xdf: return readMap(r.view(4).getUint32(0, false));
+      case 0xc1:
+        throw new Error("messagepack: 0xc1 is never used; corrupt input");
+      default:
+        // fixext 0xd4-0xd8, ext 0xc7-0xc9
+        throw new Error(`messagepack: ext type 0x${b.toString(16)} ` +
+          `is application-defined and not modelled; refused`);
+    }
+  };
+  const readStr = (len: number) => new TextDecoder().decode(r.bytes(len));
+  const readArray = (n: number) => Array.from({ length: n }, () => read());
+  const readMap = (n: number) => {
+    const obj: Obj = {};
+    for (let k = 0; k < n; k++) {
+      const key = read();
+      if (typeof key !== "string") {
+        losses.t2("messagepack/map-key",
+          `non-string map key ${JSON.stringify(key)} has no DocData form; refused`);
+        read();
+        continue;
+      }
+      obj[key] = read();
+    }
+    return obj;
+  };
+  const value = read();
+  r.done();
+  return value;
+}
+function msgpackEncode(value: DocData): Uint8Array {
+  const w = new ByteWriter();
+  const u16 = (n: number) => {
+    const b = new Uint8Array(2);
+    new DataView(b.buffer).setUint16(0, n, false); w.bytes(b);
+  };
+  const u32 = (n: number) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, n, false); w.bytes(b);
+  };
+  const write = (v: DocData) => {
+    if (v === null) w.u8(0xc0);
+    else if (v === false) w.u8(0xc2);
+    else if (v === true) w.u8(0xc3);
+    else if (typeof v === "number") {
+      if (Number.isInteger(v) && v >= 0 && v <= 127) w.u8(v);
+      else if (Number.isInteger(v) && v >= -32 && v < 0) w.u8(v + 256);
+      else if (Number.isInteger(v) && v >= 0 && v <= 0xff) { w.u8(0xcc); w.u8(v); }
+      else if (Number.isInteger(v) && v >= 0 && v <= 0xffff) { w.u8(0xcd); u16(v); }
+      else if (Number.isInteger(v) && v >= 0 && v <= 0xffffffff) { w.u8(0xce); u32(v); }
+      else if (Number.isInteger(v) && v >= -128 && v < 0) {
+        w.u8(0xd0); w.u8(v + 256);
+      } else if (Number.isInteger(v) && v >= -32768 && v < 0) {
+        w.u8(0xd1);
+        const b = new Uint8Array(2);
+        new DataView(b.buffer).setInt16(0, v, false); w.bytes(b);
+      } else if (Number.isInteger(v)) {
+        w.u8(0xd3);
+        const b = new Uint8Array(8);
+        new DataView(b.buffer).setBigInt64(0, BigInt(v), false); w.bytes(b);
+      } else {
+        w.u8(0xcb);
+        const b = new Uint8Array(8);
+        new DataView(b.buffer).setFloat64(0, v, false); w.bytes(b);
+      }
+    } else if (typeof v === "string") {
+      const sb = new TextEncoder().encode(v);
+      if (sb.length < 32) w.u8(0xa0 | sb.length);
+      else if (sb.length <= 0xff) { w.u8(0xd9); w.u8(sb.length); }
+      else if (sb.length <= 0xffff) { w.u8(0xda); u16(sb.length); }
+      else { w.u8(0xdb); u32(sb.length); }
+      w.bytes(sb);
+    } else if (Array.isArray(v)) {
+      if (v.length < 16) w.u8(0x90 | v.length);
+      else if (v.length <= 0xffff) { w.u8(0xdc); u16(v.length); }
+      else { w.u8(0xdd); u32(v.length); }
+      v.forEach(write);
+    } else {
+      const entries = Object.entries(v);
+      if (entries.length < 16) w.u8(0x80 | entries.length);
+      else if (entries.length <= 0xffff) { w.u8(0xde); u16(entries.length); }
+      else { w.u8(0xdf); u32(entries.length); }
+      for (const [k, val] of entries) { write(k); write(val); }
+    }
+  };
+  write(value);
+  return w.done();
+}
+export const messagepack = dataPreset("lang/messagepack", "MessagePack",
+  ["msgpack"],
+  (s, l) => msgpackDecode(b64decode(s, "messagepack", l), l),
+  (v, l) => b64encode(msgpackEncode(v), "messagepack", l));
+
+// ---- MIDI (Standard MIDI File) ----------------------------------------------
+// Model: {format, ticksPerQuarter, tracks:[{name?, notes:[{pitch, start,
+// duration, velocity, channel}]}]} — ticks are delta-accumulated.
+// Tempo/time-signature meta kept on track 0 as {tempoUsPerQuarter}.
+// Control change / pitch bend / program / aftertouch / sysex: T1 counts
+// on lift (they change the sound; reported, not silently dropped).
+type MidiNote = { pitch: number; start: number; duration: number;
+  velocity: number; channel: number };
+function midiDecode(bytes: Uint8Array, losses: Losses): DocData {
+  const r = new ByteReader(bytes, "midi");
+  const tag = (want: string) => {
+    const got = new TextDecoder().decode(r.bytes(4));
+    if (got !== want)
+      throw new Error(`midi: expected ${want} chunk, got ${JSON.stringify(got)}`);
+  };
+  tag("MThd");
+  const headerLen = r.view(4).getUint32(0, false);
+  const format = r.view(2).getUint16(0, false);
+  const nTracks = r.view(2).getUint16(0, false);
+  const division = r.view(2).getUint16(0, false);
+  if (headerLen > 6) r.bytes(headerLen - 6);
+  if (division & 0x8000)
+    losses.t2("midi/smpte-division",
+      "SMPTE time division not modelled; ticks are frame-based");
+  const tracks: DocData[] = [];
+  const dropped = new Map<string, number>();
+  const drop = (kind: string) => dropped.set(kind, (dropped.get(kind) ?? 0) + 1);
+  for (let t = 0; t < nTracks; t++) {
+    tag("MTrk");
+    const len = r.view(4).getUint32(0, false);
+    const end = r.pos + len;
+    let tick = 0, running = 0;
+    const notes: MidiNote[] = [];
+    const open = new Map<string, { start: number; velocity: number }[]>();
+    let name: string | undefined;
+    let tempo: number | undefined;
+    const vlq = () => {
+      let v = 0;
+      for (;;) {
+        const b = r.u8();
+        v = (v << 7) | (b & 0x7f);
+        if (!(b & 0x80)) return v;
+      }
+    };
+    while (r.pos < end) {
+      tick += vlq();
+      let status = r.buf[r.pos]!;
+      if (status & 0x80) { r.pos++; running = status; }
+      else status = running;
+      if (status === 0xff) {
+        const type = r.u8();
+        const mlen = vlq();
+        const data = r.bytes(mlen);
+        if (type === 0x03) name = new TextDecoder().decode(data);
+        else if (type === 0x51 && mlen === 3)
+          tempo = (data[0]! << 16) | (data[1]! << 8) | data[2]!;
+        else if (type === 0x2f) { /* end of track */ }
+        else drop(`meta-0x${type.toString(16)}`);
+        running = 0;
+        continue;
+      }
+      if (status === 0xf0 || status === 0xf7) {
+        const slen = vlq();
+        r.bytes(slen);
+        drop("sysex");
+        running = 0;
+        continue;
+      }
+      const kind = status & 0xf0, channel = status & 0x0f;
+      const d1 = r.u8();
+      const d2 = kind === 0xc0 || kind === 0xd0 ? 0 : r.u8();
+      if (kind === 0x90 && d2 > 0) {
+        const key = `${channel}:${d1}`;
+        if (!open.has(key)) open.set(key, []);
+        open.get(key)!.push({ start: tick, velocity: d2 });
+      } else if (kind === 0x80 || (kind === 0x90 && d2 === 0)) {
+        const key = `${channel}:${d1}`;
+        const stack = open.get(key);
+        const started = stack?.shift();
+        if (started)
+          notes.push({ pitch: d1, start: started.start,
+            duration: tick - started.start, velocity: started.velocity,
+            channel });
+        else drop("unmatched-note-off");
+      } else {
+        drop({ 0xa0: "poly-aftertouch", 0xb0: "control-change",
+          0xc0: "program-change", 0xd0: "channel-aftertouch",
+          0xe0: "pitch-bend" }[kind] ?? `status-0x${kind.toString(16)}`);
+      }
+    }
+    for (const [key, stack] of open)
+      for (const s of stack) {
+        losses.t1("midi/unclosed-note",
+          `note ${key} never released; duration closed at track end`);
+        notes.push({ pitch: parseInt(key.split(":")[1]!, 10), start: s.start,
+          duration: tick - s.start, velocity: s.velocity,
+          channel: parseInt(key.split(":")[0]!, 10) });
+      }
+    notes.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
+    tracks.push({
+      ...(name ? { name } : {}),
+      ...(tempo ? { tempoUsPerQuarter: tempo } : {}),
+      notes: notes as unknown as DocData,
+    });
+  }
+  for (const [kind, count] of dropped)
+    losses.t1(`midi/${kind}`,
+      `${count} ${kind} event(s) not modelled; notes/timing only`);
+  return { format, ticksPerQuarter: division & 0x7fff, tracks };
+}
+function midiEncode(value: DocData, losses: Losses): Uint8Array {
+  if (!isObj(value) || !Array.isArray(value.tracks))
+    throw new Error("midi: needs {tracks:[{notes:[{pitch,start,duration," +
+      "velocity,channel}]}]}; got " +
+      (Array.isArray(value) ? "array" : typeof value));
+  const tpq = typeof value.ticksPerQuarter === "number"
+    ? value.ticksPerQuarter : 480;
+  const trackList = value.tracks as DocData[];
+  const w = new ByteWriter();
+  const u16 = (n: number) => { w.u8(n >> 8); w.u8(n); };
+  const u32 = (n: number) => { w.u8(n >> 24); w.u8(n >> 16); w.u8(n >> 8); w.u8(n); };
+  w.bytes(new TextEncoder().encode("MThd"));
+  u32(6);
+  u16(trackList.length > 1 ? 1 : 0);
+  u16(trackList.length);
+  u16(tpq);
+  const vlq = (tw: ByteWriter, v: number) => {
+    const stack = [v & 0x7f];
+    v >>= 7;
+    while (v > 0) { stack.push((v & 0x7f) | 0x80); v >>= 7; }
+    tw.bytes(stack.reverse());
+  };
+  for (const track of trackList) {
+    const tw = new ByteWriter();
+    const tr = isObj(track) ? track : {};
+    if (typeof tr.name === "string") {
+      const nb = new TextEncoder().encode(tr.name);
+      vlq(tw, 0); tw.bytes([0xff, 0x03]); vlq(tw, nb.length); tw.bytes(nb);
+    }
+    if (typeof tr.tempoUsPerQuarter === "number") {
+      const tempo = tr.tempoUsPerQuarter;
+      vlq(tw, 0);
+      tw.bytes([0xff, 0x51, 0x03, tempo >> 16, tempo >> 8, tempo]);
+    }
+    type Ev = { tick: number; bytes: number[]; off: boolean };
+    const events: Ev[] = [];
+    const notes = Array.isArray(tr.notes) ? tr.notes : [];
+    for (const n of notes as DocData[]) {
+      if (!isObj(n) || typeof n.pitch !== "number") {
+        losses.t2("midi/note-shape", `note ${JSON.stringify(n)} has no pitch`);
+        continue;
+      }
+      const start = typeof n.start === "number" ? n.start : 0;
+      const duration = typeof n.duration === "number" ? n.duration : tpq;
+      const velocity = typeof n.velocity === "number" ? n.velocity : 64;
+      const channel = typeof n.channel === "number" ? n.channel & 0x0f : 0;
+      events.push({ tick: start, off: false,
+        bytes: [0x90 | channel, n.pitch & 0x7f, velocity & 0x7f] });
+      events.push({ tick: start + duration, off: true,
+        bytes: [0x80 | channel, n.pitch & 0x7f, 0] });
+    }
+    events.sort((a, b) => a.tick - b.tick || Number(b.off) - Number(a.off));
+    let last = 0;
+    for (const ev of events) {
+      vlq(tw, Math.max(0, ev.tick - last));
+      last = ev.tick;
+      tw.bytes(ev.bytes);
+    }
+    vlq(tw, 0);
+    tw.bytes([0xff, 0x2f, 0x00]);
+    w.bytes(new TextEncoder().encode("MTrk"));
+    u32(tw.out.length);
+    w.bytes(tw.out);
+  }
+  return w.done();
+}
+export const midi = dataPreset("lang/midi", "MIDI", ["mid", "midi"],
+  (s, l) => midiDecode(b64decode(s, "midi", l), l),
+  (v, l) => b64encode(midiEncode(v, l), "midi", l));
+
+// ================================================================ data text
+// ---- HJSON -----------------------------------------------------------------
+// Quoteless strings, optional commas/root braces, # // /* */ comments,
+// multiline ''' strings. Emit: quoteless where safe, quoted otherwise.
+function parseHjson(src: string, losses: Losses): DocData {
+  let i = 0;
+  const skipWsComments = () => {
+    for (;;) {
+      while (i < src.length && /[ \t\r\n,]/.test(src[i]!)) i++;
+      if (src.startsWith("//", i) || src[i] === "#") {
+        while (i < src.length && src[i] !== "\n") i++;
+        continue;
+      }
+      if (src.startsWith("/*", i)) {
+        const end = src.indexOf("*/", i);
+        i = end < 0 ? src.length : end + 2;
+        continue;
+      }
+      break;
+    }
+  };
+  const parseValue = (rootLevel: boolean): DocData => {
+    skipWsComments();
+    const c = src[i];
+    if (c === "{") return parseObject();
+    if (c === "[") return parseArray();
+    if (src.startsWith("'''", i)) {
+      const end = src.indexOf("'''", i + 3);
+      const body = src.slice(i + 3, end < 0 ? src.length : end);
+      i = end < 0 ? src.length : end + 3;
+      // dedent by the closing line's indent (HJSON rule, simplified)
+      const ls = body.replace(/^\r?\n/, "").split("\n");
+      const indents = ls.filter((l) => l.trim())
+        .map((l) => l.length - l.trimStart().length);
+      const base = indents.length ? Math.min(...indents) : 0;
+      return ls.map((l) => l.slice(base)).join("\n").replace(/\n\s*$/, "");
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') { if (src[j] === "\\") j++; j++; }
+      const raw = src.slice(i, j + 1);
+      i = j + 1;
+      try { return JSON.parse(raw) as string; }
+      catch { losses.t2("hjson/parse", `bad quoted string ${raw}`); return raw; }
+    }
+    // quoteless: to end of line (or , } ] at root of array/object value)
+    let j = i;
+    while (j < src.length && src[j] !== "\n") j++;
+    let text = src.slice(i, j).trim();
+    // trailing comment in quoteless string is part of it per spec;
+    // but a trailing , } ] separator is not
+    if (!rootLevel) text = text.replace(/[,}\]]\s*$/, "").trim();
+    i = j;
+    if (text === "true") return true;
+    if (text === "false") return false;
+    if (text === "null") return null;
+    if (/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(text))
+      return Number(text);
+    return text;
+  };
+  const parseObject = (): Obj => {
+    i++; // {
+    const obj: Obj = {};
+    for (;;) {
+      skipWsComments();
+      if (i >= src.length) { losses.t2("hjson/parse", "unterminated object"); break; }
+      if (src[i] === "}") { i++; break; }
+      let key: string;
+      if (src[i] === '"') {
+        let j = i + 1;
+        while (j < src.length && src[j] !== '"') { if (src[j] === "\\") j++; j++; }
+        key = JSON.parse(src.slice(i, j + 1)) as string;
+        i = j + 1;
+      } else {
+        const m = /^[^:\s{}[\],]+/.exec(src.slice(i));
+        if (!m) { losses.t2("hjson/parse", `expected key at ${i}`); break; }
+        key = m[0];
+        i += m[0].length;
+      }
+      skipWsComments();
+      if (src[i] === ":") i++;
+      else losses.t2("hjson/parse", `expected : after key ${key}`);
+      obj[key] = parseValue(false);
+    }
+    return obj;
+  };
+  const parseArray = (): DocData[] => {
+    i++; // [
+    const arr: DocData[] = [];
+    for (;;) {
+      skipWsComments();
+      if (i >= src.length) { losses.t2("hjson/parse", "unterminated array"); break; }
+      if (src[i] === "]") { i++; break; }
+      arr.push(parseValue(false));
+    }
+    return arr;
+  };
+  skipWsComments();
+  // root braces optional: key: value lines without { }
+  if (src[i] !== "{" && src[i] !== "[" &&
+      /^"?[^:\n{}[\],]+"?\s*:/.test(src.slice(i))) {
+    const obj: Obj = {};
+    while (i < src.length) {
+      skipWsComments();
+      if (i >= src.length) break;
+      const m = /^"?([^:\n"]+?)"?\s*:/.exec(src.slice(i));
+      if (!m) { losses.t2("hjson/parse", `expected key at ${i}`); break; }
+      i += m[0].length;
+      obj[m[1]!.trim()] = parseValue(false);
+    }
+    return obj;
+  }
+  const value = parseValue(true);
+  skipWsComments();
+  if (i < src.length)
+    losses.t2("hjson/parse", `trailing content: ${src.slice(i, i + 40)}`);
+  return value;
+}
+function emitHjson(value: DocData, losses: Losses): string {
+  const quoteless = (s: string) =>
+    s !== "" && !/^\s|\s$/.test(s) && !/[{}[\],]/.test(s) &&
+    !/^(true|false|null|-?\d)/.test(s) && !s.includes("\n") &&
+    !s.startsWith("#") && !s.startsWith("//");
+  const scalar = (v: DocData): string => {
+    if (v === null) return "null";
+    if (typeof v === "boolean" || typeof v === "number") return String(v);
+    if (typeof v === "string")
+      return quoteless(v) ? v : JSON.stringify(v);
+    return JSON.stringify(v);
+  };
+  const write = (v: DocData, indent: number): string[] => {
+    const pad = "  ".repeat(indent);
+    if (isObj(v)) {
+      const out: string[] = [];
+      for (const [k, val] of Object.entries(v)) {
+        const key = /^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k);
+        if (isObj(val) && Object.keys(val).length)
+          out.push(`${pad}${key}: {`, ...write(val, indent + 1), `${pad}}`);
+        else if (Array.isArray(val) && val.length &&
+                 val.some((x) => isObj(x) || Array.isArray(x)))
+          out.push(`${pad}${key}: [`, ...write(val, indent + 1), `${pad}]`);
+        else if (Array.isArray(val))
+          out.push(`${pad}${key}: [${val.map(scalar).join(", ")}]`);
+        else if (isObj(val)) out.push(`${pad}${key}: {}`);
+        else out.push(`${pad}${key}: ${scalar(val)}`);
+      }
+      return out;
+    }
+    if (Array.isArray(v))
+      return v.flatMap((item) =>
+        isObj(item) || Array.isArray(item)
+          ? [`${pad}${Array.isArray(item) ? "[" : "{"}`,
+             ...write(item, indent + 1),
+             `${pad}${Array.isArray(item) ? "]" : "}"}`]
+          : [`${pad}${scalar(item)}`]);
+    return [`${pad}${scalar(v)}`];
+  };
+  void losses;
+  if (isObj(value)) return write(value, 0).join("\n") + "\n";
+  if (Array.isArray(value))
+    return "[\n" + write(value, 1).join("\n") + "\n]\n";
+  return scalar(value) + "\n";
+}
+export const hjson = dataPreset("lang/hjson", "HJSON", ["hjson"],
+  parseHjson, emitHjson);
+
+// ---- KDL -------------------------------------------------------------------
+// Document = node list: name args... prop=value { children }. Model:
+// [{name, args:[...], props:{...}, children:[...]}]. Type annotations
+// (type)name reported T1. Slashdash /- comments honoured (node dropped
+// with T1 — it is commented out, but never silently).
+type KdlNode = { name: string; args: DocData[]; props: Obj;
+  children: KdlNode[] };
+function parseKdl(src: string, losses: Losses): KdlNode[] {
+  let i = 0;
+  const skipSpace = (newlines: boolean) => {
+    for (;;) {
+      while (i < src.length &&
+             (newlines ? /[ \t\r\n;]/.test(src[i]!) : /[ \t]/.test(src[i]!))) i++;
+      if (src.startsWith("//", i)) {
+        while (i < src.length && src[i] !== "\n") i++;
+        continue;
+      }
+      if (src.startsWith("/*", i)) {
+        let depth = 1;
+        i += 2;
+        while (i < src.length && depth > 0) {
+          if (src.startsWith("/*", i)) { depth++; i += 2; }
+          else if (src.startsWith("*/", i)) { depth--; i += 2; }
+          else i++;
+        }
+        continue;
+      }
+      if (src[i] === "\\" && /\s/.test(src[i + 1] ?? "")) {
+        // line continuation
+        i++;
+        continue;
+      }
+      break;
+    }
+  };
+  const parseString = (): string => {
+    if (src.startsWith('#"', i) || src[i] === "#") {
+      const m = /^(#+)"/.exec(src.slice(i));
+      if (m) {
+        const hashes = m[1]!;
+        const end = src.indexOf(`"${hashes}`, i + m[0].length);
+        const body = src.slice(i + m[0].length, end < 0 ? src.length : end);
+        i = end < 0 ? src.length : end + 1 + hashes.length;
+        return body;
+      }
+    }
+    let j = i + 1;
+    while (j < src.length && src[j] !== '"') { if (src[j] === "\\") j++; j++; }
+    const raw = src.slice(i, j + 1);
+    i = j + 1;
+    try { return JSON.parse(raw) as string; }
+    catch { return raw.slice(1, -1); }
+  };
+  const parseValue = (): DocData => {
+    skipSpace(false);
+    if (src[i] === "(") {
+      const end = src.indexOf(")", i);
+      losses.t1("kdl/type-annotation",
+        `type annotation ${src.slice(i, end + 1)} dropped`);
+      i = end + 1;
+      return parseValue();
+    }
+    if (src[i] === '"' || src.startsWith('#"', i)) return parseString();
+    const m = /^[^\s;{}()=/]+/.exec(src.slice(i));
+    if (!m) throw new Error(`kdl: expected value at ${i}`);
+    const tok = m[0];
+    i += tok.length;
+    if (tok === "#true" || tok === "true") return true;
+    if (tok === "#false" || tok === "false") return false;
+    if (tok === "#null" || tok === "null") return null;
+    if (tok === "#inf") { losses.t1("kdl/inf", "#inf bridged as string"); return tok; }
+    if (tok === "#-inf") { losses.t1("kdl/inf", "#-inf bridged as string"); return tok; }
+    if (tok === "#nan") { losses.t1("kdl/nan", "#nan bridged as string"); return tok; }
+    const num = tok.replace(/_/g, "");
+    if (/^[+-]?0x[0-9a-fA-F]+$/.test(num)) return parseInt(num, 16);
+    if (/^[+-]?0o[0-7]+$/.test(num))
+      return parseInt(num.replace(/0o/, ""), 8) * (num.startsWith("-") ? -1 : 1);
+    if (/^[+-]?0b[01]+$/.test(num))
+      return parseInt(num.replace(/0b/, ""), 2) * (num.startsWith("-") ? -1 : 1);
+    if (/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(num))
+      return Number(num);
+    return tok; // bare identifier as string (KDL v1 style)
+  };
+  const parseNodes = (inBlock: boolean): KdlNode[] => {
+    const nodes: KdlNode[] = [];
+    for (;;) {
+      skipSpace(true);
+      if (i >= src.length) {
+        if (inBlock) losses.t2("kdl/parse", "unterminated children block");
+        break;
+      }
+      if (src[i] === "}") {
+        if (inBlock) { i++; break; }
+        losses.t2("kdl/parse", "unexpected }");
+        i++;
+        continue;
+      }
+      let slashdash = false;
+      if (src.startsWith("/-", i)) { slashdash = true; i += 2; skipSpace(false); }
+      if (src[i] === "(") {
+        const end = src.indexOf(")", i);
+        losses.t1("kdl/type-annotation",
+          `type annotation ${src.slice(i, end + 1)} dropped`);
+        i = end + 1;
+      }
+      let name: string;
+      if (src[i] === '"' || src.startsWith('#"', i)) name = parseString();
+      else {
+        const m = /^[^\s;{}()=/]+/.exec(src.slice(i));
+        if (!m) { losses.t2("kdl/parse", `expected node name at ${i}`); break; }
+        name = m[0];
+        i += m[0].length;
+      }
+      const node: KdlNode = { name, args: [], props: {}, children: [] };
+      for (;;) {
+        skipSpace(false);
+        if (i >= src.length || src[i] === "\n" || src[i] === ";" ||
+            src[i] === "}") break;
+        if (src.startsWith("/-", i)) {
+          losses.t1("kdl/slashdash", "slashdashed entry dropped (commented out)");
+          i += 2;
+          skipSpace(false);
+          if (src[i] === "{") { parseNodes(true); }
+          else {
+            // skip one arg/prop
+            const save = i;
+            const m = /^[^\s;{}()=/]+/.exec(src.slice(i));
+            if (m && src[i + m[0].length] === "=") {
+              i += m[0].length + 1;
+              parseValue();
+            } else { i = save; parseValue(); }
+          }
+          continue;
+        }
+        if (src[i] === "{") { i++; node.children = parseNodes(true); continue; }
+        // prop or arg?
+        const save = i;
+        let key: string | null = null;
+        if (src[i] === '"' || src.startsWith('#"', i)) {
+          const s = parseString();
+          if (src[i] === "=") key = s;
+          else { node.args.push(s); continue; }
+        } else {
+          const m = /^[^\s;{}()=/]+/.exec(src.slice(i));
+          if (m && src[i + m[0].length] === "=") {
+            key = m[0];
+            i += m[0].length;
+          }
+        }
+        if (key !== null) {
+          i++; // =
+          node.props[key] = parseValue();
+        } else {
+          i = save;
+          node.args.push(parseValue());
+        }
+      }
+      if (slashdash)
+        losses.t1("kdl/slashdash",
+          `slashdashed node "${name}" dropped (commented out)`);
+      else nodes.push(node);
+    }
+    return nodes;
+  };
+  return parseNodes(false);
+}
+function emitKdl(value: DocData, losses: Losses): string {
+  if (!Array.isArray(value)) {
+    shapeT2(losses, "kdl", "an array of nodes [{name,args,props,children}]", value);
+    return "";
+  }
+  const scalar = (v: DocData): string => {
+    if (v === null) return "#null";
+    if (typeof v === "boolean") return v ? "#true" : "#false";
+    if (typeof v === "number") return String(v);
+    if (typeof v === "string") return JSON.stringify(v);
+    losses.t2("kdl/shape", `nested ${Array.isArray(v) ? "array" : "object"} ` +
+      `cannot be a KDL argument; use children nodes`);
+    return "#null";
+  };
+  const ident = (s: string) =>
+    /^[A-Za-z_][A-Za-z0-9_-]*$/.test(s) ? s : JSON.stringify(s);
+  const write = (nodes: DocData[], indent: number): string[] => {
+    const out: string[] = [];
+    for (const n of nodes) {
+      if (!isObj(n) || typeof n.name !== "string") {
+        losses.t2("kdl/shape", `node ${JSON.stringify(n).slice(0, 60)} has no name`);
+        continue;
+      }
+      const pad = "    ".repeat(indent);
+      const args = Array.isArray(n.args) ? n.args : [];
+      const props = isObj(n.props) ? n.props : {};
+      const children = Array.isArray(n.children) ? n.children : [];
+      let line = pad + ident(n.name);
+      for (const a of args) line += " " + scalar(a);
+      for (const [k, v] of Object.entries(props))
+        line += ` ${ident(k)}=${scalar(v)}`;
+      if (children.length) {
+        out.push(line + " {", ...write(children, indent + 1), pad + "}");
+      } else out.push(line);
+    }
+    return out;
+  };
+  return write(value, 0).join("\n") + "\n";
+}
+export const kdl = dataPreset("lang/kdl", "KDL", ["kdl"],
+  (s, l) => parseKdl(s, l) as unknown as DocData, emitKdl);
+
+// ---- RON -------------------------------------------------------------------
+// Rusty Object Notation subset: structs Name(...)/Name{...}, tuples,
+// lists, maps {k: v}, strings/chars, numbers, bool, None/Some(x),
+// unit (). Named struct -> {$type:"Name", ...} (T1); tuple struct ->
+// {$type:"Name", $tuple:[...]}; Some(x) -> x (T1); char -> string (T1).
+function parseRon(src: string, losses: Losses): DocData {
+  let i = 0;
+  const skip = () => {
+    for (;;) {
+      while (i < src.length && /\s/.test(src[i]!)) i++;
+      if (src.startsWith("//", i)) {
+        while (i < src.length && src[i] !== "\n") i++;
+        continue;
+      }
+      if (src.startsWith("/*", i)) {
+        const end = src.indexOf("*/", i);
+        i = end < 0 ? src.length : end + 2;
+        continue;
+      }
+      break;
+    }
+  };
+  const parseValue = (): DocData => {
+    skip();
+    const c = src[i];
+    if (c === '"') {
+      if (src.startsWith('r#"', i) || src.startsWith('r"', i)) {
+        const hashes = /^r(#+)"/.exec(src.slice(i))?.[1] ?? "";
+        const start = i + 2 + hashes.length;
+        const end = src.indexOf(`"${hashes}`, start);
+        const body = src.slice(start, end < 0 ? src.length : end);
+        i = end < 0 ? src.length : end + 1 + hashes.length;
+        return body;
+      }
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') { if (src[j] === "\\") j++; j++; }
+      const raw = src.slice(i, j + 1);
+      i = j + 1;
+      try { return JSON.parse(raw) as string; } catch { return raw.slice(1, -1); }
+    }
+    if (c === "'") {
+      const end = src.indexOf("'", i + 1);
+      const body = src.slice(i + 1, end < 0 ? src.length : end);
+      i = end < 0 ? src.length : end + 1;
+      losses.t1("ron/char", `char '${body}' bridged as string`);
+      return body;
+    }
+    if (c === "[") {
+      i++;
+      const arr: DocData[] = [];
+      for (;;) {
+        skip();
+        if (src[i] === "]") { i++; break; }
+        arr.push(parseValue());
+        skip();
+        if (src[i] === ",") i++;
+      }
+      return arr;
+    }
+    if (c === "(") {
+      i++;
+      skip();
+      if (src[i] === ")") { i++; losses.t1("ron/unit", "unit () bridged as null"); return null; }
+      // struct fields name: value, or tuple values
+      const save = i;
+      const fieldRe = /^([A-Za-z_]\w*)\s*:/;
+      if (fieldRe.test(src.slice(i))) {
+        const obj: Obj = {};
+        for (;;) {
+          skip();
+          if (src[i] === ")") { i++; break; }
+          const m = fieldRe.exec(src.slice(i));
+          if (!m) { losses.t2("ron/parse", `expected field at ${i}`); break; }
+          i += m[0].length;
+          obj[m[1]!] = parseValue();
+          skip();
+          if (src[i] === ",") i++;
+        }
+        return obj;
+      }
+      i = save;
+      const items: DocData[] = [];
+      for (;;) {
+        skip();
+        if (src[i] === ")") { i++; break; }
+        items.push(parseValue());
+        skip();
+        if (src[i] === ",") i++;
+      }
+      return items.length === 1 ? items[0]! : items;
+    }
+    if (c === "{") {
+      i++;
+      const obj: Obj = {};
+      for (;;) {
+        skip();
+        if (src[i] === "}") { i++; break; }
+        const key = parseValue();
+        skip();
+        if (src[i] === ":") i++;
+        const value = parseValue();
+        if (typeof key === "string" || typeof key === "number")
+          obj[String(key)] = value;
+        else {
+          losses.t2("ron/map-key",
+            `non-scalar map key ${JSON.stringify(key)} refused`);
+        }
+        skip();
+        if (src[i] === ",") i++;
+      }
+      return obj;
+    }
+    const m = /^[A-Za-z_][\w:]*/.exec(src.slice(i));
+    if (m) {
+      const name = m[0];
+      i += name.length;
+      skip();
+      if (name === "true") return true;
+      if (name === "false") return false;
+      if (name === "None") return null;
+      if (name === "Some" && src[i] === "(") {
+        losses.t1("ron/option", "Some(x) bridged as x; None as null");
+        return parseValue();
+      }
+      if (src[i] === "(" || src[i] === "{") {
+        const inner = parseValue();
+        losses.t1("ron/named-struct",
+          `named struct ${name} bridged with $type tag`);
+        if (isObj(inner)) return { $type: name, ...inner };
+        if (Array.isArray(inner)) return { $type: name, $tuple: inner };
+        return { $type: name, $tuple: [inner] };
+      }
+      // bare enum variant
+      losses.t1("ron/variant", `enum variant ${name} bridged as string`);
+      return name;
+    }
+    const num = /^[+-]?(\d[\d_]*\.?\d*|\.\d+)([eE][+-]?\d+)?/.exec(src.slice(i));
+    if (num) {
+      i += num[0].length;
+      // integer suffixes i32/u64/f64...
+      const suffix = /^[iuf]\d+/.exec(src.slice(i));
+      if (suffix) i += suffix[0].length;
+      return Number(num[0].replace(/_/g, ""));
+    }
+    throw new Error(`ron: unexpected ${JSON.stringify(src.slice(i, i + 20))}`);
+  };
+  const value = parseValue();
+  skip();
+  if (i < src.length)
+    losses.t2("ron/parse", `trailing content: ${src.slice(i, i + 40)}`);
+  return value;
+}
+function emitRon(value: DocData, losses: Losses, indent = 0): string {
+  const pad = "    ".repeat(indent);
+  const padIn = "    ".repeat(indent + 1);
+  if (value === null) return "None";
+  if (typeof value === "boolean" || typeof value === "number")
+    return String(value);
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    if (!value.length) return "[]";
+    return "[\n" + value.map((v) =>
+      padIn + emitRon(v, losses, indent + 1) + ",").join("\n") +
+      "\n" + pad + "]";
+  }
+  const type = typeof value.$type === "string" ? value.$type : null;
+  if (type && Array.isArray(value.$tuple))
+    return `${type}(${value.$tuple.map((v) => emitRon(v, losses, indent)).join(", ")})`;
+  const entries = Object.entries(value).filter(([k]) => k !== "$type");
+  if (!entries.length) return type ? `${type}()` : "()";
+  const body = entries.map(([k, v]) =>
+    padIn + (/^[A-Za-z_]\w*$/.test(k) ? k : JSON.stringify(k)) +
+    ": " + emitRon(v, losses, indent + 1) + ",").join("\n");
+  // plain object without $type is a map in RON; with $type a struct
+  return type ? `${type}(\n${body}\n${pad})` : `{\n${body}\n${pad}}`;
+}
+export const ron = dataPreset("lang/ron", "RON", ["ron"],
+  parseRon, (v, l) => emitRon(v, l) + "\n");
+
+// ---- gitignore -------------------------------------------------------------
+// Model: array of pattern strings (negation ! and dir / kept verbatim).
+// Comments/blank lines are not patterns: T1 when dropped.
+export const gitignore = dataPreset("lang/gitignore", "gitignore",
+  ["gitignore"],
+  (src, losses) => {
+    const patterns: string[] = [];
+    let comments = 0;
+    for (const raw of lines(src)) {
+      const t = raw.trim();
+      if (!t) continue;
+      if (t.startsWith("#")) { comments++; continue; }
+      patterns.push(t);
+    }
+    if (comments)
+      losses.t1("gitignore/comments",
+        `${comments} comment line(s) not modelled`);
+    return patterns;
+  },
+  (value, losses) => {
+    if (!Array.isArray(value)) {
+      shapeT2(losses, "gitignore", "an array of pattern strings", value);
+      return "";
+    }
+    const out: string[] = [];
+    for (const p of value) {
+      if (typeof p === "string") out.push(p);
+      else losses.t2("gitignore/shape",
+        `pattern ${JSON.stringify(p)} is not a string`);
+    }
+    return out.join("\n") + "\n";
+  });
+
+// ---- SSH config ------------------------------------------------------------
+// Model: {global:{...}, hosts:[{host, options:{...}}]}. Repeated keys
+// (IdentityFile, LocalForward...) collect into arrays. Match blocks and
+// Include are T2/T1 — they change resolution semantics.
+export const sshConfig = dataPreset("lang/ssh-config", "SSH Config", [],
+  (src, losses) => {
+    const globalOpts: Obj = {};
+    const hosts: DocData[] = [];
+    let current: Obj = globalOpts;
+    const put = (obj: Obj, key: string, value: string) => {
+      const prev = obj[key];
+      if (prev === undefined) obj[key] = value;
+      else if (Array.isArray(prev)) prev.push(value);
+      else obj[key] = [prev, value];
+    };
+    for (const raw of lines(src)) {
+      const t = raw.trim();
+      if (!t || t.startsWith("#")) continue;
+      const m = /^([A-Za-z0-9]+)[\s=]+(.+)$/.exec(t) ??
+        /^([A-Za-z0-9]+)$/.exec(t);
+      if (!m) { losses.t2("ssh-config/parse", `unparsed line: ${t}`); continue; }
+      const key = m[1]!, value = (m[2] ?? "").trim();
+      if (/^host$/i.test(key)) {
+        const entry: Obj = { host: value, options: {} };
+        hosts.push(entry);
+        current = entry.options as Obj;
+      } else if (/^match$/i.test(key)) {
+        losses.t2("ssh-config/match",
+          `Match block (${value}) changes resolution; refused`);
+        current = {};
+      } else if (/^include$/i.test(key)) {
+        losses.t1("ssh-config/include",
+          `Include ${value} not followed; kept as option`);
+        put(current, key, value);
+      } else put(current, key, value);
+    }
+    return { global: globalOpts, hosts };
+  },
+  (value, losses) => {
+    if (!isObj(value) || !Array.isArray(value.hosts)) {
+      shapeT2(losses, "ssh-config",
+        "{global:{...}, hosts:[{host, options:{...}}]}", value);
+      return "";
+    }
+    const out: string[] = [];
+    const writeOpts = (opts: Obj, indent: string) => {
+      for (const [k, v] of Object.entries(opts))
+        for (const item of Array.isArray(v) ? v : [v])
+          out.push(`${indent}${k} ${String(item)}`);
+    };
+    if (isObj(value.global)) writeOpts(value.global, "");
+    for (const h of value.hosts as DocData[]) {
+      if (!isObj(h) || typeof h.host !== "string") {
+        losses.t2("ssh-config/shape", `host entry ${JSON.stringify(h)} has no host`);
+        continue;
+      }
+      out.push("", `Host ${h.host}`);
+      if (isObj(h.options)) writeOpts(h.options, "    ");
+    }
+    return out.join("\n").replace(/^\n/, "") + "\n";
+  });
+
+// ---- Ansible YAML ----------------------------------------------------------
+// Playbook = YAML list of plays. Lift validates play/task shape and
+// reports Jinja templating (it executes at apply time, kept verbatim).
+export const ansible = dataPreset("lang/ansible", "Ansible YAML", [],
+  (src, losses) => {
+    const value = parseYaml(src, losses);
+    if (/\{\{|\{%/.test(src))
+      losses.t1("ansible/jinja",
+        "Jinja2 templates kept verbatim; they evaluate at apply time");
+    if (Array.isArray(value)) {
+      value.forEach((play, idx) => {
+        if (!isObj(play)) {
+          losses.t1("ansible/shape", `play ${idx} is not a mapping`);
+          return;
+        }
+        if (!("hosts" in play) && !("tasks" in play) &&
+            !("import_playbook" in play))
+          losses.t1("ansible/shape",
+            `play ${idx} has no hosts/tasks; not a standard play`);
+      });
+    } else if (isObj(value)) {
+      losses.t1("ansible/shape",
+        "top-level mapping lifted as vars/tasks file, not a playbook");
+    }
+    return value;
+  },
+  (value, losses) => {
+    void losses;
+    return emitYaml(value);
+  });
+
+// ---- Nickel ----------------------------------------------------------------
+// Config expression subset: records {field = value,}, arrays, strings
+// (interpolation %{..} T2), numbers, bool, null. let/fun/if/import/
+// contracts (| Type) and record merge (&) are programs: T2.
+function parseNickel(src: string, losses: Losses): DocData {
+  let i = 0;
+  const skip = () => {
+    for (;;) {
+      while (i < src.length && /\s/.test(src[i]!)) i++;
+      if (src[i] === "#") {
+        while (i < src.length && src[i] !== "\n") i++;
+        continue;
+      }
+      break;
+    }
+  };
+  const parseValue = (): DocData => {
+    skip();
+    const c = src[i];
+    if (c === "{") {
+      i++;
+      const obj: Obj = {};
+      for (;;) {
+        skip();
+        if (src[i] === "}") { i++; break; }
+        if (i >= src.length) { losses.t2("nickel/parse", "unterminated record"); break; }
+        let key: string;
+        if (src[i] === '"') {
+          const v = parseValue();
+          key = String(v);
+        } else {
+          const m = /^[A-Za-z_][\w-]*/.exec(src.slice(i));
+          if (!m) { losses.t2("nickel/parse", `expected field at ${i}`); break; }
+          key = m[0];
+          i += m[0].length;
+        }
+        skip();
+        // field metadata: | doc "..." | default | Type, and : Type
+        while (src[i] === "|" || src[i] === ":") {
+          const kind = src[i];
+          i++;
+          skip();
+          const m = /^[A-Za-z_][\w.]*/.exec(src.slice(i));
+          const word = m?.[0] ?? "";
+          i += word.length;
+          skip();
+          if (src[i] === '"') parseValue(); // doc string
+          losses.t1("nickel/metadata",
+            `field ${key} ${kind === "|" ? "metadata" : "type annotation"} ` +
+            `(${word}) dropped; value kept`);
+          skip();
+        }
+        if (src[i] === "=") i++;
+        else losses.t2("nickel/parse", `expected = after field ${key}`);
+        obj[key] = parseValue();
+        skip();
+        if (src[i] === ",") i++;
+      }
+      return obj;
+    }
+    if (c === "[") {
+      i++;
+      const arr: DocData[] = [];
+      for (;;) {
+        skip();
+        if (src[i] === "]") { i++; break; }
+        arr.push(parseValue());
+        skip();
+        if (src[i] === ",") i++;
+      }
+      return arr;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') { if (src[j] === "\\") j++; j++; }
+      const raw = src.slice(i, j + 1);
+      i = j + 1;
+      if (raw.includes("%{"))
+        losses.t2("nickel/interpolation",
+          "string interpolation %{...} evaluates; refused");
+      try { return JSON.parse(raw) as string; } catch { return raw.slice(1, -1); }
+    }
+    const m = /^(true|false|null)\b/.exec(src.slice(i));
+    if (m) {
+      i += m[0].length;
+      return m[1] === "true" ? true : m[1] === "false" ? false : null;
+    }
+    const num = /^[+-]?(\d[\d_]*\.?\d*|\.\d+)([eE][+-]?\d+)?/.exec(src.slice(i));
+    if (num) { i += num[0].length; return Number(num[0].replace(/_/g, "")); }
+    const word = /^[A-Za-z_][\w.]*/.exec(src.slice(i))?.[0] ?? src.slice(i, i + 10);
+    throw new Error(`nickel: ${word} is outside the config subset ` +
+      `(let/fun/if/import/merge are programs); refused`);
+  };
+  const value = parseValue();
+  skip();
+  if (src[i] === "&")
+    losses.t2("nickel/merge", "record merge & is evaluation, not data; refused");
+  else if (i < src.length)
+    losses.t2("nickel/parse", `trailing content: ${src.slice(i, i + 40)}`);
+  return value;
+}
+function emitNickel(value: DocData, indent = 0): string {
+  const pad = "  ".repeat(indent);
+  const padIn = "  ".repeat(indent + 1);
+  if (value === null) return "null";
+  if (typeof value === "boolean" || typeof value === "number")
+    return String(value);
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    if (!value.length) return "[]";
+    return "[\n" + value.map((v) =>
+      padIn + emitNickel(v, indent + 1) + ",").join("\n") + "\n" + pad + "]";
+  }
+  const entries = Object.entries(value);
+  if (!entries.length) return "{}";
+  return "{\n" + entries.map(([k, v]) =>
+    padIn + (/^[A-Za-z_][\w-]*$/.test(k) ? k : JSON.stringify(k)) +
+    " = " + emitNickel(v, indent + 1) + ",").join("\n") + "\n" + pad + "}";
+}
+export const nickel = dataPreset("lang/nickel", "Nickel", ["ncl"],
+  parseNickel, (v) => emitNickel(v) + "\n");
+
+// ---- Cedar -----------------------------------------------------------------
+// Policy subset: @annotations, permit/forbid (principal, action, resource)
+// when/unless { expr };. Scope clauses and condition expressions are
+// kept as verbatim strings (T1) — Cedar expressions are not evaluated.
+export const cedar = dataPreset("lang/cedar", "Cedar", ["cedar"],
+  (src, losses) => {
+    const policies: DocData[] = [];
+    let rest = src.replace(/\/\/[^\n]*/g, "");
+    for (;;) {
+      rest = rest.trimStart();
+      if (!rest) break;
+      const annotations: Obj = {};
+      let m: RegExpExecArray | null;
+      while ((m = /^@(\w+)\("([^"]*)"\)\s*/.exec(rest))) {
+        annotations[m[1]!] = m[2]!;
+        rest = rest.slice(m[0].length);
+      }
+      m = /^(permit|forbid)\s*\(/.exec(rest);
+      if (!m) {
+        losses.t2("cedar/parse",
+          `expected permit/forbid policy: ${rest.slice(0, 60)}`);
+        break;
+      }
+      const effect = m[1]!;
+      rest = rest.slice(m[0].length);
+      // scope: three comma-separated clauses at depth 0
+      const scope: string[] = [];
+      let depth = 0, buf = "";
+      while (rest.length) {
+        const c = rest[0]!;
+        if (c === "(" || c === "[" || c === "{") depth++;
+        if (c === ")" && depth === 0) { rest = rest.slice(1); break; }
+        if (c === ")" || c === "]" || c === "}") depth--;
+        if (c === "," && depth === 0) { scope.push(buf.trim()); buf = ""; }
+        else buf += c;
+        rest = rest.slice(1);
+      }
+      if (buf.trim()) scope.push(buf.trim());
+      const conditions: DocData[] = [];
+      for (;;) {
+        rest = rest.trimStart();
+        const cm = /^(when|unless)\s*\{/.exec(rest);
+        if (!cm) break;
+        rest = rest.slice(cm[0].length);
+        let d = 1, expr = "";
+        while (rest.length && d > 0) {
+          const c = rest[0]!;
+          if (c === "{") d++;
+          if (c === "}") { d--; if (d === 0) { rest = rest.slice(1); break; } }
+          expr += c;
+          rest = rest.slice(1);
+        }
+        conditions.push({ kind: cm[1]!, expr: expr.trim() });
+      }
+      rest = rest.trimStart();
+      if (rest.startsWith(";")) rest = rest.slice(1);
+      else losses.t2("cedar/parse", "policy missing terminating ;");
+      if (scope.length !== 3)
+        losses.t2("cedar/scope",
+          `policy scope has ${scope.length} clauses, expected principal/action/resource`);
+      losses.t1("cedar/expression",
+        "scope/condition expressions kept verbatim; not evaluated");
+      policies.push({
+        ...(Object.keys(annotations).length ? { annotations } : {}),
+        effect,
+        principal: scope[0] ?? "principal",
+        action: scope[1] ?? "action",
+        resource: scope[2] ?? "resource",
+        conditions,
+      });
+    }
+    return { policies };
+  },
+  (value, losses) => {
+    if (!isObj(value) || !Array.isArray(value.policies)) {
+      shapeT2(losses, "cedar", "{policies:[{effect,principal,action,resource,conditions}]}", value);
+      return "";
+    }
+    const out: string[] = [];
+    for (const p of value.policies as DocData[]) {
+      if (!isObj(p)) { losses.t2("cedar/shape", "policy is not an object"); continue; }
+      if (isObj(p.annotations))
+        for (const [k, v] of Object.entries(p.annotations))
+          out.push(`@${k}(${JSON.stringify(String(v))})`);
+      out.push(`${String(p.effect ?? "permit")} (` +
+        `${String(p.principal ?? "principal")}, ` +
+        `${String(p.action ?? "action")}, ` +
+        `${String(p.resource ?? "resource")})`);
+      if (Array.isArray(p.conditions))
+        for (const c of p.conditions as DocData[])
+          if (isObj(c)) out.push(`${String(c.kind)} { ${String(c.expr)} }`);
+      out[out.length - 1] += ";";
+      out.push("");
+    }
+    return out.join("\n");
+  },
+  { intOverflow: "wrap", division: "trunc", truthiness: "strict-bool",
+    null: "null", string: "utf8", async: "none", memory: "gc" });
+
+// ---- Rego ------------------------------------------------------------------
+// Subset: package, import, default rules, complete rules name := value,
+// partial rules name { body } / name contains x if { body }. Rule bodies
+// are verbatim strings (T1); constant values parse as data.
+function parseRegoValue(s: string): DocData | undefined {
+  const t = s.trim();
+  try { return JSON.parse(t) as DocData; } catch { /* not JSON */ }
+  if (/^-?\d+(\.\d+)?$/.test(t)) return Number(t);
+  if (t === "true") return true;
+  if (t === "false") return false;
+  if (t === "null") return null;
+  return undefined;
+}
+export const rego = dataPreset("lang/rego", "Rego", ["rego"],
+  (src, losses) => {
+    const ls = lines(src);
+    let pkg = "";
+    const imports: string[] = [];
+    const rules: DocData[] = [];
+    let i = 0;
+    while (i < ls.length) {
+      const t = ls[i]!.trim();
+      i++;
+      if (!t || t.startsWith("#")) continue;
+      let m: RegExpExecArray | null;
+      if ((m = /^package\s+([\w.]+)/.exec(t))) { pkg = m[1]!; continue; }
+      if ((m = /^import\s+(.+)$/.exec(t))) { imports.push(m[1]!.trim()); continue; }
+      const isDefault = /^default\s+/.test(t);
+      const head = t.replace(/^default\s+/, "");
+      if ((m = /^([\w.]+)\s*:=\s*(.+)$/.exec(head)) ||
+          (m = /^([\w.]+)\s*=\s*(.+)$/.exec(head))) {
+        const value = parseRegoValue(m[2]!);
+        if (value === undefined)
+          losses.t1("rego/expression",
+            `rule ${m[1]} value kept verbatim; not evaluated`);
+        rules.push({ name: m[1]!, ...(isDefault ? { default: true } : {}),
+          ...(value !== undefined ? { value } : { expr: m[2]!.trim() }) });
+        continue;
+      }
+      if ((m = /^([\w.]+)(?:\s+contains\s+(\S+))?(?:\s+if)?\s*\{\s*$/.exec(head)) ||
+          (m = /^([\w.]+)(?:\s+contains\s+(\S+))?\s+if\s*\{\s*$/.exec(head))) {
+        const body: string[] = [];
+        let depth = 1;
+        while (i < ls.length && depth > 0) {
+          const l = ls[i++]!;
+          depth += (l.match(/\{/g) ?? []).length - (l.match(/\}/g) ?? []).length;
+          if (depth > 0) body.push(l.trim());
+        }
+        losses.t1("rego/body",
+          `rule ${m[1]} body kept verbatim; not evaluated`);
+        rules.push({ name: m[1]!,
+          ...(m[2] ? { contains: m[2] } : {}),
+          ...(isDefault ? { default: true } : {}),
+          body: body.filter(Boolean).join("\n") });
+        continue;
+      }
+      if (/^else\b/.test(t)) {
+        losses.t2("rego/else", "else chains are outside the subset; refused");
+        continue;
+      }
+      losses.t2("rego/parse", `unparsed Rego line: ${t}`);
+    }
+    return { package: pkg, imports, rules };
+  },
+  (value, losses) => {
+    if (!isObj(value) || !Array.isArray(value.rules)) {
+      shapeT2(losses, "rego", "{package, imports, rules:[{name,value|body}]}", value);
+      return "";
+    }
+    const out: string[] = [];
+    if (typeof value.package === "string" && value.package)
+      out.push(`package ${value.package}`, "");
+    if (Array.isArray(value.imports))
+      for (const imp of value.imports) out.push(`import ${String(imp)}`);
+    if (Array.isArray(value.imports) && value.imports.length) out.push("");
+    for (const r of value.rules as DocData[]) {
+      if (!isObj(r) || typeof r.name !== "string") {
+        losses.t2("rego/shape", `rule ${JSON.stringify(r)} has no name`);
+        continue;
+      }
+      const dflt = r.default ? "default " : "";
+      if (typeof r.body === "string") {
+        const contains = typeof r.contains === "string"
+          ? ` contains ${r.contains}` : "";
+        out.push(`${dflt}${r.name}${contains} if {`,
+          ...r.body.split("\n").map((l) => `\t${l}`), "}", "");
+      } else if ("value" in r)
+        out.push(`${dflt}${r.name} := ${JSON.stringify(r.value)}`, "");
+      else if (typeof r.expr === "string")
+        out.push(`${dflt}${r.name} := ${r.expr}`, "");
+      else losses.t2("rego/shape", `rule ${r.name} has no value/body`);
+    }
+    return out.join("\n");
+  });
+
+// ---- Sentinel --------------------------------------------------------------
+// HashiCorp policy subset: import "x" [as y], assignments name = expr,
+// rules name = rule { expr }, main rule. Expressions verbatim (T1);
+// constant assignments parse as data.
+export const sentinel = dataPreset("lang/sentinel", "Sentinel", ["sentinel"],
+  (src, losses) => {
+    const imports: DocData[] = [];
+    const assignments: DocData[] = [];
+    const rules: DocData[] = [];
+    let rest = src.replace(/\/\/[^\n]*/g, "").replace(/#[^\n]*/g, "");
+    const takeBraced = (s: string): [string, string] => {
+      let depth = 0;
+      for (let k = 0; k < s.length; k++) {
+        if (s[k] === "{") depth++;
+        else if (s[k] === "}") {
+          depth--;
+          if (depth === 0) return [s.slice(1, k), s.slice(k + 1)];
+        }
+      }
+      return [s.slice(1), ""];
+    };
+    for (;;) {
+      rest = rest.trimStart();
+      if (!rest) break;
+      let m: RegExpExecArray | null;
+      if ((m = /^import\s+"([^"]+)"(?:\s+as\s+(\w+))?/.exec(rest))) {
+        imports.push({ path: m[1]!, ...(m[2] ? { as: m[2] } : {}) });
+        rest = rest.slice(m[0].length);
+        continue;
+      }
+      if ((m = /^(\w+)\s*=\s*rule\s*(?:when\s*\{[^}]*\}\s*)?\{/.exec(rest))) {
+        const [body, after] = takeBraced(rest.slice(m[0].length - 1));
+        losses.t1("sentinel/rule",
+          `rule ${m[1]} body kept verbatim; not evaluated`);
+        rules.push({ name: m[1]!, body: body.trim() });
+        rest = after;
+        continue;
+      }
+      if ((m = /^(\w+)\s*=\s*/.exec(rest))) {
+        rest = rest.slice(m[0].length);
+        // value to end of line, respecting brackets
+        let depth = 0, k = 0;
+        while (k < rest.length) {
+          const c = rest[k]!;
+          if ("([{".includes(c)) depth++;
+          else if (")]}".includes(c)) depth--;
+          else if (c === "\n" && depth === 0) break;
+          k++;
+        }
+        const expr = rest.slice(0, k).trim();
+        rest = rest.slice(k);
+        const value = parseRegoValue(expr);
+        if (value === undefined)
+          losses.t1("sentinel/expression",
+            `assignment ${m[1]} kept verbatim; not evaluated`);
+        assignments.push({ name: m[1]!,
+          ...(value !== undefined ? { value } : { expr }) });
+        continue;
+      }
+      if ((m = /^func\s+(\w+)\s*\(/.exec(rest))) {
+        losses.t2("sentinel/func",
+          `func ${m[1]} is a program, not policy data; refused`);
+        break;
+      }
+      losses.t2("sentinel/parse", `unparsed Sentinel: ${rest.slice(0, 60)}`);
+      break;
+    }
+    return { imports, assignments, rules };
+  },
+  (value, losses) => {
+    if (!isObj(value) || !Array.isArray(value.rules)) {
+      shapeT2(losses, "sentinel", "{imports, assignments, rules:[{name,body}]}", value);
+      return "";
+    }
+    const out: string[] = [];
+    if (Array.isArray(value.imports))
+      for (const imp of value.imports as DocData[])
+        if (isObj(imp))
+          out.push(`import ${JSON.stringify(String(imp.path))}` +
+            (imp.as ? ` as ${String(imp.as)}` : ""));
+    if (Array.isArray(value.assignments))
+      for (const a of value.assignments as DocData[])
+        if (isObj(a))
+          out.push(`${String(a.name)} = ` +
+            ("value" in a ? JSON.stringify(a.value) : String(a.expr)));
+    if (out.length) out.push("");
+    for (const r of value.rules as DocData[]) {
+      if (!isObj(r)) { losses.t2("sentinel/shape", "rule is not an object"); continue; }
+      out.push(`${String(r.name)} = rule {`,
+        ...String(r.body ?? "").split("\n").map((l) => `  ${l.trim()}`),
+        "}", "");
+    }
+    return out.join("\n");
+  },
+  { intOverflow: "wrap", division: "trunc", truthiness: "strict-bool",
+    null: "null", string: "utf8", async: "none", memory: "gc" });
+
+// ---- Puppet ----------------------------------------------------------------
+// Manifest subset: resource declarations type { 'title': attr => value }
+// (multiple titles, defaults Type { attr => v }), class/define wrappers
+// with parameters, include. Variables, conditionals, functions and
+// collectors are programs: T2. Attribute values: scalars/arrays/hashes;
+// variable refs kept as "$name" strings with T1.
+export const puppet = dataPreset("lang/puppet", "Puppet", [],
+  (src, losses) => {
+    let i = 0;
+    const resources: DocData[] = [];
+    const includes: string[] = [];
+    const classes: DocData[] = [];
+    const skip = () => {
+      for (;;) {
+        while (i < src.length && /\s/.test(src[i]!)) i++;
+        if (src[i] === "#") {
+          while (i < src.length && src[i] !== "\n") i++;
+          continue;
+        }
+        break;
+      }
+    };
+    const parseValue = (): DocData => {
+      skip();
+      const c = src[i];
+      if (c === "'" || c === '"') {
+        let j = i + 1;
+        while (j < src.length && src[j] !== c) { if (src[j] === "\\") j++; j++; }
+        const body = src.slice(i + 1, j);
+        i = j + 1;
+        if (c === '"' && body.includes("$"))
+          losses.t1("puppet/interpolation",
+            "double-quoted interpolation kept verbatim");
+        return body;
+      }
+      if (c === "[") {
+        i++;
+        const arr: DocData[] = [];
+        for (;;) {
+          skip();
+          if (src[i] === "]") { i++; break; }
+          arr.push(parseValue());
+          skip();
+          if (src[i] === ",") i++;
+        }
+        return arr;
+      }
+      if (c === "{") {
+        i++;
+        const obj: Obj = {};
+        for (;;) {
+          skip();
+          if (src[i] === "}") { i++; break; }
+          const k = parseValue();
+          skip();
+          if (src.startsWith("=>", i)) i += 2;
+          obj[String(k)] = parseValue();
+          skip();
+          if (src[i] === ",") i++;
+        }
+        return obj;
+      }
+      const m = /^[^\s,}\]]+/.exec(src.slice(i));
+      if (!m) throw new Error(`puppet: expected value at ${i}`);
+      const tok = m[0];
+      i += tok.length;
+      if (tok === "true") return true;
+      if (tok === "false") return false;
+      if (tok === "undef") return null;
+      if (/^-?\d+(\.\d+)?$/.test(tok)) return Number(tok);
+      if (tok.startsWith("$"))
+        losses.t1("puppet/variable", `variable ${tok} kept as string`);
+      return tok;
+    };
+    const parseAttrs = (): Obj => {
+      const attrs: Obj = {};
+      for (;;) {
+        skip();
+        if (src[i] === "}" || src[i] === ";") break;
+        const m = /^(\w+)\s*=>/.exec(src.slice(i));
+        if (!m) break;
+        i += m[0].length;
+        attrs[m[1]!] = parseValue();
+        skip();
+        if (src[i] === ",") i++;
+      }
+      return attrs;
+    };
+    const parseBody = (sink: DocData[]) => {
+      for (;;) {
+        skip();
+        if (i >= src.length || src[i] === "}") { i++; return; }
+        let m: RegExpExecArray | null;
+        if ((m = /^include\s+([\w:]+)/.exec(src.slice(i)))) {
+          includes.push(m[1]!);
+          i += m[0].length;
+          continue;
+        }
+        if ((m = /^(class|define)\s+([\w:]+)\s*(\([^)]*\))?\s*\{/.exec(src.slice(i)))) {
+          i += m[0].length;
+          const inner: DocData[] = [];
+          parseBody(inner);
+          classes.push({ kind: m[1]!, name: m[2]!,
+            ...(m[3] ? { params: m[3].slice(1, -1).trim() } : {}),
+            resources: inner });
+          if (m[3])
+            losses.t1("puppet/params",
+              `${m[1]} ${m[2]} parameters kept as verbatim string`);
+          continue;
+        }
+        if ((m = /^([\w:]+)\s*\{/.exec(src.slice(i)))) {
+          const type = m[1]!;
+          i += m[0].length;
+          skip();
+          // defaults: Type { attr => v } (no title)
+          if (/^\w+\s*=>/.test(src.slice(i))) {
+            const attrs = parseAttrs();
+            skip();
+            if (src[i] === "}") i++;
+            sink.push({ type, title: null, attributes: attrs, defaults: true });
+            continue;
+          }
+          for (;;) {
+            skip();
+            if (src[i] === "}") { i++; break; }
+            const title = parseValue();
+            skip();
+            if (src[i] === ":") i++;
+            const attrs = parseAttrs();
+            sink.push({ type, title, attributes: attrs });
+            skip();
+            if (src[i] === ";") { i++; continue; }
+            if (src[i] === "}") { i++; break; }
+          }
+          continue;
+        }
+        if (/^(if|unless|case|node|function)\b/.test(src.slice(i)) ||
+            src[i] === "$") {
+          const word = /^\S+/.exec(src.slice(i))![0];
+          losses.t2("puppet/program",
+            `${word} is manifest logic, not resource data; refused`);
+          // skip to end of line to avoid cascading errors
+          while (i < src.length && src[i] !== "\n") i++;
+          continue;
+        }
+        losses.t2("puppet/parse", `unparsed Puppet at ${i}: ${src.slice(i, i + 40)}`);
+        while (i < src.length && src[i] !== "\n") i++;
+      }
+    };
+    parseBody(resources);
+    return { includes, classes, resources };
+  },
+  (value, losses) => {
+    if (!isObj(value) || !Array.isArray(value.resources)) {
+      shapeT2(losses, "puppet", "{includes, classes, resources:[{type,title,attributes}]}", value);
+      return "";
+    }
+    const scalar = (v: DocData): string => {
+      if (v === null) return "undef";
+      if (typeof v === "boolean" || typeof v === "number") return String(v);
+      if (typeof v === "string")
+        return v.startsWith("$") ? v : `'${v.replace(/'/g, "\\'")}'`;
+      if (Array.isArray(v)) return `[${v.map(scalar).join(", ")}]`;
+      return `{ ${Object.entries(v).map(([k, val]) =>
+        `${scalar(k)} => ${scalar(val)}`).join(", ")} }`;
+    };
+    const out: string[] = [];
+    const writeResources = (rs: DocData[], indent: string) => {
+      for (const r of rs) {
+        if (!isObj(r)) { losses.t2("puppet/shape", "resource is not an object"); continue; }
+        const attrs = isObj(r.attributes) ? r.attributes : {};
+        out.push(`${indent}${String(r.type)} {` +
+          (r.title === null || r.title === undefined
+            ? "" : ` ${scalar(r.title as DocData)}:`));
+        for (const [k, v] of Object.entries(attrs))
+          out.push(`${indent}  ${k} => ${scalar(v)},`);
+        out.push(`${indent}}`);
+      }
+    };
+    if (Array.isArray(value.includes))
+      for (const inc of value.includes) out.push(`include ${String(inc)}`);
+    if (Array.isArray(value.classes))
+      for (const c of value.classes as DocData[]) {
+        if (!isObj(c)) continue;
+        out.push(`${String(c.kind ?? "class")} ${String(c.name)}` +
+          (c.params ? ` (${String(c.params)})` : "") + " {");
+        if (Array.isArray(c.resources)) writeResources(c.resources, "  ");
+        out.push("}");
+      }
+    writeResources(value.resources as DocData[], "");
+    return out.join("\n") + "\n";
+  },
+  { intOverflow: "wrap", division: "float", truthiness: "c-like",
+    null: "null", string: "utf8", async: "none", memory: "gc" });
+
+// ---- Gradle (Groovy DSL subset) ---------------------------------------------
+// plugins { id 'x' version 'y' }, dependencies { impl 'g:a:v' },
+// repositories { mavenCentral() }, assignments key = value, tasks.
+// Arbitrary Groovy (def/if/closures with logic) is T2.
+export const gradle = dataPreset("lang/gradle", "Gradle", ["gradle"],
+  (src, losses) => {
+    const result: Obj = { plugins: [], repositories: [], dependencies: [],
+      assignments: {}, tasks: [] };
+    const ls = lines(src);
+    let i = 0;
+    const strArg = (s: string) =>
+      /'([^']*)'|"([^"]*)"/.exec(s)?.slice(1).find((x) => x !== undefined);
+    const collectBlock = (): string[] => {
+      const body: string[] = [];
+      let depth = 1;
+      while (i < ls.length && depth > 0) {
+        const l = ls[i++]!;
+        depth += (l.match(/\{/g) ?? []).length - (l.match(/\}/g) ?? []).length;
+        if (depth > 0) body.push(l);
+      }
+      return body;
+    };
+    while (i < ls.length) {
+      const t = ls[i]!.trim();
+      i++;
+      if (!t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*"))
+        continue;
+      let m: RegExpExecArray | null;
+      if (/^plugins\s*\{$/.test(t)) {
+        for (const l of collectBlock()) {
+          const lt = l.trim();
+          if (!lt) continue;
+          const pm = /^id\s+['"]([^'"]+)['"](?:\s+version\s+['"]([^'"]+)['"])?/.exec(lt);
+          if (pm) (result.plugins as DocData[]).push(
+            { id: pm[1]!, ...(pm[2] ? { version: pm[2] } : {}) });
+          else losses.t2("gradle/plugins", `unparsed plugin line: ${lt}`);
+        }
+        continue;
+      }
+      if (/^repositories\s*\{$/.test(t)) {
+        for (const l of collectBlock()) {
+          const lt = l.trim();
+          if (!lt) continue;
+          const rm = /^(\w+)\s*\(\s*\)/.exec(lt) ?? /^(\w+)\s*\{/.exec(lt);
+          if (rm) (result.repositories as DocData[]).push(rm[1]!);
+          else losses.t2("gradle/repositories", `unparsed repository: ${lt}`);
+          if (lt.includes("{") && !lt.includes("}")) {
+            // consume nested block lines already collected flat; report
+            losses.t1("gradle/repository-config",
+              `repository ${rm?.[1]} configuration block not modelled`);
+          }
+        }
+        continue;
+      }
+      if (/^dependencies\s*\{$/.test(t)) {
+        for (const l of collectBlock()) {
+          const lt = l.trim();
+          if (!lt) continue;
+          const dm = /^(\w+)\s*\(?\s*['"]([^'"]+)['"]/.exec(lt);
+          if (dm) (result.dependencies as DocData[]).push(
+            { configuration: dm[1]!, notation: dm[2]! });
+          else losses.t2("gradle/dependencies",
+            `dependency outside subset (project/files/map notation): ${lt}`);
+        }
+        continue;
+      }
+      if ((m = /^tasks\.register\(\s*['"]([^'"]+)['"]/.exec(t)) ||
+          (m = /^task\s+(\w+)/.exec(t))) {
+        losses.t1("gradle/task",
+          `task ${m[1]} body kept verbatim; not evaluated`);
+        const body = t.includes("{") && !t.includes("}")
+          ? collectBlock().map((l) => l.trim()).filter(Boolean).join("\n")
+          : "";
+        (result.tasks as DocData[]).push({ name: m[1]!, body });
+        continue;
+      }
+      if ((m = /^([\w.]+)\s*=\s*(.+)$/.exec(t))) {
+        const value = parseRegoValue(m[2]!.replace(/'([^']*)'/, '"$1"'));
+        (result.assignments as Obj)[m[1]!] =
+          value !== undefined ? value : m[2]!.trim();
+        if (value === undefined)
+          losses.t1("gradle/expression",
+            `assignment ${m[1]} kept verbatim`);
+        continue;
+      }
+      if (/^(group|version|description|sourceCompatibility|targetCompatibility)\s+/.test(t)) {
+        const [key, ...rest] = t.split(/\s+/);
+        (result.assignments as Obj)[key!] = strArg(rest.join(" ")) ?? rest.join(" ");
+        continue;
+      }
+      if (/^\w+\s*\{$/.test(t)) {
+        const name = /^(\w+)/.exec(t)![1]!;
+        losses.t1("gradle/block",
+          `${name} { } block kept verbatim; not modelled`);
+        const body = collectBlock().map((l) => l.trim()).filter(Boolean).join("\n");
+        (result.tasks as DocData[]).push({ name: `${name} block`, body });
+        continue;
+      }
+      losses.t2("gradle/program",
+        `Groovy outside the DSL subset: ${t.slice(0, 60)}`);
+    }
+    return result;
+  },
+  (value, losses) => {
+    if (!isObj(value) || !Array.isArray(value.dependencies)) {
+      shapeT2(losses, "gradle",
+        "{plugins, repositories, dependencies, assignments, tasks}", value);
+      return "";
+    }
+    const out: string[] = [];
+    if (Array.isArray(value.plugins) && value.plugins.length) {
+      out.push("plugins {");
+      for (const p of value.plugins as DocData[])
+        if (isObj(p))
+          out.push(`    id '${String(p.id)}'` +
+            (p.version ? ` version '${String(p.version)}'` : ""));
+      out.push("}", "");
+    }
+    if (isObj(value.assignments))
+      for (const [k, v] of Object.entries(value.assignments))
+        out.push(`${k} = ${typeof v === "string" ? `'${v}'` : JSON.stringify(v)}`);
+    if (Array.isArray(value.repositories) && value.repositories.length) {
+      out.push("", "repositories {");
+      for (const r of value.repositories) out.push(`    ${String(r)}()`);
+      out.push("}");
+    }
+    if ((value.dependencies as DocData[]).length) {
+      out.push("", "dependencies {");
+      for (const d of value.dependencies as DocData[])
+        if (isObj(d))
+          out.push(`    ${String(d.configuration)} '${String(d.notation)}'`);
+      out.push("}");
+    }
+    if (Array.isArray(value.tasks))
+      for (const task of value.tasks as DocData[])
+        if (isObj(task)) {
+          out.push("", `tasks.register('${String(task.name)}') {`);
+          if (typeof task.body === "string" && task.body)
+            out.push(...task.body.split("\n").map((l) => `    ${l}`));
+          out.push("}");
+        }
+    return out.join("\n") + "\n";
+  },
+  { intOverflow: "wrap", division: "float", truthiness: "c-like",
+    null: "null", string: "utf16", async: "none", memory: "gc" });
+
+// ---- Meson -----------------------------------------------------------------
+// Function-call subset: project/executable/library/dependency/subdir/
+// install_data/... with string/number/bool/array/dict args and keyword
+// args; assignments name = call/value. if/foreach are programs: T2.
+export const meson = dataPreset("lang/meson", "Meson", [],
+  (src, losses) => {
+    const calls: DocData[] = [];
+    const assignments: Obj = {};
+    let i = 0;
+    const skip = () => {
+      for (;;) {
+        while (i < src.length && /\s/.test(src[i]!)) i++;
+        if (src[i] === "#") {
+          while (i < src.length && src[i] !== "\n") i++;
+          continue;
+        }
+        break;
+      }
+    };
+    const parseValue = (): DocData => {
+      skip();
+      const c = src[i];
+      if (c === "'") {
+        if (src.startsWith("'''", i)) {
+          const end = src.indexOf("'''", i + 3);
+          const body = src.slice(i + 3, end < 0 ? src.length : end);
+          i = end < 0 ? src.length : end + 3;
+          return body;
+        }
+        let j = i + 1;
+        while (j < src.length && src[j] !== "'") { if (src[j] === "\\") j++; j++; }
+        const body = src.slice(i + 1, j);
+        i = j + 1;
+        return body.replace(/\\(.)/g, "$1");
+      }
+      if (c === "[") {
+        i++;
+        const arr: DocData[] = [];
+        for (;;) {
+          skip();
+          if (src[i] === "]") { i++; break; }
+          arr.push(parseValue());
+          skip();
+          if (src[i] === ",") i++;
+        }
+        return arr;
+      }
+      if (c === "{") {
+        i++;
+        const obj: Obj = {};
+        for (;;) {
+          skip();
+          if (src[i] === "}") { i++; break; }
+          const k = parseValue();
+          skip();
+          if (src[i] === ":") i++;
+          obj[String(k)] = parseValue();
+          skip();
+          if (src[i] === ",") i++;
+        }
+        return obj;
+      }
+      const m = /^[A-Za-z_][\w.]*/.exec(src.slice(i));
+      if (m) {
+        const name = m[0];
+        i += name.length;
+        skip();
+        if (name === "true") return true;
+        if (name === "false") return false;
+        if (src[i] === "(") {
+          // nested call as value: keep as {$call, args, kwargs}
+          const call = parseCall(name);
+          losses.t1("meson/nested-call",
+            `nested call ${name}() kept as $call object`);
+          return call;
+        }
+        losses.t1("meson/variable", `variable ${name} kept as string`);
+        return name;
+      }
+      const num = /^[+-]?\d[\d_]*/.exec(src.slice(i));
+      if (num) { i += num[0].length; return Number(num[0].replace(/_/g, "")); }
+      throw new Error(`meson: unexpected ${JSON.stringify(src.slice(i, i + 20))}`);
+    };
+    const parseCall = (name: string): Obj => {
+      i++; // (
+      const args: DocData[] = [];
+      const kwargs: Obj = {};
+      for (;;) {
+        skip();
+        if (src[i] === ")") { i++; break; }
+        if (i >= src.length) { losses.t2("meson/parse", `unterminated ${name}(`); break; }
+        const save = i;
+        const km = /^([A-Za-z_]\w*)\s*:/.exec(src.slice(i));
+        if (km && src[i + km[0].length] !== ":") {
+          i += km[0].length;
+          kwargs[km[1]!] = parseValue();
+        } else {
+          i = save;
+          args.push(parseValue());
+        }
+        skip();
+        if (src[i] === ",") i++;
+      }
+      return { $call: name, args, kwargs };
+    };
+    for (;;) {
+      skip();
+      if (i >= src.length) break;
+      const m = /^([A-Za-z_]\w*)/.exec(src.slice(i));
+      if (!m) {
+        losses.t2("meson/parse", `unparsed Meson at ${i}: ${src.slice(i, i + 40)}`);
+        while (i < src.length && src[i] !== "\n") i++;
+        continue;
+      }
+      const name = m[1]!;
+      if (["if", "foreach", "endif", "endforeach", "else", "elif"].includes(name)) {
+        losses.t2("meson/control-flow",
+          `${name} is build logic, not declarations; refused`);
+        while (i < src.length && src[i] !== "\n") i++;
+        continue;
+      }
+      i += name.length;
+      skip();
+      if (src[i] === "=" && src[i + 1] !== "=") {
+        i++;
+        const value = parseValue();
+        assignments[name] = value;
+        continue;
+      }
+      if (src[i] === "(") {
+        const call = parseCall(name);
+        calls.push({ name, args: call.args!, kwargs: call.kwargs! });
+        continue;
+      }
+      if (src[i] === "." ) {
+        losses.t2("meson/method",
+          `method call on ${name} is outside the subset; refused`);
+        while (i < src.length && src[i] !== "\n") i++;
+        continue;
+      }
+      losses.t2("meson/parse", `unparsed Meson statement: ${name}`);
+      while (i < src.length && src[i] !== "\n") i++;
+    }
+    return { calls, assignments };
+  },
+  (value, losses) => {
+    if (!isObj(value) || !Array.isArray(value.calls)) {
+      shapeT2(losses, "meson", "{calls:[{name,args,kwargs}], assignments}", value);
+      return "";
+    }
+    const scalar = (v: DocData): string => {
+      if (v === null) return "''";
+      if (typeof v === "boolean" || typeof v === "number") return String(v);
+      if (typeof v === "string") return `'${v.replace(/'/g, "\\'")}'`;
+      if (Array.isArray(v)) return `[${v.map(scalar).join(", ")}]`;
+      if (typeof v.$call === "string")
+        return callStr(v.$call, Array.isArray(v.args) ? v.args : [],
+          isObj(v.kwargs) ? v.kwargs : {});
+      return `{${Object.entries(v).map(([k, val]) =>
+        `${scalar(k)}: ${scalar(val)}`).join(", ")}}`;
+    };
+    const callStr = (name: string, args: DocData[], kwargs: Obj) =>
+      `${name}(${[...args.map(scalar),
+        ...Object.entries(kwargs).map(([k, v]) => `${k}: ${scalar(v)}`)]
+        .join(", ")})`;
+    const out: string[] = [];
+    if (isObj(value.assignments))
+      for (const [k, v] of Object.entries(value.assignments))
+        out.push(`${k} = ${scalar(v)}`);
+    for (const c of value.calls as DocData[]) {
+      if (!isObj(c) || typeof c.name !== "string") {
+        losses.t2("meson/shape", `call ${JSON.stringify(c)} has no name`);
+        continue;
+      }
+      out.push(callStr(c.name, Array.isArray(c.args) ? c.args : [],
+        isObj(c.kwargs) ? c.kwargs : {}));
+    }
+    return out.join("\n") + "\n";
+  },
+  { intOverflow: "wrap", division: "trunc", truthiness: "strict-bool",
+    null: "null", string: "utf8", async: "none", memory: "gc" });
+
+// ---- Ninja -----------------------------------------------------------------
+// rule/build/pool/default + variables. Model: {vars, pools, rules:
+// [{name, bindings}], builds: [{outputs, rule, inputs, implicit,
+// orderOnly, bindings}], defaults:[...]}. $var refs kept verbatim.
+export const ninja = dataPreset("lang/ninja", "Ninja", ["ninja"],
+  (src, losses) => {
+    const vars: Obj = {};
+    const pools: DocData[] = [];
+    const rules: DocData[] = [];
+    const builds: DocData[] = [];
+    const defaults: string[] = [];
+    const ls = lines(src);
+    let i = 0;
+    const readBindings = (): Obj => {
+      const bindings: Obj = {};
+      while (i < ls.length && /^\s+\S/.test(ls[i]!)) {
+        const t = ls[i]!.trim();
+        i++;
+        const m = /^([\w.]+)\s*=\s*(.*)$/.exec(t);
+        if (m) bindings[m[1]!] = m[2]!;
+        else losses.t2("ninja/parse", `unparsed binding: ${t}`);
+      }
+      return bindings;
+    };
+    while (i < ls.length) {
+      const raw = ls[i]!;
+      const t = raw.trim();
+      i++;
+      if (!t || t.startsWith("#")) continue;
+      let m: RegExpExecArray | null;
+      if ((m = /^rule\s+(\S+)$/.exec(t))) {
+        rules.push({ name: m[1]!, bindings: readBindings() });
+      } else if ((m = /^pool\s+(\S+)$/.exec(t))) {
+        pools.push({ name: m[1]!, bindings: readBindings() });
+      } else if ((m = /^build\s+(.+)$/.exec(t))) {
+        const [outputsPart, restPart] = m[1]!.split(/:\s+/, 2);
+        const outputs = (outputsPart ?? "").split(/\s+/).filter(Boolean);
+        const tokens = (restPart ?? "").split(/\s+/).filter(Boolean);
+        const rule = tokens[0] ?? "";
+        const inputs: string[] = [], implicit: string[] = [],
+          orderOnly: string[] = [];
+        let bucket = inputs;
+        for (const tok of tokens.slice(1)) {
+          if (tok === "|") bucket = implicit;
+          else if (tok === "||") bucket = orderOnly;
+          else bucket.push(tok);
+        }
+        builds.push({ outputs, rule, inputs, implicit, orderOnly,
+          bindings: readBindings() });
+      } else if ((m = /^default\s+(.+)$/.exec(t))) {
+        defaults.push(...m[1]!.split(/\s+/).filter(Boolean));
+      } else if ((m = /^([\w.]+)\s*=\s*(.*)$/.exec(t))) {
+        vars[m[1]!] = m[2]!;
+      } else if (/^(include|subninja)\s+/.test(t)) {
+        losses.t1("ninja/include", `${t} not followed; recorded as var`);
+        vars[`$${t.split(/\s/)[0]}`] = t.split(/\s+/)[1] ?? "";
+      } else {
+        losses.t2("ninja/parse", `unparsed Ninja line: ${t}`);
+      }
+    }
+    return { vars, pools, rules, builds, defaults };
+  },
+  (value, losses) => {
+    if (!isObj(value) || !Array.isArray(value.builds)) {
+      shapeT2(losses, "ninja", "{vars, pools, rules, builds, defaults}", value);
+      return "";
+    }
+    const out: string[] = [];
+    if (isObj(value.vars))
+      for (const [k, v] of Object.entries(value.vars))
+        out.push(`${k} = ${String(v)}`);
+    const writeBindings = (b: DocData) => {
+      if (isObj(b))
+        for (const [k, v] of Object.entries(b)) out.push(`    ${k} = ${String(v)}`);
+    };
+    if (Array.isArray(value.pools))
+      for (const p of value.pools as DocData[])
+        if (isObj(p)) { out.push("", `pool ${String(p.name)}`); writeBindings(p.bindings); }
+    if (Array.isArray(value.rules))
+      for (const r of value.rules as DocData[])
+        if (isObj(r)) { out.push("", `rule ${String(r.name)}`); writeBindings(r.bindings); }
+    for (const b of value.builds as DocData[]) {
+      if (!isObj(b)) { losses.t2("ninja/shape", "build is not an object"); continue; }
+      const list = (x: DocData) => Array.isArray(x) ? x.map(String) : [];
+      let line = `build ${list(b.outputs).join(" ")}: ${String(b.rule)}` +
+        (list(b.inputs).length ? ` ${list(b.inputs).join(" ")}` : "") +
+        (list(b.implicit).length ? ` | ${list(b.implicit).join(" ")}` : "") +
+        (list(b.orderOnly).length ? ` || ${list(b.orderOnly).join(" ")}` : "");
+      out.push("", line);
+      writeBindings(b.bindings);
+    }
+    if (Array.isArray(value.defaults) && value.defaults.length)
+      out.push("", `default ${(value.defaults as DocData[]).map(String).join(" ")}`);
+    return out.join("\n").replace(/^\n/, "") + "\n";
+  });
+
+// ---- PostCSS ---------------------------------------------------------------
+// CSS with nesting (the PostCSS/CSS-nesting subset): rules, nested
+// rules (& selector), @media/@supports nesting, @import/@charset
+// statements, custom properties as declarations. Plugin-specific
+// at-rules (@apply, @tailwind, @mixin...) are T1 statements.
+export const postcss = docPreset("lang/postcss", "PostCSS", ["pcss"],
+  (src, losses) => {
+    const note = once(losses);
+    let i = 0;
+    const skipWs = () => {
+      for (;;) {
+        while (i < src.length && /\s/.test(src[i]!)) i++;
+        if (src.startsWith("/*", i)) {
+          const end = src.indexOf("*/", i);
+          i = end < 0 ? src.length : end + 2;
+          continue;
+        }
+        if (src.startsWith("//", i)) {
+          while (i < src.length && src[i] !== "\n") i++;
+          continue;
+        }
+        break;
+      }
+    };
+    const parseBlocks = (inBlock: boolean): DocBlock[] => {
+      const blocks: DocBlock[] = [];
+      for (;;) {
+        skipWs();
+        if (i >= src.length) {
+          if (inBlock) losses.t2("postcss/parse", "unterminated block");
+          break;
+        }
+        if (src[i] === "}") {
+          if (inBlock) { i++; break; }
+          losses.t2("postcss/parse", "unexpected }");
+          i++;
+          continue;
+        }
+        const one = parseOneRuleOrStatement();
+        if (one) blocks.push(one);
+      }
+      return blocks;
+    };
+    const parseOneRule = (): DocBlock => parseOneRuleOrStatement()!;
+    const parseOneRuleOrStatement = (): DocBlock | null => {
+      {
+        // read prelude to { ; or }
+        let prelude = "";
+        let depth = 0;
+        while (i < src.length) {
+          const c = src[i]!;
+          if (c === "(" || c === "[") depth++;
+          if (c === ")" || c === "]") depth--;
+          if (depth === 0 && (c === "{" || c === ";" || c === "}")) break;
+          prelude += c;
+          i++;
+        }
+        prelude = prelude.trim().replace(/\s+/g, " ");
+        if (src[i] === ";") {
+          i++;
+          if (!prelude) return null;
+          if (prelude.startsWith("@")) {
+            const at = /^@([\w-]+)/.exec(prelude)?.[1] ?? "";
+            if (!["import", "charset", "namespace"].includes(at))
+              note("T1", `postcss/@${at}`,
+                `@${at} is plugin syntax; kept as statement`);
+            return { kind: "rule", selector: prelude,
+              declarations: [], statement: true };
+          }
+          losses.t2("postcss/parse",
+            `declaration outside a rule: ${prelude}`);
+          return null;
+        }
+        if (src[i] === "}") return null; // parent loop handles it
+        if (src[i] !== "{") return null;
+        i++; // {
+        if (prelude.startsWith("@")) {
+          const at = /^@([\w-]+)/.exec(prelude)?.[1] ?? "";
+          if (!["media", "supports", "layer", "container", "scope",
+                "keyframes", "font-face", "page"].includes(at))
+            note("T1", `postcss/@${at}`,
+              `@${at} is plugin syntax; nested rules kept`);
+        }
+        // block body: declarations and nested rules mixed
+        const declarations: { prop: string; value: string }[] = [];
+        const children: DocBlock[] = [];
+        for (;;) {
+          skipWs();
+          if (i >= src.length) { losses.t2("postcss/parse", "unterminated rule"); break; }
+          if (src[i] === "}") { i++; break; }
+          // lookahead: declaration (prop: value;) vs nested rule (sel {)
+          let j = i, d = 0, kind: "decl" | "rule" | null = null;
+          while (j < src.length) {
+            const c = src[j]!;
+            if (c === "(" || c === "[") d++;
+            if (c === ")" || c === "]") d--;
+            if (d === 0 && c === "{") { kind = "rule"; break; }
+            if (d === 0 && (c === ";" || c === "}")) { kind = "decl"; break; }
+            j++;
+          }
+          if (kind === "rule") {
+            children.push(parseOneRule());
+            continue;
+          }
+          // declaration
+          let text = "";
+          d = 0;
+          while (i < src.length) {
+            const c = src[i]!;
+            if (c === "(" || c === "[") d++;
+            if (c === ")" || c === "]") d--;
+            if (d === 0 && (c === ";" || c === "}")) break;
+            text += c;
+            i++;
+          }
+          if (src[i] === ";") i++;
+          const colon = text.indexOf(":");
+          if (colon > 0)
+            declarations.push({ prop: text.slice(0, colon).trim(),
+              value: text.slice(colon + 1).trim().replace(/\s+/g, " ") });
+          else if (text.trim())
+            losses.t2("postcss/parse", `unparsed declaration: ${text.trim()}`);
+        }
+        return { kind: "rule", selector: prelude, declarations,
+          ...(children.length ? { children } : {}) };
+      }
+    };
+    return parseBlocks(false);
+  },
+  (blocks, losses) => {
+    const out: string[] = [];
+    const write = (bs: DocBlock[], indent: number) => {
+      const pad = "  ".repeat(indent);
+      for (const b of bs) {
+        switch (b.kind) {
+          case "rule":
+            if (b.statement) { out.push(`${pad}${b.selector};`); break; }
+            out.push(`${pad}${b.selector} {`);
+            for (const d of b.declarations)
+              out.push(`${pad}  ${d.prop}: ${d.value};`);
+            if (b.children) write(b.children, indent + 1);
+            out.push(`${pad}}`);
+            break;
+          case "var":
+            losses.t1("postcss/var",
+              `$${b.name} bridged as CSS custom property --${b.name}`);
+            out.push(`${pad}:root { --${b.name}: ${b.value}; }`);
+            break;
+          case "comment": out.push(`${pad}/* ${b.text} */`); break;
+          case "meta": break;
+          case "raw":
+            out.push(rawText(b.lang, b.source, "postcss", losses,
+              (s) => `/* ${s} */`));
+            break;
+          default:
+            losses.t2(`postcss/${b.kind}`,
+              `${b.kind} block has no stylesheet form`);
+            out.push(`${pad}/* slop T2 ${b.kind} */`);
+        }
+      }
+    };
+    write(blocks, 0);
+    return out.join("\n") + "\n";
+  });
+
+// ================================================================ schema
+function schemaGuard(d: Decl, lang: string, losses: Losses,
+  comment: (s: string) => string): string | null {
+  switch (d.kind) {
+    case "comment": return comment(d.text);
+    case "native":
+      return d.lang === lang ? d.source
+        : (losses.t2(`native/${d.lang}`,
+            `native ${d.lang} block cannot emit as ${lang}`),
+          comment(`slop T2 native ${d.lang}: ${d.source.replace(/\n/g, " ").slice(0, 100)}`));
+    case "doc":
+      losses.t2(`${lang}/document`, "document decl has no schema form");
+      return comment("slop T2 document");
+    case "fn":
+      if (d.body.length)
+        losses.t2(`${lang}/fn-body`,
+          `function body of ${d.name} is not schema; only the signature emits`);
+      return null;
+    default:
+      return null;
+  }
+}
+const typeName = (t: Type | undefined, table: Record<string, string>,
+  arrayOf: (s: string) => string, optionOf: (s: string) => string): string => {
+  if (!t) return table.any ?? "any";
+  switch (t.kind) {
+    case "int": case "float": case "bool": case "string":
+    case "void": case "any":
+      return table[t.kind] ?? t.kind;
+    case "array": return arrayOf(typeName(t.of, table, arrayOf, optionOf));
+    case "option": return optionOf(typeName(t.of, table, arrayOf, optionOf));
+    case "map":
+      return table.map ?? `map<${typeName(t.key, table, arrayOf, optionOf)}, ` +
+        `${typeName(t.value, table, arrayOf, optionOf)}>`;
+    case "named":
+      return t.args?.length
+        ? `${t.name}<${t.args.map((a) => typeName(a, table, arrayOf, optionOf)).join(", ")}>`
+        : t.name;
+    case "fn": return table.any ?? "any";
+  }
+};
+
+// ---- ASN.1 -----------------------------------------------------------------
+// Module subset: Name DEFINITIONS ::= BEGIN ... END, type assignments
+// Name ::= SEQUENCE { field Type OPTIONAL, ... } / CHOICE / ENUMERATED /
+// INTEGER { a(0), b(1) } / SEQUENCE OF T / builtin / referenced type.
+// Value assignments and constraints ((0..255), SIZE) reported T1.
+const ASN1_BUILTINS: Record<string, Type> = {
+  "INTEGER": T.int, "REAL": T.float, "BOOLEAN": T.bool,
+  "UTF8String": T.string, "IA5String": T.string, "PrintableString": T.string,
+  "VisibleString": T.string, "TeletexString": T.string, "BMPString": T.string,
+  "UniversalString": T.string, "NumericString": T.string,
+  "ObjectDescriptor": T.string, "GeneralizedTime": T.string,
+  "UTCTime": T.string, "NULL": T.void,
+  "OCTET STRING": T.named("OctetString"), "BIT STRING": T.named("BitString"),
+  "OBJECT IDENTIFIER": T.named("ObjectIdentifier"),
+  "ANY": T.any,
+};
+function asn1Type(src: string, losses: Losses): Type {
+  let t = src.trim().replace(/\s+/g, " ");
+  // strip constraints
+  const constraint = /\((?:[^()]|\([^()]*\))*\)\s*$/.exec(t);
+  if (constraint && !/^(SEQUENCE|SET|CHOICE|ENUMERATED)/.test(t)) {
+    losses.t1("asn1/constraint",
+      `constraint ${constraint[0]} dropped; base type kept`);
+    t = t.slice(0, constraint.index).trim();
+  }
+  if (/^(SEQUENCE|SET) OF\s+/.test(t))
+    return T.array(asn1Type(t.replace(/^(SEQUENCE|SET) OF\s+/, ""), losses));
+  if (/^SEQUENCE\s*\{/.test(t) || /^SET\s*\{/.test(t) || /^CHOICE\s*\{/.test(t)) {
+    losses.t1("asn1/inline-type",
+      "inline SEQUENCE/CHOICE lowered to named type; fields need a named type");
+    return T.named("InlineRecord");
+  }
+  if (ASN1_BUILTINS[t]) return ASN1_BUILTINS[t]!;
+  const tag = /^\[[^\]]+\]\s*(?:EXPLICIT|IMPLICIT)?\s*/.exec(t);
+  if (tag) {
+    losses.t1("asn1/tag", `context tag ${tag[0].trim()} dropped`);
+    return asn1Type(t.slice(tag[0].length), losses);
+  }
+  return T.named(t.split(/\s/)[0]!);
+}
+function splitTopCommas(s: string): string[] {
+  const out: string[] = [];
+  let depth = 0, buf = "";
+  for (const c of s) {
+    if ("{[(<".includes(c)) depth++;
+    if ("}])>".includes(c)) depth--;
+    if (c === "," && depth === 0) { out.push(buf); buf = ""; }
+    else buf += c;
+  }
+  if (buf.trim()) out.push(buf);
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+export const asn1 = declPreset("lang/asn1", "ASN.1", ["asn"], SCHEMA_SEM,
+  (src, losses) => {
+    const decls: Decl[] = [];
+    let body = src.replace(/--.*$/gm, "");
+    const header = /^[\s\S]*?\bBEGIN\b/.exec(body);
+    if (header) body = body.slice(header[0].length);
+    body = body.replace(/\bEND\s*$/, "");
+    // assignments: Name ::= ... (to next assignment at brace depth 0)
+    const assignRe = /([A-Za-z][\w-]*)\s*::=/g;
+    const starts: { name: string; from: number; rhsFrom: number }[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = assignRe.exec(body)))
+      starts.push({ name: m[1]!, from: m.index, rhsFrom: m.index + m[0].length });
+    if (!starts.length && body.trim())
+      losses.t2("asn1/parse", "no type assignments (Name ::= ...) found");
+    starts.forEach((start, idx) => {
+      const rhs = body.slice(start.rhsFrom,
+        idx + 1 < starts.length ? starts[idx + 1]!.from : body.length)
+        .trim().replace(/\s+/g, " ");
+      const name = start.name.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+      let mm: RegExpExecArray | null;
+      if ((mm = /^(SEQUENCE|SET|CHOICE)\s*\{(.*)\}$/s.exec(rhs))) {
+        const fields = splitTopCommas(mm[2]!).map((f) => {
+          const fm = /^([A-Za-z][\w-]*)\s+(.+)$/.exec(f);
+          if (!fm) {
+            losses.t2("asn1/field", `unparsed field: ${f}`);
+            return { name: f, type: T.any };
+          }
+          let typeSrc = fm[2]!;
+          let optional = false;
+          if (/\bOPTIONAL\s*$/.test(typeSrc)) {
+            optional = true;
+            typeSrc = typeSrc.replace(/\bOPTIONAL\s*$/, "");
+          }
+          if (/\bDEFAULT\b/.test(typeSrc)) {
+            optional = true;
+            losses.t1("asn1/default",
+              `DEFAULT value for ${fm[1]} dropped; field optional`);
+            typeSrc = typeSrc.replace(/\bDEFAULT\b.*$/, "");
+          }
+          const base = asn1Type(typeSrc, losses);
+          return { name: fm[1]!.replace(/-([a-z])/g,
+              (_: string, c: string) => c.toUpperCase()),
+            type: optional ? T.option(base) : base };
+        });
+        if (mm[1] === "CHOICE")
+          losses.t1("asn1/choice",
+            `CHOICE ${name} lowered to struct; exactly-one semantics lost`);
+        decls.push({ kind: "struct", name, fields, exported: true });
+      } else if ((mm = /^ENUMERATED\s*\{(.*)\}$/s.exec(rhs)) ||
+                 (mm = /^INTEGER\s*\{(.*)\}$/s.exec(rhs))) {
+        const variants = splitTopCommas(mm[1]!).map((v) =>
+          v.replace(/\s*\(\d+\)\s*$/, "").trim()
+            .replace(/-([a-z])/g, (_: string, c: string) => c.toUpperCase()));
+        decls.push({ kind: "enum", name, variants, exported: true });
+      } else if (/^[A-Z]/.test(start.name)) {
+        decls.push({ kind: "alias", name, type: asn1Type(rhs, losses) });
+      } else {
+        losses.t1("asn1/value",
+          `value assignment ${start.name} not modelled; dropped`);
+      }
+    });
+    return decls;
+  },
+  (decls, losses) => {
+    const table = { int: "INTEGER", float: "REAL", bool: "BOOLEAN",
+      string: "UTF8String", void: "NULL", any: "ANY" };
+    const tn = (t: Type | undefined) => typeName(t, table,
+      (s) => `SEQUENCE OF ${s}`, (s) => s);
+    const out = ["SlopModule DEFINITIONS AUTOMATIC TAGS ::= BEGIN", ""];
+    for (const d of decls) {
+      const guard = schemaGuard(d, "asn1", losses, (s) => `-- ${s}`);
+      if (guard !== null) { out.push(guard); continue; }
+      switch (d.kind) {
+        case "struct":
+          out.push(`${d.name} ::= SEQUENCE {`);
+          d.fields.forEach((f, idx) => {
+            const optional = f.type?.kind === "option";
+            out.push(`    ${f.name} ${tn(optional && f.type?.kind === "option" ? f.type.of : f.type)}` +
+              `${optional ? " OPTIONAL" : ""}${idx < d.fields.length - 1 ? "," : ""}`);
+          });
+          out.push("}", "");
+          break;
+        case "enum":
+          out.push(`${d.name} ::= ENUMERATED { ` +
+            d.variants.map((v, idx) => `${v}(${idx})`).join(", ") + " }", "");
+          break;
+        case "alias":
+          out.push(`${d.name} ::= ${tn(d.type)}`, "");
+          break;
+        case "fn":
+          losses.t2("asn1/fn", `fn ${d.name} has no ASN.1 form`);
+          out.push(`-- slop T2 fn ${d.name}`);
+          break;
+        case "const":
+          losses.t1("asn1/const", `const ${d.name} emitted as value assignment`);
+          out.push(`${d.name} ${tn(d.type)} ::= ${canonical(d.value)}`, "");
+          break;
+        case "import":
+          losses.t1("asn1/import", `import ${d.source} has no module form here`);
+          out.push(`-- IMPORTS from ${d.source}`);
+          break;
+        case "class":
+          losses.t1("asn1/class", `class ${d.name} lowered to SEQUENCE`);
+          out.push(`${d.name} ::= SEQUENCE {`,
+            ...d.fields.map((f) => `    ${f.name} ${tn(f.type)},`),
+            "}", "");
+          break;
+        default: break;
+      }
+    }
+    out.push("END");
+    return out.join("\n") + "\n";
+  });
+
+// ---- RELAX NG --------------------------------------------------------------
+// XML syntax subset: grammar/define/start, element/attribute with
+// group/choice/optional/zeroOrMore/oneOrMore/interleave, data/text/
+// empty/value, ref. define with element -> struct; attribute -> field;
+// data type -> field type. Compact syntax (.rnc) refuses T2 exactly.
+export const relaxng = declPreset("lang/relaxng", "RELAX NG", ["rng", "rnc"],
+  SCHEMA_SEM,
+  (src, losses) => {
+    if (!src.trimStart().startsWith("<"))
+      throw new Error("relaxng: compact syntax (.rnc) is not modelled; " +
+        "convert to XML syntax (.rng) first — refused, not guessed");
+    const roots = parseXml(src, "relaxng", losses);
+    const decls: Decl[] = [];
+    const dataType = (n: XmlNode): Type => {
+      const type = n.attrs.type ?? "string";
+      const map: Record<string, Type> = {
+        string: T.string, token: T.string, normalizedString: T.string,
+        integer: T.int, int: T.int, long: T.int, short: T.int,
+        decimal: T.float, float: T.float, double: T.float,
+        boolean: T.bool, date: T.named("Date"), dateTime: T.named("DateTime"),
+        anyURI: T.string, QName: T.string, NCName: T.string,
+      };
+      if (!map[type])
+        losses.t1("relaxng/data-type", `data type ${type} lowered to named type`);
+      return map[type] ?? T.named(type);
+    };
+    // pattern -> fields of a struct being built
+    const fieldsOf = (n: XmlNode, optional: boolean): { name: string; type: Type }[] => {
+      const tag = localTag(n.tag);
+      const kids = xmlKids(n);
+      switch (tag) {
+        case "element": {
+          const name = n.attrs.name ?? kids.find((k) =>
+            localTag(k.tag) === "name")?.children.join("") ?? "element";
+          const inner = kids.filter((k) => localTag(k.tag) !== "name");
+          const type = inner.length === 1 && localTag(inner[0]!.tag) === "data"
+            ? dataType(inner[0]!)
+            : inner.length === 1 && localTag(inner[0]!.tag) === "text"
+              ? T.string
+              : T.named(String(name).replace(/^[a-z]/, (c) => c.toUpperCase()));
+          return [{ name: String(name),
+            type: optional ? T.option(type) : type }];
+        }
+        case "attribute": {
+          const name = n.attrs.name ?? "attr";
+          const inner = kids.filter((k) => localTag(k.tag) !== "name");
+          const type = inner.length && localTag(inner[0]!.tag) === "data"
+            ? dataType(inner[0]!) : T.string;
+          return [{ name: String(name),
+            type: optional ? T.option(type) : type }];
+        }
+        case "group": case "interleave":
+          return kids.flatMap((k) => fieldsOf(k, optional));
+        case "optional":
+          return kids.flatMap((k) => fieldsOf(k, true));
+        case "zeroormore":
+          return kids.flatMap((k) => fieldsOf(k, true))
+            .map((f) => ({ name: f.name,
+              type: T.array(f.type.kind === "option" ? f.type.of : f.type) }));
+        case "oneormore":
+          return kids.flatMap((k) => fieldsOf(k, optional))
+            .map((f) => ({ name: f.name, type: T.array(f.type) }));
+        case "choice": {
+          losses.t1("relaxng/choice",
+            "choice lowered to all-optional fields; exactly-one lost");
+          return kids.flatMap((k) => fieldsOf(k, true));
+        }
+        case "ref":
+          return [{ name: n.attrs.name ?? "ref",
+            type: optional ? T.option(T.named(n.attrs.name ?? "Ref"))
+              : T.named(n.attrs.name ?? "Ref") }];
+        case "text": case "empty": case "value": case "data":
+          return [];
+        case "mixed":
+          losses.t1("relaxng/mixed", "mixed content lowered to fields only");
+          return kids.flatMap((k) => fieldsOf(k, optional));
+        default:
+          losses.t1(`relaxng/${tag}`, `<${n.tag}> pattern not modelled`);
+          return kids.flatMap((k) => fieldsOf(k, optional));
+      }
+    };
+    const walk = (n: XmlNode) => {
+      const tag = localTag(n.tag);
+      if (tag === "define") {
+        const name = n.attrs.name ?? "Define";
+        const kids = xmlKids(n);
+        const element = kids.find((k) => localTag(k.tag) === "element");
+        if (element) {
+          const inner = xmlKids(element).filter((k) =>
+            localTag(k.tag) !== "name");
+          const fields = inner.flatMap((k) => fieldsOf(k, false));
+          decls.push({ kind: "struct",
+            name: name.replace(/^[a-z]/, (c) => c.toUpperCase()),
+            fields, exported: true });
+          // nested element definitions become their own structs
+          for (const k of inner)
+            if (localTag(k.tag) === "element" && k.attrs.name &&
+                xmlKids(k).some((x) =>
+                  ["element", "attribute", "group", "choice", "optional",
+                   "zeroormore", "oneormore"].includes(localTag(x.tag))))
+              decls.push({ kind: "struct",
+                name: k.attrs.name.replace(/^[a-z]/, (c) => c.toUpperCase()),
+                fields: xmlKids(k).flatMap((x) => fieldsOf(x, false)),
+                exported: true });
+        } else if (kids.length === 1 && localTag(kids[0]!.tag) === "choice" &&
+                   xmlKids(kids[0]!).every((k) => localTag(k.tag) === "value")) {
+          decls.push({ kind: "enum",
+            name: name.replace(/^[a-z]/, (c) => c.toUpperCase()),
+            variants: xmlKids(kids[0]!).map((k) => xmlText(k).trim()),
+            exported: true });
+        } else if (kids.length === 1 && localTag(kids[0]!.tag) === "data") {
+          decls.push({ kind: "alias",
+            name: name.replace(/^[a-z]/, (c) => c.toUpperCase()),
+            type: dataType(kids[0]!) });
+        } else {
+          losses.t1("relaxng/define",
+            `define ${name} pattern lowered to struct fields`);
+          decls.push({ kind: "struct",
+            name: name.replace(/^[a-z]/, (c) => c.toUpperCase()),
+            fields: kids.flatMap((k) => fieldsOf(k, false)), exported: true });
+        }
+        return;
+      }
+      if (tag === "start") {
+        const ref = xmlKids(n).find((k) => localTag(k.tag) === "ref");
+        if (ref) decls.push({ kind: "comment",
+          text: `start: ${ref.attrs.name}` });
+        return;
+      }
+      xmlKids(n).forEach(walk);
+    };
+    roots.forEach(walk);
+    return decls;
+  },
+  (decls, losses) => {
+    const table = { int: "integer", float: "double", bool: "boolean",
+      string: "string", void: "string", any: "string" };
+    const dataEl = (t: Type | undefined): XmlNode => {
+      if (!t) return { tag: "text", attrs: {}, children: [] };
+      switch (t.kind) {
+        case "int": case "float": case "bool": case "string":
+          return { tag: "data", attrs: { type: table[t.kind] }, children: [] };
+        case "array":
+          return { tag: "zeroOrMore", attrs: {}, children: [dataEl(t.of)] };
+        case "option":
+          return { tag: "optional", attrs: {}, children: [dataEl(t.of)] };
+        case "named":
+          return { tag: "ref", attrs: { name: t.name }, children: [] };
+        default:
+          return { tag: "text", attrs: {}, children: [] };
+      }
+    };
+    const defines: XmlNode[] = [];
+    let startName: string | undefined;
+    for (const d of decls) {
+      const guard = schemaGuard(d, "relaxng", losses, (s) => s);
+      if (guard !== null) {
+        if (d.kind === "comment" && d.text.startsWith("start: "))
+          startName = d.text.slice(7);
+        continue;
+      }
+      switch (d.kind) {
+        case "struct": case "class": {
+          startName ??= d.name;
+          defines.push({ tag: "define", attrs: { name: d.name }, children: [
+            { tag: "element",
+              attrs: { name: d.name.replace(/^[A-Z]/, (c) => c.toLowerCase()) },
+              children: d.fields.map((f) => {
+                const optional = f.type?.kind === "option";
+                const inner = optional && f.type?.kind === "option"
+                  ? f.type.of : f.type;
+                const el: XmlNode = { tag: "element",
+                  attrs: { name: f.name }, children: [dataEl(inner)] };
+                return optional
+                  ? { tag: "optional", attrs: {}, children: [el] } : el;
+              }) }] });
+          break;
+        }
+        case "enum":
+          defines.push({ tag: "define", attrs: { name: d.name }, children: [
+            { tag: "choice", attrs: {}, children: d.variants.map((v) =>
+              ({ tag: "value", attrs: {}, children: [v] })) }] });
+          break;
+        case "alias":
+          defines.push({ tag: "define", attrs: { name: d.name },
+            children: [dataEl(d.type)] });
+          break;
+        case "fn":
+          losses.t2("relaxng/fn", `fn ${d.name} has no RELAX NG form`);
+          break;
+        case "const": case "import":
+          losses.t2(`relaxng/${d.kind}`, `${d.kind} has no RELAX NG form`);
+          break;
+        default: break;
+      }
+    }
+    const grammar: XmlNode = { tag: "grammar",
+      attrs: { xmlns: "http://relaxng.org/ns/structure/1.0",
+        datatypeLibrary: "http://www.w3.org/2001/XMLSchema-datatypes" },
+      children: [
+        ...(startName ? [{ tag: "start", attrs: {}, children: [
+          { tag: "ref", attrs: { name: startName }, children: [] }] }] : []),
+        ...defines] };
+    return `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      emitXmlNode(grammar, 0) + "\n";
+  });
+
+// ---- XML Schema (XSD) -------------------------------------------------------
+// xs:schema with complexType/sequence/choice, element/attribute,
+// simpleType/restriction/enumeration. Facets (pattern, minLength...)
+// and substitution groups reported T1.
+export const xmlSchema = declPreset("lang/xml-schema", "XML Schema", ["xsd"],
+  SCHEMA_SEM,
+  (src, losses) => {
+    const roots = parseXml(src, "xml-schema", losses);
+    const decls: Decl[] = [];
+    const xsdType = (name: string | undefined): Type => {
+      if (!name) return T.string;
+      const local = name.split(":").pop()!;
+      const map: Record<string, Type> = {
+        string: T.string, normalizedString: T.string, token: T.string,
+        anyURI: T.string, QName: T.string, NCName: T.string, Name: T.string,
+        int: T.int, integer: T.int, long: T.int, short: T.int, byte: T.int,
+        nonNegativeInteger: T.int, positiveInteger: T.int,
+        unsignedInt: T.int, unsignedLong: T.int,
+        decimal: T.float, float: T.float, double: T.float,
+        boolean: T.bool, date: T.named("Date"), dateTime: T.named("DateTime"),
+        time: T.named("Time"), duration: T.named("Duration"),
+        base64Binary: T.named("Base64Binary"), hexBinary: T.named("HexBinary"),
+        anyType: T.any,
+      };
+      return map[local] ?? T.named(local);
+    };
+    const fieldsOf = (n: XmlNode): { name: string; type: Type }[] => {
+      const fields: { name: string; type: Type }[] = [];
+      for (const k of xmlKids(n)) {
+        const tag = localTag(k.tag);
+        if (tag === "element") {
+          const name = k.attrs.name ?? k.attrs.ref?.split(":").pop() ?? "element";
+          let type = xsdType(k.attrs.type ?? k.attrs.ref);
+          const inline = xmlKids(k).find((x) =>
+            ["complextype", "simpletype"].includes(localTag(x.tag)));
+          if (inline) {
+            losses.t1("xml-schema/inline-type",
+              `inline type of element ${name} lowered to named type`);
+            type = T.named(String(name).replace(/^[a-z]/, (c) => c.toUpperCase()));
+          }
+          const min = k.attrs.minOccurs, max = k.attrs.maxOccurs;
+          if (max === "unbounded" || (max && parseInt(max, 10) > 1))
+            type = T.array(type);
+          else if (min === "0")
+            type = T.option(type);
+          fields.push({ name: String(name), type });
+        } else if (tag === "attribute") {
+          const name = k.attrs.name ?? "attr";
+          let type = xsdType(k.attrs.type);
+          if (k.attrs.use !== "required") type = T.option(type);
+          if (k.attrs.default !== undefined)
+            losses.t1("xml-schema/default",
+              `attribute ${name} default "${k.attrs.default}" dropped`);
+          fields.push({ name: String(name), type });
+        } else if (tag === "sequence" || tag === "all" || tag === "group" ||
+                   tag === "attributegroup") {
+          fields.push(...fieldsOf(k));
+        } else if (tag === "choice") {
+          losses.t1("xml-schema/choice",
+            "xs:choice lowered to all-optional fields; exactly-one lost");
+          fields.push(...fieldsOf(k).map((f) => ({
+            name: f.name,
+            type: f.type.kind === "option" || f.type.kind === "array"
+              ? f.type : T.option(f.type) })));
+        } else if (tag === "any" || tag === "anyattribute") {
+          losses.t1("xml-schema/any", `xs:${tag} wildcard not modelled`);
+        } else if (tag === "annotation") {
+          // documentation: kept as comment on the schema, not a field
+        } else {
+          losses.t1(`xml-schema/${tag}`, `xs:${k.tag} not modelled`);
+        }
+      }
+      return fields;
+    };
+    const schema = roots.find((r) => localTag(r.tag) === "schema") ?? roots[0];
+    if (!schema) { losses.t2("xml-schema/parse", "no xs:schema root"); return []; }
+    for (const k of xmlKids(schema)) {
+      const tag = localTag(k.tag);
+      if (tag === "complextype" && k.attrs.name) {
+        const content = xmlKids(k).find((x) =>
+          ["sequence", "choice", "all", "complexcontent", "simplecontent"]
+            .includes(localTag(x.tag)));
+        let fields = content ? fieldsOf(content) : [];
+        fields = [...fields, ...fieldsOf(k).filter((f) =>
+          !fields.some((x) => x.name === f.name))];
+        const ext = content ? xmlKids(content).find((x) =>
+          localTag(x.tag) === "extension") : undefined;
+        if (ext?.attrs.base)
+          losses.t1("xml-schema/extension",
+            `${k.attrs.name} extends ${ext.attrs.base}; base fields not inlined`);
+        decls.push({ kind: "struct", name: k.attrs.name, fields,
+          exported: true });
+      } else if (tag === "simpletype" && k.attrs.name) {
+        const restriction = xmlKids(k).find((x) =>
+          localTag(x.tag) === "restriction");
+        const enums = restriction ? xmlKids(restriction)
+          .filter((x) => localTag(x.tag) === "enumeration") : [];
+        if (enums.length) {
+          decls.push({ kind: "enum", name: k.attrs.name,
+            variants: enums.map((e) => e.attrs.value ?? ""), exported: true });
+        } else {
+          const facets = restriction ? xmlKids(restriction)
+            .map((x) => localTag(x.tag)) : [];
+          if (facets.length)
+            losses.t1("xml-schema/facets",
+              `facets [${facets.join(", ")}] on ${k.attrs.name} dropped`);
+          decls.push({ kind: "alias", name: k.attrs.name,
+            type: xsdType(restriction?.attrs.base) });
+        }
+      } else if (tag === "element" && k.attrs.name) {
+        const inline = xmlKids(k).find((x) =>
+          localTag(x.tag) === "complextype");
+        if (inline) {
+          const content = xmlKids(inline).find((x) =>
+            ["sequence", "choice", "all"].includes(localTag(x.tag)));
+          decls.push({ kind: "struct",
+            name: k.attrs.name.replace(/^[a-z]/, (c) => c.toUpperCase()),
+            fields: content ? fieldsOf(content) : fieldsOf(inline),
+            exported: true });
+        } else {
+          decls.push({ kind: "alias",
+            name: k.attrs.name.replace(/^[a-z]/, (c) => c.toUpperCase()),
+            type: xsdType(k.attrs.type) });
+        }
+      } else if (tag === "import" || tag === "include") {
+        decls.push({ kind: "import",
+          source: k.attrs.schemaLocation ?? k.attrs.namespace ?? "" });
+      } else if (tag === "annotation") {
+        const doc = xmlKids(k).find((x) => localTag(x.tag) === "documentation");
+        if (doc) decls.push({ kind: "comment", text: xmlText(doc).trim() });
+      } else {
+        losses.t1(`xml-schema/${tag}`, `xs:${k.tag} not modelled`);
+      }
+    }
+    return decls;
+  },
+  (decls, losses) => {
+    const table = { int: "xs:int", float: "xs:double", bool: "xs:boolean",
+      string: "xs:string", void: "xs:string", any: "xs:anyType" };
+    const tn = (t: Type | undefined) => typeName(t, table,
+      (s) => s, (s) => s);
+    const children: XmlNode[] = [];
+    for (const d of decls) {
+      const guard = schemaGuard(d, "xml-schema", losses, (s) => s);
+      if (guard !== null) {
+        if (d.kind === "comment")
+          children.push({ tag: "xs:annotation", attrs: {}, children: [
+            { tag: "xs:documentation", attrs: {}, children: [d.text] }] });
+        continue;
+      }
+      switch (d.kind) {
+        case "struct": case "class":
+          children.push({ tag: "xs:complexType", attrs: { name: d.name },
+            children: [{ tag: "xs:sequence", attrs: {},
+              children: d.fields.map((f) => {
+                const optional = f.type?.kind === "option";
+                const array = f.type?.kind === "array";
+                const inner = optional && f.type?.kind === "option"
+                  ? f.type.of : array && f.type?.kind === "array"
+                    ? f.type.of : f.type;
+                return { tag: "xs:element",
+                  attrs: { name: f.name, type: tn(inner),
+                    ...(optional ? { minOccurs: "0" } : {}),
+                    ...(array ? { maxOccurs: "unbounded" } : {}) },
+                  children: [] };
+              }) }] });
+          break;
+        case "enum":
+          children.push({ tag: "xs:simpleType", attrs: { name: d.name },
+            children: [{ tag: "xs:restriction", attrs: { base: "xs:string" },
+              children: d.variants.map((v) =>
+                ({ tag: "xs:enumeration", attrs: { value: v }, children: [] })) }] });
+          break;
+        case "alias":
+          children.push({ tag: "xs:simpleType", attrs: { name: d.name },
+            children: [{ tag: "xs:restriction",
+              attrs: { base: tn(d.type) }, children: [] }] });
+          break;
+        case "import":
+          children.push({ tag: "xs:include",
+            attrs: { schemaLocation: d.source }, children: [] });
+          break;
+        case "fn": case "const":
+          losses.t2(`xml-schema/${d.kind}`, `${d.kind} has no XSD form`);
+          break;
+        default: break;
+      }
+    }
+    const schema: XmlNode = { tag: "xs:schema",
+      attrs: { xmlns: "http://www.w3.org/2001/XMLSchema",
+        "xmlns:xs": "http://www.w3.org/2001/XMLSchema",
+        elementFormDefault: "qualified" },
+      children };
+    return `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      emitXmlNode(schema, 0) + "\n";
+  });
+
+// ================================================================ shells
+// Commands lift as call exprs (echo -> print), assignments as lets,
+// functions as fn decls. Pipelines, redirection, command substitution
+// and job control are native T2: quoting/word-splitting ARE the
+// semantics, so they are refused, not faked as function calls.
+function shellWords(s: string): string[] {
+  const out: string[] = [];
+  let cur = "", quote: string | null = null, started = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (quote) {
+      if (c === quote) quote = null;
+      else if (c === "\\" && quote === '"' && i + 1 < s.length)
+        cur += s[++i];
+      else cur += c;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; started = true; continue; }
+    if (c === "\\" && i + 1 < s.length) { cur += s[++i]; started = true; continue; }
+    if (/\s/.test(c)) {
+      if (started || cur) { out.push(cur); cur = ""; started = false; }
+      continue;
+    }
+    cur += c;
+    started = true;
+  }
+  if (started || cur) out.push(cur);
+  return out;
+}
+function shellArgExpr(word: string, known: Set<string>): Expr {
+  const varMatch = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(word);
+  if (varMatch) return { kind: "name", name: varMatch[1]! };
+  if (/^-?\d+$/.test(word)) return { kind: "int", value: parseInt(word, 10) };
+  if (word.includes("$")) {
+    const parts: (string | Expr)[] = [];
+    const re = /\$\{?([A-Za-z_]\w*)\}?/g;
+    let last = 0, m: RegExpExecArray | null;
+    while ((m = re.exec(word))) {
+      if (m.index > last) parts.push(word.slice(last, m.index));
+      parts.push({ kind: "name", name: m[1]! });
+      last = m.index + m[0].length;
+      known.add(m[1]!);
+    }
+    if (last < word.length) parts.push(word.slice(last));
+    return { kind: "interp", parts };
+  }
+  return { kind: "string", value: word };
+}
+function shellCommandStmt(t: string, lang: string, known: Set<string>,
+  losses: Losses): Stmt | null {
+  if (!t) return null;
+  if (/[|<>]/.test(t.replace(/"[^"]*"|'[^']*'/g, "")) ||
+      t.includes("$(") || t.includes("`") || /(^|\s)&(\s|$)/.test(t) ||
+      t.includes("&&") || t.includes("||") || t.includes(";")) {
+    losses.t2(`${lang}/pipeline`,
+      `pipeline/redirection/substitution is native-only in this subset: ${t.slice(0, 60)}`);
+    return { kind: "native", source: t, lang };
+  }
+  const words = shellWords(t);
+  if (!words.length) return null;
+  const [cmd, ...args] = words;
+  const name = cmd === "echo" || cmd === "printf" ? "print"
+    : cmd!.replace(/-/g, "_");
+  return { kind: "expr", expr: { kind: "call",
+    callee: { kind: "name", name },
+    args: args.map((a) => shellArgExpr(a, known)) } };
+}
+function exprToShell(e: Expr, lang: string, losses: Losses): string {
+  switch (e.kind) {
+    case "int": case "float": return String(e.value);
+    case "bool": return e.value ? "true" : "false";
+    case "string":
+      return /^[A-Za-z0-9_./:=@%+-]+$/.test(e.value) ? e.value
+        : JSON.stringify(e.value);
+    case "name": return `$${e.name}`;
+    case "null": return '""';
+    case "interp":
+      return `"${e.parts.map((p) => typeof p === "string" ? p
+        : p.kind === "name" ? `$${p.name}` : exprToShell(p, lang, losses)).join("")}"`;
+    case "binary":
+      if (["+", "-", "*", "/", "%"].includes(e.op))
+        return `$(( ${exprToShell(e.left, lang, losses).replace(/^\$/, "")} ` +
+          `${e.op} ${exprToShell(e.right, lang, losses).replace(/^\$/, "")} ))`;
+      return `[ ${exprToShell(e.left, lang, losses)} ${e.op} ` +
+        `${exprToShell(e.right, lang, losses)} ]`;
+    case "unary": return `${e.op}${exprToShell(e.expr, lang, losses)}`;
+    case "call": {
+      const callee = e.callee.kind === "name" ? e.callee.name : "cmd";
+      return `${callee === "print" ? "echo" : callee.replace(/_/g, "-")}` +
+        (e.args.length ? " " + e.args.map((a) =>
+          exprToShell(a, lang, losses)).join(" ") : "");
+    }
+    case "array":
+      return e.items.map((x) => exprToShell(x, lang, losses)).join(" ");
+    case "member": return exprToShell(e.object, lang, losses);
+    case "index": return exprToShell(e.object, lang, losses);
+    case "map": case "lambda": case "await": case "new":
+      losses.t2(`${lang}/expr`, `${e.kind} expression has no shell form`);
+      return '""';
+    case "native":
+      if (e.lang === lang) return e.source;
+      losses.t2(`native/${e.lang}`, `native ${e.lang} expr cannot emit as ${lang}`);
+      return '""';
+  }
+}
+
+// POSIX-family lift (posix-shell/ksh/oil share the core; oil adds
+// proc/var/const/setvar, ksh adds typeset/integer locals).
+function liftPosixFamily(src: string, lang: string, losses: Losses): Decl[] {
+  const ls = lines(src);
+  const decls: Decl[] = [];
+  const top: Stmt[] = [];
+  const known = new Set<string>();
+  let i = 0;
+  const parseBlock = (stop: RegExp[], knownIn: Set<string>): Stmt[] => {
+    const out: Stmt[] = [];
+    const knownLocal = new Set(knownIn);
+    while (i < ls.length) {
+      const t = ls[i]!.trim();
+      if (stop.some((re) => re.test(t))) return out;
+      i++;
+      if (!t || t.startsWith("#")) {
+        if (t.startsWith("#!")) continue;
+        if (t.startsWith("#"))
+          out.push({ kind: "comment", text: t.replace(/^#\s?/, "") });
+        continue;
+      }
+      let m: RegExpExecArray | null;
+      // oil: proc name (args) { ... } / proc name { ... }
+      if (lang === "oil" &&
+          (m = /^proc\s+([\w-]+)\s*(?:\(([^)]*)\))?\s*\{\s*$/.exec(t))) {
+        const params: Param[] = (m[2] ?? "").split(",").map((p) => p.trim())
+          .filter(Boolean).map((p) => ({ name: p.split(/[\s:=]/)[0]! }));
+        const body = parseBlock([/^\}$/], new Set(params.map((p) => p.name)));
+        i++; // }
+        decls.push({ kind: "fn", name: m[1]!.replace(/-/g, "_"), params,
+          body, exported: true });
+        continue;
+      }
+      // function definitions: name() { / function name { / function name() {
+      if ((m = /^(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{\s*$/.exec(t)) ||
+          (m = /^function\s+([A-Za-z_][\w-]*)\s*\{\s*$/.exec(t))) {
+        const body = parseBlock([/^\}$/], new Set());
+        i++;
+        losses.t1(`${lang}/params`,
+          `parameters of ${m[1]} are positional ($1..) in ${lang}`);
+        decls.push({ kind: "fn", name: m[1]!.replace(/-/g, "_"),
+          params: [], body, exported: true });
+        continue;
+      }
+      if ((m = /^if\s+(.+?)(?:;\s*then|\s+then)?\s*$/.exec(t)) &&
+          !t.includes("{")) {
+        // condition: [ expr ] / test expr / command
+        const condSrc = m[1]!.replace(/;\s*then$/, "").trim();
+        const thenBody: Stmt[] = [];
+        // consume optional bare `then` line
+        if (ls[i]?.trim() === "then") i++;
+        thenBody.push(...parseBlock([/^else\b/, /^elif\b/, /^fi\b/], knownLocal));
+        let elseBody: Stmt[] | undefined;
+        if (/^else\b/.test(ls[i]?.trim() ?? "")) {
+          i++;
+          elseBody = parseBlock([/^fi\b/], knownLocal);
+        } else if (/^elif\b/.test(ls[i]?.trim() ?? "")) {
+          losses.t1(`${lang}/elif`, "elif chain lowered to nested if in else");
+          elseBody = parseBlock([/^fi\b/], knownLocal);
+        }
+        i++; // fi
+        const cond = shellCond(condSrc, lang, knownLocal, losses);
+        out.push({ kind: "if", cond, then: thenBody,
+          ...(elseBody?.length ? { else: elseBody } : {}) });
+        continue;
+      }
+      if ((m = /^for\s+(\w+)\s+in\s+(.+?)(?:;\s*do)?\s*$/.exec(t))) {
+        if (ls[i]?.trim() === "do") i++;
+        const body = parseBlock([/^done\b/], new Set([...knownLocal, m[1]!]));
+        i++;
+        const words = shellWords(m[2]!.replace(/;\s*do$/, ""));
+        out.push({ kind: "forEach", name: m[1]!,
+          iter: { kind: "array",
+            items: words.map((w) => shellArgExpr(w, knownLocal)) },
+          body });
+        continue;
+      }
+      if ((m = /^while\s+(.+?)(?:;\s*do)?\s*$/.exec(t))) {
+        if (ls[i]?.trim() === "do") i++;
+        const body = parseBlock([/^done\b/], knownLocal);
+        i++;
+        out.push({ kind: "while",
+          cond: shellCond(m[1]!.replace(/;\s*do$/, "").trim(), lang,
+            knownLocal, losses),
+          body });
+        continue;
+      }
+      if (/^(case|select|until)\b/.test(t)) {
+        losses.t2(`${lang}/${t.split(/\s/)[0]}`,
+          `${t.split(/\s/)[0]} is native-only in this subset`);
+        out.push({ kind: "native", source: t, lang });
+        continue;
+      }
+      // assignments: NAME=value / export NAME=value / local NAME=value /
+      // typeset|integer|declare NAME=value / oil var|const|setvar
+      if ((m = /^(?:export\s+|local\s+|readonly\s+|typeset\s+(?:-\w+\s+)?|integer\s+|declare\s+(?:-\w+\s+)?)?([A-Za-z_]\w*)=(.*)$/.exec(t)) ||
+          (lang === "oil" &&
+           (m = /^(?:var|const|setvar)\s+([A-Za-z_]\w*)\s*=\s*(.*)$/.exec(t)))) {
+        const name = m[1]!;
+        const rawValue = m[2]!.trim();
+        if (rawValue.startsWith("(")) {
+          losses.t2(`${lang}/array`,
+            `array assignment ${name}=(...) is native-only in this subset`);
+          out.push({ kind: "native", source: t, lang });
+          continue;
+        }
+        const value = shellArgExpr(
+          shellWords(rawValue)[0] ?? rawValue, knownLocal);
+        const isNew = !knownLocal.has(name);
+        knownLocal.add(name);
+        out.push(isNew
+          ? { kind: "let", name, mutable: true, init: value }
+          : { kind: "assign", target: { kind: "name", name }, op: "=",
+              value });
+        continue;
+      }
+      if ((m = /^(?:source|\.)\s+(\S+)/.exec(t))) {
+        decls.push({ kind: "import", source: m[1]!.replace(/["']/g, "") });
+        continue;
+      }
+      if ((m = /^return(?:\s+(.*))?$/.exec(t))) {
+        out.push({ kind: "return",
+          ...(m[1] ? { value: shellArgExpr(shellWords(m[1])[0] ?? m[1],
+            knownLocal) } : {}) });
+        continue;
+      }
+      if (t === "break" || t === "continue") {
+        out.push({ kind: t });
+        continue;
+      }
+      const stmt = shellCommandStmt(t, lang, knownLocal, losses);
+      if (stmt) out.push(stmt);
+    }
+    return out;
+  };
+  top.push(...parseBlock([], known));
+  const main: Decl[] = top.length
+    ? [{ kind: "fn", name: "main", params: [], body: top }] : [];
+  return [...decls, ...main];
+}
+function shellCond(src: string, lang: string, known: Set<string>,
+  losses: Losses): Expr {
+  const inner = src.replace(/^\[\[?\s*/, "").replace(/\s*\]\]?$/, "")
+    .replace(/^test\s+/, "");
+  const m = /^(.+?)\s+(-eq|-ne|-lt|-le|-gt|-ge|=|!=)\s+(.+)$/.exec(inner);
+  if (m) {
+    const ops: Record<string, string> = { "-eq": "==", "-ne": "!=",
+      "-lt": "<", "-le": "<=", "-gt": ">", "-ge": ">=", "=": "==",
+      "!=": "!=" };
+    return { kind: "binary", op: ops[m[2]!]!,
+      left: shellArgExpr(shellWords(m[1]!)[0] ?? m[1]!, known),
+      right: shellArgExpr(shellWords(m[3]!)[0] ?? m[3]!, known) };
+  }
+  if (/^-[a-z]\s+/.test(inner)) {
+    losses.t1(`${lang}/test-flag`,
+      `test flag condition [ ${inner} ] kept as a call`);
+    return { kind: "call", callee: { kind: "name", name: "test" },
+      args: shellWords(inner).map((w) => shellArgExpr(w, known)) };
+  }
+  losses.t1(`${lang}/condition`,
+    `command condition "${src}" kept as a call; exit status is the truth value`);
+  const words = shellWords(src);
+  return { kind: "call",
+    callee: { kind: "name", name: (words[0] ?? "true").replace(/-/g, "_") },
+    args: words.slice(1).map((w) => shellArgExpr(w, known)) };
+}
+function emitPosixFamily(decls: Decl[], lang: string,
+  losses: Losses): string {
+  const out: string[] = [];
+  const stmt = (s: Stmt, depth: number): string[] => {
+    const pad = "  ".repeat(depth);
+    switch (s.kind) {
+      case "comment": return [`${pad}# ${s.text}`];
+      case "let":
+        return [lang === "oil"
+          ? `${pad}var ${s.name} = ${s.init ? exprToShell(s.init, lang, losses) : '""'}`
+          : `${pad}${s.name}=${s.init ? exprToShell(s.init, lang, losses) : '""'}`];
+      case "assign": {
+        const target = s.target.kind === "name" ? s.target.name : "x";
+        if (s.op !== "=") {
+          losses.t1(`${lang}/compound-assign`,
+            `${s.op} bridged as arithmetic assignment`);
+          return [`${pad}${target}=$(( ${target} ${s.op[0]} ` +
+            `${exprToShell(s.value, lang, losses).replace(/^\$/, "")} ))`];
+        }
+        return [lang === "oil"
+          ? `${pad}setvar ${target} = ${exprToShell(s.value, lang, losses)}`
+          : `${pad}${target}=${exprToShell(s.value, lang, losses)}`];
+      }
+      case "return":
+        return [`${pad}return${s.value ? " " + exprToShell(s.value, lang, losses) : ""}`];
+      case "break": case "continue": return [`${pad}${s.kind}`];
+      case "expr": return [`${pad}${exprToShell(s.expr, lang, losses)}`];
+      case "if": {
+        const cond = s.cond.kind === "binary"
+          ? `[ ${exprToShell(s.cond.left, lang, losses)} ` +
+            `${{ "==": "=", "!=": "!=", "<": "-lt", "<=": "-le",
+               ">": "-gt", ">=": "-ge" }[s.cond.op] ?? "="} ` +
+            `${exprToShell(s.cond.right, lang, losses)} ]`
+          : exprToShell(s.cond, lang, losses);
+        return [`${pad}if ${cond}; then`,
+          ...s.then.flatMap((x) => stmt(x, depth + 1)),
+          ...(s.else?.length
+            ? [`${pad}else`, ...s.else.flatMap((x) => stmt(x, depth + 1))]
+            : []),
+          `${pad}fi`];
+      }
+      case "while":
+        return [`${pad}while ${exprToShell(s.cond, lang, losses)}; do`,
+          ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}done`];
+      case "forEach": {
+        const iter = s.iter.kind === "array"
+          ? s.iter.items.map((x) => exprToShell(x, lang, losses)).join(" ")
+          : exprToShell(s.iter, lang, losses);
+        return [`${pad}for ${s.name} in ${iter}; do`,
+          ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}done`];
+      }
+      case "forRange":
+        losses.t1(`${lang}/for-range`, "range loop bridged as while loop");
+        return stmt({ kind: "while",
+          cond: { kind: "binary", op: s.inclusive ? "<=" : "<",
+            left: { kind: "name", name: s.name }, right: s.to },
+          body: [...s.body, { kind: "assign",
+            target: { kind: "name", name: s.name }, op: "+=",
+            value: { kind: "int", value: 1 } }] }, depth);
+      case "forC":
+        losses.t2(`${lang}/for-c`, "C-style for loop has no POSIX shell form");
+        return [`${pad}# slop T2 forC`];
+      case "try": case "throw":
+        losses.t2(`${lang}/${s.kind}`, `${s.kind} has no shell form`);
+        return [`${pad}# slop T2 ${s.kind}`];
+      case "native":
+        if (s.lang === lang) return s.source.split("\n").map((l) => pad + l);
+        losses.t2(`native/${s.lang}`,
+          `native ${s.lang} statement cannot emit as ${lang}`);
+        return [`${pad}# slop T2 native ${s.lang}`];
+    }
+  };
+  for (const d of decls) {
+    switch (d.kind) {
+      case "comment": out.push(`# ${d.text}`); break;
+      case "import": out.push(`. ${d.source}`); break;
+      case "const":
+        out.push(...stmt({ kind: "let", name: d.name, mutable: false,
+          init: d.value }, 0));
+        break;
+      case "fn":
+        if (d.name === "main" && d.params.length === 0) {
+          out.push(...d.body.flatMap((s) => stmt(s, 0)));
+          break;
+        }
+        if (d.params.length)
+          losses.t1(`${lang}/params`,
+            `parameters of ${d.name} are positional ($1..) in ${lang}`);
+        if (lang === "oil")
+          out.push(`proc ${d.name.replace(/_/g, "-")} {`,
+            ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
+        else
+          out.push(`${d.name}() {`,
+            ...d.params.map((p, idx) => `  local ${p.name}="$${idx + 1}"`),
+            ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
+        break;
+      case "native":
+        if (d.lang === lang) out.push(d.source);
+        else {
+          losses.t2(`native/${d.lang}`,
+            `native ${d.lang} block cannot emit as ${lang}`);
+          out.push(`# slop T2 native ${d.lang}`);
+        }
+        break;
+      case "doc":
+        losses.t2(`${lang}/document`, "document decl has no shell form");
+        out.push(`# slop T2 document`);
+        break;
+      default:
+        losses.t2(`${lang}/${d.kind}`, `${d.kind} decl has no shell form`);
+        out.push(`# slop T2 ${d.kind}`);
+    }
+  }
+  return out.join("\n").trimEnd() + "\n";
+}
+export const posixShell = declPreset("lang/posix-shell", "POSIX Shell", [],
+  SHELL_SEM,
+  (s, l) => liftPosixFamily(s, "posix-shell", l),
+  (d, l) => emitPosixFamily(d, "posix-shell", l));
+export const ksh = declPreset("lang/ksh", "KornShell", ["ksh"], SHELL_SEM,
+  (s, l) => liftPosixFamily(s, "ksh", l),
+  (d, l) => emitPosixFamily(d, "ksh", l));
+export const oil = declPreset("lang/oil", "Oil / OSH", ["osh", "oil"],
+  SHELL_SEM,
+  (s, l) => liftPosixFamily(s, "oil", l),
+  (d, l) => emitPosixFamily(d, "oil", l));
+
+// ---- tcsh ------------------------------------------------------------------
+// set name = value / set name = (list) T2, echo, foreach/end,
+// if (expr) then/endif, alias T2, @ arithmetic T1.
+export const tcsh = declPreset("lang/tcsh", "tcsh", ["tcsh", "csh"],
+  SHELL_SEM,
+  (src, losses) => {
+    const ls = lines(src);
+    const decls: Decl[] = [];
+    const known = new Set<string>();
+    let i = 0;
+    const parseBlock = (stop: RegExp[]): Stmt[] => {
+      const out: Stmt[] = [];
+      while (i < ls.length) {
+        const t = ls[i]!.trim();
+        if (stop.some((re) => re.test(t))) return out;
+        i++;
+        if (!t || t.startsWith("#")) {
+          if (t.startsWith("#") && !t.startsWith("#!"))
+            out.push({ kind: "comment", text: t.replace(/^#\s?/, "") });
+          continue;
+        }
+        let m: RegExpExecArray | null;
+        if ((m = /^set\s+(\w+)\s*=\s*(.*)$/.exec(t)) ||
+            (m = /^setenv\s+(\w+)\s+(.*)$/.exec(t))) {
+          if (m[2]!.trim().startsWith("(")) {
+            losses.t2("tcsh/list", `word list ${m[1]} = (...) is native-only`);
+            out.push({ kind: "native", source: t, lang: "tcsh" });
+            continue;
+          }
+          const value = shellArgExpr(
+            shellWords(m[2]!.trim())[0] ?? m[2]!.trim(), known);
+          const isNew = !known.has(m[1]!);
+          known.add(m[1]!);
+          out.push(isNew
+            ? { kind: "let", name: m[1]!, mutable: true, init: value }
+            : { kind: "assign", target: { kind: "name", name: m[1]! },
+                op: "=", value });
+          continue;
+        }
+        if ((m = /^foreach\s+(\w+)\s*\(([^)]*)\)/.exec(t))) {
+          const body = parseBlock([/^end\b/]);
+          i++;
+          out.push({ kind: "forEach", name: m[1]!,
+            iter: { kind: "array", items: shellWords(m[2]!)
+              .map((w) => shellArgExpr(w, known)) },
+            body });
+          continue;
+        }
+        if ((m = /^if\s*\((.+)\)\s*then\s*$/.exec(t))) {
+          const thenBody = parseBlock([/^else\b/, /^endif\b/]);
+          let elseBody: Stmt[] | undefined;
+          if (/^else\b/.test(ls[i]?.trim() ?? "")) {
+            i++;
+            elseBody = parseBlock([/^endif\b/]);
+          }
+          i++;
+          out.push({ kind: "if",
+            cond: shellCond(m[1]!, "tcsh", known, losses),
+            then: thenBody,
+            ...(elseBody?.length ? { else: elseBody } : {}) });
+          continue;
+        }
+        if ((m = /^while\s*\((.+)\)\s*$/.exec(t))) {
+          const body = parseBlock([/^end\b/]);
+          i++;
+          out.push({ kind: "while",
+            cond: shellCond(m[1]!, "tcsh", known, losses), body });
+          continue;
+        }
+        if (/^(alias|switch|goto|onintr)\b/.test(t)) {
+          losses.t2(`tcsh/${t.split(/\s/)[0]}`,
+            `${t.split(/\s/)[0]} is native-only in this subset`);
+          out.push({ kind: "native", source: t, lang: "tcsh" });
+          continue;
+        }
+        if (t.startsWith("@")) {
+          losses.t1("tcsh/arithmetic", "@ arithmetic kept as assignment text");
+          const am = /^@\s*(\w+)\s*=\s*(.+)$/.exec(t);
+          if (am) {
+            out.push({ kind: "assign",
+              target: { kind: "name", name: am[1]! }, op: "=",
+              value: { kind: "string", value: am[2]! } });
+            continue;
+          }
+        }
+        const stmt = shellCommandStmt(t, "tcsh", known, losses);
+        if (stmt) out.push(stmt);
+      }
+      return out;
+    };
+    const top = parseBlock([]);
+    if (top.length)
+      decls.push({ kind: "fn", name: "main", params: [], body: top });
+    return decls;
+  },
+  (decls, losses) => {
+    const out: string[] = [];
+    const stmt = (s: Stmt, depth: number): string[] => {
+      const pad = "  ".repeat(depth);
+      switch (s.kind) {
+        case "comment": return [`${pad}# ${s.text}`];
+        case "let": case "assign": {
+          const name = s.kind === "let" ? s.name
+            : s.target.kind === "name" ? s.target.name : "x";
+          const value = s.kind === "let" ? s.init : s.value;
+          return [`${pad}set ${name} = ${value ? exprToShell(value, "tcsh", losses) : '""'}`];
+        }
+        case "return":
+          return [`${pad}exit ${s.value ? exprToShell(s.value, "tcsh", losses) : "0"}`];
+        case "break": case "continue": return [`${pad}${s.kind}`];
+        case "expr": return [`${pad}${exprToShell(s.expr, "tcsh", losses)}`];
+        case "if":
+          return [`${pad}if (${exprToShell(s.cond, "tcsh", losses)}) then`,
+            ...s.then.flatMap((x) => stmt(x, depth + 1)),
+            ...(s.else?.length
+              ? [`${pad}else`, ...s.else.flatMap((x) => stmt(x, depth + 1))]
+              : []),
+            `${pad}endif`];
+        case "while":
+          return [`${pad}while (${exprToShell(s.cond, "tcsh", losses)})`,
+            ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}end`];
+        case "forEach": {
+          const iter = s.iter.kind === "array"
+            ? s.iter.items.map((x) => exprToShell(x, "tcsh", losses)).join(" ")
+            : exprToShell(s.iter, "tcsh", losses);
+          return [`${pad}foreach ${s.name} (${iter})`,
+            ...s.body.flatMap((x) => stmt(x, depth + 1)), `${pad}end`];
+        }
+        case "forRange":
+          losses.t1("tcsh/for-range", "range loop bridged as while loop");
+          return stmt({ kind: "while",
+            cond: { kind: "binary", op: s.inclusive ? "<=" : "<",
+              left: { kind: "name", name: s.name }, right: s.to },
+            body: s.body }, depth);
+        case "forC": case "try": case "throw":
+          losses.t2(`tcsh/${s.kind}`, `${s.kind} has no tcsh form`);
+          return [`${pad}# slop T2 ${s.kind}`];
+        case "native":
+          if (s.lang === "tcsh") return [pad + s.source];
+          losses.t2(`native/${s.lang}`, `native ${s.lang} cannot emit as tcsh`);
+          return [`${pad}# slop T2 native ${s.lang}`];
+      }
+    };
+    for (const d of decls) {
+      if (d.kind === "fn" && d.name === "main") {
+        out.push(...d.body.flatMap((s) => stmt(s, 0)));
+      } else if (d.kind === "fn") {
+        losses.t2("tcsh/fn",
+          `tcsh has no functions; ${d.name} body emitted inline`);
+        out.push(`# ${d.name}`, ...d.body.flatMap((s) => stmt(s, 0)));
+      } else if (d.kind === "comment") out.push(`# ${d.text}`);
+      else if (d.kind === "const")
+        out.push(...stmt({ kind: "let", name: d.name, mutable: false,
+          init: d.value }, 0));
+      else if (d.kind === "native" && d.lang === "tcsh") out.push(d.source);
+      else {
+        losses.t2(`tcsh/${d.kind}`, `${d.kind} decl has no tcsh form`);
+        out.push(`# slop T2 ${d.kind}`);
+      }
+    }
+    return out.join("\n") + "\n";
+  });
+
+// ---- Batch / cmd.exe ---------------------------------------------------------
+// @echo off, REM comments, set VAR=value, echo, call prog args,
+// if exist/defined/errorlevel T2, goto/labels T2, %VAR% interpolation.
+export const batch = declPreset("lang/batch", "Batch / cmd.exe",
+  ["bat", "cmd"], SHELL_SEM,
+  (src, losses) => {
+    const decls: Decl[] = [];
+    const top: Stmt[] = [];
+    const known = new Set<string>();
+    for (const raw of lines(src)) {
+      const t = raw.trim().replace(/^@/, "");
+      if (!t) continue;
+      let m: RegExpExecArray | null;
+      if (/^rem\b/i.test(t)) {
+        top.push({ kind: "comment", text: t.replace(/^rem\s*/i, "") });
+        continue;
+      }
+      if (/^echo\s+off$/i.test(t) || /^echo\s+on$/i.test(t)) {
+        losses.t1("batch/echo-mode", `${t} is console state; dropped`);
+        continue;
+      }
+      if ((m = /^set\s+(?:\/a\s+)?([A-Za-z_]\w*)=(.*)$/i.exec(t))) {
+        const isNew = !known.has(m[1]!);
+        known.add(m[1]!);
+        const value: Expr = { kind: "string", value: m[2]! };
+        top.push(isNew
+          ? { kind: "let", name: m[1]!, mutable: true, init: value }
+          : { kind: "assign", target: { kind: "name", name: m[1]! },
+              op: "=", value });
+        continue;
+      }
+      if (/^(goto|call\s+:|:)/i.test(t)) {
+        losses.t2("batch/goto",
+          "goto/labels are unstructured control flow; refused");
+        top.push({ kind: "native", source: t, lang: "batch" });
+        continue;
+      }
+      if (/^if\b/i.test(t) || /^for\b/i.test(t)) {
+        losses.t2(`batch/${t.split(/\s/)[0]!.toLowerCase()}`,
+          `${t.split(/\s/)[0]} blocks are native-only in this subset`);
+        top.push({ kind: "native", source: t, lang: "batch" });
+        continue;
+      }
+      if ((m = /^echo(?:\s+(.*))?$/i.exec(t))) {
+        const text = m[1] ?? "";
+        const parts: (string | Expr)[] = [];
+        const re = /%([A-Za-z_]\w*)%/g;
+        let last = 0, vm: RegExpExecArray | null;
+        while ((vm = re.exec(text))) {
+          if (vm.index > last) parts.push(text.slice(last, vm.index));
+          parts.push({ kind: "name", name: vm[1]! });
+          last = vm.index + vm[0].length;
+        }
+        if (last < text.length) parts.push(text.slice(last));
+        top.push({ kind: "expr", expr: { kind: "call",
+          callee: { kind: "name", name: "print" },
+          args: parts.length === 1 && typeof parts[0] === "string"
+            ? [{ kind: "string", value: parts[0] }]
+            : parts.length ? [{ kind: "interp", parts }] : [] } });
+        continue;
+      }
+      if ((m = /^exit(?:\s+\/b)?(?:\s+(\d+))?$/i.exec(t))) {
+        top.push({ kind: "return",
+          ...(m[1] ? { value: { kind: "int", value: parseInt(m[1], 10) } as Expr } : {}) });
+        continue;
+      }
+      const stmt = shellCommandStmt(t.replace(/^call\s+/i, ""),
+        "batch", known, losses);
+      if (stmt) top.push(stmt);
+    }
+    if (top.length)
+      decls.push({ kind: "fn", name: "main", params: [], body: top });
+    return decls;
+  },
+  (decls, losses) => {
+    const out = ["@echo off"];
+    const arg = (e: Expr): string => {
+      switch (e.kind) {
+        case "string": return e.value;
+        case "name": return `%${e.name}%`;
+        case "int": case "float": return String(e.value);
+        case "interp":
+          return e.parts.map((p) => typeof p === "string" ? p
+            : p.kind === "name" ? `%${p.name}%` : arg(p)).join("");
+        default:
+          losses.t1("batch/expr", `${e.kind} expression bridged as text`);
+          return canonical(e);
+      }
+    };
+    const stmt = (s: Stmt): string[] => {
+      switch (s.kind) {
+        case "comment": return [`REM ${s.text}`];
+        case "let":
+          return [`set ${s.name}=${s.init ? arg(s.init) : ""}`];
+        case "assign": {
+          const name = s.target.kind === "name" ? s.target.name : "x";
+          return [`set ${name}=${arg(s.value)}`];
+        }
+        case "return":
+          return [`exit /b ${s.value ? arg(s.value) : "0"}`];
+        case "expr": {
+          const e = s.expr;
+          if (e.kind === "call" && e.callee.kind === "name") {
+            if (e.callee.name === "print")
+              return [`echo ${e.args.map(arg).join(" ")}`.trimEnd()];
+            return [`${e.callee.name.replace(/_/g, "-")}` +
+              (e.args.length ? " " + e.args.map(arg).join(" ") : "")];
+          }
+          losses.t2("batch/expr", "expression statement has no batch form");
+          return ["REM slop T2 expr"];
+        }
+        case "native":
+          if (s.lang === "batch") return [s.source];
+          losses.t2(`native/${s.lang}`, `native ${s.lang} cannot emit as batch`);
+          return [`REM slop T2 native ${s.lang}`];
+        default:
+          losses.t2(`batch/${s.kind}`, `${s.kind} has no batch subset form`);
+          return [`REM slop T2 ${s.kind}`];
+      }
+    };
+    for (const d of decls) {
+      if (d.kind === "fn" && d.name === "main")
+        out.push(...d.body.flatMap(stmt));
+      else if (d.kind === "fn") {
+        losses.t2("batch/fn",
+          `batch subroutines are labels; fn ${d.name} body emitted inline`);
+        out.push(`REM ${d.name}`, ...d.body.flatMap(stmt));
+      } else if (d.kind === "comment") out.push(`REM ${d.text}`);
+      else if (d.kind === "const")
+        out.push(...stmt({ kind: "let", name: d.name, mutable: false,
+          init: d.value }));
+      else if (d.kind === "native" && d.lang === "batch") out.push(d.source);
+      else {
+        losses.t2(`batch/${d.kind}`, `${d.kind} decl has no batch form`);
+        out.push(`REM slop T2 ${d.kind}`);
+      }
+    }
+    return out.join("\r\n") + "\r\n";
+  });
+
+// ---- Expect (Tcl) ------------------------------------------------------------
+// spawn/send/expect/set/proc subset. Tcl substitution ($var, [cmd]) in
+// send/expect strings kept verbatim with T1 — patterns are the program.
+export const expect = declPreset("lang/expect", "Expect", ["exp"],
+  { intOverflow: "bigint", division: "trunc", truthiness: "c-like",
+    null: "none", string: "utf8", async: "none", memory: "gc" },
+  (src, losses) => {
+    const ls = lines(src);
+    const decls: Decl[] = [];
+    const known = new Set<string>();
+    let i = 0;
+    const parseBlock = (stopBrace: boolean): Stmt[] => {
+      const out: Stmt[] = [];
+      while (i < ls.length) {
+        const t = ls[i]!.trim();
+        if (stopBrace && t === "}") { i++; return out; }
+        i++;
+        if (!t || t.startsWith("#")) {
+          if (t.startsWith("#") && !t.startsWith("#!"))
+            out.push({ kind: "comment", text: t.replace(/^#\s?/, "") });
+          continue;
+        }
+        let m: RegExpExecArray | null;
+        if ((m = /^proc\s+(\w+)\s*\{([^}]*)\}\s*\{\s*$/.exec(t))) {
+          const params: Param[] = m[2]!.trim().split(/\s+/).filter(Boolean)
+            .map((p) => ({ name: p }));
+          const body = parseBlock(true);
+          decls.push({ kind: "fn", name: m[1]!, params, body,
+            exported: true });
+          continue;
+        }
+        if ((m = /^set\s+(\w+)\s+(.+)$/.exec(t))) {
+          const value = shellArgExpr(
+            shellWords(m[2]!.trim())[0] ?? m[2]!.trim(), known);
+          const isNew = !known.has(m[1]!);
+          known.add(m[1]!);
+          out.push(isNew
+            ? { kind: "let", name: m[1]!, mutable: true, init: value }
+            : { kind: "assign", target: { kind: "name", name: m[1]! },
+                op: "=", value });
+          continue;
+        }
+        if ((m = /^(spawn|send|expect|puts|interact|close|wait|exp_continue)\b\s*(.*)$/.exec(t))) {
+          const cmd = m[1]!;
+          const rest = m[2]!.trim();
+          if (/\[|\$/.test(rest))
+            losses.t1("expect/substitution",
+              `Tcl substitution in ${cmd} kept verbatim`);
+          const args: Expr[] = rest
+            ? [{ kind: "string",
+                 value: rest.replace(/^"|"$/g, "").replace(/\\r$/, "") }]
+            : [];
+          out.push({ kind: "expr", expr: { kind: "call",
+            callee: { kind: "name",
+              name: cmd === "puts" ? "print" : cmd },
+            args } });
+          continue;
+        }
+        if (/^(if|foreach|while|for)\b/.test(t)) {
+          losses.t2(`expect/${t.split(/[\s{]/)[0]}`,
+            "Tcl control flow is native-only in this subset");
+          out.push({ kind: "native", source: t, lang: "expect" });
+          continue;
+        }
+        const stmt = shellCommandStmt(t, "expect", known, losses);
+        if (stmt) out.push(stmt);
+      }
+      return out;
+    };
+    const top = parseBlock(false);
+    if (top.length)
+      decls.push({ kind: "fn", name: "main", params: [], body: top });
+    return decls;
+  },
+  (decls, losses) => {
+    const out: string[] = [];
+    const arg = (e: Expr): string => {
+      switch (e.kind) {
+        case "string": return JSON.stringify(e.value);
+        case "name": return `$${e.name}`;
+        case "int": case "float": return String(e.value);
+        case "interp":
+          return `"${e.parts.map((p) => typeof p === "string" ? p
+            : p.kind === "name" ? `$${p.name}` : arg(p)).join("")}"`;
+        default:
+          losses.t1("expect/expr", `${e.kind} expression bridged as text`);
+          return JSON.stringify(canonical(e));
+      }
+    };
+    const stmt = (s: Stmt, depth: number): string[] => {
+      const pad = "  ".repeat(depth);
+      switch (s.kind) {
+        case "comment": return [`${pad}# ${s.text}`];
+        case "let": case "assign": {
+          const name = s.kind === "let" ? s.name
+            : s.target.kind === "name" ? s.target.name : "x";
+          const value = s.kind === "let" ? s.init : s.value;
+          return [`${pad}set ${name} ${value ? arg(value) : '""'}`];
+        }
+        case "return":
+          return [`${pad}return${s.value ? " " + arg(s.value) : ""}`];
+        case "expr": {
+          const e = s.expr;
+          if (e.kind === "call" && e.callee.kind === "name") {
+            const name = e.callee.name === "print" ? "puts" : e.callee.name;
+            return [`${pad}${name}` +
+              (e.args.length ? " " + e.args.map(arg).join(" ") : "")];
+          }
+          losses.t2("expect/expr", "expression has no Expect form");
+          return [`${pad}# slop T2 expr`];
+        }
+        case "native":
+          if (s.lang === "expect") return [pad + s.source];
+          losses.t2(`native/${s.lang}`, `native ${s.lang} cannot emit as expect`);
+          return [`${pad}# slop T2 native ${s.lang}`];
+        default:
+          losses.t2(`expect/${s.kind}`, `${s.kind} has no Expect subset form`);
+          return [`${pad}# slop T2 ${s.kind}`];
+      }
+    };
+    for (const d of decls) {
+      if (d.kind === "fn" && d.name === "main")
+        out.push(...d.body.flatMap((s) => stmt(s, 0)));
+      else if (d.kind === "fn")
+        out.push(`proc ${d.name} {${d.params.map((p) => p.name).join(" ")}} {`,
+          ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
+      else if (d.kind === "comment") out.push(`# ${d.text}`);
+      else if (d.kind === "const")
+        out.push(...stmt({ kind: "let", name: d.name, mutable: false,
+          init: d.value }, 0));
+      else if (d.kind === "native" && d.lang === "expect") out.push(d.source);
+      else {
+        losses.t2(`expect/${d.kind}`, `${d.kind} decl has no Expect form`);
+        out.push(`# slop T2 ${d.kind}`);
+      }
+    }
+    return out.join("\n") + "\n";
+  });
+
+export const megacook2FormatsPresets = [
+  dita, docbook, jupyter, mathml, mdx, quarto, rmarkdown, rtf, smil, tex,
+  xhtml, midi, bson, cbor, hjson, kdl, messagepack, ron, asn1, relaxng,
+  xmlSchema, ansible, cedar, gitignore, nickel, puppet, rego, sentinel,
+  sshConfig, gradle, meson, ninja, batch, expect, ksh, oil, posixShell,
+  tcsh, postcss,
+];
