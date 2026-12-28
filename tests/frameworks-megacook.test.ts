@@ -16,12 +16,12 @@ const aliasMsgs = (r: ReturnType<typeof translateFramework>) =>
   r.report.entries.filter((e) => e.construct === "fw/alias").map((e) => e.message);
 
 describe("megacook registry", () => {
-  test("178 base + 1938 pairs; every category pair exists, alias-bearing", () => {
+  test("232 base + 2606 pairs; every category pair exists, alias-bearing", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(178);
-    expect(pairs.length).toBe(1938);
+    expect(base.length).toBe(232); // was 178 before megacook4
+    expect(pairs.length).toBe(2606); // was 1938
     const ids = new Set(all.map((f) => f.id));
     let derived = 0;
     for (const members of Object.values(FRAMEWORK_GROUPS))
@@ -33,7 +33,7 @@ describe("megacook registry", () => {
     // 42+20+420+272+132+6+56+6+6+30+12 category pairs, cypress<->
     // playwright counted in both testing and e2e; the rest of the 1016
     // are hand pairs outside the categories (zod, lodash, ...).
-    expect(derived).toBe(1940); // 1938 unique + cypress<->playwright in testing+e2e
+    expect(derived).toBe(2608); // 2606 unique + cypress<->playwright in testing+e2e
     for (const p of pairs) {
       expect(Object.keys(p.imports).length).toBeGreaterThan(0);
       expect(Object.keys(p.aliases ?? {}).length).toBeGreaterThan(0);
@@ -42,7 +42,7 @@ describe("megacook registry", () => {
     expect(FRAMEWORK_GROUPS.frontend).toEqual(
       ["react", "vue", "svelte", "angular", "solid", "preact", "qwik", "lit", "ember", "mithril"]);
     expect(FRAMEWORK_GROUPS.backend!.length).toBe(26);
-    expect(FRAMEWORK_GROUPS.orm!.length).toBe(20);
+    expect(FRAMEWORK_GROUPS.orm!.length).toBe(24);
     expect(getFramework("aspnet").lang).toBe("csharp");
     expect(getFramework("flutter").lang).toBe("dart");
     expect(getFramework("swiftui").lang).toBe("swift");
