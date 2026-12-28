@@ -534,7 +534,9 @@ describe("shells", () => {
     const ts = translate(src, "oil", "typescript");
     expect(ts.code).toContain("function greet");
     const back = translate(src, "oil", "oil");
-    expect(back.code).toContain("proc greet {");
+    // proc params are named in Oil and must round-trip; the old
+    // expectation ("proc greet {") asserted the lossy param drop.
+    expect(back.code).toContain("proc greet (name) {");
     expect(back.code).toContain("var x = 1");
   });
   test("tcsh set/foreach", () => {
