@@ -1,14 +1,16 @@
-// Generated signatures + enum-aware Rust crate.
-//
-// Wraps ../codegen.ts (genRustCrate supplies Cargo.toml and remains the
-// canonical crate shape) and supersedes only what it cannot express:
-// enums as real Rust enums / TS unions instead of String, and serde
-// renames so camelCase schema fields keep their wire names when the
-// Rust field is snake_case. Signature strings are deterministic
-// (declaration order) so tests can snapshot them exactly.
+// Generated signatures + Rust crate. Enum codegen is the DEFAULT here:
+// importing genRustCrate/genSignatures/genTsTypes from this module (or
+// codegen/index.ts) always yields real Rust enums / TS unions, never
+// String — there is no opt-in flag and no WithEnums variant to forget.
+// (../codegen.ts keeps the legacy String mapping for its existing
+// callers; only its Cargo.toml shape is reused.)
+// Effects/capabilities declarations travel in the codegen metadata
+// (see effects.ts); a declared host effect refuses a wasm-including
+// target by name. Output is deterministic so tests snapshot it.
 import type { Schema } from "../schema.ts";
 import type { ActionDef, Bind, ComponentDef } from "../core.ts";
-import { genRustCrate } from "../codegen.ts";
+import { genRustCrate as genBaseRustCrate } from "../codegen.ts";
+import { assertEffectsSupported, resolveEffects, type CodegenOptions, type CodegenTarget, type ResolvedEffects } from "./effects.ts";
 import { collectEnums, genRustEnum, genTsEnum, pascal, rustType, snake, tsType, type EnumDef } from "./enum.ts";
 
 interface FnSig { action: string; rust: string; args: [string, Schema<unknown>][]; returns: Schema<unknown> }
@@ -52,15 +54,17 @@ function collectStructs(schema: Schema<unknown>, name: string, out: StructDef[])
   } else if (schema.item) collectStructs(schema.item, name, out);
 }
 
-export interface GeneratedSignatures {
-  rust: string[];   // pub fn lines for functions.rs
-  ts: string[];     // declare function lines (TS fallback contract)
+/** Deterministic codegen metadata: enums, structs, effects per action. */
+export interface CodegenMetadata {
+  schemaVersion: 1;
+  component: string;
+  target: CodegenTarget;
   enums: EnumDef[];
   structs: string[];
+  actions: ResolvedEffects[];
 }
 
-/** Deterministic generated signatures for a component (snapshot surface). */
-export function genSignatures(def: ComponentDef): GeneratedSignatures {
+function collectAll(def: ComponentDef): { fns: FnSig[]; enums: EnumDef[]; structs: StructDef[] } {
   const fns = resolveFns(def);
   const enums: EnumDef[] = [];
   const structs: StructDef[] = [];
@@ -69,6 +73,42 @@ export function genSignatures(def: ComponentDef): GeneratedSignatures {
     collectEnums(f.returns, `${f.rust}_result`, enums);
     collectStructs(f.returns, `${f.rust}_result`, structs);
   }
+  return { fns, enums, structs };
+}
+
+function buildMetadata(def: ComponentDef, opts: CodegenOptions, enums: EnumDef[], structs: StructDef[]): CodegenMetadata {
+  const target = opts.target ?? "all";
+  const actions = resolveEffects(def, opts);
+  assertEffectsSupported(def, actions, target);
+  return {
+    schemaVersion: 1, component: def.name, target,
+    enums: enums.map((e) => ({ name: e.name, values: [...e.values] })),
+    structs: structs.map((st) => st.name), actions,
+  };
+}
+
+/** Codegen metadata (incl. effects/capabilities); refuses wasm-unsupported effects by name. */
+export function genCodegenMetadata(def: ComponentDef, opts: CodegenOptions = {}): CodegenMetadata {
+  const { enums, structs } = collectAll(def);
+  return buildMetadata(def, opts, enums, structs);
+}
+
+/** Byte-stable metadata JSON (fixed key order, canonical effect order). */
+export function genCodegenMetadataJson(def: ComponentDef, opts: CodegenOptions = {}): string {
+  return JSON.stringify(genCodegenMetadata(def, opts), null, 2) + "\n";
+}
+
+export interface GeneratedSignatures {
+  rust: string[];   // pub fn lines for functions.rs
+  ts: string[];     // declare function lines (TS fallback contract)
+  enums: EnumDef[];
+  structs: string[];
+  metadata: CodegenMetadata;
+}
+
+/** Deterministic generated signatures for a component (snapshot surface). */
+export function genSignatures(def: ComponentDef, opts: CodegenOptions = {}): GeneratedSignatures {
+  const { fns, enums, structs } = collectAll(def);
   return {
     rust: fns.map((f) =>
       `pub fn ${snake(f.rust)}(${f.args.map(([k, sch]) => `${snake(k)}: ${rustType(sch, `${f.rust}_${k}`)}`).join(", ")}) -> ${rustType(f.returns, `${f.rust}_result`)}`),
@@ -76,19 +116,13 @@ export function genSignatures(def: ComponentDef): GeneratedSignatures {
       `declare function ${f.rust}(${f.args.map(([k, sch]) => `${k}: ${tsType(sch, `${f.rust}_${k}`)}`).join(", ")}): ${tsType(f.returns, `${f.rust}_result`)};`),
     enums,
     structs: structs.map((st) => st.name),
+    metadata: buildMetadata(def, opts, enums, structs),
   };
 }
 
 /** TS declarations for every generated enum/struct type in the component. */
-export function genTsTypes(def: ComponentDef): string {
-  const fns = resolveFns(def);
-  const enums: EnumDef[] = [];
-  const structs: StructDef[] = [];
-  for (const f of fns) {
-    for (const [arg, sch] of f.args) { collectEnums(sch, `${f.rust}_${arg}`, enums); collectStructs(sch, `${f.rust}_${arg}`, structs); }
-    collectEnums(f.returns, `${f.rust}_result`, enums);
-    collectStructs(f.returns, `${f.rust}_result`, structs);
-  }
+export function genTsTypes(def: ComponentDef, opts: CodegenOptions = {}): string {
+  const { enums, structs } = collectAll(def);
   const parts: string[] = [];
   for (const e of enums) parts.push(genTsEnum({ kind: "enum", values: e.values }, e.name));
   for (const st of structs) {
@@ -99,19 +133,28 @@ export function genTsTypes(def: ComponentDef): string {
     });
     parts.push(`export interface ${st.name} {\n${lines.join("\n")}\n}`);
   }
-  parts.push(...genSignatures(def).ts);
+  parts.push(...genSignatures(def, opts).ts);
+  parts.push(`export const ${snake(def.name).toUpperCase()}_CODEGEN_METADATA = ${JSON.stringify(buildMetadata(def, opts, enums, structs))} as const;`);
   return parts.join("\n\n") + "\n";
 }
 
 const serdeRename = (field: string): string =>
   snake(field) === field ? "" : `#[serde(rename = ${JSON.stringify(field)})] `;
 
-/** Enum-aware crate: same dispatch ABI as ../codegen.ts, real enum types. */
-export function genRustCrateWithEnums(def: ComponentDef): {
+/**
+ * The default crate generator: same dispatch ABI as ../codegen.ts,
+ * real enum types by default, effects metadata embedded in lib.rs.
+ * Declared wasm-unsupported effects refuse (named) unless target is
+ * explicitly "native".
+ */
+export function genRustCrate(def: ComponentDef, opts: CodegenOptions = {}): {
   cargoToml: string; libRs: string; functionsStub: string; signatures: GeneratedSignatures;
+  metadata: CodegenMetadata; metadataJson: string;
 } {
-  const { cargoToml } = genRustCrate(def); // wrapped, not duplicated
-  const signatures = genSignatures(def);
+  const { cargoToml } = genBaseRustCrate(def); // Cargo.toml shape wrapped, not duplicated
+  const signatures = genSignatures(def, opts);
+  const metadata = signatures.metadata;
+  const metadataJson = JSON.stringify(metadata, null, 2) + "\n";
   const fns = resolveFns(def);
   const structs: StructDef[] = [];
   for (const f of fns) {
@@ -133,8 +176,11 @@ ${st.fields.map(([k, f]) => `    ${serdeRename(k)}pub ${snake(k)}: ${rustType(f,
             let r = functions::${snake(f.rust)}(${f.args.map(([k]) => `a.${snake(k)}`).join(", ")});
             serde_json::to_value(r).map_err(|e| e.to_string())
         }`).join("");
-  const libRs = `// GENERATED by slop sdk v2 codegen (enum-aware) from component "${def.name}". Do not edit.
+  const libRs = `// GENERATED by slop sdk v2 codegen from component "${def.name}". Do not edit.
 pub mod functions;
+
+/// Codegen metadata: enums/structs and per-action effects/capabilities.
+pub const SLOP_CODEGEN_METADATA: &str = ${JSON.stringify(metadataJson)};
 ${enumRs ? `\n${enumRs}\n` : ""}${structRs}
 
 /// One dispatch entry for every surface (same ABI as codegen.ts).
@@ -180,5 +226,8 @@ ${signatures.rust.map((sig, i) => `${sig} {
     todo!("implement ${fns[i]!.rust}")
 }`).join("\n\n")}
 `;
-  return { cargoToml, libRs, functionsStub, signatures };
+  return { cargoToml, libRs, functionsStub, signatures, metadata, metadataJson };
 }
+
+/** Back-compat alias; enums are default in genRustCrate, not opt-in. */
+export const genRustCrateWithEnums = genRustCrate;
