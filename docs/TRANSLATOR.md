@@ -242,3 +242,37 @@ not in callers working around them silently.
   react→vue/svelte/angular, alias maps (unmapped/shadowed/collision), unknown-pair T1.
 
 Run: `bun test tests/core.test.ts tests/frameworks.test.ts`.
+
+## C / C++ / Zig presets (2026-12-28)
+
+Hand presets: `src/langs/c.ts` (shared C-family core), `src/langs/cpp.ts`
+(thin C++ config), `src/langs/zig.ts`. Registered as `lang/c` (`.c .h`),
+`lang/cpp` (`.cpp .cc .cxx .hpp .hh`, name `C++`), `lang/zig` (`.zig`), so
+they translate to/from every other registered language through the IR.
+
+- **C lift:** `#include` -> import, literal `#define` -> const (function-like
+  macros T2), fn/struct/union/enum/typedef, pointers bridged as `option`
+  (T1), `printf`/`puts` <-> `print`, for/while/do-while. switch/goto/labels,
+  malloc/free family, ternary, conditional compilation: T2.
+- **C++ lift:** namespaces unwrapped (T1), classes -> struct +
+  `Class_method(self, ...)` fns (ctor -> `Class_new` returning a value),
+  `std::string/vector/map/optional/smart pointers`, references (T1),
+  range-for, lambdas, `std::cout` <-> `print`. Templates, inheritance,
+  `new`/`delete`, try/catch, operator overloads: T2.
+- **Zig lift:** `const X = struct/enum { ... }` (+ methods ->
+  `X_method`), `?T` optional, `[]const u8` string, slices/arrays,
+  `std.ArrayList`/`StringHashMap`, captures (`for (xs) |x|`, `if (opt) |v|`),
+  ranges, `std.debug.print` <-> `print`, `@import`. Error unions/sets,
+  `try`/`catch` (except `catch unreachable`, T1), `defer`, `comptime`,
+  switch, unknown `@builtins`: T2.
+- **Emit:** C/C++ emit picks its own `#include`s from what the code uses;
+  `_main` becomes `main`; IR `print` becomes `printf`/`puts` (C, format
+  specifiers inferred, T1) or a `std::cout` chain (C++). Zig emit inserts
+  `const std = @import("std");` only when used, marks never-mutated `var`
+  as `const` and unused locals/params with `_ = x;` (both are Zig compile
+  errors otherwise). Global mutability is not in the IR: ALL_CAPS globals
+  emit as constants, others as mutable globals, in all three.
+- **Verification:** `tests/c-cpp-zig.test.ts` compile+run checks emitted
+  C/C++ with gcc/g++ when present (round-trip and Python->C/C++ programs,
+  stdout asserted). **Zig emit is not compile-verified** — no zig compiler
+  in the dev environment; it is textually tested only.

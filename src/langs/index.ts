@@ -10,3 +10,6 @@ import "./haskell";
 import "./elixir";
 import "./lua";
 import "./sql";
+import "./c";
+import "./cpp";
+import "./zig";

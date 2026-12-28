@@ -10,9 +10,9 @@ refusal, never silent loss.
 ## Status
 
 Translator engine core BUILT 2026-12-28 (Patrik order superseding ADR gate
-for this slice; rest of slop design still gated). 15 languages any->any via
+for this slice; rest of slop design still gated). 18 languages any->any via
 IR presets: TypeScript, JavaScript, Python, Rust, Go, Java, C#, PHP, Ruby,
-Haskell, Elixir, Lua, SQL, Kotlin + Swift (spec-driven). 25 framework/lib presets + 40 pair mappings with alias
+Haskell, Elixir, Lua, SQL, C, C++, Zig, Kotlin + Swift (spec-driven). 25 framework/lib presets + 40 pair mappings with alias
 rename maps (express/fastify/koa/fastapi/flask/django/gin/echo/fiber/axum/actix,
 react/vue/svelte/angular, lodash/underscore, requests/httpx/axios): import
 specifiers, default aliases and use sites renamed together, unmapped names
