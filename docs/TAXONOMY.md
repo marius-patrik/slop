@@ -2,6 +2,8 @@
 
 slop knows **422 formats by name**: 108 implemented presets,
 2 spec-driven presets, 312 registered-but-unimplemented.
+slop knows **422 formats by name**: 112 implemented presets,
+2 spec-driven presets, 308 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -54,6 +56,30 @@ Known consequence: `bun src/cli.ts corpus` defaults to every preset as a
 target, so program corpus cases now **refuse** (honestly, counted as
 `refused`) against the three schema presets and Prolog loops. Corpus target
 selection is outside this slice's scope; use `corpus --to <langs>`.
+
+## Query presets (this slice)
+
+21 presets in `src/langs/query.ts`, same subset/T1/T2 contract. A query
+lifts to one algebra call (`query({kind: ...})` in a `_main` fn), never
+invented host control flow. Shared cores per family; cross-kind emit is
+T2 except the named bridges (path↔path, graph↔graph, metrics↔metrics,
+pipeline↔pipeline, pipeline↔select, select→graph).
+
+| family | presets | subset | refuses (T2) |
+|---|---|---|---|
+| path | JSONPath, JMESPath, XPath, jq, XQuery | child/index/wildcard/flatten/recursive/filter/slice/union/project/call steps; XQuery FLWOR for/where/order/return | JSONPath script `[(...)]`, JMESPath `&` exprefs, jq def/if/try/reduce/$vars, XQuery prolog/element constructors |
+| graph | Cypher, ISO GQL, Gremlin, SPARQL | MATCH patterns/WHERE/RETURN/ORDER/SKIP/LIMIT; Gremlin V/hasLabel/has/out/in/both/values/count/dedup/order/limit; SPARQL SELECT triples/FILTER/property paths | writes (CREATE/MERGE/DELETE/SET), WITH/NEXT, Gremlin repeat/choose/project/group, SPARQL ASK/CONSTRUCT/UNION/SERVICE/subquery |
+| logic | Datalog | facts, rules, `?-` queries, negation (T1), comparisons | disjunction, directives/constraints |
+| metrics | PromQL, LogQL | selectors+matchers, range/offset, rate/aggregate by/without, binary ops; LogQL line/label filters + parsers | subqueries, `@` modifier, vector matching; LogQL stages→PromQL |
+| pipeline | KQL, Flux | where/project/extend/summarize/sort/take/count/distinct/join; Flux from/range/filter/aggregateWindow/group/sort/limit/keep/drop/rename | KQL let/evaluate/parse/mv-expand/union, Flux map/reduce/pivot/join |
+| search/dataflow | Lucene, Pig Latin | Lucene term/phrase/range/wildcard/fuzzy/boost/must; Pig LOAD/FILTER/FOREACH/GROUP/JOIN/ORDER/LIMIT/DISTINCT/UNION/DUMP/STORE | Pig SPLIT/CROSS/STREAM/REGISTER/DEFINE |
+| relational dialects | HiveQL, SOQL, PL/pgSQL, PL/SQL, T-SQL | SQL preset algebra behind a dialect transform (backticks/TOP/@vars/DBMS_OUTPUT/PRINT/GO...) | Hive LATERAL VIEW/TRANSFORM/INSERT OVERWRITE, SOQL JOIN/subquery/DML, PL/SQL cursors/%TYPE/EXCEPTION/SELECT INTO, T-SQL TRY/EXEC/MERGE/cursors |
+
+Notes: `.gql` stays with GraphQL in the preset registry (ISO GQL is
+`lang/iso-gql`); `.sql` stays with SQL (dialects are `lang/pl-pgsql` etc.,
+aliases `plpgsql`/`plsql`/`tsql`). MongoDB query/MQL, InfluxQL, CQL and
+NRQL are not in the taxonomy at all — adding them is a taxonomy change,
+not part of this slice.
 
 ## What a registered entry needs
 
@@ -442,27 +468,27 @@ Reported, not resolved. `.ext — claimants`:
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| cypher | Cypher | registered | — | .cypher .cyp | graph |
-| datalog | Datalog | registered | — | .dl | logic |
-| flux | Flux | registered | — | .flux | time-series |
-| iso-gql | GQL (ISO graph query) | registered | — | .gql | graph |
-| gremlin | Gremlin | registered | — | .gremlin | graph-traversal |
-| hiveql | HiveQL | registered | — | .hql | relational |
-| jmespath | JMESPath | registered | — | — | json-path |
-| jq | jq | registered | — | .jq | json-filter |
-| jsonpath | JSONPath | registered | — | — | json-path |
-| kql | Kusto Query Language | registered | — | .kql .csl | log-analytics |
-| logql | LogQL | registered | — | — | log |
-| lucene | Lucene Query Syntax | registered | — | — | search |
-| pig-latin | Pig Latin | registered | — | .pig | dataflow |
-| pl-pgsql | PL/pgSQL | registered | — | .sql | procedural-sql |
-| pl-sql | PL/SQL | registered | — | .sql .pks .pkb | procedural-sql |
-| promql | PromQL | registered | — | .promql | time-series |
-| soql | SOQL | registered | — | .soql | relational |
-| sparql | SPARQL | registered | — | .rq .sparql | rdf-graph |
-| t-sql | Transact-SQL | registered | — | .sql | procedural-sql |
-| xpath | XPath | registered | — | — | xml-path |
-| xquery | XQuery | registered | — | .xq .xquery | xml |
+| cypher | Cypher | implemented | lang/cypher | .cypher .cyp | graph |
+| datalog | Datalog | implemented | lang/datalog | .dl | logic |
+| flux | Flux | implemented | lang/flux | .flux | time-series |
+| iso-gql | GQL (ISO graph query) | implemented | lang/iso-gql | .gql | graph |
+| gremlin | Gremlin | implemented | lang/gremlin | .gremlin | graph-traversal |
+| hiveql | HiveQL | implemented | lang/hiveql | .hql | relational |
+| jmespath | JMESPath | implemented | lang/jmespath | — | json-path |
+| jq | jq | implemented | lang/jq | .jq | json-filter |
+| jsonpath | JSONPath | implemented | lang/jsonpath | — | json-path |
+| kql | Kusto Query Language | implemented | lang/kql | .kql .csl | log-analytics |
+| logql | LogQL | implemented | lang/logql | — | log |
+| lucene | Lucene Query Syntax | implemented | lang/lucene | — | search |
+| pig-latin | Pig Latin | implemented | lang/pig-latin | .pig | dataflow |
+| pl-pgsql | PL/pgSQL | implemented | lang/pl-pgsql | .sql | procedural-sql |
+| pl-sql | PL/SQL | implemented | lang/pl-sql | .sql .pks .pkb | procedural-sql |
+| promql | PromQL | implemented | lang/promql | .promql | time-series |
+| soql | SOQL | implemented | lang/soql | .soql | relational |
+| sparql | SPARQL | implemented | lang/sparql | .rq .sparql | rdf-graph |
+| t-sql | Transact-SQL | implemented | lang/t-sql | .sql | procedural-sql |
+| xpath | XPath | implemented | lang/xpath | — | xml-path |
+| xquery | XQuery | implemented | lang/xquery | .xq .xquery | xml |
 
 ### config
 
