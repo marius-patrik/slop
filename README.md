@@ -12,6 +12,8 @@ refusal, never silent loss.
 Translator engine core BUILT 2026-12-28 (Patrik order superseding ADR gate
 for this slice; rest of slop design still gated). **110 presets any->any via
 IR** (108 hand + Kotlin/Swift spec-driven): code (TS/JS/Python/Rust/Go/Java/
+for this slice; rest of slop design still gated). **133 presets any->any via
+IR** (91 hand + Kotlin/Swift spec-driven): code (TS/JS/Python/Rust/Go/Java/
 C#/PHP/Ruby/Haskell/Elixir/Lua/SQL/C/C++/Zig/Dart/Scala/R/Perl/Julia/OCaml/
 F#/Erlang/Gleam/Elm/PureScript/Reason/ReScript/Lisp/Scheme/Racket/Clojure/
 Nim/Crystal/D/V/Nix/Bash/PowerShell/Fish/ObjC/Pascal/Ada/Fortran/COBOL/VB/
@@ -23,6 +25,8 @@ Verilog/VHDL/Chisel), schema (GraphQL/Protobuf/Thrift), esoteric machine-model s
 (Brainfuck/Ook!/Whitespace/Befunge/FALSE/GolfScript/CJam/Chicken/Underload/
 LOLCODE/ArnoldC/Rockstar/HQ9+/INTERCAL/Unlambda/Lazy K/Binary Lambda). Taxonomy registry
 knows **422 formats** (`list --all`, docs/TAXONOMY.md): 312 registered-but-
+Verilog/VHDL/Chisel), schema (GraphQL/Protobuf/Thrift). Taxonomy registry
+knows **422 formats** (`list --all`, docs/TAXONOMY.md): 289 registered-but-
 unimplemented refuse T2 naming what a preset needs, never fake-translated.
 Framework/lib presets + pair mappings with alias rename maps. T0 exact /
 T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
