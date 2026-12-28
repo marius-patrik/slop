@@ -140,9 +140,35 @@ function scalarStr(v: DocData, lang: string, losses: Losses, where: string): str
 }
 
 // ================================================================ tabular
-function parseDelimited(src: string, delim: string, lang: string, losses: Losses): DocData {
+function parseDelimited(src: string, delimIn: string, lang: string, losses: Losses): DocData {
+  let delim = delimIn;
+  if (lang === "csv" && delim === ",") {
+    // European CSV sniffing: no commas in the header but a consistent
+    // ; / tab / | delimiter across rows -> that is the delimiter (T1).
+    const lines = src.replace(/\r\n?/g, "\n").split("\n")
+      .filter((l) => l.trim() !== "");
+    const countOutside = (line: string, d: string) => {
+      let n = 0, inQ = false;
+      for (let i = 0; i < line.length; i++) {
+        if (line[i] === '"') inQ = !inQ;
+        else if (!inQ && line[i] === d) n++;
+      }
+      return n;
+    };
+    if (lines.length && countOutside(lines[0]!, ",") === 0) {
+      for (const cand of [";", "\t", "|"]) {
+        const counts = lines.map((l) => countOutside(l, cand));
+        if (counts[0]! > 0 && counts.every((n) => n === counts[0])) {
+          delim = cand;
+          losses.t1("csv/delimiter",
+            `delimiter sniffed as ${cand === "\t" ? "tab" : JSON.stringify(cand)} (no commas in header)`);
+          break;
+        }
+      }
+    }
+  }
   const rows: string[][] = [];
-  if (delim === ",") {
+  if (delim === "," || delim === ";" || delim === "|") {
     // RFC 4180: quoted fields, "" escapes, CRLF, embedded newlines.
     let row: string[] = [], field = "", inQ = false, started = false;
     const pushField = () => { row.push(field); field = ""; };
@@ -217,7 +243,8 @@ function emitDelimited(value: DocData, delim: string, lang: string, losses: Loss
         losses.t2("tsv/cell", `cell containing tab/newline has no TSV form: ${JSON.stringify(s.slice(0, 40))}`);
       return s.replace(/[\t\r\n]/g, " ");
     }
-    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    return s.includes(delim) || /[",\n\r]/.test(s)
+      ? `"${s.replace(/"/g, '""')}"` : s;
   };
   return [header, ...rows].map((r) => r.map(cell).join(delim)).join("\n") + "\n";
 }
@@ -246,7 +273,11 @@ function parseIni(src: string, losses: Losses): DocData {
   const root: Obj = {};
   let cur: Obj = root;
   let comments = 0;
-  for (const raw of src.replace(/\r\n?/g, "\n").split("\n")) {
+  const iniLines = src.replace(/\r\n?/g, "\n").split("\n");
+  for (let li = 0; li < iniLines.length; li++) {
+    let raw = iniLines[li]!;
+    while (/\\\s*$/.test(raw) && li + 1 < iniLines.length)
+      raw = raw.replace(/\\\s*$/, "") + iniLines[++li]!.trim();
     const line = raw.trim();
     if (!line) continue;
     if (line.startsWith(";") || line.startsWith("#")) { comments++; continue; }
@@ -261,6 +292,11 @@ function parseIni(src: string, losses: Losses): DocData {
     const colon = line.indexOf(":");
     const cut = eq >= 0 ? eq : colon;
     if (cut < 0) {
+      if (/^[A-Za-z0-9_.-]+$/.test(line)) {
+        losses.t1("ini/flag", `bare key "${line}" bridged as "true"`);
+        if (!(line in cur)) cur[line] = "true";
+        continue;
+      }
       losses.t2("ini/parse", `line without key/value separator: ${line}`);
       continue;
     }
