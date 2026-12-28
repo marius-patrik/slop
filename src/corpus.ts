@@ -637,6 +637,91 @@ print(1 if total > 0 else 0)
 print(label(2))
 `,
   },
+  {
+    // Boolean or/not: bool-nested-loop covers `and`; `or` short-circuit
+    // shape and `not` had no case. Verifies on the runnable set probed
+    // 2026-12-28 (10 targets), 0 failures; rest refuse/skip by name.
+    name: "bool-or-not",
+    tags: ["bool"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "yes\nno\nyes\n",
+    source: `def gate(a: int, b: int) -> str:
+    if a > 0 or b > 0:
+        return "yes"
+    return "no"
+
+print(gate(0, 5))
+print(gate(0, 0))
+if not False:
+    print("yes")
+`,
+  },
+  {
+    // Fn composition on executable targets: a fn whose return value is
+    // built from two calls to another fn (template-fn-greet covers the
+    // shape only into check-only templates). Probed 2026-12-28:
+    // verifies on 10 runnable targets, 0 failures.
+    name: "fn-composition",
+    tags: ["fn"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "25\n",
+    source: `def square(n: int) -> int:
+    return n * n
+
+def sum_squares(a: int, b: int) -> int:
+    return square(a) + square(b)
+
+print(sum_squares(3, 4))
+`,
+  },
+  {
+    // elif/else chain with three arms taken across calls: earlier
+    // cases have at most one elif. Probed 2026-12-28: verifies on 10
+    // runnable targets, 0 failures. break/continue deliberately NOT
+    // added as a case yet: probed same day, expect mismatches it
+    // (prints the counter sequence) — known preset bug, would break
+    // the corpus 0-failure gate.
+    name: "elif-grade-chain",
+    tags: ["cond", "fn"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "B\nF\nA\n",
+    source: `def grade(n: int) -> str:
+    if n >= 90:
+        return "A"
+    elif n >= 80:
+        return "B"
+    elif n >= 70:
+        return "C"
+    else:
+        return "F"
+
+print(grade(85))
+print(grade(40))
+print(grade(95))
+`,
+  },
+  {
+    // Modulo + compound condition counting in a for-range: the
+    // classify shape (fib-classify-interp) returns strings; this
+    // accumulates a count instead. Probed 2026-12-28: verifies on 9
+    // runnable targets, 0 failures. String accumulation in a loop
+    // deliberately NOT used: it mismatches on bash/posix-shell/awk
+    // today (prints 0, known preset bug, same as shells-array-sum).
+    name: "mod-count-loop",
+    tags: ["bool", "for-range"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "2\n",
+    source: `count = 0
+for i in range(1, 11):
+    if i % 3 == 0 and i % 2 == 1:
+        count += 1
+print(count)
+`,
+  },
 ];
 
 const STATUSES: VerifyStatus[] = [

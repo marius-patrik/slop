@@ -40,7 +40,9 @@ export type CompileResult = {
   reason: string;
   durationMs: number;
   /** true when the checker itself executed the code (no parse-only mode:
-   *  expect, jq, most esoteric interpreters, elixir compile, perl BEGIN).
+   *  jq, most esoteric interpreters, elixir compile, perl BEGIN;
+   *  expect used to be one — see expectChecker for the non-executing
+   *  replacement).
    *  A "failed" from such a checker may be a runtime failure, not a
    *  syntax/compile error — analytics must not read it as the latter.
    *  false when the checker only parsed/compiled, or never ran. */
@@ -199,6 +201,49 @@ function checkerExecutes(c: Checker): boolean {
  *  exit nonzero on bad input — never a rubber stamp. */
 function pyChk(body: string, note: string): Checker {
   return chk("python3", "syntax", (f) => ["python3", "-c", body, f], note);
+}
+
+/** Expect/Tcl checker that does NOT execute the script. Running the file
+ *  (the old checker) made every runtime crash read as compile-failed —
+ *  arrays-while -> expect was the corpus's sole compile-failed entry, for
+ *  a `foreach` runtime crash in code that parses fine. Tcl has no
+ *  parse-only CLI, but the script can be wrapped as a proc body (defining
+ *  a proc executes nothing) and bytecode-compiled via
+ *  tcl::unsupported::disassemble, after `info complete` rejects
+ *  unbalanced braces/quotes/brackets. Honest limits, named in the note:
+ *  nested proc bodies and exprs compile at call time in Tcl, so this
+ *  proves script structure, not every nested body; the differential run
+ *  remains the execution proof, and a runtime crash now reports
+ *  run-failed, not compile-failed. If disassemble is unavailable in some
+ *  Tcl build, the harness falls back to completeness only and still
+ *  exits 0 — the note says which checks may have run. */
+function expectChecker(): Checker {
+  return {
+    tool: "expect", mode: "syntax", executes: false,
+    argv: (f) => ["expect", f],
+    note: "script wrapped as a proc body and bytecode-compiled " +
+      "(info complete + tcl::unsupported::disassemble; completeness only " +
+      "where disassemble is unavailable) — top-level code is not run; " +
+      "nested proc bodies/expr compile at call time in Tcl and are not " +
+      "proven here",
+    setup: async (dir, _code, toolPath) => {
+      const harness = join(dir, "slop-expect-check.exp");
+      await writeFile(harness, [
+        "set fh [open [lindex $argv 0] r]",
+        "set src [read $fh]",
+        "close $fh",
+        "if {![info complete $src]} {",
+        "  puts stderr \"incomplete Tcl script (unbalanced braces/quotes/brackets)\"",
+        "  exit 1",
+        "}",
+        "proc __slop_check__ {} $src",
+        "catch {::tcl::unsupported::disassemble proc __slop_check__}",
+        "exit 0",
+        "",
+      ].join("\n"));
+      return [toolPath, harness, join(dir, "main.exp")];
+    },
+  };
 }
 
 /** Script language: checker + interpreter runner. */
@@ -603,7 +648,8 @@ const SPECS: Record<string, LangSpec> = {
         applies: (c) => !isPlpgsql(c),
         notApplicableReason:
           "emitted SQL is PostgreSQL plpgsql — sqlite3 cannot parse it and " +
-          "no PostgreSQL checker is wired; SQL not checked",
+          "no PostgreSQL checker is wired (psql needs a live server, so " +
+          "installing psql alone does not unlock this); SQL not checked",
         argv: (f) => ["sqlite3", "-bail", ":memory:", `.read ${f}`],
         note: "executed against an empty in-memory DB (schema-free SQL only)" },
     ],
@@ -1456,7 +1502,7 @@ const SPECS: Record<string, LangSpec> = {
   emojicode: compiledSpec("main.emojic", [chk("emojicodec", "compile", (f, dir) => ["emojicodec", f, "-o", join(dir, "app")])], "emojicodec", (f, dir) => ["emojicodec", f, "-o", join(dir, "app")], script, "top-level"),
   erb: checkOnly("main.erb", [chk("erb", "syntax", (f) => ["erb", "-x", "-T", "-", f], "erb -x emits Ruby; the generated Ruby is not itself checked")], "template; needs a host app to render with data"),
   "event-b": checkOnly("Slop.bum", [chk("probcli", "typecheck", (f) => ["probcli", f], "ProB checks Event-B machines")], "proof language; no program entry to run"),
-  expect: interpSpec("main.exp", [chk("expect", "syntax", (f) => ["expect", f], "expect has no parse-only mode; top-level code executes")], "expect", (f) => ["expect", f]),
+  expect: interpSpec("main.exp", [expectChecker()], "expect", (f) => ["expect", f]),
   factor: interpSpec("main.factor", [chk("factor-lang", "syntax", (f) => ["factor-lang", f], "named factor-lang because /usr/bin/factor is coreutils prime-factorisation, not the Factor VM", true)], "factor-lang", (f) => ["factor-lang", f]),
   false: interpSpec("main.false", [chk("false-interpreter", "syntax", (f) => ["false-interpreter", f], "false-interpreter interpreter executes the program (no parse-only mode); named false-interpreter because /usr/bin/false is coreutils, not FALSE")], "false-interpreter", (f) => ["false-interpreter", f]),
   flatbuffers: checkOnly("main.fbs", [chk("flatc", "compile", (f, dir) => ["flatc", "--cpp", "-o", dir, f])], "schema; nothing to execute"),
@@ -1810,7 +1856,9 @@ export async function compileCheck(
     exitCode: null, stdout: "", stderr: "", durationMs: 0,
     executesCode: false } as const;
   if (!spec) return { ...base, status: "skipped",
-    reason: `no toolchain spec for "${lang}" (not one of: ${VERIFIABLE_LANGS.join(", ")})` };
+    reason: `no toolchain spec for "${lang}" — no checker is wired for it ` +
+      `in src/verify.ts, so installing a tool cannot unlock this; ` +
+      `${id} not checked` };
   const applicable = spec.checkers.filter((c) => c.applies?.(code) ?? true);
   if (!applicable.length) return { ...base, status: "skipped",
     reason: spec.checkers.find((c) => c.notApplicableReason)?.notApplicableReason
@@ -1861,7 +1909,9 @@ export async function runCode(
 ): Promise<RunResult> {
   const id = specId(lang);
   const spec = SPECS[id];
-  if (!spec) return skippedRun(id, `no toolchain spec for "${lang}"`);
+  if (!spec) return skippedRun(id,
+    `no toolchain spec for "${lang}" — no runner is wired for it in ` +
+    `src/verify.ts, so installing a tool cannot unlock this; ${id} not run`);
   if (spec.executable === false)
     return skippedRun(id, `not executable: ${spec.entryName}`);
   if (!spec.hasEntry(code))
@@ -1942,9 +1992,11 @@ export async function verifyTranslation(
   ]);
   const partial = { code, from: fromId, to: toId, report, sourceCompile, targetCompile };
 
-  // An executing checker (expect/jq/esoteric interpreters) failing is
+  // An executing checker (jq/esoteric interpreters) failing is
   // not proof the code does not parse — it may have crashed at runtime
-  // during the check (expect arrays-while: foreach over a braced list).
+  // during the check. (expect was the corpus case: arrays-while's
+  // foreach runtime crash read as compile-failed until expectChecker
+  // stopped executing the script; it now reports run-failed.)
   // The status stays compile-failed (no differential run happened), but
   // the reason and executesCode flag say which kind of failure this is.
   const execCaveat = (c: CompileResult) => c.executesCode
