@@ -1,7 +1,8 @@
 # Framework/lib pairs
 
-**232 base frameworks/libs, 2606 ordered pair mappings** (2838 registry
-entries; was 178 / 1938, before that 101 / 1016). Every pair rewrites
+**317 base frameworks/libs, 3094 ordered pair mappings** (3411 registry
+entries; was 276 / 2888, before that 232 / 2606). Counts are generated
+by `frameworkPairCoverage()` and asserted in tests, not hand-maintained. Every pair rewrites
 imports and renames aliases at import specifiers and use sites; anything
 without a counterpart stays verbatim and is reported
 `fw/alias-unmapped` T1. Alias-level only —
@@ -55,8 +56,13 @@ renamed or left unmapped. Note text is prefixed by severity:
   `frameworkAliasCollisions()` lists every many-to-one target in the
   registry; `validateFrameworkRegistry()` returns invariant violations
   (empty when valid: endpoints exist, every pair import/alias/notes
-  bearing, notes T1/T2-prefixed, category pairs all derived). A
-  category table redefined or listing a member twice throws at load.
+  bearing, notes T1/T2-prefixed, category pairs all derived, no
+  identity import rewrite, every alias/call/note name well-formed so
+  it can actually match, and no name renamed one way as an alias and
+  another as a call). A category table redefined or listing a member
+  twice throws at load. `frameworkPairCoverage()` generates the
+  base/pair/category accounting, including pairs derived by more
+  than one category (counted once).
 - Orphaned default alias: `import plt` / `import _` whose dotted uses
   renamed (`plt.plot -> LineChart`, `_.map -> map`) but whose binding
   has no alias entry is reported `fw/alias-unmapped` instead of keeping
@@ -95,15 +101,51 @@ renamed or left unmapped. Note text is prefixed by severity:
 | animation | framermotion, reactspring, gsap, animejs, motion, lottie | 30 |
 | graphics | three, babylon, pixi, playcanvas, konva, fabric | 30 |
 | maps | leaflet, maplibre, mapbox, openlayers, googlemaps, deckgl | 30 |
+| realtime | socketio, ws, pusher, ably, signalr, sockjs, uwebsockets | 42 |
+| queue | bullmq, bull, agenda, pgboss, beequeue, celery, rq, sidekiq | 56 |
+| cache | ioredis, noderedis, upstash, keyv, cachemanager, memcached, djangocache, railscache | 56 |
+| search | elasticsearch, opensearch, algolia, meilisearch, typesense, lunr, minisearch, fusejs | 56 |
+| payments | stripe, paddle, razorpay, square, braintree, mollie | 30 |
+| email | resend, sendgrid, mailgun, postmark, nodemailer, ses, djangoemail | 42 |
+| logging | winston, pino, bunyan, log4js, loguru, structlog, zap, logrus | 56 |
+| storage | s3, gcs, azureblob, minio, cloudinary, boto3 | 30 |
+| sms | twilio, vonage, messagebird, plivo, telnyx, sns | 30 |
+| analytics | posthog, mixpanel, amplitude, segment, rudderstack | 20 |
+| errortracking | sentry, bugsnag, rollbar, airbrake, honeybadger | 20 |
+| pdf | jspdf, pdfkit, pdfmake, reactpdf, weasyprint, reportlab | 30 |
+| image | sharp, jimp, pillow, nodecanvas, gm | 20 |
 
-Category pairs sum to 2608; cypress↔playwright is counted in both
+Category pairs sum to 3096; cypress↔playwright is counted in both
 testing and e2e, and every former hand pair outside the categories
 (zod↔valibot, lodash↔underscore, axios/requests/httpx, polars↔pandas,
 click↔typer, moment↔dayjs) now lives inside one, so the registry holds
-exactly 2608 − 2 = 2606 pairs. Puppeteer is a browser driver, not a
+exactly 3096 − 2 = 3094 pairs. Puppeteer is a browser driver, not a
 test runner, so it pairs only in e2e — `jest->puppeteer` has no pair
 preset and reports `fw/no-pair-preset` T1, as do cross-category pairs
 like `express->vue` or `axios->vue`.
+
+Megacook6 categories: logging (sink/format T2, fatal-exit semantics
+flagged, loguru has no factory — preconfigured singleton), storage
+(bucket/container + presign T2; azureblob SAS and cloudinary
+delivery-URL get/presign deliberately unmapped, s3 put is a command
+needing client.send), sms (sender/compliance T2, sns PublishCommand
+shape, telnyx call unmapped), analytics (identity merge + consent
+T2, posthog page unmapped), errortracking (grouping/source-maps/PII
+T2), pdf (layout models T2, reactpdf page/text unmapped against
+imperative writers, render bridges output generation only), image
+(codec/EXIF T2, sharp() is open not factory, nodecanvas shares only
+factory/open/buffer).
+
+Megacook5 categories: realtime (self-hosted socket server vs hosted
+pub/sub vs SignalR hubs T2; sockjs handlers are property assignments),
+queue (broker/delivery/retry T2; bee-queue createJob does not enqueue
+until save), cache (backend/eviction T2, TTL units flagged, pub/sub
+only on redis clients), search (hosted vs in-memory, query DSL/ranking
+T2; algolia names are the v4 surface, lunr index immutable so no
+delete), payments (auth/capture/3-D Secure/idempotency/webhook
+verification T2; paddle subscription creation and mollie webhook
+signatures deliberately unmapped; square names are paymentsApi-era),
+email (transport/template/domain-verification T2).
 
 Megacook4 categories: auth (session models T2; passport middleware vs
 hosted-IdP helpers are signposts, not equivalence), i18n (message
@@ -146,4 +188,6 @@ Add one `M(name, lang, imports, concepts)` row to its category in
 `src/frameworks.ts`; all ordered pairs against the category derive
 automatically. `FRAMEWORK_GROUPS` exports the category membership.
 Tests: `tests/frameworks.test.ts`, `tests/frameworks-megacook.test.ts`,
-`tests/megacook3-frameworks.test.ts`, `tests/megacook4-frameworks.test.ts`.
+`tests/megacook3-frameworks.test.ts`, `tests/megacook4-frameworks.test.ts`,
+`tests/megacook5-frameworks.test.ts`,
+`tests/megacook6-frameworks.test.ts`.
