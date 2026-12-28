@@ -20,6 +20,118 @@ pub mod json;
 
 pub use json::Json;
 
+/// `#[slop::function]` (with `use slop_sdk as slop;`): declare a fn once,
+/// get `<NAME>_SLOP_DEF` signature metadata plus a `<name>_slop_dispatch`
+/// JSON dispatcher generated from the signature. See the `slop-macros`
+/// crate docs for supported types.
+pub use slop_macros::function;
+
+/// Convert a JSON value into a typed parameter. Implemented for the types
+/// `#[slop::function]` supports; `KIND` is the manifest kind tag.
+pub trait FromJson: Sized {
+    const KIND: &'static str;
+    fn from_json(value: &Json) -> Option<Self>;
+}
+
+/// Convert a return value into JSON. Implemented for the types
+/// `#[slop::function]` supports as returns.
+pub trait IntoJson {
+    fn into_json(self) -> Json;
+}
+
+macro_rules! from_json_int {
+    ($($ty:ty),* $(,)?) => {$(
+        impl FromJson for $ty {
+            const KIND: &'static str = "number";
+            fn from_json(value: &Json) -> Option<Self> {
+                value.as_i64().and_then(|n| <$ty>::try_from(n).ok())
+            }
+        }
+        impl IntoJson for $ty {
+            fn into_json(self) -> Json {
+                match i64::try_from(self) {
+                    Ok(n) => Json::Int(n),
+                    // Only reachable for u64/usize above i64::MAX: degrade
+                    // to f64 rather than wrapping.
+                    Err(_) => Json::Num(self as f64),
+                }
+            }
+        }
+    )*};
+}
+from_json_int!(i64, i32, u64, u32, usize);
+
+impl FromJson for f64 {
+    const KIND: &'static str = "number";
+    fn from_json(value: &Json) -> Option<Self> {
+        value.as_f64()
+    }
+}
+impl IntoJson for f64 {
+    fn into_json(self) -> Json {
+        Json::Num(self)
+    }
+}
+
+impl FromJson for bool {
+    const KIND: &'static str = "boolean";
+    fn from_json(value: &Json) -> Option<Self> {
+        match value {
+            Json::Bool(flag) => Some(*flag),
+            _ => None,
+        }
+    }
+}
+impl IntoJson for bool {
+    fn into_json(self) -> Json {
+        Json::Bool(self)
+    }
+}
+
+impl FromJson for String {
+    const KIND: &'static str = "string";
+    fn from_json(value: &Json) -> Option<Self> {
+        value.as_str().map(str::to_string)
+    }
+}
+impl IntoJson for String {
+    fn into_json(self) -> Json {
+        Json::Str(self)
+    }
+}
+impl IntoJson for &str {
+    fn into_json(self) -> Json {
+        Json::Str(self.to_string())
+    }
+}
+
+impl FromJson for Json {
+    const KIND: &'static str = "any";
+    fn from_json(value: &Json) -> Option<Self> {
+        Some(value.clone())
+    }
+}
+impl IntoJson for Json {
+    fn into_json(self) -> Json {
+        self
+    }
+}
+
+impl IntoJson for () {
+    fn into_json(self) -> Json {
+        Json::Null
+    }
+}
+
+impl<T: IntoJson> IntoJson for Option<T> {
+    fn into_json(self) -> Json {
+        match self {
+            Some(value) => value.into_json(),
+            None => Json::Null,
+        }
+    }
+}
+
 use std::io::{self, BufRead, Write};
 
 /// One declared parameter of a function.

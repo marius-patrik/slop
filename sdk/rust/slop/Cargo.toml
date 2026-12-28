@@ -6,3 +6,4 @@ description = "std-only slop function registry + JSON-lines stdio server"
 license = "MIT"
 
 [dependencies]
+slop-macros = { path = "../slop-macros" }
