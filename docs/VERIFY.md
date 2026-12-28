@@ -274,7 +274,7 @@ a machine that is supposed to have every toolchain).
 
 ## Corpus
 
-`CORPUS` in `src/corpus.ts`: 23 cases, each tagged by construct
+`CORPUS` in `src/corpus.ts`: 28 cases, each tagged by construct
 (`tags: ["try"]`, …) and pinning `expectedStdout`; if the source
 stops printing it, a verified entry becomes a mismatch, so the
 corpus cannot rot silently. The original 3 (add/clamp/sum,
@@ -315,6 +315,27 @@ once with a mention count (`template/fn (x3)`).
 Megacook7 added shells-fn-loop-cond (15 shell targets), template-loop-cond (21 templates), esoteric-add-print (31 esoteric targets), bool-nested-loop and match-label (182 executable each); on that VM: 3453 entries, 101 verified, 0 mismatch/compile-/run-failed, 1921 refused, 1431 skipped (missing toolchains named).
 
 Megacook8 added shells-try-div and shells-try-in-loop (15 shell targets each: every shell refuses `<shell>/try` today — bash/zsh/fish/powershell/elvish/nushell/xonsh/awk as sole blocker, posix-shell/ksh/oil/tcsh/batch/sed/jq co-blocked on expr/fn/host constructs), shells-array-sum (verifies bash/zsh/awk; string-accumulation-in-while deliberately not used, it mismatches there), and errors-try-catch-name (183 executable, verifies TS/JS/cpp/perl; try/finally, nested try, try/else, multi-except, raise-in-try and dict-miss-in-try shapes probed and deliberately not used — they mismatch/run-fail/compile-fail on runnable targets, known preset bugs). On this VM: **3674 entries, 108 verified, 0 mismatch, 1 compile-failed, 0 run-failed, 2146 refused, 1419 skipped**. The one compile-failed is arrays-while -> expect: emitted Tcl crashes at runtime (`foreach` over a braced list) during expect's executing check — now flagged `executesCode` / "may be a runtime failure, not syntax" in the result, corpus entry, analytics failures and formatted report, instead of reading as bad syntax. `analyzeCorpus` also gained `tagCoverage` (distinct targets tried/verified/refused-every-time per tag; entry counts inflate multi-case constructs), `toolchains.checkableExecuting`, and construct-side matching against preset display names + aliases (`kornshell/try`, `oil / osh/try`, `batch / cmd.exe/try`, `pari/gp/try`, `f#/try`, … were mislabelled "shared"; genuinely shared is now only template/chain/clojure-on-clojurescript/llvm-style prefixes), with refusal families canonicalised to the lang id so one emitter's two spellings never double-count an entry. The gawk checker is parse-only via `--pretty-print` (probed: BEGIN does not execute, syntax errors still fail; literal division-by-zero is constant-folded and rejected, noted in the result); plain-awk fallback still executes BEGIN and says so.
+
+Megacook10: the expect checker is now parse-only — a wrapper reads the
+file, rejects incomplete scripts (`info complete`: unbalanced
+braces/quotes/brackets) and bytecode-compiles the top-level script
+(`::tcl::unsupported::disassemble`) without executing it, so
+arrays-while -> expect is **run-failed** (the emitted Tcl really does
+crash at runtime; that emitter bug is unchanged) instead of
+compile-failed, and `checkExecutesCode` for expect is false. Honest
+limits: Tcl compiles proc bodies lazily, so proc-body syntax is only
+completeness-checked, and unknown commands are not check errors.
+Five corpus cases added (28 total): elif-chain, recursion-fib
+(fib(10); larger fib fork-bombs bash fn calls), dict-update
+(insert-then-read; awk/expect/posix-shell refuse by name), bool-ops
+(and/or/not in ternaries, printed 1/0 — bool printing diverges),
+shells-elif-chain (15 shell targets). Shapes probed and deliberately
+not used: while+break/continue (expect emits `append` for `total += i`,
+mismatch), range with step (step dropped, mismatch everywhere),
+string repeat/len, list comprehension, negative index, stdin echo,
+nested fn — all mismatch/run-fail/compile-fail on runnable targets
+today. V3 property tier: a target that cannot run (missing toolchain)
+is inconclusive/skipped naming the tool, never a counterexample.
 
 Snapshot (dev VM, 2026-12-28, megacook5-corpus): **3022 entries,
 79 verified, 0 mismatch / 0 compile-failed / 0 run-failed, 1859

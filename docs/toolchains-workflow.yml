@@ -2,6 +2,11 @@ name: toolchain-corpus
 # Differential corpus with real toolchains installed, so skipped entries
 # become verified/mismatch instead of named-missing. Manual + weekly;
 # not on every push (install is heavy). Failures = real emitter bugs.
+#
+# This file lives in docs/ because the agent gh token lacks `workflow`
+# scope and cannot push .github/workflows/. Copy it there (someone with
+# workflow scope) to enable; until then it is documentation, not CI,
+# and no corpus result should be claimed from it.
 on:
   workflow_dispatch:
   schedule:
@@ -17,15 +22,29 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq golang-go php-cli ruby lua5.4 ghc elixir \
-            julia ocaml-nox r-base sqlite3 gawk jq zsh tcsh expect \
+            julia ocaml-nox r-base sqlite3 gawk jq zsh tcsh expect fish \
             default-jdk-headless gfortran gnucobol fpc sbcl clisp swi-prolog \
-            racket guile-3.0 nodejs 2>&1 | tail -3 || true
+            racket guile-3.0 nodejs pandoc libxml2-utils scala kotlin \
+            crystal nim erlang groovy octave gnu-smalltalk gnat \
+            protobuf-compiler thrift-compiler tidy zig vala rakudo \
+            iverilog verilator ghdl wabt glslang-tools z3 jsonnet graphviz \
+            meson ninja-build gradle haxe maxima gap pari-gp janet \
+            asciidoctor python3-docutils tcl elvish xonsh mono-mcs \
+            2>&1 | tail -3 || true
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal || true
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # npm/pipx toolchains apt does not provide under the right name.
+          # (apt yq is a different tool; mikefarah/yq is a release binary.)
+          npm i -g typescript stylelint elm purescript sass || true
+          pipx install sqlfluff || pip install --user sqlfluff || true
+      - name: Toolchain inventory (what this runner can actually check)
+        run: bun scripts/toolchains.ts --json | tee toolchains.json
       - name: Corpus report
         run: bun scripts/corpus-report.ts --json | tee corpus-report.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: corpus-report
-          path: corpus-report.json
+          path: |
+            corpus-report.json
+            toolchains.json

@@ -620,6 +620,93 @@ print(1 if total > 0 else 0)
     // construct no earlier case exercises. Verifies on the runnable
     // set probed 2026-12-28 (incl. expect/posix-shell); targets
     // without a match form refuse it by name.
+    // elif chain: three-way branch returning strings. Verifies on the
+    // runnable set probed 2026-12-28 (incl. expect/bash/zsh/posix/awk);
+    // no earlier case exercises elif (match is a different construct).
+    name: "elif-chain",
+    tags: ["elif", "fn"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "A\nB\nC\n",
+    source: `def grade(n: int) -> str:
+    if n >= 90:
+        return "A"
+    elif n >= 50:
+        return "B"
+    else:
+        return "C"
+print(grade(95))
+print(grade(50))
+print(grade(10))
+`,
+  },
+  {
+    // Direct recursion (fib(10)=55, small enough that shell fn-call
+    // overhead does not fork-bomb the timeout the way fib(20+) does
+    // on bash). Verifies on the runnable set probed 2026-12-28.
+    name: "recursion-fib",
+    tags: ["recursion", "fn"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "55\n",
+    source: `def fib(n: int) -> int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+print(fib(10))
+`,
+  },
+  {
+    // Dict mutation after literal: insert then read both keys.
+    // collections-dict-list only reads a literal; this is the assign-
+    // into-dict construct. awk/expect/posix-shell refuse it by name,
+    // bash/zsh/c/perl/ts/js verified 2026-12-28.
+    name: "dict-update",
+    tags: ["dict", "assign"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "3\n",
+    source: `d = {"a": 1}
+d["b"] = 2
+print(d["a"] + d["b"])
+`,
+  },
+  {
+    // Boolean and/or/not inside ternaries (bool-nested-loop covers
+    // `and` in an if; or/not were unexercised). Printed as 1/0, never
+    // True/true — bool printing diverges by language and would
+    // mismatch honestly but noisily. posix-shell refuses the ternary.
+    name: "bool-ops",
+    tags: ["bool", "ternary"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "1\n1\n",
+    source: `print(1 if True and not False else 0)
+print(1 if False or True else 0)
+`,
+  },
+  {
+    // Shells + elif: same grade() shape aimed at SHELL_TARGETS only,
+    // so shell elif support is one shard (--tag shell) instead of
+    // drowning in the 183-target elif-chain matrix.
+    name: "shells-elif-chain",
+    tags: ["shell", "elif", "fn"],
+    from: "python",
+    to: SHELL_TARGETS,
+    expectedStdout: "A\nB\nC\n",
+    source: `def grade(n: int) -> str:
+    if n >= 90:
+        return "A"
+    elif n >= 50:
+        return "B"
+    else:
+        return "C"
+print(grade(95))
+print(grade(50))
+print(grade(10))
+`,
+  },
+  {
     name: "match-label",
     tags: ["match", "fn"],
     from: "python",

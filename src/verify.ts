@@ -40,7 +40,7 @@ export type CompileResult = {
   reason: string;
   durationMs: number;
   /** true when the checker itself executed the code (no parse-only mode:
-   *  expect, jq, most esoteric interpreters, elixir compile, perl BEGIN).
+   *  jq, most esoteric interpreters, elixir compile, perl BEGIN).
    *  A "failed" from such a checker may be a runtime failure, not a
    *  syntax/compile error — analytics must not read it as the latter.
    *  false when the checker only parsed/compiled, or never ran. */
@@ -1456,7 +1456,23 @@ const SPECS: Record<string, LangSpec> = {
   emojicode: compiledSpec("main.emojic", [chk("emojicodec", "compile", (f, dir) => ["emojicodec", f, "-o", join(dir, "app")])], "emojicodec", (f, dir) => ["emojicodec", f, "-o", join(dir, "app")], script, "top-level"),
   erb: checkOnly("main.erb", [chk("erb", "syntax", (f) => ["erb", "-x", "-T", "-", f], "erb -x emits Ruby; the generated Ruby is not itself checked")], "template; needs a host app to render with data"),
   "event-b": checkOnly("Slop.bum", [chk("probcli", "typecheck", (f) => ["probcli", f], "ProB checks Event-B machines")], "proof language; no program entry to run"),
-  expect: interpSpec("main.exp", [chk("expect", "syntax", (f) => ["expect", f], "expect has no parse-only mode; top-level code executes")], "expect", (f) => ["expect", f]),
+  // expect/Tcl checker is parse-only (megacook10): running the file as the
+  // "check" executed top-level code, so a runtime crash (arrays-while:
+  // foreach over a braced list) was mislabelled compile-failed. The wrapper
+  // reads the file, rejects incomplete scripts (unbalanced braces/quotes/
+  // brackets via `info complete`), and bytecode-compiles the top-level
+  // script via ::tcl::unsupported::disassemble when present — neither
+  // executes it. Honest limits: proc bodies compile lazily in Tcl, so
+  // syntax inside a proc is only completeness-checked; unknown commands
+  // are not errors until run. A runtime crash now surfaces as run-failed
+  // in the differential run, where it belongs.
+  expect: interpSpec("main.exp", [chk("expect", "syntax", (f) => ["expect", "-c",
+    `set fh [open {${f.replace(/\\/g, "\\\\").replace(/[{}]/g, "\\$&")}}]; set s [read $fh]; close $fh; ` +
+    `if {![info complete $s]} { puts stderr "incomplete Tcl script (unbalanced braces/quotes/brackets)"; exit 1 }; ` +
+    `if {[llength [info commands ::tcl::unsupported::disassemble]] && ` +
+    `[catch {::tcl::unsupported::disassemble script $s} e]} { puts stderr $e; exit 1 }`],
+    "info complete + bytecode-compile of top-level script; nothing executed (proc bodies only completeness-checked)", false)],
+    "expect", (f) => ["expect", f]),
   factor: interpSpec("main.factor", [chk("factor-lang", "syntax", (f) => ["factor-lang", f], "named factor-lang because /usr/bin/factor is coreutils prime-factorisation, not the Factor VM", true)], "factor-lang", (f) => ["factor-lang", f]),
   false: interpSpec("main.false", [chk("false-interpreter", "syntax", (f) => ["false-interpreter", f], "false-interpreter interpreter executes the program (no parse-only mode); named false-interpreter because /usr/bin/false is coreutils, not FALSE")], "false-interpreter", (f) => ["false-interpreter", f]),
   flatbuffers: checkOnly("main.fbs", [chk("flatc", "compile", (f, dir) => ["flatc", "--cpp", "-o", dir, f])], "schema; nothing to execute"),
@@ -1942,9 +1958,10 @@ export async function verifyTranslation(
   ]);
   const partial = { code, from: fromId, to: toId, report, sourceCompile, targetCompile };
 
-  // An executing checker (expect/jq/esoteric interpreters) failing is
+  // An executing checker (jq/esoteric interpreters) failing is
   // not proof the code does not parse — it may have crashed at runtime
-  // during the check (expect arrays-while: foreach over a braced list).
+  // during the check. (expect used to be one; its checker is parse-only
+  // since megacook10, so expect runtime crashes are run-failed.)
   // The status stays compile-failed (no differential run happened), but
   // the reason and executesCode flag say which kind of failure this is.
   const execCaveat = (c: CompileResult) => c.executesCode
