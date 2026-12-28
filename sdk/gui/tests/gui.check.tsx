@@ -459,7 +459,7 @@ test("app: default registry + localStorage adapter boot on wasm", async () => {
     const c = container as unknown as Element;
     await waitFor(() => c.textContent?.includes("persistence:") ?? false, "default boot");
     expect(c.textContent).toContain("persistence: localStorage");
-    expect(c.textContent).toContain("registry: 1 component · 1 instance");
+    expect(c.textContent).toContain("registry: 4 components · 1 instance");
     await click(instanceLinks(c)[0]!);
     expect(c.querySelector(".badge[data-host]")?.textContent).toContain("wasm (Rust)");
     await click(c.querySelector('[data-action="increment"]')!);
