@@ -185,7 +185,7 @@ export function tsHost(defs: ComponentDef[]): FunctionHost {
   for (const d of defs) for (const a of Object.values(d.actions) as ActionDef[]) if (a.ts) fns.set(a.rust, a.ts);
   return {
     kind: "ts",
-    capabilities: [...new Set(defs.flatMap((d) => Object.values(d.actions).flatMap((a: ActionDef) => [...(a.effects ?? [])])))],
+    capabilities: [...new Set(defs.flatMap((d) => (Object.values(d.actions) as ActionDef[]).flatMap((a) => [...(a.effects ?? [])])))],
     async call(fn, args) {
       const impl = fns.get(fn);
       if (!impl) throw new Error(`tsHost: no TS fallback for ${fn} (build the Rust artifact)`);
