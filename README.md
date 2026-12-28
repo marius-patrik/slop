@@ -9,11 +9,52 @@ refusal, never silent loss.
 
 ## Status
 
-Design / pre-build alignment. No build code yet.
-Build starts only after every ADR is explicitly approved.
+Translator engine core BUILT 2026-12-28 (Patrik order superseding ADR gate
+for this slice; rest of slop design still gated). **455 presets any->any via
+IR** (453 hand + Kotlin/Swift spec-driven) across code, markup/data/style
+(Doc IR), templates/components (Template IR), query, schema, config, build,
+shell, proof, hardware, diagram, regex, grammar, music and esoteric
+machine-model subsets. Taxonomy registry
+knows **455 formats** (`list --all`, docs/TAXONOMY.md): 0 registered-but-
+unimplemented — every known format has a subset preset; native-only
+constructs refuse T2 per-preset, never fake-translated.
+**232 framework/lib presets, 2606 ordered pair mappings** (frontend/meta/backend/orm/testing/e2e/state/css/build/mobile concept tables, docs/FRAMEWORKS.md) with alias rename maps; unmapped names stay verbatim, reported T1. T0 exact /
+T1 bridged+reported / T2 refused, never silent loss. Compile-verify +
+differential verify; missing toolchain = skipped and named (docs/VERIFY.md).
+Deepened subsets (MEGACOOK track C): IR now carries class/try/throw/new/
+generics; TS/Python/Rust/Go/Java/C#/PHP/Ruby/Kotlin/Swift lift+emit
+classes/OOP, async/await, generics, exceptions, imports (aliases/namespace),
+and canonical string/collection methods (upper/lower/trim/split/join/
+contains/append...). Presets without native support get a reported
+lowering (class -> struct + functions T1, try/throw T2) instead of
+crashing or silently dropping. Bool print canonicalises to true/false.
+Honest limit: subset
+translators, not full compilers — unsupported constructs refuse (T2)
+instead of emitting wrong code.
+
+## CLI
+
+`bun src/cli.ts --help` is normative. Subcommands: `translate` (file /
+folder / .zip / GitHub repo), `framework`, `verify`, `corpus`, `list
+[--all]`, plus the megacook modules wired in: `presets [ref]`
+(preset-registry packages for every built-in preset), `lsp-bootstrap
+<harvest.json>` (P0 draft package, proposals unconfirmed), `stitch
+<app.json>|--capabilities` (seam plan / capability matrix), `loss
+<report.json...>` (merge/compose/explain/budget), `verify-tiers`
+(V0..V4 evidence, stub tiers never pass), `eject <dir> --out <dir>` /
+`eject --check <dir>` (standalone project), `params <manifest.json>
+--src <dir>` (dead-parameter report), `schema-hash <value.json>`,
+`incremental --to <lang> <dir> --out <dir> [--cache <file>]`, and
+`file --to <lang> <file>` (single-file API with diagnostics). Exit
+codes: 0 ok · 1 usage/IO · 2 refused/invalid/dead/mismatch · verify
+3 failed / 4 skipped-or-incomplete. Library entry `src/index.ts`
+re-exports every module; name collisions are aliased there
+(`Diagnostic` = file-api, `PresetDiagnostic`; `ImportRef` =
+incremental, `EjectImportRef`).
 
 ## Docs
 
+- [Frameworks](docs/FRAMEWORKS.md) — 232 presets, 2606 pair mappings, concept-table derivation
 - [Alignment index](docs/slop-alignment-index.md) — index, ADR approval order, contradictions resolved
 - [PRD](docs/slop-prd.md)
 - [Contracts](docs/slop-contracts.md) — exact schemas, normative for shapes

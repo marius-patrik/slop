@@ -84,26 +84,118 @@ beat does not go live (r3 §4). Fallback recording cued (§5).
 | 8:00–8:50 | Live loop / Dockflow bridge ✂whole beat if not earned | Only at earned rung: dfnew issue→interpretation→gates→plan→sandbox→draft PR→evidence→scoped claim (pre-run, gates clicked live), **or** Dockflow panel approving a plan against real daemon (DF-302 P3 gate). Fixture panel: show `source: fixture` label and say so, ≤20 s. Neither earned: bridge slide pin→v0.291.x→successors, 20 s. | „A takhle to vypadá jako celek — každá zelená má odkaz na důkaz a rozsah." / fixture variant: „Panel zatím běží na fixture datech, je to na něm napsané; smlouva je registr, ne panel." |
 | 8:50–10:00 | Limits + roadmap + close | Limitations slide (§4, verbatim short form); metrics one-pager (§3) left on screen for Q&A | „Co není dokázané: …" (§4). Close: „Práce tvrdila: stav a kontrola patří mimo kontext modelu. Chyba #2718 ukázala, že to nestačí — i tvrzení o stavu musí být vázané na důkaz. To je to, co nástupci přidávají." |
 
-## 2. Cut orders (pre-agreed, rehearsal cuts from here, never ad hoc)
+## 2. Retime + cut orders (r6 retime, 2026-12-28 — supersedes r4 §2 and the §0 "cuttable to 5:00" line)
 
-**10:00 → 7:00**, in order: (1) eject live-build → recorded clip;
-(2) translation traces → loss report only; (3) dead-knob 002 → 001
-only; (4) fleet beat 3:40–4:20 → one sentence; (5) live-loop/Dockflow
-beat → bridge slide 20 s; (6) limits 70 s → 45 s (never zero).
-**Never cut:** 0:50–3:40 (#2718 + negative test) and 4:20–6:00
-(surfaces agree). They are the thesis; everything else is support.
+> History note (preserved, not deleted): r4 claimed this arc was
+> "built for 10:00, cuttable to 7:00 and to 5:00", with a 7:00→5:00
+> cut order keeping lie → negative test → Counter parity → limits.
+> Adversarial r5 track C showed that 5:00 variant arithmetically
+> impossible without cutting a never-cut beat or the limits floor.
+> That claim is **withdrawn** below; the r4 text elsewhere (§0, §8.2)
+> is superseded by this section until those lines are edited by
+> their owner lane. PRD §11.1's separate ~16 min arc (1+2+1+3+2+5+2)
+> is likewise superseded by this one arc; PRD must be replaced by a
+> reference to here (noted in `dfnew-r6-schedule-fix-report.md` —
+> this lane does not edit the PRD).
 
-**7:00 → 5:00** (if slot shrinks): drop translation beat to one
-sentence + loss-report screenshot; drop fleet entirely; eject =
-screenshot; keep lie → negative test → Counter parity/refusals →
-limits. If even that doesn't fit, demo becomes recorded (§5) +
-live negative test only — the single strongest beat.
+### 2.1 Tiers (consistent with `slop-only-fallback-arc-r6-2026-12-28.md`)
+
+- **Tier A — combined** (this file §1): dfnew negative test (P0) +
+  slop Counter L2 both rehearsal-measured. Real lengths: **10:00
+  and 7:00 only. No 5:00 Tier A exists.**
+- **Tier B — slop-only fallback** (fallback file §2): factory beat
+  absent/unmeasured at scope lock. Real lengths: **10:00 and 7:00
+  only** (its §3 5:00 line is subject to the same arithmetic —
+  see §2.3; fallback file needs the same withdrawal by its owner).
+- **Tier C — paper-only** (fallback file §6): neither beat demoable
+  at lock. Real lengths: **10:00 / 7:00 / 5:00** (§2.4).
+- No DF-only arc is pre-written yet: if slop slips but dfnew P0
+  lands, that is an unwritten variant — residual, not a tier.
+  Choosing a tier at scope lock is a Patrik tap; tier wording
+  narrows same commit, never upgrades on rehearsal optimism.
+- All beat durations below are **budget allocations from the §1
+  master timings, not measurements**. A beat that runs longer in
+  rehearsal eats support beats in cut order; it never eats
+  never-cut beats or the 45 s limits floor. Unmeasured beat does
+  not go live (r4 rule, unchanged).
+
+### 2.2 Tier A arithmetic
+
+Master 10:00 sums exactly: thesis/authorship 50 + lie 80 +
+negative test 90 + fleet 40 + Counter 100 + translation 70 +
+dead-knob/eject 50 + live-loop/bridge 50 + limits 70 = 600 s.
+
+**Tier A 7:00 (420 s), explicit cut list** — never-cut beats stay
+at master duration; support beats get only what is left:
+thesis/authorship 50 + lie 80 + negative test 90 + Counter 100 +
+limits floor 45 = 365 s, leaving **55 s total** for everything
+else, allocated: translation loss-report only 25 + fleet one
+sentence 15 + bridge slide 15. Cut entirely at 7:00: dead-knob/
+eject live, live-loop/Dockflow beat beyond the bridge sentence,
+translation traces, fleet report beyond one sentence. If rehearsal
+shows any never-cut beat over master duration, the 55 s shrinks
+first; below 0 s of support, 7:00 Tier A is also withdrawn rather
+than compressed by assertion.
+
+**Tier A 5:00: impossible, withdrawn.** Never-cut (lie 80 +
+negative test 90 + Counter 100 = 270 s) + thesis/authorship/
+rung declaration 50 + limits floor 45 = **365 s > 300 s**, before
+any fleet/translation/eject/bridge narration. No cut order fixes
+this without cutting a never-cut beat or the limits — the two
+things this arc forbids.
+
+### 2.3 Tier B arithmetic (slop-only)
+
+Master 10:00 (fallback §2) sums: thesis/scope 50 + lie 80 +
+refusal kinds 70 + Counter 100 + translation 80 + dead-knob/eject
+60 + bridge 40 + limits/metrics 120 = 600 s.
+**Tier B 7:00 (420 s):** thesis 50 + lie 80 + refusals 70 +
+Counter 100 + limits 60 = 360 s, leaving 60 s: translation
+loss-only 30 + eject screenshot 15 + bridge one sentence 15.
+**Tier B 5:00: also impossible as a full arc** — thesis 50 + lie
+80 + refusals 70 + Counter 100 + limits floor 45 = 345 s > 300 s.
+Fallback §3's 7:00→5:00 line must be withdrawn by its owner lane;
+until then this section governs.
+
+### 2.4 Tier C 5:00 (the only honest 5:00) + emergency excerpt
+
+Tier C 5:00 (300 s, no live demo): thesis/pin/authorship 40 +
+#2718 records 70 + old-DF metrics (window+n aloud) 80 + design
+response labelled design 60 + limits 50 = 300 s. Tier C 7:00/
+10:00 scale per fallback §6.
+If the verified slot is truly 5:00 and a live beat is required,
+the only honest shape is a **degraded excerpt, not Tier A/B**:
+thesis 30 + lie 60 + one live beat (negative test *or* Counter
+refusal) 90 + recorded excerpt 60 + limits 45 + close 15 = 300 s,
+with the dropped never-cut beat named on screen. That requires a
+Patrik tap formally waiving the never-cut set for that slot;
+without the tap, Tier C 5:00 is the 5-minute arc.
+
+### 2.5 Per-beat phase map (lock decision names phase per beat)
+
+| Beat | Needs | If absent at lock |
+|---|---|---|
+| Lie #2718 | records only | always available |
+| Negative test | dfnew P0 | Tier A impossible → B/C |
+| Fleet n/N | dfnew **P3** (not P1/P2) | fixture-labelled variant or cut; at <P3 fleet is absent, not "small" |
+| Counter parity/refusals | slop L2 (declared rung) | Tier A/B impossible → C |
+| Translation/eject | slop L2 | screenshot/loss-report only, labelled |
+| Live loop | dfnew P2 | bridge slide |
+| Dockflow panel | DF-302 P3 + Percy | ≤20 s labelled fixture bridge or cut |
+
+Scope lock is therefore **not** "when P2 must be demoable": it is
+the date each beat's phase/rung is declared earned, fixture, or
+cut, and the tier is tapped. Defense date/format/slot remain
+unverified (CERMAT/school) — every length above is conditional on
+that verification; quality-first does not move CERMAT.
 
 **Failure mid-demo:** one retry, max 20 s, narrated honestly
 („tohle mělo projít, neprošlo — přepínám na záznam z generálky,
 datum a SHA jsou na něm"). Second failure → recording for remaining
 beats. Never debug live, never re-run-until-green, never narrate a
-result not on screen.
+result not on screen. Recording spec must include the partial-
+recording variant (beats that never succeeded live are absent from
+the recording and named so) — lock day must not pressure staging.
 
 ---
 

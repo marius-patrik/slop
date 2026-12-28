@@ -1,0 +1,1 @@
+{"compilerOptions":{"module":"ESNext","moduleResolution":"bundler","noUncheckedIndexedAccess":false,"skipLibCheck":true,"strict":true,"target":"ES2022","types":["bun-types"]},"include":["src","tests"]}

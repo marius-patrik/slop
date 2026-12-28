@@ -1,0 +1,140 @@
+// slop IR — language-neutral module. Every preset lifts to this, emits from this.
+// A->B is lift(A) then emit(B): 2N adapters, never N^2.
+//
+// Canonical desugars (core parse.ts produces these; emitters need no
+// special cases, and no construct is silently reinterpreted):
+// - regex literal /pat/flags  ->  new RegExp("pat", "flags")
+// - optional chain a?.b.c / o?.f() / f?.() / a?.[i]
+//     -> ternary guard (a != null ? a.b.c : null); a trailing optional
+//        member a?.b stays member{optional} for emitters to guard
+// - TS `x as T`, `x satisfies T`, `x!`  ->  x (erased at runtime)
+// - adjacent string literals "a" "b" (Python/C/Ruby)  ->  one literal
+// - slice xs[a:b:c]  ->  slice(xs, a|null, b|null, c?) call (see Expr)
+// - spread ...x / *x / **x  ->  __spread(x) call / __spread map entry
+// - nested fn declaration (def/function inside a body)  ->  expr statement
+//     holding a named lambda; emitters bind the name (let/def). A named
+//     lambda in value position keeps `name` for recursion where the
+//     target supports it.
+// - nested class/interface/enum declaration  ->  expr statement holding a
+//     canonical marker call (like __spread):
+//       __class(name, extends|"", {method: lambda, "static:m": lambda},
+//               {field: init|null})
+//       __interface(name, extends|"", {field: "type text"|null},
+//                   {method: lambda /* signature, empty body */})
+//       __enum(name, {Variant: valueExpr|null /* null = auto */})
+//     stmtsStr renders these as declarations; lowerModule converts them
+//     to Decl for presets without native class/interface/enum. Presets
+//     with their own statement emitter must handle the markers or the
+//     call leaks verbatim (known: php/ruby/rust statement emitters).
+// - `using x = e` / `await using x = e` (TS)  ->  expr statement holding
+//     __using("x", e) / __awaitUsing("x", e); emitters bind x and wrap
+//     the REST of the block in try/finally dispose (close() canonical,
+//     StmtOpts.dispose overrides). Same leak caveat as above.
+
+export type Span = { start: number; end: number; line: number };
+
+export type Type =
+  | { kind: "int" } | { kind: "float" } | { kind: "bool" }
+  | { kind: "string" } | { kind: "void" } | { kind: "any" }
+  | { kind: "array"; of: Type }
+  | { kind: "map"; key: Type; value: Type }
+  | { kind: "option"; of: Type }
+  | { kind: "named"; name: string; args?: Type[] }
+  | { kind: "fn"; params: Type[]; ret: Type };
+
+export const T = {
+  int: { kind: "int" } as Type, float: { kind: "float" } as Type,
+  bool: { kind: "bool" } as Type, string: { kind: "string" } as Type,
+  void: { kind: "void" } as Type, any: { kind: "any" } as Type,
+  array: (of: Type): Type => ({ kind: "array", of }),
+  map: (key: Type, value: Type): Type => ({ kind: "map", key, value }),
+  option: (of: Type): Type => ({ kind: "option", of }),
+  named: (name: string, args?: Type[]): Type => ({ kind: "named", name, args }),
+};
+
+export type Expr =
+  | { kind: "int"; value: number; span?: Span }
+  | { kind: "float"; value: number; span?: Span }
+  | { kind: "bool"; value: boolean; span?: Span }
+  | { kind: "string"; value: string; span?: Span }
+  | { kind: "interp"; parts: (string | Expr)[]; span?: Span } // f-string / template / format!
+  | { kind: "null"; span?: Span }
+  | { kind: "name"; name: string; span?: Span }
+  | { kind: "array"; items: Expr[]; span?: Span }
+  | { kind: "map"; entries: { key: Expr; value: Expr }[]; span?: Span }
+  | { kind: "binary"; op: string; left: Expr; right: Expr; span?: Span } // incl. "??" null-coalesce (NOT ||: 0/""/false survive)
+  | { kind: "unary"; op: string; expr: Expr; span?: Span }
+  | { kind: "ternary"; cond: Expr; then: Expr; else: Expr; span?: Span } // c ? a : b / a if c else b / if-expr
+  | { kind: "call"; callee: Expr; args: Expr[]; typeArgs?: Type[]; span?: Span }
+  // canonical calls: slice(obj, from|null, to|null, step?) = obj[from:to];
+  // __spread(x) as array item / call arg / map value = ...x / *x / **x
+  | { kind: "member"; object: Expr; name: string; optional?: boolean; span?: Span } // optional: ?. / &. / ?->
+  | { kind: "index"; object: Expr; index: Expr; span?: Span }
+  | { kind: "lambda"; params: Param[]; ret?: Type; body: Expr | Stmt[]; async?: boolean; name?: string; span?: Span }
+  | { kind: "await"; expr: Expr; span?: Span }
+  | { kind: "new"; callee: Expr; args: Expr[]; typeArgs?: Type[]; fields?: string[]; span?: Span } // new X<T>(...) / struct literal P{x:1} (fields parallel to args)
+  | { kind: "native"; source: string; lang: string; span?: Span }; // T2, stays home
+
+export type Stmt =
+  | { kind: "let"; name: string; type?: Type; mutable: boolean; init?: Expr; span?: Span }
+  | { kind: "assign"; target: Expr; op: string; value: Expr; span?: Span } // op: = += -= *= /=
+  | { kind: "return"; value?: Expr; span?: Span }
+  | { kind: "expr"; expr: Expr; span?: Span }
+  | { kind: "if"; cond: Expr; then: Stmt[]; else?: Stmt[]; span?: Span }
+  | { kind: "while"; cond: Expr; body: Stmt[]; span?: Span }
+  | { kind: "forRange"; name: string; from: Expr; to: Expr; inclusive?: boolean; body: Stmt[]; span?: Span }
+  | { kind: "forEach"; name: string; keyName?: string; keyKind?: "index" | "key"; iter: Expr; body: Stmt[]; async?: boolean; span?: Span } // keyName: range i,v / foreach k=>v / items(); async: for await / async for
+  | { kind: "forC"; init?: Stmt; cond?: Expr; step?: Stmt; body: Stmt[]; span?: Span }
+  // catches: multiple typed handlers (Python except A / except B, Java
+  // multi-catch). When present, catchName/catchType/catchBody mirror the
+  // FIRST handler so legacy emitters render at least that one; emitters
+  // that understand `catches` render all and ignore the mirror.
+  | { kind: "try"; body: Stmt[]; catchName?: string; catchType?: string; catchBody?: Stmt[]; catches?: { name?: string; type?: string; body: Stmt[] }[]; finallyBody?: Stmt[]; span?: Span }
+  | { kind: "throw"; value?: Expr; span?: Span }
+  | { kind: "break"; span?: Span }
+  | { kind: "continue"; span?: Span }
+  | { kind: "comment"; text: string; span?: Span }
+  | { kind: "native"; source: string; lang: string; span?: Span };
+
+export type Param = { name: string; type?: Type; default?: Expr; optional?: boolean; variadic?: boolean };
+
+export type Method = {
+  name: string; params: Param[]; ret?: Type; body: Stmt[];
+  async?: boolean; static?: boolean; isConstructor?: boolean; typeParams?: string[];
+};
+
+export type { DocBlock, DocData, DocInline, DocListItem } from "./doc-ir";
+export type { TplFilter, TplNode } from "./template-ir";
+
+export type Decl =
+  | { kind: "fn"; name: string; params: Param[]; ret?: Type; body: Stmt[]; async?: boolean; exported?: boolean; typeParams?: string[]; static?: boolean; span?: Span }
+  | { kind: "class"; name: string; fields: { name: string; type?: Type; init?: Expr }[]; methods: Method[]; extends?: string; typeParams?: string[]; exported?: boolean; span?: Span }
+  | { kind: "struct"; name: string; fields: { name: string; type?: Type }[]; exported?: boolean; span?: Span }
+  | { kind: "enum"; name: string; variants: string[]; exported?: boolean; span?: Span }
+  | { kind: "const"; name: string; type?: Type; value: Expr; exported?: boolean; span?: Span }
+  | { kind: "import"; source: string; names?: string[]; alias?: string; namespace?: boolean; aliases?: Record<string, string>; span?: Span }
+  | { kind: "alias"; name: string; type: Type; span?: Span }
+  | { kind: "comment"; text: string; span?: Span }
+  | { kind: "doc"; blocks: import("./doc-ir").DocBlock[]; span?: Span }
+  | { kind: "template"; nodes: import("./template-ir").TplNode[]; span?: Span }
+  | { kind: "native"; source: string; lang: string; span?: Span };
+
+export type Module = { name?: string; decls: Decl[] };
+
+/** Canonical JSON (sorted keys) — hash-equal IR across lift/emit round-trips. */
+export function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o).filter((k) => o[k] !== undefined && k !== "span").sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v) ?? "null";
+}
+
+export function irHash(m: Module): string {
+  let h = 0x811c9dc5;
+  const s = canonical(m);
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
