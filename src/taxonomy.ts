@@ -372,6 +372,7 @@ export const TAXONOMY: TaxonomyEntry[] = [
   // ---- templates / component formats (src/langs/templates.ts) ----
   impl(["astro", "Astro", "template", "component", ["astro"]], "lang/astro"),
   impl(["blade", "Blade", "template", "web", []], "lang/blade"),
+  // ---- templates / component formats (registered) ----
   impl(["ejs", "EJS", "template", "web", ["ejs"]], "lang/ejs"),
   impl(["erb", "ERB", "template", "web", ["erb"]], "lang/erb"),
   impl(["freemarker", "FreeMarker", "template", "web", ["ftl"]], "lang/freemarker"),
@@ -443,6 +444,9 @@ export const TAXONOMY: TaxonomyEntry[] = [
   impl(["t-sql", "Transact-SQL", "query", "procedural-sql", ["sql"], ["tsql"]], "lang/t-sql"),
   impl(["xpath", "XPath", "query", "xml-path", []], "lang/xpath"),
   impl(["xquery", "XQuery", "query", "xml", ["xq", "xquery"]], "lang/xquery"),
+  // ---- query languages (registered; SQL above) ----
+  impl(["mongodb-aggregation", "MongoDB Aggregation", "query", "document-pipeline", [], ["mongo", "mongodb", "mongo-agg", "mongodb aggregation"]], "lang/mongodb-aggregation"),
+  impl(["elasticsearch-dsl", "Elasticsearch Query DSL", "query", "search-dsl", [], ["elastic", "elasticsearch", "es-dsl", "elasticsearch dsl"]], "lang/elasticsearch-dsl"),
 
   // ---- config / policy (registered) ----
   reg(["ansible", "Ansible YAML", "config", "declarative/automation", []]),
@@ -574,11 +578,7 @@ export const TAXONOMY: TaxonomyEntry[] = [
     "a multi-stack model: Kipple has 27 named stacks (a-z + @) with push/pop between them and stack-arithmetic; needs named-stack IR (the shared single-stack IR cannot express it) before a subset"),
   impl(["lazy-k", "Lazy K", "esoteric", "combinatory", ["lazy"]], "lang/lazy-k"),
   impl(["lolcode", "LOLCODE", "esoteric", "imperative", ["lol"]], "lang/lolcode"),
-  reg(["malbolge", "Malbolge", "esoteric", "self-modifying", ["mal"]],
-    "a self-modifying ternary machine model: Malbolge encrypts each instruction after execution and operates on ternary words; no honest subset exists short of lifting the full VM state (a/c/d registers + memory) to IR — that VM lift is the preset to build"),
   impl(["ook", "Ook!", "esoteric", "tape", ["ook"], ["ook!"]], "lang/ook"),
-  reg(["piet", "Piet", "esoteric", "2d-stack", ["piet", "ppm"]],
-    "an image-input model: Piet source is a bitmap (codels/colors), not text — lift(source: string) cannot honestly accept it; needs a PPM/PNG decoding front-end plus color-transition op lifting to stack IR"),
   reg(["pyth", "Pyth", "esoteric", "imperative/golfing", ["pyth"]],
     "a prefix-expression model: Pyth is implicit-input prefix notation with arity-driven parsing and a large builtin set; needs arity tables and implicit-variable (Q/z) semantics in IR before a subset"),
   impl(["rockstar", "Rockstar", "esoteric", "imperative", ["rock"]], "lang/rockstar"),
@@ -620,6 +620,8 @@ export const TAXONOMY: TaxonomyEntry[] = [
       "translation. Needs byte-level lift/emit in the preset contract, " +
       "note/track model, semantics block, tests" },
   // ---- esoteric / golfing (registered) ----
+  impl(["malbolge", "Malbolge", "esoteric", "self-modifying", ["mal"]], "lang/malbolge"),
+  impl(["piet", "Piet", "esoteric", "2d-stack", ["piet", "ppm"]], "lang/piet"),
 ];
 
 /** Normalize a query/key: case, spacing, -/_ and a leading dot never matter. */

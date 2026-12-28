@@ -25,6 +25,13 @@ import "./markup";
 import "./functional";
 import "./hardware";
 import "./misc";
+// Megacook A (#30) parallel templates/query/esoteric: imported first so
+// mainline implementations win duplicates (atomic replacement, recorded in
+// presetReplacements); only its new presets survive registration
+// (mongodb-aggregation, elasticsearch-dsl, malbolge, piet).
+import "./megacook-templates";
+import "./megacook-query";
+import "./megacook-esoteric";
 import "./esoteric";
 import "./query";
 import "./formats";
