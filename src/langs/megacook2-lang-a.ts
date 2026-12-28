@@ -3957,7 +3957,7 @@ export const applescript = kwPreset({
   forRange: /^repeat\s+with\s+([A-Za-z_]\w*)\s+from\s+(.+?)\s+to\s+(.+)$/i,
   forEach: /^repeat\s+with\s+([A-Za-z_]\w*)\s+in\s+(.+)$/i,
   forEnd: /^end\s+repeat$/i,
-  printRe: /^log\s+(.+)$/i,
+  printRe: /^(?:log|display\s+(?:dialog|alert)|say)\s+(.+)$/i,
   returnRe: /^return(?:\s+(.+))?$/i,
   letRe: /^set\s+([A-Za-z_]\w*)\s+to\s+(.+)$/i,
   assignRe: /^set\s+([A-Za-z_]\w*)\s+to\s+(.+)$/i,
@@ -3980,7 +3980,7 @@ export const applescript = kwPreset({
   comment: "--",
   scans: [
     [/\btell\s+application\b/, "tell", "tell application automation is native-only"],
-    [/\bdisplay\s+dialog\b|\bdisplay\s+alert\b/, "dialog", "dialogs are native UI"],
+    [/\bdisplay\s+dialog\b[^"\n]*\bbuttons\b/, "dialog-buttons", "dialog buttons/choices are native UI"],
     [/\bdo\s+shell\s+script\b/, "shell", "do shell script is native-only"],
     [/\bproperty\b/, "property", "script properties are outside the subset"],
   ],
@@ -3990,7 +3990,9 @@ export const basic = kwPreset({
   id: "basic", name: "BASIC", extensions: ["bas"],
   semantics: sem({ intOverflow: "panic", division: "float", truthiness: "c-like",
     null: "none", string: "bytes", async: "none", memory: "gc" }),
-  stripLine: (l) => l.replace(/'.*$/, "").replace(/^\s*REM\b.*$/i, ""),
+  // numbered lines: the number is a label; GOTO to it stays T2 (scan)
+  stripLine: (l) => l.replace(/^\s*\d+\s+/, "")
+    .replace(/'.*$/, "").replace(/^\s*REM\b.*$/i, ""),
   exprFix: kwExprFix({ amp: true, eq: true }),
   trueLit: "-1", falseLit: "0", nullLit: "0", concatAmp: true,
   fnStart: /^(?:FUNCTION|SUB)\s+([A-Za-z_]\w*[$%!#]?)\s*\(([^)]*)\)$/i,
@@ -4003,7 +4005,7 @@ export const basic = kwPreset({
   forEach: /^FOR\s+EACH\s+([A-Za-z_]\w*)\s+IN\s+(.+)$/i,
   forEnd: /^NEXT(?:\s+[A-Za-z_]\w*)?$/i,
   printRe: /^PRINT\s+(.+)$/i,
-  returnRe: /^EXIT\s+FUNCTION$/i,
+  returnRe: /^(?:EXIT\s+FUNCTION|END)$/i,
   letRe: /^DIM\s+([A-Za-z_]\w*)(?:\s+AS\s+\w+)?$/i,
   assignRe: /^(?:LET\s+)?([A-Za-z_][\w.]*[$%!#]?)\s*=\s*(.+)$/i,
   emitFn: (d, body) => [
@@ -4029,7 +4031,6 @@ export const basic = kwPreset({
     [/\bGOTO\b|\bGOSUB\b|\bON\s+\w+\s+GOTO\b/, "goto", "GOTO/GOSUB line control is native-only"],
     [/\bPOKE\b|\bPEEK\b|\bCALL\s+ABSOLUTE\b/, "poke", "POKE/PEEK are native-only"],
     [/\bOPEN\b.+\bFOR\s+(INPUT|OUTPUT|RANDOM)\b/i, "file", "file I/O is outside the subset"],
-    [/^\s*\d+\s+\w/m, "line-number", "numbered lines are outside the subset"],
   ],
   gate: { map: false, nullLit: false },
 });

@@ -1570,7 +1570,8 @@ export const raku = bracePreset({
       .replace(/\bloop\s*\(/g, "for (")
       .replace(/\blast\s*;/g, "break;").replace(/\bnext\s*;/g, "continue;")
       .replace(/-->/g, "->")
-      .replace(/^(\s*)say\s+(.+);$/gm, "$1print($2);");
+      .replace(/(^|[;{]\s*)say\s+([^;{}]+);/gm, "$1print($2);")
+      .replace(/(^|[;{]\s*)note\s+([^;{}]+);/gm, "$1print($2);");
   },
   scans: [
     [/\bgrammar\b|\btoken\b|\brule\b/, "T2", "raku/grammar", "grammars not in subset"],
@@ -1688,6 +1689,7 @@ export const moonscript = linePreset({
   forRange: /^for\s+([A-Za-z_]\w*)\s*=\s*(.+?)\s*,\s*(.+?)(?:\s+do)?$/,
   forEach: /^for\s+([A-Za-z_]\w*)\s+in\s+(.+?)(?:\s+do)?$/, forEnd: /^end$/,
   letRe: /^local\s+([A-Za-z_]\w*)\s*(?:=\s*(.+))?$/,
+  printRe: /^print\s+(.+)$/,
   opMap: { and: "&&", or: "||", not: "!" },
   keywords: { ...kwBool, nil: { kind: "null" } },
   scans: [[/\bwith\b|\bswitch\b/, "T2", "moonscript/with-switch", "with/switch not in subset"]],
@@ -1785,7 +1787,7 @@ export const vba = linePreset({
   forRange: /^For\s+([A-Za-z_]\w*)\s*=\s*(.+?)\s+To\s+(.+)$/i,
   forEach: /^For\s+Each\s+([A-Za-z_]\w*)\s+In\s+(.+)$/i, forEnd: /^Next(?:\s+\w+)?$/i,
   letRe: /^Dim\s+([A-Za-z_]\w*)(?:\s+As\s+\w+)?(?:\s*=\s*(.+))?$/i,
-  printRe: /^Debug\.Print\s+(.+)$/i,
+  printRe: /^(?:Debug\.Print|MsgBox)\s+(.+)$/i,
   assignFix: (line) => {
     const m = line.match(/^([A-Za-z_]\w*)\s*=\s*(.+)$/);
     return null; // resolved in bodyFix (needs fn name); placeholder keeps shape
