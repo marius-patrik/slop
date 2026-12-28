@@ -289,8 +289,17 @@ export async function replayCounterexample(
 const STRONG_MODES = new Set(["typecheck", "compile"]);
 
 function compileSummary(c: CompileResult): string {
-  return `${c.lang}: ${c.status}${c.mode ? ` (${c.mode} via ${c.tool})` : ""}` +
-    `${c.executesCode ? " [checker executes top-level code]" : ""} — ${c.reason}`;
+  // An executing checker (jq/esoteric interpreters) failing may be a
+  // runtime crash during the check, not a parse failure — V0 evidence
+  // must not read as "does not parse" when the checker ran the code.
+  // (expect left this class: its checker no longer executes, so an
+  // expect V0 failure is structural and its runtime crashes land in V2.)
+  const caveat = c.executesCode && c.status === "failed"
+    ? " [executing checker — may be a runtime failure, not parse]"
+    : c.executesCode && c.status === "ok"
+      ? " [executing checker — code ran during the check]"
+      : "";
+  return `${c.lang}: ${c.status}${c.mode ? ` (${c.mode} via ${c.tool})` : ""} — ${c.reason}${caveat}`;
 }
 
 /**
