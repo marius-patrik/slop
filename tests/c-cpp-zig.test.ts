@@ -429,7 +429,8 @@ describe("C unknown length / unprintable value: T2 refusal", () => {
 describe.skipIf(!cc)("C string/array differential (compile + run)", () => {
   test("string fn/var/concat/interp/eq/len", async () => {
     const out = await compileRun(cc!, "prog.c", translate(STR_PY, "python", "c").code);
-    expect(out).toBe("hi patrik\n9\nhi a / hi b\n1\n");
+    // bool print canonicalises to true/false (never C 1/0)
+    expect(out).toBe("hi patrik\n9\nhi a / hi b\ntrue\n");
   });
   test("array param length: local, forwarded, literal, len, rebind", async () => {
     const out = await compileRun(cc!, "prog.c", translate(ARR_PY, "python", "c").code);
