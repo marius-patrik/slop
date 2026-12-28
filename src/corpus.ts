@@ -28,6 +28,9 @@ export type CorpusEntry = {
   /** target compile mode/tool actually used, when it ran */
   checkMode: string | null;
   checkTool: string | null;
+  /** wall time for this entry (shared/cached source work counts once,
+   *  on whichever entry triggered it) */
+  durationMs: number;
   result: VerifyResult;
 };
 
@@ -36,13 +39,25 @@ export type CorpusReport = {
   summary: Record<VerifyStatus, number> & { total: number };
   toolchains: ToolchainInfo[];
   durationMs: number;
+  /** jobs before sharding; entries.length is this shard's slice */
+  totalJobs: number;
+  shard: { index: number; count: number } | null;
 };
 
 export type CorpusOptions = VerifyOptions & {
   /** restrict every case to these targets (overrides case.to) */
   targets?: string[];
-  /** max cases in flight; compilers are heavy, default 4 */
+  /** max entries in flight; compilers are heavy, default 4 (measured: 8 gave no
+   *  wall win on a loaded 1.5-CPU VM and stretches per-compile latency
+   *  toward the timeout; raise it on many-core CI) */
   concurrency?: number;
+  /** run only shard `index` of `count` (0-based). Jobs are dealt
+   *  round-robin so shards balance slow targets instead of one shard
+   *  getting a whole case. Union of all shards = full corpus, disjoint.
+   *  For CI matrices / staying under a wall-clock budget per process. */
+  shard?: { index: number; count: number };
+  /** called as entries finish (done, total in this shard) */
+  onProgress?: (done: number, total: number) => void;
 };
 
 /** Presets that can execute a program (not markup/data/schema/proof/HDL).
@@ -261,6 +276,10 @@ const STATUSES: VerifyStatus[] = [
 export async function runCorpus(
   cases: CorpusCase[] = CORPUS, opts: CorpusOptions = {},
 ): Promise<CorpusReport> {
+  if (opts.shard && (!Number.isInteger(opts.shard.count) || opts.shard.count < 1
+      || !Number.isInteger(opts.shard.index)
+      || opts.shard.index < 0 || opts.shard.index >= opts.shard.count))
+    throw new Error(`invalid shard ${JSON.stringify(opts.shard)} (need 0 <= index < count)`);
   const t0 = performance.now();
   const allLangs = listPresets().map((p) => canonicalLang(p.id));
   // Keep the preset REF alongside the label: bare "v" is a verilog alias
@@ -277,17 +296,26 @@ export async function runCorpus(
       .sort((a, b) => a.to.localeCompare(b.to));
     for (const t of targets) jobs.push({ c, ...t });
   }
+  const totalJobs = jobs.length;
+  const shardJobs = opts.shard
+    ? jobs.filter((_, i) => i % opts.shard!.count === opts.shard!.index)
+    : jobs;
+  // One source cache for the whole run: each case's source compiles/runs
+  // once, not once per target (was ~90% of wall time; full corpus blew
+  // a 60s budget at concurrency 4 despite most entries never spawning).
+  const sourceCache = opts.sourceCache ?? new Map();
 
-  const entries: CorpusEntry[] = new Array(jobs.length);
-  let next = 0;
+  const entries: CorpusEntry[] = new Array(shardJobs.length);
+  let next = 0, done = 0;
   const workers = Array.from(
-    { length: Math.max(1, Math.min(opts.concurrency ?? 4, jobs.length || 1)) },
+    { length: Math.max(1, Math.min(opts.concurrency ?? 4, shardJobs.length || 1)) },
     async () => {
-      while (next < jobs.length) {
+      while (next < shardJobs.length) {
         const i = next++;
-        const { c, to, ref } = jobs[i]!;
+        const { c, to, ref } = shardJobs[i]!;
+        const entryT0 = performance.now();
         let result = await verifyTranslation(c.source, c.from, ref,
-          { ...opts, stdin: c.stdin ?? opts.stdin });
+          { ...opts, sourceCache, stdin: c.stdin ?? opts.stdin });
         // Corpus rot guard: source itself must print what the case claims.
         if (c.expectedStdout !== undefined && result.sourceOut !== undefined
             && result.sourceOut !== c.expectedStdout
@@ -301,8 +329,10 @@ export async function runCorpus(
           status: result.status, reason: result.reason,
           checkMode: result.targetCompile?.mode ?? null,
           checkTool: result.targetCompile?.tool ?? null,
+          durationMs: Math.round(performance.now() - entryT0),
           result,
         };
+        opts.onProgress?.(++done, shardJobs.length);
       }
     });
   await Promise.all(workers);
@@ -311,8 +341,141 @@ export async function runCorpus(
   for (const s of STATUSES) summary[s] = entries.filter((e) => e.status === s).length;
   return {
     entries, summary,
-    toolchains: toolchainInventory(allLangs, opts),
+    // Union, not presets-only: spec-only languages (kotlin/swift) must
+    // show in the inventory or coverage counts silently exclude them.
+    toolchains: toolchainInventory([...new Set([...allLangs, ...VERIFIABLE_LANGS])], opts),
     durationMs: Math.round(performance.now() - t0),
+    totalJobs, shard: opts.shard ?? null,
+  };
+}
+
+export type RefusalGroup = {
+  construct: string;
+  /** entries carrying this T2 construct (an entry can carry several) */
+  entries: number;
+  cases: string[];
+  /** distinct targets blocked — the leverage number: one shared-construct
+   *  fix (template/fn: 21 targets) beats 21 single-target subsets */
+  targets: number;
+  /** parse = source-side construct, emit = target-side, shared = neither
+   *  (cross-target construct), crash/no-preset = not a T2 at all */
+  side: "parse" | "emit" | "shared" | "crash" | "no-preset";
+  example: string;
+};
+
+export type CorpusAnalytics = {
+  byCase: Record<string, Record<string, number>>;
+  byTarget: Record<string, Record<string, number>>;
+  /** T2 constructs ranked by entries desc, then targets desc */
+  refusals: RefusalGroup[];
+  /** targets refused on every case they were tried on (subset emitters) */
+  fullyRefusedTargets: string[];
+  /** missing tool -> entries it blocked + targets it would unlock.
+   *  Parsed from skip reasons; "install X" is the actionable unit. */
+  skippedByTool: { tool: string; entries: number; targets: number }[];
+  /** every skipped entry classified, so skippedByTool never looks like
+   *  the whole skip story: check-only targets skip by design */
+  skippedByKind: { "check-only": number; "missing-tool": number; other: number };
+  failures: { case: string; from: string; to: string; status: VerifyStatus; reason: string }[];
+  slowest: { case: string; to: string; status: VerifyStatus; durationMs: number }[];
+  toolchains: {
+    specs: number; presetRegistered: number; specOnly: string[];
+    executable: number; checkOnly: number;
+    /** executable + preset + checker present + runner present: the only
+     *  languages a differential verdict is even possible for here */
+    differentialPossible: number;
+    checkableByMode: Record<string, number>;
+    /** checkable only via a python3 stdlib parser (syntax, not the
+     *  language's own toolchain) — present-count inflation to name */
+    pythonParserOnly: number;
+  };
+};
+
+/** Actionable breakdown of a corpus report: what to fix first (shared
+ *  refusal constructs), what to install (skipped-by-tool), what is
+ *  actually proven here (toolchain honesty), what broke (failures). */
+export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
+  const byCase: CorpusAnalytics["byCase"] = {};
+  const byTarget: CorpusAnalytics["byTarget"] = {};
+  const groups = new Map<string, RefusalGroup & { caseSet: Set<string>; targetSet: Set<string> }>();
+  const skipTools = new Map<string, { entries: number; targetSet: Set<string> }>();
+  const failures: CorpusAnalytics["failures"] = [];
+  const skippedByKind: CorpusAnalytics["skippedByKind"] =
+    { "check-only": 0, "missing-tool": 0, other: 0 };
+  const targetTried = new Map<string, number>();
+  const targetRefused = new Map<string, number>();
+
+  for (const e of report.entries) {
+    (byCase[e.case] ??= {})[e.status] = ((byCase[e.case] ?? {})[e.status] ?? 0) + 1;
+    (byTarget[e.to] ??= {})[e.status] = ((byTarget[e.to] ?? {})[e.status] ?? 0) + 1;
+    targetTried.set(e.to, (targetTried.get(e.to) ?? 0) + 1);
+    if (e.status === "mismatch" || e.status === "compile-failed" || e.status === "run-failed")
+      failures.push({ case: e.case, from: e.from, to: e.to, status: e.status, reason: e.reason });
+    if (e.status === "skipped") {
+      if (e.reason.includes("is check-only")) skippedByKind["check-only"]++;
+      else if (/\bno [\w.+-]+ on PATH/.test(e.reason)) skippedByKind["missing-tool"]++;
+      else skippedByKind.other++;
+      // "no rustc on PATH — rust not checked" / "no nu on PATH" etc.
+      for (const m of e.reason.matchAll(/\bno ([\w.+-]+) on PATH/g)) {
+        const g = skipTools.get(m[1]!) ?? { entries: 0, targetSet: new Set<string>() };
+        g.entries++; g.targetSet.add(e.to); skipTools.set(m[1]!, g);
+      }
+    }
+    if (e.status !== "refused") continue;
+    targetRefused.set(e.to, (targetRefused.get(e.to) ?? 0) + 1);
+    const t2 = e.result.report?.entries.filter((x) => x.tier === "T2") ?? [];
+    if (!t2.length) {
+      const side = e.reason.startsWith("no preset registered") ? "no-preset" : "crash";
+      const key = `${side}:${e.to}`;
+      const g = groups.get(key) ?? { construct: key, entries: 0, cases: [], targets: 0,
+        side, example: e.reason, caseSet: new Set<string>(), targetSet: new Set<string>() };
+      g.entries++; g.caseSet.add(e.case); g.targetSet.add(e.to); groups.set(key, g);
+      continue;
+    }
+    for (const construct of new Set(t2.map((x) => x.construct))) {
+      const prefix = construct.split("/")[0]!;
+      const side = prefix === e.from ? "parse" : prefix === e.to ? "emit" : "shared";
+      const g = groups.get(construct) ?? { construct, entries: 0, cases: [], targets: 0,
+        side, example: t2.find((x) => x.construct === construct)!.message,
+        caseSet: new Set<string>(), targetSet: new Set<string>() };
+      // A construct seen from both sides keeps the wider label.
+      if (g.side !== side && g.side !== "shared") g.side = "shared";
+      g.entries++; g.caseSet.add(e.case); g.targetSet.add(e.to); groups.set(construct, g);
+    }
+  }
+
+  const refusals = [...groups.values()]
+    .map(({ caseSet, targetSet, ...g }) => ({ ...g, cases: [...caseSet].sort(), targets: targetSet.size }))
+    .sort((a, b) => b.entries - a.entries || b.targets - a.targets
+      || a.construct.localeCompare(b.construct));
+
+  const tc = report.toolchains;
+  const checkableByMode: Record<string, number> = {};
+  for (const t of tc) if (t.checkMode)
+    checkableByMode[`${t.executable ? "exec" : "check-only"}/${t.checkMode}`] =
+      (checkableByMode[`${t.executable ? "exec" : "check-only"}/${t.checkMode}`] ?? 0) + 1;
+
+  return {
+    byCase, byTarget, refusals, failures, skippedByKind,
+    fullyRefusedTargets: [...targetTried.keys()]
+      .filter((t) => targetRefused.get(t) === targetTried.get(t)).sort(),
+    skippedByTool: [...skipTools.entries()]
+      .map(([tool, g]) => ({ tool, entries: g.entries, targets: g.targetSet.size }))
+      .sort((a, b) => b.entries - a.entries || a.tool.localeCompare(b.tool)),
+    slowest: [...report.entries]
+      .sort((a, b) => b.durationMs - a.durationMs).slice(0, 10)
+      .map((e) => ({ case: e.case, to: e.to, status: e.status, durationMs: e.durationMs })),
+    toolchains: {
+      specs: tc.length,
+      presetRegistered: tc.filter((t) => t.presetRegistered).length,
+      specOnly: tc.filter((t) => !t.presetRegistered).map((t) => t.lang).sort(),
+      executable: tc.filter((t) => t.executable).length,
+      checkOnly: tc.filter((t) => !t.executable).length,
+      differentialPossible: tc.filter((t) =>
+        t.executable && t.presetRegistered && t.checkMode !== null && t.runnable === true).length,
+      checkableByMode,
+      pythonParserOnly: tc.filter((t) => t.checkTool === "python3").length,
+    },
   };
 }
 
@@ -332,5 +495,14 @@ export function formatCorpusReport(report: CorpusReport): string {
     `mismatch ${s.mismatch}  compile-failed ${s["compile-failed"]}  ` +
     `run-failed ${s["run-failed"]}  refused ${s.refused}  skipped ${s.skipped}  ` +
     `(${report.durationMs}ms)`);
+  const a = analyzeCorpus(report);
+  if (a.refusals.length) {
+    lines.push("top refusals (entries / targets / side / construct):");
+    for (const r of a.refusals.slice(0, 10))
+      lines.push(`  ${r.entries}  ${r.targets} targets  ${r.side}  ${r.construct} — ${r.example.slice(0, 100)}`);
+  }
+  if (a.skippedByTool.length)
+    lines.push("skipped by missing tool: " +
+      a.skippedByTool.slice(0, 10).map((t) => `${t.tool} (${t.entries} entries)`).join(", "));
   return lines.join("\n");
 }
