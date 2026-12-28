@@ -1014,7 +1014,7 @@ function renameInNodes(nodes: TplNode[], from: string, to: Expr): TplNode[] {
         body: n.body ? renameInNodes(n.body, from, to) : undefined };
       case "while":
         return { ...n, cond: rx(n.cond), body: renameInNodes(n.body, from, to) };
-      case "block": case "macro":
+      case "block": case "macro": case "fragment":
         return { ...n, body: renameInNodes(n.body, from, to) };
       default: return n;
     }

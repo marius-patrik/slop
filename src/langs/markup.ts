@@ -3736,12 +3736,14 @@ function orgInlineCfg(losses: Losses, footnoteDefs: DocBlock[]): InlineCfg {
           const inner = src.slice(pos + 2, close);
           const sep = inner.indexOf("][");
           let href = (sep >= 0 ? inner.slice(0, sep) : inner).replace(/^file:/, "");
+          let defaultLabel = href;
           if (href.startsWith("*")) {
             losses.t1("org/heading-link",
               `heading link [[${href}]] bridged as link to #${href.slice(1)}`);
+            defaultLabel = href.slice(1);
             href = `#${href.slice(1)}`;
           }
-          const label = sep >= 0 ? inner.slice(sep + 2) : null;
+          const label = sep >= 0 ? inner.slice(sep + 2) : defaultLabel;
           if (IMAGE_EXT.test(href))
             return { nodes: [{ kind: "image", src: href, alt: label ?? "" }],
               end: close + 2 };
