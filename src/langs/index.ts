@@ -24,3 +24,4 @@ import "./proof";
 import "./markup";
 import "./functional";
 import "./hardware";
+import "./misc";

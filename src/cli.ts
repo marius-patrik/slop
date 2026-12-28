@@ -8,7 +8,7 @@
 //   bun src/cli.ts translate --to go app.zip --out app-go.zip
 //   bun src/cli.ts translate --to python owner/repo --out ./repo-py [--ref main]
 //   bun src/cli.ts framework --from express --to fastify file.ts [--allow-lossy] [--report]
-//   bun src/cli.ts list                                 # languages + frameworks + pairs
+//   bun src/cli.ts list [--all]                         # languages + frameworks + pairs; --all adds full taxonomy
 //   bun src/cli.ts verify --from python --to rust file.py [--compile-only] [--input text] [--json]
 //   bun src/cli.ts corpus [--to rust,go] [--compile-only] [--fail-on-skip] [--json]
 //
@@ -46,6 +46,10 @@ import {
   type LossReport,
   type TreeFile,
 } from "./index";
+import {
+  assertImplemented, extensionConflicts, isImplemented, listTaxonomy,
+  lookupTaxonomy, taxonomyStats,
+} from "./taxonomy";
 
 const USAGE = `slop — translate any language/framework/lib to any other via presets + IR
 T0 exact · T1 bridged (reported) · T2 refused (never silent)
@@ -56,7 +60,7 @@ Usage:
   bun src/cli.ts framework --from <fw>   --to <fw>   <file|-> [--allow-lossy] [--report]
   bun src/cli.ts verify    --from <lang> --to <lang> <file|-> [--compile-only] [--input <text>] [--json]
   bun src/cli.ts corpus    [--to <lang,lang,...>] [--compile-only] [--fail-on-skip] [--json]
-  bun src/cli.ts list
+  bun src/cli.ts list [--all]
   bun src/cli.ts --help
 
 Options:
@@ -71,12 +75,18 @@ Options:
   --input <text>  verify: stdin fed to both source and translation.
   --fail-on-skip  corpus: skipped entries (missing toolchain) also fail.
   --json          verify/corpus: machine-readable result on stdout.
+<<<<<<< HEAD
   --out <path>    project input: output dir, or .zip file. Default <name>-<to>.
                   single file: write code there instead of stdout.
   --ref <ref>     GitHub repo branch/tag (default: repo default branch).
   --include <glob> project: only matching paths translate (repeatable).
   --exclude <glob> project: matching paths ignored (repeatable).
   --no-copy       project: drop untranslated files instead of copying them.
+=======
+  --all           list: also print the full taxonomy (every known language/
+                  markup/data/query/config/hardware/proof/esoteric format,
+                  implemented|spec|registered; registered refuse, never fake).
+>>>>>>> origin/agent/slop-all-taxonomy
 
 Exit codes: 0 ok · 1 usage/IO/unknown name · 2 refused (T2 without --allow-lossy)
 verify: 0 verified/compile-ok · 3 mismatch/compile-/run-failed · 4 skipped
@@ -94,6 +104,7 @@ type Args = {
   compileOnly: boolean;
   failOnSkip: boolean;
   json: boolean;
+  all: boolean;
   input?: string;
   out?: string;
   ref?: string;
@@ -106,7 +117,11 @@ class UsageError extends Error {}
 
 function parseArgs(argv: string[]): Args {
   const args: Args = { command: "", allowLossy: false, report: false,
+<<<<<<< HEAD
     compileOnly: false, failOnSkip: false, json: false, include: [], exclude: [], noCopy: false };
+=======
+    compileOnly: false, failOnSkip: false, json: false, all: false };
+>>>>>>> origin/agent/slop-all-taxonomy
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -127,6 +142,7 @@ function parseArgs(argv: string[]): Args {
       case "--compile-only": args.compileOnly = true; break;
       case "--fail-on-skip": args.failOnSkip = true; break;
       case "--json": args.json = true; break;
+      case "--all": args.all = true; break;
       case "--input": args.input = value("--input"); break;
       case "--out": args.out = value("--out"); break;
       case "--ref": args.ref = value("--ref"); break;
@@ -165,7 +181,7 @@ function printReport(report: LossReport): void {
   console.error(JSON.stringify(report, null, 2));
 }
 
-function list(): void {
+function list(all = false): void {
   const presets = listPresets();
   const frameworks = listFrameworks();
   const base = frameworks.filter((f) => !f.id.includes("->"));
@@ -182,6 +198,20 @@ function list(): void {
   for (const f of pairs) console.log(`  ${f.name.padEnd(24)} ${f.id}`);
   console.log("\nNo pair preset? Still translates the host language, API kept verbatim, reported T1.");
   console.log("Pair whose host language has no preset yet fails as unknown language (see docs/TRANSLATOR.md).");
+  if (!all) return;
+  const stats = taxonomyStats();
+  console.log(`\nTaxonomy: ${stats.total} known formats ` +
+    `(${stats.implemented} implemented, ${stats.spec} spec, ${stats.registered} registered).`);
+  console.log("Registered = known by name, no preset yet: translation refuses T2 naming what is needed (docs/TAXONOMY.md).");
+  let category = "";
+  for (const e of listTaxonomy()) {
+    if (e.category !== category) { category = e.category; console.log(`\n  [${category}]`); }
+    const exts = e.extensions.length ? "." + e.extensions.join(" .") : "-";
+    console.log(`  ${e.status.padEnd(11)} ${e.name.padEnd(30)} ${e.id.padEnd(22)} ${exts}`);
+  }
+  const conflicts = extensionConflicts();
+  console.log(`\nExtension conflicts (${conflicts.length} shared extensions, reported not resolved):`);
+  for (const c of conflicts) console.log(`  .${c.extension.padEnd(12)} ${c.ids.join(", ")}`);
 }
 
 /** Folder / .zip / public GitHub repo input for `translate` (not framework/verify). */
@@ -271,7 +301,7 @@ async function run(argv: string[]): Promise<number> {
     return args.command === "" && argv.length > 0 ? 1 : 0;
   }
   if (args.command === "list") {
-    list();
+    list(args.all);
     return 0;
   }
   if (args.command === "corpus") {
@@ -292,9 +322,19 @@ async function run(argv: string[]): Promise<number> {
   if (!args.file)
     throw new UsageError(`${args.command} needs an input file (or "-" for stdin)`);
 
+<<<<<<< HEAD
   if (args.command === "translate" && isProjectInput(args.file))
     return runProject(args);
 
+=======
+  // Registered-but-unimplemented taxonomy entries refuse honestly (T2,
+  // naming what a preset needs) instead of "unknown language".
+  for (const named of args.command === "framework" ? [] : [args.from, args.to]) {
+    if (!named) continue;
+    const entry = lookupTaxonomy(named);
+    if (entry && !isImplemented(entry)) assertImplemented(named);
+  }
+>>>>>>> origin/agent/slop-all-taxonomy
   let from = args.from;
   if (!from) {
     if (args.command === "framework")
