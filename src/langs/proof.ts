@@ -116,8 +116,51 @@ function topIndex(s: string, sep: string): number {
   }
   return -1;
 }
+/** Named tactic vocabulary per proof language. A theorem is not just
+ * "a theorem": the report names every tactic/method it uses (all T2),
+ * so a reader can see exactly which proof machinery would have to move. */
+export const TACTICS: Record<ProofLang, string[]> = {
+  lean: ["simp_all", "simp", "omega", "induction", "cases", "rcases", "obtain", "intro",
+    "intros", "apply", "exact", "refine", "rw", "rewrite", "ring", "linarith", "nlinarith",
+    "aesop", "decide", "rfl", "constructor", "contradiction", "subst", "funext", "ext",
+    "norm_num", "positivity", "gcongr", "field_simp", "tauto", "trivial", "assumption",
+    "have", "show", "calc", "suffices", "by_cases", "match", "termination_by"],
+  coq: ["intros", "intro", "induction", "destruct", "rewrite", "reflexivity", "simpl",
+    "apply", "exact", "auto", "eauto", "lia", "ring", "field", "congruence", "inversion",
+    "subst", "unfold", "fold", "assert", "pose", "remember", "generalize", "revert",
+    "clear", "rename", "split", "left", "right", "exists", "constructor", "discriminate",
+    "injection", "now", "try", "repeat", "firstorder", "tauto", "omega", "nia", "psatz"],
+  agda: ["rewrite", "with", "absurd", "cong", "sym", "trans", "subst", "inspect",
+    "decEq", "refl", "pattern", "copattern", "sized", "irrelevant", "erased"],
+  idris: ["rewrite", "induction", "auto", "exact", "intro", "apply", "refine", "compute",
+    "decide", "absurd", "cong", "sym", "trans", "replace", "search", "Refl", "impossible"],
+  isabelle: ["simp", "auto", "blast", "arith", "induct", "rule", "erule", "drule", "frule",
+    "intro", "elim", "cases", "unfold", "metis", "meson", "fastforce", "clarsimp", "force",
+    "sledgehammer", "nitpick", "have", "show", "obtain", "proof", "qed", "using", "apply",
+    "prefer", "defer", "back", "done", "sorry"],
+  fstar: ["assert", "normalize", "norm", "trefl", "squash", "calc", "smt", "pattern",
+    "fuel", "ifuel", "z3rlimit", "admit", "get_proof", "tac", "by"],
+  dafny: ["calc", "forall", "induction", "fuel", "opaque", "reveal", "assert", "expect",
+    "assume", "invariant", "decreases", "ensures", "requires", "modifies", "reads",
+    "fresh", "unchanged", "allocated"],
+};
+export function scanTactics(lang: ProofLang, text: string, losses: Losses): string[] {
+  const clean = noStrings(text);
+  const found: string[] = [];
+  for (const t of TACTICS[lang]) {
+    // word-boundary match; tactic names are identifiers (rw, by, ...)
+    if (new RegExp(`(?<![\\w'])${t}(?![\\w'])`).test(clean)) {
+      found.push(t);
+      losses.t2(`${lang}/tactic-${t}`, `${lang} tactic/method "${t}" is proof machinery, native-only`);
+    }
+  }
+  return found;
+}
+const PROOF_CONSTRUCTS = new Set(["theorem", "tactic", "lemma", "lemma-type", "proof-def",
+  "predicate", "copredicate", "ghost", "signature-only", "postulate", "axiom"]);
 const nativeDecl = (losses: Losses, lang: ProofLang, construct: string, source: string, msg: string): Decl => {
   losses.t2(`${lang}/${construct}`, msg);
+  if (PROOF_CONSTRUCTS.has(construct)) scanTactics(lang, source, losses);
   return { kind: "native", source: trim(source), lang };
 };
 /** Proof/spec/dependent constructs that must never pass silently, wherever they appear. */
@@ -344,6 +387,58 @@ function parseExprStr(lang: ProofLang, src: string, losses: Losses): Expr {
     losses.t2(`${lang}/parse`, `unparsed expression tail: ${p.toks.slice(p.pos).map((t) => t.v).join(" ")}`);
   return e;
 }
+/** Literal/wildcard/variable match|case -> if-chain (T0 computational).
+ * Constructor patterns, guards, or-patterns: null (caller refuses T2).
+ * Forms: match x with | 0 => a | _ => b   (Lean/Coq/F* ->, Dafny case)
+ *        case x of 0 => a; _ => b        (Idris, arms ;- or newline-sep) */
+function lowerLiteralMatch(lang: ProofLang, s: string, losses: Losses): Stmt[] | null {
+  const m = trim(s).match(/^(?:match|case)\s+([\s\S]+?)\s+(?:with|of)\s+([\s\S]+)$/);
+  if (!m) return null;
+  const scrutinee = trim(m[1]!);
+  if (/\b(if|match|case|let|fun|lambda)\b/.test(noStrings(scrutinee))) return null;
+  let armsSrc = trim(m[2]!).replace(/\bend\s*$/, "");
+  const armStrs = armsSrc.includes("|")
+    ? splitTop(armsSrc, "|")
+    : armsSrc.split(/;|\n/).map(trim).filter(Boolean);
+  if (armStrs.length === 0) return null;
+  type Arm = { pat: string; body: string };
+  const arms: Arm[] = [];
+  for (const a of armStrs) {
+    const ai = Math.max(topIndex(a, "=>"), -1);
+    const ti = topIndex(a, "->");
+    const cut = ai >= 0 ? ai : ti;
+    if (cut < 0) return null;
+    const pat = trim(a.slice(0, cut)).replace(/^case\s+/, "");
+    const body = trim(a.slice(cut + 2));
+    if (!pat || !body || /\bwhen\b|\bif\b/.test(noStrings(pat))) return null;
+    if (!(/^-?\d+(\.\d+)?$/.test(pat) || /^(true|false|True|False|_)$/.test(pat) ||
+          /^"(?:\\.|[^"\\])*"$/s.test(pat) || /^[a-z_][\w']*$/.test(pat))) {
+      losses.t2(`${lang}/match-pattern`, `constructor pattern "${pat}" in match/case is native-only`);
+      return null;
+    }
+    arms.push({ pat, body });
+  }
+  const scrut = parseExprStr(lang, scrutinee, losses);
+  const build = (i: number): Stmt[] => {
+    if (i >= arms.length) {
+      losses.t2(`${lang}/match-nonexhaustive`,
+        "match/case has no wildcard/variable arm; fallthrough has no IR equivalent");
+      return [{ kind: "native", source: trim(s), lang }];
+    }
+    const { pat, body } = arms[i]!;
+    if (pat === "_") return parseBody(lang, body, losses);
+    if (/^[a-z_][\w']*$/.test(pat)) {
+      // variable pattern binds the scrutinee for the arm body
+      const stmts = parseBody(lang, body, losses);
+      return scrut.kind === "name" && scrut.name === pat ? stmts
+        : [{ kind: "let", name: pat, mutable: false, init: scrut }, ...stmts];
+    }
+    const cond: Expr = { kind: "binary", op: "==", left: scrut,
+      right: parseExprStr(lang, pat, losses) };
+    return [{ kind: "if", cond, then: parseBody(lang, body, losses), else: build(i + 1) }];
+  };
+  return build(0);
+}
 /** Pure body -> stmts: let-in chains, if-then-else, else single return. */
 function parseBody(lang: ProofLang, src: string, losses: Losses): Stmt[] {
   let s = trim(src).replace(/^\((.*)\)$/s, (m, inner) =>
@@ -379,7 +474,9 @@ function parseBody(lang: ProofLang, src: string, losses: Losses): Stmt[] {
     }
   }
   if (/^(match|case)\b/.test(s)) {
-    losses.t2(`${lang}/match`, "match/case pattern matching is native-only in this subset");
+    const lowered = lowerLiteralMatch(lang, s, losses);
+    if (lowered) return lowered;
+    losses.t2(`${lang}/match`, "match/case with constructor/guard patterns is native-only in this subset");
     return [{ kind: "native", source: trim(s), lang }];
   }
   if (/^by\b/.test(s) || /\bby\s*$/.test(s)) {
@@ -678,6 +775,7 @@ function liftLean(src: string): { module: Module; losses: Losses } {
     const ret = /^IO\b/.test(retStr) ? T.void : retStr ? parseType("lean", retStr, losses) : undefined;
     if (/\bby\b/.test(noStrings(bodyPart)) || scanProof("lean", bodyPart, losses)) {
       if (/\bby\b/.test(noStrings(bodyPart))) losses.t2("lean/tactic", "tactic proof (by ...) is native-only");
+      scanTactics("lean", block, losses);
       decls.push({ kind: "native", source: trim(block), lang: "lean" }); continue;
     }
     if (retStr && isProofType(retStr)) {
@@ -947,6 +1045,7 @@ function finishEquations(lang: "agda" | "idris", name: string, sig: string | und
   if (scanProof(lang, whole, losses) || /\bRefl\b|\brefl\b/.test(whole) ||
       (sig && (isProofType(sig) || /≡/.test(sig)))) {
     if (/\bRefl\b|\brefl\b/.test(whole)) losses.t2(`${lang}/proof-term`, "proof term (Refl/refl) is native-only");
+    scanTactics(lang, whole, losses);
     if (sig && /≡/.test(sig)) losses.t2(`${lang}/proof-type`, "equality proof type is native-only");
     return [{ kind: "native", source: (sig ? `${name} : ${sig}\n` : "") + whole, lang }];
   }
@@ -1130,6 +1229,7 @@ function liftFstar(src: string): { module: Module; losses: Losses } {
     const bodyPart = eqM ? after.slice(eqM[0].length) : eqIdx >= 0 ? after.slice(eqIdx + 3) : "";
     if (scanProof("fstar", flat, losses) || /\bLemma\b/.test(sigPart)) {
       if (/\bLemma\b/.test(sigPart)) losses.t2("fstar/lemma-type", "Lemma effect type is a proof, native-only");
+      scanTactics("fstar", block, losses);
       decls.push({ kind: "native", source: trim(block), lang: "fstar" }); continue;
     }
     const { params, rest: sigRest } = parseBinders("fstar", sigPart, losses);

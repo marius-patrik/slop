@@ -67,9 +67,9 @@ describe("query taxonomy", () => {
     expect(query.length).toBe(25); // 21 here + SQL + mongo + elastic + yq
     expect(query.every((e) => e.status === "implemented")).toBe(true);
     const s = taxonomyStats();
-    expect(s.total).toBe(452);
-    expect(s.implemented).toBe(279);
-    expect(s.registered).toBe(171);
+    expect(s.total).toBe(455);
+    expect(s.implemented).toBe(286);
+    expect(s.registered).toBe(167);
     expect(listPresets().length).toBeGreaterThanOrEqual(114);
   });
 
