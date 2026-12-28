@@ -8,7 +8,11 @@
 //   HDL        Verilog/VHDL/Chisel, shared Pratt expression parser
 //
 // IR subset everywhere: fn/struct/const, arithmetic, if/while/for, calls,
-// member/index. Hardware semantics the IR cannot hold are NEVER silent:
+// member/index, switch/match with literal arms (lowered to if/else;
+// C-family fallthrough duplicated exactly, T1; constructor patterns T2),
+// ternary (native ?: in C-family; WGSL select(false,true,cond) on emit;
+// Move/Cairo have no ternary form -> named T2 on emit).
+// Hardware semantics the IR cannot hold are NEVER silent:
 //   T1 bridged+reported: integer/float width (IR has none), address spaces
 //     (uniform/__global__/device/...), entry-point/launch attributes, stack
 //     slots, ABI registers, clocking (always/process/Reg), nonblocking <=,
@@ -34,6 +38,40 @@ function makeOnce(losses: Losses): Once {
     seen.add(construct);
     losses.add(tier, construct, message);
   };
+}
+
+/** One switch/match arm; cond null = default/wildcard arm. */
+type CaseArm = { cond: Expr | null; body: Stmt[] };
+const eqCond = (scrut: Expr, label: Expr): Expr =>
+  ({ kind: "binary", op: "==", left: scrut, right: label });
+const orConds = (conds: Expr[]): Expr =>
+  conds.reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b } as Expr));
+function caseChain(arms: CaseArm[]): Stmt[] {
+  const def = arms.find((a) => a.cond === null);
+  const rest = arms.filter((a) => a.cond !== null);
+  const build = (i: number): Stmt[] => {
+    if (i >= rest.length) return def ? def.body : [];
+    const els = build(i + 1);
+    return [{ kind: "if", cond: rest[i]!.cond!, then: rest[i]!.body,
+      else: els.length ? els : undefined }];
+  };
+  return build(0);
+}
+/** C fallthrough: arm body gains following arms until break-terminated. */
+function fallthroughArms(arms: CaseArm[]): CaseArm[] {
+  const stops = (body: Stmt[]) => {
+    const last = body[body.length - 1];
+    return last !== undefined && ["break", "return", "continue"].includes(last.kind);
+  };
+  return arms.map((arm, i) => {
+    if (stops(arm.body)) return { ...arm, body: arm.body.filter((x) => x.kind !== "break") };
+    const body = [...arm.body];
+    for (let j = i + 1; j < arms.length; j++) {
+      body.push(...arms[j]!.body.filter((x) => x.kind !== "break"));
+      if (stops(arms[j]!.body)) break;
+    }
+    return { ...arm, body };
+  });
 }
 
 /** Depth-first walk over IR-shaped objects (decls/stmts/exprs/types). */
@@ -64,6 +102,7 @@ function mapExpr(e: Expr, fn: (e: Expr) => Expr): Expr {
     case "map": out = { ...e, entries: e.entries.map((en) => ({ key: m(en.key), value: m(en.value) })) }; break;
     case "interp": out = { ...e, parts: e.parts.map((p) => (typeof p === "string" ? p : m(p))) }; break;
     case "await": out = { ...e, expr: m(e.expr) }; break;
+    case "ternary": out = { ...e, cond: m(e.cond), then: m(e.then), else: m(e.else) }; break;
     case "lambda": out = e; break;
     default: out = e;
   }
@@ -102,6 +141,11 @@ function scanEmit(module: Module, caps: Caps, losses: Losses): void {
       case "lambda":
         once("T2", `${caps.lang}/lambda`, "no closures in target hardware language");
         break;
+      case "ternary":
+        if (caps.lang === "move" || caps.lang === "cairo")
+          once("T2", `${caps.lang}/ternary`,
+            "no ternary operator in target; restructure as if/else");
+        break;
       case "await":
         once("T2", `${caps.lang}/await`, "no async/await in target hardware language");
         break;
@@ -139,6 +183,17 @@ function scanEmit(module: Module, caps: Caps, losses: Losses): void {
 /** ** -> pow() and // -> / etc. for brace-family emitters (losses pre-scanned). */
 function braceExpr(e: Expr, caps: Caps): Expr {
   return mapExpr(e, (x) => {
+    if (x.kind === "ternary") {
+      // WGSL select(falseVal, trueVal, cond); Move/Cairo: no form (T2 in
+      // scanEmit) — placeholder call, never a bare ?: they cannot parse.
+      if (caps.lang === "wgsl")
+        return { kind: "call", callee: { kind: "name", name: "select" },
+          args: [x.else, x.then, x.cond] };
+      if (caps.lang === "move" || caps.lang === "cairo")
+        return { kind: "call", callee: { kind: "name", name: "slopTernary" },
+          args: [x.cond, x.then, x.else] };
+      return x;
+    }
     if (x.kind !== "binary") return x;
     if (x.op === "**" && caps.powCall && !caps.powOp)
       return { kind: "call", callee: { kind: "name", name: "pow" }, args: [x.left, x.right] };
@@ -267,8 +322,7 @@ function liftC(source: string, cfg: CFam): { module: Module; losses: Losses } {
     const e = p.parseExpr();
     if (p.match("?")) {
       const a = parseExprC(); p.expect(":"); const b = parseExprC();
-      once("T1", `${cfg.caps.lang}/ternary`, "?: bridged to select(cond, a, b) call");
-      return { kind: "call", callee: { kind: "name", name: "select" }, args: [e, a, b] };
+      return { kind: "ternary", cond: e, then: a, else: b };
     }
     return e;
   };
@@ -454,10 +508,56 @@ function liftC(source: string, cfg: CFam): { module: Module; losses: Losses } {
       return [{ kind: t.value as "break" }];
     }
     if (t.value === "switch") {
-      p.next(); if (p.is("(")) skipBalanced("(", ")");
-      const raw = p.is("{") ? skipBalanced("{", "}") : skipToSemi();
-      once("T2", `${cfg.caps.lang}/switch`, "switch (fallthrough semantics) not lifted");
-      return [{ kind: "native", source: `switch ${raw}`, lang: cfg.caps.lang }];
+      p.next(); p.expect("(");
+      const scrut = parseExprC(); p.expect(")");
+      p.expect("{");
+      const arms: CaseArm[] = [];
+      let pending: Expr[] = [];
+      let pendingDefault = false;
+      while (!p.is("}") && !p.eof()) {
+        if (p.match(";")) continue;
+        if (p.is("case") || p.is("default")) {
+          if (p.match("default")) { p.expect(":"); pendingDefault = true; }
+          else {
+            p.next();
+            pending.push(eqCond(scrut, parseExprC()));
+            p.expect(":");
+          }
+          if (p.is("case") || p.is("default") || p.is("}")) continue;
+          const body: Stmt[] = [];
+          while (!p.is("case") && !p.is("default") && !p.is("}") && !p.eof())
+            body.push(...parseStmt());
+          arms.push({ cond: pendingDefault ? null : orConds(pending), body });
+          pending = []; pendingDefault = false;
+          continue;
+        }
+        // statement before first label: dead in C-family; keep, named T1
+        once("T1", `${cfg.caps.lang}/switch-prelude`,
+          "statements before first case label kept before the chain");
+        arms.unshift({ cond: { kind: "bool", value: true }, body: parseStmt() });
+      }
+      if (pending.length || pendingDefault)
+        arms.push({ cond: pendingDefault ? null : orConds(pending), body: [] });
+      p.expect("}");
+      once("T1", `${cfg.caps.lang}/switch`,
+        "switch lowered to if/else chain; fallthrough duplicated");
+      return caseChain(fallthroughArms(arms));
+    }
+    if (t.value === "try") {
+      // Solidity try/catch over external calls: chain semantics, T2.
+      p.next();
+      const parts: string[] = [];
+      while (!p.is("{") && !p.eof()) parts.push(p.next().value);
+      if (p.is("{")) parts.push(skipBalanced("{", "}"));
+      while (p.is("catch")) {
+        p.next();
+        if (p.peek().kind === "ident") parts.push(p.next().value);
+        if (p.is("(")) parts.push(skipBalanced("(", ")"));
+        if (p.is("{")) parts.push(skipBalanced("{", "}"));
+      }
+      once("T2", `${cfg.caps.lang}/try`,
+        "try/catch (external-call rollback semantics) has no IR equivalent");
+      return [{ kind: "native", source: `try ${parts.join(" ")}`, lang: cfg.caps.lang }];
     }
     if (t.value === "discard") {
       p.next(); p.match(";");
@@ -1196,6 +1296,63 @@ function liftR(source: string, cfg: RFam): { module: Module; losses: Losses } {
     return body;
   }
 
+  /** match scrut { pat => expr, pat => { stmts } } (Cairo/Move).
+   * Literal/wildcard/variable patterns lower; constructor patterns are
+   * a named T2 native stmt (whole match), never approximated. */
+  function parseMatchArms(): CaseArm[] {
+    p.expect("match");
+    const scrut = p.is("(") && cfg.caps.lang === "move"
+      ? (p.next(), (() => { const e = p.parseExpr(); p.expect(")"); return e; })())
+      : p.parseExpr();
+    p.expect("{");
+    const arms: CaseArm[] = [];
+    let ctorPat: string | null = null;
+    while (!p.is("}") && !p.eof()) {
+      if (p.match(",") || p.match(";")) continue;
+      if (p.is("}")) break;
+      // pattern: literal | _ | name | Ctor(..) | A::B(..) | a..=b
+      let cond: Expr | null = null;
+      let bind: string | null = null;
+      const pt = p.peek();
+      if (pt.value === "_") { p.next(); }
+      else if (pt.kind === "num" || pt.kind === "str" ||
+               ["true", "false"].includes(pt.value) || pt.value === "-") {
+        cond = eqCond(scrut, p.parseExpr());
+      } else if (pt.kind === "ident") {
+        // lookahead: :: or ( after name = constructor pattern
+        let k = p.pos;
+        while (p.toks[k]?.kind === "ident" || p.toks[k]?.value === "::") k++;
+        if (p.toks[k]?.value === "(" || k > p.pos + 1) {
+          ctorPat = pt.value;
+          while (!p.is("=>") && !p.is("}") && !p.eof()) p.next();
+        } else {
+          bind = p.ident();
+          if (/^[A-Z]/.test(bind)) { ctorPat = bind; bind = null; }
+        }
+      } else {
+        ctorPat = pt.value;
+        while (!p.is("=>") && !p.is("}") && !p.eof()) p.next();
+      }
+      p.expect("=>");
+      let body: Stmt[];
+      if (p.is("{")) body = parseBlock();
+      else body = [{ kind: "expr", expr: p.parseExpr() }];
+      if (bind && !(scrut.kind === "name" && scrut.name === bind))
+        body = [{ kind: "let", name: bind, mutable: false, init: scrut }, ...body];
+      arms.push({ cond, body });
+      p.match(",");
+    }
+    p.expect("}");
+    if (ctorPat) {
+      once("T2", `${cfg.caps.lang}/match-pattern`,
+        `constructor pattern ${ctorPat} in match is native-only in this subset`);
+      return [{ cond: null, body: [{ kind: "native",
+        source: `match { ${ctorPat} => ... }`, lang: cfg.caps.lang }] }];
+    }
+    once("T1", `${cfg.caps.lang}/match`, "match lowered to if/else chain");
+    return arms;
+  }
+
   function parseStmt(inBlock: boolean): Stmt[] {
     const t = p.peek();
     if (t.kind === "comment") { p.next(); return [{ kind: "comment", text: t.value }]; }
@@ -1212,6 +1369,17 @@ function liftR(source: string, cfg: RFam): { module: Module; losses: Losses } {
       }
       const name = p.ident();
       const type = p.match(":") ? parseType() : undefined;
+      if (p.match("=") && p.is("match")) {
+        const arms = parseMatchArms();
+        p.match(";");
+        // let-bound match: declare, then assign per arm
+        const decl: Stmt = { kind: "let", name, type, mutable: true };
+        const assignArms = arms.map((a) => ({ cond: a.cond, body: a.body.map((st) =>
+          st.kind === "expr"
+            ? { kind: "assign", target: { kind: "name", name }, op: "=", value: st.expr } as Stmt
+            : st) }));
+        return [decl, ...caseChain(assignArms)];
+      }
       const init = p.match("=") ? p.parseExpr() : undefined;
       p.match(";");
       return [{ kind: "let", name, type, mutable, init }];
@@ -1231,9 +1399,10 @@ function liftR(source: string, cfg: RFam): { module: Module; losses: Losses } {
       // tail if-expression: `if c { a } else { b }` as fn result
       if (inBlock && p.is("}") && then.length === 1 && then[0]!.kind === "expr" &&
           els?.length === 1 && els[0]!.kind === "expr") {
-        once("T1", `${cfg.caps.lang}/if-expr`, "if-expression bridged to select() call return");
-        return [{ kind: "return", value: { kind: "call", callee: { kind: "name", name: "select" },
-          args: [cond, (then[0] as { expr: Expr }).expr, (els[0] as { expr: Expr }).expr] } }];
+        once("T1", `${cfg.caps.lang}/if-expr`, "if-expression bridged to ternary return");
+        return [{ kind: "return", value: { kind: "ternary", cond,
+          then: (then[0] as { expr: Expr }).expr,
+          else: (els[0] as { expr: Expr }).expr } }];
       }
       return [{ kind: "if", cond, then, else: els }];
     }
@@ -1290,6 +1459,12 @@ function liftR(source: string, cfg: RFam): { module: Module; losses: Losses } {
     }
     if (t.value === "return") {
       p.next();
+      if (p.is("match")) {
+        const arms = parseMatchArms();
+        p.match(";");
+        return caseChain(arms.map((a) => ({ cond: a.cond, body: a.body.map((st) =>
+          st.kind === "expr" ? { kind: "return", value: st.expr } as Stmt : st) })));
+      }
       const v = p.is(";") || p.is("}") ? undefined : p.parseExpr();
       p.match(";");
       return [{ kind: "return", value: v }];
@@ -1298,13 +1473,45 @@ function liftR(source: string, cfg: RFam): { module: Module; losses: Losses } {
       p.next(); p.match(";");
       return [{ kind: t.value as "break" }];
     }
-    if (t.value === "match" || t.value === "switch") {
-      const kw = p.next().value;
-      // skip scrutinee up to block, then balanced block
-      while (!p.is("{") && !p.eof()) p.next();
-      const raw = p.is("{") ? skipBalanced("{", "}") : "";
-      once("T2", `${cfg.caps.lang}/${kw}`, `${kw} (pattern matching) not lifted`);
-      return [{ kind: "native", source: `${kw} ${raw}`, lang: cfg.caps.lang }];
+    if (t.value === "switch") {
+      // WGSL: switch scrut { case 1: { } case 2, 3: { } default: { } }
+      p.next();
+      const scrut = p.parseExpr();
+      p.expect("{");
+      const arms: CaseArm[] = [];
+      while (!p.is("}") && !p.eof()) {
+        if (p.match(";")) continue;
+        let cond: Expr | null = null;
+        if (p.match("default")) {
+          p.expect(":");
+        } else {
+          p.expect("case");
+          const conds: Expr[] = [];
+          let hasDefault = false;
+          for (;;) {
+            if (p.match("default")) hasDefault = true;
+            else conds.push(eqCond(scrut, p.parseExpr()));
+            if (!p.match(",")) break;
+          }
+          p.expect(":");
+          // `case 1, default:` = else arm (chain checks other cases first)
+          cond = hasDefault ? null : orConds(conds);
+        }
+        const body = p.is("{") ? parseBlock() : parseStmt(true);
+        arms.push({ cond, body });
+      }
+      p.expect("}");
+      once("T1", `${cfg.caps.lang}/switch`, "switch lowered to if/else chain");
+      return caseChain(arms);
+    }
+    if (t.value === "match") {
+      const arms = parseMatchArms();
+      p.match(";");
+      // tail match with expr arms = return value (Cairo/Move)
+      if (p.is("}") && arms.every((a) => a.body.length === 1 && a.body[0]!.kind === "expr"))
+        return caseChain(arms.map((a) => ({ cond: a.cond, body: a.body.map((st) =>
+          st.kind === "expr" ? { kind: "return", value: st.expr } as Stmt : st) })));
+      return caseChain(arms);
     }
     if (t.value === "abort") {
       p.next(); const e = p.parseExpr(); p.match(";");
@@ -1632,7 +1839,6 @@ export const cairo = rPreset({
     [/\b(pedersen|poseidon_hash_span|keccak_syscall)\s*\(/, "T1", "cairo/hash-builtin", "hash builtin preserved as call; field/hash semantics not in IR"],
     [/\bsyscalls::|\bstarknet::syscalls\b/, "T2", "cairo/syscall", "Starknet syscall has no IR equivalent"],
     [/^\s*(impl|trait)\s+\w+/m, "T2", "cairo/impl-trait", "impl/trait (typeclass) has no IR equivalent"],
-    [/\bmatch\s+\w+\s*\{/, "T2", "cairo/match", "match pattern matching not lifted in this subset"],
   ],
   caps: { lang: "cairo", float: false, widthNote: "IR int emitted as Cairo u64; felt252 field arithmetic/width not in IR" },
   emitTypes: { int: "u64", float: "u64", bool: "bool", void: "()", string: "felt252", any: "u64" },

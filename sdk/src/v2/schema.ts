@@ -79,9 +79,15 @@ export function validate<T>(schema: Schema<T>, value: unknown, path = ""): T {
       return validate(schema.item!, value, path) as T;
     case "nullable":
       return (value === null ? null : validate(schema.item!, value, path)) as T;
-    case "string":
+    case "string": {
       if (typeof value !== "string") throw new SchemaError(path, `expected string, got ${typeof value}`);
+      // min/max on strings = length bounds (same fields as numeric bounds)
+      if (schema.min !== undefined && value.length < schema.min)
+        throw new SchemaError(path, `length ${value.length} < min ${schema.min}`);
+      if (schema.max !== undefined && value.length > schema.max)
+        throw new SchemaError(path, `length ${value.length} > max ${schema.max}`);
       return value as T;
+    }
     case "boolean":
       if (typeof value !== "boolean") throw new SchemaError(path, `expected boolean, got ${typeof value}`);
       return value as T;
@@ -136,7 +142,12 @@ export function toJsonSchema(schema: Schema<unknown>): Record<string, unknown> {
   if (schema.description) base.description = schema.description;
   if (schema.default !== undefined) base.default = schema.default;
   switch (schema.kind) {
-    case "string": return { ...base, type: "string" };
+    case "string": {
+      const out = { ...base, type: "string" } as Record<string, unknown>;
+      if (schema.min !== undefined) out.minLength = schema.min;
+      if (schema.max !== undefined) out.maxLength = schema.max;
+      return out;
+    }
     case "boolean": return { ...base, type: "boolean" };
     case "integer":
     case "number": {

@@ -52,7 +52,7 @@ describe("m10 expect checker is parse-only", () => {
 
 describe("m10 corpus cases", () => {
   test("present, tagged, source stdout pinned and true", async () => {
-    expect(CORPUS.length).toBe(31);
+    expect(CORPUS.length).toBe(35);
     for (const name of NEW_CASES) {
       const c = corpusCase(name);
       expect(c, name).toBeTruthy();

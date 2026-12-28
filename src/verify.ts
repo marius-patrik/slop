@@ -603,7 +603,8 @@ const SPECS: Record<string, LangSpec> = {
         applies: (c) => !isPlpgsql(c),
         notApplicableReason:
           "emitted SQL is PostgreSQL plpgsql — sqlite3 cannot parse it and " +
-          "no PostgreSQL checker is wired; SQL not checked",
+          "no PostgreSQL checker is wired (psql needs a live server, so " +
+          "installing psql alone does not unlock this); SQL not checked",
         argv: (f) => ["sqlite3", "-bail", ":memory:", `.read ${f}`],
         note: "executed against an empty in-memory DB (schema-free SQL only)" },
     ],
@@ -1471,7 +1472,7 @@ const SPECS: Record<string, LangSpec> = {
     `if {![info complete $s]} { puts stderr "incomplete Tcl script (unbalanced braces/quotes/brackets)"; exit 1 }; ` +
     `if {[llength [info commands ::tcl::unsupported::disassemble]] && ` +
     `[catch {::tcl::unsupported::disassemble script $s} e]} { puts stderr $e; exit 1 }`],
-    "info complete + bytecode-compile of top-level script; nothing executed (proc bodies only completeness-checked)", false)],
+    "info complete + bytecode-compile of top-level script; top-level code is not run (proc bodies only completeness-checked)", false)],
     "expect", (f) => ["expect", f]),
   factor: interpSpec("main.factor", [chk("factor-lang", "syntax", (f) => ["factor-lang", f], "named factor-lang because /usr/bin/factor is coreutils prime-factorisation, not the Factor VM", true)], "factor-lang", (f) => ["factor-lang", f]),
   false: interpSpec("main.false", [chk("false-interpreter", "syntax", (f) => ["false-interpreter", f], "false-interpreter interpreter executes the program (no parse-only mode); named false-interpreter because /usr/bin/false is coreutils, not FALSE")], "false-interpreter", (f) => ["false-interpreter", f]),
@@ -1826,7 +1827,9 @@ export async function compileCheck(
     exitCode: null, stdout: "", stderr: "", durationMs: 0,
     executesCode: false } as const;
   if (!spec) return { ...base, status: "skipped",
-    reason: `no toolchain spec for "${lang}" (not one of: ${VERIFIABLE_LANGS.join(", ")})` };
+    reason: `no toolchain spec for "${lang}" — no checker is wired for it ` +
+      `in src/verify.ts, so installing a tool cannot unlock this; ` +
+      `${id} not checked` };
   const applicable = spec.checkers.filter((c) => c.applies?.(code) ?? true);
   if (!applicable.length) return { ...base, status: "skipped",
     reason: spec.checkers.find((c) => c.notApplicableReason)?.notApplicableReason
@@ -1877,7 +1880,9 @@ export async function runCode(
 ): Promise<RunResult> {
   const id = specId(lang);
   const spec = SPECS[id];
-  if (!spec) return skippedRun(id, `no toolchain spec for "${lang}"`);
+  if (!spec) return skippedRun(id,
+    `no toolchain spec for "${lang}" — no runner is wired for it in ` +
+    `src/verify.ts, so installing a tool cannot unlock this; ${id} not run`);
   if (spec.executable === false)
     return skippedRun(id, `not executable: ${spec.entryName}`);
   if (!spec.hasEntry(code))

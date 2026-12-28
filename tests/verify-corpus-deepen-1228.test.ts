@@ -10,7 +10,7 @@ const NEW = ["floored-mod", "neg-index", "string-join-repeat"];
 
 describe("corpus deepen cases", () => {
   test("present, tagged, source stdout pinned and true", async () => {
-    expect(CORPUS.length).toBe(31);
+    expect(CORPUS.length).toBe(35);
     for (const name of NEW) {
       const c = corpusCase(name);
       expect(c, name).toBeTruthy();
