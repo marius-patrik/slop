@@ -45,6 +45,117 @@ stay deterministic on any machine).
 | Lua | `luac -p`, else `lua` + `loadfile` | syntax | `lua` |
 | SQL | `sqlite3 -bail :memory:` (plain SQL only, see below) | syntax | `sqlite3` (plain SQL only) |
 
+## All 93 presets have a toolchain spec
+
+51 executable (differential run possible), 42 check-only
+(markup/data/schema/proof/hardware/shader/HDL, plus project-scaffold
+languages — gleam/elm/rescript/chisel/move/cairo — where a bare temp dir
+cannot run them). Check-only targets report `skipped` in differential
+mode naming the reason, never `mismatch` for not printing; compile mode
+is how they are checked. Data formats fall back to stdlib parsers
+(python3 json/tomllib/xml, ruby YAML) labelled `syntax`. Some checkers
+execute top-level code because the language has no parse-only mode
+(elixir, perl `BEGIN`, APL, MATLAB/Octave, Smalltalk, F# fsi) — noted in
+each spec's reason. Coverage is asserted in `tests/verify-all93.test.ts`:
+every preset has a spec, and with all tools forced missing every
+language reports `skipped` naming its tool.
+
+| Language | Checker tool(s) | Differential |
+|---|---|---|
+| ada | `gnatmake` | run |
+| agda | `agda` | check-only |
+| apl | `apl` | run |
+| arm64 | `clang` | check-only |
+| asciidoc | `asciidoctor` | check-only |
+| bash | `bash` | run |
+| c | `gcc` | run |
+| cairo | `cairo-compile` / `scarb` | check-only |
+| chisel | `scalac` | check-only |
+| clojure | `clj-kondo` | run |
+| cobol | `cobc` | run |
+| common-lisp | `sbcl` | run |
+| coq | `coqc` | check-only |
+| cpp | `g++` | run |
+| crystal | `crystal` | run |
+| csharp | `csc` / `mcs` / `dotnet` | run |
+| css | `stylelint` | check-only |
+| cuda | `nvcc` | run |
+| d | `dmd` / `ldc2` | run |
+| dafny | `dafny` | run |
+| dart | `dart` | run |
+| elixir | `elixirc` / `elixir` | run |
+| elm | `elm` | check-only |
+| erlang | `erlc` | run |
+| fish | `fish` | run |
+| fortran | `gfortran` | run |
+| fsharp | `dotnet` | run |
+| fstar | `fstar.exe` / `fstar` | check-only |
+| gleam | `gleam` | check-only |
+| glsl | `glslangValidator` | check-only |
+| go | `go` | run |
+| graphql | `graphql-inspector` | check-only |
+| groovy | `groovyc` | run |
+| haskell | `ghc` | run |
+| hlsl | `dxc` | check-only |
+| html | `tidy` | check-only |
+| idris2 | `idris2` | run |
+| isabelle | `isabelle` | check-only |
+| java | `javac` | run |
+| javascript | `node` / `bun` | run |
+| json | `jq` / `python3` | check-only |
+| julia | `julia` | run |
+| kotlin | `kotlinc` | run |
+| latex | `pdflatex` / `tectonic` | check-only |
+| lean4 | `lean` | run |
+| lua | `luac` / `lua` | run |
+| markdown | `pandoc` | check-only |
+| matlab | `octave-cli` / `octave` | run |
+| metal | `xcrun` | check-only |
+| move | `move` | check-only |
+| nim | `nim` | run |
+| nix | `nix-instantiate` | run |
+| objective-c | `clang` | run |
+| ocaml | `ocamlc` | run |
+| opencl | `clang` | check-only |
+| org | `pandoc` | check-only |
+| pascal | `fpc` | run |
+| perl | `perl` | run |
+| php | `php` | run |
+| powershell | `pwsh` | run |
+| prolog | `swipl` | run |
+| protobuf | `protoc` | check-only |
+| purescript | `purs` | check-only |
+| python | `python3` | run |
+| r | `Rscript` | run |
+| racket | `raco` | run |
+| reason | `refmt` | check-only |
+| rescript | `bsc` | check-only |
+| rst | `pandoc` / `rst2html` | check-only |
+| ruby | `ruby` | run |
+| rust | `rustc` | run |
+| scala | `scalac` | run |
+| scheme | `guile` | run |
+| scss | `sass` | check-only |
+| smalltalk | `gst` | run |
+| solidity | `solc` | check-only |
+| sql | `sqlite3` | run |
+| swift | `swiftc` / `swift` | run |
+| thrift | `thrift` | check-only |
+| toml | `taplo` / `python3` | check-only |
+| typescript | `tsc` / `bun` | run |
+| typst | `typst` | check-only |
+| verilog | `iverilog` / `verilator` | check-only |
+| vb | `vbnc` | run |
+| verilog | `iverilog` / `verilator` | check-only |
+| vhdl | `ghdl` | check-only |
+| wat | `wat2wasm` | check-only |
+| wgsl | `naga` | check-only |
+| wolfram | `wolframscript` | run |
+| x86_64 | `clang` | check-only |
+| xml | `xmllint` / `python3` | check-only |
+| yaml | `yq` / `ruby` | check-only |
+| zig | `zig` | run |
+
 SQL caveat: emitted SQL is PostgreSQL **plpgsql** (`CREATE OR REPLACE
 FUNCTION ... $$ ... LANGUAGE plpgsql`, `DO`/`RAISE NOTICE`). sqlite3
 cannot parse that, and there is no parse-only `psql` without a server, so
@@ -87,11 +198,20 @@ a machine that is supposed to have every toolchain).
 
 ## Corpus
 
-`CORPUS` in `src/corpus.ts`: 4 cases (add/clamp/sum, fib/classify/interp,
-arrays/while, TS gcd/strings restricted to JS — TS `number` is IR float and
-diverges on typed targets). Python cases target every registered language.
-Each case pins `expectedStdout`; if the source stops printing it, the entry
-is a mismatch, so the corpus cannot rot silently. Entries are in
+`CORPUS` in `src/corpus.ts`: 9 cases. The original 4 (add/clamp/sum,
+fib/classify/interp, arrays/while targeting every registered language;
+TS gcd/strings restricted to JS — TS `number` is IR float and diverges
+on typed targets) plus construct cases targeting the 51 executable
+languages (`EXECUTABLE_TARGETS`, derived from the verify specs):
+strings-concat, collections-dict-list, classes-counter,
+errors-try-except, async-fetch (JS source). Classes/try currently
+refuse on every target (Python parser has neither yet) — refused
+entries, not hidden; they start verifying/mismatching when the parser
+grows them. An emitter crash during translation is likewise reported
+as `refused` naming the crash instead of crashing the corpus
+(async JS -> bash stack-overflows today). Each case pins
+`expectedStdout`; if the source stops printing it, the entry is a
+mismatch, so the corpus cannot rot silently. Entries are in
 deterministic (case, target) order; concurrency defaults to 4.
 
 ## Observed on the dev VM (2026-12-28)

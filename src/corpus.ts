@@ -45,8 +45,19 @@ export type CorpusOptions = VerifyOptions & {
   concurrency?: number;
 };
 
-/** Built-in corpus. Sources are Python/TypeScript so they run anywhere bun
- *  + python3 exist; targets default to the full language matrix. */
+/** Presets that can execute a program (not markup/data/schema/proof/HDL).
+ *  Derived from the verify specs so the two never drift. */
+export const EXECUTABLE_TARGETS: string[] = toolchainInventory(
+  listPresets().map((p) => canonicalLang(p.id)),
+).filter((t) => t.executable).map((t) => t.lang);
+
+/** Built-in corpus. Sources are Python/TypeScript/JavaScript so they run
+ *  anywhere bun + python3 exist; the first cases target the full language
+ *  matrix, the construct cases (classes/async/errors/collections/strings)
+ *  target executable languages only — embedding them in a document proves
+ *  nothing. A case the parser/emitter cannot do yet reports refused /
+ *  mismatch per target: that is the corpus doing its job, not rot (each
+ *  case pins expectedStdout for the source itself). */
 export const CORPUS: CorpusCase[] = [
   {
     name: "add-clamp-sum",
@@ -145,6 +156,93 @@ export function greet(name: string): string {
 }
 console.log(gcd(48, 36));
 console.log(greet("slop"));
+`,
+  },
+  {
+    name: "strings-concat",
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "slop!\nabcd\nhello-slop\n",
+    source: `def shout(s: str) -> str:
+    return s + "!"
+
+name = "slop"
+print(shout(name))
+print("ab" + "cd")
+print("hello" + "-" + name)
+`,
+  },
+  {
+    // dict + list index/for. append()/len() are deliberately not used:
+    // they currently emit untranslated (nums.append / len(nums)) and
+    // run-fail on TS/JS — see docs/VERIFY.md. This case pins what works.
+    name: "collections-dict-list",
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "3\n26\n6\n",
+    source: `counts = {"a": 1, "b": 2}
+print(counts["a"] + counts["b"])
+nums = [5, 3, 8, 1, 9]
+total = 0
+for n in nums:
+    total += n
+print(total)
+print(nums[0] + nums[3])
+`,
+  },
+  {
+    // Classes: Python parser currently refuses class definitions (T2
+    // Python/parse) on every target — entries report refused until the
+    // parser grows classes, then this case starts verifying/mismatching
+    // for real. Source stdout pinned so the case itself cannot rot.
+    name: "classes-counter",
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "15\n16\n",
+    source: `class Counter:
+    def __init__(self, start: int):
+        self.value = start
+    def bump(self, by: int) -> int:
+        self.value += by
+        return self.value
+
+c = Counter(10)
+print(c.bump(5))
+print(c.bump(1))
+`,
+  },
+  {
+    // Errors: try/except likewise refused by the Python parser today
+    // (T2 Python/parse); same contract as classes-counter.
+    name: "errors-try-except",
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "5\n-1\n",
+    source: `def safe_div(a: int, b: int) -> int:
+    try:
+        return a // b
+    except ZeroDivisionError:
+        return -1
+
+print(safe_div(10, 2))
+print(safe_div(10, 0))
+`,
+  },
+  {
+    // Async: JS source (Python asyncio.run emission does not survive
+    // translation today). Targets executable languages; targets without
+    // async refuse or mismatch honestly.
+    name: "async-fetch",
+    from: "javascript",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "42\n",
+    source: `async function fetchDouble(n) {
+  return n * 2;
+}
+async function main() {
+  console.log(await fetchDouble(21));
+}
+main();
 `,
   },
 ];
