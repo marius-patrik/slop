@@ -1,18 +1,28 @@
 // Framework/lib translation: declarative mapping presets applied on IR.
-// A framework preset = import rewrite + call/member renames + tier per rule.
-// Unknown constructs stay as-is and are reported T1, never silently dropped.
-import type { Module } from "./ir";
+// A framework preset = import rewrite + alias rename map + call renames.
+// Alias renames apply everywhere the name can appear: import specifiers,
+// the default-import alias, bare references, member chains (called or
+// not), and named types. `calls` renames apply in callee position only
+// (e.g. res.json -> return is only valid as a call). Anything the map
+// does not cover stays verbatim and is reported T1, never silently kept.
+import type { Expr, Module } from "./ir";
 import { Losses, Refusal, type LossReport } from "./loss";
-import { renameCalls } from "./emit";
+import { flattenName } from "./emit";
 import { translate, type TranslateResult } from "./translate";
 import { getPreset } from "./preset";
+
+/** Dotted-or-plain source name -> dotted-or-plain target name. Identity
+ *  entries (useId -> useId) declare "same name in target": no rename, and
+ *  no unmapped report. */
+export type AliasMap = Record<string, string>;
 
 export type FrameworkPreset = {
   id: string;              // "fw/express"
   name: string;
   lang: string;            // host language preset name
   imports: Record<string, string>;
-  calls: Record<string, string>;   // dotted callee -> dotted callee
+  calls: Record<string, string>;   // dotted callee -> dotted callee, callee position only
+  aliases?: AliasMap;              // name/member -> name/member, every position
   notes?: Record<string, string>;  // construct -> why T1
 };
 
@@ -28,15 +38,238 @@ export function getFramework(name: string): FrameworkPreset {
 export function listFrameworks(): FrameworkPreset[] {
   return [...new Set(fw.values())].sort((a, b) => a.id.localeCompare(b.id));
 }
+function getPair(from: string, to: string): FrameworkPreset | undefined {
+  return fw.get(`fw/${getFramework(from).name.toLowerCase()}->${getFramework(to).name.toLowerCase()}`);
+}
+/** The alias rename map for an ordered pair, or undefined if no pair preset. */
+export function getAliasMap(from: string, to: string): AliasMap | undefined {
+  const pair = getPair(from, to);
+  return pair ? { ...(pair.aliases ?? {}) } : undefined;
+}
 
-function applyMap(module: Module, from: FrameworkPreset, to: FrameworkPreset, losses: Losses): Module {
-  let m = renameCalls<Module>(module, from.calls); // source calls -> neutral-ish (target names below)
-  // renameCalls with from.calls maps directly to target names in our tables (pair tables
-  // are generated per ordered pair at define time via `pair` helper below).
+export type AliasRename = { from: string; to: string; count: number };
+export type AliasResult = {
+  module: Module;
+  renames: AliasRename[];   // aggregated per from->to, identity entries excluded
+  unmapped: string[];       // imported names with no alias, kept verbatim
+  shadowed: string[];       // imported names also bound locally, references kept
+  collisions: string[];     // rename targets colliding with a top-level binding
+};
+
+const BINDING_KINDS = new Set(["fn", "struct", "enum", "const", "alias", "let", "forRange", "forEach"]);
+
+function collectBound(node: unknown, bound: Set<string>): void {
+  if (Array.isArray(node)) { for (const n of node) collectBound(n, bound); return; }
+  if (!node || typeof node !== "object") return;
+  const o = node as Record<string, unknown>;
+  if (typeof o.kind === "string" && BINDING_KINDS.has(o.kind) && typeof o.name === "string")
+    bound.add(o.name);
+  if (Array.isArray(o.params))
+    for (const p of o.params as { name?: unknown }[])
+      if (typeof p?.name === "string") bound.add(p.name);
+  for (const [k, v] of Object.entries(o)) if (k !== "params") collectBound(v, bound);
+}
+
+function chain(target: string, suffix: string[]): Expr {
+  const parts = [...target.split("."), ...suffix];
+  let e: Expr = { kind: "name", name: parts[0]! };
+  for (const p of parts.slice(1)) e = { kind: "member", object: e, name: p };
+  return e;
+}
+
+/**
+ * Apply an alias rename map to a module. Pure: input is not mutated.
+ * `calls` renames additionally apply in callee position. `imports`, when
+ * given, restricts import-specifier renaming to imports whose source is a
+ * key of it (the pair's import rewrites); other imports are untouched.
+ * A default-import alias bound to a rewritten source (import e from
+ * "express") is renamed through the source's own alias entry
+ * (express -> fastify), so user-chosen aliases follow the module.
+ * Renaming is conservative about shadowing: a name bound anywhere locally
+ * (let/const/fn/param/...) is not renamed as a bare/root reference, since
+ * the IR carries no scope info; explicit dotted entries (res.json,
+ * React.useState) still apply. Map-literal keys, declaration names,
+ * strings, comments and native blocks are never renamed.
+ */
+export function applyAliasMap(
+  module: Module, aliases: AliasMap,
+  opts: { calls?: Record<string, string>; imports?: Record<string, string> } = {},
+): AliasResult {
+  const calls = opts.calls ?? {};
+  const isRewrittenImport = (source: string) => !opts.imports || source in opts.imports;
+
+  // Dynamic entries for user-chosen default aliases of rewritten imports.
+  const effective: AliasMap = { ...aliases };
+  const imported = new Set<string>();
+  for (const d of module.decls) {
+    if (d.kind !== "import" || !isRewrittenImport(d.source)) continue;
+    for (const n of d.names ?? []) imported.add(n);
+    if (d.alias) {
+      imported.add(d.alias);
+      const viaSource = aliases[d.source];
+      if (!(d.alias in effective) && viaSource && !viaSource.includes("."))
+        effective[d.alias] = viaSource;
+    }
+  }
+  const bound = new Set<string>();
+  collectBound(module, bound);
+  const topBound = new Set(module.decls
+    .filter((d) => BINDING_KINDS.has(d.kind))
+    .map((d) => (d as { name: string }).name));
+
+  const renames = new Map<string, AliasRename>();
+  const unmapped = new Set<string>();
+  const shadowed = new Set<string>();
+  const collisions = new Set<string>();
+  const record = (from: string, to: string) => {
+    if (from === to) return;
+    const targetRoot = to.split(".")[0]!;
+    if (targetRoot !== from.split(".")[0] && topBound.has(targetRoot)) collisions.add(targetRoot);
+    const key = `${from}\0${to}`;
+    const r = renames.get(key) ?? { from, to, count: 0 };
+    r.count++; renames.set(key, r);
+  };
+
+  // Longest dotted prefix wins: React.useState before React, res.json
+  // before res. A plain (single-segment) match on a locally bound name is
+  // a shadow, not the framework API, unless the name is also imported —
+  // then it is ambiguous and reported instead of guessed.
+  function renameChain(flat: string, map: AliasMap): Expr | null {
+    const parts = flat.split(".");
+    for (let k = parts.length; k >= 1; k--) {
+      const key = parts.slice(0, k).join(".");
+      const target = map[key];
+      if (target === undefined) continue;
+      if (target === key) return null; // identity: declared same-name
+      if (k === 1 && bound.has(parts[0]!)) {
+        if (imported.has(parts[0]!)) shadowed.add(parts[0]!);
+        return null;
+      }
+      record(key, target);
+      return chain(target, parts.slice(k));
+    }
+    return null;
+  }
+
+  function renameImportName(name: string): string {
+    const target = effective[name];
+    if (target && !target.includes(".")) {
+      record(name, target);
+      if (target !== name && topBound.has(target)) collisions.add(target);
+      return target;
+    }
+    unmapped.add(name);
+    return name;
+  }
+
+  function walk(node: unknown): unknown {
+    if (Array.isArray(node)) return node.map(walk);
+    if (!node || typeof node !== "object") return node;
+    const o = node as Record<string, unknown>;
+    switch (o.kind) {
+      case "import": {
+        if (!isRewrittenImport(o.source as string))
+          return { ...o, names: Array.isArray(o.names) ? [...o.names] : o.names };
+        const out = { ...o };
+        // Dedupe after renaming: useState + useRef both -> ref is one import.
+        if (Array.isArray(o.names))
+          out.names = [...new Set((o.names as string[]).map(renameImportName))];
+        if (typeof o.alias === "string") {
+          const target = effective[o.alias];
+          if (target && !target.includes(".")) {
+            record(o.alias, target);
+            if (target !== o.alias && topBound.has(target)) collisions.add(target);
+            out.alias = target;
+          } else if (o.alias.toLowerCase() === (o.source as string).split("/").pop()!.toLowerCase()) {
+            // Conventional default name (React, express) with no alias:
+            // the target may not even have a default export. A user-chosen
+            // alias (import e from ...) is a consistent local binding and
+            // needs no report.
+            unmapped.add(o.alias);
+          }
+        }
+        return out;
+      }
+      case "name":
+        return renameChain(o.name as string, effective) ?? { ...o };
+      case "member": {
+        const flat = flattenName(o as unknown as Expr);
+        if (flat) {
+          const renamed = renameChain(flat, effective);
+          if (renamed) return renamed;
+        }
+        return { ...o, object: walk(o.object) };
+      }
+      case "call": {
+        const flat = flattenName(o.callee as Expr);
+        const renamed = flat ? renameChain(flat, { ...effective, ...calls }) : null;
+        return { ...o, callee: renamed ?? walk(o.callee), args: (o.args as unknown[]).map(walk) };
+      }
+      case "map":
+        // Keys are property names, not references: never renamed.
+        return { ...o, entries: (o.entries as { key: unknown; value: unknown }[])
+          .map((e) => ({ key: structuredClone(e.key), value: walk(e.value) })) };
+      case "named": { // named type reference
+        const target = effective[o.name as string];
+        if (target && !target.includes(".") && !bound.has(o.name as string)) {
+          record(o.name as string, target);
+          return { ...o, name: target, args: o.args ? walk(o.args) : o.args };
+        }
+        return { ...o, args: o.args ? walk(o.args) : o.args };
+      }
+      case "native": case "comment": case "string":
+        return { ...o };
+      default: {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(o)) {
+          if (k === "name" && typeof o.kind === "string" && BINDING_KINDS.has(o.kind)) out[k] = v;
+          else if (k === "params" && Array.isArray(v))
+            out[k] = v.map((p) => {
+              const param = p as Record<string, unknown>;
+              return { ...param, type: walk(param.type), default: walk(param.default) };
+            });
+          else if (k === "fields" && Array.isArray(v))
+            out[k] = v.map((f) => {
+              const field = f as Record<string, unknown>;
+              return { ...field, type: walk(field.type) };
+            });
+          else if (k === "variants") out[k] = v;
+          else out[k] = walk(v);
+        }
+        return out;
+      }
+    }
+  }
+
+  return {
+    module: walk(module) as Module,
+    renames: [...renames.values()].sort((a, b) => a.from.localeCompare(b.from)),
+    unmapped: [...unmapped].sort(),
+    shadowed: [...shadowed].sort(),
+    collisions: [...collisions].sort(),
+  };
+}
+
+function applyMap(module: Module, pair: FrameworkPreset, to: FrameworkPreset, losses: Losses): Module {
+  const result = applyAliasMap(module, pair.aliases ?? {}, {
+    calls: pair.calls,
+    // A pair with aliases but no import rewrites still renames specifiers,
+    // so imports and use sites cannot drift apart.
+    imports: Object.keys(pair.imports).length ? pair.imports : undefined,
+  });
+  for (const r of result.renames)
+    losses.t1("fw/alias", `${r.from} -> ${r.to} (${r.count} use${r.count === 1 ? "" : "s"})`);
+  for (const name of result.unmapped)
+    losses.t1("fw/alias-unmapped", `${name} has no ${to.name} alias; kept verbatim — rename by hand`);
+  for (const name of result.shadowed)
+    losses.t1("fw/alias-shadowed", `${name} is bound locally as well as imported; references kept verbatim`);
+  for (const name of result.collisions)
+    losses.t1("fw/alias-collision", `renaming to ${name} collides with a local top-level binding of the same name`);
+  const m = result.module;
   for (const d of m.decls) {
-    if (d.kind === "import" && from.imports[d.source]) {
-      losses.t1(`fw/import`, `${d.source} -> ${from.imports[d.source]}`);
-      d.source = from.imports[d.source]!;
+    if (d.kind === "import" && pair.imports[d.source]) {
+      losses.t1(`fw/import`, `${d.source} -> ${pair.imports[d.source]}`);
+      d.source = pair.imports[d.source]!;
     }
   }
   return m;
@@ -52,7 +285,7 @@ export function translateFramework(
 ): TranslateResult {
   const from = getFramework(fromFw);
   const to = getFramework(toFw);
-  const pair = fw.get(`fw/${from.name.toLowerCase()}->${to.name.toLowerCase()}`);
+  const pair = getPair(fromFw, toFw);
   const losses = new Losses();
   if (!pair) losses.t1("fw/no-pair-preset",
     `no ${from.name}->${to.name} mapping preset yet; language translated, API calls kept verbatim — add a pair preset via definePair()`);
@@ -70,12 +303,17 @@ export function translateFramework(
 }
 
 
-/** Register an ordered pair mapping. */
-export function definePair(from: string, to: string, calls: Record<string, string>, imports: Record<string, string> = {}) {
+/** Register an ordered pair mapping. `calls` renames callee position only;
+ *  `aliases` renames import specifiers, the default alias, bare/member
+ *  references and named types. */
+export function definePair(
+  from: string, to: string, calls: Record<string, string>,
+  imports: Record<string, string> = {}, aliases: AliasMap = {},
+) {
   const f = getFramework(from), t = getFramework(to);
   return defineFramework({
     id: `fw/${f.name.toLowerCase()}->${t.name.toLowerCase()}`,
-    name: `${f.name}->${t.name}`, lang: t.lang, calls, imports,
+    name: `${f.name}->${t.name}`, lang: t.lang, calls, imports, aliases,
   });
 }
 
@@ -92,26 +330,85 @@ for (const [name, lang] of [
   ["spring", "java"], ["laravel", "php"],
 ] as const) defineFramework({ id: `fw/${name}`, name, lang, imports: {}, calls: {} });
 
+/** Also match the names under a namespace root: React.useState, Vue.ref. */
+const under = (root: string, map: AliasMap): AliasMap =>
+  Object.fromEntries(Object.entries(map).map(([k, v]) => [`${root}.${k}`, v]));
+
 // HTTP servers
-definePair("express", "fastify", {}, { express: "fastify" });
-definePair("fastify", "express", {}, { fastify: "express" });
-definePair("express", "koa", { "res.json": "ctx.body", "res.send": "ctx.body" }, { express: "koa" });
-definePair("express", "fastapi", { "app.get": "app.get", "app.post": "app.post", "res.json": "return" }, { express: "fastapi" });
-definePair("flask", "fastapi", { "app.route": "app.get" }, { flask: "fastapi" });
-definePair("fastapi", "flask", {}, { fastapi: "flask" });
+definePair("express", "fastify", {}, { express: "fastify" }, { express: "fastify" });
+definePair("fastify", "express", {}, { fastify: "express" }, { fastify: "express" });
+definePair("express", "koa", {}, { express: "koa" },
+  { express: "Koa", "res.json": "ctx.body", "res.send": "ctx.body" });
+definePair("koa", "express", { "ctx.body": "res.json" }, { koa: "express" }, { Koa: "express" });
+definePair("koa", "fastify", {}, { koa: "fastify" }, { Koa: "fastify" });
+definePair("fastify", "koa", {}, { fastify: "koa" }, { fastify: "Koa" });
+definePair("express", "fastapi", { "res.json": "return" }, { express: "fastapi" }, { express: "FastAPI" });
+definePair("fastapi", "express", {}, { fastapi: "express" }, { FastAPI: "express" });
+definePair("flask", "fastapi", { "app.route": "app.get" }, { flask: "fastapi" }, { Flask: "FastAPI" });
+definePair("fastapi", "flask", {}, { fastapi: "flask" }, { FastAPI: "Flask" });
+definePair("django", "flask", {}, { "django.http": "flask" },
+  { JsonResponse: "jsonify", HttpResponse: "Response" });
+definePair("flask", "django", {}, { flask: "django.http" }, { jsonify: "JsonResponse" });
 definePair("express", "gin", { "app.get": "r.GET", "app.post": "r.POST", "app.listen": "r.Run" }, { express: "github.com/gin-gonic/gin" });
 definePair("gin", "echo", { "r.GET": "e.GET", "r.POST": "e.POST" }, { "github.com/gin-gonic/gin": "github.com/labstack/echo/v4" });
+definePair("echo", "gin", { "e.GET": "r.GET", "e.POST": "r.POST" }, { "github.com/labstack/echo/v4": "github.com/gin-gonic/gin" });
+definePair("gin", "fiber", { "r.GET": "app.Get", "r.POST": "app.Post" }, { "github.com/gin-gonic/gin": "github.com/gofiber/fiber/v2" });
+definePair("fiber", "gin", { "app.Get": "r.GET", "app.Post": "r.POST" }, { "github.com/gofiber/fiber/v2": "github.com/gin-gonic/gin" });
+definePair("echo", "fiber", { "e.GET": "app.Get", "e.POST": "app.Post" }, { "github.com/labstack/echo/v4": "github.com/gofiber/fiber/v2" });
+definePair("fiber", "echo", { "app.Get": "e.GET", "app.Post": "e.POST" }, { "github.com/gofiber/fiber/v2": "github.com/labstack/echo/v4" });
 definePair("express", "axum", { "app.get": "Router.route", "app.post": "Router.route" }, { express: "axum" });
+definePair("axum", "actix", {}, { axum: "actix_web" }, { Router: "App" });
+definePair("actix", "axum", {}, { actix_web: "axum" }, { App: "Router" });
 
-// UI
-definePair("react", "vue", { useState: "ref", useEffect: "watchEffect", useMemo: "computed", useRef: "ref" }, { react: "vue" });
-definePair("vue", "react", { ref: "useState", computed: "useMemo", watchEffect: "useEffect" }, { vue: "react" });
-definePair("react", "svelte", { useState: "state", useEffect: "effect" }, { react: "svelte" });
+// UI. Alias-level only: hook/rune/signal semantics differ per framework,
+// every rename is a T1 entry for review, not a proof of equivalence.
+const reactVue: AliasMap = {
+  useState: "ref", useRef: "ref", useEffect: "watchEffect", useMemo: "computed",
+  useContext: "inject", createElement: "h", useId: "useId", Fragment: "Fragment",
+};
+definePair("react", "vue", {}, { react: "vue" }, { ...reactVue, ...under("React", reactVue) });
+const vueReact: AliasMap = {
+  ref: "useState", computed: "useMemo", watchEffect: "useEffect", watch: "useEffect",
+  inject: "useContext", h: "createElement",
+};
+definePair("vue", "react", {}, { vue: "react" }, vueReact);
+const reactSvelte: AliasMap = {
+  useState: "state", useRef: "state", useEffect: "effect", useMemo: "derived",
+  useContext: "getContext",
+};
+definePair("react", "svelte", {}, { react: "svelte" }, { ...reactSvelte, ...under("React", reactSvelte) });
+const svelteReact: AliasMap = {
+  state: "useState", effect: "useEffect", derived: "useMemo", getContext: "useContext",
+};
+definePair("svelte", "react", {}, { svelte: "react" }, svelteReact);
+definePair("svelte", "vue", {}, { svelte: "vue" },
+  { state: "ref", effect: "watchEffect", derived: "computed", getContext: "inject" });
+definePair("vue", "svelte", {}, { vue: "svelte" },
+  { ref: "state", computed: "derived", watchEffect: "effect", inject: "getContext" });
+const reactAngular: AliasMap = {
+  useState: "signal", useMemo: "computed", useEffect: "effect", useContext: "inject",
+};
+definePair("react", "angular", {}, { react: "@angular/core" },
+  { ...reactAngular, ...under("React", reactAngular) });
+definePair("angular", "react", {}, { "@angular/core": "react" },
+  { signal: "useState", computed: "useMemo", effect: "useEffect", inject: "useContext" });
+definePair("angular", "vue", {}, { "@angular/core": "vue" },
+  { signal: "ref", computed: "computed", effect: "watchEffect", inject: "inject" });
+definePair("vue", "angular", {}, { vue: "@angular/core" },
+  { ref: "signal", computed: "computed", watchEffect: "effect", inject: "inject" });
 
 // Libs
-definePair("lodash", "underscore", {}, { lodash: "underscore" });
-definePair("underscore", "lodash", {}, { underscore: "lodash" });
-definePair("requests", "httpx", { "requests.get": "httpx.get", "requests.post": "httpx.post" }, { requests: "httpx" });
-definePair("httpx", "requests", { "httpx.get": "requests.get", "httpx.post": "requests.post" }, { httpx: "requests" });
-definePair("axios", "requests", { "axios.get": "requests.get", "axios.post": "requests.post" }, { axios: "requests" });
-definePair("requests", "axios", { "requests.get": "axios.get", "requests.post": "axios.post" }, { requests: "axios" });
+definePair("lodash", "underscore", {}, { lodash: "underscore" }, { _: "_", lodash: "underscore" });
+definePair("underscore", "lodash", {}, { underscore: "lodash" }, { _: "_", underscore: "lodash" });
+definePair("requests", "httpx", { "requests.get": "httpx.get", "requests.post": "httpx.post" },
+  { requests: "httpx" }, { requests: "httpx" });
+definePair("httpx", "requests", { "httpx.get": "requests.get", "httpx.post": "requests.post" },
+  { httpx: "requests" }, { httpx: "requests" });
+definePair("axios", "requests", { "axios.get": "requests.get", "axios.post": "requests.post" },
+  { axios: "requests" }, { axios: "requests" });
+definePair("requests", "axios", { "requests.get": "axios.get", "requests.post": "axios.post" },
+  { requests: "axios" }, { requests: "axios" });
+definePair("axios", "httpx", { "axios.get": "httpx.get", "axios.post": "httpx.post" },
+  { axios: "httpx" }, { axios: "httpx" });
+definePair("httpx", "axios", { "httpx.get": "axios.get", "httpx.post": "axios.post" },
+  { httpx: "axios" }, { httpx: "axios" });

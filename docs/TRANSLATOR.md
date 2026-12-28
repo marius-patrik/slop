@@ -71,7 +71,7 @@ r.report;   // { schema: "slop.loss/1", source, target, tier, refused, entries[]
 const t = tryTranslate('eval("1 + 1")\n', "python", "ts");
 // t = { refused: true, report: { tier: "T2", entries: [{ construct: "python/eval", ... }] } }
 
-translateFramework(src, "express", "fastify"); // import/call mapping preset on IR
+translateFramework(src, "express", "fastify"); // import/alias/call mapping preset on IR
 ```
 
 `translate(source, from, to, { allowLossy?, quietSemantics? })`.
@@ -128,40 +128,54 @@ TypeScript `number` is IR `float`, Python `int` is IR `int`, so
 ## Frameworks / libraries
 
 A framework preset is a name + host language; a **pair preset** adds import
-rewrites and dotted-call renames applied on the IR (`definePair`). Registered
+rewrites, an **alias rename map**, and callee-only call renames applied on
+the IR (`definePair(from, to, calls, imports, aliases)`). Registered
 frameworks: actix, angular, axios, axum, django, echo, express, fastapi,
 fastify, fiber, flask, gin, httpx, koa, laravel, lodash, numpy, pandas,
 react, requests, rocket, spring, svelte, underscore, vue.
 
-Pair presets that **run today** (both host languages have presets):
+Alias renames apply in every position the name can appear — import
+specifiers, the default-import alias (including user-chosen ones:
+`import e from "express"` → `import fastify …; fastify()`), bare
+references, member chains called or not (`React.useState`, `res.json`),
+and named types — so the import and its use sites always agree.
+`calls` renames apply in callee position only (`res.json` → `return` is
+only valid as a call). Identity entries (`useId` → `useId`, `_` → `_`)
+declare "same name in target". Map-literal keys, declaration names,
+strings and comments are never renamed. A name bound locally anywhere
+(let/const/fn/param) is not renamed as a bare reference — the IR has no
+scope info, so shadowing is conservative — and the report says so
+(`fw/alias-shadowed`); explicit dotted entries still apply. Imported
+names with no alias stay verbatim with a `fw/alias-unmapped` entry, and a
+rename target colliding with a top-level binding is `fw/alias-collision`.
+Each distinct rename is one aggregated T1 entry: `fw/alias`
+(`useState -> ref (2 uses)`), alongside `fw/import` for the source
+rewrite. Inspect a map with `getAliasMap(from, to)`; apply one directly
+with `applyAliasMap(module, aliases, { calls?, imports? })` (pure).
 
-| Pair | What it rewrites |
+Pair presets (40; `bun src/cli.ts list` is canonical):
+
+| Pair | Alias map (excerpt) |
 |---|---|
-| express ↔ fastify, lodash ↔ underscore, fastapi → flask | import source only |
-| express → koa | import; `res.json`/`res.send` → `ctx.body` |
-| express → fastapi | import; `res.json` → `return` |
-| flask → fastapi | import; `app.route` → `app.get` |
-| react → vue | import; `useState`/`useRef` → `ref`, `useEffect` → `watchEffect`, `useMemo` → `computed` |
-| vue → react | import; `ref` → `useState`, `computed` → `useMemo`, `watchEffect` → `useEffect` |
-| react → svelte | import; `useState` → `state`, `useEffect` → `effect` |
-| requests ↔ httpx, axios → requests, requests → axios | import; `.get`/`.post` calls |
-
-Registered but **not runnable yet** — pair table exists, host preset doesn't,
-so they fail as `unknown language` until Go/Rust presets land:
-express → gin, gin → echo, express → axum. Frameworks whose host has no
-preset at all (actix, axum, echo, fiber, gin, laravel, rocket, spring) are
-names in the registry only.
+| express ↔ fastify ↔ koa | `express`/`fastify`/`Koa` default alias; express→koa `res.json`/`res.send` → `ctx.body` |
+| express ↔ fastapi, flask ↔ fastapi, django ↔ flask | `express`↔`FastAPI`, `Flask`↔`FastAPI`, `JsonResponse`↔`jsonify` |
+| react → vue / svelte / angular | `useState`→`ref`/`state`/`signal`, `useEffect`→`watchEffect`/`effect`/`effect`, `useMemo`→`computed`/`derived`/`computed`, `useContext`→`inject`/`getContext`/`inject` (+ `React.*` forms) |
+| vue → react / svelte / angular, svelte → react / vue, angular → react / vue | reverse maps (`ref`→`useState`/`state`/`signal`, `signal`→`useState`/`ref`, …) |
+| requests ↔ httpx ↔ axios | module alias + `.get`/`.post` calls |
+| lodash ↔ underscore | `_` identity, module alias |
+| gin ↔ echo ↔ fiber, express → gin/axum, axum ↔ actix | route-call renames (`r.GET`→`e.GET`/`app.Get`), `Router`↔`App` |
 
 **No pair preset is not a refusal.** `express -> vue` (or any unlisted pair
 with runnable hosts) still translates the host language, keeps API calls
 verbatim, and reports a T1 `fw/no-pair-preset` entry. Add a pair with
-`definePair(from, to, calls, imports)` — see
+`definePair(from, to, calls, imports, aliases)` — see
 [ADDING-A-LANGUAGE.md](ADDING-A-LANGUAGE.md).
 
-Framework translation is shallow by design: it renames imports and calls,
-it does not adapt handler signatures, middleware models, lifecycles, or
-return conventions. `res.json -> return` is a call rename, not a proof the
-result is idiomatic FastAPI. Every rewrite is a T1 entry; review the report.
+Framework translation is shallow by design: it renames imports, aliases
+and calls; it does not adapt handler signatures, middleware models,
+lifecycles, or return conventions. `useState -> ref` is an alias rename,
+not a proof the result is idiomatic Vue. Every rewrite is a T1 entry;
+review the report.
 
 ## Known gaps (verified 2026-12-28)
 
@@ -184,10 +198,10 @@ not in callers working around them silently.
   return-type annotation can survive (`function add(a, b): number { … }` —
   not valid JS). Interfaces/type aliases are removed. Reported T1
   `javascript/types`, but check the output.
-- **Framework rewrites don't rename import aliases or named specifiers**:
-  express → fastify yields `import express from "fastify"` and `express()`
-  stays; react → vue keeps `useState` inside the import braces while calls
-  become `ref(...)`. Rename by hand after translating.
+- **Named-import `as` aliases are dropped by the TS/Python lift**
+  (`import { useState as us }` keeps only `useState`), so alias renaming
+  cannot follow a renamed specifier's local name. Default/module aliases
+  (`import e from …`, `import requests as rq`) are kept and renamed.
 - `--allow-lossy` emits T2 constructs verbatim-ish; the result is **not**
   guaranteed to be valid or equivalent target code. The report is the
   contract, not the output.
@@ -200,6 +214,6 @@ not in callers working around them silently.
 - `tests/core.test.ts` — TS↔Python, round-trip IR hash, refusal, unknown
   language, preset semantics validation.
 - `tests/frameworks.test.ts` — express→fastify, requests→httpx,
-  react→vue, unknown-pair T1.
+  react→vue/svelte/angular, alias maps (unmapped/shadowed/collision), unknown-pair T1.
 
 Run: `bun test tests/core.test.ts tests/frameworks.test.ts`.
