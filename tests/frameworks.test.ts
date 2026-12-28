@@ -106,9 +106,10 @@ const app = express();
   });
 
   test("cross-language unknown pair still goes through the IR", () => {
-    // django (python) -> express (typescript): no pair preset, but the host
-    // languages translate and the gap is a T1 entry, not a refusal.
-    const r = translateFramework(`def view(request):\n    return request\n`, "django", "express");
+    // django (python) -> vue (typescript): no pair preset (backend and
+    // frontend categories do not pair), but the host languages translate
+    // and the gap is a T1 entry, not a refusal.
+    const r = translateFramework(`def view(request):\n    return request\n`, "django", "vue");
     expect(r.code).toContain("function view(request");
     expect(r.report.entries.map((e) => e.construct)).toContain("fw/no-pair-preset");
   });
@@ -285,7 +286,8 @@ const a = useState(0);
 
   test("getAliasMap exposes pair maps; no pair -> undefined; unknown fw throws", () => {
     expect(getAliasMap("react", "angular")?.useState).toBe("signal");
-    expect(getAliasMap("express", "fastify")).toEqual({ express: "fastify" });
+    expect(getAliasMap("express", "fastify")?.express).toBe("fastify");
+    expect(getAliasMap("express", "fastify")?.["res.json"]).toBe("reply.send");
     expect(getAliasMap("express", "vue")).toBeUndefined();
     expect(() => getAliasMap("nope", "vue")).toThrow(/unknown framework\/lib "nope"/);
     // Returned map is a copy: mutating it does not poison the registry.
@@ -317,13 +319,13 @@ const a = useState(0);
 });
 
 describe("next frameworks registry counts", () => {
-  test("48 base frameworks/libs + 76 ordered pairs = 124 entries", () => {
+  test("101 base frameworks/libs + 1016 ordered pairs = 1117 entries", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(48);
-    expect(pairs.length).toBe(76);
-    expect(all.length).toBe(124);
+    expect(base.length).toBe(101);
+    expect(pairs.length).toBe(1016);
+    expect(all.length).toBe(1117);
     for (const id of ["fw/hono", "fw/nestjs", "fw/zod", "fw/valibot",
       "fw/polars", "fw/chi", "fw/warp", "fw/rails", "fw/phoenix",
       "fw/hono->express", "fw/express->hono", "fw/hono->fastify",
@@ -678,7 +680,10 @@ describe("jest <-> vitest", () => {
     expect(r.code).toContain(`import { describe, test, expect, vi, xit } from "vitest"`);
     expect(r.code).toContain("vi.fn()");
     expect(r.code).not.toContain("jest");
-    expect(aliasEntries(r).map((e) => e.message)).toContain("jest -> vi (2 uses)");
+    // Longest-prefix wins: the jest.fn use site counts under jest.fn,
+    // the imported specifier under jest.
+    expect(aliasEntries(r).map((e) => e.message)).toContain("jest -> vi (1 use)");
+    expect(aliasEntries(r).map((e) => e.message)).toContain("jest.fn -> vi.fn (1 use)");
     expect(unmappedNames(r)).toEqual(["xit"]);
     expect(r.report.tier).toBe("T1");
   });
