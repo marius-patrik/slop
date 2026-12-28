@@ -234,7 +234,7 @@ fn main() { }`, "wgsl", "glsl", "wgsl/texture");
   int i = threadIdx.x;
   if (i < n) { b[i] = a[i] * 2.0; }
 }`, "cuda", "opencl");
-    expect(r.code).toContain("b[i] = (a[i] * 2);");
+    expect(r.code).toContain("b[i] = (a[i] * 2.0);");
     expect(constructs(r)).toContain("cuda/thread-index");
     expect(constructs(r)).toContain("cuda/pointer-type");
     refusedWith(`__global__ void k(float* a) { __syncthreads(); }`,
@@ -257,7 +257,7 @@ kernel void add(device const float* a [[buffer(0)]], device float* b [[buffer(1)
                 uint id [[thread_position_in_grid]]) {
   b[id] = a[id] + 1.0;
 }`, "metal", "python");
-    expect(mtl.code).toContain("b[id] = (a[id] + 1)");
+    expect(mtl.code).toContain("b[id] = (a[id] + 1.0)");
     expect(constructs(mtl)).toContain("metal/attribute");
   });
 

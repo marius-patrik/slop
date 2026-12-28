@@ -5466,7 +5466,7 @@ function shellCommandStmt(t: string, lang: string, known: Set<string>,
     callee: { kind: "name", name },
     args: args.map((a) => shellArgExpr(a, known)) } };
 }
-function exprToShell(e: Expr, lang: string, losses: Losses): string {
+function exprToShell(e: Expr, lang: string, losses: Losses, value = false): string {
   switch (e.kind) {
     case "int": case "float": return String(e.value);
     case "bool": return e.value ? "true" : "false";
@@ -5479,11 +5479,27 @@ function exprToShell(e: Expr, lang: string, losses: Losses): string {
     case "null": return '""';
     case "interp":
       return `"${e.parts.map((p) => typeof p === "string" ? p
-        : p.kind === "name" ? `$${p.name}` : exprToShell(p, lang, losses)).join("")}"`;
+        : p.kind === "name" ? `$${p.name}`
+        : p.kind === "call" ? `$(${exprToShell(p, lang, losses)})`
+        : exprToShell(p, lang, losses, true)).join("")}"`;
     case "binary":
+      const stringy = (x: Expr): boolean => x.kind === "string" ||
+        x.kind === "interp" ||
+        (x.kind === "binary" && x.op === "+" && (stringy(x.left) || stringy(x.right)));
+      if (e.op === "+" && (stringy(e.left) || stringy(e.right))) {
+        const part = (x: Expr): string => x.kind === "string" ? x.value
+          : x.kind === "name" ? `$${x.name}`
+          : x.kind === "interp" ? x.parts.map((q) =>
+              typeof q === "string" ? q : part(q)).join("")
+          : x.kind === "binary" && x.op === "+"
+            ? part(x.left) + part(x.right)
+          : x.kind === "call" ? `$(${exprToShell(x, lang, losses)})`
+          : `$(${exprToShell(x, lang, losses, true)})`;
+        return `"${part(e.left)}${part(e.right)}"`;
+      }
       if (["+", "-", "*", "/", "%"].includes(e.op))
-        return `$(( ${exprToShell(e.left, lang, losses).replace(/^\$/, "")} ` +
-          `${e.op} ${exprToShell(e.right, lang, losses).replace(/^\$/, "")} ))`;
+        return `$(( ${exprToShell(e.left, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")} ` +
+          `${e.op} ${exprToShell(e.right, lang, losses, true).replace(/^\$([A-Za-z_])/, "$1")} ))`;
       // test(1) operators: < > would be redirection inside [ ]
       const testOp = { "==": "=", "!=": "!=", "<": "-lt", "<=": "-le",
         ">": "-gt", ">=": "-ge" }[e.op];
@@ -5495,9 +5511,11 @@ function exprToShell(e: Expr, lang: string, losses: Losses): string {
     case "unary": return `${e.op}${exprToShell(e.expr, lang, losses)}`;
     case "call": {
       const callee = e.callee.kind === "name" ? e.callee.name : "cmd";
-      return `${callee === "print" ? "echo" : callee.replace(/_/g, "-")}` +
+      const cmd = `${callee === "print" ? "echo" : callee}` +
         (e.args.length ? " " + e.args.map((a) =>
-          exprToShell(a, lang, losses)).join(" ") : "");
+          exprToShell(a, lang, losses, true)).join(" ") : "");
+      // value position: capture stdout (fn return = echo, see return stmt)
+      return value && callee !== "print" ? `$(${cmd})` : cmd;
     }
     case "array":
       return e.items.map((x) => exprToShell(x, lang, losses)).join(" ");
@@ -5691,23 +5709,31 @@ function emitPosixFamily(decls: Decl[], lang: string,
       case "let":
         return [lang === "oil"
           ? `${pad}var ${s.name} = ${s.init ? exprToShell(s.init, lang, losses) : '""'}`
-          : `${pad}${s.name}=${s.init ? exprToShell(s.init, lang, losses) : '""'}`];
+          : `${pad}${s.name}=${s.init ? exprToShell(s.init, lang, losses, true) : '""'}`];
       case "assign": {
         const target = s.target.kind === "name" ? s.target.name : "x";
         if (s.op !== "=") {
           losses.t1(`${lang}/compound-assign`,
             `${s.op} bridged as arithmetic assignment`);
           return [`${pad}${target}=$(( ${target} ${s.op[0]} ` +
-            `${exprToShell(s.value, lang, losses).replace(/^\$/, "")} ))`];
+            `${exprToShell(s.value, lang, losses).replace(/^\$([A-Za-z_])/, "$1")} ))`];
         }
         return [lang === "oil"
-          ? `${pad}setvar ${target} = ${exprToShell(s.value, lang, losses)}`
-          : `${pad}${target}=${exprToShell(s.value, lang, losses)}`];
+          ? `${pad}setvar ${target} = ${exprToShell(s.value, lang, losses, true)}`
+          : `${pad}${target}=${exprToShell(s.value, lang, losses, true)}`];
       }
       case "return":
-        return [`${pad}return${s.value ? " " + exprToShell(s.value, lang, losses) : ""}`];
+        // shell return is an exit status; value returns via stdout capture
+        return s.value
+          ? [`${pad}echo ${exprToShell(s.value, lang, losses, true)}`,
+             `${pad}return 0`]
+          : [`${pad}return 0`];
       case "break": case "continue": return [`${pad}${s.kind}`];
-      case "expr": return [`${pad}${exprToShell(s.expr, lang, losses)}`];
+      case "expr":
+        if (s.expr.kind === "call" && s.expr.callee.kind === "name" &&
+            (s.expr.callee.name === "main" || s.expr.callee.name === "_main"))
+          return []; // main body is inlined at top level
+        return [`${pad}${exprToShell(s.expr, lang, losses)}`];
       case "if": {
         const cond = s.cond.kind === "binary"
           ? `[ ${exprToShell(s.cond.left, lang, losses)} ` +
@@ -5774,7 +5800,9 @@ function emitPosixFamily(decls: Decl[], lang: string,
           losses.t1(`${lang}/params`,
             `parameters of ${d.name} are positional ($1..) in ${lang}`);
         if (lang === "oil")
-          out.push(`proc ${d.name.replace(/_/g, "-")} {`,
+          out.push(`proc ${d.name.replace(/_/g, "-")}` +
+            (d.params.length
+              ? ` (${d.params.map((x) => x.name).join(", ")})` : "") + " {",
             ...d.body.flatMap((s) => stmt(s, 1)), "}", "");
         else
           out.push(`${d.name}() {`,
@@ -6113,9 +6141,31 @@ export const batch = declPreset("lang/batch", "Batch / cmd.exe",
         case "interp":
           return e.parts.map((p) => typeof p === "string" ? p
             : p.kind === "name" ? `%${p.name}%` : arg(p)).join("");
+        case "bool": return e.value ? "true" : "false";
+        case "binary": {
+          // constant-fold literal arithmetic (range ends etc.)
+          const fold = (x: Expr): number | null =>
+            x.kind === "int" || x.kind === "float" ? x.value
+            : x.kind === "binary" ? (() => {
+                const l = fold(x.left), r = fold(x.right);
+                if (l === null || r === null) return null;
+                return x.op === "+" ? l + r : x.op === "-" ? l - r
+                  : x.op === "*" ? l * r : x.op === "/" && r !== 0 ? l / r
+                  : null; })()
+            : null;
+          const v = fold(e);
+          if (v !== null) return String(v);
+          losses.t2("batch/expr",
+            "binary expression has no batch value form (set /a needed)");
+          return "";
+        }
+        case "call": case "unary": case "ternary":
+          losses.t2("batch/expr",
+            `${e.kind} expression has no batch value form (set /a / call capture needed)`);
+          return "";
         default:
-          losses.t1("batch/expr", `${e.kind} expression bridged as text`);
-          return canonical(e);
+          losses.t2("batch/expr", `${e.kind} expression has no batch form`);
+          return "";
       }
     };
     const stmt = (s: Stmt): string[] => {
@@ -6290,9 +6340,37 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
         case "interp":
           return `"${e.parts.map((p) => typeof p === "string" ? p
             : p.kind === "name" ? `$${p.name}` : arg(p)).join("")}"`;
+        case "bool": return e.value ? "1" : "0";
+        case "null": return '""';
+        case "binary": {
+          const stringy = (x: Expr): boolean => x.kind === "string" ||
+            x.kind === "interp" ||
+            (x.kind === "binary" && x.op === "+" &&
+              (stringy(x.left) || stringy(x.right)));
+          if (e.op === "+" && (stringy(e.left) || stringy(e.right))) {
+            const part = (x: Expr): string => x.kind === "string" ? x.value
+              : x.kind === "name" ? `$${x.name}`
+              : x.kind === "interp" ? x.parts.map((q) =>
+                  typeof q === "string" ? q : part(q)).join("")
+              : x.kind === "binary" && x.op === "+"
+                ? part(x.left) + part(x.right)
+              : arg(x);
+            return `"${part(e.left)}${part(e.right)}"`;
+          }
+          return `[expr {${arg(e.left)} ${e.op === "==" ? "eq" : e.op === "!=" ? "ne" : e.op} ${arg(e.right)}}]`;
+        }
+        case "unary": return `[expr {${e.op}${arg(e.expr)}}]`;
+        case "ternary":
+          return `[expr {${arg(e.cond)} ? ${arg(e.then)} : ${arg(e.else)}}]`;
+        case "call": {
+          const callee = e.callee.kind === "name" ? e.callee.name : "cmd";
+          return `[${callee === "print" ? "puts" : callee}` +
+            (e.args.length ? " " + e.args.map(arg).join(" ") : "") + "]";
+        }
+        case "array": return `[list ${e.items.map(arg).join(" ")}]`;
         default:
-          losses.t1("expect/expr", `${e.kind} expression bridged as text`);
-          return JSON.stringify(canonical(e));
+          losses.t2("expect/expr", `${e.kind} expression has no Expect form`);
+          return '""';
       }
     };
     const stmt = (s: Stmt, depth: number): string[] => {
@@ -6309,6 +6387,9 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
           return [`${pad}return${s.value ? " " + arg(s.value) : ""}`];
         case "expr": {
           const e = s.expr;
+          if (e.kind === "call" && e.callee.kind === "name" &&
+              (e.callee.name === "main" || e.callee.name === "_main"))
+            return []; // main body inlined at top level
           if (e.kind === "call" && e.callee.kind === "name") {
             const name = e.callee.name === "print" ? "puts" : e.callee.name;
             return [`${pad}${name}` +
