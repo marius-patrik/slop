@@ -517,6 +517,12 @@ function makeParser(source: string, losses: Losses): Parser {
 
 type Ctx = { losses: Losses; fns: Set<string>; declared: Set<string> };
 const isStr = (e: Expr) => e.kind === "string" || e.kind === "interp";
+/** Bool-shaped expr: canonical print is true/false, never Perl 1/"" . */
+const isBool = (e: Expr): boolean =>
+  e.kind === "bool" ||
+  (e.kind === "binary" && ["==", "!=", "<", "<=", ">", ">=", "&&", "||", "in"].includes(e.op)) ||
+  (e.kind === "unary" && e.op === "!") ||
+  (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "bool");
 
 function expr(e: Expr, ctx: Ctx): string {
   const self = (x: Expr) => expr(x, ctx);
@@ -528,7 +534,9 @@ function expr(e: Expr, ctx: Ctx): string {
     case "name": return ctx.fns.has(e.name) ? `\\&${e.name}` : `$${e.name}`;
     case "interp":
       return "(" + (e.parts.map((x) => typeof x === "string"
-        ? JSON.stringify(x) : `(${self(x)})`).filter((s) => s !== '""').join(" . ") || '""') + ")";
+        ? JSON.stringify(x)
+        : isBool(x) ? `((${self(x)}) ? "true" : "false")` : `(${self(x)})`)
+        .filter((s) => s !== '""').join(" . ") || '""') + ")";
     case "array": return `[${e.items.map(self).join(", ")}]`;
     case "map":
       return `{${e.entries.map(({ key, value }) => `${self(key)} => ${self(value)}`).join(", ")}}`;
@@ -549,17 +557,20 @@ function expr(e: Expr, ctx: Ctx): string {
       const args = e.args.map(self);
       if (e.callee.kind === "name") {
         switch (e.callee.name) {
-          case "print":
-            return args.length
-              ? `print(join(" ", ${args.join(", ")}), "\\n")`
+          case "print": {
+            const shown = e.args.map((a, i) => isBool(a) ? `((${args[i]}) ? "true" : "false")` : args[i]);
+            return shown.length
+              ? `print(join(" ", ${shown.join(", ")}), "\\n")`
               : `print("\\n")`;
+          }
           case "len": {
             const a = e.args[0];
             if (a?.kind === "name") return `scalar(@$${a.name})`;
             if (a?.kind === "string" || a?.kind === "interp") return `length(${args[0]})`;
             return `scalar(@{${args[0] ?? "[]"}})`;
           }
-          case "str": return `("" . (${args[0] ?? '""'}))`;
+          case "str": return e.args[0] && isBool(e.args[0])
+            ? `((${args[0]}) ? "true" : "false")` : `("" . (${args[0] ?? '""'}))`;
           case "int": return `int(${args[0] ?? "0"})`;
           case "float": return `(0 + (${args[0] ?? "0"}))`;
           case "bool": return `((${args[0] ?? "undef"}) ? 1 : 0)`;
@@ -592,6 +603,10 @@ function expr(e: Expr, ctx: Ctx): string {
       return Array.isArray(e.body)
         ? `sub {\n${indent(head + stmts(e.body, inner))}\n}`
         : `sub {\n${indent(head + `return ${expr(e.body, inner)};`)}\n}`;
+    }
+    case "new": {
+      const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
+      return `${name}->new(${e.args.map(self).join(", ")})`;
     }
     case "await":
       ctx.losses.t1("perl/await", "await dropped; Perl has no async model here");
@@ -652,6 +667,15 @@ function stmt(s: Stmt, ctx: Ctx): string {
       const step = s.step ? stmt(s.step, inner).replace(/;$/, "") : "";
       return `for (${init}; ${s.cond ? self(s.cond) : "1"}; ${step}) {\n${indent(stmts(s.body, inner))}\n}`;
     }
+    case "try": {
+      const inner = blockCtx(ctx);
+      let out = `eval {\n${indent(stmts(s.body, inner))}\n};`;
+      if (s.catchBody)
+        out += `\nif ($@) {\n${indent(`my $${s.catchName ?? "e"} = $@;\n${stmts(s.catchBody, blockCtx(ctx))}`)}\n}`;
+      if (s.finallyBody) out += `\n{\n${indent(stmts(s.finallyBody, blockCtx(ctx)))}\n}`;
+      return out;
+    }
+    case "throw": return `die ${s.value ? self(s.value) : '"error"'};`;
     case "break": return "last;";
     case "continue": return "next;";
     case "comment": return `# ${s.text}`;
@@ -763,6 +787,19 @@ export const perl = definePreset({
             `sub ${d.name} {\n` +
             `  my (${names.map((n) => "$" + n).join(", ")}) = @_;\n` +
             `  return {${names.map((n) => `${JSON.stringify(n)} => $${n}`).join(", ")}};\n}`);
+          break;
+        }
+        case "class": {
+          losses.t1("perl/class", `class ${d.name} lowered to package + blessed hashref`);
+          const subs = d.methods.map((m) => {
+            const inner: Ctx = { losses, fns, declared: new Set(["this", ...m.params.map((x) => x.name)]) };
+            const head = `my (${["$this", ...m.params.map((x) => "$" + x.name)].join(", ")}) = @_;`;
+            const body = m.isConstructor
+              ? `my (${["$class", ...m.params.map((x) => "$" + x.name)].join(", ")}) = @_;\nmy $this = bless {${d.fields.map((f) => `${JSON.stringify(f.name)} => undef`).join(", ")}}, $class;\n${stmts(m.body, inner)}\nreturn $this;`
+              : `${head}\n${stmts(m.body, inner)}`;
+            return `sub ${m.isConstructor ? "new" : m.name} {\n${indent(body)}\n}`;
+          });
+          out.push(`package ${d.name};\n${subs.join("\n\n")}\npackage main;`);
           break;
         }
         case "enum":

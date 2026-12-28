@@ -191,7 +191,7 @@ pub fn add(a: Int, b: Int) -> Int {
 pub fn main() {
   io.println("hi")
 }
-`, ["import gleam/io", "class Point:", "x: int", "class Color:",
+`, ["import gleam.io", "class Point:", "x: int", "class Color:",
       "def add(a: int, b: int) -> int:", 'print("hi")']],
     ["elm", `module Calc exposing (..)
 type alias Point = { x : Int, y : Int }

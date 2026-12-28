@@ -2,6 +2,7 @@ import type { Module } from "./ir";
 import { irHash } from "./ir";
 import { Losses, Refusal, type LossReport } from "./loss";
 import { getPreset, semanticsDelta, type LanguagePreset } from "./preset";
+import { lowerModule } from "./emit";
 import "./langs/index";
 
 export type TranslateResult = {
@@ -35,7 +36,14 @@ export function translate(
   losses.merge(lifted.losses);
   if (!opts.quietSemantics && src.id !== dst.id) semanticsDelta(src, dst, losses);
 
-  const emitted = dst.emit(lifted.module);
+  // Presets with native class/try/throw/new/generics emit; all others get
+  // the shared lowering (reported T1/T2) instead of crashing/dropping.
+  const NATIVE = new Set(["lang/typescript", "lang/javascript", "lang/python",
+    "lang/rust", "lang/go", "lang/java", "lang/csharp", "lang/php", "lang/ruby",
+    "lang/kotlin", "lang/swift", "lang/c", "lang/cpp", "lang/perl"]);
+  const module = NATIVE.has(dst.id) ? lifted.module
+    : lowerModule(lifted.module, losses, dst.name.toLowerCase());
+  const emitted = dst.emit(module);
   losses.merge(emitted.losses);
 
   const refused = losses.tier === "T2" && !opts.allowLossy;

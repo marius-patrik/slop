@@ -158,7 +158,12 @@ export class Parser {
   parseOr() { return this.bin(() => this.parseAnd(), ["||"]); }
   parseAnd() { return this.bin(() => this.parseEq(), ["&&"]); }
   parseEq() { return this.bin(() => this.parseCmp(), ["==", "!="]); }
-  parseCmp() { return this.bin(() => this.parseAdd(), ["<", "<=", ">", ">="]); }
+  parseCmp() {
+    // `in` is membership only in TS/Python; OCaml/F#/etc use it as syntax.
+    const ops = ["typescript", "python"].includes(this.lang)
+      ? ["<", "<=", ">", ">=", "in"] : ["<", "<=", ">", ">="];
+    return this.bin(() => this.parseAdd(), ops);
+  }
   parseAdd() { return this.bin(() => this.parseMul(), ["+", "-"]); }
   parseMul() { return this.bin(() => this.parsePow(), ["*", "/", "%", "//"]); }
   parsePow(): Expr {
@@ -173,11 +178,22 @@ export class Parser {
       this.next(); return { kind: "unary", op, expr: this.parseUnary() };
     }
     if (t.value === "await") { this.next(); return { kind: "await", expr: this.parseUnary() }; }
+    if (t.value === "new") {
+      const hooked = this.primaryHook?.(this); // lang-specific new (Java/PHP/...)
+      if (hooked) return this.parsePostfix(hooked); // new X(1).method()
+      this.next();
+      const callee = this.parsePostfix();
+      // parsePostfix already consumed (...) as a call: unwrap to constructor
+      const made: Expr = callee.kind === "call"
+        ? { kind: "new", callee: callee.callee, args: callee.args, typeArgs: callee.typeArgs }
+        : { kind: "new", callee, args: [] };
+      return this.parsePostfix(made);
+    }
     if (t.value === "not") { this.next(); return { kind: "unary", op: "!", expr: this.parseUnary() }; }
     return this.parsePostfix();
   }
-  parsePostfix(): Expr {
-    let e = this.parsePrimary();
+  parsePostfix(start?: Expr): Expr {
+    let e = start ?? this.parsePrimary();
     for (;;) {
       if (this.is("(") && this.postfixSameLine &&
           this.peek().span.line !== this.toks[Math.max(0, this.pos - 1)]!.span.line) return e;

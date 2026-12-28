@@ -1,12 +1,12 @@
 // Go preset — lift Go to IR, emit gofmt-ish Go from IR.
 // Goroutines / channels / defer / select / switch are native-only (T2):
 // reported, never silently dropped. Pointers bridge via IR option (T1).
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
+import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
-import { flattenName, indent, renameCalls, stmtStr, stmtsStr, type StmtOpts } from "../emit";
+import { canonicalizeMethods, fixAppendStmts, flattenName, indent, mapExprs, mergeMainDecls, renameCalls, stmtStr, stmtsStr, type StmtOpts } from "../emit";
 
 // ---------------------------------------------------------------- types
 
@@ -142,6 +142,22 @@ function parseStructFields(p: Parser, losses: Losses): { name: string; type?: Ty
 function skipTag(p: Parser) {
   if (p.peek().kind === "str" || p.peek().kind === "interp") p.next(); // struct tag
   p.match(";");
+}
+
+/** [T any, U comparable] -> ["T","U"] */
+function parseGoTypeParams(p: Parser): string[] | undefined {
+  if (!p.is("[")) return undefined;
+  p.next();
+  const out: string[] = [];
+  let depth = 1, expectName = true;
+  while (depth > 0 && !p.eof()) {
+    const t = p.next();
+    if (t.value === "[") depth++;
+    else if (t.value === "]") depth--;
+    else if (depth === 1 && expectName && t.kind === "ident") { out.push(t.value); expectName = false; }
+    else if (depth === 1 && t.value === ",") expectName = true;
+  }
+  return out;
 }
 
 function skipBalanced(p: Parser, open: string, close: string) {
@@ -758,6 +774,8 @@ export const go = definePreset({
     };
     p.primaryHook = primaryHook(losses);
     const decls: Decl[] = [];
+    const goMethods: { recvType: string; recvName: string; method: Method }[] = [];
+    const structTypeParams = new Map<string, string[]>();
     let moduleName: string | undefined;
     const pushMain = (stmts: Stmt[]) => {
       const prev = decls[decls.length - 1];
@@ -804,32 +822,41 @@ export const go = definePreset({
             receiver = { name: "_recv", type: parseGoType(p, losses) };
           }
           p.expect(")");
-          losses.t1("go/method", "method bridged as function with receiver as first parameter");
         }
         const name = p.ident();
-        if (p.is("[")) { skipBalanced(p, "[", "]"); losses.t1("go/generics", "type parameters dropped"); }
+        const typeParams = parseGoTypeParams(p);
+        if (typeParams) losses.t1("go/generics", "generic constraints bridged; type parameters kept");
         const params = parseParams(p, losses);
         const ret = parseRet(p, losses);
         let body: Stmt[] = [];
         if (p.is("{")) body = parseBlock(p, losses);
         else { losses.t1("go/external-func", `func ${name} has no body; emitted empty`); p.match(";"); }
-        decls.push({
-          kind: "fn", name,
-          params: receiver ? [receiver, ...params] : params,
-          ret, body, exported: /^[A-Z]/.test(name),
-        });
+        if (receiver) {
+          const recvType = receiver.type?.kind === "named" ? receiver.type.name
+            : receiver.type?.kind === "option" && receiver.type.of.kind === "named"
+              ? receiver.type.of.name : "Object";
+          const renamed = mapExprs(body, (e) =>
+            e.kind === "name" && e.name === receiver!.name ? { kind: "name", name: "this" } : undefined);
+          goMethods.push({ recvType, recvName: receiver.name,
+            method: { name, params, ret, body: renamed, typeParams } });
+        } else {
+          decls.push({ kind: "fn", name, params, ret, body,
+            exported: /^[A-Z]/.test(name), typeParams });
+        }
         continue;
       }
       if (t.value === "type") {
         p.next();
         const oneType = () => {
           const name = p.ident();
-          if (p.is("[")) { skipBalanced(p, "[", "]"); losses.t1("go/generics", "type parameters dropped"); }
+          const typeParams = parseGoTypeParams(p);
+          if (typeParams) losses.t1("go/generics", "generic constraints bridged; type parameters kept");
           const isAlias = p.match("=");
           if (p.is("struct")) {
             p.next();
             const fields = parseStructFields(p, losses);
             decls.push({ kind: "struct", name, fields, exported: /^[A-Z]/.test(name) });
+            if (typeParams) structTypeParams.set(name, typeParams);
           } else if (p.is("interface")) {
             const from = p.pos;
             parseGoType(p, losses);
@@ -867,16 +894,53 @@ export const go = definePreset({
       }
       pushMain(parseStmt(p, losses));
     }
-    const module = renameCalls<Module>(
+    // receiver methods + their struct -> IR class
+    for (const { recvType, method } of goMethods) {
+      const idx = decls.findIndex((d) =>
+        (d.kind === "struct" || d.kind === "class") && d.name === recvType);
+      if (idx >= 0 && decls[idx]!.kind === "struct") {
+        const st = decls[idx] as Extract<Decl, { kind: "struct" }>;
+        decls[idx] = { kind: "class", name: st.name, fields: st.fields,
+          methods: [method], typeParams: structTypeParams.get(st.name), exported: st.exported };
+      } else if (idx >= 0 && decls[idx]!.kind === "class") {
+        (decls[idx] as Extract<Decl, { kind: "class" }>).methods.push(method);
+      } else {
+        decls.push({ kind: "class", name: recvType, fields: [], methods: [method],
+          exported: /^[A-Z]/.test(recvType) });
+      }
+    }
+    const renamed = renameCalls<Module>(
       { name: moduleName, decls },
       { "fmt.Println": "print", "fmt.Print": "print", println: "print" });
+    const module = canonicalizeMethods(mapExprs(renamed, (e) => {
+      if (e.kind !== "call") return undefined;
+      const flat = flattenName(e.callee);
+      const [a, b] = e.args;
+      const member = (object: Expr, name: string, args: Expr[]): Expr =>
+        ({ kind: "call", callee: { kind: "member", object, name }, args });
+      switch (flat) {
+        case "strings.Split": return a && b ? member(a, "split", [b]) : undefined;
+        case "strings.Join": return a && b ? member(a, "join", [b]) : undefined;
+        case "strings.ToUpper": return a ? member(a, "upper", []) : undefined;
+        case "strings.ToLower": return a ? member(a, "lower", []) : undefined;
+        case "strings.TrimSpace": case "strings.Trim": return a ? member(a, "trim", []) : undefined;
+        case "strings.Contains": return a && b ? member(a, "contains", [b]) : undefined;
+        case "strings.HasPrefix": return a && b ? member(a, "startsWith", [b]) : undefined;
+        case "strings.HasSuffix": return a && b ? member(a, "endsWith", [b]) : undefined;
+        case "strings.ReplaceAll": return a && b && e.args[2] ? member(a, "replace", [b, e.args[2]]) : undefined;
+        case "slices.Contains": return a && b ? member(a, "contains", [b]) : undefined;
+        case "append": return a ? member(a, "append", e.args.slice(1)) : undefined;
+        default: return undefined;
+      }
+    }));
     return { module, losses };
   },
 
-  emit(module) {
+  emit(module0) {
+    const module = fixAppendStmts(module0, "assign-bare");
     const losses = new Losses();
     scanLosses(module, losses);
-    const flags = { fmt: false, math: false };
+    const flags = { fmt: false, math: false, strings: false };
     const declared = new Set<string>();
     let stmtOpts: StmtOpts;
 
@@ -930,6 +994,23 @@ export const go = definePreset({
           }
           if (flat?.startsWith("fmt.")) flags.fmt = true;
           if (flat?.startsWith("math.")) flags.math = true;
+          if (e.callee.kind === "member") {
+            const obj = expr(e.callee.object);
+            const str = (fn: string, rest: string) => { flags.strings = true; return `strings.${fn}(${rest})`; };
+            switch (e.callee.name) {
+              case "split": return str("Split", `${obj}, ${args}`);
+              case "join": return str("Join", `${obj}, ${args}`);
+              case "upper": return str("ToUpper", obj);
+              case "lower": return str("ToLower", obj);
+              case "trim": return str("TrimSpace", obj);
+              case "contains": return str("Contains", `${obj}, ${args}`);
+              case "startsWith": return str("HasPrefix", `${obj}, ${args}`);
+              case "endsWith": return str("HasSuffix", `${obj}, ${args}`);
+              case "replace": return str("ReplaceAll", `${obj}, ${args}`);
+              case "append": return `append(${obj}${args ? ", " + args : ""})`;
+              case "toString": flags.fmt = true; return `fmt.Sprint(${obj})`;
+            }
+          }
           return `${expr(e.callee)}(${args})`;
         }
         case "member":
@@ -946,6 +1027,11 @@ export const go = definePreset({
             : `\n${indent(`return ${expr(e.body)}`)}\n`;
           declared.clear(); saved.forEach((x) => declared.add(x));
           return `func(${params})${ret} {${body}}`;
+        }
+        case "new": {
+          const name = e.callee.kind === "name" ? e.callee.name : expr(e.callee);
+          losses.t1("go/new", `new ${name}(...) bridged as &${name}{...} composite literal`);
+          return `&${name}{${e.args.map(expr).join(", ")}}`;
         }
         case "await": return expr(e.expr);
         case "native": return `/* slop T2 native ${e.lang}: ${e.source} */`;
@@ -989,6 +1075,13 @@ export const go = definePreset({
         return `for _, ${s.name} := range ${expr(s.iter)} {\n${indent(b)}\n}`;
       },
       comment: (text) => `// ${text}`,
+      tryStmt: (s, b, c, f) => {
+        losses.t1("go/try", "try/catch bridged as deferred recover; finally runs inline after");
+        const recover = c !== undefined
+          ? `defer func() { if r := recover(); r != nil { ${s.catchName ?? "e"} := r; _ = ${s.catchName ?? "e"}; ${c.replace(/\n/g, "; ")} } }()\n` : "";
+        return `func() {\n${indent(recover + b)}\n}()${f ? `\n${f}` : ""}`;
+      },
+      throwStmt: (s, v) => `panic(${v || '"error"'})`,
       forC: (s, b, o) => {
         const init = s.init ? stmtStr(s.init, o) : "";
         let step = "";
@@ -1000,16 +1093,8 @@ export const go = definePreset({
       },
     };
 
-    // _main folds into main when both exist
-    const decls = [...module.decls];
-    const mainIdx = decls.findIndex((d) => d.kind === "fn" && d.name === "main");
-    const looseIdx = decls.findIndex((d) => d.kind === "fn" && d.name === "_main");
-    if (mainIdx >= 0 && looseIdx >= 0) {
-      const main = decls[mainIdx] as Extract<Decl, { kind: "fn" }>;
-      const loose = decls[looseIdx] as Extract<Decl, { kind: "fn" }>;
-      decls[mainIdx] = { ...main, body: [...loose.body, ...main.body] };
-      decls.splice(looseIdx, 1);
-    }
+    // split _main fragments merge into one main (never two)
+    const decls = mergeMainDecls(module.decls);
 
     const imports: { source: string; alias?: string; names?: string[] }[] = [];
     const out: string[] = [];
@@ -1028,9 +1113,10 @@ export const go = definePreset({
           }).join(", ");
           const ret = d.ret && d.ret.kind !== "void" ? ` ${goType(d.ret)}` : "";
           const name = d.name === "_main" ? "main" : d.name;
+          const tp = d.typeParams?.length ? `[${d.typeParams.map((t) => `${t} any`).join(", ")}]` : "";
           out.push(d.body.length
-            ? `func ${name}(${params})${ret} {\n${indent(stmtsStr(d.body, stmtOpts))}\n}`
-            : `func ${name}(${params})${ret} {}`);
+            ? `func ${name}${tp}(${params})${ret} {\n${indent(stmtsStr(d.body, stmtOpts))}\n}`
+            : `func ${name}${tp}(${params})${ret} {}`);
           break;
         }
         case "struct":
@@ -1038,6 +1124,24 @@ export const go = definePreset({
             ? `type ${d.name} struct {\n${d.fields.map((f) => `\t${f.name} ${goType(f.type)}`).join("\n")}\n}`
             : `type ${d.name} struct{}`);
           break;
+        case "class": {
+          const tp = d.typeParams?.length ? `[${d.typeParams.map((t) => `${t} any`).join(", ")}]` : "";
+          out.push(d.fields.length
+            ? `type ${d.name}${tp} struct {\n${d.fields.map((f) => `\t${f.name} ${goType(f.type)}`).join("\n")}\n}`
+            : `type ${d.name}${tp} struct{}`);
+          for (const m of d.methods) {
+            if (m.isConstructor) {
+              losses.t1("go/constructor", `constructor of ${d.name} bridged as New${d.name} factory`);
+              const params = m.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ");
+              out.push(`func New${d.name}(${params}) *${d.name} {\n${indent(`this := &${d.name}{}\n${stmtsStr(m.body, stmtOpts)}\nreturn this`)}\n}`);
+            } else {
+              const params = m.params.map((x) => `${x.name} ${goType(x.type)}`).join(", ");
+              const ret = m.ret && m.ret.kind !== "void" ? ` ${goType(m.ret)}` : "";
+              out.push(`func (this *${d.name}) ${m.name}(${params})${ret} {\n${indent(stmtsStr(m.body, stmtOpts))}\n}`);
+            }
+          }
+          break;
+        }
         case "enum":
           out.push(`type ${d.name} int64\n\nconst (\n${d.variants.map((v, i) =>
             `\t${v} ${d.name} = ${i === 0 ? "iota" : i}`).join("\n")}\n)`);
@@ -1062,11 +1166,13 @@ export const go = definePreset({
     const body = out.join("\n\n");
     if (flags.fmt && !imports.some((x) => x.source === "fmt")) imports.push({ source: "fmt" });
     if (flags.math && !imports.some((x) => x.source === "math")) imports.push({ source: "math" });
+    if (flags.strings && !imports.some((x) => x.source === "strings")) imports.push({ source: "strings" });
     const importLines: string[] = [];
     const dropped: string[] = [];
     for (const imp of imports) {
       const seg = imp.alias ?? imp.source.split("/").pop()!;
       const used = imp.source === "fmt" && flags.fmt || imp.source === "math" && flags.math ||
+        imp.source === "strings" && flags.strings ||
         imp.alias === "_" || imp.alias === "." ||
         body.includes(`${seg}.`) ||
         (imp.names ?? []).some((n) => new RegExp(`\\b${n}\\b`).test(body));
