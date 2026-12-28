@@ -22,7 +22,7 @@ import { indent, lowerModule, mergeMainDecls } from "../emit";
 import {
   BraceParser, expandCompoundAssign, hoistBlockLambdas, lowerNestedDecls,
   makeOnce, nativeDecl, parseExprStr, runScans, scanEmit, stripComments,
-  stubUnsupported, typeStr, type LiftCfg, type Once, type Scan,
+  stubUnsupported, typeStr, walk, type LiftCfg, type Once, type Scan,
   type TypeTable,
 } from "./megacook-shared";
 
@@ -101,6 +101,7 @@ type ExprCfg = {
   binFn?: (op: string, l: Expr, r: Expr, self: (e: Expr) => string) => string | null;
   newFn?: (e: Extract<Expr, { kind: "new" }>, self: (e: Expr) => string) => string;
   concatOp?: string; // string + x lowers to this operator (T1)
+  interpFn?: (parts: Expr[], self: (e: Expr) => string) => string;
   ternaryFn?: (e: Extract<Expr, { kind: "ternary" }>, self: (e: Expr) => string) => string;
 };
 function makeEx(cfg: ExprCfg): (e: Expr) => string {
@@ -111,10 +112,13 @@ function makeEx(cfg: ExprCfg): (e: Expr) => string {
       case "string": return cfg.stringFn ? cfg.stringFn(e.value) : JSON.stringify(e.value);
       case "null": return cfg.nullLit ?? "null";
       case "name": return cfg.nameFn ? cfg.nameFn(e.name) : e.name;
-      case "interp":
+      case "interp": {
         cfg.once("T1", `${cfg.lang}/interp`, "string interpolation lowered to concatenation");
-        return e.parts.map((p) => typeof p === "string" ? self({ kind: "string", value: p }) : self(p))
-          .join(` ${cfg.concatOp ?? "+"} `);
+        const parts = e.parts.map((p) =>
+          typeof p === "string" ? { kind: "string", value: p } as Expr : p);
+        return cfg.interpFn ? cfg.interpFn(parts, self)
+          : parts.map(self).join(` ${cfg.concatOp ?? "+"} `);
+      }
       case "array": return cfg.arrayFn ? cfg.arrayFn(e.items.map(self)) : `[${e.items.map(self).join(", ")}]`;
       case "map":
         if (cfg.mapFn) return cfg.mapFn(e.entries, self);
@@ -314,6 +318,9 @@ type BraceCfg = {
   importLine?: (source: string) => string;
   header?: string;
   caps?: { lambda?: boolean; map?: boolean; null?: boolean };
+  /** extra emit-side T2 scan over the unlowered module (e.g. classes
+   *  whose lowering would emit invalid code in this language) */
+  emitScan?: (module: Module, once: Once) => void;
   qualifyCalls?: string;
   structLine?: (d: Extract<Decl, { kind: "struct" }>, ty: (t?: Type) => string) => string;
   lowerForRange?: boolean; // no counted-for: emit let+while+inc (continue T2s)
@@ -708,6 +715,7 @@ function bracePreset(cfg: BraceCfg): LanguagePreset {
     emit(module) {
       const losses = new Losses();
       const once = makeOnce(losses);
+      cfg.emitScan?.(module, once);
       // enum -> ordinal consts; class -> array-repr fns where maps are
       // unsupported (struct stays native via structLine). objective-cpp
       // is another track's preset: leave its emit exactly as-is.
@@ -1397,20 +1405,70 @@ export const xtend = bracePreset({
   },
 });
 
+// Objective-C++: Foundation types for collections (NSArray/NSDictionary
+// of NSNumber), std::string for strings (NSString* has no operator+;
+// `s + @"!"` and NSLog(@"%O", int) were emitted before and do not
+// compile), slopString/slopPrint helpers for concat/print of untyped
+// values. The Foundation header is load-bearing: without it NSLog/
+// NSString are undeclared and clang fails instead of the verify spec's
+// missingEnv skip naming the absent Foundation headers (macOS/GNUstep).
+const OBJCPP_HEADER = [
+  "#import <Foundation/Foundation.h>",
+  "#include <iostream>",
+  "#include <sstream>",
+  "#include <string>",
+  // Overloads, not templates / message sends: the lift scans refuse
+  // those in user code and must not fire on our own header.
+  "static inline std::string slopString(const std::string &v) { return v; }",
+  "static inline std::string slopString(NSString *v) { return v.UTF8String; }",
+  "static inline std::string slopString(const char *v) { return v; }",
+  "static inline std::string slopString(int v) { return std::to_string(v); }",
+  "static inline std::string slopString(long v) { return std::to_string(v); }",
+  "static inline std::string slopString(double v) { std::ostringstream os; os << v; return os.str(); }",
+  "static inline std::string slopString(bool v) { return v ? \"true\" : \"false\"; }",
+  "static inline void slopPrint(const std::string &v) { std::cout << v << std::endl; }",
+  "static inline void slopPrint(NSString *v) { std::cout << v.UTF8String << std::endl; }",
+  "static inline void slopPrint(const char *v) { std::cout << v << std::endl; }",
+  "static inline void slopPrint(int v) { std::cout << v << std::endl; }",
+  "static inline void slopPrint(long v) { std::cout << v << std::endl; }",
+  "static inline void slopPrint(double v) { std::cout << v << std::endl; }",
+  "static inline void slopPrint(bool v) { std::cout << (v ? \"true\" : \"false\") << std::endl; }",
+].join("\n");
 export const objectiveCpp = bracePreset({
   id: "objective-cpp", name: "Objective-C++", ext: ["mm"],
   sem: sem({ intOverflow: "wrap", division: "trunc", truthiness: "c-like", null: "null", string: "utf16", async: "none", memory: "rc" }),
-  types: cTypes({ NSInteger: T.int, CGFloat: T.float, BOOL: T.bool, NSString: T.string }),
-  typeTable: TT("int", "double", "bool", "NSString*", "void", "int"),
+  types: cTypes({ NSInteger: T.int, CGFloat: T.float, BOOL: T.bool, NSString: T.string,
+    NSArray: T.array(T.int), NSDictionary: T.map(T.string, T.int), NSNumber: T.int }),
+  typeTable: TT("int", "double", "bool", "std::string", "void", "int", {
+    arrayOf: () => "NSArray*", mapOf: () => "NSDictionary*",
+  }),
   paramStyle: "type-first", retStyle: "type-first", typeFirst: true,
+  header: OBJCPP_HEADER,
   keywords: { true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
     YES: { kind: "bool", value: true }, NO: { kind: "bool", value: false },
     nil: { kind: "null" }, nullptr: { kind: "null" }, NULL: { kind: "null" } },
+  liftCalls: { slopPrint: "print" },
   preprocess: (src, once) => {
-    let out = stripFmtPrint(/\bNSLog\s*\(\s*@"(?:[^"\\]|\\.)*"\s*,\s*/g, "objective-cpp/nslog-format")(src, once);
+    let out = src;
+    // Strip our own emitted helpers/header types so emit -> lift is clean.
+    out = out.replace(/^static inline (?:std::string|void) slop(?:String|Print)\([^\n]*\n/gm, "");
+    out = out.replace(/\bstd::string\b/g, "NSString");
+    // [(xs[0]) intValue] / [(counts["a"]) intValue] -> xs[0] / counts["a"]
+    out = out.replace(/\[\(([^[\]]*(?:\[[^\]]*\])?)\) intValue\]/g, "$1");
+    // for (NSNumber *v_ in xs) if (int v = [v_ intValue], true) { -> for (id v in xs) {
+    out = out.replace(/for \(NSNumber \*(\w+)_ in ([^)]+)\) if \(int \1 = \1_\.intValue, true\) \{/g,
+      "for (id $1 in $2) {");
+    // slopString(x) is identity on lift (innermost-first, repeat)
+    for (let prev = ""; prev !== out;) {
+      prev = out;
+      out = out.replace(/\bslopString\(([^()]*)\)/g, "$1");
+    }
+    out = stripFmtPrint(/\bNSLog\s*\(\s*@"(?:[^"\\]|\\.)*"\s*,\s*/g, "objective-cpp/nslog-format")(out, once);
     out = out.replace(/@"((?:[^"\\]|\\.)*)"/g, '"$1"');
     out = out.replace(/@\[/g, "[").replace(/@\{/g, "{").replace(/@\(([^()]*)\)/g, "($1)");
-    out = out.replace(/\bNSString\s*\*/g, "NSString");
+    out = out.replace(/\bNSString\s*\*/g, "NSString")
+      .replace(/\bNSArray\s*\*/g, "NSArray")
+      .replace(/\bNSDictionary\s*\*/g, "NSDictionary");
     return out;
   },
   scans: [
@@ -1419,24 +1477,76 @@ export const objectiveCpp = bracePreset({
     [/\^\s*\{|\^\s*\(/, "T2", "objective-cpp/block", "blocks not in subset"],
     [/\btemplate\s*</, "T2", "objective-cpp/template", "C++ templates not in subset"],
   ],
+  emitScan: (module, once) => {
+    // Class lowering emits `Counter this` / `c.bump(5)` — `this` is a
+    // C++ keyword and bump is a free function, so it cannot compile.
+    walk(module, (o) => {
+      if (o.kind === "class")
+        once("T2", "objective-cpp/class",
+          "class decl has no Objective-C++ form in this subset " +
+          "(@interface not modelled; lowering would emit invalid C++)");
+      // translate() lowers classes before emit: the flattened form is
+      // a `this` param/name, which is a C++ keyword.
+      if ((o.kind === "fn" &&
+           ((o.params as Param[] | undefined) ?? []).some((pp) => pp.name === "this")) ||
+          (o.kind === "name" && o.name === "this"))
+        once("T2", "objective-cpp/class",
+          "lowered class uses `this`, a C++ keyword; classes not in subset");
+      if (o.kind === "call" && (o.callee as Expr | undefined)?.kind === "member")
+        once("T2", "objective-cpp/member-call",
+          "member call has no Objective-C++ form in this subset");
+      if (o.kind === "index" &&
+          ["string", "interp"].includes((o.object as Expr | undefined)?.kind ?? ""))
+        once("T2", "objective-cpp/string-index",
+          "string indexing not in subset (collections unbox via intValue)");
+    });
+  },
   mainStyle: "main-fn", mainHead: "int main() {",
-  letLine: (s, ex, ty) => `${s.mutable ? "" : "const "}${ty(s.type)} ${s.name}${s.init ? ` = ${ex(s.init)}` : ""}`,
+  // Untyped lets defaulted to int (`int name = @"slop"`, `int nums =
+  // @[...]`): infer the obvious type from the initializer instead.
+  letLine: (s, ex, ty) => {
+    const inferred = !s.type && s.init ? {
+      string: "std::string", interp: "std::string", array: "NSArray*",
+      map: "NSDictionary*", int: "int", float: "double", bool: "bool",
+      index: "int",
+    }[s.init.kind] : undefined;
+    const concat = !s.type && s.init?.kind === "binary" && s.init.op === "+" &&
+      (s.init.left.kind === "string" || s.init.right.kind === "string" ||
+       s.init.left.kind === "interp" || s.init.right.kind === "interp");
+    return `${s.mutable ? "" : "const "}${concat ? "std::string" : inferred ?? ty(s.type)} ${s.name}${s.init ? ` = ${ex(s.init)}` : ""}`;
+  },
   fnHead: (d, ty) => `${ty(d.ret)} ${d.name}(${d.params.map((p) => `${ty(p.type)} ${p.name}`).join(", ")}) {`,
   caps: { map: true, lambda: false },
   stmt: {
     forRange: (s, e) => `for (int ${s.name} = ${e(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${e(s.to)}; ${s.name}++) {`,
-    forEach: (s, e) => `for (id ${s.name} in ${e(s.iter)}) {`,
+    // Fast enumeration yields NSNumber*; unbox to int for the body
+    // (C++17 if-init keeps the single closing brace).
+    forEach: (s, e) => `for (NSNumber *${s.name}_ in ${e(s.iter)}) if (int ${s.name} = ${s.name}_.intValue, true) {`,
   },
   expr: {
     arrayFn: (items) => `@[${items.map((i) => `@(${i})`).join(", ")}]`,
-    mapFn: (es, self) => `@{${es.map((e) => `${self(e.key)}: @(${self(e.value)})`).join(", ")}}`,
+    mapFn: (es, self) => `@{${es.map((e) =>
+      `${e.key.kind === "string" ? `@"${e.key.value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : `@(${self(e.key)})`}: @(${self(e.value)})`).join(", ")}}`,
     trueLit: "YES", falseLit: "NO", nullLit: "nil",
-    stringFn: (v) => `@"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`,
+    indexFn: (obj, idx, self) =>
+      `[(${self(obj)}[${idx.kind === "string"
+        ? `@"${idx.value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+        : self(idx)}]) intValue]`,
+    binFn: (op, l, r, self) => {
+      const stringy = (e: Expr): boolean => e.kind === "string" ||
+        e.kind === "interp" ||
+        (e.kind === "binary" && e.op === "+" && (stringy(e.left) || stringy(e.right)));
+      return op === "+" && (stringy(l) || stringy(r))
+        ? `(slopString(${self(l)}) + slopString(${self(r)}))` : null;
+    },
+    interpFn: (parts, self) =>
+      `(${parts.map((p) => `slopString(${self(p)})`).join(" + ")})`,
     callFn: (callee, args, self) => callee.kind === "name" && callee.name === "print"
-      ? `NSLog(@"%O", ${args.map(self).join(", ")})` : null,
+      ? args.map((a) => `slopPrint(${self(a)})`).join("; ") : null,
   },
   importRes: [[/^\s*#(?:import|include)\s*[<"]([^>"]+)[>"].*$/gm, "include"]],
-  importLine: (s) => `#import <${s}>`,
+  importLine: (s) => s === "Foundation/Foundation.h" || s.includes("/")
+    ? `#import <${s}>` : `#include <${s}>`,
   structLine: (d, ty) => `struct ${d.name} {\n${d.fields.map((f) => `  ${ty(f.type)} ${f.name};`).join("\n")}\n};`,
 });
 

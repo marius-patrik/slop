@@ -634,6 +634,22 @@ function emitAmaranth(module: Module): { code: string; losses: Losses } {
   const losses = new Losses(); const once = makeOnce(losses);
   scanEmit(module, { lang: "amaranth", string: false, float: false, map: false,
     widthNote: "IR int emitted as Signal(8); width/shape not in IR" }, losses);
+  // Constructs with no Elaboratable form were emitted as host Python
+  // (`print(add(2, 3))` inside elaborate, calling an Elaboratable as a
+  // function) — syntactically plausible, semantically fake. Refuse T2.
+  const fnNames = new Set(module.decls.filter((d) => d.kind === "fn")
+    .map((d) => (d as { name: string }).name));
+  walk(module, (o) => {
+    const callee = o.callee as Expr | undefined;
+    if (o.kind !== "call" || callee?.kind !== "name") return;
+    if (callee.name === "print")
+      once("T2", "amaranth/print",
+        "print has no hardware equivalent in the Elaboratable subset");
+    else if (fnNames.has(callee.name))
+      once("T2", "amaranth/fn-call",
+        `call to ${callee.name}() cannot emit: an Elaboratable is not a ` +
+        "callable function (submodule instantiation not in subset)");
+  });
   const expr = makeExpr({
     op: { "&&": "&", "||": "|" },
     trueLit: "True", falseLit: "False", nullLit: "None",
@@ -656,11 +672,13 @@ function emitAmaranth(module: Module): { code: string; losses: Losses } {
       case "struct":
         once("T1", "amaranth/struct", "struct emitted as data.Struct; layout not in IR");
         out.push(`class ${d.name}(data.Struct):`);
+        if (!d.fields.length) out.push("    pass");
         for (const f of d.fields)
           out.push(`    ${f.name}: ${f.type?.kind === "bool" ? "unsigned(1)" : "unsigned(8)"}`);
         break;
       case "enum":
         out.push(`class ${d.name}(enum.Enum, shape=unsigned(8)):`);
+        if (!d.variants.length) out.push("    pass");
         d.variants.forEach((v, idx) => out.push(`    ${v} = ${idx}`));
         break;
       case "alias":
@@ -672,27 +690,76 @@ function emitAmaranth(module: Module): { code: string; losses: Losses } {
       case "doc": once("T2", "amaranth/doc", "doc decl has no Amaranth equivalent"); break;
       case "fn": {
         once("T1", "amaranth/elaboratable-as-fn", "fn emitted as Elaboratable; clocking not synthesized");
-        const retStmt = d.body.find((s) => s.kind === "return");
-        const outputName = retStmt?.kind === "return" && retStmt.value?.kind === "name"
-          ? retStmt.value.name : "y";
-        const signals = new Set<string>(d.params.map((p) => p.name));
-        let returnsValue = false;
-        walk(d.body, (o) => { if (o.kind === "return" && o.value) returnsValue = true; });
-        if ((d.ret && d.ret.kind !== "void") || returnsValue) signals.add(outputName);
+        // Output signal: reuse the returned name only for the lifted
+        // Elaboratable shape (a let-local output, not a param — reusing
+        // a param made clamp drive its own input `value`). Otherwise a
+        // fresh `y` (suffixed on collision).
+        const paramNames = new Set(d.params.map((p) => p.name));
+        const letNames = new Set<string>();
+        walk(d.body, (o) => { if (o.kind === "let") letNames.add(o.name as string); });
+        const lastStmt = d.body[d.body.length - 1];
+        const returnedLocal = lastStmt?.kind === "return" &&
+          lastStmt.value?.kind === "name" && letNames.has(lastStmt.value.name) &&
+          !paramNames.has(lastStmt.value.name) ? lastStmt.value.name : null;
+        let outputName = returnedLocal ?? "y";
+        while (!returnedLocal && (paramNames.has(outputName) || letNames.has(outputName)))
+          outputName += "_out";
+        const signals = new Set<string>(paramNames);
+        let returnCount = 0;
+        walk(d.body, (o) => { if (o.kind === "return" && o.value) returnCount++; });
+        if ((d.ret && d.ret.kind !== "void") || returnCount) signals.add(outputName);
+        for (const n of letNames) signals.add(n);
+        // Multiple returns: only the default-first shape is synthesized
+        // (final return = default comb assignment, conditional returns
+        // in preceding ifs override it — last comb assignment wins).
+        // Anything else would silently drop/override a return: T2.
+        const defaultFirst = returnCount > 1 && lastStmt?.kind === "return" &&
+          !!lastStmt.value && d.body.slice(0, -1).every((s) => s.kind === "if");
+        if (returnCount > 1 && !defaultFirst)
+          once("T2", "amaranth/multiple-return",
+            `${d.name} has ${returnCount} return points; only a final ` +
+            "return with conditional returns in preceding ifs synthesizes");
+        // Elaboration-time for: range() over a Signal is not elaborable,
+        // and accumulating a signal in comb is a combinational loop.
         walk(d.body, (o) => {
-          if (o.kind === "let") signals.add(o.name as string);
+          if (o.kind === "forRange") {
+            const lit = (e: Expr) => e.kind === "int";
+            if (!lit(o.from as Expr) || !lit(o.to as Expr))
+              once("T2", "amaranth/for-generate-bound",
+                "for-range bound is not an elaboration-time constant " +
+                "(range() over a Signal does not elaborate)");
+            let accumulates = false;
+            walk(o.body, (b) => {
+              const target = b.target as Expr | undefined;
+              if (b.kind === "assign" && target?.kind === "name" &&
+                  signals.has(target.name)) accumulates = true;
+            });
+            if (accumulates)
+              once("T2", "amaranth/for-accumulate",
+                "for-range body assigns a signal each iteration; comb " +
+                "accumulation is a combinational loop, not hardware");
+          }
+          const iter = o.iter as Expr | undefined;
+          if (o.kind === "forEach" && iter?.kind === "name" &&
+              signals.has(iter.name))
+            once("T2", "amaranth/for-each",
+              "for-each over a signal has no hardware equivalent in subset");
         });
         out.push(`class ${d.name}(Elaboratable):`);
         out.push("    def __init__(self):");
+        if (!signals.size) out.push("        pass");
         for (const s of signals) out.push(`        self.${s} = Signal(8)`);
         out.push("    def elaborate(self, platform):");
         out.push("        m = Module()");
-        const body = d.body.filter((s) =>
+        let body = d.body.filter((s) =>
           !(s.kind === "let" && s.name === outputName && s.mutable && !s.init) &&
-          !(s.kind === "return" && s.value?.kind === "name" && s.value.name === outputName));
+          !(returnedLocal && s.kind === "return" &&
+            s.value?.kind === "name" && s.value.name === outputName));
+        if (defaultFirst) body = [body[body.length - 1]!, ...body.slice(0, -1)];
+        const sigExpr = (e: Expr) => amExpr(e).replace(/\b([a-z_][\w]*)\b/g,
+          (mm, n) => signals.has(n) ? `self.${n}` : mm);
         const stmts = makeStmts({
-          expr: (e) => amExpr(e).replace(/\b([a-z_][\w]*)\b/g, (mm, n) =>
-            signals.has(n) ? `self.${n}` : mm),
+          expr: sigExpr,
           type: () => "Signal(8)", semi: "",
           letDecl: (s, ex) => s.init
             ? `m.d.comb += self.${s.name}.eq(${ex(s.init)})` : `# signal ${s.name}`,
@@ -704,16 +771,19 @@ function emitAmaranth(module: Module): { code: string; losses: Losses } {
           },
           forRange: (s, body) => {
             once("T1", "amaranth/for-generate", "for-range emitted as elaboration-time loop");
-            return `for ${s.name} in range(${amExpr(s.from)}, ${amExpr(s.to)}):\n${indent(body)}`;
+            return `for ${s.name} in range(${sigExpr(s.from)}, ${sigExpr(s.to)}):\n${indent(body)}`;
           },
-          forEach: (s, body) => `for ${s.name} in ${amExpr(s.iter)}:\n${indent(body)}`,
+          forEach: (s, body) => `for ${s.name} in ${sigExpr(s.iter)}:\n${indent(body)}`,
           comment: (t) => `# ${t}`,
           returnKw: `m.d.comb += self.${outputName}.eq`,
         });
-        // assign stmts render as `self.y = expr`; rewrite to .eq form
+        // assign stmts render as `self.y = expr` / `self.y += expr`;
+        // rewrite both to .eq form (Signal += is not a comb assignment)
         const rendered = stmts(body).split("\n").map((l) => {
           const m = l.match(/^(\s*)(self\.[\w]+) = (.+)$/);
           if (m) return `${m[1]}m.d.comb += ${m[2]}.eq(${m[3]})`;
+          const c = l.match(/^(\s*)(self\.[\w]+) (\+=|-=|\*=) (.+)$/);
+          if (c) return `${c[1]}m.d.comb += ${c[2]}.eq(${c[2]} ${c[3]![0]} ${c[4]})`;
           const r = l.match(/^(\s*)m\.d\.comb \+= (self\.[\w]+)\.eq (.+)$/);
           return r ? `${r[1]}m.d.comb += ${r[2]}.eq(${r[3]})` : l;
         }).join("\n");
