@@ -1,13 +1,15 @@
 // C preset + shared C-family core (C++ is a thin config in cpp.ts, like
 // java.ts/csharp.ts). Lift: #include/#define, fn/struct/union/enum/typedef,
 // pointers bridged as option (T1), printf/puts <-> print, for/while/do-while,
-// switch/goto/malloc/ternary/macros: T2 loss entries, never silent drops.
+// goto/malloc/macros: T2 loss entries, never silent drops.
+// switch (fallthrough preserved) and ternary lower exactly/T1.
 import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type Semantics } from "../preset";
-import { exprStr, indent, mergeMainDecls, stmtStr, stmtsStr, type StmtOpts } from "../emit";
+import { declToMarker, enumValueDecls, isInterfaceClass, markerInfo } from "./megacook-shared";
+import { exprStr, indent, mergeMainDecls, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 export type CFamilyOpts = {
   id: string; name: string; extensions: string[]; semantics: Semantics; cpp?: boolean;
@@ -72,7 +74,7 @@ function parseType(p: Parser, ctx: Ctx): ParsedType {
     t = T.int; // bare `long x` / `unsigned x`: next ident is the declarator
   } else if (v === "struct" || v === "enum" || v === "class" || v === "union") {
     p.next();
-    if (v === "union") t2(l, `${lang}/union`, "union type is native-only; lowered to struct shape");
+    if (v === "union") t1(l, `${lang}/union`, "union lowered to struct shape; member overlap not preserved");
     if (p.peek().kind === "ident") t = T.named(p.next().value);
     else { // anonymous struct/enum in type position
       if (p.is("{")) skipBalanced(p, "{", "}");
@@ -378,13 +380,15 @@ function parseCExpr(p: Parser, ctx: Ctx, minPrec = 0): Expr {
   let left = p.parseUnary();
   for (;;) {
     const v = p.peek().value;
-    if (v === "?" && minPrec === 0) { // ternary: parsed, T2, kept as ?: binary
+    if (v === "?" && minPrec === 0) { // ternary -> IR ternary (exact)
       p.next();
-      const then = p.is(":") ? left : parseCExpr(p, ctx); // GNU a ?: b
+      const gnu = p.is(":");
+      const then = gnu ? left : parseCExpr(p, ctx); // GNU a ?: b
       p.expect(":");
       const els = parseCExpr(p, ctx);
-      t2(ctx.losses, `${ctx.lang}/ternary`, "ternary ?: has no IR equivalent; kept verbatim for same-language emit");
-      left = { kind: "binary", op: "?:", left, right: { kind: "binary", op: ":", left: then, right: els } };
+      if (gnu) t1(ctx.losses, `${ctx.lang}/ternary`,
+        "GNU a ?: b lowered to IR ternary; condition evaluated twice");
+      left = { kind: "ternary", cond: left, then, else: els };
       continue;
     }
     const assign = ASSIGN_OPS.has(v) ||
@@ -573,9 +577,15 @@ function primaryHook(p: Parser, ctx: Ctx): Expr | null {
     t2(l, "cpp/delete", "delete is native-only (manual memory)");
     return { kind: "call", callee: { kind: "name", name: "delete" }, args: [p.parseUnary()] };
   }
-  if (v === "throw" || v === "co_await" || v === "co_yield" || v === "co_return") {
+  if (v === "co_await") {
     p.next();
-    t2(l, `${lang}/${v.replace("_", "-")}`, `${v} is native-only`);
+    t1(l, "cpp/co-await", "co_await lifted as IR await; coroutine frame not in IR");
+    return { kind: "await", expr: parseCExpr(p, ctx) };
+  }
+  if (v === "throw" || v === "co_yield" || v === "co_return") {
+    p.next();
+    if (v === "throw") t1(l, "cpp/throw", "throw lifted as IR throw");
+    else t2(l, `${lang}/${v.replace("_", "-")}`, `${v} is native-only`);
     const arg = p.is(";") || p.is(")") || p.is(",") ? [] : [parseCExpr(p, ctx)];
     return { kind: "call", callee: { kind: "name", name: v }, args: arg };
   }
@@ -697,7 +707,9 @@ function parseParams(p: Parser, ctx: Ctx): Param[] {
   if (p.is("void") && p.peek(1).value === ")") { p.next(); p.next(); return params; }
   do {
     if (p.match("...")) {
-      t2(ctx.losses, `${ctx.lang}/variadic`, "variadic ... parameters are native-only");
+      t1(ctx.losses, `${ctx.lang}/variadic`,
+        "variadic ... parameter bridged as variadic args; va_list access not preserved");
+      params.push({ name: "args", variadic: true });
       break;
     }
     // function-pointer parameter: ret (*name)(params)
@@ -713,7 +725,7 @@ function parseParams(p: Parser, ctx: Ctx): Param[] {
       const name = p.peek().kind === "ident" ? p.next().value : "_cb";
       p.expect(")");
       const inner = parseParams(p, ctx);
-      t2(ctx.losses, `${ctx.lang}/fn-pointer`, "function pointer parameter is native-only");
+      t1(ctx.losses, `${ctx.lang}/fn-pointer`, "function pointer parameter bridged as function type");
       params.push({ name, type: { kind: "fn", params: inner.map((x) => x.type ?? T.any), ret: ty } });
       continue;
     }
@@ -766,7 +778,7 @@ function parseDeclarator(p: Parser, ctx: Ctx, base: Type, opts: { fnOk?: boolean
     const name = p.peek().kind === "ident" ? p.next().value : "_fp";
     p.expect(")");
     const params = parseParams(p, ctx);
-    t2(ctx.losses, `${ctx.lang}/fn-pointer`, "function pointer is native-only");
+    t1(ctx.losses, `${ctx.lang}/fn-pointer`, "function pointer bridged as function type");
     return { name, type: { kind: "fn", params: params.map((x) => x.type ?? T.any), ret: ty } };
   }
   let name = "";
@@ -991,7 +1003,7 @@ function streamStmt(e: Expr, ctx: Ctx): Stmt[] | null {
     const parts = spine(e, "<<");
     const head = flat(parts[0]!);
     if (head === "std.cout" || head === "cout" || head === "std.cerr" || head === "cerr") {
-      if (head.includes("cerr")) t2(ctx.losses, "cpp/cerr", "std::cerr lowered to print (stdout)");
+      if (head.includes("cerr")) t1(ctx.losses, "cpp/cerr", "std::cerr lowered to print (stdout); stream distinction not preserved");
       const segs = parts.slice(1).filter((a) => flat(a) !== "std.endl" && flat(a) !== "endl");
       const interpParts: (string | Expr)[] = [];
       for (const seg of segs) {
@@ -1007,7 +1019,7 @@ function streamStmt(e: Expr, ctx: Ctx): Stmt[] | null {
     const parts = spine(e, ">>");
     const head = flat(parts[0]!);
     if (head === "std.cin" || head === "cin") {
-      t2(ctx.losses, "cpp/cin", "std::cin input is native-only; lowered to input()");
+      t1(ctx.losses, "cpp/cin", "std::cin lowered to input(); formatted extraction/typing not preserved");
       return parts.slice(1).map((target) => ({ kind: "assign" as const, target, op: "=",
         value: { kind: "call" as const, callee: { kind: "name" as const, name: "input" }, args: [] } }));
     }
@@ -1024,7 +1036,8 @@ function exprToStmt(e: Expr, ctx: Ctx): Stmt[] {
 }
 
 function parseSwitch(p: Parser, ctx: Ctx): Stmt[] {
-  t2(ctx.losses, `${ctx.lang}/switch`, "switch has no IR equivalent; lowered to if/else (fallthrough lost)");
+  t1(ctx.losses, `${ctx.lang}/switch`,
+    "switch lowered to if/else chain; fallthrough preserved, Duff's device not modelled");
   p.expect("(");
   const disc = parseCExpr(p, ctx);
   p.expect(")");
@@ -1042,20 +1055,12 @@ function parseSwitch(p: Parser, ctx: Ctx): Stmt[] {
       cur = { values: null, body: [] }; cases.push(cur);
     } else {
       const stmts = parseStmt(p, ctx);
-      if (cur) cur.body.push(...stmts.filter((s) => s.kind !== "break"));
+      if (cur) cur.body.push(...stmts); // keep break: fallthrough semantics
     }
   }
   p.expect("}");
-  let els: Stmt[] | undefined;
-  for (let i = cases.length - 1; i >= 0; i--) {
-    const c = cases[i]!;
-    if (!c.values) { els = c.body; continue; }
-    const cond = c.values.map((val): Expr =>
-      ({ kind: "binary", op: "==", left: disc, right: val }))
-      .reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b }));
-    els = [{ kind: "if", cond, then: c.body, else: els }];
-  }
-  return els ?? [];
+  return switchToIf(disc, cases, { fallthrough: true, losses: ctx.losses,
+    construct: `${ctx.lang}/switch` });
 }
 
 function parseStmt(p: Parser, ctx: Ctx): Stmt[] {
@@ -1066,6 +1071,20 @@ function parseStmt(p: Parser, ctx: Ctx): Stmt[] {
   if (p.match(";")) return [];
   if (p.is("{")) return parseBlock(p, ctx);
   const v = t.value;
+  if (ctx.cpp && ["class", "struct", "enum", "union"].includes(v) &&
+      p.peek(1).kind === "ident" &&
+      ["{", ":", ";"].includes(p.peek(2).value)) {
+    // local type declaration -> nested-decl marker statement
+    const decls = parseTypeDecl(p, ctx);
+    p.match(";");
+    t1(l, "cpp/nested-type", "nested type kept as marker declaration");
+    return decls.map((d): Stmt => d.kind === "const"
+      ? { kind: "let", name: d.name, mutable: false, init: d.value }
+      : d.kind === "fn"
+        ? { kind: "let", name: d.name, mutable: false,
+            init: { kind: "lambda", params: d.params, ret: d.ret, body: d.body, async: d.async } }
+        : { kind: "expr", expr: declToMarker(d) });
+  }
 
   if (v === "if") {
     p.next(); p.match("constexpr");
@@ -1170,18 +1189,47 @@ function parseStmt(p: Parser, ctx: Ctx): Stmt[] {
   }
   if (v === "try") {
     p.next();
-    t2(l, `${lang}/try`, "try/catch is native-only; bodies concatenated");
-    const out = parseBody(p, ctx);
-    while (p.match("catch")) {
-      if (p.is("(")) skipBalanced(p, "(", ")");
-      out.push(...parseBody(p, ctx));
+    if (!ctx.cpp) {
+      t2(l, "c/try", "try/catch is not C; bodies concatenated");
+      const out = parseBody(p, ctx);
+      while (p.match("catch")) {
+        if (p.is("(")) skipBalanced(p, "(", ")");
+        out.push(...parseBody(p, ctx));
+      }
+      return out;
     }
-    return out;
+    const body = parseBody(p, ctx);
+    const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
+    while (p.match("catch")) {
+      let ctype: string | undefined, cname: string | undefined;
+      if (p.match("(")) {
+        const words: string[] = [];
+        while (!p.is(")") && !p.eof()) {
+          const tok = p.next();
+          if (tok.kind === "ident" && !["const", "volatile"].includes(tok.value))
+            words.push(tok.value);
+          if (tok.value === "...") words.push("...");
+        }
+        p.expect(")");
+        if (words.includes("...")) ctype = undefined;
+        else if (words.length >= 2) {
+          ctype = words.slice(0, -1).join("::").replace(/::(exception|runtime_error)/, "::$1");
+          cname = words[words.length - 1];
+          // std exception: words were [std, exception, e]
+          if (words[0] === "std") ctype = `std::${words[1]}`;
+        } else if (words.length === 1) ctype = words[0];
+      }
+      catches.push({ name: cname, type: ctype, body: parseBody(p, ctx) });
+    }
+    const first = catches[0];
+    return [{ kind: "try", body, catchName: first?.name, catchType: first?.type,
+      catchBody: first?.body, catches: catches.length > 1 ? catches : undefined }];
   }
   if (v === "throw") {
-    const e = primaryHook(p, ctx)!;
+    p.next();
+    const value = p.is(";") ? undefined : parseCExpr(p, ctx);
     p.expect(";");
-    return [{ kind: "expr", expr: e }];
+    return [{ kind: "throw", value }];
   }
   if (["asm", "__asm__", "__asm"].includes(v)) {
     p.next();
@@ -1207,18 +1255,17 @@ function parseStmt(p: Parser, ctx: Ctx): Stmt[] {
 }
 
 // ---------- lift: declarations ----------
-function parseEnumBody(p: Parser, ctx: Ctx): string[] {
+function parseEnumBody(p: Parser, ctx: Ctx): { name: string; value?: Expr }[] {
   p.expect("{");
-  const variants: string[] = [];
-  let explicit = false;
+  const variants: { name: string; value?: Expr }[] = [];
   while (!p.eof() && !p.is("}")) {
     if (p.peek().kind === "comment") { p.next(); continue; }
-    variants.push(p.ident());
-    if (p.match("=")) { explicit = true; parseCExpr(p, ctx); }
+    const name = p.ident();
+    const value = p.match("=") ? parseCExpr(p, ctx) : undefined;
+    variants.push({ name, value });
     if (!p.match(",")) break;
   }
   p.expect("}");
-  if (explicit) t1(ctx.losses, `${ctx.lang}/enum-value`, "explicit enum values dropped; sequential numbering assumed");
   return variants;
 }
 
@@ -1325,8 +1372,12 @@ function parseClassBody(p: Parser, ctx: Ctx, className: string): Decl[] {
       continue;
     }
     // constructor / destructor: Name(params) / ~Name(params), no return type
+    // (possibly virtual: virtual ~Name() = default;)
     if ((t.value === className && p.peek(1).value === "(") ||
-        (t.value === "~" && p.peek(1).value === className)) {
+        (t.value === "~" && p.peek(1).value === className) ||
+        (t.value === "virtual" && p.peek(1).value === "~" &&
+         p.peek(2).value === className)) {
+      p.match("virtual");
       const isDtor = p.match("~");
       p.next(); // class name
       const params = parseParams(p, ctx);
@@ -1428,7 +1479,8 @@ function parseTypeDecl(p: Parser, ctx: Ctx, opts: { typedef?: boolean } = {}): D
     if (!p.is("{")) { p.expect(";"); return name ? [{ kind: "enum", name, variants: [] }] : []; }
     const variants = parseEnumBody(p, ctx);
     const out: Decl[] = [];
-    if (name) { ctx.types.add(name); out.push({ kind: "enum", name, variants, exported: true }); }
+    if (name) { ctx.types.add(name);
+      out.push(...enumValueDecls(name, variants, lang, l, true)); }
     // trailing declarators: enum {...} x; / anonymous enum constants
     if (!p.match(";")) {
       for (;;) {
@@ -1440,14 +1492,15 @@ function parseTypeDecl(p: Parser, ctx: Ctx, opts: { typedef?: boolean } = {}): D
     }
     if (!name && !out.length) { // anonymous enum: constants
       t1(l, `${lang}/anonymous-enum`, "anonymous enum lowered to int constants");
-      variants.forEach((vName, idx) =>
-        out.push({ kind: "const", name: vName, type: T.int, value: { kind: "int", value: idx } }));
+      variants.forEach((v, idx) =>
+        out.push({ kind: "const", name: v.name, type: T.int,
+          value: v.value ?? { kind: "int", value: idx } }));
     }
     return out;
   }
   const name = p.peek().kind === "ident" ? p.next().value : "";
   p.match("final");
-  if (kw === "union") t2(l, `${lang}/union`, "union is native-only; lowered to struct shape");
+  if (kw === "union") t1(l, `${lang}/union`, "union lowered to struct shape; member overlap not preserved");
   if (p.match(":")) { // inheritance
     t2(l, "cpp/inheritance", "base classes are native-only; dropped");
     while (!p.eof() && !p.is("{") && !p.is(";")) p.next();
@@ -2466,7 +2519,50 @@ function stmtC(s: Stmt, ec: ECtx): string {
       return `${exprC(s.target, ec)} ${s.op} ${exprC(s.value, ec)};`;
     }
     case "return": return `return${s.value ? " " + exprC(s.value, ec) : ""};`;
-    case "expr": return `${exprC(s.expr, ec)};`;
+    case "expr": {
+      const mk = markerInfo(s.expr);
+      if (mk) {
+        if (mk.kind === "enum")
+          return `enum ${mk.name} { ${mk.variants.map((v) =>
+            `${v.name}${v.value.kind !== "null" ? ` = ${exprC(v.value, ec)}` : ""}`).join(", ")} };`;
+        if (!ec.cpp) {
+          t1(l, `c/nested-${mk.kind}`,
+            `nested ${mk.kind} ${mk.name} lowered to struct + free functions`);
+          const fields = mk.fields.map((f) => `  long long ${f.name};`).join("\n");
+          const fns = mk.methods.map((m) => {
+            const b = Array.isArray(m.lambda.body) ? m.lambda.body
+              : [{ kind: "return", value: m.lambda.body } as Stmt];
+            return `static long long ${mk.name}_${m.name}(${m.lambda.params.map((x) => `long long ${x.name}`).join(", ")}) {\n${indent(body(b))}\n}`;
+          });
+          return [`struct ${mk.name} {\n${fields || "  long long _unused;"}\n};`,
+            ...fns].join("\n");
+        }
+        const members = [
+          ...mk.fields.map((f) => `  long long ${f.name}${f.value.kind !== "null" && f.value.kind !== "string" ? ` = ${exprC(f.value, ec)}` : ""};`),
+          ...mk.methods.map((m) => {
+            const b = Array.isArray(m.lambda.body) ? m.lambda.body
+              : [{ kind: "return", value: m.lambda.body } as Stmt];
+            const ret = m.lambda.ret ? cType(m.lambda.ret, true, l) : "auto";
+            const params = m.lambda.params.map((x) =>
+              `${x.type ? cType(x.type, true, l) : "auto"} ${x.name}`).join(", ");
+            if (mk.kind === "interface" && !b.length)
+              return `  virtual ${ret === "auto" ? "void" : ret} ${m.name}(${params}) = 0;`;
+            return `  ${m.static ? "static " : ""}${ret} ${m.name}(${params}) {\n${indent(body(b), 2)}\n  }`;
+          }),
+        ];
+        return `class ${mk.name}${mk.extends ? ` : public ${mk.extends}` : ""} {\npublic:\n${members.join("\n")}\n};`;
+      }
+      if (s.expr.kind === "lambda" && s.expr.name) {
+        const lam = s.expr;
+        const b = Array.isArray(lam.body) ? lam.body
+          : [{ kind: "return", value: lam.body } as Stmt];
+        const ret = lam.ret ? cType(lam.ret, ec.cpp, l) : ec.cpp ? "auto" : "long long";
+        const params = lam.params.map((x) =>
+          `${x.type ? cType(x.type, ec.cpp, l) : ec.cpp ? "auto" : "long long"} ${x.name}`).join(", ");
+        return `${ec.cpp ? "" : "static "}${ret} ${lam.name}(${params}) {\n${indent(body(b))}\n}`;
+      }
+      return `${exprC(s.expr, ec)};`;
+    }
     case "if": {
       const els = !s.else?.length ? ""
         : s.else.length === 1 && s.else[0]!.kind === "if"
@@ -2539,14 +2635,23 @@ function stmtC(s: Stmt, ec: ECtx): string {
       const BUILTIN_EXC = new Set(["ZeroDivisionError", "ValueError", "KeyError",
         "IndexError", "TypeError", "RuntimeError", "Exception", "Error",
         "OverflowError", "AttributeError", "NameError", "StopIteration"]);
-      const catchType = !s.catchType ? "std::exception"
-        : BUILTIN_EXC.has(s.catchType) && !ec.structs.has(s.catchType)
-          ? (t1(l, "cpp/exception-type", `${s.catchType} caught as std::exception (no C++ type by that name)`),
-             "std::exception")
-          : s.catchType;
+      const clauses = s.catches?.length ? s.catches
+        : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }] : [];
+      const renderClause = (c: { name?: string; type?: string; body: Stmt[] }) => {
+        const ct = !c.type ? "..."
+          : BUILTIN_EXC.has(c.type) && !ec.structs.has(c.type)
+            ? (t1(l, "cpp/exception-type", `${c.type} caught as std::exception (no C++ type by that name)`),
+               "std::exception")
+            : c.type;
+        return ct === "..."
+          ? ` catch (...) {\n${indent(body(c.body))}\n}`
+          : ` catch (${ct}& ${c.name ?? "e"}) {\n${indent(body(c.body))}\n}`;
+      };
+      if (s.finallyBody)
+        t1(l, "cpp/finally", "finally emitted after try/catch; not run on return/throw exit (C++ has no finally)");
       return `try {\n${indent(body(s.body))}\n}` +
-        (s.catchBody ? ` catch (${catchType}& ${s.catchName ?? "e"}) {\n${indent(body(s.catchBody))}\n}` : "") +
-        (s.finallyBody ? ` /* finally: ${body(s.finallyBody).replace(/\n/g, " ")} */` : "");
+        clauses.map(renderClause).join("") +
+        (s.finallyBody ? `\n${body(s.finallyBody)}` : "");
     }
     case "throw":
       return ec.cpp
@@ -2775,7 +2880,8 @@ function emitC(module0: Module, cpp: boolean) {
         }
         const paramStrs: string[] = [];
         for (const pp of fnSig.params) {
-          let s = !cpp && pp.name === "this" && methodFor.has(d.name)
+          let s = pp.variadic ? "..."
+            : !cpp && pp.name === "this" && methodFor.has(d.name)
             ? `${methodFor.get(d.name)} *this_`
             : declarator(cName(pp.name, ec), pp.type, cpp, losses);
           if (pp.default) {
@@ -2842,6 +2948,18 @@ function emitC(module0: Module, cpp: boolean) {
         break;
       }
       case "class": { // C++ only; C lowered above
+        if (cpp && isInterfaceClass(d)) {
+          const members = [
+            `  virtual ~${d.name}() = default;`,
+            ...d.fields.map((f) => `  ${declarator(cName(f.name, ec), f.type, cpp, losses)};`),
+            ...d.methods.map((m) =>
+              `  virtual ${cType(m.ret, cpp, losses)} ${m.name}(${m.params.map((pp) => declarator(cName(pp.name, ec), pp.type, cpp, losses)).join(", ")}) = 0;`),
+          ];
+          out.push(`class ${d.name}${d.extends ? ` : public ${d.extends}` : ""} {\npublic:\n${members.join("\n")}\n};`);
+          break;
+        }
+        if (d.methods.some((m) => m.async))
+          t2(losses, `${ec.lang}/async-method`, "async method has no C/C++ equivalent in this preset; emitted synchronous");
         const members = [
           ...d.fields.map((f) => `  ${declarator(cName(f.name, ec), ec.fields.get(d.name)?.get(f.name) ?? f.type, cpp, losses)}${f.init ? ` = ${exprC(f.init, ec)}` : ""};`),
           ...d.methods.map((m) => {

@@ -1,12 +1,15 @@
 // Rust preset. Lift: fn/let/const/struct/enum/if/for-range+each/while/return,
 // println!/format!/vec!, closures, Option/HashMap/Vec types, &str borrow (T1).
-// match (literal/or/range/Some patterns) lowers to if/ternary; unsafe/async/spawn/Result/`?`: T2
+// match (literal/or/range/Some patterns) lowers to if/ternary; trait ->
+// interface-class; async fn/.await modelled (T1: executor/spawn not in IR);
+// unsafe/spawn/Result/`?`: T2
 // entries (never a crash) — translate() refuses unless allowLossy.
 import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
+import { declToMarker, enumValueDecls, isInterfaceClass } from "./megacook-shared";
 import { canonicalizeMethods, flattenName, indent, isSpread, isSpreadEntry, mapExprs, matchToTernary, mergeMainDecls, spreadArg, switchToIf } from "../emit";
 
 type Ctx = { losses: Losses; source: string; noStruct: number; parseAdd?: () => Expr };
@@ -399,7 +402,8 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
       const params = e.params.map((pp) => pp.type ? `${pp.name}: ${rustType(pp.type, losses)}` : pp.name).join(", ");
       const body = Array.isArray(e.body)
         ? `{\n${indent(renderStmts(e.body, losses))}\n}` : self(e.body);
-      return `|${params}| ${body}`;
+      return e.async ? `|${params}| async move ${Array.isArray(e.body) ? body : `{ ${body} }`}`
+        : `|${params}| ${body}`;
     }
     case "new": {
       const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
@@ -424,6 +428,39 @@ function collectAssigned(node: unknown, set: Set<string>) {
   }
 }
 
+/** Render __class/__interface/__enum markers as Rust items. */
+function markerDecl(e: Expr, losses: Losses): string | null {
+  if (e.kind !== "call" || e.callee.kind !== "name") return null;
+  const m = e.callee.name;
+  if (!["__class", "__interface", "__enum"].includes(m)) return null;
+  const str = (x?: Expr) => x?.kind === "string" ? x.value : "";
+  const entries = (x?: Expr) => x?.kind === "map" ? x.entries : [];
+  const name = str(e.args[0]);
+  if (m === "__enum")
+    return `enum ${name} {\n${entries(e.args[1]).map((en) =>
+      `  ${str(en.key)}${en.value.kind !== "null" ? ` = ${expr(en.value, losses)}` : ""},`).join("\n")}\n}`;
+  if (m === "__interface") {
+    const methods = entries(e.args[3]).flatMap((en) => en.value.kind === "lambda"
+      ? [`  ${en.value.async ? "async " : ""}fn ${str(en.key)}(&self${en.value.params.map((x) => `, ${x.name}: ${rustType(x.type, losses)}`).join("")})${en.value.ret && en.value.ret.kind !== "void" ? ` -> ${rustType(en.value.ret, losses)}` : ""};`] : []);
+    return `trait ${name}${str(e.args[1]) ? `: ${str(e.args[1])}` : ""} {\n${methods.join("\n")}\n}`;
+  }
+  const fields = entries(e.args[3]);
+  const structDecl = `struct ${name} {\n${fields.map((en) => `  pub ${str(en.key)}: i64,`).join("\n")}\n}`;
+  const methods = entries(e.args[2]).flatMap((en) => {
+    if (en.value.kind !== "lambda") return [];
+    const lam = en.value, raw = str(en.key);
+    const isStatic = raw.startsWith("static:");
+    const mname = raw.replace(/^static:/, "");
+    const params = [isStatic || mname === "constructor" ? "" : "&self",
+      ...lam.params.map((x) => `${x.name}: ${rustType(x.type, losses)}`)]
+      .filter(Boolean).join(", ");
+    const b = Array.isArray(lam.body) ? renderStmts(lam.body, losses)
+      : `return ${expr(lam.body, losses)};`;
+    return [`  pub ${lam.async ? "async " : ""}fn ${mname === "constructor" ? "new" : mname}(${params}) {\n${indent(b, 2)}\n  }`];
+  });
+  return methods.length ? `${structDecl}\nimpl ${name} {\n${methods.join("\n\n")}\n}` : structDecl;
+}
+
 function renderStmts(stmts: Stmt[], losses: Losses): string {
   const assigned = new Set<string>();
   collectAssigned(stmts, assigned);
@@ -440,7 +477,19 @@ function renderStmt(s: Stmt, losses: Losses, assigned: Set<string>): string {
     }
     case "assign": return `${expr(s.target, losses)} ${s.op} ${expr(s.value, losses)};`;
     case "return": return `return${s.value ? " " + expr(s.value, losses) : ""};`;
-    case "expr": return `${expr(s.expr, losses)};`;
+    case "expr": {
+      const marker = markerDecl(s.expr, losses);
+      if (marker) return marker;
+      if (s.expr.kind === "lambda" && s.expr.name) {
+        const lam = s.expr;
+        const params = lam.params.map((pp) => `${pp.name}: ${rustType(pp.type, losses)}`).join(", ");
+        const ret = lam.ret && lam.ret.kind !== "void" ? ` -> ${rustType(lam.ret, losses)}` : "";
+        const b = Array.isArray(lam.body) ? renderStmts(lam.body, losses)
+          : `return ${expr(lam.body, losses)};`;
+        return `${lam.async ? "async " : ""}fn ${lam.name}(${params})${ret} {\n${indent(b)}\n}`;
+      }
+      return `${expr(s.expr, losses)};`;
+    }
     case "if": {
       const els = !s.else?.length ? ""
         : s.else.length === 1 && s.else[0]!.kind === "if"
@@ -484,6 +533,8 @@ function renderStmt(s: Stmt, losses: Losses, assigned: Set<string>): string {
     }
     case "try": {
       t1(losses, "rust/try", "try/catch bridged as catch_unwind; finally runs after");
+      if (s.catches && s.catches.length > 1)
+        t1(losses, "rust/try-catches", "multiple typed catches: only the first handler rendered (panic payload has no typed dispatch)");
       const catchArm = s.catchBody
         ? `Err(${s.catchName ?? "e"}) => {\n${indent(body(s.catchBody))}\n}` : "Err(_) => {}";
       return `match std::panic::catch_unwind(|| {\n${indent(body(s.body))}\n}) {\n  Ok(_) => {}\n  ${catchArm}\n}` +
@@ -839,8 +890,13 @@ function primaryHook(p: Parser, ctx: Ctx): Expr | null {
   }
   if (t.value === "async") {
     p.next(); p.match("move");
-    t2(l, "rust/async-block", "async block / future is native-only");
-    if (p.is("{")) return blockToExpr(parseBlock(p, ctx, true), ctx, "rust/async-block", true);
+    t1(l, "rust/async-block", "async block lifted as async lambda; executor not in IR");
+    if (p.is("{")) {
+      const e = blockToExpr(parseBlock(p, ctx, true), ctx, "rust/async-block", true);
+      if (e.kind === "call" && e.callee.kind === "lambda")
+        e.callee = { ...e.callee, async: true };
+      return e;
+    }
     return p.parseExpr();
   }
   if (t.value === "unsafe" && p.peek(1).value === "{") {
@@ -848,6 +904,41 @@ function primaryHook(p: Parser, ctx: Ctx): Expr | null {
     return blockToExpr(parseBlock(p, ctx, true), ctx, "rust/unsafe");
   }
   if (t.value === "match") {
+    // own try emit: match std::panic::catch_unwind(|| { body }) {
+    //   Ok(_) => {} Err(e) => { catch } }  -> IR try
+    const save = p.pos, lossMark = l.entries.length;
+    try {
+      p.next();
+      const subj = p.parseExpr();
+      const isCatchUnwind = subj.kind === "call" &&
+        JSON.stringify(subj.callee).includes("catch_unwind");
+      if (!isCatchUnwind) throw new Error("not catch_unwind");
+      const lam = (subj as Extract<Expr, { kind: "call" }>).args[0];
+      const tryBody: Stmt[] = lam?.kind === "lambda"
+        ? Array.isArray(lam.body) ? lam.body
+          : [{ kind: "expr", expr: lam.body }] : [];
+      p.expect("{");
+      let catchName: string | undefined, catchBody: Stmt[] | undefined;
+      while (!p.is("}") && !p.eof()) {
+        const pat = p.next().value;
+        let name: string | undefined;
+        if (p.match("(")) {
+          if (p.peek().kind === "ident") name = p.ident(); else p.next();
+          p.expect(")");
+        }
+        p.expect("=>");
+        const armBody = p.is("{") ? parseBlock(p, ctx, false)
+          : [{ kind: "expr", expr: p.parseExpr() } as Stmt];
+        p.match(",");
+        if (pat === "Err") { catchName = name; catchBody = armBody; }
+      }
+      p.expect("}");
+      p.match(";");
+      t1(l, "rust/try", "catch_unwind lifted as IR try");
+      return [{ kind: "try", body: tryBody, catchName, catchBody }];
+    } catch {
+      p.pos = save; l.entries.length = lossMark;
+    }
     const { subject, cases } = parseMatch(p, ctx);
     const def = cases.find((c) => c.values === null && !c.cond);
     const fallback: Expr = def && def.body.length === 1 && def.body[0]!.kind === "expr"
@@ -1008,7 +1099,7 @@ function parsePostfix(p: Parser, ctx: Ctx): Expr {
       }
       const name = p.ident();
       if (name === "await" && p.peek().value !== "(") {
-        t2(ctx.losses, "rust/async-await", ".await / future is native-only");
+        t1(ctx.losses, "rust/async-await", ".await lifted as IR await; future/executor not in IR");
         e = { kind: "await", expr: e };
         continue;
       }
@@ -1082,6 +1173,96 @@ function skipPattern(p: Parser, ctx: Ctx, construct: string, pickLast = false): 
   return name;
 }
 
+
+type PatBind = { name: string; mutable: boolean; access: (tmp: Expr) => Expr };
+/** Tuple/struct/slice pattern -> binds reading from a temp, or null when the
+ *  pattern is refutable/complex (caller falls back to T2 skipPattern).
+ *  Consumes the pattern only on success. */
+function parsePatternBinds(p: Parser, ctx: Ctx): PatBind[] | null {
+  const save = p.pos, lossMark = ctx.losses.entries.length;
+  const fail = (): null => { p.pos = save; ctx.losses.entries.length = lossMark; return null; };
+  const parsePat = (access: (tmp: Expr) => Expr): PatBind[] | null => {
+    const mutable = p.match("mut");
+    p.match("ref");
+    if (p.is("_")) { p.next(); return []; }
+    if (p.match("(")) { // tuple pattern
+      const out: PatBind[] = [];
+      let i = 0;
+      while (!p.is(")") && !p.eof()) {
+        if (p.match("..")) { /* rest ignored */ }
+        else {
+          const at = i;
+          const sub = parsePat((tmp) => ({ kind: "index", object: access(tmp), index: { kind: "int", value: at } }));
+          if (!sub) return null;
+          out.push(...sub);
+        }
+        i++;
+        if (!p.match(",")) break;
+      }
+      if (!p.match(")")) return null;
+      return out;
+    }
+    if (p.match("[")) { // slice pattern [a, b, ..rest] / [first, ..]
+      const out: PatBind[] = [];
+      let i = 0;
+      while (!p.is("]") && !p.eof()) {
+        if (p.match("..")) {
+          if (p.peek().kind === "ident" && p.peek().value !== "_") {
+            const at = i, name = p.ident();
+            out.push({ name, mutable: false, access: (tmp) => ({ kind: "call",
+              callee: { kind: "name", name: "slice" },
+              args: [access(tmp), { kind: "int", value: at }, { kind: "null" }] }) });
+          }
+        } else {
+          const at = i;
+          const sub = parsePat((tmp) => ({ kind: "index", object: access(tmp), index: { kind: "int", value: at } }));
+          if (!sub) return null;
+          out.push(...sub);
+        }
+        i++;
+        if (!p.match(",")) break;
+      }
+      if (!p.match("]")) return null;
+      return out;
+    }
+    if (p.peek().kind === "ident") {
+      const name = p.next().value;
+      // Struct pattern: Point { x, y: z, .. } (capitalised, then {)
+      if (/^[A-Z]/.test(name) && p.is("{")) {
+        p.next();
+        const out: PatBind[] = [];
+        while (!p.is("}") && !p.eof()) {
+          if (p.match("..")) { /* ignore rest */ }
+          else {
+            p.match("mut"); p.match("ref");
+            if (p.peek().kind !== "ident") return null;
+            const field = p.ident();
+            if (p.match(":")) {
+              const sub = parsePat((tmp) => ({ kind: "member", object: access(tmp), name: field }));
+              if (!sub) return null;
+              out.push(...sub);
+            } else if (field !== "_") {
+              out.push({ name: field, mutable, access: (tmp) =>
+                ({ kind: "member", object: access(tmp), name: field }) });
+            }
+          }
+          if (!p.match(",")) break;
+        }
+        if (!p.match("}")) return null;
+        return out;
+      }
+      if (["Some", "Ok", "Err", "None"].includes(name)) return null; // refutable
+      if (p.is("(") || p.is("@") || p.is("|")) return null;
+      return name === "_" ? [] : [{ name, mutable, access }];
+    }
+    return null;
+  };
+  const binds = parsePat((tmp) => tmp);
+  if (!binds || !binds.length) return fail();
+  return binds;
+}
+let patSeq = 0;
+
 /** Some(x) / Ok(x) / x pattern -> capture name, else null (T2 via skipPattern). */
 function parseLetPattern(p: Parser, ctx: Ctx, construct: string): string | null {
   if (["Some", "Ok"].includes(p.peek().value) && p.peek(1).value === "(") {
@@ -1144,6 +1325,24 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
   if (t.value === "let") {
     p.next();
     const mutable = p.match("mut");
+    if (!(p.peek().kind === "ident" && [":", "=", ";"].includes(p.peek(1).value))) {
+      const binds = parsePatternBinds(p, ctx);
+      if (binds) {
+        const type = p.match(":") ? parseType(p, ctx) : undefined;
+        void type;
+        const init = p.match("=") ? p.parseExpr() : undefined;
+        if (p.match("else")) { t2(l, "rust/let-else", "let-else is native-only"); parseBlock(p, ctx, false); }
+        p.match(";");
+        if (!init) return binds.map((b) => ({ kind: "let" as const, name: b.name,
+          mutable: b.mutable || mutable, init: { kind: "null" } as Expr }));
+        t1(l, "rust/destructure", "tuple/struct/slice pattern lowered to temp + member/index lets");
+        const tmp = `__pat${patSeq++}`;
+        return [{ kind: "let", name: tmp, mutable: false, init },
+          ...binds.map((b) => ({ kind: "let" as const, name: b.name,
+            mutable: b.mutable || mutable,
+            init: b.access({ kind: "name", name: tmp }) }))];
+      }
+    }
     let name: string;
     if (p.peek().kind === "ident" && [":", "=", ";"].includes(p.peek(1).value)) name = p.ident();
     else name = skipPattern(p, ctx, "rust/pattern");
@@ -1190,13 +1389,32 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
   if (t.value === "for") {
     p.next(); p.match("mut"); p.match("ref");
     let name: string;
+    let binds: PatBind[] | null = null;
     if (p.peek().kind === "ident" && p.peek(1).value === "in") name = p.ident();
-    else name = skipPattern(p, ctx, "rust/pattern", true);
+    else {
+      binds = parsePatternBinds(p, ctx);
+      name = binds ? `__pat${patSeq++}` : skipPattern(p, ctx, "rust/pattern", true);
+    }
     p.expect("in");
     ctx.noStruct++;
     const iter = p.parseExpr();
     ctx.noStruct--;
-    const body = parseBlock(p, ctx, false);
+    const body0 = parseBlock(p, ctx, false);
+    if (binds) {
+      // for (i, v) in xs.enumerate() -> forEach with index key
+      if (binds.length === 2 && iter.kind === "call" &&
+          iter.callee.kind === "name" && iter.callee.name === "enumerate" && iter.args[0]) {
+        t1(l, "rust/destructure", "enumerate tuple pattern lowered to indexed forEach");
+        return [{ kind: "forEach", name: binds[1]!.name, keyName: binds[0]!.name,
+          keyKind: "index" as const, iter: iter.args[0], body: body0 }];
+      }
+      t1(l, "rust/destructure", "for pattern lowered to temp + member/index lets in body");
+      const tmp: Expr = { kind: "name", name };
+      const body = [...binds.map((b) => ({ kind: "let" as const, name: b.name,
+        mutable: b.mutable, init: b.access(tmp) })), ...body0];
+      return [{ kind: "forEach", name, iter, body }];
+    }
+    const body = body0;
     if (iter.kind === "binary" && (iter.op === ".." || iter.op === "..="))
       return [{ kind: "forRange", name, from: iter.left, to: iter.right, inclusive: iter.op === "..=", body }];
     return [{ kind: "forEach", name, iter, body }];
@@ -1206,6 +1424,40 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
     return [{ kind: "while", cond: { kind: "bool", value: true }, body: parseBlock(p, ctx, false) }];
   }
   if (t.value === "match") {
+    // own try emit: match std::panic::catch_unwind(|| { body }) {
+    //   Ok(_) => {} Err(e) => { catch } } -> IR try
+    const ahead = p.toks.slice(p.pos, p.pos + 8).map((x) => x.value);
+    if (ahead.includes("catch_unwind")) {
+      p.next(); // match
+      while (!p.is("(") && !p.eof()) p.next();
+      p.expect("(");
+      // closure: || { body }  (or |x| / move ||)
+      p.match("move");
+      if (p.is("||")) p.next();
+      else if (p.match("|")) { while (!p.is("|") && !p.eof()) p.next(); p.expect("|"); }
+      const tryBody = p.is("{") ? parseBlock(p, ctx, false)
+        : [{ kind: "expr", expr: p.parseExpr() } as Stmt];
+      p.expect(")");
+      p.expect("{");
+      let catchName: string | undefined, catchBody: Stmt[] | undefined;
+      while (!p.is("}") && !p.eof()) {
+        const pat = p.next().value;
+        let name: string | undefined;
+        if (p.match("(")) {
+          if (p.peek().kind === "ident") name = p.ident(); else p.next();
+          p.expect(")");
+        }
+        p.expect("=>");
+        const armBody = p.is("{") ? parseBlock(p, ctx, false)
+          : [{ kind: "expr", expr: p.parseExpr() } as Stmt];
+        p.match(",");
+        if (pat === "Err") { catchName = name; catchBody = armBody; }
+      }
+      p.expect("}");
+      p.match(";");
+      t1(l, "rust/try", "catch_unwind lifted as IR try");
+      return [{ kind: "try", body: tryBody, catchName, catchBody }];
+    }
     const { subject, cases } = parseMatch(p, ctx);
     p.match(";");
     // arm exprs become expr statements; return-valued arms keep return
@@ -1230,14 +1482,66 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
     t1(l, "rust/use", "use inside function dropped");
     return [];
   }
-  if (t.value === "fn") { // nested fn -> let lambda
-    const d = parseFn(p, ctx, false, {});
+  if (t.value === "fn" || (t.value === "async" && p.peek(1).value === "fn")) {
+    const isAsync = p.match("async");
+    const d = parseFn(p, ctx, false, { async: isAsync });
     if (d.kind === "fn")
       return [{ kind: "let", name: d.name, mutable: false,
-        init: { kind: "lambda", params: d.params, ret: d.ret, body: d.body } }];
+        init: { kind: "lambda", params: d.params, ret: d.ret, body: d.body,
+          async: d.async } }];
     return [];
   }
-  if (["struct", "enum", "impl", "trait", "mod", "union", "type"].includes(t.value)) {
+  if (["struct", "enum", "trait"].includes(t.value)) {
+    const d = parseNestedType(p, ctx);
+    t1(l, "rust/nested-decl", `nested ${t.value} kept as marker declaration`);
+    return d ? [{ kind: "expr", expr: declToMarker(d) }] : [];
+  }
+  if (t.value === "impl") {
+    // nested impl (own emit shape for nested class) -> __class marker
+    p.next();
+    if (p.is("<")) skipAngles(p);
+    const header: string[] = [];
+    while (!p.eof() && !p.is("{")) {
+      if (p.is("<")) { skipAngles(p); continue; }
+      header.push(p.next().value);
+    }
+    const forIdx = header.lastIndexOf("for");
+    const typeName = (forIdx >= 0 ? header.slice(forIdx + 1) : header)
+      .filter((x) => /^[A-Za-z_]\w*$/.test(x)).pop() ?? "Impl";
+    p.expect("{");
+    const methods: Method[] = [];
+    while (!p.is("}") && !p.eof()) {
+      while (p.match(";")) { /* empty */ }
+      if (p.is("}")) break;
+      if (p.is("#")) { p.next(); skipBalanced(p, "[", "]"); continue; }
+      let mAsync = false, mUnsafe = false;
+      for (;;) {
+        if (p.match("pub")) { if (p.is("(")) skipBalanced(p, "(", ")"); }
+        else if (p.is("async") && p.peek(1).value === "fn") { p.next(); mAsync = true; }
+        else if (p.is("unsafe") && p.peek(1).value === "fn") { p.next(); mUnsafe = true; }
+        else if (p.is("const") && p.peek(1).value === "fn") p.next();
+        else break;
+      }
+      if (p.is("fn")) {
+        const d = parseFn(p, ctx, false, { async: mAsync, unsafe: mUnsafe });
+        if (d.kind === "fn") methods.push({
+          name: d.name === "new" ? "constructor" : d.name,
+          params: d.params, ret: d.ret,
+          body: mapExprs(d.body, (e) => e.kind === "name" && e.name === "self"
+            ? { kind: "name", name: "this" } : undefined),
+          async: d.async, isConstructor: d.name === "new",
+          typeParams: d.typeParams });
+      } else {
+        t1(l, "rust/impl-item", "associated const/type in impl dropped");
+        skipItem(p);
+      }
+    }
+    p.expect("}");
+    t1(l, "rust/nested-decl", `nested impl ${typeName} kept as marker declaration`);
+    return [{ kind: "expr", expr: declToMarker(
+      { kind: "class", name: typeName, fields: [], methods }) }];
+  }
+  if (["mod", "union", "type"].includes(t.value)) {
     t2(l, "rust/nested-decl", `nested ${t.value} declaration is native-only`);
     skipItem(p);
     return [{ kind: "native", source: `${t.value} …`, lang: "rust" }];
@@ -1252,6 +1556,91 @@ function parseOne(p: Parser, ctx: Ctx): Stmt[] {
   p.match(";");
   if (e.kind === "native") return [{ kind: "native", source: e.source, lang: "rust" }];
   return [{ kind: "expr", expr: e }];
+}
+
+/** trait Name [: bounds] { fn sig; fn default() {} } -> interface-class. */
+function parseTrait(p: Parser, ctx: Ctx, exported: boolean): Decl {
+  p.expect("trait");
+  const name = p.ident();
+  if (p.is("<")) { skipAngles(p); t1(ctx.losses, "rust/generics", "trait generic parameters dropped"); }
+  let extendsName: string | undefined;
+  if (p.match(":")) {
+    extendsName = p.ident();
+    while (!p.is("{") && !p.eof()) p.next(); // further bounds dropped
+    t1(ctx.losses, "rust/trait-bounds", `trait ${name} supertrait bounds beyond ${extendsName} dropped`);
+  }
+  if (p.is("where")) while (!p.eof() && !p.is("{")) p.next();
+  p.expect("{");
+  const methods: Method[] = [];
+  while (!p.is("}") && !p.eof()) {
+    while (p.match(";")) { /* empty */ }
+    if (p.is("}")) break;
+    if (p.is("#")) { p.next(); skipBalanced(p, "[", "]"); continue; }
+    let mAsync = false;
+    for (;;) {
+      if (p.match("pub")) { if (p.is("(")) skipBalanced(p, "(", ")"); }
+      else if (p.is("async") && p.peek(1).value === "fn") { p.next(); mAsync = true; }
+      else if (p.is("unsafe") && p.peek(1).value === "fn") p.next();
+      else if (p.is("const") && p.peek(1).value === "fn") p.next();
+      else break;
+    }
+    if (p.is("fn")) {
+      const d = parseFn(p, ctx, false, { async: mAsync });
+      if (d.kind === "fn") methods.push({ name: d.name, params: d.params,
+        ret: d.ret, body: d.body, async: d.async, typeParams: d.typeParams });
+    } else {
+      t1(ctx.losses, "rust/trait-item", "associated const/type in trait dropped");
+      skipItem(p);
+    }
+  }
+  p.expect("}");
+  return { kind: "class", name, fields: [], methods, extends: extendsName, exported };
+}
+
+/** Nested struct/enum/trait inside a body -> Decl (marker at call site). */
+function parseNestedType(p: Parser, ctx: Ctx): Decl | null {
+  const kw = p.peek().value;
+  if (kw === "trait") return parseTrait(p, ctx, false);
+  p.next();
+  const name = p.ident();
+  if (p.is("<")) skipAngles(p);
+  if (kw === "enum") {
+    p.expect("{");
+    const variants: { name: string; value?: Expr }[] = [];
+    while (!p.is("}") && !p.eof()) {
+      if (p.is("#")) { p.next(); skipBalanced(p, "[", "]"); continue; }
+      const vn = p.ident();
+      let value: Expr | undefined;
+      if (p.is("(")) { skipBalanced(p, "(", ")"); t1(ctx.losses, "rust/enum-payload", "enum variant payload dropped"); }
+      else if (p.is("{")) { skipBalanced(p, "{", "}"); t1(ctx.losses, "rust/enum-payload", "enum variant fields dropped"); }
+      else if (p.match("=")) value = p.parseExpr();
+      variants.push({ name: vn, value });
+      if (!p.match(",")) break;
+    }
+    p.expect("}");
+    const decls = enumValueDecls(name, variants, "rust", ctx.losses, false);
+    return decls[0] ?? null;
+  }
+  const fields: { name: string; type?: Type }[] = [];
+  if (p.match("{")) {
+    while (!p.is("}") && !p.eof()) {
+      if (p.is("#")) { p.next(); skipBalanced(p, "[", "]"); continue; }
+      p.match("pub"); if (p.is("(")) skipBalanced(p, "(", ")");
+      const fname = p.ident();
+      fields.push({ name: fname, type: p.match(":") ? parseType(p, ctx) : undefined });
+      if (!p.match(",")) break;
+    }
+    p.expect("}");
+  } else if (p.match("(")) {
+    let i = 0;
+    while (!p.is(")")) {
+      p.match("pub");
+      fields.push({ name: `_${i++}`, type: parseType(p, ctx) });
+      if (!p.match(",")) break;
+    }
+    p.expect(")"); p.match(";");
+  } else p.match(";");
+  return { kind: "struct", name, fields, exported: false };
 }
 
 function skipItem(p: Parser) {
@@ -1300,7 +1689,7 @@ function parseParams(p: Parser, ctx: Ctx): Param[] {
 
 function parseFn(p: Parser, ctx: Ctx, exported: boolean,
   flags: { async?: boolean; unsafe?: boolean }): Decl {
-  if (flags.async) t2(ctx.losses, "rust/async-fn", "async fn / future is native-only");
+  if (flags.async) t1(ctx.losses, "rust/async-fn", "async fn lifted as IR async; future/executor not in IR");
   if (flags.unsafe) t2(ctx.losses, "rust/unsafe-fn", "unsafe fn is native-only");
   p.expect("fn");
   const name = p.ident();
@@ -1429,17 +1818,19 @@ export const rust = definePreset({
         p.next(); const name = p.ident();
         if (p.is("<")) { skipAngles(p); t1(losses, "rust/generics", "generic parameters dropped"); }
         p.expect("{");
-        const variants: string[] = [];
+        const variants: { name: string; value?: Expr }[] = [];
         while (!p.is("}") && !p.eof()) {
           if (p.is("#")) { p.next(); skipBalanced(p, "[", "]"); continue; }
-          variants.push(p.ident());
+          const vn = p.ident();
+          let value: Expr | undefined;
           if (p.is("(")) { skipBalanced(p, "(", ")"); t1(losses, "rust/enum-payload", "enum variant payload dropped"); }
           else if (p.is("{")) { skipBalanced(p, "{", "}"); t1(losses, "rust/enum-payload", "enum variant fields dropped"); }
-          else if (p.match("=")) p.parseExpr();
+          else if (p.match("=")) value = p.parseExpr();
+          variants.push({ name: vn, value });
           if (!p.match(",")) break;
         }
         p.expect("}");
-        decls.push({ kind: "enum", name, variants, exported });
+        decls.push(...enumValueDecls(name, variants, "rust", losses, exported));
       } else if (kw === "const" || kw === "static") {
         p.next();
         if (kw === "static") { p.match("mut"); t1(losses, "rust/static", "static lowered to const"); }
@@ -1499,7 +1890,8 @@ export const rust = definePreset({
           }
         }
         p.expect("}");
-      } else if (["trait", "mod", "union", "macro_rules", "macro", "extern"].includes(kw)) {
+      } else if (kw === "trait") decls.push(parseTrait(p, ctx, exported));
+      else if (["mod", "union", "macro_rules", "macro", "extern"].includes(kw)) {
         const start = p.peek().span.start;
         t2(losses, `rust/${kw}`, `${kw} declaration is native-only`);
         skipItem(p);
@@ -1562,6 +1954,17 @@ export const rust = definePreset({
           out.push(`${d.exported ? "pub " : ""}struct ${d.name} {\n${d.fields.map((f) => `  pub ${f.name}: ${rustType(f.type, losses)},`).join("\n")}\n}`);
           break;
         case "class": {
+          if (isInterfaceClass(d)) {
+            const methods = d.methods.map((m) => {
+              const params = ["&self",
+                ...m.params.map((pp) => `${pp.name}: ${rustType(pp.type, losses)}`)]
+                .join(", ");
+              const ret = m.ret && m.ret.kind !== "void" ? ` -> ${rustType(m.ret, losses)}` : "";
+              return `  ${m.async ? "async " : ""}fn ${m.name}(${params})${ret};`;
+            });
+            out.push(`${d.exported ? "pub " : ""}trait ${d.name}${d.extends ? `: ${d.extends}` : ""} {\n${methods.join("\n")}\n}`);
+            break;
+          }
           const tp = d.typeParams?.length ? `<${d.typeParams.join(", ")}>` : "";
           out.push(`${d.exported ? "pub " : ""}struct ${d.name}${tp} {\n${d.fields.map((f) => `  pub ${f.name}: ${rustType(f.type, losses)},`).join("\n")}\n}`);
           const methods = d.methods.map((m) => {

@@ -3,6 +3,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
+import { enumValueDecls, isInterfaceClass } from "./megacook-shared";
 import { canonicalizeMethods, fixAppendStmts, exprStr, indent, isSpread, isSpreadEntry, mapExprs, spreadArg, stmtStr, stmtsStr, switchToIf, type StmtOpts } from "../emit";
 
 export function parsePyType(p: Parser, losses: Losses): Type {
@@ -28,7 +29,10 @@ export function parsePyType(p: Parser, losses: Losses): Type {
       if (p.match("[")) { const args = [parsePyType(p, losses)]; while (p.match(",")) args.push(parsePyType(p, losses)); p.expect("]"); t = T.named(name, args); }
       else t = T.named(name);
   }
-  if (p.match("|")) { const o = p.next().value; t = o === "None" ? T.option(t) : T.any; }
+  while (p.match("|")) {
+    if (p.is("None")) { p.next(); if (t.kind !== "any") t = T.option(t); }
+    else { parsePyType(p, losses); losses.t1("python/union", "union type lowered to Any"); t = T.any; }
+  }
   return t;
 }
 
@@ -244,6 +248,15 @@ function hoistWalrus(e: Expr, out: Stmt[]): Expr {
 }
 
 export function parseStmt(p: Parser, losses: Losses): Stmt[] {
+  const out = parseStmtOne(p, losses);
+  while (p.is(";")) { // simple statements separated by ;
+    p.next();
+    if (p.peek().kind === "newline" || p.peek().kind === "dedent" || p.eof()) break;
+    out.push(...parseStmtOne(p, losses));
+  }
+  return out;
+}
+function parseStmtOne(p: Parser, losses: Losses): Stmt[] {
   p.skipNewlines();
   const t = p.peek();
   if (t.kind === "comment") { p.next(); p.skipNewlines(); return [{ kind: "comment", text: t.value }]; }
@@ -446,27 +459,33 @@ export function parseStmt(p: Parser, losses: Losses): Stmt[] {
     p.next();
     const body = suite(p, losses);
     p.skipNewlines();
-    let catchName: string | undefined, catchType: string | undefined;
-    let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
+    let finallyBody: Stmt[] | undefined;
+    const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
     while (p.is("except")) {
       p.next(); p.match("*");
+      let catchName: string | undefined;
+      const types: (string | undefined)[] = [undefined];
       if (!p.is(":")) {
         const ct = p.parseExpr();
-        catchType = ct.kind === "name" ? ct.name
-          : ct.kind === "array" && ct.items[0]?.kind === "name" ? ct.items[0].name : undefined;
+        types.length = 0;
+        if (ct.kind === "name") types.push(ct.name);
+        else if (ct.kind === "array")
+          for (const it of ct.items) types.push(it.kind === "name" ? it.name : undefined);
+        else types.push(undefined);
         if (p.match("as")) catchName = p.ident();
       }
       const b = suite(p, losses);
-      if (catchBody) {
-        losses.t1("python/except", "additional except clause merged into first catch");
-        catchBody.push(...b);
-      } else catchBody = b;
+      for (const ty of types) catches.push({ name: catchName, type: ty, body: b });
       p.skipNewlines();
     }
     if (p.match("else")) { losses.t1("python/try-else", "try/else lowered into try body"); body.push(...suite(p, losses)); p.skipNewlines(); }
     if (p.match("finally")) finallyBody = suite(p, losses);
-    return [{ kind: "try", body, catchName, catchType, catchBody, finallyBody }];
+    const first = catches[0];
+    return [{ kind: "try", body, catchName: first?.name, catchType: first?.type,
+      catchBody: first?.body, catches: catches.length > 1 ? catches : undefined,
+      finallyBody }];
   }
+  if (t.value === "...") { p.next(); p.skipNewlines(); return []; }
   if (t.value === "break" || t.value === "continue" || t.value === "pass") {
     p.next(); p.skipNewlines();
     return t.value === "pass" ? [] : [{ kind: t.value as "break" }];
@@ -579,21 +598,24 @@ function parsePyParams(p: Parser, losses: Losses): Param[] {
 }
 
 /** class Name(Base)[T]: fields + def methods (self dropped, this canonical). */
-function parsePyClass(p: Parser, losses: Losses): Decl {
+function parsePyClass(p: Parser, losses: Losses): Decl[] {
   p.expect("class");
   const name = p.ident();
   const typeParams = parsePyTypeParams(p);
   let ext: string | undefined;
+  const bases: string[] = [];
   if (p.match("(")) {
-    const bases: string[] = [];
     if (!p.is(")")) do {
       const b = p.parseExpr();
       if (b.kind === "name") bases.push(b.name);
       if (p.match("=")) p.parseExpr(); // metaclass=...
     } while (p.match(","));
     p.expect(")");
-    ext = bases.find((b) => b !== "object" && b !== "Generic");
-    if (bases.length > 1) losses.t1("python/multiple-inheritance", `class ${name}: extra bases dropped`);
+    ext = bases.find((b) => !["object", "Generic", "Enum", "IntEnum",
+      "StrEnum", "Flag", "IntFlag", "Protocol", "ABC"].includes(b));
+    if (bases.length > 1 && !bases.some((b) => ["Enum", "IntEnum", "StrEnum",
+        "Flag", "IntFlag", "Protocol"].includes(b)))
+      losses.t1("python/multiple-inheritance", `class ${name}: extra bases dropped`);
   }
   p.expect(":");
   const fields: { name: string; type?: Type; init?: Expr }[] = [];
@@ -654,9 +676,12 @@ function parsePyClass(p: Parser, losses: Losses): Decl {
     Object.values(o).forEach(scan);
   };
   scan(methods);
-  if (!methods.length && !ext)
-    return { kind: "struct", name, fields: fields.map((f) => ({ name: f.name, type: f.type })), exported: true };
-  return { kind: "class", name, fields, methods, extends: ext, typeParams, exported: true };
+  if (bases.some((b) => ["Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"].includes(b)))
+    return enumValueDecls(name,
+      fields.map((f) => ({ name: f.name, value: f.init })), "python", losses, true);
+  if (!methods.length && !ext && !bases.includes("Protocol"))
+    return [{ kind: "struct", name, fields: fields.map((f) => ({ name: f.name, type: f.type })), exported: true }];
+  return [{ kind: "class", name, fields, methods, extends: ext, typeParams, exported: true }];
 }
 
 /** [elt for x in iter if cond ...] -> iter.filter(..).map(..) canonical chain. */
@@ -944,6 +969,11 @@ export const python = definePreset({
         p.skipNewlines();
         decls.push({ kind: "import", source, names,
           aliases: Object.keys(aliases).length ? aliases : undefined });
+      } else if (p.is("type") && p.peek(1).kind === "ident" && p.peek(2).value === "=") {
+        p.next(); const name = p.ident(); p.expect("=");
+        const type = parsePyType(p, losses);
+        p.skipNewlines();
+        decls.push({ kind: "alias", name, type });
       } else if (p.is("def") || (p.is("async") && p.peek(1).value === "def")) {
         const isAsync = p.match("async"); p.expect("def");
         const name = p.ident();
@@ -954,8 +984,8 @@ export const python = definePreset({
         applyDeco(name);
       } else if (p.is("class")) {
         const cls = parsePyClass(p, losses);
-        decls.push(cls);
-        if ("name" in cls) applyDeco(cls.name);
+        decls.push(...cls);
+        if (cls[0] && "name" in cls[0]) applyDeco(cls[0].name);
       } else if (p.peek().kind === "ident" && p.peek(1).value === "=" && /^[A-Z_]+$/.test(p.peek().value)) {
         const name = p.ident(); p.expect("="); const value = p.parseExpr(); p.skipNewlines();
         decls.push({ kind: "const", name, value, exported: true });
@@ -1054,7 +1084,8 @@ export const python = definePreset({
               return `${deco}${m.async ? "async " : ""}def ${name}${tp}(${params})${m.ret && !m.isConstructor ? ` -> ${pyType(m.ret)}` : ""}:\n${indent(stmtsStr(m.body, stmtOpts) || "pass")}`;
             }),
           ];
-          const bases = [d.extends, d.typeParams?.length ? `Generic[${d.typeParams.join(", ")}]` : ""].filter(Boolean);
+          const bases = [d.extends, isInterfaceClass(d) ? "Protocol" : "",
+            d.typeParams?.length ? `Generic[${d.typeParams.join(", ")}]` : ""].filter(Boolean);
           out.push(`class ${d.name}${bases.length ? `(${bases.join(", ")})` : ""}:\n${indent(members.join("\n\n") || "pass")}`);
           break;
         }
@@ -1068,7 +1099,7 @@ export const python = definePreset({
           break;
         }
         case "enum":
-          out.push(`class ${d.name}:\n${d.variants.map((v, i) => `    ${v} = ${i}`).join("\n")}`);
+          out.push(`class ${d.name}(Enum):\n${d.variants.map((v, i) => `    ${v} = ${i}`).join("\n")}`);
           break;
         case "const": out.push(`${d.name}${d.type ? `: ${pyType(d.type)}` : ""} = ${expr(d.value)}`); break;
         case "alias": out.push(`${d.name} = ${pyType(d.type)}`); break;
@@ -1084,6 +1115,10 @@ export const python = definePreset({
     if (/\bjson\./.test(code) && !/^import json/m.test(code)) imports.push("import json");
     if (/\breduce\(/.test(code) && !/from functools import/.test(code))
       imports.push("from functools import reduce");
+    if (/\(Enum\)/.test(code) && !/from enum import/.test(code))
+      imports.push("from enum import Enum");
+    if (/\(Protocol\)/.test(code) && !/from typing import.*Protocol/.test(code))
+      imports.push("from typing import Protocol");
     if (imports.length) code = imports.join("\n") + "\n\n" + code;
     return { code, losses };
   },

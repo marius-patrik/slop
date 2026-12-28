@@ -75,7 +75,7 @@ describe("Haskell -> Python", () => {
   test("data/guards/pattern equations/do lift", () => {
     expect(code).toContain("class Point:");
     expect(code).toContain("x: int");
-    expect(code).toContain("class Color:");
+    expect(code).toContain("class Color(Enum):");
     expect(code).toContain("def add(a: int, b: int) -> int:");
     expect(code).toContain("return (a + b)");
     expect(code).toContain("def classify(arg0: int) -> int:");
@@ -341,7 +341,7 @@ describe("SQL -> Python", () => {
     expect(code).toContain("class users:");
     expect(code).toContain("id: int");
     expect(code).toContain("name: str");
-    expect(code).toContain("class color:");
+    expect(code).toContain("class color(Enum):");
     expect(code).toContain("def add(a: int, b: int) -> int:");
     expect(code).toContain("total = (a + b)");
     expect(code).toContain('print(f"hi {total}")');
