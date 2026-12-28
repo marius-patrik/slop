@@ -20,13 +20,24 @@ function dig(schema: Schema<unknown>, path?: string): Schema<unknown> | undefine
   return cur;
 }
 
+function constSchema(value: unknown, comp: string, action: string, arg: string): Schema<unknown> {
+  const kind = typeof value === "string" ? "string"
+    : typeof value === "boolean" ? "boolean"
+    : typeof value === "number" && Number.isInteger(value) ? "integer"
+    : typeof value === "number" ? "number" : null;
+  if (!kind) throw new Error(`codegen ${comp}.${action}: const arg ${arg} must be string/number/boolean, got ${JSON.stringify(value)}`);
+  return { kind } as Schema<unknown>;
+}
+
 function resolveFns(def: ComponentDef): FnSig[] {
   const fns: FnSig[] = [];
   for (const [action, a] of Object.entries(def.actions) as [string, ActionDef][]) {
     const args: [string, Schema<unknown>][] = [];
     for (const [arg, bind] of Object.entries(a.args) as [string, Bind][]) {
-      if (bind.from === "const") continue; // constant: not a generated parameter
-      const schema =
+      // const bind: host sends the value in args JSON, so it IS a
+      // generated parameter (schema inferred from the literal) — skipping
+      // it would silently drop data the Rust logic may need.
+      const schema = bind.from === "const" ? constSchema(bind.value, def.name, action, arg) :
         bind.from === "input" ? dig(a.input, bind.path ?? arg)
         : bind.from === "state" ? dig(def.state, bind.path)
         : bind.from === "props" ? dig(def.props, bind.path)
@@ -52,6 +63,68 @@ function collectStructs(schema: Schema<unknown>, name: string, out: StructDef[])
   } else if (schema.item) collectStructs(schema.item, name, out);
 }
 
+// --- shape-canonical types -------------------------------------------------
+// Same shape = same generated type, wherever it appears: Todo's state arg
+// and whole-state result are ONE Rust struct, the priority enum in input
+// and in state items is ONE enum. Without this, handwritten functions.rs
+// converts between identical generated types forever.
+function shapeKey(schema: Schema<unknown>): string {
+  switch (schema.kind) {
+    case "enum": return `enum(${(schema.values ?? []).join("|")})`;
+    case "object": return `object{${Object.entries(schema.fields!).map(([k, f]) => `${k}:${shapeKey(f)}`).join(",")}}`;
+    case "array": case "record": case "optional": case "nullable":
+      return `${schema.kind}<${shapeKey(schema.item!)}>`;
+    default: return schema.kind;
+  }
+}
+interface Canon { structs: Map<string, StructDef>; enums: Map<string, EnumDef> }
+function collectCanon(schema: Schema<unknown>, hint: string, canon: Canon): void {
+  if (schema.kind === "object") {
+    const key = shapeKey(schema);
+    if (!canon.structs.has(key))
+      canon.structs.set(key, { name: pascal(hint), fields: Object.entries(schema.fields!) });
+    for (const [k, f] of Object.entries(schema.fields!)) collectCanon(f, `${hint}_${k}`, canon);
+  } else if (schema.kind === "enum") {
+    const key = shapeKey(schema);
+    if (!canon.enums.has(key)) canon.enums.set(key, { name: pascal(hint), values: enumValuesOf(schema, hint) });
+  } else if (schema.item) collectCanon(schema.item, hint, canon);
+}
+function enumValuesOf(schema: Schema<unknown>, hint: string): readonly string[] {
+  const found: EnumDef[] = [];
+  collectEnums(schema, hint, found); // validates values/variant clashes
+  return found[0]!.values;
+}
+function canonFor(def: ComponentDef): { fns: FnSig[]; canon: Canon } {
+  const fns = resolveFns(def);
+  const canon: Canon = { structs: new Map(), enums: new Map() };
+  for (const f of fns) {
+    for (const [arg, sch] of f.args) collectCanon(sch, `${f.rust}_${arg}`, canon);
+    collectCanon(f.returns, `${f.rust}_result`, canon);
+  }
+  return { fns, canon };
+}
+function rustTypeC(schema: Schema<unknown>, hint: string, canon: Canon): string {
+  switch (schema.kind) {
+    case "object": return canon.structs.get(shapeKey(schema))!.name;
+    case "enum": return canon.enums.get(shapeKey(schema))!.name;
+    case "array": return `Vec<${rustTypeC(schema.item!, hint, canon)}>`;
+    case "record": return `std::collections::BTreeMap<String, ${rustTypeC(schema.item!, hint, canon)}>`;
+    case "optional": case "nullable": return `Option<${rustTypeC(schema.item!, hint, canon)}>`;
+    default: return rustType(schema, hint);
+  }
+}
+function tsTypeC(schema: Schema<unknown>, hint: string, canon: Canon): string {
+  switch (schema.kind) {
+    case "object": return canon.structs.get(shapeKey(schema))!.name;
+    case "enum": return canon.enums.get(shapeKey(schema))!.name;
+    case "array": return `${tsTypeC(schema.item!, hint, canon)}[]`;
+    case "record": return `Record<string, ${tsTypeC(schema.item!, hint, canon)}>`;
+    case "optional": return `${tsTypeC(schema.item!, hint, canon)} | undefined`;
+    case "nullable": return `${tsTypeC(schema.item!, hint, canon)} | null`;
+    default: return tsType(schema, hint);
+  }
+}
+
 export interface GeneratedSignatures {
   rust: string[];   // pub fn lines for functions.rs
   ts: string[];     // declare function lines (TS fallback contract)
@@ -61,41 +134,27 @@ export interface GeneratedSignatures {
 
 /** Deterministic generated signatures for a component (snapshot surface). */
 export function genSignatures(def: ComponentDef): GeneratedSignatures {
-  const fns = resolveFns(def);
-  const enums: EnumDef[] = [];
-  const structs: StructDef[] = [];
-  for (const f of fns) {
-    for (const [arg, sch] of f.args) { collectEnums(sch, `${f.rust}_${arg}`, enums); collectStructs(sch, `${f.rust}_${arg}`, structs); }
-    collectEnums(f.returns, `${f.rust}_result`, enums);
-    collectStructs(f.returns, `${f.rust}_result`, structs);
-  }
+  const { fns, canon } = canonFor(def);
   return {
     rust: fns.map((f) =>
-      `pub fn ${snake(f.rust)}(${f.args.map(([k, sch]) => `${snake(k)}: ${rustType(sch, `${f.rust}_${k}`)}`).join(", ")}) -> ${rustType(f.returns, `${f.rust}_result`)}`),
+      `pub fn ${snake(f.rust)}(${f.args.map(([k, sch]) => `${snake(k)}: ${rustTypeC(sch, `${f.rust}_${k}`, canon)}`).join(", ")}) -> ${rustTypeC(f.returns, `${f.rust}_result`, canon)}`),
     ts: fns.map((f) =>
-      `declare function ${f.rust}(${f.args.map(([k, sch]) => `${k}: ${tsType(sch, `${f.rust}_${k}`)}`).join(", ")}): ${tsType(f.returns, `${f.rust}_result`)};`),
-    enums,
-    structs: structs.map((st) => st.name),
+      `declare function ${f.rust}(${f.args.map(([k, sch]) => `${k}: ${tsTypeC(sch, `${f.rust}_${k}`, canon)}`).join(", ")}): ${tsTypeC(f.returns, `${f.rust}_result`, canon)};`),
+    enums: [...canon.enums.values()],
+    structs: [...canon.structs.values()].map((st) => st.name),
   };
 }
 
 /** TS declarations for every generated enum/struct type in the component. */
 export function genTsTypes(def: ComponentDef): string {
-  const fns = resolveFns(def);
-  const enums: EnumDef[] = [];
-  const structs: StructDef[] = [];
-  for (const f of fns) {
-    for (const [arg, sch] of f.args) { collectEnums(sch, `${f.rust}_${arg}`, enums); collectStructs(sch, `${f.rust}_${arg}`, structs); }
-    collectEnums(f.returns, `${f.rust}_result`, enums);
-    collectStructs(f.returns, `${f.rust}_result`, structs);
-  }
+  const { canon } = canonFor(def);
   const parts: string[] = [];
-  for (const e of enums) parts.push(genTsEnum({ kind: "enum", values: e.values }, e.name));
-  for (const st of structs) {
+  for (const e of canon.enums.values()) parts.push(genTsEnum({ kind: "enum", values: e.values }, e.name));
+  for (const st of canon.structs.values()) {
     const lines = st.fields.map(([k, f]) => {
       const opt = f.kind === "optional";
-      const t = tsType(opt ? f.item! : f, `${st.name}_${k}`);
-      return `  ${k}${opt ? "?" : ""}: ${t};`;
+      const ty = tsTypeC(opt ? f.item! : f, `${st.name}_${k}`, canon);
+      return `  ${k}${opt ? "?" : ""}: ${ty};`;
     });
     parts.push(`export interface ${st.name} {\n${lines.join("\n")}\n}`);
   }
@@ -112,23 +171,19 @@ export function genRustCrateWithEnums(def: ComponentDef): {
 } {
   const { cargoToml } = genRustCrate(def); // wrapped, not duplicated
   const signatures = genSignatures(def);
-  const fns = resolveFns(def);
-  const structs: StructDef[] = [];
-  for (const f of fns) {
-    for (const [arg, sch] of f.args) collectStructs(sch, `${f.rust}_${arg}`, structs);
-    collectStructs(f.returns, `${f.rust}_result`, structs);
-  }
+  const { fns, canon } = canonFor(def);
+  const structs = [...canon.structs.values()];
   const enumRs = signatures.enums
     .map((e) => genRustEnum({ kind: "enum", values: e.values }, e.name)).join("\n\n");
   const structRs = structs.map((st) => `
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct ${st.name} {
-${st.fields.map(([k, f]) => `    ${serdeRename(k)}pub ${snake(k)}: ${rustType(f, `${st.name}_${k}`)},`).join("\n")}
+${st.fields.map(([k, f]) => `    ${serdeRename(k)}pub ${snake(k)}: ${rustTypeC(f, `${st.name}_${k}`, canon)},`).join("\n")}
 }`).join("\n");
   const dispatchArms = fns.map((f) => `
         "${f.rust}" => {
             #[derive(serde::Deserialize)]
-            struct Args { ${f.args.map(([k, sch]) => `${serdeRename(k)}${snake(k)}: ${rustType(sch, `${f.rust}_${k}`)}`).join(", ")} }
+            struct Args { ${f.args.map(([k, sch]) => `${serdeRename(k)}${snake(k)}: ${rustTypeC(sch, `${f.rust}_${k}`, canon)}`).join(", ")} }
             let a: Args = serde_json::from_value(args).map_err(|e| e.to_string())?;
             let r = functions::${snake(f.rust)}(${f.args.map(([k]) => `a.${snake(k)}`).join(", ")});
             serde_json::to_value(r).map_err(|e| e.to_string())
