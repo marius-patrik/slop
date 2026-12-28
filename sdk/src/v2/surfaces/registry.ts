@@ -102,6 +102,7 @@ export class Registry {
         actions: Object.fromEntries(Object.entries(def.actions).map(([name, a]) => [name, {
           description: a.description ?? "",
           rust: a.rust,
+          effects: [...(a.effects ?? [])],
           input: toJsonSchema(a.input as Schema<unknown>),
           returns: toJsonSchema(a.returns as Schema<unknown>),
         }])),
