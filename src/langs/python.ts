@@ -398,6 +398,23 @@ export const python = definePreset({
       return undefined;
     });
     const out: string[] = [];
+    // A discarded top-level call to an async fn is a coroutine that is
+    // never awaited (JS main(); -> Python main() prints nothing): run it
+    // with asyncio.run, which is the JS fire-and-forget equivalent here.
+    const asyncFns = new Set(module.decls
+      .filter((d) => d.kind === "fn" && d.async)
+      .map((d) => (d as Extract<Decl, { kind: "fn" }>).name));
+    let needsAsyncio = false;
+    const runTopLevel = (body: Stmt[]): Stmt[] => body.map((s) => {
+      if (s.kind === "expr" && s.expr.kind === "call" &&
+          s.expr.callee.kind === "name" && asyncFns.has(s.expr.callee.name)) {
+        needsAsyncio = true;
+        return { kind: "expr", expr: { kind: "call",
+          callee: { kind: "member", object: { kind: "name", name: "asyncio" }, name: "run" },
+          args: [s.expr] } };
+      }
+      return s;
+    });
     const needsAny = JSON.stringify(module).includes('"any"');
     if (needsAny) out.push("from typing import Any, Optional");
     for (const d of module.decls) {
@@ -408,7 +425,7 @@ export const python = definePreset({
             : `import ${d.source.replace(/^\.\//, "").replace(/\//g, ".")}${d.alias && d.alias !== d.source ? ` as ${d.alias}` : ""}`);
           break;
         case "fn": {
-          if (d.name === "_main") { out.push(stmtsStr(d.body, stmtOpts)); break; }
+          if (d.name === "_main") { out.push(stmtsStr(runTopLevel(d.body), stmtOpts)); break; }
           const params = d.params.map((pp) => `${pp.variadic ? "*" : ""}${pp.name}${pp.type ? `: ${pyType(pp.type)}` : ""}${pp.default ? ` = ${expr(pp.default)}` : ""}`).join(", ");
           const tp = d.typeParams?.length ? `[${d.typeParams.join(", ")}]` : "";
           out.push(`${d.async ? "async " : ""}def ${d.name}${tp}(${params})${d.ret ? ` -> ${pyType(d.ret)}` : ""}:\n${indent(stmtsStr(d.body, stmtOpts) || "pass")}`);
@@ -443,6 +460,8 @@ export const python = definePreset({
         case "native": losses.t2(`native/${d.lang}`, "native block cannot emit as Python"); out.push(`# slop T2 native ${d.lang}: ${d.source}`); break;
       }
     }
+    if (needsAsyncio && !module.decls.some((d) => d.kind === "import" && d.source === "asyncio"))
+      out.unshift("import asyncio");
     return { code: out.join("\n\n") + "\n", losses };
   },
 });
