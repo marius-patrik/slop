@@ -1,6 +1,6 @@
 # Framework/lib pairs
 
-**364 base frameworks/libs, 3370 ordered pair mappings** (3734 registry
+**434 base frameworks/libs, 4156 ordered pair mappings** (4590 registry
 entries; was 317 / 3094, before that 276 / 2888). Counts are generated
 by `frameworkPairCoverage()` and asserted in tests, not hand-maintained. Every pair rewrites
 imports and renames aliases at import specifiers and use sites; anything
@@ -119,7 +119,7 @@ Category pairs sum to 3372; cypress↔playwright is counted in both
 testing and e2e, and every former hand pair outside the categories
 (zod↔valibot, lodash↔underscore, axios/requests/httpx, polars↔pandas,
 click↔typer, moment↔dayjs) now lives inside one, so the registry holds
-exactly 3372 − 2 = 3370 pairs. Puppeteer is a browser driver, not a
+exactly 4158 − 2 = 4156 pairs. Puppeteer is a browser driver, not a
 test runner, so it pairs only in e2e — `jest->puppeteer` has no pair
 preset and reports `fw/no-pair-preset` T1, as do cross-category pairs
 like `express->vue` or `axios->vue`.

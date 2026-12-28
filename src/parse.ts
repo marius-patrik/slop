@@ -16,6 +16,45 @@ function tryStmtOf(body: Stmt[],
     catches: catches.length > 1 ? catches : undefined, finallyBody };
 }
 
+/** Dotted type path from a name/member chain (errors.ValueError), else
+ *  undefined — except/catch types keep their qualifier instead of
+ *  silently truncating to the last segment. */
+function dottedName(e: Expr): string | undefined {
+  if (e.kind === "name") return e.name;
+  if (e.kind === "member") {
+    const base = dottedName(e.object);
+    return base ? `${base}.${e.name}` : undefined;
+  }
+  return undefined;
+}
+
+/** Rewrite bare rethrow (Python `raise`, C# `throw;` — throw with no
+ *  value) in a handler body to throw the bound exception. Descends
+ *  if/loops/try body+finally (the active exception is still the
+ *  handler's there) but not inner catches (rewritten at their own
+ *  parse) or lambda bodies (no active exception). Returns whether any
+ *  bare rethrow was found. */
+function rewriteRethrow(stmts: Stmt[], name: string): { stmts: Stmt[]; found: boolean } {
+  let found = false;
+  const walk = (ss: Stmt[]): Stmt[] => ss.map((st): Stmt => {
+    switch (st.kind) {
+      case "throw":
+        if (st.value) return st;
+        found = true;
+        return { kind: "throw", value: { kind: "name", name } };
+      case "if": return { ...st, then: walk(st.then),
+        else: st.else ? walk(st.else) : undefined };
+      case "while": case "forRange": case "forEach":
+        return { ...st, body: walk(st.body) };
+      case "forC": return { ...st, body: walk(st.body) };
+      case "try": return { ...st, body: walk(st.body),
+        finallyBody: st.finallyBody ? walk(st.finallyBody) : undefined };
+      default: return st;
+    }
+  });
+  return { stmts: walk(stmts), found };
+}
+
 /** Rename bare self/cls to canonical this (Python method bodies). */
 function renameSelf<T>(node: T): T {
   if (Array.isArray(node)) return node.map(renameSelf) as T;
@@ -420,6 +459,10 @@ export class Parser {
    *  (their Decl has no generator flag set by core). */
   yieldExpr = false;
   private tempSeq = 0;
+  /** >0 while parsing a catch/except body: bare raise/throw; there is
+   *  a rethrow of the bound exception, elsewhere it is an error the
+   *  emitter would otherwise silently invent a fresh Error for. */
+  handlerDepth = 0;
   private paramPrelude: Stmt[] = [];
 
   parseExpr(): Expr {
@@ -1444,26 +1487,84 @@ export class Parser {
       const catches: { name?: string; type?: string; body: Stmt[] }[] = [];
       while (this.match("catch")) {
         let name: string | undefined; const types: string[] = [];
+        let prelude: Stmt[] = [];
         if (this.match("(")) {
-          // TS: catch (e) / catch (e: unknown); Java-style: catch (A | B e)
-          const first = this.ident();
-          if (this.match(":")) { this.parseGenericType(); name = first; }
-          else if (this.is("|") || this.peek().kind === "ident") {
-            types.push(first);
-            while (this.match("|")) types.push(this.ident());
-            name = this.peek().kind === "ident" ? this.ident() : undefined;
-          } else name = first;
+          this.match("final"); // Java catch (final Exception e)
+          if (this.is("{") || this.is("[")) {
+            // TS catch ({message}) / catch ([a]): bind temp + pattern
+            name = `__exc${this.tempSeq++}`;
+            prelude = this.parsePatternBinds({ kind: "name", name });
+            if (this.match(":")) this.parseGenericType();
+          } else {
+            // TS: catch (e) / catch (e: unknown);
+            // Java/C#/PHP: catch (A | B e) / catch (ns.A e) / catch (A)
+            let first = this.ident();
+            while (this.match(".")) first += `.${this.ident()}`;
+            if (this.is("<")) { // catch (MyError<T> e): type args erased
+              let depth = 0;
+              do { const v = this.next().value;
+                if (v === "<") depth++; else if (v === ">") depth--;
+              } while (depth > 0 && !this.eof());
+            }
+            if (this.match(":")) { this.parseGenericType(); name = first; }
+            else if (this.is("|") || this.peek().kind === "ident") {
+              types.push(first);
+              while (this.match("|")) {
+                let ty = this.ident();
+                while (this.match(".")) ty += `.${this.ident()}`;
+                types.push(ty);
+              }
+              name = this.peek().kind === "ident" ? this.ident() : undefined;
+            } else if (first.includes(".")) types.push(first);
+            else name = first;
+          }
           this.expect(")");
         }
-        const cbody = this.parseBraceBlock();
+        // C# exception filter: catch (E e) when (cond) { ... } — exact
+        // desugar: rethrow when the filter fails (finally still runs,
+        // outer handlers still see it). Previously `when(...)` leaked
+        // into the handler as a call and the body escaped the catch.
+        let filter: Expr | undefined;
+        if (this.match("when")) {
+          this.expect("("); filter = this.parseExpr(); this.expect(")");
+          name ??= `__exc${this.tempSeq++}`;
+        }
+        this.handlerDepth++;
+        let cbody: Stmt[];
+        try { cbody = this.parseBraceBlock(); } finally { this.handlerDepth--; }
+        if (filter) cbody = [{ kind: "if",
+          cond: { kind: "unary", op: "!", expr: filter },
+          then: [{ kind: "throw", value: { kind: "name", name: name! } }] },
+          ...cbody];
+        cbody = [...prelude, ...cbody];
+        // bare throw; (C# rethrow) -> throw the bound exception;
+        // synthesize a binding when the handler declared none
+        const probe = rewriteRethrow(cbody, name ?? "__excProbe");
+        if (probe.found) {
+          name ??= `__exc${this.tempSeq++}`;
+          cbody = rewriteRethrow(cbody, name).stmts;
+        }
         if (types.length > 1) for (const ty of types) catches.push({ name, type: ty, body: cbody });
         else catches.push({ name, type: types[0], body: cbody });
       }
       const finallyBody = this.match("finally") ? this.parseBraceBlock() : undefined;
+      if (!catches.length && !finallyBody)
+        throw new Error(`${this.lang}: try without catch/finally not in IR (T2)`);
       return [tryStmtOf(body, catches, finallyBody)];
     }
     if (t.value === "throw") {
-      this.next(); const v = this.parseExpr(); this.match(";");
+      this.next();
+      // throw; / throw } (C# rethrow): no value, resolved against the
+      // enclosing handler by rewriteRethrow; outside one it is invalid
+      // source the emitter must not silently turn into a fresh Error
+      if (this.is(";") || this.is("}") || this.eof()) {
+        if (!this.handlerDepth)
+          this.onLoss?.("T1", `${this.lang}/rethrow`,
+            "bare throw outside a catch handler; emitted as a fresh Error");
+        this.match(";");
+        return [{ kind: "throw" }];
+      }
+      const v = this.parseExpr(); this.match(";");
       return [{ kind: "throw", value: v }];
     }
     if (t.value === "break" || t.value === "continue") {
@@ -2307,19 +2408,42 @@ export class Parser {
         if (this.match("*"))
           this.onLoss?.("T1", "python/except-star",
             "except* (exception group) lowered to plain except");
-        let ctype: string | undefined, cname: string | undefined;
+        let cname: string | undefined;
+        // except Type / except mod.Type / except (A, mod.B) as e:
+        // parsed as type paths directly — via parseExpr a tuple drew a
+        // spurious python/tuple T1 and a dotted type truncated to its
+        // last segment; a non-path type expression silently became a
+        // catch-all, now it is an honest T2.
+        const types: string[] = [];
         if (!this.is(":")) {
-          const ct = this.parseExpr();
-          const types = ct.kind === "array" ? ct.items : [ct];
+          const path = (): string => {
+            let ty = this.ident();
+            while (this.match(".")) ty += `.${this.ident()}`;
+            return ty;
+          };
+          if (this.match("(")) {
+            if (!this.is(")")) for (;;) {
+              types.push(path());
+              if (!this.match(",")) break;
+              if (this.is(")")) break;
+            }
+            this.expect(")");
+          } else types.push(path());
           if (this.match("as")) cname = this.ident();
-          const cbody = this.parsePySuite();
-          for (const ty of types)
-            catches.push({ name: cname,
-              type: ty.kind === "name" ? ty.name : ty.kind === "member" ? ty.name : undefined,
-              body: cbody });
-        } else {
-          catches.push({ body: this.parsePySuite() });
         }
+        this.handlerDepth++;
+        let cbody: Stmt[];
+        try { cbody = this.parsePySuite(); } finally { this.handlerDepth--; }
+        // bare raise -> re-raise the bound exception (synthesize a
+        // binding for except:/except Type: when the body re-raises)
+        const probe = rewriteRethrow(cbody, cname ?? "__excProbe");
+        if (probe.found) {
+          cname ??= `__exc${this.tempSeq++}`;
+          cbody = rewriteRethrow(cbody, cname).stmts;
+        }
+        if (types.length) for (const ty of types)
+          catches.push({ name: cname, type: ty, body: cbody });
+        else catches.push({ name: cname, body: cbody });
         this.skipNewlines();
       }
       let elseBody: Stmt[] | undefined;
@@ -2351,10 +2475,21 @@ export class Parser {
       this.next();
       let v = this.peek().kind === "newline" || this.peek().kind === "dedent"
         ? undefined : this.parseExpr();
-      // raise ValueError("x") is a constructor call in brace targets
-      if (v?.kind === "call" && v.callee.kind === "name" &&
-          /^[A-Z]/.test(v.callee.name))
+      if (!v && !this.handlerDepth)
+        this.onLoss?.("T1", "python/reraise",
+          "bare raise outside an except handler; emitted as a fresh Error");
+      // raise ValueError("x") / raise mod.ValueError("x") is a
+      // constructor call in brace targets; raise ValueError (bare
+      // class) instantiates it — throwing the class itself was wrong
+      const calleeName = v?.kind === "call" ? dottedName(v.callee) : undefined;
+      if (v?.kind === "call" && calleeName &&
+          /^[A-Z]/.test(calleeName.split(".").pop()!))
         v = { kind: "new", callee: v.callee, args: v.args };
+      else if (v && (v.kind === "name" || v.kind === "member")) {
+        const dn = dottedName(v);
+        if (dn && /^[A-Z]/.test(dn.split(".").pop()!))
+          v = { kind: "new", callee: v, args: [] };
+      }
       if (this.match("from")) { this.parseExpr();
         this.onLoss?.("T1", "python/raise-from", "raise-from chaining dropped"); }
       this.skipNewlines();

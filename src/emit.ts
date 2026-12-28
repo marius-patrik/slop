@@ -498,6 +498,146 @@ export function enumMarkerStr(e: Expr, o: StmtOpts, nameOverride?: string): stri
   return `enum ${name} { ${valued.map((v) => v.name).join(", ")} }`;
 }
 
+/** Exception type-name mapping per target shape, applied CONSISTENTLY
+ *  to catch types and throw-constructor callees (mapping one without
+ *  the other would make the handler unreachable). Only well-known
+ *  cross-language names map; anything else (user exception classes,
+ *  dotted paths) passes through unchanged. */
+const EXC_TO_TS: Record<string, string> = {
+  Exception: "Error", BaseException: "Error", Throwable: "Error",
+  RuntimeException: "Error",
+};
+const EXC_TO_PY: Record<string, string> = {
+  Error: "Exception", Throwable: "BaseException",
+  RuntimeException: "RuntimeError", IOException: "OSError",
+  FileNotFoundException: "FileNotFoundError",
+  IllegalArgumentException: "ValueError", ArgumentException: "ValueError",
+  ArgumentNullException: "ValueError", FormatException: "ValueError",
+  IllegalStateException: "RuntimeError",
+  InvalidOperationException: "RuntimeError",
+  NullPointerException: "AttributeError",
+  ClassNotFoundException: "ImportError",
+  NoSuchElementException: "LookupError", KeyNotFoundException: "KeyError",
+  IndexOutOfBoundsException: "IndexError",
+  IndexOutOfRangeException: "IndexError",
+  ArithmeticException: "ZeroDivisionError",
+  DivideByZeroException: "ZeroDivisionError",
+  UnsupportedOperationException: "NotImplementedError",
+  InterruptedException: "KeyboardInterrupt",
+  SQLException: "Exception", ReferenceError: "NameError",
+  RangeError: "ValueError", URIError: "ValueError",
+  OverflowException: "OverflowError", OutOfMemoryError: "MemoryError",
+  StackOverflowError: "RecursionError",
+};
+const EXC_TO_JAVA: Record<string, string> = {
+  ValueError: "IllegalArgumentException", TypeError: "IllegalArgumentException",
+  KeyError: "NoSuchElementException", IndexError: "IndexOutOfBoundsException",
+  ZeroDivisionError: "ArithmeticException",
+  FileNotFoundError: "FileNotFoundException", OSError: "IOException",
+  IOError: "IOException", PermissionError: "IOException",
+  RuntimeError: "RuntimeException", NotImplementedError: "UnsupportedOperationException",
+  AssertionError: "AssertionError", StopIteration: "NoSuchElementException",
+  AttributeError: "NullPointerException", NameError: "RuntimeException",
+  ImportError: "ClassNotFoundException", ModuleNotFoundError: "ClassNotFoundException",
+  OverflowError: "ArithmeticException", MemoryError: "OutOfMemoryError",
+  RecursionError: "StackOverflowError", KeyboardInterrupt: "InterruptedException",
+  TimeoutError: "IOException", ConnectionError: "IOException",
+  BaseException: "Throwable", Error: "RuntimeException",
+};
+const EXC_TO_CS: Record<string, string> = {
+  ValueError: "ArgumentException", TypeError: "ArgumentException",
+  KeyError: "KeyNotFoundException", IndexError: "IndexOutOfRangeException",
+  ZeroDivisionError: "DivideByZeroException",
+  FileNotFoundError: "FileNotFoundException", OSError: "IOException",
+  IOError: "IOException", PermissionError: "UnauthorizedAccessException",
+  RuntimeError: "InvalidOperationException",
+  NotImplementedError: "NotImplementedException",
+  AssertionError: "InvalidOperationException",
+  StopIteration: "InvalidOperationException",
+  AttributeError: "NullReferenceException", NameError: "InvalidOperationException",
+  ImportError: "TypeLoadException", ModuleNotFoundError: "TypeLoadException",
+  OverflowError: "OverflowException", MemoryError: "OutOfMemoryException",
+  RecursionError: "StackOverflowException", KeyboardInterrupt: "OperationCanceledException",
+  TimeoutError: "TimeoutException", ConnectionError: "IOException",
+  BaseException: "Exception", Error: "Exception",
+  IllegalArgumentException: "ArgumentException",
+  IllegalStateException: "InvalidOperationException",
+  NullPointerException: "NullReferenceException",
+  RuntimeException: "InvalidOperationException",
+  Throwable: "Exception",
+};
+/** Which exception table a StmtOpts shape gets: Python-shaped, Java
+ *  (String), C# (string), TS-like dispatch, or none (lang-owned). */
+function excTable(o: StmtOpts): Record<string, string> | undefined {
+  if (isPythonOpts(o)) return EXC_TO_PY;
+  if (o.semi === ";" && o.tryStmt && !isTsOpts(o)) {
+    try { return o.type(T.string) === "string" ? EXC_TO_CS : EXC_TO_JAVA; }
+    catch { return EXC_TO_JAVA; }
+  }
+  if (!o.tryStmt || isTsOpts(o)) return EXC_TO_TS;
+  return undefined;
+}
+const mapExc = (o: StmtOpts, type: string): string =>
+  type.includes(".") ? type : excTable(o)?.[type] ?? type;
+
+/** Well-known exception names with no TS/JS class (Python/Java/C#/
+ *  Ruby builtins). `e instanceof ValueError` would ReferenceError at
+ *  runtime, and the arithmetic bridges throw Error("ZeroDivisionError")
+ *  — so these dispatch on the Error message instead, and throw sites
+ *  construct Error("Name: msg") to match. Names TS does have
+ *  (TypeError, SyntaxError, RangeError, ReferenceError...) dispatch
+ *  normally and are not in this set. */
+const EXC_BRIDGE_TS = new Set([
+  // Python
+  "ValueError", "KeyError", "IndexError", "AttributeError", "NameError",
+  "RuntimeError", "ZeroDivisionError", "FileNotFoundError", "OSError",
+  "IOError", "PermissionError", "TimeoutError", "ConnectionError",
+  "ImportError", "ModuleNotFoundError", "StopIteration", "AssertionError",
+  "NotImplementedError", "OverflowError", "MemoryError", "RecursionError",
+  "LookupError", "ArithmeticError", "KeyboardInterrupt", "SystemExit",
+  "GeneratorExit", "EOFError", "IsADirectoryError", "NotADirectoryError",
+  "FileExistsError", "BrokenPipeError", "UnicodeDecodeError",
+  "UnicodeEncodeError", "UnicodeError", "UnboundLocalError", "SystemError",
+  "BufferError", "FloatingPointError", "IndentationError", "TabError",
+  "ChildProcessError", "InterruptedError", "ProcessLookupError",
+  "BlockingIOError", "ConnectionAbortedError", "ConnectionRefusedError",
+  "ConnectionResetError", "Warning", "UserWarning", "DeprecationWarning",
+  // Java
+  "IOException", "SQLException", "IllegalArgumentException",
+  "IllegalStateException", "NullPointerException", "ClassNotFoundException",
+  "NoSuchElementException", "IndexOutOfBoundsException",
+  "ArrayIndexOutOfBoundsException", "StringIndexOutOfBoundsException",
+  "ArithmeticException", "UnsupportedOperationException",
+  "InterruptedException", "NumberFormatException", "ClassCastException",
+  "ConcurrentModificationException", "NoSuchMethodException",
+  "NoSuchFieldException", "EOFException", "ParseException",
+  "ExecutionException", "CancellationException", "UnknownHostException",
+  "SocketException", "ConnectException", "SocketTimeoutException",
+  "MalformedURLException", "NoSuchFileException", "AccessDeniedException",
+  "FileAlreadyExistsException", "DirectoryNotEmptyException",
+  "PatternSyntaxException", "DataFormatException",
+  // C#
+  "ArgumentException", "ArgumentNullException", "ArgumentOutOfRangeException",
+  "InvalidOperationException", "NullReferenceException",
+  "KeyNotFoundException", "IndexOutOfRangeException",
+  "DivideByZeroException", "NotImplementedException", "FormatException",
+  "OverflowException", "UnauthorizedAccessException",
+  "OperationCanceledException", "DirectoryNotFoundException",
+  "ObjectDisposedException", "NotSupportedException",
+  // Ruby / PHP
+  "ArgumentError", "StandardError", "NoMethodError", "FrozenError",
+  "LoadError", "InvalidArgumentException", "LogicException",
+  "OutOfBoundsException", "UnexpectedValueException",
+]);
+/** TS dispatch condition for one handler type. Unknown types get a
+ *  typeof guard so an undefined class name cannot crash the catch. */
+function tsDispatchCond(name: string, type: string): string {
+  if (EXC_BRIDGE_TS.has(type))
+    return `(${name} instanceof Error && (${name}.message === ${JSON.stringify(type)} || ${name}.message.startsWith(${JSON.stringify(type + ": ")})))`;
+  const root = type.split(".")[0]!;
+  return `(typeof ${root} !== "undefined" && ${name} instanceof ${type})`;
+}
+
 export function stmtStr(s: Stmt, o: StmtOpts): string {
   // nested blocks get the same re-binding treatment as fn bodies
   const body = (ss: Stmt[]) => stmtsStr(ss, o);
@@ -529,27 +669,61 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
     case "try": {
       const b = body(s.body);
       const f = s.finallyBody ? body(s.finallyBody) : undefined;
-      if (s.catches && s.catches.length > 1 && (isPythonOpts(o) || o.semi === ";")) {
-        // Multiple typed handlers: Python gets real except clauses;
-        // brace targets dispatch on instanceof and rethrow otherwise.
-        if (isPythonOpts(o)) {
-          const clauses = s.catches.map((c) =>
-            `\nexcept${c.type ? ` ${c.type}` : ""}${c.name ? ` as ${c.name}` : ""}:\n${indent(body(c.body) || "pass")}`).join("");
-          return `try:\n${indent(b || "pass")}${clauses}` +
-            (f !== undefined ? `\nfinally:\n${indent(f || "pass")}` : "");
+      const handlers = s.catches?.length ? s.catches
+        : s.catchBody ? [{ name: s.catchName, type: s.catchType, body: s.catchBody }]
+        : [];
+      const multi = (s.catches?.length ?? 0) > 1;
+      if (isPythonOpts(o)) {
+        // Real except clauses for every handler (single typed handler
+        // previously went through the lang tryStmt unmapped). A lone
+        // untyped handler is a TS/Java catch-all -> except Exception;
+        // a bare except among several keeps bare semantics.
+        if (!handlers.length)
+          return f !== undefined
+            ? `try:\n${indent(b || "pass")}\nfinally:\n${indent(f || "pass")}`
+            : b;
+        const clauses = handlers.map((c) => {
+          const ty = c.type ? mapExc(o, c.type) : multi ? undefined : "Exception";
+          return `\nexcept${ty ? ` ${ty}` : ""}${c.name ? ` as ${c.name}` : ""}:\n${indent(body(c.body) || "pass")}`;
+        }).join("");
+        return `try:\n${indent(b || "pass")}${clauses}` +
+          (f !== undefined ? `\nfinally:\n${indent(f || "pass")}` : "");
+      }
+      if (o.semi === ";" && o.tryStmt && !isTsOpts(o) && handlers.length) {
+        // Java/C#: native multi-catch clauses. The lang tryStmt only
+        // renders the FIRST handler (mirror fields), so routing multi
+        // through it silently dropped the rest, and routing it
+        // through instanceof dispatch emitted invalid Java/C#.
+        const clauses = handlers.map((c) =>
+          ` catch (${c.type ? mapExc(o, c.type) : "Exception"} ${c.name ?? "e"}) {\n${indent(body(c.body))}\n}`).join("");
+        return `try {\n${indent(b)}\n}${clauses}` +
+          (f !== undefined ? ` finally {\n${indent(f)}\n}` : "");
+      }
+      if (handlers.length && (!o.tryStmt || isTsOpts(o)) &&
+          handlers.some((c) => c.type)) {
+        // TS/JS-shaped: dispatch on instanceof, rethrow unmatched.
+        // Applies to a single typed handler too (its type was silently
+        // dropped, making it a catch-all). Catch-all = final else;
+        // handlers after it are unreachable and dropped with a note
+        // (previously appended unconditionally after the chain, or
+        // produced invalid `} else if` after a catch-all-first body).
+        const name = handlers.find((c) => c.name)?.name ?? "e";
+        const branches: string[] = [];
+        let dead = 0, closed = false;
+        for (const c of handlers) {
+          if (closed) { dead++; continue; }
+          const alias = c.name && c.name !== name ? `let ${c.name} = ${name}${o.semi}\n` : "";
+          const inner = alias + body(c.body);
+          if (!c.type) {
+            // catch-all first: plain body; later: final else
+            branches.push(branches.length ? `else {\n${indent(inner)}\n}` : inner);
+            closed = true;
+          } else branches.push(`${branches.length ? "else if" : "if"} ${tsDispatchCond(name, mapExc(o, c.type))} {\n${indent(inner)}\n}`);
         }
-        const name = s.catches.find((c) => c.name)?.name ?? "e";
-        const dispatch = s.catches.map((c, i) => {
-          const inner = body(c.body);
-          if (!c.type) return inner;
-          const cond = `(${name} instanceof ${c.type})`;
-          return i === 0 ? `if ${cond} {\n${indent(inner)}\n}`
-            : `else if ${cond} {\n${indent(inner)}\n}`;
-        }).join(" ");
-        const hasCatchAll = s.catches.some((c) => !c.type);
-        const catchBody = hasCatchAll ? dispatch
-          : `${dispatch} else {\n${indent(`throw ${name}${o.semi}`)}\n}`;
-        const head = `try {\n${indent(b)}\n} catch (${name}) {\n${indent(catchBody)}\n}`;
+        if (!handlers.some((c) => !c.type))
+          branches.push(`else {\n${indent(`throw ${name}${o.semi}`)}\n}`);
+        const note = dead ? `\n${o.comment(`slop: ${dead} unreachable handler(s) after catch-all dropped`)}` : "";
+        const head = `try {\n${indent(b)}\n} catch (${name}) {\n${indent(branches.join(" ") + note)}\n}`;
         return head + (f !== undefined ? ` finally {\n${indent(f)}\n}` : "");
       }
       const c = s.catchBody ? body(s.catchBody) : undefined;
@@ -558,9 +732,31 @@ export function stmtStr(s: Stmt, o: StmtOpts): string {
         (c !== undefined ? ` catch (${s.catchName ?? "e"}) {\n${indent(c)}\n}` : "") +
         (f !== undefined ? ` finally {\n${indent(f)}\n}` : "");
     }
-    case "throw":
-      return o.throwStmt ? o.throwStmt(s, s.value ? o.expr(s.value) : "")
-        : `throw ${s.value ? o.expr(s.value) : "new Error(\"error\")"}${o.semi}`;
+    case "throw": {
+      // rename a mapped exception constructor to match catch types;
+      // TS-bridge names (no TS class) become Error("Name: msg") so
+      // the message dispatch above can catch them
+      let v = s.value;
+      const calleeName = v && (v.kind === "new" || v.kind === "call") &&
+        v.callee.kind === "name" ? v.callee.name
+        : v?.kind === "name" ? v.name : undefined;
+      if (v && calleeName && excTable(o) === EXC_TO_TS &&
+          EXC_BRIDGE_TS.has(calleeName)) {
+        const args = v.kind === "name" ? [] : v.args;
+        const msg: Expr = args[0]
+          ? { kind: "binary", op: "+",
+              left: { kind: "string", value: `${calleeName}: ` }, right: args[0] }
+          : { kind: "string", value: calleeName };
+        v = { kind: "new", callee: { kind: "name", name: "Error" }, args: [msg] };
+      } else if (v && (v.kind === "new" || v.kind === "call") &&
+          v.callee.kind === "name") {
+        const mapped = mapExc(o, v.callee.name);
+        if (mapped !== v.callee.name)
+          v = { ...v, callee: { kind: "name", name: mapped } };
+      }
+      return o.throwStmt ? o.throwStmt(s, v ? o.expr(v) : "")
+        : `throw ${v ? o.expr(v) : "new Error(\"error\")"}${o.semi}`;
+    }
     case "break": return `break${o.semi}`;
     case "continue": return `continue${o.semi}`;
     case "comment": return o.comment(s.text);
@@ -863,12 +1059,15 @@ export type SwitchCase = { values: Expr[] | null; body: Stmt[] }; // null = defa
 const hasNestedBreak = (ss: Stmt[]): boolean => ss.some((s) =>
   s.kind === "if" ? hasNestedBreak(s.then) || hasNestedBreak(s.else ?? [])
   : s.kind === "try" ? hasNestedBreak(s.body) || hasNestedBreak(s.catchBody ?? []) ||
+      (s.catches ?? []).some((c) => hasNestedBreak(c.body)) ||
       hasNestedBreak(s.finallyBody ?? [])
   : false);
 const hasContinue = (ss: Stmt[]): boolean => ss.some((s) =>
   s.kind === "continue" ||
   (s.kind === "if" && (hasContinue(s.then) || hasContinue(s.else ?? []))) ||
-  (s.kind === "try" && (hasContinue(s.body) || hasContinue(s.catchBody ?? []))));
+  (s.kind === "try" && (hasContinue(s.body) || hasContinue(s.catchBody ?? []) ||
+    (s.catches ?? []).some((c) => hasContinue(c.body)) ||
+    hasContinue(s.finallyBody ?? []))));
 
 /**
  * switch/match/case -> if/else chain (exact semantics, works in every
@@ -1090,8 +1289,9 @@ export function lowerModule(module: Module, losses: Losses, lang: string): Modul
       }
       case "throw":
         losses.t2(`${lang}/throw`, "throw not modelled by this preset; value printed");
-        return st.value ? [{ kind: "expr", expr: { kind: "call",
-          callee: { kind: "name", name: "print" }, args: [st.value] } }] : [];
+        return [{ kind: "expr", expr: { kind: "call",
+          callee: { kind: "name", name: "print" },
+          args: [st.value ?? { kind: "string", value: "error" }] } }];
       case "if": return [{ ...st, then: lowerStmts(st.then),
         else: st.else ? lowerStmts(st.else) : undefined }];
       case "while": case "forRange":

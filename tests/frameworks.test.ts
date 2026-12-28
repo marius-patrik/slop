@@ -319,13 +319,13 @@ const a = useState(0);
 });
 
 describe("next frameworks registry counts", () => {
-  test("364 base frameworks/libs + 3370 ordered pairs = 3734 entries", () => {
+  test("434 base frameworks/libs + 4156 ordered pairs = 4590 entries", () => {
     const all = listFrameworks();
     const base = all.filter((f) => !f.id.includes("->"));
     const pairs = all.filter((f) => f.id.includes("->"));
-    expect(base.length).toBe(364);
-    expect(pairs.length).toBe(3370);
-    expect(all.length).toBe(3734);
+    expect(base.length).toBe(434);
+    expect(pairs.length).toBe(4156);
+    expect(all.length).toBe(4590);
     for (const id of ["fw/hono", "fw/nestjs", "fw/zod", "fw/valibot",
       "fw/polars", "fw/chi", "fw/warp", "fw/rails", "fw/phoenix",
       "fw/hono->express", "fw/express->hono", "fw/hono->fastify",

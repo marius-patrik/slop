@@ -59,13 +59,17 @@ describe("posix/ksh", () => {
     expect(ts.code).toContain("n += 2");
     expect(constructs(ts)).toContain("ksh/declare");
   });
-  test("export is T1 named, pipe/redirect/and-or T2 named", () => {
+  test("export is T1 named, pipe/redirect T2 named, and-or lifts T1", () => {
     const r = translate("export NAME=world\necho $NAME\n", "posix-shell", "typescript");
     expect(r.code).toContain('let NAME = "world"');
     expect(constructs(r)).toContain("posix-shell/export");
     refusedWith("ls | grep x\n", "posix-shell", "posix-shell/pipeline");
     refusedWith("echo hi > out.txt\n", "posix-shell", "posix-shell/pipeline");
-    refusedWith("make && make test\n", "posix-shell", "posix-shell/and-or");
+    const ao = translate("make && echo ok\ncmd || exit 1\n",
+      "posix-shell", "typescript");
+    expect(ao.code).toContain("if (make())");
+    expect(ao.code).toContain("if (!cmd())");
+    expect(constructs(ao)).toContain("posix-shell/and-or");
     refusedWith("ls | grep x\n", "ksh", "ksh/pipeline");
     refusedWith("ls | grep x\n", "oil", "oil/pipeline");
   });

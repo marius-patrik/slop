@@ -5265,6 +5265,8 @@ function bashLift(source: string) {
       "shift mutates positional parameters; native-only in this subset"],
     [/(^|[;\n]|\bthen\s+|\bdo\s+)\s*read\b/, "read",
       "read consumes stdin into variables; native-only in this subset"],
+    [/(?:&&|\|\|)\s*\{/, "and-or-group",
+      "and-or with a { } group is native-only in this subset"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = source.replace(/^#!.*$/m, "");
@@ -6283,9 +6285,41 @@ function psLift(source: string) {
     [/(^|\s)(>>?|\d+>|\*>)/, "redirect", "redirection is native-only in this subset (PowerShell comparison is -gt, not >)"],
     [/-(match|notmatch)\b/, "regex-match", "-match regex matching is native-only in this subset"],
     [/-(is|isnot|as)\b/, "type-test", "-is/-as type tests are native-only in this subset"],
+    [/(^|[;\n{])\s*trap\b/, "trap", "trap is native-only in this subset"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = commentsToSlash(source, ["#"]);
+  // $ErrorActionPreference = 'Stop' is set -e-like: dropped, named T1.
+  if (/\$ErrorActionPreference\s*=/.test(src)) {
+    t1(losses, "powershell/error-action",
+      "$ErrorActionPreference dropped; fail-fast mode is not modelled");
+    src = src.replace(/^.*\$ErrorActionPreference\s*=.*$/m, "");
+  }
+  // integer ranges 1..3 expand when literal+bounded (named T1);
+  // non-literal ranges refuse by name instead of misparsing.
+  src = src.replace(/(\d+)\.\.(\d+)/g, (_m, a: string, b: string) => {
+    const from = parseInt(a, 10), to = parseInt(b, 10);
+    if (Math.abs(to - from) > 1000) {
+      t2(losses, "powershell/range", `range ${a}..${b} too large to expand`);
+      return "@()";
+    }
+    t1(losses, "powershell/range", `range ${a}..${b} expanded to an array literal`);
+    const items: number[] = [];
+    for (let v = from; from <= to ? v <= to : v >= to; v += from <= to ? 1 : -1)
+      items.push(v);
+    return `@(${items.join(", ")})`;
+  });
+  if (/\$\w+\.\./.test(src) || /\.\.\$\w+/.test(src))
+    t2(losses, "powershell/range",
+      "non-literal range is native-only in this subset");
+  // $y = if (cond) { a } else { b } -> ternary (simple branches only)
+  src = src.replace(
+    /(\$\w+\s*=\s*)if\s*\(([^()]*)\)\s*\{\s*([^{}]+?)\s*\}\s*else\s*\{\s*([^{}]+?)\s*\}/g,
+    (_m, pre: string, cond: string, a: string, b: string) => {
+      t1(losses, "powershell/if-expr", "if-expression lowered to a ternary");
+      return `${pre}(${cond} ? ${a} : ${b})`;
+    });
+  if (losses.tier === "T2") return { module: { decls: [] }, losses };
   // Operator forms with no IR operator spelling, simple-operand forms
   // only: $x -like 'h*', $xs -contains 'a', 'a' -in $xs, $xs -join ',',
   // $s -split ',', $s -replace 'a','b'. Anything left over refuses.
@@ -6311,11 +6345,15 @@ function psLift(source: string) {
   src = mapStrings(src, (content, q) => {
     if (q !== '"' || !content.includes("$")) return null;
     const tpl = content
+      .replace(/\$\(([^()]*)\)/g, (_m, inner: string) =>
+        "${" + inner.replace(/\$([A-Za-z_]\w*)/g, "$1") + "}")
       .replace(/\$\{([^}]*)\}/g, "${$1}")
       .replace(/\$([A-Za-z_]\w*)/g, "${$1}");
     return "`" + tpl + "`";
   });
   const p = makeParser(src, "powershell");
+  p.bitwise = true; // -shl/-shr/-band/-bor/-bxor token-transformed below
+  p.ternary = true; // if-expression transform above
   p.toks = expandDollarToks(p.toks);
   p.keywords = { true: { kind: "bool", value: true }, false: { kind: "bool", value: false },
     null: { kind: "null" } };
@@ -6339,6 +6377,7 @@ function psLift(source: string) {
       const ops: Record<string, string> = {
         eq: "==", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=",
         and: "&&", or: "||", not: "!",
+        shl: "<<", shr: ">>", band: "&", bor: "|", bxor: "^", bnot: "~",
       };
       if (ops[n.value]) { toks.push({ ...t, value: ops[n.value]! }); i++; continue; }
     }
@@ -6722,10 +6761,12 @@ function psEmit(module: Module) {
   const exprCfg = (env: Env): ExprCfg => ({
     lang: "powershell", nullLit: "$null", trueLit: "$true", falseLit: "$false",
     op: { "==": "-eq", "!=": "-ne", "<": "-lt", "<=": "-le", ">": "-gt",
-      ">=": "-ge", "&&": "-and", "||": "-or", "//": "/", "**": "**" },
+      ">=": "-ge", "&&": "-and", "||": "-or", "//": "/", "**": "**",
+      "<<": "-shl", ">>": "-shr", "&": "-band", "|": "-bor", "^": "-bxor" },
     comment: (t) => `# ${t}`,
     name: (n) => `$${n}`,
-    unary: (op, inner) => op === "!" ? `-not ${inner}` : `${op}${inner}`,
+    unary: (op, inner) => op === "!" ? `-not ${inner}`
+      : op === "~" ? `-bnot ${inner}` : `${op}${inner}`,
     call: (name, args, self) => {
       if (name.includes(".")) {
         const dot = name.lastIndexOf(".");
@@ -6742,6 +6783,8 @@ function psEmit(module: Module) {
         };
         if (method === "join")
           return `(${psObj} -join ${args[0] ? self(args[0]) : '","'})`;
+        if (method === "push" || method === "append")
+          return `${psObj} += ${args[0] ? self(args[0]) : "$null"}`;
         if (methods[method])
           return `${psObj}.${methods[method]}(${argStr})`;
         return `${psObj}.${method}(${argStr})`;
@@ -6863,7 +6906,10 @@ function fishEmit(module: Module) {
       case "binary": return `(${math(e.left, env)} ${e.op === "//" ? "/" : e.op} ${math(e.right, env)})`;
       case "unary": return `${e.op}${math(e.expr, env)}`;
       case "index": return `$${arithName(e.object)}[${index1(e.index, env)}]`;
-      case "member": return `$${arithName(e.object)}_${e.name}`;
+      case "member":
+        return ["length", "count"].includes(e.name)
+          ? `(count $${arithName(e.object)})`
+          : `$${arithName(e.object)}_${e.name}`;
       case "call": {
         const flat = flattenName(e.callee);
         if (flat === "len") return `(count $${arithName(e.args[0]!)})`;
@@ -6878,13 +6924,24 @@ function fishEmit(module: Module) {
   const index1 = (e: Expr, env: Env): string =>
     e.kind === "int" ? String(e.value + 1) : `(math ${math(e, env)} + 1)`;
   const val = (e: Expr, env: Env): string => {
+    if (e.kind === "call" && e.callee.kind === "name" &&
+        e.callee.name === "slice" && e.args[0] && e.args[1]?.kind === "int") {
+      const start = e.args[1].value + 1;
+      const len = e.args[2]?.kind === "int"
+        ? e.args[2].value - e.args[1].value : null;
+      return `(string sub -s ${start}${len !== null ? ` -l ${len}` : ""} ${val(e.args[0], env)})`;
+    }
     if (e.kind === "call" && e.callee.kind === "member" &&
-        ["upper", "toUpperCase", "lower", "toLowerCase", "trim", "replace", "replaceAll"]
+        ["upper", "toUpperCase", "lower", "toLowerCase", "trim", "replace", "replaceAll", "join", "split"]
           .includes(e.callee.name)) {
       const obj = val(e.callee.object, env);
       if (["upper", "toUpperCase"].includes(e.callee.name)) return `(string upper ${obj})`;
       if (["lower", "toLowerCase"].includes(e.callee.name)) return `(string lower ${obj})`;
       if (e.callee.name === "trim") return `(string trim ${obj})`;
+      if (e.callee.name === "join")
+        return `(string join ${e.args[0] ? val(e.args[0], env) : '","'} ${obj})`;
+      if (e.callee.name === "split")
+        return `(string split ${e.args[0] ? val(e.args[0], env) : '","'} ${obj})`;
       return `(string replace ${e.callee.name === "replaceAll" ? "-a " : ""}` +
         `${e.args.map((a) => val(a, env)).join(" ")} ${obj})`;
     }
@@ -6985,6 +7042,10 @@ function fishEmit(module: Module) {
       }
       case "expr": {
         const e = s.expr;
+        if (e.kind === "call" && e.callee.kind === "member" &&
+            ["push", "append", "unshift"].includes(e.callee.name) &&
+            e.callee.object.kind === "name")
+          return `set ${e.callee.name === "unshift" ? "-p" : "-a"} ${e.callee.object.name} ${e.args.map((a) => val(a, env)).join(" ")}`;
         if (e.kind === "call") {
           const flat = flattenName(e.callee);
           if (flat === "print") return `echo ${e.args.map((a) => val(a, env)).join(" ")}`;
@@ -7069,6 +7130,7 @@ function fishLift(source: string) {
     [/\beval\b/, "eval", "eval is native-only"],
     [/\bargparse\b/, "argparse", "argparse option parsing is native-only in this subset"],
     [/\bfunction\s+\w+\s+--on-event\b/, "event", "event handlers are native-only"],
+    [/(^|[;\n])\s*trap\b/, "trap", "trap is native-only (fish has no trap; --on-signal is the native form)"],
   ]);
   if (losses.tier === "T2") return { module: { decls: [] }, losses };
   let src = source.replace(/^#!.*$/m, "");
@@ -7131,11 +7193,24 @@ function fishLift(source: string) {
         if (cmd === "string") {
           const sub = pp.ident();
           let all = false;
+          const flags: Record<string, Expr> = {};
           const sargs: Expr[] = [];
           while (!pp.is(")") && !pp.eof()) {
             if (pp.is("-")) {
               pp.next();
-              if (pp.ident() === "a") all = true;
+              if (pp.is("-")) pp.next();
+              const flag = pp.ident();
+              if (flag === "a" || flag === "all") all = true;
+              else if (["s", "start", "l", "length", "e", "end", "m", "max"]
+                  .includes(flag))
+                flags[flag] = pp.parseUnary();
+              else if (flag !== "q" && flag !== "quiet")
+                flags[flag] = { kind: "bool", value: true };
+              continue;
+            }
+            if (pp.is(",")) {
+              pp.next();
+              sargs.push({ kind: "string", value: "," });
               continue;
             }
             sargs.push(commandArg(pp));
@@ -7156,6 +7231,38 @@ function fishLift(source: string) {
             callee: { kind: "member", object: obj,
               name: all ? "replaceAll" : "replace" },
             args: [sargs[0]!, sargs[1]!] };
+          if (sub === "sub") {
+            const startE = flags.s ?? flags.start;
+            const lenE = flags.l ?? flags.length;
+            const endE = flags.e ?? flags.end;
+            const start = startE?.kind === "int" ? startE.value - 1 : 0;
+            const to = endE?.kind === "int" ? endE.value
+              : lenE?.kind === "int" ? start + lenE.value : null;
+            return { kind: "call",
+              callee: { kind: "name", name: "slice" },
+              args: [obj, { kind: "int", value: start },
+                to !== null ? { kind: "int", value: to }
+                  : { kind: "null" }] };
+          }
+          if (sub === "join" && sargs.length >= 2) return { kind: "call",
+            callee: { kind: "member", object: obj, name: "join" },
+            args: [sargs[0]!] };
+          if (sub === "split" && sargs.length >= 2 && !flags.m && !flags.max)
+            return { kind: "call",
+              callee: { kind: "member", object: obj, name: "split" },
+              args: [sargs[0]!] };
+          if (sub === "match" && sargs.length >= 2 &&
+              sargs[0]!.kind === "string") {
+            const pat = (sargs[0] as { value: string }).value;
+            const core = pat.replace(/^\*/, "").replace(/\*$/, "");
+            const method = pat.startsWith("*") && pat.endsWith("*") &&
+                pat.length > 1 ? "contains"
+              : pat.endsWith("*") ? "startsWith"
+              : pat.startsWith("*") ? "endsWith" : null;
+            if (method && !/[*?[\]]/.test(core)) return { kind: "call",
+              callee: { kind: "member", object: obj, name: method },
+              args: [{ kind: "string", value: core }] };
+          }
           t2(losses, "fish/string-builtin",
             `string ${sub} is native-only in this subset`);
           return obj;
@@ -7187,6 +7294,21 @@ function fishLift(source: string) {
     for (;;) {
       p.skipSemis();
       if (p.eof() || STOPS.includes(p.peek().value)) break;
+      // `cmd; and stmt` / `cmd; or stmt`: conditional on previous exit status
+      if (["and", "or"].includes(p.peek().value) && body.length) {
+        const op = p.next().value;
+        const prev = body.pop()!;
+        const condExpr: Expr = prev.kind === "expr" ? prev.expr
+          : prev.kind === "if" ? prev.cond : { kind: "bool", value: true };
+        const next = stmt(known);
+        t1(losses, "fish/and-or",
+          `${op} chain lowered to a conditional; exit status is the truth value`);
+        body.push({ kind: "if",
+          cond: op === "and" ? condExpr
+            : { kind: "unary", op: "!", expr: condExpr },
+          then: next ? [next] : [] });
+        continue;
+      }
       const before = p.pos;
       const s = stmt(known); if (s) body.push(s);
       if (p.pos === before) p.next(); // never spin on an unparseable token
@@ -7233,8 +7355,9 @@ function fishLift(source: string) {
       }
       if (["=", "==", "!="].includes(t.value)) {
         p.next();
+        // bare words in test are strings, not variables: test $x = hello
         return { kind: "binary", op: t.value === "!=" ? "!=" : "==",
-          left, right: p.parseUnary() };
+          left, right: commandArg(p) };
       }
       return left;
     }
@@ -7365,9 +7488,23 @@ function fishLift(source: string) {
       }
       return { kind: "forEach", name, iter, body };
     }
+    if (t.value === "not") {
+      // not cmd / not test ... as a statement (exit-status negation)
+      const cond = condition();
+      return { kind: "expr", expr: cond };
+    }
     if (t.value === "set") {
       p.next();
-      while (p.is("-")) { p.next(); p.ident(); }
+      let append = false, prepend = false;
+      while (p.is("-")) {
+        p.next();
+        if (p.is("-")) p.next();
+        const flag = p.ident();
+        if (flag === "a" || flag === "append") append = true;
+        if (flag === "p" || flag === "prepend") prepend = true;
+        if (flag === "e" || flag === "erase")
+          t2(losses, "fish/set-erase", "set -e (erase) is native-only in this subset");
+      }
       const name = p.ident();
       if (p.match("[")) {
         const idx = p.parseExpr(); p.expect("]");
@@ -7382,6 +7519,13 @@ function fishLift(source: string) {
       const values: Expr[] = [];
       while (!p.eof() && p.peek().span.line === line && p.peek().value !== ";")
         values.push(commandArg(p));
+      if (append || prepend) {
+        known.add(name);
+        return { kind: "expr", expr: { kind: "call",
+          callee: { kind: "member", object: { kind: "name", name },
+            name: append ? "push" : "unshift" },
+          args: values } };
+      }
       const init = values.length > 1 ? { kind: "array", items: values } as Expr
         : values[0];
       if (!known.has(name)) {
@@ -7480,6 +7624,27 @@ function fishLift(source: string) {
       for (let i = params.length + 1; i <= maxArg; i++) params.push({ name: `arg${i}` });
       const fixedBody = JSON.parse(JSON.stringify(rest).replace(/__arg(\d+)/g, "arg$1")) as Stmt[];
       decls.push({ kind: "fn", name, params, body: fixedBody, exported: true });
+      continue;
+    }
+    if (["and", "or"].includes(p.peek().value)) {
+      const op = p.next().value;
+      const main = decls[decls.length - 1];
+      const prev = main?.kind === "fn" && main.name === "_main"
+        ? main.body.pop() : undefined;
+      const next = stmt(knownTop);
+      if (prev && next) {
+        t1(losses, "fish/and-or",
+          `${op} chain lowered to a conditional; exit status is the truth value`);
+        const condExpr: Expr = prev.kind === "expr" ? prev.expr
+          : { kind: "bool", value: true };
+        pushMain(decls, { kind: "if",
+          cond: op === "and" ? condExpr
+            : { kind: "unary", op: "!", expr: condExpr },
+          then: [next] });
+        continue;
+      }
+      if (prev) pushMain(decls, prev);
+      if (next) pushMain(decls, next);
       continue;
     }
     const s = stmt(knownTop);
