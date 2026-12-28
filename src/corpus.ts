@@ -17,12 +17,18 @@ export type CorpusCase = {
   stdin?: string;
   /** if set, source stdout must equal this too (guards corpus rot) */
   expectedStdout?: string;
+  /** constructs this case exercises ("try", "class", "async",
+   *  "template-fn", …) — analytics roll up by tag so a construct's
+   *  verified/refused/skipped split is one number, not a case hunt */
+  tags?: string[];
 };
 
 export type CorpusEntry = {
   case: string;
   from: string;
   to: string;
+  /** construct tags of the case (copied so analytics needs no case lookup) */
+  tags: string[];
   status: VerifyStatus;
   reason: string;
   /** target compile mode/tool actually used, when it ran */
@@ -47,6 +53,10 @@ export type CorpusReport = {
 export type CorpusOptions = VerifyOptions & {
   /** restrict every case to these targets (overrides case.to) */
   targets?: string[];
+  /** run only cases carrying at least one of these construct tags;
+   *  an unknown/empty selection throws instead of reporting a
+   *  silently-empty (and therefore green-looking) corpus */
+  tags?: string[];
   /** max entries in flight; compilers are heavy, default 4 (measured: 8 gave no
    *  wall win on a loaded 1.5-CPU VM and stretches per-compile latency
    *  toward the timeout; raise it on many-core CI) */
@@ -68,6 +78,20 @@ export type CorpusOptions = VerifyOptions & {
 export const EXECUTABLE_TARGETS: string[] = toolchainInventory(VERIFIABLE_LANGS)
   .filter((t) => t.executable).map((t) => t.lang);
 
+/** Template/component targets: check-only in the verify specs (a host
+ *  app renders them), so a fn-decl source can never differentially
+ *  verify here — it refuses `template/fn` today, and reports skipped
+ *  (check-only, checker named) once an emitter grows fn support.
+ *  Mirrors TEMPLATE_LANGS in src/langs/templates.ts; kept as data here
+ *  because corpus must not import preset implementations (registration
+ *  side effects made EXECUTABLE_TARGETS entry-point-dependent before).
+ *  Tests assert every entry is a registered check-only preset. */
+export const TEMPLATE_TARGETS: string[] = [
+  "jinja", "twig", "nunjucks", "liquid", "mustache", "handlebars",
+  "ejs", "erb", "blade", "smarty", "velocity", "freemarker", "razor",
+  "thymeleaf", "xslt", "pug", "haml", "slim", "astro", "svelte", "vue",
+];
+
 /** Built-in corpus. Sources are Python/TypeScript/JavaScript so they run
  *  anywhere bun + python3 exist; the first cases target the full language
  *  matrix, the construct cases (classes/async/errors/collections/strings)
@@ -78,6 +102,7 @@ export const EXECUTABLE_TARGETS: string[] = toolchainInventory(VERIFIABLE_LANGS)
 export const CORPUS: CorpusCase[] = [
   {
     name: "add-clamp-sum",
+    tags: ["fn", "for-range"],
     from: "python",
     expectedStdout: "5\n10\n55\n",
     source: `def add(a: int, b: int) -> int:
@@ -103,6 +128,7 @@ print(sum_to(10))
   },
   {
     name: "fib-classify-interp",
+    tags: ["fn", "interp"],
     from: "python",
     expectedStdout: "120\n55\nfizzbuzz\nsum=120 fib=55\n",
     source: `def fib(n: int) -> int:
@@ -130,6 +156,7 @@ print(f"sum={total} fib={fib(10)}")
   },
   {
     name: "arrays-while",
+    tags: ["array", "while"],
     from: "python",
     expectedStdout: "3\n32\n45\n",
     source: `def count_even(xs: list[int]) -> int:
@@ -155,6 +182,7 @@ print(nums[0] + nums[5])
     // in a loop (go), so this case only claims the JS pair. The float
     // divergence is asserted as a mismatch in tests/verify.test.ts.
     name: "ts-gcd-strings",
+    tags: ["fn", "interp"],
     from: "typescript",
     to: ["javascript"],
     expectedStdout: "12\nhello slop\n",
@@ -177,6 +205,7 @@ console.log(greet("slop"));
   },
   {
     name: "strings-concat",
+    tags: ["string"],
     from: "python",
     to: EXECUTABLE_TARGETS,
     expectedStdout: "slop!\nabcd\nhello-slop\n",
@@ -194,6 +223,7 @@ print("hello" + "-" + name)
     // they currently emit untranslated (nums.append / len(nums)) and
     // run-fail on TS/JS — see docs/VERIFY.md. This case pins what works.
     name: "collections-dict-list",
+    tags: ["dict", "for-each"],
     from: "python",
     to: EXECUTABLE_TARGETS,
     expectedStdout: "3\n26\n6\n",
@@ -208,11 +238,11 @@ print(nums[0] + nums[3])
 `,
   },
   {
-    // Classes: Python parser currently refuses class definitions (T2
-    // Python/parse) on every target — entries report refused until the
-    // parser grows classes, then this case starts verifying/mismatching
-    // for real. Source stdout pinned so the case itself cannot rot.
+    // Classes: verifies to TS/JS today; subset emitters refuse
+    // (<lang>/struct) or skip (missing toolchain). Source stdout
+    // pinned so the case itself cannot rot.
     name: "classes-counter",
+    tags: ["class"],
     from: "python",
     to: EXECUTABLE_TARGETS,
     expectedStdout: "15\n16\n",
@@ -229,9 +259,10 @@ print(c.bump(1))
 `,
   },
   {
-    // Errors: try/except likewise refused by the Python parser today
-    // (T2 Python/parse); same contract as classes-counter.
+    // Errors: try/except verifies to TS/JS today; targets without a
+    // try form refuse (<lang>/try) rather than dropping the handler.
     name: "errors-try-except",
+    tags: ["try"],
     from: "python",
     to: EXECUTABLE_TARGETS,
     expectedStdout: "5\n-1\n",
@@ -248,8 +279,9 @@ print(safe_div(10, 0))
   {
     // Async: JS source (Python asyncio.run emission does not survive
     // translation today). Targets executable languages; targets without
-    // async refuse or mismatch honestly.
+    // async refuse honestly.
     name: "async-fetch",
+    tags: ["async"],
     from: "javascript",
     to: EXECUTABLE_TARGETS,
     expectedStdout: "42\n",
@@ -260,6 +292,130 @@ async function main() {
   console.log(await fetchDouble(21));
 }
 main();
+`,
+  },
+  {
+    // Try inside a loop with accumulation across iterations: the
+    // handler must run (and only run) on the zero iteration, and the
+    // accumulator must survive it. Shapes deliberately NOT used here
+    // because they expose known preset bugs today (corpus gate is
+    // 0 mismatch; preset fixes are another track): try/finally with
+    // return (finally ordering wrong on perl/cpp), nested try (perl
+    // returns 0), `a % b` in try (TS/JS NaN instead of except path).
+    name: "errors-try-in-loop",
+    tags: ["try", "for-each"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "107\n",
+    source: `total = 0
+for n in [2, 0, 5]:
+    try:
+        total += 10 // n
+    except ZeroDivisionError:
+        total += 100
+print(total)
+`,
+  },
+  {
+    // Class with two methods, a conditional method, and a field read
+    // from outside. Inheritance is deliberately not used: it
+    // run-fails on perl and compile-fails on c/cpp today (known
+    // preset bugs, same gate reasoning as errors-try-in-loop).
+    name: "classes-account",
+    tags: ["class"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "150\n120\n-1\n120\n",
+    source: `class Account:
+    def __init__(self, balance: int):
+        self.balance = balance
+    def deposit(self, amount: int) -> int:
+        self.balance += amount
+        return self.balance
+    def withdraw(self, amount: int) -> int:
+        if amount > self.balance:
+            return -1
+        self.balance -= amount
+        return self.balance
+
+acc = Account(100)
+print(acc.deposit(50))
+print(acc.withdraw(30))
+print(acc.withdraw(999))
+print(acc.balance)
+`,
+  },
+  {
+    // Async chain: an async fn awaiting another async fn, plus a
+    // second await in main — ordering must survive, not just one hop.
+    name: "async-chain",
+    tags: ["async"],
+    from: "javascript",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "42\n2\n",
+    source: `async function addOne(n) {
+  return n + 1;
+}
+async function doubleIt(n) {
+  const x = await addOne(n);
+  return x * 2;
+}
+async function main() {
+  console.log(await doubleIt(20));
+  console.log(await addOne(1));
+}
+main();
+`,
+  },
+  {
+    // Async + try: a rejected/throwing await must land in catch, a
+    // fulfilled one must not. Targets without async/try refuse both
+    // constructs by name (analytics: neither is sole blocker there).
+    name: "async-try-catch",
+    tags: ["async", "try"],
+    from: "javascript",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "42\n-1\n",
+    source: `async function fetchValue(n) {
+  if (n < 0) throw new Error("neg");
+  return n * 3;
+}
+async function main() {
+  try {
+    console.log(await fetchValue(14));
+  } catch (e) {
+    console.log(-1);
+  }
+  try {
+    console.log(await fetchValue(-1));
+  } catch (e) {
+    console.log(-1);
+  }
+}
+main();
+`,
+  },
+  {
+    // template/fn: plain fn declarations (one calling the other) into
+    // template/component targets only. Those targets are check-only,
+    // so this case can never differentially verify — today every
+    // entry refuses `template/fn` (the shared construct analytics
+    // ranks first); once fn emission lands there, entries become
+    // skipped/check-only with the checker named, never fake-verified.
+    // A generic-fn (`identity<T>`) case is deliberately not used: it
+    // crashes several emitters and compile-fails JS/c/cpp today.
+    name: "template-fn-greet",
+    tags: ["template-fn", "fn"],
+    from: "python",
+    to: TEMPLATE_TARGETS,
+    expectedStdout: "hello slop!\n",
+    source: `def greet(name: str) -> str:
+    return "hello " + name
+
+def shout(name: str) -> str:
+    return greet(name) + "!"
+
+print(shout("slop"))
 `,
   },
 ];
@@ -280,6 +436,17 @@ export async function runCorpus(
       || !Number.isInteger(opts.shard.index)
       || opts.shard.index < 0 || opts.shard.index >= opts.shard.count))
     throw new Error(`invalid shard ${JSON.stringify(opts.shard)} (need 0 <= index < count)`);
+  const names = cases.map((c) => c.name);
+  if (new Set(names).size !== names.length)
+    throw new Error(`duplicate corpus case name(s): ${
+      names.filter((n, i) => names.indexOf(n) !== i).join(", ")}`);
+  if (opts.tags?.length) {
+    const known = [...new Set(cases.flatMap((c) => c.tags ?? []))].sort();
+    const unknown = opts.tags.filter((t) => !known.includes(t));
+    if (unknown.length)
+      throw new Error(`unknown corpus tag(s): ${unknown.join(", ")} (known: ${known.join(", ")})`);
+    cases = cases.filter((c) => c.tags?.some((t) => opts.tags!.includes(t)));
+  }
   const t0 = performance.now();
   const allLangs = listPresets().map((p) => canonicalLang(p.id));
   // Keep the preset REF alongside the label: bare "v" is a verilog alias
@@ -325,7 +492,7 @@ export async function runCorpus(
               `!= expectedStdout ${JSON.stringify(c.expectedStdout)}` };
         }
         entries[i] = {
-          case: c.name, from: canonicalLang(c.from), to,
+          case: c.name, from: canonicalLang(c.from), to, tags: [...(c.tags ?? [])],
           status: result.status, reason: result.reason,
           checkMode: result.targetCompile?.mode ?? null,
           checkTool: result.targetCompile?.tool ?? null,
@@ -351,31 +518,78 @@ export async function runCorpus(
 
 export type RefusalGroup = {
   construct: string;
-  /** entries carrying this T2 construct (an entry can carry several) */
+  /** entries carrying this T2 construct (an entry can carry several,
+   *  and one construct can be mentioned several times per entry) */
   entries: number;
+  /** raw T2 mentions across entries (template/fn fires per fn decl,
+   *  so mentions > entries there; entries is the leverage number) */
+  mentions: number;
+  /** entries where this is the ONLY distinct T2 construct — fixing
+   *  this construct alone unblocks those entries. `entries` alone
+   *  overstates leverage when constructs co-occur (async-try-catch
+   *  targets refuse async AND try; neither fix alone unblocks). */
+  soleBlockerEntries: number;
   cases: string[];
   /** distinct targets blocked — the leverage number: one shared-construct
    *  fix (template/fn: 21 targets) beats 21 single-target subsets */
   targets: number;
+  targetList: string[];
+  froms: string[];
   /** parse = source-side construct, emit = target-side, shared = neither
    *  (cross-target construct), crash/no-preset = not a T2 at all */
   side: "parse" | "emit" | "shared" | "crash" | "no-preset";
   example: string;
+  /** first entry carrying it, for reproducing without a corpus rerun */
+  exampleEntry: { case: string; from: string; to: string } | null;
+};
+
+export type RefusalFamily = {
+  /** construct prefix before the first "/" ("template", "python", …);
+   *  crash/no-preset groups family under their side */
+  family: string;
+  entries: number;
+  soleBlockerEntries: number;
+  targets: number;
+  cases: string[];
+  constructs: number;
 };
 
 export type CorpusAnalytics = {
   byCase: Record<string, Record<string, number>>;
   byTarget: Record<string, Record<string, number>>;
-  /** T2 constructs ranked by entries desc, then targets desc */
+  /** status counts per construct tag (a case with 2 tags counts in
+   *  both; untagged entries under "(untagged)") */
+  byTag: Record<string, Record<string, number>>;
+  /** T2 constructs ranked by soleBlockerEntries desc, then entries,
+   *  then targets — what to fix first, honestly discounted for
+   *  co-occurring constructs */
   refusals: RefusalGroup[];
+  refusalsByFamily: RefusalFamily[];
+  /** refused entries total; sum of refusals[].entries is larger when
+   *  entries carry several constructs — never quote it as entries */
+  refusedEntries: number;
   /** targets refused on every case they were tried on (subset emitters) */
   fullyRefusedTargets: string[];
+  /** target coverage: tried vs ever-verified vs fully-refused */
+  targetCoverage: {
+    tried: number; verifiedAtLeastOnce: string[];
+    neverVerified: string[]; fullyRefused: number;
+  };
   /** missing tool -> entries it blocked + targets it would unlock.
-   *  Parsed from skip reasons; "install X" is the actionable unit. */
+   *  Parsed from skip reasons; "install X" is the actionable unit.
+   *  Includes check-only entries whose checker is also missing —
+   *  installing it unlocks a compile check, not a differential run. */
   skippedByTool: { tool: string; entries: number; targets: number }[];
   /** every skipped entry classified, so skippedByTool never looks like
    *  the whole skip story: check-only targets skip by design */
   skippedByKind: { "check-only": number; "missing-tool": number; other: number };
+  /** finer skip classification; sums to the skipped total.
+   *  check-only splits by whether its checker even ran — a check-only
+   *  entry with a missing checker is two gaps, not one. */
+  skippedDetail: Record<
+    "check-only-checked" | "check-only-missing-checker" | "missing-tool"
+    | "no-entry-point" | "not-applicable" | "no-spec"
+    | "checker-unusable" | "other", number>;
   failures: { case: string; from: string; to: string; status: VerifyStatus; reason: string }[];
   slowest: { case: string; to: string; status: VerifyStatus; durationMs: number }[];
   toolchains: {
@@ -391,30 +605,104 @@ export type CorpusAnalytics = {
   };
 };
 
+/** Construct-prefix side, normalised: emitters name constructs with
+ *  display-ish prefixes ("posix shell/try", "vue sfc/try",
+ *  "objective-c++/try", "objc/async", "TypeScript/parse") that never
+ *  string-equal the canonical lang id, so exact matching mislabelled
+ *  those emit/parse refusals as "shared" and inflated the shared
+ *  ranking. Map the known display prefixes, then compare
+ *  alphanumerics-only — deliberately NOT prefix matching, which would
+ *  call "java/…" emit-side for javascript and "c/…" for csharp. */
+const CONSTRUCT_PREFIX_ALIASES: Record<string, string> = {
+  "posix shell": "posix-shell",
+  "vue sfc": "vue",
+  "objective-c++": "objective-cpp",
+  "objc": "objective-c",
+};
+function constructSide(
+  construct: string, from: string, to: string,
+): "parse" | "emit" | "shared" {
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const raw = construct.split("/")[0]!.toLowerCase();
+  const prefix = norm(CONSTRUCT_PREFIX_ALIASES[raw] ?? raw);
+  if (prefix === norm(from)) return "parse";
+  if (prefix === norm(to)) return "emit";
+  return "shared";
+}
+
+function classifySkip(reason: string): keyof CorpusAnalytics["skippedDetail"] {
+  const missingTool = /\bno [\w.+-]+ on PATH/.test(reason);
+  if (reason.includes("is check-only"))
+    return missingTool ? "check-only-missing-checker" : "check-only-checked";
+  if (missingTool) return "missing-tool";
+  if (reason.includes("no entry point")) return "no-entry-point";
+  if (reason.includes("no toolchain spec")) return "no-spec";
+  if (reason.includes("present but unusable")) return "checker-unusable";
+  if (/not applicable|cannot parse|not checked|no checker applies/.test(reason))
+    return "not-applicable";
+  return "other";
+}
+
 /** Actionable breakdown of a corpus report: what to fix first (shared
- *  refusal constructs), what to install (skipped-by-tool), what is
- *  actually proven here (toolchain honesty), what broke (failures). */
+ *  refusal constructs, sole-blocker ranked), what to install
+ *  (skipped-by-tool), what is actually proven here (toolchain
+ *  honesty), what broke (failures). */
 export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
   const byCase: CorpusAnalytics["byCase"] = {};
   const byTarget: CorpusAnalytics["byTarget"] = {};
-  const groups = new Map<string, RefusalGroup & { caseSet: Set<string>; targetSet: Set<string> }>();
+  const byTag: CorpusAnalytics["byTag"] = {};
+  type Group = RefusalGroup & {
+    caseSet: Set<string>; targetSet: Set<string>; fromSet: Set<string>;
+  };
+  const groups = new Map<string, Group>();
+  const families = new Map<string, {
+    entries: number; soleBlockerEntries: number;
+    caseSet: Set<string>; targetSet: Set<string>; constructSet: Set<string>;
+  }>();
   const skipTools = new Map<string, { entries: number; targetSet: Set<string> }>();
   const failures: CorpusAnalytics["failures"] = [];
   const skippedByKind: CorpusAnalytics["skippedByKind"] =
     { "check-only": 0, "missing-tool": 0, other: 0 };
+  const skippedDetail: CorpusAnalytics["skippedDetail"] = {
+    "check-only-checked": 0, "check-only-missing-checker": 0,
+    "missing-tool": 0, "no-entry-point": 0, "not-applicable": 0,
+    "no-spec": 0, "checker-unusable": 0, other: 0,
+  };
   const targetTried = new Map<string, number>();
   const targetRefused = new Map<string, number>();
+  const targetVerified = new Set<string>();
+  let refusedEntries = 0;
+
+  const bump = (m: Record<string, Record<string, number>>, k: string, status: string) => {
+    (m[k] ??= {})[status] = ((m[k] ?? {})[status] ?? 0) + 1;
+  };
+  const groupFor = (construct: string, side: RefusalGroup["side"],
+    example: string, e: CorpusEntry): Group => {
+    let g = groups.get(construct);
+    if (!g) {
+      g = { construct, entries: 0, mentions: 0, soleBlockerEntries: 0,
+        cases: [], targets: 0, targetList: [], froms: [], side, example,
+        exampleEntry: { case: e.case, from: e.from, to: e.to },
+        caseSet: new Set(), targetSet: new Set(), fromSet: new Set() };
+      groups.set(construct, g);
+    }
+    return g;
+  };
 
   for (const e of report.entries) {
-    (byCase[e.case] ??= {})[e.status] = ((byCase[e.case] ?? {})[e.status] ?? 0) + 1;
-    (byTarget[e.to] ??= {})[e.status] = ((byTarget[e.to] ?? {})[e.status] ?? 0) + 1;
+    bump(byCase, e.case, e.status);
+    bump(byTarget, e.to, e.status);
+    for (const tag of e.tags?.length ? e.tags : ["(untagged)"])
+      bump(byTag, tag, e.status);
     targetTried.set(e.to, (targetTried.get(e.to) ?? 0) + 1);
+    if (e.status === "verified") targetVerified.add(e.to);
     if (e.status === "mismatch" || e.status === "compile-failed" || e.status === "run-failed")
       failures.push({ case: e.case, from: e.from, to: e.to, status: e.status, reason: e.reason });
     if (e.status === "skipped") {
       if (e.reason.includes("is check-only")) skippedByKind["check-only"]++;
       else if (/\bno [\w.+-]+ on PATH/.test(e.reason)) skippedByKind["missing-tool"]++;
       else skippedByKind.other++;
+      skippedDetail[classifySkip(e.reason)]++;
       // "no rustc on PATH — rust not checked" / "no nu on PATH" etc.
       for (const m of e.reason.matchAll(/\bno ([\w.+-]+) on PATH/g)) {
         const g = skipTools.get(m[1]!) ?? { entries: 0, targetSet: new Set<string>() };
@@ -422,31 +710,51 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
       }
     }
     if (e.status !== "refused") continue;
+    refusedEntries++;
     targetRefused.set(e.to, (targetRefused.get(e.to) ?? 0) + 1);
     const t2 = e.result.report?.entries.filter((x) => x.tier === "T2") ?? [];
     if (!t2.length) {
       const side = e.reason.startsWith("no preset registered") ? "no-preset" : "crash";
-      const key = `${side}:${e.to}`;
-      const g = groups.get(key) ?? { construct: key, entries: 0, cases: [], targets: 0,
-        side, example: e.reason, caseSet: new Set<string>(), targetSet: new Set<string>() };
-      g.entries++; g.caseSet.add(e.case); g.targetSet.add(e.to); groups.set(key, g);
+      const g = groupFor(`${side}:${e.to}`, side, e.reason, e);
+      g.entries++; g.mentions++; g.soleBlockerEntries++;
+      g.caseSet.add(e.case); g.targetSet.add(e.to); g.fromSet.add(e.from);
       continue;
     }
-    for (const construct of new Set(t2.map((x) => x.construct))) {
-      const prefix = construct.split("/")[0]!;
-      const side = prefix === e.from ? "parse" : prefix === e.to ? "emit" : "shared";
-      const g = groups.get(construct) ?? { construct, entries: 0, cases: [], targets: 0,
-        side, example: t2.find((x) => x.construct === construct)!.message,
-        caseSet: new Set<string>(), targetSet: new Set<string>() };
+    const distinct = [...new Set(t2.map((x) => x.construct))];
+    const sole = distinct.length === 1;
+    for (const construct of distinct) {
+      const side = constructSide(construct, e.from, e.to);
+      const g = groupFor(construct, side,
+        t2.find((x) => x.construct === construct)!.message, e);
       // A construct seen from both sides keeps the wider label.
       if (g.side !== side && g.side !== "shared") g.side = "shared";
-      g.entries++; g.caseSet.add(e.case); g.targetSet.add(e.to); groups.set(construct, g);
+      g.entries++;
+      g.mentions += t2.filter((x) => x.construct === construct).length;
+      if (sole) g.soleBlockerEntries++;
+      g.caseSet.add(e.case); g.targetSet.add(e.to); g.fromSet.add(e.from);
+    }
+    // Family rollup counts the ENTRY once per family, however many
+    // constructs of that family it carries.
+    for (const family of new Set(distinct.map((c) => c.split("/")[0]!))) {
+      const f = families.get(family) ?? { entries: 0, soleBlockerEntries: 0,
+        caseSet: new Set<string>(), targetSet: new Set<string>(),
+        constructSet: new Set<string>() };
+      f.entries++;
+      if (sole) f.soleBlockerEntries++;
+      f.caseSet.add(e.case); f.targetSet.add(e.to);
+      for (const c of distinct)
+        if (c.split("/")[0] === family) f.constructSet.add(c);
+      families.set(family, f);
     }
   }
 
   const refusals = [...groups.values()]
-    .map(({ caseSet, targetSet, ...g }) => ({ ...g, cases: [...caseSet].sort(), targets: targetSet.size }))
-    .sort((a, b) => b.entries - a.entries || b.targets - a.targets
+    .map(({ caseSet, targetSet, fromSet, ...g }) => ({
+      ...g, cases: [...caseSet].sort(), targets: targetSet.size,
+      targetList: [...targetSet].sort(), froms: [...fromSet].sort(),
+    }))
+    .sort((a, b) => b.soleBlockerEntries - a.soleBlockerEntries
+      || b.entries - a.entries || b.targets - a.targets
       || a.construct.localeCompare(b.construct));
 
   const tc = report.toolchains;
@@ -455,10 +763,26 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
     checkableByMode[`${t.executable ? "exec" : "check-only"}/${t.checkMode}`] =
       (checkableByMode[`${t.executable ? "exec" : "check-only"}/${t.checkMode}`] ?? 0) + 1;
 
+  const fullyRefusedTargets = [...targetTried.keys()]
+    .filter((t) => targetRefused.get(t) === targetTried.get(t)).sort();
+
   return {
-    byCase, byTarget, refusals, failures, skippedByKind,
-    fullyRefusedTargets: [...targetTried.keys()]
-      .filter((t) => targetRefused.get(t) === targetTried.get(t)).sort(),
+    byCase, byTarget, byTag, refusals, refusedEntries,
+    refusalsByFamily: [...families.entries()]
+      .map(([family, f]) => ({ family, entries: f.entries,
+        soleBlockerEntries: f.soleBlockerEntries, targets: f.targetSet.size,
+        cases: [...f.caseSet].sort(), constructs: f.constructSet.size }))
+      .sort((a, b) => b.soleBlockerEntries - a.soleBlockerEntries
+        || b.entries - a.entries || a.family.localeCompare(b.family)),
+    failures, skippedByKind, skippedDetail,
+    fullyRefusedTargets,
+    targetCoverage: {
+      tried: targetTried.size,
+      verifiedAtLeastOnce: [...targetVerified].sort(),
+      neverVerified: [...targetTried.keys()]
+        .filter((t) => !targetVerified.has(t)).sort(),
+      fullyRefused: fullyRefusedTargets.length,
+    },
     skippedByTool: [...skipTools.entries()]
       .map(([tool, g]) => ({ tool, entries: g.entries, targets: g.targetSet.size }))
       .sort((a, b) => b.entries - a.entries || a.tool.localeCompare(b.tool)),
@@ -496,11 +820,20 @@ export function formatCorpusReport(report: CorpusReport): string {
     `run-failed ${s["run-failed"]}  refused ${s.refused}  skipped ${s.skipped}  ` +
     `(${report.durationMs}ms)`);
   const a = analyzeCorpus(report);
+  const tagLine = Object.entries(a.byTag).sort(([x], [y]) => x.localeCompare(y))
+    .map(([tag, counts]) => `${tag}: ` + Object.entries(counts)
+      .sort(([x], [y]) => x.localeCompare(y))
+      .map(([status, n]) => `${status} ${n}`).join(", "))
+    .join("  |  ");
+  if (tagLine) lines.push(`by tag  ${tagLine}`);
   if (a.refusals.length) {
-    lines.push("top refusals (entries / targets / side / construct):");
+    lines.push("top refusals (sole-blocker / entries / targets / side / construct):");
     for (const r of a.refusals.slice(0, 10))
-      lines.push(`  ${r.entries}  ${r.targets} targets  ${r.side}  ${r.construct} — ${r.example.slice(0, 100)}`);
+      lines.push(`  ${r.soleBlockerEntries} sole  ${r.entries} entries  ${r.targets} targets  ${r.side}  ${r.construct} — ${r.example.slice(0, 100)}`);
   }
+  const skipDetail = Object.entries(a.skippedDetail)
+    .filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join(", ");
+  if (skipDetail) lines.push(`skipped detail: ${skipDetail}`);
   if (a.skippedByTool.length)
     lines.push("skipped by missing tool: " +
       a.skippedByTool.slice(0, 10).map((t) => `${t.tool} (${t.entries} entries)`).join(", "));
