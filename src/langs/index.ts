@@ -15,3 +15,7 @@ import "./cpp";
 import "./zig";
 import "./dart";
 import "./scala";
+import "./r";
+import "./perl";
+import "./julia";
+import "./ocaml";
