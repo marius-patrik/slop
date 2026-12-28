@@ -54,8 +54,12 @@ const expr = (e: Expr): string => {
     return `String(${expr(e.args[0])})`;
   if (e.kind === "binary" && e.op === "in")
     return `${expr(e.right)}.includes(${expr(e.left)})`;
+  if (e.kind === "binary" && e.op === "//")
+    // floor division (Python semantics): JS / is float and x/0 is
+    // Infinity, so floor it and raise on zero like the source does
+    return `((${expr(e.right)}) === 0 ? (() => { throw new Error("ZeroDivisionError"); })() : Math.floor((${expr(e.left)}) / (${expr(e.right)})))`;
   return exprStr(e, {
-  op: { "//": "/" }, calls: { print: "console.log" },
+  op: {}, calls: { print: "console.log" },
   methods: { upper: "toUpperCase", lower: "toLowerCase", append: "push", contains: "includes" },
   typeStr: tsType,
   nullLit: "null", trueLit: "true", falseLit: "false",

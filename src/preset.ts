@@ -50,7 +50,17 @@ export function definePreset(p: LanguagePreset): LanguagePreset {
   }
   registry.set(p.id, p);
   registry.set(p.name.toLowerCase(), p);
-  for (const e of p.extensions) registry.set(e.replace(/^\./, ""), p);
+  for (const e of p.extensions) {
+    const key = e.replace(/^\./, "");
+    const clash = registry.get(key);
+    // An extension must never steal another preset's name/id key
+    // (e.g. K Framework's .k vs the K language): name/id wins, the
+    // shared extension stays with its namesake (taxonomy reports it).
+    if (clash && clash !== p &&
+        (clash.name.toLowerCase() === key || clash.id === `lang/${key}`))
+      continue;
+    registry.set(key, p);
+  }
   return p;
 }
 
