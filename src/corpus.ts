@@ -2,7 +2,7 @@
 // compile-checked and run against the source's stdout. A case that fails on
 // a machine WITH the toolchain is a real emitter bug; a case on a machine
 // without it reports "skipped" and names the missing tool — never green.
-import { listPresets } from "./preset";
+import { getPreset, listPresets } from "./preset";
 import {
   VERIFIABLE_LANGS, canonicalLang, toolchainInventory, verifyTranslation,
   type ToolchainInfo, type VerifyOptions, type VerifyResult, type VerifyStatus,
@@ -34,6 +34,10 @@ export type CorpusEntry = {
   /** target compile mode/tool actually used, when it ran */
   checkMode: string | null;
   checkTool: string | null;
+  /** target checker executed the emitted code while checking it (no
+   *  parse-only mode); null when no target check ran. A compile-failed
+   *  entry with this true may be a runtime crash, not bad syntax. */
+  checkExecutesCode: boolean | null;
   /** wall time for this entry (shared/cached source work counts once,
    *  on whichever entry triggered it) */
   durationMs: number;
@@ -340,6 +344,28 @@ print(total)
 `,
   },
   {
+    // Try with a named catch binding (except ... as e), handler
+    // actually taken, code after the try still runs. Verifies on
+    // TS/JS/cpp/perl (probed 2026-12-28); targets without a try form
+    // refuse it by name. Shapes deliberately NOT used, known preset
+    // bugs that would break the 0-failure gate: try/finally (finally
+    // ordering/value wrong on TS/JS/cpp), nested try (inner handler
+    // lost on TS/JS/cpp), try/else (else block dropped), multi-except
+    // (run-fails TS/JS), raise-in-try (compile-fails cpp/perl),
+    // dict-miss-in-try (mismatches everywhere runnable).
+    name: "errors-try-catch-name",
+    tags: ["try"],
+    from: "python",
+    to: EXECUTABLE_TARGETS,
+    expectedStdout: "caught\ndone\n",
+    source: `try:
+    x = 10 // 0
+except ZeroDivisionError as e:
+    print("caught")
+print("done")
+`,
+  },
+  {
     // Class with two methods, a conditional method, and a field read
     // from outside. Inheritance is deliberately not used: it
     // run-fails on perl and compile-fails on c/cpp today (known
@@ -467,6 +493,70 @@ total = 0
 for i in range(1, 6):
     total += i
 print(total)
+`,
+  },
+  {
+    // Shells + try: the construct no shell subset emits today. Every
+    // shell target refuses it by name (probed 2026-12-28: bash/zsh/
+    // fish/powershell/elvish/nushell/xonsh/awk refuse <shell>/try as
+    // the sole blocker; posix-shell/ksh/oil/tcsh/batch/sed/jq refuse
+    // try plus expr/fn/host constructs). That split is the signal:
+    // sole-blocker shells are one try-form away from verifying, the
+    // co-blocked ones are not. If a shell try form lands, entries
+    // flip to verified/skipped — never silently dropped.
+    name: "shells-try-div",
+    tags: ["shell", "try"],
+    from: "python",
+    to: SHELL_TARGETS,
+    expectedStdout: "5\n-1\n",
+    source: `def safe_div(a: int, b: int) -> int:
+    try:
+        return a // b
+    except ZeroDivisionError:
+        return -1
+
+print(safe_div(10, 2))
+print(safe_div(10, 0))
+`,
+  },
+  {
+    // Shells + try in a loop: handler + accumulator across iterations
+    // into SHELL_TARGETS (the executable-wide twin is
+    // errors-try-in-loop). Same all-refuse split as shells-try-div
+    // today, with loop/host co-blockers on sed/jq/batch — a shell
+    // that grows try only inside functions still fails this one.
+    name: "shells-try-in-loop",
+    tags: ["shell", "try", "for-each"],
+    from: "python",
+    to: SHELL_TARGETS,
+    expectedStdout: "107\n",
+    source: `total = 0
+for n in [2, 0, 5]:
+    try:
+        total += 10 // n
+    except ZeroDivisionError:
+        total += 100
+print(total)
+`,
+  },
+  {
+    // Shells + array: literal, for-each sum, index into SHELL_TARGETS.
+    // Verifies on bash/zsh/awk (probed 2026-12-28); posix-shell
+    // refuses the array by name, batch/sed/jq refuse host constructs,
+    // the rest skip naming the missing shell. String accumulation in
+    // a while loop is deliberately NOT used: it mismatches on
+    // bash/posix-shell/awk today (prints 0, known preset bug).
+    name: "shells-array-sum",
+    tags: ["shell", "array", "for-each"],
+    from: "python",
+    to: SHELL_TARGETS,
+    expectedStdout: "26\n8\n",
+    source: `nums = [3, 8, 15]
+total = 0
+for n in nums:
+    total += n
+print(total)
+print(nums[1])
 `,
   },
   {
@@ -625,6 +715,8 @@ export async function runCorpus(
           status: result.status, reason: result.reason,
           checkMode: result.targetCompile?.mode ?? null,
           checkTool: result.targetCompile?.tool ?? null,
+          checkExecutesCode: result.targetCompile
+            ? result.targetCompile.executesCode : null,
           durationMs: Math.round(performance.now() - entryT0),
           result,
         };
@@ -673,8 +765,11 @@ export type RefusalGroup = {
 };
 
 export type RefusalFamily = {
-  /** construct prefix before the first "/" ("template", "python", …);
-   *  crash/no-preset groups family under their side */
+  /** canonical lang id when the construct matched a side ("batch"
+   *  for both "batch/expr" and "batch / cmd.exe/try" — one emitter,
+   *  one family, entries never double-counted across its spellings);
+   *  the raw display prefix for shared constructs ("template",
+   *  "chain"); crash/no-preset groups family under their side */
   family: string;
   entries: number;
   soleBlockerEntries: number;
@@ -689,6 +784,13 @@ export type CorpusAnalytics = {
   /** status counts per construct tag (a case with 2 tags counts in
    *  both; untagged entries under "(untagged)") */
   byTag: Record<string, Record<string, number>>;
+  /** per-tag distinct-target coverage: byTag entry counts inflate a
+   *  construct tried by several cases (try: 4 cases x 183 targets);
+   *  this says on how many distinct targets it ever verified. */
+  tagCoverage: Record<string, {
+    entries: number; targetsTried: number;
+    targetsVerified: string[]; targetsRefusedEveryTime: number;
+  }>;
   /** T2 constructs ranked by soleBlockerEntries desc, then entries,
    *  then targets — what to fix first, honestly discounted for
    *  co-occurring constructs */
@@ -719,7 +821,12 @@ export type CorpusAnalytics = {
     "check-only-checked" | "check-only-missing-checker" | "missing-tool"
     | "no-entry-point" | "not-applicable" | "no-spec"
     | "checker-unusable" | "other", number>;
-  failures: { case: string; from: string; to: string; status: VerifyStatus; reason: string }[];
+  failures: { case: string; from: string; to: string; status: VerifyStatus;
+    reason: string;
+    /** target checker executed the code while checking it — a
+     *  compile-failed failure with this true may be a runtime crash
+     *  during the check, not invalid syntax (expect, jq, esoterics) */
+    checkExecutesCode: boolean | null }[];
   slowest: { case: string; to: string; status: VerifyStatus; durationMs: number }[];
   toolchains: {
     specs: number; presetRegistered: number; specOnly: string[];
@@ -731,32 +838,75 @@ export type CorpusAnalytics = {
     /** checkable only via a python3 stdlib parser (syntax, not the
      *  language's own toolchain) — present-count inflation to name */
     pythonParserOnly: number;
+    /** checkable here only via a checker that executes the code (no
+     *  parse-only mode) — present-count inflation of a second kind:
+     *  those "checks" are really runs, and their failures may be
+     *  runtime crashes rather than syntax errors */
+    checkableExecuting: number;
   };
 };
 
 /** Construct-prefix side, normalised: emitters name constructs with
- *  display-ish prefixes ("posix shell/try", "vue sfc/try",
- *  "objective-c++/try", "objc/async", "TypeScript/parse") that never
- *  string-equal the canonical lang id, so exact matching mislabelled
- *  those emit/parse refusals as "shared" and inflated the shared
- *  ranking. Map the known display prefixes, then compare
- *  alphanumerics-only — deliberately NOT prefix matching, which would
- *  call "java/…" emit-side for javascript and "c/…" for csharp. */
+ *  display prefixes ("posix shell/try", "kornshell/try", "oil / osh/try",
+ *  "batch / cmd.exe/try", "pari/gp/try", "f#/try", "TypeScript/parse")
+ *  that never string-equal the canonical lang id, so exact matching
+ *  mislabelled those emit/parse refusals as "shared" and inflated the
+ *  shared ranking (megacook8: ksh/oil/batch/idris2/lean4/fsharp/sage/v/
+ *  pari-gp/pl-i/q/sml/abe05/binary-lambda/shakespeare all read shared).
+ *  The preset's display name is the usual prefix, so match against
+ *  id + preset name + the alias table below, longest candidate first
+ *  (names may contain "/", e.g. "pari/gp"). Deliberately NOT bare
+ *  prefix matching, which would call "java/…" emit-side for javascript
+ *  and "c/…" for csharp: a candidate must be followed by "/".
+ *  Genuinely cross-target prefixes ("template/fn", "chain/print",
+ *  "clojure/…" on clojurescript) match neither side and stay shared. */
 const CONSTRUCT_PREFIX_ALIASES: Record<string, string> = {
   "posix shell": "posix-shell",
   "vue sfc": "vue",
   "objective-c++": "objective-cpp",
   "objc": "objective-c",
+  // display names that differ from both id and preset name
+  "kornshell": "ksh",
+  "oil / osh": "oil",
+  "batch / cmd.exe": "batch",
+  "idris": "idris2",
+  "lean": "lean4",
+  "f#": "fsharp",
+  "sagemath": "sage",
+  "vlang": "v",
+  "pari/gp": "pari-gp",
+  "pl/i": "pl-i",
+  "q (kdb+)": "q",
+  "standard ml": "sml",
+  "05ab1e": "abe05",
+  "abc": "abc-notation",
+  "binary lambda calculus": "binary-lambda",
+  "dot": "graphviz-dot",
+  "shakespeare programming language": "shakespeare",
+  // "k/…" is the K Framework emitter; the k array language's own
+  // constructs also start "k/", so this alias only wins when the
+  // target actually is k-framework (id match is checked first).
+  "k": "k-framework",
 };
-function constructSide(
+function constructPrefix(
   construct: string, from: string, to: string,
-): "parse" | "emit" | "shared" {
-  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const raw = construct.split("/")[0]!.toLowerCase();
-  const prefix = norm(CONSTRUCT_PREFIX_ALIASES[raw] ?? raw);
-  if (prefix === norm(from)) return "parse";
-  if (prefix === norm(to)) return "emit";
-  return "shared";
+): { side: "parse" | "emit" | "shared"; family: string } {
+  const lower = construct.toLowerCase();
+  const candidates: { text: string; id: string }[] = [];
+  for (const id of [from, to]) {
+    candidates.push({ text: id.toLowerCase(), id });
+    try {
+      const name = getPreset(`lang/${id}`).name.toLowerCase();
+      if (name !== id) candidates.push({ text: name, id });
+    } catch { /* preset not registered in this process: aliases still apply */ }
+  }
+  for (const [text, id] of Object.entries(CONSTRUCT_PREFIX_ALIASES))
+    if (id === from || id === to) candidates.push({ text, id });
+  candidates.sort((a, b) => b.text.length - a.text.length);
+  for (const c of candidates)
+    if (lower.startsWith(`${c.text}/`))
+      return { side: c.id === from ? "parse" : "emit", family: c.id };
+  return { side: "shared", family: construct.split("/")[0]! };
 }
 
 /** Missing-tool mentions in skip reasons. compileCheck names every
@@ -807,6 +957,10 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
     "missing-tool": 0, "no-entry-point": 0, "not-applicable": 0,
     "no-spec": 0, "checker-unusable": 0, other: 0,
   };
+  const tagTargets = new Map<string, {
+    entries: number; tried: Set<string>; verified: Set<string>;
+    refused: Map<string, number>; triedCount: Map<string, number>;
+  }>();
   const targetTried = new Map<string, number>();
   const targetRefused = new Map<string, number>();
   const targetVerified = new Set<string>();
@@ -831,12 +985,24 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
   for (const e of report.entries) {
     bump(byCase, e.case, e.status);
     bump(byTarget, e.to, e.status);
-    for (const tag of e.tags?.length ? e.tags : ["(untagged)"])
+    for (const tag of e.tags?.length ? e.tags : ["(untagged)"]) {
       bump(byTag, tag, e.status);
+      const tt = tagTargets.get(tag) ?? { entries: 0, tried: new Set(),
+        verified: new Set(), refused: new Map(), triedCount: new Map() };
+      tt.entries++; tt.tried.add(e.to);
+      tt.triedCount.set(e.to, (tt.triedCount.get(e.to) ?? 0) + 1);
+      if (e.status === "verified") tt.verified.add(e.to);
+      if (e.status === "refused")
+        tt.refused.set(e.to, (tt.refused.get(e.to) ?? 0) + 1);
+      tagTargets.set(tag, tt);
+    }
     targetTried.set(e.to, (targetTried.get(e.to) ?? 0) + 1);
     if (e.status === "verified") targetVerified.add(e.to);
     if (e.status === "mismatch" || e.status === "compile-failed" || e.status === "run-failed")
-      failures.push({ case: e.case, from: e.from, to: e.to, status: e.status, reason: e.reason });
+      failures.push({ case: e.case, from: e.from, to: e.to, status: e.status,
+        reason: e.reason,
+        checkExecutesCode: e.checkExecutesCode
+          ?? e.result.targetCompile?.executesCode ?? null });
     if (e.status === "skipped") {
       if (e.reason.includes("is check-only")) skippedByKind["check-only"]++;
       else if (classifySkip(e.reason) === "missing-tool") skippedByKind["missing-tool"]++;
@@ -880,8 +1046,10 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
     }
     const distinct = [...new Set(t2.map((x) => x.construct))];
     const sole = distinct.length === 1;
+    const prefixes = new Map(distinct.map((c) =>
+      [c, constructPrefix(c, e.from, e.to)]));
     for (const construct of distinct) {
-      const side = constructSide(construct, e.from, e.to);
+      const { side } = prefixes.get(construct)!;
       const g = groupFor(construct, side,
         t2.find((x) => x.construct === construct)!.message, e);
       // A construct seen from both sides keeps the wider label.
@@ -892,8 +1060,10 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
       g.caseSet.add(e.case); g.targetSet.add(e.to); g.fromSet.add(e.from);
     }
     // Family rollup counts the ENTRY once per family, however many
-    // constructs of that family it carries.
-    for (const family of new Set(distinct.map((c) => c.split("/")[0]!))) {
+    // constructs of that family it carries. Family is the canonical
+    // lang id for matched sides, so "pari/gp/try" and "batch / cmd.exe/
+    // try" + "batch/expr" each family once, under pari-gp / batch.
+    for (const family of new Set(distinct.map((c) => prefixes.get(c)!.family))) {
       const f = families.get(family) ?? { entries: 0, soleBlockerEntries: 0,
         caseSet: new Set<string>(), targetSet: new Set<string>(),
         constructSet: new Set<string>() };
@@ -901,7 +1071,7 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
       if (sole) f.soleBlockerEntries++;
       f.caseSet.add(e.case); f.targetSet.add(e.to);
       for (const c of distinct)
-        if (c.split("/")[0] === family) f.constructSet.add(c);
+        if (prefixes.get(c)!.family === family) f.constructSet.add(c);
       families.set(family, f);
     }
   }
@@ -926,6 +1096,11 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
 
   return {
     byCase, byTarget, byTag, refusals, refusedEntries,
+    tagCoverage: Object.fromEntries([...tagTargets.entries()].map(([tag, tt]) =>
+      [tag, { entries: tt.entries, targetsTried: tt.tried.size,
+        targetsVerified: [...tt.verified].sort(),
+        targetsRefusedEveryTime: [...tt.tried]
+          .filter((t) => tt.refused.get(t) === tt.triedCount.get(t)).length }])),
     refusalsByFamily: [...families.entries()]
       .map(([family, f]) => ({ family, entries: f.entries,
         soleBlockerEntries: f.soleBlockerEntries, targets: f.targetSet.size,
@@ -957,6 +1132,7 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
         t.executable && t.presetRegistered && t.checkMode !== null && t.runnable === true).length,
       checkableByMode,
       pythonParserOnly: tc.filter((t) => t.checkTool === "python3").length,
+      checkableExecuting: tc.filter((t) => t.checkExecutesCode === true).length,
     },
   };
 }
@@ -992,6 +1168,10 @@ export function formatCorpusReport(report: CorpusReport): string {
   const skipDetail = Object.entries(a.skippedDetail)
     .filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join(", ");
   if (skipDetail) lines.push(`skipped detail: ${skipDetail}`);
+  const execFailures = a.failures.filter((f) => f.checkExecutesCode === true);
+  if (execFailures.length)
+    lines.push(`failures via executing checker (may be runtime, not syntax): ` +
+      execFailures.map((f) => `${f.case} -> ${f.to} (${f.status})`).join(", "));
   if (a.skippedByTool.length)
     lines.push("skipped by missing tool: " +
       a.skippedByTool.slice(0, 10).map((t) => `${t.tool} (${t.entries} entries)`).join(", "));
