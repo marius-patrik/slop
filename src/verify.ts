@@ -39,6 +39,12 @@ export type CompileResult = {
   stderr: string;
   reason: string;
   durationMs: number;
+  /** true when the checker itself executed the code (no parse-only mode:
+   *  expect, jq, most esoteric interpreters, elixir compile, perl BEGIN).
+   *  A "failed" from such a checker may be a runtime failure, not a
+   *  syntax/compile error — analytics must not read it as the latter.
+   *  false when the checker only parsed/compiled, or never ran. */
+  executesCode: boolean;
 };
 
 export type RunResult = {
@@ -135,6 +141,10 @@ type Checker = {
   notApplicableReason?: string;
   /** appended to the ok/failed reason when the mode label needs a caveat */
   note?: string;
+  /** checker executes the code it checks. Absent = derived from the note
+   *  (specs are required to say so there); set explicitly when the note
+   *  cannot carry it (factor) or must override the derivation. */
+  executes?: boolean;
   /** checker ran but its environment is incomplete (e.g. clang without
    *  Foundation headers): return the skip reason, never a compile verdict
    *  on code the checker could not even read */
@@ -166,8 +176,22 @@ const script = () => true;
 /** Checker shorthand; argv[0] is replaced by the resolved tool path. */
 function chk(tool: string, mode: CheckMode,
   argv: (file: string, dir: string, code: string) => string[],
-  note?: string): Checker {
-  return { tool, mode, argv, note };
+  note?: string, executes?: boolean): Checker {
+  return { tool, mode, argv, note, executes };
+}
+
+/** Does this checker run the code it checks? Explicit flag wins; else the
+ *  note is the contract (every executing checker says so — see the spec
+ *  comments). Negations ("nothing executed", "executes nothing") are
+ *  parse-only checkers describing themselves, never executing ones. */
+const EXECUTES_NOTE_RE =
+  /execut|runs BEGIN|checker runs|elaborates and runs|loads\/executes/i;
+const NOT_EXECUTES_NOTE_RE =
+  /nothing (?:is )?executed|executes nothing|not executed|nothing to execute/i;
+function checkerExecutes(c: Checker): boolean {
+  if (c.executes !== undefined) return c.executes;
+  const note = c.note ?? "";
+  return EXECUTES_NOTE_RE.test(note) && !NOT_EXECUTES_NOTE_RE.test(note);
 }
 
 /** python3 stdlib parser checker (data formats with no dedicated CLI on
@@ -1012,8 +1036,10 @@ const SPECS: Record<string, LangSpec> = {
     file: "main.awk", hasEntry: script, entryName: "BEGIN/top-level",
     runnerToolSets: [["awk"]],
     checkers: [
-      chk("gawk", "syntax", (f) => ["gawk", "--lint", "-f", f, "/dev/null"],
-        "gawk --lint still runs BEGIN blocks"),
+      chk("gawk", "syntax", (f, dir) => ["gawk",
+          `--pretty-print=${join(dir, "pretty.awk")}`, "-f", f, "/dev/null"],
+        "gawk --pretty-print parses without running BEGIN " +
+        "(constant folding can still reject a literal division by zero)"),
       chk("awk", "syntax", (f) => ["awk", "-f", f, "/dev/null"],
         "awk has no parse-only mode; BEGIN blocks execute"),
     ],
@@ -1431,7 +1457,7 @@ const SPECS: Record<string, LangSpec> = {
   erb: checkOnly("main.erb", [chk("erb", "syntax", (f) => ["erb", "-x", "-T", "-", f], "erb -x emits Ruby; the generated Ruby is not itself checked")], "template; needs a host app to render with data"),
   "event-b": checkOnly("Slop.bum", [chk("probcli", "typecheck", (f) => ["probcli", f], "ProB checks Event-B machines")], "proof language; no program entry to run"),
   expect: interpSpec("main.exp", [chk("expect", "syntax", (f) => ["expect", f], "expect has no parse-only mode; top-level code executes")], "expect", (f) => ["expect", f]),
-  factor: interpSpec("main.factor", [chk("factor-lang", "syntax", (f) => ["factor-lang", f], "named factor-lang because /usr/bin/factor is coreutils prime-factorisation, not the Factor VM")], "factor-lang", (f) => ["factor-lang", f]),
+  factor: interpSpec("main.factor", [chk("factor-lang", "syntax", (f) => ["factor-lang", f], "named factor-lang because /usr/bin/factor is coreutils prime-factorisation, not the Factor VM", true)], "factor-lang", (f) => ["factor-lang", f]),
   false: interpSpec("main.false", [chk("false-interpreter", "syntax", (f) => ["false-interpreter", f], "false-interpreter interpreter executes the program (no parse-only mode); named false-interpreter because /usr/bin/false is coreutils, not FALSE")], "false-interpreter", (f) => ["false-interpreter", f]),
   flatbuffers: checkOnly("main.fbs", [chk("flatc", "compile", (f, dir) => ["flatc", "--cpp", "-o", dir, f])], "schema; nothing to execute"),
   flix: checkOnly("main.flix", [chk("flix", "compile", (f) => ["flix", "build"], "cm3/flix build the project in the temp dir; absent scaffold fails honestly")], "Flix; needs a project scaffold to build+run"),
@@ -1715,6 +1741,10 @@ export type ToolchainInfo = {
   /** strongest check available right now, null = cannot check at all */
   checkMode: CheckMode | null;
   checkTool: string | null;
+  /** usable checker executes the code it checks (no parse-only mode);
+   *  null when no checker is present here. A checkable language whose
+   *  checker executes is weaker evidence than the mode alone suggests. */
+  checkExecutesCode?: boolean | null;
   /** checker tools this language could use, with resolved path or null */
   tools: { name: string; path: string | null }[];
   /** runner tools (any-of sets flattened), null = check-only/undeclared */
@@ -1742,15 +1772,16 @@ export function toolchainInventory(
     try { presetRegistered = getPreset(`lang/${lang}`).id === `lang/${lang}`; }
     catch { /* spec-only language */ }
     if (!spec) return { lang, executable: false, presetRegistered,
-      checkMode: null, checkTool: null, tools: [], runnerTools: null,
-      runnable: null, entryName: null };
+      checkMode: null, checkTool: null, checkExecutesCode: null,
+      tools: [], runnerTools: null, runnable: null, entryName: null };
     const names = [...new Set(spec.checkers.map((c) => c.tool))];
     const tools = names.map((name) => ({ name, path: resolveTool(name, opts) }));
     const usable = spec.checkers.find((c) => resolveTool(c.tool, opts));
     const executable = spec.executable !== false;
     const sets = executable ? spec.runnerToolSets : undefined;
     return { lang, executable, presetRegistered, entryName: spec.entryName,
-      checkMode: usable?.mode ?? null, checkTool: usable?.tool ?? null, tools,
+      checkMode: usable?.mode ?? null, checkTool: usable?.tool ?? null,
+      checkExecutesCode: usable ? checkerExecutes(usable) : null, tools,
       runnerTools: sets
         ? [...new Set(sets.flat())].map((name) => ({ name, path: resolveTool(name, opts) }))
         : null,
@@ -1776,7 +1807,8 @@ export async function compileCheck(
   const id = specId(lang);
   const spec = SPECS[id];
   const base = { lang: id, mode: null, tool: null, command: null,
-    exitCode: null, stdout: "", stderr: "", durationMs: 0 } as const;
+    exitCode: null, stdout: "", stderr: "", durationMs: 0,
+    executesCode: false } as const;
   if (!spec) return { ...base, status: "skipped",
     reason: `no toolchain spec for "${lang}" (not one of: ${VERIFIABLE_LANGS.join(", ")})` };
   const applicable = spec.checkers.filter((c) => c.applies?.(code) ?? true);
@@ -1797,6 +1829,7 @@ export async function compileCheck(
         : [toolPath, ...checker.argv(file, dir, code).slice(1)];
     } catch (e) {
       return { ...base, status: "skipped" as const, tool: checker.tool,
+        executesCode: checkerExecutes(checker),
         reason: `${checker.tool} present but unusable: ${(e as Error).message}` };
     }
     const timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -1804,11 +1837,13 @@ export async function compileCheck(
     const ok = !r.timedOut && r.exitCode === 0;
     const missing = !ok && !r.timedOut ? checker.missingEnv?.(r.stderr) : null;
     if (missing) return { lang: id, status: "skipped" as const,
+      executesCode: checkerExecutes(checker),
       mode: checker.mode, tool: checker.tool, command: argv,
       exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr,
       durationMs: r.durationMs, reason: missing };
     return {
       lang: id, status: ok ? "ok" as const : "failed" as const,
+      executesCode: checkerExecutes(checker),
       mode: checker.mode, tool: checker.tool, command: argv,
       exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr,
       durationMs: r.durationMs,
@@ -1907,12 +1942,20 @@ export async function verifyTranslation(
   ]);
   const partial = { code, from: fromId, to: toId, report, sourceCompile, targetCompile };
 
+  // An executing checker (expect/jq/esoteric interpreters) failing is
+  // not proof the code does not parse — it may have crashed at runtime
+  // during the check (expect arrays-while: foreach over a braced list).
+  // The status stays compile-failed (no differential run happened), but
+  // the reason and executesCode flag say which kind of failure this is.
+  const execCaveat = (c: CompileResult) => c.executesCode
+    ? " (checker executes top-level code — this may be a runtime failure, not syntax)"
+    : "";
   if (targetCompile.status === "failed")
     return { ...partial, verified: false, status: "compile-failed",
-      reason: `emitted ${toId} does not ${targetCompile.mode ?? "compile"}: ${targetCompile.reason}` };
+      reason: `emitted ${toId} does not ${targetCompile.mode ?? "compile"}: ${targetCompile.reason}${execCaveat(targetCompile)}` };
   if (sourceCompile.status === "failed")
     return { ...partial, verified: false, status: "compile-failed",
-      reason: `source ${fromId} does not ${sourceCompile.mode ?? "compile"}: ${sourceCompile.reason}` };
+      reason: `source ${fromId} does not ${sourceCompile.mode ?? "compile"}: ${sourceCompile.reason}${execCaveat(sourceCompile)}` };
 
   if (opts.mode === "compile") {
     const skipped = [sourceCompile, targetCompile].filter((c) => c.status === "skipped");
