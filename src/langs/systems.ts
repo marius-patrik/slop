@@ -5925,14 +5925,15 @@ function psEmit(module: Module) {
     name: (n) => `$${n}`,
     unary: (op, inner) => op === "!" ? `-not ${inner}` : `${op}${inner}`,
     call: (name, args, self) => {
-      const std: Record<string, string> = {
-        print: `Write-Output ${args.map(self).join(", ")}`,
-        len: `${self(args[0]!)}.Count`,
-        str: `[string]${self(args[0]!)}`,
-        int: `[int]${self(args[0]!)}`,
-        float: `[double]${self(args[0]!)}`,
+      // lazy: eager args[0] crashed zero-arg unknown calls
+      const std: Record<string, () => string> = {
+        print: () => `Write-Output ${args.map(self).join(", ")}`,
+        len: () => `${self(args[0]!)}.Count`,
+        str: () => `[string]${self(args[0]!)}`,
+        int: () => `[int]${self(args[0]!)}`,
+        float: () => `[double]${self(args[0]!)}`,
       };
-      if (std[name]) return std[name]!;
+      if (std[name]) return std[name]!();
       return `(${name} ${args.map(self).join(" ")})`;
     },
     binary: (e, self) => {

@@ -7,7 +7,7 @@ import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type Semantics } from "../preset";
-import { exprStr, indent, stmtStr, stmtsStr, type StmtOpts } from "../emit";
+import { exprStr, indent, mergeMainDecls, stmtStr, stmtsStr, type StmtOpts } from "../emit";
 
 export type CFamilyOpts = {
   id: string; name: string; extensions: string[]; semantics: Semantics; cpp?: boolean;
@@ -1857,6 +1857,7 @@ function typeOf(e: Expr | undefined, ec: ECtx): Type | undefined {
       return undefined;
     }
     case "lambda": return { kind: "fn", params: e.params.map((pp) => pp.type ?? T.any), ret: e.ret ?? T.any };
+    case "new": return e.callee.kind === "name" ? T.named(e.callee.name) : undefined;
     case "await": return typeOf(e.expr, ec);
     case "native": return undefined;
   }
@@ -1868,12 +1869,13 @@ const isStringType = (t: Type | undefined) => t?.kind === "string";
  *  printf form (array/map/struct/pointer) are T2: printing their address
  *  as a number would be silently wrong. Unknown type falls back to %lld,
  *  matching the `long long` default declaration for untyped values. */
-function fmtSpec(e: Expr, ec: ECtx): { spec: string; cast: string } {
+function fmtSpec(e: Expr, ec: ECtx): { spec: string; cast: string; wrap?: (s: string) => string } {
   const t = typeOf(e, ec);
   switch (t?.kind) {
     case "string": return { spec: "%s", cast: "" };
     case "float": return { spec: "%g", cast: "" };
-    case "bool": return { spec: "%d", cast: "(int)" };
+    case "bool": // canonical bool print is true/false, never 1/0
+      return { spec: "%s", cast: "", wrap: (x) => `(${x} ? "true" : "false")` };
     case "array": case "map": case "option": case "any": case "fn": case "void":
       t2(ec.losses, "c/print-unsupported",
         `print of ${t.kind} value has no C printf form`);
@@ -1949,9 +1951,10 @@ function stringBuild(parts: (string | Expr)[], ec: ECtx): string {
   for (const part of parts) {
     if (typeof part === "string") fmt += escFmt(part);
     else {
-      const { spec, cast } = fmtSpec(part, ec);
+      const { spec, cast, wrap } = fmtSpec(part, ec);
       fmt += spec;
-      fmtArgs.push(`${cast}(${exprC(part, ec)})`);
+      const arg = `${cast}(${exprC(part, ec)})`;
+      fmtArgs.push(wrap ? wrap(arg) : arg);
     }
   }
   return snprintfBuf(fmt, fmtArgs, ec);
@@ -1967,9 +1970,10 @@ function printExpr(args: Expr[], ec: ECtx): string {
       if (i) chain.push('" "');
       if (a.kind === "interp") for (const part of a.parts) {
         if (typeof part === "string" && part === "") continue;
-        chain.push(typeof part === "string" ? JSON.stringify(part) : exprC(part, ec));
+        chain.push(typeof part === "string" ? JSON.stringify(part)
+          : typeOf(part, ec)?.kind === "bool" ? `(${exprC(part, ec)} ? "true" : "false")` : exprC(part, ec));
       }
-      else chain.push(exprC(a, ec));
+      else chain.push(typeOf(a, ec)?.kind === "bool" ? `(${exprC(a, ec)} ? "true" : "false")` : exprC(a, ec));
     });
     chain.push("'\\n'");
     return `std::cout << ${chain.join(" << ")}`;
@@ -1984,11 +1988,14 @@ function printExpr(args: Expr[], ec: ECtx): string {
     if (a.kind === "interp") {
       for (const part of a.parts) {
         if (typeof part === "string") fmt += escFmt(part);
-        else { const { spec, cast } = fmtSpec(part, ec); fmt += spec; fmtArgs.push(`${cast}(${exprC(part, ec)})`); }
+        else { const { spec, cast, wrap } = fmtSpec(part, ec); fmt += spec;
+          const arg = `${cast}(${exprC(part, ec)})`; fmtArgs.push(wrap ? wrap(arg) : arg); }
       }
     } else {
-      const { spec, cast } = fmtSpec(a, ec);
-      fmt += spec; fmtArgs.push(`${cast}(${exprC(a, ec)})`);
+      const { spec, cast, wrap } = fmtSpec(a, ec);
+      fmt += spec;
+      const arg = `${cast}(${exprC(a, ec)})`;
+      fmtArgs.push(wrap ? wrap(arg) : arg);
     }
   });
   t1(ec.losses, "c/printf-format", "print lowered to printf; format specifiers inferred from argument shape");
@@ -2168,6 +2175,8 @@ function exprC(e: Expr, ec: ECtx): string {
       }
       if (e.object.kind === "name" && ec.enums.has(e.object.name))
         return ec.cpp ? `${e.object.name}::${e.name}` : e.name;
+      if (ec.cpp && e.object.kind === "name" && e.object.name === "this")
+        return `this->${cName(e.name, ec)}`;
       if (e.object.kind === "name" && (e.object.name === "std" || /^[A-Z]/.test(e.object.name)))
         return ec.cpp ? `${e.object.name}::${e.name}` : `${e.object.name}.${e.name}`;
       return `${self(e.object)}.${cName(e.name, ec)}`;
@@ -2186,6 +2195,14 @@ function exprC(e: Expr, ec: ECtx): string {
       ec.vars = saved; ec.declared = savedDecl;
       return `[&](${params})${e.ret ? ` -> ${cType(e.ret, true, l)}` : ""} ${body}`;
     }
+    case "new": {
+      const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
+      if (ec.cpp) return `new ${name}(${e.args.map(self).join(", ")})`;
+      if (ec.structs.has(name))
+        return `(${name}){${e.args.map(self).join(", ")}}`;
+      t2(l, "c/new", `new ${name}(...) has no C equivalent; emitted as plain call`);
+      return `${name}(${e.args.map(self).join(", ")})`;
+    }
     case "await": t2(l, `${lang}/await`, "await has no C/C++ equivalent in this preset"); return self(e.expr);
     case "native":
       t2(l, `native/${e.lang}`, `native block cannot emit as ${ec.cpp ? "C++" : "C"}`);
@@ -2194,6 +2211,8 @@ function exprC(e: Expr, ec: ECtx): string {
 }
 
 function renderInit(init: Expr, type: Type | undefined, ec: ECtx): string {
+  if (init.kind === "new" && ec.cpp)
+    return `${exprC(init.callee, ec)}(${init.args.map((a) => exprC(a, ec)).join(", ")})`;
   if (init.kind === "array" && type && (type.kind === "array" || type.kind === "named"))
     return `{${init.items.map((i) => exprC(i, ec)).join(", ")}}`;
   if (init.kind === "map" && type?.kind === "map" && ec.cpp)
@@ -2397,6 +2416,20 @@ function stmtC(s: Stmt, ec: ECtx): string {
       ec.elemLens = savedElem; ec.declared = savedDecl;
       return out;
     }
+    case "try": {
+      if (!ec.cpp) {
+        t2(l, "c/try", "try/catch has no C equivalent; body emitted, catch dropped");
+        return body(s.body);
+      }
+      return `try {\n${indent(body(s.body))}\n}` +
+        (s.catchBody ? ` catch (${s.catchType ?? "std::exception"}& ${s.catchName ?? "e"}) {\n${indent(body(s.catchBody))}\n}` : "") +
+        (s.finallyBody ? ` /* finally: ${body(s.finallyBody).replace(/\n/g, " ")} */` : "");
+    }
+    case "throw":
+      return ec.cpp
+        ? `throw ${s.value ? exprC(s.value, ec) : "std::runtime_error(\"error\")"};`
+        : (t2(l, "c/throw", "throw has no C equivalent; lowered to exit(1)"),
+           `(fprintf(stderr, "%s\\n", ${s.value ? exprC(s.value, ec) : '"error"'}), exit(1));`);
     case "break": return "break;";
     case "continue": return "continue;";
     case "comment": return `// ${s.text}`;
@@ -2437,15 +2470,31 @@ function importHeader(source: string, ec: ECtx): string | null {
   return null;
 }
 
-function emitC(module: Module, cpp: boolean) {
+function emitC(module0: Module, cpp: boolean) {
   const losses = new Losses();
+  // one entry point: split _main fragments (Python/TS top-level code
+  // around declarations) merge into a single main, never two.
+  const merged = mergeMainDecls(module0.decls);
+  const decls: Decl[] = [];
+  for (const d of merged) {
+    if (d.kind === "class" && !cpp) {
+      t1(losses, "c/class", `class ${d.name} lowered to struct + ${d.name}_* functions`);
+      decls.push({ kind: "struct", name: d.name, fields: d.fields, exported: d.exported });
+      for (const m of d.methods)
+        decls.push({ kind: "fn", name: `${d.name}_${m.isConstructor ? "new" : m.name}`,
+          params: m.isConstructor || m.static ? m.params
+            : [{ name: "this", type: T.named(d.name) }, ...m.params],
+          ret: m.ret, body: m.body, exported: true });
+    } else decls.push(d);
+  }
+  const module: Module = { ...module0, decls };
   const ec: ECtx = { losses, cpp, lang: cpp ? "cpp" : "c",
     enums: new Set(), structs: new Set(), fields: new Map(), aliases: new Map(),
     fns: new Map(), vars: new Map(), lens: new Map(), elemLens: new Map(),
     declared: new Map(), depth: 0, bufSeq: 0 };
   for (const d of module.decls) {
     if (d.kind === "enum") ec.enums.add(d.name);
-    if (d.kind === "struct") {
+    if (d.kind === "struct" || d.kind === "class") {
       ec.structs.add(d.name);
       ec.fields.set(d.name, new Map(d.fields.map((f) => [f.name, f.type])));
     }
@@ -2612,6 +2661,19 @@ function emitC(module: Module, cpp: boolean) {
         if (isMain && !d.body.some((s) => s.kind === "return"))
           bodyStr += `${bodyStr ? "\n" : ""}return 0;`;
         out.push(`${sig} {\n${bodyStr ? indent(bodyStr) + "\n" : ""}}`);
+        break;
+      }
+      case "class": { // C++ only; C lowered above
+        const members = [
+          ...d.fields.map((f) => `  ${declarator(cName(f.name, ec), f.type, cpp, losses)}${f.init ? ` = ${exprC(f.init, ec)}` : ""};`),
+          ...d.methods.map((m) => {
+            const params = m.params.map((pp) => declarator(cName(pp.name, ec), pp.type, cpp, losses)).join(", ");
+            const head = m.isConstructor ? `${d.name}(${params})`
+              : `${m.static ? "static " : ""}${cType(m.ret, cpp, losses)} ${m.name}(${params})`;
+            return `  ${head} {\n${indent(stmtsC(m.body, ec), 2)}\n  }`;
+          }),
+        ];
+        out.push(`class ${d.name}${d.extends ? ` : public ${d.extends}` : ""} {\npublic:\n${members.join("\n")}\n};`);
         break;
       }
       case "native":

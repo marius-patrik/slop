@@ -1,9 +1,9 @@
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
+import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset } from "../preset";
-import { indent, renameCalls } from "../emit";
+import { canonicalizeMethods, indent, mapExprs, renameCalls } from "../emit";
 
 // PHP preset. Variables lose their $ in IR (name "x", "this" for $this);
 // echo becomes the neutral print call; "." concatenation becomes IR "+"
@@ -283,15 +283,28 @@ export function parseStmt(p: Parser, losses: Losses, scope: Set<string>): Stmt |
   if (t.value === "try") {
     p.next();
     const body = parseBlock(p, losses, scope);
-    let handler: Stmt[] = [];
-    if (p.match("catch")) { if (p.is("(")) skipBalanced(p, "(", ")"); handler = parseBlock(p, losses, scope); }
-    if (p.match("finally")) handler = [...handler, ...parseBlock(p, losses, scope)];
-    losses.t1("php/try", "try/catch lowered to if/else shape; exception flow not preserved");
-    return { kind: "if", cond: { kind: "bool", value: true }, then: body, else: handler.length ? handler : undefined };
+    let catchName: string | undefined, catchType: string | undefined;
+    let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
+    while (p.match("catch")) {
+      if (p.match("(")) {
+        const types: string[] = [];
+        while (!p.is(")") && !p.eof()) {
+          const v = p.next().value;
+          if (/^\$?[A-Za-z_]/.test(v)) types.push(stripVar(v));
+        }
+        p.expect(")");
+        catchType = types[0];
+        catchName = types.length > 1 ? types[types.length - 1] : undefined;
+      }
+      const b = parseBlock(p, losses, scope);
+      if (catchBody) catchBody.push(...b); else catchBody = b;
+    }
+    if (p.match("finally")) finallyBody = parseBlock(p, losses, scope);
+    return { kind: "try", body, catchName, catchType, catchBody, finallyBody };
   }
   if (t.value === "throw") {
     p.next(); const e = p.parseExpr(); p.match(";");
-    return { kind: "expr", expr: { kind: "call", callee: { kind: "name", name: "throw" }, args: [e] } };
+    return { kind: "throw", value: e };
   }
   if (t.value === "break" || t.value === "continue") {
     p.next(); if (p.peek().kind === "num") p.next(); p.match(";");
@@ -407,10 +420,12 @@ function parseTypeDecl(p: Parser, losses: Losses): Decl[] {
     return [{ kind: "struct", name, fields: [], exported: true }];
   }
   // class
-  if (p.match("extends")) p.next();
+  let extendsName: string | undefined;
+  if (p.match("extends")) extendsName = stripVar(p.next().value);
   if (p.match("implements")) while (!p.is("{") && !p.eof()) p.next();
   p.expect("{");
-  const fields: { name: string; type?: Type }[] = [];
+  const fields: { name: string; type?: Type; init?: Expr }[] = [];
+  const methods: Method[] = [];
   const extra: Decl[] = [];
   const addField = (fname: string, type?: Type) => {
     const f = fields.find((x) => x.name === fname);
@@ -421,7 +436,11 @@ function parseTypeDecl(p: Parser, losses: Losses): Decl[] {
     if (p.is("}")) break;
     if (p.peek().kind === "comment") { p.next(); continue; }
     if (p.is("use")) { p.next(); skipToSemi(p); losses.t1("php/trait-use", `trait use in ${name} dropped`); continue; }
-    while (["public", "private", "protected", "static", "abstract", "final", "readonly", "var"].includes(p.peek().value)) p.next();
+    let isStatic = false;
+    while (["public", "private", "protected", "static", "abstract", "final", "readonly", "var"].includes(p.peek().value)) {
+      if (p.peek().value === "static") isStatic = true;
+      p.next();
+    }
     if (p.match("const")) {
       const cname = p.ident();
       const value = p.match("=") ? p.parseExpr() : { kind: "null" } as Expr;
@@ -437,10 +456,8 @@ function parseTypeDecl(p: Parser, losses: Losses): Decl[] {
       const ret = p.match(":") ? parsePhpType(p, losses) : undefined;
       const body = p.match(";") ? [] : parseBlock(p, losses, new Set(params.map((x) => x.name)));
       if (mname === "__construct") collectThisFields(body, fields);
-      else {
-        losses.t1("php/method", `method ${name}::${mname} lowered to fn ${name}_${mname}`);
-        extra.push({ kind: "fn", name: `${name}_${mname}`, params, ret, body, exported: true });
-      }
+      methods.push({ name: mname === "__construct" ? "constructor" : mname, params, ret, body,
+        static: isStatic, isConstructor: mname === "__construct" });
       continue;
     }
     // property: [type] $name [= default] (, $other)* ;
@@ -459,7 +476,11 @@ function parseTypeDecl(p: Parser, losses: Losses): Decl[] {
     } else skipToSemi(p);
   }
   p.expect("}");
-  return [{ kind: "struct", name, fields, exported: true }, ...extra];
+  const onlyPromotedCtor = methods.length === 1 && methods[0]!.isConstructor &&
+    methods[0]!.body.length === 0;
+  if (!methods.length || onlyPromotedCtor)
+    return [{ kind: "struct", name, fields, exported: true }, ...extra];
+  return [{ kind: "class", name, fields, methods, extends: extendsName, exported: true }, ...extra];
 }
 
 function makeParser(source: string, losses: Losses): Parser {
@@ -508,7 +529,7 @@ function makeParser(source: string, losses: Losses): Parser {
         if (!pp.is(")")) do { pp.match("..."); args.push(pp.parseExpr()); } while (pp.match(","));
         pp.expect(")");
       }
-      return { kind: "call", callee: { kind: "name", name: cls }, args };
+      return { kind: "new", callee: { kind: "name", name: cls }, args };
     }
     if (pp.is("clone")) { pp.next(); return { kind: "call", callee: { kind: "name", name: "clone" }, args: [pp.parsePostfix()] }; }
     if (pp.is("array") && pp.peek(1).value === "(") { pp.next(); pp.expect("("); return parseArrayLike(pp, losses, ")"); }
@@ -602,7 +623,27 @@ function expr(e: Expr, losses: Losses): string {
           default: return `${e.callee.name}(${args.join(", ")})`;
         }
       }
+      if (e.callee.kind === "member") {
+        const obj = self(e.callee.object), m = e.callee.name;
+        switch (m) {
+          case "upper": return `strtoupper(${obj})`;
+          case "lower": return `strtolower(${obj})`;
+          case "trim": return `trim(${obj})`;
+          case "split": return `explode(${args[0] ?? '","'}, ${obj})`;
+          case "join": return `implode(${args[0] ?? '","'}, ${obj})`;
+          case "replace": return `str_replace(${args[0]}, ${args[1]}, ${obj})`;
+          case "contains": return `in_array(${args[0]}, ${obj})`;
+          case "append": return `array_push(${obj}, ${args.join(", ")})`;
+          case "startsWith": return `str_starts_with(${obj}, ${args[0]})`;
+          case "endsWith": return `str_ends_with(${obj}, ${args[0]})`;
+          case "length": return `count(${obj})`;
+        }
+      }
       return `${self(e.callee)}(${args.join(", ")})`;
+    }
+    case "new": {
+      const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
+      return `new ${name}(${e.args.map(self).join(", ")})`;
     }
     case "member":
       // Capitalized receiver = class constant / static access in PHP idiom.
@@ -655,6 +696,11 @@ function stmt(s: Stmt, losses: Losses): string {
       const step = s.step ? stmt(s.step, losses).replace(/;$/, "") : "";
       return `for (${init}; ${s.cond ? unparen(expr(s.cond, losses)) : ""}; ${step}) {\n${indent(stmts(s.body, losses))}\n}`;
     }
+    case "try":
+      return `try {\n${indent(stmts(s.body, losses))}\n}` +
+        (s.catchBody ? ` catch (${s.catchType ?? "Exception"} $${s.catchName ?? "e"}) {\n${indent(stmts(s.catchBody, losses))}\n}` : "") +
+        (s.finallyBody ? ` finally {\n${indent(stmts(s.finallyBody, losses))}\n}` : "");
+    case "throw": return `throw ${s.value ? expr(s.value, losses) : "new Exception(\"error\")"};`;
     case "break": return "break;";
     case "continue": return "continue;";
     case "comment": return `// ${s.text}`;
@@ -733,7 +779,26 @@ export const php = definePreset({
         else pushMain(s);
       }
     }
-    const module = renameCalls<Module>({ decls }, { count: "len", strlen: "len", intval: "int", strval: "str", floatval: "float" });
+    const renamed = renameCalls<Module>({ decls }, { count: "len", strlen: "len", intval: "int", strval: "str", floatval: "float" });
+    const module = canonicalizeMethods(mapExprs(renamed, (e) => {
+      if (e.kind !== "call" || e.callee.kind !== "name") return undefined;
+      const [a, b, c] = e.args;
+      const member = (object: Expr, name: string, args: Expr[]): Expr =>
+        ({ kind: "call", callee: { kind: "member", object, name }, args });
+      switch (e.callee.name) {
+        case "explode": return a && b ? member(b, "split", [a]) : undefined;
+        case "implode": case "join": return a && b ? member(b, "join", [a]) : undefined;
+        case "strtoupper": return a ? member(a, "upper", []) : undefined;
+        case "strtolower": return a ? member(a, "lower", []) : undefined;
+        case "trim": return a ? member(a, "trim", []) : undefined;
+        case "str_replace": return a && b && c ? member(c, "replace", [a, b]) : undefined;
+        case "in_array": return a && b ? member(b, "contains", [a]) : undefined;
+        case "array_push": return a ? member(a, "append", e.args.slice(1)) : undefined;
+        case "str_starts_with": return a && b ? member(a, "startsWith", [b]) : undefined;
+        case "str_ends_with": return a && b ? member(a, "endsWith", [b]) : undefined;
+        default: return undefined;
+      }
+    }));
     return { module, losses };
   },
   emit(module) {
@@ -760,10 +825,27 @@ export const php = definePreset({
             : `class ${d.name} {\n}`);
           break;
         }
+        case "class": {
+          const members = [
+            ...d.fields.map((f) => `  public ${phpType(f.type) ? phpType(f.type) + " " : ""}$${f.name}${f.init ? ` = ${expr(f.init, losses)}` : ""};`),
+            ...d.methods.map((m) => {
+              const params = m.params.map((x) =>
+                `${phpType(x.type) ? phpType(x.type) + " " : ""}$${x.name}${x.default ? ` = ${expr(x.default, losses)}` : ""}`).join(", ");
+              const ret = phpType(m.ret);
+              return `  public ${m.static ? "static " : ""}function ${m.isConstructor ? "__construct" : m.name}(${params})${ret && !m.isConstructor ? `: ${ret}` : ""} {\n${indent(stmts(m.body, losses), 2)}\n  }`;
+            }),
+          ];
+          out.push(`class ${d.name}${d.extends ? ` extends ${d.extends}` : ""} {\n${members.join("\n")}\n}`);
+          break;
+        }
         case "enum":
           out.push(`enum ${d.name} {\n${d.variants.map((v) => `  case ${v};`).join("\n")}\n}`);
           break;
-        case "const": out.push(`const ${d.name} = ${expr(d.value, losses)};`); break;
+        case "const":
+          out.push(["new", "array", "map", "call"].includes(d.value.kind)
+            ? `$${d.name} = ${expr(d.value, losses)};`
+            : `const ${d.name} = ${expr(d.value, losses)};`);
+          break;
         case "alias": out.push(`// type ${d.name} = ${phpType(d.type) ?? "mixed"}`); break;
         case "comment": out.push(`// ${d.text}`); break;
         case "native": losses.t2(`native/${d.lang}`, "native block cannot emit as PHP"); out.push(`// slop T2 native ${d.lang}: ${d.source}`); break;

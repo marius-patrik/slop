@@ -2,12 +2,12 @@
 // println!/format!/vec!, closures, Option/HashMap/Vec types, &str borrow (T1).
 // match / unsafe / async fn / spawn / Result / `?` / unknown macros: T2 loss
 // entries (never a crash) — translate() refuses unless allowLossy.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
+import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";
-import { flattenName, indent } from "../emit";
+import { canonicalizeMethods, flattenName, indent, mapExprs, mergeMainDecls } from "../emit";
 
 type Ctx = { losses: Losses; source: string; noStruct: number; parseAdd?: () => Expr };
 
@@ -93,6 +93,21 @@ function expectGt(p: Parser) {
   if (p.is(">=")) { p.peek().value = "="; return; }
   p.expect(">");
 }
+/** <T: Clone, U> -> ["T","U"] (bounds dropped by caller T1) */
+function parseAnglesNames(p: Parser): string[] {
+  const out: string[] = [];
+  let depth = 0, expectName = true;
+  while (!p.eof()) {
+    const t = p.next();
+    if (t.value === "<") { depth++; continue; }
+    if (t.value === ">") { depth--; if (depth <= 0) break; continue; }
+    if (t.value === ">>") { depth -= 2; if (depth <= 0) break; continue; }
+    if (depth === 1 && expectName && t.kind === "ident") { out.push(t.value); expectName = false; }
+    else if (depth === 1 && t.value === ",") expectName = true;
+  }
+  return out;
+}
+
 function skipAngles(p: Parser) { // peek is "<"
   let depth = 0;
   while (!p.eof()) {
@@ -303,6 +318,10 @@ function expr(e: Expr, losses: Losses, plainString = false): string {
         ? `{\n${indent(renderStmts(e.body, losses))}\n}` : self(e.body);
       return `|${params}| ${body}`;
     }
+    case "new": {
+      const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
+      return `${name}::new(${e.args.map(self).join(", ")})`;
+    }
     case "await": return `${self(e.expr)}.await`;
     case "native":
       t2(losses, `native/${e.lang}`, "native block cannot emit as Rust");
@@ -370,6 +389,14 @@ function renderStmt(s: Stmt, losses: Losses, assigned: Set<string>): string {
       parts.push(`while ${s.cond ? expr(s.cond, losses) : "true"} {\n${indent(body(inner))}\n}`);
       return parts.join("\n");
     }
+    case "try": {
+      t1(losses, "rust/try", "try/catch bridged as catch_unwind; finally runs after");
+      const catchArm = s.catchBody
+        ? `Err(${s.catchName ?? "e"}) => {\n${indent(body(s.catchBody))}\n}` : "Err(_) => {}";
+      return `match std::panic::catch_unwind(|| {\n${indent(body(s.body))}\n}) {\n  Ok(_) => {}\n  ${catchArm}\n}` +
+        (s.finallyBody ? `\n${body(s.finallyBody)}` : "");
+    }
+    case "throw": return `panic!("{}", ${s.value ? expr(s.value, losses) : '"error"'});`;
     case "break": return "break;";
     case "continue": return "continue;";
     case "comment": return `// ${s.text}`;
@@ -989,16 +1016,17 @@ function parseFn(p: Parser, ctx: Ctx, exported: boolean,
   if (flags.unsafe) t2(ctx.losses, "rust/unsafe-fn", "unsafe fn is native-only");
   p.expect("fn");
   const name = p.ident();
-  if (p.is("<")) { skipAngles(p); t1(ctx.losses, "rust/generics", "generic parameters dropped"); }
+  let typeParams: string[] | undefined;
+  if (p.is("<")) { typeParams = parseAnglesNames(p); t1(ctx.losses, "rust/generics", "generic bounds bridged; type parameters kept"); }
   const params = parseParams(p, ctx);
   const ret = p.match("->") ? parseType(p, ctx) : undefined;
   if (p.is("where")) { // where clause: skip to body
     t1(ctx.losses, "rust/where-clause", "where clause dropped");
     while (!p.eof() && !p.is("{") && !p.is(";")) p.next();
   }
-  if (p.match(";")) return { kind: "fn", name, params, ret, body: [], async: flags.async, exported };
+  if (p.match(";")) return { kind: "fn", name, params, ret, body: [], async: flags.async, exported, typeParams };
   const body = parseBlock(p, ctx, !!ret && ret.kind !== "void");
-  return { kind: "fn", name, params, ret, body, async: flags.async, exported };
+  return { kind: "fn", name, params, ret, body, async: flags.async, exported, typeParams };
 }
 
 function parseUse(p: Parser, ctx: Ctx): Decl {
@@ -1056,6 +1084,8 @@ export const rust = definePreset({
     p.primaryHook = (pp) => primaryHook(pp, ctx);
 
     const decls: Decl[] = [];
+    const structTypeParams = new Map<string, string[]>();
+    const implMethods: { typeName: string; method: Method }[] = [];
     while (!p.eof()) {
       while (p.match(";")) { /* empty */ }
       if (p.eof()) break;
@@ -1083,7 +1113,7 @@ export const rust = definePreset({
       else if (kw === "fn") decls.push(parseFn(p, ctx, exported, { async: isAsync, unsafe: isUnsafe }));
       else if (kw === "struct") {
         p.next(); const name = p.ident();
-        if (p.is("<")) { skipAngles(p); t1(losses, "rust/generics", "generic parameters dropped"); }
+        if (p.is("<")) { structTypeParams.set(name, parseAnglesNames(p)); t1(losses, "rust/generics", "generic bounds bridged; type parameters kept"); }
         if (p.is("where")) while (!p.eof() && !p.is("{") && !p.is("(") && !p.is(";")) p.next();
         const fields: { name: string; type?: Type }[] = [];
         if (p.match("{")) {
@@ -1150,8 +1180,7 @@ export const rust = definePreset({
         const forIdx = header.lastIndexOf("for");
         const typeName = (forIdx >= 0 ? header.slice(forIdx + 1) : header)
           .filter((x) => /^[A-Za-z_]\w*$/.test(x)).pop() ?? "Impl";
-        if (forIdx >= 0) t1(losses, "rust/impl-trait", `impl Trait for ${typeName}: methods lowered to free functions`);
-        else t1(losses, "rust/impl", `impl ${typeName}: methods lowered to ${typeName}_* free functions`);
+        if (forIdx >= 0) t1(losses, "rust/impl-trait", `impl Trait for ${typeName}: methods merged into IR class`);
         if (isUnsafe) t2(losses, "rust/unsafe", "unsafe impl is native-only");
         p.expect("{");
         while (!p.is("}") && !p.eof()) {
@@ -1168,7 +1197,14 @@ export const rust = definePreset({
           }
           if (p.is("fn")) {
             const d = parseFn(p, ctx, mExported, { async: mAsync, unsafe: mUnsafe });
-            if (d.kind === "fn") decls.push({ ...d, name: `${typeName}_${d.name}` });
+            if (d.kind === "fn") {
+              const body = mapExprs(d.body, (e) =>
+                e.kind === "name" && e.name === "self" ? { kind: "name", name: "this" } : undefined);
+              implMethods.push({ typeName, method: {
+                name: d.name === "new" ? "constructor" : d.name,
+                params: d.params, ret: d.ret, body, async: d.async,
+                isConstructor: d.name === "new", typeParams: d.typeParams } });
+            }
           } else {
             t1(losses, "rust/impl-item", "associated const/type in impl dropped");
             skipItem(p);
@@ -1189,17 +1225,24 @@ export const rust = definePreset({
         else if (stmts.length) decls.push({ kind: "fn", name: "_main", params: [], body: stmts });
       }
     }
-    return { module: { decls }, losses };
+    for (const { typeName, method } of implMethods) {
+      const idx = decls.findIndex((d) =>
+        (d.kind === "struct" || d.kind === "class") && d.name === typeName);
+      if (idx >= 0 && decls[idx]!.kind === "struct") {
+        const st = decls[idx] as Extract<Decl, { kind: "struct" }>;
+        decls[idx] = { kind: "class", name: st.name, fields: st.fields, methods: [method],
+          typeParams: structTypeParams.get(st.name), exported: st.exported };
+      } else if (idx >= 0 && decls[idx]!.kind === "class") {
+        (decls[idx] as Extract<Decl, { kind: "class" }>).methods.push(method);
+      } else {
+        decls.push({ kind: "class", name: typeName, fields: [], methods: [method], exported: true });
+      }
+    }
+    return { module: canonicalizeMethods({ decls }), losses };
   },
   emit(module) {
     const losses = new Losses();
-    // merge _main decls into one fn main
-    const decls: Decl[] = [];
-    for (const d of module.decls) {
-      const prev = decls.find((x) => x.kind === "fn" && x.name === "_main");
-      if (d.kind === "fn" && d.name === "_main" && prev?.kind === "fn") prev.body.push(...d.body);
-      else decls.push(d.kind === "fn" && d.name === "_main" ? { ...d, body: [...d.body] } : d);
-    }
+    const decls = mergeMainDecls(module.decls);
     const out: string[] = [];
     for (const d of decls) {
       switch (d.kind) {
@@ -1223,12 +1266,47 @@ export const rust = definePreset({
           const name = d.name === "_main" ? "main" : d.name;
           const ret = d.ret && d.ret.kind !== "void" ? ` -> ${rustType(d.ret, losses)}` : "";
           const body = renderStmts(d.body, losses);
-          out.push(`${d.exported ? "pub " : ""}${d.async ? "async " : ""}fn ${name}(${params})${ret} {${body ? `\n${indent(body)}\n` : ""}}`);
+          const tp = d.typeParams?.length ? `<${d.typeParams.join(", ")}>` : "";
+          out.push(`${d.exported ? "pub " : ""}${d.async ? "async " : ""}fn ${name}${tp}(${params})${ret} {${body ? `\n${indent(body)}\n` : ""}}`);
           break;
         }
         case "struct":
           out.push(`${d.exported ? "pub " : ""}struct ${d.name} {\n${d.fields.map((f) => `  pub ${f.name}: ${rustType(f.type, losses)},`).join("\n")}\n}`);
           break;
+        case "class": {
+          const tp = d.typeParams?.length ? `<${d.typeParams.join(", ")}>` : "";
+          out.push(`${d.exported ? "pub " : ""}struct ${d.name}${tp} {\n${d.fields.map((f) => `  pub ${f.name}: ${rustType(f.type, losses)},`).join("\n")}\n}`);
+          const methods = d.methods.map((m) => {
+            const params = [m.isConstructor || m.static ? "" : "&self",
+              ...m.params.map((pp) => `${pp.name}: ${rustType(pp.type, losses)}`)]
+              .filter(Boolean).join(", ");
+            const ret = m.isConstructor ? ` -> Self`
+              : m.ret && m.ret.kind !== "void" ? ` -> ${rustType(m.ret, losses)}` : "";
+            const mtp = m.typeParams?.length ? `<${m.typeParams.join(", ")}>` : "";
+            let tail = "";
+            let body = mapExprs(m.body, (e) =>
+              e.kind === "name" && e.name === "this" ? { kind: "name", name: "self" } : undefined);
+            if (m.isConstructor && !body.some((st) => st.kind === "return")) {
+              // this.f = expr assignments -> Self { f: expr, ... } tail
+              const assigned = new Map<string, Expr>();
+              const rest: typeof body = [];
+              for (const st of body) {
+                if (st.kind === "assign" && st.target.kind === "member" &&
+                    st.target.object.kind === "name" && st.target.object.name === "self")
+                  assigned.set(st.target.name, st.value);
+                else rest.push(st);
+              }
+              const fields = d.fields.map((f) =>
+                `${f.name}: ${assigned.has(f.name) ? expr(assigned.get(f.name)!, losses) : "Default::default()"}`);
+              body = rest;
+              tail = `Self { ${fields.join(", ")} }`;
+            }
+            const rendered = [renderStmts(body, losses), tail].filter(Boolean).join("\n");
+            return `  pub ${m.async ? "async " : ""}fn ${m.isConstructor ? "new" : m.name}${mtp}(${params})${ret} {\n${indent(rendered, 2)}\n  }`;
+          });
+          out.push(`impl${tp} ${d.name}${tp} {\n${methods.join("\n\n")}\n}`);
+          break;
+        }
         case "enum":
           out.push(`${d.exported ? "pub " : ""}enum ${d.name} {\n${d.variants.map((v) => `  ${v},`).join("\n")}\n}`);
           break;

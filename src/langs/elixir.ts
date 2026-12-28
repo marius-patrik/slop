@@ -816,6 +816,20 @@ export const elixir = definePreset({
           losses.t1("elixir/const", "const emitted as module attribute; references by name not rewritten");
           mainBuf.push(`@${/^[A-Z][A-Z0-9_]*$/.test(d.name) ? d.name.toLowerCase() : fnName(d.name)} ${expr(d.value, losses)}`);
           break;
+        case "class": {
+          flushMain();
+          losses.t1("elixir/class", `class ${d.name} emitted as defmodule + defstruct`);
+          const defs = d.methods.map((m) => {
+            const params = m.isConstructor || m.static ? m.params
+              : [{ name: "this" }, ...m.params];
+            const ps = params.map((x) => fnName(x.name)).join(", ");
+            return `  def ${m.isConstructor ? "new" : fnName(m.name)}(${ps}) do\n${indent(stmts(m.body, losses) || "nil", 2)}\n  end`;
+          });
+          out.push(`defmodule ${d.name} do\n` +
+            (d.fields.length ? `  defstruct [${d.fields.map((f) => `:${f.name}`).join(", ")}]\n` : "") +
+            `${defs.join("\n\n")}\nend`);
+          break;
+        }
         case "struct":
           flushMain();
           out.push(`defmodule ${d.name} do\n  defstruct [${d.fields.map((f) => `:${f.name}`).join(", ")}]\nend`);

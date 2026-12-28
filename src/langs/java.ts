@@ -4,12 +4,12 @@
 // (public class Main / class Program, static methods).
 // Generics and annotations/attributes are bridged with T1 entries: erasure
 // (Java) vs reified (C#) generics and annotation semantics have no IR home.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
+import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
-import { indent, renameCalls, stmtStr, stmtsStr, type StmtOpts } from "../emit";
+import { canonicalizeMethods, indent, mergeMainDecls, renameCalls, stmtStr, stmtsStr, type StmtOpts } from "../emit";
 
 type Cfg = {
   id: string; name: string; extensions: string[]; semantics: Semantics;
@@ -83,6 +83,23 @@ function expectGt(p: Parser) {
     return;
   }
   p.expect(">");
+}
+
+/** <T, U extends X> -> ["T","U"] */
+function parseAnglesNames(p: Parser): string[] {
+  p.expect("<");
+  const out: string[] = [];
+  let depth = 1;
+  let expectName = true;
+  while (depth > 0 && !p.eof()) {
+    const t = p.next();
+    if (t.value === "<") depth++;
+    else if (t.value === ">") depth--;
+    else if (t.value === ">>") depth -= 2;
+    else if (depth === 1 && expectName && t.kind === "ident") { out.push(t.value); expectName = false; }
+    else if (depth === 1 && t.value === ",") expectName = true;
+  }
+  return out;
 }
 
 function skipAngles(p: Parser) {
@@ -300,8 +317,7 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
     p.next();
     const v = p.is(";") ? undefined : p.parseExpr();
     p.match(";");
-    t1Once(losses, `${cs ? "csharp" : "java"}/throw`, "throw lowered to throw() call; exception type/flow not in IR");
-    return [{ kind: "expr", expr: { kind: "call", callee: { kind: "name", name: "throw" }, args: v ? [v] : [] } }];
+    return [{ kind: "throw", value: v }];
   }
   if (kw === "yield") { // C# yield return
     p.next(); p.match("return");
@@ -370,19 +386,43 @@ function parseStmt(p: Parser, losses: Losses, cs: boolean): Stmt[] {
     p.expect(")");
     return [{ kind: "forC", init: init?.[0], cond, step, body: parseBody(p, losses, cs) }];
   }
-  if (kw === "switch" || kw === "try") {
+  if (kw === "try") {
+    p.next();
+    if (p.is("(")) { // try-with-resources: declarations dropped, T1
+      skipBalanced(p, "(", ")");
+      t1Once(losses, `${cs ? "csharp" : "java"}/try-resources`, "try-with-resources declarations dropped; disposal not in IR");
+    }
+    const body = parseBody(p, losses, cs);
+    let catchName: string | undefined, catchType: string | undefined;
+    let catchBody: Stmt[] | undefined, finallyBody: Stmt[] | undefined;
+    while (p.is("catch")) {
+      p.next();
+      let name: string | undefined, type: string | undefined;
+      if (p.is("(")) {
+        p.next();
+        if (!p.is(")")) {
+          const t = parseBraceType(p, losses, cs);
+          type = t?.kind === "named" ? t.name : t?.kind;
+          while (p.match("|")) parseBraceType(p, losses, cs); // multi-catch
+          if (p.peek().kind === "ident") name = p.ident();
+        }
+        p.expect(")");
+      }
+      const b = parseBody(p, losses, cs);
+      if (catchBody) {
+        t1Once(losses, `${cs ? "csharp" : "java"}/catch`, "additional catch clause merged into first catch");
+        catchBody.push(...b);
+      } else { catchBody = b; catchName = name; catchType = type; }
+    }
+    if (p.match("finally")) finallyBody = parseBody(p, losses, cs);
+    return [{ kind: "try", body, catchName, catchType, catchBody, finallyBody }];
+  }
+  if (kw === "switch") {
     // No IR home: capture verbatim as native (T2, refused unless allowLossy).
     const start = p.pos;
     p.next();
     if (p.is("(")) skipBalanced(p, "(", ")");
     if (p.is("{")) skipBalanced(p, "{", "}");
-    if (kw === "try") {
-      while (p.is("catch") || p.is("finally")) {
-        p.next();
-        if (p.is("(")) skipBalanced(p, "(", ")");
-        if (p.is("{")) skipBalanced(p, "{", "}");
-      }
-    }
     const source = p.toks.slice(start, p.pos).map((x) => x.value).join(" ");
     losses.t2(`${cs ? "csharp" : "java"}/${kw}`, `${kw} has no IR equivalent; kept as native block`);
     return [{ kind: "native", source, lang: cs ? "csharp" : "java" }];
@@ -574,13 +614,15 @@ function makeParser(source: string, losses: Losses, cs: boolean): Parser {
         // new ArrayList<>(xs) / new HashMap<>(m): collection copy -> the collection
         if (args.length === 1 && (args[0]!.kind === "array" || args[0]!.kind === "map") &&
             /List|Map|Dictionary|Set|Collection/.test(baseName)) return args[0]!;
-        return { kind: "call", callee: { kind: "name", name: baseName }, args };
+        return { kind: "new", callee: { kind: "name", name: baseName }, args,
+          typeArgs: type?.kind === "named" ? type.args : undefined };
       }
       if (type?.kind === "array") { // new int[3] (size was consumed as [] by type parser only when empty)
         t1Once(losses, `${cs ? "csharp" : "java"}/array-size`, "array allocation size dropped; empty array in IR");
         return { kind: "array", items: [] };
       }
-      return { kind: "call", callee: { kind: "name", name: baseName }, args: [] };
+      return { kind: "new", callee: { kind: "name", name: baseName }, args: [],
+        typeArgs: type?.kind === "named" ? type.args : undefined };
     }
     if (t.value === "{") return parseBraceInit(pp, losses, cs);
     if (t.kind === "ident" && (pp.peek(1).value === "->" || pp.peek(1).value === "=>")) {
@@ -718,9 +760,10 @@ function parseMember(p: Parser, losses: Losses, cs: boolean,
     t1Once(losses, "java/static-block", "static initializer lowered to _main statements");
     return [{ kind: "fn", name: "_main", params: [], body }];
   }
+  let typeParams: string[] | undefined;
   if (p.is("<")) { // generic method <T> T id(...)
-    skipAngles(p);
-    t1Once(losses, `${cs ? "csharp" : "java"}/generics`, "generic method type parameters dropped; bounds not in IR");
+    typeParams = parseAnglesNames(p);
+    t1Once(losses, `${cs ? "csharp" : "java"}/generics`, "generic method bounds bridged; type parameters kept");
   }
   if (p.is("~")) { // C# destructor/finalizer
     while (!p.is("{") && !p.is(";") && !p.eof()) p.next();
@@ -729,7 +772,7 @@ function parseMember(p: Parser, losses: Losses, cs: boolean,
     t1Once(losses, "csharp/destructor", "destructor dropped");
     return [];
   }
-  // constructor: Name(...) with no return type
+  // isConstructor: Name(...) with no return type
   if (className && p.peek().value === className && p.peek(1).value === "(") {
     p.next();
     const params = parseParams(p, losses, cs);
@@ -753,8 +796,8 @@ function parseMember(p: Parser, losses: Losses, cs: boolean,
     t1Once(losses, "csharp/explicit-interface", "explicit interface implementation flattened to plain method");
   }
   if (p.is("<")) { // C# generic method Name<T>(...)
-    skipAngles(p);
-    t1Once(losses, "csharp/generics", "generic method type parameters dropped; bounds not in IR");
+    typeParams = parseAnglesNames(p);
+    t1Once(losses, "csharp/generics", "generic method bounds bridged; type parameters kept");
   }
   const exported = mods.has("public") || (!cs && !mods.has("private"));
   if (p.is("(")) { // method
@@ -769,7 +812,8 @@ function parseMember(p: Parser, losses: Losses, cs: boolean,
       losses.t2("csharp/operator", `operator overload ${name} has no IR equivalent`);
       return [{ kind: "native", source: `operator ${name}`, lang: "csharp" }];
     }
-    return [{ kind: "fn", name, params, ret: type, body, async: mods.has("async"), exported }];
+    return [{ kind: "fn", name, params, ret: type, body, async: mods.has("async"), exported,
+      typeParams, static: mods.has("static") }];
   }
   if (p.is("{") || p.is("=>")) { // C# property
     if (p.is("{")) skipBalanced(p, "{", "}");
@@ -841,9 +885,10 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
   const mods = skipModifiers(p);
   const kw = p.next().value; // class | struct | interface | enum | record
   const name = p.ident();
+  let classTypeParams: string[] | undefined;
   if (p.is("<")) {
-    skipAngles(p);
-    t1Once(losses, `${cs ? "csharp" : "java"}/generics`, `generic type ${name}<...> bridged; type parameters dropped`);
+    classTypeParams = parseAnglesNames(p);
+    t1Once(losses, `${cs ? "csharp" : "java"}/generics`, `generic type ${name}<...> bridged; type parameters kept, bounds dropped`);
   }
   if (kw === "enum") {
     while (!p.is("{") && !p.eof()) p.next(); // implements etc.
@@ -887,6 +932,7 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
   }
   // class / struct / interface: skip extends/implements/:/where/permits + primary ctor
   let primaryFields: { name: string; type?: Type }[] = [];
+  let extendsName: string | undefined;
   for (;;) {
     if (p.is("(")) { // C# primary constructor
       const params = parseParams(p, losses, cs);
@@ -894,7 +940,10 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
       t1Once(losses, "csharp/primary-constructor", `primary constructor of ${name} lowered to fields`);
     } else if (["extends", "implements", "permits", "where"].includes(p.peek().value) || p.is(":")) {
       const clause = p.next().value;
-      t1Once(losses, `${cs ? "csharp" : "java"}/inheritance`, `${clause} clause of ${name} dropped; inheritance not in IR`);
+      if ((clause === "extends" || clause === ":") && p.peek().kind === "ident")
+        extendsName = p.peek().value;
+      if (clause !== "extends" && clause !== ":")
+        t1Once(losses, `${cs ? "csharp" : "java"}/inheritance`, `${clause} clause of ${name} dropped`);
       while (!p.is("{") && !p.is(";") && !p.eof() &&
              !["extends", "implements", "permits", "where"].includes(p.peek().value)) {
         if (p.is("<")) skipAngles(p);
@@ -912,9 +961,24 @@ function parseTypeDecl(p: Parser, losses: Losses, cs: boolean): Decl[] {
   const methods = members.filter((d) => d.kind === "fn");
   const fields = members.filter((d) => d.kind === "const") as Extract<Decl, { kind: "const" }>[];
   const others = members.filter((d) => d.kind !== "fn" && d.kind !== "const");
-  // Data-only class -> struct; anything with methods is the wrapper: unwrap.
-  if (!methods.length && (fields.length || primaryFields.length) &&
-      name !== "Main" && name !== "Program") {
+  // Non-wrapper class with methods -> IR class (fields + methods + ctor).
+  const isWrapper = name === "Main" || name === "Program" || name === "MainClass";
+  if (methods.length && !isWrapper) {
+    const classMethods: Method[] = methods.map((d) => {
+      const f = d as Extract<Decl, { kind: "fn" }>;
+      return { name: f.name === name ? "constructor" : f.name, params: f.params, ret: f.ret, body: f.body,
+        async: f.async, static: f.static, isConstructor: f.name === name, typeParams: f.typeParams };
+    });
+    return [{
+      kind: "class", name, exported: mods.has("public"), extends: extendsName,
+      typeParams: classTypeParams,
+      fields: [...primaryFields, ...fields.map((f) => ({
+        name: f.name, type: f.type, init: f.value.kind === "null" ? undefined : f.value }))],
+      methods: classMethods,
+    }, ...others];
+  }
+  // Data-only class -> struct; wrapper class: unwrap.
+  if (!methods.length && (fields.length || primaryFields.length) && !isWrapper) {
     if (fields.some((f) => f.value.kind !== "null"))
       t1Once(losses, `${cs ? "csharp" : "java"}/field-initializer`, `field initializers of ${name} dropped in struct lowering`);
     return [{
@@ -1113,6 +1177,11 @@ function makeExpr(losses: Losses, cs: boolean, printCall: string) {
         const arrow = cs ? "=>" : "->";
         return `(${params}) ${arrow} ${Array.isArray(e.body) ? `{\n${indent(stmtsStr(e.body, makeStmtOpts(losses, cs, printCall)))}\n}` : self(e.body)}`;
       }
+      case "new": {
+        const name = e.callee.kind === "name" ? e.callee.name : self(e.callee);
+        const targs = e.typeArgs?.length ? `<${e.typeArgs.map((t) => boxed(t, cs)).join(", ")}>` : "";
+        return `new ${name}${targs}(${e.args.map(self).join(", ")})`;
+      }
       case "await":
         if (!cs) t1Once(losses, "java/await", "await dropped; Java has no async/await in this preset");
         return cs ? `await ${self(e.expr)}` : self(e.expr);
@@ -1154,6 +1223,9 @@ function makeStmtOpts(losses: Losses, cs: boolean, printCall: string): StmtOpts 
     forRange: (s, b) => brace(`for (int ${s.name} = ${expr(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${expr(s.to)}; ${s.name}++)`, b),
     forEach: (s, b) => brace(cs ? `foreach (var ${s.name} in ${expr(s.iter)})` : `for (var ${s.name} : ${expr(s.iter)})`, b),
     comment: (t) => `// ${t}`,
+    tryStmt: (s, b, c, f) => `try {\n${indent(b)}\n}` +
+      (c !== undefined ? ` catch (${s.catchType ?? (cs ? "Exception" : "Exception")} ${s.catchName ?? "e"}) {\n${indent(c)}\n}` : "") +
+      (f !== undefined ? ` finally {\n${indent(f)}\n}` : ""),
   };
 }
 
@@ -1184,8 +1256,10 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
   const expr = makeExpr(losses, cs, cfg.printCall);
   const stmtOpts = makeStmtOpts(losses, cs, cfg.printCall);
 
-  // merge _main into an explicit main/Main when both exist
-  const decls = module.decls.map((d) => d.kind === "fn" ? { ...d, body: [...d.body] } : d);
+  // merge _main into an explicit main/Main when both exist (split
+  // top-level fragments must not emit two mains)
+  const decls = mergeMainDecls(module.decls)
+    .map((d) => d.kind === "fn" ? { ...d, body: [...d.body] } : d);
   const mainFn = decls.find((d) => d.kind === "fn" && (d.name === "main" || d.name === "Main")) as
     Extract<Decl, { kind: "fn" }> | undefined;
   const topLevel = decls.filter((d) => d.kind === "fn" && d.name === "_main") as Extract<Decl, { kind: "fn" }>[];
@@ -1223,7 +1297,7 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
             : "";
           return `${fmtType(x.type, cs, losses)} ${x.name}${def}`;
         }).join(", ");
-        const vars = typeVars(d);
+        const vars = d.typeParams?.length ? d.typeParams : typeVars(d);
         let head: string;
         if (isMain && (cs || !d.ret || d.ret.kind === "void")) {
           const argName = d.params[0]?.name ?? "args";
@@ -1237,8 +1311,9 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
           if (d.async) {
             if (cs) {
               asyncKw = "async ";
-              if (!(d.ret?.kind === "named" && d.ret.name === "Task"))
-                ret = ret === "void" ? "Task" : `Task<${ret}>`;
+              if (d.ret?.kind === "named" && (d.ret.name === "Promise" || d.ret.name === "Task"))
+                ret = `Task<${fmtType(d.ret.args?.[0] ?? T.any, cs, losses)}>`;
+              else ret = ret === "void" ? "Task" : `Task<${ret}>`;
             } else t1Once(losses, "java/async", "async dropped; Java preset async model is none");
           }
           const generics = vars.length
@@ -1267,6 +1342,22 @@ function emitModule(module: Module, cfg: Cfg): { code: string; losses: Losses } 
       case "struct":
         siblings.push(`class ${d.name} {\n${d.fields.map((f) => `  public ${fmtType(f.type, cs, losses)} ${f.name};`).join("\n")}\n}`);
         break;
+      case "class": {
+        const members = [
+          ...d.fields.map((f) => `  public ${fmtType(f.type, cs, losses)} ${f.name}${f.init ? ` = ${expr(f.init)}` : ""};`),
+          ...d.methods.map((m) => {
+            const params = m.params.map((x) => `${fmtType(x.type, cs, losses)} ${x.name}`).join(", ");
+            const tp = m.typeParams?.length ? `<${m.typeParams.join(", ")}>` : "";
+            const head = m.isConstructor ? `public ${d.name}(${params})`
+              : cs ? `public ${m.static ? "static " : ""}${m.async ? "async " : ""}${fmtType(m.ret, cs, losses)} ${m.name}${tp}(${params})`
+              : `public ${m.static ? "static " : ""}${tp ? tp + " " : ""}${fmtType(m.ret, cs, losses)} ${m.name}(${params})`;
+            return `  ${head} {\n${indent(stmtsStr(m.body, stmtOpts), 2)}\n  }`;
+          }),
+        ];
+        const tp = d.typeParams?.length ? `<${d.typeParams.join(", ")}>` : "";
+        siblings.push(`class ${d.name}${tp}${d.extends ? (cs ? ` : ${d.extends}` : ` extends ${d.extends}`) : ""} {\n${members.join("\n")}\n}`);
+        break;
+      }
       case "enum":
         siblings.push(`enum ${d.name} { ${d.variants.join(", ")} }`);
         break;
@@ -1323,7 +1414,7 @@ export function defineBracePreset(cfg: Cfg): LanguagePreset {
       const renamed = renameCalls<Module>(module, cs
         ? { "Console.WriteLine": "print", "Console.Write": "print", WriteLine: "print" }
         : { "System.out.println": "print", "System.out.print": "print", "System.err.println": "print", println: "print" });
-      return { module: renamed, losses };
+      return { module: canonicalizeMethods(renamed), losses };
     },
     emit(module) { return emitModule(module, cfg); },
   });
