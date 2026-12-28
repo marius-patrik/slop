@@ -13,3 +13,5 @@ import "./sql";
 import "./c";
 import "./cpp";
 import "./zig";
+import "./dart";
+import "./scala";
