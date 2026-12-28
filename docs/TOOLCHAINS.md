@@ -26,7 +26,32 @@ entry is `skipped` and names the missing tool — never a pass.
 - CI: `docs/toolchains-workflow.yml` is the CI workflow (manual + weekly,
   installs major toolchains, uploads JSON report) — copy to
   `.github/workflows/` to enable; the agent gh token lacks `workflow`
-  scope, so it could not be pushed there directly.
+  scope, so it could not be pushed there directly. It stays in `docs/`
+  until someone with `workflow` scope copies it over.
+
+## Detection + install plan (`scripts/toolchains.ts`)
+
+```sh
+bun scripts/toolchains.ts                 # what's checkable/runnable here,
+                                          # missing tools ranked by langs unlocked
+bun scripts/toolchains.ts --install-plan  # + exact apt/brew command (dry run)
+bun scripts/toolchains.ts --install       # run it (mapped tools only), then
+                                          # re-inventory: PATH is the truth,
+                                          # still-missing is reported, exit 4
+bun scripts/toolchains.ts --check         # exit 4 if anything in scope is missing
+bun scripts/toolchains.ts --lang rust,go --executable --json
+bun scripts/toolchains.ts --force-missing rustc,go   # simulate absence
+```
+
+One tool per uncheckable language in the plan (first checker with a
+mapped package — csharp plans mono-mcs, not csc+mcs+dotnet all three).
+Only tools whose apt/brew package really provides the named binary are
+mapped; the rest are listed manual with a hint (npm/pipx/elan/Xcode…)
+and never dropped. Notable non-mappings: apt `yq` is a different tool
+than mikefarah/yq, `tsc`/`stylelint`/`elm` are npm, `sqlfluff` is pipx,
+swift needs Xcode/swift.org, lean needs elan. `--install` never claims
+success from the package manager's exit code alone: it re-runs the
+inventory and exits 4 naming whatever is still not on PATH.
 
 ## Timing (the old 60s flake)
 
