@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { validate, type Schema } from "../../src/v2/schema.ts";
 import type { ActionDef } from "../../src/v2/core.ts";
 import { Counter } from "../../examples/counter-v2/Counter.tsx";
+import { Todo } from "../../examples/components/Todo.tsx";
+import { Notes } from "../../examples/components/Notes.tsx";
+import { Timer } from "../../examples/components/Timer.tsx";
 // Committed Rust artifact (sdk/examples/counter-v2/counter.wasm),
 // emitted by Vite as a static asset and fetched at boot.
 import wasmUrl from "../../examples/counter-v2/counter.wasm?url";
@@ -33,16 +36,21 @@ function loadCounterWasm(): Promise<ArrayBuffer> {
 }
 
 /** Default registry: every component with a GUI presence. Today that is
- *  Counter (the only v2 example); registering another ComponentDef here
+ *  Counter/Todo/Notes/Timer; registering another ComponentDef here
  *  is the whole integration — routing, instances, editors, actions,
  *  persistence, and host fallback all derive from the registry. */
 export function createDefaultRegistry(): ComponentRegistry {
-  return new ComponentRegistry().register({
-    id: "counter",
-    def: Counter,
-    loadWasm: loadCounterWasm,
-    wasmName: "counter.wasm (Rust)",
-  });
+  return new ComponentRegistry()
+    .register({
+      id: "counter",
+      def: Counter,
+      loadWasm: loadCounterWasm,
+      wasmName: "counter.wasm (Rust)",
+    })
+    // No wasm artifacts built for these yet: named ts-fallback host.
+    .register({ id: "todo", def: Todo as never })
+    .register({ id: "notes", def: Notes as never })
+    .register({ id: "timer", def: Timer as never });
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
