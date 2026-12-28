@@ -50,7 +50,7 @@ function fakeReport(entries: CorpusEntry[]): CorpusReport {
 
 describe("megacook8 corpus cases", () => {
   test("new cases present, tagged, source stdout pinned and true", async () => {
-    expect(CORPUS.length).toBe(35);
+    expect(CORPUS.length).toBe(40); // orch-s3 +4 and trans-verify +5 core cases 2026-12-28
     for (const name of NEW_CASES) {
       const c = corpusCase(name);
       expect(c.tags?.length, name).toBeGreaterThan(0);
@@ -228,7 +228,11 @@ describe("megacook8 executing-checker honesty", () => {
       expect(byLang.awk!.checkExecutesCode).toBe(false);
     if (byLang.expect!.checkTool)
       expect(byLang.expect!.checkExecutesCode).toBe(false);
-    expect(byLang.rust!.checkExecutesCode ?? null).toBeNull();
+    // rustc may be installed off-PATH (~/.cargo/bin): then the checker
+    // is present and parse/compile-only (false); absent => null.
+    if (byLang.rust!.checkTool)
+      expect(byLang.rust!.checkExecutesCode).toBe(false);
+    else expect(byLang.rust!.checkExecutesCode ?? null).toBeNull();
   }, 60_000);
 
   test("gawk checker parses without executing BEGIN, still rejects bad syntax", async () => {

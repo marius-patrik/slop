@@ -2,7 +2,7 @@
 // refusal breakdown ranked by leverage, skipped-by-missing-tool,
 // failures, slowest entries.
 //
-// Usage: bun scripts/corpus-report.ts [--json] [--to rust,go]
+// Usage: bun scripts/corpus-report.ts [--json] [--to rust,go] [--core]
 //        [--case add-clamp-sum,fib-classify-interp] [--tag try,class]
 //        [--concurrency 4] [--timeout-ms 30000] [--shard 0/4] [--top 25]
 // Exit: 0 no failures · 3 mismatch/compile-failed/run-failed present
@@ -12,7 +12,7 @@
 // index's side-effect imports; langs/index alone leaves them phantom
 // (spec exists, translator unknown -> 10 fake crash-refusals).
 import "../src/index";
-import { CORPUS, analyzeCorpus, runCorpus } from "../src/corpus";
+import { CORE_TARGETS, CORPUS, analyzeCorpus, runCorpus } from "../src/corpus";
 
 const args = process.argv.slice(2);
 function flag(name: string): string | undefined {
@@ -24,15 +24,18 @@ function flag(name: string): string | undefined {
 }
 function usage(msg: string): never {
   console.error(`corpus-report: ${msg}`);
-  console.error("usage: bun scripts/corpus-report.ts [--json] [--to a,b] [--case a,b] " +
+  console.error("usage: bun scripts/corpus-report.ts [--json] [--to a,b] [--core] [--case a,b] " +
     "[--tag try,class] [--concurrency N] [--timeout-ms N] [--shard i/n] [--top N]");
   process.exit(2);
 }
-const known = new Set(["--json", "--to", "--case", "--tag", "--concurrency", "--timeout-ms", "--shard", "--top"]);
+const known = new Set(["--json", "--to", "--core", "--case", "--tag", "--concurrency", "--timeout-ms", "--shard", "--top"]);
 for (const a of args) if (a.startsWith("--") && !known.has(a)) usage(`unknown flag ${a}`);
 
 const json = args.includes("--json");
-const targets = flag("--to")?.split(",").filter(Boolean);
+// --core: every case against CORE_TARGETS only (dense core signal);
+// explicit --to wins over --core.
+const targets = flag("--to")?.split(",").filter(Boolean)
+  ?? (args.includes("--core") ? CORE_TARGETS : undefined);
 const tags = flag("--tag")?.split(",").filter(Boolean);
 const caseNames = flag("--case")?.split(",").filter(Boolean);
 const cases = caseNames ? CORPUS.filter((c) => caseNames.includes(c.name)) : undefined;

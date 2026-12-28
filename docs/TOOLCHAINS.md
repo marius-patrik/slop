@@ -40,10 +40,18 @@ bun scripts/toolchains.ts --install       # run it (mapped tools only), then
                                           # still-missing is reported, exit 4
 bun scripts/toolchains.ts --check         # exit 4 if anything in scope is missing
 bun scripts/toolchains.ts --lang rust,go --executable --json
+bun scripts/toolchains.ts --core          # CORE_TARGETS only (13 core langs)
+bun scripts/corpus-report.ts --core       # every case x core targets only
 bun scripts/toolchains.ts --force-missing rustc,go   # simulate absence
 ```
 
-One tool per uncheckable language in the plan (first checker with a
+Checkable-but-not-runnable languages (checker present, runner tool
+missing — javac without java, ocamlc without ocaml) are reported
+separately and their runner tools join the install plan: checkable
+alone never differentially verifies anything. Tool resolution probes
+well-known toolchain dirs + `$SLOP_TOOL_DIRS` after `PATH` (see
+docs/VERIFY.md), so `--install` re-inventory finds user-local installs
+too. One tool per uncheckable language in the plan (first checker with a
 mapped package — csharp plans mono-mcs, not csc+mcs+dotnet all three).
 Only tools whose apt/brew package really provides the named binary are
 mapped; the rest are listed manual with a hint (npm/pipx/elan/Xcode…)

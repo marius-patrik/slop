@@ -1,8 +1,13 @@
 // Toolchain detection + install plan for the verify specs.
 //
-//   bun scripts/toolchains.ts [--json] [--lang rust,go] [--executable]
-//                             [--force-missing go,rustc] [--check]
-//                             [--install-plan] [--install]
+//   bun scripts/toolchains.ts [--json] [--lang rust,go] [--core]
+//                             [--executable] [--force-missing go,rustc]
+//                             [--check] [--install-plan] [--install]
+// --core restricts scope to CORE_TARGETS (src/corpus.ts): the 13
+// mainstream languages. Checkable-but-not-runnable languages (checker
+// present, runner tool missing — javac without java, ocamlc without
+// ocaml) are reported and their runner tools join the install plan:
+// checkable alone never differentially verifies anything.
 //
 // Detection is the same inventory verify uses (src/verify.ts): a language
 // is checkable only when a checker binary is really on PATH, runnable
@@ -21,6 +26,7 @@
 // Exit: 0 ok · 2 usage · 4 --check/--install with tools still missing.
 import "../src/index";
 import { toolchainInventory, VERIFIABLE_LANGS } from "../src/verify";
+import { CORE_TARGETS } from "../src/corpus";
 
 /** tool -> [apt package, brew package, manual hint]. null = no package
  *  in that manager (use the hint). Only tools whose package really
@@ -90,11 +96,11 @@ const PACKAGES: Record<string, [string | null, string | null, string?]> = {
 const args = process.argv.slice(2);
 function usage(msg: string): never {
   console.error(`toolchains: ${msg}`);
-  console.error("usage: bun scripts/toolchains.ts [--json] [--lang a,b] [--executable] " +
+  console.error("usage: bun scripts/toolchains.ts [--json] [--lang a,b] [--core] [--executable] " +
     "[--force-missing tool,...] [--check] [--install-plan] [--install]");
   process.exit(2);
 }
-const known = new Set(["--json", "--lang", "--executable", "--force-missing",
+const known = new Set(["--json", "--lang", "--core", "--executable", "--force-missing",
   "--check", "--install-plan", "--install"]);
 for (const a of args) if (a.startsWith("--") && !known.has(a)) usage(`unknown flag ${a}`);
 function flag(name: string): string | undefined {
@@ -105,7 +111,8 @@ function flag(name: string): string | undefined {
   return v;
 }
 const json = args.includes("--json");
-const langs = flag("--lang")?.split(",").filter(Boolean);
+const langs = args.includes("--core") ? CORE_TARGETS
+  : flag("--lang")?.split(",").filter(Boolean);
 if (langs) for (const l of langs)
   if (!VERIFIABLE_LANGS.includes(l)) usage(`unknown language "${l}" (no verify spec)`);
 const forceMissing = flag("--force-missing")?.split(",").filter(Boolean) ?? [];
@@ -139,7 +146,18 @@ function report(inv: ReturnType<typeof inventory>) {
       hint: PACKAGES[tool]?.[2] ?? null,
     }))
     .sort((a, b) => b.unlocks - a.unlocks || a.tool.localeCompare(b.tool));
-  const packages = [...new Set(missing.map((m) => m.package).filter(Boolean))] as string[];
+  // Checkable but not runnable: a checker exists, every runner tool
+  // set has a missing member. Differential verify still skips these,
+  // so the missing runner tools are install-plan items too.
+  const notRunnable = inv
+    .filter((t) => t.executable && t.checkMode !== null && t.runnable === false)
+    .map((t) => ({ lang: t.lang, checkTool: t.checkTool,
+      missingRunnerTools: (t.runnerTools ?? []).filter((r) => !r.path).map((r) => r.name) }));
+  const runnerPackages = [...new Set(notRunnable
+    .flatMap((t) => t.missingRunnerTools)
+    .map((tool) => PACKAGES[tool]?.[pkgIdx]).filter(Boolean))] as string[];
+  const packages = [...new Set([
+    ...missing.map((m) => m.package).filter(Boolean), ...runnerPackages])] as string[];
   const installCommand = packages.length
     ? platform === "apt"
       ? ["sudo", "apt-get", "install", "-y", ...packages.sort()]
@@ -156,6 +174,7 @@ function report(inv: ReturnType<typeof inventory>) {
     differentialPossible: inv.filter(
       (t) => t.executable && t.presetRegistered && t.checkMode && t.runnable).length,
     missingTools: missing,
+    checkableNotRunnable: notRunnable,
     manualTools: missing.filter((m) => !m.package),
     installCommand,
     languages: inv.map((t) => ({
@@ -194,6 +213,10 @@ if (json) {
         (m.package ? `${platform}: ${m.package}` : `manual${m.hint ? ` (${m.hint})` : ""}`) +
         `\t[${m.langs.slice(0, 8).join(", ")}${m.langs.length > 8 ? ", …" : ""}]`);
   } else console.log("no missing checker tools in scope");
+  if (r.checkableNotRunnable.length)
+    console.log("checkable but NOT runnable (runner missing, differential still skips): " +
+      r.checkableNotRunnable.map((t) =>
+        `${t.lang} (checks via ${t.checkTool}, needs ${t.missingRunnerTools.join("/")})`).join(", "));
   if (args.includes("--install-plan") || args.includes("--install")) {
     console.log(r.installCommand
       ? `install plan (${platform}): ${r.installCommand.join(" ")}`

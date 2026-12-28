@@ -111,6 +111,19 @@ export const SHELL_TARGETS: string[] = [
  *  add-and-print case splits them into emits-but-no-toolchain
  *  (skipped, tool named) vs refuses-even-this. Curated list; tests
  *  assert every entry is a registered executable preset. */
+/** Core languages: the mainstream set a differential verdict matters
+ *  most for, and the set CI can realistically install (bun/node/python
+ *  + go/rustc/gcc/g++ here, javac/dotnet/php/ruby/kotlinc/swiftc in
+ *  docs/toolchains-workflow.yml). Core cases target only these, so
+ *  construct coverage (break/continue, early return, …) is dense
+ *  instead of drowning in 183 executable targets; a missing core
+ *  toolchain skips naming the tool, exactly like the full matrix.
+ *  Tests assert every entry is a registered executable preset. */
+export const CORE_TARGETS: string[] = [
+  "typescript", "javascript", "python", "go", "rust", "c", "cpp",
+  "java", "csharp", "php", "ruby", "kotlin", "swift",
+];
+
 export const ESOTERIC_TARGETS: string[] = [
   "brainfuck", "whitespace", "befunge", "lolcode", "chef", "shakespeare",
   "intercal", "malbolge", "piet", "ook", "hq9", "arnoldc", "rockstar",
@@ -851,6 +864,101 @@ for i in range(1, 11):
 print(count)
 `,
   },
+  // ---- core-only cases (CORE_TARGETS) ----
+  // Constructs the full-matrix cases never combine, aimed at the 13
+  // core languages only. Probed 2026-12-28 with bun/node/python3/
+  // gcc/g++/rustc (~/.cargo/bin)/go 1.23.4 (~/.local/go/bin) present:
+  // while-break-continue, abs-max-compose and countdown-sum verified
+  // on every runnable core target; search-early-return and power-loop
+  // verified except go (compile-failed, emitter bug named by the
+  // entry, not hidden). java/csharp/php/ruby/kotlin/swift skip here
+  // naming their missing tool. Shapes deliberately NOT used, probed
+  // broken on runnable core targets the same day: manual list-max
+  // (mismatch ts/js/c/cpp/rust), python gcd while-loop (run-failed
+  // ts/js/c/cpp/rust), string-build loop (compile-failed rust/go).
+  {
+    name: "core-while-break-continue",
+    tags: ["core", "while", "break", "continue"],
+    from: "python",
+    to: CORE_TARGETS,
+    expectedStdout: "25\n11\n",
+    source: `total = 0
+i = 0
+while i < 20:
+    i += 1
+    if i % 2 == 0:
+        continue
+    if i > 9:
+        break
+    total += i
+print(total)
+print(i)
+`,
+  },
+  {
+    name: "core-search-early-return",
+    tags: ["core", "fn", "for-range", "early-return"],
+    from: "python",
+    to: CORE_TARGETS,
+    expectedStdout: "2\n-1\n",
+    source: `def find_first(xs: list[int], threshold: int) -> int:
+    for i in range(0, 5):
+        if xs[i] > threshold:
+            return i
+    return -1
+print(find_first([3, 8, 15, 16, 23], 10))
+print(find_first([3, 8, 15, 16, 23], 99))
+`,
+  },
+  {
+    name: "core-power-loop",
+    tags: ["core", "fn", "for-range"],
+    from: "python",
+    to: CORE_TARGETS,
+    expectedStdout: "1024\n81\n1\n",
+    source: `def power(base: int, exp: int) -> int:
+    result = 1
+    for i in range(0, exp):
+        result *= base
+    return result
+print(power(2, 10))
+print(power(3, 4))
+print(power(5, 0))
+`,
+  },
+  {
+    name: "core-abs-max-compose",
+    tags: ["core", "fn", "compose"],
+    from: "python",
+    to: CORE_TARGETS,
+    expectedStdout: "7\n7\n",
+    source: `def abs_val(n: int) -> int:
+    if n < 0:
+        return -n
+    return n
+def bigger(a: int, b: int) -> int:
+    if a > b:
+        return a
+    return b
+print(abs_val(-7))
+print(bigger(abs_val(-7), 3))
+`,
+  },
+  {
+    name: "core-countdown-sum",
+    tags: ["core", "while"],
+    from: "python",
+    to: CORE_TARGETS,
+    expectedStdout: "15\n0\n",
+    source: `n = 5
+total = 0
+while n > 0:
+    total += n
+    n -= 1
+print(total)
+print(n)
+`,
+  },
 ];
 
 const STATUSES: VerifyStatus[] = [
@@ -1034,7 +1142,7 @@ export type CorpusAnalytics = {
   skippedDetail: Record<
     "check-only-checked" | "check-only-missing-checker" | "missing-tool"
     | "no-entry-point" | "not-applicable" | "no-spec"
-    | "checker-unusable" | "other", number>;
+    | "checker-unusable" | "checker-timeout" | "other", number>;
   failures: { case: string; from: string; to: string; status: VerifyStatus;
     reason: string;
     /** target checker executed the code while checking it — a
@@ -1141,6 +1249,8 @@ function classifySkip(reason: string): keyof CorpusAnalytics["skippedDetail"] {
   if (reason.includes("no entry point")) return "no-entry-point";
   if (reason.includes("no toolchain spec")) return "no-spec";
   if (reason.includes("present but unusable")) return "checker-unusable";
+  if (reason.includes("checker timeout is not a compile verdict"))
+    return "checker-timeout";
   if (/not applicable|cannot parse|not checked|no checker applies/.test(reason))
     return "not-applicable";
   return "other";
@@ -1169,7 +1279,7 @@ export function analyzeCorpus(report: CorpusReport): CorpusAnalytics {
   const skippedDetail: CorpusAnalytics["skippedDetail"] = {
     "check-only-checked": 0, "check-only-missing-checker": 0,
     "missing-tool": 0, "no-entry-point": 0, "not-applicable": 0,
-    "no-spec": 0, "checker-unusable": 0, other: 0,
+    "no-spec": 0, "checker-unusable": 0, "checker-timeout": 0, other: 0,
   };
   const tagTargets = new Map<string, {
     entries: number; tried: Set<string>; verified: Set<string>;
