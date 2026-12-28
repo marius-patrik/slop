@@ -328,6 +328,10 @@ for (const [name, lang] of [
   ["gin", "go"], ["echo", "go"], ["fiber", "go"],
   ["axum", "rust"], ["actix", "rust"], ["rocket", "rust"],
   ["spring", "java"], ["laravel", "php"],
+  ["hono", "typescript"], ["nestjs", "typescript"],
+  ["zod", "typescript"], ["valibot", "typescript"],
+  ["polars", "python"], ["chi", "go"], ["warp", "rust"],
+  ["rails", "ruby"], ["phoenix", "elixir"],
 ] as const) defineFramework({ id: `fw/${name}`, name, lang, imports: {}, calls: {} });
 
 /** Also match the names under a namespace root: React.useState, Vue.ref. */
@@ -412,3 +416,117 @@ definePair("axios", "httpx", { "axios.get": "httpx.get", "axios.post": "httpx.po
   { axios: "httpx" }, { axios: "httpx" });
 definePair("httpx", "axios", { "httpx.get": "axios.get", "httpx.post": "axios.post" },
   { httpx: "axios" }, { httpx: "axios" });
+
+// Hono / NestJS (TS HTTP). Handler models differ and are NOT renamed into
+// equivalence: hono context c.* vs express req/res vs fastify request/reply
+// only map the conventional response call; nest DI/decorators/bootstrap
+// have no express analogue, so Module/Controller/Get stay verbatim and are
+// reported unmapped. Every rename below is a T1 entry for review.
+definePair("hono", "express", {}, { hono: "express" },
+  { Hono: "express", "c.json": "res.json" });
+definePair("express", "hono", {}, { express: "hono" },
+  { express: "Hono", "res.json": "c.json" });
+definePair("hono", "fastify", {}, { hono: "fastify" },
+  { Hono: "fastify", "c.json": "reply.send" });
+definePair("fastify", "hono", {}, { fastify: "hono" },
+  { fastify: "Hono", "reply.send": "c.json" });
+definePair("nestjs", "express", {},
+  { "@nestjs/core": "express", "@nestjs/common": "express" },
+  { NestFactory: "express" });
+definePair("express", "nestjs", {}, { express: "@nestjs/core" },
+  { express: "NestFactory" });
+
+// Zod <-> Valibot (TS validation). Builder names mostly coincide, but
+// composition differs (zod chaining z.string().optional() vs valibot
+// optional(string())) and is not rewritten. The z namespace has no valibot
+// export, so it stays verbatim and is reported unmapped; in reverse the
+// dotted z.* targets cannot rename import specifiers, also reported.
+const zodValibot: AliasMap = {
+  "z.string": "string", "z.number": "number", "z.boolean": "boolean",
+  "z.object": "object", "z.array": "array", "z.enum": "picklist",
+  "z.literal": "literal", "z.optional": "optional", "z.nullable": "nullable",
+  "z.union": "union", "z.record": "record", "z.tuple": "tuple",
+};
+definePair("zod", "valibot", {}, { zod: "valibot" }, zodValibot);
+definePair("valibot", "zod", {}, { valibot: "zod" }, {
+  string: "z.string", number: "z.number", boolean: "z.boolean",
+  object: "z.object", array: "z.array", picklist: "z.enum",
+  literal: "z.literal", optional: "z.optional", nullable: "z.nullable",
+  union: "z.union", record: "z.record", tuple: "z.tuple",
+});
+
+// Polars <-> Pandas (python data). DataFrame/Series/read_* are same-name
+// in both: identity entries declare that, so they are neither renamed nor
+// reported. Lazy/expression APIs (polars LazyFrame/col, pandas to_datetime)
+// have no counterpart here and are reported unmapped when imported.
+const polarsPandasIdentity: AliasMap = {
+  DataFrame: "DataFrame", Series: "Series", read_csv: "read_csv",
+  read_parquet: "read_parquet", read_json: "read_json",
+  read_excel: "read_excel",
+};
+definePair("polars", "pandas", {}, { polars: "pandas" },
+  { polars: "pandas", ...polarsPandasIdentity });
+definePair("pandas", "polars", {}, { pandas: "polars" },
+  { pandas: "polars", ...polarsPandasIdentity });
+
+// Chi (go) <-> Gin/Echo. Chi method names are Title-case (r.Get), gin/echo
+// are upper-case (r.GET/e.GET); the receiver rename r->e follows the
+// existing gin<->echo convention. Plain chi/gin/echo entries rename an
+// explicit import alias (import chi "...") so it follows the package.
+// Middleware packages (chi/v5/middleware) are not in the import map and
+// stay verbatim. gin.Default's bundled Logger/Recovery middleware has no
+// chi equivalent; the rename is T1 for review.
+const chiUpperCalls: Record<string, string> = {
+  "r.Get": "r.GET", "r.Post": "r.POST", "r.Put": "r.PUT",
+  "r.Delete": "r.DELETE", "r.Patch": "r.PATCH", "r.Head": "r.HEAD",
+  "r.Options": "r.OPTIONS",
+};
+const chiEchoCalls: Record<string, string> = {
+  "r.Get": "e.GET", "r.Post": "e.POST", "r.Put": "e.PUT",
+  "r.Delete": "e.DELETE", "r.Patch": "e.PATCH", "r.Head": "e.HEAD",
+  "r.Options": "e.OPTIONS",
+};
+const upperChiCalls: Record<string, string> = {
+  "r.GET": "r.Get", "r.POST": "r.Post", "r.PUT": "r.Put",
+  "r.DELETE": "r.Delete", "r.PATCH": "r.Patch", "r.HEAD": "r.Head",
+  "r.OPTIONS": "r.Options",
+};
+const echoChiCalls: Record<string, string> = {
+  "e.GET": "r.Get", "e.POST": "r.Post", "e.PUT": "r.Put",
+  "e.DELETE": "r.Delete", "e.PATCH": "r.Patch", "e.HEAD": "r.Head",
+  "e.OPTIONS": "r.Options",
+};
+definePair("chi", "gin", chiUpperCalls,
+  { "github.com/go-chi/chi/v5": "github.com/gin-gonic/gin" },
+  { chi: "gin", "chi.NewRouter": "gin.Default" });
+definePair("gin", "chi", upperChiCalls,
+  { "github.com/gin-gonic/gin": "github.com/go-chi/chi/v5" },
+  { gin: "chi", "gin.Default": "chi.NewRouter", "gin.New": "chi.NewRouter" });
+definePair("chi", "echo", chiEchoCalls,
+  { "github.com/go-chi/chi/v5": "github.com/labstack/echo/v4" },
+  { chi: "echo", "chi.NewRouter": "echo.New" });
+definePair("echo", "chi", echoChiCalls,
+  { "github.com/labstack/echo/v4": "github.com/go-chi/chi/v5" },
+  { echo: "chi", "echo.New": "chi.NewRouter" });
+
+// Warp (rust) <-> Axum/Actix. Warp routes are Filter combinators, axum a
+// Router builder, actix an App factory: only the serve entrypoint maps.
+// Filter/Router/App have no counterpart name and are reported unmapped
+// when imported, never silently renamed into a builder they are not.
+definePair("warp", "axum", {}, { warp: "axum" }, { "warp.serve": "axum.serve" });
+definePair("axum", "warp", {}, { axum: "warp" }, { "axum.serve": "warp.serve" });
+definePair("warp", "actix", {}, { warp: "actix_web" },
+  { "warp.serve": "HttpServer.new" });
+definePair("actix", "warp", {}, { actix_web: "warp" },
+  { "HttpServer.new": "warp.serve" });
+
+// Rails (ruby) <-> Phoenix (elixir), cross-language. Phoenix threads conn
+// explicitly, rails controller state is implicit: only the conventional
+// response names map (json<->render, redirect<->redirect_to), arguments
+// are carried verbatim for review. Inheritance (ActionController::Base)
+// and `use Phoenix.Controller` are lowered by the language presets with
+// their own T1 entries; no lifecycle equivalence is claimed.
+definePair("rails", "phoenix", {}, { action_controller: "Phoenix.Controller" },
+  { render: "json", redirect_to: "redirect" });
+definePair("phoenix", "rails", {}, { "Phoenix.Controller": "action_controller" },
+  { json: "render", redirect: "redirect_to" });
