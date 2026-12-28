@@ -118,11 +118,21 @@ function parseInlines(src: string, cfg: InlineCfg): DocInline[] {
       const hit = cfg.special(src, i, parse);
       if (hit) { flush(); out.push(...hit.nodes); i = hit.end; continue; }
     }
+    let matched = false;
+    for (const [open, close] of cfg.math ?? []) {
+      if (!cfg.escape || !open.startsWith(cfg.escape)) continue;
+      if (!src.startsWith(open, i)) continue;
+      const end = src.indexOf(close, i + open.length);
+      if (end <= i + open.length) continue;
+      flush();
+      out.push({ kind: "math", tex: src.slice(i + open.length, end).trim() });
+      i = end + close.length; matched = true; break;
+    }
+    if (matched) continue;
     if (cfg.escape && src[i] === cfg.escape && i + 1 < src.length &&
         !ALNUM.test(src[i + 1]!)) {
       buf += src[i + 1]; i += 2; continue;
     }
-    let matched = false;
     for (const [open, close] of cfg.math ?? []) {
       if (!src.startsWith(open, i)) continue;
       if (open === "$" && (src[i + 1] === " " || src[i + 1] === "$")) continue;
@@ -402,41 +412,89 @@ function splitMeta(blocks: DocBlock[], nativeKeys: string[], c: Ctx):
 const metaString = (meta: Record<string, DocData>, key: string): string | undefined => {
   const v = meta[key];
   if (v === undefined) return undefined;
-  return Array.isArray(v) ? v.map(String).join(", ") : String(v);
+  return Array.isArray(v)
+    ? v.map((x) => x && typeof x === "object" ? JSON.stringify(x) : String(x)).join(", ")
+    : v && typeof v === "object" ? JSON.stringify(v) : String(v);
 };
 
 // ------------------------------------------------------------------ Markdown
 const MD_ESCAPE = /([\\`*_[\]<>~$|])/g;
 const mdEscape = (s: string) => s.replace(MD_ESCAPE, "\\$1");
 
-function mdInlineCfg(losses: Losses): InlineCfg {
+type MdRefs = Map<string, { href: string; title?: string }>;
+const mdRefKey = (label: string) =>
+  label.trim().replace(/\s+/g, " ").toLowerCase();
+
+function mdInlineCfg(losses: Losses, refs: MdRefs = new Map()): InlineCfg {
   return {
     lang: "markdown", losses, escape: "\\",
     strong: ["**", "__"], em: ["*", "_"], strike: ["~~"], code: ["``", "`"],
-    math: [["\\(", "\\)"], ["$", "$"]],
+    math: [["\\(", "\\)"], ["\\[", "\\]"], ["$$", "$$"], ["$", "$"]],
     special(src, pos, parse) {
       const rest = src.slice(pos);
       let m: RegExpExecArray | null;
-      if ((m = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/.exec(rest)))
-        return { nodes: [{ kind: "image", src: m[2]!, alt: m[1]!, title: m[3] }], end: pos + m[0].length };
+      if ((m = /^\*\*\*([\s\S]+?)\*\*\*/.exec(rest)) ||
+          (m = /^___([\s\S]+?)___/.exec(rest)))
+        return { nodes: [{ kind: "strong", children: [
+          { kind: "emphasis", children: parse(m[1]!) }] }],
+          end: pos + m[0].length };
+      if (rest.startsWith("![")) {
+        const b = bracket(src, pos + 1);
+        if (b) {
+          const after = src.slice(b.end);
+          const im = /^\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/.exec(after);
+          if (im) return { nodes: [{ kind: "image", src: im[1]!,
+            alt: b.inner, title: im[2] }], end: b.end + im[0].length };
+          const rm = /^\[([^\]]*)\]/.exec(after);
+          const label = rm ? (rm[1] || b.inner) : b.inner;
+          const ref = refs.get(mdRefKey(label));
+          if (ref) return { nodes: [{ kind: "image", src: ref.href,
+            alt: b.inner, title: ref.title }],
+            end: b.end + (rm ? rm[0].length : 0) };
+          if (rm) {
+            losses.t1("markdown/reference-link",
+              `undefined image reference [${label}] kept as literal text`);
+            return { nodes: [{ kind: "text",
+              text: src.slice(pos, b.end + rm[0].length) }],
+              end: b.end + rm[0].length };
+          }
+        }
+      }
       if ((m = /^\[\^([^\]]+)\]/.exec(rest)))
         return { nodes: [{ kind: "footnoteRef", id: m[1]! }], end: pos + m[0].length };
       if (rest.startsWith("[")) {
         const b = bracket(src, pos);
         if (b && src[b.end] === "(") {
-          const close = src.indexOf(")", b.end);
+          let depth = 0, close = -1;
+          for (let j = b.end; j < src.length; j++) {
+            if (src[j] === "\\") { j++; continue; }
+            if (src[j] === "(") depth++;
+            else if (src[j] === ")") { depth--; if (!depth) { close = j; break; } }
+          }
           if (close > 0) {
             const inside = src.slice(b.end + 1, close).trim();
-            const lm = /^<?([^>\s]+)>?(?:\s+"([^"]*)")?$/.exec(inside);
-            if (lm) return { nodes: [{ kind: "link", href: lm[1]!, title: lm[2],
-              children: parse(b.inner) }], end: close + 1 };
+            const lm = /^<([^>]+)>(?:\s+["'(]([\s\S]*?)["')])?$/.exec(inside) ??
+              /^(\S+)(?:\s+["']([^"']*)["'])?$/.exec(inside);
+            if (lm) return { nodes: [{ kind: "link", href: lm[1]!,
+              title: lm[2], children: parse(b.inner) }], end: close + 1 };
           }
         }
         if (b && src[b.end] === "[") {
-          losses.t1("markdown/reference-link", "reference-style link kept as literal text");
           const b2 = bracket(src, b.end);
+          const label = b2 && b2.inner ? b2.inner : b.inner;
+          const ref = refs.get(mdRefKey(label));
+          if (ref) return { nodes: [{ kind: "link", href: ref.href,
+            title: ref.title, children: parse(b.inner) }],
+            end: b2 ? b2.end : b.end };
+          losses.t1("markdown/reference-link",
+            `undefined reference [${label}] kept as literal text`);
           const end = b2 ? b2.end : b.end;
           return { nodes: [{ kind: "text", text: src.slice(pos, end) }], end };
+        }
+        if (b) {
+          const ref = refs.get(mdRefKey(b.inner));
+          if (ref) return { nodes: [{ kind: "link", href: ref.href,
+            title: ref.title, children: parse(b.inner) }], end: b.end };
         }
       }
       if ((m = /^<((?:https?|ftp):[^>\s]+|[^>\s]+@[^>\s]+)>/.exec(rest)))
@@ -460,7 +518,8 @@ function mdInlineCfg(losses: Losses): InlineCfg {
     },
   };
 }
-const mdInlines = (s: string, losses: Losses) => parseInlines(s, mdInlineCfg(losses));
+const mdInlines = (s: string, losses: Losses, refs: MdRefs = new Map()) =>
+  parseInlines(s, mdInlineCfg(losses, refs));
 
 function splitTableRow(line: string): string[] {
   const cells: string[] = [];
@@ -495,11 +554,24 @@ function liftMarkdown(src: string, losses: Losses): DocBlock[] {
       i = end + 1;
     }
   }
-  blocks.push(...mdBlocks(lines.slice(i), losses));
+  const refs: MdRefs = new Map();
+  let inFence = false;
+  for (const l of lines.slice(i)) {
+    if (/^\s{0,3}(```|~~~)/.test(l)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const rm = /^ {0,3}\[([^\]]+)\]:\s*(<[^>]+>|\S+)(?:\s+["'(]([\s\S]*?)["')])?\s*$/
+      .exec(l);
+    if (rm && !rm[1]!.startsWith("^")) {
+      const key = mdRefKey(rm[1]!);
+      if (!refs.has(key))
+        refs.set(key, { href: rm[2]!.replace(/^<|>$/g, ""), title: rm[3] });
+    }
+  }
+  blocks.push(...mdBlocks(lines.slice(i), losses, refs));
   return blocks;
 }
 
-function mdBlocks(lines: string[], losses: Losses): DocBlock[] {
+function mdBlocks(lines: string[], losses: Losses, refs: MdRefs = new Map()): DocBlock[] {
   const blocks: DocBlock[] = [];
   let i = 0;
   const isBlank = (l: string) => !l.trim();
@@ -532,7 +604,15 @@ function mdBlocks(lines: string[], losses: Losses): DocBlock[] {
     }
     // ATX heading
     if ((m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) {
-      blocks.push({ kind: "heading", level: m[1]!.length, children: mdInlines(m[2]!, losses) });
+      let text = m[2]!;
+      const attrM = /\s*\{([^{}]+)\}\s*$/.exec(text);
+      if (attrM && /^[#.]|\w+=/.test(attrM[1]!.trim())) {
+        losses.t1("markdown/heading-attrs",
+          `heading attributes {${attrM[1]}} dropped`);
+        text = text.slice(0, attrM.index).trim();
+      }
+      blocks.push({ kind: "heading", level: m[1]!.length,
+        children: mdInlines(text, losses, refs) });
       i++; continue;
     }
     // hr
@@ -547,12 +627,15 @@ function mdBlocks(lines: string[], losses: Losses): DocBlock[] {
         body.push(lines[i]!.replace(/^ {4}/, "")); i++;
       }
       while (body.length && !body[body.length - 1]!.trim()) body.pop();
-      blocks.push({ kind: "footnoteDef", id: m[1]!, blocks: mdBlocks(body, losses) });
+      blocks.push({ kind: "footnoteDef", id: m[1]!, blocks: mdBlocks(body, losses, refs) });
       continue;
     }
     // link reference def
-    if (/^\[[^\]]+\]:\s*\S+/.test(line)) {
-      losses.t1("markdown/reference-link", `link reference definition dropped: ${line.trim()}`);
+    if (/^ {0,3}\[[^\]]+\]:\s*\S+/.test(line)) {
+      const lm = /^ {0,3}\[([^\]]+)\]:/.exec(line);
+      if (!lm || !refs.has(mdRefKey(lm[1]!)))
+        losses.t1("markdown/reference-link",
+          `link reference definition dropped: ${line.trim()}`);
       i++; continue;
     }
     // HTML comment / block
@@ -586,13 +669,13 @@ function mdBlocks(lines: string[], losses: Losses): DocBlock[] {
         if (isBlank(lines[i]!) && !(lines[i + 1] && /^\s{0,3}>/.test(lines[i + 1]!))) break;
         body.push(lines[i]!.replace(/^\s{0,3}>\s?/, "")); i++;
       }
-      blocks.push({ kind: "quote", blocks: mdBlocks(body, losses) });
+      blocks.push({ kind: "quote", blocks: mdBlocks(body, losses, refs) });
       continue;
     }
     // table: header row + separator row
     if (line.includes("|") && i + 1 < lines.length &&
         /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1]!) && lines[i + 1]!.includes("-")) {
-      const header = splitTableRow(line).map((c) => mdInlines(c, losses));
+      const header = splitTableRow(line).map((c) => mdInlines(c, losses, refs));
       const align = splitTableRow(lines[i + 1]!).map((c) =>
         c.startsWith(":") && c.endsWith(":") ? "center" as const
         : c.endsWith(":") ? "right" as const
@@ -600,15 +683,27 @@ function mdBlocks(lines: string[], losses: Losses): DocBlock[] {
       i += 2;
       const rows: DocInline[][][] = [];
       while (i < lines.length && lines[i]!.includes("|") && !isBlank(lines[i]!)) {
-        rows.push(splitTableRow(lines[i]!).map((c) => mdInlines(c, losses)));
+        rows.push(splitTableRow(lines[i]!).map((c) => mdInlines(c, losses, refs)));
         i++;
       }
+      const width = header.length;
+      while (align.length < width) align.push(null);
+      let ragged = align.length > width;
+      align.length = width;
+      for (const row of rows) {
+        if (row.length !== width) ragged = true;
+        while (row.length < width) row.push([]);
+        row.length = width;
+      }
+      if (ragged)
+        losses.t1("markdown/table-ragged",
+          "table rows padded/truncated to header width");
       blocks.push({ kind: "table", header, align, rows });
       continue;
     }
     // list
     if (/^\s*([-*+]|\d{1,9}[.)])\s+/.test(line)) {
-      const [list, next] = mdList(lines, i, losses);
+      const [list, next] = mdList(lines, i, losses, refs);
       blocks.push(list); i = next; continue;
     }
     // indented code
@@ -621,12 +716,39 @@ function mdBlocks(lines: string[], losses: Losses): DocBlock[] {
       blocks.push({ kind: "code", text: body.join("\n") });
       continue;
     }
+    // definition list: Term\n: Definition
+    if (i + 1 < lines.length && /^:\s+\S/.test(lines[i + 1]!) &&
+        !/^\s*([-*+]|\d{1,9}[.)])\s+/.test(line)) {
+      const items: DocListItem[] = [];
+      while (i < lines.length && lines[i]!.trim() &&
+             i + 1 < lines.length && /^:\s+\S/.test(lines[i + 1]!)) {
+        const term = lines[i]!.trim();
+        i++;
+        const defs: DocBlock[] = [{ kind: "para", children: [
+          { kind: "strong", children: mdInlines(term, losses, refs) }] }];
+        while (i < lines.length && /^:\s+/.test(lines[i]!)) {
+          const defLines = [lines[i]!.replace(/^:\s+/, "")];
+          i++;
+          while (i < lines.length && /^ {2,}\S/.test(lines[i]!)) {
+            defLines.push(lines[i]!.trim()); i++;
+          }
+          defs.push({ kind: "para",
+            children: mdParaInlines(defLines, losses, refs) });
+        }
+        items.push({ blocks: defs });
+        while (i < lines.length && isBlank(lines[i]!)) i++;
+      }
+      losses.t1("markdown/definition-list",
+        "definition list bridged as list with strong term");
+      blocks.push({ kind: "list", ordered: false, items });
+      continue;
+    }
     // paragraph (setext heading if next line is === / ---)
     const para: string[] = [line.trim()];
     i++;
     if (i < lines.length && /^\s*(=+|-+)\s*$/.test(lines[i]!) && para.length === 1) {
       blocks.push({ kind: "heading", level: lines[i]!.trim().startsWith("=") ? 1 : 2,
-        children: mdInlines(para[0]!, losses) });
+        children: mdInlines(para[0]!, losses, refs) });
       i++; continue;
     }
     while (i < lines.length && !isBlank(lines[i]!) &&
@@ -635,13 +757,13 @@ function mdBlocks(lines: string[], losses: Losses): DocBlock[] {
            !/^\s*([-*+]|\d{1,9}[.)])\s+/.test(lines[i]!)) {
       para.push(lines[i]!.trimEnd()); i++;
     }
-    blocks.push({ kind: "para", children: mdParaInlines(para, losses) });
+    blocks.push({ kind: "para", children: mdParaInlines(para, losses, refs) });
   }
   return blocks;
 }
 
 /** Paragraph lines: hard breaks (trailing \\ or two spaces) become break nodes. */
-function mdParaInlines(paraLines: string[], losses: Losses): DocInline[] {
+function mdParaInlines(paraLines: string[], losses: Losses, refs: MdRefs = new Map()): DocInline[] {
   const segments: { text: string; hardBreak: boolean }[] = [];
   let cur = "";
   for (const l of paraLines) {
@@ -653,12 +775,12 @@ function mdParaInlines(paraLines: string[], losses: Losses): DocInline[] {
   const out: DocInline[] = [];
   segments.forEach((s, idx) => {
     if (idx) out.push({ kind: "break" });
-    out.push(...mdInlines(s.text, losses));
+    out.push(...mdInlines(s.text, losses, refs));
   });
   return normalizeInlines(out);
 }
 
-function mdList(lines: string[], start: number, losses: Losses): [DocBlock, number] {
+function mdList(lines: string[], start: number, losses: Losses, refs: MdRefs = new Map()): [DocBlock, number] {
   const first = /^(\s*)([-*+]|\d{1,9}[.)])\s+/.exec(lines[start]!)!;
   const baseIndent = first[1]!.length;
   const ordered = /\d/.test(first[2]!);
@@ -690,7 +812,7 @@ function mdList(lines: string[], start: number, losses: Losses): [DocBlock, numb
     let checked: boolean | undefined;
     const task = /^\[([ xX])\]\s+(.*)$/.exec(body[0]!);
     if (task) { checked = task[1]!.toLowerCase() === "x"; body[0] = task[2]!; }
-    items.push({ blocks: mdBlocks(body, losses), checked });
+    items.push({ blocks: mdBlocks(body, losses, refs), checked });
     // skip blank lines between items
     let j = i;
     while (j < lines.length && !lines[j]!.trim()) j++;
@@ -903,7 +1025,7 @@ function findTagEnd(src: string, lt: number): number {
 
 const INLINE_TAGS = new Set(["a", "abbr", "b", "br", "cite", "code", "del", "em",
   "i", "img", "input", "kbd", "mark", "q", "s", "samp", "small", "span", "strike",
-  "strong", "sub", "sup", "time", "u", "var", "wbr", "math"]);
+  "strong", "sub", "sup", "time", "u", "var", "wbr", "math", "picture", "source"]);
 const CONTAINER_TAGS = new Set(["html", "body", "main", "article", "section", "div",
   "header", "footer", "nav", "aside", "figure", "figcaption", "details", "summary",
   "address", "hgroup", "search"]);
@@ -937,6 +1059,19 @@ function htmlInlines(nodes: HtmlNode[], losses: Losses, lang: string): DocInline
         out.push({ kind: "image", src: n.attrs["src"] ?? "", alt: n.attrs["alt"] ?? "",
           title: n.attrs["title"] || undefined });
         break;
+      case "picture": {
+        const img = n.children.find((x) => isEl(x) && x.tag === "img") as
+          Extract<HtmlNode, { tag: string }> | undefined;
+        const source = n.children.find((x) => isEl(x) && x.tag === "source") as
+          Extract<HtmlNode, { tag: string }> | undefined;
+        losses.t1(`${lang}/picture`,
+          "<picture> responsive sources bridged as single image");
+        out.push({ kind: "image",
+          src: img?.attrs["src"] ?? source?.attrs["srcset"]?.split(",")[0]?.trim().split(/\s+/)[0] ?? "",
+          alt: img?.attrs["alt"] ?? "", title: img?.attrs["title"] || undefined });
+        break;
+      }
+      case "source": break;
       case "br": out.push({ kind: "break" }); break;
       case "math":
         losses.t1(`${lang}/mathml`, "MathML bridged as TeX text");
@@ -946,9 +1081,16 @@ function htmlInlines(nodes: HtmlNode[], losses: Losses, lang: string): DocInline
       case "time": case "var": case "q": case "u": case "sub": case "sup": {
         const isFootnoteSup = n.tag === "sup" && n.children.some((x) =>
           isEl(x) && x.tag === "a" && x.attrs["class"]?.includes("footnote"));
-        if (!isFootnoteSup && (n.tag === "sub" || n.tag === "sup" || n.tag === "u"))
-          losses.t1(`${lang}/${n.tag}`, `<${n.tag}> flattened to plain text`);
-        out.push(...kids());
+        if (!isFootnoteSup && n.tag !== "span")
+          losses.t1(`${lang}/${n.tag}`,
+            `<${n.tag}> flattened to plain text (no document-IR equivalent)`);
+        if (n.tag === "abbr" && n.attrs["title"])
+          losses.t1(`${lang}/abbr-title`,
+            `abbreviation expansion "${n.attrs["title"]}" dropped`);
+        if (n.tag === "q") {
+          out.push({ kind: "text", text: "\u201c" }, ...kids(),
+            { kind: "text", text: "\u201d" });
+        } else out.push(...kids());
         break;
       }
       case "input": break; // checkbox handled at list level
@@ -1063,16 +1205,24 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
       case "dl": {
         losses.t1(`${lang}/dl`, "definition list bridged as bullet list");
         const items: DocListItem[] = [];
-        let term: DocInline[] | null = null;
+        let terms: DocInline[][] = [];
+        let seenDef = false;
         for (const child of n.children) {
           if (!isEl(child)) continue;
-          if (child.tag === "dt") term = htmlInlines(child.children, losses, lang);
-          else if (child.tag === "dd") {
+          if (child.tag === "dt") {
+            if (seenDef) { terms = []; seenDef = false; }
+            terms.push(htmlInlines(child.children, losses, lang));
+          } else if (child.tag === "dd") {
+            seenDef = true;
+            const termInlines: DocInline[] = [];
+            terms.forEach((t, idx) => {
+              if (idx) termInlines.push({ kind: "text", text: ", " });
+              termInlines.push({ kind: "strong", children: t });
+            });
             items.push({ blocks: [{ kind: "para", children: [
-              ...(term ? [{ kind: "strong" as const, children: term },
-                          { kind: "text" as const, text: ": " }] : []),
+              ...(termInlines.length
+                ? [...termInlines, { kind: "text" as const, text: ": " }] : []),
               ...htmlInlines(child.children, losses, lang)] }] });
-            term = null;
           }
         }
         blocks.push({ kind: "list", ordered: false, items });
@@ -1082,6 +1232,30 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
         let header: DocInline[][] | undefined;
         const rows: DocInline[][][] = [];
         const align: ("left" | "center" | "right" | null)[] = [];
+        const occupied = new Map<number, Set<number>>();
+        let rowIdx = 0;
+        const cellInlines = (cell: Extract<HtmlNode, { tag: string }>): DocInline[] => {
+          const hasBlocks = cell.children.some((x) => isEl(x) &&
+            ["p", "ul", "ol", "div", "blockquote", "pre", "table"].includes(x.tag));
+          if (!hasBlocks) return htmlInlines(cell.children, losses, lang);
+          losses.t1(`${lang}/table-cell-blocks`,
+            "block content in table cell flattened with line breaks");
+          const out: DocInline[] = [];
+          for (const b of htmlBlocks(cell.children, losses, lang)) {
+            if (out.length) out.push({ kind: "break" });
+            if (b.kind === "para" || b.kind === "heading") out.push(...b.children);
+            else if (b.kind === "list")
+              b.items.forEach((item, idx) => {
+                if (idx) out.push({ kind: "break" });
+                const first = item.blocks[0];
+                if (first?.kind === "para") out.push(...first.children);
+                else out.push({ kind: "text", text: blockPlainText(
+                  { kind: "quote", blocks: item.blocks }) });
+              });
+            else out.push({ kind: "text", text: blockPlainText(b) });
+          }
+          return normalizeInlines(out);
+        };
         const walkRows = (nodes2: HtmlNode[], inHead: boolean) => {
           for (const r of nodes2) {
             if (!isEl(r)) continue;
@@ -1093,15 +1267,32 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
             } else if (r.tag === "tr") {
               const cells = r.children.filter((x) => isEl(x) && (x.tag === "td" || x.tag === "th")) as
                 Extract<HtmlNode, { tag: string }>[];
-              cells.forEach((cell, idx) => {
+              const row: DocInline[][] = [];
+              let col = 0;
+              const taken = occupied.get(rowIdx) ?? new Set<number>();
+              for (const cell of cells) {
+                while (taken.has(col)) { row[col] = []; col++; }
+                const colspan = Math.max(1, parseInt(cell.attrs["colspan"] ?? "1", 10) || 1);
+                const rowspan = Math.max(1, parseInt(cell.attrs["rowspan"] ?? "1", 10) || 1);
+                if (colspan > 1 || rowspan > 1)
+                  losses.t1(`${lang}/table-span`,
+                    "colspan/rowspan bridged with empty filler cells");
                 const a = cell.attrs["align"] ??
                   /text-align:\s*(left|center|right)/.exec(cell.attrs["style"] ?? "")?.[1];
-                if (a === "left" || a === "center" || a === "right") align[idx] = a;
-                else if (align[idx] === undefined) align[idx] = null;
-                if (cell.attrs["colspan"] || cell.attrs["rowspan"])
-                  losses.t1(`${lang}/table-span`, "colspan/rowspan not modelled; cell kept once");
-              });
-              const row = cells.map((cell) => htmlInlines(cell.children, losses, lang));
+                if (a === "left" || a === "center" || a === "right") align[col] = a;
+                else if (align[col] === undefined) align[col] = null;
+                row[col] = cellInlines(cell);
+                for (let dc = 1; dc < colspan; dc++) row[col + dc] = [];
+                for (let dr = 1; dr < rowspan; dr++) {
+                  const set = occupied.get(rowIdx + dr) ?? new Set<number>();
+                  for (let dc = 0; dc < colspan; dc++) set.add(col + dc);
+                  occupied.set(rowIdx + dr, set);
+                }
+                col += colspan;
+              }
+              while (taken.has(col)) { row[col] = []; col++; }
+              for (let c2 = 0; c2 < row.length; c2++) row[c2] ??= [];
+              rowIdx++;
               const isHeader = inHead || cells.every((x) => x.tag === "th");
               if (isHeader && !header && !rows.length) header = row;
               else rows.push(row);
@@ -1119,14 +1310,36 @@ function htmlBlocks(nodes: HtmlNode[], losses: Losses, lang: string,
       case "address": case "hgroup": {
         // footnote section emitted by us: <section class="footnotes">
         if (n.attrs["class"]?.includes("footnotes")) {
+          const fnItems: Extract<HtmlNode, { tag: string }>[] = [];
           for (const child of n.children) {
-            if (isEl(child) && child.tag === "p" && child.attrs["id"]?.startsWith("fn-")) {
+            if (isEl(child) && (child.tag === "ol" || child.tag === "ul")) {
+              for (const li of child.children)
+                if (isEl(li) && li.tag === "li") fnItems.push(li);
+            } else if (isEl(child)) fnItems.push(child);
+          }
+          for (const child of fnItems) {
+            const idM = /^fn-?(.+)$/.exec(child.attrs["id"] ?? "");
+            if (idM && (child.tag === "p" || child.tag === "li")) {
               const kids = child.children.filter((x) =>
-                !(isEl(x) && x.tag === "a" && x.attrs["class"]?.includes("footnote-backref")));
-              blocks.push({ kind: "footnoteDef", id: child.attrs["id"].slice(3),
-                blocks: [{ kind: "para", children: htmlInlines(kids, losses, lang) }] });
+                !(isEl(x) && x.tag === "a" &&
+                  (x.attrs["class"]?.includes("footnote-backref") ||
+                   x.attrs["class"]?.includes("footnote-back"))));
+              const innerBlocks = htmlBlocks(kids, losses, lang);
+              blocks.push({ kind: "footnoteDef", id: idM[1]!,
+                blocks: innerBlocks.length ? innerBlocks
+                  : [{ kind: "para",
+                      children: htmlInlines(kids, losses, lang) }] });
             }
           }
+          break;
+        }
+        if (n.tag === "figure" || n.tag === "details")
+          losses.t1(`${lang}/${n.tag}`,
+            `<${n.tag}> flattened to its content blocks`);
+        if (n.tag === "summary") {
+          blocks.push({ kind: "para", children: [
+            { kind: "strong",
+              children: htmlInlines(n.children, losses, lang) }] });
           break;
         }
         const inner = htmlBlocks(n.children, losses, lang, titleAsMeta);
@@ -1216,7 +1429,7 @@ function emitHtmlBlocks(blocks: DocBlock[], c: Ctx, xml: boolean): string[] {
             out.push(`<title>${htmlEscape(String(v))}</title>`); continue;
           }
           out.push(`<meta name="${attrEscape(k)}" content="${attrEscape(
-            Array.isArray(v) ? v.map(String).join(", ") : String(v))}"${xml ? " /" : ""}>`);
+            metaString({ [k]: v }, k) ?? "")}"${xml ? " /" : ""}>`);
         }
         break;
       case "heading": out.push(`<h${Math.min(6, b.level)}>${inl(b.children)}</h${Math.min(6, b.level)}>`); break;
