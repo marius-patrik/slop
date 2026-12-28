@@ -1,7 +1,7 @@
 # Taxonomy — every known format, implemented or not
 
-slop knows **443 formats by name**: 241 implemented presets,
-2 spec-driven presets, 200 registered-but-unimplemented.
+slop knows **445 formats by name**: 245 implemented presets,
+2 spec-driven presets, 198 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -17,6 +17,7 @@ Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 ```sh
 bun src/cli.ts list --all     # full taxonomy + extension conflicts
 bun src/cli.ts translate --from malbolge --to python prog.mal   # T2 refusal, exit 2
+bun src/cli.ts translate --from tla --to python spec.tla   # T2 refusal, exit 2
 ```
 
 Lookup (`lookupTaxonomy`) resolves id, name, or alias (case/spacing/`-`/`_`
@@ -105,6 +106,40 @@ fake translation, so its registry entry names the binary channel it needs.
 | grammar `{name?,rules}` | EBNF, PEG, ANTLR, tree-sitter | seq/alt/opt/rep/term/ref/class expr AST; PEG predicates, ANTLR actions, tree-sitter JS helpers |
 | schema decls (IR struct/enum/alias/fn) | JSON Schema, OpenAPI, AsyncAPI, Avro, Cap'n Proto, FlatBuffers, Parquet schema | same model as GraphQL/Protobuf/Thrift, so all ten cross; operations = fn declarations, fn bodies T2; width/logical types T1 |
 | music `{notes:[{pitch,duration}]}` | ABC, LilyPond, MusicXML | single melodic line, duration in quarter notes; chords/tuplets/multi-voice T2 or T1-dropped chord tones |
+## Template / query / esoteric presets (MEGACOOK track A)
+30 presets: 17 templates, 8 query dialects (GraphQL already existed),
+5 esoteric. Same subset/T1/T2 contract; native-only constructs refuse
+by name (`jinja/block`, `kql/join`, `befunge/conditional`, …).
+**Templates** (`src/langs/templates.ts`): Jinja, Twig, Nunjucks, Liquid,
+Handlebars, Mustache, EJS, ERB, Smarty, Velocity, FreeMarker, Razor,
+Blade, Thymeleaf, Pug, Haml, Slim. A template lifts to one `_render`
+fn building `out` explicitly; escaping is in the IR
+(`out += escapeHtml(x)` = escaped interpolation, bare `out += x` = raw),
+filters lift to calls (`x|upper` → `upper(x)`, `x|length` → `len(x)`),
+ternary/coalesce/range lift to `ifElse`/`coalesce`/`range` calls.
+Subset: text, interpolation, if/elif/else, for (for/else via a
+`len(iter) > 0` guard, T1), set, comments; while/break where the host
+has them. Inheritance/include/block/macro/partial/component and
+context-pushing sections (Handlebars `{{#with}}`) are T2. Liquid,
+Velocity and Smarty do not autoescape, so their plain interpolation
+lifts raw; Mustache is path-only on emit.
+**Query** (`src/langs/query.ts`): Cypher, SPARQL, Gremlin, KQL, PromQL,
+LogQL, MongoDB aggregation (`lang/mongodb-aggregation`, new taxonomy
+entry), Elasticsearch Query DSL (`lang/elasticsearch-dsl`, new entry).
+Shared algebra: source + ordered stages (filter/project/extend/sort/
+limit/offset/aggregate/distinct/unwind/traverse/triple/line-filter/
+parse/range/rate) as a structured `query({...})` call, mirroring SQL's
+`select({...})` — simple tabular queries lift *as* `select({...})`, so
+they cross into SQL, and SQL crosses back into every dialect here.
+Relationship traversal and time-series (selector + range/rate) stages
+refuse T2 into tabular dialects instead of flattening silently.
+**Esoteric** (`src/langs/esoteric.ts`): Brainfuck (explicit tape/ptr
+statements), Whitespace + Befunge-93 + Piet (explicit stack-machine
+statements; Piet is ASCII PPM P3 in/out), Malbolge (explicit VM
+interpreter lift over `malbolgeInit`/`crazy`/`rotr`/`xlat` helpers,
+T1 shim — generating Malbolge from arbitrary IR refuses T2).
+Conditional direction changes, self-modifying put/get, pointer/switch/
+roll and loops in Befunge/Piet refuse T2 by name.
 
 ## What a registered entry needs
 
@@ -157,6 +192,7 @@ Reported, not resolved. `.ext — claimants`:
 - `.xml` — docbook, xml
 
 ## Full registry (443)
+## Full registry (424)
 
 ### language
 
@@ -514,6 +550,8 @@ Reported, not resolved. `.ext — claimants`:
 | t-sql | Transact-SQL | implemented | lang/t-sql | .sql | procedural-sql |
 | xpath | XPath | implemented | lang/xpath | — | xml-path |
 | xquery | XQuery | implemented | lang/xquery | .xq .xquery | xml |
+| mongodb-aggregation | MongoDB Aggregation | implemented | lang/mongodb-aggregation | — | document-pipeline |
+| elasticsearch-dsl | Elasticsearch Query DSL | implemented | lang/elasticsearch-dsl | — | search-dsl |
 
 ### config
 
@@ -723,9 +761,9 @@ each name their specific blocker in the registry `needs` field.
 | kipple | Kipple | registered | — | .kip | stack |
 | lazy-k | Lazy K | implemented | lang/lazy-k | .lazy | combinatory |
 | lolcode | LOLCODE | implemented | lang/lolcode | .lol | imperative |
-| malbolge | Malbolge | registered | — | .mal | self-modifying |
+| malbolge | Malbolge | implemented | lang/malbolge | .mal | self-modifying |
 | ook | Ook! | implemented | lang/ook | .ook | tape |
-| piet | Piet | registered | — | .piet .ppm | 2d-stack |
+| piet | Piet | implemented | lang/piet | .piet .ppm | 2d-stack |
 | pyth | Pyth | registered | — | .pyth | imperative/golfing |
 | rockstar | Rockstar | implemented | lang/rockstar | .rock | imperative |
 | shakespeare | Shakespeare Programming Language | registered | — | .spl | imperative |

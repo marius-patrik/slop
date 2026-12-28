@@ -214,15 +214,15 @@ describe("combinatory languages", () => {
 });
 
 describe("taxonomy: esoteric category", () => {
-  test("17 implemented, 14 registered with specific needs", () => {
+  test("19 implemented, 12 registered with specific needs", () => {
     const eso = listTaxonomy({ category: "esoteric" });
     expect(eso.length).toBe(31);
     const impl = eso.filter((e) => e.status === "implemented");
     const reg = eso.filter((e) => e.status === "registered");
-    expect(impl.length).toBe(17);
+    expect(impl.length).toBe(19);
     expect(reg.map((e) => e.id).sort()).toEqual([
       "abe05", "chef", "emojicode", "grass", "husk", "jelly", "kipple",
-      "malbolge", "piet", "pyth", "shakespeare", "snusp", "trumpscript", "vyxal",
+      "pyth", "shakespeare", "snusp", "trumpscript", "vyxal",
     ]);
     for (const e of impl) expect(getPreset(e.preset!).id).toBe(e.preset!);
     // sharper than the generic esoteric needs text
@@ -238,7 +238,9 @@ describe("taxonomy: esoteric category", () => {
       }
       throw new Error(`${q} should refuse`);
     };
-    expect(needsOf("malbolge")).toMatch(/self-modifying|ternary/);
-    expect(needsOf("piet")).toMatch(/image|bitmap/);
+    // malbolge/piet implemented by megacook A (#30); jelly still registered
+    expect(lookupTaxonomy("malbolge")?.status).toBe("implemented");
+    expect(lookupTaxonomy("piet")?.status).toBe("implemented");
+    expect(needsOf("jelly")).toMatch(/chain|arity/);
   });
 });
