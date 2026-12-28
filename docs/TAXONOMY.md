@@ -4,6 +4,8 @@ slop knows **422 formats by name**: 108 implemented presets,
 2 spec-driven presets, 312 registered-but-unimplemented.
 slop knows **422 formats by name**: 112 implemented presets,
 2 spec-driven presets, 308 registered-but-unimplemented.
+slop knows **422 formats by name**: 131 implemented presets,
+2 spec-driven presets, 289 registered-but-unimplemented.
 Source of truth: `src/taxonomy.ts` (`TAXONOMY`, `lookupTaxonomy`,
 `assertImplemented`, `extensionConflicts`). This file is generated from it;
 `tests/taxonomy.test.ts` fails if the table below and the registry drift.
@@ -80,6 +82,20 @@ Notes: `.gql` stays with GraphQL in the preset registry (ISO GQL is
 aliases `plpgsql`/`plsql`/`tsql`). MongoDB query/MQL, InfluxQL, CQL and
 NRQL are not in the taxonomy at all — adding them is a taxonomy change,
 not part of this slice.
+## Format presets (formats slice)
+
+Forty presets in `src/langs/formats.ts`, same subset/T1/T2 contract, grouped
+by shared core: doc IR (BBCode, Creole, Textile, Wikitext, POD), DocData
+value (JSON5, JSONC, JSON Lines, INI, Java Properties, CSV, TSV, EDN,
+dotenv, EditorConfig, Dockerfile, nginx, systemd unit), build shape
+`{vars, targets:[{name,deps,commands}]}` (Makefile, CMake, Bazel, just),
+decl IR (Avro, JSON Schema, OpenAPI, Cap'n Proto), shell subset
+(Zsh, Nushell, Elvish, xonsh — pipelines/redirection T2), rule/var blocks
+(Less, Sass, Stylus — mixins T2), module-as-fn (Amaranth, SpinalHDL,
+Bluespec — rules/FSM/clocking T2 or T1), definitions (TLA+, Alloy, Why3,
+K Framework — theorems/facts/lemmas/rules/configuration T2). String-valued
+formats (INI family, CSV/TSV, dotenv) report type stringification T1;
+schema fn bodies refuse T2 like GraphQL/Protobuf/Thrift.
 
 ## What a registered entry needs
 
@@ -373,8 +389,8 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | abc-notation | ABC Notation | registered | — | .abc | music |
 | asciidoc | AsciiDoc | implemented | lang/asciidoc | .adoc .asciidoc | document |
-| bbcode | BBCode | registered | — | — | document |
-| creole | Creole | registered | — | .creole | wiki |
+| bbcode | BBCode | implemented | lang/bbcode | — | document |
+| creole | Creole | implemented | lang/creole | .creole | wiki |
 | dita | DITA | registered | — | .dita .ditamap | document |
 | docbook | DocBook | registered | — | .dbk .xml | document |
 | graphviz-dot | Graphviz DOT | registered | — | .gv .dot | graph |
@@ -389,7 +405,7 @@ Reported, not resolved. `.ext — claimants`:
 | musicxml | MusicXML | registered | — | .musicxml .mxl | music |
 | org | Org Mode | implemented | lang/org | .org | document |
 | plantuml | PlantUML | registered | — | .puml .plantuml | diagram |
-| pod | POD | registered | — | .pod | document |
+| pod | POD | implemented | lang/pod | .pod | document |
 | quarto | Quarto | registered | — | .qmd | document |
 | restructuredtext | reStructuredText | implemented | lang/rst | .rst | document |
 | rmarkdown | R Markdown | registered | — | .rmd | document |
@@ -397,9 +413,9 @@ Reported, not resolved. `.ext — claimants`:
 | smil | SMIL | registered | — | .smi .smil | multimedia |
 | svg | SVG | registered | — | .svg | vector-graphics |
 | tex | TeX | registered | — | .tex | document/typesetting |
-| textile | Textile | registered | — | .textile | document |
+| textile | Textile | implemented | lang/textile | .textile | document |
 | typst | Typst | implemented | lang/typst | .typ | document/typesetting |
-| wikitext | Wikitext | registered | — | .wiki .mediawiki | wiki |
+| wikitext | Wikitext | implemented | lang/wikitext | .wiki .mediawiki | wiki |
 | xhtml | XHTML | registered | — | .xhtml | document |
 | xml | XML | implemented | lang/xml | .xml | document/data |
 
@@ -435,20 +451,20 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | bson | BSON | registered | — | .bson | binary-document |
 | cbor | CBOR | registered | — | .cbor | binary |
-| csv | CSV | registered | — | .csv | tabular |
-| edn | EDN | registered | — | .edn | lisp-data |
+| csv | CSV | implemented | lang/csv | .csv | tabular |
+| edn | EDN | implemented | lang/edn | .edn | lisp-data |
 | hjson | HJSON | registered | — | .hjson | document |
-| ini | INI | registered | — | .ini .cfg | key-value |
+| ini | INI | implemented | lang/ini | .ini .cfg | key-value |
 | json | JSON | implemented | lang/json | .json | document |
-| json5 | JSON5 | registered | — | .json5 | document |
-| jsonc | JSONC | registered | — | .jsonc | document |
-| json-lines | JSON Lines | registered | — | .jsonl .ndjson | streaming-document |
+| json5 | JSON5 | implemented | lang/json5 | .json5 | document |
+| jsonc | JSONC | implemented | lang/jsonc | .jsonc | document |
+| json-lines | JSON Lines | implemented | lang/json-lines | .jsonl .ndjson | streaming-document |
 | kdl | KDL | registered | — | .kdl | document |
 | messagepack | MessagePack | registered | — | .msgpack | binary |
-| properties | Java Properties | registered | — | .properties | key-value |
+| properties | Java Properties | implemented | lang/properties | .properties | key-value |
 | ron | RON | registered | — | .ron | document |
 | toml | TOML | implemented | lang/toml | .toml | key-value |
-| tsv | TSV | registered | — | .tsv | tabular |
+| tsv | TSV | implemented | lang/tsv | .tsv | tabular |
 | yaml | YAML | implemented | lang/yaml | .yaml .yml | document |
 
 ### schema
@@ -456,11 +472,11 @@ Reported, not resolved. `.ext — claimants`:
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
 | asn1 | ASN.1 | registered | — | .asn | declarative/serialization |
-| avro | Apache Avro | registered | — | .avsc | declarative/serialization |
-| capnproto | Cap'n Proto | registered | — | .capnp | declarative/serialization |
+| avro | Apache Avro | implemented | lang/avro | .avsc | declarative/serialization |
+| capnproto | Cap'n Proto | implemented | lang/capnproto | .capnp | declarative/serialization |
 | flatbuffers | FlatBuffers | registered | — | .fbs | declarative/serialization |
-| json-schema | JSON Schema | registered | — | — | declarative/validation |
-| openapi | OpenAPI | registered | — | — | declarative/api |
+| json-schema | JSON Schema | implemented | lang/json-schema | — | declarative/validation |
+| openapi | OpenAPI | implemented | lang/openapi | — | declarative/api |
 | relaxng | RELAX NG | registered | — | .rng .rnc | declarative/xml |
 | xml-schema | XML Schema | registered | — | .xsd | declarative/xml |
 
@@ -498,30 +514,30 @@ Reported, not resolved. `.ext — claimants`:
 | cedar | Cedar | registered | — | .cedar | policy |
 | cue | CUE | registered | — | .cue | declarative/constraint |
 | dhall | Dhall | registered | — | .dhall | functional |
-| dockerfile | Dockerfile | registered | — | .dockerfile | container-build |
-| dotenv | dotenv | registered | — | .env | key-value |
-| editorconfig | EditorConfig | registered | — | .editorconfig | key-value |
+| dockerfile | Dockerfile | implemented | lang/dockerfile | .dockerfile | container-build |
+| dotenv | dotenv | implemented | lang/dotenv | .env | key-value |
+| editorconfig | EditorConfig | implemented | lang/editorconfig | .editorconfig | key-value |
 | gitignore | gitignore | registered | — | .gitignore | path-patterns |
 | hcl | HCL / Terraform | registered | — | .tf .hcl | declarative/infrastructure |
 | jsonnet | Jsonnet | registered | — | .jsonnet .libsonnet | functional |
-| nginx-config | nginx Configuration | registered | — | .conf | server |
+| nginx-config | nginx Configuration | implemented | lang/nginx-config | .conf | server |
 | nickel | Nickel | registered | — | .ncl | functional |
 | nix | Nix | implemented | lang/nix | .nix | functional |
 | puppet | Puppet | registered | — | .pp | declarative/automation |
 | rego | Rego | registered | — | .rego | policy |
 | sentinel | Sentinel | registered | — | .sentinel | policy |
 | ssh-config | SSH Config | registered | — | — | key-value |
-| systemd-unit | systemd Unit | registered | — | .service .unit | service |
+| systemd-unit | systemd Unit | implemented | lang/systemd-unit | .service .unit | service |
 
 ### build
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| bazel | Bazel BUILD | registered | — | .bazel .bzl | declarative |
-| cmake | CMake | registered | — | .cmake | imperative |
+| bazel | Bazel BUILD | implemented | lang/bazel | .bazel .bzl | declarative |
+| cmake | CMake | implemented | lang/cmake | .cmake | imperative |
 | gradle | Gradle | registered | — | .gradle | imperative/dsl |
-| just | justfile | registered | — | .just | imperative/recipes |
-| makefile | Makefile | registered | — | .mk | declarative/rules |
+| just | justfile | implemented | lang/just | .just | imperative/recipes |
+| makefile | Makefile | implemented | lang/makefile | .mk | declarative/rules |
 | meson | Meson | registered | — | — | declarative |
 | ninja | Ninja | registered | — | .ninja | declarative/rules |
 | starlark | Starlark | registered | — | .star .bzl | imperative/python-like |
@@ -533,36 +549,36 @@ Reported, not resolved. `.ext — claimants`:
 | awk | AWK | registered | — | .awk | pattern-action |
 | bash | Bash | implemented | lang/bash | .sh .bash | imperative |
 | batch | Batch / cmd.exe | registered | — | .bat .cmd | imperative |
-| elvish | Elvish | registered | — | .elv | imperative/structured |
+| elvish | Elvish | implemented | lang/elvish | .elv | imperative/structured |
 | expect | Expect | registered | — | .exp | automation |
 | fish | fish | implemented | lang/fish | .fish | imperative |
 | ksh | KornShell | registered | — | .ksh | imperative |
-| nushell | Nushell | registered | — | .nu | structured-pipeline |
+| nushell | Nushell | implemented | lang/nushell | .nu | structured-pipeline |
 | oil | Oil / OSH | registered | — | .osh .oil | imperative |
 | posix-shell | POSIX Shell | registered | — | .sh | imperative |
 | powershell | PowerShell | implemented | lang/powershell | .ps1 .psm1 | object-pipeline |
 | sed | sed | registered | — | .sed | stream-editor |
 | tcsh | tcsh | registered | — | .tcsh .csh | imperative |
-| xonsh | xonsh | registered | — | .xsh | imperative/python-like |
-| zsh | Zsh | registered | — | .zsh | imperative |
+| xonsh | xonsh | implemented | lang/xonsh | .xsh | imperative/python-like |
+| zsh | Zsh | implemented | lang/zsh | .zsh | imperative |
 
 ### stylesheet
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
 | css | CSS | implemented | lang/css | .css | declarative/cascade |
-| less | Less | registered | — | .less | declarative/cascade |
+| less | Less | implemented | lang/less | .less | declarative/cascade |
 | postcss | PostCSS | registered | — | .pcss | declarative/cascade |
-| sass | Sass (indented) | registered | — | .sass | declarative/cascade |
+| sass | Sass (indented) | implemented | lang/sass | .sass | declarative/cascade |
 | scss | SCSS | implemented | lang/scss | .scss | declarative/cascade |
-| stylus | Stylus | registered | — | .styl | declarative/cascade |
+| stylus | Stylus | implemented | lang/stylus | .styl | declarative/cascade |
 
 ### hardware
 
 | id | name | status | preset | extensions | paradigm |
 |---|---|---|---|---|---|
-| amaranth | Amaranth HDL | registered | — | — | python-embedded |
-| bluespec | Bluespec SystemVerilog | registered | — | .bsv | rule-based |
+| amaranth | Amaranth HDL | implemented | lang/amaranth | — | python-embedded |
+| bluespec | Bluespec SystemVerilog | implemented | lang/bluespec | .bsv | rule-based |
 | chisel | Chisel | implemented | lang/chisel | — | scala-embedded |
 | gdsii | GDSII | registered | — | .gds | layout |
 | kicad | KiCad Schematic/PCB | registered | — | .kicad_sch .kicad_pcb | eda |
@@ -570,7 +586,7 @@ Reported, not resolved. `.ext — claimants`:
 | liberty | Liberty | registered | — | .lib | eda/timing |
 | sdc | Synopsys Design Constraints | registered | — | .sdc | eda/timing |
 | spice | SPICE | registered | — | .cir .sp | analog-simulation |
-| spinalhdl | SpinalHDL | registered | — | — | scala-embedded |
+| spinalhdl | SpinalHDL | implemented | lang/spinalhdl | — | scala-embedded |
 | systemc | SystemC | registered | — | — | c++-embedded |
 | systemverilog | SystemVerilog | registered | — | .sv .svh | imperative/concurrent |
 | verilog | Verilog | implemented | lang/verilog | .v .sv | imperative/concurrent |
@@ -582,7 +598,7 @@ Reported, not resolved. `.ext — claimants`:
 |---|---|---|---|---|---|
 | acl2 | ACL2 | registered | — | .lisp | theorem-proving/lisp |
 | agda | Agda | implemented | lang/agda | .agda | dependent-types |
-| alloy | Alloy | registered | — | .als | relational-model |
+| alloy | Alloy | implemented | lang/alloy | .als | relational-model |
 | b-method | B Method | registered | — | .mch .imp | refinement |
 | boogie | Boogie | registered | — | .bpl | intermediate-verification |
 | coq | Coq / Rocq | implemented | lang/coq | .v | theorem-proving |
@@ -593,7 +609,7 @@ Reported, not resolved. `.ext — claimants`:
 | hol-light | HOL Light | registered | — | — | theorem-proving |
 | idris | Idris | implemented | lang/idris2 | .idr .idris | dependent-types |
 | isabelle | Isabelle/HOL | implemented | lang/isabelle | .thy | theorem-proving |
-| k-framework | K Framework | registered | — | .k | semantics |
+| k-framework | K Framework | implemented | lang/k-framework | .k | semantics |
 | lambdapi | Lambdapi | registered | — | .lp | lambda-pi |
 | lean | Lean | implemented | lang/lean4 | .lean | theorem-proving |
 | liquid-haskell | Liquid Haskell | registered | — | — | refinement-types |
@@ -603,10 +619,10 @@ Reported, not resolved. `.ext — claimants`:
 | pvs | PVS | registered | — | .pvs | theorem-proving |
 | smv | SMV | registered | — | .smv | model-checking |
 | spark | SPARK | registered | — | .ads .adb | verified-programming |
-| tla | TLA+ | registered | — | .tla | temporal-logic |
+| tla | TLA+ | implemented | lang/tla | .tla | temporal-logic |
 | twelf | Twelf | registered | — | .elf | logical-framework |
 | viper | Viper | registered | — | .vpr | intermediate-verification |
-| why3 | Why3 | registered | — | .why .mlw | verified-programming |
+| why3 | Why3 | implemented | lang/why3 | .why .mlw | verified-programming |
 | z-notation | Z Notation | registered | — | .zed | specification |
 
 ### esoteric
