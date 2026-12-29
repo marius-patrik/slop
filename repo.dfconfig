@@ -10,7 +10,7 @@
     },
     "upstream": {
       "repo": "marius-patrik/DarkFactory",
-      "ref": "5a8689105998a4c8224067e299bf029139d4bd38"
+      "ref": "c477012d39d9fcdbb989c269664bb192dcf1ae3e"
     },
     "board": {
       "global": "Global",

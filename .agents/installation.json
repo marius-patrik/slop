@@ -1,0 +1,15 @@
+{
+  "managedBy": "DarkFactory",
+  "schema": 2,
+  "slug": "marius-patrik/slop",
+  "sourceBranch": "main",
+  "release": {
+    "tag": "v0.292.7",
+    "sha": "c477012d39d9fcdbb989c269664bb192dcf1ae3e",
+    "digest": "417ad7878e964207f94f57024d56de144dcfd13932d2f6b0b798751e20eadf2b"
+  },
+  "fileHashes": {
+    "repo.dfconfig": "976f06e193740b2939d5d03f6c1a1fcdbfc44f62e1fefde22fe49f83e72d0689",
+    ".github/workflows/darkfactory-control.yml": "0872770c34e32b8e09648b039581a8e0b8d6e055fa957352004eb94011166655"
+  }
+}
