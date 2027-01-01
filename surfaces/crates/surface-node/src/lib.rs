@@ -18,8 +18,9 @@ pub use motion::{
     Easing, TransitionSpec,
 };
 pub use resolve::{
-    resolve_style, resolve_tree_counts, resolved_tree, NodeState,
-    ResolvedStyle, SurfaceEnv,
+    css_color, css_length, css_px, eval_css_length, resolve_css_vars,
+    resolve_light_dark, resolve_style, resolve_tree_counts, resolved_tree,
+    split_top, split_ws_top, CssVal, NodeState, ResolvedStyle, SurfaceEnv,
 };
 
 pub type Attrs = BTreeMap<String, serde_json::Value>;
