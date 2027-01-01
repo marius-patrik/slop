@@ -4,7 +4,7 @@
 // hand-written input. Prints JSON: proposals by classification,
 // capabilities, diagnostics-oracle verdicts, hand-written size.
 //
-//   bun scripts/lsp-bootstrap-proof.ts [rust|blood|all]
+//   bun .dev/scripts/lsp-bootstrap-proof.ts [rust|blood|all]
 //
 // Requires: rust-analyzer on PATH (or ~/.cargo/bin), blood installed
 // (~/.blood/bin/blood). Missing server = named skip, exit 2.

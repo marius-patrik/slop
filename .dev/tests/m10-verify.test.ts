@@ -5,7 +5,7 @@
 // - 5 new corpus cases (elif/recursion/dict-update/bool-ops/shells-elif).
 // - V3: target that cannot run (missing toolchain) is inconclusive/
 //   skipped naming the tool, never a counterexample.
-// - scripts/toolchains.ts detection + install plan (dry-run) honesty.
+// - .dev/scripts/toolchains.ts detection + install plan (dry-run) honesty.
 import { describe, expect, test } from "bun:test";
 import "../../packages/kernel/src/index";
 import {
@@ -99,7 +99,7 @@ describe("m10 verify-tiers honesty", () => {
 
 describe("m10 toolchains script", () => {
   async function runScript(args: string[]) {
-    const proc = Bun.spawn(["bun", ".dev/scripts/toolchains.ts", ...args],
+    const proc = Bun.spawn(["bun", ".dev/.dev/scripts/toolchains.ts", ...args],
       { stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([
       new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,

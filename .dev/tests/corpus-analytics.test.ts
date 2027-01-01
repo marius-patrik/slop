@@ -162,7 +162,7 @@ describe("verifyTranslation corpus fixes", () => {
 
 describe("exec timer hygiene", () => {
   test("CLI verify exits promptly after printing (no dangling deadline timer)", async () => {
-    const proc = Bun.spawn(["bun", "src/cli.ts", "verify", "--from", "python", "--to", "kotlin", "-"],
+    const proc = Bun.spawn(["bun", "packages/kernel/src/cli.ts", "verify", "--from", "python", "--to", "kotlin", "-"],
       { stdin: new TextEncoder().encode(PY), stdout: "pipe", stderr: "pipe" });
     const code = await Promise.race([
       proc.exited,

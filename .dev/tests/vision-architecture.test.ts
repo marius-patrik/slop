@@ -12,7 +12,7 @@ test("core never imports a workload", () => {
     expect(src).not.toMatch(/from\s+["'][^"']*(convert|tsx-rune)/);
   }
   for (const f of readdirSync("packages/kernel/src/core")) {
-    const src = readFileSync(`src/core/${f}`, "utf8");
+    const src = readFileSync(`packages/kernel/src/core/${f}`, "utf8");
     expect(src).not.toMatch(/from\s+["'][^"']*(convert|tsx-rune)/);
   }
 });

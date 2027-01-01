@@ -2,7 +2,7 @@
 // refusal breakdown ranked by leverage, skipped-by-missing-tool,
 // failures, slowest entries.
 //
-// Usage: bun scripts/corpus-report.ts [--json] [--to rust,go] [--core]
+// Usage: bun .dev/scripts/corpus-report.ts [--json] [--to rust,go] [--core]
 //        [--case add-clamp-sum,fib-classify-interp] [--tag try,class]
 //        [--concurrency 4] [--timeout-ms 30000] [--shard 0/4] [--top 25]
 // Exit: 0 no failures · 3 mismatch/compile-failed/run-failed present
@@ -49,7 +49,7 @@ function flag(name: string): string | undefined {
 }
 function usage(msg: string): never {
   console.error(`corpus-report: ${msg}`);
-  console.error("usage: bun scripts/corpus-report.ts [--json] [--to a,b] [--core] [--case a,b] " +
+  console.error("usage: bun .dev/scripts/corpus-report.ts [--json] [--to a,b] [--core] [--case a,b] " +
     "[--tag try,class] [--concurrency N] [--timeout-ms N] [--shard i/n] [--top N]");
   process.exit(2);
 }

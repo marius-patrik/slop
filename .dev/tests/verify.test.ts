@@ -411,7 +411,7 @@ describe("corpus runner", () => {
 describe("cli verify/corpus", () => {
   const root = join(import.meta.dir, "..", "..");
   async function cli(args: string[], stdin = "") {
-    const p = Bun.spawn(["bun", "src/cli.ts", ...args],
+    const p = Bun.spawn(["bun", "packages/kernel/src/cli.ts", ...args],
       { cwd: root, stdin: new TextEncoder().encode(stdin),
         stdout: "pipe", stderr: "pipe" });
     const [out, err, code] = await Promise.all([

@@ -16,7 +16,7 @@ export async function runConvertCli(args: {
   json?: boolean;
 }): Promise<number> {
   if (!args.appPath) {
-    console.error("slop: convert needs an app path: bun src/cli.ts convert <app-path> --out <dir> [--dry-run]");
+    console.error("slop: convert needs an app path: bun packages/kernel/src/cli.ts convert <app-path> --out <dir> [--dry-run]");
     return 1;
   }
   try {

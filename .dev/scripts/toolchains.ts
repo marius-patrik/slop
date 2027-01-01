@@ -1,6 +1,6 @@
 // Toolchain detection + install plan for the verify specs.
 //
-//   bun scripts/toolchains.ts [--json] [--lang rust,go] [--core]
+//   bun .dev/.dev/scripts/toolchains.ts [--json] [--lang rust,go] [--core]
 //                             [--executable] [--force-missing go,rustc]
 //                             [--check] [--install-plan] [--install]
 // --core restricts scope to CORE_TARGETS (src/corpus.ts): the 13
@@ -96,7 +96,7 @@ const PACKAGES: Record<string, [string | null, string | null, string?]> = {
 const args = process.argv.slice(2);
 function usage(msg: string): never {
   console.error(`toolchains: ${msg}`);
-  console.error("usage: bun scripts/toolchains.ts [--json] [--lang a,b] [--core] [--executable] " +
+  console.error("usage: bun .dev/.dev/scripts/toolchains.ts [--json] [--lang a,b] [--core] [--executable] " +
     "[--force-missing tool,...] [--check] [--install-plan] [--install]");
   process.exit(2);
 }

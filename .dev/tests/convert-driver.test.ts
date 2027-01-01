@@ -173,7 +173,7 @@ describe("convert driver", () => {
 
   test("CLI: convert fixture exits 2 with named losses, summary readable", () => {
     const out = join(root, "cli-out");
-    const r = spawnSync("bun", ["src/cli.ts", "convert", app, "--out", out],
+    const r = spawnSync("bun", ["packages/kernel/src/cli.ts", "convert", app, "--out", out],
       { cwd: join(import.meta.dir, "..", ".."), encoding: "utf8", timeout: 60_000 });
     expect(r.status).toBe(2);
     expect(r.stdout).toContain("converted fixture-app");
@@ -184,7 +184,7 @@ describe("convert driver", () => {
   }, 60_000);
 
   test("CLI: convert --dry-run exits 0 and writes nothing", () => {
-    const r = spawnSync("bun", ["src/cli.ts", "convert", app, "--dry-run"],
+    const r = spawnSync("bun", ["packages/kernel/src/cli.ts", "convert", app, "--dry-run"],
       { cwd: join(import.meta.dir, "..", ".."), encoding: "utf8", timeout: 60_000 });
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("dry-run");

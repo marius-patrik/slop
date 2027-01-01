@@ -1,6 +1,6 @@
 // Example: the TypeScript side of examples/add.py (same functions, other preset).
-//   bun src/cli.ts translate --to python examples/add.ts --report
-//   bun src/cli.ts translate --from ts --to python - < examples/add.ts
+//   bun packages/kernel/src/cli.ts translate --to python .dev/examples/add.ts --report
+//   bun packages/kernel/src/cli.ts translate --from ts --to python - < .dev/examples/add.ts
 
 export function add(a: number, b: number): number {
   return a + b;

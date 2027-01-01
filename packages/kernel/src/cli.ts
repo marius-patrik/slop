@@ -1,31 +1,31 @@
 #!/usr/bin/env bun
 // slop CLI — translate languages/frameworks via presets + IR.
 //
-//   bun src/cli.ts translate --from ts --to python file.ts [--allow-lossy] [--report]
-//   bun src/cli.ts translate --to python file.ts        # --from inferred from extension
-//   bun src/cli.ts translate --from ts --to python -    # read stdin
-//   bun src/cli.ts translate --to rust ./myproject --out ./myproject-rs
-//   bun src/cli.ts translate --to go app.zip --out app-go.zip
-//   bun src/cli.ts translate --to python owner/repo --out ./repo-py [--ref main]
-//   bun src/cli.ts framework --from express --to fastify file.ts [--allow-lossy] [--report]
-//   bun src/cli.ts list [--all]                         # languages + frameworks + pairs; --all adds full taxonomy
-//   bun src/cli.ts verify --from python --to rust file.py [--compile-only] [--input text] [--json]
-//   bun src/cli.ts corpus [--to rust,go] [--compile-only] [--fail-on-skip] [--json]
-//   bun src/cli.ts presets [ref] [--json]               # preset-registry packages
-//   bun src/cli.ts lsp-bootstrap harvest.json [--out draft.json] [--json]
-//   bun src/cli.ts stitch app.json [--allow-lossy] [--manifest] [--json]
-//   bun src/cli.ts stitch --capabilities [--json]
-//   bun src/cli.ts loss report.json [more.json...] [--compose] [--explain]
+//   bun packages/kernel/src/cli.ts translate --from ts --to python file.ts [--allow-lossy] [--report]
+//   bun packages/kernel/src/cli.ts translate --to python file.ts        # --from inferred from extension
+//   bun packages/kernel/src/cli.ts translate --from ts --to python -    # read stdin
+//   bun packages/kernel/src/cli.ts translate --to rust ./myproject --out ./myproject-rs
+//   bun packages/kernel/src/cli.ts translate --to go app.zip --out app-go.zip
+//   bun packages/kernel/src/cli.ts translate --to python owner/repo --out ./repo-py [--ref main]
+//   bun packages/kernel/src/cli.ts framework --from express --to fastify file.ts [--allow-lossy] [--report]
+//   bun packages/kernel/src/cli.ts list [--all]                         # languages + frameworks + pairs; --all adds full taxonomy
+//   bun packages/kernel/src/cli.ts verify --from python --to rust file.py [--compile-only] [--input text] [--json]
+//   bun packages/kernel/src/cli.ts corpus [--to rust,go] [--compile-only] [--fail-on-skip] [--json]
+//   bun packages/kernel/src/cli.ts presets [ref] [--json]               # preset-registry packages
+//   bun packages/kernel/src/cli.ts lsp-bootstrap harvest.json [--out draft.json] [--json]
+//   bun packages/kernel/src/cli.ts stitch app.json [--allow-lossy] [--manifest] [--json]
+//   bun packages/kernel/src/cli.ts stitch --capabilities [--json]
+//   bun packages/kernel/src/cli.ts loss report.json [more.json...] [--compose] [--explain]
 //                  [--budget-max-tier T1] [--budget-max-entries N] [--json]
-//   bun src/cli.ts verify-tiers --from python --to rust file.py [--up-to V2] [--json]
-//   bun src/cli.ts eject <dir> --out <dir> [--name n] [--kind app|library] [--force]
-//   bun src/cli.ts eject --check <dir> [--json]
-//   bun src/cli.ts params manifest.json [--src <dir>] [--json]
-//   bun src/cli.ts schema-hash value.json [--version 1.0.0] [--expect-hash <hex>]
-//   bun src/cli.ts incremental --to rust <dir> --out <dir> [--cache cache.json]
-//   bun src/cli.ts file --to python [--from ts] file.ts [--out file.py] [--json]
-//   bun src/cli.ts tsx-rune Component.tsx [--out component.rs] [--ir] [--report]
-//   bun src/cli.ts convert <app-path> --out <dir> [--dry-run] [--force] [--json]
+//   bun packages/kernel/src/cli.ts verify-tiers --from python --to rust file.py [--up-to V2] [--json]
+//   bun packages/kernel/src/cli.ts eject <dir> --out <dir> [--name n] [--kind app|library] [--force]
+//   bun packages/kernel/src/cli.ts eject --check <dir> [--json]
+//   bun packages/kernel/src/cli.ts params manifest.json [--src <dir>] [--json]
+//   bun packages/kernel/src/cli.ts schema-hash value.json [--version 1.0.0] [--expect-hash <hex>]
+//   bun packages/kernel/src/cli.ts incremental --to rust <dir> --out <dir> [--cache cache.json]
+//   bun packages/kernel/src/cli.ts file --to python [--from ts] file.ts [--out file.py] [--json]
+//   bun packages/kernel/src/cli.ts tsx-rune Component.tsx [--out component.rs] [--ir] [--report]
+//   bun packages/kernel/src/cli.ts convert <app-path> --out <dir> [--dry-run] [--force] [--json]
 //
 // Contract: translated code -> stdout. Loss report JSON -> stderr, only with
 // --report, except on refusal where the report always goes to stderr.
@@ -85,35 +85,35 @@ const USAGE = `slop — translate any language/framework/lib to any other via pr
 T0 exact · T1 bridged (reported) · T2 refused (never silent)
 
 Usage:
-  bun src/cli.ts translate --from <lang> --to <lang> <file|-> [--allow-lossy] [--report]
-  bun src/cli.ts translate --to <lang> <dir|app.zip|owner/repo|github-url> [--out <dir|out.zip>]
-  bun src/cli.ts framework --from <fw>   --to <fw>   <file|-> [--allow-lossy] [--report]
-  bun src/cli.ts verify    --from <lang> --to <lang> <file|-> [--compile-only] [--input <text>] [--json]
-  bun src/cli.ts corpus    [--to <lang,lang,...>] [--compile-only] [--fail-on-skip] [--json]
-  bun src/cli.ts list [--all]
-  bun src/cli.ts presets [ref] [--json]
-  bun src/cli.ts lsp-bootstrap <harvest.json|-> [--out <draft.json>] [--json]
-  bun src/cli.ts stitch <app.json|-> [--allow-lossy] [--manifest] [--json]
-  bun src/cli.ts stitch --capabilities [--json]
-  bun src/cli.ts loss <report.json|-> [more.json...] [--compose] [--explain]
+  bun packages/kernel/src/cli.ts translate --from <lang> --to <lang> <file|-> [--allow-lossy] [--report]
+  bun packages/kernel/src/cli.ts translate --to <lang> <dir|app.zip|owner/repo|github-url> [--out <dir|out.zip>]
+  bun packages/kernel/src/cli.ts framework --from <fw>   --to <fw>   <file|-> [--allow-lossy] [--report]
+  bun packages/kernel/src/cli.ts verify    --from <lang> --to <lang> <file|-> [--compile-only] [--input <text>] [--json]
+  bun packages/kernel/src/cli.ts corpus    [--to <lang,lang,...>] [--compile-only] [--fail-on-skip] [--json]
+  bun packages/kernel/src/cli.ts list [--all]
+  bun packages/kernel/src/cli.ts presets [ref] [--json]
+  bun packages/kernel/src/cli.ts lsp-bootstrap <harvest.json|-> [--out <draft.json>] [--json]
+  bun packages/kernel/src/cli.ts stitch <app.json|-> [--allow-lossy] [--manifest] [--json]
+  bun packages/kernel/src/cli.ts stitch --capabilities [--json]
+  bun packages/kernel/src/cli.ts loss <report.json|-> [more.json...] [--compose] [--explain]
                       [--budget-max-tier <T0|T1|T2>] [--budget-max-entries <n>] [--json]
-  bun src/cli.ts verify-tiers --from <lang> --to <lang> <file|-> [--up-to <V0..V4>]
+  bun packages/kernel/src/cli.ts verify-tiers --from <lang> --to <lang> <file|-> [--up-to <V0..V4>]
                       [--input <text>] [--allow-lossy] [--json]
-  bun src/cli.ts eject <dir> --out <dir> [--name <n>] [--kind app|library]
+  bun packages/kernel/src/cli.ts eject <dir> --out <dir> [--name <n>] [--kind app|library]
                       [--runtime bun|node] [--force] [--json]
-  bun src/cli.ts eject --check <dir> [--json]
-  bun src/cli.ts params <manifest.json|-> [--src <dir>] [--json]
-  bun src/cli.ts schema-hash <value.json|-> [--version <x.y.z>] [--expect-hash <hex>]
-  bun src/cli.ts incremental --to <lang> <dir> --out <dir>
+  bun packages/kernel/src/cli.ts eject --check <dir> [--json]
+  bun packages/kernel/src/cli.ts params <manifest.json|-> [--src <dir>] [--json]
+  bun packages/kernel/src/cli.ts schema-hash <value.json|-> [--version <x.y.z>] [--expect-hash <hex>]
+  bun packages/kernel/src/cli.ts incremental --to <lang> <dir> --out <dir>
                       [--cache <cache.json>] [--mode interpret-dev|compile-release]
                       [--allow-lossy] [--json]
-  bun src/cli.ts file --to <lang> [--from <lang>] <file> [--out <path>]
+  bun packages/kernel/src/cli.ts file --to <lang> [--from <lang>] <file> [--out <path>]
                       [--allow-lossy] [--report] [--json]
-  bun src/cli.ts tsx-rune <file.tsx|-> [--out <file.rs>] [--ir]
+  bun packages/kernel/src/cli.ts tsx-rune <file.tsx|-> [--out <file.rs>] [--ir]
                       [--allow-lossy] [--report]
-  bun src/cli.ts convert <app-path> --out <dir> [--force] [--json]
-  bun src/cli.ts convert <app-path> --dry-run
-  bun src/cli.ts --help
+  bun packages/kernel/src/cli.ts convert <app-path> --out <dir> [--force] [--json]
+  bun packages/kernel/src/cli.ts convert <app-path> --dry-run
+  bun packages/kernel/src/cli.ts --help
 
 Options:
   --from <name>   source language/framework (name, id, or extension).
