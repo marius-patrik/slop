@@ -29,6 +29,7 @@ pub struct SurfaceEnv {
     pub container_width_px: Option<f32>,
     pub reduced_motion: bool,
     pub pointer_coarse: bool,
+    pub rtl: bool,
 }
 
 impl Default for SurfaceEnv {
@@ -39,6 +40,7 @@ impl Default for SurfaceEnv {
             container_width_px: None,
             reduced_motion: false,
             pointer_coarse: false,
+            rtl: false,
         }
     }
 }
@@ -46,7 +48,7 @@ impl Default for SurfaceEnv {
 /// Interaction/structural state of one node at render time. Surfaces fill
 /// hover/focus/active from their input state; disabled/checked/open and
 /// data/aria matching derive from node attrs inside the resolver.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodeState {
     pub hover: bool,
     pub focus: bool,
@@ -62,6 +64,10 @@ pub struct NodeState {
     pub peer_hover: bool,
     pub peer_focus: bool,
     pub peer_checked: bool,
+    pub focus_within: bool,
+    /// Data attributes of ancestors, for group-data-[k=v] variants.
+    /// Filled by resolved_tree; nearest ancestor wins.
+    pub ancestor_data: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,8 +151,12 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
         "focus" => return if st.focus { Seg::Match(41) } else { Seg::NoMatch },
         "focus-visible" => return if st.focus_visible || st.focus {
             Seg::Match(42) } else { Seg::NoMatch },
-        "focus-within" => return Seg::Unknown(
-            "focus-within needs descendant focus state".into()),
+        "focus-within" => return if st.focus_within || st.focus {
+            Seg::Match(41) } else { Seg::NoMatch },
+        "rtl" => return if env.rtl { Seg::Match(15) } else { Seg::NoMatch },
+        "ltr" => return if env.rtl { Seg::NoMatch } else { Seg::Match(15) },
+        // @starting-style: entry-transition start state, inactive at rest.
+        "starting" => return Seg::NoMatch,
         "active" => return if st.active { Seg::Match(43) } else { Seg::NoMatch },
         "disabled" => return if disabled { Seg::Match(44) } else { Seg::NoMatch },
         "enabled" => return if disabled { Seg::NoMatch } else { Seg::Match(44) },
@@ -221,7 +231,10 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
         }
     }
     // Container variants: @md, @max-md, @min-[400px], @[400px]
-    if let Some(rest) = seg.strip_prefix('@') {
+    if let Some(rest0) = seg.strip_prefix('@') {
+        // Named container suffix (@md/sidebar) selects the container;
+        // env carries one container width, so the name is stripped.
+        let rest = rest0.split('/').next().unwrap_or(rest0);
         let width = match env.container_width_px {
             Some(w) => w,
             None => return Seg::Unknown(
@@ -251,6 +264,15 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
                 None => Seg::Unknown(format!("unparseable container size '{seg}'")),
             };
         }
+        // Arbitrary container size: @[26rem] = min-width 26rem.
+        if let Some(inner) = rest.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']')) {
+            return match parse_len_px(inner) {
+                Some(px) => if width >= px {
+                    Seg::Match(11) } else { Seg::NoMatch },
+                None => Seg::Unknown(format!("unparseable container size '{seg}'")),
+            };
+        }
         return Seg::Unknown(format!("unknown container variant '{seg}'"));
     }
     // Arbitrary min/max width: min-[400px], max-[400px]
@@ -266,6 +288,63 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
                 None => Seg::Unknown(format!("unparseable breakpoint '{seg}'")),
             };
         }
+    }
+    // Named group/peer: group-hover/message, peer-focus/input — the name
+    // selects which ancestor/sibling; state flags are per-surface, so the
+    // name is stripped and the base segment evaluated.
+    if (seg.starts_with("group-") || seg.starts_with("peer-"))
+        && seg.contains('/') {
+        let base = seg.split('/').next().unwrap();
+        return segment(base, node, env, st);
+    }
+    // group-data-[collapsible=icon] / group-not-data-[mounted]:
+    // ancestor data attributes (filled by resolved_tree).
+    for (prefix, neg) in [("group-data-[", false), ("group-not-data-[", true)] {
+        if let Some(inner) = seg.strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(']')) {
+            let hit = match inner.split_once('=') {
+                Some((k, v)) => st.ancestor_data
+                    .get(&format!("data-{k}")).map(|x| x == v).unwrap_or(false),
+                None => st.ancestor_data.contains_key(&format!("data-{inner}")),
+            };
+            return if hit != neg { Seg::Match(30) } else { Seg::NoMatch };
+        }
+    }
+    if seg == "group-open" || seg == "group-expanded" {
+        let hit = st.ancestor_data.get("data-state")
+            .map(|v| v == "open").unwrap_or(false)
+            || st.ancestor_data.contains_key("data-open");
+        return if hit { Seg::Match(30) } else { Seg::NoMatch };
+    }
+    // Arbitrary media: [@media(pointer:coarse)],
+    // [@media(hover:hover)_and_(pointer:fine)]
+    if let Some(inner) = seg.strip_prefix("[@media(")
+        .and_then(|s| s.strip_suffix(")]")) {
+        let mut verdict = Seg::Match(15);
+        for cond in inner.split("_and_") {
+            let cond = cond.trim_matches(|c| c == '(' || c == ')');
+            let m = match cond {
+                "pointer:coarse" => Some(env.pointer_coarse),
+                "pointer:fine" => Some(!env.pointer_coarse),
+                "hover:hover" => Some(!env.pointer_coarse),
+                "hover:none" => Some(env.pointer_coarse),
+                "prefers-reduced-motion:reduce" => Some(env.reduced_motion),
+                "prefers-reduced-motion:no-preference" => Some(!env.reduced_motion),
+                "prefers-color-scheme:dark" => Some(env.dark),
+                "prefers-color-scheme:light" => Some(!env.dark),
+                _ => None,
+            };
+            match m {
+                Some(true) => {}
+                Some(false) => { verdict = Seg::NoMatch; break; }
+                None => {
+                    verdict = Seg::Unknown(format!(
+                        "arbitrary media condition '{cond}' not evaluated"));
+                    break;
+                }
+            }
+        }
+        return verdict;
     }
     // data-[state=open] / data-[disabled] / data-open (presence shorthand)
     if let Some(inner) = seg.strip_prefix("data-[")
@@ -402,6 +481,56 @@ fn apply_extra(style: &mut Style) -> (Vec<String>, Vec<(String, String)>) {
                         format!("clip '{v}' not mapped to a surface clip")));
                 }
             }
+            "margin-inline-start" | "margin-left" | "margin-inline-end"
+            | "margin-right" | "margin-top" | "margin-bottom"
+            | "margin-block-start" | "margin-block-end" => {
+                match parse_len_px(v) {
+                    Some(px) => {
+                        let m = style.margin.get_or_insert_with(Default::default);
+                        match prop.as_str() {
+                            "margin-inline-start" | "margin-left"
+                            | "margin-block-start" if prop.contains("block") => m.top = px,
+                            "margin-inline-start" | "margin-left" => m.left = px,
+                            "margin-inline-end" | "margin-right" => m.right = px,
+                            "margin-top" => m.top = px,
+                            _ => m.bottom = px,
+                        }
+                        applied.push(prop.clone());
+                    }
+                    None => dropped.push((prop.clone(),
+                        format!("unparseable margin '{v}'"))),
+                }
+            }
+            "border-radius" => {
+                match parse_len_px(v.split_whitespace().next().unwrap_or(v)) {
+                    Some(px) => {
+                        style.border_radius = Some(px);
+                        applied.push(prop.clone());
+                    }
+                    None => dropped.push((prop.clone(),
+                        format!("unparseable border-radius '{v}'"))),
+                }
+            }
+            "outline-color" | "outline-width" | "outline-style"
+            | "outline-offset" => {
+                // Compose into the typed outline string surfaces carry.
+                let cur = style.outline.take().unwrap_or_default();
+                style.outline = Some(format!("{cur} {v}").trim().to_string());
+                applied.push(prop.clone());
+            }
+            "scale" | "rotate" | "translate" => {
+                let fn_name = prop.as_str();
+                let args = v.replace(' ', ", ");
+                let cur = style.transform.take().unwrap_or_default();
+                style.transform = Some(
+                    format!("{cur} {fn_name}({args})").trim().to_string());
+                applied.push(prop.clone());
+            }
+            "-webkit-tap-highlight-color" | "-webkit-text-size-adjust"
+            | "font-synthesis" | "text-rendering" | "-webkit-font-smoothing"
+            | "-moz-osx-font-smoothing" => {
+                applied.push(prop.clone());
+            }
             // Rendering hints / rest-state no-ops: applying them changes
             // nothing visually, which is the correct application.
             "will-change" | "contain" | "content-visibility"
@@ -425,8 +554,14 @@ fn apply_extra(style: &mut Style) -> (Vec<String>, Vec<(String, String)>) {
             p if p.starts_with("--") => {
                 // Consumed below if referenced by transform; otherwise a
                 // custom property with no consumer in the resolved style.
-                let referenced = style.transform.as_deref()
-                    .map(|t| t.contains(&format!("var({p}"))).unwrap_or(false);
+                let needle = format!("var({p}");
+                let referenced = [style.transform.as_deref(),
+                        style.shadow.as_deref(),
+                        style.background_image.as_deref(),
+                        style.outline.as_deref()]
+                    .into_iter().flatten()
+                    .any(|t| t.contains(&needle))
+                    || extra.values().any(|v| v.contains(&needle));
                 if referenced {
                     applied.push(prop.clone());
                 } else {
@@ -530,8 +665,8 @@ pub fn resolved_tree(
         let segs = segments(key);
         let last = segs.last()?;
         let (direct_only, icon_only, not_size_class) = match last.as_str() {
-            "[&>*]" | "*" => (true, false, false),
-            "[&_svg]" => (false, true, false),
+            "[&>*]" | "*" | "[&_*]" | "**" => (true, false, false),
+            "[&_svg]" | "[&>svg]" => (last.starts_with("[&>"), true, false),
             "[&_svg:not([class*='size-'])]" => (false, true, true),
             _ => return None,
         };
@@ -549,10 +684,14 @@ pub fn resolved_tree(
         state_for: &dyn Fn(&[usize], &Node) -> NodeState,
         accounting: &mut Vec<(Vec<usize>, Vec<String>, Vec<(String, String)>)>,
         inherited_desc: &[DescLayer],
+        ancestor_data: &std::collections::BTreeMap<String, String>,
     ) -> Node {
         let mut st = state_for(path, n);
         if st.sibling_index.is_none() { st.sibling_index = sibling.0; }
         if st.sibling_count.is_none() { st.sibling_count = sibling.1; }
+        if st.ancestor_data.is_empty() {
+            st.ancestor_data = ancestor_data.clone();
+        }
         let mut r = resolve_style(n, env, &st);
         // Descendant layers carried by this node: not dropped here, they
         // apply (or not) on descendants below.
@@ -585,8 +724,19 @@ pub fn resolved_tree(
         child_desc.extend(own_desc);
         out.children = n.children.iter().enumerate().map(|(i, c)| {
             path.push(i);
+            let mut child_data = ancestor_data.clone();
+            for (k, v) in &n.attrs {
+                if k.starts_with("data-") {
+                    let val = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Bool(b) => b.to_string(),
+                        _ => String::new(),
+                    };
+                    child_data.insert(k.clone(), val);
+                }
+            }
             let child = walk(c, env, path, (Some(i), Some(count)),
-                state_for, accounting, &child_desc);
+                state_for, accounting, &child_desc, &child_data);
             path.pop();
             child
         }).collect();
@@ -594,7 +744,8 @@ pub fn resolved_tree(
     }
     let mut accounting = Vec::new();
     let tree = walk(root, env, &mut Vec::new(), (None, None),
-        state_for, &mut accounting, &[]);
+        state_for, &mut accounting, &[],
+        &std::collections::BTreeMap::new());
     (tree, accounting)
 }
 
