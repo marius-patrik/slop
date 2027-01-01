@@ -1,4 +1,4 @@
-// Driver-local mirror of the slop.convert/1 contract in docs/ONE-CONVERSION.md.
+// Driver-local mirror of the slop.convert/1 contract in .agents/PRD.md §8.
 // The canonical tag set lives in src/convert/ir.ts (frontend track); when that
 // lands, this file should re-export from it instead of mirroring. Until then
 // the driver treats expression/statement trees as opaque tagged objects.

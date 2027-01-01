@@ -1,5 +1,5 @@
 // Generic core facade: the vision's centre, separated from presets,
-// projections and proof workloads (docs/VISION.md). Import core
+// projections and proof workloads (.agents/VISION.md). Import core
 // contracts from here; workloads import core, never the reverse.
 export * from "./architecture";
 export * from "../ir";

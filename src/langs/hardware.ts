@@ -20,7 +20,7 @@
 //   T2 refused: pointers dereferenced, texture/sample, barriers/sync,
 //     discard, chain context (msg.sender, transfer), inline asm, syscalls,
 //     linear-memory load/store, delays, submodule instantiation, wait.
-// See docs/HARDWARE.md for the per-language matrix and known gaps.
+// See .agents/PRD.md §6 for the per-language matrix and known gaps.
 import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";

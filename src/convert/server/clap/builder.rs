@@ -7,7 +7,7 @@
 //
 // The same pattern applies to the axum surface: PROCEDURES as data plus
 // one generic router/handler, instead of one generated route per
-// procedure. See README.md in this directory.
+// procedure. See .agents/PRD.md §8.
 
 use serde::Deserialize;
 use serde_json::{Map, Value};

@@ -1,4 +1,4 @@
-// Canonical architecture map (docs/VISION.md). One definition; tests
+// Canonical architecture map (.agents/VISION.md). One definition; tests
 // enumerate the tree against it. Layers, in dependency order:
 // core <- presets/projections <- workloads. Core never imports a
 // workload: a proof instance must not become the product.

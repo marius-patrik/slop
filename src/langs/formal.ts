@@ -2,7 +2,7 @@
 // Why3, SPARK, Frama-C (ACSL). Computational/definitional fragment lifts to
 // IR; proof obligations (theorems, asserts, contracts, temporal/relational
 // formulas, rewrite rules, ghost code) are native T2, named per construct,
-// never silently dropped. See docs/FORMAL-HW-CHAIN.md.
+// never silently dropped. See .agents/PRD.md §6.
 import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";

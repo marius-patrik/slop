@@ -1,6 +1,6 @@
 // Canonical IR for the one conversion — schema `slop.convert/1`.
 //
-// This file is the SINGLE definition of the tag set (docs/ONE-CONVERSION.md).
+// This file is the SINGLE definition of the tag set (.agents/PRD.md §8).
 // The Rust runtime mirrors these types with serde; changing a tag here means
 // regenerating that mirror, never hand-editing both sides independently.
 //

@@ -1,5 +1,5 @@
 // Canonical server registry types for the one conversion.
-// Source of truth for shape: docs/ONE-CONVERSION.md `procedures[]`.
+// Source of truth for shape: .agents/PRD.md §8 `procedures[]`.
 // Everything here is derived from DockFlow source by extract.ts;
 // generators (generate.ts) are pure: registry in, text out.
 

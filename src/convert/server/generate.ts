@@ -5,7 +5,7 @@
 //   crate::runtime::dispatch(state, procedure_id, input: Value,
 //                            headers: &HeaderMap) -> Result<Value, ApiError>
 // Auth, idempotency, RLS context and error mapping live behind dispatch
-// (see HOST-BINDINGS.md); generated code is only the route/command/tool
+// (see .agents/PRD.md §8); generated code is only the route/command/tool
 // table derived from the single registry declaration.
 
 import type { JsonSchema, Procedure, Registry } from "./types";

@@ -2,7 +2,7 @@
 // graph + a planner that retranslates only what changed (and whatever
 // depends on it). Reuses translate()/presetForPath(); per-file results go
 // through src/file-api.ts so diagnostics + line maps come along for free.
-// See docs/INCREMENTAL.md for semantics and limits.
+// See .agents/PRD.md §12 for semantics and limits.
 import { createHash } from "node:crypto";
 import { canonical } from "./ir";
 import type { LossReport } from "./loss";

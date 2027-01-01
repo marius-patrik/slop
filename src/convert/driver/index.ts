@@ -1,4 +1,4 @@
-// Public driver API + CLI entry. See README.md in this directory.
+// Public driver API + CLI entry. See .agents/PRD.md §8.
 export { convertApp, formatSummary, ConvertError } from "./convert";
 export type { ConvertOptions, ConvertResult } from "./convert";
 export { scanApp, gitStatus } from "./scan";
