@@ -511,16 +511,16 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const body = e.exprBody
         ? `return ${emitExpr(e.exprBody, inner)};`
         : emitStmts(e.body, inner);
-      // captures: free names that are locals here, cloned into the closure
-      const free = new Set<string>();
-      freeNames(e.body, new Set(), free);
-      freeNames(e.exprBody, new Set(), free);
-      // Exclude this closure's params (bound inside, cap clone would
-      // reference a same-named outer binding that may not exist), but
-      // clone every other free local in env even if shadowed by an
-      // inner declaration (prop `frame` vs inner `const frame`).
+      // captures: free names that are locals here, cloned into the
+      // closure. Params are bound inside (a param shadowing a local fn
+      // must not trigger its transitive captures), but clone every
+      // other free local in env even if shadowed by an inner
+      // declaration (prop `frame` vs inner `const frame`).
       const paramNames = new Set<string>();
       for (const p of e.params) patternNames(p.pattern, paramNames);
+      const free = new Set<string>();
+      freeNames(e.body, paramNames, free);
+      freeNames(e.exprBody, paramNames, free);
       const caps = [...free].filter((n) =>
         ctx.env.has(n) && !paramNames.has(n));
       for (const n of ctx.hooks.extraCaptures?.(free, ctx) ?? [])
