@@ -8,6 +8,7 @@ import {
   EmitCtx, emitExpr, emitPatternBind, emitStmts, freeNames, pascal, patternNames,
   rustIdent, rustStr, snake,
 } from "../aot/expr";
+import { THEME_DARK } from "./theme";
 
 export type Wf1Ref = { module: string; name: string };
 export type EmittedComponent = {
@@ -479,7 +480,12 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
   if (!e.style) return "";
   const out: string[] = [];
   const f32 = (n: number) => Number.isInteger(n) ? `${n}.0` : `${n}`;
-  const px = (v: string): number | null => {
+  const px = (raw: string): number | null => {
+    let v = raw.trim();
+    const vm = v.match(/^var\(--([\w-]+)\)$/);
+    if (vm) { const t = THEME_DARK[vm[1]!]; if (!t) return null; v = t.trim(); }
+    const calc = v.match(/^calc\((.+) - ([\d.]+)px\)$/);
+    if (calc) { const base = px(calc[1]!.trim()); return base === null ? null : base - parseFloat(calc[2]!); }
     const m = v.match(/^(-?[\d.]+)(px|rem|em)?$/);
     if (!m) return null;
     const n = parseFloat(m[1]!);
@@ -491,11 +497,68 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     const p = px(v);
     return p === null ? null : `Length::Px(${f32(p)})`;
   };
-  const color = (v: string): string | null => {
-    const m = v.match(/^#([0-9a-fA-F]{6})$/);
-    if (!m) return null;
-    const n = parseInt(m[1]!, 16);
-    return `Color { r: ${(n >> 16) & 255}, g: ${(n >> 8) & 255}, b: ${n & 255}, a: 255 }`;
+  const color = (raw: string): string | null => {
+    // Resolve CSS variables against DockFlow dark theme defaults, then
+    // oklch/rgb/hex/named to actual RGBA (fidelity bar: no var() strings
+    // in emitted styles). Light palette/conditional bundles: named loss
+    // via the unresolved path below when a token is unknown.
+    let v = raw.trim();
+    const varM = v.match(/^var\(--([\w-]+)\)$/);
+    if (varM) {
+      const t = THEME_DARK[varM[1]!];
+      if (!t) return null;
+      v = t.trim();
+    }
+    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb), (.+) ([\d.]+)%, transparent\)$/);
+    if (mix) {
+      const inner = color(mix[1]!.trim());
+      if (!inner) return null;
+      const a = Math.round(255 * parseFloat(mix[2]!) / 100);
+      return inner.replace(/a: \d+/, `a: ${a}`);
+    }
+    if (v === "transparent") return "Color { r: 0, g: 0, b: 0, a: 0 }";
+    if (v === "white") return "Color { r: 255, g: 255, b: 255, a: 255 }";
+    if (v === "black") return "Color { r: 0, g: 0, b: 0, a: 255 }";
+    const hex = v.match(/^#([0-9a-fA-F]{3,8})$/);
+    if (hex) {
+      let h = hex[1]!;
+      if (h.length === 3 || h.length === 4) h = [...h].map((c) => c + c).join("");
+      if (h.length === 6) h += "ff";
+      if (h.length !== 8) return null;
+      const n = parseInt(h, 16);
+      return `Color { r: ${(n >>> 24) & 255}, g: ${(n >>> 16) & 255}, b: ${(n >>> 8) & 255}, a: ${n & 255} }`;
+    }
+    const rgb = v.match(/^rgba?\(([\d.]+)[, ]+([\d.]+)[, ]+([\d.]+)(?:[,/ ]+([\d.]+%?))?\)$/);
+    if (rgb) {
+      const a = rgb[4] === undefined ? 255
+        : rgb[4].endsWith("%") ? Math.round(255 * parseFloat(rgb[4]) / 100)
+        : Math.round(255 * parseFloat(rgb[4]));
+      return `Color { r: ${Math.round(+rgb[1]!)}, g: ${Math.round(+rgb[2]!)}, b: ${Math.round(+rgb[3]!)}, a: ${a} }`;
+    }
+    const ok = v.match(/^oklch\(([\d.]+)%? ([\d.]+) ([\d.]+)(?:deg)?(?: \/ ([\d.]+%?))?\)$/);
+    if (ok) {
+      let L = parseFloat(ok[1]!); if (L > 1) L /= 100;
+      const C = parseFloat(ok[2]!), H = parseFloat(ok[3]!);
+      const hr = H * Math.PI / 180, aa = C * Math.cos(hr), bb = C * Math.sin(hr);
+      const l_ = L + 0.3963377774 * aa + 0.2158037573 * bb;
+      const m_ = L - 0.1055613458 * aa - 0.0638541728 * bb;
+      const s_ = L - 0.0894841775 * aa - 1.2914855480 * bb;
+      const l = l_ ** 3, m = m_ ** 3, ss = s_ ** 3;
+      const lin = [
+        +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * ss,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * ss,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * ss];
+      const [r, g, b] = lin.map((x) => {
+        const c = x <= 0.0031308 ? 12.92 * x
+          : 1.055 * Math.pow(Math.max(x, 0), 1 / 2.4) - 0.055;
+        return Math.round(Math.min(1, Math.max(0, c)) * 255);
+      });
+      const a = ok[4] === undefined ? 255
+        : ok[4].endsWith("%") ? Math.round(255 * parseFloat(ok[4]) / 100)
+        : Math.round(255 * parseFloat(ok[4]));
+      return `Color { r: ${r}, g: ${g}, b: ${b}, a: ${a} }`;
+    }
+    return null;
   };
   const edges = (v: string): string | null => {
     const parts = v.split(/\s+/).map(px);
@@ -503,7 +566,35 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     const [t, r = t, b = t, l = r] = parts as number[];
     return `Edges { top: ${f32(t)}, right: ${f32(r)}, bottom: ${f32(b)}, left: ${f32(l)} }`;
   };
-  for (const d of e.style.decls) {
+  // Merge per-side padding/margin into the Edges fields (closes the
+  // padding-left/right/top/bottom + margin-* style-property losses).
+  const decls = [...e.style.decls];
+  for (const base of ["padding", "margin"] as const) {
+    const sides = ["top", "right", "bottom", "left"] as const;
+    const sideDecls = sides.map((side) =>
+      decls.find((d) => d.property === `${base}-${side}`));
+    if (sideDecls.some(Boolean)) {
+      const baseDecl = decls.find((d) => d.property === base);
+      const basePx = baseDecl ? (baseDecl.value.split(/\s+/).map(px)) : [0];
+      const vals = sides.map((side, i) => {
+        const sd = sideDecls[i];
+        if (sd) return px(sd.value);
+        const b = basePx.length === 1 ? basePx[0]
+          : basePx.length === 2 ? basePx[i % 2]
+          : basePx.length === 4 ? basePx[i] : basePx[0];
+        return b ?? 0;
+      });
+      if (vals.every((x) => x !== null)) {
+        for (let i = decls.length - 1; i >= 0; i--)
+          if (decls[i]!.property === base ||
+              sides.some((side) => decls[i]!.property === `${base}-${side}`))
+            decls.splice(i, 1);
+        decls.push({ property: base,
+          value: vals.map((x) => `${x}px`).join(" ") });
+      }
+    }
+  }
+  for (const d of decls) {
     const v = d.value;
     const set = (field: string, val: string | null) => {
       if (val === null) {

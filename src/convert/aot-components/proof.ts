@@ -7,7 +7,7 @@ import { lowerModule } from "../frontend/lower";
 import { emitCrate, lossSummary } from "./emit";
 
 const DOCKFLOW = "/home/hatch/workspace/dockflow";
-const SURFACES = "/home/hatch/workspace/tmp-work/slop-convert-surfaces/surfaces";
+const SURFACES = join(import.meta.dir, "..", "..", "..", "surfaces");
 export const PROOF_FILES = [
   "packages/client/src/components/panel-empty.tsx",
   "packages/client/src/components/ClipboardButton.tsx",

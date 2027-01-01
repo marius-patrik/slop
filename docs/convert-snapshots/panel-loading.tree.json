@@ -1,0 +1,116 @@
+{
+  "kind": "col",
+  "style": {
+    "display": "flex",
+    "flex_direction": "column",
+    "gap": 12.0,
+    "padding": {
+      "top": 16.0,
+      "right": 16.0,
+      "bottom": 16.0,
+      "left": 16.0
+    },
+    "height": {
+      "unit": "percent",
+      "value": 100.0
+    },
+    "min_height": {
+      "unit": "px",
+      "value": 0.0
+    },
+    "overflow": "hidden"
+  },
+  "attrs": {
+    "aria-label": "Loading…",
+    "data-panel-state": true,
+    "role": "status",
+    "tag": "div"
+  },
+  "children": [
+    {
+      "kind": "custom",
+      "style": {
+        "width": {
+          "unit": "px",
+          "value": 224.0
+        },
+        "height": {
+          "unit": "px",
+          "value": 32.0
+        },
+        "max_width": {
+          "unit": "percent",
+          "value": 100.0
+        }
+      },
+      "attrs": {
+        "component": "Skeleton",
+        "name": "Skeleton"
+      }
+    },
+    {
+      "kind": "custom",
+      "style": {
+        "min_width": {
+          "unit": "px",
+          "value": 0.0
+        },
+        "min_height": {
+          "unit": "px",
+          "value": 96.0
+        },
+        "flex_grow": 1.0
+      },
+      "attrs": {
+        "component": "Skeleton",
+        "name": "Skeleton"
+      }
+    },
+    {
+      "kind": "box",
+      "style": {
+        "flex_shrink": 0.0,
+        "color": {
+          "r": 161,
+          "g": 161,
+          "b": 161,
+          "a": 255
+        },
+        "font_size": 14.0
+      },
+      "attrs": {
+        "tag": "p"
+      },
+      "children": [
+        {
+          "kind": "text",
+          "style": {},
+          "text": "Converting pages 3 of 12"
+        }
+      ]
+    },
+    {
+      "kind": "fragment",
+      "style": {}
+    },
+    {
+      "kind": "custom",
+      "style": {
+        "flex_shrink": 0.0
+      },
+      "attrs": {
+        "component": "Button",
+        "name": "Button",
+        "size": "sm",
+        "variant": "outline"
+      },
+      "children": [
+        {
+          "kind": "text",
+          "style": {},
+          "text": "Cancel loading"
+        }
+      ]
+    }
+  ]
+}
