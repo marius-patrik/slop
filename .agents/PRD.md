@@ -400,8 +400,24 @@ registry. Stage recounts after losses-zero merge (2027-01-01): wf1 757 losses
 (17,354 modules), wf2 769 losses / 3,238 components (scale.ts fresh
 process; top unknown-classes 155, dynamic-component 136,
 host-component-semantics 127, child-not-emitted 88, motion 86).
-Whole one-command recount OOM-killed in shared VM (~1 GB available
-from parallel tracks) during wf2; total not verified.
+Losses iteration 2 (2027-01-02): emitJsx emitted children in both
+node and value forms, re-registering subtree handlers/losses —
+handlers 173,731 -> 14,076, emitted components 898 MB -> 212 MB
+(scale.ts). Overload signatures are type-only (were ambient statics,
+cargo E0428/E0618). Unknown classes resolve generically (Tailwind v4
+families, selector-scoped CSS, cross-module class table), dynamic
+components dispatch, motion props evaluate at render, literal dynamic
+import resolves to the module namespace. Whole one-command conversion
+on desktop (12 cores; VM OOMs) over a DockFlow snapshot
+(ea9ebfe3e): 17,515 files, 3,478 components, 3,299 procedures,
+**2,513 total losses** (trajectory 9,592 -> 3,060 -> 2,513), second
+run byte-identical bundle sha 6496f32c. Top remaining: wf2/icon-paths
+555, wf2/custom-hook-host 226, convert/host-import 195,
+dynamic-import 147 (counted in both convert and aot stages),
+host-component-semantics 141, top-level-destructure 132,
+tagged-template 129, regex 107. Functions cargo bins check on
+desktop; whole components crate check is slow (single 212 MB crate,
+bin partitioning still TODO).
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 
