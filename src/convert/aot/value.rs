@@ -6230,6 +6230,7 @@ pub fn __rt_await(v: Value) -> Value {
     }
 }
 pub fn __rt_throw(v: Value) -> ! { throw_value(v) }
+pub fn __rt_delete(obj: &Value, key: &str) -> Value { delete_op(obj, key) }
 pub fn __rt_take_thrown() -> Value {
     take_thrown().unwrap_or_else(|| Value::object(vec![
         ("message".into(), Value::Str("thrown value".into()))]))

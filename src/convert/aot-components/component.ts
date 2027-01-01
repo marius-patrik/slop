@@ -228,13 +228,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // `self` cannot be captured by a 'static Value closure; local fns
       // are bound as closures in the captures map at method entry.
       return `${c.captureStore}.lock().unwrap().get(${rustStr("__local:" + name)})` +
-        `.cloned().unwrap_or(Value::Undefined).call(&[${argsRust}])`;
+        `.cloned().unwrap_or(Value::Undefined).call(${argsRust})`;
     const names = referencedLocals(localFns.get(name)!, c.env);
     const caps = names.length
       ? `std::collections::HashMap::from([${names.map((n) =>
           `(${rustStr(n)}.to_string(), ${rustIdent(n)}.clone())`).join(", ")}])`
       : "std::collections::HashMap::new()";
-    return `self.local_${snake(name)}(&[${argsRust}], &${caps})`;
+    return `self.local_${snake(name)}(${argsRust}, &${caps})`;
   };
   let inNew = false;
   const resolveName = (name: string, ctx: EmitCtx): string | null => {
@@ -401,9 +401,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     const tag = typeof e.tag === "string" ? e.tag
       : e.tag.k === "member" && e.tag.object.k === "name"
         ? `${e.tag.object.name}.${e.tag.name}` : null;
-    if (!tag) {
+    if (tag === null) {
       c.loss("T2", "wf2/jsx-dynamic-tag", "dynamic JSX tag not emitted");
       return `Node::new(Kind::Custom)`;
+    }
+    if (tag === "") {
+      // Fragment: children render in place; attrs/handlers have no node.
+      const fragChildren = e.children.map((ch) => ch.k === "jsxText"
+        ? `Node::text(${rustStr(ch.text)})`
+        : `(${emitExpr(ch, c)}).to_node()`);
+      return `{ let mut __n = Node::new(Kind::Fragment); ` +
+        `__n.children = vec![${fragChildren.join(", ")}]; ` +
+        `${styleCode(e, c, "__n", remBasePx)} __n }`;
     }
     const attrs: string[] = [];
     const handlerList: string[] = [];

@@ -283,9 +283,11 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
           bind(prop.value, `${src}.member(${rustStr(prop.key)})`);
         if (pat.rest) {
           ctx.env.add(pat.rest);
-          lines.push(`let mut ${rustIdent(pat.rest)} = ${src}.clone();`);
-          ctx.loss("T1", "wf2/rest-destructure",
-            "object rest binding copies whole object; excluded keys not removed");
+          const excluded = pat.props.map((x) => rustStr(x.key)).join(", ");
+          lines.push(`let mut ${rustIdent(pat.rest)} = { let __src = ${src}.clone(); ` +
+            `let __excl: &[&str] = &[${excluded}]; ` +
+            `Value::obj(__src.keys().iter().filter(|__k| !__excl.contains(&__k.as_str()))` +
+            `.map(|__k| (__k.as_str(), __src.member(__k))).collect::<Vec<_>>()) };`);
         }
         break;
       }
@@ -321,15 +323,14 @@ function hash(s: string): number {
   return h;
 }
 
+/** Argument list as a Rust slice expression; spread args flatten. */
 function emitArgs(args: Arg[], ctx: EmitCtx): string {
-  const parts: string[] = [];
-  for (const a of args) {
-    if (a.spread) {
-      ctx.loss("T1", "wf2/spread-arg", "spread call argument flattened via host helper");
-      parts.push(emitExpr(a.expr, ctx)); // flattened: array passed as one arg
-    } else parts.push(emitExpr(a.expr, ctx));
-  }
-  return parts.join(", ");
+  if (!args.some((a) => a.spread))
+    return `&[${args.map((a) => emitExpr(a.expr, ctx)).join(", ")}]`;
+  const parts = args.map((a) => a.spread
+    ? `__args.extend((${emitExpr(a.expr, ctx)}).iter_values());`
+    : `__args.push(${emitExpr(a.expr, ctx)});`).join(" ");
+  return `&{ let mut __args: Vec<Value> = Vec::new(); ${parts} __args }`;
 }
 
 export function emitExpr(e: Expr, ctx: EmitCtx): string {
@@ -377,15 +378,15 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       // method call: recv.name(args) keeps receiver semantics
       if (e.callee.k === "member") {
         return `__rt_method(&${emitExpr(e.callee.object, ctx)}, ` +
-          `${rustStr(e.callee.name)}, &[${emitArgs(e.args, ctx)}])`;
+          `${rustStr(e.callee.name)}, ${emitArgs(e.args, ctx)})`;
       }
-      return `${emitExpr(e.callee, ctx)}.call(&[${emitArgs(e.args, ctx)}])`;
+      return `${emitExpr(e.callee, ctx)}.call(${emitArgs(e.args, ctx)})`;
     }
     case "new": {
       // Date/Map/Set/Error/Promise/URL/URLSearchParams/RegExp have real
       // host semantics in both runtimes (host_construct_obj); no loss.
       // RegExp is the real regex engine in the canonical value.rs.
-      return `__rt_new(&${emitExpr(e.callee, ctx)}, &[${emitArgs(e.args, ctx)}])`;
+      return `__rt_new(&${emitExpr(e.callee, ctx)}, ${emitArgs(e.args, ctx)})`;
     }
     case "hook": {
       // Hook in expression position (not intercepted as a declaration):
@@ -394,7 +395,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const callee = r ?? `host(${rustStr(e.name)})`;
       if (!r) ctx.loss("T1", "wf2/custom-hook-host",
         `custom hook ${e.name} resolved via host/wf1 binding`);
-      return `${callee}.call(&[${emitArgs(e.args, ctx)}])`;
+      return `${callee}.call(${emitArgs(e.args, ctx)})`;
     }
     case "binary": {
       const l = emitExpr(e.left, ctx), r = emitExpr(e.right, ctx);
@@ -439,7 +440,10 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         case "typeof": return `__rt_typeof(&${x})`;
         case "void": return `{ let _ = ${x}; Value::Undefined }`;
         case "delete":
-          ctx.loss("T1", "wf2/delete", "delete lowered to true without removal");
+          if (e.expr.k === "member")
+            return `__rt_delete(&${emitExpr(e.expr.object, ctx)}, ${rustStr(e.expr.name)})`;
+          if (e.expr.k === "index")
+            return `__rt_delete(&${emitExpr(e.expr.object, ctx)}, &${emitExpr(e.expr.index, ctx)}.to_js_string())`;
           return "Value::Bool(true)";
         default:
           ctx.loss("T2", "wf2/unary-op", `operator ${e.op} not emitted`);
@@ -458,6 +462,21 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         return e.prefix
           ? `{ ${id} = Value::Num(${id}.to_num() + ${delta}); ${id}.clone() }`
           : `{ let __o = ${id}.clone(); ${id} = Value::Num(${id}.to_num() + ${delta}); __o }`;
+      }
+      if (e.target.k === "member") {
+        const obj = emitExpr(e.target.object, ctx);
+        return `{ let __o = (${obj}).clone(); let __old = __o.member(${rustStr(e.target.name)}); ` +
+          `let __new = Value::Num(__old.to_num() + ${delta}); ` +
+          `__o.set_member(${rustStr(e.target.name)}, __new.clone()); ` +
+          `${e.prefix ? "__new" : "__old"} }`;
+      }
+      if (e.target.k === "index") {
+        const obj = emitExpr(e.target.object, ctx);
+        const idx = emitExpr(e.target.index, ctx);
+        return `{ let __o = (${obj}).clone(); let __i = ${idx}; ` +
+          `let __old = __o.index(&__i); ` +
+          `let __new = Value::Num(__old.to_num() + ${delta}); ` +
+          `__o.set_index(&__i, __new.clone()); ${e.prefix ? "__new" : "__old"} }`;
       }
       ctx.loss("T1", "wf2/update-target", "++/-- on non-local target approximated");
       return emitExpr(e.target, ctx);
@@ -496,30 +515,37 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       ctx.loss("T1", "wf2/tagged-template", "tagged template lowered to plain string");
       return emitExpr({ k: "template", parts: e.parts }, ctx);
     case "array": {
-      const items = e.items.map((it) => {
-        if (!it) return "Value::Undefined";
-        if (it.spread) {
-          ctx.loss("T1", "wf2/spread-array", "array spread element kept as single value");
-        }
-        return emitExpr(it.expr, ctx);
-      });
-      return `Value::arr(vec![${items.join(", ")}])`;
+      if (!e.items.some((it) => it?.spread)) {
+        const items = e.items.map((it) =>
+          it ? emitExpr(it.expr, ctx) : "Value::Undefined");
+        return `Value::arr(vec![${items.join(", ")}])`;
+      }
+      const parts = e.items.map((it) => !it
+        ? "__items.push(Value::Undefined);"
+        : it.spread
+          ? `__items.extend((${emitExpr(it.expr, ctx)}).iter_values());`
+          : `__items.push(${emitExpr(it.expr, ctx)});`).join(" ");
+      return `{ let mut __items: Vec<Value> = Vec::new(); ${parts} Value::arr(__items) }`;
     }
     case "object": {
-      const props: string[] = [];
+      if (!e.props.some((p) => "spread" in p || p.computed)) {
+        const props = e.props.map((p) =>
+          `(${rustStr((p as { key: string }).key)}, ${emitExpr((p as { value: Expr }).value, ctx)})`);
+        return `Value::obj(vec![${props.join(", ")}])`;
+      }
+      const parts: string[] = [];
       for (const p of e.props) {
         if ("spread" in p) {
-          ctx.loss("T1", "wf2/spread-object",
-            "object spread merged at runtime via host helper semantics (keys copied)");
-          props.push(`("__spread", ${emitExpr(p.spread, ctx)})`);
+          parts.push(`{ let __src = ${emitExpr(p.spread, ctx)}; ` +
+            `for __k in __src.keys() { __pairs.push((__k.clone(), __src.member(&__k))); } }`);
         } else if (p.computed) {
-          ctx.loss("T1", "wf2/computed-key", "computed object key stringified");
-          props.push(`("__computed", ${emitExpr(p.value, ctx)})`);
+          parts.push(`__pairs.push(((${emitExpr(p.computed, ctx)}).to_js_string(), ${emitExpr(p.value, ctx)}));`);
         } else {
-          props.push(`(${rustStr(p.key)}, ${emitExpr(p.value, ctx)})`);
+          parts.push(`__pairs.push((${rustStr(p.key)}.to_string(), ${emitExpr(p.value, ctx)}));`);
         }
       }
-      return `Value::obj(vec![${props.join(", ")}])`;
+      return `{ let mut __pairs: Vec<(String, Value)> = Vec::new(); ` +
+        `${parts.join(" ")} Value::object(__pairs) }`;
     }
     case "fn": {
       const inner = ctx.child();
