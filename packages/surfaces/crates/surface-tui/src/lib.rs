@@ -128,7 +128,25 @@ fn is_container(n: &Node) -> bool {
 }
 
 /// Intrinsic size in cells along (width, height), before flex distribution.
+/// Memoised by node identity: place() asks per child and each answer
+/// walks the subtree, which is exponential on deep fragment chains.
+thread_local! {
+    static INTRINSIC_CACHE: std::cell::RefCell<
+        std::collections::HashMap<usize, (u16, u16)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 fn intrinsic(n: &Node) -> (u16, u16) {
+    let key = n as *const Node as usize;
+    INTRINSIC_CACHE.with(|c| {
+        if let Some(v) = c.borrow().get(&key).copied() { return v; }
+        let v = intrinsic_uncached(n);
+        c.borrow_mut().insert(key, v);
+        v
+    })
+}
+
+fn intrinsic_uncached(n: &Node) -> (u16, u16) {
     let pad = n.style.padding.unwrap_or_default();
     let pw = cols(pad.left + pad.right);
     let ph = rows_floor(pad.top) + rows_floor(pad.bottom);
@@ -280,6 +298,9 @@ pub fn layout(root: &Node, area: Rect) -> Layout {
 }
 
 pub fn layout_with(root: &Node, area: Rect, state: &TuiState) -> Layout {
+    // Node addresses are reused across resolved trees; the intrinsic
+    // cache is only valid within one layout pass.
+    INTRINSIC_CACHE.with(|c| c.borrow_mut().clear());
     // First pass on the unresolved tree finds focusable paths so focus/
     // hover variant layers can resolve; second pass lays out the
     // resolved tree (variant padding/gap/display changes included).
