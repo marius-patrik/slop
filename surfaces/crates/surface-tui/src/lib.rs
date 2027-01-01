@@ -9,7 +9,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 use ratatui::Frame;
@@ -176,6 +176,29 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
         return;
     }
     let inner = inner_rect(n, rect);
+    // Absolutely-positioned children leave the flow and place by inset.
+    let is_abs = |c: &Node| matches!(c.style.position.as_deref(),
+        Some("absolute") | Some("fixed"));
+    if n.children.iter().any(is_abs) {
+        let flow: Vec<&Node> = n.children.iter().filter(|c| !is_abs(c)).collect();
+        let _ = flow;
+        for (i, c) in n.children.iter().enumerate() {
+            if !is_abs(c) { continue; }
+            let ins = c.style.inset.unwrap_or_default();
+            let x = match ins.left { Some(Length::Px(px)) => inner.x + cols(px),
+                Some(Length::Percent(p)) => inner.x + (inner.width as f32 * p / 100.0) as u16,
+                _ => inner.x };
+            let y = match ins.top { Some(Length::Px(px)) => inner.y + rows_floor(px),
+                Some(Length::Percent(p)) => inner.y + (inner.height as f32 * p / 100.0) as u16,
+                _ => inner.y };
+            let (iw, ih) = intrinsic(c);
+            let w = match c.style.width { Some(Length::Px(px)) => cols(px), _ => iw };
+            let h = match c.style.height { Some(Length::Px(px)) => rows(px), _ => ih };
+            path.push(i);
+            place(c, Rect { x, y, width: w.min(inner.width), height: h.min(inner.height) }, path, out);
+            path.pop();
+        }
+    }
     let row = is_row(n);
     let gap = if row {
         cols(n.style.gap.unwrap_or(0.0))
@@ -190,6 +213,9 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
     let mut flex_total = 0f32;
     let mut fixed = gaps;
     for c in &n.children {
+        if matches!(c.style.position.as_deref(), Some("absolute") | Some("fixed")) {
+            sizes.push(Some(0)); continue;
+        }
         let explicit = if row { c.style.width } else { c.style.height };
         let grow = c.style.flex_grow.unwrap_or(0.0);
         match explicit {
@@ -231,6 +257,9 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
     }
     let align = n.style.align_items.as_deref().unwrap_or("stretch");
     for (i, c) in n.children.iter().enumerate() {
+        if matches!(c.style.position.as_deref(), Some("absolute") | Some("fixed")) {
+            continue;
+        }
         let grow = match if row { c.style.width } else { c.style.height } {
             Some(Length::Flex(f)) => f,
             _ => c.style.flex_grow.unwrap_or(0.0),
@@ -283,16 +312,31 @@ fn rcolor(c: Color) -> RColor {
     RColor::Rgb(c.r, c.g, c.b)
 }
 
-fn node_style(n: &Node, focused: bool) -> RStyle {
+#[derive(Clone, Copy, Default)]
+struct Inherited {
+    color: Option<Color>,
+    font_weight: Option<u16>,
+    italic: bool,
+}
+
+fn node_style(n: &Node, focused: bool, inh: Inherited) -> RStyle {
     let mut s = RStyle::default();
-    if let Some(c) = n.style.color {
+    let color = n.style.color.map(|c| c.resolve(inh.color)).or(inh.color);
+    if let Some(c) = color {
         s = s.fg(rcolor(c));
     }
     if let Some(c) = n.style.background {
-        s = s.bg(rcolor(c));
+        s = s.bg(rcolor(c.resolve(color)));
     }
-    if n.style.font_weight.unwrap_or(400) >= 600 {
+    if n.style.font_weight.or(inh.font_weight).unwrap_or(400) >= 600 {
         s = s.add_modifier(Modifier::BOLD);
+    }
+    if inh.italic || n.style.font_style.as_deref() == Some("italic") {
+        s = s.add_modifier(Modifier::ITALIC);
+    }
+    if n.style.text_decoration.as_deref()
+        .map(|v| v.contains("underline")).unwrap_or(false) {
+        s = s.add_modifier(Modifier::UNDERLINED);
     }
     if focused {
         s = s.add_modifier(Modifier::REVERSED);
@@ -344,13 +388,29 @@ pub fn render_buffer(buf: &mut Buffer, root: &Node, lay: &Layout, state: &TuiSta
         .focused
         .and_then(|i| lay.focusables.get(i))
         .map(|f| f.path.clone());
+    // Placed is preorder: parents precede children, so inheritance can be
+    // threaded by path prefix.
+    let mut inherited: std::collections::HashMap<Vec<usize>, Inherited> =
+        std::collections::HashMap::new();
     for p in &lay.placed {
+        let n = node_at(root, &p.path);
+        let parent_inh = if p.path.is_empty() { Inherited::default() }
+            else { inherited.get(&p.path[..p.path.len() - 1]).copied().unwrap_or_default() };
+        let inh = Inherited {
+            color: n.style.color.map(|c| c.resolve(parent_inh.color)).or(parent_inh.color),
+            font_weight: n.style.font_weight.or(parent_inh.font_weight),
+            italic: n.style.font_style.as_deref()
+                .map(|v| v == "italic" || v == "oblique").unwrap_or(parent_inh.italic),
+        };
+        inherited.insert(p.path.clone(), inh);
         if p.rect.width == 0 || p.rect.height == 0 {
             continue;
         }
-        let n = node_at(root, &p.path);
+        if n.style.visibility.as_deref() == Some("hidden") {
+            continue;
+        }
         let focused = focused_path.as_deref() == Some(p.path.as_slice());
-        let style = node_style(n, focused);
+        let style = node_style(n, focused, parent_inh);
         // Background fill.
         if n.style.background.is_some() || focused {
             for y in p.rect.y..p.rect.y + p.rect.height {
@@ -377,12 +437,34 @@ pub fn render_buffer(buf: &mut Buffer, root: &Node, lay: &Layout, state: &TuiSta
             area = shrink(area, 1, 1);
         }
         if !is_container(n) {
-            let text = leaf_text(n);
+            let mut text = leaf_text(n);
+            text = match n.style.text_transform.as_deref() {
+                Some("uppercase") => text.to_uppercase(),
+                Some("lowercase") => text.to_lowercase(),
+                Some("capitalize") => text.split(' ')
+                    .map(|w| { let mut ch = w.chars();
+                        match ch.next() { Some(f) => f.to_uppercase().collect::<String>() + ch.as_str(),
+                            None => String::new() } })
+                    .collect::<Vec<_>>().join(" "),
+                _ => text,
+            };
             if !text.is_empty() && area.width > 0 && area.height > 0 {
-                Paragraph::new(text)
-                    .style(style)
-                    .wrap(Wrap { trim: false })
-                    .render(area, buf);
+                let nowrap = matches!(n.style.white_space.as_deref(),
+                    Some("nowrap") | Some("pre"));
+                if nowrap && n.style.text_overflow.as_deref() == Some("ellipsis")
+                    && text.chars().count() > area.width as usize && area.width > 1 {
+                    text = text.chars().take(area.width as usize - 1).collect::<String>() + "…";
+                }
+                let align = match n.style.text_align.as_deref() {
+                    Some("center") => Alignment::Center,
+                    Some("right") | Some("end") => Alignment::Right,
+                    _ => Alignment::Left,
+                };
+                let mut para = Paragraph::new(text).style(style).alignment(align);
+                if !nowrap {
+                    para = para.wrap(Wrap { trim: false });
+                }
+                para.render(area, buf);
             }
         }
     }
@@ -441,6 +523,31 @@ fn collect_losses(n: &Node, out: &mut Vec<Loss>) {
     }
     if s.opacity.map(|o| o < 1.0).unwrap_or(false) {
         out.push(Loss::new("tui", "style/opacity", n, "opacity dropped".into()));
+    }
+    for (prop, val) in &s.extra {
+        out.push(Loss::new("tui", "style/extra", n,
+            format!("declaration {prop}: {val} carried verbatim, not applied by TUI surface")));
+    }
+    for variant in s.variants.keys() {
+        if variant != "hover" && variant != "focus" && variant != "focus-visible" {
+            out.push(Loss::new("tui", "style/variant", n,
+                format!("variant layer '{variant}' emitted but not applied by TUI surface")));
+        }
+    }
+    if s.flex_wrap.as_deref().map(|v| v != "nowrap").unwrap_or(false) {
+        out.push(Loss::new("tui", "layout/flex-wrap", n,
+            "flex-wrap emitted; TUI layout does not wrap flex lines yet".into()));
+    }
+    if s.transform.is_some() {
+        out.push(Loss::new("tui", "style/transform", n, "transform dropped in cells".into()));
+    }
+    if s.background_image.is_some() {
+        out.push(Loss::new("tui", "style/background-image", n,
+            "background-image/gradient dropped in cells".into()));
+    }
+    if s.line_height.is_some() || s.line_height_ratio.is_some() {
+        out.push(Loss::new("tui", "style/line-height", n,
+            "line-height quantised to cell rows".into()));
     }
     match n.kind {
         Kind::Embed => out.push(Loss::new("tui", "embed", n, format!(

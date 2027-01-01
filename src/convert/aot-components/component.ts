@@ -495,7 +495,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     for (let guard = 0; guard < 24; guard++) {
       const i = v.indexOf("var(--");
       if (i < 0) return v;
-      let j = i + 4, parens = 0;
+      let j = i + 4, parens = 1;
       for (; j < v.length; j++) {
         if (v[j] === "(") parens++;
         else if (v[j] === ")") { parens--; if (parens === 0) break; }

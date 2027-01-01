@@ -1031,14 +1031,14 @@ export const THEME_DARK: Record<string,string> = {
  "window-title-letter-spacing": "0px",
  "window-title-max-width": "32rem",
  "window-title-opacity": "1",
- "window-title-transform": "none"
+ "window-title-transform": "none",
  // -- style-fidelity additions (2027-01-01): index.css text scale +
  // shell spacing (main-inset 4px, multiplier 1 => main-gap/shell-spacing 4px),
  // Tailwind palette as --color-* tokens (copied from src/tsx-rune/ir.ts PALETTE,
  // regenerate from there; Tailwind v4 defines these, DockFlow theme does not).
- "text-micro": "calc(9 / 14 * 1rem)",
- "text-mini": "calc(10 / 14 * 1rem)",
- "text-caption": "calc(11 / 14 * 1rem)",
+ "text-micro": "9px",
+ "text-mini": "10px",
+ "text-caption": "11px",
  "main-gap": "4px",
  "shell-spacing": "4px",
  "color-slate-50": "#f8fafc",
