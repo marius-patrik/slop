@@ -1,7 +1,5 @@
 
-  [custom: Skeleton]
 
-  [custom: Skeleton]
 
 
 
@@ -20,4 +18,8 @@
 
 
   Converting pages 3 of 12
-  [custom: Button]
+  This is taking longer than usual. Your work elsewhere in Dockflow stays
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │                                                                          │
+  └──────────────────────────────────────────────────────────────────────────┘
+

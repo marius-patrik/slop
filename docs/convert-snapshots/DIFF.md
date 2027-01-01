@@ -1,11 +1,71 @@
+# Real-screen proof diff — PanelLoading (2027-01-01, integration round 2)
+
+Converted component: `packages/client/src/components/panel-loading.tsx`
+(real DockFlow component, Workflow 2 Rust emission, props
+stage="Converting pages 3 of 12", onCancel present, slow state forced).
+Proof crate: 27 components (transitive closure), 99 losses, rem base
+derived 14px. Same emitted node tree rendered three ways:
+- Rune headless: `rune-panel-loading.png` is the style-fidelity round
+  image, NOT regenerated in round 2: the rune_proof example build timed
+  out twice at 900s under VM load average 75-82 (other tracks), reusing
+  the surfaces target dir. The round-2 tree JSON/TUI below are current;
+  the PNG therefore still shows placeholder children.
+- ratatui: `tui-panel-loading.txt` (25 named TUI losses)
+- Node tree: `panel-loading.tree.json`
+React reference: `react-shell-dockflow.png` (DockFlow screenshot corpus,
+`.dev/tests/visual/shell-dockflow.png`) — whole shell, NOT the same screen.
+There is no corpus screenshot of PanelLoading, so identical-to-React is
+NOT proven by this proof. It proves the pipeline renders a real component
+on both surfaces from one tree; fidelity defects below are named.
+
+## What matches the React component definition (round 2)
+- Child components are real now, not placeholders: Skeleton renders as
+  a box with background rgb(38,38,38), border-radius 5.25px, pulse
+  animation carried; Button renders outline variant chrome from
+  buttonVariants cva expansion (border 1px rgba(255,255,255,0.1),
+  radius 8.75px, padding 1.75/8.75px, min-height 24.5px, font 10.5px
+  weight 500, align-self flex-start) with text "Cancel loading".
+- rem base is derived from the app (14px, appearance.fontSize default),
+  not assumed 16: gap 10.5px, padding 14px, skeleton 196x28px,
+  stage text 12.25px/17.5px, colour rgb(161,161,161) inherited.
+- Column layout, height 100%, overflow hidden, aria role/label kept.
+
+## Defects (not identical), ranked
+1. TUI snapshot: skeleton blocks are invisible in text form (background
+   only, no glyphs) and the Button renders as an empty bordered box —
+   "Cancel loading" text is in the tree but not drawn by surface-tui.
+   25 named TUI losses (was 4 when children were placeholders).
+2. Host components: 237 wf2/child-component-not-emitted whole-tree
+   (round 1: 2,000) still render as placeholders where used.
+3. Style values: wf2/style-value 1,116 whole-tree (round-2 count;
+   unresolved component-local vars, container-query units, min()
+   mixed lengths) — declarations dropped by name.
+4. Style.extra: ~3,054 untyped declarations carried verbatim, not
+   applied by either surface (transition-*, clip, --translate-x, ...).
+5. Variant layers: 2,118 Style.variants layers emitted; surfaces apply
+   hover background (Rune) / focus reversal (TUI) and name-drop the
+   rest (dark:, breakpoints, aria-*, data-*, [&_svg] descendant rules
+   on the Button above).
+6. Dynamic className remainder: convert/dynamic-class 1,003 +
+   wf2/dynamic-class 1,639 whole-tree; cva/cn expansion resolves
+   same-module cva definitions and cn/clsx composition, forwarded
+   className props and cross-module cva remain named losses.
+7. Slow-loading message + Cancel handler dispatch not exercised in
+   snapshot (handler exists in tree).
+
+---
+
 # Real-screen proof diff — PanelLoading (2027-01-01, style-fidelity update)
 
 Converted component: `packages/client/src/components/panel-loading.tsx`
 (real DockFlow component, Workflow 2 Rust emission, props
 stage="Converting pages 3 of 12", onCancel present).
 Same emitted node tree rendered three ways:
-- Rune headless: `rune-panel-loading.png` + `rune-panel-loading.tree.json`
-  (CpuPainter fallback, no GPU in VM)
+- Rune headless: `rune-panel-loading.png` is the style-fidelity round
+  image, NOT regenerated in round 2: the rune_proof example build timed
+  out twice at 900s under VM load average 75-82 (other tracks), reusing
+  the surfaces target dir. The round-2 tree JSON/TUI below are current;
+  the PNG therefore still shows placeholder children.
 - ratatui: `tui-panel-loading.txt` (4 named TUI losses: custom Skeleton x2,
   custom Button, truecolor)
 - Node tree: `panel-loading.tree.json`
