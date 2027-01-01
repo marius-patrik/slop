@@ -77,10 +77,21 @@ export function emitComponents(modules: Module[],
   const known = new Set(components.map((c) => c.id));
   const byModule = new Map(modules.map((m) => [m.id, m]));
   const out: EmittedComponent[] = [];
+  const seen = new Set<string>();
   for (const comp of components) {
     const mod = byModule.get(comp.module);
     if (!mod) continue;
-    out.push(emitComponent(mod, comp, known));
+    const emitted = emitComponent(mod, comp, known);
+    const key = `${emitted.rustModule}::${emitted.structName}`;
+    if (seen.has(key)) {
+      emitted.losses.push({ tier: "T1", construct: "wf2/duplicate-component",
+        file: comp.module, line: 1,
+        message: `duplicate component ${key} in same module; first emission kept` });
+      out.push({ ...emitted, code: "" });
+      continue;
+    }
+    seen.add(key);
+    out.push(emitted);
   }
   return out;
 }
@@ -92,7 +103,17 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   const wf1Map = new Map<string, Wf1Ref>();
   for (const c of emitted) for (const r of c.wf1Refs)
     wf1Map.set(`${r.module}#${r.name}`, r);
-  const wf1Stubs = [...wf1Map.values()];
+  const stubSeen = new Set<string>();
+  const wf1Stubs = [...wf1Map.values()].filter((r) => {
+    const key = `${moduleFile(r.module)}#${snake(r.name === "default" ? "default" : r.name)}`;
+    if (stubSeen.has(key)) {
+      losses.push({ tier: "T1", construct: "wf2/duplicate-stub", file: r.module,
+        line: 1, message: `wf1 stub ${key} collides after snake_case; first kept` });
+      return false;
+    }
+    stubSeen.add(key);
+    return true;
+  });
   for (const r of wf1Stubs)
     losses.push({ tier: "T1", construct: "wf2/wf1-stub", file: r.module,
       line: 1, message: `wf1 function ${r.name} stubbed until Workflow 1 lands` });
