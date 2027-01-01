@@ -35,6 +35,8 @@ export class EmitCtx {
   /** Labeled body block of a `for`; `continue` breaks it so step runs. */
   continueLabel: string | null = null;
   inLoop = false;
+  /** Inside a Value closure: `self` is not available there. */
+  inClosure = false;
   constructor(public hooks: EmitHooks = {}) {}
   child(): EmitCtx {
     const c = new EmitCtx(this.hooks);
@@ -46,6 +48,7 @@ export class EmitCtx {
     c.breakLabel = this.breakLabel;
     c.continueLabel = this.continueLabel;
     c.inLoop = this.inLoop;
+    c.inClosure = this.inClosure;
     return c;
   }
   loss(tier: "T1" | "T2", construct: string, message: string) {
@@ -374,6 +377,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const inner = ctx.child();
       inner.returnKind = "value";
       inner.breakLabel = null; inner.continueLabel = null; inner.inLoop = false;
+      inner.inClosure = true;
       const paramBinds: string[] = [];
       e.params.forEach((p, i) => {
         paramBinds.push(emitPatternBind(p.pattern,
@@ -477,8 +481,21 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       return out.join("\n");
     }
     case "fnDecl": {
+      // Self-recursive declarations: the name is not bound while the
+      // closure is created, so it must not be captured (E0425
+      // `let mut v_tick = v_tick.clone()`). Self-reference resolves via
+      // global/host and is a named loss.
+      const free = new Set<string>();
+      freeNames(s.fn.body, new Set(), free);
+      freeNames(s.fn.exprBody, new Set(), free);
+      const selfRecursive = free.has(s.name) && !ctx.env.has(s.name);
+      const code = emitExpr(s.fn, ctx);
       ctx.env.add(s.name);
-      return `let mut ${rustIdent(s.name)} = ${emitExpr(s.fn, ctx)};`;
+      if (selfRecursive)
+        ctx.loss("T1", "wf2/self-recursive-fn",
+          `function ${s.name} references itself; recursive call resolves ` +
+          `via global binding, not the local closure`);
+      return `let mut ${rustIdent(s.name)} = ${code};`;
     }
     case "classDecl":
       ctx.env.add(s.name);

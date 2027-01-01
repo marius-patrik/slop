@@ -136,6 +136,45 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       !localFns.has(name) && name !== "__captures" &&
       name !== "event");
   };
+  /** Local fns referenced from inside a closure in this body: those need
+   * closure bindings in the captures map (self is unavailable there). */
+  const neededLocalClosures = (root: Expr): Set<string> => {
+    const needed = new Set<string>();
+    const walk = (x: unknown, inFn: boolean) => {
+      if (!x || typeof x !== "object") return;
+      const o = x as Record<string, unknown>;
+      if (o.k === "fn") {
+        const free = new Set<string>();
+        freeNames(o.body, new Set(), free);
+        freeNames(o.exprBody, new Set(), free);
+        for (const n of free) if (localFns.has(n)) needed.add(n);
+        inFn = true;
+      }
+      for (const v of Object.values(o)) {
+        if (Array.isArray(v)) v.forEach((y) => walk(y, inFn));
+        else walk(v, inFn);
+      }
+    };
+    walk(root, false);
+    return needed;
+  };
+  const localClosureBinds = (mctx: EmitCtx, needed: Set<string>): string[] => {
+    if (!needed.size) return [];
+    const out: string[] = [];
+    for (const name of needed) {
+      if (!mctx.env.has(name)) {
+        mctx.env.add(name);
+        out.push(`let mut ${rustIdent(name)} = Value::Undefined;`);
+      }
+    }
+    for (const name of needed) {
+      const fnExpr = localFns.get(name)!;
+      out.push(`${rustIdent(name)} = ${emitExpr(fnExpr, mctx)};`);
+      out.push(`${rustIdent("__captures")}.borrow_mut().insert(` +
+        `${rustStr("__local:" + name)}.to_string(), ${rustIdent(name)}.clone());`);
+    }
+    return out;
+  };
   const snapshotCode = (key: string, names: string[], c: EmitCtx) =>
     names.length && c.captureStore
       ? names.map((n) => `${c.captureStore}.borrow_mut().insert(` +
@@ -144,6 +183,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       : "";
   const callName = (name: string, argsRust: string, c: EmitCtx) => {
     if (!c.inMethod || !localFns.has(name)) return null;
+    if (c.inClosure && c.captureStore)
+      // `self` cannot be captured by a 'static Value closure; local fns
+      // are bound as closures in the captures map at method entry.
+      return `${c.captureStore}.borrow().get(${rustStr("__local:" + name)})` +
+        `.cloned().unwrap_or(Value::Undefined).call(&[${argsRust}])`;
     const names = referencedLocals(localFns.get(name)!, c.env);
     const caps = names.length
       ? `std::collections::HashMap::from([${names.map((n) =>
@@ -187,6 +231,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
   function emitHookDecl(pattern: Pattern, hook: Extract<Expr, { k: "hook" }>,
       c: EmitCtx): string | null {
+    if (c.inClosure) {
+      c.loss("T1", "wf2/hook-in-closure",
+        `${hook.name} inside a closure; bound Undefined (invalid React)`);
+      return emitPatternBind(pattern, "Value::Undefined", c);
+    }
     const slot = hookSlot++;
     const arg0 = hook.args[0]?.expr;
     switch (hook.name) {
@@ -261,6 +310,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
   function emitHookStmt(hook: Extract<Expr, { k: "hook" }>,
       c: EmitCtx): string | null {
+    if (c.inClosure && (hook.name === "useEffect" ||
+        hook.name === "useLayoutEffect")) {
+      c.loss("T1", "wf2/effect-in-closure",
+        `${hook.name} inside a closure; not registered (invalid React)`);
+      return "";
+    }
     if (hook.name === "useEffect" || hook.name === "useLayoutEffect") {
       const index = effects.length;
       const fnExpr = hook.args[0]?.expr ?? { k: "undef" as const };
@@ -419,6 +474,16 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         `.get(${rustStr(id + ":" + name)}).cloned()` +
         `.unwrap_or(Value::Undefined);`);
     }
+    for (const [n, slot] of stateNames) {
+      if (mctx.env.has(n)) continue;
+      mctx.env.add(n);
+      binds.push(`let mut ${rustIdent(n)} = self.state.borrow()[${slot}].clone();`);
+    }
+    for (const n of setterNames.keys()) {
+      if (mctx.env.has(n)) continue;
+      mctx.env.add(n);
+      binds.push(`let mut ${rustIdent(n)} = ${resolveName(n, mctx)};`);
+    }
     for (const name of uncapturedLocals(fnExpr, captured)) {
       if (mctx.env.has(name)) continue;
       // Globals/host names resolve through resolveName/__rt_global; only
@@ -431,6 +496,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         `${isEffect ? "effect" : "handler"} capture '${name}' was not in ` +
         `scope at registration site; bound Undefined`);
     }
+    binds.push(...localClosureBinds(mctx, neededLocalClosures(fnExpr)));
     let body: string;
     if (fnExpr.k === "fn") {
       fnExpr.params.forEach((p, i) => {
@@ -498,6 +564,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       mctx.env.add(n);
       binds.push(`let mut ${rustIdent(n)} = ${resolveName(n, mctx)};`);
     }
+    binds.push(...localClosureBinds(mctx, neededLocalClosures(fnExpr)));
     let body = "";
     if (fnExpr.k === "fn") {
       fnExpr.params.forEach((p, i) => binds.push(emitPatternBind(p.pattern,
