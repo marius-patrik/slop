@@ -165,6 +165,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 pub fn throw_value(v: Value) -> ! {
+    if std::env::var_os("SLOP_TRACE_THROW").is_some() {
+        eprintln!("throw: {} {}", v.type_of(),
+            v.get("message").to_string_js());
+    }
     THROWN.with(|t| *t.borrow_mut() = Some(v));
     panic!("slop throw");
 }
