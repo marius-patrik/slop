@@ -57,8 +57,8 @@ translation; hand-maintained parallel surface definitions; lock-in.
   skills/<name>/SKILL.md
 README.md -> .agents/PRD.md        CONTRIBUTING.md -> .agents/VISION.md
 SECURITY.md -> .agents/AGENTS.md       CODE_OF_CONDUCT.md -> .agents/PROGRAM.md
-PRD.md PROGRAM.md VISION.md TODO.md GOAL.md PLAN.md AGENTS.md
-                   -> .agents/<same name>
+TODO.md GOAL.md PLAN.md -> .agents/<same name>  (no duplicate root
+                   symlinks for files with a different root name)
 LICENSE             AGPL-3.0
 package.json        name slop, bin slop -> src/cli.ts, type module,
                     scripts cli/test/typecheck, sole dependency

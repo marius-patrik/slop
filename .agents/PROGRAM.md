@@ -1,7 +1,7 @@
 # PROGRAM — slop
 
 > **Head — what this file is.** PROGRAM.md is the entry point to this
-> repository (root `README.md` and `CODE_OF_CONDUCT.md` symlink here).
+> repository (root `CODE_OF_CONDUCT.md` symlinks here).
 > It states what slop is, the governing principles, and where everything
 > lives. Owner: the agents. Edit rules: freely rewritten by the agents
 > at any point, following VISION.md. If this file and PRD.md disagree,
@@ -52,10 +52,10 @@ repository root:
 
 | File | Purpose |
 |---|---|
-| `.agents/VISION.md` | The vision. Human-instruction only (free-reign grant noted in its head). Root: `VISION.md`, `CONTRIBUTING.md`. |
-| `.agents/PRD.md` | Normative specification. The system is fully reconstructable from it; the repo matches it exactly. Root: `PRD.md`. |
-| `.agents/PROGRAM.md` | This file: entry point and principles. Root: `CODE_OF_CONDUCT.md`, `PROGRAM.md`. |
-| `.agents/AGENTS.md` | How agents work in this repo. Root: `AGENTS.md`, `SECURITY.md`. |
+| `.agents/VISION.md` | The vision. Human-instruction only (free-reign grant noted in its head). Root: `CONTRIBUTING.md`. |
+| `.agents/PRD.md` | Normative specification. The system is fully reconstructable from it; the repo matches it exactly. Root: `README.md`. |
+| `.agents/PROGRAM.md` | This file: entry point and principles. Root: `CODE_OF_CONDUCT.md`. |
+| `.agents/AGENTS.md` | How agents work in this repo. Root: `SECURITY.md`. |
 | `.agents/GOAL.md` | Current goal state. Root: `GOAL.md`. |
 | `.agents/PLAN.md` | Roadmap and sequencing. Root: `PLAN.md`. |
 | `.agents/TODO.md` | Open work items. Root: `TODO.md`. |
