@@ -139,7 +139,15 @@ export async function convertFunctions(
           if (inner) return inner;
         }
       }
-      return { kind: exp.kind, moduleId, local: exp.local };
+      // Fallback item is the EXPORTED name: emitModule emits
+      // `pub static __default` for export default <expr> (incl. a host
+      // import like `export default i18n`) and `pub use local as
+      // exported` / import-then-export statics under the exported
+      // name. The local name may not exist as an item at all.
+      if (name === "default")
+        return { kind: info.declKinds.get("__default") ?? "value",
+          moduleId, local: "__default" };
+      return { kind: exp.kind, moduleId, local: name };
     }
     const target = resolver(exp.from, moduleId);
     if (target.resolved) {

@@ -69,7 +69,15 @@ export function varhoist(cmd: string): number {
   return result;
 }
 `);
+  // export default <host import> (DockFlow i18n pattern): module emits
+  // __default, importers must not resolve to the local name (E0425).
+  writeFileSync(join(root, "packages", "b", "src", "hostdefault.ts"), `
+import thing from "some-host-pkg";
+export default thing;
+`);
   writeFileSync(join(root, "packages", "b", "src", "top.ts"), `
+import hostDefault from "./hostdefault";
+export function hostKind(): string { return typeof hostDefault; }
 import { a5 } from "../../a/src/m5";
 import { cyc1 } from "../../a/src/cyc1";
 import { bar } from "../../a/src/foo/bar";
@@ -121,6 +129,8 @@ fn main() {
         .to_string_js(), "3");
     assert_eq!((vh.call)(&[converted_app::__slop::rt::Value::str("x")])
         .to_string_js(), "-1");
+    let hk = reg.iter().find(|e| e.name == "hostKind").expect("hostKind");
+    assert!(!(hk.call)(&[]).to_string_js().is_empty());
     println!("giant ok");
 }
 `);
