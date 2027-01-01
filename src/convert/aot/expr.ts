@@ -6,6 +6,7 @@
 // into src/convert/aot/ unchanged and both workflows import it. The
 // component-specific layer (component.ts/jsx.ts) plugs in through EmitHooks.
 import type { Arg, Expr, Loss, Pattern, Stmt } from "../ir";
+import { analyzeCells, regexUntranslatable } from "./emit";
 
 export type EmitHooks = {
   /** JSX expression -> Rust Node expression. Component layer only. */
@@ -27,6 +28,8 @@ export type EmitHooks = {
 
 export class EmitCtx {
   env = new Set<string>();          // local JS names in scope
+  /** locals in shared cells (captured + mutated) */
+  cells = new Set<string>();
   /** Names bound by an enclosing closure param / inner declaration:
    *  they shadow same-named component local fns, so extraCaptures must
    *  not expand them as local-fn references (spurious capture moves). */
@@ -49,6 +52,7 @@ export class EmitCtx {
   child(): EmitCtx {
     const c = new EmitCtx(this.hooks);
     c.env = new Set(this.env);
+    c.cells = new Set(this.cells);
     c.shadowed = new Set(this.shadowed);
     c.losses = this.losses;
     c.file = this.file; c.line = this.line; c.returnKind = this.returnKind;
@@ -265,12 +269,15 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
   lines.push(`let ${tmp} = ${valueExpr};`);
   const bind = (pat: Pattern, src: string) => {
     switch (pat.k) {
-      case "name":
+      case "name": {
         ctx.env.add(pat.name);
+        const cell = ctx.cells.has(pat.name);
         lines.push(declare
-          ? `let mut ${rustIdent(pat.name)} = ${src};`
+          ? `let mut ${rustIdent(pat.name)} = ${cell ? `Value::cell(${src})` : src};`
+          : cell ? `${rustIdent(pat.name)}.set_member("__cell", ${src});`
           : `${rustIdent(pat.name)} = ${src};`);
         break;
+      }
       case "object": {
         for (const prop of pat.props)
           bind(prop.value, `${src}.member(${rustStr(prop.key)})`);
@@ -337,11 +344,15 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "bigint":
       ctx.loss("T1", "wf2/bigint", "bigint lowered to f64 number");
       return `Value::Num(${e.value}.0)`;
-    case "regex":
-      ctx.loss("T1", "wf2/regex", `regex /${e.pattern}/${e.flags} as host object`);
-      return `host(${rustStr("RegExp:" + e.pattern)})`;
+    case "regex": {
+      const bad = regexUntranslatable(e.pattern, e.flags);
+      if (bad) ctx.loss("T1", "wf2/regex",
+        `regex /${e.pattern}/${e.flags} uses ${bad}, which the Rust regex crate cannot express`);
+      return `__rt_regex(${rustStr(e.pattern)}, ${rustStr(e.flags)})`;
+    }
     case "name": {
-      if (ctx.env.has(e.name)) return `${rustIdent(e.name)}.clone()`;
+      if (ctx.env.has(e.name)) return ctx.cells.has(e.name)
+        ? `${rustIdent(e.name)}.member("__cell")` : `${rustIdent(e.name)}.clone()`;
       const r = ctx.hooks.resolveName?.(e.name, ctx);
       if (r) return r;
       return `__rt_global(${rustStr(e.name)})`;
@@ -373,7 +384,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "new": {
       // Date/Map/Set/Error/Promise/URL/URLSearchParams/RegExp have real
       // host semantics in both runtimes (host_construct_obj); no loss.
-      // RegExp matching is literal-substring only (named regex limitation).
+      // RegExp is the real regex engine in the canonical value.rs.
       return `__rt_new(&${emitExpr(e.callee, ctx)}, &[${emitArgs(e.args, ctx)}])`;
     }
     case "hook": {
@@ -404,8 +415,9 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         case "||": return `{ let __l = ${l}; if __l.truthy() { __l } else { ${r} } }`;
         case "??": return `{ let __l = ${l}; if __l.is_nullish() { ${r} } else { __l } }`;
         case "instanceof":
-          ctx.loss("T1", "wf2/instanceof", "instanceof lowered to false");
-          return "Value::Bool(false)";
+          return e.right.k === "name"
+            ? `__rt_instanceof(&${l}, ${rustStr(e.right.name)})`
+            : "Value::Bool(false)";
         case "in":
           return `Value::Bool(!${r}.member(&${l}.to_js_string()).is_nullish())`;
         case "&": case "|": case "^": case "<<": case ">>": case ">>>": {
@@ -438,6 +450,11 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const delta = e.op === "++" ? "1.0" : "-1.0";
       if (e.target.k === "name" && ctx.env.has(e.target.name)) {
         const id = rustIdent(e.target.name);
+        if (ctx.cells.has(e.target.name)) {
+          return e.prefix
+            ? `{ let __n = Value::Num(${id}.member("__cell").to_num() + ${delta}); ${id}.set_member("__cell", __n.clone()); __n }`
+            : `{ let __o = ${id}.member("__cell"); ${id}.set_member("__cell", Value::Num(__o.to_num() + ${delta})); __o }`;
+        }
         return e.prefix
           ? `{ ${id} = Value::Num(${id}.to_num() + ${delta}); ${id}.clone() }`
           : `{ let __o = ${id}.clone(); ${id} = Value::Num(${id}.to_num() + ${delta}); __o }`;
@@ -454,6 +471,8 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
           .replaceAll(rustIdent("\0cur"), `(${cur})`);
       if ("k" in e.target && e.target.k === "name" && ctx.env.has(e.target.name)) {
         const id = rustIdent(e.target.name);
+        if (ctx.cells.has(e.target.name))
+          return `{ let __v = ${apply(`${id}.member("__cell")`)}; ${id}.set_member("__cell", __v.clone()); __v }`;
         return `{ ${id} = ${apply(`${id}.clone()`)}; ${id}.clone() }`;
       }
       if ("k" in e.target && e.target.k === "member")
@@ -504,6 +523,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     }
     case "fn": {
       const inner = ctx.child();
+      inner.cells = new Set([...ctx.cells, ...analyzeCells(e)]);
       inner.returnKind = "value";
       inner.breakLabel = null; inner.continueLabel = null; inner.inLoop = false;
       inner.inClosure = true;
@@ -542,7 +562,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         .concat(body.includes("__inits")
           ? [`let __inits = __inits.clone();`] : []).join("\n");
       if (e.async) ctx.loss("T1", "wf2/async-fn",
-        "async function emitted as synchronous Rust closure; await is identity");
+        "async function body runs synchronously and returns a resolved promise; await of a pending host promise does not suspend (single-threaded Rc values)");
       // Closures assigning to captured locals need FnMut.
       const assigned = new Set<string>();
       const scanAssign = (x: unknown) => {
@@ -561,8 +581,10 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       scanAssign(e.body); scanAssign(e.exprBody);
       const mutatesCapture = [...assigned].some((n) => caps.includes(n));
       const ctor = mutatesCapture ? "Value::func_mut" : "Value::func";
-      return `{ ${capLines} ${ctor}(move |args: &[Value]| -> Value { ` +
-        `${paramBinds.join("\n")} ${body} Value::Undefined }) }`;
+      const innerBody = e.async
+        ? `__rt_promise_resolved((|| -> Value { ${paramBinds.join("\n")} ${body} Value::Undefined })())`
+        : `${paramBinds.join("\n")} ${body} Value::Undefined`;
+      return `{ ${capLines} ${ctor}(move |args: &[Value]| -> Value { ${innerBody} }) }`;
     }
     case "class":
       ctx.loss("T2", "wf2/class", `class ${e.name ?? ""} not emitted as Rust type`);
@@ -574,8 +596,9 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     }
     case "jsxText": return `Value::s(${rustStr(e.text)})`;
     case "await":
-      ctx.loss("T1", "wf2/await", "await lowered to identity (no async suspension)");
-      return emitExpr(e.expr, ctx);
+      ctx.loss("T1", "wf2/await",
+        "await unwraps a resolved promise; a pending host promise yields undefined (no suspension in single-threaded component Rust)");
+      return `__rt_await(${emitExpr(e.expr, ctx)})`;
     case "yield":
       ctx.loss("T2", "wf2/yield", "generator yield not emitted");
       return e.expr ? emitExpr(e.expr, ctx) : "Value::Undefined";
@@ -616,6 +639,19 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
           const r = ctx.hooks.hookDecl(d.pattern, d.init, ctx);
           if (r !== null) { out.push(r); continue; }
         }
+        if (d.pattern.k === "name" && d.init?.k === "fn") {
+          const free = new Set<string>();
+          freeNames(d.init.body, new Set(), free);
+          freeNames(d.init.exprBody, new Set(), free);
+          if (free.has(d.pattern.name) && !ctx.env.has(d.pattern.name)) {
+            ctx.env.add(d.pattern.name);
+            ctx.cells.add(d.pattern.name);
+            const code = emitExpr(d.init, ctx);
+            out.push(`let mut ${rustIdent(d.pattern.name)} = Value::cell(Value::Undefined);`);
+            out.push(`${rustIdent(d.pattern.name)}.set_member("__cell", ${code});`);
+            continue;
+          }
+        }
         out.push(emitPatternBind(d.pattern,
           d.init ? emitExpr(d.init, ctx) : "Value::Undefined", ctx));
       }
@@ -630,13 +666,18 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       freeNames(s.fn.body, new Set(), free);
       freeNames(s.fn.exprBody, new Set(), free);
       const selfRecursive = free.has(s.name) && !ctx.env.has(s.name);
+      if (selfRecursive) {
+        ctx.env.add(s.name);
+        ctx.cells.add(s.name);
+        const code = emitExpr(s.fn, ctx);
+        return `let mut ${rustIdent(s.name)} = Value::cell(Value::Undefined);\n` +
+          `${rustIdent(s.name)}.set_member("__cell", ${code});`;
+      }
       const code = emitExpr(s.fn, ctx);
       ctx.env.add(s.name);
-      if (selfRecursive)
-        ctx.loss("T1", "wf2/self-recursive-fn",
-          `function ${s.name} references itself; recursive call resolves ` +
-          `via global binding, not the local closure`);
-      return `let mut ${rustIdent(s.name)} = ${code};`;
+      return ctx.cells.has(s.name)
+        ? `let mut ${rustIdent(s.name)} = Value::cell(${code});`
+        : `let mut ${rustIdent(s.name)} = ${code};`;
     }
     case "classDecl":
       ctx.env.add(s.name);
@@ -718,13 +759,27 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       return out + "}";
     }
     case "try": {
-      ctx.loss("T1", "wf2/try", "try/catch lowered to body only; errors do not unwind");
-      return `{ ${emitStmts(s.body, ctx.child())} ` +
-        `${s.finallyBody ? emitStmts(s.finallyBody, ctx.child()) : ""} }`;
+      const flow = JSON.stringify(s.body).includes('"k":"return"') ||
+        JSON.stringify(s.body).includes('"k":"break"') ||
+        JSON.stringify(s.body).includes('"k":"continue"');
+      const body = emitStmts(s.body, ctx.child());
+      const catchCtx = ctx.child();
+      const bind = s.catchParam
+        ? emitPatternBind(s.catchParam, "__err.clone()", catchCtx) : "";
+      const catchCode = s.catchBody ? emitStmts(s.catchBody, catchCtx) : "";
+      const finallyCode = s.finallyBody
+        ? emitStmts(s.finallyBody, ctx.child()) : "";
+      if (!s.catchBody) return `{ ${body} ${finallyCode} }`;
+      if (flow) {
+        ctx.loss("T1", "wf2/try",
+          "try body contains return/break/continue; catch not wired, emitted in dead code with param bound");
+        return `{ ${body} if false { let __err = Value::Undefined; ${bind} ${catchCode} } ${finallyCode} }`;
+      }
+      return `{ let __r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { ${body} })); ` +
+        `if let Err(_) = __r { let __err = __rt_take_thrown(); ${bind} ${catchCode} } ${finallyCode} }`;
     }
     case "throw":
-      ctx.loss("T1", "wf2/throw", "throw lowered to panic");
-      return `panic!("throw: {}", ${emitExpr(s.value, ctx)}.to_js_string());`;
+      return `__rt_throw(${emitExpr(s.value, ctx)});`;
     case "break":
       if (ctx.breakLabel) return `break '${ctx.breakLabel};`;
       ctx.loss("T1", "wf2/break-outside-loop",

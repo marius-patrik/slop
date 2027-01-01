@@ -6,7 +6,7 @@
 // so Value is Send+Sync (wf1 module statics are LazyLock<Value>, server
 // dispatch crosses threads); component state slots use the same.
 #![allow(dead_code, non_snake_case, non_camel_case_types, unused_variables, unused_mut, unused_parens)]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -21,13 +21,14 @@ pub enum Value {
     Str(String),
     Array(Arc<Mutex<Vec<Value>>>),
     Object(Arc<Mutex<Vec<(String, Value)>>>),
-    Func(Arc<Mutex<dyn FnMut(&[Value]) -> Value + Send>>),
-    Promise(Arc<Mutex<Option<Value>>>),
+    Func(Arc<dyn Fn(&[Value]) -> Value + Send + Sync>),
+    FuncMut(Arc<Mutex<dyn FnMut(&[Value]) -> Value + Send>>),
+    Promise(Arc<PromiseInner>),
     /// A rendered surface node (Workflow 2 JSX / children / props).
     Node(Box<Node>),
     /// A named host binding obligation (external package / browser API).
-    /// Member access and calls route through host()/host_call and are
-    /// recorded in HOST_LOG; never silent.
+    /// Member access routes through host_member, calls through
+    /// host_dispatch; recorded in HOST_LOG, never silent.
     Host(String),
 }
 
@@ -41,12 +42,134 @@ impl std::fmt::Debug for Value {
             Value::Str(s) => write!(f, "{:?}", s),
             Value::Array(a) => write!(f, "[{} items]", a.lock().unwrap().len()),
             Value::Object(_) => write!(f, "{{object}}"),
-            Value::Func(_) => write!(f, "[function]"),
+            Value::Func(_) | Value::FuncMut(_) => write!(f, "[function]"),
             Value::Promise(_) => write!(f, "[promise]"),
             Value::Node(_) => write!(f, "[node]"),
             Value::Host(name) => write!(f, "[host:{}]", name),
         }
     }
+}
+
+/// Promise state machine: pending -> fulfilled/rejected exactly once;
+/// waiters (then/catch/finally) run on settlement. Async functions run
+/// their body on a spawned thread and await blocks that thread on the
+/// condvar — real suspension of the async body, caller gets the pending
+/// promise immediately. Host promises settle from timer/host threads.
+pub struct PromiseInner {
+    state: Mutex<PromiseState>,
+    cond: Condvar,
+}
+struct PromiseState {
+    settled: Option<Result<Value, Value>>,
+    waiters: Vec<Box<dyn FnOnce(Result<Value, Value>) + Send>>,
+}
+impl PromiseInner {
+    fn new() -> Arc<PromiseInner> {
+        Arc::new(PromiseInner {
+            state: Mutex::new(PromiseState { settled: None, waiters: Vec::new() }),
+            cond: Condvar::new(),
+        })
+    }
+    fn settle(self: &Arc<Self>, result: Result<Value, Value>) {
+        // Flatten: resolving with a promise adopts its state.
+        if let Ok(Value::Promise(inner)) = &result {
+            let inner = inner.clone();
+            let outer = self.clone();
+            std::thread::spawn(move || {
+                let r = inner.wait();
+                outer.settle(r);
+            });
+            return;
+        }
+        let waiters = {
+            let mut st = self.state.lock().unwrap();
+            if st.settled.is_some() { return; }
+            st.settled = Some(result.clone());
+            std::mem::take(&mut st.waiters)
+        };
+        self.cond.notify_all();
+        for w in waiters { w(result.clone()); }
+    }
+    fn wait(&self) -> Result<Value, Value> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if let Some(r) = &st.settled { return r.clone(); }
+            st = self.cond.wait(st).unwrap();
+        }
+    }
+    fn peek(&self) -> Option<Result<Value, Value>> {
+        self.state.lock().unwrap().settled.clone()
+    }
+    fn on_settle<F: FnOnce(Result<Value, Value>) + Send + 'static>(&self, f: F) {
+        let mut f = Some(f);
+        let settled = {
+            let mut st = self.state.lock().unwrap();
+            match &st.settled {
+                Some(r) => Some(r.clone()),
+                None => {
+                    st.waiters.push(Box::new(f.take().unwrap()));
+                    None
+                }
+            }
+        };
+        if let Some(r) = settled { f.unwrap()(r); }
+    }
+}
+pub fn promise_resolved(v: Value) -> Value {
+    let inner = PromiseInner::new();
+    inner.settle(Ok(v));
+    Value::Promise(inner)
+}
+pub fn promise_rejected(v: Value) -> Value {
+    let inner = PromiseInner::new();
+    inner.settle(Err(v));
+    Value::Promise(inner)
+}
+/// Run an async function body on its own thread; await inside blocks
+/// that thread, never the caller.
+pub fn spawn_async<F: FnOnce() -> Value + Send + 'static>(f: F) -> Value {
+    let inner = PromiseInner::new();
+    let out = Value::Promise(inner.clone());
+    std::thread::spawn(move || {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(v) => inner.settle(Ok(v)),
+            Err(_) => inner.settle(Err(take_thrown()
+                .unwrap_or_else(|| Value::object(vec![
+                    ("message".into(), Value::Str("thrown value".into()))])))),
+        }
+    });
+    out
+}
+/// new Promise(executor): executor runs synchronously with resolve/reject.
+pub fn promise_executor(executor: &Value) -> Value {
+    let inner = PromiseInner::new();
+    let out = Value::Promise(inner.clone());
+    let i1 = inner.clone();
+    let resolve = Value::func(move |a: &[Value]| {
+        i1.settle(Ok(arg(a, 0))); Value::Undefined
+    });
+    let i2 = inner.clone();
+    let reject = Value::func(move |a: &[Value]| {
+        i2.settle(Err(arg(a, 0))); Value::Undefined
+    });
+    let exec = executor.clone();
+    if let Err(_) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        exec.call(&[resolve, reject]);
+    })) {
+        inner.settle(Err(take_thrown().unwrap_or(Value::Undefined)));
+    }
+    out
+}
+thread_local! {
+    static THROWN: std::cell::RefCell<Option<Value>> =
+        const { std::cell::RefCell::new(None) };
+}
+pub fn throw_value(v: Value) -> ! {
+    THROWN.with(|t| *t.borrow_mut() = Some(v));
+    panic!("slop throw");
+}
+pub fn take_thrown() -> Option<Value> {
+    THROWN.with(|t| t.borrow_mut().take())
 }
 
 pub fn fmt_num(n: f64) -> String {
@@ -72,11 +195,26 @@ impl Value {
         }
         Value::Object(Arc::new(Mutex::new(out)))
     }
-    pub fn func<F: FnMut(&[Value]) -> Value + Send + 'static>(f: F) -> Value {
-        Value::Func(Arc::new(Mutex::new(f)))
+    pub fn func<F: Fn(&[Value]) -> Value + Send + Sync + 'static>(f: F) -> Value {
+        Value::Func(Arc::new(f))
     }
-    pub fn promise(v: Value) -> Value { Value::Promise(Arc::new(Mutex::new(Some(v)))) }
-    pub fn pending() -> Value { Value::Promise(Arc::new(Mutex::new(None))) }
+    /// Closure that assigns to a captured local (not a shared cell):
+    /// FnMut behind a mutex. Recursive calls to such a closure deadlock
+    /// on the mutex — emitted code uses func() whenever captures are
+    /// cells or read-only, which is the recursive case that matters.
+    pub fn func_mut<F: FnMut(&[Value]) -> Value + Send + 'static>(f: F) -> Value {
+        Value::FuncMut(Arc::new(Mutex::new(f)))
+    }
+    pub fn is_func(&self) -> bool {
+        matches!(self, Value::Func(_) | Value::FuncMut(_))
+    }
+    pub fn pending() -> Value { Value::Promise(PromiseInner::new()) }
+    /// Shared capture cell: closures clone the cell object (Arc), reads
+    /// and writes go through __cell, so mutation propagates both ways.
+    pub fn cell(v: Value) -> Value {
+        Value::object(vec![("__cell".into(), v)])
+    }
+    pub fn promise(v: Value) -> Value { promise_resolved(v) }
     // Short constructors (Workflow 2 emission spelling; same values).
     pub fn s(v: &str) -> Value { Value::Str(v.to_string()) }
     pub fn n(v: f64) -> Value { Value::Num(v) }
@@ -84,9 +222,6 @@ impl Value {
     pub fn arr(v: Vec<Value>) -> Value { Value::array(v) }
     pub fn obj(v: Vec<(&str, Value)>) -> Value {
         Value::object(v.into_iter().map(|(k, x)| (k.to_string(), x)).collect())
-    }
-    pub fn func_mut<F: FnMut(&[Value]) -> Value + Send + 'static>(f: F) -> Value {
-        Value::func(f)
     }
     pub fn is_nullish(&self) -> bool {
         matches!(self, Value::Null | Value::Undefined)
@@ -126,7 +261,7 @@ impl Value {
                 other => other.to_string_js(),
             }).collect::<Vec<_>>().join(","),
             Value::Object(_) => "[object Object]".into(),
-            Value::Func(_) => "[function]".into(),
+            Value::Func(_) | Value::FuncMut(_) => "[function]".into(),
             Value::Promise(_) => "[object Promise]".into(),
             Value::Node(_) => "[node]".into(),
             Value::Host(name) => format!("[host:{}]", name),
@@ -148,8 +283,8 @@ impl Value {
             Value::Bool(_) => "boolean",
             Value::Num(_) => "number",
             Value::Str(_) => "string",
-            Value::Func(_) => "function",
-            Value::Node(_) | Value::Host(_) => "object",
+            Value::Func(_) | Value::FuncMut(_) => "function",
+            Value::Node(_) => "object",
         }
     }
     pub fn strict_eq(&self, other: &Value) -> bool {
@@ -162,6 +297,7 @@ impl Value {
             (Value::Array(a), Value::Array(b)) => Arc::ptr_eq(a, b),
             (Value::Object(a), Value::Object(b)) => Arc::ptr_eq(a, b),
             (Value::Func(a), Value::Func(b)) => Arc::ptr_eq(a, b),
+            (Value::FuncMut(a), Value::FuncMut(b)) => Arc::ptr_eq(a, b),
             (Value::Promise(a), Value::Promise(b)) => Arc::ptr_eq(a, b),
             (Value::Host(a), Value::Host(b)) => a == b,
             _ => false,
@@ -205,6 +341,41 @@ impl Value {
                 Value::Undefined
             }
             Value::Object(o) => {
+                if key == "length" || key == "byteLength" || key == "byteOffset" {
+                    let bytes = self.get("__bytes");
+                    if let Value::Array(a) = bytes {
+                        let n = a.lock().unwrap().len();
+                        let elem = self.get("__elem").to_num();
+                        let elem = if elem > 0.0 { elem as usize } else { 1 };
+                        return Value::Num(match key {
+                            "length" => (n / elem) as f64,
+                            "byteLength" => n as f64,
+                            _ => 0.0,
+                        });
+                    }
+                }
+                if key == "buffer" && !matches!(self.get("__bytes"), Value::Undefined) {
+                    return Value::object(vec![("__bytes".into(), self.get("__bytes")),
+                        ("__arraybuffer".into(), Value::Bool(true))]);
+                }
+                if let Ok(i) = key.parse::<usize>() {
+                    let bytes = self.get("__bytes");
+                    if let Value::Array(a) = bytes {
+                        let elem = self.get("__elem").to_num();
+                        let elem = if elem > 0.0 { elem as usize } else { 1 };
+                        let items = a.lock().unwrap();
+                        let start = i * elem;
+                        if start + elem <= items.len() {
+                            let mut val = 0f64;
+                            for j in 0..elem {
+                                val += items[start + j].to_num()
+                                    * 256f64.powi(j as i32);
+                            }
+                            return Value::Num(val);
+                        }
+                        return Value::Undefined;
+                    }
+                }
                 if let Some(g) = self.marker() {
                     if let Some(v) = global_member(&g, key) { return v; }
                 }
@@ -225,7 +396,7 @@ impl Value {
                 let full = format!("{}.{}", n, key);
                 host_member(&full).unwrap_or(Value::Host(full))
             }
-            Value::Func(_) => match key {
+            Value::Func(_) | Value::FuncMut(_) => match key {
                 "name" => Value::Str(String::new()),
                 "length" => Value::Num(0.0),
                 _ => Value::Undefined,
@@ -240,6 +411,25 @@ impl Value {
         }
     }
     pub fn set(&self, key: &str, val: Value) -> Value {
+        if let Value::Object(_) = self {
+            if let Ok(i) = key.parse::<usize>() {
+                let bytes = self.get("__bytes");
+                if let Value::Array(a) = bytes {
+                    let elem = self.get("__elem").to_num();
+                    let elem = if elem > 0.0 { elem as usize } else { 1 };
+                    let mut items = a.lock().unwrap();
+                    let start = i * elem;
+                    if start + elem <= items.len() {
+                        let mut n = val.to_num();
+                        for j in 0..elem {
+                            items[start + j] = Value::Num(n.rem_euclid(256.0));
+                            n = (n / 256.0).floor();
+                        }
+                        return val;
+                    }
+                }
+            }
+        }
         match self {
             Value::Object(o) => {
                 let mut pairs = o.lock().unwrap();
@@ -272,12 +462,18 @@ impl Value {
     }
     pub fn call(&self, args: &[Value]) -> Value {
         match self {
-            // Clone the Arc first: a closure that calls back into the same
-            // function value must not deadlock on its own lock is not
-            // possible (FnMut state), but re-entrant calls through other
-            // values stay unblocked.
-            Value::Func(f) => { let f = f.clone(); let out = f.lock().unwrap()(args); out }
+            Value::Func(f) => f(args),
+            // Clone the Arc first so re-entrant calls through other
+            // values stay unblocked while this FnMut runs.
+            Value::FuncMut(f) => { let f = f.clone(); let out = f.lock().unwrap()(args); out }
             Value::Host(name) => host_dispatch(name, args),
+            Value::Object(_) => match self.marker() {
+                Some(g) if !matches!(self.get("__callable"), Value::Undefined) =>
+                    global_call(&g, args),
+                // Wiring decision: calling a non-function is Undefined,
+                // not a panic that takes down the whole converted app.
+                _ => Value::Undefined,
+            },
             _ => Value::Undefined,
         }
     }
@@ -322,6 +518,10 @@ impl Value {
             Value::Array(a) => a.lock().unwrap().clone(),
             Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
             Value::Object(_) => {
+                if !matches!(self.get("__bytes"), Value::Undefined) {
+                    let len = self.get("length").to_num() as usize;
+                    return (0..len).map(|i| self.get(&i.to_string())).collect();
+                }
                 let entries = self.get("__entries");
                 if let Value::Array(a) = entries { return a.lock().unwrap().clone(); }
                 let set = self.get("__set");
@@ -395,14 +595,72 @@ pub fn ushr(a: &Value, b: &Value) -> Value { Value::Num((((a.to_num() as i64 as 
 pub fn call_value(f: &Value, args: &[Value]) -> Value { f.call(args) }
 pub fn construct(f: &Value, args: &[Value]) -> Value {
     if let Value::Host(n) = f { return host_construct(n, args); }
+    // new Date(...): callable marker for Date() string form, but the
+    // constructor needs host date parsing (ISO strings, components).
+    if f.marker().as_deref() == Some("Date") {
+        return host_construct("Date", args);
+    }
     let r = f.call(args);
-    match r { Value::Object(_) | Value::Array(_) | Value::Func(_) => r, _ => Value::object(vec![]) }
+    match r { Value::Object(_) | Value::Array(_) | Value::Func(_) | Value::FuncMut(_) | Value::Node(_) => r, _ => Value::object(vec![]) }
 }
+/// await: suspends the current (async-body) thread until settlement;
+/// rejection throws the reason (catchable by emitted try/catch).
 pub fn await_value(v: Value) -> Value {
     match v {
-        Value::Promise(p) => p.lock().unwrap().clone().unwrap_or(Value::Undefined),
+        Value::Promise(p) => match p.wait() {
+            Ok(v) => v,
+            Err(reason) => throw_value(reason),
+        },
         other => other,
     }
+}
+pub fn promise_then(p: &Arc<PromiseInner>, on_ok: Value, on_err: Value) -> Value {
+    let inner = PromiseInner::new();
+    let out = Value::Promise(inner.clone());
+    p.on_settle(move |result| {
+        let handler = match &result {
+            Ok(_) => &on_ok,
+            Err(_) => &on_err,
+        };
+        if handler.is_func() {
+            let arg = match result { Ok(v) => v, Err(v) => v };
+            let h = handler.clone();
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                h.call(&[arg])
+            })) {
+                Ok(v) => inner.settle(Ok(v)),
+                Err(_) => inner.settle(Err(take_thrown()
+                    .unwrap_or(Value::Undefined))),
+            }
+        } else {
+            inner.settle(result);
+        }
+    });
+    out
+}
+pub fn instanceof_named(v: &Value, name: &str) -> Value {
+    let yes = match name {
+        "Error" | "TypeError" | "RangeError" | "SyntaxError"
+        | "ReferenceError" => matches!(v, Value::Object(_))
+            && !matches!(v.get("message"), Value::Undefined),
+        "Date" => !matches!(v.get("__date_ms"), Value::Undefined),
+        "RegExp" => !matches!(v.get("__regex"), Value::Undefined),
+        "Array" => matches!(v, Value::Array(_)),
+        "Map" => !matches!(v.get("__entries"), Value::Undefined),
+        "Set" => !matches!(v.get("__set"), Value::Undefined),
+        "Promise" => matches!(v, Value::Promise(_)),
+        "Object" => matches!(v, Value::Object(_) | Value::Array(_)
+            | Value::Func(_) | Value::FuncMut(_) | Value::Promise(_)),
+        "Function" => v.is_func(),
+        "Uint8Array" | "Uint8ClampedArray" | "Int8Array" | "Uint16Array"
+        | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array"
+        | "Float64Array" => v.get("__typed").to_string_js() == name,
+        "ArrayBuffer" => !matches!(v.get("__arraybuffer"), Value::Undefined),
+        "DataView" => !matches!(v.get("__dataview"), Value::Undefined),
+        "String" | "Number" | "Boolean" => false,
+        other => v.get("__class").to_string_js() == other,
+    };
+    Value::Bool(yes)
 }
 pub fn in_op(key: &Value, obj: &Value) -> Value {
     let k = key.to_string_js();
@@ -421,7 +679,7 @@ pub fn hook(name: &str, args: &[Value]) -> Value {
     match name {
         "useState" | "useReducer" => {
             let init = arg(args, 0);
-            let init = if matches!(init, Value::Func(_)) { init.call(&[]) } else { init };
+            let init = if init.is_func() { init.call(&[]) } else { init };
             Value::array(vec![init, Value::func(|_| Value::Undefined)])
         }
         "useRef" => Value::object(vec![("current".into(), arg(args, 0))]),
@@ -430,7 +688,7 @@ pub fn hook(name: &str, args: &[Value]) -> Value {
         "useId" => Value::Str(":r0:".into()),
         "useSyncExternalStore" => {
             let get = arg(args, 1);
-            if matches!(get, Value::Func(_)) { get.call(&[]) } else { Value::Undefined }
+            if get.is_func() { get.call(&[]) } else { Value::Undefined }
         }
         "useContext" => {
             let ctx = arg(args, 0);
@@ -440,7 +698,7 @@ pub fn hook(name: &str, args: &[Value]) -> Value {
             } else { v }
         }
         "useTransition" => Value::array(vec![Value::Bool(false), Value::func(|a| {
-            let f = arg(a, 0); if matches!(f, Value::Func(_)) { f.call(&[]) } else { Value::Undefined }
+            let f = arg(a, 0); if f.is_func() { f.call(&[]) } else { Value::Undefined }
         })]),
         "useEffect" | "useLayoutEffect" | "useInsertionEffect" => {
             let f = arg(args, 0);
@@ -473,7 +731,7 @@ pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
         return host_dispatch(&format!("{}.{}", n, name), args);
     }
     // Function.prototype
-    if let Value::Func(_) = obj {
+    if obj.is_func() {
         match name {
             "call" => return obj.call(&args.get(1..).unwrap_or(&[])),
             "apply" => {
@@ -493,18 +751,17 @@ pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
     // Promise
     if let Value::Promise(p) = obj {
         match name {
-            "then" | "catch" | "finally" => {
-                let cur = p.lock().unwrap().clone();
-                return match cur {
-                    Some(v) => {
-                        let f = cb(args, 0);
-                        if matches!(f, Value::Func(_)) {
-                            let r = f.call(&[v]);
-                            match r { Value::Promise(_) => r, other => Value::promise(other) }
-                        } else { Value::promise(v) }
-                    }
-                    None => Value::pending(),
-                };
+            "then" => return promise_then(p, cb(args, 0), cb(args, 1)),
+            "catch" => return promise_then(p, Value::Undefined, cb(args, 0)),
+            "finally" => {
+                let f = cb(args, 0);
+                let inner = PromiseInner::new();
+                let out = Value::Promise(inner.clone());
+                p.on_settle(move |result| {
+                    if f.is_func() { f.call(&[]); }
+                    inner.settle(result);
+                });
+                return out;
             }
             _ => return Value::Undefined,
         }
@@ -530,12 +787,26 @@ pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
             };
         }
         if !matches!(obj.get("__regex"), Value::Undefined) {
-            let pat = obj.get("__regex").to_string_js();
+            return regex_method(obj, name, args);
+        }
+        if !matches!(obj.get("__bytes"), Value::Undefined) {
+            return typed_array_method(obj, name, args);
+        }
+        if !matches!(obj.get("__websocket"), Value::Undefined) {
             return match name {
-                "test" => Value::Bool(arg(args, 0).to_string_js().contains(&pat)),
-                "exec" => {
-                    let s = arg(args, 0).to_string_js();
-                    if s.contains(&pat) { Value::array(vec![Value::Str(pat)]) } else { Value::Null }
+                "send" | "close" => panic!(
+                    "slop rt: WebSocket.{} is a host binding, not yet provided", name),
+                "addEventListener" | "removeEventListener" => Value::Undefined,
+                _ => Value::Undefined,
+            };
+        }
+        if !matches!(obj.get("__abort_controller"), Value::Undefined) {
+            return match name {
+                "abort" => {
+                    let signal = obj.get("signal");
+                    signal.set("aborted", Value::Bool(true));
+                    signal.set("reason", arg(args, 0));
+                    Value::Undefined
                 }
                 _ => Value::Undefined,
             };
@@ -558,7 +829,7 @@ pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
             "toString" => Value::Str(obj.to_string_js()),
             _ => {
                 let m = obj.get(name);
-                if matches!(m, Value::Func(_)) { m.call(args) } else { Value::Undefined }
+                if m.is_func() { m.call(args) } else { Value::Undefined }
             }
         },
         _ => Value::Undefined,
@@ -740,7 +1011,7 @@ fn array_method(a: &Arc<Mutex<Vec<Value>>>, name: &str, args: &[Value]) -> Value
         "sort" => {
             let f = cb(args, 0);
             let mut items = a.lock().unwrap().clone();
-            if matches!(f, Value::Func(_)) {
+            if f.is_func() {
                 items.sort_by(|x, y| {
                     let r = f.call(&[x.clone(), y.clone()]).to_num();
                     r.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
@@ -784,32 +1055,94 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
         "lastIndexOf" => Value::Num(s.rfind(&arg(args, 0).to_string_js())
             .map(|i| s[..i].chars().count() as f64).unwrap_or(-1.0)),
         "split" => {
-            let sep = arg(args, 0).to_string_js();
-            if sep.is_empty() {
-                Value::array(chars.iter().map(|c| Value::Str(c.to_string())).collect())
+            let sep = arg(args, 0);
+            let limit = if args.len() > 1 && !matches!(arg(args, 1), Value::Undefined) {
+                Some(arg(args, 1).to_num().max(0.0) as usize)
+            } else { None };
+            if !matches!(sep.get("__regex"), Value::Undefined) {
+                regex_split(s, &sep, limit)
+            } else if matches!(sep, Value::Undefined) {
+                Value::array(vec![Value::Str(s.to_string())])
             } else {
-                Value::array(s.split(&sep).map(|p| Value::Str(p.to_string())).collect())
+                let sep = sep.to_string_js();
+                let mut parts: Vec<Value> = if sep.is_empty() {
+                    chars.iter().map(|c| Value::Str(c.to_string())).collect()
+                } else {
+                    s.split(&sep).map(|p| Value::Str(p.to_string())).collect()
+                };
+                if let Some(l) = limit { parts.truncate(l); }
+                Value::array(parts)
             }
         }
-        "replace" => {
+        "replace" | "replaceAll" => {
             let from = arg(args, 0);
             let to = arg(args, 1);
-            if matches!(to, Value::Func(_)) {
-                // function replacer: called with the match (groups unsupported)
-                let needle = from.to_string_js();
-                if let Some(pos) = s.find(&needle) {
-                    let r = to.call(&[Value::Str(needle.clone())]).to_string_js();
-                    Value::Str(format!("{}{}{}", &s[..pos], r, &s[pos + needle.len()..]))
-                } else { Value::Str(s.to_string()) }
-            } else if !matches!(from.get("__regex"), Value::Undefined) {
-                let pat = from.get("__regex").to_string_js();
-                Value::Str(s.replacen(&pat, &to.to_string_js(), 1))
+            if !matches!(from.get("__regex"), Value::Undefined) {
+                Value::Str(regex_replace(s, &from, &to, name == "replaceAll"))
             } else {
-                Value::Str(s.replacen(&from.to_string_js(), &to.to_string_js(), 1))
+                let needle = from.to_string_js();
+                // String pattern: $ substitution / function replacer apply.
+                let fake = |start: usize| RegexMatch {
+                    start, end: start + needle.len(),
+                    groups: vec![Some(needle.clone())], named: vec![],
+                };
+                if name == "replace" {
+                    match s.find(&needle) {
+                        Some(pos) => Value::Str(format!("{}{}{}",
+                            &s[..pos], replacer_value(&to, &fake(pos), s),
+                            &s[pos + needle.len()..])),
+                        None => Value::Str(s.to_string()),
+                    }
+                } else if needle.is_empty() {
+                    Value::Str(s.to_string())
+                } else {
+                    let mut out = String::new();
+                    let mut pos = 0;
+                    while let Some(rel) = s[pos..].find(&needle) {
+                        let at = pos + rel;
+                        out.push_str(&s[pos..at]);
+                        out.push_str(&replacer_value(&to, &fake(at), s));
+                        pos = at + needle.len();
+                    }
+                    out.push_str(&s[pos..]);
+                    Value::Str(out)
+                }
             }
         }
-        "replaceAll" => Value::Str(s.replace(&arg(args, 0).to_string_js(),
-            &arg(args, 1).to_string_js())),
+        "search" => {
+            let pat = arg(args, 0);
+            let obj = if matches!(pat.get("__regex"), Value::Undefined) {
+                regex_new(&pat.to_string_js(), "")
+            } else { pat };
+            let (p, f) = regex_parts(&obj);
+            match regex_compile(&p, &f)
+                .and_then(|re| regex_find(&re, s, 0, false)) {
+                Some(m) => Value::Num(char_index(s, m.start)),
+                None => Value::Num(-1.0),
+            }
+        }
+        "matchAll" => {
+            let pat = arg(args, 0);
+            let obj = if matches!(pat.get("__regex"), Value::Undefined) {
+                regex_new(&pat.to_string_js(), "g")
+            } else { pat };
+            let (p, f) = regex_parts(&obj);
+            let re = match regex_compile(&p, &f) {
+                Some(r) => r,
+                None => return Value::array(vec![]),
+            };
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            while let Some(m) = regex_find(&re, s, pos, false) {
+                out.push(exec_result(&m, s));
+                pos = if m.end == m.start {
+                    m.end + s[m.end..].chars().next()
+                        .map(|c| c.len_utf8()).unwrap_or(1)
+                } else { m.end };
+                if pos > s.len() { break; }
+            }
+            Value::array(out)
+        }
         "slice" | "substring" => {
             let len = chars.len() as i64;
             let norm = |v: f64| { let n = v as i64;
@@ -842,15 +1175,438 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
         "concat" => { let mut out = s.to_string();
             for a in args { out.push_str(&a.to_string_js()); } Value::Str(out) }
         "match" => {
-            let pat = arg(args, 0).get("__regex").to_string_js();
-            if !pat.is_empty() && s.contains(&pat) { Value::array(vec![Value::Str(pat)]) }
-            else { Value::Null }
+            let pat = arg(args, 0);
+            let obj = if matches!(pat.get("__regex"), Value::Undefined) {
+                regex_new(&pat.to_string_js(), "")
+            } else { pat };
+            let (p, f) = regex_parts(&obj);
+            if f.contains('g') {
+                let re = match regex_compile(&p, &f) {
+                    Some(r) => r, None => return Value::Null,
+                };
+                let mut out = Vec::new();
+                let mut pos = 0usize;
+                while let Some(m) = regex_find(&re, s, pos, false) {
+                    out.push(Value::Str(m.groups[0].clone().unwrap_or_default()));
+                    pos = if m.end == m.start {
+                        m.end + s[m.end..].chars().next()
+                            .map(|c| c.len_utf8()).unwrap_or(1)
+                    } else { m.end };
+                    if pos > s.len() { break; }
+                }
+                if out.is_empty() { Value::Null } else { Value::array(out) }
+            } else {
+                match regex_exec(&obj, s) {
+                    Some(m) => exec_result(&m, s),
+                    None => Value::Null,
+                }
+            }
         }
         "normalize" => Value::Str(s.to_string()),
         "toString" | "valueOf" => Value::Str(s.to_string()),
         _ => Value::Undefined,
     }
 }
+
+// ---- RegExp via the Rust regex crate ---------------------------------
+// JS pattern -> Rust regex translation. Constructs the regex crate cannot
+// express (lookaround, backreferences, atomic groups, possessive
+// quantifiers) are named losses at emission time; if one reaches here
+// (dynamic RegExp constructor) compilation fails and test/exec throw a
+// named error instead of silently matching literally.
+pub fn regex_new(pattern: &str, flags: &str) -> Value {
+    Value::object(vec![
+        ("__regex".into(), Value::Str(pattern.to_string())),
+        ("source".into(), Value::Str(pattern.to_string())),
+        ("flags".into(), Value::Str(flags.to_string())),
+        ("lastIndex".into(), Value::Num(0.0)),
+        ("global".into(), Value::Bool(flags.contains('g'))),
+        ("sticky".into(), Value::Bool(flags.contains('y'))),
+        ("ignoreCase".into(), Value::Bool(flags.contains('i'))),
+        ("multiline".into(), Value::Bool(flags.contains('m'))),
+        ("dotAll".into(), Value::Bool(flags.contains('s'))),
+        ("unicode".into(), Value::Bool(flags.contains('u'))),
+    ])
+}
+fn translate_js_regex(pattern: &str, flags: &str) -> String {
+    let mut out = String::new();
+    let mut inline = String::new();
+    if flags.contains('i') { inline.push('i'); }
+    if flags.contains('m') { inline.push('m'); }
+    if flags.contains('s') { inline.push('s'); }
+    if !inline.is_empty() { out.push_str(&format!("(?{})", inline)); }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            let n = chars[i + 1];
+            match n {
+                // JS identity escapes that Rust regex rejects or reads
+                // differently outside character classes.
+                '/' | ' ' | ',' | '-' if !in_class => { out.push(n); }
+                'c' if i + 2 < chars.len() && chars[i + 2].is_ascii_alphabetic() => {
+                    let code = (chars[i + 2] as u32) % 32;
+                    out.push_str(&format!("\\x{:02x}", code));
+                    i += 1;
+                }
+                _ => { out.push('\\'); out.push(n); }
+            }
+            i += 2;
+            continue;
+        }
+        if c == '[' { in_class = true; }
+        if c == ']' { in_class = false; }
+        // Named capture group (?<name>...) -> (?P<name>...)
+        if c == '(' && i + 3 < chars.len() && chars[i + 1] == '?'
+            && chars[i + 2] == '<' && chars[i + 3] != '=' && chars[i + 3] != '!' {
+            out.push_str("(?P<");
+            i += 3;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+thread_local! {
+    static REGEX_CACHE: std::cell::RefCell<std::collections::HashMap<
+        (String, String), Option<regex::Regex>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+fn regex_compile(pattern: &str, flags: &str) -> Option<regex::Regex> {
+    REGEX_CACHE.with(|cache| {
+        let key = (pattern.to_string(), flags.to_string());
+        if let Some(hit) = cache.borrow().get(&key) { return hit.clone(); }
+        let translated = translate_js_regex(pattern, flags);
+        let compiled = regex::RegexBuilder::new(&translated)
+            .size_limit(10 << 20).build().ok();
+        cache.borrow_mut().insert(key, compiled.clone());
+        compiled
+    })
+}
+pub struct RegexMatch {
+    pub start: usize, // byte offset
+    pub end: usize,
+    pub groups: Vec<Option<String>>,
+    pub named: Vec<(String, Value)>,
+}
+fn regex_find(re: &regex::Regex, text: &str, from_byte: usize,
+              sticky: bool) -> Option<RegexMatch> {
+    let caps = if sticky {
+        re.captures_at(text, from_byte)
+            .filter(|c| c.get(0).map(|m| m.start()) == Some(from_byte))
+    } else {
+        re.captures_at(text, from_byte)
+    }?;
+    let whole = caps.get(0)?;
+    let groups = (0..caps.len()).map(|i| caps.get(i)
+        .map(|m| m.as_str().to_string())).collect();
+    let named = re.capture_names().flatten().map(|name| {
+        (name.to_string(), caps.name(name)
+            .map(|m| Value::Str(m.as_str().to_string()))
+            .unwrap_or(Value::Undefined))
+    }).collect();
+    Some(RegexMatch { start: whole.start(), end: whole.end(), groups, named })
+}
+fn char_index(text: &str, byte: usize) -> f64 {
+    text[..byte.min(text.len())].chars().count() as f64
+}
+fn byte_index(text: &str, char_idx: usize) -> usize {
+    text.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(text.len())
+}
+fn exec_result(m: &RegexMatch, text: &str) -> Value {
+    let mut pairs: Vec<(String, Value)> = m.groups.iter().enumerate()
+        .map(|(i, g)| (i.to_string(), g.clone().map(Value::Str)
+            .unwrap_or(Value::Undefined))).collect();
+    pairs.push(("length".into(), Value::Num(m.groups.len() as f64)));
+    pairs.push(("index".into(), Value::Num(char_index(text, m.start))));
+    pairs.push(("input".into(), Value::Str(text.to_string())));
+    pairs.push(("groups".into(), if m.named.is_empty() { Value::Undefined }
+        else { Value::object(m.named.clone()) }));
+    pairs.push(("__entries".into(), Value::array(m.groups.iter()
+        .map(|g| g.clone().map(Value::Str).unwrap_or(Value::Undefined))
+        .collect())));
+    Value::object(pairs)
+}
+fn regex_parts(obj: &Value) -> (String, String) {
+    (obj.get("__regex").to_string_js(), obj.get("flags").to_string_js())
+}
+fn regex_exec(obj: &Value, text: &str) -> Option<RegexMatch> {
+    let (pat, flags) = regex_parts(obj);
+    let re = regex_compile(&pat, &flags).unwrap_or_else(|| throw_value(
+        Value::object(vec![("name".into(), Value::Str("SyntaxError".into())),
+            ("message".into(), Value::Str(format!(
+                "unsupported RegExp /{}/{}: lookaround/backreference/atomic \
+                 constructs have no Rust regex equivalent", pat, flags)))])));
+    let stateful = flags.contains('g') || flags.contains('y');
+    let from = if stateful {
+        byte_index(text, obj.get("lastIndex").to_num().max(0.0) as usize)
+    } else { 0 };
+    let found = regex_find(&re, text, from, flags.contains('y'));
+    if stateful {
+        let next = match &found {
+            Some(m) => char_index(text, if m.end == m.start {
+                // empty match advances one char (JS AdvanceStringIndex)
+                m.end + text[m.end..].chars().next().map(|c| c.len_utf8()).unwrap_or(0)
+            } else { m.end }),
+            None => 0.0,
+        };
+        obj.set("lastIndex", Value::Num(next));
+    }
+    found
+}
+fn regex_method(obj: &Value, name: &str, args: &[Value]) -> Value {
+    match name {
+        "test" => Value::Bool(regex_exec(obj, &arg(args, 0).to_string_js()).is_some()),
+        "exec" => {
+            let text = arg(args, 0).to_string_js();
+            match regex_exec(obj, &text) {
+                Some(m) => exec_result(&m, &text),
+                None => Value::Null,
+            }
+        }
+        "toString" => {
+            let (pat, flags) = regex_parts(obj);
+            Value::Str(format!("/{}/{}", pat, flags))
+        }
+        _ => Value::Undefined,
+    }
+}
+fn expand_substitution(template: &str, m: &RegexMatch, text: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = template.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            let n = chars[i + 1];
+            match n {
+                '$' => { out.push('$'); i += 2; continue; }
+                '&' => { out.push_str(m.groups[0].as_deref().unwrap_or("")); i += 2; continue; }
+                '\u{60}' => { out.push_str(&text[..m.start]); i += 2; continue; }
+                '\'' => { out.push_str(&text[m.end..]); i += 2; continue; }
+                '<' => {
+                    if let Some(close) = chars[i + 2..].iter().position(|c| *c == '>') {
+                        let name: String = chars[i + 2..i + 2 + close].iter().collect();
+                        if let Some((_, v)) = m.named.iter().find(|(k, _)| *k == name) {
+                            out.push_str(&v.to_string_js());
+                        }
+                        i += 2 + close + 1;
+                        continue;
+                    }
+                }
+                '0'..='9' => {
+                    let two = if i + 2 < chars.len() && chars[i + 2].is_ascii_digit() {
+                        Some((n as usize - '0' as usize) * 10
+                            + (chars[i + 2] as usize - '0' as usize))
+                    } else { None };
+                    let (idx, width) = match two {
+                        Some(t) if t >= 1 && t < m.groups.len() => (t, 3),
+                        _ => (n as usize - '0' as usize, 2),
+                    };
+                    if idx >= 1 && idx < m.groups.len() {
+                        out.push_str(m.groups[idx].as_deref().unwrap_or(""));
+                        i += width;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+fn replacer_value(replacer: &Value, m: &RegexMatch, text: &str) -> String {
+    if replacer.is_func() {
+        let mut call_args: Vec<Value> = m.groups.iter()
+            .map(|g| g.clone().map(Value::Str).unwrap_or(Value::Undefined))
+            .collect();
+        call_args.push(Value::Num(char_index(text, m.start)));
+        call_args.push(Value::Str(text.to_string()));
+        if !m.named.is_empty() {
+            call_args.push(Value::object(m.named.clone()));
+        }
+        replacer.call(&call_args).to_string_js()
+    } else {
+        expand_substitution(&replacer.to_string_js(), m, text)
+    }
+}
+fn regex_replace(text: &str, obj: &Value, replacer: &Value, all: bool) -> String {
+    let (pat, flags) = regex_parts(obj);
+    let global = all || flags.contains('g');
+    let re = match regex_compile(&pat, &flags) {
+        Some(r) => r,
+        None => return text.to_string(),
+    };
+    let mut out = String::new();
+    let mut pos = 0usize;
+    loop {
+        let found = regex_find(&re, text, pos, flags.contains('y'));
+        let m = match found { Some(m) => m, None => break };
+        out.push_str(&text[pos..m.start]);
+        out.push_str(&replacer_value(replacer, &m, text));
+        pos = m.end;
+        if !global { break; }
+        if m.end == m.start {
+            // empty match: copy one char and move past it
+            if pos >= text.len() { break; }
+            let ch_len = text[pos..].chars().next().unwrap().len_utf8();
+            out.push_str(&text[pos..pos + ch_len]);
+            pos += ch_len;
+        }
+    }
+    out.push_str(&text[pos..]);
+    obj.set("lastIndex", Value::Num(0.0));
+    out
+}
+fn regex_split(text: &str, obj: &Value, limit: Option<usize>) -> Value {
+    let (pat, flags) = regex_parts(obj);
+    let re = match regex_compile(&pat, &flags) {
+        Some(r) => r,
+        None => return Value::array(vec![Value::Str(text.to_string())]),
+    };
+    let mut parts: Vec<Value> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if limit.map(|l| parts.len() >= l).unwrap_or(false) { break; }
+        let m = match regex_find(&re, text, pos, false) {
+            Some(m) => m,
+            None => break,
+        };
+        if m.start == m.end && m.start == pos && pos > 0 {
+            // empty match at split point: advance one char into the part
+            if pos >= text.len() { break; }
+            pos += text[pos..].chars().next().unwrap().len_utf8();
+            continue;
+        }
+        parts.push(Value::Str(text[pos..m.start].to_string()));
+        for g in m.groups.iter().skip(1) {
+            parts.push(g.clone().map(Value::Str).unwrap_or(Value::Undefined));
+        }
+        pos = m.end;
+        if pos > text.len() { break; }
+    }
+    if limit.map(|l| parts.len() < l).unwrap_or(true) {
+        parts.push(Value::Str(text[pos.min(text.len())..].to_string()));
+    }
+    if let Some(l) = limit { parts.truncate(l); }
+    Value::array(parts)
+}
+fn typed_array_method(obj: &Value, name: &str, args: &[Value]) -> Value {
+    let items = obj.iter_values();
+    match name {
+        "subarray" | "slice" => {
+            let len = items.len() as i64;
+            let norm = |v: Option<&Value>, d: i64| {
+                let n = v.map(|x| x.to_num() as i64).unwrap_or(d);
+                if n < 0 { (len + n).max(0) } else { n.min(len) }
+            };
+            let (a, b) = (norm(args.get(0), 0), norm(args.get(1), len));
+            let slice = if a <= b { &items[a as usize..b as usize] } else { &[] };
+            typed_array_new(&obj.get("__typed").to_string_js(),
+                Value::array(slice.to_vec()))
+        }
+        "set" => {
+            let offset = arg(args, 1).to_num().max(0.0) as usize;
+            for (i, v) in arg(args, 0).iter_values().into_iter().enumerate() {
+                obj.set(&(offset + i).to_string(), v);
+            }
+            Value::Undefined
+        }
+        "fill" => {
+            for i in 0..items.len() { obj.set(&i.to_string(), arg(args, 0)); }
+            obj.clone()
+        }
+        "map" | "filter" | "forEach" | "find" | "some" | "every" | "reduce"
+        | "includes" | "indexOf" | "join" | "at" | "reverse" | "sort" => {
+            let arr = Value::array(items);
+            let r = call_method(&arr, name, args);
+            if name == "map" || name == "filter" {
+                typed_array_new(&obj.get("__typed").to_string_js(), r)
+            } else { r }
+        }
+        "values" | "keys" | "entries" => {
+            let arr = Value::array(items);
+            call_method(&arr, name, args)
+        }
+        _ => {
+            // DataView accessors
+            let bytes = obj.get("__bytes");
+            if let Value::Array(a) = bytes {
+                let offset = arg(args, 0).to_num().max(0.0) as usize;
+                let width = match name {
+                    n if n.contains("8") => 1,
+                    n if n.contains("16") => 2,
+                    n if n.contains("32") => 4,
+                    n if n.contains("64") => 8,
+                    _ => return Value::Undefined,
+                };
+                if name.starts_with("get") {
+                    let items = a.lock().unwrap();
+                    if offset + width > items.len() { return Value::Undefined; }
+                    let big_endian = arg(args, 1).truthy();
+                    let mut val = 0f64;
+                    for j in 0..width {
+                        let idx = if big_endian { offset + width - 1 - j }
+                            else { offset + j };
+                        val += items[idx].to_num() * 256f64.powi(j as i32);
+                    }
+                    return Value::Num(val);
+                }
+                if name.starts_with("set") {
+                    let mut items = a.lock().unwrap();
+                    let big_endian = arg(args, 2).truthy();
+                    let mut n = arg(args, 1).to_num();
+                    for j in 0..width {
+                        let idx = if big_endian { offset + width - 1 - j }
+                            else { offset + j };
+                        if idx < items.len() {
+                            items[idx] = Value::Num(n.rem_euclid(256.0));
+                        }
+                        n = (n / 256.0).floor();
+                    }
+                    return Value::Undefined;
+                }
+            }
+            Value::Undefined
+        }
+    }
+}
+pub fn typed_array_new(kind: &str, init: Value) -> Value {
+    let elem = match kind {
+        "Uint8Array" | "Uint8ClampedArray" | "Int8Array" => 1.0,
+        "Uint16Array" | "Int16Array" => 2.0,
+        "Uint32Array" | "Int32Array" | "Float32Array" => 4.0,
+        "Float64Array" => 8.0,
+        _ => 1.0,
+    };
+    let bytes: Vec<Value> = match &init {
+        Value::Num(n) => vec![Value::Num(0.0); (*n).max(0.0) as usize * elem as usize],
+        Value::Object(_) if !matches!(init.get("__bytes"), Value::Undefined) => {
+            init.get("__bytes").iter_values()
+        }
+        _ => {
+            let mut out = Vec::new();
+            for v in init.iter_values() {
+                let mut n = v.to_num();
+                for _ in 0..elem as usize {
+                    out.push(Value::Num(n.rem_euclid(256.0)));
+                    n = (n / 256.0).floor();
+                }
+            }
+            out
+        }
+    };
+    Value::object(vec![
+        ("__typed".into(), Value::Str(kind.to_string())),
+        ("__elem".into(), Value::Num(elem)),
+        ("__bytes".into(), Value::array(bytes)),
+    ])
+}
+
 
 pub fn iso_from_ms(ms: f64) -> String {
     // Civil-from-days (Howard Hinnant's algorithm), UTC.
@@ -879,19 +1635,19 @@ pub fn now_ms() -> f64 {
 
 pub fn json_stringify(v: &Value) -> String {
     match v {
-        Value::Undefined | Value::Func(_) => "undefined".into(),
+        Value::Undefined | Value::Func(_) | Value::FuncMut(_) => "undefined".into(),
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
         Value::Num(n) => if n.is_finite() { fmt_num(*n) } else { "null".into() },
         Value::Str(s) => json_escape(s),
         Value::Array(a) => format!("[{}]", a.lock().unwrap().clone().iter().map(|x| match x {
-            Value::Undefined | Value::Func(_) => "null".to_string(),
+            Value::Undefined | Value::Func(_) | Value::FuncMut(_) => "null".to_string(),
             other => json_stringify(other),
         }).collect::<Vec<_>>().join(",")),
         Value::Object(o) => {
             let parts: Vec<String> = o.lock().unwrap().clone().iter()
                 .filter(|(k, v)| !k.starts_with("__")
-                    && !matches!(v, Value::Undefined | Value::Func(_)))
+                    && !matches!(v, Value::Undefined | Value::Func(_) | Value::FuncMut(_)))
                 .map(|(k, v)| format!("{}:{}", json_escape(k), json_stringify(v)))
                 .collect();
             format!("{{{}}}", parts.join(","))
@@ -984,6 +1740,37 @@ pub fn json_parse(s: &str) -> Value {
 fn marker_obj(name: &str) -> Value {
     Value::object(vec![("__global".into(), Value::Str(name.into()))])
 }
+fn callable_marker(name: &str) -> Value {
+    Value::object(vec![("__global".into(), Value::Str(name.into())),
+        ("__callable".into(), Value::Bool(true))])
+}
+fn global_call(name: &str, args: &[Value]) -> Value {
+    match name {
+        "String" => Value::Str(if args.is_empty() { String::new() }
+            else { arg(args, 0).to_string_js() }),
+        "Number" => Value::Num(if args.is_empty() { 0.0 }
+            else { arg(args, 0).to_num() }),
+        "Boolean" => Value::Bool(arg(args, 0).truthy()),
+        "Array" => {
+            if args.len() == 1 {
+                if let Value::Num(n) = arg(args, 0) {
+                    return Value::array(vec![Value::Undefined;
+                        n.max(0.0) as usize]);
+                }
+            }
+            Value::array(args.to_vec())
+        }
+        "Object" => match arg(args, 0) {
+            Value::Undefined | Value::Null => Value::object(vec![]),
+            v => v,
+        },
+        "Date" => Value::Str(iso_from_ms(now_ms())),
+        "Symbol" => Value::object(vec![
+            ("__symbol".into(), Value::Str(arg(args, 0).to_string_js()))]),
+        "BigInt" => Value::Num(arg(args, 0).to_num()),
+        _ => panic!("slop rt: {} is not callable", name),
+    }
+}
 
 fn global_member(global: &str, key: &str) -> Option<Value> {
     let f = |body: fn(&[Value]) -> Value| Some(Value::func(body));
@@ -1035,7 +1822,7 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("Array", "from") => f(|a| {
             let items = arg(a, 0).iter_values();
             let map = arg(a, 1);
-            if matches!(map, Value::Func(_)) {
+            if map.is_func() {
                 Value::array(items.iter().enumerate()
                     .map(|(i, v)| map.call(&[v.clone(), Value::Num(i as f64)])).collect())
             } else { Value::array(items) } }),
@@ -1052,16 +1839,73 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("Number", "MIN_SAFE_INTEGER") => Some(Value::Num(-9007199254740991.0)),
         ("Promise", "resolve") => f(|a| match arg(a, 0) {
             Value::Promise(p) => Value::Promise(p), v => Value::promise(v) }),
-        ("Promise", "reject") => f(|a| Value::promise(arg(a, 0))),
-        ("Promise", "all") => f(|a| {
-            let mut out = Vec::new();
-            for v in arg(a, 0).iter_values() { out.push(await_value(v)); }
-            Value::promise(Value::array(out)) }),
+        ("Promise", "reject") => f(|a| promise_rejected(arg(a, 0))),
+        ("Promise", "all") => f(|a| promise_all(arg(a, 0).iter_values())),
         ("Promise", "allSettled") => f(|a| {
-            let out = arg(a, 0).iter_values().into_iter().map(|v|
-                Value::object(vec![("status".into(), Value::Str("fulfilled".into())),
-                    ("value".into(), await_value(v))])).collect();
-            Value::promise(Value::array(out)) }),
+            let items = arg(a, 0).iter_values();
+            spawn_async(move || {
+                let out = items.into_iter().map(|v| match v {
+                    Value::Promise(p) => match p.wait() {
+                        Ok(val) => Value::object(vec![
+                            ("status".into(), Value::Str("fulfilled".into())),
+                            ("value".into(), val)]),
+                        Err(reason) => Value::object(vec![
+                            ("status".into(), Value::Str("rejected".into())),
+                            ("reason".into(), reason)]),
+                    },
+                    other => Value::object(vec![
+                        ("status".into(), Value::Str("fulfilled".into())),
+                        ("value".into(), other)]),
+                }).collect();
+                Value::array(out)
+            })
+        }),
+        ("Promise", "race") => f(|a| {
+            let inner = PromiseInner::new();
+            let out = Value::Promise(inner.clone());
+            for v in arg(a, 0).iter_values() {
+                match v {
+                    Value::Promise(p) => {
+                        let outer = inner.clone();
+                        p.on_settle(move |r| outer.settle(r));
+                    }
+                    other => inner.settle(Ok(other)),
+                }
+            }
+            out
+        }),
+        ("Promise", "any") => f(|a| {
+            let items = arg(a, 0).iter_values();
+            let inner = PromiseInner::new();
+            let out = Value::Promise(inner.clone());
+            let remaining = Arc::new(Mutex::new(items.len()));
+            if items.is_empty() {
+                inner.settle(Err(Value::object(vec![
+                    ("name".into(), Value::Str("AggregateError".into()))])));
+            }
+            for v in items {
+                match v {
+                    Value::Promise(p) => {
+                        let outer = inner.clone();
+                        let rem = remaining.clone();
+                        p.on_settle(move |r| match r {
+                            Ok(val) => outer.settle(Ok(val)),
+                            Err(_) => {
+                                let mut n = rem.lock().unwrap();
+                                *n -= 1;
+                                if *n == 0 {
+                                    outer.settle(Err(Value::object(vec![
+                                        ("name".into(),
+                                         Value::Str("AggregateError".into()))])));
+                                }
+                            }
+                        });
+                    }
+                    other => inner.settle(Ok(other)),
+                }
+            }
+            out
+        }),
         ("console", "log") | ("console", "info") | ("console", "debug") => f(|a| {
             eprintln!("{}", a.iter().map(|v| v.to_string_js()).collect::<Vec<_>>().join(" "));
             Value::Undefined }),
@@ -1114,6 +1958,23 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
             bytes_of(&arg(a, 0)).len() as f64)),
         ("Reflect", "ownKeys") => f(|a| Value::array(
             arg(a, 0).keys().into_iter().map(Value::Str).collect())),
+        ("AbortSignal", "abort") => f(|a| Value::object(vec![
+            ("aborted".into(), Value::Bool(true)), ("reason".into(), arg(a, 0))])),
+        ("AbortSignal", "timeout") => f(|_| Value::object(vec![
+            ("aborted".into(), Value::Bool(false))])),
+        ("TextEncoder", "encode") => f(|a| typed_array_new("Uint8Array",
+            Value::array(arg(a, 0).to_string_js().bytes()
+                .map(|b| Value::Num(b as f64)).collect()))),
+        ("TextDecoder", "decode") => f(|a| {
+            let bytes: Vec<u8> = arg(a, 0).iter_values().iter()
+                .map(|v| v.to_num() as u8).collect();
+            Value::Str(String::from_utf8_lossy(&bytes).to_string())
+        }),
+        ("Bun", "env") => Some(Value::object(vec![])),
+        ("Bun", "version") => Some(Value::Str("slop-rt".into())),
+        ("Bun", _) => Some(Value::func(|_| panic!(
+            "slop rt: Bun API is a host binding, not yet provided"))),
+        ("globalThis", _) => None,
         _ => None,
     }
 }
@@ -1139,31 +2000,207 @@ pub fn parse_float(s: &str) -> Value {
     Value::Num(t[..end].parse().unwrap_or(f64::NAN))
 }
 
+pub fn promise_all(items: Vec<Value>) -> Value {
+    let inner = PromiseInner::new();
+    let out = Value::Promise(inner.clone());
+    if items.is_empty() {
+        inner.settle(Ok(Value::array(vec![])));
+        return out;
+    }
+    let results = Arc::new(Mutex::new(vec![Value::Undefined; items.len()]));
+    let remaining = Arc::new(Mutex::new(items.len()));
+    for (i, v) in items.into_iter().enumerate() {
+        match v {
+            Value::Promise(p) => {
+                let outer = inner.clone();
+                let results = results.clone();
+                let remaining = remaining.clone();
+                p.on_settle(move |r| match r {
+                    Ok(val) => {
+                        results.lock().unwrap()[i] = val;
+                        let mut n = remaining.lock().unwrap();
+                        *n -= 1;
+                        if *n == 0 {
+                            outer.settle(Ok(Value::array(
+                                results.lock().unwrap().clone())));
+                        }
+                    }
+                    Err(reason) => outer.settle(Err(reason)),
+                });
+            }
+            other => {
+                results.lock().unwrap()[i] = other;
+                let mut n = remaining.lock().unwrap();
+                *n -= 1;
+                if *n == 0 {
+                    inner.settle(Ok(Value::array(results.lock().unwrap().clone())));
+                }
+            }
+        }
+    }
+    out
+}
+
+// Timers: real threads; setTimeout callbacks fire after the delay,
+// clearTimeout/clearInterval cancel by id.
+static TIMER_NEXT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+fn timer_cancelled() -> &'static Mutex<std::collections::HashSet<u64>> {
+    static SET: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+pub fn set_timeout(cb: Value, ms: f64, args: Vec<Value>, repeat: bool) -> Value {
+    let id = TIMER_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(
+            ms.max(0.0) as u64));
+        if timer_cancelled().lock().unwrap().contains(&id) { break; }
+        if cb.is_func() {
+            let cb = cb.clone();
+            let args = args.clone();
+            let _ = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| { cb.call(&args); }));
+        }
+        if !repeat { break; }
+    });
+    Value::Num(id as f64)
+}
+pub fn clear_timer(id: f64) {
+    timer_cancelled().lock().unwrap().insert(id as u64);
+}
+
 pub fn global(name: &str) -> Value {
     match name {
-        "Math" | "JSON" | "Object" | "Array" | "String" | "Number" | "Boolean"
-        | "Promise" | "console" | "Date" | "Reflect" | "Map" | "Set" | "RegExp"
-        | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError"
-        | "URL" | "URLSearchParams" =>
-            Value::Host(name.into()),
+        "String" | "Number" | "Boolean" | "Array" | "Object" | "Date"
+        | "Symbol" | "BigInt" => callable_marker(name),
+        "Math" | "JSON" | "Promise" | "console" | "Reflect" => marker_obj(name),
+        "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" =>
+            Value::func(|a| Value::object(vec![
+                ("name".into(), Value::Str("Error".into())),
+                ("message".into(), Value::Str(arg(a, 0).to_string_js())),
+                ("stack".into(), Value::Str(String::new())),
+            ])),
+        "Map" => Value::func(|a| {
+            let entries = arg(a, 0).iter_values();
+            Value::object(vec![("__entries".into(), Value::array(entries))])
+        }),
+        "Set" => Value::func(|a| {
+            let mut items: Vec<Value> = Vec::new();
+            for v in arg(a, 0).iter_values() {
+                if !items.iter().any(|x| x.strict_eq(&v)) { items.push(v); }
+            }
+            Value::object(vec![("__set".into(), Value::array(items))])
+        }),
+        "RegExp" => Value::func(|a| {
+            let first = arg(a, 0);
+            if !matches!(first.get("__regex"), Value::Undefined) {
+                let flags = if matches!(arg(a, 1), Value::Undefined) {
+                    first.get("flags").to_string_js()
+                } else { arg(a, 1).to_string_js() };
+                regex_new(&first.get("__regex").to_string_js(), &flags)
+            } else {
+                regex_new(&first.to_string_js(),
+                    &if matches!(arg(a, 1), Value::Undefined) { String::new() }
+                     else { arg(a, 1).to_string_js() })
+            }
+        }),
+        "Uint8Array" | "Uint8ClampedArray" | "Int8Array" | "Uint16Array"
+        | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array"
+        | "Float64Array" => {
+            let kind = name.to_string();
+            Value::func(move |a| typed_array_new(&kind, arg(a, 0)))
+        }
+        "ArrayBuffer" => Value::func(|a| Value::object(vec![
+            ("__arraybuffer".into(), Value::Bool(true)),
+            ("__elem".into(), Value::Num(1.0)),
+            ("__bytes".into(), Value::array(vec![Value::Num(0.0);
+                arg(a, 0).to_num().max(0.0) as usize])),
+        ])),
+        "DataView" => Value::func(|a| {
+            let buf = arg(a, 0);
+            let bytes = if matches!(buf.get("__bytes"), Value::Undefined) {
+                Value::array(vec![])
+            } else { buf.get("__bytes") };
+            Value::object(vec![
+                ("__dataview".into(), Value::Bool(true)),
+                ("__elem".into(), Value::Num(1.0)),
+                ("__bytes".into(), bytes),
+            ])
+        }),
+        "Bun" => marker_obj("Bun"),
+        "WebSocket" => Value::func(|a| Value::object(vec![
+            ("__websocket".into(), Value::Bool(true)),
+            ("url".into(), arg(a, 0)),
+            ("readyState".into(), Value::Num(0.0)),
+        ])),
+        "AbortController" => Value::func(|_| Value::object(vec![
+            ("__abort_controller".into(), Value::Bool(true)),
+            ("signal".into(), Value::object(vec![
+                ("aborted".into(), Value::Bool(false)),
+                ("reason".into(), Value::Undefined),
+            ])),
+        ])),
+        "AbortSignal" => marker_obj("AbortSignal"),
+        "ReadableStream" | "WritableStream" | "TransformStream" =>
+            Value::func(|_| Value::object(vec![
+                ("__stream".into(), Value::Bool(true)),
+            ])),
+        "DOMException" => Value::func(|a| Value::object(vec![
+            ("name".into(), if matches!(arg(a, 1), Value::Undefined) {
+                Value::Str("Error".into()) } else { arg(a, 1) }),
+            ("message".into(), arg(a, 0)),
+        ])),
+        "Function" => Value::func(|_| panic!(
+            "slop rt: Function constructor (eval) is not provided")),
+        "TextEncoder" => Value::func(|_| marker_obj("TextEncoder")),
+        "TextDecoder" => Value::func(|_| marker_obj("TextDecoder")),
+        "URL" | "URLSearchParams" => Value::Host(name.into()),
         "parseInt" => Value::func(|a| parse_int(&arg(a, 0).to_string_js())),
         "parseFloat" => Value::func(|a| parse_float(&arg(a, 0).to_string_js())),
         "isNaN" => Value::func(|a| Value::Bool(arg(a, 0).to_num().is_nan())),
         "isFinite" => Value::func(|a| Value::Bool(arg(a, 0).to_num().is_finite())),
-        "encodeURIComponent" => Value::func(|a| Value::Str(arg(a, 0).to_string_js())),
-        "decodeURIComponent" => Value::func(|a| Value::Str(arg(a, 0).to_string_js())),
-        "setTimeout" | "setInterval" => Value::func(|a| {
-            host_dispatch("setTimeout", a)
+        "encodeURIComponent" => Value::func(|a| {
+            let mut out = String::new();
+            for b in arg(a, 0).to_string_js().bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+                    | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' =>
+                        out.push(b as char),
+                    _ => out.push_str(&format!("%{:02X}", b)),
+                }
+            }
+            Value::Str(out)
         }),
+        "decodeURIComponent" => Value::func(|a| {
+            let s = arg(a, 0).to_string_js();
+            let bytes = s.as_bytes();
+            let mut out: Vec<u8> = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    if let Ok(n) = u8::from_str_radix(
+                        &s[i + 1..i + 3], 16) {
+                        out.push(n); i += 3; continue;
+                    }
+                }
+                out.push(bytes[i]); i += 1;
+            }
+            Value::Str(String::from_utf8_lossy(&out).to_string())
+        }),
+        "setTimeout" => Value::func(|a| set_timeout(arg(a, 0),
+            arg(a, 1).to_num(), a.get(2..).unwrap_or(&[]).to_vec(), false)),
+        "setInterval" => Value::func(|a| set_timeout(arg(a, 0),
+            arg(a, 1).to_num(), a.get(2..).unwrap_or(&[]).to_vec(), true)),
         "clearTimeout" | "clearInterval" => Value::func(|a| {
-            host_dispatch("clearTimeout", a)
+            clear_timer(arg(a, 0).to_num()); Value::Undefined
         }),
         "requestAnimationFrame" => Value::func(|a| {
             host_dispatch("requestAnimationFrame", a)
         }),
         "cancelAnimationFrame" => Value::func(|_| Value::Undefined),
         "queueMicrotask" => Value::func(|a| { let f = arg(a, 0);
-            if matches!(f, Value::Func(_)) { f.call(&[]); } Value::Undefined }),
+            if f.is_func() { f.call(&[]); } Value::Undefined }),
         "structuredClone" => Value::func(|a| arg(a, 0)),
         "fetch" => Value::func(|a| host_dispatch("fetch", a)),
         "globalThis" | "window" | "self" => marker_obj("globalThis"),
@@ -1448,9 +2485,8 @@ pub fn host_construct_obj(name: &str, args: &[Value]) -> Option<Value> {
             }
             Value::object(vec![("__params".into(), Value::array(pairs))])
         }
-        "RegExp" => Value::object(vec![("__regex".into(), Value::str(&a0.to_string_js())),
-            ("source".into(), Value::str(&a0.to_string_js())),
-            ("flags".into(), Value::str(&args.get(1).map(|v| v.to_string_js()).unwrap_or_default()))]),
+        "RegExp" => regex_new(&a0.to_string_js(),
+            &args.get(1).map(|v| v.to_string_js()).unwrap_or_default()),
         _ => return None,
     })
 }
@@ -1605,16 +2641,7 @@ pub fn host_object_method(recv: &Value, name: &str, args: &[Value]) -> Option<Va
             _ => return None,
         });
     }
-    // RegExp: literal-substring test (named regex limitation)
-    if let Value::Str(src) = recv.get("__regex") {
-        return Some(match name {
-            "test" => Value::Bool(a0.to_string_js().contains(&src)),
-            "exec" => if a0.to_string_js().contains(&src) {
-                Value::array(vec![Value::str(&src)])
-            } else { Value::Null },
-            _ => return None,
-        });
-    }
+    // RegExp methods: real regex engine in call_method (regex_method).
     None
 }
 
@@ -2212,13 +3239,19 @@ fn use_query(args: &[Value]) -> Value {
                     ("queryKey".into(), key_v.clone()),
                     ("signal".into(), Value::Undefined),
                 ])]);
-                let d = if matches!(&r, Value::Promise(p)
-                    if p.lock().unwrap().is_none()) {
-                    // Synchronous host: a promise queryFn cannot suspend;
-                    // its resolved value is not available this render.
-                    status = "pending";
-                    initial.clone()
-                } else { r };
+                let d = match &r {
+                    Value::Promise(p) => match p.peek() {
+                        Some(Ok(v)) => v,
+                        Some(Err(_)) => { status = "error"; initial.clone() }
+                        None => {
+                            // Synchronous host: a pending promise queryFn
+                            // cannot suspend this render.
+                            status = "pending";
+                            initial.clone()
+                        }
+                    },
+                    _ => r,
+                };
                 if status == "success" {
                     QUERY_CACHE.with(|c| {
                         c.lock().unwrap().insert(key.clone(), d.clone());
@@ -3556,7 +4589,7 @@ fn react_element(ty: Value, props: Value, children: Vec<Value>) -> Value {
 
 // ---- timers / console / storage (browser-ish globals) ----
 static TIMERS: HostStatic<Vec<(u64, Value)>> = HostStatic::new();
-static TIMER_NEXT: HostStatic<u64> = HostStatic::new();
+static HOST_TIMER_NEXT: HostStatic<u64> = HostStatic::new();
 static STORAGE: HostStatic<BTreeMap<String, BTreeMap<String, String>>> = HostStatic::new();
 static CLIPBOARD: HostStatic<String> = HostStatic::new();
 pub fn host_run_timers() {
@@ -3856,7 +4889,7 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
     // Globals.
     match n {
         "setTimeout" | "setInterval" => {
-            let id = TIMER_NEXT.with(|t| {
+            let id = HOST_TIMER_NEXT.with(|t| {
                 let mut t = t.lock().unwrap();
                 *t += 1;
                 *t
@@ -5171,4 +6204,33 @@ fn trpc_procedure(state: Value) -> Value {
 
 pub fn host_log() -> Vec<String> {
     HOST_LOG.with(|l| l.lock().unwrap().clone())
+}
+
+// ---- Workflow 2 spellings (same semantics, one canonical Value) ----
+pub fn __rt_regex(pattern: &str, flags: &str) -> Value {
+    regex_new(pattern, flags)
+}
+pub fn __rt_instanceof(v: &Value, name: &str) -> Value {
+    instanceof_named(v, name)
+}
+pub fn __rt_promise_resolved(v: Value) -> Value {
+    match v { Value::Promise(_) => v, _ => promise_resolved(v) }
+}
+/// Component await is non-blocking (named wf2/await loss): settled
+/// unwraps, rejected throws, pending yields Undefined rather than
+/// blocking the render thread. Workflow 1 await_value suspends.
+pub fn __rt_await(v: Value) -> Value {
+    match v {
+        Value::Promise(p) => match p.peek() {
+            Some(Ok(v)) => v,
+            Some(Err(reason)) => throw_value(reason),
+            None => Value::Undefined,
+        },
+        other => other,
+    }
+}
+pub fn __rt_throw(v: Value) -> ! { throw_value(v) }
+pub fn __rt_take_thrown() -> Value {
+    take_thrown().unwrap_or_else(|| Value::object(vec![
+        ("message".into(), Value::Str("thrown value".into()))]))
 }

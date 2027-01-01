@@ -269,6 +269,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   const deps = [
     `surface-node = { path = ${rustStr(opts.surfaceNodePath)} }`,
     `serde_json = "1"`,
+    `regex = "1"`,
     ...(opts.wf1
       ? [`${opts.wf1.crateName} = { path = ${rustStr(opts.wf1.path)} }`] : []),
     ...Object.entries(opts.extraDeps ?? {}).map(([k, v]) => `${k} = ${v}`),

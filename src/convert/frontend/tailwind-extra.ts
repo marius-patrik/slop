@@ -167,6 +167,37 @@ const STATIC: Record<string, StyleDecl[]> = {
   lowercase: [{ property: "text-transform", value: "lowercase" }],
   capitalize: [{ property: "text-transform", value: "capitalize" }],
   "normal-case": [{ property: "text-transform", value: "none" }],
+  "whitespace-normal": [{ property: "white-space", value: "normal" }],
+  "whitespace-pre": [{ property: "white-space", value: "pre" }],
+  "whitespace-pre-line": [{ property: "white-space", value: "pre-line" }],
+  "whitespace-break-spaces": [{ property: "white-space", value: "break-spaces" }],
+  "appearance-none": [{ property: "appearance", value: "none" }],
+  "appearance-auto": [{ property: "appearance", value: "auto" }],
+  "m-auto": [{ property: "margin-top", value: "auto" },
+    { property: "margin-right", value: "auto" },
+    { property: "margin-bottom", value: "auto" },
+    { property: "margin-left", value: "auto" }],
+  "rounded-xs": [{ property: "border-radius", value: "0.125rem" }],
+  "rounded-sm": [{ property: "border-radius", value: "0.25rem" }],
+  "backdrop-blur": [{ property: "backdrop-filter", value: "blur(8px)" }],
+  "backdrop-blur-none": [{ property: "backdrop-filter", value: "none" }],
+  "backdrop-blur-sm": [{ property: "backdrop-filter", value: "blur(4px)" }],
+  "backdrop-blur-md": [{ property: "backdrop-filter", value: "blur(12px)" }],
+  "backdrop-blur-lg": [{ property: "backdrop-filter", value: "blur(16px)" }],
+  "backdrop-blur-xl": [{ property: "backdrop-filter", value: "blur(24px)" }],
+  "backdrop-blur-2xl": [{ property: "backdrop-filter", value: "blur(40px)" }],
+  "backdrop-blur-3xl": [{ property: "backdrop-filter", value: "blur(64px)" }],
+  "border-collapse": [{ property: "border-collapse", value: "collapse" }],
+  "border-separate": [{ property: "border-collapse", value: "separate" }],
+  "transition-shadow": [{ property: "transition-property", value: "box-shadow" }],
+  "animate-in": [{ property: "animation-name", value: "enter" }],
+  "animate-out": [{ property: "animation-name", value: "exit" }],
+  "fade-in": [{ property: "--tw-enter-opacity", value: "1" }],
+  "fade-out": [{ property: "--tw-exit-opacity", value: "0" }],
+  "table-auto": [{ property: "table-layout", value: "auto" }],
+  "table-fixed": [{ property: "table-layout", value: "fixed" }],
+  "caption-top": [{ property: "caption-side", value: "top" }],
+  "caption-bottom": [{ property: "caption-side", value: "bottom" }],
 };
 
 const SPACING_PROPS: Record<string, string[]> = {
@@ -202,6 +233,21 @@ const ARBITRARY_PROPS: Record<string, string> = {
   "max-w": "max-width", "min-w": "min-width", "max-h": "max-height",
   "min-h": "min-height", p: "padding", m: "margin", top: "top",
   bottom: "bottom", left: "left", right: "right",
+  mt: "margin-top", mb: "margin-bottom", ml: "margin-left", mr: "margin-right",
+  ms: "margin-inline-start", me: "margin-inline-end",
+  pt: "padding-top", pb: "padding-bottom", pl: "padding-left", pr: "padding-right",
+  ps: "padding-inline-start", pe: "padding-inline-end",
+  start: "inset-inline-start", end: "inset-inline-end",
+  transition: "transition-property", "will-change": "will-change",
+  "outline-offset": "outline-offset", origin: "transform-origin",
+  indent: "text-indent", "scroll-m": "scroll-margin", "scroll-p": "scroll-padding",
+  "rounded-t": "border-top-left-radius", "rounded-b": "border-bottom-left-radius",
+  "rounded-l": "border-top-left-radius", "rounded-r": "border-top-right-radius",
+  "rounded-tl": "border-top-left-radius", "rounded-tr": "border-top-right-radius",
+  "rounded-bl": "border-bottom-left-radius", "rounded-br": "border-bottom-right-radius",
+  "border-t": "border-top-width", "border-b": "border-bottom-width",
+  "border-l": "border-left-width", "border-r": "border-right-width",
+  "max-h": "max-height", "min-w": "min-width",
 };
 
 function withOpacity(color: string, opacity: string | undefined): string {
@@ -283,10 +329,24 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
   if (body === "line-clamp-none")
     return done([{ property: "-webkit-line-clamp", value: "none" }]);
 
+  // text-(--shell-foreground): a color-named variable is a color, not a
+  // font-size (Tailwind's untyped shorthand defaults to font-size, but
+  // DockFlow uses color variables here; mapping to font-size produced
+  // unresolvable style-value losses). --text-* stays font-size.
+  if ((m = body.match(/^text-\(--([a-z0-9-]+)\)$/)) &&
+      !m[1]!.startsWith("text-") &&
+      /(foreground|background|ink|accent|muted|primary|secondary|destructive|border|ring|color|fill|ground|sheet|surface|warning|success|info|magenta|cyan|yellow|green|red|blue)/.test(m[1]!))
+    return done([{ property: "color", value: `var(--${m[1]})` }]);
+
   // CSS-variable shorthand: rounded-(--button-radius), bg-(--brand)
   if ((m = body.match(/^([a-z-]+)-\(--([a-z0-9-]+)\)$/)) && ARBITRARY_PROPS[m[1]!])
     return done([{ property: ARBITRARY_PROPS[m[1]!]!, value: `var(--${m[2]})` }]);
 
+  // typed arbitrary: text-[color:var(--x)], text-[length:12px], bg-[color:...]
+  if ((m = body.match(/^([a-z-]+)-\[(color|length|percentage|number):(.+)\]$/))) {
+    const prop = m[2] === "color" ? COLOR_PROPS[m[1]!] : ARBITRARY_PROPS[m[1]!];
+    if (prop) return done([{ property: prop, value: m[3]!.replace(/_/g, " ") }]);
+  }
   // arbitrary values for heads the base subset lacks
   if ((m = body.match(/^([a-z]+(?:-[a-z]+)?)-\[(.+)\]$/)) && ARBITRARY_PROPS[m[1]!])
     return done([{ property: ARBITRARY_PROPS[m[1]!]!,
@@ -344,6 +404,76 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
         semibold: 600, bold: 700, extrabold: 800, black: 900 }[m[1]!]!) }]);
   if ((m = body.match(/^font-([a-z][a-z0-9-]*)$/)))
     return done([{ property: "font-family", value: `var(--font-${m[1]})` }]);
+  // group/plate, peer/x markers (variant anchors, no declarations)
+  if ((m = body.match(/^(group|peer)\/.+$/)))
+    return done([{ property: "--marker", value: m[1]! }]);
+  // tw-animate enter/exit helpers
+  if ((m = body.match(/^(fade|zoom)-(in|out)-(\d+)$/)))
+    return done([{ property: m[1] === "fade"
+      ? `--tw-${m[2] === "in" ? "enter" : "exit"}-opacity`
+      : `--tw-${m[2] === "in" ? "enter" : "exit"}-scale`,
+      value: String(Number(m[3]) / 100) }]);
+  if ((m = body.match(/^slide-(in|out)-(from|to)-(top|bottom|left|right)-(\d+(?:\.\d+)?)$/))) {
+    const dist = SPACING[m[4]!] ?? `${Number(m[4]) * 0.25}rem`;
+    const sign = (m[3] === "top" || m[3] === "left") === (m[2] === "from") ? "-" : "";
+    return done([{ property: m[3] === "top" || m[3] === "bottom"
+      ? `--tw-${m[1] === "in" ? "enter" : "exit"}-translate-y`
+      : `--tw-${m[1] === "in" ? "enter" : "exit"}-translate-x`,
+      value: `${sign}${dist}` }]);
+  }
+  // outline-offset
+  if ((m = body.match(/^outline-offset-(\d+)$/)))
+    return done([{ property: "outline-offset", value: `${m[1]}px` }]);
+  // leading-<token> theme line-height
+  if ((m = body.match(/^leading-([a-z][a-z0-9-]*)$/)))
+    return done([{ property: "line-height", value: `var(--leading-${m[1]})` }]);
+  // side border colors: border-t-transparent, border-t-primary, border-b-red-500/30
+  if ((m = body.match(/^border-([trblse])-(.+?)(?:\/(\d+))?$/))) {
+    const side = { t: "top", r: "right", b: "bottom", l: "left",
+      s: "inline-start", e: "inline-end" }[m[1]!]!;
+    const tok = m[2]!;
+    const color = tok === "transparent" ? "transparent"
+      : tok === "current" ? "currentColor"
+      : THEME_TOKENS.has(tok) || /^(shell-|surface)/.test(tok) ? `var(--${tok})`
+      : /^[a-z]+-\d+$/.test(tok) ? `var(--color-${tok})` : null;
+    if (color) return done([{ property: `border-${side}-color`,
+      value: withOpacity(color, m[3]) }]);
+  }
+  // palette / white / black colors with optional opacity:
+  // bg-emerald-500/10, border-red-500/25, text-white/55
+  if ((m = body.match(/^([a-z]+)-([a-z]+-\d+|white|black)(?:\/(\d+|\[[^\]]+\]))?$/)) &&
+      COLOR_PROPS[m[1]!]) {
+    const base = m[2] === "white" ? "#fff" : m[2] === "black" ? "#000"
+      : `var(--color-${m[2]})`;
+    return done([{ property: COLOR_PROPS[m[1]!]!, value: withOpacity(base, m[3]) }]);
+  }
+  // shell/surface theme tokens: bg-surface, text-shell-foreground
+  if ((m = body.match(/^([a-z]+)-((?:shell|surface|chrome|terminal|editor|menu|tab|button|input|panel|group|main|highlight|cs|as|fp|sc)-[a-z0-9-]+|surface)(?:\/(\d+))?$/)) &&
+      COLOR_PROPS[m[1]!])
+    return done([{ property: COLOR_PROPS[m[1]!]!,
+      value: withOpacity(`var(--${m[2]})`, m[3]) }]);
+  // CSS-variable shorthand with opacity is a color: text-(--shell-fg)/50
+  if ((m = body.match(/^([a-z]+)-\(--([a-z0-9-]+)\)\/(\d+)$/)) && COLOR_PROPS[m[1]!])
+    return done([{ property: COLOR_PROPS[m[1]!]!,
+      value: withOpacity(`var(--${m[2]})`, m[3]) }]);
+  // typed CSS-variable shorthand: text-(color:--x), ring-(length:--x)
+  if ((m = body.match(/^([a-z-]+)-\((color|length|percentage|number):--([a-z0-9-]+)\)(?:\/(\d+))?$/))) {
+    const prop = m[2] === "color" ? COLOR_PROPS[m[1]!] : ARBITRARY_PROPS[m[1]!];
+    if (prop) return done([{ property: prop,
+      value: withOpacity(`var(--${m[3]})`, m[4]) }]);
+  }
+  // two-sided spacing var/arbitrary: px-(--tab-spacing), mx-[3px], py-[2px]
+  if ((m = body.match(/^(px|py|mx|my)-\(--([a-z0-9-]+)\)$/)) ||
+      (m = body.match(/^(px|py|mx|my)-\[(.+)\]$/))) {
+    const value = m[0].includes("(--") ? `var(--${m[2]})`
+      : m[2]!.replace(/_/g, " ");
+    const sides = { px: ["padding-left", "padding-right"],
+      py: ["padding-top", "padding-bottom"],
+      mx: ["margin-left", "margin-right"],
+      my: ["margin-top", "margin-bottom"] }[m[1]!]!;
+    return done(sides.map((property) => ({ property,
+      value: neg && !value.startsWith("-") ? `-${value}` : value })));
+  }
   // palette color with arbitrary opacity: bg-red-500/[0.08]
   if ((m = body.match(/^([a-z]+)-([a-z]+-\d+)\/\[([0-9.]+)\]$/)) && COLOR_PROPS[m[1]!])
     return done([{ property: COLOR_PROPS[m[1]!]!,
@@ -358,8 +488,8 @@ export function splitVariants(cls: string): { variants: string[]; base: string }
   const parts: string[] = [];
   let depth = 0, cur = "";
   for (const ch of cls) {
-    if (ch === "[") depth++;
-    if (ch === "]") depth--;
+    if (ch === "[" || ch === "(") depth++;
+    if (ch === "]" || ch === ")") depth--;
     if (ch === ":" && depth === 0) { parts.push(cur); cur = ""; }
     else cur += ch;
   }
