@@ -3,7 +3,7 @@
 // snapshots it in ratatui, and (feature `rune-shell`) in Rune.
 // Usage: bun src/convert/aot-components/shell.ts [outDir] [entryFile]
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { componentClosure } from "./closure";
 import { emitCrate, lossSummary } from "./emit";
 import { deriveRemBase } from "./rem-base";
@@ -101,7 +101,7 @@ fn main() {
 }
 `;
 
-if (import.meta.main) {
+if (import.meta.main) { await (async () => {
   const outDir = process.argv[2]
     ?? "/home/hatch/workspace/tmp-work/dockflow-shell-crate";
   const entry = process.argv[3] ?? SHELL_ENTRY;
@@ -111,11 +111,59 @@ if (import.meta.main) {
     `missing=${closure.missing.length}`);
   const remBase = deriveRemBase(DOCKFLOW);
   console.log(`rem base: ${remBase.px}px (${remBase.source})`);
-  const result = emitCrate(closure.modules, closure.components, {
+  // Real Workflow 1 functions for everything the shell closure
+  // imports (store, settings, layout resolution are data logic, not
+  // host stubs): transitive import closure over .ts/.tsx, converted
+  // as one functions crate the components crate depends on.
+  const { convertFunctions } = await import("../aot/functions");
+  const { loadAliases, makeResolver } = await import("../frontend/resolve");
+  const { lowerModule } = await import("../frontend/lower");
+  const resolver = makeResolver(DOCKFLOW, loadAliases(DOCKFLOW));
+  // Data-logic scope only: following every barrel import pulls the
+  // whole app (6,000+ files). Store/settings/layout live in
+  // client+lib; plugin component/function modules already in the
+  // shell closure stay, their deeper imports host-stub by name.
+  const inScope = (f: string) =>
+    f.startsWith("packages/client/src/") ||
+    f.startsWith("packages/lib/src/") ||
+    f.startsWith("plugins/preferences/") ||
+    /^plugins\/[^/]+\/functions\//.test(f);
+  const wf1Files = new Set<string>(closure.files);
+  const wf1Modules = new Map(closure.modules.map((m) => [m.id, m]));
+  const queue = [...closure.files];
+  while (queue.length && wf1Files.size < 6000) {
+    const f = queue.shift()!;
+    let src: string;
+    try { src = readFileSync(join(DOCKFLOW, f), "utf8"); }
+    catch { continue; }
+    const { module } = lowerModule(f, src, resolver);
+    wf1Modules.set(f, module);
+    for (const imp of module.imports)
+      if (imp.resolved && inScope(imp.resolved) && !wf1Files.has(imp.resolved)) {
+        wf1Files.add(imp.resolved); queue.push(imp.resolved);
+      }
+    for (const e of module.exports)
+      if (e.from) {
+        const t = resolver(e.from, f);
+        if (t.resolved && inScope(t.resolved) && !wf1Files.has(t.resolved)) {
+          wf1Files.add(t.resolved); queue.push(t.resolved);
+        }
+      }
+  }
+  console.log(`wf1 closure: ${wf1Files.size} files`);
+  const wf1Dir = join(dirname(outDir), "dockflow-shell-functions");
+  const wf1 = await convertFunctions(DOCKFLOW, wf1Dir, {
+    includeFiles: wf1Files,
+    surfaceNodePath: join(SURFACES, "crates/surface-node"),
+  });
+  console.log(`wf1: ${wf1.modulesEmitted} modules, ` +
+    `${wf1.functionsRegistered} registered, ${wf1.losses.length} losses`);
+  const result = emitCrate([...wf1Modules.values()], closure.components, {
     appPath: DOCKFLOW,
     remBasePx: remBase.px,
     outDir, crateName: "dockflow-shell",
     surfaceNodePath: join(SURFACES, "crates/surface-node"),
+    wf1: { crateName: "converted-app", path: "../dockflow-shell-functions" },
     mainRs,
     extraDeps: {
       "surface-tui": `{ path = "${join(SURFACES, "crates/surface-tui")}" }`,
@@ -134,4 +182,5 @@ if (import.meta.main) {
   console.log(`emitted ${result.components.length} components, ` +
     `${result.wf1Stubs.length} wf1 stubs, ${result.losses.length} losses -> ${outDir}`);
   console.log("loss summary:", JSON.stringify(lossSummary(result.losses), null, 1));
+})();
 }

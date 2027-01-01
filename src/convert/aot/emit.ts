@@ -355,7 +355,7 @@ export function emitModuleValue(name: string, kind: ExportKind): string {
     case "fn": case "class":
       return `Value::func(|__a: &[Value]| ${id}(__a))`;
     case "mutex":
-      return `${id}.lock().unwrap().clone()`;
+      return `rt::__rt_mutex_get(&${id})`;
     case "value":
       return `(*${id}).clone()`;
   }
@@ -371,7 +371,7 @@ export function emitImportValue(env: EmitEnv, imp: ImportRef): string {
     case "fn": case "class":
       return `Value::func(|__a: &[Value]| ${imp.path}::${member}(__a))`;
     case "mutex":
-      return `${imp.path}::${member}.lock().unwrap().clone()`;
+      return `rt::__rt_mutex_get(&${imp.path}::${member})`;
     case "value":
       return `(*${imp.path}::${member}).clone()`;
     case "namespace":
@@ -695,7 +695,7 @@ export function emitAssignTarget(env: EmitEnv, scope: Scope,
         ? `${identLocal(name)}.set("__cell", ${valueCode});`
         : `${identLocal(name)} = ${valueCode};`;
     const kind = env.moduleNames.get(name);
-    if (kind === "mutex") return `*${sanitizeIdent(name)}.lock().unwrap() = ${valueCode};`;
+    if (kind === "mutex") return `rt::__rt_mutex_set(&${sanitizeIdent(name)}, ${valueCode});`;
     if (kind) {
       loss(env, "T1", "aot/assign-const", `assignment to module-level '${name}' not emitted (const/fn)`);
       return `let _ = ${valueCode};`;

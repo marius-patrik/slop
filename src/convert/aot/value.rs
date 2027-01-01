@@ -499,7 +499,17 @@ impl Value {
     }
     pub fn to_node(&self) -> Node {
         match self {
-            Value::Node(n) => (**n).clone(),
+            Value::Node(n) => {
+                // Lazy React element: render now, at insertion, so
+                // context providers above have set their values.
+                if let Some(id) = n.attrs.get("__lazy")
+                    .and_then(|v| v.as_u64()) {
+                    if let Some(f) = take_lazy_element(id) {
+                        return f();
+                    }
+                }
+                (**n).clone()
+            }
             Value::Null | Value::Undefined | Value::Bool(_) =>
                 Node::new(Kind::Fragment),
             Value::Array(a) => {
@@ -1930,17 +1940,17 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("navigator", "platform") =>
             Some(Value::Str(platform_name().into())),
         ("localStorage", "getItem") => f(|a| {
-            host_dispatch("localStorage.getItem", a) }),
+            storage_object("local").get("getItem").call(a) }),
         ("localStorage", "setItem") => f(|a| {
-            host_dispatch("localStorage.setItem", a) }),
+            storage_object("local").get("setItem").call(a) }),
         ("localStorage", "removeItem") => f(|a| {
-            host_dispatch("localStorage.removeItem", a) }),
+            storage_object("local").get("removeItem").call(a) }),
         ("sessionStorage", "getItem") => f(|a| {
-            host_dispatch("sessionStorage.getItem", a) }),
+            storage_object("session").get("getItem").call(a) }),
         ("sessionStorage", "setItem") => f(|a| {
-            host_dispatch("sessionStorage.setItem", a) }),
+            storage_object("session").get("setItem").call(a) }),
         ("sessionStorage", "removeItem") => f(|a| {
-            host_dispatch("sessionStorage.removeItem", a) }),
+            storage_object("session").get("removeItem").call(a) }),
         ("Buffer", "from") => f(|a| buffer_of(bytes_of(&arg(a, 0)))),
         ("Buffer", "alloc") => f(|a| buffer_of(
             vec![0u8; arg(a, 0).to_num().max(0.0) as usize])),
@@ -2328,9 +2338,53 @@ static HOST_LOG: HostStatic<Vec<String>> = HostStatic::new();
 /// `state.lock().unwrap()[i].clone()`: guard temporaries live until
 /// the end of the enclosing statement, so two inline slot reads in
 /// one vec!/call expression deadlock on the second lock.
+// Lazy React elements: JSX for a resolved component creates an
+// element whose render is deferred until insertion (to_node), like
+// React. Eager rendering broke context: children props evaluated in
+// the parent before providers set their values (useSidebar threw).
+thread_local! {
+    static LAZY_ELEMENTS: std::cell::RefCell<
+        std::collections::HashMap<u64, Box<dyn FnOnce() -> Node>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static LAZY_NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+pub fn __rt_lazy_element(f: Box<dyn FnOnce() -> Node>) -> Node {
+    let id = LAZY_NEXT.with(|c| { let v = c.get(); c.set(v + 1); v });
+    LAZY_ELEMENTS.with(|m| m.borrow_mut().insert(id, f));
+    let mut n = Node::new(Kind::Custom);
+    n.attrs.insert("__lazy".to_string(), serde_json::json!(id));
+    n
+}
+fn take_lazy_element(id: u64) -> Option<Box<dyn FnOnce() -> Node>> {
+    LAZY_ELEMENTS.with(|m| m.borrow_mut().remove(&id))
+}
 pub fn __rt_slot(state: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
                  index: usize) -> Value {
     state.lock().unwrap()[index].clone()
+}
+
+/// Read/write a module-level `let` static. Helpers, not inline
+/// `STATIC.lock().unwrap().clone()`: guard temporaries live until the
+/// end of the enclosing statement, so a read inside a call argument
+/// deadlocks against the callee assigning the same static.
+pub fn __rt_mutex_get(
+    cell: &std::sync::LazyLock<std::sync::Mutex<Value>>) -> Value {
+    cell.lock().unwrap().clone()
+}
+pub fn __rt_mutex_set(
+    cell: &std::sync::LazyLock<std::sync::Mutex<Value>>, value: Value) {
+    *cell.lock().unwrap() = value;
+}
+
+/// Read a captured local fn from the captures map. Helper so the
+/// guard drops before the caller invokes the fn (which may snapshot
+/// captures into the same map).
+pub fn __rt_capture_get(
+    captures: &std::sync::Arc<std::sync::Mutex<
+        std::collections::HashMap<String, Value>>>,
+    key: &str) -> Value {
+    captures.lock().unwrap().get(key).cloned()
+        .unwrap_or(Value::Undefined)
 }
 
 impl Value {
@@ -4642,6 +4696,91 @@ fn storage_object(name: &'static str) -> Value {
     obj
 }
 
+
+// ---- zustand: create()(initializer) stores. The store hook is a Host
+// value naming its state in ZUSTAND_STORES; calling it selects from
+// state, .getState/.setState/.subscribe route through host_dispatch.
+static ZUSTAND_STORES: HostStatic<BTreeMap<u64, Value>> = HostStatic::new();
+static ZUSTAND_NEXT: HostStatic<u64> = HostStatic::new();
+
+fn zustand_create(args: &[Value]) -> Value {
+    let initializer = harg(args, 0);
+    if !matches!(initializer, Value::Func(_) | Value::FuncMut(_)
+        | Value::Host(_)) {
+        // Curried form: create<T>()(initializer).
+        return Value::func(|a: &[Value]| zustand_create(a));
+    }
+    let id = ZUSTAND_NEXT.with(|n| {
+        let mut n = n.lock().unwrap(); *n += 1; *n });
+    let set = Value::func(move |a: &[Value]| {
+        zustand_set(id, &harg(a, 0), harg(a, 1).truthy());
+        Value::Undefined
+    });
+    let get = Value::func(move |_| zustand_state(id));
+    let api = Value::object(vec![
+        ("getState".into(), get.clone()),
+        ("setState".into(), set.clone()),
+        ("subscribe".into(), Value::func(|_|
+            Value::func(|_| Value::Undefined))),
+        ("destroy".into(), Value::func(|_| Value::Undefined)),
+    ]);
+    if std::env::var_os("SLOP_TRACE_HOST").is_some() {
+        eprintln!("zustand init {id}"); }
+    let state = initializer.call(&[set, get, api]);
+    if std::env::var_os("SLOP_TRACE_HOST").is_some() {
+        eprintln!("zustand init-done {id}"); }
+    let state = if matches!(state, Value::Object(_)) { state }
+        else { Value::object(vec![]) };
+    ZUSTAND_STORES.with(|m| { m.lock().unwrap().insert(id, state); });
+    Value::Host(format!("zustand.store.{id}"))
+}
+fn zustand_state(id: u64) -> Value {
+    ZUSTAND_STORES.with(|m| m.lock().unwrap().get(&id).cloned()
+        .unwrap_or_else(|| Value::object(vec![])))
+}
+fn zustand_set(id: u64, partial: &Value, replace: bool) {
+    let state = zustand_state(id);
+    let patch = if matches!(partial, Value::Func(_) | Value::FuncMut(_)
+        | Value::Host(_)) {
+        partial.call(&[state.clone()])
+    } else { partial.clone() };
+    if let Value::Object(pairs) = &patch {
+        if replace {
+            ZUSTAND_STORES.with(|m| {
+                m.lock().unwrap().insert(id, patch.clone()); });
+        } else {
+            for (k, v) in pairs.lock().unwrap().clone() {
+                state.set_member(&k, v);
+            }
+        }
+    }
+}
+fn zustand_dispatch(name: &str, args: &[Value]) -> Option<Value> {
+    let rest = name.strip_prefix("zustand.store.")?;
+    let (id_str, member) = match rest.split_once('.') {
+        Some((i, m)) => (i, Some(m)),
+        None => (rest, None),
+    };
+    let id: u64 = id_str.parse().ok()?;
+    Some(match member {
+        None => {
+            let state = zustand_state(id);
+            let selector = harg(args, 0);
+            if matches!(selector, Value::Func(_) | Value::FuncMut(_)
+                | Value::Host(_)) {
+                selector.call(&[state])
+            } else { state }
+        }
+        Some("getState") => zustand_state(id),
+        Some("setState") => {
+            zustand_set(id, &harg(args, 0), harg(args, 1).truthy());
+            Value::Undefined
+        }
+        Some("subscribe") => Value::func(|_| Value::Undefined),
+        Some(_) => Value::Undefined,
+    })
+}
+
 fn host_dispatch(name: &str, args: &[Value]) -> Value {
     if std::env::var_os("SLOP_TRACE_HOST").is_some() {
         eprintln!("host {name}"); }
@@ -4682,7 +4821,121 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
     }
     // Legacy bare t() from useTranslation fallback objects.
     if n == "t" || n == "i18n.t" { return i18n_t(args); }
+    if let Some(v) = zustand_dispatch(n, args) { return v; }
+    if let Some(path) = n.strip_prefix("trpc.proxy") {
+        let path = path.trim_start_matches('.');
+        if let Some(proc) = path.strip_suffix(".queryOptions")
+            .or_else(|| path.strip_suffix(".infiniteQueryOptions")) {
+            let key = Value::array(vec![
+                Value::array(proc.split('.')
+                    .map(|p| Value::str(p)).collect()),
+                Value::object(vec![
+                    ("input".into(), harg(args, 0)),
+                    ("type".into(), Value::str("query")),
+                ]),
+            ]);
+            return Value::object(vec![
+                ("queryKey".into(), key),
+                ("queryFn".into(), Value::func(|_|
+                    promise_of(Value::Null))),
+            ]);
+        }
+        if let Some(proc) = path.strip_suffix(".mutationOptions") {
+            let _ = proc;
+            return Value::object(vec![
+                ("mutationFn".into(), Value::func(|_|
+                    promise_of(Value::Null))),
+            ]);
+        }
+        if path.ends_with(".queryKey") || path.ends_with(".pathKey") {
+            return Value::array(vec![Value::array(
+                path.trim_end_matches(".queryKey")
+                    .trim_end_matches(".pathKey")
+                    .split('.').map(|p| Value::str(p)).collect())]);
+        }
+        // Direct procedure call (client.x.y.query/mutate): no network.
+        return promise_of(Value::Null);
+    }
     match n {
+        "zustand.create" | "zustand.default.create" => {
+            return zustand_create(args);
+        }
+        // Middleware wraps the initializer; persist rehydration from
+        // storage is not modelled (named in the host registry).
+        "zustand/middleware.persist" | "zustand/middleware.devtools"
+        | "zustand/middleware.subscribeWithSelector"
+        | "zustand/middleware.redux" => return harg(args, 0),
+        "zustand/middleware.createJSONStorage" => {
+            return Value::object(vec![
+                ("getItem".into(), Value::func(|_| Value::Null)),
+                ("setItem".into(), Value::func(|_| Value::Undefined)),
+                ("removeItem".into(), Value::func(|_| Value::Undefined)),
+            ]);
+        }
+        // @trpc/tanstack-react-query: context + procedure proxy.
+        // useTRPC() returns a Host proxy; member access extends the
+        // procedure path, .queryOptions/.mutationOptions build react-
+        // query options whose queryFn resolves null (no network).
+        "@trpc/tanstack-react-query.createTRPCContext" => {
+            return Value::object(vec![
+                ("TRPCProvider".into(), Value::object(vec![
+                    ("__react".into(), Value::str("Fragment"))])),
+                ("useTRPC".into(), Value::func(|_|
+                    Value::Host("trpc.proxy".to_string()))),
+                ("useTRPCClient".into(), Value::func(|_|
+                    Value::Host("trpc.proxy".to_string()))),
+            ]);
+        }
+        // better-auth client: no network in the host binding; session
+        // is null (signed-out shell), actions resolve {data,error}.
+        "better-auth/react.createAuthClient"
+        | "better-auth/client.createAuthClient" => {
+            let action = || Value::func(|_| promise_of(Value::object(vec![
+                ("data".into(), Value::Null),
+                ("error".into(), Value::Null),
+            ])));
+            return Value::object(vec![
+                ("useSession".into(), Value::func(|_| Value::object(vec![
+                    ("data".into(), Value::Null),
+                    ("isPending".into(), Value::Bool(false)),
+                    ("error".into(), Value::Null),
+                    ("refetch".into(), Value::func(|_|
+                        promise_of(Value::Null))),
+                ]))),
+                ("getSession".into(), action()),
+                ("signIn".into(), Value::object(vec![
+                    ("email".into(), action()),
+                    ("social".into(), action()),
+                ])),
+                ("signUp".into(), Value::object(vec![
+                    ("email".into(), action()),
+                ])),
+                ("signOut".into(), action()),
+                ("linkSocial".into(), action()),
+                ("twoFactor".into(), Value::object(vec![
+                    ("enable".into(), action()),
+                    ("disable".into(), action()),
+                    ("verifyTotp".into(), action()),
+                ])),
+                ("passkey".into(), Value::object(vec![
+                    ("addPasskey".into(), action()),
+                    ("listUserPasskeys".into(), action()),
+                    ("deletePasskey".into(), action()),
+                ])),
+                ("listSessions".into(), action()),
+                ("revokeSession".into(), action()),
+                ("changePassword".into(), action()),
+                ("$store".into(), Value::object(vec![
+                    ("notify".into(), Value::func(|_| Value::Undefined)),
+                    ("listen".into(), Value::func(|_|
+                        Value::func(|_| Value::Undefined))),
+                ])),
+            ]);
+        }
+        "better-auth/client/plugins.twoFactorClient"
+        | "@better-auth/passkey/client.passkeyClient" => {
+            return Value::object(vec![]);
+        }
         // react-i18next / i18next
         "react-i18next.useTranslation" => {
             return Value::object(vec![

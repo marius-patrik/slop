@@ -57,6 +57,9 @@ export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
         const inner = resolveExport(target, name, depth + 1);
         if ("moduleId" in inner) return inner;
       }
+      // Module-local declaration (not exported): components in the
+      // same module reference it by bare name.
+      if (info.declKinds.has(name)) return { moduleId, local: name };
       return { reason: `export ${name} not found in ${moduleId}` };
     }
     if (!exp.from) {
@@ -99,7 +102,7 @@ export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
     const target = kind === "fn" || kind === "class"
       ? `Value::func(|__a: &[Value]| ${path}::${member}(__a))`
       : kind === "mutex"
-        ? `${path}::${member}.lock().unwrap().clone()`
+        ? `__rt_mutex_get(&${path}::${member})`
         : `(*${path}::${member}).clone()`;
     return { target, origin: r.moduleId, local: r.local };
   };

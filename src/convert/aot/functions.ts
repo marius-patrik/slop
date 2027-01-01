@@ -31,6 +31,9 @@ import { cpus } from "node:os";
 export type ConvertFunctionsOptions = {
   /** only convert files matching this (still indexes the whole tree) */
   include?: RegExp;
+  /** only convert exactly these files (set lookup; a regex built from
+   *  thousands of paths is quadratic against the whole tree) */
+  includeFiles?: ReadonlySet<string>;
   /** cap emitted .ts modules (proof/scale runs) */
   limit?: number;
   /** path to surface-node crate (canonical Value carries Node variant) */
@@ -108,7 +111,8 @@ export async function convertFunctions(
 
   // Resolve export kind through re-export chains.
   const resolveExport = (moduleId: string, name: string, depth = 0):
-    { kind: ExportKind; moduleId: string; local: string } | null => {
+    { kind: ExportKind; moduleId: string; local: string;
+      host?: { source: string; imported: string } } | null => {
     if (depth > 10) return null;
     const info = infos.get(moduleId);
     const exp = info?.exports.get(name);
@@ -128,9 +132,16 @@ export async function convertFunctions(
       // import { X } from '...'; export { X }; — follow the import.
       for (const imp of info.imports) {
         const b = imp.bindings.find((x) => x.local === exp.local && !x.typeOnly);
-        if (b && imp.resolved) {
+        if (!b) continue;
+        if (imp.resolved) {
           const inner = resolveExport(imp.resolved, b.imported, depth + 1);
           if (inner) return inner;
+        } else if (!info.declKinds.has(exp.local)) {
+          // Import-then-export of a host package (export default i18n
+          // from 'i18next'): the value is the host binding itself.
+          // Emitting module::local here referenced a non-existent item.
+          return { kind: exp.kind, moduleId, local: exp.local,
+            host: { source: imp.source, imported: b.imported } };
         }
       }
       return { kind: exp.kind, moduleId, local: exp.local };
@@ -159,7 +170,10 @@ export async function convertFunctions(
   // Component bodies emit as JSX values here; Workflow 2 owns rendering.
   // The registry below still registers .ts functions only.
   let emitFiles = [...emitFilesAll, ...copyFiles];
-  if (opts.include) emitFiles = emitFiles.filter((f) => opts.include!.test(f));
+  if (opts.includeFiles)
+    emitFiles = emitFiles.filter((f) => opts.includeFiles!.has(f));
+  else if (opts.include)
+    emitFiles = emitFiles.filter((f) => opts.include!.test(f));
   if (opts.limit) emitFiles = emitFiles.slice(0, opts.limit);
   const emitSet = new Set(emitFiles);
   const emitModuleIds = new Set(emitFiles.map((f) =>
@@ -246,11 +260,22 @@ export async function convertFunctions(
               imported: "*", kind: "namespace", source: imp.source, members });
           } else {
             const r = resolveExport(imp.resolved, b.imported);
-            env.imports.set(b.local, {
-              path: rustPath(r?.moduleId ?? imp.resolved, file),
-              imported: r?.local ?? b.imported,
-              kind: r?.kind ?? "value", source: imp.source,
-            });
+            if (r?.host || (r && !emitSet.has(r.moduleId))) {
+              // Origin is a host binding, or outside the emitted subset
+              // (re-export chain leaving the include set): host stub,
+              // never a crate path to a module that was not emitted.
+              const source = r?.host?.source ?? imp.source;
+              env.imports.set(b.local, { path: hostRustPath(source),
+                imported: r?.host?.imported ?? b.imported,
+                kind: "host", source });
+              addHost(source, r?.host?.imported ?? b.imported);
+            } else {
+              env.imports.set(b.local, {
+                path: rustPath(r?.moduleId ?? imp.resolved, file),
+                imported: r?.local ?? b.imported,
+                kind: r?.kind ?? "value", source: imp.source,
+              });
+            }
           }
         } else {
           const source = imp.kind === "module" && imp.resolved && isCopyFile(imp.resolved)
@@ -301,6 +326,7 @@ export async function convertFunctions(
   // Copy components unchanged (mirrored at tree root, beside src/).
   let componentsCopied = 0;
   for (const file of copyFiles) {
+    if (opts.includeFiles && !opts.includeFiles.has(file)) continue;
     if (opts.include && !opts.include.test(file) && !opts.limit) continue;
     if (opts.limit && componentsCopied >= opts.limit) break;
     const dest = join(outDir, file);
@@ -412,6 +438,7 @@ export async function convertFunctions(
       `    { let mut done = DONE.lock().unwrap();\n` +
       `      if done.len() < MODULES.len() { done.resize(MODULES.len(), false); }\n` +
       `      if done[index] { return; } done[index] = true; }\n` +
+      `    if std::env::var_os("SLOP_TRACE_INIT").is_some() { eprintln!("init {}", MODULES[index].0); }\n` +
       `    STACK.with(|s| s.borrow_mut().push(index));\n` +
       `    for dep in MODULES[index].1 { dep(); }\n` +
       `    if let Some(init) = MODULES[index].2 { let _ = init(); }\n` +
@@ -637,10 +664,11 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
         const init = d.init ? emitExpr(env, scope, d.init) : "Value::Undefined";
         if (d.pattern.k === "name") {
           const id = sanitizeIdent(d.pattern.name);
+          const trace = `if std::env::var_os("SLOP_TRACE_INIT").is_some() { eprintln!("static ${mod.id}#${d.pattern.name}"); } `;
           if (s.kind === "const") {
-            lines.push(`pub static ${id}: LazyLock<Value> = LazyLock::new(|| ${init});`);
+            lines.push(`pub static ${id}: LazyLock<Value> = LazyLock::new(|| { ${trace}${init} });`);
           } else {
-            lines.push(`pub static ${id}: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(${init}));`);
+            lines.push(`pub static ${id}: LazyLock<Mutex<Value>> = LazyLock::new(|| { ${trace}Mutex::new(${init}) });`);
           }
           if (d.init?.k === "fn" && exportedLocals.has(d.pattern.name)) {
             // Registry call target must be a fn item: emit a shim.
