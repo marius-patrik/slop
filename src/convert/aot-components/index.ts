@@ -4,4 +4,4 @@ export { emitComponents, emitCrate, lossSummary,
   type EmitCrateOptions, type EmitCrateResult } from "./emit";
 export { EmitCtx, emitExpr, emitStmt, emitStmts, emitPatternBind,
   rustIdent, rustStr, snake, pascal, patternNames,
-  type EmitHooks } from "./expr";
+  type EmitHooks } from "../aot/expr";

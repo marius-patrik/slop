@@ -7,7 +7,7 @@ import type { ComponentIndex, Expr, Loss, Module, Pattern } from "../ir";
 import {
   EmitCtx, emitExpr, emitPatternBind, emitStmts, freeNames, pascal, patternNames,
   rustIdent, rustStr, snake,
-} from "./expr";
+} from "../aot/expr";
 
 export type Wf1Ref = { module: string; name: string };
 export type EmittedComponent = {

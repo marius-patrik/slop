@@ -8,7 +8,7 @@ import type { ComponentIndex, Loss, Module } from "../ir";
 import {
   emitComponent, moduleFile, type EmittedComponent, type Wf1Ref,
 } from "./component";
-import { rustStr, snake } from "./expr";
+import { rustStr, snake } from "../aot/expr";
 
 export type EmitCrateOptions = {
   outDir: string;
@@ -27,7 +27,7 @@ export type EmitCrateResult = {
 };
 
 const supportRs = () => readFileSync(
-  join(import.meta.dir, "support.rs"), "utf8");
+  join(import.meta.dir, "..", "aot", "support.rs"), "utf8");
 
 function writeModTree(root: string, files: Map<string, string>,
     written: string[]) {
