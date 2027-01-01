@@ -225,10 +225,12 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       const { scanAppCss } = await import("../frontend/project");
       const remBase = deriveRemBase(appPath);
       log(`  rem base: ${remBase.px}px (${remBase.source})`);
+      const appCss = scanAppCss(appPath);
       const wf2 = emitCrate(ir.modules, ir.components, {
         appPath,
         remBasePx: remBase.px,
-        cssVars: scanAppCss(appPath).cssVars,
+        cssVars: appCss.cssVars,
+        cssClasses: appCss.cssClasses,
         outDir: join(outDir, "components-rust"),
         surfaceNodePath: join(slopRoot, "packages", "surfaces", "crates", "surface-node"),
         // Components call the real Workflow 1 functions crate; one Value.

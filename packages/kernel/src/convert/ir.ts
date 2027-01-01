@@ -46,8 +46,10 @@ export type NodeStyle = {
     variantDecls: VariantStyleDecl[] }[];
   unknownClasses: string[];
   classExpr?: Expr;
-  inlineDynamic?: { property: string; value: Expr }[];
-  inlineSpread?: Expr[];
+  /** Dynamic inline entries in source order (later wins, React
+   *  semantics): `order` interleaves dynamic props and spreads. */
+  inlineDynamic?: { property: string; value: Expr; order?: number }[];
+  inlineSpread?: { expr: Expr; order?: number }[];
 };
 
 export type Pattern =

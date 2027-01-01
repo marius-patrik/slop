@@ -6727,115 +6727,430 @@ pub fn __rt_take_thrown() -> Value {
         ("message".into(), Value::Str("thrown value".into()))]))
 }
 
-/// Runtime inline style (style={{ width: x }}): dynamic values applied
-/// to the surface Style at render. Numbers are px (React semantics for
-/// dimensional properties); strings parse px/rem/%/unitless.
-pub fn __rt_px(v: &Value) -> Option<f32> {
-    match v {
+/// Runtime style application: dynamic className (opaque props, state
+/// strings) and dynamic inline style (style objects, spreads) applied
+/// to the surface Style at render with React/CSS semantics. Value
+/// parsing is the canonical surface-node parser (css_color/css_length/
+/// css_px), shared with the surface resolver; anything that only
+/// resolves with ancestor custom properties or container geometry is
+/// carried verbatim in Style.extra for that resolver, never dropped
+/// and never clearing a value static emission already set.
+pub type __RtClassTable =
+    &'static [(&'static str, &'static [(&'static str, &'static str, &'static str)])];
+pub type __RtVars = &'static [(&'static str, &'static str)];
+
+fn __rt_env(rem_px: f32) -> surface_node::SurfaceEnv {
+    surface_node::SurfaceEnv { rem_px, ..Default::default() }
+}
+
+/// React style keys are camelCase (backgroundColor), CSS custom
+/// properties keep their name, vendor prefixes kebab-case.
+fn __rt_property_name(property: &str) -> String {
+    if property.starts_with("--") { return property.to_string(); }
+    if property == "cssFloat" { return "float".to_string(); }
+    let mut out = String::new();
+    for (i, ch) in property.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 { out.push('-'); }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    // WebkitTransform -> -webkit-transform
+    if out.starts_with("webkit-") || out.starts_with("moz-")
+        || out.starts_with("ms-") || out.starts_with("o-") {
+        format!("-{out}")
+    } else { out }
+}
+
+pub fn __rt_apply_inline(style: &mut Style, property: &str, v: &Value,
+                         rem_px: f32) {
+    if matches!(v, Value::Undefined | Value::Null | Value::Bool(false)) {
+        return;
+    }
+    let property = __rt_property_name(property);
+    let property = property.as_str();
+    if property.starts_with("--") {
+        style.extra.insert(property.to_string(), v.to_js_string());
+        return;
+    }
+    let env = __rt_env(rem_px);
+    let font_px = style.font_size.unwrap_or(rem_px);
+    // String values: resolve var() against this node's own custom
+    // properties; unresolved vars carry verbatim for the surface
+    // resolver (ancestors may define them).
+    let text: Option<String> = match v {
+        Value::Str(s) => {
+            let s = s.trim().trim_end_matches("!important").trim();
+            match surface_node::resolve_css_vars(s,
+                &|name| style.extra.get(name).cloned()) {
+                Some(r) => Some(surface_node::resolve_light_dark(&r, true)),
+                None => {
+                    style.extra.insert(property.to_string(), s.to_string());
+                    return;
+                }
+            }
+        }
+        _ => None,
+    };
+    let num: Option<f32> = match v {
         Value::Num(n) => Some(*n as f32),
-        Value::Str(s) => {
-            let s = s.trim();
-            if let Some(x) = s.strip_suffix("px") { x.trim().parse().ok() }
-            else if let Some(x) = s.strip_suffix("rem") {
-                x.trim().parse::<f32>().ok().map(|n| n * 14.0)
-            } else { s.parse().ok() }
-        }
         _ => None,
+    };
+    // Carry verbatim when a typed parse fails: the surface resolver
+    // retries with ancestor customs + real container geometry.
+    macro_rules! carry {
+        () => {{
+            style.extra.insert(property.to_string(),
+                text.clone().unwrap_or_else(|| v.to_js_string()));
+            return;
+        }};
     }
-}
-pub fn __rt_length(v: &Value) -> Option<Length> {
-    match v {
-        Value::Num(n) => Some(Length::Px(*n as f32)),
-        Value::Str(s) => {
-            let s = s.trim();
-            if s == "auto" { return Some(Length::Auto); }
-            if let Some(x) = s.strip_suffix('%') {
-                return x.trim().parse::<f32>().ok().map(Length::Percent);
+    macro_rules! set_len {
+        ($field:ident) => {{
+            let parsed = match (num, &text) {
+                (Some(n), _) => Some(Length::Px(n)),
+                (_, Some(t)) => surface_node::css_length(t, &env, font_px),
+                _ => None,
+            };
+            match parsed {
+                Some(l) => style.$field = Some(l),
+                None => carry!(),
             }
-            __rt_px(v).map(Length::Px)
-        }
-        _ => None,
+        }};
     }
-}
-pub fn __rt_color(v: &Value) -> Option<Color> {
-    let s = match v { Value::Str(s) => s.trim().to_string(), _ => return None };
-    if s == "currentColor" { return Some(Color::current()); }
-    if s == "transparent" {
-        return Some(Color { r: 0, g: 0, b: 0, a: 0, current: false });
+    macro_rules! set_px {
+        ($field:ident) => {{
+            let parsed = match (num, &text) {
+                (Some(n), _) => Some(n),
+                (_, Some(t)) => surface_node::css_px(t, &env, font_px, None),
+                _ => None,
+            };
+            match parsed {
+                Some(x) => style.$field = Some(x),
+                None => carry!(),
+            }
+        }};
     }
-    if let Some(hex) = s.strip_prefix('#') {
-        let h = if hex.len() == 3 || hex.len() == 4 {
-            hex.chars().flat_map(|c| [c, c]).collect::<String>()
-        } else { hex.to_string() };
-        if h.len() == 6 || h.len() == 8 {
-            let n = u32::from_str_radix(&h, 16).ok()?;
-            return Some(if h.len() == 6 {
-                Color { r: (n >> 16) as u8, g: (n >> 8) as u8, b: n as u8,
-                    a: 255, current: false }
-            } else {
-                Color { r: (n >> 24) as u8, g: (n >> 16) as u8,
-                    b: (n >> 8) as u8, a: n as u8, current: false }
-            });
-        }
+    macro_rules! set_color {
+        ($field:ident) => {{
+            match text.as_deref()
+                .and_then(|t| surface_node::css_color(t, true)) {
+                Some(c) => style.$field = Some(c),
+                None => carry!(),
+            }
+        }};
     }
-    None
-}
-pub fn __rt_apply_inline(style: &mut Style, property: &str, v: &Value) {
-    if matches!(v, Value::Undefined | Value::Null) { return; }
+    macro_rules! set_str {
+        ($field:ident) => {{
+            style.$field = Some(text.clone()
+                .unwrap_or_else(|| v.to_js_string()));
+        }};
+    }
     match property {
-        "width" => style.width = __rt_length(v),
-        "height" => style.height = __rt_length(v),
-        "min-width" => style.min_width = __rt_length(v),
-        "min-height" => style.min_height = __rt_length(v),
-        "max-width" => style.max_width = __rt_length(v),
-        "max-height" => style.max_height = __rt_length(v),
-        "flex-basis" => style.flex_basis = __rt_length(v),
-        "gap" | "row-gap" | "column-gap" => style.gap = __rt_px(v),
-        "font-size" => style.font_size = __rt_px(v),
-        "line-height" => style.line_height = __rt_px(v),
-        "letter-spacing" => style.letter_spacing = __rt_px(v),
-        "border-radius" => style.border_radius = __rt_px(v),
-        "border-width" => style.border_width = __rt_px(v),
-        "opacity" => style.opacity = match v {
-            Value::Num(n) => Some(*n as f32),
-            _ => __rt_px(v),
-        },
-        "flex-grow" => style.flex_grow = __rt_px(v),
-        "flex-shrink" => style.flex_shrink = __rt_px(v),
-        "z-index" => style.z_index = __rt_px(v).map(|n| n as i32),
-        "order" => style.order = __rt_px(v).map(|n| n as i32),
-        "color" => style.color = __rt_color(v),
-        "background" | "background-color" => style.background = __rt_color(v),
-        "border-color" => style.border_color = __rt_color(v),
-        "fill" => style.fill = __rt_color(v),
-        "stroke" => style.stroke = __rt_color(v),
-        "padding" => if let Some(px) = __rt_px(v) {
-            style.padding = Some(Edges { top: px, right: px, bottom: px, left: px });
-        },
-        "margin" => if let Some(px) = __rt_px(v) {
-            style.margin = Some(Edges { top: px, right: px, bottom: px, left: px });
-        },
-        "top" | "right" | "bottom" | "left" => {
-            let inset = style.inset.get_or_insert_with(Default::default);
-            let len = __rt_length(v);
-            match property {
-                "top" => inset.top = len,
-                "right" => inset.right = len,
-                "bottom" => inset.bottom = len,
-                _ => inset.left = len,
+        "width" => set_len!(width),
+        "height" => set_len!(height),
+        "min-width" => set_len!(min_width),
+        "min-height" => set_len!(min_height),
+        "max-width" => {
+            if text.as_deref() == Some("none") { style.max_width = None; }
+            else { set_len!(max_width); }
+        }
+        "max-height" => {
+            if text.as_deref() == Some("none") { style.max_height = None; }
+            else { set_len!(max_height); }
+        }
+        "flex-basis" => set_len!(flex_basis),
+        "gap" | "row-gap" | "column-gap" => {
+            if let Some(t) = &text {
+                if surface_node::split_ws_top(t).len() > 1 { carry!(); }
+            }
+            set_px!(gap);
+        }
+        "font-size" => set_px!(font_size),
+        "letter-spacing" => {
+            if text.as_deref() != Some("normal") {
+                set_px!(letter_spacing);
             }
         }
-        "display" => style.display = Some(v.to_js_string()),
-        "position" => style.position = Some(v.to_js_string()),
-        "overflow" | "overflow-x" | "overflow-y" =>
-            style.overflow = Some(v.to_js_string()),
-        "visibility" => style.visibility = Some(v.to_js_string()),
-        "cursor" => style.cursor = Some(v.to_js_string()),
-        "transform" => style.transform = Some(v.to_js_string()),
-        "font-family" => style.font_family = Some(v.to_js_string()),
-        "font-weight" => style.font_weight = __rt_px(v).map(|n| n as u16),
-        _ => {
-            style.extra.insert(property.to_string(), v.to_js_string());
+        "line-height" => {
+            if let Some(n) = num {
+                style.line_height_ratio = Some(n);
+            } else if let Some(t) = &text {
+                if t == "normal" { /* default */ }
+                else if let Ok(n) = t.parse::<f32>() {
+                    style.line_height_ratio = Some(n);
+                } else { set_px!(line_height); }
+            } else { carry!(); }
         }
+        "border-radius" => set_px!(border_radius),
+        "border-width" => set_px!(border_width),
+        "stroke-width" => set_px!(stroke_width),
+        "outline-offset" => set_px!(outline_offset),
+        "opacity" => {
+            let parsed = num.or_else(|| text.as_deref().and_then(|t| {
+                t.strip_suffix('%')
+                    .and_then(|x| x.parse::<f32>().ok()).map(|x| x / 100.0)
+                    .or_else(|| t.parse::<f32>().ok())
+            }));
+            match parsed {
+                Some(x) => style.opacity = Some(x),
+                None => carry!(),
+            }
+        }
+        "flex-grow" => set_px!(flex_grow),
+        "flex-shrink" => set_px!(flex_shrink),
+        "z-index" => {
+            let parsed = num.map(|n| n as i32).or_else(||
+                text.as_deref().and_then(|t| t.parse::<i32>().ok()));
+            match parsed {
+                Some(x) => style.z_index = Some(x),
+                None => {
+                    if text.as_deref() != Some("auto") { carry!(); }
+                }
+            }
+        }
+        "order" => {
+            let parsed = num.map(|n| n as i32).or_else(||
+                text.as_deref().and_then(|t| t.parse::<i32>().ok()));
+            match parsed {
+                Some(x) => style.order = Some(x),
+                None => carry!(),
+            }
+        }
+        "color" => set_color!(color),
+        "background-color" => {
+            if text.as_deref().map(|t| t.contains("gradient("))
+                .unwrap_or(false) {
+                set_str!(background_image);
+            } else { set_color!(background); }
+        }
+        "background" => {
+            match text.as_deref()
+                .and_then(|t| surface_node::css_color(t, true)) {
+                Some(c) => style.background = Some(c),
+                None => set_str!(background_image),
+            }
+        }
+        "border-color" => set_color!(border_color),
+        "fill" => {
+            if text.as_deref() == Some("none") {
+                style.fill = Some(Color { r: 0, g: 0, b: 0, a: 0,
+                                          current: false });
+            } else { set_color!(fill); }
+        }
+        "stroke" => {
+            if text.as_deref() == Some("none") {
+                style.stroke = Some(Color { r: 0, g: 0, b: 0, a: 0,
+                                            current: false });
+            } else { set_color!(stroke); }
+        }
+        "padding" | "margin" => {
+            let vals: Option<Vec<f32>> = match (num, &text) {
+                (Some(n), _) => Some(vec![n]),
+                (_, Some(t)) => surface_node::split_ws_top(t).iter()
+                    .map(|p| surface_node::css_px(p, &env, font_px, None))
+                    .collect(),
+                _ => None,
+            };
+            match vals {
+                Some(vals) if !vals.is_empty() && vals.len() <= 4 => {
+                    let t = vals[0];
+                    let r = *vals.get(1).unwrap_or(&t);
+                    let b = *vals.get(2).unwrap_or(&t);
+                    let l = *vals.get(3).unwrap_or(&r);
+                    let edges = Edges { top: t, right: r,
+                                        bottom: b, left: l };
+                    if property == "padding" { style.padding = Some(edges); }
+                    else { style.margin = Some(edges); }
+                }
+                _ => carry!(),
+            }
+        }
+        "top" | "right" | "bottom" | "left"
+        | "inset-inline-start" | "inset-inline-end" => {
+            let side = match property {
+                "inset-inline-start" => "left",
+                "inset-inline-end" => "right",
+                other => other,
+            };
+            if text.as_deref() == Some("auto") { return; }
+            let parsed = match (num, &text) {
+                (Some(n), _) => Some(Length::Px(n)),
+                (_, Some(t)) => surface_node::css_length(t, &env, font_px),
+                _ => None,
+            };
+            match parsed {
+                Some(l) => {
+                    let inset = style.inset.get_or_insert_with(Default::default);
+                    match side {
+                        "top" => inset.top = Some(l),
+                        "right" => inset.right = Some(l),
+                        "bottom" => inset.bottom = Some(l),
+                        _ => inset.left = Some(l),
+                    }
+                }
+                None => carry!(),
+            }
+        }
+        "display" => set_str!(display),
+        "position" => set_str!(position),
+        "overflow" | "overflow-x" | "overflow-y" => set_str!(overflow),
+        "visibility" => set_str!(visibility),
+        "cursor" => set_str!(cursor),
+        "transform" => set_str!(transform),
+        "font-family" => set_str!(font_family),
+        "font-style" => set_str!(font_style),
+        "font-weight" => {
+            let parsed = num.map(|n| n as u16).or_else(||
+                text.as_deref().and_then(|t| match t {
+                    "normal" => Some(400), "bold" => Some(700),
+                    "lighter" => Some(300), "bolder" => Some(700),
+                    _ => t.parse::<f32>().ok().map(|n| n as u16),
+                }));
+            match parsed {
+                Some(x) => style.font_weight = Some(x),
+                None => carry!(),
+            }
+        }
+        "flex-direction" => set_str!(flex_direction),
+        "flex-wrap" => set_str!(flex_wrap),
+        "align-items" => set_str!(align_items),
+        "align-self" => set_str!(align_self),
+        "align-content" => set_str!(align_content),
+        "justify-content" => set_str!(justify_content),
+        "justify-items" => set_str!(justify_items),
+        "white-space" => set_str!(white_space),
+        "text-align" => set_str!(text_align),
+        "text-transform" => set_str!(text_transform),
+        "text-decoration" | "text-decoration-line" =>
+            set_str!(text_decoration),
+        "object-fit" => set_str!(object_fit),
+        "pointer-events" => set_str!(pointer_events),
+        "user-select" => set_str!(user_select),
+        "border-style" => set_str!(border_style),
+        "box-shadow" => set_str!(shadow),
+        "background-image" => set_str!(background_image),
+        "grid-template-columns" => set_str!(grid_template_columns),
+        "grid-template-rows" => set_str!(grid_template_rows),
+        "grid-column" => set_str!(grid_column),
+        "grid-row" => set_str!(grid_row),
+        "aspect-ratio" => {
+            let parsed = num.or_else(|| text.as_deref().and_then(|t| {
+                if let Some((a, b)) = t.split_once('/') {
+                    match (a.trim().parse::<f32>(),
+                           b.trim().parse::<f32>()) {
+                        (Ok(a), Ok(b)) if b != 0.0 => Some(a / b),
+                        _ => None,
+                    }
+                } else { t.parse::<f32>().ok() }
+            }));
+            match parsed {
+                Some(x) => style.aspect_ratio = Some(x),
+                None => carry!(),
+            }
+        }
+        // Everything else (shorthands the resolver folds, properties
+        // with no typed field yet) carries verbatim in extra.
+        _ => carry!(),
+    }
+}
+
+/// Dynamic style value: object entries in order (later wins), arrays
+/// of style objects, null/false/undefined contribute nothing. A string
+/// is not a React style object; it carries named in extra.
+pub fn __rt_apply_style_object(style: &mut Style, v: &Value, rem_px: f32) {
+    match v {
+        Value::Object(o) => {
+            let entries: Vec<(String, Value)> =
+                o.lock().unwrap().clone();
+            for (k, val) in &entries {
+                if k.starts_with("__") { continue; }
+                __rt_apply_inline(style, k, val, rem_px);
+            }
+        }
+        Value::Array(a) => {
+            let items: Vec<Value> = a.lock().unwrap().clone();
+            for item in &items {
+                __rt_apply_style_object(style, item, rem_px);
+            }
+        }
+        Value::Undefined | Value::Null | Value::Bool(_) => {}
+        other => {
+            style.extra.insert("style".to_string(), other.to_js_string());
+        }
+    }
+}
+
+/// Dynamic className resolved at render against the canonical utility
+/// table emitted as data with the crate (class token -> variant decls,
+/// generated by running the same TS resolver static lowering uses over
+/// every class-shaped string in the corpus) plus the theme/app CSS
+/// variable table. clsx semantics: strings, arrays, {class: truthy}
+/// objects. A class outside the table (constructed at runtime, e.g.
+/// `bg-${color}-500`, or outside the resolved subset) lands in
+/// Style.extra as `class:<token>` for the surface resolver to
+/// name-drop; it is never silently ignored.
+pub fn __rt_apply_classes(style: &mut Style, v: &Value,
+                          table: __RtClassTable, vars: __RtVars,
+                          rem_px: f32) {
+    fn apply_token(style: &mut Style, token: &str, table: __RtClassTable,
+                   vars: __RtVars, rem_px: f32) {
+        let Ok(idx) = table.binary_search_by(|(name, _)| name.cmp(&token))
+            else {
+                style.extra.insert(format!("class:{token}"),
+                                   token.to_string());
+                return;
+            };
+        for (variant, property, value) in table[idx].1 {
+            // Theme/app vars resolve now; node/ancestor customs are
+            // left for the surface resolver via extra.
+            let resolved = surface_node::resolve_css_vars(value, &|name| {
+                let bare = name.trim_start_matches("--");
+                vars.binary_search_by(|(n, _)| n.cmp(&bare))
+                    .ok().map(|i| vars[i].1.to_string())
+                    .or_else(|| style.extra.get(name).cloned())
+            });
+            let target: &mut Style = if variant.is_empty() {
+                style
+            } else {
+                style.variants.entry(variant.to_string())
+                    .or_insert_with(|| Box::new(Style::default()))
+            };
+            match resolved {
+                Some(text) => __rt_apply_inline(
+                    target, property, &Value::Str(text), rem_px),
+                None => {
+                    target.extra.insert(property.to_string(),
+                                        value.to_string());
+                }
+            }
+        }
+    }
+    match v {
+        Value::Str(s) => {
+            for token in s.split_whitespace() {
+                apply_token(style, token, table, vars, rem_px);
+            }
+        }
+        Value::Array(a) => {
+            let items: Vec<Value> = a.lock().unwrap().clone();
+            for item in &items {
+                __rt_apply_classes(style, item, table, vars, rem_px);
+            }
+        }
+        Value::Object(o) => {
+            let entries: Vec<(String, Value)> =
+                o.lock().unwrap().clone();
+            for (k, val) in &entries {
+                if val.truthy() {
+                    for token in k.split_whitespace() {
+                        apply_token(style, token, table, vars, rem_px);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }

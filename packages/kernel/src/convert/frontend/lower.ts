@@ -1,8 +1,7 @@
 // Lowering: ESTree AST -> slop.convert/1 IR. Generic over the language:
 // almost every construct lowers to data the Rust runtime executes; what
 // cannot is a named Loss (file:line), never a silent rewrite.
-import { tailwindClass } from "../../tsx-rune/ir";
-import { extraClass, splitVariants, themeClass } from "./tailwind-extra";
+import { resolveUtilityClass, splitVariants } from "./tailwind-extra";
 import type {
   Arg, ClassMember, ComponentIndex, Expr, FunctionIndex, JsxAttr, Loss,
   Module, ModuleImport, NodeStyle, ObjProp, Param, Pattern, Stmt,
@@ -179,7 +178,7 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
   const addStatic = (text: string) => {
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
-      const decls = (/^font-\(--/.test(base) ? extraClass(base) : undefined) ?? themeClass(base) ?? tailwindClass(base) ?? extraClass(base);
+      const decls = resolveUtilityClass(base);
       if (!decls && ctx.cssClass(base)) {
         const entry = ctx.cssClass(base)!;
         for (const d of entry.decls)
@@ -206,7 +205,7 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
       { when, decls: [], variantDecls: [] };
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
-      const decls = (/^font-\(--/.test(base) ? extraClass(base) : undefined) ?? themeClass(base) ?? tailwindClass(base) ?? extraClass(base);
+      const decls = resolveUtilityClass(base);
       if (!decls && ctx.cssClass(base)) {
         const css = ctx.cssClass(base)!;
         for (const d of css.decls)
@@ -375,29 +374,43 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
   if (classVal) {
     const v = classVal.type === "JSXExpressionContainer" ? classVal.expression : classVal;
     if (!addClassExpr(v)) {
+      // Opaque remainder is kept as an expression and resolved at render
+      // against the canonical utility table emitted as data with the
+      // crate (emit.ts classTableRs + __rt_apply_classes in value.rs);
+      // classes outside the table land in Style.extra by name there.
       st.classExpr = opaque.length === 1 ? opaque[0]
         : { k: "array", items: opaque.map((e) => ({ expr: e })) };
-      ctx.loss("T1", "convert/dynamic-class", node,
-        "dynamic className partially resolved (static/cva/conditional/template/const parts); opaque remainder kept as expression for runtime Tailwind resolution", true);
     }
   }
   if (styleVal) {
     const v = styleVal.type === "JSXExpressionContainer" ? styleVal.expression : styleVal;
     if (v.type === "ObjectExpression") {
+      let order = 0;
       for (const p of v.properties) {
         if (p.type === "SpreadElement") {
-          (st.inlineSpread ??= []).push(expr(ctx, p.argument)); continue;
+          (st.inlineSpread ??= []).push(
+            { expr: expr(ctx, p.argument), order: order++ });
+          continue;
+        }
+        if (p.computed) {
+          (st.inlineSpread ??= []).push({ order: order++, expr:
+            { k: "object", props: [{
+              key: "", computed: expr(ctx, p.key),
+              value: expr(ctx, p.value), kind: "init" }] } });
+          continue;
         }
         const name = kebab(keyName(ctx, p.key, p.computed).name);
         const val = p.value;
         if (val.type === "Literal" && (typeof val.value === "string" || typeof val.value === "number"))
           st.decls.push({ property: name, value: String(val.value) });
-        else (st.inlineDynamic ??= []).push({ property: name, value: expr(ctx, val) });
+        else (st.inlineDynamic ??= []).push(
+          { property: name, value: expr(ctx, val), order: order++ });
       }
     } else {
-      (st.inlineSpread ??= []).push(expr(ctx, v));
-      ctx.loss("T1", "convert/dynamic-style", node,
-        "non-object style kept as expression for runtime", true);
+      // Non-object style (prop, conditional, call result): kept as an
+      // expression; __rt_apply_style_object applies its entries at
+      // render with React inline-style semantics.
+      (st.inlineSpread ??= []).push({ expr: expr(ctx, v) });
     }
   }
   return st;
@@ -1083,7 +1096,7 @@ export function resolveImportedClassConsts(modules: Module[]): Set<string> {
       const put = (text: string, w?: Expr) => {
         for (const cls of text.split(/\s+/).filter(Boolean)) {
           const { variants, base } = splitVariants(cls);
-          const decls = (/^font-\(--/.test(base) ? extraClass(base) : undefined) ?? tailwindClass(base) ?? extraClass(base);
+          const decls = resolveUtilityClass(base);
           if (!decls) { out.unknown.push(cls); continue; }
           if (w) {
             const entry = out.conditional.find((c) =>

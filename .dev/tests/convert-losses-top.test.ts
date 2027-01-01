@@ -172,3 +172,112 @@ describe("style vars + dynamic class consts + app css", () => {
     expect(out.code).toContain("Length::Px(12.0)");
   });
 });
+
+describe("dynamic class/style + style-value resolution", () => {
+  test("emission carries render-resolvable values, no style losses", () => {
+    const r = convertSource("card.tsx", `
+      export function Card({ className, style }: any) {
+        return (
+          <div className={className} style={style}>
+            <span className="h-(--header-height,1.5rem) text-[color:var(--ink)] w-[calc(100%-2px)] bg-[color:light-dark(#ffffff,#131315)] border-[color:color-mix(in_srgb,#ff0000,#0000ff_25%)]">hi</span>
+          </div>
+        );
+      }`);
+    const comp = r.components.find((c) => c.name === "Card")!;
+    const out = emitComponent(r.module, comp,
+      new Set(r.components.map((c) => c.id)));
+    const constructs = new Set(out.losses.map((l) => l.construct));
+    expect(constructs.has("wf2/style-value")).toBe(false);
+    expect(constructs.has("wf2/dynamic-class")).toBe(false);
+    expect(constructs.has("wf2/unknown-classes")).toBe(false);
+    expect(r.module.losses.some((l) =>
+      l.construct === "convert/dynamic-class" ||
+      l.construct === "convert/dynamic-style")).toBe(false);
+    // Opaque className/style apply at render; var(--ink) carries in
+    // extra for the surface resolver; calc/light-dark/color-mix typed.
+    expect(out.code).toContain("__rt_apply_class_expr");
+    expect(out.code).toContain("__rt_apply_style_object");
+    expect(out.code).toContain('extra.insert("color"');
+    expect(out.code).toContain("Length::PercentPx(100.0, -2.0)");
+    expect(out.code).toContain("r: 19, g: 19, b: 21");
+    expect(out.code).toContain("r: 191, g: 0, b: 64");
+  });
+
+  test("rendered tree: runtime table + style object + inherited var", async () => {
+    const { emitCrate } = await import("../src/convert/aot-components/emit");
+    const { lowerModule } = await import("../src/convert/frontend/lower");
+    // The class literal a caller passes lives in the corpus, which is
+    // what the runtime table is harvested from.
+    const src = `
+      export const usage = "flex p-4 hover:bg-red-500";
+      export function Card({ className, style }: any) {
+        return (
+          <div className={className} style={style}>
+            <span className="text-[color:var(--ink)]">hi</span>
+          </div>
+        );
+      }`;
+    const { module, components } = lowerModule("card.tsx", src,
+      () => ({ resolved: null, kind: "host" as const }));
+    const out = mkdtempSync(join(homedir(), "workspace/tmp-work/style-out-"));
+    const result = emitCrate([module], components, {
+      outDir: out,
+      crateName: "style-proof",
+      remBasePx: 14,
+      surfaceNodePath: join(process.cwd(), "surfaces/crates/surface-node"),
+      mainRs: `
+use style_proof::components::card::Card;
+use style_proof::support::*;
+fn main() {
+    let props = Value::obj(vec![
+        ("className", Value::s("flex p-4 hover:bg-red-500 mystery-xyz")),
+        ("style", Value::obj(vec![
+            ("backgroundColor",
+             Value::s("color-mix(in srgb, #ff0000, #0000ff 25%)")),
+            ("width", Value::s("calc(100% - 2px)")),
+            ("--ink", Value::s("#112233")),
+            ("opacity", Value::Num(0.5)),
+        ])),
+    ]);
+    let mut card = Card::new(props);
+    let tree = card.render();
+    assert_eq!(tree.style.display.as_deref(), Some("flex"));
+    assert_eq!(tree.style.padding.map(|e| e.top), Some(14.0));
+    let bg = tree.style.background.unwrap();
+    assert_eq!((bg.r, bg.g, bg.b), (191, 0, 64));
+    assert_eq!(tree.style.width, Some(Length::PercentPx(100.0, -2.0)));
+    assert_eq!(tree.style.opacity, Some(0.5));
+    let hover = tree.style.variants.get("hover").unwrap();
+    let hb = hover.background.unwrap();
+    assert_eq!((hb.r, hb.g, hb.b), (0xef, 0x44, 0x44));
+    // Unknown dynamic class is named in extra, never silent.
+    assert!(tree.style.extra.contains_key("class:mystery-xyz"));
+    // Child color var(--ink) resolves through the ancestor's runtime
+    // custom property in the surface resolver.
+    let (resolved, accounting) = surface_node::resolved_tree(
+        &tree, &surface_node::SurfaceEnv::default(),
+        &|_, _| surface_node::NodeState::default());
+    let child = &resolved.children[0].style;
+    let c = child.color.unwrap();
+    assert_eq!((c.r, c.g, c.b), (0x11, 0x22, 0x33));
+    let dropped: Vec<String> = accounting.iter()
+        .flat_map(|(_, _, d)| d.iter().map(|x| x.0.clone())).collect();
+    assert!(dropped.contains(&"class:mystery-xyz".to_string()),
+        "{dropped:?}");
+    println!("style runtime ok");
+}
+`,
+    });
+    expect(result.classTableSize).toBeGreaterThan(0);
+    expect(result.losses.some((l) =>
+      l.construct === "wf2/dynamic-class" ||
+      l.construct === "wf2/style-value")).toBe(false);
+    const run = execSync(`${CARGO} run --offline`, {
+      cwd: out, encoding: "utf8", timeout: 300_000,
+      env: { ...process.env, CARGO_BUILD_JOBS: "2",
+        CARGO_TARGET_DIR: join(homedir(),
+          "workspace/tmp-work/style-proof-target") },
+    });
+    expect(run).toContain("style runtime ok");
+  }, 320_000);
+});

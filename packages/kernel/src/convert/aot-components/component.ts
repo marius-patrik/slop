@@ -1310,7 +1310,13 @@ impl ${structName} {
 // actual value, is a CSS no-op (inherit on inherited props, none/auto where
 // that is the default), or is carried verbatim in Style.extra for surfaces
 // to name-drop. Variant decls emit into Style.variants layers. Nothing is
-// silently dropped; unresolvable values are named wf2/style-value losses.
+// silently dropped: values that only resolve at render (custom properties
+// defined by ancestors / runtime style objects, container-relative calc)
+// are carried verbatim in Style.extra and resolved by the surface
+// resolver (surface-node resolve.rs apply_extra, with custom-property
+// inheritance down the tree); what still cannot resolve drops there by
+// name with the reason. Dynamic className resolves at render against the
+// canonical utility table emitted as data (emit.ts classTableRs).
 // Tailwind v4 default palette (oklch), subset covering DockFlow use.
 const TAILWIND_PALETTE: Record<string, string> = {
   "red-50": "oklch(0.971 0.013 17.38)", "red-100": "oklch(0.936 0.032 17.717)",
@@ -1372,7 +1378,9 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         "anchor-height": "auto", "anchor-width": "auto",
       };
       const palette = name.match(/^color-([a-z]+)-(\d+)$/);
-      const themed = ctx.cssVars[name] ?? THEME_DARK[name] ?? HOST_VARS[name] ??
+      const own = (o: Record<string, string>) =>
+        Object.hasOwn(o, name) ? o[name] : undefined;
+      const themed = own(ctx.cssVars) ?? own(THEME_DARK) ?? own(HOST_VARS) ??
         (palette ? TAILWIND_PALETTE[`${palette[1]}-${palette[2]}`] : undefined);
       const replacement = themed !== undefined ? themed : fallback;
       if (replacement === null || replacement === undefined) return null;
@@ -1411,7 +1419,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       return { px: r, percent: 0 };
     }
     // tokenise: numbers with units, operators, parens
-    const toks = v.match(/-?[\d.]+(?:px|rem|em|%|vh|vw|svh|dvh|lvh|svw|dvw|lvw|cqw|cqi|cqh|ch)?|[()+\-*/]/g);
+    const toks = v.match(/[\d.]+(?:px|rem|em|%|vh|vw|svh|dvh|lvh|svw|dvw|lvw|cqw|cqi|cqh|ch)?|[()+\-*/]/g);
     if (!toks || toks.join("").replace(/\s/g, "") !== v.replace(/\s/g, ""))
       return null;
     let pos = 0;
@@ -1425,7 +1433,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         return inner;
       }
       if (t === "-") { pos++; const x = term(); return x && { px: -x.px, percent: -x.percent }; }
-      const m = t?.match(/^(-?[\d.]+)(px|rem|em|%|vh|vw|svh|dvh|lvh|svw|dvw|lvw|cqw|cqi|cqh|ch)?$/);
+      const m = t?.match(/^([\d.]+)(px|rem|em|%|vh|vw|svh|dvh|lvh|svw|dvw|lvw|cqw|cqi|cqh|ch)?$/);
       if (!m) return null;
       pos++;
       const n = parseFloat(m[1]!);
@@ -1483,6 +1491,18 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     return parts.map((x) => x.trim());
   };
 
+  const splitWs = (s: string): string[] => {
+    const parts: string[] = []; let p = 0, cur = "";
+    for (const ch of s) {
+      if (ch === "(") p++;
+      if (ch === ")") p--;
+      if (/\s/.test(ch) && p === 0) {
+        if (cur) { parts.push(cur); cur = ""; }
+      } else cur += ch;
+    }
+    if (cur) parts.push(cur);
+    return parts;
+  };
   const px = (raw: string): number | null => {
     const chM = raw.trim().match(/^(-?[\d.]+)ch$/);
     if (chM) return parseFloat(chM[1]!) * 8;
@@ -1514,29 +1534,45 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     let v = resolveVars(raw);
     if (v === null) return null;
     v = v.trim();
+    const ld = v.match(/^light-dark\((.*)\)$/s);
+    if (ld) {
+      const parts = splitTop(ld[1]!);
+      if (parts.length === 2) return color(parts[1]!);
+    }
     if (v === "currentColor") return "Color::current()";
-    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb),\s*(.+?)\s+([\d.]+%?)(?:\s*,\s*(.+?)(?:\s+([\d.]+%?))?)?\)$/s);
-    if (mix) {
-      const frac = mix[2]!.endsWith("%") ? parseFloat(mix[2]!) / 100 : parseFloat(mix[2]!);
-      const parse = (txt: string): [number, number, number, number] | "current" | null => {
-        if (txt.trim() === "currentColor") return "current";
-        if (txt.trim() === "transparent") return [0, 0, 0, 0];
-        const c = color(txt.trim());
-        const mm = c?.match(/r: (\d+), g: (\d+), b: (\d+), a: (\d+)/);
-        if (mm) return [Number(mm[1]), Number(mm[2]), Number(mm[3]), Number(mm[4])];
-        if (c?.includes("current: true")) return "current";
-        return null;
-      };
-      const a1 = parse(mix[1]!);
-      const a2 = mix[3] ? parse(mix[3]) : [0, 0, 0, 0] as [number, number, number, number];
-      if (a1 === "current" && Array.isArray(a2) && a2[3] === 0)
-        return `Color { r: 0, g: 0, b: 0, a: ${Math.round(255 * frac)}, current: true }`;
-      if (!Array.isArray(a1) || !Array.isArray(a2)) return null;
-      const f2 = mix[4] ? (mix[4].endsWith("%") ? parseFloat(mix[4]) / 100 : parseFloat(mix[4])) : 1 - frac;
-      const total = frac + f2 || 1;
-      const [r, g, b, al] = [0, 1, 2, 3].map((i) =>
-        Math.round((a1[i]! * frac + a2[i]! * f2) / total));
-      return `Color { r: ${r}, g: ${g}, b: ${b}, a: ${al}, current: false }`;
+    if (v.startsWith("color-mix(") && v.endsWith(")")) {
+      const parts = splitTop(v.slice("color-mix(".length, -1));
+      if (parts.length === 3) {
+        const parsePart = (txt: string) => {
+          const m = txt.trim().match(/^(.+?)\s+([\d.]+%)$/s);
+          return m && color(m[1]!)
+            ? { text: m[1]!, pct: parseFloat(m[2]!) / 100 }
+            : { text: txt.trim(), pct: null as number | null };
+        };
+        const p1 = parsePart(parts[1]!), p2 = parsePart(parts[2]!);
+        const frac = p1.pct ?? (p2.pct !== null ? 1 - p2.pct : 0.5);
+        const f2 = p2.pct ?? 1 - frac;
+        const parse = (txt: string): [number, number, number, number] | "current" | null => {
+          if (txt.trim() === "currentColor") return "current";
+          if (txt.trim() === "transparent") return [0, 0, 0, 0];
+          const c = color(txt.trim());
+          const mm = c?.match(/r: (\d+), g: (\d+), b: (\d+), a: (\d+)/);
+          if (mm) return [Number(mm[1]), Number(mm[2]), Number(mm[3]), Number(mm[4])];
+          if (c?.includes("current: true")) return "current";
+          return null;
+        };
+        const a1 = parse(p1.text), a2 = parse(p2.text);
+        if (a1 === "current" && Array.isArray(a2) && a2[3] === 0)
+          return `Color { r: 0, g: 0, b: 0, a: ${Math.round(255 * frac)}, current: true }`;
+        if (a2 === "current" && Array.isArray(a1) && a1[3] === 0)
+          return `Color { r: 0, g: 0, b: 0, a: ${Math.round(255 * f2)}, current: true }`;
+        if (!Array.isArray(a1) || !Array.isArray(a2)) return null;
+        const total = frac + f2 || 1;
+        const [r, g, b] = [0, 1, 2].map((i) =>
+          Math.round((a1[i]! * frac + a2[i]! * f2) / total));
+        const al = Math.round(a1[3]! * frac + a2[3]! * f2);
+        return `Color { r: ${r}, g: ${g}, b: ${b}, a: ${al}, current: false }`;
+      }
     }
     const named: Record<string, string> = {
       transparent: "Color { r: 0, g: 0, b: 0, a: 0, current: false }",
@@ -1587,7 +1623,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     return null;
   };
   const edges = (v: string): string | null => {
-    const parts = v.split(/\s+/).map(px);
+    const parts = splitWs(v).map(px);
     if (parts.some((p) => p === null)) return null;
     const [t, r = t, b = t, l = r] = parts as number[];
     const fs = [t, r, b, l].map(f32);
@@ -1618,7 +1654,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         sideOf[d.property.slice(base.length + 1)] === side);
       if (sides.some((s) => sideDecl(s))) {
         const baseDecl = decls.find((d) => d.property === base);
-        const basePx = baseDecl ? baseDecl.value.split(/\s+/).map(px) : [0];
+        const basePx = baseDecl ? splitWs(baseDecl.value).map(px) : [0];
         const vals = sides.map((side, i) => {
           const sd = sideDecl(side);
           if (sd) return px(sd.value);
@@ -1644,16 +1680,14 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
 
     for (const d of decls) {
       const v = d.value.trim().replace(/\s*!important$/, "");
-      const set = (field: string, val: string | null) => {
-        if (val === null) {
-          ctx.loss("T1", "wf2/style-value",
-            `style ${d.property}: ${v} not mapped to surface Style`);
-        } else sink.push(`${target}.${field} = Some(${val});`);
-      };
-      const str = (field: string) => set(field, rustStr(v) + ".to_string()");
       const extra = () => sink.push(
         `${target}.extra.insert(${rustStr(d.property)}.to_string(), ` +
         `${rustStr(v)}.to_string());`);
+      const set = (field: string, val: string | null) => {
+        if (val === null) extra();
+        else sink.push(`${target}.${field} = Some(${val});`);
+      };
+      const str = (field: string) => set(field, rustStr(v) + ".to_string()");
       if (v === "inherit" && INHERITED.has(d.property)) continue;
       if (v === "initial" || v === "unset") continue;
       switch (d.property) {
@@ -1702,7 +1736,10 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
           else set("background_image", rustStr(v) + ".to_string()");
           break;
         }
-        case "background-color": set("background", color(v)); break;
+        case "background-color":
+          if (v.includes("gradient(")) str("background_image");
+          else set("background", color(v));
+          break;
         case "background-image": str("background_image"); break;
         case "color": set("color", color(v)); break;
         case "fill":
@@ -1784,7 +1821,11 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         case "overflow-wrap": case "word-wrap": str("overflow_wrap"); break;
         case "list-style-type": case "list-style": str("list_style"); break;
         case "vertical-align": str("vertical_align"); break;
-        case "opacity": set("opacity", f32(parseFloat(v))); break;
+        case "opacity":
+          set("opacity", v.endsWith("%")
+            ? f32(parseFloat(v) / 100)
+            : /^\d*\.?\d+$/.test(v) ? f32(parseFloat(v)) : null);
+          break;
         case "overflow": case "overflow-x": case "overflow-y":
           str("overflow"); break;
         case "position": str("position"); break;
@@ -1794,8 +1835,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
             : d.property === "inset-inline-end" ? "right" : d.property;
           const len = v === "auto" ? null : length(v);
           if (v !== "auto" && len === null) {
-            ctx.loss("T1", "wf2/style-value",
-              `style ${d.property}: ${v} not mapped to surface Style`);
+            extra();
           } else if (len) {
             sink.push(`${target}.inset.get_or_insert_with(Default::default)` +
               `.${side} = Some(${len});`);
@@ -1803,7 +1843,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
           break;
         }
         case "inset": {
-          const parts = v.split(/\s+/);
+          const parts = splitWs(v);
           const sides = ["top", "right", "bottom", "left"];
           const vals = [parts[0], parts[1] ?? parts[0],
             parts[2] ?? parts[0], parts[3] ?? parts[1] ?? parts[0]];
@@ -1911,18 +1951,21 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     if (inner.length)
       out.push(`if (${emitExpr(cd.when, ctx)}).truthy() { ${inner.join(" ")} }`);
   }
-  for (const dyn of e.style.inlineDynamic ?? [])
-    out.push(`__rt_apply_inline(&mut ${node}.style, ${rustStr(dyn.property)}, ` +
-      `&(${emitExpr(dyn.value, ctx)}));`);
-  for (const spread of e.style.inlineSpread ?? [])
-    out.push(`{ let __src = ${emitExpr(spread, ctx)}; ` +
-      `for __k in __src.keys() { let __v = __src.member(&__k); ` +
-      `__rt_apply_inline(&mut ${node}.style, &__k, &__v); } }`);
+  if (e.style.classExpr)
+    out.push(`__rt_apply_class_expr(&mut ${node}.style, ` +
+      `&(${emitExpr(e.style.classExpr, ctx)}));`);
+  const inlineEntries = [
+    ...(e.style.inlineDynamic ?? []).map((d) => ({ order: d.order ?? 0,
+      code: `__rt_apply_inline(&mut ${node}.style, ` +
+        `${rustStr(d.property)}, &(${emitExpr(d.value, ctx)}), ` +
+        `${f32(remBasePx)});` })),
+    ...(e.style.inlineSpread ?? []).map((sp) => ({ order: sp.order ?? 0,
+      code: `__rt_apply_style_object(&mut ${node}.style, ` +
+        `&(${emitExpr(sp.expr, ctx)}), ${f32(remBasePx)});` })),
+  ].sort((a, b) => a.order - b.order);
+  for (const entry of inlineEntries) out.push(entry.code);
   if (e.style.unknownClasses.length)
     ctx.loss("T1", "wf2/unknown-classes",
       `unknown classes preserved as loss: ${e.style.unknownClasses.join(" ")}`);
-  if (e.style.classExpr)
-    ctx.loss("T1", "wf2/dynamic-class",
-      "dynamic className not resolved at emission; static decls only");
   return out.join(" ");
 }

@@ -7,6 +7,7 @@
 // A theme utility resolves to the CSS variable it names — exact, because
 // the theme defines the variable; the runtime supplies variable values.
 import type { StyleDecl } from "../ir";
+import { tailwindClass } from "../../tsx-rune/ir";
 
 const SPACING: Record<string, string> = {
   "0": "0px", px: "1px", "0.5": "0.125rem", "1": "0.25rem", "1.5": "0.375rem",
@@ -344,6 +345,12 @@ const THEME_OVERRIDES: Record<string, StyleDecl[]> = {
   "rounded-2xl": [{ property: "border-radius", value: "var(--radius-2xl)" }],
 };
 
+// Token-keyed tables must not inherit Object.prototype: a corpus token
+// like "constructor" is a class candidate, not a declaration list.
+for (const table of [STATIC, SPACING, COLOR_PROPS, ARBITRARY_PROPS,
+    SPACING_PROPS, THEME_OVERRIDES])
+  Object.setPrototypeOf(table, null);
+
 export function themeClass(cls: string): StyleDecl[] | undefined {
   const important = cls.endsWith("!");
   const base = important ? cls.slice(0, -1) : cls;
@@ -432,14 +439,21 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
   // font-size (Tailwind's untyped shorthand defaults to font-size, but
   // DockFlow uses color variables here; mapping to font-size produced
   // unresolvable style-value losses). --text-* stays font-size.
-  if ((m = body.match(/^text-\(--([a-z0-9-]+)\)$/)) &&
+  if ((m = body.match(/^text-\(--([a-z0-9-]+)(?:,(.+))?\)$/)) &&
       !m[1]!.startsWith("text-") &&
       /(foreground|background|ink|accent|muted|primary|secondary|destructive|border|ring|color|fill|ground|sheet|surface|warning|success|info|magenta|cyan|yellow|green|red|blue)/.test(m[1]!))
-    return done([{ property: "color", value: `var(--${m[1]})` }]);
+    return done([{ property: "color",
+      value: m[2] ? `var(--${m[1]}, ${m[2].replace(/_/g, " ")})` : `var(--${m[1]})` }]);
+  // font-(--x-weight[,500]) is a weight, not a family
+  if ((m = body.match(/^font-\(--([a-z0-9-]*weight[a-z0-9-]*)(?:,(.+))?\)$/)))
+    return done([{ property: "font-weight",
+      value: m[2] ? `var(--${m[1]}, ${m[2]})` : `var(--${m[1]})` }]);
 
-  // CSS-variable shorthand: rounded-(--button-radius), bg-(--brand)
-  if ((m = body.match(/^([a-z-]+)-\(--([a-z0-9-]+)\)$/)) && ARBITRARY_PROPS[m[1]!])
-    return done([{ property: ARBITRARY_PROPS[m[1]!]!, value: `var(--${m[2]})` }]);
+  // CSS-variable shorthand: rounded-(--button-radius), bg-(--brand),
+  // h-(--sidebar-header-height,1.5rem) with fallback
+  if ((m = body.match(/^([a-z-]+)-\(--([a-z0-9-]+)(?:,(.+))?\)$/)) && ARBITRARY_PROPS[m[1]!])
+    return done([{ property: ARBITRARY_PROPS[m[1]!]!,
+      value: m[3] ? `var(--${m[2]}, ${m[3].replace(/_/g, " ")})` : `var(--${m[2]})` }]);
 
   // typed arbitrary: text-[color:var(--x)], text-[length:12px], bg-[color:...]
   if ((m = body.match(/^([a-z-]+)-\[(color|length|percentage|number):(.+)\]$/))) {
@@ -673,6 +687,58 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
   if ((m = body.match(/^text-\(color:(.+)\)$/)))
     return done([{ property: "color", value: m[1]!.replace(/_/g, " ") }]);
 
+  // Numeric spacing beyond the named scale (p-0.75, mt-4.5): Tailwind v4
+  // derives any multiple of --spacing (0.25rem).
+  const SPACING_ALL: Record<string, string[]> = {
+    p: ["padding"], px: ["padding-left", "padding-right"],
+    py: ["padding-top", "padding-bottom"], pt: ["padding-top"],
+    pb: ["padding-bottom"], pl: ["padding-left"], pr: ["padding-right"],
+    m: ["margin"], mx: ["margin-left", "margin-right"],
+    my: ["margin-top", "margin-bottom"], mt: ["margin-top"],
+    mb: ["margin-bottom"], ml: ["margin-left"], mr: ["margin-right"],
+    gap: ["gap"], "gap-x": ["column-gap"], "gap-y": ["row-gap"],
+    w: ["width"], h: ["height"], size: ["width", "height"],
+    "space-x": ["child-margin-inline-start"],
+    "space-y": ["child-margin-block-start"],
+  };
+  if ((m = body.match(/^([a-z]+(?:-[xy])?)-([0-9]+(?:\.[0-9]+)?)$/)) &&
+      SPACING_ALL[m[1]!]) {
+    const raw = SPACING[m[2]!] ?? `${Number(m[2]) * 0.25}rem`;
+    return done(SPACING_ALL[m[1]!]!.map((property) =>
+      ({ property, value: neg && raw !== "0px" ? `-${raw}` : raw })));
+  }
+  if ((m = body.match(/^(space-[xy])-\[(.+)\]$/)))
+    return done(SPACING_ALL[m[1]!]!.map((property) =>
+      ({ property, value: m![2]!.replace(/_/g, " ") })));
+  if ((m = body.match(/^flex-(shrink|grow)(?:-(\d+))?$/)))
+    return done([{ property: `flex-${m[1]}`,
+      value: m[2] ?? "1" }]);
+  if ((m = body.match(/^(w|h|min-w|max-w|min-h|max-h|basis)-(fit|min|max)$/)))
+    return done([{ property: { w: "width", h: "height", "min-w": "min-width",
+      "max-w": "max-width", "min-h": "min-height", "max-h": "max-height",
+      basis: "flex-basis" }[m[1]!]!, value: `${m[2]}-content` }]);
+  if ((m = body.match(/^(start|end)-(\d+)\/(\d+)$/)))
+    return done([{ property: `inset-inline-${m[1] === "start" ? "start" : "end"}`,
+      value: `${(neg ? -1 : 1) * (Number(m[2]) / Number(m[3])) * 100}%` }]);
+  if (body === "blur-0")
+    return done([{ property: "filter", value: "blur(0px)" }]);
+  if ((m = body.match(/^(brightness|contrast|saturate)-\[(.+)\]$/)))
+    return done([{ property: "filter", value: `${m[1]}(${m[2]})` }]);
+  if ((m = body.match(/^(mix-blend|bg-blend)-([a-z-]+)$/)))
+    return done([{ property: m[1] === "mix-blend" ? "mix-blend-mode"
+      : "background-blend-mode", value: m[2]! }]);
+  if ((m = body.match(/^ring-offset-\[(.+)\]$/)))
+    return done([{ property: "--tw-ring-offset-color",
+      value: m[1]!.replace(/_/g, " ") }]);
+  if ((m = body.match(/^decoration-\[(.+)\]$/)))
+    return done([{ property: "text-decoration-thickness",
+      value: m[1]!.replace(/_/g, " ") }]);
+  if (body === "drop-shadow" || body.startsWith("drop-shadow-"))
+    return done([{ property: "filter",
+      value: "drop-shadow(0 1px 2px rgb(0 0 0 / 0.1))" }]);
+  if ((m = body.match(/^@container(?:\/[a-z0-9-]+)?$/)))
+    return done([{ property: "container-type", value: "inline-size" }]);
+
   return undefined;
 }
 
@@ -689,4 +755,12 @@ export function splitVariants(cls: string): { variants: string[]; base: string }
   }
   parts.push(cur);
   return { variants: parts.slice(0, -1), base: parts[parts.length - 1]! };
+}
+
+/** The one canonical utility resolution order, shared by static lowering
+ *  and the runtime class table emitted as data for dynamic className:
+ *  font-(--var) via extra, theme overrides, base subset, extra families. */
+export function resolveUtilityClass(base: string): StyleDecl[] | undefined {
+  return (/^font-\(--/.test(base) ? extraClass(base) : undefined)
+    ?? themeClass(base) ?? tailwindClass(base) ?? extraClass(base);
 }

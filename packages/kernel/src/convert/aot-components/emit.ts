@@ -21,6 +21,10 @@ import { rustStr, snake } from "../aot/expr";
 import { buildComponentResolver } from "./resolve-components";
 import { buildWf1Resolver } from "./wf1-resolve";
 import { extractIcons, iconTableRs, type IconData } from "../host-icons";
+import { resolveUtilityClass, splitVariants }
+  from "../frontend/tailwind-extra";
+import type { CssClassTable } from "../frontend/lower";
+import { THEME_DARK } from "./theme";
 
 export type EmitCrateOptions = {
   outDir: string;
@@ -32,6 +36,8 @@ export type EmitCrateOptions = {
   remBasePx?: number;
   /** app CSS custom properties for var() resolution */
   cssVars?: Record<string, string>;
+  /** app CSS classes, included in the runtime class table */
+  cssClasses?: CssClassTable;
   /** source app path: icon path data is extracted from its node_modules */
   appPath?: string;
   extraDeps?: Record<string, string>; // name -> toml value
@@ -44,7 +50,71 @@ export type EmitCrateResult = {
   losses: Loss[];
   wf1Stubs: Wf1Ref[];
   files: string[];
+  /** entries in the runtime class table emitted as data */
+  classTableSize: number;
 };
+
+/** Runtime class table as data: every class-shaped token in the corpus
+ *  resolved through the one canonical utility resolver (the same order
+ *  static lowering uses), plus app CSS classes and the theme/app
+ *  custom-property table. Dynamic className (opaque props) resolves
+ *  against this at render via __rt_apply_classes (value.rs); a token
+ *  constructed at runtime that never appears as a corpus string, or
+ *  outside the resolved subset, lands in Style.extra by name there. */
+export function classTableRs(modules: Module[],
+    opts: { cssVars?: Record<string, string>;
+      cssClasses?: CssClassTable; remBasePx?: number } = {}):
+    { code: string; size: number } {
+  const tokens = new Set<string>(Object.keys(opts.cssClasses ?? {}));
+  const stack: unknown[] = [...modules];
+  while (stack.length) {
+    const x = stack.pop();
+    if (typeof x === "string") {
+      if (x.length <= 4096)
+        for (const t of x.split(/\s+/))
+          if (t && t.length <= 160) tokens.add(t);
+    } else if (Array.isArray(x)) {
+      for (const v of x) stack.push(v);
+    } else if (x && typeof x === "object") {
+      for (const v of Object.values(x)) stack.push(v);
+    }
+  }
+  const rows: string[] = [];
+  for (const token of [...tokens].sort()) {
+    const { variants, base } = splitVariants(token);
+    const prefix = variants.join(":");
+    const entries: [string, string, string][] = [];
+    const decls = resolveUtilityClass(base);
+    if (decls) {
+      for (const d of decls) entries.push([prefix, d.property, d.value]);
+    } else if (opts.cssClasses && Object.hasOwn(opts.cssClasses, base)) {
+      const entry = opts.cssClasses[base]!;
+      for (const d of entry.decls)
+        entries.push([prefix, d.property, d.value]);
+      for (const d of entry.variantDecls)
+        entries.push([prefix ? `${prefix}:${d.variant}` : d.variant,
+          d.property, d.value]);
+    }
+    if (!entries.length) continue;
+    rows.push(`(${rustStr(token)}, &[${entries.map(([v, p, val]) =>
+      `(${rustStr(v)}, ${rustStr(p)}, ${rustStr(val)})`).join(", ")}])`);
+  }
+  const vars = { ...THEME_DARK, ...(opts.cssVars ?? {}) };
+  const varRows = Object.entries(vars).sort(([a], [b]) => a < b ? -1 : 1)
+    .map(([k, v]) => `(${rustStr(k)}, ${rustStr(v)})`);
+  const rem = opts.remBasePx ?? 16;
+  const code = `
+// @generated: canonical utility class table + theme/app CSS variables
+// as data for dynamic className resolution at render.
+pub static __RT_CLASS_TABLE: __RtClassTable = &[${rows.join(",\n")}];
+pub static __RT_CSS_VARS: __RtVars = &[${varRows.join(",\n")}];
+pub fn __rt_apply_class_expr(style: &mut Style, v: &Value) {
+    __rt_apply_classes(style, v, __RT_CLASS_TABLE, __RT_CSS_VARS,
+        ${Number.isInteger(rem) ? `${rem}.0` : rem});
+}
+`;
+  return { code, size: rows.length };
+}
 
 const supportRs = () => readFileSync(
   join(import.meta.dir, "..", "aot", "value.rs"), "utf8");
@@ -183,10 +253,13 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
 
   // One Value identity: with a real wf1 crate, support re-exports the
   // canonical Value from it; standalone, the same source is emitted here.
-  writeIfChanged(join(src, "support.rs"), opts.wf1
+  const classTable = classTableRs(modules, {
+    cssVars: opts.cssVars, cssClasses: opts.cssClasses,
+    remBasePx: opts.remBasePx });
+  writeIfChanged(join(src, "support.rs"), (opts.wf1
     ? `// @generated: one canonical Value, re-exported from Workflow 1.\n` +
       `pub use ${opts.wf1.crateName.replace(/-/g, "_")}::__slop::rt::*;\n`
-    : supportRs());
+    : supportRs()) + classTable.code);
   written.push(join(src, "support.rs"));
   // Icon path data (lucide + hugeicons) for the icons actually imported
   // by the emitted modules, extracted read-only from the source app.
@@ -306,7 +379,8 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     `version = "0.1.0"\nedition = "2021"\n\n[dependencies]\n` +
     deps.join("\n") + "\n\n[workspace]\n");
   written.push(join(opts.outDir, "Cargo.toml"));
-  return { components: emitted, losses, wf1Stubs, files: written };
+  return { components: emitted, losses, wf1Stubs, files: written,
+    classTableSize: classTable.size };
 }
 
 export function lossSummary(losses: Loss[]) {
