@@ -76,23 +76,144 @@ export const snake = (s: string) => {
 export const pascal = (s: string) => s.split(/[^A-Za-z0-9]+/).filter(Boolean)
   .map((p) => p[0]!.toUpperCase() + p.slice(1)).join("") || "X";
 
+/** Free (unbound) names referenced by a node, with proper JS scoping:
+ * params, var/fn/class/enum declarations, loop variables and catch
+ * params bind; block declarations do not leak. Pattern names are
+ * bindings, not references (only their default values reference). */
 export function freeNames(e: unknown, bound: Set<string>, out: Set<string>) {
-  if (!e || typeof e !== "object") return;
-  const o = e as Record<string, unknown>;
-  if (o.k === "name" && typeof o.name === "string" && !bound.has(o.name))
-    out.add(o.name);
-  if (o.k === "fn") {
-    const inner = new Set(bound);
-    for (const p of (o.params as { pattern: Pattern }[]) ?? [])
-      patternNames(p.pattern, inner);
-    freeNames(o.body, inner, out);
-    freeNames(o.exprBody, inner, out);
-    return;
-  }
-  for (const v of Object.values(o)) {
-    if (Array.isArray(v)) v.forEach((x) => freeNames(x, bound, out));
-    else freeNames(v, bound, out);
-  }
+  const walkPatternDefaults = (p: Pattern, b: Set<string>) => {
+    switch (p.k) {
+      case "object":
+        for (const prop of p.props) {
+          if (prop.computed) walk(prop.computed, b);
+          walkPatternDefaults(prop.value, b);
+        }
+        break;
+      case "array":
+        for (const item of p.items) if (item) walkPatternDefaults(item, b);
+        break;
+      case "default":
+        walk(p.value, b);
+        walkPatternDefaults(p.pattern, b);
+        break;
+      case "rest": walkPatternDefaults(p.pattern, b); break;
+      case "member": walk(p.object, b); break;
+      case "index": walk(p.object, b); walk(p.index, b); break;
+      case "name": break;
+    }
+  };
+  const walk = (node: unknown, b: Set<string>): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      // Statement lists: declarations bind for later statements.
+      for (const item of node) walk(item, b);
+      return;
+    }
+    const o = node as Record<string, unknown>;
+    switch (o.k) {
+      case "name":
+        if (typeof o.name === "string" && !b.has(o.name)) out.add(o.name);
+        return;
+      case "fn": {
+        const inner = new Set(b);
+        for (const p of (o.params as { pattern: Pattern }[]) ?? []) {
+          walkPatternDefaults(p.pattern, inner);
+          patternNames(p.pattern, inner);
+        }
+        walk(o.body, inner);
+        walk(o.exprBody, inner);
+        return;
+      }
+      case "var":
+        for (const d of (o.decls as { pattern: Pattern; init?: Expr }[]) ?? []) {
+          if (d.init) walk(d.init, b);
+          walkPatternDefaults(d.pattern, b);
+          patternNames(d.pattern, b);
+        }
+        return;
+      case "fnDecl":
+        if (typeof o.name === "string") b.add(o.name);
+        walk(o.fn, b);
+        return;
+      case "classDecl": case "enum": case "namespace":
+        if (typeof o.name === "string") b.add(o.name);
+        for (const [k, v] of Object.entries(o))
+          if (k !== "name" && k !== "k") walk(v, new Set(b));
+        return;
+      case "block": case "label":
+        walk(o.body, new Set(b));
+        return;
+      case "if":
+        walk(o.cond, b);
+        walk(o.then, new Set(b));
+        if (o.else) walk(o.else, new Set(b));
+        return;
+      case "while": case "doWhile":
+        walk(o.cond, b);
+        walk(o.body, new Set(b));
+        return;
+      case "for": {
+        const inner = new Set(b);
+        walk(o.init, inner);
+        walk(o.cond, inner);
+        walk(o.body, new Set(inner));
+        walk(o.step, inner);
+        return;
+      }
+      case "forOf": case "forIn": {
+        walk(o.right, b);
+        const inner = new Set(b);
+        const left = o.left as Record<string, unknown> | undefined;
+        if (left?.k === "var") {
+          for (const d of (left.decls as { pattern: Pattern }[]) ?? []) {
+            walkPatternDefaults(d.pattern, inner);
+            patternNames(d.pattern, inner);
+          }
+        } else if (left && typeof left.k === "string" &&
+            ["name", "object", "array", "default", "rest"].includes(left.k)) {
+          walkPatternDefaults(left as Pattern, inner);
+          patternNames(left as Pattern, inner);
+        } else walk(o.left, inner);
+        walk(o.body, inner);
+        return;
+      }
+      case "switch": {
+        walk(o.disc, b);
+        const inner = new Set(b);
+        for (const c of (o.cases as { test?: Expr; body: Stmt[] }[]) ?? []) {
+          if (c.test) walk(c.test, inner);
+          walk(c.body, inner);
+        }
+        return;
+      }
+      case "try": {
+        walk(o.body, new Set(b));
+        if (o.catchBody) {
+          const inner = new Set(b);
+          if (o.catchParam) {
+            walkPatternDefaults(o.catchParam as Pattern, inner);
+            patternNames(o.catchParam as Pattern, inner);
+          }
+          walk(o.catchBody, inner);
+        }
+        if (o.finallyBody) walk(o.finallyBody, new Set(b));
+        return;
+      }
+      case "object": {
+        // Expr object literal or pattern; props carry values.
+        for (const prop of (o.props as Record<string, unknown>[]) ?? []) {
+          if (prop.computed) walk(prop.computed, b);
+          if (prop.spread) walk(prop.spread, b);
+          else walk(prop.value, b);
+        }
+        return;
+      }
+      default:
+        for (const v of Object.values(o)) walk(v, b);
+        return;
+    }
+  };
+  walk(e, new Set(bound));
 }
 export function patternNames(p: Pattern, out = new Set<string>()): Set<string> {
   switch (p.k) {
