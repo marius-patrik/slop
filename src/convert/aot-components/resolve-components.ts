@@ -12,9 +12,15 @@ export type ResolvedComponent = {
   id: string; module: string; name: string; structName: string;
 };
 
+/** Struct names that would shadow support::* / std types in emitted code
+ * are renamed consistently at definition and instantiation sites. */
+const STRUCT_COLLISIONS = new Set(["Box", "Value", "Node", "Kind", "Style",
+  "Color", "Length", "Edges", "Handler", "Rc", "RefCell", "Vec", "String",
+  "Option", "Result", "Some", "None", "Ok", "Err"]);
 export function structNameFor(comp: { name: string; module: string }): string {
-  return pascal(comp.name === "default"
+  const base = pascal(comp.name === "default"
     ? comp.module.split("/").pop()!.replace(/\..*$/, "") : comp.name);
+  return STRUCT_COLLISIONS.has(base) ? `${base}Component` : base;
 }
 
 export type ComponentResolver = {

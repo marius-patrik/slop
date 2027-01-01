@@ -80,3 +80,118 @@ describe("wf2 component emission", () => {
       occurrences: 2 });
   });
 });
+
+describe("handler capture + compile-error classes (issue #111 fix track)", () => {
+  test("render local captured by handler is snapshotted, no loss", () => {
+    const out = emit(`
+      export function List({ items, onPick }: any) {
+        return <div>{items.map((item: any) => {
+          const label = item.name + "!";
+          return <button onClick={() => onPick(label)}>{label}</button>;
+        })}</div>;
+      }`, "List");
+    expect(out.losses.some((l) => l.construct === "wf2/handler-capture"))
+      .toBe(false);
+    expect(out.code).toContain("captures.borrow_mut().insert");
+    expect(out.code).toContain(':label"');
+    expect(out.code).toContain("self.captures.borrow()");
+  });
+
+  test("effect capture snapshotted; local fn receives captures", () => {
+    const out = emit(`
+      import { useEffect } from "react";
+      export function Panel({ id, save }: any) {
+        const key = "panel:" + id;
+        const persist = () => save(key);
+        useEffect(() => { persist(); }, [key]);
+        return <button onClick={() => persist()}>Save</button>;
+      }`, "Panel");
+    expect(out.losses.some((l) => l.construct === "wf2/handler-capture"))
+      .toBe(false);
+    expect(out.code).toContain("__caps");
+    expect(out.code).toContain("effect_0:key");
+  });
+
+  test("JSX inside handler registers a generated method (no E0599)", () => {
+    const out = emit(`
+      export function Nest({ show }: any) {
+        return <div onClick={() => show(
+          <button onClick={() => show("inner")}>x</button>)}>outer</div>;
+      }`, "Nest");
+    for (const h of out.handlers)
+      expect(out.code).toContain(`fn ${h}(`);
+  });
+
+  test("Box/Value component structs renamed, std Box qualified", () => {
+    const box = emit(`
+      export function Box({ children }: any) {
+        return <div>{children}</div>;
+      }`, "Box");
+    expect(box.structName).toBe("BoxComponent");
+    expect(box.code).toContain("pub struct BoxComponent");
+    expect(box.code).not.toContain("Value::Node(Box::new");
+    const val = emit(`
+      export function Value({ v }: any) { return <span>{v}</span>; }`, "Value");
+    expect(val.structName).toBe("ValueComponent");
+    expect(val.code).toContain("pub props: Value");
+  });
+
+  test("local named add does not shadow __rt_add helper (no E0618)", () => {
+    const out = emit(`
+      export function Calc({ a, b }: any) {
+        const add = (x: any, y: any) => x + y;
+        return <button onClick={() => add(a + b, 1)}>{a + b}</button>;
+      }`, "Calc");
+    expect(out.code).toContain("__rt_add");
+    expect(out.code).not.toMatch(/[^_]v_add\(/);
+  });
+
+  test("switch break inside closure targets labeled block (no E0267)", () => {
+    const out = emit(`
+      export function Keys({ onKey }: any) {
+        const handle = (e: any) => {
+          switch (e.key) {
+            case "Enter": if (e.shift) { break; } onKey("enter"); break;
+            default: onKey("other");
+          }
+        };
+        return <div onKeyDown={handle}>x</div>;
+      }`, "Keys");
+    expect(out.code).toContain("break '__switch");
+    expect(out.code).not.toContain("\nbreak; }");
+  });
+
+  test("closure declaring y does not self-clone capture (no E0425)", () => {
+    const out = emit(`
+      export function Chart({ points }: any) {
+        const scale = (y: any) => { const y2 = y * 2; return y2; };
+        return <div onClick={() => scale(points)}>{points}</div>;
+      }`, "Chart");
+    expect(out.code).not.toContain("let mut v_y = v_y.clone()");
+  });
+
+  test("non-finite style values become losses, never NaN in Rust", () => {
+    const out = emit(`
+      export function Fade() {
+        return <div className="opacity-[var(--fade)]">x</div>;
+      }`, "Fade");
+    expect(out.code).not.toContain("NaN");
+  });
+});
+
+describe("transitive capture through local fn in map closure", () => {
+  test("setter referenced only via local fn is cloned into map closure", () => {
+    const out = emit(`
+      export function Shell({ groups }: any) {
+        const [tip, setTip] = useThing();
+        const hideTip = () => setTip(0);
+        return <div>{groups.map((g: any) => (
+          <button onMouseLeave={() => hideTip()}>{g.label}</button>
+        ))}</div>;
+      }`, "Shell");
+    // snapshot inside map closure references v_setTip; closure must clone it
+    expect(out.code).toContain("let mut v_setTip = v_setTip.clone();");
+    expect(out.losses.some((l) => l.construct === "wf2/handler-capture"))
+      .toBe(false);
+  });
+});
