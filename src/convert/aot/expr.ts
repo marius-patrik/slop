@@ -289,7 +289,7 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
         break;
       case "default":
         bind(pat.pattern,
-          `{ let __v = ${src}; if __v.is_nullish() || matches!(__v, Value::Undefined) ` +
+          `{ let __v = (${src}).clone(); if __v.is_nullish() || matches!(__v, Value::Undefined) ` +
           `{ ${emitExpr(pat.value, ctx)} } else { __v } }`);
         break;
       case "rest": bind(pat.pattern, src); break;

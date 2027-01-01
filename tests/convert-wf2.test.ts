@@ -218,3 +218,15 @@ describe("transitive capture through local fn in map closure", () => {
       .toBe(false);
   });
 });
+
+describe("nested destructuring defaults (integrate2 chunk check)", () => {
+  test("default-pattern temp is cloned, not moved (no E0382)", () => {
+    const out = emit(`
+      export function Bar(props: any) {
+        const { side: sideProp = {}, show = true } = props;
+        return <div>{show ? "x" : "y"}</div>;
+      }`, "Bar");
+    expect(out.code).toContain(").clone(); if __v.is_nullish()");
+    expect(out.code).not.toContain("let __v = __d");
+  });
+});
