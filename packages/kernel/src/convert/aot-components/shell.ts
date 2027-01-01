@@ -108,10 +108,23 @@ impl Dispatch for State {
 }
 fn view(s: &State, _: &mut Cx<State>) -> El { to_el::<State>(&s.tree) }
 fn init() -> State {
+    let _ = await_value(
+        converted_app::packages::client::src::i18n::index::ensureLanguage(
+            &[Value::s("en")]));
     let mut app = App::new(Value::obj(vec![]));
     let _ = __rt_materialize(app.render());
     app.run_effects();
-    State { tree: __rt_materialize(app.render()) }
+    let mut prev = String::new();
+    let mut tree = __rt_materialize(app.render());
+    for _ in 0..60 {
+        let json = serde_json::to_string(&tree).unwrap_or_default();
+        if json == prev { break; }
+        prev = json;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        app.run_effects();
+        tree = __rt_materialize(app.render());
+    }
+    State { tree }
 }
 fn main() {
     let tree = init().tree;
