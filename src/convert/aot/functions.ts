@@ -38,6 +38,12 @@ export type ConvertFunctionsOptions = {
   /** split into per-package crates (SCC-condensed: cyclic package groups
    *  merge into one crate, since Rust crates cannot cycle) + slop-rt */
   splitCrates?: boolean;
+  /** cap modules per crate: a group crate over the cap is partitioned
+   *  along module-level SCCs (DockFlow's largest is 9 modules; the
+   *  15,393-module giant is a package-group artefact) into
+   *  topo-ordered bins, so crate deps stay a DAG and every reference
+   *  stays a direct path — no indirection, root facade unchanged. */
+  maxModulesPerCrate?: number;
   onProgress?: (done: number, total: number) => void;
 };
 
@@ -168,12 +174,16 @@ export async function convertFunctions(
   // Split-crate plan: one crate per package group, merged by strongly
   // connected component (DockFlow packages/client<->lib<->server<->plugins
   // cycle, so they are one crate; acyclic groups split per package).
-  const split = opts.splitCrates ? planSplitCrates(emitFiles, infos, emitSet)
+  const split = opts.splitCrates
+    ? planSplitCrates(emitFiles, infos, emitSet, opts.maxModulesPerCrate)
     : null;
   const rustPath = (target: string, fromFile: string): string => {
-    const p = moduleRustPath(target, emitModuleIds);
-    if (!split) return p;
+    if (!split) return moduleRustPath(target, emitModuleIds);
+    // Segments are determined by the TARGET crate's lib tree: foo.rs +
+    // foo/ siblings become foo + foo_children only when both live in
+    // that crate; partitioned across bins each side keeps plain foo.
     const tc = split.crateOf(target), fc = split.crateOf(fromFile);
+    const p = moduleRustPath(target, split.moduleIdsOf(tc));
     return tc === fc ? p : p.replace(/^crate/, tc.replace(/-/g, "_"));
   };
 
@@ -393,11 +403,14 @@ export async function convertFunctions(
     return `${split.crateOf(depFile).replace(/-/g, "_")}::__slop::init::ensure_${n}`;
   };
   const initRsFor = (files: string[]): string => {
+    // __init paths resolve inside this crate: local segment convention.
+    const localIds = new Set(files.map((f) =>
+      f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
     const entries = files.map((file) =>
       `    (${rustStr(file)}, &[${initDepsOf(file)
         .map((d) => `${depEnsurePath(file, d)} as fn()`).join(", ")}], ` +
       `${hasInit.has(file)
-        ? `Some(${moduleRustPath(file, emitModuleIds)}::__init as fn() -> Value)`
+        ? `Some(${moduleRustPath(file, localIds)}::__init as fn() -> Value)`
         : "None"}),`).join("\n");
     const wrappers = files.map((_, i) =>
       `pub fn ensure_${i}() { ensure(${i}); }`).join("\n");
@@ -718,16 +731,118 @@ export function groupOf(id: string): string {
     ? `${p[0]}/${p[1]}` : p[0]!;
 }
 
+type SplitCrate = { name: string; groups: string[]; files: string[];
+  deps: string[]; partitioned?: boolean };
 type SplitPlan = {
-  crates: { name: string; groups: string[]; files: string[];
-    deps: string[] }[];
+  crates: SplitCrate[];
   crateOf: (file: string) => string;
+  /** no-extension module ids inside a crate (segment convention) */
+  moduleIdsOf: (crateName: string) => Set<string>;
 };
 
+/** Module-level edges (imports + re-exports) between emitted files. */
+function moduleEdges(emitFiles: string[], infos: Map<string, ModuleInfo>,
+    emitSet: Set<string>): Map<string, string[]> {
+  const edges = new Map<string, string[]>();
+  for (const f of emitFiles) {
+    const info = infos.get(f);
+    const tos = new Set<string>();
+    for (const imp of info?.imports ?? [])
+      if (imp.resolved && emitSet.has(imp.resolved) && imp.resolved !== f)
+        tos.add(imp.resolved);
+    for (const e of info?.exports.values() ?? [])
+      if (e.fromResolved && emitSet.has(e.fromResolved) &&
+          e.fromResolved !== f) tos.add(e.fromResolved);
+    edges.set(f, [...tos].sort());
+  }
+  return edges;
+}
+
+/** Partition files into topo-ordered bins of at most `cap` modules.
+ *  Module SCCs are atomic (a cycle cannot split across crates);
+ *  dependencies come first, so bin i only depends on bins j < i and
+ *  crate deps stay a DAG. Deterministic: sorted nodes/neighbours. */
+export function partitionModules(files: string[],
+    edges: Map<string, string[]>, cap: number): string[][] {
+  const inSet = new Set(files);
+  const nodes = [...files].sort();
+  const out = new Map(nodes.map((n) => [n,
+    (edges.get(n) ?? []).filter((t) => inSet.has(t))]));
+  // Kosaraju, iterative (17k modules would overflow recursive Tarjan).
+  const seen = new Set<string>(), finish: string[] = [];
+  for (const s of nodes) {
+    if (seen.has(s)) continue;
+    const work: [string, number][] = [[s, 0]];
+    seen.add(s);
+    while (work.length) {
+      const [v, i] = work[work.length - 1]!;
+      const ns = out.get(v)!;
+      if (i < ns.length) {
+        work[work.length - 1]![1]++;
+        if (!seen.has(ns[i]!)) { seen.add(ns[i]!); work.push([ns[i]!, 0]); }
+      } else { finish.push(v); work.pop(); }
+    }
+  }
+  const rev = new Map<string, string[]>(nodes.map((n) => [n, []]));
+  for (const v of nodes) for (const w of out.get(v)!) rev.get(w)!.push(v);
+  const comp = new Map<string, number>(), sccs: string[][] = [];
+  for (let i = finish.length - 1; i >= 0; i--) {
+    const s = finish[i]!;
+    if (comp.has(s)) continue;
+    const id = sccs.length, members: string[] = [], work = [s];
+    comp.set(s, id);
+    while (work.length) {
+      const v = work.pop()!;
+      members.push(v);
+      for (const w of rev.get(v)!)
+        if (!comp.has(w)) { comp.set(w, id); work.push(w); }
+    }
+    sccs.push(members.sort());
+  }
+  // Topo order of the condensation, dependencies first (edge v->w
+  // means v imports w, so w's SCC is emitted before v's).
+  const sccDeps = sccs.map(() => new Set<number>());
+  for (const v of nodes) for (const w of out.get(v)!) {
+    const a = comp.get(v)!, b = comp.get(w)!;
+    if (a !== b) sccDeps[a]!.add(b);
+  }
+  const order: number[] = [], done = new Set<number>();
+  const starts = sccs.map((_, i) => i)
+    .sort((a, b) => sccs[a]![0]!.localeCompare(sccs[b]![0]!));
+  for (const s of starts) {
+    if (done.has(s)) continue;
+    const work: [number, boolean][] = [[s, false]];
+    while (work.length) {
+      const [v, proc] = work.pop()!;
+      if (proc) { order.push(v); continue; }
+      if (done.has(v)) continue;
+      done.add(v);
+      work.push([v, true]);
+      for (const w of [...sccDeps[v]!].sort((a, b) =>
+          sccs[a]![0]!.localeCompare(sccs[b]![0]!)))
+        if (!done.has(w)) work.push([w, false]);
+    }
+  }
+  const bins: string[][] = [];
+  let cur: string[] = [];
+  for (const id of order) {
+    const members = sccs[id]!;
+    if (cur.length && cur.length + members.length > cap) {
+      bins.push(cur); cur = [];
+    }
+    cur.push(...members);
+  }
+  if (cur.length) bins.push(cur);
+  return bins;
+}
+
 /** One crate per package group, merged by SCC (Rust crates cannot cycle;
- *  cyclic groups are one crate, named for their top-level segments). */
+ *  cyclic groups are one crate, named for their top-level segments).
+ *  A crate over maxModules is partitioned along module SCCs instead:
+ *  package groups cycle, modules (almost) don't. */
 function planSplitCrates(emitFiles: string[],
-    infos: Map<string, ModuleInfo>, emitSet: Set<string>): SplitPlan {
+    infos: Map<string, ModuleInfo>, emitSet: Set<string>,
+    maxModules?: number): SplitPlan {
   const groups = new Map<string, string[]>();
   for (const f of emitFiles) {
     const g = groupOf(f);
@@ -776,25 +891,53 @@ function planSplitCrates(emitFiles: string[],
     const tops = [...new Set(scc.map((g) => g.split("/")[0]!))].sort();
     return "converted-" + tops.map((t) => sanitizeMod(t)).join("-");
   };
-  const crates: SplitPlan["crates"] = [];
-  const groupCrate = new Map<string, string>();
+  let crates: SplitCrate[] = [];
   for (const scc of sccs) {
-    const name = crateNameOf(scc);
-    for (const g of scc) groupCrate.set(g, name);
-    crates.push({ name, groups: scc,
+    crates.push({ name: crateNameOf(scc), groups: scc,
       files: scc.flatMap((g) => groups.get(g)!), deps: [] });
   }
+  // Partition oversized crates along module SCCs. Bins are topo
+  // intervals, so a bin's deps are earlier bins + acyclic group crates
+  // (a dep back into a partitioned crate from a group crate would have
+  // merged their groups into one SCC above).
+  const mEdges = moduleEdges(emitFiles, infos, emitSet);
+  if (maxModules && maxModules > 0) {
+    const next: SplitCrate[] = [];
+    for (const c of crates) {
+      if (c.files.length <= maxModules) { next.push(c); continue; }
+      const bins = partitionModules(c.files, mEdges, maxModules);
+      const width = String(bins.length - 1).length;
+      bins.forEach((files, i) => next.push({
+        name: `${c.name}-part-${String(i).padStart(width, "0")}`,
+        groups: c.groups, files, deps: [], partitioned: true }));
+    }
+    crates = next;
+  }
+  const fileCrate = new Map<string, string>();
+  for (const c of crates) for (const f of c.files) fileCrate.set(f, c.name);
   for (const c of crates) {
     const deps = new Set<string>();
-    for (const g of c.groups)
-      for (const t of edges.get(g) ?? []) {
-        const tc = groupCrate.get(t)!;
+    for (const f of c.files)
+      for (const t of mEdges.get(f) ?? []) {
+        const tc = fileCrate.get(t)!;
         if (tc !== c.name) deps.add(tc);
       }
     c.deps = [...deps].sort();
   }
   crates.sort((a, b) => a.name.localeCompare(b.name));
-  return { crates, crateOf: (file) => groupCrate.get(groupOf(file))! };
+  const idsCache = new Map<string, Set<string>>();
+  return {
+    crates,
+    crateOf: (file) => fileCrate.get(file)!,
+    moduleIdsOf: (crateName) => {
+      if (!idsCache.has(crateName)) {
+        const c = crates.find((x) => x.name === crateName)!;
+        idsCache.set(crateName, new Set(c.files.map((f) =>
+          f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, ""))));
+      }
+      return idsCache.get(crateName)!;
+    },
+  };
 }
 
 function emitSplitLayout(outDir: string, split: SplitPlan,
@@ -845,8 +988,22 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
     }
     node.set(segs[segs.length - 1]!, leaf);
   };
+  const globalIds = new Set(emitFiles.map((f) =>
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
   for (const c of split.crates) {
     const ident = c.name.replace(/-/g, "_");
+    if (c.partitioned) {
+      // Per-module leaves: root path keeps the global segment
+      // convention (foo_children), target path the bin-local one.
+      for (const f of c.files) {
+        const globalSegs = moduleRustPath(f, globalIds)
+          .replace(/^crate::/, "").split("::");
+        const localSegs = moduleRustPath(f, split.moduleIdsOf(c.name))
+          .replace(/^crate::/, "").split("::");
+        insert(globalSegs, `pub use ${ident}::${localSegs.join("::")};`);
+      }
+      continue;
+    }
     for (const g of c.groups) {
       if (g === "_root") {
         const tops = new Set(c.files.filter((f) => groupOf(f) === g)
@@ -886,5 +1043,4 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
     split.crates.map((c) => `${c.name} = { path = "crates/${c.name}" }`)
       .join("\n") +
     `\n\n[workspace]\nmembers = [${members.map((m) => rustStr("crates/" + m)).join(", ")}]\n`);
-  void emitFiles;
 }

@@ -208,6 +208,10 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     const wf1 = await convertFunctions(appPath, join(outDir, "functions-rust"), {
       surfaceNodePath: join(slopRoot, "surfaces", "crates", "surface-node"),
       splitCrates: true,
+      // Package groups cycle into one 15k-module crate that OOMs rustc;
+      // module SCCs are tiny, so partition oversized crates into
+      // topo-ordered bins (direct refs, root facade unchanged).
+      maxModulesPerCrate: 1500,
     });
     wfLosses.push(...normalizeLosses(wf1.losses));
     log(`  wf1: ${wf1.modulesEmitted} .rs modules, ${wf1.componentsCopied} tsx copied, ${wf1.functionsRegistered} registered, ${wf1.losses.length} losses, ${(wf1.ms/1000).toFixed(1)}s`);
