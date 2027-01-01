@@ -11,17 +11,16 @@
 - [ ] One IR: merge translator + convert IRs (PLAN 1).
 - [ ] LSP bootstrap default path; prove on Blood + Rust, measure
       handwork replaced (PLAN 2).
-- [ ] Rust frontend -> canonical IR; Blood emitter preset; Rust->Blood
-      check/run proof.
+- [ ] Blood whole-app gate: macro expansion, Value/rt port or typed
+      emission, effects derivation (PRD §15). Fixture proof green.
 - [ ] Full app shell converted, Rune + TUI screenshots, pixel diff vs
       React same state.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
-- [ ] Self-hosting: prep measured (SELFHOST.md — self-conversion 472
-      losses / 3,134 functions, schema-hash proof slice differential
-      green). Next: close regex (123) + unresolved-name (96) loss
-      classes; host bindings for Bun.spawn/Bun.serve; oxc as crate;
-      stage-1 CLI parity; stage-2 fixpoint byte-diff.
+- [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
+      green (PRD §16). Next: regex (123) + unresolved-name (96);
+      Bun.spawn/Bun.serve bindings; oxc as crate; stage-1 CLI parity;
+      stage-2 fixpoint byte-diff.
 
 ## Next
 
@@ -37,3 +36,12 @@
 
 - [ ] Keep PRD.md exactly matching repo contents on every change.
 - [ ] Skills in `.agents/skills/`: add playbooks for repeated work.
+- [ ] No-new-files audit (2027-01-01): recently added code files not
+      yet named in PRD layout — `src/convert/preset/{preset,engine,
+      index}.ts`, `src/convert/preset/presets/{rust,blood}.ts`,
+      `src/convert/rust-frontend.ts`, `crates/slop-rust-frontend/`,
+      `scripts/corpus-rust.ts`, `tests/convert-rust-blood.test.ts`,
+      `tests/fixtures/rust-blood/shapes.rs`,
+      `tests/convert-selfhost.test.ts`. Justify each in PRD layout or
+      fold into existing modules. Skills files are exempt (agents free
+      to make skills).

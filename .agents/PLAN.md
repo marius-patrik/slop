@@ -15,8 +15,9 @@
 2. **LSP bootstrap as default.** New language = declarative definition
    + LSP harvest (symbols, types, signatures; diagnostics as
    verification oracle). Prove on Blood (anomalyco/blood) and Rust;
-   measure hand-written lines replaced. Rust frontend into canonical
-   IR and Blood emitter preset are the first instances.
+   measure hand-written lines replaced. Rust frontend + preset engine
+   + Blood preset landed as data (PRD §15); next macro expansion,
+   Value/rt runtime port or typed emission, effects derivation.
 3. **Preset-ify the deep frontends.** TS/TSX and Rust emission behind
    the preset interface; host bindings as preset data, not app code.
 4. **Stitching runner.** Seams executed, not just planned; manifest
@@ -28,8 +29,10 @@
 7. **Self-hosting.** slop rewrites slop into Rust (then Blood), module
    set by module set, same proof bar as any workload. Prep measured
    2027-01-01: self-conversion 472 losses / 3,134 functions, proof
-   slice differential green — see SELFHOST.md for inventory, gap
-   list, and bootstrap fixpoint plan.
+   slice differential green (PRD §16: inventory, gap list, fixpoint
+   plan). Order: host bindings Bun.spawn/Bun.serve, oxc as crate,
+   regex + unresolved-name losses, static data-table emission,
+   stage-1 CLI parity, stage-2 fixpoint byte-diff.
 8. **Proof workloads stay proof.** Whole-app shell pixel-diff, perf vs
    original (build time, compiled size, RAM, execution speed,
    latency), Rust->Blood: evidence for the above.
