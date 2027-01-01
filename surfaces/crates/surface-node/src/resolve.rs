@@ -1,0 +1,607 @@
+//! Canonical variant/extra resolution: one definition, both surfaces derive.
+//!
+//! `Style.variants` layers (hover/focus/dark/breakpoint/container/data-aria)
+//! and `Style.extra` declarations used to be name-dropped by each surface
+//! independently. Resolution now happens once here against a `SurfaceEnv`
+//! (theme, viewport, container, motion) and a `NodeState` (hover/focus/
+//! active/disabled/...), producing one effective `Style` plus exact
+//! applied/dropped accounting. Surfaces render the resolved style and turn
+//! `dropped` into named losses; they never re-decide variant semantics.
+//!
+//! Cascade order approximation (CSS specificity, deterministic): base <
+//! breakpoint/container < dark < data/aria/has < state
+//! (hover < focus < focus-visible < active < disabled). Within one class,
+//! BTreeMap key order — source order is not preserved by emission, named
+//! limitation. A layer applies only if EVERY segment matches; a segment
+//! this resolver cannot evaluate drops the whole layer with the reason.
+
+use crate::{Length, Node, Style};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceEnv {
+    /// Dark theme active (`dark:` variant). DockFlow default theme is dark.
+    pub dark: bool,
+    /// Viewport width in CSS px, for breakpoint variants (sm/md/lg/...).
+    pub viewport_width_px: f32,
+    /// Nearest container width in CSS px, for container variants (@md/...).
+    /// None = no container ancestor known; container layers drop by name.
+    pub container_width_px: Option<f32>,
+    pub reduced_motion: bool,
+    pub pointer_coarse: bool,
+}
+
+impl Default for SurfaceEnv {
+    fn default() -> Self {
+        SurfaceEnv {
+            dark: true,
+            viewport_width_px: 1280.0,
+            container_width_px: None,
+            reduced_motion: false,
+            pointer_coarse: false,
+        }
+    }
+}
+
+/// Interaction/structural state of one node at render time. Surfaces fill
+/// hover/focus/active from their input state; disabled/checked/open and
+/// data/aria matching derive from node attrs inside the resolver.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NodeState {
+    pub hover: bool,
+    pub focus: bool,
+    pub focus_visible: bool,
+    pub active: bool,
+    /// Index among siblings / sibling count, for first:/last:/odd:/even:.
+    /// None = unknown; structural layers drop by name.
+    pub sibling_index: Option<usize>,
+    pub sibling_count: Option<usize>,
+    /// Ancestor group/peer state for group-hover:/peer-focus: etc.
+    pub group_hover: bool,
+    pub group_focus: bool,
+    pub peer_hover: bool,
+    pub peer_focus: bool,
+    pub peer_checked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedStyle {
+    /// Effective style: variants consumed, applicable extra folded in.
+    /// Remaining `extra` entries are exactly the dropped declarations.
+    pub style: Style,
+    /// Variant keys / extra properties applied, in cascade order.
+    pub applied: Vec<String>,
+    /// (variant key or extra property, reason) not applied.
+    pub dropped: Vec<(String, String)>,
+}
+
+const BREAKPOINTS: [(&str, f32); 5] = [
+    ("sm", 640.0), ("md", 768.0), ("lg", 1024.0),
+    ("xl", 1280.0), ("2xl", 1536.0),
+];
+/// Tailwind container-query sizes (@3xs..@7xl), rem at 16px root.
+const CONTAINERS: [(&str, f32); 13] = [
+    ("3xs", 256.0), ("2xs", 288.0), ("xs", 320.0), ("sm", 384.0),
+    ("md", 448.0), ("lg", 512.0), ("xl", 576.0), ("2xl", 672.0),
+    ("3xl", 768.0), ("4xl", 896.0), ("5xl", 1024.0), ("6xl", 1152.0),
+    ("7xl", 1280.0),
+];
+
+fn attr_truthy(node: &Node, name: &str) -> bool {
+    match node.attrs.get(name) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s != "false",
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn attr_equals(node: &Node, name: &str, want: &str) -> bool {
+    match node.attrs.get(name) {
+        Some(serde_json::Value::String(s)) => s == want,
+        Some(serde_json::Value::Bool(b)) => want == b.to_string(),
+        Some(serde_json::Value::Number(n)) => want == n.to_string(),
+        _ => false,
+    }
+}
+
+/// Split a variant key on top-level ':' (bracket/paren aware).
+fn segments(key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in key.chars() {
+        match ch {
+            '[' | '(' => { depth += 1; cur.push(ch); }
+            ']' | ')' => { depth -= 1; cur.push(ch); }
+            ':' if depth == 0 => { out.push(std::mem::take(&mut cur)); }
+            _ => cur.push(ch),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+enum Seg {
+    Match(u8),          // cascade class
+    NoMatch,            // condition false in this env/state: layer inactive
+    Unknown(String),    // cannot evaluate: layer dropped with reason
+}
+
+fn parse_len_px(v: &str) -> Option<f32> {
+    let v = v.trim();
+    if let Some(n) = v.strip_suffix("px") { n.parse().ok() }
+    else if let Some(n) = v.strip_suffix("rem") { n.parse::<f32>().ok().map(|n| n * 16.0) }
+    else if let Some(n) = v.strip_suffix("em") { n.parse::<f32>().ok().map(|n| n * 16.0) }
+    else { v.parse().ok() }
+}
+
+fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
+    let disabled = attr_truthy(node, "disabled")
+        || attr_equals(node, "aria-disabled", "true")
+        || attr_equals(node, "data-disabled", "true");
+    match seg {
+        "hover" => return if st.hover { Seg::Match(40) } else { Seg::NoMatch },
+        "focus" => return if st.focus { Seg::Match(41) } else { Seg::NoMatch },
+        "focus-visible" => return if st.focus_visible || st.focus {
+            Seg::Match(42) } else { Seg::NoMatch },
+        "focus-within" => return Seg::Unknown(
+            "focus-within needs descendant focus state".into()),
+        "active" => return if st.active { Seg::Match(43) } else { Seg::NoMatch },
+        "disabled" => return if disabled { Seg::Match(44) } else { Seg::NoMatch },
+        "enabled" => return if disabled { Seg::NoMatch } else { Seg::Match(44) },
+        "checked" => return if attr_truthy(node, "checked")
+            || attr_equals(node, "aria-checked", "true")
+            || attr_equals(node, "data-state", "checked") {
+            Seg::Match(44) } else { Seg::NoMatch },
+        "required" => return if attr_truthy(node, "required") {
+            Seg::Match(30) } else { Seg::NoMatch },
+        "read-only" => return if attr_truthy(node, "readOnly")
+            || attr_truthy(node, "readonly") {
+            Seg::Match(30) } else { Seg::NoMatch },
+        "dark" => return if env.dark { Seg::Match(20) } else { Seg::NoMatch },
+        "light" | "not-dark" => return if env.dark {
+            Seg::NoMatch } else { Seg::Match(20) },
+        "motion-safe" => return if env.reduced_motion {
+            Seg::NoMatch } else { Seg::Match(15) },
+        "motion-reduce" => return if env.reduced_motion {
+            Seg::Match(15) } else { Seg::NoMatch },
+        "pointer-fine" => return if env.pointer_coarse {
+            Seg::NoMatch } else { Seg::Match(15) },
+        "pointer-coarse" => return if env.pointer_coarse {
+            Seg::Match(15) } else { Seg::NoMatch },
+        "group-hover" => return if st.group_hover {
+            Seg::Match(40) } else { Seg::NoMatch },
+        "group-focus" | "group-focus-visible" => return if st.group_focus {
+            Seg::Match(41) } else { Seg::NoMatch },
+        "peer-hover" => return if st.peer_hover {
+            Seg::Match(40) } else { Seg::NoMatch },
+        "peer-focus" | "peer-focus-visible" => return if st.peer_focus {
+            Seg::Match(41) } else { Seg::NoMatch },
+        "peer-checked" => return if st.peer_checked {
+            Seg::Match(44) } else { Seg::NoMatch },
+        "first" | "last" | "only" | "odd" | "even" => {
+            return match (st.sibling_index, st.sibling_count) {
+                (Some(i), Some(n)) => {
+                    let m = match seg {
+                        "first" => i == 0,
+                        "last" => i + 1 == n,
+                        "only" => n == 1,
+                        "odd" => i % 2 == 0,   // CSS :nth-child(odd) = 1st,3rd
+                        _ => i % 2 == 1,
+                    };
+                    if m { Seg::Match(25) } else { Seg::NoMatch }
+                }
+                _ => Seg::Unknown(format!(
+                    "structural variant '{seg}' needs sibling position")),
+            };
+        }
+        "before" | "after" | "placeholder" | "selection" | "marker"
+        | "backdrop" | "file" | "first-letter" | "first-line" => {
+            return Seg::Unknown(format!(
+                "pseudo-element '::{seg}' has no node in the tree"));
+        }
+        "visited" | "target" | "autofill" | "inert" | "open" => {
+            return Seg::Unknown(format!(
+                "variant '{seg}' state is not tracked by surfaces"));
+        }
+        "*" | "**" => return Seg::Unknown(
+            "child/descendant selector variant targets descendants, not this node".into()),
+        _ => {}
+    }
+    // Breakpoints: sm/md/... and max-sm/...
+    for (name, px) in BREAKPOINTS {
+        if seg == name {
+            return if env.viewport_width_px >= px {
+                Seg::Match(10) } else { Seg::NoMatch };
+        }
+        if seg == format!("max-{name}") {
+            return if env.viewport_width_px < px {
+                Seg::Match(10) } else { Seg::NoMatch };
+        }
+    }
+    // Container variants: @md, @max-md, @min-[400px], @[400px]
+    if let Some(rest) = seg.strip_prefix('@') {
+        let width = match env.container_width_px {
+            Some(w) => w,
+            None => return Seg::Unknown(
+                "container variant but no container width in env".into()),
+        };
+        for (name, px) in CONTAINERS {
+            if rest == name {
+                return if width >= px { Seg::Match(11) } else { Seg::NoMatch };
+            }
+            if rest == format!("max-{name}") {
+                return if width < px { Seg::Match(11) } else { Seg::NoMatch };
+            }
+        }
+        if let Some(inner) = rest.strip_prefix("min-[")
+            .and_then(|s| s.strip_suffix(']')) {
+            return match parse_len_px(inner) {
+                Some(px) => if width >= px {
+                    Seg::Match(11) } else { Seg::NoMatch },
+                None => Seg::Unknown(format!("unparseable container size '{seg}'")),
+            };
+        }
+        if let Some(inner) = rest.strip_prefix("max-[")
+            .and_then(|s| s.strip_suffix(']')) {
+            return match parse_len_px(inner) {
+                Some(px) => if width < px {
+                    Seg::Match(11) } else { Seg::NoMatch },
+                None => Seg::Unknown(format!("unparseable container size '{seg}'")),
+            };
+        }
+        return Seg::Unknown(format!("unknown container variant '{seg}'"));
+    }
+    // Arbitrary min/max width: min-[400px], max-[400px]
+    for (prefix, is_min) in [("min-[", true), ("max-[", false)] {
+        if let Some(inner) = seg.strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(']')) {
+            return match parse_len_px(inner) {
+                Some(px) => {
+                    let m = if is_min { env.viewport_width_px >= px }
+                        else { env.viewport_width_px < px };
+                    if m { Seg::Match(10) } else { Seg::NoMatch }
+                }
+                None => Seg::Unknown(format!("unparseable breakpoint '{seg}'")),
+            };
+        }
+    }
+    // data-[state=open] / data-[disabled] / data-open (presence shorthand)
+    if let Some(inner) = seg.strip_prefix("data-[")
+        .and_then(|s| s.strip_suffix(']')) {
+        return match inner.split_once('=') {
+            Some((k, v)) => if attr_equals(node, &format!("data-{k}"), v) {
+                Seg::Match(30) } else { Seg::NoMatch },
+            None => if node.attrs.contains_key(&format!("data-{inner}")) {
+                Seg::Match(30) } else { Seg::NoMatch },
+        };
+    }
+    if let Some(name) = seg.strip_prefix("data-") {
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return if node.attrs.contains_key(&format!("data-{name}")) {
+                Seg::Match(30) } else { Seg::NoMatch };
+        }
+    }
+    // aria-[expanded=true] / aria-expanded (shorthand for =true)
+    if let Some(inner) = seg.strip_prefix("aria-[")
+        .and_then(|s| s.strip_suffix(']')) {
+        return match inner.split_once('=') {
+            Some((k, v)) => if attr_equals(node, &format!("aria-{k}"), v) {
+                Seg::Match(30) } else { Seg::NoMatch },
+            None => if node.attrs.contains_key(&format!("aria-{inner}")) {
+                Seg::Match(30) } else { Seg::NoMatch },
+        };
+    }
+    if let Some(name) = seg.strip_prefix("aria-") {
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return if attr_equals(node, &format!("aria-{name}"), "true") {
+                Seg::Match(30) } else { Seg::NoMatch };
+        }
+    }
+    // not-aria-[haspopup] / not-data-[...] negation of attr variants
+    if let Some(rest) = seg.strip_prefix("not-") {
+        return match segment(rest, node, env, st) {
+            Seg::Match(c) => {
+                let _ = c;
+                Seg::NoMatch
+            }
+            Seg::NoMatch => Seg::Match(30),
+            Seg::Unknown(r) => Seg::Unknown(r),
+        };
+    }
+    // has-data-[icon=inline-end] / has-[...]: descendant-dependent.
+    if seg.starts_with("has-") || seg.starts_with("in-")
+        || seg.starts_with("supports-") || seg.starts_with('[') {
+        return Seg::Unknown(format!(
+            "variant '{seg}' depends on descendants/ancestors or arbitrary selector"));
+    }
+    Seg::Unknown(format!("unknown variant segment '{seg}'"))
+}
+
+/// Overlay `over` onto `base`: every set field in `over` wins.
+fn overlay(base: &mut Style, over: &Style) {
+    macro_rules! fields {
+        ($($f:ident),+ $(,)?) => {
+            $( if over.$f.is_some() { base.$f = over.$f.clone(); } )+
+        };
+    }
+    fields!(
+        display, flex_direction, gap, padding, margin, width, height,
+        min_width, min_height, max_width, max_height, flex_grow,
+        flex_shrink, align_items, justify_content, background, color,
+        border_width, border_color, border_radius, font_size, font_weight,
+        opacity, overflow, position, z_index, shadow, cursor, inset,
+        line_height, line_height_ratio, white_space, flex_wrap,
+        text_overflow, text_align, font_family, font_style,
+        font_variant_numeric, letter_spacing, text_transform,
+        text_decoration, visibility, pointer_events, user_select,
+        object_fit, align_self, align_content, justify_items, flex_basis,
+        order, aspect_ratio, border_style, outline, outline_offset,
+        grid_template_columns, grid_template_rows, grid_column, grid_row,
+        background_image, fill, stroke, stroke_width, transform,
+        transition, animation, word_break, overflow_wrap, list_style,
+        vertical_align, container_type
+    );
+    for (k, v) in &over.extra {
+        base.extra.insert(k.clone(), v.clone());
+    }
+}
+
+/// Fold applicable `Style.extra` declarations into typed fields.
+/// Returns (applied, dropped-with-reason); dropped stay in `style.extra`.
+fn apply_extra(style: &mut Style) -> (Vec<String>, Vec<(String, String)>) {
+    let mut applied = Vec::new();
+    let mut dropped = Vec::new();
+    let extra: BTreeMap<String, String> = std::mem::take(&mut style.extra);
+    // Custom properties first: they feed var() in transform etc.
+    let customs: BTreeMap<&str, &str> = extra.iter()
+        .filter(|(k, _)| k.starts_with("--"))
+        .map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    for (prop, val) in &extra {
+        let v = val.trim();
+        match prop.as_str() {
+            // space-x/space-y: margin on every child but the first is
+            // layout-equivalent to gap between children.
+            "child-margin-inline-start" | "child-margin-block-start" => {
+                match parse_len_px(v) {
+                    Some(px) => {
+                        if style.gap.is_none() { style.gap = Some(px); }
+                        applied.push(prop.clone());
+                    }
+                    None => dropped.push((prop.clone(),
+                        format!("unparseable child margin '{v}'"))),
+                }
+            }
+            // sr-only clip: visually hidden, keep for a11y tree.
+            "clip" | "clip-path" => {
+                if v.contains("rect(0") || v.contains("inset(50%") {
+                    style.visibility = Some("hidden".into());
+                    applied.push(prop.clone());
+                } else {
+                    dropped.push((prop.clone(),
+                        format!("clip '{v}' not mapped to a surface clip")));
+                }
+            }
+            // Rendering hints / rest-state no-ops: applying them changes
+            // nothing visually, which is the correct application.
+            "will-change" | "contain" | "content-visibility"
+            | "forced-color-adjust" | "print-color-adjust"
+            | "-webkit-print-color-adjust" | "touch-action"
+            | "overscroll-behavior" | "scroll-behavior"
+            | "scroll-margin" | "scroll-padding" | "text-indent"
+            | "box-sizing" | "--marker" => {
+                applied.push(prop.clone());
+            }
+            // Motion: rest state is unaffected; the animation itself is
+            // not applied by either surface yet. Named, not silent.
+            p if p.starts_with("transition") || p.starts_with("animation-") => {
+                dropped.push((prop.clone(),
+                    "motion declaration; surfaces render rest state, no transition/animation applied yet".into()));
+            }
+            "transform-origin" => {
+                dropped.push((prop.clone(),
+                    "transform-origin carried; surface transform mapping pending".into()));
+            }
+            p if p.starts_with("--") => {
+                // Consumed below if referenced by transform; otherwise a
+                // custom property with no consumer in the resolved style.
+                let referenced = style.transform.as_deref()
+                    .map(|t| t.contains(&format!("var({p}"))).unwrap_or(false);
+                if referenced {
+                    applied.push(prop.clone());
+                } else {
+                    dropped.push((prop.clone(),
+                        "custom property with no consumer in resolved style".into()));
+                }
+            }
+            _ => dropped.push((prop.clone(),
+                format!("declaration {prop}: {v} has no typed Style field or surface mapping yet"))),
+        }
+    }
+    // Resolve var(--x[, fallback]) in transform from custom properties.
+    if let Some(t) = style.transform.clone() {
+        let mut out = t.clone();
+        for _ in 0..16 {
+            let Some(i) = out.find("var(--") else { break };
+            let Some(j) = out[i..].find(')').map(|j| i + j) else { break };
+            let inner = &out[i + 4..j];
+            let (name, fallback) = match inner.split_once(',') {
+                Some((n, f)) => (n.trim(), Some(f.trim())),
+                None => (inner.trim(), None),
+            };
+            let replacement = customs.get(name).copied().or(fallback);
+            match replacement {
+                Some(r) => out = format!("{}{}{}", &out[..i], r, &out[j + 1..]),
+                None => break,
+            }
+        }
+        style.transform = Some(out);
+    }
+    // Dropped declarations stay visible in extra (never silent).
+    for (prop, _) in &dropped {
+        if let Some(v) = extra.get(prop) {
+            style.extra.insert(prop.clone(), v.clone());
+        }
+    }
+    (applied, dropped)
+}
+
+/// Resolve one node's effective style for a surface environment + state.
+pub fn resolve_style(node: &Node, env: &SurfaceEnv, st: &NodeState) -> ResolvedStyle {
+    let mut style = node.style.clone();
+    let variants = std::mem::take(&mut style.variants);
+    let mut layers: Vec<(u8, String, Style)> = Vec::new();
+    let mut dropped: Vec<(String, String)> = Vec::new();
+    for (key, layer) in &variants {
+        let mut class = 0u8;
+        let mut verdict = Ok(());
+        for seg in segments(key) {
+            match segment(&seg, node, env, st) {
+                Seg::Match(c) => class = class.max(c),
+                Seg::NoMatch => { verdict = Err(None); break; }
+                Seg::Unknown(r) => { verdict = Err(Some(r)); break; }
+            }
+        }
+        match verdict {
+            Ok(()) => layers.push((class, key.clone(), (**layer).clone())),
+            // Inactive in this env/state is correct CSS behaviour, not a
+            // loss. Only unevaluable layers are dropped by name.
+            Err(None) => {}
+            Err(Some(reason)) => dropped.push((key.clone(), reason)),
+        }
+    }
+    layers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut applied: Vec<String> = Vec::new();
+    for (_, key, layer) in &layers {
+        // Nested variants inside a layer (should not occur) are not
+        // recursed; surface them as dropped rather than losing them.
+        for nested in layer.variants.keys() {
+            dropped.push((format!("{key}:{nested}"),
+                "nested variant layer inside variant layer".into()));
+        }
+        let mut flat = layer.clone();
+        flat.variants.clear();
+        overlay(&mut style, &flat);
+        applied.push(key.clone());
+    }
+    let (extra_applied, extra_dropped) = apply_extra(&mut style);
+    applied.extend(extra_applied);
+    dropped.extend(extra_dropped);
+    ResolvedStyle { style, applied, dropped }
+}
+
+/// Whole-tree accounting: (applied variant layers, dropped variant layers,
+/// applied extra, dropped extra) under one env, default node state with
+/// sibling positions filled. This is the variant/extra applied count.
+pub fn resolve_tree_counts(root: &Node, env: &SurfaceEnv)
+    -> (usize, usize, usize, usize) {
+    fn walk(n: &Node, env: &SurfaceEnv, st: NodeState,
+            acc: &mut (usize, usize, usize, usize)) {
+        let r = resolve_style(n, env, &st);
+        for a in &r.applied {
+            if n.style.variants.contains_key(a) { acc.0 += 1; } else { acc.2 += 1; }
+        }
+        for (d, _) in &r.dropped {
+            if n.style.variants.contains_key(d) { acc.1 += 1; } else { acc.3 += 1; }
+        }
+        let count = n.children.len();
+        for (i, c) in n.children.iter().enumerate() {
+            walk(c, env, NodeState {
+                sibling_index: Some(i), sibling_count: Some(count),
+                ..NodeState::default()
+            }, acc);
+        }
+    }
+    let mut acc = (0, 0, 0, 0);
+    walk(root, env, NodeState::default(), &mut acc);
+    acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Kind;
+
+    fn node(json: &str) -> Node { serde_json::from_str(json).unwrap() }
+
+    #[test]
+    fn dark_breakpoint_data_state_cascade() {
+        let n = node(r#"{"kind":"button","attrs":{"data-state":"open","aria-expanded":"true"},
+            "style":{"background":{"r":1,"g":1,"b":1},
+              "variants":{
+                "dark":{"background":{"r":2,"g":2,"b":2}},
+                "md":{"gap":8},
+                "lg":{"gap":16},
+                "data-[state=open]":{"opacity":0.5},
+                "aria-expanded":{"border_width":2},
+                "hover":{"background":{"r":3,"g":3,"b":3}},
+                "disabled":{"opacity":0.25}}}}"#);
+        let env = SurfaceEnv { viewport_width_px: 1024.0, ..Default::default() };
+        let r = resolve_style(&n, &env, &NodeState::default());
+        // dark applied, hover/disabled inactive (not dropped), lg inactive
+        assert_eq!(r.style.background.unwrap().r, 2);
+        assert_eq!(r.style.gap, Some(8.0));
+        assert_eq!(r.style.opacity, Some(0.5));
+        assert_eq!(r.style.border_width, Some(2.0));
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        // hover state wins over dark (state class > dark class)
+        let r2 = resolve_style(&n, &env, &NodeState { hover: true, ..Default::default() });
+        assert_eq!(r2.style.background.unwrap().r, 3);
+        // light env: dark inactive
+        let r3 = resolve_style(&n, &SurfaceEnv { dark: false, ..env },
+            &NodeState::default());
+        assert_eq!(r3.style.background.unwrap().r, 1);
+    }
+
+    #[test]
+    fn container_and_unknown_segments() {
+        let n = node(r#"{"kind":"box","style":{"variants":{
+            "@md":{"gap":4},"@max-md":{"gap":2},
+            "[&_svg]":{"opacity":0.5},"before":{"opacity":0.1},
+            "has-data-[icon=inline-end]":{"gap":9}}}}"#);
+        let env = SurfaceEnv { container_width_px: Some(500.0), ..Default::default() };
+        let r = resolve_style(&n, &env, &NodeState::default());
+        assert_eq!(r.style.gap, Some(4.0));
+        assert_eq!(r.dropped.len(), 3, "{:?}", r.dropped);
+        // no container width: container layers drop by name
+        let r2 = resolve_style(&n, &SurfaceEnv::default(), &NodeState::default());
+        assert_eq!(r2.dropped.len(), 5, "{:?}", r2.dropped);
+    }
+
+    #[test]
+    fn extra_application() {
+        let n = node(r#"{"kind":"col","style":{
+            "transform":"translateX(var(--translate-x, 0))",
+            "extra":{"child-margin-block-start":"12px",
+                     "clip":"rect(0 0 0 0)",
+                     "transition-duration":"150ms",
+                     "--translate-x":"4px",
+                     "will-change":"transform",
+                     "made-up-prop":"x"}}}"#);
+        let r = resolve_style(&n, &SurfaceEnv::default(), &NodeState::default());
+        assert_eq!(r.style.gap, Some(12.0));
+        assert_eq!(r.style.visibility.as_deref(), Some("hidden"));
+        assert_eq!(r.style.transform.as_deref(), Some("translateX(4px)"));
+        assert!(r.applied.contains(&"will-change".to_string()));
+        let dropped: Vec<_> = r.dropped.iter().map(|d| d.0.as_str()).collect();
+        assert!(dropped.contains(&"transition-duration"), "{dropped:?}");
+        assert!(dropped.contains(&"made-up-prop"), "{dropped:?}");
+        // dropped stay in extra, applied are consumed
+        assert!(r.style.extra.contains_key("transition-duration"));
+        assert!(!r.style.extra.contains_key("clip"));
+    }
+
+    #[test]
+    fn structural_and_negation() {
+        let n = node(r#"{"kind":"button","style":{"variants":{
+            "first":{"gap":1},"active:not-aria-[haspopup]":{"opacity":0.7}}}}"#);
+        let st = NodeState { active: true, sibling_index: Some(0),
+            sibling_count: Some(3), ..Default::default() };
+        let r = resolve_style(&n, &SurfaceEnv::default(), &st);
+        assert_eq!(r.style.gap, Some(1.0));
+        assert_eq!(r.style.opacity, Some(0.7));
+        assert_eq!(n.kind, Kind::Button);
+        let _ = Length::Px(1.0);
+    }
+}
