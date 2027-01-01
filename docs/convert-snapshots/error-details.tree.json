@@ -37,10 +37,10 @@
         {
           "kind": "box",
           "style": {
-            "font_size": 10.5,
+            "font_size": 12.0,
             "font_weight": 500,
             "cursor": "pointer",
-            "line_height": 14.0
+            "line_height": 16.8
           },
           "attrs": {
             "tag": "summary"
@@ -78,10 +78,10 @@
               "b": 38,
               "a": 255
             },
-            "border_radius": 5.25,
-            "font_size": 10.5,
+            "border_radius": 6.75,
+            "font_size": 12.0,
             "overflow": "auto",
-            "line_height": 14.0,
+            "line_height": 16.8,
             "white_space": "pre-wrap",
             "font_family": "ui-monospace, SFMono-Regular, Menlo, monospace",
             "overflow_wrap": "break-word"
@@ -100,7 +100,7 @@
       ]
     },
     {
-      "kind": "box",
+      "kind": "button",
       "style": {
         "display": "inline-flex",
         "gap": 3.5,
@@ -138,17 +138,17 @@
           "a": 0
         },
         "border_radius": 8.75,
-        "font_size": 10.5,
+        "font_size": 12.0,
         "font_weight": 500,
         "overflow": "hidden",
-        "line_height": 14.0,
+        "line_height": 16.8,
         "white_space": "nowrap",
         "user_select": "none",
         "outline": "2px solid transparent",
         "outline_offset": 2.0,
         "extra": {
           "--marker": "group",
-          "transition-duration": "var(--motion-duration-fast)",
+          "transition-duration": "120ms",
           "transition-property": "color,background-color,border-color,box-shadow,transform"
         },
         "variants": {
@@ -264,6 +264,7 @@
         "data-variant": "ghost",
         "onClick": "[function]",
         "size": "sm",
+        "tag": "button",
         "variant": "ghost"
       },
       "children": [

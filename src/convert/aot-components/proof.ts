@@ -54,6 +54,32 @@ fn main() {
     println!("{}", surface_tui::snapshot_text(&tree, 80, 24, &state));
     println!("TUI losses (focused+hovered): {}",
         surface_tui::losses_with(&tree, &state).len());
+    // Motion frame stepping: skeleton pulse at mid-cycle (t=1000ms of
+    // the 2s pulse -> opacity 0.5, colours scaled in cells).
+    let mid = surface_tui::TuiState { time_ms: 1000.0,
+        ..surface_tui::TuiState::default() };
+    println!("=== PanelLoading TUI snapshot (pulse t=1000ms) ===");
+    println!("{}", surface_tui::snapshot_text(&tree, 80, 24, &mid));
+    let (animated, motion_losses) =
+        surface_node::animated_tree(&tree, 1000.0, false);
+    println!("animated skeleton opacity at t=1000: {:?}",
+        animated.children[0].style.opacity);
+    println!("motion losses: {motion_losses:?}");
+    // Hover transition interpolation: rest -> hover background at
+    // half of the Button's 120ms transition spec.
+    let (rest, _) = surface_node::resolved_tree(&tree,
+        &surface_node::SurfaceEnv::default(),
+        &|_, _| surface_node::NodeState::default());
+    let (hover, _) = surface_node::resolved_tree(&tree,
+        &surface_node::SurfaceEnv::default(),
+        &|_, n| surface_node::NodeState {
+            hover: n.attr_str("component") == Some("Button"),
+            ..surface_node::NodeState::default() });
+    let (mid_hover, _) = surface_node::transition_tree(&rest, &hover, 60.0, false);
+    let btn = mid_hover.children.iter()
+        .find(|n| n.attr_str("component") == Some("Button")).unwrap();
+    println!("button tag/kind: {:?}/{:?} hover-transition bg at 60ms: {:?}",
+        btn.attr_str("tag"), btn.kind, btn.style.background);
 
     // ErrorDetails: useState + async handler + dispatch -> re-render
     let mut details = ErrorDetails::new(Value::obj(vec![
@@ -94,9 +120,16 @@ impl Dispatch for State {
 fn view(s: &State, _: &mut Cx<State>) -> El {
     // Cancel Button forced hover+focus: hover/focus-visible variant
     // layers resolve into the snapshot (identical-to-React state proof).
+    // SLOP_TIME_MS pins the animation clock (pulse frame stepping);
+    // SLOP_TRANSITION_MS reaches hover through the transition spec.
+    let env_f32 = |k: &str| std::env::var(k).ok()
+        .and_then(|v| v.parse::<f32>().ok());
+    let rest = std::env::var("SLOP_REST").is_ok();
     to_el_with::<State>(&s.tree, &RuneState {
-        hovered_key: Some("Button".to_string()),
-        focused_key: Some("Button".to_string()),
+        hovered_key: if rest { None } else { Some("Button".to_string()) },
+        focused_key: if rest { None } else { Some("Button".to_string()) },
+        time_ms: env_f32("SLOP_TIME_MS").unwrap_or(0.0),
+        transition_ms: env_f32("SLOP_TRANSITION_MS"),
         ..RuneState::default()
     })
 }

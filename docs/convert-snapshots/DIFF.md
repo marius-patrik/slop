@@ -1,3 +1,92 @@
+# Motion + pixel proof (2027-01-01, motion-pixel track)
+
+## Button tag defect: fixed at root
+`@base-ui/react/button` exports `Button` itself (no `.Root` member);
+emission matched only `Root`, so it fell through to a tagless Box.
+Direct-root primitives now map by package (Button/Input/Separator/
+Checkbox/Switch/Slider), and host nodes carry the DOM element Base UI
+renders where verified (`button`/`input`/`div`/`svg`/`img`; menu and
+select items are divs; unknown members carry no guessed tag).
+Regenerated `panel-loading.tree.json`: Cancel node is
+`kind=button, tag=button`. Regression tests in
+`tests/convert-child-components.test.ts`.
+
+## Motion applied on surfaces
+Canonical motion in `surface-node/src/motion.rs`: transition/animation
+spec parsing (shorthand + longhands folded in `resolve.rs`), easing
+(linear/keywords/cubic-bezier incl. spring overshoot/steps), keyframes
+pulse/spin/ping/bounce/enter/exit, transition interpolation
+(colour/opacity/transform/length), reduced-motion rest state.
+Unknown keyframes and unparseable specs are named losses.
+- Wf2 resolves theme motion vars at emission
+  (`var(--motion-duration-fast)` -> `120ms` in the Button tree).
+- Rune: `RuneState.time_ms` (animation clock) +
+  `transition_ms` (hover/focus reached through the transition spec).
+- TUI: `TuiState.time_ms`; opacity applied as colour scaling toward
+  the terminal background (quantisation named in losses).
+- motion/react: static initial/animate/transition objects emit a
+  canonical enter spec + `--tw-enter-*` vars + rest style; dynamic
+  values, spring physics (approximated as spring cubic-bezier, named),
+  gestures/layout/exit-on-unmount stay named `wf2/motion-animation`
+  losses with exact reasons.
+- Frame-stepping proof (proof crate run): skeleton pulse opacity at
+  t=1000ms = 0.5 exactly, motion losses []; Button hover background
+  interpolated at 60ms of its 120ms transition; TUI losses 15 -> 14
+  (transition-duration no longer dropped). TUI test asserts skeleton
+  colour 38 -> 19 at pulse mid-cycle.
+- Whole-tree emission census (3,238 components): 2,848 transition
+  declarations + 41 animation longhands + 215 typed animations emitted
+  as specs; 3 transition vars unresolved (named at surface);
+  `wf2/motion-animation` losses 155 (dynamic/spring/gesture/exit).
+  Before: 950 transition extra declarations dropped by name on both
+  surfaces, skeleton pulse not applied anywhere.
+
+## Pixel proof: same screen, same size, measured
+Round 3 said no browser exists in the VM. It does:
+chrome-headless-shell in the Playwright cache.
+`react-pixel.mjs` bundles the real PanelLoading (DockFlow esbuild +
+React, i18n defaultValue stub), compiles DockFlow's real `index.css`
+with its tailwindcss v4 postcss plugin (read-only), screenshots
+800x500, 14px root, dark, slow state forced via virtual time,
+animations paused at t=0: `react-panel-loading.png` +
+`react-geometry.json` (element boxes + computed styles).
+`pixel-diff.mjs` compares against the Rune PNG (1600x1000 downscaled
+to 800x500), writes `pixel-diff-panel-loading.png` (amplified).
+
+Measured vs the existing Rune PNG (variant-apply round, Cancel forced
+hover+focus; React shot is rest state — state mismatch named):
+**95.50% pixels exact, 97.65% within 8/255 per channel, mean abs
+error 1.413.** Diff localises to: skeleton corner radius, text glyph
+rasterisation (different font engine), Button hover background +
+width. Identical-to-React is still NOT claimed.
+
+Geometry diff (React computed vs converted tree) found and fixed a
+real defect class: DockFlow's @theme type scale and radius scale
+override Tailwind defaults, but conversion used Tailwind defaults —
+text-sm 12.25px vs React 13px, rounded-md 5.25 vs 6.75, button
+text-xs 10.5 vs 12. `themeClass` now resolves text-xs..4xl and
+rounded-sm..2xl through theme vars first. Regenerated tree matches
+React geometry: skeleton radius 6.75, stage font 13px/line-height
+18.2 (React box 18.1875), button font 12px, radius 8.75, height
+24.5, skeleton 196x28 at 14,14. Remaining geometry delta: skeleton-2
+height (flex remainder; React 341.125 vs Rune layout 342.5 in the
+older tree JSON, from the line-height defect now fixed — needs the
+Rune re-snapshot below to re-measure).
+
+## Not verified
+- Rune PNG regeneration: two build attempts (900s each, reusing
+  variant-proof target dir) timed out on feature-unification rebuild
+  under load; rest-state + t=1000 pulse Rune snapshots not captured.
+  Proof example supports them (`SLOP_REST`, `SLOP_TIME_MS`,
+  `SLOP_TRANSITION_MS`) once the build lands. Pixel numbers above are
+  therefore rest-React vs hover-Rune, pre-type-scale-fix.
+- Motion playback beyond spec interpolation: spring physics,
+  AnimatePresence exit, layout animation, gestures — named losses.
+- Keyframes beyond pulse/spin/ping/bounce/enter/exit (accordion etc.)
+  — named losses at surface.
+
+---
+
 # Real-screen proof diff — PanelLoading (2027-01-01, variant-apply track)
 
 Variant/extra application is now canonical in `surface-node`

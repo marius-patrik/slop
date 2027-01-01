@@ -154,6 +154,61 @@ describe("child component resolution", () => {
     expect(losses[0]!.message).toContain("@base-ui/react/");
   });
 
+  test("base-ui direct root primitives carry kind + element tag", () => {
+    // @base-ui/react/button exports Button itself (no .Root member);
+    // matching only "Root" emitted a tagless Box (round-3 DIFF defect).
+    const { modules, components } = project({
+      "app/b.tsx": `
+        import { Button as ButtonPrimitive } from "@base-ui/react/button";
+        import { Input as InputPrimitive } from "@base-ui/react/input";
+        import { Separator as SeparatorPrimitive } from "@base-ui/react/separator";
+        import { Menu } from "@base-ui/react/menu";
+        export function B() {
+          return <div><ButtonPrimitive>Cancel</ButtonPrimitive>
+            <InputPrimitive /><SeparatorPrimitive />
+            <Menu.Root><Menu.Trigger>open</Menu.Trigger>
+            <Menu.Item>item</Menu.Item></Menu.Root></div>;
+        }`,
+    }, {});
+    const emitted = emitComponents(modules, components);
+    expect(childLosses(emitted)).toEqual([]);
+    const code = emitted.map((c) => c.code).join("\n");
+    expect(code).toContain("Kind::Button");
+    expect(code).toContain('"tag".to_string(), serde_json::json!("button")');
+    expect(code).toContain("Kind::Input");
+    expect(code).toContain('"tag".to_string(), serde_json::json!("input")');
+    // Separator + Menu.Item render divs, not guessed elements.
+    expect(code).toContain('"tag".to_string(), serde_json::json!("div")');
+    expect(code).not.toContain("Kind::Custom");
+  });
+
+  test("motion/react static props emit enter spec, dynamic named", () => {
+    const { modules, components } = project({
+      "app/m.tsx": `
+        import { motion } from "motion/react";
+        export function M({ open }: { open: boolean }) {
+          return <div>
+            <motion.div initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }} />
+            <motion.span initial={false}
+              animate={{ rotate: open ? 0 : -5 }} transition={spring} />
+          </div>;
+        }`,
+    }, {});
+    const emitted = emitComponents(modules, components);
+    const code = emitted.map((c) => c.code).join("\n");
+    expect(code).toContain("enter 180ms cubic-bezier(0.22,1,0.36,1) 0ms");
+    expect(code).toContain("--tw-enter-opacity");
+    expect(code).toContain("--tw-enter-translate-y");
+    expect(code).toContain('"tag".to_string(), serde_json::json!("div")');
+    const losses = emitted.flatMap((c) => c.losses)
+      .filter((l) => l.construct === "wf2/motion-animation");
+    // Only the dynamic span loses; the static div is fully emitted.
+    expect(losses.length).toBe(1);
+    expect(losses[0]!.message).toContain("dynamic animate.rotate");
+  });
+
   test("resolver: export * does not re-export default", () => {
     const { modules, components } = project({
       "app/barrel.tsx": `export * from "./deep";`,
