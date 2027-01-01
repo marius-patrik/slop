@@ -417,7 +417,8 @@ pub struct ${structName} {
 impl ${structName} {
     pub fn new(props: Value) -> Self {
         ${initPropsBind}
-        let __inits: Vec<Value> = vec![${inits.join(", ")}];
+        let mut __inits: Vec<Value> = vec![Value::Undefined; ${inits.length}];
+        ${inits.map((v, i) => `__inits[${i}] = ${v};`).join("\n        ")}
         ${structName} { props, state: Rc::new(RefCell::new(__inits)),
             effect_deps: vec![None; ${effects.length}], pending_effects: Vec::new() }
     }

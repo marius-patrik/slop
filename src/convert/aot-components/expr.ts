@@ -353,7 +353,25 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         .map((n) => `let mut ${rustIdent(n)} = ${rustIdent(n)}.clone();`).join("\n");
       if (e.async) ctx.loss("T1", "wf2/async-fn",
         "async function emitted as synchronous Rust closure; await is identity");
-      return `{ ${capLines} Value::func(move |args: &[Value]| -> Value { ` +
+      // Closures assigning to captured locals need FnMut.
+      const assigned = new Set<string>();
+      const scanAssign = (x: unknown) => {
+        if (!x || typeof x !== "object") return;
+        const o = x as Record<string, unknown>;
+        if ((o.k === "assign" || o.k === "update")) {
+          const t = o.target as Record<string, unknown> | undefined;
+          if (t?.k === "name" && typeof t.name === "string")
+            assigned.add(t.name);
+        }
+        for (const v of Object.values(o)) {
+          if (Array.isArray(v)) v.forEach(scanAssign);
+          else scanAssign(v);
+        }
+      };
+      scanAssign(e.body); scanAssign(e.exprBody);
+      const mutatesCapture = [...assigned].some((n) => caps.includes(n));
+      const ctor = mutatesCapture ? "Value::func_mut" : "Value::func";
+      return `{ ${capLines} ${ctor}(move |args: &[Value]| -> Value { ` +
         `${paramBinds.join("\n")} ${body} Value::Undefined }) }`;
     }
     case "class":

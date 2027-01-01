@@ -22,6 +22,7 @@ pub enum Value {
     Array(Rc<RefCell<Vec<Value>>>),
     Object(Rc<RefCell<BTreeMap<String, Value>>>),
     Func(Rc<dyn Fn(&[Value]) -> Value>),
+    FuncMut(Rc<RefCell<dyn FnMut(&[Value]) -> Value>>),
     Node(Box<Node>),
     Host(String),
 }
@@ -43,6 +44,9 @@ impl Value {
     }
     pub fn func<F: Fn(&[Value]) -> Value + 'static>(f: F) -> Value {
         Value::Func(Rc::new(f))
+    }
+    pub fn func_mut<F: FnMut(&[Value]) -> Value + 'static>(f: F) -> Value {
+        Value::FuncMut(Rc::new(RefCell::new(f)))
     }
     pub fn truthy(&self) -> bool {
         match self {
@@ -70,7 +74,7 @@ impl Value {
                 .map(|v| if v.is_nullish() { String::new() } else { v.to_js_string() })
                 .collect::<Vec<_>>().join(","),
             Value::Object(_) => "[object Object]".into(),
-            Value::Func(_) => "[function]".into(),
+            Value::Func(_) | Value::FuncMut(_) => "[function]".into(),
             Value::Node(_) => "[node]".into(),
             Value::Host(name) => format!("[host:{}]", name),
         }
@@ -137,6 +141,7 @@ impl Value {
     pub fn call(&self, args: &[Value]) -> Value {
         match self {
             Value::Func(f) => f(args),
+            Value::FuncMut(f) => f.borrow_mut()(args),
             Value::Host(name) => host_call(name, args),
             _ => Value::Undefined,
         }
@@ -236,7 +241,7 @@ pub fn v_typeof(a: &Value) -> Value {
         Value::Bool(_) => "boolean",
         Value::Num(_) => "number",
         Value::Str(_) => "string",
-        Value::Func(_) => "function",
+        Value::Func(_) | Value::FuncMut(_) => "function",
         _ => "object",
     })
 }
@@ -439,7 +444,7 @@ pub fn v_new(callee: &Value, args: &[Value]) -> Value {
             }
             Value::Host(name.clone())
         }
-        Value::Func(_) => {
+        Value::Func(_) | Value::FuncMut(_) => {
             let obj = Value::obj(vec![]);
             callee.call(&[obj.clone()]);
             obj
