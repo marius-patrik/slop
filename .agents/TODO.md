@@ -37,11 +37,11 @@
 - [ ] Keep PRD.md exactly matching repo contents on every change.
 - [ ] Skills in `.agents/skills/`: add playbooks for repeated work.
 - [ ] No-new-files audit (2027-01-01): recently added code files not
-      yet named in PRD layout — `src/convert/preset/{preset,engine,
-      index}.ts`, `src/convert/preset/presets/{rust,blood}.ts`,
-      `src/convert/rust-frontend.ts`, `crates/slop-rust-frontend/`,
-      `scripts/corpus-rust.ts`, `tests/convert-rust-blood.test.ts`,
-      `tests/fixtures/rust-blood/shapes.rs`,
-      `tests/convert-selfhost.test.ts`. Justify each in PRD layout or
+      yet named in PRD layout — `packages/kernel/src/convert/preset/{preset,engine,
+      index}.ts`, `packages/kernel/src/convert/preset/presets/{rust,blood}.ts`,
+      `packages/kernel/src/convert/rust-frontend.ts`, `packages/rust-frontend/`,
+      `.dev/scripts/corpus-rust.ts`, `.dev/tests/convert-rust-blood.test.ts`,
+      `.dev/tests/fixtures/rust-blood/shapes.rs`,
+      `.dev/tests/convert-selfhost.test.ts`. Justify each in PRD layout or
       fold into existing modules. Skills files are exempt (agents free
       to make skills).

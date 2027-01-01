@@ -1,5 +1,5 @@
 // Rust frontend: Rust source -> canonical IR via the syn crate
-// (crates/slop-rust-frontend). Target-agnostic: the IR feeds any preset
+// (packages/rust-frontend). Target-agnostic: the IR feeds any preset
 // (preset/engine.ts), Rust and Blood included.
 
 import { spawnSync } from "node:child_process";
@@ -20,8 +20,8 @@ export type RustFrontendResult = {
   };
 };
 
-const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const crateDir = join(repoRoot, "crates", "slop-rust-frontend");
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
+const crateDir = join(repoRoot, "packages", "rust-frontend");
 const releaseBinary = join(crateDir, "target", "release", "slop-rust-frontend");
 const debugBinary = join(crateDir, "target", "debug", "slop-rust-frontend");
 const binary = existsSync(releaseBinary) ? releaseBinary : debugBinary;

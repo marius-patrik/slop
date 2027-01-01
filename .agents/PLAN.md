@@ -47,7 +47,7 @@ merge freely to main, no PRs. Coordinate through these files.
 ## Perf vs original (measured 2027-01-01, contended VM)
 
 Method: same VM (4 CPU, 8 GB), sequential, repetitions median/p95/min,
-peak RSS via rusage/VmHWM. Reproduce: `bun scripts/corpus-report.ts
+peak RSS via rusage/VmHWM. Reproduce: `bun .dev/scripts/corpus-report.ts
 --perf` (bench sources embedded there; DockFlow read-only, scratch
 output). **Load caveat, plainly:** parallel tracks held load average
 10–30 during measurement, so absolute times are inflated several-fold

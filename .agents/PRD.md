@@ -75,6 +75,7 @@ packages/           all code, as actual packages (one code home)
   sdk/              declare-once SDK spike + examples + gui
   surfaces/         Rust workspace: surface-node, surface-rune, surface-tui
   runtime/          Rust workspace: slop-runtime IR interpreter (verification)
+  rust-frontend/    Rust crate: syn-based Rust parser lowering to IR
 .dev/               development only, not shipped code
   tests/            bun test evidence suite
   scripts/          corpus-report.ts, lsp-bootstrap-proof.ts, toolchains.ts
@@ -415,20 +416,20 @@ pixel-identical shell, whole components crate compile.
 ## 15. Rust frontend, preset engine, Blood target
 
 Rust is a source language into the one canonical IR (`slop.convert/1`,
-`src/convert/ir.ts`); every target language is a declarative preset
+`packages/kernel/src/convert/ir.ts`); every target language is a declarative preset
 interpreted by one generic engine. No bespoke per-language emitters.
 
-- `crates/slop-rust-frontend` — syn-based Rust parser lowering to IR
+- `packages/rust-frontend` — syn-based Rust parser lowering to IR
   JSON (full-fidelity typed AST with spans; tree-sitter-rust rejected:
-  C grammar build, CST). `src/convert/rust-frontend.ts` typed wrapper
+  C grammar build, CST). `packages/kernel/src/convert/rust-frontend.ts` typed wrapper
   (`lowerRustFiles`).
-- `src/convert/preset/preset.ts` — `LanguagePreset`: syntax parameters,
+- `packages/kernel/src/convert/preset/preset.ts` — `LanguagePreset`: syntax parameters,
   templates, type/name/derive/operator maps, unsupported constructs
   with reasons. This is the shape LSP bootstrap derives into;
   diagnostics from the target toolchain are the verification oracle.
-- `src/convert/preset/engine.ts` — the one generic emitter; constructs
+- `packages/kernel/src/convert/preset/engine.ts` — the one generic emitter; constructs
   a preset cannot express become named losses (`preset/*`).
-- `src/convert/preset/presets/{rust,blood}.ts` — pure data; adding a
+- `packages/kernel/src/convert/preset/presets/{rust,blood}.ts` — pure data; adding a
   language = a preset object in `preset/index.ts`.
 - IR extensions for Rust, defined once in `ir.ts`: `match`, `ref`,
   `deref`, `propagate`, `tuple`, `structLit`, `range`, `cast`, `block`,
@@ -440,7 +441,7 @@ interpreted by one generic engine. No bespoke per-language emitters.
   re-derive), `rust/macro` (tokens; Rust emits verbatim, Blood names
   the loss), `rust/let-else`, `rust/array-repeat`, `rust/mod-file`,
   `rust/pattern`, `rust/expr`, `rust/item` (T2).
-- Boundary: `src/convert/aot/` is semantic lowering (dynamic `Value`)
+- Boundary: `packages/kernel/src/convert/aot/` is semantic lowering (dynamic `Value`)
   for untyped TS, not surface-syntax emission. Unifying = AOT emitter
   becomes Rust preset + named semantic-lowering layer. Future work,
   named so the two are not mistaken for one definition.
@@ -466,18 +467,18 @@ Blood `needs {}` / `fails {}`; deriving from Rust `Result`/host calls
 is future work, named.
 
 Proof (2027-01-01, Blood 0.0.30): fixture
-`tests/fixtures/rust-blood/shapes.rs` (struct, enum data, trait,
+`.dev/tests/fixtures/rust-blood/shapes.rs` (struct, enum data, trait,
 inherent + trait impl, match, borrow, `Option`): Rust -> IR zero
 losses -> Blood passes `blood check` + `blood test` (1 passed);
 Rust -> IR -> Rust compiles and runs, identical assertions.
-`tests/convert-rust-blood.test.ts` reproduces both; Blood leg skips
+`.dev/tests/convert-rust-blood.test.ts` reproduces both; Blood leg skips
 with named warning when toolchain absent. Real converted module
 lowers zero-loss and emits Blood; does not yet `blood check` —
 `Value`/`rt` runtime port to Blood (or typed emission) is the gate
 for whole-app Blood, named.
 
 Corpus readiness (converted DockFlow Rust functions tree,
-`scripts/corpus-rust.ts`, 2027-01-01): 17,358 files, 83.2% zero T2
+`.dev/scripts/corpus-rust.ts`, 2027-01-01): 17,358 files, 83.2% zero T2
 (14,442 files), 16,599,795 expressions handled; unhandled ranked
 `rust/macro` 104,231, `rust/expr` 8,762, `rust/lifetime` in 5,738
 files; 118,731 loss occurrences. Order: macro expansion, runtime
@@ -487,8 +488,8 @@ per-module `blood check` as oracle.
 ## 16. Self-hosting (slop rewrites slop)
 
 Inventory (2027-01-01, main `7aa5c80`): 492 tracked files, ~300k
-lines incl. docs/data. `src/langs` 48 files / 135,008 LOC (data
-tables); `src/convert` 57 / 22,498; translator core ~30 / 26,887;
+lines incl. .dev data. `packages/kernel/src/langs` 48 files / 135,008 LOC (data
+tables); `packages/kernel/src/convert` 57 / 22,498; translator core ~30 / 26,887;
 `sdk` 111 / ~20,900; `runtime`+`surfaces` Rust 23 / 8,089; tests
 ~110 / ~24,000. TypeScript 307 files / 222,073 LOC, TSX 11 / 2,477,
 Rust 42 / 18,147. Only runtime dependency `oxc-parser`. Host surface
@@ -496,22 +497,22 @@ used: `node:fs` (30 files), `node:path` (23), crypto/os/fs-promises/
 readline/child_process/events/url; Bun APIs `Bun.spawn` (8),
 `Bun.serve` (5), stdin/file/which; `process.*`. Hard parts:
 `Bun.spawn`/`Bun.serve`, `oxc-parser` becoming a direct Rust crate
-dependency, size of `src/langs` tables.
+dependency, size of `packages/kernel/src/langs` tables.
 
 Self-conversion measured (2027-01-01): slop converted a read-only
 snapshot of itself, exit 2, 196 s, 79 MB output, 406 `.rs` files;
 315 files / 224,989 lines in, 321 modules, 3,134 functions, 18
 components; **472 losses (467 T1, 5 T2)**. Cargo check: converted
-docs/examples/sdk bins clean; scripts and `src` part bins (21 MB
-converted `src/langs` tables) timed out 240 s/bin under load, zero
+.dev/examples/sdk bins clean; scripts and kernel part bins (21 MB
+converted `packages/kernel/src/langs` tables) timed out 240 s/bin under load, zero
 error lines — whole converted slop cargo check not verified.
 
 Gap list ranked: `aot/regex` 123, `aot/unresolved-name` 96,
 `convert/class` 49, unknown Tailwind classes 83, `aot/super` 18,
 host-import 15, accessor 15, switch-continue 12, dynamic-import 14,
 for-await/generator 7, tagged-template 5, parse-error 4.
-Proof slice: `tests/convert-selfhost.test.ts` converts real
-`src/schema-hash.ts` to Rust, cargo-runs it, `canonicalJson`/
+Proof slice: `.dev/tests/convert-selfhost.test.ts` converts real
+`packages/kernel/src/schema-hash.ts` to Rust, cargo-runs it, `canonicalJson`/
 `semanticHash`/`artifactHash` byte-identical to TS original — the
 differential pattern every subsystem must pass before replacement.
 
