@@ -294,9 +294,19 @@ modules flat with `#[path]` and re-export at canonical
 bytes so rustc fits memory. Stem collision (`foo.ts` + `foo.tsx`)
 emits `<stem>.<ext>.rs` beside it, named `aot/inplace-collision`.
 
-**One registry.** Rust functions register once (name, input/output
-schema, auth, effects, description). axum API, clap CLI and MCP tools
-are derived projections; hand-maintained parallels are defects. CLI is
+**One registry.** Rust functions and procedures register once (name,
+schema, auth, effects, description; effects derived once in
+`convert/server/types.ts`, schemas interned once in registry data,
+never inlined per Rust row). Every procedure handler resolves by id
+inside the converted router value; dispatch
+(`__slop::registry::dispatch`) runs the real converted `.use()`
+middleware chain (auth, host access, idempotency, RLS context) plus
+input-schema validation plus handler, errors TRPCError-shaped.
+axum API (`POST /rpc/<id>`, `POST /mcp` JSON-RPC with gated
+`_confirm` two-call flow and `_idempotencyKey`), clap CLI
+(`run_converted`) and MCP tools are derived projections of the same
+rows; hand-maintained parallels are defects. Session resolution from
+transport headers is the host auth obligation. CLI is
 table-driven: registry as interned data + one generic builder, real
 help from doc comments/schemas, `--json`/`--stdin`, `--output
 table|json`, `--remote`, idempotency keys on mutations, completions,
@@ -368,8 +378,10 @@ all 35 function bins + root facade cargo-check clean. Data:
 PanelLoading 95.50% exact / 97.65% within 8/255, rest-vs-hover,
 pre-type-scale-fix). Not verified: identical-to-React shell,
 whole components crate compile (OOM in 6 GB VM, chunk evidence only),
-clap dispatch against live server. Remaining top losses: style-value,
-dynamic-class, wf2 async suspension. Host losses (2027-01-01,
+Losses-zero round merged (2027-01-01): style-value/dynamic-class/
+dynamic-style resolve at runtime, wf2 async suspension, canonical
+component identity, zod transforms, animated-icon motion specs,
+unresolved-name roots. Host losses (2027-01-01,
 convert/losses-host): drizzle SQL/DDL builders + host-store
 execution, motion/gsap clock playback, sharp PNG/BMP/PPM pipeline
 + JPEG encode, tiptap/monaco/xyflow/xterm/three/ogl embeds with
@@ -380,6 +392,12 @@ host-import ~1,016 -> ~210 approx (sharp 61 partial libvips
 formats, pg 17 + drizzle node-postgres 2 wire protocol,
 node:crypto 9 asymmetric, embedded-postgres 6 native binary,
 rest long tail), tsx host-binding import statements 240 -> 16.
+whole-app link in this VM. Live dispatch proven on a converted tRPC
+fixture (clap + axum + MCP execute real handlers, auth/host/effects/
+validation enforced, e2e test in `.dev/tests/convert-server.test.ts`);
+DockFlow: 3,297/3,297 procedures registered in the converted
+registry. Whole-conversion loss recount after losses-zero merge
+pending verification.
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 

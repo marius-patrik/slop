@@ -48,6 +48,7 @@ export async function loadServer(): Promise<{ fn: ServerAdapter }> {
       body: `${p.bodyRef.module}:${p.bodyRef.line}`,
       file: p.file, line: p.line, inputExact: p.inputExact,
       description: p.description ?? null,
+      effects: p.effects,
     }));
     return {
       procedures,
@@ -60,6 +61,7 @@ export async function loadServer(): Promise<{ fn: ServerAdapter }> {
         "server/registry.json": gen.generateRegistryJson(registry),
       },
       stats: registry.stats as unknown as Record<string, unknown>,
+      router: registry.router,
     };
   };
   return { fn };

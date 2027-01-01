@@ -35,6 +35,7 @@ export interface CliProcedure {
   aliases: string[];
   kind: "query" | "mutation";
   auth: "public" | "protected" | "host";
+  effects: string[];
   about: string;
   longAbout: string;
   descriptionSource: "doc" | "fallback";
@@ -236,6 +237,7 @@ export function buildCliRegistry(registry: Registry): CliRegistryData {
       aliases: [],
       kind: p.kind,
       auth: p.auth,
+      effects: p.effects,
       about,
       longAbout,
       descriptionSource: source,
@@ -414,6 +416,7 @@ export function compactCliData(data: CliRegistryData): Record<string, unknown> {
       ...(p.aliases.length ? { aliases: p.aliases } : {}),
       kind: p.kind,
       auth: p.auth,
+      effects: p.effects,
       ...(p.descriptionSource === "doc"
         ? { about: p.about, longAbout: p.longAbout.split("\n\nProcedure ")[0] }
         : {}),

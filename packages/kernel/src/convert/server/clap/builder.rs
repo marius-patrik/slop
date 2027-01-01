@@ -35,6 +35,8 @@ pub struct CliProcedure {
     pub kind: String,
     pub auth: String,
     #[serde(default)]
+    pub effects: Vec<String>,
+    #[serde(default)]
     pub about: String,
     #[serde(default)]
     pub long_about: String,

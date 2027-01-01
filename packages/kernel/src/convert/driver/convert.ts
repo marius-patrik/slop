@@ -188,6 +188,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
   const serverLosses = Array.isArray(extracted) ? [] : normalizeLosses(extracted.losses);
   const serverGenerated = Array.isArray(extracted) ? undefined : extracted.generated;
   const serverStats = Array.isArray(extracted) ? undefined : extracted.stats;
+  const serverRouter = Array.isArray(extracted) ? undefined : extracted.router;
   if (serverGenerated) {
     for (const [rel, text] of Object.entries(serverGenerated).sort()) {
       const full = join(outDir, rel);
@@ -213,6 +214,13 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       // topo-ordered bins (direct refs, root facade unchanged).
       maxModulesPerCrate: 1500,
       maxSourceBytesPerCrate: 2_500_000,
+      procedures: procedures.map((p) => ({
+        id: p.id, kind: p.kind, auth: p.auth,
+        description: p.description ?? null, inputSchema: p.input,
+        effects: p.effects ?? [],
+        module: p.file ?? String(p.body ?? "").replace(/:\d+$/, ""),
+      })),
+      router: serverRouter,
     });
     wfLosses.push(...normalizeLosses(wf1.losses));
     log(`  wf1: ${wf1.modulesEmitted} .rs modules, ${wf1.componentsCopied} tsx copied, ${wf1.functionsRegistered} registered, ${wf1.losses.length} losses, ${(wf1.ms/1000).toFixed(1)}s`);
@@ -256,7 +264,9 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     }
     wfSummary = {
       wf1: { modulesEmitted: wf1.modulesEmitted, componentsCopied: wf1.componentsCopied,
-        functionsRegistered: wf1.functionsRegistered, typedWrappers: wf1.typedWrappers,
+        functionsRegistered: wf1.functionsRegistered,
+        proceduresRegistered: wf1.proceduresRegistered,
+        typedWrappers: wf1.typedWrappers,
         interfacesEmitted: wf1.interfacesEmitted,
         hostPackages: wf1.hostPackages.length, losses: wf1.losses.length },
       wf2: wf2Info,

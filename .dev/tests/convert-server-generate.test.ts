@@ -9,6 +9,7 @@ import type { Registry } from "../../packages/kernel/src/convert/server/types";
 
 const registry: Registry = {
   schema: "slop.convert/1",
+  router: { module: "trpc.ts", export: "appRouter" },
   losses: [],
   stats: {
     reachable: 3, queries: 1, mutations: 2,
@@ -21,7 +22,7 @@ const registry: Registry = {
     {
       id: "health", kind: "query", auth: "public", inputSchema: null,
       inputExact: true, file: "packages/server/src/trpc.ts", line: 10,
-      bodyRef: { module: "packages/server/src/trpc.ts", line: 10 },
+      bodyRef: { module: "packages/server/src/trpc.ts", line: 10 }, effects: ["read"],
     },
     {
       id: "files.renameFile", kind: "mutation", auth: "protected",
@@ -37,20 +38,20 @@ const registry: Registry = {
         required: ["fileId", "newName"],
       },
       inputExact: true, file: "packages/server/src/files.ts", line: 42,
-      bodyRef: { module: "packages/server/src/files.ts", line: 42 },
+      bodyRef: { module: "packages/server/src/files.ts", line: 42 }, effects: ["read"],
       description: "Rename a file.",
     },
     {
       id: "files.deleteFile", kind: "mutation", auth: "host",
       inputSchema: { type: "object", properties: { fileId: { type: "string" } }, required: ["fileId"] },
       inputExact: true, file: "packages/server/src/files.ts", line: 55,
-      bodyRef: { module: "packages/server/src/files.ts", line: 55 },
+      bodyRef: { module: "packages/server/src/files.ts", line: 55 }, effects: ["write","host","destructive"],
     },
     {
       id: "mcp.createToken", kind: "mutation", auth: "protected",
       inputSchema: null, inputExact: true,
       file: "packages/server/src/mcp/router.ts", line: 7,
-      bodyRef: { module: "packages/server/src/mcp/router.ts", line: 7 },
+      bodyRef: { module: "packages/server/src/mcp/router.ts", line: 7 }, effects: ["write"],
     },
   ],
 };

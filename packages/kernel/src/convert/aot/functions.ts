@@ -52,6 +52,15 @@ export type ConvertFunctionsOptions = {
    *  AST/HIR rustc must hold. */
   maxSourceBytesPerCrate?: number;
   onProgress?: (done: number, total: number) => void;
+  /** Canonical procedure registry rows (server extraction). Wired into
+   *  the same generated registry module as function entries: dispatch
+   *  resolves each id inside the converted router value. */
+  procedures?: {
+    id: string; kind: string; auth: string; description?: string | null;
+    inputSchema?: unknown; effects?: string[]; module: string;
+  }[];
+  /** Converted router value holding every handler. */
+  router?: { module: string; export: string };
 };
 
 export type ConvertFunctionsResult = {
@@ -61,6 +70,7 @@ export type ConvertFunctionsResult = {
   tsxModulesEmitted: number;
   componentsCopied: number;
   functionsRegistered: number;
+  proceduresRegistered: number;
   typedWrappers: number;
   interfacesEmitted: number;
   hostPackages: { source: string; symbols: string[] }[];
@@ -227,7 +237,8 @@ export async function convertFunctions(
   const hostSymbols = new Map<string, Set<string>>();
   const addHost = (source: string, symbol: string) => {
     if (!hostSymbols.has(source)) hostSymbols.set(source, new Set());
-    hostSymbols.get(source)!.add(symbol);
+    // "*" is not a Rust identifier; namespace imports are __namespace.
+    hostSymbols.get(source)!.add(symbol === "*" ? "__namespace" : symbol);
   };
   for (const file of emitFiles) {
     const info = infos.get(file);
@@ -541,10 +552,36 @@ export async function convertFunctions(
     ? split.crates.map((c) =>
         `${c.name.replace(/-/g, "_")}::__slop::init::init_all();`).join(" ")
     : "crate::__slop::init::init_all();";
+  const procedureRows = (opts.procedures ?? []).map((p) =>
+    `rt::ProcedureEntry { id: ${rustStr(p.id)}, module: ${rustStr(p.module)}, ` +
+    `kind: ${rustStr(p.kind)}, auth: ${rustStr(p.auth)}, ` +
+    `description: ${rustStr(p.description ?? "")}, ` +
+    // Schema lives once in the interned registry data
+    // (server/cli-registry.json, hash-consed); inlining 3,297 JSON
+    // schemas here made registry.rs 42 MB. Empty = see registry data.
+    `input_schema_json: "", ` +
+    `effects: &[${(p.effects ?? []).map(rustStr).join(", ")}] }`);
+  const routerPath = opts.router
+    ? `${moduleRustPath(opts.router.module, emitModuleIds)}::${sanitizeIdent(opts.router.export)}`
+    : null;
+  if ((opts.procedures?.length ?? 0) && !routerPath)
+    losses.push({ tier: "T2", construct: "convert/procedure-router", file: "",
+      line: 0, message: "procedures extracted but no converted router value named; dispatch cannot resolve handlers" });
   const registryRs =
     `// @generated: one registry — axum API, MCP tools and clap CLI derive from this list.\n` +
-    `#![allow(dead_code)]\nuse crate::__slop::rt::{self, RegistryEntry};\n` +
-    `pub fn registry() -> Vec<RegistryEntry> { ${initAllCall} vec![\n${registryEntries.join(",\n")}\n] }\n`;
+    `#![allow(dead_code)]\nuse crate::__slop::rt::{self, RegistryEntry, Value};\n` +
+    `pub fn registry() -> Vec<RegistryEntry> { ${initAllCall} vec![\n${registryEntries.join(",\n")}\n] }\n` +
+    `pub static PROCEDURES: &[rt::ProcedureEntry] = &[\n${procedureRows.join(",\n")}\n];\n` +
+    (routerPath
+      ? `pub fn router() -> Value { ${initAllCall} (*${routerPath}).clone() }\n` +
+        `pub fn procedure(id: &str) -> Option<&'static rt::ProcedureEntry> { PROCEDURES.iter().find(|p| p.id == id) }\n` +
+        `/// Procedures whose handler resolves inside the converted router.\n` +
+        `pub fn mapped_procedures() -> usize { let r = router(); PROCEDURES.iter().filter(|p| rt::procedure_at(&r, p.id).is_some()).count() }\n` +
+        `/// The one dispatch every surface calls: registry row -> converted\n/// middleware chain + handler. Errors are TRPCError-shaped values.\n` +
+        `pub fn dispatch(id: &str, ctx: Value, input: Value) -> Result<Value, Value> {\n` +
+        `    let p = procedure(id).ok_or_else(|| rt::procedure_error("NOT_FOUND", format!("unknown procedure {id}")))?;\n` +
+        `    rt::call_procedure(&router(), p.id, p.kind, p.auth, ctx, input)\n}\n`
+      : `pub fn procedure(id: &str) -> Option<&'static rt::ProcedureEntry> { PROCEDURES.iter().find(|p| p.id == id) }\n`);
   if (!split) {
     writeFileSync(join(outDir, "__slop", "rt.rs"), VALUE_SOURCE);
     writeFileSync(join(outDir, "__slop", "init.rs"),
@@ -605,7 +642,8 @@ export async function convertFunctions(
   return {
     outDir, modulesEmitted: emitFiles.length,
     tsxModulesEmitted: emitFiles.filter(isCopyFile).length, componentsCopied,
-    functionsRegistered, typedWrappers, interfacesEmitted, hostPackages,
+    functionsRegistered, proceduresRegistered: procedureRows.length,
+    typedWrappers, interfacesEmitted, hostPackages,
     crates: split?.crates.map((c) => ({ name: c.name, groups: c.groups,
       modules: c.files.length })),
     losses,

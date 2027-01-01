@@ -47,7 +47,10 @@ export type ConvertProcedure = {
   kind: "query" | "mutation" | "unknown";
   input: unknown;
   auth: string;
-  body: string | null; // function id
+  body: string | null; // module:line of the terminal
+  effects?: string[];
+  description?: string | null;
+  file?: string;
   [k: string]: unknown;
 };
 
@@ -95,9 +98,11 @@ export type ServerAdapter = (input: {
   files: ScannedFile[];
 }) =>
   | Promise<{ procedures?: ConvertProcedure[]; losses?: ConvertLoss[];
-      generated?: Record<string, string>; stats?: Record<string, unknown> } | ConvertProcedure[]>
+      generated?: Record<string, string>; stats?: Record<string, unknown>;
+      router?: { module: string; export: string } } | ConvertProcedure[]>
   | { procedures?: ConvertProcedure[]; losses?: ConvertLoss[];
-      generated?: Record<string, string>; stats?: Record<string, unknown> }
+      generated?: Record<string, string>; stats?: Record<string, unknown>;
+      router?: { module: string; export: string } }
   | ConvertProcedure[];
 
 export type ConvertSummary = {
