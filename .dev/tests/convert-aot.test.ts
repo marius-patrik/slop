@@ -121,10 +121,10 @@ fn main() {
   }, 320_000);
 });
 
-import { lowerModule } from "../src/convert/frontend/lower";
-import { emitModule } from "../src/convert/aot/functions";
-import { makeEnv } from "../src/convert/aot/emit";
-import { moduleInfoOf } from "../src/convert/aot/module-info";
+import { lowerModule } from "../../packages/kernel/src/convert/frontend/lower";
+import { emitModule } from "../../packages/kernel/src/convert/aot/functions";
+import { makeEnv } from "../../packages/kernel/src/convert/aot/emit";
+import { moduleInfoOf } from "../../packages/kernel/src/convert/aot/module-info";
 
 describe("unresolved-name root causes", () => {
   const emit = (src: string) => {

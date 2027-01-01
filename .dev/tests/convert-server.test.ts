@@ -165,7 +165,7 @@ describe.skipIf(!existsSync(join(DOCKFLOW, "packages/server/src/trpc.ts")))(
   },
 );
 
-import { validateSchema } from "../src/convert/server/zod-schema";
+import { validateSchema } from "../../packages/kernel/src/convert/server/zod-schema";
 
 describe("zod transform validation semantics", () => {
   const name = { type: "object", required: ["name"], properties: {
