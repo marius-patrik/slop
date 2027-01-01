@@ -38,16 +38,23 @@
 - Core never imports a workload. Generic mechanisms stay
   language-agnostic; language knowledge lives in presets; app-specific
   knowledge lives in host bindings and fixtures, never in the core.
-  `tests/vision-architecture.test.ts` enforces the boundary.
+  `.dev/tests/vision-architecture.test.ts` enforces the boundary.
 - Loss is never silent: T0 exact, T1 bridged+reported, T2 refused by
   name. Unsupported constructs refuse with construct name and
   location. Never emit wrong code to avoid a refusal.
 - Evidence, no false green. Claims carry file/command/test evidence
   or are marked not verified up front. Green tests on a subset are
   not the whole; say which subset. Skipped checks are named.
-- All markdown lives in `.agents/`. `docs/` holds data only
+- All markdown lives in `.agents/`. `.dev/` holds data only
   (snapshots, trees, fixtures). Do not create new markdown elsewhere;
   fold definitions into PRD.md.
+- Freely rewrite EXISTING files; do not add new files (Patrik
+  2027-01-01). New content goes into existing canonical files
+  (PRD/PLAN/TODO/GOAL/AGENTS/PROGRAM/VISION for markdown). New code
+  files only when a genuinely new module is unavoidable and named in
+  the PRD layout; prefer rewriting/extending existing modules.
+  Layout moves are fine. Code lives in `packages/`, development
+  material in `.dev/`; no `docs/` folder.
 - Every governing file carries a head explaining itself: purpose,
   owner, edit rules.
 - Secrets never read, copied, printed or committed; existence only.
@@ -81,8 +88,8 @@ finishing-a-development-branch means merge to main for slop, no PR.
    they are autonomy tools, not reports for humans.
 3. Work in a branch/worktree when parallel tracks would collide;
    merge to `main` freely when green. Push.
-4. Tests: `bun test` for the kernel; cargo tests for `runtime/` and
-   `surfaces/` when touched. Sequence heavy builds; the VM is small.
+4. Tests: `bun test` for the kernel; cargo tests for `packages/runtime/` and
+   `packages/surfaces/` when touched. Sequence heavy builds; the VM is small.
 5. Update PRD.md in the same change whenever behaviour, structure or
    status changes. Update TODO/GOAL/PLAN when state changes.
 6. Report outcomes with evidence: numbers before/after, commands run,

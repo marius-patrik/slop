@@ -1,15 +1,15 @@
 {
   "bin": {
-    "slop": "src/cli.ts"
+    "slop": "packages/kernel/src/cli.ts"
   },
   "description": "Translate any language/framework/lib to any other via presets + IR. T0 exact / T1 bridged / T2 refused, loss report never silent.",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./packages/kernel/src/index.ts"
   },
   "name": "slop",
   "scripts": {
-    "cli": "bun src/cli.ts",
-    "test": "bun test",
+    "cli": "bun packages/kernel/src/cli.ts",
+    "test": "bun test ./.dev/tests",
     "typecheck": "bunx tsc --noEmit"
   },
   "type": "module",

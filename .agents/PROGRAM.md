@@ -41,6 +41,10 @@ never silent.
 - Agents are free to make and improve skills as they want; skills live
   in `.agents/skills/` and are freely created, improved and rewritten
   by the agents.
+- Agents freely rewrite existing files; they do not add new files.
+  New content goes into existing canonical files. New code files only
+  when a genuinely new module is unavoidable and named in the PRD
+  layout; prefer rewriting/extending existing modules.
 - Define once, canonically; everything derives, including copies. A
   hand-maintained parallel is a second definition and the design is
   wrong. Do not compensate; fix the root.
@@ -62,20 +66,20 @@ repository root:
 | `.agents/skills/` | Agent skills: reusable playbooks, freely made and improved by the agents. |
 | `LICENSE` | AGPL-3.0. |
 
-Code layout (normative detail in PRD.md): `src/core/` generic core,
-`src/langs/` + `src/frameworks*.ts` + `src/taxonomy.ts` presets,
-`surfaces/` Rune + ratatui projections, `sdk/` declare-once SDK,
-`src/convert/` + `src/tsx-rune/` + `runtime/` proof workloads,
-`tests/` the evidence, `docs/` data only (snapshots, trees, fixtures —
+Code layout (normative detail in PRD.md): `packages/kernel/src/core/` generic core,
+`packages/kernel/src/langs/` + `packages/kernel/src/frameworks*.ts` + `packages/kernel/src/taxonomy.ts` presets,
+`packages/surfaces/` Rune + ratatui projections, `packages/sdk/` declare-once SDK,
+`packages/kernel/src/convert/` + `packages/kernel/src/tsx-rune/` + `packages/runtime/` proof workloads,
+`.dev/tests/` the evidence, `.dev/` data only (snapshots, trees, fixtures —
 no markdown definitions; all markdown lives in `.agents/`).
 
 ## Quick start
 
 ```sh
-bun src/cli.ts --help        # normative CLI surface
+bun packages/kernel/src/cli.ts --help        # normative CLI surface
 bun test                     # evidence suite
-bun src/cli.ts list --all    # every known format (455)
-bun src/cli.ts convert <app> --out <dir>   # proof workload: whole-app conversion
+bun packages/kernel/src/cli.ts list --all    # every known format (455)
+bun packages/kernel/src/cli.ts convert <app> --out <dir>   # proof workload: whole-app conversion
 ```
 
 License: AGPL-3.0 (see `LICENSE`).
