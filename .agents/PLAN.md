@@ -26,7 +26,10 @@
 6. **Non-existing language example.** Invent one, preset it, translate
    to/from Rust and TS.
 7. **Self-hosting.** slop rewrites slop into Rust (then Blood), module
-   set by module set, same proof bar as any workload.
+   set by module set, same proof bar as any workload. Prep measured
+   2027-01-01: self-conversion 472 losses / 3,134 functions, proof
+   slice differential green — see SELFHOST.md for inventory, gap
+   list, and bootstrap fixpoint plan.
 8. **Proof workloads stay proof.** Whole-app shell pixel-diff, perf vs
    original (build time, compiled size, RAM, execution speed,
    latency), Rust->Blood: evidence for the above.
