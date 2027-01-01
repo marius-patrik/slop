@@ -401,10 +401,6 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     `${ef.index} => { self.effect_${ef.index}(Value::Undefined); }`).join("\n");
 
   const code = `// ${comp.id} (line ${comp.line}) — emitted by Workflow 2, do not edit.
-#[allow(unused_imports)]
-use crate::support::*;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 pub struct ${structName} {
     pub props: Value,

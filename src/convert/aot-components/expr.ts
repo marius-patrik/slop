@@ -44,7 +44,9 @@ export class EmitCtx {
 
 export const rustIdent = (name: string) =>
   "v_" + name.replace(/[^A-Za-z0-9_]/g, "_");
-export const rustStr = (s: string) => JSON.stringify(s);
+export const rustStr = (s: string) => JSON.stringify(s)
+  .replace(/\\u([0-9a-fA-F]{4})/g, "\\u{$1}")
+  .replace(/[\uD800-\uDFFF]/g, "\uFFFD");
 export const snake = (s: string) => s
   .replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[^A-Za-z0-9]+/g, "_")
   .replace(/^_+|_+$/g, "").toLowerCase() || "x";

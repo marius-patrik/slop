@@ -55,6 +55,15 @@ function writeModTree(root: string, files: Map<string, string>,
   for (const [dir, names] of children) {
     const rel = dir === "" ? "mod.rs" : `${dir}/mod.rs`;
     if (files.has(rel)) continue;
+    // foo.rs + foo/ collision: declare child modules inside foo.rs
+    const sibling = dir === "" ? null : `${dir}.rs`;
+    if (sibling && files.has(sibling)) {
+      const full = join(root, sibling);
+      const decls = [...names].sort()
+        .map((n) => `pub mod ${n};`).join("\n") + "\n";
+      writeFileSync(full, readFileSync(full, "utf8") + "\n" + decls);
+      continue;
+    }
     const full = join(root, rel);
     mkdirSync(dirname(full), { recursive: true });
     writeFileSync(full, [...names].sort()
@@ -99,8 +108,10 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     if (!compFiles.has(rel)) compFiles.set(rel, []);
     compFiles.get(rel)!.push(c.code);
   }
+  const header = "#[allow(unused_imports)]\nuse crate::support::*;\n" +
+    "use std::cell::RefCell;\nuse std::rc::Rc;\n\n";
   writeModTree(join(src, "components"),
-    new Map([...compFiles].map(([k, v]) => [k, v.join("\n")])),
+    new Map([...compFiles].map(([k, v]) => [k, header + v.join("\n")])),
     written);
 
   // wf1 stubs grouped by module
