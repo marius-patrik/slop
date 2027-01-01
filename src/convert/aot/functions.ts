@@ -112,7 +112,17 @@ export async function convertFunctions(
       }
       return null;
     }
-    if (!exp.from) return { kind: exp.kind, moduleId, local: exp.local };
+    if (!exp.from) {
+      // import { X } from '...'; export { X }; — follow the import.
+      for (const imp of info.imports) {
+        const b = imp.bindings.find((x) => x.local === exp.local && !x.typeOnly);
+        if (b && imp.resolved) {
+          const inner = resolveExport(imp.resolved, b.imported, depth + 1);
+          if (inner) return inner;
+        }
+      }
+      return { kind: exp.kind, moduleId, local: exp.local };
+    }
     const target = resolver(exp.from, moduleId);
     if (target.resolved) {
       const inner = resolveExport(target.resolved,

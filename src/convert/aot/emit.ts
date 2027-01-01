@@ -622,7 +622,7 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
       `closure captures ${mutated.join(", ")} by clone; assignments to captured variables do not propagate to the outer scope`);
   const captureCode = captures.map((n) =>
     `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
-    (scope.thisName && containsKind(e.body ?? e.exprBody, new Set(["this"]))
+    (scope.thisName && (containsKind(e.body, new Set(["this"])) || containsKind(e.exprBody, new Set(["this"])))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
   const innerScope: Scope = { locals: new Set(captures), thisName: scope.thisName };
   const body = emitFnBody(env, innerScope, e);
@@ -671,7 +671,7 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
   const captures = [...names].filter((n) => scope.locals.has(n));
   const captureCode = captures.map((n) =>
     `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
-    (scope.thisName && containsKind(e.body ?? e.exprBody, new Set(["this"]))
+    (scope.thisName && (containsKind(e.body, new Set(["this"])) || containsKind(e.exprBody, new Set(["this"])))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
   return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
 }
