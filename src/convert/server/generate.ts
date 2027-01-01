@@ -95,6 +95,7 @@ import {
 } from "./clap/registry-data";
 
 export { generateCliRegistryJson, generateInternedRegistryJson };
+export { generateAxumTableDriven } from "./clap/axum";
 export {
   buildCliRegistry,
   buildSchemaGraph,

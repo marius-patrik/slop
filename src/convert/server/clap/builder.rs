@@ -120,6 +120,13 @@ pub type Dispatch<'a> =
 
 // ---------- command tree construction ----------
 
+/// clap's builder wants &'static str; registry data is process-lifetime
+/// anyway, so leak each distinct string once at startup. Bounded by
+/// registry size (a few MB), never per invocation of a procedure.
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
 #[derive(Default)]
 struct Node {
     children: BTreeMap<String, Node>,
@@ -159,13 +166,13 @@ fn value_parser_for(arg: &CliArg) -> clap::builder::ValueParser {
         arg.arg_type.as_str()
     };
     match t {
-        "integer" => clap::value_parser!(i64),
-        "number" => clap::value_parser!(f64),
+        "integer" => clap::value_parser!(i64).into(),
+        "number" => clap::value_parser!(f64).into(),
         "enum" => clap::builder::PossibleValuesParser::new(
-            arg.possible_values.clone().unwrap_or_default(),
+            arg.possible_values.clone().unwrap_or_default().into_iter().map(leak).collect::<Vec<_>>(),
         )
         .into(),
-        _ => clap::value_parser!(String),
+        _ => clap::value_parser!(String).into(),
     }
 }
 
@@ -180,38 +187,49 @@ fn humanize(seg: &str) -> String {
 
 fn build_arg(arg: &CliArg) -> clap::Arg {
     let help = if arg.help.is_empty() { humanize(&arg.long) } else { arg.help.clone() };
-    let mut a = clap::Arg::new(arg.name.clone())
-        .long(arg.long.clone())
-        .help(help);
+    let mut a = clap::Arg::new(leak(arg.name.clone()))
+        .long(leak(arg.long.clone()))
+        .help(leak(help.clone()));
     if arg.arg_type == "boolean" {
         a = if arg.default_value.as_deref() == Some("true") {
             a.action(clap::ArgAction::SetFalse)
-                .help(format!("{} (default: true; flag sets false)", help))
+                .help(leak(format!("{} (default: true; flag sets false)", help)))
         } else {
             a.action(clap::ArgAction::SetTrue)
         };
         return a;
     }
-    a = a.value_name(if arg.value_name.is_empty() {
+    a = a.value_name(leak(if arg.value_name.is_empty() {
         arg.long.to_uppercase().replace('-', "_")
     } else {
         arg.value_name.clone()
-    });
+    }));
     a = a.value_parser(value_parser_for(arg));
     if arg.arg_type == "array" {
         a = a.action(clap::ArgAction::Append);
     }
-    if arg.required {
-        a = a.required(true);
-    }
+    // Required-ness is applied in procedure_args as
+    // required_unless_present_any(["json", "stdin"]).
     if let Some(default) = &arg.default_value {
-        a = a.default_value(default.clone());
+        a = a.default_value(leak(default.clone()));
     }
     a
 }
 
 fn procedure_args(p: &CliProcedure) -> Vec<clap::Arg> {
-    let mut args: Vec<clap::Arg> = p.args.iter().map(build_arg).collect();
+    // Typed flags are required unless the whole input arrives as JSON.
+    let mut args: Vec<clap::Arg> = p
+        .args
+        .iter()
+        .map(|a| {
+            let arg = build_arg(a);
+            if a.required {
+                arg.required_unless_present_any(["json", "stdin"])
+            } else {
+                arg
+            }
+        })
+        .collect();
     args.push(
         clap::Arg::new("json")
             .long("json")
@@ -235,10 +253,21 @@ fn procedure_args(p: &CliProcedure) -> Vec<clap::Arg> {
     args
 }
 
-fn build_node(data: &CliData, name: &str, node: &Node) -> clap::Command {
-    let mut cmd = clap::Command::new(name.to_string());
+#[derive(Clone, Copy, PartialEq)]
+enum BuildMode<'a> {
+    /// Whole tree with args/help (completions, library use).
+    Full,
+    /// Name + about only: sibling stub for help listings/suggestions.
+    Stub,
+    /// Full args only along this remaining target path; siblings stubbed.
+    /// Keeps startup proportional to one command, not 3,297 procedures.
+    Path(&'a [String]),
+}
+
+fn build_node(data: &CliData, name: &str, node: &Node, mode: BuildMode) -> clap::Command {
+    let mut cmd = clap::Command::new(leak(name.to_string()));
     if !node.aliases.is_empty() {
-        cmd = cmd.visible_aliases(node.aliases.clone());
+        cmd = cmd.visible_aliases(node.aliases.iter().cloned().map(leak).collect::<Vec<_>>());
     }
     if let Some(i) = node.procedure {
         let p = &data.procedures[i];
@@ -269,15 +298,60 @@ fn build_node(data: &CliData, name: &str, node: &Node) -> clap::Command {
             };
             (p.about.clone(), long)
         };
-        cmd = cmd.about(about).long_about(long_about);
-        cmd = cmd.args(procedure_args(p));
+        cmd = cmd.about(leak(about)).long_about(leak(long_about));
+        let required: Vec<String> = p
+            .args
+            .iter()
+            .filter(|a| a.required)
+            .map(|a| {
+                if a.arg_type == "boolean" {
+                    format!("--{}", a.long)
+                } else {
+                    format!(
+                        "--{} <{}>",
+                        a.long,
+                        if a.value_name.is_empty() {
+                            a.long.to_uppercase().replace('-', "_")
+                        } else {
+                            a.value_name.clone()
+                        }
+                    )
+                }
+            })
+            .collect();
+        if !required.is_empty() {
+            cmd = cmd.override_usage(leak(format!(
+                "dockflow {} {} [OPTIONS]",
+                p.path.join(" "),
+                required.join(" ")
+            )));
+        }
+        if mode != BuildMode::Stub {
+            cmd = cmd.args(procedure_args(p));
+        }
     } else if !node.children.is_empty() {
-        cmd = cmd.about(format!("{} procedures", node.count));
+        cmd = cmd.about(leak(format!("{} procedures", node.count)));
     }
-    for (child_name, child) in &node.children {
-        cmd = cmd.subcommand(build_node(data, child_name, child));
+    if mode != BuildMode::Stub {
+        for (child_name, child) in &node.children {
+            let child_mode = match mode {
+                BuildMode::Full => BuildMode::Full,
+                BuildMode::Stub => BuildMode::Stub,
+                BuildMode::Path([next, rest @ ..]) => {
+                    if next == child_name
+                        || child.aliases.iter().any(|a| a == next)
+                    {
+                        BuildMode::Path(rest)
+                    } else {
+                        BuildMode::Stub
+                    }
+                }
+                BuildMode::Path([]) => BuildMode::Stub,
+            };
+            cmd = cmd.subcommand(build_node(data, child_name, child, child_mode));
+        }
     }
-    if !node.children.is_empty() {
+    if !node.children.is_empty() && mode != BuildMode::Stub {
         cmd = cmd.subcommand_required(node.procedure.is_none()).arg_required_else_help(true);
     }
     cmd
@@ -285,16 +359,26 @@ fn build_node(data: &CliData, name: &str, node: &Node) -> clap::Command {
 
 /// Build the full clap command tree from registry data.
 pub fn build_cli(data: &CliData) -> clap::Command {
+    build_root(data, BuildMode::Full)
+}
+
+/// Build only the subtree needed to run/help `path` (aliases allowed):
+/// full args on the target, name+about stubs for siblings.
+pub fn build_cli_for_path(data: &CliData, path: &[String]) -> clap::Command {
+    build_root(data, BuildMode::Path(path))
+}
+
+fn build_root(data: &CliData, mode: BuildMode) -> clap::Command {
     let tree = build_tree(data);
     let mut cmd = clap::Command::new("dockflow")
         .about("DockFlow procedure CLI")
-        .long_about(format!(
+        .long_about(leak(format!(
             "Every DockFlow procedure as a subcommand, derived from the \
              canonical registry ({} procedures). Typed flags come from each \
              procedure's input schema; --json accepts the full input, \
              --output json prints machine-readable output.",
             data.procedures.len()
-        ))
+        )))
         .arg(
             clap::Arg::new("remote")
                 .long("remote")
@@ -314,7 +398,19 @@ pub fn build_cli(data: &CliData) -> clap::Command {
         .subcommand_required(true)
         .arg_required_else_help(true);
     for (name, child) in &tree.children {
-        cmd = cmd.subcommand(build_node(data, name, child));
+        let child_mode = match mode {
+            BuildMode::Full => BuildMode::Full,
+            BuildMode::Stub => BuildMode::Stub,
+            BuildMode::Path([next, rest @ ..]) => {
+                if next == name || child.aliases.iter().any(|a| a == next) {
+                    BuildMode::Path(rest)
+                } else {
+                    BuildMode::Stub
+                }
+            }
+            BuildMode::Path([]) => BuildMode::Stub,
+        };
+        cmd = cmd.subcommand(build_node(data, name, child, child_mode));
     }
     if !tree.children.contains_key("completions") {
         cmd = cmd.subcommand(
@@ -552,6 +648,30 @@ pub fn render_output(value: &Value, format: OutputFormat) -> String {
     }
 }
 
+/// Positional command segments from argv, skipping global flag values.
+/// Stops at the first leaf flag; unknown shapes yield what was found and
+/// clap produces the error from the stubbed sibling tree.
+fn invoked_segments(argv: &[std::ffi::OsString]) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut i = 1;
+    while i < argv.len() {
+        let tok = argv[i].to_string_lossy();
+        if tok == "--remote" || tok == "--output" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            break;
+        }
+        segments.push(tok.into_owned());
+        i += 1;
+        if segments.len() >= 6 {
+            break;
+        }
+    }
+    segments
+}
+
 /// Parse argv, dispatch to the resolved procedure, print output.
 /// Returns the process exit code (clap usage errors: 2, help: 0,
 /// dispatch errors mapped by kind — see DispatchError::exit_code).
@@ -564,7 +684,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    let mut cmd = build_cli(data);
+    let argv: Vec<std::ffi::OsString> = argv.into_iter().map(|a| a.into()).collect();
+    // Lazy tree: full build only for completions (needs every command);
+    // otherwise full args only along the invoked path.
+    let segments = invoked_segments(&argv);
+    let mut cmd = if segments.first().map(|s| s.as_str()) == Some("completions") {
+        build_cli(data)
+    } else {
+        build_cli_for_path(data, &segments)
+    };
     let matches = match cmd.try_get_matches_from_mut(argv) {
         Ok(m) => m,
         Err(e) => {
@@ -601,7 +729,11 @@ where
     };
     let options = CallOptions {
         remote: current.get_one::<String>("remote").cloned(),
-        idempotency_key: current.get_one::<String>("idempotency-key").cloned(),
+        idempotency_key: if p.kind == "mutation" {
+            current.get_one::<String>("idempotency-key").cloned()
+        } else {
+            None
+        },
         output,
     };
     let input = match collect_input(p, current) {

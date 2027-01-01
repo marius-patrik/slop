@@ -194,7 +194,9 @@ function aboutText(p: Procedure): { about: string; longAbout: string; source: "d
   if (p.description?.trim()) {
     const doc = p.description.trim().replace(/\s+/g, " ");
     const firstSentence = doc.split(/(?<=[.!?])\s/)[0]!;
-    const about = firstSentence.length > 100 ? `${firstSentence.slice(0, 97)}...` : firstSentence;
+    const about = firstSentence.length > 80
+      ? `${firstSentence.slice(0, 77).replace(/\s+\S*$/, "")}...`
+      : firstSentence;
     return { about, longAbout: `${doc}\n\n${meta}`, source: "doc" };
   }
   const leaf = humanize(segs[segs.length - 1]!);
@@ -209,9 +211,15 @@ function aboutText(p: Procedure): { about: string; longAbout: string; source: "d
 
 /** Short alias for a long segment, only when unique among siblings. */
 function aliasCandidates(seg: string): string[] {
-  if (seg.length <= 8) return [];
-  const noVowels = seg.replace(/([bcdfghjklmnpqrstvwxz])[aeiou]/g, "$1");
-  return [seg.slice(0, 4), noVowels].filter((a) => a.length >= 3 && a !== seg);
+  if (seg.length <= 10) return [];
+  const parts = seg.split("-");
+  const candidates: string[] = [];
+  if (parts.length > 1) {
+    candidates.push(`${parts[0]}-${parts[1]!.slice(0, 3)}`);
+    candidates.push(parts.map((w) => w.slice(0, 4)).join("-"));
+  }
+  candidates.push(seg.slice(0, 4));
+  return candidates.filter((a) => a.length >= 3 && a !== seg);
 }
 
 export function buildCliRegistry(registry: Registry): CliRegistryData {
@@ -252,10 +260,16 @@ export function buildCliRegistry(registry: Registry): CliRegistryData {
   for (const p of procedures) {
     p.path.forEach((seg, i) => addSibling(p.path.slice(0, i).join(" "), seg));
   }
+  const claimedAliases = new Map<string, Set<string>>();
   const uniqueAlias = (parent: string, seg: string): string[] => {
     const sibs = siblings.get(parent) ?? new Set();
+    const claimed = claimedAliases.get(parent) ?? new Set<string>();
     for (const cand of aliasCandidates(seg)) {
-      if (!sibs.has(cand)) return [cand];
+      if (!sibs.has(cand) && !claimed.has(cand)) {
+        claimed.add(cand);
+        claimedAliases.set(parent, claimed);
+        return [cand];
+      }
     }
     return [];
   };
