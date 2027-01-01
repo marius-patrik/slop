@@ -1,0 +1,1143 @@
+{
+  "t": 0.0,
+  "anim_t": 0.0,
+  "viewport": [
+    1000.0,
+    700.0
+  ],
+  "scale": 2.0,
+  "dark_system": true,
+  "reduced_motion": false,
+  "time_scale": 1.0,
+  "animating": false,
+  "elements": [
+    {
+      "path": "root",
+      "role": "group",
+      "rect": [
+        0.0,
+        0.0,
+        1000.0,
+        700.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#1e1e2eff",
+      "key": "root",
+      "effectiveFill": "#1e1e2eff",
+      "baseline": 21.5
+    },
+    {
+      "path": "root/toolbar",
+      "role": "group",
+      "rect": [
+        0.0,
+        0.0,
+        1000.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#181825ff",
+      "key": "toolbar",
+      "effectiveFill": "#181825ff",
+      "baseline": 21.5
+    },
+    {
+      "path": "root/toolbar/title",
+      "role": "text",
+      "rect": [
+        8.0,
+        8.0,
+        66.72,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "title",
+      "label": "DockFlow",
+      "text": "DockFlow",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 14.0,
+        "weight": 700.0,
+        "lineHeight": 17.5,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        66.72,
+        17.5
+      ],
+      "baseline": 21.5,
+      "inkBounds": [
+        8.0,
+        8.0,
+        66.72,
+        17.5
+      ]
+    },
+    {
+      "path": "root/toolbar/search",
+      "role": "button",
+      "rect": [
+        82.72,
+        8.0,
+        59.14,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 6.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "search",
+      "label": "Search",
+      "borderColor": "#ffffffff",
+      "baseline": 20.5
+    },
+    {
+      "path": "root/toolbar/search/#0",
+      "role": "text",
+      "rect": [
+        90.72,
+        8.0,
+        43.14,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "Search",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        43.14,
+        16.25
+      ],
+      "baseline": 20.5,
+      "inkBounds": [
+        90.72,
+        8.0,
+        43.14,
+        16.25
+      ]
+    },
+    {
+      "path": "root/toolbar/settings",
+      "role": "button",
+      "rect": [
+        149.86,
+        8.0,
+        66.09,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 6.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "settings",
+      "label": "Settings",
+      "borderColor": "#ffffffff",
+      "baseline": 20.5
+    },
+    {
+      "path": "root/toolbar/settings/#0",
+      "role": "text",
+      "rect": [
+        157.86,
+        8.0,
+        50.09,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "Settings",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        50.09,
+        16.25
+      ],
+      "baseline": 20.5,
+      "inkBounds": [
+        157.86,
+        8.0,
+        50.09,
+        16.25
+      ]
+    },
+    {
+      "path": "root/body",
+      "role": "group",
+      "rect": [
+        0.0,
+        40.0,
+        1000.0,
+        636.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "body",
+      "baseline": 60.5
+    },
+    {
+      "path": "root/body/sidebar",
+      "role": "group",
+      "rect": [
+        0.0,
+        40.0,
+        240.0,
+        636.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#181825ff",
+      "key": "sidebar",
+      "effectiveFill": "#181825ff",
+      "baseline": 60.5
+    },
+    {
+      "path": "root/body/sidebar/explorer",
+      "role": "text",
+      "rect": [
+        8.0,
+        48.0,
+        224.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "explorer",
+      "label": "Explorer",
+      "text": "Explorer",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 700.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        52.42,
+        16.25
+      ],
+      "baseline": 60.5,
+      "inkBounds": [
+        8.0,
+        48.0,
+        52.42,
+        16.25
+      ]
+    },
+    {
+      "path": "root/body/sidebar/file-main",
+      "role": "button",
+      "rect": [
+        8.0,
+        68.25,
+        224.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "file-main",
+      "label": "src/main.ts",
+      "baseline": 80.75
+    },
+    {
+      "path": "root/body/sidebar/file-main/#0",
+      "role": "text",
+      "rect": [
+        8.0,
+        68.25,
+        67.91,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "src/main.ts",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        67.91,
+        16.25
+      ],
+      "baseline": 80.75,
+      "inkBounds": [
+        8.0,
+        68.25,
+        67.9,
+        16.25
+      ]
+    },
+    {
+      "path": "root/body/sidebar/file-readme",
+      "role": "button",
+      "rect": [
+        8.0,
+        88.5,
+        224.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "file-readme",
+      "label": "README.md",
+      "baseline": 101.0
+    },
+    {
+      "path": "root/body/sidebar/file-readme/#0",
+      "role": "text",
+      "rect": [
+        8.0,
+        88.5,
+        77.19,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "README.md",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        77.19,
+        16.25
+      ],
+      "baseline": 101.0,
+      "inkBounds": [
+        8.0,
+        88.5,
+        77.18,
+        16.25
+      ]
+    },
+    {
+      "path": "root/body/sidebar/filter",
+      "role": "group",
+      "rect": [
+        8.0,
+        108.75,
+        224.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 6.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "filter",
+      "borderColor": "#ffffffff",
+      "baseline": 121.25
+    },
+    {
+      "path": "root/body/sidebar/filter/#0",
+      "role": "text",
+      "rect": [
+        8.0,
+        108.75,
+        59.97,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "Filter files",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        59.97,
+        16.25
+      ],
+      "baseline": 121.25,
+      "inkBounds": [
+        8.0,
+        108.75,
+        59.97,
+        16.25
+      ]
+    },
+    {
+      "path": "root/body/sidebar/hidden",
+      "role": "switch",
+      "rect": [
+        8.0,
+        129.0,
+        224.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "hidden",
+      "baseline": 141.5
+    },
+    {
+      "path": "root/body/sidebar/hidden/#0",
+      "role": "text",
+      "rect": [
+        8.0,
+        129.0,
+        16.59,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "[x]",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        16.59,
+        16.25
+      ],
+      "baseline": 141.5,
+      "inkBounds": [
+        8.0,
+        129.0,
+        16.58,
+        16.25
+      ]
+    },
+    {
+      "path": "root/body/editor-pane",
+      "role": "group",
+      "rect": [
+        240.0,
+        40.0,
+        760.0,
+        636.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "editor-pane",
+      "baseline": 60.5
+    },
+    {
+      "path": "root/body/editor-pane/tab",
+      "role": "text",
+      "rect": [
+        248.0,
+        48.0,
+        744.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "tab",
+      "label": "main.ts",
+      "text": "main.ts",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        44.25,
+        16.25
+      ],
+      "baseline": 60.5,
+      "inkBounds": [
+        248.0,
+        48.0,
+        44.25,
+        16.25
+      ]
+    },
+    {
+      "path": "root/body/editor-pane/editor",
+      "role": "group",
+      "rect": [
+        248.0,
+        64.25,
+        744.0,
+        603.75
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "editor",
+      "borderColor": "#ffffffff",
+      "baseline": 76.75
+    },
+    {
+      "path": "root/body/editor-pane/editor/#0",
+      "role": "text",
+      "rect": [
+        248.0,
+        64.25,
+        366.94,
+        603.75
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "[embed: monaco — host surface not wired yet, named loss]",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        366.94,
+        16.25
+      ],
+      "baseline": 76.75,
+      "inkBounds": [
+        248.0,
+        64.25,
+        366.93,
+        16.25
+      ]
+    },
+    {
+      "path": "root/statusbar",
+      "role": "group",
+      "rect": [
+        0.0,
+        676.0,
+        1000.0,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#181825ff",
+      "key": "statusbar",
+      "effectiveFill": "#181825ff",
+      "baseline": 688.5
+    },
+    {
+      "path": "root/statusbar/status",
+      "role": "text",
+      "rect": [
+        8.0,
+        676.0,
+        38.52,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "status",
+      "label": "Ready",
+      "text": "Ready",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        38.52,
+        16.25
+      ],
+      "baseline": 688.5,
+      "inkBounds": [
+        8.0,
+        676.0,
+        38.51,
+        16.25
+      ]
+    },
+    {
+      "path": "root/statusbar/branch",
+      "role": "text",
+      "rect": [
+        62.52,
+        676.0,
+        22.59,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "branch",
+      "label": "dev",
+      "text": "dev",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        22.59,
+        16.25
+      ],
+      "baseline": 688.5,
+      "inkBounds": [
+        62.52,
+        676.0,
+        22.59,
+        16.25
+      ]
+    }
+  ],
+  "warnings": [],
+  "title": "DockFlow (converted surface)",
+  "accessibility": {
+    "bounds": [
+      0.0,
+      0.0,
+      1000.0,
+      700.0
+    ],
+    "children": [
+      {
+        "bounds": [
+          0.0,
+          0.0,
+          1000.0,
+          700.0
+        ],
+        "children": [
+          {
+            "bounds": [
+              0.0,
+              0.0,
+              1000.0,
+              40.0
+            ],
+            "children": [
+              {
+                "bounds": [
+                  8.0,
+                  8.0,
+                  66.7,
+                  24.0
+                ],
+                "key": "title",
+                "name": "DockFlow",
+                "role": "label"
+              },
+              {
+                "actions": [
+                  "click",
+                  "focus"
+                ],
+                "bounds": [
+                  82.7,
+                  8.0,
+                  59.2,
+                  24.0
+                ],
+                "key": "search",
+                "name": "Search",
+                "role": "button"
+              },
+              {
+                "actions": [
+                  "click",
+                  "focus"
+                ],
+                "bounds": [
+                  149.9,
+                  8.0,
+                  66.1,
+                  24.0
+                ],
+                "key": "settings",
+                "name": "Settings",
+                "role": "button"
+              }
+            ],
+            "key": "toolbar",
+            "role": "group"
+          },
+          {
+            "bounds": [
+              0.0,
+              40.0,
+              1000.0,
+              636.0
+            ],
+            "children": [
+              {
+                "bounds": [
+                  0.0,
+                  40.0,
+                  240.0,
+                  636.0
+                ],
+                "children": [
+                  {
+                    "bounds": [
+                      8.0,
+                      48.0,
+                      224.0,
+                      16.3
+                    ],
+                    "key": "explorer",
+                    "name": "Explorer",
+                    "role": "label"
+                  },
+                  {
+                    "actions": [
+                      "click",
+                      "focus"
+                    ],
+                    "bounds": [
+                      8.0,
+                      68.3,
+                      224.0,
+                      16.3
+                    ],
+                    "key": "file-main",
+                    "name": "src/main.ts",
+                    "role": "button"
+                  },
+                  {
+                    "actions": [
+                      "click",
+                      "focus"
+                    ],
+                    "bounds": [
+                      8.0,
+                      88.5,
+                      224.0,
+                      16.3
+                    ],
+                    "key": "file-readme",
+                    "name": "README.md",
+                    "role": "button"
+                  },
+                  {
+                    "actions": [
+                      "focus"
+                    ],
+                    "bounds": [
+                      8.0,
+                      108.8,
+                      224.0,
+                      16.3
+                    ],
+                    "children": [
+                      {
+                        "bounds": [
+                          8.0,
+                          108.8,
+                          60.0,
+                          16.3
+                        ],
+                        "name": "Filter files",
+                        "role": "label"
+                      }
+                    ],
+                    "key": "filter",
+                    "role": "group"
+                  },
+                  {
+                    "actions": [
+                      "click",
+                      "focus"
+                    ],
+                    "bounds": [
+                      8.0,
+                      129.0,
+                      224.0,
+                      16.3
+                    ],
+                    "key": "hidden",
+                    "name": "[x]",
+                    "role": "switch",
+                    "states": [
+                      "checked"
+                    ]
+                  }
+                ],
+                "key": "sidebar",
+                "role": "group"
+              },
+              {
+                "bounds": [
+                  240.0,
+                  40.0,
+                  760.0,
+                  636.0
+                ],
+                "children": [
+                  {
+                    "bounds": [
+                      248.0,
+                      48.0,
+                      744.0,
+                      16.3
+                    ],
+                    "key": "tab",
+                    "name": "main.ts",
+                    "role": "label"
+                  },
+                  {
+                    "bounds": [
+                      248.0,
+                      64.3,
+                      744.0,
+                      603.8
+                    ],
+                    "children": [
+                      {
+                        "bounds": [
+                          248.0,
+                          64.3,
+                          366.9,
+                          603.8
+                        ],
+                        "name": "[embed: monaco — host surface not wired yet, named loss]",
+                        "role": "label"
+                      }
+                    ],
+                    "key": "editor",
+                    "role": "group"
+                  }
+                ],
+                "key": "editor-pane",
+                "role": "group"
+              }
+            ],
+            "key": "body",
+            "role": "group"
+          },
+          {
+            "bounds": [
+              0.0,
+              676.0,
+              1000.0,
+              24.0
+            ],
+            "children": [
+              {
+                "bounds": [
+                  8.0,
+                  676.0,
+                  38.5,
+                  24.0
+                ],
+                "key": "status",
+                "name": "Ready",
+                "role": "label"
+              },
+              {
+                "bounds": [
+                  62.5,
+                  676.0,
+                  22.6,
+                  24.0
+                ],
+                "key": "branch",
+                "name": "dev",
+                "role": "label"
+              }
+            ],
+            "key": "statusbar",
+            "role": "group"
+          }
+        ],
+        "key": "root",
+        "role": "group"
+      },
+      {
+        "bounds": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ],
+        "role": "status",
+        "states": [
+          "live-polite"
+        ]
+      }
+    ],
+    "name": "DockFlow (converted surface)",
+    "role": "window"
+  }
+}

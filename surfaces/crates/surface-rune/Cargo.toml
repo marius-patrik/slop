@@ -1,0 +1,12 @@
+[package]
+name = "surface-rune"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+surface-node = { path = "../surface-node" }
+serde.workspace = true
+serde_json.workspace = true
+# The one Rune dependency in the whole conversion. Pinned rev, never branch.
+# HEAD of anomalyco/rune dev re-read 2027-01-01.
+rune = { git = "https://github.com/anomalyco/rune", rev = "ec612a2eae9ed1c13a577b1124bf7c8a426ab6bc", features = ["tooling"] }
