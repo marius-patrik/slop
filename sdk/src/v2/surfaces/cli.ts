@@ -5,7 +5,7 @@
 // Exit: 0 ok, 2 usage/validation/unknown, 1 dispatch failure.
 // Action output is one JSON object {component, action, result, state} —
 // the same payload MCP/API return, so sequences compare byte-for-byte.
-import { renderText } from "../jsx-runtime.ts";
+import { projectText } from "../view-ir.ts";
 import {
   Registry, SurfaceError, asSurfaceError, coerceString, fieldUsage, inputFields,
 } from "./registry.ts";
@@ -70,7 +70,7 @@ export async function runCliV2(registry: Registry, argv: string[], io: CliIo = {
       if (rest.length !== 1) throw new SurfaceError("usage", `"${command}" needs exactly one component`);
       print(command === "state"
         ? JSON.stringify(registry.state(rest[0]!), null, 2)
-        : renderText(registry.instance(rest[0]!).view()));
+        : projectText(registry.instance(rest[0]!).view()));
       return 0;
     }
 

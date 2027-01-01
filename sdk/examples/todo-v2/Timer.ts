@@ -1,4 +1,3 @@
-/** @jsxImportSource ../../src/v2 */
 // Timer v2 — second component in this example, deliberately a different
 // state shape from Todo (scalar countdown + status enum, not a list),
 // declared with the same schema-first pattern: actions are data
@@ -11,8 +10,9 @@
 //
 // Like Todo, actions return the whole `timer` slice because applyTo
 // writes one state path and remaining/elapsed/status move together.
-// Field names are single words for the codegen/serde reason in Todo.tsx.
+// Field names are single words for the codegen/serde reason in Todo.ts.
 import { defineComponent, s } from "../../src/v2/core.ts";
+import { el } from "../../src/v2/view-ir.ts";
 import type { Infer } from "../../src/v2/schema.ts";
 
 export const TimerStatus = s.enum(["idle", "running", "paused", "done"]);
@@ -118,28 +118,14 @@ export const Timer = defineComponent({
   },
   view: ({ props, params, state, dispatch }) => {
     const { timer } = state;
-    return (
-      <section class="timer" style={`--accent:${params.accent}`}>
-        <h2>{props.label}</h2>
-        <output>{`${timer.remaining}s`}</output>
-        <p>{`${timer.status} / elapsed ${timer.elapsed}s of ${timer.duration}s`}</p>
-        <button data-action="start" onClick={() => dispatch("start", {})}>
-          start
-        </button>
-        <button data-action="pause" onClick={() => dispatch("pause", {})}>
-          pause
-        </button>
-        <button
-          data-action="tick"
-          onClick={() => dispatch("tick", { seconds: params.step })}
-        >
-          tick
-        </button>
-        <button data-action="reset" onClick={() => dispatch("reset", {})}>
-          reset
-        </button>
-      </section>
-    );
+    return el("section", { class: "timer", style: `--accent:${params.accent}` },
+      el("h2", null, props.label),
+      el("output", null, `${timer.remaining}s`),
+      el("p", null, `${timer.status} / elapsed ${timer.elapsed}s of ${timer.duration}s`),
+      el("button", { "data-action": "start", onClick: () => dispatch("start", {}) }, "start"),
+      el("button", { "data-action": "pause", onClick: () => dispatch("pause", {}) }, "pause"),
+      el("button", { "data-action": "tick", onClick: () => dispatch("tick", { seconds: params.step }) }, "tick"),
+      el("button", { "data-action": "reset", onClick: () => dispatch("reset", {}) }, "reset"));
   },
   tests: [
     {

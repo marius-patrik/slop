@@ -6,7 +6,7 @@ import {
   Registry, SurfaceError, createApiHandlerV2, createTuiSession,
   handleMcpV2, mcpToolsV2, runCliV2, serveApiV2,
 } from "../src/v2/surfaces/index.ts";
-import { Counter } from "../examples/counter-v2/Counter.tsx";
+import { Counter } from "../examples/counter-v2/Counter.ts";
 
 // The one Counter sequence every surface must reproduce exactly:
 // initial 10 -> increment{} 11 -> increment{5} 16 -> add{-6} 10 -> reset 0
@@ -139,7 +139,7 @@ describe("parity: same Counter sequence on every surface", () => {
     const script = `
       import { tsHost } from ${JSON.stringify(root + "sdk/src/v2/core.ts")};
       import { Registry, serveMcpStdioV2 } from ${JSON.stringify(root + "sdk/src/v2/surfaces/index.ts")};
-      import { Counter } from ${JSON.stringify(root + "sdk/examples/counter-v2/Counter.tsx")};
+      import { Counter } from ${JSON.stringify(root + "sdk/examples/counter-v2/Counter.ts")};
       const r = new Registry();
       r.register(Counter, tsHost([Counter]), { props: { initial: 10 } });
       await serveMcpStdioV2(r);`;

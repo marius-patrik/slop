@@ -1,4 +1,3 @@
-/** @jsxImportSource ../../src/v2 */
 // Todo v2 — second component family after Counter, proving the v2
 // schema-first pattern on list state (not just a scalar):
 //   - state is a nested object schema: { list: { items, filter, next } }
@@ -14,6 +13,7 @@
 //     `ts` impl is the fallback for hosts without the Rust artifact and
 //     must keep the exact same contract (same throws, same trimming).
 import { defineComponent, s } from "../../src/v2/core.ts";
+import { el } from "../../src/v2/view-ir.ts";
 import type { Infer } from "../../src/v2/schema.ts";
 
 export const TodoItem = s.object({
@@ -141,45 +141,22 @@ export const Todo = defineComponent({
     const visible = visibleItems(list);
     const active = list.items.filter((i) => !i.done).length;
     const done = list.items.length - active;
-    return (
-      <section class="todo" style={`--accent:${params.accent}`}>
-        <h2>{props.label}</h2>
-        <p>{`${active} active / ${done} done / filter: ${list.filter}`}</p>
-        {visible.length === 0 ? (
-          <p>No todos</p>
-        ) : (
-          <ul>
-            {visible.map((item) => (
-              <li data-id={String(item.id)} data-done={String(item.done)}>
-                <button
-                  data-action="toggle"
-                  onClick={() => dispatch("toggle", { id: item.id })}
-                >
-                  {item.done ? "[x]" : "[ ]"}
-                </button>
-                <span>{item.title}</span>
-                <button
-                  data-action="remove"
-                  onClick={() => dispatch("remove", { id: item.id })}
-                >
-                  remove
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        <nav>
-          {(["all", "active", "done"] as const).map((f) => (
-            <button data-action="filter" onClick={() => dispatch("filter", { filter: f })}>
-              {f}
-            </button>
-          ))}
-          <button data-action="clear" onClick={() => dispatch("clear", {})}>
-            clear done
-          </button>
-        </nav>
-      </section>
-    );
+    return el("section", { class: "todo", style: `--accent:${params.accent}` },
+      el("h2", null, props.label),
+      el("p", null, `${active} active / ${done} done / filter: ${list.filter}`),
+      visible.length === 0
+        ? el("p", null, "No todos")
+        : el("ul", null, visible.map((item) =>
+            el("li", { "data-id": String(item.id), "data-done": String(item.done) },
+              el("button", { "data-action": "toggle", onClick: () => dispatch("toggle", { id: item.id }) },
+                item.done ? "[x]" : "[ ]"),
+              el("span", null, item.title),
+              el("button", { "data-action": "remove", onClick: () => dispatch("remove", { id: item.id }) },
+                "remove")))),
+      el("nav", null,
+        (["all", "active", "done"] as const).map((f) =>
+          el("button", { "data-action": "filter", onClick: () => dispatch("filter", { filter: f }) }, f)),
+        el("button", { "data-action": "clear", onClick: () => dispatch("clear", {}) }, "clear done")));
   },
   tests: [
     {

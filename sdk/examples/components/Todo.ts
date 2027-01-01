@@ -1,10 +1,10 @@
-/** @jsxImportSource ../../src/v2 */
 // Todo — first non-Counter component kind: list state, enum field,
 // whole-state actions (applyTo "."). Logic declared once as Rust fns
 // (rust/functions.rs); ts is the parity-tested fallback. Unknown id =
 // unchanged state (documented no-op, same in Rust) — surfaces cannot
 // invent a different error.
 import { defineComponent, s } from "../../src/v2/core.ts";
+import { el } from "../../src/v2/view-ir.ts";
 
 const item = s.object({
   id: s.integer({ min: 1 }),
@@ -68,20 +68,14 @@ export const Todo = defineComponent({
       },
     },
   },
-  view: ({ props, params, state: st, dispatch }) => (
-    <section class="todo">
-      <h2>{props.label}</h2>
-      <ul>
-        {st.items.filter((i) => params.showDone || !i.done).map((i) => (
-          <li>
-            <button data-action="toggle" onClick={() => dispatch("toggle", { id: i.id })}>{i.done ? "[x]" : "[ ]"}</button>
-            {` ${i.title} (${i.priority})`}
-          </li>
-        ))}
-      </ul>
-      <button data-action="clearDone" onClick={() => dispatch("clearDone", {})}>clear done</button>
-    </section>
-  ),
+  view: ({ props, params, state: st, dispatch }) =>
+    el("section", { class: "todo" },
+      el("h2", null, props.label),
+      el("ul", null, st.items.filter((i) => params.showDone || !i.done).map((i) =>
+        el("li", null,
+          el("button", { "data-action": "toggle", onClick: () => dispatch("toggle", { id: i.id }) }, i.done ? "[x]" : "[ ]"),
+          ` ${i.title} (${i.priority})`))),
+      el("button", { "data-action": "clearDone", onClick: () => dispatch("clearDone", {}) }, "clear done")),
   tests: [
     { name: "add toggle clear", steps: [
       { action: "add", input: { title: "ship" }, expectState: { items: [{ id: 1, title: "ship", done: false, priority: "normal" }], nextId: 2 } },

@@ -6,7 +6,7 @@ import {
   genSignatures, genTsEnum, genTsTypes, isBreaking, rustType, rustVariant,
   summarizeDiff, tsType, tsUnion,
 } from "../src/v2/codegen/index.ts";
-import { Counter } from "../examples/counter-v2/Counter.tsx";
+import { Counter } from "../examples/counter-v2/Counter.ts";
 
 const status = s.enum(["open", "in-progress", "done"]);
 
@@ -221,8 +221,8 @@ test("diff: component actions removed/renamed/added + input narrowing", () => {
 });
 
 // --- shape-canonical types + const binds (sdk3) ------------------------------
-import { Todo } from "../examples/components/Todo.tsx";
-import { Timer } from "../examples/components/Timer.tsx";
+import { Todo } from "../examples/components/Todo.ts";
+import { Timer } from "../examples/components/Timer.ts";
 
 test("canonical: Todo whole-state in/out is one struct, priority one enum", () => {
   const sig = genSignatures(Todo as never);

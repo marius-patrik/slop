@@ -2,9 +2,9 @@
 // TS types for Todo/Notes/Timer into rust/<name>/ (functions.rs handwritten
 // in rust/functions.rs is the logic mirror; generated stubs never overwrite).
 import { genRustCrateWithEnums, genTsTypes } from "../../src/v2/codegen/index.ts";
-import { Todo } from "./Todo.tsx";
-import { Notes } from "./Notes.tsx";
-import { Timer } from "./Timer.tsx";
+import { Todo } from "./Todo.ts";
+import { Notes } from "./Notes.ts";
+import { Timer } from "./Timer.ts";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 
 for (const def of [Todo, Notes, Timer]) {

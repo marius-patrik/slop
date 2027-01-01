@@ -7,7 +7,7 @@ import { defineComponent, s, tsHost } from "../src/v2/core.ts";
 import {
   Registry, TuiKeyParser, createTuiSession, parseTuiKeys, runTuiSession, runTuiV2,
 } from "../src/v2/surfaces/index.ts";
-import { Counter } from "../examples/counter-v2/Counter.tsx";
+import { Counter } from "../examples/counter-v2/Counter.ts";
 
 function freshRegistry() {
   const registry = new Registry();

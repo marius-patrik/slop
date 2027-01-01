@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { Instance, tsHost } from "../src/v2/core.ts";
 import { genRustCrate } from "../src/v2/codegen.ts";
-import { renderHtml, renderText } from "../src/v2/jsx-runtime.ts";
+import { projectHtml, projectText } from "../src/v2/view-ir.ts";
 import {
   Registry,
   createApiHandlerV2,
@@ -11,8 +11,8 @@ import {
   mcpToolsV2,
   runCliV2,
 } from "../src/v2/surfaces/index.ts";
-import { Todo, visibleItems } from "../examples/todo-v2/Todo.tsx";
-import { Timer } from "../examples/todo-v2/Timer.tsx";
+import { Todo, visibleItems } from "../examples/todo-v2/Todo.ts";
+import { Timer } from "../examples/todo-v2/Timer.ts";
 import { makeRegistry } from "../examples/todo-v2/main.ts";
 
 // One sequence, both components, every surface must reproduce it exactly.
@@ -240,12 +240,12 @@ describe("behaviour and shared errors", () => {
     await inst.dispatch("toggle", { id: 1 });
     await inst.dispatch("filter", { filter: "active" });
     expect(visibleItems(inst.state.list).map((i) => i.title)).toEqual(["b"]);
-    const html = renderHtml(inst.view());
+    const html = projectHtml(inst.view());
     expect(html).toContain("<span>b</span>");
     expect(html).not.toContain("<span>a</span>");
     expect(html).toContain("1 active / 1 done / filter: active");
     expect(html).toContain('data-action="toggle"');
-    expect(renderText(inst.view())).toContain("[filter] done");
+    expect(projectText(inst.view())).toContain("[filter] done");
   });
 
   test("timer view + tick only while running, clamps, done restarts", async () => {
@@ -255,7 +255,7 @@ describe("behaviour and shared errors", () => {
     await inst.dispatch("start", {});
     await inst.dispatch("tick", { seconds: 9 }); // clamp
     expect(inst.state.timer).toEqual({ duration: 2, remaining: 0, elapsed: 2, status: "done" });
-    expect(renderHtml(inst.view())).toContain("<output>0s</output>");
+    expect(projectHtml(inst.view())).toContain("<output>0s</output>");
     await inst.dispatch("start", {}); // done -> restart full, running
     expect(inst.state.timer).toEqual({ duration: 2, remaining: 2, elapsed: 0, status: "running" });
   });

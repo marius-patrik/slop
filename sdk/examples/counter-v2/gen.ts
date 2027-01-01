@@ -1,7 +1,7 @@
 // bun sdk/examples/counter-v2/gen.ts — regenerate Rust crate from schema.
 // functions.rs is handwritten and NEVER overwritten by codegen.
 import { genRustCrateWithEnums } from "../../src/v2/codegen/index.ts";
-import { Counter } from "./Counter.tsx";
+import { Counter } from "./Counter.ts";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 
 const dir = new URL("./rust/", import.meta.url).pathname;

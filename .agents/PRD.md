@@ -364,6 +364,10 @@ Declare-once spike: one definition (Counter) projected to five
 surfaces; `.df` parameters with dead-parameter rule; tests at
 definition; Rust functions; examples counter/counter-v2/todo-v2/
 components with generated Rust crates; `sdk/gui/` host/renderer.
+No JSX runtime (Patrik 2027-01-01): views are declared as ViewNode
+IR data (`sdk/src/v2/view-ir.ts`, `el()`), compiled/projected to
+Rust and surfaces via IR, never interpreted on a JS JSX runtime;
+`jsx-runtime.ts`/`jsx-dev-runtime.ts` deleted, examples are `.ts`.
 Honest limit: spike, not a usable SDK yet (PLAN 5).
 
 ## 12. Stitching, eject, incremental, params

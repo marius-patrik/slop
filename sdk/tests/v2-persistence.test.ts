@@ -10,7 +10,7 @@ import {
   SNAPSHOT_PLACEHOLDER, StoreLockedError, UnsupportedVersionError, canonical,
   compactLog, encodeRecord, loadLog, openPersistentInstance, restoreInstance,
 } from "../src/v2/persistence/index.ts";
-import { Counter } from "../examples/counter-v2/Counter.tsx";
+import { Counter } from "../examples/counter-v2/Counter.ts";
 
 const host = () => tsHost([Counter]);
 const tmp = () => join(mkdtempSync(join(tmpdir(), "slop-persist-")), "log.jsonl");

@@ -14,7 +14,10 @@
 - [ ] Rust frontend -> canonical IR; Blood emitter preset; Rust->Blood
       check/run proof.
 - [ ] Full app shell converted, Rune + TUI screenshots, pixel diff vs
-      React same state.
+      React same state. Shell emitter merged from shell/full
+      (80-node shell, lazy elements, state-slot deadlock fixes;
+      docs/convert-snapshots/shell.tree.json + tui-shell.txt);
+      Rune screenshot + pixel diff still owed.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting prep: slop rewriting slop into Rust, first module set.

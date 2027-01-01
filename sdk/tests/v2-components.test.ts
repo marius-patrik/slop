@@ -7,10 +7,10 @@ import { runCliV2 } from "../src/v2/surfaces/cli.ts";
 import { createApiHandlerV2 } from "../src/v2/surfaces/api.ts";
 import { handleMcpV2 } from "../src/v2/surfaces/mcp.ts";
 import { createTuiSession } from "../src/v2/surfaces/tui.ts";
-import { renderHtml, renderText } from "../src/v2/jsx-runtime.ts";
-import { Todo } from "../examples/components/Todo.tsx";
-import { Notes } from "../examples/components/Notes.tsx";
-import { Timer } from "../examples/components/Timer.tsx";
+import { projectHtml, projectText } from "../src/v2/view-ir.ts";
+import { Todo } from "../examples/components/Todo.ts";
+import { Notes } from "../examples/components/Notes.ts";
+import { Timer } from "../examples/components/Timer.ts";
 
 const defs = [Todo, Notes, Timer];
 const registry = () => {
@@ -37,8 +37,8 @@ test("Todo parity: CLI/API/MCP/TUI/GUI-view agree on one sequence", async () => 
     for (const [a, input] of seq)
       expect(await runCliV2(r, ["Todo", a, "--json", JSON.stringify(input)], { out: (s) => out.push(s), err: () => {} })).toBe(0);
     states.push(JSON.parse(out.at(-1)!).state);
-    expect(renderText(r.instance("Todo").view())).toContain("ship (high)");
-    expect(renderHtml(r.instance("Todo").view())).toContain("[x]");
+    expect(projectText(r.instance("Todo").view())).toContain("ship (high)");
+    expect(projectHtml(r.instance("Todo").view())).toContain("[x]");
   }
   { // API
     const r = registry(); const api = createApiHandlerV2(r); let body: any;

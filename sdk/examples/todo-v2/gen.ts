@@ -1,14 +1,14 @@
 // bun sdk/examples/todo-v2/gen.ts — regenerate the Rust crates from schema.
 // One crate per component (genRustCrate takes one definition):
-//   rust-todo/   from Todo.tsx   (todo_add, todo_toggle, ...)
-//   rust-timer/  from Timer.tsx  (timer_set, timer_start, ...)
+//   rust-todo/   from Todo.ts   (todo_add, todo_toggle, ...)
+//   rust-timer/  from Timer.ts  (timer_set, timer_start, ...)
 // functions.rs is handwritten and NEVER overwritten by codegen, matching
 // counter-v2/gen.ts. Generated lib.rs/Cargo.toml/main.rs are overwritten.
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { genRustCrate } from "../../src/v2/codegen.ts";
 import type { ComponentDef } from "../../src/v2/core.ts";
-import { Todo } from "./Todo.tsx";
-import { Timer } from "./Timer.tsx";
+import { Todo } from "./Todo.ts";
+import { Timer } from "./Timer.ts";
 
 function gen(def: ComponentDef, dirName: string): void {
   const dir = new URL(`./${dirName}/`, import.meta.url).pathname;

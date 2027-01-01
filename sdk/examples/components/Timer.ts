@@ -1,9 +1,9 @@
-/** @jsxImportSource ../../src/v2 */
 // Timer — enum status state machine. Pure Rust logic: every transition
 // takes `now` (epoch ms) as input, so replay/persistence/tests are
 // deterministic and no surface hides a clock. Invalid transitions are
 // documented no-ops (start while running, pause while idle, ...).
 import { defineComponent, s } from "../../src/v2/core.ts";
+import { el } from "../../src/v2/view-ir.ts";
 
 const state = s.object({
   status: s.enum(["idle", "running", "paused"] as const, { default: "idle" }),
@@ -75,15 +75,13 @@ export const Timer = defineComponent({
       ts: ({ state: st, targetMs }) => ({ ...(st as State), targetMs: targetMs as number }),
     },
   },
-  view: ({ props, state: st, dispatch }) => (
-    <section class="timer">
-      <h2>{props.label}</h2>
-      <output>{`${st.status} ${st.elapsedMs}ms${st.targetMs ? ` / ${st.targetMs}ms` : ""}`}</output>
-      <button data-action="start" onClick={() => dispatch("start", { now: Date.now() })}>start</button>
-      <button data-action="pause" onClick={() => dispatch("pause", { now: Date.now() })}>pause</button>
-      <button data-action="reset" onClick={() => dispatch("reset", {})}>reset</button>
-    </section>
-  ),
+  view: ({ props, state: st, dispatch }) =>
+    el("section", { class: "timer" },
+      el("h2", null, props.label),
+      el("output", null, `${st.status} ${st.elapsedMs}ms${st.targetMs ? ` / ${st.targetMs}ms` : ""}`),
+      el("button", { "data-action": "start", onClick: () => dispatch("start", { now: Date.now() }) }, "start"),
+      el("button", { "data-action": "pause", onClick: () => dispatch("pause", { now: Date.now() }) }, "pause"),
+      el("button", { "data-action": "reset", onClick: () => dispatch("reset", {}) }, "reset")),
   tests: [
     { name: "start pause resume", steps: [
       { action: "start", input: { now: 1000 }, expectState: { status: "running", elapsedMs: 0, startedAt: 1000, targetMs: 0 } },

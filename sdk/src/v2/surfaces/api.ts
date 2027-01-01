@@ -14,7 +14,7 @@
 // Errors: JSON {error:{code,message}} — same codes/messages as other
 // modes. 400 validation/unknown_action, 404 unknown_component/route,
 // 405 wrong method, 500 dispatch. CORS permissive.
-import { renderHtml, renderText } from "../jsx-runtime.ts";
+import { projectHtml, projectText } from "../view-ir.ts";
 import { Registry, SurfaceError, asSurfaceError } from "./registry.ts";
 import {
   AuthError, NO_AUTH_LOCALHOST, authenticate, authorize, normalizeAuth,
@@ -117,7 +117,7 @@ export function createApiHandlerV2(registry: Registry, opts: ApiOpts = {}): (req
           if (sub === "manifest")
             return json(registry.manifest().components.find((c) => c.id === registry.instance(name).id));
           const view = registry.instance(name).view();
-          return json({ text: renderText(view), html: renderHtml(view) });
+          return json({ text: projectText(view), html: projectHtml(view) });
         }
         if (seg.length === 3 && sub === "tests") {
           if (req.method !== "POST") return methodNotAllowed("POST, OPTIONS");

@@ -1,11 +1,10 @@
-/** @jsxImportSource ../../src/v2 */
-// Counter v2 — compare v1: real TSX (not h() calls in a .tsx file),
+// Counter v2 — view declared as IR data via el() (no JSX runtime),
 // zero `any`, logic declared once as Rust fns (not 3 duplicated copies),
 // types inferred from schema, view composes a child component.
 import { defineComponent, s } from "../../src/v2/core.ts";
-import type { FC } from "../../src/v2/jsx-runtime.ts";
+import { el, type ViewFn } from "../../src/v2/view-ir.ts";
 
-const Label: FC<{ text: string }> = ({ text }) => <h2>{text}</h2>;
+const Label: ViewFn<{ text: string }> = ({ text }) => el("h2", null, text);
 
 export const Counter = defineComponent({
   name: "Counter",
@@ -49,14 +48,12 @@ export const Counter = defineComponent({
       ts: () => 0,
     },
   },
-  view: ({ props, params, state, dispatch }) => (
-    <section class="counter" style={`--accent:${params.accent}`}>
-      <Label text={props.label} />
-      <output>{state.count}</output>
-      <button data-action="increment" onClick={() => dispatch("increment", { amount: params.step })}>+</button>
-      <button data-action="reset" onClick={() => dispatch("reset", {})}>reset</button>
-    </section>
-  ),
+  view: ({ props, params, state, dispatch }) =>
+    el("section", { class: "counter", style: `--accent:${params.accent}` },
+      el(Label, { text: props.label }),
+      el("output", null, state.count),
+      el("button", { "data-action": "increment", onClick: () => dispatch("increment", { amount: params.step }) }, "+"),
+      el("button", { "data-action": "reset", onClick: () => dispatch("reset", {}) }, "reset")),
   tests: [
     { name: "increment twice", steps: [{ action: "increment", input: {}, expectState: { count: 1 } }, { action: "increment", input: {}, expectState: { count: 2 } }] },
     { name: "add then reset", steps: [{ action: "add", input: { amount: 5 }, expectState: { count: 5 } }, { action: "reset", input: {}, expectState: { count: 0 } }] },

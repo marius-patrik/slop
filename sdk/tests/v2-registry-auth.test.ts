@@ -5,9 +5,9 @@ import { Registry } from "../src/v2/surfaces/registry.ts";
 import { runCliV2, cliHelp } from "../src/v2/surfaces/cli.ts";
 import { createApiHandlerV2 } from "../src/v2/surfaces/api.ts";
 import { handleMcpV2, mcpToolsV2 } from "../src/v2/surfaces/mcp.ts";
-import { Counter } from "../examples/counter-v2/Counter.tsx";
-import { Todo } from "../examples/components/Todo.tsx";
-import { Timer } from "../examples/components/Timer.tsx";
+import { Counter } from "../examples/counter-v2/Counter.ts";
+import { Todo } from "../examples/components/Todo.ts";
+import { Timer } from "../examples/components/Timer.ts";
 
 const multi = () => {
   const r = new Registry();

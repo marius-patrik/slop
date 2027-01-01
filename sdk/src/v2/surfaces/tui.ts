@@ -21,7 +21,7 @@
 // that into an error instead. Limits: no mouse, no bracketed paste
 // (pasted text arrives as keys), width math counts code points (wide
 // CJK/emoji may misalign), no scrollback/history, Ctrl-Z not handled.
-import { renderText } from "../jsx-runtime.ts";
+import { projectText } from "../view-ir.ts";
 import type { Schema } from "../schema.ts";
 import {
   Registry, asSurfaceError, coerceString, fieldUsage, inputFields,
@@ -248,7 +248,7 @@ export class TuiSession {
     if (this.#selected >= actions.length) this.#selected = Math.max(0, actions.length - 1);
     const lines: string[] = [def.name];
     if (def.description) lines.push(def.description);
-    lines.push("", ...renderText(inst.view()).split("\n").filter(Boolean));
+    lines.push("", ...projectText(inst.view()).split("\n").filter(Boolean));
     lines.push("", `state: ${JSON.stringify(inst.state)}`);
     if (this.#note) lines.push("", this.#note);
     if (this.#pending) {

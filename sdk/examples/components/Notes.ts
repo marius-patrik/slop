@@ -1,8 +1,8 @@
-/** @jsxImportSource ../../src/v2 */
 // Notes — record-ish list with caller-supplied timestamps (`at`, epoch ms):
 // the Rust fn stays pure/deterministic; surfaces that cannot supply a
 // clock refuse via the "clock" effect instead of faking time.
 import { defineComponent, s } from "../../src/v2/core.ts";
+import { el } from "../../src/v2/view-ir.ts";
 
 const note = s.object({
   id: s.integer({ min: 1 }),
@@ -56,20 +56,14 @@ export const Notes = defineComponent({
       },
     },
   },
-  view: ({ props, params, state: st, dispatch }) => (
-    <section class="notes">
-      <h2>{props.label}</h2>
-      <ul>
-        {st.notes.map((n) => (
-          <li>
-            <strong>{n.title}</strong>
-            {` ${n.body.slice(0, params.previewChars)}`}
-            <button data-action="remove" onClick={() => dispatch("remove", { id: n.id })}>delete</button>
-          </li>
-        ))}
-      </ul>
-    </section>
-  ),
+  view: ({ props, params, state: st, dispatch }) =>
+    el("section", { class: "notes" },
+      el("h2", null, props.label),
+      el("ul", null, st.notes.map((n) =>
+        el("li", null,
+          el("strong", null, n.title),
+          ` ${n.body.slice(0, params.previewChars)}`,
+          el("button", { "data-action": "remove", onClick: () => dispatch("remove", { id: n.id }) }, "delete"))))),
   tests: [
     { name: "create update remove", steps: [
       { action: "create", input: { title: "a", body: "one", at: 1000 }, expectState: { notes: [{ id: 1, title: "a", body: "one", updatedAt: 1000 }], nextId: 2 } },

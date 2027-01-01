@@ -22,8 +22,8 @@ import {
   serveApiV2,
   serveMcpStdioV2,
 } from "../../src/v2/surfaces/index.ts";
-import { Todo } from "./Todo.tsx";
-import { Timer } from "./Timer.tsx";
+import { Todo } from "./Todo.ts";
+import { Timer } from "./Timer.ts";
 
 export function makeRegistry(): Registry {
   const registry = new Registry();

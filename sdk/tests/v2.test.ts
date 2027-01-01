@@ -3,9 +3,9 @@ import { readFileSync } from "node:fs";
 import { Instance, tsHost, s } from "../src/v2/core.ts";
 import { validate, toJsonSchema, SchemaError, type Infer } from "../src/v2/schema.ts";
 import { wasmHost } from "../src/v2/hosts.ts";
-import { renderHtml, renderText } from "../src/v2/jsx-runtime.ts";
+import { projectHtml, projectText } from "../src/v2/view-ir.ts";
 import { genRustCrate, rustType } from "../src/v2/codegen.ts";
-import { Counter } from "../examples/counter-v2/Counter.tsx";
+import { Counter } from "../examples/counter-v2/Counter.ts";
 
 // compile-time: schema infers real types (checked by tsc in CI step)
 const _schema = s.object({ a: s.integer(), b: s.optional(s.string()), c: s.array(s.enum(["x", "y"])) });
@@ -53,10 +53,10 @@ test("parity: real Rust via WASM (compiled on Mac, counter.wasm committed)", asy
   const wasm = readFileSync(new URL("../examples/counter-v2/counter.wasm", import.meta.url));
   const inst = await sequence(await wasmHost(wasm));
   // real TSX view -> HTML + text renderers, composition resolved
-  const html = renderHtml(inst.view());
+  const html = projectHtml(inst.view());
   expect(html).toContain("<h2>Hits</h2>");
   expect(html).toContain("<output>0</output>");
-  expect(renderText(inst.view())).toContain("[increment]");
+  expect(projectText(inst.view())).toContain("[increment]");
   // MCP/API tools projection from same schemas
   expect(inst.tools().map((t) => t.name)).toEqual(["Counter.increment", "Counter.add", "Counter.reset"]);
 });

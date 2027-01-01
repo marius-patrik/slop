@@ -5,7 +5,7 @@
 // runs on the named fallback even while another component runs Rust.
 import { Instance, tsHost, type ComponentDef, type Event, type FunctionHost } from "../../src/v2/core.ts";
 import { wasmHost } from "../../src/v2/hosts.ts";
-import { Counter } from "../../examples/counter-v2/Counter.tsx";
+import { Counter } from "../../examples/counter-v2/Counter.ts";
 import type { RegistryEntry } from "./registry.ts";
 
 export type HostMode = "wasm" | "ts-fallback";

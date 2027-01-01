@@ -8,8 +8,8 @@ import {
   constantTimeTokenEqual, createApiHandlerV2, handleMcpV2,
   runMcpStdioV2, serveApiV2, type AuthPolicyContext,
 } from "../src/v2/surfaces/index.ts";
-import { Counter } from "../examples/counter-v2/Counter.tsx";
-import { Todo } from "../examples/components/Todo.tsx";
+import { Counter } from "../examples/counter-v2/Counter.ts";
+import { Todo } from "../examples/components/Todo.ts";
 
 const SECRET = "test-secret-token-do-not-echo";
 const WRONG = "wrong-token-do-not-echo";

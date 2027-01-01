@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { validate, type Schema } from "../../src/v2/schema.ts";
 import type { ActionDef } from "../../src/v2/core.ts";
-import { Counter } from "../../examples/counter-v2/Counter.tsx";
-import { Todo } from "../../examples/components/Todo.tsx";
-import { Notes } from "../../examples/components/Notes.tsx";
-import { Timer } from "../../examples/components/Timer.tsx";
+import { Counter } from "../../examples/counter-v2/Counter.ts";
+import { Todo } from "../../examples/components/Todo.ts";
+import { Notes } from "../../examples/components/Notes.ts";
+import { Timer } from "../../examples/components/Timer.ts";
 // Committed Rust artifact (sdk/examples/counter-v2/counter.wasm),
 // emitted by Vite as a static asset and fetched at boot.
 import wasmUrl from "../../examples/counter-v2/counter.wasm?url";
@@ -869,7 +869,7 @@ function InstanceDetail(props: {
         {!entry.loadWasm && !record.fallbackReason && (
           <p className="muted">wasm-unavailable: no WASM artifact registered for {entry.def.name}; ts-fallback is its only host</p>
         )}
-        {/* The component's own TSX view (VNode tree) rendered by React;
+        {/* The component view IR tree rendered by React;
             its buttons dispatch through the v2 store. */}
         <div className="vnode-view" aria-live="polite">{vnodeToReact(instance.view())}</div>
         <p className="muted">

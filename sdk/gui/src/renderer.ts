@@ -1,12 +1,12 @@
-// VNode -> real React element renderer.
+// ViewNode IR -> real React element projection.
 //
-// The v2 view returns a renderer-neutral VNode tree (sdk/src/v2/
-// jsx-runtime.ts). This is the React projection of that tree: same
-// tree the HTML renderer (renderHtml) and text renderer consume,
+// The v2 view declares a renderer-neutral ViewNode IR tree
+// (sdk/src/v2/view-ir.ts; no JSX runtime). This is the React
+// projection of that tree: same tree the HTML/text projections consume,
 // turned into React elements with live event handlers intact, so a
 // button's onClick still closes over instance.dispatch.
 import { createElement, Fragment, type CSSProperties, type ReactElement, type ReactNode } from "react";
-import type { VNode } from "../../src/v2/jsx-runtime.ts";
+import type { ViewNode } from "../../src/v2/view-ir.ts";
 
 /** Parse a style string ("--accent:#a3a3a3;color:red") into a React style object. */
 export function parseStyle(style: string): CSSProperties {
@@ -28,7 +28,7 @@ export function parseStyle(style: string): CSSProperties {
 
 const TAG = /^[a-z][a-z0-9-]*$/;
 
-/** Convert VNode props to React props. Event handlers pass through as
+/** Convert ViewNode props to React props. Event handlers pass through as
  *  functions; string handlers and javascript: URLs are dropped, never
  *  silently turned into live code. */
 export function reactProps(props: Record<string, unknown>): Record<string, unknown> {
@@ -51,7 +51,7 @@ export function reactProps(props: Record<string, unknown>): Record<string, unkno
   return out;
 }
 
-export function vnodeToReact(node: VNode | string, key?: string | number): ReactNode {
+export function vnodeToReact(node: ViewNode | string, key?: string | number): ReactNode {
   if (typeof node === "string") return node;
   const children = node.children.map((c, i) => vnodeToReact(c, i));
   if (!node.tag) return createElement(Fragment, { key }, ...children);

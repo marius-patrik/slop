@@ -16,7 +16,7 @@ import {
 } from "../src/settings.ts";
 import { validate } from "../../src/v2/schema.ts";
 import { defineComponent, s } from "../../src/v2/core.ts";
-import { Counter } from "../../examples/counter-v2/Counter.tsx";
+import { Counter } from "../../examples/counter-v2/Counter.ts";
 
 const wasmBytes = readFileSync(new URL("../../examples/counter-v2/counter.wasm", import.meta.url));
 const loadWasm = async () => wasmBytes;

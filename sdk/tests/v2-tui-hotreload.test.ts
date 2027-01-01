@@ -3,8 +3,8 @@ import { test, expect } from "bun:test";
 import { defineComponent, s, tsHost } from "../src/v2/core.ts";
 import { Registry } from "../src/v2/surfaces/registry.ts";
 import { ANSI, decodeKeys, runRawTui } from "../src/v2/surfaces/tui-raw.ts";
-import { Counter } from "../examples/counter-v2/Counter.tsx";
-import { Todo } from "../examples/components/Todo.tsx";
+import { Counter } from "../examples/counter-v2/Counter.ts";
+import { Todo } from "../examples/components/Todo.ts";
 
 test("decodeKeys: sequences collapse, garbage dropped, ctrl-c/tab named", () => {
   expect(decodeKeys("ab\x1b[A\x03\t\x1b[Z\x1b")).toEqual(["a", "b", "up", "ctrl-c", "tab", "shift-tab", "\x1b"]);

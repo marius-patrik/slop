@@ -12,9 +12,9 @@
 //    append-only event log (persistence = replay, audit = the log),
 //    many instances by id. v1: one mutable object, no notification.
 import { s, validate, toJsonSchema, type Schema, type Infer } from "./schema.ts";
-import type { VNode } from "./jsx-runtime.ts";
+import type { ViewNode } from "./view-ir.ts";
 
-export type { VNode };
+export type { ViewNode };
 
 /** Where an action argument comes from. Data, not code — projectable. */
 export type Bind =
@@ -51,7 +51,7 @@ export interface ComponentDef<P = any, Pa = any, St = any, A extends Record<stri
   state: Schema<St>;
   initial: (props: P, params: Pa) => St;
   actions: A;
-  view: (ctx: { props: P; params: Pa; state: St; dispatch: Dispatch<A> }) => VNode;
+  view: (ctx: { props: P; params: Pa; state: St; dispatch: Dispatch<A> }) => ViewNode;
   tests?: { name: string; props?: Partial<P>; steps: { action: keyof A & string; input?: unknown; expectState?: unknown }[] }[];
 }
 
@@ -160,7 +160,7 @@ export class Instance<P = any, Pa = any, St = any, A extends Record<string, Acti
     return p as Promise<any>;
   };
 
-  view(): VNode {
+  view(): ViewNode {
     return this.def.view({ props: this.props, params: this.params, state: this.state, dispatch: this.dispatch });
   }
 
