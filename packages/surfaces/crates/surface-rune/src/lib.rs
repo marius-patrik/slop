@@ -280,6 +280,10 @@ fn to_el_inh<S: Dispatch + 'static>(
             e = e.border(bw, s.border_color.or(s.color).map(rcolor).unwrap_or(RColor::WHITE));
         }
     }
+    if is_root {
+        // The surface root fills the viewport (html/body/#root).
+        e = e.w_full().h_full();
+    }
     match s.width {
         Some(Length::Px(px)) => e = e.w(px),
         Some(Length::Percent(p)) if p >= 100.0 => e = e.w_full(),

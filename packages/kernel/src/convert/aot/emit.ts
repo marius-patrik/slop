@@ -35,6 +35,9 @@ export type EmitEnv = {
   losses: Loss[];
   seenLoss: Set<string>;
   /** export * from '<source>' resolved to origin items (driver-built) */
+  /** Literal dynamic import() -> Rust expr for the module namespace
+   * promise, when the target module is in the emission set. */
+  dynamicImport?: (spec: string) => string | null;
   starReexports?: { source: string;
     names: { exported: string; path: string; local: string }[];
     ambiguous: string[] }[];
@@ -793,10 +796,17 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       return e.expr ? emitExpr(env, scope, e.expr) : "Value::Undefined";
     case "seq":
       return `{ ${e.exprs.map((x) => `let _ = ${emitExpr(env, scope, x)};`).join(" ")} ${e.exprs.length ? emitExpr(env, scope, e.exprs[e.exprs.length - 1]!) : "Value::Undefined"} }`;
-    case "import":
+    case "import": {
+      // Literal specifier into the emission set: the module is
+      // already compiled in; import() resolves its namespace.
+      const spec = e.source.k === "lit" && typeof e.source.value === "string"
+        ? e.source.value : null;
+      const ns = spec ? env.dynamicImport?.(spec) : null;
+      if (ns) return ns;
       loss(env, "T1", "aot/dynamic-import",
         "dynamic import() emitted as pending promise; module loading is a host obligation");
       return "Value::pending()";
+    }
     case "importMeta":
       return `Value::object(vec![("url".to_string(), Value::str(""))])`;
     case "unsupported":

@@ -750,6 +750,8 @@ impl Value {
             }
             Value::Str(s) => Node::text(s.clone()),
             Value::Num(n) => Node::text(fmt_num(*n)),
+            Value::Object(_) if self.get("__jsx").truthy() =>
+                jsx_to_node(self),
             other => Node::text(other.to_string_js()),
         }
     }
@@ -940,8 +942,159 @@ pub fn delete_op(obj: &Value, key: &str) -> Value {
 }
 pub fn jsx(tag: Value, attrs: Value, children: Value) -> Value {
     Value::object(vec![
+        ("__jsx".into(), Value::Bool(true)),
         ("kind".into(), tag), ("attrs".into(), attrs), ("children".into(), children),
     ])
+}
+
+/// Materialize a JSX element object ({__jsx, kind, attrs, children})
+/// into a surface Node. This is the one dynamic-component mechanism:
+/// a component value (function) is called with its props, a string
+/// tag is a host element, a host binding is a provider/fragment or
+/// embed surface. Static JSX in components emits Nodes directly;
+/// JSX built by wf1 functions and dynamic tags (<Renderer/>) land
+/// here, so both paths render identically.
+pub fn jsx_to_node(el: &Value) -> Node {
+    let tag = el.get("kind");
+    let attrs = el.get("attrs");
+    let children: Vec<Node> = el.get("children").iter_values().iter()
+        .map(|c| c.to_node_shallow()).collect();
+    let props = {
+        let p = attrs.shallow_clone();
+        p.set("children", el.get("children"));
+        p
+    };
+    let mut node = match &tag {
+        Value::Func(_) | Value::FuncMut(_) => {
+            return tag.call(&[props]).to_node_shallow();
+        }
+        Value::Str(name) => {
+            let kind = match name.as_str() {
+                "button" => Kind::Button,
+                "input" | "textarea" => Kind::Input,
+                "select" => Kind::Select,
+                "img" => Kind::Image,
+                "ul" | "ol" => Kind::List,
+                "table" => Kind::Table,
+                _ => Kind::Box,
+            };
+            let mut n = Node::new(kind);
+            n.attrs.insert("tag".to_string(), serde_json::json!(name));
+            n
+        }
+        Value::Host(name) => {
+            // Provider/context/dnd host components render their
+            // children; drag overlays are overlays; dockview is an
+            // embed surface whose onReady lifecycle fires with a
+            // panel api (below).
+            if name.contains("Dockview") {
+                dockview_ready(&attrs);
+                let mut n = Node::new(Kind::Embed);
+                n.attrs.insert("embed".to_string(),
+                    serde_json::json!("dockview"));
+                n.attrs.insert("component".to_string(),
+                    serde_json::json!(name));
+                return n;
+            }
+            let kind = if name.contains("DragOverlay") {
+                Kind::Overlay
+            } else { Kind::Fragment };
+            let mut n = Node::new(kind);
+            n.attrs.insert("component".to_string(),
+                serde_json::json!(name));
+            n
+        }
+        Value::Object(_) => {
+            // Factory values: {__react: "Fragment"} providers and
+            // callable objects render children / call through.
+            if tag.get("__react").to_string_js() == "Fragment" {
+                Node::new(Kind::Fragment)
+            } else if tag.get("__call").is_callable() {
+                return tag.call(&[props]).to_node_shallow();
+            } else {
+                Node::new(Kind::Fragment)
+            }
+        }
+        _ => Node::new(Kind::Fragment),
+    };
+    node.children = children;
+    if let Value::Object(pairs) = &attrs {
+        for (k, v) in pairs.lock().unwrap().clone() {
+            match k.as_str() {
+                "__style" => {
+                    if let Value::Object(decls) = &v {
+                        for (prop, val) in decls.lock().unwrap().clone() {
+                            node.style.extra.insert(prop,
+                                val.to_string_js());
+                        }
+                    }
+                }
+                "className" | "style" => {}
+                _ if k.starts_with("on") && v.is_callable() => {}
+                _ => {
+                    node.attrs.insert(k, v.to_json());
+                }
+            }
+        }
+    }
+    node
+}
+
+/// Dockview embed lifecycle: fire onReady once per handler with a
+/// panel api (panels/addPanel/clear/disposables). Panel components
+/// added through the api materialize as embed children on the next
+/// render via dockview_panels().
+fn dockview_ready(attrs: &Value) {
+    let on_ready = attrs.get("onReady");
+    if !on_ready.is_callable() { return; }
+    thread_local! {
+        static FIRED: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let id = match &on_ready {
+        Value::Func(f) => Arc::as_ptr(f) as *const () as usize,
+        _ => 0,
+    };
+    let first = FIRED.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.contains(&id) { false } else { f.push(id); true }
+    });
+    if !first { return; }
+    let panels = Value::array(vec![]);
+    let disposable = || Value::object(vec![
+        ("dispose".into(), Value::func(|_| Value::Undefined))]);
+    let api = Value::object(vec![
+        ("panels".into(), panels.clone()),
+        ("groups".into(), Value::array(vec![])),
+        ("activePanel".into(), Value::Null),
+        ("clear".into(), Value::func(|_| Value::Undefined)),
+        ("addPanel".into(), Value::func(|a| {
+            let opts = arg(a, 0);
+            Value::object(vec![
+                ("id".into(), opts.get("id")),
+                ("api".into(), Value::object(vec![
+                    ("setTitle".into(),
+                        Value::func(|_| Value::Undefined)),
+                    ("close".into(),
+                        Value::func(|_| Value::Undefined)),
+                ])),
+            ])
+        })),
+        ("getPanel".into(), Value::func(|_| Value::Undefined)),
+        ("removePanel".into(), Value::func(|_| Value::Undefined)),
+        ("toJSON".into(), Value::func(|_| Value::object(vec![]))),
+        ("fromJSON".into(), Value::func(|_| Value::Undefined)),
+        ("onDidLayoutChange".into(),
+            Value::func(move |_| disposable())),
+        ("onDidActivePanelChange".into(),
+            Value::func(move |_| disposable())),
+        ("onDidAddPanel".into(), Value::func(move |_| disposable())),
+        ("onDidRemovePanel".into(),
+            Value::func(move |_| disposable())),
+    ]);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        on_ready.call(&[Value::object(vec![("api".into(), api)])])
+    }));
 }
 pub fn hook(name: &str, args: &[Value]) -> Value {
     match name {

@@ -963,24 +963,38 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
       }
-      if (classified === "dynamic")
-        c.loss("T1", "wf2/dynamic-component",
-          `<${tag}> is a dynamic component value; placeholder Custom node with props/children preserved`);
-      else
-      c.loss("T1", "wf2/child-component-not-emitted",
-        knownComponents instanceof Set
-          ? `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`
-          : knownComponents.reason(mod, tag) +
-            `; placeholder Custom node with props in attrs`);
-      const kind = imp?.source.startsWith("@base-ui/")
-          && /button/i.test(tag) ? "Button" : "Custom";
-      return `{ let mut __n = Node::new(Kind::${kind}); ` +
-        `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-        `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-        `__n.children = ${childVec}; ${spreadCode}` +
-        attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
-        (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-        ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
+      // Dynamic / host / factory component value: materialize by
+      // calling the tag value with props (rt::jsx + jsx_to_node is
+      // the one mechanism: function components call through, string
+      // tags are host elements, host providers render children,
+      // embeds fire their lifecycle). A component that is neither
+      // emitted nor a callable value keeps its named loss and
+      // renders empty rather than a placeholder box.
+      if (classified !== "dynamic" && !imp)
+        c.loss("T1", "wf2/child-component-not-emitted",
+          knownComponents instanceof Set
+            ? `<${tag}> not in emitted component set; called as a component value if callable`
+            : knownComponents.reason(mod, tag) +
+              `; called as a component value if callable`);
+      const tagParts = tag.split(".");
+      let tagExpr: Expr = { k: "name", name: tagParts[0]! };
+      for (const part of tagParts.slice(1))
+        tagExpr = { k: "member", object: tagExpr, name: part };
+      const dynProps = `{ let __props = Value::obj(vec![]); ` +
+        spreadProps.map((sp) =>
+          `if let Value::Object(__m) = &(${sp}) { for (__k, __v) in ` +
+          `__m.lock().unwrap().iter() { __props.set_member(__k, __v.clone()); } } `).join("") +
+        propPairs.map((pp) => {
+          const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
+          return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
+        }).join("") + `__props }`;
+      return wrap(`{ let mut __n = crate::support::jsx(` +
+        `${emitExpr(tagExpr, c)}, ${dynProps}, ` +
+        `Value::arr(${childValueVec})).to_node_shallow(); ` +
+        `if !__n.attrs.contains_key("component") { ` +
+        `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); } ` +
+        (handlerList.length ? `__n.handlers = vec![${handlerList.join(", ")}]; ` : "") +
+        `${styleCode(e, c, "__n", remBasePx)} __n }`);
     }
 
     const decls = e.style?.decls ?? [];

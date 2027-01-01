@@ -36,10 +36,21 @@ fn main() {
         let tree = __rt_materialize(app.render());
         eprintln!("stage: effects");
         app.run_effects();
-        eprintln!("stage: second render");
-        // Effects may set state (session/layout); render once more so
-        // the snapshot is the settled shell, not first paint.
-        __rt_materialize(app.render())
+        eprintln!("stage: settle renders");
+        // Effects/async (i18n bundle registration, layout ready,
+        // lazy panels) settle asynchronously; render until the
+        // tree is stable so the snapshot is the settled shell.
+        let prev = String::new();
+        let mut tree = __rt_materialize(app.render());
+        for _ in 0..60 {
+            let cur = serde_json::to_string(&tree).unwrap_or_default();
+            if cur == prev { break; }
+            prev = cur;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.run_effects();
+            tree = __rt_materialize(app.render());
+        }
+        tree
     });
     let tree = match rendered {
         Ok(t) => t,
@@ -143,6 +154,17 @@ if (import.meta.main) { await (async () => {
       if (imp.resolved && inScope(imp.resolved) && !wf1Files.has(imp.resolved)) {
         wf1Files.add(imp.resolved); queue.push(imp.resolved);
       }
+    // Dynamic import() literals (locale bundles, lazy panels) are
+    // real dependencies: follow them into the closure or the
+    // resolved namespace has nothing to resolve to.
+    const dynSpecs = [...src.matchAll(/import\(\s*['"]([^'"]+)['"]\s*\)/g)]
+      .map((m) => m[1]!);
+    for (const spec of dynSpecs) {
+      const t = resolver(spec, f);
+      if (t.resolved && inScope(t.resolved) && !wf1Files.has(t.resolved)) {
+        wf1Files.add(t.resolved); queue.push(t.resolved);
+      }
+    }
     for (const e of module.exports)
       if (e.from) {
         const t = resolver(e.from, f);
