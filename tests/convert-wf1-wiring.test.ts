@@ -34,12 +34,15 @@ export default function greet(name: string): string { return "hello " + name; }
 import { useState } from "react";
 import greet, { shout, label, twice, total } from "./util/format";
 import { shout as shoutViaBarrel } from "./util/index";
+const LOCAL_WIDTH = 320;
+function localHelper(n: number): number { return n + LOCAL_WIDTH; }
 export function App() {
   const [n, setN] = useState(1);
   return (
     <div>
       <span>{shout(label)}</span>
       <span>{shoutViaBarrel(greet("patrik"))}</span><span>{total()}</span>
+      <span>{localHelper(1)}</span>
       <button onClick={() => setN(twice(n))}>{n}</button>
     </div>
   );
@@ -80,6 +83,7 @@ fn main() {
     assert!(s.contains("HI!"), "real wf1 shout(label): {s}");
     assert!(s.contains("HELLO PATRIK!"), "barrel + default wf1 fns: {s}");
     assert!(s.contains("42"), "cross-crate wf1 call total()->add(): {s}");
+    assert!(s.contains("321"), "module-level non-exported helper+const: {s}");
     let ids = app.handler_ids();
     assert_eq!(ids.len(), 1);
     app.dispatch(ids[0], Value::Undefined);

@@ -50,6 +50,10 @@ export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
       return { reason: `${moduleId} is not emitted by Workflow 1` };
     const exp = info.exports.get(name);
     if (!exp) {
+      // Module-level non-exported declaration referenced from a component
+      // in the same module: Workflow 1 emits it as a pub item, so it
+      // resolves directly (no export entry exists to follow).
+      if (info.declKinds.has(name)) return { moduleId, local: name };
       for (const star of info.exports.values()) {
         if (!star.from || star.local !== "*") continue;
         const target = fromTarget(info, star.from, star.fromResolved);
