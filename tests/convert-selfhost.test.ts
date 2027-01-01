@@ -1,7 +1,7 @@
 // Self-hosting proof slice: slop converts a real subsystem of itself
 // (src/schema-hash.ts, the schema-hash/version-handshake module) to Rust,
 // cargo-checks it, and runs it differentially against the TS original.
-// See .agents/SELFHOST.md for the full self-conversion measurement.
+// See .agents/PRD.md §16 for the full self-conversion measurement.
 import { describe, expect, test } from "bun:test";
 import { execSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";

@@ -48,6 +48,11 @@
 - All markdown lives in `.agents/`. `docs/` holds data only
   (snapshots, trees, fixtures). Do not create new markdown elsewhere;
   fold definitions into PRD.md.
+- Freely rewrite EXISTING files; do not add new files (Patrik
+  2027-01-01). New content goes into existing canonical files
+  (PRD/PLAN/TODO/GOAL/AGENTS/PROGRAM/VISION for markdown). New code
+  files only when a genuinely new module is unavoidable and named in
+  the PRD layout; prefer rewriting/extending existing modules.
 - Every governing file carries a head explaining itself: purpose,
   owner, edit rules.
 - Secrets never read, copied, printed or committed; existence only.

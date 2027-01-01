@@ -401,12 +401,126 @@ toolchain = skipped and named. Examples: `examples/add.py`/`add.ts`,
 | Surface projections | Real: Rune + ratatui same tree; registry -> axum/clap/MCP |
 | Eject / incremental | CLI modules built; depth partially verified |
 | Whole-app conversion | Proven proof workload (§8 status) |
-| Rust/Blood targets | Rust subset preset + conversion emission; Blood preset in prep |
-| Self-hosting | Prep: slop rewriting slop into Rust |
+| Rust/Blood targets | Preset engine + Rust/Blood presets as data; fixture Rust->IR->Blood check/test green (§15) |
+| Self-hosting | Measured: self-conversion 472 losses / 3,134 functions, proof slice green (§16) |
 
 Not verified: full test suite on every change (subsets named per
 change), eject/incremental depth, stitch runner, SDK beyond spike,
 pixel-identical shell, whole components crate compile.
+
+## 15. Rust frontend, preset engine, Blood target
+
+Rust is a source language into the one canonical IR (`slop.convert/1`,
+`src/convert/ir.ts`); every target language is a declarative preset
+interpreted by one generic engine. No bespoke per-language emitters.
+
+- `crates/slop-rust-frontend` — syn-based Rust parser lowering to IR
+  JSON (full-fidelity typed AST with spans; tree-sitter-rust rejected:
+  C grammar build, CST). `src/convert/rust-frontend.ts` typed wrapper
+  (`lowerRustFiles`).
+- `src/convert/preset/preset.ts` — `LanguagePreset`: syntax parameters,
+  templates, type/name/derive/operator maps, unsupported constructs
+  with reasons. This is the shape LSP bootstrap derives into;
+  diagnostics from the target toolchain are the verification oracle.
+- `src/convert/preset/engine.ts` — the one generic emitter; constructs
+  a preset cannot express become named losses (`preset/*`).
+- `src/convert/preset/presets/{rust,blood}.ts` — pure data; adding a
+  language = a preset object in `preset/index.ts`.
+- IR extensions for Rust, defined once in `ir.ts`: `match`, `ref`,
+  `deref`, `propagate`, `tuple`, `structLit`, `range`, `cast`, `block`,
+  `macro`; `structDecl`, `enumDecl`, `traitDecl`, `implDecl`,
+  `typeAlias`, `constDecl`; variant/tuple/or/range/literal patterns;
+  ownership (`borrow`/`mut`/`move`) on params; generics and effects
+  (`needs`/`fails`).
+- Named losses, never silent: `rust/lifetime` (erased, targets
+  re-derive), `rust/macro` (tokens; Rust emits verbatim, Blood names
+  the loss), `rust/let-else`, `rust/array-repeat`, `rust/mod-file`,
+  `rust/pattern`, `rust/expr`, `rust/item` (T2).
+- Boundary: `src/convert/aot/` is semantic lowering (dynamic `Value`)
+  for untyped TS, not surface-syntax emission. Unifying = AOT emitter
+  becomes Rust preset + named semantic-lowering layer. Future work,
+  named so the two are not mistaken for one definition.
+
+Blood (anomalyco/blood) is a preset, not a bespoke emitter. Toolchain
+pin: Blood 0.0.30 (`#b47e811c`), linux-x86_64; install script inspected
+before running (SHA-256 fail-closed), archive verified against
+`SHA256SUMS.txt` before extraction; syntax from bundled guide/skill,
+verified by probing `blood check`.
+
+Rust -> Blood mapping (preset data): `a::b::C` -> `a.b.C`;
+`let mut x` -> `let x`; `&T` param -> `T`, `&mut T` -> `mut x: T`,
+`T` -> `move x: T`; `&self`/`&mut self` -> `self_: T`/`mut self_: T`
+(`self` is a keyword); inherent impl -> `pub fn T.m(self_: T, ...)`;
+`impl Trait for T` unchanged (verified 0.0.30); `String`/`&str` ->
+`str`; `usize`/`isize`/`char` -> `u64`/`i64`/`u32`;
+`HashMap`/`HashSet` -> `Map`/`Set`; `Some(x)`/`None` ->
+`Option.Some(x)`/`Option.None`; derive Clone/Copy/Debug/PartialEq ->
+`@derive(Copy, Show, Eq)`; `x as u64` -> `x.to_u64()`; lifetimes
+erased (`rust/lifetime`), macros `preset/macro`, `dyn Trait`
+`preset/dyn-trait`, `use` `preset/use` (qualify paths). Effects:
+Blood `needs {}` / `fails {}`; deriving from Rust `Result`/host calls
+is future work, named.
+
+Proof (2027-01-01, Blood 0.0.30): fixture
+`tests/fixtures/rust-blood/shapes.rs` (struct, enum data, trait,
+inherent + trait impl, match, borrow, `Option`): Rust -> IR zero
+losses -> Blood passes `blood check` + `blood test` (1 passed);
+Rust -> IR -> Rust compiles and runs, identical assertions.
+`tests/convert-rust-blood.test.ts` reproduces both; Blood leg skips
+with named warning when toolchain absent. Real converted module
+lowers zero-loss and emits Blood; does not yet `blood check` —
+`Value`/`rt` runtime port to Blood (or typed emission) is the gate
+for whole-app Blood, named.
+
+Corpus readiness (converted DockFlow Rust functions tree,
+`scripts/corpus-rust.ts`, 2027-01-01): 17,358 files, 83.2% zero T2
+(14,442 files), 16,599,795 expressions handled; unhandled ranked
+`rust/macro` 104,231, `rust/expr` 8,762, `rust/lifetime` in 5,738
+files; 118,731 loss occurrences. Order: macro expansion, runtime
+port/typed emission, effects derivation, `use`-path qualification,
+per-module `blood check` as oracle.
+
+## 16. Self-hosting (slop rewrites slop)
+
+Inventory (2027-01-01, main `7aa5c80`): 492 tracked files, ~300k
+lines incl. docs/data. `src/langs` 48 files / 135,008 LOC (data
+tables); `src/convert` 57 / 22,498; translator core ~30 / 26,887;
+`sdk` 111 / ~20,900; `runtime`+`surfaces` Rust 23 / 8,089; tests
+~110 / ~24,000. TypeScript 307 files / 222,073 LOC, TSX 11 / 2,477,
+Rust 42 / 18,147. Only runtime dependency `oxc-parser`. Host surface
+used: `node:fs` (30 files), `node:path` (23), crypto/os/fs-promises/
+readline/child_process/events/url; Bun APIs `Bun.spawn` (8),
+`Bun.serve` (5), stdin/file/which; `process.*`. Hard parts:
+`Bun.spawn`/`Bun.serve`, `oxc-parser` becoming a direct Rust crate
+dependency, size of `src/langs` tables.
+
+Self-conversion measured (2027-01-01): slop converted a read-only
+snapshot of itself, exit 2, 196 s, 79 MB output, 406 `.rs` files;
+315 files / 224,989 lines in, 321 modules, 3,134 functions, 18
+components; **472 losses (467 T1, 5 T2)**. Cargo check: converted
+docs/examples/sdk bins clean; scripts and `src` part bins (21 MB
+converted `src/langs` tables) timed out 240 s/bin under load, zero
+error lines — whole converted slop cargo check not verified.
+
+Gap list ranked: `aot/regex` 123, `aot/unresolved-name` 96,
+`convert/class` 49, unknown Tailwind classes 83, `aot/super` 18,
+host-import 15, accessor 15, switch-continue 12, dynamic-import 14,
+for-await/generator 7, tagged-template 5, parse-error 4.
+Proof slice: `tests/convert-selfhost.test.ts` converts real
+`src/schema-hash.ts` to Rust, cargo-runs it, `canonicalJson`/
+`semanticHash`/`artifactHash` byte-identical to TS original — the
+differential pattern every subsystem must pass before replacement.
+
+Fixpoint plan (sequencing in PLAN item 7): stage 0 TS slop converts
+slop snapshot; stage 1 converted Rust slop, same CLI, byte-identical
+corpus outputs; stage 2 stage 1 converts same snapshot again,
+fixpoint = byte-identical output. Prerequisites in order: host
+bindings for `Bun.spawn`/`Bun.serve`/readline/streaming; oxc as
+crate; loss classes closed (regex + unresolved-name first, 219/472);
+data-table emission as static data; CLI parity (argv, exit codes
+0/2/1, JSON summary byte-identical); differential corpus gate, no
+test deleted to pass. Stage-1 Rust slop is exactly the Rust->Blood
+workload; no separate mechanism.
 
 ## Appendix A. Taxonomy registry (455 formats)
 

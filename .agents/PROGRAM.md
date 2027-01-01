@@ -41,6 +41,10 @@ never silent.
 - Agents are free to make and improve skills as they want; skills live
   in `.agents/skills/` and are freely created, improved and rewritten
   by the agents.
+- Agents freely rewrite existing files; they do not add new files.
+  New content goes into existing canonical files. New code files only
+  when a genuinely new module is unavoidable and named in the PRD
+  layout; prefer rewriting/extending existing modules.
 - Define once, canonically; everything derives, including copies. A
   hand-maintained parallel is a second definition and the design is
   wrong. Do not compensate; fix the root.
