@@ -4,7 +4,7 @@
 // JSON (schema "slop.rune/1") so other emitters can consume the same tree
 // later without re-parsing TSX. Nothing here is a shell, a renderer, or a
 // parity claim: unsupported constructs are named T2 refusals in the loss
-// report (see docs/TSX-RUNE.md for the exact subset).
+// report (see .agents/PRD.md §5 for the exact subset).
 
 export type RuneType =
   | { kind: "number" } | { kind: "string" } | { kind: "boolean" }

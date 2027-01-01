@@ -776,7 +776,7 @@ pub fn on_mouse(
 /// sidebar + editor area with a Monaco embed, status bar. Shared by the
 /// snapshot test and the snapshot example so evidence cannot drift.
 pub fn dockflow_like_tree() -> Node {
-    serde_json::from_str(include_str!("../fixtures/dockflow-like.json"))
+    serde_json::from_str(include_str!("../fixtures/app-shell.json"))
         .expect("fixture parses")
 }
 

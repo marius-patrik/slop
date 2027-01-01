@@ -1,0 +1,871 @@
+# PRD — slop
+
+> **Head — what this file is.** PRD.md is the normative specification
+> of slop. The entire system has to be fully reconstructable from this
+> PRD, and the repo contents have to match that PRD exactly. Owner:
+> the agents. Edit rules: owned entirely by the agents, freely
+> rewritten in any way at any point to improve the app, following
+> VISION.md (which can only be edited with human instruction; Rommie
+> holds Patrik's free-reign grant of 2027-01-01 until revoked).
+> Root symlink: `PRD.md`. All other markdown in the repo was merged
+> into this file and then scrapped and rewritten from scratch
+> (2027-01-01); git history retains the originals. Data files
+> (snapshots, trees, fixtures) stay as data and are referenced here.
+>
+> Governing principles (Patrik, 2027-01-01): the entire system has to
+> be fully reconstructable from the PRD and the repo contents have to
+> match that PRD exactly; the codebase should be as efficient as
+> possible, it is entirely owned by the agents and should be rewritten
+> freely to make it more DRY, run better, or contain less lines as
+> long as there is no deviation from the PRD and no functionality is
+> lost; the PRD should be freely rewritten to improve the app
+> following VISION.md. TODO, GOAL, PRD, PLAN and AGENTS are owned
+> entirely by the agents and freely rewritten at any point. Stop using
+> PRs for slop; merge freely. Agents are free to make and improve
+> skills as they want (`.agents/skills/`).
+
+## 1. What slop is
+
+slop is a verified, polyglot, declare-once meta-framework: a universal
+transpiler and stitching system (VISION.md). A package is typed
+definitions — components, functions, schemas, state, workflows —
+written in whatever language fits each definition. slop:
+
+1. **Stitches** definitions across languages into one running system,
+   with declared ABI/ownership/error/effect contracts at every seam.
+2. **Transforms** definitions between languages and surfaces through
+   shared intermediate representations — any language to anything,
+   including non-existing languages. A language is data (a preset),
+   bootstrapped from its LSP, not toolchain code.
+3. **Projects** one package to every surface: native GUI, web GUI,
+   TUI, CLI, HTTP API, DB, MCP, workers, webhooks. Declare once;
+   surfaces are projections of one registry.
+4. **Proves** every transform: T0 exact / T1 bridged+reported /
+   T2 refused. Semantic loss is declared, never silent.
+5. **Ejects** any package to a standalone project with no slop runtime.
+6. **Self-hosts**: slop rewrites itself into its targets (Rust, Blood)
+   under the same proof bar.
+
+Non-goals: being a single-language framework; silent best-effort
+translation; hand-maintained parallel surface definitions; lock-in.
+
+## 2. Repository layout (normative)
+
+```
+.agents/            governing documents + skills (only markdown in repo)
+  VISION.md PRD.md PROGRAM.md AGENTS.md GOAL.md PLAN.md TODO.md
+  skills/<name>/SKILL.md
+README.md -> .agents/PRD.md        CONTRIBUTING.md -> .agents/VISION.md
+SECURITY.md -> .agents/AGENTS.md       CODE_OF_CONDUCT.md -> .agents/PROGRAM.md
+TODO.md GOAL.md PLAN.md -> .agents/<same name>  (no duplicate root
+                   symlinks for files with a different root name)
+LICENSE             AGPL-3.0
+package.json        name slop, bin slop -> src/cli.ts, type module,
+                    scripts cli/test/typecheck, sole dependency
+                    oxc-parser ^0.165.1
+bun.lock tsconfig.json .gitignore
+src/                Bun + TypeScript kernel
+  core/             generic core facade + architecture map as data
+  langs/            language presets (44 files)
+  convert/          proof workload: whole-app TS/TSX -> Rust conversion
+  tsx-rune/         proof workload: drop-in TSX -> Rune/Rust subset
+  *.ts              kernel modules (enumerated in §5)
+surfaces/           Rust workspace: surface-node, surface-rune, surface-tui
+runtime/            Rust workspace: slop-runtime IR interpreter (verification)
+sdk/                declare-once SDK spike + examples + gui
+tests/              bun test evidence suite (111 files)
+examples/           add.py/add.ts, tsx-rune Counter.tsx/.rs
+scripts/            corpus-report.ts, toolchains.ts
+docs/               DATA ONLY: convert-snapshots/ (png/json/txt/mjs),
+                    convert-trees/ (commands.txt, files.txt),
+                    substrate fixture corpus json, toolchains workflow yml
+```
+
+Architecture rule: **core ← presets/projections ← workloads**. Core
+never imports a workload; tests enforce it
+(`tests/vision-architecture.test.ts`). Generic mechanisms stay
+language-agnostic; language knowledge lives in presets; app-specific
+knowledge lives in host bindings and fixtures, never in core.
+`src/core/architecture.ts` is the architecture map as data and must
+enumerate real paths.
+
+## 3. Loss tiers and honesty contract
+
+Every transform result carries losses. Three tiers, no fourth:
+
+- **T0 exact** — semantics preserved.
+- **T1 bridged+reported** — semantics bridged by a named mechanism
+  (runtime helper, lowering, host binding); the loss record names
+  construct, location and bridge.
+- **T2 refused** — not transformed; refusal names the construct and
+  what building support would take. Never emit wrong code instead.
+
+A loss record is `{tier, construct, file?, line?, message}`.
+`src/loss.ts` defines `Losses`/`Refusal`; `src/loss-algebra.ts`
+merges, composes, explains and budgets loss reports (CLI `loss`).
+Verification tiers V0..V4 (`src/verify-tiers.ts`) grade evidence;
+stub tiers never pass. Missing toolchains are skipped and named,
+never passed. Bool printing canonicalises to `true`/`false` across
+presets. Unsupported constructs refuse T2 per-preset; subset
+translators are honest subsets, not full compilers.
+
+## 4. Intermediate representations
+
+There are currently two IRs; merging them into one canonical
+definition is roadmap item 1 (PLAN.md). Until then both are normative
+as specified here, and neither may grow a parallel sibling.
+
+### 4.1 Translator IR (`src/ir.ts`)
+
+Language-neutral decl/expr/stmt IR for preset translation: modules of
+declarations (functions, classes, interfaces), statements and
+expressions including class/try/throw/new/generics, async/await,
+imports (aliases/namespace), canonical string/collection methods
+(upper/lower/trim/split/join/contains/append…). Presets lift source
+to IR and emit target from IR: 2N adapters, never N² pairs. Presets
+without native support get a reported lowering (class -> struct +
+functions T1, try/throw T2) instead of crashing or dropping.
+
+Sibling IRs for non-code formats: Doc IR (`src/doc-ir.ts`, markup/
+data/style node trees) and Template IR (`src/template-ir.ts`,
+templates/components). Query, schema, config, build, shell, proof,
+hardware, diagram, regex, grammar, music and esoteric formats are
+taxonomy-registered with subset presets (§6).
+
+### 4.2 Convert IR (`slop.convert/1`, `src/convert/ir.ts`)
+
+JSON bundle schema for whole-app conversion. Single definition of the
+tag set in `src/convert/ir.ts`; Rust runtime mirrors it
+(`runtime/crates/slop-runtime/src/ir.rs`). Changing a tag means
+changing that one definition and regenerating mirrors.
+
+- `modules[]`: id (path), imports[{name, from, kind}], exports[], body[]
+- `components[]`: id, module, name, props[], hooks[], render tree
+- `functions[]`: id, module, name, params[], body[], async, generator
+- `procedures[]`: id (router path), kind query|mutation, input schema
+  (from Zod), auth, body function id
+- `styles`: resolved style declarations per node (Tailwind + inline +
+  theme tokens); class strings are not the source of truth
+- `losses[]`: {tier, construct, file, line, message}
+
+Expression/statement nodes are tagged objects `{k: "...", ...}`.
+
+## 5. Kernel modules (`src/`)
+
+Bun + TypeScript. Library entry `src/index.ts` re-exports every module;
+name collisions are aliased there (`Diagnostic` = file-api,
+`PresetDiagnostic`; `ImportRef` = incremental, `EjectImportRef`).
+CLI entry `src/cli.ts`; `bun src/cli.ts --help` is normative.
+
+| Module | Responsibility |
+|---|---|
+| `core/architecture.ts`, `core/index.ts` | architecture map as data; core facade |
+| `ir.ts` | translator IR (§4.1) |
+| `doc-ir.ts`, `template-ir.ts` | markup/data and template IRs |
+| `loss.ts`, `loss-algebra.ts` | loss tiers, refusal, report algebra |
+| `preset.ts` | preset definition (`definePreset`), registry lookup |
+| `spec.ts` | spec-driven presets: language as data (`presetFromSpec`) |
+| `preset-registry.ts` | preset-registry packages for built-in presets |
+| `taxonomy.ts` | 455-format registry (§6, appendix A) |
+| `frameworks.ts`, `frameworks-data.ts` | 498 framework presets, 4,552 derived pair mappings from 64 category concept tables; unmapped names verbatim, reported T1 |
+| `translate.ts`, `parse.ts`, `emit.ts` | lift/emit pipeline |
+| `project.ts`, `github.ts`, `zip.ts`, `file-api.ts` | file/folder/zip/GitHub-repo translation, single-file API with diagnostics |
+| `verify.ts`, `verify-tiers.ts`, `corpus.ts` | compile-verify + differential corpus; V0..V4 evidence tiers |
+| `stitch.ts` | stitch planner: five seams, seam matrix, glue stubs, manifest |
+| `lsp-bootstrap.ts` | LSP harvest -> draft preset package, proposals unconfirmed |
+| `lsp-client.ts` | real LSP client (stdio JSON-RPC), diagnostics oracle |
+| `preset-definition.ts`, `preset-definitions.ts` | declarative language definition (preset as data) + Rust/Blood/TS definitions |
+| `eject.ts` | standalone project emission + `--check` |
+| `params.ts` | dead-parameter report |
+| `schema-hash.ts` | schema hashing, never silent drift |
+| `incremental.ts` | incremental translation with cache |
+| `langs/*.ts` (44 files) | language presets (§6) |
+| `tsx-rune/` | drop-in TSX -> Rune IR / self-contained Rust subset |
+| `convert/` | whole-app conversion proof workload (§8) |
+
+## 6. Presets, taxonomy, frameworks
+
+**455 presets any-to-any via IR** (453 hand + Kotlin/Swift spec-driven)
+across code, markup/data/style (Doc IR), templates/components
+(Template IR), query, schema, config, build, shell, proof, hardware,
+diagram, regex, grammar, music and esoteric machine-model subsets.
+Deep subsets lift+emit classes/OOP, async/await, generics, exceptions,
+imports and canonical string/collection methods for TS/Python/Rust/
+Go/Java/C#/PHP/Ruby/Kotlin/Swift. Honest limit: subset translators,
+not full compilers.
+
+**Taxonomy**: 455 formats known by name (`list --all`), appendix A.
+Status per entry: `implemented` (hand preset), `spec` (spec-driven,
+exactly Kotlin/Swift), `registered` (known, named, categorized, not
+translatable — refusal names what building the preset takes; never
+fake-translated). 0 registered-but-unimplemented in the current
+registry: every known format has a subset preset. Extensions are
+claims, not ownership; shared extensions (.m, .pl, .h, .v…) are
+reported as conflicts, never silently resolved.
+
+**Adding a language** — two paths, semantics block mandatory (all
+seven fields, no defaults):
+1. Spec preset (C-like languages, data only, ~15 lines).
+2. Hand preset with `definePreset`: lift parser for a named subset,
+   emit from IR, T1 bridges + T2 refusals, round-trip/cross tests,
+   one import line in `src/langs/index.ts`.
+Target path (implemented 2027-01-01): declarative definition +
+LSP harvest. A language definition (`preset-definition.ts`, schema
+`slop.language-definition/1`: identity incl. LSP command+pin,
+syntax.nodeMap, semantics, types, effects, idioms.templates, seams,
+named hooks) derives registry package, mappings, template emission
+(missing template/slot = named refusal), and coverage/gap report.
+`lsp-client.ts` speaks real LSP over stdio; harvest
+(`lsp-bootstrap.ts`) proposes mappings from symbols, semantic
+tokens, completion, hover, signature help, diagnostics vocabulary,
+and definition/references identity — unconfirmed, provenance-tagged,
+never auto-trusted; semantics are never harvested, always authored.
+Emitted code is verified by opening it in the target language's own
+server (`checkWithLsp` diagnostics oracle; pull-model diagnostics
+supported). Live proof `scripts/lsp-bootstrap-proof.ts`: Rust via
+rust-analyzer 1.101.0 — 10 capabilities, 29 proposals, oracle clean
+0 / broken syntax-error; Blood 0.0.30 (`blood lsp`) — 3 capabilities
+(documentSymbol/hover/definition only upstream), 7 proposals, oracle
+clean 0 / broken unbound_name. Hand definitions: 159 lines data-only
+for Rust+Blood+TypeScript vs 2,168-line hand Rust preset. Deviations
+from design §7A.1: semantics is the machine-checked 7-field block
+(extras as uninterpreted `semanticsExtra`), single `extends` +
+mixins, `{slot}` templates, TS data not `.df`. Retrofit boundary:
+convert frontend / AOT emitter stay hand code (named hooks); their
+tables are projected as definitions, not yet derived from them.
+Not done: TS live harvest, Blood signature-file parsing, preset ->
+generated LSP server, definition -> executable preset without spec
+bridge. Non-existing languages: definition + semantics, P0, no
+server to harvest yet.
+Frameworks/libraries: concept-table entries; pair mappings derive.
+
+**Frameworks**: 498 presets, 4,552 ordered pair mappings derived from
+64 category concept tables (incl. graphql/dbdriver/mocking/di/rpc/
+serialization/compression/decimal) with alias rename maps.
+
+## 7. CLI and API
+
+`bun src/cli.ts --help` is normative. Subcommands: `translate` (file /
+folder / .zip / GitHub repo), `framework`, `verify`, `corpus`,
+`list [--all]`, `presets [ref]`, `lsp-bootstrap <harvest.json>`,
+`stitch <app.json>|--capabilities`, `loss <report.json...>`,
+`verify-tiers`, `eject <dir> --out <dir>` / `eject --check <dir>`,
+`params <manifest.json> --src <dir>`, `schema-hash <value.json>`,
+`incremental --to <lang> <dir> --out <dir> [--cache <file>]`,
+`file --to <lang> <file>`, `tsx-rune <file.tsx> [--out <file.rs>]
+[--ir]`, `convert <app> --out <dir> [--force] [--json] [--dry-run]`.
+Exit codes: 0 ok · 1 usage/IO · 2 refused/invalid/dead/mismatch ·
+verify 3 failed / 4 skipped-or-incomplete. Library API is
+`src/index.ts`. Scripts: `scripts/corpus-report.ts`,
+`scripts/toolchains.ts` (toolchain specs for every preset; verify
+uses strongest available checker, mode reported honestly).
+
+## 8. Proof workload: whole-app conversion (`src/convert/`)
+
+Proof of the vision, not the product. One re-runnable command converts
+a whole TS/TSX app to the Rust stack; input repo is read-only and
+verified untouched (`git status` clean before/after); no
+hand-maintained fork; no generated TypeScript app; no embedded JS
+engine; existing TSX/TS stays as written, same look and behaviour is
+the target, verified never asserted.
+
+**Two workflows, one primitive.** The primitive is shared lowering:
+TS/TSX -> canonical IR -> Rust emission.
+- Workflow 1: all TS functions become Rust source; output tree is
+  Rust functions (.rs) with TSX components (.tsx unchanged).
+- Workflow 2: TSX components compile against those Rust functions to
+  full Rust; no TS remains in the shipped app.
+The IR interpreter (`runtime/`) is a verification tool (differential
+semantics), not the shipped product. AOT Rust emission is required.
+
+**Layout.** Converted `.rs` replaces `.ts` in place (`foo.ts` ->
+`foo.rs` same directory, `.tsx` unchanged beside it, one tree).
+Generated support (crate facades, bin crates, registry, host
+bindings, init tables) lives only under `__slop/` in the output tree;
+root `Cargo.toml` is the converted app manifest (`lib` at
+`__slop/lib.rs`). Bin crates under `__slop/crates/` declare in-place
+modules flat with `#[path]` and re-export at canonical
+`crate::<path>`; partitioning caps bins by module count and source
+bytes so rustc fits memory. Stem collision (`foo.ts` + `foo.tsx`)
+emits `<stem>.<ext>.rs` beside it, named `aot/inplace-collision`.
+
+**One registry.** Rust functions register once (name, input/output
+schema, auth, effects, description). axum API, clap CLI and MCP tools
+are derived projections; hand-maintained parallels are defects. CLI is
+table-driven: registry as interned data + one generic builder, real
+help from doc comments/schemas, `--json`/`--stdin`, `--output
+table|json`, `--remote`, idempotency keys on mutations, completions,
+exit codes by error kind. Same components compile to Rune GUI and
+ratatui TUI from the one primitive, per-surface losses named.
+
+**Frontend** (`convert/frontend/`): oxc-parser 0.165.1 behind one
+adapter; lowers modules/components/hooks/effects/handlers/styles,
+resolves imports incl. barrels/re-exports/defaults; Tailwind subset +
+theme-token resolution to style declarations; rem base derived from
+the app, never hardcoded. **Emission** (`convert/aot/`,
+`convert/aot-components/`): one canonical dynamic `Value` semantics
+(`aot/value.rs`), shared expr/stmt emitter, typed wrappers where
+annotations are simple, closures with captured environments, classes,
+async promise state machine, real regex with JS->Rust translation,
+module-init table, host bindings as one canonical registry
+(`convert/host.ts`: provided = real semantics, partial = named
+remainder, missing = named stub; icons carry real SVG path data
+extracted at conversion time). **Server** (`convert/server/`):
+procedure extraction (router walk, Zod -> JSON Schema with inexact
+parts named), registry data generation, axum/clap/MCP derivation.
+**Driver** (`convert/driver/`): scan, safety refusals (output inside
+or containing input, foreign non-empty dir), deterministic output
+(sorted, no timestamps/abs paths, byte-identical re-runs), loss
+report, self-verification, input-untouched proof.
+
+**Fidelity bar.** Rune UI identical to React UI (layout, colours,
+spacing, typography, borders, states), proven by screenshot +
+element-tree diff on same screen/data; differences are defects or
+named losses with counts. Ratatui as close as terminal cells allow
+(structure, proportions, truecolor, borders, focus order, keyboard);
+quantisation named per-surface.
+
+**Status (2027-01-01).** Whole DockFlow converted read-only in one
+command: 17,361 files, 3,238 components, 3,297 procedures, 9,592
+named losses (T1 9,552 / T2 40), deterministic re-run byte-identical,
+all 35 function bins + root facade cargo-check clean. Data:
+`docs/convert-trees/{files,commands}.txt`,
+`docs/convert-snapshots/` (React/Rune/TUI snapshots, pixel diff
+PanelLoading 95.50% exact / 97.65% within 8/255, rest-vs-hover,
+pre-type-scale-fix). Not verified: identical-to-React shell,
+whole components crate compile (OOM in 6 GB VM, chunk evidence only),
+clap dispatch against live server. Remaining top losses: style-value,
+dynamic-class, host-import (drizzle execution, sharp, motion
+playback, embeds), host-binding, wf2 async suspension.
+
+## 9. Surfaces (`surfaces/`, Rust workspace)
+
+One canonical surface-node tree (`surface-node`: kinds, style,
+variants, motion specs, resolve cascade base < breakpoint/container <
+dark < data/aria < state, descendant layers, named dropped layers).
+`surface-rune` is the only crate depending on Rune (pinned rev);
+headless snapshot + tree JSON. `surface-tui` renders the same tree in
+ratatui (flex, borders, truecolor, focus order, keyboard/mouse
+dispatch; px->cells quantisation named). Style mapping is defined in
+code (`surface-node` Style + resolve); losses emitted per surface.
+Snapshots: `surfaces/snapshots/`.
+
+## 10. Runtime (`runtime/`, Rust workspace)
+
+`slop-runtime`: IR interpreter for verification — dynamic values,
+lexical environments, component instances keyed by tree path + hook
+index, effects scheduler, dispatch, query cache, virtual timers, host
+trait. Deps serde/serde_json only. Known limits named in code (async
+suspension, RegExp subset, instanceof, Date). Not the shipped product.
+
+## 11. SDK (`sdk/`)
+
+Declare-once spike: one definition (Counter) projected to five
+surfaces; `.df` parameters with dead-parameter rule; tests at
+definition; Rust functions; examples counter/counter-v2/todo-v2/
+components with generated Rust crates; `sdk/gui/` host/renderer.
+Honest limit: spike, not a usable SDK yet (PLAN 5).
+
+## 12. Stitching, eject, incremental, params
+
+Stitch planner (`src/stitch.ts`): five seams, capability matrix, seam
+plan, glue stubs, manifest; boundary types carry loss tiers; refusal
+when a seam cannot be honoured; runner not yet proven. Eject emits
+standalone project (package.json, README, run.sh, manifest) with
+`--check`. Incremental translation caches per-file results. Params
+reports dead parameters. Schema-hash prevents silent drift.
+
+## 13. Verification and tests
+
+`bun test` (111 test files) is the evidence suite: translator pairs,
+taxonomy registry exactness (appendix A), frameworks, corpus,
+convert frontend/driver/aot/wf2/host/semantics/clap/giant-compile,
+vision architecture boundaries. Cargo tests: `runtime/`,
+`surfaces/` crates. Compile-verify + differential corpus (`verify`):
+strongest available toolchain checker wins, mode reported; missing
+toolchain = skipped and named. Examples: `examples/add.py`/`add.ts`,
+`examples/tsx-rune/Counter.tsx` -> `Counter.rs`.
+
+## 14. Status and audit (2027-01-01)
+
+| Vision element | Reality |
+|---|---|
+| Canonical IR, 2N adapters | Exists, but two IRs (§4); merge is PLAN 1 |
+| Language = preset (data) | 455 presets, mostly hand-written; spec data presets exist |
+| LSP bootstrap | Prototype harvest -> draft; not default path |
+| Non-existing languages | Possible via spec preset; no shipped example |
+| Markup/data/style | Built: Doc IR, taxonomy 455 formats |
+| Framework pairs | Built: 498 presets, 4,552 mappings, alias-level |
+| Stitching | Planner + glue/manifest; runner not proven |
+| Declare-once SDK | Spike: Counter, five surfaces |
+| Surface projections | Real: Rune + ratatui same tree; registry -> axum/clap/MCP |
+| Eject / incremental | CLI modules built; depth partially verified |
+| Whole-app conversion | Proven proof workload (§8 status) |
+| Rust/Blood targets | Rust subset preset + conversion emission; Blood preset in prep |
+| Self-hosting | Prep: slop rewriting slop into Rust |
+
+Not verified: full test suite on every change (subsets named per
+change), eject/incremental depth, stitch runner, SDK beyond spike,
+pixel-identical shell, whole components crate compile.
+
+## Appendix A. Taxonomy registry (455 formats)
+
+Generated from `src/taxonomy.ts`; test enforces exact coverage.
+
+| id | name | category | status |
+|---|---|---|---|
+| typescript | TypeScript | language | implemented |
+| javascript | JavaScript | language | implemented |
+| python | Python | language | implemented |
+| rust | Rust | language | implemented |
+| go | Go | language | implemented |
+| java | Java | language | implemented |
+| csharp | C# | language | implemented |
+| php | PHP | language | implemented |
+| ruby | Ruby | language | implemented |
+| haskell | Haskell | language | implemented |
+| elixir | Elixir | language | implemented |
+| lua | Lua | language | implemented |
+| sql | SQL | query | implemented |
+| c | C | language | implemented |
+| cpp | C++ | language | implemented |
+| zig | Zig | language | implemented |
+| dart | Dart | language | implemented |
+| scala | Scala | language | implemented |
+| kotlin | Kotlin | language | spec |
+| swift | Swift | language | spec |
+| r | R | language | implemented |
+| perl | Perl | language | implemented |
+| julia | Julia | language | implemented |
+| ocaml | OCaml | language | implemented |
+| matlab | MATLAB | language | implemented |
+| wolfram | Wolfram Language | language | implemented |
+| prolog | Prolog | language | implemented |
+| smalltalk | Smalltalk | language | implemented |
+| apl | APL | language | implemented |
+| graphql | GraphQL | schema | implemented |
+| protobuf | Protocol Buffers | schema | implemented |
+| thrift | Apache Thrift | schema | implemented |
+| arm64 | ARM64 Assembly | hardware | implemented |
+| riscv | RISC-V Assembly | hardware | implemented |
+| x86-64 | x86-64 Assembly | hardware | implemented |
+| rescript | ReScript | language | implemented |
+| abap | ABAP | language | implemented |
+| actionscript | ActionScript | language | implemented |
+| ada | Ada | language | implemented |
+| algol | ALGOL | language | implemented |
+| angelscript | AngelScript | language | implemented |
+| apex | Apex | language | implemented |
+| applescript | AppleScript | language | implemented |
+| assembly | Assembly | language | implemented |
+| ats | ATS | language | implemented |
+| austral | Austral | language | implemented |
+| ballerina | Ballerina | language | implemented |
+| basic | BASIC | language | implemented |
+| bend | Bend | language | implemented |
+| bqn | BQN | language | implemented |
+| c3 | C3 | language | implemented |
+| carbon | Carbon | language | implemented |
+| carp | Carp | language | implemented |
+| ceylon | Ceylon | language | implemented |
+| chapel | Chapel | language | implemented |
+| clarion | Clarion | language | implemented |
+| clojure | Clojure | language | implemented |
+| clojurescript | ClojureScript | language | implemented |
+| cobol | COBOL | language | implemented |
+| coffeescript | CoffeeScript | language | implemented |
+| common-lisp | Common Lisp | language | implemented |
+| cone | Cone | language | implemented |
+| crystal | Crystal | language | implemented |
+| cyclone | Cyclone | language | implemented |
+| d | D | language | implemented |
+| dbase | dBASE | language | implemented |
+| delphi | Delphi / Object Pascal | language | implemented |
+| dylan | Dylan | language | implemented |
+| eiffel | Eiffel | language | implemented |
+| elm | Elm | language | implemented |
+| emacs-lisp | Emacs Lisp | language | implemented |
+| erlang | Erlang | language | implemented |
+| factor | Factor | language | implemented |
+| flix | Flix | language | implemented |
+| forth | Forth | language | implemented |
+| fortran | Fortran | language | implemented |
+| fsharp | F# | language | implemented |
+| futhark | Futhark | language | implemented |
+| gdscript | GDScript | language | implemented |
+| gleam | Gleam | language | implemented |
+| gml | GameMaker Language | language | implemented |
+| grain | Grain | language | implemented |
+| groovy | Groovy | language | implemented |
+| hack | Hack | language | implemented |
+| harbour | Harbour | language | implemented |
+| hare | Hare | language | implemented |
+| haxe | Haxe | language | implemented |
+| holyc | HolyC | language | implemented |
+| hy | Hy | language | implemented |
+| inko | Inko | language | implemented |
+| io | Io | language | implemented |
+| j | J | language | implemented |
+| jakt | Jakt | language | implemented |
+| janet | Janet | language | implemented |
+| k | K | language | implemented |
+| kap | Kap | language | implemented |
+| koka | Koka | language | implemented |
+| livecode | LiveCode | language | implemented |
+| livescript | LiveScript | language | implemented |
+| lobster | Lobster | language | implemented |
+| logo | Logo | language | implemented |
+| llvm-ir | LLVM IR | language | implemented |
+| mercury | Mercury | language | implemented |
+| miranda | Miranda | language | implemented |
+| mlir | MLIR | language | implemented |
+| modula-2 | Modula-2 | language | implemented |
+| modula-3 | Modula-3 | language | implemented |
+| mojo | Mojo | language | implemented |
+| moonscript | MoonScript | language | implemented |
+| mumps | MUMPS / M | language | implemented |
+| nemerle | Nemerle | language | implemented |
+| newspeak | Newspeak | language | implemented |
+| nim | Nim | language | implemented |
+| oberon | Oberon | language | implemented |
+| objective-c | Objective-C | language | implemented |
+| objective-cpp | Objective-C++ | language | implemented |
+| odin | Odin | language | implemented |
+| onyx | Onyx | language | implemented |
+| pascal | Pascal | language | implemented |
+| pike | Pike | language | implemented |
+| pl-i | PL/I | language | implemented |
+| pony | Pony | language | implemented |
+| postscript | PostScript | language | implemented |
+| purescript | PureScript | language | implemented |
+| q | q (kdb+) | language | implemented |
+| racket | Racket | language | implemented |
+| raku | Raku | language | implemented |
+| reason | Reason | language | implemented |
+| rebol | REBOL | language | implemented |
+| red | Red | language | implemented |
+| ring | Ring | language | implemented |
+| roc | Roc | language | implemented |
+| rpg | RPG | language | implemented |
+| scheme | Scheme | language | implemented |
+| scratch | Scratch | language | implemented |
+| seed7 | Seed7 | language | implemented |
+| self | Self | language | implemented |
+| shen | Shen | language | implemented |
+| simula | Simula | language | implemented |
+| sml | Standard ML | language | implemented |
+| snobol | SNOBOL | language | implemented |
+| supercollider | SuperCollider | language | implemented |
+| tcl | Tcl | language | implemented |
+| terra | Terra | language | implemented |
+| uiua | Uiua | language | implemented |
+| unison | Unison | language | implemented |
+| v | V | language | implemented |
+| vala | Vala | language | implemented |
+| vale | Vale | language | implemented |
+| vba | VBA | language | implemented |
+| verse | Verse | language | implemented |
+| vimscript | Vimscript | language | implemented |
+| visual-basic | Visual Basic | language | implemented |
+| webassembly-text | WebAssembly Text | language | implemented |
+| whiley | Whiley | language | implemented |
+| wren | Wren | language | implemented |
+| xojo | Xojo | language | implemented |
+| xtend | Xtend | language | implemented |
+| yorick | Yorick | language | implemented |
+| ampl | AMPL | language | implemented |
+| axiom | Axiom / FriCAS | language | implemented |
+| gams | GAMS | language | implemented |
+| gap | GAP | language | implemented |
+| gauss | GAUSS | language | implemented |
+| magma | Magma | language | implemented |
+| maple | Maple | language | implemented |
+| maxima | Maxima | language | implemented |
+| minizinc | MiniZinc | language | implemented |
+| opl | OPL | language | implemented |
+| ox | Ox | language | implemented |
+| pari-gp | PARI/GP | language | implemented |
+| sage | SageMath | language | implemented |
+| sas | SAS | language | implemented |
+| scilab | Scilab | language | implemented |
+| singular | Singular | language | implemented |
+| spss | SPSS Syntax | language | implemented |
+| stata | Stata | language | implemented |
+| cuda | CUDA C++ | language | implemented |
+| glsl | GLSL | language | implemented |
+| hlsl | HLSL | language | implemented |
+| metal | Metal Shading Language | language | implemented |
+| opencl | OpenCL C | language | implemented |
+| spir-v | SPIR-V | language | implemented |
+| wgsl | WGSL | language | implemented |
+| aiken | Aiken | language | implemented |
+| cadence | Cadence | language | implemented |
+| cairo | Cairo | language | implemented |
+| clarity | Clarity | language | implemented |
+| fe | Fe | language | implemented |
+| func | FunC | language | implemented |
+| huff | Huff | language | implemented |
+| leo | Leo | language | implemented |
+| michelson | Michelson | language | implemented |
+| move | Move | language | implemented |
+| noir | Noir | language | implemented |
+| pact | Pact | language | implemented |
+| scilla | Scilla | language | implemented |
+| solidity | Solidity | language | implemented |
+| tact | Tact | language | implemented |
+| vyper | Vyper | language | implemented |
+| yul | Yul | language | implemented |
+| choicescript | ChoiceScript | language | implemented |
+| dialog | Dialog | language | implemented |
+| inform | Inform 7 | language | implemented |
+| ink | Ink | language | implemented |
+| renpy | Ren'Py | language | implemented |
+| squirrel | Squirrel | language | implemented |
+| tads | TADS | language | implemented |
+| yarn | Yarn Spinner | language | implemented |
+| zil | ZIL | language | implemented |
+| abc-notation | ABC Notation | markup | implemented |
+| asciidoc | AsciiDoc | markup | implemented |
+| bbcode | BBCode | markup | implemented |
+| creole | Creole | markup | implemented |
+| dita | DITA | markup | implemented |
+| docbook | DocBook | markup | implemented |
+| graphviz-dot | Graphviz DOT | markup | implemented |
+| html | HTML | markup | implemented |
+| jupyter | Jupyter Notebook | markup | implemented |
+| latex | LaTeX | markup | implemented |
+| lilypond | LilyPond | markup | implemented |
+| markdown | Markdown | markup | implemented |
+| mathml | MathML | markup | implemented |
+| mdx | MDX | markup | implemented |
+| mermaid | Mermaid | markup | implemented |
+| musicxml | MusicXML | markup | implemented |
+| org | Org Mode | markup | implemented |
+| plantuml | PlantUML | markup | implemented |
+| pod | POD | markup | implemented |
+| quarto | Quarto | markup | implemented |
+| restructuredtext | reStructuredText | markup | implemented |
+| rmarkdown | R Markdown | markup | implemented |
+| rtf | Rich Text Format | markup | implemented |
+| smil | SMIL | markup | implemented |
+| svg | SVG | markup | implemented |
+| tex | TeX | markup | implemented |
+| textile | Textile | markup | implemented |
+| typst | Typst | markup | implemented |
+| wikitext | Wikitext | markup | implemented |
+| xhtml | XHTML | markup | implemented |
+| xml | XML | markup | implemented |
+| astro | Astro | template | implemented |
+| blade | Blade | template | implemented |
+| ejs | EJS | template | implemented |
+| erb | ERB | template | implemented |
+| freemarker | FreeMarker | template | implemented |
+| haml | Haml | template | implemented |
+| handlebars | Handlebars | template | implemented |
+| jinja | Jinja | template | implemented |
+| liquid | Liquid | template | implemented |
+| mustache | Mustache | template | implemented |
+| nunjucks | Nunjucks | template | implemented |
+| pug | Pug | template | implemented |
+| razor | Razor | template | implemented |
+| slim | Slim | template | implemented |
+| smarty | Smarty | template | implemented |
+| svelte | Svelte | template | implemented |
+| thymeleaf | Thymeleaf | template | implemented |
+| twig | Twig | template | implemented |
+| velocity | Velocity | template | implemented |
+| vue | Vue SFC | template | implemented |
+| xslt | XSLT | template | implemented |
+| bson | BSON | data | implemented |
+| cbor | CBOR | data | implemented |
+| csv | CSV | data | implemented |
+| edn | EDN | data | implemented |
+| hjson | HJSON | data | implemented |
+| ini | INI | data | implemented |
+| json | JSON | data | implemented |
+| json5 | JSON5 | data | implemented |
+| jsonc | JSONC | data | implemented |
+| json-lines | JSON Lines | data | implemented |
+| kdl | KDL | data | implemented |
+| messagepack | MessagePack | data | implemented |
+| properties | Java Properties | data | implemented |
+| ron | RON | data | implemented |
+| toml | TOML | data | implemented |
+| tsv | TSV | data | implemented |
+| yaml | YAML | data | implemented |
+| asn1 | ASN.1 | schema | implemented |
+| avro | Apache Avro | schema | implemented |
+| capnproto | Cap'n Proto | schema | implemented |
+| flatbuffers | FlatBuffers | schema | implemented |
+| json-schema | JSON Schema | schema | implemented |
+| openapi | OpenAPI | schema | implemented |
+| relaxng | RELAX NG | schema | implemented |
+| xml-schema | XML Schema | schema | implemented |
+| cypher | Cypher | query | implemented |
+| datalog | Datalog | query | implemented |
+| flux | Flux | query | implemented |
+| iso-gql | GQL (ISO graph query) | query | implemented |
+| gremlin | Gremlin | query | implemented |
+| hiveql | HiveQL | query | implemented |
+| jmespath | JMESPath | query | implemented |
+| jq | jq | query | implemented |
+| jsonpath | JSONPath | query | implemented |
+| kql | Kusto Query Language | query | implemented |
+| logql | LogQL | query | implemented |
+| lucene | Lucene Query Syntax | query | implemented |
+| pig-latin | Pig Latin | query | implemented |
+| pl-pgsql | PL/pgSQL | query | implemented |
+| pl-sql | PL/SQL | query | implemented |
+| promql | PromQL | query | implemented |
+| soql | SOQL | query | implemented |
+| sparql | SPARQL | query | implemented |
+| t-sql | Transact-SQL | query | implemented |
+| xpath | XPath | query | implemented |
+| xquery | XQuery | query | implemented |
+| mongodb-aggregation | MongoDB Aggregation | query | implemented |
+| elasticsearch-dsl | Elasticsearch Query DSL | query | implemented |
+| yq | yq | query | implemented |
+| ansible | Ansible YAML | config | implemented |
+| cedar | Cedar | config | implemented |
+| cue | CUE | config | implemented |
+| dhall | Dhall | config | implemented |
+| dockerfile | Dockerfile | config | implemented |
+| dotenv | dotenv | config | implemented |
+| editorconfig | EditorConfig | config | implemented |
+| gitignore | gitignore | config | implemented |
+| hcl | HCL / Terraform | config | implemented |
+| jsonnet | Jsonnet | config | implemented |
+| nginx-config | nginx Configuration | config | implemented |
+| nickel | Nickel | config | implemented |
+| nix | Nix | config | implemented |
+| pkl | Pkl | config | implemented |
+| puppet | Puppet | config | implemented |
+| rego | Rego | config | implemented |
+| sentinel | Sentinel | config | implemented |
+| ssh-config | SSH Config | config | implemented |
+| systemd-unit | systemd Unit | config | implemented |
+| bazel | Bazel BUILD | build | implemented |
+| cmake | CMake | build | implemented |
+| gradle | Gradle | build | implemented |
+| just | justfile | build | implemented |
+| makefile | Makefile | build | implemented |
+| meson | Meson | build | implemented |
+| ninja | Ninja | build | implemented |
+| starlark | Starlark | build | implemented |
+| awk | AWK | shell | implemented |
+| bash | Bash | shell | implemented |
+| batch | Batch / cmd.exe | shell | implemented |
+| elvish | Elvish | shell | implemented |
+| expect | Expect | shell | implemented |
+| fish | fish | shell | implemented |
+| ksh | KornShell | shell | implemented |
+| nushell | Nushell | shell | implemented |
+| oil | Oil / OSH | shell | implemented |
+| posix-shell | POSIX Shell | shell | implemented |
+| powershell | PowerShell | shell | implemented |
+| sed | sed | shell | implemented |
+| tcsh | tcsh | shell | implemented |
+| xonsh | xonsh | shell | implemented |
+| zsh | Zsh | shell | implemented |
+| css | CSS | stylesheet | implemented |
+| less | Less | stylesheet | implemented |
+| postcss | PostCSS | stylesheet | implemented |
+| sass | Sass (indented) | stylesheet | implemented |
+| scss | SCSS | stylesheet | implemented |
+| stylus | Stylus | stylesheet | implemented |
+| amaranth | Amaranth HDL | hardware | implemented |
+| bluespec | Bluespec SystemVerilog | hardware | implemented |
+| chisel | Chisel | hardware | implemented |
+| gdsii | GDSII | hardware | implemented |
+| kicad | KiCad Schematic/PCB | hardware | implemented |
+| lef | LEF | hardware | implemented |
+| liberty | Liberty | hardware | implemented |
+| sdc | Synopsys Design Constraints | hardware | implemented |
+| spice | SPICE | hardware | implemented |
+| spinalhdl | SpinalHDL | hardware | implemented |
+| systemc | SystemC | hardware | implemented |
+| systemverilog | SystemVerilog | hardware | implemented |
+| verilog | Verilog | hardware | implemented |
+| vhdl | VHDL | hardware | implemented |
+| acl2 | ACL2 | proof | implemented |
+| agda | Agda | proof | implemented |
+| alloy | Alloy | proof | implemented |
+| b-method | B Method | proof | implemented |
+| boogie | Boogie | proof | implemented |
+| coq | Coq / Rocq | proof | implemented |
+| dafny | Dafny | proof | implemented |
+| dedukti | Dedukti | proof | implemented |
+| event-b | Event-B | proof | implemented |
+| fstar | F* | proof | implemented |
+| frama-c | Frama-C | proof | implemented |
+| hol-light | HOL Light | proof | implemented |
+| idris | Idris | proof | implemented |
+| isabelle | Isabelle/HOL | proof | implemented |
+| k-framework | K Framework | proof | implemented |
+| lambdapi | Lambdapi | proof | implemented |
+| lean | Lean | proof | implemented |
+| liquid-haskell | Liquid Haskell | proof | implemented |
+| maude | Maude | proof | implemented |
+| prism | PRISM | proof | implemented |
+| promela | Promela | proof | implemented |
+| pvs | PVS | proof | implemented |
+| smtlib | SMT-LIB | proof | implemented |
+| smv | SMV | proof | implemented |
+| spark | SPARK | proof | implemented |
+| tla | TLA+ | proof | implemented |
+| twelf | Twelf | proof | implemented |
+| viper | Viper | proof | implemented |
+| why3 | Why3 | proof | implemented |
+| z-notation | Z Notation | proof | implemented |
+| abe05 | 05AB1E | esoteric | implemented |
+| arnoldc | ArnoldC | esoteric | implemented |
+| befunge | Befunge | esoteric | implemented |
+| binary-lambda | Binary Lambda Calculus | esoteric | implemented |
+| brainfuck | Brainfuck | esoteric | implemented |
+| chef | Chef | esoteric | implemented |
+| chicken | Chicken | esoteric | implemented |
+| cjam | CJam | esoteric | implemented |
+| emojicode | Emojicode | esoteric | implemented |
+| false | FALSE | esoteric | implemented |
+| golfscript | GolfScript | esoteric | implemented |
+| grass | Grass | esoteric | implemented |
+| hq9 | HQ9+ | esoteric | implemented |
+| husk | Husk | esoteric | implemented |
+| intercal | INTERCAL | esoteric | implemented |
+| jelly | Jelly | esoteric | implemented |
+| kipple | Kipple | esoteric | implemented |
+| lazy-k | Lazy K | esoteric | implemented |
+| lolcode | LOLCODE | esoteric | implemented |
+| ook | Ook! | esoteric | implemented |
+| pyth | Pyth | esoteric | implemented |
+| rockstar | Rockstar | esoteric | implemented |
+| shakespeare | Shakespeare Programming Language | esoteric | implemented |
+| snusp | SNUSP | esoteric | implemented |
+| trumpscript | TrumpScript | esoteric | implemented |
+| underload | Underload | esoteric | implemented |
+| unlambda | Unlambda | esoteric | implemented |
+| vyxal | Vyxal | esoteric | implemented |
+| whitespace | Whitespace | esoteric | implemented |
+| bibtex | BibTeX | markup | implemented |
+| d2 | D2 | markup | implemented |
+| plist | Property List | data | implemented |
+| icalendar | iCalendar | data | implemented |
+| vcard | vCard | data | implemented |
+| geojson | GeoJSON | data | implemented |
+| kml | KML | markup | implemented |
+| gpx | GPX | markup | implemented |
+| asyncapi | AsyncAPI | schema | implemented |
+| parquet-schema | Parquet Schema | schema | implemented |
+| regex-pcre | PCRE Regex | regex | implemented |
+| regex-js | JavaScript RegExp | regex | implemented |
+| regex-python | Python Regex | regex | implemented |
+| regex-rust | Rust Regex | regex | implemented |
+| regex-go | Go Regexp | regex | implemented |
+| regex-re2 | RE2 Regex | regex | implemented |
+| ebnf | EBNF | grammar | implemented |
+| peg | PEG | grammar | implemented |
+| antlr | ANTLR | grammar | implemented |
+| tree-sitter | tree-sitter | grammar | implemented |
+| midi | MIDI | markup | implemented |
+| malbolge | Malbolge | esoteric | implemented |
+| piet | Piet | esoteric | implemented |

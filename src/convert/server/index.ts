@@ -1,6 +1,6 @@
 // Server track: DockFlow tRPC contract -> canonical registry -> generated
-// axum routes / clap CLI / MCP tools. See docs/ONE-CONVERSION.md and
-// HOST-BINDINGS.md in this directory.
+// axum routes / clap CLI / MCP tools. See .agents/PRD.md §8 and
+// .agents/PRD.md §8 in this directory.
 export { extractRegistry, ModuleGraph, type ExtractOptions } from "./extract";
 export {
   generateAxumTableDriven,

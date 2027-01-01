@@ -1,7 +1,7 @@
 // Hardware/IR presets round 2: SpinalHDL, Amaranth, Bluespec, RISC-V asm,
 // LLVM IR, MLIR. Same contract: lift -> IR -> emit, width/clocking/concurrency
 // T1, handshake/memory/CFG/traps T2 named, never silent.
-// See docs/FORMAL-HW-CHAIN.md.
+// See .agents/PRD.md §6.
 import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";

@@ -1,7 +1,7 @@
 // Chain presets round 2: Vyper, Fe, Noir, Cadence. Computational subset
 // lifts to IR; chain context (msg/block/storage/events/transfers/resources/
 // circuit constraints) is T1-bridged or T2-refused by name, never silent.
-// See docs/FORMAL-HW-CHAIN.md.
+// See .agents/PRD.md §6.
 import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";
