@@ -37,6 +37,13 @@ fn run() {
     let out = std::env::args().nth(1)
         .unwrap_or_else(|| ".".to_string());
     let rendered = std::panic::catch_unwind(|| {
+        // Entry point awaits i18nReady before first render
+        // (packages/client/src/index.tsx); do the same here or
+        // every translated string renders as its raw key.
+        eprintln!("stage: i18n");
+        let _ = await_value(
+            converted_app::packages::client::src::i18n::index::ensureLanguage(
+                &[Value::s("en")]));
         let mut app = App::new(Value::obj(vec![]));
         eprintln!("stage: first render");
         let tree = __rt_materialize(app.render());
