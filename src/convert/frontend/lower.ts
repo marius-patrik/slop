@@ -15,8 +15,16 @@ export type ImportResolver = (source: string, fromFile: string) =>
 const ASSET_RE = /\.(css|scss|sass|less|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp3|mp4|webm|wasm|json|md|txt|html)$/i;
 const HOOK_RE = /^use[A-Z0-9]/;
 
+export type CvaDef = {
+  base: string;
+  variants: Map<string, Map<string, string>>;
+  defaults: Map<string, string>;
+  compound: { conds: [string, string][]; classes: string }[];
+};
+
 class Ctx {
   losses: Loss[] = [];
+  cvaDefs = new Map<string, CvaDef>();
   private seen = new Set<string>();
   private lineStarts: number[] = [0];
   constructor(public file: string, public source: string) {
@@ -170,22 +178,131 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
         else st.decls.push(d);
     }
   };
+  const addConditional = (when: Expr, text: string) => {
+    const entry: NonNullable<NodeStyle["conditionalDecls"]>[number] =
+      { when, decls: [], variantDecls: [] };
+    for (const cls of text.split(/\s+/).filter(Boolean)) {
+      const { variants, base } = splitVariants(cls);
+      const decls = tailwindClass(base) ?? extraClass(base);
+      if (!decls) {
+        if (!st.unknownClasses.includes(cls)) st.unknownClasses.push(cls);
+        ctx.loss("T1", "convert/tailwind-unknown", node,
+          `class '${cls}' outside resolved Tailwind subset; preserved verbatim`, true);
+        continue;
+      }
+      for (const d of decls)
+        if (variants.length) entry.variantDecls.push({ variant: variants.join(":"), ...d });
+        else entry.decls.push(d);
+    }
+    if (entry.decls.length || entry.variantDecls.length)
+      (st.conditionalDecls ??= []).push(entry);
+  };
+  // Expand className expressions that are data: literals, cn/clsx/twMerge
+  // argument lists, cond && "x", ternaries, {cls: cond} objects, and cva
+  // variant calls (buttonVariants({variant, size})) resolved against the
+  // cva definition in this module. Returns false if any part is opaque.
+  const addClassExpr = (v: AstNode, when?: Expr): boolean => {
+    const put = (text: string) => when ? addConditional(when, text) : addStatic(text);
+    if (v.type === "Literal" && typeof v.value === "string") { put(v.value); return true; }
+    if (v.type === "TemplateLiteral" && v.expressions.length === 0) {
+      put(v.quasis[0].value.cooked ?? ""); return true;
+    }
+    if (v.type === "ArrayExpression")
+      return v.elements.every((e: any) => e && addClassExpr(e, when));
+    if (v.type === "ObjectExpression") {
+      let ok = true;
+      for (const p of v.properties) {
+        if (p.type !== "Property") { ok = false; continue; }
+        const cls = keyName(ctx, p.key, p.computed).name;
+        const cond: Expr = { k: "binary", op: "&&",
+          left: when ?? { k: "lit", value: true }, right: expr(ctx, p.value) };
+        put2(cond, cls);
+      }
+      return ok;
+    }
+    if (v.type === "LogicalExpression" && v.operator === "&&") {
+      const cond: Expr = { k: "binary", op: "&&",
+        left: when ?? { k: "lit", value: true }, right: expr(ctx, v.left) };
+      return addClassExpr(v.right, cond);
+    }
+    if (v.type === "ConditionalExpression") {
+      const c = expr(ctx, v.test);
+      const t: Expr = { k: "binary", op: "&&",
+        left: when ?? { k: "lit", value: true }, right: c };
+      const f: Expr = { k: "binary", op: "&&",
+        left: when ?? { k: "lit", value: true },
+        right: { k: "unary", op: "!", expr: c, prefix: true } };
+      const a = addClassExpr(v.consequent, t);
+      const b = addClassExpr(v.alternate, f);
+      return a && b;
+    }
+    if (v.type === "CallExpression" && v.callee.type === "Identifier") {
+      const name = v.callee.name;
+      if (["cn", "clsx", "twMerge", "classNames", "cx"].includes(name))
+        return v.arguments.every((a: any) => addClassExpr(a, when));
+      const def = ctx.cvaDefs.get(name);
+      if (def) return addCvaCall(def, v, when);
+    }
+    return false;
+  };
+  const put2 = (when: Expr, text: string) => addConditional(when, text);
+  const addCvaCall = (def: CvaDef, v: AstNode, when?: Expr): boolean => {
+    let ok = true;
+    const put = (text: string, cond?: Expr) => {
+      const w = cond && when ? { k: "binary", op: "&&", left: when, right: cond } as Expr
+        : cond ?? when;
+      if (w) addConditional(w, text); else addStatic(text);
+    };
+    put(def.base);
+    const arg = v.arguments[0];
+    const props = new Map<string, AstNode>();
+    if (arg?.type === "ObjectExpression")
+      for (const p of arg.properties)
+        if (p.type === "Property")
+          props.set(keyName(ctx, p.key, p.computed).name, p.value);
+    const axisCond = new Map<string, (option: string) => Expr>();
+    for (const [axis, options] of def.variants) {
+      const val = props.get(axis);
+      const dflt = def.defaults.get(axis);
+      if (val?.type === "Literal") {
+        const cls = options.get(String(val.value));
+        if (cls) put(cls);
+        axisCond.set(axis, (o) => ({ k: "lit", value: o === String(val.value) }));
+        continue;
+      }
+      const valExpr: Expr = val ? expr(ctx, val) : { k: "undef" };
+      axisCond.set(axis, (o) => {
+        const eq: Expr = { k: "binary", op: "===", left: valExpr,
+          right: { k: "lit", value: o === "true" ? true : o === "false" ? false : o } };
+        return o === dflt
+          ? { k: "binary", op: "||", left: eq,
+              right: { k: "binary", op: "==", left: valExpr, right: { k: "lit", value: null } } }
+          : eq;
+      });
+      for (const [option, cls] of options) if (cls) put(cls, axisCond.get(axis)!(option));
+    }
+    for (const comp of def.compound) {
+      let cond: Expr = { k: "lit", value: true };
+      for (const [axis, option] of comp.conds) {
+        const f = axisCond.get(axis);
+        if (!f) { ok = false; continue; }
+        cond = { k: "binary", op: "&&", left: cond, right: f(option) };
+      }
+      put(comp.classes, cond);
+    }
+    for (const [k, val] of props) {
+      if (k === "class" || k === "className") {
+        if (!addClassExpr(val, when)) ok = false;
+      } else if (!def.variants.has(k)) ok = false;
+    }
+    return ok;
+  };
   if (classVal) {
     const v = classVal.type === "JSXExpressionContainer" ? classVal.expression : classVal;
-    if (v.type === "Literal" && typeof v.value === "string") addStatic(v.value);
-    else if (v.type === "TemplateLiteral" && v.expressions.length === 0)
-      addStatic(v.quasis[0].value.cooked ?? "");
-    else {
-      // cn("a b", cond && "c") style: resolve static string args, keep whole
-      // expression for runtime resolution of the dynamic remainder.
-      let statics = 0;
-      if (v.type === "CallExpression")
-        for (const a of v.arguments)
-          if (a.type === "Literal" && typeof a.value === "string") { addStatic(a.value); statics++; }
+    if (!addClassExpr(v)) {
       st.classExpr = expr(ctx, v);
       ctx.loss("T1", "convert/dynamic-class", node,
-        statics ? "className partially dynamic; static parts resolved, remainder kept as expression"
-                : "dynamic className kept as expression for runtime Tailwind resolution", true);
+        "dynamic className partially resolved (static/cva/conditional parts); opaque remainder kept as expression", true);
     }
   }
   if (styleVal) {
@@ -538,6 +655,57 @@ export function lowerModule(id: string, source: string,
   for (const e of errors)
     ctx.losses.push({ tier: "T2", construct: "convert/parse-error", file: id,
       line: e.line, message: e.message });
+
+  // cva definitions in this module: const x = cva(base, {variants,
+  // defaultVariants, compoundVariants}) — data, resolved in styleOf.
+  const litStr = (n: any): string | null =>
+    n?.type === "Literal" && typeof n.value === "string" ? n.value
+    : n?.type === "TemplateLiteral" && n.expressions.length === 0
+      ? n.quasis[0].value.cooked ?? "" : null;
+  const objProps = (n: any): [string, any][] =>
+    n?.type === "ObjectExpression"
+      ? n.properties.filter((p: any) => p.type === "Property")
+          .map((p: any) => [keyName(ctx, p.key, p.computed).name, p.value])
+      : [];
+  for (const node of program.body as AstNode[]) {
+    const decl = node.type.startsWith("Export") ? node.declaration : node;
+    if (decl?.type !== "VariableDeclaration") continue;
+    for (const d of decl.declarations) {
+      const init = d.init;
+      if (init?.type !== "CallExpression" || init.callee.type !== "Identifier"
+          || init.callee.name !== "cva" || d.id.type !== "Identifier") continue;
+      const base = litStr(init.arguments[0]) ?? "";
+      const cfg = new Map(objProps(init.arguments[1]));
+      const variants = new Map<string, Map<string, string>>();
+      for (const [axis, opts] of objProps(cfg.get("variants"))) {
+        const m = new Map<string, string>();
+        for (const [option, cls] of objProps(opts)) {
+          const text = litStr(cls);
+          if (text !== null) m.set(option, text);
+        }
+        variants.set(axis, m);
+      }
+      const defaults = new Map<string, string>();
+      for (const [axis, val] of objProps(cfg.get("defaultVariants")))
+        if (val?.type === "Literal") defaults.set(axis, String(val.value));
+      const compound: CvaDef["compound"] = [];
+      const compNode = cfg.get("compoundVariants");
+      if (compNode?.type === "ArrayExpression")
+        for (const item of compNode.elements) {
+          const conds: [string, string][] = [];
+          let classes = "";
+          for (const [k, val] of objProps(item)) {
+            if (k === "class" || k === "className") classes = litStr(val) ?? "";
+            else if (val?.type === "Literal") conds.push([k, String(val.value)]);
+            else if (val?.type === "ArrayExpression")
+              for (const el of val.elements)
+                if (el?.type === "Literal") conds.push([k, String(el.value)]);
+          }
+          if (classes) compound.push({ conds, classes });
+        }
+      ctx.cvaDefs.set(d.id.name, { base, variants, defaults, compound });
+    }
+  }
 
   const imports: ModuleImport[] = [];
   const exportsList: Module["exports"] = [];

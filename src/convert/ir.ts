@@ -39,6 +39,11 @@ export type VariantStyleDecl = StyleDecl & { variant: string };
 export type NodeStyle = {
   decls: StyleDecl[];
   variantDecls: VariantStyleDecl[];
+  /** Classes gated on a runtime condition (cva variant axes, cn(cond &&
+   *  "x"), ternaries): resolved to decls at conversion, applied in the
+   *  emitted render when `when` is truthy. */
+  conditionalDecls?: { when: Expr; decls: StyleDecl[];
+    variantDecls: VariantStyleDecl[] }[];
   unknownClasses: string[];
   classExpr?: Expr;
   inlineDynamic?: { property: string; value: Expr }[];

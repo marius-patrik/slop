@@ -1346,6 +1346,27 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         `Box::new(__v)); }`);
     }
   }
+  // Conditional decls (cva axes / cn(cond && "x")): applied at render
+  // when the condition holds; later decls win by emission order.
+  for (const cd of e.style.conditionalDecls ?? []) {
+    const inner: string[] = [];
+    emitDecls(cd.decls, `${node}.style`, inner);
+    const byVariant = new Map<string, { property: string; value: string }[]>();
+    for (const vd of cd.variantDecls) {
+      const list = byVariant.get(vd.variant) ?? [];
+      list.push({ property: vd.property, value: vd.value });
+      byVariant.set(vd.variant, list);
+    }
+    for (const [variant, decls] of byVariant) {
+      const vInner: string[] = [];
+      emitDecls(decls, "__v", vInner);
+      inner.push(`{ let mut __v = ${node}.style.variants.get(${rustStr(variant)})` +
+        `.map(|b| (**b).clone()).unwrap_or_default(); ${vInner.join(" ")} ` +
+        `${node}.style.variants.insert(${rustStr(variant)}.to_string(), Box::new(__v)); }`);
+    }
+    if (inner.length)
+      out.push(`if (${emitExpr(cd.when, ctx)}).truthy() { ${inner.join(" ")} }`);
+  }
   if (e.style.unknownClasses.length)
     ctx.loss("T1", "wf2/unknown-classes",
       `unknown classes preserved as loss: ${e.style.unknownClasses.join(" ")}`);
