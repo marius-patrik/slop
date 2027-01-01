@@ -577,21 +577,40 @@ function stmts(ctx: Ctx, list: AstNode[]): Stmt[] {
   return out;
 }
 
+/** Ambient `declare const/function/class X`: a host/build-provided
+ * global binding. Lower to a const reading globalThis.X (undefined
+ * when the host does not provide it, matching typeof checks) with a
+ * named host-obligation loss — never an unresolved name. */
+function ambientDecl(ctx: Ctx, node: AstNode, names: string[]): Stmt[] {
+  return names.map((name) => {
+    ctx.loss("T1", "convert/ambient-declare", node,
+      `ambient declare '${name}' is host/build-provided; read from globalThis`, true);
+    return { k: "var" as const, line: ctx.line(node.start), kind: "const" as const,
+      decls: [{ pattern: { k: "name" as const, name },
+        init: { k: "member" as const,
+          object: { k: "name" as const, name: "globalThis" }, name } }] };
+  });
+}
+
 function stmt(ctx: Ctx, node: AstNode): Stmt[] {
   switch (node.type) {
     case "ExpressionStatement":
       if (node.directive) return [{ k: "empty" }]; // "use strict" etc.
       return [{ k: "expr", expr: expr(ctx, node.expression) }];
     case "VariableDeclaration":
-      if (node.declare) return [];
+      if (node.declare) return ambientDecl(ctx, node,
+        node.declarations.flatMap((d: any) => patternNamesOf(d.id)));
       return [{ k: "var", line: ctx.line(node.start), kind: node.kind, decls: node.declarations.map((d: any) => ({
         pattern: pattern(ctx, d.id), init: d.init ? expr(ctx, d.init) : undefined,
         ty: ctx.ty(d.id) })) }];
     case "FunctionDeclaration":
-      if (node.declare || !node.body) return []; // overload/ambient signature
+      if (!node.body && !node.declare) return []; // overload signature
+      if (node.declare) return ambientDecl(ctx, node,
+        node.id?.name ? [node.id.name] : []);
       return [{ k: "fnDecl", name: node.id?.name ?? "default", fn: fnExpr(ctx, node), line: ctx.line(node.start) }];
     case "ClassDeclaration":
-      if (node.declare) return [];
+      if (node.declare) return ambientDecl(ctx, node,
+        node.id?.name ? [node.id.name] : []);
       return [{ k: "classDecl", name: node.id?.name ?? "default", class: classExpr(ctx, node), line: ctx.line(node.start) }];
     case "ReturnStatement":
       return [{ k: "return", value: node.argument ? expr(ctx, node.argument) : undefined }];
@@ -651,8 +670,9 @@ function stmt(ctx: Ctx, node: AstNode): Stmt[] {
     case "ImportDeclaration":
       return []; // imports live in module.imports, not body
     case "TSInterfaceDeclaration": case "TSTypeAliasDeclaration":
+      return []; // recorded in module.types
     case "TSDeclareFunction": case "TSDeclareVariable":
-      return []; // recorded in module.types / ambient
+      return ambientDecl(ctx, node, node.id?.name ? [node.id.name] : []);
     case "EmptyStatement": return [{ k: "empty" }];
     case "DebuggerStatement":
       ctx.loss("T1", "convert/debugger", node, "debugger statement dropped", true);

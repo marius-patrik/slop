@@ -114,9 +114,11 @@ describe("extractRegistry on fixture", () => {
     expect(props.kind).toMatchObject({ enum: ["file", "folder"] });
     expect(props.tags).toMatchObject({ type: "array", maxItems: 8 });
     expect(props.meta).toMatchObject({ anyOf: [{ type: "object" }, { type: "null" }] });
-    // .trim() is a transform: schema kept, exactness lost, loss named
-    expect(p.inputExact).toBe(false);
-    expect(registry.losses.some((l) => l.construct === "zod-chain/trim")).toBe(true);
+    // .trim() is exact: transform wraps the input schema, chain order
+    // preserved (min/max validate the trimmed string), no loss.
+    expect(props.name).toMatchObject({ "x-slop-transform": "trim" });
+    expect(p.inputExact).toBe(true);
+    expect(registry.losses.some((l) => l.construct === "zod-chain/trim")).toBe(false);
   });
 
   test("schema helper call resolves with parameter substitution", () => {
@@ -162,3 +164,27 @@ describe.skipIf(!existsSync(join(DOCKFLOW, "packages/server/src/trpc.ts")))(
     }, 60_000);
   },
 );
+
+import { validateSchema } from "../src/convert/server/zod-schema";
+
+describe("zod transform validation semantics", () => {
+  const name = { type: "object", required: ["name"], properties: {
+    name: { type: "string", "x-slop-transform": "trim",
+      "x-slop-input": { type: "string" }, minLength: 1, maxLength: 64 } } };
+  test("trim applied before minLength: whitespace-only rejected", () => {
+    expect(validateSchema(name, { name: "   " }).ok).toBe(false);
+    const r = validateSchema(name, { name: "  Ada  " });
+    expect(r.ok).toBe(true);
+    expect(r.value).toEqual({ name: "Ada" });
+  });
+  test("constraint before trim validates the raw string", () => {
+    const s = { type: "string", "x-slop-transform": "toLowerCase",
+      "x-slop-input": { type: "string", minLength: 3 }, maxLength: 2 };
+    expect(validateSchema(s, "AB").ok).toBe(false); // raw too short
+    expect(validateSchema(s, "ABC").ok).toBe(false); // lowered too long
+    const t = { type: "string", "x-slop-transform": "trim",
+      "x-slop-input": { type: "string", minLength: 3 }, minLength: 1 };
+    expect(validateSchema(t, " a ").value).toBe("a");
+    expect(validateSchema(t, " a ").ok).toBe(true);
+  });
+});

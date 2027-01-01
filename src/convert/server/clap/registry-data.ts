@@ -108,6 +108,8 @@ function constraintSummary(prop: JsonSchema): string[] {
   if (typeof prop.exclusiveMinimum === "number") bits.push(`> ${prop.exclusiveMinimum}`);
   if (typeof prop.exclusiveMaximum === "number") bits.push(`< ${prop.exclusiveMaximum}`);
   if (typeof prop.pattern === "string") bits.push(`pattern: ${prop.pattern}`);
+  if (typeof prop["x-slop-transform"] === "string")
+    bits.push(`${prop["x-slop-transform"]} applied before validation`);
   if (prop["x-slop-optional"] === true) bits.push("optional");
   return bits;
 }

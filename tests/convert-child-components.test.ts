@@ -220,3 +220,74 @@ describe("child component resolution", () => {
     expect(r.resolveExport("app/deep.tsx", "default")?.name).toBe("Deep");
   });
 });
+
+describe("canonical component identity + animated icons", () => {
+  test("named + default export of one fn emits once, no duplicate loss", () => {
+    const { modules, components } = project({
+      "app/widget.tsx": `
+        export function Widget() { return <div>w</div>; }
+        export default Widget;`,
+      "app/page.tsx": `
+        import Widget from "./widget";
+        import { Widget as Named } from "./widget";
+        export function Page() {
+          return <main><Widget /><Named /></main>;
+        }`,
+    }, { "./widget": "app/widget.tsx" });
+    const emitted = emitComponents(modules, components);
+    const losses = emitted.flatMap((c) => c.losses);
+    expect(losses.filter((l) =>
+      l.construct === "wf2/duplicate-component")).toEqual([]);
+    const widgetDefs = emitted.filter((c) =>
+      c.code.includes("pub struct Widget"));
+    expect(widgetDefs.length).toBe(1);
+    const page = emitted.find((c) => c.name === "Page")!;
+    // Both import forms instantiate the one canonical struct.
+    expect(page.code.split("widget::Widget::new_with_state").length - 1)
+      .toBe(2);
+  });
+
+  test("memo alias is a type alias of the canonical emission", () => {
+    const { modules, components } = project({
+      "app/card.tsx": `
+        import { memo } from "react";
+        export function Card() { return <div>c</div>; }
+        export const MemoCard = memo(Card);`,
+    }, {});
+    const emitted = emitComponents(modules, components);
+    expect(emitted.flatMap((c) => c.losses).filter((l) =>
+      l.construct === "wf2/duplicate-component")).toEqual([]);
+    expect(emitted.map((c) => c.code).join("\n"))
+      .toContain("pub type MemoCard = Card;");
+    expect(emitted.filter((c) =>
+      c.code.includes("pub struct Card")).length).toBe(1);
+  });
+
+  test("animated icon factory: glyph + motion spec on Icon node", () => {
+    const { modules, components } = project({
+      "app/icons.tsx": `
+        declare const lazyAnimatedIcon: any;
+        declare const StaticArrowDown: any;
+        export const ArrowDown = lazyAnimatedIcon(
+          'ArrowDown', StaticArrowDown, 'ArrowDown');
+        export const Search = lazyAnimatedIcon('Search', null, 'Search');`,
+      "app/bar.tsx": `
+        import { ArrowDown, Search } from "./icons";
+        export function Bar() {
+          return <div><ArrowDown className="size-4" />
+            <Search animateOnHover={false} /></div>;
+        }`,
+    }, { "./icons": "app/icons.tsx" });
+    const emitted = emitComponents(modules, components);
+    const bar = emitted.find((c) => c.name === "Bar")!;
+    expect(bar.losses.filter((l) =>
+      l.construct === "wf2/animated-icon-static")).toEqual([]);
+    expect(bar.code).toContain('serde_json::json!("ArrowDown")');
+    expect(bar.code).toContain("animated-icon");
+    expect(bar.code).toContain("hover-ancestor");
+    expect(bar.code).toContain('serde_json::json!(true)');
+    // animateOnHover={false} is exact static
+    expect(bar.code).toContain('serde_json::json!(false)');
+    expect(bar.code).toContain('crate::icons::icon("ArrowDown")');
+  });
+});

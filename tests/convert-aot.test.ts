@@ -120,3 +120,72 @@ fn main() {
     expect(run).toContain("smoke ok");
   }, 320_000);
 });
+
+import { lowerModule } from "../src/convert/frontend/lower";
+import { emitModule } from "../src/convert/aot/functions";
+import { makeEnv } from "../src/convert/aot/emit";
+import { moduleInfoOf } from "../src/convert/aot/module-info";
+
+describe("unresolved-name root causes", () => {
+  const emit = (src: string) => {
+    const { module } = lowerModule("src/x.ts", src,
+      () => ({ resolved: null, kind: "host" as const }));
+    const env = makeEnv("src/x.ts");
+    const info = moduleInfoOf(module);
+    env.moduleNames = info.declKinds;
+    for (const imp of module.imports) for (const b of imp.bindings)
+      if (!b.typeOnly) env.imports.set(b.local, {
+        path: "crate::x", imported: b.imported, kind: "host",
+        source: imp.source });
+    const { code } = emitModule(env, module, info);
+    return { code, losses: [...env.losses, ...module.losses] };
+  };
+  const unresolved = (src: string) => emit(src).losses
+    .filter((l) => l.construct === "aot/unresolved-name");
+
+  test("closure referencing later sibling const (timer shape)", () => {
+    const src = `
+      export function start(): () => void {
+        const cleanup = () => clearTimeout(timer);
+        const timer = setTimeout(() => {}, 10);
+        return cleanup;
+      }`;
+    expect(unresolved(src)).toEqual([]);
+    expect(emit(src).code).toContain("Value::cell(Value::Undefined)");
+  });
+
+  test("mutual const closures + fnDecl calling later const", () => {
+    const src = `
+      export function run(): number { return evaluate(1); }
+      const evaluate = (n: number): number =>
+        n <= 0 ? 0 : helper(n - 1);
+      const helper = (n: number): number => evaluate(n);`;
+    expect(unresolved(src)).toEqual([]);
+  });
+
+  test("ambient declare const reads globalThis, named host obligation", () => {
+    const src = `
+      declare const __APP_VERSION__: string | undefined;
+      export function version(): string {
+        return typeof __APP_VERSION__ === "string"
+          ? __APP_VERSION__ : "dev";
+      }`;
+    const { losses } = emit(src);
+    expect(losses.filter((l) =>
+      l.construct === "aot/unresolved-name")).toEqual([]);
+    expect(losses.some((l) =>
+      l.construct === "convert/ambient-declare")).toBe(true);
+  });
+
+  test("standard bare globals resolve (ClipboardItem/setImmediate)", () => {
+    const src = `
+      export function go(parts: unknown): void {
+        if (typeof ClipboardItem !== "undefined")
+          void new ClipboardItem(parts);
+        setImmediate(() => {});
+        requestIdleCallback(() => {});
+        addEventListener("resize", () => {});
+      }`;
+    expect(unresolved(src)).toEqual([]);
+  });
+});

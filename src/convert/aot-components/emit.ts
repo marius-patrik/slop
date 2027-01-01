@@ -8,10 +8,13 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ComponentIndex, Loss, Module } from "../ir";
 import {
-  emitComponent, moduleFile, type EmittedComponent, type Wf1Ref,
+  emitComponent, findComponentFn, moduleFile, modulePath,
+  type EmittedComponent, type Wf1Ref,
 } from "./component";
-import { rustStr, snake } from "../aot/expr";
-import { buildComponentResolver } from "./resolve-components";
+import { pascal, rustStr, snake } from "../aot/expr";
+import {
+  buildComponentResolver, structNameFor,
+} from "./resolve-components";
 import { buildWf1Resolver } from "./wf1-resolve";
 import { extractIcons, iconTableRs, type IconData } from "../host-icons";
 
@@ -89,25 +92,82 @@ export function emitComponents(modules: Module[],
     components: ComponentIndex[],
     opts: { remBasePx?: number; wf1?: boolean;
       cssVars?: Record<string, string> } = {}): EmittedComponent[] {
-  const known = buildComponentResolver(modules, components);
-  const wf1Resolve = opts.wf1 ? buildWf1Resolver(modules) : undefined;
   const byModule = new Map(modules.map((m) => [m.id, m]));
+  // Canonical identity: one underlying function = one emission.
+  // `export function Foo` + `export default Foo` (and memo/alias
+  // wrappers of the same fn) are aliases of one component, not
+  // duplicates: emit once under the canonical name (non-default
+  // preferred), alias entries become type aliases. Distinct
+  // functions whose names pascal-case to the same struct are
+  // renamed deterministically instead of dropped.
+  const identityOf = new Map<string, object>();
+  for (const comp of components) {
+    const mod = byModule.get(comp.module);
+    const fn = mod ? findComponentFn(mod, comp.name) : null;
+    if (fn) identityOf.set(`${comp.module}#${comp.name}`, fn);
+  }
+  const groups = new Map<object, ComponentIndex[]>();
+  for (const comp of components) {
+    const id = identityOf.get(`${comp.module}#${comp.name}`);
+    if (!id) continue;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id)!.push(comp);
+  }
+  const canonical = new Map<string, { id: string; structName: string }>();
+  const takenByModule = new Map<string, Set<string>>();
+  const claimName = (module: string, base: string, comp: ComponentIndex) => {
+    const taken = takenByModule.get(module) ?? new Set<string>();
+    takenByModule.set(module, taken);
+    let name = base;
+    if (taken.has(name)) {
+      const distinguishing = pascal(comp.name.replace(/[^A-Za-z0-9]+/g, " "));
+      name = distinguishing && distinguishing !== base
+        ? `${base}${distinguishing}` : `${base}2`;
+      let i = 2;
+      while (taken.has(name)) name = `${base}${++i}`;
+    }
+    taken.add(name);
+    return name;
+  };
+  for (const comp of components) {
+    const key = `${comp.module}#${comp.name}`;
+    if (canonical.has(key)) continue;
+    const id = identityOf.get(key);
+    const group = id ? groups.get(id)! : [comp];
+    const head = group.find((c) => c.name !== "default") ?? group[0]!;
+    const structName = claimName(head.module, structNameFor(head), head);
+    for (const c of group)
+      canonical.set(`${c.module}#${c.name}`,
+        { id: head.id, structName });
+  }
+  const known = buildComponentResolver(modules, components, canonical);
+  const wf1Resolve = opts.wf1 ? buildWf1Resolver(modules) : undefined;
   const out: EmittedComponent[] = [];
-  const seen = new Set<string>();
+  const emittedIdentities = new Set<object>();
   for (const comp of components) {
     const mod = byModule.get(comp.module);
     if (!mod) continue;
-    const emitted = emitComponent(mod, comp, known, { ...opts, wf1Resolve });
-    const key = `${emitted.rustModule}::${emitted.structName}`;
-    if (seen.has(key)) {
-      emitted.losses.push({ tier: "T1", construct: "wf2/duplicate-component",
-        file: comp.module, line: 1,
-        message: `duplicate component ${key} in same module; first emission kept` });
-      out.push({ ...emitted, code: "" });
+    const key = `${comp.module}#${comp.name}`;
+    const canon = canonical.get(key)!;
+    const id = identityOf.get(key);
+    if (id && emittedIdentities.has(id)) {
+      // Alias of an already-emitted component: type alias when its
+      // own struct name differs, nothing when it is the same name.
+      const own = structNameFor(comp);
+      const taken = takenByModule.get(comp.module)!;
+      const alias = own !== canon.structName && !taken.has(own);
+      if (alias) taken.add(own);
+      out.push({
+        id: comp.id, name: comp.name, module: comp.module,
+        rustModule: modulePath(comp.module), structName: canon.structName,
+        code: alias ? `pub type ${own} = ${canon.structName};` : "",
+        losses: [], wf1Refs: [], handlers: [], effects: 0, stateSlots: 0,
+      });
       continue;
     }
-    seen.add(key);
-    out.push(emitted);
+    if (id) emittedIdentities.add(id);
+    out.push(emitComponent(mod, comp, known,
+      { ...opts, wf1Resolve, structName: canon.structName }));
   }
   return out;
 }

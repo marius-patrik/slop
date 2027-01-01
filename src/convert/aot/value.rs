@@ -2241,6 +2241,29 @@ pub fn global(name: &str) -> Value {
         "undefined" => Value::Undefined,
         "NaN" => Value::Num(f64::NAN),
         "Infinity" => Value::Num(f64::INFINITY),
+        "setImmediate" => Value::func(|a| set_timeout(arg(a, 0), 0.0,
+            a.get(1..).unwrap_or(&[]).to_vec(), false)),
+        "clearImmediate" => Value::func(|a| {
+            clear_timer(arg(a, 0).to_num()); Value::Undefined
+        }),
+        "requestIdleCallback" => Value::func(|a| {
+            host_dispatch("requestIdleCallback", a)
+        }),
+        "cancelIdleCallback" => Value::func(|_| Value::Undefined),
+        "ClipboardItem" => Value::func(|a| Value::object(vec![
+            ("__clipboard_item".into(), Value::Bool(true)),
+            ("parts".into(), arg(a, 0)),
+        ])),
+        "addEventListener" | "removeEventListener" | "dispatchEvent"
+        | "postMessage" | "confirm" | "prompt" | "getSelection"
+        | "scrollTo" | "scrollBy" | "print" | "stop" | "focus" | "blur"
+        | "open" | "close" | "moveTo" | "resizeTo"
+        | "showOpenFilePicker" | "showSaveFilePicker"
+        | "showDirectoryPicker" => {
+            let kind = name.to_string();
+            Value::func(move |a| host_dispatch(&kind, a))
+        }
+        "screen" | "parent" | "top" | "opener" => marker_obj(name),
         _ => Value::Undefined,
     }
 }
