@@ -673,7 +673,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             `__ctx.set("_currentValue", ${valueCode}); ` +
             `let __children: Vec<Node> = ${childVec}.into_iter()` +
             `.map(__rt_materialize).collect(); ` +
-            `__ctx.set("_currentValue", __prev); ` +
+            // Lazy surface elements inserted outside this subtree's
+            // synchronous materialization (declarative surfaces) still
+            // belong to this provider in the element tree: keep the
+            // value ambient when there was no outer provider to restore.
+            `if !matches!(__prev, Value::Null | Value::Undefined) { ` +
+            `__ctx.set("_currentValue", __prev); } ` +
             `let mut __n = Node::new(Kind::Fragment); ` +
             `__n.attrs.insert("component".to_string(), ` +
             `serde_json::json!(${rustStr(tag)})); ` +
