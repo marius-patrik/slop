@@ -614,6 +614,14 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        if stats_only {
+            let (zero_t2, handled_map, unhandled_map, losses) = stats_file(&source);
+            if zero_t2 { files_zero_t2 += 1; }
+            for (k, v) in handled_map { *handled.entry(k).or_default() += v; }
+            for (k, v) in unhandled_map { *unhandled.entry(k).or_default() += v; }
+            all_losses.extend((0..losses).map(|_| Value::Null));
+            continue;
+        }
         let (module, ctx) = lower_file(path, &source);
         if !ctx.losses.iter().any(|l| l["tier"] == "T2") {
             files_zero_t2 += 1;
@@ -643,4 +651,91 @@ fn main() {
         "stats": stats,
     });
     println!("{}", serde_json::to_string(&out).unwrap());
+}
+
+// ---- fast stats path: count constructs without building IR values ----
+struct StatsVisitor {
+    handled: BTreeMap<String, u64>,
+    unhandled: BTreeMap<String, u64>,
+    lifetimes: u64,
+    t2: bool,
+}
+impl StatsVisitor {
+    fn ok(&mut self, k: &str) { *self.handled.entry(k.into()).or_default() += 1; }
+    fn bad(&mut self, k: &str, t2: bool) {
+        *self.unhandled.entry(k.into()).or_default() += 1;
+        if t2 { self.t2 = true; }
+    }
+}
+impl<'ast> syn::visit::Visit<'ast> for StatsVisitor {
+    fn visit_item(&mut self, i: &'ast syn::Item) {
+        self.ok("item");
+        match i {
+            syn::Item::Fn(_) | syn::Item::Struct(_) | syn::Item::Enum(_)
+            | syn::Item::Trait(_) | syn::Item::Impl(_) | syn::Item::Type(_)
+            | syn::Item::Const(_) | syn::Item::Static(_) | syn::Item::Use(_) => {}
+            syn::Item::Mod(m) => {
+                if m.content.is_none() { self.bad("rust/mod-file", false); }
+            }
+            syn::Item::Macro(_) => self.bad("rust/macro", false),
+            _ => self.bad("rust/item", true),
+        }
+        syn::visit::visit_item(self, i);
+    }
+    fn visit_expr(&mut self, e: &'ast syn::Expr) {
+        self.ok("expr");
+        match e {
+            syn::Expr::Lit(_) | syn::Expr::Path(_) | syn::Expr::Field(_)
+            | syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Binary(_)
+            | syn::Expr::Unary(_) | syn::Expr::Reference(_) | syn::Expr::Try(_)
+            | syn::Expr::Await(_) | syn::Expr::Tuple(_) | syn::Expr::Array(_)
+            | syn::Expr::Struct(_) | syn::Expr::Range(_) | syn::Expr::Cast(_)
+            | syn::Expr::Match(_) | syn::Expr::If(_) | syn::Expr::Block(_)
+            | syn::Expr::Closure(_) | syn::Expr::Index(_) | syn::Expr::Assign(_)
+            | syn::Expr::Paren(_) | syn::Expr::Group(_) | syn::Expr::Return(_)
+            | syn::Expr::Break(_) | syn::Expr::Continue(_) | syn::Expr::ForLoop(_)
+            | syn::Expr::While(_) | syn::Expr::Loop(_) => {}
+            syn::Expr::Macro(_) => self.bad("rust/macro", false),
+            syn::Expr::Repeat(_) => self.bad("rust/array-repeat", false),
+            _ => self.bad("rust/expr", true),
+        }
+        syn::visit::visit_expr(self, e);
+    }
+    fn visit_pat(&mut self, p: &'ast syn::Pat) {
+        self.ok("pattern");
+        match p {
+            syn::Pat::Ident(_) | syn::Pat::Wild(_) | syn::Pat::Lit(_)
+            | syn::Pat::TupleStruct(_) | syn::Pat::Struct(_) | syn::Pat::Tuple(_)
+            | syn::Pat::Or(_) | syn::Pat::Range(_) | syn::Pat::Reference(_)
+            | syn::Pat::Path(_) | syn::Pat::Paren(_) | syn::Pat::Type(_)
+            | syn::Pat::Rest(_) => {}
+            _ => self.bad("rust/pattern", true),
+        }
+        syn::visit::visit_pat(self, p);
+    }
+    fn visit_local(&mut self, l: &'ast syn::Local) {
+        self.ok("let");
+        if let Some(init) = &l.init {
+            if init.diverge.is_some() { self.bad("rust/let-else", false); }
+        }
+        syn::visit::visit_local(self, l);
+    }
+    fn visit_lifetime(&mut self, _l: &'ast syn::Lifetime) {
+        self.lifetimes += 1;
+    }
+}
+
+fn stats_file(source: &str) -> (bool, BTreeMap<String, u64>, BTreeMap<String, u64>, u64) {
+    let mut v = StatsVisitor { handled: BTreeMap::new(), unhandled: BTreeMap::new(),
+                               lifetimes: 0, t2: false };
+    match syn::parse_file(source) {
+        Ok(file) => syn::visit::Visit::visit_file(&mut v, &file),
+        Err(_) => v.bad("rust/parse-error", true),
+    }
+    if v.lifetimes > 0 {
+        *v.unhandled.entry("rust/lifetime".into()).or_default() += 1;
+    }
+    let losses = v.unhandled.values().sum::<u64>()
+        + v.handled.get("item").copied().unwrap_or(0) * 0;
+    (!v.t2, v.handled, v.unhandled, losses)
 }
