@@ -154,6 +154,34 @@ describe("child component resolution", () => {
     expect(losses[0]!.message).toContain("@base-ui/react/");
   });
 
+  test("base-ui direct root primitives carry kind + element tag", () => {
+    // @base-ui/react/button exports Button itself (no .Root member);
+    // matching only "Root" emitted a tagless Box (round-3 DIFF defect).
+    const { modules, components } = project({
+      "app/b.tsx": `
+        import { Button as ButtonPrimitive } from "@base-ui/react/button";
+        import { Input as InputPrimitive } from "@base-ui/react/input";
+        import { Separator as SeparatorPrimitive } from "@base-ui/react/separator";
+        import { Menu } from "@base-ui/react/menu";
+        export function B() {
+          return <div><ButtonPrimitive>Cancel</ButtonPrimitive>
+            <InputPrimitive /><SeparatorPrimitive />
+            <Menu.Root><Menu.Trigger>open</Menu.Trigger>
+            <Menu.Item>item</Menu.Item></Menu.Root></div>;
+        }`,
+    }, {});
+    const emitted = emitComponents(modules, components);
+    expect(childLosses(emitted)).toEqual([]);
+    const code = emitted.map((c) => c.code).join("\n");
+    expect(code).toContain("Kind::Button");
+    expect(code).toContain('"tag".to_string(), serde_json::json!("button")');
+    expect(code).toContain("Kind::Input");
+    expect(code).toContain('"tag".to_string(), serde_json::json!("input")');
+    // Separator + Menu.Item render divs, not guessed elements.
+    expect(code).toContain('"tag".to_string(), serde_json::json!("div")');
+    expect(code).not.toContain("Kind::Custom");
+  });
+
   test("resolver: export * does not re-export default", () => {
     const { modules, components } = project({
       "app/barrel.tsx": `export * from "./deep";`,

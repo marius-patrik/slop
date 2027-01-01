@@ -521,32 +521,59 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // overlays, Root/Portal/Provider are fragments. Behaviour that
       // has no node equivalent (positioning, focus trap, open state,
       // animation) is a named loss, never a placeholder.
-      const baseUiKind = (() => {
+      // Kind + the DOM element Base UI actually renders (tag attr, so the
+      // converted tree diffs against the React tree element-for-element).
+      // Only elements verified from Base UI's rendered output are claimed;
+      // unknown members carry no tag rather than a guessed one.
+      const baseUi = ((): { kind: string; tag: string | null } | null => {
         if (!imp?.source.startsWith("@base-ui/")) return null;
         const member = tag.includes(".") ? tag.split(".").pop()! : imp.imported;
         const pkg = imp.source.split("/").pop()!;
-        if (member === "Root") {
-          if (pkg === "switch" || pkg === "checkbox") return "Toggle";
-          if (pkg === "slider") return "Slider";
-          if (pkg === "input") return "Input";
-          if (pkg === "button") return "Button";
-          return "Fragment";
+        // Direct root primitives: @base-ui/react/button exports `Button`
+        // itself (rendered as <button>), likewise Input/Separator. These
+        // have no `.Root` member; matching only "Root" dropped Button to
+        // a tagless Box (round-3 DIFF defect).
+        const directRoot = !tag.includes(".") &&
+          member.toLowerCase() === pkg.replace(/-/g, "");
+        if (member === "Root" || directRoot) {
+          if (pkg === "switch" || pkg === "checkbox")
+            return { kind: "Toggle", tag: "button" };
+          if (pkg === "slider") return { kind: "Slider", tag: "div" };
+          if (pkg === "input") return { kind: "Input", tag: "input" };
+          if (pkg === "button") return { kind: "Button", tag: "button" };
+          if (pkg === "separator") return { kind: "Box", tag: "div" };
+          if (["tabs", "radio-group", "scroll-area", "progress",
+               "collapsible", "toolbar", "toggle-group", "accordion",
+               "fieldset", "form", "number-field", "otp-field",
+               "autocomplete", "combobox"].includes(pkg))
+            return { kind: "Box", tag: "div" };
+          if (pkg === "avatar") return { kind: "Box", tag: "span" };
+          return { kind: "Fragment", tag: null };
         }
-        if (["Provider", "Portal", "Group"].includes(member)) return "Fragment";
-        if (["Trigger", "Close", "Action", "Item", "CheckboxItem",
-             "RadioItem", "SubmenuTrigger", "Tab", "Toggle"]
-            .includes(member)) return "Button";
+        if (["Provider", "Portal", "Group"].includes(member))
+          return { kind: "Fragment", tag: null };
+        // Items render as divs (role=menuitem/option) but stay focusable
+        // Button kind; triggers/close/tab render real <button>s.
+        if (["Item", "CheckboxItem", "RadioItem"].includes(member))
+          return { kind: "Button", tag: "div" };
+        if (["Trigger", "Close", "Action", "SubmenuTrigger", "Tab",
+             "Toggle"].includes(member))
+          return { kind: "Button", tag: "button" };
         if (["Popup", "Positioner", "Viewport", "Backdrop", "Content"]
-            .includes(member)) return "Overlay";
+            .includes(member))
+          return { kind: "Overlay", tag: "div" };
         if (["Icon", "Indicator", "Arrow", "CheckboxItemIndicator",
              "ItemIndicator", "ScrollUpArrow", "ScrollDownArrow"]
-            .includes(member)) return "Icon";
-        if (member === "Input") return "Input";
-        if (member === "Image") return "Image";
-        // Title/Description/Label/Value/ItemText/Separator/Panel/List/
+            .includes(member))
+          return { kind: "Icon", tag: "svg" };
+        if (member === "Input") return { kind: "Input", tag: "input" };
+        if (member === "Image") return { kind: "Image", tag: "img" };
+        if (member === "Separator") return { kind: "Box", tag: "div" };
+        // Title/Description/Label/Value/ItemText/Panel/List/
         // Track/Thumb/Fallback/...: structural box with real children.
-        return "Box";
+        return { kind: "Box", tag: null };
       })();
+      const baseUiKind = baseUi?.kind ?? null;
       const embedKind = imp?.source.includes("monaco") ? "monaco"
         : imp?.source.includes("xyflow") ? "xyflow"
         : imp?.source.includes("tiptap") ? "tiptap"
@@ -586,8 +613,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           c.loss("T1", "wf2/host-embed",
             `<${tag}> from ${imp!.source} rendered as Embed(${embedKind}); ` +
             `host surface wiring is a surface obligation`);
+        const hostTag = baseUi?.tag
+          ?? (imp?.source === "motion/react" && tag.startsWith("motion.")
+            ? tag.slice(7) : null)
+          ?? (imp?.source === "@hugeicons/react" ? "svg" : null);
         return `{ let mut __n = Node::new(Kind::${hostKind}); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          (hostTag ? `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(hostTag)})); ` : "") +
           (embedKind ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(embedKind)})); ` : "") +
           `__n.children = ${childVec}; ${spreadCode}` +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
