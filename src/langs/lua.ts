@@ -374,7 +374,32 @@ function transform<T>(node: T, losses: Losses): T {
 
 // ---- emit ----
 
-const isStr = (e: Expr) => e.kind === "string" || e.kind === "interp";
+const isStr = (e: Expr): boolean => e.kind === "string" || e.kind === "interp" ||
+  (e.kind === "name" && strVars.has(e.name)) ||
+  (e.kind === "binary" && e.op === "+" && (isStr(e.left) || isStr(e.right)));
+const strVars = new Set<string>();
+function scanStrVars(module: Module, isStr: (e: Expr) => boolean) {
+  strVars.clear();
+  const walk = (x: unknown): void => {
+    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (!x || typeof x !== "object") return;
+    const o = x as Record<string, unknown>;
+    if (o.kind === "let" && typeof o.name === "string" &&
+        ((o.type as { kind?: string } | undefined)?.kind === "string" ||
+         (o.init && isStr(o.init as Expr)))) strVars.add(o.name);
+    if (o.kind === "assign" && o.op === "+=" &&
+        (o.target as { kind?: string; name?: string })?.kind === "name" &&
+        o.value && isStr(o.value as Expr))
+      strVars.add((o.target as { name: string }).name);
+    if (o.kind === "forEach" && typeof o.name === "string" &&
+        (o.iter as { kind?: string; items?: Expr[] })?.kind === "array" &&
+        (o.iter as { items: Expr[] }).items[0] &&
+        isStr((o.iter as { items: Expr[] }).items[0]!))
+      strVars.add(o.name);
+    Object.values(o).forEach(walk);
+  };
+  walk(module);
+}
 
 function expr(e: Expr, losses: Losses): string {
   const self = (x: Expr) => expr(x, losses);
@@ -395,6 +420,17 @@ function expr(e: Expr, losses: Losses): string {
     case "binary": {
       if (e.op === "+" && (isStr(e.left) || isStr(e.right)))
         return `(${self(e.left)} .. ${self(e.right)})`;
+      if (e.op === "*" && (isStr(e.left) || isStr(e.right) ||
+          e.left.kind === "array" || e.right.kind === "array")) {
+        // string repeat (IR __repeat on other lineages): "ab" * 2
+        const str = isStr(e.left) ? e.left : isStr(e.right) ? e.right : null;
+        if (!str) {
+          losses.t2("lua/repeat", "array repetition has no Lua value form in this subset");
+          return "nil";
+        }
+        const n = str === e.left ? e.right : e.left;
+        return `string.rep(${self(str)}, math.max(${self(n)}, 0))`;
+      }
       const op = { "&&": "and", "||": "or", "!=": "~=", "**": "^" }[e.op] ?? e.op;
       return `(${self(e.left)} ${op} ${self(e.right)})`;
     }
@@ -409,18 +445,48 @@ function expr(e: Expr, losses: Losses): string {
           case "int": return `math.floor(${args[0] ?? "0"})`;
           case "float": return `tonumber(${args[0] ?? "0"})`;
           case "bool": return `(not not ${args[0] ?? "nil"})`;
+          case "__at": {
+            // xs[-1] is last; Lua is 1-based: xs[#xs], xs[#xs - 3]
+            const obj = args[0]!, idx = e.args[1];
+            if (idx?.kind === "unary" && idx.op === "-" && idx.expr.kind === "int")
+              return idx.expr.value === 1 ? `${obj}[#${obj}]`
+                : `${obj}[#${obj} - ${idx.expr.value - 1}]`;
+            if (idx?.kind === "int")
+              return idx.value < 0 ? `${obj}[#${obj} + ${idx.value + 1}]`
+                : `${obj}[${idx.value + 1}]`;
+            return `${obj}[(${args[1]} < 0 and #${obj} + ${args[1]} + 1 or ${args[1]} + 1)]`;
+          }
+          case "__repeat":
+            return e.args[0]?.kind === "array"
+              ? (losses.t2("lua/repeat", "array repetition has no Lua value form in this subset"), "nil")
+              : `string.rep(${args[0]}, math.max(${args[1]}, 0))`;
           case "range":
             losses.t1("lua/range", "range() has no Lua stdlib equivalent; emitted verbatim");
             return `range(${args.join(", ")})`;
           default: return `${e.callee.name}(${args.join(", ")})`;
         }
       }
+      if (e.callee.kind === "member" && e.callee.name === "join" && e.args[0]) {
+        const obj = e.callee.object;
+        return isStr(obj)
+          ? `table.concat(${args[0]}, ${self(obj)})`
+          : `table.concat(${self(obj)}, ${args[0]})`;
+      }
       return `${self(e.callee)}(${args.join(", ")})`;
     }
     case "member": return `${self(e.object)}.${e.name}`;
-    case "index":
+    case "index": {
+      // Negative literal index counts from the end (xs[-1] is last);
+      // other indexes cross unrebased under the T1 policy above.
+      const idx = e.index, obj = self(e.object);
+      const neg = idx.kind === "unary" && idx.op === "-" && idx.expr.kind === "int"
+        ? idx.expr.value
+        : idx.kind === "int" && idx.value < 0 ? -idx.value : null;
+      if (neg !== null)
+        return neg === 1 ? `${obj}[#${obj}]` : `${obj}[#${obj} - ${neg - 1}]`;
       losses.t1("lua/index-base", "Lua indexes from 1; index expression not rebased");
-      return `${self(e.object)}[${self(e.index)}]`;
+      return `${obj}[${self(e.index)}]`;
+    }
     case "lambda": {
       const params = e.params.map((x) => x.name).join(", ");
       return Array.isArray(e.body)
@@ -443,7 +509,13 @@ function ifStr(s: Extract<Stmt, { kind: "if" }>, losses: Losses, kw: string): st
 function stmt(s: Stmt, losses: Losses): string {
   switch (s.kind) {
     case "let": return `local ${s.name}${s.init ? ` = ${expr(s.init, losses)}` : ""}`;
-    case "assign": return `${expr(s.target, losses)} ${s.op === "=" ? "=" : `= ${expr(s.target, losses)} ${s.op[0]}`}${s.op === "=" ? ` ${expr(s.value, losses)}` : ` ${expr(s.value, losses)}`}`;
+    case "assign": {
+      // string += is concat (..), not arithmetic (+ crashes/0)
+      if (s.op === "+=" && (isStr(s.value) ||
+          (s.target.kind === "name" && strVars.has(s.target.name))))
+        return `${expr(s.target, losses)} = ${expr(s.target, losses)} .. ${expr(s.value, losses)}`;
+      return `${expr(s.target, losses)} ${s.op === "=" ? "=" : `= ${expr(s.target, losses)} ${s.op[0]}`}${s.op === "=" ? ` ${expr(s.value, losses)}` : ` ${expr(s.value, losses)}`}`;
+    }
     case "return": return `return${s.value ? " " + expr(s.value, losses) : ""}`;
     case "expr": return expr(s.expr, losses);
     case "if": return ifStr(s, losses, "if");
@@ -531,6 +603,7 @@ export const lua = definePreset({
   },
   emit(module) {
     const losses = new Losses();
+    scanStrVars(module, isStr);
     const out: string[] = [];
     for (const d of module.decls) {
       switch (d.kind) {

@@ -5899,6 +5899,19 @@ function shellCommandStmt(t: string, lang: string, known: Set<string>,
     callee: { kind: "name", name },
     args: args.map((a) => shellArgExpr(a, known, lang, losses)) } };
 }
+/** continue in a while-bridged loop must run the step first, else it
+ * loops forever. Nested loops keep their own continue. */
+function continueWithStep(ss: Stmt[], step: Stmt): Stmt[] {
+  return ss.flatMap((s): Stmt[] => {
+    if (s.kind === "continue") return [step, s];
+    if (s.kind === "if") return [{ ...s, then: continueWithStep(s.then, step),
+      else: s.else ? continueWithStep(s.else, step) : undefined }];
+    if (s.kind === "try") return [{ ...s, body: continueWithStep(s.body, step),
+      catchBody: s.catchBody ? continueWithStep(s.catchBody, step) : undefined,
+      finallyBody: s.finallyBody ? continueWithStep(s.finallyBody, step) : undefined }];
+    return [s];
+  });
+}
 function exprToShell(e: Expr, lang: string, losses: Losses, value = false,
     argPos = false): string {
   switch (e.kind) {
@@ -7061,9 +7074,11 @@ function emitPosixFamily(decls: Decl[], lang: string,
           ...stmt({ kind: "while",
             cond: { kind: "binary", op: s.inclusive ? "<=" : "<",
               left: { kind: "name", name: s.name }, right: s.to },
-            body: [...s.body, { kind: "assign",
+            body: [...continueWithStep(s.body, { kind: "assign",
               target: { kind: "name", name: s.name }, op: "+=",
-              value: { kind: "int", value: 1 } }] }, depth)];
+              value: { kind: "int", value: 1 } }),
+              { kind: "assign", target: { kind: "name", name: s.name },
+                op: "+=", value: { kind: "int", value: 1 } }] }, depth)];
       case "forC": {
         if (lang === "posix-shell") {
           losses.t2(`${lang}/for-c`, "C-style for loop has no POSIX shell form");
@@ -8961,7 +8976,11 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
             } else value = wordExpr(valueWord);
             const elem = /^([A-Za-z_][\w:]*)\((.*)\)$/.exec(name);
             if (elem) {
-              known.add(sanitize(elem[1]!));
+              if (!known.has(sanitize(elem[1]!))) {
+                known.add(sanitize(elem[1]!));
+                out.push({ kind: "let", name: sanitize(elem[1]!),
+                  mutable: true, init: { kind: "map", entries: [] } });
+              }
               out.push({ kind: "assign",
                 target: { kind: "index",
                   object: { kind: "name", name: sanitize(elem[1]!) },
@@ -9423,14 +9442,24 @@ export const expect = declPreset("lang/expect", "Expect", ["exp"],
             if (sub === "set" && args.length >= 4) {
               const name = argText(1);
               if (name) {
-                known.add(sanitize(name));
-                let target: Expr = { kind: "name", name: sanitize(name) };
-                for (const w of args.slice(2, -1))
-                  target = { kind: "index", object: target,
-                    index: wordExpr(w) };
+                const varName = sanitize(name);
+                const keys = args.slice(2, -1).map(wordExpr);
+                const value = wordExpr(args[args.length - 1]!);
                 note("T1", "expect/dict", "dict set lowered to index assign");
-                out.push({ kind: "assign", target, op: "=",
-                  value: wordExpr(args[args.length - 1]!) });
+                if (!known.has(varName)) {
+                  // Tcl creates the dict; TS/Python need a declaration
+                  // first (d["a"] = 1 on an undeclared d crashes).
+                  known.add(varName);
+                  let init: Expr = value;
+                  for (const k of [...keys].reverse())
+                    init = { kind: "map", entries: [{ key: k, value: init }] };
+                  out.push({ kind: "let", name: varName, mutable: true, init });
+                } else {
+                  let target: Expr = { kind: "name", name: varName };
+                  for (const k of keys)
+                    target = { kind: "index", object: target, index: k };
+                  out.push({ kind: "assign", target, op: "=", value });
+                }
                 break;
               }
             }

@@ -5296,10 +5296,11 @@ function emitZsh(decls: Decl[], losses: Losses): string {
         return [`${ind}while ${cond(s.cond)}; do`,
           ...s.body.flatMap((x) => stmt(x, depth + 1)), `${ind}done`];
       case "forRange":
-        return [`${ind}${s.name}=${val(s.from)}`,
-          `${ind}while (( ${s.name} ${s.inclusive ? "<=" : "<"} ${arith(s.to)} )); do`,
+        // C-style for: continue still increments (while+tail-incr
+        // looped forever on continue)
+        return [`${ind}for (( ${s.name} = ${arith(s.from)}; ${s.name} ${s.inclusive ? "<=" : "<"} ${arith(s.to)}; ${s.name}++ )); do`,
           ...s.body.flatMap((x) => stmt(x, depth + 1)),
-          `${ind}  (( ${s.name}++ ))`, `${ind}done`];
+          `${ind}done`];
       case "forEach": {
         const iter = s.iter.kind === "name"
           ? `"\${${s.iter.name}[@]}"`
@@ -5390,6 +5391,19 @@ function emitZsh(decls: Decl[], losses: Losses): string {
   return out.join("\n").trimEnd() + "\n";
 }
 
+/** continue in a while-bridged loop must run the step first, else it
+ * loops forever. Nested loops keep their own continue. */
+function continueWithStep(ss: Stmt[], step: Stmt): Stmt[] {
+  return ss.flatMap((s): Stmt[] => {
+    if (s.kind === "continue") return [step, s];
+    if (s.kind === "if") return [{ ...s, then: continueWithStep(s.then, step),
+      else: s.else ? continueWithStep(s.else, step) : undefined }];
+    if (s.kind === "try") return [{ ...s, body: continueWithStep(s.body, step),
+      catchBody: s.catchBody ? continueWithStep(s.catchBody, step) : undefined,
+      finallyBody: s.finallyBody ? continueWithStep(s.finallyBody, step) : undefined }];
+    return [s];
+  });
+}
 function emitShell(decls: Decl[], lang: ShellLang, losses: Losses): string {
   if (lang === "zsh") return emitZsh(decls, losses);
   const nameRef = lang === "xonsh" ? (n: string) => n : (n: string) => `$${n}`;
@@ -5650,12 +5664,13 @@ function emitShell(decls: Decl[], lang: ShellLang, losses: Losses): string {
       }
       case "forRange": {
         losses.t1(`${lang}/for-range`, "range loop bridged as a while loop");
+        const step: Stmt = { kind: "assign",
+          target: { kind: "name", name: s.name }, op: "+=",
+          value: { kind: "int", value: 1 } };
         return stmt({ kind: "while",
           cond: { kind: "binary", op: s.inclusive ? "<=" : "<",
             left: { kind: "name", name: s.name }, right: s.to },
-          body: [...s.body, { kind: "assign",
-            target: { kind: "name", name: s.name }, op: "+=",
-            value: { kind: "int", value: 1 } }] }, depth);
+          body: [...continueWithStep(s.body, step), step] }, depth);
       }
       case "forC": {
         losses.t1(`${lang}/for-c`, "C-style for bridged as init + while + step");
@@ -5663,7 +5678,8 @@ function emitShell(decls: Decl[], lang: ShellLang, losses: Losses): string {
           ...(s.init ? stmt(s.init, depth) : []),
           ...stmt({ kind: "while",
             cond: s.cond ?? { kind: "bool", value: true },
-            body: [...s.body, ...(s.step ? [s.step] : [])] }, depth)];
+            body: [...(s.step ? continueWithStep(s.body, s.step) : s.body),
+            ...(s.step ? [s.step] : [])] }, depth)];
       }
       case "try": {
         if (lang === "xonsh")

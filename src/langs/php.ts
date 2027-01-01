@@ -713,10 +713,35 @@ export function phpType(t?: Type): string | null {
 const escLit = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$");
 const stringish = (e: Expr): boolean =>
   e.kind === "string" || e.kind === "interp" ||
+  (e.kind === "name" && strVars.has(e.name)) ||
   (e.kind === "call" && e.callee.kind === "member" &&
     ["upper", "lower", "trim", "title", "capitalize", "toString", "join", "repeat"].includes(e.callee.name)) ||
   (e.kind === "call" && e.callee.kind === "name" && e.callee.name === "str") ||
   (e.kind === "binary" && e.op === "+" && (stringish(e.left) || stringish(e.right)));
+
+const strVars = new Set<string>();
+function scanStrVars(module: Module, stringish: (e: Expr) => boolean) {
+  strVars.clear();
+  const walk = (x: unknown): void => {
+    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (!x || typeof x !== "object") return;
+    const o = x as Record<string, unknown>;
+    if (o.kind === "let" && typeof o.name === "string" &&
+        ((o.type as { kind?: string } | undefined)?.kind === "string" ||
+         (o.init && stringish(o.init as Expr)))) strVars.add(o.name);
+    if (o.kind === "assign" && o.op === "+=" &&
+        (o.target as { kind?: string; name?: string })?.kind === "name" &&
+        o.value && stringish(o.value as Expr))
+      strVars.add((o.target as { name: string }).name);
+    if (o.kind === "forEach" && typeof o.name === "string" &&
+        (o.iter as { kind?: string; items?: Expr[] })?.kind === "array" &&
+        (o.iter as { items: Expr[] }).items[0] &&
+        stringish((o.iter as { items: Expr[] }).items[0]!))
+      strVars.add(o.name);
+    Object.values(o).forEach(walk);
+  };
+  walk(module);
+}
 const unparen = (s: string) => s.startsWith("(") && s.endsWith(")") ? s.slice(1, -1) : s;
 
 function expr(e: Expr, losses: Losses): string {
@@ -764,7 +789,8 @@ function expr(e: Expr, losses: Losses): string {
       if (e.callee.kind === "name") {
         switch (e.callee.name) {
           case "print": return `print ${args[0] ?? '""'}`;
-          case "len": return `count(${args[0] ?? "[]"})`;
+          case "len": return e.args[0] && stringish(e.args[0])
+            ? `strlen(${args[0]})` : `count(${args[0] ?? "[]"})`;
           case "str": return `(string)(${args[0] ?? '""'})`;
           case "int": return `(int)(${args[0] ?? "0"})`;
           case "float": return `(float)(${args[0] ?? "0"})`;
@@ -915,7 +941,8 @@ function stmt(s: Stmt, losses: Losses): string {
   switch (s.kind) {
     case "let": return `$${s.name} = ${s.init ? expr(s.init, losses) : "null"};`;
     case "assign": {
-      const op = s.op === "+=" && stringish(s.value) ? ".=" : s.op;
+      const op = s.op === "+=" && (stringish(s.value) ||
+        (s.target.kind === "name" && strVars.has(s.target.name))) ? ".=" : s.op;
       return `${expr(s.target, losses)} ${op} ${expr(s.value, losses)};`;
     }
     case "return": return `return${s.value ? " " + expr(s.value, losses) : ""};`;
@@ -1069,6 +1096,7 @@ export const php = definePreset({
     return { module, losses };
   },
   emit(module) {
+    scanStrVars(module, stringish);
     const losses = new Losses();
     const out: string[] = [];
     for (const d of module.decls) {

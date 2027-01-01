@@ -701,7 +701,8 @@ function makeParser(source: string, losses: Losses): Parser {
 // ---- emit ----
 
 type Ctx = { losses: Losses; fns: Set<string>; declared: Set<string>;
-  classes: Set<string>; strVars: Set<string>; mapVars?: Set<string>; fnRets: Map<string, string | undefined>;
+  classes: Set<string>; strVars: Set<string>; mapVars?: Set<string>;
+  numArrVars?: Set<string>; fnRets: Map<string, string | undefined>;
   inFn: boolean; trySeq: { n: number };
   inTry?: { ret: string; has: string } };
 /** String-shaped expr, recursively: ("hello" . "-") + $name is concat,
@@ -712,6 +713,14 @@ const isStr = (e: Expr, ctx?: Ctx): boolean =>
   (e.kind === "name" && !!ctx?.strVars.has(e.name)) ||
   (e.kind === "call" && e.callee.kind === "name" &&
     (e.callee.name === "str" || ctx?.fnRets.get(e.callee.name) === "string"));
+/** Known all-numeric array (literal, or var last bound to one): sorted()
+ *  on it is a plain numeric sort, no per-element cmp/<=> dispatch. */
+const isNumArr = (e: Expr | undefined, ctx: Ctx): boolean =>
+  !!e && (e.kind === "array"
+    ? e.items.every((x) => x.kind === "int" || x.kind === "float" ||
+        (x.kind === "unary" && x.op === "-" &&
+          (x.expr.kind === "int" || x.expr.kind === "float")))
+    : e.kind === "name" && !!ctx.numArrVars?.has(e.name));
 /** Bool-shaped expr: canonical print is true/false, never Perl 1/"" . */
 const isBool = (e: Expr): boolean =>
   e.kind === "bool" ||
@@ -815,15 +824,22 @@ function expr(e: Expr, ctx: Ctx): string {
               `((${x} =~ ${numRe} && ${y} =~ ${numRe}) ? (${x} <=> ${y}) : (${x} cmp ${y}))`;
             const key = kw.get("key");
             const rev = kw.get("reverse");
+            // Known-numeric, no key: real reverse sort (reverse of the
+            // ascending numeric sort), not a negated hybrid comparator.
+            const numeric = !(key && key.kind !== "null") && isNumArr(src, ctx);
             const sortWith = (neg: boolean) => key && key.kind !== "null"
               ? `do { my $__k = ${key.kind === "name" && key.name === "len"
                   ? "sub { ref($_[0]) eq \"ARRAY\" ? scalar(@{$_[0]}) : length($_[0]) }"
                   : self(key)}; ` +
                 `[sort { ${neg ? "-" : ""}${cmpOf("$__k->($a)", "$__k->($b)")} } ${list}] }`
+              : numeric ? `[sort { $a <=> $b } ${list}]`
               : `[sort { ${neg ? "-" : ""}${cmpOf("$a", "$b")} } ${list}]`;
             if (!rev || (rev.kind === "bool" && !rev.value)) return sortWith(false);
-            if (rev.kind === "bool" && rev.value) return sortWith(true);
-            return `((${self(rev)}) ? ${sortWith(true)} : ${sortWith(false)})`;
+            if (rev.kind === "bool" && rev.value)
+              return numeric ? `[reverse @{${sortWith(false)}}]` : sortWith(true);
+            return numeric
+              ? `((${self(rev)}) ? [reverse @{${sortWith(false)}}] : ${sortWith(false)})`
+              : `((${self(rev)}) ? ${sortWith(true)} : ${sortWith(false)})`;
           }
           case "any": case "all": {
             if (ctx.fns.has(e.callee.name)) return `${e.callee.name}(${args.join(", ")})`;
@@ -939,12 +955,19 @@ function stmt(s: Stmt, ctx: Ctx): string {
         ctx.strVars.add(s.name);
       if (s.type?.kind === "map" || s.init?.kind === "map")
         (ctx.mapVars ??= new Set()).add(s.name);
+      if (s.init && isNumArr(s.init, ctx))
+        (ctx.numArrVars ??= new Set()).add(s.name);
+      else if (s.init) ctx.numArrVars?.delete(s.name);
       if (ctx.declared.has(s.name)) // re-let (Python reassignment) -> assign
         return `$${s.name} = ${s.init ? self(s.init) : "undef"};`;
       ctx.declared.add(s.name);
       return `my $${s.name}${s.init ? ` = ${self(s.init)}` : ""};`;
     }
     case "assign": {
+      if (s.op === "=" && s.target.kind === "name") {
+        if (isNumArr(s.value, ctx)) (ctx.numArrVars ??= new Set()).add(s.target.name);
+        else ctx.numArrVars?.delete(s.target.name);
+      }
       const op = s.op === "+=" && (isStr(s.value, ctx) ||
         (s.target.kind === "name" && ctx.strVars.has(s.target.name))) ? ".=" : s.op;
       return `${self(s.target)} ${op} ${self(s.value)};`;

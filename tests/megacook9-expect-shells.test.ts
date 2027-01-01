@@ -152,7 +152,7 @@ describe("expect values: dict/list/string/expr", () => {
     expect(ts.code).toContain('expect_out["1,string"]');
     expect(ts.code).toContain("xs.includes(x)");
     const back = roundtrip(src, "expect");
-    expect(back).toContain("set cfg(host) \"example.com\"");
+    expect(back).toContain('dict set cfg "host" "example.com"'); // declare-first dict (Track C)
     expect(back).toContain("$expect_out(1,string)");
     expect(back).toContain("{$x in $xs}");
   });
