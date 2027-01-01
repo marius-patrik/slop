@@ -632,6 +632,11 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
       value: SPACING[m[1]!] ?? `${Number(m[1]) * 0.25}rem` }]);
   if ((m = body.match(/^opacity-(\d+)$/)))
     return done([{ property: "opacity", value: String(Number(m[1]) / 100) }]);
+  // font-(--var): weight vs family by var name (Tailwind resolves by
+  // the theme namespace the var belongs to)
+  if ((m = body.match(/^font-\(--([a-z0-9-]+)\)$/)))
+    return done([{ property: /weight/.test(m[1]!) ? "font-weight" : "font-family",
+      value: `var(--${m[1]})` }]);
   // text-(length:...) with fallback / calc
   if ((m = body.match(/^text-\(length:(.+)\)$/)))
     return done([{ property: "font-size", value: m[1]!.replace(/_/g, " ") }]);

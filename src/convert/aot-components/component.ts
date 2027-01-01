@@ -118,6 +118,14 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
   const handlers: HandlerDef[] = [];
   const localFns = new Map<string, Expr>();
+  // Module-level functions (incl. local custom hooks): real wf1 items.
+  const moduleFns = new Set<string>();
+  for (const stmt of mod.body) {
+    if (stmt.k === "fnDecl") moduleFns.add(stmt.name);
+    if (stmt.k === "var")
+      for (const d of stmt.decls)
+        if (d.pattern.k === "name") moduleFns.add(d.pattern.name);
+  }
   for (const s of fn.body) {
     if (s.k === "fnDecl") localFns.set(s.name, s.fn);
     if (s.k === "var") for (const d of s.decls)
@@ -251,7 +259,20 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       return inNew ? `__inits.lock().unwrap()[${stateNames.get(name)}].clone()`
         : `self.state.lock().unwrap()[${stateNames.get(name)}].clone()`;
     const imp = imports.get(name);
-    if (!imp) return null;
+    if (!imp) {
+      if (moduleFns.has(name)) {
+        const r = opts.wf1Resolve?.(mod.id, name);
+        if (r && "target" in r) {
+          wf1Refs.push({ module: mod.id, name, target: r.target, host: r.host });
+          return r.target;
+        }
+        wf1Refs.push({ module: mod.id, name,
+          reason: r?.reason ?? "no wf1 crate wired (standalone components crate)" });
+        return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(mod.id)}::` +
+          `${snake(name)}(args))`;
+      }
+      return null;
+    }
     if (imp.resolved) {
       const r = opts.wf1Resolve?.(imp.resolved, imp.imported);
       if (r && "target" in r) {
@@ -365,7 +386,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           (localFns.has(hook.name) && c.env.has(hook.name)
             ? `${rustIdent(hook.name)}.clone()` : null) ??
           `host(${rustStr(hook.name)})`;
-        if (!imports.has(hook.name) && !localFns.has(hook.name))
+        if (!imports.has(hook.name) && !localFns.has(hook.name) &&
+            !moduleFns.has(hook.name))
           c.loss("T1", "wf2/custom-hook-host",
             `custom hook ${hook.name} resolved via host/wf1 binding`);
         const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
@@ -953,6 +975,27 @@ impl ${structName} {
 // that is the default), or is carried verbatim in Style.extra for surfaces
 // to name-drop. Variant decls emit into Style.variants layers. Nothing is
 // silently dropped; unresolvable values are named wf2/style-value losses.
+// Tailwind v4 default palette (oklch), subset covering DockFlow use.
+const TAILWIND_PALETTE: Record<string, string> = {
+  "red-50": "oklch(0.971 0.013 17.38)", "red-100": "oklch(0.936 0.032 17.717)",
+  "red-200": "oklch(0.885 0.062 18.334)", "red-300": "oklch(0.808 0.114 19.571)",
+  "red-400": "oklch(0.704 0.191 22.216)", "red-500": "oklch(0.637 0.237 25.331)",
+  "red-600": "oklch(0.577 0.245 27.325)", "red-700": "oklch(0.505 0.213 27.518)",
+  "red-800": "oklch(0.444 0.177 26.899)", "red-900": "oklch(0.396 0.141 25.723)",
+  "red-950": "oklch(0.258 0.092 26.042)",
+  "orange-500": "oklch(0.705 0.213 47.604)", "amber-500": "oklch(0.769 0.188 70.08)",
+  "yellow-500": "oklch(0.795 0.184 86.047)", "lime-500": "oklch(0.768 0.233 130.85)",
+  "green-500": "oklch(0.723 0.219 149.579)", "emerald-500": "oklch(0.696 0.17 162.48)",
+  "teal-500": "oklch(0.704 0.14 182.503)", "cyan-500": "oklch(0.715 0.143 215.221)",
+  "sky-500": "oklch(0.685 0.169 237.323)", "blue-500": "oklch(0.623 0.214 259.815)",
+  "indigo-500": "oklch(0.585 0.233 277.117)", "violet-500": "oklch(0.606 0.25 292.717)",
+  "purple-500": "oklch(0.627 0.265 303.9)", "fuchsia-500": "oklch(0.667 0.295 322.15)",
+  "pink-500": "oklch(0.656 0.241 354.308)", "rose-500": "oklch(0.645 0.246 16.439)",
+  "slate-500": "oklch(0.554 0.046 257.417)", "gray-500": "oklch(0.551 0.027 264.364)",
+  "zinc-500": "oklch(0.552 0.016 285.938)", "neutral-500": "oklch(0.556 0 0)",
+  "stone-500": "oklch(0.553 0.013 58.071)",
+};
+
 function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     node: string, remBasePx: number): string {
   if (!e.style) return "";
@@ -986,7 +1029,15 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       const name = (comma < 0 ? inner : inner.slice(0, comma)).trim()
         .replace(/^--/, "");
       const fallback = comma < 0 ? null : inner.slice(comma + 1).trim();
-      const themed = ctx.cssVars[name] ?? THEME_DARK[name];
+      const HOST_VARS: Record<string, string> = {
+        // Base UI popup positioning vars, set at runtime to the
+        // available space; surface equivalent is the full surface.
+        "available-height": "100%", "available-width": "100%",
+        "anchor-height": "auto", "anchor-width": "auto",
+      };
+      const palette = name.match(/^color-([a-z]+)-(\d+)$/);
+      const themed = ctx.cssVars[name] ?? THEME_DARK[name] ?? HOST_VARS[name] ??
+        (palette ? TAILWIND_PALETTE[`${palette[1]}-${palette[2]}`] : undefined);
       const replacement = themed !== undefined ? themed : fallback;
       if (replacement === null || replacement === undefined) return null;
       v = v.slice(0, i) + replacement + v.slice(j + 1);
@@ -1128,9 +1179,9 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     if (v === null) return null;
     v = v.trim();
     if (v === "currentColor") return "Color::current()";
-    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb),\s*(.+?)\s+([\d.]+%)(?:\s*,\s*(.+?)(?:\s+([\d.]+%))?)?\)$/s);
+    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb),\s*(.+?)\s+([\d.]+%?)(?:\s*,\s*(.+?)(?:\s+([\d.]+%?))?)?\)$/s);
     if (mix) {
-      const frac = parseFloat(mix[2]!) / 100;
+      const frac = mix[2]!.endsWith("%") ? parseFloat(mix[2]!) / 100 : parseFloat(mix[2]!);
       const parse = (txt: string): [number, number, number, number] | "current" | null => {
         if (txt.trim() === "currentColor") return "current";
         if (txt.trim() === "transparent") return [0, 0, 0, 0];
@@ -1145,7 +1196,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       if (a1 === "current" && Array.isArray(a2) && a2[3] === 0)
         return `Color { r: 0, g: 0, b: 0, a: ${Math.round(255 * frac)}, current: true }`;
       if (!Array.isArray(a1) || !Array.isArray(a2)) return null;
-      const f2 = mix[4] ? parseFloat(mix[4]) / 100 : 1 - frac;
+      const f2 = mix[4] ? (mix[4].endsWith("%") ? parseFloat(mix[4]) / 100 : parseFloat(mix[4])) : 1 - frac;
       const total = frac + f2 || 1;
       const [r, g, b, al] = [0, 1, 2, 3].map((i) =>
         Math.round((a1[i]! * frac + a2[i]! * f2) / total));

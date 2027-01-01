@@ -179,7 +179,7 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
   const addStatic = (text: string) => {
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
-      const decls = tailwindClass(base) ?? extraClass(base);
+      const decls = (/^font-\(--/.test(base) ? extraClass(base) : undefined) ?? tailwindClass(base) ?? extraClass(base);
       if (!decls && ctx.cssClass(base)) {
         const entry = ctx.cssClass(base)!;
         for (const d of entry.decls)
@@ -206,7 +206,7 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
       { when, decls: [], variantDecls: [] };
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
-      const decls = tailwindClass(base) ?? extraClass(base);
+      const decls = (/^font-\(--/.test(base) ? extraClass(base) : undefined) ?? tailwindClass(base) ?? extraClass(base);
       if (!decls && ctx.cssClass(base)) {
         const css = ctx.cssClass(base)!;
         for (const d of css.decls)
@@ -1083,7 +1083,7 @@ export function resolveImportedClassConsts(modules: Module[]): Set<string> {
       const put = (text: string, w?: Expr) => {
         for (const cls of text.split(/\s+/).filter(Boolean)) {
           const { variants, base } = splitVariants(cls);
-          const decls = tailwindClass(base) ?? extraClass(base);
+          const decls = (/^font-\(--/.test(base) ? extraClass(base) : undefined) ?? tailwindClass(base) ?? extraClass(base);
           if (!decls) { out.unknown.push(cls); continue; }
           if (w) {
             const entry = out.conditional.find((c) =>
