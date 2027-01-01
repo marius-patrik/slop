@@ -41,6 +41,19 @@ fn main() {
     println!("{}", surface_tui::snapshot_text(&tree, 80, 24,
         &surface_tui::TuiState::default()));
     println!("TUI losses: {}", surface_tui::losses(&tree).len());
+    for l in surface_tui::losses(&tree) {
+        println!("  tui loss {} {:?}: {}", l.construct, l.node_key, l.message);
+    }
+    // Hover/focus state: Cancel Button focused + hovered, variant layers
+    // (hover bg, focus-visible ring) resolve into the snapshot.
+    let lay = surface_tui::layout(&tree, surface_tui::TuiRect::new(0, 0, 80, 24));
+    let btn = lay.focusables.iter().position(|f| f.handler.is_some());
+    let state = surface_tui::TuiState { focused: btn, hovered: btn,
+        ..surface_tui::TuiState::default() };
+    println!("=== PanelLoading TUI snapshot (Cancel focused+hovered) ===");
+    println!("{}", surface_tui::snapshot_text(&tree, 80, 24, &state));
+    println!("TUI losses (focused+hovered): {}",
+        surface_tui::losses_with(&tree, &state).len());
 
     // ErrorDetails: useState + async handler + dispatch -> re-render
     let mut details = ErrorDetails::new(Value::obj(vec![
@@ -68,7 +81,7 @@ fn main() {
 const runeExample = `
 use rune::{AppSpec, Cx, El};
 use surface_node::{DispatchEvent, Node};
-use surface_rune::{to_el, Dispatch};
+use surface_rune::{losses_with, to_el_with, Dispatch, RuneState};
 use wf2_proof::components::packages::client::src::components::panel_loading::PanelLoading;
 use wf2_proof::support::*;
 
@@ -76,7 +89,15 @@ struct State { tree: Node }
 impl Dispatch for State {
     fn dispatch(&mut self, ev: DispatchEvent) { eprintln!("dispatch: {ev:?}"); }
 }
-fn view(s: &State, _: &mut Cx<State>) -> El { to_el::<State>(&s.tree) }
+fn view(s: &State, _: &mut Cx<State>) -> El {
+    // Cancel Button forced hover+focus: hover/focus-visible variant
+    // layers resolve into the snapshot (identical-to-React state proof).
+    to_el_with::<State>(&s.tree, &RuneState {
+        hovered_key: Some("Button".to_string()),
+        focused_key: Some("Button".to_string()),
+        ..RuneState::default()
+    })
+}
 fn init() -> State {
     let mut loading = PanelLoading::new(Value::obj(vec![
         ("stage", Value::s("Converting pages 3 of 12")),
@@ -86,7 +107,11 @@ fn init() -> State {
     State { tree: loading.render() }
 }
 fn main() {
-    let losses = surface_rune::losses(&init().tree);
+    let losses = losses_with(&init().tree, &RuneState {
+        hovered_key: Some("Button".to_string()),
+        focused_key: Some("Button".to_string()),
+        ..RuneState::default()
+    });
     eprintln!("{} named Rune losses", losses.len());
     for l in &losses { eprintln!("  loss {} {:?}: {}", l.construct, l.node_key, l.message); }
     rune::run(AppSpec::<State>::new("DockFlow PanelLoading (Workflow 2)", (800.0, 500.0), init, view));

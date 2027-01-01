@@ -515,7 +515,45 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `${styleCode(e, c, "__n", remBasePx)} __n }`;
       }
       // Semantic host components with exact element equivalents.
-      const hostKind = imp?.source === "react" &&
+      // Base UI primitives (menu/dialog/select/toast/popover/...): the
+      // compound member name determines the real node structure —
+      // Trigger/Item/Close are buttons, Popup/Positioner/Viewport are
+      // overlays, Root/Portal/Provider are fragments. Behaviour that
+      // has no node equivalent (positioning, focus trap, open state,
+      // animation) is a named loss, never a placeholder.
+      const baseUiKind = (() => {
+        if (!imp?.source.startsWith("@base-ui/")) return null;
+        const member = tag.includes(".") ? tag.split(".").pop()! : imp.imported;
+        const pkg = imp.source.split("/").pop()!;
+        if (member === "Root") {
+          if (pkg === "switch" || pkg === "checkbox") return "Toggle";
+          if (pkg === "slider") return "Slider";
+          if (pkg === "input") return "Input";
+          if (pkg === "button") return "Button";
+          return "Fragment";
+        }
+        if (["Provider", "Portal", "Group"].includes(member)) return "Fragment";
+        if (["Trigger", "Close", "Action", "Item", "CheckboxItem",
+             "RadioItem", "SubmenuTrigger", "Tab", "Toggle"]
+            .includes(member)) return "Button";
+        if (["Popup", "Positioner", "Viewport", "Backdrop", "Content"]
+            .includes(member)) return "Overlay";
+        if (["Icon", "Indicator", "Arrow", "CheckboxItemIndicator",
+             "ItemIndicator", "ScrollUpArrow", "ScrollDownArrow"]
+            .includes(member)) return "Icon";
+        if (member === "Input") return "Input";
+        if (member === "Image") return "Image";
+        // Title/Description/Label/Value/ItemText/Separator/Panel/List/
+        // Track/Thumb/Fallback/...: structural box with real children.
+        return "Box";
+      })();
+      const embedKind = imp?.source.includes("monaco") ? "monaco"
+        : imp?.source.includes("xyflow") ? "xyflow"
+        : imp?.source.includes("tiptap") ? "tiptap"
+        : imp?.source.includes("xterm") ? "xterm" : null;
+      const hostKind = baseUiKind
+        ?? (embedKind ? "Embed" : null)
+        ?? (imp?.source === "react" &&
           (["Fragment", "Suspense", "StrictMode"].includes(imp.imported) ||
            ["React.Fragment", "React.Suspense", "React.StrictMode"]
              .includes(tag))
@@ -531,7 +569,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         : imp?.source === "motion/react" && imp.imported === "AnimatePresence"
           ? "Fragment"
         : imp?.source === "motion/react" && tag.startsWith("motion.")
-          ? (KIND_MAP[tag.slice(7)] ?? "Box") : null;
+          ? (KIND_MAP[tag.slice(7)] ?? "Box") : null);
       if (hostKind) {
         if (imp?.imported === "Suspense" || tag === "React.Suspense")
           c.loss("T1", "wf2/suspense-fallback",
@@ -539,8 +577,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         if (imp?.source === "motion/react")
           c.loss("T1", "wf2/motion-animation",
             `<${tag}> rendered as plain element; animation props not emitted`);
+        if (baseUiKind)
+          c.loss("T1", "wf2/host-component-semantics",
+            `<${tag}> from ${imp!.source} rendered as ${baseUiKind} node ` +
+            `with real children/props; positioning, focus trap, open ` +
+            `state and animation are host behaviour not emitted`);
+        if (embedKind)
+          c.loss("T1", "wf2/host-embed",
+            `<${tag}> from ${imp!.source} rendered as Embed(${embedKind}); ` +
+            `host surface wiring is a surface obligation`);
         return `{ let mut __n = Node::new(Kind::${hostKind}); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          (embedKind ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(embedKind)})); ` : "") +
           `__n.children = ${childVec}; ${spreadCode}` +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +

@@ -12,12 +12,36 @@
 //! named loss (see `losses`), not silently assumed away.
 
 use rune::tok::TextStyle;
-use rune::{col, el, row, text, Align, Color as RColor, El, ScrollSpec};
-use surface_node::{Color, DispatchEvent, Kind, Length, Loss, Node};
+use rune::{col, el, row, text, Color as RColor, El, ScrollSpec};
+use surface_node::{
+    resolved_tree, Color, DispatchEvent, Kind, Length, Loss, Node, NodeState,
+    SurfaceEnv,
+};
+
+/// Forced interaction state for snapshot rendering: node keys rendered as
+/// hovered/focused so their variant layers resolve into the snapshot.
+/// Live rendering leaves both None and uses Rune's own hover/focus.
+#[derive(Debug, Clone, Default)]
+pub struct RuneState {
+    pub env: SurfaceEnv,
+    pub hovered_key: Option<String>,
+    pub focused_key: Option<String>,
+}
 
 /// The runtime state implements this; press handlers dispatch into it.
 pub trait Dispatch {
     fn dispatch(&mut self, ev: DispatchEvent);
+}
+
+/// Forced-state match: node key, or component/name attr (converted
+/// components often carry no key but do carry their component name).
+fn matches_key(node: &Node, want: &Option<String>) -> bool {
+    match want {
+        None => false,
+        Some(w) => node.key.as_deref() == Some(w.as_str())
+            || node.attr_str("component") == Some(w.as_str())
+            || node.attr_str("name") == Some(w.as_str()),
+    }
 }
 
 fn rcolor(c: Color) -> RColor {
@@ -107,10 +131,44 @@ pub const ROOT_BACKGROUND: Color = Color { r: 0, g: 0, b: 0, a: 255, current: fa
 /// Convert the root node (recursively) to a Rune element. Root gets the
 /// theme background when it declares none.
 pub fn to_el<S: Dispatch + 'static>(n: &Node) -> El {
-    to_el_inh::<S>(n, &Inherited::root(), true)
+    to_el_with::<S>(n, &RuneState::default())
 }
 
-fn to_el_inh<S: Dispatch + 'static>(n: &Node, parent: &Inherited, is_root: bool) -> El {
+pub fn to_el_with<S: Dispatch + 'static>(n: &Node, state: &RuneState) -> El {
+    let (resolved, _) = resolved_tree(n, &state.env, &|_, node| NodeState {
+        hover: matches_key(node, &state.hovered_key),
+        focus: matches_key(node, &state.focused_key),
+        focus_visible: matches_key(node, &state.focused_key),
+        ..NodeState::default()
+    });
+    // Live pointer hover: Rune applies .hover(bg) itself, so collect
+    // hover-layer backgrounds by path from the unresolved tree and
+    // re-attach them during the walk (forced-hover snapshots already
+    // resolved the layer into the style; .hover with the same colour is
+    // then a no-op visually).
+    let mut hover_bgs = std::collections::HashMap::new();
+    fn collect_hover(n: &Node, path: &mut Vec<usize>,
+                     out: &mut std::collections::HashMap<Vec<usize>, Color>) {
+        if let Some(bg) = n.style.variants.get("hover")
+            .and_then(|h| h.background) {
+            out.insert(path.clone(), bg);
+        }
+        for (i, c) in n.children.iter().enumerate() {
+            path.push(i);
+            collect_hover(c, path, out);
+            path.pop();
+        }
+    }
+    collect_hover(n, &mut Vec::new(), &mut hover_bgs);
+    to_el_inh::<S>(&resolved, &Inherited::root(), true,
+        &hover_bgs, &mut Vec::new())
+}
+
+fn to_el_inh<S: Dispatch + 'static>(
+    n: &Node, parent: &Inherited, is_root: bool,
+    hover_bgs: &std::collections::HashMap<Vec<usize>, Color>,
+    path: &mut Vec<usize>,
+) -> El {
     let s = &n.style;
     let inh = parent.child(n);
     let container = matches!(
@@ -219,15 +277,27 @@ fn to_el_inh<S: Dispatch + 'static>(n: &Node, parent: &Inherited, is_root: bool)
         Some("space-between") => e = e.justify_between(),
         _ => {}
     }
-    match s.align_items.as_deref() {
-        Some("center") => e = e.align(Align::Center),
-        Some("flex-end") | Some("end") => e = e.align(Align::End),
-        _ => {}
-    }
-    if let Some(hover) = s.variants.get("hover") {
-        if let Some(bg) = hover.background {
-            e = e.hover(rcolor(bg));
-        }
+    // Cross-axis alignment: items_* on the container, self_* on the
+    // child (align-self). `.align()` is text alignment only at this pin.
+    e = match s.align_items.as_deref() {
+        Some("center") => e.items_center(),
+        Some("flex-end") | Some("end") => e.items_end(),
+        Some("flex-start") | Some("start") => e.items_start(),
+        Some("stretch") => e.items_stretch(),
+        Some("baseline") => e.items_baseline(),
+        _ => e,
+    };
+    e = match s.align_self.as_deref() {
+        Some("flex-start") | Some("start") => e.self_start(),
+        Some("center") => e.self_center(),
+        Some("flex-end") | Some("end") => e.self_end(),
+        Some("stretch") => e.self_stretch(),
+        Some("baseline") => e.self_baseline(),
+        _ => e,
+    };
+    // Variant layers resolved canonically in surface-node (to_el_with).
+    if let Some(bg) = hover_bgs.get(path.as_slice()) {
+        e = e.hover(rcolor(*bg));
     }
     if n.kind == Kind::Text {
         e = e.font(text_style(n, &inh)).color(rcolor(inh.color));
@@ -259,8 +329,10 @@ fn to_el_inh<S: Dispatch + 'static>(n: &Node, parent: &Inherited, is_root: bool)
             });
         });
     }
-    for c in &n.children {
-        e = e.child(to_el_inh::<S>(c, &inh, false));
+    for (i, c) in n.children.iter().enumerate() {
+        path.push(i);
+        e = e.child(to_el_inh::<S>(c, &inh, false, hover_bgs, path));
+        path.pop();
     }
     e
 }
@@ -289,8 +361,32 @@ fn parse_shadow(sh: &str) -> Option<(f32, f32, RColor)> {
 
 /// Named losses for rendering this tree on Rune.
 pub fn losses(root: &Node) -> Vec<Loss> {
+    losses_with(root, &RuneState::default())
+}
+
+pub fn losses_with(root: &Node, state: &RuneState) -> Vec<Loss> {
+    let (resolved, accounting) = resolved_tree(root, &state.env, &|_, node| {
+        NodeState {
+            hover: matches_key(node, &state.hovered_key),
+            focus: matches_key(node, &state.focused_key),
+            focus_visible: matches_key(node, &state.focused_key),
+            ..NodeState::default()
+        }
+    });
+    fn node_at<'a>(root: &'a Node, path: &[usize]) -> &'a Node {
+        let mut n = root;
+        for &i in path { n = &n.children[i]; }
+        n
+    }
     let mut out = Vec::new();
-    collect(root, &mut out);
+    for (path, _, dropped) in &accounting {
+        let n = node_at(root, path);
+        for (what, reason) in dropped {
+            out.push(Loss::new("rune", "style/variant-extra", n,
+                format!("'{what}' not applied: {reason}")));
+        }
+    }
+    collect(&resolved, &mut out);
     out
 }
 
@@ -300,16 +396,8 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
         out.push(Loss::new("rune", "style/shadow", n,
             "box shadow not parseable into Rune shadow params".into()));
     }
-    for (prop, val) in &s.extra {
-        out.push(Loss::new("rune", "style/extra", n,
-            format!("declaration {prop}: {val} carried verbatim, not applied by Rune surface yet")));
-    }
-    for variant in s.variants.keys() {
-        if variant != "hover" {
-            out.push(Loss::new("rune", "style/variant", n,
-                format!("variant layer '{variant}' emitted but not applied by Rune surface yet (hover background is)")));
-        }
-    }
+    // extra/variants resolved canonically; dropped entries are reported
+    // by losses_with accounting, remaining extra = dropped declarations.
     if matches!(s.max_height, Some(Length::Px(_))) {
         out.push(Loss::new("rune", "layout/max-height", n,
             "max-height px emitted; no verified max_h builder at pin".into()));
