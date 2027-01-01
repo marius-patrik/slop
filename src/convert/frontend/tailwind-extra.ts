@@ -173,7 +173,10 @@ const STATIC: Record<string, StyleDecl[]> = {
   "whitespace-break-spaces": [{ property: "white-space", value: "break-spaces" }],
   "appearance-none": [{ property: "appearance", value: "none" }],
   "appearance-auto": [{ property: "appearance", value: "auto" }],
-  "m-auto": [{ property: "margin", value: "auto" }],
+  "m-auto": [{ property: "margin-top", value: "auto" },
+    { property: "margin-right", value: "auto" },
+    { property: "margin-bottom", value: "auto" },
+    { property: "margin-left", value: "auto" }],
   "rounded-xs": [{ property: "border-radius", value: "0.125rem" }],
   "rounded-sm": [{ property: "border-radius", value: "0.25rem" }],
   "backdrop-blur": [{ property: "backdrop-filter", value: "blur(8px)" }],
@@ -339,6 +342,11 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
   if ((m = body.match(/^([a-z-]+)-\(--([a-z0-9-]+)\)$/)) && ARBITRARY_PROPS[m[1]!])
     return done([{ property: ARBITRARY_PROPS[m[1]!]!, value: `var(--${m[2]})` }]);
 
+  // typed arbitrary: text-[color:var(--x)], text-[length:12px], bg-[color:...]
+  if ((m = body.match(/^([a-z-]+)-\[(color|length|percentage|number):(.+)\]$/))) {
+    const prop = m[2] === "color" ? COLOR_PROPS[m[1]!] : ARBITRARY_PROPS[m[1]!];
+    if (prop) return done([{ property: prop, value: m[3]!.replace(/_/g, " ") }]);
+  }
   // arbitrary values for heads the base subset lacks
   if ((m = body.match(/^([a-z]+(?:-[a-z]+)?)-\[(.+)\]$/)) && ARBITRARY_PROPS[m[1]!])
     return done([{ property: ARBITRARY_PROPS[m[1]!]!,
