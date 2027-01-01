@@ -116,6 +116,20 @@ export function classTableRs(modules: Module[],
 // as data for dynamic className resolution at render.
 pub static __RT_CLASS_TABLE: __RtClassTable = &[${rows.join(",\n")}];
 pub static __RT_CSS_VARS: __RtVars = &[${varRows.join(",\n")}];
+/// Surface env seeded with the app theme custom properties, so
+/// runtime style objects referencing var(--theme-*) resolve on
+/// Rune/TUI instead of dropping by name.
+pub fn __rt_surface_env() -> surface_node::SurfaceEnv {
+    surface_node::SurfaceEnv {
+        rem_px: ${Number.isInteger(rem) ? `${rem}.0` : rem},
+        viewport_width_px: 800.0,
+        viewport_height_px: 500.0,
+        container_width_px: Some(800.0),
+        customs: __RT_CSS_VARS.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        ..Default::default()
+    }
+}
 pub fn __rt_apply_class_expr(style: &mut Style, v: &Value) {
     __rt_apply_classes(style, v, __RT_CLASS_TABLE, __RT_CSS_VARS,
         ${Number.isInteger(rem) ? `${rem}.0` : rem});

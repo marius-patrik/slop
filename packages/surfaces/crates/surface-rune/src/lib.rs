@@ -201,6 +201,34 @@ pub fn to_el_with<S: Dispatch + 'static>(n: &Node, state: &RuneState) -> El {
         &hover_bgs, &mut Vec::new())
 }
 
+
+/// CSS box generation: fragment / display:contents nodes with no box
+/// style of their own generate no box — their children participate
+/// directly in the parent's layout. Without splicing, a fragment
+/// inside a row becomes a column and the row collapses. display:none
+/// subtrees generate nothing at all.
+fn flat_children<'a>(n: &'a Node, path: &mut Vec<usize>,
+                     out: &mut Vec<(&'a Node, Vec<usize>)>) {
+    for (i, c) in n.children.iter().enumerate() {
+        if c.style.display.as_deref() == Some("none") { continue; }
+        path.push(i);
+        let s = &c.style;
+        let transparent = (c.kind == Kind::Fragment
+            || s.display.as_deref() == Some("contents"))
+            && s.background.is_none() && s.width.is_none()
+            && s.height.is_none() && s.padding.is_none()
+            && s.margin.is_none() && s.gap.is_none()
+            && s.flex_grow.is_none() && s.border_width.is_none()
+            && s.position.is_none();
+        if transparent {
+            flat_children(c, path, out);
+        } else {
+            out.push((c, path.clone()));
+        }
+        path.pop();
+    }
+}
+
 fn to_el_inh<S: Dispatch + 'static>(
     n: &Node, parent: &Inherited, is_root: bool,
     hover_bgs: &std::collections::HashMap<Vec<usize>, Color>,
@@ -282,6 +310,13 @@ fn to_el_inh<S: Dispatch + 'static>(
             if x.is_some() || y.is_some() {
                 e = e.absolute(x.unwrap_or(0.0), y.unwrap_or(0.0));
             }
+            // inset left+right / top+bottom stretch the box (CSS
+            // absolute sizing); without this an inset-0 overlay
+            // collapses to content size.
+            if ins.left.is_some() && ins.right.is_some()
+                && s.width.is_none() { e = e.w_full(); }
+            if ins.top.is_some() && ins.bottom.is_some()
+                && s.height.is_none() { e = e.h_full(); }
         }
     }
     if let Some(sh) = &s.shadow {
@@ -324,6 +359,11 @@ fn to_el_inh<S: Dispatch + 'static>(
     }
     if let Some(Length::Px(px)) = s.max_width {
         e = e.max_w(px);
+    }
+    if let Some(Length::Px(px)) = s.flex_basis {
+        if s.width.is_none() && s.flex_direction.as_deref() != Some("column") {
+            e = e.w(px);
+        }
     }
     let grow = match s.width {
         Some(Length::Flex(f)) => Some(f),
@@ -392,21 +432,48 @@ fn to_el_inh<S: Dispatch + 'static>(
             });
         });
     }
-    // Single-cell grid (grid-template-areas stack): every child
-    // occupies the same cell, overlaying in order — as a flex col
-    // they stack vertically and overflow the viewport.
-    let grid_stack = s.display.as_deref() == Some("grid")
-        && s.grid_template_columns.as_deref()
-            .map(|t| !t.contains("repeat(")
-                && t.split_whitespace().count() <= 2)
-            .unwrap_or(false);
-    for (i, c) in n.children.iter().enumerate() {
-        path.push(i);
-        let child = to_el_inh::<S>(c, &inh, false, hover_bgs, path);
-        path.pop();
-        e = e.child(if grid_stack {
-            child.absolute(0.0, 0.0).w_full().h_full()
-        } else { child });
+    // Flatten transparent fragments / display:none first: children
+    // participate in this node's layout directly.
+    let mut flat: Vec<(&Node, Vec<usize>)> = Vec::new();
+    flat_children(n, path, &mut flat);
+    let is_grid = s.display.as_deref() == Some("grid")
+        || n.kind == Kind::Grid;
+    if is_grid {
+        let tracks = s.grid_template_columns.as_deref()
+            .map(surface_node::grid_tracks).unwrap_or_else(|| vec![(1.0, None)]);
+        if tracks.len() <= 1 {
+            // Single-cell grid (grid-template-areas stack): every
+            // child occupies the same cell, overlaying in order.
+            for (c, cp) in &flat {
+                let mut p = cp.clone();
+                let child = to_el_inh::<S>(c, &inh, false, hover_bgs, &mut p);
+                e = e.child(child.absolute(0.0, 0.0).w_full().h_full());
+            }
+            return e;
+        }
+        // Multi-track grid: rows of columns, fr weights as grow,
+        // fixed tracks as px width. As a flex col every cell stacked
+        // full-width and overflowed the viewport.
+        let gap = s.gap.unwrap_or(0.0);
+        for chunk in flat.chunks(tracks.len()) {
+            let mut r = row().gap(gap).w_full();
+            for (j, (c, cp)) in chunk.iter().enumerate() {
+                let mut p = cp.clone();
+                let mut cell = to_el_inh::<S>(c, &inh, false, hover_bgs, &mut p);
+                let (fr, px) = tracks[j];
+                cell = match px {
+                    Some(w) => cell.w(w),
+                    None => cell.grow(fr.max(0.01)),
+                };
+                r = r.child(cell);
+            }
+            e = e.child(r);
+        }
+        return e;
+    }
+    for (c, cp) in &flat {
+        let mut p = cp.clone();
+        e = e.child(to_el_inh::<S>(c, &inh, false, hover_bgs, &mut p));
     }
     e
 }

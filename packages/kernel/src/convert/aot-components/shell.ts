@@ -83,7 +83,8 @@ fn run() {
     println!("texts: {:?}", &texts[..texts.len().min(60)]);
     std::fs::write(format!("{out}/shell.tree.json"),
         serde_json::to_string_pretty(&tree).unwrap()).unwrap();
-    let state = surface_tui::TuiState::default();
+    let state = surface_tui::TuiState {
+        env: __rt_surface_env(), ..Default::default() };
     std::fs::write(format!("{out}/tui-shell.txt"),
         surface_tui::snapshot_text(&tree, 200, 50, &state)).unwrap();
     let losses = surface_tui::losses_with(&tree, &state);
@@ -98,7 +99,7 @@ fn run() {
 const runeExample = `
 use rune::{AppSpec, Cx, El};
 use surface_node::{DispatchEvent, Node};
-use surface_rune::{losses, to_el, Dispatch};
+use surface_rune::{losses_with, to_el_with, Dispatch, RuneState};
 use dockflow_shell::components::packages::client::src::app::App;
 use dockflow_shell::support::*;
 
@@ -106,7 +107,10 @@ struct State { tree: Node }
 impl Dispatch for State {
     fn dispatch(&mut self, ev: DispatchEvent) { eprintln!("dispatch: {ev:?}"); }
 }
-fn view(s: &State, _: &mut Cx<State>) -> El { to_el::<State>(&s.tree) }
+fn view(s: &State, _: &mut Cx<State>) -> El {
+    to_el_with::<State>(&s.tree, &RuneState {
+        env: __rt_surface_env(), ..Default::default() })
+}
 static TREE: std::sync::OnceLock<Node> = std::sync::OnceLock::new();
 fn init() -> State {
     if let Some(tree) = TREE.get() { return State { tree: tree.clone() }; }
@@ -134,7 +138,8 @@ fn main() {
     let tree = std::thread::Builder::new().stack_size(512 << 20)
         .spawn(|| init().tree).unwrap().join().unwrap();
     let _ = TREE.set(tree.clone());
-    let losses = losses(&tree);
+    let losses = losses_with(&tree, &RuneState {
+        env: __rt_surface_env(), ..Default::default() });
     eprintln!("{} named Rune losses", losses.len());
     let mut by: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();

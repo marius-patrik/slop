@@ -18,7 +18,7 @@
 use crate::{Color, Edges, Length, Node, Style};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceEnv {
     /// Dark theme active (`dark:` variant). DockFlow default theme is dark.
     pub dark: bool,
@@ -36,6 +36,12 @@ pub struct SurfaceEnv {
     pub reduced_motion: bool,
     pub pointer_coarse: bool,
     pub rtl: bool,
+    /// App theme custom properties (:root definitions, names without
+    /// the -- prefix as emitted in the runtime CSS var table). They
+    /// seed var() resolution for every node; ancestor/own definitions
+    /// override. Without this, runtime style objects referencing
+    /// theme vars (height: var(--panel-menu-row-height)) dropped.
+    pub customs: BTreeMap<String, String>,
 }
 
 impl Default for SurfaceEnv {
@@ -49,6 +55,7 @@ impl Default for SurfaceEnv {
             reduced_motion: false,
             pointer_coarse: false,
             rtl: false,
+            customs: BTreeMap::new(),
         }
     }
 }
@@ -100,6 +107,59 @@ const CONTAINERS: [(&str, f32); 13] = [
     ("3xl", 768.0), ("4xl", 896.0), ("5xl", 1024.0), ("6xl", 1152.0),
     ("7xl", 1280.0),
 ];
+
+/// Grid track list -> column weights (fr) / fixed px. repeat(n, track)
+/// expands; minmax(a, b) takes b; auto = 1fr.
+pub fn grid_tracks(template: &str) -> Vec<(f32, Option<f32>)> {
+    let mut out = Vec::new();
+    let mut rest = template.trim();
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("repeat(") {
+            let Some(close) = r.find(')') else { break };
+            // repeat(n, minmax(0, 1fr)) — inner parens: find matching
+            let mut depth = 1i32; let mut end = None;
+            for (i, ch) in r.char_indices() {
+                match ch { '(' => depth += 1, ')' => { depth -= 1;
+                    if depth == 0 { end = Some(i); break; } } _ => {} }
+            }
+            let Some(end) = end else { break };
+            let inner = &r[..end];
+            if let Some((n, track)) = inner.split_once(',') {
+                let count: usize = n.trim().parse().unwrap_or(1);
+                let t = grid_tracks(track.trim());
+                for _ in 0..count { out.extend(t.iter().copied()); }
+            }
+            rest = r[end + 1..].trim_start();
+            let _ = close;
+            continue;
+        }
+        // one track: up to top-level whitespace
+        let mut depth = 0i32; let mut end = rest.len();
+        for (i, ch) in rest.char_indices() {
+            match ch { '(' => depth += 1, ')' => depth -= 1,
+                c if c.is_whitespace() && depth == 0 => { end = i; break; }
+                _ => {} }
+        }
+        let track = &rest[..end];
+        rest = rest[end..].trim_start();
+        if track == "auto" || track.is_empty() {
+            if !track.is_empty() { out.push((1.0, None)); }
+        } else if let Some(fr) = track.strip_suffix("fr") {
+            out.push((fr.parse().unwrap_or(1.0), None));
+        } else if track.starts_with("minmax(") {
+            let inner = track.trim_start_matches("minmax(")
+                .trim_end_matches(')');
+            let hi = inner.rsplit(',').next().unwrap_or("1fr").trim();
+            out.extend(grid_tracks(hi));
+        } else if let Some(px) = track.strip_suffix("px") {
+            out.push((0.0, px.parse().ok()));
+        } else {
+            out.push((1.0, None));
+        }
+    }
+    if out.is_empty() { out.push((1.0, None)); }
+    out
+}
 
 fn attr_truthy(node: &Node, name: &str) -> bool {
     match node.attrs.get(name) {
@@ -1135,7 +1195,10 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
     let mut dropped = Vec::new();
     let mut extra: BTreeMap<String, String> = std::mem::take(&mut style.extra);
     // Custom properties: inherited, overridden by this node's own.
-    let mut customs: BTreeMap<String, String> = inherited.clone();
+    // Normalise keys to --name (theme tables emit bare names).
+    let mut customs: BTreeMap<String, String> = inherited.iter()
+        .map(|(k, v)| (if k.starts_with("--") { k.clone() }
+            else { format!("--{k}") }, v.clone())).collect();
     for (k, v) in &extra {
         if k.starts_with("--") { customs.insert(k.clone(), v.clone()); }
     }
@@ -1667,7 +1730,7 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
 
 /// Resolve one node's effective style for a surface environment + state.
 pub fn resolve_style(node: &Node, env: &SurfaceEnv, st: &NodeState) -> ResolvedStyle {
-    resolve_style_inherited(node, env, st, &BTreeMap::new())
+    resolve_style_inherited(node, env, st, &env.customs)
 }
 
 fn resolve_style_inherited(node: &Node, env: &SurfaceEnv, st: &NodeState,
@@ -1828,7 +1891,7 @@ pub fn resolved_tree(
     let mut accounting = Vec::new();
     let tree = walk(root, env, &mut Vec::new(), (None, None),
         state_for, &mut accounting, &[],
-        &std::collections::BTreeMap::new(), &BTreeMap::new());
+        &std::collections::BTreeMap::new(), &env.customs);
     (tree, accounting)
 }
 
@@ -1862,7 +1925,7 @@ pub fn resolve_tree_counts(root: &Node, env: &SurfaceEnv)
         }
     }
     let mut acc = (0, 0, 0, 0);
-    walk(root, env, NodeState::default(), &mut acc, &BTreeMap::new());
+    walk(root, env, NodeState::default(), &mut acc, &env.customs);
     acc
 }
 
@@ -2065,5 +2128,20 @@ mod tests {
         assert!(css_color("oklch(0.7 0.15 240)", true).is_some());
         assert_eq!(resolve_css_vars("var(--x, var(--y, 3px))",
             &|_| None).as_deref(), Some("3px"));
+    }
+    #[test]
+    fn env_customs_seed_var_resolution() {
+        let n = node(r#"{"kind":"box","style":{"extra":{
+            "height":"var(--row-height)",
+            "width":"calc(var(--gap) / 2)"}}}"#);
+        let mut env = SurfaceEnv::default();
+        env.customs.insert("row-height".into(), "2rem".into());
+        env.customs.insert("gap".into(), "4px".into());
+        let r = resolve_style(&n, &env, &NodeState::default());
+        assert_eq!(r.style.height, Some(Length::Px(32.0)));
+        assert_eq!(r.style.width, Some(Length::Px(2.0)));
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        assert_eq!(grid_tracks("repeat(3, minmax(0, 1fr))").len(), 3);
+        assert_eq!(grid_tracks("minmax(0, 1fr)"), vec![(1.0, None)]);
     }
 }
