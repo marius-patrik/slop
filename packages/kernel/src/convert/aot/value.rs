@@ -17639,6 +17639,201 @@ pub fn __rt_apply_style_object(style: &mut Style, v: &Value, rem_px: f32) {
     }
 }
 
+
+/// Motion props (motion/react, framer-motion) evaluated at render:
+/// the full resolved spec (initial/animate/exit/transition/variants/
+/// gestures/layout/drag) travels on the node as `motion` attrs data
+/// for the surface to play, the animate target becomes the rest
+/// style, initial->animate becomes the canonical enter animation,
+/// and whileHover/whileTap/whileFocus/whileInView become variant
+/// styles. Dynamic targets, variant names, keyframe arrays, springs
+/// and non-transform keys (width, filter, pathLength, ...) all flow
+/// through here; nothing is approximated away at emission.
+pub fn __rt_apply_motion(node: &mut Node, props: &Value, rem_px: f32) {
+    fn resolve(props: &Value, v: Value) -> Value {
+        match &v {
+            Value::Str(name) => {
+                let variant = props.get("variants").get(name);
+                if variant.is_callable() {
+                    variant.call(&[props.get("custom")])
+                } else if matches!(variant, Value::Object(_)) {
+                    variant
+                } else { v.clone() }
+            }
+            _ if v.is_callable() => v.call(&[props.get("custom")]),
+            _ => v.clone(),
+        }
+    }
+    fn last(v: &Value) -> Value {
+        match v {
+            Value::Array(a) => a.lock().unwrap().last()
+                .cloned().unwrap_or(Value::Undefined),
+            other => other.clone(),
+        }
+    }
+    fn num(v: &Value) -> Option<f64> {
+        match last(v) {
+            Value::Num(n) => Some(n),
+            Value::Str(s) => s.trim().trim_end_matches("px")
+                .trim_end_matches('%').parse().ok(),
+            _ => None,
+        }
+    }
+    fn apply_target(style: &mut Style, target: &Value, rem_px: f32) {
+        let Value::Object(pairs) = target else { return };
+        let entries: Vec<(String, Value)> = pairs.lock().unwrap().clone();
+        let get = |k: &str| entries.iter().find(|(ek, _)| ek == k)
+            .map(|(_, v)| v.clone());
+        // Transform components compose into one transform string.
+        let mut tf: Vec<String> = Vec::new();
+        let (x, y, z) = (get("x"), get("y"), get("z"));
+        if x.is_some() || y.is_some() || z.is_some() {
+            let fmt = |v: &Option<Value>| match v {
+                Some(v) => match last(v) {
+                    Value::Num(n) => format!("{}px", fmt_num(n)),
+                    other => other.to_js_string(),
+                },
+                None => "0px".to_string(),
+            };
+            if z.is_some() {
+                tf.push(format!("translate3d({}, {}, {})",
+                    fmt(&x), fmt(&y), fmt(&z)));
+            } else {
+                tf.push(format!("translate({}, {})", fmt(&x), fmt(&y)));
+            }
+        }
+        for (key, func) in [("scale", "scale"), ("scaleX", "scaleX"),
+            ("scaleY", "scaleY"), ("rotate", "rotate"),
+            ("rotateX", "rotateX"), ("rotateY", "rotateY"),
+            ("skewX", "skewX"), ("skewY", "skewY")] {
+            if let Some(v) = get(key) {
+                let arg = match last(&v) {
+                    Value::Num(n) => if key.starts_with("rotate")
+                        || key.starts_with("skew") {
+                        format!("{}deg", fmt_num(n))
+                    } else { fmt_num(n) },
+                    other => other.to_js_string(),
+                };
+                tf.push(format!("{func}({arg})"));
+            }
+        }
+        if !tf.is_empty() {
+            style.transform = Some(tf.join(" "));
+        }
+        for (k, v) in &entries {
+            match k.as_str() {
+                "x" | "y" | "z" | "scale" | "scaleX" | "scaleY"
+                | "rotate" | "rotateX" | "rotateY" | "skewX" | "skewY"
+                | "transition" | "transitionEnd" => {}
+                "pathLength" | "pathOffset" | "pathSpacing" | "d"
+                | "cx" | "cy" | "r" | "x1" | "x2" | "y1" | "y2" => {
+                    style.extra.insert(k.clone(), last(v).to_js_string());
+                }
+                _ => __rt_apply_inline(style, k, &last(v), rem_px),
+            }
+        }
+    }
+    let initial = resolve(props, props.get("initial"));
+    let animate = resolve(props, props.get("animate"));
+    let exit = resolve(props, props.get("exit"));
+    // Per-target transition inside animate wins over the prop.
+    let mut transition = props.get("transition");
+    if let Value::Object(_) = &animate {
+        let inner = animate.get("transition");
+        if matches!(inner, Value::Object(_)) { transition = inner; }
+    }
+    // Rest style from the animate target.
+    apply_target(&mut node.style, &animate, rem_px);
+    // Enter animation from initial -> animate.
+    if let Value::Object(_) = &initial {
+        let from = |k: &str| num(&initial.get(k));
+        let to = |k: &str| num(&animate.get(k));
+        let mut enter: Vec<(&str, String)> = Vec::new();
+        if let Some(o) = from("opacity") {
+            enter.push(("--tw-enter-opacity",
+                format!("{}", o / to("opacity").unwrap_or(1.0))));
+        }
+        if from("x").is_some() || from("y").is_some() {
+            enter.push(("--tw-enter-translate-x", format!("{}px",
+                from("x").unwrap_or(0.0) - to("x").unwrap_or(0.0))));
+            enter.push(("--tw-enter-translate-y", format!("{}px",
+                from("y").unwrap_or(0.0) - to("y").unwrap_or(0.0))));
+        }
+        if let Some(sc) = from("scale") {
+            enter.push(("--tw-enter-scale",
+                format!("{}", sc / to("scale").unwrap_or(1.0))));
+        }
+        if let Some(r) = from("rotate") {
+            enter.push(("--tw-enter-rotate",
+                format!("{}", r - to("rotate").unwrap_or(0.0))));
+        }
+        if !enter.is_empty() {
+            for (k, v) in enter {
+                node.style.extra.insert(k.to_string(), v);
+            }
+            let duration = num(&transition.get("duration"))
+                .map(|d| d * 1000.0).unwrap_or(300.0);
+            let delay = num(&transition.get("delay"))
+                .map(|d| d * 1000.0).unwrap_or(0.0);
+            let easing = match transition.get("ease") {
+                Value::Str(e) => e,
+                Value::Array(a) => {
+                    let ns: Vec<String> = a.lock().unwrap().iter()
+                        .map(|v| fmt_num(v.to_num())).collect();
+                    if ns.len() == 4 {
+                        format!("cubic-bezier({})", ns.join(","))
+                    } else { "ease-out".to_string() }
+                }
+                _ if transition.get("type").to_string_js() == "spring" =>
+                    "cubic-bezier(0.34,1.56,0.64,1)".to_string(),
+                _ => "ease-out".to_string(),
+            };
+            let repeat = match transition.get("repeat") {
+                Value::Num(n) if n.is_infinite() => " infinite",
+                _ => "",
+            };
+            node.style.animation = Some(format!(
+                "enter {}ms {} {}ms{}", fmt_num(duration), easing,
+                fmt_num(delay), repeat));
+        }
+    }
+    // Gesture targets become variant styles.
+    for (prop, variant) in [("whileHover", "hover"),
+        ("whileTap", "active"), ("whileFocus", "focus"),
+        ("whileInView", "in-view"), ("whileDrag", "drag")] {
+        let target = resolve(props, props.get(prop));
+        if matches!(target, Value::Object(_)) {
+            let mut style = node.style.variants.get(variant)
+                .map(|b| (**b).clone()).unwrap_or_default();
+            apply_target(&mut style, &target, rem_px);
+            node.style.variants.insert(variant.to_string(),
+                Box::new(style));
+        }
+    }
+    // Full spec as data: exit/layout/drag/spring/keyframes are
+    // surface playback from this spec, exactly as authored.
+    let mut spec = serde_json::Map::new();
+    for (k, v) in [("initial", &initial), ("animate", &animate),
+        ("exit", &exit), ("transition", &transition)] {
+        if !matches!(v, Value::Undefined) {
+            spec.insert(k.to_string(), v.to_json());
+        }
+    }
+    for k in ["variants", "whileHover", "whileTap", "whileFocus",
+        "whileInView", "whileDrag", "layout", "layoutId", "drag",
+        "dragConstraints", "dragElastic", "custom", "viewport",
+        "mode", "reducedMotion", "id", "axis", "values"] {
+        let v = props.get(k);
+        if !matches!(v, Value::Undefined) {
+            spec.insert(k.to_string(), v.to_json());
+        }
+    }
+    if !spec.is_empty() {
+        node.attrs.insert("motion".to_string(),
+            serde_json::Value::Object(spec));
+    }
+}
+
 /// Dynamic className resolved at render against the canonical utility
 /// table emitted as data with the crate (class token -> variant decls,
 /// generated by running the same TS resolver static lowering uses over

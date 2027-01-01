@@ -408,3 +408,31 @@ describe("dynamic/host child components", () => {
       .toBe(false);
   });
 });
+
+describe("motion props", () => {
+  test("dynamic/gesture/exit/layout motion emits runtime spec, no loss", async () => {
+    const { emitComponents } = await import(
+      "../../packages/kernel/src/convert/aot-components/emit");
+    const { lowerModule } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const resolve = () => ({ resolved: null, kind: "host" as const });
+    const m = lowerModule("app.tsx", `
+      import { motion, AnimatePresence, MotionConfig } from "motion/react";
+      export function App({ open, t }: any) {
+        return <MotionConfig transition={t}>
+          <AnimatePresence mode="wait">
+            {open && <motion.div layout initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0, height: "auto" }}
+              exit={{ opacity: 0 }} whileHover={{ scale: 1.05 }}
+              transition={{ type: "spring", stiffness: 300 }}>
+              hi</motion.div>}
+          </AnimatePresence>
+        </MotionConfig>;
+      }`, resolve);
+    const emitted = emitComponents([m.module], m.components);
+    const losses = emitted.flatMap((c) => c.losses);
+    expect(losses.map((l) => l.construct))
+      .not.toContain("wf2/motion-animation");
+    expect(emitted[0]!.code).toContain("__rt_apply_motion");
+  });
+});
