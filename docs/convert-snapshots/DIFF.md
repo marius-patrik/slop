@@ -1,3 +1,65 @@
+# Real-screen proof diff — PanelLoading (2027-01-01, variant-apply track)
+
+Variant/extra application is now canonical in `surface-node`
+(`resolve.rs`): one resolver against `SurfaceEnv` (dark, viewport,
+container, motion, pointer, rtl) + `NodeState` (hover/focus/active/
+disabled/checked, sibling position, group/peer, ancestor data attrs).
+Both surfaces render the resolved tree; dropped layers/declarations are
+named losses with reasons, inactive-in-env layers are correct CSS
+behaviour and not losses.
+
+Whole-tree counts (3,238 components emitted, census of
+`variants.insert`/`extra.insert` in generated Rust, classified by the
+canonical resolver; `surfaces/crates/surface-node/examples/variant-census.rs`):
+- Variant layers 3,264: applied 2,023, inactive in default env
+  (dark, 1280px viewport, container=viewport, rest or hover/focus state)
+  945, dropped by name 296. Top dropped: placeholder 43, after 20,
+  [&::-webkit-scrollbar] 17, [&>span] 7, before 7 — pseudo-elements and
+  descendant selectors with no node equivalent.
+- Style.extra declarations 3,842: applied 2,195 (space-x/y child
+  margins -> gap, sr-only clip -> hidden, margins/padding edges,
+  border-radius, outline-*, scale/rotate/translate -> transform,
+  custom properties consumed by var(), rendering hints), dropped by
+  name 1,647, of which motion (transition-*) 950: surfaces render rest
+  state, no transition/animation applied yet. Next: transform-origin
+  130, filter 65, clip-path 62, grid-area 41.
+- Host components: wf2/child-component-not-emitted 237 -> 90.
+  Base UI menu/dialog/select/toast/popover/... primitives now emit real
+  node structure (Trigger/Item/Close=Button, Popup/Positioner/Viewport/
+  Backdrop=Overlay, Root/Portal/Provider=Fragment, Title/Value/Separator
+  =Box, Icon/Indicator=Icon; 127 wf2/host-component-semantics losses for
+  positioning/focus-trap/open-state/animation, 20 wf2/host-embed for
+  monaco/xyflow/tiptap/xterm embeds).
+
+PanelLoading TUI (`tui-panel-loading.txt`, proof crate 27 components):
+skeleton blocks draw as solid background blocks, Cancel Button draws
+its child text at intrinsic width (align-self flex-start now honoured
+in TUI layout), focused+hovered snapshot resolves hover/focus-visible
+variant layers. TUI losses 25 -> 15 (remaining: descendant svg/has-data
+layers now applied or inactive, transition-duration motion, radius,
+truecolor, font-size, line-height quantisation).
+Rune: `to_el_with`/`losses_with` take `RuneState` (env + forced
+hovered/focused key or component name); live hover background re-attached
+via Rune `.hover()`. PNG regeneration: see below.
+
+Defects remaining, ranked:
+1. Identical-to-React still NOT proven: no same-screen React reference
+   for PanelLoading exists in the corpus.
+2. Motion: transition/animation declarations (950 whole-tree) and
+   skeleton animate-pulse not applied on either surface.
+3. Pseudo-elements (placeholder/before/after/scrollbar, ~90 layers) and
+   remaining descendant selectors dropped by name.
+4. Host behaviour: Base UI positioning/focus-trap/open-state (127),
+   embeds (20), remaining child placeholders (90: compound/factory
+   exports, cmdk/react-diff-view and other host packages).
+5. Container width defaults to viewport width; per-ancestor container
+   widths are not threaded through layout yet.
+6. Rune align-self, transform, background-image, flex-wrap, max-height,
+   percent<100 still named losses; TUI radius/shadow/opacity/font-size
+   quantisation named.
+
+---
+
 # Real-screen proof diff — PanelLoading (2027-01-01, integration round 2)
 
 Converted component: `packages/client/src/components/panel-loading.tsx`
