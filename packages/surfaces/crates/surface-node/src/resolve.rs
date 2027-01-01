@@ -1852,8 +1852,13 @@ pub fn resolved_tree(
         if !r.applied.is_empty() || !r.dropped.is_empty() {
             accounting.push((path.clone(), r.applied, r.dropped));
         }
-        let mut out = n.clone();
-        out.style = r.style;
+        // Shallow copy only: n.clone() deep-clones the subtree at
+        // every level (exponential, stack overflow on the shell).
+        let mut out = Node {
+            kind: n.kind, key: n.key.clone(), style: r.style,
+            attrs: n.attrs.clone(), handlers: n.handlers.clone(),
+            text: n.text.clone(), children: Vec::new(),
+        };
         let count = n.children.len();
         let mut child_desc: Vec<DescLayer> = inherited_desc.iter()
             .filter(|l| !l.direct_only).cloned().collect();
