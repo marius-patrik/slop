@@ -1,1 +1,19 @@
-{"compilerOptions":{"module":"ESNext","moduleResolution":"bundler","noUncheckedIndexedAccess":false,"skipLibCheck":true,"strict":true,"target":"ES2022","types":["bun-types"]},"include":["src","tests"]}
+{
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "noUncheckedIndexedAccess": false,
+    "skipLibCheck": true,
+    "strict": true,
+    "target": "ES2022",
+    "types": [
+      "bun-types"
+    ]
+  },
+  "include": [
+    "packages/kernel/src",
+    "packages/sdk/src",
+    ".dev/tests",
+    ".dev/scripts"
+  ]
+}
