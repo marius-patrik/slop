@@ -93,6 +93,7 @@ async function runPool(root: string, files: string[],
                        opts: ConvertOptions): Promise<FileResult[]> {
   const timeoutMs = opts.timeoutMs ?? 15000;
   const nWorkers = Math.max(1, Math.min(opts.workers ?? cpus().length, 16, files.length));
+  const css = scanAppCss(root);
   const aliases = loadAliases(root);
   const results: FileResult[] = new Array(files.length);
   let next = 0, done = 0;
@@ -142,8 +143,7 @@ async function runPool(root: string, files: string[],
         if (next < files.length) spawn();
         else if (alive === 0) resolveAll();
       };
-      worker.postMessage({ type: "init", root, aliases,
-        css: scanAppCss(root) });
+      worker.postMessage({ type: "init", root, aliases, css });
     };
     for (let i = 0; i < nWorkers; i++) spawn();
     if (files.length === 0) resolveAll();
@@ -163,12 +163,10 @@ export async function convertProject(root: string,
   const results = await runPool(root, files, opts);
   if (opts.collect) {
     const modules = results.map((r) => r.module).filter(Boolean) as Module[];
-    resolveImportedClassConsts(modules);
+    const stillDynamic = resolveImportedClassConsts(modules);
     for (const r of results) {
       if (!r.module) continue;
-      const hasDynamic = JSON.stringify(r.module.body)
-        .includes('"classExpr"');
-      if (!hasDynamic) {
+      if (!stillDynamic.has(r.module.id)) {
         r.losses = r.losses.filter((l) =>
           l.construct !== "convert/dynamic-class");
         r.module.losses = r.module.losses.filter((l) =>

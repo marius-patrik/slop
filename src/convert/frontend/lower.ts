@@ -30,7 +30,11 @@ export type CssClassTable = Record<string,
 class Ctx {
   losses: Loss[] = [];
   cssClasses: CssClassTable = {};
+  localCssClasses: CssClassTable = {};
   cssVars: Record<string, string> = {};
+  cssClass(name: string) {
+    return this.localCssClasses[name] ?? this.cssClasses[name];
+  }
   cvaDefs = new Map<string, CvaDef>();
   /** module-unique const string bindings (className building blocks) */
   constStrings = new Map<string, string>();
@@ -176,8 +180,8 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
       const decls = tailwindClass(base) ?? extraClass(base);
-      if (!decls && ctx.cssClasses[base]) {
-        const entry = ctx.cssClasses[base]!;
+      if (!decls && ctx.cssClass(base)) {
+        const entry = ctx.cssClass(base)!;
         for (const d of entry.decls)
           if (variants.length) st.variantDecls.push({ variant: variants.join(":"), ...d });
           else st.decls.push(d);
@@ -203,8 +207,8 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
       const decls = tailwindClass(base) ?? extraClass(base);
-      if (!decls && ctx.cssClasses[base]) {
-        const css = ctx.cssClasses[base]!;
+      if (!decls && ctx.cssClass(base)) {
+        const css = ctx.cssClass(base)!;
         for (const d of css.decls)
           if (variants.length) entry.variantDecls.push({ variant: variants.join(":"), ...d });
           else entry.decls.push(d);
@@ -778,14 +782,13 @@ export function lowerModule(id: string, source: string,
                             opts: { cssClasses?: CssClassTable;
                               cssVars?: Record<string, string> } = {}): LoweredModule {
   const ctx = new Ctx(id, source);
-  ctx.cssClasses = { ...(opts.cssClasses ?? {}) };
+  ctx.cssClasses = opts.cssClasses ?? {};
   ctx.cssVars = { ...(opts.cssVars ?? {}) };
   // Component-local CSS in style strings: .cls { --x: v; prop: v } and
   // bare custom-property definitions anywhere in the source.
   {
     const local = parseCss(source);
-    for (const [k, v] of Object.entries(local.classes))
-      ctx.cssClasses[k] = v;
+    ctx.localCssClasses = local.classes;
     Object.assign(ctx.cssVars, local.vars);
   }
   const { program, errors } = parseModule(id, source);
@@ -1055,7 +1058,8 @@ export function lowerModule(id: string, source: string,
  *  (INTERACTION_FOCUS, selectClassName, ...) resolves against the
  *  defining module's constStrings. Fully resolved classExprs merge
  *  into decls and disappear; opaque remainders stay named losses. */
-export function resolveImportedClassConsts(modules: Module[]): void {
+export function resolveImportedClassConsts(modules: Module[]): Set<string> {
+  const stillDynamic = new Set<string>();
   const byId = new Map(modules.map((m) => [m.id, m]));
   for (const mod of modules) {
     const consts = new Map<string, string>(
@@ -1069,7 +1073,9 @@ export function resolveImportedClassConsts(modules: Module[]): void {
         if (v !== undefined) consts.set(b.local, v);
       }
     }
-    if (!consts.size) continue;
+    if (!consts.size) {
+      // still need stillDynamic bookkeeping below via walk
+    }
     const expand = (e: Expr, when: Expr | undefined,
         out: { decls: StyleDecl[]; variantDecls: VariantStyleDecl[];
           conditional: NonNullable<NodeStyle["conditionalDecls"]>;
@@ -1171,11 +1177,12 @@ export function resolveImportedClassConsts(modules: Module[]): void {
             for (const u of out.unknown)
               if (!st.unknownClasses.includes(u)) st.unknownClasses.push(u);
             delete st.classExpr;
-          }
+          } else stillDynamic.add(mod.id);
         }
       }
       for (const v of Object.values(o)) walk(v);
     };
     walk(mod.body);
   }
+  return stillDynamic;
 }
