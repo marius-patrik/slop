@@ -50,8 +50,10 @@ export function D({ ok }: any) {
     const { module } = lowerModule("x.tsx", src,
       () => ({ resolved: null, kind: "host" }));
     const dyn = module.losses.filter((l) => l.construct === "convert/dynamic-class");
-    // Only C's opaque prop remains; D fully resolves.
-    expect(dyn.length).toBe(1);
+    // C's opaque prop remains as a classExpr for the runtime table;
+    // D fully resolves. Neither is a loss.
+    expect(dyn.length).toBe(0);
+    expect(JSON.stringify(module)).toContain("classExpr");
     const json = JSON.stringify(module);
     expect(json).toContain("background-color");
     expect(json).toContain("font-weight");

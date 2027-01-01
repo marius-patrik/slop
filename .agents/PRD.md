@@ -301,8 +301,22 @@ ratatui TUI from the one primitive, per-surface losses named.
 **Frontend** (`convert/frontend/`): oxc-parser 0.165.1 behind one
 adapter; lowers modules/components/hooks/effects/handlers/styles,
 resolves imports incl. barrels/re-exports/defaults; Tailwind subset +
-theme-token resolution to style declarations; rem base derived from
-the app, never hardcoded. **Emission** (`convert/aot/`,
+theme-token resolution to style declarations through one canonical
+utility resolver (`frontend/tailwind-extra.ts` `resolveUtilityClass`);
+rem base derived from the app, never hardcoded. Dynamic className and
+dynamic inline style are not losses: the opaque expression is kept and
+applied at render — className against the canonical utility table
+emitted as data into the generated `support.rs` (every class-shaped
+corpus string resolved by that same resolver, plus app CSS classes and
+the theme/app custom-property table; `__rt_apply_classes` in
+`aot/value.rs`, clsx semantics, unknown tokens land in `Style.extra`
+as `class:<token>`), inline style objects entry-by-entry in source
+order with React semantics (`__rt_apply_style_object`). Style values
+that only resolve at render (custom properties defined by ancestors or
+runtime style objects, container-relative calc) are carried verbatim
+in `Style.extra` and resolved by the surface resolver, which inherits
+custom properties down the tree; what still cannot resolve drops there
+by name with the reason. **Emission** (`convert/aot/`,
 `convert/aot-components/`): one canonical dynamic `Value` semantics
 (`aot/value.rs`), shared expr/stmt emitter, typed wrappers where
 annotations are simple, closures with captured environments, classes,
@@ -342,7 +356,11 @@ playback, embeds), host-binding, wf2 async suspension.
 
 One canonical surface-node tree (`surface-node`: kinds, style,
 variants, motion specs, resolve cascade base < breakpoint/container <
-dark < data/aria < state, descendant layers, named dropped layers).
+dark < data/aria < state, descendant layers, named dropped layers;
+one canonical CSS value parser in `resolve.rs` — var()/calc()/clamp()/
+color-mix()/light-dark()/oklch()/hsl() — shared by extra-declaration
+folding and the runtime inline-style applier, with custom-property
+inheritance down the resolved tree).
 `surface-rune` is the only crate depending on Rune (pinned rev);
 headless snapshot + tree JSON. `surface-tui` renders the same tree in
 ratatui (flex, borders, truecolor, focus order, keyboard/mouse

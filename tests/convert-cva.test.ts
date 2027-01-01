@@ -27,11 +27,13 @@ describe("cva / cn className expansion", () => {
     expect(json).toContain('"op":"==="');
     expect(json).toContain("ghost");
   });
-  test("only the opaque className prop remains a dynamic-class loss", () => {
+  test("opaque className prop is kept for the runtime class table", () => {
     const losses = m.module?.losses ?? m.losses ?? [];
     // Chip cn(cond && "x") fully resolves; Button's forwarded className
-    // prop is opaque at this module and stays named.
+    // prop is opaque at this module and kept as a classExpr, resolved
+    // at render against the emitted utility table — not a loss.
     expect(losses.filter((l: any) =>
-      l.construct === "convert/dynamic-class").length).toBe(1);
+      l.construct === "convert/dynamic-class").length).toBe(0);
+    expect(json).toContain("classExpr");
   });
 });
