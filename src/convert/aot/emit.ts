@@ -213,7 +213,11 @@ export function emitModuleValue(name: string, kind: ExportKind): string {
 export function emitImportValue(env: EmitEnv, imp: ImportRef): string {
   const member = sanitizeIdent(imp.imported === "default" ? "__default" : imp.imported);
   switch (imp.kind) {
-    case "fn": case "class": case "host":
+    case "host":
+      // Real host value: constants, namespace object, or callable
+      // (canonical registry in src/convert/host.ts).
+      return `rt::host_value(${rustStr(imp.source)}, ${rustStr(imp.imported)})`;
+    case "fn": case "class":
       return `Value::func(|__a: &[Value]| ${imp.path}::${member}(__a))`;
     case "mutex":
       return `${imp.path}::${member}.lock().unwrap().clone()`;
@@ -232,6 +236,10 @@ function directCall(env: EmitEnv, scope: Scope, callee: Expr): string | null {
       !scope.locals.has(callee.name)) return sanitizeIdent(callee.name);
   if (callee.k === "name" && !scope.locals.has(callee.name)) {
     const imp = env.imports.get(callee.name);
+    if (imp && imp.kind === "host"
+      && (imp.imported === "default" || imp.imported === "*")) {
+      return null; // call through rt::host_value (callable default/namespace)
+    }
     if (imp && (imp.kind === "fn" || imp.kind === "class" || imp.kind === "host")) {
       const member = sanitizeIdent(imp.imported === "default" ? "__default" : imp.imported);
       return `${imp.path}::${member}`;
@@ -288,6 +296,12 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
         if (imp?.kind === "namespace") {
           return emitImportValue(env, { ...imp, imported: e.name, kind: "fn" });
         }
+        if (imp?.kind === "host"
+          && (imp.imported === "default" || imp.imported === "*")) {
+          // path.join, React.useState, z.string: member of a host
+          // namespace/default import resolves through the registry.
+          return `rt::host_value(${rustStr(imp.source)}, ${rustStr(e.name)})`;
+        }
       }
       return `(${emitExpr(env, scope, e.object)}).get(${rustStr(e.name)})`;
     }
@@ -321,16 +335,8 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       return `rt::call_value(&(${emitExpr(env, scope, e.callee)}), ${emitArgs(env, scope, e.args)})`;
     }
     case "new": {
-      if (e.callee.k === "name" && e.callee.name === "Date" && !scope.locals.has("Date")) {
-        const init = e.args.length
-          ? `(${emitExpr(env, scope, e.args[0]!.expr)}).to_num()` : "rt::now_ms()";
-        return `Value::object(vec![("__date_ms".to_string(), Value::Num(${init}))])`;
-      }
-      if (e.callee.k === "name" && e.callee.name === "Promise" && !scope.locals.has("Promise")) {
-        loss(env, "T1", "aot/promise-executor",
-          "new Promise(executor) emitted as pending promise; executor not run");
-        return "Value::pending()";
-      }
+      // Date/Promise/Map/Set/Error/URL constructors have real host
+      // semantics via rt::construct -> host_construct_obj.
       const direct = directCall(env, scope, e.callee);
       if (direct) return `${direct}(${emitArgs(env, scope, e.args)})`;
       return `rt::construct(&(${emitExpr(env, scope, e.callee)}), ${emitArgs(env, scope, e.args)})`;

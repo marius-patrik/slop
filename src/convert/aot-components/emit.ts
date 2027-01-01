@@ -13,6 +13,7 @@ import {
 import { rustStr, snake } from "../aot/expr";
 import { buildComponentResolver } from "./resolve-components";
 import { buildWf1Resolver } from "./wf1-resolve";
+import { extractIcons, iconTableRs, type IconData } from "../host-icons";
 
 export type EmitCrateOptions = {
   outDir: string;
@@ -22,6 +23,8 @@ export type EmitCrateOptions = {
   mainRs?: string;
   /** px value of 1rem in the source app (deriveRemBase); default 16 */
   remBasePx?: number;
+  /** source app path: icon path data is extracted from its node_modules */
+  appPath?: string;
   extraDeps?: Record<string, string>; // name -> toml value
   /** real Workflow 1 functions crate to depend on (name as in its Cargo.toml) */
   wf1?: { crateName: string; path: string };
@@ -175,8 +178,35 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
       `pub use ${opts.wf1.crateName.replace(/-/g, "_")}::__slop::rt::*;\n`
     : supportRs());
   written.push(join(src, "support.rs"));
+  // Icon path data (lucide + hugeicons) for the icons actually imported
+  // by the emitted modules, extracted read-only from the source app.
+  const iconSymbols = new Map<string, Set<string>>();
+  for (const mod of modules) for (const imp of mod.imports) {
+    if (imp.source !== "lucide-react"
+      && imp.source !== "@hugeicons/core-free-icons") continue;
+    if (!iconSymbols.has(imp.source)) iconSymbols.set(imp.source, new Set());
+    for (const b of imp.bindings)
+      if (!b.typeOnly) iconSymbols.get(imp.source)!.add(b.imported);
+  }
+  const icons = new Map<string, IconData>();
+  const missingIcons: string[] = [];
+  for (const [source, symbols] of iconSymbols) {
+    const found = opts.appPath ? extractIcons(opts.appPath, source)
+      : new Map<string, IconData>();
+    for (const sym of symbols) {
+      const data = found.get(sym);
+      if (data) icons.set(sym, data);
+      else missingIcons.push(`${source}.${sym}`);
+    }
+  }
+  for (const sym of missingIcons.sort())
+    losses.push({ tier: "T1", construct: "wf2/icon-paths", file: "",
+      line: 1, message: `icon ${sym} path data not found in source ` +
+        `app node_modules; Icon node carries the name only` });
+  writeFileSync(join(src, "icons.rs"), iconTableRs(icons));
+  written.push(join(src, "icons.rs"));
   writeFileSync(join(src, "lib.rs"),
-    "pub mod support;\npub mod components;\n" +
+    "pub mod support;\npub mod icons;\npub mod components;\n" +
     (wf1Stubs.length ? "pub mod wf1_stubs;\n" : "") +
     (opts.wf1
       ? `pub use ${opts.wf1.crateName.replace(/-/g, "_")} as wf1;\n` : "") +

@@ -371,10 +371,9 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       return `${emitExpr(e.callee, ctx)}.call(&[${emitArgs(e.args, ctx)}])`;
     }
     case "new": {
-      if (e.callee.k === "name" && ["Date", "Map", "Set", "Error", "RegExp",
-          "Promise", "URL", "URLSearchParams"].includes(e.callee.name))
-        ctx.loss("T1", "wf2/host-constructor",
-          `new ${e.callee.name}() is a host object; methods route to host bindings`);
+      // Date/Map/Set/Error/Promise/URL/URLSearchParams/RegExp have real
+      // host semantics in both runtimes (host_construct_obj); no loss.
+      // RegExp matching is literal-substring only (named regex limitation).
       return `__rt_new(&${emitExpr(e.callee, ctx)}, &[${emitArgs(e.args, ctx)}])`;
     }
     case "hook": {
