@@ -40,7 +40,13 @@ layers now applied or inactive, transition-duration motion, radius,
 truecolor, font-size, line-height quantisation).
 Rune: `to_el_with`/`losses_with` take `RuneState` (env + forced
 hovered/focused key or component name); live hover background re-attached
-via Rune `.hover()`. PNG regeneration: see below.
+via Rune `.hover()`. `rune-panel-loading.png` regenerated this track
+(Cancel forced hover+focus: hover background and focus-visible border
+visible, button at intrinsic width via align-self self_start, skeleton
+blocks real, text colour inherited). Build attempt 1 timed out at 900s
+(feature-unification rebuild), attempt 2 finished 13m56s exit 0.
+Rune losses for this tree: 2 (--tw-ring-color unconsumed custom
+property, transition-duration motion).
 
 Defects remaining, ranked:
 1. Identical-to-React still NOT proven: no same-screen React reference
@@ -54,7 +60,7 @@ Defects remaining, ranked:
    exports, cmdk/react-diff-view and other host packages).
 5. Container width defaults to viewport width; per-ancestor container
    widths are not threaded through layout yet.
-6. Rune align-self, transform, background-image, flex-wrap, max-height,
+6. Rune transform, background-image, flex-wrap, max-height,
    percent<100 still named losses; TUI radius/shadow/opacity/font-size
    quantisation named.
 

@@ -12,7 +12,7 @@
 //! named loss (see `losses`), not silently assumed away.
 
 use rune::tok::TextStyle;
-use rune::{col, el, row, text, Align, Color as RColor, El, ScrollSpec};
+use rune::{col, el, row, text, Color as RColor, El, ScrollSpec};
 use surface_node::{
     resolved_tree, Color, DispatchEvent, Kind, Length, Loss, Node, NodeState,
     SurfaceEnv,
@@ -277,11 +277,24 @@ fn to_el_inh<S: Dispatch + 'static>(
         Some("space-between") => e = e.justify_between(),
         _ => {}
     }
-    match s.align_items.as_deref() {
-        Some("center") => e = e.align(Align::Center),
-        Some("flex-end") | Some("end") => e = e.align(Align::End),
-        _ => {}
-    }
+    // Cross-axis alignment: items_* on the container, self_* on the
+    // child (align-self). `.align()` is text alignment only at this pin.
+    e = match s.align_items.as_deref() {
+        Some("center") => e.items_center(),
+        Some("flex-end") | Some("end") => e.items_end(),
+        Some("flex-start") | Some("start") => e.items_start(),
+        Some("stretch") => e.items_stretch(),
+        Some("baseline") => e.items_baseline(),
+        _ => e,
+    };
+    e = match s.align_self.as_deref() {
+        Some("flex-start") | Some("start") => e.self_start(),
+        Some("center") => e.self_center(),
+        Some("flex-end") | Some("end") => e.self_end(),
+        Some("stretch") => e.self_stretch(),
+        Some("baseline") => e.self_baseline(),
+        _ => e,
+    };
     // Variant layers resolved canonically in surface-node (to_el_with).
     if let Some(bg) = hover_bgs.get(path.as_slice()) {
         e = e.hover(rcolor(*bg));
@@ -385,10 +398,6 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
     }
     // extra/variants resolved canonically; dropped entries are reported
     // by losses_with accounting, remaining extra = dropped declarations.
-    if s.align_self.as_deref().map(|a| a != "auto").unwrap_or(false) {
-        out.push(Loss::new("rune", "layout/align-self", n,
-            "align-self emitted; Rune align-self builder not verified at pin".into()));
-    }
     if matches!(s.max_height, Some(Length::Px(_))) {
         out.push(Loss::new("rune", "layout/max-height", n,
             "max-height px emitted; no verified max_h builder at pin".into()));
