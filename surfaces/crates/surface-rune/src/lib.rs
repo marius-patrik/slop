@@ -238,9 +238,6 @@ fn to_el_inh<S: Dispatch + 'static>(n: &Node, parent: &Inherited, is_root: bool)
         if s.text_overflow.as_deref() == Some("ellipsis") {
             e = e.truncate();
         }
-        if s.text_decoration.as_deref().map(|v| v.contains("underline")).unwrap_or(false) {
-            e = e.underline();
-        }
     }
     if n.is_focusable() {
         e = e.focusable(true);
@@ -320,6 +317,10 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
     if s.flex_wrap.as_deref().map(|v| v != "nowrap").unwrap_or(false) {
         out.push(Loss::new("rune", "layout/flex-wrap", n,
             "flex-wrap emitted; Rune wrap mapping not verified at pin".into()));
+    }
+    if s.text_decoration.as_deref().map(|v| v.contains("underline")).unwrap_or(false) {
+        out.push(Loss::new("rune", "style/text-decoration", n,
+            "underline emitted; span-range underline wiring pending".into()));
     }
     if s.transform.is_some() {
         out.push(Loss::new("rune", "style/transform", n,
