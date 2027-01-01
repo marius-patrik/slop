@@ -264,6 +264,43 @@ export async function convertFunctions(
         }
       }
     }
+    // export * re-exports: resolve each star target's exports to origin
+    // items so the barrel module re-emits them as pub use. Explicit
+    // exports and local declarations shadow star names (JS semantics);
+    // a name offered by two stars is ambiguous and excluded.
+    {
+      const shadow = new Set([...info.exports.keys()]
+        .filter((k) => !k.startsWith("*:")).concat([...info.declKinds.keys()]));
+      const offered = new Map<string, { path: string; local: string }>();
+      const ambiguous = new Set<string>();
+      const stars: NonNullable<typeof env.starReexports> = [];
+      for (const stmt of mod.body) {
+        if (stmt.k !== "export" || !stmt.from) continue;
+        if (!stmt.names.some((n) => n.local === "*")) continue;
+        const target = resolver(stmt.from, file);
+        const names: { exported: string; path: string; local: string }[] = [];
+        if (target.resolved && emitSet.has(target.resolved)) {
+          for (const name of infos.get(target.resolved)?.exports.keys() ?? []) {
+            if (name === "default" || name.startsWith("*:") || shadow.has(name))
+              continue;
+            const r = resolveExport(target.resolved, name);
+            if (!r) continue;
+            const entry = { path: rustPath(r.moduleId, file), local: r.local };
+            const prev = offered.get(name);
+            if (prev && (prev.path !== entry.path || prev.local !== entry.local)) {
+              ambiguous.add(name);
+              continue;
+            }
+            offered.set(name, entry);
+            names.push({ exported: name, ...entry });
+          }
+          stars.push({ source: stmt.from,
+            names: names.filter((n) => !ambiguous.has(n.exported)),
+            ambiguous: [...ambiguous] });
+        }
+      }
+      if (stars.length) env.starReexports = stars;
+    }
     const { code, typed, interfaces, init } = emitModule(env, mod, info);
     if (init) hasInit.add(file);
     typedWrappers += typed; interfacesEmitted += interfaces;
@@ -670,8 +707,18 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
     } else if (s.k === "export") {
       for (const n of s.names) {
         if (n.local === "*") {
-          loss(env, "T1", "aot/export-star",
-            `export * from '${s.from ?? ""}' not re-emitted; importers resolve through the index to origin modules`);
+          const star = env.starReexports?.find((x) => x.source === s.from);
+          if (!star) {
+            loss(env, "T1", "aot/export-star",
+              `export * from '${s.from ?? ""}' not re-emitted; target is host/unresolved, importers resolve through the index to origin modules`);
+            continue;
+          }
+          for (const name of star.ambiguous)
+            loss(env, "T1", "aot/export-star-ambiguous",
+              `export * name '${name}' offered by multiple stars; excluded (JS ambiguous star export)`);
+          for (const item of star.names)
+            lines.push(`pub use ${item.path}::${sanitizeIdent(item.local)}` +
+              ` as ${sanitizeIdent(item.exported)};`);
           continue;
         }
         if (!s.from && !env.moduleNames.has(n.local)

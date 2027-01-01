@@ -86,7 +86,7 @@ export function findComponentFn(mod: Module, name: string): Expr | null {
 
 export function emitComponent(mod: Module, comp: ComponentIndex,
     knownComponents: Set<string> | ComponentResolver,
-    opts: { remBasePx?: number;
+    opts: { remBasePx?: number; cssVars?: Record<string, string>;
       wf1Resolve?: import("./wf1-resolve").Wf1Resolver } = {}): EmittedComponent {
   const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
@@ -118,6 +118,14 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
   const handlers: HandlerDef[] = [];
   const localFns = new Map<string, Expr>();
+  // Module-level functions (incl. local custom hooks): real wf1 items.
+  const moduleFns = new Set<string>();
+  for (const stmt of mod.body) {
+    if (stmt.k === "fnDecl") moduleFns.add(stmt.name);
+    if (stmt.k === "var")
+      for (const d of stmt.decls)
+        if (d.pattern.k === "name") moduleFns.add(d.pattern.name);
+  }
   for (const s of fn.body) {
     if (s.k === "fnDecl") localFns.set(s.name, s.fn);
     if (s.k === "var") for (const d of s.decls)
@@ -228,13 +236,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // `self` cannot be captured by a 'static Value closure; local fns
       // are bound as closures in the captures map at method entry.
       return `${c.captureStore}.lock().unwrap().get(${rustStr("__local:" + name)})` +
-        `.cloned().unwrap_or(Value::Undefined).call(&[${argsRust}])`;
+        `.cloned().unwrap_or(Value::Undefined).call(${argsRust})`;
     const names = referencedLocals(localFns.get(name)!, c.env);
     const caps = names.length
       ? `std::collections::HashMap::from([${names.map((n) =>
           `(${rustStr(n)}.to_string(), ${rustIdent(n)}.clone())`).join(", ")}])`
       : "std::collections::HashMap::new()";
-    return `self.local_${snake(name)}(&[${argsRust}], &${caps})`;
+    return `self.local_${snake(name)}(${argsRust}, &${caps})`;
   };
   let inNew = false;
   const resolveName = (name: string, ctx: EmitCtx): string | null => {
@@ -251,7 +259,20 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       return inNew ? `__inits.lock().unwrap()[${stateNames.get(name)}].clone()`
         : `self.state.lock().unwrap()[${stateNames.get(name)}].clone()`;
     const imp = imports.get(name);
-    if (!imp) return null;
+    if (!imp) {
+      if (moduleFns.has(name)) {
+        const r = opts.wf1Resolve?.(mod.id, name);
+        if (r && "target" in r) {
+          wf1Refs.push({ module: mod.id, name, target: r.target, host: r.host });
+          return r.target;
+        }
+        wf1Refs.push({ module: mod.id, name,
+          reason: r?.reason ?? "no wf1 crate wired (standalone components crate)" });
+        return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(mod.id)}::` +
+          `${snake(name)}(args))`;
+      }
+      return null;
+    }
     if (imp.resolved) {
       const r = opts.wf1Resolve?.(imp.resolved, imp.imported);
       if (r && "target" in r) {
@@ -284,6 +305,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   });
   ctx.file = mod.id; ctx.line = comp.line; ctx.losses = losses;
   ctx.returnKind = "node";
+  ctx.cssVars = { ...(opts.cssVars ?? {}), ...(mod.cssVars ?? {}) };
 
   function emitHookDecl(pattern: Pattern, hook: Extract<Expr, { k: "hook" }>,
       c: EmitCtx): string | null {
@@ -360,8 +382,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       default: {
         // Custom hook: ordinary call through wf1/host resolution.
         stateInits[slot] = { kind: "none" };
-        const callee = resolveName(hook.name, c) ?? `host(${rustStr(hook.name)})`;
-        if (!imports.has(hook.name))
+        const callee = resolveName(hook.name, c) ??
+          (localFns.has(hook.name) && c.env.has(hook.name)
+            ? `${rustIdent(hook.name)}.clone()` : null) ??
+          `host(${rustStr(hook.name)})`;
+        if (!imports.has(hook.name) && !localFns.has(hook.name) &&
+            !moduleFns.has(hook.name))
           c.loss("T1", "wf2/custom-hook-host",
             `custom hook ${hook.name} resolved via host/wf1 binding`);
         const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
@@ -398,12 +424,32 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   }
 
   function emitJsx(e: Extract<Expr, { k: "jsx" }>, c: EmitCtx): string {
+    // Custom properties declared on this node apply to itself and
+    // descendants (CSS inheritance); restore for siblings.
+    const ownVars: Record<string, string> = {};
+    for (const d of e.style?.decls ?? [])
+      if (d.property.startsWith("--")) ownVars[d.property.slice(2)] = d.value;
+    if (!Object.keys(ownVars).length) return emitJsxInner(e, c);
+    const prev = c.cssVars;
+    c.cssVars = { ...prev, ...ownVars };
+    try { return emitJsxInner(e, c); } finally { c.cssVars = prev; }
+  }
+  function emitJsxInner(e: Extract<Expr, { k: "jsx" }>, c: EmitCtx): string {
     const tag = typeof e.tag === "string" ? e.tag
       : e.tag.k === "member" && e.tag.object.k === "name"
         ? `${e.tag.object.name}.${e.tag.name}` : null;
-    if (!tag) {
+    if (tag === null) {
       c.loss("T2", "wf2/jsx-dynamic-tag", "dynamic JSX tag not emitted");
       return `Node::new(Kind::Custom)`;
+    }
+    if (tag === "") {
+      // Fragment: children render in place; attrs/handlers have no node.
+      const fragChildren = e.children.map((ch) => ch.k === "jsxText"
+        ? `Node::text(${rustStr(ch.text)})`
+        : `(${emitExpr(ch, c)}).to_node()`);
+      return `{ let mut __n = Node::new(Kind::Fragment); ` +
+        `__n.children = vec![${fragChildren.join(", ")}]; ` +
+        `${styleCode(e, c, "__n", remBasePx)} __n }`;
     }
     const attrs: string[] = [];
     const handlerList: string[] = [];
@@ -675,6 +721,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
+    mctx.cssVars = { ...(opts.cssVars ?? {}), ...(mod.cssVars ?? {}) };
     mctx.returnKind = "value"; mctx.inMethod = true;
     mctx.captureStore = rustIdent("__captures");
     mctx.env.add("__captures");
@@ -760,6 +807,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
+    mctx.cssVars = { ...(opts.cssVars ?? {}), ...(mod.cssVars ?? {}) };
     mctx.returnKind = "value"; mctx.inMethod = true;
     mctx.captureStore = rustIdent("__captures");
     mctx.env.add("__captures");
@@ -927,6 +975,27 @@ impl ${structName} {
 // that is the default), or is carried verbatim in Style.extra for surfaces
 // to name-drop. Variant decls emit into Style.variants layers. Nothing is
 // silently dropped; unresolvable values are named wf2/style-value losses.
+// Tailwind v4 default palette (oklch), subset covering DockFlow use.
+const TAILWIND_PALETTE: Record<string, string> = {
+  "red-50": "oklch(0.971 0.013 17.38)", "red-100": "oklch(0.936 0.032 17.717)",
+  "red-200": "oklch(0.885 0.062 18.334)", "red-300": "oklch(0.808 0.114 19.571)",
+  "red-400": "oklch(0.704 0.191 22.216)", "red-500": "oklch(0.637 0.237 25.331)",
+  "red-600": "oklch(0.577 0.245 27.325)", "red-700": "oklch(0.505 0.213 27.518)",
+  "red-800": "oklch(0.444 0.177 26.899)", "red-900": "oklch(0.396 0.141 25.723)",
+  "red-950": "oklch(0.258 0.092 26.042)",
+  "orange-500": "oklch(0.705 0.213 47.604)", "amber-500": "oklch(0.769 0.188 70.08)",
+  "yellow-500": "oklch(0.795 0.184 86.047)", "lime-500": "oklch(0.768 0.233 130.85)",
+  "green-500": "oklch(0.723 0.219 149.579)", "emerald-500": "oklch(0.696 0.17 162.48)",
+  "teal-500": "oklch(0.704 0.14 182.503)", "cyan-500": "oklch(0.715 0.143 215.221)",
+  "sky-500": "oklch(0.685 0.169 237.323)", "blue-500": "oklch(0.623 0.214 259.815)",
+  "indigo-500": "oklch(0.585 0.233 277.117)", "violet-500": "oklch(0.606 0.25 292.717)",
+  "purple-500": "oklch(0.627 0.265 303.9)", "fuchsia-500": "oklch(0.667 0.295 322.15)",
+  "pink-500": "oklch(0.656 0.241 354.308)", "rose-500": "oklch(0.645 0.246 16.439)",
+  "slate-500": "oklch(0.554 0.046 257.417)", "gray-500": "oklch(0.551 0.027 264.364)",
+  "zinc-500": "oklch(0.552 0.016 285.938)", "neutral-500": "oklch(0.556 0 0)",
+  "stone-500": "oklch(0.553 0.013 58.071)",
+};
+
 function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     node: string, remBasePx: number): string {
   if (!e.style) return "";
@@ -960,7 +1029,15 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       const name = (comma < 0 ? inner : inner.slice(0, comma)).trim()
         .replace(/^--/, "");
       const fallback = comma < 0 ? null : inner.slice(comma + 1).trim();
-      const themed = THEME_DARK[name];
+      const HOST_VARS: Record<string, string> = {
+        // Base UI popup positioning vars, set at runtime to the
+        // available space; surface equivalent is the full surface.
+        "available-height": "100%", "available-width": "100%",
+        "anchor-height": "auto", "anchor-width": "auto",
+      };
+      const palette = name.match(/^color-([a-z]+)-(\d+)$/);
+      const themed = ctx.cssVars[name] ?? THEME_DARK[name] ?? HOST_VARS[name] ??
+        (palette ? TAILWIND_PALETTE[`${palette[1]}-${palette[2]}`] : undefined);
       const replacement = themed !== undefined ? themed : fallback;
       if (replacement === null || replacement === undefined) return null;
       v = v.slice(0, i) + replacement + v.slice(j + 1);
@@ -981,7 +1058,15 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       const vals = args.map(calcEval);
       if (vals.some((x) => x === null)) return null;
       const vs = vals as CalcVal[];
-      if (vs.some((x) => x.percent !== 0)) return null;
+      if (vs.some((x) => x.percent !== 0)) {
+        // min(36rem, 60vw): carried as the percent bound with px cap
+        // folded into PercentPx offset is wrong; emit the smaller
+        // static bound only when all percent args are >= 100.
+        if (name === "min" && vs.every((x) => x.percent === 0 || x.percent >= 100))
+          return { px: Math.min(...vs.filter((x) => x.percent === 0).map((x) => x.px)), percent: 0 };
+        const pct = vs.find((x) => x.percent !== 0);
+        return pct && name !== "clamp" ? pct : null;
+      }
       const pxs = vs.map((x) => x.px);
       const r = name === "max" ? Math.max(...pxs)
         : name === "min" ? Math.min(...pxs)
@@ -990,7 +1075,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       return { px: r, percent: 0 };
     }
     // tokenise: numbers with units, operators, parens
-    const toks = v.match(/-?[\d.]+(?:px|rem|em|%|vh|vw|ch)?|[()+\-*/]/g);
+    const toks = v.match(/-?[\d.]+(?:px|rem|em|%|vh|vw|svh|dvh|lvh|svw|dvw|lvw|cqw|cqi|cqh|ch)?|[()+\-*/]/g);
     if (!toks || toks.join("").replace(/\s/g, "") !== v.replace(/\s/g, ""))
       return null;
     let pos = 0;
@@ -1004,14 +1089,19 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         return inner;
       }
       if (t === "-") { pos++; const x = term(); return x && { px: -x.px, percent: -x.percent }; }
-      const m = t?.match(/^(-?[\d.]+)(px|rem|em|%|vh|vw|ch)?$/);
+      const m = t?.match(/^(-?[\d.]+)(px|rem|em|%|vh|vw|svh|dvh|lvh|svw|dvw|lvw|cqw|cqi|cqh|ch)?$/);
       if (!m) return null;
       pos++;
       const n = parseFloat(m[1]!);
       switch (m[2]) {
-        case "%": return { px: 0, percent: n };
+        case "%": case "vh": case "vw": case "svh": case "dvh":
+        case "lvh": case "svw": case "dvw": case "lvw":
+        case "cqw": case "cqi": case "cqh":
+          // Viewport/container units as percent of the surface: exact
+          // for full-surface roots, carried as PercentPx otherwise.
+          return { px: 0, percent: n };
         case "rem": case "em": return { px: n * remBasePx, percent: 0 };
-        case "vh": case "vw": case "ch": return null; // handled by length()
+        case "ch": return null; // handled by length()
         default: return { px: n, percent: 0 };
       }
     };
@@ -1089,14 +1179,28 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     if (v === null) return null;
     v = v.trim();
     if (v === "currentColor") return "Color::current()";
-    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb), (.+?) ([\d.]+%?)(?:, (.+))?\)$/s);
+    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb),\s*(.+?)\s+([\d.]+%?)(?:\s*,\s*(.+?)(?:\s+([\d.]+%?))?)?\)$/s);
     if (mix) {
-      const inner = color(mix[1]!.trim());
-      if (!inner) return null;
-      const frac = mix[2]!.endsWith("%")
-        ? parseFloat(mix[2]!) / 100 : parseFloat(mix[2]!);
-      const a = Math.round(255 * Math.min(1, Math.max(0, frac)));
-      return inner.replace(/a: \d+/, `a: ${a}`);
+      const frac = mix[2]!.endsWith("%") ? parseFloat(mix[2]!) / 100 : parseFloat(mix[2]!);
+      const parse = (txt: string): [number, number, number, number] | "current" | null => {
+        if (txt.trim() === "currentColor") return "current";
+        if (txt.trim() === "transparent") return [0, 0, 0, 0];
+        const c = color(txt.trim());
+        const mm = c?.match(/r: (\d+), g: (\d+), b: (\d+), a: (\d+)/);
+        if (mm) return [Number(mm[1]), Number(mm[2]), Number(mm[3]), Number(mm[4])];
+        if (c?.includes("current: true")) return "current";
+        return null;
+      };
+      const a1 = parse(mix[1]!);
+      const a2 = mix[3] ? parse(mix[3]) : [0, 0, 0, 0] as [number, number, number, number];
+      if (a1 === "current" && Array.isArray(a2) && a2[3] === 0)
+        return `Color { r: 0, g: 0, b: 0, a: ${Math.round(255 * frac)}, current: true }`;
+      if (!Array.isArray(a1) || !Array.isArray(a2)) return null;
+      const f2 = mix[4] ? (mix[4].endsWith("%") ? parseFloat(mix[4]) / 100 : parseFloat(mix[4])) : 1 - frac;
+      const total = frac + f2 || 1;
+      const [r, g, b, al] = [0, 1, 2, 3].map((i) =>
+        Math.round((a1[i]! * frac + a2[i]! * f2) / total));
+      return `Color { r: ${r}, g: ${g}, b: ${b}, a: ${al}, current: false }`;
     }
     const named: Record<string, string> = {
       transparent: "Color { r: 0, g: 0, b: 0, a: 0, current: false }",
@@ -1456,6 +1560,13 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     if (inner.length)
       out.push(`if (${emitExpr(cd.when, ctx)}).truthy() { ${inner.join(" ")} }`);
   }
+  for (const dyn of e.style.inlineDynamic ?? [])
+    out.push(`__rt_apply_inline(&mut ${node}.style, ${rustStr(dyn.property)}, ` +
+      `&(${emitExpr(dyn.value, ctx)}));`);
+  for (const spread of e.style.inlineSpread ?? [])
+    out.push(`{ let __src = ${emitExpr(spread, ctx)}; ` +
+      `for __k in __src.keys() { let __v = __src.member(&__k); ` +
+      `__rt_apply_inline(&mut ${node}.style, &__k, &__v); } }`);
   if (e.style.unknownClasses.length)
     ctx.loss("T1", "wf2/unknown-classes",
       `unknown classes preserved as loss: ${e.style.unknownClasses.join(" ")}`);

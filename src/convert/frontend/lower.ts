@@ -5,7 +5,8 @@ import { tailwindClass } from "../../tsx-rune/ir";
 import { extraClass, splitVariants } from "./tailwind-extra";
 import type {
   Arg, ClassMember, ComponentIndex, Expr, FunctionIndex, JsxAttr, Loss,
-  Module, ModuleImport, NodeStyle, ObjProp, Param, Pattern, Stmt, TypeDecl,
+  Module, ModuleImport, NodeStyle, ObjProp, Param, Pattern, Stmt,
+  StyleDecl, TypeDecl, VariantStyleDecl,
 } from "../ir";
 import { parseModule, type AstNode } from "./parser";
 import { hostImportLossMessage } from "../host";
@@ -23,8 +24,17 @@ export type CvaDef = {
   compound: { conds: [string, string][]; classes: string }[];
 };
 
+export type CssClassTable = Record<string,
+  { decls: StyleDecl[]; variantDecls: VariantStyleDecl[] }>;
+
 class Ctx {
   losses: Loss[] = [];
+  cssClasses: CssClassTable = {};
+  localCssClasses: CssClassTable = {};
+  cssVars: Record<string, string> = {};
+  cssClass(name: string) {
+    return this.localCssClasses[name] ?? this.cssClasses[name];
+  }
   cvaDefs = new Map<string, CvaDef>();
   /** module-unique const string bindings (className building blocks) */
   constStrings = new Map<string, string>();
@@ -169,7 +179,17 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
   const addStatic = (text: string) => {
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
-      const decls = tailwindClass(base) ?? extraClass(base);
+      const decls = (/^font-\(--/.test(base) ? extraClass(base) : undefined) ?? tailwindClass(base) ?? extraClass(base);
+      if (!decls && ctx.cssClass(base)) {
+        const entry = ctx.cssClass(base)!;
+        for (const d of entry.decls)
+          if (variants.length) st.variantDecls.push({ variant: variants.join(":"), ...d });
+          else st.decls.push(d);
+        for (const d of entry.variantDecls)
+          st.variantDecls.push(variants.length
+            ? { ...d, variant: [...variants, d.variant].join(":") } : d);
+        continue;
+      }
       if (!decls) {
         if (!st.unknownClasses.includes(cls)) st.unknownClasses.push(cls);
         ctx.loss("T1", "convert/tailwind-unknown", node,
@@ -186,7 +206,17 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
       { when, decls: [], variantDecls: [] };
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
-      const decls = tailwindClass(base) ?? extraClass(base);
+      const decls = (/^font-\(--/.test(base) ? extraClass(base) : undefined) ?? tailwindClass(base) ?? extraClass(base);
+      if (!decls && ctx.cssClass(base)) {
+        const css = ctx.cssClass(base)!;
+        for (const d of css.decls)
+          if (variants.length) entry.variantDecls.push({ variant: variants.join(":"), ...d });
+          else entry.decls.push(d);
+        for (const d of css.variantDecls)
+          entry.variantDecls.push(variants.length
+            ? { ...d, variant: [...variants, d.variant].join(":") } : d);
+        continue;
+      }
       if (!decls) {
         if (!st.unknownClasses.includes(cls)) st.unknownClasses.push(cls);
         ctx.loss("T1", "convert/tailwind-unknown", node,
@@ -712,9 +742,55 @@ export type LoweredModule = {
   functions: FunctionIndex[];
 };
 
+/** Parse simple CSS rules: `.cls { decls }`, `.cls:hover { decls }`,
+ *  `:root { --var: value }`. Complex selectors are skipped (named by
+ *  their absence: classes stay unknown losses). */
+export function parseCss(text: string):
+    { classes: CssClassTable; vars: Record<string, string> } {
+  const classes: CssClassTable = {};
+  const vars: Record<string, string> = {};
+  const clean = text.replace(/\/\*[\s\S]*?\*\//g, "");
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = ruleRe.exec(clean))) {
+    const selectors = m[1]!.split(",").map((x) => x.trim());
+    const decls: StyleDecl[] = [];
+    for (const part of m[2]!.split(";")) {
+      const i = part.indexOf(":");
+      if (i < 0) continue;
+      const property = part.slice(0, i).trim();
+      const value = part.slice(i + 1).trim();
+      if (!/^(--)?[a-z][a-z0-9-]*$/.test(property) || !value) continue;
+      decls.push({ property, value });
+      if (property.startsWith("--")) vars[property.slice(2)] = value;
+    }
+    if (!decls.length) continue;
+    for (const sel of selectors) {
+      const cm = sel.match(/^\.([A-Za-z_][\w-]*)(?::([a-z-]+))?$/);
+      if (!cm) continue;
+      const entry = classes[cm[1]!] ??= { decls: [], variantDecls: [] };
+      if (cm[2]) entry.variantDecls.push(
+        ...decls.map((d) => ({ variant: cm[2]!, ...d })));
+      else entry.decls.push(...decls);
+    }
+  }
+  return { classes, vars };
+}
+
 export function lowerModule(id: string, source: string,
-                            resolve: ImportResolver): LoweredModule {
+                            resolve: ImportResolver,
+                            opts: { cssClasses?: CssClassTable;
+                              cssVars?: Record<string, string> } = {}): LoweredModule {
   const ctx = new Ctx(id, source);
+  ctx.cssClasses = opts.cssClasses ?? {};
+  ctx.cssVars = {}; // local only; app vars reach emission separately
+  // Component-local CSS in style strings: .cls { --x: v; prop: v } and
+  // bare custom-property definitions anywhere in the source.
+  {
+    const local = parseCss(source);
+    ctx.localCssClasses = local.classes;
+    Object.assign(ctx.cssVars, local.vars);
+  }
   const { program, errors } = parseModule(id, source);
   for (const e of errors)
     ctx.losses.push({ tier: "T2", construct: "convert/parse-error", file: id,
@@ -735,23 +811,77 @@ export function lowerModule(id: string, source: string,
   // bound exactly once module-wide (no shadowing ambiguity): ROOT, ROW,
   // selectClass etc. expand inline in className expressions.
   {
-    const seen = new Map<string, string | null>();
+    // Const string bindings: literals, templates/concat/cn() over other
+    // consts (fixpoint), only when bound once module-wide.
+    const decls: [string, any][] = [];
     const walkAst = (n: any): void => {
       if (!n || typeof n !== "object") return;
       if (Array.isArray(n)) { n.forEach(walkAst); return; }
-      if (n.type === "VariableDeclaration" && n.kind === "const") {
-        for (const d of n.declarations) {
-          if (d.id?.type !== "Identifier" || d.id.name === "className") continue;
-          const v = litStr(d.init);
-          if (v === null) continue;
-          seen.set(d.id.name, seen.has(d.id.name) && seen.get(d.id.name) !== v
-            ? null : v);
-        }
-      }
+      if (n.type === "VariableDeclaration" && n.kind === "const")
+        for (const d of n.declarations)
+          if (d.id?.type === "Identifier" && d.id.name !== "className" && d.init)
+            decls.push([d.id.name, d.init]);
       for (const v of Object.values(n)) walkAst(v);
     };
     walkAst(program.body);
-    for (const [k, v] of seen) if (v !== null) ctx.constStrings.set(k, v);
+    const counts = new Map<string, number>();
+    for (const [name] of decls) counts.set(name, (counts.get(name) ?? 0) + 1);
+    const evalStr = (n: any, seen: Set<string>): string | null => {
+      const lit = litStr(n);
+      if (lit !== null) return lit;
+      if (!n) return null;
+      if (n.type === "Identifier") {
+        if (seen.has(n.name)) return null;
+        return ctx.constStrings.get(n.name) ?? null;
+      }
+      if (n.type === "TemplateLiteral") {
+        let out = "";
+        for (let i = 0; i < n.quasis.length; i++) {
+          out += n.quasis[i].value.cooked ?? "";
+          const e = n.expressions[i];
+          if (e) {
+            const v = evalStr(e, seen);
+            if (v === null) return null;
+            out += v;
+          }
+        }
+        return out;
+      }
+      if (n.type === "BinaryExpression" && n.operator === "+") {
+        const a = evalStr(n.left, seen), b = evalStr(n.right, seen);
+        return a !== null && b !== null ? a + b : null;
+      }
+      if (n.type === "CallExpression" && n.callee.type === "Identifier" &&
+          ["cn", "clsx", "twMerge", "classNames", "cx"].includes(n.callee.name)) {
+        const parts: string[] = [];
+        for (const a of n.arguments) {
+          const v = evalStr(a, seen);
+          if (v === null) return null;
+          parts.push(v);
+        }
+        return parts.join(" ");
+      }
+      if (n.type === "ArrayExpression") {
+        const parts: string[] = [];
+        for (const e of n.elements) {
+          if (!e) continue;
+          const v = evalStr(e, seen);
+          if (v === null) return null;
+          parts.push(v);
+        }
+        return parts.join(" ");
+      }
+      return null;
+    };
+    for (let round = 0; round < 8; round++) {
+      let changed = false;
+      for (const [name, init] of decls) {
+        if (counts.get(name)! > 1 || ctx.constStrings.has(name)) continue;
+        const v = evalStr(init, new Set([name]));
+        if (v !== null) { ctx.constStrings.set(name, v); changed = true; }
+      }
+      if (!changed) break;
+    }
   }
   for (const node of program.body as AstNode[]) {
     const decl = node.type.startsWith("Export") ? node.declaration : node;
@@ -917,7 +1047,142 @@ export function lowerModule(id: string, source: string,
 
   return {
     module: { id, imports, exports: exportsList, types, body,
-      losses: ctx.losses, lineCount: source.split("\n").length },
+      losses: ctx.losses, lineCount: source.split("\n").length,
+      cssVars: ctx.cssVars,
+      constStrings: Object.fromEntries(ctx.constStrings) },
     components, functions,
   };
+}
+
+/** Second pass: dynamic className referencing imported const strings
+ *  (INTERACTION_FOCUS, selectClassName, ...) resolves against the
+ *  defining module's constStrings. Fully resolved classExprs merge
+ *  into decls and disappear; opaque remainders stay named losses. */
+export function resolveImportedClassConsts(modules: Module[]): Set<string> {
+  const stillDynamic = new Set<string>();
+  const byId = new Map(modules.map((m) => [m.id, m]));
+  for (const mod of modules) {
+    const consts = new Map<string, string>(
+      Object.entries(mod.constStrings ?? {}));
+    for (const imp of mod.imports) {
+      if (!imp.resolved) continue;
+      const target = byId.get(imp.resolved);
+      if (!target?.constStrings) continue;
+      for (const b of imp.bindings) {
+        const v = target.constStrings[b.imported];
+        if (v !== undefined) consts.set(b.local, v);
+      }
+    }
+    if (!consts.size) {
+      // still need stillDynamic bookkeeping below via walk
+    }
+    const expand = (e: Expr, when: Expr | undefined,
+        out: { decls: StyleDecl[]; variantDecls: VariantStyleDecl[];
+          conditional: NonNullable<NodeStyle["conditionalDecls"]>;
+          unknown: string[] }): boolean => {
+      const put = (text: string, w?: Expr) => {
+        for (const cls of text.split(/\s+/).filter(Boolean)) {
+          const { variants, base } = splitVariants(cls);
+          const decls = (/^font-\(--/.test(base) ? extraClass(base) : undefined) ?? tailwindClass(base) ?? extraClass(base);
+          if (!decls) { out.unknown.push(cls); continue; }
+          if (w) {
+            const entry = out.conditional.find((c) =>
+              JSON.stringify(c.when) === JSON.stringify(w)) ??
+              (out.conditional.push({ when: w, decls: [], variantDecls: [] }),
+               out.conditional[out.conditional.length - 1]!);
+            for (const d of decls)
+              if (variants.length) entry.variantDecls.push({ variant: variants.join(":"), ...d });
+              else entry.decls.push(d);
+          } else {
+            for (const d of decls)
+              if (variants.length) out.variantDecls.push({ variant: variants.join(":"), ...d });
+              else out.decls.push(d);
+          }
+        }
+      };
+      switch (e.k) {
+        case "lit":
+          if (typeof e.value === "string") { put(e.value, when); return true; }
+          return e.value === null;
+        case "undef": return true;
+        case "name": {
+          const v = consts.get(e.name);
+          if (v === undefined) return false;
+          put(v, when); return true;
+        }
+        case "array":
+          return e.items.every((it) => !it || expand(it.expr, when, out));
+        case "template": {
+          let ok = true;
+          for (const p of e.parts) {
+            if (typeof p === "string") put(p, when);
+            else if (!expand(p, when, out)) ok = false;
+          }
+          return ok;
+        }
+        case "binary": {
+          if (e.op === "+")
+            return expand(e.left, when, out) && expand(e.right, when, out);
+          if (e.op === "&&") {
+            const cond: Expr = { k: "binary", op: "&&",
+              left: when ?? { k: "lit", value: true }, right: e.left };
+            return expand(e.right, cond, out);
+          }
+          if (e.op === "||" || e.op === "??") {
+            const a = expand(e.left, when, out);
+            const notLeft: Expr = e.op === "||"
+              ? { k: "unary", op: "!", expr: e.left, prefix: true }
+              : { k: "binary", op: "==", left: e.left,
+                  right: { k: "lit", value: null } };
+            const w: Expr = when
+              ? { k: "binary", op: "&&", left: when, right: notLeft }
+              : notLeft;
+            return a && expand(e.right, w, out);
+          }
+          return false;
+        }
+        case "cond": {
+          const t: Expr = { k: "binary", op: "&&",
+            left: when ?? { k: "lit", value: true }, right: e.cond };
+          const f: Expr = { k: "binary", op: "&&",
+            left: when ?? { k: "lit", value: true },
+            right: { k: "unary", op: "!", expr: e.cond, prefix: true } };
+          return expand(e.then, t, out) && expand(e.else, f, out);
+        }
+        case "call": {
+          const name = e.callee.k === "name" ? e.callee.name : "";
+          if (["cn", "clsx", "twMerge", "classNames", "cx"].includes(name))
+            return e.args.every((a) => expand(a.expr, when, out));
+          return false;
+        }
+        default: return false;
+      }
+    };
+    const walk = (x: unknown): void => {
+      if (!x || typeof x !== "object") return;
+      if (Array.isArray(x)) { x.forEach(walk); return; }
+      const o = x as Record<string, unknown>;
+      if (o.k === "jsx" && o.style) {
+        const st = o.style as NodeStyle;
+        if (st.classExpr) {
+          const out = { decls: [] as StyleDecl[],
+            variantDecls: [] as VariantStyleDecl[],
+            conditional: [] as NonNullable<NodeStyle["conditionalDecls"]>,
+            unknown: [] as string[] };
+          if (expand(st.classExpr, undefined, out)) {
+            st.decls.push(...out.decls);
+            st.variantDecls.push(...out.variantDecls);
+            if (out.conditional.length)
+              (st.conditionalDecls ??= []).push(...out.conditional);
+            for (const u of out.unknown)
+              if (!st.unknownClasses.includes(u)) st.unknownClasses.push(u);
+            delete st.classExpr;
+          } else stillDynamic.add(mod.id);
+        }
+      }
+      for (const v of Object.values(o)) walk(v);
+    };
+    walk(mod.body);
+  }
+  return stillDynamic;
 }

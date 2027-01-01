@@ -34,6 +34,10 @@ export type EmitEnv = {
   moduleNames: Map<string, ExportKind>;
   losses: Loss[];
   seenLoss: Set<string>;
+  /** export * from '<source>' resolved to origin items (driver-built) */
+  starReexports?: { source: string;
+    names: { exported: string; path: string; local: string }[];
+    ambiguous: string[] }[];
 };
 
 export function makeEnv(file: string): EmitEnv {
@@ -135,14 +139,41 @@ export type Scope = {
   cells?: Set<string>;
   /** fnDecls pre-bound as cells (capturing/mutual): decl assigns cell */
   hoistFnCells?: Set<string>;
+  /** Inside a try body/catch: return/break/continue crossing the try
+   *  boundary are captured into this flow var + labeled-block break, so
+   *  catch_unwind can wire catch/finally without losing the flow. */
+  tryFlow?: { label: string; var: string };
+  /** loop+switch nesting since the enclosing try (break locality) */
+  breakDepth?: number;
+  /** loop nesting since the enclosing try (continue locality) */
+  continueDepth?: number;
+  /** labels defined since the enclosing try */
+  labels?: Set<string>;
+  /** C-style for: continue breaks this labeled body block so step runs */
+  continueLabel?: string;
+  /** label awaiting its loop statement (continue target) */
+  pendingLabel?: string;
+  /** innermost loop/switch label (unlabeled break target; required
+   *  inside labeled blocks, E0695) */
+  breakLabel?: string;
+  /** innermost loop label (continue target; switch does not set it) */
+  loopLabel?: string;
 };
 
 export function childScope(scope: Scope): Scope {
   return { locals: new Set(scope.locals), thisName: scope.thisName,
     fnItems: scope.fnItems ? new Set(scope.fnItems) : undefined,
     cells: scope.cells ? new Set(scope.cells) : undefined,
-    hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined };
+    hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined,
+    tryFlow: scope.tryFlow, breakDepth: scope.breakDepth,
+    continueDepth: scope.continueDepth,
+    labels: scope.labels ? new Set(scope.labels) : undefined,
+    continueLabel: scope.continueLabel, pendingLabel: scope.pendingLabel,
+    breakLabel: scope.breakLabel, loopLabel: scope.loopLabel };
 }
+
+let trySeq = 0;
+let loopSeq = 0;
 
 /** Names that must be shared cells in a function body: declared here,
  *  referenced from a nested function, and assigned somewhere (inside the
@@ -332,6 +363,55 @@ function containsKind(node: unknown, kinds: Set<string>): boolean {
     ? v.some((x) => containsKind(x, kinds)) : containsKind(v, kinds));
 }
 
+/** Flow statements crossing a try boundary: return always, break/
+ *  continue only when not inside an inner loop/switch/label, and
+ *  nothing inside a nested function. */
+export function crossingFlow(node: unknown,
+    out = { ret: false, brk: false, cont: false },
+    breakDepth = 0, continueDepth = 0, labels = new Set<string>()): typeof out {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const n of node) crossingFlow(n, out, breakDepth, continueDepth, labels);
+    return out;
+  }
+  const n = node as Record<string, unknown>;
+  switch (n.k) {
+    case "fn": case "class": return out;
+    case "return": out.ret = true; break;
+    case "break":
+      if (n.label ? !labels.has(n.label as string) : breakDepth === 0)
+        out.brk = true;
+      break;
+    case "continue":
+      if (n.label ? !labels.has(n.label as string) : continueDepth === 0)
+        out.cont = true;
+      break;
+    case "for": case "forOf": case "forIn": case "while": case "doWhile":
+      crossingFlow(n.body, out, breakDepth + 1, continueDepth + 1, labels);
+      for (const k of ["init", "cond", "step", "right"])
+        crossingFlow(n[k], out, breakDepth, continueDepth, labels);
+      return out;
+    case "switch":
+      crossingFlow(n.cases, out, breakDepth + 1, continueDepth, labels);
+      crossingFlow(n.disc, out, breakDepth, continueDepth, labels);
+      return out;
+    case "label": {
+      const inner = new Set(labels); inner.add(n.name as string);
+      crossingFlow(n.body, out, breakDepth, continueDepth, inner);
+      return out;
+    }
+    case "try":
+      crossingFlow(n.body, out, breakDepth, continueDepth, labels);
+      crossingFlow(n.catchBody, out, breakDepth, continueDepth, labels);
+      crossingFlow(n.finallyBody, out, breakDepth, continueDepth, labels);
+      return out;
+    default: break;
+  }
+  for (const v of Object.values(n))
+    crossingFlow(v, out, breakDepth, continueDepth, labels);
+  return out;
+}
+
 /** Resolve a bare name reference to Rust code producing a Value. */
 export function emitName(env: EmitEnv, scope: Scope, name: string): string {
   if (scope.fnItems?.has(name) && !scope.locals.has(name))
@@ -506,8 +586,21 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       if (direct) return `${direct}(${emitArgs(env, scope, e.args)})`;
       if (scope.locals.has(e.name))
         return `rt::call_value(&(${emitName(env, scope, e.name)}), ${emitArgs(env, scope, e.args)})`;
-      loss(env, "T1", "aot/hook-host",
-        `hook ${e.name} has no Rust function in scope; emitted as rt::hook host obligation`);
+      const imp = env.imports.get(e.name);
+      if (imp)
+        return `rt::call_value(&(${emitImportValue(env, imp)}), ${emitArgs(env, scope, e.args)})`;
+      const kind = env.moduleNames.get(e.name);
+      if (kind)
+        return `rt::call_value(&(${emitModuleValue(e.name, kind)}), ${emitArgs(env, scope, e.args)})`;
+      const REACT_HOOKS = new Set(["useState", "useReducer", "useRef",
+        "useMemo", "useCallback", "useId", "useSyncExternalStore",
+        "useContext", "useTransition", "useEffect", "useLayoutEffect",
+        "useInsertionEffect", "useDeferredValue", "useEffectEvent",
+        "useImperativeHandle", "useOptimistic", "useActionState",
+        "useDebugValue"]);
+      if (!REACT_HOOKS.has(e.name))
+        loss(env, "T1", "aot/hook-host",
+          `hook ${e.name} has no Rust function in scope; emitted as rt::hook host obligation`);
       return `rt::hook(${rustStr(e.name)}, ${emitArgs(env, scope, e.args)})`;
     }
     case "call": {
@@ -808,6 +901,10 @@ export function paramPrologue(env: EmitEnv, scope: Scope, params: Param[]): stri
 
 export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "fn" }>): string {
   const inner = childScope(scope);
+  inner.tryFlow = undefined; inner.breakDepth = 0; inner.continueDepth = 0;
+  inner.labels = new Set(); inner.continueLabel = undefined;
+  inner.pendingLabel = undefined; inner.breakLabel = undefined;
+  inner.loopLabel = undefined;
   inner.cells = new Set([...(scope.cells ?? []), ...analyzeCells(fn)]);
   const prologue = paramPrologue(env, inner, fn.params);
   let body: string;
@@ -1038,8 +1135,12 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     case "classDecl":
       scope.locals.add(s.name);
       return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.class)};`;
-    case "return":
-      return s.value ? `return ${emitExpr(env, scope, s.value)};` : "return Value::Undefined;";
+    case "return": {
+      const v = s.value ? emitExpr(env, scope, s.value) : "Value::Undefined";
+      if (scope.tryFlow)
+        return `{ ${scope.tryFlow.var} = (1, ${v}, None); break '${scope.tryFlow.label}; }`;
+      return `return ${v};`;
+    }
     case "if": {
       const then = emitStmts(env, childScope(scope), s.then);
       const els = s.else ? emitStmts(env, childScope(scope), s.else) : "";
@@ -1055,9 +1156,13 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
           ? emitStmt(env, inner, s.init as Stmt)
           : `let _ = ${emitExpr(env, inner, s.init as Expr)};`;
       }
-      if (containsKind(s.body, new Set(["continue"])))
-        loss(env, "T1", "aot/for-continue",
-          "continue in C-style for does not run the step expression in emitted Rust");
+      const contLabel = `__for${loopSeq++}`;
+      const loopLabel = scope.pendingLabel ?? `__loop${loopSeq++}`;
+      inner.breakLabel = loopLabel; inner.loopLabel = loopLabel;
+      inner.breakDepth = (scope.breakDepth ?? 0) + 1;
+      inner.continueDepth = (scope.continueDepth ?? 0) + 1;
+      inner.continueLabel = contLabel;
+      inner.pendingLabel = undefined;
       const cond = s.cond ? `(${emitExpr(env, inner, s.cond)}).truthy()` : "true";
       const step = s.step ? `let _ = ${emitExpr(env, inner, s.step)};` : "";
       // JS let in a for-init binds per iteration: closures created in
@@ -1074,25 +1179,47 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
           .join(" ");
       }
       const body = emitStmts(env, inner, s.body);
-      return perIter
-        ? `{ ${init} while ${cond} { { ${perIter} ${body} } ${step} } }`
-        : `{ ${init} while ${cond} { ${body} ${step} } }`;
+      return `{ ${init} '${sanitizeMod(loopLabel)}: while ${cond} { '${contLabel}: { ${perIter} ${body} } ${step} } }`;
     }
     case "forOf": {
       const inner = childScope(scope);
+      inner.breakDepth = (scope.breakDepth ?? 0) + 1;
+      inner.continueDepth = (scope.continueDepth ?? 0) + 1;
+      inner.continueLabel = undefined; inner.pendingLabel = undefined;
+      inner.breakLabel = scope.pendingLabel ?? `__loop${loopSeq++}`; inner.loopLabel = inner.breakLabel;
       const bind = bindForLeft(env, inner, s.left, "__item");
       if (s.await) loss(env, "T1", "aot/for-await", "for-await emitted as plain for-of over resolved values");
-      return `for __item in (${emitExpr(env, scope, s.right)}).iter_values() { ${bind} ${emitStmts(env, inner, s.body)} }`;
+      const lbl = `'${sanitizeMod(inner.breakLabel!)}: `;
+      return `${lbl}for __item in (${emitExpr(env, scope, s.right)}).iter_values() { ${bind} ${emitStmts(env, inner, s.body)} }`;
     }
     case "forIn": {
       const inner = childScope(scope);
+      inner.breakDepth = (scope.breakDepth ?? 0) + 1;
+      inner.continueDepth = (scope.continueDepth ?? 0) + 1;
+      inner.continueLabel = undefined; inner.pendingLabel = undefined;
+      inner.breakLabel = scope.pendingLabel ?? `__loop${loopSeq++}`; inner.loopLabel = inner.breakLabel;
       const bind = bindForLeft(env, inner, s.left, "Value::Str(__key)");
-      return `for __key in (${emitExpr(env, scope, s.right)}).keys() { ${bind} ${emitStmts(env, inner, s.body)} }`;
+      const lbl = `'${sanitizeMod(inner.breakLabel!)}: `;
+      return `${lbl}for __key in (${emitExpr(env, scope, s.right)}).keys() { ${bind} ${emitStmts(env, inner, s.body)} }`;
     }
-    case "while":
-      return `while (${emitExpr(env, scope, s.cond)}).truthy() { ${emitStmts(env, childScope(scope), s.body)} }`;
-    case "doWhile":
-      return `loop { ${emitStmts(env, childScope(scope), s.body)} if !(${emitExpr(env, scope, s.cond)}).truthy() { break; } }`;
+    case "while": {
+      const inner = childScope(scope);
+      inner.breakDepth = (scope.breakDepth ?? 0) + 1;
+      inner.continueDepth = (scope.continueDepth ?? 0) + 1;
+      inner.continueLabel = undefined; inner.pendingLabel = undefined;
+      inner.breakLabel = scope.pendingLabel ?? `__loop${loopSeq++}`; inner.loopLabel = inner.breakLabel;
+      const lbl = `'${sanitizeMod(inner.breakLabel)}: `;
+      return `${lbl}while (${emitExpr(env, scope, s.cond)}).truthy() { ${emitStmts(env, inner, s.body)} }`;
+    }
+    case "doWhile": {
+      const inner = childScope(scope);
+      inner.breakDepth = (scope.breakDepth ?? 0) + 1;
+      inner.continueDepth = (scope.continueDepth ?? 0) + 1;
+      inner.continueLabel = undefined; inner.pendingLabel = undefined;
+      inner.breakLabel = scope.pendingLabel ?? `__loop${loopSeq++}`; inner.loopLabel = inner.breakLabel;
+      const lbl = `'${sanitizeMod(inner.breakLabel)}: `;
+      return `${lbl}loop { ${emitStmts(env, inner, s.body)} if !(${emitExpr(env, scope, s.cond)}).truthy() { break; } }`;
+    }
     case "switch": {
       // Group fallthrough-empty cases with the next non-empty body.
       const groups: { tests: (Expr | undefined)[]; body: Stmt[] }[] = [];
@@ -1100,7 +1227,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       for (const c of s.cases) {
         pending.push(c.test);
         if (c.body.length && !(c.body.length === 1 && c.body[0]!.k === "break")) {
-          groups.push({ tests: pending, body: c.body.filter((b) => b.k !== "break") });
+          groups.push({ tests: pending, body: c.body.filter((b) => !(b.k === "break" && !b.label)) });
           pending = [];
         } else if (c.body.length) {
           groups.push({ tests: pending, body: [] });
@@ -1110,11 +1237,14 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       if (pending.length) groups.push({ tests: pending, body: [] });
       if (containsKind(s.cases, new Set(["continue"])))
         loss(env, "T1", "aot/switch-continue", "continue inside switch emitted as break of switch block");
+      const switchScope = childScope(scope);
+      switchScope.breakDepth = (scope.breakDepth ?? 0) + 1;
+      switchScope.breakLabel = `__switch${loopSeq++}`;
       const arms = groups.map((g) => {
         const cond = g.tests.some((t) => t === undefined)
           ? "true"
           : g.tests.map((t) => `__disc.strict_eq(&(${emitExpr(env, scope, t!)}))`).join(" || ");
-        return `if ${cond} { ${emitStmts(env, childScope(scope), g.body)} }`;
+        return `if ${cond} { ${emitStmts(env, childScope(switchScope), g.body)} }`;
       });
       // else-if chain in order; default (true) must be last resort: reorder
       // so explicit cases test first, default arm becomes final else.
@@ -1123,41 +1253,100 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       const dflt = groups.find((g) => g.tests.some((t) => t === undefined));
       let chain = explicit.map(({ arm }) => arm).join(" else ");
       if (dflt) {
-        const body = emitStmts(env, childScope(scope), dflt.body);
+        const body = emitStmts(env, childScope(switchScope), dflt.body);
         chain = chain ? `${chain} else { ${body} }` : `{ ${body} }`;
       }
-      return `{ let __disc = ${emitExpr(env, scope, s.disc)}; loop { ${chain} break; } }`;
+      return `{ let __disc = ${emitExpr(env, scope, s.disc)}; '${switchScope.breakLabel}: loop { ${chain} break; } }`;
     }
     case "try": {
-      const hasFlow = containsKind(s.body, new Set(["return", "break", "continue"]));
-      const body = emitStmts(env, childScope(scope), s.body);
+      const id = ++trySeq;
+      const label = `__try${id}`, flowVar = `__flow${id}`;
+      const bodyScope = childScope(scope);
+      bodyScope.tryFlow = { label, var: flowVar };
+      bodyScope.breakDepth = 0; bodyScope.continueDepth = 0;
+      bodyScope.labels = new Set(); bodyScope.continueLabel = undefined;
+      bodyScope.pendingLabel = undefined;
+      const body = emitStmts(env, bodyScope, s.body);
       const finallyBody = s.finallyBody
         ? emitStmts(env, childScope(scope), s.finallyBody) : "";
       const catchScope = childScope(scope);
+      catchScope.tryFlow = { label, var: flowVar };
+      catchScope.breakDepth = 0; catchScope.continueDepth = 0;
+      catchScope.labels = new Set(); catchScope.continueLabel = undefined;
+      catchScope.pendingLabel = undefined;
       const bind = s.catchParam
         ? bindPattern(env, catchScope, s.catchParam, "__err", true) : "";
       const catchCode = s.catchBody
         ? emitStmts(env, catchScope, s.catchBody) : "";
-      if (hasFlow || !s.catchBody) {
-        if (s.catchBody) {
-          loss(env, "T1", "aot/try-flow",
-            "try body contains return/break/continue; catch not wired in emitted Rust, finally inlined after body");
-          // Emit catch in dead code with its param bound: names resolve
-          // (no false unresolved-name), semantics stay named as loss.
-          return `{ ${body} if false { let __err = Value::Undefined; ${bind} ${catchCode} } ${finallyBody} }`;
-        }
-        return `{ ${body} ${finallyBody} }`;
-      }
-      return `{ let __r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { ${body} })); if let Err(__panic) = __r { let __err = rt::take_thrown().unwrap_or_else(|| Value::object(vec![("message".to_string(), Value::str(format!("{:?}", __panic.downcast_ref::<&str>().map(|s| s.to_string()).unwrap_or_else(|| "thrown value".to_string()))))])); ${bind} ${catchCode} } ${finallyBody} }`;
+      // Re-emit captured flow after catch/finally. If this try is itself
+      // inside a try, the flow propagates into the outer capture.
+      const flow = crossingFlow([s.body, s.catchBody ?? []]);
+      const arms: string[] = [];
+      if (flow.ret) arms.push(`1 => return ${flowVar}.1`);
+      if (flow.brk && (scope.breakDepth ?? 0) > 0)
+        arms.push(scope.breakLabel ? `2 => break '${sanitizeMod(scope.breakLabel)}` : "2 => break");
+      if (flow.cont && ((scope.continueDepth ?? 0) > 0 || scope.continueLabel))
+        arms.push(scope.continueLabel
+          ? `3 => break '${scope.continueLabel}`
+          : scope.loopLabel ? `3 => continue '${sanitizeMod(scope.loopLabel)}`
+          : "3 => continue");
+      const reemit = scope.tryFlow
+        ? `if ${flowVar}.0 != 0 { ${scope.tryFlow.var} = ${flowVar}; ` +
+          `break '${scope.tryFlow.label}; }`
+        : arms.length
+          ? `match ${flowVar}.0 { ${arms.join(", ")}, _ => {} }` : "";
+      return `{ let mut ${flowVar}: (u8, Value, Option<String>) = ` +
+        `(0, Value::Undefined, None); ` +
+        `let __r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { ` +
+        `'${label}: { ${body} } })); ` +
+        (s.catchBody
+          ? `if let Err(__panic) = __r { let __err = rt::take_thrown().unwrap_or_else(|| Value::object(vec![("message".to_string(), Value::str(format!("{:?}", __panic.downcast_ref::<&str>().map(|x| x.to_string()).unwrap_or_else(|| "thrown value".to_string()))))])); '${label}: { ${bind} ${catchCode} } } `
+          : `if let Err(__panic) = __r { std::panic::resume_unwind(__panic); } `) +
+        `${finallyBody} ${reemit} }`;
     }
     case "throw":
       return `rt::throw_value(${emitExpr(env, scope, s.value)});`;
-    case "break":
-      return s.label ? `break '${sanitizeMod(s.label)};` : "break;";
-    case "continue":
-      return s.label ? `continue '${sanitizeMod(s.label)};` : "continue;";
-    case "label":
-      return `'${sanitizeMod(s.name)}: loop { ${emitStmts(env, childScope(scope), s.body)} break; }`;
+    case "break": {
+      if (s.label && scope.labels?.has(s.label))
+        return `break '${sanitizeMod(s.label)};`;
+      if (scope.tryFlow && (s.label || (scope.breakDepth ?? 0) === 0)) {
+        if (s.label)
+          loss(env, "T1", "aot/try-labelled-break",
+            `labelled break '${s.label}' crosses try; re-emitted as break of innermost loop`);
+        return `{ ${scope.tryFlow.var} = (2, Value::Undefined, ` +
+          `${s.label ? `Some(${rustStr(s.label)}.to_string())` : "None"}); ` +
+          `break '${scope.tryFlow.label}; }`;
+      }
+      if (s.label) return `break '${sanitizeMod(s.label)};`;
+      return scope.breakLabel ? `break '${sanitizeMod(scope.breakLabel)};` : "break;";
+    }
+    case "continue": {
+      if (s.label && scope.labels?.has(s.label))
+        return `continue '${sanitizeMod(s.label)};`;
+      if (scope.tryFlow && (s.label || (scope.continueDepth ?? 0) === 0)) {
+        if (s.label)
+          loss(env, "T1", "aot/try-labelled-continue",
+            `labelled continue '${s.label}' crosses try; re-emitted as continue of innermost loop`);
+        return `{ ${scope.tryFlow.var} = (3, Value::Undefined, ` +
+          `${s.label ? `Some(${rustStr(s.label)}.to_string())` : "None"}); ` +
+          `break '${scope.tryFlow.label}; }`;
+      }
+      if (!s.label && scope.continueLabel)
+        return `break '${scope.continueLabel};`;
+      if (s.label) return `continue '${sanitizeMod(s.label)};`;
+      return scope.loopLabel && (scope.continueDepth ?? 0) > 0
+        ? `continue '${sanitizeMod(scope.loopLabel)};` : "continue;";
+    }
+    case "label": {
+      const inner = childScope(scope);
+      (inner.labels ??= new Set()).add(s.name);
+      const single = s.body.length === 1 ? s.body[0]! : null;
+      if (single && ["for", "forOf", "forIn", "while", "doWhile"].includes(single.k)) {
+        inner.pendingLabel = s.name;
+        return emitStmt(env, inner, single);
+      }
+      return `'${sanitizeMod(s.name)}: { ${emitStmts(env, inner, s.body)} }`;
+    }
     case "enum": {
       scope.locals.add(s.name);
       let next = 0;

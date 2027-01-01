@@ -510,6 +510,8 @@ export function tailwindClass(cls: string): RuneStyleDecl[] | undefined {
     }
   }
   const arb = arbitrary(body);
+  if (arb && /^(color|length|percentage|number):/.test(arb.value))
+    return undefined; // typed arbitrary: frontend extraClass resolves
   if (arb && ARBITRARY_PROPS[arb.head])
     return [{ property: ARBITRARY_PROPS[arb.head]!, value: arb.value }];
   if (arb && (arb.head === "px" || arb.head === "py" || arb.head === "mx" || arb.head === "my"))

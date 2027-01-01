@@ -197,6 +197,68 @@ const STATIC: Record<string, StyleDecl[]> = {
   "table-auto": [{ property: "table-layout", value: "auto" }],
   "table-fixed": [{ property: "table-layout", value: "fixed" }],
   "caption-top": [{ property: "caption-side", value: "top" }],
+  outline: [{ property: "outline-style", value: "solid" },
+    { property: "outline-width", value: "1px" }],
+  "outline-solid": [{ property: "outline-style", value: "solid" }],
+  "outline-dashed": [{ property: "outline-style", value: "dashed" }],
+  "outline-dotted": [{ property: "outline-style", value: "dotted" }],
+  "outline-double": [{ property: "outline-style", value: "double" }],
+  "outline-current": [{ property: "outline-color", value: "currentColor" }],
+  "outline-transparent": [{ property: "outline-color", value: "transparent" }],
+  antialiased: [{ property: "-webkit-font-smoothing", value: "antialiased" }],
+  "subpixel-antialiased": [{ property: "-webkit-font-smoothing", value: "auto" }],
+  "bg-no-repeat": [{ property: "background-repeat", value: "no-repeat" }],
+  "bg-repeat": [{ property: "background-repeat", value: "repeat" }],
+  "bg-repeat-x": [{ property: "background-repeat", value: "repeat-x" }],
+  "bg-repeat-y": [{ property: "background-repeat", value: "repeat-y" }],
+  "bg-contain": [{ property: "background-size", value: "contain" }],
+  "bg-clip-text": [{ property: "background-clip", value: "text" }],
+  "bg-clip-border": [{ property: "background-clip", value: "border-box" }],
+  "bg-clip-padding": [{ property: "background-clip", value: "padding-box" }],
+  "bg-clip-content": [{ property: "background-clip", value: "content-box" }],
+  "bg-gradient-to-t": [{ property: "background-image", value: "linear-gradient(to top, var(--tw-gradient-from), var(--tw-gradient-to))" }],
+  "bg-gradient-to-b": [{ property: "background-image", value: "linear-gradient(to bottom, var(--tw-gradient-from), var(--tw-gradient-to))" }],
+  "bg-gradient-to-l": [{ property: "background-image", value: "linear-gradient(to left, var(--tw-gradient-from), var(--tw-gradient-to))" }],
+  "bg-gradient-to-r": [{ property: "background-image", value: "linear-gradient(to right, var(--tw-gradient-from), var(--tw-gradient-to))" }],
+  "bg-gradient-to-tl": [{ property: "background-image", value: "linear-gradient(to top left, var(--tw-gradient-from), var(--tw-gradient-to))" }],
+  "bg-gradient-to-tr": [{ property: "background-image", value: "linear-gradient(to top right, var(--tw-gradient-from), var(--tw-gradient-to))" }],
+  "bg-gradient-to-bl": [{ property: "background-image", value: "linear-gradient(to bottom left, var(--tw-gradient-from), var(--tw-gradient-to))" }],
+  "bg-gradient-to-br": [{ property: "background-image", value: "linear-gradient(to bottom right, var(--tw-gradient-from), var(--tw-gradient-to))" }],
+  "shadow-inner": [{ property: "box-shadow", value: "inset 0 2px 4px 0 rgb(0 0 0 / 0.05)" }],
+  "shadow-xs": [{ property: "box-shadow", value: "0 1px 2px 0 rgb(0 0 0 / 0.05)" }],
+  "shadow-sm": [{ property: "box-shadow", value: "0 1px 3px 0 rgb(0 0 0 / 0.1)" }],
+  "shadow-md": [{ property: "box-shadow", value: "0 4px 6px -1px rgb(0 0 0 / 0.1)" }],
+  "shadow-lg": [{ property: "box-shadow", value: "0 10px 15px -3px rgb(0 0 0 / 0.1)" }],
+  "shadow-xl": [{ property: "box-shadow", value: "0 20px 25px -5px rgb(0 0 0 / 0.1)" }],
+  "shadow-none": [{ property: "box-shadow", value: "none" }],
+  "align-baseline": [{ property: "vertical-align", value: "baseline" }],
+  "align-top": [{ property: "vertical-align", value: "top" }],
+  "align-middle": [{ property: "vertical-align", value: "middle" }],
+  "align-bottom": [{ property: "vertical-align", value: "bottom" }],
+  "align-text-top": [{ property: "vertical-align", value: "text-top" }],
+  "align-text-bottom": [{ property: "vertical-align", value: "text-bottom" }],
+  "box-decoration-clone": [{ property: "box-decoration-break", value: "clone" }],
+  "box-decoration-slice": [{ property: "box-decoration-break", value: "slice" }],
+  "object-top": [{ property: "object-position", value: "top" }],
+  "object-bottom": [{ property: "object-position", value: "bottom" }],
+  "object-left": [{ property: "object-position", value: "left" }],
+  "object-right": [{ property: "object-position", value: "right" }],
+  "object-center": [{ property: "object-position", value: "center" }],
+  "list-inside": [{ property: "list-style-position", value: "inside" }],
+  "list-outside": [{ property: "list-style-position", value: "outside" }],
+  "list-disc": [{ property: "list-style-type", value: "disc" }],
+  "list-decimal": [{ property: "list-style-type", value: "decimal" }],
+  "order-first": [{ property: "order", value: "-9999" }],
+  "order-last": [{ property: "order", value: "9999" }],
+  "order-none": [{ property: "order", value: "0" }],
+  "z-auto": [{ property: "z-index", value: "auto" }],
+  "col-auto": [{ property: "grid-column", value: "auto" }],
+  "row-auto": [{ property: "grid-row", value: "auto" }],
+  "grid-cols-none": [{ property: "grid-template-columns", value: "none" }],
+  "grid-rows-none": [{ property: "grid-template-rows", value: "none" }],
+  "caret-transparent": [{ property: "caret-color", value: "transparent" }],
+  "decoration-current": [{ property: "text-decoration-color", value: "currentColor" }],
+  "decoration-transparent": [{ property: "text-decoration-color", value: "transparent" }],
   "caption-bottom": [{ property: "caption-side", value: "bottom" }],
 };
 
@@ -211,6 +273,11 @@ const SPACING_PROPS: Record<string, string[]> = {
   "min-w": ["min-width"], "min-h": ["min-height"],
   "max-w": ["max-width"], "max-h": ["max-height"],
   indent: ["text-indent"], basis: ["flex-basis"],
+  w: ["width"], h: ["height"], top: ["top"], bottom: ["bottom"],
+  left: ["left"], right: ["right"],
+  "scroll-mt": ["scroll-margin-top"], "scroll-mb": ["scroll-margin-bottom"],
+  "scroll-ml": ["scroll-margin-left"], "scroll-mr": ["scroll-margin-right"],
+  "scroll-pt": ["scroll-padding-top"], "scroll-pb": ["scroll-padding-bottom"],
   scroll: ["scroll-margin"], "scroll-m": ["scroll-margin"],
   "scroll-p": ["scroll-padding"],
 };
@@ -259,8 +326,8 @@ function withOpacity(color: string, opacity: string | undefined): string {
 /** Resolve one utility class (variants already stripped) that the base
  *  subset could not. Undefined = still unknown, caller reports it. */
 export function extraClass(clsIn: string): StyleDecl[] | undefined {
-  const important = clsIn.endsWith("!");
-  const cls = important ? clsIn.slice(0, -1) : clsIn;
+  const important = clsIn.endsWith("!") || clsIn.startsWith("!");
+  const cls = clsIn.replace(/^!/, "").replace(/!$/, "");
   const done = (d: StyleDecl[] | undefined) => d && important
     ? d.map((x) => ({ ...x, value: x.value + " !important" })) : d;
   if (STATIC[cls]) return done(STATIC[cls].map((d) => ({ ...d })));
@@ -279,11 +346,13 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
     return done([{ property: "font-size", value: `var(--text-${m[1]})` }]);
 
   // spacing-driven props the base subset lacks
-  if ((m = body.match(/^([a-z]+(?:-[a-z]+)?)-([0-9]+(?:\.[0-9]+)?|px|full|auto|screen|svh|dvh|lvh)$/)) &&
+  if ((m = body.match(/^([a-z]+(?:-[a-z]+)?)-([0-9]+(?:\.[0-9]+)?|px|full|auto|screen|svh|dvh|lvh|svw|dvw|lvw)$/)) &&
       SPACING_PROPS[m[1]!]) {
     const raw = SPACING[m[2]!] ?? (m[2] === "full" ? "100%"
-      : m[2] === "screen" ? "100vw" : ["svh", "dvh", "lvh"].includes(m[2]!)
-        ? `100${m[2]}` : m[2]);
+      : m[2] === "screen" ? (m[1]!.startsWith("h") || m[1]!.includes("h-") ? "100vh" : "100vw")
+      : ["svh", "dvh", "lvh", "svw", "dvw", "lvw"].includes(m[2]!)
+        ? `100${m[2]}`
+        : /^[0-9.]+$/.test(m[2]!) ? `${Number(m[2]) * 0.25}rem` : m[2]);
     const value = neg && raw !== "0px" ? `-${raw}` : raw;
     return done(SPACING_PROPS[m[1]!]!.map((property) => ({ property, value })));
   }
@@ -478,6 +547,101 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
   if ((m = body.match(/^([a-z]+)-([a-z]+-\d+)\/\[([0-9.]+)\]$/)) && COLOR_PROPS[m[1]!])
     return done([{ property: COLOR_PROPS[m[1]!]!,
       value: `color-mix(in oklab, var(--color-${m[2]}) ${Number(m[3]) * 100}%, transparent)` }]);
+
+  // ring-offset color/width
+  if ((m = body.match(/^ring-offset-(\d+)$/)))
+    return done([{ property: "--tw-ring-offset-width", value: `${m[1]}px` }]);
+  if ((m = body.match(/^ring-offset-(.+?)(?:\/(\d+))?$/))) {
+    const tok = m[1]!;
+    const color = tok === "transparent" ? "transparent"
+      : tok === "current" ? "currentColor"
+      : tok === "white" ? "#fff" : tok === "black" ? "#000"
+      : THEME_TOKENS.has(tok) ? `var(--${tok})`
+      : /^[a-z]+-\d+$/.test(tok) ? `var(--color-${tok})` : null;
+    if (color) return done([{ property: "--tw-ring-offset-color",
+      value: withOpacity(color, m[2]) }]);
+  }
+  // gradient stops + current/transparent colors for any color prop
+  if ((m = body.match(/^([a-z]+)-(transparent|current|white|black|inherit)(?:\/(\d+))?$/)) &&
+      COLOR_PROPS[m[1]!]) {
+    const base = { transparent: "transparent", current: "currentColor",
+      white: "#fff", black: "#000", inherit: "inherit" }[m[2]!]!;
+    return done([{ property: COLOR_PROPS[m[1]!]!, value: withOpacity(base, m[3]) }]);
+  }
+  // filters
+  if ((m = body.match(/^blur(?:-(none|sm|md|lg|xl|2xl|3xl))?$/)))
+    return done([{ property: "filter", value: m[1] === "none" ? "none"
+      : `blur(${({ sm: 4, md: 12, lg: 16, xl: 24, "2xl": 40, "3xl": 64 } as Record<string, number>)[m[1] ?? ""] ?? 8}px)` }]);
+  if ((m = body.match(/^blur-\[(.+)\]$/)))
+    return done([{ property: "filter", value: `blur(${m[1]})` }]);
+  if ((m = body.match(/^backdrop-blur-\[(.+)\]$/)))
+    return done([{ property: "backdrop-filter", value: `blur(${m[1]})` }]);
+  if ((m = body.match(/^backdrop-blur-\(--([a-z0-9-]+)\)$/)))
+    return done([{ property: "backdrop-filter", value: `blur(var(--${m[1]}))` }]);
+  if ((m = body.match(/^backdrop-(brightness|contrast|saturate|grayscale|sepia|invert)-\[(.+)\]$/)))
+    return done([{ property: "backdrop-filter", value: `${m[1]}(${m[2]})` }]);
+  if ((m = body.match(/^(brightness|contrast|saturate)-(\d+)$/)))
+    return done([{ property: "filter", value: `${m[1]}(${Number(m[2]) / 100})` }]);
+  if ((m = body.match(/^(grayscale|sepia|invert)(?:-(\d+))?$/)))
+    return done([{ property: "filter",
+      value: `${m[1]}(${m[2] ? Number(m[2]) / 100 : 1})` }]);
+  if ((m = body.match(/^hue-rotate-(\d+)$/)))
+    return done([{ property: "filter", value: `hue-rotate(${neg ? "-" : ""}${m[1]}deg)` }]);
+  if ((m = body.match(/^mix-blend-(multiply|screen|overlay|darken|lighten|difference|normal)$/)))
+    return done([{ property: "mix-blend-mode", value: m[1]! }]);
+  if ((m = body.match(/^bg-blend-(multiply|screen|overlay|darken|lighten|difference|normal)$/)))
+    return done([{ property: "background-blend-mode", value: m[1]! }]);
+  // decoration thickness/style, underline offset arbitrary
+  if ((m = body.match(/^decoration-(\d+)$/)))
+    return done([{ property: "text-decoration-thickness", value: `${m[1]}px` }]);
+  if ((m = body.match(/^decoration-(solid|double|dotted|dashed|wavy)$/)))
+    return done([{ property: "text-decoration-style", value: m[1]! }]);
+  if ((m = body.match(/^underline-offset-\[(.+)\]$/)))
+    return done([{ property: "text-underline-offset", value: m[1]! }]);
+  // rounded side/corner sizes
+  if ((m = body.match(/^rounded-([trblse]|tl|tr|bl|br|ss|se|es|ee)(?:-(none|xs|sm|md|lg|xl|2xl|3xl|full))?$/))) {
+    const size = { none: "0px", xs: "0.125rem", sm: "0.25rem", md: "0.375rem",
+      lg: "0.5rem", xl: "0.75rem", "2xl": "1rem", "3xl": "1.5rem",
+      full: "9999px" }[m[2] ?? "md"]!;
+    const corners: Record<string, string[]> = {
+      t: ["border-top-left-radius", "border-top-right-radius"],
+      b: ["border-bottom-left-radius", "border-bottom-right-radius"],
+      l: ["border-top-left-radius", "border-bottom-left-radius"],
+      r: ["border-top-right-radius", "border-bottom-right-radius"],
+      s: ["border-start-start-radius", "border-end-start-radius"],
+      e: ["border-start-end-radius", "border-end-end-radius"],
+      tl: ["border-top-left-radius"], tr: ["border-top-right-radius"],
+      bl: ["border-bottom-left-radius"], br: ["border-bottom-right-radius"],
+      ss: ["border-start-start-radius"], se: ["border-start-end-radius"],
+      es: ["border-end-start-radius"], ee: ["border-end-end-radius"] };
+    return done(corners[m[1]!]!.map((property) => ({ property, value: size })));
+  }
+  // overscroll axis, translate arbitrary/fraction, leading fractional
+  if ((m = body.match(/^overscroll-([xy])-(auto|contain|none)$/)))
+    return done([{ property: `overscroll-behavior-${m[1]}`, value: m[2]! }]);
+  if ((m = body.match(/^translate-([xy])-\[(.+)\]$/)))
+    return done([{ property: m[1] === "x" ? "--translate-x" : "--translate-y",
+      value: (neg ? "-" : "") + m[2]!.replace(/_/g, " ") }]);
+  if ((m = body.match(/^translate-(\d+)\/(\d+)$/))) {
+    const pct = `${(neg ? -1 : 1) * (Number(m[1]) / Number(m[2])) * 100}%`;
+    return done([{ property: "--translate-x", value: pct },
+      { property: "--translate-y", value: pct }]);
+  }
+  if ((m = body.match(/^leading-([0-9]+(?:\.[0-9]+)?)$/)))
+    return done([{ property: "line-height",
+      value: SPACING[m[1]!] ?? `${Number(m[1]) * 0.25}rem` }]);
+  if ((m = body.match(/^opacity-(\d+)$/)))
+    return done([{ property: "opacity", value: String(Number(m[1]) / 100) }]);
+  // font-(--var): weight vs family by var name (Tailwind resolves by
+  // the theme namespace the var belongs to)
+  if ((m = body.match(/^font-\(--([a-z0-9-]+)\)$/)))
+    return done([{ property: /weight/.test(m[1]!) ? "font-weight" : "font-family",
+      value: `var(--${m[1]})` }]);
+  // text-(length:...) with fallback / calc
+  if ((m = body.match(/^text-\(length:(.+)\)$/)))
+    return done([{ property: "font-size", value: m[1]!.replace(/_/g, " ") }]);
+  if ((m = body.match(/^text-\(color:(.+)\)$/)))
+    return done([{ property: "color", value: m[1]!.replace(/_/g, " ") }]);
 
   return undefined;
 }

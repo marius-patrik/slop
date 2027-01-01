@@ -10,11 +10,14 @@ declare const self: Worker;
 
 let resolver: ReturnType<typeof makeResolver> | null = null;
 let root = "";
+let css: { cssClasses: Record<string, never>;
+  cssVars: Record<string, string> } | undefined;
 
 self.onmessage = (e: MessageEvent) => {
   const msg = e.data;
   if (msg.type === "init") {
     root = msg.root;
+    css = msg.css;
     resolver = makeResolver(root, msg.aliases as Aliases);
     self.postMessage({ type: "ready" });
     return;
@@ -23,7 +26,7 @@ self.onmessage = (e: MessageEvent) => {
     const { file, collect } = msg;
     try {
       const source = readFileSync(join(root, file), "utf8");
-      const r = lowerModule(file, source, resolver!);
+      const r = lowerModule(file, source, resolver!, css);
       self.postMessage({ type: "done", file,
         module: collect ? r.module : undefined,
         components: r.components, functions: r.functions,
