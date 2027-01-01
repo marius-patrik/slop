@@ -323,6 +323,12 @@ impl Value {
         }
         None
     }
+    pub fn object_ptr(&self) -> *const () {
+        match self {
+            Value::Object(o) => std::sync::Arc::as_ptr(o) as *const (),
+            _ => std::ptr::null(),
+        }
+    }
     pub fn get(&self, key: &str) -> Value {
         match self {
             Value::Array(a) => {
@@ -702,7 +708,8 @@ pub fn hook(name: &str, args: &[Value]) -> Value {
             let ctx = arg(args, 0);
             let v = ctx.get("_currentValue");
             if std::env::var_os("SLOP_TRACE_CONTEXT").is_some() {
-                eprintln!("hook useContext current={}", v.type_of());
+                eprintln!("hook useContext current={} ctx={:p}",
+                    v.type_of(), ctx.object_ptr());
             }
             if matches!(v, Value::Undefined | Value::Null) {
                 ctx.get("__default")
@@ -5294,6 +5301,7 @@ pub fn icon_data_value(icon: &str, view_box: &str, paths_json: &str)
 fn react_call(rest: &str, args: &[Value]) -> Value {
     let rest = rest.strip_prefix("default.").unwrap_or(rest);
     let rest = rest.strip_prefix("*.").unwrap_or(rest);
+    let rest = rest.strip_prefix("__namespace.").unwrap_or(rest);
     // Namespace hook calls (React.useMemo outside component emission).
     if rest.starts_with("use") && rest[3..].chars().next()
         .map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
