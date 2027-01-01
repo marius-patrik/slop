@@ -29,6 +29,9 @@ fn main() {
         ("stage", Value::s("Converting pages 3 of 12")),
         ("onCancel", Value::func(|_| { println!("onCancel called"); Value::Undefined })),
     ]));
+    // Proof harness: force the slow-loading state (useState slot 1, after useTranslation) that
+    // the 10s effect timer would set, so the Cancel Button renders.
+    loading.state.borrow_mut()[1] = Value::Bool(true);
     let tree = loading.render();
     loading.run_effects();
     println!("=== PanelLoading tree JSON ===");
@@ -76,7 +79,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El { to_el::<State>(&s.tree) }
 fn init() -> State {
     let mut loading = PanelLoading::new(Value::obj(vec![
         ("stage", Value::s("Converting pages 3 of 12")),
+        ("onCancel", Value::func(|_| Value::Undefined)),
     ]));
+    loading.state.borrow_mut()[1] = Value::Bool(true);
     State { tree: loading.render() }
 }
 fn main() {
@@ -91,11 +96,46 @@ if (import.meta.main) {
   const outDir = process.argv[2] ?? "/home/hatch/workspace/tmp-work/wf2-proof";
   const files = process.argv.slice(3).length ? process.argv.slice(3) : PROOF_FILES;
   const resolver = makeResolver(DOCKFLOW, loadAliases(DOCKFLOW));
+  // Transitive closure: child components (Skeleton/Button via barrel
+  // shims) must be in the emission set or they render as placeholders.
   const modules = [], components = [];
-  for (const f of files) {
-    const r = lowerModule(f, readFileSync(join(DOCKFLOW, f), "utf8"), resolver);
+  const seen = new Set<string>();
+  const queue = [...files];
+  while (queue.length && seen.size < 600) {
+    const f = queue.shift()!;
+    if (seen.has(f)) continue;
+    seen.add(f);
+    let src: string;
+    try { src = readFileSync(join(DOCKFLOW, f), "utf8"); }
+    catch { continue; }
+    const r = lowerModule(f, src, resolver);
     modules.push(r.module); components.push(...r.components);
+    // Only follow imports actually used as JSX tags (child components),
+    // plus re-export chains from included barrel modules. Following every
+    // import pulls unrelated modules into the proof crate.
+    const tags = new Set<string>();
+    const scan = (x: any) => {
+      if (!x || typeof x !== "object") return;
+      if (x.k === "jsx") {
+        const t = typeof x.tag === "string" ? x.tag
+          : x.tag?.k === "member" && x.tag.object?.k === "name"
+            ? x.tag.object.name : null;
+        if (t) tags.add(t);
+      }
+      for (const v of Object.values(x))
+        if (Array.isArray(v)) v.forEach(scan); else scan(v);
+    };
+    scan(r.module.body);
+    for (const imp of r.module.imports)
+      if (imp.resolved && imp.bindings.some((b) => tags.has(b.local))
+          && !seen.has(imp.resolved)) queue.push(imp.resolved);
+    for (const e of r.module.exports)
+      if (e.from) {
+        const t = resolver(e.from, f);
+        if (t.resolved && !seen.has(t.resolved)) queue.push(t.resolved);
+      }
   }
+  console.log(`closure: ${seen.size} modules, ${components.length} components`);
   const result = emitCrate(modules, components, {
     outDir, crateName: "wf2-proof",
     surfaceNodePath: join(SURFACES, "crates/surface-node"),

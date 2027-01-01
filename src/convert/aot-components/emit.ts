@@ -160,8 +160,52 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     "/// grandchildren persist across parent re-renders too.\n" +
     "pub type ChildEntry = (std::rc::Rc<std::cell::RefCell<Vec<support::Value>>>,\n" +
     "    ChildStates);\n" +
-    "pub type ChildStates = std::rc::Rc<std::cell::RefCell<\n" +
-    "    std::collections::HashMap<String, ChildEntry>>>;\n");
+    "#[derive(Clone, Default)]\n" +
+    "pub struct ChildStates(pub std::rc::Rc<std::cell::RefCell<\n" +
+    "    std::collections::HashMap<String, ChildEntry>>>);\n\n" +
+    "pub type ChildOrdinals = std::rc::Rc<std::cell::RefCell<\n" +
+    "    std::collections::HashMap<String, usize>>>;\n\n" +
+    "thread_local! {\n" +
+    "    static CHILD_STACK: std::cell::RefCell<Vec<(u64, ChildStates,\n" +
+    "        ChildOrdinals)>> = const { std::cell::RefCell::new(Vec::new()) };\n" +
+    "    static NEXT_INSTANCE: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };\n" +
+    "}\n" +
+    "pub fn next_instance_id() -> u64 { NEXT_INSTANCE.with(|c| {\n" +
+    "    let id = c.get(); c.set(id + 1); id }) }\n" +
+    "pub fn push_child_context(id: u64, states: ChildStates,\n" +
+    "    ordinals: ChildOrdinals) {\n" +
+    "    CHILD_STACK.with(|s| s.borrow_mut().push((id, states, ordinals))); }\n" +
+    "pub fn pop_child_context() {\n" +
+    "    CHILD_STACK.with(|s| { s.borrow_mut().pop(); }); }\n" +
+    "/// Key = tree path within the rendering parent instance: explicit key\n" +
+    "/// prop, else render ordinal per component id. No parent `self` is\n" +
+    "/// captured, so child instantiation inside closures compiles.\n" +
+    "pub fn child_entry(child_id: &str, key: Option<String>)\n" +
+    "    -> (String, Option<ChildEntry>) {\n" +
+    "    CHILD_STACK.with(|s| {\n" +
+    "        let stack = s.borrow();\n" +
+    "        match stack.last() {\n" +
+    "            Some((_, states, ordinals)) => {\n" +
+    "                let k = match key {\n" +
+    "                    Some(k) => format!(\"{0}#key:{1}\", child_id, k),\n" +
+    "                    None => { let mut o = ordinals.borrow_mut();\n" +
+    "                        let n = o.entry(child_id.to_string()).or_insert(0);\n" +
+    "                        let k = format!(\"{0}#{1}\", child_id, n); *n += 1; k }\n" +
+    "                };\n" +
+    "                let existing = states.0.borrow().get(&k).cloned();\n" +
+    "                (k, existing)\n" +
+    "            }\n" +
+    "            None => (format!(\"{0}#detached\", child_id), None),\n" +
+    "        }\n" +
+    "    })\n" +
+    "}\n" +
+    "pub fn store_child_entry(key: String, entry: ChildEntry) {\n" +
+    "    CHILD_STACK.with(|s| {\n" +
+    "        if let Some((_, states, _)) = s.borrow().last() {\n" +
+    "            states.0.borrow_mut().insert(key, entry);\n" +
+    "        }\n" +
+    "    });\n" +
+    "}\n");
   written.push(join(src, "lib.rs"));
   if (opts.mainRs) {
     writeFileSync(join(src, "main.rs"), opts.mainRs);

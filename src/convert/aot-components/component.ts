@@ -294,6 +294,15 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       ? `Node::text(${rustStr(ch.text)})`
       : `(${emitExpr(ch, c)}).to_node()`);
     const childVec = `vec![${children.join(", ")}]`;
+    // Spread props merged into node attrs at runtime; a spread `children`
+    // key becomes node children when no explicit children were written.
+    const spreadCode = spreadProps.map((sp) =>
+      `if let Value::Object(__m) = &(${sp}) { ` +
+      `for (__k, __v) in __m.borrow().iter() { ` +
+      `if __k == "children" { if __n.children.is_empty() { ` +
+      `__n.children = __v.to_node().children; } } ` +
+      `else if __k != "className" && __k != "style" { ` +
+      `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
       const imp = imports.get(tag);
@@ -330,13 +339,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `__props.set_member("children", Value::arr(${childVec}` +
           `.into_iter().map(|n| Value::Node(Box::new(n))).collect())); __props }`;
         const keyCode = keyExpr
-          ? `format!("{}#key:{}", ${rustStr(resolved.id)}, (${keyExpr}).to_js_string())`
-          : `self.child_key(${rustStr(resolved.id)})`;
-        return `{ let __key = ${keyCode}; ` +
-          `let __existing = self.child_state(&__key); ` +
+          ? `Some((${keyExpr}).to_js_string())` : "None";
+        return `{ let (__key, __existing) = ` +
+          `crate::child_entry(${rustStr(resolved.id)}, ${keyCode}); ` +
           `let mut __child = crate::components::${modulePath(resolved.module)}::` +
           `${resolved.structName}::new_with_state(${propsCode}, __existing); ` +
-          `self.child_states.borrow_mut().insert(__key, ` +
+          `crate::store_child_entry(__key, ` +
           `(__child.state.clone(), __child.child_states.clone())); ` +
           `let mut __n = __child.render(); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
@@ -348,11 +356,15 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           ? `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`
           : knownComponents.reason(mod, tag) +
             `; placeholder Custom node with props in attrs`);
-      return `{ let mut __n = Node::new(Kind::Custom); ` +
+      const kind = imp?.source.startsWith("@base-ui/")
+          && /button/i.test(tag) ? "Button" : "Custom";
+      return `{ let mut __n = Node::new(Kind::${kind}); ` +
         `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
         `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+        `__n.children = ${childVec}; ${spreadCode}` +
         attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
-        ` __n.children = ${childVec}; ${styleCode(e, c, "__n")} __n }`;
+        (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
+        ` ${styleCode(e, c, "__n")} __n }`;
     }
 
     const decls = e.style?.decls ?? [];
@@ -363,10 +375,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         : display === "grid" ? "Grid" : "Box");
     return `{ let mut __n = Node::new(Kind::${kind}); ` +
       `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+      `__n.children = ${childVec}; ${spreadCode}` +
       attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
       (keyExpr ? ` __n.key = Some((${keyExpr}).to_js_string());` : "") +
       (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-      ` __n.children = ${childVec}; ${styleCode(e, c, "__n")} __n }`;
+      ` ${styleCode(e, c, "__n")} __n }`;
   }
 
   // ---- render body ----
@@ -489,7 +502,9 @@ pub struct ${structName} {
     /// Child component state keyed by tree path (component id + key prop
     /// or render ordinal), so child hooks persist across parent renders.
     pub child_states: crate::ChildStates,
-    child_ordinals: std::collections::HashMap<String, usize>,
+    child_ordinals: std::rc::Rc<std::cell::RefCell<
+        std::collections::HashMap<String, usize>>>,
+    instance_id: u64,
 }
 
 impl ${structName} {
@@ -502,7 +517,8 @@ impl ${structName} {
                     effect_deps: vec![None; ${effects.length}],
                     pending_effects: Vec::new(),
                     child_states,
-                    child_ordinals: std::collections::HashMap::new() };
+                    child_ordinals: Default::default(),
+                    instance_id: crate::next_instance_id() };
             }
         }
         ${initPropsBind}
@@ -510,28 +526,33 @@ impl ${structName} {
         ${inits.map((v, i) => `__inits[${i}] = ${v};`).join("\n        ")}
         ${structName} { props, state: Rc::new(RefCell::new(__inits)),
             effect_deps: vec![None; ${effects.length}], pending_effects: Vec::new(),
-            child_states: Rc::new(RefCell::new(std::collections::HashMap::new())),
-            child_ordinals: std::collections::HashMap::new() }
-    }
-    fn child_key(&mut self, id: &str) -> String {
-        let n = self.child_ordinals.entry(id.to_string()).or_insert(0);
-        let key = format!("{}#{}", id, n);
-        *n += 1;
-        key
-    }
-    fn child_state(&self, key: &str) -> Option<crate::ChildEntry> {
-        self.child_states.borrow().get(key).cloned()
+            child_states: crate::ChildStates::default(),
+            child_ordinals: Default::default(),
+            instance_id: crate::next_instance_id() }
     }
     fn register_effect(&mut self, index: usize, deps: Value) {
         self.pending_effects.push((index, deps));
     }
     pub fn render(&mut self) -> Node {
-        self.child_ordinals.clear();
+        crate::push_child_context(self.instance_id,
+            self.child_states.clone(), self.child_ordinals.clone());
+        let __n = self.render_inner();
+        crate::pop_child_context();
+        __n
+    }
+    fn render_inner(&mut self) -> Node {
+        self.child_ordinals.borrow_mut().clear();
         ${propsBind}
         ${renderBody}
         Node::new(Kind::Fragment)
     }
     pub fn dispatch(&mut self, handler: &str, event: Value) {
+        crate::push_child_context(self.instance_id,
+            self.child_states.clone(), self.child_ordinals.clone());
+        self.dispatch_inner(handler, event);
+        crate::pop_child_context();
+    }
+    fn dispatch_inner(&mut self, handler: &str, event: Value) {
         match handler {
             ${dispatchArms}
             _ => {}
@@ -543,6 +564,12 @@ impl ${structName} {
     /// Run effects whose deps changed since last render (layout+passive
     /// together for now; ordering split is a named loss at integration).
     pub fn run_effects(&mut self) {
+        crate::push_child_context(self.instance_id,
+            self.child_states.clone(), self.child_ordinals.clone());
+        self.run_effects_inner();
+        crate::pop_child_context();
+    }
+    fn run_effects_inner(&mut self) {
         let pending = std::mem::take(&mut self.pending_effects);
         for (index, deps) in pending {
             let changed = match &self.effect_deps[index] {

@@ -56,8 +56,8 @@ describe("child component resolution", () => {
       "crate::components::packages::lib::src::components::ui::button::Button::new_with_state");
     // handler prop forwarded to child, state keyed by tree path
     expect(panel.code).toContain('set_member("onClick"');
-    expect(panel.code).toContain("child_key(");
-    expect(panel.code).toContain("child_states.borrow_mut().insert");
+    expect(panel.code).toContain("crate::child_entry(");
+    expect(panel.code).toContain("crate::store_child_entry(");
   });
 
   test("default export (named + anonymous) and alias import", () => {
