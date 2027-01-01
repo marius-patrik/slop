@@ -460,6 +460,12 @@ const ARBITRARY_PROPS: Record<string, string> = {
   rounded: "border-radius", z: "z-index", opacity: "opacity",
 };
 
+// Token-keyed tables must not inherit Object.prototype ("constructor"
+// is a class candidate, not a declaration list).
+for (const table of [STATIC, SPACING, SPACING_PROPS, ARBITRARY_PROPS,
+    PALETTE])
+  Object.setPrototypeOf(table, null);
+
 /** Resolve one utility class (no variant prefix) to CSS declarations,
  *  or undefined when it is outside the supported subset. */
 export function tailwindClass(cls: string): RuneStyleDecl[] | undefined {

@@ -163,16 +163,9 @@ export async function convertProject(root: string,
   const results = await runPool(root, files, opts);
   if (opts.collect) {
     const modules = results.map((r) => r.module).filter(Boolean) as Module[];
-    const stillDynamic = resolveImportedClassConsts(modules);
-    for (const r of results) {
-      if (!r.module) continue;
-      if (!stillDynamic.has(r.module.id)) {
-        r.losses = r.losses.filter((l) =>
-          l.construct !== "convert/dynamic-class");
-        r.module.losses = r.module.losses.filter((l) =>
-          l.construct !== "convert/dynamic-class");
-      }
-    }
+    // Imported const class strings merge into decls; any opaque remainder
+    // stays a classExpr for the runtime table, not a loss.
+    resolveImportedClassConsts(modules);
   }
 
   const losses: Loss[] = [];
