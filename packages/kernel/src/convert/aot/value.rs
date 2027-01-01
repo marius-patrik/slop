@@ -2831,6 +2831,10 @@ pub fn __rt_lazy_element(f: Box<dyn FnOnce() -> Node>) -> Node {
 /// Render every lazy element in a tree (depth-first, in order).
 pub fn __rt_materialize(mut n: Node) -> Node {
     if let Some(id) = n.attrs.get("__lazy").and_then(|v| v.as_u64()) {
+        if std::env::var_os("SLOP_TRACE_LAZY").is_some() {
+            eprintln!("lazy {}", n.attrs.get("component")
+                .map(|v| v.to_string()).unwrap_or_default());
+        }
         if let Some(f) = take_lazy_element(id) {
             return __rt_materialize(f());
         }
