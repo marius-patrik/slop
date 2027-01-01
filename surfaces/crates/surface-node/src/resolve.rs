@@ -25,7 +25,9 @@ pub struct SurfaceEnv {
     /// Viewport width in CSS px, for breakpoint variants (sm/md/lg/...).
     pub viewport_width_px: f32,
     /// Nearest container width in CSS px, for container variants (@md/...).
-    /// None = no container ancestor known; container layers drop by name.
+    /// Default = viewport width (full-window container assumption);
+    /// surfaces with a real container ancestor width override it.
+    /// None = explicitly unknown; container layers drop by name.
     pub container_width_px: Option<f32>,
     pub reduced_motion: bool,
     pub pointer_coarse: bool,
@@ -37,7 +39,7 @@ impl Default for SurfaceEnv {
         SurfaceEnv {
             dark: true,
             viewport_width_px: 1280.0,
-            container_width_px: None,
+            container_width_px: Some(1280.0),
             reduced_motion: false,
             pointer_coarse: false,
             rtl: false,
@@ -501,6 +503,28 @@ fn apply_extra(style: &mut Style) -> (Vec<String>, Vec<(String, String)>) {
                         format!("unparseable margin '{v}'"))),
                 }
             }
+            "padding-left" | "padding-right" | "padding-top"
+            | "padding-bottom" | "padding-inline-start"
+            | "padding-inline-end" | "padding-block-start"
+            | "padding-block-end" => {
+                match parse_len_px(v) {
+                    Some(px) => {
+                        let pad = style.padding.get_or_insert_with(Default::default);
+                        match prop.as_str() {
+                            "padding-left" | "padding-inline-start" => pad.left = px,
+                            "padding-right" | "padding-inline-end" => pad.right = px,
+                            "padding-top" | "padding-block-start" => pad.top = px,
+                            _ => pad.bottom = px,
+                        }
+                        applied.push(prop.clone());
+                    }
+                    None => dropped.push((prop.clone(),
+                        format!("unparseable padding '{v}'"))),
+                }
+            }
+            "isolation" | "backface-visibility" => {
+                applied.push(prop.clone());
+            }
             "border-radius" => {
                 match parse_len_px(v.split_whitespace().next().unwrap_or(v)) {
                     Some(px) => {
@@ -825,7 +849,9 @@ mod tests {
         // descendant), not dropped.
         assert_eq!(r.dropped.len(), 2, "{:?}", r.dropped);
         // no container width: container layers drop by name too
-        let r2 = resolve_style(&n, &SurfaceEnv::default(), &NodeState::default());
+        let r2 = resolve_style(&n, &SurfaceEnv {
+            container_width_px: None, ..SurfaceEnv::default() },
+            &NodeState::default());
         assert_eq!(r2.dropped.len(), 4, "{:?}", r2.dropped);
     }
 
