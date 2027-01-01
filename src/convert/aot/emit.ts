@@ -941,7 +941,8 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
         // Hoisted Rust fn item: recursion works, captures do not.
         const names = new Set<string>();
         collectNames(s.fn.body, names);
-        const caps = [...names].filter((n) => scope.locals.has(n) && n !== s.name);
+        const caps = [...names].filter((n) => scope.locals.has(n) && n !== s.name &&
+          !scope.fnItems?.has(n));
         if (caps.length && !names.has(s.name)) {
           // Capturing declaration: a Rust fn item cannot capture
           // (E0434); emit as a closure cloning captures, like fn exprs.
@@ -954,11 +955,15 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
           // Recursive + capturing: impl fn item takes captures as a
           // hidden slice; wrapper closure (and the self-binding inside
           // impl) clone them. Mutations do not propagate (named loss).
-          loss(env, "T1", "aot/fndecl-capture",
-            `recursive function declaration '${s.name}' captures outer locals (${caps.join(", ")}) by clone; assignments to them do not propagate`);
+          const nonCellCaps = caps.filter((n) => !scope.cells?.has(n));
+          if (nonCellCaps.length)
+            loss(env, "T1", "aot/fndecl-capture",
+              `recursive function declaration '${s.name}' captures outer locals (${nonCellCaps.join(", ")}) by clone; assignments to them do not propagate`);
           const impl = sanitizeIdent(s.name) + "_impl";
           const capScope: Scope = { locals: new Set([...caps, s.name]),
-            thisName: scope.thisName };
+            thisName: scope.thisName,
+            cells: new Set(caps.filter((n) => scope.cells?.has(n))),
+            fnItems: new Set([...(scope.fnItems ?? []), s.name]) };
           const binds = caps.map((n, i) =>
             `let mut ${identLocal(n)} = __caps[${i}].clone();`).join(" ");
           const selfBind = `let mut ${identLocal(s.name)} = ` +
