@@ -28,6 +28,12 @@ fn count(node: &Node, kinds: &mut BTreeMap<String, usize>,
 }
 
 fn main() {
+    // Deep component trees recurse per level; default 8MB stack
+    // overflows on the full shell.
+    std::thread::Builder::new().stack_size(512 << 20)
+        .spawn(run).unwrap().join().unwrap();
+}
+fn run() {
     let out = std::env::args().nth(1)
         .unwrap_or_else(|| ".".to_string());
     let rendered = std::panic::catch_unwind(|| {
