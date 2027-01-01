@@ -213,7 +213,11 @@ export function emitModuleValue(name: string, kind: ExportKind): string {
 export function emitImportValue(env: EmitEnv, imp: ImportRef): string {
   const member = sanitizeIdent(imp.imported === "default" ? "__default" : imp.imported);
   switch (imp.kind) {
-    case "fn": case "class": case "host":
+    case "host":
+      // Real host value: constants, namespace object, or callable
+      // (canonical registry in src/convert/host.ts).
+      return `rt::host_value(${rustStr(imp.source)}, ${rustStr(imp.imported)})`;
+    case "fn": case "class":
       return `Value::func(|__a: &[Value]| ${imp.path}::${member}(__a))`;
     case "mutex":
       return `${imp.path}::${member}.lock().unwrap().clone()`;
@@ -232,6 +236,10 @@ function directCall(env: EmitEnv, scope: Scope, callee: Expr): string | null {
       !scope.locals.has(callee.name)) return sanitizeIdent(callee.name);
   if (callee.k === "name" && !scope.locals.has(callee.name)) {
     const imp = env.imports.get(callee.name);
+    if (imp && imp.kind === "host"
+      && (imp.imported === "default" || imp.imported === "*")) {
+      return null; // call through rt::host_value (callable default/namespace)
+    }
     if (imp && (imp.kind === "fn" || imp.kind === "class" || imp.kind === "host")) {
       const member = sanitizeIdent(imp.imported === "default" ? "__default" : imp.imported);
       return `${imp.path}::${member}`;
@@ -287,6 +295,12 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
         const imp = env.imports.get(e.object.name);
         if (imp?.kind === "namespace") {
           return emitImportValue(env, { ...imp, imported: e.name, kind: "fn" });
+        }
+        if (imp?.kind === "host"
+          && (imp.imported === "default" || imp.imported === "*")) {
+          // path.join, React.useState, z.string: member of a host
+          // namespace/default import resolves through the registry.
+          return `rt::host_value(${rustStr(imp.source)}, ${rustStr(e.name)})`;
         }
       }
       return `(${emitExpr(env, scope, e.object)}).get(${rustStr(e.name)})`;

@@ -179,10 +179,10 @@ impl Value {
     }
 }
 
-/// Host binding registry: external packages / browser APIs the conversion
-/// named as losses. A host object member/call that has no binding returns
-/// Undefined/Null and is recorded in HOST_LOG so proof runs can print
-/// exactly which bindings were exercised.
+// Host binding registry: external packages / browser APIs the conversion
+// named as losses. A host object member/call that has no binding returns
+// Undefined/Null and is recorded in HOST_LOG so proof runs can print
+// exactly which bindings were exercised.
 thread_local! {
     pub static HOST_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }

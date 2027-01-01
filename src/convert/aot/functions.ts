@@ -19,6 +19,9 @@ import {
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
 import { RT_SOURCE } from "./rt";
+import { HOST_RT_SOURCE } from "./rt-host";
+import { hostSymbolTier } from "../host";
+import { extractIcons } from "../host-icons";
 import {
   collectPatternNames, deserializeInfo, moduleInfoOf,
   type ModuleInfo,
@@ -258,25 +261,45 @@ export async function convertFunctions(
     componentsCopied++;
   }
 
-  // Host stub modules.
+  // Host modules: provided/partial symbols (canonical registry,
+  // src/convert/host.ts) call real Rust semantics in rt::host_call;
+  // unprovided symbols keep panic stubs, named by the frontend loss.
   const hostPackages: { source: string; symbols: string[] }[] = [];
   const hostModDecls: string[] = [];
   for (const [source, symbols] of [...hostSymbols].sort()) {
     const modName = hostModuleName(source);
     hostModDecls.push(`pub mod ${sanitizeIdent(modName)};`);
+    const icons = extractIcons(appPath, source);
     const fns = [...symbols].sort().map((sym) => {
       const id = sanitizeIdent(sym === "default" ? "__default" : sym);
+      if (sym === "__namespace" || sym === "__side_effect")
+        return `pub fn ${id}(_args: &[Value]) -> Value { ` +
+          `crate::__slop::rt::host_value(${rustStr(source)}, "*") }`;
+      const icon = icons.get(sym);
+      if (icon && source === "lucide-react")
+        return `pub fn ${id}(args: &[Value]) -> Value { ` +
+          `crate::__slop::rt::icon_value_paths(${rustStr(sym)}, ` +
+          `${rustStr(icon.viewBox)}, ${rustStr(JSON.stringify(icon.node))}, args) }`;
+      if (icon && source === "@hugeicons/core-free-icons")
+        return `pub fn ${id}(_args: &[Value]) -> Value { ` +
+          `crate::__slop::rt::icon_data_value(${rustStr(sym)}, ` +
+          `${rustStr(icon.viewBox)}, ${rustStr(JSON.stringify(icon.node))}) }`;
+      if (hostSymbolTier(source, sym))
+        return `pub fn ${id}(args: &[Value]) -> Value { ` +
+          `crate::__slop::rt::host_call(${rustStr(source)}, ` +
+          `${rustStr(sym)}, args) }`;
       return `pub fn ${id}(_args: &[Value]) -> Value { panic!("host binding not provided: ${source} :: ${sym}") }`;
     }).join("\n");
     writeFileSync(join(outDir, "src", "__slop", "host", modName + ".rs"),
-      `// @generated host-binding stubs for '${source}' — named obligations,\n` +
-      `// each symbol used by converted modules. Replace with real Rust.\n` +
+      `// @generated host bindings for '${source}' — provided symbols call\n` +
+      `// rt::host_call (real semantics); unprovided symbols panic by name.\n` +
       `#![allow(dead_code, non_snake_case)]\nuse crate::__slop::rt::Value;\n${fns}\n`);
     hostPackages.push({ source, symbols: [...symbols].sort() });
   }
   writeFileSync(join(outDir, "src", "__slop", "host", "mod.rs"),
     `// @generated host-binding stub modules.\n${hostModDecls.join("\n")}\n`);
-  writeFileSync(join(outDir, "src", "__slop", "rt.rs"), RT_SOURCE);
+  writeFileSync(join(outDir, "src", "__slop", "rt.rs"),
+    RT_SOURCE + HOST_RT_SOURCE);
   writeFileSync(join(outDir, "src", "__slop", "registry.rs"),
     `// @generated: one registry — axum API, MCP tools and clap CLI derive from this list.\n` +
     `#![allow(dead_code)]\nuse crate::__slop::rt::{self, RegistryEntry};\n` +

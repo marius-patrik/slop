@@ -21,6 +21,8 @@ pub enum Value {
     Object(Arc<Mutex<Vec<(String, Value)>>>),
     Func(Arc<Mutex<dyn FnMut(&[Value]) -> Value + Send>>),
     Promise(Arc<Mutex<Option<Value>>>),
+    /// Host-binding value: "source.symbol" (see rt-host.ts).
+    Host(String),
 }
 
 impl std::fmt::Debug for Value {
@@ -35,6 +37,7 @@ impl std::fmt::Debug for Value {
             Value::Object(_) => write!(f, "{{object}}"),
             Value::Func(_) => write!(f, "[function]"),
             Value::Promise(_) => write!(f, "[promise]"),
+            Value::Host(n) => write!(f, "[host:{}]", n),
         }
     }
 }
@@ -104,12 +107,20 @@ impl Value {
             Value::Object(_) => "[object Object]".into(),
             Value::Func(_) => "[function]".into(),
             Value::Promise(_) => "[object Promise]".into(),
+            Value::Host(n) => format!("[host:{}]", n),
         }
     }
     pub fn type_of(&self) -> &'static str {
         match self {
             Value::Undefined => "undefined",
             Value::Null | Value::Array(_) | Value::Object(_) | Value::Promise(_) => "object",
+            Value::Host(n) => {
+                let last = n.rsplit('.').next().unwrap_or("");
+                if matches!(last, "default" | "*" | "Children" | "motion"
+                    | "z" | "promises" | "frame" | "types" | "Fragment"
+                    | "Suspense" | "StrictMode") { "object" }
+                else { "function" }
+            }
             Value::Bool(_) => "boolean",
             Value::Num(_) => "number",
             Value::Str(_) => "string",
@@ -127,6 +138,7 @@ impl Value {
             (Value::Object(a), Value::Object(b)) => Arc::ptr_eq(a, b),
             (Value::Func(a), Value::Func(b)) => Arc::ptr_eq(a, b),
             (Value::Promise(a), Value::Promise(b)) => Arc::ptr_eq(a, b),
+            (Value::Host(a), Value::Host(b)) => a == b,
             _ => false,
         }
     }
@@ -184,6 +196,10 @@ impl Value {
                 pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
                     .unwrap_or(Value::Undefined)
             }
+            Value::Host(n) => {
+                let full = format!("{}.{}", n, key);
+                host_member(&full).unwrap_or(Value::Host(full))
+            }
             Value::Func(_) => match key {
                 "name" => Value::Str(String::new()),
                 "length" => Value::Num(0.0),
@@ -232,6 +248,7 @@ impl Value {
     pub fn call(&self, args: &[Value]) -> Value {
         match self {
             Value::Func(f) => f.lock().unwrap()(args),
+            Value::Host(n) => host_dispatch(n, args),
             _ => panic!("slop rt: attempted to call non-function {:?}", self),
         }
     }
@@ -312,6 +329,7 @@ pub fn ushr(a: &Value, b: &Value) -> Value { Value::Num((((a.to_num() as i64 as 
 
 pub fn call_value(f: &Value, args: &[Value]) -> Value { f.call(args) }
 pub fn construct(f: &Value, args: &[Value]) -> Value {
+    if let Value::Host(n) = f { return host_construct(n, args); }
     let r = f.call(args);
     match r { Value::Object(_) | Value::Array(_) | Value::Func(_) => r, _ => Value::object(vec![]) }
 }
@@ -349,10 +367,35 @@ pub fn hook(name: &str, args: &[Value]) -> Value {
             let get = arg(args, 1);
             if matches!(get, Value::Func(_)) { get.call(&[]) } else { Value::Undefined }
         }
-        "useContext" => Value::Undefined,
+        "useContext" => {
+            let ctx = arg(args, 0);
+            let v = ctx.get("_currentValue");
+            if matches!(v, Value::Undefined | Value::Null) {
+                ctx.get("__default")
+            } else { v }
+        }
         "useTransition" => Value::array(vec![Value::Bool(false), Value::func(|a| {
             let f = arg(a, 0); if matches!(f, Value::Func(_)) { f.call(&[]) } else { Value::Undefined }
         })]),
+        "useEffect" | "useLayoutEffect" | "useInsertionEffect" => {
+            let f = arg(args, 0);
+            if matches!(f, Value::Func(_) | Value::Host(_)) { f.call(&[]); }
+            Value::Undefined
+        }
+        "useDeferredValue" => arg(args, 0),
+        "useEffectEvent" => arg(args, 0),
+        "useImperativeHandle" => {
+            let create = arg(args, 1);
+            if matches!(create, Value::Func(_) | Value::Host(_)) {
+                arg(args, 0).set("current", create.call(&[]));
+            }
+            Value::Undefined
+        }
+        "useOptimistic" => Value::array(vec![arg(args, 0),
+            Value::func(|_| Value::Undefined)]),
+        "useActionState" => Value::array(vec![arg(args, 1),
+            Value::func(|_| Value::Undefined), Value::Bool(false)]),
+        "useDebugValue" => Value::Undefined,
         _ => Value::Undefined,
     }
 }
@@ -360,6 +403,9 @@ pub fn hook(name: &str, args: &[Value]) -> Value {
 fn cb(args: &[Value], i: usize) -> Value { arg(args, i) }
 
 pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
+    if let Value::Host(n) = obj {
+        return host_dispatch(&format!("{}.{}", n, name), args);
+    }
     // Function.prototype
     if let Value::Func(_) = obj {
         match name {
@@ -785,6 +831,7 @@ pub fn json_stringify(v: &Value) -> String {
             format!("{{{}}}", parts.join(","))
         }
         Value::Promise(_) => "{}".into(),
+        Value::Host(_) => "undefined".into(),
     }
 }
 
@@ -960,6 +1007,45 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("Reflect", "get") => f(|a| arg(a, 0).get(&arg(a, 1).to_string_js())),
         ("Reflect", "set") => f(|a| arg(a, 0).set(&arg(a, 1).to_string_js(), arg(a, 2))),
         ("Reflect", "has") => f(|a| in_op(&arg(a, 1), &arg(a, 0))),
+        ("navigator", "clipboard") => Some(Value::object(vec![
+            ("writeText".into(), Value::func(|a| {
+                host_dispatch("navigator.clipboard.writeText", a)
+            })),
+            ("readText".into(), Value::func(|a| {
+                host_dispatch("navigator.clipboard.readText", a)
+            })),
+        ])),
+        ("navigator", "userAgent") =>
+            Some(Value::Str("DockFlow host-binding".into())),
+        ("navigator", "platform") =>
+            Some(Value::Str(platform_name().into())),
+        ("localStorage", "getItem") => f(|a| {
+            host_dispatch("localStorage.getItem", a) }),
+        ("localStorage", "setItem") => f(|a| {
+            host_dispatch("localStorage.setItem", a) }),
+        ("localStorage", "removeItem") => f(|a| {
+            host_dispatch("localStorage.removeItem", a) }),
+        ("sessionStorage", "getItem") => f(|a| {
+            host_dispatch("sessionStorage.getItem", a) }),
+        ("sessionStorage", "setItem") => f(|a| {
+            host_dispatch("sessionStorage.setItem", a) }),
+        ("sessionStorage", "removeItem") => f(|a| {
+            host_dispatch("sessionStorage.removeItem", a) }),
+        ("Buffer", "from") => f(|a| buffer_of(bytes_of(&arg(a, 0)))),
+        ("Buffer", "alloc") => f(|a| buffer_of(
+            vec![0u8; arg(a, 0).to_num().max(0.0) as usize])),
+        ("Buffer", "isBuffer") => f(|a| Value::Bool(
+            !matches!(arg(a, 0).get("__buffer"),
+                Value::Undefined | Value::Null))),
+        ("Buffer", "concat") => f(|a| {
+            let mut bytes = Vec::new();
+            for v in arg(a, 0).iter_values() {
+                bytes.extend(bytes_of(&v));
+            }
+            buffer_of(bytes)
+        }),
+        ("Buffer", "byteLength") => f(|a| Value::Num(
+            bytes_of(&arg(a, 0)).len() as f64)),
         ("Reflect", "ownKeys") => f(|a| Value::array(
             arg(a, 0).keys().into_iter().map(Value::Str).collect())),
         _ => None,
@@ -1019,19 +1105,46 @@ pub fn global(name: &str) -> Value {
         "isFinite" => Value::func(|a| Value::Bool(arg(a, 0).to_num().is_finite())),
         "encodeURIComponent" => Value::func(|a| Value::Str(arg(a, 0).to_string_js())),
         "decodeURIComponent" => Value::func(|a| Value::Str(arg(a, 0).to_string_js())),
-        "setTimeout" | "setInterval" => Value::func(|_| Value::Num(0.0)),
-        "clearTimeout" | "clearInterval" => Value::func(|_| Value::Undefined),
+        "setTimeout" | "setInterval" => Value::func(|a| {
+            host_dispatch("setTimeout", a)
+        }),
+        "clearTimeout" | "clearInterval" => Value::func(|a| {
+            host_dispatch("clearTimeout", a)
+        }),
+        "requestAnimationFrame" => Value::func(|a| {
+            host_dispatch("requestAnimationFrame", a)
+        }),
+        "cancelAnimationFrame" => Value::func(|_| Value::Undefined),
         "queueMicrotask" => Value::func(|a| { let f = arg(a, 0);
             if matches!(f, Value::Func(_)) { f.call(&[]); } Value::Undefined }),
         "structuredClone" => Value::func(|a| arg(a, 0)),
-        "fetch" => Value::func(|_| panic!("slop rt: fetch is a host binding, not yet provided")),
+        "fetch" => Value::func(|a| host_dispatch("fetch", a)),
         "globalThis" | "window" | "self" => marker_obj("globalThis"),
         "document" | "navigator" | "localStorage" | "sessionStorage" =>
             marker_obj(name),
         "process" => Value::object(vec![
-            ("env".into(), Value::object(vec![])),
-            ("platform".into(), Value::Str("linux".into())),
-            ("argv".into(), Value::array(vec![])),
+            ("env".into(), env_object()),
+            ("platform".into(), Value::Str(platform_name().into())),
+            ("arch".into(), Value::Str(std::env::consts::ARCH.into())),
+            ("argv".into(), Value::array(std::env::args()
+                .map(Value::Str).collect())),
+            ("cwd".into(), Value::func(|_| Value::Str(
+                std::env::current_dir()
+                    .map(|p| p.display().to_string()).unwrap_or_default()))),
+            ("pid".into(), Value::Num(std::process::id() as f64)),
+            ("versions".into(), Value::object(vec![
+                ("node".into(), Value::Str("host-binding".into())),
+            ])),
+            ("exit".into(), Value::func(|a| {
+                std::process::exit(arg(a, 0).to_num() as i32)
+            })),
+            ("nextTick".into(), Value::func(|a| {
+                let f = arg(a, 0);
+                if matches!(f, Value::Func(_) | Value::Host(_)) {
+                    f.call(&[]);
+                }
+                Value::Undefined
+            })),
         ]),
         "Buffer" => marker_obj("Buffer"),
         "require" => Value::func(|a| panic!(
