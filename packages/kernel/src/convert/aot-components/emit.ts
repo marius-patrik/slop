@@ -222,21 +222,36 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
       ? `pub use ${opts.wf1.crateName.replace(/-/g, "_")} as wf1;\n` : "") +
     "\n" +
     "/// Child component instance state keyed by tree path, recursive so\n" +
-    "/// grandchildren persist across parent re-renders too.\n" +
+    "/// grandchildren persist across parent re-renders too. The dirty\n" +
+    "/// flag and instance id ride along so a setState from a resumed\n" +
+    "/// async body still marks the recreated child dirty and its\n" +
+    "/// in-flight async work stays owned by the same instance.\n" +
     "pub type ChildEntry = (std::sync::Arc<std::sync::Mutex<Vec<support::Value>>>,\n" +
-    "    ChildStates);\n" +
+    "    ChildStates, std::sync::Arc<std::sync::atomic::AtomicBool>, u64);\n" +
     "#[derive(Clone, Default)]\n" +
     "pub struct ChildStates(pub std::sync::Arc<std::sync::Mutex<\n" +
     "    std::collections::HashMap<String, ChildEntry>>>);\n\n" +
     "pub type ChildOrdinals = std::sync::Arc<std::sync::Mutex<\n" +
     "    std::collections::HashMap<String, usize>>>;\n\n" +
+    "pub type ChildContext = Vec<(u64, ChildStates, ChildOrdinals)>;\n" +
     "thread_local! {\n" +
-    "    static CHILD_STACK: std::cell::RefCell<Vec<(u64, ChildStates,\n" +
-    "        ChildOrdinals)>> = const { std::cell::RefCell::new(Vec::new()) };\n" +
-    "    static NEXT_INSTANCE: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };\n" +
+    "    static CHILD_STACK: std::cell::RefCell<ChildContext> =\n" +
+    "        const { std::cell::RefCell::new(Vec::new()) };\n" +
     "}\n" +
-    "pub fn next_instance_id() -> u64 { NEXT_INSTANCE.with(|c| {\n" +
-    "    let id = c.get(); c.set(id + 1); id }) }\n" +
+    "/// Global, not thread-local: async bodies create components on\n" +
+    "/// their own threads and instance ids must stay unique.\n" +
+    "static NEXT_INSTANCE: std::sync::atomic::AtomicU64 =\n" +
+    "    std::sync::atomic::AtomicU64::new(1);\n" +
+    "pub fn next_instance_id() -> u64 {\n" +
+    "    NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) }\n" +
+    "/// Snapshot/restore the child-context stack across an async\n" +
+    "/// suspension: the spawned body thread starts with an empty\n" +
+    "/// thread-local stack, so child components created after an\n" +
+    "/// await would lose their tree-path state identity without it.\n" +
+    "pub fn child_context_snapshot() -> ChildContext {\n" +
+    "    CHILD_STACK.with(|s| s.borrow().clone()) }\n" +
+    "pub fn restore_child_context(ctx: ChildContext) {\n" +
+    "    CHILD_STACK.with(|s| *s.borrow_mut() = ctx); }\n" +
     "pub fn push_child_context(id: u64, states: ChildStates,\n" +
     "    ordinals: ChildOrdinals) {\n" +
     "    CHILD_STACK.with(|s| s.borrow_mut().push((id, states, ordinals))); }\n" +

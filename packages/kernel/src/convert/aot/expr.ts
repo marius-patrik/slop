@@ -24,6 +24,11 @@ export type EmitHooks = {
    * (handler capture snapshots) references them transitively through
    * local functions, even though the closure body does not name them. */
   extraCaptures?: (free: Set<string>, ctx: EmitCtx) => string[];
+  /** Wrap an async body (statements returning Value) in the suspension
+   * spawn. The body must be moved into the spawned thread; the hook
+   * lets the component layer propagate its child-context stack and
+   * owner instance into that thread. Default: plain spawn_async. */
+  asyncSpawn?: (body: string, ctx: EmitCtx) => string;
 };
 
 export class EmitCtx {
@@ -56,6 +61,11 @@ export class EmitCtx {
   cssVars: Record<string, string> = {};
   /** Inside a Value closure: `self` is not available there. */
   inClosure = false;
+  /** Inside an async body that runs on its own thread (async closure,
+   * async handler/effect/local method): `await` suspends that body.
+   * False in render and other sync contexts, where await cannot
+   * suspend and is a named wf2/await-outside-async loss. */
+  asyncCtx = false;
   constructor(public hooks: EmitHooks = {}) {}
   child(): EmitCtx {
     const c = new EmitCtx(this.hooks);
@@ -70,6 +80,7 @@ export class EmitCtx {
     c.continueLabel = this.continueLabel;
     c.inLoop = this.inLoop;
     c.inClosure = this.inClosure;
+    c.asyncCtx = this.asyncCtx;
     c.tryFlow = this.tryFlow;
     c.breakDepth = this.breakDepth;
     c.continueDepth = this.continueDepth;
@@ -568,19 +579,12 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       inner.returnKind = "value";
       inner.breakLabel = null; inner.continueLabel = null; inner.inLoop = false;
       inner.inClosure = true;
+      inner.asyncCtx = !!e.async;
       inner.tryFlow = null; inner.breakDepth = 0; inner.continueDepth = 0;
       inner.labels = new Set(); inner.pendingLabel = null;
       const paramNames = new Set<string>();
       for (const p of e.params) patternNames(p.pattern, paramNames);
       for (const n of paramNames) inner.shadowed.add(n);
-      const paramBinds: string[] = [];
-      e.params.forEach((p, i) => {
-        paramBinds.push(emitPatternBind(p.pattern,
-          `args.get(${i}).cloned().unwrap_or(Value::Undefined)`, inner));
-      });
-      const body = e.exprBody
-        ? `return ${emitExpr(e.exprBody, inner)};`
-        : emitStmts(e.body, inner);
       // captures: free names that are locals here, cloned into the
       // closure. Params are bound inside (a param shadowing a local fn
       // must not trigger its transitive captures), but clone every
@@ -597,16 +601,10 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       for (const n of ctx.hooks.extraCaptures?.(free, ctx) ?? [])
         if (ctx.env.has(n) && !paramNames.has(n) && !caps.includes(n))
           caps.push(n);
-      const capLines = [...new Set(caps)]
-        .map((n) => `let mut ${rustIdent(n)} = ${rustIdent(n)}.clone();`)
-        .concat(ctx.captureStore
-          ? [`let mut ${ctx.captureStore} = ${ctx.captureStore}.clone();`]
-          : [])
-        .concat(body.includes("__inits")
-          ? [`let __inits = __inits.clone();`] : []).join("\n");
-      if (e.async) ctx.loss("T1", "wf2/async-fn",
-        "async function body runs synchronously and returns a resolved promise; await of a pending host promise does not suspend (single-threaded Rc values)");
-      // Closures assigning to captured locals need FnMut.
+      // Closures assigning to captured locals need FnMut (sync) or a
+      // shared cell (async: each call clones captures into its own
+      // thread, so a mutated capture must be a cell for the mutation
+      // to persist across calls and across awaits).
       const assigned = new Set<string>();
       const scanAssign = (x: unknown) => {
         if (!x || typeof x !== "object") return;
@@ -623,11 +621,54 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       };
       scanAssign(e.body); scanAssign(e.exprBody);
       const mutatesCapture = [...assigned].some((n) => caps.includes(n));
-      const ctor = mutatesCapture ? "Value::func_mut" : "Value::func";
-      const innerBody = e.async
-        ? `__rt_promise_resolved((|| -> Value { ${paramBinds.join("\n")} ${body} Value::Undefined })())`
-        : `${paramBinds.join("\n")} ${body} Value::Undefined`;
-      return `{ ${capLines} ${ctor}(move |args: &[Value]| -> Value { ${innerBody} }) }`;
+      if (e.async)
+        for (const n of caps)
+          if (assigned.has(n) && !ctx.cells.has(n)) inner.cells.add(n);
+      const paramBinds: string[] = [];
+      e.params.forEach((p, i) => {
+        paramBinds.push(emitPatternBind(p.pattern,
+          `${e.async ? "__args_vec" : "args"}.get(${i})` +
+          `.cloned().unwrap_or(Value::Undefined)`, inner));
+      });
+      const body = e.exprBody
+        ? `return ${emitExpr(e.exprBody, inner)};`
+        : emitStmts(e.body, inner);
+      const capLines = [...new Set(caps)]
+        .map((n) => e.async && assigned.has(n) && !ctx.cells.has(n)
+          ? `let mut ${rustIdent(n)} = Value::cell(${rustIdent(n)}.clone());`
+          : `let mut ${rustIdent(n)} = ${rustIdent(n)}.clone();`)
+        .concat(ctx.captureStore
+          ? [`let mut ${ctx.captureStore} = ${ctx.captureStore}.clone();`]
+          : [])
+        .concat(body.includes("__inits")
+          ? [`let __inits = __inits.clone();`] : []).join("\n");
+      if (e.async && e.generator)
+        ctx.loss("T1", "wf2/async-generator",
+          "async generator emitted as async function; yield protocol not emitted");
+      if (!e.async) {
+        const ctor = mutatesCapture ? "Value::func_mut" : "Value::func";
+        return `{ ${capLines} ${ctor}(move |args: &[Value]| -> Value { ` +
+          `${paramBinds.join("\n")} ${body} Value::Undefined }) }`;
+      }
+      // Async suspension: the body runs on its own thread via
+      // spawn_async; await blocks that thread on the promise condvar
+      // with locals/captures/state preserved on its stack, and the
+      // caller is released at the first await with the pending
+      // promise (sync-prefix handshake in the runtime). Captures are
+      // cloned per call so the Fn closure stays reentrant/recursive;
+      // mutated captures are cells (above), setters/state are Arcs.
+      const perCall = [...new Set(caps)]
+        .map((n) => `let mut ${rustIdent(n)} = ${rustIdent(n)}.clone();`)
+        .concat(ctx.captureStore
+          ? [`let mut ${ctx.captureStore} = ${ctx.captureStore}.clone();`]
+          : [])
+        .concat(body.includes("__inits")
+          ? [`let __inits = __inits.clone();`] : []).join("\n");
+      const asyncBody = `${paramBinds.join("\n")} ${body} Value::Undefined`;
+      const spawn = ctx.hooks.asyncSpawn?.(asyncBody, ctx) ??
+        `spawn_async(move || -> Value { ${asyncBody} })`;
+      return `{ ${capLines} Value::func(move |args: &[Value]| -> Value { ` +
+        `let __args_vec: Vec<Value> = args.to_vec(); ${perCall} ${spawn} }) }`;
     }
     case "class":
       ctx.loss("T2", "wf2/class", `class ${e.name ?? ""} not emitted as Rust type`);
@@ -639,9 +680,13 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     }
     case "jsxText": return `Value::s(${rustStr(e.text)})`;
     case "await":
-      ctx.loss("T1", "wf2/await",
-        "await unwraps a resolved promise; a pending host promise yields undefined (no suspension in single-threaded component Rust)");
-      return `__rt_await(${emitExpr(e.expr, ctx)})`;
+      // In an async body this suspends that body's thread until the
+      // host promise settles, then resumes with state preserved.
+      if (ctx.asyncCtx) return `__rt_await(${emitExpr(e.expr, ctx)})`;
+      ctx.loss("T1", "wf2/await-outside-async",
+        "await in render/sync context cannot suspend; settled promise " +
+        "unwraps, pending yields undefined (Suspense not modelled)");
+      return `__rt_await_nonblocking(${emitExpr(e.expr, ctx)})`;
     case "yield":
       ctx.loss("T2", "wf2/yield", "generator yield not emitted");
       return e.expr ? emitExpr(e.expr, ctx) : "Value::Undefined";

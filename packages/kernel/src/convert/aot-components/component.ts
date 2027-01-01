@@ -99,11 +99,29 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     return { id: comp.id, name: comp.name, module: mod.id,
       rustModule: modulePath(mod.id), structName,
       code: `pub struct ${structName} { pub props: Value, ` +
-        `pub state: Arc<Mutex<Vec<Value>>> }\nimpl ${structName} { ` +
+        `pub state: Arc<Mutex<Vec<Value>>>, ` +
+        `pub child_states: crate::ChildStates, ` +
+        `pub dirty: Arc<std::sync::atomic::AtomicBool>, ` +
+        `pub instance_id: u64 }\nimpl ${structName} { ` +
         `pub fn new(props: Value) -> Self { Self::new_with_state(props, None) } ` +
         `pub fn new_with_state(props: Value, existing: Option<crate::ChildEntry>) ` +
-        `-> Self { ${structName} { props, state: existing.map(|e| e.0) ` +
-        `.unwrap_or_else(|| Arc::new(Mutex::new(vec![]))) } } ` +
+        `-> Self { match existing { Some((state, child_states, dirty, instance_id)) => ` +
+        `${structName} { props, state, child_states, dirty, instance_id }, ` +
+        `None => ${structName} { props, ` +
+        `state: Arc::new(Mutex::new(vec![])), ` +
+        `child_states: crate::ChildStates::default(), ` +
+        `dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)), ` +
+        `instance_id: crate::next_instance_id() } } } ` +
+        `pub fn is_dirty(&self) -> bool { ` +
+        `self.dirty.load(std::sync::atomic::Ordering::SeqCst) } ` +
+        `pub fn take_dirty(&self) -> bool { ` +
+        `self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) } ` +
+        `pub fn pending_async(&self) -> usize { async_pending_for(self.instance_id) } ` +
+        `pub fn wait_async(&self, timeout_ms: u64) -> bool { ` +
+        `async_wait_for(self.instance_id, timeout_ms) } ` +
+        `pub fn dispatch(&mut self, _handler: &str, _event: Value) -> Value { Value::Undefined } ` +
+        `pub fn handler_ids(&self) -> Vec<&'static str> { vec![] } ` +
+        `pub fn run_effects(&mut self) -> Vec<Value> { vec![] } ` +
         `pub fn render(&mut self) -> Node { Node::new(Kind::Custom) } }`,
       losses, wf1Refs,
       handlers: [], effects: 0, stateSlots: 0 };
@@ -190,8 +208,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       name !== "event");
   };
   /** Local fns referenced from inside a closure in this body: those need
-   * closure bindings in the captures map (self is unavailable there). */
-  const neededLocalClosures = (root: Expr): Set<string> => {
+   * closure bindings in the captures map (self is unavailable there).
+   * Async handler/effect/local bodies run on a spawned thread where
+   * self is equally unavailable, so their direct local-fn references
+   * need closure bindings too (includeDirect). Transitive: a bound
+   * local fn referencing another local fn needs that one bound. */
+  const neededLocalClosures = (root: Expr,
+      includeDirect = false): Set<string> => {
     const needed = new Set<string>();
     const walk = (x: unknown, inFn: boolean) => {
       if (!x || typeof x !== "object") return;
@@ -209,8 +232,31 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       }
     };
     walk(root, false);
+    if (includeDirect) {
+      const free = new Set<string>();
+      freeNames(root, new Set(), free);
+      for (const n of free) if (localFns.has(n)) needed.add(n);
+    }
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const name of [...needed]) {
+        const free = new Set<string>();
+        freeNames(localFns.get(name)!, new Set(), free);
+        for (const n of free)
+          if (localFns.has(n) && n !== name && !needed.has(n)) {
+            needed.add(n); grew = true;
+          }
+      }
+    }
     return needed;
   };
+  /** Async closure spawn with the child-context stack propagated into
+   * the suspended body's thread, so child components created after an
+   * await keep their tree-path state identity. */
+  const asyncSpawn = (body: string): string =>
+    `spawn_async({ let __child_ctx = crate::child_context_snapshot(); ` +
+    `move || -> Value { crate::restore_child_context(__child_ctx); ` +
+    `${body} } })`;
   const localClosureBinds = (mctx: EmitCtx, needed: Set<string>): string[] => {
     if (!needed.size) return [];
     const out: string[] = [];
@@ -247,8 +293,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (c.inClosure && c.captureStore)
       // `self` cannot be captured by a 'static Value closure; local fns
       // are bound as closures in the captures map at method entry.
+      // argsRust is already a slice literal (`&[...]` from emitArgs,
+      // `&[event.clone()]` from handler dispatch).
       return `__rt_capture_get(&${c.captureStore}, ${rustStr("__local:" + name)})` +
-        `.call(&[${argsRust}])`;
+        `.call(${argsRust})`;
     const names = referencedLocals(localFns.get(name)!, c.env);
     const caps = names.length
       ? `std::collections::HashMap::from([${names.map((n) =>
@@ -261,11 +309,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (setterNames.has(name)) {
       const slot = setterNames.get(name)!;
       if (inNew) return `host(${rustStr("setState:" + slot)})`;
-      return `{ let __st = self.state.clone(); Value::func(move |args: &[Value]| { ` +
+      // Setter captures the state Arc and the dirty flag: a setState
+      // from a resumed async body (another thread) marks the component
+      // dirty so the app loop re-renders with the preserved state.
+      return `{ let __st = self.state.clone(); ` +
+        `let __dirty = self.dirty.clone(); ` +
+        `Value::func(move |args: &[Value]| { ` +
         `let __v = args.get(0).cloned().unwrap_or(Value::Undefined); ` +
-        `let __next = match &__v { Value::Func(_) => ` +
+        `let __next = match &__v { Value::Func(_) | Value::FuncMut(_) => ` +
         `{ let __cur = __st.lock().unwrap()[${slot}].clone(); __v.call(&[__cur]) }, ` +
-        `_ => __v }; __st.lock().unwrap()[${slot}] = __next; Value::Undefined }) }`;
+        `_ => __v }; __st.lock().unwrap()[${slot}] = __next; ` +
+        `__dirty.store(true, std::sync::atomic::Ordering::SeqCst); ` +
+        `Value::Undefined }) }`;
     }
     if (stateNames.has(name))
       return inNew
@@ -312,7 +367,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   };
 
   const ctx = new EmitCtx({
-    resolveName, callName, extraCaptures,
+    resolveName, callName, extraCaptures, asyncSpawn,
     jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
     hookDecl: (pattern, hook, c) => emitHookDecl(pattern, hook, c),
     hookStmt: (hook, c) => emitHookStmt(hook, c),
@@ -581,8 +636,9 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `crate::child_entry(${rustStr(resolved.id)}, __key_str.clone()); ` +
           `let mut __child = crate::components::${modulePath(resolved.module)}::` +
           `${resolved.structName}::new_with_state(__props, __existing); ` +
-          `crate::store_child_entry(__key, ` +
-          `(__child.state.clone(), __child.child_states.clone())); ` +
+          `crate::store_child_entry(__key, (__child.state.clone(), ` +
+          `__child.child_states.clone(), __child.dirty.clone(), ` +
+          `__child.instance_id)); ` +
           `let mut __n = __child.render(); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           `__n.key = __key_str; ` +
@@ -896,7 +952,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     : emitStmts(fn.body, ctx);
 
   // ---- new(): state initializers (may read props) ----
-  const initCtx = new EmitCtx({ resolveName });
+  const initCtx = new EmitCtx({ resolveName, asyncSpawn });
   initCtx.file = mod.id; initCtx.line = comp.line; initCtx.losses = losses;
   const initPropsBind = propsPattern
     ? emitPatternBind(propsPattern, "props.clone()", initCtx) : "";
@@ -915,13 +971,20 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   // ---- handler + effect methods ----
   const methodFor = (id: string, fnExpr: Expr, captured: string[],
       isEffect: boolean): string => {
+    const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
+      asyncSpawn,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
     mctx.cssVars = { ...(opts.cssVars ?? {}), ...(mod.cssVars ?? {}) };
     mctx.returnKind = "value"; mctx.inMethod = true;
+    // Async body runs on a spawned thread: await suspends it, and
+    // self is unavailable there (binds below snapshot everything the
+    // body needs into owned Values before the spawn).
+    mctx.asyncCtx = isAsync;
+    if (isAsync) mctx.inClosure = true;
     mctx.captureStore = rustIdent("__captures");
     mctx.env.add("__captures");
     const binds: string[] = [
@@ -960,23 +1023,38 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         `${isEffect ? "effect" : "handler"} capture '${name}' was not in ` +
         `scope at registration site; bound Undefined`);
     }
-    binds.push(...localClosureBinds(mctx, neededLocalClosures(fnExpr)));
+    binds.push(...localClosureBinds(mctx,
+      neededLocalClosures(fnExpr, isAsync)));
+    const paramBinds: string[] = [];
     let body: string;
     if (fnExpr.k === "fn") {
       fnExpr.params.forEach((p, i) => {
-        binds.push(emitPatternBind(p.pattern,
+        paramBinds.push(emitPatternBind(p.pattern,
           i === 0 ? "event.clone()" : "Value::Undefined", mctx));
       });
       body = fnExpr.exprBody
         ? `return ${emitExpr(fnExpr.exprBody, mctx)};`
         : emitStmts(fnExpr.body, mctx);
     } else if (fnExpr.k === "name" && localFns.has(fnExpr.name)) {
-      body = `return ${callName(fnExpr.name, "event.clone()", mctx)};`;
+      body = `return ${callName(fnExpr.name, "&[event.clone()]", mctx)};`;
     } else {
       body = `return ${emitExpr(fnExpr, mctx)};`;
     }
-    return `fn ${id}(&mut self, event: Value) -> Value {\n${binds.join("\n")}\n` +
-      `${body}\nValue::Undefined\n}`;
+    if (!isAsync)
+      return `fn ${id}(&mut self, event: Value) -> Value {\n` +
+        `${binds.join("\n")}\n${paramBinds.join("\n")}\n` +
+        `${body}\nValue::Undefined\n}`;
+    // Suspension: binds snapshot props/state/setters/captures/local
+    // closures on the caller thread; the body (incl. param defaults,
+    // which may await) moves to the async thread. Dispatch returns
+    // the pending promise after the sync prefix; on resume the body
+    // continues with its locals preserved and setState marks dirty.
+    return `fn ${id}(&mut self, event: Value) -> Value {\n` +
+      `${binds.join("\n")}\n` +
+      `spawn_async_for(self.instance_id, { ` +
+      `let __child_ctx = crate::child_context_snapshot(); ` +
+      `move || -> Value { crate::restore_child_context(__child_ctx); ` +
+      `${paramBinds.join("\n")}\n${body}\nValue::Undefined } })\n}`;
   };
 
   const capturedAll = () => handlers.flatMap((h) => h.captured);
@@ -1001,13 +1079,17 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       effectMethods.push(methodFor(`effect_${ef.index}`, ef.fn, ef.captured, true));
     }
     if (round === 0) localMethods = [...localFns].map(([name, fnExpr]) => {
+    const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
+      asyncSpawn,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
     mctx.cssVars = { ...(opts.cssVars ?? {}), ...(mod.cssVars ?? {}) };
     mctx.returnKind = "value"; mctx.inMethod = true;
+    mctx.asyncCtx = isAsync;
+    if (isAsync) mctx.inClosure = true;
     mctx.captureStore = rustIdent("__captures");
     mctx.env.add("__captures");
     const binds: string[] = [
@@ -1029,25 +1111,39 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       mctx.env.add(n);
       binds.push(`let mut ${rustIdent(n)} = ${resolveName(n, mctx)};`);
     }
-    binds.push(...localClosureBinds(mctx, neededLocalClosures(fnExpr)));
+    binds.push(...localClosureBinds(mctx,
+      neededLocalClosures(fnExpr, isAsync)));
+    const paramBinds: string[] = [];
     let body = "";
     if (fnExpr.k === "fn") {
-      fnExpr.params.forEach((p, i) => binds.push(emitPatternBind(p.pattern,
-        `args.get(${i}).cloned().unwrap_or(Value::Undefined)`, mctx)));
+      fnExpr.params.forEach((p, i) => paramBinds.push(emitPatternBind(
+        p.pattern,
+        `${isAsync ? "__args_vec" : "args"}.get(${i})` +
+        `.cloned().unwrap_or(Value::Undefined)`, mctx)));
       body = fnExpr.exprBody
         ? `return ${emitExpr(fnExpr.exprBody, mctx)};`
         : emitStmts(fnExpr.body, mctx);
     }
+    if (!isAsync)
+      return `fn local_${snake(name)}(&self, args: &[Value], ` +
+        `__caps: &std::collections::HashMap<String, Value>) -> Value {\n` +
+        `${binds.join("\n")}\n${paramBinds.join("\n")}\n` +
+        `${body}\nValue::Undefined\n}`;
     return `fn local_${snake(name)}(&self, args: &[Value], ` +
       `__caps: &std::collections::HashMap<String, Value>) -> Value {\n` +
-      `${binds.join("\n")}\n${body}\nValue::Undefined\n}`;
+      `${binds.join("\n")}\nlet __args_vec: Vec<Value> = args.to_vec();\n` +
+      `spawn_async_for(self.instance_id, { ` +
+      `let __child_ctx = crate::child_context_snapshot(); ` +
+      `move || -> Value { crate::restore_child_context(__child_ctx); ` +
+      `${paramBinds.join("\n")}\n${body}\nValue::Undefined } })\n}`;
     });
     if (doneHandlers.size + doneEffects.size === before) break;
   }
   const dispatchArms = handlers.map((h) =>
-    `${rustStr(h.id)} => { self.${h.id}(event); }`).join("\n");
+    `${rustStr(h.id)} => self.${h.id}(event),`).join("\n");
   const effectArms = effects.map((ef) =>
-    `${ef.index} => { self.effect_${ef.index}(Value::Undefined); }`).join("\n");
+    `${ef.index} => __out.push(self.effect_${ef.index}(Value::Undefined)),`)
+    .join("\n");
 
   const code = `// ${comp.id} (line ${comp.line}) — emitted by Workflow 2, do not edit.
 
@@ -1063,7 +1159,10 @@ pub struct ${structName} {
     /// or render ordinal), so child hooks persist across parent renders.
     pub child_states: crate::ChildStates,
     child_ordinals: crate::ChildOrdinals,
-    instance_id: u64,
+    /// Set by every setState, including from a resumed async body on
+    /// another thread; the app loop re-renders while this is set.
+    pub dirty: Arc<std::sync::atomic::AtomicBool>,
+    pub instance_id: u64,
 }
 
 impl ${structName} {
@@ -1072,7 +1171,7 @@ impl ${structName} {
         existing: Option<crate::ChildEntry>) -> Self {
         if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
             eprintln!("new ${structName}"); }
-        if let Some((state, child_states)) = existing {
+        if let Some((state, child_states, dirty, instance_id)) = existing {
             if state.lock().unwrap().len() == ${inits.length} {
                 return ${structName} { props, state,
                     captures: Arc::new(Mutex::new(
@@ -1081,7 +1180,7 @@ impl ${structName} {
                     pending_effects: Mutex::new(Vec::new()),
                     child_states,
                     child_ordinals: Default::default(),
-                    instance_id: crate::next_instance_id() };
+                    dirty, instance_id };
             }
         }
         ${initPropsBind}
@@ -1102,7 +1201,23 @@ impl ${structName} {
             pending_effects: Mutex::new(Vec::new()),
             child_states: crate::ChildStates::default(),
             child_ordinals: Default::default(),
+            dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             instance_id: crate::next_instance_id() }
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+    /// In-flight async handlers/effects/locals owned by this instance.
+    pub fn pending_async(&self) -> usize {
+        async_pending_for(self.instance_id)
+    }
+    /// Wait (up to timeout_ms) for this instance's async bodies to
+    /// settle; true when none remain. Re-render afterwards if dirty.
+    pub fn wait_async(&self, timeout_ms: u64) -> bool {
+        async_wait_for(self.instance_id, timeout_ms)
     }
     fn register_effect(&self, index: usize, deps: Value) {
         self.pending_effects.lock().unwrap().push((index, deps));
@@ -1110,6 +1225,7 @@ impl ${structName} {
     pub fn render(&mut self) -> Node {
         if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
             eprintln!("render ${structName}"); }
+        self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
         crate::push_child_context(self.instance_id,
             self.child_states.clone(), self.child_ordinals.clone());
         let __n = self.render_inner();
@@ -1123,16 +1239,20 @@ impl ${structName} {
         ${renderBody}
         Node::new(Kind::Fragment)
     }
-    pub fn dispatch(&mut self, handler: &str, event: Value) {
+    /// Dispatch a handler. An async handler suspends at its first
+    /// pending await and dispatch returns its pending promise (after
+    /// the synchronous prefix); a sync handler returns its value.
+    pub fn dispatch(&mut self, handler: &str, event: Value) -> Value {
         crate::push_child_context(self.instance_id,
             self.child_states.clone(), self.child_ordinals.clone());
-        self.dispatch_inner(handler, event);
+        let __out = self.dispatch_inner(handler, event);
         crate::pop_child_context();
+        __out
     }
-    fn dispatch_inner(&mut self, handler: &str, event: Value) {
+    fn dispatch_inner(&mut self, handler: &str, event: Value) -> Value {
         match handler {
             ${dispatchArms}
-            _ => {}
+            _ => Value::Undefined,
         }
     }
     pub fn handler_ids(&self) -> Vec<&'static str> {
@@ -1140,13 +1260,17 @@ impl ${structName} {
     }
     /// Run effects whose deps changed since last render (layout+passive
     /// together for now; ordering split is a named loss at integration).
-    pub fn run_effects(&mut self) {
+    /// Returns each run effect's value (a pending promise for an
+    /// async effect, which suspends and resumes like a handler).
+    pub fn run_effects(&mut self) -> Vec<Value> {
         crate::push_child_context(self.instance_id,
             self.child_states.clone(), self.child_ordinals.clone());
-        self.run_effects_inner();
+        let __out = self.run_effects_inner();
         crate::pop_child_context();
+        __out
     }
-    fn run_effects_inner(&mut self) {
+    fn run_effects_inner(&mut self) -> Vec<Value> {
+        let mut __out: Vec<Value> = Vec::new();
         let pending = std::mem::take(&mut *self.pending_effects.lock().unwrap());
         for (index, deps) in pending {
             let changed = match &self.effect_deps[index] {
@@ -1161,6 +1285,7 @@ impl ${structName} {
                 }
             }
         }
+        __out
     }
     ${handlerMethods.join("\n")}
     ${localMethods.join("\n")}

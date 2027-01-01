@@ -315,7 +315,22 @@ async promise state machine, real regex with JS->Rust translation,
 module-init table, host bindings as one canonical registry
 (`convert/host.ts`: provided = real semantics, partial = named
 remainder, missing = named stub; icons carry real SVG path data
-extracted at conversion time). **Server** (`convert/server/`):
+extracted at conversion time). Async suspension (both workflows, one
+promise state machine in `aot/value.rs`): an async handler, effect,
+local function or closure body runs on its own thread; the caller is
+released at the first await with the pending promise (synchronous
+prefix exact, handshake gate), await blocks that thread until the
+host promise/thenable settles, and the body resumes with locals,
+captures and hook state preserved. setState from a resumed body marks
+the component dirty (`is_dirty`/`take_dirty`); dispatch returns the
+handler promise, `run_effects` returns effect promises, and
+`pending_async`/`wait_async` expose in-flight bodies per instance.
+Known deviations, named not silent: continuation scheduling is a
+thread wakeup, not a JS microtask queue (ordering against caller
+sync code after a settled await can differ); unhandled rejections
+are not reported; `await` in render/sync context cannot suspend and
+is the T1 loss `wf2/await-outside-async` (Suspense not modelled);
+async generators are `wf2/async-generator`. **Server** (`convert/server/`):
 procedure extraction (router walk, Zod -> JSON Schema with inexact
 parts named), registry data generation, axum/clap/MCP derivation.
 **Driver** (`convert/driver/`): scan, safety refusals (output inside
@@ -341,7 +356,7 @@ pre-type-scale-fix). Not verified: identical-to-React shell,
 whole components crate compile (OOM in 6 GB VM, chunk evidence only),
 clap dispatch against live server. Remaining top losses: style-value,
 dynamic-class, host-import (drizzle execution, sharp, motion
-playback, embeds), host-binding, wf2 async suspension.
+playback, embeds), host-binding.
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 

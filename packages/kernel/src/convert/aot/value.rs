@@ -53,8 +53,13 @@ impl std::fmt::Debug for Value {
 /// Promise state machine: pending -> fulfilled/rejected exactly once;
 /// waiters (then/catch/finally) run on settlement. Async functions run
 /// their body on a spawned thread and await blocks that thread on the
-/// condvar — real suspension of the async body, caller gets the pending
-/// promise immediately. Host promises settle from timer/host threads.
+/// condvar — real suspension of the async body, with every local and
+/// capture preserved on that thread's stack across the suspension.
+/// The caller is released exactly where JS would return the pending
+/// promise: after the synchronous prefix, at the first await (the
+/// AsyncGate handshake in spawn_async). Host promises settle from
+/// timer/host threads; the suspended body then resumes and its
+/// setState calls mark the component dirty for re-render.
 pub struct PromiseInner {
     state: Mutex<PromiseState>,
     cond: Condvar,
@@ -117,7 +122,7 @@ impl PromiseInner {
 }
 pub fn promise_resolved(v: Value) -> Value {
     let inner = PromiseInner::new();
-    inner.settle(Ok(v));
+    inner.settle(Ok(adopt_thenable(v)));
     Value::Promise(inner)
 }
 pub fn promise_rejected(v: Value) -> Value {
@@ -125,19 +130,208 @@ pub fn promise_rejected(v: Value) -> Value {
     inner.settle(Err(v));
     Value::Promise(inner)
 }
-/// Run an async function body on its own thread; await inside blocks
-/// that thread, never the caller.
-pub fn spawn_async<F: FnOnce() -> Value + Send + 'static>(f: F) -> Value {
+
+/// Thenable assimilation (JS PromiseResolve): a value with a callable
+/// `then` is adopted into a real promise whose resolve/reject are the
+/// callbacks handed to `then`; anything else passes through unchanged.
+/// The fetch host stub is a fake thenable that never calls back (no
+/// network in the host binding, named in HOST_LOG) — assimilating it
+/// would hang the awaiting body forever, so it passes through as-is.
+pub fn adopt_thenable(v: Value) -> Value {
+    match &v {
+        Value::Promise(_) => return v,
+        Value::Object(_) => {
+            if matches!(v.get("__promise"), Value::Bool(true)) {
+                // Legacy host promise cell {__state, __value}.
+                return match v.get("__state").to_string_js().as_str() {
+                    "fulfilled" => promise_resolved(v.get("__value")),
+                    "rejected" => promise_rejected(v.get("__value")),
+                    "pending" => {
+                        let inner = PromiseInner::new();
+                        let out = Value::Promise(inner.clone());
+                        std::thread::spawn(move || loop {
+                            match v.get("__state").to_string_js().as_str() {
+                                "fulfilled" => {
+                                    inner.settle(Ok(adopt_thenable(
+                                        v.get("__value"))));
+                                    break;
+                                }
+                                "rejected" => {
+                                    inner.settle(Err(v.get("__value")));
+                                    break;
+                                }
+                                _ => std::thread::sleep(
+                                    std::time::Duration::from_millis(1)),
+                            }
+                        });
+                        out
+                    }
+                    _ => v, // fetch stub: no __state, never calls back
+                };
+            }
+        }
+        _ => return v,
+    }
+    let then = v.get("then");
+    if !then.is_func() { return v; }
     let inner = PromiseInner::new();
     let out = Value::Promise(inner.clone());
+    let i1 = inner.clone();
+    let resolve = Value::func(move |a: &[Value]| {
+        i1.settle(Ok(adopt_thenable(arg(a, 0)))); Value::Undefined
+    });
+    let i2 = inner.clone();
+    let reject = Value::func(move |a: &[Value]| {
+        i2.settle(Err(arg(a, 0))); Value::Undefined
+    });
+    if let Err(_) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        then.call(&[resolve, reject]);
+    })) {
+        inner.settle(Err(take_thrown().unwrap_or(Value::Undefined)));
+    }
+    out
+}
+
+/// Synchronous-prefix gate: the caller of an async function waits on
+/// this until the body either completes or reaches its first await —
+/// exactly the point where JS returns the (pending) promise. Without
+/// it the body's sync prefix (setLoading(true), …) would race the
+/// caller's next render/dispatch.
+struct AsyncGate {
+    released: Mutex<bool>,
+    cond: Condvar,
+}
+impl AsyncGate {
+    fn new() -> Arc<AsyncGate> {
+        Arc::new(AsyncGate { released: Mutex::new(false), cond: Condvar::new() })
+    }
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.cond.notify_all();
+    }
+    fn wait_release(&self) {
+        let mut r = self.released.lock().unwrap();
+        while !*r { r = self.cond.wait(r).unwrap(); }
+    }
+}
+thread_local! {
+    /// Gate of the async body running on this thread, until its first
+    /// await releases the caller. Nested async calls get their own
+    /// gate on their own thread; the outer body is their caller.
+    static ASYNC_GATE: std::cell::RefCell<Option<Arc<AsyncGate>>> =
+        const { std::cell::RefCell::new(None) };
+}
+fn async_gate_release() {
+    ASYNC_GATE.with(|g| {
+        if let Some(gate) = g.borrow_mut().take() { gate.release(); }
+    });
+}
+
+/// Registry of in-flight async bodies, global and per component
+/// instance (owner = instance id). The app loop polls
+/// async_generation()/component dirty flags to re-render after a
+/// suspended body resumes and settles; tests wait with async_wait_*.
+struct AsyncRegistry {
+    pending: usize,
+    by_owner: std::collections::HashMap<u64, usize>,
+    generation: u64,
+}
+fn async_registry() -> &'static (Mutex<AsyncRegistry>, Condvar) {
+    static REG: std::sync::OnceLock<(Mutex<AsyncRegistry>, Condvar)> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| (Mutex::new(AsyncRegistry {
+        pending: 0, by_owner: std::collections::HashMap::new(),
+        generation: 0 }), Condvar::new()))
+}
+fn async_register(owner: Option<u64>, delta: i64) {
+    let (lock, cond) = async_registry();
+    let mut reg = lock.lock().unwrap();
+    if delta > 0 {
+        reg.pending += 1;
+        if let Some(o) = owner { *reg.by_owner.entry(o).or_insert(0) += 1; }
+    } else {
+        reg.pending = reg.pending.saturating_sub(1);
+        if let Some(o) = owner {
+            if let Some(n) = reg.by_owner.get_mut(&o) {
+                *n = n.saturating_sub(1);
+                if *n == 0 { reg.by_owner.remove(&o); }
+            }
+        }
+        reg.generation += 1;
+    }
+    cond.notify_all();
+}
+pub fn async_pending() -> usize {
+    async_registry().0.lock().unwrap().pending
+}
+pub fn async_pending_for(owner: u64) -> usize {
+    async_registry().0.lock().unwrap()
+        .by_owner.get(&owner).copied().unwrap_or(0)
+}
+pub fn async_generation() -> u64 {
+    async_registry().0.lock().unwrap().generation
+}
+fn async_wait(owner: Option<u64>, timeout_ms: u64) -> bool {
+    let (lock, cond) = async_registry();
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(timeout_ms);
+    let mut reg = lock.lock().unwrap();
+    loop {
+        let pending = match owner {
+            Some(o) => reg.by_owner.get(&o).copied().unwrap_or(0),
+            None => reg.pending,
+        };
+        if pending == 0 { return true; }
+        let now = std::time::Instant::now();
+        if now >= deadline { return false; }
+        let (guard, _) = cond.wait_timeout(reg, deadline - now).unwrap();
+        reg = guard;
+    }
+}
+pub fn async_wait_idle(timeout_ms: u64) -> bool {
+    async_wait(None, timeout_ms)
+}
+pub fn async_wait_for(owner: u64, timeout_ms: u64) -> bool {
+    async_wait(Some(owner), timeout_ms)
+}
+
+/// Run an async function body on its own thread; await inside blocks
+/// that thread (suspension), never the caller past the sync prefix.
+/// A throw anywhere in the body rejects the promise instead of
+/// propagating to the caller, as in JS.
+pub fn spawn_async<F: FnOnce() -> Value + Send + 'static>(f: F) -> Value {
+    spawn_async_inner(None, f)
+}
+/// spawn_async owned by a component instance, so the component can
+/// report/wait on its in-flight handlers and effects.
+pub fn spawn_async_for<F: FnOnce() -> Value + Send + 'static>(
+    owner: u64, f: F) -> Value {
+    spawn_async_inner(Some(owner), f)
+}
+fn spawn_async_inner<F: FnOnce() -> Value + Send + 'static>(
+    owner: Option<u64>, f: F) -> Value {
+    let inner = PromiseInner::new();
+    let out = Value::Promise(inner.clone());
+    let gate = AsyncGate::new();
+    let body_gate = gate.clone();
+    async_register(owner, 1);
     std::thread::spawn(move || {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-            Ok(v) => inner.settle(Ok(v)),
+        ASYNC_GATE.with(|g| *g.borrow_mut() = Some(body_gate.clone()));
+        let result = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(f));
+        // Completed (or threw) without awaiting: release the caller,
+        // which has been waiting out the synchronous prefix.
+        body_gate.release();
+        ASYNC_GATE.with(|g| *g.borrow_mut() = None);
+        match result {
+            Ok(v) => inner.settle(Ok(adopt_thenable(v))),
             Err(_) => inner.settle(Err(take_thrown()
                 .unwrap_or_else(|| Value::object(vec![
                     ("message".into(), Value::Str("thrown value".into()))])))),
         }
+        async_register(owner, -1);
     });
+    gate.wait_release();
     out
 }
 /// new Promise(executor): executor runs synchronously with resolve/reject.
@@ -146,7 +340,7 @@ pub fn promise_executor(executor: &Value) -> Value {
     let out = Value::Promise(inner.clone());
     let i1 = inner.clone();
     let resolve = Value::func(move |a: &[Value]| {
-        i1.settle(Ok(arg(a, 0))); Value::Undefined
+        i1.settle(Ok(adopt_thenable(arg(a, 0)))); Value::Undefined
     });
     let i2 = inner.clone();
     let reject = Value::func(move |a: &[Value]| {
@@ -610,18 +804,34 @@ pub fn construct(f: &Value, args: &[Value]) -> Value {
     if f.marker().as_deref() == Some("Date") {
         return host_construct("Date", args);
     }
+    // new Promise(executor): a real promise on the one state machine,
+    // so await/then suspend and resume on settlement.
+    if f.marker().as_deref() == Some("Promise") {
+        return promise_executor(&arg(args, 0));
+    }
     let r = f.call(args);
     match r { Value::Object(_) | Value::Array(_) | Value::Func(_) | Value::FuncMut(_) | Value::Node(_) => r, _ => Value::object(vec![]) }
 }
 /// await: suspends the current (async-body) thread until settlement;
 /// rejection throws the reason (catchable by emitted try/catch).
 pub fn await_value(v: Value) -> Value {
-    match v {
-        Value::Promise(p) => match p.wait() {
-            Ok(v) => v,
-            Err(reason) => throw_value(reason),
-        },
-        other => other,
+    match adopt_thenable(v) {
+        Value::Promise(p) => {
+            // First await: the synchronous prefix is over, release the
+            // caller with the pending promise, then suspend this body
+            // thread until settlement (even if already settled, JS
+            // yields here; the caller resumes concurrently).
+            async_gate_release();
+            match p.wait() {
+                Ok(v) => v,
+                Err(reason) => throw_value(reason),
+            }
+        }
+        other => {
+            // Awaiting a non-thenable still yields in JS.
+            async_gate_release();
+            other
+        }
     }
 }
 pub fn promise_then(p: &Arc<PromiseInner>, on_ok: Value, on_err: Value) -> Value {
@@ -638,7 +848,7 @@ pub fn promise_then(p: &Arc<PromiseInner>, on_ok: Value, on_err: Value) -> Value
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 h.call(&[arg])
             })) {
-                Ok(v) => inner.settle(Ok(v)),
+                Ok(v) => inner.settle(Ok(adopt_thenable(v))),
                 Err(_) => inner.settle(Err(take_thrown()
                     .unwrap_or(Value::Undefined))),
             }
@@ -768,8 +978,24 @@ pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
                 let inner = PromiseInner::new();
                 let out = Value::Promise(inner.clone());
                 p.on_settle(move |result| {
-                    if f.is_func() { f.call(&[]); }
-                    inner.settle(result);
+                    // finally: wait for a promise returned by the
+                    // callback; its rejection replaces the result.
+                    if f.is_func() {
+                        match std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| f.call(&[]))) {
+                            Ok(v) => match adopt_thenable(v) {
+                                Value::Promise(p) => match p.wait() {
+                                    Ok(_) => inner.settle(result),
+                                    Err(reason) => inner.settle(Err(reason)),
+                                },
+                                _ => inner.settle(result),
+                            },
+                            Err(_) => inner.settle(Err(take_thrown()
+                                .unwrap_or(Value::Undefined))),
+                        }
+                    } else {
+                        inner.settle(result);
+                    }
                 });
                 return out;
             }
@@ -2312,6 +2538,9 @@ pub fn __rt_new(callee: &Value, args: &[Value]) -> Value {
     match callee {
         Value::Host(name) => host_construct(name, args),
         Value::Func(_) => construct(callee, args),
+        // Marker globals (Promise/Date/…) construct through construct().
+        Value::Object(_) if callee.marker().is_some() =>
+            construct(callee, args),
         _ => Value::Undefined,
     }
 }
@@ -2505,24 +2734,17 @@ pub fn host_construct_obj(name: &str, args: &[Value]) -> Option<Value> {
                 ("name".into(), Value::str(name)), ("stack".into(), Value::str(&format!("{}: {}", name, msg)))])
         }
         "Promise" => {
-            // Executor runs synchronously; resolve value captured.
-            let cell = Value::object(vec![("__promise".into(), Value::Bool(true)),
-                ("__state".into(), Value::str("pending")), ("__value".into(), Value::Undefined)]);
+            // Real promise on the one state machine: executor runs
+            // synchronously, settlement wakes await/then waiters.
             if is_callable(&a0) {
-                let c1 = cell.clone(); let c2 = cell.clone();
-                let resolve = Value::func(move |a: &[Value]| {
-                    c1.set("__state".into(), Value::str("fulfilled"));
-                    c1.set("__value".into(), a.get(0).cloned().unwrap_or(Value::Undefined));
-                    Value::Undefined
-                });
-                let reject = Value::func(move |a: &[Value]| {
-                    c2.set("__state".into(), Value::str("rejected"));
-                    c2.set("__value".into(), a.get(0).cloned().unwrap_or(Value::Undefined));
-                    Value::Undefined
-                });
-                a0.call(&[resolve, reject]);
+                promise_executor(&a0)
+            } else {
+                promise_rejected(Value::object(vec![
+                    ("name".into(), Value::str("TypeError")),
+                    ("message".into(), Value::str(
+                        "Promise executor is not a function")),
+                ]))
             }
-            cell
         }
         "URL" => url_object(&a0.to_string_js(),
             args.get(1).map(|v| v.to_string_js())),
@@ -6478,13 +6700,18 @@ pub fn __rt_instanceof(v: &Value, name: &str) -> Value {
     instanceof_named(v, name)
 }
 pub fn __rt_promise_resolved(v: Value) -> Value {
-    match v { Value::Promise(_) => v, _ => promise_resolved(v) }
+    promise_resolved(v)
 }
-/// Component await is non-blocking (named wf2/await loss): settled
-/// unwraps, rejected throws, pending yields Undefined rather than
-/// blocking the render thread. Workflow 1 await_value suspends.
+/// Component await inside an async handler/effect/local/closure:
+/// real suspension of that async body (await_value). The emitter only
+/// spells await this way in an async context; render/sync contexts
+/// use __rt_await_nonblocking with a named wf2/await-outside-async
+/// loss, since render cannot suspend (no Suspense model yet).
 pub fn __rt_await(v: Value) -> Value {
-    match v {
+    await_value(v)
+}
+pub fn __rt_await_nonblocking(v: Value) -> Value {
+    match adopt_thenable(v) {
         Value::Promise(p) => match p.peek() {
             Some(Ok(v)) => v,
             Some(Err(reason)) => throw_value(reason),

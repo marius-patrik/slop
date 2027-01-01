@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { execSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { convertSource } from "../../packages/kernel/src/convert/frontend/project";
 import { emitComponent } from "../../packages/kernel/src/convert/aot-components/component";
-import { lossSummary } from "../../packages/kernel/src/convert/aot-components/emit";
+import { emitCrate, lossSummary } from "../../packages/kernel/src/convert/aot-components/emit";
 
 function emit(src: string, name: string) {
   const r = convertSource("test.tsx", src);
@@ -247,4 +251,182 @@ describe("param shadowing local fn (integrate2 chunk 6)", () => {
     expect(out.code.slice(Math.max(0, ticksAt - 600), ticksAt))
       .not.toContain("let mut v_to = v_to.clone()");
   });
+});
+
+describe("wf2 async suspension (handlers/effects/locals/closures)", () => {
+  const src = `
+    import { useEffect, useState } from "react";
+    export function Panel({ save }: any) {
+      const delay = (ms: number, v: string): Promise<string> =>
+        new Promise((resolve) => setTimeout(() => resolve(v), ms));
+      const [status, setStatus] = useState("idle");
+      const [log, setLog] = useState("none");
+      const load = async () => {
+        setStatus("loading");
+        const v = await delay(25, "done");
+        setStatus(v);
+        return v;
+      };
+      useEffect(() => {
+        (async () => { const v = await delay(10, "effect"); setLog(v); })();
+      }, []);
+      return <div><span>{status}:{log}</span>
+        <button onClick={async () => {
+          const v = await load();
+          const s = await save();
+          setLog("clicked:" + v + ":" + s);
+        }}>go</button>
+        <button onClick={async () => {
+          try {
+            await Promise.reject(new Error("nope"));
+            setStatus("unreachable");
+          } catch (e: any) { setStatus("caught:" + e.message); }
+        }}>fail</button>
+        <button onClick={async () => {
+          await delay(5, "x");
+          throw new Error("boom");
+        }}>throw</button>
+      </div>;
+    }`;
+
+  test("no wf2/async-fn or wf2/await losses; spawn + suspend emitted", () => {
+    const out = emit(src, "Panel");
+    const constructs = out.losses.map((l) => l.construct);
+    expect(constructs).not.toContain("wf2/async-fn");
+    expect(constructs).not.toContain("wf2/await");
+    expect(constructs).not.toContain("wf2/await-outside-async");
+    expect(out.code).toContain("spawn_async_for(self.instance_id");
+    expect(out.code).toContain("__rt_await(");
+    expect(out.code).not.toContain("__rt_await_nonblocking");
+    expect(out.code).toContain("pub fn wait_async");
+  });
+
+  test("await in render is the named remaining loss", () => {
+    const out = emit(`
+      export async function Page({ load }: any) {
+        const v = await load();
+        return <div>{v}</div>;
+      }`, "Page");
+    expect(out.losses.some((l) =>
+      l.construct === "wf2/await-outside-async")).toBe(true);
+    expect(out.code).toContain("__rt_await_nonblocking");
+  });
+
+  test("differential vs TS semantics: suspend/resume/dirty/re-render",
+    async () => {
+      // Expected checkpoint sequence from real JS async semantics:
+      // sync prefix runs before the caller continues, continuations
+      // run after the host promise settles, state is preserved.
+      const delay = (ms: number, v: string) =>
+        new Promise<string>((r) => setTimeout(() => r(v), ms));
+      const save = () => ({ then(res: (v: string) => void) {
+        setTimeout(() => res("saved"), 5); } });
+      let status = "idle", log = "none";
+      const seq = [`${status}:${log}`];
+      await (async () => { log = await delay(10, "effect"); })();
+      seq.push(`${status}:${log}`);
+      const load = async () => {
+        status = "loading";
+        const v = await delay(25, "done");
+        status = v;
+        return v;
+      };
+      const clicked = (async () => {
+        const v = await load();
+        const s = await save();
+        log = "clicked:" + v + ":" + s;
+      })();
+      seq.push(`${status}:${log}`); // sync prefix: loading
+      await clicked;
+      seq.push(`${status}:${log}`);
+      try {
+        await Promise.reject(new Error("nope"));
+        status = "unreachable";
+      } catch (e: any) { status = "caught:" + e.message; }
+      seq.push(`${status}:${log}`);
+      const expected = seq.join("|");
+
+      const r = convertSource("src/Panel.tsx", src);
+      const out = mkdtempSync(join(homedir(),
+        "workspace/tmp-work/wf2-async-out-"));
+      const result = emitCrate([r.module], r.components, {
+        outDir: out,
+        crateName: "wf2-async-proof",
+        surfaceNodePath: join(import.meta.dir, "..", "..",
+          "packages/surfaces/crates/surface-node"),
+        mainRs: `
+use wf2_async_proof::components::src::panel::Panel;
+use wf2_async_proof::support::*;
+fn text(node: &Node, out: &mut String) {
+    if let Some(t) = &node.text { out.push_str(t); }
+    for c in &node.children { text(c, out); }
+}
+fn shown(panel: &mut Panel) -> String {
+    let mut s = String::new();
+    text(&panel.render(), &mut s);
+    s.trim_end_matches("gofailthrow").to_string()
+}
+fn main() {
+    // Host thenable: settles from another thread, like a host promise.
+    let save = Value::func(|_a: &[Value]| {
+        let inner = Value::object(vec![]);
+        inner.set("then", Value::func(|a: &[Value]| {
+            let resolve = a.get(0).cloned().unwrap_or(Value::Undefined);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                resolve.call(&[Value::s("saved")]);
+            });
+            Value::Undefined
+        }));
+        inner
+    });
+    let mut panel = Panel::new(Value::obj(vec![("save", save)]));
+    let mut seq = vec![shown(&mut panel)];
+    panel.run_effects();
+    assert!(async_wait_idle(5000), "effect async body settles");
+    assert!(panel.is_dirty(), "setState after await marks dirty");
+    seq.push(shown(&mut panel));
+    let ids = panel.handler_ids();
+    // >= 3, not == 3: emitJsx currently emits children twice
+    // (childVec + childValues), re-registering subtree handlers as
+    // unreferenced duplicates after the node-referenced ids[0..3].
+    // Pre-existing on main, named here rather than silently absorbed.
+    assert!(ids.len() >= 3, "three node-referenced handlers");
+    let p = panel.dispatch(ids[0], Value::Undefined);
+    assert!(panel.pending_async() >= 1, "handler suspended, not done");
+    assert!(panel.is_dirty(), "sync prefix setState marks dirty");
+    seq.push(shown(&mut panel)); // loading:effect, before settlement
+    assert!(panel.wait_async(5000), "handler resumes and settles");
+    assert_eq!(panel.pending_async(), 0);
+    assert!(panel.is_dirty(), "resumed setState marks dirty");
+    let _ = await_value(p);
+    seq.push(shown(&mut panel));
+    let p2 = panel.dispatch(ids[1], Value::Undefined);
+    assert!(panel.wait_async(5000));
+    let _ = await_value(p2);
+    seq.push(shown(&mut panel));
+    // Uncaught throw after await rejects the dispatch promise.
+    let p3 = panel.dispatch(ids[2], Value::Undefined);
+    assert!(panel.wait_async(5000));
+    let thrown = std::panic::catch_unwind(
+        std::panic::AssertUnwindSafe(|| await_value(p3)));
+    assert!(thrown.is_err(), "rejected promise throws on await");
+    assert_eq!(__rt_take_thrown().get("message").to_string_js(), "boom");
+    println!("seq={}", seq.join("|"));
+    println!("async suspension ok");
+}
+`,
+      });
+      expect(result.losses.filter((l) =>
+        l.construct === "wf2/async-fn" || l.construct === "wf2/await"))
+        .toEqual([]);
+      const run = execSync(
+        `${process.env.HOME}/.cargo/bin/cargo run --offline`, {
+          cwd: out, encoding: "utf8", timeout: 300_000,
+          env: { ...process.env, CARGO_BUILD_JOBS: "2",
+            CARGO_TARGET_DIR: join(homedir(), "workspace/tmp-work/wf2-async-target") },
+        });
+      expect(run).toContain(`seq=${expected}`);
+      expect(run).toContain("async suspension ok");
+    }, 320_000);
 });
