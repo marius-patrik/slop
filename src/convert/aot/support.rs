@@ -202,19 +202,19 @@ pub fn host_log() -> Vec<String> {
 }
 
 // JS operator semantics over Value.
-pub fn v_add(a: &Value, b: &Value) -> Value {
+pub fn __rt_add(a: &Value, b: &Value) -> Value {
     if matches!(a, Value::Str(_)) || matches!(b, Value::Str(_)) {
         Value::Str(format!("{}{}", a.to_js_string(), b.to_js_string()))
     } else {
         Value::Num(a.to_num() + b.to_num())
     }
 }
-pub fn v_sub(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() - b.to_num()) }
-pub fn v_mul(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() * b.to_num()) }
-pub fn v_div(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() / b.to_num()) }
-pub fn v_mod(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() % b.to_num()) }
-pub fn v_pow(a: &Value, b: &Value) -> Value { Value::Num(a.to_num().powf(b.to_num())) }
-pub fn v_eq(a: &Value, b: &Value) -> Value {
+pub fn __rt_sub(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() - b.to_num()) }
+pub fn __rt_mul(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() * b.to_num()) }
+pub fn __rt_div(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() / b.to_num()) }
+pub fn __rt_mod(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() % b.to_num()) }
+pub fn __rt_pow(a: &Value, b: &Value) -> Value { Value::Num(a.to_num().powf(b.to_num())) }
+pub fn __rt_eq(a: &Value, b: &Value) -> Value {
     Value::Bool(match (a, b) {
         (Value::Null | Value::Undefined, Value::Null | Value::Undefined) => true,
         (Value::Str(x), Value::Str(y)) => x == y,
@@ -224,18 +224,18 @@ pub fn v_eq(a: &Value, b: &Value) -> Value {
             && std::mem::discriminant(a) == std::mem::discriminant(b),
     })
 }
-pub fn v_lt(a: &Value, b: &Value) -> Value {
+pub fn __rt_lt(a: &Value, b: &Value) -> Value {
     Value::Bool(match (a, b) {
         (Value::Str(x), Value::Str(y)) => x < y,
         _ => a.to_num() < b.to_num(),
     })
 }
-pub fn v_le(a: &Value, b: &Value) -> Value {
-    Value::Bool(v_lt(a, b).truthy() || v_eq(a, b).truthy())
+pub fn __rt_le(a: &Value, b: &Value) -> Value {
+    Value::Bool(__rt_lt(a, b).truthy() || __rt_eq(a, b).truthy())
 }
-pub fn v_gt(a: &Value, b: &Value) -> Value { v_lt(b, a) }
-pub fn v_ge(a: &Value, b: &Value) -> Value { v_le(b, a) }
-pub fn v_typeof(a: &Value) -> Value {
+pub fn __rt_gt(a: &Value, b: &Value) -> Value { __rt_lt(b, a) }
+pub fn __rt_ge(a: &Value, b: &Value) -> Value { __rt_le(b, a) }
+pub fn __rt_typeof(a: &Value) -> Value {
     Value::s(match a {
         Value::Undefined => "undefined",
         Value::Bool(_) => "boolean",
@@ -250,7 +250,7 @@ pub fn v_typeof(a: &Value) -> Value {
 /// the common array/string/object methods; unknown methods on host objects
 /// route to host_call; anything else is Undefined (named at emission when
 /// the method is statically known to be outside this set).
-pub fn v_method(recv: &Value, name: &str, args: &[Value]) -> Value {
+pub fn __rt_method(recv: &Value, name: &str, args: &[Value]) -> Value {
     match recv {
         Value::Array(a) => {
             let items = a.borrow().clone();
@@ -288,9 +288,9 @@ pub fn v_method(recv: &Value, name: &str, args: &[Value]) -> Value {
                     acc
                 }
                 "includes" => Value::Bool(items.iter()
-                    .any(|v| v_eq(v, &args[0]).truthy())),
+                    .any(|v| __rt_eq(v, &args[0]).truthy())),
                 "indexOf" => Value::Num(items.iter()
-                    .position(|v| v_eq(v, &args[0]).truthy())
+                    .position(|v| __rt_eq(v, &args[0]).truthy())
                     .map(|i| i as f64).unwrap_or(-1.0)),
                 "join" => Value::Str(items.iter().map(|v| v.to_js_string())
                     .collect::<Vec<_>>()
@@ -328,8 +328,8 @@ pub fn v_method(recv: &Value, name: &str, args: &[Value]) -> Value {
                     Value::arr(out)
                 }
                 "flatMap" => {
-                    let mapped = v_method(recv, "map", args);
-                    v_method(&mapped, "flat", &[])
+                    let mapped = __rt_method(recv, "map", args);
+                    __rt_method(&mapped, "flat", &[])
                 }
                 "sort" => {
                     let mut out = items.clone();
@@ -422,7 +422,7 @@ pub fn v_method(recv: &Value, name: &str, args: &[Value]) -> Value {
 }
 
 /// Globals the emitter resolves to support functions.
-pub fn v_global(name: &str) -> Value {
+pub fn __rt_global(name: &str) -> Value {
     match name {
         "undefined" => Value::Undefined,
         "NaN" => Value::Num(f64::NAN),
@@ -430,7 +430,7 @@ pub fn v_global(name: &str) -> Value {
         _ => host(name),
     }
 }
-pub fn v_new(callee: &Value, args: &[Value]) -> Value {
+pub fn __rt_new(callee: &Value, args: &[Value]) -> Value {
     // Date/Map/Set/Error/RegExp and host constructors: represented as host
     // objects with the constructor name; method calls route to host_call.
     // Named as a loss at emission time when statically known.

@@ -28,6 +28,13 @@ export class EmitCtx {
   line = 1;
   returnKind: "value" | "node" = "value";
   inMethod = false;
+  /** Rust ident of the handler-capture store in scope, if any. */
+  captureStore: string | null = null;
+  /** Label of enclosing switch block; `break` targets it. */
+  breakLabel: string | null = null;
+  /** Labeled body block of a `for`; `continue` breaks it so step runs. */
+  continueLabel: string | null = null;
+  inLoop = false;
   constructor(public hooks: EmitHooks = {}) {}
   child(): EmitCtx {
     const c = new EmitCtx(this.hooks);
@@ -35,6 +42,10 @@ export class EmitCtx {
     c.losses = this.losses;
     c.file = this.file; c.line = this.line; c.returnKind = this.returnKind;
     c.inMethod = this.inMethod;
+    c.captureStore = this.captureStore;
+    c.breakLabel = this.breakLabel;
+    c.continueLabel = this.continueLabel;
+    c.inLoop = this.inLoop;
     return c;
   }
   loss(tier: "T1" | "T2", construct: string, message: string) {
@@ -89,6 +100,30 @@ export function patternNames(p: Pattern, out = new Set<string>()): Set<string> {
   return out;
 }
 
+/** All names declared anywhere inside a node (params, var/fn/class/enum
+ * declarations). Used so closure capture never clones a name the closure
+ * itself declares (E0425 `let mut v_y = v_y.clone()`). */
+export function declaredNames(e: unknown, out = new Set<string>()): Set<string> {
+  if (!e || typeof e !== "object") return out;
+  const o = e as Record<string, unknown>;
+  if (o.k === "fn")
+    for (const p of (o.params as { pattern: Pattern }[]) ?? [])
+      patternNames(p.pattern, out);
+  if (o.k === "var")
+    for (const d of (o.decls as { pattern: Pattern }[]) ?? [])
+      patternNames(d.pattern, out);
+  if ((o.k === "fnDecl" || o.k === "classDecl" || o.k === "enum" ||
+       o.k === "namespace") && typeof o.name === "string")
+    out.add(o.name);
+  for (const v of Object.values(o)) {
+    if (Array.isArray(v)) v.forEach((x) => declaredNames(x, out));
+    else declaredNames(v, out);
+  }
+  return out;
+}
+
+let switchSeq = 0;
+
 /** Emit `let` bindings destructuring a Value expression into pattern names. */
 export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
     declare = true): string {
@@ -121,7 +156,7 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
         if (pat.rest) {
           ctx.env.add(pat.rest);
           lines.push(`let mut ${rustIdent(pat.rest)} = ` +
-            `v_method(&${src}, "slice", &[Value::Num(${pat.items.length}.0)]);`);
+            `__rt_method(&${src}, "slice", &[Value::Num(${pat.items.length}.0)]);`);
         }
         break;
       case "default":
@@ -176,7 +211,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       if (ctx.env.has(e.name)) return `${rustIdent(e.name)}.clone()`;
       const r = ctx.hooks.resolveName?.(e.name, ctx);
       if (r) return r;
-      return `v_global(${rustStr(e.name)})`;
+      return `__rt_global(${rustStr(e.name)})`;
     }
     case "this":
       ctx.loss("T1", "wf2/this", "`this` outside class method lowered to Undefined");
@@ -197,7 +232,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       }
       // method call: recv.name(args) keeps receiver semantics
       if (e.callee.k === "member") {
-        return `v_method(&${emitExpr(e.callee.object, ctx)}, ` +
+        return `__rt_method(&${emitExpr(e.callee.object, ctx)}, ` +
           `${rustStr(e.callee.name)}, &[${emitArgs(e.args, ctx)}])`;
       }
       return `${emitExpr(e.callee, ctx)}.call(&[${emitArgs(e.args, ctx)}])`;
@@ -207,7 +242,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
           "Promise", "URL", "URLSearchParams"].includes(e.callee.name))
         ctx.loss("T1", "wf2/host-constructor",
           `new ${e.callee.name}() is a host object; methods route to host bindings`);
-      return `v_new(&${emitExpr(e.callee, ctx)}, &[${emitArgs(e.args, ctx)}])`;
+      return `__rt_new(&${emitExpr(e.callee, ctx)}, &[${emitArgs(e.args, ctx)}])`;
     }
     case "hook": {
       // Hook in expression position (not intercepted as a declaration):
@@ -221,18 +256,18 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "binary": {
       const l = emitExpr(e.left, ctx), r = emitExpr(e.right, ctx);
       switch (e.op) {
-        case "+": return `v_add(&${l}, &${r})`;
-        case "-": return `v_sub(&${l}, &${r})`;
-        case "*": return `v_mul(&${l}, &${r})`;
-        case "/": return `v_div(&${l}, &${r})`;
-        case "%": return `v_mod(&${l}, &${r})`;
-        case "**": return `v_pow(&${l}, &${r})`;
-        case "===": case "==": return `v_eq(&${l}, &${r})`;
-        case "!==": case "!=": return `Value::Bool(!v_eq(&${l}, &${r}).truthy())`;
-        case "<": return `v_lt(&${l}, &${r})`;
-        case "<=": return `v_le(&${l}, &${r})`;
-        case ">": return `v_gt(&${l}, &${r})`;
-        case ">=": return `v_ge(&${l}, &${r})`;
+        case "+": return `__rt_add(&${l}, &${r})`;
+        case "-": return `__rt_sub(&${l}, &${r})`;
+        case "*": return `__rt_mul(&${l}, &${r})`;
+        case "/": return `__rt_div(&${l}, &${r})`;
+        case "%": return `__rt_mod(&${l}, &${r})`;
+        case "**": return `__rt_pow(&${l}, &${r})`;
+        case "===": case "==": return `__rt_eq(&${l}, &${r})`;
+        case "!==": case "!=": return `Value::Bool(!__rt_eq(&${l}, &${r}).truthy())`;
+        case "<": return `__rt_lt(&${l}, &${r})`;
+        case "<=": return `__rt_le(&${l}, &${r})`;
+        case ">": return `__rt_gt(&${l}, &${r})`;
+        case ">=": return `__rt_ge(&${l}, &${r})`;
         case "&&": return `{ let __l = ${l}; if __l.truthy() { ${r} } else { __l } }`;
         case "||": return `{ let __l = ${l}; if __l.truthy() { __l } else { ${r} } }`;
         case "??": return `{ let __l = ${l}; if __l.is_nullish() { ${r} } else { __l } }`;
@@ -257,7 +292,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         case "-": return `Value::Num(-${x}.to_num())`;
         case "+": return `Value::Num(${x}.to_num())`;
         case "~": return `Value::Num((!(${x}.to_num() as i64)) as f64)`;
-        case "typeof": return `v_typeof(&${x})`;
+        case "typeof": return `__rt_typeof(&${x})`;
         case "void": return `{ let _ = ${x}; Value::Undefined }`;
         case "delete":
           ctx.loss("T1", "wf2/delete", "delete lowered to true without removal");
@@ -338,6 +373,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "fn": {
       const inner = ctx.child();
       inner.returnKind = "value";
+      inner.breakLabel = null; inner.continueLabel = null; inner.inLoop = false;
       const paramBinds: string[] = [];
       e.params.forEach((p, i) => {
         paramBinds.push(emitPatternBind(p.pattern,
@@ -350,11 +386,16 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const free = new Set<string>();
       freeNames(e.body, new Set(), free);
       freeNames(e.exprBody, new Set(), free);
-      const caps = [...free].filter((n) => ctx.env.has(n) && !inner.env.has(n)
-        || (ctx.env.has(n) && ![...e.params].some((p) =>
-          patternNames(p.pattern).has(n))));
+      const declared = declaredNames(e.body);
+      declaredNames(e.exprBody, declared);
+      for (const p of e.params) patternNames(p.pattern, declared);
+      const caps = [...free].filter((n) =>
+        ctx.env.has(n) && !declared.has(n));
       const capLines = [...new Set(caps)]
-        .map((n) => `let mut ${rustIdent(n)} = ${rustIdent(n)}.clone();`).join("\n");
+        .map((n) => `let mut ${rustIdent(n)} = ${rustIdent(n)}.clone();`)
+        .concat(ctx.captureStore
+          ? [`let mut ${ctx.captureStore} = ${ctx.captureStore}.clone();`]
+          : []).join("\n");
       if (e.async) ctx.loss("T1", "wf2/async-fn",
         "async function emitted as synchronous Rust closure; await is identity");
       // Closures assigning to captured locals need FnMut.
@@ -454,22 +495,37 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       return `if ${emitExpr(s.cond, ctx)}.truthy() { ${emitStmts(s.then, ctx.child())} }` +
         (s.else ? ` else { ${emitStmts(s.else, ctx.child())} }` : "");
     case "block": return `{ ${emitStmts(s.body, ctx.child())} }`;
-    case "while":
-      return `while ${emitExpr(s.cond, ctx)}.truthy() { ${emitStmts(s.body, ctx.child())} }`;
-    case "doWhile":
-      return `loop { ${emitStmts(s.body, ctx.child())} ` +
+    case "while": {
+      const inner = ctx.child();
+      const label = `__loop${switchSeq++}`;
+      inner.breakLabel = label; inner.continueLabel = null; inner.inLoop = true;
+      return `'${label}: while ${emitExpr(s.cond, ctx)}.truthy() { ${emitStmts(s.body, inner)} }`;
+    }
+    case "doWhile": {
+      const inner = ctx.child();
+      const label = `__loop${switchSeq++}`;
+      inner.breakLabel = label; inner.continueLabel = null; inner.inLoop = true;
+      return `'${label}: loop { ${emitStmts(s.body, inner)} ` +
         `if !${emitExpr(s.cond, ctx)}.truthy() { break; } }`;
+    }
     case "for": {
       const init = !s.init ? ""
         : "k" in s.init && (s.init as Stmt).k === "var"
           ? emitStmt(s.init as Stmt, ctx)
           : `let _ = ${emitExpr(s.init as Expr, ctx)};`;
-      return `{ ${init} while ${s.cond ? `${emitExpr(s.cond, ctx)}.truthy()` : "true"} { ` +
-        `${emitStmts(s.body, ctx.child())} ` +
+      // Body in a labeled block so `continue` still runs the step.
+      const label = `__for${switchSeq++}`;
+      const loopLabel = `__loop${switchSeq++}`;
+      const inner = ctx.child();
+      inner.breakLabel = loopLabel; inner.continueLabel = label; inner.inLoop = true;
+      return `{ ${init} '${loopLabel}: while ${s.cond ? `${emitExpr(s.cond, ctx)}.truthy()` : "true"} { ` +
+        `'${label}: { ${emitStmts(s.body, inner)} } ` +
         `${s.step ? `let _ = ${emitExpr(s.step, ctx)};` : ""} } }`;
     }
     case "forOf": case "forIn": {
       const inner = ctx.child();
+      const loopLabel = `__loop${switchSeq++}`;
+      inner.breakLabel = loopLabel; inner.continueLabel = null; inner.inLoop = true;
       const left = s.left as Stmt;
       let bind: string;
       if (left && typeof left === "object" && "k" in left && left.k === "var") {
@@ -478,25 +534,27 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
         bind = emitPatternBind(left as Pattern, "__item.clone()", inner, false);
       } else bind = "";
       const iter = s.k === "forOf"
-        ? `v_method(&${emitExpr(s.right, ctx)}, "slice", &[])`
+        ? `__rt_method(&${emitExpr(s.right, ctx)}, "slice", &[])`
         : `host("Object").call(&[Value::s("keys"), ${emitExpr(s.right, ctx)}])`;
       if (s.k === "forIn")
         ctx.loss("T1", "wf2/for-in", "for-in keys via host Object.keys");
       return `if let Value::Array(__a) = ${iter} { ` +
-        `for __item in __a.borrow().clone() { ${bind} ${emitStmts(s.body, inner)} } }`;
+        `'${loopLabel}: for __item in __a.borrow().clone() { ${bind} ${emitStmts(s.body, inner)} } }`;
     }
     case "switch": {
       ctx.loss("T1", "wf2/switch", "switch lowered to if-chain without fallthrough");
       const disc = emitExpr(s.disc, ctx);
-      let out = `{ let __disc = ${disc}; `;
+      const label = `__switch${switchSeq++}`;
+      const inner = ctx.child(); inner.breakLabel = label;
+      let out = `'${label}: { let __disc = ${disc}; `;
       let first = true;
       for (const c of s.cases) {
         if (c.test) {
-          out += `${first ? "if" : "else if"} v_eq(&__disc, &${emitExpr(c.test, ctx)}).truthy() ` +
-            `{ ${emitStmts(c.body.filter((x) => x.k !== "break"), ctx.child())} } `;
+          out += `${first ? "if" : "else if"} __rt_eq(&__disc, &${emitExpr(c.test, ctx)}).truthy() ` +
+            `{ ${emitStmts(c.body, inner.child())} } `;
           first = false;
         } else {
-          out += `${first ? "" : "else "}{ ${emitStmts(c.body.filter((x) => x.k !== "break"), ctx.child())} }`;
+          out += `${first ? "" : "else "}{ ${emitStmts(c.body, inner.child())} }`;
         }
       }
       return out + "}";
@@ -509,8 +567,17 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
     case "throw":
       ctx.loss("T1", "wf2/throw", "throw lowered to panic");
       return `panic!("throw: {}", ${emitExpr(s.value, ctx)}.to_js_string());`;
-    case "break": return "break;";
-    case "continue": return "continue;";
+    case "break":
+      if (ctx.breakLabel) return `break '${ctx.breakLabel};`;
+      ctx.loss("T1", "wf2/break-outside-loop",
+        "break outside loop/switch dropped");
+      return "";
+    case "continue":
+      if (ctx.continueLabel) return `break '${ctx.continueLabel};`;
+      if (ctx.inLoop) return "continue;";
+      ctx.loss("T1", "wf2/continue-outside-loop",
+        "continue outside loop dropped");
+      return "";
     case "label":
       ctx.loss("T1", "wf2/label", `label ${s.name} dropped`);
       return emitStmts(s.body, ctx);

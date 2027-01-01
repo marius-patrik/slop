@@ -5,8 +5,8 @@
 // components, wf1 function calls by module path.
 import type { ComponentIndex, Expr, Loss, Module, Pattern } from "../ir";
 import {
-  EmitCtx, emitExpr, emitPatternBind, emitStmts, freeNames, pascal, patternNames,
-  rustIdent, rustStr, snake,
+  EmitCtx, declaredNames, emitExpr, emitPatternBind, emitStmts, freeNames,
+  pascal, patternNames, rustIdent, rustStr, snake,
 } from "../aot/expr";
 import { THEME_DARK } from "./theme";
 
@@ -26,7 +26,17 @@ export const moduleFile = (file: string) => file
   .split("/").map((p) => snake(p) || "x").join("/") + ".rs";
 
 type HandlerDef = { id: string; fn: Expr; captured: string[] };
-type EffectDef = { index: number; fn: Expr; deps?: Expr; layout: boolean };
+type EffectDef = { index: number; fn: Expr; deps?: Expr; layout: boolean;
+  captured: string[] };
+
+/** Component struct names that would shadow support::* / std types used
+ * in emitted code (Box, Value, Node, ...). Renamed consistently at the
+ * definition and at child-component instantiation sites. */
+const STRUCT_COLLISIONS = new Set(["Box", "Value", "Node", "Kind", "Style",
+  "Color", "Length", "Edges", "Handler", "Rc", "RefCell", "Vec", "String",
+  "Option", "Result", "Some", "None", "Ok", "Err"]);
+export const structNameFor = (name: string) =>
+  STRUCT_COLLISIONS.has(name) ? `${name}Component` : name;
 
 const KIND_MAP: Record<string, string> = {
   button: "Button", input: "Input", select: "Select", textarea: "Input",
@@ -55,8 +65,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
   const wf1Refs: Wf1Ref[] = [];
-  const structName = pascal(comp.name === "default"
-    ? mod.id.split("/").pop()!.replace(/\..*$/, "") : comp.name);
+  const structName = structNameFor(pascal(comp.name === "default"
+    ? mod.id.split("/").pop()!.replace(/\..*$/, "") : comp.name));
   if (!fn || fn.k !== "fn") {
     losses.push({ tier: "T2", construct: "wf2/component-not-found",
       file: mod.id, line: comp.line, message: `component ${comp.name} body not found` });
@@ -81,15 +91,66 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       if (d.pattern.k === "name" && d.init?.k === "fn")
         localFns.set(d.pattern.name, d.init);
   }
-  const callName = (name: string, argsRust: string, c: EmitCtx) =>
-    c.inMethod && localFns.has(name)
-      ? `self.local_${snake(name)}(&[${argsRust}])` : null;
+  const propsPattern = fn.params[0]?.pattern;
+  const propsNames = propsPattern ? patternNames(propsPattern) : new Set<string>();
   const effects: EffectDef[] = [];
   const stateInits: { init?: Expr; kind: string }[] = [];
   const stateNames = new Map<string, number>();   // value name -> slot
   const setterNames = new Map<string, number>();  // setter name -> slot
   let hookSlot = 0;
 
+  /** Render locals a handler/effect/local-fn actually references (incl.
+   * transitively through local fns), excluding names rebindable in a
+   * method: props, state slots, setters, imports, local fns themselves. */
+  const referencedLocals = (fnExpr: Expr, env: Set<string>,
+      visited = new Set<string>()): string[] => {
+    const free = new Set<string>();
+    freeNames(fnExpr, new Set(), free);
+    const declared = declaredNames(fnExpr);
+    const out: string[] = [];
+    for (const name of free) {
+      if (localFns.has(name) && !visited.has(name)) {
+        visited.add(name);
+        for (const n of referencedLocals(localFns.get(name)!, env, visited))
+          if (!out.includes(n)) out.push(n);
+        continue;
+      }
+      if (!env.has(name) || declared.has(name) || propsNames.has(name) ||
+          stateNames.has(name) || setterNames.has(name) ||
+          imports.has(name) || localFns.has(name) || name === "__captures")
+        continue;
+      if (!out.includes(name)) out.push(name);
+    }
+    return out;
+  };
+  /** Names that should have been captured but were not in scope at the
+   * registration site (declared later / block-scoped elsewhere). */
+  const uncapturedLocals = (fnExpr: Expr, captured: string[]): string[] => {
+    const free = new Set<string>();
+    freeNames(fnExpr, new Set(), free);
+    const declared = declaredNames(fnExpr);
+    return [...free].filter((name) =>
+      !captured.includes(name) && !declared.has(name) &&
+      !propsNames.has(name) && !stateNames.has(name) &&
+      !setterNames.has(name) && !imports.has(name) &&
+      !localFns.has(name) && name !== "__captures" &&
+      name !== "event");
+  };
+  const snapshotCode = (key: string, names: string[], c: EmitCtx) =>
+    names.length && c.captureStore
+      ? names.map((n) => `${c.captureStore}.borrow_mut().insert(` +
+          `${rustStr(key + ":" + n)}.to_string(), ${rustIdent(n)}.clone());`)
+          .join(" ")
+      : "";
+  const callName = (name: string, argsRust: string, c: EmitCtx) => {
+    if (!c.inMethod || !localFns.has(name)) return null;
+    const names = referencedLocals(localFns.get(name)!, c.env);
+    const caps = names.length
+      ? `std::collections::HashMap::from([${names.map((n) =>
+          `(${rustStr(n)}.to_string(), ${rustIdent(n)}.clone())`).join(", ")}])`
+      : "std::collections::HashMap::new()";
+    return `self.local_${snake(name)}(&[${argsRust}], &${caps})`;
+  };
   let inNew = false;
   const resolveName = (name: string, ctx: EmitCtx): string | null => {
     if (setterNames.has(name)) {
@@ -117,7 +178,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
   const ctx = new EmitCtx({
     resolveName, callName,
-    jsx: (e, c) => `Value::Node(Box::new(${emitJsx(e, c)}))`,
+    jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
     hookDecl: (pattern, hook, c) => emitHookDecl(pattern, hook, c),
     hookStmt: (hook, c) => emitHookStmt(hook, c),
   });
@@ -202,11 +263,15 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       c: EmitCtx): string | null {
     if (hook.name === "useEffect" || hook.name === "useLayoutEffect") {
       const index = effects.length;
-      effects.push({ index, fn: hook.args[0]?.expr ?? { k: "undef" },
-        deps: hook.args[1]?.expr, layout: hook.name === "useLayoutEffect" });
+      const fnExpr = hook.args[0]?.expr ?? { k: "undef" as const };
+      const captured = referencedLocals(fnExpr, c.env);
+      effects.push({ index, fn: fnExpr,
+        deps: hook.args[1]?.expr, layout: hook.name === "useLayoutEffect",
+        captured });
       const deps = hook.args[1]?.expr
         ? emitExpr(hook.args[1].expr, c) : "Value::Undefined";
-      return `self.register_effect(${index}, ${deps});`;
+      const snap = snapshotCode(`effect_${index}`, captured, c);
+      return `${snap ? snap + " " : ""}self.register_effect(${index}, ${deps});`;
     }
     return null; // other bare hooks: generic expression path
   }
@@ -219,6 +284,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     }
     const attrs: string[] = [];
     const handlerList: string[] = [];
+    const snapshots: { id: string; names: string[] }[] = [];
+    const wrap = (expr: string) => snapshots.length
+      ? `{ ${snapshots.map((sn) => snapshotCode(sn.id, sn.names, c))
+          .filter(Boolean).join(" ")} ${expr} }`
+      : expr;
     let keyExpr: string | null = null;
     let spreadProps: string | null = null;
     const propPairs: string[] = [];
@@ -241,7 +311,9 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
               body: [{ k: "return", value: { k: "call", callee: a.value,
                 args: [{ expr: { k: "name", name: "event" } }] } }],
               arrow: true };
-        handlers.push({ id, fn: fnExpr, captured: [...c.env] });
+        const captured = referencedLocals(fnExpr, c.env);
+        handlers.push({ id, fn: fnExpr, captured });
+        snapshots.push({ id, names: captured });
         handlerList.push(`Handler { event: ${rustStr(EVENT_MAP[a.name] ??
           a.name.slice(2).toLowerCase())}.to_string(), name: ${rustStr(id)}.to_string() }`);
         continue;
@@ -259,27 +331,27 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
       const imp = imports.get(tag);
       if (imp?.source === "lucide-react") {
-        return `{ let mut __n = Node::new(Kind::Icon); ` +
+        return wrap(`{ let mut __n = Node::new(Kind::Icon); ` +
           `__n.attrs.insert("icon".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-          `${styleCode(e, c, "__n")} __n }`;
+          `${styleCode(e, c, "__n")} __n }`);
       }
       const childId = imp?.resolved ? `${imp.resolved}#${imp.imported}` : null;
       if (childId && knownComponents.has(childId)) {
         const propsObj = `Value::obj(vec![${propPairs.join(", ")}` +
           `${propPairs.length ? ", " : ""}("children", Value::arr(${childVec}` +
-          `.into_iter().map(|n| Value::Node(Box::new(n))).collect()))])`;
-        return `crate::components::${modulePath(imp!.resolved!)}::` +
-          `${pascal(imp!.imported === "default" ? tag : imp!.imported)}` +
-          `::new(${propsObj}).render()`;
+          `.into_iter().map(|n| Value::Node(std::boxed::Box::new(n))).collect()))])`;
+        return wrap(`crate::components::${modulePath(imp!.resolved!)}::` +
+          `${structNameFor(pascal(imp!.imported === "default" ? tag : imp!.imported))}` +
+          `::new(${propsObj}).render()`);
       }
       c.loss("T1", "wf2/child-component-not-emitted",
         `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`);
-      return `{ let mut __n = Node::new(Kind::Custom); ` +
+      return wrap(`{ let mut __n = Node::new(Kind::Custom); ` +
         `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
         `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
         attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
-        ` __n.children = ${childVec}; ${styleCode(e, c, "__n")} __n }`;
+        ` __n.children = ${childVec}; ${styleCode(e, c, "__n")} __n }`);
     }
 
     const decls = e.style?.decls ?? [];
@@ -288,16 +360,17 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     const kind = KIND_MAP[tag] ??
       (display === "flex" ? (flexDir === "column" ? "Col" : "Row")
         : display === "grid" ? "Grid" : "Box");
-    return `{ let mut __n = Node::new(Kind::${kind}); ` +
+    return wrap(`{ let mut __n = Node::new(Kind::${kind}); ` +
       `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(tag)})); ` +
       attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
       (keyExpr ? ` __n.key = Some((${keyExpr}).to_js_string());` : "") +
       (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-      ` __n.children = ${childVec}; ${styleCode(e, c, "__n")} __n }`;
+      ` __n.children = ${childVec}; ${styleCode(e, c, "__n")} __n }`);
   }
 
   // ---- render body ----
-  const propsPattern = fn.params[0]?.pattern;
+  ctx.captureStore = rustIdent("__captures");
+  ctx.env.add("__captures");
   const propsBind = propsPattern
     ? emitPatternBind(propsPattern, "self.props.clone()", ctx) : "";
   const renderBody = fn.exprBody
@@ -325,33 +398,38 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   const methodFor = (id: string, fnExpr: Expr, captured: string[],
       isEffect: boolean): string => {
     const mctx = new EmitCtx({ resolveName, callName,
-      jsx: (e, c) => `Value::Node(Box::new(${emitJsx(e, c)}))`,
+      jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
     mctx.returnKind = "value"; mctx.inMethod = true;
-    const binds: string[] = [];
+    mctx.captureStore = rustIdent("__captures");
+    mctx.env.add("__captures");
+    const binds: string[] = [
+      `let mut ${rustIdent("__captures")} = self.captures.clone();`];
     if (propsPattern)
       binds.push(emitPatternBind(propsPattern, "self.props.clone()", mctx));
-    const referenced = new Set<string>();
-    freeNames(fnExpr, new Set(), referenced);
+    // Captured render locals: snapshotted into self.captures at the
+    // JSX/effect registration site during render (per handler instance,
+    // so map-item captures are correct). State/setters/props rebind here.
     for (const name of captured) {
-      if (!referenced.has(name) && !stateNames.has(name)
-          && !setterNames.has(name)) continue;
       if (mctx.env.has(name)) continue;
-      if (stateNames.has(name)) {
-        mctx.env.add(name);
-        binds.push(`let mut ${rustIdent(name)} = self.state.borrow()[${stateNames.get(name)}].clone();`);
-      } else if (setterNames.has(name)) {
-        mctx.env.add(name);
-        binds.push(`let mut ${rustIdent(name)} = ${resolveName(name, mctx)};`);
-      } else if (!imports.has(name)) {
-        mctx.env.add(name);
-        binds.push(`let mut ${rustIdent(name)} = Value::Undefined;`);
-        mctx.loss("T1", "wf2/handler-capture",
-          `${isEffect ? "effect" : "handler"} capture '${name}' is a render local; ` +
-          `not persisted on struct, bound Undefined`);
-      }
+      mctx.env.add(name);
+      binds.push(`let mut ${rustIdent(name)} = self.captures.borrow()` +
+        `.get(${rustStr(id + ":" + name)}).cloned()` +
+        `.unwrap_or(Value::Undefined);`);
+    }
+    for (const name of uncapturedLocals(fnExpr, captured)) {
+      if (mctx.env.has(name)) continue;
+      // Globals/host names resolve through resolveName/__rt_global; only
+      // names that look like render locals (declared in component body)
+      // are capture losses. Heuristic: declared somewhere in fn body.
+      if (!declaredNames(fn.body).has(name)) continue;
+      mctx.env.add(name);
+      binds.push(`let mut ${rustIdent(name)} = Value::Undefined;`);
+      mctx.loss("T1", "wf2/handler-capture",
+        `${isEffect ? "effect" : "handler"} capture '${name}' was not in ` +
+        `scope at registration site; bound Undefined`);
     }
     let body: string;
     if (fnExpr.k === "fn") {
@@ -362,6 +440,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       body = fnExpr.exprBody
         ? `return ${emitExpr(fnExpr.exprBody, mctx)};`
         : emitStmts(fnExpr.body, mctx);
+    } else if (fnExpr.k === "name" && localFns.has(fnExpr.name)) {
+      body = `return ${callName(fnExpr.name, "event.clone()", mctx)};`;
     } else {
       body = `return ${emitExpr(fnExpr, mctx)};`;
     }
@@ -369,17 +449,47 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `${body}\nValue::Undefined\n}`;
   };
 
-  const handlerMethods = handlers.map((h) => methodFor(h.id, h.fn, h.captured, false));
-  const localMethods = [...localFns].map(([name, fnExpr]) => {
+  const capturedAll = () => handlers.flatMap((h) => h.captured);
+  // Handler/effect/local methods can register further handlers/effects
+  // (JSX/effects inside a handler). Generate until stable so dispatch
+  // arms never reference a missing method (E0599).
+  const handlerMethods: string[] = [];
+  const effectMethods: string[] = [];
+  const doneHandlers = new Set<string>();
+  const doneEffects = new Set<number>();
+  let localMethods: string[] = [];
+  for (let round = 0; round < 16; round++) {
+    const before = doneHandlers.size + doneEffects.size;
+    for (const h of [...handlers]) {
+      if (doneHandlers.has(h.id)) continue;
+      doneHandlers.add(h.id);
+      handlerMethods.push(methodFor(h.id, h.fn, h.captured, false));
+    }
+    for (const ef of [...effects]) {
+      if (doneEffects.has(ef.index)) continue;
+      doneEffects.add(ef.index);
+      effectMethods.push(methodFor(`effect_${ef.index}`, ef.fn, ef.captured, true));
+    }
+    if (round === 0) localMethods = [...localFns].map(([name, fnExpr]) => {
     const mctx = new EmitCtx({ resolveName, callName,
-      jsx: (e, c) => `Value::Node(Box::new(${emitJsx(e, c)}))`,
+      jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
     mctx.returnKind = "value"; mctx.inMethod = true;
-    const binds: string[] = [];
+    mctx.captureStore = rustIdent("__captures");
+    mctx.env.add("__captures");
+    const binds: string[] = [
+      `let mut ${rustIdent("__captures")} = self.captures.clone();`];
     if (propsPattern)
       binds.push(emitPatternBind(propsPattern, "self.props.clone()", mctx));
+    for (const n of referencedLocals(fnExpr,
+        new Set([...ctx.env, ...capturedAll()]))) {
+      if (mctx.env.has(n)) continue;
+      mctx.env.add(n);
+      binds.push(`let mut ${rustIdent(n)} = __caps.get(${rustStr(n)})` +
+        `.cloned().unwrap_or(Value::Undefined);`);
+    }
     for (const [n, slot] of stateNames) {
       mctx.env.add(n);
       binds.push(`let mut ${rustIdent(n)} = self.state.borrow()[${slot}].clone();`);
@@ -396,11 +506,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         ? `return ${emitExpr(fnExpr.exprBody, mctx)};`
         : emitStmts(fnExpr.body, mctx);
     }
-    return `fn local_${snake(name)}(&mut self, args: &[Value]) -> Value {\n` +
+    return `fn local_${snake(name)}(&mut self, args: &[Value], ` +
+      `__caps: &std::collections::HashMap<String, Value>) -> Value {\n` +
       `${binds.join("\n")}\n${body}\nValue::Undefined\n}`;
-  });
-  const effectMethods = effects.map((ef) =>
-    methodFor(`effect_${ef.index}`, ef.fn, [...ctx.env], true));
+    });
+    if (doneHandlers.size + doneEffects.size === before) break;
+  }
   const dispatchArms = handlers.map((h) =>
     `${rustStr(h.id)} => { self.${h.id}(event); }`).join("\n");
   const effectArms = effects.map((ef) =>
@@ -411,6 +522,9 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 pub struct ${structName} {
     pub props: Value,
     pub state: Rc<RefCell<Vec<Value>>>,
+    /// Render-local captures snapshotted per handler/effect at
+    /// registration: key "<handler-or-effect-id>:<name>".
+    pub captures: Rc<RefCell<std::collections::HashMap<String, Value>>>,
     effect_deps: Vec<Option<Value>>,
     pending_effects: Vec<(usize, Value)>,
 }
@@ -421,12 +535,14 @@ impl ${structName} {
         let mut __inits: Vec<Value> = vec![Value::Undefined; ${inits.length}];
         ${inits.map((v, i) => `__inits[${i}] = ${v};`).join("\n        ")}
         ${structName} { props, state: Rc::new(RefCell::new(__inits)),
+            captures: Rc::new(RefCell::new(std::collections::HashMap::new())),
             effect_deps: vec![None; ${effects.length}], pending_effects: Vec::new() }
     }
     fn register_effect(&mut self, index: usize, deps: Value) {
         self.pending_effects.push((index, deps));
     }
     pub fn render(&mut self) -> Node {
+        let mut ${rustIdent("__captures")} = self.captures.clone();
         ${propsBind}
         ${renderBody}
         Node::new(Kind::Fragment)
@@ -479,7 +595,8 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     node: string): string {
   if (!e.style) return "";
   const out: string[] = [];
-  const f32 = (n: number) => Number.isInteger(n) ? `${n}.0` : `${n}`;
+  const f32 = (n: number): string | null => !Number.isFinite(n) ? null
+    : Number.isInteger(n) ? `${n}.0` : `${n}`;
   const px = (raw: string): number | null => {
     let v = raw.trim();
     const vm = v.match(/^var\(--([\w-]+)\)$/);
@@ -489,13 +606,18 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     const m = v.match(/^(-?[\d.]+)(px|rem|em)?$/);
     if (!m) return null;
     const n = parseFloat(m[1]!);
-    return m[2] === "rem" || m[2] === "em" ? n * 16 : n;
+    const out = m[2] === "rem" || m[2] === "em" ? n * 16 : n;
+    return Number.isFinite(out) ? out : null;
   };
   const length = (v: string): string | null => {
     if (v === "auto") return "Length::Auto";
-    if (v.endsWith("%")) return `Length::Percent(${f32(parseFloat(v))})`;
+    if (v.endsWith("%")) {
+      const f = f32(parseFloat(v));
+      return f === null ? null : `Length::Percent(${f})`;
+    }
     const p = px(v);
-    return p === null ? null : `Length::Px(${f32(p)})`;
+    const f = p === null ? null : f32(p);
+    return f === null ? null : `Length::Px(${f})`;
   };
   const color = (raw: string): string | null => {
     // Resolve CSS variables against DockFlow dark theme defaults, then
@@ -564,7 +686,9 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     const parts = v.split(/\s+/).map(px);
     if (parts.some((p) => p === null)) return null;
     const [t, r = t, b = t, l = r] = parts as number[];
-    return `Edges { top: ${f32(t)}, right: ${f32(r)}, bottom: ${f32(b)}, left: ${f32(l)} }`;
+    const fs = [t, r, b, l].map(f32);
+    if (fs.some((x) => x === null)) return null;
+    return `Edges { top: ${fs[0]}, right: ${fs[1]}, bottom: ${fs[2]}, left: ${fs[3]} }`;
   };
   // Merge per-side padding/margin into the Edges fields (closes the
   // padding-left/right/top/bottom + margin-* style-property losses).
@@ -641,7 +765,12 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       case "overflow": case "overflow-x": case "overflow-y":
         set("overflow", rustStr(v) + ".to_string()"); break;
       case "position": set("position", rustStr(v) + ".to_string()"); break;
-      case "z-index": set("z_index", v); break;
+      case "z-index": {
+        const z = parseInt(v);
+        set("z_index", Number.isFinite(z) && /^-?\d+$/.test(v.trim())
+          ? String(z) : null);
+        break;
+      }
       case "box-shadow": set("shadow", rustStr(v) + ".to_string()"); break;
       case "cursor": set("cursor", rustStr(v) + ".to_string()"); break;
       default:
