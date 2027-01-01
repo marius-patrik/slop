@@ -516,7 +516,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // Fragment: children render in place; attrs/handlers have no node.
       const fragChildren = e.children.map((ch) => ch.k === "jsxText"
         ? `Node::text(${rustStr(ch.text)})`
-        : `(${emitExpr(ch, c)}).to_node()`);
+        : `(${emitExpr(ch, c)}).to_node_shallow()`);
       return `{ let mut __n = Node::new(Kind::Fragment); ` +
         `__n.children = vec![${fragChildren.join(", ")}]; ` +
         `${styleCode(e, c, "__n", remBasePx)} __n }`;
