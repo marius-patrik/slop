@@ -207,6 +207,23 @@ fn to_el_inh<S: Dispatch + 'static>(
     path: &mut Vec<usize>,
 ) -> El {
     let s = &n.style;
+    // Transparent wrappers (fragment / display:contents with no
+    // box style of their own) generate no box in CSS: the child
+    // takes their place in layout, or percent/flex chains through
+    // provider fragments collapse to content size.
+    let transparent = (n.kind == Kind::Fragment
+        || s.display.as_deref() == Some("contents"))
+        && s.background.is_none() && s.width.is_none()
+        && s.height.is_none() && s.padding.is_none()
+        && s.margin.is_none() && s.gap.is_none()
+        && s.flex_grow.is_none() && s.border_width.is_none();
+    if transparent && n.children.len() == 1 {
+        path.push(0);
+        let e = to_el_inh::<S>(&n.children[0], parent, is_root,
+            hover_bgs, path);
+        path.pop();
+        return e;
+    }
     let inh = parent.child(n);
     let container = matches!(
         n.kind,
@@ -294,8 +311,13 @@ fn to_el_inh<S: Dispatch + 'static>(
         Some(Length::Percent(p)) if p >= 100.0 => e = e.h_full(),
         _ => {}
     }
-    if let Some(Length::Px(px)) = s.min_height {
-        e = e.min_h(px);
+    match s.min_height {
+        Some(Length::Px(px)) => e = e.min_h(px),
+        Some(Length::Percent(p)) if p >= 100.0 => e = e.h_full(),
+        _ => {}
+    }
+    if let Some(Length::Percent(p)) = s.min_width {
+        if p >= 100.0 { e = e.w_full(); }
     }
     if let Some(Length::Px(px)) = s.min_width {
         e = e.min_w(px);
