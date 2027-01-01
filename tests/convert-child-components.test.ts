@@ -111,16 +111,47 @@ describe("child component resolution", () => {
     expect(components.some((c) => c.name === "Wrapped")).toBe(true);
   });
 
-  test("host component loss names the package and reason", () => {
+  test("base-ui primitives render as real node structure, not placeholders", () => {
     const { modules, components } = project({
       "app/a.tsx": `
         import { Button } from "@base-ui/react/button";
-        export function A() { return <Button>hi</Button>; }`,
+        import { Menu } from "@base-ui/react/menu";
+        import { Dialog } from "@base-ui/react/dialog";
+        import { Select } from "@base-ui/react/select";
+        import { Toast } from "@base-ui/react/toast";
+        export function A() {
+          return <div>
+            <Button>hi</Button>
+            <Menu.Root><Menu.Trigger>open</Menu.Trigger>
+              <Menu.Portal><Menu.Positioner><Menu.Popup>
+                <Menu.Item>one</Menu.Item><Menu.Separator />
+              </Menu.Popup></Menu.Positioner></Menu.Portal></Menu.Root>
+            <Dialog.Root><Dialog.Trigger>dlg</Dialog.Trigger>
+              <Dialog.Portal><Dialog.Backdrop /><Dialog.Popup>
+                <Dialog.Title>t</Dialog.Title><Dialog.Close>x</Dialog.Close>
+              </Dialog.Popup></Dialog.Portal></Dialog.Root>
+            <Select.Root><Select.Trigger><Select.Value /></Select.Trigger>
+              <Select.Portal><Select.Positioner><Select.Popup>
+                <Select.Item><Select.ItemText>i</Select.ItemText></Select.Item>
+              </Select.Popup></Select.Positioner></Select.Portal></Select.Root>
+            <Toast.Provider><Toast.Root><Toast.Title>saved</Toast.Title>
+              <Toast.Action>undo</Toast.Action><Toast.Close>x</Toast.Close>
+            </Toast.Root><Toast.Viewport /></Toast.Provider>
+          </div>;
+        }`,
     }, {});
-    const losses = childLosses(emitComponents(modules, components));
-    expect(losses.length).toBe(1);
-    expect(losses[0]!.message).toContain("@base-ui/react/button");
-    expect(losses[0]!.message).toContain("host component");
+    const emitted = emitComponents(modules, components);
+    // No placeholders: every base-ui node has host semantics.
+    expect(childLosses(emitted)).toEqual([]);
+    const code = emitted.map((c) => c.code).join("\n");
+    expect(code).not.toContain("Kind::Custom");
+    for (const kind of ["Kind::Button", "Kind::Overlay", "Kind::Fragment",
+                        "Kind::Box"])
+      expect(code).toContain(kind);
+    const losses = emitted.flatMap((c) => c.losses)
+      .filter((l) => l.construct === "wf2/host-component-semantics");
+    expect(losses.length).toBeGreaterThan(10);
+    expect(losses[0]!.message).toContain("@base-ui/react/");
   });
 
   test("resolver: export * does not re-export default", () => {
