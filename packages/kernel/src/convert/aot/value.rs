@@ -551,6 +551,18 @@ impl Value {
         }
     }
     pub fn as_array(&self) -> Vec<Value> { self.iter_values() }
+    /// Shallow object copy: builder chains (tRPC procedure, zod) fork
+    /// state per step; Value clone shares the pair list, so setting
+    /// inputs/middlewares/checks on a clone would leak into siblings.
+    pub fn shallow_clone(&self) -> Value {
+        match self {
+            Value::Object(o) => Value::Object(Arc::new(Mutex::new(
+                o.lock().unwrap().clone()))),
+            Value::Array(a) => Value::Array(Arc::new(Mutex::new(
+                a.lock().unwrap().clone()))),
+            other => other.clone(),
+        }
+    }
 }
 
 impl From<&str> for Value { fn from(s: &str) -> Value { Value::Str(s.into()) } }
@@ -2410,6 +2422,12 @@ impl Value {
 /// access routes through host_member/host_dispatch, callable symbols
 /// are functions.
 pub fn host_value(source: &str, symbol: &str) -> Value {
+    // initTRPC is used as initTRPC.context<..>().meta<..>().create():
+    // member access on the host function, never a bare call. It must
+    // be the builder object itself or the whole router is Undefined.
+    if source == "@trpc/server" && symbol == "initTRPC" {
+        return trpc_builder(Value::object(vec![]));
+    }
     let full = format!("{}.{}", source, symbol);
     if let Some(v) = host_member(&full) { return v; }
     let namespace = matches!(symbol, "default" | "*")
@@ -3463,7 +3481,7 @@ fn zod_schema(spec: Value) -> Value {
                 ("value".into(), harg(a, 0)),
                 ("message".into(), harg(a, 1).get("message")),
             ]));
-            let next = spec.clone();
+            let next = spec.shallow_clone();
             next.set("checks", Value::array(checks));
             zod_schema(next)
         })
@@ -3471,7 +3489,7 @@ fn zod_schema(spec: Value) -> Value {
     obj.set("parse", mk(spec.clone(), |spec, a| {
         let (data, issues) = zod_parse(&spec, &harg(a, 0), vec![]);
         if issues.is_empty() { data } else {
-            panic!("ZodError: {}", zod_issues_json(&issues));
+            throw_value(zod_error(issues))
         }
     }));
     obj.set("safeParse", mk(spec.clone(), |spec, a| {
@@ -3487,7 +3505,7 @@ fn zod_schema(spec: Value) -> Value {
     obj.set("parseAsync", mk(spec.clone(), |spec, a| {
         let (data, issues) = zod_parse(&spec, &harg(a, 0), vec![]);
         if issues.is_empty() { promise_of(data) }
-        else { panic!("ZodError: {}", zod_issues_json(&issues)); }
+        else { throw_value(zod_error(issues)) }
     }));
     obj.set("safeParseAsync", mk(spec.clone(), |spec, a| {
         let (data, issues) = zod_parse(&spec, &harg(a, 0), vec![]);
@@ -6458,7 +6476,7 @@ fn trpc_procedure(state: Value) -> Value {
     for name in ["input", "output", "use", "meta"] {
         let state = state.clone();
         obj.set(name, Value::func(move |a: &[Value]| {
-            let next = state.clone();
+            let next = state.shallow_clone();
             // Accumulate, never overwrite: .use() chains are the auth /
             // idempotency / host-access enforcement, .input() chains
             // merge, .meta() merges. Losing any of them silently would
@@ -6583,9 +6601,14 @@ fn catch_call<F: FnOnce() -> Value>(f: F) -> Result<Value, Value> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         move || await_value(f()))) {
         Ok(v) => Ok(v),
-        Err(_) => Err(normalize_thrown(take_thrown()
-            .unwrap_or_else(|| procedure_error(
-                "INTERNAL_SERVER_ERROR", "thrown value".into())))),
+        Err(payload) => Err(normalize_thrown(take_thrown()
+            .unwrap_or_else(|| {
+                let message = payload.downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "thrown value".into());
+                procedure_error("INTERNAL_SERVER_ERROR", message)
+            }))),
     }
 }
 

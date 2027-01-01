@@ -162,3 +162,152 @@ describe.skipIf(!existsSync(join(DOCKFLOW, "packages/server/src/trpc.ts")))(
     }, 60_000);
   },
 );
+
+// Live dispatch: convert a tRPC fixture whole, then clap + axum + MCP
+// each execute real converted handlers through the one registry.
+describe("live dispatch through the canonical registry", () => {
+  test("clap, axum and MCP execute converted procedures; auth/effects enforced", async () => {
+    const { convertApp } = await import("../src/convert/driver/convert");
+    const { execSync } = await import("node:child_process");
+    const { homedir } = await import("node:os");
+    const work = join(homedir(), "workspace", "tmp-work");
+    const app = fixture({
+      "tsconfig.json": "{}",
+      "packages/server/src/procedure.ts": `
+import { initTRPC, TRPCError } from "@trpc/server";
+export const t = initTRPC.context<any>().meta<{ hostAccess?: boolean }>().create();
+export const publicProcedure = t.procedure;
+export const protectedProcedure = t.procedure.use(({ ctx, next }: any) => {
+  if (!ctx.session) throw new TRPCError({ code: "UNAUTHORIZED", message: "Sign in required" });
+  return next({ ctx: { ...ctx, authedAs: ctx.session.user.id } });
+});
+export const hostProcedure = protectedProcedure
+  .meta({ hostAccess: true })
+  .use(({ ctx, next }: any) => {
+    if (ctx.session.user.id !== "host")
+      throw new TRPCError({ code: "FORBIDDEN", message: "host access required" });
+    return next({ ctx });
+  });
+`,
+      "packages/server/src/trpc.ts": `
+import { z } from "zod";
+import { t, publicProcedure, protectedProcedure, hostProcedure } from "./procedure";
+export const appRouter = t.router({
+  health: publicProcedure.query(() => ({ ok: true })),
+  math: t.router({
+    add: publicProcedure.input(z.object({ a: z.number(), b: z.number() }))
+      .query(({ input }: any) => ({ sum: input.a + input.b })),
+  }),
+  files: t.router({
+    copy: protectedProcedure
+      .input(z.object({ fileId: z.string(), destination: z.string() }))
+      .mutation(({ ctx, input }: any) =>
+        ({ copied: input.fileId, to: input.destination, by: ctx.authedAs })),
+    deleteFile: hostProcedure.input(z.object({ fileId: z.string() }))
+      .mutation(({ input }: any) => ({ deleted: input.fileId })),
+  }),
+});
+`,
+    });
+    const out = mkdtempSync(join(work, "slop-dispatch-out-"));
+    const result = await convertApp({ appPath: app, outDir: out, force: true });
+    expect(result.summary.procedures).toBe(4);
+    const proof = mkdtempSync(join(work, "slop-dispatch-proof-"));
+    mkdirSync(join(proof, "src"), { recursive: true });
+    writeFileSync(join(proof, "Cargo.toml"), `
+[package]
+name = "dispatch-proof"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+converted-app = { path = ${JSON.stringify(join(out, "functions-rust"))} }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["suggestions"] }
+clap_complete = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+[workspace]
+`);
+    writeFileSync(join(proof, "src", "main.rs"), `
+#[path = ${JSON.stringify(join(out, "server", "cli.rs"))}]
+mod cli;
+#[path = ${JSON.stringify(join(out, "server", "axum.rs"))}]
+mod axum_surface;
+use converted_app::__slop::registry;
+use converted_app::__slop::rt::Value;
+fn ctx(user: Option<&str>) -> Value {
+    let session = match user {
+        Some(u) => Value::object(vec![("user".into(),
+            Value::object(vec![("id".into(), Value::str(u))]))]),
+        None => Value::Null,
+    };
+    Value::object(vec![
+        ("session".into(), session),
+        ("headers".into(), Value::object(vec![])),
+        ("idempotencyKey".into(), Value::Undefined),
+        ("requestId".into(), Value::Undefined),
+    ])
+}
+#[tokio::main]
+async fn main() {
+    assert_eq!(registry::PROCEDURES.len(), 4);
+    assert_eq!(registry::mapped_procedures(), 4);
+    println!("mapped 4/4");
+    assert_eq!(cli::run_converted(ctx(Some("patrik")), [
+        "dockflow", "files", "copy", "--file-id", "f1",
+        "--destination", "/tmp/f1-copy", "--output", "json"]), 0);
+    assert_eq!(cli::run_converted(ctx(None), [
+        "dockflow", "files", "copy", "--file-id", "f1",
+        "--destination", "/tmp/f1-copy", "--output", "json"]), 4);
+    let app = axum_surface::rpc_router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let post = |path: &'static str, body: String, user: Option<&'static str>| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let auth = user.map(|u| format!("x-slop-session-user: {u}\\r\\n"))
+            .unwrap_or_default();
+        let req = format!("POST {path} HTTP/1.1\\r\\nhost: x\\r\\ncontent-type: application/json\\r\\n{auth}content-length: {}\\r\\nconnection: close\\r\\n\\r\\n{body}", body.len());
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out.split("\\r\\n\\r\\n").nth(1).unwrap_or("").trim().to_string()
+    };
+    let r = post("/rpc/math.add", "{\\"a\\":2,\\"b\\":40}".into(), None).await;
+    println!("axum math.add {r}");
+    assert!(r.contains("\\"sum\\":42"), "{r}");
+    let r = post("/rpc/files.copy",
+        "{\\"fileId\\":\\"f1\\",\\"destination\\":\\"/x\\"}".into(), Some("patrik")).await;
+    println!("axum copy {r}");
+    assert!(r.contains("\\"by\\":\\"patrik\\""), "{r}");
+    let r = post("/rpc/files.copy",
+        "{\\"fileId\\":\\"f1\\",\\"destination\\":\\"/x\\"}".into(), None).await;
+    assert!(r.contains("UNAUTHORIZED"), "{r}");
+    let r = post("/rpc/math.add", "{\\"a\\":\\"no\\",\\"b\\":1}".into(), None).await;
+    assert!(r.contains("BAD_REQUEST"), "{r}");
+    let gated = post("/mcp",
+        "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":2,\\"method\\":\\"tools/call\\",\\"params\\":{\\"name\\":\\"dockflow_files_deleteFile\\",\\"arguments\\":{\\"fileId\\":\\"f9\\"}}}".into(),
+        Some("host")).await;
+    println!("mcp gated {gated}");
+    assert!(gated.contains("\\"gated\\":true"), "{gated}");
+    let token = serde_json::from_str::<serde_json::Value>(&gated).unwrap()
+        ["result"]["structuredContent"]["_confirm"].as_str().unwrap().to_string();
+    let body = format!("{{\\"jsonrpc\\":\\"2.0\\",\\"id\\":3,\\"method\\":\\"tools/call\\",\\"params\\":{{\\"name\\":\\"dockflow_files_deleteFile\\",\\"arguments\\":{{\\"fileId\\":\\"f9\\",\\"_confirm\\":{}}}}}}}",
+        serde_json::to_string(&token).unwrap());
+    let r = post("/mcp", body, Some("host")).await;
+    println!("mcp confirmed {r}");
+    assert!(r.contains("\\"deleted\\":\\"f9\\""), "{r}");
+    println!("dispatch proof ok");
+}
+`);
+    const run = execSync(
+      `${process.env.HOME}/.cargo/bin/cargo run --quiet`,
+      { cwd: proof, encoding: "utf8", timeout: 600_000,
+        env: { ...process.env, CARGO_BUILD_JOBS: "2" } });
+    console.log(run);
+    expect(run).toContain("mapped 4/4");
+    expect(run).toContain("dispatch proof ok");
+  }, 660_000);
+});
