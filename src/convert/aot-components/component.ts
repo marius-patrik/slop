@@ -579,6 +579,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             `let __prev = __ctx.get("_currentValue"); ` +
             `if std::env::var_os("SLOP_TRACE_CONTEXT").is_some() { ` +
             `eprintln!("provider ${tag} set"); } ` +
+            `if std::env::var_os("SLOP_TRACE_CONTEXT").is_some() { ` +
+            `eprintln!("provider value type={}", (${valueCode}).type_of()); } ` +
             `__ctx.set("_currentValue", ${valueCode}); ` +
             `let __children: Vec<Node> = ${childVec}.into_iter()` +
             `.map(__rt_materialize).collect(); ` +

@@ -460,6 +460,13 @@ function expr(ctx: Ctx, node: AstNode): Expr {
       const callee = node.callee;
       if (callee.type === "Identifier" && HOOK_RE.test(callee.name))
         return { k: "hook", name: callee.name, args: args(ctx, node.arguments) };
+      // React.useState / React.useMemo etc are the same hooks.
+      if (callee.type === "MemberExpression" && !callee.computed
+          && callee.object?.type === "Identifier"
+          && callee.object.name === "React"
+          && HOOK_RE.test(callee.property?.name ?? ""))
+        return { k: "hook", name: callee.property.name,
+          args: args(ctx, node.arguments) };
       return { k: "call", callee: expr(ctx, callee), args: args(ctx, node.arguments),
         optional: node.optional || undefined };
     }

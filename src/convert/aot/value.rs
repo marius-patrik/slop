@@ -701,6 +701,9 @@ pub fn hook(name: &str, args: &[Value]) -> Value {
         "useContext" => {
             let ctx = arg(args, 0);
             let v = ctx.get("_currentValue");
+            if std::env::var_os("SLOP_TRACE_CONTEXT").is_some() {
+                eprintln!("hook useContext current={}", v.type_of());
+            }
             if matches!(v, Value::Undefined | Value::Null) {
                 ctx.get("__default")
             } else { v }
@@ -5290,6 +5293,12 @@ pub fn icon_data_value(icon: &str, view_box: &str, paths_json: &str)
 
 fn react_call(rest: &str, args: &[Value]) -> Value {
     let rest = rest.strip_prefix("default.").unwrap_or(rest);
+    let rest = rest.strip_prefix("*.").unwrap_or(rest);
+    // Namespace hook calls (React.useMemo outside component emission).
+    if rest.starts_with("use") && rest[3..].chars().next()
+        .map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+        return hook(rest, args);
+    }
     match rest {
         "createElement" => {
             let children = args.get(2..).unwrap_or(&[]).to_vec();
