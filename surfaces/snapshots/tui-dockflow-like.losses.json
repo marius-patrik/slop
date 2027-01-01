@@ -1,0 +1,62 @@
+[
+  {
+    "surface": "tui",
+    "construct": "style/truecolor",
+    "node_key": "root",
+    "message": "truecolor emitted; terminals without it downgrade to ANSI-256/16"
+  },
+  {
+    "surface": "tui",
+    "construct": "style/truecolor",
+    "node_key": "toolbar",
+    "message": "truecolor emitted; terminals without it downgrade to ANSI-256/16"
+  },
+  {
+    "surface": "tui",
+    "construct": "style/font-size",
+    "node_key": "title",
+    "message": "font size dropped; weight >= 600 maps to bold"
+  },
+  {
+    "surface": "tui",
+    "construct": "style/border-radius",
+    "node_key": "search",
+    "message": "border radius dropped; square cell corners"
+  },
+  {
+    "surface": "tui",
+    "construct": "style/hover-variant",
+    "node_key": "search",
+    "message": "hover variant has no TUI equivalent; focus variant only"
+  },
+  {
+    "surface": "tui",
+    "construct": "style/border-radius",
+    "node_key": "settings",
+    "message": "border radius dropped; square cell corners"
+  },
+  {
+    "surface": "tui",
+    "construct": "style/truecolor",
+    "node_key": "sidebar",
+    "message": "truecolor emitted; terminals without it downgrade to ANSI-256/16"
+  },
+  {
+    "surface": "tui",
+    "construct": "style/border-radius",
+    "node_key": "filter",
+    "message": "border radius dropped; square cell corners"
+  },
+  {
+    "surface": "tui",
+    "construct": "embed",
+    "node_key": "editor",
+    "message": "embed 'monaco' rendered as named placeholder; content not available in TUI"
+  },
+  {
+    "surface": "tui",
+    "construct": "style/truecolor",
+    "node_key": "statusbar",
+    "message": "truecolor emitted; terminals without it downgrade to ANSI-256/16"
+  }
+]

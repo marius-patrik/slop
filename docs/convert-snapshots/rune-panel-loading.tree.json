@@ -1,0 +1,344 @@
+{
+  "t": 0.0,
+  "anim_t": 0.0,
+  "viewport": [
+    800.0,
+    500.0
+  ],
+  "scale": 2.0,
+  "dark_system": true,
+  "reduced_motion": false,
+  "time_scale": 1.0,
+  "animating": false,
+  "elements": [
+    {
+      "path": "#0",
+      "role": "group",
+      "rect": [
+        0.0,
+        0.0,
+        800.0,
+        500.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#000000ff",
+      "effectiveFill": "#000000ff",
+      "baseline": 42.0
+    },
+    {
+      "path": "#0/#0",
+      "role": "group",
+      "rect": [
+        14.0,
+        14.0,
+        196.0,
+        28.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 5.25,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#262626ff",
+      "effectiveFill": "#262626ff"
+    },
+    {
+      "path": "#0/#1",
+      "role": "group",
+      "rect": [
+        14.0,
+        52.5,
+        772.0,
+        342.5
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 5.25,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#262626ff",
+      "effectiveFill": "#262626ff"
+    },
+    {
+      "path": "#0/#2",
+      "role": "group",
+      "rect": [
+        14.0,
+        405.5,
+        772.0,
+        17.5
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "baseline": 418.5
+    },
+    {
+      "path": "#0/#2/#0",
+      "role": "text",
+      "rect": [
+        14.0,
+        405.5,
+        772.0,
+        17.5
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "label": "Converting pages 3 of 12",
+      "text": "Converting pages 3 of 12",
+      "color": "#a1a1a1ff",
+      "textStyle": {
+        "size": 12.25,
+        "weight": 400.0,
+        "lineHeight": 17.5,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        144.97,
+        17.5
+      ],
+      "baseline": 418.5,
+      "inkBounds": [
+        14.0,
+        405.5,
+        144.97,
+        17.5
+      ]
+    },
+    {
+      "path": "#0/#3",
+      "role": "group",
+      "rect": [
+        14.0,
+        433.5,
+        772.0,
+        17.5
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "baseline": 446.5
+    },
+    {
+      "path": "#0/#3/#0",
+      "role": "text",
+      "rect": [
+        14.0,
+        433.5,
+        772.0,
+        17.5
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "label": "This is taking longer than usual. Your work elsewhere in Dockflow stays available while it finishes.",
+      "text": "This is taking longer than usual. Your work elsewhere in Dockflow stays available while it finishes.",
+      "color": "#a1a1a1ff",
+      "textStyle": {
+        "size": 12.25,
+        "weight": 400.0,
+        "lineHeight": 17.5,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        564.34,
+        17.5
+      ],
+      "baseline": 446.5,
+      "inkBounds": [
+        14.0,
+        433.5,
+        564.34,
+        17.5
+      ]
+    },
+    {
+      "path": "#0/#4",
+      "role": "group",
+      "rect": [
+        14.0,
+        461.5,
+        92.16,
+        24.5
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 8.75,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#262626ff",
+      "effectiveFill": "#262626ff",
+      "borderColor": "#737373ff",
+      "baseline": 477.25
+    },
+    {
+      "path": "#0/#4/#0",
+      "role": "text",
+      "rect": [
+        22.75,
+        466.75,
+        74.66,
+        14.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "label": "Cancel loading",
+      "text": "Cancel loading",
+      "color": "#fafafaff",
+      "textStyle": {
+        "size": 10.5,
+        "weight": 500.0,
+        "lineHeight": 14.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        74.66,
+        14.0
+      ],
+      "baseline": 477.25,
+      "inkBounds": [
+        22.75,
+        466.75,
+        74.66,
+        14.0
+      ]
+    }
+  ],
+  "warnings": [],
+  "title": "DockFlow PanelLoading (Workflow 2)",
+  "accessibility": {
+    "bounds": [
+      0.0,
+      0.0,
+      800.0,
+      500.0
+    ],
+    "children": [
+      {
+        "bounds": [
+          14.0,
+          405.5,
+          772.0,
+          17.5
+        ],
+        "name": "Converting pages 3 of 12",
+        "role": "label"
+      },
+      {
+        "bounds": [
+          14.0,
+          433.5,
+          772.0,
+          17.5
+        ],
+        "name": "This is taking longer than usual. Your work elsewhere in Dockflow stays available while it finishes.",
+        "role": "label"
+      },
+      {
+        "bounds": [
+          22.8,
+          466.8,
+          74.7,
+          14.0
+        ],
+        "name": "Cancel loading",
+        "role": "label"
+      },
+      {
+        "bounds": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ],
+        "role": "status",
+        "states": [
+          "live-polite"
+        ]
+      }
+    ],
+    "name": "DockFlow PanelLoading (Workflow 2)",
+    "role": "window"
+  }
+}

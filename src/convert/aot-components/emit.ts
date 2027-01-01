@@ -1,0 +1,301 @@
+// Crate assembly for Workflow 2: emitted components -> a cargo-checkable
+// Rust crate. With opts.wf1, components depend on the real Workflow 1
+// functions crate: calls resolve to real emitted functions (crate::wf1)
+// and support re-exports the one canonical Value from there. Only refs
+// that cannot resolve to a wf1 item keep stubs (crate::wf1_stubs), each
+// a named wf2/wf1-stub loss with its exact reason.
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { ComponentIndex, Loss, Module } from "../ir";
+import {
+  emitComponent, moduleFile, type EmittedComponent, type Wf1Ref,
+} from "./component";
+import { rustStr, snake } from "../aot/expr";
+import { buildComponentResolver } from "./resolve-components";
+import { buildWf1Resolver } from "./wf1-resolve";
+import { extractIcons, iconTableRs, type IconData } from "../host-icons";
+
+export type EmitCrateOptions = {
+  outDir: string;
+  crateName?: string;
+  /** path to surface-node crate (surfaces track) */
+  surfaceNodePath: string;
+  mainRs?: string;
+  /** px value of 1rem in the source app (deriveRemBase); default 16 */
+  remBasePx?: number;
+  /** app CSS custom properties for var() resolution */
+  cssVars?: Record<string, string>;
+  /** source app path: icon path data is extracted from its node_modules */
+  appPath?: string;
+  extraDeps?: Record<string, string>; // name -> toml value
+  /** real Workflow 1 functions crate to depend on (name as in its Cargo.toml) */
+  wf1?: { crateName: string; path: string };
+};
+
+export type EmitCrateResult = {
+  components: EmittedComponent[];
+  losses: Loss[];
+  wf1Stubs: Wf1Ref[];
+  files: string[];
+};
+
+const supportRs = () => readFileSync(
+  join(import.meta.dir, "..", "aot", "value.rs"), "utf8");
+
+function writeModTree(root: string, files: Map<string, string>,
+    written: string[]) {
+  // files: relative path -> content; generate mod.rs chain
+  const dirs = new Set<string>();
+  for (const [rel, content] of files) {
+    const full = join(root, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+    written.push(full);
+    let d = dirname(rel);
+    while (d !== ".") { dirs.add(d); d = dirname(d); }
+  }
+  const children = new Map<string, Set<string>>();
+  const addChild = (dir: string, name: string) => {
+    if (!children.has(dir)) children.set(dir, new Set());
+    children.get(dir)!.add(name);
+  };
+  for (const rel of files.keys()) {
+    const d = dirname(rel);
+    addChild(d === "." ? "" : d, rel.split("/").pop()!.replace(/\.rs$/, ""));
+  }
+  for (const d of dirs) addChild(dirname(d) === "." ? "" : dirname(d),
+    d.split("/").pop()!);
+  for (const [dir, names] of children) {
+    const rel = dir === "" ? "mod.rs" : `${dir}/mod.rs`;
+    if (files.has(rel)) continue;
+    // foo.rs + foo/ collision: declare child modules inside foo.rs
+    const sibling = dir === "" ? null : `${dir}.rs`;
+    if (sibling && files.has(sibling)) {
+      const full = join(root, sibling);
+      const decls = [...names].sort()
+        .map((n) => `pub mod ${n};`).join("\n") + "\n";
+      writeFileSync(full, readFileSync(full, "utf8") + "\n" + decls);
+      continue;
+    }
+    const full = join(root, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, [...names].sort()
+      .map((n) => `pub mod ${n};`).join("\n") + "\n");
+    written.push(full);
+  }
+}
+
+export function emitComponents(modules: Module[],
+    components: ComponentIndex[],
+    opts: { remBasePx?: number; wf1?: boolean;
+      cssVars?: Record<string, string> } = {}): EmittedComponent[] {
+  const known = buildComponentResolver(modules, components);
+  const wf1Resolve = opts.wf1 ? buildWf1Resolver(modules) : undefined;
+  const byModule = new Map(modules.map((m) => [m.id, m]));
+  const out: EmittedComponent[] = [];
+  const seen = new Set<string>();
+  for (const comp of components) {
+    const mod = byModule.get(comp.module);
+    if (!mod) continue;
+    const emitted = emitComponent(mod, comp, known, { ...opts, wf1Resolve });
+    const key = `${emitted.rustModule}::${emitted.structName}`;
+    if (seen.has(key)) {
+      emitted.losses.push({ tier: "T1", construct: "wf2/duplicate-component",
+        file: comp.module, line: 1,
+        message: `duplicate component ${key} in same module; first emission kept` });
+      out.push({ ...emitted, code: "" });
+      continue;
+    }
+    seen.add(key);
+    out.push(emitted);
+  }
+  return out;
+}
+
+export function emitCrate(modules: Module[], components: ComponentIndex[],
+    opts: EmitCrateOptions): EmitCrateResult {
+  const emitted = emitComponents(modules, components,
+    { remBasePx: opts.remBasePx, wf1: !!opts.wf1, cssVars: opts.cssVars });
+  const losses = emitted.flatMap((c) => c.losses);
+  const wf1Map = new Map<string, Wf1Ref>();
+  for (const c of emitted) for (const r of c.wf1Refs) {
+    if (!r.target) wf1Map.set(`${r.module}#${r.name}`, r);
+    else if (r.host && !wf1Map.has(`host#${r.module}#${r.name}`)) {
+      wf1Map.set(`host#${r.module}#${r.name}`, r);
+      losses.push({ tier: "T1", construct: "wf2/host-binding", file: r.module,
+        line: 1, message: `${r.name} is import-then-export of host binding ${r.host}` });
+    }
+  }
+  const stubSeen = new Set<string>();
+  const wf1Stubs = [...wf1Map.values()].filter((r) => !r.target).filter((r) => {
+    const key = `${moduleFile(r.module)}#${snake(r.name === "default" ? "default" : r.name)}`;
+    if (stubSeen.has(key)) {
+      losses.push({ tier: "T1", construct: "wf2/duplicate-stub", file: r.module,
+        line: 1, message: `wf1 stub ${key} collides after snake_case; first kept` });
+      return false;
+    }
+    stubSeen.add(key);
+    return true;
+  });
+  for (const r of wf1Stubs)
+    losses.push({ tier: "T1", construct: "wf2/wf1-stub", file: r.module,
+      line: 1, message: `wf1 ${r.name} stubbed: ${r.reason ?? "unresolved"}` });
+
+  const written: string[] = [];
+  const src = join(opts.outDir, "src");
+  rmSync(src, { recursive: true, force: true }); // no stale modules
+  mkdirSync(src, { recursive: true });
+
+  // components grouped by module file (multiple components per file merge)
+  const compFiles = new Map<string, string[]>();
+  for (const c of emitted) {
+    const rel = moduleFile(c.module);
+    if (!compFiles.has(rel)) compFiles.set(rel, []);
+    compFiles.get(rel)!.push(c.code);
+  }
+  const header = "#[allow(unused_imports)]\nuse crate::support::*;\n" +
+    "use std::sync::{Arc, Mutex};\n\n";
+  writeModTree(join(src, "components"),
+    new Map([...compFiles].map(([k, v]) => [k, header + v.join("\n")])),
+    written);
+
+  // wf1 stubs grouped by module
+  const wf1Files = new Map<string, string[]>();
+  for (const r of wf1Stubs) {
+    const rel = moduleFile(r.module);
+    if (!wf1Files.has(rel)) wf1Files.set(rel, [
+      "use crate::support::*;\n"]);
+    wf1Files.get(rel)!.push(
+      `pub fn ${snake(r.name === "default" ? "default" : r.name)}` +
+      `(args: &[Value]) -> Value { let _ = args; ` +
+      `host(${rustStr("wf1:" + r.module + "#" + r.name)}).call(args) }`);
+  }
+  writeModTree(join(src, "wf1_stubs"),
+    new Map([...wf1Files].map(([k, v]) => [k, v.join("\n") + "\n"])),
+    written);
+
+  // One Value identity: with a real wf1 crate, support re-exports the
+  // canonical Value from it; standalone, the same source is emitted here.
+  writeFileSync(join(src, "support.rs"), opts.wf1
+    ? `// @generated: one canonical Value, re-exported from Workflow 1.\n` +
+      `pub use ${opts.wf1.crateName.replace(/-/g, "_")}::__slop::rt::*;\n`
+    : supportRs());
+  written.push(join(src, "support.rs"));
+  // Icon path data (lucide + hugeicons) for the icons actually imported
+  // by the emitted modules, extracted read-only from the source app.
+  const iconSymbols = new Map<string, Set<string>>();
+  for (const mod of modules) for (const imp of mod.imports) {
+    if (imp.source !== "lucide-react"
+      && imp.source !== "@hugeicons/core-free-icons") continue;
+    if (!iconSymbols.has(imp.source)) iconSymbols.set(imp.source, new Set());
+    for (const b of imp.bindings)
+      if (!b.typeOnly) iconSymbols.get(imp.source)!.add(b.imported);
+  }
+  const icons = new Map<string, IconData>();
+  const missingIcons: string[] = [];
+  for (const [source, symbols] of iconSymbols) {
+    const found = opts.appPath ? extractIcons(opts.appPath, source)
+      : new Map<string, IconData>();
+    for (const sym of symbols) {
+      const data = found.get(sym);
+      if (data) icons.set(sym, data);
+      else missingIcons.push(`${source}.${sym}`);
+    }
+  }
+  for (const sym of missingIcons.sort())
+    losses.push({ tier: "T1", construct: "wf2/icon-paths", file: "",
+      line: 1, message: `icon ${sym} path data not found in source ` +
+        `app node_modules; Icon node carries the name only` });
+  writeFileSync(join(src, "icons.rs"), iconTableRs(icons));
+  written.push(join(src, "icons.rs"));
+  writeFileSync(join(src, "lib.rs"),
+    "pub mod support;\npub mod icons;\npub mod components;\n" +
+    (wf1Stubs.length ? "pub mod wf1_stubs;\n" : "") +
+    (opts.wf1
+      ? `pub use ${opts.wf1.crateName.replace(/-/g, "_")} as wf1;\n` : "") +
+    "\n" +
+    "/// Child component instance state keyed by tree path, recursive so\n" +
+    "/// grandchildren persist across parent re-renders too.\n" +
+    "pub type ChildEntry = (std::sync::Arc<std::sync::Mutex<Vec<support::Value>>>,\n" +
+    "    ChildStates);\n" +
+    "#[derive(Clone, Default)]\n" +
+    "pub struct ChildStates(pub std::sync::Arc<std::sync::Mutex<\n" +
+    "    std::collections::HashMap<String, ChildEntry>>>);\n\n" +
+    "pub type ChildOrdinals = std::sync::Arc<std::sync::Mutex<\n" +
+    "    std::collections::HashMap<String, usize>>>;\n\n" +
+    "thread_local! {\n" +
+    "    static CHILD_STACK: std::cell::RefCell<Vec<(u64, ChildStates,\n" +
+    "        ChildOrdinals)>> = const { std::cell::RefCell::new(Vec::new()) };\n" +
+    "    static NEXT_INSTANCE: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };\n" +
+    "}\n" +
+    "pub fn next_instance_id() -> u64 { NEXT_INSTANCE.with(|c| {\n" +
+    "    let id = c.get(); c.set(id + 1); id }) }\n" +
+    "pub fn push_child_context(id: u64, states: ChildStates,\n" +
+    "    ordinals: ChildOrdinals) {\n" +
+    "    CHILD_STACK.with(|s| s.borrow_mut().push((id, states, ordinals))); }\n" +
+    "pub fn pop_child_context() {\n" +
+    "    CHILD_STACK.with(|s| { s.borrow_mut().pop(); }); }\n" +
+    "/// Key = tree path within the rendering parent instance: explicit key\n" +
+    "/// prop, else render ordinal per component id. No parent `self` is\n" +
+    "/// captured, so child instantiation inside closures compiles.\n" +
+    "pub fn child_entry(child_id: &str, key: Option<String>)\n" +
+    "    -> (String, Option<ChildEntry>) {\n" +
+    "    CHILD_STACK.with(|s| {\n" +
+    "        let stack = s.borrow();\n" +
+    "        match stack.last() {\n" +
+    "            Some((_, states, ordinals)) => {\n" +
+    "                let k = match key {\n" +
+    "                    Some(k) => format!(\"{0}#key:{1}\", child_id, k),\n" +
+    "                    None => { let mut o = ordinals.lock().unwrap();\n" +
+    "                        let n = o.entry(child_id.to_string()).or_insert(0);\n" +
+    "                        let k = format!(\"{0}#{1}\", child_id, n); *n += 1; k }\n" +
+    "                };\n" +
+    "                let existing = states.0.lock().unwrap().get(&k).cloned();\n" +
+    "                (k, existing)\n" +
+    "            }\n" +
+    "            None => (format!(\"{0}#detached\", child_id), None),\n" +
+    "        }\n" +
+    "    })\n" +
+    "}\n" +
+    "pub fn store_child_entry(key: String, entry: ChildEntry) {\n" +
+    "    CHILD_STACK.with(|s| {\n" +
+    "        if let Some((_, states, _)) = s.borrow().last() {\n" +
+    "            states.0.lock().unwrap().insert(key, entry);\n" +
+    "        }\n" +
+    "    });\n" +
+    "}\n");
+  written.push(join(src, "lib.rs"));
+  if (opts.mainRs) {
+    writeFileSync(join(src, "main.rs"), opts.mainRs);
+    written.push(join(src, "main.rs"));
+  }
+  const deps = [
+    `surface-node = { path = ${rustStr(opts.surfaceNodePath)} }`,
+    `serde_json = "1"`,
+    `regex = "1"`,
+    ...(opts.wf1
+      ? [`${opts.wf1.crateName} = { path = ${rustStr(opts.wf1.path)} }`] : []),
+    ...Object.entries(opts.extraDeps ?? {}).map(([k, v]) => `${k} = ${v}`),
+  ];
+  writeFileSync(join(opts.outDir, "Cargo.toml"),
+    `[package]\nname = ${rustStr(opts.crateName ?? "wf2-components")}\n` +
+    `version = "0.1.0"\nedition = "2021"\n\n[dependencies]\n` +
+    deps.join("\n") + "\n\n[workspace]\n");
+  written.push(join(opts.outDir, "Cargo.toml"));
+  return { components: emitted, losses, wf1Stubs, files: written };
+}
+
+export function lossSummary(losses: Loss[]) {
+  const by = new Map<string, { construct: string; tier: string;
+    files: Set<string>; occurrences: number }>();
+  for (const l of losses) {
+    const e = by.get(l.construct) ?? { construct: l.construct, tier: l.tier,
+      files: new Set<string>(), occurrences: 0 };
+    e.files.add(l.file); e.occurrences++;
+    by.set(l.construct, e);
+  }
+  return [...by.values()]
+    .map((e) => ({ construct: e.construct, tier: e.tier,
+      files: e.files.size, occurrences: e.occurrences }))
+    .sort((a, b) => b.occurrences - a.occurrences);
+}

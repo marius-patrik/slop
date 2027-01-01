@@ -25,6 +25,7 @@
 //   bun src/cli.ts incremental --to rust <dir> --out <dir> [--cache cache.json]
 //   bun src/cli.ts file --to python [--from ts] file.ts [--out file.py] [--json]
 //   bun src/cli.ts tsx-rune Component.tsx [--out component.rs] [--ir] [--report]
+//   bun src/cli.ts convert <app-path> --out <dir> [--dry-run] [--force] [--json]
 //
 // Contract: translated code -> stdout. Loss report JSON -> stderr, only with
 // --report, except on refusal where the report always goes to stderr.
@@ -110,6 +111,8 @@ Usage:
                       [--allow-lossy] [--report] [--json]
   bun src/cli.ts tsx-rune <file.tsx|-> [--out <file.rs>] [--ir]
                       [--allow-lossy] [--report]
+  bun src/cli.ts convert <app-path> --out <dir> [--force] [--json]
+  bun src/cli.ts convert <app-path> --dry-run
   bun src/cli.ts --help
 
 Options:
@@ -158,6 +161,7 @@ verify: 0 verified/compile-ok · 3 mismatch/compile-/run-failed · 4 skipped
 corpus: 0 no failures · 3 failures (or skips with --fail-on-skip)
 verify-tiers: 0 passed-requested · 2 refused · 3 failed · 4 incomplete
 loss/params/schema-hash/eject --check: 0 clean · 2 refused/invalid/dead/mismatch
+convert: 0 clean · 2 converted with named losses · 1 failed (dry-run scan: 0)
 Code goes to stdout; reports and errors go to stderr, so stdout stays pipeable.
 `;
 
@@ -198,6 +202,7 @@ type Args = {
   cache?: string;
   mode?: string;
   ir: boolean;
+  dryRun: boolean;
 };
 
 class UsageError extends Error {}
@@ -206,7 +211,7 @@ function parseArgs(argv: string[]): Args {
   const args: Args = { command: "", allowLossy: false, report: false,
     compileOnly: false, failOnSkip: false, json: false, all: false, include: [], exclude: [], noCopy: false,
     rest: [], capabilities: false, manifest: false, compose: false, explain: false,
-    check: false, force: false, ir: false };
+    check: false, force: false, ir: false, dryRun: false };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -252,6 +257,7 @@ function parseArgs(argv: string[]): Args {
       case "--cache": args.cache = value("--cache"); break;
       case "--mode": args.mode = value("--mode"); break;
       case "--ir": args.ir = true; break;
+      case "--dry-run": case "--scan": args.dryRun = true; break;
       case "--help": case "-h": positional.push("--help"); break;
       default:
         if (a.startsWith("-") && a !== "-") throw new UsageError(`unknown option "${a}"`);
@@ -732,9 +738,12 @@ async function run(argv: string[]): Promise<number> {
     case "incremental": return runIncremental(args);
     case "file": return runFile(args);
     case "tsx-rune": return runTsxRune(args);
+    case "convert": return (await import("./convert/driver/index")).runConvertCli({
+      appPath: args.file, out: args.out, dryRun: args.dryRun,
+      force: args.force, json: args.json });
   }
   if (args.command !== "translate" && args.command !== "framework" && args.command !== "verify")
-    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | verify | corpus | list | presets | lsp-bootstrap | stitch | loss | verify-tiers | eject | params | schema-hash | incremental | file | tsx-rune)`);
+    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | verify | corpus | list | presets | lsp-bootstrap | stitch | loss | verify-tiers | eject | params | schema-hash | incremental | file | tsx-rune | convert)`);
   if (!args.to) throw new UsageError(`--to is required for ${args.command}`);
   if (!args.file)
     throw new UsageError(`${args.command} needs an input file (or "-" for stdin)`);
