@@ -92,7 +92,7 @@ export function scanAppCss(root: string):
 async function runPool(root: string, files: string[],
                        opts: ConvertOptions): Promise<FileResult[]> {
   const timeoutMs = opts.timeoutMs ?? 15000;
-  const nWorkers = Math.max(1, Math.min(opts.workers ?? cpus().length, 16, files.length));
+  const nWorkers = Math.max(1, Math.min(opts.workers ?? (Number(process.env.SLOP_WORKERS) || cpus().length), 16, files.length));
   const css = scanAppCss(root);
   const aliases = loadAliases(root);
   const results: FileResult[] = new Array(files.length);
