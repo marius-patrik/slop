@@ -4,7 +4,14 @@
 // and support re-exports the one canonical Value from there. Only refs
 // that cannot resolve to a wf1 item keep stubs (crate::wf1_stubs), each
 // a named wf2/wf1-stub loss with its exact reason.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+/** Write only when content changed: re-emission must not invalidate
+ *  cargo fingerprints for unchanged modules (shell iteration speed). */
+export function writeIfChanged(path: string, content: string): void {
+  if (existsSync(path) && readFileSync(path, "utf8") === content) return;
+  writeFileSync(path, content);
+}
 import { dirname, join } from "node:path";
 import type { ComponentIndex, Loss, Module } from "../ir";
 import {
@@ -49,7 +56,7 @@ function writeModTree(root: string, files: Map<string, string>,
   for (const [rel, content] of files) {
     const full = join(root, rel);
     mkdirSync(dirname(full), { recursive: true });
-    writeFileSync(full, content);
+    writeIfChanged(full, content);
     written.push(full);
     let d = dirname(rel);
     while (d !== ".") { dirs.add(d); d = dirname(d); }
@@ -74,12 +81,12 @@ function writeModTree(root: string, files: Map<string, string>,
       const full = join(root, sibling);
       const decls = [...names].sort()
         .map((n) => `pub mod ${n};`).join("\n") + "\n";
-      writeFileSync(full, readFileSync(full, "utf8") + "\n" + decls);
+      writeIfChanged(full, readFileSync(full, "utf8") + "\n" + decls);
       continue;
     }
     const full = join(root, rel);
     mkdirSync(dirname(full), { recursive: true });
-    writeFileSync(full, [...names].sort()
+    writeIfChanged(full, [...names].sort()
       .map((n) => `pub mod ${n};`).join("\n") + "\n");
     written.push(full);
   }
@@ -176,7 +183,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
 
   // One Value identity: with a real wf1 crate, support re-exports the
   // canonical Value from it; standalone, the same source is emitted here.
-  writeFileSync(join(src, "support.rs"), opts.wf1
+  writeIfChanged(join(src, "support.rs"), opts.wf1
     ? `// @generated: one canonical Value, re-exported from Workflow 1.\n` +
       `pub use ${opts.wf1.crateName.replace(/-/g, "_")}::__slop::rt::*;\n`
     : supportRs());
@@ -206,9 +213,9 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     losses.push({ tier: "T1", construct: "wf2/icon-paths", file: "",
       line: 1, message: `icon ${sym} path data not found in source ` +
         `app node_modules; Icon node carries the name only` });
-  writeFileSync(join(src, "icons.rs"), iconTableRs(icons));
+  writeIfChanged(join(src, "icons.rs"), iconTableRs(icons));
   written.push(join(src, "icons.rs"));
-  writeFileSync(join(src, "lib.rs"),
+  writeIfChanged(join(src, "lib.rs"),
     "pub mod support;\npub mod icons;\npub mod components;\n" +
     (wf1Stubs.length ? "pub mod wf1_stubs;\n" : "") +
     (opts.wf1
@@ -240,6 +247,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     "/// captured, so child instantiation inside closures compiles.\n" +
     "pub fn child_entry(child_id: &str, key: Option<String>)\n" +
     "    -> (String, Option<ChildEntry>) {\n" +
+    "    if std::env::var_os(\"SLOP_TRACE_RENDER\").is_some() { eprintln!(\"entry {child_id}\"); }\n" +
     "    CHILD_STACK.with(|s| {\n" +
     "        let stack = s.borrow();\n" +
     "        match stack.last() {\n" +
@@ -258,6 +266,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     "    })\n" +
     "}\n" +
     "pub fn store_child_entry(key: String, entry: ChildEntry) {\n" +
+    "    if std::env::var_os(\"SLOP_TRACE_RENDER\").is_some() { eprintln!(\"store {key}\"); }\n" +
     "    CHILD_STACK.with(|s| {\n" +
     "        if let Some((_, states, _)) = s.borrow().last() {\n" +
     "            states.0.lock().unwrap().insert(key, entry);\n" +
@@ -266,7 +275,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     "}\n");
   written.push(join(src, "lib.rs"));
   if (opts.mainRs) {
-    writeFileSync(join(src, "main.rs"), opts.mainRs);
+    writeIfChanged(join(src, "main.rs"), opts.mainRs);
     written.push(join(src, "main.rs"));
   }
   const deps = [
@@ -277,7 +286,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
       ? [`${opts.wf1.crateName} = { path = ${rustStr(opts.wf1.path)} }`] : []),
     ...Object.entries(opts.extraDeps ?? {}).map(([k, v]) => `${k} = ${v}`),
   ];
-  writeFileSync(join(opts.outDir, "Cargo.toml"),
+  writeIfChanged(join(opts.outDir, "Cargo.toml"),
     `[package]\nname = ${rustStr(opts.crateName ?? "wf2-components")}\n` +
     `version = "0.1.0"\nedition = "2021"\n\n[dependencies]\n` +
     deps.join("\n") + "\n\n[workspace]\n");

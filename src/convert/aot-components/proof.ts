@@ -2,8 +2,7 @@
 // Usage: bun src/convert/aot-components/proof.ts [outDir] [file...]
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadAliases, makeResolver } from "../frontend/resolve";
-import { lowerModule } from "../frontend/lower";
+import { componentClosure } from "./closure";
 import { emitCrate, lossSummary } from "./emit";
 import { deriveRemBase } from "./rem-base";
 
@@ -156,47 +155,9 @@ fn main() {
 if (import.meta.main) {
   const outDir = process.argv[2] ?? "/home/hatch/workspace/tmp-work/wf2-proof";
   const files = process.argv.slice(3).length ? process.argv.slice(3) : PROOF_FILES;
-  const resolver = makeResolver(DOCKFLOW, loadAliases(DOCKFLOW));
-  // Transitive closure: child components (Skeleton/Button via barrel
-  // shims) must be in the emission set or they render as placeholders.
-  const modules = [], components = [];
-  const seen = new Set<string>();
-  const queue = [...files];
-  while (queue.length && seen.size < 600) {
-    const f = queue.shift()!;
-    if (seen.has(f)) continue;
-    seen.add(f);
-    let src: string;
-    try { src = readFileSync(join(DOCKFLOW, f), "utf8"); }
-    catch { continue; }
-    const r = lowerModule(f, src, resolver);
-    modules.push(r.module); components.push(...r.components);
-    // Only follow imports actually used as JSX tags (child components),
-    // plus re-export chains from included barrel modules. Following every
-    // import pulls unrelated modules into the proof crate.
-    const tags = new Set<string>();
-    const scan = (x: any) => {
-      if (!x || typeof x !== "object") return;
-      if (x.k === "jsx") {
-        const t = typeof x.tag === "string" ? x.tag
-          : x.tag?.k === "member" && x.tag.object?.k === "name"
-            ? x.tag.object.name : null;
-        if (t) tags.add(t);
-      }
-      for (const v of Object.values(x))
-        if (Array.isArray(v)) v.forEach(scan); else scan(v);
-    };
-    scan(r.module.body);
-    for (const imp of r.module.imports)
-      if (imp.resolved && imp.bindings.some((b) => tags.has(b.local))
-          && !seen.has(imp.resolved)) queue.push(imp.resolved);
-    for (const e of r.module.exports)
-      if (e.from) {
-        const t = resolver(e.from, f);
-        if (t.resolved && !seen.has(t.resolved)) queue.push(t.resolved);
-      }
-  }
-  console.log(`closure: ${seen.size} modules, ${components.length} components`);
+  const { modules, components, files: seenFiles } =
+    componentClosure(DOCKFLOW, files);
+  console.log(`closure: ${seenFiles.length} modules, ${components.length} components`);
   const remBase = deriveRemBase(DOCKFLOW);
   console.log(`rem base: ${remBase.px}px (${remBase.source})`);
   const result = emitCrate(modules, components, {

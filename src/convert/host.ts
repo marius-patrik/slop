@@ -95,6 +95,37 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
       "addResourceBundle", "exists", "language"],
     note: "same i18n store as react-i18next; register bundles via addResourceBundle",
   },
+  "better-auth/react": {
+    tier: "partial",
+    symbols: ["createAuthClient"],
+    note: "client object with useSession (null session, signed-out) and actions resolving {data,error}; no network",
+  },
+  "better-auth/client/plugins": {
+    tier: "partial",
+    symbols: ["twoFactorClient"],
+    note: "plugin descriptor object; auth flows not modelled",
+  },
+  "@better-auth/passkey/client": {
+    tier: "partial",
+    symbols: ["passkeyClient"],
+    note: "plugin descriptor object; passkey ceremonies not modelled",
+  },
+  "@trpc/tanstack-react-query": {
+    tier: "partial",
+    symbols: ["createTRPCContext"],
+    note: "TRPCProvider fragment, useTRPC procedure proxy: queryOptions/mutationOptions build react-query options resolving null; no network",
+  },
+  "zustand": {
+    tier: "provided",
+    symbols: ["create", "createStore", "useStore"],
+    note: "create()(initializer) stores: selector hook, getState/setState/subscribe; state is the initializer object",
+  },
+  "zustand/middleware": {
+    tier: "partial",
+    symbols: ["persist", "devtools", "subscribeWithSelector", "redux",
+      "createJSONStorage"],
+    note: "middleware passes the initializer through; persist rehydration/write-through not modelled",
+  },
   "@tanstack/react-query": {
     tier: "provided",
     symbols: ["useQuery", "useMutation", "useQueryClient", "QueryClient",

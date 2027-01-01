@@ -1,0 +1,1176 @@
+{
+  "kind": "fragment",
+  "key": "undefined",
+  "style": {},
+  "attrs": {
+    "client": "[function]",
+    "component": "AppProviders"
+  },
+  "children": [
+    {
+      "kind": "custom",
+      "style": {},
+      "attrs": {
+        "component": "TRPCProvider",
+        "name": "TRPCProvider",
+        "queryClient": "[function]",
+        "trpcClient": "[function]"
+      },
+      "children": [
+        {
+          "kind": "fragment",
+          "style": {},
+          "attrs": {
+            "component": "DelayedTooltipProvider",
+            "data-slot": "tooltip-provider",
+            "delay": 400.0
+          },
+          "children": [
+            {
+              "kind": "fragment",
+              "style": {},
+              "children": [
+                {
+                  "kind": "box",
+                  "style": {
+                    "background": {
+                      "r": 1,
+                      "g": 1,
+                      "b": 1,
+                      "a": 255
+                    },
+                    "color": {
+                      "r": 250,
+                      "g": 250,
+                      "b": 250,
+                      "a": 255
+                    }
+                  },
+                  "attrs": {
+                    "component": "DockflowShell",
+                    "data-centered-layout": null,
+                    "data-window-backdrop": true,
+                    "data-zen-mode": null,
+                    "tag": "div"
+                  },
+                  "children": [
+                    {
+                      "kind": "box",
+                      "style": {},
+                      "attrs": {
+                        "href": "#main-content",
+                        "tag": "a"
+                      },
+                      "children": [
+                        {
+                          "kind": "text",
+                          "style": {},
+                          "text": "Skip to workspace"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "custom",
+                      "style": {
+                        "flex_direction": "column",
+                        "height": {
+                          "unit": "percent",
+                          "value": 100.0
+                        },
+                        "min_height": {
+                          "unit": "px",
+                          "value": 0.0
+                        }
+                      },
+                      "attrs": {
+                        "component": "SidebarProvider",
+                        "name": "SidebarContext.Provider",
+                        "value": null
+                      },
+                      "children": [
+                        {
+                          "kind": "row",
+                          "style": {
+                            "display": "flex",
+                            "width": {
+                              "unit": "percent",
+                              "value": 100.0
+                            },
+                            "background": {
+                              "r": 1,
+                              "g": 1,
+                              "b": 1,
+                              "a": 255
+                            },
+                            "extra": {
+                              "--marker": "group"
+                            }
+                          },
+                          "attrs": {
+                            "data-slot": "sidebar-wrapper",
+                            "onOpenChange": "[function]",
+                            "open": "[function]",
+                            "tag": "div"
+                          },
+                          "children": [
+                            {
+                              "kind": "fragment",
+                              "style": {},
+                              "children": [
+                                {
+                                  "kind": "custom",
+                                  "style": {},
+                                  "attrs": {
+                                    "collisionDetection": "[host:@dnd-kit/core.closestCenter]",
+                                    "component": "ShellLayoutProvider",
+                                    "name": "DndContext",
+                                    "sensors": null
+                                  },
+                                  "handlers": [
+                                    {
+                                      "event": "dragstart",
+                                      "name": "shell_layout_provider_h0"
+                                    },
+                                    {
+                                      "event": "dragover",
+                                      "name": "shell_layout_provider_h1"
+                                    },
+                                    {
+                                      "event": "dragend",
+                                      "name": "shell_layout_provider_h2"
+                                    },
+                                    {
+                                      "event": "dragcancel",
+                                      "name": "shell_layout_provider_h3"
+                                    }
+                                  ],
+                                  "children": [
+                                    {
+                                      "kind": "fragment",
+                                      "style": {},
+                                      "children": [
+                                        {
+                                          "kind": "fragment",
+                                          "style": {},
+                                          "attrs": {
+                                            "component": "GlobalContextMenuHost"
+                                          }
+                                        },
+                                        {
+                                          "kind": "fragment",
+                                          "style": {},
+                                          "children": [
+                                            {
+                                              "kind": "fragment",
+                                              "style": {}
+                                            },
+                                            {
+                                              "kind": "fragment",
+                                              "style": {}
+                                            },
+                                            {
+                                              "kind": "row",
+                                              "style": {
+                                                "display": "flex",
+                                                "width": {
+                                                  "unit": "percent",
+                                                  "value": 100.0
+                                                },
+                                                "min_height": {
+                                                  "unit": "px",
+                                                  "value": 0.0
+                                                },
+                                                "flex_grow": 1.0,
+                                                "flex_shrink": 1.0,
+                                                "flex_basis": {
+                                                  "unit": "px",
+                                                  "value": 0.0
+                                                }
+                                              },
+                                              "attrs": {
+                                                "tag": "div"
+                                              },
+                                              "children": [
+                                                {
+                                                  "kind": "fragment",
+                                                  "style": {}
+                                                },
+                                                {
+                                                  "kind": "col",
+                                                  "style": {
+                                                    "display": "flex",
+                                                    "flex_direction": "column",
+                                                    "width": {
+                                                      "unit": "percent",
+                                                      "value": 100.0
+                                                    },
+                                                    "min_width": {
+                                                      "unit": "px",
+                                                      "value": 0.0
+                                                    },
+                                                    "min_height": {
+                                                      "unit": "px",
+                                                      "value": 0.0
+                                                    },
+                                                    "flex_grow": 1.0,
+                                                    "flex_shrink": 1.0,
+                                                    "background": {
+                                                      "r": 0,
+                                                      "g": 0,
+                                                      "b": 0,
+                                                      "a": 0
+                                                    },
+                                                    "position": "relative",
+                                                    "flex_basis": {
+                                                      "unit": "px",
+                                                      "value": 0.0
+                                                    }
+                                                  },
+                                                  "attrs": {
+                                                    "component": "SidebarInset",
+                                                    "data-slot": "sidebar-inset",
+                                                    "tag": "div"
+                                                  },
+                                                  "children": [
+                                                    {
+                                                      "kind": "fragment",
+                                                      "style": {}
+                                                    },
+                                                    {
+                                                      "kind": "box",
+                                                      "style": {
+                                                        "padding": {
+                                                          "top": 2.0,
+                                                          "right": 2.0,
+                                                          "bottom": 2.0,
+                                                          "left": 2.0
+                                                        },
+                                                        "width": {
+                                                          "unit": "percent",
+                                                          "value": 100.0
+                                                        },
+                                                        "min_height": {
+                                                          "unit": "px",
+                                                          "value": 0.0
+                                                        },
+                                                        "flex_grow": 1.0,
+                                                        "flex_shrink": 1.0,
+                                                        "background": {
+                                                          "r": 0,
+                                                          "g": 0,
+                                                          "b": 0,
+                                                          "a": 0
+                                                        },
+                                                        "position": "relative",
+                                                        "align_self": "center",
+                                                        "flex_basis": {
+                                                          "unit": "px",
+                                                          "value": 0.0
+                                                        },
+                                                        "outline": "2px solid transparent",
+                                                        "outline_offset": 2.0
+                                                      },
+                                                      "attrs": {
+                                                        "id": "main-content",
+                                                        "tabIndex": -1.0,
+                                                        "tag": "main"
+                                                      },
+                                                      "children": [
+                                                        {
+                                                          "kind": "box",
+                                                          "style": {
+                                                            "width": {
+                                                              "unit": "percent",
+                                                              "value": 100.0
+                                                            },
+                                                            "height": {
+                                                              "unit": "percent",
+                                                              "value": 100.0
+                                                            },
+                                                            "min_width": {
+                                                              "unit": "px",
+                                                              "value": 0.0
+                                                            },
+                                                            "min_height": {
+                                                              "unit": "px",
+                                                              "value": 0.0
+                                                            },
+                                                            "color": {
+                                                              "r": 250,
+                                                              "g": 250,
+                                                              "b": 250,
+                                                              "a": 255
+                                                            },
+                                                            "position": "relative"
+                                                          },
+                                                          "attrs": {
+                                                            "data-secondary-location": null,
+                                                            "data-secondary-open": null,
+                                                            "data-secondary-sidebar-open": null,
+                                                            "data-secondary-sidebar-side": null,
+                                                            "tag": "div"
+                                                          },
+                                                          "children": [
+                                                            {
+                                                              "kind": "custom",
+                                                              "style": {
+                                                                "height": {
+                                                                  "unit": "percent",
+                                                                  "value": 100.0
+                                                                }
+                                                              },
+                                                              "attrs": {
+                                                                "component": "DockviewReact",
+                                                                "components": "[function]",
+                                                                "defaultTabComponent": "[function]",
+                                                                "floatingGroupBounds": "boundedWithinViewport",
+                                                                "floatingGroupDragHandle": "tabbar",
+                                                                "leftHeaderActionsComponent": "[function]",
+                                                                "name": "DockviewReact",
+                                                                "pinnedTabs": {
+                                                                  "compact": false,
+                                                                  "contextMenuItem": false,
+                                                                  "enabled": false
+                                                                },
+                                                                "rightHeaderActionsComponent": "[function]",
+                                                                "tabComponents": "[function]",
+                                                                "theme": "[host:dockview-react.themeLight]"
+                                                              },
+                                                              "handlers": [
+                                                                {
+                                                                  "event": "ready",
+                                                                  "name": "dockflow_shell_h0"
+                                                                }
+                                                              ]
+                                                            },
+                                                            {
+                                                              "kind": "fragment",
+                                                              "style": {}
+                                                            },
+                                                            {
+                                                              "kind": "fragment",
+                                                              "style": {}
+                                                            }
+                                                          ]
+                                                        }
+                                                      ]
+                                                    },
+                                                    {
+                                                      "kind": "fragment",
+                                                      "style": {}
+                                                    }
+                                                  ]
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "kind": "fragment",
+                                              "style": {}
+                                            },
+                                            {
+                                              "kind": "fragment",
+                                              "style": {}
+                                            }
+                                          ]
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "kind": "custom",
+                                      "style": {},
+                                      "attrs": {
+                                        "component": "DragOverlay",
+                                        "dropAnimation": {
+                                          "duration": null,
+                                          "easing": "cubic-bezier(0.4, 0, 0.2, 1)"
+                                        },
+                                        "name": "DragOverlay"
+                                      },
+                                      "children": [
+                                        {
+                                          "kind": "fragment",
+                                          "style": {}
+                                        }
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {}
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {}
+                    },
+                    {
+                      "kind": "fragment",
+                      "key": "anonymous",
+                      "style": {},
+                      "attrs": {
+                        "component": "CoachMarks"
+                      }
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "WindowEdgeResizeHandles"
+                      }
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "Suspense",
+                        "fallback": null
+                      },
+                      "children": [
+                        {
+                          "kind": "fragment",
+                          "style": {},
+                          "attrs": {
+                            "component": "RemoteServerStartupGate"
+                          }
+                        },
+                        {
+                          "kind": "fragment",
+                          "style": {},
+                          "attrs": {
+                            "component": "RemoteSessionDialogs"
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "ClipboardSync"
+                      }
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "SessionExpiryWarning"
+                      }
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "MruSwitcher"
+                      }
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "WindowOverview"
+                      },
+                      "children": [
+                        {
+                          "kind": "fragment",
+                          "style": {}
+                        },
+                        {
+                          "kind": "fragment",
+                          "style": {}
+                        },
+                        {
+                          "kind": "fragment",
+                          "style": {}
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "WindowModeIndicator"
+                      }
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "Suspense",
+                        "fallback": null
+                      },
+                      "children": [
+                        {
+                          "kind": "fragment",
+                          "style": {},
+                          "attrs": {
+                            "component": "McpUiCommandHost"
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "ContextProducers"
+                      }
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "Suspense",
+                        "fallback": null
+                      },
+                      "children": [
+                        {
+                          "kind": "fragment",
+                          "style": {},
+                          "attrs": {
+                            "component": "KeychainBridgeHost"
+                          }
+                        },
+                        {
+                          "kind": "fragment",
+                          "style": {},
+                          "attrs": {
+                            "component": "KeychainShareRedeemHost"
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "LazyDialogs",
+                        "fallback": null
+                      },
+                      "children": [
+                        {
+                          "kind": "fragment",
+                          "style": {}
+                        },
+                        {
+                          "kind": "fragment",
+                          "style": {}
+                        },
+                        {
+                          "kind": "fragment",
+                          "style": {}
+                        },
+                        {
+                          "kind": "fragment",
+                          "style": {},
+                          "attrs": {
+                            "component": "InviteAcceptDialog"
+                          }
+                        },
+                        {
+                          "kind": "fragment",
+                          "style": {},
+                          "attrs": {
+                            "component": "ManageHostsHost"
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {}
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {}
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "NativeUpdateCheck"
+                      }
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "ConfirmDialogHost",
+                        "data-slot": "alert-dialog",
+                        "onOpenChange": "[function]",
+                        "open": false
+                      },
+                      "children": [
+                        {
+                          "kind": "fragment",
+                          "style": {},
+                          "attrs": {
+                            "component": "AlertDialogContent",
+                            "data-slot": "alert-dialog-portal"
+                          },
+                          "children": [
+                            {
+                              "kind": "overlay",
+                              "style": {
+                                "position": "fixed",
+                                "z_index": 50,
+                                "inset": {
+                                  "top": {
+                                    "unit": "px",
+                                    "value": 0.0
+                                  },
+                                  "right": {
+                                    "unit": "px",
+                                    "value": 0.0
+                                  },
+                                  "bottom": {
+                                    "unit": "px",
+                                    "value": 0.0
+                                  },
+                                  "left": {
+                                    "unit": "px",
+                                    "value": 0.0
+                                  }
+                                },
+                                "extra": {
+                                  "isolation": "isolate",
+                                  "transition-duration": "var(--motion-duration-fast)"
+                                },
+                                "variants": {
+                                  "data-closed": {
+                                    "extra": {
+                                      "--tw-exit-opacity": "0",
+                                      "animation-name": "exit"
+                                    }
+                                  },
+                                  "data-open": {
+                                    "extra": {
+                                      "--tw-enter-opacity": "0",
+                                      "animation-name": "enter"
+                                    }
+                                  }
+                                }
+                              },
+                              "attrs": {
+                                "component": "AlertDialogOverlay",
+                                "data-slot": "alert-dialog-overlay"
+                              }
+                            },
+                            {
+                              "kind": "overlay",
+                              "style": {
+                                "display": "grid",
+                                "gap": 14.0,
+                                "padding": {
+                                  "top": 14.0,
+                                  "right": 14.0,
+                                  "bottom": 14.0,
+                                  "left": 14.0
+                                },
+                                "width": {
+                                  "unit": "percent",
+                                  "value": 100.0
+                                },
+                                "background": {
+                                  "r": 6,
+                                  "g": 6,
+                                  "b": 6,
+                                  "a": 255
+                                },
+                                "color": {
+                                  "r": 250,
+                                  "g": 250,
+                                  "b": 250,
+                                  "a": 255
+                                },
+                                "border_radius": 12.75,
+                                "overflow": "auto",
+                                "position": "fixed",
+                                "z_index": 50,
+                                "inset": {
+                                  "top": {
+                                    "unit": "percent",
+                                    "value": 50.0
+                                  },
+                                  "left": {
+                                    "unit": "percent",
+                                    "value": 50.0
+                                  }
+                                },
+                                "outline": "2px solid transparent",
+                                "outline_offset": 2.0,
+                                "grid_template_columns": "minmax(0,1fr)",
+                                "overflow_wrap": "break-word",
+                                "extra": {
+                                  "--marker": "group",
+                                  "--ring-width": "var(--border-width)",
+                                  "--translate-x": "-50%",
+                                  "--translate-y": "-50%",
+                                  "--tw-ring-color": "color-mix(in oklab, var(--foreground) 10%, transparent)",
+                                  "transition-duration": "var(--motion-duration-fast)"
+                                },
+                                "variants": {
+                                  "[&>*]": {
+                                    "min_width": {
+                                      "unit": "px",
+                                      "value": 0.0
+                                    }
+                                  },
+                                  "data-[size=default]": {},
+                                  "data-[size=default]:sm": {},
+                                  "data-[size=sm]": {},
+                                  "data-closed": {
+                                    "extra": {
+                                      "--tw-exit-opacity": "0",
+                                      "--tw-exit-scale": "0.95",
+                                      "animation-name": "exit"
+                                    }
+                                  },
+                                  "data-open": {
+                                    "extra": {
+                                      "--tw-enter-opacity": "0",
+                                      "--tw-enter-scale": "0.95",
+                                      "animation-name": "enter"
+                                    }
+                                  }
+                                }
+                              },
+                              "attrs": {
+                                "component": "AlertDialogPrimitive.Popup",
+                                "data-size": "default",
+                                "data-slot": "alert-dialog-content",
+                                "ref": "[function]"
+                              },
+                              "children": [
+                                {
+                                  "kind": "grid",
+                                  "style": {
+                                    "display": "grid",
+                                    "gap": 5.25,
+                                    "min_width": {
+                                      "unit": "px",
+                                      "value": 0.0
+                                    },
+                                    "align_items": "center",
+                                    "text_align": "center",
+                                    "justify_items": "center",
+                                    "grid_template_rows": "auto 1fr",
+                                    "variants": {
+                                      "has-data-[slot=alert-dialog-media]": {
+                                        "gap": 14.0,
+                                        "grid_template_rows": "auto auto 1fr"
+                                      },
+                                      "sm:group-data-[size=default]/alert-dialog-content": {
+                                        "align_items": "start",
+                                        "text_align": "start",
+                                        "justify_items": "start"
+                                      },
+                                      "sm:group-data-[size=default]/alert-dialog-content:has-data-[slot=alert-dialog-media]": {
+                                        "grid_template_rows": "auto 1fr"
+                                      }
+                                    }
+                                  },
+                                  "attrs": {
+                                    "component": "AlertDialogHeader",
+                                    "data-slot": "alert-dialog-header",
+                                    "tag": "div"
+                                  },
+                                  "children": [
+                                    {
+                                      "kind": "box",
+                                      "style": {
+                                        "min_width": {
+                                          "unit": "px",
+                                          "value": 0.0
+                                        },
+                                        "font_size": 14.0,
+                                        "font_weight": 500,
+                                        "line_height": 1.4,
+                                        "overflow_wrap": "break-word",
+                                        "variants": {
+                                          "sm:group-data-[size=default]/alert-dialog-content:group-has-data-[slot=alert-dialog-media]/alert-dialog-content": {
+                                            "grid_column": "2"
+                                          }
+                                        }
+                                      },
+                                      "attrs": {
+                                        "component": "AlertDialogTitle",
+                                        "data-slot": "alert-dialog-title"
+                                      },
+                                      "children": [
+                                        {
+                                          "kind": "fragment",
+                                          "style": {}
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "kind": "fragment",
+                                      "style": {}
+                                    }
+                                  ]
+                                },
+                                {
+                                  "kind": "fragment",
+                                  "style": {}
+                                },
+                                {
+                                  "kind": "row",
+                                  "style": {
+                                    "display": "flex",
+                                    "flex_direction": "column-reverse",
+                                    "gap": 7.0,
+                                    "padding": {
+                                      "top": 14.0,
+                                      "right": 14.0,
+                                      "bottom": 14.0,
+                                      "left": 14.0
+                                    },
+                                    "margin": {
+                                      "top": 0.0,
+                                      "right": -14.0,
+                                      "bottom": 14.0,
+                                      "left": -14.0
+                                    },
+                                    "min_width": {
+                                      "unit": "px",
+                                      "value": 0.0
+                                    },
+                                    "background": {
+                                      "r": 38,
+                                      "g": 38,
+                                      "b": 38,
+                                      "a": 128
+                                    },
+                                    "border_width": 1.0,
+                                    "flex_wrap": "wrap",
+                                    "extra": {
+                                      "border-bottom-left-radius": "var(--dialog-radius)"
+                                    },
+                                    "variants": {
+                                      "[&_[data-slot=button]]": {
+                                        "min_width": {
+                                          "unit": "px",
+                                          "value": 0.0
+                                        },
+                                        "max_width": {
+                                          "unit": "percent",
+                                          "value": 100.0
+                                        },
+                                        "flex_shrink": 1.0,
+                                        "white_space": "normal"
+                                      },
+                                      "group-data-[size=sm]/alert-dialog-content": {
+                                        "display": "grid",
+                                        "grid_template_columns": "minmax(0,1fr) minmax(0,1fr)"
+                                      },
+                                      "sm": {
+                                        "flex_direction": "row",
+                                        "justify_content": "flex-end"
+                                      }
+                                    }
+                                  },
+                                  "attrs": {
+                                    "component": "AlertDialogFooter",
+                                    "data-slot": "alert-dialog-footer",
+                                    "tag": "div"
+                                  },
+                                  "children": [
+                                    {
+                                      "kind": "button",
+                                      "style": {},
+                                      "attrs": {
+                                        "component": "AlertDialogCancel",
+                                        "data-slot": "alert-dialog-cancel",
+                                        "render": "[node]"
+                                      },
+                                      "children": [
+                                        {
+                                          "kind": "text",
+                                          "style": {},
+                                          "text": "confirmDialog.cancel"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "kind": "box",
+                                      "style": {
+                                        "display": "inline-flex",
+                                        "gap": 5.25,
+                                        "padding": {
+                                          "top": 3.5,
+                                          "right": 8.75,
+                                          "bottom": 3.5,
+                                          "left": 8.75
+                                        },
+                                        "min_width": {
+                                          "unit": "px",
+                                          "value": 0.0
+                                        },
+                                        "min_height": {
+                                          "unit": "px",
+                                          "value": 28.0
+                                        },
+                                        "max_width": {
+                                          "unit": "percent",
+                                          "value": 100.0
+                                        },
+                                        "flex_shrink": 1.0,
+                                        "align_items": "center",
+                                        "justify_content": "center",
+                                        "background": {
+                                          "r": 229,
+                                          "g": 229,
+                                          "b": 229,
+                                          "a": 255
+                                        },
+                                        "color": {
+                                          "r": 23,
+                                          "g": 23,
+                                          "b": 23,
+                                          "a": 255
+                                        },
+                                        "border_width": 1.0,
+                                        "border_color": {
+                                          "r": 0,
+                                          "g": 0,
+                                          "b": 0,
+                                          "a": 0
+                                        },
+                                        "border_radius": 8.75,
+                                        "font_size": 12.25,
+                                        "font_weight": 500,
+                                        "overflow": "hidden",
+                                        "line_height": 17.5,
+                                        "white_space": "normal",
+                                        "user_select": "none",
+                                        "outline": "2px solid transparent",
+                                        "outline_offset": 2.0,
+                                        "extra": {
+                                          "--marker": "group",
+                                          "transition-duration": "var(--motion-duration-fast)",
+                                          "transition-property": "color,background-color,border-color,box-shadow,transform"
+                                        },
+                                        "variants": {
+                                          "[&_svg:not([class*='size-'])]": {
+                                            "width": {
+                                              "unit": "px",
+                                              "value": 14.0
+                                            },
+                                            "height": {
+                                              "unit": "px",
+                                              "value": 14.0
+                                            }
+                                          },
+                                          "[&_svg]": {
+                                            "flex_shrink": 0.0,
+                                            "pointer_events": "none"
+                                          },
+                                          "active:not-aria-[haspopup]": {
+                                            "extra": {
+                                              "--translate-y": "1px"
+                                            }
+                                          },
+                                          "aria-invalid": {
+                                            "border_color": {
+                                              "r": 214,
+                                              "g": 36,
+                                              "b": 46,
+                                              "a": 255
+                                            },
+                                            "extra": {
+                                              "--ring-width": "var(--ring-width)",
+                                              "--tw-ring-color": "color-mix(in oklab, var(--destructive) 20%, transparent)"
+                                            }
+                                          },
+                                          "dark:aria-invalid": {
+                                            "border_color": {
+                                              "r": 214,
+                                              "g": 36,
+                                              "b": 46,
+                                              "a": 128
+                                            },
+                                            "extra": {
+                                              "--tw-ring-color": "color-mix(in oklab, var(--destructive) 40%, transparent)"
+                                            }
+                                          },
+                                          "disabled": {
+                                            "opacity": 0.5,
+                                            "cursor": "not-allowed"
+                                          },
+                                          "focus-visible": {
+                                            "border_color": {
+                                              "r": 115,
+                                              "g": 115,
+                                              "b": 115,
+                                              "a": 255
+                                            },
+                                            "extra": {
+                                              "--ring-width": "var(--ring-width)",
+                                              "--tw-ring-color": "color-mix(in oklab, var(--ring) 50%, transparent)"
+                                            }
+                                          },
+                                          "has-data-[icon=inline-end]": {
+                                            "padding": {
+                                              "top": 0.0,
+                                              "right": 7.0,
+                                              "bottom": 0.0,
+                                              "left": 0.0
+                                            }
+                                          },
+                                          "has-data-[icon=inline-start]": {
+                                            "padding": {
+                                              "top": 0.0,
+                                              "right": 0.0,
+                                              "bottom": 0.0,
+                                              "left": 7.0
+                                            }
+                                          },
+                                          "hover": {
+                                            "background": {
+                                              "r": 229,
+                                              "g": 229,
+                                              "b": 229,
+                                              "a": 204
+                                            }
+                                          }
+                                        }
+                                      },
+                                      "attrs": {
+                                        "component": "AlertDialogAction",
+                                        "data-shape": "default",
+                                        "data-size": "default",
+                                        "data-slot": "button",
+                                        "data-variant": "default",
+                                        "disabled": true,
+                                        "onClick": "[function]",
+                                        "variant": "default"
+                                      }
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "DeepLinkHost"
+                      }
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "Toaster",
+                        "limit": 3.0,
+                        "timeout": 6000.0,
+                        "toastManager": "[host:toast]"
+                      },
+                      "children": [
+                        {
+                          "kind": "fragment",
+                          "style": {}
+                        },
+                        {
+                          "kind": "fragment",
+                          "style": {},
+                          "attrs": {
+                            "component": "ToastPortal",
+                            "data-slot": "toast-portal"
+                          },
+                          "children": [
+                            {
+                              "kind": "overlay",
+                              "style": {
+                                "width": {
+                                  "unit": "auto"
+                                },
+                                "max_width": {
+                                  "unit": "px",
+                                  "value": 336.0
+                                },
+                                "position": "fixed",
+                                "z_index": 50,
+                                "inset": {
+                                  "bottom": {
+                                    "unit": "px",
+                                    "value": 14.0
+                                  },
+                                  "left": {
+                                    "unit": "px",
+                                    "value": 14.0
+                                  }
+                                },
+                                "pointer_events": "none",
+                                "outline": "2px solid transparent",
+                                "outline_offset": 2.0,
+                                "extra": {
+                                  "margin-left": "auto",
+                                  "margin-right": "auto"
+                                },
+                                "variants": {
+                                  "sm": {
+                                    "margin": {
+                                      "top": 0.0,
+                                      "right": 0.0,
+                                      "bottom": 0.0,
+                                      "left": 0.0
+                                    },
+                                    "width": {
+                                      "unit": "percent",
+                                      "value": 100.0
+                                    },
+                                    "inset": {
+                                      "right": {
+                                        "unit": "px",
+                                        "value": 14.0
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "attrs": {
+                                "component": "ToastViewport",
+                                "data-slot": "toast-viewport"
+                              },
+                              "children": [
+                                {
+                                  "kind": "fragment",
+                                  "style": {},
+                                  "attrs": {
+                                    "component": "ToastList"
+                                  }
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fragment",
+                      "style": {},
+                      "attrs": {
+                        "component": "PromptDialogHost"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

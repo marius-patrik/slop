@@ -109,6 +109,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       handlers: [], effects: 0, stateSlots: 0 };
   }
 
+  // Module-level declarations (consts like SidebarContext, helper
+  // fns, let bindings): components reference them by bare name; the
+  // real items live in the Workflow 1 functions crate as statics/fns.
+  // Resolving them as globals split identity (context objects).
+  const moduleDecls = new Map<string, "value" | "mutex" | "fn">();
+  for (const s of mod.body) {
+    if (s.k === "fnDecl" || s.k === "classDecl")
+      moduleDecls.set(s.name, "fn");
+    else if (s.k === "var") for (const d of s.decls)
+      if (d.pattern.k === "name")
+        moduleDecls.set(d.pattern.name, s.kind === "const" ? "value" : "mutex");
+  }
   const imports = new Map<string, { source: string; resolved: string | null;
     kind: string; imported: string }>();
   for (const imp of mod.imports) for (const b of imp.bindings)
@@ -235,8 +247,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (c.inClosure && c.captureStore)
       // `self` cannot be captured by a 'static Value closure; local fns
       // are bound as closures in the captures map at method entry.
-      return `${c.captureStore}.lock().unwrap().get(${rustStr("__local:" + name)})` +
-        `.cloned().unwrap_or(Value::Undefined).call(${argsRust})`;
+      return `__rt_capture_get(&${c.captureStore}, ${rustStr("__local:" + name)})` +
+        `.call(&[${argsRust}])`;
     const names = referencedLocals(localFns.get(name)!, c.env);
     const caps = names.length
       ? `std::collections::HashMap::from([${names.map((n) =>
@@ -256,18 +268,20 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         `_ => __v }; __st.lock().unwrap()[${slot}] = __next; Value::Undefined }) }`;
     }
     if (stateNames.has(name))
-      return inNew ? `__inits.lock().unwrap()[${stateNames.get(name)}].clone()`
-        : `self.state.lock().unwrap()[${stateNames.get(name)}].clone()`;
+      return inNew
+        ? `__rt_slot(&__inits, ${stateNames.get(name)})`
+        : `__rt_slot(&self.state, ${stateNames.get(name)})`;
     const imp = imports.get(name);
     if (!imp) {
-      if (moduleFns.has(name)) {
+      const decl = moduleDecls.get(name);
+      if (decl && name !== comp.name) {
         const r = opts.wf1Resolve?.(mod.id, name);
         if (r && "target" in r) {
           wf1Refs.push({ module: mod.id, name, target: r.target, host: r.host });
           return r.target;
         }
         wf1Refs.push({ module: mod.id, name,
-          reason: r?.reason ?? "no wf1 crate wired (standalone components crate)" });
+          reason: r?.reason ?? "module-level declaration, no wf1 crate wired" });
         return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(mod.id)}::` +
           `${snake(name)}(args))`;
       }
@@ -341,7 +355,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           stateNames.set(pattern.name, slot); c.env.add(pattern.name);
           return `let mut ${rustIdent(pattern.name)} = self.state.lock().unwrap()[${slot}].clone();`;
         }
-        return emitPatternBind(pattern, `self.state.lock().unwrap()[${slot}].clone()`, c);
+        return emitPatternBind(pattern, `__rt_slot(&self.state, ${slot})`, c);
       }
       case "useMemo": {
         stateInits[slot] = { kind: "none" };
@@ -497,6 +511,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       ? `Node::text(${rustStr(ch.text)})`
       : `(${emitExpr(ch, c)}).to_node()`);
     const childVec = `vec![${children.join(", ")}]`;
+    // Children as unevaluated Values for component props: lazy
+    // elements stay unrendered until the child inserts them.
+    const childValues = e.children.map((ch) => ch.k === "jsxText"
+      ? `Value::s(${rustStr(ch.text)})`
+      : `(${emitExpr(ch, c)})`);
+    const childValueVec = `vec![${childValues.join(", ")}]`;
     // Spread props merged into node attrs at runtime; a spread `children`
     // key becomes node children when no explicit children were written.
     const spreadCode = spreadProps.map((sp) =>
@@ -507,6 +527,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `else if __k != "className" && __k != "style" { ` +
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
+    if (tag === "") {
+      return wrap(`{ let mut __n = Node::new(Kind::Fragment); ` +
+        `__n.children = ${childVec}; ${spreadCode} __n }`);
+    }
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
       const imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
       if (imp?.source === "lucide-react"
@@ -545,20 +569,46 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
             return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
           }).join("") +
-          `__props.set_member("children", Value::arr(${childVec}` +
-          `.into_iter().map(|n| Value::Node(Box::new(n))).collect())); __props }`;
+          `__props.set_member("children", Value::arr(${childValueVec})); __props }`;
         const keyCode = keyExpr
           ? `Some((${keyExpr}).to_js_string())` : "None";
-        return `{ let (__key, __existing) = ` +
-          `crate::child_entry(${rustStr(resolved.id)}, ${keyCode}); ` +
+        // Lazy element: props evaluate now (parent render), the
+        // child renders at insertion under its providers.
+        return wrap(`{ let __props = ${propsCode}; ` +
+          `let __key_str: Option<String> = ${keyCode}; ` +
+          `__rt_lazy_element(Box::new(move || { ` +
+          `let (__key, __existing) = ` +
+          `crate::child_entry(${rustStr(resolved.id)}, __key_str.clone()); ` +
           `let mut __child = crate::components::${modulePath(resolved.module)}::` +
-          `${resolved.structName}::new_with_state(${propsCode}, __existing); ` +
+          `${resolved.structName}::new_with_state(__props, __existing); ` +
           `crate::store_child_entry(__key, ` +
           `(__child.state.clone(), __child.child_states.clone())); ` +
           `let mut __n = __child.render(); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-          (keyExpr ? `__n.key = Some((${keyExpr}).to_js_string()); ` : "") +
-          `${styleCode(e, c, "__n", remBasePx)} __n }`;
+          `__n.key = __key_str; ` +
+          `${styleCode(e, c, "__n", remBasePx)} __n })) }`);
+      }
+      // React context Provider: <Ctx.Provider value={v}>children</...>
+      // Set the context's current value while children render, then
+      // restore — useContext reads _currentValue (value.rs). Without
+      // this every context consumer saw the default (useSidebar threw).
+      if (tag.endsWith(".Provider")) {
+        const base = tag.slice(0, -".Provider".length);
+        const valuePair = propPairs.find((pp) =>
+          pp.startsWith('("value", '));
+        if (valuePair && !imp?.source.startsWith("@base-ui/")) {
+          const valueCode = valuePair.slice('("value", '.length, -1);
+          const ctxCode = emitExpr({ k: "name", name: base }, c);
+          return wrap(`{ let __ctx = ${ctxCode}; ` +
+            `let __prev = __ctx.get("_currentValue"); ` +
+            `__ctx.set("_currentValue", ${valueCode}); ` +
+            `let __children = ${childVec}; ` +
+            `__ctx.set("_currentValue", __prev); ` +
+            `let mut __n = Node::new(Kind::Fragment); ` +
+            `__n.attrs.insert("component".to_string(), ` +
+            `serde_json::json!(${rustStr(tag)})); ` +
+            `__n.children = __children; __n }`);
+        }
       }
       // Semantic host components with exact element equivalents.
       // Base UI primitives (menu/dialog/select/toast/popover/...): the
@@ -1020,6 +1070,8 @@ impl ${structName} {
     pub fn new(props: Value) -> Self { Self::new_with_state(props, None) }
     pub fn new_with_state(props: Value,
         existing: Option<crate::ChildEntry>) -> Self {
+        if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
+            eprintln!("new ${structName}"); }
         if let Some((state, child_states)) = existing {
             if state.lock().unwrap().len() == ${inits.length} {
                 return ${structName} { props, state,
@@ -1033,9 +1085,17 @@ impl ${structName} {
             }
         }
         ${initPropsBind}
+        if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
+            eprintln!("inits ${structName}"); }
         let __inits: Arc<Mutex<Vec<Value>>> =
             Arc::new(Mutex::new(vec![Value::Undefined; ${inits.length}]));
-        ${inits.map((v, i) => `__inits.lock().unwrap()[${i}] = ${v};`).join("\n        ")}
+        ${inits.map((v, i) =>
+          // Evaluate the initializer BEFORE locking: it may read
+          // earlier state slots (lock held during RHS = deadlock).
+          `{ if std::env::var_os("SLOP_TRACE_RENDER").is_some() { eprintln!("init ${structName} ${i}"); } let __init = ${v}; __inits.lock().unwrap()[${i}] = __init; }`)
+          .join("\n        ")}
+        if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
+            eprintln!("inits-done ${structName}"); }
         ${structName} { props, state: __inits,
             captures: Arc::new(Mutex::new(std::collections::HashMap::new())),
             effect_deps: vec![None; ${effects.length}],
@@ -1048,6 +1108,8 @@ impl ${structName} {
         self.pending_effects.lock().unwrap().push((index, deps));
     }
     pub fn render(&mut self) -> Node {
+        if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
+            eprintln!("render ${structName}"); }
         crate::push_child_context(self.instance_id,
             self.child_states.clone(), self.child_ordinals.clone());
         let __n = self.render_inner();
