@@ -358,6 +358,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
              .includes(tag))
         ? "Fragment"
         : imp?.source === "@hugeicons/react" ? "Icon"
+        : imp?.source === "motion/react" && imp.imported === "AnimatePresence"
+          ? "Fragment"
         : imp?.source === "motion/react" && tag.startsWith("motion.")
           ? (KIND_MAP[tag.slice(7)] ?? "Box") : null;
       if (hostKind) {

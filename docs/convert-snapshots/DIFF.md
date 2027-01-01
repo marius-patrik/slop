@@ -62,3 +62,26 @@ on both surfaces from one tree; fidelity defects below are named.
 Owners: style-property/variants = surface Style + Rune/TUI mapping;
 child-component = fixed (fix/child-components), remaining = cva variant
 style resolution; text colour = surface-rune.
+
+
+## Child-components fix (2027-01-01, PR #122)
+
+- `child-component-not-emitted`: **2,000 → 237 occurrences / 91 files**
+  whole-tree (17,365 files, 3,238 components; before count was at 2,800
+  components, so not perfectly apples-to-apples — component indexing also
+  grew). Dynamic component values (152) are now their own named construct
+  `wf2/dynamic-component`, not counted as missing emissions.
+- Remaining 237: compound/factory exports not indexed 37, export-not-found
+  12, host packages the rest (Base UI menu/toast/dialog/select/…,
+  monaco-editor 11, xyflow 9, react-diff-view 8, cmdk 7, …). Those need
+  host-component semantics, not barrel resolution.
+- PanelLoading Rune PNG (`rune-panel-loading.png`, regenerated): both
+  Skeleton boxes real (dark rounded rects), stage + slow message +
+  "Cancel loading" text present. Button chrome still missing: variant
+  classes come from `buttonVariants()` cva host call, unresolved.
+- Tree JSON (`panel-loading.tree.json`): zero Custom nodes; Skeleton x2
+  box/data-slot=skeleton; Button kind=button with onClick forwarded.
+- TUI (`tui-panel-loading.txt`): stage + slow message; Skeleton blank
+  rows, Button text quantised away without variant padding/height.
+- Not verified: identical-to-React (React reference is whole shell, not
+  same screen), Cancel dispatch, whole-tree cargo check.

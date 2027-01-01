@@ -270,7 +270,10 @@ export function buildComponentResolver(
       if (st.k === "var") for (const d of st.decls)
         if (d.pattern.k === "name" && d.pattern.name === tag && d.init
             && d.init.k !== "fn") return "dynamic";
-    return null;
+    // Not imported and not a same-file component: the tag is a component
+    // value from props or a local assignment (const Icon = MAP[id]).
+    // That is dynamic dispatch, not a missing emission.
+    return "dynamic";
   }
 
   return {
