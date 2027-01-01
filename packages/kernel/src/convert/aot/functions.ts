@@ -555,7 +555,10 @@ export async function convertFunctions(
     `rt::ProcedureEntry { id: ${rustStr(p.id)}, module: ${rustStr(p.module)}, ` +
     `kind: ${rustStr(p.kind)}, auth: ${rustStr(p.auth)}, ` +
     `description: ${rustStr(p.description ?? "")}, ` +
-    `input_schema_json: ${rustStr(JSON.stringify(p.inputSchema ?? null))}, ` +
+    // Schema lives once in the interned registry data
+    // (server/cli-registry.json, hash-consed); inlining 3,297 JSON
+    // schemas here made registry.rs 42 MB. Empty = see registry data.
+    `input_schema_json: "", ` +
     `effects: &[${(p.effects ?? []).map(rustStr).join(", ")}] }`);
   const routerPath = opts.router
     ? `${moduleRustPath(opts.router.module, emitModuleIds)}::${sanitizeIdent(opts.router.export)}`
