@@ -138,6 +138,9 @@ export type Scope = {
   /** `var` names hoisted to the function top (JS function scope):
    *  declaration statements assign the hoisted binding, never shadow */
   hoistedVars?: Set<string>;
+  /** fnDecls already assigned at stmt-list top (referenced before
+   *  their declaration line): declaration statement is a no-op */
+  earlyFnAssigned?: Set<string>;
 };
 
 export function childScope(scope: Scope): Scope {
@@ -145,7 +148,9 @@ export function childScope(scope: Scope): Scope {
     fnItems: scope.fnItems ? new Set(scope.fnItems) : undefined,
     cells: scope.cells ? new Set(scope.cells) : undefined,
     hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined,
-    hoistedVars: scope.hoistedVars ? new Set(scope.hoistedVars) : undefined };
+    hoistedVars: scope.hoistedVars ? new Set(scope.hoistedVars) : undefined,
+    earlyFnAssigned: scope.earlyFnAssigned
+      ? new Set(scope.earlyFnAssigned) : undefined };
 }
 
 /** `var` declaration names in a function body, not crossing nested
@@ -1001,10 +1006,40 @@ export function emitStmts(env: EmitEnv, scope: Scope, stmts: Stmt[]): string {
   // capture the cells. Hoisting + mutual recursion then work.
   const fnDecls = stmts.filter((s) => s.k === "fnDecl" && s.fn.k === "fn");
   const fnNames = new Set(fnDecls.map((s) => (s as { name: string }).name));
+  // Captures include names declared IN this stmt list (not yet in
+  // scope.locals at entry): a fnDecl capturing a sibling const emits
+  // as a closure, so calls before the declaration line need the
+  // pre-bound cell, not a bare fn-item name (spending-ring noteFor).
+  const declaredHere = new Set<string>();
+  const collectDeclared = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) { node.forEach(collectDeclared); return; }
+    const n = node as Record<string, unknown>;
+    if (n.k === "fn" || n.k === "class") return;
+    if (n.k === "var")
+      for (const d of n.decls as { pattern: Pattern }[]) {
+        const names: string[] = [];
+        const walkPat = (p: Pattern) => {
+          if (p.k === "name") names.push(p.name);
+          else if (p.k === "array") { p.items.forEach((i) => i && walkPat(i));
+            if (p.rest) names.push(p.rest); }
+          else if (p.k === "object") { p.props.forEach((x) => walkPat(x.value));
+            if (p.rest) names.push(p.rest); }
+          else if (p.k === "default" || p.k === "rest") walkPat(p.pattern);
+        };
+        walkPat(d.pattern);
+        names.forEach((x) => declaredHere.add(x));
+      }
+    if (n.k === "fnDecl" || n.k === "classDecl" || n.k === "enum")
+      declaredHere.add(n.name as string);
+    for (const v of Object.values(n)) collectDeclared(v);
+  };
+  collectDeclared(stmts);
   const needsCells = fnDecls.some((s) => {
     const names = new Set<string>();
     collectNames((s as { fn: Expr }).fn, names);
-    return [...names].some((n) => scope.locals.has(n) && !fnNames.has(n)) ||
+    return [...names].some((n) =>
+        (scope.locals.has(n) || declaredHere.has(n)) && !fnNames.has(n)) ||
       [...names].some((n) => fnNames.has(n) && n !== (s as { name: string }).name);
   });
   let prebind = "";
@@ -1014,6 +1049,56 @@ export function emitStmts(env: EmitEnv, scope: Scope, stmts: Stmt[]): string {
     for (const n of fnNames) { scope.cells.add(n); scope.locals.add(n); }
     prebind = [...fnNames].map((n) =>
       `let mut ${identLocal(n)} = Value::cell(Value::Undefined);`).join("\n") + "\n";
+    // Referenced before the declaration line (JS hoisting): the cell
+    // must hold the function BEFORE those statements run, not at the
+    // declaration. Assign at stmt-list top; captured sibling
+    // declarations become prebound cells too, so the closure captures
+    // the cell and sees the later assignment (const money = ...;
+    // centre = noteFor(...); function noteFor() { money(...) }).
+    const early = fnDecls.filter((s) => {
+      const idx = stmts.indexOf(s);
+      const refs = new Set<string>();
+      collectNames(stmts.slice(0, idx), refs);
+      return refs.has((s as { name: string }).name);
+    });
+    if (early.length) {
+      const topDeclared = new Set<string>();
+      for (const s of stmts) {
+        if (s.k === "var")
+          for (const d of s.decls) {
+            const names: string[] = [];
+            const walkPat = (p: Pattern) => {
+              if (p.k === "name") names.push(p.name);
+              else if (p.k === "array") { p.items.forEach((i) => i && walkPat(i));
+                if (p.rest) names.push(p.rest); }
+              else if (p.k === "object") { p.props.forEach((x) => walkPat(x.value));
+                if (p.rest) names.push(p.rest); }
+              else if (p.k === "default" || p.k === "rest") walkPat(p.pattern);
+            };
+            walkPat(d.pattern);
+            names.forEach((x) => topDeclared.add(x));
+          }
+        else if (s.k === "classDecl" || s.k === "enum") topDeclared.add(s.name);
+      }
+      const capturedDecls = new Set<string>();
+      for (const s of fnDecls) {
+        const names = new Set<string>();
+        collectNames((s as { fn: Expr }).fn, names);
+        for (const n of names)
+          if (topDeclared.has(n) && !fnNames.has(n)) capturedDecls.add(n);
+      }
+      scope.hoistedVars ??= new Set();
+      for (const n of capturedDecls) {
+        if (scope.locals.has(n) && !scope.cells.has(n)) continue;
+        scope.cells.add(n); scope.locals.add(n); scope.hoistedVars.add(n);
+        prebind += `let mut ${identLocal(n)} = Value::cell(Value::Undefined);\n`;
+      }
+      scope.earlyFnAssigned = fnNames;
+      for (const s of fnDecls) {
+        const code = emitFnExpr(env, scope, (s as { fn: Expr }).fn as Extract<Expr, { k: "fn" }>);
+        prebind += `${identLocal((s as { name: string }).name)}.set("__cell", ${code});\n`;
+      }
+    }
   }
   return prebind + stmts.map((s) => emitStmt(env, scope, s)).filter(Boolean).join("\n");
 }
@@ -1038,9 +1123,12 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
               `${id}.set("__cell", ${emitExpr(env, scope, d.init)});`;
           }
         }
-        // Hoisted `var`: assign the function-top binding (a bare
+        // Hoisted binding (var, or sibling const captured by an
+        // early-referenced fnDecl): assign the prebound cell (a bare
         // `var x;` does not reset it), never shadow with a new let.
-        if (s.kind === "var" && scope.hoistedVars?.size) {
+        if (scope.hoistedVars?.size &&
+            (s.kind === "var" || scope.cells?.has(
+              d.pattern.k === "name" ? d.pattern.name : ""))) {
           const names: string[] = [];
           const walkPat = (p: Pattern) => {
             if (p.k === "name") names.push(p.name);
@@ -1061,6 +1149,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
           d.init ? emitExpr(env, scope, d.init) : "Value::Undefined", true);
       }).join("\n");
     case "fnDecl": {
+      if (scope.earlyFnAssigned?.has(s.name)) return "";
       if (scope.hoistFnCells?.has(s.name) && s.fn.k === "fn") {
         const code = emitFnExpr(env, scope, s.fn);
         return `${identLocal(s.name)}.set("__cell", ${code});`;

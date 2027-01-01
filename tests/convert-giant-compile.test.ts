@@ -68,6 +68,14 @@ export function varhoist(cmd: string): number {
   var bindings = null;
   return result;
 }
+export function notePattern(): string {
+  const money = (n: number) => "$" + n;
+  const centre = { note: noteFor(5, 3) };
+  function noteFor(value: number, budget: number) {
+    return value > budget ? money(value - budget) + " over" : "ok";
+  }
+  return centre.note;
+}
 `);
   // export default <host import> (DockFlow i18n pattern): module emits
   // __default, importers must not resolve to the local name (E0425).
@@ -140,6 +148,8 @@ fn main() {
         .to_string_js(), "-1");
     let hk = reg.iter().find(|e| e.name == "hostKind").expect("hostKind");
     assert!(!(hk.call)(&[]).to_string_js().is_empty());
+    let np = reg.iter().find(|e| e.name == "notePattern").expect("notePattern");
+    assert_eq!((np.call)(&[]).to_string_js(), "$2 over");
     println!("giant ok");
 }
 `);
