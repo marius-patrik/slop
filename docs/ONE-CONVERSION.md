@@ -1,0 +1,61 @@
+# One conversion: DockFlow -> Rust stack via slop
+
+Patrik, 2027-01-01: do not touch the DockFlow repo; slop may be touched.
+Months-long phased migration is rejected. The deliverable is ONE conversion:
+one command reads the whole DockFlow tree (read-only) and emits the Rust-stack
+app. Re-running the command re-converts; there is no hand-maintained fork.
+
+## Constraints carried from 2026-12-28 (still binding)
+- Existing TSX/TS stays as written; minimal/ideally no rewrite; same look
+  and behaviour is the target, verified, never asserted.
+- Compiled app is Rust. No generated TypeScript app. No embedded JS engine.
+- Unsupported constructs are named refusals/losses with file:line, never
+  silent rewrites. A conversion with named losses must say so in its report;
+  it must not claim parity it did not verify.
+
+## Root design decision (Rommie, 2027-01-01)
+Static per-component Rust codegen cannot carry DockFlow's closures, custom
+hooks, external stores and 3,110 procedures in one conversion. So the
+conversion target is a canonical IR bundle plus a Rust runtime:
+
+- Front-end lowers every .ts/.tsx file once into IR: modules, components,
+  expressions, statements, JSX trees, hooks, effects, handlers, styles.
+  Closures become IR functions with captured environments. This is our IR,
+  executed by our Rust runtime — not JavaScript and not a JS engine.
+- One Rust runtime executes the bundle: dynamic values, component instances
+  keyed by tree path + hook index, effects scheduler, dispatch.
+- Surfaces render the same IR tree: Rune native/web GUI (one pinned adapter
+  crate), ratatui TUI, clap CLI and MCP/API from the procedure registry,
+  axum server executing procedure bodies through the same runtime with
+  host bindings for DB/auth/fs.
+- Host bindings are the only hand-written Rust surface: stores, tRPC/query
+  cache, i18n, icons, embeds (Monaco/Tiptap/xterm/dockview/Three/xyflow as
+  named embed nodes), DB, auth. Everything else is derived from the bundle.
+- Pure functions may additionally static-codegen to Rust later; that is an
+  optimisation, not a prerequisite, and not part of this conversion gate.
+
+## Canonical IR (single definition; everything derives from it)
+Schema `slop.convert/1`, JSON bundle:
+- `modules[]`: id (path), imports[{name, from, kind}], exports[], body[]
+- `components[]`: id, module, name, props[], hooks[], render (stmt/expr tree)
+- `functions[]`: id, module, name, params[], body[], async, generator
+- `procedures[]`: id (router path), kind query|mutation, input schema (from
+  Zod), auth, body function id
+- `styles`: resolved style declarations per node (Tailwind + inline + theme
+  tokens); class strings do not survive as the source of truth
+- `losses[]`: {tier, construct, file, line, message} — the refusal report
+Expression/statement nodes are tagged objects `{k: "...", ...}`; the exact
+tag set is defined once in `src/convert/ir.ts` (track A) and mirrored by the
+Rust runtime's serde types (track B). Changing a tag means changing that one
+definition and regenerating mirrors, never hand-editing both sides.
+
+## Done means
+1. `bun src/cli.ts convert <dockflow-path> --out <dir>` completes over the
+   whole tree without hanging, in one run.
+2. It emits: IR bundle, Rust workspace (runtime + surfaces + server + CLI),
+   and a loss report naming every construct not converted exactly.
+3. The emitted Rust builds (`cargo check` minimum, `cargo build` target).
+4. At least one real DockFlow screen renders from the bundle (Rune headless
+   snapshot or TUI snapshot) and is compared against the current client;
+   differences are named, not hidden.
+5. DockFlow repo untouched: verified by `git status` clean before/after.
