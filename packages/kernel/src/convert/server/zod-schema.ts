@@ -43,6 +43,8 @@ export interface ZodResult {
   schema: JsonSchema;
   exact: boolean;
   optional: boolean;
+  /** Schema before the last optional/nullable/default wrapper (.unwrap) */
+  inner?: ZodResult;
 }
 
 const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
@@ -654,17 +656,21 @@ function applyChain(r: ZodResult, s: Suffix, e: Expr, st: ZodState): ZodResult {
     loss(st, "T1", `zod-chain/${s.name}`, e, s.at, msg);
     exact = false;
   };
+  let inner = r.inner;
   switch (s.name) {
-    case "optional": optional = true; break;
+    case "optional": optional = true; inner = r; break;
     case "nullable":
-      return { schema: { anyOf: [schema, { type: "null" }] }, exact, optional };
+      return { schema: { anyOf: [schema, { type: "null" }] }, exact, optional,
+        inner: r };
     case "nullish":
       optional = true;
-      return { schema: { anyOf: [schema, { type: "null" }] }, exact, optional };
+      return { schema: { anyOf: [schema, { type: "null" }] }, exact, optional,
+        inner: r };
     case "default": case "prefault": {
       const lit = argLit();
       if (lit.ok && lit.value !== undefined) schema.default = lit.value;
       optional = true;
+      inner = r;
       break;
     }
     case "catch": {
@@ -733,12 +739,30 @@ function applyChain(r: ZodResult, s: Suffix, e: Expr, st: ZodState): ZodResult {
     case "endsWith": { const lit = argLit(); if (typeof lit.value === "string") schema.pattern = `${escRe(lit.value)}$`; else t1("argument not literal"); break; }
     case "includes": { const lit = argLit(); if (typeof lit.value === "string") schema.pattern = escRe(lit.value); else t1("argument not literal"); break; }
     case "trim": case "toLowerCase": case "toUpperCase":
-      t1(`.${s.name} is a transform, not validation`); break;
-    case "refine": case "superRefine": case "check":
-      t1(`.${s.name} custom validation not in JSON Schema`); break;
-    case "transform":
-      t1(".transform changes the value type; input schema kept"); break;
+      // Exact: the transform wraps the schema-so-far as its input, so
+      // chain order is preserved — constraints before .trim() validate
+      // the raw string, constraints after it validate the trimmed one
+      // (z.string().trim().min(1) rejects "   "). validateSchema below
+      // is the canonical consumer; surfaces apply the same spec.
+      return { schema: { type: "string", "x-slop-transform": s.name,
+        "x-slop-input": schema }, exact, optional };
+    case "refine": case "superRefine": case "check": {
+      // Arbitrary predicate: not JSON Schema. Carry its source so the
+      // obligation is exact data for a runtime, never silently dropped.
+      const a = argExpr(e, s, 0);
+      if (a) schema[`x-slop-${s.name}`] = src(a);
+      t1(`.${s.name} custom validation not in JSON Schema`);
+      break;
+    }
+    case "transform": {
+      const a = argExpr(e, s, 0);
+      if (a) schema["x-slop-transform-fn"] = src(a);
+      t1(".transform changes the value type; input schema kept");
+      break;
+    }
     case "pipe": {
+      const other = subSchema(e, s, 0, st);
+      schema["x-slop-pipe-output"] = other.schema;
       t1(".pipe output schema differs; input schema kept");
       break;
     }
@@ -812,12 +836,13 @@ function applyChain(r: ZodResult, s: Suffix, e: Expr, st: ZodState): ZodResult {
       break;
     }
     case "unwrap": case "removeDefault":
-      t1(`.${s.name} approximated by inner schema`);
+      if (r.inner) return r.inner;
+      t1(`.${s.name} on schema with no tracked wrapper`);
       break;
     default:
       t1(`zod chain method .${s.name} not converted`);
   }
-  return { schema, exact, optional };
+  return { schema, exact, optional, inner };
 }
 
 
@@ -856,4 +881,109 @@ function evalNumber(raw: Expr, st: ZodState): number | null {
     }
   }
   return null;
+}
+
+/** Canonical validation semantics for emitted schemas, transforms
+ * included: validate x-slop-input, apply x-slop-transform, then
+ * validate the outer (post-transform) constraints. Returns the
+ * transformed value (object properties / array items rewritten). */
+export function validateSchema(schema: JsonSchema, value: unknown,
+    path = "$"): { ok: boolean; value: unknown; errors: string[] } {
+  const errors: string[] = [];
+  const fail = (msg: string) => errors.push(`${path}: ${msg}`);
+  let v = value;
+  if (v === undefined && "default" in schema) v = schema.default;
+  const transform = schema["x-slop-transform"];
+  if (typeof transform === "string") {
+    const inner = validateSchema(
+      (schema["x-slop-input"] as JsonSchema) ?? {}, v, path);
+    if (!inner.ok) return inner;
+    v = inner.value;
+    if (typeof v !== "string") { fail(`expected string before .${transform}()`); }
+    else v = transform === "trim" ? v.trim()
+      : transform === "toLowerCase" ? v.toLowerCase() : v.toUpperCase();
+  }
+  if (Array.isArray(schema.anyOf)) {
+    for (const sub of schema.anyOf as JsonSchema[]) {
+      const r = validateSchema(sub, v, path);
+      if (r.ok) return { ok: true, value: r.value, errors: [] };
+    }
+    fail("no anyOf branch matched");
+    return { ok: false, value: v, errors };
+  }
+  if (Array.isArray(schema.allOf)) {
+    for (const sub of schema.allOf as JsonSchema[]) {
+      const r = validateSchema(sub, v, path);
+      if (!r.ok) errors.push(...r.errors); else v = r.value;
+    }
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(v as never))
+    fail(`not one of ${JSON.stringify(schema.enum)}`);
+  const type = schema.type as string | undefined;
+  if (type === "string" && typeof v !== "string") fail("expected string");
+  if (type === "number" && typeof v !== "number") fail("expected number");
+  if (type === "integer" && !(typeof v === "number" && Number.isInteger(v)))
+    fail("expected integer");
+  if (type === "boolean" && typeof v !== "boolean") fail("expected boolean");
+  if (type === "null" && v !== null) fail("expected null");
+  if (typeof v === "string") {
+    if (typeof schema.minLength === "number" && v.length < schema.minLength)
+      fail(`shorter than minLength ${schema.minLength}`);
+    if (typeof schema.maxLength === "number" && v.length > schema.maxLength)
+      fail(`longer than maxLength ${schema.maxLength}`);
+    if (typeof schema.pattern === "string"
+      && !new RegExp(schema.pattern).test(v))
+      fail(`does not match pattern ${schema.pattern}`);
+  }
+  if (typeof v === "number") {
+    if (typeof schema.minimum === "number" && v < schema.minimum)
+      fail(`below minimum ${schema.minimum}`);
+    if (typeof schema.maximum === "number" && v > schema.maximum)
+      fail(`above maximum ${schema.maximum}`);
+    if (typeof schema.exclusiveMinimum === "number"
+      && v <= schema.exclusiveMinimum) fail("not above exclusiveMinimum");
+    if (typeof schema.exclusiveMaximum === "number"
+      && v >= schema.exclusiveMaximum) fail("not below exclusiveMaximum");
+  }
+  if (type === "array") {
+    if (!Array.isArray(v)) fail("expected array");
+    else {
+      if (typeof schema.minItems === "number" && v.length < schema.minItems)
+        fail(`fewer than minItems ${schema.minItems}`);
+      if (typeof schema.maxItems === "number" && v.length > schema.maxItems)
+        fail(`more than maxItems ${schema.maxItems}`);
+      if (schema.items && typeof schema.items === "object")
+        v = v.map((item, i) => {
+          const r = validateSchema(schema.items as JsonSchema, item,
+            `${path}[${i}]`);
+          errors.push(...r.errors);
+          return r.value;
+        });
+    }
+  }
+  if (type === "object") {
+    if (typeof v !== "object" || v === null || Array.isArray(v))
+      fail("expected object");
+    else {
+      const obj = { ...(v as Record<string, unknown>) };
+      const props = (schema.properties ?? {}) as Record<string, JsonSchema>;
+      for (const req of (schema.required as string[] | undefined) ?? [])
+        if (!(req in obj) || obj[req] === undefined)
+          errors.push(`${path}.${req}: required`);
+      for (const [k, sub] of Object.entries(props)) {
+        if (!(k in obj) || obj[k] === undefined) {
+          if ("default" in sub) obj[k] = sub.default;
+          continue;
+        }
+        const r = validateSchema(sub, obj[k], `${path}.${k}`);
+        errors.push(...r.errors);
+        obj[k] = r.value;
+      }
+      if (schema.additionalProperties === false)
+        for (const k of Object.keys(obj))
+          if (!(k in props)) errors.push(`${path}.${k}: additional property`);
+      v = obj;
+    }
+  }
+  return { ok: errors.length === 0, value: v, errors };
 }

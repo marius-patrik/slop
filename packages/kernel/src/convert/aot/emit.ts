@@ -132,7 +132,20 @@ const GLOBALS = new Set(["Math", "JSON", "Object", "Array", "String", "Number",
   "CSS", "indexedDB", "caches", "scheduler", "crossOriginIsolated",
   "isSecureContext", "origin", "name", "status", "closed", "length",
   "innerWidth", "innerHeight", "devicePixelRatio", "scrollX", "scrollY",
-  "visualViewport", "speechSynthesis", "customElements", "crypto"]);
+  "visualViewport", "speechSynthesis", "customElements", "crypto",
+  // Bare window/node globals (rt::global implements or host-dispatches)
+  "ClipboardItem", "setImmediate", "clearImmediate",
+  "requestIdleCallback", "cancelIdleCallback",
+  "addEventListener", "removeEventListener", "dispatchEvent",
+  "confirm", "prompt", "screen", "parent", "top", "opener",
+  "postMessage", "EventSource", "getSelection", "scrollTo", "scrollBy",
+  "print", "stop", "focus", "blur", "open", "close", "moveTo", "resizeTo",
+  "SharedWorker", "ServiceWorker", "PushManager", "Notification",
+  "PaymentRequest", "EyeDropper", "showOpenFilePicker",
+  "showSaveFilePicker", "showDirectoryPicker", "launchQueue",
+  "documentPictureInPicture", "ReportingObserver", "LayoutShift",
+  "LargestContentfulPaint", "PerformanceEntry", "PerformanceMeasure",
+  "PerformanceNavigationTiming", "PerformanceResourceTiming"]);
 
 export type Scope = {
   locals: Set<string>; thisName?: string; fnItems?: Set<string>;
@@ -386,6 +399,18 @@ export function schemaForType(ty: string | undefined): Record<string, unknown> {
   }
   if (/^["']/.test(t)) return { type: "string", enum: [t.slice(1, -1)] };
   return { description: t };
+}
+
+export function patternNames(p: Pattern, out = new Set<string>()): Set<string> {
+  if (p.k === "name") out.add(p.name);
+  else if (p.k === "array") {
+    p.items.forEach((i) => i && patternNames(i, out));
+    if (p.rest) out.add(p.rest);
+  } else if (p.k === "object") {
+    p.props.forEach((x) => patternNames(x.value, out));
+    if (p.rest) out.add(p.rest);
+  } else if (p.k === "default" || p.k === "rest") patternNames(p.pattern, out);
+  return out;
 }
 
 function collectNames(node: unknown, out: Set<string>) {
@@ -1203,6 +1228,51 @@ export function emitStmts(env: EmitEnv, scope: Scope, stmts: Stmt[]): string {
       }
     }
   }
+  // Forward capture: a closure/fnDecl in this list referencing a
+  // sibling let/const/class declared LATER in the same list
+  // (const cleanup = () => clearTimeout(timer); const timer = ...;
+  // mutual const closures; fnDecl calling a later const). JS closures
+  // capture the binding, so pre-bind those names as shared cells at
+  // list top; the declaration assigns the cell (hoistedVars path).
+  {
+    const declIndex = new Map<string, number>();
+    stmts.forEach((s, i) => {
+      if (s.k === "var") for (const d of s.decls) {
+        const names = new Set<string>();
+        patternNames(d.pattern, names);
+        for (const n of names) if (!declIndex.has(n)) declIndex.set(n, i);
+      } else if (s.k === "classDecl" || s.k === "enum") {
+        if (!declIndex.has(s.name)) declIndex.set(s.name, i);
+      }
+    });
+    const forward = new Set<string>();
+    stmts.forEach((s, i) => {
+      const refs = new Set<string>();
+      const walk = (node: unknown): void => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) { node.forEach(walk); return; }
+        const n = node as Record<string, unknown>;
+        if (n.k === "fn" || n.k === "class") {
+          collectNames(node, refs);
+          return;
+        }
+        for (const v of Object.values(n)) walk(v);
+      };
+      walk(s);
+      for (const n of refs) {
+        const at = declIndex.get(n);
+        if (at !== undefined && at > i && !scope.locals.has(n))
+          forward.add(n);
+      }
+    });
+    for (const n of [...forward].sort()) {
+      if (scope.locals.has(n)) continue;
+      (scope.cells ??= new Set()).add(n);
+      scope.locals.add(n);
+      (scope.hoistedVars ??= new Set()).add(n);
+      prebind += `let mut ${identLocal(n)} = Value::cell(Value::Undefined);\n`;
+    }
+  }
   return prebind + stmts.map((s) => emitStmt(env, scope, s)).filter(Boolean).join("\n");
 }
 
@@ -1304,9 +1374,14 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       }
       return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.fn)};`;
     }
-    case "classDecl":
+    case "classDecl": {
+      const prebound = scope.hoistedVars?.has(s.name)
+        && scope.cells?.has(s.name);
       scope.locals.add(s.name);
-      return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.class)};`;
+      return prebound
+        ? `${identLocal(s.name)}.set("__cell", ${emitExpr(env, scope, s.class)});`
+        : `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.class)};`;
+    }
     case "return": {
       const v = s.value ? emitExpr(env, scope, s.value) : "Value::Undefined";
       if (scope.tryFlow)
@@ -1533,7 +1608,9 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
         }
         return `(${rustStr(m.name)}.to_string(), ${v})`;
       });
-      return `let mut ${identLocal(s.name)} = Value::object(vec![${pairs.join(", ")}]);`;
+      return scope.hoistedVars?.has(s.name) && scope.cells?.has(s.name)
+        ? `${identLocal(s.name)}.set("__cell", Value::object(vec![${pairs.join(", ")}]));`
+        : `let mut ${identLocal(s.name)} = Value::object(vec![${pairs.join(", ")}]);`;
     }
     case "namespace":
       loss(env, "T1", "aot/namespace",

@@ -87,12 +87,13 @@ export function findComponentFn(mod: Module, name: string): Expr | null {
 export function emitComponent(mod: Module, comp: ComponentIndex,
     knownComponents: Set<string> | ComponentResolver,
     opts: { remBasePx?: number; cssVars?: Record<string, string>;
+      structName?: string;
       wf1Resolve?: import("./wf1-resolve").Wf1Resolver } = {}): EmittedComponent {
   const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
   const wf1Refs: Wf1Ref[] = [];
-  const structName = structNameFor(comp);
+  const structName = opts.structName ?? structNameFor(comp);
   if (!fn || fn.k !== "fn") {
     losses.push({ tier: "T2", construct: "wf2/component-not-found",
       file: mod.id, line: comp.line, message: `component ${comp.name} body not found` });
@@ -898,13 +899,39 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       const classified = knownComponents instanceof Set ? null
         : knownComponents.classifyTag(mod, tag);
       if (classified === "icon-factory") {
-        c.loss("T1", "wf2/animated-icon-static",
-          `<${tag}> is an icon-factory component; rendered as static Icon node, animation not emitted`);
+        // Animated icon: canonical glyph + motion spec on the node.
+        // The factory's semantics (hover on nearest interactive
+        // ancestor, reduced-motion/setting gate, static glyph until
+        // the animated set loads) are the spec; surfaces animate the
+        // named glyph from it, TUI renders the static glyph. A literal
+        // animateOnHover={false} is exact static; a dynamic value
+        // stays in attrs for the surface to read.
+        const spec = knownComponents instanceof Set ? null
+          : knownComponents.iconFactory(mod, tag);
+        const glyph = spec?.glyph ?? tag;
+        const hoverAttr = e.attrs.find((a) =>
+          !("spread" in a) && a.name === "animateOnHover");
+        const hoverLit = hoverAttr && !("spread" in hoverAttr)
+          && hoverAttr.value !== true && hoverAttr.value.k === "lit"
+          ? hoverAttr.value.value : undefined;
+        const animated = hoverLit !== false;
+        const motion = JSON.stringify({
+          kind: "animated-icon", glyph, factory: spec?.factory ?? null,
+          trigger: "hover-ancestor", animateOnHover: animated,
+          reducedMotion: "respect", fallback: "static-glyph",
+        });
         return `{ let mut __n = Node::new(Kind::Icon); ` +
-          `__n.attrs.insert("icon".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-          `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          `__n.attrs.insert("icon".to_string(), serde_json::json!(${rustStr(glyph)})); ` +
+          `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(glyph)})); ` +
+          `__n.attrs.insert("animated".to_string(), serde_json::json!(${animated})); ` +
+          `__n.attrs.insert("motion".to_string(), serde_json::from_str::<serde_json::Value>(${rustStr(motion)}).unwrap()); ` +
+          `if let Some((__vb, __paths)) = crate::icons::icon(${rustStr(glyph)}) { ` +
+          `__n.attrs.insert("viewBox".to_string(), serde_json::json!(__vb)); ` +
+          `if let Ok(__p) = serde_json::from_str::<serde_json::Value>(__paths) { ` +
+          `__n.attrs.insert("paths".to_string(), __p); } } ` +
           `__n.children = ${childVec}; ${spreadCode}` +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
+          (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
       }
       if (classified === "dynamic")

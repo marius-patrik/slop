@@ -23,6 +23,8 @@ export function structNameFor(comp: { name: string; module: string }): string {
   return STRUCT_COLLISIONS.has(base) ? `${base}Component` : base;
 }
 
+export type IconFactory = { glyph: string; factory: string };
+
 export type ComponentResolver = {
   resolveTag(fromModule: Module, tag: string): ResolvedComponent | null;
   resolveExport(moduleId: string, exported: string): ResolvedComponent | null;
@@ -31,10 +33,15 @@ export type ComponentResolver = {
   /** Non-component shapes that still render semantically. */
   classifyTag(fromModule: Module, tag: string):
     "icon-factory" | "dynamic" | null;
+  /** Animated-icon factory identity: canonical glyph + factory name. */
+  iconFactory(fromModule: Module, tag: string): IconFactory | null;
 };
 
 export function buildComponentResolver(
   modules: Module[], components: ComponentIndex[],
+  /** Canonical identity per component key (module#name): aliases of one
+   * underlying function share id+struct; distinct collisions renamed. */
+  canonical?: Map<string, { id: string; structName: string }>,
 ): ComponentResolver {
   const modulesById = new Map(modules.map((m) => [m.id, m]));
   const moduleIds = new Set(modulesById.keys());
@@ -42,9 +49,11 @@ export function buildComponentResolver(
   for (const c of components) compByKey.set(`${c.module}#${c.name}`, c);
   const cache = new Map<string, ResolvedComponent | null>();
 
-  const toResolved = (c: ComponentIndex): ResolvedComponent => ({
-    id: c.id, module: c.module, name: c.name, structName: structNameFor(c),
-  });
+  const toResolved = (c: ComponentIndex): ResolvedComponent => {
+    const canon = canonical?.get(`${c.module}#${c.name}`);
+    return { id: canon?.id ?? c.id, module: c.module, name: c.name,
+      structName: canon?.structName ?? structNameFor(c) };
+  };
 
   function resolveLocal(moduleId: string, local: string,
       seen: Set<string>): ResolvedComponent | null {
@@ -250,25 +259,42 @@ export function buildComponentResolver(
     return null;
   }
 
-  function classifyTag(fromModule: Module, tag: string):
-      "icon-factory" | "dynamic" | null {
+  function iconFactory(fromModule: Module, tag: string): IconFactory | null {
     const root = tag.split(".")[0]!;
     const imp = fromModule.imports.find((i) =>
       i.bindings.some((b) => b.local === root && !b.typeOnly));
+    let init: any = null;
+    let exported = root;
     if (imp?.resolved) {
       const binding = imp.bindings.find((b) => b.local === root)!;
-      const decl = findExportDecl(imp.resolved,
-        tag.includes(".") ? tag.split(".").slice(1).join(".") : binding.imported,
-        new Set());
-      const init = decl?.init;
-      if (init?.k === "call") {
-        const callee = init.callee.k === "name" ? init.callee.name
-          : init.callee.k === "member" ? init.callee.name : "";
-        if (/icon/i.test(callee)) return "icon-factory";
-      }
-      return null;
+      exported = tag.includes(".")
+        ? tag.split(".").slice(1).join(".") : binding.imported;
+      init = findExportDecl(imp.resolved, exported, new Set())?.init;
+    } else if (!imp) {
+      for (const st of fromModule.body)
+        if (st.k === "var") for (const d of st.decls)
+          if (d.pattern.k === "name" && d.pattern.name === root)
+            init = d.init;
     }
-    if (imp) return null; // host package, handled elsewhere
+    if (init?.k !== "call") return null;
+    const callee = init.callee.k === "name" ? init.callee.name
+      : init.callee.k === "member" ? init.callee.name : "";
+    if (!/icon/i.test(callee)) return null;
+    // lazyAnimatedIcon('ArrowDown', StaticArrowDown, 'ArrowDown') /
+    // animatedIcon(RawIcon, 'ArrowDown'): string literal names the glyph.
+    const lits = init.args.map((a: any) => a.expr)
+      .filter((a: any) => a?.k === "lit" && typeof a.value === "string")
+      .map((a: any) => a.value as string);
+    return { glyph: lits[0] ?? exported, factory: callee };
+  }
+
+  function classifyTag(fromModule: Module, tag: string):
+      "icon-factory" | "dynamic" | null {
+    if (iconFactory(fromModule, tag)) return "icon-factory";
+    const root = tag.split(".")[0]!;
+    const imp = fromModule.imports.find((i) =>
+      i.bindings.some((b) => b.local === root && !b.typeOnly));
+    if (imp) return null; // host/resolved package, handled elsewhere
     // Local variable holding a component value: const Icon = MAP[id],
     // <action.icon /> — dynamic dispatch, not a missing emission.
     if (tag.includes(".")) return "dynamic";
@@ -285,6 +311,7 @@ export function buildComponentResolver(
   return {
     resolveTag,
     classifyTag,
+    iconFactory,
     resolveExport: (moduleId, exported) =>
       resolveExportInner(moduleId, exported, new Set()),
     reason,
