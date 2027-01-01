@@ -19,6 +19,10 @@ export type EmitHooks = {
   resolveName?: (name: string, ctx: EmitCtx) => string | null;
   /** Rewrite a direct call `name(args)` (e.g. to a struct method). */
   callName?: (name: string, argsRust: string, ctx: EmitCtx) => string | null;
+  /** Extra locals a closure must clone because generated code inside it
+   * (handler capture snapshots) references them transitively through
+   * local functions, even though the closure body does not name them. */
+  extraCaptures?: (free: Set<string>, ctx: EmitCtx) => string[];
 };
 
 export class EmitCtx {
@@ -395,6 +399,9 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       for (const p of e.params) patternNames(p.pattern, declared);
       const caps = [...free].filter((n) =>
         ctx.env.has(n) && !declared.has(n));
+      for (const n of ctx.hooks.extraCaptures?.(free, ctx) ?? [])
+        if (ctx.env.has(n) && !declared.has(n) && !caps.includes(n))
+          caps.push(n);
       const capLines = [...new Set(caps)]
         .map((n) => `let mut ${rustIdent(n)} = ${rustIdent(n)}.clone();`)
         .concat(ctx.captureStore

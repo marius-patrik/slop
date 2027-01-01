@@ -175,6 +175,14 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     }
     return out;
   };
+  const extraCaptures = (free: Set<string>, c: EmitCtx): string[] => {
+    const out: string[] = [];
+    for (const name of free)
+      if (localFns.has(name))
+        for (const n of referencedLocals(localFns.get(name)!, c.env))
+          if (!out.includes(n)) out.push(n);
+    return out;
+  };
   const snapshotCode = (key: string, names: string[], c: EmitCtx) =>
     names.length && c.captureStore
       ? names.map((n) => `${c.captureStore}.borrow_mut().insert(` +
@@ -221,7 +229,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   };
 
   const ctx = new EmitCtx({
-    resolveName, callName,
+    resolveName, callName, extraCaptures,
     jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
     hookDecl: (pattern, hook, c) => emitHookDecl(pattern, hook, c),
     hookStmt: (hook, c) => emitHookStmt(hook, c),
@@ -452,7 +460,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   // ---- handler + effect methods ----
   const methodFor = (id: string, fnExpr: Expr, captured: string[],
       isEffect: boolean): string => {
-    const mctx = new EmitCtx({ resolveName, callName,
+    const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
@@ -537,7 +545,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       effectMethods.push(methodFor(`effect_${ef.index}`, ef.fn, ef.captured, true));
     }
     if (round === 0) localMethods = [...localFns].map(([name, fnExpr]) => {
-    const mctx = new EmitCtx({ resolveName, callName,
+    const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });

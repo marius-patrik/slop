@@ -178,3 +178,20 @@ describe("handler capture + compile-error classes (issue #111 fix track)", () =>
     expect(out.code).not.toContain("NaN");
   });
 });
+
+describe("transitive capture through local fn in map closure", () => {
+  test("setter referenced only via local fn is cloned into map closure", () => {
+    const out = emit(`
+      export function Shell({ groups }: any) {
+        const [tip, setTip] = useThing();
+        const hideTip = () => setTip(0);
+        return <div>{groups.map((g: any) => (
+          <button onMouseLeave={() => hideTip()}>{g.label}</button>
+        ))}</div>;
+      }`, "Shell");
+    // snapshot inside map closure references v_setTip; closure must clone it
+    expect(out.code).toContain("let mut v_setTip = v_setTip.clone();");
+    expect(out.losses.some((l) => l.construct === "wf2/handler-capture"))
+      .toBe(false);
+  });
+});
