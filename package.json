@@ -1,1 +1,20 @@
-{"bin":{"slop":"src/cli.ts"},"description":"Translate any language/framework/lib to any other via presets + IR. T0 exact / T1 bridged / T2 refused, loss report never silent.","exports":{".":"./src/index.ts"},"name":"slop","scripts":{"cli":"bun src/cli.ts","test":"bun test","typecheck":"bunx tsc --noEmit"},"type":"module","version":"0.1.0"}
+{
+  "bin": {
+    "slop": "src/cli.ts"
+  },
+  "description": "Translate any language/framework/lib to any other via presets + IR. T0 exact / T1 bridged / T2 refused, loss report never silent.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "name": "slop",
+  "scripts": {
+    "cli": "bun src/cli.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "type": "module",
+  "version": "0.1.0",
+  "dependencies": {
+    "oxc-parser": "^0.165.1"
+  }
+}
