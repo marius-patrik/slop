@@ -1,8 +1,8 @@
 // Server track generators: pure registry -> axum / clap / MCP text.
 import { describe, expect, test } from "bun:test";
 import {
-  generateAxum,
-  generateClap,
+  generateAxumTableDriven,
+  generateClapModule,
   generateMcpTools,
 } from "../src/convert/server/generate";
 import type { Registry } from "../src/convert/server/types";
@@ -55,32 +55,18 @@ const registry: Registry = {
   ],
 };
 
-describe("generateAxum", () => {
-  const out = generateAxum(registry);
-  test("route table + POST /rpc/<id> per procedure", () => {
-    expect(out).toContain('id: "files.renameFile", kind: Kind::Mutation, auth: Auth::Protected');
-    expect(out).toContain('.route("/rpc/files.renameFile", post(rpc_handler::<S>))');
-    expect(out).toContain('.route("/rpc/health", post(rpc_handler::<S>))');
-    expect(out).toContain("crate::runtime::dispatch");
+describe("table-driven axum + clap (no per-procedure generated code)", () => {
+  test("axum: one wildcard route, data from cli-registry.json", () => {
+    const out = generateAxumTableDriven();
+    expect(out).toContain('include_str!("cli-registry.json")');
+    expect(out).not.toContain("files.renameFile");
+    expect(generateAxumTableDriven()).toBe(out);
   });
-  test("deterministic", () => {
-    expect(generateAxum(registry)).toBe(out);
-  });
-});
-
-describe("generateClap", () => {
-  const out = generateClap(registry);
-  test("nested subcommands, kebab flags, typed parsers, --json, idempotency", () => {
-    expect(out).toContain('clap::Command::new("files")');
-    expect(out).toContain('clap::Command::new("rename-file")');
-    expect(out).toContain('.long("file-id")');
-    expect(out).toContain('.required(true)');
-    expect(out).toContain('ArgAction::SetTrue'); // overwrite boolean
-    expect(out).toContain('.value_parser(["move", "copy"])');
-    expect(out).toContain('.long("json")');
-    expect(out).toContain('.long("idempotency-key")');
-    // nested object field has no scalar flag; it rides --json
-    expect(out).not.toContain('.long("options")');
+  test("clap: generic builder only, zero per-procedure code", () => {
+    const out = generateClapModule();
+    expect(out).toContain('include_str!("cli-registry.json")');
+    expect(out).not.toContain('Command::new("files")');
+    expect(out).not.toContain("rename-file");
   });
 });
 

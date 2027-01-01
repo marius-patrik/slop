@@ -59,8 +59,9 @@ export async function loadServer(): Promise<{ fn: ServerAdapter; stubbed: boolea
       procedures,
       losses: registry.losses as ConvertLoss[],
       generated: {
-        "server/axum.rs": gen.generateAxum(registry),
-        "server/clap.rs": gen.generateClap(registry),
+        "server/axum.rs": gen.generateAxumTableDriven(),
+        "server/cli.rs": gen.generateClapModule(),
+        "server/cli-registry.json": gen.generateCliRegistryJson(registry),
         "server/mcp-tools.json": gen.generateMcpToolsJson(registry),
         "server/registry.json": gen.generateRegistryJson(registry),
       },

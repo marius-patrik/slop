@@ -3,8 +3,9 @@
 // HOST-BINDINGS.md in this directory.
 export { extractRegistry, ModuleGraph, type ExtractOptions } from "./extract";
 export {
-  generateAxum,
-  generateClap,
+  generateAxumTableDriven,
+  generateClapModule,
+  generateCliRegistryJson,
   generateMcpTools,
   generateMcpToolsJson,
   generateRegistryJson,

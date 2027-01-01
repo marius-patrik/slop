@@ -1,6 +1,6 @@
 // Table-driven clap: registry data + one generic builder.
 import { describe, expect, test } from "bun:test";
-import { generateClap } from "../src/convert/server/generate";
+import { generateClapModule } from "../src/convert/server/generate";
 import {
   buildCliRegistry,
   buildSchemaGraph,
@@ -129,15 +129,15 @@ describe("buildCliRegistry", () => {
   });
 });
 
-describe("generateClap", () => {
+describe("generateClapModule", () => {
   test("emits generic builder only, zero per-procedure code", () => {
-    const out = generateClap(registry);
+    const out = generateClapModule();
     expect(out).toContain("pub fn build_cli");
     expect(out).toContain('include_str!("cli-registry.json")');
     expect(out).not.toContain("files.copy");
     expect(out).not.toContain('Command::new("copy")');
     // Same bytes regardless of registry size: data carries procedures.
-    const empty = generateClap({ ...registry, procedures: [] });
+    const empty = generateClapModule();
     expect(out).toBe(empty);
   });
 });
