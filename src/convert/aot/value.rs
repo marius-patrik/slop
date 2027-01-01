@@ -2324,6 +2324,15 @@ impl<T: Default> HostStatic<T> {
 }
 static HOST_LOG: HostStatic<Vec<String>> = HostStatic::new();
 
+/// Read a component state slot. A helper, not an inline
+/// `state.lock().unwrap()[i].clone()`: guard temporaries live until
+/// the end of the enclosing statement, so two inline slot reads in
+/// one vec!/call expression deadlock on the second lock.
+pub fn __rt_slot(state: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+                 index: usize) -> Value {
+    state.lock().unwrap()[index].clone()
+}
+
 impl Value {
     pub fn is_callable(&self) -> bool {
         matches!(self, Value::Func(_) | Value::Host(_))
@@ -4634,6 +4643,8 @@ fn storage_object(name: &'static str) -> Value {
 }
 
 fn host_dispatch(name: &str, args: &[Value]) -> Value {
+    if std::env::var_os("SLOP_TRACE_HOST").is_some() {
+        eprintln!("host {name}"); }
     if let Some(v) = host_construct_obj(name, args) { return v; }
     let n = normalize_host_name(name);
     let n = n.as_str();

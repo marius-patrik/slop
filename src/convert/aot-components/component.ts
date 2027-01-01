@@ -248,8 +248,9 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         `_ => __v }; __st.lock().unwrap()[${slot}] = __next; Value::Undefined }) }`;
     }
     if (stateNames.has(name))
-      return inNew ? `__inits.lock().unwrap()[${stateNames.get(name)}].clone()`
-        : `self.state.lock().unwrap()[${stateNames.get(name)}].clone()`;
+      return inNew
+        ? `__rt_slot(&__inits, ${stateNames.get(name)})`
+        : `__rt_slot(&self.state, ${stateNames.get(name)})`;
     const imp = imports.get(name);
     if (!imp) return null;
     if (imp.resolved) {
@@ -319,7 +320,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           stateNames.set(pattern.name, slot); c.env.add(pattern.name);
           return `let mut ${rustIdent(pattern.name)} = self.state.lock().unwrap()[${slot}].clone();`;
         }
-        return emitPatternBind(pattern, `self.state.lock().unwrap()[${slot}].clone()`, c);
+        return emitPatternBind(pattern, `__rt_slot(&self.state, ${slot})`, c);
       }
       case "useMemo": {
         stateInits[slot] = { kind: "none" };
@@ -401,10 +402,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     const tag = typeof e.tag === "string" ? e.tag
       : e.tag.k === "member" && e.tag.object.k === "name"
         ? `${e.tag.object.name}.${e.tag.name}` : null;
-    if (!tag) {
+    if (tag === null) {
       c.loss("T2", "wf2/jsx-dynamic-tag", "dynamic JSX tag not emitted");
       return `Node::new(Kind::Custom)`;
     }
+    // tag "" is a JSX fragment (<>...</>): a Fragment node carrying
+    // its children. Treating "" as dynamic dropped whole subtrees
+    // (the DockFlow shell surfaces live inside ternary fragments).
     const attrs: string[] = [];
     const handlerList: string[] = [];
     const snapshots: { id: string; names: string[] }[] = [];
@@ -461,6 +465,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `else if __k != "className" && __k != "style" { ` +
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
+    if (tag === "") {
+      return wrap(`{ let mut __n = Node::new(Kind::Fragment); ` +
+        `__n.children = ${childVec}; ${spreadCode} __n }`);
+    }
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
       const imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
       if (imp?.source === "lucide-react"
@@ -823,6 +831,8 @@ impl ${structName} {
     pub fn new(props: Value) -> Self { Self::new_with_state(props, None) }
     pub fn new_with_state(props: Value,
         existing: Option<crate::ChildEntry>) -> Self {
+        if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
+            eprintln!("new ${structName}"); }
         if let Some((state, child_states)) = existing {
             if state.lock().unwrap().len() == ${inits.length} {
                 return ${structName} { props, state,
@@ -836,9 +846,17 @@ impl ${structName} {
             }
         }
         ${initPropsBind}
+        if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
+            eprintln!("inits ${structName}"); }
         let __inits: Arc<Mutex<Vec<Value>>> =
             Arc::new(Mutex::new(vec![Value::Undefined; ${inits.length}]));
-        ${inits.map((v, i) => `__inits.lock().unwrap()[${i}] = ${v};`).join("\n        ")}
+        ${inits.map((v, i) =>
+          // Evaluate the initializer BEFORE locking: it may read
+          // earlier state slots (lock held during RHS = deadlock).
+          `{ if std::env::var_os("SLOP_TRACE_RENDER").is_some() { eprintln!("init ${structName} ${i}"); } let __init = ${v}; __inits.lock().unwrap()[${i}] = __init; }`)
+          .join("\n        ")}
+        if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
+            eprintln!("inits-done ${structName}"); }
         ${structName} { props, state: __inits,
             captures: Arc::new(Mutex::new(std::collections::HashMap::new())),
             effect_deps: vec![None; ${effects.length}],
@@ -851,6 +869,8 @@ impl ${structName} {
         self.pending_effects.lock().unwrap().push((index, deps));
     }
     pub fn render(&mut self) -> Node {
+        if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
+            eprintln!("render ${structName}"); }
         crate::push_child_context(self.instance_id,
             self.child_states.clone(), self.child_ordinals.clone());
         let __n = self.render_inner();

@@ -31,8 +31,11 @@ fn main() {
         .unwrap_or_else(|| ".".to_string());
     let rendered = std::panic::catch_unwind(|| {
         let mut app = App::new(Value::obj(vec![]));
+        eprintln!("stage: first render");
         let tree = app.render();
+        eprintln!("stage: effects");
         app.run_effects();
+        eprintln!("stage: second render");
         // Effects may set state (session/layout); render once more so
         // the snapshot is the settled shell, not first paint.
         app.render()
