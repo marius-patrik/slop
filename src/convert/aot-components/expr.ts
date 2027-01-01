@@ -51,7 +51,7 @@ export const snake = (s: string) => s
 export const pascal = (s: string) => s.split(/[^A-Za-z0-9]+/).filter(Boolean)
   .map((p) => p[0]!.toUpperCase() + p.slice(1)).join("") || "X";
 
-function freeNames(e: unknown, bound: Set<string>, out: Set<string>) {
+export function freeNames(e: unknown, bound: Set<string>, out: Set<string>) {
   if (!e || typeof e !== "object") return;
   const o = e as Record<string, unknown>;
   if (o.k === "name" && typeof o.name === "string" && !bound.has(o.name))

@@ -5,7 +5,7 @@
 // components, wf1 function calls by module path.
 import type { ComponentIndex, Expr, Loss, Module, Pattern } from "../ir";
 import {
-  EmitCtx, emitExpr, emitPatternBind, emitStmts, pascal, patternNames,
+  EmitCtx, emitExpr, emitPatternBind, emitStmts, freeNames, pascal, patternNames,
   rustIdent, rustStr, snake,
 } from "./expr";
 
@@ -327,7 +327,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     const binds: string[] = [];
     if (propsPattern)
       binds.push(emitPatternBind(propsPattern, "self.props.clone()", mctx));
+    const referenced = new Set<string>();
+    freeNames(fnExpr, new Set(), referenced);
     for (const name of captured) {
+      if (!referenced.has(name) && !stateNames.has(name)
+          && !setterNames.has(name)) continue;
       if (mctx.env.has(name)) continue;
       if (stateNames.has(name)) {
         mctx.env.add(name);
@@ -456,8 +460,14 @@ impl ${structName} {
     ${effectMethods.join("\n")}
 }
 `;
+  const seenLoss = new Set<string>();
+  const deduped = losses.filter((l) => {
+    const k = `${l.construct}|${l.message}`;
+    if (seenLoss.has(k)) return false;
+    seenLoss.add(k); return true;
+  });
   return { id: comp.id, name: comp.name, module: mod.id,
-    rustModule: modulePath(mod.id), structName, code, losses, wf1Refs,
+    rustModule: modulePath(mod.id), structName, code, losses: deduped, wf1Refs,
     handlers: handlers.map((h) => h.id), effects: effects.length,
     stateSlots: hookSlot };
 }
