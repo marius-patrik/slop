@@ -205,7 +205,10 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     const slopRoot = opts.slopRoot ?? SLOP_ROOT;
     log("workflow 1: TS functions -> Rust tree (TSX copied unchanged)…");
     const { convertFunctions } = await import("../aot/functions");
-    const wf1 = await convertFunctions(appPath, join(outDir, "functions-rust"));
+    const wf1 = await convertFunctions(appPath, join(outDir, "functions-rust"), {
+      surfaceNodePath: join(slopRoot, "surfaces", "crates", "surface-node"),
+      splitCrates: true,
+    });
     wfLosses.push(...normalizeLosses(wf1.losses));
     log(`  wf1: ${wf1.modulesEmitted} .rs modules, ${wf1.componentsCopied} tsx copied, ${wf1.functionsRegistered} registered, ${wf1.losses.length} losses, ${(wf1.ms/1000).toFixed(1)}s`);
     log("workflow 2: TSX components -> Rust (Rune + ratatui node tree)…");
@@ -220,13 +223,20 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
         remBasePx: remBase.px,
         outDir: join(outDir, "components-rust"),
         surfaceNodePath: join(slopRoot, "surfaces", "crates", "surface-node"),
+        // Components call the real Workflow 1 functions crate; one Value.
+        wf1: { crateName: "converted-app", path: "../functions-rust" },
       });
       wfLosses.push(...normalizeLosses(wf2.losses));
-      // make generated crate standalone: point at copied surfaces crate
-      const manifest = join(outDir, "components-rust", "Cargo.toml");
-      writeFileSync(manifest, readFileSync(manifest, "utf8")
-        .replace(join(slopRoot, "surfaces", "crates", "surface-node"),
-                 "../crates/surfaces/crates/surface-node"));
+      // make generated crates standalone: point at copied surfaces crate
+      for (const rel of ["components-rust",
+          join("functions-rust", "crates", "slop-rt")]) {
+        const manifest = join(outDir, rel, "Cargo.toml");
+        writeFileSync(manifest, readFileSync(manifest, "utf8")
+          .replace(join(slopRoot, "surfaces", "crates", "surface-node"),
+                   rel === "components-rust"
+                     ? "../crates/surfaces/crates/surface-node"
+                     : "../../../crates/surfaces/crates/surface-node"));
+      }
       wf2Info = { remBase, components: wf2.components.length, losses: wf2.losses.length,
                   wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length };
       log(`  wf2: ${wf2.components.length} components, ${wf2.losses.length} losses`);

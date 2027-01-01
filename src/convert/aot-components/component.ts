@@ -13,7 +13,9 @@ import {
   structNameFor, type ComponentResolver, type ResolvedComponent,
 } from "./resolve-components";
 
-export type Wf1Ref = { module: string; name: string };
+export type Wf1Ref = { module: string; name: string;
+  /** real wf1 Rust expression when resolved; stubbed with reason otherwise */
+  target?: string; reason?: string; host?: string };
 export type EmittedComponent = {
   id: string; name: string; module: string;
   rustModule: string; structName: string;
@@ -83,7 +85,8 @@ export function findComponentFn(mod: Module, name: string): Expr | null {
 
 export function emitComponent(mod: Module, comp: ComponentIndex,
     knownComponents: Set<string> | ComponentResolver,
-    opts: { remBasePx?: number } = {}): EmittedComponent {
+    opts: { remBasePx?: number;
+      wf1Resolve?: import("./wf1-resolve").Wf1Resolver } = {}): EmittedComponent {
   const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
@@ -95,11 +98,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     return { id: comp.id, name: comp.name, module: mod.id,
       rustModule: modulePath(mod.id), structName,
       code: `pub struct ${structName} { pub props: Value, ` +
-        `pub state: Rc<RefCell<Vec<Value>>> }\nimpl ${structName} { ` +
+        `pub state: Arc<Mutex<Vec<Value>>> }\nimpl ${structName} { ` +
         `pub fn new(props: Value) -> Self { Self::new_with_state(props, None) } ` +
         `pub fn new_with_state(props: Value, existing: Option<crate::ChildEntry>) ` +
         `-> Self { ${structName} { props, state: existing.map(|e| e.0) ` +
-        `.unwrap_or_else(|| Rc::new(RefCell::new(vec![]))) } } ` +
+        `.unwrap_or_else(|| Arc::new(Mutex::new(vec![]))) } } ` +
         `pub fn render(&mut self) -> Node { Node::new(Kind::Custom) } }`,
       losses, wf1Refs,
       handlers: [], effects: 0, stateSlots: 0 };
@@ -199,7 +202,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     for (const name of needed) {
       const fnExpr = localFns.get(name)!;
       out.push(`${rustIdent(name)} = ${emitExpr(fnExpr, mctx)};`);
-      out.push(`${rustIdent("__captures")}.borrow_mut().insert(` +
+      out.push(`${rustIdent("__captures")}.lock().unwrap().insert(` +
         `${rustStr("__local:" + name)}.to_string(), ${rustIdent(name)}.clone());`);
     }
     return out;
@@ -214,7 +217,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   };
   const snapshotCode = (key: string, names: string[], c: EmitCtx) =>
     names.length && c.captureStore
-      ? names.map((n) => `${c.captureStore}.borrow_mut().insert(` +
+      ? names.map((n) => `${c.captureStore}.lock().unwrap().insert(` +
           `${rustStr(key + ":" + n)}.to_string(), ${rustIdent(n)}.clone());`)
           .join(" ")
       : "";
@@ -223,7 +226,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (c.inClosure && c.captureStore)
       // `self` cannot be captured by a 'static Value closure; local fns
       // are bound as closures in the captures map at method entry.
-      return `${c.captureStore}.borrow().get(${rustStr("__local:" + name)})` +
+      return `${c.captureStore}.lock().unwrap().get(${rustStr("__local:" + name)})` +
         `.cloned().unwrap_or(Value::Undefined).call(&[${argsRust}])`;
     const names = referencedLocals(localFns.get(name)!, c.env);
     const caps = names.length
@@ -238,18 +241,26 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       const slot = setterNames.get(name)!;
       if (inNew) return `host(${rustStr("setState:" + slot)})`;
       return `{ let __st = self.state.clone(); Value::func(move |args: &[Value]| { ` +
-        `let mut __s = __st.borrow_mut(); let __v = args.get(0).cloned()` +
-        `.unwrap_or(Value::Undefined); __s[${slot}] = match &__v { ` +
-        `Value::Func(f) => f(&[__s[${slot}].clone()]), _ => __v.clone() }; Value::Undefined }) }`;
+        `let __v = args.get(0).cloned().unwrap_or(Value::Undefined); ` +
+        `let __next = match &__v { Value::Func(_) => ` +
+        `{ let __cur = __st.lock().unwrap()[${slot}].clone(); __v.call(&[__cur]) }, ` +
+        `_ => __v }; __st.lock().unwrap()[${slot}] = __next; Value::Undefined }) }`;
     }
     if (stateNames.has(name))
-      return inNew ? `__inits.borrow()[${stateNames.get(name)}].clone()`
-        : `self.state.borrow()[${stateNames.get(name)}].clone()`;
+      return inNew ? `__inits.lock().unwrap()[${stateNames.get(name)}].clone()`
+        : `self.state.lock().unwrap()[${stateNames.get(name)}].clone()`;
     const imp = imports.get(name);
     if (!imp) return null;
     if (imp.resolved) {
-      wf1Refs.push({ module: imp.resolved, name: imp.imported });
-      return `Value::func(|args: &[Value]| crate::wf1::${modulePath(imp.resolved)}::` +
+      const r = opts.wf1Resolve?.(imp.resolved, imp.imported);
+      if (r && "target" in r) {
+        wf1Refs.push({ module: imp.resolved, name: imp.imported,
+          target: r.target, host: r.host });
+        return r.target;
+      }
+      wf1Refs.push({ module: imp.resolved, name: imp.imported,
+        reason: r?.reason ?? "no wf1 crate wired (standalone components crate)" });
+      return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(imp.resolved)}::` +
         `${snake(imp.imported === "default" ? "default" : imp.imported)}(args))`;
     }
     ctx.loss("T1", "wf2/host-binding",
@@ -289,7 +300,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             "useReducer dispatch sets state directly; reducer fn not applied");
         const lines: string[] = [];
         if (valName) lines.push(
-          `let mut ${rustIdent(valName)} = self.state.borrow()[${slot}].clone();`);
+          `let mut ${rustIdent(valName)} = self.state.lock().unwrap()[${slot}].clone();`);
         if (setName) lines.push(
           `let mut ${rustIdent(setName)} = ${resolveName(setName, c)};`);
         return lines.join("\n");
@@ -298,9 +309,9 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         stateInits[slot] = { init: arg0, kind: "useRef" };
         if (pattern.k === "name") {
           stateNames.set(pattern.name, slot); c.env.add(pattern.name);
-          return `let mut ${rustIdent(pattern.name)} = self.state.borrow()[${slot}].clone();`;
+          return `let mut ${rustIdent(pattern.name)} = self.state.lock().unwrap()[${slot}].clone();`;
         }
-        return emitPatternBind(pattern, `self.state.borrow()[${slot}].clone()`, c);
+        return emitPatternBind(pattern, `self.state.lock().unwrap()[${slot}].clone()`, c);
       }
       case "useMemo": {
         stateInits[slot] = { kind: "none" };
@@ -426,7 +437,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     // key becomes node children when no explicit children were written.
     const spreadCode = spreadProps.map((sp) =>
       `if let Value::Object(__m) = &(${sp}) { ` +
-      `for (__k, __v) in __m.borrow().iter() { ` +
+      `for (__k, __v) in __m.lock().unwrap().iter() { ` +
       `if __k == "children" { if __n.children.is_empty() { ` +
       `__n.children = __v.to_node().children; } } ` +
       `else if __k != "className" && __k != "style" { ` +
@@ -459,7 +470,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         const propsCode = `{ let __props = Value::obj(vec![]); ` +
           spreadProps.map((sp) =>
             `if let Value::Object(__m) = &(${sp}) { for (__k, __v) in ` +
-            `__m.borrow().iter() { __props.set_member(__k, __v.clone()); } } `).join("") +
+            `__m.lock().unwrap().iter() { __props.set_member(__k, __v.clone()); } } `).join("") +
           propPairs.map((pp) => {
             const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
             return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
@@ -598,14 +609,14 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     for (const name of captured) {
       if (mctx.env.has(name)) continue;
       mctx.env.add(name);
-      binds.push(`let mut ${rustIdent(name)} = self.captures.borrow()` +
+      binds.push(`let mut ${rustIdent(name)} = self.captures.lock().unwrap()` +
         `.get(${rustStr(id + ":" + name)}).cloned()` +
         `.unwrap_or(Value::Undefined);`);
     }
     for (const [n, slot] of stateNames) {
       if (mctx.env.has(n)) continue;
       mctx.env.add(n);
-      binds.push(`let mut ${rustIdent(n)} = self.state.borrow()[${slot}].clone();`);
+      binds.push(`let mut ${rustIdent(n)} = self.state.lock().unwrap()[${slot}].clone();`);
     }
     for (const n of setterNames.keys()) {
       if (mctx.env.has(n)) continue;
@@ -686,7 +697,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     }
     for (const [n, slot] of stateNames) {
       mctx.env.add(n);
-      binds.push(`let mut ${rustIdent(n)} = self.state.borrow()[${slot}].clone();`);
+      binds.push(`let mut ${rustIdent(n)} = self.state.lock().unwrap()[${slot}].clone();`);
     }
     for (const n of setterNames.keys()) {
       mctx.env.add(n);
@@ -716,17 +727,16 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
 pub struct ${structName} {
     pub props: Value,
-    pub state: Rc<RefCell<Vec<Value>>>,
+    pub state: Arc<Mutex<Vec<Value>>>,
     /// Render-local captures snapshotted per handler/effect at
     /// registration: key "<handler-or-effect-id>:<name>".
-    pub captures: Rc<RefCell<std::collections::HashMap<String, Value>>>,
+    pub captures: Arc<Mutex<std::collections::HashMap<String, Value>>>,
     effect_deps: Vec<Option<Value>>,
-    pending_effects: RefCell<Vec<(usize, Value)>>,
+    pending_effects: Mutex<Vec<(usize, Value)>>,
     /// Child component state keyed by tree path (component id + key prop
     /// or render ordinal), so child hooks persist across parent renders.
     pub child_states: crate::ChildStates,
-    child_ordinals: std::rc::Rc<std::cell::RefCell<
-        std::collections::HashMap<String, usize>>>,
+    child_ordinals: crate::ChildOrdinals,
     instance_id: u64,
 }
 
@@ -735,31 +745,31 @@ impl ${structName} {
     pub fn new_with_state(props: Value,
         existing: Option<crate::ChildEntry>) -> Self {
         if let Some((state, child_states)) = existing {
-            if state.borrow().len() == ${inits.length} {
+            if state.lock().unwrap().len() == ${inits.length} {
                 return ${structName} { props, state,
-                    captures: Rc::new(RefCell::new(
+                    captures: Arc::new(Mutex::new(
                         std::collections::HashMap::new())),
                     effect_deps: vec![None; ${effects.length}],
-                    pending_effects: RefCell::new(Vec::new()),
+                    pending_effects: Mutex::new(Vec::new()),
                     child_states,
                     child_ordinals: Default::default(),
                     instance_id: crate::next_instance_id() };
             }
         }
         ${initPropsBind}
-        let __inits: Rc<RefCell<Vec<Value>>> =
-            Rc::new(RefCell::new(vec![Value::Undefined; ${inits.length}]));
-        ${inits.map((v, i) => `__inits.borrow_mut()[${i}] = ${v};`).join("\n        ")}
+        let __inits: Arc<Mutex<Vec<Value>>> =
+            Arc::new(Mutex::new(vec![Value::Undefined; ${inits.length}]));
+        ${inits.map((v, i) => `__inits.lock().unwrap()[${i}] = ${v};`).join("\n        ")}
         ${structName} { props, state: __inits,
-            captures: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            captures: Arc::new(Mutex::new(std::collections::HashMap::new())),
             effect_deps: vec![None; ${effects.length}],
-            pending_effects: RefCell::new(Vec::new()),
+            pending_effects: Mutex::new(Vec::new()),
             child_states: crate::ChildStates::default(),
             child_ordinals: Default::default(),
             instance_id: crate::next_instance_id() }
     }
     fn register_effect(&self, index: usize, deps: Value) {
-        self.pending_effects.borrow_mut().push((index, deps));
+        self.pending_effects.lock().unwrap().push((index, deps));
     }
     pub fn render(&mut self) -> Node {
         crate::push_child_context(self.instance_id,
@@ -769,7 +779,7 @@ impl ${structName} {
         __n
     }
     fn render_inner(&mut self) -> Node {
-        self.child_ordinals.borrow_mut().clear();
+        self.child_ordinals.lock().unwrap().clear();
         let mut ${rustIdent("__captures")} = self.captures.clone();
         ${propsBind}
         ${renderBody}
@@ -799,7 +809,7 @@ impl ${structName} {
         crate::pop_child_context();
     }
     fn run_effects_inner(&mut self) {
-        let pending = std::mem::take(&mut *self.pending_effects.borrow_mut());
+        let pending = std::mem::take(&mut *self.pending_effects.lock().unwrap());
         for (index, deps) in pending {
             let changed = match &self.effect_deps[index] {
                 None => true,

@@ -18,7 +18,7 @@ import {
   loss, makeEnv, rustStr, sanitizeIdent, sanitizeMod, schemaForType,
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
-import { RT_SOURCE } from "./rt";
+import { VALUE_SOURCE } from "./value";
 import {
   collectPatternNames, deserializeInfo, moduleInfoOf,
   type ModuleInfo,
@@ -30,17 +30,26 @@ export type ConvertFunctionsOptions = {
   include?: RegExp;
   /** cap emitted .ts modules (proof/scale runs) */
   limit?: number;
+  /** path to surface-node crate (canonical Value carries Node variant) */
+  surfaceNodePath?: string;
+  /** split into per-package crates (SCC-condensed: cyclic package groups
+   *  merge into one crate, since Rust crates cannot cycle) + slop-rt */
+  splitCrates?: boolean;
   onProgress?: (done: number, total: number) => void;
 };
 
 export type ConvertFunctionsResult = {
   outDir: string;
   modulesEmitted: number;
+  /** .tsx modules also emitted (helper/hook exports components import) */
+  tsxModulesEmitted: number;
   componentsCopied: number;
   functionsRegistered: number;
   typedWrappers: number;
   interfacesEmitted: number;
   hostPackages: { source: string; symbols: string[] }[];
+  /** split-crate layout when opts.splitCrates (name, groups, modules) */
+  crates?: { name: string; groups: string[]; modules: number }[];
   losses: Loss[];
   lossesByConstruct: { construct: string; tier: string; files: number; occurrences: number }[];
   ms: number;
@@ -142,12 +151,28 @@ export async function convertFunctions(
     globalIndex.set(id, m);
   }
 
-  let emitFiles = emitFilesAll;
+  // .tsx modules emit too: their non-component exports (hooks, helpers)
+  // are functions components import; without them those refs stub.
+  // Component bodies emit as JSX values here; Workflow 2 owns rendering.
+  // The registry below still registers .ts functions only.
+  let emitFiles = [...emitFilesAll, ...copyFiles];
   if (opts.include) emitFiles = emitFiles.filter((f) => opts.include!.test(f));
   if (opts.limit) emitFiles = emitFiles.slice(0, opts.limit);
   const emitSet = new Set(emitFiles);
   const emitModuleIds = new Set(emitFiles.map((f) =>
     f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
+
+  // Split-crate plan: one crate per package group, merged by strongly
+  // connected component (DockFlow packages/client<->lib<->server<->plugins
+  // cycle, so they are one crate; acyclic groups split per package).
+  const split = opts.splitCrates ? planSplitCrates(emitFiles, infos, emitSet)
+    : null;
+  const rustPath = (target: string, fromFile: string): string => {
+    const p = moduleRustPath(target, emitModuleIds);
+    if (!split) return p;
+    const tc = split.crateOf(target), fc = split.crateOf(fromFile);
+    return tc === fc ? p : p.replace(/^crate/, tc.replace(/-/g, "_"));
+  };
 
   // Host packages + used symbols (from imports of emitted modules, plus
   // namespace member accesses).
@@ -197,12 +222,12 @@ export async function convertFunctions(
         if (b.typeOnly) continue;
         if (imp.kind === "module" && imp.resolved && emitSet.has(imp.resolved)) {
           if (b.imported === "*") {
-            env.imports.set(b.local, { path: moduleRustPath(imp.resolved, emitModuleIds),
+            env.imports.set(b.local, { path: rustPath(imp.resolved, file),
               imported: "*", kind: "namespace", source: imp.source });
           } else {
             const r = resolveExport(imp.resolved, b.imported);
             env.imports.set(b.local, {
-              path: moduleRustPath(r?.moduleId ?? imp.resolved, emitModuleIds),
+              path: rustPath(r?.moduleId ?? imp.resolved, file),
               imported: r?.local ?? b.imported,
               kind: r?.kind ?? "value", source: imp.source,
             });
@@ -222,11 +247,16 @@ export async function convertFunctions(
     const { code, typed, interfaces } = emitModule(env, mod, info);
     typedWrappers += typed; interfacesEmitted += interfaces;
     losses.push(...env.losses);
-    const outPath = join(outDir, "src", ...moduleSegments(file)) + ".rs";
+    const outPath = split
+      ? join(outDir, "crates", split.crateOf(file), "src",
+          ...moduleSegments(file)) + ".rs"
+      : join(outDir, "src", ...moduleSegments(file)) + ".rs";
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, code);
 
-    // Registry: one entry per exported function.
+    // Registry: one entry per exported function (.ts modules only;
+    // .tsx exports are component/helper surface, not procedures).
+    if (!isEmitFile(file)) return;
     for (const fn of info.functions) {
       if (!fn.exported) continue;
       const schema = {
@@ -261,34 +291,55 @@ export async function convertFunctions(
   // Host stub modules.
   const hostPackages: { source: string; symbols: string[] }[] = [];
   const hostModDecls: string[] = [];
+  const hostDir = split
+    ? join(outDir, "crates", "slop-rt", "src", "host")
+    : join(outDir, "src", "__slop", "host");
+  mkdirSync(hostDir, { recursive: true });
+  // Distinct sources can sanitize to one module name (../../package.json
+  // from many depths): merge symbols into one module or rustc E0428.
+  const hostByMod = new Map<string, { sources: string[]; symbols: Set<string> }>();
   for (const [source, symbols] of [...hostSymbols].sort()) {
     const modName = hostModuleName(source);
+    const e = hostByMod.get(modName) ?? { sources: [], symbols: new Set() };
+    e.sources.push(source);
+    for (const sym of symbols) e.symbols.add(sym);
+    hostByMod.set(modName, e);
+  }
+  for (const [modName, { sources, symbols }] of [...hostByMod].sort()) {
+    const source = sources.join("', '");
     hostModDecls.push(`pub mod ${sanitizeIdent(modName)};`);
     const fns = [...symbols].sort().map((sym) => {
       const id = sanitizeIdent(sym === "default" ? "__default" : sym);
       return `pub fn ${id}(_args: &[Value]) -> Value { panic!("host binding not provided: ${source} :: ${sym}") }`;
     }).join("\n");
-    writeFileSync(join(outDir, "src", "__slop", "host", modName + ".rs"),
+    writeFileSync(join(hostDir, modName + ".rs"),
       `// @generated host-binding stubs for '${source}' — named obligations,\n` +
       `// each symbol used by converted modules. Replace with real Rust.\n` +
-      `#![allow(dead_code, non_snake_case)]\nuse crate::__slop::rt::Value;\n${fns}\n`);
+      `#![allow(dead_code, non_snake_case)]\n` +
+      `use ${split ? "crate::Value" : "crate::__slop::rt::Value"};\n${fns}\n`);
     hostPackages.push({ source, symbols: [...symbols].sort() });
   }
-  writeFileSync(join(outDir, "src", "__slop", "host", "mod.rs"),
+  writeFileSync(join(hostDir, "mod.rs"),
     `// @generated host-binding stub modules.\n${hostModDecls.join("\n")}\n`);
-  writeFileSync(join(outDir, "src", "__slop", "rt.rs"), RT_SOURCE);
-  writeFileSync(join(outDir, "src", "__slop", "registry.rs"),
+  const surfaceNodePath = opts.surfaceNodePath ??
+    join(import.meta.dir, "..", "..", "..", "surfaces", "crates", "surface-node");
+  const registryRs =
     `// @generated: one registry — axum API, MCP tools and clap CLI derive from this list.\n` +
     `#![allow(dead_code)]\nuse crate::__slop::rt::{self, RegistryEntry};\n` +
-    `pub fn registry() -> Vec<RegistryEntry> { vec![\n${registryEntries.join(",\n")}\n] }\n`);
-  writeFileSync(join(outDir, "src", "__slop", "mod.rs"),
-    `pub mod rt;\npub mod host;\npub mod registry;\n`);
-
-  // lib.rs module tree for emitted modules.
-  writeFileSync(join(outDir, "src", "lib.rs"), emitLibTree(emitFiles));
-  writeFileSync(join(outDir, "Cargo.toml"),
-    `[package]\nname = "converted-app"\nversion = "0.1.0"\nedition = "2021"\n\n` +
-    `[lib]\npath = "src/lib.rs"\n\n[dependencies]\n`);
+    `pub fn registry() -> Vec<RegistryEntry> { vec![\n${registryEntries.join(",\n")}\n] }\n`;
+  if (!split) {
+    writeFileSync(join(outDir, "src", "__slop", "rt.rs"), VALUE_SOURCE);
+    writeFileSync(join(outDir, "src", "__slop", "registry.rs"), registryRs);
+    writeFileSync(join(outDir, "src", "__slop", "mod.rs"),
+      `pub mod rt;\npub mod host;\npub mod registry;\n`);
+    writeFileSync(join(outDir, "src", "lib.rs"), emitLibTree(emitFiles));
+    writeFileSync(join(outDir, "Cargo.toml"),
+      `[package]\nname = "converted-app"\nversion = "0.1.0"\nedition = "2021"\n\n` +
+      `[lib]\npath = "src/lib.rs"\n\n[dependencies]\n` +
+      `surface-node = { path = ${rustStr(surfaceNodePath)} }\nserde_json = "1"\n\n[workspace]\n`);
+  } else {
+    emitSplitLayout(outDir, split, emitFiles, surfaceNodePath, registryRs);
+  }
 
   const byConstruct = new Map<string, { construct: string; tier: string; files: Set<string>; occurrences: number }>();
   for (const l of losses) {
@@ -298,8 +349,11 @@ export async function convertFunctions(
     byConstruct.set(key, e);
   }
   return {
-    outDir, modulesEmitted: emitFiles.length, componentsCopied,
+    outDir, modulesEmitted: emitFiles.length,
+    tsxModulesEmitted: emitFiles.filter(isCopyFile).length, componentsCopied,
     functionsRegistered, typedWrappers, interfacesEmitted, hostPackages,
+    crates: split?.crates.map((c) => ({ name: c.name, groups: c.groups,
+      modules: c.files.length })),
     losses,
     lossesByConstruct: [...byConstruct.values()]
       .map((e) => ({ construct: e.construct, tier: e.tier, files: e.files.size, occurrences: e.occurrences }))
@@ -355,7 +409,7 @@ async function indexTree(root: string, files: string[]): Promise<Map<string, Mod
   return infos;
 }
 
-function emitLibTree(emitFiles: string[]): string {
+function emitLibTree(emitFiles: string[], slopDecl = true): string {
   type Node = { children: Map<string, Node>; leaf: boolean };
   const root: Node = { children: new Map(), leaf: false };
   for (const f of emitFiles) {
@@ -423,7 +477,7 @@ function emitLibTree(emitFiles: string[]): string {
   };
   return `// @generated by slop convert (Workflow 1): Rust functions, TSX components unchanged beside src/.\n` +
     `#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n` +
-    `pub mod __slop;\n${build(root, [], 0)}\n`;
+    `${slopDecl ? "pub mod __slop;\n" : ""}${build(root, [], 0)}\n`;
 }
 
 export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
@@ -531,3 +585,175 @@ export function relativeOut(appPath: string, outDir: string): string {
   return relative(appPath, outDir);
 }
 export function outExists(outDir: string): boolean { return existsSync(outDir); }
+
+/** Package group of a module id: packages/<x>, plugins/<x>, else first
+ *  segment; root files share "_root". */
+export function groupOf(id: string): string {
+  const p = id.split("/");
+  if (p.length === 1) return "_root";
+  return (p[0] === "packages" || p[0] === "plugins") && p.length > 2
+    ? `${p[0]}/${p[1]}` : p[0]!;
+}
+
+type SplitPlan = {
+  crates: { name: string; groups: string[]; files: string[];
+    deps: string[] }[];
+  crateOf: (file: string) => string;
+};
+
+/** One crate per package group, merged by SCC (Rust crates cannot cycle;
+ *  cyclic groups are one crate, named for their top-level segments). */
+function planSplitCrates(emitFiles: string[],
+    infos: Map<string, ModuleInfo>, emitSet: Set<string>): SplitPlan {
+  const groups = new Map<string, string[]>();
+  for (const f of emitFiles) {
+    const g = groupOf(f);
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g)!.push(f);
+  }
+  const edges = new Map<string, Set<string>>();
+  const addEdge = (from: string, toId: string | null | undefined) => {
+    if (!toId || !emitSet.has(toId)) return;
+    const to = groupOf(toId);
+    if (to === from || !groups.has(to)) return;
+    if (!edges.has(from)) edges.set(from, new Set());
+    edges.get(from)!.add(to);
+  };
+  for (const f of emitFiles) {
+    const info = infos.get(f);
+    if (!info) continue;
+    const g = groupOf(f);
+    for (const imp of info.imports) addEdge(g, imp.resolved);
+    for (const e of info.exports.values()) addEdge(g, e.fromResolved);
+  }
+  // Tarjan SCC over groups.
+  const index = new Map<string, number>(), low = new Map<string, number>();
+  const onStack = new Set<string>(), stack: string[] = [];
+  const sccs: string[][] = [];
+  let next = 0;
+  const strong = (v: string) => {
+    index.set(v, next); low.set(v, next); next++;
+    stack.push(v); onStack.add(v);
+    for (const w of edges.get(v) ?? []) {
+      if (!index.has(w)) { strong(w); low.set(v, Math.min(low.get(v)!, low.get(w)!)); }
+      else if (onStack.has(w)) low.set(v, Math.min(low.get(v)!, index.get(w)!));
+    }
+    if (low.get(v) === index.get(v)) {
+      const scc: string[] = [];
+      let w: string;
+      do { w = stack.pop()!; onStack.delete(w); scc.push(w); } while (w !== v);
+      sccs.push(scc.sort());
+    }
+  };
+  for (const g of [...groups.keys()].sort()) if (!index.has(g)) strong(g);
+
+  const crateNameOf = (scc: string[]): string => {
+    if (scc.length === 1)
+      return "converted-" + scc[0]!.split("/").map(sanitizeMod).join("-");
+    const tops = [...new Set(scc.map((g) => g.split("/")[0]!))].sort();
+    return "converted-" + tops.map((t) => sanitizeMod(t)).join("-");
+  };
+  const crates: SplitPlan["crates"] = [];
+  const groupCrate = new Map<string, string>();
+  for (const scc of sccs) {
+    const name = crateNameOf(scc);
+    for (const g of scc) groupCrate.set(g, name);
+    crates.push({ name, groups: scc,
+      files: scc.flatMap((g) => groups.get(g)!), deps: [] });
+  }
+  for (const c of crates) {
+    const deps = new Set<string>();
+    for (const g of c.groups)
+      for (const t of edges.get(g) ?? []) {
+        const tc = groupCrate.get(t)!;
+        if (tc !== c.name) deps.add(tc);
+      }
+    c.deps = [...deps].sort();
+  }
+  crates.sort((a, b) => a.name.localeCompare(b.name));
+  return { crates, crateOf: (file) => groupCrate.get(groupOf(file))! };
+}
+
+function emitSplitLayout(outDir: string, split: SplitPlan,
+    emitFiles: string[], surfaceNodePath: string, registryRs: string) {
+  // slop-rt: the one canonical Value + host stubs, shared by every crate.
+  const rtDir = join(outDir, "crates", "slop-rt");
+  mkdirSync(join(rtDir, "src"), { recursive: true });
+  writeFileSync(join(rtDir, "src", "lib.rs"),
+    VALUE_SOURCE + "\npub mod host;\n");
+  writeFileSync(join(rtDir, "Cargo.toml"),
+    `[package]\nname = "slop-rt"\nversion = "0.1.0"\nedition = "2021"\n\n` +
+    `[dependencies]\nsurface-node = { path = ${rustStr(surfaceNodePath)} }\n` +
+    `serde_json = "1"\n`);
+  // Group crates: full module paths inside, __slop re-export shim so
+  // emitted module code is identical to the single-crate layout.
+  for (const c of split.crates) {
+    const dir = join(outDir, "crates", c.name);
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "lib.rs"),
+      `// @generated by slop convert (Workflow 1, split crate ${c.name}: ` +
+      `${c.groups.join(", ")}) — do not edit by hand.\n` +
+      `#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n` +
+      `pub mod __slop { pub use slop_rt as rt; pub use slop_rt::host; }\n` +
+      emitLibTree(c.files, false).split("\n").slice(2).join("\n"));
+    const deps = [`slop-rt = { path = "../slop-rt" }`,
+      ...c.deps.map((d) => `${d} = { path = "../${d}" }`)];
+    writeFileSync(join(dir, "Cargo.toml"),
+      `[package]\nname = ${rustStr(c.name)}\nversion = "0.1.0"\n` +
+      `edition = "2021"\n\n[dependencies]\n${deps.join("\n")}\n`);
+  }
+  // Root crate: re-export every group at its full path + the registry, so
+  // crate::<module path> (components, registry) is unchanged by splitting.
+  type Tree = Map<string, Tree | string>;
+  const tree: Tree = new Map();
+  const insert = (segs: string[], leaf: string) => {
+    let node = tree;
+    for (const seg of segs.slice(0, -1)) {
+      if (!node.has(seg)) node.set(seg, new Map());
+      node = node.get(seg) as Tree;
+    }
+    node.set(segs[segs.length - 1]!, leaf);
+  };
+  for (const c of split.crates) {
+    const ident = c.name.replace(/-/g, "_");
+    for (const g of c.groups) {
+      if (g === "_root") {
+        const tops = new Set(c.files.filter((f) => groupOf(f) === g)
+          .map((f) => moduleSegments(f)[0]!));
+        for (const t of tops) insert([t], `pub use ${ident}::${t};`);
+      } else {
+        const segs = g.split("/").map(sanitizeMod);
+        insert(segs, `pub use ${ident}::${segs.join("::")};`);
+      }
+    }
+  }
+  const renderTree = (node: Tree, depth: number): string => {
+    const pad = "    ".repeat(depth);
+    const lines: string[] = [];
+    for (const [name, child] of [...node].sort()) {
+      if (typeof child === "string") lines.push(pad + child);
+      else {
+        lines.push(`${pad}pub mod ${sanitizeIdent(name)} {`);
+        lines.push(renderTree(child, depth + 1));
+        lines.push(`${pad}}`);
+      }
+    }
+    return lines.join("\n");
+  };
+  mkdirSync(join(outDir, "src", "__slop"), { recursive: true });
+  writeFileSync(join(outDir, "src", "__slop", "registry.rs"), registryRs);
+  writeFileSync(join(outDir, "src", "lib.rs"),
+    `// @generated by slop convert (Workflow 1, split crates) — do not edit.\n` +
+    `#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n` +
+    `pub mod __slop { pub use slop_rt as rt; pub use slop_rt::host; ` +
+    `pub mod registry; }\n` + renderTree(tree, 0) + "\n");
+  const members = ["slop-rt", ...split.crates.map((c) => c.name)];
+  writeFileSync(join(outDir, "Cargo.toml"),
+    `[package]\nname = "converted-app"\nversion = "0.1.0"\nedition = "2021"\n\n` +
+    `[lib]\npath = "src/lib.rs"\n\n[dependencies]\n` +
+    `slop-rt = { path = "crates/slop-rt" }\n` +
+    split.crates.map((c) => `${c.name} = { path = "crates/${c.name}" }`)
+      .join("\n") +
+    `\n\n[workspace]\nmembers = [${members.map((m) => rustStr("crates/" + m)).join(", ")}]\n`);
+  void emitFiles;
+}

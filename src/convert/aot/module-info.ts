@@ -6,7 +6,8 @@ import type { ExportKind } from "./emit";
 
 export type ModuleInfo = {
   id: string;
-  exports: Map<string, { kind: ExportKind; local: string; from?: string }>;
+  exports: Map<string, { kind: ExportKind; local: string; from?: string;
+    fromResolved?: string | null }>;
   declKinds: Map<string, ExportKind>;
   imports: Module["imports"];
   functions: { name: string; params: Param[]; retTy?: string; exported: boolean }[];
@@ -49,12 +50,13 @@ export function declKindsOf(mod: Module): Map<string, ExportKind> {
 
 export function moduleInfoOf(mod: Module): ModuleInfo {
   const declKinds = declKindsOf(mod);
-  const exports = new Map<string, { kind: ExportKind; local: string; from?: string }>();
+  const exports = new Map<string, ModuleInfo["exports"] extends Map<string, infer V> ? V : never>();
   for (const e of mod.exports) {
     const local = e.local === "default" ? "__default" : e.local;
     // Multiple `export * from ...` must not overwrite each other.
     const key = e.exported === "*" ? `*:${e.from ?? ""}` : e.exported;
-    exports.set(key, { kind: declKinds.get(local) ?? "value", local, from: e.from });
+    exports.set(key, { kind: declKinds.get(local) ?? "value", local, from: e.from,
+      fromResolved: e.fromResolved });
   }
   if (declKinds.has("__default") && !exports.has("default"))
     exports.set("default", { kind: declKinds.get("__default")!, local: "__default" });

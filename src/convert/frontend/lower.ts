@@ -593,6 +593,20 @@ function stmt(ctx: Ctx, node: AstNode): Stmt[] {
   }
 }
 
+/** Bound names of a destructuring pattern AST node. */
+function patternNamesOf(p: any, out: string[] = []): string[] {
+  if (!p || typeof p !== "object") return out;
+  if (p.type === "Identifier") out.push(p.name);
+  else if (p.type === "ObjectPattern")
+    for (const prop of p.properties ?? [])
+      patternNamesOf(prop.type === "RestElement" ? prop.argument : prop.value, out);
+  else if (p.type === "ArrayPattern")
+    for (const el of p.elements ?? []) if (el) patternNamesOf(el, out);
+  else if (p.type === "AssignmentPattern") patternNamesOf(p.left, out);
+  else if (p.type === "RestElement") patternNamesOf(p.argument, out);
+  return out;
+}
+
 function exportStmt(ctx: Ctx, node: AstNode): Stmt[] {
   if (node.type === "ExportDefaultDeclaration") {
     const d = node.declaration;
@@ -612,8 +626,12 @@ function exportStmt(ctx: Ctx, node: AstNode): Stmt[] {
   if (node.declaration?.id?.name)
     names.push({ local: node.declaration.id.name, exported: node.declaration.id.name });
   if (node.declaration?.type === "VariableDeclaration")
-    for (const d of node.declaration.declarations)
+    for (const d of node.declaration.declarations) {
       if (d.id.type === "Identifier") names.push({ local: d.id.name, exported: d.id.name });
+      // export const { useSession, signOut } = authClient — destructured
+      // names are exports too, or importers cannot resolve them.
+      else for (const n of patternNamesOf(d.id)) names.push({ local: n, exported: n });
+    }
   if (names.length || node.source)
     out.push({ k: "export", names, from: node.source?.value });
   return out;
@@ -749,7 +767,8 @@ export function lowerModule(id: string, source: string,
     body.push(...lowered);
     for (const s of lowered)
       if (s.k === "export") {
-        for (const n of s.names) exportsList.push({ ...n, from: s.from });
+        for (const n of s.names) exportsList.push({ ...n, from: s.from,
+          fromResolved: s.from ? resolve(s.from, id).resolved : undefined });
         // Default export must be in the exports list (local name when the
         // declaration is named, "default" for anonymous/wrapped) or
         // importers cannot resolve `import Foo from ...` to a component.

@@ -115,9 +115,9 @@ describe("handler capture + compile-error classes (issue #111 fix track)", () =>
       }`, "List");
     expect(out.losses.some((l) => l.construct === "wf2/handler-capture"))
       .toBe(false);
-    expect(out.code).toContain("captures.borrow_mut().insert");
+    expect(out.code).toContain("captures.lock().unwrap().insert");
     expect(out.code).toContain(':label"');
-    expect(out.code).toContain("self.captures.borrow()");
+    expect(out.code).toContain("self.captures.lock().unwrap()");
   });
 
   test("effect capture snapshotted; local fn receives captures", () => {
