@@ -9,6 +9,9 @@ import {
   rustIdent, rustStr, snake,
 } from "../aot/expr";
 import { THEME_DARK } from "./theme";
+import {
+  structNameFor, type ComponentResolver, type ResolvedComponent,
+} from "./resolve-components";
 
 export type Wf1Ref = { module: string; name: string };
 export type EmittedComponent = {
@@ -39,30 +42,63 @@ const EVENT_MAP: Record<string, string> = {
 };
 
 export function findComponentFn(mod: Module, name: string): Expr | null {
+  const localFns = new Map<string, Expr>();
+  for (const s of mod.body) {
+    if (s.k === "fnDecl") localFns.set(s.name, s.fn);
+    else if (s.k === "var") for (const d of s.decls)
+      if (d.pattern.k === "name" && d.init?.k === "fn")
+        localFns.set(d.pattern.name, d.init);
+  }
+  const unwrap = (e: Expr | undefined, depth = 0): Expr | null => {
+    if (!e || depth > 6) return null;
+    if (e.k === "fn") return e;
+    if (e.k === "name") return localFns.get(e.name) ?? null;
+    if (e.k === "call") {
+      const callee = e.callee.k === "name" ? e.callee.name
+        : e.callee.k === "member" ? e.callee.name : "";
+      if (!/^(memo|forwardRef|observer|lazy|with[A-Z]\w*)$/.test(callee))
+        return null;
+      for (const a of e.args) {
+        const inner = unwrap(a.expr, depth + 1);
+        if (inner) return inner;
+      }
+    }
+    return null;
+  };
   for (const s of mod.body) {
     if (s.k === "fnDecl" && s.name === name) return s.fn;
     if (s.k === "var") for (const d of s.decls)
-      if (d.pattern.k === "name" && d.pattern.name === name && d.init?.k === "fn")
-        return d.init;
-    if (s.k === "export" && name === "default" && s.default?.k === "fn")
-      return s.default;
+      if (d.pattern.k === "name" && d.pattern.name === name) {
+        const fn = unwrap(d.init);
+        if (fn) return fn;
+      }
+    if (s.k === "export" && name === "default" && s.default) {
+      const fn = unwrap(s.default);
+      if (fn) return fn;
+    }
   }
   return null;
 }
 
 export function emitComponent(mod: Module, comp: ComponentIndex,
-    knownComponents: Set<string>): EmittedComponent {
+    knownComponents: Set<string> | ComponentResolver): EmittedComponent {
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
   const wf1Refs: Wf1Ref[] = [];
-  const structName = pascal(comp.name === "default"
-    ? mod.id.split("/").pop()!.replace(/\..*$/, "") : comp.name);
+  const structName = structNameFor(comp);
   if (!fn || fn.k !== "fn") {
     losses.push({ tier: "T2", construct: "wf2/component-not-found",
       file: mod.id, line: comp.line, message: `component ${comp.name} body not found` });
     return { id: comp.id, name: comp.name, module: mod.id,
       rustModule: modulePath(mod.id), structName,
-      code: `pub struct ${structName};`, losses, wf1Refs,
+      code: `pub struct ${structName} { pub props: Value, ` +
+        `pub state: Rc<RefCell<Vec<Value>>> }\nimpl ${structName} { ` +
+        `pub fn new(props: Value) -> Self { Self::new_with_state(props, None) } ` +
+        `pub fn new_with_state(props: Value, existing: Option<crate::ChildEntry>) ` +
+        `-> Self { ${structName} { props, state: existing.map(|e| e.0) ` +
+        `.unwrap_or_else(|| Rc::new(RefCell::new(vec![]))) } } ` +
+        `pub fn render(&mut self) -> Node { Node::new(Kind::Custom) } }`,
+      losses, wf1Refs,
       handlers: [], effects: 0, stateSlots: 0 };
   }
 
@@ -212,7 +248,9 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   }
 
   function emitJsx(e: Extract<Expr, { k: "jsx" }>, c: EmitCtx): string {
-    const tag = typeof e.tag === "string" ? e.tag : null;
+    const tag = typeof e.tag === "string" ? e.tag
+      : e.tag.k === "member" && e.tag.object.k === "name"
+        ? `${e.tag.object.name}.${e.tag.name}` : null;
     if (!tag) {
       c.loss("T2", "wf2/jsx-dynamic-tag", "dynamic JSX tag not emitted");
       return `Node::new(Kind::Custom)`;
@@ -220,12 +258,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     const attrs: string[] = [];
     const handlerList: string[] = [];
     let keyExpr: string | null = null;
-    let spreadProps: string | null = null;
+    const spreadProps: string[] = [];
     const propPairs: string[] = [];
     for (const a of e.attrs) {
       if ("spread" in a) {
-        spreadProps = emitExpr(a.spread, c);
-        c.loss("T1", "wf2/jsx-spread", "spread props merged into attrs/props object");
+        spreadProps.push(emitExpr(a.spread, c));
         continue;
       }
       if (a.name === "key") {
@@ -242,6 +279,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
                 args: [{ expr: { k: "name", name: "event" } }] } }],
               arrow: true };
         handlers.push({ id, fn: fnExpr, captured: [...c.env] });
+        if (a.value !== true)
+          propPairs.push(`(${rustStr(a.name)}, ${emitExpr(a.value, c)})`);
         handlerList.push(`Handler { event: ${rustStr(EVENT_MAP[a.name] ??
           a.name.slice(2).toLowerCase())}.to_string(), name: ${rustStr(id)}.to_string() }`);
         continue;
@@ -264,17 +303,51 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           `${styleCode(e, c, "__n")} __n }`;
       }
-      const childId = imp?.resolved ? `${imp.resolved}#${imp.imported}` : null;
-      if (childId && knownComponents.has(childId)) {
-        const propsObj = `Value::obj(vec![${propPairs.join(", ")}` +
-          `${propPairs.length ? ", " : ""}("children", Value::arr(${childVec}` +
-          `.into_iter().map(|n| Value::Node(Box::new(n))).collect()))])`;
-        return `crate::components::${modulePath(imp!.resolved!)}::` +
-          `${pascal(imp!.imported === "default" ? tag : imp!.imported)}` +
-          `::new(${propsObj}).render()`;
+      const resolved: ResolvedComponent | null =
+        knownComponents instanceof Set
+          ? (() => {
+              const id = imp?.resolved ? `${imp.resolved}#${imp.imported}`
+                : `${mod.id}#${tag}`;
+              if (!knownComponents.has(id)) return null;
+              const [m, n] = [id.slice(0, id.lastIndexOf("#")),
+                id.slice(id.lastIndexOf("#") + 1)];
+              return { id, module: m, name: n,
+                structName: structNameFor({ module: m, name: n }) };
+            })()
+          : knownComponents.resolveTag(mod, tag);
+      if (resolved) {
+        // Props: spread first (later explicit props win), then explicit
+        // props + handlers, then children. className/style decls merge
+        // onto the child root node below (React className forwarding).
+        const propsCode = `{ let __props = Value::obj(vec![]); ` +
+          spreadProps.map((sp) =>
+            `if let Value::Object(__m) = &(${sp}) { for (__k, __v) in ` +
+            `__m.borrow().iter() { __props.set_member(__k, __v.clone()); } } `).join("") +
+          propPairs.map((pp) => {
+            const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
+            return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
+          }).join("") +
+          `__props.set_member("children", Value::arr(${childVec}` +
+          `.into_iter().map(|n| Value::Node(Box::new(n))).collect())); __props }`;
+        const keyCode = keyExpr
+          ? `format!("{}#key:{}", ${rustStr(resolved.id)}, (${keyExpr}).to_js_string())`
+          : `self.child_key(${rustStr(resolved.id)})`;
+        return `{ let __key = ${keyCode}; ` +
+          `let __existing = self.child_state(&__key); ` +
+          `let mut __child = crate::components::${modulePath(resolved.module)}::` +
+          `${resolved.structName}::new_with_state(${propsCode}, __existing); ` +
+          `self.child_states.borrow_mut().insert(__key, ` +
+          `(__child.state.clone(), __child.child_states.clone())); ` +
+          `let mut __n = __child.render(); ` +
+          `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          (keyExpr ? `__n.key = Some((${keyExpr}).to_js_string()); ` : "") +
+          `${styleCode(e, c, "__n")} __n }`;
       }
       c.loss("T1", "wf2/child-component-not-emitted",
-        `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`);
+        knownComponents instanceof Set
+          ? `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`
+          : knownComponents.reason(mod, tag) +
+            `; placeholder Custom node with props in attrs`);
       return `{ let mut __n = Node::new(Kind::Custom); ` +
         `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
         `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
@@ -413,20 +486,47 @@ pub struct ${structName} {
     pub state: Rc<RefCell<Vec<Value>>>,
     effect_deps: Vec<Option<Value>>,
     pending_effects: Vec<(usize, Value)>,
+    /// Child component state keyed by tree path (component id + key prop
+    /// or render ordinal), so child hooks persist across parent renders.
+    pub child_states: crate::ChildStates,
+    child_ordinals: std::collections::HashMap<String, usize>,
 }
 
 impl ${structName} {
-    pub fn new(props: Value) -> Self {
+    pub fn new(props: Value) -> Self { Self::new_with_state(props, None) }
+    pub fn new_with_state(props: Value,
+        existing: Option<crate::ChildEntry>) -> Self {
+        if let Some((state, child_states)) = existing {
+            if state.borrow().len() == ${inits.length} {
+                return ${structName} { props, state,
+                    effect_deps: vec![None; ${effects.length}],
+                    pending_effects: Vec::new(),
+                    child_states,
+                    child_ordinals: std::collections::HashMap::new() };
+            }
+        }
         ${initPropsBind}
         let mut __inits: Vec<Value> = vec![Value::Undefined; ${inits.length}];
         ${inits.map((v, i) => `__inits[${i}] = ${v};`).join("\n        ")}
         ${structName} { props, state: Rc::new(RefCell::new(__inits)),
-            effect_deps: vec![None; ${effects.length}], pending_effects: Vec::new() }
+            effect_deps: vec![None; ${effects.length}], pending_effects: Vec::new(),
+            child_states: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            child_ordinals: std::collections::HashMap::new() }
+    }
+    fn child_key(&mut self, id: &str) -> String {
+        let n = self.child_ordinals.entry(id.to_string()).or_insert(0);
+        let key = format!("{}#{}", id, n);
+        *n += 1;
+        key
+    }
+    fn child_state(&self, key: &str) -> Option<crate::ChildEntry> {
+        self.child_states.borrow().get(key).cloned()
     }
     fn register_effect(&mut self, index: usize, deps: Value) {
         self.pending_effects.push((index, deps));
     }
     pub fn render(&mut self) -> Node {
+        self.child_ordinals.clear();
         ${propsBind}
         ${renderBody}
         Node::new(Kind::Fragment)

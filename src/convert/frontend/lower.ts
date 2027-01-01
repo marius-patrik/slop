@@ -580,8 +580,17 @@ export function lowerModule(id: string, source: string,
     const lowered = stmt(ctx, node);
     body.push(...lowered);
     for (const s of lowered)
-      if (s.k === "export")
+      if (s.k === "export") {
         for (const n of s.names) exportsList.push({ ...n, from: s.from });
+        // Default export must be in the exports list (local name when the
+        // declaration is named, "default" for anonymous/wrapped) or
+        // importers cannot resolve `import Foo from ...` to a component.
+        if (s.default)
+          exportsList.push({
+            local: s.default.k === "name" ? s.default.name : "default",
+            exported: "default",
+          });
+      }
   }
 
   // Function / component index: projection over the body, not a copy.
@@ -598,15 +607,51 @@ export function lowerModule(id: string, source: string,
       components.push({ ...idx, hooks,
         propsTy: fn.params[0]?.ty });
   };
+  // Wrapped/aliased components: const X = memo(fn), forwardRef(fn),
+  // observer(fn), withThing(fn), const X = Y. Unwrap to the real fn so the
+  // component is indexed under the name importers actually use.
+  const localFns = new Map<string, Expr>();
+  for (const s of body) {
+    if (s.k === "fnDecl") localFns.set(s.name, s.fn);
+    else if (s.k === "var") for (const d of s.decls)
+      if (d.pattern.k === "name" && d.init?.k === "fn")
+        localFns.set(d.pattern.name, d.init);
+  }
+  const unwrapFn = (e: Expr | undefined, depth = 0): Expr | null => {
+    if (!e || depth > 6) return null;
+    if (e.k === "fn") return e;
+    if (e.k === "name") return localFns.get(e.name) ?? null;
+    if (e.k === "call") {
+      const callee = e.callee.k === "name" ? e.callee.name
+        : e.callee.k === "member" ? e.callee.name : "";
+      if (!/^(memo|forwardRef|observer|lazy|with[A-Z]\w*)$/.test(callee))
+        return null;
+      for (const a of e.args) {
+        const inner = unwrapFn(a.expr, depth + 1);
+        if (inner) return inner;
+      }
+    }
+    return null;
+  };
+  const registered = new Set<string>();
+  const registerOnce = (name: string, fn: Expr, line: number) => {
+    if (registered.has(name)) return;
+    registered.add(name);
+    registerFn(name, fn, line);
+  };
   const walkTop = (list: Stmt[]) => {
     for (const s of list) {
-      if (s.k === "fnDecl") registerFn(s.name, s.fn, s.line ?? 1);
+      if (s.k === "fnDecl") registerOnce(s.name, s.fn, s.line ?? 1);
       else if (s.k === "var")
         for (const d of s.decls)
-          if (d.pattern.k === "name" && d.init?.k === "fn")
-            registerFn(d.pattern.name, d.init, s.line ?? 1);
-      if (s.k === "export" && s.default?.k === "fn")
-        registerFn("default", s.default, s.line ?? 1);
+          if (d.pattern.k === "name") {
+            const fn = unwrapFn(d.init);
+            if (fn) registerOnce(d.pattern.name, fn, s.line ?? 1);
+          }
+      if (s.k === "export" && s.default) {
+        const fn = unwrapFn(s.default);
+        if (fn) registerOnce("default", fn, s.line ?? 1);
+      }
     }
   };
   walkTop(body);

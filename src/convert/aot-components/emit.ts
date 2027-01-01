@@ -9,6 +9,7 @@ import {
   emitComponent, moduleFile, type EmittedComponent, type Wf1Ref,
 } from "./component";
 import { rustStr, snake } from "../aot/expr";
+import { buildComponentResolver } from "./resolve-components";
 
 export type EmitCrateOptions = {
   outDir: string;
@@ -74,7 +75,7 @@ function writeModTree(root: string, files: Map<string, string>,
 
 export function emitComponents(modules: Module[],
     components: ComponentIndex[]): EmittedComponent[] {
-  const known = new Set(components.map((c) => c.id));
+  const known = buildComponentResolver(modules, components);
   const byModule = new Map(modules.map((m) => [m.id, m]));
   const out: EmittedComponent[] = [];
   const seen = new Set<string>();
@@ -154,7 +155,13 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   writeFileSync(join(src, "support.rs"), supportRs());
   written.push(join(src, "support.rs"));
   writeFileSync(join(src, "lib.rs"),
-    "pub mod support;\npub mod components;\npub mod wf1;\n");
+    "pub mod support;\npub mod components;\npub mod wf1;\n\n" +
+    "/// Child component instance state keyed by tree path, recursive so\n" +
+    "/// grandchildren persist across parent re-renders too.\n" +
+    "pub type ChildEntry = (std::rc::Rc<std::cell::RefCell<Vec<support::Value>>>,\n" +
+    "    ChildStates);\n" +
+    "pub type ChildStates = std::rc::Rc<std::cell::RefCell<\n" +
+    "    std::collections::HashMap<String, ChildEntry>>>;\n");
   written.push(join(src, "lib.rs"));
   if (opts.mainRs) {
     writeFileSync(join(src, "main.rs"), opts.mainRs);

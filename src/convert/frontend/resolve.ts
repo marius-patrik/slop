@@ -82,3 +82,63 @@ export function makeResolver(root: string, aliases: Aliases): ImportResolver {
 }
 
 export type { ModuleImport };
+
+/** Resolve an import/re-export specifier to a module id using only the
+ *  known module set (no filesystem). Used for re-export chains
+ *  (`export * from '@dockflow/lib/...'`, barrel files) where the module
+ *  exports list carries the raw specifier. Relative specifiers resolve
+ *  exactly; alias/workspace specifiers resolve by trying the conventional
+ *  roots (packages/<name>/src, plugins/<name>, <name>/src, client src for
+ *  "@/") and then a unique suffix match. Ambiguous suffix = null, never a
+ *  guess. */
+export function resolveSpecifierToModule(
+  source: string, fromFile: string, moduleIds: Set<string>,
+): string | null {
+  const tryCandidates = (base: string): string | null => {
+    const clean = base.replace(/^\.\//, "").replace(/\/$/, "");
+    const cands = [clean, ...EXTS.map((e) => clean + e),
+      ...EXTS.map((e) => `${clean}/index${e}`)];
+    if (/\.(js|jsx|mjs|cjs)$/.test(clean))
+      cands.unshift(clean.replace(/\.(js|jsx|mjs|cjs)$/, ".ts"),
+        clean.replace(/\.(js|jsx|mjs|cjs)$/, ".tsx"));
+    for (const c of cands) if (moduleIds.has(c)) return c;
+    return null;
+  };
+  if (source.startsWith(".")) {
+    const parts = dirname(fromFile).split("/").filter((p) => p && p !== ".");
+    for (const seg of source.split("/")) {
+      if (seg === "." || seg === "") continue;
+      if (seg === "..") parts.pop();
+      else parts.push(seg);
+    }
+    return tryCandidates(parts.join("/"));
+  }
+  if (source.startsWith("/")) return tryCandidates(source.slice(1));
+  const roots: string[] = [];
+  if (source.startsWith("@/"))
+    roots.push(`packages/client/src/${source.slice(2)}`, `src/${source.slice(2)}`);
+  const scoped = source.match(/^@([^/]+)\/([^/]+)\/(.+)$/);
+  if (scoped) {
+    const [, scope, name, rest] = scoped as unknown as string[];
+    roots.push(
+      `packages/${name}/src/${rest}`,
+      `plugins/${name.replace(/^plugin-/, "")}/${rest}`,
+      `plugins/${name}/${rest}`,
+      `${scope}/${name}/src/${rest}`,
+      `packages/${scope}-${name}/src/${rest}`,
+    );
+  }
+  const bare = source.match(/^([^@/][^/]*)\/(.+)$/);
+  if (bare) roots.push(`packages/${bare[1]}/src/${bare[2]}`,
+    `${bare[1]}/src/${bare[2]}`);
+  for (const r of roots) {
+    const hit = tryCandidates(r);
+    if (hit) return hit;
+  }
+  // Unique suffix match on the specifier path (barrel/alias last resort).
+  const suffix = source.replace(/^@[^/]+\//, "").replace(/^@\//, "");
+  const matches = [...moduleIds].filter((id) =>
+    EXTS.some((e) => id.endsWith(`/${suffix}${e}`)) ||
+    EXTS.some((e) => id.endsWith(`/${suffix}/index${e}`)));
+  return matches.length === 1 ? matches[0]! : null;
+}

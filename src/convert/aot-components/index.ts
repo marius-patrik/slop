@@ -5,3 +5,5 @@ export { emitComponents, emitCrate, lossSummary,
 export { EmitCtx, emitExpr, emitStmt, emitStmts, emitPatternBind,
   rustIdent, rustStr, snake, pascal, patternNames,
   type EmitHooks } from "../aot/expr";
+export { buildComponentResolver, structNameFor,
+  type ComponentResolver, type ResolvedComponent } from "./resolve-components";
