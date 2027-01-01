@@ -1,8 +1,10 @@
 // The one conversion: scan (read-only) -> lower -> extract -> emit.
 // Exit codes: 0 converted clean · 2 converted with named losses · 1 failed.
 import {
-  existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync,
+  closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync,
+  rmSync, writeFileSync, writeSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 import { loadFrontend, loadServer, normalizeLosses, SLOP_ROOT } from "./adapters";
 import { gitStatus, scanApp } from "./scan";
@@ -274,9 +276,34 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     throw new ConvertError(`lowered bundle fails slop.convert/1 schema (${schemaErrors.length} errors):\n  ${schemaErrors.slice(0, 20).join("\n  ")}`);
 
   log(`emitting bundle + Rust workspace to ${outDir}…`);
-  const bundleJson = JSON.stringify(bundle); // IR key order is deterministic from lowering
-  const bundleSha256 = sha256(bundleJson);
-  writeFileSync(join(outDir, "bundle.json"), bundleJson);
+  // Streamed: whole-bundle JSON.stringify OOMs at DockFlow scale.
+  // Bytes identical to JSON.stringify(bundle) (key order deterministic).
+  const writeBundle = (): string => {
+    const fd = openSync(join(outDir, "bundle.json"), "w");
+    const hash = createHash("sha256");
+    const write = (chunk: string) => { hash.update(chunk); writeSync(fd, chunk); };
+    try {
+      write("{");
+      let firstKey = true;
+      for (const [key, value] of Object.entries(bundle)) {
+        if (value === undefined) continue;
+        if (!firstKey) write(",");
+        firstKey = false;
+        write(`${JSON.stringify(key)}:`);
+        if (Array.isArray(value)) {
+          write("[");
+          value.forEach((item, i) => {
+            if (i) write(",");
+            write(JSON.stringify(item) ?? "null");
+          });
+          write("]");
+        } else write(JSON.stringify(value) ?? "null");
+      }
+      write("}");
+    } finally { closeSync(fd); }
+    return hash.digest("hex");
+  };
+  const bundleSha256 = writeBundle();
 
   const ws = emitWorkspace({
     outDir, slopRoot: opts.slopRoot ?? SLOP_ROOT, appName: scan.appName, bundleSha256,
@@ -291,9 +318,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
   if (ws.losses.length) {
     // Workspace losses belong in the bundle too; re-emit deterministically.
     bundle.losses = sortLosses([...bundle.losses, ...ws.losses]);
-    const reJson = JSON.stringify(bundle);
-    writeFileSync(join(outDir, "bundle.json"), reJson);
-    finalBundleSha = sha256(reJson);
+    finalBundleSha = writeBundle();
   }
 
   const cov = coverage(bundle, scan);
