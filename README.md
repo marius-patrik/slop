@@ -55,7 +55,19 @@ re-exports every module; name collisions are aliased there
 (`Diagnostic` = file-api, `PresetDiagnostic`; `ImportRef` =
 incremental, `EjectImportRef`).
 
+## One conversion (DockFlow -> Rust stack)
+
+`bun src/cli.ts convert <app> --out <dir>` converts a whole TS/TSX app
+in one re-runnable command: TS functions become Rust in place
+(`foo.ts` -> `foo.rs` beside unchanged `.tsx`), components compile to
+Rust rendering the same tree on Rune GUI and ratatui TUI, and one
+function registry derives the axum API, clap CLI and MCP tools.
+Generated support lives under `__slop/` in the output tree.
+Unsupported constructs are named losses, never silent rewrites.
+Contract, fidelity bar and current status: docs/ONE-CONVERSION.md.
+
 ## Docs
+- [One conversion](docs/ONE-CONVERSION.md) — two workflows, one primitive, fidelity bar, status
 
 - [TSX -> Rune](docs/TSX-RUNE.md) — drop-in TSX transpiler subset, registry, refusals
 - [Frameworks](docs/FRAMEWORKS.md) — 498 presets, 4552 pair mappings, concept-table derivation

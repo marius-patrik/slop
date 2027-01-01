@@ -176,15 +176,13 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
 
   const stubbed: string[] = [];
   const fe = opts.adapters?.frontend
-    ? { fn: opts.adapters.frontend, stubbed: false } : await loadFrontend();
+    ? { fn: opts.adapters.frontend } : await loadFrontend();
   const sv = opts.adapters?.server
-    ? { fn: opts.adapters.server, stubbed: false } : await loadServer();
-  if (fe.stubbed) stubbed.push("frontend");
-  if (sv.stubbed) stubbed.push("server");
+    ? { fn: opts.adapters.server } : await loadServer();
 
-  log(`lowering ${scan.counts.total} files${fe.stubbed ? " (frontend STUB — see losses)" : ""}…`);
+  log(`lowering ${scan.counts.total} files…`);
   const lowered = await fe.fn({ appPath, files: scan.files });
-  log(`extracting procedures${sv.stubbed ? " (server STUB — see losses)" : ""}…`);
+  log(`extracting procedures…`);
   const extracted = await sv.fn({ appPath, files: scan.files });
   const procedures = Array.isArray(extracted) ? extracted : extracted.procedures ?? [];
   const serverLosses = Array.isArray(extracted) ? [] : normalizeLosses(extracted.losses);

@@ -1,8 +1,6 @@
-// Integration seams, wired to the real tracks (integration, 2027-01-01):
-// frontend = oxc lowering (convertProject), server = tRPC registry
-// extraction + axum/clap/MCP generation. Stubs remain only as named
-// fallbacks if a track module is absent from the tree.
-import { existsSync } from "node:fs";
+// Integration seams wired to the real tracks: frontend = oxc lowering
+// (convertProject), server = tRPC registry extraction + axum/clap/MCP
+// generation. No stub fallbacks: a missing track is a hard failure.
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -13,9 +11,7 @@ import type {
 const here = dirname(fileURLToPath(import.meta.url)); // src/convert/driver
 export const SLOP_ROOT = join(here, "..", "..", "..");
 
-export async function loadFrontend(): Promise<{ fn: FrontendAdapter; stubbed: boolean }> {
-  if (!existsSync(join(here, "../frontend/project.ts")))
-    return { fn: stubFrontend, stubbed: true };
+export async function loadFrontend(): Promise<{ fn: FrontendAdapter }> {
   const { convertProject } = await import("../frontend/project");
   const fn: FrontendAdapter = async ({ appPath }) => {
     const b = await convertProject(appPath, { collect: true });
@@ -32,12 +28,10 @@ export async function loadFrontend(): Promise<{ fn: FrontendAdapter; stubbed: bo
       _ir: { modules: b.modules, components: b.components },
     } as Partial<ConvertBundle>;
   };
-  return { fn, stubbed: false };
+  return { fn };
 }
 
-export async function loadServer(): Promise<{ fn: ServerAdapter; stubbed: boolean }> {
-  if (!existsSync(join(here, "../server/extract.ts")))
-    return { fn: stubServer, stubbed: true };
+export async function loadServer(): Promise<{ fn: ServerAdapter }> {
   const { extractRegistry } = await import("../server/extract");
   const gen = await import("../server/generate");
   const fn: ServerAdapter = async ({ appPath }) => {
@@ -68,42 +62,8 @@ export async function loadServer(): Promise<{ fn: ServerAdapter; stubbed: boolea
       stats: registry.stats as unknown as Record<string, unknown>,
     };
   };
-  return { fn, stubbed: false };
+  return { fn };
 }
-
-export const stubFrontend: FrontendAdapter = ({ files }) => {
-  const bundle: Partial<ConvertBundle> = {
-    modules: [], components: [], functions: [], styles: {}, losses: [],
-  };
-  for (const f of files) {
-    if (f.ext === ".css") continue;
-    bundle.modules!.push({ id: f.path, imports: [], exports: [], body: [] });
-    if (f.source.trim())
-      bundle.losses!.push({
-        tier: "T2", construct: "convert/frontend-stub", file: f.path, line: 1,
-        message: "frontend track not integrated: inventory only, body/render not lowered",
-      });
-  }
-  return bundle;
-};
-
-export const stubServer: ServerAdapter = ({ files }) => {
-  const procedures: ConvertProcedure[] = [];
-  const losses: ConvertLoss[] = [];
-  for (const f of files) {
-    let found = 0;
-    for (const m of f.source.matchAll(/(\w+)\s*:\s*(?:protectedProcedure|publicProcedure)\b/g)) {
-      procedures.push({ id: m[1]!, kind: "unknown", input: null, auth: "unknown", body: null });
-      found++;
-    }
-    if (found)
-      losses.push({
-        tier: "T2", construct: "convert/server-stub", file: f.path, line: 1,
-        message: `server track not integrated: ${found} procedure name(s) only, no schema/body`,
-      });
-  }
-  return { procedures, losses };
-};
 
 export function normalizeLosses(raw: unknown): ConvertLoss[] {
   if (!Array.isArray(raw)) return [];
