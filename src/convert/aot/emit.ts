@@ -131,12 +131,15 @@ export type Scope = {
   /** locals stored in shared rt cells (captured + mutated): reads/writes
    *  go through the cell so closure mutation propagates both ways */
   cells?: Set<string>;
+  /** fnDecls pre-bound as cells (capturing/mutual): decl assigns cell */
+  hoistFnCells?: Set<string>;
 };
 
 export function childScope(scope: Scope): Scope {
   return { locals: new Set(scope.locals), thisName: scope.thisName,
     fnItems: scope.fnItems ? new Set(scope.fnItems) : undefined,
-    cells: scope.cells ? new Set(scope.cells) : undefined };
+    cells: scope.cells ? new Set(scope.cells) : undefined,
+    hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined };
 }
 
 /** Names that must be shared cells in a function body: declared here,
@@ -798,8 +801,11 @@ export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "f
     // function's prologue reads __args_vec; nested closures keep __args.
     const asyncPrologue = prologue.replace(/rt::arg\(__args,/g,
       "rt::arg(&__args_vec,");
-    return `rt::spawn_async({ let __args_vec: Vec<Value> = __args.to_vec(); ` +
-      `move || -> Value { ${asyncPrologue}\n${body}\nValue::Undefined } })`;
+    const clones = [...scope.locals].map((n) =>
+      `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
+      (scope.thisName ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
+    return `{ ${clones} rt::spawn_async({ let __args_vec: Vec<Value> = __args.to_vec(); ` +
+      `move || -> Value { ${asyncPrologue}\n${body}\nValue::Undefined } }) }`;
   }
   if (fn.generator)
     loss(env, "T1", "aot/generator", "generator function emitted as plain function; yield protocol not emitted");
@@ -845,7 +851,8 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
   if (e.decorators.length)
     loss(env, "T1", "aot/decorators", "class decorators not emitted");
   const inner: Scope = { locals: new Set(scope.locals), thisName: "__this",
-    cells: scope.cells ? new Set(scope.cells) : undefined };
+    cells: scope.cells ? new Set(scope.cells) : undefined,
+    hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined };
   const lines: string[] = [];
   if (e.super) {
     lines.push(`let __this = { let __base = rt::construct(&(${emitExpr(env, scope, e.super)}), __args); match __base { Value::Object(_) => __base, _ => Value::object(vec![]) } };`);
@@ -907,7 +914,27 @@ export function emitStmts(env: EmitEnv, scope: Scope, stmts: Stmt[]): string {
   // declaration line resolve to the Rust fn item.
   for (const s of stmts)
     if (s.k === "fnDecl") (scope.fnItems ??= new Set()).add(s.name);
-  return stmts.map((s) => emitStmt(env, scope, s)).filter(Boolean).join("\n");
+  // Capturing or mutually-recursive local fnDecls cannot be Rust fn
+  // items (no captures, sibling may not be an item): pre-bind all of
+  // them as shared cells, declarations assign the cell, closures
+  // capture the cells. Hoisting + mutual recursion then work.
+  const fnDecls = stmts.filter((s) => s.k === "fnDecl" && s.fn.k === "fn");
+  const fnNames = new Set(fnDecls.map((s) => (s as { name: string }).name));
+  const needsCells = fnDecls.some((s) => {
+    const names = new Set<string>();
+    collectNames((s as { fn: Expr }).fn, names);
+    return [...names].some((n) => scope.locals.has(n) && !fnNames.has(n)) ||
+      [...names].some((n) => fnNames.has(n) && n !== (s as { name: string }).name);
+  });
+  let prebind = "";
+  if (needsCells && fnDecls.length) {
+    scope.hoistFnCells = fnNames;
+    (scope.cells ??= new Set());
+    for (const n of fnNames) { scope.cells.add(n); scope.locals.add(n); }
+    prebind = [...fnNames].map((n) =>
+      `let mut ${identLocal(n)} = Value::cell(Value::Undefined);`).join("\n") + "\n";
+  }
+  return prebind + stmts.map((s) => emitStmt(env, scope, s)).filter(Boolean).join("\n");
 }
 
 export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
@@ -934,6 +961,10 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
           d.init ? emitExpr(env, scope, d.init) : "Value::Undefined", true);
       }).join("\n");
     case "fnDecl": {
+      if (scope.hoistFnCells?.has(s.name) && s.fn.k === "fn") {
+        const code = emitFnExpr(env, scope, s.fn);
+        return `${identLocal(s.name)}.set("__cell", ${code});`;
+      }
       scope.locals.add(s.name);
       if (s.fn.k === "fn") {
         const fnScope: Scope = { locals: new Set(), thisName: scope.thisName,
