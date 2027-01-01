@@ -543,8 +543,15 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           ? `Some((${keyExpr}).to_js_string())` : "None";
         // Lazy element: props evaluate now (parent render), the
         // child renders at insertion under its providers.
+        const style = styleCode(e, c, "__n", remBasePx);
+        // Style variant conditions reference parent locals; clone
+        // them into the lazy closure so later parent uses still work.
+        const styleLocals = [...new Set(
+          [...style.matchAll(/\bv_[A-Za-z0-9_]+/g)].map((m) => m[0]))];
+        const styleClones = styleLocals
+          .map((n) => `let ${n} = ${n}.clone(); `).join("");
         return wrap(`{ let __props = ${propsCode}; ` +
-          `let __key_str: Option<String> = ${keyCode}; ` +
+          `let __key_str: Option<String> = ${keyCode}; ${styleClones}` +
           `__rt_lazy_element(Box::new(move || { ` +
           `let (__key, __existing) = ` +
           `crate::child_entry(${rustStr(resolved.id)}, __key_str.clone()); ` +
@@ -555,7 +562,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `let mut __n = __child.render(); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           `__n.key = __key_str; ` +
-          `${styleCode(e, c, "__n", remBasePx)} __n })) }`);
+          `${style} __n })) }`);
       }
       // React context Provider: <Ctx.Provider value={v}>children</...>
       // Set the context's current value while children render, then

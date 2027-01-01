@@ -286,7 +286,8 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   writeIfChanged(join(opts.outDir, "Cargo.toml"),
     `[package]\nname = ${rustStr(opts.crateName ?? "wf2-components")}\n` +
     `version = "0.1.0"\nedition = "2021"\n\n[dependencies]\n` +
-    deps.join("\n") + "\n\n[workspace]\n");
+    deps.join("\n") +
+    "\n\n[profile.dev]\ndebug = 0\ncodegen-units = 16\n\n[workspace]\n");
   written.push(join(opts.outDir, "Cargo.toml"));
   return { components: emitted, losses, wf1Stubs, files: written };
 }
