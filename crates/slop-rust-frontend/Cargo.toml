@@ -1,0 +1,12 @@
+[package]
+name = "slop-rust-frontend"
+version = "0.1.0"
+edition = "2021"
+description = "Rust source -> slop canonical IR (syn-based frontend)"
+license = "AGPL-3.0-only"
+
+[dependencies]
+syn = { version = "2", features = ["full", "parsing", "visit"] }
+serde_json = "1"
+quote = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
