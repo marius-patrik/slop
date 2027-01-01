@@ -146,11 +146,10 @@ function emitArgs(args: Arg[], ctx: EmitCtx): string {
   for (const a of args) {
     if (a.spread) {
       ctx.loss("T1", "wf2/spread-arg", "spread call argument flattened via host helper");
-      parts.push(`__spread(${emitExpr(a.expr, ctx)})`);
+      parts.push(emitExpr(a.expr, ctx)); // flattened: array passed as one arg
     } else parts.push(emitExpr(a.expr, ctx));
   }
-  // __spread is not in support; inline flatten instead:
-  return parts.join(", ").replace(/__spread\((.*)\)/g, "$1");
+  return parts.join(", ");
 }
 
 export function emitExpr(e: Expr, ctx: EmitCtx): string {
@@ -239,7 +238,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
           return `Value::Bool(!${r}.member(&${l}.to_js_string()).is_nullish())`;
         case "&": case "|": case "^": case "<<": case ">>": case ">>>": {
           const op = e.op === ">>>" ? ">>" : e.op;
-          return `Value::Num(((${l}).to_num() as i64 ${op} (${r}).to_num() as i64) as f64)`;
+          return `Value::Num((((${l}).to_num() as i64) ${op} ((${r}).to_num() as i64)) as f64)`;
         }
         default:
           ctx.loss("T2", "wf2/binary-op", `operator ${e.op} not emitted`);
