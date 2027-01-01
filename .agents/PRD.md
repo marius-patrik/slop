@@ -396,8 +396,12 @@ whole-app link in this VM. Live dispatch proven on a converted tRPC
 fixture (clap + axum + MCP execute real handlers, auth/host/effects/
 validation enforced, e2e test in `.dev/tests/convert-server.test.ts`);
 DockFlow: 3,297/3,297 procedures registered in the converted
-registry. Whole-conversion loss recount after losses-zero merge
-pending verification.
+registry. Stage recounts after losses-zero merge (2027-01-01): wf1 757 losses
+(17,354 modules), wf2 769 losses / 3,238 components (scale.ts fresh
+process; top unknown-classes 155, dynamic-component 136,
+host-component-semantics 127, child-not-emitted 88, motion 86).
+Whole one-command recount OOM-killed in shared VM (~1 GB available
+from parallel tracks) during wf2; total not verified.
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 
