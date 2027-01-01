@@ -164,10 +164,9 @@ Initialize failure is fatal; per-feature failures become
 
 - Not exported from `src/index.ts`, no CLI surface (`slop preset
   explain` etc. is a follow-up slice; `formatExplain` is ready for it).
-- No real LSP client/framing (Content-Length JSON-RPC) — transport is
-  injected; harvest correctness against a real server is unverified.
-- No hover/signature-help/diagnostics harvest yet (capabilities are
-  recorded; proposals come from symbols/tokens/completion only).
+- Real client/framing now exists (`src/lsp-client.ts`), harvest covers
+  hover/signatureHelp/diagnostics/definition/references, and live
+  proof runs against rust-analyzer + Blood: docs/LSP-BOOTSTRAP.md.
 - Confidence numbers are a deterministic heuristic, not calibrated
   probabilities. Conformance levels are declared, not yet derived from
   fixture runs — the gate enforces the declared level, nothing more.

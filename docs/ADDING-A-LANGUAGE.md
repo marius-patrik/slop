@@ -5,6 +5,9 @@ source). Register one preset and it translates to/from every other
 registered language through the IR — 2N adapters, never N². There are two
 ways in, cheapest first:
 
+0. **LSP bootstrap** — declarative definition + harvest from the
+   language's own LSP (`docs/LSP-BOOTSTRAP.md`). Cheapest for languages
+   with a server; semantics still authored.
 1. **Spec preset** — a C-like language as pure data (`presetFromSpec`,
    `src/spec.ts`). Kotlin and Swift shipped this way (~15 lines each).
 2. **Hand preset** — `definePreset` with your own lift/emit
