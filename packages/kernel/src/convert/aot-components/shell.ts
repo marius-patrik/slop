@@ -141,7 +141,11 @@ fn main() {
     for l in &losses { *by.entry(l.construct.clone()).or_default() += 1; }
     for (k, n) in &by { eprintln!("  loss {k}: {n}"); }
     // 800x500 logical = 1600x1000 PNG, same as the React shell reference.
-    rune::run(AppSpec::<State>::new("DockFlow shell (converted)", (800.0, 500.0), init, view));
+    // View conversion recurses per tree level too: big-stack thread.
+    std::thread::Builder::new().stack_size(512 << 20).spawn(|| {
+        rune::run(AppSpec::<State>::new(
+            "DockFlow shell (converted)", (800.0, 500.0), init, view));
+    }).unwrap().join().unwrap();
 }
 `;
 
