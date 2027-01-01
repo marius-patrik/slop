@@ -106,7 +106,9 @@ def main():
     (proof / "src/bin").mkdir(exist_ok=True)
     shutil.copy(REPO / "docs/perf/scripts/converted-bench.rs", proof / "src/bin/bench.rs")
     target = SCRATCH / "proof-target"
-    if target.exists():
+    # Clean-build measurement only when PERF_CLEAN=1 (release build of the
+    # proof crate took ~17 min under parallel load; reuse cache otherwise).
+    if os.environ.get("PERF_CLEAN") and target.exists():
         shutil.rmtree(target)
     benv = {**ENV, "CARGO_TARGET_DIR": str(target)}
     r = run(["cargo", "build", "--release", "--offline", "--bin", "bench"],
@@ -175,6 +177,11 @@ def main():
 
     RESULTS["machine"]["loadavgEnd"] = os.getloadavg()
     dest = REPO / "docs/perf/results.json"
+    if dest.exists():  # merge: keep steps from earlier partial runs
+        old = json.loads(dest.read_text())
+        old["steps"].update(RESULTS["steps"])
+        old["machine"].update(RESULTS["machine"])
+        RESULTS.update(old)
     dest.write_text(json.dumps(RESULTS, indent=2))
     print("wrote", dest)
 
