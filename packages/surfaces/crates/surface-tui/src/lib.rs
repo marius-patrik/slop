@@ -127,9 +127,9 @@ fn is_container(n: &Node) -> bool {
         && !matches!(n.kind, Kind::Text | Kind::Icon | Kind::Image | Kind::Embed)
 }
 
-/// Intrinsic size in cells along (width, height), before flex distribution.
-/// Memoised by node identity: place() asks per child and each answer
-/// walks the subtree, which is exponential on deep fragment chains.
+// Intrinsic size in cells, memoised by node identity: place() asks
+// per child and each answer walks the subtree, which is exponential
+// on deep fragment chains.
 thread_local! {
     static INTRINSIC_CACHE: std::cell::RefCell<
         std::collections::HashMap<usize, (u16, u16)>> =
@@ -154,15 +154,10 @@ fn intrinsic_uncached(n: &Node) -> (u16, u16) {
     let (mut w, mut h) = match n.kind {
         Kind::Text => {
             let t = n.text.as_deref().unwrap_or("");
-            // Wrapping text min-content is its longest word; full
-            // length as intrinsic width starved every flex sibling.
-            let nowrap = matches!(n.style.white_space.as_deref(),
-                Some("nowrap") | Some("pre"));
-            let w = if nowrap { t.chars().count() } else {
-                t.split_whitespace().map(|w| w.chars().count())
-                    .max().unwrap_or(0)
-            };
-            (w as u16, 1)
+            // Intrinsic = max-content (full length) for cross-axis
+            // and align sizing; flex shrink floors at min-content
+            // (longest word) in place(), so siblings are not starved.
+            (t.chars().count() as u16, 1)
         }
         Kind::Button if n.children.is_empty() => {
             let t = n.text.as_deref().unwrap_or("");
@@ -443,11 +438,15 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
             _ => c.style.flex_grow.unwrap_or(0.0),
         };
         flex_total += grow;
-        let base = match explicit {
-            Some(Length::Px(px)) => if row { cols(px) } else { rows(px) },
+        // flex-basis overrides the main size property (CSS flex):
+        // flex-1 (basis 0) with height:100% is a grow item, not a
+        // full-height fixed item crushing its siblings.
+        let base = match c.style.flex_basis {
+            Some(Length::Px(px)) =>
+                if row { cols(px) } else { rows(px) },
             Some(Length::Percent(p)) =>
                 (main_total as f32 * p / 100.0).round() as u16,
-            _ => match c.style.flex_basis {
+            _ => match explicit {
                 Some(Length::Px(px)) =>
                     if row { cols(px) } else { rows(px) },
                 Some(Length::Percent(p)) =>
@@ -490,7 +489,17 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
                 * bases[idx] as f32 / shrink_total;
             main -= (overflow as f32 * share).ceil() as i32;
         }
-        let main = main.max(0) as u16;
+        let (iw0, ih0) = intrinsic(c);
+        let floor = if row {
+            // min-content: longest word for text, intrinsic otherwise
+            if c.kind == Kind::Text {
+                c.text.as_deref().unwrap_or("").split_whitespace()
+                    .map(|w| w.chars().count()).max().unwrap_or(0) as u16
+            } else { iw0 }
+        } else { ih0 };
+        let main = main.max(0).max(
+            if bases[idx] > 0 { (floor as i32).min(bases[idx] as i32) }
+            else { 0 }) as u16;
         let (iw, ih) = intrinsic(c);
         let cross_total = if row { inner.height } else { inner.width };
         let cross_intrinsic = if row { ih } else { iw };
@@ -640,7 +649,18 @@ pub fn render_buffer(buf: &mut Buffer, root_in: &Node, lay: &Layout, state: &Tui
                 .map(|v| v == "italic" || v == "oblique").unwrap_or(parent_inh.italic),
         };
         inherited.insert(p.path.clone(), inh);
-        if p.rect.width == 0 || p.rect.height == 0 {
+        // Overflow content clips to the buffer (CSS overflow at the
+        // viewport edge), never panics.
+        let bounds = buf.area;
+        let rect = Rect {
+            x: p.rect.x.min(bounds.x + bounds.width),
+            y: p.rect.y.min(bounds.y + bounds.height),
+            width: p.rect.width.min(
+                (bounds.x + bounds.width).saturating_sub(p.rect.x)),
+            height: p.rect.height.min(
+                (bounds.y + bounds.height).saturating_sub(p.rect.y)),
+        };
+        if rect.width == 0 || rect.height == 0 {
             continue;
         }
         if n.style.visibility.as_deref() == Some("hidden") {
@@ -651,15 +671,15 @@ pub fn render_buffer(buf: &mut Buffer, root_in: &Node, lay: &Layout, state: &Tui
         let style = node_style(n, focused, parent_inh);
         // Background fill.
         if n.style.background.is_some() || focused {
-            for y in p.rect.y..p.rect.y + p.rect.height {
-                for x in p.rect.x..p.rect.x + p.rect.width {
+            for y in rect.y..rect.y + rect.height {
+                for x in rect.x..rect.x + rect.width {
                     if let Some(cell) = buf.cell_mut((x, y)) {
                         cell.set_style(style);
                     }
                 }
             }
         }
-        let mut area = p.rect;
+        let mut area = rect;
         if n.style.border_width.unwrap_or(0.0) > 0.0 {
             let mut bs = RStyle::default();
             if let Some(c) = n.style.border_color.or(n.style.color) {
@@ -1108,5 +1128,15 @@ mod tests {
             && l.contains("cell-b")), "{snap}");
         assert!(lines.iter().any(|l| l.contains("basis")
             && l.contains("grow")), "{snap}");
+    }
+    #[test]
+    fn shell_tree_snapshot_shows_welcome_and_sidebar() {
+        let json = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../.dev/snapshots/shell.tree.json")).unwrap();
+        let tree: Node = serde_json::from_str(&json).unwrap();
+        let snap = snapshot_text(&tree, 200, 50, &TuiState::default());
+        assert!(snap.contains("Welcome to Dockflow"), "{snap}");
+        assert!(snap.contains("Explorer"), "{snap}");
     }
 }
