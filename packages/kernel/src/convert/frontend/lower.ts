@@ -691,7 +691,13 @@ function stmt(ctx: Ctx, node: AstNode): Stmt[] {
       return []; // imports live in module.imports, not body
     case "TSInterfaceDeclaration": case "TSTypeAliasDeclaration":
       return []; // recorded in module.types
-    case "TSDeclareFunction": case "TSDeclareVariable":
+    case "TSDeclareFunction":
+      // declare=false is an overload signature: type-only, the
+      // implementation declaration carries the binding. Emitting it
+      // as an ambient static duplicates the name (E0428/E0618).
+      if (!node.declare) return [];
+      return ambientDecl(ctx, node, node.id?.name ? [node.id.name] : []);
+    case "TSDeclareVariable":
       return ambientDecl(ctx, node, node.id?.name ? [node.id.name] : []);
     case "EmptyStatement": return [{ k: "empty" }];
     case "DebuggerStatement":
@@ -739,7 +745,9 @@ function exportStmt(ctx: Ctx, node: AstNode): Stmt[] {
   const names = (node.specifiers ?? []).map((s: any) => ({
     local: s.local?.name ?? String(s.local?.value),
     exported: s.exported?.name ?? String(s.exported?.value) }));
-  if (node.declaration?.id?.name)
+  if (node.declaration?.id?.name
+      && !(node.declaration.type === "TSDeclareFunction"
+        && !node.declaration.declare))
     names.push({ local: node.declaration.id.name, exported: node.declaration.id.name });
   if (node.declaration?.type === "VariableDeclaration")
     for (const d of node.declaration.declarations) {
