@@ -392,10 +392,21 @@ fn to_el_inh<S: Dispatch + 'static>(
             });
         });
     }
+    // Single-cell grid (grid-template-areas stack): every child
+    // occupies the same cell, overlaying in order — as a flex col
+    // they stack vertically and overflow the viewport.
+    let grid_stack = s.display.as_deref() == Some("grid")
+        && s.grid_template_columns.as_deref()
+            .map(|t| !t.contains("repeat(")
+                && t.split_whitespace().count() <= 2)
+            .unwrap_or(false);
     for (i, c) in n.children.iter().enumerate() {
         path.push(i);
-        e = e.child(to_el_inh::<S>(c, &inh, false, hover_bgs, path));
+        let child = to_el_inh::<S>(c, &inh, false, hover_bgs, path);
         path.pop();
+        e = e.child(if grid_stack {
+            child.absolute(0.0, 0.0).w_full().h_full()
+        } else { child });
     }
     e
 }
