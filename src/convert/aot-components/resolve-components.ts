@@ -114,6 +114,11 @@ export function buildComponentResolver(
     const key = `export:${moduleId}#${exported}`;
     if (seen.has(key)) return null;
     seen.add(key);
+    if (!modulesById.has(moduleId)) {
+      const norm = resolveSpecifierToModule(moduleId, moduleId, moduleIds);
+      if (norm && norm !== moduleId)
+        return resolveExportInner(norm, exported, seen);
+    }
     const mod = modulesById.get(moduleId);
     if (!mod) {
       // Target module not in emission set; a component index entry may
@@ -190,9 +195,21 @@ export function buildComponentResolver(
       return `<${tag}> comes from ${imp.kind} package '${imp.source}'; ` +
         `host component, no emitted Rust component exists`;
     const binding = imp.bindings.find((b) => b.local === root)!;
+    const target = modulesById.get(imp.resolved);
+    const isClass = target?.body.some((st) =>
+      st.k === "classDecl" && st.name === binding.imported);
+    if (isClass)
+      return `<${tag}> is a class component in ${imp.resolved}; ` +
+        `class components are not emitted yet`;
+    const declared = target?.body.some((st) =>
+      (st.k === "fnDecl" && st.name === binding.imported) ||
+      (st.k === "var" && st.decls.some((d) =>
+        d.pattern.k === "name" && d.pattern.name === binding.imported)));
     return `<${tag}> imports '${binding.imported}' from ${imp.resolved} ` +
-      `(via '${imp.source}') but no component with that export was found ` +
-      `following default/named/star re-exports`;
+      `(via '${imp.source}') but ${declared
+        ? "that export is not an indexed component (factory/provider/value)"
+        : "no component with that export was found following " +
+          "default/named/star re-exports"}`;
   }
 
   return {

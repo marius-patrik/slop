@@ -28,7 +28,7 @@
   },
   "children": [
     {
-      "kind": "custom",
+      "kind": "box",
       "style": {
         "width": {
           "unit": "px",
@@ -41,15 +41,23 @@
         "max_width": {
           "unit": "percent",
           "value": 100.0
-        }
+        },
+        "background": {
+          "r": 38,
+          "g": 38,
+          "b": 38,
+          "a": 255
+        },
+        "border_radius": 6.0
       },
       "attrs": {
         "component": "Skeleton",
-        "name": "Skeleton"
+        "data-slot": "skeleton",
+        "tag": "div"
       }
     },
     {
-      "kind": "custom",
+      "kind": "box",
       "style": {
         "min_width": {
           "unit": "px",
@@ -59,11 +67,19 @@
           "unit": "px",
           "value": 96.0
         },
-        "flex_grow": 1.0
+        "flex_grow": 1.0,
+        "background": {
+          "r": 38,
+          "g": 38,
+          "b": 38,
+          "a": 255
+        },
+        "border_radius": 6.0
       },
       "attrs": {
         "component": "Skeleton",
-        "name": "Skeleton"
+        "data-slot": "skeleton",
+        "tag": "div"
       }
     },
     {
@@ -90,17 +106,41 @@
       ]
     },
     {
-      "kind": "fragment",
-      "style": {}
+      "kind": "box",
+      "style": {
+        "flex_shrink": 0.0,
+        "color": {
+          "r": 161,
+          "g": 161,
+          "b": 161,
+          "a": 255
+        },
+        "font_size": 14.0
+      },
+      "attrs": {
+        "tag": "p"
+      },
+      "children": [
+        {
+          "kind": "text",
+          "style": {},
+          "text": "This is taking longer than usual. Your work elsewhere in Dockflow stays available while it finishes."
+        }
+      ]
     },
     {
-      "kind": "custom",
+      "kind": "button",
       "style": {
         "flex_shrink": 0.0
       },
       "attrs": {
         "component": "Button",
-        "name": "Button",
+        "data-shape": "default",
+        "data-size": "sm",
+        "data-slot": "button",
+        "data-variant": "outline",
+        "name": "ButtonPrimitive",
+        "onClick": "[function]",
         "size": "sm",
         "variant": "outline"
       },

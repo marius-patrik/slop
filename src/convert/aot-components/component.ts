@@ -351,6 +351,27 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           (keyExpr ? `__n.key = Some((${keyExpr}).to_js_string()); ` : "") +
           `${styleCode(e, c, "__n")} __n }`;
       }
+      // Semantic host components with exact element equivalents.
+      const hostKind = imp?.source === "react" &&
+          ["Fragment", "Suspense", "StrictMode"].includes(imp.imported)
+        ? "Fragment"
+        : imp?.source === "@hugeicons/react" ? "Icon"
+        : imp?.source === "motion/react" && tag.startsWith("motion.")
+          ? (KIND_MAP[tag.slice(7)] ?? "Box") : null;
+      if (hostKind) {
+        if (imp?.imported === "Suspense")
+          c.loss("T1", "wf2/suspense-fallback",
+            "Suspense children rendered; fallback prop not emitted");
+        if (imp?.source === "motion/react")
+          c.loss("T1", "wf2/motion-animation",
+            `<${tag}> rendered as plain element; animation props not emitted`);
+        return `{ let mut __n = Node::new(Kind::${hostKind}); ` +
+          `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          `__n.children = ${childVec}; ${spreadCode}` +
+          attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
+          (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
+          ` ${styleCode(e, c, "__n")} __n }`;
+      }
       c.loss("T1", "wf2/child-component-not-emitted",
         knownComponents instanceof Set
           ? `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`

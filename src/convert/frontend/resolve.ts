@@ -1,6 +1,6 @@
 // Import resolution: relative paths, tsconfig path aliases, host packages.
 // Resolution is existence-checked against the conversion root (read-only).
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve as pathResolve } from "node:path";
 import type { ModuleImport } from "../ir";
 import type { ImportResolver } from "./lower";
@@ -46,7 +46,11 @@ function tryFile(root: string, relNoExt: string): string | null {
       relNoExt.replace(/\.(js|jsx|mjs|cjs)$/, ".tsx"));
   for (const c of candidates) {
     const abs = pathResolve(root, c);
-    if (existsSync(abs)) return relative(root, abs).split("\\").join("/");
+    // Must be a file: the extensionless candidate otherwise matches a
+    // directory (e.g. "@/components/PinnedApps" -> the PinnedApps/ dir
+    // instead of PinnedApps.tsx), breaking every re-export through it.
+    if (existsSync(abs) && statSync(abs).isFile())
+      return relative(root, abs).split("\\").join("/");
   }
   return null;
 }
