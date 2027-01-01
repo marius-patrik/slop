@@ -749,7 +749,8 @@ export function lowerModule(id: string, source: string,
     body.push(...lowered);
     for (const s of lowered)
       if (s.k === "export") {
-        for (const n of s.names) exportsList.push({ ...n, from: s.from });
+        for (const n of s.names) exportsList.push({ ...n, from: s.from,
+          fromResolved: s.from ? resolve(s.from, id).resolved : undefined });
         // Default export must be in the exports list (local name when the
         // declaration is named, "default" for anonymous/wrapped) or
         // importers cannot resolve `import Foo from ...` to a component.

@@ -169,7 +169,9 @@ export type TypeDecl = { name: string; kind: "interface" | "alias" | "enum-type"
 export type Module = {
   id: string; // path relative to conversion root
   imports: ModuleImport[];
-  exports: { local: string; exported: string; from?: string }[];
+  exports: { local: string; exported: string; from?: string;
+    /** resolved module id for `export ... from`, same resolver as imports */
+    fromResolved?: string | null }[];
   types: TypeDecl[];
   body: Stmt[];
   losses: Loss[];

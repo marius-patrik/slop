@@ -13,7 +13,9 @@ import {
   structNameFor, type ComponentResolver, type ResolvedComponent,
 } from "./resolve-components";
 
-export type Wf1Ref = { module: string; name: string };
+export type Wf1Ref = { module: string; name: string;
+  /** real wf1 Rust expression when resolved; stubbed with reason otherwise */
+  target?: string; reason?: string };
 export type EmittedComponent = {
   id: string; name: string; module: string;
   rustModule: string; structName: string;
@@ -83,7 +85,8 @@ export function findComponentFn(mod: Module, name: string): Expr | null {
 
 export function emitComponent(mod: Module, comp: ComponentIndex,
     knownComponents: Set<string> | ComponentResolver,
-    opts: { remBasePx?: number } = {}): EmittedComponent {
+    opts: { remBasePx?: number;
+      wf1Resolve?: import("./wf1-resolve").Wf1Resolver } = {}): EmittedComponent {
   const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
@@ -249,8 +252,14 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     const imp = imports.get(name);
     if (!imp) return null;
     if (imp.resolved) {
-      wf1Refs.push({ module: imp.resolved, name: imp.imported });
-      return `Value::func(|args: &[Value]| crate::wf1::${modulePath(imp.resolved)}::` +
+      const r = opts.wf1Resolve?.(imp.resolved, imp.imported);
+      if (r && "target" in r) {
+        wf1Refs.push({ module: imp.resolved, name: imp.imported, target: r.target });
+        return r.target;
+      }
+      wf1Refs.push({ module: imp.resolved, name: imp.imported,
+        reason: r?.reason ?? "no wf1 crate wired (standalone components crate)" });
+      return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(imp.resolved)}::` +
         `${snake(imp.imported === "default" ? "default" : imp.imported)}(args))`;
     }
     ctx.loss("T1", "wf2/host-binding",
@@ -726,8 +735,7 @@ pub struct ${structName} {
     /// Child component state keyed by tree path (component id + key prop
     /// or render ordinal), so child hooks persist across parent renders.
     pub child_states: crate::ChildStates,
-    child_ordinals: crate::ChildOrdinalsInner<
-        std::collections::HashMap<String, usize>>>,
+    child_ordinals: crate::ChildOrdinals,
     instance_id: u64,
 }
 

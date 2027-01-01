@@ -265,7 +265,7 @@ impl Value {
             // function value must not deadlock on its own lock is not
             // possible (FnMut state), but re-entrant calls through other
             // values stay unblocked.
-            Value::Func(f) => { let f = f.clone(); f.lock().unwrap()(args) }
+            Value::Func(f) => { let f = f.clone(); let out = f.lock().unwrap()(args); out }
             Value::Host(name) => host_call(name, args),
             _ => Value::Undefined,
         }
@@ -855,7 +855,7 @@ pub fn json_stringify(v: &Value) -> String {
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
-        Value::Promise(_) => "{}".into(),
+        Value::Promise(_) | Value::Node(_) | Value::Host(_) => "{}".into(),
     }
 }
 

@@ -1,7 +1,9 @@
-// Crate assembly for Workflow 2: emitted components + support + wf1 stubs
-// -> a cargo-checkable Rust crate. wf1 function bodies are stubs here
-// (named loss wf2/wf1-stub) until Workflow 1 lands; integration replaces
-// the stub tree with real wf1 emission at the same module paths.
+// Crate assembly for Workflow 2: emitted components -> a cargo-checkable
+// Rust crate. With opts.wf1, components depend on the real Workflow 1
+// functions crate: calls resolve to real emitted functions (crate::wf1)
+// and support re-exports the one canonical Value from there. Only refs
+// that cannot resolve to a wf1 item keep stubs (crate::wf1_stubs), each
+// a named wf2/wf1-stub loss with its exact reason.
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ComponentIndex, Loss, Module } from "../ir";
@@ -10,6 +12,7 @@ import {
 } from "./component";
 import { rustStr, snake } from "../aot/expr";
 import { buildComponentResolver } from "./resolve-components";
+import { buildWf1Resolver } from "./wf1-resolve";
 
 export type EmitCrateOptions = {
   outDir: string;
@@ -20,6 +23,8 @@ export type EmitCrateOptions = {
   /** px value of 1rem in the source app (deriveRemBase); default 16 */
   remBasePx?: number;
   extraDeps?: Record<string, string>; // name -> toml value
+  /** real Workflow 1 functions crate to depend on (name as in its Cargo.toml) */
+  wf1?: { crateName: string; path: string };
 };
 
 export type EmitCrateResult = {
@@ -77,15 +82,16 @@ function writeModTree(root: string, files: Map<string, string>,
 
 export function emitComponents(modules: Module[],
     components: ComponentIndex[],
-    opts: { remBasePx?: number } = {}): EmittedComponent[] {
+    opts: { remBasePx?: number; wf1?: boolean } = {}): EmittedComponent[] {
   const known = buildComponentResolver(modules, components);
+  const wf1Resolve = opts.wf1 ? buildWf1Resolver(modules) : undefined;
   const byModule = new Map(modules.map((m) => [m.id, m]));
   const out: EmittedComponent[] = [];
   const seen = new Set<string>();
   for (const comp of components) {
     const mod = byModule.get(comp.module);
     if (!mod) continue;
-    const emitted = emitComponent(mod, comp, known, opts);
+    const emitted = emitComponent(mod, comp, known, { ...opts, wf1Resolve });
     const key = `${emitted.rustModule}::${emitted.structName}`;
     if (seen.has(key)) {
       emitted.losses.push({ tier: "T1", construct: "wf2/duplicate-component",
@@ -102,11 +108,12 @@ export function emitComponents(modules: Module[],
 
 export function emitCrate(modules: Module[], components: ComponentIndex[],
     opts: EmitCrateOptions): EmitCrateResult {
-  const emitted = emitComponents(modules, components, opts);
+  const emitted = emitComponents(modules, components,
+    { remBasePx: opts.remBasePx, wf1: !!opts.wf1 });
   const losses = emitted.flatMap((c) => c.losses);
   const wf1Map = new Map<string, Wf1Ref>();
   for (const c of emitted) for (const r of c.wf1Refs)
-    wf1Map.set(`${r.module}#${r.name}`, r);
+    if (!r.target) wf1Map.set(`${r.module}#${r.name}`, r);
   const stubSeen = new Set<string>();
   const wf1Stubs = [...wf1Map.values()].filter((r) => {
     const key = `${moduleFile(r.module)}#${snake(r.name === "default" ? "default" : r.name)}`;
@@ -120,7 +127,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   });
   for (const r of wf1Stubs)
     losses.push({ tier: "T1", construct: "wf2/wf1-stub", file: r.module,
-      line: 1, message: `wf1 function ${r.name} stubbed until Workflow 1 lands` });
+      line: 1, message: `wf1 ${r.name} stubbed: ${r.reason ?? "unresolved"}` });
 
   const written: string[] = [];
   const src = join(opts.outDir, "src");
@@ -151,14 +158,23 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
       `(args: &[Value]) -> Value { let _ = args; ` +
       `host(${rustStr("wf1:" + r.module + "#" + r.name)}).call(args) }`);
   }
-  writeModTree(join(src, "wf1"),
+  writeModTree(join(src, "wf1_stubs"),
     new Map([...wf1Files].map(([k, v]) => [k, v.join("\n") + "\n"])),
     written);
 
-  writeFileSync(join(src, "support.rs"), supportRs());
+  // One Value identity: with a real wf1 crate, support re-exports the
+  // canonical Value from it; standalone, the same source is emitted here.
+  writeFileSync(join(src, "support.rs"), opts.wf1
+    ? `// @generated: one canonical Value, re-exported from Workflow 1.\n` +
+      `pub use ${opts.wf1.crateName.replace(/-/g, "_")}::__slop::rt::*;\n`
+    : supportRs());
   written.push(join(src, "support.rs"));
   writeFileSync(join(src, "lib.rs"),
-    "pub mod support;\npub mod components;\npub mod wf1;\n\n" +
+    "pub mod support;\npub mod components;\n" +
+    (wf1Stubs.length ? "pub mod wf1_stubs;\n" : "") +
+    (opts.wf1
+      ? `pub use ${opts.wf1.crateName.replace(/-/g, "_")} as wf1;\n` : "") +
+    "\n" +
     "/// Child component instance state keyed by tree path, recursive so\n" +
     "/// grandchildren persist across parent re-renders too.\n" +
     "pub type ChildEntry = (std::sync::Arc<std::sync::Mutex<Vec<support::Value>>>,\n" +
@@ -217,6 +233,8 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   const deps = [
     `surface-node = { path = ${rustStr(opts.surfaceNodePath)} }`,
     `serde_json = "1"`,
+    ...(opts.wf1
+      ? [`${opts.wf1.crateName} = { path = ${rustStr(opts.wf1.path)} }`] : []),
     ...Object.entries(opts.extraDeps ?? {}).map(([k, v]) => `${k} = ${v}`),
   ];
   writeFileSync(join(opts.outDir, "Cargo.toml"),
