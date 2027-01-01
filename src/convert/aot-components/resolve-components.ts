@@ -22,6 +22,9 @@ export type ComponentResolver = {
   resolveExport(moduleId: string, exported: string): ResolvedComponent | null;
   /** Why a tag did not resolve, for the named loss message. */
   reason(fromModule: Module, tag: string): string;
+  /** Non-component shapes that still render semantically. */
+  classifyTag(fromModule: Module, tag: string):
+    "icon-factory" | "dynamic" | null;
 };
 
 export function buildComponentResolver(
@@ -212,8 +215,67 @@ export function buildComponentResolver(
           "default/named/star re-exports"}`;
   }
 
+  function findExportDecl(moduleId: string, exported: string,
+      seen: Set<string>): { module: string; local: string; init: any } | null {
+    const key = `decl:${moduleId}#${exported}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const mod = modulesById.get(moduleId);
+    if (!mod) return null;
+    for (const e of mod.exports) {
+      if (e.exported !== exported || e.local === "*") continue;
+      if (e.from) {
+        const t = resolveSpecifierToModule(e.from, moduleId, moduleIds);
+        if (t) { const hit = findExportDecl(t, e.local, seen); if (hit) return hit; }
+        continue;
+      }
+      for (const st of mod.body)
+        if (st.k === "var") for (const d of st.decls)
+          if (d.pattern.k === "name" && d.pattern.name === e.local)
+            return { module: moduleId, local: e.local, init: d.init };
+      return { module: moduleId, local: e.local, init: null };
+    }
+    if (exported !== "default")
+      for (const e of mod.exports)
+        if (e.local === "*" && e.exported === "*" && e.from) {
+          const t = resolveSpecifierToModule(e.from, moduleId, moduleIds);
+          if (t) { const hit = findExportDecl(t, exported, seen); if (hit) return hit; }
+        }
+    return null;
+  }
+
+  function classifyTag(fromModule: Module, tag: string):
+      "icon-factory" | "dynamic" | null {
+    const root = tag.split(".")[0]!;
+    const imp = fromModule.imports.find((i) =>
+      i.bindings.some((b) => b.local === root && !b.typeOnly));
+    if (imp?.resolved) {
+      const binding = imp.bindings.find((b) => b.local === root)!;
+      const decl = findExportDecl(imp.resolved,
+        tag.includes(".") ? tag.split(".").slice(1).join(".") : binding.imported,
+        new Set());
+      const init = decl?.init;
+      if (init?.k === "call") {
+        const callee = init.callee.k === "name" ? init.callee.name
+          : init.callee.k === "member" ? init.callee.name : "";
+        if (/icon/i.test(callee)) return "icon-factory";
+      }
+      return null;
+    }
+    if (imp) return null; // host package, handled elsewhere
+    // Local variable holding a component value: const Icon = MAP[id],
+    // <action.icon /> — dynamic dispatch, not a missing emission.
+    if (tag.includes(".")) return "dynamic";
+    for (const st of fromModule.body)
+      if (st.k === "var") for (const d of st.decls)
+        if (d.pattern.k === "name" && d.pattern.name === tag && d.init
+            && d.init.k !== "fn") return "dynamic";
+    return null;
+  }
+
   return {
     resolveTag,
+    classifyTag,
     resolveExport: (moduleId, exported) =>
       resolveExportInner(moduleId, exported, new Set()),
     reason,

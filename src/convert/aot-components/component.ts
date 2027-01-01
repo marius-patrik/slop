@@ -305,7 +305,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
-      const imp = imports.get(tag);
+      const imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
       if (imp?.source === "lucide-react") {
         return `{ let mut __n = Node::new(Kind::Icon); ` +
           `__n.attrs.insert("icon".to_string(), serde_json::json!(${rustStr(tag)})); ` +
@@ -353,13 +353,15 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       }
       // Semantic host components with exact element equivalents.
       const hostKind = imp?.source === "react" &&
-          ["Fragment", "Suspense", "StrictMode"].includes(imp.imported)
+          (["Fragment", "Suspense", "StrictMode"].includes(imp.imported) ||
+           ["React.Fragment", "React.Suspense", "React.StrictMode"]
+             .includes(tag))
         ? "Fragment"
         : imp?.source === "@hugeicons/react" ? "Icon"
         : imp?.source === "motion/react" && tag.startsWith("motion.")
           ? (KIND_MAP[tag.slice(7)] ?? "Box") : null;
       if (hostKind) {
-        if (imp?.imported === "Suspense")
+        if (imp?.imported === "Suspense" || tag === "React.Suspense")
           c.loss("T1", "wf2/suspense-fallback",
             "Suspense children rendered; fallback prop not emitted");
         if (imp?.source === "motion/react")
@@ -372,6 +374,22 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n")} __n }`;
       }
+      const classified = knownComponents instanceof Set ? null
+        : knownComponents.classifyTag(mod, tag);
+      if (classified === "icon-factory") {
+        c.loss("T1", "wf2/animated-icon-static",
+          `<${tag}> is an icon-factory component; rendered as static Icon node, animation not emitted`);
+        return `{ let mut __n = Node::new(Kind::Icon); ` +
+          `__n.attrs.insert("icon".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          `__n.children = ${childVec}; ${spreadCode}` +
+          attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
+          ` ${styleCode(e, c, "__n")} __n }`;
+      }
+      if (classified === "dynamic")
+        c.loss("T1", "wf2/dynamic-component",
+          `<${tag}> is a dynamic component value; placeholder Custom node with props/children preserved`);
+      else
       c.loss("T1", "wf2/child-component-not-emitted",
         knownComponents instanceof Set
           ? `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`

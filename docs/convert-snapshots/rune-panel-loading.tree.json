@@ -32,7 +32,7 @@
       "inert": false,
       "loopPhase": null,
       "fill": "#00000000",
-      "baseline": 28.5
+      "baseline": 48.0
     },
     {
       "path": "#0/#0",
@@ -48,57 +48,14 @@
       "scale": 1.0,
       "blur": 0.0,
       "backdropBlur": 0.0,
-      "radius": 0.0,
+      "radius": 6.0,
       "focusable": false,
       "focused": false,
       "focusVisible": false,
       "inert": false,
       "loopPhase": null,
-      "fill": "#00000000",
-      "baseline": 28.5
-    },
-    {
-      "path": "#0/#0/#0",
-      "role": "text",
-      "rect": [
-        16.0,
-        16.0,
-        115.12,
-        32.0
-      ],
-      "opacity": 1.0,
-      "layerOpacity": 1.0,
-      "scale": 1.0,
-      "blur": 0.0,
-      "backdropBlur": 0.0,
-      "radius": 0.0,
-      "focusable": false,
-      "focused": false,
-      "focusVisible": false,
-      "inert": false,
-      "loopPhase": null,
-      "fill": "#00000000",
-      "text": "[custom: Skeleton]",
-      "color": "#ffffffff",
-      "textStyle": {
-        "size": 13.0,
-        "weight": 400.0,
-        "lineHeight": 16.25,
-        "tracking": 0.0,
-        "italic": false,
-        "family": "Inter"
-      },
-      "textSize": [
-        115.12,
-        16.25
-      ],
-      "baseline": 28.5,
-      "inkBounds": [
-        16.0,
-        16.0,
-        115.11,
-        16.25
-      ]
+      "fill": "#262626ff",
+      "effectiveFill": "#262626ff"
     },
     {
       "path": "#0/#1",
@@ -107,71 +64,28 @@
         16.0,
         60.0,
         768.0,
-        371.75
+        339.25
       ],
       "opacity": 1.0,
       "layerOpacity": 1.0,
       "scale": 1.0,
       "blur": 0.0,
       "backdropBlur": 0.0,
-      "radius": 0.0,
+      "radius": 6.0,
       "focusable": false,
       "focused": false,
       "focusVisible": false,
       "inert": false,
       "loopPhase": null,
-      "fill": "#00000000",
-      "baseline": 72.5
-    },
-    {
-      "path": "#0/#1/#0",
-      "role": "text",
-      "rect": [
-        16.0,
-        60.0,
-        115.12,
-        371.75
-      ],
-      "opacity": 1.0,
-      "layerOpacity": 1.0,
-      "scale": 1.0,
-      "blur": 0.0,
-      "backdropBlur": 0.0,
-      "radius": 0.0,
-      "focusable": false,
-      "focused": false,
-      "focusVisible": false,
-      "inert": false,
-      "loopPhase": null,
-      "fill": "#00000000",
-      "text": "[custom: Skeleton]",
-      "color": "#ffffffff",
-      "textStyle": {
-        "size": 13.0,
-        "weight": 400.0,
-        "lineHeight": 16.25,
-        "tracking": 0.0,
-        "italic": false,
-        "family": "Inter"
-      },
-      "textSize": [
-        115.12,
-        16.25
-      ],
-      "baseline": 72.5,
-      "inkBounds": [
-        16.0,
-        60.0,
-        115.11,
-        16.25
-      ]
+      "fill": "#262626ff",
+      "effectiveFill": "#262626ff"
     },
     {
       "path": "#0/#2",
       "role": "group",
       "rect": [
         16.0,
-        443.75,
+        411.25,
         768.0,
         16.25
       ],
@@ -187,14 +101,14 @@
       "inert": false,
       "loopPhase": null,
       "fill": "#00000000",
-      "baseline": 456.25
+      "baseline": 423.75
     },
     {
       "path": "#0/#2/#0",
       "role": "text",
       "rect": [
         16.0,
-        443.75,
+        411.25,
         768.0,
         16.25
       ],
@@ -225,10 +139,10 @@
         153.84,
         16.25
       ],
-      "baseline": 456.25,
+      "baseline": 423.75,
       "inkBounds": [
         16.0,
-        443.75,
+        411.25,
         153.84,
         16.25
       ]
@@ -238,9 +152,9 @@
       "role": "group",
       "rect": [
         16.0,
-        472.0,
+        439.5,
         768.0,
-        0.0
+        16.25
       ],
       "opacity": 1.0,
       "layerOpacity": 1.0,
@@ -253,16 +167,84 @@
       "focusVisible": false,
       "inert": false,
       "loopPhase": null,
-      "fill": "#00000000"
+      "fill": "#00000000",
+      "baseline": 452.0
+    },
+    {
+      "path": "#0/#3/#0",
+      "role": "text",
+      "rect": [
+        16.0,
+        439.5,
+        768.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "label": "This is taking longer than usual. Your work elsewhere in Dockflow stays available while it finishes.",
+      "text": "This is taking longer than usual. Your work elsewhere in Dockflow stays available while it finishes.",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        598.89,
+        16.25
+      ],
+      "baseline": 452.0,
+      "inkBounds": [
+        16.0,
+        439.5,
+        598.89,
+        16.25
+      ]
     },
     {
       "path": "#0/#4",
       "role": "group",
       "rect": [
         16.0,
-        484.0,
+        467.75,
         768.0,
-        0.0
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "baseline": 480.25
+    },
+    {
+      "path": "#0/#4/#0",
+      "role": "text",
+      "rect": [
+        16.0,
+        467.75,
+        768.0,
+        16.25
       ],
       "opacity": 1.0,
       "layerOpacity": 1.0,
@@ -275,7 +257,29 @@
       "focusVisible": false,
       "inert": false,
       "loopPhase": null,
-      "fill": "#00000000"
+      "fill": "#00000000",
+      "label": "Cancel loading",
+      "text": "Cancel loading",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        91.42,
+        16.25
+      ],
+      "baseline": 480.25,
+      "inkBounds": [
+        16.0,
+        467.75,
+        91.42,
+        16.25
+      ]
     }
   ],
   "warnings": [],
@@ -291,32 +295,46 @@
       {
         "bounds": [
           16.0,
-          16.0,
-          115.1,
-          32.0
-        ],
-        "name": "[custom: Skeleton]",
-        "role": "label"
-      },
-      {
-        "bounds": [
-          16.0,
-          60.0,
-          115.1,
-          371.8
-        ],
-        "name": "[custom: Skeleton]",
-        "role": "label"
-      },
-      {
-        "bounds": [
-          16.0,
-          443.8,
+          411.3,
           768.0,
           16.3
         ],
         "name": "Converting pages 3 of 12",
         "role": "label"
+      },
+      {
+        "bounds": [
+          16.0,
+          439.5,
+          768.0,
+          16.3
+        ],
+        "name": "This is taking longer than usual. Your work elsewhere in Dockflow stays available while it finishes.",
+        "role": "label"
+      },
+      {
+        "actions": [
+          "focus"
+        ],
+        "bounds": [
+          16.0,
+          467.8,
+          768.0,
+          16.3
+        ],
+        "children": [
+          {
+            "bounds": [
+              16.0,
+              467.8,
+              768.0,
+              16.3
+            ],
+            "name": "Cancel loading",
+            "role": "label"
+          }
+        ],
+        "role": "group"
       },
       {
         "bounds": [
