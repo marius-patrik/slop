@@ -107,7 +107,9 @@ impl Dispatch for State {
     fn dispatch(&mut self, ev: DispatchEvent) { eprintln!("dispatch: {ev:?}"); }
 }
 fn view(s: &State, _: &mut Cx<State>) -> El { to_el::<State>(&s.tree) }
+static TREE: std::sync::OnceLock<Node> = std::sync::OnceLock::new();
 fn init() -> State {
+    if let Some(tree) = TREE.get() { return State { tree: tree.clone() }; }
     let _ = await_value(
         converted_app::packages::client::src::i18n::index::ensureLanguage(
             &[Value::s("en")]));
@@ -127,7 +129,11 @@ fn init() -> State {
     State { tree }
 }
 fn main() {
-    let tree = init().tree;
+    // Render on a big-stack thread (deep tree recursion), then run
+    // the window on the main thread with the settled tree.
+    let tree = std::thread::Builder::new().stack_size(512 << 20)
+        .spawn(|| init().tree).unwrap().join().unwrap();
+    let _ = TREE.set(tree.clone());
     let losses = losses(&tree);
     eprintln!("{} named Rune losses", losses.len());
     let mut by: std::collections::BTreeMap<String, usize> =
