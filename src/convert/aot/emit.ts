@@ -21,6 +21,8 @@ export type ImportRef = {
   imported: string;
   kind: ExportKind | "host" | "namespace";
   source: string;
+  /** namespace imports: member name -> resolved export (kind + origin) */
+  members?: Map<string, ImportRef>;
 };
 
 export type EmitEnv = {
@@ -399,7 +401,12 @@ function directCall(env: EmitEnv, scope: Scope, callee: Expr): string | null {
   if (callee.k === "member" && callee.object.k === "name" &&
       !scope.locals.has(callee.object.name)) {
     const imp = env.imports.get(callee.object.name);
-    if (imp?.kind === "namespace") return `${imp.path}::${sanitizeIdent(callee.name)}`;
+    if (imp?.kind === "namespace") {
+      const m = imp.members?.get(callee.name);
+      if (m && (m.kind === "fn" || m.kind === "class"))
+        return `${m.path}::${sanitizeIdent(m.imported)}`;
+      return null; // value/mutex member: call through the Value
+    }
   }
   return null;
 }
@@ -475,7 +482,11 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       if (e.object.k === "name" && !scope.locals.has(e.object.name)) {
         const imp = env.imports.get(e.object.name);
         if (imp?.kind === "namespace") {
-          return emitImportValue(env, { ...imp, imported: e.name, kind: "fn" });
+          const m = imp.members?.get(e.name);
+          if (m) return emitImportValue(env, m);
+          loss(env, "T1", "aot/namespace-member",
+            `namespace member '${e.name}' of '${imp.source}' is not a known export; emitted as undefined`);
+          return "Value::Undefined";
         }
         if (imp?.kind === "host"
           && (imp.imported === "default" || imp.imported === "*")) {

@@ -61,6 +61,8 @@ fn main() {
         ("message", Value::s("something failed")),
     ]));
     let before = details.render();
+    println!("=== ErrorDetails tree JSON ===");
+    println!("{}", serde_json::to_string_pretty(&before).unwrap());
     println!("=== ErrorDetails before dispatch ===");
     println!("{}", surface_tui::snapshot_text(&before, 80, 12,
         &surface_tui::TuiState::default()));

@@ -234,8 +234,15 @@ export async function convertFunctions(
         if (b.typeOnly) continue;
         if (imp.kind === "module" && imp.resolved && emitSet.has(imp.resolved)) {
           if (b.imported === "*") {
+            const members = new Map();
+            for (const name of infos.get(imp.resolved)?.exports.keys() ?? []) {
+              const r = resolveExport(imp.resolved, name);
+              if (r) members.set(name, {
+                path: rustPath(r.moduleId, file), imported: r.local,
+                kind: r.kind, source: imp.source });
+            }
             env.imports.set(b.local, { path: rustPath(imp.resolved, file),
-              imported: "*", kind: "namespace", source: imp.source });
+              imported: "*", kind: "namespace", source: imp.source, members });
           } else {
             const r = resolveExport(imp.resolved, b.imported);
             env.imports.set(b.local, {
