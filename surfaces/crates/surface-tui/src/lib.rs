@@ -304,7 +304,7 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
             _ => {}
         }
     }
-    let align = n.style.align_items.as_deref().unwrap_or("stretch");
+    let parent_align = n.style.align_items.as_deref().unwrap_or("stretch");
     for (i, c) in n.children.iter().enumerate() {
         if matches!(c.style.position.as_deref(), Some("absolute") | Some("fixed")) {
             continue;
@@ -331,6 +331,9 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
             Some(Length::Percent(p)) => Some((cross_total as f32 * p / 100.0).round() as u16),
             _ => None,
         };
+        // align-self on the child overrides the parent's align-items.
+        let align = c.style.align_self.as_deref()
+            .filter(|a| *a != "auto").unwrap_or(parent_align);
         let (cross, cross_off) = match cross_explicit {
             Some(s) => (s.min(cross_total), 0),
             None if align == "stretch" => (cross_total, 0),

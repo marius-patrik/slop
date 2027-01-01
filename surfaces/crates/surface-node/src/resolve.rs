@@ -310,7 +310,26 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
             Seg::Unknown(r) => Seg::Unknown(r),
         };
     }
-    // has-data-[icon=inline-end] / has-[...]: descendant-dependent.
+    // has-data-[icon=inline-end]: applies if a descendant carries the
+    // data attribute (Base UI button icon slots).
+    if let Some(inner) = seg.strip_prefix("has-data-[")
+        .and_then(|s| s.strip_suffix(']')) {
+        fn desc_has(n: &Node, name: &str, want: Option<&str>) -> bool {
+            n.children.iter().any(|c| {
+                let hit = match want {
+                    Some(v) => attr_equals(c, name, v),
+                    None => c.attrs.contains_key(name),
+                };
+                hit || desc_has(c, name, want)
+            })
+        }
+        return match inner.split_once('=') {
+            Some((k, v)) => if desc_has(node, &format!("data-{k}"), Some(v)) {
+                Seg::Match(30) } else { Seg::NoMatch },
+            None => if desc_has(node, &format!("data-{inner}"), None) {
+                Seg::Match(30) } else { Seg::NoMatch },
+        };
+    }
     if seg.starts_with("has-") || seg.starts_with("in-")
         || seg.starts_with("supports-") || seg.starts_with('[') {
         return Seg::Unknown(format!(
@@ -501,6 +520,27 @@ pub fn resolved_tree(
     env: &SurfaceEnv,
     state_for: &dyn Fn(&[usize], &Node) -> NodeState,
 ) -> (Node, Vec<(Vec<usize>, Vec<String>, Vec<(String, String)>)>) {
+    // Descendant-selector layers ([&_svg], [&>*]) style descendants, not
+    // the node carrying them. They travel down the walk and overlay onto
+    // matching descendants; accounting records them where they land.
+    #[derive(Clone)]
+    struct DescLayer { key: String, style: Style, direct_only: bool,
+                       icon_only: bool, not_size_class: bool }
+    fn desc_layer(key: &str, style: &Style) -> Option<DescLayer> {
+        let segs = segments(key);
+        let last = segs.last()?;
+        let (direct_only, icon_only, not_size_class) = match last.as_str() {
+            "[&>*]" | "*" => (true, false, false),
+            "[&_svg]" => (false, true, false),
+            "[&_svg:not([class*='size-'])]" => (false, true, true),
+            _ => return None,
+        };
+        // Only single-segment descendant layers are applied this way;
+        // compound (hover:[&_svg]) stays dropped by name.
+        if segs.len() != 1 { return None; }
+        Some(DescLayer { key: key.to_string(), style: style.clone(),
+            direct_only, icon_only, not_size_class })
+    }
     fn walk(
         n: &Node,
         env: &SurfaceEnv,
@@ -508,21 +548,45 @@ pub fn resolved_tree(
         sibling: (Option<usize>, Option<usize>),
         state_for: &dyn Fn(&[usize], &Node) -> NodeState,
         accounting: &mut Vec<(Vec<usize>, Vec<String>, Vec<(String, String)>)>,
+        inherited_desc: &[DescLayer],
     ) -> Node {
         let mut st = state_for(path, n);
         if st.sibling_index.is_none() { st.sibling_index = sibling.0; }
         if st.sibling_count.is_none() { st.sibling_count = sibling.1; }
-        let r = resolve_style(n, env, &st);
+        let mut r = resolve_style(n, env, &st);
+        // Descendant layers carried by this node: not dropped here, they
+        // apply (or not) on descendants below.
+        let own_desc: Vec<DescLayer> = n.style.variants.iter()
+            .filter_map(|(k, v)| desc_layer(k, v)).collect();
+        if !own_desc.is_empty() {
+            r.dropped.retain(|(k, _)| !own_desc.iter().any(|d| &d.key == k));
+        }
+        // Inherited descendant layers landing on this node.
+        for layer in inherited_desc {
+            let icon_ok = !layer.icon_only || n.kind == crate::Kind::Icon;
+            let size_ok = !layer.not_size_class || !n
+                .attr_str("class_name").map(|c| c.contains("size-"))
+                .unwrap_or(false);
+            if icon_ok && size_ok {
+                let mut flat = layer.style.clone();
+                flat.variants.clear();
+                overlay(&mut r.style, &flat);
+                r.applied.push(format!("descendant:{}", layer.key));
+            }
+        }
         if !r.applied.is_empty() || !r.dropped.is_empty() {
             accounting.push((path.clone(), r.applied, r.dropped));
         }
         let mut out = n.clone();
         out.style = r.style;
         let count = n.children.len();
+        let mut child_desc: Vec<DescLayer> = inherited_desc.iter()
+            .filter(|l| !l.direct_only).cloned().collect();
+        child_desc.extend(own_desc);
         out.children = n.children.iter().enumerate().map(|(i, c)| {
             path.push(i);
             let child = walk(c, env, path, (Some(i), Some(count)),
-                state_for, accounting);
+                state_for, accounting, &child_desc);
             path.pop();
             child
         }).collect();
@@ -530,7 +594,7 @@ pub fn resolved_tree(
     }
     let mut accounting = Vec::new();
     let tree = walk(root, env, &mut Vec::new(), (None, None),
-        state_for, &mut accounting);
+        state_for, &mut accounting, &[]);
     (tree, accounting)
 }
 
@@ -606,10 +670,12 @@ mod tests {
         let env = SurfaceEnv { container_width_px: Some(500.0), ..Default::default() };
         let r = resolve_style(&n, &env, &NodeState::default());
         assert_eq!(r.style.gap, Some(4.0));
-        assert_eq!(r.dropped.len(), 3, "{:?}", r.dropped);
-        // no container width: container layers drop by name
+        // [&_svg] + before drop; has-data-[icon=...] is inactive (no such
+        // descendant), not dropped.
+        assert_eq!(r.dropped.len(), 2, "{:?}", r.dropped);
+        // no container width: container layers drop by name too
         let r2 = resolve_style(&n, &SurfaceEnv::default(), &NodeState::default());
-        assert_eq!(r2.dropped.len(), 5, "{:?}", r2.dropped);
+        assert_eq!(r2.dropped.len(), 4, "{:?}", r2.dropped);
     }
 
     #[test]
@@ -633,6 +699,23 @@ mod tests {
         // dropped stay in extra, applied are consumed
         assert!(r.style.extra.contains_key("transition-duration"));
         assert!(!r.style.extra.contains_key("clip"));
+    }
+
+    #[test]
+    fn descendant_svg_layer_lands_on_icon() {
+        let n = node(r#"{"kind":"button","style":{"variants":{
+            "[&_svg]":{"opacity":0.5},
+            "has-data-[icon=inline-end]":{"gap":9}}},
+            "children":[{"kind":"icon","attrs":{"data-icon":"inline-end"}},
+                        {"kind":"text","text":"x"}]}"#);
+        let (tree, accounting) = resolved_tree(&n, &SurfaceEnv::default(),
+            &|_, _| NodeState::default());
+        assert_eq!(tree.style.gap, Some(9.0));
+        assert_eq!(tree.children[0].style.opacity, Some(0.5));
+        assert_eq!(tree.children[1].style.opacity, None);
+        let dropped: Vec<_> = accounting.iter()
+            .flat_map(|(_, _, d)| d.iter().map(|x| x.0.clone())).collect();
+        assert!(dropped.is_empty(), "{dropped:?}");
     }
 
     #[test]

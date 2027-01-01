@@ -385,6 +385,10 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
     }
     // extra/variants resolved canonically; dropped entries are reported
     // by losses_with accounting, remaining extra = dropped declarations.
+    if s.align_self.as_deref().map(|a| a != "auto").unwrap_or(false) {
+        out.push(Loss::new("rune", "layout/align-self", n,
+            "align-self emitted; Rune align-self builder not verified at pin".into()));
+    }
     if matches!(s.max_height, Some(Length::Px(_))) {
         out.push(Loss::new("rune", "layout/max-height", n,
             "max-height px emitted; no verified max_h builder at pin".into()));
