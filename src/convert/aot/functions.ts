@@ -295,8 +295,18 @@ export async function convertFunctions(
     ? join(outDir, "crates", "slop-rt", "src", "host")
     : join(outDir, "src", "__slop", "host");
   mkdirSync(hostDir, { recursive: true });
+  // Distinct sources can sanitize to one module name (../../package.json
+  // from many depths): merge symbols into one module or rustc E0428.
+  const hostByMod = new Map<string, { sources: string[]; symbols: Set<string> }>();
   for (const [source, symbols] of [...hostSymbols].sort()) {
     const modName = hostModuleName(source);
+    const e = hostByMod.get(modName) ?? { sources: [], symbols: new Set() };
+    e.sources.push(source);
+    for (const sym of symbols) e.symbols.add(sym);
+    hostByMod.set(modName, e);
+  }
+  for (const [modName, { sources, symbols }] of [...hostByMod].sort()) {
+    const source = sources.join("', '");
     hostModDecls.push(`pub mod ${sanitizeIdent(modName)};`);
     const fns = [...symbols].sort().map((sym) => {
       const id = sanitizeIdent(sym === "default" ? "__default" : sym);
