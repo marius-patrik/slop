@@ -25,6 +25,12 @@ export function structNameFor(comp: { name: string; module: string }): string {
 
 export type IconFactory = { glyph: string; factory: string };
 
+/** A tag that is an alias chain ending at a host package member:
+ *  const Select = SelectPrimitive.Root (from '@base-ui/react/select'). */
+export type HostComponentRef = {
+  source: string; imported: string; member: string;
+};
+
 export type ComponentResolver = {
   resolveTag(fromModule: Module, tag: string): ResolvedComponent | null;
   resolveExport(moduleId: string, exported: string): ResolvedComponent | null;
@@ -32,7 +38,9 @@ export type ComponentResolver = {
   reason(fromModule: Module, tag: string): string;
   /** Non-component shapes that still render semantically. */
   classifyTag(fromModule: Module, tag: string):
-    "icon-factory" | "dynamic" | null;
+    "icon-factory" | "dynamic" | "provider" | null;
+  /** Alias chain to a host package member, if the tag is one. */
+  hostComponent(fromModule: Module, tag: string): HostComponentRef | null;
   /** Animated-icon factory identity: canonical glyph + factory name. */
   iconFactory(fromModule: Module, tag: string): IconFactory | null;
 };
@@ -267,7 +275,7 @@ export function buildComponentResolver(
     let exported = root;
     if (imp?.resolved) {
       const binding = imp.bindings.find((b) => b.local === root)!;
-      exported = tag.includes(".")
+      exported = binding.imported === "*" && tag.includes(".")
         ? tag.split(".").slice(1).join(".") : binding.imported;
       init = findExportDecl(imp.resolved, exported, new Set())?.init;
     } else if (!imp) {
@@ -275,6 +283,14 @@ export function buildComponentResolver(
         if (st.k === "var") for (const d of st.decls)
           if (d.pattern.k === "name" && d.pattern.name === root)
             init = d.init;
+    }
+    // Object of factories: const Icons = { search: animatedIcon(...) }
+    // used as <Icons.search />.
+    if (init?.k === "object" && tag.includes(".")) {
+      const member = tag.split(".").slice(1).join(".");
+      for (const prop of init.props)
+        if (!("spread" in prop) && prop.key === member)
+          init = prop.value;
     }
     if (init?.k !== "call") return null;
     const callee = init.callee.k === "name" ? init.callee.name
@@ -285,16 +301,18 @@ export function buildComponentResolver(
     const lits = init.args.map((a: any) => a.expr)
       .filter((a: any) => a?.k === "lit" && typeof a.value === "string")
       .map((a: any) => a.value as string);
-    return { glyph: lits[0] ?? exported, factory: callee };
+    return { glyph: lits[0] ?? (tag.includes(".")
+      ? tag.split(".").pop()! : exported), factory: callee };
   }
 
   function classifyTag(fromModule: Module, tag: string):
-      "icon-factory" | "dynamic" | null {
+      "icon-factory" | "dynamic" | "provider" | null {
     if (iconFactory(fromModule, tag)) return "icon-factory";
     const root = tag.split(".")[0]!;
     const imp = fromModule.imports.find((i) =>
       i.bindings.some((b) => b.local === root && !b.typeOnly));
-    if (imp) return null; // host/resolved package, handled elsewhere
+    if (imp) return isFactoryProvider(fromModule, tag) ? "provider" : null;
+    if (isFactoryProvider(fromModule, tag)) return "provider";
     // Local variable holding a component value: const Icon = MAP[id],
     // <action.icon /> — dynamic dispatch, not a missing emission.
     if (tag.includes(".")) return "dynamic";
@@ -308,8 +326,100 @@ export function buildComponentResolver(
     return "dynamic";
   }
 
+  function hostComponent(fromModule: Module, tag: string):
+      HostComponentRef | null {
+    // Follow local aliases: const X = Y, const X = Y.Member,
+    // const X = memo(Y) until an imported host binding is reached.
+    const follow = (moduleId: string, local: string,
+        memberSuffix: string, seen: Set<string>): HostComponentRef | null => {
+      const key = `${moduleId}#${local}`;
+      if (seen.has(key)) return null;
+      seen.add(key);
+      const mod = modulesById.get(moduleId);
+      if (!mod) return null;
+      for (const imp of mod.imports) for (const b of imp.bindings) {
+        if (b.local !== local || b.typeOnly) continue;
+        if (imp.resolved) {
+          // Alias into another local module: follow its export decl.
+          const decl = findExportDecl(imp.resolved, b.imported, new Set());
+          if (decl?.init)
+            return followInit(decl.module, decl.init, memberSuffix, seen);
+          return null;
+        }
+        const member = memberSuffix
+          ? (b.imported === "default" || b.imported === "*"
+            ? memberSuffix : `${b.imported}.${memberSuffix}`)
+          : b.imported;
+        return { source: imp.source, imported: member,
+          member: member.split(".").pop()! };
+      }
+      for (const st of mod.body) {
+        if (st.k !== "var") continue;
+        for (const d of st.decls)
+          if (d.pattern.k === "name" && d.pattern.name === local && d.init)
+            return followInit(moduleId, d.init, memberSuffix, seen);
+      }
+      return null;
+    };
+    const followInit = (moduleId: string, init: any,
+        memberSuffix: string, seen: Set<string>): HostComponentRef | null => {
+      if (!init || typeof init !== "object") return null;
+      if (init.k === "name")
+        return follow(moduleId, init.name, memberSuffix, seen);
+      if (init.k === "member" && init.object?.k === "name")
+        return follow(moduleId, init.object.name,
+          memberSuffix ? `${init.name}.${memberSuffix}` : init.name, seen);
+      if (init.k === "call")
+        for (const a of init.args) {
+          const hit = followInit(moduleId, a.expr, memberSuffix, seen);
+          if (hit) return hit;
+        }
+      return null;
+    };
+    const dot = tag.indexOf(".");
+    const root = dot > 0 ? tag.slice(0, dot) : tag;
+    const suffix = dot > 0 ? tag.slice(dot + 1) : "";
+    return follow(fromModule.id, root, suffix, new Set());
+  }
+
+  function isFactoryProvider(fromModule: Module, tag: string): boolean {
+    // const { TRPCProvider } = createTRPCContext() and friends: a
+    // destructured factory result named *Provider is a context
+    // provider (renders children, value in props).
+    if (!/(^|\.)[A-Z][\w]*Provider$/.test(tag) || tag.includes("."))
+      return false;
+    const checkDecls = (mod: Module | undefined, local: string) => {
+      for (const st of mod?.body ?? []) {
+        if (st.k !== "var") continue;
+        for (const d of st.decls) {
+          if (d.pattern.k === "object" && d.init?.k === "call")
+            for (const prop of d.pattern.props)
+              if (!("spread" in prop) && prop.value.k === "name"
+                  && prop.value.name === local)
+                return true;
+          if (d.pattern.k === "name" && d.pattern.name === local
+              && d.init?.k === "call")
+            return true;
+        }
+      }
+      return false;
+    };
+    if (checkDecls(fromModule, tag)) return true;
+    const imp = fromModule.imports.find((i) =>
+      i.bindings.some((b) => b.local === tag && !b.typeOnly));
+    if (imp?.resolved) {
+      const binding = imp.bindings.find((b) => b.local === tag)!;
+      const decl = findExportDecl(imp.resolved, binding.imported, new Set());
+      if (decl) return checkDecls(modulesById.get(decl.module), decl.local);
+      // Star re-export chain: search target module body directly.
+      return checkDecls(modulesById.get(imp.resolved), binding.imported);
+    }
+    return false;
+  }
+
   return {
     resolveTag,
+    hostComponent,
     classifyTag,
     iconFactory,
     resolveExport: (moduleId, exported) =>

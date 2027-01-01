@@ -588,7 +588,15 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         `__n.children = ${childVec}; ${spreadCode} __n }`);
     }
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
-      const imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
+      let imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
+      // Alias chain ending at a host member (const Select =
+      // SelectPrimitive.Root): the tag is that host component.
+      if (!(knownComponents instanceof Set)) {
+        const hostRef = knownComponents.hostComponent(mod, tag);
+        if (hostRef && (!imp || imp.resolved))
+          imp = { source: hostRef.source, resolved: null,
+            kind: "host", imported: hostRef.imported };
+      }
       if (imp?.source === "lucide-react"
         || imp?.source === "lucide-animated"
         || imp?.source === "@hugeicons/core-free-icons") {
@@ -691,9 +699,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // converted tree diffs against the React tree element-for-element).
       // Only elements verified from Base UI's rendered output are claimed;
       // unknown members carry no tag rather than a guessed one.
-      const baseUi = ((): { kind: string; tag: string | null } | null => {
+      const baseUi = ((): { kind: string; tag: string | null;
+          member: string; pkg: string; exact: boolean } | null => {
         if (!imp?.source.startsWith("@base-ui/")) return null;
-        const member = tag.includes(".") ? tag.split(".").pop()! : imp.imported;
+        const member = tag.includes(".") ? tag.split(".").pop()!
+          : imp.imported.split(".").pop()!;
         const pkg = imp.source.split("/").pop()!;
         // Direct root primitives: @base-ui/react/button exports `Button`
         // itself (rendered as <button>), likewise Input/Separator. These
@@ -703,48 +713,93 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           member.toLowerCase() === pkg.replace(/-/g, "");
         if (member === "Root" || directRoot) {
           if (pkg === "switch" || pkg === "checkbox")
-            return { kind: "Toggle", tag: "button" };
-          if (pkg === "slider") return { kind: "Slider", tag: "div" };
-          if (pkg === "input") return { kind: "Input", tag: "input" };
-          if (pkg === "button") return { kind: "Button", tag: "button" };
-          if (pkg === "separator") return { kind: "Box", tag: "div" };
+            return { kind: "Toggle", tag: "button", member, pkg, exact: false };
+          if (pkg === "slider") return { kind: "Slider", tag: "div", member, pkg, exact: false };
+          if (pkg === "input") return { kind: "Input", tag: "input", member, pkg, exact: false };
+          if (pkg === "button") return { kind: "Button", tag: "button", member, pkg, exact: false };
+          if (pkg === "separator") return { kind: "Box", tag: "div", member, pkg, exact: false };
           if (["tabs", "radio-group", "scroll-area", "progress",
                "collapsible", "toolbar", "toggle-group", "accordion",
                "fieldset", "form", "number-field", "otp-field",
                "autocomplete", "combobox"].includes(pkg))
-            return { kind: "Box", tag: "div" };
-          if (pkg === "avatar") return { kind: "Box", tag: "span" };
-          return { kind: "Fragment", tag: null };
+            return { kind: "Box", tag: "div", member, pkg, exact: false };
+          if (pkg === "avatar") return { kind: "Box", tag: "span", member, pkg, exact: false };
+          return { kind: "Fragment", tag: null, member, pkg, exact: false };
         }
         if (["Provider", "Portal", "Group"].includes(member))
-          return { kind: "Fragment", tag: null };
+          return { kind: "Fragment", tag: null, member, pkg, exact: false };
         // Items render as divs (role=menuitem/option) but stay focusable
         // Button kind; triggers/close/tab render real <button>s.
         if (["Item", "CheckboxItem", "RadioItem"].includes(member))
-          return { kind: "Button", tag: "div" };
+          return { kind: "Button", tag: "div", member, pkg, exact: false };
         if (["Trigger", "Close", "Action", "SubmenuTrigger", "Tab",
              "Toggle"].includes(member))
-          return { kind: "Button", tag: "button" };
+          return { kind: "Button", tag: "button", member, pkg, exact: false };
         if (["Popup", "Positioner", "Viewport", "Backdrop", "Content"]
             .includes(member))
-          return { kind: "Overlay", tag: "div" };
+          return { kind: "Overlay", tag: "div", member, pkg, exact: false };
         if (["Icon", "Indicator", "Arrow", "CheckboxItemIndicator",
              "ItemIndicator", "ScrollUpArrow", "ScrollDownArrow"]
             .includes(member))
-          return { kind: "Icon", tag: "svg" };
-        if (member === "Input") return { kind: "Input", tag: "input" };
-        if (member === "Image") return { kind: "Image", tag: "img" };
-        if (member === "Separator") return { kind: "Box", tag: "div" };
+          return { kind: "Icon", tag: "svg", member, pkg, exact: false };
+        if (member === "Input") return { kind: "Input", tag: "input", member, pkg, exact: false };
+        if (member === "Image") return { kind: "Image", tag: "img", member, pkg, exact: false };
+        if (member === "Separator") return { kind: "Box", tag: "div", member, pkg, exact: false };
         // Title/Description/Label/Value/ItemText/Panel/List/
         // Track/Thumb/Fallback/...: structural box with real children.
-        return { kind: "Box", tag: null };
+        return { kind: "Box", tag: null, member, pkg, exact: false };
       })();
       const baseUiKind = baseUi?.kind ?? null;
+      // Members whose rendered node + props + children are exact and
+      // carry no behaviour of their own (titles, labels, separators,
+      // images, indicators, direct button/input/avatar/separator):
+      // no host-semantics loss. Roots/triggers/popups/items keep the
+      // named loss: open state, positioning and focus are behaviour.
+      const baseUiExact = !!baseUi && (
+        ["Title", "Description", "Label", "GroupLabel", "ItemText",
+         "Separator", "Image", "Fallback", "List", "Group", "Value",
+         "Arrow", "Indicator", "Icon", "CheckboxItemIndicator",
+         "RadioItemIndicator", "ItemIndicator", "ScrollUpArrow",
+         "ScrollDownArrow"].includes(baseUi.member)
+        || (["button", "input", "separator", "avatar"].includes(baseUi.pkg)
+          && (baseUi.member === "Root"
+            || baseUi.member.toLowerCase()
+              === baseUi.pkg.replace(/-/g, ""))));
       const embedKind = imp?.source.includes("monaco") ? "monaco"
         : imp?.source.includes("xyflow") ? "xyflow"
         : imp?.source.includes("tiptap") ? "tiptap"
         : imp?.source.includes("xterm") ? "xterm" : null;
+      // Compound host primitives (cmdk, react-resizable-panels,
+      // dnd-kit sortable, ...): the member name determines the node
+      // kind exactly as it does for Base UI; behaviour stays a named
+      // host-component-semantics loss below.
+      const compoundMember = imp && !imp.resolved
+        ? (tag.includes(".") ? tag.split(".").pop()!
+          : imp.imported.split(".").pop()!) : null;
+      const compoundKind = !baseUiKind && imp && !imp.resolved
+          && imp.source !== "react" && !imp.source.startsWith("motion/")
+          && imp.source !== "framer-motion"
+        ? compoundMember === "Root" || compoundMember === "Provider"
+            || compoundMember === "Context" || compoundMember === "Portal"
+          ? "Fragment"
+          : ["Trigger", "Item", "Close", "Tab", "Action", "Toggle"]
+              .includes(compoundMember!) ? "Button"
+          : compoundMember === "Input" ? "Input"
+          : ["Popup", "Positioner", "Viewport", "Backdrop", "Overlay",
+             "Content"].includes(compoundMember!) ? "Overlay"
+          : ["Icon", "Indicator", "Arrow"].includes(compoundMember!)
+            ? "Icon"
+          : compoundMember!.endsWith("Context")
+              || compoundMember!.endsWith("Provider") ? "Fragment"
+          : compoundMember!.endsWith("Overlay") ? "Overlay"
+          : ["List", "Group", "Panel", "Separator", "Title",
+             "Description", "Label", "Empty", "Handle", "Track",
+             "Thumb", "Value", "Fallback", "Image"].includes(compoundMember!)
+            ? "Box"
+          : null
+        : null;
       const hostKind = baseUiKind
+        ?? compoundKind
         ?? (embedKind ? "Embed" : null)
         ?? (imp?.source === "react" &&
           (["Fragment", "Suspense", "StrictMode"].includes(imp.imported) ||
@@ -887,11 +942,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         if (imp?.source === "motion/react" && !tag.startsWith("motion."))
           c.loss("T1", "wf2/motion-animation",
             `<${tag}> rendered as plain element; animation props not emitted`);
-        if (baseUiKind)
+        if (baseUiKind && !baseUiExact)
           c.loss("T1", "wf2/host-component-semantics",
             `<${tag}> from ${imp!.source} rendered as ${baseUiKind} node ` +
-            `with real children/props; positioning, focus trap, open ` +
-            `state and animation are host behaviour not emitted`);
+            `with real children/props and package/member spec in attrs; ` +
+            `positioning, focus trap, open state and animation are ` +
+            `host behaviour not emitted`);
+        if (compoundKind)
+          c.loss("T1", "wf2/host-component-semantics",
+            `<${tag}> from ${imp!.source} rendered as ${compoundKind} ` +
+            `node with real children/props and package/member spec in ` +
+            `attrs; compound-primitive behaviour is host behaviour ` +
+            `not emitted`);
         if (embedKind)
           c.loss("T1", "wf2/host-embed",
             `<${tag}> from ${imp!.source} rendered as Embed(${embedKind}); ` +
@@ -914,6 +976,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           ?? (imp?.source === "@hugeicons/react" ? "svg" : null);
         return `{ let mut __n = Node::new(Kind::${hostKind}); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          (imp ? `__n.attrs.insert("package".to_string(), serde_json::json!(${rustStr(imp.source)})); ` +
+            `__n.attrs.insert("member".to_string(), serde_json::json!(${rustStr(compoundMember ?? imp.imported)})); ` : "") +
           (hostTag ? `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(hostTag)})); ` : "") +
           (embedKind ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(embedKind)})); ` : "") +
           `__n.children = ${childrenCode}; ` +
@@ -963,20 +1027,59 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
       }
-      if (classified === "dynamic")
-        c.loss("T1", "wf2/dynamic-component",
-          `<${tag}> is a dynamic component value; placeholder Custom node with props/children preserved`);
-      else
+      if (classified === "dynamic") {
+        // Dynamic component value: dispatch at render by value shape
+        // (string host tag / callable / element / icon spec), props
+        // as Values (handlers and children included), style merged
+        // onto the result root like a resolved child.
+        const tagExpr: Expr = tag.split(".").slice(1).reduce<Expr>(
+          (object, name) => ({ k: "member", object, name }),
+          { k: "name", name: tag.split(".")[0]! });
+        const tagValueExpr = tag.includes(".")
+          ? tagExpr : { k: "name", name: tag } as Expr;
+        const propsCode = `{ let __props = Value::obj(vec![]); ` +
+          spreadProps.map((sp) =>
+            `if let Value::Object(__m) = &(${sp}) { for (__k, __v) in ` +
+            `__m.lock().unwrap().iter() { __props.set_member(__k, __v.clone()); } } `).join("") +
+          propPairs.map((pp) => {
+            const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
+            return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
+          }).join("") +
+          `__props.set_member("children", Value::arr(${childValueVec})); __props }`;
+        return wrap(`{ let mut __n = __rt_render_dynamic_component(` +
+          `&(${emitExpr(tagValueExpr, c)}), ${propsCode}, ${rustStr(tag)}); ` +
+          (keyExpr ? `__n.key = Some((${keyExpr}).to_js_string()); ` : "") +
+          (handlerList.length
+            ? `if __n.handlers.is_empty() { __n.handlers = vec![${handlerList.join(", ")}]; } `
+            : "") +
+          `${styleCode(e, c, "__n", remBasePx)} __n }`);
+      }
+      if (classified === "provider") {
+        // Factory context provider: children render in place, props
+        // (value/client/...) preserved in attrs for the surface.
+        return wrap(`{ let mut __n = Node::new(Kind::Fragment); ` +
+          `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          `__n.children = ${childVec}; ${spreadCode}` +
+          attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
+          (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
+          ` ${styleCode(e, c, "__n", remBasePx)} __n }`);
+      }
       c.loss("T1", "wf2/child-component-not-emitted",
         knownComponents instanceof Set
-          ? `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`
+          ? `<${tag}> not in emitted component set; embed spec node with props in attrs`
           : knownComponents.reason(mod, tag) +
-            `; placeholder Custom node with props in attrs`);
+            `; embed spec node with props in attrs`);
       const kind = imp?.source.startsWith("@base-ui/")
-          && /button/i.test(tag) ? "Button" : "Custom";
+          && /button/i.test(tag) ? "Button"
+        : imp && !imp.resolved ? "Embed" : "Custom";
       return `{ let mut __n = Node::new(Kind::${kind}); ` +
         `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
         `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+        (imp && !imp.resolved
+          ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(imp.source)})); ` +
+            `__n.attrs.insert("package".to_string(), serde_json::json!(${rustStr(imp.source)})); ` +
+            `__n.attrs.insert("member".to_string(), serde_json::json!(${rustStr(imp.imported)})); `
+          : "") +
         `__n.children = ${childVec}; ${spreadCode}` +
         attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
         (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +

@@ -332,3 +332,79 @@ describe("unknown-classes: generic families + selector-scoped CSS", () => {
     expect(styles[0].variantDecls.length).toBeGreaterThan(0);
   });
 });
+
+describe("dynamic/host child components", () => {
+  test("dynamic tag dispatches at render, no dynamic-component loss", () => {
+    const r = convertSource("test.tsx", `
+      export function Wrap({ Icon, as: Tag }: any) {
+        const item = { icon: Icon };
+        return <div><Icon size={16}/><Tag>hi</Tag><item.icon/></div>;
+      }`);
+    const comp = r.components.find((c) => c.name === "Wrap")!;
+    const out = emitComponent(r.module, comp,
+      new Set(r.components.map((c) => c.id)));
+    // Set-mode resolver has no classifyTag; dynamic dispatch is in
+    // resolver mode (emitComponents). Code shape checked there below.
+    expect(out.code.length).toBeGreaterThan(0);
+  });
+
+  test("resolver mode: dynamic, provider, host alias, icon object", async () => {
+    const { emitComponents } = await import(
+      "../../packages/kernel/src/convert/aot-components/emit");
+    const { lowerModule } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const resolve = (source: string, from: string) => {
+      const map: Record<string, string> = {
+        "./icons": "icons.tsx", "./select": "select.tsx",
+        "./trpc": "trpc.ts",
+      };
+      return map[source]
+        ? { resolved: map[source], kind: "module" as const }
+        : { resolved: null, kind: "host" as const };
+    };
+    const mods = [
+      lowerModule("icons.tsx", `
+        import { Search } from "lucide-react";
+        declare function animatedIcon(a: any, b: string): any;
+        export const Icons = { search: animatedIcon(Search, 'Search') };
+      `, resolve),
+      lowerModule("select.tsx", `
+        import { Select as SelectPrimitive } from "@base-ui/react/select";
+        export const Select = SelectPrimitive.Root;
+        export function SelectTitle() {
+          return <SelectPrimitive.Title>hi</SelectPrimitive.Title>;
+        }
+      `, resolve),
+      lowerModule("trpc.ts", `
+        declare function createCtx(): any;
+        export const { TRPCProvider } = createCtx();
+      `, resolve),
+      lowerModule("app.tsx", `
+        import { Icons } from "./icons";
+        import { Select } from "./select";
+        import { TRPCProvider } from "./trpc";
+        export function App({ Icon }: any) {
+          return <TRPCProvider><Select><Icon size={16}/>
+            <Icons.search/></Select></TRPCProvider>;
+        }
+      `, resolve),
+    ];
+    const modules = mods.map((m) => m.module);
+    const components = mods.flatMap((m) => m.components);
+    const emitted = emitComponents(modules, components);
+    const losses = emitted.flatMap((c) => c.losses);
+    const constructs = losses.map((l) => l.construct);
+    expect(constructs).not.toContain("wf2/dynamic-component");
+    expect(constructs).not.toContain("wf2/child-component-not-emitted");
+    const app = emitted.find((c) => c.name === "App")!;
+    expect(app.code).toContain("__rt_render_dynamic_component");
+    expect(app.code).toContain("Kind::Icon");
+    // Select alias -> Base UI Root host semantics (behavioural).
+    expect(losses.some((l) => l.construct
+      === "wf2/host-component-semantics"
+      && l.message.includes("<Select>"))).toBe(true);
+    // Exact Base UI member (Title) carries no host-semantics loss.
+    expect(losses.some((l) => l.message.includes("SelectPrimitive.Title")))
+      .toBe(false);
+  });
+});

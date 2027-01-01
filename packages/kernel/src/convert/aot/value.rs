@@ -2688,6 +2688,149 @@ pub fn __rt_materialize(mut n: Node) -> Node {
 fn take_lazy_element(id: u64) -> Option<Box<dyn FnOnce() -> Node>> {
     LAZY_ELEMENTS.with(|m| m.borrow_mut().remove(&id))
 }
+
+/// Dynamic component dispatch: `<Icon {...props}/>` where Icon is a
+/// component value (prop, local alias, member of a data object).
+/// React semantics by value shape: a string is a host element, a
+/// callable is invoked with props and its result rendered, an
+/// element object renders its type, memo/forwardRef/lazy wrappers
+/// have already unwrapped to callables in the host registry, and a
+/// nullish value renders nothing. An invalid type keeps a Custom
+/// node carrying the props (React would throw; the tree stays
+/// inspectable instead of taking down the whole render).
+pub fn __rt_render_dynamic_component(component: &Value, props: Value,
+                                     tag: &str) -> Node {
+    fn kind_for(tag: &str) -> Kind {
+        match tag {
+            "button" => Kind::Button,
+            "input" | "textarea" => Kind::Input,
+            "select" => Kind::Select,
+            "img" => Kind::Image,
+            "svg" => Kind::Icon,
+            "ul" | "ol" => Kind::List,
+            "table" => Kind::Table,
+            "dialog" => Kind::Overlay,
+            _ => Kind::Box,
+        }
+    }
+    fn children_of(props: &Value) -> Vec<Node> {
+        match props.get("children") {
+            Value::Array(a) => a.lock().unwrap().iter()
+                .map(|v| v.to_node_shallow()).collect(),
+            Value::Undefined => vec![],
+            other => vec![other.to_node_shallow()],
+        }
+    }
+    fn result_node(v: &Value, tag: &str, depth: usize) -> Node {
+        if depth > 32 { return Node::new(Kind::Fragment); }
+        match v {
+            Value::Node(n) => (**n).clone(),
+            Value::Null | Value::Undefined | Value::Bool(_) =>
+                Node::new(Kind::Fragment),
+            Value::Str(s) => Node::text(s.clone()),
+            Value::Num(n) => Node::text(fmt_num(*n)),
+            Value::Array(a) => {
+                let mut frag = Node::new(Kind::Fragment);
+                frag.children = a.lock().unwrap().iter()
+                    .map(|x| result_node(x, tag, depth + 1)).collect();
+                frag
+            }
+            Value::Object(_) if v.get("__element").truthy() => {
+                if v.get("kind").to_string_js() == "icon"
+                    || !matches!(v.get("icon"), Value::Undefined)
+                        && !matches!(v.get("viewBox"), Value::Undefined) {
+                    let mut n = Node::new(Kind::Icon);
+                    for k in ["icon", "name", "viewBox", "paths"] {
+                        let val = v.get(k);
+                        if !matches!(val, Value::Undefined) {
+                            n.attrs.insert(k.to_string(), val.to_json());
+                        }
+                    }
+                    return n;
+                }
+                let ty = v.get("type");
+                let props = v.get("props");
+                if matches!(ty, Value::Undefined) {
+                    // Element-shaped spec without a type (motion/icon
+                    // specs): carry it on a Custom node.
+                    let mut n = Node::new(Kind::Custom);
+                    n.attrs.insert("component".to_string(),
+                        serde_json::json!(tag));
+                    n.attrs.insert("element".to_string(), v.to_json());
+                    if let Value::Object(pairs) = &props {
+                        for (k, val) in pairs.lock().unwrap().iter() {
+                            if k != "children" {
+                                n.attrs.insert(k.clone(), val.to_json());
+                            }
+                        }
+                    }
+                    n.children = children_of(&props);
+                    return n;
+                }
+                render(&ty, props, tag, depth + 1)
+            }
+            other => other.to_node_shallow(),
+        }
+    }
+    fn render(component: &Value, props: Value, tag: &str,
+              depth: usize) -> Node {
+        if depth > 32 { return Node::new(Kind::Fragment); }
+        match component {
+            Value::Null | Value::Undefined | Value::Bool(_) =>
+                Node::new(Kind::Fragment),
+            Value::Str(host_tag) => {
+                if host_tag == "Fragment" || host_tag.is_empty() {
+                    let mut n = Node::new(Kind::Fragment);
+                    n.children = children_of(&props);
+                    return n;
+                }
+                let mut n = Node::new(kind_for(host_tag));
+                n.attrs.insert("tag".to_string(),
+                    serde_json::json!(host_tag));
+                n.attrs.insert("component".to_string(),
+                    serde_json::json!(tag));
+                if let Value::Object(pairs) = &props {
+                    for (k, v) in pairs.lock().unwrap().iter() {
+                        if k != "children" && k != "key" {
+                            n.attrs.insert(k.clone(), v.to_json());
+                        }
+                    }
+                }
+                n.children = children_of(&props);
+                n
+            }
+            Value::Node(n) => (**n).clone(),
+            Value::Object(_) if component.get("__element").truthy() =>
+                result_node(component, tag, depth + 1),
+            Value::Object(_)
+                if !matches!(component.get("default"),
+                             Value::Undefined)
+                    && component.get("default").is_callable() =>
+                render(&component.get("default"), props, tag, depth + 1),
+            _ if component.is_callable() => {
+                let result = component.call(&[props]);
+                result_node(&result, tag, depth + 1)
+            }
+            _ => {
+                let mut n = Node::new(Kind::Custom);
+                n.attrs.insert("component".to_string(),
+                    serde_json::json!(tag));
+                n.attrs.insert("name".to_string(),
+                    serde_json::json!(tag));
+                if let Value::Object(pairs) = &props {
+                    for (k, v) in pairs.lock().unwrap().iter() {
+                        if k != "children" {
+                            n.attrs.insert(k.clone(), v.to_json());
+                        }
+                    }
+                }
+                n.children = children_of(&props);
+                n
+            }
+        }
+    }
+    render(component, props, tag, 0)
+}
 /// useState initial value: a function argument is an initializer.
 pub fn __rt_state_init(v: Value) -> Value {
     if v.is_func() { v.call(&[]) } else { v }
