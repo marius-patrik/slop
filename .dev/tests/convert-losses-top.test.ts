@@ -281,3 +281,54 @@ fn main() {
     expect(run).toContain("style runtime ok");
   }, 320_000);
 });
+
+describe("unknown-classes: generic families + selector-scoped CSS", () => {
+  test("tailwind v4 families and markers resolve", async () => {
+    const { resolveUtilityClass } = await import(
+      "../../packages/kernel/src/convert/frontend/tailwind-extra");
+    for (const cls of ["space-y-(--gap)", "bg-overlay", "text-relative-sm",
+      "nodrag", "nopan", "dark", "backdrop-saturate-(--sat)",
+      "flex-wrap-reverse", "snap-x", "snap-mandatory", "-inset-y-[2px]",
+      "rounded-s-[13px]", "transform-none", "inset-y-[5px]",
+      "object-left-bottom", "animate-ping", "filter-none", "invisible",
+      "text-shadow-[0_1px_0_red]", "transform-gpu", "contain-layout",
+      "bg-linear-to-r", "animate-wiggle", "float-left"])
+      expect(resolveUtilityClass(cls), cls).toBeDefined();
+    expect(resolveUtilityClass("space-y-(--gap)")).toEqual([
+      { property: "child-margin-block-start", value: "var(--gap)" }]);
+  });
+
+  test("selector-scoped app classes are known with selector decls", async () => {
+    const { parseCss, resolveUnknownClasses } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const { classes } = parseCss(
+      "@media (hover:hover){.row:hover .meta{opacity:0}}" +
+      "[data-x] .sweep{animation:x 1s}" +
+      "@utility tab-plus{padding:1px}" +
+      ".card{color:blue;&:hover{color:green}}");
+    expect(classes["meta"]!.variantDecls[0]!.variant)
+      .toContain("selector:.row:hover .meta");
+    expect(classes["sweep"]!.variantDecls.length).toBe(1);
+    expect(classes["tab-plus"]!.decls.length).toBe(1);
+    expect(classes["card"]!.variantDecls[0]!.variant).toBe("hover");
+
+    // Cross-module: class defined in one module's style string,
+    // used in another, resolves in the second pass.
+    const a = convertSource("a.tsx",
+      "const css = `.row:hover .meta{opacity:0}`;" +
+      "export function A(){ return <div className=\"meta\"/>; }");
+    const b = convertSource("b.tsx",
+      "export function B(){ return <div className=\"meta mystery\"/>; }");
+    resolveUnknownClasses([a.module, b.module]);
+    const styles: any[] = [];
+    const walk = (x: any) => {
+      if (!x || typeof x !== "object") return;
+      if (Array.isArray(x)) return x.forEach(walk);
+      if (x.k === "jsx" && x.style) styles.push(x.style);
+      Object.values(x).forEach(walk);
+    };
+    walk(b.module.body);
+    expect(styles[0].unknownClasses).toEqual(["mystery"]);
+    expect(styles[0].variantDecls.length).toBeGreaterThan(0);
+  });
+});

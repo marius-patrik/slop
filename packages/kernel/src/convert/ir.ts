@@ -210,6 +210,9 @@ export type Module = {
   /** CSS custom properties defined in this module (style strings) or
    *  the app CSS, for var() resolution at style emission. */
   cssVars?: Record<string, string>;
+  /** classes defined in this module's style strings (parseCss) */
+  cssClasses?: Record<string,
+    { decls: StyleDecl[]; variantDecls: VariantStyleDecl[] }>;
   /** module-unique const string bindings (className building blocks) */
   constStrings?: Record<string, string>;
 };
