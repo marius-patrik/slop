@@ -597,11 +597,128 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           ? "Fragment"
         : imp?.source === "motion/react" && tag.startsWith("motion.")
           ? (KIND_MAP[tag.slice(7)] ?? "Box") : null);
+      // motion/react animation props: static initial/animate/transition
+      // objects become a canonical enter-animation spec + rest style
+      // (surface-node motion.rs animates it). Dynamic values, springs,
+      // gestures, layout and exit-on-unmount stay named losses.
+      const motionCode = ((): string => {
+        if (imp?.source !== "motion/react" || !tag.startsWith("motion."))
+          return "";
+        const prop = (name: string) => {
+          const a = e.attrs.find((x) => "name" in x && x.name === name);
+          return a && "value" in a && a.value !== true ? a.value : null;
+        };
+        const num = (x: Expr | undefined): number | null =>
+          x?.k === "lit" && typeof x.value === "number" ? x.value
+          : x?.k === "unary" && x.op === "-" ? (() => {
+              const n = num(x.expr); return n === null ? null : -n; })()
+          : null;
+        const obj = (x: Expr | null): Map<string, Expr> | null => {
+          if (x?.k !== "object") return null;
+          const m = new Map<string, Expr>();
+          for (const p of x.props) {
+            if ("spread" in p || p.computed) return null;
+            m.set(p.key, p.value);
+          }
+          return m;
+        };
+        const reasons: string[] = [];
+        const initialE = prop("initial"), animateE = prop("animate");
+        const exitE = prop("exit"), transitionE = prop("transition");
+        for (const g of ["whileHover", "whileTap", "whileFocus",
+                         "whileInView", "layout", "layoutId", "drag"])
+          if (prop(g)) reasons.push(`${g} gesture/layout not emitted`);
+        if (exitE) reasons.push(
+          "exit animation needs AnimatePresence unmount lifecycle, not emitted");
+        const animate = obj(animateE);
+        if (animateE && !animate)
+          reasons.push("dynamic animate target not emitted");
+        const initialFalse = initialE?.k === "lit" && initialE.value === false;
+        const initial = initialFalse ? null : obj(initialE);
+        if (initialE && !initialFalse && !initial)
+          reasons.push("dynamic initial state not emitted");
+        // Transition: static object only.
+        let durationMs = 300, delayMs = 0, easing = "ease-out";
+        const tr = obj(transitionE);
+        if (transitionE && !tr)
+          reasons.push("dynamic transition (identifier/expression) approximated as 300ms ease-out");
+        if (tr) {
+          const dur = num(tr.get("duration"));
+          if (dur !== null) durationMs = dur * 1000;
+          const del = num(tr.get("delay"));
+          if (del !== null) delayMs = del * 1000;
+          const ease = tr.get("ease");
+          if (ease?.k === "lit" && typeof ease.value === "string")
+            easing = ease.value;
+          else if (ease?.k === "array") {
+            const ns = ease.items.map((i) => i && !i.spread ? num(i.expr) : null);
+            if (ns.length === 4 && ns.every((n) => n !== null))
+              easing = `cubic-bezier(${ns.join(",")})`;
+          }
+          const type = tr.get("type");
+          if (type?.k === "lit" && type.value === "spring") {
+            easing = "cubic-bezier(0.34,1.56,0.64,1)";
+            if (dur === null) durationMs = 300;
+            reasons.push("spring physics approximated as spring cubic-bezier");
+          }
+        }
+        const KEYS = ["opacity", "x", "y", "scale", "rotate"];
+        const vals = (m: Map<string, Expr> | null) => {
+          const out: Record<string, number> = {};
+          if (!m) return out;
+          for (const [k, v] of m) {
+            if (!KEYS.includes(k)) {
+              reasons.push(`animate.${k} not in canonical motion keys`);
+              continue;
+            }
+            const n = num(v);
+            if (n === null) reasons.push(`dynamic animate.${k} not emitted`);
+            else out[k] = n;
+          }
+          return out;
+        };
+        const rest = vals(animate), from = vals(initial);
+        const code: string[] = [];
+        // Rest style from animate target.
+        if (rest.opacity !== undefined)
+          code.push(`__n.style.opacity = Some(${rest.opacity});`);
+        const tf: string[] = [];
+        if (rest.x || rest.y)
+          tf.push(`translate(${rest.x ?? 0}px, ${rest.y ?? 0}px)`);
+        if (rest.scale !== undefined && rest.scale !== 1)
+          tf.push(`scale(${rest.scale})`);
+        if (rest.rotate) tf.push(`rotate(${rest.rotate}deg)`);
+        if (tf.length)
+          code.push(`__n.style.transform = Some(${rustStr(tf.join(" "))}.to_string());`);
+        // Enter animation from initial -> animate.
+        if (initial && Object.keys(from).length) {
+          const enter: Record<string, string> = {};
+          if (from.opacity !== undefined)
+            enter["--tw-enter-opacity"] =
+              String(from.opacity / (rest.opacity || 1));
+          if (from.x !== undefined || from.y !== undefined) {
+            enter["--tw-enter-translate-x"] = `${(from.x ?? 0) - (rest.x ?? 0)}px`;
+            enter["--tw-enter-translate-y"] = `${(from.y ?? 0) - (rest.y ?? 0)}px`;
+          }
+          if (from.scale !== undefined)
+            enter["--tw-enter-scale"] = String(from.scale / (rest.scale || 1));
+          if (from.rotate !== undefined)
+            enter["--tw-enter-rotate"] = String(from.rotate - (rest.rotate ?? 0));
+          for (const [k, v] of Object.entries(enter))
+            code.push(`__n.style.extra.insert(${rustStr(k)}.to_string(), ${rustStr(v)}.to_string());`);
+          code.push(`__n.style.animation = Some(${rustStr(
+            `enter ${durationMs}ms ${easing} ${delayMs}ms`)}.to_string());`);
+        }
+        if (reasons.length)
+          c.loss("T1", "wf2/motion-animation",
+            `<${tag}> motion props partially emitted: ${[...new Set(reasons)].join("; ")}`);
+        return code.join(" ");
+      })();
       if (hostKind) {
         if (imp?.imported === "Suspense" || tag === "React.Suspense")
           c.loss("T1", "wf2/suspense-fallback",
             "Suspense children rendered; fallback prop not emitted");
-        if (imp?.source === "motion/react")
+        if (imp?.source === "motion/react" && !tag.startsWith("motion."))
           c.loss("T1", "wf2/motion-animation",
             `<${tag}> rendered as plain element; animation props not emitted`);
         if (baseUiKind)
@@ -624,7 +741,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `__n.children = ${childVec}; ${spreadCode}` +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-          ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
+          ` ${styleCode(e, c, "__n", remBasePx)} ${motionCode} __n }`;
       }
       const classified = knownComponents instanceof Set ? null
         : knownComponents.classifyTag(mod, tag);

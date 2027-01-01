@@ -182,6 +182,33 @@ describe("child component resolution", () => {
     expect(code).not.toContain("Kind::Custom");
   });
 
+  test("motion/react static props emit enter spec, dynamic named", () => {
+    const { modules, components } = project({
+      "app/m.tsx": `
+        import { motion } from "motion/react";
+        export function M({ open }: { open: boolean }) {
+          return <div>
+            <motion.div initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }} />
+            <motion.span initial={false}
+              animate={{ rotate: open ? 0 : -5 }} transition={spring} />
+          </div>;
+        }`,
+    }, {});
+    const emitted = emitComponents(modules, components);
+    const code = emitted.map((c) => c.code).join("\n");
+    expect(code).toContain("enter 180ms cubic-bezier(0.22,1,0.36,1) 0ms");
+    expect(code).toContain("--tw-enter-opacity");
+    expect(code).toContain("--tw-enter-translate-y");
+    expect(code).toContain('"tag".to_string(), serde_json::json!("div")');
+    const losses = emitted.flatMap((c) => c.losses)
+      .filter((l) => l.construct === "wf2/motion-animation");
+    // Only the dynamic span loses; the static div is fully emitted.
+    expect(losses.length).toBe(1);
+    expect(losses[0]!.message).toContain("dynamic animate.rotate");
+  });
+
   test("resolver: export * does not re-export default", () => {
     const { modules, components } = project({
       "app/barrel.tsx": `export * from "./deep";`,
