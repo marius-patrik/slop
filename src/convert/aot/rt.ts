@@ -404,6 +404,7 @@ pub fn hook(name: &str, args: &[Value]) -> Value {
 fn cb(args: &[Value], i: usize) -> Value { arg(args, i) }
 
 pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
+    if let Some(v) = host_object_method(obj, name, args) { return v; }
     if let Value::Host(n) = obj {
         return host_dispatch(&format!("{}.{}", n, name), args);
     }
@@ -1077,30 +1078,10 @@ pub fn parse_float(s: &str) -> Value {
 pub fn global(name: &str) -> Value {
     match name {
         "Math" | "JSON" | "Object" | "Array" | "String" | "Number" | "Boolean"
-        | "Promise" | "console" | "Date" | "Reflect" =>
+        | "Promise" | "console" | "Date" | "Reflect" | "Map" | "Set" | "RegExp"
+        | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError"
+        | "URL" | "URLSearchParams" =>
             Value::Host(name.into()),
-        "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" =>
-            Value::func(|a| Value::object(vec![
-                ("name".into(), Value::Str("Error".into())),
-                ("message".into(), Value::Str(arg(a, 0).to_string_js())),
-                ("stack".into(), Value::Str(String::new())),
-            ])),
-        "Map" => Value::func(|a| {
-            let entries = arg(a, 0).iter_values();
-            Value::object(vec![("__entries".into(), Value::array(entries))])
-        }),
-        "Set" => Value::func(|a| {
-            let mut items: Vec<Value> = Vec::new();
-            for v in arg(a, 0).iter_values() {
-                if !items.iter().any(|x| x.strict_eq(&v)) { items.push(v); }
-            }
-            Value::object(vec![("__set".into(), Value::array(items))])
-        }),
-        "RegExp" => Value::func(|a| Value::object(vec![
-            ("__regex".into(), Value::Str(arg(a, 0).to_string_js())),
-            ("source".into(), Value::Str(arg(a, 0).to_string_js())),
-            ("flags".into(), Value::Str(arg(a, 1).to_string_js())),
-        ])),
         "parseInt" => Value::func(|a| parse_int(&arg(a, 0).to_string_js())),
         "parseFloat" => Value::func(|a| parse_float(&arg(a, 0).to_string_js())),
         "isNaN" => Value::func(|a| Value::Bool(arg(a, 0).to_num().is_nan())),

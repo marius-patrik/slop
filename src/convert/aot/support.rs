@@ -57,6 +57,18 @@ impl Value {
             _ => true,
         }
     }
+    pub fn strict_eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => true,
+            (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
+            (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
+            (Value::Host(a), Value::Host(b)) => a == b,
+            _ => false,
+        }
+    }
     pub fn is_callable(&self) -> bool {
         matches!(self, Value::Func(_) | Value::FuncMut(_) | Value::Host(_))
     }
@@ -2253,6 +2265,7 @@ fn json_to_value(v: &serde_json::Value) -> Value {
 }
 
 fn host_dispatch(name: &str, args: &[Value]) -> Value {
+    if let Some(v) = host_construct_obj(name, args) { return v; }
     let n = normalize_host_name(name);
     let n = n.as_str();
     // JS globals routed as Host values (String(x), Math.floor, ...).
@@ -4045,6 +4058,7 @@ pub fn __rt_method(recv: &Value, name: &str, args: &[Value]) -> Value {
             _ => Value::Undefined,
         },
         Value::Object(o) => {
+            if let Some(v) = host_object_method(recv, name, args) { return v; }
             let m = o.borrow().get(name).cloned().unwrap_or(Value::Undefined);
             m.call(args)
         }
@@ -4062,6 +4076,402 @@ pub fn __rt_global(name: &str) -> Value {
         _ => host(name),
     }
 }
+
+/// JS host constructors with real semantics: Map/Set/Date/Error/Promise/
+/// URL/URLSearchParams as tagged objects; methods via host_object_method.
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' =>
+                out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => { out.push(b' '); i += 1; }
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(v) => { out.push(v); i += 3; }
+                    Err(_) => { out.push(b[i]); i += 1; }
+                }
+            }
+            c => { out.push(c); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn host_construct_obj(name: &str, args: &[Value]) -> Option<Value> {
+    let a0 = args.get(0).cloned().unwrap_or(Value::Undefined);
+    Some(match name {
+        "Map" => {
+            let mut pairs: Vec<Value> = Vec::new();
+            if let Value::Array(items) = &a0 {
+                for it in items.borrow().iter() {
+                    if let Value::Array(kv) = it {
+                        let kv = kv.borrow();
+                        pairs.push(Value::arr(vec![
+                            kv.get(0).cloned().unwrap_or(Value::Undefined),
+                            kv.get(1).cloned().unwrap_or(Value::Undefined)]));
+                    }
+                }
+            }
+            let n = pairs.len() as f64;
+            Value::obj(vec![("__map", Value::arr(pairs)), ("size", Value::Num(n))])
+        }
+        "Set" => {
+            let mut vals: Vec<Value> = Vec::new();
+            if let Value::Array(items) = &a0 {
+                for it in items.borrow().iter() {
+                    if !vals.iter().any(|v| v.strict_eq(it)) { vals.push(it.clone()); }
+                }
+            }
+            let n = vals.len() as f64;
+            Value::obj(vec![("__set", Value::arr(vals)), ("size", Value::Num(n))])
+        }
+        "Date" => {
+            let ms = if args.is_empty() { now_ms() }
+                else if args.len() >= 2 {
+                    civil_to_ms(args[0].to_num() as i64, args[1].to_num() as i64 + 1,
+                        args.get(2).map(|v| v.to_num() as i64).unwrap_or(1),
+                        args.get(3).map(|v| v.to_num() as i64).unwrap_or(0),
+                        args.get(4).map(|v| v.to_num() as i64).unwrap_or(0),
+                        args.get(5).map(|v| v.to_num() as i64).unwrap_or(0),
+                        args.get(6).map(|v| v.to_num() as i64).unwrap_or(0))
+                } else if let Value::Num(n) = a0 { n }
+                else { parse_date_ms(&a0.to_js_string()).unwrap_or(f64::NAN) };
+            Value::obj(vec![("__date_ms", Value::Num(ms))])
+        }
+        "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" => {
+            let msg = if matches!(a0, Value::Undefined) { String::new() }
+                else { a0.to_js_string() };
+            Value::obj(vec![("__error", Value::Bool(true)), ("message", Value::s(&msg)),
+                ("name", Value::s(name)), ("stack", Value::s(&format!("{}: {}", name, msg)))])
+        }
+        "Promise" => {
+            // Executor runs synchronously; resolve value captured.
+            let cell = Value::obj(vec![("__promise", Value::Bool(true)),
+                ("__state", Value::s("pending")), ("__value", Value::Undefined)]);
+            if a0.is_callable() {
+                let c1 = cell.clone(); let c2 = cell.clone();
+                let resolve = Value::func(move |a: &[Value]| {
+                    c1.set_member("__state", Value::s("fulfilled"));
+                    c1.set_member("__value", a.get(0).cloned().unwrap_or(Value::Undefined));
+                    Value::Undefined
+                });
+                let reject = Value::func(move |a: &[Value]| {
+                    c2.set_member("__state", Value::s("rejected"));
+                    c2.set_member("__value", a.get(0).cloned().unwrap_or(Value::Undefined));
+                    Value::Undefined
+                });
+                a0.call(&[resolve, reject]);
+            }
+            cell
+        }
+        "URL" => url_object(&a0.to_js_string(),
+            args.get(1).map(|v| v.to_js_string())),
+        "URLSearchParams" => {
+            let mut pairs: Vec<Value> = Vec::new();
+            match &a0 {
+                Value::Str(q) => {
+                    for part in q.trim_start_matches('?').split('&').filter(|p| !p.is_empty()) {
+                        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                        pairs.push(Value::arr(vec![Value::s(&url_decode(k)),
+                            Value::s(&url_decode(v))]));
+                    }
+                }
+                Value::Array(items) => for it in items.borrow().iter() {
+                    if let Value::Array(kv) = it {
+                        let kv = kv.borrow();
+                        pairs.push(Value::arr(vec![
+                            Value::s(&kv.get(0).map(|v| v.to_js_string()).unwrap_or_default()),
+                            Value::s(&kv.get(1).map(|v| v.to_js_string()).unwrap_or_default())]));
+                    }
+                },
+                _ => {}
+            }
+            Value::obj(vec![("__params", Value::arr(pairs))])
+        }
+        "RegExp" => Value::obj(vec![("__regex", Value::s(&a0.to_js_string())),
+            ("source", Value::s(&a0.to_js_string())),
+            ("flags", Value::s(&args.get(1).map(|v| v.to_js_string()).unwrap_or_default()))]),
+        _ => return None,
+    })
+}
+
+pub fn host_object_method(recv: &Value, name: &str, args: &[Value]) -> Option<Value> {
+    let a0 = args.get(0).cloned().unwrap_or(Value::Undefined);
+    let a1 = args.get(1).cloned().unwrap_or(Value::Undefined);
+    // Map
+    if let Value::Array(pairs) = recv.member("__map") {
+        let mut pairs = pairs.borrow_mut();
+        let find = |pairs: &[Value], k: &Value| pairs.iter().position(|p| {
+            if let Value::Array(kv) = p {
+                kv.borrow().get(0).map(|x| x.strict_eq(k)).unwrap_or(false)
+            } else { false }
+        });
+        return Some(match name {
+            "get" => find(&pairs, &a0).map(|i| {
+                if let Value::Array(kv) = &pairs[i] {
+                    kv.borrow().get(1).cloned().unwrap_or(Value::Undefined)
+                } else { Value::Undefined }
+            }).unwrap_or(Value::Undefined),
+            "has" => Value::Bool(find(&pairs, &a0).is_some()),
+            "set" => {
+                match find(&pairs, &a0) {
+                    Some(i) => { pairs[i] = Value::arr(vec![a0, a1]); }
+                    None => pairs.push(Value::arr(vec![a0, a1])),
+                }
+                let n = pairs.len() as f64; drop(pairs);
+                recv.set_member("size", Value::Num(n)); recv.clone()
+            }
+            "delete" => match find(&pairs, &a0) {
+                Some(i) => { pairs.remove(i); let n = pairs.len() as f64;
+                    drop(pairs); recv.set_member("size", Value::Num(n)); Value::Bool(true) }
+                None => Value::Bool(false),
+            },
+            "clear" => { pairs.clear(); drop(pairs);
+                recv.set_member("size", Value::Num(0.0)); Value::Undefined }
+            "keys" => Value::arr(pairs.iter().map(|p| {
+                if let Value::Array(kv) = p { kv.borrow().get(0).cloned().unwrap_or(Value::Undefined) }
+                else { Value::Undefined } }).collect()),
+            "values" => Value::arr(pairs.iter().map(|p| {
+                if let Value::Array(kv) = p { kv.borrow().get(1).cloned().unwrap_or(Value::Undefined) }
+                else { Value::Undefined } }).collect()),
+            "entries" => Value::arr(pairs.clone()),
+            "forEach" => { let snapshot = pairs.clone(); drop(pairs);
+                for p in &snapshot { if let Value::Array(kv) = p {
+                    let kv = kv.borrow();
+                    a0.call(&[kv.get(1).cloned().unwrap_or(Value::Undefined),
+                        kv.get(0).cloned().unwrap_or(Value::Undefined), recv.clone()]);
+                } } Value::Undefined }
+            _ => return None,
+        });
+    }
+    // Set
+    if let Value::Array(vals) = recv.member("__set") {
+        let mut vals = vals.borrow_mut();
+        return Some(match name {
+            "has" => Value::Bool(vals.iter().any(|v| v.strict_eq(&a0))),
+            "add" => { if !vals.iter().any(|v| v.strict_eq(&a0)) { vals.push(a0); }
+                let n = vals.len() as f64; drop(vals);
+                recv.set_member("size", Value::Num(n)); recv.clone() }
+            "delete" => match vals.iter().position(|v| v.strict_eq(&a0)) {
+                Some(i) => { vals.remove(i); let n = vals.len() as f64;
+                    drop(vals); recv.set_member("size", Value::Num(n)); Value::Bool(true) }
+                None => Value::Bool(false),
+            },
+            "clear" => { vals.clear(); drop(vals);
+                recv.set_member("size", Value::Num(0.0)); Value::Undefined }
+            "values" | "keys" => Value::arr(vals.clone()),
+            "entries" => Value::arr(vals.iter()
+                .map(|v| Value::arr(vec![v.clone(), v.clone()])).collect()),
+            "forEach" => { let snapshot = vals.clone(); drop(vals);
+                for v in &snapshot { a0.call(&[v.clone(), v.clone(), recv.clone()]); }
+                Value::Undefined }
+            _ => return None,
+        });
+    }
+    // Date
+    if let Value::Num(ms) = recv.member("__date_ms") {
+        let (y, mo, d, h, mi, sec, msec) = ms_to_civil(ms);
+        return Some(match name {
+            "getTime" | "valueOf" => Value::Num(ms),
+            "getFullYear" | "getUTCFullYear" => Value::Num(y as f64),
+            "getMonth" | "getUTCMonth" => Value::Num((mo - 1) as f64),
+            "getDate" | "getUTCDate" => Value::Num(d as f64),
+            "getDay" | "getUTCDay" => Value::Num(
+                (((ms / 86400000.0).floor() as i64) + 4).rem_euclid(7) as f64),
+            "getHours" | "getUTCHours" => Value::Num(h as f64),
+            "getMinutes" | "getUTCMinutes" => Value::Num(mi as f64),
+            "getSeconds" | "getUTCSeconds" => Value::Num(sec as f64),
+            "getMilliseconds" | "getUTCMilliseconds" => Value::Num(msec as f64),
+            "toISOString" => Value::s(&format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", y, mo, d, h, mi, sec, msec)),
+            "toJSON" => Value::s(&format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", y, mo, d, h, mi, sec, msec)),
+            "toString" | "toDateString" | "toLocaleString" | "toLocaleDateString" =>
+                Value::s(&format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                    y, mo, d, h, mi, sec, msec)),
+            "setTime" => { recv.set_member("__date_ms", Value::Num(a0.to_num())); a0 }
+            _ => return None,
+        });
+    }
+    // Promise
+    if matches!(recv.member("__promise"), Value::Bool(true)) {
+        let state = recv.member("__state").to_js_string();
+        let value = recv.member("__value");
+        return Some(match name {
+            "then" => {
+                if state == "fulfilled" && a0.is_callable() {
+                    promise_of(a0.call(&[value]))
+                } else if state == "rejected" && a1.is_callable() {
+                    promise_of(a1.call(&[value]))
+                } else { recv.clone() }
+            }
+            "catch" => if state == "rejected" && a0.is_callable() {
+                promise_of(a0.call(&[value]))
+            } else { recv.clone() },
+            "finally" => { if a0.is_callable() { a0.call(&[]); } recv.clone() }
+            _ => return None,
+        });
+    }
+    // URLSearchParams
+    if let Value::Array(pairs) = recv.member("__params") {
+        let mut pairs = pairs.borrow_mut();
+        let key = a0.to_js_string();
+        let get_pair = |p: &Value| -> (String, String) {
+            if let Value::Array(kv) = p { let kv = kv.borrow();
+                (kv.get(0).map(|v| v.to_js_string()).unwrap_or_default(),
+                 kv.get(1).map(|v| v.to_js_string()).unwrap_or_default())
+            } else { (String::new(), String::new()) }
+        };
+        return Some(match name {
+            "get" => pairs.iter().map(get_pair).find(|(k, _)| *k == key)
+                .map(|(_, v)| Value::s(&v)).unwrap_or(Value::Null),
+            "getAll" => Value::arr(pairs.iter().map(get_pair)
+                .filter(|(k, _)| *k == key).map(|(_, v)| Value::s(&v)).collect()),
+            "has" => Value::Bool(pairs.iter().map(get_pair).any(|(k, _)| k == key)),
+            "set" => { pairs.retain(|p| get_pair(p).0 != key);
+                pairs.push(Value::arr(vec![Value::s(&key),
+                    Value::s(&a1.to_js_string())])); Value::Undefined }
+            "append" => { pairs.push(Value::arr(vec![Value::s(&key),
+                Value::s(&a1.to_js_string())])); Value::Undefined }
+            "delete" => { pairs.retain(|p| get_pair(p).0 != key); Value::Undefined }
+            "toString" => Value::s(&pairs.iter().map(get_pair)
+                .map(|(k, v)| format!("{}={}", url_encode(&k), url_encode(&v)))
+                .collect::<Vec<_>>().join("&")),
+            "entries" => Value::arr(pairs.clone()),
+            "keys" => Value::arr(pairs.iter().map(get_pair)
+                .map(|(k, _)| Value::s(&k)).collect()),
+            "values" => Value::arr(pairs.iter().map(get_pair)
+                .map(|(_, v)| Value::s(&v)).collect()),
+            _ => return None,
+        });
+    }
+    // RegExp: literal-substring test (named regex limitation)
+    if let Value::Str(src) = recv.member("__regex") {
+        return Some(match name {
+            "test" => Value::Bool(a0.to_js_string().contains(&src)),
+            "exec" => if a0.to_js_string().contains(&src) {
+                Value::arr(vec![Value::s(&src)])
+            } else { Value::Null },
+            _ => return None,
+        });
+    }
+    None
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64).unwrap_or(0.0)
+}
+fn civil_to_ms(y: i64, mo: i64, d: i64, h: i64, mi: i64, sec: i64, msec: i64) -> f64 {
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    ((days * 86400 + h * 3600 + mi * 60 + sec) * 1000 + msec) as f64
+}
+fn ms_to_civil(ms: f64) -> (i64, i64, i64, i64, i64, i64, i64) {
+    let total = ms.floor() as i64;
+    let days = total.div_euclid(86400000);
+    let rem = total.rem_euclid(86400000);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    (y, mo, d, rem / 3600000, (rem % 3600000) / 60000,
+     (rem % 60000) / 1000, rem % 1000)
+}
+fn parse_date_ms(s: &str) -> Option<f64> {
+    // ISO 8601 subset: YYYY-MM-DD[THH:MM[:SS[.mmm]]][Z|±HH:MM]
+    let b = s.as_bytes();
+    if b.len() < 10 { return None; }
+    let num = |i: usize, n: usize| s.get(i..i + n)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (mut h, mut mi, mut sec, mut msec) = (0i64, 0i64, 0i64, 0i64);
+    if b.len() > 10 {
+        h = num(11, 2)?; mi = num(14, 2)?;
+        if b.len() > 16 && b[16] == b':' { sec = num(17, 2)?; }
+        if let Some(dot) = s.find('.') {
+            let frac: String = s[dot + 1..].chars()
+                .take_while(|c| c.is_ascii_digit()).collect();
+            if !frac.is_empty() {
+                msec = format!("{:0<3}", &frac[..frac.len().min(3)])
+                    .parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut ms = civil_to_ms(y, mo, d, h, mi, sec, msec);
+    if let Some(i) = s.rfind(['+', '-']) {
+        if i > 10 {
+            if let (Some(oh), Some(om)) = (num(i + 1, 2), num(i + 4, 2)) {
+                let off = ((oh * 60 + om) * 60000) as f64;
+                ms += if s.as_bytes()[i] == b'+' { -off } else { off };
+            }
+        }
+    }
+    Some(ms)
+}
+fn url_object(href: &str, base: Option<String>) -> Value {
+    let full = match &base {
+        Some(b) if !href.contains("://") => {
+            let origin = b.split('/').take(3).collect::<Vec<_>>().join("/");
+            if href.starts_with('/') { format!("{}{}", origin, href) }
+            else { format!("{}/{}", b.trim_end_matches('/'), href) }
+        }
+        _ => href.to_string(),
+    };
+    let (protocol, rest) = full.split_once("://")
+        .map(|(p, r)| (format!("{}:", p), r.to_string()))
+        .unwrap_or_default();
+    let (host, path) = match rest.find('/') {
+        Some(i) => (rest[..i].to_string(), rest[i..].to_string()),
+        None => (rest.clone(), "/".to_string()),
+    };
+    let hostname = host.split(':').next().unwrap_or("").to_string();
+    let port = host.split(':').nth(1).unwrap_or("").to_string();
+    let (path, search) = match path.split_once('?') {
+        Some((p, q)) => (p.to_string(), format!("?{}", q)),
+        None => (path, String::new()),
+    };
+    let (pathname, hash) = match path.split_once('#') {
+        Some((p, h)) => (p.to_string(), format!("#{}", h)),
+        None => (path, String::new()),
+    };
+    let origin = if protocol.is_empty() { String::new() }
+        else { format!("{}//{}", protocol, host) };
+    Value::obj(vec![("__url", Value::Bool(true)), ("href", Value::s(&full)),
+        ("protocol", Value::s(&protocol)), ("host", Value::s(&host)),
+        ("hostname", Value::s(&hostname)), ("port", Value::s(&port)),
+        ("pathname", Value::s(&pathname)), ("search", Value::s(&search)),
+        ("hash", Value::s(&hash)), ("origin", Value::s(&origin)),
+        ("searchParams", host_construct_obj("URLSearchParams",
+            &[Value::s(&search)]).unwrap_or(Value::Undefined))])
+}
+
 pub fn __rt_new(callee: &Value, args: &[Value]) -> Value {
     // Date/Map/Set/Error/RegExp and host constructors: represented as host
     // objects with the constructor name; method calls route to host_call.
@@ -4069,11 +4479,7 @@ pub fn __rt_new(callee: &Value, args: &[Value]) -> Value {
     match callee {
         Value::Host(name) => {
             HOST_LOG.with(|l| l.borrow_mut().push(format!("new {}", name)));
-            if name == "Date" && args.is_empty() {
-                // epoch ms as a number-valued host is wrong; keep object shape
-                return Value::obj(vec![("__date_ms",
-                    Value::Num(0.0))]);
-            }
+            if let Some(v) = host_construct_obj(name, args) { return v; }
             Value::Host(name.clone())
         }
         Value::Func(_) | Value::FuncMut(_) => {

@@ -61,10 +61,37 @@ lucide aliases resolve through the package export map
 (`Trash2` → `trash.mjs`), hugeicons from per-icon data files. Icons
 whose data is not found emit `wf2/icon-paths` and carry the name only.
 
-## After (whole-tree conversion, this track)
+## After (measured 2027-01-01, this track)
 
-Filled from the conversion run on `fix/host-bindings`; see PR #111
-evidence comment for the exact command and summary file.
+The full driver conversion on this branch was OOM-killed twice under
+parallel-track load (exit 137) after writing `components-rust`
+(438 icons with real path data in `src/icons.rs`), `functions-rust`
+(185 host modules) and `server`, before the bundle/losses summary.
+The numbers below are therefore measured per stage, not from one
+driver run; a clean whole-tree re-run is still owed at integration.
+
+- `convert/host-import`: **7,365 → 1,005**, measured directly:
+  `convertProject(~/workspace/dockflow)` frontend over 17,365 files.
+  Remaining top: drizzle-orm 275, drizzle-orm/pg-core 110, sharp 61,
+  lucide-animated 53, motion/react 40, node:child_process 32,
+  pdf-lib 23, jszip 20, yaml 20, gsap 18, pg 17, @tiptap/react 17,
+  node:zlib 14, @monaco-editor/react 12, three 11, node:net 10,
+  node:crypto 9, node:fs 8. Every remaining entry names the exact
+  unprovided/partial symbols.
+- `wf2/host-binding`: **3,247 → 511**, derived deterministically from
+  the integrate2 `losses.json` symbol table through the registry
+  (emission suppresses exactly the provided symbols; proof component
+  verifies the rule end to end). Remaining top: motion/react 129
+  (partial: animation playback), ogl 108, lucide-animated 92,
+  gsap 32, vgpu 32, three 14, @xyflow/react 10.
+- `wf2/host-constructor`: **598 → 0**. Map/Set/Date/Error/Promise/
+  URL/URLSearchParams/RegExp now have real constructor + method
+  semantics in both runtimes (`host_construct_obj` /
+  `host_object_method`); RegExp matching stays literal-substring
+  (named regex limitation). The wf1 `new Date(string)` epoch defect
+  and `new Promise` pending-only special cases are removed.
+- Derived total: 42,551 − 6,360 − 2,736 − 598 ≈ **32,857** losses,
+  before other tracks' deltas. Not a whole-tree measurement.
 
 ## Not verified / remainders
 

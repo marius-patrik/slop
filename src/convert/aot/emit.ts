@@ -335,16 +335,8 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       return `rt::call_value(&(${emitExpr(env, scope, e.callee)}), ${emitArgs(env, scope, e.args)})`;
     }
     case "new": {
-      if (e.callee.k === "name" && e.callee.name === "Date" && !scope.locals.has("Date")) {
-        const init = e.args.length
-          ? `(${emitExpr(env, scope, e.args[0]!.expr)}).to_num()` : "rt::now_ms()";
-        return `Value::object(vec![("__date_ms".to_string(), Value::Num(${init}))])`;
-      }
-      if (e.callee.k === "name" && e.callee.name === "Promise" && !scope.locals.has("Promise")) {
-        loss(env, "T1", "aot/promise-executor",
-          "new Promise(executor) emitted as pending promise; executor not run");
-        return "Value::pending()";
-      }
+      // Date/Promise/Map/Set/Error/URL constructors have real host
+      // semantics via rt::construct -> host_construct_obj.
       const direct = directCall(env, scope, e.callee);
       if (direct) return `${direct}(${emitArgs(env, scope, e.args)})`;
       return `rt::construct(&(${emitExpr(env, scope, e.callee)}), ${emitArgs(env, scope, e.args)})`;

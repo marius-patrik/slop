@@ -178,6 +178,16 @@ export function registerTests(): string {
   });
   return "registered";
 }
+export function ctorCheck(): string {
+  const m = new Map<string, number>();
+  m.set("a", 1); m.set("b", 2);
+  const d = new Date("2027-01-01T12:30:00.000Z");
+  const u = new URL("https://example.com/p?q=hello+world");
+  const set = new Set([1, 1, 2]);
+  return String(m.get("b")) + "|" + String(m.size) + "|"
+    + d.toISOString() + "|" + u.hostname + "|"
+    + String(u.searchParams.get("q")) + "|" + String(set.size);
+}
 export const sharpRef = sharp;
 `);
     const out = mkdtempSync(join(SCRATCH, "host-wf1-out-"));
@@ -207,6 +217,7 @@ fn main() {
     println!("motion={}", s(f::motionCheck(&[])));
     println!("fs={}", s(f::fsRoundtrip(&[Value::str("${dataFile}")])));
     println!("tests={}", s(f::registerTests(&[])));
+    println!("ctor={}", s(f::ctorCheck(&[])));
     let run = host_call("bun:test", "__run", &[]);
     println!("testrun={}/{} failures={}", run.get("passed").to_num(),
         run.get("total").to_num(),
@@ -229,6 +240,8 @@ fn main() {
     expect(run).toContain("motion=0.75|1.5");
     expect(run).toContain("fs=host-fs-ok");
     expect(run).toContain("testrun=2/2 failures=0");
+    expect(run).toContain(
+      "ctor=2|2|2027-01-01T12:30:00.000Z|example.com|hello world|2");
   }, 300_000);
 });
 
