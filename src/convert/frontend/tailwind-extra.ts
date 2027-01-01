@@ -326,6 +326,15 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
   if (body === "line-clamp-none")
     return done([{ property: "-webkit-line-clamp", value: "none" }]);
 
+  // text-(--shell-foreground): a color-named variable is a color, not a
+  // font-size (Tailwind's untyped shorthand defaults to font-size, but
+  // DockFlow uses color variables here; mapping to font-size produced
+  // unresolvable style-value losses). --text-* stays font-size.
+  if ((m = body.match(/^text-\(--([a-z0-9-]+)\)$/)) &&
+      !m[1]!.startsWith("text-") &&
+      /(foreground|background|ink|accent|muted|primary|secondary|destructive|border|ring|color|fill|ground|sheet|surface|warning|success|info|magenta|cyan|yellow|green|red|blue)/.test(m[1]!))
+    return done([{ property: "color", value: `var(--${m[1]})` }]);
+
   // CSS-variable shorthand: rounded-(--button-radius), bg-(--brand)
   if ((m = body.match(/^([a-z-]+)-\(--([a-z0-9-]+)\)$/)) && ARBITRARY_PROPS[m[1]!])
     return done([{ property: ARBITRARY_PROPS[m[1]!]!, value: `var(--${m[2]})` }]);
