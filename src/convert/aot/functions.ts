@@ -6,7 +6,7 @@
 // host-binding stub modules, and every exported function registers once in
 // __slop::registry (the single registry axum API / MCP / clap derive from).
 import {
-  copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import type { Expr, Loss, Module, Param, Stmt } from "../ir";
@@ -44,6 +44,10 @@ export type ConvertFunctionsOptions = {
    *  topo-ordered bins, so crate deps stay a DAG and every reference
    *  stays a direct path — no indirection, root facade unchanged. */
   maxModulesPerCrate?: number;
+  /** also cap total source bytes per crate: module count alone let a
+   *  48MB bin through (rustc SIGKILL at 2.9GB RSS); bytes bound the
+   *  AST/HIR rustc must hold. */
+  maxSourceBytesPerCrate?: number;
   onProgress?: (done: number, total: number) => void;
 };
 
@@ -182,8 +186,14 @@ export async function convertFunctions(
   // Split-crate plan: one crate per package group, merged by strongly
   // connected component (DockFlow packages/client<->lib<->server<->plugins
   // cycle, so they are one crate; acyclic groups split per package).
+  const weights = opts.maxSourceBytesPerCrate
+    ? new Map(emitFiles.map((f) => {
+        try { return [f, statSync(join(appPath, f)).size] as const; }
+        catch { return [f, 0] as const; }
+      })) : undefined;
   const split = opts.splitCrates
-    ? planSplitCrates(emitFiles, infos, emitSet, opts.maxModulesPerCrate)
+    ? planSplitCrates(emitFiles, infos, emitSet, opts.maxModulesPerCrate,
+        weights, opts.maxSourceBytesPerCrate)
     : null;
   const rustPath = (target: string, fromFile: string): string => {
     if (!split) return moduleRustPath(target, emitModuleIds);
@@ -771,7 +781,8 @@ function moduleEdges(emitFiles: string[], infos: Map<string, ModuleInfo>,
  *  dependencies come first, so bin i only depends on bins j < i and
  *  crate deps stay a DAG. Deterministic: sorted nodes/neighbours. */
 export function partitionModules(files: string[],
-    edges: Map<string, string[]>, cap: number): string[][] {
+    edges: Map<string, string[]>, cap: number,
+    weights?: Map<string, number>, capBytes?: number): string[][] {
   const inSet = new Set(files);
   const nodes = [...files].sort();
   const out = new Map(nodes.map((n) => [n,
@@ -832,13 +843,16 @@ export function partitionModules(files: string[],
     }
   }
   const bins: string[][] = [];
-  let cur: string[] = [];
+  let cur: string[] = [], curBytes = 0;
   for (const id of order) {
     const members = sccs[id]!;
-    if (cur.length && cur.length + members.length > cap) {
-      bins.push(cur); cur = [];
+    const bytes = members.reduce((n, f) => n + (weights?.get(f) ?? 0), 0);
+    if (cur.length && (cur.length + members.length > cap ||
+        (capBytes && curBytes + bytes > capBytes))) {
+      bins.push(cur); cur = []; curBytes = 0;
     }
     cur.push(...members);
+    curBytes += bytes;
   }
   if (cur.length) bins.push(cur);
   return bins;
@@ -850,7 +864,8 @@ export function partitionModules(files: string[],
  *  package groups cycle, modules (almost) don't. */
 function planSplitCrates(emitFiles: string[],
     infos: Map<string, ModuleInfo>, emitSet: Set<string>,
-    maxModules?: number): SplitPlan {
+    maxModules?: number, weights?: Map<string, number>,
+    maxBytes?: number): SplitPlan {
   const groups = new Map<string, string[]>();
   for (const f of emitFiles) {
     const g = groupOf(f);
@@ -912,8 +927,11 @@ function planSplitCrates(emitFiles: string[],
   if (maxModules && maxModules > 0) {
     const next: SplitCrate[] = [];
     for (const c of crates) {
-      if (c.files.length <= maxModules) { next.push(c); continue; }
-      const bins = partitionModules(c.files, mEdges, maxModules);
+      const bytes = c.files.reduce((n, f) => n + (weights?.get(f) ?? 0), 0);
+      if (c.files.length <= maxModules &&
+          !(maxBytes && bytes > maxBytes)) { next.push(c); continue; }
+      const bins = partitionModules(c.files, mEdges, maxModules,
+        weights, maxBytes);
       const width = String(bins.length - 1).length;
       bins.forEach((files, i) => next.push({
         name: `${c.name}-part-${String(i).padStart(width, "0")}`,

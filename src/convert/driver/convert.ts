@@ -212,6 +212,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       // module SCCs are tiny, so partition oversized crates into
       // topo-ordered bins (direct refs, root facade unchanged).
       maxModulesPerCrate: 1500,
+      maxSourceBytesPerCrate: 2_500_000,
     });
     wfLosses.push(...normalizeLosses(wf1.losses));
     log(`  wf1: ${wf1.modulesEmitted} .rs modules, ${wf1.componentsCopied} tsx copied, ${wf1.functionsRegistered} registered, ${wf1.losses.length} losses, ${(wf1.ms/1000).toFixed(1)}s`);

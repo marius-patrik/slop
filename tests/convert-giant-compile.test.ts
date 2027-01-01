@@ -98,6 +98,15 @@ describe("giant compile partition", () => {
       for (const w of ws)
         expect(binOf.get(w)!).toBeLessThanOrEqual(binOf.get(v)!);
     expect(bins.every((b) => b.length <= 2)).toBe(true);
+    // Byte cap binds even when module cap does not.
+    const weights = new Map([["a", 900], ["b", 900], ["c", 900],
+      ["d", 900], ["e", 900]]);
+    const byBytes = partitionModules(["a", "b", "c", "d", "e"], edges,
+      100, weights, 1000);
+    for (const b of byBytes)
+      expect(b.reduce((n, f) => n + weights.get(f)!, 0))
+        .toBeLessThanOrEqual(1800); // SCC a+b atomic may exceed cap
+    expect(byBytes.length).toBeGreaterThan(bins.length);
   });
 
   test("cyclic groups partition, cargo runs registry across bins", async () => {
