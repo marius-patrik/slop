@@ -39,11 +39,21 @@ export type LspHarvestInput = {
   completion?: unknown;
   /** Source snippets the symbols/tokens were harvested from. */
   fixtures?: { name: string; source: string }[];
+  /** textDocument/hover results: [{contents}] — type/signature evidence. */
+  hovers?: unknown;
+  /** textDocument/signatureHelp result: {signatures:[{label,parameters}]}. */
+  signatureHelp?: unknown;
+  /** publishDiagnostics payloads: [{uri, diagnostics:[{code,source,message,severity}]}].
+   *  Error codes become preset diagnostic vocabulary (§7A.3). */
+  diagnostics?: unknown;
+  /** textDocument/definition + references results (symbol identity). */
+  definitions?: unknown;
+  references?: unknown;
 };
 
 export type LspWarning = { code: string; message: string };
 
-export type ProposalClassification = "capability" | "symbol" | "syntax" | "keyword" | "type" | "call";
+export type ProposalClassification = "capability" | "symbol" | "syntax" | "keyword" | "type" | "call" | "diagnostic" | "signature";
 
 export type PresetMappingProposal = MappingEntry & {
   provenance: { source: string; confirmed: false; ref?: string };
@@ -375,6 +385,69 @@ export function bootstrapFromLsp(input: LspHarvestInput): LspBootstrapResult {
     }
   }
 
+  // hover + signatureHelp -> type/signature evidence (§7A.3: hover over
+  // stdlib surface gives type-mapping + effect candidates). Hover text
+  // is server prose/markdown; we extract type-shaped names only and
+  // label the rest as evidence, never as parsed truth.
+  const hoverTexts = asArray(input.hovers).flatMap((h) => {
+    if (!isObj(h)) return [];
+    const c = h.contents;
+    if (typeof c === "string") return [c];
+    if (isObj(c) && typeof c.value === "string") return [c.value];
+    return asArray(c).flatMap((p) =>
+      typeof p === "string" ? [p]
+      : isObj(p) && typeof p.value === "string" ? [p.value] : []);
+  });
+  for (const text of hoverTexts.slice(0, 64)) {
+    for (const name of text.match(/[A-Z][A-Za-z0-9]*/g) ?? []) {
+      const irKind = TYPE_NAMES[name];
+      if (irKind && !types[irKind]) {
+        types[irKind] = name;
+        propose({ key: `type/${irKind}`, target: name, confidence: 0.65, heuristic: true,
+          classification: "type", evidence: [`hover mentions type "${name}"`] });
+      }
+    }
+  }
+  const signatures = asArray(isObj(input.signatureHelp) ? input.signatureHelp.signatures : []);
+  for (const sig of signatures) {
+    if (!isObj(sig) || typeof sig.label !== "string") continue;
+    const fnName = /^([A-Za-z_][A-Za-z0-9_.]*)\s*\(/.exec(sig.label)?.[1];
+    if (fnName)
+      propose({ key: `call/${fnName}`, target: `call:${fnName}`, confidence: 0.7,
+        classification: "signature",
+        evidence: [`signatureHelp "${sig.label.slice(0, 120)}"`],
+        note: "signature shape is evidence; effects/semantics still author-declared" });
+  }
+
+  // diagnostics -> diagnostic vocabulary (§7A.3): codes the language
+  // itself flags become preset entries; severity 1 on a fixture is
+  // tier evidence against whatever construct produced it.
+  const diagPayloads = asArray(input.diagnostics);
+  const diagCounts = new Map<string, { count: number; example: string }>();
+  for (const payload of diagPayloads) {
+    for (const d of asArray(isObj(payload) ? payload.diagnostics : payload)) {
+      if (!isObj(d) || typeof d.message !== "string") continue;
+      const code = d.code !== undefined ? String(d.code) : "(no code)";
+      const key = `${typeof d.source === "string" ? d.source : "lsp"}:${code}`;
+      const agg = diagCounts.get(key) ?? { count: 0, example: d.message };
+      agg.count++; diagCounts.set(key, agg);
+    }
+  }
+  for (const [key, agg] of [...diagCounts].sort())
+    propose({ key: `diagnostic/${key}`, target: "diagnostic:known", confidence: 0.8,
+      classification: "diagnostic",
+      evidence: [`${agg.count} diagnostic(s), e.g. "${agg.example.slice(0, 120)}"`],
+      note: "diagnostic vocabulary; emitted code must be clean or carry these in its loss report" });
+
+  // definition/references: symbol identity across files (§7A.3). Count
+  // only — identity proves renames/moves, it maps no construct.
+  const defCount = asArray(input.definitions).length;
+  const refCount = asArray(input.references).length;
+  if (defCount || refCount)
+    propose({ key: "capability/symbol-identity", target: "lsp:available", confidence: 0.85,
+      classification: "capability",
+      evidence: [`definition x${defCount}, references x${refCount} resolved by server`] });
+
   // One mapping per key in the draft package: if evidence proposes two
   // targets for one key (e.g. completion offers both print + println),
   // keep the higher-confidence proposal and name the dropped one.
@@ -527,6 +600,9 @@ export interface LspTransport {
   request(method: string, params?: unknown): Promise<unknown>;
   notify?(method: string, params?: unknown): void | Promise<void>;
   dispose?(): void | Promise<void>;
+  /** Real clients (src/lsp-client.ts) collect publishDiagnostics. */
+  waitDiagnostics?(uri: string, timeoutMs?: number): Promise<unknown[]>;
+  diagnostics?(uri: string): unknown[];
 }
 
 export type LspServerSpawner = (command: string, args?: string[]) => Promise<LspTransport>;
@@ -544,20 +620,35 @@ export async function harvestViaTransport(
     uri: string;
     source?: string;
     completionPosition?: { line: number; character: number };
+    /** Positions to hover / signature-help / definition / references. */
+    probePositions?: { line: number; character: number }[];
+    languageId?: string;
+    rootUri?: string | null;
+    diagnosticsWaitMs?: number;
     server?: LspHarvestInput["server"];
   },
 ): Promise<LspBootstrapResult> {
   const initializeResult = await transport.request("initialize", {
-    processId: null, rootUri: null,
+    processId: null, rootUri: opts.rootUri ?? null,
     capabilities: {
       textDocument: {
         documentSymbol: { hierarchicalDocumentSymbolSupport: true },
         semanticTokens: { requests: { full: true }, tokenTypes: [], tokenModifiers: [], formats: ["relative"] },
         completion: { completionItem: {} },
+        hover: { contentFormat: ["markdown", "plaintext"] },
+        signatureHelp: { signatureInformation: { parameterInformation: { labelOffsetSupport: true } } },
+        definition: {}, references: {},
+        publishDiagnostics: { relatedInformation: true },
       },
+      workspace: { configuration: true },
     },
   });
   await transport.notify?.("initialized", {});
+  if (opts.source !== undefined)
+    await transport.notify?.("textDocument/didOpen", {
+      textDocument: { uri: opts.uri, languageId: opts.languageId ?? "plaintext",
+                      version: 1, text: opts.source },
+    });
   const extraWarnings: LspWarning[] = [];
   const attempt = async (method: string, params: unknown): Promise<unknown> => {
     try { return await transport.request(method, params); }
@@ -572,9 +663,24 @@ export async function harvestViaTransport(
   const semanticTokens = await attempt("textDocument/semanticTokens/full", { textDocument });
   const completion = await attempt("textDocument/completion",
     { textDocument, position: opts.completionPosition ?? { line: 0, character: 0 } });
+  const hovers: unknown[] = [];
+  let signatureHelp: unknown, definitions: unknown, references: unknown;
+  for (const position of opts.probePositions ?? []) {
+    const hover = await attempt("textDocument/hover", { textDocument, position });
+    if (hover) hovers.push(hover);
+    signatureHelp ??= await attempt("textDocument/signatureHelp", { textDocument, position });
+    definitions ??= await attempt("textDocument/definition", { textDocument, position });
+    references ??= await attempt("textDocument/references",
+      { textDocument, position, context: { includeDeclaration: true } });
+  }
+  const diagnostics = transport.waitDiagnostics
+    ? [{ uri: opts.uri,
+         diagnostics: await transport.waitDiagnostics(opts.uri, opts.diagnosticsWaitMs ?? 5_000) }]
+    : undefined;
   const result = bootstrapFromLsp({
     language: opts.language, server: opts.server, initializeResult,
-    documentSymbols, semanticTokens, completion,
+    documentSymbols, semanticTokens, completion, hovers, signatureHelp,
+    diagnostics, definitions, references,
     fixtures: opts.source ? [{ name: opts.uri, source: opts.source }] : undefined,
   });
   result.warnings.push(...extraWarnings);
