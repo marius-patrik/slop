@@ -73,6 +73,16 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         imported: b.imported });
 
   const handlers: HandlerDef[] = [];
+  const localFns = new Map<string, Expr>();
+  for (const s of fn.body) {
+    if (s.k === "fnDecl") localFns.set(s.name, s.fn);
+    if (s.k === "var") for (const d of s.decls)
+      if (d.pattern.k === "name" && d.init?.k === "fn")
+        localFns.set(d.pattern.name, d.init);
+  }
+  const callName = (name: string, argsRust: string, c: EmitCtx) =>
+    c.inMethod && localFns.has(name)
+      ? `self.local_${snake(name)}(&[${argsRust}])` : null;
   const effects: EffectDef[] = [];
   const stateInits: { init?: Expr; kind: string }[] = [];
   const stateNames = new Map<string, number>();   // value name -> slot
@@ -102,8 +112,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   };
 
   const ctx = new EmitCtx({
-    resolveName,
-    jsx: (e, c) => emitJsx(e, c),
+    resolveName, callName,
+    jsx: (e, c) => `Value::Node(Box::new(${emitJsx(e, c)}))`,
     hookDecl: (pattern, hook, c) => emitHookDecl(pattern, hook, c),
     hookStmt: (hook, c) => emitHookStmt(hook, c),
   });
@@ -126,9 +136,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         if (hook.name === "useReducer")
           c.loss("T1", "wf2/use-reducer",
             "useReducer dispatch sets state directly; reducer fn not applied");
-        return valName
-          ? `let mut ${rustIdent(valName)} = self.state.borrow()[${slot}].clone();`
-          : "";
+        const lines: string[] = [];
+        if (valName) lines.push(
+          `let mut ${rustIdent(valName)} = self.state.borrow()[${slot}].clone();`);
+        if (setName) lines.push(
+          `let mut ${rustIdent(setName)} = ${resolveName(setName, c)};`);
+        return lines.join("\n");
       }
       case "useRef": {
         stateInits[slot] = { init: arg0, kind: "useRef" };
@@ -173,6 +186,9 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           c.loss("T1", "wf2/custom-hook-host",
             `custom hook ${hook.name} resolved via host/wf1 binding`);
         const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
+        if (hook.name === "useTranslation")
+          return emitPatternBind(pattern,
+            `Value::obj(vec![("t", host("t")), ("i18n", host("i18n"))])`, c);
         return emitPatternBind(pattern, `${callee}.call(&[${args}])`, c);
       }
     }
@@ -241,6 +257,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       if (imp?.source === "lucide-react") {
         return `{ let mut __n = Node::new(Kind::Icon); ` +
           `__n.attrs.insert("icon".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           `${styleCode(e, c, "__n")} __n }`;
       }
       const childId = imp?.resolved ? `${imp.resolved}#${imp.imported}` : null;
@@ -256,6 +273,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`);
       return `{ let mut __n = Node::new(Kind::Custom); ` +
         `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+        `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
         attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
         ` __n.children = ${childVec}; ${styleCode(e, c, "__n")} __n }`;
     }
@@ -300,12 +318,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   // ---- handler + effect methods ----
   const methodFor = (id: string, fnExpr: Expr, captured: string[],
       isEffect: boolean): string => {
-    const mctx = new EmitCtx({ resolveName,
-      jsx: (e, c) => emitJsx(e, c),
+    const mctx = new EmitCtx({ resolveName, callName,
+      jsx: (e, c) => `Value::Node(Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
-    mctx.returnKind = "value";
+    mctx.returnKind = "value"; mctx.inMethod = true;
     const binds: string[] = [];
     if (propsPattern)
       binds.push(emitPatternBind(propsPattern, "self.props.clone()", mctx));
@@ -316,6 +334,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         binds.push(`let mut ${rustIdent(name)} = self.state.borrow()[${stateNames.get(name)}].clone();`);
       } else if (setterNames.has(name)) {
         mctx.env.add(name);
+        binds.push(`let mut ${rustIdent(name)} = ${resolveName(name, mctx)};`);
       } else if (!imports.has(name)) {
         mctx.env.add(name);
         binds.push(`let mut ${rustIdent(name)} = Value::Undefined;`);
@@ -341,6 +360,35 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   };
 
   const handlerMethods = handlers.map((h) => methodFor(h.id, h.fn, h.captured, false));
+  const localMethods = [...localFns].map(([name, fnExpr]) => {
+    const mctx = new EmitCtx({ resolveName, callName,
+      jsx: (e, c) => `Value::Node(Box::new(${emitJsx(e, c)}))`,
+      hookDecl: (p, h, c) => emitHookDecl(p, h, c),
+      hookStmt: (h, c) => emitHookStmt(h, c) });
+    mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
+    mctx.returnKind = "value"; mctx.inMethod = true;
+    const binds: string[] = [];
+    if (propsPattern)
+      binds.push(emitPatternBind(propsPattern, "self.props.clone()", mctx));
+    for (const [n, slot] of stateNames) {
+      mctx.env.add(n);
+      binds.push(`let mut ${rustIdent(n)} = self.state.borrow()[${slot}].clone();`);
+    }
+    for (const n of setterNames.keys()) {
+      mctx.env.add(n);
+      binds.push(`let mut ${rustIdent(n)} = ${resolveName(n, mctx)};`);
+    }
+    let body = "";
+    if (fnExpr.k === "fn") {
+      fnExpr.params.forEach((p, i) => binds.push(emitPatternBind(p.pattern,
+        `args.get(${i}).cloned().unwrap_or(Value::Undefined)`, mctx)));
+      body = fnExpr.exprBody
+        ? `return ${emitExpr(fnExpr.exprBody, mctx)};`
+        : emitStmts(fnExpr.body, mctx);
+    }
+    return `fn local_${snake(name)}(&mut self, args: &[Value]) -> Value {\n` +
+      `${binds.join("\n")}\n${body}\nValue::Undefined\n}`;
+  });
   const effectMethods = effects.map((ef) =>
     methodFor(`effect_${ef.index}`, ef.fn, [...ctx.env], true));
   const dispatchArms = handlers.map((h) =>
@@ -404,6 +452,7 @@ impl ${structName} {
         }
     }
     ${handlerMethods.join("\n")}
+    ${localMethods.join("\n")}
     ${effectMethods.join("\n")}
 }
 `;
@@ -417,6 +466,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     node: string): string {
   if (!e.style) return "";
   const out: string[] = [];
+  const f32 = (n: number) => Number.isInteger(n) ? `${n}.0` : `${n}`;
   const px = (v: string): number | null => {
     const m = v.match(/^(-?[\d.]+)(px|rem|em)?$/);
     if (!m) return null;
@@ -425,9 +475,9 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
   };
   const length = (v: string): string | null => {
     if (v === "auto") return "Length::Auto";
-    if (v.endsWith("%")) return `Length::Percent(${parseFloat(v)})`;
+    if (v.endsWith("%")) return `Length::Percent(${f32(parseFloat(v))})`;
     const p = px(v);
-    return p === null ? null : `Length::Px(${p})`;
+    return p === null ? null : `Length::Px(${f32(p)})`;
   };
   const color = (v: string): string | null => {
     const m = v.match(/^#([0-9a-fA-F]{6})$/);
@@ -439,7 +489,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     const parts = v.split(/\s+/).map(px);
     if (parts.some((p) => p === null)) return null;
     const [t, r = t, b = t, l = r] = parts as number[];
-    return `Edges { top: ${t}, right: ${r}, bottom: ${b}, left: ${l} }`;
+    return `Edges { top: ${f32(t)}, right: ${f32(r)}, bottom: ${f32(b)}, left: ${f32(l)} }`;
   };
   for (const d of e.style.decls) {
     const v = d.value;
@@ -453,7 +503,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       case "display": set("display", rustStr(v) + ".to_string()"); break;
       case "flex-direction": set("flex_direction", rustStr(v) + ".to_string()"); break;
       case "gap": case "row-gap": case "column-gap":
-        set("gap", px(v)?.toString() ?? null); break;
+        set("gap", px(v) === null ? null : f32(px(v)!)); break;
       case "padding": set("padding", edges(v)); break;
       case "margin": set("margin", edges(v)); break;
       case "width": set("width", length(v)); break;
@@ -462,11 +512,11 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       case "min-height": set("min_height", length(v)); break;
       case "max-width": set("max_width", length(v)); break;
       case "max-height": set("max_height", length(v)); break;
-      case "flex-grow": set("flex_grow", v); break;
-      case "flex-shrink": set("flex_shrink", v); break;
+      case "flex-grow": set("flex_grow", f32(parseFloat(v))); break;
+      case "flex-shrink": set("flex_shrink", f32(parseFloat(v))); break;
       case "flex": {
         const g = v.split(/\s+/)[0];
-        if (g && !isNaN(parseFloat(g))) set("flex_grow", g);
+        if (g && !isNaN(parseFloat(g))) set("flex_grow", f32(parseFloat(g)));
         break;
       }
       case "align-items": set("align_items", rustStr(v) + ".to_string()"); break;
@@ -475,16 +525,16 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         set("background", color(v)); break;
       case "color": set("color", color(v)); break;
       case "border-width": case "border-top-width":
-        set("border_width", px(v)?.toString() ?? null); break;
+        set("border_width", px(v) === null ? null : f32(px(v)!)); break;
       case "border-color": set("border_color", color(v)); break;
-      case "border-radius": set("border_radius", px(v)?.toString() ?? null); break;
-      case "font-size": set("font_size", px(v)?.toString() ?? null); break;
+      case "border-radius": set("border_radius", px(v) === null ? null : f32(px(v)!)); break;
+      case "font-size": set("font_size", px(v) === null ? null : f32(px(v)!)); break;
       case "font-weight": {
         const w = parseInt(v);
         set("font_weight", isNaN(w) ? null : String(w));
         break;
       }
-      case "opacity": set("opacity", v); break;
+      case "opacity": set("opacity", f32(parseFloat(v))); break;
       case "overflow": case "overflow-x": case "overflow-y":
         set("overflow", rustStr(v) + ".to_string()"); break;
       case "position": set("position", rustStr(v) + ".to_string()"); break;

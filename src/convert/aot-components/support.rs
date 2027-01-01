@@ -255,11 +255,11 @@ pub fn v_method(recv: &Value, name: &str, args: &[Value]) -> Value {
                     .collect()),
                 "filter" => Value::arr(items.iter().enumerate()
                     .filter(|(i, v)| args[0]
-                        .call(&[v.clone(), Value::Num(*i as f64)]).truthy())
+                        .call(&[(**v).clone(), Value::Num(*i as f64)]).truthy())
                     .map(|(_, v)| v.clone()).collect()),
                 "find" => items.iter().enumerate()
                     .find(|(i, v)| args[0]
-                        .call(&[v.clone(), Value::Num(*i as f64)]).truthy())
+                        .call(&[(**v).clone(), Value::Num(*i as f64)]).truthy())
                     .map(|(_, v)| v.clone()).unwrap_or(Value::Undefined),
                 "some" => Value::Bool(items.iter().enumerate()
                     .any(|(i, v)| args[0]

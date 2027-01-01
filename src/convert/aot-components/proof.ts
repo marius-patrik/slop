@@ -54,6 +54,9 @@ fn main() {
     println!("=== ErrorDetails after dispatch (state change) ===");
     println!("{}", surface_tui::snapshot_text(&after, 80, 12,
         &surface_tui::TuiState::default()));
+    let after_json = serde_json::to_string(&after).unwrap();
+    println!("after tree contains 'Copied': {}", after_json.contains("Copied"));
+    println!("after tree contains 'Copy report': {}", after_json.contains("Copy report"));
     println!("host log: {:?}", host_log());
 }
 `;
@@ -99,10 +102,17 @@ if (import.meta.main) {
     mainRs,
     extraDeps: {
       "surface-tui": `{ path = "${join(SURFACES, "crates/surface-tui")}" }`,
-      "surface-rune": `{ path = "${join(SURFACES, "crates/surface-rune")}" }`,
-      rune: `{ git = "https://github.com/anomalyco/rune", rev = "ec612a2eae9ed1c13a577b1124bf7c8a426ab6bc", features = ["tooling"] }`,
     },
   });
+  // Rune only for the example, behind a feature so bin/lib checks stay fast.
+  const cargoToml = join(outDir, "Cargo.toml");
+  writeFileSync(cargoToml, readFileSync(cargoToml, "utf8")
+    .replace("\n[workspace]\n",
+      `surface-rune = { path = "${join(SURFACES, "crates/surface-rune")}", optional = true }\n` +
+      `rune = { git = "https://github.com/anomalyco/rune", rev = "ec612a2eae9ed1c13a577b1124bf7c8a426ab6bc", features = ["tooling"], optional = true }\n` +
+      `\n[features]\nrune-proof = ["dep:surface-rune", "dep:rune"]\n` +
+      `\n[[example]]\nname = "rune_proof"\nrequired-features = ["rune-proof"]\n` +
+      `\n[workspace]\n`));
   mkdirSync(join(outDir, "examples"), { recursive: true });
   writeFileSync(join(outDir, "examples/rune_proof.rs"), runeExample);
   console.log(`emitted ${result.components.length} components, ` +

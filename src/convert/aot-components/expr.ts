@@ -17,6 +17,8 @@ export type EmitHooks = {
   hookStmt?: (hook: Extract<Expr, { k: "hook" }>, ctx: EmitCtx) => string | null;
   /** Resolve an imported/unknown name to a Rust Value expression. */
   resolveName?: (name: string, ctx: EmitCtx) => string | null;
+  /** Rewrite a direct call `name(args)` (e.g. to a struct method). */
+  callName?: (name: string, argsRust: string, ctx: EmitCtx) => string | null;
 };
 
 export class EmitCtx {
@@ -25,12 +27,14 @@ export class EmitCtx {
   file = "";
   line = 1;
   returnKind: "value" | "node" = "value";
+  inMethod = false;
   constructor(public hooks: EmitHooks = {}) {}
   child(): EmitCtx {
     const c = new EmitCtx(this.hooks);
     c.env = new Set(this.env);
     c.losses = this.losses;
     c.file = this.file; c.line = this.line; c.returnKind = this.returnKind;
+    c.inMethod = this.inMethod;
     return c;
   }
   loss(tier: "T1" | "T2", construct: string, message: string) {
@@ -153,7 +157,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       if (e.value === null) return "Value::Null";
       if (typeof e.value === "boolean") return `Value::Bool(${e.value})`;
       if (typeof e.value === "number")
-        return `Value::Num(${Number.isFinite(e.value) ? e.value : "f64::NAN"})`;
+        return `Value::Num(${Number.isFinite(e.value) ? (Number.isInteger(e.value) ? e.value + ".0" : e.value) : "f64::NAN"})`;
       return `Value::s(${rustStr(String(e.value))})`;
     case "undef": return "Value::Undefined";
     case "bigint":
@@ -181,6 +185,10 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "index":
       return `${emitExpr(e.object, ctx)}.index(&${emitExpr(e.index, ctx)})`;
     case "call": {
+      if (e.callee.k === "name" && ctx.hooks.callName) {
+        const r = ctx.hooks.callName(e.callee.name, emitArgs(e.args, ctx), ctx);
+        if (r) return r;
+      }
       // method call: recv.name(args) keeps receiver semantics
       if (e.callee.k === "member") {
         return `v_method(&${emitExpr(e.callee.object, ctx)}, ` +
