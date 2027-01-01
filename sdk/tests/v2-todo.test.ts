@@ -18,7 +18,7 @@ import { makeRegistry } from "../examples/todo-v2/main.ts";
 // One sequence, both components, every surface must reproduce it exactly.
 // Host is tsHost: the Rust crates are generated + handwritten but NOT
 // compiled in this environment (no cargo), so no Rust parity is claimed
-// here — see sdk/examples/todo-v2/README.md.
+// here — see .agents/PRD.md §11.
 const SEQ: { component: string; action: string; input: Record<string, unknown> }[] = [
   { component: "Todo", action: "add", input: { title: "ship it" } },
   { component: "Todo", action: "add", input: { title: "write tests" } },

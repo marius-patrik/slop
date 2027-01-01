@@ -10,7 +10,7 @@
 // di, rpc, serialization, compression, decimal)
 // deriving 4552 ordered pair mappings (frameworkPairCoverage()
 // generates the accounting), plus
-// hand-written pairs merged over the derived ones. See docs/FRAMEWORKS.md.
+// hand-written pairs merged over the derived ones. See .agents/PRD.md §6.
 // Concept honesty: an identity alias is same spelling in the target,
 // not T0 equivalence; a shared concept is a T1 rename for review; a
 // concept only the source has stays verbatim, reported unmapped with

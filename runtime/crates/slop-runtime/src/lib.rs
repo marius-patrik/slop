@@ -1,5 +1,5 @@
 //! slop-runtime: executes `slop.convert/1` IR bundles.
-//! See docs/ONE-CONVERSION.md in the slop repo for the contract.
+//! See .agents/PRD.md §8 in the slop repo for the contract.
 
 pub mod eval;
 pub mod host;

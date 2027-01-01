@@ -11,7 +11,7 @@
 // typed emitter, so number is f64 and string is String throughout.
 // Anything outside the subset is a
 // named T2 refusal in the loss report — never a silent rewrite.
-// Exact subset: docs/TSX-RUNE.md.
+// Exact subset: .agents/PRD.md §5.
 import { Losses, Refusal, type LossReport } from "../loss";
 import {
   defaultRustFnRegistry, RustFnRegistry,

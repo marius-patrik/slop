@@ -727,7 +727,7 @@ function tsClient(from: StitchModule, to: StitchModule, seam: SeamKind, used: St
   // in-process-ffi
   return head +
     `// Native library loaded in-process (Bun FFI; Node: swap for koffi).\n` +
-    `// Strings/arrays/records cross as copied buffers — see docs/STITCHING.md.\n` +
+    `// Strings/arrays/records cross as copied buffers — see .agents/PRD.md §12.\n` +
     `import { dlopen, FFIType } from "bun:ffi";\n` +
     `const lib = dlopen(process.env.${env} ?? "lib${to.id}.so", {\n` +
     used.map((e) => `  ${e.name}: { args: [${e.params.map(() => "FFIType.cstring").join(", ")}], returns: FFIType.cstring }, // JSON-in/JSON-out C ABI stub`).join("\n") +

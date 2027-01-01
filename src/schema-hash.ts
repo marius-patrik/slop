@@ -1,5 +1,5 @@
 // Schema hash + version handshake — INV: mismatch is a refusal naming both
-// hashes, never silent drift (docs/dfnew-adr-04-surfaces-selfhost.md §5).
+// hashes, never silent drift (.agents/PRD.md §5).
 //
 // Two hashes over canonical JSON (sorted keys, no whitespace):
 //   semantic — what a peer must agree on to interoperate. Documentation-only

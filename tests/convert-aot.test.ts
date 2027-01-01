@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { execSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
+// Cargo fixtures must not build in /tmp (512M tmpfs on the VM).
+const tmpdir = () => join(homedir(), "workspace", "tmp-work");
 import { join } from "node:path";
 import { convertFunctions } from "../src/convert/aot/functions";
 import { rustType, sanitizeIdent } from "../src/convert/aot/emit";

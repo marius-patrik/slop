@@ -8,7 +8,7 @@
 // INVARIANT: proof terms, tactics, theorems/lemmas, spec clauses
 // (requires/ensures/invariant/decreases), dependent/refinement types, axioms,
 // sorry/admit/holes are native T2 — never silently dropped or approximated.
-// See docs/PROOF.md for the exact subset per language.
+// See .agents/PRD.md §6 for the exact subset per language.
 import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
 import { T } from "../ir";
 import { Losses } from "../loss";

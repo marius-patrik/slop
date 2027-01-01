@@ -13,7 +13,7 @@
 // Host: tsHost (the TS fallback impls). The Rust crates under rust-todo/
 // and rust-timer/ are generated from the same schemas (gen.ts) but are
 // NOT compiled in this environment (no cargo) — nothing here claims
-// Rust/WASM parity for these two components. See README.md.
+// Rust/WASM parity for these two components. See .agents/PRD.md §11.
 import { tsHost } from "../../src/v2/core.ts";
 import {
   Registry,

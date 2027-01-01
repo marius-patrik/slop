@@ -307,12 +307,12 @@ function list(all = false): void {
   console.log("\nFramework pair presets (import/alias/call mappings):");
   for (const f of pairs) console.log(`  ${f.name.padEnd(24)} ${f.id}`);
   console.log("\nNo pair preset? Still translates the host language, API kept verbatim, reported T1.");
-  console.log("Pair whose host language has no preset yet fails as unknown language (see docs/TRANSLATOR.md).");
+  console.log("Pair whose host language has no preset yet fails as unknown language (see .agents/PRD.md §6).");
   if (!all) return;
   const stats = taxonomyStats();
   console.log(`\nTaxonomy: ${stats.total} known formats ` +
     `(${stats.implemented} implemented, ${stats.spec} spec, ${stats.registered} registered).`);
-  console.log("Registered = known by name, no preset yet: translation refuses T2 naming what is needed (docs/TAXONOMY.md).");
+  console.log("Registered = known by name, no preset yet: translation refuses T2 naming what is needed (.agents/PRD.md appendix A).");
   let category = "";
   for (const e of listTaxonomy()) {
     if (e.category !== category) { category = e.category; console.log(`\n  [${category}]`); }

@@ -261,7 +261,7 @@ print("hello" + "-" + name)
   {
     // dict + list index/for. append()/len() are deliberately not used:
     // they currently emit untranslated (nums.append / len(nums)) and
-    // run-fail on TS/JS — see docs/VERIFY.md. This case pins what works.
+    // run-fail on TS/JS — see .agents/PRD.md §13. This case pins what works.
     name: "collections-dict-list",
     tags: ["dict", "for-each"],
     from: "python",

@@ -2,7 +2,7 @@
 // config / hardware / proof / esoteric format slop knows BY NAME, whether or
 // not a translator preset exists for it yet.
 //
-// Honesty contract (docs/TAXONOMY.md):
+// Honesty contract (.agents/PRD.md appendix A):
 //   status "implemented" — a hand preset exists (preset: "lang/<id>").
 //   status "spec"        — a spec-driven preset exists (presetFromSpec).
 //   status "registered"  — known, named, categorized — and NOT translatable.
@@ -703,7 +703,7 @@ export function assertImplemented(query: string): TaxonomyEntry {
         x.aliases.some((a) => norm(a).includes(q)))
       .slice(0, 8).map((x) => x.name);
     throw new Error(
-      `unknown language "${query}" — not in the taxonomy (${TAXONOMY.length} entries, docs/TAXONOMY.md)` +
+      `unknown language "${query}" — not in the taxonomy (${TAXONOMY.length} entries, .agents/PRD.md appendix A)` +
       (near.length ? `; near matches: ${near.join(", ")}` : ""));
   }
   if (isImplemented(e)) return e;

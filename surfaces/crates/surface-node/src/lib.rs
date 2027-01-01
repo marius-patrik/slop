@@ -1,6 +1,6 @@
 //! Canonical node tree shared by every surface (Rune GUI, ratatui TUI).
 //!
-//! This mirrors the runtime contract in docs/ONE-CONVERSION.md: the runtime
+//! This mirrors the runtime contract in .agents/PRD.md §8: the runtime
 //! executes the IR bundle and produces this tree; surfaces only render it and
 //! send dispatch events back. Style declarations are already resolved
 //! (Tailwind + inline + theme tokens); class strings are not the source of
