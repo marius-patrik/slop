@@ -483,7 +483,8 @@ async function indexTree(root: string, files: string[]): Promise<Map<string, Mod
     return infos;
   }
   const aliases = loadAliases(root);
-  const nWorkers = Math.max(1, Math.min(cpus().length, 16, files.length));
+  const workerCap = Number(process.env.SLOP_CONVERT_WORKERS) || 8;
+  const nWorkers = Math.max(1, Math.min(cpus().length, workerCap, files.length));
   let next = 0;
   await new Promise<void>((resolveAll) => {
     let alive = 0;
