@@ -124,7 +124,7 @@ export function rustType(ty: string | undefined):
   if (arr) {
     const inner = rustType(arr[1]);
     if (inner) return {
-      rust: `Vec<${inner.rust}>`,
+      rust: `std::vec::Vec<${inner.rust}>`,
       toValue: (e) => `Value::array(${e}.into_iter().map(|v| ${inner.toValue("v")}).collect())`,
       fromValue: (e) => `(${e}).iter_values().into_iter().map(|v| ${inner.fromValue("v")}).collect()`,
     };
@@ -134,7 +134,7 @@ export function rustType(ty: string | undefined):
   if (opt) {
     const inner = rustType(opt[1] === "null" || opt[1] === "undefined" ? opt[2] : opt[1]);
     if (inner) return {
-      rust: `Option<${inner.rust}>`,
+      rust: `std::option::Option<${inner.rust}>`,
       toValue: (e) => `match ${e} { Some(v) => ${inner.toValue("v")}, None => Value::Null }`,
       fromValue: (e) => `match ${e} { Value::Null | Value::Undefined => None, v => Some(${inner.fromValue("v")}) }`,
     };
@@ -621,7 +621,9 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
     loss(env, "T1", "aot/capture-mutation",
       `closure captures ${mutated.join(", ")} by clone; assignments to captured variables do not propagate to the outer scope`);
   const captureCode = captures.map((n) =>
-    `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ");
+    `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
+    (scope.thisName && containsKind(e.body ?? e.exprBody, new Set(["this"]))
+      ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
   const innerScope: Scope = { locals: new Set(captures), thisName: scope.thisName };
   const body = emitFnBody(env, innerScope, e);
   return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${body} }) }`;
@@ -668,7 +670,9 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
   collectNames(e.members, names);
   const captures = [...names].filter((n) => scope.locals.has(n));
   const captureCode = captures.map((n) =>
-    `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ");
+    `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
+    (scope.thisName && containsKind(e.body ?? e.exprBody, new Set(["this"]))
+      ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
   return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
 }
 
@@ -722,9 +726,25 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
           scope.locals.add(s.name);
           return `let mut ${identLocal(s.name)} = ${code};`;
         }
-        if (caps.length)
+        if (caps.length) {
+          // Recursive + capturing: impl fn item takes captures as a
+          // hidden slice; wrapper closure (and the self-binding inside
+          // impl) clone them. Mutations do not propagate (named loss).
           loss(env, "T1", "aot/fndecl-capture",
-            `recursive function declaration '${s.name}' references outer locals (${caps.join(", ")}); emitted as Rust fn item without captures, those names resolve to module/global scope`);
+            `recursive function declaration '${s.name}' captures outer locals (${caps.join(", ")}) by clone; assignments to them do not propagate`);
+          const impl = sanitizeIdent(s.name) + "_impl";
+          const capScope: Scope = { locals: new Set([...caps, s.name]),
+            thisName: scope.thisName };
+          const binds = caps.map((n, i) =>
+            `let mut ${identLocal(n)} = __caps[${i}].clone();`).join(" ");
+          const selfBind = `let mut ${identLocal(s.name)} = ` +
+            `{ let __caps = __caps.to_vec(); Value::func(move |__a: &[Value]| ${impl}(__a, &__caps)) };`;
+          const body = emitFnBody(env, capScope, s.fn);
+          const capArgs = caps.map((n) => `${identLocal(n)}.clone()`).join(", ");
+          return `fn ${impl}(__args: &[Value], __caps: &[Value]) -> Value { ${binds} ${selfBind} ${body} }\n` +
+            `let mut ${identLocal(s.name)} = { let __caps = vec![${capArgs}]; ` +
+            `Value::func(move |__a: &[Value]| ${impl}(__a, &__caps)) };`;
+        }
         return `fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${emitFnBody(env, fnScope, s.fn)} }\nlet mut ${identLocal(s.name)} = Value::func(|__a: &[Value]| ${sanitizeIdent(s.name)}(__a));`;
       }
       return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.fn)};`;
@@ -906,8 +926,11 @@ export function emitInterface(name: string, text: string): string | null {
     if (!fm) return null;
     const t = rustType(fm[3]!.trim());
     if (!t) return null;
-    fields.push(`pub ${sanitizeIdent(fm[1]!)}: ${fm[2] ? `Option<${t.rust}>` : t.rust}`);
+    fields.push(`pub ${sanitizeIdent(fm[1]!)}: ${fm[2] ? `std::option::Option<${t.rust}>` : t.rust}`);
   }
   if (!fields.length) return null;
-  return `#[derive(Clone, Debug)]\npub struct ${sanitizeIdent(name)} { ${fields.join(", ")} }`;
+  // User interfaces named Vec/Option/String/... shadow std prelude.
+  const structName = /^(Vec|Option|String|Box|Result|Some|None|Ok|Err)$/
+    .test(name) ? name + "Interface" : sanitizeIdent(name);
+  return `#[derive(Clone, Debug)]\npub struct ${structName} { ${fields.join(", ")} }`;
 }

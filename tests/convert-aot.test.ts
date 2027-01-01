@@ -55,8 +55,8 @@ describe("aot emitter units", () => {
   });
   test("rustType maps simple annotations only", () => {
     expect(rustType("string")?.rust).toBe("String");
-    expect(rustType("number[]")?.rust).toBe("Vec<f64>");
-    expect(rustType("string | null")?.rust).toBe("Option<String>");
+    expect(rustType("number[]")?.rust).toBe("std::vec::Vec<f64>");
+    expect(rustType("string | null")?.rust).toBe("std::option::Option<String>");
     expect(rustType("Record<string, number>")).toBeNull();
   });
 });
