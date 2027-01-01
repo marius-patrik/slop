@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { loadAliases, makeResolver } from "../frontend/resolve";
 import { lowerModule } from "../frontend/lower";
 import { emitCrate, lossSummary } from "./emit";
+import { deriveRemBase } from "./rem-base";
 
 const DOCKFLOW = "/home/hatch/workspace/dockflow";
 const SURFACES = join(import.meta.dir, "..", "..", "..", "surfaces");
@@ -136,7 +137,10 @@ if (import.meta.main) {
       }
   }
   console.log(`closure: ${seen.size} modules, ${components.length} components`);
+  const remBase = deriveRemBase(DOCKFLOW);
+  console.log(`rem base: ${remBase.px}px (${remBase.source})`);
   const result = emitCrate(modules, components, {
+    remBasePx: remBase.px,
     outDir, crateName: "wf2-proof",
     surfaceNodePath: join(SURFACES, "crates/surface-node"),
     mainRs,

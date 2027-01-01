@@ -194,7 +194,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, text);
     }
-    log(`  server: ${procedures.length} procedures -> server/{axum.rs,clap.rs,mcp-tools.json,registry.json}`);
+    log(`  server: ${procedures.length} procedures -> server/{axum.rs,cli.rs,cli-registry.json,mcp-tools.json,registry.json}`);
   }
 
   // Workflows 1+2: functions -> .rs tree (+TSX unchanged), components -> Rust.
@@ -213,7 +213,11 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     let wf2Info: Record<string, unknown> = { skipped: "no IR from frontend adapter" };
     if (ir) {
       const { emitCrate } = await import("../aot-components/emit");
+      const { deriveRemBase } = await import("../aot-components/rem-base");
+      const remBase = deriveRemBase(appPath);
+      log(`  rem base: ${remBase.px}px (${remBase.source})`);
       const wf2 = emitCrate(ir.modules, ir.components, {
+        remBasePx: remBase.px,
         outDir: join(outDir, "components-rust"),
         surfaceNodePath: join(slopRoot, "surfaces", "crates", "surface-node"),
       });
@@ -223,7 +227,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       writeFileSync(manifest, readFileSync(manifest, "utf8")
         .replace(join(slopRoot, "surfaces", "crates", "surface-node"),
                  "../crates/surfaces/crates/surface-node"));
-      wf2Info = { components: wf2.components.length, losses: wf2.losses.length,
+      wf2Info = { remBase, components: wf2.components.length, losses: wf2.losses.length,
                   wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length };
       log(`  wf2: ${wf2.components.length} components, ${wf2.losses.length} losses`);
     } else {

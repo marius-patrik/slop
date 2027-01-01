@@ -17,6 +17,8 @@ export type EmitCrateOptions = {
   /** path to surface-node crate (surfaces track) */
   surfaceNodePath: string;
   mainRs?: string;
+  /** px value of 1rem in the source app (deriveRemBase); default 16 */
+  remBasePx?: number;
   extraDeps?: Record<string, string>; // name -> toml value
 };
 
@@ -74,7 +76,8 @@ function writeModTree(root: string, files: Map<string, string>,
 }
 
 export function emitComponents(modules: Module[],
-    components: ComponentIndex[]): EmittedComponent[] {
+    components: ComponentIndex[],
+    opts: { remBasePx?: number } = {}): EmittedComponent[] {
   const known = buildComponentResolver(modules, components);
   const byModule = new Map(modules.map((m) => [m.id, m]));
   const out: EmittedComponent[] = [];
@@ -82,7 +85,7 @@ export function emitComponents(modules: Module[],
   for (const comp of components) {
     const mod = byModule.get(comp.module);
     if (!mod) continue;
-    const emitted = emitComponent(mod, comp, known);
+    const emitted = emitComponent(mod, comp, known, opts);
     const key = `${emitted.rustModule}::${emitted.structName}`;
     if (seen.has(key)) {
       emitted.losses.push({ tier: "T1", construct: "wf2/duplicate-component",
@@ -99,7 +102,7 @@ export function emitComponents(modules: Module[],
 
 export function emitCrate(modules: Module[], components: ComponentIndex[],
     opts: EmitCrateOptions): EmitCrateResult {
-  const emitted = emitComponents(modules, components);
+  const emitted = emitComponents(modules, components, opts);
   const losses = emitted.flatMap((c) => c.losses);
   const wf1Map = new Map<string, Wf1Ref>();
   for (const c of emitted) for (const r of c.wf1Refs)

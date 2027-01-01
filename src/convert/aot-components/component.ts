@@ -82,7 +82,9 @@ export function findComponentFn(mod: Module, name: string): Expr | null {
 }
 
 export function emitComponent(mod: Module, comp: ComponentIndex,
-    knownComponents: Set<string> | ComponentResolver): EmittedComponent {
+    knownComponents: Set<string> | ComponentResolver,
+    opts: { remBasePx?: number } = {}): EmittedComponent {
+  const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
   const wf1Refs: Wf1Ref[] = [];
@@ -436,7 +438,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         return wrap(`{ let mut __n = Node::new(Kind::Icon); ` +
           `__n.attrs.insert("icon".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-          `${styleCode(e, c, "__n")} __n }`);
+          `${styleCode(e, c, "__n", remBasePx)} __n }`);
       }
       const resolved: ResolvedComponent | null =
         knownComponents instanceof Set
@@ -475,7 +477,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `let mut __n = __child.render(); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           (keyExpr ? `__n.key = Some((${keyExpr}).to_js_string()); ` : "") +
-          `${styleCode(e, c, "__n")} __n }`;
+          `${styleCode(e, c, "__n", remBasePx)} __n }`;
       }
       // Semantic host components with exact element equivalents.
       const hostKind = imp?.source === "react" &&
@@ -500,7 +502,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `__n.children = ${childVec}; ${spreadCode}` +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-          ` ${styleCode(e, c, "__n")} __n }`;
+          ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
       }
       const classified = knownComponents instanceof Set ? null
         : knownComponents.classifyTag(mod, tag);
@@ -512,7 +514,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           `__n.children = ${childVec}; ${spreadCode}` +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
-          ` ${styleCode(e, c, "__n")} __n }`;
+          ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
       }
       if (classified === "dynamic")
         c.loss("T1", "wf2/dynamic-component",
@@ -531,7 +533,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         `__n.children = ${childVec}; ${spreadCode}` +
         attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
         (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-        ` ${styleCode(e, c, "__n")} __n }`;
+        ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
     }
 
     const decls = e.style?.decls ?? [];
@@ -546,7 +548,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
       (keyExpr ? ` __n.key = Some((${keyExpr}).to_js_string());` : "") +
       (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-      ` ${styleCode(e, c, "__n")} __n }`);
+      ` ${styleCode(e, c, "__n", remBasePx)} __n }`);
   }
 
   // ---- render body ----
@@ -837,7 +839,7 @@ impl ${structName} {
 // to name-drop. Variant decls emit into Style.variants layers. Nothing is
 // silently dropped; unresolvable values are named wf2/style-value losses.
 function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
-    node: string): string {
+    node: string, remBasePx: number): string {
   if (!e.style) return "";
   const out: string[] = [];
   const f32 = (n: number): string | null => !Number.isFinite(n) ? null
@@ -919,7 +921,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       const n = parseFloat(m[1]!);
       switch (m[2]) {
         case "%": return { px: 0, percent: n };
-        case "rem": case "em": return { px: n * 16, percent: 0 };
+        case "rem": case "em": return { px: n * remBasePx, percent: 0 };
         case "vh": case "vw": case "ch": return null; // handled by length()
         default: return { px: n, percent: 0 };
       }
