@@ -483,9 +483,8 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
 
   if (initStmts.length) {
     const scope = { locals: new Set<string>() };
-    const body = emitStmts(env, scope, initStmts)
-      .replace(/return Value::Undefined;/g, "return;");
-    lines.push(`pub fn __init() { ${body} }`);
+    const body = emitStmts(env, scope, initStmts);
+    lines.push(`pub fn __init() -> Value { ${body} Value::Undefined }`);
     loss(env, "T1", "aot/module-init",
       "top-level side-effect statements emitted into __init(); not run automatically on import");
   }

@@ -48,7 +48,9 @@ const RUST_KEYWORDS = new Set(["as", "async", "await", "break", "const", "contin
   "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl",
   "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
   "self", "Self", "static", "struct", "super", "trait", "true", "type",
-  "unsafe", "use", "where", "while", "gen", "try"]);
+  "unsafe", "use", "where", "while", "gen", "try", "box", "do", "final",
+  "macro", "priv", "typeof", "unsized", "virtual", "yield", "abstract",
+  "become", "override", "async", "await", "dyn", "static"]);
 
 export function sanitizeIdent(name: string): string {
   let s = name.replace(/[^A-Za-z0-9_]/g, "_");
@@ -61,6 +63,12 @@ export function sanitizeIdent(name: string): string {
 /** File/dir segment -> Rust module identifier (file keeps this name too). */
 export function sanitizeMod(name: string): string {
   return sanitizeIdent(name).replace(/^r#/, "");
+}
+
+/** Locals are v_-prefixed: a local may not shadow a module static in Rust
+ *  (E0530), and TS names may be Rust keywords. */
+export function identLocal(name: string): string {
+  return name === "_" ? "_" : sanitizeIdent("v_" + name);
 }
 
 export function rustStr(s: string): string {
@@ -86,10 +94,10 @@ const GLOBALS = new Set(["Math", "JSON", "Object", "Array", "String", "Number",
   "Request", "Response", "Event", "CustomEvent", "AbortController", "Image",
   "Audio", "HTMLElement", "Element", "Node", "atob", "btoa", "crypto"]);
 
-export type Scope = { locals: Set<string>; thisName?: string };
+export type Scope = { locals: Set<string>; thisName?: string; fnItems?: Set<string> };
 
 export function childScope(scope: Scope): Scope {
-  return { locals: new Set(scope.locals), thisName: scope.thisName };
+  return { locals: new Set(scope.locals), thisName: scope.thisName, fnItems: scope.fnItems };
 }
 
 /** Simple TS type -> typed Rust. Null when not simple (dynamic Value). */
@@ -177,7 +185,9 @@ function containsKind(node: unknown, kinds: Set<string>): boolean {
 
 /** Resolve a bare name reference to Rust code producing a Value. */
 export function emitName(env: EmitEnv, scope: Scope, name: string): string {
-  if (scope.locals.has(name)) return `${sanitizeIdent(name)}.clone()`;
+  if (scope.fnItems?.has(name) && !scope.locals.has(name))
+    return `Value::func(|__a: &[Value]| ${sanitizeIdent(name)}(__a))`;
+  if (scope.locals.has(name)) return `${identLocal(name)}.clone()`;
   const imp = env.imports.get(name);
   if (imp) return emitImportValue(env, imp);
   const kind = env.moduleNames.get(name);
@@ -218,6 +228,8 @@ export function emitImportValue(env: EmitEnv, imp: ImportRef): string {
 
 /** Direct-call target for a callee, when statically known. */
 function directCall(env: EmitEnv, scope: Scope, callee: Expr): string | null {
+  if (callee.k === "name" && scope.fnItems?.has(callee.name) &&
+      !scope.locals.has(callee.name)) return sanitizeIdent(callee.name);
   if (callee.k === "name" && !scope.locals.has(callee.name)) {
     const imp = env.imports.get(callee.name);
     if (imp && (imp.kind === "fn" || imp.kind === "class" || imp.kind === "host")) {
@@ -259,7 +271,7 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
     case "undef": return "Value::Undefined";
     case "bigint":
       loss(env, "T1", "aot/bigint", "bigint literal emitted as f64 number; precision beyond 2^53 lost");
-      return `Value::Num(${Number(e.value) || 0})`;
+      return `Value::Num(${(Number(e.value) || 0).toFixed(1)})`;
     case "regex":
       loss(env, "T1", "aot/regex",
         "RegExp emitted as pattern object; rt test/exec are literal-substring, not a regex engine");
@@ -287,7 +299,7 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       const direct = directCall(env, scope, { k: "name", name: e.name });
       if (direct) return `${direct}(${emitArgs(env, scope, e.args)})`;
       if (scope.locals.has(e.name))
-        return `rt::call_value(&${sanitizeIdent(e.name)}.clone(), ${emitArgs(env, scope, e.args)})`;
+        return `rt::call_value(&${identLocal(e.name)}.clone(), ${emitArgs(env, scope, e.args)})`;
       loss(env, "T1", "aot/hook-host",
         `hook ${e.name} has no Rust function in scope; emitted as rt::hook host obligation`);
       return `rt::hook(${rustStr(e.name)}, ${emitArgs(env, scope, e.args)})`;
@@ -469,7 +481,7 @@ export function emitAssignTarget(env: EmitEnv, scope: Scope,
                                  target: Expr | Pattern, valueCode: string): string {
   if ("k" in target && target.k === "name" && !("object" in target)) {
     const name = (target as { name: string }).name;
-    if (scope.locals.has(name)) return `${sanitizeIdent(name)} = ${valueCode};`;
+    if (scope.locals.has(name)) return `${identLocal(name)} = ${valueCode};`;
     const kind = env.moduleNames.get(name);
     if (kind === "mutex") return `*${sanitizeIdent(name)}.lock().unwrap() = ${valueCode};`;
     if (kind) {
@@ -479,7 +491,7 @@ export function emitAssignTarget(env: EmitEnv, scope: Scope,
     loss(env, "T1", "aot/assign-undeclared",
       `assignment to undeclared '${name}' emitted as local declaration`);
     scope.locals.add(name);
-    return `let mut ${sanitizeIdent(name)} = ${valueCode};`;
+    return `let mut ${identLocal(name)} = ${valueCode};`;
   }
   const t = target as Expr;
   if (t.k === "member")
@@ -517,7 +529,7 @@ export function bindPattern(env: EmitEnv, scope: Scope, pat: Pattern,
   switch (pat.k) {
     case "name": {
       if (pat.name === "_") return `let _ = ${valueCode};`;
-      const id = sanitizeIdent(pat.name);
+      const id = identLocal(pat.name);
       if (decl || !scope.locals.has(pat.name)) {
         scope.locals.add(pat.name);
         return `let mut ${id} = ${valueCode};`;
@@ -572,7 +584,7 @@ export function paramPrologue(env: EmitEnv, scope: Scope, params: Param[]): stri
       lines.push(bindPattern(env, scope, p.pattern, `rt::arg(__args, ${i})`, true));
     }
     if (p.paramProperty && p.pattern.k === "name" && scope.thisName) {
-      lines.push(`${scope.thisName}.set(${rustStr(p.pattern.name)}, ${sanitizeIdent(p.pattern.name)}.clone());`);
+      lines.push(`${scope.thisName}.set(${rustStr(p.pattern.name)}, ${identLocal(p.pattern.name)}.clone());`);
     }
   });
   return lines.join("\n");
@@ -609,7 +621,7 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
     loss(env, "T1", "aot/capture-mutation",
       `closure captures ${mutated.join(", ")} by clone; assignments to captured variables do not propagate to the outer scope`);
   const captureCode = captures.map((n) =>
-    `let mut ${sanitizeIdent(n)} = ${sanitizeIdent(n)}.clone();`).join(" ");
+    `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ");
   const innerScope: Scope = { locals: new Set(captures), thisName: scope.thisName };
   const body = emitFnBody(env, innerScope, e);
   return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${body} }) }`;
@@ -656,7 +668,7 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
   collectNames(e.members, names);
   const captures = [...names].filter((n) => scope.locals.has(n));
   const captureCode = captures.map((n) =>
-    `let mut ${sanitizeIdent(n)} = ${sanitizeIdent(n)}.clone();`).join(" ");
+    `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ");
   return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
 }
 
@@ -696,7 +708,8 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     case "fnDecl": {
       scope.locals.add(s.name);
       if (s.fn.k === "fn") {
-        const fnScope: Scope = { locals: new Set(), thisName: scope.thisName };
+        const fnScope: Scope = { locals: new Set(), thisName: scope.thisName,
+          fnItems: new Set([...(scope.fnItems ?? []), s.name]) };
         // Hoisted Rust fn item: recursion works, captures do not.
         const names = new Set<string>();
         collectNames(s.fn.body, names);
@@ -704,13 +717,13 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
         if (caps.length)
           loss(env, "T1", "aot/fndecl-capture",
             `function declaration '${s.name}' references outer locals (${caps.join(", ")}); emitted as Rust fn item without captures, those names resolve to module/global scope`);
-        return `fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${emitFnBody(env, fnScope, s.fn)} }\nlet mut ${sanitizeIdent(s.name)} = Value::func(|__a: &[Value]| ${sanitizeIdent(s.name)}(__a));`;
+        return `fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${emitFnBody(env, fnScope, s.fn)} }\nlet mut ${identLocal(s.name)} = Value::func(|__a: &[Value]| ${sanitizeIdent(s.name)}(__a));`;
       }
-      return `let mut ${sanitizeIdent(s.name)} = ${emitExpr(env, scope, s.fn)};`;
+      return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.fn)};`;
     }
     case "classDecl":
       scope.locals.add(s.name);
-      return `let mut ${sanitizeIdent(s.name)} = ${emitExpr(env, scope, s.class)};`;
+      return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.class)};`;
     case "return":
       return s.value ? `return ${emitExpr(env, scope, s.value)};` : "return Value::Undefined;";
     case "if": {
@@ -823,11 +836,11 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
           if (m.value.k === "lit" && typeof m.value.value === "number")
             next = m.value.value + 1;
         } else {
-          v = `Value::Num(${next})`; next++;
+          v = `Value::Num(${next.toFixed(1)})`; next++;
         }
         return `(${rustStr(m.name)}.to_string(), ${v})`;
       });
-      return `let mut ${sanitizeIdent(s.name)} = Value::object(vec![${pairs.join(", ")}]);`;
+      return `let mut ${identLocal(s.name)} = Value::object(vec![${pairs.join(", ")}]);`;
     }
     case "namespace":
       loss(env, "T1", "aot/namespace",
@@ -863,7 +876,7 @@ export function emitTypedWrapper(env: EmitEnv, name: string,
     if (p.pattern.k !== "name") return null;
     const t = rustType(p.pattern.ty ?? p.ty);
     if (!t) return null;
-    typedParams.push({ name: sanitizeIdent(p.pattern.name), rust: t.rust, toValue: t.toValue });
+    typedParams.push({ name: identLocal(p.pattern.name), rust: t.rust, toValue: t.toValue });
   }
   const ret = retTy ? rustType(retTy) : null;
   if (retTy && !ret) return null;
