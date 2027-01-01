@@ -521,6 +521,9 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const free = new Set<string>();
       freeNames(e.body, paramNames, free);
       freeNames(e.exprBody, paramNames, free);
+      // Param defaults are emitted inside the closure and may reference
+      // outer locals: (s, view = layout(s)) => ...
+      for (const p of e.params) freeNames(p.pattern, paramNames, free);
       const caps = [...free].filter((n) =>
         ctx.env.has(n) && !paramNames.has(n));
       for (const n of ctx.hooks.extraCaptures?.(free, ctx) ?? [])
