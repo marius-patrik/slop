@@ -68,6 +68,8 @@ export function varhoist(cmd: string): number {
   var bindings = null;
   return result;
 }
+const self = { id: "me" };
+export function selfId(): string { return self.id; }
 export function notePattern(): string {
   const money = (n: number) => "$" + n;
   const centre = { note: noteFor(5, 3) };
@@ -155,6 +157,8 @@ fn main() {
     assert!(!(hk.call)(&[]).to_string_js().is_empty());
     let np = reg.iter().find(|e| e.name == "notePattern").expect("notePattern");
     assert_eq!((np.call)(&[]).to_string_js(), "$2 over");
+    let si = reg.iter().find(|e| e.name == "selfId").expect("selfId");
+    assert_eq!((si.call)(&[]).to_string_js(), "me");
     println!("giant ok");
 }
 `);

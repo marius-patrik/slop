@@ -60,7 +60,9 @@ export function sanitizeIdent(name: string): string {
   let s = name.replace(/[^A-Za-z0-9_]/g, "_");
   if (!s) s = "_";
   if (/^[0-9]/.test(s)) s = "_" + s;
-  if (RUST_KEYWORDS.has(s)) s = "r#" + s;
+  // self/Self/super/crate cannot be raw identifiers either.
+  if (["self", "Self", "super", "crate"].includes(s)) s = s + "_";
+  else if (RUST_KEYWORDS.has(s)) s = "r#" + s;
   return s;
 }
 
