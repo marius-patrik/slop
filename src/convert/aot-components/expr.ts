@@ -350,7 +350,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         || (ctx.env.has(n) && ![...e.params].some((p) =>
           patternNames(p.pattern).has(n))));
       const capLines = [...new Set(caps)]
-        .map((n) => `let ${rustIdent(n)} = ${rustIdent(n)}.clone();`).join("\n");
+        .map((n) => `let mut ${rustIdent(n)} = ${rustIdent(n)}.clone();`).join("\n");
       if (e.async) ctx.loss("T1", "wf2/async-fn",
         "async function emitted as synchronous Rust closure; await is identity");
       return `{ ${capLines} Value::func(move |args: &[Value]| -> Value { ` +

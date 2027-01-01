@@ -89,16 +89,19 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   const setterNames = new Map<string, number>();  // setter name -> slot
   let hookSlot = 0;
 
+  let inNew = false;
   const resolveName = (name: string, ctx: EmitCtx): string | null => {
     if (setterNames.has(name)) {
       const slot = setterNames.get(name)!;
+      if (inNew) return `host(${rustStr("setState:" + slot)})`;
       return `{ let __st = self.state.clone(); Value::func(move |args: &[Value]| { ` +
         `let mut __s = __st.borrow_mut(); let __v = args.get(0).cloned()` +
         `.unwrap_or(Value::Undefined); __s[${slot}] = match &__v { ` +
         `Value::Func(f) => f(&[__s[${slot}].clone()]), _ => __v }; Value::Undefined }) }`;
     }
     if (stateNames.has(name))
-      return `self.state.borrow()[${stateNames.get(name)}].clone()`;
+      return inNew ? `__inits[${stateNames.get(name)}].clone()`
+        : `self.state.borrow()[${stateNames.get(name)}].clone()`;
     const imp = imports.get(name);
     if (!imp) return null;
     if (imp.resolved) {
@@ -306,6 +309,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   const initPropsBind = propsPattern
     ? emitPatternBind(propsPattern, "props.clone()", initCtx) : "";
   const inits: string[] = [];
+  inNew = true;
   for (let i = 0; i < hookSlot; i++) {
     const s = stateInits[i];
     if (!s || s.kind === "none") inits.push("Value::Undefined");
@@ -315,6 +319,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     else inits.push(s.init ? emitExpr(s.init, initCtx) : "Value::Undefined");
   }
 
+  inNew = false;
   // ---- handler + effect methods ----
   const methodFor = (id: string, fnExpr: Expr, captured: string[],
       isEffect: boolean): string => {

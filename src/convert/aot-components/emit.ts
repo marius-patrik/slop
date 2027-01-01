@@ -2,7 +2,7 @@
 // -> a cargo-checkable Rust crate. wf1 function bodies are stubs here
 // (named loss wf2/wf1-stub) until Workflow 1 lands; integration replaces
 // the stub tree with real wf1 emission at the same module paths.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ComponentIndex, Loss, Module } from "../ir";
 import {
@@ -99,6 +99,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
 
   const written: string[] = [];
   const src = join(opts.outDir, "src");
+  rmSync(src, { recursive: true, force: true }); // no stale modules
   mkdirSync(src, { recursive: true });
 
   // components grouped by module file (multiple components per file merge)
