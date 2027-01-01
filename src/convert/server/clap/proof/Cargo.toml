@@ -1,0 +1,15 @@
+[package]
+name = "clap-proof"
+version = "0.1.0"
+edition = "2021"
+
+# Proof crate for the table-driven CLI builder. Not part of the shipped
+# conversion output; it exists to run the real builder against real
+# registry data and paste real terminal output into the PR.
+[workspace]
+
+[dependencies]
+clap = "4"
+clap_complete = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
