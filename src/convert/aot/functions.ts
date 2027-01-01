@@ -61,8 +61,16 @@ export function moduleSegments(id: string): string[] {
   const noExt = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "");
   return noExt.split("/").map(sanitizeMod);
 }
-export function moduleRustPath(id: string): string {
-  return "crate::" + moduleSegments(id).join("::");
+export function moduleRustPath(id: string,
+    emitModuleIds?: Set<string>): string {
+  const segs = moduleSegments(id);
+  // foo.ts + foo/ sibling: children live under foo_children in the
+  // module tree (emitLibTree), so paths through foo must say so.
+  const raw = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "").split("/");
+  for (let i = 0; i < segs.length - 1; i++)
+    if (emitModuleIds?.has(raw.slice(0, i + 1).join("/")))
+      segs[i] = segs[i] + "_children";
+  return "crate::" + segs.join("::");
 }
 export function hostModuleName(source: string): string {
   return sanitizeMod(source.replace(/^@/, "").replace(/[^A-Za-z0-9]+/g, "_"));
@@ -117,6 +125,8 @@ export async function convertFunctions(
   if (opts.include) emitFiles = emitFiles.filter((f) => opts.include!.test(f));
   if (opts.limit) emitFiles = emitFiles.slice(0, opts.limit);
   const emitSet = new Set(emitFiles);
+  const emitModuleIds = new Set(emitFiles.map((f) =>
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
 
   // Host packages + used symbols (from imports of emitted modules, plus
   // namespace member accesses).
@@ -166,12 +176,12 @@ export async function convertFunctions(
         if (b.typeOnly) continue;
         if (imp.kind === "module" && imp.resolved && emitSet.has(imp.resolved)) {
           if (b.imported === "*") {
-            env.imports.set(b.local, { path: moduleRustPath(imp.resolved),
+            env.imports.set(b.local, { path: moduleRustPath(imp.resolved, emitModuleIds),
               imported: "*", kind: "namespace", source: imp.source });
           } else {
             const r = resolveExport(imp.resolved, b.imported);
             env.imports.set(b.local, {
-              path: moduleRustPath(r?.moduleId ?? imp.resolved),
+              path: moduleRustPath(r?.moduleId ?? imp.resolved, emitModuleIds),
               imported: r?.local ?? b.imported,
               kind: r?.kind ?? "value", source: imp.source,
             });
@@ -211,7 +221,7 @@ export async function convertFunctions(
         `rt::RegistryEntry { id: ${rustStr(`${file}#${fn.name}`)}, module: ${rustStr(file)}, ` +
         `name: ${rustStr(fn.name)}, kind: "function", auth: "host", description: "", ` +
         `input_schema_json: ${rustStr(JSON.stringify(schema))}, effects: &[], ` +
-        `call: ${moduleRustPath(file)}::${sanitizeIdent(fn.name)}${info.declKinds.get(fn.name) === "fn" ? "" : "_call"} }`);
+        `call: ${moduleRustPath(file, emitModuleIds)}::${sanitizeIdent(fn.name)}${info.declKinds.get(fn.name) === "fn" ? "" : "_call"} }`);
       functionsRegistered++;
     }
   });
