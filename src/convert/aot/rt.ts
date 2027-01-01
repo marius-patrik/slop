@@ -19,7 +19,7 @@ pub enum Value {
     Str(String),
     Array(Arc<Mutex<Vec<Value>>>),
     Object(Arc<Mutex<Vec<(String, Value)>>>),
-    Func(Arc<dyn Fn(&[Value]) -> Value + Send + Sync>),
+    Func(Arc<Mutex<dyn FnMut(&[Value]) -> Value + Send>>),
     Promise(Arc<Mutex<Option<Value>>>),
 }
 
@@ -62,8 +62,8 @@ impl Value {
         }
         Value::Object(Arc::new(Mutex::new(out)))
     }
-    pub fn func<F: Fn(&[Value]) -> Value + Send + Sync + 'static>(f: F) -> Value {
-        Value::Func(Arc::new(f))
+    pub fn func<F: FnMut(&[Value]) -> Value + Send + 'static>(f: F) -> Value {
+        Value::Func(Arc::new(Mutex::new(f)))
     }
     pub fn promise(v: Value) -> Value { Value::Promise(Arc::new(Mutex::new(Some(v)))) }
     pub fn pending() -> Value { Value::Promise(Arc::new(Mutex::new(None))) }
@@ -231,7 +231,7 @@ impl Value {
     }
     pub fn call(&self, args: &[Value]) -> Value {
         match self {
-            Value::Func(f) => f(args),
+            Value::Func(f) => f.lock().unwrap()(args),
             _ => panic!("slop rt: attempted to call non-function {:?}", self),
         }
     }

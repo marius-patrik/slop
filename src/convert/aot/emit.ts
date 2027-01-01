@@ -64,7 +64,10 @@ export function sanitizeMod(name: string): string {
 }
 
 export function rustStr(s: string): string {
-  return JSON.stringify(s);
+  return JSON.stringify(s)
+    .replace(/\\u([0-9a-fA-F]{4})/g, "\\u{$1}")
+    .replace(/\\b/g, "\\u{8}")
+    .replace(/\\f/g, "\\u{c}");
 }
 
 const GLOBALS = new Set(["Math", "JSON", "Object", "Array", "String", "Number",
@@ -513,6 +516,7 @@ export function bindPattern(env: EmitEnv, scope: Scope, pat: Pattern,
                             valueCode: string, decl: boolean): string {
   switch (pat.k) {
     case "name": {
+      if (pat.name === "_") return `let _ = ${valueCode};`;
       const id = sanitizeIdent(pat.name);
       if (decl || !scope.locals.has(pat.name)) {
         scope.locals.add(pat.name);
@@ -605,7 +609,7 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
     loss(env, "T1", "aot/capture-mutation",
       `closure captures ${mutated.join(", ")} by clone; assignments to captured variables do not propagate to the outer scope`);
   const captureCode = captures.map((n) =>
-    `let ${sanitizeIdent(n)} = ${sanitizeIdent(n)}.clone();`).join(" ");
+    `let mut ${sanitizeIdent(n)} = ${sanitizeIdent(n)}.clone();`).join(" ");
   const innerScope: Scope = { locals: new Set(captures), thisName: scope.thisName };
   const body = emitFnBody(env, innerScope, e);
   return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${body} }) }`;
@@ -652,7 +656,7 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
   collectNames(e.members, names);
   const captures = [...names].filter((n) => scope.locals.has(n));
   const captureCode = captures.map((n) =>
-    `let ${sanitizeIdent(n)} = ${sanitizeIdent(n)}.clone();`).join(" ");
+    `let mut ${sanitizeIdent(n)} = ${sanitizeIdent(n)}.clone();`).join(" ");
   return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
 }
 
@@ -802,7 +806,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       return `{ let __r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { ${body} })); if let Err(__panic) = __r { let __err = Value::object(vec![("message".to_string(), Value::str(format!("{:?}", __panic.downcast_ref::<&str>().map(|s| s.to_string()).unwrap_or_else(|| "thrown value".to_string()))))]); ${bind} ${catchCode} } ${finallyBody} }`;
     }
     case "throw":
-      return `panic!("slop throw: {{:?}}", ${emitExpr(env, scope, s.value)});`;
+      return `panic!("slop throw: {:?}", ${emitExpr(env, scope, s.value)});`;
     case "break":
       return s.label ? `break '${sanitizeMod(s.label)};` : "break;";
     case "continue":

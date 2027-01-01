@@ -19,6 +19,11 @@ import {
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
 import { RT_SOURCE } from "./rt";
+import {
+  collectPatternNames, deserializeInfo, moduleInfoOf,
+  type ModuleInfo,
+} from "./module-info";
+import { cpus } from "node:os";
 
 export type ConvertFunctionsOptions = {
   /** only convert files matching this (still indexes the whole tree) */
@@ -66,65 +71,6 @@ export function hostRustPath(source: string): string {
   return `crate::__slop::host::${hostModuleName(source)}`;
 }
 
-type ModuleInfo = {
-  id: string;
-  exports: Map<string, { kind: ExportKind; local: string; from?: string }>;
-  declKinds: Map<string, ExportKind>;
-  imports: Module["imports"];
-  functions: { name: string; params: Param[]; retTy?: string; exported: boolean }[];
-};
-
-function declKindsOf(mod: Module): Map<string, ExportKind> {
-  const kinds = new Map<string, ExportKind>();
-  for (const s of mod.body) {
-    if (s.k === "fnDecl") kinds.set(s.name, "fn");
-    else if (s.k === "classDecl") kinds.set(s.name, "class");
-    else if (s.k === "enum") kinds.set(s.name, "value");
-    else if (s.k === "var") {
-      for (const d of s.decls) {
-        const names: string[] = [];
-        collectPatternNames(d.pattern, names);
-        for (const n of names) kinds.set(n, s.kind === "const" ? "value" : "mutex");
-      }
-    } else if (s.k === "export" && s.default) {
-      kinds.set("__default", s.default.k === "fn" ? "fn"
-        : s.default.k === "class" ? "class" : "value");
-    }
-  }
-  return kinds;
-}
-
-function collectPatternNames(pat: { k: string; [k: string]: unknown }, out: string[]) {
-  if (pat.k === "name") out.push(pat.name as string);
-  else if (pat.k === "object") {
-    for (const p of pat.props as { value: never }[]) collectPatternNames(p.value, out);
-    if (pat.rest) out.push(pat.rest as string);
-  } else if (pat.k === "array") {
-    for (const i of pat.items as never[]) if (i) collectPatternNames(i, out);
-    if (pat.rest) out.push(pat.rest as string);
-  } else if (pat.k === "default" || pat.k === "rest") {
-    collectPatternNames(pat.pattern as never, out);
-  }
-}
-
-function functionsOf(mod: Module, exportedNames: Set<string>) {
-  const out: ModuleInfo["functions"] = [];
-  for (const s of mod.body) {
-    if (s.k === "fnDecl" && s.fn.k === "fn") {
-      out.push({ name: s.name, params: s.fn.params, retTy: s.fn.retTy,
-        exported: exportedNames.has(s.name) });
-    } else if (s.k === "var") {
-      for (const d of s.decls) {
-        if (d.pattern.k === "name" && d.init?.k === "fn") {
-          out.push({ name: d.pattern.name, params: d.init.params,
-            retTy: d.init.retTy, exported: exportedNames.has(d.pattern.name) });
-        }
-      }
-    }
-  }
-  return out;
-}
-
 export async function convertFunctions(
   appPath: string, outDir: string, opts: ConvertFunctionsOptions = {},
 ): Promise<ConvertFunctionsResult> {
@@ -136,26 +82,9 @@ export async function convertFunctions(
   const lower = (file: string): Module =>
     lowerModule(file, readFileSync(join(appPath, file), "utf8"), resolver).module;
 
-  // Pass 1: index exports/decl kinds/imports for the whole tree.
-  const infos = new Map<string, ModuleInfo>();
-  for (const file of [...emitFilesAll, ...copyFiles]) {
-    let mod: Module;
-    try { mod = lower(file); } catch { continue; }
-    const declKinds = declKindsOf(mod);
-    const exports = new Map<string, { kind: ExportKind; local: string; from?: string }>();
-    for (const e of mod.exports) {
-      const local = e.local === "default" ? "__default" : e.local;
-      exports.set(e.exported, {
-        kind: declKinds.get(local) ?? "value", local, from: e.from,
-      });
-    }
-    if (declKinds.has("__default") && !exports.has("default"))
-      exports.set("default", { kind: declKinds.get("__default")!, local: "__default" });
-    infos.set(file, {
-      id: file, exports, declKinds, imports: mod.imports,
-      functions: functionsOf(mod, new Set([...exports.values()].map((e) => e.local))),
-    });
-  }
+  // Pass 1: index exports/decl kinds/imports for the whole tree, in a
+  // worker pool (full IR is discarded; only ModuleInfo crosses back).
+  const infos = await indexTree(appPath, [...emitFilesAll, ...copyFiles]);
 
   // Resolve export kind through re-export chains.
   const resolveExport = (moduleId: string, name: string, depth = 0):
@@ -248,7 +177,8 @@ export async function convertFunctions(
             });
           }
         } else {
-          const source = imp.kind === "module" && imp.resolved ? imp.resolved : imp.source;
+          const source = imp.kind === "module" && imp.resolved && isCopyFile(imp.resolved)
+            ? imp.resolved : imp.source;
           env.imports.set(b.local, { path: hostRustPath(source),
             imported: b.imported === "*" ? "__namespace" : b.imported,
             kind: "host", source });
@@ -345,6 +275,53 @@ export async function convertFunctions(
       .sort((a, b) => b.occurrences - a.occurrences),
     ms: Math.round(performance.now() - t0),
   };
+}
+
+
+async function indexTree(root: string, files: string[]): Promise<Map<string, ModuleInfo>> {
+  const infos = new Map<string, ModuleInfo>();
+  if (files.length < 64) {
+    const resolver = makeResolver(root, loadAliases(root));
+    for (const file of files) {
+      try {
+        const mod = lowerModule(file, readFileSync(join(root, file), "utf8"), resolver).module;
+        infos.set(file, moduleInfoOf(mod));
+      } catch { /* unindexable file: imports of it become host stubs */ }
+    }
+    return infos;
+  }
+  const aliases = loadAliases(root);
+  const nWorkers = Math.max(1, Math.min(cpus().length, 16, files.length));
+  let next = 0;
+  await new Promise<void>((resolveAll) => {
+    let alive = 0;
+    const spawn = () => {
+      const worker = new Worker(new URL("./index-worker.ts", import.meta.url).href);
+      alive++;
+      const assign = () => {
+        if (next >= files.length) {
+          worker.terminate();
+          if (--alive === 0) resolveAll();
+          return;
+        }
+        worker.postMessage({ type: "file", file: files[next++] });
+      };
+      worker.onmessage = (e: MessageEvent) => {
+        const msg = e.data;
+        if (msg.type === "ready") { assign(); return; }
+        if (msg.type === "done") infos.set(msg.file, deserializeInfo(msg.info));
+        assign();
+      };
+      worker.onerror = () => {
+        alive--;
+        if (next < files.length) spawn();
+        else if (alive === 0) resolveAll();
+      };
+      worker.postMessage({ type: "init", root, aliases });
+    };
+    for (let i = 0; i < nWorkers; i++) spawn();
+  });
+  return infos;
 }
 
 function emitLibTree(emitFiles: string[]): string {
