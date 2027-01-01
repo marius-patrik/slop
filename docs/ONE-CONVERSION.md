@@ -116,6 +116,17 @@ unchanged by partitioning. The one exception is a stem collision
 later module is emitted as `<stem>.<ext>.rs` beside it and named as an
 `aot/inplace-collision` loss.
 
+## Framing (Patrik, 2027-01-01 19:19 CET)
+This conversion is the proof workload for the original vision —
+universal transpiler, any language incl. non-existing, presets,
+LSP bootstrap, declare-once IR, GUI/CLI/TUI/MCP/API parity — not the
+product. Separation: generic core (canonical IR, lowering/emission
+primitive, surface + registry derivation) must stay language-agnostic;
+TS/TSX frontend and Rust/Rune/ratatui/clap/axum emitters are presets;
+DockFlow-specific knowledge belongs in host bindings and fixtures,
+never in the core. Anything that only works for DockFlow is a named
+defect against that separation.
+
 ## Status (2027-01-01, integration round 4, on main)
 One command converts whole DockFlow read-only: 17,361 files, 3,238
 components, 3,297 procedures, 9,592 named losses (T1 9,552 / T2 40),
