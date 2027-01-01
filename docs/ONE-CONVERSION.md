@@ -77,3 +77,12 @@ are that primitive pointed at different inputs; neither is a separate system.
 The IR interpreter runtime is a verification tool for both workflows
 (differential semantics vs the original), not the shipped product.
 AOT Rust emission is therefore required, not an optional optimisation.
+
+## One registry for functions (Patrik, 2027-01-01)
+Rust functions from Workflow 1 register once in one canonical registry
+(name, input/output schema, auth, effects, description). Server API
+(axum routes), MCP tools, and CLI commands (clap) are all derived
+projections of that registry. A hand-maintained parallel list for any
+surface is a second definition and a design defect. Same for components:
+the same TSX components compile to Rune GUI and ratatui TUI from the one
+primitive, with per-surface losses named.
