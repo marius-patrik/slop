@@ -475,14 +475,36 @@ export async function convertFunctions(
     const initByCrate = new Map(split.crates.map((c) =>
       [c.name, initRsFor(c.files)]));
     const extraDeps = new Map<string, Set<string>>();
-    for (const c of split.crates) for (const f of c.files)
-      for (const d of initDepsOf(f)) {
-        const tc = split.crateOf(d);
-        if (tc !== c.name) {
-          if (!extraDeps.has(c.name)) extraDeps.set(c.name, new Set());
-          extraDeps.get(c.name)!.add(tc);
+    const addDep = (fromCrate: string, targetFile: string) => {
+      if (!emitSet.has(targetFile)) return;
+      const tc = split.crateOf(targetFile);
+      if (tc !== fromCrate) {
+        if (!extraDeps.has(fromCrate)) extraDeps.set(fromCrate, new Set());
+        extraDeps.get(fromCrate)!.add(tc);
+      }
+    };
+    for (const c of split.crates) for (const f of c.files) {
+      for (const d of initDepsOf(f)) addDep(c.name, d);
+      // References resolve through re-export chains to the ORIGIN
+      // module's crate, which may differ from the direct import
+      // target's crate (barrel in bin A, origin in bin B): the origin
+      // crate must be a Cargo dependency or E0433.
+      for (const imp of infos.get(f)?.imports ?? []) {
+        if (!imp.resolved || !emitSet.has(imp.resolved)) continue;
+        for (const b of imp.bindings) {
+          if (b.typeOnly) continue;
+          if (b.imported === "*") {
+            for (const name of infos.get(imp.resolved)?.exports.keys() ?? []) {
+              const r = resolveExport(imp.resolved, name);
+              if (r) addDep(c.name, r.moduleId);
+            }
+          } else {
+            const r = resolveExport(imp.resolved, b.imported);
+            if (r) addDep(c.name, r.moduleId);
+          }
         }
       }
+    }
     emitSplitLayout(outDir, split, emitFiles, surfaceNodePath, registryRs,
       initByCrate, extraDeps);
   }
