@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod resolve;
-pub use resolve::{resolve_style, resolve_tree_counts, NodeState, ResolvedStyle, SurfaceEnv};
+pub use resolve::{
+    resolve_style, resolve_tree_counts, resolved_tree, NodeState,
+    ResolvedStyle, SurfaceEnv,
+};
 
 pub type Attrs = BTreeMap<String, serde_json::Value>;
 

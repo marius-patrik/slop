@@ -3,7 +3,7 @@ use surface_tui::{dockflow_like_tree, losses, snapshot_text, TuiState};
 
 fn main() {
     let tree = dockflow_like_tree();
-    let snap = snapshot_text(&tree, 100, 30, &TuiState { focused: Some(0) });
+    let snap = snapshot_text(&tree, 100, 30, &TuiState { focused: Some(0), ..TuiState::default() });
     std::fs::create_dir_all("snapshots").unwrap();
     std::fs::write("snapshots/tui-dockflow-like.txt", &snap).unwrap();
     let ls = losses(&tree);

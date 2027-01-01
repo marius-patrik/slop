@@ -15,7 +15,7 @@
 //! limitation. A layer applies only if EVERY segment matches; a segment
 //! this resolver cannot evaluate drops the whole layer with the reason.
 
-use crate::{Length, Node, Style};
+use crate::{Node, Style};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -491,6 +491,49 @@ pub fn resolve_style(node: &Node, env: &SurfaceEnv, st: &NodeState) -> ResolvedS
     ResolvedStyle { style, applied, dropped }
 }
 
+/// Resolve a whole tree: returns a clone whose styles are effective
+/// (variants/extra consumed) plus per-path applied/dropped accounting.
+/// `state_for` supplies interaction state per node path; sibling position
+/// is filled in by the walk. Surfaces render the resolved clone and turn
+/// dropped entries into named losses — one resolution, every surface.
+pub fn resolved_tree(
+    root: &Node,
+    env: &SurfaceEnv,
+    state_for: &dyn Fn(&[usize], &Node) -> NodeState,
+) -> (Node, Vec<(Vec<usize>, Vec<String>, Vec<(String, String)>)>) {
+    fn walk(
+        n: &Node,
+        env: &SurfaceEnv,
+        path: &mut Vec<usize>,
+        sibling: (Option<usize>, Option<usize>),
+        state_for: &dyn Fn(&[usize], &Node) -> NodeState,
+        accounting: &mut Vec<(Vec<usize>, Vec<String>, Vec<(String, String)>)>,
+    ) -> Node {
+        let mut st = state_for(path, n);
+        if st.sibling_index.is_none() { st.sibling_index = sibling.0; }
+        if st.sibling_count.is_none() { st.sibling_count = sibling.1; }
+        let r = resolve_style(n, env, &st);
+        if !r.applied.is_empty() || !r.dropped.is_empty() {
+            accounting.push((path.clone(), r.applied, r.dropped));
+        }
+        let mut out = n.clone();
+        out.style = r.style;
+        let count = n.children.len();
+        out.children = n.children.iter().enumerate().map(|(i, c)| {
+            path.push(i);
+            let child = walk(c, env, path, (Some(i), Some(count)),
+                state_for, accounting);
+            path.pop();
+            child
+        }).collect();
+        out
+    }
+    let mut accounting = Vec::new();
+    let tree = walk(root, env, &mut Vec::new(), (None, None),
+        state_for, &mut accounting);
+    (tree, accounting)
+}
+
 /// Whole-tree accounting: (applied variant layers, dropped variant layers,
 /// applied extra, dropped extra) under one env, default node state with
 /// sibling positions filled. This is the variant/extra applied count.
@@ -602,6 +645,5 @@ mod tests {
         assert_eq!(r.style.gap, Some(1.0));
         assert_eq!(r.style.opacity, Some(0.7));
         assert_eq!(n.kind, Kind::Button);
-        let _ = Length::Px(1.0);
     }
 }

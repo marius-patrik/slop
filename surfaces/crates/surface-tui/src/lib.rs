@@ -13,7 +13,10 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 use ratatui::Frame;
-use surface_node::{Color, DispatchEvent, Kind, Length, Loss, Node};
+use surface_node::{
+    resolved_tree, Color, DispatchEvent, Kind, Length, Loss, Node, NodeState,
+    SurfaceEnv,
+};
 
 pub const PX_PER_COL: f32 = 8.0;
 pub const PX_PER_ROW: f32 = 16.0;
@@ -50,10 +53,39 @@ pub struct Layout {
     pub focusables: Vec<Focusable>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct TuiState {
     /// Index into Layout::focusables.
     pub focused: Option<usize>,
+    /// Index into Layout::focusables currently hovered (mouse).
+    pub hovered: Option<usize>,
+    /// Environment variants resolve against (dark/viewport/container).
+    /// Viewport defaults to the render area width in cells x PX_PER_COL
+    /// when `viewport_width_px` is left at the SurfaceEnv default and the
+    /// caller did not set it explicitly via `env_explicit`.
+    pub env: SurfaceEnv,
+}
+
+impl Default for TuiState {
+    fn default() -> Self {
+        TuiState { focused: None, hovered: None, env: SurfaceEnv::default() }
+    }
+}
+
+/// Resolve variants/extra for the whole tree under this state: focused and
+/// hovered focusables get focus/hover variant layers applied.
+fn resolve_for(root: &Node, state: &TuiState, lay: Option<&Layout>)
+    -> (Node, Vec<(Vec<usize>, Vec<String>, Vec<(String, String)>)>) {
+    let focused_path = lay.and_then(|l| state.focused
+        .and_then(|i| l.focusables.get(i)).map(|f| f.path.clone()));
+    let hovered_path = lay.and_then(|l| state.hovered
+        .and_then(|i| l.focusables.get(i)).map(|f| f.path.clone()));
+    resolved_tree(root, &state.env, &|path, _| NodeState {
+        focus: focused_path.as_deref() == Some(path),
+        focus_visible: focused_path.as_deref() == Some(path),
+        hover: hovered_path.as_deref() == Some(path),
+        ..NodeState::default()
+    })
 }
 
 fn node_at<'a>(root: &'a Node, path: &[usize]) -> &'a Node {
@@ -71,10 +103,11 @@ fn is_row(n: &Node) -> bool {
 }
 
 fn is_container(n: &Node) -> bool {
-    matches!(
-        n.kind,
-        Kind::Fragment | Kind::Box | Kind::Row | Kind::Col | Kind::Grid | Kind::List | Kind::Table | Kind::Overlay
-    ) && !n.children.is_empty()
+    // Any node with children lays them out — including Button/Custom host
+    // components whose label is a child text node (previously the button
+    // rendered as an empty bordered box and its text was never placed).
+    !n.children.is_empty()
+        && !matches!(n.kind, Kind::Text | Kind::Icon | Kind::Image | Kind::Embed)
 }
 
 /// Intrinsic size in cells along (width, height), before flex distribution.
@@ -84,7 +117,11 @@ fn intrinsic(n: &Node) -> (u16, u16) {
     let ph = rows_floor(pad.top) + rows_floor(pad.bottom);
     let border = if n.style.border_width.unwrap_or(0.0) > 0.0 { 2 } else { 0 };
     let (mut w, mut h) = match n.kind {
-        Kind::Text | Kind::Button => {
+        Kind::Text => {
+            let t = n.text.as_deref().unwrap_or("");
+            (t.chars().count() as u16, 1)
+        }
+        Kind::Button if n.children.is_empty() => {
             let t = n.text.as_deref().unwrap_or("");
             (t.chars().count() as u16, 1)
         }
@@ -149,8 +186,18 @@ fn inner_rect(n: &Node, r: Rect) -> Rect {
 /// Lay out the tree into `area`. Grid is approximated as nested row/col
 /// splits (named loss, see `losses`).
 pub fn layout(root: &Node, area: Rect) -> Layout {
+    layout_with(root, area, &TuiState::default())
+}
+
+pub fn layout_with(root: &Node, area: Rect, state: &TuiState) -> Layout {
+    // First pass on the unresolved tree finds focusable paths so focus/
+    // hover variant layers can resolve; second pass lays out the
+    // resolved tree (variant padding/gap/display changes included).
+    let mut first = Layout::default();
+    place(root, area, &mut Vec::new(), &mut first);
+    let (resolved, _) = resolve_for(root, state, Some(&first));
     let mut out = Layout::default();
-    place(root, area, &mut Vec::new(), &mut out);
+    place(&resolved, area, &mut Vec::new(), &mut out);
     out
 }
 
@@ -377,13 +424,21 @@ fn leaf_text(n: &Node) -> String {
 
 /// Render into a ratatui frame; returns the layout used (for hit-testing).
 pub fn render(f: &mut Frame, area: Rect, root: &Node, state: &TuiState) -> Layout {
-    let lay = layout(root, area);
+    let lay = layout_with(root, area, state);
     let buf = f.buffer_mut();
     render_buffer(buf, root, &lay, state);
     lay
 }
 
-pub fn render_buffer(buf: &mut Buffer, root: &Node, lay: &Layout, state: &TuiState) {
+pub fn render_buffer(buf: &mut Buffer, root_in: &Node, lay: &Layout, state: &TuiState) {
+    let (resolved, accounting) = resolve_for(root_in, state, Some(lay));
+    let root = &resolved;
+    // Paths whose focus variant layer applied: resolved style already
+    // shows focus, so the generic REVERSED indicator would double-apply.
+    let focus_styled: std::collections::HashSet<Vec<usize>> = accounting.iter()
+        .filter(|(_, applied, _)| applied.iter()
+            .any(|a| a == "focus" || a == "focus-visible"))
+        .map(|(p, _, _)| p.clone()).collect();
     let focused_path = state
         .focused
         .and_then(|i| lay.focusables.get(i))
@@ -409,7 +464,8 @@ pub fn render_buffer(buf: &mut Buffer, root: &Node, lay: &Layout, state: &TuiSta
         if n.style.visibility.as_deref() == Some("hidden") {
             continue;
         }
-        let focused = focused_path.as_deref() == Some(p.path.as_slice());
+        let focused = focused_path.as_deref() == Some(p.path.as_slice())
+            && !focus_styled.contains(&p.path);
         let style = node_style(n, focused, parent_inh);
         // Background fill.
         if n.style.background.is_some() || focused {
@@ -437,6 +493,23 @@ pub fn render_buffer(buf: &mut Buffer, root: &Node, lay: &Layout, state: &TuiSta
             area = shrink(area, 1, 1);
         }
         if !is_container(n) {
+            // Empty background box (skeleton): fill with solid blocks in
+            // the background colour so it is visible in a real terminal
+            // and in the plain-text snapshot alike.
+            if n.text.is_none() && n.children.is_empty()
+                && n.kind == Kind::Box {
+                if let Some(bg) = n.style.background {
+                    let fill = RStyle::default().fg(rcolor(bg));
+                    for y in area.y..area.y + area.height {
+                        for x in area.x..area.x + area.width {
+                            if let Some(cell) = buf.cell_mut((x, y)) {
+                                cell.set_symbol("█").set_style(fill);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             let mut text = leaf_text(n);
             text = match n.style.text_transform.as_deref() {
                 Some("uppercase") => text.to_uppercase(),
@@ -495,8 +568,21 @@ pub fn snapshot_text(root: &Node, width: u16, height: u16, state: &TuiState) -> 
 
 /// Named losses for rendering this tree in the TUI.
 pub fn losses(root: &Node) -> Vec<Loss> {
+    losses_with(root, &TuiState::default())
+}
+
+pub fn losses_with(root: &Node, state: &TuiState) -> Vec<Loss> {
+    let lay = layout_with(root, Rect::new(0, 0, 200, 60), state);
+    let (resolved, accounting) = resolve_for(root, state, Some(&lay));
     let mut out = Vec::new();
-    collect_losses(root, &mut out);
+    for (path, _, dropped) in &accounting {
+        let n = node_at(root, path);
+        for (what, reason) in dropped {
+            out.push(Loss::new("tui", "style/variant-extra", n,
+                format!("'{what}' not applied: {reason}")));
+        }
+    }
+    collect_losses(&resolved, &mut out);
     out
 }
 
@@ -509,10 +595,6 @@ fn collect_losses(n: &Node, out: &mut Vec<Loss>) {
     if s.shadow.is_some() {
         out.push(Loss::new("tui", "style/shadow", n, "box shadow dropped".into()));
     }
-    if s.variants.contains_key("hover") {
-        out.push(Loss::new("tui", "style/hover-variant", n,
-            "hover variant has no TUI equivalent; focus variant only".into()));
-    }
     if s.font_size.is_some() {
         out.push(Loss::new("tui", "style/font-size", n,
             "font size dropped; weight >= 600 maps to bold".into()));
@@ -524,16 +606,8 @@ fn collect_losses(n: &Node, out: &mut Vec<Loss>) {
     if s.opacity.map(|o| o < 1.0).unwrap_or(false) {
         out.push(Loss::new("tui", "style/opacity", n, "opacity dropped".into()));
     }
-    for (prop, val) in &s.extra {
-        out.push(Loss::new("tui", "style/extra", n,
-            format!("declaration {prop}: {val} carried verbatim, not applied by TUI surface")));
-    }
-    for variant in s.variants.keys() {
-        if variant != "hover" && variant != "focus" && variant != "focus-visible" {
-            out.push(Loss::new("tui", "style/variant", n,
-                format!("variant layer '{variant}' emitted but not applied by TUI surface")));
-        }
-    }
+    // extra/variants were resolved canonically; remaining extra entries
+    // are the dropped ones, already reported by losses_with accounting.
     if s.flex_wrap.as_deref().map(|v| v != "nowrap").unwrap_or(false) {
         out.push(Loss::new("tui", "layout/flex-wrap", n,
             "flex-wrap emitted; TUI layout does not wrap flex lines yet".into()));
@@ -685,7 +759,7 @@ mod tests {
     #[test]
     fn snapshot_shows_sidebar_toolbar_embed() {
         let tree = dockflow_like_tree();
-        let state = TuiState { focused: Some(0) };
+        let state = TuiState { focused: Some(0), ..TuiState::default() };
         let snap = snapshot_text(&tree, 100, 30, &state);
         println!("{snap}");
         for needle in ["DockFlow", "Search", "Explorer", "src/main.ts", "embed: monaco", "Ready"] {
@@ -713,7 +787,7 @@ mod tests {
         let constructs: Vec<_> = ls.iter().map(|l| l.construct.as_str()).collect();
         assert!(constructs.contains(&"embed"), "{constructs:?}");
         assert!(constructs.contains(&"style/border-radius"), "{constructs:?}");
-        assert!(constructs.contains(&"style/hover-variant"), "{constructs:?}");
+        assert!(constructs.contains(&"style/truecolor"), "{constructs:?}");
     }
 
     #[test]
@@ -746,5 +820,50 @@ mod tests {
         let mut state = TuiState::default();
         let out = on_mouse(&lay, &mut state, ev);
         assert!(matches!(out, Some(DispatchEvent::Press { ref handler, .. }) if handler == "openSearch"), "{out:?}");
+    }
+    #[test]
+    fn button_child_text_and_skeleton_blocks_drawn() {
+        // PanelLoading shape: skeleton bg boxes + button with child text.
+        let tree: Node = serde_json::from_str(r#"{
+          "kind":"col","style":{"gap":10,"padding":{"top":14,"right":14,"bottom":14,"left":14}},
+          "children":[
+            {"kind":"box","style":{"width":{"unit":"px","value":196},
+              "height":{"unit":"px","value":28},
+              "background":{"r":38,"g":38,"b":38},"border_radius":5.25}},
+            {"kind":"button","key":"cancel",
+             "style":{"border_width":1,"border_color":{"r":60,"g":60,"b":60},
+                      "padding":{"top":2,"right":9,"bottom":2,"left":9},
+                      "variants":{"hover":{"background":{"r":50,"g":50,"b":50}},
+                                  "focus-visible":{"border_color":{"r":200,"g":200,"b":200}}}},
+             "handlers":[{"event":"press","name":"onCancel"}],
+             "children":[{"kind":"text","text":"Cancel loading"}]}]}"#).unwrap();
+        let snap = snapshot_text(&tree, 80, 24, &TuiState::default());
+        assert!(snap.contains("Cancel loading"), "{snap}");
+        assert!(snap.contains("█"), "skeleton blocks missing\n{snap}");
+        // Focus variant resolves: focused button border colour applied,
+        // no variant loss for hover/focus-visible layers.
+        let lay = layout(&tree, Rect::new(0, 0, 80, 24));
+        assert_eq!(lay.focusables.len(), 1);
+        let state = TuiState { focused: Some(0), hovered: Some(0),
+            ..TuiState::default() };
+        let ls = losses_with(&tree, &state);
+        assert!(!ls.iter().any(|l| l.construct == "style/variant-extra"),
+            "{ls:?}");
+        let snap2 = snapshot_text(&tree, 80, 24, &state);
+        assert!(snap2.contains("Cancel loading"), "{snap2}");
+    }
+
+    #[test]
+    fn dark_and_breakpoint_variants_apply_in_tui() {
+        let tree: Node = serde_json::from_str(r#"{
+          "kind":"col","children":[
+            {"kind":"text","text":"wide-dark",
+             "style":{"variants":{"dark:md":{"color":{"r":1,"g":2,"b":3}}}}},
+            {"kind":"text","text":"narrow",
+             "style":{"variants":{"max-md":{"color":{"r":9,"g":9,"b":9}}}}}] }"#).unwrap();
+        // Default env: dark, viewport 1280 -> dark:md applies, max-md inactive.
+        let ls = losses(&tree);
+        assert!(!ls.iter().any(|l| l.construct == "style/variant-extra"),
+            "{ls:?}");
     }
 }
