@@ -783,7 +783,7 @@ export function lowerModule(id: string, source: string,
                               cssVars?: Record<string, string> } = {}): LoweredModule {
   const ctx = new Ctx(id, source);
   ctx.cssClasses = opts.cssClasses ?? {};
-  ctx.cssVars = { ...(opts.cssVars ?? {}) };
+  ctx.cssVars = {}; // local only; app vars reach emission separately
   // Component-local CSS in style strings: .cls { --x: v; prop: v } and
   // bare custom-property definitions anywhere in the source.
   {

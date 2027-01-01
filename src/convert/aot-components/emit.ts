@@ -23,6 +23,8 @@ export type EmitCrateOptions = {
   mainRs?: string;
   /** px value of 1rem in the source app (deriveRemBase); default 16 */
   remBasePx?: number;
+  /** app CSS custom properties for var() resolution */
+  cssVars?: Record<string, string>;
   /** source app path: icon path data is extracted from its node_modules */
   appPath?: string;
   extraDeps?: Record<string, string>; // name -> toml value
@@ -85,7 +87,8 @@ function writeModTree(root: string, files: Map<string, string>,
 
 export function emitComponents(modules: Module[],
     components: ComponentIndex[],
-    opts: { remBasePx?: number; wf1?: boolean } = {}): EmittedComponent[] {
+    opts: { remBasePx?: number; wf1?: boolean;
+      cssVars?: Record<string, string> } = {}): EmittedComponent[] {
   const known = buildComponentResolver(modules, components);
   const wf1Resolve = opts.wf1 ? buildWf1Resolver(modules) : undefined;
   const byModule = new Map(modules.map((m) => [m.id, m]));
@@ -112,7 +115,7 @@ export function emitComponents(modules: Module[],
 export function emitCrate(modules: Module[], components: ComponentIndex[],
     opts: EmitCrateOptions): EmitCrateResult {
   const emitted = emitComponents(modules, components,
-    { remBasePx: opts.remBasePx, wf1: !!opts.wf1 });
+    { remBasePx: opts.remBasePx, wf1: !!opts.wf1, cssVars: opts.cssVars });
   const losses = emitted.flatMap((c) => c.losses);
   const wf1Map = new Map<string, Wf1Ref>();
   for (const c of emitted) for (const r of c.wf1Refs) {

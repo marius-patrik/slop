@@ -217,11 +217,13 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     if (ir) {
       const { emitCrate } = await import("../aot-components/emit");
       const { deriveRemBase } = await import("../aot-components/rem-base");
+      const { scanAppCss } = await import("../frontend/project");
       const remBase = deriveRemBase(appPath);
       log(`  rem base: ${remBase.px}px (${remBase.source})`);
       const wf2 = emitCrate(ir.modules, ir.components, {
         appPath,
         remBasePx: remBase.px,
+        cssVars: scanAppCss(appPath).cssVars,
         outDir: join(outDir, "components-rust"),
         surfaceNodePath: join(slopRoot, "surfaces", "crates", "surface-node"),
         // Components call the real Workflow 1 functions crate; one Value.

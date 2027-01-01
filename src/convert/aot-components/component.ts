@@ -86,7 +86,7 @@ export function findComponentFn(mod: Module, name: string): Expr | null {
 
 export function emitComponent(mod: Module, comp: ComponentIndex,
     knownComponents: Set<string> | ComponentResolver,
-    opts: { remBasePx?: number;
+    opts: { remBasePx?: number; cssVars?: Record<string, string>;
       wf1Resolve?: import("./wf1-resolve").Wf1Resolver } = {}): EmittedComponent {
   const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
@@ -284,7 +284,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   });
   ctx.file = mod.id; ctx.line = comp.line; ctx.losses = losses;
   ctx.returnKind = "node";
-  ctx.cssVars = mod.cssVars ?? {};
+  ctx.cssVars = { ...(opts.cssVars ?? {}), ...(mod.cssVars ?? {}) };
 
   function emitHookDecl(pattern: Pattern, hook: Extract<Expr, { k: "hook" }>,
       c: EmitCtx): string | null {
@@ -699,7 +699,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
-    mctx.cssVars = mod.cssVars ?? {};
+    mctx.cssVars = { ...(opts.cssVars ?? {}), ...(mod.cssVars ?? {}) };
     mctx.returnKind = "value"; mctx.inMethod = true;
     mctx.captureStore = rustIdent("__captures");
     mctx.env.add("__captures");
@@ -785,7 +785,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
-    mctx.cssVars = mod.cssVars ?? {};
+    mctx.cssVars = { ...(opts.cssVars ?? {}), ...(mod.cssVars ?? {}) };
     mctx.returnKind = "value"; mctx.inMethod = true;
     mctx.captureStore = rustIdent("__captures");
     mctx.env.add("__captures");
