@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { execSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+
 import { join } from "node:path";
 import { convertFunctions } from "../src/convert/aot/functions";
 import { emitCrate } from "../src/convert/aot-components/emit";
@@ -14,11 +14,16 @@ const CARGO = `${process.env.HOME}/.cargo/bin/cargo`;
 const SURFACE_NODE = join(import.meta.dir, "..", "surfaces", "crates", "surface-node");
 
 function fixtureApp(): string {
-  const root = mkdtempSync(join(tmpdir(), "slop-wiring-app-"));
+  const root = mkdtempSync(join(import.meta.dir, "..", "..", "slop-wiring-app-"));
   mkdirSync(join(root, "src", "util"), { recursive: true });
   writeFileSync(join(root, "tsconfig.json"), "{}");
+  mkdirSync(join(root, "packages", "lib", "src"), { recursive: true });
+  writeFileSync(join(root, "packages", "lib", "src", "math.ts"),
+    `export function add(a: number, b: number): number { return a + b; }\n`);
   writeFileSync(join(root, "src", "util", "format.ts"), `
+import { add } from "../../packages/lib/src/math";
 export function shout(s: string): string { return s.toUpperCase() + "!"; }
+export function total(): number { return add(20, 22); }
 export const label = "hi";
 export const twice = (n: number): number => n * 2;
 export default function greet(name: string): string { return "hello " + name; }
@@ -27,14 +32,14 @@ export default function greet(name: string): string { return "hello " + name; }
     `export * from "./format";\n`);
   writeFileSync(join(root, "src", "App.tsx"), `
 import { useState } from "react";
-import greet, { shout, label, twice } from "./util/format";
+import greet, { shout, label, twice, total } from "./util/format";
 import { shout as shoutViaBarrel } from "./util/index";
 export function App() {
   const [n, setN] = useState(1);
   return (
     <div>
       <span>{shout(label)}</span>
-      <span>{shoutViaBarrel(greet("patrik"))}</span>
+      <span>{shoutViaBarrel(greet("patrik"))}</span><span>{total()}</span>
       <button onClick={() => setN(twice(n))}>{n}</button>
     </div>
   );
@@ -46,9 +51,13 @@ export function App() {
 describe("wf1 wiring", () => {
   test("components call real wf1 functions, one Value, cargo runs", async () => {
     const app = fixtureApp();
-    const out = mkdtempSync(join(tmpdir(), "slop-wiring-out-"));
-    const wf1 = await convertFunctions(app, join(out, "functions-rust"));
-    expect(wf1.modulesEmitted).toBe(3); // 2 .ts + App.tsx
+    const out = mkdtempSync(join(import.meta.dir, "..", "..", "slop-wiring-out-"));
+    const wf1 = await convertFunctions(app, join(out, "functions-rust"),
+      { splitCrates: true });
+    expect(wf1.modulesEmitted).toBe(4); // 3 .ts + App.tsx
+    // Split per package group (acyclic here): src + packages/lib + slop-rt.
+    expect(wf1.crates?.map((c) => c.name).sort())
+      .toEqual(["converted-packages-lib", "converted-src"]);
 
     const bundle = await convertProject(app, { collect: true });
     const wf2 = emitCrate(bundle.modules, bundle.components, {
@@ -70,6 +79,7 @@ fn main() {
     println!("before: {s}");
     assert!(s.contains("HI!"), "real wf1 shout(label): {s}");
     assert!(s.contains("HELLO PATRIK!"), "barrel + default wf1 fns: {s}");
+    assert!(s.contains("42"), "cross-crate wf1 call total()->add(): {s}");
     let ids = app.handler_ids();
     assert_eq!(ids.len(), 1);
     app.dispatch(ids[0], Value::Undefined);
@@ -91,7 +101,8 @@ fn main() {
     const run = execSync(`${CARGO} run --offline`, {
       cwd: join(out, "components-rust"), encoding: "utf8",
       timeout: 300_000,
-      env: { ...process.env, CARGO_BUILD_JOBS: "1" },
+      env: { ...process.env, CARGO_BUILD_JOBS: "1",
+        CARGO_TARGET_DIR: join(out, "target") },
     });
     expect(run).toContain("wiring ok");
   }, 320_000);
