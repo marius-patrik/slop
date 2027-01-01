@@ -48,7 +48,7 @@ describe("wf1 wiring", () => {
     const app = fixtureApp();
     const out = mkdtempSync(join(tmpdir(), "slop-wiring-out-"));
     const wf1 = await convertFunctions(app, join(out, "functions-rust"));
-    expect(wf1.modulesEmitted).toBe(2);
+    expect(wf1.modulesEmitted).toBe(3); // 2 .ts + App.tsx
 
     const bundle = await convertProject(app, { collect: true });
     const wf2 = emitCrate(bundle.modules, bundle.components, {

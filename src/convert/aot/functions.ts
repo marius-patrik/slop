@@ -38,6 +38,8 @@ export type ConvertFunctionsOptions = {
 export type ConvertFunctionsResult = {
   outDir: string;
   modulesEmitted: number;
+  /** .tsx modules also emitted (helper/hook exports components import) */
+  tsxModulesEmitted: number;
   componentsCopied: number;
   functionsRegistered: number;
   typedWrappers: number;
@@ -144,7 +146,11 @@ export async function convertFunctions(
     globalIndex.set(id, m);
   }
 
-  let emitFiles = emitFilesAll;
+  // .tsx modules emit too: their non-component exports (hooks, helpers)
+  // are functions components import; without them those refs stub.
+  // Component bodies emit as JSX values here; Workflow 2 owns rendering.
+  // The registry below still registers .ts functions only.
+  let emitFiles = [...emitFilesAll, ...copyFiles];
   if (opts.include) emitFiles = emitFiles.filter((f) => opts.include!.test(f));
   if (opts.limit) emitFiles = emitFiles.slice(0, opts.limit);
   const emitSet = new Set(emitFiles);
@@ -228,7 +234,9 @@ export async function convertFunctions(
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, code);
 
-    // Registry: one entry per exported function.
+    // Registry: one entry per exported function (.ts modules only;
+    // .tsx exports are component/helper surface, not procedures).
+    if (!isEmitFile(file)) return;
     for (const fn of info.functions) {
       if (!fn.exported) continue;
       const schema = {
@@ -303,7 +311,8 @@ export async function convertFunctions(
     byConstruct.set(key, e);
   }
   return {
-    outDir, modulesEmitted: emitFiles.length, componentsCopied,
+    outDir, modulesEmitted: emitFiles.length,
+    tsxModulesEmitted: emitFiles.filter(isCopyFile).length, componentsCopied,
     functionsRegistered, typedWrappers, interfacesEmitted, hostPackages,
     losses,
     lossesByConstruct: [...byConstruct.values()]

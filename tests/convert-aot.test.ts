@@ -66,7 +66,7 @@ describe("workflow 1 conversion", () => {
     const app = fixtureApp();
     const out = mkdtempSync(join(tmpdir(), "slop-aot-out-"));
     const result = await convertFunctions(app, out);
-    expect(result.modulesEmitted).toBe(2);
+    expect(result.modulesEmitted).toBe(3); // 2 .ts + App.tsx helpers
     expect(result.componentsCopied).toBe(1);
     expect(result.functionsRegistered).toBeGreaterThanOrEqual(5);
     expect(result.typedWrappers).toBeGreaterThanOrEqual(2);

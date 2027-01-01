@@ -18,7 +18,7 @@ export type Wf1Resolver = (moduleId: string, imported: string) => Wf1Resolution;
 export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
   const infos = new Map<string, ModuleInfo>();
   for (const m of modules) infos.set(m.id, moduleInfoOf(m));
-  const emitIds = new Set(modules.filter((m) => isEmitFile(m.id))
+  const emitIds = new Set(modules
     .map((m) => m.id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
 
   const fromTarget = (info: ModuleInfo, source: string,
@@ -46,9 +46,7 @@ export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
     if (depth > 10) return { reason: `re-export chain too deep at ${moduleId}#${name}` };
     const info = infos.get(moduleId);
     if (!info) return { reason: `module ${moduleId} not in conversion index` };
-    if (isCopyFile(moduleId))
-      return { reason: `${moduleId} is a .tsx module; its non-component exports are not in the wf1 functions crate` };
-    if (!isEmitFile(moduleId))
+    if (!isEmitFile(moduleId) && !isCopyFile(moduleId))
       return { reason: `${moduleId} is not emitted by Workflow 1` };
     const exp = info.exports.get(name);
     if (!exp) {
