@@ -52,7 +52,9 @@ export function moduleInfoOf(mod: Module): ModuleInfo {
   const exports = new Map<string, { kind: ExportKind; local: string; from?: string }>();
   for (const e of mod.exports) {
     const local = e.local === "default" ? "__default" : e.local;
-    exports.set(e.exported, { kind: declKinds.get(local) ?? "value", local, from: e.from });
+    // Multiple `export * from ...` must not overwrite each other.
+    const key = e.exported === "*" ? `*:${e.from ?? ""}` : e.exported;
+    exports.set(key, { kind: declKinds.get(local) ?? "value", local, from: e.from });
   }
   if (declKinds.has("__default") && !exports.has("default"))
     exports.set("default", { kind: declKinds.get("__default")!, local: "__default" });
