@@ -8,6 +8,7 @@ import type {
   Module, ModuleImport, NodeStyle, ObjProp, Param, Pattern, Stmt, TypeDecl,
 } from "../ir";
 import { parseModule, type AstNode } from "./parser";
+import { hostImportLossMessage } from "../host";
 
 export type ImportResolver = (source: string, fromFile: string) =>
   { resolved: string | null; kind: ModuleImport["kind"] };
@@ -728,9 +729,13 @@ export function lowerModule(id: string, source: string,
       imports.push({ source: sourceName, resolved: r.resolved, kind: r.kind,
         bindings, sideEffectOnly: bindings.length === 0 || undefined,
         typeOnly: node.importKind === "type" || undefined });
-      if (node.importKind !== "type" && r.kind === "host")
-        ctx.loss("T1", "convert/host-import", node,
-          `external package '${sourceName}' must be provided by runtime host bindings`, true);
+      if (node.importKind !== "type" && r.kind === "host") {
+        // Fully provided by the canonical host-binding registry
+        // (src/convert/host.ts): no loss. Partial/missing: the loss
+        // names exactly the unprovided symbols and the remainder.
+        const msg = hostImportLossMessage(sourceName, bindings);
+        if (msg) ctx.loss("T1", "convert/host-import", node, msg, true);
+      }
       if (r.kind === "asset")
         ctx.loss("T1", "convert/asset-import", node,
           `asset '${sourceName}' must be provided by runtime host bindings`, true);

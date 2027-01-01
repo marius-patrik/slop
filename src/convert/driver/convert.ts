@@ -217,6 +217,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       const remBase = deriveRemBase(appPath);
       log(`  rem base: ${remBase.px}px (${remBase.source})`);
       const wf2 = emitCrate(ir.modules, ir.components, {
+        appPath,
         remBasePx: remBase.px,
         outDir: join(outDir, "components-rust"),
         surfaceNodePath: join(slopRoot, "surfaces", "crates", "surface-node"),

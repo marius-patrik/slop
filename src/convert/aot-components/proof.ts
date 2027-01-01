@@ -140,6 +140,7 @@ if (import.meta.main) {
   const remBase = deriveRemBase(DOCKFLOW);
   console.log(`rem base: ${remBase.px}px (${remBase.source})`);
   const result = emitCrate(modules, components, {
+    appPath: DOCKFLOW,
     remBasePx: remBase.px,
     outDir, crateName: "wf2-proof",
     surfaceNodePath: join(SURFACES, "crates/surface-node"),

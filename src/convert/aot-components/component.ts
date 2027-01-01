@@ -12,6 +12,7 @@ import { THEME_DARK } from "./theme";
 import {
   structNameFor, type ComponentResolver, type ResolvedComponent,
 } from "./resolve-components";
+import { HOST_BINDINGS, hostSymbolTier } from "../host";
 
 export type Wf1Ref = { module: string; name: string };
 export type EmittedComponent = {
@@ -252,8 +253,15 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       return `Value::func(|args: &[Value]| crate::wf1::${modulePath(imp.resolved)}::` +
         `${snake(imp.imported === "default" ? "default" : imp.imported)}(args))`;
     }
-    ctx.loss("T1", "wf2/host-binding",
-      `${name} from '${imp.source}' needs a host binding`);
+    // Canonical host registry (src/convert/host.ts): provided symbols
+    // resolve through support::host_call with real semantics and emit
+    // no loss; partial symbols keep a loss naming the remainder.
+    const tier = hostSymbolTier(imp.source, imp.imported);
+    if (tier !== "provided")
+      ctx.loss("T1", "wf2/host-binding", tier === "partial"
+        ? `${name} from '${imp.source}' is partially provided: ` +
+          `${HOST_BINDINGS[imp.source]?.remainder}`
+        : `${name} from '${imp.source}' needs a host binding`);
     return `host(${rustStr(imp.source + "." + imp.imported)})`;
   };
 
@@ -317,17 +325,26 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         return emitPatternBind(pattern,
           `Value::s(${rustStr(":" + snake(comp.name) + ":")})`, c);
       }
-      case "useContext": case "useSyncExternalStore":
+      case "useContext": {
+        stateInits[slot] = { kind: "none" };
+        const ctxExpr = arg0 ? emitExpr(arg0, c) : "Value::Undefined";
+        return emitPatternBind(pattern,
+          `host("react.useContext").call(&[${ctxExpr}])`, c);
+      }
+      case "useSyncExternalStore": {
+        stateInits[slot] = { kind: "none" };
+        const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
+        return emitPatternBind(pattern,
+          `host("react.useSyncExternalStore").call(&[${args}])`, c);
+      }
       case "useTransition": case "useDeferredValue":
       case "useImperativeHandle": case "useOptimistic":
       case "useActionState": case "useDebugValue":
       case "useInsertionEffect": {
         stateInits[slot] = { kind: "none" };
-        c.loss("T1", `wf2/hook-${snake(hook.name)}`,
-          `${hook.name} provided by host binding; value may be Undefined`);
-        const v = hook.name === "useDeferredValue" && arg0
-          ? emitExpr(arg0, c) : `host(${rustStr(hook.name)}).call(&[])`;
-        return emitPatternBind(pattern, v, c);
+        const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
+        return emitPatternBind(pattern,
+          `host(${rustStr("react." + hook.name)}).call(&[${args}])`, c);
       }
       default: {
         // Custom hook: ordinary call through wf1/host resolution.
@@ -337,7 +354,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           c.loss("T1", "wf2/custom-hook-host",
             `custom hook ${hook.name} resolved via host/wf1 binding`);
         const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
-        if (hook.name === "useTranslation")
+        if (hook.name === "useTranslation"
+          && imports.get(hook.name)?.source !== "react-i18next")
           return emitPatternBind(pattern,
             `Value::obj(vec![("t", host("t")), ("i18n", host("i18n"))])`, c);
         return emitPatternBind(pattern, `${callee}.call(&[${args}])`, c);
@@ -434,10 +452,16 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
       const imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
-      if (imp?.source === "lucide-react") {
+      if (imp?.source === "lucide-react"
+        || imp?.source === "@hugeicons/core-free-icons") {
+        const symbol = imp.imported === "default" ? tag : imp.imported;
         return wrap(`{ let mut __n = Node::new(Kind::Icon); ` +
-          `__n.attrs.insert("icon".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-          `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          `__n.attrs.insert("icon".to_string(), serde_json::json!(${rustStr(symbol)})); ` +
+          `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(symbol)})); ` +
+          `if let Some((__vb, __paths)) = crate::icons::icon(${rustStr(symbol)}) { ` +
+          `__n.attrs.insert("viewBox".to_string(), serde_json::json!(__vb)); ` +
+          `if let Ok(__p) = serde_json::from_str::<serde_json::Value>(__paths) { ` +
+          `__n.attrs.insert("paths".to_string(), __p); } } ` +
           `${styleCode(e, c, "__n", remBasePx)} __n }`);
       }
       const resolved: ResolvedComponent | null =
@@ -486,6 +510,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
              .includes(tag))
         ? "Fragment"
         : imp?.source === "@hugeicons/react" ? "Icon"
+        : (imp?.source === "@tanstack/react-query"
+            && imp.imported === "QueryClientProvider")
+          || (imp?.source === "react-i18next"
+            && imp.imported === "I18nextProvider")
+          || (imp?.source === "motion/react"
+            && ["MotionConfig", "LayoutGroup"].includes(imp.imported))
+          ? "Fragment"
         : imp?.source === "motion/react" && imp.imported === "AnimatePresence"
           ? "Fragment"
         : imp?.source === "motion/react" && tag.startsWith("motion.")
