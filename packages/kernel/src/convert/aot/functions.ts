@@ -498,7 +498,10 @@ export async function convertFunctions(
         return `pub fn ${id}(args: &[Value]) -> Value { ` +
           `${rt}::host_call(${rustStr(source)}, ` +
           `${rustStr(sym)}, args) }`;
-      return `pub fn ${id}(_args: &[Value]) -> Value { panic!("host binding not provided: ${source} :: ${sym}") }`;
+      // Unprovided: named loss at conversion, HOST_LOG at runtime,
+      // Undefined value — never a panic that kills the whole app.
+      return `pub fn ${id}(args: &[Value]) -> Value { ` +
+        `${rt}::host_call(${rustStr(source)}, ${rustStr(sym)}, args) }`;
     }).join("\n");
     writeFileSync(join(hostDir, modName + ".rs"),
       `// @generated host bindings for '${source}' — provided symbols call\n` +
