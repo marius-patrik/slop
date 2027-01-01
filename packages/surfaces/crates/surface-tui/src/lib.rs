@@ -1135,7 +1135,23 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../../../.dev/snapshots/shell.tree.json")).unwrap();
         let tree: Node = serde_json::from_str(&json).unwrap();
-        let snap = snapshot_text(&tree, 200, 50, &TuiState::default());
+        let mut env = SurfaceEnv::default();
+        env.viewport_width_px = 800.0;
+        env.viewport_height_px = 500.0;
+        env.rem_px = 14.0;
+        for (k, v) in [("main-gap", "4px"), ("sidebar-width", "256px"),
+            ("panel-menu-row-height", "2rem"),
+            ("panel-menu-font-size", "0.875rem"),
+            ("panel-menu-row-padding-x", "0.5rem"),
+            ("panel-menu-row-radius", "0.375rem"),
+            ("panel-menu-row-gap", "0.25rem"), ("icon-size", "1rem"),
+            ("titlebar-height-px", "35px"), ("setup-row-padding-x", "1rem")] {
+            env.customs.insert(k.into(), v.into());
+        }
+        let state = TuiState { env, ..TuiState::default() };
+        let snap = snapshot_text(&tree, 200, 50, &state);
+        let ls = losses_with(&tree, &state);
+        eprintln!("tui losses {}", ls.len());
         assert!(snap.contains("Welcome to Dockflow"), "{snap}");
         assert!(snap.contains("Explorer"), "{snap}");
     }
