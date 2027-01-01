@@ -167,7 +167,7 @@ describe.skipIf(!existsSync(join(DOCKFLOW, "packages/server/src/trpc.ts")))(
 // each execute real converted handlers through the one registry.
 describe("live dispatch through the canonical registry", () => {
   test("clap, axum and MCP execute converted procedures; auth/effects enforced", async () => {
-    const { convertApp } = await import("../src/convert/driver/convert");
+    const { convertApp } = await import("../../packages/kernel/src/convert/driver/convert");
     const { execSync } = await import("node:child_process");
     const { homedir } = await import("node:os");
     const work = join(homedir(), "workspace", "tmp-work");
