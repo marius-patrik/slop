@@ -10,7 +10,7 @@ import { isCopyFile, isEmitFile, moduleRustPath } from "../aot/functions";
 import { moduleInfoOf, type ModuleInfo } from "../aot/module-info";
 
 export type Wf1Resolution =
-  | { target: string; origin: string; local: string }
+  | { target: string; origin: string; local: string; host?: string }
   | { reason: string };
 
 export type Wf1Resolver = (moduleId: string, imported: string) => Wf1Resolution;
@@ -42,7 +42,7 @@ export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
   };
 
   const resolveExport = (moduleId: string, name: string, depth = 0):
-    { moduleId: string; local: string } | { reason: string } => {
+    { moduleId: string; local: string; host?: string } | { reason: string } => {
     if (depth > 10) return { reason: `re-export chain too deep at ${moduleId}#${name}` };
     const info = infos.get(moduleId);
     if (!info) return { reason: `module ${moduleId} not in conversion index` };
@@ -63,9 +63,15 @@ export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
       // import { X } from '...'; export { X }; — follow the import.
       for (const imp of info.imports) {
         const b = imp.bindings.find((x) => x.local === exp.local && !x.typeOnly);
-        if (b && imp.resolved) {
+        if (!b) continue;
+        if (imp.resolved) {
           const inner = resolveExport(imp.resolved, b.imported, depth + 1);
           if ("moduleId" in inner) return inner;
+        } else if (!info.declKinds.has(exp.local)) {
+          // Import-then-export of a host package (i18n, TextLayer):
+          // the value is the host binding itself, named as such.
+          return { moduleId, local: exp.local,
+            host: `${imp.source}.${b.imported}` };
         }
       }
       return { moduleId, local: exp.local };
@@ -81,6 +87,9 @@ export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
       return { reason: `namespace import of ${moduleId} has no single wf1 item` };
     const r = resolveExport(moduleId, imported);
     if ("reason" in r) return r;
+    if (r.host)
+      return { target: `host(${JSON.stringify(r.host)})`,
+        origin: r.moduleId, local: r.local, host: r.host };
     const info = infos.get(r.moduleId)!;
     const kind = info.declKinds.get(r.local);
     if (!kind)

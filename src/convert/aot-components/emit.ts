@@ -112,10 +112,16 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     { remBasePx: opts.remBasePx, wf1: !!opts.wf1 });
   const losses = emitted.flatMap((c) => c.losses);
   const wf1Map = new Map<string, Wf1Ref>();
-  for (const c of emitted) for (const r of c.wf1Refs)
+  for (const c of emitted) for (const r of c.wf1Refs) {
     if (!r.target) wf1Map.set(`${r.module}#${r.name}`, r);
+    else if (r.host && !wf1Map.has(`host#${r.module}#${r.name}`)) {
+      wf1Map.set(`host#${r.module}#${r.name}`, r);
+      losses.push({ tier: "T1", construct: "wf2/host-binding", file: r.module,
+        line: 1, message: `${r.name} is import-then-export of host binding ${r.host}` });
+    }
+  }
   const stubSeen = new Set<string>();
-  const wf1Stubs = [...wf1Map.values()].filter((r) => {
+  const wf1Stubs = [...wf1Map.values()].filter((r) => !r.target).filter((r) => {
     const key = `${moduleFile(r.module)}#${snake(r.name === "default" ? "default" : r.name)}`;
     if (stubSeen.has(key)) {
       losses.push({ tier: "T1", construct: "wf2/duplicate-stub", file: r.module,

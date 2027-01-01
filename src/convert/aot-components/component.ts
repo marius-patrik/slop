@@ -15,7 +15,7 @@ import {
 
 export type Wf1Ref = { module: string; name: string;
   /** real wf1 Rust expression when resolved; stubbed with reason otherwise */
-  target?: string; reason?: string };
+  target?: string; reason?: string; host?: string };
 export type EmittedComponent = {
   id: string; name: string; module: string;
   rustModule: string; structName: string;
@@ -254,7 +254,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (imp.resolved) {
       const r = opts.wf1Resolve?.(imp.resolved, imp.imported);
       if (r && "target" in r) {
-        wf1Refs.push({ module: imp.resolved, name: imp.imported, target: r.target });
+        wf1Refs.push({ module: imp.resolved, name: imp.imported,
+          target: r.target, host: r.host });
         return r.target;
       }
       wf1Refs.push({ module: imp.resolved, name: imp.imported,

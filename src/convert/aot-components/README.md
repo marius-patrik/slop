@@ -9,28 +9,28 @@ to Rune GUI and ratatui TUI from the one primitive.
 
 ## Layout and the shared-core merge
 
-- `expr.ts` — **shared-core candidate.** Generic IR -> Rust
-  expression/statement emission over `support::Value`. Knows nothing about
-  components; plugs in through `EmitHooks` (jsx, hookDecl, hookStmt,
-  resolveName, callName). At integration this file should move into
-  `src/convert/aot/` unchanged and Workflow 1 should import it instead of
-  growing a second emitter. If wf1 already has an equivalent, merge by
-  keeping one and deleting the other — two emitters is a design failure.
-- `support.rs` — **shared-core candidate.** The dynamic `Value` type and
-  JS operator/method semantics emitted Rust operates on, plus host-binding
-  routing (`host()`/`host_call`, i18n `t` fallback, HOST_LOG). wf1 typed
-  emission narrows where `Value` is needed; it should not fork this file.
+- `../aot/expr.ts` — shared core. Generic IR -> Rust expression/statement
+  emission over the canonical `Value`. Knows nothing about components;
+  plugs in through `EmitHooks` (jsx, hookDecl, hookStmt, resolveName,
+  callName).
+- `../aot/value.rs` — the ONE canonical dynamic `Value` + JS semantics,
+  shared by Workflow 1 and Workflow 2 (the old rt/support fork is
+  deleted). Arc<Mutex> interior, Send+Sync. With a real wf1 crate wired,
+  the components crate's `support` module re-exports this type from
+  there, so there is exactly one Value type identity in the app.
 - `component.ts` — component-specific layer: props, hook state slots
   (`Rc<RefCell<Vec<Value>>>`, setters are closures over the slot vec),
   handler methods + `dispatch`, effect registration + `run_effects`,
   render-local functions as struct methods, JSX -> surface-node tree,
   child components instantiated when in the emitted set, lucide -> Icon
   nodes, style decls -> surface `Style`.
-- `emit.ts` — crate assembly: components tree mirroring source paths,
-  wf1 stub tree at the exact module paths wf1 will fill
-  (`crate::wf1::<module>::<fn>(args: &[Value]) -> Value`), Cargo.toml.
-  Integration replaces stubs with real wf1 emission; call sites do not
-  change.
+- `emit.ts` + `wf1-resolve.ts` — crate assembly. With `opts.wf1`,
+  components depend on the real Workflow 1 functions crate
+  (`crate::wf1::<module>::<item>`), resolved through re-export chains to
+  the origin item; only refs that cannot resolve keep stubs under
+  `crate::wf1_stubs`, each a named `wf2/wf1-stub` loss with its reason.
+  The wf1 crate splits per package group, SCC-condensed (cyclic groups
+  merge; Rust crates cannot cycle), with `slop-rt` holding Value.
 - `proof.ts` — emits 5 real DockFlow components to a crate with a proof
   binary (tree JSON, ratatui snapshot, dispatch state-change) and a Rune
   example behind the `rune-proof` feature.
