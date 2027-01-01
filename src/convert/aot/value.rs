@@ -5092,7 +5092,12 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
     }
     // Prefix families.
     if let Some(rest) = n.strip_prefix("react.") {
-        return react_call(rest, args);
+        let v = react_call(rest, args);
+        if std::env::var_os("SLOP_TRACE_HOST").is_some() {
+            eprintln!("host react.{rest} -> {} {:p}", v.type_of(),
+                v.object_ptr());
+        }
+        return v;
     }
     if let Some(rest) = n.strip_prefix("react-dom.") {
         return match rest {
