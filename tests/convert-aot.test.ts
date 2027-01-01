@@ -78,11 +78,15 @@ describe("workflow 1 conversion", () => {
     expect(result.interfacesEmitted).toBe(1);
     const tsx = readFileSync(join(out, "src", "App.tsx"), "utf8");
     expect(tsx).toContain("className");
-    const registry = readFileSync(join(out, "src", "__slop", "registry.rs"), "utf8");
+    // In-place layout: .rs replaces .ts in the same directory, .tsx
+    // unchanged beside its emitted .rs, support only under __slop/.
+    expect(readFileSync(join(out, "src", "App.rs"), "utf8"))
+      .toContain("pub fn App(");
+    const registry = readFileSync(join(out, "__slop", "registry.rs"), "utf8");
     expect(registry).toContain("greeter.ts#greet");
-    const greeter = readFileSync(join(out, "src", "src", "greeter.rs"), "utf8");
+    const greeter = readFileSync(join(out, "src", "greeter.rs"), "utf8");
     expect(greeter).toContain("pub static readFileSync");
-    const math = readFileSync(join(out, "src", "src", "util", "math.rs"), "utf8");
+    const math = readFileSync(join(out, "src", "util", "math.rs"), "utf8");
     expect(math).toContain("pub fn add(");
     expect(math).toContain("add_typed");
     const check = execSync(`${CARGO} check --offline`, {

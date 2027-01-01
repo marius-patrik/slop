@@ -235,7 +235,7 @@ export async function convertFunctions(
   }
 
   // Pass 2: emit.
-  mkdirSync(join(outDir, "src", "__slop", "host"), { recursive: true });
+  mkdirSync(join(outDir, "__slop"), { recursive: true });
   const losses: Loss[] = [];
   const registryEntries: string[] = [];
   let typedWrappers = 0, interfacesEmitted = 0, functionsRegistered = 0;
@@ -350,10 +350,16 @@ export async function convertFunctions(
     if (init) hasInit.add(file);
     typedWrappers += typed; interfacesEmitted += interfaces;
     losses.push(...env.losses);
-    const outPath = split
-      ? join(outDir, "crates", split.crateOf(file), "src",
-          ...moduleSegments(file)) + ".rs"
-      : join(outDir, "src", ...moduleSegments(file)) + ".rs";
+    // In-place layout (Patrik 2027-01-01): foo.ts -> foo.rs in the same
+    // directory, .tsx unchanged beside it; generated support only under
+    // __slop/. Stem collisions (foo.ts + foo.tsx) cannot both be foo.rs:
+    // the later one is <stem>.<ext>.rs, named as a loss.
+    const relRs = inplaceRsPath(file, emitFiles);
+    if (relRs !== file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, ".rs"))
+      losses.push({ tier: "T1", construct: "aot/inplace-collision", file,
+        line: 1, message: `${file} stem collides with another emitted ` +
+          `module; emitted as ${relRs} instead of in-place .rs` });
+    const outPath = join(outDir, relRs);
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, code);
 
@@ -380,7 +386,7 @@ export async function convertFunctions(
     }
   });
 
-  // Copy components unchanged (mirrored at tree root, beside src/).
+  // Copy components unchanged, in place beside the emitted .rs.
   let componentsCopied = 0;
   for (const file of copyFiles) {
     if (opts.include && !opts.include.test(file) && !opts.limit) continue;
@@ -397,8 +403,8 @@ export async function convertFunctions(
   const hostPackages: { source: string; symbols: string[] }[] = [];
   const hostModDecls: string[] = [];
   const hostDir = split
-    ? join(outDir, "crates", "slop-rt", "src", "host")
-    : join(outDir, "src", "__slop", "host");
+    ? join(outDir, "__slop", "crates", "slop-rt", "src", "host")
+    : join(outDir, "__slop", "host");
   mkdirSync(hostDir, { recursive: true });
   // Distinct sources can sanitize to one module name (../../package.json
   // from many depths): merge symbols into one module or rustc E0428.
@@ -513,16 +519,15 @@ export async function convertFunctions(
     `#![allow(dead_code)]\nuse crate::__slop::rt::{self, RegistryEntry};\n` +
     `pub fn registry() -> Vec<RegistryEntry> { ${initAllCall} vec![\n${registryEntries.join(",\n")}\n] }\n`;
   if (!split) {
-    writeFileSync(join(outDir, "src", "__slop", "rt.rs"), VALUE_SOURCE);
-    writeFileSync(join(outDir, "src", "__slop", "init.rs"),
+    writeFileSync(join(outDir, "__slop", "rt.rs"), VALUE_SOURCE);
+    writeFileSync(join(outDir, "__slop", "init.rs"),
       initRsFor(emitFiles));
-    writeFileSync(join(outDir, "src", "__slop", "registry.rs"), registryRs);
-    writeFileSync(join(outDir, "src", "__slop", "mod.rs"),
-      `pub mod rt;\npub mod host;\npub mod registry;\npub mod init;\n`);
-    writeFileSync(join(outDir, "src", "lib.rs"), emitLibTree(emitFiles));
+    writeFileSync(join(outDir, "__slop", "registry.rs"), registryRs);
+    writeFileSync(join(outDir, "__slop", "lib.rs"),
+      emitLibTree(emitFiles, true, 1, emitFiles));
     writeFileSync(join(outDir, "Cargo.toml"),
       `[package]\nname = "converted-app"\nversion = "0.1.0"\nedition = "2021"\n\n` +
-      `[lib]\npath = "src/lib.rs"\n\n[dependencies]\n` +
+      `[lib]\npath = "__slop/lib.rs"\n\n[dependencies]\n` +
       `surface-node = { path = ${rustStr(surfaceNodePath)} }\n` +
       `serde_json = "1"\nregex = "1"\n\n[workspace]\n`);
   } else {
@@ -632,75 +637,82 @@ async function indexTree(root: string, files: string[]): Promise<Map<string, Mod
   return infos;
 }
 
-function emitLibTree(emitFiles: string[], slopDecl = true): string {
-  type Node = { children: Map<string, Node>; leaf: boolean };
-  const root: Node = { children: new Map(), leaf: false };
+/** In-place .rs path for an emitted module: same directory, same stem.
+ *  Stem collisions (foo.ts + foo.tsx in one dir) cannot both be foo.rs;
+ *  the first (sorted) keeps foo.rs, later ones are <stem>.<ext>.rs. */
+export function inplaceRsPath(file: string, emitFiles: string[]): string {
+  const stem = file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "");
+  const ext = file.slice(stem.length + 1);
+  const rivals = emitFiles
+    .filter((f) => f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "") === stem)
+    .sort();
+  return rivals.length > 1 && rivals[0] !== file
+    ? `${stem}.${ext}.rs` : `${stem}.rs`;
+}
+
+function emitLibTree(emitFiles: string[], slopDecl = true,
+    upToRoot = 1, allEmitFiles: string[] = emitFiles): string {
+  // In-place leaves are declared flat at the crate root with #[path]
+  // climbing from the lib.rs directory to the converted tree root
+  // (upToRoot: 1 for __slop/lib.rs, 4 for __slop/crates/<bin>/src/lib.rs),
+  // then re-exported through the nested module tree at their canonical
+  // crate::<path>. Nested inline #[path] would climb through implied
+  // directories that do not exist on disk.
+  const climb = "../".repeat(upToRoot);
+  const flat = new Map<string, string>(); // file -> flat mod name
+  const decls: string[] = [];
+  [...emitFiles].sort().forEach((f, i) => {
+    const name = `__m${i}`;
+    flat.set(f, name);
+    decls.push(`#[path = "${climb}${inplaceRsPath(f, allEmitFiles)}"] ` +
+      `pub mod ${name};`);
+  });
+  type Node = { children: Map<string, Node>; file?: string };
+  const root: Node = { children: new Map() };
   for (const f of emitFiles) {
     let node = root;
     for (const seg of moduleSegments(f)) {
-      if (!node.children.has(seg)) node.children.set(seg, { children: new Map(), leaf: false });
+      if (!node.children.has(seg))
+        node.children.set(seg, { children: new Map() });
       node = node.children.get(seg)!;
     }
-    node.leaf = true;
+    node.file = f;
   }
-  const render = (node: Node, depth: number): string => {
+  const build = (node: Node, depth: number): string => {
     const pad = "    ".repeat(depth);
     const lines: string[] = [];
     for (const [name, child] of [...node.children].sort()) {
       const id = sanitizeIdent(name);
       if (child.children.size === 0) {
-        lines.push(`${pad}#[path = "${name}.rs"] pub mod ${id};`);
+        lines.push(`${pad}pub use crate::${flat.get(child.file!)} as ${id};`);
+      } else if (child.file) {
+        // foo.ts + foo/ sibling: foo is the file module, children live
+        // under foo_children (moduleRustPath convention).
+        lines.push(`${pad}pub use crate::${flat.get(child.file)} as ${id};`);
+        lines.push(`${pad}pub mod ${id}_children {`);
+        lines.push(build(child, depth + 1));
+        lines.push(`${pad}}`);
       } else {
-        // Directory module: children live in <name>/, declared inline.
         lines.push(`${pad}pub mod ${id} {`);
-        lines.push(render(child, depth + 1));
+        lines.push(build(child, depth + 1));
         lines.push(`${pad}}`);
       }
     }
     return lines.join("\n");
   };
-  // Inline nested mods need path attributes relative to src/: emit with
-  // explicit #[path] per leaf using full relative path instead.
-  const leaves: string[] = [];
-  const walk = (node: Node, prefix: string[]) => {
-    for (const [name, child] of [...node.children].sort()) {
-      if (child.children.size === 0) leaves.push([...prefix, name].join("/"));
-      else walk(child, [...prefix, name]);
-    }
-  };
-  walk(root, []);
-  void render;
-  // Build nested inline modules with correct #[path] from src/.
-  // #[path] resolves relative to the directory implied by inline nesting,
-  // so a leaf normally needs only "<name>.rs"; `rel` carries the correction
-  // for the foo.rs + foo/ sibling case.
-  const build = (node: Node, rel: string[], depth: number): string => {
-    const pad = "    ".repeat(depth);
-    const lines: string[] = [];
-    for (const [name, child] of [...node.children].sort()) {
-      const id = sanitizeIdent(name);
-      if (child.children.size === 0) {
-        lines.push(`${pad}#[path = "${[...rel, name].join("/")}.rs"] pub mod ${id};`);
-      } else if (child.leaf) {
-        lines.push(`${pad}#[path = "${[...rel, name].join("/")}.rs"] pub mod ${id};`);
-        // #[path] on the inline module sets its directory to the real
-        // <name>/ dir; "../<name>/..." would need a literal
-        // <name>_children/ directory on disk to resolve through.
-        lines.push(`${pad}#[path = "${[...rel, name].join("/")}" ] ` +
-          `pub mod ${id}_children {`);
-        lines.push(build(child, [], depth + 1));
-        lines.push(`${pad}}`);
-      } else {
-        lines.push(`${pad}pub mod ${id} {`);
-        lines.push(build(child, [], depth + 1));
-        lines.push(`${pad}}`);
-      }
-    }
-    return lines.join("\n");
-  };
-  return `// @generated by slop convert (Workflow 1): Rust functions, TSX components unchanged beside src/.\n` +
+  return `// @generated by slop convert (Workflow 1): .rs in place beside ` +
+    `.tsx, generated support under __slop/.\n` +
     `#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n` +
-    `${slopDecl ? "pub mod __slop;\n" : ""}${build(root, [], 0)}\n`;
+    `${slopDecl
+      ? "#[path = \"rt.rs\"] pub mod __slop_rt; " +
+        "#[path = \"host/mod.rs\"] pub mod __slop_host; " +
+        "#[path = \"registry.rs\"] pub mod __slop_registry; " +
+        "#[path = \"init.rs\"] pub mod __slop_init;\n" +
+        "pub mod __slop { pub use crate::__slop_rt as rt; " +
+        "pub use crate::__slop_host as host; " +
+        "pub use crate::__slop_registry as registry; " +
+        "pub use crate::__slop_init as init; }\n"
+      : ""}${decls.join("\n")}\n${build(root, 0)}\n`;
 }
 
 export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
@@ -1063,7 +1075,7 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
     initByCrate: Map<string, string>,
     extraDeps: Map<string, Set<string>>) {
   // slop-rt: the one canonical Value + host stubs, shared by every crate.
-  const rtDir = join(outDir, "crates", "slop-rt");
+  const rtDir = join(outDir, "__slop", "crates", "slop-rt");
   mkdirSync(join(rtDir, "src"), { recursive: true });
   writeFileSync(join(rtDir, "src", "lib.rs"),
     VALUE_SOURCE + "\npub mod host;\n");
@@ -1074,7 +1086,7 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
   // Group crates: full module paths inside, __slop re-export shim so
   // emitted module code is identical to the single-crate layout.
   for (const c of split.crates) {
-    const dir = join(outDir, "crates", c.name);
+    const dir = join(outDir, "__slop", "crates", c.name);
     mkdirSync(join(dir, "src"), { recursive: true });
     writeFileSync(join(dir, "src", "lib.rs"),
       `// @generated by slop convert (Workflow 1, split crate ${c.name}: ` +
@@ -1082,7 +1094,7 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
       `#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n` +
       `pub mod __slop { pub use slop_rt as rt; pub use slop_rt::host; ` +
       `pub mod init; }\n` +
-      emitLibTree(c.files, false).split("\n").slice(2).join("\n"));
+      emitLibTree(c.files, false, 4, emitFiles).split("\n").slice(2).join("\n"));
     mkdirSync(join(dir, "src", "__slop"), { recursive: true });
     writeFileSync(join(dir, "src", "__slop", "init.rs"),
       initByCrate.get(c.name)!);
@@ -1146,19 +1158,22 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
     }
     return lines.join("\n");
   };
-  mkdirSync(join(outDir, "src", "__slop"), { recursive: true });
-  writeFileSync(join(outDir, "src", "__slop", "registry.rs"), registryRs);
-  writeFileSync(join(outDir, "src", "lib.rs"),
+  mkdirSync(join(outDir, "__slop"), { recursive: true });
+  writeFileSync(join(outDir, "__slop", "registry.rs"), registryRs);
+  writeFileSync(join(outDir, "__slop", "lib.rs"),
     `// @generated by slop convert (Workflow 1, split crates) — do not edit.\n` +
     `#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n` +
+    `#[path = "registry.rs"] pub mod __slop_registry;\n` +
     `pub mod __slop { pub use slop_rt as rt; pub use slop_rt::host; ` +
-    `pub mod registry; }\n` + renderTree(tree, 0) + "\n");
+    `pub use crate::__slop_registry as registry; }\n` +
+    renderTree(tree, 0) + "\n");
   const members = ["slop-rt", ...split.crates.map((c) => c.name)];
   writeFileSync(join(outDir, "Cargo.toml"),
     `[package]\nname = "converted-app"\nversion = "0.1.0"\nedition = "2021"\n\n` +
-    `[lib]\npath = "src/lib.rs"\n\n[dependencies]\n` +
-    `slop-rt = { path = "crates/slop-rt" }\n` +
-    split.crates.map((c) => `${c.name} = { path = "crates/${c.name}" }`)
-      .join("\n") +
-    `\n\n[workspace]\nmembers = [${members.map((m) => rustStr("crates/" + m)).join(", ")}]\n`);
+    `[lib]\npath = "__slop/lib.rs"\n\n[dependencies]\n` +
+    `slop-rt = { path = "__slop/crates/slop-rt" }\n` +
+    split.crates.map((c) =>
+      `${c.name} = { path = "__slop/crates/${c.name}" }`).join("\n") +
+    `\n\n[workspace]\nmembers = [` +
+    `${members.map((m) => rustStr("__slop/crates/" + m)).join(", ")}]\n`);
 }

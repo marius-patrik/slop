@@ -239,13 +239,13 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       wfLosses.push(...normalizeLosses(wf2.losses));
       // make generated crates standalone: point at copied surfaces crate
       for (const rel of ["components-rust",
-          join("functions-rust", "crates", "slop-rt")]) {
+          join("functions-rust", "__slop", "crates", "slop-rt")]) {
         const manifest = join(outDir, rel, "Cargo.toml");
         writeFileSync(manifest, readFileSync(manifest, "utf8")
           .replace(join(slopRoot, "surfaces", "crates", "surface-node"),
                    rel === "components-rust"
                      ? "../crates/surfaces/crates/surface-node"
-                     : "../../../crates/surfaces/crates/surface-node"));
+                     : "../../../../crates/surfaces/crates/surface-node"));
       }
       wf2Info = { remBase, components: wf2.components.length, losses: wf2.losses.length,
                   wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length };
