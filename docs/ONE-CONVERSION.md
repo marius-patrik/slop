@@ -86,3 +86,15 @@ projections of that registry. A hand-maintained parallel list for any
 surface is a second definition and a design defect. Same for components:
 the same TSX components compile to Rune GUI and ratatui TUI from the one
 primitive, with per-surface losses named.
+
+## Fidelity bar (Patrik, 2027-01-01)
+Rune UI must be identical to the React UI: same layout, colours, spacing,
+typography, borders, states. Proof is screenshot + element-tree diff against
+the current client on the same screen/data; differences are defects or named
+losses with counts, never "close enough". Style losses (properties, values,
+CSS variables, variants) are therefore conversion defects to close, ranked
+by files/screens affected.
+Ratatui TUI must be as close to the React UI as terminal cells allow: same
+structure, proportions, colours (truecolor), borders, focus order and
+keyboard behaviour; quantisation and dropped effects (shadow/blur/motion)
+are named per-surface losses.
