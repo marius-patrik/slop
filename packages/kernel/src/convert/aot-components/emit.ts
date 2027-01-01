@@ -69,16 +69,21 @@ export function classTableRs(modules: Module[],
       cssClasses?: CssClassTable; remBasePx?: number } = {}):
     { code: string; size: number } {
   const tokens = new Set<string>(Object.keys(opts.cssClasses ?? {}));
+  // Walk once per object identity: module graphs share subtrees (and may
+  // cycle through parent refs); re-walking shared nodes is exponential
+  // and OOM-killed whole-app conversion.
+  const seen = new WeakSet<object>();
   const stack: unknown[] = [...modules];
   while (stack.length) {
     const x = stack.pop();
     if (typeof x === "string") {
       if (x.length <= 4096)
         for (const t of x.split(/\s+/))
-          if (t && t.length <= 160) tokens.add(t);
-    } else if (Array.isArray(x)) {
-      for (const v of x) stack.push(v);
+          if (t && t.length <= 160
+            && /^[a-zA-Z0-9_\-:\[\]\/.%#(),]+$/.test(t)) tokens.add(t);
     } else if (x && typeof x === "object") {
+      if (seen.has(x)) continue;
+      seen.add(x);
       for (const v of Object.values(x)) stack.push(v);
     }
   }
