@@ -1,0 +1,278 @@
+{
+  "kind": "row",
+  "style": {
+    "display": "flex",
+    "gap": 7.0,
+    "margin": {
+      "top": 7.0,
+      "right": 0.0,
+      "bottom": 0.0,
+      "left": 0.0
+    },
+    "align_items": "center",
+    "flex_wrap": "wrap"
+  },
+  "attrs": {
+    "tag": "div"
+  },
+  "children": [
+    {
+      "kind": "box",
+      "style": {
+        "min_width": {
+          "unit": "px",
+          "value": 0.0
+        },
+        "flex_grow": 1.0,
+        "flex_shrink": 1.0,
+        "flex_basis": {
+          "unit": "px",
+          "value": 0.0
+        }
+      },
+      "attrs": {
+        "tag": "details"
+      },
+      "children": [
+        {
+          "kind": "box",
+          "style": {
+            "font_size": 10.5,
+            "font_weight": 500,
+            "cursor": "pointer",
+            "line_height": 14.0
+          },
+          "attrs": {
+            "tag": "summary"
+          },
+          "children": [
+            {
+              "kind": "text",
+              "style": {},
+              "text": "Details"
+            }
+          ]
+        },
+        {
+          "kind": "box",
+          "style": {
+            "padding": {
+              "top": 7.0,
+              "right": 7.0,
+              "bottom": 7.0,
+              "left": 7.0
+            },
+            "margin": {
+              "top": 3.5,
+              "right": 0.0,
+              "bottom": 0.0,
+              "left": 0.0
+            },
+            "max_height": {
+              "unit": "px",
+              "value": 112.0
+            },
+            "background": {
+              "r": 38,
+              "g": 38,
+              "b": 38,
+              "a": 255
+            },
+            "border_radius": 5.25,
+            "font_size": 10.5,
+            "overflow": "auto",
+            "line_height": 14.0,
+            "white_space": "pre-wrap",
+            "font_family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+            "overflow_wrap": "break-word"
+          },
+          "attrs": {
+            "tag": "pre"
+          },
+          "children": [
+            {
+              "kind": "text",
+              "style": {},
+              "text": "something failed"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "box",
+      "style": {
+        "display": "inline-flex",
+        "gap": 3.5,
+        "padding": {
+          "top": 1.75,
+          "right": 8.75,
+          "bottom": 1.75,
+          "left": 8.75
+        },
+        "min_width": {
+          "unit": "px",
+          "value": 0.0
+        },
+        "min_height": {
+          "unit": "px",
+          "value": 24.5
+        },
+        "max_width": {
+          "unit": "percent",
+          "value": 100.0
+        },
+        "align_items": "center",
+        "justify_content": "center",
+        "color": {
+          "r": 161,
+          "g": 161,
+          "b": 161,
+          "a": 255
+        },
+        "border_width": 1.0,
+        "border_color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 0
+        },
+        "border_radius": 8.75,
+        "font_size": 10.5,
+        "font_weight": 500,
+        "overflow": "hidden",
+        "line_height": 14.0,
+        "white_space": "nowrap",
+        "user_select": "none",
+        "outline": "2px solid transparent",
+        "outline_offset": 2.0,
+        "extra": {
+          "--marker": "group",
+          "transition-duration": "var(--motion-duration-fast)",
+          "transition-property": "color,background-color,border-color,box-shadow,transform"
+        },
+        "variants": {
+          "[&_svg:not([class*='size-'])]": {
+            "width": {
+              "unit": "px",
+              "value": 12.25
+            },
+            "height": {
+              "unit": "px",
+              "value": 12.25
+            }
+          },
+          "[&_svg]": {
+            "flex_shrink": 0.0,
+            "pointer_events": "none"
+          },
+          "active:not-aria-[haspopup]": {
+            "extra": {
+              "--translate-y": "1px"
+            }
+          },
+          "aria-expanded": {
+            "background": {
+              "r": 38,
+              "g": 38,
+              "b": 38,
+              "a": 255
+            },
+            "color": {
+              "r": 250,
+              "g": 250,
+              "b": 250,
+              "a": 255
+            }
+          },
+          "aria-invalid": {
+            "border_color": {
+              "r": 214,
+              "g": 36,
+              "b": 46,
+              "a": 255
+            },
+            "extra": {
+              "--ring-width": "var(--ring-width)",
+              "--tw-ring-color": "color-mix(in oklab, var(--destructive) 20%, transparent)"
+            }
+          },
+          "dark:aria-invalid": {
+            "border_color": {
+              "r": 214,
+              "g": 36,
+              "b": 46,
+              "a": 128
+            },
+            "extra": {
+              "--tw-ring-color": "color-mix(in oklab, var(--destructive) 40%, transparent)"
+            }
+          },
+          "disabled": {
+            "opacity": 0.5,
+            "cursor": "not-allowed"
+          },
+          "focus-visible": {
+            "border_color": {
+              "r": 115,
+              "g": 115,
+              "b": 115,
+              "a": 255
+            },
+            "extra": {
+              "--ring-width": "var(--ring-width)",
+              "--tw-ring-color": "color-mix(in oklab, var(--ring) 50%, transparent)"
+            }
+          },
+          "has-data-[icon=inline-end]": {
+            "padding": {
+              "top": 0.0,
+              "right": 5.25,
+              "bottom": 0.0,
+              "left": 0.0
+            }
+          },
+          "has-data-[icon=inline-start]": {
+            "padding": {
+              "top": 0.0,
+              "right": 0.0,
+              "bottom": 0.0,
+              "left": 5.25
+            }
+          },
+          "hover": {
+            "background": {
+              "r": 38,
+              "g": 38,
+              "b": 38,
+              "a": 255
+            },
+            "color": {
+              "r": 250,
+              "g": 250,
+              "b": 250,
+              "a": 255
+            }
+          }
+        }
+      },
+      "attrs": {
+        "component": "Button",
+        "data-shape": "default",
+        "data-size": "sm",
+        "data-slot": "button",
+        "data-variant": "ghost",
+        "onClick": "[function]",
+        "size": "sm",
+        "variant": "ghost"
+      },
+      "children": [
+        {
+          "kind": "text",
+          "style": {},
+          "text": "Copy report"
+        }
+      ]
+    }
+  ]
+}

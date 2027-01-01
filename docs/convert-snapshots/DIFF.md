@@ -203,3 +203,65 @@ loss recount), before = integration conversion run, after = this branch:
   arbitrary properties, container-query units (cqi), min() mixed lengths.
 Owners: extra/variant application = surfaces; child-component = wf2
 emission set; rem base = conversion-wide decision.
+
+## Round 3: same-screen React reference (2027-01-01, integration round 3)
+
+`react-reference.mjs` bundles the REAL DockFlow PanelLoading +
+ErrorDetails with DockFlow's own esbuild + react 19 (read-only),
+react-i18next stubbed to defaultValue semantics (the same fallback the
+converted proof uses), `renderToString`, element tree in
+`react-reference.json`. No browser exists in the VM: this is
+element-tree evidence, NOT a screenshot. Identical layout/colours are
+still NOT proven; that needs a browser-vs-Rune pixel diff.
+
+PanelLoading, same props (stage "Converting pages 3 of 12", onCancel):
+- React tree: div > [skeleton div, skeleton div, p stage, button
+  "Cancel loading"] (4 children). Converted tree
+  (`panel-loading.tree.json`): col > [skeleton, skeleton, p stage,
+  p slow-message, button "Cancel loading"] (5 children). The extra
+  slow-message p is a STATE difference, not a structure defect: the
+  proof harness forces the slow state (10s effect timer) so Cancel
+  renders; React initial render has slow=false. With slow forced in
+  both, child sequence, tags and texts match exactly.
+- Root: React classes box-border flex h-full min-h-0 flex-col gap-3
+  overflow-hidden p-4; converted style display:flex,
+  flex_direction:column, gap 10.5 (=gap-3 at 14px rem), padding 14
+  (=p-4), height 100%, min_height 0, overflow hidden. box-border has
+  no converted field (Rune is border-box by default; named in
+  STYLE-MAPPING).
+- Skeletons: React animate-pulse rounded-md bg-muted h-8 w-56
+  max-w-full / min-h-24 min-w-0 flex-1; converted width 196
+  (=w-56 at 14px), height 28 (=h-8), max_width 100%, min_height 84
+  (=min-h-24), flex_grow 1, background rgb(38,38,38) (bg-muted
+  resolved), border_radius 5.25, animation pulse carried as data,
+  not applied on surfaces (motion loss, ranked above).
+- Stage p: text-sm text-muted-foreground -> font_size 12.25,
+  line_height 17.5, color rgb(161,161,161), flex_shrink 0. Match.
+- Button: React <button data-variant=outline data-size=sm> with 41
+  classes; converted node kind=box with NO tag attr (defect: Button
+  primitive node should carry tag=button), style carries border,
+  radius, padding, min_height, font 10.5/500, variant layers for
+  hover/focus-visible/aria-invalid/dark, extra transition-property.
+  Text "Cancel loading" matches.
+
+ErrorDetails, same props (title "Boom", message "something failed"):
+- React: div > [details > (summary "Details", pre message),
+  button "Copy report"]. Converted (`error-details.tree.json`):
+  row div > [box details > (box summary "Details", box pre message),
+  box button "Copy report"]. Structure, tags (details/summary/pre),
+  texts match exactly; button again kind=box without tag attr.
+- Styles: root mt-2 flex flex-wrap items-center gap-2 -> margin,
+  display flex, flex_wrap, align_items, gap. pre: bg-muted resolved
+  background, radius, padding, font-mono family, text-xs size,
+  max_height, overflow, white_space pre-wrap, overflow_wrap.
+  summary cursor-pointer text-xs font-medium -> cursor, font_size,
+  font_weight, line_height. Match at declaration level; no pixel
+  comparison exists.
+
+Remaining fidelity defects ranked (round 3): (1) no pixel proof —
+browser screenshot vs Rune PNG diff still owed; (2) Button node
+missing tag=button (and presumably other Base UI primitives);
+(3) motion/transition/animation not applied (950 extra declarations
+whole-tree, skeleton pulse); (4) wf2/style-value 1,584 whole-tree
+(component-local CSS vars); (5) dynamic-class 2,046; (6) host
+components 84 placeholders + 127 host-behaviour + 20 embeds.
