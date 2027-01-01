@@ -51,6 +51,24 @@ export function cyc2(n: number): number { return n <= 0 ? 0 : cyc1(n - 1) + 1; }
 import { foo } from "../foo";
 export function bar(): number { return foo() + 1; }
 `);
+  // var hoisting: assigned in a switch case, declared later at body
+  // level (real DockFlow scramjet inject.js pattern, E0425 before fix).
+  writeFileSync(join(root, "packages", "b", "src", "varhoist.ts"), `
+export function varhoist(cmd: string): number {
+  var result;
+  switch (cmd) {
+    case "sync": {
+      bindings = [1, 2, 3];
+      result = bindings.length;
+      break;
+    }
+    default:
+      result = bindings ? bindings.length : -1;
+  }
+  var bindings = null;
+  return result;
+}
+`);
   writeFileSync(join(root, "packages", "b", "src", "top.ts"), `
 import { a5 } from "../../a/src/m5";
 import { cyc1 } from "../../a/src/cyc1";
@@ -98,6 +116,11 @@ fn main() {
     // Root facade path unchanged, incl. foo_children convention.
     let bar = converted_app::packages::a::src::foo_children::bar::bar(&[]);
     assert_eq!(bar.to_string_js(), "8");
+    let vh = reg.iter().find(|e| e.name == "varhoist").expect("varhoist");
+    assert_eq!((vh.call)(&[converted_app::__slop::rt::Value::str("sync")])
+        .to_string_js(), "3");
+    assert_eq!((vh.call)(&[converted_app::__slop::rt::Value::str("x")])
+        .to_string_js(), "-1");
     println!("giant ok");
 }
 `);

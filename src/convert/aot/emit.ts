@@ -135,13 +135,45 @@ export type Scope = {
   cells?: Set<string>;
   /** fnDecls pre-bound as cells (capturing/mutual): decl assigns cell */
   hoistFnCells?: Set<string>;
+  /** `var` names hoisted to the function top (JS function scope):
+   *  declaration statements assign the hoisted binding, never shadow */
+  hoistedVars?: Set<string>;
 };
 
 export function childScope(scope: Scope): Scope {
   return { locals: new Set(scope.locals), thisName: scope.thisName,
     fnItems: scope.fnItems ? new Set(scope.fnItems) : undefined,
     cells: scope.cells ? new Set(scope.cells) : undefined,
-    hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined };
+    hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined,
+    hoistedVars: scope.hoistedVars ? new Set(scope.hoistedVars) : undefined };
+}
+
+/** `var` declaration names in a function body, not crossing nested
+ *  function/class boundaries. JS hoists these to function scope:
+ *  assignment before the declaration line (e.g. in a switch case,
+ *  declaration later at body level) binds the same variable. */
+export function collectVarNames(node: unknown, out = new Set<string>()): Set<string> {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) { node.forEach((n) => collectVarNames(n, out)); return out; }
+  const n = node as Record<string, unknown>;
+  if (n.k === "fn" || n.k === "class") return out;
+  if (n.k === "var" && n.kind === "var") {
+    for (const d of n.decls as { pattern: Pattern }[]) {
+      const names: string[] = [];
+      const walkPat = (p: Pattern) => {
+        if (p.k === "name") names.push(p.name);
+        else if (p.k === "array") { p.items.forEach((i) => i && walkPat(i));
+          if (p.rest) names.push(p.rest); }
+        else if (p.k === "object") { p.props.forEach((x) => walkPat(x.value));
+          if (p.rest) names.push(p.rest); }
+        else if (p.k === "default" || p.k === "rest") walkPat(p.pattern);
+      };
+      walkPat(d.pattern);
+      names.forEach((x) => out.add(x));
+    }
+  }
+  for (const v of Object.values(n)) collectVarNames(v, out);
+  return out;
 }
 
 /** Names that must be shared cells in a function body: declared here,
@@ -810,11 +842,37 @@ export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "f
   const inner = childScope(scope);
   inner.cells = new Set([...(scope.cells ?? []), ...analyzeCells(fn)]);
   const prologue = paramPrologue(env, inner, fn.params);
+  // Hoist `var` bindings to function top (undefined until assigned),
+  // shadowing any same-named capture; params are the same binding.
+  const paramNames = new Set<string>();
+  for (const p of fn.params) {
+    const names: string[] = [];
+    const walkPat = (pat: Pattern) => {
+      if (pat.k === "name") names.push(pat.name);
+      else if (pat.k === "array") { pat.items.forEach((i) => i && walkPat(i));
+        if (pat.rest) names.push(pat.rest); }
+      else if (pat.k === "object") { pat.props.forEach((x) => walkPat(x.value));
+        if (pat.rest) names.push(pat.rest); }
+      else if (pat.k === "default" || pat.k === "rest") walkPat(pat.pattern);
+    };
+    walkPat(p.pattern);
+    names.forEach((n) => paramNames.add(n));
+  }
+  const hoisted = fn.exprBody ? new Set<string>()
+    : collectVarNames(fn.body);
+  inner.hoistedVars = hoisted;
+  const prebind = [...hoisted].filter((n) => !paramNames.has(n)).sort()
+    .map((n) => {
+      inner.locals.add(n);
+      return inner.cells?.has(n)
+        ? `let mut ${identLocal(n)} = Value::cell(Value::Undefined);`
+        : `let mut ${identLocal(n)} = Value::Undefined;`;
+    }).join("\n");
   let body: string;
   if (fn.exprBody) {
     body = `return ${emitExpr(env, inner, fn.exprBody)};`;
   } else {
-    body = emitStmts(env, inner, fn.body);
+    body = (prebind ? prebind + "\n" : "") + emitStmts(env, inner, fn.body);
   }
   const result = `${prologue}\n${body}\nValue::Undefined`;
   if (fn.async) {
@@ -978,6 +1036,25 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
             const id = identLocal(d.pattern.name);
             return `let mut ${id} = Value::cell(Value::Undefined);\n` +
               `${id}.set("__cell", ${emitExpr(env, scope, d.init)});`;
+          }
+        }
+        // Hoisted `var`: assign the function-top binding (a bare
+        // `var x;` does not reset it), never shadow with a new let.
+        if (s.kind === "var" && scope.hoistedVars?.size) {
+          const names: string[] = [];
+          const walkPat = (p: Pattern) => {
+            if (p.k === "name") names.push(p.name);
+            else if (p.k === "array") { p.items.forEach((i) => i && walkPat(i));
+              if (p.rest) names.push(p.rest); }
+            else if (p.k === "object") { p.props.forEach((x) => walkPat(x.value));
+              if (p.rest) names.push(p.rest); }
+            else if (p.k === "default" || p.k === "rest") walkPat(p.pattern);
+          };
+          walkPat(d.pattern);
+          if (names.length && names.every((n) => scope.hoistedVars!.has(n))) {
+            if (!d.init) return "";
+            return bindPattern(env, scope, d.pattern,
+              emitExpr(env, scope, d.init), false);
           }
         }
         return bindPattern(env, scope, d.pattern,
