@@ -40,7 +40,7 @@ fn main() {
         // Effects/async (i18n bundle registration, layout ready,
         // lazy panels) settle asynchronously; render until the
         // tree is stable so the snapshot is the settled shell.
-        let prev = String::new();
+        let mut prev = String::new();
         let mut tree = __rt_materialize(app.render());
         for _ in 0..60 {
             let cur = serde_json::to_string(&tree).unwrap_or_default();
