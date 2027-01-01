@@ -25,6 +25,8 @@ export type CvaDef = {
 class Ctx {
   losses: Loss[] = [];
   cvaDefs = new Map<string, CvaDef>();
+  /** module-unique const string bindings (className building blocks) */
+  constStrings = new Map<string, string>();
   private seen = new Set<string>();
   private lineStarts: number[] = [0];
   constructor(public file: string, public source: string) {
@@ -201,11 +203,51 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
   // argument lists, cond && "x", ternaries, {cls: cond} objects, and cva
   // variant calls (buttonVariants({variant, size})) resolved against the
   // cva definition in this module. Returns false if any part is opaque.
+  const opaque: Expr[] = [];
   const addClassExpr = (v: AstNode, when?: Expr): boolean => {
     const put = (text: string) => when ? addConditional(when, text) : addStatic(text);
     if (v.type === "Literal" && typeof v.value === "string") { put(v.value); return true; }
-    if (v.type === "TemplateLiteral" && v.expressions.length === 0) {
-      put(v.quasis[0].value.cooked ?? ""); return true;
+    if (v.type === "Literal" && v.value == null) return true;
+    if (v.type === "Identifier" && (v.name === "undefined")) return true;
+    if (v.type === "Identifier" && ctx.constStrings.has(v.name)) {
+      put(ctx.constStrings.get(v.name)!); return true;
+    }
+    if (v.type === "TemplateLiteral") {
+      // Static quasis resolve now; interpolations recurse (ternaries,
+      // &&, const strings); opaque interpolations are collected as the
+      // runtime remainder, never the whole template.
+      let ok = true;
+      v.quasis.forEach((q: any, i: number) => {
+        put(q.value.cooked ?? "");
+        const e = v.expressions[i];
+        if (e && !addClassExpr(e, when)) ok = false;
+      });
+      return ok;
+    }
+    if (v.type === "BinaryExpression" && v.operator === "+") {
+      const a = addClassExpr(v.left, when);
+      const b = addClassExpr(v.right, when);
+      return a && b;
+    }
+    if (v.type === "LogicalExpression" && (v.operator === "||" || v.operator === "??")) {
+      const a = addClassExpr(v.left, when);
+      const notLeft: Expr = v.operator === "||"
+        ? { k: "unary", op: "!", expr: expr(ctx, v.left), prefix: true }
+        : { k: "binary", op: "==", left: expr(ctx, v.left),
+            right: { k: "lit", value: null } };
+      const w: Expr = when ? { k: "binary", op: "&&", left: when, right: notLeft }
+        : notLeft;
+      const b = addClassExpr(v.right, w);
+      return a && b;
+    }
+    if (v.type === "CallExpression" && v.callee.type === "MemberExpression" &&
+        !v.callee.computed && v.callee.property.name === "join") {
+      // [a, b].join(" ") / [a, b].filter(Boolean).join(" ")
+      let obj = v.callee.object;
+      if (obj.type === "CallExpression" && obj.callee.type === "MemberExpression" &&
+          obj.callee.property.name === "filter") obj = obj.callee.object;
+      if (obj.type === "ArrayExpression")
+        return obj.elements.every((e: any) => !e || addClassExpr(e, when));
     }
     if (v.type === "ArrayExpression")
       return v.elements.every((e: any) => e && addClassExpr(e, when));
@@ -243,6 +285,8 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
       const def = ctx.cvaDefs.get(name);
       if (def) return addCvaCall(def, v, when);
     }
+    const leaf = expr(ctx, v);
+    opaque.push(when ? { k: "binary", op: "&&", left: when, right: leaf } : leaf);
     return false;
   };
   const put2 = (when: Expr, text: string) => addConditional(when, text);
@@ -300,9 +344,10 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
   if (classVal) {
     const v = classVal.type === "JSXExpressionContainer" ? classVal.expression : classVal;
     if (!addClassExpr(v)) {
-      st.classExpr = expr(ctx, v);
+      st.classExpr = opaque.length === 1 ? opaque[0]
+        : { k: "array", items: opaque.map((e) => ({ expr: e })) };
       ctx.loss("T1", "convert/dynamic-class", node,
-        "dynamic className partially resolved (static/cva/conditional parts); opaque remainder kept as expression", true);
+        "dynamic className partially resolved (static/cva/conditional/template/const parts); opaque remainder kept as expression for runtime Tailwind resolution", true);
     }
   }
   if (styleVal) {
@@ -667,6 +712,28 @@ export function lowerModule(id: string, source: string,
       ? n.properties.filter((p: any) => p.type === "Property")
           .map((p: any) => [keyName(ctx, p.key, p.computed).name, p.value])
       : [];
+  // Const string bindings anywhere in the module, only when the name is
+  // bound exactly once module-wide (no shadowing ambiguity): ROOT, ROW,
+  // selectClass etc. expand inline in className expressions.
+  {
+    const seen = new Map<string, string | null>();
+    const walkAst = (n: any): void => {
+      if (!n || typeof n !== "object") return;
+      if (Array.isArray(n)) { n.forEach(walkAst); return; }
+      if (n.type === "VariableDeclaration" && n.kind === "const") {
+        for (const d of n.declarations) {
+          if (d.id?.type !== "Identifier" || d.id.name === "className") continue;
+          const v = litStr(d.init);
+          if (v === null) continue;
+          seen.set(d.id.name, seen.has(d.id.name) && seen.get(d.id.name) !== v
+            ? null : v);
+        }
+      }
+      for (const v of Object.values(n)) walkAst(v);
+    };
+    walkAst(program.body);
+    for (const [k, v] of seen) if (v !== null) ctx.constStrings.set(k, v);
+  }
   for (const node of program.body as AstNode[]) {
     const decl = node.type.startsWith("Export") ? node.declaration : node;
     if (decl?.type !== "VariableDeclaration") continue;
