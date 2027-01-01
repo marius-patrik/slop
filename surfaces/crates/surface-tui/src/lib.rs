@@ -139,15 +139,21 @@ fn intrinsic(n: &Node) -> (u16, u16) {
                 (0, 0)
             } else if is_row(n) {
                 let gap = cols(n.style.gap.unwrap_or(0.0)) * (n.children.len() as u16).saturating_sub(1);
+                // Child intrinsics computed once: separate w/h passes
+                // recompute the whole subtree per axis (exponential).
+                let kids: Vec<(u16, u16)> =
+                    n.children.iter().map(intrinsic).collect();
                 (
-                    n.children.iter().map(|c| intrinsic(c).0).sum::<u16>() + gap,
-                    n.children.iter().map(|c| intrinsic(c).1).max().unwrap_or(0),
+                    kids.iter().fold(gap, |a, k| a.saturating_add(k.0)),
+                    kids.iter().map(|k| k.1).max().unwrap_or(0),
                 )
             } else {
                 let gap = rows_floor(n.style.gap.unwrap_or(0.0)) * (n.children.len() as u16).saturating_sub(1);
+                let kids: Vec<(u16, u16)> =
+                    n.children.iter().map(intrinsic).collect();
                 (
-                    n.children.iter().map(|c| intrinsic(c).0).max().unwrap_or(0),
-                    n.children.iter().map(|c| intrinsic(c).1).sum::<u16>() + gap,
+                    kids.iter().map(|k| k.0).max().unwrap_or(0),
+                    kids.iter().fold(gap, |a, k| a.saturating_add(k.1)),
                 )
             }
         }

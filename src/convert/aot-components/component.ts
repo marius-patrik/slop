@@ -663,10 +663,22 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           c.loss("T1", "wf2/host-embed",
             `<${tag}> from ${imp!.source} rendered as Embed(${embedKind}); ` +
             `host surface wiring is a surface obligation`);
+        // Base UI open state: a Root/Portal/Popup with open={false}
+        // renders nothing (closed dialog/menu/popover). Explicit
+        // open prop or spread open; undefined = uncontrolled, keep.
+        const openPair = propPairs.find((pp) => pp.startsWith('("open", '));
+        const openCode = baseUiKind && openPair
+          ? openPair.slice('("open", '.length, -1)
+          : baseUiKind && spreadProps.length
+            ? `(${spreadProps[0]}).get("open")` : null;
+        const childrenCode = openCode
+          ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
+            `{ ${childVec} } else { vec![] }`
+          : childVec;
         return `{ let mut __n = Node::new(Kind::${hostKind}); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           (embedKind ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(embedKind)})); ` : "") +
-          `__n.children = ${childVec}; ${spreadCode}` +
+          `__n.children = ${childrenCode}; ${spreadCode}` +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
