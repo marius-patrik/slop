@@ -399,6 +399,25 @@ mod tests {
     }
 
     #[test]
+    fn style_fidelity_fields_round_trip() {
+        let src = r##"{"kind":"box","style":{"inset":{"top":{"unit":"px","value":8}},
+            "line_height":20,"white_space":"nowrap","flex_wrap":"wrap",
+            "color":{"r":0,"g":0,"b":0,"current":true},
+            "extra":{"clip":"rect(0 0 0 0)"},
+            "variants":{"hover":{"background":{"r":1,"g":2,"b":3}}}}}"##;
+        let n: Node = serde_json::from_str(src).unwrap();
+        assert_eq!(n.style.inset.unwrap().top, Some(Length::Px(8.0)));
+        assert!(n.style.color.unwrap().current);
+        assert_eq!(n.style.color.unwrap().resolve(Some(Color::rgb(9, 9, 9))),
+            Color::rgb(9, 9, 9));
+        assert!(n.style.variants.contains_key("hover"));
+        assert_eq!(n.style.extra.get("clip").map(|s| s.as_str()),
+            Some("rect(0 0 0 0)"));
+        let n2: Node = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(n, n2);
+    }
+
+    #[test]
     fn hex_color() {
         assert_eq!(Color::hex("#1e1e2e"), Some(Color { r: 30, g: 30, b: 46, a: 255, current: false }));
         assert_eq!(Color::hex("nope"), None);

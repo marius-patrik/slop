@@ -717,6 +717,22 @@ mod tests {
     }
 
     #[test]
+    fn absolute_inset_ellipsis_uppercase() {
+        let tree: Node = serde_json::from_str(r#"{
+          "kind":"col","children":[
+            {"kind":"text","text":"hello world this is long",
+             "style":{"white_space":"nowrap","text_overflow":"ellipsis",
+                      "text_transform":"uppercase"}},
+            {"kind":"text","text":"pinned",
+             "style":{"position":"absolute",
+                      "inset":{"left":{"unit":"px","value":16},
+                               "top":{"unit":"px","value":32}}}}]}"#).unwrap();
+        let snap = snapshot_text(&tree, 12, 4, &TuiState::default());
+        assert!(snap.contains("HELLO WORLD…"), "{snap}");
+        assert!(snap.lines().nth(2).map(|l| l.contains("pinned")).unwrap_or(false), "{snap}");
+    }
+
+    #[test]
     fn mouse_click_presses() {
         let tree = dockflow_like_tree();
         let lay = layout(&tree, Rect::new(0, 0, 100, 30));

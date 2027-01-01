@@ -18,10 +18,13 @@
       "unit": "px",
       "value": 0.0
     },
-    "overflow": "hidden"
+    "overflow": "hidden",
+    "extra": {
+      "box-sizing": "border-box"
+    }
   },
   "attrs": {
-    "aria-label": "Loading…",
+    "aria-label": "Loading\u2026",
     "data-panel-state": true,
     "role": "status",
     "tag": "div"
@@ -59,7 +62,12 @@
           "unit": "px",
           "value": 96.0
         },
-        "flex_grow": 1.0
+        "flex_grow": 1.0,
+        "flex_shrink": 1.0,
+        "flex_basis": {
+          "unit": "px",
+          "value": 0.0
+        }
       },
       "attrs": {
         "component": "Skeleton",
@@ -76,7 +84,8 @@
           "b": 161,
           "a": 255
         },
-        "font_size": 14.0
+        "font_size": 14.0,
+        "line_height": 20.0
       },
       "attrs": {
         "tag": "p"
@@ -96,7 +105,8 @@
     {
       "kind": "custom",
       "style": {
-        "flex_shrink": 0.0
+        "flex_shrink": 0.0,
+        "align_self": "flex-start"
       },
       "attrs": {
         "component": "Button",

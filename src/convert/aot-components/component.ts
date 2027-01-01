@@ -612,6 +612,8 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
   };
 
   const px = (raw: string): number | null => {
+    const chM = raw.trim().match(/^(-?[\d.]+)ch$/);
+    if (chM) return parseFloat(chM[1]!) * 8;
     const v = resolveVars(raw);
     if (v === null) return null;
     const c = calcEval(v);
@@ -753,7 +755,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     })();
 
     for (const d of decls) {
-      const v = d.value.trim();
+      const v = d.value.trim().replace(/\s*!important$/, "");
       const set = (field: string, val: string | null) => {
         if (val === null) {
           ctx.loss("T1", "wf2/style-value",
@@ -815,8 +817,17 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         case "background-color": set("background", color(v)); break;
         case "background-image": str("background_image"); break;
         case "color": set("color", color(v)); break;
-        case "fill": set("fill", color(v)); break;
-        case "stroke": set("stroke", color(v)); break;
+        case "fill":
+          if (v === "none") set("fill", "Color { r: 0, g: 0, b: 0, a: 0, current: false }");
+          else set("fill", color(v));
+          break;
+        case "stroke":
+          if (!isNaN(parseFloat(v)) && /^[\d.]+$/.test(v))
+            set("stroke_width", f32(parseFloat(v)));
+          else if (v === "none")
+            set("stroke", "Color { r: 0, g: 0, b: 0, a: 0, current: false }");
+          else set("stroke", color(v));
+          break;
         case "stroke-width":
           set("stroke_width", px(v) === null ? null : f32(px(v)!)); break;
         case "border-width": case "border-top-width":
@@ -839,9 +850,12 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
           if (rest) set("border_color", color(rest));
           break;
         }
-        case "border-radius":
-          set("border_radius", px(v.split(/\s+/)[0]!) === null ? null
-            : f32(px(v.split(/\s+/)[0]!)!)); break;
+        case "border-radius": {
+          const first = v.split(/\s+/)[0]!;
+          if (first === "inherit" || first.endsWith("%")) extra();
+          else set("border_radius", px(first) === null ? null : f32(px(first)!));
+          break;
+        }
         case "outline": str("outline"); break;
         case "outline-offset":
           set("outline_offset", px(v) === null ? null : f32(px(v)!)); break;
@@ -922,6 +936,11 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         case "object-fit": str("object_fit"); break;
         case "visibility": str("visibility"); break;
         case "container-type": str("container_type"); break;
+        case "box-sizing":
+          // Both surfaces are border-box (Rune default, TUI border inside
+          // rect); content-box is carried for surfaces to name-drop.
+          if (v !== "border-box") extra();
+          break;
         case "aspect-ratio": {
           const m = v.match(/^([\d.]+)\s*\/\s*([\d.]+)$/);
           if (m) set("aspect_ratio", f32(parseFloat(m[1]!) / parseFloat(m[2]!)));
