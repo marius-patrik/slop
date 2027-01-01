@@ -177,6 +177,9 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
   const st: NodeStyle = { decls: [], variantDecls: [], unknownClasses: [] };
   const addStatic = (text: string) => {
     for (const cls of text.split(/\s+/).filter(Boolean)) {
+      // Template prefix fragment (codicon-${name}): the runtime
+      // classExpr carries the full token; this is not a class.
+      if (cls.endsWith("-") && cls.length > 1) continue;
       const { variants, base } = splitVariants(cls);
       const decls = resolveUtilityClass(base);
       if (!decls && ctx.cssClass(base)) {
@@ -204,6 +207,7 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
     const entry: NonNullable<NodeStyle["conditionalDecls"]>[number] =
       { when, decls: [], variantDecls: [] };
     for (const cls of text.split(/\s+/).filter(Boolean)) {
+      if (cls.endsWith("-") && cls.length > 1) continue;
       const { variants, base } = splitVariants(cls);
       const decls = resolveUtilityClass(base);
       if (!decls && ctx.cssClass(base)) {
