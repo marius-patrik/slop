@@ -18,7 +18,7 @@ import {
   loss, makeEnv, rustStr, sanitizeIdent, sanitizeMod, schemaForType,
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
-import { RT_SOURCE } from "./rt";
+import { VALUE_SOURCE } from "./value";
 import {
   collectPatternNames, deserializeInfo, moduleInfoOf,
   type ModuleInfo,
@@ -30,6 +30,8 @@ export type ConvertFunctionsOptions = {
   include?: RegExp;
   /** cap emitted .ts modules (proof/scale runs) */
   limit?: number;
+  /** path to surface-node crate (canonical Value carries Node variant) */
+  surfaceNodePath?: string;
   onProgress?: (done: number, total: number) => void;
 };
 
@@ -276,7 +278,7 @@ export async function convertFunctions(
   }
   writeFileSync(join(outDir, "src", "__slop", "host", "mod.rs"),
     `// @generated host-binding stub modules.\n${hostModDecls.join("\n")}\n`);
-  writeFileSync(join(outDir, "src", "__slop", "rt.rs"), RT_SOURCE);
+  writeFileSync(join(outDir, "src", "__slop", "rt.rs"), VALUE_SOURCE);
   writeFileSync(join(outDir, "src", "__slop", "registry.rs"),
     `// @generated: one registry — axum API, MCP tools and clap CLI derive from this list.\n` +
     `#![allow(dead_code)]\nuse crate::__slop::rt::{self, RegistryEntry};\n` +
@@ -286,9 +288,12 @@ export async function convertFunctions(
 
   // lib.rs module tree for emitted modules.
   writeFileSync(join(outDir, "src", "lib.rs"), emitLibTree(emitFiles));
+  const surfaceNodePath = opts.surfaceNodePath ??
+    join(import.meta.dir, "..", "..", "..", "surfaces", "crates", "surface-node");
   writeFileSync(join(outDir, "Cargo.toml"),
     `[package]\nname = "converted-app"\nversion = "0.1.0"\nedition = "2021"\n\n` +
-    `[lib]\npath = "src/lib.rs"\n\n[dependencies]\n`);
+    `[lib]\npath = "src/lib.rs"\n\n[dependencies]\n` +
+    `surface-node = { path = ${rustStr(surfaceNodePath)} }\nserde_json = "1"\n\n[workspace]\n`);
 
   const byConstruct = new Map<string, { construct: string; tier: string; files: Set<string>; occurrences: number }>();
   for (const l of losses) {

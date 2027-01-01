@@ -698,7 +698,7 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       if (s.k === "forIn")
         ctx.loss("T1", "wf2/for-in", "for-in keys via host Object.keys");
       return `if let Value::Array(__a) = ${iter} { ` +
-        `'${loopLabel}: for __item in __a.borrow().clone() { ${bind} ${emitStmts(s.body, inner)} } }`;
+        `'${loopLabel}: for __item in __a.lock().unwrap().clone() { ${bind} ${emitStmts(s.body, inner)} } }`;
     }
     case "switch": {
       ctx.loss("T1", "wf2/switch", "switch lowered to if-chain without fallthrough");

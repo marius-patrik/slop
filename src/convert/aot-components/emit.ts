@@ -30,7 +30,7 @@ export type EmitCrateResult = {
 };
 
 const supportRs = () => readFileSync(
-  join(import.meta.dir, "..", "aot", "support.rs"), "utf8");
+  join(import.meta.dir, "..", "aot", "value.rs"), "utf8");
 
 function writeModTree(root: string, files: Map<string, string>,
     written: string[]) {
@@ -135,7 +135,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     compFiles.get(rel)!.push(c.code);
   }
   const header = "#[allow(unused_imports)]\nuse crate::support::*;\n" +
-    "use std::cell::RefCell;\nuse std::rc::Rc;\n\n";
+    "use std::sync::{Arc, Mutex};\n\n";
   writeModTree(join(src, "components"),
     new Map([...compFiles].map(([k, v]) => [k, header + v.join("\n")])),
     written);
@@ -161,12 +161,12 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     "pub mod support;\npub mod components;\npub mod wf1;\n\n" +
     "/// Child component instance state keyed by tree path, recursive so\n" +
     "/// grandchildren persist across parent re-renders too.\n" +
-    "pub type ChildEntry = (std::rc::Rc<std::cell::RefCell<Vec<support::Value>>>,\n" +
+    "pub type ChildEntry = (std::sync::Arc<std::sync::Mutex<Vec<support::Value>>>,\n" +
     "    ChildStates);\n" +
     "#[derive(Clone, Default)]\n" +
-    "pub struct ChildStates(pub std::rc::Rc<std::cell::RefCell<\n" +
+    "pub struct ChildStates(pub std::sync::Arc<std::sync::Mutex<\n" +
     "    std::collections::HashMap<String, ChildEntry>>>);\n\n" +
-    "pub type ChildOrdinals = std::rc::Rc<std::cell::RefCell<\n" +
+    "pub type ChildOrdinals = std::sync::Arc<std::sync::Mutex<\n" +
     "    std::collections::HashMap<String, usize>>>;\n\n" +
     "thread_local! {\n" +
     "    static CHILD_STACK: std::cell::RefCell<Vec<(u64, ChildStates,\n" +
@@ -191,11 +191,11 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     "            Some((_, states, ordinals)) => {\n" +
     "                let k = match key {\n" +
     "                    Some(k) => format!(\"{0}#key:{1}\", child_id, k),\n" +
-    "                    None => { let mut o = ordinals.borrow_mut();\n" +
+    "                    None => { let mut o = ordinals.lock().unwrap();\n" +
     "                        let n = o.entry(child_id.to_string()).or_insert(0);\n" +
     "                        let k = format!(\"{0}#{1}\", child_id, n); *n += 1; k }\n" +
     "                };\n" +
-    "                let existing = states.0.borrow().get(&k).cloned();\n" +
+    "                let existing = states.0.lock().unwrap().get(&k).cloned();\n" +
     "                (k, existing)\n" +
     "            }\n" +
     "            None => (format!(\"{0}#detached\", child_id), None),\n" +
@@ -205,7 +205,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     "pub fn store_child_entry(key: String, entry: ChildEntry) {\n" +
     "    CHILD_STACK.with(|s| {\n" +
     "        if let Some((_, states, _)) = s.borrow().last() {\n" +
-    "            states.0.borrow_mut().insert(key, entry);\n" +
+    "            states.0.lock().unwrap().insert(key, entry);\n" +
     "        }\n" +
     "    });\n" +
     "}\n");

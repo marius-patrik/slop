@@ -32,7 +32,7 @@ fn main() {
     ]));
     // Proof harness: force the slow-loading state (useState slot 1, after useTranslation) that
     // the 10s effect timer would set, so the Cancel Button renders.
-    loading.state.borrow_mut()[1] = Value::Bool(true);
+    loading.state.lock().unwrap()[1] = Value::Bool(true);
     let tree = loading.render();
     loading.run_effects();
     println!("=== PanelLoading tree JSON ===");
@@ -82,7 +82,7 @@ fn init() -> State {
         ("stage", Value::s("Converting pages 3 of 12")),
         ("onCancel", Value::func(|_| Value::Undefined)),
     ]));
-    loading.state.borrow_mut()[1] = Value::Bool(true);
+    loading.state.lock().unwrap()[1] = Value::Bool(true);
     State { tree: loading.render() }
 }
 fn main() {
