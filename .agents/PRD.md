@@ -60,33 +60,37 @@ SECURITY.md -> .agents/AGENTS.md       CODE_OF_CONDUCT.md -> .agents/PROGRAM.md
 TODO.md GOAL.md PLAN.md -> .agents/<same name>  (no duplicate root
                    symlinks for files with a different root name)
 LICENSE             AGPL-3.0
-package.json        name slop, bin slop -> src/cli.ts, type module,
+package.json        workspace root, name slop, bin slop ->
+                    packages/kernel/src/cli.ts, type module,
                     scripts cli/test/typecheck, sole dependency
                     oxc-parser ^0.165.1
 bun.lock tsconfig.json .gitignore
-src/                Bun + TypeScript kernel
-  core/             generic core facade + architecture map as data
-  langs/            language presets (44 files)
-  convert/          proof workload: whole-app TS/TSX -> Rust conversion
-  tsx-rune/         proof workload: drop-in TSX -> Rune/Rust subset
-  *.ts              kernel modules (enumerated in §5)
-surfaces/           Rust workspace: surface-node, surface-rune, surface-tui
-runtime/            Rust workspace: slop-runtime IR interpreter (verification)
-sdk/                declare-once SDK spike + examples + gui
-tests/              bun test evidence suite (111 files)
-examples/           add.py/add.ts, tsx-rune Counter.tsx/.rs
-scripts/            corpus-report.ts, toolchains.ts
-docs/               DATA ONLY: convert-snapshots/ (png/json/txt/mjs),
-                    convert-trees/ (commands.txt, files.txt),
-                    substrate fixture corpus json, toolchains workflow yml
+packages/           all code, as actual packages (one code home)
+  kernel/src/       Bun + TypeScript kernel
+    core/           generic core facade + architecture map as data
+    langs/          language presets
+    convert/        proof workload: whole-app TS/TSX -> Rust conversion
+    tsx-rune/       proof workload: drop-in TSX -> Rune/Rust subset
+    *.ts            kernel modules (enumerated in §5)
+  sdk/              declare-once SDK spike + examples + gui
+  surfaces/         Rust workspace: surface-node, surface-rune, surface-tui
+  runtime/          Rust workspace: slop-runtime IR interpreter (verification)
+.dev/               development only, not shipped code
+  tests/            bun test evidence suite
+  scripts/          corpus-report.ts, lsp-bootstrap-proof.ts, toolchains.ts
+  examples/         add.py/add.ts, tsx-rune Counter.tsx/.rs (dev demos,
+                    not a package: nothing imports them as a library)
+  snapshots/        convert snapshots (png/json/txt/mjs)
+  trees/            commands.txt, files.txt
+  fixtures/         substrate fixture corpus json, toolchains workflow yml
 ```
 
 Architecture rule: **core ← presets/projections ← workloads**. Core
 never imports a workload; tests enforce it
-(`tests/vision-architecture.test.ts`). Generic mechanisms stay
+(`.dev/tests/vision-architecture.test.ts`). Generic mechanisms stay
 language-agnostic; language knowledge lives in presets; app-specific
 knowledge lives in host bindings and fixtures, never in core.
-`src/core/architecture.ts` is the architecture map as data and must
+`packages/kernel/src/core/architecture.ts` is the architecture map as data and must
 enumerate real paths.
 
 ## 3. Loss tiers and honesty contract
@@ -101,9 +105,9 @@ Every transform result carries losses. Three tiers, no fourth:
   what building support would take. Never emit wrong code instead.
 
 A loss record is `{tier, construct, file?, line?, message}`.
-`src/loss.ts` defines `Losses`/`Refusal`; `src/loss-algebra.ts`
+`packages/kernel/src/loss.ts` defines `Losses`/`Refusal`; `packages/kernel/src/loss-algebra.ts`
 merges, composes, explains and budgets loss reports (CLI `loss`).
-Verification tiers V0..V4 (`src/verify-tiers.ts`) grade evidence;
+Verification tiers V0..V4 (`packages/kernel/src/verify-tiers.ts`) grade evidence;
 stub tiers never pass. Missing toolchains are skipped and named,
 never passed. Bool printing canonicalises to `true`/`false` across
 presets. Unsupported constructs refuse T2 per-preset; subset
@@ -115,7 +119,7 @@ There are currently two IRs; merging them into one canonical
 definition is roadmap item 1 (PLAN.md). Until then both are normative
 as specified here, and neither may grow a parallel sibling.
 
-### 4.1 Translator IR (`src/ir.ts`)
+### 4.1 Translator IR (`packages/kernel/src/ir.ts`)
 
 Language-neutral decl/expr/stmt IR for preset translation: modules of
 declarations (functions, classes, interfaces), statements and
@@ -126,17 +130,17 @@ to IR and emit target from IR: 2N adapters, never N² pairs. Presets
 without native support get a reported lowering (class -> struct +
 functions T1, try/throw T2) instead of crashing or dropping.
 
-Sibling IRs for non-code formats: Doc IR (`src/doc-ir.ts`, markup/
-data/style node trees) and Template IR (`src/template-ir.ts`,
+Sibling IRs for non-code formats: Doc IR (`packages/kernel/src/doc-ir.ts`, markup/
+data/style node trees) and Template IR (`packages/kernel/src/template-ir.ts`,
 templates/components). Query, schema, config, build, shell, proof,
 hardware, diagram, regex, grammar, music and esoteric formats are
 taxonomy-registered with subset presets (§6).
 
-### 4.2 Convert IR (`slop.convert/1`, `src/convert/ir.ts`)
+### 4.2 Convert IR (`slop.convert/1`, `packages/kernel/src/convert/ir.ts`)
 
 JSON bundle schema for whole-app conversion. Single definition of the
-tag set in `src/convert/ir.ts`; Rust runtime mirrors it
-(`runtime/crates/slop-runtime/src/ir.rs`). Changing a tag means
+tag set in `packages/kernel/src/convert/ir.ts`; Rust runtime mirrors it
+(`packages/runtime/crates/slop-runtime/src/ir.rs`). Changing a tag means
 changing that one definition and regenerating mirrors.
 
 - `modules[]`: id (path), imports[{name, from, kind}], exports[], body[]
@@ -150,12 +154,12 @@ changing that one definition and regenerating mirrors.
 
 Expression/statement nodes are tagged objects `{k: "...", ...}`.
 
-## 5. Kernel modules (`src/`)
+## 5. Kernel modules (`packages/kernel/src/`)
 
-Bun + TypeScript. Library entry `src/index.ts` re-exports every module;
+Bun + TypeScript. Library entry `packages/kernel/src/index.ts` re-exports every module;
 name collisions are aliased there (`Diagnostic` = file-api,
 `PresetDiagnostic`; `ImportRef` = incremental, `EjectImportRef`).
-CLI entry `src/cli.ts`; `bun src/cli.ts --help` is normative.
+CLI entry `packages/kernel/src/cli.ts`; `bun packages/kernel/src/cli.ts --help` is normative.
 
 | Module | Responsibility |
 |---|---|
@@ -208,7 +212,7 @@ seven fields, no defaults):
 1. Spec preset (C-like languages, data only, ~15 lines).
 2. Hand preset with `definePreset`: lift parser for a named subset,
    emit from IR, T1 bridges + T2 refusals, round-trip/cross tests,
-   one import line in `src/langs/index.ts`.
+   one import line in `packages/kernel/src/langs/index.ts`.
 Target path (implemented 2027-01-01): declarative definition +
 LSP harvest. A language definition (`preset-definition.ts`, schema
 `slop.language-definition/1`: identity incl. LSP command+pin,
@@ -222,7 +226,7 @@ and definition/references identity — unconfirmed, provenance-tagged,
 never auto-trusted; semantics are never harvested, always authored.
 Emitted code is verified by opening it in the target language's own
 server (`checkWithLsp` diagnostics oracle; pull-model diagnostics
-supported). Live proof `scripts/lsp-bootstrap-proof.ts`: Rust via
+supported). Live proof `.dev/.dev/scripts/lsp-bootstrap-proof.ts`: Rust via
 rust-analyzer 1.101.0 — 10 capabilities, 29 proposals, oracle clean
 0 / broken syntax-error; Blood 0.0.30 (`blood lsp`) — 3 capabilities
 (documentSymbol/hover/definition only upstream), 7 proposals, oracle
@@ -245,7 +249,7 @@ serialization/compression/decimal) with alias rename maps.
 
 ## 7. CLI and API
 
-`bun src/cli.ts --help` is normative. Subcommands: `translate` (file /
+`bun packages/kernel/src/cli.ts --help` is normative. Subcommands: `translate` (file /
 folder / .zip / GitHub repo), `framework`, `verify`, `corpus`,
 `list [--all]`, `presets [ref]`, `lsp-bootstrap <harvest.json>`,
 `stitch <app.json>|--capabilities`, `loss <report.json...>`,
@@ -256,11 +260,11 @@ folder / .zip / GitHub repo), `framework`, `verify`, `corpus`,
 [--ir]`, `convert <app> --out <dir> [--force] [--json] [--dry-run]`.
 Exit codes: 0 ok · 1 usage/IO · 2 refused/invalid/dead/mismatch ·
 verify 3 failed / 4 skipped-or-incomplete. Library API is
-`src/index.ts`. Scripts: `scripts/corpus-report.ts`,
-`scripts/toolchains.ts` (toolchain specs for every preset; verify
+`packages/kernel/src/index.ts`. Scripts: `.dev/.dev/scripts/corpus-report.ts`,
+`.dev/.dev/scripts/toolchains.ts` (toolchain specs for every preset; verify
 uses strongest available checker, mode reported honestly).
 
-## 8. Proof workload: whole-app conversion (`src/convert/`)
+## 8. Proof workload: whole-app conversion (`packages/kernel/src/convert/`)
 
 Proof of the vision, not the product. One re-runnable command converts
 a whole TS/TSX app to the Rust stack; input repo is read-only and
@@ -275,7 +279,7 @@ TS/TSX -> canonical IR -> Rust emission.
   Rust functions (.rs) with TSX components (.tsx unchanged).
 - Workflow 2: TSX components compile against those Rust functions to
   full Rust; no TS remains in the shipped app.
-The IR interpreter (`runtime/`) is a verification tool (differential
+The IR interpreter (`packages/runtime/`) is a verification tool (differential
 semantics), not the shipped product. AOT Rust emission is required.
 
 **Layout.** Converted `.rs` replaces `.ts` in place (`foo.ts` ->
@@ -329,8 +333,8 @@ quantisation named per-surface.
 command: 17,361 files, 3,238 components, 3,297 procedures, 9,592
 named losses (T1 9,552 / T2 40), deterministic re-run byte-identical,
 all 35 function bins + root facade cargo-check clean. Data:
-`docs/convert-trees/{files,commands}.txt`,
-`docs/convert-snapshots/` (React/Rune/TUI snapshots, pixel diff
+`.dev/trees/{files,commands}.txt`,
+`.dev/snapshots/` (React/Rune/TUI snapshots, pixel diff
 PanelLoading 95.50% exact / 97.65% within 8/255, rest-vs-hover,
 pre-type-scale-fix). Not verified: identical-to-React shell,
 whole components crate compile (OOM in 6 GB VM, chunk evidence only),
@@ -338,7 +342,7 @@ clap dispatch against live server. Remaining top losses: style-value,
 dynamic-class, host-import (drizzle execution, sharp, motion
 playback, embeds), host-binding, wf2 async suspension.
 
-## 9. Surfaces (`surfaces/`, Rust workspace)
+## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 
 One canonical surface-node tree (`surface-node`: kinds, style,
 variants, motion specs, resolve cascade base < breakpoint/container <
@@ -348,9 +352,9 @@ headless snapshot + tree JSON. `surface-tui` renders the same tree in
 ratatui (flex, borders, truecolor, focus order, keyboard/mouse
 dispatch; px->cells quantisation named). Style mapping is defined in
 code (`surface-node` Style + resolve); losses emitted per surface.
-Snapshots: `surfaces/snapshots/`.
+Snapshots: `packages/surfaces/snapshots/`.
 
-## 10. Runtime (`runtime/`, Rust workspace)
+## 10. Runtime (`packages/runtime/`, Rust workspace)
 
 `slop-runtime`: IR interpreter for verification — dynamic values,
 lexical environments, component instances keyed by tree path + hook
@@ -358,17 +362,17 @@ index, effects scheduler, dispatch, query cache, virtual timers, host
 trait. Deps serde/serde_json only. Known limits named in code (async
 suspension, RegExp subset, instanceof, Date). Not the shipped product.
 
-## 11. SDK (`sdk/`)
+## 11. SDK (`packages/sdk/`)
 
 Declare-once spike: one definition (Counter) projected to five
 surfaces; `.df` parameters with dead-parameter rule; tests at
 definition; Rust functions; examples counter/counter-v2/todo-v2/
-components with generated Rust crates; `sdk/gui/` host/renderer.
+components with generated Rust crates; `packages/sdk/gui/` host/renderer.
 Honest limit: spike, not a usable SDK yet (PLAN 5).
 
 ## 12. Stitching, eject, incremental, params
 
-Stitch planner (`src/stitch.ts`): five seams, capability matrix, seam
+Stitch planner (`packages/kernel/src/stitch.ts`): five seams, capability matrix, seam
 plan, glue stubs, manifest; boundary types carry loss tiers; refusal
 when a seam cannot be honoured; runner not yet proven. Eject emits
 standalone project (package.json, README, run.sh, manifest) with
@@ -380,11 +384,11 @@ reports dead parameters. Schema-hash prevents silent drift.
 `bun test` (111 test files) is the evidence suite: translator pairs,
 taxonomy registry exactness (appendix A), frameworks, corpus,
 convert frontend/driver/aot/wf2/host/semantics/clap/giant-compile,
-vision architecture boundaries. Cargo tests: `runtime/`,
-`surfaces/` crates. Compile-verify + differential corpus (`verify`):
+vision architecture boundaries. Cargo tests: `packages/runtime/`,
+`packages/surfaces/` crates. Compile-verify + differential corpus (`verify`):
 strongest available toolchain checker wins, mode reported; missing
-toolchain = skipped and named. Examples: `examples/add.py`/`add.ts`,
-`examples/tsx-rune/Counter.tsx` -> `Counter.rs`.
+toolchain = skipped and named. Examples: `.dev/.dev/examples/add.py`/`add.ts`,
+`.dev/.dev/examples/tsx-rune/Counter.tsx` -> `Counter.rs`.
 
 ## 14. Status and audit (2027-01-01)
 
@@ -524,7 +528,7 @@ workload; no separate mechanism.
 
 ## Appendix A. Taxonomy registry (455 formats)
 
-Generated from `src/taxonomy.ts`; test enforces exact coverage.
+Generated from `packages/kernel/src/taxonomy.ts`; test enforces exact coverage.
 
 | id | name | category | status |
 |---|---|---|---|

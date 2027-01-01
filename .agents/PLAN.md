@@ -8,8 +8,8 @@
 
 ## Roadmap, ordered by vision
 
-1. **One IR.** Merge translator IR (`src/ir.ts`) and convert IR
-   (`slop.convert/1`, `src/convert/ir.ts`) into one canonical
+1. **One IR.** Merge translator IR (`packages/kernel/src/ir.ts`) and convert IR
+   (`slop.convert/1`, `packages/kernel/src/convert/ir.ts`) into one canonical
    definition; both frontends and all emitters derive from it.
    Second IR = second definition = design wrong.
 2. **LSP bootstrap as default.** New language = declarative definition
