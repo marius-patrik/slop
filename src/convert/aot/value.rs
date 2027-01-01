@@ -2418,7 +2418,7 @@ impl Value {
 pub fn host_value(source: &str, symbol: &str) -> Value {
     let full = format!("{}.{}", source, symbol);
     if let Some(v) = host_member(&full) { return v; }
-    let namespace = matches!(symbol, "default" | "*")
+    let namespace = matches!(symbol, "default" | "*" | "__namespace")
         && !matches!(source, "cn" | "clsx" | "tailwind-merge");
     let object_like = matches!(symbol,
         "Children" | "motion" | "z" | "promises" | "sql" | "frame"
@@ -2877,7 +2877,9 @@ pub fn host_member(name: &str) -> Option<Value> {
 fn normalize_host_name(name: &str) -> String {
     // "node:path.default.join" -> "node:path.join"; "react.default" stays
     // (the package root object itself).
-    if let Some(i) = name.find(".default.") {
+    if let Some(i) = name.find(".__namespace.") {
+        format!("{}.{}", &name[..i], &name[i + 14..])
+    } else if let Some(i) = name.find(".default.") {
         format!("{}.{}", &name[..i], &name[i + 9..])
     } else {
         name.to_string()
