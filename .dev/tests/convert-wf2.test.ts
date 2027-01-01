@@ -32,6 +32,16 @@ describe("wf2 component emission", () => {
     expect(out.code).toContain("pub fn dispatch");
   });
 
+  test("nested subtree handlers registered exactly once", () => {
+    const out = emit(`
+      export function Nest({ go }: { go: () => void }) {
+        return <div onClick={go}><section><button onClick={go}>a</button>
+          <button onClick={go}>b</button></section></div>;
+      }`, "Nest");
+    expect(out.handlers).toEqual(["nest_h0", "nest_h1", "nest_h2"]);
+    expect(out.code.match(/fn nest_h1/g)).toHaveLength(1);
+  });
+
   test("effect registration + run_effects", () => {
     const out = emit(`
       import { useEffect, useState } from "react";

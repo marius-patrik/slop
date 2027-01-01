@@ -552,7 +552,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         const captured = referencedLocals(fnExpr, c.env);
         handlers.push({ id, fn: fnExpr, captured });
         snapshots.push({ id, names: captured });
-        if (a.value !== true)
+        // Prop pairs are only consumed for component tags; emitting
+        // them for DOM tags re-emits the handler subtree (duplicate
+        // handler registration + losses).
+        if (a.value !== true && (/^[A-Z]/.test(tag) || tag.includes(".")))
           propPairs.push(`(${rustStr(a.name)}, ${emitExpr(a.value, c)})`);
         handlerList.push(`Handler { event: ${rustStr(EVENT_MAP[a.name] ??
           a.name.slice(2).toLowerCase())}.to_string(), name: ${rustStr(id)}.to_string() }`);
@@ -561,18 +564,25 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       if (a.name === "className" || a.name === "style") continue; // in e.style
       const v = a.value === true ? "Value::Bool(true)" : emitExpr(a.value, c);
       attrs.push(`(${rustStr(a.name)}.to_string(), (${v}).to_json())`);
-      propPairs.push(`(${rustStr(a.name)}, ${v})`);
+      if (/^[A-Z]/.test(tag) || tag.includes("."))
+        propPairs.push(`(${rustStr(a.name)}, ${v})`);
     }
-    const children = e.children.map((ch) => ch.k === "jsxText"
-      ? `Node::text(${rustStr(ch.text)})`
-      : `(${emitExpr(ch, c)}).to_node_shallow()`);
-    const childVec = `vec![${children.join(", ")}]`;
-    // Children as unevaluated Values for component props: lazy
-    // elements stay unrendered until the child inserts them.
-    const childValues = e.children.map((ch) => ch.k === "jsxText"
-      ? `Value::s(${rustStr(ch.text)})`
-      : `(${emitExpr(ch, c)})`);
-    const childValueVec = `vec![${childValues.join(", ")}]`;
+    // Children are emitted exactly once, in exactly one form:
+    // node children for DOM/host/custom tags, unevaluated Values
+    // for resolved component props (lazy elements stay unrendered
+    // until the child inserts them). Emitting both forms
+    // re-registered every subtree handler and loss and duplicated
+    // the subtree code in the output (173,731 handlers / 898 MB).
+    let childVecCache: string | null = null;
+    const childVec = (): string => childVecCache ??= `vec![${e.children.map(
+      (ch) => ch.k === "jsxText"
+        ? `Node::text(${rustStr(ch.text)})`
+        : `(${emitExpr(ch, c)}).to_node_shallow()`).join(", ")}]`;
+    let childValueVecCache: string | null = null;
+    const childValueVec = (): string => childValueVecCache ??=
+      `vec![${e.children.map((ch) => ch.k === "jsxText"
+        ? `Value::s(${rustStr(ch.text)})`
+        : `(${emitExpr(ch, c)})`).join(", ")}]`;
     // Spread props merged into node attrs at runtime; a spread `children`
     // key becomes node children when no explicit children were written.
     const spreadCode = spreadProps.map((sp) =>
@@ -585,7 +595,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
     if (tag === "") {
       return wrap(`{ let mut __n = Node::new(Kind::Fragment); ` +
-        `__n.children = ${childVec}; ${spreadCode} __n }`);
+        `__n.children = ${childVec()}; ${spreadCode} __n }`);
     }
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
       const imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
@@ -626,7 +636,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
             return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
           }).join("") +
-          `__props.set_member("children", Value::arr(${childValueVec})); __props }`;
+          `__props.set_member("children", Value::arr(${childValueVec()})); __props }`;
         const keyCode = keyExpr
           ? `Some((${keyExpr}).to_js_string())` : "None";
         // Lazy element: props evaluate now (parent render), the
@@ -671,7 +681,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             `if std::env::var_os("SLOP_TRACE_CONTEXT").is_some() { ` +
             `eprintln!("provider value type={} ctx={:p}", (${valueCode}).type_of(), __ctx.object_ptr()); } ` +
             `__ctx.set("_currentValue", ${valueCode}); ` +
-            `let __children: Vec<Node> = ${childVec}.into_iter()` +
+            `let __children: Vec<Node> = ${childVec()}.into_iter()` +
             `.map(__rt_materialize).collect(); ` +
             `__ctx.set("_currentValue", __prev); ` +
             `let mut __n = Node::new(Kind::Fragment); ` +
@@ -906,8 +916,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             ? `(${spreadProps[0]}).get("open")` : null;
         const childrenCode = openCode
           ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
-            `{ ${childVec} } else { vec![] }`
-          : childVec;
+            `{ ${childVec()} } else { vec![] }`
+          : childVec();
         const hostTag = baseUi?.tag
           ?? (imp?.source === "motion/react" && tag.startsWith("motion.")
             ? tag.slice(7) : null)
@@ -958,7 +968,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `__n.attrs.insert("viewBox".to_string(), serde_json::json!(__vb)); ` +
           `if let Ok(__p) = serde_json::from_str::<serde_json::Value>(__paths) { ` +
           `__n.attrs.insert("paths".to_string(), __p); } } ` +
-          `__n.children = ${childVec}; ${spreadCode}` +
+          `__n.children = ${childVec()}; ${spreadCode}` +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
@@ -977,7 +987,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       return `{ let mut __n = Node::new(Kind::${kind}); ` +
         `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
         `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-        `__n.children = ${childVec}; ${spreadCode}` +
+        `__n.children = ${childVec()}; ${spreadCode}` +
         attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
         (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
         ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
@@ -991,7 +1001,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         : display === "grid" ? "Grid" : "Box");
     return wrap(`{ let mut __n = Node::new(Kind::${kind}); ` +
       `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-      `__n.children = ${childVec}; ${spreadCode}` +
+      `__n.children = ${childVec()}; ${spreadCode}` +
       attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
       (keyExpr ? ` __n.key = Some((${keyExpr}).to_js_string());` : "") +
       (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
