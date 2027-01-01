@@ -131,3 +131,42 @@ fn main() {
     expect(run).toContain("losses-top smoke ok");
   }, 320_000);
 });
+
+describe("style vars + dynamic class consts + app css", () => {
+  test("component-local vars, ancestor vars, imported const class", async () => {
+    const { convertSource } = await import("../src/convert/frontend/project");
+    const { lowerModule, resolveImportedClassConsts } =
+      await import("../src/convert/frontend/lower");
+    const { makeResolver } = await import("../src/convert/frontend/resolve");
+    const { emitComponent } = await import("../src/convert/aot-components/component");
+    const src = `
+      import { FOCUS } from "./consts";
+      const local = "flex gap-2";
+      export function Card({ w }: { w: number }) {
+        return (
+          <div className="[--gutter:12px] p-2" style={{ width: w }}>
+            <style>{\`.card-root { --radius: 9px; } .card-root:hover { opacity: 0.9; }\`}</style>
+            <div className={FOCUS + " left-(--gutter) rounded-(--radius) text-[color:var(--foreground)]"}>
+              <span className={local}>hi</span>
+            </div>
+          </div>
+        );
+      }`;
+    const resolver = makeResolver("/nonexistent", {});
+    const card = lowerModule("card.tsx", src, resolver);
+    const consts = lowerModule("consts.ts",
+      `export const FOCUS = "outline-none ring-offset-background top-full";`,
+      resolver);
+    card.module.imports[0]!.resolved = "consts.ts";
+    resolveImportedClassConsts([card.module, consts.module]);
+    const comp = card.components.find((c) => c.name === "Card")!;
+    const out = emitComponent(card.module, comp,
+      new Set(card.components.map((c) => c.id)));
+    const constructs = new Set(out.losses.map((l) => l.construct));
+    expect(constructs.has("wf2/style-value")).toBe(false);
+    expect(constructs.has("wf2/dynamic-class")).toBe(false);
+    expect(constructs.has("wf2/unknown-classes")).toBe(false);
+    expect(out.code).toContain("__rt_apply_inline");
+    expect(out.code).toContain("Length::Px(12.0)");
+  });
+});

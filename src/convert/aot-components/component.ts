@@ -284,6 +284,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   });
   ctx.file = mod.id; ctx.line = comp.line; ctx.losses = losses;
   ctx.returnKind = "node";
+  ctx.cssVars = mod.cssVars ?? {};
 
   function emitHookDecl(pattern: Pattern, hook: Extract<Expr, { k: "hook" }>,
       c: EmitCtx): string | null {
@@ -401,6 +402,17 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   }
 
   function emitJsx(e: Extract<Expr, { k: "jsx" }>, c: EmitCtx): string {
+    // Custom properties declared on this node apply to itself and
+    // descendants (CSS inheritance); restore for siblings.
+    const ownVars: Record<string, string> = {};
+    for (const d of e.style?.decls ?? [])
+      if (d.property.startsWith("--")) ownVars[d.property.slice(2)] = d.value;
+    if (!Object.keys(ownVars).length) return emitJsxInner(e, c);
+    const prev = c.cssVars;
+    c.cssVars = { ...prev, ...ownVars };
+    try { return emitJsxInner(e, c); } finally { c.cssVars = prev; }
+  }
+  function emitJsxInner(e: Extract<Expr, { k: "jsx" }>, c: EmitCtx): string {
     const tag = typeof e.tag === "string" ? e.tag
       : e.tag.k === "member" && e.tag.object.k === "name"
         ? `${e.tag.object.name}.${e.tag.name}` : null;
@@ -687,6 +699,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
+    mctx.cssVars = mod.cssVars ?? {};
     mctx.returnKind = "value"; mctx.inMethod = true;
     mctx.captureStore = rustIdent("__captures");
     mctx.env.add("__captures");
@@ -772,6 +785,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
     mctx.file = mod.id; mctx.line = comp.line; mctx.losses = losses;
+    mctx.cssVars = mod.cssVars ?? {};
     mctx.returnKind = "value"; mctx.inMethod = true;
     mctx.captureStore = rustIdent("__captures");
     mctx.env.add("__captures");
@@ -972,7 +986,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       const name = (comma < 0 ? inner : inner.slice(0, comma)).trim()
         .replace(/^--/, "");
       const fallback = comma < 0 ? null : inner.slice(comma + 1).trim();
-      const themed = THEME_DARK[name];
+      const themed = ctx.cssVars[name] ?? THEME_DARK[name];
       const replacement = themed !== undefined ? themed : fallback;
       if (replacement === null || replacement === undefined) return null;
       v = v.slice(0, i) + replacement + v.slice(j + 1);
@@ -993,7 +1007,15 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       const vals = args.map(calcEval);
       if (vals.some((x) => x === null)) return null;
       const vs = vals as CalcVal[];
-      if (vs.some((x) => x.percent !== 0)) return null;
+      if (vs.some((x) => x.percent !== 0)) {
+        // min(36rem, 60vw): carried as the percent bound with px cap
+        // folded into PercentPx offset is wrong; emit the smaller
+        // static bound only when all percent args are >= 100.
+        if (name === "min" && vs.every((x) => x.percent === 0 || x.percent >= 100))
+          return { px: Math.min(...vs.filter((x) => x.percent === 0).map((x) => x.px)), percent: 0 };
+        const pct = vs.find((x) => x.percent !== 0);
+        return pct && name !== "clamp" ? pct : null;
+      }
       const pxs = vs.map((x) => x.px);
       const r = name === "max" ? Math.max(...pxs)
         : name === "min" ? Math.min(...pxs)
@@ -1002,7 +1024,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       return { px: r, percent: 0 };
     }
     // tokenise: numbers with units, operators, parens
-    const toks = v.match(/-?[\d.]+(?:px|rem|em|%|vh|vw|ch)?|[()+\-*/]/g);
+    const toks = v.match(/-?[\d.]+(?:px|rem|em|%|vh|vw|svh|dvh|lvh|svw|dvw|lvw|cqw|cqi|cqh|ch)?|[()+\-*/]/g);
     if (!toks || toks.join("").replace(/\s/g, "") !== v.replace(/\s/g, ""))
       return null;
     let pos = 0;
@@ -1016,14 +1038,19 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         return inner;
       }
       if (t === "-") { pos++; const x = term(); return x && { px: -x.px, percent: -x.percent }; }
-      const m = t?.match(/^(-?[\d.]+)(px|rem|em|%|vh|vw|ch)?$/);
+      const m = t?.match(/^(-?[\d.]+)(px|rem|em|%|vh|vw|svh|dvh|lvh|svw|dvw|lvw|cqw|cqi|cqh|ch)?$/);
       if (!m) return null;
       pos++;
       const n = parseFloat(m[1]!);
       switch (m[2]) {
-        case "%": return { px: 0, percent: n };
+        case "%": case "vh": case "vw": case "svh": case "dvh":
+        case "lvh": case "svw": case "dvw": case "lvw":
+        case "cqw": case "cqi": case "cqh":
+          // Viewport/container units as percent of the surface: exact
+          // for full-surface roots, carried as PercentPx otherwise.
+          return { px: 0, percent: n };
         case "rem": case "em": return { px: n * remBasePx, percent: 0 };
-        case "vh": case "vw": case "ch": return null; // handled by length()
+        case "ch": return null; // handled by length()
         default: return { px: n, percent: 0 };
       }
     };
@@ -1101,14 +1128,28 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     if (v === null) return null;
     v = v.trim();
     if (v === "currentColor") return "Color::current()";
-    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb), (.+?) ([\d.]+%?)(?:, (.+))?\)$/s);
+    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb),\s*(.+?)\s+([\d.]+%)(?:\s*,\s*(.+?)(?:\s+([\d.]+%))?)?\)$/s);
     if (mix) {
-      const inner = color(mix[1]!.trim());
-      if (!inner) return null;
-      const frac = mix[2]!.endsWith("%")
-        ? parseFloat(mix[2]!) / 100 : parseFloat(mix[2]!);
-      const a = Math.round(255 * Math.min(1, Math.max(0, frac)));
-      return inner.replace(/a: \d+/, `a: ${a}`);
+      const frac = parseFloat(mix[2]!) / 100;
+      const parse = (txt: string): [number, number, number, number] | "current" | null => {
+        if (txt.trim() === "currentColor") return "current";
+        if (txt.trim() === "transparent") return [0, 0, 0, 0];
+        const c = color(txt.trim());
+        const mm = c?.match(/r: (\d+), g: (\d+), b: (\d+), a: (\d+)/);
+        if (mm) return [Number(mm[1]), Number(mm[2]), Number(mm[3]), Number(mm[4])];
+        if (c?.includes("current: true")) return "current";
+        return null;
+      };
+      const a1 = parse(mix[1]!);
+      const a2 = mix[3] ? parse(mix[3]) : [0, 0, 0, 0] as [number, number, number, number];
+      if (a1 === "current" && Array.isArray(a2) && a2[3] === 0)
+        return `Color { r: 0, g: 0, b: 0, a: ${Math.round(255 * frac)}, current: true }`;
+      if (!Array.isArray(a1) || !Array.isArray(a2)) return null;
+      const f2 = mix[4] ? parseFloat(mix[4]) / 100 : 1 - frac;
+      const total = frac + f2 || 1;
+      const [r, g, b, al] = [0, 1, 2, 3].map((i) =>
+        Math.round((a1[i]! * frac + a2[i]! * f2) / total));
+      return `Color { r: ${r}, g: ${g}, b: ${b}, a: ${al}, current: false }`;
     }
     const named: Record<string, string> = {
       transparent: "Color { r: 0, g: 0, b: 0, a: 0, current: false }",
@@ -1468,6 +1509,13 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     if (inner.length)
       out.push(`if (${emitExpr(cd.when, ctx)}).truthy() { ${inner.join(" ")} }`);
   }
+  for (const dyn of e.style.inlineDynamic ?? [])
+    out.push(`__rt_apply_inline(&mut ${node}.style, ${rustStr(dyn.property)}, ` +
+      `&(${emitExpr(dyn.value, ctx)}));`);
+  for (const spread of e.style.inlineSpread ?? [])
+    out.push(`{ let __src = ${emitExpr(spread, ctx)}; ` +
+      `for __k in __src.keys() { let __v = __src.member(&__k); ` +
+      `__rt_apply_inline(&mut ${node}.style, &__k, &__v); } }`);
   if (e.style.unknownClasses.length)
     ctx.loss("T1", "wf2/unknown-classes",
       `unknown classes preserved as loss: ${e.style.unknownClasses.join(" ")}`);

@@ -6235,3 +6235,116 @@ pub fn __rt_take_thrown() -> Value {
     take_thrown().unwrap_or_else(|| Value::object(vec![
         ("message".into(), Value::Str("thrown value".into()))]))
 }
+
+/// Runtime inline style (style={{ width: x }}): dynamic values applied
+/// to the surface Style at render. Numbers are px (React semantics for
+/// dimensional properties); strings parse px/rem/%/unitless.
+pub fn __rt_px(v: &Value) -> Option<f32> {
+    match v {
+        Value::Num(n) => Some(*n as f32),
+        Value::Str(s) => {
+            let s = s.trim();
+            if let Some(x) = s.strip_suffix("px") { x.trim().parse().ok() }
+            else if let Some(x) = s.strip_suffix("rem") {
+                x.trim().parse::<f32>().ok().map(|n| n * 14.0)
+            } else { s.parse().ok() }
+        }
+        _ => None,
+    }
+}
+pub fn __rt_length(v: &Value) -> Option<Length> {
+    match v {
+        Value::Num(n) => Some(Length::Px(*n as f32)),
+        Value::Str(s) => {
+            let s = s.trim();
+            if s == "auto" { return Some(Length::Auto); }
+            if let Some(x) = s.strip_suffix('%') {
+                return x.trim().parse::<f32>().ok().map(Length::Percent);
+            }
+            __rt_px(v).map(Length::Px)
+        }
+        _ => None,
+    }
+}
+pub fn __rt_color(v: &Value) -> Option<Color> {
+    let s = match v { Value::Str(s) => s.trim().to_string(), _ => return None };
+    if s == "currentColor" { return Some(Color::current()); }
+    if s == "transparent" {
+        return Some(Color { r: 0, g: 0, b: 0, a: 0, current: false });
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        let h = if hex.len() == 3 || hex.len() == 4 {
+            hex.chars().flat_map(|c| [c, c]).collect::<String>()
+        } else { hex.to_string() };
+        if h.len() == 6 || h.len() == 8 {
+            let n = u32::from_str_radix(&h, 16).ok()?;
+            return Some(if h.len() == 6 {
+                Color { r: (n >> 16) as u8, g: (n >> 8) as u8, b: n as u8,
+                    a: 255, current: false }
+            } else {
+                Color { r: (n >> 24) as u8, g: (n >> 16) as u8,
+                    b: (n >> 8) as u8, a: n as u8, current: false }
+            });
+        }
+    }
+    None
+}
+pub fn __rt_apply_inline(style: &mut Style, property: &str, v: &Value) {
+    if matches!(v, Value::Undefined | Value::Null) { return; }
+    match property {
+        "width" => style.width = __rt_length(v),
+        "height" => style.height = __rt_length(v),
+        "min-width" => style.min_width = __rt_length(v),
+        "min-height" => style.min_height = __rt_length(v),
+        "max-width" => style.max_width = __rt_length(v),
+        "max-height" => style.max_height = __rt_length(v),
+        "flex-basis" => style.flex_basis = __rt_length(v),
+        "gap" | "row-gap" | "column-gap" => style.gap = __rt_px(v),
+        "font-size" => style.font_size = __rt_px(v),
+        "line-height" => style.line_height = __rt_px(v),
+        "letter-spacing" => style.letter_spacing = __rt_px(v),
+        "border-radius" => style.border_radius = __rt_px(v),
+        "border-width" => style.border_width = __rt_px(v),
+        "opacity" => style.opacity = match v {
+            Value::Num(n) => Some(*n as f32),
+            _ => __rt_px(v),
+        },
+        "flex-grow" => style.flex_grow = __rt_px(v),
+        "flex-shrink" => style.flex_shrink = __rt_px(v),
+        "z-index" => style.z_index = __rt_px(v).map(|n| n as i32),
+        "order" => style.order = __rt_px(v).map(|n| n as i32),
+        "color" => style.color = __rt_color(v),
+        "background" | "background-color" => style.background = __rt_color(v),
+        "border-color" => style.border_color = __rt_color(v),
+        "fill" => style.fill = __rt_color(v),
+        "stroke" => style.stroke = __rt_color(v),
+        "padding" => if let Some(px) = __rt_px(v) {
+            style.padding = Some(Edges { top: px, right: px, bottom: px, left: px });
+        },
+        "margin" => if let Some(px) = __rt_px(v) {
+            style.margin = Some(Edges { top: px, right: px, bottom: px, left: px });
+        },
+        "top" | "right" | "bottom" | "left" => {
+            let inset = style.inset.get_or_insert_with(Default::default);
+            let len = __rt_length(v);
+            match property {
+                "top" => inset.top = len,
+                "right" => inset.right = len,
+                "bottom" => inset.bottom = len,
+                _ => inset.left = len,
+            }
+        }
+        "display" => style.display = Some(v.to_js_string()),
+        "position" => style.position = Some(v.to_js_string()),
+        "overflow" | "overflow-x" | "overflow-y" =>
+            style.overflow = Some(v.to_js_string()),
+        "visibility" => style.visibility = Some(v.to_js_string()),
+        "cursor" => style.cursor = Some(v.to_js_string()),
+        "transform" => style.transform = Some(v.to_js_string()),
+        "font-family" => style.font_family = Some(v.to_js_string()),
+        "font-weight" => style.font_weight = __rt_px(v).map(|n| n as u16),
+        _ => {
+            style.extra.insert(property.to_string(), v.to_js_string());
+        }
+    }
+}

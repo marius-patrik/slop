@@ -8,7 +8,7 @@ import {
   CONVERT_SCHEMA, type ComponentIndex, type ConvertBundle, type ConvertStats,
   type FunctionIndex, type Loss, type Module,
 } from "../ir";
-import { lowerModule } from "./lower";
+import { lowerModule, parseCss, resolveImportedClassConsts, type CssClassTable } from "./lower";
 import { loadAliases, makeResolver } from "./resolve";
 
 export type ConvertOptions = {
@@ -61,6 +61,32 @@ function timeoutResult(file: string, ms: number): FileResult {
   return { file, components: [], functions: [], lineCount: 0,
     losses: [{ tier: "T2", construct: "convert/timeout", file, line: 1,
       message: `lowering exceeded ${ms}ms per-file watchdog; file skipped, conversion continued` }] };
+}
+
+/** App CSS: simple class rules + custom properties, so custom classes
+ *  (dockflow-*, as-*) and var() resolve from the app's own stylesheet. */
+export function scanAppCss(root: string):
+    { cssClasses: CssClassTable; cssVars: Record<string, string> } {
+  const cssClasses: CssClassTable = {};
+  const cssVars: Record<string, string> = {};
+  let cssFiles: string[] = [];
+  try {
+    cssFiles = execSync("git ls-files '*.css'", { cwd: root,
+      encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+      .split("\n").filter(Boolean);
+  } catch { /* not a git repo: no app CSS */ }
+  for (const f of cssFiles) {
+    try {
+      const parsed = parseCss(readFileSync(join(root, f), "utf8"));
+      for (const [k, v] of Object.entries(parsed.classes)) {
+        const entry = cssClasses[k] ??= { decls: [], variantDecls: [] };
+        entry.decls.push(...v.decls);
+        entry.variantDecls.push(...v.variantDecls);
+      }
+      Object.assign(cssVars, parsed.vars);
+    } catch { /* unreadable css: classes stay unknown losses */ }
+  }
+  return { cssClasses, cssVars };
 }
 
 async function runPool(root: string, files: string[],
@@ -116,7 +142,8 @@ async function runPool(root: string, files: string[],
         if (next < files.length) spawn();
         else if (alive === 0) resolveAll();
       };
-      worker.postMessage({ type: "init", root, aliases });
+      worker.postMessage({ type: "init", root, aliases,
+        css: scanAppCss(root) });
     };
     for (let i = 0; i < nWorkers; i++) spawn();
     if (files.length === 0) resolveAll();
@@ -134,6 +161,21 @@ export async function convertProject(root: string,
   const t0 = performance.now();
   const files = discoverFiles(root, opts);
   const results = await runPool(root, files, opts);
+  if (opts.collect) {
+    const modules = results.map((r) => r.module).filter(Boolean) as Module[];
+    resolveImportedClassConsts(modules);
+    for (const r of results) {
+      if (!r.module) continue;
+      const hasDynamic = JSON.stringify(r.module.body)
+        .includes('"classExpr"');
+      if (!hasDynamic) {
+        r.losses = r.losses.filter((l) =>
+          l.construct !== "convert/dynamic-class");
+        r.module.losses = r.module.losses.filter((l) =>
+          l.construct !== "convert/dynamic-class");
+      }
+    }
+  }
 
   const losses: Loss[] = [];
   const byConstruct = new Map<string, { construct: string; tier: string;

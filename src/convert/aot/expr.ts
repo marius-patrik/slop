@@ -52,6 +52,8 @@ export class EmitCtx {
   continueDepth = 0;
   labels = new Set<string>();
   pendingLabel: string | null = null;
+  /** CSS custom properties in scope (module + ancestors) for var() */
+  cssVars: Record<string, string> = {};
   /** Inside a Value closure: `self` is not available there. */
   inClosure = false;
   constructor(public hooks: EmitHooks = {}) {}
@@ -73,6 +75,7 @@ export class EmitCtx {
     c.continueDepth = this.continueDepth;
     c.labels = new Set(this.labels);
     c.pendingLabel = this.pendingLabel;
+    c.cssVars = this.cssVars;
     return c;
   }
   loss(tier: "T1" | "T2", construct: string, message: string) {

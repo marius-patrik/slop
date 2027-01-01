@@ -176,6 +176,11 @@ export type Module = {
   body: Stmt[];
   losses: Loss[];
   lineCount: number;
+  /** CSS custom properties defined in this module (style strings) or
+   *  the app CSS, for var() resolution at style emission. */
+  cssVars?: Record<string, string>;
+  /** module-unique const string bindings (className building blocks) */
+  constStrings?: Record<string, string>;
 };
 
 /** Index entry derived from a module body function. The body itself lives
