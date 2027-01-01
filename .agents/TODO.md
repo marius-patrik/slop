@@ -17,7 +17,11 @@
       React same state.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
-- [ ] Self-hosting prep: slop rewriting slop into Rust, first module set.
+- [ ] Self-hosting: prep measured (SELFHOST.md — self-conversion 472
+      losses / 3,134 functions, schema-hash proof slice differential
+      green). Next: close regex (123) + unresolved-name (96) loss
+      classes; host bindings for Bun.spawn/Bun.serve; oxc as crate;
+      stage-1 CLI parity; stage-2 fixpoint byte-diff.
 
 ## Next
 
