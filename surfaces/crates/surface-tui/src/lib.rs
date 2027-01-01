@@ -18,6 +18,8 @@ use surface_node::{
     SurfaceEnv,
 };
 
+pub use ratatui::layout::Rect as TuiRect;
+
 pub const PX_PER_COL: f32 = 8.0;
 pub const PX_PER_ROW: f32 = 16.0;
 
