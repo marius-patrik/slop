@@ -2384,6 +2384,10 @@ pub fn __rt_materialize(mut n: Node) -> Node {
 fn take_lazy_element(id: u64) -> Option<Box<dyn FnOnce() -> Node>> {
     LAZY_ELEMENTS.with(|m| m.borrow_mut().remove(&id))
 }
+/// useState initial value: a function argument is an initializer.
+pub fn __rt_state_init(v: Value) -> Value {
+    if v.is_func() { v.call(&[]) } else { v }
+}
 pub fn __rt_slot(state: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
                  index: usize) -> Value {
     state.lock().unwrap()[index].clone()

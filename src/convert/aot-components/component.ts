@@ -756,6 +756,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     else if (s.kind === "useRef")
       inits.push(`Value::obj(vec![("current", ${s.init
         ? emitExpr(s.init, initCtx) : "Value::Undefined"})])`);
+    else if (s.kind === "useState")
+      inits.push(s.init
+        ? `__rt_state_init(${emitExpr(s.init, initCtx)})`
+        : "Value::Undefined");
     else inits.push(s.init ? emitExpr(s.init, initCtx) : "Value::Undefined");
   }
 
