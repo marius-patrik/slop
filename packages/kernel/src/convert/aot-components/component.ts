@@ -783,9 +783,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       const compoundMember = imp && !imp.resolved
         ? (tag.includes(".") ? tag.split(".").pop()!
           : imp.imported.split(".").pop()!) : null;
-      const compoundKind = !baseUiKind && imp && !imp.resolved
+      const compoundKind = !baseUiKind && !embedKind && imp && !imp.resolved
           && imp.source !== "react" && !imp.source.startsWith("motion/")
           && imp.source !== "framer-motion"
+          && imp.source !== "@tanstack/react-query"
+          && imp.source !== "react-i18next"
+          && imp.source !== "@hugeicons/react"
         ? compoundMember === "Root" || compoundMember === "Provider"
             || compoundMember === "Context" || compoundMember === "Portal"
           ? "Fragment"
