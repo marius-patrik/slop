@@ -141,6 +141,9 @@ export type Scope = {
   /** fnDecls already assigned at stmt-list top (referenced before
    *  their declaration line): declaration statement is a no-op */
   earlyFnAssigned?: Set<string>;
+  /** exported name -> host re-export (export { X as Y } from 'pkg'
+   *  where pkg is not an emitted module): item is the host value */
+  hostReexports?: Map<string, { source: string; local: string }>;
 };
 
 export function childScope(scope: Scope): Scope {

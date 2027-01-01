@@ -83,9 +83,14 @@ export function notePattern(): string {
 import thing from "some-host-pkg";
 export default thing;
 `);
+  writeFileSync(join(root, "packages", "b", "src", "reexport.ts"),
+    `export { Thing as RenamedThing } from "some-host-pkg";\n`);
   writeFileSync(join(root, "packages", "b", "src", "top.ts"), `
 import hostDefault from "./hostdefault";
-export function hostKind(): string { return typeof hostDefault; }
+import { RenamedThing } from "./reexport";
+export function hostKind(): string {
+  return typeof hostDefault + "/" + typeof RenamedThing;
+}
 import { a5 } from "../../a/src/m5";
 import { cyc1 } from "../../a/src/cyc1";
 import { bar } from "../../a/src/foo/bar";

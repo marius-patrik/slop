@@ -159,7 +159,10 @@ export async function convertFunctions(
         exp.local === "*" ? name : exp.local, depth + 1);
       if (inner) return inner;
     }
-    return { kind: exp.kind, moduleId, local: exp.local };
+    // Unresolved re-export source (host package): emitModule emits
+    // the host value under the exported name.
+    return { kind: "value", moduleId,
+      local: name === "default" ? "__default" : name };
   };
 
   const globalIndex: GlobalIndex = new Map();
@@ -258,6 +261,10 @@ export async function convertFunctions(
     const env = makeEnv(file);
     env.moduleIndex = localIndexOf.get(file);
     env.moduleNames = info.declKinds;
+    env.hostReexports = new Map([...info.exports]
+      .filter(([, e]) => e.from && !e.fromResolved && e.local !== "*")
+      .map(([exported, e]) => [exported,
+        { source: e.from!, local: e.local }]));
     for (const imp of mod.imports) {
       for (const b of imp.bindings) {
         if (b.typeOnly) continue;
@@ -727,7 +734,13 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
             `export * from '${s.from ?? ""}' not re-emitted; importers resolve through the index to origin modules`);
           continue;
         }
-        if (!s.from && !env.moduleNames.has(n.local)
+        if (s.from && env.hostReexports?.has(n.exported)) {
+          // Re-export from a host package (export { Service as
+          // PluginService } from 'cordis'): item is the host value.
+          const hr = env.hostReexports.get(n.exported)!;
+          lines.push(`pub static ${sanitizeIdent(n.exported)}: LazyLock<Value> = ` +
+            `LazyLock::new(|| rt::host_value(${rustStr(hr.source)}, ${rustStr(hr.local)}));`);
+        } else if (!s.from && !env.moduleNames.has(n.local)
             && env.imports.has(n.local)) {
           // Import-then-export (e.g. export { TextLayer } from a host
           // import): the module must provide the exported item itself.
