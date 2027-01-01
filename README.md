@@ -1,1 +1,1 @@
-.agents/PROGRAM.md
+.agents/PRD.md

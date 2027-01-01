@@ -54,7 +54,7 @@ repository root:
 |---|---|
 | `.agents/VISION.md` | The vision. Human-instruction only (free-reign grant noted in its head). Root: `VISION.md`, `CONTRIBUTING.md`. |
 | `.agents/PRD.md` | Normative specification. The system is fully reconstructable from it; the repo matches it exactly. Root: `PRD.md`. |
-| `.agents/PROGRAM.md` | This file: entry point and principles. Root: `README.md`, `CODE_OF_CONDUCT.md`, `PROGRAM.md`. |
+| `.agents/PROGRAM.md` | This file: entry point and principles. Root: `CODE_OF_CONDUCT.md`, `PROGRAM.md`. |
 | `.agents/AGENTS.md` | How agents work in this repo. Root: `AGENTS.md`, `SECURITY.md`. |
 | `.agents/GOAL.md` | Current goal state. Root: `GOAL.md`. |
 | `.agents/PLAN.md` | Roadmap and sequencing. Root: `PLAN.md`. |

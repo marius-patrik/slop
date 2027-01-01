@@ -55,7 +55,7 @@ translation; hand-maintained parallel surface definitions; lock-in.
 .agents/            governing documents + skills (only markdown in repo)
   VISION.md PRD.md PROGRAM.md AGENTS.md GOAL.md PLAN.md TODO.md
   skills/<name>/SKILL.md
-README.md -> .agents/PROGRAM.md        CONTRIBUTING.md -> .agents/VISION.md
+README.md -> .agents/PRD.md        CONTRIBUTING.md -> .agents/VISION.md
 SECURITY.md -> .agents/AGENTS.md       CODE_OF_CONDUCT.md -> .agents/PROGRAM.md
 PRD.md PROGRAM.md VISION.md TODO.md GOAL.md PLAN.md AGENTS.md
                    -> .agents/<same name>
