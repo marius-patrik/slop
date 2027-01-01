@@ -59,3 +59,21 @@ definition and regenerating mirrors, never hand-editing both sides.
    snapshot or TUI snapshot) and is compared against the current client;
    differences are named, not hidden.
 5. DockFlow repo untouched: verified by `git status` clean before/after.
+
+## Two workflows, one primitive (Patrik, 2027-01-01)
+The architecture is two workflows built on one primitive. The primitive is
+the shared lowering: TS/TSX -> canonical IR -> Rust emission. Both workflows
+are that primitive pointed at different inputs; neither is a separate system.
+
+- Workflow 1 — functions to Rust: convert all TS functions to Rust source.
+  Output is a repo/tree that is Rust functions (.rs) with TSX components
+  (.tsx, unchanged). This is a source transformation, re-runnable, and the
+  resulting tree is the new source of truth for functions.
+- Workflow 2 — components to full Rust: compile the TSX components, against
+  the Rust functions from workflow 1, to full Rust: component structs/state,
+  handlers, Rune/TUI rendering, server/CLI/MCP from the same registry.
+  Output is the shipped Rust app; no TS remains in it.
+
+The IR interpreter runtime is a verification tool for both workflows
+(differential semantics vs the original), not the shipped product.
+AOT Rust emission is therefore required, not an optional optimisation.
