@@ -138,8 +138,7 @@ if (import.meta.main) { await (async () => {
   const inScope = (f: string) =>
     f.startsWith("packages/client/src/") ||
     f.startsWith("packages/lib/src/") ||
-    f.startsWith("plugins/preferences/") ||
-    /^plugins\/[^/]+\/functions\//.test(f);
+    /^plugins\/[^/]+\/(functions|components)\//.test(f);
   const wf1Files = new Set<string>(closure.files);
   const wf1Modules = new Map(closure.modules.map((m) => [m.id, m]));
   const queue = [...closure.files];
