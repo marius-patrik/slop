@@ -2882,7 +2882,7 @@ fn normalize_host_name(name: &str) -> String {
     // "node:path.default.join" -> "node:path.join"; "react.default" stays
     // (the package root object itself).
     if let Some(i) = name.find(".__namespace.") {
-        format!("{}.{}", &name[..i], &name[i + 14..])
+        format!("{}.{}", &name[..i], &name[i + 13..])
     } else if let Some(i) = name.find(".default.") {
         format!("{}.{}", &name[..i], &name[i + 9..])
     } else {
