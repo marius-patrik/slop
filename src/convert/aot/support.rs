@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-pub use surface_node::{Color, Edges, Handler, Kind, Length, Node, Style};
+pub use surface_node::{Color, Edges, Handler, Inset, Kind, Length, Node, Style};
 
 #[derive(Clone)]
 pub enum Value {

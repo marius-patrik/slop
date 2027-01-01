@@ -475,50 +475,188 @@ impl ${structName} {
     stateSlots: hookSlot };
 }
 
+// Style emission: IR decls -> surface Style assignments (fidelity bar:
+// Rune identical to React, ratatui as close as possible). Every declaration
+// either maps to a typed Style field, resolves through theme vars/calc to an
+// actual value, is a CSS no-op (inherit on inherited props, none/auto where
+// that is the default), or is carried verbatim in Style.extra for surfaces
+// to name-drop. Variant decls emit into Style.variants layers. Nothing is
+// silently dropped; unresolvable values are named wf2/style-value losses.
 function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     node: string): string {
   if (!e.style) return "";
   const out: string[] = [];
   const f32 = (n: number) => Number.isInteger(n) ? `${n}.0` : `${n}`;
-  const px = (raw: string): number | null => {
+
+  // Resolve var(--name[, fallback]) chains against the dark theme,
+  // recursively (theme values themselves contain var()/calc()/color-mix()).
+  const resolveVars = (raw: string, depth = 0): string | null => {
     let v = raw.trim();
-    const vm = v.match(/^var\(--([\w-]+)\)$/);
-    if (vm) { const t = THEME_DARK[vm[1]!]; if (!t) return null; v = t.trim(); }
-    const calc = v.match(/^calc\((.+) - ([\d.]+)px\)$/);
-    if (calc) { const base = px(calc[1]!.trim()); return base === null ? null : base - parseFloat(calc[2]!); }
-    const m = v.match(/^(-?[\d.]+)(px|rem|em)?$/);
-    if (!m) return null;
-    const n = parseFloat(m[1]!);
-    return m[2] === "rem" || m[2] === "em" ? n * 16 : n;
+    for (let guard = 0; guard < 24; guard++) {
+      const i = v.indexOf("var(--");
+      if (i < 0) return v;
+      let j = i + 4, parens = 0;
+      for (; j < v.length; j++) {
+        if (v[j] === "(") parens++;
+        else if (v[j] === ")") { parens--; if (parens === 0) break; }
+      }
+      if (j >= v.length) return null;
+      const inner = v.slice(i + 4, j); // --name[, fallback]
+      const comma = (() => {
+        let p = 0;
+        for (let k = 0; k < inner.length; k++) {
+          if (inner[k] === "(") p++;
+          else if (inner[k] === ")") p--;
+          else if (inner[k] === "," && p === 0) return k;
+        }
+        return -1;
+      })();
+      const name = (comma < 0 ? inner : inner.slice(0, comma)).trim()
+        .replace(/^--/, "");
+      const fallback = comma < 0 ? null : inner.slice(comma + 1).trim();
+      const themed = THEME_DARK[name];
+      const replacement = themed !== undefined ? themed : fallback;
+      if (replacement === null || replacement === undefined) return null;
+      v = v.slice(0, i) + replacement + v.slice(j + 1);
+      if (depth > 8) return null;
+    }
+    return null;
   };
-  const length = (v: string): string | null => {
-    if (v === "auto") return "Length::Auto";
-    if (v.endsWith("%")) return `Length::Percent(${f32(parseFloat(v))})`;
-    const p = px(v);
-    return p === null ? null : `Length::Px(${f32(p)})`;
+
+  // Arithmetic over px/rem/em/% terms: calc(), max(), min(), clamp(),
+  // round(). Returns {px} or {percent, px} for mixed calc(100% - 8px).
+  type CalcVal = { px: number; percent: number };
+  const calcEval = (raw: string): CalcVal | null => {
+    let v = raw.trim();
+    const fn = v.match(/^(calc|max|min|clamp|round)\((.*)\)$/s);
+    if (fn) {
+      const name = fn[1]!, args = splitTop(fn[2]!);
+      if (name === "calc") return calcEval(args.join(","));
+      const vals = args.map(calcEval);
+      if (vals.some((x) => x === null)) return null;
+      const vs = vals as CalcVal[];
+      if (vs.some((x) => x.percent !== 0)) return null;
+      const pxs = vs.map((x) => x.px);
+      const r = name === "max" ? Math.max(...pxs)
+        : name === "min" ? Math.min(...pxs)
+        : name === "clamp" ? Math.min(Math.max(pxs[1]!, pxs[0]!), pxs[2]!)
+        : Math.round(pxs[0]! / (pxs[1] || 1)) * (pxs[1] || 1);
+      return { px: r, percent: 0 };
+    }
+    // tokenise: numbers with units, operators, parens
+    const toks = v.match(/-?[\d.]+(?:px|rem|em|%|vh|vw|ch)?|[()+\-*/]/g);
+    if (!toks || toks.join("").replace(/\s/g, "") !== v.replace(/\s/g, ""))
+      return null;
+    let pos = 0;
+    const term = (): CalcVal | null => {
+      const t = toks[pos];
+      if (t === "(") {
+        pos++;
+        const inner = expr();
+        if (toks[pos] !== ")") return null;
+        pos++;
+        return inner;
+      }
+      if (t === "-") { pos++; const x = term(); return x && { px: -x.px, percent: -x.percent }; }
+      const m = t?.match(/^(-?[\d.]+)(px|rem|em|%|vh|vw|ch)?$/);
+      if (!m) return null;
+      pos++;
+      const n = parseFloat(m[1]!);
+      switch (m[2]) {
+        case "%": return { px: 0, percent: n };
+        case "rem": case "em": return { px: n * 16, percent: 0 };
+        case "vh": case "vw": case "ch": return null; // handled by length()
+        default: return { px: n, percent: 0 };
+      }
+    };
+    const factor = (): CalcVal | null => {
+      let a = term();
+      while (a && (toks[pos] === "*" || toks[pos] === "/")) {
+        const op = toks[pos++]; const b = term();
+        if (!b) return null;
+        if (op === "*") {
+          if (a.percent !== 0 && b.percent !== 0) return null;
+          a = { px: a.px * (b.percent ? 1 : b.px) + b.px * (a.percent ? 1 : 0),
+                percent: a.percent * b.px + b.percent * a.px };
+          if (a.percent === 0) a = { px: (termPx(a)), percent: 0 };
+        } else {
+          if (b.px === 0 || b.percent !== 0) return null;
+          a = { px: a.px / b.px, percent: a.percent / b.px };
+        }
+      }
+      return a;
+    };
+    const termPx = (a: CalcVal) => a.px;
+    const expr = (): CalcVal | null => {
+      let a = factor();
+      while (a && (toks[pos] === "+" || toks[pos] === "-")) {
+        const op = toks[pos++]; const b = factor();
+        if (!b) return null;
+        const s = op === "+" ? 1 : -1;
+        a = { px: a.px + s * b.px, percent: a.percent + s * b.percent };
+      }
+      return a;
+    };
+    const r = expr();
+    return r && pos === toks.length ? r : null;
+  };
+  const splitTop = (s: string): string[] => {
+    const parts: string[] = []; let p = 0, start = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === "(") p++;
+      else if (s[i] === ")") p--;
+      else if (s[i] === "," && p === 0) { parts.push(s.slice(start, i)); start = i + 1; }
+    }
+    parts.push(s.slice(start));
+    return parts.map((x) => x.trim());
+  };
+
+  const px = (raw: string): number | null => {
+    const v = resolveVars(raw);
+    if (v === null) return null;
+    const c = calcEval(v);
+    return c && c.percent === 0 ? c.px : null;
+  };
+  const length = (raw: string): string | null => {
+    const v0 = raw.trim();
+    if (v0 === "auto") return "Length::Auto";
+    if (v0 === "max-content") return "Length::MaxContent";
+    if (v0 === "min-content") return "Length::MinContent";
+    if (v0 === "fit-content") return "Length::FitContent";
+    const v = resolveVars(v0);
+    if (v === null) return null;
+    const vw = v.match(/^(-?[\d.]+)v([wh])$/);
+    if (vw) return `Length::Viewport${vw[2] === "w" ? "Width" : "Height"}(${f32(parseFloat(vw[1]!))})`;
+    const ch = v.match(/^(-?[\d.]+)ch$/);
+    if (ch) return `Length::Ch(${f32(parseFloat(ch[1]!))})`;
+    const c = calcEval(v);
+    if (!c) return null;
+    if (c.percent !== 0 && c.px !== 0)
+      return `Length::PercentPx(${f32(c.percent)}, ${f32(c.px)})`;
+    if (c.percent !== 0) return `Length::Percent(${f32(c.percent)})`;
+    return `Length::Px(${f32(c.px)})`;
   };
   const color = (raw: string): string | null => {
-    // Resolve CSS variables against DockFlow dark theme defaults, then
-    // oklch/rgb/hex/named to actual RGBA (fidelity bar: no var() strings
-    // in emitted styles). Light palette/conditional bundles: named loss
-    // via the unresolved path below when a token is unknown.
-    let v = raw.trim();
-    const varM = v.match(/^var\(--([\w-]+)\)$/);
-    if (varM) {
-      const t = THEME_DARK[varM[1]!];
-      if (!t) return null;
-      v = t.trim();
-    }
-    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb), (.+) ([\d.]+)%, transparent\)$/);
+    let v = resolveVars(raw);
+    if (v === null) return null;
+    v = v.trim();
+    if (v === "currentColor") return "Color::current()";
+    const mix = v.match(/^color-mix\(in (?:oklab|oklch|srgb), (.+?) ([\d.]+%?)(?:, (.+))?\)$/s);
     if (mix) {
       const inner = color(mix[1]!.trim());
       if (!inner) return null;
-      const a = Math.round(255 * parseFloat(mix[2]!) / 100);
+      const frac = mix[2]!.endsWith("%")
+        ? parseFloat(mix[2]!) / 100 : parseFloat(mix[2]!);
+      const a = Math.round(255 * Math.min(1, Math.max(0, frac)));
       return inner.replace(/a: \d+/, `a: ${a}`);
     }
-    if (v === "transparent") return "Color { r: 0, g: 0, b: 0, a: 0 }";
-    if (v === "white") return "Color { r: 255, g: 255, b: 255, a: 255 }";
-    if (v === "black") return "Color { r: 0, g: 0, b: 0, a: 255 }";
+    const named: Record<string, string> = {
+      transparent: "Color { r: 0, g: 0, b: 0, a: 0, current: false }",
+      white: "Color { r: 255, g: 255, b: 255, a: 255, current: false }",
+      black: "Color { r: 0, g: 0, b: 0, a: 255, current: false }",
+      red: "Color { r: 255, g: 0, b: 0, a: 255, current: false }",
+    };
+    if (named[v]) return named[v]!;
     const hex = v.match(/^#([0-9a-fA-F]{3,8})$/);
     if (hex) {
       let h = hex[1]!;
@@ -526,14 +664,14 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       if (h.length === 6) h += "ff";
       if (h.length !== 8) return null;
       const n = parseInt(h, 16);
-      return `Color { r: ${(n >>> 24) & 255}, g: ${(n >>> 16) & 255}, b: ${(n >>> 8) & 255}, a: ${n & 255} }`;
+      return `Color { r: ${(n >>> 24) & 255}, g: ${(n >>> 16) & 255}, b: ${(n >>> 8) & 255}, a: ${n & 255}, current: false }`;
     }
     const rgb = v.match(/^rgba?\(([\d.]+)[, ]+([\d.]+)[, ]+([\d.]+)(?:[,/ ]+([\d.]+%?))?\)$/);
     if (rgb) {
       const a = rgb[4] === undefined ? 255
         : rgb[4].endsWith("%") ? Math.round(255 * parseFloat(rgb[4]) / 100)
         : Math.round(255 * parseFloat(rgb[4]));
-      return `Color { r: ${Math.round(+rgb[1]!)}, g: ${Math.round(+rgb[2]!)}, b: ${Math.round(+rgb[3]!)}, a: ${a} }`;
+      return `Color { r: ${Math.round(+rgb[1]!)}, g: ${Math.round(+rgb[2]!)}, b: ${Math.round(+rgb[3]!)}, a: ${a}, current: false }`;
     }
     const ok = v.match(/^oklch\(([\d.]+)%? ([\d.]+) ([\d.]+)(?:deg)?(?: \/ ([\d.]+%?))?\)$/);
     if (ok) {
@@ -556,7 +694,7 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
       const a = ok[4] === undefined ? 255
         : ok[4].endsWith("%") ? Math.round(255 * parseFloat(ok[4]) / 100)
         : Math.round(255 * parseFloat(ok[4]));
-      return `Color { r: ${r}, g: ${g}, b: ${b}, a: ${a} }`;
+      return `Color { r: ${r}, g: ${g}, b: ${b}, a: ${a}, current: false }`;
     }
     return null;
   };
@@ -566,94 +704,270 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
     const [t, r = t, b = t, l = r] = parts as number[];
     return `Edges { top: ${f32(t)}, right: ${f32(r)}, bottom: ${f32(b)}, left: ${f32(l)} }`;
   };
-  // Merge per-side padding/margin into the Edges fields (closes the
-  // padding-left/right/top/bottom + margin-* style-property losses).
-  const decls = [...e.style.decls];
-  for (const base of ["padding", "margin"] as const) {
-    const sides = ["top", "right", "bottom", "left"] as const;
-    const sideDecls = sides.map((side) =>
-      decls.find((d) => d.property === `${base}-${side}`));
-    if (sideDecls.some(Boolean)) {
-      const baseDecl = decls.find((d) => d.property === base);
-      const basePx = baseDecl ? (baseDecl.value.split(/\s+/).map(px)) : [0];
-      const vals = sides.map((side, i) => {
-        const sd = sideDecls[i];
-        if (sd) return px(sd.value);
-        const b = basePx.length === 1 ? basePx[0]
-          : basePx.length === 2 ? basePx[i % 2]
-          : basePx.length === 4 ? basePx[i] : basePx[0];
-        return b ?? 0;
-      });
-      if (vals.every((x) => x !== null)) {
-        for (let i = decls.length - 1; i >= 0; i--)
-          if (decls[i]!.property === base ||
-              sides.some((side) => decls[i]!.property === `${base}-${side}`))
-            decls.splice(i, 1);
-        decls.push({ property: base,
-          value: vals.map((x) => `${x}px`).join(" ") });
+
+  // Inherited properties: `inherit` is the CSS default behaviour, so
+  // emitting nothing is exact, not a loss.
+  const INHERITED = new Set(["color", "font-family", "font-size",
+    "font-weight", "font-style", "line-height", "letter-spacing",
+    "text-align", "text-transform", "white-space", "visibility", "cursor",
+    "word-break", "overflow-wrap", "list-style-type", "font-variant-numeric"]);
+
+  const emitDecls = (declsIn: { property: string; value: string }[],
+      target: string, sink: string[]) => {
+    // Merge per-side + logical padding/margin into Edges fields.
+    const decls = [...declsIn];
+    for (const base of ["padding", "margin"] as const) {
+      const sideOf: Record<string, string> = {
+        top: "top", right: "right", bottom: "bottom", left: "left",
+        "inline-start": "left", "inline-end": "right",
+        "block-start": "top", "block-end": "bottom",
+      };
+      const sides = ["top", "right", "bottom", "left"] as const;
+      const sideDecl = (side: string) => decls.find((d) =>
+        d.property.startsWith(base + "-") &&
+        sideOf[d.property.slice(base.length + 1)] === side);
+      if (sides.some((s) => sideDecl(s))) {
+        const baseDecl = decls.find((d) => d.property === base);
+        const basePx = baseDecl ? baseDecl.value.split(/\s+/).map(px) : [0];
+        const vals = sides.map((side, i) => {
+          const sd = sideDecl(side);
+          if (sd) return px(sd.value);
+          const b = basePx.length === 1 ? basePx[0]
+            : basePx.length === 2 ? basePx[i % 2]
+            : basePx.length === 4 ? basePx[i] : basePx[0];
+          return b ?? 0;
+        });
+        if (vals.every((x) => x !== null)) {
+          for (let i = decls.length - 1; i >= 0; i--)
+            if (decls[i]!.property === base ||
+                decls[i]!.property.startsWith(base + "-"))
+              decls.splice(i, 1);
+          decls.push({ property: base,
+            value: vals.map((x) => `${x}px`).join(" ") });
+        }
       }
     }
-  }
-  for (const d of decls) {
-    const v = d.value;
-    const set = (field: string, val: string | null) => {
-      if (val === null) {
-        ctx.loss("T1", "wf2/style-value",
-          `style ${d.property}: ${v} not mapped to surface Style`);
-      } else out.push(`${node}.style.${field} = Some(${val});`);
-    };
-    switch (d.property) {
-      case "display": set("display", rustStr(v) + ".to_string()"); break;
-      case "flex-direction": set("flex_direction", rustStr(v) + ".to_string()"); break;
-      case "gap": case "row-gap": case "column-gap":
-        set("gap", px(v) === null ? null : f32(px(v)!)); break;
-      case "padding": set("padding", edges(v)); break;
-      case "margin": set("margin", edges(v)); break;
-      case "width": set("width", length(v)); break;
-      case "height": set("height", length(v)); break;
-      case "min-width": set("min_width", length(v)); break;
-      case "min-height": set("min_height", length(v)); break;
-      case "max-width": set("max_width", length(v)); break;
-      case "max-height": set("max_height", length(v)); break;
-      case "flex-grow": set("flex_grow", f32(parseFloat(v))); break;
-      case "flex-shrink": set("flex_shrink", f32(parseFloat(v))); break;
-      case "flex": {
-        const g = v.split(/\s+/)[0];
-        if (g && !isNaN(parseFloat(g))) set("flex_grow", f32(parseFloat(g)));
-        break;
+    const fontSizePx = (() => {
+      const d = decls.find((x) => x.property === "font-size");
+      return d ? px(d.value) : null;
+    })();
+
+    for (const d of decls) {
+      const v = d.value.trim();
+      const set = (field: string, val: string | null) => {
+        if (val === null) {
+          ctx.loss("T1", "wf2/style-value",
+            `style ${d.property}: ${v} not mapped to surface Style`);
+        } else sink.push(`${target}.${field} = Some(${val});`);
+      };
+      const str = (field: string) => set(field, rustStr(v) + ".to_string()");
+      const extra = () => sink.push(
+        `${target}.extra.insert(${rustStr(d.property)}.to_string(), ` +
+        `${rustStr(v)}.to_string());`);
+      if (v === "inherit" && INHERITED.has(d.property)) continue;
+      if (v === "initial" || v === "unset") continue;
+      switch (d.property) {
+        case "display": str("display"); break;
+        case "flex-direction": str("flex_direction"); break;
+        case "flex-wrap": str("flex_wrap"); break;
+        case "gap": case "row-gap": case "column-gap":
+          set("gap", px(v) === null ? null : f32(px(v)!)); break;
+        case "padding": set("padding", edges(v)); break;
+        case "margin": set("margin", edges(v)); break;
+        case "width": set("width", length(v)); break;
+        case "height": set("height", length(v)); break;
+        case "min-width": set("min_width", length(v)); break;
+        case "min-height": set("min_height", length(v)); break;
+        case "max-width":
+          if (v !== "none") set("max_width", length(v)); break;
+        case "max-height":
+          if (v !== "none") set("max_height", length(v)); break;
+        case "flex-grow": set("flex_grow", f32(parseFloat(v))); break;
+        case "flex-shrink": set("flex_shrink", f32(parseFloat(v))); break;
+        case "flex-basis": set("flex_basis", length(v)); break;
+        case "flex": {
+          const parts = v.split(/\s+/);
+          if (parts[0] && !isNaN(parseFloat(parts[0])))
+            set("flex_grow", f32(parseFloat(parts[0])));
+          if (parts[1] && !isNaN(parseFloat(parts[1])))
+            set("flex_shrink", f32(parseFloat(parts[1])));
+          if (parts[2]) set("flex_basis", length(parts[2]));
+          break;
+        }
+        case "order": set("order", String(parseInt(v) || 0)); break;
+        case "align-items": str("align_items"); break;
+        case "align-self": str("align_self"); break;
+        case "align-content": str("align_content"); break;
+        case "justify-content": str("justify_content"); break;
+        case "justify-items": str("justify_items"); break;
+        case "place-items": {
+          const [a, j = a] = v.split(/\s+/);
+          set("align_items", rustStr(a!) + ".to_string()");
+          set("justify_items", rustStr(j!) + ".to_string()");
+          break;
+        }
+        case "background": {
+          const c = color(v);
+          if (c) set("background", c);
+          else set("background_image", rustStr(v) + ".to_string()");
+          break;
+        }
+        case "background-color": set("background", color(v)); break;
+        case "background-image": str("background_image"); break;
+        case "color": set("color", color(v)); break;
+        case "fill": set("fill", color(v)); break;
+        case "stroke": set("stroke", color(v)); break;
+        case "stroke-width":
+          set("stroke_width", px(v) === null ? null : f32(px(v)!)); break;
+        case "border-width": case "border-top-width":
+        case "border-bottom-width": case "border-left-width":
+        case "border-right-width": case "border-inline-start-width":
+        case "border-inline-end-width": case "border-block-width":
+        case "border-inline-width": case "child-border-block-start-width":
+        case "child-border-inline-start-width":
+          set("border_width", px(v) === null ? null : f32(px(v)!)); break;
+        case "border-color": set("border_color", color(v)); break;
+        case "border-style": str("border_style"); break;
+        case "border": case "border-top": case "border-bottom":
+        case "border-left": case "border-right": {
+          const w = v.match(/([\d.]+)(px|rem)/);
+          if (w) set("border_width", f32(px(w[0]) ?? 0));
+          const st = v.match(/\b(solid|dashed|dotted|double|none|hidden)\b/);
+          if (st) set("border_style", rustStr(st[1]!) + ".to_string()");
+          const rest = v.replace(/[\d.]+(px|rem)/, "")
+            .replace(/\b(solid|dashed|dotted|double|none|hidden)\b/, "").trim();
+          if (rest) set("border_color", color(rest));
+          break;
+        }
+        case "border-radius":
+          set("border_radius", px(v.split(/\s+/)[0]!) === null ? null
+            : f32(px(v.split(/\s+/)[0]!)!)); break;
+        case "outline": str("outline"); break;
+        case "outline-offset":
+          set("outline_offset", px(v) === null ? null : f32(px(v)!)); break;
+        case "font-size": set("font_size", px(v) === null ? null : f32(px(v)!)); break;
+        case "font-family": str("font_family"); break;
+        case "font-style": str("font_style"); break;
+        case "font-variant-numeric": str("font_variant_numeric"); break;
+        case "font-weight": {
+          const kw: Record<string, number> = { normal: 400, bold: 700,
+            lighter: 300, bolder: 700 };
+          const w = kw[v] ?? parseInt(v);
+          set("font_weight", isNaN(w) ? null : String(w));
+          break;
+        }
+        case "line-height": {
+          if (v === "normal") break;
+          const p = px(v);
+          if (p !== null && /(px|rem|em|calc|var)/.test(v))
+            set("line_height", f32(p));
+          else if (!isNaN(parseFloat(v))) {
+            if (fontSizePx !== null)
+              set("line_height", f32(parseFloat(v) * fontSizePx));
+            else set("line_height_ratio", f32(parseFloat(v)));
+          } else set("line_height", null);
+          break;
+        }
+        case "letter-spacing":
+          if (v !== "normal")
+            set("letter_spacing", px(v) === null ? null : f32(px(v)!));
+          break;
+        case "white-space": str("white_space"); break;
+        case "text-overflow": str("text_overflow"); break;
+        case "text-align": str("text_align"); break;
+        case "text-transform": str("text_transform"); break;
+        case "text-decoration": case "text-decoration-line":
+          str("text_decoration"); break;
+        case "word-break": str("word_break"); break;
+        case "overflow-wrap": case "word-wrap": str("overflow_wrap"); break;
+        case "list-style-type": case "list-style": str("list_style"); break;
+        case "vertical-align": str("vertical_align"); break;
+        case "opacity": set("opacity", f32(parseFloat(v))); break;
+        case "overflow": case "overflow-x": case "overflow-y":
+          str("overflow"); break;
+        case "position": str("position"); break;
+        case "top": case "right": case "bottom": case "left":
+        case "inset-inline-start": case "inset-inline-end": {
+          const side = d.property === "inset-inline-start" ? "left"
+            : d.property === "inset-inline-end" ? "right" : d.property;
+          const len = v === "auto" ? null : length(v);
+          if (v !== "auto" && len === null) {
+            ctx.loss("T1", "wf2/style-value",
+              `style ${d.property}: ${v} not mapped to surface Style`);
+          } else if (len) {
+            sink.push(`${target}.inset.get_or_insert_with(Default::default)` +
+              `.${side} = Some(${len});`);
+          }
+          break;
+        }
+        case "inset": {
+          const parts = v.split(/\s+/);
+          const sides = ["top", "right", "bottom", "left"];
+          const vals = [parts[0], parts[1] ?? parts[0],
+            parts[2] ?? parts[0], parts[3] ?? parts[1] ?? parts[0]];
+          sides.forEach((side, i) => {
+            const len = vals[i] === "auto" ? null : length(vals[i]!);
+            if (len) sink.push(
+              `${target}.inset.get_or_insert_with(Default::default)` +
+              `.${side} = Some(${len});`);
+          });
+          break;
+        }
+        case "z-index":
+          if (v !== "auto") set("z_index", String(parseInt(v) || 0)); break;
+        case "box-shadow": str("shadow"); break;
+        case "cursor": str("cursor"); break;
+        case "pointer-events": str("pointer_events"); break;
+        case "user-select": str("user_select"); break;
+        case "object-fit": str("object_fit"); break;
+        case "visibility": str("visibility"); break;
+        case "container-type": str("container_type"); break;
+        case "aspect-ratio": {
+          const m = v.match(/^([\d.]+)\s*\/\s*([\d.]+)$/);
+          if (m) set("aspect_ratio", f32(parseFloat(m[1]!) / parseFloat(m[2]!)));
+          else if (!isNaN(parseFloat(v))) set("aspect_ratio", f32(parseFloat(v)));
+          else extra();
+          break;
+        }
+        case "grid-template-columns": str("grid_template_columns"); break;
+        case "grid-template-rows": str("grid_template_rows"); break;
+        case "grid-column": case "grid-column-start": case "grid-column-end":
+          str("grid_column"); break;
+        case "grid-row": case "grid-row-start": case "grid-row-end":
+          str("grid_row"); break;
+        case "transform": str("transform"); break;
+        case "transition": case "transition-property":
+        case "transition-duration": case "transition-timing-function":
+          sink.push(`${target}.extra.insert(${rustStr(d.property)}.to_string(), ` +
+            `${rustStr(v)}.to_string());`);
+          break;
+        case "animation": str("animation"); break;
+        default:
+          // Carried verbatim in Style.extra; surfaces name-drop what they
+          // cannot apply. Not an emission loss, never silent.
+          extra();
       }
-      case "align-items": set("align_items", rustStr(v) + ".to_string()"); break;
-      case "justify-content": set("justify_content", rustStr(v) + ".to_string()"); break;
-      case "background": case "background-color":
-        set("background", color(v)); break;
-      case "color": set("color", color(v)); break;
-      case "border-width": case "border-top-width":
-        set("border_width", px(v) === null ? null : f32(px(v)!)); break;
-      case "border-color": set("border_color", color(v)); break;
-      case "border-radius": set("border_radius", px(v) === null ? null : f32(px(v)!)); break;
-      case "font-size": set("font_size", px(v) === null ? null : f32(px(v)!)); break;
-      case "font-weight": {
-        const w = parseInt(v);
-        set("font_weight", isNaN(w) ? null : String(w));
-        break;
-      }
-      case "opacity": set("opacity", f32(parseFloat(v))); break;
-      case "overflow": case "overflow-x": case "overflow-y":
-        set("overflow", rustStr(v) + ".to_string()"); break;
-      case "position": set("position", rustStr(v) + ".to_string()"); break;
-      case "z-index": set("z_index", v); break;
-      case "box-shadow": set("shadow", rustStr(v) + ".to_string()"); break;
-      case "cursor": set("cursor", rustStr(v) + ".to_string()"); break;
-      default:
-        ctx.loss("T1", "wf2/style-property",
-          `style property ${d.property} has no surface Style field`);
+    }
+  };
+
+  emitDecls(e.style.decls, `${node}.style`, out);
+
+  // Variant layers -> Style.variants (hover/focus/dark/breakpoint/...).
+  if (e.style.variantDecls.length) {
+    const byVariant = new Map<string, { property: string; value: string }[]>();
+    for (const vd of e.style.variantDecls) {
+      const list = byVariant.get(vd.variant) ?? [];
+      list.push({ property: vd.property, value: vd.value });
+      byVariant.set(vd.variant, list);
+    }
+    for (const [variant, decls] of byVariant) {
+      const inner: string[] = [];
+      emitDecls(decls, "__v", inner);
+      out.push(`{ let mut __v = Style::default(); ${inner.join(" ")} ` +
+        `${node}.style.variants.insert(${rustStr(variant)}.to_string(), ` +
+        `Box::new(__v)); }`);
     }
   }
-  if (e.style.variantDecls.length)
-    ctx.loss("T1", "wf2/style-variants",
-      `${e.style.variantDecls.length} variant style decls ` +
-      `(${[...new Set(e.style.variantDecls.map((x) => x.variant))].join(",")}) ` +
-      `not emitted into Style.variants yet`);
   if (e.style.unknownClasses.length)
     ctx.loss("T1", "wf2/unknown-classes",
       `unknown classes preserved as loss: ${e.style.unknownClasses.join(" ")}`);

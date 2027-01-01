@@ -12,7 +12,7 @@
 //! named loss (see `losses`), not silently assumed away.
 
 use rune::tok::TextStyle;
-use rune::{col, el, row, text, Align, Color as RColor, El};
+use rune::{col, el, row, text, Align, Color as RColor, El, ScrollSpec};
 use surface_node::{Color, DispatchEvent, Kind, Length, Loss, Node};
 
 /// The runtime state implements this; press handlers dispatch into it.
@@ -54,16 +54,65 @@ fn is_row(n: &Node) -> bool {
     n.kind == Kind::Row || n.style.flex_direction.as_deref() == Some("row")
 }
 
-fn text_style(n: &Node) -> TextStyle {
-    TextStyle::new(
-        n.style.font_size.unwrap_or(13.0),
-        n.style.font_weight.unwrap_or(400) as f32,
-    )
+/// Inherited text properties (CSS inheritance): colour, font size/weight,
+/// line height and letter spacing flow from ancestors to text leaves.
+/// Without this, a coloured container rendered near-white text (DIFF.md
+/// defect 2).
+#[derive(Clone, Copy)]
+struct Inherited {
+    color: Color,
+    font_size: f32,
+    font_weight: u16,
+    line_height: Option<f32>,
+    letter_spacing: Option<f32>,
+    italic: bool,
 }
 
-/// Convert one node (recursively) to a Rune element.
+impl Inherited {
+    fn root() -> Inherited {
+        Inherited { color: Color::rgb(255, 255, 255), font_size: 13.0,
+            font_weight: 400, line_height: None, letter_spacing: None,
+            italic: false }
+    }
+    fn child(&self, n: &Node) -> Inherited {
+        let s = &n.style;
+        Inherited {
+            color: s.color.map(|c| c.resolve(Some(self.color))).unwrap_or(self.color),
+            font_size: s.font_size.unwrap_or(self.font_size),
+            font_weight: s.font_weight.unwrap_or(self.font_weight),
+            line_height: s.line_height
+                .or_else(|| s.line_height_ratio.map(|r| r * s.font_size.unwrap_or(self.font_size)))
+                .or(self.line_height),
+            letter_spacing: s.letter_spacing.or(self.letter_spacing),
+            italic: s.font_style.as_deref().map(|v| v == "italic" || v == "oblique")
+                .unwrap_or(self.italic),
+        }
+    }
+}
+
+fn text_style(n: &Node, inh: &Inherited) -> TextStyle {
+    let mut ts = TextStyle::new(inh.font_size, inh.font_weight as f32);
+    if let Some(lh) = inh.line_height { ts.line_height = lh; }
+    if let Some(ls) = inh.letter_spacing { ts.tracking = ls; }
+    ts.italic = inh.italic;
+    let _ = n;
+    ts
+}
+
+/// DockFlow dark-theme root background (theme --background oklch(0 0 0)).
+/// React inherits the shell background; a converted root with no explicit
+/// background must still paint it instead of the canvas default.
+pub const ROOT_BACKGROUND: Color = Color { r: 0, g: 0, b: 0, a: 255, current: false };
+
+/// Convert the root node (recursively) to a Rune element. Root gets the
+/// theme background when it declares none.
 pub fn to_el<S: Dispatch + 'static>(n: &Node) -> El {
+    to_el_inh::<S>(n, &Inherited::root(), true)
+}
+
+fn to_el_inh<S: Dispatch + 'static>(n: &Node, parent: &Inherited, is_root: bool) -> El {
     let s = &n.style;
+    let inh = parent.child(n);
     let container = matches!(
         n.kind,
         Kind::Fragment | Kind::Box | Kind::Row | Kind::Col | Kind::Grid
@@ -78,8 +127,8 @@ pub fn to_el<S: Dispatch + 'static>(n: &Node) -> El {
         // Rune controls are wired (named losses in `losses`).
         el().child(
             text(leaf_label(n))
-                .font(text_style(n))
-                .color(s.color.map(rcolor).unwrap_or(RColor::WHITE)),
+                .font(text_style(n, &inh))
+                .color(rcolor(inh.color)),
         )
     };
 
@@ -93,10 +142,40 @@ pub fn to_el<S: Dispatch + 'static>(n: &Node) -> El {
         e = e.pl(p.left).pr(p.right).pt(p.top).pb(p.bottom);
     }
     if let Some(m) = s.margin {
-        e = e.ml(m.left).mr(m.right);
+        e = e.ml(m.left).mr(m.right).mt(m.top).mb(m.bottom);
     }
-    if let Some(bg) = s.background {
-        e = e.fill(rcolor(bg));
+    match s.background {
+        Some(bg) => e = e.fill(rcolor(bg.resolve(Some(inh.color)))),
+        None if is_root => e = e.fill(rcolor(ROOT_BACKGROUND)),
+        None => {}
+    }
+    if let Some(o) = s.opacity {
+        if o < 1.0 { e = e.opacity(o); }
+    }
+    if s.visibility.as_deref() == Some("hidden") {
+        e = e.opacity(0.0);
+    }
+    if matches!(s.overflow.as_deref(), Some("auto") | Some("scroll")) {
+        e = e.scroll(ScrollSpec { stick_bottom: false });
+    }
+    if s.flex_shrink.map(|v| v > 0.0).unwrap_or(false) {
+        e = e.shrink();
+    }
+    // Absolute positioning from inset left/top (right/bottom-only is a
+    // named loss in `losses`).
+    if matches!(s.position.as_deref(), Some("absolute") | Some("fixed")) {
+        if let Some(ins) = s.inset {
+            let x = match ins.left { Some(Length::Px(px)) => Some(px), _ => None };
+            let y = match ins.top { Some(Length::Px(px)) => Some(px), _ => None };
+            if x.is_some() || y.is_some() {
+                e = e.absolute(x.unwrap_or(0.0), y.unwrap_or(0.0));
+            }
+        }
+    }
+    if let Some(sh) = &s.shadow {
+        if let Some((off, blur, col)) = parse_shadow(sh) {
+            e = e.shadow(off, blur, col);
+        }
     }
     if let Some(r) = s.border_radius {
         e = e.radius(r);
@@ -118,6 +197,15 @@ pub fn to_el<S: Dispatch + 'static>(n: &Node) -> El {
     }
     if let Some(Length::Px(px)) = s.min_height {
         e = e.min_h(px);
+    }
+    if let Some(Length::Px(px)) = s.min_width {
+        e = e.min_w(px);
+    }
+    if let Some(Length::Px(px)) = s.max_width {
+        e = e.max_w(px);
+    }
+    if let Some(Length::Px(px)) = s.max_height {
+        e = e.max_h(px);
     }
     let grow = match s.width {
         Some(Length::Flex(f)) => Some(f),
@@ -145,10 +233,17 @@ pub fn to_el<S: Dispatch + 'static>(n: &Node) -> El {
         }
     }
     if n.kind == Kind::Text {
-        e = e
-            .font(text_style(n))
-            .color(s.color.map(rcolor).unwrap_or(RColor::WHITE))
-            .wrap();
+        e = e.font(text_style(n, &inh)).color(rcolor(inh.color));
+        e = match s.white_space.as_deref() {
+            Some("nowrap") | Some("pre") => e.nowrap(),
+            _ => e.wrap(),
+        };
+        if s.text_overflow.as_deref() == Some("ellipsis") {
+            e = e.truncate();
+        }
+        if s.text_decoration.as_deref().map(|v| v.contains("underline")).unwrap_or(false) {
+            e = e.underline();
+        }
     }
     if n.is_focusable() {
         e = e.focusable(true);
@@ -171,9 +266,31 @@ pub fn to_el<S: Dispatch + 'static>(n: &Node) -> El {
         });
     }
     for c in &n.children {
-        e = e.child(to_el::<S>(c));
+        e = e.child(to_el_inh::<S>(c, &inh, false));
     }
     e
+}
+
+/// Parse the first CSS box-shadow layer "x y blur [spread] color" into
+/// Rune shadow params (offset, blur, colour). None = named loss.
+fn parse_shadow(sh: &str) -> Option<(f32, f32, RColor)> {
+    if sh == "none" { return None; }
+    let nums: Vec<f32> = sh.split_whitespace()
+        .filter_map(|t| t.strip_suffix("px").and_then(|n| n.parse::<f32>().ok()))
+        .collect();
+    if nums.len() < 3 { return None; }
+    let col = if sh.contains("rgb") {
+        let inner = sh.split('(').nth(1)?.split(')').next()?;
+        let parts: Vec<f32> = inner.split(|c| c == ',' || c == '/' || c == ' ')
+            .filter_map(|t| t.trim().trim_end_matches('%').parse::<f32>().ok())
+            .collect();
+        if parts.len() < 3 { return None; }
+        RColor::srgba_u8(parts[0] as u8, parts[1] as u8, parts[2] as u8,
+            if parts.len() > 3 { (parts[3] * 255.0) as u8 } else { 255 })
+    } else {
+        RColor::srgba_u8(0, 0, 0, 64)
+    };
+    Some((nums[1], nums[2], col))
 }
 
 /// Named losses for rendering this tree on Rune.
@@ -185,13 +302,31 @@ pub fn losses(root: &Node) -> Vec<Loss> {
 
 fn collect(n: &Node, out: &mut Vec<Loss>) {
     let s = &n.style;
-    if s.flex_shrink.map(|v| v != 0.0).unwrap_or(false) {
-        out.push(Loss::new("rune", "layout/flex-shrink", n,
-            "explicit flex-shrink has no verified builder at the pinned rev; Rune default shrink 0 applies".into()));
-    }
-    if s.shadow.is_some() {
+    if s.shadow.as_deref().map(|sh| sh != "none" && parse_shadow(sh).is_none()).unwrap_or(false) {
         out.push(Loss::new("rune", "style/shadow", n,
-            "box shadow string not parsed into Rune shadow params yet".into()));
+            "box shadow not parseable into Rune shadow params".into()));
+    }
+    for (prop, val) in &s.extra {
+        out.push(Loss::new("rune", "style/extra", n,
+            format!("declaration {prop}: {val} carried verbatim, not applied by Rune surface yet")));
+    }
+    for variant in s.variants.keys() {
+        if variant != "hover" {
+            out.push(Loss::new("rune", "style/variant", n,
+                format!("variant layer '{variant}' emitted but not applied by Rune surface yet (hover background is)")));
+        }
+    }
+    if s.flex_wrap.as_deref().map(|v| v != "nowrap").unwrap_or(false) {
+        out.push(Loss::new("rune", "layout/flex-wrap", n,
+            "flex-wrap emitted; Rune wrap mapping not verified at pin".into()));
+    }
+    if s.transform.is_some() {
+        out.push(Loss::new("rune", "style/transform", n,
+            "transform emitted; Rune transform mapping pending".into()));
+    }
+    if s.background_image.is_some() {
+        out.push(Loss::new("rune", "style/background-image", n,
+            "background-image/gradient emitted; Rune gradient mapping pending".into()));
     }
     if matches!(s.width, Some(Length::Percent(p)) if p < 100.0)
         || matches!(s.height, Some(Length::Percent(p)) if p < 100.0)
