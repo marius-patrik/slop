@@ -82,5 +82,27 @@ describe("workflow 1 conversion", () => {
       cwd: out, encoding: "utf8", timeout: 300_000,
     });
     expect(check).toBeDefined();
+    // Execute the generated Rust: typed wrappers + registry dispatch.
+    mkdirSync(join(out, "examples"), { recursive: true });
+    writeFileSync(join(out, "examples", "smoke.rs"), `
+use converted_app::__slop::registry::registry;
+use converted_app::__slop::rt::Value;
+fn main() {
+    assert_eq!(converted_app::src::util::math::add_typed(2.0, 3.0), 5.0);
+    assert_eq!(converted_app::src::greeter::greet_typed("patrik".into(), 2.0),
+        "hello patrik, hello patrik");
+    assert_eq!(converted_app::src::greeter::total_typed(vec![1.0, 2.0, 3.0]), 12.0);
+    assert_eq!(converted_app::src::greeter::makeBox_typed(21.0), 42.0);
+    let reg = registry();
+    let greet = reg.iter().find(|e| e.id == "src/greeter.ts#greet").unwrap();
+    let out = (greet.call)(&[Value::str("x"), Value::Num(1.0)]);
+    assert_eq!(out.to_string_js(), "hello x");
+    println!("smoke ok: {} registry entries", reg.len());
+}
+`);
+    const run = execSync(`${CARGO} run --offline --example smoke`, {
+      cwd: out, encoding: "utf8", timeout: 300_000,
+    });
+    expect(run).toContain("smoke ok");
   }, 320_000);
 });
