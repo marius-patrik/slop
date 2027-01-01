@@ -1951,6 +1951,10 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
             Some(Value::Str("DockFlow host-binding".into())),
         ("navigator", "platform") =>
             Some(Value::Str(platform_name().into())),
+        ("navigator", "onLine") => Some(Value::Bool(true)),
+        ("navigator", "language") => Some(Value::str("en")),
+        ("navigator", "languages") =>
+            Some(Value::array(vec![Value::str("en")])),
         ("localStorage", "getItem") => f(|a| {
             storage_object("local").get("getItem").call(a) }),
         ("localStorage", "setItem") => f(|a| {

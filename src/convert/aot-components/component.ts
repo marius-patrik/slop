@@ -678,7 +678,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         return `{ let mut __n = Node::new(Kind::${hostKind}); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           (embedKind ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(embedKind)})); ` : "") +
-          `__n.children = ${childrenCode}; ${spreadCode}` +
+          `__n.children = ${childrenCode}; ` +
+          (openCode
+            ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
+              `{ ${spreadCode} } `
+            : spreadCode) +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
