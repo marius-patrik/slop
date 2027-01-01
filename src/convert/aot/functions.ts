@@ -375,8 +375,12 @@ function emitLibTree(emitFiles: string[]): string {
         lines.push(`${pad}#[path = "${[...rel, name].join("/")}.rs"] pub mod ${id};`);
       } else if (child.leaf) {
         lines.push(`${pad}#[path = "${[...rel, name].join("/")}.rs"] pub mod ${id};`);
-        lines.push(`${pad}pub mod ${id}_children {`);
-        lines.push(build(child, ["..", ...rel, name], depth + 1));
+        // #[path] on the inline module sets its directory to the real
+        // <name>/ dir; "../<name>/..." would need a literal
+        // <name>_children/ directory on disk to resolve through.
+        lines.push(`${pad}#[path = "${[...rel, name].join("/")}" ] ` +
+          `pub mod ${id}_children {`);
+        lines.push(build(child, [], depth + 1));
         lines.push(`${pad}}`);
       } else {
         lines.push(`${pad}pub mod ${id} {`);
