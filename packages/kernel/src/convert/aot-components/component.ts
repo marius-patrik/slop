@@ -523,7 +523,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // Fragment: children render in place; attrs/handlers have no node.
       const fragChildren = e.children.map((ch) => ch.k === "jsxText"
         ? `Node::text(${rustStr(ch.text)})`
-        : `(${emitExpr(ch, c)}).to_node()`);
+        : `(${emitExpr(ch, c)}).to_node_shallow()`);
       return `{ let mut __n = Node::new(Kind::Fragment); ` +
         `__n.children = vec![${fragChildren.join(", ")}]; ` +
         `${styleCode(e, c, "__n", remBasePx)} __n }`;
@@ -665,7 +665,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           .map((n) => `let ${n} = ${n}.clone(); `).join("");
         return wrap(`{ let __props = ${propsCode}; ` +
           `let __key_str: Option<String> = ${keyCode}; ${styleClones}` +
-          `__rt_lazy_element(Box::new(move || { ` +
+          `__rt_lazy_element(${rustStr(tag)}, Box::new(move || { ` +
           `let (__key, __existing) = ` +
           `crate::child_entry(${rustStr(resolved.id)}, __key_str.clone()); ` +
           `let mut __child = crate::components::${modulePath(resolved.module)}::` +
@@ -698,7 +698,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             `__ctx.set("_currentValue", ${valueCode}); ` +
             `let __children: Vec<Node> = ${childVec()}.into_iter()` +
             `.map(__rt_materialize).collect(); ` +
-            `__ctx.set("_currentValue", __prev); ` +
+            // Lazy surface elements inserted outside this subtree's
+            // synchronous materialization (declarative surfaces) still
+            // belong to this provider in the element tree: keep the
+            // value ambient when there was no outer provider to restore.
+            `if !matches!(__prev, Value::Null | Value::Undefined) { ` +
+            `__ctx.set("_currentValue", __prev); } ` +
             `let mut __n = Node::new(Kind::Fragment); ` +
             `__n.attrs.insert("component".to_string(), ` +
             `serde_json::json!(${rustStr(tag)})); ` +
@@ -963,63 +968,40 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
       }
-      if (classified === "dynamic") {
-        // Dynamic component value: dispatch at render by value shape
-        // (string host tag / callable / element / icon spec), props
-        // as Values (handlers and children included), style merged
-        // onto the result root like a resolved child.
-        const tagExpr: Expr = tag.split(".").slice(1).reduce<Expr>(
-          (object, name) => ({ k: "member", object, name }),
-          { k: "name", name: tag.split(".")[0]! });
-        const tagValueExpr = tag.includes(".")
-          ? tagExpr : { k: "name", name: tag } as Expr;
-        const propsCode = `{ let __props = Value::obj(vec![]); ` +
-          spreadProps.map((sp) =>
-            `if let Value::Object(__m) = &(${sp}) { for (__k, __v) in ` +
-            `__m.lock().unwrap().iter() { __props.set_member(__k, __v.clone()); } } `).join("") +
-          propPairs.map((pp) => {
-            const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
-            return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
-          }).join("") +
-          `__props.set_member("children", Value::arr(${childValueVec})); __props }`;
-        return wrap(`{ let mut __n = __rt_render_dynamic_component(` +
-          `&(${emitExpr(tagValueExpr, c)}), ${propsCode}, ${rustStr(tag)}); ` +
-          (keyExpr ? `__n.key = Some((${keyExpr}).to_js_string()); ` : "") +
-          (handlerList.length
-            ? `if __n.handlers.is_empty() { __n.handlers = vec![${handlerList.join(", ")}]; } `
-            : "") +
-          `${styleCode(e, c, "__n", remBasePx)} __n }`);
-      }
-      if (classified === "provider") {
-        // Factory context provider: children render in place, props
-        // (value/client/...) preserved in attrs for the surface.
-        return wrap(`{ let mut __n = Node::new(Kind::Fragment); ` +
-          `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-          `__n.children = ${childVec()}; ${spreadCode}` +
-          attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
-          (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-          ` ${styleCode(e, c, "__n", remBasePx)} __n }`);
-      }
-      c.loss("T1", "wf2/child-component-not-emitted",
-        knownComponents instanceof Set
-          ? `<${tag}> not in emitted component set; embed spec node with props in attrs`
-          : knownComponents.reason(mod, tag) +
-            `; embed spec node with props in attrs`);
-      const kind = imp?.source.startsWith("@base-ui/")
-          && /button/i.test(tag) ? "Button"
-        : imp && !imp.resolved ? "Embed" : "Custom";
-      return `{ let mut __n = Node::new(Kind::${kind}); ` +
-        `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-        `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-        (imp && !imp.resolved
-          ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(imp.source)})); ` +
-            `__n.attrs.insert("package".to_string(), serde_json::json!(${rustStr(imp.source)})); ` +
-            `__n.attrs.insert("member".to_string(), serde_json::json!(${rustStr(imp.imported)})); `
-          : "") +
-        `__n.children = ${childVec()}; ${spreadCode}` +
-        attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
-        (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-        ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
+      // Dynamic / host / factory component value: materialize by
+      // calling the tag value with props (rt::jsx + jsx_to_node is
+      // the one mechanism: function components call through, string
+      // tags are host elements, host providers render children,
+      // embeds fire their lifecycle). A component that is neither
+      // emitted nor a callable value keeps its named loss and
+      // renders empty rather than a placeholder box.
+      if (classified !== "dynamic"
+          && (!imp || imp.source.startsWith(".")
+            || imp.source.startsWith("@/")))
+        c.loss("T1", "wf2/child-component-not-emitted",
+          knownComponents instanceof Set
+            ? `<${tag}> not in emitted component set; called as a component value if callable`
+            : knownComponents.reason(mod, tag) +
+              `; called as a component value if callable`);
+      const tagParts = tag.split(".");
+      let tagExpr: Expr = { k: "name", name: tagParts[0]! };
+      for (const part of tagParts.slice(1))
+        tagExpr = { k: "member", object: tagExpr, name: part };
+      const dynProps = `{ let __props = Value::obj(vec![]); ` +
+        spreadProps.map((sp) =>
+          `if let Value::Object(__m) = &(${sp}) { for (__k, __v) in ` +
+          `__m.lock().unwrap().iter() { __props.set_member(__k, __v.clone()); } } `).join("") +
+        propPairs.map((pp) => {
+          const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
+          return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
+        }).join("") + `__props }`;
+      return wrap(`{ let mut __n = crate::support::jsx(` +
+        `${emitExpr(tagExpr, c)}, ${dynProps}, ` +
+        `Value::arr(${childValueVec()})).to_node_shallow(); ` +
+        `if !__n.attrs.contains_key("component") { ` +
+        `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); } ` +
+        (handlerList.length ? `__n.handlers = vec![${handlerList.join(", ")}]; ` : "") +
+        `${styleCode(e, c, "__n", remBasePx)} __n }`);
     }
 
     const decls = e.style?.decls ?? [];

@@ -66,7 +66,9 @@ describe("wf2 component emission", () => {
           <Widget title={title} /></div>;
       }`, "Panel");
     expect(out.code).toContain("Kind::Icon");
-    expect(out.code).toContain("Kind::Custom");
+    // Unresolved child materializes by calling its component value
+    // (no Custom placeholder); the loss stays named.
+    expect(out.code).toContain("support::jsx");
     expect(out.losses.some((l) => l.construct ===
       "wf2/child-component-not-emitted")).toBe(true);
   });

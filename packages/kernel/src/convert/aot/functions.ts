@@ -382,6 +382,28 @@ export async function convertFunctions(
       }
       if (stars.length) env.starReexports = stars;
     }
+    env.dynamicImport = (spec: string): string | null => {
+      const target = resolver(spec, file);
+      if (!target.resolved || !emitSet.has(target.resolved)) return null;
+      const pairs: string[] = [];
+      for (const name of infos.get(target.resolved)?.exports.keys() ?? []) {
+        if (name.startsWith("*:")) continue;
+        const r = resolveExport(target.resolved, name);
+        if (!r || r.host || !emitSet.has(r.moduleId)) continue;
+        // Type-only exports are erased: no Rust item at origin.
+        const origin = infos.get(r.moduleId);
+        if (origin && !origin.declKinds.has(r.local)
+            && origin.typeNames.has(r.local)) continue;
+        const member = sanitizeIdent(r.local === "default" ? "__default" : r.local);
+        const path = rustPath(r.moduleId, file);
+        const val = r.kind === "fn" || r.kind === "class"
+          ? `Value::func(|__a: &[Value]| ${path}::${member}(__a))`
+          : r.kind === "mutex" ? `rt::__rt_mutex_get(&${path}::${member})`
+          : `(*${path}::${member}).clone()`;
+        pairs.push(`(${JSON.stringify(name)}.to_string(), ${val})`);
+      }
+      return `Value::promise(Value::object(vec![${pairs.join(", ")}]))`;
+    };
     const { code, typed, interfaces, init } = emitModule(env, mod, info);
     if (init) hasInit.add(file);
     typedWrappers += typed; interfacesEmitted += interfaces;
@@ -476,7 +498,10 @@ export async function convertFunctions(
         return `pub fn ${id}(args: &[Value]) -> Value { ` +
           `${rt}::host_call(${rustStr(source)}, ` +
           `${rustStr(sym)}, args) }`;
-      return `pub fn ${id}(_args: &[Value]) -> Value { panic!("host binding not provided: ${source} :: ${sym}") }`;
+      // Unprovided: named loss at conversion, HOST_LOG at runtime,
+      // Undefined value — never a panic that kills the whole app.
+      return `pub fn ${id}(args: &[Value]) -> Value { ` +
+        `${rt}::host_call(${rustStr(source)}, ${rustStr(sym)}, args) }`;
     }).join("\n");
     writeFileSync(join(hostDir, modName + ".rs"),
       `// @generated host bindings for '${source}' — provided symbols call\n` +
