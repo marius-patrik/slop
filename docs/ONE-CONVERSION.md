@@ -98,3 +98,28 @@ Ratatui TUI must be as close to the React UI as terminal cells allow: same
 structure, proportions, colours (truecolor), borders, focus order and
 keyboard behaviour; quantisation and dropped effects (shadow/blur/motion)
 are named per-surface losses.
+
+## Layout (Patrik, 2027-01-01 17:30 CET)
+Converted `.rs` functions replace `.ts` in place: `foo.ts` becomes
+`foo.rs` in the same directory, `.tsx` components stay unchanged beside
+their emitted `.rs`, one tree. Generated support (crate facades, bin
+crates, registry, host bindings, init tables) lives only under
+`__slop/` at the converted tree root; the root `Cargo.toml` is the
+converted app manifest (`lib` at `__slop/lib.rs`). Bin crates under
+`__slop/crates/` declare in-place modules flat with `#[path]` and
+re-export them at their canonical `crate::<path>`, so module paths are
+unchanged by partitioning. The one exception is a stem collision
+(`foo.ts` + `foo.tsx` in one directory cannot both be `foo.rs`): the
+later module is emitted as `<stem>.<ext>.rs` beside it and named as an
+`aot/inplace-collision` loss.
+
+## Status (2027-01-01, integration round 4, on main)
+One command converts whole DockFlow read-only: 17,361 files, 3,238
+components, 3,297 procedures, 9,592 named losses (T1 9,552 / T2 40),
+deterministic re-run byte-identical. All 35 function bins + root facade
+cargo-check clean. Whole components crate OOMs rustc in the 6 GB VM
+(chunk evidence only). Identical-to-React not yet proven: PanelLoading
+pixel diff 95.50% exact / 97.65% within 8/255 (rest React vs hover
+Rune, pre-type-scale-fix); same-state diff still owed. Remaining top
+losses: style-value, dynamic-class, host-import (drizzle execution,
+sharp, motion playback, embeds), host-binding, wf2 async suspension.
