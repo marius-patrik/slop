@@ -497,25 +497,23 @@ impl Value {
             _ => serde_json::Value::String(self.to_string_js()),
         }
     }
+    /// Insertion into a rendered tree: lazy elements render now,
+    /// under whatever context providers are active.
     pub fn to_node(&self) -> Node {
+        __rt_materialize(self.to_node_shallow())
+    }
+    /// Node without rendering lazy elements (placeholders kept).
+    /// JSX children construction uses this so elements created in a
+    /// parent's props do not render before providers above them.
+    pub fn to_node_shallow(&self) -> Node {
         match self {
-            Value::Node(n) => {
-                // Lazy React element: render now, at insertion, so
-                // context providers above have set their values.
-                if let Some(id) = n.attrs.get("__lazy")
-                    .and_then(|v| v.as_u64()) {
-                    if let Some(f) = take_lazy_element(id) {
-                        return f();
-                    }
-                }
-                (**n).clone()
-            }
+            Value::Node(n) => (**n).clone(),
             Value::Null | Value::Undefined | Value::Bool(_) =>
                 Node::new(Kind::Fragment),
             Value::Array(a) => {
                 let mut frag = Node::new(Kind::Fragment);
                 frag.children = a.lock().unwrap().clone().iter()
-                    .map(|v| v.to_node()).collect();
+                    .map(|v| v.to_node_shallow()).collect();
                 frag
             }
             Value::Str(s) => Node::text(s.clone()),
@@ -2353,6 +2351,16 @@ pub fn __rt_lazy_element(f: Box<dyn FnOnce() -> Node>) -> Node {
     LAZY_ELEMENTS.with(|m| m.borrow_mut().insert(id, f));
     let mut n = Node::new(Kind::Custom);
     n.attrs.insert("__lazy".to_string(), serde_json::json!(id));
+    n
+}
+/// Render every lazy element in a tree (depth-first, in order).
+pub fn __rt_materialize(mut n: Node) -> Node {
+    if let Some(id) = n.attrs.get("__lazy").and_then(|v| v.as_u64()) {
+        if let Some(f) = take_lazy_element(id) {
+            return __rt_materialize(f());
+        }
+    }
+    n.children = n.children.into_iter().map(__rt_materialize).collect();
     n
 }
 fn take_lazy_element(id: u64) -> Option<Box<dyn FnOnce() -> Node>> {
@@ -5462,6 +5470,10 @@ fn react_call(rest: &str, args: &[Value]) -> Value {
         "useContext" => {
             let ctx = harg(args, 0);
             let v = ctx.get("_currentValue");
+            if std::env::var_os("SLOP_TRACE_CONTEXT").is_some() {
+                eprintln!("useContext current={} default={}",
+                    v.type_of(), ctx.get("__default").type_of());
+            }
             if v.is_nullish() { ctx.get("__default") } else { v }
         }
         "useTransition" => Value::array(vec![Value::Bool(false),

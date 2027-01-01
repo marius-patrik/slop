@@ -32,13 +32,13 @@ fn main() {
     let rendered = std::panic::catch_unwind(|| {
         let mut app = App::new(Value::obj(vec![]));
         eprintln!("stage: first render");
-        let tree = app.render();
+        let tree = __rt_materialize(app.render());
         eprintln!("stage: effects");
         app.run_effects();
         eprintln!("stage: second render");
         // Effects may set state (session/layout); render once more so
         // the snapshot is the settled shell, not first paint.
-        app.render()
+        __rt_materialize(app.render())
     });
     let tree = match rendered {
         Ok(t) => t,
@@ -84,9 +84,9 @@ impl Dispatch for State {
 fn view(s: &State, _: &mut Cx<State>) -> El { to_el::<State>(&s.tree) }
 fn init() -> State {
     let mut app = App::new(Value::obj(vec![]));
-    let _ = app.render();
+    let _ = __rt_materialize(app.render());
     app.run_effects();
-    State { tree: app.render() }
+    State { tree: __rt_materialize(app.render()) }
 }
 fn main() {
     let tree = init().tree;

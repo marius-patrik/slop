@@ -478,7 +478,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     }
     const children = e.children.map((ch) => ch.k === "jsxText"
       ? `Node::text(${rustStr(ch.text)})`
-      : `(${emitExpr(ch, c)}).to_node()`);
+      : `(${emitExpr(ch, c)}).to_node_shallow()`);
     const childVec = `vec![${children.join(", ")}]`;
     // Children as unevaluated Values for component props: lazy
     // elements stay unrendered until the child inserts them.
@@ -492,7 +492,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `if let Value::Object(__m) = &(${sp}) { ` +
       `for (__k, __v) in __m.lock().unwrap().iter() { ` +
       `if __k == "children" { if __n.children.is_empty() { ` +
-      `__n.children = __v.to_node().children; } } ` +
+      `__n.children = __v.to_node_shallow().children; } } ` +
       `else if __k != "className" && __k != "style" { ` +
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
@@ -577,8 +577,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           const ctxCode = emitExpr({ k: "name", name: base }, c);
           return wrap(`{ let __ctx = ${ctxCode}; ` +
             `let __prev = __ctx.get("_currentValue"); ` +
+            `if std::env::var_os("SLOP_TRACE_CONTEXT").is_some() { ` +
+            `eprintln!("provider ${tag} set"); } ` +
             `__ctx.set("_currentValue", ${valueCode}); ` +
-            `let __children = ${childVec}; ` +
+            `let __children: Vec<Node> = ${childVec}.into_iter()` +
+            `.map(__rt_materialize).collect(); ` +
             `__ctx.set("_currentValue", __prev); ` +
             `let mut __n = Node::new(Kind::Fragment); ` +
             `__n.attrs.insert("component".to_string(), ` +
