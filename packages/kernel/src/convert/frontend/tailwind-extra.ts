@@ -261,6 +261,24 @@ const STATIC: Record<string, StyleDecl[]> = {
   "decoration-current": [{ property: "text-decoration-color", value: "currentColor" }],
   "decoration-transparent": [{ property: "text-decoration-color", value: "transparent" }],
   "caption-bottom": [{ property: "caption-side", value: "bottom" }],
+  "overflow-x-auto": [{ property: "overflow-x", value: "auto" }],
+  "overflow-y-auto": [{ property: "overflow-y", value: "auto" }],
+  "overflow-x-hidden": [{ property: "overflow-x", value: "hidden" }],
+  "overflow-y-hidden": [{ property: "overflow-y", value: "hidden" }],
+  "overflow-x-scroll": [{ property: "overflow-x", value: "scroll" }],
+  "overflow-y-scroll": [{ property: "overflow-y", value: "scroll" }],
+  "overflow-x-visible": [{ property: "overflow-x", value: "visible" }],
+  "overflow-y-visible": [{ property: "overflow-y", value: "visible" }],
+  "object-fill": [{ property: "object-fit", value: "fill" }],
+  "object-scale-down": [{ property: "object-fit", value: "scale-down" }],
+  "contrast-more": [{ property: "--marker", value: "contrast-more" }],
+  "contrast-less": [{ property: "--marker", value: "contrast-less" }],
+  "no-scrollbar": [{ property: "scrollbar-width", value: "none" }],
+  codicon: [{ property: "--marker", value: "codicon" }],
+  "flex-col": [{ property: "flex-direction", value: "column" }],
+  "flex-row": [{ property: "flex-direction", value: "row" }],
+  "flex-col-reverse": [{ property: "flex-direction", value: "column-reverse" }],
+  "flex-row-reverse": [{ property: "flex-direction", value: "row-reverse" }],
   "flex-wrap-reverse": [{ property: "flex-wrap", value: "wrap-reverse" }],
   "flex-nowrap": [{ property: "flex-wrap", value: "nowrap" }],
   "snap-none": [{ property: "scroll-snap-type", value: "none" }],
@@ -393,6 +411,12 @@ const SPACING_PROPS: Record<string, string[]> = {
   "scroll-pt": ["scroll-padding-top"], "scroll-pb": ["scroll-padding-bottom"],
   scroll: ["scroll-margin"], "scroll-m": ["scroll-margin"],
   "scroll-p": ["scroll-padding"],
+  "scroll-mx": ["scroll-margin-inline"], "scroll-my": ["scroll-margin-block"],
+  "scroll-px": ["scroll-padding-inline"], "scroll-py": ["scroll-padding-block"],
+  "scroll-ms": ["scroll-margin-inline-start"],
+  "scroll-me": ["scroll-margin-inline-end"],
+  "scroll-ps": ["scroll-padding-inline-start"],
+  "scroll-pe": ["scroll-padding-inline-end"],
 };
 
 const ARBITRARY_PROPS: Record<string, string> = {
@@ -952,6 +976,25 @@ export function extraClass(clsIn: string): StyleDecl[] | undefined {
             "2xl": "8px" }[m[2]!]! }]);
   if ((m = body.match(/^mask-(none|t|b|l|r|x|y|radial|circle|ellipse)(?:-.*)?$/)))
     return done([{ property: "mask-image", value: `var(--mask-${body.slice(5)})` }]);
+  if ((m = body.match(/^ring-(\d+)$/)))
+    return done([{ property: "--ring-width", value: `${m[1]}px` }]);
+  if ((m = body.match(/^tracking-(\d+(?:\.\d+)?)$/)))
+    return done([{ property: "letter-spacing",
+      value: m[1] === "0" ? "0" : `${m[1]}em` }]);
+  if (body === "content-[]")
+    return done([{ property: "content", value: '""' }]);
+  // text-<size>/<line-height>: text-sm/relaxed, text-base/7
+  if ((m = body.match(/^text-([a-z0-9-]+)\/([a-z]+|\d+(?:\.\d+)?)$/))) {
+    const size = resolveUtilityClass(`text-${m[1]}`);
+    if (size) {
+      const lh = /^\d/.test(m[2]!)
+        ? (SPACING[m[2]!] ?? `${Number(m[2]) * 0.25}rem`)
+        : { none: "1", tight: "1.25", snug: "1.375", normal: "1.5",
+            relaxed: "1.625", loose: "2" }[m[2]!] ?? `var(--leading-${m[2]})`;
+      return done([...size.filter((d) => d.property !== "line-height"),
+        { property: "line-height", value: lh }]);
+    }
+  }
   // Theme-namespace tokens (Tailwind v4 @theme): text-<token> is the
   // --text-* font-size namespace, animate-<name> is --animate-*,
   // shadow-<token> is --shadow-*, rounded-<token> is --radius-*,
@@ -997,6 +1040,15 @@ export function splitVariants(cls: string): { variants: string[]; base: string }
  *  and the runtime class table emitted as data for dynamic className:
  *  font-(--var) via extra, theme overrides, base subset, extra families. */
 export function resolveUtilityClass(base: string): StyleDecl[] | undefined {
-  return (/^font-\(--/.test(base) ? extraClass(base) : undefined)
+  const hit = (/^font-\(--/.test(base) ? extraClass(base) : undefined)
     ?? themeClass(base) ?? tailwindClass(base) ?? extraClass(base);
+  if (hit) return hit;
+  // Important modifier on a base-subset utility: !flex-col / flex-col!
+  const important = base.startsWith("!") || base.endsWith("!");
+  if (important) {
+    const inner = resolveUtilityClass(base.replace(/^!/, "").replace(/!$/, ""));
+    if (inner) return inner.map((d) => d.value.endsWith("!important")
+      ? d : { ...d, value: d.value + " !important" });
+  }
+  return undefined;
 }

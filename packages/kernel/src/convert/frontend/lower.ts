@@ -803,9 +803,14 @@ export function parseCss(text: string):
       decls: StyleDecl[]) => {
     if (!decls.length) return;
     const e = entryFor(name);
-    if (variant) e.variantDecls.push(
-      ...decls.map((d) => ({ variant, ...d })));
-    else e.decls.push(...decls);
+    for (const d of decls) {
+      if (variant) {
+        if (!e.variantDecls.some((x) => x.variant === variant
+            && x.property === d.property && x.value === d.value))
+          e.variantDecls.push({ variant, ...d });
+      } else if (!e.decls.some((x) => x.property === d.property
+          && x.value === d.value)) e.decls.push(d);
+    }
   };
   const parseDecl = (part: string, decls: StyleDecl[]) => {
     const t = part.trim();
@@ -886,6 +891,8 @@ export function parseCss(text: string):
         ? rawSel0.slice(rawSel0.lastIndexOf("`") + 1).trim() : rawSel0;
       if (rawSel.length > 300 || /[<`$]|=>/.test(rawSel)) continue;
       if (/["'=]/.test(rawSel.replace(/\[[^\]]*\]/g, ""))) continue;
+      if (/\b(function|return|const|let|var|import|export)\b/
+          .test(rawSel.replace(/\[[^\]]*\]/g, ""))) continue;
       const sel = rawSel.replace(/\s+/g, " ");
       const simple = sel.match(
         /^\.([A-Za-z_][\w-]*)(?:::?([a-z-]+)(?:\([^)]*\))?)?$/);
@@ -893,9 +900,16 @@ export function parseCss(text: string):
         const variant = [atVariant, simple[2]].filter(Boolean).join(":");
         addDecls(simple[1]!, variant || null, decls);
       } else {
-        for (const cls of subjectClasses(sel))
+        const subjects = subjectClasses(sel);
+        for (const cls of subjects)
           addDecls(cls, [atVariant, `selector:${sel}`]
             .filter(Boolean).join(":"), decls);
+        // Anchor classes (.row:hover .meta): known selector anchors
+        // with no declarations of their own.
+        for (const m of sel.matchAll(/\.([A-Za-z_][\w-]*)/g))
+          if (!subjects.includes(m[1]!) && !classes[m[1]!])
+            addDecls(m[1]!, null,
+              [{ property: "--marker", value: m[1]! }]);
       }
       for (const [nsel, nbody] of nested) {
         if (nsel.startsWith("@")) { applyAt(nsel, nbody, sel); continue; }
@@ -958,6 +972,22 @@ export function parseCss(text: string):
     }
   };
   parseRules(clean, null);
+  // Embedded CSS in TS/TSX: brace matching over JS can desync
+  // (braces in strings/regexes), so also scan innermost rules
+  // anywhere in the text. Dedupe in addDecls makes this idempotent
+  // for plain CSS files.
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let rm: RegExpExecArray | null;
+  while ((rm = ruleRe.exec(clean))) {
+    const prelude = rm[1]!.split(/[;`]/).pop()!.trim();
+    if (!prelude || prelude.startsWith("@")) continue;
+    // Selector must start like one (class/id/attribute/pseudo/
+    // element), not JS code that happens to precede a block.
+    if (!/^[.#[:*a-zA-Z]/.test(prelude)) continue;
+    if (/[<]|=>|\bfunction\b|\breturn\b|\bconst\b/.test(prelude))
+      continue;
+    applyRule(prelude, rm[2]!, null);
+  }
   return { classes, vars };
 }
 
