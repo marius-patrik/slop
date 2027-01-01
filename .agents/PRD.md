@@ -410,8 +410,8 @@ components dispatch, motion props evaluate at render, literal dynamic
 import resolves to the module namespace. Whole one-command conversion
 on desktop (12 cores; VM OOMs) over a DockFlow snapshot
 (ea9ebfe3e): 17,515 files, 3,478 components, 3,299 procedures,
-**2,513 total losses** (trajectory 9,592 -> 3,060 -> 2,513), second
-run byte-identical bundle sha 6496f32c. Top remaining: wf2/icon-paths
+**2,419 total losses** (trajectory 9,592 -> 3,060 -> 2,513 -> 2,419 after shell-iter2 merge), second
+run byte-identical bundle sha bb5d58fc. Top remaining: wf2/icon-paths
 555, wf2/custom-hook-host 226, convert/host-import 195,
 dynamic-import 147 (counted in both convert and aot stages),
 host-component-semantics 141, top-level-destructure 132,

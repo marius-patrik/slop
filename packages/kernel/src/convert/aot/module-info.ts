@@ -12,6 +12,8 @@ export type ModuleInfo = {
   /** type-only declaration names (interface/alias): erased, no Rust item */
   typeNames: Set<string>;
   imports: Module["imports"];
+  /** literal dynamic import() specifiers (crate-graph edges) */
+  dynamicImports: string[];
   functions: { name: string; params: Param[]; retTy?: string; exported: boolean }[];
 };
 
@@ -77,9 +79,25 @@ export function moduleInfoOf(mod: Module): ModuleInfo {
       }
     }
   }
+  const dynamicImports = new Set<string>();
+  const walk = (v: unknown): void => {
+    if (!v || typeof v !== "object") return;
+    const o = v as { k?: string; source?: { k?: string; value?: unknown;
+      parts?: unknown[] } };
+    if (o.k === "import" && o.source) {
+      if (o.source.k === "lit" && typeof o.source.value === "string")
+        dynamicImports.add(o.source.value);
+      else if (o.source.k === "template"
+          && o.source.parts?.every((x) => typeof x === "string"))
+        dynamicImports.add((o.source.parts as string[]).join(""));
+    }
+    for (const x of Object.values(v)) walk(x);
+  };
+  walk(mod.body);
   return { id: mod.id, exports, declKinds,
     typeNames: new Set(mod.types.map((t) => t.name)),
-    imports: mod.imports, functions };
+    imports: mod.imports, dynamicImports: [...dynamicImports].sort(),
+    functions };
 }
 
 /** JSON-safe form for worker postMessage. */
@@ -90,6 +108,7 @@ export function serializeInfo(info: ModuleInfo) {
     declKinds: [...info.declKinds],
     typeNames: [...info.typeNames],
     imports: info.imports,
+    dynamicImports: info.dynamicImports,
     functions: info.functions,
   };
 }
@@ -100,6 +119,7 @@ export function deserializeInfo(raw: ReturnType<typeof serializeInfo>): ModuleIn
     declKinds: new Map(raw.declKinds),
     typeNames: new Set(raw.typeNames),
     imports: raw.imports,
+    dynamicImports: raw.dynamicImports ?? [],
     functions: raw.functions,
   };
 }

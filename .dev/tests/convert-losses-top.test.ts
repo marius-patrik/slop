@@ -204,8 +204,8 @@ describe("dynamic class/style + style-value resolution", () => {
   });
 
   test("rendered tree: runtime table + style object + inherited var", async () => {
-    const { emitCrate } = await import("../src/convert/aot-components/emit");
-    const { lowerModule } = await import("../src/convert/frontend/lower");
+    const { emitCrate } = await import("../../packages/kernel/src/convert/aot-components/emit");
+    const { lowerModule } = await import("../../packages/kernel/src/convert/frontend/lower");
     // The class literal a caller passes lives in the corpus, which is
     // what the runtime table is harvested from.
     const src = `
@@ -224,7 +224,7 @@ describe("dynamic class/style + style-value resolution", () => {
       outDir: out,
       crateName: "style-proof",
       remBasePx: 14,
-      surfaceNodePath: join(process.cwd(), "surfaces/crates/surface-node"),
+      surfaceNodePath: join(process.cwd(), "packages/surfaces/crates/surface-node"),
       mainRs: `
 use style_proof::components::card::Card;
 use style_proof::support::*;
@@ -397,7 +397,7 @@ describe("dynamic/host child components", () => {
     expect(constructs).not.toContain("wf2/dynamic-component");
     expect(constructs).not.toContain("wf2/child-component-not-emitted");
     const app = emitted.find((c) => c.name === "App")!;
-    expect(app.code).toContain("__rt_render_dynamic_component");
+    expect(app.code).toContain("crate::support::jsx");
     expect(app.code).toContain("Kind::Icon");
     // Select alias -> Base UI Root host semantics (behavioural).
     expect(losses.some((l) => l.construct

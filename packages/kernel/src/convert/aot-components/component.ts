@@ -975,7 +975,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // embeds fire their lifecycle). A component that is neither
       // emitted nor a callable value keeps its named loss and
       // renders empty rather than a placeholder box.
-      if (classified !== "dynamic"
+      if (classified === null
           && (!imp || imp.source.startsWith(".")
             || imp.source.startsWith("@/")))
         c.loss("T1", "wf2/child-component-not-emitted",
