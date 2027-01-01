@@ -80,12 +80,29 @@ export function spreadRest(): string {
 }
 export function logJoin(): string { return log.join(","); }
 `);
+    writeFileSync(join(app, "src", "inner.ts"), `
+export function useThing(x: number): number { return x * 2; }
+export const answer = 42;
+export default function hidden(): number { return 0; }
+`);
+    writeFileSync(join(app, "src", "barrel.ts"), `
+export * from "./inner";
+export const own = 1;
+`);
+    writeFileSync(join(app, "src", "usebarrel.ts"), `
+import { useThing, answer } from "./barrel";
+export function viaBarrel(): string {
+  return useThing(21) + ";" + answer;
+}
+`);
     const out = mkdtempSync(join(homedir(), "workspace/tmp-work/lt-out-"));
     const result = await convertFunctions(app, out);
     const constructs = new Map(result.lossesByConstruct
       .map((l) => [l.construct, l.occurrences]));
     expect(constructs.get("aot/try-flow") ?? 0).toBe(0);
     expect(constructs.get("aot/for-continue") ?? 0).toBe(0);
+    expect(constructs.get("aot/export-star") ?? 0).toBe(0);
+    expect(constructs.get("aot/hook-host") ?? 0).toBe(0);
 
     mkdirSync(join(out, "examples"), { recursive: true });
     writeFileSync(join(out, "examples", "smoke.rs"), `
@@ -101,6 +118,8 @@ fn main() {
         "0,f0,1,f1,f2,c3,f3,f4");
     assert_eq!(call(converted_app::src::flow::spreadRest, &[]),
         "1;20;3;4;0-1-2-3;6;undefined");
+    assert_eq!(call(converted_app::src::usebarrel::viaBarrel, &[]), "42;42");
+    assert_eq!(call(converted_app::src::barrel::useThing, &[Value::Num(3.0)]), "6");
     println!("losses-top smoke ok");
 }
 `);

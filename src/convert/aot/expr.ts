@@ -402,7 +402,8 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "hook": {
       // Hook in expression position (not intercepted as a declaration):
       // custom hook = ordinary function call through name resolution.
-      const r = ctx.hooks.resolveName?.(e.name, ctx);
+      const r = ctx.hooks.resolveName?.(e.name, ctx) ??
+        (ctx.env.has(e.name) ? `${rustIdent(e.name)}.clone()` : null);
       const callee = r ?? `host(${rustStr(e.name)})`;
       if (!r) ctx.loss("T1", "wf2/custom-hook-host",
         `custom hook ${e.name} resolved via host/wf1 binding`);

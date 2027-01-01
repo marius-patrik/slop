@@ -34,6 +34,10 @@ export type EmitEnv = {
   moduleNames: Map<string, ExportKind>;
   losses: Loss[];
   seenLoss: Set<string>;
+  /** export * from '<source>' resolved to origin items (driver-built) */
+  starReexports?: { source: string;
+    names: { exported: string; path: string; local: string }[];
+    ambiguous: string[] }[];
 };
 
 export function makeEnv(file: string): EmitEnv {
@@ -582,8 +586,21 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       if (direct) return `${direct}(${emitArgs(env, scope, e.args)})`;
       if (scope.locals.has(e.name))
         return `rt::call_value(&(${emitName(env, scope, e.name)}), ${emitArgs(env, scope, e.args)})`;
-      loss(env, "T1", "aot/hook-host",
-        `hook ${e.name} has no Rust function in scope; emitted as rt::hook host obligation`);
+      const imp = env.imports.get(e.name);
+      if (imp)
+        return `rt::call_value(&(${emitImportValue(env, imp)}), ${emitArgs(env, scope, e.args)})`;
+      const kind = env.moduleNames.get(e.name);
+      if (kind)
+        return `rt::call_value(&(${emitModuleValue(e.name, kind)}), ${emitArgs(env, scope, e.args)})`;
+      const REACT_HOOKS = new Set(["useState", "useReducer", "useRef",
+        "useMemo", "useCallback", "useId", "useSyncExternalStore",
+        "useContext", "useTransition", "useEffect", "useLayoutEffect",
+        "useInsertionEffect", "useDeferredValue", "useEffectEvent",
+        "useImperativeHandle", "useOptimistic", "useActionState",
+        "useDebugValue"]);
+      if (!REACT_HOOKS.has(e.name))
+        loss(env, "T1", "aot/hook-host",
+          `hook ${e.name} has no Rust function in scope; emitted as rt::hook host obligation`);
       return `rt::hook(${rustStr(e.name)}, ${emitArgs(env, scope, e.args)})`;
     }
     case "call": {

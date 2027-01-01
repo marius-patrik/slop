@@ -360,8 +360,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       default: {
         // Custom hook: ordinary call through wf1/host resolution.
         stateInits[slot] = { kind: "none" };
-        const callee = resolveName(hook.name, c) ?? `host(${rustStr(hook.name)})`;
-        if (!imports.has(hook.name))
+        const callee = resolveName(hook.name, c) ??
+          (localFns.has(hook.name) && c.env.has(hook.name)
+            ? `${rustIdent(hook.name)}.clone()` : null) ??
+          `host(${rustStr(hook.name)})`;
+        if (!imports.has(hook.name) && !localFns.has(hook.name))
           c.loss("T1", "wf2/custom-hook-host",
             `custom hook ${hook.name} resolved via host/wf1 binding`);
         const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
