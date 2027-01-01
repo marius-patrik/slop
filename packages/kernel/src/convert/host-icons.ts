@@ -114,11 +114,56 @@ function hugeIcons(appPath: string): Map<string, IconData> {
   return out;
 }
 
+function lucideAnimatedIcons(appPath: string): Map<string, IconData> {
+  const key = `lucide-animated:${appPath}`;
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const out = new Map<string, IconData>();
+  const bundle = join(appPath, "node_modules", "lucide-animated",
+    "dist", "index.js");
+  if (existsSync(bundle)) {
+    const text = readFileSync(bundle, "utf8");
+    // One section per icon: // src/icons/X.tsx ... var XIcon = ...
+    // Geometry is motion.path/circle/... jsx calls with literal attrs;
+    // the first *_VARIANTS object is the hover animation spec.
+    for (const section of text.split(/\/\/ src\/icons\//).slice(1)) {
+      const nameMatch = section.match(/^(\w+)\.tsx/);
+      if (!nameMatch) continue;
+      const symbol = `${nameMatch[1]}Icon`;
+      const node: IconNode = [];
+      const tagRe = /(?:motion\w*\.(path|circle|rect|line|polyline|polygon|ellipse)|jsx\w*\(\s*"(path|circle|rect|line|polyline|polygon|ellipse)")\s*,\s*\{([^}]*)\}/g;
+      for (const m of section.matchAll(tagRe)) {
+        const tag = m[1] ?? m[2]!;
+        const attrs: Record<string, string> = {};
+        for (const a of m[3]!.matchAll(
+            /(\w+):\s*(?:"([^"]*)"|'([^']*)'|(-?[\d.]+))/g)) {
+          if (["animate", "variants", "transition", "initial"]
+            .includes(a[1]!)) continue;
+          attrs[a[1]!] = a[2] ?? a[3] ?? a[4]!;
+        }
+        if (Object.keys(attrs).length) node.push([tag, attrs]);
+      }
+      if (!node.length) continue;
+      const variants = section.match(
+        /var \w*VARIANTS\w* = (\{[\s\S]*?\n\});/);
+      if (variants) {
+        node.push(["animate", {
+          variants: variants[1]!.replace(/\s+/g, " "),
+        }]);
+      }
+      out.set(symbol, { name: nameMatch[1]!, viewBox: "0 0 24 24", node });
+    }
+  }
+  cache.set(key, out);
+  return out;
+}
+
 /** All icons for a package found in the app's node_modules (may be empty). */
 export function extractIcons(appPath: string, source: string):
     Map<string, IconData> {
   if (source === "lucide-react") return lucideIcons(appPath);
   if (source === "@hugeicons/core-free-icons") return hugeIcons(appPath);
+  if (source === "lucide-animated") return lucideAnimatedIcons(appPath);
   return new Map();
 }
 

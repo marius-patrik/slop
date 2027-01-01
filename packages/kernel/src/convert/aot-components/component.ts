@@ -590,6 +590,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
       const imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
       if (imp?.source === "lucide-react"
+        || imp?.source === "lucide-animated"
         || imp?.source === "@hugeicons/core-free-icons") {
         const symbol = imp.imported === "default" ? tag : imp.imported;
         return wrap(`{ let mut __n = Node::new(Kind::Icon); ` +

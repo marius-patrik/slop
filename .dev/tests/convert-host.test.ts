@@ -48,16 +48,42 @@ describe("host registry", () => {
     expect(hostImportLossMessage("zod", [{ imported: "z" }])).toBeNull();
     expect(hostImportLossMessage("node:path",
       [{ imported: "default" }, { imported: "join" }])).toBeNull();
-    const partial = hostImportLossMessage("node:fs",
-      [{ imported: "readFileSync" }, { imported: "createReadStream" }]);
-    expect(partial).toContain("createReadStream");
-    expect(partial).not.toContain("readFileSync");
-    expect(hostImportLossMessage("sharp", [{ imported: "default" }]))
-      .toContain("sharp");
-    const drizzle = hostImportLossMessage("drizzle-orm",
-      [{ imported: "eq" }]);
-    expect(drizzle).toContain("partial");
-    expect(drizzle).toContain("Postgres");
+    expect(hostImportLossMessage("node:fs",
+      [{ imported: "readFileSync" }, { imported: "createReadStream" },
+        { imported: "watch" }, { imported: "openSync" }])).toBeNull();
+    // sharp: pipeline implemented, libvips formats remain named.
+    const sharp = hostImportLossMessage("sharp",
+      [{ imported: "default" }]);
+    expect(sharp).toContain("partial");
+    expect(sharp).toContain("libvips");
+    // drizzle builders generate real SQL/DDL: provided. Execution
+    // entry points name the Postgres wire-protocol remainder.
+    expect(hostImportLossMessage("drizzle-orm",
+      [{ imported: "eq" }, { imported: "sql" }])).toBeNull();
+    expect(hostImportLossMessage("drizzle-orm/pg-core",
+      [{ imported: "pgTable" }, { imported: "text" }])).toBeNull();
+    const pg = hostImportLossMessage("pg", [{ imported: "Pool" }]);
+    expect(pg).toContain("partial");
+    expect(pg).toContain("wire");
+    expect(hostImportLossMessage("motion/react",
+      [{ imported: "motion" }, { imported: "animate" },
+        { imported: "useSpring" }])).toBeNull();
+    expect(hostImportLossMessage("lucide-animated",
+      [{ imported: "SearchIcon" }])).toBeNull();
+    expect(hostImportLossMessage("@tiptap/react",
+      [{ imported: "useEditor" }, { imported: "EditorContent" }]))
+      .toBeNull();
+    expect(hostImportLossMessage("@monaco-editor/react",
+      [{ imported: "default" }])).toBeNull();
+    expect(hostImportLossMessage("@xyflow/react",
+      [{ imported: "ReactFlow" }])).toBeNull();
+    expect(hostImportLossMessage("three", [{ imported: "*" }])).toBeNull();
+    expect(hostImportLossMessage("pdf-lib",
+      [{ imported: "PDFDocument" }])).toBeNull();
+    expect(hostImportLossMessage("gsap", [{ imported: "gsap" }]))
+      .toBeNull();
+    expect(hostImportLossMessage("node:child_process",
+      [{ imported: "spawn" }])).toBeNull();
   });
 
   test("frontend: provided imports emit no host-import loss", () => {
@@ -74,8 +100,8 @@ export const x = [useTranslation, z, readFileSync, createReadStream, sharp];
       makeResolver(root, loadAliases(root)));
     const losses = lowered.losses;
     const host = losses.filter((l) => l.construct === "convert/host-import");
-    expect(host.length).toBe(2);
-    expect(host.map((l) => l.message).join("\n")).toContain("createReadStream");
+    expect(host.length).toBe(1);
+    expect(host.map((l) => l.message).join("\n")).not.toContain("createReadStream");
     expect(host.map((l) => l.message).join("\n")).toContain("sharp");
     expect(host.map((l) => l.message).join("\n"))
       .not.toContain("react-i18next");
@@ -98,6 +124,31 @@ export { __iconData, Trash as default };
     const icons = extractIcons(root, "lucide-react");
     expect(icons.get("Trash2")?.node).toEqual([["path", { d: "M3 6h18" }]]);
   });
+
+  test("icon extraction reads lucide-animated bundle path data", () => {
+    const root = mkdtempSync(join(SCRATCH, "host-icons-animated-"));
+    const dist = join(root, "node_modules/lucide-animated/dist");
+    mkdirSync(dist, { recursive: true });
+    writeFileSync(join(dist, "index.js"), `
+// src/icons/Search.tsx
+var SEARCH_VARIANTS = {
+  normal: { scale: 1 },
+  animate: { scale: 1.1 }
+};
+var SearchIcon = forwardRef(({ size = 24, ...props }, ref) => {
+  return jsx(motion.svg, { ...props, children: [
+    jsx(motion.path, { d: "m21 21-4.34-4.34", variants: SEARCH_VARIANTS }),
+    jsx(motion.circle, { cx: "11", cy: "11", r: "8",
+      animate: "animate", variants: SEARCH_VARIANTS }),
+  ] });
+});
+`);
+    const icons = extractIcons(root, "lucide-animated");
+    const node = icons.get("SearchIcon")?.node ?? [];
+    expect(node[0]).toEqual(["path", { d: "m21 21-4.34-4.34" }]);
+    expect(node[1]).toEqual(["circle", { cx: "11", cy: "11", r: "8" }]);
+    expect(node[2][0]).toBe("animate");
+  });
 });
 
 describe("workflow 1 host semantics execute", () => {
@@ -116,6 +167,22 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { describe, test, expect } from "bun:test";
 import { motionValue, useTransform } from "motion/react";
 import sharp from "sharp";
+import { eq, gt } from "drizzle-orm";
+import { pgTable, serial, text, integer } from "drizzle-orm/pg-core";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { animate, motionValue } from "motion/react";
+import JSZip from "jszip";
+import { parse as parseYaml } from "yaml";
+import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import { useEditor } from "@tiptap/react";
+import { editor as monacoEditor } from "monaco-editor";
+import { useNodesState } from "@xyflow/react";
+import { Terminal } from "@xterm/xterm";
+import { Vector3 } from "three";
+import { create } from "zustand";
+import { gsap } from "gsap";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { spawn } from "node:child_process";
 
 export function joined(): string {
   return path.join("a", "b", "..", "c.txt") + "|" + pathJoin("x", "y")
@@ -187,16 +254,96 @@ export function ctorCheck(): string {
     + d.toISOString() + "|" + u.hostname + "|"
     + String(u.searchParams.get("q")) + "|" + String(set.size);
 }
+
+export async function drizzleCheck(): Promise<string> {
+  const users = pgTable("users", {
+    id: serial("id").primaryKey(),
+    name: text("name").notNull(),
+    age: integer("age"),
+  });
+  const db = drizzle({});
+  await db.insert(users).values([
+    { name: "Patrik", age: 19 }, { name: "Anna", age: 30 },
+  ]).returning();
+  const rows = await db.select().from(users).where(gt(users.age, 20));
+  const one = await db.select().from(users)
+    .where(eq(users.name, "Patrik"));
+  return rows[0].name + "|" + one[0].age + "|"
+    + db.select().from(users).where(eq(users.name, "x")).toSQL().sql;
+}
+export function motionPlayback(): string {
+  const mv = motionValue(0);
+  animate(mv, 100, { duration: 1, ease: "linear" });
+  return "started:" + String(mv.get());
+}
+export async function sharpCheck(): Promise<string> {
+  const png = await sharp({ create: { width: 4, height: 2, channels: 4,
+    background: { r: 255, g: 0, b: 0, alpha: 1 } } }).png().toBuffer();
+  const meta = await sharp(png).metadata();
+  const small = await sharp(png).resize(2, 1).png()
+    .toBuffer({ resolveWithObject: true });
+  return meta.format + " " + meta.width + "x" + meta.height + "|"
+    + small.info.width + "x" + small.info.height;
+}
+export async function zipYamlCheck(): Promise<string> {
+  const zip = new JSZip();
+  zip.file("a.txt", "hello zip");
+  const bytes = await zip.generateAsync({ type: "nodebuffer" });
+  const loaded = await new JSZip().loadAsync(bytes);
+  const content = await loaded.file("a.txt")!.async("string");
+  const parsed = parseYaml("name: dockflow\\nports:\\n  - 3000\\n");
+  return content + "|" + parsed.name + "|" + parsed.ports[0];
+}
+export async function pdfCheck(): Promise<string> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([612, 792]);
+  const font = await doc.embedFont(StandardFonts.HelveticaBold);
+  page.drawText("Hello PDF", { x: 50, y: 700, size: 24, font,
+    color: rgb(1, 0, 0) });
+  doc.getForm().createTextField("name").setText("Patrik");
+  const bytes = await doc.save();
+  const loaded = await PDFDocument.load(bytes);
+  return String(loaded.getPageCount()) + "|"
+    + loaded.getForm().getTextField("name").getText() + "|"
+    + String(bytes.length > 500);
+}
+export function embedsCheck(): string {
+  const editor = useEditor({ content: "<p>Hello <strong>world</strong></p>" });
+  const model = monacoEditor.createModel("const x = 1;\\nconst y = 2;",
+    "typescript");
+  const [nodes] = useNodesState([{ id: "1", position: { x: 0, y: 0 },
+    data: {} }]);
+  const term = new Terminal({});
+  term.writeln("hello term");
+  const v = new Vector3(3, 4, 0);
+  const useStore = create<{ count: number }>()(() => ({ count: 7 }));
+  return editor!.getText() + "|" + model.getLineCount() + "|"
+    + nodes[0].id + "|" + term.getLines()[0] + "|" + v.length() + "|"
+    + useStore.getState().count;
+}
+export function gsapZlibCheck(): string {
+  const obj = { x: 0 };
+  gsap.to(obj, { x: 10, duration: 0.01, ease: "none" });
+  const round = gunzipSync(gzipSync("hello zlib"));
+  return String(round.length) + "|gsap-started";
+}
+export function spawnCheck(): string {
+  const child = spawn("echo", ["spawned"]);
+  return "pid:" + String(child.pid > 0);
+}
 export const sharpRef = sharp;
 `);
     const out = mkdtempSync(join(SCRATCH, "host-wf1-out-"));
     const result = await convertFunctions(app, out);
     expect(result.modulesEmitted).toBe(1);
     const sharpHost = readFileSync(join(out,
-      "src/__slop/host/sharp.rs"), "utf8");
-    expect(sharpHost).toContain("host binding not provided: sharp");
+      "__slop/host/sharp.rs"), "utf8");
+    // sharp default is partial (libvips remainder named as a loss)
+    // but executes through host_call, not a panic stub.
+    expect(sharpHost).toContain("host_call");
+    expect(sharpHost).not.toContain("panic!");
     const fsHost = readFileSync(join(out,
-      "src/__slop/host/node_fs.rs"), "utf8");
+      "__slop/host/node_fs.rs"), "utf8");
     expect(fsHost).toContain("host_call");
     expect(fsHost).not.toContain("panic!");
     mkdirSync(join(out, "examples"), { recursive: true });
@@ -217,6 +364,16 @@ fn main() {
     println!("fs={}", s(f::fsRoundtrip(&[Value::str("${dataFile}")])));
     println!("tests={}", s(f::registerTests(&[])));
     println!("ctor={}", s(f::ctorCheck(&[])));
+    println!("drizzle={}", s(converted_app::__slop::rt::await_value(f::drizzleCheck(&[]))));
+    println!("motionplay={}", s(f::motionPlayback(&[])));
+    converted_app::__slop::rt::host_advance_time(1100.0);
+    println!("sharp={}", s(converted_app::__slop::rt::await_value(f::sharpCheck(&[]))));
+    println!("zipyaml={}", s(converted_app::__slop::rt::await_value(f::zipYamlCheck(&[]))));
+    println!("pdf={}", s(converted_app::__slop::rt::await_value(f::pdfCheck(&[]))));
+    println!("embeds={}", s(f::embedsCheck(&[])));
+    println!("gsapzlib={}", s(f::gsapZlibCheck(&[])));
+    converted_app::__slop::rt::host_advance_time(100.0);
+    println!("spawn={}", s(f::spawnCheck(&[])));
     let run = host_call("bun:test", "__run", &[]);
     println!("testrun={}/{} failures={}", run.get("passed").to_num(),
         run.get("total").to_num(),
@@ -241,6 +398,15 @@ fn main() {
     expect(run).toContain("testrun=2/2 failures=0");
     expect(run).toContain(
       "ctor=2|2|2027-01-01T12:30:00.000Z|example.com|hello world|2");
+    expect(run).toContain("drizzle=Anna|19|select");
+    expect(run).toContain('where "users"."name" = $1');
+    expect(run).toContain("motionplay=started:0");
+    expect(run).toContain("sharp=png 4x2|2x1");
+    expect(run).toContain("zipyaml=hello zip|dockflow|3000");
+    expect(run).toContain("pdf=1|Patrik|true");
+    expect(run).toContain("embeds=Hello world|2|1|hello term|5|7");
+    expect(run).toContain("gsapzlib=10|gsap-started");
+    expect(run).toContain("spawn=pid:true");
   }, 300_000);
 });
 

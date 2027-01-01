@@ -326,6 +326,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   const iconSymbols = new Map<string, Set<string>>();
   for (const mod of modules) for (const imp of mod.imports) {
     if (imp.source !== "lucide-react"
+      && imp.source !== "lucide-animated"
       && imp.source !== "@hugeicons/core-free-icons") continue;
     if (!iconSymbols.has(imp.source)) iconSymbols.set(imp.source, new Set());
     for (const b of imp.bindings)

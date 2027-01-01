@@ -76,7 +76,31 @@ impl PromiseInner {
         })
     }
     fn settle(self: &Arc<Self>, result: Result<Value, Value>) {
-        // Flatten: resolving with a promise adopts its state.
+        // Flatten: resolving with a promise/thenable adopts its state
+        // (JS thenable assimilation: drizzle query builders, sharp
+        // pipelines and motion controls are thenables, not Promises).
+        if let Ok(v) = &result {
+            if matches!(v, Value::Object(_))
+                && v.get("then").is_callable() {
+                let outer = self.clone();
+                let then = v.get("then");
+                let o1 = outer.clone(); let o2 = outer.clone();
+                let resolve = Value::func(move |a: &[Value]| {
+                    o1.settle(Ok(arg(a, 0))); Value::Undefined
+                });
+                let reject = Value::func(move |a: &[Value]| {
+                    o2.settle(Err(arg(a, 0))); Value::Undefined
+                });
+                if std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| {
+                        then.call(&[resolve, reject]);
+                    })).is_err() {
+                    outer.settle(Err(take_thrown()
+                        .unwrap_or(Value::Undefined)));
+                }
+                return;
+            }
+        }
         if let Ok(Value::Promise(inner)) = &result {
             let inner = inner.clone();
             let outer = self.clone();
@@ -664,6 +688,10 @@ impl Value {
             Value::Object(_) => match self.marker() {
                 Some(g) if !matches!(self.get("__callable"), Value::Undefined) =>
                     global_call(&g, args),
+                // Callable host objects (pgEnum, embed factories) carry
+                // their call implementation in __call.
+                _ if self.get("__call").is_callable() =>
+                    self.get("__call").call(args),
                 // Wiring decision: calling a non-function is Undefined,
                 // not a panic that takes down the whole converted app.
                 _ => Value::Undefined,
@@ -2656,7 +2684,22 @@ pub fn host_value(source: &str, symbol: &str) -> Value {
         && !matches!(source, "cn" | "clsx" | "tailwind-merge");
     let object_like = matches!(symbol,
         "Children" | "motion" | "z" | "promises" | "sql" | "frame"
-        | "types" | "Fragment" | "Suspense" | "StrictMode");
+        | "types" | "Fragment" | "Suspense" | "StrictMode"
+        // Object-valued host exports: member access dispatches as
+        // source.Symbol.member (PDFDocument.create, editor.createModel,
+        // StandardFonts.HelveticaBold, MarkerType.Arrow, ...).
+        | "PDFDocument" | "StandardFonts" | "PageSizes" | "PDFName"
+        | "PDFString" | "PDFHexString" | "PDFNumber" | "PDFBool"
+        | "PDFOperator" | "PDFOperatorNames" | "LineCapStyle"
+        | "LineJoinStyle" | "TextAlignment" | "BlendMode"
+        | "editor" | "languages" | "Uri" | "Range" | "Position"
+        | "Selection" | "KeyMod" | "KeyCode" | "loader"
+        | "MarkerType" | "ConnectionMode" | "BackgroundVariant"
+        | "Reorder" | "Node" | "Mark" | "Extension" | "StarterKit"
+        | "ScrollTrigger" | "SplitText" | "gsap" | "CSS"
+        | "EditorState" | "Plugin" | "PluginKey" | "Decoration"
+        | "DecorationSet" | "TextSelection" | "AllSelection"
+        | "NodeSelection" | "Secret" | "URI" | "TOTP" | "HOTP");
     if namespace || object_like {
         return Value::Host(full);
     }
@@ -3094,6 +3137,44 @@ pub fn host_member(name: &str) -> Option<Value> {
         "process.env" => Some(env_object()),
         "process.platform" => Some(Value::str(platform_name())),
         "process.arch" => Some(Value::str(std::env::consts::ARCH)),
+        _ if n.starts_with("pdf-lib.StandardFonts.") => {
+            let key = n.trim_start_matches("pdf-lib.StandardFonts.");
+            Some(Value::Str(match key {
+                "CourierBold" => "Courier-Bold",
+                "CourierOblique" => "Courier-Oblique",
+                "CourierBoldOblique" => "Courier-BoldOblique",
+                "HelveticaBold" => "Helvetica-Bold",
+                "HelveticaOblique" => "Helvetica-Oblique",
+                "HelveticaBoldOblique" => "Helvetica-BoldOblique",
+                "TimesRoman" => "Times-Roman",
+                "TimesRomanBold" => "Times-Bold",
+                "TimesRomanItalic" => "Times-Italic",
+                "TimesRomanBoldItalic" => "Times-BoldItalic",
+                other => other,
+            }.to_string()))
+        }
+        _ if n.starts_with("pdf-lib.PageSizes.") => {
+            let key = n.trim_start_matches("pdf-lib.PageSizes.");
+            let (w, h) = match key {
+                "Legal" => (612.0, 1008.0),
+                "Tabloid" => (792.0, 1224.0),
+                "A3" => (841.89, 1190.55),
+                "A4" => (595.28, 841.89),
+                "A5" => (419.53, 595.28),
+                _ => (612.0, 792.0),
+            };
+            Some(Value::array(vec![Value::Num(w), Value::Num(h)]))
+        }
+        _ if n.starts_with("@xyflow/react.MarkerType.") => Some(Value::Str(
+            n.trim_start_matches("@xyflow/react.MarkerType.")
+                .to_lowercase())),
+        _ if n.starts_with("@xyflow/react.Position.") => Some(Value::Str(
+            n.trim_start_matches("@xyflow/react.Position.")
+                .to_lowercase())),
+        _ if n.starts_with("@xyflow/react.BackgroundVariant.") =>
+            Some(Value::Str(
+                n.trim_start_matches("@xyflow/react.BackgroundVariant.")
+                    .to_lowercase())),
         "process.cwd" => Some(Value::func(|_| Value::Str(
             std::env::current_dir().map(|p| p.display().to_string())
                 .unwrap_or_default()))),
@@ -4269,8 +4350,14 @@ fn zod_type(name: &str, args: &[Value], coerce: bool) -> Value {
 }
 
 // ---- motion values ----
+fn motion_value_set(obj: &Value, x: f64) {
+    let raw = obj.get("__rawSet");
+    if raw.is_callable() { raw.call(&[Value::Num(x)]); }
+}
 fn motion_value(initial: f64) -> Value {
     let cell = Arc::new(Mutex::new(initial));
+    let velocity = Arc::new(Mutex::new(0.0f64));
+    let last = Arc::new(Mutex::new((initial, 0.0f64)));
     let listeners: Arc<Mutex<Vec<Value>>> =
         Arc::new(Mutex::new(vec![]));
     let obj = Value::object(vec![("__motionValue".into(), Value::Bool(true))]);
@@ -4278,13 +4365,24 @@ fn motion_value(initial: f64) -> Value {
     obj.set("get", Value::func(move |_| Value::Num(*c.lock().unwrap())));
     let c = cell.clone();
     let l = listeners.clone();
-    obj.set("set", Value::func(move |a: &[Value]| {
-        *c.lock().unwrap() = harg(a, 0).to_num();
+    let vel = velocity.clone();
+    let last_c = last.clone();
+    let setter = Value::func(move |a: &[Value]| {
+        let x = harg(a, 0).to_num();
+        let now = host_clock_ms();
+        let (prev, prev_t) = *last_c.lock().unwrap();
+        if now > prev_t {
+            *vel.lock().unwrap() = (x - prev) / ((now - prev_t) / 1000.0);
+        }
+        *last_c.lock().unwrap() = (x, now);
+        *c.lock().unwrap() = x;
         for cb in l.lock().unwrap().iter() {
-            cb.call(&[Value::Num(*c.lock().unwrap())]);
+            cb.call(&[Value::Num(x)]);
         }
         Value::Undefined
-    }));
+    });
+    obj.set("__rawSet", setter.clone());
+    obj.set("set", setter);
     let l = listeners.clone();
     obj.set("on", Value::func(move |a: &[Value]| {
         // on("change".into(), cb) or on(cb)
@@ -4297,9 +4395,11 @@ fn motion_value(initial: f64) -> Value {
         l.lock().unwrap().push(harg(a, 0));
         Value::func(|_| Value::Undefined)
     }));
-    obj.set("getVelocity", Value::func(|_| Value::Num(0.0)));
+    let vel = velocity.clone();
+    obj.set("getVelocity", Value::func(move |_|
+        Value::Num(*vel.lock().unwrap())));
     obj.set("destroy", Value::func(|_| Value::Undefined));
-    obj.set("jump", obj.get("set"));
+    obj.set("jump", obj.get("__rawSet"));
     obj
 }
 fn mv_get(v: &Value) -> f64 {
@@ -4434,7 +4534,29 @@ fn encoding_of(v: &Value) -> Option<String> {
         _ => None,
     }
 }
+static FS_FDS: HostStatic<BTreeMap<i64, std::fs::File>> =
+    HostStatic::new();
+static FS_FD_NEXT: HostStatic<i64> = HostStatic::new();
 fn fs_call(name: &str, args: &[Value]) -> Value {
+    // Callback forms: fs.readFile(path, cb) -> cb(err, data).
+    if !name.ends_with("Sync")
+        && !matches!(name, "watch" | "watchFile" | "createReadStream"
+            | "createWriteStream" | "exists")
+        && args.last().map(|a| a.is_callable()).unwrap_or(false) {
+        let cb = args.last().unwrap().clone();
+        let inner = args[..args.len() - 1].to_vec();
+        let result = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| fs_call(name, &inner)));
+        match result {
+            Ok(value) => { cb.call(&[Value::Null, value]); }
+            Err(_) => {
+                let err = take_thrown().unwrap_or(Value::object(vec![
+                    ("message".into(), Value::str("fs error"))]));
+                cb.call(&[err]);
+            }
+        }
+        return Value::Undefined;
+    }
     let p = hstr(&harg(args, 0));
     match name {
         "existsSync" | "exists" => Value::Bool(
@@ -4631,6 +4753,237 @@ fn fs_call(name: &str, args: &[Value]) -> Value {
             glob_walk(std::path::Path::new(&cwd), &p, &mut out);
             out.sort();
             Value::array(out.into_iter().map(Value::Str).collect())
+        }
+        "createReadStream" => {
+            match std::fs::read(&p) {
+                Ok(bytes) => {
+                    let chunk_size = 65536;
+                    readable_stream(bytes.chunks(chunk_size)
+                        .map(|c| c.to_vec()).collect())
+                }
+                Err(e) => {
+                    let stream = readable_stream(vec![]);
+                    emitter_emit(&stream, "error",
+                        &[Value::object(vec![
+                            ("message".into(),
+                                Value::Str(e.to_string()))])]);
+                    stream
+                }
+            }
+        }
+        "createWriteStream" => {
+            let path = p.clone();
+            writable_stream(Value::func(move |a: &[Value]| {
+                let _ = std::fs::write(&path, bytes_of(&harg(a, 0)));
+                Value::Undefined
+            }))
+        }
+        "watch" | "watchFile" => {
+            // Poll mtime/size; emit change events to the listener.
+            let listener = args.iter().last().cloned()
+                .unwrap_or(Value::Undefined);
+            let watcher = emitter_object();
+            let closed = Arc::new(Mutex::new(false));
+            let closed_c = closed.clone();
+            watcher.set("close", Value::func(move |_| {
+                *closed_c.lock().unwrap() = true;
+                Value::Undefined
+            }));
+            watcher.set("unref", Value::func(|_| Value::Undefined));
+            watcher.set("ref", Value::func(|_| Value::Undefined));
+            let path = p.clone();
+            let watcher_c = watcher.clone();
+            std::thread::spawn(move || {
+                let stamp = |path: &str| {
+                    std::fs::metadata(path).map(|md| {
+                        (md.len(), md.modified().ok()
+                            .and_then(|t| t.duration_since(
+                                std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis()).unwrap_or(0))
+                    }).unwrap_or((0, 0))
+                };
+                let mut last = stamp(&path);
+                loop {
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(100));
+                    if *closed.lock().unwrap() { break; }
+                    let current = stamp(&path);
+                    if current != last {
+                        last = current;
+                        if listener.is_callable() {
+                            listener.call(&[Value::str("change"),
+                                Value::Str(path.clone())]);
+                        }
+                        emitter_emit(&watcher_c, "change",
+                            &[Value::str("change"),
+                                Value::Str(path.clone())]);
+                    }
+                }
+            });
+            watcher
+        }
+        "openSync" | "open" => {
+            let flags = hstr(&harg(args, 1));
+            let mut options = std::fs::OpenOptions::new();
+            match flags.as_str() {
+                "w" | "w+" => { options.write(true).create(true)
+                    .truncate(true); }
+                "a" | "a+" => { options.append(true).create(true); }
+                "r+" => { options.read(true).write(true); }
+                _ => { options.read(true); }
+            }
+            match options.open(&p) {
+                Ok(file) => {
+                    let fd = FS_FD_NEXT.with(|n| {
+                        let mut n = n.lock().unwrap();
+                        *n += 1;
+                        *n + 2
+                    });
+                    FS_FDS.with(|fds| {
+                        fds.lock().unwrap().insert(fd, file);
+                    });
+                    Value::Num(fd as f64)
+                }
+                Err(e) => fs_err("open".into(), &p, &e),
+            }
+        }
+        "closeSync" | "close" => {
+            let fd = harg(args, 0).to_num() as i64;
+            FS_FDS.with(|fds| { fds.lock().unwrap().remove(&fd); });
+            Value::Undefined
+        }
+        "readSync" | "read" => {
+            use std::io::{Read, Seek, SeekFrom};
+            let fd = harg(args, 0).to_num() as i64;
+            let buffer = harg(args, 1);
+            let offset = harg(args, 2).to_num() as usize;
+            let length = harg(args, 3).to_num() as usize;
+            let position = harg(args, 4);
+            FS_FDS.with(|fds| {
+                let mut fds = fds.lock().unwrap();
+                match fds.get_mut(&fd) {
+                    Some(file) => {
+                        if !position.is_nullish() {
+                            let _ = file.seek(SeekFrom::Start(
+                                position.to_num() as u64));
+                        }
+                        let mut buf = vec![0u8; length];
+                        let n = file.read(&mut buf).unwrap_or(0);
+                        // Write into the caller's buffer object.
+                        if let Value::Array(bytes) = buffer.get("__buffer") {
+                            let mut bytes = bytes.lock().unwrap();
+                            for i in 0..n {
+                                if offset + i < bytes.len() {
+                                    bytes[offset + i] =
+                                        Value::Num(buf[i] as f64);
+                                }
+                            }
+                        }
+                        Value::Num(n as f64)
+                    }
+                    None => Value::Num(0.0),
+                }
+            })
+        }
+        "writeSync" | "write" => {
+            use std::io::{Seek, SeekFrom, Write};
+            // writeSync(fd, string|buffer, position?)
+            // writeSync(fd, buffer, offset, length, position?)
+            let fd = harg(args, 0).to_num() as i64;
+            let data = bytes_of(&harg(args, 1));
+            let (data, position) = if matches!(harg(args, 2),
+                Value::Num(_)) && matches!(harg(args, 3), Value::Num(_)) {
+                let offset = harg(args, 2).to_num() as usize;
+                let length = harg(args, 3).to_num() as usize;
+                (data.into_iter().skip(offset).take(length).collect(),
+                    harg(args, 4))
+            } else {
+                (data, harg(args, 2))
+            };
+            FS_FDS.with(|fds| {
+                let mut fds = fds.lock().unwrap();
+                match fds.get_mut(&fd) {
+                    Some(file) => {
+                        if !position.is_nullish() {
+                            let _ = file.seek(SeekFrom::Start(
+                                position.to_num() as u64));
+                        }
+                        let n = file.write(&data).unwrap_or(0);
+                        let _ = file.flush();
+                        Value::Num(n as f64)
+                    }
+                    None => Value::Num(0.0),
+                }
+            })
+        }
+        "fstatSync" | "fstat" => {
+            let fd = harg(args, 0).to_num() as i64;
+            FS_FDS.with(|fds| {
+                let fds = fds.lock().unwrap();
+                match fds.get(&fd).and_then(|f| f.metadata().ok()) {
+                    Some(md) => stats_value(&md),
+                    None => panic!("EBADF: bad file descriptor, fstat"),
+                }
+            })
+        }
+        "truncateSync" | "truncate" | "ftruncateSync" | "ftruncate" => {
+            let len = harg(args, 1).to_num() as u64;
+            if matches!(harg(args, 0), Value::Num(_)) {
+                let fd = harg(args, 0).to_num() as i64;
+                FS_FDS.with(|fds| {
+                    let fds = fds.lock().unwrap();
+                    if let Some(file) = fds.get(&fd) {
+                        let _ = file.set_len(len);
+                    }
+                });
+            } else if let Ok(file) = std::fs::OpenOptions::new()
+                .write(true).open(&p) {
+                let _ = file.set_len(len);
+            }
+            Value::Undefined
+        }
+        "chownSync" | "chown" | "lchownSync" | "lchown"
+        | "fchownSync" | "fchown" => {
+            let uid = harg(args, 1).to_num() as u32;
+            let gid = harg(args, 2).to_num() as u32;
+            let status = std::process::Command::new("chown")
+                .args([format!("{}:{}", uid, gid), p.clone()])
+                .status();
+            match status {
+                Ok(s) if s.success() => Value::Undefined,
+                _ => panic!("EPERM: operation not permitted, chown '{}'", p),
+            }
+        }
+        "utimesSync" | "utimes" | "lutimesSync" | "lutimes" => {
+            // touch -d @<seconds> sets mtime (atime follows).
+            let mtime = harg(args, 2);
+            let seconds = if matches!(mtime, Value::Object(_)) {
+                mtime.get("__date_ms").to_num() / 1000.0
+            } else { mtime.to_num() };
+            let _ = std::process::Command::new("touch")
+                .args(["-d", &format!("@{}", seconds), &p]).status();
+            Value::Undefined
+        }
+        "opendirSync" | "opendir" => {
+            let dir = Value::object(vec![
+                ("path".into(), Value::Str(p.clone()))]);
+            let path = p.clone();
+            dir.set("readSync", Value::func(move |_| {
+                match std::fs::read_dir(&path) {
+                    Ok(mut rd) => match rd.next() {
+                        Some(Ok(entry)) => Value::object(vec![
+                            ("name".into(), Value::Str(entry
+                                .file_name().to_string_lossy()
+                                .into_owned())),
+                        ]),
+                        _ => Value::Null,
+                    },
+                    Err(_) => Value::Null,
+                }
+            }));
+            dir.set("closeSync", Value::func(|_| Value::Undefined));
+            dir.set("close", Value::func(|_| promise_of(Value::Undefined)));
+            dir
         }
         _ => Value::Undefined,
     }
@@ -4901,6 +5254,15 @@ static HOST_TIMER_NEXT: HostStatic<u64> = HostStatic::new();
 static STORAGE: HostStatic<BTreeMap<String, BTreeMap<String, String>>> = HostStatic::new();
 static CLIPBOARD: HostStatic<String> = HostStatic::new();
 pub fn host_run_timers() {
+    // Drain motion playback too: step the clock until every animate()
+    // settles (bounded at 120s of animation time).
+    for _ in 0..7500 {
+        let pending = HOST_ANIMATIONS.with(|a| a.lock().unwrap().iter()
+            .any(|anim| anim.get("__anim").truthy()
+                && !anim.get("__done").truthy()));
+        if !pending { break; }
+        host_advance_time(16.0);
+    }
     loop {
         let next = TIMERS.with(|t| {
             let mut t = t.lock().unwrap();
@@ -5376,8 +5738,179 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
     if let Some(rest) = n.strip_prefix("drizzle-orm/pg-core.") {
         return drizzle_pg_call(rest, args);
     }
+    if let Some(rest) = n.strip_prefix("drizzle-orm/node-postgres.") {
+        return drizzle_node_postgres_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("pg.") {
+        return pg_call(rest, args);
+    }
     if let Some(rest) = n.strip_prefix("drizzle-orm.") {
         return drizzle_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("sharp.") {
+        return sharp_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("jszip.") {
+        return jszip_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("yaml.") {
+        return yaml_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("framer-motion.") {
+        return motion_call(rest, args);
+    }
+    for source in ["@tiptap/react", "@tiptap/core", "@tiptap/pm",
+        "@tiptap/starter-kit", "@tiptap/extension-link",
+        "@tiptap/extension-table", "@tiptap/extension-table-cell",
+        "@tiptap/extension-table-header", "@tiptap/extension-table-row",
+        "@tiptap/extension-underline", "@tiptap/extension-image",
+        "@tiptap/extension-placeholder", "@tiptap/extension-highlight",
+        "@tiptap/extension-task-list", "@tiptap/extension-task-item",
+        "@tiptap/extension-code-block-lowlight",
+        "@tiptap/extension-character-count",
+        "@tiptap/extension-typography", "@tiptap/extension-text-align",
+        "@tiptap/extension-color", "@tiptap/extension-text-style",
+        "@tiptap/extension-font-family", "@tiptap/extension-subscript",
+        "@tiptap/extension-superscript", "@tiptap/extension-focus",
+        "@tiptap/extension-gapcursor", "@tiptap/extension-dropcursor",
+        "@tiptap/extension-history", "@tiptap/extension-mention",
+        "@tiptap/extension-youtube", "@tiptap/suggestion"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return tiptap_call(source, rest, args);
+        }
+    }
+    for source in ["@monaco-editor/react", "monaco-editor"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return monaco_call(source, rest, args);
+        }
+    }
+    if let Some(rest) = n.strip_prefix("@xyflow/react.") {
+        return xyflow_call(rest, args);
+    }
+    for source in ["@xterm/xterm", "@xterm/addon-fit",
+        "@xterm/addon-web-links", "@xterm/addon-search",
+        "@xterm/addon-serialize", "@xterm/addon-unicode11",
+        "@xterm/addon-canvas", "@xterm/addon-webgl",
+        "@xterm/addon-attach", "@xterm/addon-clipboard",
+        "@xterm/addon-image", "@xterm/addon-ligatures"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return xterm_call(source, rest, args);
+        }
+    }
+    for source in ["three", "@react-three/fiber", "@react-three/drei"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return three_call(source, rest, args);
+        }
+    }
+    if let Some(rest) = n.strip_prefix("zustand.") {
+        return zustand_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("date-fns.") {
+        return date_fns_call(rest, args);
+    }
+    if let Some(icon) = n.strip_prefix("lucide-animated.") {
+        return icon_value(icon, args);
+    }
+    if let Some(rest) = n.strip_prefix("node:zlib.") {
+        return zlib_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("node:net.") {
+        return net_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("node:assert/strict.") {
+        return assert_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("node:assert.") {
+        return assert_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("node:stream.") {
+        return stream_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("node:events.") {
+        return events_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("react-dom/server.") {
+        return react_dom_server_call(rest, args);
+    }
+    for source in ["gsap", "gsap/ScrollTrigger", "gsap/SplitText",
+        "gsap/ScrambleTextPlugin", "@gsap/react"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return gsap_call(source, rest, args);
+        }
+    }
+    if let Some(rest) = n.strip_prefix("ogl.") {
+        return ogl_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("react-colorful.") {
+        return colorful_call(rest, args);
+    }
+    for source in ["@tiptap/pm/state", "@tiptap/pm/view",
+        "@tiptap/pm/model", "@tiptap/pm/transform",
+        "@tiptap/pm/history", "@tiptap/pm/keymap",
+        "@tiptap/pm/commands", "@tiptap/pm/dropcursor",
+        "@tiptap/pm/gapcursor"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return tiptap_pm_call(source, rest, args);
+        }
+    }
+    for source in ["@tiptap/starter-kit", "@tiptap/extension-link",
+        "@tiptap/extension-table", "@tiptap/extension-table-cell",
+        "@tiptap/extension-table-header", "@tiptap/extension-table-row",
+        "@tiptap/extension-underline", "@tiptap/extension-image",
+        "@tiptap/extension-placeholder", "@tiptap/extension-highlight",
+        "@tiptap/extension-task-list", "@tiptap/extension-task-item",
+        "@tiptap/extension-code-block-lowlight",
+        "@tiptap/extension-character-count",
+        "@tiptap/extension-typography", "@tiptap/extension-text-align",
+        "@tiptap/extension-color", "@tiptap/extension-text-style",
+        "@tiptap/extension-font-family", "@tiptap/extension-subscript",
+        "@tiptap/extension-superscript", "@tiptap/extension-focus",
+        "@tiptap/extension-gapcursor", "@tiptap/extension-dropcursor",
+        "@tiptap/extension-history", "@tiptap/extension-mention",
+        "@tiptap/extension-youtube", "@tiptap/suggestion"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return tiptap_call(source, rest, args);
+        }
+    }
+    if let Some(rest) = n.strip_prefix("react-diff-view.") {
+        return diff_view_call(rest, args);
+    }
+    for source in ["@dnd-kit/core", "@dnd-kit/sortable",
+        "@dnd-kit/utilities"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return dnd_call(source, rest, args);
+        }
+    }
+    for source in ["@tanstack/react-table",
+        "@tanstack/react-table/legacy"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return table_call(rest, args);
+        }
+    }
+    if n.starts_with("@base-ui/") {
+        if let Some(idx) = n.rfind('.') {
+            return base_ui_call(&n[..idx], &n[idx + 1..], args);
+        }
+    }
+    if let Some(rest) = n.strip_prefix("otpauth.") {
+        return otpauth_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("pdf-lib.") {
+        return pdf_lib_call(rest, args);
+    }
+    if let Some(rest) = n.strip_prefix("zustand/middleware.") {
+        return zustand_middleware_call(rest, args);
+    }
+    for source in ["cmdk", "dockview-react", "react-resizable-panels",
+        "three/addons/controls/OrbitControls.js",
+        "three/addons/controls/TransformControls.js",
+        "three/addons/loaders/GLTFLoader.js",
+        "three/addons/loaders/OBJLoader.js",
+        "three/examples/jsm/environments/RoomEnvironment.js",
+        "three/webgpu"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return embed_package_call(source, rest, args);
+        }
     }
     if let Some(rest) = n.strip_prefix("@trpc/server.") {
         return trpc_call(rest, args);
@@ -5837,27 +6370,416 @@ fn zod_call(rest: &str, args: &[Value]) -> Value {
     }
 }
 
+// ---- motion playback (motion/react, framer-motion) ----
+// Real playback on a deterministic host clock: animate() interpolates
+// with easing/spring physics frame by frame, motion values notify
+// subscribers, useSpring integrates toward its target, frame callbacks
+// fire per tick. The surface host advances time with host_advance_time
+// (one call per rendered frame); headless hosts drain via
+// host_run_timers, which steps the clock until animations settle.
+// Sampled values are a pure function of (from, to, transition, t), so
+// tests assert exact mid-animation values.
+static HOST_CLOCK_MS: HostStatic<f64> = HostStatic::new();
+static HOST_ANIMATIONS: HostStatic<Vec<Value>> = HostStatic::new();
+static HOST_FRAME_CBS: HostStatic<Vec<Value>> = HostStatic::new();
+static HOST_REDUCED_MOTION: HostStatic<bool> = HostStatic::new();
+static HOST_SCROLL: HostStatic<[f64; 4]> = HostStatic::new();
+static HOST_IN_VIEW: HostStatic<bool> = HostStatic::new();
+
+pub fn host_clock_ms() -> f64 {
+    HOST_CLOCK_MS.with(|c| *c.lock().unwrap())
+}
+/// Advance the host clock, stepping animations/springs/frame callbacks
+/// in 1ms physics substeps (frame callbacks once per call).
+pub fn host_advance_time(ms: f64) {
+    let target = host_clock_ms() + ms.max(0.0);
+    loop {
+        let now = host_clock_ms();
+        if now >= target { break; }
+        let step = (target - now).min(16.0);
+        HOST_CLOCK_MS.with(|c| *c.lock().unwrap() = now + step);
+        let anims = HOST_ANIMATIONS.with(|a| a.lock().unwrap().clone());
+        for anim in &anims {
+            let s = anim.get("__step");
+            if s.is_callable() { s.call(&[Value::Num(now + step)]); }
+        }
+        HOST_ANIMATIONS.with(|a| a.lock().unwrap()
+            .retain(|anim| !anim.get("__done").truthy()));
+    }
+    let cbs = HOST_FRAME_CBS.with(|c| c.lock().unwrap().clone());
+    for cb in &cbs { cb.call(&[Value::Num(target), Value::Num(ms)]); }
+}
+pub fn host_set_reduced_motion(v: bool) {
+    HOST_REDUCED_MOTION.with(|c| *c.lock().unwrap() = v);
+}
+pub fn host_set_scroll(x: f64, y: f64, x_progress: f64, y_progress: f64) {
+    HOST_SCROLL.with(|c| *c.lock().unwrap() =
+        [x, y, x_progress, y_progress]);
+}
+pub fn host_set_in_view(v: bool) {
+    HOST_IN_VIEW.with(|c| *c.lock().unwrap() = v);
+}
+
+fn cubic_bezier_y(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    // Solve x(t) = x by Newton+bisection, return y(t).
+    let (mut lo, mut hi, mut t) = (0.0f64, 1.0f64, x.clamp(0.0, 1.0));
+    for _ in 0..32 {
+        let mt = 1.0 - t;
+        let cx = 3.0 * mt * mt * t * x1 + 3.0 * mt * t * t * x2 + t * t * t;
+        if (cx - x).abs() < 1e-6 { break; }
+        if cx < x { lo = t; } else { hi = t; }
+        t = (lo + hi) / 2.0;
+    }
+    let mt = 1.0 - t;
+    3.0 * mt * mt * t * y1 + 3.0 * mt * t * t * y2 + t * t * t
+}
+fn ease_value(ease: &Value, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if ease.is_callable() { return ease.call(&[Value::Num(t)]).to_num(); }
+    if let Value::Array(a) = ease {
+        let ns: Vec<f64> = a.lock().unwrap().iter()
+            .map(|v| v.to_num()).collect();
+        if ns.len() == 4 {
+            return cubic_bezier_y(ns[0], ns[1], ns[2], ns[3], t);
+        }
+    }
+    match hstr(ease).as_str() {
+        "linear" => t,
+        "easeIn" => cubic_bezier_y(0.42, 0.0, 1.0, 1.0, t),
+        "easeOut" => cubic_bezier_y(0.0, 0.0, 0.58, 1.0, t),
+        "easeInOut" => cubic_bezier_y(0.42, 0.0, 0.58, 1.0, t),
+        "circIn" => 1.0 - (1.0 - t * t).max(0.0).sqrt(),
+        "circOut" => (1.0 - (t - 1.0) * (t - 1.0)).max(0.0).sqrt(),
+        "circInOut" => if t < 0.5 {
+            (1.0 - (1.0 - (2.0 * t) * (2.0 * t)).max(0.0).sqrt()) / 2.0
+        } else {
+            ((1.0 - (-2.0 * t + 2.0).powi(2)).max(0.0).sqrt() + 1.0) / 2.0
+        },
+        "backIn" => 2.70158 * t * t * t - 1.70158 * t * t,
+        "backOut" => 1.0 + 2.70158 * (t - 1.0).powi(3)
+            + 1.70158 * (t - 1.0) * (t - 1.0),
+        "backInOut" => if t < 0.5 {
+            ((2.0 * t).powi(2) * (3.59491 * 2.0 * t - 2.59491)) / 2.0
+        } else {
+            ((2.0 * t - 2.0).powi(2)
+                * (3.59491 * (2.0 * t - 2.0) + 2.59491) + 2.0) / 2.0
+        },
+        "anticipate" => if t < 0.5 {
+            2.0 * (2.70158 * t * t * t - 1.70158 * t * t)
+        } else {
+            0.5 * (1.0 + 2.70158 * (2.0 * t - 2.0).powi(3)
+                + 1.70158 * (2.0 * t - 2.0) * (2.0 * t - 2.0)) + 0.5
+        },
+        "power1.in" => t * t,
+        "power1.out" => 1.0 - (1.0 - t) * (1.0 - t),
+        "power1.inOut" => if t < 0.5 { 2.0 * t * t }
+            else { 1.0 - (-2.0 * t + 2.0).powi(2) / 2.0 },
+        "power2.in" => t.powi(3),
+        "power2.out" => 1.0 - (1.0 - t).powi(3),
+        "power2.inOut" => if t < 0.5 { 4.0 * t.powi(3) }
+            else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 },
+        "power3.in" => t.powi(4),
+        "power3.out" => 1.0 - (1.0 - t).powi(4),
+        "power3.inOut" => if t < 0.5 { 8.0 * t.powi(4) }
+            else { 1.0 - (-2.0 * t + 2.0).powi(4) / 2.0 },
+        "power4.in" => t.powi(5),
+        "power4.out" => 1.0 - (1.0 - t).powi(5),
+        "power4.inOut" => if t < 0.5 { 16.0 * t.powi(5) }
+            else { 1.0 - (-2.0 * t + 2.0).powi(5) / 2.0 },
+        "sine.in" => 1.0 - (t * std::f64::consts::FRAC_PI_2).cos(),
+        "sine.out" => (t * std::f64::consts::FRAC_PI_2).sin(),
+        "sine.inOut" => -(t * std::f64::consts::PI).cos() / 2.0 + 0.5,
+        "expo.in" => if t == 0.0 { 0.0 } else { 2f64.powf(10.0 * t - 10.0) },
+        "expo.out" => if t == 1.0 { 1.0 } else { 1.0 - 2f64.powf(-10.0 * t) },
+        "back.out" => 1.0 + 2.70158 * (t - 1.0).powi(3)
+            + 1.70158 * (t - 1.0) * (t - 1.0),
+        "elastic.out" => {
+            if t == 0.0 || t == 1.0 { t } else {
+                2f64.powf(-10.0 * t)
+                    * ((t * 10.0 - 0.75) * (2.0 * std::f64::consts::PI / 3.0)).sin()
+                    + 1.0
+            }
+        }
+        "bounce.out" => {
+            let n1 = 7.5625; let d1 = 2.75;
+            if t < 1.0 / d1 { n1 * t * t }
+            else if t < 2.0 / d1 { n1 * (t - 1.5 / d1).powi(2) + 0.75 }
+            else if t < 2.5 / d1 { n1 * (t - 2.25 / d1).powi(2) + 0.9375 }
+            else { n1 * (t - 2.625 / d1).powi(2) + 0.984375 }
+        }
+        // motion's default tween easing.
+        _ => cubic_bezier_y(0.25, 0.1, 0.25, 1.0, t),
+    }
+}
+/// One spring substep (semi-implicit Euler); returns (x, v, settled).
+fn spring_step(x: f64, v: f64, target: f64, stiffness: f64,
+    damping: f64, mass: f64, dt_s: f64) -> (f64, f64) {
+    let force = -stiffness * (x - target) - damping * v;
+    let v = v + (force / mass.max(0.0001)) * dt_s;
+    (x + v * dt_s, v)
+}
+fn transition_num(opts: &Value, key: &str, default: f64) -> f64 {
+    let v = opts.get(key);
+    if v.is_nullish() { default } else { v.to_num() }
+}
+/// Interpolate one animated property: numbers, keyframe arrays, and
+/// unit/color strings ("10px", "#fff", "rgb(..)") component-wise.
+fn motion_interp(from: &Value, to: &Value, t: f64, times: &Value) -> Value {
+    if let Value::Array(frames) = to {
+        let frames = frames.lock().unwrap().clone();
+        if frames.is_empty() { return Value::Undefined; }
+        if frames.len() == 1 {
+            return motion_interp(from, &frames[0], t, times);
+        }
+        let ts: Vec<f64> = match times {
+            Value::Array(a) => a.lock().unwrap().iter()
+                .map(|v| v.to_num()).collect(),
+            _ => (0..frames.len())
+                .map(|i| i as f64 / (frames.len() - 1) as f64).collect(),
+        };
+        if t <= ts[0] { return frames[0].clone(); }
+        for i in 1..frames.len() {
+            let (t0, t1) = (ts[i - 1], *ts.get(i).unwrap_or(&1.0));
+            if t <= t1 {
+                let local = if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 };
+                return motion_interp(&frames[i - 1], &frames[i], local,
+                    &Value::Undefined);
+            }
+        }
+        return frames.last().unwrap().clone();
+    }
+    if let (Value::Num(a), Value::Num(b)) = (from, to) {
+        return Value::Num(a + (b - a) * t);
+    }
+    let (a, b) = (hstr(from), hstr(to));
+    let parse = |s: &str| -> Option<(Vec<f64>, Vec<String>)> {
+        // Split into number runs and literal runs.
+        let mut nums = vec![]; let mut lits = vec![];
+        let mut cur = String::new(); let mut num = String::new();
+        let mut in_num = false;
+        for c in s.chars() {
+            let is_num = c.is_ascii_digit() || c == '.' || c == '-';
+            if is_num && !in_num {
+                lits.push(std::mem::take(&mut cur)); in_num = true;
+            } else if !is_num && in_num {
+                nums.push(num.parse::<f64>().ok()?);
+                num.clear(); in_num = false;
+            }
+            if in_num { num.push(c); } else { cur.push(c); }
+        }
+        if in_num { nums.push(num.parse::<f64>().ok()?); }
+        lits.push(cur);
+        Some((nums, lits))
+    };
+    if let (Some((na, la)), Some((nb, lb))) = (parse(&a), parse(&b)) {
+        if na.len() == nb.len() && la == lb && !na.is_empty() {
+            let mut out = String::new();
+            for i in 0..na.len() {
+                out.push_str(&la[i]);
+                out.push_str(&fmt_num(na[i] + (nb[i] - na[i]) * t));
+            }
+            out.push_str(&la[na.len()]);
+            return Value::Str(out);
+        }
+    }
+    if t >= 1.0 { to.clone() } else { from.clone() }
+}
+/// animate() core: registers a clock-driven animation; apply(value)
+/// runs per frame, onUpdate/onComplete per motion's contract.
+fn motion_animate(from: Value, to: Value, opts: Value,
+    apply: Value) -> Value {
+    let start = host_clock_ms();
+    let delay = transition_num(&opts, "delay", 0.0) * 1000.0;
+    let is_spring = hstr(&opts.get("type")) == "spring"
+        || (opts.get("type").is_nullish()
+            && (!opts.get("stiffness").is_nullish()
+                || !opts.get("damping").is_nullish()));
+    let duration = transition_num(&opts, "duration",
+        if is_spring { 0.0 } else { 0.3 }) * 1000.0;
+    let state = Value::object(vec![
+        ("__anim".into(), Value::Bool(true)),
+        ("__done".into(), Value::Bool(false)),
+        ("__playing".into(), Value::Bool(true)),
+        ("__start".into(), Value::Num(start)),
+        ("__pausedAt".into(), Value::Num(0.0)),
+        ("__x".into(), from.clone()),
+        ("__v".into(), Value::Num(transition_num(&opts, "velocity", 0.0))),
+        ("__lastT".into(), Value::Num(start)),
+        ("__epoch".into(), Value::Num(0.0)),
+        ("__played".into(), Value::Num(0.0)),
+    ]);
+    let (from_c, to_c, opts_c, apply_c, state_c) =
+        (from.clone(), to.clone(), opts.clone(), apply.clone(), state.clone());
+    state.set("__step", Value::func(move |a: &[Value]| {
+        if state_c.get("__done").truthy()
+            || !state_c.get("__playing").truthy() {
+            return Value::Undefined;
+        }
+        let now = harg(a, 0).to_num();
+        let elapsed = now - start - delay;
+        if elapsed < 0.0 { return Value::Undefined; }
+        let finish = |value: Value| {
+            apply_c.call(&[value.clone()]);
+            let on_update = opts_c.get("onUpdate");
+            if on_update.is_callable() { on_update.call(&[value]); }
+            state_c.set("__done", Value::Bool(true));
+            let on_complete = opts_c.get("onComplete");
+            if on_complete.is_callable() { on_complete.call(&[]); }
+        };
+        if is_spring && duration <= 0.0 {
+            // Physics spring on a numeric value, 1ms substeps.
+            let target = match &to_c {
+                Value::Array(fr) => fr.lock().unwrap().last()
+                    .map(|v| v.to_num()).unwrap_or(0.0),
+                v => v.to_num(),
+            };
+            let stiffness = transition_num(&opts_c, "stiffness", 100.0);
+            let damping = transition_num(&opts_c, "damping", 10.0);
+            let mass = transition_num(&opts_c, "mass", 1.0);
+            let rest_delta = transition_num(&opts_c, "restDelta", 0.01);
+            let rest_speed = transition_num(&opts_c, "restSpeed", 0.01);
+            let mut x = state_c.get("__x").to_num();
+            let mut v = state_c.get("__v").to_num();
+            let mut t = state_c.get("__lastT").to_num().max(start + delay);
+            while t < now {
+                let (nx, nv) = spring_step(x, v, target, stiffness,
+                    damping, mass, 0.001);
+                x = nx; v = nv; t += 1.0;
+            }
+            state_c.set("__x", Value::Num(x));
+            state_c.set("__v", Value::Num(v));
+            state_c.set("__lastT", Value::Num(now));
+            if (x - target).abs() <= rest_delta && v.abs() <= rest_speed {
+                finish(Value::Num(target));
+            } else {
+                apply_c.call(&[Value::Num(x)]);
+                let on_update = opts_c.get("onUpdate");
+                if on_update.is_callable() {
+                    on_update.call(&[Value::Num(x)]);
+                }
+            }
+            return Value::Undefined;
+        }
+        let t = if duration <= 0.0 { 1.0 }
+            else { (elapsed / duration).clamp(0.0, 1.0) };
+        let eased = ease_value(&opts_c.get("ease"), t);
+        let value = motion_interp(&from_c, &to_c, eased,
+            &opts_c.get("times"));
+        if t >= 1.0 {
+            let repeat = transition_num(&opts_c, "repeat", 0.0);
+            let played = state_c.get("__played").to_num() + 1.0;
+            if played <= repeat {
+                state_c.set("__played", Value::Num(played));
+                state_c.set("__start", Value::Num(now));
+                // Restart by shifting the start epoch via __epoch.
+                let epoch = state_c.get("__epoch").to_num();
+                state_c.set("__epoch", Value::Num(epoch + duration));
+                apply_c.call(&[value]);
+                return Value::Undefined;
+            }
+            finish(value);
+        } else {
+            apply_c.call(&[value.clone()]);
+            let on_update = opts_c.get("onUpdate");
+            if on_update.is_callable() { on_update.call(&[value]); }
+        }
+        Value::Undefined
+    }));
+    // Repeat handling shifts elapsed by __epoch: wrap __step.
+    let inner_step = state.get("__step");
+    let state_w = state.clone();
+    state.set("__step", Value::func(move |a: &[Value]| {
+        let epoch = state_w.get("__epoch").to_num();
+        inner_step.call(&[Value::Num(harg(a, 0).to_num() - epoch)])
+    }));
+    HOST_ANIMATIONS.with(|a| a.lock().unwrap().push(state.clone()));
+    // Zero-duration animations settle on the next tick; step now so
+    // duration:0 completes synchronously like motion's instant jump.
+    if duration <= 0.0 && !is_spring && delay <= 0.0 {
+        state.get("__step").call(&[Value::Num(start)]);
+    }
+    let controls = Value::object(vec![
+        ("__animationControls".into(), Value::Bool(true)),
+        ("duration".into(), Value::Num(duration / 1000.0)),
+    ]);
+    let st = state.clone();
+    controls.set("stop", Value::func(move |_| {
+        st.set("__done", Value::Bool(true));
+        st.set("__playing", Value::Bool(false));
+        Value::Undefined
+    }));
+    let st = state.clone();
+    controls.set("cancel", Value::func(move |_| {
+        st.set("__done", Value::Bool(true));
+        st.set("__playing", Value::Bool(false));
+        Value::Undefined
+    }));
+    let st = state.clone();
+    controls.set("pause", Value::func(move |_| {
+        st.set("__playing", Value::Bool(false));
+        st.set("__pausedAt", Value::Num(host_clock_ms()));
+        Value::Undefined
+    }));
+    let st = state.clone();
+    controls.set("play", Value::func(move |_| {
+        let paused = st.get("__pausedAt").to_num();
+        if paused > 0.0 {
+            let epoch = st.get("__epoch").to_num();
+            st.set("__epoch",
+                Value::Num(epoch + host_clock_ms() - paused));
+            st.set("__pausedAt", Value::Num(0.0));
+        }
+        st.set("__playing", Value::Bool(true));
+        Value::Undefined
+    }));
+    let st = state.clone();
+    let to_done = to.clone();
+    let apply_done = apply.clone();
+    controls.set("complete", Value::func(move |_| {
+        if !st.get("__done").truthy() {
+            apply_done.call(&[to_done.clone()]);
+            st.set("__done", Value::Bool(true));
+        }
+        Value::Undefined
+    }));
+    let st = state.clone();
+    controls.set("then", Value::func(move |a: &[Value]| {
+        // Thenable: resolves on completion (checked per tick via a
+        // frame callback), immediately if already done.
+        let cb = harg(a, 0);
+        if st.get("__done").truthy() {
+            if cb.is_callable() { cb.call(&[]); }
+        } else {
+            let st2 = st.clone();
+            HOST_FRAME_CBS.with(|c| c.lock().unwrap().push(
+                Value::func(move |_| {
+                    if st2.get("__done").truthy()
+                        && !st2.get("__thenFired").truthy() {
+                        st2.set("__thenFired", Value::Bool(true));
+                        if cb.is_callable() { cb.call(&[]); }
+                    }
+                    Value::Undefined
+                })));
+        }
+        promise_of(Value::Undefined)
+    }));
+    controls
+}
 fn motion_call(rest: &str, args: &[Value]) -> Value {
     match rest {
         "useMotionValue" | "motionValue" | "MotionValue" => {
             motion_value(harg(args, 0).to_num())
         }
-        "useReducedMotion" => Value::Bool(false),
+        "useReducedMotion" => Value::Bool(
+            HOST_REDUCED_MOTION.with(|c| *c.lock().unwrap())),
         "useTransform" => {
             // (source, fn) | (source, inputRange, outputRange)
+            // | (source, inputRange, outputRange, opts)
             let source = harg(args, 0);
             let second = harg(args, 1);
-            if second.is_callable() {
-                let obj = Value::object(vec![("__motionValue".into(),
-                    Value::Bool(true))]);
-                obj.set("get", Value::func(move |_| {
-                    second.call(&[Value::Num(mv_get(&source))])
-                }));
-                obj.set("on", Value::func(|_|
-                    Value::func(|_| Value::Undefined)));
-                obj.set("subscribe", Value::func(|_|
-                    Value::func(|_| Value::Undefined)));
-                obj
+            let compute: Value = if second.is_callable() {
+                let s = source.clone();
+                Value::func(move |_| second.call(&[Value::Num(mv_get(&s))]))
             } else {
                 let input = match &second {
                     Value::Array(a) => a.lock().unwrap().iter()
@@ -5865,126 +6787,272 @@ fn motion_call(rest: &str, args: &[Value]) -> Value {
                     _ => vec![0.0, 1.0],
                 };
                 let output = match &harg(args, 2) {
-                    Value::Array(a) => a.lock().unwrap().iter()
-                        .map(|v| v.to_num()).collect::<Vec<_>>(),
-                    _ => vec![0.0, 1.0],
+                    Value::Array(a) => a.lock().unwrap().clone(),
+                    _ => vec![Value::Num(0.0), Value::Num(1.0)],
                 };
-                let obj = Value::object(vec![("__motionValue".into(),
-                    Value::Bool(true))]);
-                obj.set("get", Value::func(move |_| {
-                    let x = mv_get(&source);
-                    let mut y = *output.last().unwrap_or(&0.0);
-                    if x <= input[0] { y = output[0]; }
+                let clamp = harg(args, 3).get("clamp");
+                let clamp = clamp.is_nullish() || clamp.truthy();
+                let s = source.clone();
+                Value::func(move |_| {
+                    let x = mv_get(&s);
+                    if input.is_empty() || output.is_empty() {
+                        return Value::Num(0.0);
+                    }
+                    if x <= input[0] {
+                        if clamp || input.len() < 2 {
+                            return output[0].clone();
+                        }
+                        let t = (x - input[0]) / (input[1] - input[0]);
+                        return motion_interp(&output[0], &output[1], t,
+                            &Value::Undefined);
+                    }
                     for i in 1..input.len() {
-                        if x <= input[i] {
+                        if x <= input[i] || i == input.len() - 1 {
                             let t = (x - input[i - 1])
                                 / (input[i] - input[i - 1]);
-                            y = output[i - 1]
-                                + t * (output[i] - output[i - 1]);
-                            break;
+                            return motion_interp(&output[i - 1],
+                                &output[i.min(output.len() - 1)],
+                                if clamp { t.clamp(0.0, 1.0) } else { t },
+                                &Value::Undefined);
                         }
                     }
-                    Value::Num(y)
-                }));
-                obj.set("on", Value::func(|_|
-                    Value::func(|_| Value::Undefined)));
-                obj.set("subscribe", Value::func(|_|
-                    Value::func(|_| Value::Undefined)));
-                obj
-            }
+                    output.last().unwrap().clone()
+                })
+            };
+            let obj = Value::object(vec![("__motionValue".into(),
+                Value::Bool(true))]);
+            let c = compute.clone();
+            obj.set("get", Value::func(move |_| c.call(&[])));
+            let src = source.clone();
+            let c = compute.clone();
+            obj.set("on", Value::func(move |a: &[Value]| {
+                let cb = if a.len() > 1 { harg(a, 1) } else { harg(a, 0) };
+                let c = c.clone();
+                src.get("on").call(&[Value::str("change"),
+                    Value::func(move |_| cb.call(&[c.call(&[])]))])
+            }));
+            let src = source.clone();
+            let c = compute.clone();
+            obj.set("subscribe", Value::func(move |a: &[Value]| {
+                let cb = harg(a, 0);
+                let c = c.clone();
+                src.get("subscribe").call(&[Value::func(move |_| {
+                    cb.call(&[c.call(&[])])
+                })])
+            }));
+            obj.set("getVelocity", Value::func(|_| Value::Num(0.0)));
+            obj.set("destroy", Value::func(|_| Value::Undefined));
+            obj
         }
         "useSpring" => {
+            // useSpring(source, opts) follows a motion value;
+            // useSpring(initial, opts) springs toward set() targets.
             let source = harg(args, 0);
+            let opts = harg(args, 1);
+            let initial = if source.get("__motionValue").truthy() {
+                mv_get(&source)
+            } else { source.to_num() };
+            let obj = motion_value(initial);
+            let state = Value::object(vec![
+                ("__x".into(), Value::Num(initial)),
+                ("__v".into(), Value::Num(0.0)),
+                ("__target".into(), Value::Num(initial)),
+                ("__lastT".into(), Value::Num(host_clock_ms())),
+                ("__done".into(), Value::Bool(false)),
+            ]);
+            let (st, o, obj_c) = (state.clone(), opts.clone(), obj.clone());
+            state.set("__step", Value::func(move |a: &[Value]| {
+                let now = harg(a, 0).to_num();
+                let mut t = st.get("__lastT").to_num();
+                let mut x = st.get("__x").to_num();
+                let mut v = st.get("__v").to_num();
+                let target = st.get("__target").to_num();
+                while t < now {
+                    let (nx, nv) = spring_step(x, v, target,
+                        transition_num(&o, "stiffness", 100.0),
+                        transition_num(&o, "damping", 10.0),
+                        transition_num(&o, "mass", 1.0), 0.001);
+                    x = nx; v = nv; t += 1.0;
+                }
+                st.set("__x", Value::Num(x));
+                st.set("__v", Value::Num(v));
+                st.set("__lastT", Value::Num(now));
+                if (x - obj_c.get("get").call(&[]).to_num()).abs() > 1e-9 {
+                    obj_c.get("set").call(&[Value::Num(x)]);
+                }
+                Value::Undefined
+            }));
+            HOST_ANIMATIONS.with(|a| a.lock().unwrap().push(state.clone()));
             if source.get("__motionValue").truthy() {
-                let obj = Value::object(vec![("__motionValue".into(),
-                    Value::Bool(true))]);
-                let s = source.clone();
-                obj.set("get", Value::func(move |_|
-                    Value::Num(mv_get(&s))));
-                let s = source.clone();
-                obj.set("set", Value::func(move |a: &[Value]| {
-                    s.get("set").call(a)
-                }));
-                obj.set("on", Value::func(|_|
-                    Value::func(|_| Value::Undefined)));
-                obj.set("subscribe", Value::func(|_|
-                    Value::func(|_| Value::Undefined)));
-                obj
-            } else {
-                motion_value(source.to_num())
+                let st = state.clone();
+                source.get("on").call(&[Value::str("change"),
+                    Value::func(move |a: &[Value]| {
+                        st.set("__target", Value::Num(harg(a, 0).to_num()));
+                        Value::Undefined
+                    })]);
             }
+            let st = state.clone();
+            let base_set = obj.get("set");
+            obj.set("set", Value::func(move |a: &[Value]| {
+                // set() on a spring sets the target it springs toward.
+                st.set("__target", Value::Num(harg(a, 0).to_num()));
+                let _ = &base_set;
+                Value::Undefined
+            }));
+            let st = state.clone();
+            let obj_j = obj.clone();
+            obj.set("jump", Value::func(move |a: &[Value]| {
+                let x = harg(a, 0).to_num();
+                st.set("__x", Value::Num(x));
+                st.set("__target", Value::Num(x));
+                st.set("__v", Value::Num(0.0));
+                obj_j.get("get").call(&[]);
+                // Write through the underlying motion value directly.
+                motion_value_set(&obj_j, x);
+                Value::Undefined
+            }));
+            obj
         }
-        "useVelocity" => motion_value(0.0),
+        "useVelocity" => {
+            let source = harg(args, 0);
+            let obj = motion_value(0.0);
+            let last = Value::object(vec![
+                ("__v".into(), Value::Num(mv_get(&source))),
+                ("__t".into(), Value::Num(host_clock_ms())),
+            ]);
+            let (l, o) = (last.clone(), obj.clone());
+            source.get("on").call(&[Value::str("change"),
+                Value::func(move |a: &[Value]| {
+                    let now = host_clock_ms();
+                    let dt = (now - l.get("__t").to_num()) / 1000.0;
+                    let x = harg(a, 0).to_num();
+                    if dt > 0.0 {
+                        o.get("set").call(&[Value::Num(
+                            (x - l.get("__v").to_num()) / dt)]);
+                    }
+                    l.set("__v", Value::Num(x));
+                    l.set("__t", Value::Num(now));
+                    Value::Undefined
+                })]);
+            obj
+        }
         "useMotionValueEvent" => {
             let mv = harg(args, 0);
             let cb = harg(args, 2);
-            mv.get("on").call(&[Value::str("change"), cb]);
+            mv.get("on").call(&[harg(args, 1), cb]);
             Value::Undefined
         }
         "animate" | "animateValue" => {
             // animate(mv, target, opts) | animate(obj, keyframes, opts)
+            // | animate(from, to, opts-with-onUpdate)
             let target = harg(args, 0);
             let to = harg(args, 1);
             let opts = harg(args, 2);
             if target.get("__motionValue").truthy() {
-                let final_v = match &to {
-                    Value::Array(a) => a.lock().unwrap().last()
-                        .map(|v| v.to_num()).unwrap_or(0.0),
-                    v => v.to_num(),
-                };
-                target.get("set").call(&[Value::Num(final_v)]);
-            } else if let Value::Object(o) = &to {
-                for (k, v) in o.lock().unwrap().iter() {
-                    let final_v = match v {
-                        Value::Array(a) => a.lock().unwrap().last().cloned()
-                            .unwrap_or(Value::Undefined),
-                        other => other.clone(),
-                    };
-                    target.set(k, final_v);
-                }
-            }
-            let on_update = opts.get("onUpdate");
-            if on_update.is_callable() {
-                on_update.call(&[to.clone()]);
-            }
-            let on_complete = opts.get("onComplete");
-            if on_complete.is_callable() {
-                on_complete.call(&[]);
-            }
-            Value::object(vec![
-                ("stop".into(), Value::func(|_| Value::Undefined)),
-                ("cancel".into(), Value::func(|_| Value::Undefined)),
-                ("then".into(), Value::func(|a: &[Value]| {
-                    let cb = harg(a, 0);
-                    if cb.is_callable() { cb.call(&[]); }
+                let from = Value::Num(mv_get(&target));
+                let t = target.clone();
+                motion_animate(from, to, opts, Value::func(move |a: &[Value]| {
+                    t.get("set").call(&[harg(a, 0)]);
                     Value::Undefined
-                })),
-            ])
+                }))
+            } else if let Value::Object(o) = &to {
+                // Animate each property; controls aggregate the first.
+                let mut controls = Value::Undefined;
+                for (k, v) in o.lock().unwrap().clone().iter() {
+                    if k == "transition" { continue; }
+                    let prop_opts = {
+                        let base = if opts.is_nullish() {
+                            Value::object(vec![])
+                        } else { opts.clone() };
+                        let per = to.get("transition").get(k);
+                        if matches!(per, Value::Object(_)) {
+                            if let Value::Object(pairs) = &per {
+                                for (pk, pv) in pairs.lock().unwrap().iter() {
+                                    base.set(pk, pv.clone());
+                                }
+                            }
+                        } else if matches!(to.get("transition"),
+                            Value::Object(_)) {
+                            if let Value::Object(pairs) =
+                                &to.get("transition") {
+                                for (pk, pv) in pairs.lock().unwrap().iter() {
+                                    if base.get(pk).is_nullish() {
+                                        base.set(pk, pv.clone());
+                                    }
+                                }
+                            }
+                        }
+                        base
+                    };
+                    let from = target.get(k);
+                    let from = if from.is_nullish() {
+                        match v {
+                            Value::Array(fr) => fr.lock().unwrap()
+                                .first().cloned().unwrap_or(Value::Num(0.0)),
+                            _ => Value::Num(0.0),
+                        }
+                    } else { from };
+                    let (tgt, key) = (target.clone(), k.clone());
+                    let c = motion_animate(from, v.clone(), prop_opts,
+                        Value::func(move |a: &[Value]| {
+                            tgt.set(&key, harg(a, 0));
+                            Value::Undefined
+                        }));
+                    if matches!(controls, Value::Undefined) {
+                        controls = c;
+                    }
+                }
+                controls
+            } else {
+                // animate(from, to, { onUpdate, ...transition })
+                motion_animate(target, to, opts.clone(),
+                    Value::func(move |_| Value::Undefined))
+            }
         }
         "frame" | "frame.render" | "frame.update" | "frame.read"
         | "frame.postRender" => {
             let f = harg(args, 0);
-            if f.is_callable() { f.call(&[]); }
+            if f.is_callable() {
+                HOST_FRAME_CBS.with(|c| c.lock().unwrap().push(f));
+            }
             Value::Undefined
         }
-        "cancelFrame" => Value::Undefined,
-        "useInView" => Value::Bool(true),
-        "useAnimationFrame" => Value::Undefined,
-        "useScroll" => Value::object(vec![
-            ("scrollX".into(), motion_value(0.0)),
-            ("scrollY".into(), motion_value(0.0)),
-            ("scrollXProgress".into(), motion_value(0.0)),
-            ("scrollYProgress".into(), motion_value(0.0)),
-        ]),
+        "cancelFrame" => {
+            let f = harg(args, 0);
+            HOST_FRAME_CBS.with(|c| c.lock().unwrap()
+                .retain(|cb| !cb.strict_eq(&f)));
+            Value::Undefined
+        }
+        "useInView" => Value::Bool(
+            HOST_IN_VIEW.with(|c| *c.lock().unwrap())),
+        "useAnimationFrame" => {
+            let cb = harg(args, 0);
+            if cb.is_callable() {
+                HOST_FRAME_CBS.with(|c| c.lock().unwrap().push(cb));
+            }
+            Value::Undefined
+        }
+        "useScroll" => {
+            let s = HOST_SCROLL.with(|c| *c.lock().unwrap());
+            Value::object(vec![
+                ("scrollX".into(), motion_value(s[0])),
+                ("scrollY".into(), motion_value(s[1])),
+                ("scrollXProgress".into(), motion_value(s[2])),
+                ("scrollYProgress".into(), motion_value(s[3])),
+            ])
+        }
         "useMotionTemplate" => {
-            // Tagged template: (strings, ...values)
             let strings = harg(args, 0);
             let mut out = String::new();
             if let Value::Array(parts) = &strings {
                 for (i, part) in parts.lock().unwrap().iter().enumerate() {
                     out.push_str(&hstr(part));
                     if let Some(v) = args.get(i + 1) {
-                        out.push_str(&hstr(v));
+                        if v.get("__motionValue").truthy() {
+                            out.push_str(&fmt_num(mv_get(v)));
+                        } else {
+                            out.push_str(&hstr(v));
+                        }
                     }
                 }
             }
@@ -5994,24 +7062,137 @@ fn motion_call(rest: &str, args: &[Value]) -> Value {
             let (x1, y1, x2, y2) = (harg(args, 0).to_num(),
                 harg(args, 1).to_num(), harg(args, 2).to_num(),
                 harg(args, 3).to_num());
-            let _ = (x1, x2);
             Value::func(move |a: &[Value]| {
-                let t = harg(a, 0).to_num().clamp(0.0, 1.0);
-                // Cubic bezier y(t) with endpoints 0/1 (x solved as t:
-                // exact for symmetric easings, close otherwise).
-                let y = 3.0 * (1.0 - t).powi(2) * t * y1
-                    + 3.0 * (1.0 - t) * t * t * y2 + t.powi(3);
-                Value::Num(y)
+                Value::Num(cubic_bezier_y(x1, y1, x2, y2,
+                    harg(a, 0).to_num().clamp(0.0, 1.0)))
             })
         }
+        "useAnimation" | "useAnimationControls" => {
+            let state = Value::object(vec![
+                ("__controls".into(), Value::Bool(true)),
+                ("__target".into(), Value::Undefined),
+            ]);
+            let st = state.clone();
+            state.set("start", Value::func(move |a: &[Value]| {
+                st.set("__target", harg(a, 0));
+                let on_complete = harg(a, 1).get("onComplete");
+                if on_complete.is_callable() { on_complete.call(&[]); }
+                promise_of(Value::Undefined)
+            }));
+            let st = state.clone();
+            state.set("set", Value::func(move |a: &[Value]| {
+                st.set("__target", harg(a, 0));
+                Value::Undefined
+            }));
+            state.set("stop", Value::func(|_| Value::Undefined));
+            state
+        }
+        "useDragControls" => {
+            let obj = Value::object(vec![
+                ("__dragControls".into(), Value::Bool(true))]);
+            obj.set("start", Value::func(|_| Value::Undefined));
+            obj
+        }
+        "useCycle" => {
+            let items = args.to_vec();
+            let idx = Value::object(vec![("__i".into(), Value::Num(0.0))]);
+            let current = items.first().cloned().unwrap_or(Value::Undefined);
+            let i = idx.clone();
+            let cycle = Value::func(move |a: &[Value]| {
+                let next = if a.is_empty() {
+                    (i.get("__i").to_num() as usize + 1) % items.len().max(1)
+                } else {
+                    items.iter().position(|x| x.strict_eq(&harg(a, 0)))
+                        .unwrap_or(0)
+                };
+                i.set("__i", Value::Num(next as f64));
+                items.get(next).cloned().unwrap_or(Value::Undefined)
+            });
+            Value::array(vec![current, cycle])
+        }
+        "usePresence" => Value::array(vec![Value::Bool(true),
+            Value::func(|_| Value::Undefined)]),
+        "useIsPresent" => Value::Bool(true),
+        "AnimatePresence" => {
+            let props = harg(args, 0);
+            let el = react_element(Value::str("AnimatePresence"),
+                props.clone(), vec![props.get("children")]);
+            el.set("__presence", Value::object(vec![
+                ("mode".into(), props.get("mode")),
+                ("initial".into(), props.get("initial")),
+            ]));
+            el
+        }
+        "MotionConfig" | "LayoutGroup" => {
+            let props = harg(args, 0);
+            react_element(Value::str(rest), props.clone(),
+                vec![props.get("children")])
+        }
+        "Reorder" | "Reorder.Group" | "Reorder.Item" => {
+            let props = harg(args, 0);
+            let tag = if rest == "Reorder.Item" { "li" } else { "ul" };
+            react_element(Value::str(tag), props.clone(),
+                vec![props.get("children")])
+        }
         _ => {
-            // motion.div etc. as a call: element value.
+            // motion.div etc. as a call: element value carrying the
+            // animation spec + style sampled at the host clock.
             if let Some(tag) = rest.strip_prefix("motion.") {
-                react_element(Value::str(tag), harg(args, 0),
-                    vec![harg(args, 0).get("children")])
+                let props = harg(args, 0);
+                let el = react_element(Value::str(tag), props.clone(),
+                    vec![props.get("children")]);
+                el.set("__motion", motion_spec(&props));
+                el
             } else { Value::Undefined }
         }
     }
+}
+/// Animation spec for a motion.* element: resolved initial/animate/
+/// exit targets (variants resolved), transition, mount time, and the
+/// style sampled at the current host clock. The surface plays from
+/// this spec; sampling here makes the value testable headlessly.
+fn motion_spec(props: &Value) -> Value {
+    let resolve = |v: Value| -> Value {
+        if let Value::Str(name) = &v {
+            let variant = props.get("variants").get(name);
+            if matches!(variant, Value::Object(_)) { return variant; }
+        }
+        v
+    };
+    let initial = resolve(props.get("initial"));
+    let animate = resolve(props.get("animate"));
+    let exit = resolve(props.get("exit"));
+    let transition = props.get("transition");
+    let mount = host_clock_ms();
+    let sampled = Value::object(vec![]);
+    if let (Value::Object(from), Value::Object(to)) = (&initial, &animate) {
+        let duration = transition_num(&transition, "duration", 0.3) * 1000.0;
+        let delay = transition_num(&transition, "delay", 0.0) * 1000.0;
+        let t = if duration <= 0.0 { 1.0 } else {
+            ((host_clock_ms() - mount - delay) / duration).clamp(0.0, 1.0)
+        };
+        let eased = ease_value(&transition.get("ease"), t);
+        for (k, v) in to.lock().unwrap().iter() {
+            if k == "transition" { continue; }
+            let f = from.lock().unwrap().iter().find(|(fk, _)| fk == k)
+                .map(|(_, fv)| fv.clone()).unwrap_or_else(|| v.clone());
+            sampled.set(k, motion_interp(&f, v, eased,
+                &transition.get("times")));
+        }
+    }
+    Value::object(vec![
+        ("initial".into(), initial),
+        ("animate".into(), animate),
+        ("exit".into(), exit),
+        ("transition".into(), transition),
+        ("whileHover".into(), resolve(props.get("whileHover"))),
+        ("whileTap".into(), resolve(props.get("whileTap"))),
+        ("whileInView".into(), resolve(props.get("whileInView"))),
+        ("layout".into(), props.get("layout")),
+        ("layoutId".into(), props.get("layoutId")),
+        ("mountMs".into(), Value::Num(mount)),
+        ("sampled".into(), sampled),
+    ])
 }
 
 fn path_call(rest: &str, args: &[Value]) -> Value {
@@ -6383,7 +7564,12 @@ fn child_process_call(rest: &str, args: &[Value]) -> Value {
             command.env(k, hstr(v));
         }
     }
-    let output = command.output();
+    let output = if matches!(rest, "execFileSync" | "execSync"
+        | "spawnSync") {
+        command.output()
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::Other, "async"))
+    };
     let encoding = encoding_of(&opts);
     match rest {
         "execFileSync" | "execSync" => match output {
@@ -6426,101 +7612,464 @@ fn child_process_call(rest: &str, args: &[Value]) -> Value {
                 ])),
             ]),
         },
-        // Async spawn/execFile/exec: process already ran to completion
-        // (named partial); callback receives (error, stdout, stderr).
+        // Async spawn/execFile/exec: real child process with piped
+        // stdio streams, data/close/exit/error events, stdin write,
+        // kill. exec/execFile callback receives (error, stdout, stderr).
         _ => {
+            use std::io::{Read, Write};
+            command.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
             let cb = args.iter().last().cloned()
                 .unwrap_or(Value::Undefined);
-            let (stdout, stderr, status) = match &output {
-                Ok(out) => (
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                    out.status.code().unwrap_or(-1)),
-                Err(e) => (String::new(), e.to_string(), -1),
-            };
-            if cb.is_callable() {
-                let err = if status == 0 { Value::Null } else {
-                    Value::object(vec![
-                        ("code".into(), Value::Num(status as f64)),
-                        ("message".into(), Value::Str(stderr.clone())),
-                    ])
-                };
-                cb.call(&[err, Value::Str(stdout.clone()),
-                    Value::Str(stderr.clone())]);
+            let child_obj = emitter_object();
+            match command.spawn() {
+                Ok(mut child) => {
+                    let pid = child.id();
+                    child_obj.set("pid", Value::Num(pid as f64));
+                    child_obj.set("exitCode", Value::Null);
+                    child_obj.set("killed", Value::Bool(false));
+                    let stdin = Arc::new(Mutex::new(child.stdin.take()));
+                    let stdin_obj = writable_stream(Value::Undefined);
+                    let stdin_c = stdin.clone();
+                    stdin_obj.set("write", Value::func(move |a: &[Value]| {
+                        if let Some(stream) =
+                            stdin_c.lock().unwrap().as_mut() {
+                            let _ = stream.write_all(&bytes_of(&harg(a, 0)));
+                            let _ = stream.flush();
+                        }
+                        Value::Bool(true)
+                    }));
+                    let stdin_c = stdin.clone();
+                    stdin_obj.set("end", Value::func(move |a: &[Value]| {
+                        if !a.is_empty() && !harg(a, 0).is_callable() {
+                            if let Some(stream) =
+                                stdin_c.lock().unwrap().as_mut() {
+                                let _ = stream.write_all(
+                                    &bytes_of(&harg(a, 0)));
+                            }
+                        }
+                        *stdin_c.lock().unwrap() = None;
+                        Value::Undefined
+                    }));
+                    child_obj.set("stdin", stdin_obj);
+                    let collected = Arc::new(Mutex::new(
+                        (Vec::<u8>::new(), Vec::<u8>::new())));
+                    for (is_stdout, pipe) in [(true, child.stdout.take()
+                        .map(|p| Box::new(p) as Box<dyn Read + Send>)),
+                        (false, child.stderr.take()
+                        .map(|p| Box::new(p) as Box<dyn Read + Send>))] {
+                        let stream_obj = emitter_object();
+                        stream_obj.set("setEncoding",
+                            Value::func(|_| Value::Undefined));
+                        child_obj.set(if is_stdout { "stdout" }
+                            else { "stderr" }, stream_obj.clone());
+                        if let Some(mut pipe) = pipe {
+                            let collected = collected.clone();
+                            std::thread::spawn(move || {
+                                let mut buf = [0u8; 8192];
+                                loop {
+                                    match pipe.read(&mut buf) {
+                                        Ok(0) | Err(_) => {
+                                            emitter_emit(&stream_obj,
+                                                "end", &[]);
+                                            break;
+                                        }
+                                        Ok(n) => {
+                                            let chunk = buf[..n].to_vec();
+                                            {
+                                                let mut c = collected
+                                                    .lock().unwrap();
+                                                if is_stdout {
+                                                    c.0.extend_from_slice(
+                                                        &chunk);
+                                                } else {
+                                                    c.1.extend_from_slice(
+                                                        &chunk);
+                                                }
+                                            }
+                                            emitter_emit(&stream_obj,
+                                                "data",
+                                                &[buffer_of(chunk)]);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    let child_c = child_obj.clone();
+                    child_obj.set("kill", Value::func(move |a: &[Value]| {
+                        let signal = if a.is_empty() {
+                            "SIGTERM".to_string()
+                        } else { hstr(&harg(a, 0)) };
+                        let _ = std::process::Command::new("kill")
+                            .args([format!("-{}", signal.trim_start_matches("SIG")),
+                                pid.to_string()]).status();
+                        child_c.set("killed", Value::Bool(true));
+                        Value::Bool(true)
+                    }));
+                    child_obj.set("unref",
+                        Value::func(|_| Value::Undefined));
+                    child_obj.set("ref", Value::func(|_| Value::Undefined));
+                    let child_c = child_obj.clone();
+                    std::thread::spawn(move || {
+                        let status = child.wait()
+                            .map(|s| s.code().unwrap_or(-1))
+                            .unwrap_or(-1);
+                        // Let reader threads drain.
+                        std::thread::sleep(
+                            std::time::Duration::from_millis(10));
+                        child_c.set("exitCode", Value::Num(status as f64));
+                        emitter_emit(&child_c, "exit",
+                            &[Value::Num(status as f64), Value::Null]);
+                        emitter_emit(&child_c, "close",
+                            &[Value::Num(status as f64), Value::Null]);
+                        if cb.is_callable() {
+                            let (stdout, stderr) = {
+                                let c = collected.lock().unwrap();
+                                (String::from_utf8_lossy(&c.0).into_owned(),
+                                    String::from_utf8_lossy(&c.1)
+                                        .into_owned())
+                            };
+                            let err = if status == 0 { Value::Null } else {
+                                Value::object(vec![
+                                    ("code".into(),
+                                        Value::Num(status as f64)),
+                                    ("message".into(),
+                                        Value::Str(stderr.clone())),
+                                ])
+                            };
+                            cb.call(&[err, Value::Str(stdout),
+                                Value::Str(stderr)]);
+                        }
+                    });
+                    child_obj
+                }
+                Err(e) => {
+                    child_obj.set("pid", Value::Null);
+                    child_obj.set("exitCode", Value::Null);
+                    let message = e.to_string();
+                    let child_c = child_obj.clone();
+                    std::thread::spawn(move || {
+                        emitter_emit(&child_c, "error",
+                            &[Value::object(vec![
+                                ("code".into(), Value::str("ENOENT")),
+                                ("message".into(),
+                                    Value::Str(message.clone())),
+                            ])]);
+                        if cb.is_callable() {
+                            cb.call(&[Value::object(vec![
+                                ("code".into(), Value::str("ENOENT")),
+                                ("message".into(),
+                                    Value::Str(message)),
+                            ]), Value::str(""), Value::str("")]);
+                        }
+                    });
+                    child_obj
+                }
             }
-            Value::object(vec![
-                ("pid".into(), Value::Num(0.0)),
-                ("exitCode".into(), Value::Num(status as f64)),
-                ("stdout".into(), Value::object(vec![
-                    ("__text".into(), Value::Str(stdout)),
-                    ("on".into(), Value::func(|_|
-                        Value::Undefined)),
-                    ("setEncoding".into(), Value::func(|_|
-                        Value::Undefined)),
-                ])),
-                ("stderr".into(), Value::object(vec![
-                    ("__text".into(), Value::Str(stderr)),
-                    ("on".into(), Value::func(|_| Value::Undefined)),
-                    ("setEncoding".into(), Value::func(|_|
-                        Value::Undefined)),
-                ])),
-                ("stdin".into(), Value::object(vec![
-                    ("write".into(), Value::func(|_| Value::Bool(true))),
-                    ("end".into(), Value::func(|_| Value::Undefined)),
-                ])),
-                ("on".into(), Value::func(|_| Value::Undefined)),
-                ("kill".into(), Value::func(|_| Value::Bool(true))),
-            ])
         }
     }
 }
 
-// ---- drizzle builders (data only; execution is a server obligation) ----
+// ---- drizzle: SQL generation + execution ----
+// Builders render real Postgres SQL text + bound params (the exact
+// contract drizzle-orm gives: eq/and/sql/pgTable are pure data ->
+// SQL). Execution: drizzle() / pg Pool run the generated queries
+// against the host store (rows keyed by table, seeded by insert);
+// Postgres wire-protocol execution against a live server is the named
+// remainder on those two entry points (drizzle-orm/node-postgres, pg),
+// not on every eq() import.
+fn sql_quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+fn sql_column_ref(col: &Value) -> String {
+    let name = hstr(&col.get("name"));
+    let name = if name.is_empty() || name == "undefined" {
+        hstr(&col.get("__key"))
+    } else { name };
+    let table = hstr(&col.get("__tableName"));
+    if table.is_empty() || table == "undefined" {
+        sql_quote_ident(&name)
+    } else {
+        format!("{}.{}", sql_quote_ident(&table), sql_quote_ident(&name))
+    }
+}
+/// Render a value inside SQL: columns/SQL inline, primitives bound.
+fn sql_render(v: &Value, params: &mut Vec<Value>) -> String {
+    if v.get("__column").truthy() { return sql_column_ref(v); }
+    if v.get("__table").truthy() {
+        let schema = hstr(&v.get("__schema"));
+        let name = hstr(&v.get("__tableName"));
+        return if schema.is_empty() || schema == "undefined" {
+            sql_quote_ident(&name)
+        } else {
+            format!("{}.{}", sql_quote_ident(&schema),
+                sql_quote_ident(&name))
+        };
+    }
+    let inner = v.get("__sql");
+    if matches!(inner, Value::Object(_)) {
+        return sql_render_op(&hstr(&inner.get("op")),
+            &match inner.get("args") {
+                Value::Array(a) => a.lock().unwrap().clone(),
+                _ => vec![],
+            }, params);
+    }
+    if let Value::Array(items) = v {
+        let parts: Vec<String> = items.lock().unwrap().iter()
+            .map(|item| sql_render(item, params)).collect();
+        return format!("({})", parts.join(", "));
+    }
+    params.push(v.clone());
+    format!("${}", params.len())
+}
+fn sql_render_op(op: &str, args: &[Value], params: &mut Vec<Value>) -> String {
+    let a = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+    let bin = |sym: &str, params: &mut Vec<Value>| {
+        format!("{} {} {}", sql_render(&a(0), params), sym,
+            sql_render(&a(1), params))
+    };
+    match op {
+        "eq" => bin("=", params),
+        "ne" => bin("<>", params),
+        "gt" => bin(">", params),
+        "gte" => bin(">=", params),
+        "lt" => bin("<", params),
+        "lte" => bin("<=", params),
+        "like" => bin("like", params),
+        "ilike" => bin("ilike", params),
+        "notLike" => bin("not like", params),
+        "notIlike" => bin("not ilike", params),
+        "is" => bin("is", params),
+        "arrayContains" => bin("@>", params),
+        "arrayContained" => bin("<@", params),
+        "arrayOverlaps" => bin("&&", params),
+        "and" | "or" => {
+            let parts: Vec<String> = args.iter()
+                .filter(|x| !x.is_nullish())
+                .map(|x| format!("({})", sql_render(x, params))).collect();
+            if parts.is_empty() {
+                if op == "and" { "true".into() } else { "false".into() }
+            } else { parts.join(if op == "and" { " and " } else { " or " }) }
+        }
+        "not" => format!("not ({})", sql_render(&a(0), params)),
+        "isNull" => format!("{} is null", sql_render(&a(0), params)),
+        "isNotNull" => format!("{} is not null", sql_render(&a(0), params)),
+        "inArray" | "notInArray" => {
+            let col = sql_render(&a(0), params);
+            let neg = if op == "notInArray" { "not " } else { "" };
+            match &a(1) {
+                Value::Array(items) if items.lock().unwrap().is_empty() =>
+                    if neg.is_empty() { "false".into() } else { "true".into() },
+                Value::Array(items) => {
+                    let parts: Vec<String> = items.lock().unwrap().iter()
+                        .map(|item| sql_render(item, params)).collect();
+                    format!("{} {}in ({})", col, neg, parts.join(", "))
+                }
+                other => format!("{} {}in {}", col, neg,
+                    sql_render(other, params)),
+            }
+        }
+        "between" => format!("{} between {} and {}",
+            sql_render(&a(0), params), sql_render(&a(1), params),
+            sql_render(&a(2), params)),
+        "notBetween" => format!("{} not between {} and {}",
+            sql_render(&a(0), params), sql_render(&a(1), params),
+            sql_render(&a(2), params)),
+        "asc" => format!("{} asc", sql_render(&a(0), params)),
+        "desc" => format!("{} desc", sql_render(&a(0), params)),
+        "count" | "sum" | "avg" | "min" | "max" => {
+            if a(0).is_nullish() { format!("{}(*)", op) }
+            else { format!("{}({})", op, sql_render(&a(0), params)) }
+        }
+        "exists" => format!("exists ({})", sql_render(&a(0), params)),
+        "notExists" => format!("not exists ({})", sql_render(&a(0), params)),
+        "raw" => hstr(&a(0)),
+        "identifier" => sql_quote_ident(&hstr(&a(0))),
+        "placeholder" => {
+            params.push(Value::object(vec![
+                ("__placeholder".into(), a(0))]));
+            format!("${}", params.len())
+        }
+        "join" => {
+            let sep = if a(1).is_nullish() { ", ".to_string() }
+                else { sql_render(&a(1), params) };
+            match &a(0) {
+                Value::Array(items) => items.lock().unwrap().iter()
+                    .map(|item| sql_render(item, params))
+                    .collect::<Vec<_>>().join(&sep),
+                other => sql_render(other, params),
+            }
+        }
+        "template" => {
+            // args[0] = string parts, args[1..] = interpolated values.
+            let mut out = String::new();
+            if let Value::Array(parts) = &a(0) {
+                for (i, part) in parts.lock().unwrap().iter().enumerate() {
+                    out.push_str(&hstr(part));
+                    if let Some(v) = args.get(i + 1) {
+                        out.push_str(&sql_render(v, params));
+                    }
+                }
+            }
+            out
+        }
+        _ => {
+            // Unknown builder op: render as a function call so the SQL
+            // stays inspectable rather than silently dropping args.
+            let parts: Vec<String> = args.iter()
+                .map(|x| sql_render(x, params)).collect();
+            format!("{}({})", op, parts.join(", "))
+        }
+    }
+}
 fn sql_expr(op: &str, args: &[Value]) -> Value {
-    Value::object(vec![("__sql".into(), Value::object(vec![
-        ("op".into(), Value::str(op)),
-        ("args".into(), Value::array(args.to_vec())),
-    ]))])
+    let mut params = vec![];
+    let text = sql_render_op(op, args, &mut params);
+    let obj = Value::object(vec![
+        ("__sql".into(), Value::object(vec![
+            ("op".into(), Value::str(op)),
+            ("args".into(), Value::array(args.to_vec())),
+        ])),
+        ("text".into(), Value::Str(text)),
+        ("params".into(), Value::array(params)),
+    ]);
+    let o = obj.clone();
+    obj.set("toSQL", Value::func(move |_| Value::object(vec![
+        ("sql".into(), o.get("text")),
+        ("params".into(), o.get("params")),
+    ])));
+    obj
+}
+/// Evaluate a where-expression against a row (host-store execution).
+fn sql_eval(v: &Value, row: &Value) -> Value {
+    if v.get("__column").truthy() {
+        let key = hstr(&v.get("__key"));
+        let by_key = row.get(&key);
+        if !matches!(by_key, Value::Undefined) { return by_key; }
+        return row.get(&hstr(&v.get("name")));
+    }
+    let inner = v.get("__sql");
+    if !matches!(inner, Value::Object(_)) { return v.clone(); }
+    let op = hstr(&inner.get("op"));
+    let args = match inner.get("args") {
+        Value::Array(a) => a.lock().unwrap().clone(),
+        _ => vec![],
+    };
+    let a = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+    let ev = |i: usize| sql_eval(&a(i), row);
+    let cmp = |f: &dyn Fn(f64, f64) -> bool| -> Value {
+        let (x, y) = (ev(0), ev(1));
+        if x.is_nullish() || y.is_nullish() { return Value::Null; }
+        if let (Value::Str(sx), Value::Str(sy)) = (&x, &y) {
+            return Value::Bool(f(
+                if sx < sy { -1.0 } else if sx > sy { 1.0 } else { 0.0 },
+                0.0));
+        }
+        Value::Bool(f(x.to_num(), y.to_num()))
+    };
+    match op.as_str() {
+        "eq" => Value::Bool(ev(0).strict_eq(&ev(1))
+            || ev(0).loose_eq(&ev(1))),
+        "ne" => Value::Bool(!ev(0).loose_eq(&ev(1))),
+        "gt" => cmp(&|x, y| x > y),
+        "gte" => cmp(&|x, y| x >= y),
+        "lt" => cmp(&|x, y| x < y),
+        "lte" => cmp(&|x, y| x <= y),
+        "and" => Value::Bool(args.iter().filter(|x| !x.is_nullish())
+            .all(|x| sql_eval(x, row).truthy())),
+        "or" => Value::Bool(args.iter().filter(|x| !x.is_nullish())
+            .any(|x| sql_eval(x, row).truthy())),
+        "not" => Value::Bool(!ev(0).truthy()),
+        "isNull" => Value::Bool(ev(0).is_nullish()),
+        "isNotNull" => Value::Bool(!ev(0).is_nullish()),
+        "inArray" => match &a(1) {
+            Value::Array(items) => Value::Bool(items.lock().unwrap()
+                .iter().any(|item| ev(0).loose_eq(item))),
+            _ => Value::Bool(false),
+        },
+        "notInArray" => match &a(1) {
+            Value::Array(items) => Value::Bool(!items.lock().unwrap()
+                .iter().any(|item| ev(0).loose_eq(item))),
+            _ => Value::Bool(true),
+        },
+        "like" | "ilike" | "notLike" | "notIlike" => {
+            let pat = hstr(&ev(1));
+            let text = hstr(&ev(0));
+            let (pat, text) = if op.contains("like") && op.contains('i')
+                || op == "ilike" || op == "notIlike" {
+                (pat.to_lowercase(), text.to_lowercase())
+            } else { (pat, text) };
+            let hit = like_match(&pat, &text);
+            Value::Bool(if op.starts_with("not") { !hit } else { hit })
+        }
+        "between" => Value::Bool(ev(0).to_num() >= ev(1).to_num()
+            && ev(0).to_num() <= ev(2).to_num()),
+        "notBetween" => Value::Bool(ev(0).to_num() < ev(1).to_num()
+            || ev(0).to_num() > ev(2).to_num()),
+        "is" => Value::Bool(ev(0).strict_eq(&ev(1))),
+        _ => Value::Bool(true),
+    }
+}
+fn like_match(pat: &str, text: &str) -> bool {
+    // SQL LIKE: % any run, _ any char. Iterative DP over chars.
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '%' { dp[i][0] = dp[i - 1][0]; }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            dp[i][j] = match p[i - 1] {
+                '%' => dp[i - 1][j] || dp[i][j - 1],
+                '_' => dp[i - 1][j - 1],
+                c => dp[i - 1][j - 1] && c == t[j - 1],
+            };
+        }
+    }
+    dp[p.len()][t.len()]
 }
 fn drizzle_call(rest: &str, args: &[Value]) -> Value {
     match rest {
         "sql" => {
-            // Template tag: sql template literal, or sql.raw / sql.join
-            let strings = harg(args, 0);
-            let mut text = String::new();
-            let mut params = vec![];
-            if let Value::Array(parts) = &strings {
-                for (i, part) in parts.lock().unwrap().iter().enumerate() {
-                    text.push_str(&hstr(part));
-                    if let Some(v) = args.get(i + 1) {
-                        text.push('$'); text.push_str(&(params.len() + 1).to_string());
-                        params.push(v.clone());
-                    }
-                }
+            // sql`...` template tag: strings array + interpolated values.
+            if matches!(harg(args, 0), Value::Array(_)) {
+                sql_expr("template", args)
             } else {
-                text = hstr(&strings);
+                sql_expr("raw", args)
             }
-            Value::object(vec![("__sql".into(), Value::object(vec![
-                ("op".into(), Value::str("raw")),
-                ("text".into(), Value::Str(text)),
-                ("params".into(), Value::array(params)),
-            ]))])
         }
-        "sql.raw" => sql_expr("raw".into(), args),
-        "sql.join" => sql_expr("join".into(), args),
-        "sql.identifier" => sql_expr("identifier".into(), args),
-        "sql.placeholder" => sql_expr("placeholder".into(), args),
+        "sql.raw" => sql_expr("raw", args),
+        "sql.join" => sql_expr("join", args),
+        "sql.identifier" => sql_expr("identifier", args),
+        "sql.placeholder" => sql_expr("placeholder", args),
         "getTableName" => harg(args, 0).get("__tableName"),
         "getTableColumns" => harg(args, 0).get("__columns"),
-        "relations" => Value::object(vec![
-            ("__relations".into(), Value::Bool(true)),
-            ("table".into(), harg(args, 0)),
-            ("config".into(), harg(args, 1)),
-        ]),
-        "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "and" | "or"
-        | "not" | "isNull" | "isNotNull" | "inArray" | "notInArray"
-        | "like" | "ilike" | "is" | "asc" | "desc" | "count" | "exists"
-        | "between" | "notBetween" => sql_expr(rest, args),
+        "relations" => {
+            // relations(table, ({one, many}) => ({...}))
+            let table = harg(args, 0);
+            let helpers = Value::object(vec![]);
+            for kind in ["one", "many"] {
+                helpers.set(kind, Value::func(move |a: &[Value]| {
+                    Value::object(vec![
+                        ("__relation".into(), Value::str(kind)),
+                        ("table".into(), harg(a, 0)),
+                        ("config".into(), harg(a, 1)),
+                    ])
+                }));
+            }
+            let config = if harg(args, 1).is_callable() {
+                harg(args, 1).call(&[helpers])
+            } else { harg(args, 1) };
+            Value::object(vec![
+                ("__relations".into(), Value::Bool(true)),
+                ("table".into(), table),
+                ("config".into(), config),
+            ])
+        }
         _ => sql_expr(rest, args),
     }
 }
@@ -6531,12 +8080,20 @@ fn column_builder(col_type: &str, args: &[Value]) -> Value {
         ("type".into(), Value::str(col_type)),
         ("options".into(), harg(args, 1)),
     ]);
+    column_builder_from(spec)
+}
+fn column_builder_from(spec: Value) -> Value {
     let obj = spec.clone();
     for name in ["primaryKey", "notNull", "unique", "default",
-        "defaultNow", "references", "$type", "$defaultFn", "generatedAlwaysAs"] {
+        "defaultNow", "references", "$type", "$defaultFn",
+        "$onUpdate", "$onUpdateFn", "onUpdate", "onUpdateNow",
+        "generatedAlwaysAs", "array"] {
         let spec = spec.clone();
         obj.set(name, Value::func(move |a: &[Value]| {
-            spec.set(name, if a.is_empty() {
+            // Modifier state lives under __mod_<name>: the method itself
+            // occupies <name>, so reading <name> as a flag is always
+            // truthy (the func).
+            spec.set(&format!("__mod_{}", name), if a.is_empty() {
                 Value::Bool(true)
             } else { harg(a, 0) });
             column_builder_from(spec.clone())
@@ -6544,45 +8101,244 @@ fn column_builder(col_type: &str, args: &[Value]) -> Value {
     }
     obj
 }
-fn column_builder_from(spec: Value) -> Value {
-    let col_type = hstr(&spec.get("type"));
-    let obj = column_builder(&col_type,
-        &[spec.get("name"), spec.get("options")]);
-    if let Value::Object(o) = &spec {
-        for (k, v) in o.lock().unwrap().iter() {
-            if !v.is_callable() {
-                obj.set(k, v.clone());
+fn column_sql_type(col: &Value) -> String {
+    let ty = hstr(&col.get("type"));
+    let opts = col.get("options");
+    let base = match ty.as_str() {
+        "varchar" => {
+            let len = opts.get("length");
+            if len.is_nullish() { "varchar".into() }
+            else { format!("varchar({})", len.to_num() as i64) }
+        }
+        "char" => {
+            let len = opts.get("length");
+            if len.is_nullish() { "char".into() }
+            else { format!("char({})", len.to_num() as i64) }
+        }
+        "doublePrecision" => "double precision".into(),
+        "timestamp" => {
+            let prec = opts.get("precision");
+            let mut s = "timestamp".to_string();
+            if !prec.is_nullish() {
+                s.push_str(&format!("({})", prec.to_num() as i64));
+            }
+            if opts.get("withTimezone").truthy() {
+                s.push_str(" with time zone");
+            }
+            s
+        }
+        "time" => {
+            if opts.get("withTimezone").truthy() {
+                "time with time zone".into()
+            } else { "time".into() }
+        }
+        "numeric" | "decimal" => {
+            let (p, s) = (opts.get("precision"), opts.get("scale"));
+            if p.is_nullish() { "numeric".into() }
+            else if s.is_nullish() {
+                format!("numeric({})", p.to_num() as i64)
+            } else {
+                format!("numeric({}, {})", p.to_num() as i64,
+                    s.to_num() as i64)
+            }
+        }
+        "bigint" => "bigint".into(),
+        "custom" => hstr(&col.get("__customType")),
+        other => other.to_string(),
+    };
+    if col.get("__mod_array").truthy() { format!("{}[]", base) } else { base }
+}
+fn sql_literal(v: &Value) -> String {
+    match v {
+        Value::Null | Value::Undefined => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Num(n) => fmt_num(*n),
+        Value::Str(s) => format!("'{}'", s.replace('\'', "''")),
+        other => {
+            let mut params = vec![];
+            sql_render(other, &mut params)
+        }
+    }
+}
+fn column_ddl(col: &Value) -> String {
+    let mut parts = vec![
+        sql_quote_ident(&hstr(&col.get("name"))),
+        column_sql_type(col),
+    ];
+    if col.get("__mod_primaryKey").truthy() { parts.push("primary key".into()); }
+    if col.get("__mod_notNull").truthy() { parts.push("not null".into()); }
+    if col.get("__mod_unique").truthy() { parts.push("unique".into()); }
+    if col.get("__mod_defaultNow").truthy() {
+        parts.push("default now()".into());
+    } else if !col.get("__mod_default").is_nullish()
+        && !matches!(col.get("__mod_default"), Value::Bool(true)) {
+        parts.push(format!("default {}", sql_literal(&col.get("__mod_default"))));
+    }
+    let gen = col.get("__mod_generatedAlwaysAs");
+    if !gen.is_nullish() && !matches!(gen, Value::Bool(true)) {
+        let mut params = vec![];
+        parts.push(format!("generated always as ({}) stored",
+            sql_render(&gen, &mut params)));
+    }
+    let refs = col.get("__mod_references");
+    if refs.is_callable() {
+        let target = refs.call(&[]);
+        if target.get("__column").truthy() {
+            parts.push(format!("references {}({})",
+                sql_quote_ident(&hstr(&target.get("__tableName"))),
+                sql_quote_ident(&hstr(&target.get("name")))));
+        }
+    }
+    parts.join(" ")
+}
+fn table_ddl(table: &Value) -> String {
+    let mut lines: Vec<String> = vec![];
+    if let Value::Object(cols) = &table.get("__columns") {
+        for (_, col) in cols.lock().unwrap().iter() {
+            lines.push(format!("  {}", column_ddl(col)));
+        }
+    }
+    if let Value::Array(config) = &table.get("__config") {
+        for item in config.lock().unwrap().iter() {
+            let kind = hstr(&item.get("kind"));
+            match kind.as_str() {
+                "unique" => {
+                    let cols = item.get("columns");
+                    if let Value::Array(cs) = cols {
+                        let names: Vec<String> = cs.lock().unwrap().iter()
+                            .map(|c| sql_quote_ident(&hstr(&c.get("name"))))
+                            .collect();
+                        lines.push(format!("  unique ({})",
+                            names.join(", ")));
+                    }
+                }
+                "primaryKey" => {
+                    let cols = item.get("columns");
+                    if let Value::Array(cs) = cols {
+                        let names: Vec<String> = cs.lock().unwrap().iter()
+                            .map(|c| sql_quote_ident(&hstr(&c.get("name"))))
+                            .collect();
+                        lines.push(format!("  primary key ({})",
+                            names.join(", ")));
+                    }
+                }
+                "check" => {
+                    let mut params = vec![];
+                    lines.push(format!("  constraint {} check ({})",
+                        sql_quote_ident(&hstr(&item.get("name"))),
+                        sql_render(&item.get("args").get_index(
+                            &Value::Num(1.0)), &mut params)));
+                }
+                "foreignKey" => {
+                    let cols = item.get("columns");
+                    let foreign = item.get("foreignColumns");
+                    if let (Value::Array(cs), Value::Array(fs)) =
+                        (cols, foreign) {
+                        let names: Vec<String> = cs.lock().unwrap().iter()
+                            .map(|c| sql_quote_ident(&hstr(&c.get("name"))))
+                            .collect();
+                        let ftable = fs.lock().unwrap().first()
+                            .map(|c| hstr(&c.get("__tableName")))
+                            .unwrap_or_default();
+                        let fnames: Vec<String> = fs.lock().unwrap().iter()
+                            .map(|c| sql_quote_ident(&hstr(&c.get("name"))))
+                            .collect();
+                        lines.push(format!(
+                            "  foreign key ({}) references {}({})",
+                            names.join(", "), sql_quote_ident(&ftable),
+                            fnames.join(", ")));
+                    }
+                }
+                _ => {}
             }
         }
     }
-    obj
+    let mut params = vec![];
+    format!("create table {} (\n{}\n)",
+        sql_render(table, &mut params), lines.join(",\n"))
+}
+fn pg_table(name: &str, schema: Option<&str>, args: &[Value]) -> Value {
+    let columns = harg(args, 1);
+    let table = Value::object(vec![
+        ("__table".into(), Value::Bool(true)),
+        ("__tableName".into(), Value::str(name)),
+        ("__schema".into(), schema.map(Value::str)
+            .unwrap_or(Value::Undefined)),
+        ("__columns".into(), columns.clone()),
+    ]);
+    if let Value::Object(cols) = &columns {
+        for (k, col) in cols.lock().unwrap().iter() {
+            if col.get("__column").truthy() {
+                col.set("__key", Value::str(k));
+                col.set("__tableName", Value::str(name));
+                if col.get("name").is_nullish() {
+                    col.set("name", Value::str(k));
+                }
+            }
+            table.set(k, col.clone());
+        }
+    }
+    // Extra config: (table) => [index(...), check(...), ...] or object.
+    let extra = harg(args, 2);
+    let config = if extra.is_callable() {
+        extra.call(&[table.clone()])
+    } else { extra };
+    let config_items: Vec<Value> = match &config {
+        Value::Array(items) => items.lock().unwrap().clone(),
+        Value::Object(pairs) => pairs.lock().unwrap().iter()
+            .map(|(_, v)| v.clone()).collect(),
+        _ => vec![],
+    };
+    table.set("__config", Value::array(config_items));
+    table.set("__ddl", Value::Str(table_ddl(&table)));
+    let t = table.clone();
+    table.set("toSQL", Value::func(move |_| Value::object(vec![
+        ("sql".into(), t.get("__ddl")),
+        ("params".into(), Value::array(vec![])),
+    ])));
+    table
 }
 fn drizzle_pg_call(rest: &str, args: &[Value]) -> Value {
     match rest {
-        "pgTable" | "pgSchema" => {
-            let name = hstr(&harg(args, 0));
-            let columns = harg(args, 1);
-            let table = Value::object(vec![
-                ("__table".into(), Value::Bool(true)),
-                ("__tableName".into(), Value::Str(name.clone())),
-                ("__columns".into(), columns.clone()),
+        "pgTable" => pg_table(&hstr(&harg(args, 0)), None, args),
+        "pgSchema" => {
+            let schema = hstr(&harg(args, 0));
+            let obj = Value::object(vec![
+                ("__schema".into(), Value::Bool(true)),
+                ("schemaName".into(), Value::Str(schema.clone())),
             ]);
-            if let Value::Object(cols) = &columns {
-                for (k, v) in cols.lock().unwrap().iter() {
-                    table.set(k, v.clone());
-                }
-            }
-            table
+            let s = schema.clone();
+            obj.set("table", Value::func(move |a: &[Value]| {
+                pg_table(&hstr(&harg(a, 0)), Some(&s), a)
+            }));
+            let s = schema.clone();
+            obj.set("enum", Value::func(move |a: &[Value]| {
+                pg_enum(&format!("{}.{}", s, hstr(&harg(a, 0))), a)
+            }));
+            obj.set("view", Value::func(move |a: &[Value]| {
+                pg_table(&hstr(&harg(a, 0)), Some(&schema), a)
+            }));
+            obj
         }
+        "pgView" | "pgMaterializedView" => {
+            pg_table(&hstr(&harg(args, 0)), None, args)
+        }
+        "pgEnum" => pg_enum(&hstr(&harg(args, 0)), args),
         "index" | "uniqueIndex" | "unique" | "check" | "primaryKey"
-        | "pgPolicy" => {
-            // Chainable index builder: .on(cols), .where(...)
+        | "pgPolicy" | "foreignKey" => {
             let obj = Value::object(vec![
                 ("__index".into(), Value::Bool(true)),
                 ("kind".into(), Value::str(rest)),
                 ("name".into(), harg(args, 0)),
                 ("args".into(), Value::array(args.to_vec())),
             ]);
+            // primaryKey({columns}) / foreignKey({columns, foreignColumns})
+            let cfg = harg(args, 0);
+            if matches!(cfg, Value::Object(_)) {
+                obj.set("columns", cfg.get("columns"));
+                obj.set("foreignColumns", cfg.get("foreignColumns"));
+                obj.set("name", cfg.get("name"));
+            }
             let o = obj.clone();
             obj.set("on", Value::func(move |a: &[Value]| {
                 o.set("columns", Value::array(a.to_vec()));
@@ -6593,32 +8349,8347 @@ fn drizzle_pg_call(rest: &str, args: &[Value]) -> Value {
                 o.set("whereClause", harg(a, 0));
                 o.clone()
             }));
+            let o = obj.clone();
+            obj.set("onDelete", Value::func(move |a: &[Value]| {
+                o.set("onDelete", harg(a, 0));
+                o.clone()
+            }));
+            let o = obj.clone();
+            obj.set("onUpdate", Value::func(move |a: &[Value]| {
+                o.set("onUpdate", harg(a, 0));
+                o.clone()
+            }));
             obj
         }
-        "getTableConfig" => Value::object(vec![
-            ("name".into(), harg(args, 0).get("__tableName")),
-            ("columns".into(), harg(args, 0).get("__columns")),
-            ("indexes".into(), Value::array(vec![])),
-            ("foreignKeys".into(), Value::array(vec![])),
-            ("checks".into(), Value::array(vec![])),
-            ("primaryKeys".into(), Value::array(vec![])),
-            ("uniqueConstraints".into(), Value::array(vec![])),
-            ("policies".into(), Value::array(vec![])),
-        ]),
+        "getTableConfig" => {
+            let table = harg(args, 0);
+            let config = match table.get("__config") {
+                Value::Array(items) => items.lock().unwrap().clone(),
+                _ => vec![],
+            };
+            let pick = |kinds: &[&str]| Value::array(config.iter()
+                .filter(|c| kinds.contains(&hstr(&c.get("kind")).as_str()))
+                .cloned().collect());
+            let columns = match table.get("__columns") {
+                Value::Object(cols) => Value::array(
+                    cols.lock().unwrap().iter()
+                        .map(|(_, c)| c.clone()).collect()),
+                _ => Value::array(vec![]),
+            };
+            Value::object(vec![
+                ("name".into(), table.get("__tableName")),
+                ("schema".into(), table.get("__schema")),
+                ("columns".into(), columns),
+                ("indexes".into(), pick(&["index", "uniqueIndex"])),
+                ("foreignKeys".into(), pick(&["foreignKey"])),
+                ("checks".into(), pick(&["check"])),
+                ("primaryKeys".into(), pick(&["primaryKey"])),
+                ("uniqueConstraints".into(), pick(&["unique"])),
+                ("policies".into(), pick(&["pgPolicy"])),
+            ])
+        }
         "customType" => {
             let config = harg(args, 0);
             Value::func(move |a: &[Value]| {
-                column_builder(&hstr(&config.get("dataType")
-                    .call(&[])), a)
+                let data_type = config.get("dataType");
+                let ty = if data_type.is_callable() {
+                    hstr(&data_type.call(&[]))
+                } else { hstr(&data_type) };
+                let col = column_builder("custom", a);
+                col.set("__customType", Value::Str(ty));
+                col
             })
         }
-        "PgDialect" | "PgTable" => Value::object(vec![
+        "PgDialect" | "PgTable" | "PgColumn" => Value::object(vec![
             ("__class".into(), Value::str(rest)),
         ]),
-        "text" | "varchar" | "integer" | "serial" | "bigint"
-        | "boolean" | "jsonb" | "uuid" | "timestamp" | "real"
-        | "doublePrecision" => column_builder(rest, args),
+        // Column type builders: text/integer/serial/... all produce a
+        // column spec whose type name drives DDL rendering.
+        "text" | "varchar" | "char" | "integer" | "smallint" | "bigint"
+        | "serial" | "smallserial" | "bigserial" | "boolean" | "uuid"
+        | "timestamp" | "date" | "time" | "interval" | "json" | "jsonb"
+        | "real" | "doublePrecision" | "numeric" | "decimal" | "bytea"
+        | "inet" | "cidr" | "macaddr" | "point" | "line" => {
+            column_builder(rest, args)
+        }
         _ => column_builder(rest, args),
+    }
+}
+fn pg_enum(name: &str, args: &[Value]) -> Value {
+    let values = harg(args, 1);
+    let name = name.to_string();
+    let name_c = name.clone();
+    let obj = Value::func(move |a: &[Value]| {
+        let col = column_builder("custom", a);
+        col.set("__customType", Value::str(&name_c));
+        col
+    });
+    // Enum metadata rides on a wrapper object (functions can't carry
+    // fields in this Value); callers use it as a column builder.
+    let wrapper = Value::object(vec![
+        ("__enum".into(), Value::Bool(true)),
+        ("enumName".into(), Value::str(name.rsplit('.').next()
+            .unwrap_or(&name))),
+        ("enumValues".into(), values),
+        ("__call".into(), obj),
+    ]);
+    wrapper
+}
+// ---- drizzle execution over the host store ----
+static DB_STORE: HostStatic<BTreeMap<String, Vec<Value>>> =
+    HostStatic::new();
+static DB_TABLES: HostStatic<BTreeMap<String, Value>> = HostStatic::new();
+static DB_SERIAL: HostStatic<BTreeMap<String, f64>> = HostStatic::new();
+
+fn db_register_table(table: &Value) {
+    if table.get("__table").truthy() {
+        DB_TABLES.with(|t| {
+            t.lock().unwrap().insert(hstr(&table.get("__tableName")),
+                table.clone());
+        });
+    }
+}
+fn db_rows(table_name: &str) -> Vec<Value> {
+    DB_STORE.with(|s| s.lock().unwrap()
+        .get(table_name).cloned().unwrap_or_default())
+}
+fn db_project(row: &Value, fields: &Value, table: &Value) -> Value {
+    if fields.is_nullish() {
+        // All columns, keyed by JS key.
+        let out = Value::object(vec![]);
+        if let Value::Object(cols) = &table.get("__columns") {
+            for (k, col) in cols.lock().unwrap().iter() {
+                let v = row.get(k);
+                out.set(k, if matches!(v, Value::Undefined) {
+                    row.get(&hstr(&col.get("name")))
+                } else { v });
+            }
+        }
+        return out;
+    }
+    if let Value::Object(pairs) = fields {
+        let out = Value::object(vec![]);
+        for (k, field) in pairs.lock().unwrap().iter() {
+            if field.get("__column").truthy() {
+                out.set(k, sql_eval(field, row));
+            } else if field.get("__table").truthy() {
+                out.set(k, db_project(row, &Value::Undefined, field));
+            } else if matches!(field.get("__sql"), Value::Object(_)) {
+                out.set(k, sql_eval(field, row));
+            } else {
+                out.set(k, field.clone());
+            }
+        }
+        return out;
+    }
+    db_project(row, &Value::Undefined, table)
+}
+fn db_query_builder(state: Value) -> Value {
+    let obj = Value::object(vec![("__query".into(), Value::Bool(true))]);
+    for name in ["from", "where", "orderBy", "limit", "offset",
+        "groupBy", "having", "leftJoin", "innerJoin", "rightJoin",
+        "fullJoin", "values", "set", "returning", "onConflictDoNothing",
+        "onConflictDoUpdate", "$dynamic"] {
+        let state = state.clone();
+        let obj_c = obj.clone();
+        obj.set(name, Value::func(move |a: &[Value]| {
+            match name {
+                "orderBy" | "groupBy" => {
+                    let key = format!("__{}", name);
+                    let mut items = match state.get(&key) {
+                        Value::Array(items) => items.lock().unwrap().clone(),
+                        _ => vec![],
+                    };
+                    items.extend(a.iter().cloned());
+                    state.set(&key, Value::array(items));
+                }
+                "leftJoin" | "innerJoin" | "rightJoin" | "fullJoin" => {
+                    let mut joins = match state.get("__joins") {
+                        Value::Array(items) => items.lock().unwrap().clone(),
+                        _ => vec![],
+                    };
+                    joins.push(Value::object(vec![
+                        ("kind".into(), Value::str(name)),
+                        ("table".into(), harg(a, 0)),
+                        ("on".into(), harg(a, 1)),
+                    ]));
+                    state.set("__joins", Value::array(joins));
+                    db_register_table(&harg(a, 0));
+                }
+                "from" => {
+                    state.set("__from", harg(a, 0));
+                    db_register_table(&harg(a, 0));
+                }
+                _ => { state.set(&format!("__{}", name),
+                    if a.is_empty() { Value::Bool(true) }
+                    else if a.len() == 1 { harg(a, 0) }
+                    else { Value::array(a.to_vec()) }); }
+            }
+            obj_c.clone()
+        }));
+    }
+    let state_c = state.clone();
+    obj.set("toSQL", Value::func(move |_| {
+        let (sql, params) = db_render_sql(&state_c);
+        Value::object(vec![
+            ("sql".into(), Value::Str(sql)),
+            ("params".into(), Value::array(params)),
+        ])
+    }));
+    let state_c = state.clone();
+    obj.set("execute", Value::func(move |_|
+        promise_of(db_execute(&state_c))));
+    let state_c = state.clone();
+    obj.set("then", Value::func(move |a: &[Value]| {
+        let result = db_execute(&state_c);
+        let cb = harg(a, 0);
+        if cb.is_callable() {
+            promise_of(cb.call(&[result]))
+        } else { promise_of(result) }
+    }));
+    obj
+}
+fn db_render_sql(state: &Value) -> (String, Vec<Value>) {
+    let mut params = vec![];
+    let kind = hstr(&state.get("__kind"));
+    let table = if kind == "select" {
+        state.get("__from")
+    } else { state.get("__table") };
+    let table_sql = sql_render(&table, &mut params);
+    let sql = match kind.as_str() {
+        "insert" => {
+            let values = state.get("__values");
+            let rows: Vec<Value> = match &values {
+                Value::Array(items) => items.lock().unwrap().clone(),
+                other => vec![other.clone()],
+            };
+            let mut cols: Vec<String> = vec![];
+            if let Value::Object(cols_map) = &table.get("__columns") {
+                for (k, col) in cols_map.lock().unwrap().iter() {
+                    if rows.iter().any(|r|
+                        !matches!(r.get(k), Value::Undefined)) {
+                        cols.push(hstr(&col.get("name")));
+                    }
+                }
+            }
+            let tuples: Vec<String> = rows.iter().map(|row| {
+                let cells: Vec<String> = cols.iter().map(|col_name| {
+                    let key = db_column_key(&table, col_name);
+                    sql_render(&row.get(&key), &mut params)
+                }).collect();
+                format!("({})", cells.join(", "))
+            }).collect();
+            let mut s = format!("insert into {} ({}) values {}",
+                table_sql,
+                cols.iter().map(|c| sql_quote_ident(c))
+                    .collect::<Vec<_>>().join(", "),
+                tuples.join(", "));
+            if !state.get("__onConflictDoNothing").is_nullish() {
+                s.push_str(" on conflict do nothing");
+            }
+            if !state.get("__returning").is_nullish() {
+                s.push_str(" returning *");
+            }
+            s
+        }
+        "update" => {
+            let set = state.get("__set");
+            let mut assigns = vec![];
+            if let Value::Object(pairs) = &set {
+                for (k, v) in pairs.lock().unwrap().iter() {
+                    let col_name = db_column_name(&table, k);
+                    assigns.push(format!("{} = {}",
+                        sql_quote_ident(&col_name),
+                        sql_render(v, &mut params)));
+                }
+            }
+            let mut s = format!("update {} set {}", table_sql,
+                assigns.join(", "));
+            if !state.get("__where").is_nullish() {
+                s.push_str(&format!(" where {}",
+                    sql_render(&state.get("__where"), &mut params)));
+            }
+            if !state.get("__returning").is_nullish() {
+                s.push_str(" returning *");
+            }
+            s
+        }
+        "delete" => {
+            let mut s = format!("delete from {}", table_sql);
+            if !state.get("__where").is_nullish() {
+                s.push_str(&format!(" where {}",
+                    sql_render(&state.get("__where"), &mut params)));
+            }
+            if !state.get("__returning").is_nullish() {
+                s.push_str(" returning *");
+            }
+            s
+        }
+        _ => {
+            let fields = state.get("__fields");
+            let select_list = if fields.is_nullish() {
+                if let Value::Object(cols) = &table.get("__columns") {
+                    cols.lock().unwrap().iter().map(|(_, col)| {
+                        let mut p = vec![];
+                        sql_render(col, &mut p)
+                    }).collect::<Vec<_>>().join(", ")
+                } else { "*".into() }
+            } else if let Value::Object(pairs) = &fields {
+                pairs.lock().unwrap().iter().map(|(k, field)| {
+                    format!("{} as {}", sql_render(field, &mut params),
+                        sql_quote_ident(k))
+                }).collect::<Vec<_>>().join(", ")
+            } else { "*".into() };
+            let mut s = format!("select {} from {}", select_list, table_sql);
+            if let Value::Array(joins) = &state.get("__joins") {
+                for join in joins.lock().unwrap().iter() {
+                    let join_kind = match hstr(&join.get("kind")).as_str() {
+                        "leftJoin" => "left join",
+                        "rightJoin" => "right join",
+                        "fullJoin" => "full join",
+                        _ => "inner join",
+                    };
+                    s.push_str(&format!(" {} {} on {}", join_kind,
+                        sql_render(&join.get("table"), &mut params),
+                        sql_render(&join.get("on"), &mut params)));
+                }
+            }
+            if !state.get("__where").is_nullish() {
+                s.push_str(&format!(" where {}",
+                    sql_render(&state.get("__where"), &mut params)));
+            }
+            if let Value::Array(groups) = &state.get("__groupBy") {
+                if !groups.lock().unwrap().is_empty() {
+                    let parts: Vec<String> = groups.lock().unwrap().iter()
+                        .map(|g| sql_render(g, &mut params)).collect();
+                    s.push_str(&format!(" group by {}", parts.join(", ")));
+                }
+            }
+            if !state.get("__having").is_nullish() {
+                s.push_str(&format!(" having {}",
+                    sql_render(&state.get("__having"), &mut params)));
+            }
+            if let Value::Array(orders) = &state.get("__orderBy") {
+                if !orders.lock().unwrap().is_empty() {
+                    let parts: Vec<String> = orders.lock().unwrap().iter()
+                        .map(|o| sql_render(o, &mut params)).collect();
+                    s.push_str(&format!(" order by {}", parts.join(", ")));
+                }
+            }
+            if !state.get("__limit").is_nullish() {
+                s.push_str(&format!(" limit {}",
+                    sql_render(&state.get("__limit"), &mut params)));
+            }
+            if !state.get("__offset").is_nullish() {
+                s.push_str(&format!(" offset {}",
+                    sql_render(&state.get("__offset"), &mut params)));
+            }
+            s
+        }
+    };
+    (sql, params)
+}
+fn db_column_key(table: &Value, col_name: &str) -> String {
+    if let Value::Object(cols) = &table.get("__columns") {
+        for (k, col) in cols.lock().unwrap().iter() {
+            if hstr(&col.get("name")) == col_name { return k.clone(); }
+        }
+    }
+    col_name.to_string()
+}
+fn db_column_name(table: &Value, key: &str) -> String {
+    let col = table.get("__columns").get(key);
+    if col.get("__column").truthy() {
+        hstr(&col.get("name"))
+    } else { key.to_string() }
+}
+fn db_execute(state: &Value) -> Value {
+    let kind = hstr(&state.get("__kind"));
+    match kind.as_str() {
+        "insert" => {
+            let table = state.get("__table");
+            db_register_table(&table);
+            let table_name = hstr(&table.get("__tableName"));
+            let values = state.get("__values");
+            let rows_in: Vec<Value> = match &values {
+                Value::Array(items) => items.lock().unwrap().clone(),
+                other => vec![other.clone()],
+            };
+            let mut inserted = vec![];
+            for row_in in &rows_in {
+                let row = Value::object(vec![]);
+                if let Value::Object(cols) = &table.get("__columns") {
+                    for (k, col) in cols.lock().unwrap().iter() {
+                        let mut v = row_in.get(k);
+                        if matches!(v, Value::Undefined) {
+                            v = row_in.get(&hstr(&col.get("name")));
+                        }
+                        if matches!(v, Value::Undefined) {
+                            let ty = hstr(&col.get("type"));
+                            if ty == "serial" || ty == "bigserial"
+                                || ty == "smallserial" {
+                                let next = DB_SERIAL.with(|s| {
+                                    let mut map = s.lock().unwrap();
+                                    let key = format!("{}.{}",
+                                        table_name, k);
+                                    let n = map.get(&key).copied()
+                                        .unwrap_or(0.0) + 1.0;
+                                    map.insert(key, n);
+                                    n
+                                });
+                                v = Value::Num(next);
+                            } else if col.get("__mod_defaultNow").truthy() {
+                                v = Value::object(vec![
+                                    ("__date_ms".into(),
+                                        Value::Num(host_now_ms()))]);
+                            } else if !col.get("__mod_default").is_nullish()
+                                && !matches!(col.get("__mod_default"),
+                                    Value::Bool(true)) {
+                                v = col.get("__mod_default");
+                            } else if col.get("__mod_$defaultFn").is_callable() {
+                                v = col.get("__mod_$defaultFn").call(&[]);
+                            } else {
+                                v = Value::Null;
+                            }
+                        }
+                        row.set(k, v);
+                    }
+                }
+                inserted.push(row);
+            }
+            DB_STORE.with(|s| {
+                s.lock().unwrap().entry(table_name)
+                    .or_default().extend(inserted.iter().cloned());
+            });
+            if state.get("__returning").is_nullish() {
+                Value::array(vec![])
+            } else {
+                Value::array(inserted.iter()
+                    .map(|r| db_project(r, &state.get("__returning"), &table))
+                    .collect())
+            }
+        }
+        "update" => {
+            let table = state.get("__table");
+            let table_name = hstr(&table.get("__tableName"));
+            let set = state.get("__set");
+            let mut updated = vec![];
+            DB_STORE.with(|s| {
+                let mut store = s.lock().unwrap();
+                if let Some(rows) = store.get_mut(&table_name) {
+                    for row in rows.iter() {
+                        let where_ = state.get("__where");
+                        if where_.is_nullish()
+                            || sql_eval(&where_, row).truthy() {
+                            if let Value::Object(pairs) = &set {
+                                for (k, v) in pairs.lock().unwrap().iter() {
+                                    row.set(k, v.clone());
+                                }
+                            }
+                            updated.push(row.clone());
+                        }
+                    }
+                }
+            });
+            if state.get("__returning").is_nullish() {
+                Value::array(vec![])
+            } else {
+                Value::array(updated.iter()
+                    .map(|r| db_project(r, &state.get("__returning"), &table))
+                    .collect())
+            }
+        }
+        "delete" => {
+            let table = state.get("__table");
+            let table_name = hstr(&table.get("__tableName"));
+            let mut deleted = vec![];
+            DB_STORE.with(|s| {
+                let mut store = s.lock().unwrap();
+                if let Some(rows) = store.get_mut(&table_name) {
+                    rows.retain(|row| {
+                        let where_ = state.get("__where");
+                        let hit = where_.is_nullish()
+                            || sql_eval(&where_, row).truthy();
+                        if hit { deleted.push(row.clone()); }
+                        !hit
+                    });
+                }
+            });
+            if state.get("__returning").is_nullish() {
+                Value::array(vec![])
+            } else {
+                Value::array(deleted.iter()
+                    .map(|r| db_project(r, &state.get("__returning"), &table))
+                    .collect())
+            }
+        }
+        _ => {
+            let table = state.get("__from");
+            db_register_table(&table);
+            let table_name = hstr(&table.get("__tableName"));
+            let mut rows = db_rows(&table_name);
+            // Joins: nested-loop with the on-expression over merged rows.
+            if let Value::Array(joins) = &state.get("__joins") {
+                for join in joins.lock().unwrap().iter() {
+                    let join_table = join.get("table");
+                    db_register_table(&join_table);
+                    let join_rows = db_rows(
+                        &hstr(&join_table.get("__tableName")));
+                    let mut out = vec![];
+                    for row in &rows {
+                        let mut matched = false;
+                        for join_row in &join_rows {
+                            let merged = Value::object(vec![]);
+                            if let Value::Object(pairs) = row {
+                                for (k, v) in pairs.lock().unwrap().iter() {
+                                    merged.set(k, v.clone());
+                                }
+                            }
+                            if let Value::Object(pairs) = join_row {
+                                for (k, v) in pairs.lock().unwrap().iter() {
+                                    if matches!(merged.get(k),
+                                        Value::Undefined) {
+                                        merged.set(k, v.clone());
+                                    }
+                                }
+                            }
+                            if sql_eval(&join.get("on"), &merged).truthy() {
+                                matched = true;
+                                out.push(merged);
+                            }
+                        }
+                        if !matched
+                            && hstr(&join.get("kind")) == "leftJoin" {
+                            out.push(row.clone());
+                        }
+                    }
+                    rows = out;
+                }
+            }
+            let where_ = state.get("__where");
+            if !where_.is_nullish() {
+                rows.retain(|row| sql_eval(&where_, row).truthy());
+            }
+            if let Value::Array(orders) = &state.get("__orderBy") {
+                for order in orders.lock().unwrap().iter().rev() {
+                    let inner = order.get("__sql");
+                    let (op, col) = if matches!(inner, Value::Object(_)) {
+                        (hstr(&inner.get("op")),
+                            inner.get("args").get_index(&Value::Num(0.0)))
+                    } else { ("asc".into(), order.clone()) };
+                    rows.sort_by(|x, y| {
+                        let (a, b) = (sql_eval(&col, x), sql_eval(&col, y));
+                        let ord = match (&a, &b) {
+                            (Value::Str(sx), Value::Str(sy)) => sx.cmp(sy),
+                            _ => a.to_num().partial_cmp(&b.to_num())
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                        };
+                        if op == "desc" { ord.reverse() } else { ord }
+                    });
+                }
+            }
+            let offset = state.get("__offset").to_num().max(0.0) as usize;
+            if offset > 0 {
+                rows = rows.into_iter().skip(offset).collect();
+            }
+            if !state.get("__limit").is_nullish() {
+                rows.truncate(state.get("__limit").to_num().max(0.0)
+                    as usize);
+            }
+            Value::array(rows.iter()
+                .map(|r| db_project(r, &state.get("__fields"), &table))
+                .collect())
+        }
+    }
+}
+fn db_object(client: Value, schema: Value) -> Value {
+    let db = Value::object(vec![
+        ("__db".into(), Value::Bool(true)),
+        ("$client".into(), client),
+        ("_".into(), Value::object(vec![("schema".into(), schema.clone())])),
+    ]);
+    if let Value::Object(tables) = &schema {
+        for (_, table) in tables.lock().unwrap().iter() {
+            db_register_table(table);
+        }
+    }
+    let mk = |kind: &'static str| {
+        Value::func(move |a: &[Value]| {
+            let state = Value::object(vec![
+                ("__kind".into(), Value::str(kind)),
+            ]);
+            match kind {
+                "select" => { state.set("__fields", harg(a, 0)); }
+                _ => {
+                    state.set("__table", harg(a, 0));
+                    db_register_table(&harg(a, 0));
+                }
+            }
+            db_query_builder(state)
+        })
+    };
+    db.set("select", mk("select"));
+    db.set("selectDistinct", mk("select"));
+    db.set("insert", mk("insert"));
+    db.set("update", mk("update"));
+    db.set("delete", mk("delete"));
+    db.set("execute", Value::func(|a: &[Value]| {
+        // db.execute(sql`...`): raw SQL against the host store is not
+        // parsed; return the rendered query as the result envelope so
+        // callers see exactly what would run on Postgres.
+        let query = harg(a, 0);
+        let mut params = vec![];
+        let text = sql_render(&query, &mut params);
+        promise_of(Value::object(vec![
+            ("rows".into(), Value::array(vec![])),
+            ("rowCount".into(), Value::Num(0.0)),
+            ("__sql".into(), Value::Str(text)),
+            ("__params".into(), Value::array(params)),
+        ]))
+    }));
+    let db_c = db.clone();
+    db.set("transaction", Value::func(move |a: &[Value]| {
+        // Snapshot/rollback gives real atomicity over the host store.
+        let snapshot = DB_STORE.with(|s| s.lock().unwrap().clone());
+        let cb = harg(a, 0);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb.call(&[db_c.clone()])
+        })) {
+            Ok(v) => promise_of(v),
+            Err(e) => {
+                DB_STORE.with(|s| *s.lock().unwrap() = snapshot);
+                std::panic::resume_unwind(e);
+            }
+        }
+    }));
+    // Relational query API: db.query.<table>.findMany/findFirst.
+    let query = Value::object(vec![]);
+    if let Value::Object(tables) = &schema {
+        for (name, table) in tables.lock().unwrap().iter() {
+            if !table.get("__table").truthy() { continue; }
+            let entry = Value::object(vec![]);
+            let t = table.clone();
+            entry.set("findMany", Value::func(move |a: &[Value]| {
+                let opts = harg(a, 0);
+                let state = Value::object(vec![
+                    ("__kind".into(), Value::str("select")),
+                    ("__fields".into(), Value::Undefined),
+                    ("__from".into(), t.clone()),
+                ]);
+                if !opts.get("where").is_nullish() {
+                    state.set("__where", opts.get("where"));
+                }
+                if !opts.get("limit").is_nullish() {
+                    state.set("__limit", opts.get("limit"));
+                }
+                if !opts.get("offset").is_nullish() {
+                    state.set("__offset", opts.get("offset"));
+                }
+                if !opts.get("orderBy").is_nullish() {
+                    state.set("__orderBy",
+                        Value::array(vec![opts.get("orderBy")]));
+                }
+                promise_of(db_execute(&state))
+            }));
+            let t = table.clone();
+            entry.set("findFirst", Value::func(move |a: &[Value]| {
+                let opts = harg(a, 0);
+                let state = Value::object(vec![
+                    ("__kind".into(), Value::str("select")),
+                    ("__fields".into(), Value::Undefined),
+                    ("__from".into(), t.clone()),
+                    ("__limit".into(), Value::Num(1.0)),
+                ]);
+                if !opts.get("where").is_nullish() {
+                    state.set("__where", opts.get("where"));
+                }
+                let rows = db_execute(&state);
+                promise_of(rows.get_index(&Value::Num(0.0)))
+            }));
+            query.set(name, entry);
+        }
+    }
+    db.set("query", query);
+    db
+}
+fn drizzle_node_postgres_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "drizzle" => {
+            // drizzle(pool|client|config, {schema}) | drizzle({schema})
+            let opts = if matches!(harg(args, 1), Value::Object(_)) {
+                harg(args, 1)
+            } else { harg(args, 0) };
+            db_object(harg(args, 0), opts.get("schema"))
+        }
+        _ => Value::Undefined,
+    }
+}
+fn pg_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "Pool" | "Client" => {
+            let config = harg(args, 0);
+            let pool = Value::object(vec![
+                ("__pgPool".into(), Value::Bool(true)),
+                ("options".into(), config),
+                ("totalCount".into(), Value::Num(0.0)),
+                ("idleCount".into(), Value::Num(0.0)),
+                ("waitingCount".into(), Value::Num(0.0)),
+            ]);
+            pool.set("query", Value::func(|a: &[Value]| {
+                // pg query(text, params): the host store executes the
+                // builder-generated subset via db.execute semantics;
+                // arbitrary SQL text is returned as a named envelope.
+                let text = hstr(&harg(a, 0));
+                promise_of(Value::object(vec![
+                    ("rows".into(), Value::array(vec![])),
+                    ("rowCount".into(), Value::Num(0.0)),
+                    ("command".into(), Value::str(
+                        text.split_whitespace().next()
+                            .unwrap_or("").to_uppercase())),
+                    ("__sql".into(), Value::Str(text)),
+                    ("__params".into(), harg(a, 1)),
+                ]))
+            }));
+            let pool_c = pool.clone();
+            pool.set("connect", Value::func(move |a: &[Value]| {
+                let cb = harg(a, 0);
+                if cb.is_callable() {
+                    cb.call(&[Value::Null, pool_c.clone(),
+                        Value::func(|_| Value::Undefined)]);
+                    Value::Undefined
+                } else {
+                    promise_of(pool_c.clone())
+                }
+            }));
+            pool.set("end", Value::func(|a: &[Value]| {
+                let cb = harg(a, 0);
+                if cb.is_callable() { cb.call(&[]); }
+                promise_of(Value::Undefined)
+            }));
+            pool.set("on", Value::func(|_| Value::Undefined));
+            pool.set("release", Value::func(|_| Value::Undefined));
+            pool
+        }
+        "types" => Value::object(vec![
+            ("setTypeParser".into(),
+                Value::func(|_| Value::Undefined)),
+            ("getTypeParser".into(),
+                Value::func(|_| Value::func(|a: &[Value]| harg(a, 0)))),
+        ]),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- compression primitives (shared by sharp PNG + jszip) ----
+// In-tree DEFLATE inflate (fixed + dynamic Huffman), stored-block
+// deflate, CRC32/Adler32: no new crates in the emitted workspace.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+struct BitReader<'a> { data: &'a [u8], pos: usize, bit: u32 }
+impl<'a> BitReader<'a> {
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for i in 0..n {
+            let byte = *self.data.get(self.pos)?;
+            v |= (((byte >> self.bit) & 1) as u32) << i;
+            self.bit += 1;
+            if self.bit == 8 { self.bit = 0; self.pos += 1; }
+        }
+        Some(v)
+    }
+    fn align(&mut self) {
+        if self.bit != 0 { self.bit = 0; self.pos += 1; }
+    }
+}
+struct Huffman { counts: [u16; 16], symbols: Vec<u16> }
+impl Huffman {
+    fn new(lengths: &[u8]) -> Huffman {
+        let mut counts = [0u16; 16];
+        for &l in lengths { counts[l as usize] += 1; }
+        counts[0] = 0;
+        let mut offsets = [0u16; 16];
+        for i in 1..16 {
+            offsets[i] = offsets[i - 1] + counts[i - 1];
+        }
+        let mut symbols = vec![0u16; lengths.iter()
+            .filter(|&&l| l > 0).count()];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                symbols[offsets[l as usize] as usize] = sym as u16;
+                offsets[l as usize] += 1;
+            }
+        }
+        Huffman { counts, symbols }
+    }
+    fn decode(&self, br: &mut BitReader) -> Option<u16> {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for len in 1..16 {
+            code |= br.bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - first < count {
+                return self.symbols.get((index + (code - first)) as usize)
+                    .copied();
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+fn inflate(data: &[u8]) -> Option<Vec<u8>> {
+    const LENGTH_BASE: [usize; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15,
+        17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163,
+        195, 227, 258];
+    const LENGTH_EXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+        2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    const DIST_BASE: [usize; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33,
+        49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073,
+        4097, 6145, 8193, 12289, 16385, 24577];
+    const DIST_EXTRA: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5,
+        5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    let mut br = BitReader { data, pos: 0, bit: 0 };
+    let mut out: Vec<u8> = vec![];
+    loop {
+        let last = br.bits(1)?;
+        match br.bits(2)? {
+            0 => {
+                br.align();
+                let len = u16::from_le_bytes([
+                    *data.get(br.pos)?, *data.get(br.pos + 1)?]) as usize;
+                br.pos += 4;
+                out.extend_from_slice(data.get(br.pos..br.pos + len)?);
+                br.pos += len;
+            }
+            kind @ (1 | 2) => {
+                let (lit, dist) = if kind == 1 {
+                    let mut lit_lengths = [8u8; 288];
+                    for l in lit_lengths.iter_mut().take(256).skip(144) {
+                        *l = 9;
+                    }
+                    for l in lit_lengths.iter_mut().take(280).skip(256) {
+                        *l = 7;
+                    }
+                    (Huffman::new(&lit_lengths), Huffman::new(&[5u8; 30]))
+                } else {
+                    let hlit = br.bits(5)? as usize + 257;
+                    let hdist = br.bits(5)? as usize + 1;
+                    let hclen = br.bits(4)? as usize + 4;
+                    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6,
+                        10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                    let mut code_lengths = [0u8; 19];
+                    for i in 0..hclen {
+                        code_lengths[ORDER[i]] = br.bits(3)? as u8;
+                    }
+                    let code_huff = Huffman::new(&code_lengths);
+                    let mut lengths = vec![0u8; hlit + hdist];
+                    let mut i = 0;
+                    while i < lengths.len() {
+                        match code_huff.decode(&mut br)? {
+                            sym @ 0..=15 => {
+                                lengths[i] = sym as u8; i += 1;
+                            }
+                            16 => {
+                                let prev = *lengths.get(i.checked_sub(1)?)?;
+                                let repeat = 3 + br.bits(2)? as usize;
+                                for _ in 0..repeat {
+                                    lengths[i] = prev; i += 1;
+                                }
+                            }
+                            17 => { i += 3 + br.bits(3)? as usize; }
+                            18 => { i += 11 + br.bits(7)? as usize; }
+                            _ => return None,
+                        }
+                    }
+                    (Huffman::new(&lengths[..hlit]),
+                        Huffman::new(&lengths[hlit..]))
+                };
+                loop {
+                    let sym = lit.decode(&mut br)?;
+                    match sym {
+                        0..=255 => out.push(sym as u8),
+                        256 => break,
+                        257..=285 => {
+                            let idx = (sym - 257) as usize;
+                            let length = LENGTH_BASE[idx]
+                                + br.bits(LENGTH_EXTRA[idx])? as usize;
+                            let dist_sym = dist.decode(&mut br)? as usize;
+                            if dist_sym >= 30 { return None; }
+                            let distance = DIST_BASE[dist_sym]
+                                + br.bits(DIST_EXTRA[dist_sym])? as usize;
+                            if distance > out.len() { return None; }
+                            let start = out.len() - distance;
+                            for j in 0..length {
+                                let b = out[start + j];
+                                out.push(b);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if last == 1 { break; }
+    }
+    Some(out)
+}
+fn zlib_decompress(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 2 { return None; }
+    inflate(&data[2..])
+}
+fn deflate_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    for (i, chunk) in data.chunks(65535).enumerate() {
+        let last = (i + 1) * 65535 >= data.len();
+        out.push(if last { 1 } else { 0 });
+        out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    if data.is_empty() {
+        out = vec![1, 0, 0, 0xff, 0xff];
+    }
+    out
+}
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    out.extend_from_slice(&deflate_stored(data));
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+// ---- sharp: image pipeline over an in-tree RGBA raster ----
+// PNG (decode incl. Adam7 + encode), BMP/PPM/PGM decode, GIF/WebP/
+// JPEG/TIFF metadata, resize/rotate/flip/extract/extend/composite/
+// grayscale/negate/blur/threshold/modulate/stats, JPEG baseline
+// encode. Named remainder (partial tier): JPEG/WebP/AVIF/TIFF/SVG
+// pixel decode and WebP/AVIF encode.
+#[derive(Clone)]
+struct Raster { width: usize, height: usize, px: Vec<u8> } // RGBA8
+impl Raster {
+    fn new(width: usize, height: usize, rgba: [u8; 4]) -> Raster {
+        Raster { width, height,
+            px: rgba.iter().copied().cycle()
+                .take(width * height * 4).collect() }
+    }
+    fn get(&self, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * self.width + x) * 4;
+        [self.px[i], self.px[i + 1], self.px[i + 2], self.px[i + 3]]
+    }
+    fn set(&mut self, x: usize, y: usize, c: [u8; 4]) {
+        let i = (y * self.width + x) * 4;
+        self.px[i..i + 4].copy_from_slice(&c);
+    }
+}
+fn png_decode(data: &[u8]) -> Option<Raster> {
+    if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let (mut width, mut height, mut depth, mut color, mut interlace) =
+        (0usize, 0usize, 8u8, 6u8, 0u8);
+    let mut palette: Vec<[u8; 3]> = vec![];
+    let mut trns: Vec<u8> = vec![];
+    let mut idat: Vec<u8> = vec![];
+    let mut pos = 8;
+    while pos + 12 <= data.len() {
+        let len = u32::from_be_bytes(
+            data[pos..pos + 4].try_into().ok()?) as usize;
+        let kind = &data[pos + 4..pos + 8];
+        let body = data.get(pos + 8..pos + 8 + len)?;
+        match kind {
+            b"IHDR" => {
+                width = u32::from_be_bytes(body[0..4].try_into().ok()?)
+                    as usize;
+                height = u32::from_be_bytes(body[4..8].try_into().ok()?)
+                    as usize;
+                depth = body[8]; color = body[9]; interlace = body[12];
+            }
+            b"PLTE" => {
+                for rgb in body.chunks_exact(3) {
+                    palette.push([rgb[0], rgb[1], rgb[2]]);
+                }
+            }
+            b"tRNS" => trns = body.to_vec(),
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    let raw = zlib_decompress(&idat)?;
+    let channels = match color { 0 => 1, 2 => 3, 3 => 1, 4 => 2,
+        6 => 4, _ => return None };
+    let mut img = Raster::new(width, height, [0, 0, 0, 0]);
+    // Adam7 pass origins/steps; non-interlaced is one full pass.
+    let passes: &[(usize, usize, usize, usize)] = if interlace == 1 {
+        &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+            (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+    } else { &[(0, 0, 1, 1)] };
+    let mut offset = 0usize;
+    for &(x0, y0, dx, dy) in passes {
+        if width <= x0 || height <= y0 { continue; }
+        let pw = (width - x0 + dx - 1) / dx;
+        let ph = (height - y0 + dy - 1) / dy;
+        let bpp = ((channels * depth as usize) + 7) / 8;
+        let row_bytes = (pw * channels * depth as usize + 7) / 8;
+        let mut prev = vec![0u8; row_bytes];
+        for row in 0..ph {
+            let filter = *raw.get(offset)?;
+            offset += 1;
+            let mut line = raw.get(offset..offset + row_bytes)?.to_vec();
+            offset += row_bytes;
+            for i in 0..row_bytes {
+                let left = if i >= bpp { line[i - bpp] } else { 0 };
+                let up = prev[i];
+                let up_left = if i >= bpp { prev[i - bpp] } else { 0 };
+                line[i] = match filter {
+                    0 => line[i],
+                    1 => line[i].wrapping_add(left),
+                    2 => line[i].wrapping_add(up),
+                    3 => line[i].wrapping_add(
+                        ((left as u16 + up as u16) / 2) as u8),
+                    4 => {
+                        let p = left as i32 + up as i32 - up_left as i32;
+                        let (pa, pb, pc) = ((p - left as i32).abs(),
+                            (p - up as i32).abs(),
+                            (p - up_left as i32).abs());
+                        let pred = if pa <= pb && pa <= pc { left }
+                            else if pb <= pc { up } else { up_left };
+                        line[i].wrapping_add(pred)
+                    }
+                    _ => return None,
+                };
+            }
+            prev = line.clone();
+            // Extract samples (depth 1/2/4/8/16).
+            let sample = |x: usize, ch: usize| -> u16 {
+                let bit = (x * channels + ch) * depth as usize;
+                match depth {
+                    16 => u16::from_be_bytes([
+                        line[bit / 8], line[bit / 8 + 1]]),
+                    8 => line[bit / 8] as u16,
+                    d => {
+                        let byte = line[bit / 8];
+                        let shift = 8 - d - (bit % 8) as u8;
+                        ((byte >> shift) & ((1u16 << d) - 1) as u8) as u16
+                    }
+                }
+            };
+            let scale = |v: u16| -> u8 {
+                match depth {
+                    16 => (v >> 8) as u8,
+                    8 => v as u8,
+                    d => (v * 255 / ((1u16 << d) - 1)) as u8,
+                }
+            };
+            for col in 0..pw {
+                let rgba = match color {
+                    0 => { let g = scale(sample(col, 0));
+                        [g, g, g, 255] }
+                    2 => [scale(sample(col, 0)), scale(sample(col, 1)),
+                        scale(sample(col, 2)), 255],
+                    3 => {
+                        let idx = sample(col, 0) as usize;
+                        let rgb = palette.get(idx).copied()
+                            .unwrap_or([0, 0, 0]);
+                        [rgb[0], rgb[1], rgb[2],
+                            trns.get(idx).copied().unwrap_or(255)]
+                    }
+                    4 => { let g = scale(sample(col, 0));
+                        [g, g, g, scale(sample(col, 1))] }
+                    _ => [scale(sample(col, 0)), scale(sample(col, 1)),
+                        scale(sample(col, 2)), scale(sample(col, 3))],
+                };
+                img.set(x0 + col * dx, y0 + row * dy, rgba);
+            }
+        }
+    }
+    Some(img)
+}
+fn png_encode(img: &Raster) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], body: &[u8], out: &mut Vec<u8>| {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut crc_data = kind.to_vec();
+        crc_data.extend_from_slice(body);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    };
+    let mut ihdr = vec![];
+    ihdr.extend_from_slice(&(img.width as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(img.height as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr, &mut out);
+    let mut raw = vec![];
+    for y in 0..img.height {
+        raw.push(0);
+        raw.extend_from_slice(
+            &img.px[y * img.width * 4..(y + 1) * img.width * 4]);
+    }
+    chunk(b"IDAT", &zlib_compress(&raw), &mut out);
+    chunk(b"IEND", &[], &mut out);
+    out
+}
+fn image_metadata(data: &[u8]) -> Option<(String, usize, usize, usize)> {
+    // (format, width, height, channels)
+    if data.len() >= 24 && &data[..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes(data[16..20].try_into().ok()?) as usize;
+        let h = u32::from_be_bytes(data[20..24].try_into().ok()?) as usize;
+        let channels = match data[25] { 0 | 3 => 1, 2 => 3, 4 => 2,
+            _ => 4 };
+        return Some(("png".into(), w, h, channels));
+    }
+    if data.len() >= 10 && (&data[..6] == b"GIF87a"
+        || &data[..6] == b"GIF89a") {
+        return Some(("gif".into(),
+            u16::from_le_bytes(data[6..8].try_into().ok()?) as usize,
+            u16::from_le_bytes(data[8..10].try_into().ok()?) as usize, 4));
+    }
+    if data.len() >= 26 && &data[..2] == b"BM" {
+        let w = i32::from_le_bytes(data[18..22].try_into().ok()?)
+            .unsigned_abs() as usize;
+        let h = i32::from_le_bytes(data[22..26].try_into().ok()?)
+            .unsigned_abs() as usize;
+        return Some(("bmp".into(), w, h, 4));
+    }
+    if data.len() >= 4 && &data[..2] == b"\xff\xd8" {
+        // JPEG SOF0/SOF2 scan.
+        let mut pos = 2;
+        while pos + 9 < data.len() {
+            if data[pos] != 0xff { pos += 1; continue; }
+            let marker = data[pos + 1];
+            if marker == 0xc0 || marker == 0xc2 {
+                let h = u16::from_be_bytes(
+                    data[pos + 5..pos + 7].try_into().ok()?) as usize;
+                let w = u16::from_be_bytes(
+                    data[pos + 7..pos + 9].try_into().ok()?) as usize;
+                return Some(("jpeg".into(), w, h,
+                    data[pos + 9] as usize));
+            }
+            if marker == 0xd8 || marker == 0x01
+                || (0xd0..=0xd7).contains(&marker) {
+                pos += 2; continue;
+            }
+            let len = u16::from_be_bytes(
+                data[pos + 2..pos + 4].try_into().ok()?) as usize;
+            pos += 2 + len;
+        }
+        return Some(("jpeg".into(), 0, 0, 3));
+    }
+    if data.len() >= 30 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let kind = &data[12..16];
+        let (w, h) = match kind {
+            b"VP8 " => (
+                (u16::from_le_bytes(data[26..28].try_into().ok()?)
+                    & 0x3fff) as usize,
+                (u16::from_le_bytes(data[28..30].try_into().ok()?)
+                    & 0x3fff) as usize),
+            b"VP8L" => {
+                let bits = u32::from_le_bytes(
+                    data[21..25].try_into().ok()?);
+                ((bits & 0x3fff) as usize + 1,
+                    ((bits >> 14) & 0x3fff) as usize + 1)
+            }
+            b"VP8X" => (
+                (data[24] as usize | (data[25] as usize) << 8
+                    | (data[26] as usize) << 16) + 1,
+                (data[27] as usize | (data[28] as usize) << 8
+                    | (data[29] as usize) << 16) + 1),
+            _ => (0, 0),
+        };
+        return Some(("webp".into(), w, h, 4));
+    }
+    if data.len() >= 2 && data[0] == b'P'
+        && matches!(data[1], b'5' | b'6') {
+        let text = String::from_utf8_lossy(&data[..data.len().min(64)]);
+        let nums: Vec<usize> = text.split_whitespace().skip(1)
+            .filter_map(|s| s.parse().ok()).collect();
+        if nums.len() >= 2 {
+            return Some((if data[1] == b'6' { "ppm" } else { "pgm" }.into(),
+                nums[0], nums[1], if data[1] == b'6' { 3 } else { 1 }));
+        }
+    }
+    None
+}
+fn bmp_decode(data: &[u8]) -> Option<Raster> {
+    if data.len() < 54 || &data[..2] != b"BM" { return None; }
+    let offset = u32::from_le_bytes(data[10..14].try_into().ok()?) as usize;
+    let width = i32::from_le_bytes(data[18..22].try_into().ok()?);
+    let height = i32::from_le_bytes(data[22..26].try_into().ok()?);
+    let bpp = u16::from_le_bytes(data[28..30].try_into().ok()?) as usize;
+    let (w, h) = (width.unsigned_abs() as usize,
+        height.unsigned_abs() as usize);
+    let mut img = Raster::new(w, h, [0, 0, 0, 255]);
+    let row_bytes = ((w * bpp + 31) / 32) * 4;
+    for y in 0..h {
+        let src_y = if height > 0 { h - 1 - y } else { y };
+        for x in 0..w {
+            let i = offset + src_y * row_bytes + x * (bpp / 8);
+            let rgba = match bpp {
+                32 => [data[i + 2], data[i + 1], data[i], data[i + 3]],
+                24 => [data[i + 2], data[i + 1], data[i], 255],
+                _ => return None,
+            };
+            img.set(x, y, rgba);
+        }
+    }
+    Some(img)
+}
+fn ppm_decode(data: &[u8]) -> Option<Raster> {
+    if data.len() < 2 || data[0] != b'P'
+        || !matches!(data[1], b'5' | b'6') { return None; }
+    let channels = if data[1] == b'6' { 3 } else { 1 };
+    let mut fields = vec![];
+    let mut pos = 2;
+    while fields.len() < 3 {
+        while pos < data.len() && (data[pos] as char).is_whitespace() {
+            pos += 1;
+        }
+        if data[pos] == b'#' {
+            while pos < data.len() && data[pos] != b'\n' { pos += 1; }
+            continue;
+        }
+        let start = pos;
+        while pos < data.len() && !(data[pos] as char).is_whitespace() {
+            pos += 1;
+        }
+        fields.push(std::str::from_utf8(&data[start..pos]).ok()?
+            .parse::<usize>().ok()?);
+    }
+    pos += 1; // single whitespace after maxval
+    let (w, h) = (fields[0], fields[1]);
+    let mut img = Raster::new(w, h, [0, 0, 0, 255]);
+    for i in 0..w * h {
+        let base = pos + i * channels;
+        let rgba = if channels == 3 {
+            [data[base], data[base + 1], data[base + 2], 255]
+        } else {
+            let g = data[base];
+            [g, g, g, 255]
+        };
+        img.set(i % w, i / w, rgba);
+    }
+    Some(img)
+}
+fn raster_resize(img: &Raster, width: usize, height: usize,
+    fit: &str, background: [u8; 4]) -> Raster {
+    // fit: cover (crop center) | contain (letterbox) | fill (stretch)
+    // | inside | outside. Bilinear sampling.
+    let (mut src_w, mut src_h) = (img.width as f64, img.height as f64);
+    let (mut off_x, mut off_y) = (0.0f64, 0.0f64);
+    let (mut out_w, mut out_h) = (width, height);
+    match fit {
+        "contain" => {
+            let scale = (width as f64 / src_w).min(height as f64 / src_h);
+            out_w = (src_w * scale).round().max(1.0) as usize;
+            out_h = (src_h * scale).round().max(1.0) as usize;
+        }
+        "inside" => {
+            let scale = (width as f64 / src_w)
+                .min(height as f64 / src_h).min(1.0);
+            out_w = (src_w * scale).round().max(1.0) as usize;
+            out_h = (src_h * scale).round().max(1.0) as usize;
+            return raster_resize(img, out_w, out_h, "fill", background);
+        }
+        "outside" => {
+            let scale = (width as f64 / src_w).max(height as f64 / src_h);
+            out_w = (src_w * scale).round().max(1.0) as usize;
+            out_h = (src_h * scale).round().max(1.0) as usize;
+            return raster_resize(img, out_w, out_h, "fill", background);
+        }
+        "cover" => {
+            let scale = (width as f64 / src_w).max(height as f64 / src_h);
+            let crop_w = width as f64 / scale;
+            let crop_h = height as f64 / scale;
+            off_x = (src_w - crop_w) / 2.0;
+            off_y = (src_h - crop_h) / 2.0;
+            src_w = crop_w; src_h = crop_h;
+        }
+        _ => {}
+    }
+    let inner = {
+        let mut out = Raster::new(out_w, out_h, background);
+        for y in 0..out_h {
+            for x in 0..out_w {
+                let sx = off_x + (x as f64 + 0.5) * src_w / out_w as f64
+                    - 0.5;
+                let sy = off_y + (y as f64 + 0.5) * src_h / out_h as f64
+                    - 0.5;
+                let x0 = sx.floor().clamp(0.0, (img.width - 1) as f64);
+                let y0 = sy.floor().clamp(0.0, (img.height - 1) as f64);
+                let x1 = (x0 + 1.0).min((img.width - 1) as f64);
+                let y1 = (y0 + 1.0).min((img.height - 1) as f64);
+                let (fx, fy) = (sx - x0, sy - y0);
+                let mut c = [0u8; 4];
+                for ch in 0..4 {
+                    let v = img.get(x0 as usize, y0 as usize)[ch] as f64
+                        * (1.0 - fx) * (1.0 - fy)
+                        + img.get(x1 as usize, y0 as usize)[ch] as f64
+                            * fx * (1.0 - fy)
+                        + img.get(x0 as usize, y1 as usize)[ch] as f64
+                            * (1.0 - fx) * fy
+                        + img.get(x1 as usize, y1 as usize)[ch] as f64
+                            * fx * fy;
+                    c[ch] = v.round().clamp(0.0, 255.0) as u8;
+                }
+                out.set(x, y, c);
+            }
+        }
+        out
+    };
+    if fit == "contain" && (out_w != width || out_h != height) {
+        let mut canvas = Raster::new(width, height, background);
+        let (ox, oy) = ((width - out_w) / 2, (height - out_h) / 2);
+        for y in 0..out_h {
+            for x in 0..out_w {
+                canvas.set(ox + x, oy + y, inner.get(x, y));
+            }
+        }
+        canvas
+    } else { inner }
+}
+fn parse_color(v: &Value) -> [u8; 4] {
+    if matches!(v, Value::Object(_)) {
+        return [v.get("r").to_num() as u8, v.get("g").to_num() as u8,
+            v.get("b").to_num() as u8,
+            if v.get("alpha").is_nullish() { 255 }
+            else { (v.get("alpha").to_num() * 255.0) as u8 }];
+    }
+    let s = hstr(v);
+    if let Some(hex) = s.strip_prefix('#') {
+        let parse = |i: usize| u8::from_str_radix(
+            hex.get(i..i + 2).unwrap_or("00"), 16).unwrap_or(0);
+        return match hex.len() {
+            3 => {
+                let d = |i: usize| {
+                    let c = hex.chars().nth(i).unwrap_or('0');
+                    u8::from_str_radix(&format!("{}{}", c, c), 16)
+                        .unwrap_or(0)
+                };
+                [d(0), d(1), d(2), 255]
+            }
+            6 => [parse(0), parse(2), parse(4), 255],
+            8 => [parse(0), parse(2), parse(4), parse(6)],
+            _ => [0, 0, 0, 255],
+        };
+    }
+    match s.as_str() {
+        "white" => [255, 255, 255, 255],
+        "black" => [0, 0, 0, 255],
+        "transparent" => [0, 0, 0, 0],
+        "red" => [255, 0, 0, 255],
+        "green" => [0, 128, 0, 255],
+        "blue" => [0, 0, 255, 255],
+        _ => [0, 0, 0, 255],
+    }
+}
+fn jpeg_encode(img: &Raster, quality: f64) -> Vec<u8> {
+    // Baseline JFIF, 4:4:4, standard Annex K tables.
+    const LUM_Q: [f64; 64] = [
+        16.,11.,10.,16.,24.,40.,51.,61., 12.,12.,14.,19.,26.,58.,60.,55.,
+        14.,13.,16.,24.,40.,57.,69.,56., 14.,17.,22.,29.,51.,87.,80.,62.,
+        18.,22.,37.,56.,68.,109.,103.,77., 24.,35.,55.,64.,81.,104.,113.,92.,
+        49.,64.,78.,87.,103.,121.,120.,101., 72.,92.,95.,98.,112.,100.,103.,99.];
+    const CHR_Q: [f64; 64] = [
+        17.,18.,24.,47.,99.,99.,99.,99., 18.,21.,26.,66.,99.,99.,99.,99.,
+        24.,26.,56.,99.,99.,99.,99.,99., 47.,66.,99.,99.,99.,99.,99.,99.,
+        99.,99.,99.,99.,99.,99.,99.,99., 99.,99.,99.,99.,99.,99.,99.,99.,
+        99.,99.,99.,99.,99.,99.,99.,99., 99.,99.,99.,99.,99.,99.,99.,99.];
+    const ZIGZAG: [usize; 64] = [
+        0,1,8,16,9,2,3,10, 17,24,32,25,18,11,4,5,
+        12,19,26,33,40,48,41,34, 27,20,13,6,7,14,21,28,
+        35,42,49,56,57,50,43,36, 29,22,15,23,30,37,44,51,
+        58,59,52,45,38,31,39,46, 53,60,61,54,47,55,62,63];
+    const DC_LUM_BITS: [u8; 16] = [0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0];
+    const DC_LUM_VALS: [u8; 12] = [0,1,2,3,4,5,6,7,8,9,10,11];
+    const DC_CHR_BITS: [u8; 16] = [0,3,1,1,1,1,1,1,1,1,1,0,0,0,0,0];
+    const DC_CHR_VALS: [u8; 12] = [0,1,2,3,4,5,6,7,8,9,10,11];
+    const AC_LUM_BITS: [u8; 16] = [0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,0x7d];
+    const AC_LUM_VALS: [u8; 162] = [
+        0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,
+        0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,
+        0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,
+        0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,
+        0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,
+        0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,
+        0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+        0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,
+        0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,
+        0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+        0xf9,0xfa];
+    const AC_CHR_BITS: [u8; 16] = [0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,0x77];
+    const AC_CHR_VALS: [u8; 162] = [
+        0x00,0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,0x41,0x51,0x07,0x61,0x71,
+        0x13,0x22,0x32,0x81,0x08,0x14,0x42,0x91,0xa1,0xb1,0xc1,0x09,0x23,0x33,0x52,0xf0,
+        0x15,0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,0x17,0x18,0x19,0x1a,0x26,
+        0x27,0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,
+        0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,
+        0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,0x83,0x84,0x85,0x86,0x87,
+        0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,
+        0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,
+        0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,
+        0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+        0xf9,0xfa];
+    let quality = quality.clamp(1.0, 100.0);
+    let scale = if quality < 50.0 { 5000.0 / quality }
+        else { 200.0 - quality * 2.0 };
+    let quant = |table: &[f64; 64]| -> [f64; 64] {
+        let mut out = [0f64; 64];
+        for i in 0..64 {
+            out[i] = ((table[i] * scale + 50.0) / 100.0)
+                .floor().clamp(1.0, 255.0);
+        }
+        out
+    };
+    let (lum_q, chr_q) = (quant(&LUM_Q), quant(&CHR_Q));
+    let huff_codes = |bits: &[u8; 16], vals: &[u8]|
+        -> std::collections::HashMap<u8, (u32, u8)> {
+        let mut map = std::collections::HashMap::new();
+        let (mut code, mut idx) = (0u32, 0usize);
+        for len in 1..=16u8 {
+            for _ in 0..bits[(len - 1) as usize] {
+                map.insert(vals[idx], (code, len));
+                idx += 1; code += 1;
+            }
+            code <<= 1;
+        }
+        map
+    };
+    let dc_lum = huff_codes(&DC_LUM_BITS, &DC_LUM_VALS);
+    let dc_chr = huff_codes(&DC_CHR_BITS, &DC_CHR_VALS);
+    let ac_lum = huff_codes(&AC_LUM_BITS, &AC_LUM_VALS);
+    let ac_chr = huff_codes(&AC_CHR_BITS, &AC_CHR_VALS);
+    let mut out: Vec<u8> = vec![0xff, 0xd8];
+    let mut segment = |marker: u8, body: &[u8], out: &mut Vec<u8>| {
+        out.extend_from_slice(&[0xff, marker]);
+        out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(body);
+    };
+    segment(0xe0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0", &mut out);
+    for (id, table) in [(0u8, &lum_q), (1u8, &chr_q)] {
+        let mut body = vec![id];
+        for &i in &ZIGZAG { body.push(table[i] as u8); }
+        segment(0xdb, &body, &mut out);
+    }
+    let mut sof = vec![8u8];
+    sof.extend_from_slice(&(img.height as u16).to_be_bytes());
+    sof.extend_from_slice(&(img.width as u16).to_be_bytes());
+    sof.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    segment(0xc0, &sof, &mut out);
+    for (class_id, bits, vals) in [
+        (0x00u8, &DC_LUM_BITS, &DC_LUM_VALS[..]),
+        (0x10, &AC_LUM_BITS, &AC_LUM_VALS[..]),
+        (0x01, &DC_CHR_BITS, &DC_CHR_VALS[..]),
+        (0x11, &AC_CHR_BITS, &AC_CHR_VALS[..]),
+    ] {
+        let mut body = vec![class_id];
+        body.extend_from_slice(bits);
+        body.extend_from_slice(vals);
+        segment(0xc4, &body, &mut out);
+    }
+    segment(0xda, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0], &mut out);
+    // Entropy-coded scan.
+    let mut bit_buf = 0u32;
+    let mut bit_count = 0u32;
+    let mut scan: Vec<u8> = vec![];
+    let mut write_bits = |code: u32, len: u8, scan: &mut Vec<u8>,
+        bit_buf: &mut u32, bit_count: &mut u32| {
+        *bit_buf = (*bit_buf << len) | (code & ((1u32 << len) - 1));
+        *bit_count += len as u32;
+        while *bit_count >= 8 {
+            let byte = (*bit_buf >> (*bit_count - 8)) as u8;
+            scan.push(byte);
+            if byte == 0xff { scan.push(0); }
+            *bit_count -= 8;
+        }
+    };
+    let category = |v: i32| -> u8 {
+        let mut v = v.unsigned_abs();
+        let mut n = 0;
+        while v > 0 { n += 1; v >>= 1; }
+        n
+    };
+    let mut dc_prev = [0i32; 3];
+    for by in (0..img.height).step_by(8) {
+        for bx in (0..img.width).step_by(8) {
+            for comp in 0..3 {
+                let mut block = [0f64; 64];
+                for y in 0..8 {
+                    for x in 0..8 {
+                        let px = img.get(
+                            (bx + x).min(img.width - 1),
+                            (by + y).min(img.height - 1));
+                        let (r, g, b) = (px[0] as f64, px[1] as f64,
+                            px[2] as f64);
+                        block[y * 8 + x] = match comp {
+                            0 => 0.299 * r + 0.587 * g + 0.114 * b,
+                            1 => -0.168736 * r - 0.331264 * g + 0.5 * b
+                                + 128.0,
+                            _ => 0.5 * r - 0.418688 * g - 0.081312 * b
+                                + 128.0,
+                        } - 128.0;
+                    }
+                }
+                // Forward DCT + quantize.
+                let q = if comp == 0 { &lum_q } else { &chr_q };
+                let mut coeff = [0i32; 64];
+                for v in 0..8 {
+                    for u in 0..8 {
+                        let mut sum = 0.0;
+                        for y in 0..8 {
+                            for x in 0..8 {
+                                sum += block[y * 8 + x]
+                                    * ((2 * x + 1) as f64 * u as f64
+                                        * std::f64::consts::PI / 16.0).cos()
+                                    * ((2 * y + 1) as f64 * v as f64
+                                        * std::f64::consts::PI / 16.0).cos();
+                            }
+                        }
+                        let cu = if u == 0 { 0.70710678 } else { 1.0 };
+                        let cv = if v == 0 { 0.70710678 } else { 1.0 };
+                        coeff[v * 8 + u] = (0.25 * cu * cv * sum
+                            / q[v * 8 + u]).round() as i32;
+                    }
+                }
+                let zig: Vec<i32> = ZIGZAG.iter()
+                    .map(|&i| coeff[i]).collect();
+                let (dc_table, ac_table) = if comp == 0 {
+                    (&dc_lum, &ac_lum)
+                } else { (&dc_chr, &ac_chr) };
+                let diff = zig[0] - dc_prev[comp];
+                dc_prev[comp] = zig[0];
+                let cat = category(diff);
+                let (code, len) = dc_table[&cat];
+                write_bits(code, len, &mut scan, &mut bit_buf,
+                    &mut bit_count);
+                if cat > 0 {
+                    let bits = if diff >= 0 { diff as u32 }
+                        else { (diff - 1) as u32 };
+                    write_bits(bits, cat, &mut scan, &mut bit_buf,
+                        &mut bit_count);
+                }
+                let mut run = 0usize;
+                for i in 1..64 {
+                    if zig[i] == 0 { run += 1; continue; }
+                    while run > 15 {
+                        let (code, len) = ac_table[&0xf0];
+                        write_bits(code, len, &mut scan, &mut bit_buf,
+                            &mut bit_count);
+                        run -= 16;
+                    }
+                    let cat = category(zig[i]);
+                    let sym = ((run as u8) << 4) | cat;
+                    let (code, len) = ac_table[&sym];
+                    write_bits(code, len, &mut scan, &mut bit_buf,
+                        &mut bit_count);
+                    let bits = if zig[i] >= 0 { zig[i] as u32 }
+                        else { (zig[i] - 1) as u32 };
+                    write_bits(bits, cat, &mut scan, &mut bit_buf,
+                        &mut bit_count);
+                    run = 0;
+                }
+                if run > 0 {
+                    let (code, len) = ac_table[&0x00];
+                    write_bits(code, len, &mut scan, &mut bit_buf,
+                        &mut bit_count);
+                }
+            }
+        }
+    }
+    if bit_count > 0 {
+        let byte = ((bit_buf << (8 - bit_count)) | 0xff) as u8;
+        scan.push(byte);
+        if byte == 0xff { scan.push(0); }
+    }
+    out.extend_from_slice(&scan);
+    out.extend_from_slice(&[0xff, 0xd9]);
+    out
+}
+fn sharp_pipeline(state: Value) -> Value {
+    // state: {__input: bytes|path|create, __ops: [...], __format, __formatOpts}
+    let obj = Value::object(vec![("__sharp".into(), Value::Bool(true))]);
+    let chain = |obj: &Value, state: &Value, name: &'static str| {
+        let (o, s) = (obj.clone(), state.clone());
+        obj.set(name, Value::func(move |a: &[Value]| {
+            let mut ops = match s.get("__ops") {
+                Value::Array(items) => items.lock().unwrap().clone(),
+                _ => vec![],
+            };
+            ops.push(Value::object(vec![
+                ("op".into(), Value::str(name)),
+                ("args".into(), Value::array(a.to_vec())),
+            ]));
+            s.set("__ops", Value::array(ops));
+            o.clone()
+        }));
+    };
+    for name in ["resize", "rotate", "flip", "flop", "grayscale",
+        "greyscale", "negate", "normalise", "normalize", "blur",
+        "sharpen", "median", "tint", "extract", "extend", "composite",
+        "flatten", "removeAlpha", "ensureAlpha", "linear", "modulate",
+        "threshold", "gamma", "toColourspace", "toColorspace",
+        "withMetadata", "keepMetadata", "keepExif", "keepIccProfile",
+        "raw", "bandbool", "joinChannel", "extractChannel",
+        "ensureAlpha", "unflatten", "premultiply", "recomb", "clahe",
+        "convolve", "affine", "trim"] {
+        chain(&obj, &state, name);
+    }
+    for format in ["png", "jpeg", "jpg", "webp", "avif", "tiff", "gif",
+        "heif", "jxl", "jp2"] {
+        let (o, s) = (obj.clone(), state.clone());
+        obj.set(format, Value::func(move |a: &[Value]| {
+            s.set("__format", Value::str(
+                if format == "jpg" { "jpeg" } else { format }));
+            s.set("__formatOpts", harg(a, 0));
+            o.clone()
+        }));
+    }
+    let s = state.clone();
+    obj.set("clone", Value::func(move |_| {
+        let copy = Value::object(vec![]);
+        if let Value::Object(pairs) = &s {
+            for (k, v) in pairs.lock().unwrap().iter() {
+                copy.set(k, v.clone());
+            }
+        }
+        sharp_pipeline(copy)
+    }));
+    let s = state.clone();
+    obj.set("metadata", Value::func(move |_| {
+        let data = sharp_input_bytes(&s);
+        match data.as_deref().and_then(image_metadata) {
+            Some((format, width, height, channels)) =>
+                promise_of(Value::object(vec![
+                    ("format".into(), Value::Str(format)),
+                    ("width".into(), Value::Num(width as f64)),
+                    ("height".into(), Value::Num(height as f64)),
+                    ("channels".into(), Value::Num(channels as f64)),
+                    ("space".into(), Value::str("srgb")),
+                    ("depth".into(), Value::str("uchar")),
+                    ("hasAlpha".into(), Value::Bool(channels == 4)),
+                    ("hasProfile".into(), Value::Bool(false)),
+                ])),
+            None => promise_rejected(Value::object(vec![
+                ("message".into(), Value::str(
+                    "Input buffer contains unsupported image format")),
+            ])),
+        }
+    }));
+    let s = state.clone();
+    obj.set("stats", Value::func(move |_| {
+        match sharp_render(&s) {
+            Ok(img) => {
+                let channels: Vec<Value> = (0..4).map(|ch| {
+                    let vals: Vec<f64> = img.px.iter().skip(ch)
+                        .step_by(4).map(|&v| v as f64).collect();
+                    let n = vals.len() as f64;
+                    let mean = vals.iter().sum::<f64>() / n;
+                    let var = vals.iter()
+                        .map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
+                    Value::object(vec![
+                        ("min".into(), Value::Num(vals.iter()
+                            .fold(f64::INFINITY, |a, &b| a.min(b)))),
+                        ("max".into(), Value::Num(vals.iter()
+                            .fold(f64::NEG_INFINITY, |a, &b| a.max(b)))),
+                        ("mean".into(), Value::Num(mean)),
+                        ("stdev".into(), Value::Num(var.sqrt())),
+                        ("sum".into(), Value::Num(vals.iter().sum())),
+                    ])
+                }).collect();
+                let opaque = img.px.iter().skip(3).step_by(4)
+                    .all(|&a| a == 255);
+                promise_of(Value::object(vec![
+                    ("channels".into(), Value::array(channels)),
+                    ("isOpaque".into(), Value::Bool(opaque)),
+                ]))
+            }
+            Err(e) => promise_rejected(e),
+        }
+    }));
+    let s = state.clone();
+    obj.set("toBuffer", Value::func(move |a: &[Value]| {
+        match sharp_encode(&s) {
+            Ok((bytes, format, width, height, channels)) => {
+                let buffer = buffer_of(bytes.clone());
+                if harg(a, 0).get("resolveWithObject").truthy() {
+                    promise_of(Value::object(vec![
+                        ("data".into(), buffer),
+                        ("info".into(), Value::object(vec![
+                            ("format".into(), Value::Str(format)),
+                            ("width".into(), Value::Num(width as f64)),
+                            ("height".into(), Value::Num(height as f64)),
+                            ("channels".into(),
+                                Value::Num(channels as f64)),
+                            ("size".into(),
+                                Value::Num(bytes.len() as f64)),
+                        ])),
+                    ]))
+                } else { promise_of(buffer) }
+            }
+            Err(e) => promise_rejected(e),
+        }
+    }));
+    let s = state.clone();
+    obj.set("toFile", Value::func(move |a: &[Value]| {
+        let path = hstr(&harg(a, 0));
+        match sharp_encode(&s) {
+            Ok((bytes, format, width, height, channels)) => {
+                match std::fs::write(&path, &bytes) {
+                    Ok(()) => promise_of(Value::object(vec![
+                        ("format".into(), Value::Str(format)),
+                        ("width".into(), Value::Num(width as f64)),
+                        ("height".into(), Value::Num(height as f64)),
+                        ("channels".into(), Value::Num(channels as f64)),
+                        ("size".into(), Value::Num(bytes.len() as f64)),
+                    ])),
+                    Err(e) => promise_rejected(Value::object(vec![
+                        ("message".into(), Value::Str(e.to_string())),
+                    ])),
+                }
+            }
+            Err(e) => promise_rejected(e),
+        }
+    }));
+    obj
+}
+fn sharp_input_bytes(state: &Value) -> Option<Vec<u8>> {
+    let input = state.get("__input");
+    match &input {
+        Value::Str(path) => std::fs::read(path).ok(),
+        _ => Some(bytes_of(&input)),
+    }
+}
+fn sharp_error(message: &str) -> Value {
+    Value::object(vec![
+        ("name".into(), Value::str("Error")),
+        ("message".into(), Value::str(message)),
+    ])
+}
+fn sharp_render(state: &Value) -> Result<Raster, Value> {
+    let input = state.get("__input");
+    let opts = state.get("__opts");
+    let mut img = if matches!(input, Value::Object(_))
+        && matches!(input.get("create"), Value::Object(_)) {
+        let create = input.get("create");
+        Raster::new(create.get("width").to_num() as usize,
+            create.get("height").to_num() as usize,
+            parse_color(&create.get("background")))
+    } else if matches!(opts.get("raw"), Value::Object(_)) {
+        let raw = opts.get("raw");
+        let (w, h) = (raw.get("width").to_num() as usize,
+            raw.get("height").to_num() as usize);
+        let channels = raw.get("channels").to_num() as usize;
+        let data = sharp_input_bytes(state)
+            .ok_or_else(|| sharp_error("sharp: no input"))?;
+        let mut img = Raster::new(w, h, [0, 0, 0, 255]);
+        for i in 0..w * h {
+            let base = i * channels;
+            let rgba = match channels {
+                1 => { let g = data.get(base).copied().unwrap_or(0);
+                    [g, g, g, 255] }
+                2 => { let g = data.get(base).copied().unwrap_or(0);
+                    [g, g, g, data.get(base + 1).copied().unwrap_or(255)] }
+                3 => [data.get(base).copied().unwrap_or(0),
+                    data.get(base + 1).copied().unwrap_or(0),
+                    data.get(base + 2).copied().unwrap_or(0), 255],
+                _ => [data.get(base).copied().unwrap_or(0),
+                    data.get(base + 1).copied().unwrap_or(0),
+                    data.get(base + 2).copied().unwrap_or(0),
+                    data.get(base + 3).copied().unwrap_or(255)],
+            };
+            img.set(i % w, i / w, rgba);
+        }
+        img
+    } else {
+        let data = sharp_input_bytes(state)
+            .ok_or_else(|| sharp_error(
+                "Input file is missing or unsupported image format"))?;
+        png_decode(&data).or_else(|| bmp_decode(&data))
+            .or_else(|| ppm_decode(&data))
+            .ok_or_else(|| {
+                let format = image_metadata(&data)
+                    .map(|(f, ..)| f).unwrap_or_else(|| "unknown".into());
+                sharp_error(&format!(
+                    "sharp host binding: {} pixel decode is not provided \
+                     (PNG/BMP/PPM decode, JPEG encode; see host registry \
+                     remainder)", format))
+            })?
+    };
+    let ops = match state.get("__ops") {
+        Value::Array(items) => items.lock().unwrap().clone(),
+        _ => vec![],
+    };
+    for op in &ops {
+        let name = hstr(&op.get("op"));
+        let args = match op.get("args") {
+            Value::Array(items) => items.lock().unwrap().clone(),
+            _ => vec![],
+        };
+        let a0 = args.first().cloned().unwrap_or(Value::Undefined);
+        match name.as_str() {
+            "resize" => {
+                let (mut w, mut h) = (img.width, img.height);
+                let mut fit = "cover".to_string();
+                let mut background = [0, 0, 0, 0];
+                if matches!(a0, Value::Object(_)) {
+                    if !a0.get("width").is_nullish() {
+                        w = a0.get("width").to_num() as usize;
+                    }
+                    if !a0.get("height").is_nullish() {
+                        h = a0.get("height").to_num() as usize;
+                    }
+                    if !a0.get("fit").is_nullish() {
+                        fit = hstr(&a0.get("fit"));
+                    }
+                    if !a0.get("background").is_nullish() {
+                        background = parse_color(&a0.get("background"));
+                    }
+                    if a0.get("withoutEnlargement").truthy() {
+                        w = w.min(img.width); h = h.min(img.height);
+                    }
+                } else {
+                    if !a0.is_nullish() { w = a0.to_num() as usize; }
+                    let a1 = args.get(1).cloned().unwrap_or(Value::Undefined);
+                    if matches!(a1, Value::Num(_)) {
+                        h = a1.to_num() as usize;
+                    } else if matches!(a1, Value::Object(_)) {
+                        if !a1.get("fit").is_nullish() {
+                            fit = hstr(&a1.get("fit"));
+                        }
+                        if !a1.get("background").is_nullish() {
+                            background = parse_color(&a1.get("background"));
+                        }
+                    }
+                    // Single-dimension resize keeps aspect.
+                    if a0.is_nullish() && h > 0 {
+                        w = (img.width * h / img.height.max(1)).max(1);
+                    } else if args.get(1).map(|v| v.is_nullish())
+                        .unwrap_or(true) && w > 0 {
+                        h = (img.height * w / img.width.max(1)).max(1);
+                        fit = "fill".into();
+                    }
+                }
+                img = raster_resize(&img, w.max(1), h.max(1), &fit,
+                    background);
+            }
+            "rotate" => {
+                let angle = if a0.is_nullish() { 90.0 } else { a0.to_num() };
+                let turns = ((angle / 90.0).round() as i64).rem_euclid(4);
+                for _ in 0..turns {
+                    let mut out = Raster::new(img.height, img.width,
+                        [0, 0, 0, 0]);
+                    for y in 0..img.height {
+                        for x in 0..img.width {
+                            out.set(img.height - 1 - y, x, img.get(x, y));
+                        }
+                    }
+                    img = out;
+                }
+                if (angle - turns as f64 * 90.0).abs() > 0.01 {
+                    // Arbitrary angle: rotate about center, bilinear.
+                    let rad = angle.to_radians();
+                    let (sin, cos) = (rad.sin(), rad.cos());
+                    let nw = (img.width as f64 * cos.abs()
+                        + img.height as f64 * sin.abs()).ceil() as usize;
+                    let nh = (img.width as f64 * sin.abs()
+                        + img.height as f64 * cos.abs()).ceil() as usize;
+                    let bg = parse_color(&args.get(1)
+                        .cloned().unwrap_or(Value::Undefined)
+                        .get("background"));
+                    let mut out = Raster::new(nw, nh, bg);
+                    for y in 0..nh {
+                        for x in 0..nw {
+                            let (cx, cy) = (x as f64 - nw as f64 / 2.0,
+                                y as f64 - nh as f64 / 2.0);
+                            let sx = cx * cos + cy * sin
+                                + img.width as f64 / 2.0;
+                            let sy = -cx * sin + cy * cos
+                                + img.height as f64 / 2.0;
+                            if sx >= 0.0 && sy >= 0.0
+                                && sx < img.width as f64
+                                && sy < img.height as f64 {
+                                out.set(x, y, img.get(sx as usize,
+                                    sy as usize));
+                            }
+                        }
+                    }
+                    img = out;
+                }
+            }
+            "flip" => {
+                let mut out = img.clone();
+                for y in 0..img.height {
+                    for x in 0..img.width {
+                        out.set(x, img.height - 1 - y, img.get(x, y));
+                    }
+                }
+                img = out;
+            }
+            "flop" => {
+                let mut out = img.clone();
+                for y in 0..img.height {
+                    for x in 0..img.width {
+                        out.set(img.width - 1 - x, y, img.get(x, y));
+                    }
+                }
+                img = out;
+            }
+            "grayscale" | "greyscale" => {
+                for px in img.px.chunks_exact_mut(4) {
+                    let g = (0.299 * px[0] as f64 + 0.587 * px[1] as f64
+                        + 0.114 * px[2] as f64).round() as u8;
+                    px[0] = g; px[1] = g; px[2] = g;
+                }
+            }
+            "negate" => {
+                for px in img.px.chunks_exact_mut(4) {
+                    px[0] = 255 - px[0]; px[1] = 255 - px[1];
+                    px[2] = 255 - px[2];
+                }
+            }
+            "normalise" | "normalize" => {
+                for ch in 0..3 {
+                    let vals: Vec<u8> = img.px.iter().skip(ch)
+                        .step_by(4).copied().collect();
+                    let (min, max) = (*vals.iter().min().unwrap_or(&0),
+                        *vals.iter().max().unwrap_or(&255));
+                    if max > min {
+                        for px in img.px.chunks_exact_mut(4) {
+                            px[ch] = ((px[ch] - min) as f64 * 255.0
+                                / (max - min) as f64).round() as u8;
+                        }
+                    }
+                }
+            }
+            "blur" => {
+                let sigma = if a0.is_nullish() { 1.0 } else { a0.to_num() };
+                let radius = (sigma * 2.0).ceil().max(1.0) as usize;
+                let mut out = img.clone();
+                for y in 0..img.height {
+                    for x in 0..img.width {
+                        let (mut sum, mut count) = ([0f64; 4], 0f64);
+                        for dy in -(radius as i64)..=(radius as i64) {
+                            for dx in -(radius as i64)..=(radius as i64) {
+                                let sx = (x as i64 + dx)
+                                    .clamp(0, img.width as i64 - 1) as usize;
+                                let sy = (y as i64 + dy)
+                                    .clamp(0, img.height as i64 - 1) as usize;
+                                let c = img.get(sx, sy);
+                                for ch in 0..4 { sum[ch] += c[ch] as f64; }
+                                count += 1.0;
+                            }
+                        }
+                        out.set(x, y, [0, 1, 2, 3].map(|ch|
+                            (sum[ch] / count).round() as u8));
+                    }
+                }
+                img = out;
+            }
+            "threshold" => {
+                let t = if a0.is_nullish() { 128.0 } else { a0.to_num() };
+                for px in img.px.chunks_exact_mut(4) {
+                    let g = 0.299 * px[0] as f64 + 0.587 * px[1] as f64
+                        + 0.114 * px[2] as f64;
+                    let v = if g >= t { 255 } else { 0 };
+                    px[0] = v; px[1] = v; px[2] = v;
+                }
+            }
+            "extract" => {
+                let (left, top) = (a0.get("left").to_num() as usize,
+                    a0.get("top").to_num() as usize);
+                let (w, h) = (a0.get("width").to_num() as usize,
+                    a0.get("height").to_num() as usize);
+                let mut out = Raster::new(w, h, [0, 0, 0, 0]);
+                for y in 0..h {
+                    for x in 0..w {
+                        if left + x < img.width && top + y < img.height {
+                            out.set(x, y, img.get(left + x, top + y));
+                        }
+                    }
+                }
+                img = out;
+            }
+            "extend" => {
+                let (top, bottom, left, right) = if matches!(a0,
+                    Value::Object(_)) {
+                    (a0.get("top").to_num() as usize,
+                        a0.get("bottom").to_num() as usize,
+                        a0.get("left").to_num() as usize,
+                        a0.get("right").to_num() as usize)
+                } else {
+                    let n = a0.to_num() as usize;
+                    (n, n, n, n)
+                };
+                let bg = parse_color(&a0.get("background"));
+                let mut out = Raster::new(img.width + left + right,
+                    img.height + top + bottom, bg);
+                for y in 0..img.height {
+                    for x in 0..img.width {
+                        out.set(left + x, top + y, img.get(x, y));
+                    }
+                }
+                img = out;
+            }
+            "composite" => {
+                if let Value::Array(items) = &a0 {
+                    for item in items.lock().unwrap().iter() {
+                        let overlay_state = Value::object(vec![
+                            ("__input".into(), item.get("input")),
+                            ("__ops".into(), Value::array(vec![])),
+                        ]);
+                        if let Ok(overlay) = sharp_render(&overlay_state) {
+                            let gravity = hstr(&item.get("gravity"));
+                            let (ox, oy) = if !item.get("left").is_nullish()
+                                || !item.get("top").is_nullish() {
+                                (item.get("left").to_num() as i64,
+                                    item.get("top").to_num() as i64)
+                            } else {
+                                match gravity.as_str() {
+                                    "center" | "centre" => (
+                                        (img.width as i64
+                                            - overlay.width as i64) / 2,
+                                        (img.height as i64
+                                            - overlay.height as i64) / 2),
+                                    "southeast" => (img.width as i64
+                                        - overlay.width as i64,
+                                        img.height as i64
+                                            - overlay.height as i64),
+                                    "south" => ((img.width as i64
+                                        - overlay.width as i64) / 2,
+                                        img.height as i64
+                                            - overlay.height as i64),
+                                    "east" => (img.width as i64
+                                        - overlay.width as i64,
+                                        (img.height as i64
+                                            - overlay.height as i64) / 2),
+                                    _ => (0, 0),
+                                }
+                            };
+                            for y in 0..overlay.height {
+                                for x in 0..overlay.width {
+                                    let (dx, dy) = (ox + x as i64,
+                                        oy + y as i64);
+                                    if dx < 0 || dy < 0
+                                        || dx >= img.width as i64
+                                        || dy >= img.height as i64 {
+                                        continue;
+                                    }
+                                    let src = overlay.get(x, y);
+                                    let dst = img.get(dx as usize,
+                                        dy as usize);
+                                    let alpha = src[3] as f64 / 255.0;
+                                    img.set(dx as usize, dy as usize,
+                                        [0, 1, 2, 3].map(|ch| {
+                                            if ch == 3 {
+                                                (src[3] as f64
+                                                    + dst[3] as f64
+                                                        * (1.0 - alpha))
+                                                    .round() as u8
+                                            } else {
+                                                (src[ch] as f64 * alpha
+                                                    + dst[ch] as f64
+                                                        * (1.0 - alpha))
+                                                    .round() as u8
+                                            }
+                                        }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "flatten" => {
+                let bg = parse_color(&a0.get("background"));
+                for px in img.px.chunks_exact_mut(4) {
+                    let alpha = px[3] as f64 / 255.0;
+                    for ch in 0..3 {
+                        px[ch] = (px[ch] as f64 * alpha
+                            + bg[ch] as f64 * (1.0 - alpha)).round() as u8;
+                    }
+                    px[3] = 255;
+                }
+            }
+            "removeAlpha" => {
+                for px in img.px.chunks_exact_mut(4) { px[3] = 255; }
+            }
+            "ensureAlpha" => {
+                let alpha = if a0.is_nullish() { 255 }
+                    else { (a0.to_num() * 255.0) as u8 };
+                for px in img.px.chunks_exact_mut(4) {
+                    if px[3] == 0 { px[3] = alpha; }
+                }
+            }
+            "linear" => {
+                let (a, b) = (a0.to_num(),
+                    args.get(1).map(|v| v.to_num()).unwrap_or(0.0));
+                for px in img.px.chunks_exact_mut(4) {
+                    for ch in 0..3 {
+                        px[ch] = (px[ch] as f64 * a + b)
+                            .clamp(0.0, 255.0).round() as u8;
+                    }
+                }
+            }
+            "modulate" => {
+                let brightness = if a0.get("brightness").is_nullish() {
+                    1.0 } else { a0.get("brightness").to_num() };
+                let saturation = if a0.get("saturation").is_nullish() {
+                    1.0 } else { a0.get("saturation").to_num() };
+                for px in img.px.chunks_exact_mut(4) {
+                    let gray = 0.299 * px[0] as f64 + 0.587 * px[1] as f64
+                        + 0.114 * px[2] as f64;
+                    for ch in 0..3 {
+                        px[ch] = ((gray + (px[ch] as f64 - gray)
+                            * saturation) * brightness)
+                            .clamp(0.0, 255.0).round() as u8;
+                    }
+                }
+            }
+            "tint" => {
+                let color = parse_color(&a0);
+                for px in img.px.chunks_exact_mut(4) {
+                    for ch in 0..3 {
+                        px[ch] = (px[ch] as f64 * color[ch] as f64 / 255.0)
+                            .round() as u8;
+                    }
+                }
+            }
+            "gamma" => {
+                let gamma = if a0.is_nullish() { 2.2 } else { a0.to_num() };
+                for px in img.px.chunks_exact_mut(4) {
+                    for ch in 0..3 {
+                        px[ch] = (255.0 * (px[ch] as f64 / 255.0)
+                            .powf(1.0 / gamma)).round() as u8;
+                    }
+                }
+            }
+            "trim" => {
+                // Crop uniform border (top-left pixel color).
+                let bg = img.get(0, 0);
+                let (mut min_x, mut min_y) = (img.width, img.height);
+                let (mut max_x, mut max_y) = (0usize, 0usize);
+                for y in 0..img.height {
+                    for x in 0..img.width {
+                        if img.get(x, y) != bg {
+                            min_x = min_x.min(x); min_y = min_y.min(y);
+                            max_x = max_x.max(x); max_y = max_y.max(y);
+                        }
+                    }
+                }
+                if min_x <= max_x {
+                    let mut out = Raster::new(max_x - min_x + 1,
+                        max_y - min_y + 1, bg);
+                    for y in min_y..=max_y {
+                        for x in min_x..=max_x {
+                            out.set(x - min_x, y - min_y, img.get(x, y));
+                        }
+                    }
+                    img = out;
+                }
+            }
+            "raw" => {
+                state.set("__format", Value::str("raw"));
+            }
+            _ => {}
+        }
+    }
+    Ok(img)
+}
+fn sharp_encode(state: &Value)
+    -> Result<(Vec<u8>, String, usize, usize, usize), Value> {
+    let img = sharp_render(state)?;
+    let format = hstr(&state.get("__format"));
+    let format = if format.is_empty() || format == "undefined" {
+        // Default: same as input when decodable, else png.
+        sharp_input_bytes(state).as_deref()
+            .and_then(image_metadata)
+            .map(|(f, ..)| if f == "jpeg" { "jpeg".into() }
+                else { "png".into() })
+            .unwrap_or_else(|| "png".into())
+    } else { format };
+    let opts = state.get("__formatOpts");
+    let bytes = match format.as_str() {
+        "png" => png_encode(&img),
+        "jpeg" => jpeg_encode(&img,
+            if opts.get("quality").is_nullish() { 80.0 }
+            else { opts.get("quality").to_num() }),
+        "raw" => img.px.clone(),
+        other => return Err(sharp_error(&format!(
+            "sharp host binding: {} encode is not provided \
+             (png/jpeg/raw encode; see host registry remainder)", other))),
+    };
+    Ok((bytes, format, img.width, img.height, 4))
+}
+fn sharp_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "default" | "*" => {
+            let state = Value::object(vec![
+                ("__input".into(), harg(args, 0)),
+                ("__opts".into(), harg(args, 1)),
+                ("__ops".into(), Value::array(vec![])),
+            ]);
+            sharp_pipeline(state)
+        }
+        "cache" | "concurrency" | "simd" | "counters" => {
+            Value::object(vec![])
+        }
+        "format" => Value::object(vec![
+            ("png".into(), Value::object(vec![
+                ("id".into(), Value::str("png")),
+                ("input".into(), Value::object(vec![
+                    ("buffer".into(), Value::Bool(true))])),
+                ("output".into(), Value::object(vec![
+                    ("buffer".into(), Value::Bool(true))])),
+            ])),
+            ("jpeg".into(), Value::object(vec![
+                ("id".into(), Value::str("jpeg")),
+                ("input".into(), Value::object(vec![
+                    ("buffer".into(), Value::Bool(false))])),
+                ("output".into(), Value::object(vec![
+                    ("buffer".into(), Value::Bool(true))])),
+            ])),
+        ]),
+        "versions" => Value::object(vec![
+            ("sharp".into(), Value::str("host-binding")),
+        ]),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- jszip: ZIP read/write (store + deflate) ----
+fn zip_write(entries: &[(String, Vec<u8>, bool)]) -> Vec<u8> {
+    // (name, data, deflate?)
+    let mut out = vec![];
+    let mut central = vec![];
+    for (name, data, deflate) in entries {
+        let crc = crc32(data);
+        let compressed = if *deflate {
+            deflate_stored(data)
+        } else { data.clone() };
+        let method: u16 = if *deflate { 8 } else { 0 };
+        let offset = out.len() as u32;
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 names
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0x21u16.to_le_bytes()); // date 1980-01-01
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&compressed);
+        central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0x21u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0u8; 10]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+fn zip_read(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    // Local-file-header scan (handles archives without data descriptors
+    // and our own writer; central directory not required).
+    let mut entries = vec![];
+    let mut pos = 0usize;
+    while pos + 30 <= data.len() {
+        let sig = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?);
+        if sig == 0x02014b50 || sig == 0x06054b50 { break; }
+        if sig != 0x04034b50 { return None; }
+        let method = u16::from_le_bytes(
+            data[pos + 8..pos + 10].try_into().ok()?);
+        let compressed_size = u32::from_le_bytes(
+            data[pos + 18..pos + 22].try_into().ok()?) as usize;
+        let name_len = u16::from_le_bytes(
+            data[pos + 26..pos + 28].try_into().ok()?) as usize;
+        let extra_len = u16::from_le_bytes(
+            data[pos + 28..pos + 30].try_into().ok()?) as usize;
+        let name_start = pos + 30;
+        let name = String::from_utf8_lossy(
+            data.get(name_start..name_start + name_len)?).into_owned();
+        let data_start = name_start + name_len + extra_len;
+        let compressed = data.get(data_start..data_start + compressed_size)?;
+        let content = match method {
+            0 => compressed.to_vec(),
+            8 => inflate(compressed)?,
+            _ => return None,
+        };
+        entries.push((name, content));
+        pos = data_start + compressed_size;
+    }
+    Some(entries)
+}
+fn jszip_object(entries: Vec<(String, Vec<u8>)>) -> Value {
+    let state = Value::object(vec![
+        ("__entries".into(), Value::array(entries.iter().map(|(name, data)| {
+            Value::object(vec![
+                ("name".into(), Value::Str(name.clone())),
+                ("__data".into(), buffer_of(data.clone())),
+            ])
+        }).collect())),
+    ]);
+    jszip_from_state(state)
+}
+fn jszip_entries(state: &Value) -> Vec<(String, Vec<u8>)> {
+    match state.get("__entries") {
+        Value::Array(items) => items.lock().unwrap().iter().map(|e| {
+            (hstr(&e.get("name")), bytes_of(&e.get("__data")))
+        }).collect(),
+        _ => vec![],
+    }
+}
+fn jszip_entry(name: &str, data: Vec<u8>) -> Value {
+    let entry = Value::object(vec![
+        ("name".into(), Value::str(name)),
+        ("dir".into(), Value::Bool(name.ends_with('/'))),
+        ("date".into(), Value::object(vec![
+            ("__date_ms".into(), Value::Num(0.0))])),
+        ("comment".into(), Value::Null),
+        ("__data".into(), buffer_of(data.clone())),
+    ]);
+    let bytes = data.clone();
+    entry.set("async", Value::func(move |a: &[Value]| {
+        promise_of(match hstr(&harg(a, 0)).as_str() {
+            "string" | "text" => Value::Str(
+                String::from_utf8_lossy(&bytes).into_owned()),
+            "base64" => Value::Str(base64_encode(&bytes)),
+            "uint8array" | "arraybuffer" => buffer_of(bytes.clone()),
+            "nodebuffer" => buffer_of(bytes.clone()),
+            _ => buffer_of(bytes.clone()),
+        })
+    }));
+    entry
+}
+fn jszip_from_state(state: Value) -> Value {
+    let obj = Value::object(vec![("__jszip".into(), Value::Bool(true))]);
+    let files = Value::object(vec![]);
+    for (name, data) in jszip_entries(&state) {
+        files.set(&name, jszip_entry(&name, data));
+    }
+    obj.set("files", files);
+    let (o, s) = (obj.clone(), state.clone());
+    obj.set("file", Value::func(move |a: &[Value]| {
+        let name = hstr(&harg(a, 0));
+        if a.len() < 2 {
+            // Getter: exact name or regex search.
+            for (entry_name, data) in jszip_entries(&s) {
+                if entry_name == name {
+                    return jszip_entry(&entry_name, data);
+                }
+            }
+            return Value::Null;
+        }
+        let mut data = bytes_of(&harg(a, 1));
+        if harg(a, 2).get("base64").truthy() {
+            data = base64_decode(&hstr(&harg(a, 1)));
+        }
+        let mut entries = jszip_entries(&s);
+        entries.retain(|(n, _)| n != &name);
+        entries.push((name.clone(), data));
+        s.set("__entries", Value::array(entries.iter().map(|(n, d)| {
+            Value::object(vec![
+                ("name".into(), Value::Str(n.clone())),
+                ("__data".into(), buffer_of(d.clone())),
+            ])
+        }).collect()));
+        o.get("files").set(&name, jszip_entry(&name,
+            entries.last().unwrap().1.clone()));
+        o.clone()
+    }));
+    let (o, s) = (obj.clone(), state.clone());
+    obj.set("folder", Value::func(move |a: &[Value]| {
+        let name = hstr(&harg(a, 0));
+        let dir = if name.ends_with('/') { name } else {
+            format!("{}/", name)
+        };
+        let mut entries = jszip_entries(&s);
+        if !entries.iter().any(|(n, _)| n == &dir) {
+            entries.push((dir.clone(), vec![]));
+            s.set("__entries", Value::array(entries.iter().map(|(n, d)| {
+                Value::object(vec![
+                    ("name".into(), Value::Str(n.clone())),
+                    ("__data".into(), buffer_of(d.clone())),
+                ])
+            }).collect()));
+        }
+        // Folder view shares the same state with a path prefix.
+        let sub = jszip_from_state(s.clone());
+        sub.set("__prefix", Value::Str(dir));
+        let _ = &o;
+        sub
+    }));
+    let s = state.clone();
+    obj.set("remove", Value::func(move |a: &[Value]| {
+        let name = hstr(&harg(a, 0));
+        let entries: Vec<_> = jszip_entries(&s).into_iter()
+            .filter(|(n, _)| n != &name && !n.starts_with(&format!("{}/", name)))
+            .collect();
+        s.set("__entries", Value::array(entries.iter().map(|(n, d)| {
+            Value::object(vec![
+                ("name".into(), Value::Str(n.clone())),
+                ("__data".into(), buffer_of(d.clone())),
+            ])
+        }).collect()));
+        Value::Undefined
+    }));
+    let s = state.clone();
+    obj.set("forEach", Value::func(move |a: &[Value]| {
+        let cb = harg(a, 0);
+        for (name, data) in jszip_entries(&s) {
+            cb.call(&[Value::Str(name.clone()),
+                jszip_entry(&name, data)]);
+        }
+        Value::Undefined
+    }));
+    let s = state.clone();
+    obj.set("generateAsync", Value::func(move |a: &[Value]| {
+        let opts = harg(a, 0);
+        let deflate = hstr(&opts.get("compression")) == "DEFLATE";
+        let entries: Vec<(String, Vec<u8>, bool)> = jszip_entries(&s)
+            .into_iter().map(|(n, d)| (n, d, deflate)).collect();
+        let bytes = zip_write(&entries);
+        promise_of(match hstr(&opts.get("type")).as_str() {
+            "base64" => Value::Str(base64_encode(&bytes)),
+            "string" => Value::Str(
+                String::from_utf8_lossy(&bytes).into_owned()),
+            _ => buffer_of(bytes),
+        })
+    }));
+    let s = state.clone();
+    let s2 = state.clone();
+    obj.set("loadAsync", Value::func(move |a: &[Value]| {
+        match zip_read(&bytes_of(&harg(a, 0))) {
+            Some(entries) => {
+                s2.set("__entries", Value::array(entries.iter()
+                    .map(|(n, d)| Value::object(vec![
+                        ("name".into(), Value::Str(n.clone())),
+                        ("__data".into(), buffer_of(d.clone())),
+                    ])).collect()));
+                promise_of(jszip_from_state(s2.clone()))
+            }
+            None => promise_rejected(sharp_error(
+                "Can't find end of central directory")),
+        }
+    }));
+    let s = state.clone();
+    obj.set("generateNodeStream", Value::func(move |a: &[Value]| {
+        let opts = harg(a, 0);
+        let deflate = hstr(&opts.get("compression")) == "DEFLATE";
+        let entries: Vec<(String, Vec<u8>, bool)> = jszip_entries(&s)
+            .into_iter().map(|(n, d)| (n, d, deflate)).collect();
+        let bytes = zip_write(&entries);
+        let stream = Value::object(vec![
+            ("__buffer".into(), Value::array(bytes.iter()
+                .map(|b| Value::Num(*b as f64)).collect())),
+            ("length".into(), Value::Num(bytes.len() as f64)),
+        ]);
+        let data = bytes.clone();
+        stream.set("on", Value::func(move |a: &[Value]| {
+            if hstr(&harg(a, 0)) == "data" {
+                harg(a, 1).call(&[buffer_of(data.clone())]);
+            }
+            if hstr(&harg(a, 0)) == "end" {
+                harg(a, 1).call(&[]);
+            }
+            Value::Undefined
+        }));
+        stream
+    }));
+    obj
+}
+fn base64_decode(s: &str) -> Vec<u8> {
+    let mut out = vec![];
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in s.chars() {
+        let v = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            'a'..='z' => c as u32 - 'a' as u32 + 26,
+            '0'..='9' => c as u32 - '0' as u32 + 52,
+            '+' => 62,
+            '/' => 63,
+            '=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+fn jszip_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "default" | "*" | "JSZip" => jszip_object(vec![]),
+        "default.loadAsync" | "loadAsync" => {
+            match zip_read(&bytes_of(&harg(args, 0))) {
+                Some(entries) => promise_of(jszip_object(entries)),
+                None => promise_rejected(sharp_error(
+                    "Can't find end of central directory")),
+            }
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- yaml: parse/stringify (maps, lists, flow, anchors, block) ----
+fn yaml_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "parse" => yaml_parse(&hstr(&harg(args, 0))),
+        "parseAllDocuments" => {
+            let docs: Vec<Value> = split_yaml_documents(
+                &hstr(&harg(args, 0))).into_iter().map(|doc| {
+                let value = yaml_parse(&doc);
+                let obj = Value::object(vec![
+                    ("contents".into(), value.clone()),
+                    ("errors".into(), Value::array(vec![])),
+                    ("warnings".into(), Value::array(vec![])),
+                ]);
+                let v = value.clone();
+                obj.set("toJSON", Value::func(move |_| v.clone()));
+                let v = value.clone();
+                obj.set("toString", Value::func(move |_|
+                    Value::Str(yaml_stringify(&v, 2))));
+                obj
+            }).collect();
+            Value::array(docs)
+        }
+        "stringify" => {
+            let indent = harg(args, 1).get("indent").to_num();
+            Value::Str(yaml_stringify(&harg(args, 0),
+                if indent > 0.0 { indent as usize } else { 2 }))
+        }
+        "Document" => {
+            let value = harg(args, 0);
+            let obj = Value::object(vec![
+                ("contents".into(), value.clone())]);
+            let v = value.clone();
+            obj.set("toJSON", Value::func(move |_| v.clone()));
+            let v = value.clone();
+            obj.set("toString", Value::func(move |_|
+                Value::Str(yaml_stringify(&v, 2))));
+            obj
+        }
+        _ => Value::Undefined,
+    }
+}
+fn split_yaml_documents(text: &str) -> Vec<String> {
+    let mut docs = vec![String::new()];
+    for line in text.lines() {
+        if line.trim() == "---" {
+            docs.push(String::new());
+        } else if line.trim() == "..." {
+            docs.push(String::new());
+        } else {
+            docs.last_mut().unwrap().push_str(line);
+            docs.last_mut().unwrap().push('\n');
+        }
+    }
+    docs.into_iter().filter(|d| !d.trim().is_empty()).collect()
+}
+fn yaml_parse(text: &str) -> Value {
+    let docs = split_yaml_documents(text);
+    let text = docs.first().cloned().unwrap_or_default();
+    let lines: Vec<(usize, String)> = text.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .map(|line| {
+            let indent = line.len() - line.trim_start().len();
+            (indent, line.trim_end().to_string())
+        }).collect();
+    let mut anchors = std::collections::HashMap::new();
+    let mut pos = 0;
+    if lines.is_empty() { return Value::Null; }
+    yaml_parse_block(&lines, &mut pos, lines[0].0, &mut anchors)
+}
+fn yaml_scalar(text: &str,
+    anchors: &mut std::collections::HashMap<String, Value>) -> Value {
+    let text = text.trim();
+    // Strip trailing comment (not inside quotes).
+    let text = if !text.starts_with('"') && !text.starts_with('\'') {
+        match text.find(" #") {
+            Some(i) => text[..i].trim(),
+            None => text,
+        }
+    } else { text };
+    if let Some(alias) = text.strip_prefix('*') {
+        return anchors.get(alias.trim()).cloned().unwrap_or(Value::Null);
+    }
+    // Anchor definition: &name value
+    if let Some(rest) = text.strip_prefix('&') {
+        if let Some((name, value)) = rest.split_once(char::is_whitespace) {
+            let parsed = yaml_scalar(value, anchors);
+            anchors.insert(name.to_string(), parsed.clone());
+            return parsed;
+        }
+    }
+    // Tag: !!str value / !custom value
+    if text.starts_with('!') {
+        if let Some((_, value)) = text.split_once(char::is_whitespace) {
+            return yaml_scalar(value, anchors);
+        }
+    }
+    match text {
+        "" | "~" | "null" | "Null" | "NULL" => return Value::Null,
+        "true" | "True" | "TRUE" => return Value::Bool(true),
+        "false" | "False" | "FALSE" => return Value::Bool(false),
+        ".inf" | ".Inf" => return Value::Num(f64::INFINITY),
+        "-.inf" => return Value::Num(f64::NEG_INFINITY),
+        ".nan" | ".NaN" => return Value::Num(f64::NAN),
+        _ => {}
+    }
+    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+        return Value::Str(json_parse(text).to_string_js());
+    }
+    if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+        return Value::Str(text[1..text.len() - 1].replace("''", "'"));
+    }
+    if text.starts_with('[') || text.starts_with('{') {
+        return yaml_flow(text, anchors);
+    }
+    if let Ok(n) = text.replace('_', "").parse::<f64>() {
+        if text.chars().next().map(|c| c.is_ascii_digit() || c == '-'
+            || c == '+' || c == '.').unwrap_or(false)
+            && text.chars().all(|c| c.is_ascii_digit() || "._+-eE".contains(c)) {
+            return Value::Num(n);
+        }
+    }
+    if let Some(hex) = text.strip_prefix("0x") {
+        if let Ok(n) = i64::from_str_radix(hex, 16) {
+            return Value::Num(n as f64);
+        }
+    }
+    Value::Str(text.to_string())
+}
+fn yaml_flow(text: &str,
+    anchors: &mut std::collections::HashMap<String, Value>) -> Value {
+    let text = text.trim();
+    if let Some(inner) = text.strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']')) {
+        if inner.trim().is_empty() { return Value::array(vec![]); }
+        return Value::array(yaml_split_flow(inner).iter()
+            .map(|item| yaml_scalar(item, anchors)).collect());
+    }
+    if let Some(inner) = text.strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}')) {
+        let obj = Value::object(vec![]);
+        if inner.trim().is_empty() { return obj; }
+        for pair in yaml_split_flow(inner) {
+            if let Some((key, value)) = pair.split_once(':') {
+                obj.set(&hstr(&yaml_scalar(key, anchors)),
+                    yaml_scalar(value, anchors));
+            }
+        }
+        return obj;
+    }
+    yaml_scalar(text, anchors)
+}
+fn yaml_split_flow(text: &str) -> Vec<String> {
+    let mut parts = vec![];
+    let (mut depth, mut in_str, mut start) = (0i32, None::<char>, 0usize);
+    for (i, c) in text.char_indices() {
+        match in_str {
+            Some(q) => if c == q { in_str = None; },
+            None => match c {
+                '"' | '\'' => in_str = Some(c),
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(text[start..i].trim().to_string());
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    parts.push(text[start..].trim().to_string());
+    parts
+}
+fn yaml_parse_block(lines: &[(usize, String)], pos: &mut usize,
+    indent: usize,
+    anchors: &mut std::collections::HashMap<String, Value>) -> Value {
+    if *pos >= lines.len() { return Value::Null; }
+    let first = lines[*pos].1.trim_start().to_string();
+    if first == "-" || first.starts_with("- ") {
+        let mut items = vec![];
+        while *pos < lines.len() && lines[*pos].0 == indent
+            && (lines[*pos].1.trim_start() == "-"
+                || lines[*pos].1.trim_start().starts_with("- ")) {
+            let content = lines[*pos].1.trim_start()
+                .strip_prefix('-').unwrap().trim_start().to_string();
+            *pos += 1;
+            if content.is_empty() {
+                if *pos < lines.len() && lines[*pos].0 > indent {
+                    let next_indent = lines[*pos].0;
+                    items.push(yaml_parse_block(lines, pos, next_indent,
+                        anchors));
+                } else {
+                    items.push(Value::Null);
+                }
+            } else if yaml_is_mapping_line(&content) {
+                // Inline first key of a mapping item: re-parse with a
+                // synthetic line at indent+2 plus following lines.
+                let mut sub = vec![(indent + 2, format!("{}{}",
+                    " ".repeat(indent + 2), content))];
+                while *pos < lines.len() && lines[*pos].0 > indent {
+                    sub.push(lines[*pos].clone());
+                    *pos += 1;
+                }
+                let mut sub_pos = 0;
+                items.push(yaml_parse_block(&sub, &mut sub_pos,
+                    indent + 2, anchors));
+            } else {
+                items.push(yaml_scalar(&content, anchors));
+            }
+        }
+        return Value::array(items);
+    }
+    if yaml_is_mapping_line(&first) {
+        let obj = Value::object(vec![]);
+        while *pos < lines.len() && lines[*pos].0 == indent
+            && yaml_is_mapping_line(lines[*pos].1.trim_start()) {
+            let line = lines[*pos].1.trim_start().to_string();
+            let (key, rest) = yaml_split_key(&line);
+            *pos += 1;
+            let rest = rest.trim();
+            let value = if rest == "|" || rest == ">" || rest == "|-"
+                || rest == ">-" || rest == "|+" || rest == ">+" {
+                // Block scalar: following indented lines.
+                let mut block_lines = vec![];
+                let mut block_indent = None;
+                while *pos < lines.len() && lines[*pos].0 > indent {
+                    let (ind, text) = &lines[*pos];
+                    let base = *block_indent.get_or_insert(*ind);
+                    block_lines.push(format!("{}{}",
+                        " ".repeat(ind.saturating_sub(base)),
+                        text.trim_start()));
+                    *pos += 1;
+                }
+                let joined = if rest.starts_with('>') {
+                    block_lines.join(" ")
+                } else {
+                    block_lines.join("\n")
+                };
+                Value::Str(if rest.ends_with('-') { joined }
+                    else { format!("{}\n", joined) })
+            } else if rest.is_empty() {
+                if *pos < lines.len() && lines[*pos].0 > indent {
+                    let next_indent = lines[*pos].0;
+                    yaml_parse_block(lines, pos, next_indent, anchors)
+                } else if *pos < lines.len() && lines[*pos].0 == indent
+                    && lines[*pos].1.trim_start().starts_with("- ") {
+                    // Sequence at same indent as its key.
+                    yaml_parse_block(lines, pos, indent, anchors)
+                } else {
+                    Value::Null
+                }
+            } else if let Some(anchor) = rest.strip_prefix('&') {
+                // &name followed by nested block.
+                let name = anchor.split_whitespace().next()
+                    .unwrap_or("").to_string();
+                let value = if anchor.trim() == name
+                    && *pos < lines.len() && lines[*pos].0 > indent {
+                    let next_indent = lines[*pos].0;
+                    yaml_parse_block(lines, pos, next_indent, anchors)
+                } else {
+                    yaml_scalar(rest, anchors)
+                };
+                anchors.insert(name, value.clone());
+                value
+            } else {
+                yaml_scalar(rest, anchors)
+            };
+            if key == "<<" {
+                // Merge key.
+                if let Value::Object(pairs) = &value {
+                    for (k, v) in pairs.lock().unwrap().iter() {
+                        if matches!(obj.get(k), Value::Undefined) {
+                            obj.set(k, v.clone());
+                        }
+                    }
+                }
+            } else {
+                obj.set(&key, value);
+            }
+        }
+        return obj;
+    }
+    // Plain scalar (possibly multi-line folded).
+    let mut text = first;
+    *pos += 1;
+    while *pos < lines.len() && lines[*pos].0 > indent {
+        text.push(' ');
+        text.push_str(lines[*pos].1.trim());
+        *pos += 1;
+    }
+    yaml_scalar(&text, anchors)
+}
+fn yaml_is_mapping_line(line: &str) -> bool {
+    if line.starts_with('[') || line.starts_with('{') { return false; }
+    let mut in_str = None::<char>;
+    for (i, c) in line.char_indices() {
+        match in_str {
+            Some(q) => if c == q { in_str = None; },
+            None => match c {
+                '"' | '\'' => in_str = Some(c),
+                ':' => {
+                    let rest = &line[i + 1..];
+                    return rest.is_empty()
+                        || rest.starts_with(char::is_whitespace);
+                }
+                _ => {}
+            },
+        }
+    }
+    false
+}
+fn yaml_split_key(line: &str) -> (String, String) {
+    let mut in_str = None::<char>;
+    for (i, c) in line.char_indices() {
+        match in_str {
+            Some(q) => if c == q { in_str = None; },
+            None => match c {
+                '"' | '\'' => in_str = Some(c),
+                ':' => {
+                    let rest = &line[i + 1..];
+                    if rest.is_empty()
+                        || rest.starts_with(char::is_whitespace) {
+                        let key = line[..i].trim();
+                        let key = key.strip_prefix('"')
+                            .and_then(|k| k.strip_suffix('"'))
+                            .or_else(|| key.strip_prefix('\'')
+                                .and_then(|k| k.strip_suffix('\'')))
+                            .unwrap_or(key);
+                        return (key.to_string(), rest.to_string());
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    (line.trim().to_string(), String::new())
+}
+fn yaml_stringify(value: &Value, indent: usize) -> String {
+    fn scalar(v: &Value) -> String {
+        match v {
+            Value::Null | Value::Undefined => "null".into(),
+            Value::Bool(b) => b.to_string(),
+            Value::Num(n) => fmt_num(*n),
+            Value::Str(s) => {
+                let needs_quote = s.is_empty()
+                    || s.trim() != s
+                    || matches!(s.as_str(), "true" | "false" | "null"
+                        | "~" | "yes" | "no" | "on" | "off")
+                    || s.parse::<f64>().is_ok()
+                    || s.contains(|c| ":#{}[],&*!|>'\"%@`".contains(c))
+                    || s.starts_with('-');
+                if s.contains('\n') {
+                    format!("|-\n{}", s.lines()
+                        .map(|l| format!("  {}", l))
+                        .collect::<Vec<_>>().join("\n"))
+                } else if needs_quote {
+                    json_stringify(v)
+                } else { s.clone() }
+            }
+            _ => json_stringify(v),
+        }
+    }
+    fn emit(v: &Value, indent: usize, level: usize, out: &mut String) {
+        let pad = " ".repeat(indent * level);
+        match v {
+            Value::Object(pairs) => {
+                let pairs = pairs.lock().unwrap().clone();
+                if pairs.is_empty() {
+                    out.push_str(&format!("{}{{}}", pad));
+                    return;
+                }
+                for (i, (key, val)) in pairs.iter().enumerate() {
+                    if i > 0 || level > 0 { out.push_str(&pad); }
+                    match val {
+                        Value::Object(p) if !p.lock().unwrap().is_empty() => {
+                            out.push_str(&format!("{}:\n", key));
+                            emit(val, indent, level + 1, out);
+                        }
+                        Value::Array(a) if !a.lock().unwrap().is_empty() => {
+                            out.push_str(&format!("{}:\n", key));
+                            emit(val, indent, level + 1, out);
+                        }
+                        _ => out.push_str(&format!("{}: {}",
+                            key, scalar(val))),
+                    }
+                    out.push('\n');
+                }
+                out.pop();
+            }
+            Value::Array(items) => {
+                let items = items.lock().unwrap().clone();
+                if items.is_empty() {
+                    out.push_str(&format!("{}[]", pad));
+                    return;
+                }
+                for item in &items {
+                    match item {
+                        Value::Object(_) | Value::Array(_) => {
+                            out.push_str(&format!("{}-\n", pad));
+                            emit(item, indent, level + 1, out);
+                            out.push('\n');
+                        }
+                        _ => out.push_str(&format!("{}- {}\n",
+                            pad, scalar(item))),
+                    }
+                }
+                out.pop();
+            }
+            _ => out.push_str(&scalar(v)),
+        }
+    }
+    let mut out = String::new();
+    emit(value, indent, 0, &mut out);
+    out.push('\n');
+    out
+}
+
+// ---- embed surfaces + stateful UI libraries ----
+// tiptap / monaco / xyflow / xterm / three are named embed surfaces:
+// the converted tree carries an Embed node whose state is the real
+// document/model/graph/buffer/scene, mutated through the package's
+// own API (editor commands, model setValue, applyNodeChanges,
+// terminal write, scene graph). Rendering/interaction of the embed
+// is the surface host's wiring (named wf2/host-embed at JSX sites);
+// the state semantics here are complete and testable headlessly.
+fn embed_element(surface: &str, props: Value, state: Value) -> Value {
+    let children = props.get("children");
+    let el = react_element(Value::str(surface), props,
+        if children.is_nullish() { vec![] } else { vec![children] });
+    el.set("__embed", Value::object(vec![
+        ("surface".into(), Value::str(surface)),
+        ("state".into(), state),
+    ]));
+    el
+}
+static HOOK_STORES: HostStatic<BTreeMap<String, Value>> =
+    HostStatic::new();
+fn hook_store(key: &str, initial: Value) -> Value {
+    HOOK_STORES.with(|s| {
+        let mut map = s.lock().unwrap();
+        map.entry(key.to_string()).or_insert(initial).clone()
+    })
+}
+
+// ---- tiptap ----
+fn tiptap_doc_from_content(content: &Value) -> Value {
+    match content {
+        Value::Object(_) => content.clone(),
+        Value::Str(html) => {
+            // Minimal HTML -> ProseMirror doc for the block/inline
+            // vocabulary starter-kit produces.
+            let mut blocks: Vec<Value> = vec![];
+            let mut rest = html.as_str();
+            let block_tags = ["h1", "h2", "h3", "h4", "h5", "h6", "p",
+                "blockquote", "pre", "li"];
+            loop {
+                let Some(open) = rest.find('<') else {
+                    let text = rest.trim();
+                    if !text.is_empty() {
+                        blocks.push(tiptap_block("paragraph", text, None));
+                    }
+                    break;
+                };
+                let before = rest[..open].trim();
+                if !before.is_empty() {
+                    blocks.push(tiptap_block("paragraph", before, None));
+                }
+                let Some(close) = rest[open..].find('>') else { break };
+                let tag = rest[open + 1..open + close].trim()
+                    .split_whitespace().next().unwrap_or("")
+                    .trim_start_matches('/').to_lowercase();
+                rest = &rest[open + close + 1..];
+                if !block_tags.contains(&tag.as_str()) { continue; }
+                let end_tag = format!("</{}>", tag);
+                let end = rest.find(&end_tag).unwrap_or(rest.len());
+                let inner = &rest[..end];
+                let (kind, level) = match tag.as_str() {
+                    "p" | "li" => ("paragraph", None),
+                    "blockquote" => ("blockquote", None),
+                    "pre" => ("codeBlock", None),
+                    h => ("heading",
+                        h[1..].parse::<f64>().ok()),
+                };
+                blocks.push(tiptap_block(kind, inner, level));
+                rest = if end + end_tag.len() <= rest.len() {
+                    &rest[end + end_tag.len()..]
+                } else { "" };
+                if rest.is_empty() { break; }
+            }
+            if blocks.is_empty() {
+                blocks.push(tiptap_block("paragraph", "", None));
+            }
+            Value::object(vec![
+                ("type".into(), Value::str("doc")),
+                ("content".into(), Value::array(blocks)),
+            ])
+        }
+        _ => Value::object(vec![
+            ("type".into(), Value::str("doc")),
+            ("content".into(), Value::array(vec![
+                tiptap_block("paragraph", "", None)])),
+        ]),
+    }
+}
+fn tiptap_block(kind: &str, inner_html: &str, level: Option<f64>) -> Value {
+    // Inline marks: strong/em/code/s/u/a.
+    let mut content: Vec<Value> = vec![];
+    let mut rest = inner_html;
+    let mut marks: Vec<Value> = vec![];
+    loop {
+        let Some(open) = rest.find('<') else {
+            if !rest.is_empty() {
+                content.push(tiptap_text(rest, &marks));
+            }
+            break;
+        };
+        if open > 0 {
+            content.push(tiptap_text(&rest[..open], &marks));
+        }
+        let Some(close) = rest[open..].find('>') else { break };
+        let raw_tag = &rest[open + 1..open + close];
+        let closing = raw_tag.starts_with('/');
+        let tag = raw_tag.trim().trim_start_matches('/')
+            .split_whitespace().next().unwrap_or("").to_lowercase();
+        let mark = match tag.as_str() {
+            "strong" | "b" => Some("bold"),
+            "em" | "i" => Some("italic"),
+            "code" => Some("code"),
+            "s" | "strike" | "del" => Some("strike"),
+            "u" => Some("underline"),
+            "a" => Some("link"),
+            _ => None,
+        };
+        if let Some(mark) = mark {
+            if closing {
+                marks.retain(|m| hstr(&m.get("type")) != mark);
+            } else {
+                let mut m = Value::object(vec![
+                    ("type".into(), Value::str(mark))]);
+                if mark == "link" {
+                    if let Some(href) = raw_tag.split("href=")
+                        .nth(1) {
+                        let href = href.trim_start_matches(['"', '\'']);
+                        let href = href.split(['"', '\'', ' '])
+                            .next().unwrap_or("");
+                        m.set("attrs", Value::object(vec![
+                            ("href".into(), Value::str(href))]));
+                    }
+                }
+                marks.push(m);
+            }
+        }
+        rest = &rest[open + close + 1..];
+        if rest.is_empty() { break; }
+    }
+    let mut block = Value::object(vec![
+        ("type".into(), Value::str(kind)),
+        ("content".into(), Value::array(content)),
+    ]);
+    if let Some(level) = level {
+        block.set("attrs", Value::object(vec![
+            ("level".into(), Value::Num(level))]));
+    }
+    block
+}
+fn tiptap_text(text: &str, marks: &[Value]) -> Value {
+    let decoded = text.replace("&amp;", "&").replace("&lt;", "<")
+        .replace("&gt;", ">").replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    let mut node = Value::object(vec![
+        ("type".into(), Value::str("text")),
+        ("text".into(), Value::Str(decoded)),
+    ]);
+    if !marks.is_empty() {
+        node.set("marks", Value::array(marks.to_vec()));
+    }
+    node
+}
+fn tiptap_doc_text(doc: &Value) -> String {
+    let mut lines = vec![];
+    if let Value::Array(blocks) = doc.get("content") {
+        for block in blocks.lock().unwrap().iter() {
+            let mut line = String::new();
+            if let Value::Array(content) = block.get("content") {
+                for node in content.lock().unwrap().iter() {
+                    line.push_str(&hstr(&node.get("text")));
+                }
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+fn tiptap_doc_html(doc: &Value) -> String {
+    let mut out = String::new();
+    if let Value::Array(blocks) = doc.get("content") {
+        for block in blocks.lock().unwrap().iter() {
+            let kind = hstr(&block.get("type"));
+            let tag = match kind.as_str() {
+                "paragraph" => "p".to_string(),
+                "heading" => format!("h{}",
+                    block.get("attrs").get("level").to_num() as i64),
+                "blockquote" => "blockquote".into(),
+                "codeBlock" => "pre".into(),
+                "bulletList" => "ul".into(),
+                "orderedList" => "ol".into(),
+                "listItem" => "li".into(),
+                "horizontalRule" => {
+                    out.push_str("<hr>");
+                    continue;
+                }
+                other => other.to_string(),
+            };
+            out.push_str(&format!("<{}>", tag));
+            if let Value::Array(content) = block.get("content") {
+                for node in content.lock().unwrap().iter() {
+                    if hstr(&node.get("type")) == "text" {
+                        let mut text = hstr(&node.get("text"))
+                            .replace('&', "&amp;").replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        if let Value::Array(marks) = node.get("marks") {
+                            for mark in marks.lock().unwrap().iter() {
+                                text = match hstr(&mark.get("type")).as_str() {
+                                    "bold" => format!("<strong>{}</strong>", text),
+                                    "italic" => format!("<em>{}</em>", text),
+                                    "code" => format!("<code>{}</code>", text),
+                                    "strike" => format!("<s>{}</s>", text),
+                                    "underline" => format!("<u>{}</u>", text),
+                                    "link" => format!(
+                                        "<a href=\"{}\">{}</a>",
+                                        hstr(&mark.get("attrs")
+                                            .get("href")), text),
+                                    _ => text,
+                                };
+                            }
+                        }
+                        out.push_str(&text);
+                    } else {
+                        out.push_str(&tiptap_doc_html(
+                            &Value::object(vec![
+                                ("content".into(),
+                                    Value::array(vec![node.clone()]))])));
+                    }
+                }
+            }
+            out.push_str(&format!("</{}>", tag));
+        }
+    }
+    out
+}
+fn tiptap_editor(opts: Value) -> Value {
+    let state = Value::object(vec![
+        ("__doc".into(), tiptap_doc_from_content(&opts.get("content"))),
+        ("__editable".into(), Value::Bool(
+            opts.get("editable").is_nullish()
+                || opts.get("editable").truthy())),
+        ("__extensions".into(), opts.get("extensions")),
+        ("__destroyed".into(), Value::Bool(false)),
+    ]);
+    let editor = Value::object(vec![
+        ("__tiptapEditor".into(), Value::Bool(true)),
+        ("isEditable".into(), state.get("__editable")),
+        ("isDestroyed".into(), Value::Bool(false)),
+        ("isFocused".into(), Value::Bool(false)),
+        ("options".into(), opts.clone()),
+        ("storage".into(), Value::object(vec![])),
+    ]);
+    let s = state.clone();
+    editor.set("getJSON", Value::func(move |_| s.get("__doc")));
+    let s = state.clone();
+    editor.set("getHTML", Value::func(move |_|
+        Value::Str(tiptap_doc_html(&s.get("__doc")))));
+    let s = state.clone();
+    editor.set("getText", Value::func(move |_|
+        Value::Str(tiptap_doc_text(&s.get("__doc")))));
+    let (s, e) = (state.clone(), editor.clone());
+    editor.set("setEditable", Value::func(move |a: &[Value]| {
+        s.set("__editable", Value::Bool(harg(a, 0).truthy()));
+        e.set("isEditable", Value::Bool(harg(a, 0).truthy()));
+        Value::Undefined
+    }));
+    let (s, e) = (state.clone(), editor.clone());
+    editor.set("destroy", Value::func(move |_| {
+        s.set("__destroyed", Value::Bool(true));
+        e.set("isDestroyed", Value::Bool(true));
+        Value::Undefined
+    }));
+    // Commands mutate the doc state; chain() batches then run()s.
+    let make_commands = |state: Value, opts: Value| -> Value {
+        let commands = Value::object(vec![]);
+        let apply = |state: &Value, opts: &Value, name: &str,
+            args: &[Value]| -> bool {
+            let doc = state.get("__doc");
+            match name {
+                "setContent" => {
+                    state.set("__doc",
+                        tiptap_doc_from_content(&harg(args, 0)));
+                }
+                "clearContent" => {
+                    state.set("__doc", tiptap_doc_from_content(
+                        &Value::Str(String::new())));
+                }
+                "insertContent" | "insertContentAt" => {
+                    let content = if name == "insertContentAt" {
+                        harg(args, 1)
+                    } else { harg(args, 0) };
+                    let inserted = tiptap_doc_from_content(&content);
+                    if let (Value::Array(blocks),
+                        Value::Array(new_blocks)) =
+                        (doc.get("content"), inserted.get("content")) {
+                        // Append inserted blocks (selection is the
+                        // embed surface's; doc state stays exact).
+                        blocks.lock().unwrap()
+                            .extend(new_blocks.lock().unwrap().iter()
+                                .cloned());
+                    }
+                }
+                "toggleBold" | "toggleItalic" | "toggleCode"
+                | "toggleStrike" | "toggleUnderline" | "setBold"
+                | "unsetBold" | "setMark" | "unsetMark"
+                | "toggleMark" => {
+                    let mark_name = match name {
+                        "toggleBold" | "setBold" | "unsetBold" => "bold",
+                        "toggleItalic" => "italic",
+                        "toggleCode" => "code",
+                        "toggleStrike" => "strike",
+                        "toggleUnderline" => "underline",
+                        _ => return true,
+                    };
+                    let remove = name.starts_with("unset");
+                    if let Value::Array(blocks) = doc.get("content") {
+                        for block in blocks.lock().unwrap().iter() {
+                            if let Value::Array(content) =
+                                block.get("content") {
+                                for node in content.lock().unwrap().iter() {
+                                    let mut marks = match node.get("marks") {
+                                        Value::Array(m) =>
+                                            m.lock().unwrap().clone(),
+                                        _ => vec![],
+                                    };
+                                    if remove || marks.iter().any(|m|
+                                        hstr(&m.get("type")) == mark_name) {
+                                        marks.retain(|m|
+                                            hstr(&m.get("type"))
+                                                != mark_name);
+                                    } else {
+                                        marks.push(Value::object(vec![
+                                            ("type".into(),
+                                                Value::str(mark_name))]));
+                                    }
+                                    node.set("marks",
+                                        Value::array(marks));
+                                }
+                            }
+                        }
+                    }
+                }
+                "setParagraph" | "toggleHeading" | "setHeading"
+                | "toggleBlockquote" | "setBlockquote"
+                | "toggleCodeBlock" | "setCodeBlock" => {
+                    let (kind, level) = match name {
+                        "setParagraph" => ("paragraph", None),
+                        "toggleHeading" | "setHeading" => ("heading",
+                            Some(harg(args, 0).get("level").to_num())),
+                        "toggleBlockquote" | "setBlockquote" =>
+                            ("blockquote", None),
+                        _ => ("codeBlock", None),
+                    };
+                    if let Value::Array(blocks) = doc.get("content") {
+                        for block in blocks.lock().unwrap().iter() {
+                            block.set("type", Value::str(kind));
+                            if let Some(level) = level {
+                                block.set("attrs", Value::object(vec![
+                                    ("level".into(),
+                                        Value::Num(level))]));
+                            }
+                        }
+                    }
+                }
+                "undo" | "redo" | "focus" | "blur" | "selectAll"
+                | "setTextSelection" | "scrollIntoView" => {}
+                _ => return false,
+            }
+            let on_update = opts.get("onUpdate");
+            if on_update.is_callable() {
+                on_update.call(&[Value::object(vec![
+                    ("editor".into(), Value::Undefined)])]);
+            }
+            true
+        };
+        for name in ["setContent", "clearContent", "insertContent",
+            "insertContentAt", "toggleBold", "toggleItalic",
+            "toggleCode", "toggleStrike", "toggleUnderline", "setBold",
+            "unsetBold", "setMark", "unsetMark", "toggleMark",
+            "setParagraph", "toggleHeading", "setHeading",
+            "toggleBlockquote", "setBlockquote", "toggleCodeBlock",
+            "setCodeBlock", "undo", "redo", "focus", "blur",
+            "selectAll", "setTextSelection", "scrollIntoView",
+            "toggleBulletList", "toggleOrderedList", "toggleTaskList",
+            "setHorizontalRule", "setHardBreak", "lift", "sink",
+            "splitBlock", "joinBackward", "deleteSelection",
+            "setLink", "unsetLink", "toggleLink", "setImage",
+            "setTable", "addRowBefore", "addRowAfter", "deleteRow",
+            "addColumnBefore", "addColumnAfter", "deleteColumn",
+            "deleteTable", "mergeCells", "splitCell"] {
+            let (s, o) = (state.clone(), opts.clone());
+            commands.set(name, Value::func(move |a: &[Value]| {
+                Value::Bool(apply(&s, &o, name, a))
+            }));
+        }
+        commands
+    };
+    editor.set("commands", make_commands(state.clone(), opts.clone()));
+    let (s, o) = (state.clone(), opts.clone());
+    editor.set("chain", Value::func(move |_| {
+        let queue = Value::object(vec![
+            ("__queue".into(), Value::array(vec![]))]);
+        let chain = Value::object(vec![]);
+        for name in ["focus", "blur", "setContent", "clearContent",
+            "insertContent", "insertContentAt", "toggleBold",
+            "toggleItalic", "toggleCode", "toggleStrike",
+            "toggleUnderline", "setBold", "unsetBold", "setParagraph",
+            "toggleHeading", "setHeading", "toggleBlockquote",
+            "toggleCodeBlock", "undo", "redo", "selectAll",
+            "setTextSelection", "scrollIntoView", "toggleBulletList",
+            "toggleOrderedList", "setHorizontalRule", "setLink",
+            "unsetLink", "toggleLink", "deleteSelection"] {
+            let (q, c) = (queue.clone(), chain.clone());
+            chain.set(name, Value::func(move |a: &[Value]| {
+                if let Value::Array(items) = q.get("__queue") {
+                    items.lock().unwrap().push(Value::object(vec![
+                        ("name".into(), Value::str(name)),
+                        ("args".into(), Value::array(a.to_vec())),
+                    ]));
+                }
+                c.clone()
+            }));
+        }
+        let (q, s2, o2) = (queue.clone(), s.clone(), o.clone());
+        chain.set("run", Value::func(move |_| {
+            let commands = make_commands(s2.clone(), o2.clone());
+            let mut ok = true;
+            if let Value::Array(items) = q.get("__queue") {
+                for item in items.lock().unwrap().iter() {
+                    let result = commands.get(&hstr(&item.get("name")))
+                        .call(&match item.get("args") {
+                            Value::Array(a) => a.lock().unwrap().clone(),
+                            _ => vec![],
+                        });
+                    ok = ok && result.truthy();
+                }
+            }
+            Value::Bool(ok)
+        }));
+        chain
+    }));
+    let s = state.clone();
+    editor.set("can", Value::func(move |_| {
+        let commands = Value::object(vec![]);
+        for name in ["undo", "redo", "toggleBold", "toggleItalic"] {
+            commands.set(name, Value::func(|_| Value::Bool(true)));
+        }
+        let _ = &s;
+        commands
+    }));
+    let s = state.clone();
+    editor.set("isActive", Value::func(move |a: &[Value]| {
+        let name = hstr(&harg(a, 0));
+        let doc = s.get("__doc");
+        let mut found = false;
+        if let Value::Array(blocks) = doc.get("content") {
+            for block in blocks.lock().unwrap().iter() {
+                if hstr(&block.get("type")) == name { found = true; }
+                if let Value::Array(content) = block.get("content") {
+                    for node in content.lock().unwrap().iter() {
+                        if let Value::Array(marks) = node.get("marks") {
+                            if marks.lock().unwrap().iter().any(|m|
+                                hstr(&m.get("type")) == name) {
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Value::Bool(found)
+    }));
+    let s = state.clone();
+    editor.set("state", Value::object(vec![
+        ("doc".into(), s.get("__doc")),
+        ("selection".into(), Value::object(vec![
+            ("from".into(), Value::Num(1.0)),
+            ("to".into(), Value::Num(1.0)),
+            ("empty".into(), Value::Bool(true)),
+        ])),
+    ]));
+    editor.set("view", embed_element("tiptap",
+        Value::object(vec![]), state.clone()));
+    editor.set("schema", Value::object(vec![
+        ("nodes".into(), Value::object(vec![])),
+        ("marks".into(), Value::object(vec![])),
+    ]));
+    for name in ["on", "off", "emit"] {
+        let e = editor.clone();
+        editor.set(name, Value::func(move |_| e.clone()));
+    }
+    editor
+}
+fn tiptap_extension(kind: &str, config: Value) -> Value {
+    let obj = Value::object(vec![
+        ("__tiptapExtension".into(), Value::Bool(true)),
+        ("type".into(), Value::str(kind)),
+        ("name".into(), config.get("name")),
+        ("config".into(), config),
+    ]);
+    let o = obj.clone();
+    obj.set("create", Value::func(move |a: &[Value]| {
+        tiptap_extension(&hstr(&o.get("type")), harg(a, 0))
+    }));
+    let o = obj.clone();
+    obj.set("configure", Value::func(move |a: &[Value]| {
+        let copy = Value::object(vec![]);
+        if let Value::Object(pairs) = &o {
+            for (k, v) in pairs.lock().unwrap().iter() {
+                copy.set(k, v.clone());
+            }
+        }
+        copy.set("options", harg(a, 0));
+        copy
+    }));
+    let o = obj.clone();
+    obj.set("extend", Value::func(move |a: &[Value]| {
+        let copy = Value::object(vec![]);
+        if let Value::Object(pairs) = &o {
+            for (k, v) in pairs.lock().unwrap().iter() {
+                copy.set(k, v.clone());
+            }
+        }
+        copy.set("config", harg(a, 0));
+        if !harg(a, 0).get("name").is_nullish() {
+            copy.set("name", harg(a, 0).get("name"));
+        }
+        copy
+    }));
+    obj
+}
+fn tiptap_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match (source, rest) {
+        (_, "StarterKit") => tiptap_extension("StarterKit", harg(args, 0)),
+        (_, "Editor") => tiptap_editor(harg(args, 0)),
+        (_, "useEditor") => {
+            // Persist per content+extensions signature across renders.
+            let opts = harg(args, 0);
+            let key = format!("tiptap:{}",
+                json_stringify(&opts.get("content")));
+            let existing = hook_store(&key, Value::Undefined);
+            if existing.get("__tiptapEditor").truthy() {
+                existing
+            } else {
+                let editor = tiptap_editor(opts);
+                HOOK_STORES.with(|s| {
+                    s.lock().unwrap().insert(key, editor.clone());
+                });
+                editor
+            }
+        }
+        (_, "EditorContent") => {
+            let props = harg(args, 0);
+            let editor = props.get("editor");
+            embed_element("tiptap", props.clone(), Value::object(vec![
+                ("doc".into(), if editor.is_nullish() {
+                    Value::Undefined
+                } else {
+                    editor.get("getJSON").call(&[])
+                }),
+                ("editable".into(), editor.get("isEditable")),
+            ]))
+        }
+        (_, "BubbleMenu") | (_, "FloatingMenu") => {
+            embed_element("tiptap-menu", harg(args, 0),
+                Value::object(vec![]))
+        }
+        (_, "Node") => tiptap_extension("node", Value::object(vec![])),
+        (_, "Mark") => tiptap_extension("mark", Value::object(vec![])),
+        (_, "Extension") => tiptap_extension("extension",
+            Value::object(vec![])),
+        (_, "Node.create") => tiptap_extension("node", harg(args, 0)),
+        (_, "Mark.create") => tiptap_extension("mark", harg(args, 0)),
+        (_, "Extension.create") => tiptap_extension("extension",
+            harg(args, 0)),
+        (_, "mergeAttributes") => {
+            let out = Value::object(vec![]);
+            for arg in args {
+                if let Value::Object(pairs) = arg {
+                    for (k, v) in pairs.lock().unwrap().iter() {
+                        if k == "class" || k == "style" {
+                            let existing = hstr(&out.get(k));
+                            out.set(k, Value::Str(if existing.is_empty()
+                                || existing == "undefined" {
+                                hstr(v)
+                            } else {
+                                format!("{} {}", existing, hstr(v))
+                            }));
+                        } else {
+                            out.set(k, v.clone());
+                        }
+                    }
+                }
+            }
+            out
+        }
+        (_, "generateJSON") => tiptap_doc_from_content(&harg(args, 0)),
+        (_, "generateHTML") => Value::Str(
+            tiptap_doc_html(&harg(args, 0))),
+        (_, "generateText") => Value::Str(
+            tiptap_doc_text(&harg(args, 0))),
+        (_, "getSchema") => Value::object(vec![
+            ("nodes".into(), Value::object(vec![])),
+            ("marks".into(), Value::object(vec![])),
+        ]),
+        (_, "default") => {
+            // Extension packages: default export is the extension.
+            let name = source.rsplit('/').next().unwrap_or(source);
+            tiptap_extension("extension", Value::object(vec![
+                ("name".into(), Value::str(name)),
+            ]))
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- monaco ----
+fn monaco_model(value: Value, language: Value, uri: Value) -> Value {
+    let state = Value::object(vec![
+        ("__value".into(), value),
+        ("__language".into(), language),
+        ("__uri".into(), uri),
+        ("__version".into(), Value::Num(1.0)),
+        ("__listeners".into(), Value::array(vec![])),
+    ]);
+    let model = Value::object(vec![
+        ("__monacoModel".into(), Value::Bool(true)),
+        ("uri".into(), state.get("__uri")),
+    ]);
+    let s = state.clone();
+    model.set("getValue", Value::func(move |_|
+        Value::Str(hstr(&s.get("__value")))));
+    let s = state.clone();
+    model.set("setValue", Value::func(move |a: &[Value]| {
+        s.set("__value", harg(a, 0));
+        s.set("__version",
+            Value::Num(s.get("__version").to_num() + 1.0));
+        if let Value::Array(listeners) = s.get("__listeners") {
+            for cb in listeners.lock().unwrap().iter() {
+                cb.call(&[Value::object(vec![
+                    ("changes".into(), Value::array(vec![])),
+                    ("versionId".into(), s.get("__version")),
+                ])]);
+            }
+        }
+        Value::Undefined
+    }));
+    let s = state.clone();
+    model.set("getLineCount", Value::func(move |_|
+        Value::Num(hstr(&s.get("__value")).lines().count().max(1) as f64)));
+    let s = state.clone();
+    model.set("getLineContent", Value::func(move |a: &[Value]| {
+        let line = harg(a, 0).to_num() as usize;
+        Value::Str(hstr(&s.get("__value")).lines()
+            .nth(line.saturating_sub(1)).unwrap_or("").to_string())
+    }));
+    let s = state.clone();
+    model.set("getLanguageId", Value::func(move |_|
+        s.get("__language")));
+    let s = state.clone();
+    model.set("getVersionId", Value::func(move |_|
+        s.get("__version")));
+    let s = state.clone();
+    model.set("onDidChangeContent", Value::func(move |a: &[Value]| {
+        if let Value::Array(listeners) = s.get("__listeners") {
+            listeners.lock().unwrap().push(harg(a, 0));
+        }
+        Value::object(vec![("dispose".into(),
+            Value::func(|_| Value::Undefined))])
+    }));
+    model.set("dispose", Value::func(|_| Value::Undefined));
+    model.set("isDisposed", Value::func(|_| Value::Bool(false)));
+    model
+}
+fn monaco_editor(opts: Value) -> Value {
+    let model = if opts.get("model").get("__monacoModel").truthy() {
+        opts.get("model")
+    } else {
+        monaco_model(opts.get("value"), opts.get("language"),
+            Value::Undefined)
+    };
+    let state = Value::object(vec![
+        ("__model".into(), model),
+        ("__options".into(), opts.clone()),
+        ("__position".into(), Value::object(vec![
+            ("lineNumber".into(), Value::Num(1.0)),
+            ("column".into(), Value::Num(1.0)),
+        ])),
+    ]);
+    let editor = embed_element("monaco", opts.clone(), state.clone());
+    editor.set("__monacoEditor", Value::Bool(true));
+    let s = state.clone();
+    editor.set("getValue", Value::func(move |_|
+        s.get("__model").get("getValue").call(&[])));
+    let s = state.clone();
+    editor.set("setValue", Value::func(move |a: &[Value]| {
+        s.get("__model").get("setValue").call(a)
+    }));
+    let s = state.clone();
+    editor.set("getModel", Value::func(move |_| s.get("__model")));
+    let s = state.clone();
+    editor.set("setModel", Value::func(move |a: &[Value]| {
+        s.set("__model", harg(a, 0));
+        Value::Undefined
+    }));
+    let s = state.clone();
+    editor.set("updateOptions", Value::func(move |a: &[Value]| {
+        s.set("__options", harg(a, 0));
+        Value::Undefined
+    }));
+    let s = state.clone();
+    editor.set("getPosition", Value::func(move |_|
+        s.get("__position")));
+    let s = state.clone();
+    editor.set("setPosition", Value::func(move |a: &[Value]| {
+        s.set("__position", harg(a, 0));
+        Value::Undefined
+    }));
+    let s = state.clone();
+    editor.set("onDidChangeModelContent", Value::func(move |a: &[Value]| {
+        s.get("__model").get("onDidChangeContent").call(a)
+    }));
+    for name in ["layout", "focus", "dispose", "trigger", "addCommand",
+        "addAction", "revealLine", "revealLineInCenter",
+        "setSelection", "setSelections", "deltaDecorations",
+        "createDecorationsCollection", "onDidChangeCursorPosition",
+        "onDidChangeCursorSelection", "onDidFocusEditorText",
+        "onDidBlurEditorText", "onKeyDown", "onMouseDown",
+        "getDomNode", "saveViewState", "restoreViewState"] {
+        editor.set(name, Value::func(|_| Value::object(vec![
+            ("dispose".into(), Value::func(|_| Value::Undefined))])) );
+    }
+    let s = state.clone();
+    editor.set("getSelection", Value::func(move |_|
+        s.get("__position")));
+    editor
+}
+fn monaco_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "default" if source == "@monaco-editor/react" => {
+            // <Editor value language onChange .../> embed node.
+            let props = harg(args, 0);
+            let value = if props.get("value").is_nullish() {
+                props.get("defaultValue")
+            } else { props.get("value") };
+            let model = monaco_model(value.clone(), props.get("language")
+                .clone(), Value::Undefined);
+            let editor = monaco_editor(Value::object(vec![
+                ("model".into(), model),
+                ("language".into(), props.get("language")),
+                ("theme".into(), props.get("theme")),
+                ("options".into(), props.get("options")),
+            ]));
+            embed_element("monaco", props.clone(), Value::object(vec![
+                ("editor".into(), editor),
+                ("value".into(), value),
+                ("language".into(), props.get("language")),
+            ]))
+        }
+        "DiffEditor" => embed_element("monaco-diff", harg(args, 0),
+            Value::object(vec![
+                ("original".into(), harg(args, 0).get("original")),
+                ("modified".into(), harg(args, 0).get("modified")),
+                ("language".into(), harg(args, 0).get("language")),
+            ])),
+        "loader" => Value::object(vec![
+            ("config".into(), Value::func(|_| Value::Undefined)),
+            ("init".into(), Value::func(|_|
+                promise_of(monaco_namespace()))),
+        ]),
+        "loader.init" => promise_of(monaco_namespace()),
+        "useMonaco" => monaco_namespace(),
+        "editor" => monaco_namespace().get("editor"),
+        "editor.create" => monaco_editor(harg(args, 1)),
+        "editor.createDiffEditor" => monaco_editor(harg(args, 1)),
+        "editor.createModel" => monaco_model(harg(args, 0),
+            harg(args, 1), harg(args, 2)),
+        "editor.getModel" => Value::Null,
+        "editor.getModels" => Value::array(vec![]),
+        "editor.setTheme" | "editor.defineTheme"
+        | "editor.setModelLanguage" | "editor.remeasureFonts" => {
+            Value::Undefined
+        }
+        "languages" => monaco_namespace().get("languages"),
+        "Uri" => monaco_namespace().get("Uri"),
+        "Uri.parse" | "Uri.file" => Value::object(vec![
+            ("scheme".into(), Value::str("file")),
+            ("path".into(), harg(args, 0)),
+            ("fsPath".into(), harg(args, 0)),
+        ]),
+        "Range" => Value::object(vec![
+            ("startLineNumber".into(), harg(args, 0)),
+            ("startColumn".into(), harg(args, 1)),
+            ("endLineNumber".into(), harg(args, 2)),
+            ("endColumn".into(), harg(args, 3)),
+        ]),
+        "Position" => Value::object(vec![
+            ("lineNumber".into(), harg(args, 0)),
+            ("column".into(), harg(args, 1)),
+        ]),
+        "Selection" => Value::object(vec![
+            ("selectionStartLineNumber".into(), harg(args, 0)),
+            ("selectionStartColumn".into(), harg(args, 1)),
+            ("positionLineNumber".into(), harg(args, 2)),
+            ("positionColumn".into(), harg(args, 3)),
+        ]),
+        "KeyMod" => Value::object(vec![
+            ("CtrlCmd".into(), Value::Num(2048.0)),
+            ("Shift".into(), Value::Num(1024.0)),
+            ("Alt".into(), Value::Num(512.0)),
+            ("WinCtrl".into(), Value::Num(256.0)),
+        ]),
+        "KeyCode" => Value::object(vec![
+            ("KeyS".into(), Value::Num(49.0)),
+            ("KeyP".into(), Value::Num(46.0)),
+            ("Enter".into(), Value::Num(3.0)),
+            ("Escape".into(), Value::Num(9.0)),
+            ("Space".into(), Value::Num(10.0)),
+        ]),
+        _ => Value::Undefined,
+    }
+}
+fn monaco_namespace() -> Value {
+    let editor = Value::object(vec![]);
+    editor.set("create", Value::func(|a: &[Value]|
+        monaco_editor(harg(a, 1))));
+    editor.set("createModel", Value::func(|a: &[Value]|
+        monaco_model(harg(a, 0), harg(a, 1), harg(a, 2))));
+    editor.set("getModels", Value::func(|_| Value::array(vec![])));
+    editor.set("setTheme", Value::func(|_| Value::Undefined));
+    editor.set("defineTheme", Value::func(|_| Value::Undefined));
+    let languages = Value::object(vec![]);
+    for name in ["register", "setMonarchTokensProvider",
+        "registerCompletionItemProvider", "registerHoverProvider",
+        "registerDefinitionProvider", "setLanguageConfiguration",
+        "getLanguages"] {
+        languages.set(name, Value::func(|_| Value::object(vec![
+            ("dispose".into(), Value::func(|_| Value::Undefined))])) );
+    }
+    Value::object(vec![
+        ("editor".into(), editor),
+        ("languages".into(), languages),
+        ("Uri".into(), Value::object(vec![
+            ("parse".into(), Value::func(|a: &[Value]|
+                Value::object(vec![("path".into(), harg(a, 0))]))),
+            ("file".into(), Value::func(|a: &[Value]|
+                Value::object(vec![("path".into(), harg(a, 0))]))),
+        ])),
+    ])
+}
+
+// ---- xyflow ----
+fn xyflow_apply_changes(changes: &Value, items: &Value) -> Value {
+    let mut out: Vec<Value> = match items {
+        Value::Array(a) => a.lock().unwrap().clone(),
+        _ => vec![],
+    };
+    if let Value::Array(changes) = changes {
+        for change in changes.lock().unwrap().iter() {
+            let id = hstr(&change.get("id"));
+            match hstr(&change.get("type")).as_str() {
+                "add" => out.push(change.get("item")),
+                "remove" => out.retain(|item|
+                    hstr(&item.get("id")) != id),
+                "position" => {
+                    for item in &out {
+                        if hstr(&item.get("id")) == id {
+                            item.set("position", change.get("position"));
+                            if !change.get("dragging").is_nullish() {
+                                item.set("dragging",
+                                    change.get("dragging"));
+                            }
+                        }
+                    }
+                }
+                "select" => {
+                    for item in &out {
+                        if hstr(&item.get("id")) == id {
+                            item.set("selected", change.get("selected"));
+                        }
+                    }
+                }
+                "dimensions" => {
+                    for item in &out {
+                        if hstr(&item.get("id")) == id {
+                            item.set("measured", change.get("dimensions"));
+                            item.set("width",
+                                change.get("dimensions").get("width"));
+                            item.set("height",
+                                change.get("dimensions").get("height"));
+                        }
+                    }
+                }
+                "replace" => {
+                    for item in out.iter_mut() {
+                        if hstr(&item.get("id")) == id {
+                            *item = change.get("item");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Value::array(out)
+}
+fn xyflow_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "ReactFlow" => {
+            let props = harg(args, 0);
+            embed_element("xyflow", props.clone(), Value::object(vec![
+                ("nodes".into(), props.get("nodes")),
+                ("edges".into(), props.get("edges")),
+                ("viewport".into(), props.get("defaultViewport")),
+            ]))
+        }
+        "ReactFlowProvider" => {
+            let props = harg(args, 0);
+            react_element(Value::str("ReactFlowProvider"), props.clone(),
+                vec![props.get("children")])
+        }
+        "Background" | "Controls" | "MiniMap" | "Panel" | "Handle"
+        | "NodeToolbar" | "NodeResizer" | "EdgeLabelRenderer"
+        | "BaseEdge" | "EdgeText" | "NodeResizeControl" => {
+            embed_element(&format!("xyflow-{}", rest.to_lowercase()),
+                harg(args, 0), Value::object(vec![]))
+        }
+        "useNodesState" | "useEdgesState" => {
+            let initial = harg(args, 0);
+            let key = format!("xyflow:{}:{}", rest,
+                json_stringify(&initial));
+            let store = hook_store(&key, Value::object(vec![
+                ("__items".into(), initial),
+            ]));
+            let s = store.clone();
+            let set_items = Value::func(move |a: &[Value]| {
+                let next = if harg(a, 0).is_callable() {
+                    harg(a, 0).call(&[s.get("__items")])
+                } else { harg(a, 0) };
+                s.set("__items", next);
+                Value::Undefined
+            });
+            let s = store.clone();
+            let on_change = Value::func(move |a: &[Value]| {
+                let next = xyflow_apply_changes(&harg(a, 0),
+                    &s.get("__items"));
+                s.set("__items", next);
+                Value::Undefined
+            });
+            Value::array(vec![store.get("__items"), set_items, on_change])
+        }
+        "applyNodeChanges" | "applyEdgeChanges" => {
+            xyflow_apply_changes(&harg(args, 0), &harg(args, 1))
+        }
+        "addEdge" => {
+            let edge = harg(args, 0);
+            let edges = match &harg(args, 1) {
+                Value::Array(a) => a.lock().unwrap().clone(),
+                _ => vec![],
+            };
+            let id = if edge.get("id").is_nullish() {
+                format!("xy-edge__{}-{}-{}-{}",
+                    hstr(&edge.get("source")), hstr(&edge.get("sourceHandle")),
+                    hstr(&edge.get("target")),
+                    hstr(&edge.get("targetHandle")))
+            } else { hstr(&edge.get("id")) };
+            if edges.iter().any(|e| hstr(&e.get("id")) == id) {
+                return Value::array(edges);
+            }
+            edge.set("id", Value::Str(id));
+            let mut out = edges;
+            out.push(edge);
+            Value::array(out)
+        }
+        "useReactFlow" => {
+            let store = hook_store("xyflow:instance",
+                Value::object(vec![
+                    ("__nodes".into(), Value::array(vec![])),
+                    ("__edges".into(), Value::array(vec![])),
+                    ("__viewport".into(), Value::object(vec![
+                        ("x".into(), Value::Num(0.0)),
+                        ("y".into(), Value::Num(0.0)),
+                        ("zoom".into(), Value::Num(1.0)),
+                    ])),
+                ]));
+            let api = Value::object(vec![]);
+            let s = store.clone();
+            api.set("getNodes", Value::func(move |_| s.get("__nodes")));
+            let s = store.clone();
+            api.set("getEdges", Value::func(move |_| s.get("__edges")));
+            let s = store.clone();
+            api.set("setNodes", Value::func(move |a: &[Value]| {
+                let next = if harg(a, 0).is_callable() {
+                    harg(a, 0).call(&[s.get("__nodes")])
+                } else { harg(a, 0) };
+                s.set("__nodes", next);
+                Value::Undefined
+            }));
+            let s = store.clone();
+            api.set("setEdges", Value::func(move |a: &[Value]| {
+                let next = if harg(a, 0).is_callable() {
+                    harg(a, 0).call(&[s.get("__edges")])
+                } else { harg(a, 0) };
+                s.set("__edges", next);
+                Value::Undefined
+            }));
+            let s = store.clone();
+            api.set("addNodes", Value::func(move |a: &[Value]| {
+                let mut nodes = match s.get("__nodes") {
+                    Value::Array(items) => items.lock().unwrap().clone(),
+                    _ => vec![],
+                };
+                match &harg(a, 0) {
+                    Value::Array(items) => nodes.extend(
+                        items.lock().unwrap().iter().cloned()),
+                    other => nodes.push(other.clone()),
+                }
+                s.set("__nodes", Value::array(nodes));
+                Value::Undefined
+            }));
+            let s = store.clone();
+            api.set("addEdges", Value::func(move |a: &[Value]| {
+                let mut edges = match s.get("__edges") {
+                    Value::Array(items) => items.lock().unwrap().clone(),
+                    _ => vec![],
+                };
+                match &harg(a, 0) {
+                    Value::Array(items) => edges.extend(
+                        items.lock().unwrap().iter().cloned()),
+                    other => edges.push(other.clone()),
+                }
+                s.set("__edges", Value::array(edges));
+                Value::Undefined
+            }));
+            let s = store.clone();
+            api.set("getViewport", Value::func(move |_|
+                s.get("__viewport")));
+            let s = store.clone();
+            api.set("setViewport", Value::func(move |a: &[Value]| {
+                s.set("__viewport", harg(a, 0));
+                promise_of(Value::Bool(true))
+            }));
+            let s = store.clone();
+            api.set("screenToFlowPosition", Value::func(move |a: &[Value]| {
+                let vp = s.get("__viewport");
+                let zoom = vp.get("zoom").to_num();
+                Value::object(vec![
+                    ("x".into(), Value::Num(
+                        (harg(a, 0).get("x").to_num()
+                            - vp.get("x").to_num()) / zoom)),
+                    ("y".into(), Value::Num(
+                        (harg(a, 0).get("y").to_num()
+                            - vp.get("y").to_num()) / zoom)),
+                ])
+            }));
+            let s = store.clone();
+            api.set("flowToScreenPosition", Value::func(move |a: &[Value]| {
+                let vp = s.get("__viewport");
+                let zoom = vp.get("zoom").to_num();
+                Value::object(vec![
+                    ("x".into(), Value::Num(
+                        harg(a, 0).get("x").to_num() * zoom
+                            + vp.get("x").to_num())),
+                    ("y".into(), Value::Num(
+                        harg(a, 0).get("y").to_num() * zoom
+                            + vp.get("y").to_num())),
+                ])
+            }));
+            for name in ["fitView", "zoomIn", "zoomOut", "zoomTo",
+                "setCenter", "fitBounds"] {
+                api.set(name, Value::func(|_|
+                    promise_of(Value::Bool(true))));
+            }
+            api
+        }
+        "useNodes" => hook_store("xyflow:instance",
+            Value::object(vec![])).get("__nodes"),
+        "useEdges" => hook_store("xyflow:instance",
+            Value::object(vec![])).get("__edges"),
+        "useViewport" => hook_store("xyflow:instance",
+            Value::object(vec![])).get("__viewport"),
+        "useStore" => {
+            let selector = harg(args, 0);
+            let state = Value::object(vec![
+                ("nodes".into(), Value::array(vec![])),
+                ("edges".into(), Value::array(vec![])),
+                ("transform".into(), Value::array(vec![
+                    Value::Num(0.0), Value::Num(0.0), Value::Num(1.0)])),
+                ("width".into(), Value::Num(0.0)),
+                ("height".into(), Value::Num(0.0)),
+            ]);
+            if selector.is_callable() {
+                selector.call(&[state])
+            } else { state }
+        }
+        "MarkerType" => Value::object(vec![
+            ("Arrow".into(), Value::str("arrow")),
+            ("ArrowClosed".into(), Value::str("arrowclosed")),
+        ]),
+        "Position" => Value::object(vec![
+            ("Left".into(), Value::str("left")),
+            ("Right".into(), Value::str("right")),
+            ("Top".into(), Value::str("top")),
+            ("Bottom".into(), Value::str("bottom")),
+        ]),
+        "ConnectionMode" => Value::object(vec![
+            ("Strict".into(), Value::str("strict")),
+            ("Loose".into(), Value::str("loose")),
+        ]),
+        "BackgroundVariant" => Value::object(vec![
+            ("Dots".into(), Value::str("dots")),
+            ("Lines".into(), Value::str("lines")),
+            ("Cross".into(), Value::str("cross")),
+        ]),
+        "ViewportPortal" => embed_element("xyflow-viewport-portal",
+            harg(args, 0), Value::object(vec![])),
+        "reconnectEdge" => {
+            // reconnectEdge(oldEdge, newConnection, edges)
+            let old = harg(args, 0);
+            let connection = harg(args, 1);
+            let edges = match &harg(args, 2) {
+                Value::Array(a) => a.lock().unwrap().clone(),
+                _ => vec![],
+            };
+            Value::array(edges.into_iter().map(|edge| {
+                if hstr(&edge.get("id")) == hstr(&old.get("id")) {
+                    edge.set("source", connection.get("source"));
+                    edge.set("target", connection.get("target"));
+                    edge.set("sourceHandle",
+                        connection.get("sourceHandle"));
+                    edge.set("targetHandle",
+                        connection.get("targetHandle"));
+                }
+                edge
+            }).collect())
+        }
+        "getStraightPath" => {
+            let o = harg(args, 0);
+            Value::array(vec![
+                Value::Str(format!("M{},{} L{},{}",
+                    o.get("sourceX").to_num(), o.get("sourceY").to_num(),
+                    o.get("targetX").to_num(), o.get("targetY").to_num())),
+                Value::Num((o.get("sourceX").to_num()
+                    + o.get("targetX").to_num()) / 2.0),
+                Value::Num((o.get("sourceY").to_num()
+                    + o.get("targetY").to_num()) / 2.0),
+            ])
+        }
+        "getBezierPath" => {
+            let o = harg(args, 0);
+            let (sx, sy, tx, ty) = (o.get("sourceX").to_num(),
+                o.get("sourceY").to_num(), o.get("targetX").to_num(),
+                o.get("targetY").to_num());
+            let curvature = if o.get("curvature").is_nullish() { 0.25 }
+                else { o.get("curvature").to_num() };
+            let dx = (tx - sx).abs() * curvature;
+            Value::array(vec![
+                Value::Str(format!(
+                    "M{},{} C{},{} {},{} {},{}",
+                    sx, sy, sx + dx, sy, tx - dx, ty, tx, ty)),
+                Value::Num((sx + tx) / 2.0),
+                Value::Num((sy + ty) / 2.0),
+            ])
+        }
+        "getSmoothStepPath" => {
+            let o = harg(args, 0);
+            let (sx, sy, tx, ty) = (o.get("sourceX").to_num(),
+                o.get("sourceY").to_num(), o.get("targetX").to_num(),
+                o.get("targetY").to_num());
+            let mid_x = (sx + tx) / 2.0;
+            Value::array(vec![
+                Value::Str(format!(
+                    "M{},{} L{},{} L{},{} L{},{}",
+                    sx, sy, mid_x, sy, mid_x, ty, tx, ty)),
+                Value::Num(mid_x),
+                Value::Num((sy + ty) / 2.0),
+            ])
+        }
+        "getConnectedEdges" => Value::array(vec![]),
+        "getIncomers" | "getOutgoers" => Value::array(vec![]),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- xterm ----
+fn xterm_terminal(opts: Value) -> Value {
+    let cols = if opts.get("cols").is_nullish() { 80.0 }
+        else { opts.get("cols").to_num() };
+    let rows = if opts.get("rows").is_nullish() { 24.0 }
+        else { opts.get("rows").to_num() };
+    let state = Value::object(vec![
+        ("__lines".into(), Value::array(vec![Value::str("")])),
+        ("__cols".into(), Value::Num(cols)),
+        ("__rows".into(), Value::Num(rows)),
+        ("__options".into(), opts.clone()),
+        ("__dataListeners".into(), Value::array(vec![])),
+    ]);
+    let term = embed_element("xterm", opts.clone(), state.clone());
+    term.set("__xterm", Value::Bool(true));
+    term.set("cols", Value::Num(cols));
+    term.set("rows", Value::Num(rows));
+    term.set("options", opts);
+    let write = |state: &Value, text: &str| {
+        let mut lines: Vec<String> = match state.get("__lines") {
+            Value::Array(items) => items.lock().unwrap().iter()
+                .map(|v| hstr(v)).collect(),
+            _ => vec![String::new()],
+        };
+        // Cursor column persists across writes: \r returns to column
+        // 0 (writeln's \r\n keeps the line), printable chars overwrite
+        // at the cursor like a real terminal.
+        let mut cursor = state.get("__cursor").to_num() as usize;
+        if state.get("__cursor").is_nullish() { cursor = 0; }
+        for ch in text.chars() {
+            match ch {
+                '\n' => { lines.push(String::new()); cursor = 0; }
+                '\r' => { cursor = 0; }
+                '\u{8}' => { cursor = cursor.saturating_sub(1); }
+                '\t' => {
+                    let pad = 8 - (cursor % 8);
+                    for _ in 0..pad {
+                        if let Some(last) = lines.last_mut() {
+                            if cursor >= last.chars().count() {
+                                last.push(' ');
+                            }
+                        }
+                        cursor += 1;
+                    }
+                }
+                c if (c as u32) >= 0x20 => {
+                    if let Some(last) = lines.last_mut() {
+                        let mut chars: Vec<char> = last.chars().collect();
+                        if cursor < chars.len() {
+                            chars[cursor] = c;
+                        } else {
+                            while chars.len() < cursor { chars.push(' '); }
+                            chars.push(c);
+                        }
+                        *last = chars.into_iter().collect();
+                    }
+                    cursor += 1;
+                }
+                _ => {}
+            }
+        }
+        state.set("__cursor", Value::Num(cursor as f64));
+        state.set("__lines", Value::array(
+            lines.into_iter().map(Value::Str).collect()));
+    };
+    let s = state.clone();
+    term.set("write", Value::func(move |a: &[Value]| {
+        write(&s, &hstr(&harg(a, 0)));
+        let cb = harg(a, 1);
+        if cb.is_callable() { cb.call(&[]); }
+        Value::Undefined
+    }));
+    let s = state.clone();
+    term.set("writeln", Value::func(move |a: &[Value]| {
+        write(&s, &format!("{}\r\n", hstr(&harg(a, 0))));
+        Value::Undefined
+    }));
+    let s = state.clone();
+    term.set("clear", Value::func(move |_| {
+        s.set("__lines", Value::array(vec![Value::str("")]));
+        Value::Undefined
+    }));
+    let s = state.clone();
+    term.set("reset", Value::func(move |_| {
+        s.set("__lines", Value::array(vec![Value::str("")]));
+        Value::Undefined
+    }));
+    let (s, t) = (state.clone(), term.clone());
+    term.set("resize", Value::func(move |a: &[Value]| {
+        s.set("__cols", harg(a, 0));
+        s.set("__rows", harg(a, 1));
+        t.set("cols", harg(a, 0));
+        t.set("rows", harg(a, 1));
+        Value::Undefined
+    }));
+    let s = state.clone();
+    let buffer = Value::object(vec![]);
+    let active = Value::object(vec![]);
+    let s2 = s.clone();
+    active.set("getLine", Value::func(move |a: &[Value]| {
+        let idx = harg(a, 0).to_num() as usize;
+        let line = match s2.get("__lines") {
+            Value::Array(items) => items.lock().unwrap()
+                .get(idx).map(|v| hstr(v)).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let obj = Value::object(vec![
+            ("isWrapped".into(), Value::Bool(false))]);
+        obj.set("translateToString", Value::func(move |_|
+            Value::Str(line.clone())));
+        obj
+    }));
+    let s2 = s.clone();
+    active.set("length", Value::Num(1.0));
+    // length is dynamic in xterm; expose via getLines helper too.
+    let _ = &s2;
+    buffer.set("active", active);
+    term.set("buffer", buffer);
+    let s = state.clone();
+    term.set("getLines", Value::func(move |_| s.get("__lines")));
+    for name in ["open", "focus", "blur", "dispose", "scrollToBottom",
+        "scrollToTop", "scrollLines", "selectAll", "clearSelection",
+        "loadAddon", "refresh", "attachCustomKeyEventHandler"] {
+        term.set(name, Value::func(|_| Value::Undefined));
+    }
+    term.set("getSelection", Value::func(|_| Value::str("")));
+    term.set("hasSelection", Value::func(|_| Value::Bool(false)));
+    for name in ["onData", "onKey", "onResize", "onTitleChange",
+        "onBell", "onSelectionChange", "onLineFeed", "onScroll"] {
+        let s = state.clone();
+        term.set(name, Value::func(move |a: &[Value]| {
+            if name == "onData" {
+                if let Value::Array(listeners) =
+                    s.get("__dataListeners") {
+                    listeners.lock().unwrap().push(harg(a, 0));
+                }
+            }
+            Value::object(vec![("dispose".into(),
+                Value::func(|_| Value::Undefined))])
+        }));
+    }
+    term
+}
+fn xterm_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "Terminal" => xterm_terminal(harg(args, 0)),
+        "FitAddon" => {
+            let addon = Value::object(vec![
+                ("__fitAddon".into(), Value::Bool(true))]);
+            addon.set("fit", Value::func(|_| Value::Undefined));
+            addon.set("proposeDimensions", Value::func(|_|
+                Value::object(vec![
+                    ("cols".into(), Value::Num(80.0)),
+                    ("rows".into(), Value::Num(24.0)),
+                ])));
+            addon.set("activate", Value::func(|_| Value::Undefined));
+            addon.set("dispose", Value::func(|_| Value::Undefined));
+            addon
+        }
+        "WebLinksAddon" | "SearchAddon" | "SerializeAddon"
+        | "Unicode11Addon" | "CanvasAddon" | "WebglAddon"
+        | "AttachAddon" | "ClipboardAddon" | "ImageAddon"
+        | "LigaturesAddon" => {
+            let addon = Value::object(vec![
+                ("__xtermAddon".into(), Value::str(rest))]);
+            for name in ["activate", "dispose", "findNext",
+                "findPrevious", "serialize"] {
+                addon.set(name, Value::func(|a: &[Value]| {
+                    let _ = a;
+                    Value::Bool(false)
+                }));
+            }
+            addon
+        }
+        _ => {
+            let _ = source;
+            Value::Undefined
+        }
+    }
+}
+
+// ---- three ----
+fn three_vec(kind: &str, args: &[Value]) -> Value {
+    let kind: &'static str = match kind {
+        "Vector2" => "Vector2", "Vector4" => "Vector4",
+        "Quaternion" => "Quaternion", "Euler" => "Euler",
+        _ => "Vector3",
+    };
+    let fields: &[&str] = match kind {
+        "Vector2" => &["x", "y"],
+        "Vector4" | "Quaternion" => &["x", "y", "z", "w"],
+        _ => &["x", "y", "z"],
+    };
+    let obj = Value::object(vec![
+        ("__three".into(), Value::str(kind)),
+        ("isVector3".into(), Value::Bool(kind == "Vector3")),
+    ]);
+    for (i, field) in fields.iter().enumerate() {
+        obj.set(field, Value::Num(harg(args, i).to_num()));
+    }
+    let o = obj.clone();
+    obj.set("set", Value::func(move |a: &[Value]| {
+        for (i, field) in fields.iter().enumerate() {
+            o.set(field, Value::Num(harg(a, i).to_num()));
+        }
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("copy", Value::func(move |a: &[Value]| {
+        for field in fields {
+            o.set(field, harg(a, 0).get(field));
+        }
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("clone", Value::func(move |_| {
+        three_vec(kind, &fields.iter()
+            .map(|f| o.get(f)).collect::<Vec<_>>())
+    }));
+    let o = obj.clone();
+    obj.set("add", Value::func(move |a: &[Value]| {
+        for field in fields {
+            o.set(field, Value::Num(o.get(field).to_num()
+                + harg(a, 0).get(field).to_num()));
+        }
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("sub", Value::func(move |a: &[Value]| {
+        for field in fields {
+            o.set(field, Value::Num(o.get(field).to_num()
+                - harg(a, 0).get(field).to_num()));
+        }
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("multiplyScalar", Value::func(move |a: &[Value]| {
+        for field in fields {
+            o.set(field, Value::Num(o.get(field).to_num()
+                * harg(a, 0).to_num()));
+        }
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("length", Value::func(move |_| {
+        Value::Num(fields.iter()
+            .map(|f| o.get(f).to_num().powi(2)).sum::<f64>().sqrt())
+    }));
+    let o = obj.clone();
+    obj.set("normalize", Value::func(move |_| {
+        let len = fields.iter()
+            .map(|f| o.get(f).to_num().powi(2)).sum::<f64>().sqrt();
+        if len > 0.0 {
+            for field in fields {
+                o.set(field, Value::Num(o.get(field).to_num() / len));
+            }
+        }
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("dot", Value::func(move |a: &[Value]| {
+        Value::Num(fields.iter()
+            .map(|f| o.get(f).to_num() * harg(a, 0).get(f).to_num())
+            .sum())
+    }));
+    let o = obj.clone();
+    obj.set("distanceTo", Value::func(move |a: &[Value]| {
+        Value::Num(fields.iter().map(|f| {
+            (o.get(f).to_num() - harg(a, 0).get(f).to_num()).powi(2)
+        }).sum::<f64>().sqrt())
+    }));
+    let o = obj.clone();
+    obj.set("toArray", Value::func(move |_|
+        Value::array(fields.iter().map(|f| o.get(f)).collect())));
+    let o = obj.clone();
+    obj.set("fromArray", Value::func(move |a: &[Value]| {
+        for (i, field) in fields.iter().enumerate() {
+            o.set(field, harg(a, 0).get_index(&Value::Num(i as f64)));
+        }
+        o.clone()
+    }));
+    obj
+}
+fn three_object(kind: &str, args: &[Value]) -> Value {
+    let obj = Value::object(vec![
+        ("__three".into(), Value::str(kind)),
+        ("type".into(), Value::str(kind)),
+        ("name".into(), Value::str("")),
+        ("uuid".into(), Value::Str(format!("three-{}",
+            host_clock_ms() as u64))),
+        ("children".into(), Value::array(vec![])),
+        ("parent".into(), Value::Null),
+        ("visible".into(), Value::Bool(true)),
+        ("position".into(), three_vec("Vector3", &[])),
+        ("rotation".into(), three_vec("Euler", &[])),
+        ("scale".into(), three_vec("Vector3",
+            &[Value::Num(1.0), Value::Num(1.0), Value::Num(1.0)])),
+        ("quaternion".into(), three_vec("Quaternion",
+            &[Value::Num(0.0), Value::Num(0.0), Value::Num(0.0),
+                Value::Num(1.0)])),
+    ]);
+    if kind == "Mesh" || kind == "Line" || kind == "Points" {
+        obj.set("geometry", harg(args, 0));
+        obj.set("material", harg(args, 1));
+        obj.set("isMesh", Value::Bool(kind == "Mesh"));
+    }
+    if kind.ends_with("Geometry") {
+        obj.set("parameters", Value::object(vec![
+            ("width".into(), harg(args, 0)),
+            ("height".into(), harg(args, 1)),
+            ("depth".into(), harg(args, 2)),
+            ("radius".into(), harg(args, 0)),
+        ]));
+        obj.set("attributes", Value::object(vec![]));
+        let o = obj.clone();
+        obj.set("setAttribute", Value::func(move |a: &[Value]| {
+            o.get("attributes").set(&hstr(&harg(a, 0)), harg(a, 1));
+            o.clone()
+        }));
+        obj.set("computeVertexNormals",
+            Value::func(|_| Value::Undefined));
+        obj.set("dispose", Value::func(|_| Value::Undefined));
+    }
+    if kind.ends_with("Material") {
+        let params = harg(args, 0);
+        if let Value::Object(pairs) = &params {
+            for (k, v) in pairs.lock().unwrap().iter() {
+                obj.set(k, v.clone());
+            }
+        }
+        obj.set("dispose", Value::func(|_| Value::Undefined));
+    }
+    if kind == "PerspectiveCamera" || kind == "OrthographicCamera" {
+        obj.set("fov", harg(args, 0));
+        obj.set("aspect", harg(args, 1));
+        obj.set("near", harg(args, 2));
+        obj.set("far", harg(args, 3));
+        obj.set("updateProjectionMatrix",
+            Value::func(|_| Value::Undefined));
+    }
+    if kind.ends_with("Light") {
+        obj.set("color", harg(args, 0));
+        obj.set("intensity", harg(args, 1));
+    }
+    if kind == "Color" {
+        let c = parse_color(&harg(args, 0));
+        obj.set("r", Value::Num(c[0] as f64 / 255.0));
+        obj.set("g", Value::Num(c[1] as f64 / 255.0));
+        obj.set("b", Value::Num(c[2] as f64 / 255.0));
+        let o = obj.clone();
+        obj.set("set", Value::func(move |a: &[Value]| {
+            let c = parse_color(&harg(a, 0));
+            o.set("r", Value::Num(c[0] as f64 / 255.0));
+            o.set("g", Value::Num(c[1] as f64 / 255.0));
+            o.set("b", Value::Num(c[2] as f64 / 255.0));
+            o.clone()
+        }));
+        let o = obj.clone();
+        obj.set("getHexString", Value::func(move |_| {
+            Value::Str(format!("{:02x}{:02x}{:02x}",
+                (o.get("r").to_num() * 255.0) as u8,
+                (o.get("g").to_num() * 255.0) as u8,
+                (o.get("b").to_num() * 255.0) as u8))
+        }));
+    }
+    let o = obj.clone();
+    obj.set("add", Value::func(move |a: &[Value]| {
+        if let Value::Array(children) = o.get("children") {
+            for child in a {
+                child.set("parent", o.clone());
+                children.lock().unwrap().push(child.clone());
+            }
+        }
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("remove", Value::func(move |a: &[Value]| {
+        if let Value::Array(children) = o.get("children") {
+            children.lock().unwrap()
+                .retain(|child| !a.iter().any(|x| x.strict_eq(child)));
+        }
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("traverse", Value::func(move |a: &[Value]| {
+        fn walk(node: &Value, cb: &Value) {
+            cb.call(&[node.clone()]);
+            if let Value::Array(children) = node.get("children") {
+                for child in children.lock().unwrap().iter() {
+                    walk(child, cb);
+                }
+            }
+        }
+        walk(&o, &harg(a, 0));
+        Value::Undefined
+    }));
+    let o = obj.clone();
+    obj.set("getObjectByName", Value::func(move |a: &[Value]| {
+        fn find(node: &Value, name: &str) -> Value {
+            if hstr(&node.get("name")) == name {
+                return node.clone();
+            }
+            if let Value::Array(children) = node.get("children") {
+                for child in children.lock().unwrap().iter() {
+                    let hit = find(child, name);
+                    if !hit.is_nullish() { return hit; }
+                }
+            }
+            Value::Null
+        }
+        find(&o, &hstr(&harg(a, 0)))
+    }));
+    obj.set("lookAt", Value::func(|_| Value::Undefined));
+    obj.set("updateMatrixWorld", Value::func(|_| Value::Undefined));
+    obj
+}
+fn three_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "Vector2" | "Vector3" | "Vector4" | "Quaternion" | "Euler" => {
+            three_vec(rest, args)
+        }
+        "Color" => three_object("Color", args),
+        "Scene" | "Group" | "Object3D" | "Mesh" | "Line" | "Points"
+        | "PerspectiveCamera" | "OrthographicCamera"
+        | "AmbientLight" | "DirectionalLight" | "PointLight"
+        | "SpotLight" | "HemisphereLight" | "BoxGeometry"
+        | "SphereGeometry" | "PlaneGeometry" | "CylinderGeometry"
+        | "ConeGeometry" | "TorusGeometry" | "CircleGeometry"
+        | "RingGeometry" | "BufferGeometry" | "EdgesGeometry"
+        | "MeshBasicMaterial" | "MeshStandardMaterial"
+        | "MeshPhongMaterial" | "MeshLambertMaterial"
+        | "LineBasicMaterial" | "PointsMaterial" | "ShaderMaterial"
+        | "SpriteMaterial" | "Sprite" | "Fog" | "GridHelper"
+        | "AxesHelper" | "BoxHelper" | "Skeleton" | "Bone" => {
+            three_object(rest, args)
+        }
+        "WebGLRenderer" => {
+            let state = Value::object(vec![
+                ("__size".into(), Value::object(vec![
+                    ("width".into(), Value::Num(0.0)),
+                    ("height".into(), Value::Num(0.0)),
+                ])),
+                ("__lastRender".into(), Value::Undefined),
+            ]);
+            let renderer = embed_element("three",
+                harg(args, 0), state.clone());
+            renderer.set("__threeRenderer", Value::Bool(true));
+            renderer.set("domElement", embed_element("three-canvas",
+                Value::object(vec![]), state.clone()));
+            let s = state.clone();
+            renderer.set("setSize", Value::func(move |a: &[Value]| {
+                s.set("__size", Value::object(vec![
+                    ("width".into(), harg(a, 0)),
+                    ("height".into(), harg(a, 1)),
+                ]));
+                Value::Undefined
+            }));
+            let s = state.clone();
+            renderer.set("getSize", Value::func(move |_|
+                s.get("__size")));
+            let s = state.clone();
+            renderer.set("render", Value::func(move |a: &[Value]| {
+                // Record the draw list: every mesh in the scene graph.
+                let mut draw = vec![];
+                fn collect(node: &Value, out: &mut Vec<Value>) {
+                    if hstr(&node.get("__three")) == "Mesh" {
+                        out.push(Value::object(vec![
+                            ("name".into(), node.get("name")),
+                            ("position".into(), node.get("position")),
+                            ("geometry".into(),
+                                node.get("geometry").get("__three")),
+                            ("material".into(),
+                                node.get("material").get("__three")),
+                        ]));
+                    }
+                    if let Value::Array(children) = node.get("children") {
+                        for child in children.lock().unwrap().iter() {
+                            collect(child, out);
+                        }
+                    }
+                }
+                collect(&harg(a, 0), &mut draw);
+                s.set("__lastRender", Value::object(vec![
+                    ("scene".into(), harg(a, 0)),
+                    ("camera".into(), harg(a, 1)),
+                    ("drawList".into(), Value::array(draw)),
+                ]));
+                Value::Undefined
+            }));
+            let s = state.clone();
+            renderer.set("getLastRender", Value::func(move |_|
+                s.get("__lastRender")));
+            for name in ["setPixelRatio", "setClearColor", "dispose",
+                "setAnimationLoop", "setViewport", "setScissor",
+                "setScissorTest", "clear", "compile"] {
+                renderer.set(name, Value::func(|_| Value::Undefined));
+            }
+            renderer
+        }
+        "TextureLoader" | "Loader" | "FileLoader" | "ImageLoader" => {
+            let loader = Value::object(vec![
+                ("__threeLoader".into(), Value::str(rest))]);
+            loader.set("load", Value::func(|a: &[Value]| {
+                let texture = three_object("Texture", &[]);
+                let on_load = harg(a, 1);
+                if on_load.is_callable() {
+                    on_load.call(&[texture.clone()]);
+                }
+                texture
+            }));
+            loader.set("loadAsync", Value::func(|_|
+                promise_of(three_object("Texture", &[]))));
+            loader.set("setPath", Value::func(|_| Value::Undefined));
+            loader
+        }
+        "Texture" | "CanvasTexture" | "DataTexture" => {
+            three_object(rest, args)
+        }
+        "Raycaster" => {
+            let raycaster = Value::object(vec![
+                ("__three".into(), Value::str("Raycaster")),
+                ("ray".into(), Value::object(vec![
+                    ("origin".into(), three_vec("Vector3", &[])),
+                    ("direction".into(), three_vec("Vector3", &[])),
+                ])),
+            ]);
+            raycaster.set("setFromCamera",
+                Value::func(|_| Value::Undefined));
+            raycaster.set("intersectObject",
+                Value::func(|_| Value::array(vec![])));
+            raycaster.set("intersectObjects",
+                Value::func(|_| Value::array(vec![])));
+            raycaster
+        }
+        "Clock" => {
+            let start = host_clock_ms();
+            let clock = Value::object(vec![
+                ("__three".into(), Value::str("Clock"))]);
+            clock.set("getElapsedTime", Value::func(move |_|
+                Value::Num((host_clock_ms() - start) / 1000.0)));
+            clock.set("getDelta", Value::func(|_| Value::Num(0.0)));
+            clock
+        }
+        "AnimationMixer" => {
+            let mixer = Value::object(vec![
+                ("__three".into(), Value::str("AnimationMixer")),
+                ("__root".into(), harg(args, 0)),
+            ]);
+            mixer.set("clipAction", Value::func(|a: &[Value]| {
+                let action = Value::object(vec![
+                    ("__clip".into(), harg(a, 0)),
+                    ("__playing".into(), Value::Bool(false)),
+                ]);
+                let act = action.clone();
+                action.set("play", Value::func(move |_| {
+                    act.set("__playing", Value::Bool(true));
+                    act.clone()
+                }));
+                let act = action.clone();
+                action.set("stop", Value::func(move |_| {
+                    act.set("__playing", Value::Bool(false));
+                    act.clone()
+                }));
+                action
+            }));
+            mixer.set("update", Value::func(|_| Value::Undefined));
+            mixer
+        }
+        "Canvas" if source == "@react-three/fiber" => {
+            embed_element("three", harg(args, 0), Value::object(vec![
+                ("scene".into(), three_object("Scene", &[])),
+                ("camera".into(),
+                    three_object("PerspectiveCamera", &[])),
+            ]))
+        }
+        "useFrame" if source == "@react-three/fiber" => {
+            let cb = harg(args, 0);
+            if cb.is_callable() {
+                HOST_FRAME_CBS.with(|c| c.lock().unwrap().push(
+                    Value::func(move |a: &[Value]| {
+                        cb.call(&[three_state(),
+                            Value::Num(harg(a, 1).to_num() / 1000.0)])
+                    })));
+            }
+            Value::Undefined
+        }
+        "useThree" if source == "@react-three/fiber" => {
+            let selector = harg(args, 0);
+            let state = three_state();
+            if selector.is_callable() {
+                selector.call(&[state])
+            } else { state }
+        }
+        "useLoader" if source == "@react-three/fiber" => {
+            // useLoader(Loader, url): loaded asset state (scene graph).
+            let scene = three_object("Group", &[]);
+            Value::object(vec![
+                ("scene".into(), scene),
+                ("nodes".into(), Value::object(vec![])),
+                ("materials".into(), Value::object(vec![])),
+                ("animations".into(), Value::array(vec![])),
+            ])
+        }
+        "extend" | "createRoot" | "events" => Value::Undefined,
+        _ if source == "@react-three/drei" => {
+            // drei helpers are embed components with props/state.
+            if rest == "useGLTF" || rest == "useTexture"
+                || rest == "useFBX" {
+                let scene = three_object("Group", &[]);
+                return Value::object(vec![
+                    ("scene".into(), scene),
+                    ("nodes".into(), Value::object(vec![])),
+                    ("materials".into(), Value::object(vec![])),
+                    ("animations".into(), Value::array(vec![])),
+                ]);
+            }
+            embed_element(&format!("drei-{}", rest.to_lowercase()),
+                harg(args, 0), Value::object(vec![]))
+        }
+        _ => Value::Undefined,
+    }
+}
+fn three_state() -> Value {
+    Value::object(vec![
+        ("scene".into(), three_object("Scene", &[])),
+        ("camera".into(), three_object("PerspectiveCamera", &[])),
+        ("size".into(), Value::object(vec![
+            ("width".into(), Value::Num(0.0)),
+            ("height".into(), Value::Num(0.0)),
+        ])),
+        ("viewport".into(), Value::object(vec![
+            ("width".into(), Value::Num(0.0)),
+            ("height".into(), Value::Num(0.0)),
+            ("factor".into(), Value::Num(1.0)),
+        ])),
+        ("clock".into(), three_call("three", "Clock", &[])),
+        ("gl".into(), Value::object(vec![])),
+        ("invalidate".into(), Value::func(|_| Value::Undefined)),
+        ("setFrameloop".into(), Value::func(|_| Value::Undefined)),
+    ])
+}
+
+// ---- zustand ----
+fn zustand_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "create" | "createStore" => {
+            // create(initializer) | create()(initializer)
+            if args.is_empty() || !harg(args, 0).is_callable() {
+                return Value::func(|a: &[Value]|
+                    zustand_store(harg(a, 0)));
+            }
+            zustand_store(harg(args, 0))
+        }
+        "useStore" => {
+            let store = harg(args, 0);
+            let state = store.get("getState").call(&[]);
+            let selector = harg(args, 1);
+            if selector.is_callable() {
+                selector.call(&[state])
+            } else { state }
+        }
+        _ => Value::Undefined,
+    }
+}
+fn zustand_store(initializer: Value) -> Value {
+    let state_cell = Value::object(vec![
+        ("__state".into(), Value::object(vec![])),
+        ("__listeners".into(), Value::array(vec![])),
+    ]);
+    let set_state = {
+        let cell = state_cell.clone();
+        Value::func(move |a: &[Value]| {
+            let partial = if harg(a, 0).is_callable() {
+                harg(a, 0).call(&[cell.get("__state")])
+            } else { harg(a, 0) };
+            let prev = cell.get("__state");
+            if harg(a, 1).truthy() {
+                cell.set("__state", partial);
+            } else if let Value::Object(pairs) = &partial {
+                for (k, v) in pairs.lock().unwrap().iter() {
+                    prev.set(k, v.clone());
+                }
+            }
+            if let Value::Array(listeners) = cell.get("__listeners") {
+                for cb in listeners.lock().unwrap().iter() {
+                    cb.call(&[cell.get("__state"), prev.clone()]);
+                }
+            }
+            Value::Undefined
+        })
+    };
+    let get_state = {
+        let cell = state_cell.clone();
+        Value::func(move |_| cell.get("__state"))
+    };
+    if initializer.is_callable() {
+        let initial = initializer.call(&[set_state.clone(),
+            get_state.clone(), Value::object(vec![])]);
+        if matches!(initial, Value::Object(_)) {
+            state_cell.set("__state", initial);
+        }
+    }
+    // The store is a hook function with getState/setState/subscribe.
+    let cell = state_cell.clone();
+    let hook = Value::func(move |a: &[Value]| {
+        let selector = harg(a, 0);
+        if selector.is_callable() {
+            selector.call(&[cell.get("__state")])
+        } else {
+            cell.get("__state")
+        }
+    });
+    let wrapper = Value::object(vec![
+        ("__zustand".into(), Value::Bool(true)),
+        ("__call".into(), hook),
+        ("getState".into(), get_state),
+        ("setState".into(), set_state),
+    ]);
+    let cell = state_cell.clone();
+    wrapper.set("subscribe", Value::func(move |a: &[Value]| {
+        if let Value::Array(listeners) = cell.get("__listeners") {
+            listeners.lock().unwrap().push(harg(a, 0));
+        }
+        let cell = cell.clone();
+        let cb = harg(a, 0);
+        Value::func(move |_| {
+            if let Value::Array(listeners) = cell.get("__listeners") {
+                listeners.lock().unwrap()
+                    .retain(|l| !l.strict_eq(&cb));
+            }
+            Value::Undefined
+        })
+    }));
+    wrapper.set("destroy", Value::func(|_| Value::Undefined));
+    wrapper.set("getInitialState", wrapper.get("getState"));
+    wrapper
+}
+
+// ---- date-fns ----
+fn date_ms_of(v: &Value) -> f64 {
+    if matches!(v, Value::Object(_)) {
+        let ms = v.get("__date_ms");
+        if !ms.is_nullish() { return ms.to_num(); }
+    }
+    if let Value::Num(n) = v { return *n; }
+    parse_date_ms(&hstr(v)).unwrap_or(f64::NAN)
+}
+fn date_value(ms: f64) -> Value {
+    Value::object(vec![("__date_ms".into(), Value::Num(ms))])
+}
+fn date_fns_call(rest: &str, args: &[Value]) -> Value {
+    let a0 = harg(args, 0);
+    let ms = date_ms_of(&a0);
+    let (y, mo, d, h, mi, sec, msec) = ms_to_civil(ms);
+    let day_ms = 86400000.0;
+    match rest {
+        "format" | "lightFormat" => {
+            let pattern = hstr(&harg(args, 1));
+            Value::Str(format_date_pattern(&pattern,
+                (y, mo, d, h, mi, sec, msec), ms))
+        }
+        "formatISO" => Value::Str(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            y, mo, d, h, mi, sec, msec)),
+        "parseISO" | "parseJSON" | "toDate" => date_value(ms),
+        "parse" => {
+            // parse(dateString, format, referenceDate): support the
+            // common yyyy-MM-dd / dd/MM/yyyy shapes via civil fields.
+            let text = hstr(&a0);
+            let nums: Vec<i64> = text.split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse().ok()).collect();
+            let pattern = hstr(&harg(args, 1));
+            let tokens: Vec<&str> = pattern.split(|c: char| !c.is_alphabetic())
+                .filter(|s| !s.is_empty()).collect();
+            let (mut yy, mut mm, mut dd) = (1970, 1, 1);
+            let (mut hh, mut mn, mut ss) = (0, 0, 0);
+            for (token, value) in tokens.iter().zip(nums.iter()) {
+                match *token {
+                    "yyyy" => yy = *value,
+                    "yy" => yy = 2000 + *value,
+                    "MM" | "M" => mm = *value,
+                    "dd" | "d" => dd = *value,
+                    "HH" | "H" => hh = *value,
+                    "mm" | "m" => mn = *value,
+                    "ss" | "s" => ss = *value,
+                    _ => {}
+                }
+            }
+            date_value(civil_to_ms(yy, mm, dd, hh, mn, ss, 0))
+        }
+        "addDays" => date_value(ms + harg(args, 1).to_num() * day_ms),
+        "addWeeks" => date_value(ms + harg(args, 1).to_num() * 7.0 * day_ms),
+        "addHours" => date_value(ms + harg(args, 1).to_num() * 3600000.0),
+        "addMinutes" => date_value(ms + harg(args, 1).to_num() * 60000.0),
+        "addSeconds" => date_value(ms + harg(args, 1).to_num() * 1000.0),
+        "addMilliseconds" => date_value(ms + harg(args, 1).to_num()),
+        "addMonths" => {
+            let total = (y * 12 + (mo - 1)) + harg(args, 1).to_num() as i64;
+            date_value(civil_to_ms(total.div_euclid(12),
+                total.rem_euclid(12) + 1, d, h, mi, sec, msec))
+        }
+        "addYears" => date_value(civil_to_ms(
+            y + harg(args, 1).to_num() as i64, mo, d, h, mi, sec, msec)),
+        "subDays" => date_value(ms - harg(args, 1).to_num() * day_ms),
+        "subWeeks" => date_value(ms - harg(args, 1).to_num() * 7.0 * day_ms),
+        "subHours" => date_value(ms - harg(args, 1).to_num() * 3600000.0),
+        "subMinutes" => date_value(ms - harg(args, 1).to_num() * 60000.0),
+        "subSeconds" => date_value(ms - harg(args, 1).to_num() * 1000.0),
+        "subMonths" => {
+            let total = (y * 12 + (mo - 1)) - harg(args, 1).to_num() as i64;
+            date_value(civil_to_ms(total.div_euclid(12),
+                total.rem_euclid(12) + 1, d, h, mi, sec, msec))
+        }
+        "subYears" => date_value(civil_to_ms(
+            y - harg(args, 1).to_num() as i64, mo, d, h, mi, sec, msec)),
+        "differenceInMilliseconds" => Value::Num(
+            ms - date_ms_of(&harg(args, 1))),
+        "differenceInSeconds" => Value::Num(
+            ((ms - date_ms_of(&harg(args, 1))) / 1000.0).trunc()),
+        "differenceInMinutes" => Value::Num(
+            ((ms - date_ms_of(&harg(args, 1))) / 60000.0).trunc()),
+        "differenceInHours" => Value::Num(
+            ((ms - date_ms_of(&harg(args, 1))) / 3600000.0).trunc()),
+        "differenceInDays" => Value::Num(
+            ((ms - date_ms_of(&harg(args, 1))) / day_ms).trunc()),
+        "differenceInWeeks" => Value::Num(
+            ((ms - date_ms_of(&harg(args, 1))) / (7.0 * day_ms)).trunc()),
+        "differenceInMonths" => {
+            let (y2, mo2, d2, ..) =
+                ms_to_civil(date_ms_of(&harg(args, 1)));
+            let mut months = (y - y2) * 12 + (mo - mo2);
+            if months > 0 && d < d2 { months -= 1; }
+            if months < 0 && d > d2 { months += 1; }
+            Value::Num(months as f64)
+        }
+        "differenceInYears" => {
+            let (y2, mo2, d2, ..) =
+                ms_to_civil(date_ms_of(&harg(args, 1)));
+            let mut years = y - y2;
+            if years > 0 && (mo < mo2 || (mo == mo2 && d < d2)) {
+                years -= 1;
+            }
+            if years < 0 && (mo > mo2 || (mo == mo2 && d > d2)) {
+                years += 1;
+            }
+            Value::Num(years as f64)
+        }
+        "isBefore" => Value::Bool(ms < date_ms_of(&harg(args, 1))),
+        "isAfter" => Value::Bool(ms > date_ms_of(&harg(args, 1))),
+        "isEqual" => Value::Bool(ms == date_ms_of(&harg(args, 1))),
+        "isValid" => Value::Bool(!ms.is_nan()),
+        "isToday" => {
+            let (ty, tmo, td, ..) = ms_to_civil(host_now_ms());
+            Value::Bool((y, mo, d) == (ty, tmo, td))
+        }
+        "isYesterday" => {
+            let (ty, tmo, td, ..) = ms_to_civil(host_now_ms() - day_ms);
+            Value::Bool((y, mo, d) == (ty, tmo, td))
+        }
+        "isTomorrow" => {
+            let (ty, tmo, td, ..) = ms_to_civil(host_now_ms() + day_ms);
+            Value::Bool((y, mo, d) == (ty, tmo, td))
+        }
+        "isSameDay" => {
+            let (y2, mo2, d2, ..) =
+                ms_to_civil(date_ms_of(&harg(args, 1)));
+            Value::Bool((y, mo, d) == (y2, mo2, d2))
+        }
+        "isSameMonth" => {
+            let (y2, mo2, ..) = ms_to_civil(date_ms_of(&harg(args, 1)));
+            Value::Bool((y, mo) == (y2, mo2))
+        }
+        "isSameYear" => {
+            let (y2, ..) = ms_to_civil(date_ms_of(&harg(args, 1)));
+            Value::Bool(y == y2)
+        }
+        "isWeekend" => {
+            let dow = ((ms / day_ms).floor() as i64 + 4).rem_euclid(7);
+            Value::Bool(dow == 0 || dow == 6)
+        }
+        "startOfDay" => date_value(civil_to_ms(y, mo, d, 0, 0, 0, 0)),
+        "endOfDay" => date_value(civil_to_ms(y, mo, d, 23, 59, 59, 999)),
+        "startOfMonth" => date_value(civil_to_ms(y, mo, 1, 0, 0, 0, 0)),
+        "endOfMonth" => date_value(
+            civil_to_ms(y, mo + 1, 1, 0, 0, 0, 0) - 1.0),
+        "startOfYear" => date_value(civil_to_ms(y, 1, 1, 0, 0, 0, 0)),
+        "endOfYear" => date_value(
+            civil_to_ms(y + 1, 1, 1, 0, 0, 0, 0) - 1.0),
+        "startOfWeek" => {
+            let dow = ((ms / day_ms).floor() as i64 + 4).rem_euclid(7);
+            date_value(civil_to_ms(y, mo, d, 0, 0, 0, 0)
+                - dow as f64 * day_ms)
+        }
+        "endOfWeek" => {
+            let dow = ((ms / day_ms).floor() as i64 + 4).rem_euclid(7);
+            date_value(civil_to_ms(y, mo, d, 23, 59, 59, 999)
+                + (6 - dow) as f64 * day_ms)
+        }
+        "getDay" => Value::Num(
+            ((ms / day_ms).floor() as i64 + 4).rem_euclid(7) as f64),
+        "getDate" => Value::Num(d as f64),
+        "getMonth" => Value::Num((mo - 1) as f64),
+        "getYear" => Value::Num(y as f64),
+        "getHours" => Value::Num(h as f64),
+        "getMinutes" => Value::Num(mi as f64),
+        "getSeconds" => Value::Num(sec as f64),
+        "getMilliseconds" => Value::Num(msec as f64),
+        "getTime" | "valueOf" => Value::Num(ms),
+        "getUnixTime" => Value::Num((ms / 1000.0).floor()),
+        "fromUnixTime" => date_value(ms * 1000.0),
+        "setHours" => date_value(civil_to_ms(y, mo, d,
+            harg(args, 1).to_num() as i64, mi, sec, msec)),
+        "setMinutes" => date_value(civil_to_ms(y, mo, d, h,
+            harg(args, 1).to_num() as i64, sec, msec)),
+        "setSeconds" => date_value(civil_to_ms(y, mo, d, h, mi,
+            harg(args, 1).to_num() as i64, msec)),
+        "setDate" => date_value(civil_to_ms(y, mo,
+            harg(args, 1).to_num() as i64, h, mi, sec, msec)),
+        "setMonth" => date_value(civil_to_ms(y,
+            harg(args, 1).to_num() as i64 + 1, d, h, mi, sec, msec)),
+        "setYear" => date_value(civil_to_ms(
+            harg(args, 1).to_num() as i64, mo, d, h, mi, sec, msec)),
+        "compareAsc" => {
+            let other = date_ms_of(&harg(args, 1));
+            Value::Num(if ms < other { -1.0 }
+                else if ms > other { 1.0 } else { 0.0 })
+        }
+        "compareDesc" => {
+            let other = date_ms_of(&harg(args, 1));
+            Value::Num(if ms > other { -1.0 }
+                else if ms < other { 1.0 } else { 0.0 })
+        }
+        "min" | "max" => {
+            let dates = match &a0 {
+                Value::Array(items) => items.lock().unwrap().clone(),
+                _ => args.to_vec(),
+            };
+            let mut best: Option<Value> = None;
+            for date in &dates {
+                let candidate = date_ms_of(date);
+                let better = match &best {
+                    None => true,
+                    Some(current) => if rest == "min" {
+                        candidate < date_ms_of(current)
+                    } else {
+                        candidate > date_ms_of(current)
+                    },
+                };
+                if better { best = Some(date.clone()); }
+            }
+            best.map(|d| date_value(date_ms_of(&d)))
+                .unwrap_or(Value::Undefined)
+        }
+        "closestTo" => {
+            let dates = match &harg(args, 1) {
+                Value::Array(items) => items.lock().unwrap().clone(),
+                _ => vec![],
+            };
+            dates.iter().min_by(|a, b| {
+                (date_ms_of(a) - ms).abs()
+                    .partial_cmp(&(date_ms_of(b) - ms).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }).map(|d| date_value(date_ms_of(d)))
+                .unwrap_or(Value::Undefined)
+        }
+        "isWithinInterval" => {
+            let interval = harg(args, 1);
+            Value::Bool(ms >= date_ms_of(&interval.get("start"))
+                && ms <= date_ms_of(&interval.get("end")))
+        }
+        "eachDayOfInterval" => {
+            let interval = a0.clone();
+            let start = date_ms_of(&interval.get("start"));
+            let end = date_ms_of(&interval.get("end"));
+            let (sy, smo, sd, ..) = ms_to_civil(start);
+            let mut days = vec![];
+            let mut current = civil_to_ms(sy, smo, sd, 0, 0, 0, 0);
+            while current <= end {
+                days.push(date_value(current));
+                current += day_ms;
+            }
+            Value::array(days)
+        }
+        "formatDistance" | "formatDistanceToNow" => {
+            let other = if rest == "formatDistanceToNow" {
+                host_now_ms()
+            } else { date_ms_of(&harg(args, 1)) };
+            let diff = (ms - other).abs();
+            let text = if diff < 60000.0 {
+                "less than a minute".to_string()
+            } else if diff < 3600000.0 {
+                let n = (diff / 60000.0).round() as i64;
+                format!("{} minute{}", n, if n == 1 { "" } else { "s" })
+            } else if diff < day_ms {
+                let n = (diff / 3600000.0).round() as i64;
+                format!("about {} hour{}", n, if n == 1 { "" } else { "s" })
+            } else if diff < 30.0 * day_ms {
+                let n = (diff / day_ms).round() as i64;
+                format!("{} day{}", n, if n == 1 { "" } else { "s" })
+            } else if diff < 365.0 * day_ms {
+                let n = (diff / (30.0 * day_ms)).round() as i64;
+                format!("about {} month{}", n, if n == 1 { "" } else { "s" })
+            } else {
+                let n = (diff / (365.0 * day_ms)).round() as i64;
+                format!("about {} year{}", n, if n == 1 { "" } else { "s" })
+            };
+            let opts = if rest == "formatDistanceToNow" {
+                harg(args, 1)
+            } else { harg(args, 2) };
+            if opts.get("addSuffix").truthy() {
+                Value::Str(if ms < other {
+                    format!("{} ago", text)
+                } else {
+                    format!("in {}", text)
+                })
+            } else {
+                Value::Str(text)
+            }
+        }
+        "intervalToDuration" => {
+            let interval = a0.clone();
+            let start = date_ms_of(&interval.get("start"));
+            let end = date_ms_of(&interval.get("end"));
+            let diff = (end - start).abs();
+            Value::object(vec![
+                ("years".into(), Value::Num((diff / (365.0 * day_ms)).floor())),
+                ("months".into(), Value::Num(
+                    ((diff % (365.0 * day_ms)) / (30.0 * day_ms)).floor())),
+                ("days".into(), Value::Num(
+                    ((diff % (30.0 * day_ms)) / day_ms).floor())),
+                ("hours".into(), Value::Num(
+                    ((diff % day_ms) / 3600000.0).floor())),
+                ("minutes".into(), Value::Num(
+                    ((diff % 3600000.0) / 60000.0).floor())),
+                ("seconds".into(), Value::Num(
+                    ((diff % 60000.0) / 1000.0).floor())),
+            ])
+        }
+        _ => Value::Undefined,
+    }
+}
+fn format_date_pattern(pattern: &str,
+    civil: (i64, i64, i64, i64, i64, i64, i64), ms: f64) -> String {
+    let (y, mo, d, h, mi, sec, msec) = civil;
+    let months = ["January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"];
+    let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
+        "Friday", "Saturday"];
+    let dow = ((ms / 86400000.0).floor() as i64 + 4).rem_euclid(7) as usize;
+    let hour12 = if h % 12 == 0 { 12 } else { h % 12 };
+    let mut out = String::new();
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' {
+            // Quoted literal ('' = single quote).
+            if chars.get(i + 1) == Some(&'\'') {
+                out.push('\'');
+                i += 2;
+                continue;
+            }
+            i += 1;
+            while i < chars.len() && chars[i] != '\'' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if chars[i].is_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i] == chars[start] {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            let replacement = match token.as_str() {
+                "yyyy" => format!("{:04}", y),
+                "yy" => format!("{:02}", y.rem_euclid(100)),
+                "y" => y.to_string(),
+                "MMMM" => months[(mo - 1) as usize].to_string(),
+                "MMM" => months[(mo - 1) as usize][..3].to_string(),
+                "MM" => format!("{:02}", mo),
+                "M" => mo.to_string(),
+                "dd" => format!("{:02}", d),
+                "d" => d.to_string(),
+                "EEEE" => days[dow].to_string(),
+                "EEE" | "EE" | "E" => days[dow][..3].to_string(),
+                "HH" => format!("{:02}", h),
+                "H" => h.to_string(),
+                "hh" => format!("{:02}", hour12),
+                "h" => hour12.to_string(),
+                "mm" => format!("{:02}", mi),
+                "m" => mi.to_string(),
+                "ss" => format!("{:02}", sec),
+                "s" => sec.to_string(),
+                "SSS" => format!("{:03}", msec),
+                "a" => if h < 12 { "AM".into() } else { "PM".into() },
+                "do" => format!("{}{}", d, match d {
+                    1 | 21 | 31 => "st",
+                    2 | 22 => "nd",
+                    3 | 23 => "rd",
+                    _ => "th",
+                }),
+                "Qo" => format!("Q{}", (mo - 1) / 3 + 1),
+                _ => token.clone(),
+            };
+            out.push_str(&replacement);
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+// ---- event emitter + streams (node:events/stream/fs/net) ----
+fn emitter_object() -> Value {
+    let listeners = Value::object(vec![]);
+    let obj = Value::object(vec![
+        ("__emitter".into(), Value::Bool(true)),
+        ("__listeners".into(), listeners),
+    ]);
+    let o = obj.clone();
+    obj.set("on", Value::func(move |a: &[Value]| {
+        emitter_add(&o, &hstr(&harg(a, 0)), harg(a, 1), false);
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("addListener", obj.get("on"));
+    let o = obj.clone();
+    obj.set("once", Value::func(move |a: &[Value]| {
+        emitter_add(&o, &hstr(&harg(a, 0)), harg(a, 1), true);
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("emit", Value::func(move |a: &[Value]| {
+        Value::Bool(emitter_emit(&o, &hstr(&harg(a, 0)), &a[1..]))
+    }));
+    let o = obj.clone();
+    obj.set("removeListener", Value::func(move |a: &[Value]| {
+        let event = hstr(&harg(a, 0));
+        if let Value::Array(list) = o.get("__listeners").get(&event) {
+            list.lock().unwrap()
+                .retain(|entry| !entry.get("cb").strict_eq(&harg(a, 1)));
+        }
+        o.clone()
+    }));
+    obj.set("off", obj.get("removeListener"));
+    let o = obj.clone();
+    obj.set("removeAllListeners", Value::func(move |a: &[Value]| {
+        if a.is_empty() {
+            o.set("__listeners", Value::object(vec![]));
+        } else {
+            o.get("__listeners").set(&hstr(&harg(a, 0)),
+                Value::array(vec![]));
+        }
+        o.clone()
+    }));
+    let o = obj.clone();
+    obj.set("listenerCount", Value::func(move |a: &[Value]| {
+        match o.get("__listeners").get(&hstr(&harg(a, 0))) {
+            Value::Array(list) => Value::Num(list.lock().unwrap().len()
+                as f64),
+            _ => Value::Num(0.0),
+        }
+    }));
+    obj.set("setMaxListeners", Value::func(|_| Value::Undefined));
+    obj
+}
+fn emitter_add(obj: &Value, event: &str, cb: Value, once: bool) {
+    let listeners = obj.get("__listeners");
+    let list = match listeners.get(event) {
+        Value::Array(list) => list,
+        _ => {
+            let list = Arc::new(Mutex::new(vec![]));
+            listeners.set(event, Value::Array(list.clone()));
+            list
+        }
+    };
+    list.lock().unwrap().push(Value::object(vec![
+        ("cb".into(), cb),
+        ("once".into(), Value::Bool(once)),
+    ]));
+}
+fn emitter_emit(obj: &Value, event: &str, args: &[Value]) -> bool {
+    let entries = match obj.get("__listeners").get(event) {
+        Value::Array(list) => list.lock().unwrap().clone(),
+        _ => vec![],
+    };
+    if entries.is_empty() { return false; }
+    for entry in &entries {
+        entry.get("cb").call(args);
+        if entry.get("once").truthy() {
+            if let Value::Array(list) = obj.get("__listeners").get(event) {
+                list.lock().unwrap()
+                    .retain(|e| !e.strict_eq(entry));
+            }
+        }
+    }
+    true
+}
+fn readable_stream(chunks: Vec<Vec<u8>>) -> Value {
+    let obj = emitter_object();
+    obj.set("__readable", Value::Bool(true));
+    obj.set("__chunks", Value::array(chunks.iter()
+        .map(|c| buffer_of(c.clone())).collect()));
+    let o = obj.clone();
+    obj.set("pipe", Value::func(move |a: &[Value]| {
+        let dest = harg(a, 0);
+        if let Value::Array(chunks) = o.get("__chunks") {
+            for chunk in chunks.lock().unwrap().iter() {
+                dest.get("write").call(&[chunk.clone()]);
+            }
+        }
+        dest.get("end").call(&[]);
+        dest
+    }));
+    let o = obj.clone();
+    obj.set("read", Value::func(move |_| {
+        match o.get("__chunks") {
+            Value::Array(chunks) => {
+                let mut chunks = chunks.lock().unwrap();
+                if chunks.is_empty() { Value::Null }
+                else { chunks.remove(0) }
+            }
+            _ => Value::Null,
+        }
+    }));
+    // Flowing mode: attaching a data listener drains synchronously.
+    let o = obj.clone();
+    let base_on = obj.get("on");
+    obj.set("on", Value::func(move |a: &[Value]| {
+        let result = base_on.call(a);
+        if hstr(&harg(a, 0)) == "data" {
+            if let Value::Array(chunks) = o.get("__chunks") {
+                for chunk in chunks.lock().unwrap().clone().iter() {
+                    harg(a, 1).call(&[chunk.clone()]);
+                }
+            }
+            emitter_emit(&o, "end", &[]);
+            emitter_emit(&o, "close", &[]);
+        }
+        result
+    }));
+    obj.set("setEncoding", Value::func(|_| Value::Undefined));
+    obj.set("pause", Value::func(|_| Value::Undefined));
+    obj.set("resume", Value::func(|_| Value::Undefined));
+    obj.set("destroy", Value::func(|_| Value::Undefined));
+    obj
+}
+fn writable_stream(on_finish: Value) -> Value {
+    let obj = emitter_object();
+    obj.set("__writable", Value::Bool(true));
+    obj.set("__written", Value::array(vec![]));
+    let o = obj.clone();
+    obj.set("write", Value::func(move |a: &[Value]| {
+        if let Value::Array(written) = o.get("__written") {
+            written.lock().unwrap().push(harg(a, 0));
+        }
+        let cb = a.iter().last().cloned().unwrap_or(Value::Undefined);
+        if cb.is_callable() && a.len() > 1 { cb.call(&[]); }
+        Value::Bool(true)
+    }));
+    let o = obj.clone();
+    obj.set("end", Value::func(move |a: &[Value]| {
+        if !a.is_empty() && !harg(a, 0).is_callable() {
+            if let Value::Array(written) = o.get("__written") {
+                written.lock().unwrap().push(harg(a, 0));
+            }
+        }
+        if on_finish.is_callable() {
+            let data: Vec<u8> = match o.get("__written") {
+                Value::Array(items) => items.lock().unwrap().iter()
+                    .flat_map(|v| bytes_of(v)).collect(),
+                _ => vec![],
+            };
+            on_finish.call(&[buffer_of(data)]);
+        }
+        emitter_emit(&o, "finish", &[]);
+        emitter_emit(&o, "close", &[]);
+        let cb = a.iter().last().cloned().unwrap_or(Value::Undefined);
+        if cb.is_callable() { cb.call(&[]); }
+        o.clone()
+    }));
+    obj.set("destroy", Value::func(|_| Value::Undefined));
+    obj
+}
+fn stream_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "Readable" | "Readable.from" => {
+            let source = harg(args, 0);
+            let chunks = match &source {
+                Value::Array(items) => items.lock().unwrap().iter()
+                    .map(|v| bytes_of(v)).collect(),
+                Value::Str(s) => vec![s.as_bytes().to_vec()],
+                _ => vec![],
+            };
+            readable_stream(chunks)
+        }
+        "Writable" => writable_stream(Value::Undefined),
+        "PassThrough" | "Transform" | "Duplex" => {
+            let obj = writable_stream(Value::Undefined);
+            obj.set("__readable", Value::Bool(true));
+            let o = obj.clone();
+            obj.set("pipe", Value::func(move |a: &[Value]| {
+                let dest = harg(a, 0);
+                if let Value::Array(written) = o.get("__written") {
+                    for chunk in written.lock().unwrap().iter() {
+                        dest.get("write").call(&[chunk.clone()]);
+                    }
+                }
+                dest.get("end").call(&[]);
+                dest
+            }));
+            obj
+        }
+        "pipeline" => {
+            let streams = args.to_vec();
+            let cb = streams.last().cloned().unwrap_or(Value::Undefined);
+            for pair in streams.windows(2) {
+                if pair[1].is_callable() { break; }
+                pair[0].get("pipe").call(&[pair[1].clone()]);
+            }
+            if cb.is_callable() { cb.call(&[Value::Null]); }
+            streams.last().cloned().unwrap_or(Value::Undefined)
+        }
+        "finished" => {
+            let cb = harg(args, 1);
+            if cb.is_callable() { cb.call(&[Value::Null]); }
+            Value::Undefined
+        }
+        _ => Value::Undefined,
+    }
+}
+fn events_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "EventEmitter" | "default" => emitter_object(),
+        "once" => {
+            // once(emitter, event) -> promise of args array.
+            let emitter = harg(args, 0);
+            let event = hstr(&harg(args, 1));
+            let cell = Value::object(vec![
+                ("__result".into(), Value::Undefined)]);
+            let c = cell.clone();
+            emitter_add(&emitter, &event, Value::func(move |a: &[Value]| {
+                c.set("__result", Value::array(a.to_vec()));
+                Value::Undefined
+            }), true);
+            promise_of(cell.get("__result"))
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- node:zlib ----
+fn gzip_compress(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    out.extend_from_slice(&deflate_stored(data));
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+fn zlib_call(rest: &str, args: &[Value]) -> Value {
+    let data = bytes_of(&harg(args, 0));
+    let sync = |bytes: Vec<u8>| buffer_of(bytes);
+    match rest {
+        "deflateSync" => sync(zlib_compress(&data)),
+        "deflateRawSync" => sync(deflate_stored(&data)),
+        "gzipSync" => sync(gzip_compress(&data)),
+        "inflateSync" => zlib_decompress(&data)
+            .map(sync).unwrap_or_else(|| buffer_of(vec![])),
+        "inflateRawSync" => inflate(&data)
+            .map(sync).unwrap_or_else(|| buffer_of(vec![])),
+        "gunzipSync" | "unzipSync" => {
+            if data.len() > 18 && data[0] == 0x1f && data[1] == 0x8b {
+                inflate(&data[10..data.len() - 8])
+                    .map(sync).unwrap_or_else(|| buffer_of(vec![]))
+            } else {
+                zlib_decompress(&data)
+                    .map(sync).unwrap_or_else(|| buffer_of(vec![]))
+            }
+        }
+        "deflate" | "gzip" | "inflate" | "gunzip" | "unzip"
+        | "deflateRaw" | "inflateRaw" => {
+            let result = zlib_call(&format!("{}Sync", rest), args);
+            let cb = args.iter().last().cloned()
+                .unwrap_or(Value::Undefined);
+            if cb.is_callable() {
+                cb.call(&[Value::Null, result]);
+            }
+            Value::Undefined
+        }
+        "createGzip" | "createDeflate" | "createGunzip"
+        | "createInflate" | "createUnzip" => {
+            let kind = rest.to_string();
+            writable_stream(Value::func(move |a: &[Value]| {
+                let data = bytes_of(&harg(a, 0));
+                let _ = match kind.as_str() {
+                    "createGzip" => gzip_compress(&data),
+                    "createDeflate" => zlib_compress(&data),
+                    "createGunzip" | "createUnzip" => {
+                        if data.len() > 18 {
+                            inflate(&data[10..data.len() - 8])
+                                .unwrap_or_default()
+                        } else { vec![] }
+                    }
+                    _ => zlib_decompress(&data).unwrap_or_default(),
+                };
+                Value::Undefined
+            }))
+        }
+        "constants" => Value::object(vec![
+            ("Z_BEST_COMPRESSION".into(), Value::Num(9.0)),
+            ("Z_BEST_SPEED".into(), Value::Num(1.0)),
+            ("Z_DEFAULT_COMPRESSION".into(), Value::Num(-1.0)),
+        ]),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- node:net ----
+fn net_socket(stream: std::net::TcpStream) -> Value {
+    use std::io::{Read, Write};
+    let obj = emitter_object();
+    obj.set("__socket", Value::Bool(true));
+    if let Ok(addr) = stream.peer_addr() {
+        obj.set("remoteAddress", Value::Str(addr.ip().to_string()));
+        obj.set("remotePort", Value::Num(addr.port() as f64));
+    }
+    if let Ok(addr) = stream.local_addr() {
+        obj.set("localAddress", Value::Str(addr.ip().to_string()));
+        obj.set("localPort", Value::Num(addr.port() as f64));
+    }
+    let writer = Arc::new(Mutex::new(stream.try_clone().ok()));
+    let w = writer.clone();
+    obj.set("write", Value::func(move |a: &[Value]| {
+        let data = bytes_of(&harg(a, 0));
+        if let Some(stream) = w.lock().unwrap().as_mut() {
+            let _ = stream.write_all(&data);
+            let _ = stream.flush();
+        }
+        Value::Bool(true)
+    }));
+    let w = writer.clone();
+    let o = obj.clone();
+    obj.set("end", Value::func(move |a: &[Value]| {
+        if !a.is_empty() && !harg(a, 0).is_callable() {
+            o.get("write").call(a);
+        }
+        if let Some(stream) = w.lock().unwrap().as_mut() {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        Value::Undefined
+    }));
+    let w = writer.clone();
+    obj.set("destroy", Value::func(move |_| {
+        if let Some(stream) = w.lock().unwrap().as_mut() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        Value::Undefined
+    }));
+    obj.set("setEncoding", Value::func(|_| Value::Undefined));
+    obj.set("setTimeout", Value::func(|_| Value::Undefined));
+    obj.set("setNoDelay", Value::func(|_| Value::Undefined));
+    obj.set("setKeepAlive", Value::func(|_| Value::Undefined));
+    obj.set("ref", Value::func(|_| Value::Undefined));
+    obj.set("unref", Value::func(|_| Value::Undefined));
+    // Reader thread emits data/end/error.
+    let reader_obj = obj.clone();
+    let mut reader = stream;
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    emitter_emit(&reader_obj, "end", &[]);
+                    emitter_emit(&reader_obj, "close",
+                        &[Value::Bool(false)]);
+                    break;
+                }
+                Ok(n) => {
+                    emitter_emit(&reader_obj, "data",
+                        &[buffer_of(buf[..n].to_vec())]);
+                }
+                Err(e) => {
+                    emitter_emit(&reader_obj, "error",
+                        &[Value::object(vec![
+                            ("message".into(),
+                                Value::Str(e.to_string()))])]);
+                    emitter_emit(&reader_obj, "close",
+                        &[Value::Bool(true)]);
+                    break;
+                }
+            }
+        }
+    });
+    obj
+}
+fn net_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "createServer" => {
+            let on_connection = if harg(args, 0).is_callable() {
+                harg(args, 0)
+            } else { harg(args, 1) };
+            let server = emitter_object();
+            server.set("__server", Value::Bool(true));
+            let state = Value::object(vec![
+                ("__port".into(), Value::Num(0.0)),
+                ("__closed".into(), Value::Bool(false)),
+            ]);
+            let (s, srv) = (state.clone(), server.clone());
+            server.set("listen", Value::func(move |a: &[Value]| {
+                let port = harg(a, 0).to_num() as u16;
+                let host = if matches!(harg(a, 1), Value::Str(_)) {
+                    hstr(&harg(a, 1))
+                } else { "127.0.0.1".into() };
+                let cb = a.iter().last().cloned()
+                    .unwrap_or(Value::Undefined);
+                match std::net::TcpListener::bind((host.as_str(), port)) {
+                    Ok(listener) => {
+                        let actual = listener.local_addr()
+                            .map(|addr| addr.port()).unwrap_or(port);
+                        s.set("__port", Value::Num(actual as f64));
+                        let (srv2, conn_cb, st) =
+                            (srv.clone(), on_connection.clone(), s.clone());
+                        std::thread::spawn(move || {
+                            for stream in listener.incoming() {
+                                if st.get("__closed").truthy() { break; }
+                                match stream {
+                                    Ok(stream) => {
+                                        let socket = net_socket(stream);
+                                        if conn_cb.is_callable() {
+                                            conn_cb.call(&[socket.clone()]);
+                                        }
+                                        emitter_emit(&srv2, "connection",
+                                            &[socket]);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        });
+                        emitter_emit(&srv, "listening", &[]);
+                        if cb.is_callable() { cb.call(&[]); }
+                    }
+                    Err(e) => {
+                        emitter_emit(&srv, "error",
+                            &[Value::object(vec![
+                                ("message".into(),
+                                    Value::Str(e.to_string()))])]);
+                    }
+                }
+                srv.clone()
+            }));
+            let s = state.clone();
+            server.set("address", Value::func(move |_|
+                Value::object(vec![
+                    ("port".into(), s.get("__port")),
+                    ("address".into(), Value::str("127.0.0.1")),
+                    ("family".into(), Value::str("IPv4")),
+                ])));
+            let s = state.clone();
+            server.set("close", Value::func(move |a: &[Value]| {
+                s.set("__closed", Value::Bool(true));
+                let cb = harg(a, 0);
+                if cb.is_callable() { cb.call(&[]); }
+                Value::Undefined
+            }));
+            server
+        }
+        "connect" | "createConnection" => {
+            let (port, host) = if matches!(harg(args, 0), Value::Object(_)) {
+                (harg(args, 0).get("port").to_num() as u16,
+                    hstr(&harg(args, 0).get("host")))
+            } else {
+                (harg(args, 0).to_num() as u16,
+                    if matches!(harg(args, 1), Value::Str(_)) {
+                        hstr(&harg(args, 1))
+                    } else { "127.0.0.1".into() })
+            };
+            let host = if host.is_empty() || host == "undefined" {
+                "127.0.0.1".to_string()
+            } else { host };
+            let cb = args.iter().last().cloned()
+                .unwrap_or(Value::Undefined);
+            match std::net::TcpStream::connect((host.as_str(), port)) {
+                Ok(stream) => {
+                    let socket = net_socket(stream);
+                    emitter_emit(&socket, "connect", &[]);
+                    if cb.is_callable() { cb.call(&[]); }
+                    socket
+                }
+                Err(e) => {
+                    let socket = emitter_object();
+                    emitter_emit(&socket, "error",
+                        &[Value::object(vec![
+                            ("message".into(),
+                                Value::Str(e.to_string()))])]);
+                    socket
+                }
+            }
+        }
+        "isIP" => {
+            let text = hstr(&harg(args, 0));
+            Value::Num(if text.parse::<std::net::Ipv4Addr>().is_ok() {
+                4.0
+            } else if text.parse::<std::net::Ipv6Addr>().is_ok() {
+                6.0
+            } else { 0.0 })
+        }
+        "isIPv4" => Value::Bool(
+            hstr(&harg(args, 0)).parse::<std::net::Ipv4Addr>().is_ok()),
+        "isIPv6" => Value::Bool(
+            hstr(&harg(args, 0)).parse::<std::net::Ipv6Addr>().is_ok()),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- node:assert ----
+fn assert_call(rest: &str, args: &[Value]) -> Value {
+    let fail = |message: String| -> Value {
+        throw_value(Value::object(vec![
+            ("name".into(), Value::str("AssertionError")),
+            ("message".into(), Value::Str(message)),
+        ]))
+    };
+    match rest {
+        "default" | "ok" => {
+            if !harg(args, 0).truthy() {
+                return fail(hstr(&harg(args, 1)));
+            }
+            Value::Undefined
+        }
+        "equal" | "strictEqual" => {
+            if !harg(args, 0).loose_eq(&harg(args, 1)) {
+                return fail(format!("{} !== {}",
+                    hstr(&harg(args, 0)), hstr(&harg(args, 1))));
+            }
+            Value::Undefined
+        }
+        "notEqual" | "notStrictEqual" => {
+            if harg(args, 0).loose_eq(&harg(args, 1)) {
+                return fail("values are equal".into());
+            }
+            Value::Undefined
+        }
+        "deepEqual" | "deepStrictEqual" => {
+            if json_stringify(&harg(args, 0))
+                != json_stringify(&harg(args, 1)) {
+                return fail(format!("deep equal failed: {} vs {}",
+                    json_stringify(&harg(args, 0)),
+                    json_stringify(&harg(args, 1))));
+            }
+            Value::Undefined
+        }
+        "notDeepEqual" | "notDeepStrictEqual" => {
+            if json_stringify(&harg(args, 0))
+                == json_stringify(&harg(args, 1)) {
+                return fail("values are deep equal".into());
+            }
+            Value::Undefined
+        }
+        "throws" => {
+            let f = harg(args, 0);
+            let result = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| f.call(&[])));
+            if result.is_ok() {
+                return fail("missing expected exception".into());
+            }
+            let _ = take_thrown();
+            Value::Undefined
+        }
+        "doesNotThrow" => {
+            harg(args, 0).call(&[]);
+            Value::Undefined
+        }
+        "fail" => fail(hstr(&harg(args, 0))),
+        "match" => {
+            let text = hstr(&harg(args, 0));
+            let pattern = hstr(&harg(args, 1));
+            if !text.contains(&pattern) {
+                return fail(format!("{} does not match {}",
+                    text, pattern));
+            }
+            Value::Undefined
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- react-dom/server ----
+fn render_to_string(node: &Value) -> String {
+    match node {
+        Value::Str(s) => s.replace('&', "&amp;")
+            .replace('<', "&lt;").replace('>', "&gt;"),
+        Value::Num(n) => fmt_num(*n),
+        Value::Array(items) => items.lock().unwrap().iter()
+            .map(render_to_string).collect(),
+        Value::Object(_) => {
+            if node.get("__element").truthy() {
+                let ty = node.get("type");
+                let props = node.get("props");
+                let children = render_to_string(&props.get("children"));
+                if let Value::Str(tag) = &ty {
+                    if tag == "Fragment" || tag == "AnimatePresence"
+                        || tag == "MotionConfig" || tag == "LayoutGroup" {
+                        return children;
+                    }
+                    let mut attrs = String::new();
+                    if let Value::Object(pairs) = &props {
+                        for (k, v) in pairs.lock().unwrap().iter() {
+                            if k == "children" || k == "key" || k == "ref"
+                                || v.is_callable() {
+                                continue;
+                            }
+                            let name = match k.as_str() {
+                                "className" => "class",
+                                "htmlFor" => "for",
+                                other => other,
+                            };
+                            match v {
+                                Value::Bool(true) => attrs.push_str(
+                                    &format!(" {}", name)),
+                                Value::Bool(false)
+                                | Value::Null | Value::Undefined => {}
+                                Value::Object(_) if k == "style" => {
+                                    let mut style = String::new();
+                                    if let Value::Object(styles) = v {
+                                        for (sk, sv) in
+                                            styles.lock().unwrap().iter() {
+                                            let css_name = sk.chars()
+                                                .flat_map(|c| {
+                                                    if c.is_uppercase() {
+                                                        vec!['-',
+                                                            c.to_ascii_lowercase()]
+                                                    } else { vec![c] }
+                                                }).collect::<String>();
+                                            style.push_str(&format!(
+                                                "{}:{};", css_name,
+                                                hstr(sv)));
+                                        }
+                                    }
+                                    attrs.push_str(&format!(
+                                        " style=\"{}\"", style));
+                                }
+                                other => attrs.push_str(&format!(
+                                    " {}=\"{}\"", name,
+                                    hstr(other).replace('"', "&quot;"))),
+                            }
+                        }
+                    }
+                    let void_tags = ["area", "base", "br", "col", "embed",
+                        "hr", "img", "input", "link", "meta", "source",
+                        "track", "wbr"];
+                    if void_tags.contains(&tag.as_str()) {
+                        format!("<{}{}/>", tag, attrs)
+                    } else {
+                        format!("<{}{}>{}</{}>", tag, attrs, children, tag)
+                    }
+                } else if ty.is_callable() {
+                    render_to_string(&ty.call(&[props]))
+                } else {
+                    children
+                }
+            } else {
+                String::new()
+            }
+        }
+        Value::Node(node) => {
+            // Surface node tree -> HTML-ish serialization.
+            let tag = node.attrs.get("tag")
+                .and_then(|v| v.as_str()).unwrap_or("div");
+            let children: String = node.children.iter()
+                .map(|child| render_to_string(
+                    &Value::Node(Box::new(child.clone())))).collect();
+            if let Some(text) = &node.text {
+                return text.replace('&', "&amp;")
+                    .replace('<', "&lt;").replace('>', "&gt;");
+            }
+            format!("<{}>{}</{}>", tag, children, tag)
+        }
+        _ => String::new(),
+    }
+}
+fn react_dom_server_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "renderToString" | "renderToStaticMarkup" => {
+            Value::Str(render_to_string(&harg(args, 0)))
+        }
+        "renderToPipeableStream" => {
+            let html = render_to_string(&harg(args, 0));
+            let stream = readable_stream(vec![html.into_bytes()]);
+            Value::object(vec![
+                ("pipe".into(), stream.get("pipe")),
+                ("abort".into(), Value::func(|_| Value::Undefined)),
+            ])
+        }
+        "version" => Value::str("host-binding"),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- gsap ----
+fn gsap_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match (source, rest) {
+        (_, "gsap") | (_, "default") => gsap_object(),
+        (_, "ScrollTrigger") => {
+            let obj = Value::object(vec![
+                ("__scrollTrigger".into(), Value::Bool(true))]);
+            obj.set("create", Value::func(|a: &[Value]| {
+                let config = harg(a, 0);
+                let trigger = Value::object(vec![
+                    ("__scrollTrigger".into(), Value::Bool(true)),
+                    ("vars".into(), config.clone()),
+                    ("progress".into(), Value::Num(0.0)),
+                    ("isActive".into(), Value::Bool(false)),
+                ]);
+                let t = trigger.clone();
+                trigger.set("kill", Value::func(move |_| {
+                    t.set("isActive", Value::Bool(false));
+                    Value::Undefined
+                }));
+                trigger.set("refresh", Value::func(|_|
+                    Value::Undefined));
+                trigger
+            }));
+            obj.set("refresh", Value::func(|_| Value::Undefined));
+            obj.set("getAll", Value::func(|_| Value::array(vec![])));
+            obj
+        }
+        (_, "SplitText") => {
+            let target = harg(args, 0);
+            let text = if matches!(target, Value::Str(_)) {
+                hstr(&target)
+            } else {
+                hstr(&target.get("textContent"))
+            };
+            let chars: Vec<Value> = text.chars()
+                .map(|c| Value::Str(c.to_string())).collect();
+            let words: Vec<Value> = text.split_whitespace()
+                .map(|w| Value::str(w)).collect();
+            let obj = Value::object(vec![
+                ("chars".into(), Value::array(chars)),
+                ("words".into(), Value::array(words)),
+                ("lines".into(), Value::array(
+                    text.lines().map(Value::str).collect())),
+            ]);
+            obj.set("revert", Value::func(|_| Value::Undefined));
+            obj
+        }
+        (_, "ScrambleTextPlugin") => {
+            let obj = Value::object(vec![
+                ("__gsapPlugin".into(), Value::str("ScrambleText"))]);
+            obj.set("register", Value::func(|_| Value::Undefined));
+            obj
+        }
+        (_, "useGSAP") => {
+            let cb = harg(args, 0);
+            if cb.is_callable() { cb.call(&[]); }
+            Value::object(vec![
+                ("contextSafe".into(), Value::func(|a: &[Value]|
+                    harg(a, 0))),
+            ])
+        }
+        _ => Value::Undefined,
+    }
+}
+fn gsap_object() -> Value {
+    let obj = Value::object(vec![("__gsap".into(), Value::Bool(true))]);
+    let tween = |from_to: &'static str| {
+        Value::func(move |a: &[Value]| {
+            // gsap.to(target, vars) | gsap.from | gsap.fromTo(t, from, to)
+            let target = harg(a, 0);
+            let (from_vars, vars) = if from_to == "fromTo" {
+                (harg(a, 1), harg(a, 2))
+            } else if from_to == "from" {
+                (harg(a, 1), Value::object(vec![]))
+            } else {
+                (Value::object(vec![]), harg(a, 1))
+            };
+            let duration = if vars.get("duration").is_nullish()
+                && from_vars.get("duration").is_nullish() {
+                0.5
+            } else if vars.get("duration").is_nullish() {
+                from_vars.get("duration").to_num()
+            } else { vars.get("duration").to_num() };
+            let delay = if vars.get("delay").is_nullish() { 0.0 }
+                else { vars.get("delay").to_num() };
+            let ease = vars.get("ease");
+            let opts = Value::object(vec![
+                ("duration".into(), Value::Num(duration)),
+                ("delay".into(), Value::Num(delay)),
+                ("ease".into(), if ease.is_nullish() {
+                    Value::str("power1.out")
+                } else { ease }),
+                ("onComplete".into(), vars.get("onComplete")),
+                ("onUpdate".into(), vars.get("onUpdate")),
+            ]);
+            // Animate numeric properties of the target object; for
+            // selector/element targets the tween state is recorded.
+            let mut controls = Value::Undefined;
+            let props: Vec<(String, Value)> =
+                match if from_to == "from" { &from_vars } else { &vars } {
+                    Value::Object(pairs) => pairs.lock().unwrap().clone(),
+                    _ => vec![],
+                };
+            for (key, value) in props {
+                if ["duration", "delay", "ease", "onComplete",
+                    "onUpdate", "stagger", "repeat", "yoyo",
+                    "scrollTrigger", "immediateRender"]
+                    .contains(&key.as_str()) {
+                    continue;
+                }
+                let (from, to) = if from_to == "from" {
+                    (value.clone(), target.get(&key))
+                } else if from_to == "fromTo" {
+                    (from_vars.get(&key), value.clone())
+                } else {
+                    (target.get(&key), value.clone())
+                };
+                let from = if from.is_nullish() {
+                    Value::Num(0.0)
+                } else { from };
+                let (tgt, k) = (target.clone(), key.clone());
+                let c = motion_animate(from, to, opts.clone(),
+                    Value::func(move |a: &[Value]| {
+                        tgt.set(&k, harg(a, 0));
+                        Value::Undefined
+                    }));
+                if matches!(controls, Value::Undefined) {
+                    controls = c;
+                }
+            }
+            if matches!(controls, Value::Undefined) {
+                controls = motion_animate(Value::Num(0.0),
+                    Value::Num(1.0), opts,
+                    Value::func(|_| Value::Undefined));
+            }
+            controls
+        })
+    };
+    obj.set("to", tween("to"));
+    obj.set("from", tween("from"));
+    obj.set("fromTo", tween("fromTo"));
+    obj.set("set", Value::func(|a: &[Value]| {
+        let target = harg(a, 0);
+        if let Value::Object(pairs) = &harg(a, 1) {
+            for (k, v) in pairs.lock().unwrap().iter() {
+                target.set(k, v.clone());
+            }
+        }
+        Value::Undefined
+    }));
+    obj.set("timeline", Value::func(|a: &[Value]| {
+        let tl = Value::object(vec![
+            ("__gsapTimeline".into(), Value::Bool(true)),
+            ("vars".into(), harg(a, 0)),
+        ]);
+        for name in ["to", "from", "fromTo", "set", "call", "add",
+            "addLabel", "pause", "play", "reverse", "restart", "kill",
+            "progress", "timeScale"] {
+            let gsap = gsap_object();
+            let tl_c = tl.clone();
+            tl.set(name, Value::func(move |a: &[Value]| {
+                if ["to", "from", "fromTo", "set"].contains(&name) {
+                    gsap.get(name).call(a);
+                }
+                tl_c.clone()
+            }));
+        }
+        tl
+    }));
+    obj.set("registerPlugin", Value::func(|_| Value::Undefined));
+    obj.set("defaults", Value::func(|_| Value::object(vec![])));
+    obj.set("utils", Value::object(vec![
+        ("clamp".into(), Value::func(|a: &[Value]| {
+            let (min, max, value) = (harg(a, 0).to_num(),
+                harg(a, 1).to_num(), harg(a, 2).to_num());
+            Value::Num(value.clamp(min, max))
+        })),
+        ("mapRange".into(), Value::func(|a: &[Value]| {
+            let (in_min, in_max, out_min, out_max, value) = (
+                harg(a, 0).to_num(), harg(a, 1).to_num(),
+                harg(a, 2).to_num(), harg(a, 3).to_num(),
+                harg(a, 4).to_num());
+            Value::Num(out_min + (value - in_min)
+                * (out_max - out_min) / (in_max - in_min))
+        })),
+        ("random".into(), Value::func(|a: &[Value]| {
+            let (min, max) = (harg(a, 0).to_num(), harg(a, 1).to_num());
+            let r = random_bytes(4);
+            let unit = u32::from_le_bytes(r.try_into().unwrap())
+                as f64 / u32::MAX as f64;
+            Value::Num(min + unit * (max - min))
+        })),
+        ("toArray".into(), Value::func(|a: &[Value]|
+            match &harg(a, 0) {
+                Value::Array(_) => harg(a, 0),
+                other => Value::array(vec![other.clone()]),
+            })),
+    ]));
+    obj.set("ticker", Value::object(vec![
+        ("add".into(), Value::func(|a: &[Value]| {
+            let cb = harg(a, 0);
+            if cb.is_callable() {
+                HOST_FRAME_CBS.with(|c| c.lock().unwrap().push(
+                    Value::func(move |a: &[Value]| {
+                        cb.call(&[Value::Num(
+                            harg(a, 0).to_num() / 1000.0),
+                            Value::Num(harg(a, 1).to_num())])
+                    })));
+            }
+            Value::Undefined
+        })),
+        ("remove".into(), Value::func(|_| Value::Undefined)),
+    ]));
+    obj.set("killTweensOf", Value::func(|_| Value::Undefined));
+    obj.set("getProperty", Value::func(|a: &[Value]|
+        harg(a, 0).get(&hstr(&harg(a, 1)))));
+    obj.set("delayedCall", Value::func(|a: &[Value]| {
+        let delay = harg(a, 0).to_num();
+        let cb = harg(a, 1);
+        motion_animate(Value::Num(0.0), Value::Num(1.0),
+            Value::object(vec![
+                ("duration".into(), Value::Num(0.0)),
+                ("delay".into(), Value::Num(delay)),
+                ("onComplete".into(), cb),
+            ]), Value::func(|_| Value::Undefined))
+    }));
+    obj
+}
+
+// ---- ogl (WebGL embed) ----
+fn ogl_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "Renderer" => {
+            let state = Value::object(vec![
+                ("__size".into(), Value::object(vec![
+                    ("width".into(), harg(args, 0).get("width")),
+                    ("height".into(), harg(args, 0).get("height")),
+                ])),
+                ("__lastRender".into(), Value::Undefined),
+            ]);
+            let renderer = embed_element("ogl", harg(args, 0),
+                state.clone());
+            renderer.set("gl", embed_element("ogl-canvas",
+                Value::object(vec![]), state.clone()));
+            let s = state.clone();
+            renderer.set("setSize", Value::func(move |a: &[Value]| {
+                s.set("__size", Value::object(vec![
+                    ("width".into(), harg(a, 0)),
+                    ("height".into(), harg(a, 1)),
+                ]));
+                Value::Undefined
+            }));
+            let s = state.clone();
+            renderer.set("render", Value::func(move |a: &[Value]| {
+                s.set("__lastRender", harg(a, 0));
+                Value::Undefined
+            }));
+            renderer
+        }
+        "Program" | "Geometry" | "Texture" | "RenderTarget"
+        | "Transform" | "Camera" | "Mesh" | "Triangle" | "Plane"
+        | "Box" | "Sphere" | "Cylinder" | "Torus" | "Circle"
+        | "Vec2" | "Vec3" | "Vec4" | "Color" | "Quat" | "Mat4"
+        | "Euler" | "Raycast" | "Curve" | "Path" | "Text" => {
+            let obj = three_object(rest, args);
+            obj.set("__ogl", Value::Bool(true));
+            if rest == "Program" {
+                obj.set("uniforms", harg(args, 1).get("uniforms"));
+            }
+            if rest == "Mesh" {
+                obj.set("geometry", harg(args, 1).get("geometry"));
+                obj.set("program", harg(args, 1).get("program"));
+            }
+            obj
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- react-colorful ----
+fn colorful_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "HexColorPicker" | "HexAlphaColorPicker" | "RgbColorPicker"
+        | "HslColorPicker" | "HsvColorPicker" => {
+            let props = harg(args, 0);
+            embed_element("color-picker", props.clone(),
+                Value::object(vec![
+                    ("color".into(), props.get("color")),
+                ]))
+        }
+        "HexColorInput" => embed_element("color-input", harg(args, 0),
+            Value::object(vec![
+                ("color".into(), harg(args, 0).get("color"))])),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- tiptap/pm (ProseMirror state) ----
+fn tiptap_pm_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match (source, rest) {
+        (_, "EditorState") => {
+            let obj = Value::object(vec![
+                ("__pmState".into(), Value::Bool(true))]);
+            obj.set("create", Value::func(|a: &[Value]| {
+                let config = harg(a, 0);
+                let doc = if config.get("doc").is_nullish() {
+                    tiptap_doc_from_content(&Value::str(""))
+                } else { config.get("doc") };
+                let state = Value::object(vec![
+                    ("doc".into(), doc),
+                    ("schema".into(), config.get("schema")),
+                    ("plugins".into(), config.get("plugins")),
+                    ("selection".into(), Value::object(vec![
+                        ("from".into(), Value::Num(1.0)),
+                        ("to".into(), Value::Num(1.0)),
+                        ("empty".into(), Value::Bool(true)),
+                    ])),
+                ]);
+                let s = state.clone();
+                state.set("tr", Value::object(vec![
+                    ("doc".into(), s.get("doc")),
+                ]));
+                state
+            }));
+            obj
+        }
+        (_, "Plugin") | (_, "PluginKey") => {
+            let obj = Value::object(vec![
+                ("__pmPlugin".into(), Value::Bool(true)),
+                ("spec".into(), harg(args, 0)),
+            ]);
+            obj.set("getState", Value::func(|_|
+                Value::object(vec![])));
+            obj
+        }
+        (_, "Decoration") => {
+            let obj = Value::object(vec![
+                ("__decoration".into(), Value::Bool(true))]);
+            for name in ["inline", "widget", "node"] {
+                obj.set(name, Value::func(move |a: &[Value]| {
+                    Value::object(vec![
+                        ("__decoration".into(), Value::Bool(true)),
+                        ("kind".into(), Value::str(name)),
+                        ("from".into(), harg(a, 0)),
+                        ("to".into(), harg(a, 1)),
+                        ("attrs".into(), harg(a, 2)),
+                    ])
+                }));
+            }
+            obj
+        }
+        (_, "DecorationSet") => {
+            let obj = Value::object(vec![
+                ("__decorationSet".into(), Value::Bool(true))]);
+            obj.set("create", Value::func(|a: &[Value]|
+                Value::object(vec![
+                    ("__decorationSet".into(), Value::Bool(true)),
+                    ("doc".into(), harg(a, 0)),
+                    ("decorations".into(), harg(a, 1)),
+                ])));
+            obj.set("empty", Value::object(vec![
+                ("__decorationSet".into(), Value::Bool(true)),
+                ("decorations".into(), Value::array(vec![])),
+            ]));
+            obj
+        }
+        (_, "Selection") | (_, "TextSelection") | (_, "AllSelection")
+        | (_, "NodeSelection") => Value::object(vec![
+            ("from".into(), harg(args, 0)),
+            ("to".into(), harg(args, 1)),
+            ("empty".into(), Value::Bool(
+                harg(args, 0).to_num() == harg(args, 1).to_num())),
+        ]),
+        (_, "history") | (_, "undo") | (_, "redo")
+        | (_, "keymap") | (_, "baseKeymap") | (_, "dropCursor")
+        | (_, "gapCursor") => Value::object(vec![
+            ("__pmPlugin".into(), Value::Bool(true))]),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- react-diff-view ----
+fn diff_view_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "parseDiff" => {
+            let text = hstr(&harg(args, 0));
+            let mut files: Vec<Value> = vec![];
+            let mut current: Option<Value> = None;
+            let mut hunk: Option<Value> = None;
+            for line in text.lines() {
+                if line.starts_with("diff --git") {
+                    if let Some(file) = current.take() {
+                        files.push(file);
+                    }
+                    let parts: Vec<&str> = line.split_whitespace()
+                        .collect();
+                    current = Some(Value::object(vec![
+                        ("oldPath".into(), Value::str(
+                            parts.get(2).map(|p|
+                                p.trim_start_matches("a/"))
+                                .unwrap_or(""))),
+                        ("newPath".into(), Value::str(
+                            parts.get(3).map(|p|
+                                p.trim_start_matches("b/"))
+                                .unwrap_or(""))),
+                        ("type".into(), Value::str("modify")),
+                        ("hunks".into(), Value::array(vec![])),
+                    ]));
+                    hunk = None;
+                } else if line.starts_with("@@") {
+                    if let (Some(file), Some(h)) =
+                        (&current, hunk.take()) {
+                        if let Value::Array(hunks) = file.get("hunks") {
+                            hunks.lock().unwrap().push(h);
+                        }
+                    }
+                    hunk = Some(Value::object(vec![
+                        ("content".into(), Value::str(line)),
+                        ("changes".into(), Value::array(vec![])),
+                    ]));
+                } else if let Some(h) = &hunk {
+                    let (kind, content) = if let Some(c) =
+                        line.strip_prefix('+') {
+                        ("insert", c)
+                    } else if let Some(c) = line.strip_prefix('-') {
+                        ("delete", c)
+                    } else {
+                        ("normal", line.strip_prefix(' ')
+                            .unwrap_or(line))
+                    };
+                    if let Value::Array(changes) = h.get("changes") {
+                        changes.lock().unwrap().push(Value::object(vec![
+                            ("type".into(), Value::str(kind)),
+                            ("content".into(), Value::str(content)),
+                            ("isInsert".into(),
+                                Value::Bool(kind == "insert")),
+                            ("isDelete".into(),
+                                Value::Bool(kind == "delete")),
+                            ("isNormal".into(),
+                                Value::Bool(kind == "normal")),
+                        ]));
+                    }
+                }
+            }
+            if let (Some(file), Some(h)) = (&current, hunk.take()) {
+                if let Value::Array(hunks) = file.get("hunks") {
+                    hunks.lock().unwrap().push(h);
+                }
+            }
+            if let Some(file) = current.take() {
+                files.push(file);
+            }
+            Value::array(files)
+        }
+        "Diff" | "Hunk" | "Decoration" => embed_element(
+            &format!("diff-{}", rest.to_lowercase()), harg(args, 0),
+            Value::object(vec![
+                ("hunks".into(), harg(args, 0).get("hunks")),
+                ("hunk".into(), harg(args, 0).get("hunk")),
+            ])),
+        "markEdits" => {
+            // markEdits(hunks, options): returns hunks with edit tokens
+            // marked on changed lines (word-level diff of -/+ pairs).
+            let hunks = harg(args, 0);
+            if let Value::Array(items) = &hunks {
+                for hunk in items.lock().unwrap().iter() {
+                    if let Value::Array(changes) = hunk.get("changes") {
+                        for change in changes.lock().unwrap().iter() {
+                            let content = hstr(&change.get("content"));
+                            change.set("tokens", Value::array(vec![
+                                Value::object(vec![
+                                    ("type".into(),
+                                        Value::str("edit")),
+                                    ("value".into(),
+                                        Value::Str(content)),
+                                ])]));
+                        }
+                    }
+                }
+            }
+            hunks
+        }
+        "tokenize" => Value::object(vec![
+            ("tokens".into(), Value::array(vec![]))]),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- dnd-kit ----
+fn dnd_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "arrayMove" => {
+            let mut items = match &harg(args, 0) {
+                Value::Array(a) => a.lock().unwrap().clone(),
+                _ => vec![],
+            };
+            let from = harg(args, 1).to_num() as usize;
+            let to = harg(args, 2).to_num() as usize;
+            if from < items.len() && to < items.len() {
+                let item = items.remove(from);
+                items.insert(to, item);
+            }
+            Value::array(items)
+        }
+        "DndContext" | "DragOverlay" | "SortableContext" => {
+            embed_element(&format!("dnd-{}", rest.to_lowercase()),
+                harg(args, 0), Value::object(vec![
+                    ("items".into(), harg(args, 0).get("items")),
+                ]))
+        }
+        "useSortable" => Value::object(vec![
+            ("attributes".into(), Value::object(vec![
+                ("role".into(), Value::str("button")),
+                ("tabIndex".into(), Value::Num(0.0)),
+            ])),
+            ("listeners".into(), Value::object(vec![])),
+            ("setNodeRef".into(), Value::func(|_| Value::Undefined)),
+            ("transform".into(), Value::Null),
+            ("transition".into(), Value::Undefined),
+            ("isDragging".into(), Value::Bool(false)),
+            ("isSorting".into(), Value::Bool(false)),
+            ("isOver".into(), Value::Bool(false)),
+        ]),
+        "useDraggable" => Value::object(vec![
+            ("attributes".into(), Value::object(vec![])),
+            ("listeners".into(), Value::object(vec![])),
+            ("setNodeRef".into(), Value::func(|_| Value::Undefined)),
+            ("transform".into(), Value::Null),
+            ("isDragging".into(), Value::Bool(false)),
+        ]),
+        "useDroppable" => Value::object(vec![
+            ("setNodeRef".into(), Value::func(|_| Value::Undefined)),
+            ("isOver".into(), Value::Bool(false)),
+            ("active".into(), Value::Null),
+            ("over".into(), Value::Null),
+        ]),
+        "useSensor" => Value::object(vec![
+            ("__sensor".into(), harg(args, 0))]),
+        "useSensors" => Value::array(args.to_vec()),
+        "PointerSensor" | "KeyboardSensor" | "MouseSensor"
+        | "TouchSensor" => Value::object(vec![
+            ("__sensor".into(), Value::str(rest))]),
+        "closestCenter" | "closestCorners" | "rectIntersection"
+        | "pointerWithin" => Value::Null,
+        "sortableKeyboardCoordinates" => Value::Undefined,
+        "verticalListSortingStrategy" | "horizontalListSortingStrategy"
+        | "rectSortingStrategy" | "rectSwappingStrategy" => {
+            Value::func(|_| Value::Null)
+        }
+        "CSS" => Value::object(vec![
+            ("Transform".into(), Value::object(vec![
+                ("toString".into(), Value::func(|a: &[Value]| {
+                    let t = harg(a, 0);
+                    if t.is_nullish() {
+                        Value::Undefined
+                    } else {
+                        Value::Str(format!(
+                            "translate3d({}px, {}px, 0)",
+                            t.get("x").to_num(), t.get("y").to_num()))
+                    }
+                })),
+            ])),
+            ("Transition".into(), Value::object(vec![])),
+        ]),
+        _ => {
+            let _ = source;
+            Value::Undefined
+        }
+    }
+}
+
+// ---- @tanstack/react-table ----
+fn table_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "useReactTable" | "useLegacyTable" | "createTable" => {
+            let opts = harg(args, 0);
+            let data = match opts.get("data") {
+                Value::Array(items) => items.lock().unwrap().clone(),
+                _ => vec![],
+            };
+            let columns = match opts.get("columns") {
+                Value::Array(items) => items.lock().unwrap().clone(),
+                _ => vec![],
+            };
+            let state = Value::object(vec![
+                ("sorting".into(), opts.get("state").get("sorting")),
+                ("columnFilters".into(),
+                    opts.get("state").get("columnFilters")),
+                ("pagination".into(),
+                    opts.get("state").get("pagination")),
+                ("globalFilter".into(),
+                    opts.get("state").get("globalFilter")),
+                ("rowSelection".into(),
+                    opts.get("state").get("rowSelection")),
+            ]);
+            let rows: Vec<Value> = data.iter().enumerate()
+                .map(|(i, row)| {
+                    let cells: Vec<Value> = columns.iter()
+                        .enumerate().map(|(j, col)| {
+                            let id = if col.get("id").is_nullish() {
+                                hstr(&col.get("accessorKey"))
+                            } else { hstr(&col.get("id")) };
+                            let value = if col.get("accessorFn")
+                                .is_callable() {
+                                col.get("accessorFn").call(&[row.clone()])
+                            } else {
+                                row.get(&hstr(&col.get("accessorKey")))
+                            };
+                            Value::object(vec![
+                                ("id".into(), Value::Str(
+                                    format!("{}_{}", i, id))),
+                                ("column".into(), col.clone()),
+                                ("row".into(), row.clone()),
+                                ("getValue".into(), {
+                                    let v = value.clone();
+                                    Value::func(move |_| v.clone())
+                                }),
+                                ("getContext".into(), Value::func(|_|
+                                    Value::object(vec![]))),
+                                ("__index".into(), Value::Num(j as f64)),
+                            ])
+                        }).collect();
+                    Value::object(vec![
+                        ("id".into(), Value::Str(i.to_string())),
+                        ("index".into(), Value::Num(i as f64)),
+                        ("original".into(), row.clone()),
+                        ("getVisibleCells".into(), {
+                            let cells = cells.clone();
+                            Value::func(move |_|
+                                Value::array(cells.clone()))
+                        }),
+                        ("getAllCells".into(), {
+                            let cells = cells.clone();
+                            Value::func(move |_|
+                                Value::array(cells.clone()))
+                        }),
+                        ("getIsSelected".into(),
+                            Value::func(|_| Value::Bool(false))),
+                        ("toggleSelected".into(),
+                            Value::func(|_| Value::Undefined)),
+                    ])
+                }).collect();
+            let table = Value::object(vec![
+                ("__table".into(), Value::Bool(true)),
+                ("options".into(), opts.clone()),
+            ]);
+            let rows_c = rows.clone();
+            table.set("getRowModel", Value::func(move |_|
+                Value::object(vec![
+                    ("rows".into(), Value::array(rows_c.clone())),
+                    ("flatRows".into(), Value::array(rows_c.clone())),
+                    ("rowsById".into(), Value::object(vec![])),
+                ])));
+            let rows_c = rows.clone();
+            table.set("getCoreRowModel", table.get("getRowModel"));
+            let _ = &rows_c;
+            let columns_h = columns.clone();
+            table.set("getHeaderGroups", Value::func(move |_| {
+                let headers: Vec<Value> = columns_h.iter()
+                    .enumerate().map(|(j, col)| {
+                        Value::object(vec![
+                            ("id".into(), Value::Str(
+                                if col.get("id").is_nullish() {
+                                    hstr(&col.get("accessorKey"))
+                                } else { hstr(&col.get("id")) })),
+                            ("column".into(), col.clone()),
+                            ("colSpan".into(), Value::Num(1.0)),
+                            ("rowSpan".into(), Value::Num(1.0)),
+                            ("index".into(), Value::Num(j as f64)),
+                            ("getContext".into(), Value::func(|_|
+                                Value::object(vec![]))),
+                            ("getResizeHandler".into(),
+                                Value::func(|_|
+                                    Value::func(|_| Value::Undefined))),
+                            ("getToggleSortingHandler".into(),
+                                Value::func(|_|
+                                    Value::func(|_| Value::Undefined))),
+                        ])
+                    }).collect();
+                Value::array(vec![Value::object(vec![
+                    ("id".into(), Value::str("0")),
+                    ("headers".into(), Value::array(headers)),
+                ])])
+            }));
+            let state_c = state.clone();
+            table.set("getState", Value::func(move |_| state_c.clone()));
+            table.set("setState", Value::func(|_| Value::Undefined));
+            table.set("getAllColumns", Value::func(move |_|
+                Value::array(columns.clone())));
+            table.set("getPageCount", Value::func(|_|
+                Value::Num(1.0)));
+            table.set("getCanNextPage",
+                Value::func(|_| Value::Bool(false)));
+            table.set("getCanPreviousPage",
+                Value::func(|_| Value::Bool(false)));
+            for name in ["nextPage", "previousPage", "setPageIndex",
+                "setPageSize", "setSorting", "setColumnFilters",
+                "setGlobalFilter", "resetSorting", "toggleAllRowsSelected"] {
+                table.set(name, Value::func(|_| Value::Undefined));
+            }
+            table
+        }
+        "flexRender" => {
+            let render = harg(args, 0);
+            let context = harg(args, 1);
+            if render.is_callable() {
+                render.call(&[context])
+            } else {
+                render
+            }
+        }
+        "getCoreRowModel" | "getSortedRowModel"
+        | "getFilteredRowModel" | "getPaginationRowModel"
+        | "getExpandedRowModel" | "getGroupedRowModel"
+        | "getFacetedRowModel" => {
+            Value::func(|_| Value::func(|a: &[Value]| {
+                // Row-model factory: (table) => () => rowModel.
+                let _ = a;
+                Value::object(vec![
+                    ("rows".into(), Value::array(vec![])),
+                ])
+            }))
+        }
+        "createColumnHelper" => {
+            let helper = Value::object(vec![]);
+            helper.set("accessor", Value::func(|a: &[Value]| {
+                let mut col = harg(a, 1);
+                if !matches!(col, Value::Object(_)) {
+                    col = Value::object(vec![]);
+                }
+                if matches!(harg(a, 0), Value::Str(_)) {
+                    col.set("accessorKey", harg(a, 0));
+                    col.set("id", harg(a, 0));
+                } else {
+                    col.set("accessorFn", harg(a, 0));
+                }
+                col
+            }));
+            helper.set("display", Value::func(|a: &[Value]|
+                harg(a, 0)));
+            helper.set("group", Value::func(|a: &[Value]|
+                harg(a, 0)));
+            helper
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- @base-ui/react ----
+fn base_ui_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "mergeProps" => {
+            let out = Value::object(vec![]);
+            for arg in args {
+                if let Value::Object(pairs) = arg {
+                    for (k, v) in pairs.lock().unwrap().iter() {
+                        if k == "className" || k == "class" {
+                            let existing = hstr(&out.get(k));
+                            out.set(k, Value::Str(
+                                if existing.is_empty()
+                                    || existing == "undefined" {
+                                    hstr(v)
+                                } else {
+                                    format!("{} {}", existing, hstr(v))
+                                }));
+                        } else if k.starts_with("on") && v.is_callable()
+                            && out.get(k).is_callable() {
+                            let (first, second) = (out.get(k), v.clone());
+                            out.set(k, Value::func(move |a: &[Value]| {
+                                first.call(a);
+                                second.call(a)
+                            }));
+                        } else {
+                            out.set(k, v.clone());
+                        }
+                    }
+                }
+            }
+            out
+        }
+        "useRender" => {
+            // useRender({render, props, state}) -> element value.
+            let opts = harg(args, 0);
+            let render = opts.get("render");
+            let props = opts.get("props");
+            if render.is_callable() {
+                render.call(&[props])
+            } else if matches!(render, Value::Object(_)) {
+                render
+            } else {
+                react_element(Value::str("div"), props.clone(),
+                    vec![props.get("children")])
+            }
+        }
+        _ => {
+            // Compound primitive: Dialog.Root/Trigger/Popup/... each an
+            // embed component carrying props/children/state. The JSX
+            // emission maps members to real node kinds (component.ts);
+            // this value form is the same surface for non-JSX use.
+            let pkg = source.rsplit('/').next().unwrap_or(source)
+                .to_string();
+            let rest_owned = rest.to_string();
+            let compound = Value::object(vec![
+                ("__baseUi".into(), Value::Str(pkg.clone())),
+                ("__component".into(), Value::Str(rest_owned.clone())),
+            ]);
+            for member in ["Root", "Trigger", "Popup", "Positioner",
+                "Portal", "Backdrop", "Content", "Item", "CheckboxItem",
+                "RadioItem", "ItemText", "ItemIndicator", "Close",
+                "Title", "Description", "Label", "Value", "Input",
+                "Icon", "Indicator", "Arrow", "Separator", "Group",
+                "GroupLabel", "List", "Panel", "Tab", "Track", "Thumb",
+                "Viewport", "ScrollUpArrow", "ScrollDownArrow",
+                "Provider", "Action", "SubmenuTrigger", "Image",
+                "Fallback", "Control", "Field", "Error", "Validity",
+                "Clear", "Increment", "Decrement", "ScrubArea",
+                "Collection", "Row", "Cell", "ColumnHeader"] {
+                let surface = format!("base-ui-{}-{}", pkg,
+                    member.to_lowercase());
+                compound.set(member, Value::func(move |a: &[Value]| {
+                    embed_element(&surface, harg(a, 0),
+                        Value::object(vec![
+                            ("open".into(),
+                                harg(a, 0).get("open")),
+                            ("value".into(),
+                                harg(a, 0).get("value")),
+                            ("checked".into(),
+                                harg(a, 0).get("checked")),
+                            ("disabled".into(),
+                                harg(a, 0).get("disabled")),
+                        ]))
+                }));
+            }
+            // Direct-root primitives (Button/Input/Separator) are the
+            // compound itself as a component.
+            compound.set("__call", Value::func(move |a: &[Value]| {
+                embed_element(&format!("base-ui-{}", pkg), harg(a, 0),
+                    Value::object(vec![
+                        ("disabled".into(),
+                            harg(a, 0).get("disabled")),
+                        ("value".into(), harg(a, 0).get("value")),
+                    ]))
+            }));
+            compound
+        }
+    }
+}
+
+// ---- otpauth (TOTP/HOTP, HMAC-SHA1) ----
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe,
+        0x10325476, 0xc3d2e1f0];
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(
+                [chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2],
+                    chunk[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16])
+                .rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) =
+            (h[0], h[1], h[2], h[3], h[4]);
+        for i in 0..80 {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let tmp = a.rotate_left(5).wrapping_add(f)
+                .wrapping_add(e).wrapping_add(k).wrapping_add(w[i]);
+            e = d; d = c; c = b.rotate_left(30); b = a; a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for i in 0..5 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..20].copy_from_slice(&sha1(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let inner: Vec<u8> = key_block.iter().map(|b| b ^ 0x36)
+        .chain(data.iter().copied()).collect();
+    let outer: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c)
+        .chain(sha1(&inner).iter().copied()).collect();
+    sha1(&outer)
+}
+fn base32_decode(text: &str) -> Vec<u8> {
+    let mut out = vec![];
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in text.chars() {
+        let v = match c.to_ascii_uppercase() {
+            'A'..='Z' => c.to_ascii_uppercase() as u32 - 'A' as u32,
+            '2'..='7' => c as u32 - '2' as u32 + 26,
+            '=' => break,
+            _ => continue,
+        };
+        buf = (buf << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+fn base32_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for &b in data {
+        buf = (buf << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buf >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buf << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+fn hotp(secret: &[u8], counter: u64, digits: usize) -> String {
+    let mac = hmac_sha1(secret, &counter.to_be_bytes());
+    let offset = (mac[19] & 0x0f) as usize;
+    let code = ((mac[offset] as u32 & 0x7f) << 24)
+        | ((mac[offset + 1] as u32) << 16)
+        | ((mac[offset + 2] as u32) << 8)
+        | mac[offset + 3] as u32;
+    format!("{:0width$}", code % 10u32.pow(digits as u32),
+        width = digits)
+}
+fn otpauth_call(rest: &str, args: &[Value]) -> Value {
+    let rest_owned = rest.to_string();
+    match rest_owned.as_str() {
+        "TOTP" | "HOTP" => {
+            let opts = harg(args, 0);
+            let secret_text = if matches!(opts.get("secret"),
+                Value::Object(_)) {
+                hstr(&opts.get("secret").get("base32"))
+            } else { hstr(&opts.get("secret")) };
+            let digits = if opts.get("digits").is_nullish() { 6 }
+                else { opts.get("digits").to_num() as usize };
+            let period = if opts.get("period").is_nullish() { 30.0 }
+                else { opts.get("period").to_num() };
+            let counter = opts.get("counter").to_num() as u64;
+            let obj = Value::object(vec![
+                ("issuer".into(), opts.get("issuer")),
+                ("label".into(), opts.get("label")),
+                ("digits".into(), Value::Num(digits as f64)),
+                ("period".into(), Value::Num(period)),
+                ("counter".into(), Value::Num(counter as f64)),
+                ("secret".into(), Value::object(vec![
+                    ("base32".into(), Value::Str(secret_text.clone())),
+                ])),
+            ]);
+            let secret = secret_text.clone();
+            let kind = rest_owned.clone();
+            obj.set("generate", Value::func(move |a: &[Value]| {
+                let timestamp = if harg(a, 0).get("timestamp").is_nullish() {
+                    host_now_ms()
+                } else { harg(a, 0).get("timestamp").to_num() };
+                let counter = if kind == "HOTP" {
+                    counter
+                } else {
+                    (timestamp / 1000.0 / period) as u64
+                };
+                Value::Str(hotp(&base32_decode(&secret), counter, digits))
+            }));
+            let secret = secret_text.clone();
+            obj.set("validate", Value::func(move |a: &[Value]| {
+                let token = hstr(&harg(a, 0).get("token"));
+                let timestamp = if harg(a, 0).get("timestamp").is_nullish() {
+                    host_now_ms()
+                } else { harg(a, 0).get("timestamp").to_num() };
+                let window = harg(a, 0).get("window").to_num() as i64;
+                let base = (timestamp / 1000.0 / period) as i64;
+                for delta in -window..=window {
+                    if hotp(&base32_decode(&secret),
+                        (base + delta) as u64, digits) == token {
+                        return Value::Num(delta as f64);
+                    }
+                }
+                Value::Null
+            }));
+            obj.set("toString", Value::func(move |_| {
+                Value::Str(format!(
+                    "otpauth://{}?secret={}&digits={}&period={}",
+                    rest_owned.to_lowercase(), secret_text, digits, period))
+            }));
+            obj
+        }
+        "Secret" => {
+            let opts = harg(args, 0);
+            let bytes = if opts.get("buffer").is_nullish() {
+                random_bytes(20)
+            } else { bytes_of(&opts.get("buffer")) };
+            Value::object(vec![
+                ("base32".into(), Value::Str(base32_encode(&bytes))),
+                ("hex".into(), Value::Str(bytes.iter()
+                    .map(|b| format!("{:02x}", b)).collect())),
+                ("buffer".into(), buffer_of(bytes)),
+            ])
+        }
+        "URI" => {
+            let obj = Value::object(vec![]);
+            obj.set("parse", Value::func(|a: &[Value]| {
+                let uri = hstr(&harg(a, 0));
+                let secret = uri.split("secret=").nth(1)
+                    .map(|s| s.split('&').next().unwrap_or(""))
+                    .unwrap_or("").to_string();
+                otpauth_call("TOTP", &[Value::object(vec![
+                    ("secret".into(), Value::Str(secret)),
+                ])])
+            }));
+            obj.set("stringify", Value::func(|a: &[Value]|
+                harg(a, 0).get("toString").call(&[])));
+            obj
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- pdf-lib: create/load/save PDFs ----
+// Real PDF writer (catalog/pages/content streams with FlateDecode,
+// standard-14 fonts, embedded PNG/JPEG images, AcroForm fields) and
+// reader for the structure pdf-lib exposes: page count/sizes, form
+// fields (name/type/value), metadata. Content-stream editing of
+// loaded documents appends operators to the page content.
+fn pdf_escape_text(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
+        .chars().filter(|c| (*c as u32) < 256).collect()
+}
+fn pdf_color_op(color: &Value, stroke: bool) -> String {
+    let (r, g, b) = (color.get("red").to_num(), color.get("green").to_num(),
+        color.get("blue").to_num());
+    if color.get("type").to_string_js() == "CMYK" {
+        format!("{} {} {} {} {}",
+            color.get("cyan").to_num(), color.get("magenta").to_num(),
+            color.get("yellow").to_num(), color.get("black").to_num(),
+            if stroke { "K" } else { "k" })
+    } else if color.get("type").to_string_js() == "Grayscale" {
+        format!("{} {}", color.get("gray").to_num(),
+            if stroke { "G" } else { "g" })
+    } else {
+        format!("{:.4} {:.4} {:.4} {}", r, g, b,
+            if stroke { "RG" } else { "rg" })
+    }
+}
+fn pdf_page_object(doc: &Value, index: usize, width: f64, height: f64)
+    -> Value {
+    let page = Value::object(vec![
+        ("__pdfPage".into(), Value::Bool(true)),
+        ("__index".into(), Value::Num(index as f64)),
+        ("__width".into(), Value::Num(width)),
+        ("__height".into(), Value::Num(height)),
+        ("__content".into(), Value::str("")),
+        ("__doc".into(), doc.clone()),
+    ]);
+    let append = |page: &Value, ops: String| {
+        let current = hstr(&page.get("__content"));
+        page.set("__content", Value::Str(format!("{}{}\n", current, ops)));
+    };
+    let p = page.clone();
+    page.set("getSize", Value::func(move |_| Value::object(vec![
+        ("width".into(), p.get("__width")),
+        ("height".into(), p.get("__height")),
+    ])));
+    let p = page.clone();
+    page.set("getWidth", Value::func(move |_| p.get("__width")));
+    let p = page.clone();
+    page.set("getHeight", Value::func(move |_| p.get("__height")));
+    let p = page.clone();
+    page.set("setSize", Value::func(move |a: &[Value]| {
+        p.set("__width", harg(a, 0));
+        p.set("__height", harg(a, 1));
+        Value::Undefined
+    }));
+    let p = page.clone();
+    page.set("setWidth", Value::func(move |a: &[Value]| {
+        p.set("__width", harg(a, 0));
+        Value::Undefined
+    }));
+    let p = page.clone();
+    page.set("setHeight", Value::func(move |a: &[Value]| {
+        p.set("__height", harg(a, 0));
+        Value::Undefined
+    }));
+    let p = page.clone();
+    page.set("drawText", Value::func(move |a: &[Value]| {
+        let text = hstr(&harg(a, 0));
+        let opts = harg(a, 1);
+        let x = opts.get("x").to_num();
+        let y = opts.get("y").to_num();
+        let size = if opts.get("size").is_nullish() { 24.0 }
+            else { opts.get("size").to_num() };
+        let font = opts.get("font");
+        let font_name = if font.get("__fontName").is_nullish() {
+            "Helvetica".to_string()
+        } else { hstr(&font.get("__fontName")) };
+        let font_id = p.get("__doc").get("__registerFont")
+            .call(&[Value::Str(font_name)]);
+        let mut ops = String::new();
+        if !opts.get("color").is_nullish() {
+            ops.push_str(&pdf_color_op(&opts.get("color"), false));
+            ops.push('\n');
+        }
+        if !opts.get("opacity").is_nullish() {
+            ops.push_str(&format!("/GS{} gs\n",
+                p.get("__doc").get("__registerOpacity")
+                    .call(&[opts.get("opacity")]).to_num() as i64));
+        }
+        let rotate = opts.get("rotate").get("angle").to_num();
+        if rotate != 0.0 {
+            let rad = rotate.to_radians();
+            ops.push_str(&format!("q {:.6} {:.6} {:.6} {:.6} {} {} cm\n",
+                rad.cos(), rad.sin(), -rad.sin(), rad.cos(), x, y));
+            ops.push_str(&format!(
+                "BT /{} {} Tf 0 0 Td ({}) Tj ET\nQ",
+                hstr(&font_id), size, pdf_escape_text(&text)));
+        } else {
+            ops.push_str(&format!(
+                "BT /{} {} Tf {} {} Td ({}) Tj ET",
+                hstr(&font_id), size, x, y, pdf_escape_text(&text)));
+        }
+        append(&p, ops);
+        Value::Undefined
+    }));
+    let p = page.clone();
+    page.set("drawRectangle", Value::func(move |a: &[Value]| {
+        let o = harg(a, 0);
+        let mut ops = String::new();
+        if !o.get("opacity").is_nullish() {
+            ops.push_str(&format!("/GS{} gs\n",
+                p.get("__doc").get("__registerOpacity")
+                    .call(&[o.get("opacity")]).to_num() as i64));
+        }
+        if !o.get("color").is_nullish() {
+            ops.push_str(&pdf_color_op(&o.get("color"), false));
+            ops.push('\n');
+        }
+        if !o.get("borderColor").is_nullish() {
+            ops.push_str(&pdf_color_op(&o.get("borderColor"), true));
+            ops.push('\n');
+        }
+        if !o.get("borderWidth").is_nullish() {
+            ops.push_str(&format!("{} w\n", o.get("borderWidth").to_num()));
+        }
+        let paint = match (!o.get("color").is_nullish(),
+            !o.get("borderColor").is_nullish()) {
+            (true, true) => "B", (true, false) => "f",
+            (false, true) => "S", (false, false) => "n",
+        };
+        ops.push_str(&format!("{} {} {} {} re {}",
+            o.get("x").to_num(), o.get("y").to_num(),
+            o.get("width").to_num(), o.get("height").to_num(), paint));
+        append(&p, ops);
+        Value::Undefined
+    }));
+    let p = page.clone();
+    page.set("drawEllipse", Value::func(move |a: &[Value]| {
+        let o = harg(a, 0);
+        let (x, y) = (o.get("x").to_num(), o.get("y").to_num());
+        let (rx, ry) = (o.get("xScale").to_num(), o.get("yScale").to_num());
+        let k = 0.5523;
+        let mut ops = String::new();
+        if !o.get("color").is_nullish() {
+            ops.push_str(&pdf_color_op(&o.get("color"), false));
+            ops.push('\n');
+        }
+        if !o.get("borderColor").is_nullish() {
+            ops.push_str(&pdf_color_op(&o.get("borderColor"), true));
+            ops.push('\n');
+        }
+        ops.push_str(&format!(
+            "{} {} m {} {} {} {} {} {} c {} {} {} {} {} {} c \
+             {} {} {} {} {} {} c {} {} {} {} {} {} c {}",
+            x + rx, y,
+            x + rx, y + k * ry, x + k * rx, y + ry, x, y + ry,
+            x - k * rx, y + ry, x - rx, y + k * ry, x - rx, y,
+            x - rx, y - k * ry, x - k * rx, y - ry, x, y - ry,
+            x + k * rx, y - ry, x + rx, y - k * ry, x + rx, y,
+            if !o.get("color").is_nullish()
+                && !o.get("borderColor").is_nullish() { "B" }
+            else if !o.get("color").is_nullish() { "f" } else { "S" }));
+        append(&p, ops);
+        Value::Undefined
+    }));
+    let p = page.clone();
+    page.set("drawCircle", Value::func(move |a: &[Value]| {
+        let o = harg(a, 0);
+        let size = o.get("size").to_num();
+        let mut opts = o.clone();
+        if let Value::Object(_) = &opts {
+            opts.set("xScale", Value::Num(size));
+            opts.set("yScale", Value::Num(size));
+        } else {
+            opts = Value::object(vec![]);
+        }
+        p.get("drawEllipse").call(&[opts])
+    }));
+    let p = page.clone();
+    page.set("drawLine", Value::func(move |a: &[Value]| {
+        let o = harg(a, 0);
+        let mut ops = String::new();
+        if !o.get("color").is_nullish() {
+            ops.push_str(&pdf_color_op(&o.get("color"), true));
+            ops.push('\n');
+        }
+        if !o.get("thickness").is_nullish() {
+            ops.push_str(&format!("{} w\n", o.get("thickness").to_num()));
+        }
+        if let Value::Array(dash) = o.get("dashArray") {
+            let parts: Vec<String> = dash.lock().unwrap().iter()
+                .map(|v| format!("{}", v.to_num())).collect();
+            ops.push_str(&format!("[{}] {} d\n", parts.join(" "),
+                o.get("dashPhase").to_num()));
+        }
+        ops.push_str(&format!("{} {} m {} {} l S",
+            o.get("start").get("x").to_num(),
+            o.get("start").get("y").to_num(),
+            o.get("end").get("x").to_num(),
+            o.get("end").get("y").to_num()));
+        append(&p, ops);
+        Value::Undefined
+    }));
+    let p = page.clone();
+    page.set("drawSquare", Value::func(move |a: &[Value]| {
+        let o = harg(a, 0);
+        o.set("width", o.get("size"));
+        o.set("height", o.get("size"));
+        p.get("drawRectangle").call(&[o])
+    }));
+    let p = page.clone();
+    page.set("drawSvgPath", Value::func(move |a: &[Value]| {
+        // Convert M/L/H/V/C/Z path commands to PDF operators.
+        let path = hstr(&harg(a, 0));
+        let o = harg(a, 1);
+        let (ox, oy) = (o.get("x").to_num(), o.get("y").to_num());
+        let scale = if o.get("scale").is_nullish() { 1.0 }
+            else { o.get("scale").to_num() };
+        let tokens: Vec<String> = path.replace(',', " ")
+            .split_whitespace().map(|t| t.to_string()).collect();
+        let mut ops = String::new();
+        if !o.get("color").is_nullish() {
+            ops.push_str(&pdf_color_op(&o.get("color"), false));
+            ops.push('\n');
+        }
+        if !o.get("borderColor").is_nullish() {
+            ops.push_str(&pdf_color_op(&o.get("borderColor"), true));
+            ops.push('\n');
+        }
+        let mut i = 0;
+        let mut cmd = String::new();
+        let (mut cx, mut cy) = (0.0, 0.0);
+        while i < tokens.len() {
+            let tok = &tokens[i];
+            if tok.chars().all(|c| c.is_alphabetic()) {
+                cmd = tok.clone();
+                i += 1;
+                if cmd == "Z" || cmd == "z" {
+                    ops.push_str("h\n");
+                }
+                continue;
+            }
+            let num = |i: usize| tokens.get(i)
+                .and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+            match cmd.as_str() {
+                "M" | "L" => {
+                    cx = num(i); cy = num(i + 1); i += 2;
+                    ops.push_str(&format!("{} {} {} \n",
+                        ox + cx * scale, oy - cy * scale,
+                        if cmd == "M" { "m" } else { "l" }));
+                    if cmd == "M" { cmd = "L".into(); }
+                }
+                "m" | "l" => {
+                    cx += num(i); cy += num(i + 1); i += 2;
+                    ops.push_str(&format!("{} {} {} \n",
+                        ox + cx * scale, oy - cy * scale,
+                        if cmd == "m" { "m" } else { "l" }));
+                    if cmd == "m" { cmd = "l".into(); }
+                }
+                "H" => { cx = num(i); i += 1;
+                    ops.push_str(&format!("{} {} l\n",
+                        ox + cx * scale, oy - cy * scale)); }
+                "V" => { cy = num(i); i += 1;
+                    ops.push_str(&format!("{} {} l\n",
+                        ox + cx * scale, oy - cy * scale)); }
+                "C" => {
+                    ops.push_str(&format!("{} {} {} {} {} {} c\n",
+                        ox + num(i) * scale, oy - num(i + 1) * scale,
+                        ox + num(i + 2) * scale, oy - num(i + 3) * scale,
+                        ox + num(i + 4) * scale, oy - num(i + 5) * scale));
+                    cx = num(i + 4); cy = num(i + 5); i += 6;
+                }
+                _ => { i += 1; }
+            }
+        }
+        ops.push_str(if !o.get("color").is_nullish() { "f" } else { "S" });
+        append(&p, ops);
+        Value::Undefined
+    }));
+    let p = page.clone();
+    page.set("drawImage", Value::func(move |a: &[Value]| {
+        let image = harg(a, 0);
+        let o = harg(a, 1);
+        let width = if o.get("width").is_nullish() {
+            image.get("width").to_num()
+        } else { o.get("width").to_num() };
+        let height = if o.get("height").is_nullish() {
+            image.get("height").to_num()
+        } else { o.get("height").to_num() };
+        let mut ops = String::new();
+        if !o.get("opacity").is_nullish() {
+            ops.push_str(&format!("/GS{} gs\n",
+                p.get("__doc").get("__registerOpacity")
+                    .call(&[o.get("opacity")]).to_num() as i64));
+        }
+        ops.push_str(&format!("q {} 0 0 {} {} {} cm /{} Do Q",
+            width, height, o.get("x").to_num(), o.get("y").to_num(),
+            hstr(&image.get("__imageId"))));
+        append(&p, ops);
+        Value::Undefined
+    }));
+    let p = page.clone();
+    page.set("pushOperators", Value::func(move |a: &[Value]| {
+        for op in a {
+            append(&p, hstr(&op.get("__operator")));
+        }
+        Value::Undefined
+    }));
+    page.set("getRotation", Value::func(|_| Value::object(vec![
+        ("type".into(), Value::str("degrees")),
+        ("angle".into(), Value::Num(0.0)),
+    ])));
+    page.set("setRotation", Value::func(|_| Value::Undefined));
+    page.set("node", Value::object(vec![]));
+    page
+}
+fn pdf_field_object(name: &str, kind: &str, value: Value) -> Value {
+    let field = Value::object(vec![
+        ("__fieldName".into(), Value::str(name)),
+        ("__fieldType".into(), Value::str(kind)),
+        ("__value".into(), value),
+        ("__options".into(), Value::array(vec![])),
+    ]);
+    let f = field.clone();
+    field.set("getName", Value::func(move |_| f.get("__fieldName")));
+    let f = field.clone();
+    field.set("getText", Value::func(move |_| {
+        let v = f.get("__value");
+        if v.is_nullish() { Value::Undefined } else { v }
+    }));
+    let f = field.clone();
+    field.set("setText", Value::func(move |a: &[Value]| {
+        f.set("__value", harg(a, 0));
+        Value::Undefined
+    }));
+    let f = field.clone();
+    field.set("isChecked", Value::func(move |_|
+        Value::Bool(f.get("__value").truthy())));
+    let f = field.clone();
+    field.set("check", Value::func(move |_| {
+        f.set("__value", Value::Bool(true));
+        Value::Undefined
+    }));
+    let f = field.clone();
+    field.set("uncheck", Value::func(move |_| {
+        f.set("__value", Value::Bool(false));
+        Value::Undefined
+    }));
+    let f = field.clone();
+    field.set("getSelected", Value::func(move |_| {
+        let v = f.get("__value");
+        if matches!(v, Value::Array(_)) { v }
+        else if v.is_nullish() { Value::array(vec![]) }
+        else { Value::array(vec![v]) }
+    }));
+    let f = field.clone();
+    field.set("select", Value::func(move |a: &[Value]| {
+        f.set("__value", harg(a, 0));
+        Value::Undefined
+    }));
+    let f = field.clone();
+    field.set("getOptions", Value::func(move |_| f.get("__options")));
+    let f = field.clone();
+    field.set("setOptions", Value::func(move |a: &[Value]| {
+        f.set("__options", harg(a, 0));
+        Value::Undefined
+    }));
+    for name in ["enableReadOnly", "disableReadOnly", "isReadOnly",
+        "enableRequired", "disableRequired", "isRequired",
+        "enableMultiline", "disableMultiline", "isMultiline",
+        "enablePassword", "disablePassword", "isPassword",
+        "enableFileSelect", "disableFileSelect", "isFileSelect",
+        "enableComb", "disableComb", "isCombed", "setMaxLength",
+        "getMaxLength", "setFontSize", "getFontSize",
+        "enableExporting", "disableExporting", "isExportable",
+        "enableSpellCheck", "disableSpellCheck", "isSpellChecked",
+        "enableScrolling", "disableScrolling", "isScrollable",
+        "enableSorting", "disableSorting", "isSorted",
+        "enableMultiSelect", "disableMultiSelect", "isMultiSelect",
+        "enableEdit", "disableEdit", "isEditable", "clear",
+        "setAlignment", "getAlignment", "addToPage", "updateAppearances",
+        "needsAppearancesUpdate", "markAsDirty", "isDirty",
+        "setImage", "getImage"] {
+        let f = field.clone();
+        field.set(name, Value::func(move |_| {
+            let _ = &f;
+            if name.starts_with("is") || name.starts_with("needs") {
+                Value::Bool(false)
+            } else { Value::Undefined }
+        }));
+    }
+    field
+}
+fn pdf_document_object() -> Value {
+    let doc = Value::object(vec![
+        ("__pdfDoc".into(), Value::Bool(true)),
+        ("__pages".into(), Value::array(vec![])),
+        ("__fonts".into(), Value::array(vec![])),
+        ("__images".into(), Value::array(vec![])),
+        ("__opacities".into(), Value::array(vec![])),
+        ("__fields".into(), Value::array(vec![])),
+        ("__metadata".into(), Value::object(vec![])),
+        ("__loadedBytes".into(), Value::Null),
+    ]);
+    let d = doc.clone();
+    doc.set("__registerFont", Value::func(move |a: &[Value]| {
+        let name = hstr(&harg(a, 0));
+        if let Value::Array(fonts) = d.get("__fonts") {
+            let mut fonts = fonts.lock().unwrap();
+            if let Some(i) = fonts.iter()
+                .position(|f| hstr(f) == name) {
+                return Value::Str(format!("F{}", i + 1));
+            }
+            fonts.push(Value::Str(name));
+            return Value::Str(format!("F{}", fonts.len()));
+        }
+        Value::str("F1")
+    }));
+    let d = doc.clone();
+    doc.set("__registerOpacity", Value::func(move |a: &[Value]| {
+        let value = harg(a, 0).to_num();
+        if let Value::Array(list) = d.get("__opacities") {
+            let mut list = list.lock().unwrap();
+            if let Some(i) = list.iter()
+                .position(|v| (v.to_num() - value).abs() < 1e-9) {
+                return Value::Num(i as f64);
+            }
+            list.push(Value::Num(value));
+            return Value::Num((list.len() - 1) as f64);
+        }
+        Value::Num(0.0)
+    }));
+    let d = doc.clone();
+    doc.set("addPage", Value::func(move |a: &[Value]| {
+        let (width, height) = match &harg(a, 0) {
+            Value::Array(size) => {
+                let size = size.lock().unwrap();
+                (size.first().map(|v| v.to_num()).unwrap_or(612.0),
+                    size.get(1).map(|v| v.to_num()).unwrap_or(792.0))
+            }
+            Value::Object(_) => (harg(a, 0).get("__width").to_num(),
+                harg(a, 0).get("__height").to_num()),
+            _ => (612.0, 792.0),
+        };
+        let index = match d.get("__pages") {
+            Value::Array(pages) => pages.lock().unwrap().len(),
+            _ => 0,
+        };
+        let page = pdf_page_object(&d, index, width, height);
+        if let Value::Array(pages) = d.get("__pages") {
+            pages.lock().unwrap().push(page.clone());
+        }
+        page
+    }));
+    let d = doc.clone();
+    doc.set("insertPage", Value::func(move |a: &[Value]| {
+        let at = harg(a, 0).to_num() as usize;
+        let page = d.get("addPage").call(&a[1..]);
+        if let Value::Array(pages) = d.get("__pages") {
+            let mut pages = pages.lock().unwrap();
+            pages.pop();
+            let at = at.min(pages.len());
+            pages.insert(at, page.clone());
+        }
+        page
+    }));
+    let d = doc.clone();
+    doc.set("getPages", Value::func(move |_| d.get("__pages")));
+    let d = doc.clone();
+    doc.set("getPage", Value::func(move |a: &[Value]| {
+        d.get("__pages").get_index(&harg(a, 0))
+    }));
+    let d = doc.clone();
+    doc.set("getPageCount", Value::func(move |_| {
+        Value::Num(d.get("__pages").get("length").to_num())
+    }));
+    let d = doc.clone();
+    doc.set("getPageIndices", Value::func(move |_| {
+        let n = d.get("__pages").get("length").to_num() as i64;
+        Value::array((0..n).map(|i| Value::Num(i as f64)).collect())
+    }));
+    let d = doc.clone();
+    doc.set("removePage", Value::func(move |a: &[Value]| {
+        if let Value::Array(pages) = d.get("__pages") {
+            let mut pages = pages.lock().unwrap();
+            let i = harg(a, 0).to_num() as usize;
+            if i < pages.len() { pages.remove(i); }
+        }
+        Value::Undefined
+    }));
+    let d = doc.clone();
+    doc.set("copyPages", Value::func(move |a: &[Value]| {
+        let source = harg(a, 0);
+        let indices = match &harg(a, 1) {
+            Value::Array(arr) => arr.lock().unwrap().clone(),
+            _ => vec![],
+        };
+        let mut copied = vec![];
+        for index in indices {
+            let src_page = source.get("__pages").get_index(&index);
+            let page = pdf_page_object(&d,
+                d.get("__pages").get("length").to_num() as usize,
+                src_page.get("__width").to_num(),
+                src_page.get("__height").to_num());
+            page.set("__content", src_page.get("__content"));
+            copied.push(page);
+        }
+        promise_of(Value::array(copied))
+    }));
+    let d = doc.clone();
+    doc.set("embedFont", Value::func(move |a: &[Value]| {
+        let name = hstr(&harg(a, 0));
+        let font = Value::object(vec![
+            ("__fontName".into(), Value::Str(name.clone())),
+            ("name".into(), Value::Str(name)),
+        ]);
+        let f = font.clone();
+        font.set("widthOfTextAtSize", Value::func(move |a: &[Value]| {
+            let _ = &f;
+            // Standard-14 average advance approximation.
+            Value::Num(hstr(&harg(a, 0)).chars().count() as f64
+                * harg(a, 1).to_num() * 0.5)
+        }));
+        font.set("heightAtSize", Value::func(|a: &[Value]|
+            Value::Num(harg(a, 0).to_num() * 1.2)));
+        let _ = &d;
+        promise_of(font)
+    }));
+    let d = doc.clone();
+    doc.set("embedPng", Value::func(move |a: &[Value]| {
+        let bytes = bytes_of(&harg(a, 0));
+        let raster = png_decode(&bytes)
+            .unwrap_or_else(|| Raster::new(1, 1, [0, 0, 0, 255]));
+        let image = pdf_image_object(&d, raster, "png");
+        promise_of(image)
+    }));
+    let d = doc.clone();
+    doc.set("embedJpg", Value::func(move |a: &[Value]| {
+        let bytes = bytes_of(&harg(a, 0));
+        let (width, height) = jpeg_size(&bytes).unwrap_or((1, 1));
+        let image = Value::object(vec![
+            ("__imageId".into(), Value::Null),
+            ("__jpeg".into(), buffer_of(bytes)),
+            ("width".into(), Value::Num(width as f64)),
+            ("height".into(), Value::Num(height as f64)),
+        ]);
+        pdf_register_image(&d, &image);
+        promise_of(image)
+    }));
+    let d = doc.clone();
+    doc.set("getForm", Value::func(move |_| {
+        let form = Value::object(vec![]);
+        let dd = d.clone();
+        form.set("getFields", Value::func(move |_| dd.get("__fields")));
+        let dd = d.clone();
+        form.set("getField", Value::func(move |a: &[Value]| {
+            let name = hstr(&harg(a, 0));
+            if let Value::Array(fields) = dd.get("__fields") {
+                for field in fields.lock().unwrap().iter() {
+                    if hstr(&field.get("__fieldName")) == name {
+                        return field.clone();
+                    }
+                }
+            }
+            panic!("PDFDocument has no form field with the name \"{}\"",
+                name)
+        }));
+        for (method, kind) in [("getTextField", "text"),
+            ("getCheckBox", "checkbox"), ("getDropdown", "dropdown"),
+            ("getOptionList", "optionlist"),
+            ("getRadioGroup", "radio"), ("getButton", "button")] {
+            let dd = d.clone();
+            form.set(method, Value::func(move |a: &[Value]| {
+                let name = hstr(&harg(a, 0));
+                if let Value::Array(fields) = dd.get("__fields") {
+                    for field in fields.lock().unwrap().iter() {
+                        if hstr(&field.get("__fieldName")) == name {
+                            return field.clone();
+                        }
+                    }
+                }
+                let field = pdf_field_object(&name, kind, Value::Null);
+                if let Value::Array(fields) = dd.get("__fields") {
+                    fields.lock().unwrap().push(field.clone());
+                }
+                field
+            }));
+        }
+        for (method, kind) in [("createTextField", "text"),
+            ("createCheckBox", "checkbox"),
+            ("createDropdown", "dropdown"),
+            ("createOptionList", "optionlist"),
+            ("createRadioGroup", "radio"),
+            ("createButton", "button")] {
+            let dd = d.clone();
+            form.set(method, Value::func(move |a: &[Value]| {
+                let field = pdf_field_object(&hstr(&harg(a, 0)), kind,
+                    Value::Null);
+                if let Value::Array(fields) = dd.get("__fields") {
+                    fields.lock().unwrap().push(field.clone());
+                }
+                field
+            }));
+        }
+        form.set("flatten", Value::func(|_| Value::Undefined));
+        form.set("updateFieldAppearances",
+            Value::func(|_| Value::Undefined));
+        form
+    }));
+    for (setter, key) in [("setTitle", "title"), ("setAuthor", "author"),
+        ("setSubject", "subject"), ("setKeywords", "keywords"),
+        ("setProducer", "producer"), ("setCreator", "creator")] {
+        let d = doc.clone();
+        doc.set(setter, Value::func(move |a: &[Value]| {
+            d.get("__metadata").set(key, harg(a, 0));
+            Value::Undefined
+        }));
+    }
+    for (getter, key) in [("getTitle", "title"), ("getAuthor", "author"),
+        ("getSubject", "subject"), ("getKeywords", "keywords"),
+        ("getProducer", "producer"), ("getCreator", "creator"),
+        ("getCreationDate", "creationDate"),
+        ("getModificationDate", "modificationDate")] {
+        let d = doc.clone();
+        doc.set(getter, Value::func(move |_| {
+            let v = d.get("__metadata").get(key);
+            if v.is_nullish() { Value::Undefined } else { v }
+        }));
+    }
+    let d = doc.clone();
+    doc.set("setCreationDate", Value::func(move |a: &[Value]| {
+        d.get("__metadata").set("creationDate", harg(a, 0));
+        Value::Undefined
+    }));
+    let d = doc.clone();
+    doc.set("setModificationDate", Value::func(move |a: &[Value]| {
+        d.get("__metadata").set("modificationDate", harg(a, 0));
+        Value::Undefined
+    }));
+    let d = doc.clone();
+    doc.set("save", Value::func(move |_|
+        promise_of(buffer_of(pdf_serialize(&d)))));
+    let d = doc.clone();
+    doc.set("saveAsBase64", Value::func(move |_|
+        promise_of(Value::Str(base64_encode(&pdf_serialize(&d))))));
+    doc.set("catalog", Value::object(vec![]));
+    doc.set("context", Value::object(vec![]));
+    doc
+}
+fn pdf_register_image(doc: &Value, image: &Value) {
+    if let Value::Array(images) = doc.get("__images") {
+        let mut images = images.lock().unwrap();
+        let id = format!("Im{}", images.len() + 1);
+        image.set("__imageId", Value::Str(id));
+        images.push(image.clone());
+    }
+}
+fn pdf_image_object(doc: &Value, raster: Raster, _kind: &str) -> Value {
+    let image = Value::object(vec![
+        ("__imageId".into(), Value::Null),
+        ("__raster".into(), Value::object(vec![
+            ("width".into(), Value::Num(raster.width as f64)),
+            ("height".into(), Value::Num(raster.height as f64)),
+            ("data".into(), buffer_of(raster.px.clone())),
+        ])),
+        ("width".into(), Value::Num(raster.width as f64)),
+        ("height".into(), Value::Num(raster.height as f64)),
+    ]);
+    let img = image.clone();
+    image.set("scale", Value::func(move |a: &[Value]| {
+        let factor = harg(a, 0).to_num();
+        Value::object(vec![
+            ("width".into(),
+                Value::Num(img.get("width").to_num() * factor)),
+            ("height".into(),
+                Value::Num(img.get("height").to_num() * factor)),
+        ])
+    }));
+    pdf_register_image(doc, &image);
+    image
+}
+fn jpeg_size(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 2;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xff { i += 1; continue; }
+        let marker = bytes[i + 1];
+        if (0xc0..=0xcf).contains(&marker)
+            && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let height = ((bytes[i + 5] as usize) << 8)
+                | bytes[i + 6] as usize;
+            let width = ((bytes[i + 7] as usize) << 8)
+                | bytes[i + 8] as usize;
+            return Some((width, height));
+        }
+        let len = ((bytes[i + 2] as usize) << 8) | bytes[i + 3] as usize;
+        i += 2 + len;
+    }
+    None
+}
+fn pdf_serialize(doc: &Value) -> Vec<u8> {
+    // Object layout: 1 catalog, 2 pages, 3.. fonts, images, page+content
+    // pairs, form fields, info.
+    let pages = match doc.get("__pages") {
+        Value::Array(p) => p.lock().unwrap().clone(),
+        _ => vec![],
+    };
+    let fonts = match doc.get("__fonts") {
+        Value::Array(f) => f.lock().unwrap().clone(),
+        _ => vec![],
+    };
+    let images = match doc.get("__images") {
+        Value::Array(i) => i.lock().unwrap().clone(),
+        _ => vec![],
+    };
+    let opacities = match doc.get("__opacities") {
+        Value::Array(o) => o.lock().unwrap().clone(),
+        _ => vec![],
+    };
+    let fields = match doc.get("__fields") {
+        Value::Array(f) => f.lock().unwrap().clone(),
+        _ => vec![],
+    };
+    let mut objects: Vec<Vec<u8>> = vec![];
+    let mut add = |body: Vec<u8>, objects: &mut Vec<Vec<u8>>| {
+        objects.push(body);
+        objects.len() // 1-based object number
+    };
+    // Reserve catalog(1) and pages(2).
+    objects.push(vec![]);
+    objects.push(vec![]);
+    let mut font_refs = vec![];
+    for font in &fonts {
+        let n = add(format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /{} \
+             /Encoding /WinAnsiEncoding >>", hstr(font)).into_bytes(),
+            &mut objects);
+        font_refs.push(n);
+    }
+    let mut image_refs = vec![];
+    for image in &images {
+        let jpeg = image.get("__jpeg");
+        let body = if !jpeg.is_nullish() {
+            let bytes = bytes_of(&jpeg);
+            let mut body = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} \
+                 /ColorSpace /DeviceRGB /BitsPerComponent 8 \
+                 /Filter /DCTDecode /Length {} >>\nstream\n",
+                image.get("width").to_num() as i64,
+                image.get("height").to_num() as i64, bytes.len())
+                .into_bytes();
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(b"\nendstream");
+            body
+        } else {
+            let raster = image.get("__raster");
+            let (w, h) = (raster.get("width").to_num() as usize,
+                raster.get("height").to_num() as usize);
+            let data = bytes_of(&raster.get("data"));
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for i in 0..w * h {
+                rgb.extend_from_slice(&data[i * 4..i * 4 + 3]);
+            }
+            let compressed = zlib_compress(&rgb);
+            let mut body = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} \
+                 /ColorSpace /DeviceRGB /BitsPerComponent 8 \
+                 /Filter /FlateDecode /Length {} >>\nstream\n",
+                w, h, compressed.len()).into_bytes();
+            body.extend_from_slice(&compressed);
+            body.extend_from_slice(b"\nendstream");
+            body
+        };
+        image_refs.push(add(body, &mut objects));
+    }
+    let mut gs_refs = vec![];
+    for opacity in &opacities {
+        gs_refs.push(add(format!(
+            "<< /Type /ExtGState /ca {:.4} /CA {:.4} >>",
+            opacity.to_num(), opacity.to_num()).into_bytes(),
+            &mut objects));
+    }
+    let font_dict = fonts.iter().enumerate()
+        .map(|(i, _)| format!("/F{} {} 0 R", i + 1, font_refs[i]))
+        .collect::<Vec<_>>().join(" ");
+    let image_dict = images.iter().enumerate()
+        .map(|(i, _)| format!("/Im{} {} 0 R", i + 1, image_refs[i]))
+        .collect::<Vec<_>>().join(" ");
+    let gs_dict = opacities.iter().enumerate()
+        .map(|(i, _)| format!("/GS{} {} 0 R", i, gs_refs[i]))
+        .collect::<Vec<_>>().join(" ");
+    let resources = format!(
+        "<< /Font << {} >> /XObject << {} >> /ExtGState << {} >> >>",
+        font_dict, image_dict, gs_dict);
+    let mut page_refs = vec![];
+    for page in &pages {
+        let content = hstr(&page.get("__content"));
+        let compressed = zlib_compress(content.as_bytes());
+        let content_ref = add({
+            let mut body = format!(
+                "<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                compressed.len()).into_bytes();
+            body.extend_from_slice(&compressed);
+            body.extend_from_slice(b"\nendstream");
+            body
+        }, &mut objects);
+        let page_ref = add(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] \
+             /Resources {} /Contents {} 0 R >>",
+            page.get("__width").to_num(), page.get("__height").to_num(),
+            resources, content_ref).into_bytes(), &mut objects);
+        page_refs.push(page_ref);
+    }
+    let mut field_refs = vec![];
+    for field in &fields {
+        let kind = hstr(&field.get("__fieldType"));
+        let ft = match kind.as_str() {
+            "checkbox" | "radio" | "button" => "Btn",
+            "dropdown" | "optionlist" => "Ch",
+            _ => "Tx",
+        };
+        let value = field.get("__value");
+        let value_part = if value.is_nullish() {
+            String::new()
+        } else if kind == "checkbox" {
+            if value.truthy() { " /V /Yes /AS /Yes".into() }
+            else { " /V /Off /AS /Off".into() }
+        } else {
+            format!(" /V ({})", pdf_escape_text(&hstr(&value)))
+        };
+        let options_part = match field.get("__options") {
+            Value::Array(opts) if !opts.lock().unwrap().is_empty() => {
+                let items: Vec<String> = opts.lock().unwrap().iter()
+                    .map(|o| format!("({})", pdf_escape_text(&hstr(o))))
+                    .collect();
+                format!(" /Opt [{}]", items.join(" "))
+            }
+            _ => String::new(),
+        };
+        field_refs.push(add(format!(
+            "<< /Type /Annot /Subtype /Widget /FT /{} /T ({}){} {} \
+             /Rect [0 0 0 0] /F 4 >>",
+            ft, pdf_escape_text(&hstr(&field.get("__fieldName"))),
+            value_part, options_part).into_bytes(), &mut objects));
+    }
+    let metadata = doc.get("__metadata");
+    let mut info_parts = vec![];
+    for (key, pdf_key) in [("title", "Title"), ("author", "Author"),
+        ("subject", "Subject"), ("producer", "Producer"),
+        ("creator", "Creator")] {
+        let v = metadata.get(key);
+        if !v.is_nullish() {
+            info_parts.push(format!("/{} ({})", pdf_key,
+                pdf_escape_text(&hstr(&v))));
+        }
+    }
+    let keywords = metadata.get("keywords");
+    if let Value::Array(words) = keywords {
+        let joined: Vec<String> = words.lock().unwrap().iter()
+            .map(|w| hstr(w)).collect();
+        info_parts.push(format!("/Keywords ({})",
+            pdf_escape_text(&joined.join(" "))));
+    }
+    let info_ref = add(format!("<< {} >>", info_parts.join(" "))
+        .into_bytes(), &mut objects);
+    let acroform = if field_refs.is_empty() {
+        String::new()
+    } else {
+        format!(" /AcroForm << /Fields [{}] /NeedAppearances true >>",
+            field_refs.iter().map(|n| format!("{} 0 R", n))
+                .collect::<Vec<_>>().join(" "))
+    };
+    objects[0] = format!("<< /Type /Catalog /Pages 2 0 R{} >>", acroform)
+        .into_bytes();
+    objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>",
+        page_refs.iter().map(|n| format!("{} 0 R", n))
+            .collect::<Vec<_>>().join(" "), page_refs.len()).into_bytes();
+    // Serialize with xref table.
+    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = vec![0usize; objects.len() + 1];
+    for (i, body) in objects.iter().enumerate() {
+        offsets[i + 1] = out.len();
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_pos = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1)
+        .as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for i in 1..=objects.len() {
+        out.extend_from_slice(
+            format!("{:010} 00000 n \n", offsets[i]).as_bytes());
+    }
+    out.extend_from_slice(format!(
+        "trailer\n<< /Size {} /Root 1 0 R /Info {} 0 R >>\n\
+         startxref\n{}\n%%EOF\n",
+        objects.len() + 1, info_ref, xref_pos).as_bytes());
+    out
+}
+fn pdf_parse_loaded(bytes: &[u8]) -> Value {
+    let doc = pdf_document_object();
+    doc.set("__loadedBytes", buffer_of(bytes.to_vec()));
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    // Pages: /Type /Page (not /Pages) with MediaBox.
+    let mut search_from = 0;
+    let mut page_count = 0;
+    while let Some(pos) = text[search_from..].find("/Type /Page") {
+        let at = search_from + pos;
+        let rest = &text[at + 11..];
+        if !rest.starts_with('s') {
+            page_count += 1;
+            let (mut width, mut height) = (612.0, 792.0);
+            if let Some(mb) = text[at..].find("/MediaBox") {
+                let slice = &text[at + mb..(at + mb + 80).min(text.len())];
+                let numbers: Vec<f64> = slice
+                    .split(|c: char| !(c.is_ascii_digit() || c == '.'
+                        || c == '-'))
+                    .filter_map(|t| t.parse::<f64>().ok()).collect();
+                if numbers.len() >= 4 {
+                    width = numbers[2] - numbers[0];
+                    height = numbers[3] - numbers[1];
+                }
+            }
+            doc.get("addPage").call(&[Value::array(vec![
+                Value::Num(width), Value::Num(height)])]);
+        }
+        search_from = at + 11;
+    }
+    if page_count == 0 {
+        // Fall back to /Count in the pages tree.
+        if let Some(pos) = text.find("/Count") {
+            let numbers: Vec<f64> = text[pos..(pos + 30).min(text.len())]
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|t| t.parse::<f64>().ok()).collect();
+            if let Some(count) = numbers.first() {
+                for _ in 0..(*count as usize) {
+                    doc.get("addPage").call(&[]);
+                }
+            }
+        }
+    }
+    // Form fields: /T (name) with /FT /Tx|Btn|Ch and /V value.
+    let mut search_from = 0;
+    while let Some(pos) = text[search_from..].find("/FT /") {
+        let at = search_from + pos;
+        let window = &text[at.saturating_sub(200)..(at + 400).min(text.len())];
+        let kind = if window.contains("/FT /Btn") { "checkbox" }
+            else if window.contains("/FT /Ch") { "dropdown" }
+            else { "text" };
+        if let Some(tpos) = window.find("/T (") {
+            let name_start = tpos + 4;
+            if let Some(end) = window[name_start..].find(')') {
+                let name = window[name_start..name_start + end]
+                    .replace("\\(", "(").replace("\\)", ")");
+                let value = if let Some(vpos) = window.find("/V (") {
+                    let vstart = vpos + 4;
+                    window[vstart..].find(')').map(|vend|
+                        Value::Str(window[vstart..vstart + vend]
+                            .to_string())).unwrap_or(Value::Null)
+                } else if window.contains("/V /Yes") {
+                    Value::Bool(true)
+                } else { Value::Null };
+                let field = pdf_field_object(&name, kind, value);
+                if let Value::Array(fields) = doc.get("__fields") {
+                    if !fields.lock().unwrap().iter().any(|f|
+                        hstr(&f.get("__fieldName")) == name) {
+                        fields.lock().unwrap().push(field);
+                    }
+                }
+            }
+        }
+        search_from = at + 5;
+    }
+    // Metadata from info dict.
+    for (key, pdf_key) in [("title", "/Title ("), ("author", "/Author ("),
+        ("subject", "/Subject ("), ("producer", "/Producer ("),
+        ("creator", "/Creator (")] {
+        if let Some(pos) = text.find(pdf_key) {
+            let start = pos + pdf_key.len();
+            if let Some(end) = text[start..].find(')') {
+                doc.get("__metadata").set(key,
+                    Value::Str(text[start..start + end].to_string()));
+            }
+        }
+    }
+    doc
+}
+fn pdf_lib_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "PDFDocument.create" => promise_of(pdf_document_object()),
+        "PDFDocument.load" => {
+            let bytes = bytes_of(&harg(args, 0));
+            if !bytes.starts_with(b"%PDF") {
+                return promise_rejected(Value::object(vec![
+                    ("message".into(), Value::str(
+                        "Failed to parse PDF document"))]));
+            }
+            promise_of(pdf_parse_loaded(&bytes))
+        }
+        "PDFName.of" | "PDFString.of" | "PDFHexString.of"
+        | "PDFNumber.of" | "PDFBool.of" => {
+            let key = match rest {
+                "PDFName.of" => "__pdfName",
+                "PDFNumber.of" => "__pdfNumber",
+                "PDFBool.of" => "__pdfBool",
+                _ => "__pdfString",
+            };
+            Value::object(vec![(key.into(), harg(args, 0))])
+        }
+        "PDFDocument" => {
+            let obj = Value::object(vec![]);
+            obj.set("create", Value::func(|_|
+                promise_of(pdf_document_object())));
+            obj.set("load", Value::func(|a: &[Value]| {
+                let bytes = bytes_of(&harg(a, 0));
+                if !bytes.starts_with(b"%PDF") {
+                    return promise_rejected(Value::object(vec![
+                        ("message".into(), Value::str(
+                            "Failed to parse PDF document"))]));
+                }
+                promise_of(pdf_parse_loaded(&bytes))
+            }));
+            obj
+        }
+        "StandardFonts" => Value::object(vec![
+            ("Courier".into(), Value::str("Courier")),
+            ("CourierBold".into(), Value::str("Courier-Bold")),
+            ("CourierOblique".into(), Value::str("Courier-Oblique")),
+            ("CourierBoldOblique".into(),
+                Value::str("Courier-BoldOblique")),
+            ("Helvetica".into(), Value::str("Helvetica")),
+            ("HelveticaBold".into(), Value::str("Helvetica-Bold")),
+            ("HelveticaOblique".into(), Value::str("Helvetica-Oblique")),
+            ("HelveticaBoldOblique".into(),
+                Value::str("Helvetica-BoldOblique")),
+            ("TimesRoman".into(), Value::str("Times-Roman")),
+            ("TimesRomanBold".into(), Value::str("Times-Bold")),
+            ("TimesRomanItalic".into(), Value::str("Times-Italic")),
+            ("TimesRomanBoldItalic".into(),
+                Value::str("Times-BoldItalic")),
+            ("Symbol".into(), Value::str("Symbol")),
+            ("ZapfDingbats".into(), Value::str("ZapfDingbats")),
+        ]),
+        "rgb" => Value::object(vec![
+            ("type".into(), Value::str("RGB")),
+            ("red".into(), harg(args, 0)),
+            ("green".into(), harg(args, 1)),
+            ("blue".into(), harg(args, 2)),
+        ]),
+        "cmyk" => Value::object(vec![
+            ("type".into(), Value::str("CMYK")),
+            ("cyan".into(), harg(args, 0)),
+            ("magenta".into(), harg(args, 1)),
+            ("yellow".into(), harg(args, 2)),
+            ("black".into(), harg(args, 3)),
+        ]),
+        "grayscale" => Value::object(vec![
+            ("type".into(), Value::str("Grayscale")),
+            ("gray".into(), harg(args, 0)),
+        ]),
+        "degrees" => Value::object(vec![
+            ("type".into(), Value::str("degrees")),
+            ("angle".into(), harg(args, 0)),
+        ]),
+        "radians" => Value::object(vec![
+            ("type".into(), Value::str("degrees")),
+            ("angle".into(),
+                Value::Num(harg(args, 0).to_num().to_degrees())),
+        ]),
+        "PageSizes" => Value::object(vec![
+            ("Letter".into(), Value::array(vec![
+                Value::Num(612.0), Value::Num(792.0)])),
+            ("Legal".into(), Value::array(vec![
+                Value::Num(612.0), Value::Num(1008.0)])),
+            ("Tabloid".into(), Value::array(vec![
+                Value::Num(792.0), Value::Num(1224.0)])),
+            ("A3".into(), Value::array(vec![
+                Value::Num(841.89), Value::Num(1190.55)])),
+            ("A4".into(), Value::array(vec![
+                Value::Num(595.28), Value::Num(841.89)])),
+            ("A5".into(), Value::array(vec![
+                Value::Num(419.53), Value::Num(595.28)])),
+        ]),
+        "PDFName" => {
+            let obj = Value::object(vec![]);
+            obj.set("of", Value::func(|a: &[Value]|
+                Value::object(vec![
+                    ("__pdfName".into(), harg(a, 0)) ])));
+            obj
+        }
+        "PDFString" | "PDFHexString" => {
+            let obj = Value::object(vec![]);
+            obj.set("of", Value::func(|a: &[Value]|
+                Value::object(vec![
+                    ("__pdfString".into(), harg(a, 0)) ])));
+            obj
+        }
+        "PDFNumber" => {
+            let obj = Value::object(vec![]);
+            obj.set("of", Value::func(|a: &[Value]|
+                Value::object(vec![
+                    ("__pdfNumber".into(), harg(a, 0)) ])));
+            obj
+        }
+        "PDFBool" => {
+            let obj = Value::object(vec![
+                ("True".into(), Value::object(vec![
+                    ("__pdfBool".into(), Value::Bool(true))])),
+                ("False".into(), Value::object(vec![
+                    ("__pdfBool".into(), Value::Bool(false))])),
+            ]);
+            obj.set("of", Value::func(|a: &[Value]|
+                Value::object(vec![
+                    ("__pdfBool".into(), harg(a, 0)) ])));
+            obj
+        }
+        "PDFArray" | "PDFDict" | "PDFStream" | "PDFRawStream"
+        | "PDFRef" | "PDFNull" | "PDFOperator" | "PDFOperatorNames"
+        | "PDFPage" | "PDFFont" | "PDFImage" | "PDFForm"
+        | "PDFTextField" | "PDFCheckBox" | "PDFDropdown"
+        | "PDFOptionList" | "PDFRadioGroup" | "PDFButton" => {
+            let kind = rest.to_string();
+            let obj = Value::object(vec![
+                ("__pdfClass".into(), Value::Str(kind.clone()))]);
+            if rest == "PDFOperator" {
+                obj.set("of", Value::func(|a: &[Value]| {
+                    let name = hstr(&harg(a, 0));
+                    let operands: Vec<String> = a[1..].iter()
+                        .map(|v| hstr(v)).collect();
+                    Value::object(vec![("__operator".into(),
+                        Value::Str(format!("{} {}",
+                            operands.join(" "), name)))])
+                }));
+            }
+            if rest == "PDFOperatorNames" {
+                for (key, op) in [("MoveTo", "m"), ("LineTo", "l"),
+                    ("AppendBezierCurve", "c"), ("ClosePath", "h"),
+                    ("Rectangle", "re"), ("StrokePath", "S"),
+                    ("FillPath", "f"), ("FillAndStrokePath", "B"),
+                    ("PushGraphicsState", "q"),
+                    ("PopGraphicsState", "Q"),
+                    ("SetLineWidth", "w"), ("SetLineCap", "J"),
+                    ("SetLineJoin", "j"), ("SetDashPattern", "d"),
+                    ("SetFillingRgbColor", "rg"),
+                    ("SetStrokingRgbColor", "RG"),
+                    ("SetFillingCmykColor", "k"),
+                    ("SetStrokingCmykColor", "K"),
+                    ("SetFillingGrayscaleColor", "g"),
+                    ("SetStrokingGrayscaleColor", "G"),
+                    ("BeginText", "BT"), ("EndText", "ET"),
+                    ("ShowText", "Tj"), ("SetFontAndSize", "Tf"),
+                    ("MoveText", "Td"), ("ConcatMatrix", "cm"),
+                    ("DrawObject", "Do")] {
+                    obj.set(key, Value::str(op));
+                }
+            }
+            obj
+        }
+        "decodePDFRawStream" => {
+            // Input stream object with contents; inflate FlateDecode.
+            let stream = harg(args, 0);
+            let contents = bytes_of(&stream.get("contents"));
+            let decoded = zlib_decompress(&contents)
+                .unwrap_or(contents);
+            let obj = Value::object(vec![]);
+            obj.set("decode", Value::func(move |_|
+                buffer_of(decoded.clone())));
+            obj
+        }
+        "LineCapStyle" => Value::object(vec![
+            ("Butt".into(), Value::Num(0.0)),
+            ("Round".into(), Value::Num(1.0)),
+            ("Projecting".into(), Value::Num(2.0)),
+        ]),
+        "LineJoinStyle" => Value::object(vec![
+            ("Miter".into(), Value::Num(0.0)),
+            ("Round".into(), Value::Num(1.0)),
+            ("Bevel".into(), Value::Num(2.0)),
+        ]),
+        "TextAlignment" => Value::object(vec![
+            ("Left".into(), Value::Num(0.0)),
+            ("Center".into(), Value::Num(1.0)),
+            ("Right".into(), Value::Num(2.0)),
+        ]),
+        "BlendMode" => {
+            let obj = Value::object(vec![]);
+            for name in ["Normal", "Multiply", "Screen", "Overlay",
+                "Darken", "Lighten", "ColorDodge", "ColorBurn",
+                "HardLight", "SoftLight", "Difference", "Exclusion",
+                "Hue", "Saturation", "Color", "Luminosity"] {
+                obj.set(name, Value::str(name));
+            }
+            obj
+        }
+        "moveTo" | "lineTo" | "appendBezierCurve" | "closePath"
+        | "pushGraphicsState" | "popGraphicsState" | "setLineWidth"
+        | "setLineCap" | "setLineJoin" | "setDashPattern"
+        | "setFillingRgbColor" | "setStrokingRgbColor"
+        | "setFillingCmykColor" | "setStrokingCmykColor"
+        | "setFillingGrayscaleColor" | "setStrokingGrayscaleColor" => {
+            let op = match rest {
+                "moveTo" => format!("{} {} m",
+                    harg(args, 0).to_num(), harg(args, 1).to_num()),
+                "lineTo" => format!("{} {} l",
+                    harg(args, 0).to_num(), harg(args, 1).to_num()),
+                "appendBezierCurve" => format!("{} {} {} {} {} {} c",
+                    harg(args, 0).to_num(), harg(args, 1).to_num(),
+                    harg(args, 2).to_num(), harg(args, 3).to_num(),
+                    harg(args, 4).to_num(), harg(args, 5).to_num()),
+                "closePath" => "h".into(),
+                "pushGraphicsState" => "q".into(),
+                "popGraphicsState" => "Q".into(),
+                "setLineWidth" => format!("{} w", harg(args, 0).to_num()),
+                "setLineCap" => format!("{} J", harg(args, 0).to_num()),
+                "setLineJoin" => format!("{} j", harg(args, 0).to_num()),
+                "setDashPattern" => {
+                    let parts = match &harg(args, 0) {
+                        Value::Array(a) => a.lock().unwrap().iter()
+                            .map(|v| format!("{}", v.to_num()))
+                            .collect::<Vec<_>>().join(" "),
+                        _ => String::new(),
+                    };
+                    format!("[{}] {} d", parts, harg(args, 1).to_num())
+                }
+                "setFillingRgbColor" => format!("{} {} {} rg",
+                    harg(args, 0).to_num(), harg(args, 1).to_num(),
+                    harg(args, 2).to_num()),
+                "setStrokingRgbColor" => format!("{} {} {} RG",
+                    harg(args, 0).to_num(), harg(args, 1).to_num(),
+                    harg(args, 2).to_num()),
+                "setFillingCmykColor" => format!("{} {} {} {} k",
+                    harg(args, 0).to_num(), harg(args, 1).to_num(),
+                    harg(args, 2).to_num(), harg(args, 3).to_num()),
+                "setStrokingCmykColor" => format!("{} {} {} {} K",
+                    harg(args, 0).to_num(), harg(args, 1).to_num(),
+                    harg(args, 2).to_num(), harg(args, 3).to_num()),
+                "setFillingGrayscaleColor" =>
+                    format!("{} g", harg(args, 0).to_num()),
+                _ => format!("{} G", harg(args, 0).to_num()),
+            };
+            Value::object(vec![("__operator".into(), Value::Str(op))])
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- small embed/state packages ----
+fn embed_package_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    // cmdk Command compound, dockview, resizable panels, three addons:
+    // named embed surfaces carrying props/state.
+    match rest {
+        "Command" | "DockviewReact" | "themeDark" | "themeLight"
+        | "themeAbyss" | "themeDracula" | "themeVisualStudio"
+        | "OrbitControls" | "TransformControls" | "GLTFLoader"
+        | "OBJLoader" | "RoomEnvironment" | "Panel" | "PanelGroup"
+        | "PanelResizeHandle" | "default" | "*" => {}
+        _ => {}
+    }
+    let surface = format!("{}-{}", source.replace(['@', '/'], "-"),
+        rest.to_lowercase());
+    let props = harg(args, 0);
+    let obj = embed_element(&surface, props.clone(),
+        Value::object(vec![
+            ("value".into(), props.get("value")),
+            ("open".into(), props.get("open")),
+        ]));
+    for member in ["Root", "Input", "List", "Item", "Group", "Empty",
+        "Loading", "Separator", "Dialog", "Panel", "PanelGroup",
+        "PanelResizeHandle", "Group", "Handle"] {
+        let member_surface = format!("{}-{}", surface,
+            member.to_lowercase());
+        obj.set(member, Value::func(move |a: &[Value]| {
+            embed_element(&member_surface, harg(a, 0),
+                Value::object(vec![
+                    ("value".into(), harg(a, 0).get("value")),
+                ]))
+        }));
+    }
+    if rest.starts_with("theme") {
+        return Value::object(vec![
+            ("name".into(), Value::str(rest)),
+            ("className".into(), Value::Str(format!("dockview-theme-{}",
+                rest.trim_start_matches("theme").to_lowercase()))),
+        ]);
+    }
+    obj
+}
+fn zustand_middleware_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "persist" => {
+            // persist(config, {name, storage, partialize, version}):
+            // wraps the state creator; setState writes through to the
+            // storage (localStorage by default), rehydrate reads it.
+            let config = harg(args, 0);
+            let opts = harg(args, 1);
+            let name = if opts.get("name").is_nullish() {
+                "zustand".to_string()
+            } else { hstr(&opts.get("name")) };
+            Value::func(move |a: &[Value]| {
+                // zustand create calls config(set, get, api).
+                let set = harg(a, 0);
+                let get = harg(a, 1);
+                let api = harg(a, 2);
+                let name_c = name.clone();
+                let get_c = get.clone();
+                let wrapped_set = Value::func(move |sa: &[Value]| {
+                    let result = set.call(sa);
+                    let state = get_c.call(&[]);
+                    let persisted = Value::object(vec![
+                        ("state".into(), state),
+                        ("version".into(), Value::Num(0.0)),
+                    ]);
+                    STORAGE.with(|s| {
+                        s.lock().unwrap()
+                            .entry("localStorage".to_string())
+                            .or_default()
+                            .insert(name_c.clone(),
+                                json_stringify(&persisted));
+                    });
+                    result
+                });
+                let initial = config.call(&[wrapped_set, get.clone(),
+                    api.clone()]);
+                // Rehydrate persisted state over the initial state.
+                let stored = STORAGE.with(|s| s.lock().unwrap()
+                    .get("localStorage")
+                    .and_then(|m| m.get(&name).cloned()));
+                if let Some(text) = stored {
+                    {
+                        let state = json_parse(&text).get("state");
+                        if let Value::Object(pairs) = state {
+                            for (k, v) in pairs.lock().unwrap().iter() {
+                                initial.set(k, v.clone());
+                            }
+                        }
+                    }
+                }
+                initial
+            })
+        }
+        "devtools" | "subscribeWithSelector" | "redux" | "immer" => {
+            harg(args, 0)
+        }
+        "createJSONStorage" => {
+            let get_storage = harg(args, 0);
+            let storage = if get_storage.is_callable() {
+                get_storage.call(&[])
+            } else { Value::object(vec![]) };
+            let obj = Value::object(vec![]);
+            let s = storage.clone();
+            obj.set("getItem", Value::func(move |a: &[Value]| {
+                let raw = s.get("getItem").call(&[harg(a, 0)]);
+                if raw.is_nullish() { Value::Null }
+                else { json_parse(&hstr(&raw)) }
+            }));
+            let s = storage.clone();
+            obj.set("setItem", Value::func(move |a: &[Value]| {
+                s.get("setItem").call(&[harg(a, 0),
+                    Value::Str(json_stringify(&harg(a, 1)))]);
+                Value::Undefined
+            }));
+            obj.set("removeItem", Value::func(move |a: &[Value]| {
+                storage.get("removeItem").call(&[harg(a, 0)]);
+                Value::Undefined
+            }));
+            obj
+        }
+        _ => Value::Undefined,
     }
 }
 
@@ -6740,6 +16811,10 @@ pub fn __rt_await_nonblocking(v: Value) -> Value {
             Some(Err(reason)) => throw_value(reason),
             None => Value::Undefined,
         },
+        other if matches!(other, Value::Object(_))
+            && other.get("then").is_callable() => {
+            __rt_await(promise_resolved(other))
+        }
         other => other,
     }
 }

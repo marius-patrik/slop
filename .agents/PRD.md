@@ -369,8 +369,17 @@ PanelLoading 95.50% exact / 97.65% within 8/255, rest-vs-hover,
 pre-type-scale-fix). Not verified: identical-to-React shell,
 whole components crate compile (OOM in 6 GB VM, chunk evidence only),
 clap dispatch against live server. Remaining top losses: style-value,
-dynamic-class, host-import (drizzle execution, sharp, motion
-playback, embeds), host-binding.
+dynamic-class, wf2 async suspension. Host losses (2027-01-01,
+convert/losses-host): drizzle SQL/DDL builders + host-store
+execution, motion/gsap clock playback, sharp PNG/BMP/PPM pipeline
++ JPEG encode, tiptap/monaco/xyflow/xterm/three/ogl embeds with
+state, pdf-lib writer/loader, jszip/yaml/zlib/net/streams and
+~80 further packages implemented in the canonical value.rs +
+host.ts registry; import-stage recount over DockFlow:
+host-import ~1,016 -> ~210 approx (sharp 61 partial libvips
+formats, pg 17 + drizzle node-postgres 2 wire protocol,
+node:crypto 9 asymmetric, embedded-postgres 6 native binary,
+rest long tail), tsx host-binding import statements 240 -> 16.
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 
