@@ -26,6 +26,7 @@ const shared = {
 
 const registry: Registry = {
   schema: "slop.convert/1",
+  router: { module: "trpc.ts", export: "appRouter" },
   losses: [],
   stats: {
     reachable: 4, queries: 1, mutations: 3,
@@ -38,24 +39,24 @@ const registry: Registry = {
     {
       id: "health", kind: "query", auth: "public", inputSchema: null,
       inputExact: true, file: "trpc.ts", line: 10,
-      bodyRef: { module: "trpc.ts", line: 10 },
+      bodyRef: { module: "trpc.ts", line: 10 }, effects: ["read"],
     },
     {
       id: "files.copy", kind: "mutation", auth: "host",
       inputSchema: shared, inputExact: true, file: "files.ts", line: 197,
-      bodyRef: { module: "files.ts", line: 197 },
+      bodyRef: { module: "files.ts", line: 197 }, effects: ["write","host","destructive"],
       description: "Copy a file/directory (clipboard paste). Destination must not exist.",
     },
     {
       id: "files.move", kind: "mutation", auth: "protected",
       inputSchema: structuredClone(shared), inputExact: true,
-      file: "files.ts", line: 210, bodyRef: { module: "files.ts", line: 210 },
+      file: "files.ts", line: 210, bodyRef: { module: "files.ts", line: 210 }, effects: ["write"],
     },
     {
       id: "integrations.githubRepositories", kind: "query", auth: "protected",
       inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 100, default: 30 } } },
       inputExact: true, file: "gh.ts", line: 5,
-      bodyRef: { module: "gh.ts", line: 5 },
+      bodyRef: { module: "gh.ts", line: 5 }, effects: ["read"],
     },
   ],
 };

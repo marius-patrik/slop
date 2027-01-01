@@ -41,9 +41,6 @@ export {
 
 // ---------- MCP tools ----------
 
-const DESTRUCTIVE =
-  /(delete|remove|drop|truncate|purge|clear|revoke|disconnect|destroy|wipe|reset|forget|unlink|kill|terminate|mergepull|closeissue|closepull)/i;
-
 export interface McpTool {
   name: string;
   path: string;
@@ -52,6 +49,8 @@ export interface McpTool {
   description: string;
   inputSchema: JsonSchema;
   inputKind: "object" | "value" | "none";
+  auth: Procedure["auth"];
+  effects: string[];
 }
 
 function stripOptional(schema: JsonSchema): JsonSchema {
@@ -101,7 +100,7 @@ export function generateMcpTools(registry: Registry): McpTool[] {
     }
     const toolClass: McpTool["toolClass"] =
       p.kind === "query" ? "read"
-      : p.auth === "host" || DESTRUCTIVE.test(p.id.replaceAll(".", "")) ? "gated"
+      : p.effects.includes("host") || p.effects.includes("destructive") ? "gated"
       : "write";
     tools.push({
       name: `dockflow_${p.id.replaceAll(".", "_")}`,
@@ -119,6 +118,8 @@ export function generateMcpTools(registry: Registry): McpTool[] {
             : ""),
       inputSchema,
       inputKind,
+      auth: p.auth,
+      effects: p.effects,
     });
   }
   return tools.sort((a, b) => a.name.localeCompare(b.name));

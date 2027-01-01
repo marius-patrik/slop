@@ -33,10 +33,26 @@ export interface Procedure {
   bodyRef: { module: string; line: number };
   /** Doc comment immediately above the entry, when present. */
   description?: string;
+  /** Canonical effects: read|write, plus host/destructive when gated.
+   *  Derived once here; axum/clap/MCP projections read this, never
+   *  re-derive their own classification. */
+  effects: string[];
+}
+
+/** The one effects derivation for every surface. */
+export function effectsOf(id: string, kind: ProcedureKind, auth: AuthClass): string[] {
+  const effects = [kind === "query" ? "read" : "write"];
+  if (auth === "host") effects.push("host");
+  if (/(delete|remove|drop|truncate|purge|clear|revoke|disconnect|destroy|wipe|reset|forget|unlink|kill|terminate|mergepull|closeissue|closepull)/i
+      .test(id.replaceAll(".", ""))) effects.push("destructive");
+  return effects;
 }
 
 export interface Registry {
   schema: "slop.convert/1";
+  /** Converted router value the handlers live in: module + export.
+   *  Dispatch resolves every procedure id inside this one value. */
+  router: { module: string; export: string };
   procedures: Procedure[];
   losses: Loss[];
   stats: {

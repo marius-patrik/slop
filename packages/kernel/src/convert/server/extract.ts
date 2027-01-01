@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { splitTop, tokenize, type Tok } from "./scan";
-import type { AuthClass, JsonSchema, Loss, Procedure, Registry } from "./types";
+import { effectsOf, type AuthClass, type JsonSchema, type Loss, type Procedure, type Registry } from "./types";
 import { newZodState, zodToJsonSchema, type Expr, type ZodState } from "./zod-schema";
 
 const BASES: Record<string, AuthClass> = {
@@ -725,6 +725,7 @@ function finishProcedure(
     line: t[terminal.at]!.line,
     bodyRef: { module: mod.rel, line: t[terminal.at]!.line },
     description: entryLine ? docAbove(mod, entryLine) : undefined,
+    effects: effectsOf(path, terminal.name as "query" | "mutation", auth),
   });
 }
 
@@ -828,6 +829,7 @@ export function extractRegistry(root: string, opts: ExtractOptions = {}): Regist
   ctx.procedures.sort((a, b) => a.id.localeCompare(b.id));
   return {
     schema: "slop.convert/1",
+    router: { module: entryMod.rel, export: entryName },
     procedures: ctx.procedures,
     losses,
     stats: {
