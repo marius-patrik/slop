@@ -170,13 +170,15 @@ if (import.meta.main) { await (async () => {
     },
   });
   const cargoToml = join(outDir, "Cargo.toml");
-  writeFileSync(cargoToml, readFileSync(cargoToml, "utf8")
-    .replace("\n[workspace]\n",
-      `surface-rune = { path = "${join(SURFACES, "crates/surface-rune")}", optional = true }\n` +
-      `rune = { git = "https://github.com/anomalyco/rune", rev = "ec612a2eae9ed1c13a577b1124bf7c8a426ab6bc", features = ["tooling"], optional = true }\n` +
-      `\n[features]\nrune-shell = ["dep:surface-rune", "dep:rune"]\n` +
-      `\n[[example]]\nname = "rune_shell"\nrequired-features = ["rune-shell"]\n` +
-      `\n[workspace]\n`));
+  const toml = readFileSync(cargoToml, "utf8");
+  const extra =
+    `surface-rune = { path = "${join(SURFACES, "crates/surface-rune")}", optional = true }\n` +
+    `rune = { git = "https://github.com/anomalyco/rune", rev = "ec612a2eae9ed1c13a577b1124bf7c8a426ab6bc", features = ["tooling"], optional = true }\n` +
+    `\n[features]\nrune-shell = ["dep:surface-rune", "dep:rune"]\n` +
+    `\n[[example]]\nname = "rune_shell"\nrequired-features = ["rune-shell"]\n`;
+  writeFileSync(cargoToml, toml.includes("\n[profile.dev]\n")
+    ? toml.replace("\n[profile.dev]\n", `\n${extra}\n[profile.dev]\n`)
+    : toml.replace("\n[workspace]\n", `\n${extra}\n[workspace]\n`));
   mkdirSync(join(outDir, "examples"), { recursive: true });
   writeFileSync(join(outDir, "examples/rune_shell.rs"), runeExample);
   console.log(`emitted ${result.components.length} components, ` +
