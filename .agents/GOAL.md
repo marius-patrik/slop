@@ -42,3 +42,19 @@ language example, identical-to-React shell, self-hosting rewrite.
   measured (build time, size, RAM, execution speed, latency).
 - slop rewriting slop into Rust proven on a real module set.
 - Repo contents match PRD.md exactly; tests enforce the boundaries.
+
+## Full-conversion gate (Patrik, 2027-01-01 20:13 CET)
+
+Goal is NOT met until the full conversion is done. Full conversion:
+whole DockFlow converted in one command, losses zero except
+named-impossible with evidence, full shell rendering Rune + ratatui,
+live dispatch through one registry (axum/clap/MCP), whole converted
+app compiles and links, Rune identical to React proven by same-screen
+pixel diff.
+
+At that point Patrik gets ALL outputs he asked for, together:
+Rune UI screenshot identical to React, ratatui TUI snapshot, clap CLI
+commands (real help + invocation), full command tree, full file tree
+(in-place .rs beside .tsx), converted tree examples, performance
+comparisons vs original (build time, compiled size, RAM, execution
+speed, latency).
