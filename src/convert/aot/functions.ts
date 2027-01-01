@@ -14,7 +14,8 @@ import { discoverFiles } from "../frontend/project";
 import { lowerModule } from "../frontend/lower";
 import { loadAliases, makeResolver } from "../frontend/resolve";
 import {
-  emitExpr, emitFnBody, emitInterface, emitStmts, emitTypedWrapper,
+  emitExpr, emitFnBody, emitImportValue, emitInterface, emitStmts,
+  emitTypedWrapper,
   loss, makeEnv, rustStr, sanitizeIdent, sanitizeMod, schemaForType,
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
@@ -673,7 +674,13 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
             `export * from '${s.from ?? ""}' not re-emitted; importers resolve through the index to origin modules`);
           continue;
         }
-        if (n.local !== n.exported && !s.from) {
+        if (!s.from && !env.moduleNames.has(n.local)
+            && env.imports.has(n.local)) {
+          // Import-then-export (e.g. export { TextLayer } from a host
+          // import): the module must provide the exported item itself.
+          lines.push(`pub static ${sanitizeIdent(n.exported)}: LazyLock<Value> = ` +
+            `LazyLock::new(|| ${emitImportValue(env, env.imports.get(n.local)!)});`);
+        } else if (n.local !== n.exported && !s.from) {
           lines.push(`pub use self::${sanitizeIdent(n.local)} as ${sanitizeIdent(n.exported)};`);
         }
       }
