@@ -29,8 +29,17 @@ export type HostTier = "provided" | "partial";
 
 export type HostPackage = {
   tier: HostTier;
-  /** provided/partial symbols; "*" = namespace/default object provided */
+  /** implemented symbols; "*" = namespace/default object provided */
   symbols: readonly string[];
+  /**
+   * Listed symbols whose semantics are partial (loss remains, naming
+   * `remainder`). For a partial package without this list, every listed
+   * symbol is partial. Listed symbols not named here are fully provided
+   * even in a partial package (e.g. node:fs readFileSync).
+   */
+  partialSymbols?: readonly string[];
+  /** every symbol is provided (icon packages: data-driven) */
+  anySymbol?: boolean;
   /** for partial: what is NOT provided (named in the loss) */
   remainder?: string;
   /** one-line semantics note for docs/report */
@@ -99,11 +108,13 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   "lucide-react": {
     tier: "provided",
     symbols: ["*"],
+    anySymbol: true,
     note: "icon components as Icon nodes with real SVG path data extracted from the app's node_modules at conversion time",
   },
   "@hugeicons/core-free-icons": {
     tier: "provided",
     symbols: ["*"],
+    anySymbol: true,
     note: "icon data arrays with real SVG path data extracted at conversion time",
   },
   "@hugeicons/react": {
@@ -127,6 +138,7 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   },
   "node:fs": {
     tier: "partial",
+    partialSymbols: [],
     symbols: [
       "existsSync", "readFileSync", "writeFileSync", "appendFileSync",
       "readdirSync", "mkdirSync", "rmSync", "mkdtempSync", "statSync",
@@ -139,6 +151,7 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   },
   "node:fs/promises": {
     tier: "partial",
+    partialSymbols: [],
     symbols: [
       "readFile", "writeFile", "appendFile", "readdir", "mkdir", "rm",
       "mkdtemp", "stat", "lstat", "rename", "copyFile", "cp", "symlink",
@@ -149,6 +162,7 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   },
   "node:crypto": {
     tier: "partial",
+    partialSymbols: [],
     symbols: ["randomUUID", "randomBytes", "createHash", "createHmac",
       "timingSafeEqual", "default", "*"],
     remainder: "asymmetric keys/sign/verify/cipher are not provided (no crypto crate in the emitted workspace yet)",
@@ -175,6 +189,7 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   },
   "node:child_process": {
     tier: "partial",
+    partialSymbols: ["spawn", "execFile", "exec"],
     symbols: ["spawnSync", "execFileSync", "execSync", "spawn",
       "execFile", "exec", "default", "*"],
     remainder: "async spawn returns a completed-process object (no live stdio streaming / event emitter yet)",
@@ -207,6 +222,9 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   },
   "motion/react": {
     tier: "partial",
+    partialSymbols: ["motion", "AnimatePresence", "useReducedMotion",
+      "useSpring", "animate", "animateValue", "useInView",
+      "useAnimationFrame", "useScroll"],
     symbols: [
       "motion", "AnimatePresence", "MotionConfig", "LayoutGroup",
       "useReducedMotion", "useMotionValue", "motionValue", "useTransform",
@@ -243,6 +261,7 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   },
   "@trpc/server": {
     tier: "partial",
+    partialSymbols: ["initTRPC", "experimental_standaloneMiddleware"],
     symbols: ["initTRPC", "TRPCError", "experimental_standaloneMiddleware"],
     remainder: "procedure execution/transport is the generated axum registry's job; builders produce procedure data",
     note: "initTRPC builder chain (router/procedure/input/output/query/mutation/use) as data; TRPCError with code/message",
@@ -254,8 +273,12 @@ export function hostSymbolTier(source: string, imported: string):
     HostTier | null {
   const pkg = HOST_BINDINGS[source];
   if (!pkg) return null;
-  if (pkg.symbols.includes("*") || pkg.symbols.includes(imported))
-    return pkg.tier;
+  if (pkg.anySymbol || pkg.symbols.includes(imported)
+    || (imported === "*" && pkg.symbols.includes("*"))) {
+    if (pkg.tier === "provided") return "provided";
+    if (!pkg.partialSymbols) return "partial";
+    return pkg.partialSymbols.includes(imported) ? "partial" : "provided";
+  }
   return null;
 }
 

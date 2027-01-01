@@ -57,6 +57,9 @@ impl Value {
             _ => true,
         }
     }
+    pub fn is_callable(&self) -> bool {
+        matches!(self, Value::Func(_) | Value::FuncMut(_) | Value::Host(_))
+    }
     pub fn is_nullish(&self) -> bool {
         matches!(self, Value::Null | Value::Undefined)
     }
@@ -203,6 +206,10 @@ pub fn host_call(name: &str, args: &[Value]) -> Value {
 pub fn host_member(name: &str) -> Option<Value> {
     let n = normalize_host_name(name);
     match n.as_str() {
+        "Math.PI" => Some(Value::Num(std::f64::consts::PI)),
+        "Math.E" => Some(Value::Num(std::f64::consts::E)),
+        "Number.MAX_SAFE_INTEGER" => Some(Value::Num(9007199254740991.0)),
+        "Number.MIN_SAFE_INTEGER" => Some(Value::Num(-9007199254740991.0)),
         "node:path.sep" | "path.sep" => Some(Value::s("/")),
         "node:path.delimiter" | "path.delimiter" => Some(Value::s(":")),
         "node:os.EOL" => Some(Value::s("\n")),
@@ -2115,9 +2122,174 @@ fn storage_object(name: &'static str) -> Value {
     obj
 }
 
+fn js_global_member(global: &str, key: &str, args: &[Value]) -> Value {
+    match (global, key) {
+        ("Math", "floor") => Value::Num(harg(args, 0).to_num().floor()),
+        ("Math", "ceil") => Value::Num(harg(args, 0).to_num().ceil()),
+        ("Math", "round") => Value::Num(harg(args, 0).to_num().round()),
+        ("Math", "trunc") => Value::Num(harg(args, 0).to_num().trunc()),
+        ("Math", "abs") => Value::Num(harg(args, 0).to_num().abs()),
+        ("Math", "sqrt") => Value::Num(harg(args, 0).to_num().sqrt()),
+        ("Math", "pow") => Value::Num(
+            harg(args, 0).to_num().powf(harg(args, 1).to_num())),
+        ("Math", "min") => Value::Num(args.iter().map(|v| v.to_num())
+            .fold(f64::INFINITY, f64::min)),
+        ("Math", "max") => Value::Num(args.iter().map(|v| v.to_num())
+            .fold(f64::NEG_INFINITY, f64::max)),
+        ("Math", "sign") => Value::Num(harg(args, 0).to_num().signum()),
+        ("Math", "log") => Value::Num(harg(args, 0).to_num().ln()),
+        ("Math", "exp") => Value::Num(harg(args, 0).to_num().exp()),
+        ("Math", "random") => Value::Num(
+            (random_bytes(4).iter().fold(0u32, |a, b| (a << 8) | *b as u32)
+                as f64) / u32::MAX as f64),
+        ("JSON", "stringify") => Value::Str(
+            harg(args, 0).to_json().to_string()),
+        ("JSON", "parse") => {
+            let text = hstr(&harg(args, 0));
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => json_to_value(&v),
+                Err(e) => panic!("SyntaxError: {}", e),
+            }
+        }
+        ("Object", "keys") => Value::arr(match harg(args, 0) {
+            Value::Object(o) => o.borrow().keys()
+                .map(|k| Value::Str(k.clone())).collect(),
+            Value::Array(a) => (0..a.borrow().len())
+                .map(|i| Value::Str(i.to_string())).collect(),
+            _ => vec![],
+        }),
+        ("Object", "values") => Value::arr(match harg(args, 0) {
+            Value::Object(o) => o.borrow().values().cloned().collect(),
+            _ => vec![],
+        }),
+        ("Object", "entries") => Value::arr(match harg(args, 0) {
+            Value::Object(o) => o.borrow().iter()
+                .map(|(k, v)| Value::arr(
+                    vec![Value::Str(k.clone()), v.clone()]))
+                .collect(),
+            _ => vec![],
+        }),
+        ("Object", "assign") => {
+            let target = harg(args, 0);
+            for src in args.iter().skip(1) {
+                if let Value::Object(o) = src {
+                    for (k, v) in o.borrow().iter() {
+                        target.set_member(k, v.clone());
+                    }
+                }
+            }
+            target
+        }
+        ("Object", "fromEntries") => {
+            let obj = Value::obj(vec![]);
+            if let Value::Array(a) = harg(args, 0) {
+                for pair in a.borrow().iter() {
+                    if let Value::Array(kv) = pair {
+                        let kv = kv.borrow();
+                        if kv.len() == 2 {
+                            obj.set_member(&hstr(&kv[0]), kv[1].clone());
+                        }
+                    }
+                }
+            }
+            obj
+        }
+        ("Object", "freeze") | ("Object", "seal") => harg(args, 0),
+        ("Array", "isArray") => Value::Bool(
+            matches!(harg(args, 0), Value::Array(_))),
+        ("Array", "from") => match harg(args, 0) {
+            Value::Array(a) => {
+                let map = harg(args, 1);
+                if map.is_callable() {
+                    Value::arr(a.borrow().iter().enumerate()
+                        .map(|(i, v)| map.call(
+                            &[v.clone(), Value::Num(i as f64)]))
+                        .collect())
+                } else { Value::arr(a.borrow().clone()) }
+            }
+            Value::Str(s) => Value::arr(s.chars()
+                .map(|c| Value::Str(c.to_string())).collect()),
+            _ => Value::arr(vec![]),
+        },
+        ("Array", "of") => Value::arr(args.to_vec()),
+        ("String", "fromCharCode") => Value::Str(args.iter()
+            .filter_map(|v| char::from_u32(v.to_num() as u32)).collect()),
+        ("Number", "isInteger") => Value::Bool({
+            let n = harg(args, 0).to_num();
+            n.is_finite() && n.fract() == 0.0
+        }),
+        ("Number", "isNaN") => Value::Bool(harg(args, 0).to_num().is_nan()),
+        ("Number", "isFinite") => Value::Bool(
+            harg(args, 0).to_num().is_finite()),
+        ("Number", "parseInt") => Value::Num(
+            hstr(&harg(args, 0)).trim().parse().unwrap_or(f64::NAN)),
+        ("Number", "parseFloat") => Value::Num(
+            hstr(&harg(args, 0)).trim().parse().unwrap_or(f64::NAN)),
+        ("Promise", "resolve") => promise_of(harg(args, 0)),
+        ("Promise", "reject") => promise_of(harg(args, 0)),
+        ("Promise", "all") => match harg(args, 0) {
+            Value::Array(a) => promise_of(Value::arr(a.borrow().clone())),
+            _ => promise_of(Value::arr(vec![])),
+        },
+        ("Date", "now") => Value::Num(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as f64).unwrap_or(0.0)),
+        _ => Value::Undefined,
+    }
+}
+fn json_to_value(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) =>
+            Value::Num(n.as_f64().unwrap_or(f64::NAN)),
+        serde_json::Value::String(s) => Value::Str(s.clone()),
+        serde_json::Value::Array(a) =>
+            Value::arr(a.iter().map(json_to_value).collect()),
+        serde_json::Value::Object(o) => Value::Object(Rc::new(
+            RefCell::new(o.iter()
+                .map(|(k, v)| (k.clone(), json_to_value(v))).collect()))),
+    }
+}
+
 fn host_dispatch(name: &str, args: &[Value]) -> Value {
     let n = normalize_host_name(name);
     let n = n.as_str();
+    // JS globals routed as Host values (String(x), Math.floor, ...).
+    match n {
+        "String" => return Value::Str(harg(args, 0).to_js_string()),
+        "Number" => return Value::Num(harg(args, 0).to_num()),
+        "Boolean" => return Value::Bool(harg(args, 0).truthy()),
+        "Array" => {
+            if args.len() == 1 {
+                if let Value::Num(len) = harg(args, 0) {
+                    return Value::arr(vec![Value::Undefined;
+                        len.max(0.0) as usize]);
+                }
+            }
+            return Value::arr(args.to_vec());
+        }
+        "Object" => return harg(args, 0),
+        "Symbol" => return Value::Str(format!("Symbol({})",
+            hstr(&harg(args, 0)))),
+        "BigInt" => return Value::Num(harg(args, 0).to_num()),
+        "parseInt" => return Value::Num(
+            hstr(&harg(args, 0)).trim().parse().unwrap_or(f64::NAN)),
+        "parseFloat" => return Value::Num(
+            hstr(&harg(args, 0)).trim().parse().unwrap_or(f64::NAN)),
+        "isNaN" => return Value::Bool(harg(args, 0).to_num().is_nan()),
+        "isFinite" => return Value::Bool(
+            harg(args, 0).to_num().is_finite()),
+        "encodeURIComponent" | "decodeURIComponent"
+        | "encodeURI" | "decodeURI" => return harg(args, 0),
+        _ => {}
+    }
+    if let Some((global, key)) = n.split_once('.') {
+        if matches!(global, "Math" | "JSON" | "Object" | "Array"
+            | "String" | "Number" | "Promise" | "console" | "Date") {
+            return js_global_member(global, key, args);
+        }
+    }
     // Legacy bare t() from useTranslation fallback objects.
     if n == "t" || n == "i18n.t" { return i18n_t(args); }
     match n {
@@ -2128,6 +2300,31 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
                 ("i18n", i18n_object()),
                 ("ready", Value::Bool(true)),
             ]);
+        }
+        "react-i18next.Trans" => {
+            let props = harg(args, 0);
+            let key = props.member("i18nKey");
+            let text = if key.is_nullish() {
+                props.member("defaults")
+            } else {
+                i18n_t(&[key, props.member("values")])
+            };
+            return react_element(Value::s("span"), props,
+                vec![Value::Str(text.to_js_string())]);
+        }
+        "react-i18next.withTranslation" => {
+            return Value::func(|a: &[Value]| {
+                let comp = harg(a, 0);
+                Value::func(move |props: &[Value]| {
+                    let p = harg(props, 0);
+                    p.set_member("t", Value::func(|x: &[Value]| i18n_t(x)));
+                    p.set_member("i18n", i18n_object());
+                    comp.call(&[p])
+                })
+            });
+        }
+        "react-i18next.useSSR" => {
+            return Value::arr(vec![Value::func(|a: &[Value]| i18n_t(a)), i18n_object()]);
         }
         "react-i18next.initReactI18next" => {
             return Value::obj(vec![("type", Value::s("3rdParty")),
@@ -2169,6 +2366,20 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         "@tanstack/react-query.useMutation" => return use_mutation(args),
         "@tanstack/react-query.useQueryClient"
         | "@tanstack/react-query.QueryClient" => return query_client(),
+        "@tanstack/react-query.keepPreviousData" => return harg(args, 0),
+        "@tanstack/react-query.QueryCache"
+        | "@tanstack/react-query.MutationCache" => {
+            return Value::obj(vec![
+                ("__queryCache", Value::Bool(true)),
+                ("findAll", Value::func(|_| Value::arr(vec![]))),
+                ("subscribe", Value::func(|_|
+                    Value::func(|_| Value::Undefined))),
+                ("clear", Value::func(|_| {
+                    QUERY_CACHE.with(|c| c.borrow_mut().clear());
+                    Value::Undefined
+                })),
+            ]);
+        }
         "@tanstack/react-query.useIsFetching"
         | "@tanstack/react-query.useIsMutating" => return Value::Num(0.0),
         "@tanstack/react-query.useQueries" => {
@@ -2680,6 +2891,13 @@ fn bun_test_call(rest: &str, args: &[Value]) -> Value {
             Value::Undefined
         }
         "jest.fn" => mock_fn(harg(args, 0)),
+        "jest" => Value::obj(vec![
+            ("fn", Value::func(|a: &[Value]| mock_fn(harg(a, 0)))),
+            ("spyOn", Value::func(|a: &[Value]| bun_test_call("spyOn", a))),
+            ("mock", Value::func(|_| Value::Undefined)),
+            ("useFakeTimers", Value::func(|_| Value::Undefined)),
+            ("useRealTimers", Value::func(|_| Value::Undefined)),
+        ]),
         "setSystemTime" => Value::Undefined,
         "__run" => {
             let (passed, total, failures) = host_run_tests();
@@ -2734,7 +2952,7 @@ fn zod_call(rest: &str, args: &[Value]) -> Value {
 
 fn motion_call(rest: &str, args: &[Value]) -> Value {
     match rest {
-        "useMotionValue" | "motionValue" => {
+        "useMotionValue" | "motionValue" | "MotionValue" => {
             motion_value(harg(args, 0).to_num())
         }
         "useReducedMotion" => Value::Bool(false),
@@ -3418,7 +3636,10 @@ fn drizzle_call(rest: &str, args: &[Value]) -> Value {
             ("table", harg(args, 0)),
             ("config", harg(args, 1)),
         ]),
-        "count" => sql_expr("count", args),
+        "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "and" | "or"
+        | "not" | "isNull" | "isNotNull" | "inArray" | "notInArray"
+        | "like" | "ilike" | "is" | "asc" | "desc" | "count" | "exists"
+        | "between" | "notBetween" => sql_expr(rest, args),
         _ => sql_expr(rest, args),
     }
 }
@@ -3513,6 +3734,9 @@ fn drizzle_pg_call(rest: &str, args: &[Value]) -> Value {
         "PgDialect" | "PgTable" => Value::obj(vec![
             ("__class", Value::s(rest)),
         ]),
+        "text" | "varchar" | "integer" | "serial" | "bigint"
+        | "boolean" | "jsonb" | "uuid" | "timestamp" | "real"
+        | "doublePrecision" => column_builder(rest, args),
         _ => column_builder(rest, args),
     }
 }
@@ -3534,6 +3758,13 @@ fn trpc_call(rest: &str, args: &[Value]) -> Value {
                 ("cause", opts.member("cause")),
             ])
         }
+        "experimental_standaloneMiddleware" => Value::obj(vec![
+            ("__middleware", Value::Bool(true)),
+            ("create", Value::func(|a: &[Value]| Value::obj(vec![
+                ("__middleware", Value::Bool(true)),
+                ("fn", harg(a, 0)),
+            ]))),
+        ]),
         "initTRPC" => trpc_builder(Value::obj(vec![])),
         _ => {
             if rest.starts_with("initTRPC.") {

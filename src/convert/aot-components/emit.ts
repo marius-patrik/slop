@@ -154,6 +154,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
       `(args: &[Value]) -> Value { let _ = args; ` +
       `host(${rustStr("wf1:" + r.module + "#" + r.name)}).call(args) }`);
   }
+  if (wf1Files.size === 0) wf1Files.set("mod.rs", ["// no wf1 refs\n"]);
   writeModTree(join(src, "wf1"),
     new Map([...wf1Files].map(([k, v]) => [k, v.join("\n") + "\n"])),
     written);

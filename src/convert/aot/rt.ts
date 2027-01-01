@@ -117,6 +117,7 @@ impl Value {
             Value::Host(n) => {
                 let last = n.rsplit('.').next().unwrap_or("");
                 if matches!(last, "default" | "*" | "Children" | "motion"
+                    | "Math" | "JSON" | "console" | "Reflect"
                     | "z" | "promises" | "frame" | "types" | "Fragment"
                     | "Suspense" | "StrictMode") { "object" }
                 else { "function" }
@@ -1076,7 +1077,8 @@ pub fn parse_float(s: &str) -> Value {
 pub fn global(name: &str) -> Value {
     match name {
         "Math" | "JSON" | "Object" | "Array" | "String" | "Number" | "Boolean"
-        | "Promise" | "console" | "Date" | "Reflect" => marker_obj(name),
+        | "Promise" | "console" | "Date" | "Reflect" =>
+            Value::Host(name.into()),
         "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" =>
             Value::func(|a| Value::object(vec![
                 ("name".into(), Value::Str("Error".into())),

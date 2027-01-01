@@ -1,0 +1,318 @@
+// Host bindings (issue #111): canonical registry, loss suppression,
+// real Rust semantics in both workflows, proof component exercising
+// i18n + icon paths + query cache.
+import { describe, expect, test } from "bun:test";
+import { execSync } from "node:child_process";
+import {
+  mkdirSync, mkdtempSync, readFileSync, writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { HOST_BINDINGS, hostImportLossMessage } from "../src/convert/host";
+import { extractIcons } from "../src/convert/host-icons";
+import { lowerModule } from "../src/convert/frontend/lower";
+import { loadAliases, makeResolver } from "../src/convert/frontend/resolve";
+import { convertFunctions } from "../src/convert/aot/functions";
+import { emitCrate } from "../src/convert/aot-components/emit";
+
+const CARGO = `${process.env.HOME}/.cargo/bin/cargo`;
+const SCRATCH = join(import.meta.dir, "..", "..");
+const SURFACES = join(import.meta.dir, "..", "surfaces");
+
+describe("host registry", () => {
+  test("every registry symbol is implemented in a Rust runtime", () => {
+    const support = readFileSync(
+      join(import.meta.dir, "..", "src/convert/aot/support.rs"), "utf8");
+    const rtHost = readFileSync(
+      join(import.meta.dir, "..", "src/convert/aot/rt-host.ts"), "utf8");
+    const component = readFileSync(join(import.meta.dir, "..",
+      "src/convert/aot-components/component.ts"), "utf8");
+    const missing: string[] = [];
+    for (const [source, pkg] of Object.entries(HOST_BINDINGS)) {
+      if (pkg.symbols.includes("*")) continue; // icon packages: data-driven
+      for (const sym of pkg.symbols) {
+        if (sym === "default" || sym === "*") continue;
+        const implemented = support.includes(`"${sym}"`)
+          || support.includes(`.${sym}"`)
+          || rtHost.includes(`"${sym}"`)
+          || component.includes(`"${sym}"`)
+          // hooks are dispatched by name in component emission
+          || /^use[A-Z]/.test(sym);
+        if (!implemented) missing.push(`${source}.${sym}`);
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  test("loss message: provided suppresses, partial/missing names symbols", () => {
+    expect(hostImportLossMessage("react-i18next",
+      [{ imported: "useTranslation" }])).toBeNull();
+    expect(hostImportLossMessage("zod", [{ imported: "z" }])).toBeNull();
+    expect(hostImportLossMessage("node:path",
+      [{ imported: "default" }, { imported: "join" }])).toBeNull();
+    const partial = hostImportLossMessage("node:fs",
+      [{ imported: "readFileSync" }, { imported: "createReadStream" }]);
+    expect(partial).toContain("createReadStream");
+    expect(partial).not.toContain("readFileSync");
+    expect(hostImportLossMessage("sharp", [{ imported: "default" }]))
+      .toContain("sharp");
+    const drizzle = hostImportLossMessage("drizzle-orm",
+      [{ imported: "eq" }]);
+    expect(drizzle).toContain("partial");
+    expect(drizzle).toContain("Postgres");
+  });
+
+  test("frontend: provided imports emit no host-import loss", () => {
+    const root = mkdtempSync(join(SCRATCH, "host-frontend-"));
+    writeFileSync(join(root, "tsconfig.json"), "{}");
+    const src = `
+import { useTranslation } from "react-i18next";
+import { z } from "zod";
+import { readFileSync, createReadStream } from "node:fs";
+import sharp from "sharp";
+export const x = [useTranslation, z, readFileSync, createReadStream, sharp];
+`;
+    const { module: lowered } = lowerModule("src/x.ts", src,
+      makeResolver(root, loadAliases(root)));
+    const losses = lowered.losses;
+    const host = losses.filter((l) => l.construct === "convert/host-import");
+    expect(host.length).toBe(2);
+    expect(host.map((l) => l.message).join("\n")).toContain("createReadStream");
+    expect(host.map((l) => l.message).join("\n")).toContain("sharp");
+    expect(host.map((l) => l.message).join("\n"))
+      .not.toContain("react-i18next");
+  });
+
+  test("icon extraction reads lucide alias path data", () => {
+    const root = mkdtempSync(join(SCRATCH, "host-icons-"));
+    const iconsDir = join(root, "node_modules/lucide-react/dist/esm/icons");
+    mkdirSync(iconsDir, { recursive: true });
+    writeFileSync(join(iconsDir, "trash.mjs"), `
+const __iconData = { name: "trash", size: 24, node: [
+  ["path", { d: "M3 6h18", key: "a" }],
+] };
+const Trash = createLucideIcon(__iconData);
+export { __iconData, Trash as default };
+`);
+    writeFileSync(join(root,
+      "node_modules/lucide-react/dist/esm/lucide-react.mjs"),
+      `export { default as Trash, default as Trash2 } from './icons/trash.mjs';\n`);
+    const icons = extractIcons(root, "lucide-react");
+    expect(icons.get("Trash2")?.node).toEqual([["path", { d: "M3 6h18" }]]);
+  });
+});
+
+describe("workflow 1 host semantics execute", () => {
+  test("path/zod/crypto/cn/i18n/query/motion/fs/bun:test", async () => {
+    const app = mkdtempSync(join(SCRATCH, "host-wf1-app-"));
+    mkdirSync(join(app, "src"), { recursive: true });
+    writeFileSync(join(app, "tsconfig.json"), "{}");
+    writeFileSync(join(app, "src/host-fixture.ts"), `
+import path, { join as pathJoin } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
+import { cn } from "cn";
+import i18n from "i18next";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { describe, test, expect } from "bun:test";
+import { motionValue, useTransform } from "motion/react";
+import sharp from "sharp";
+
+export function joined(): string {
+  return path.join("a", "b", "..", "c.txt") + "|" + pathJoin("x", "y")
+    + "|" + path.basename("/a/b/c.txt", ".txt") + "|" + path.sep;
+}
+export function schemaCheck(): string {
+  const schema = z.object({
+    name: z.string().min(2),
+    age: z.number().int().optional(),
+    role: z.enum(["admin", "user"]).default("user"),
+  });
+  const ok = schema.safeParse({ name: "Patrik", extra: 1 });
+  const bad = schema.safeParse({ name: "P", age: 1.5 });
+  return JSON.stringify({ ok: ok.success, role: ok.data.role,
+    extra: ok.data.extra ?? null, bad: bad.success,
+    issues: bad.success ? 0 : bad.error.issues.length });
+}
+export function hashAbc(): string {
+  return createHash("sha256").update("abc").digest("hex")
+    + "|" + randomUUID().length;
+}
+export function merged(): string {
+  return cn("p-2 text-sm", ["p-4", { hidden: false, "text-red-500": true }]);
+}
+export function translated(): string {
+  i18n.addResourceBundle("en", "translation", {
+    files: { count_one: "{{count}} file", count_other: "{{count}} files" },
+    hello: "Hello {{name}}",
+  }, true, true);
+  return i18n.t("files.count", { count: 3 }) + "|"
+    + i18n.t("hello", { name: "Patrik" }) + "|"
+    + i18n.t("missing.key", { defaultValue: "fallback" });
+}
+let queryCalls = 0;
+export function queried(): string {
+  const first = useQuery({ queryKey: ["files"],
+    queryFn: () => { queryCalls += 1; return [{ name: "main.ts" }]; } });
+  const second = useQuery({ queryKey: ["files"],
+    queryFn: () => { queryCalls += 1; return []; } });
+  const client = useQueryClient();
+  const cached = client.getQueryData(["files"]);
+  return first.data[0].name + "|" + second.data[0].name + "|"
+    + cached[0].name + "|" + queryCalls + "|" + first.status;
+}
+export function motionCheck(): string {
+  const mv = motionValue(0.5);
+  const doubled = useTransform(mv, (v: number) => v * 2);
+  mv.set(0.75);
+  return String(mv.get()) + "|" + String(doubled.get());
+}
+export function fsRoundtrip(file: string): string {
+  writeFileSync(file, "host-fs-ok");
+  return String(readFileSync(file, "utf8"));
+}
+export function registerTests(): string {
+  describe("fixture", () => {
+    test("adds", () => { expect(1 + 1).toBe(2); });
+    test("contains", () => { expect([1, 2]).toContain(2); });
+  });
+  return "registered";
+}
+export const sharpRef = sharp;
+`);
+    const out = mkdtempSync(join(SCRATCH, "host-wf1-out-"));
+    const result = await convertFunctions(app, out);
+    expect(result.modulesEmitted).toBe(1);
+    const sharpHost = readFileSync(join(out,
+      "src/__slop/host/sharp.rs"), "utf8");
+    expect(sharpHost).toContain("host binding not provided: sharp");
+    const fsHost = readFileSync(join(out,
+      "src/__slop/host/node_fs.rs"), "utf8");
+    expect(fsHost).toContain("host_call");
+    expect(fsHost).not.toContain("panic!");
+    mkdirSync(join(out, "examples"), { recursive: true });
+    const dataFile = join(out, "roundtrip.txt");
+    writeFileSync(join(out, "examples/host_smoke.rs"), `
+#![allow(non_snake_case)]
+use converted_app::__slop::rt::{host_call, Value};
+use converted_app::src::host_fixture as f;
+fn s(v: Value) -> String { v.to_string_js() }
+fn main() {
+    println!("joined={}", s(f::joined(&[])));
+    println!("schema={}", s(f::schemaCheck(&[])));
+    println!("hash={}", s(f::hashAbc(&[])));
+    println!("merged={}", s(f::merged(&[])));
+    println!("translated={}", s(f::translated(&[])));
+    println!("queried={}", s(f::queried(&[])));
+    println!("motion={}", s(f::motionCheck(&[])));
+    println!("fs={}", s(f::fsRoundtrip(&[Value::str("${dataFile}")])));
+    println!("tests={}", s(f::registerTests(&[])));
+    let run = host_call("bun:test", "__run", &[]);
+    println!("testrun={}/{} failures={}", run.get("passed").to_num(),
+        run.get("total").to_num(),
+        run.get("failures").iter_values().len());
+}
+`);
+    const run = execSync(`${CARGO} run --offline --example host_smoke`, {
+      cwd: out, encoding: "utf8", timeout: 300_000,
+      env: { ...process.env, CARGO_BUILD_JOBS: "2" },
+    });
+    expect(run).toContain("joined=a/c.txt|x/y|c|/");
+    expect(run).toContain('"ok":true');
+    expect(run).toContain('"role":"user"');
+    expect(run).toContain('"bad":false');
+    expect(run).toContain(
+      "hash=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|36");
+    expect(run).toContain("merged=text-sm p-4 text-red-500");
+    expect(run).toContain("translated=3 files|Hello Patrik|fallback");
+    expect(run).toContain("queried=main.ts|main.ts|main.ts|1|success");
+    expect(run).toContain("motion=0.75|1.5");
+    expect(run).toContain("fs=host-fs-ok");
+    expect(run).toContain("testrun=2/2 failures=0");
+  }, 300_000);
+});
+
+describe("workflow 2 proof component: i18n + icon + query", () => {
+  test("renders translated text, icon paths, query data", () => {
+    const app = mkdtempSync(join(SCRATCH, "host-wf2-app-"));
+    mkdirSync(join(app, "src"), { recursive: true });
+    const iconsDir = join(app, "node_modules/lucide-react/dist/esm/icons");
+    mkdirSync(iconsDir, { recursive: true });
+    writeFileSync(join(iconsDir, "search.mjs"), `
+const __iconData = { name: "search", size: 24, node: [
+  ["path", { d: "m21 21-4.34-4.34", key: "a" }],
+  ["circle", { cx: "11", cy: "11", r: "8", key: "b" }],
+] };
+const Search = createLucideIcon(__iconData);
+export { __iconData, Search as default };
+`);
+    writeFileSync(join(app,
+      "node_modules/lucide-react/dist/esm/lucide-react.mjs"),
+      `export { default as Search } from './icons/search.mjs';\n`);
+    writeFileSync(join(app, "tsconfig.json"), "{}");
+    const file = "src/HostProof.tsx";
+    const src = `
+import { useTranslation } from "react-i18next";
+import { useQuery } from "@tanstack/react-query";
+import { Search } from "lucide-react";
+import { cn } from "cn";
+export function HostProof() {
+  const { t } = useTranslation();
+  const q = useQuery({ queryKey: ["files"],
+    queryFn: () => [{ name: "main.ts" }] });
+  return (
+    <div className="flex">
+      <Search />
+      <span>{t("files.count", { count: 3 })}</span>
+      <span>{q.data?.[0]?.name}</span>
+      <span>{cn("p-2", "p-4")}</span>
+    </div>
+  );
+}
+`;
+    writeFileSync(join(app, file), src);
+    const { module, components } = lowerModule(file, src,
+      makeResolver(app, loadAliases(app)));
+    const frontendLosses = module.losses;
+    expect(frontendLosses.filter(
+      (l) => l.construct === "convert/host-import")).toEqual([]);
+    const out = mkdtempSync(join(SCRATCH, "host-wf2-out-"));
+    const result = emitCrate([module], components, {
+      appPath: app,
+      outDir: out,
+      crateName: "host-proof",
+      surfaceNodePath: join(SURFACES, "crates/surface-node"),
+      mainRs: `
+use host_proof::components::src::host_proof::HostProof;
+use host_proof::support::*;
+fn main() {
+    host_register_translations("en", Value::obj(vec![
+        ("files", Value::obj(vec![
+            ("count_one", Value::s("{{count}} file")),
+            ("count_other", Value::s("{{count}} files")),
+        ])),
+    ]));
+    let mut proof = HostProof::new(Value::obj(vec![]));
+    let tree = proof.render();
+    println!("{}", serde_json::to_string_pretty(&tree).unwrap());
+    println!("host log: {:?}", host_log());
+}
+`,
+    });
+    const hostLosses = result.losses.filter(
+      (l) => l.construct === "wf2/host-binding");
+    expect(hostLosses).toEqual([]);
+    const iconsRs = readFileSync(join(out, "src/icons.rs"), "utf8");
+    expect(iconsRs).toContain("m21 21-4.34-4.34");
+    const run = execSync(`${CARGO} run --offline`, {
+      cwd: out, encoding: "utf8", timeout: 300_000,
+      env: { ...process.env, CARGO_BUILD_JOBS: "2" },
+    });
+    expect(run).toContain("3 files");
+    expect(run).toContain("main.ts");
+    expect(run).toContain("m21 21-4.34-4.34");
+    expect(run).toContain('"paths"');
+    expect(run).toContain("p-4");
+    expect(run).not.toContain("p-2");
+  }, 300_000);
+});

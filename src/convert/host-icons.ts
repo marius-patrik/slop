@@ -35,7 +35,8 @@ function parseNodeArray(text: string): IconNode | null {
     // Data files are plain literals; evaluate via JSON after quoting keys.
     const json = literal
       .replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":')
-      .replace(/'/g, '"');
+      .replace(/'/g, '"')
+      .replace(/,(\s*[\]}])/g, "$1");
     const parsed = JSON.parse(json) as [string, Record<string, unknown>][];
     return parsed.map(([tag, attrs]) => {
       const out: Record<string, string> = {};

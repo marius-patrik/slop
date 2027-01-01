@@ -69,6 +69,16 @@ pub fn host(name: &str) -> Value { Value::Host(name.to_string()) }
 /// Non-callable host values (path.sep, os.EOL, i18next.language, ...).
 pub fn host_member(name: &str) -> Option<Value> {
     let n = normalize_host_name(name);
+    if let Some((global, key)) = n.split_once('.') {
+        if matches!(global, "Math" | "JSON" | "Object" | "Array"
+            | "String" | "Number" | "Boolean" | "Promise" | "console"
+            | "Date" | "Reflect" | "Buffer" | "navigator"
+            | "localStorage" | "sessionStorage") {
+            if let Some(member) = global_member(global, key) {
+                return Some(member);
+            }
+        }
+    }
     match n.as_str() {
         "node:path.sep" | "path.sep" => Some(Value::str("/")),
         "node:path.delimiter" | "path.delimiter" => Some(Value::str(":")),
@@ -1927,6 +1937,38 @@ fn storage_object(name: &'static str) -> Value {
 fn host_dispatch(name: &str, args: &[Value]) -> Value {
     let n = normalize_host_name(name);
     let n = n.as_str();
+    // JS globals routed as Host values (String(x), Math.floor, ...).
+    match n {
+        "String" => return Value::Str(harg(args, 0).to_string_js()),
+        "Number" => return Value::Num(harg(args, 0).to_num()),
+        "Boolean" => return Value::Bool(harg(args, 0).truthy()),
+        "Array" => {
+            if args.len() == 1 {
+                if let Value::Num(len) = harg(args, 0) {
+                    return Value::array(vec![Value::Undefined;
+                        len.max(0.0) as usize]);
+                }
+            }
+            return Value::array(args.to_vec());
+        }
+        "Object" => return harg(args, 0),
+        "Date" => return Value::object(vec![
+            ("__date_ms".into(), Value::Num(now_ms()))]),
+        "Symbol" => return Value::Str(format!("Symbol({})",
+            hstr(&harg(args, 0)))),
+        "BigInt" => return Value::Num(harg(args, 0).to_num()),
+        _ => {}
+    }
+    if let Some((global, key)) = n.split_once('.') {
+        if matches!(global, "Math" | "JSON" | "Object" | "Array"
+            | "String" | "Number" | "Boolean" | "Promise" | "console"
+            | "Date" | "Reflect" | "Buffer" | "navigator"
+            | "localStorage" | "sessionStorage") {
+            if let Some(member) = global_member(global, key) {
+                return member.call(args);
+            }
+        }
+    }
     // Legacy bare t() from useTranslation fallback objects.
     if n == "t" || n == "i18n.t" { return i18n_t(args); }
     match n {
@@ -1937,6 +1979,32 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
                 ("i18n".into(), i18n_object()),
                 ("ready".into(), Value::Bool(true)),
             ]);
+        }
+        "react-i18next.Trans" => {
+            let props = harg(args, 0);
+            let key = props.get("i18nKey");
+            let text = if key.is_nullish() {
+                props.get("defaults")
+            } else {
+                i18n_t(&[key, props.get("values")])
+            };
+            return react_element(Value::str("span"), props,
+                vec![Value::Str(text.to_string_js())]);
+        }
+        "react-i18next.withTranslation" => {
+            return Value::func(|a: &[Value]| {
+                let comp = harg(a, 0);
+                Value::func(move |props: &[Value]| {
+                    let p = harg(props, 0);
+                    p.set("t", Value::func(|x: &[Value]| i18n_t(x)));
+                    p.set("i18n", i18n_object());
+                    comp.call(&[p])
+                })
+            });
+        }
+        "react-i18next.useSSR" => {
+            return Value::array(vec![
+                Value::func(|a: &[Value]| i18n_t(a)), i18n_object()]);
         }
         "react-i18next.initReactI18next" => {
             return Value::object(vec![("type".into(), Value::str("3rdParty")),
@@ -1978,6 +2046,20 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         "@tanstack/react-query.useMutation" => return use_mutation(args),
         "@tanstack/react-query.useQueryClient"
         | "@tanstack/react-query.QueryClient" => return query_client(),
+        "@tanstack/react-query.keepPreviousData" => return harg(args, 0),
+        "@tanstack/react-query.QueryCache"
+        | "@tanstack/react-query.MutationCache" => {
+            return Value::object(vec![
+                ("__queryCache".into(), Value::Bool(true)),
+                ("findAll".into(), Value::func(|_| Value::array(vec![]))),
+                ("subscribe".into(), Value::func(|_|
+                    Value::func(|_| Value::Undefined))),
+                ("clear".into(), Value::func(|_| {
+                    QUERY_CACHE.with(|c| c.lock().unwrap().clear());
+                    Value::Undefined
+                })),
+            ]);
+        }
         "@tanstack/react-query.useIsFetching"
         | "@tanstack/react-query.useIsMutating" => return Value::Num(0.0),
         "@tanstack/react-query.useQueries" => {
@@ -2486,6 +2568,14 @@ fn bun_test_call(rest: &str, args: &[Value]) -> Value {
             Value::Undefined
         }
         "jest.fn" => mock_fn(harg(args, 0)),
+        "jest" => Value::object(vec![
+            ("fn".into(), Value::func(|a: &[Value]| mock_fn(harg(a, 0)))),
+            ("spyOn".into(), Value::func(|a: &[Value]|
+                bun_test_call("spyOn", a))),
+            ("mock".into(), Value::func(|_| Value::Undefined)),
+            ("useFakeTimers".into(), Value::func(|_| Value::Undefined)),
+            ("useRealTimers".into(), Value::func(|_| Value::Undefined)),
+        ]),
         "setSystemTime" => Value::Undefined,
         "__run" => {
             let (passed, total, failures) = host_run_tests();
@@ -2540,7 +2630,7 @@ fn zod_call(rest: &str, args: &[Value]) -> Value {
 
 fn motion_call(rest: &str, args: &[Value]) -> Value {
     match rest {
-        "useMotionValue" | "motionValue" => {
+        "useMotionValue" | "motionValue" | "MotionValue" => {
             motion_value(harg(args, 0).to_num())
         }
         "useReducedMotion" => Value::Bool(false),
@@ -3218,7 +3308,10 @@ fn drizzle_call(rest: &str, args: &[Value]) -> Value {
             ("table".into(), harg(args, 0)),
             ("config".into(), harg(args, 1)),
         ]),
-        "count" => sql_expr("count".into(), args),
+        "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "and" | "or"
+        | "not" | "isNull" | "isNotNull" | "inArray" | "notInArray"
+        | "like" | "ilike" | "is" | "asc" | "desc" | "count" | "exists"
+        | "between" | "notBetween" => sql_expr(rest, args),
         _ => sql_expr(rest, args),
     }
 }
@@ -3313,6 +3406,9 @@ fn drizzle_pg_call(rest: &str, args: &[Value]) -> Value {
         "PgDialect" | "PgTable" => Value::object(vec![
             ("__class".into(), Value::str(rest)),
         ]),
+        "text" | "varchar" | "integer" | "serial" | "bigint"
+        | "boolean" | "jsonb" | "uuid" | "timestamp" | "real"
+        | "doublePrecision" => column_builder(rest, args),
         _ => column_builder(rest, args),
     }
 }
@@ -3334,6 +3430,14 @@ fn trpc_call(rest: &str, args: &[Value]) -> Value {
                 ("cause".into(), opts.get("cause")),
             ])
         }
+        "experimental_standaloneMiddleware" => Value::object(vec![
+            ("__middleware".into(), Value::Bool(true)),
+            ("create".into(), Value::func(|a: &[Value]|
+                Value::object(vec![
+                    ("__middleware".into(), Value::Bool(true)),
+                    ("fn".into(), harg(a, 0)),
+                ]))),
+        ]),
         "initTRPC" => trpc_builder(Value::object(vec![])),
         _ => {
             if rest.starts_with("initTRPC.") {
