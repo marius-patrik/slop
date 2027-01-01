@@ -448,12 +448,124 @@ fn overlay(base: &mut Style, over: &Style) {
     }
 }
 
+/// Fold motion declarations from `extra` into typed spec strings.
+/// Longhand lists zip by index (CSS list matching: shorter lists repeat).
+/// Consumed declarations leave `extra` and count applied; anything that
+/// does not parse into a spec stays for the named-drop path.
+fn fold_motion(extra: &mut BTreeMap<String, String>, style: &mut Style,
+               applied: &mut Vec<String>,
+               dropped: &mut Vec<(String, String)>) {
+    use crate::motion::{parse_animations, parse_transitions, split_list};
+    let take = |extra: &mut BTreeMap<String, String>, k: &str|
+        extra.remove(k);
+    // Transition: shorthand wins, else compose longhands.
+    if let Some(shorthand) = take(extra, "transition") {
+        match parse_transitions(&shorthand) {
+            Ok(_) => {
+                style.transition = Some(shorthand);
+                applied.push("transition".into());
+            }
+            Err(_) => {
+                extra.insert("transition".into(), shorthand);
+            }
+        }
+    } else if extra.contains_key("transition-property")
+        || extra.contains_key("transition-duration") {
+        let props = take(extra, "transition-property")
+            .unwrap_or_else(|| "all".into());
+        let durs = take(extra, "transition-duration")
+            .unwrap_or_else(|| "0s".into());
+        let easings = take(extra, "transition-timing-function")
+            .unwrap_or_else(|| "ease".into());
+        let delays = take(extra, "transition-delay")
+            .unwrap_or_else(|| "0s".into());
+        let (pl, dl, el, yl) = (split_list(&props), split_list(&durs),
+            split_list(&easings), split_list(&delays));
+        let pick = |l: &[String], i: usize, dflt: &str| -> String {
+            if l.is_empty() { dflt.into() } else { l[i % l.len()].clone() }
+        };
+        let composed = pl.iter().enumerate().map(|(i, p)| format!(
+            "{p} {} {} {}", pick(&dl, i, "0s"), pick(&el, i, "ease"),
+            pick(&yl, i, "0s"))).collect::<Vec<_>>().join(", ");
+        match parse_transitions(&composed) {
+            Ok(_) => {
+                style.transition = Some(composed);
+                for k in ["transition-property", "transition-duration",
+                          "transition-timing-function", "transition-delay"] {
+                    applied.push(k.into());
+                }
+            }
+            Err(_) => {
+                // Restore verbatim; named-drop path reports each.
+                extra.insert("transition-property".into(), props);
+                extra.insert("transition-duration".into(), durs);
+                extra.insert("transition-timing-function".into(), easings);
+                extra.insert("transition-delay".into(), delays);
+            }
+        }
+    }
+    // Animation longhands compose into the typed animation string
+    // (shorthand already lands in style.animation at emission).
+    if extra.contains_key("animation-name") {
+        let names = take(extra, "animation-name").unwrap();
+        let durs = take(extra, "animation-duration")
+            .unwrap_or_else(|| "0s".into());
+        let easings = take(extra, "animation-timing-function")
+            .unwrap_or_else(|| "ease".into());
+        let delays = take(extra, "animation-delay")
+            .unwrap_or_else(|| "0s".into());
+        let counts = take(extra, "animation-iteration-count")
+            .unwrap_or_else(|| "1".into());
+        let fills = take(extra, "animation-fill-mode")
+            .unwrap_or_else(|| "none".into());
+        let dirs = take(extra, "animation-direction")
+            .unwrap_or_else(|| "normal".into());
+        let (nl, dl, el, yl, cl, fl, rl) = (split_list(&names),
+            split_list(&durs), split_list(&easings), split_list(&delays),
+            split_list(&counts), split_list(&fills), split_list(&dirs));
+        let pick = |l: &[String], i: usize, dflt: &str| -> String {
+            if l.is_empty() { dflt.into() } else { l[i % l.len()].clone() }
+        };
+        let composed = nl.iter().enumerate().map(|(i, n)| format!(
+            "{n} {} {} {} {} {} {}", pick(&dl, i, "0s"),
+            pick(&el, i, "ease"), pick(&yl, i, "0s"), pick(&cl, i, "1"),
+            pick(&fl, i, "none"), pick(&rl, i, "normal")))
+            .collect::<Vec<_>>().join(", ");
+        match parse_animations(&composed) {
+            Ok(_) => {
+                style.animation = Some(composed);
+                for k in ["animation-name", "animation-duration",
+                          "animation-timing-function", "animation-delay",
+                          "animation-iteration-count", "animation-fill-mode",
+                          "animation-direction"] {
+                    applied.push(k.into());
+                }
+            }
+            Err(_) => {
+                extra.insert("animation-name".into(), names);
+                extra.insert("animation-duration".into(), durs);
+            }
+        }
+    }
+    // Validate typed animation shorthand so unknown/unparseable specs are
+    // named here, not silently carried.
+    if let Some(a) = &style.animation {
+        if let Err(e) = parse_animations(a) {
+            dropped.push(("animation".into(), e));
+        }
+    }
+}
+
 /// Fold applicable `Style.extra` declarations into typed fields.
 /// Returns (applied, dropped-with-reason); dropped stay in `style.extra`.
 fn apply_extra(style: &mut Style) -> (Vec<String>, Vec<(String, String)>) {
     let mut applied = Vec::new();
     let mut dropped = Vec::new();
-    let extra: BTreeMap<String, String> = std::mem::take(&mut style.extra);
+    let mut extra: BTreeMap<String, String> = std::mem::take(&mut style.extra);
+    // Motion longhands/shorthand fold into the typed transition/animation
+    // spec strings (canonical motion data, motion.rs); surfaces animate
+    // from those. Unparseable motion stays dropped by name below.
+    fold_motion(&mut extra, style, &mut applied, &mut dropped);
     // Custom properties first: they feed var() in transform etc.
     let customs: BTreeMap<&str, &str> = extra.iter()
         .filter(|(k, _)| k.starts_with("--"))
@@ -565,11 +677,10 @@ fn apply_extra(style: &mut Style) -> (Vec<String>, Vec<(String, String)>) {
             | "box-sizing" | "--marker" => {
                 applied.push(prop.clone());
             }
-            // Motion: rest state is unaffected; the animation itself is
-            // not applied by either surface yet. Named, not silent.
-            p if p.starts_with("transition") || p.starts_with("animation-") => {
+            // Motion leftovers fold_motion could not parse into a spec.
+            p if p.starts_with("transition") || p.starts_with("animation") => {
                 dropped.push((prop.clone(),
-                    "motion declaration; surfaces render rest state, no transition/animation applied yet".into()));
+                    format!("motion declaration '{prop}: {v}' not parseable into a canonical motion spec")));
             }
             "transform-origin" => {
                 dropped.push((prop.clone(),
@@ -871,11 +982,44 @@ mod tests {
         assert_eq!(r.style.transform.as_deref(), Some("translateX(4px)"));
         assert!(r.applied.contains(&"will-change".to_string()));
         let dropped: Vec<_> = r.dropped.iter().map(|d| d.0.as_str()).collect();
-        assert!(dropped.contains(&"transition-duration"), "{dropped:?}");
         assert!(dropped.contains(&"made-up-prop"), "{dropped:?}");
-        // dropped stay in extra, applied are consumed
-        assert!(r.style.extra.contains_key("transition-duration"));
+        // Motion longhands fold into the typed spec (applied, consumed);
+        // dropped stay in extra.
+        assert_eq!(r.style.transition.as_deref(),
+            Some("all 150ms ease 0s"));
+        assert!(!r.style.extra.contains_key("transition-duration"));
         assert!(!r.style.extra.contains_key("clip"));
+    }
+
+    #[test]
+    fn motion_longhands_fold_to_spec() {
+        // Button shape: transition-property list + var-resolved duration.
+        let n = node(r#"{"kind":"button","style":{"extra":{
+            "transition-property":"color,background-color,transform",
+            "transition-duration":"120ms"}}}"#);
+        let r = resolve_style(&n, &SurfaceEnv::default(), &NodeState::default());
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        let (specs, _, _) = crate::motion_specs(&r.style);
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[1].properties, ["background-color"]);
+        assert_eq!(specs[1].duration_ms, 120.0);
+        // Unresolved var() duration: named drop, stays in extra.
+        let n = node(r#"{"kind":"button","style":{"extra":{
+            "transition-property":"color",
+            "transition-duration":"var(--motion-duration-fast)"}}}"#);
+        let r = resolve_style(&n, &SurfaceEnv::default(), &NodeState::default());
+        assert!(r.style.transition.is_none());
+        assert!(r.dropped.iter().any(|d| d.0 == "transition-duration"),
+            "{:?}", r.dropped);
+        // Animation longhands (animate-in shape).
+        let n = node(r#"{"kind":"box","style":{"extra":{
+            "animation-name":"enter","animation-duration":"180ms",
+            "animation-timing-function":"ease-out"}}}"#);
+        let r = resolve_style(&n, &SurfaceEnv::default(), &NodeState::default());
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        let (_, anims, _) = crate::motion_specs(&r.style);
+        assert_eq!(anims[0].name, "enter");
+        assert_eq!(anims[0].duration_ms, 180.0);
     }
 
     #[test]

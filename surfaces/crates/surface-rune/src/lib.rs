@@ -14,8 +14,8 @@
 use rune::tok::TextStyle;
 use rune::{col, el, row, text, Color as RColor, El, ScrollSpec};
 use surface_node::{
-    resolved_tree, Color, DispatchEvent, Kind, Length, Loss, Node, NodeState,
-    SurfaceEnv,
+    animated_tree, resolved_tree, transition_tree, Color, DispatchEvent, Kind,
+    Length, Loss, Node, NodeState, SurfaceEnv,
 };
 
 /// Forced interaction state for snapshot rendering: node keys rendered as
@@ -26,6 +26,48 @@ pub struct RuneState {
     pub env: SurfaceEnv,
     pub hovered_key: Option<String>,
     pub focused_key: Option<String>,
+    /// Animation clock: ms since mount; keyframes applied at this time.
+    pub time_ms: f32,
+    /// When set, the forced hover/focus state is reached through each
+    /// node's transition spec at this elapsed ms (frame-stepping proof);
+    /// None = state applied instantly.
+    pub transition_ms: Option<f32>,
+}
+
+/// Resolve + motion pipeline shared by rendering and loss accounting:
+/// variant resolution, optional transition interpolation from rest,
+/// then keyframe animations at the clock.
+fn resolve_motion(n: &Node, state: &RuneState)
+    -> (Node, Vec<(Vec<usize>, Vec<String>, Vec<(String, String)>)>) {
+    let resolve = |hover: bool, focus: bool| {
+        resolved_tree(n, &state.env, &|_, node| NodeState {
+            hover: hover && matches_key(node, &state.hovered_key),
+            focus: focus && matches_key(node, &state.focused_key),
+            focus_visible: focus && matches_key(node, &state.focused_key),
+            ..NodeState::default()
+        })
+    };
+    let (resolved, mut accounting) = resolve(true, true);
+    let resolved = match state.transition_ms {
+        Some(elapsed) => {
+            let (rest, _) = resolve(false, false);
+            let (tree, losses) = transition_tree(
+                &rest, &resolved, elapsed, state.env.reduced_motion);
+            for (path, reason) in losses {
+                accounting.push((path, Vec::new(),
+                    vec![("transition".to_string(), reason)]));
+            }
+            tree
+        }
+        None => resolved,
+    };
+    let (animated, losses) = animated_tree(
+        &resolved, state.time_ms, state.env.reduced_motion);
+    for (path, reason) in losses {
+        accounting.push((path, Vec::new(),
+            vec![("animation".to_string(), reason)]));
+    }
+    (animated, accounting)
 }
 
 /// The runtime state implements this; press handlers dispatch into it.
@@ -135,12 +177,7 @@ pub fn to_el<S: Dispatch + 'static>(n: &Node) -> El {
 }
 
 pub fn to_el_with<S: Dispatch + 'static>(n: &Node, state: &RuneState) -> El {
-    let (resolved, _) = resolved_tree(n, &state.env, &|_, node| NodeState {
-        hover: matches_key(node, &state.hovered_key),
-        focus: matches_key(node, &state.focused_key),
-        focus_visible: matches_key(node, &state.focused_key),
-        ..NodeState::default()
-    });
+    let (resolved, _) = resolve_motion(n, state);
     // Live pointer hover: Rune applies .hover(bg) itself, so collect
     // hover-layer backgrounds by path from the unresolved tree and
     // re-attach them during the walk (forced-hover snapshots already
@@ -365,14 +402,7 @@ pub fn losses(root: &Node) -> Vec<Loss> {
 }
 
 pub fn losses_with(root: &Node, state: &RuneState) -> Vec<Loss> {
-    let (resolved, accounting) = resolved_tree(root, &state.env, &|_, node| {
-        NodeState {
-            hover: matches_key(node, &state.hovered_key),
-            focus: matches_key(node, &state.focused_key),
-            focus_visible: matches_key(node, &state.focused_key),
-            ..NodeState::default()
-        }
-    });
+    let (resolved, accounting) = resolve_motion(root, state);
     fn node_at<'a>(root: &'a Node, path: &[usize]) -> &'a Node {
         let mut n = root;
         for &i in path { n = &n.children[i]; }

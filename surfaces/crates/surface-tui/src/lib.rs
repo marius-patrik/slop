@@ -14,8 +14,8 @@ use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 use ratatui::Frame;
 use surface_node::{
-    resolved_tree, Color, DispatchEvent, Kind, Length, Loss, Node, NodeState,
-    SurfaceEnv,
+    animated_tree, resolved_tree, Color, DispatchEvent, Kind, Length, Loss,
+    Node, NodeState, SurfaceEnv,
 };
 
 pub use ratatui::layout::Rect as TuiRect;
@@ -66,11 +66,15 @@ pub struct TuiState {
     /// when `viewport_width_px` is left at the SurfaceEnv default and the
     /// caller did not set it explicitly via `env_explicit`.
     pub env: SurfaceEnv,
+    /// Animation clock: ms since mount. Keyframe animations (pulse,
+    /// spin, enter...) are applied at this time; live renderers advance
+    /// it per frame, snapshots pin it.
+    pub time_ms: f32,
 }
 
 impl Default for TuiState {
     fn default() -> Self {
-        TuiState { focused: None, hovered: None, env: SurfaceEnv::default() }
+        TuiState { focused: None, hovered: None, env: SurfaceEnv::default(), time_ms: 0.0 }
     }
 }
 
@@ -82,12 +86,23 @@ fn resolve_for(root: &Node, state: &TuiState, lay: Option<&Layout>)
         .and_then(|i| l.focusables.get(i)).map(|f| f.path.clone()));
     let hovered_path = lay.and_then(|l| state.hovered
         .and_then(|i| l.focusables.get(i)).map(|f| f.path.clone()));
-    resolved_tree(root, &state.env, &|path, _| NodeState {
-        focus: focused_path.as_deref() == Some(path),
-        focus_visible: focused_path.as_deref() == Some(path),
-        hover: hovered_path.as_deref() == Some(path),
-        ..NodeState::default()
-    })
+    let (resolved, accounting) =
+        resolved_tree(root, &state.env, &|path, _| NodeState {
+            focus: focused_path.as_deref() == Some(path),
+            focus_visible: focused_path.as_deref() == Some(path),
+            hover: hovered_path.as_deref() == Some(path),
+            ..NodeState::default()
+        });
+    // Motion: keyframes applied at the state clock; unapplicable
+    // animations join the dropped accounting as named losses.
+    let (animated, motion_losses) =
+        animated_tree(&resolved, state.time_ms, state.env.reduced_motion);
+    let mut accounting = accounting;
+    for (path, reason) in motion_losses {
+        accounting.push((path, Vec::new(),
+            vec![("animation".to_string(), reason)]));
+    }
+    (animated, accounting)
 }
 
 fn node_at<'a>(root: &'a Node, path: &[usize]) -> &'a Node {
@@ -364,6 +379,18 @@ fn rcolor(c: Color) -> RColor {
     RColor::Rgb(c.r, c.g, c.b)
 }
 
+/// Opacity in cells: scale colour toward the (dark) terminal background.
+/// Exact alpha compositing needs the cell beneath; named quantisation.
+fn dim(c: Color, opacity: Option<f32>) -> Color {
+    match opacity {
+        Some(o) if o < 1.0 => Color {
+            r: (c.r as f32 * o) as u8, g: (c.g as f32 * o) as u8,
+            b: (c.b as f32 * o) as u8, ..c
+        },
+        _ => c,
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Inherited {
     color: Option<Color>,
@@ -375,10 +402,10 @@ fn node_style(n: &Node, focused: bool, inh: Inherited) -> RStyle {
     let mut s = RStyle::default();
     let color = n.style.color.map(|c| c.resolve(inh.color)).or(inh.color);
     if let Some(c) = color {
-        s = s.fg(rcolor(c));
+        s = s.fg(rcolor(dim(c, n.style.opacity)));
     }
     if let Some(c) = n.style.background {
-        s = s.bg(rcolor(c.resolve(color)));
+        s = s.bg(rcolor(dim(c.resolve(color), n.style.opacity)));
     }
     if n.style.font_weight.or(inh.font_weight).unwrap_or(400) >= 600 {
         s = s.add_modifier(Modifier::BOLD);
@@ -504,7 +531,7 @@ pub fn render_buffer(buf: &mut Buffer, root_in: &Node, lay: &Layout, state: &Tui
             if n.text.is_none() && n.children.is_empty()
                 && n.kind == Kind::Box {
                 if let Some(bg) = n.style.background {
-                    let fill = RStyle::default().fg(rcolor(bg));
+                    let fill = RStyle::default().fg(rcolor(dim(bg, n.style.opacity)));
                     for y in area.y..area.y + area.height {
                         for x in area.x..area.x + area.width {
                             if let Some(cell) = buf.cell_mut((x, y)) {
@@ -609,7 +636,8 @@ fn collect_losses(n: &Node, out: &mut Vec<Loss>) {
             "truecolor emitted; terminals without it downgrade to ANSI-256/16".into()));
     }
     if s.opacity.map(|o| o < 1.0).unwrap_or(false) {
-        out.push(Loss::new("tui", "style/opacity", n, "opacity dropped".into()));
+        out.push(Loss::new("tui", "style/opacity", n,
+            "opacity applied as colour scaling toward terminal background; exact alpha compositing not available in cells".into()));
     }
     // extra/variants were resolved canonically; remaining extra entries
     // are the dropped ones, already reported by losses_with accounting.
@@ -856,6 +884,32 @@ mod tests {
             "{ls:?}");
         let snap2 = snapshot_text(&tree, 80, 24, &state);
         assert!(snap2.contains("Cancel loading"), "{snap2}");
+    }
+
+    #[test]
+    fn pulse_animation_dims_skeleton_at_mid_cycle() {
+        // Skeleton shape: animate-pulse + transition longhands.
+        let tree: Node = serde_json::from_str(r#"{"kind":"col","children":[
+            {"kind":"box","style":{"width":{"unit":"px","value":196},
+              "height":{"unit":"px","value":28},
+              "background":{"r":38,"g":38,"b":38},
+              "animation":"pulse 2s cubic-bezier(0.4,0,0.6,1) infinite",
+              "extra":{"transition-property":"background-color",
+                       "transition-duration":"120ms"}}}]}"#).unwrap();
+        let fg_at = |t: f32| {
+            let state = TuiState { time_ms: t, ..TuiState::default() };
+            let lay = layout_with(&tree, Rect::new(0, 0, 80, 24), &state);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            render_buffer(&mut buf, &tree, &lay, &state);
+            buf[(0, 0)].fg
+        };
+        assert_eq!(fg_at(0.0), RColor::Rgb(38, 38, 38));
+        // Mid-cycle pulse opacity 0.5 -> colour scaled to ~19.
+        assert_eq!(fg_at(1000.0), RColor::Rgb(19, 19, 19));
+        // Transition longhands fold to a spec: no motion loss.
+        let ls = losses(&tree);
+        assert!(!ls.iter().any(|l| l.message.contains("transition")),
+            "{ls:?}");
     }
 
     #[test]

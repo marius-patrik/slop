@@ -1437,10 +1437,25 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         case "transform": str("transform"); break;
         case "transition": case "transition-property":
         case "transition-duration": case "transition-timing-function":
+        case "transition-delay":
+        case "animation-name": case "animation-duration":
+        case "animation-timing-function": case "animation-delay":
+        case "animation-iteration-count": case "animation-fill-mode":
+        case "animation-direction": {
+          // Motion specs are data surfaces animate from; theme vars
+          // (var(--motion-duration-fast) -> 120ms) resolve at emission.
+          // Unresolvable vars stay verbatim and surface-named.
+          const resolved = resolveVars(v);
           sink.push(`${target}.extra.insert(${rustStr(d.property)}.to_string(), ` +
-            `${rustStr(v)}.to_string());`);
+            `${rustStr(resolved ?? v)}.to_string());`);
           break;
-        case "animation": str("animation"); break;
+        }
+        case "animation": {
+          const resolved = resolveVars(v);
+          set("animation", resolved === null ? null
+            : rustStr(resolved) + ".to_string()");
+          break;
+        }
         default:
           // Carried verbatim in Style.extra; surfaces name-drop what they
           // cannot apply. Not an emission loss, never silent.

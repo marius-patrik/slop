@@ -10,7 +10,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod motion;
 pub mod resolve;
+pub use motion::{
+    animated_style, animated_tree, parse_animations, parse_transitions,
+    specs as motion_specs, transition_style, transition_tree, AnimationSpec,
+    Easing, TransitionSpec,
+};
 pub use resolve::{
     resolve_style, resolve_tree_counts, resolved_tree, NodeState,
     ResolvedStyle, SurfaceEnv,
