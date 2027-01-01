@@ -74,7 +74,7 @@ describe("Python -> TS", () => {
   });
 
   test("if/else, for-range and print -> console.log", () => {
-    // NB: elif currently fails to lift (T2 Python/parse) — see docs/TRANSLATOR.md.
+    // NB: elif currently fails to lift (T2 Python/parse) — see .agents/PRD.md §6.
     const src = `def clamp(value: int, lo: int, hi: int) -> int:
     if value < lo:
         return lo

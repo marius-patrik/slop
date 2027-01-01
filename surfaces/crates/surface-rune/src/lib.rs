@@ -1,6 +1,6 @@
 //! Rune adapter: canonical node tree -> anomalyco/rune `El`.
 //!
-//! This is the ONLY crate that depends on Rune (docs/ONE-CONVERSION.md:
+//! This is the ONLY crate that depends on Rune (.agents/PRD.md §8:
 //! one pinned adapter, churn contained here). Pin: anomalyco/rune dev rev
 //! ec612a2eae9ed1c13a577b1124bf7c8a426ab6bc (HEAD re-read 2027-01-01).
 //! Never float on the branch; bump the rev deliberately and re-run the

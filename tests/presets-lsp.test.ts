@@ -403,7 +403,8 @@ describe("LSP bootstrap", () => {
       language: { name: "ToyLang", extensions: ["toy"] },
       uri: "file:///add.toy", source: "fun add() {}",
     });
-    expect(calls).toEqual(["initialize", "initialized", "textDocument/documentSymbol",
+    expect(calls).toEqual(["initialize", "initialized", "textDocument/didOpen",
+      "textDocument/documentSymbol",
       "textDocument/semanticTokens/full", "textDocument/completion"]);
     expect(r.proposals.some((p) => p.key === "decl/fn")).toBe(true);
     expect(r.warnings.some((w) => w.code === "SLOP-LSP-007" && w.message.includes("semanticTokens"))).toBe(true);

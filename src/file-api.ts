@@ -2,7 +2,7 @@
 // Unlike translate() (throws Refusal) and translateTree() (whole folder),
 // these return refusal / IO / detection problems as diagnostics with spans,
 // plus a source-map-ish output-line -> input-line mapping. See
-// docs/INCREMENTAL.md for the mapping's honesty limits: presets emit plain
+// .agents/PRD.md §12 for the mapping's honesty limits: presets emit plain
 // text and most IR nodes carry no span, so mapping is anchor/token based,
 // not a VLQ source map, and every entry says how it was derived.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";

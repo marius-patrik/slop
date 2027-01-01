@@ -1,5 +1,5 @@
 //! Canonical motion: transition/animation specs as data, one definition
-//! both surfaces animate from (docs/ONE-CONVERSION.md fidelity bar:
+//! both surfaces animate from (.agents/PRD.md §8 fidelity bar:
 //! motion dropped by a surface is a named per-surface loss, never silent).
 //!
 //! Specs parse from the resolved `Style` (`transition`/`animation`

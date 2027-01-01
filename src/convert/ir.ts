@@ -1,6 +1,6 @@
 // Canonical IR for the one conversion — schema `slop.convert/1`.
 //
-// This file is the SINGLE definition of the tag set (docs/ONE-CONVERSION.md).
+// This file is the SINGLE definition of the tag set (.agents/PRD.md §8).
 // The Rust runtime mirrors these types with serde; changing a tag here means
 // regenerating that mirror, never hand-editing both sides independently.
 //
@@ -51,7 +51,13 @@ export type NodeStyle = {
 };
 
 export type Pattern =
-  | { k: "name"; name: string; ty?: string }
+  | { k: "name"; name: string; ty?: string; mutable?: boolean; borrow?: "ref" | "refMut" }
+  | { k: "wildcard" }
+  | { k: "litPat"; value: string | number | boolean | null }
+  | { k: "variant"; path: string; fields: Pattern[]; named?: boolean }
+  | { k: "tuplePat"; items: Pattern[] }
+  | { k: "orPat"; options: Pattern[] }
+  | { k: "rangePat"; from?: Expr; to?: Expr; inclusive?: boolean }
   | { k: "object"; props: { key: string; computed?: Expr; value: Pattern }[]; rest?: string }
   | { k: "array"; items: (Pattern | null)[]; rest?: string }
   | { k: "default"; pattern: Pattern; value: Expr }
@@ -60,6 +66,8 @@ export type Pattern =
   | { k: "index"; object: Expr; index: Expr };
 
 export type Param = { pattern: Pattern; ty?: string; optional?: boolean;
+  /** Rust/Blood ownership: borrow (default in Blood), mut borrow, move */
+  borrow?: "borrow" | "mut" | "move";
   /** TS constructor parameter property: runtime also assigns this.<name> */
   paramProperty?: boolean };
 
@@ -91,7 +99,8 @@ export type Expr =
   | { k: "array"; items: (Arg | null)[] }
   | { k: "object"; props: ObjProp[] }
   | { k: "fn"; name?: string; params: Param[]; body: Stmt[]; async?: boolean;
-      generator?: boolean; arrow?: boolean; exprBody?: Expr; retTy?: string }
+      generator?: boolean; arrow?: boolean; exprBody?: Expr; retTy?: string;
+      generics?: string[]; effects?: { needs?: string[]; fails?: string[] }; pub?: boolean }
   | { k: "class"; name?: string; super?: Expr; members: ClassMember[];
       decorators: Expr[] }
   | { k: "jsx"; tag: string | Expr; attrs: JsxAttr[]; children: Expr[];
@@ -102,6 +111,16 @@ export type Expr =
   | { k: "seq"; exprs: Expr[] }
   | { k: "import"; source: Expr } // dynamic import() — host obligation
   | { k: "importMeta" }
+  | { k: "match"; scrutinee: Expr; arms: { pattern: Pattern; guard?: Expr; body: Expr }[] }
+  | { k: "ref"; expr: Expr; mutable?: boolean }
+  | { k: "deref"; expr: Expr }
+  | { k: "propagate"; expr: Expr } // Rust/Blood `?`
+  | { k: "tuple"; items: Expr[] }
+  | { k: "structLit"; path: string; fields: { name: string; value: Expr }[]; rest?: Expr }
+  | { k: "range"; from?: Expr; to?: Expr; inclusive?: boolean }
+  | { k: "cast"; expr: Expr; ty: string }
+  | { k: "block"; body: Stmt[]; tail?: Expr }
+  | { k: "macro"; name: string; tokens: string }
   | { k: "unsupported"; construct: string; source: string };
 
 export type Arg = { spread?: boolean; expr: Expr };
@@ -144,6 +163,16 @@ export type Stmt =
   | { k: "namespace"; name: string; body: Stmt[] }
   | { k: "export"; line?: number; names: { local: string; exported: string }[]; from?: string; default?: Expr }
   | { k: "empty" }
+  | { k: "structDecl"; name: string; generics?: string[]; derives?: string[];
+      fields: { name: string; ty: string; pub?: boolean }[]; tupleFields?: string[]; pub?: boolean; line?: number }
+  | { k: "enumDecl"; name: string; generics?: string[]; derives?: string[]; pub?: boolean; line?: number;
+      variants: { name: string; fields: { name?: string; ty: string }[] }[] }
+  | { k: "traitDecl"; name: string; generics?: string[]; superTraits?: string[]; pub?: boolean; line?: number;
+      methods: { name: string; params: Param[]; retTy?: string; body?: Stmt[] }[] }
+  | { k: "implDecl"; trait?: string; ty: string; generics?: string[]; line?: number;
+      methods: { name: string; params: Param[]; retTy?: string; body: Stmt[]; pub?: boolean }[] }
+  | { k: "typeAlias"; name: string; generics?: string[]; ty: string; pub?: boolean; line?: number }
+  | { k: "constDecl"; name: string; ty?: string; value: Expr; mutable?: boolean; pub?: boolean; line?: number }
   | { k: "unsupported"; construct: string; source: string };
 
 export type ImportBinding = {
@@ -229,13 +258,16 @@ export const EXPR_TAGS = [
   "index", "private", "call", "new", "hook", "binary", "unary", "update",
   "assign", "cond", "template", "tagged", "array", "object", "fn", "class",
   "jsx", "jsxText", "await", "yield", "seq", "import", "importMeta",
-  "unsupported",
+  "match", "ref", "deref", "propagate", "tuple", "structLit", "range",
+  "cast", "block", "macro", "unsupported",
 ] as const;
 
 export const STMT_TAGS = [
   "expr", "var", "fnDecl", "classDecl", "return", "if", "block", "for",
   "forIn", "forOf", "while", "doWhile", "switch", "try", "throw", "break",
-  "continue", "label", "enum", "namespace", "export", "empty", "unsupported",
+  "continue", "label", "enum", "namespace", "export", "empty",
+  "structDecl", "enumDecl", "traitDecl", "implDecl", "typeAlias", "constDecl",
+  "unsupported",
 ] as const;
 
 export const HOOKS_KNOWN = [

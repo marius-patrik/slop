@@ -1,5 +1,5 @@
 //! Mirror of the canonical `slop.convert/1` IR defined in
-//! `src/convert/ir.ts` (frontend track) per docs/ONE-CONVERSION.md.
+//! `src/convert/ir.ts` (frontend track) per .agents/PRD.md §8.
 //! This is the ONLY module that should change when tag names align.
 //!
 //! Tags implemented (expression `k`): lit, ident, array, object, spread,

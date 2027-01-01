@@ -93,8 +93,8 @@ describe("taxonomy registry", () => {
     }
   });
 
-  test("docs/TAXONOMY.md table covers exactly the registry", () => {
-    const doc = readFileSync(new URL("../docs/TAXONOMY.md", import.meta.url), "utf8");
+  test("PRD appendix A table covers exactly the registry", () => {
+    const doc = readFileSync(new URL("../.agents/PRD.md", import.meta.url), "utf8");
     const rows = [...doc.matchAll(/^\| ([a-z][a-z0-9-]*) \|/gm)].map((m) => m[1]);
     // status-contract table rows are not ids; registry rows are the rest
     const ids = new Set(TAXONOMY.map((e) => e.id));

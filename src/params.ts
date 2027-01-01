@@ -1,7 +1,7 @@
 // Parameter manifest + dead-parameter detector — INV dead surface: a
 // declared parameter nobody consumes (or that is observable only on surfaces
 // that are not exposed) is a load-time error, never a silent no-op knob
-// (docs/dfnew-adr-04-surfaces-selfhost.md §6). The mirror image is also
+// (.agents/PRD.md §6). The mirror image is also
 // drift: consumption of a name the manifest never declared.
 //
 // Three consumption sources, same detector:

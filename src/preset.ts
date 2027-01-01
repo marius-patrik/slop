@@ -69,7 +69,7 @@ export function getPreset(idOrNameOrExt: string): LanguagePreset {
     registry.get(`lang/${idOrNameOrExt.toLowerCase()}`);
   if (!p) throw new Error(
     `unknown language "${idOrNameOrExt}" — known: ${listPresets().map((x) => x.name).join(", ")}. ` +
-    `Add one with definePreset() (see docs/ADDING-A-LANGUAGE.md).`);
+    `Add one with definePreset() (see .agents/PRD.md §6).`);
   return p;
 }
 
