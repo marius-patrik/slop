@@ -336,7 +336,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       if ("k" in e.target && e.target.k === "index")
         return `${emitExpr(e.target.object, ctx)}.set_index(&${emitExpr(e.target.index, ctx)}, ${val})`;
       if ("k" in e.target && (e.target.k === "object" || e.target.k === "array"))
-        return `{ let __v = ${val}; ${emitPatternBind(e.target as Pattern, "__v", ctx, false)} __v }`;
+        return `{ let __v = ${val}; ${emitPatternBind(e.target as Pattern, "__v.clone()", ctx, false)} __v }`;
       ctx.loss("T2", "wf2/assign-target", "assignment target not emitted");
       return val;
     }
@@ -394,19 +394,17 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const free = new Set<string>();
       freeNames(e.body, new Set(), free);
       freeNames(e.exprBody, new Set(), free);
-      const declared = declaredNames(e.body);
-      declaredNames(e.exprBody, declared);
-      for (const p of e.params) patternNames(p.pattern, declared);
-      const caps = [...free].filter((n) =>
-        ctx.env.has(n) && !declared.has(n));
+      const caps = [...free].filter((n) => ctx.env.has(n));
       for (const n of ctx.hooks.extraCaptures?.(free, ctx) ?? [])
-        if (ctx.env.has(n) && !declared.has(n) && !caps.includes(n))
+        if (ctx.env.has(n) && !caps.includes(n))
           caps.push(n);
       const capLines = [...new Set(caps)]
         .map((n) => `let mut ${rustIdent(n)} = ${rustIdent(n)}.clone();`)
         .concat(ctx.captureStore
           ? [`let mut ${ctx.captureStore} = ${ctx.captureStore}.clone();`]
-          : []).join("\n");
+          : [])
+        .concat(body.includes("__inits")
+          ? [`let __inits = __inits.clone();`] : []).join("\n");
       if (e.async) ctx.loss("T1", "wf2/async-fn",
         "async function emitted as synchronous Rust closure; await is identity");
       // Closures assigning to captured locals need FnMut.

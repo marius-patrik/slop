@@ -211,10 +211,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       return `{ let __st = self.state.clone(); Value::func(move |args: &[Value]| { ` +
         `let mut __s = __st.borrow_mut(); let __v = args.get(0).cloned()` +
         `.unwrap_or(Value::Undefined); __s[${slot}] = match &__v { ` +
-        `Value::Func(f) => f(&[__s[${slot}].clone()]), _ => __v }; Value::Undefined }) }`;
+        `Value::Func(f) => f(&[__s[${slot}].clone()]), _ => __v.clone() }; Value::Undefined }) }`;
     }
     if (stateNames.has(name))
-      return inNew ? `__inits[${stateNames.get(name)}].clone()`
+      return inNew ? `__inits.borrow()[${stateNames.get(name)}].clone()`
         : `self.state.borrow()[${stateNames.get(name)}].clone()`;
     const imp = imports.get(name);
     if (!imp) return null;
@@ -581,7 +581,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         ? `return ${emitExpr(fnExpr.exprBody, mctx)};`
         : emitStmts(fnExpr.body, mctx);
     }
-    return `fn local_${snake(name)}(&mut self, args: &[Value], ` +
+    return `fn local_${snake(name)}(&self, args: &[Value], ` +
       `__caps: &std::collections::HashMap<String, Value>) -> Value {\n` +
       `${binds.join("\n")}\n${body}\nValue::Undefined\n}`;
     });
@@ -601,20 +601,21 @@ pub struct ${structName} {
     /// registration: key "<handler-or-effect-id>:<name>".
     pub captures: Rc<RefCell<std::collections::HashMap<String, Value>>>,
     effect_deps: Vec<Option<Value>>,
-    pending_effects: Vec<(usize, Value)>,
+    pending_effects: RefCell<Vec<(usize, Value)>>,
 }
 
 impl ${structName} {
     pub fn new(props: Value) -> Self {
         ${initPropsBind}
-        let mut __inits: Vec<Value> = vec![Value::Undefined; ${inits.length}];
-        ${inits.map((v, i) => `__inits[${i}] = ${v};`).join("\n        ")}
-        ${structName} { props, state: Rc::new(RefCell::new(__inits)),
+        let __inits: Rc<RefCell<Vec<Value>>> =
+            Rc::new(RefCell::new(vec![Value::Undefined; ${inits.length}]));
+        ${inits.map((v, i) => `__inits.borrow_mut()[${i}] = ${v};`).join("\n        ")}
+        ${structName} { props, state: __inits,
             captures: Rc::new(RefCell::new(std::collections::HashMap::new())),
-            effect_deps: vec![None; ${effects.length}], pending_effects: Vec::new() }
+            effect_deps: vec![None; ${effects.length}], pending_effects: RefCell::new(Vec::new()) }
     }
-    fn register_effect(&mut self, index: usize, deps: Value) {
-        self.pending_effects.push((index, deps));
+    fn register_effect(&self, index: usize, deps: Value) {
+        self.pending_effects.borrow_mut().push((index, deps));
     }
     pub fn render(&mut self) -> Node {
         let mut ${rustIdent("__captures")} = self.captures.clone();
@@ -634,7 +635,7 @@ impl ${structName} {
     /// Run effects whose deps changed since last render (layout+passive
     /// together for now; ordering split is a named loss at integration).
     pub fn run_effects(&mut self) {
-        let pending = std::mem::take(&mut self.pending_effects);
+        let pending = std::mem::take(&mut *self.pending_effects.borrow_mut());
         for (index, deps) in pending {
             let changed = match &self.effect_deps[index] {
                 None => true,
