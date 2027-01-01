@@ -8,7 +8,7 @@ import {
   CONVERT_SCHEMA, type ComponentIndex, type ConvertBundle, type ConvertStats,
   type FunctionIndex, type Loss, type Module,
 } from "../ir";
-import { lowerModule, parseCss, resolveImportedClassConsts, type CssClassTable } from "./lower";
+import { lowerModule, parseCss, resolveImportedClassConsts, resolveUnknownClasses, type CssClassTable } from "./lower";
 import { loadAliases, makeResolver } from "./resolve";
 
 export type ConvertOptions = {
@@ -166,6 +166,7 @@ export async function convertProject(root: string,
     // Imported const class strings merge into decls; any opaque remainder
     // stays a classExpr for the runtime table, not a loss.
     resolveImportedClassConsts(modules);
+    resolveUnknownClasses(modules);
   }
 
   const losses: Loss[] = [];
