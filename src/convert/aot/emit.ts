@@ -25,6 +25,8 @@ export type ImportRef = {
 
 export type EmitEnv = {
   file: string;
+  /** index into generated __slop::init table (module-init wiring) */
+  moduleIndex?: number;
   imports: Map<string, ImportRef>;
   /** top-level names in this module */
   moduleNames: Map<string, ExportKind>;
@@ -92,12 +94,154 @@ const GLOBALS = new Set(["Math", "JSON", "Object", "Array", "String", "Number",
   "getComputedStyle", "matchMedia", "ResizeObserver", "MutationObserver",
   "IntersectionObserver", "Worker", "Blob", "File", "FormData", "Headers",
   "Request", "Response", "Event", "CustomEvent", "AbortController", "Image",
-  "Audio", "HTMLElement", "Element", "Node", "atob", "btoa", "crypto"]);
+  "Audio", "HTMLElement", "Element", "Node", "atob", "btoa", "crypto",
+  // Typed arrays / binary data (rt implements these)
+  "Uint8Array", "Uint8ClampedArray", "Int8Array", "Uint16Array", "Int16Array",
+  "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "BigInt64Array",
+  "BigUint64Array", "ArrayBuffer", "SharedArrayBuffer", "DataView",
+  // Host globals: named host obligations at run time, not unresolved names
+  "Bun", "WebSocket", "AbortSignal", "ReadableStream", "WritableStream",
+  "TransformStream", "DOMException", "Function", "AudioContext", "Path2D",
+  "ImageData", "OffscreenCanvas", "CanvasRenderingContext2D", "MessageChannel",
+  "BroadcastChannel", "Notification", "FileReader", "MediaRecorder",
+  "IntersectionObserver", "PerformanceObserver", "FontFace", "CSSStyleSheet",
+  "DOMParser", "XMLSerializer", "Range", "Selection", "EventTarget",
+  "HTMLCanvasElement", "HTMLInputElement", "HTMLTextAreaElement",
+  "HTMLSelectElement", "HTMLButtonElement", "HTMLAnchorElement",
+  "HTMLImageElement", "HTMLVideoElement", "HTMLAudioElement", "HTMLDivElement",
+  "HTMLSpanElement", "HTMLFormElement", "HTMLTableElement", "SVGSVGElement",
+  "SVGElement", "KeyboardEvent", "MouseEvent", "PointerEvent", "TouchEvent",
+  "WheelEvent", "DragEvent", "ClipboardEvent", "FocusEvent", "InputEvent",
+  "MessageEvent", "ErrorEvent", "CloseEvent", "ProgressEvent", "SubmitEvent",
+  "WebGLRenderingContext", "WebGL2RenderingContext", "ImageBitmap",
+  "VideoFrame", "AudioBuffer", "AnalyserNode", "GainNode", "OscillatorNode",
+  "SpeechSynthesisUtterance", "RTCPeerConnection", "MediaStream",
+  "CompressionStream", "DecompressionStream", "TextEncoderStream",
+  "TextDecoderStream", "CryptoKey", "SubtleCrypto", "IDBFactory",
+  "DataTransfer", "Clipboard", "Navigator", "Screen", "History", "Location",
+  "FileList", "MutationRecord", "Attr", "CharacterData", "Text", "Comment",
+  "DocumentFragment", "ShadowRoot", "TreeWalker", "NodeIterator",
+  "CSS", "indexedDB", "caches", "scheduler", "crossOriginIsolated",
+  "isSecureContext", "origin", "name", "status", "closed", "length",
+  "innerWidth", "innerHeight", "devicePixelRatio", "scrollX", "scrollY",
+  "visualViewport", "speechSynthesis", "customElements", "crypto"]);
 
-export type Scope = { locals: Set<string>; thisName?: string; fnItems?: Set<string> };
+export type Scope = {
+  locals: Set<string>; thisName?: string; fnItems?: Set<string>;
+  /** locals stored in shared rt cells (captured + mutated): reads/writes
+   *  go through the cell so closure mutation propagates both ways */
+  cells?: Set<string>;
+};
 
 export function childScope(scope: Scope): Scope {
-  return { locals: new Set(scope.locals), thisName: scope.thisName, fnItems: scope.fnItems };
+  return { locals: new Set(scope.locals), thisName: scope.thisName,
+    fnItems: scope.fnItems ? new Set(scope.fnItems) : undefined,
+    cells: scope.cells ? new Set(scope.cells) : undefined };
+}
+
+/** Names that must be shared cells in a function body: declared here,
+ *  referenced from a nested function, and assigned somewhere (inside the
+ *  closure, outside after capture, or the declaration itself for
+ *  self-recursive const arrows like `const walk = () => walk()`). */
+export function analyzeCells(fn: Extract<Expr, { k: "fn" }>): Set<string> {
+  const declared = new Set<string>();
+  const assigned = new Set<string>();
+  const captured = new Set<string>();
+  const patternNames = (pat: Pattern, out: Set<string>) => {
+    switch (pat.k) {
+      case "name": out.add(pat.name); break;
+      case "array": pat.items.forEach((i) => i && patternNames(i, out));
+        if (pat.rest) out.add(pat.rest); break;
+      case "object": pat.props.forEach((p) => patternNames(p.value, out));
+        if (pat.rest) out.add(pat.rest); break;
+      case "default": case "rest": patternNames(pat.pattern, out); break;
+      default: break;
+    }
+  };
+  for (const p of fn.params) patternNames(p.pattern, declared);
+  const walk = (node: unknown, depth: number): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) { node.forEach((n) => walk(n, depth)); return; }
+    const n = node as Record<string, unknown>;
+    if (n.k === "fn") {
+      // params of nested fn are its own declarations
+      for (const p of (n.params as Param[] | undefined) ?? []) {
+        const names = new Set<string>();
+        patternNames(p.pattern, names);
+      }
+      walk(n.body, depth + 1);
+      walk(n.exprBody, depth + 1);
+      return;
+    }
+    if (n.k === "name" && typeof n.name === "string" && depth > 0)
+      captured.add(n.name);
+    if (n.k === "var") {
+      for (const d of n.decls as { pattern: Pattern; init?: Expr }[]) {
+        const names = new Set<string>();
+        patternNames(d.pattern, names);
+        names.forEach((x) => declared.add(x));
+        // self-reference from inside the initializer's closures
+        if (d.init && containsKind(d.init, new Set(["fn"]))) {
+          const refs = new Set<string>();
+          collectNames(d.init, refs);
+          for (const x of names) if (refs.has(x)) {
+            captured.add(x); assigned.add(x);
+          }
+        }
+      }
+    }
+    if (n.k === "fnDecl" || n.k === "classDecl" || n.k === "enum") {
+      declared.add(n.name as string);
+      const refs = new Set<string>();
+      collectNames(n.fn ?? n.class, refs);
+      if (refs.has(n.name as string)) {
+        captured.add(n.name as string); assigned.add(n.name as string);
+      }
+    }
+    if (n.k === "assign") {
+      const t = n.target as Record<string, unknown>;
+      if (t?.k === "name") assigned.add(t.name as string);
+      else if (t && ["object", "array"].includes(t.k as string))
+        patternNames(t as unknown as Pattern, assigned);
+    }
+    if (n.k === "update") {
+      const t = n.target as Record<string, unknown>;
+      if (t?.k === "name") assigned.add(t.name as string);
+    }
+    if ((n.k === "forOf" || n.k === "forIn") && n.left) {
+      const left = n.left as Record<string, unknown>;
+      if (left.k === "var")
+        for (const d of left.decls as { pattern: Pattern }[])
+          patternNames(d.pattern, declared);
+      else if (left.k === "name") assigned.add(left.name as string);
+    }
+    if (n.k === "try" && n.catchParam)
+      patternNames(n.catchParam as Pattern, declared);
+    for (const v of Object.values(n)) walk(v, depth);
+  };
+  walk(fn.body, 0);
+  walk(fn.exprBody, 0);
+  const cells = new Set<string>();
+  for (const name of declared)
+    if (captured.has(name) && assigned.has(name)) cells.add(name);
+  return cells;
+}
+
+/** Assigned names inside a node (for capture-mutation loss checks). */
+function assignedNames(node: unknown, out = new Set<string>()): Set<string> {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) { node.forEach((n) => assignedNames(n, out)); return out; }
+  const n = node as Record<string, unknown>;
+  if (n.k === "assign") {
+    const t = n.target as Record<string, unknown>;
+    if (t?.k === "name") out.add(t.name as string);
+  }
+  if (n.k === "update") {
+    const t = n.target as Record<string, unknown>;
+    if (t?.k === "name") out.add(t.name as string);
+  }
+  for (const v of Object.values(n)) assignedNames(v, out);
+  return out;
 }
 
 /** Simple TS type -> typed Rust. Null when not simple (dynamic Value). */
@@ -187,7 +331,9 @@ function containsKind(node: unknown, kinds: Set<string>): boolean {
 export function emitName(env: EmitEnv, scope: Scope, name: string): string {
   if (scope.fnItems?.has(name) && !scope.locals.has(name))
     return `Value::func(|__a: &[Value]| ${sanitizeIdent(name)}(__a))`;
-  if (scope.locals.has(name)) return `${identLocal(name)}.clone()`;
+  if (scope.locals.has(name))
+    return scope.cells?.has(name)
+      ? `${identLocal(name)}.get("__cell")` : `${identLocal(name)}.clone()`;
   const imp = env.imports.get(name);
   if (imp) return emitImportValue(env, imp);
   const kind = env.moduleNames.get(name);
@@ -257,6 +403,35 @@ export function emitArgs(env: EmitEnv, scope: Scope, args: Arg[]): string {
   return `&{ let mut __args: Vec<Value> = Vec::new(); ${parts} __args }`;
 }
 
+/** Constructs JS RegExp has that the Rust regex crate cannot express. */
+export function regexUntranslatable(pattern: string, flags: string): string | null {
+  if (flags.includes("v")) return "the v (unicodeSets) flag";
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (c === "\\") {
+      const n = pattern[i + 1];
+      if (!inClass && n && /[1-9]/.test(n)) return "a backreference";
+      if (!inClass && n === "k") return "a named backreference";
+      i++;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    if (c === "]") inClass = false;
+    if (!inClass && c === "(" && pattern[i + 1] === "?") {
+      const rest = pattern.slice(i + 2, i + 4);
+      if (rest.startsWith("=") || rest.startsWith("!")) return "lookahead";
+      if (rest.startsWith("<=") || rest.startsWith("<!")) return "lookbehind";
+      if (rest.startsWith(">")) return "an atomic group";
+    }
+    if (!inClass && (c === "*" || c === "+" || c === "?") &&
+        pattern[i + 1] === "+") return "a possessive quantifier";
+    if (!inClass && c === "}" && pattern[i + 1] === "+")
+      return "a possessive quantifier";
+  }
+  return null;
+}
+
 export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
   switch (e.k) {
     case "lit":
@@ -272,10 +447,13 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
     case "bigint":
       loss(env, "T1", "aot/bigint", "bigint literal emitted as f64 number; precision beyond 2^53 lost");
       return `Value::Num(${(Number(e.value) || 0).toFixed(1)})`;
-    case "regex":
-      loss(env, "T1", "aot/regex",
-        "RegExp emitted as pattern object; rt test/exec are literal-substring, not a regex engine");
-      return `Value::object(vec![("__regex".to_string(), Value::str(${rustStr(e.pattern)})), ("source".to_string(), Value::str(${rustStr(e.pattern)})), ("flags".to_string(), Value::str(${rustStr(e.flags)}))])`;
+    case "regex": {
+      const untranslatable = regexUntranslatable(e.pattern, e.flags);
+      if (untranslatable)
+        loss(env, "T1", "aot/regex",
+          `RegExp /${e.pattern}/${e.flags} uses ${untranslatable}, which the Rust regex crate cannot express; emitted object throws on test/exec`);
+      return `rt::regex_new(${rustStr(e.pattern)}, ${rustStr(e.flags)})`;
+    }
     case "name": return emitName(env, scope, e.name);
     case "this":
       return scope.thisName ? `${scope.thisName}.clone()` : "Value::Undefined";
@@ -299,7 +477,7 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       const direct = directCall(env, scope, { k: "name", name: e.name });
       if (direct) return `${direct}(${emitArgs(env, scope, e.args)})`;
       if (scope.locals.has(e.name))
-        return `rt::call_value(&${identLocal(e.name)}.clone(), ${emitArgs(env, scope, e.args)})`;
+        return `rt::call_value(&(${emitName(env, scope, e.name)}), ${emitArgs(env, scope, e.args)})`;
       loss(env, "T1", "aot/hook-host",
         `hook ${e.name} has no Rust function in scope; emitted as rt::hook host obligation`);
       return `rt::hook(${rustStr(e.name)}, ${emitArgs(env, scope, e.args)})`;
@@ -327,9 +505,12 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
         return `Value::object(vec![("__date_ms".to_string(), Value::Num(${init}))])`;
       }
       if (e.callee.k === "name" && e.callee.name === "Promise" && !scope.locals.has("Promise")) {
-        loss(env, "T1", "aot/promise-executor",
-          "new Promise(executor) emitted as pending promise; executor not run");
-        return "Value::pending()";
+        return e.args.length
+          ? `rt::promise_executor(&(${emitExpr(env, scope, e.args[0]!.expr)}))`
+          : "Value::pending()";
+      }
+      if (e.callee.k === "name" && e.callee.name === "RegExp" && !scope.locals.has("RegExp")) {
+        return `rt::call_value(&rt::global("RegExp"), ${emitArgs(env, scope, e.args)})`;
       }
       const direct = directCall(env, scope, e.callee);
       if (direct) return `${direct}(${emitArgs(env, scope, e.args)})`;
@@ -417,8 +598,8 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
     case "jsx": return emitJsx(env, scope, e);
     case "jsxText": return `Value::str(${rustStr(e.text)})`;
     case "await":
-      loss(env, "T1", "aot/await",
-        "await emitted as rt::await_value: resolved promises unwrap, pending host promises yield undefined (no async suspension in emitted sync Rust)");
+      // Suspension is real: async bodies run on a spawned thread and
+      // await blocks that thread until the promise settles.
       return `rt::await_value(${emitExpr(env, scope, e.expr)})`;
     case "yield":
       loss(env, "T1", "aot/generator", "yield emitted as its value; generator protocol not emitted");
@@ -467,8 +648,10 @@ function emitBinary(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "binary" }
     case ">>>": return `rt::ushr(&(${l()}), &(${r()}))`;
     case "in": return `rt::in_op(&(${l()}), &(${r()}))`;
     case "instanceof":
+      if (e.right.k === "name")
+        return `rt::instanceof_named(&(${l()}), ${rustStr(e.right.name)})`;
       loss(env, "T1", "aot/instanceof",
-        "instanceof emitted as false; emitted classes have no prototype chain to test");
+        "instanceof with non-name right operand emitted as false; no prototype chain to test");
       return `{ let _ = ${l()}; let _ = ${r()}; Value::Bool(false) }`;
     default:
       loss(env, "T1", "aot/binary-op", `binary operator '${e.op}' emitted as left operand`);
@@ -481,7 +664,10 @@ export function emitAssignTarget(env: EmitEnv, scope: Scope,
                                  target: Expr | Pattern, valueCode: string): string {
   if ("k" in target && target.k === "name" && !("object" in target)) {
     const name = (target as { name: string }).name;
-    if (scope.locals.has(name)) return `${identLocal(name)} = ${valueCode};`;
+    if (scope.locals.has(name))
+      return scope.cells?.has(name)
+        ? `${identLocal(name)}.set("__cell", ${valueCode});`
+        : `${identLocal(name)} = ${valueCode};`;
     const kind = env.moduleNames.get(name);
     if (kind === "mutex") return `*${sanitizeIdent(name)}.lock().unwrap() = ${valueCode};`;
     if (kind) {
@@ -491,7 +677,9 @@ export function emitAssignTarget(env: EmitEnv, scope: Scope,
     loss(env, "T1", "aot/assign-undeclared",
       `assignment to undeclared '${name}' emitted as local declaration`);
     scope.locals.add(name);
-    return `let mut ${identLocal(name)} = ${valueCode};`;
+    return scope.cells?.has(name)
+      ? `let mut ${identLocal(name)} = Value::cell(${valueCode});`
+      : `let mut ${identLocal(name)} = ${valueCode};`;
   }
   const t = target as Expr;
   if (t.k === "member")
@@ -530,11 +718,13 @@ export function bindPattern(env: EmitEnv, scope: Scope, pat: Pattern,
     case "name": {
       if (pat.name === "_") return `let _ = ${valueCode};`;
       const id = identLocal(pat.name);
+      const cell = scope.cells?.has(pat.name);
       if (decl || !scope.locals.has(pat.name)) {
         scope.locals.add(pat.name);
-        return `let mut ${id} = ${valueCode};`;
+        return cell ? `let mut ${id} = Value::cell(${valueCode});`
+          : `let mut ${id} = ${valueCode};`;
       }
-      return `${id} = ${valueCode};`;
+      return cell ? `${id}.set("__cell", ${valueCode});` : `${id} = ${valueCode};`;
     }
     case "default":
       return bindPattern(env, scope, pat.pattern,
@@ -592,6 +782,7 @@ export function paramPrologue(env: EmitEnv, scope: Scope, params: Param[]): stri
 
 export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "fn" }>): string {
   const inner = childScope(scope);
+  inner.cells = new Set([...(scope.cells ?? []), ...analyzeCells(fn)]);
   const prologue = paramPrologue(env, inner, fn.params);
   let body: string;
   if (fn.exprBody) {
@@ -601,9 +792,14 @@ export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "f
   }
   const result = `${prologue}\n${body}\nValue::Undefined`;
   if (fn.async) {
-    loss(env, "T1", "aot/async",
-      "async function emitted as sync Rust returning resolved rt promise; awaits inside do not suspend");
-    return `Value::promise({ ${result} })`;
+    // Real suspension: body runs on a spawned thread, await blocks it,
+    // caller receives the pending promise immediately. __args is cloned
+    // into the thread; capture cells are shared Arc objects. Only this
+    // function's prologue reads __args_vec; nested closures keep __args.
+    const asyncPrologue = prologue.replace(/rt::arg\(__args,/g,
+      "rt::arg(&__args_vec,");
+    return `rt::spawn_async({ let __args_vec: Vec<Value> = __args.to_vec(); ` +
+      `move || -> Value { ${asyncPrologue}\n${body}\nValue::Undefined } })`;
   }
   if (fn.generator)
     loss(env, "T1", "aot/generator", "generator function emitted as plain function; yield protocol not emitted");
@@ -615,8 +811,10 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
   collectNames(e.body, names);
   if (e.exprBody) collectNames(e.exprBody, names);
   const captures = [...names].filter((n) => scope.locals.has(n));
-  const mutated = captures.filter((n) =>
-    containsKind(e.body, new Set(["assign", "update"])));
+  const assignedInside = assignedNames(e.body);
+  if (e.exprBody) assignedNames(e.exprBody, assignedInside);
+  const mutated = captures.filter((n) => assignedInside.has(n) &&
+    !scope.cells?.has(n));
   if (mutated.length)
     loss(env, "T1", "aot/capture-mutation",
       `closure captures ${mutated.join(", ")} by clone; assignments to captured variables do not propagate to the outer scope`);
@@ -624,9 +822,13 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
     `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
     (scope.thisName && (containsKind(e.body, new Set(["this"])) || containsKind(e.exprBody, new Set(["this"])))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
-  const innerScope: Scope = { locals: new Set(captures), thisName: scope.thisName };
+  const innerScope: Scope = { locals: new Set(captures), thisName: scope.thisName,
+    cells: new Set(captures.filter((n) => scope.cells?.has(n))) };
   const body = emitFnBody(env, innerScope, e);
-  return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${body} }) }`;
+  // Fn (lock-free, reentrant/recursive) unless the closure assigns to a
+  // captured local that is not a shared cell.
+  const ctor = mutated.length ? "Value::func_mut" : "Value::func";
+  return `{ ${captureCode} ${ctor}(move |__args: &[Value]| -> Value { ${body} }) }`;
 }
 
 export function emitClassExpr(env: EmitEnv, scope: Scope,
@@ -642,13 +844,15 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
       `class ${e.name ?? "(anonymous)"} static members (${statics.map((s) => s.name).join(", ")}) not emitted on the constructor value`);
   if (e.decorators.length)
     loss(env, "T1", "aot/decorators", "class decorators not emitted");
-  const inner: Scope = { locals: new Set(scope.locals), thisName: "__this" };
+  const inner: Scope = { locals: new Set(scope.locals), thisName: "__this",
+    cells: scope.cells ? new Set(scope.cells) : undefined };
   const lines: string[] = [];
   if (e.super) {
     lines.push(`let __this = { let __base = rt::construct(&(${emitExpr(env, scope, e.super)}), __args); match __base { Value::Object(_) => __base, _ => Value::object(vec![]) } };`);
   } else {
     lines.push("let __this = Value::object(vec![]);");
   }
+  if (e.name) lines.push(`__this.set("__class", Value::str(${rustStr(e.name)}));`);
   for (const f of fields) {
     const key = f.private ? "#" + f.name : f.name;
     lines.push(`__this.set(${rustStr(key)}, ${f.value ? emitExpr(env, inner, f.value) : "Value::Undefined"});`);
@@ -699,6 +903,10 @@ export function emitJsx(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "jsx" 
 }
 
 export function emitStmts(env: EmitEnv, scope: Scope, stmts: Stmt[]): string {
+  // Function declarations hoist: sibling/self references before the
+  // declaration line resolve to the Rust fn item.
+  for (const s of stmts)
+    if (s.k === "fnDecl") (scope.fnItems ??= new Set()).add(s.name);
   return stmts.map((s) => emitStmt(env, scope, s)).filter(Boolean).join("\n");
 }
 
@@ -707,8 +915,24 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     case "empty": return "";
     case "expr": return `let _ = ${emitExpr(env, scope, s.expr)};`;
     case "var":
-      return s.decls.map((d) => bindPattern(env, scope, d.pattern,
-        d.init ? emitExpr(env, scope, d.init) : "Value::Undefined", true)).join("\n");
+      return s.decls.map((d) => {
+        // Self-recursive binding: const walk = () => walk(). The cell
+        // must exist before the initializer closure captures it.
+        if (d.pattern.k === "name" && d.init &&
+            scope.cells?.has(d.pattern.name) &&
+            containsKind(d.init, new Set(["fn"]))) {
+          const refs = new Set<string>();
+          collectNames(d.init, refs);
+          if (refs.has(d.pattern.name)) {
+            scope.locals.add(d.pattern.name);
+            const id = identLocal(d.pattern.name);
+            return `let mut ${id} = Value::cell(Value::Undefined);\n` +
+              `${id}.set("__cell", ${emitExpr(env, scope, d.init)});`;
+          }
+        }
+        return bindPattern(env, scope, d.pattern,
+          d.init ? emitExpr(env, scope, d.init) : "Value::Undefined", true);
+      }).join("\n");
     case "fnDecl": {
       scope.locals.add(s.name);
       if (s.fn.k === "fn") {
@@ -745,7 +969,10 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
             `let mut ${identLocal(s.name)} = { let __caps = vec![${capArgs}]; ` +
             `Value::func(move |__a: &[Value]| ${impl}(__a, &__caps)) };`;
         }
-        return `fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${emitFnBody(env, fnScope, s.fn)} }\nlet mut ${identLocal(s.name)} = Value::func(|__a: &[Value]| ${sanitizeIdent(s.name)}(__a));`;
+        const bind = scope.cells?.has(s.name)
+          ? `let mut ${identLocal(s.name)} = Value::cell(Value::func(|__a: &[Value]| ${sanitizeIdent(s.name)}(__a)));`
+          : `let mut ${identLocal(s.name)} = Value::func(|__a: &[Value]| ${sanitizeIdent(s.name)}(__a));`;
+        return `fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${emitFnBody(env, fnScope, s.fn)} }\n${bind}`;
       }
       return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.fn)};`;
     }
@@ -774,7 +1001,23 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
           "continue in C-style for does not run the step expression in emitted Rust");
       const cond = s.cond ? `(${emitExpr(env, inner, s.cond)}).truthy()` : "true";
       const step = s.step ? `let _ = ${emitExpr(env, inner, s.step)};` : "";
-      return `{ ${init} while ${cond} { ${emitStmts(env, inner, s.body)} ${step} } }`;
+      // JS let in a for-init binds per iteration: closures created in
+      // iteration k keep k's cell. Shadow cell names declared in init
+      // with a fresh cell at body entry; step uses the outer cell.
+      let perIter = "";
+      if (s.init && "k" in s.init && (s.init as Stmt).k === "var") {
+        const names: string[] = [];
+        for (const d of (s.init as Extract<Stmt, { k: "var" }>).decls)
+          if (d.pattern.k === "name" && inner.cells?.has(d.pattern.name))
+            names.push(d.pattern.name);
+        perIter = names.map((n) =>
+          `let mut ${identLocal(n)} = Value::cell(${identLocal(n)}.get("__cell"));`)
+          .join(" ");
+      }
+      const body = emitStmts(env, inner, s.body);
+      return perIter
+        ? `{ ${init} while ${cond} { { ${perIter} ${body} } ${step} } }`
+        : `{ ${init} while ${cond} { ${body} ${step} } }`;
     }
     case "forOf": {
       const inner = childScope(scope);
@@ -829,25 +1072,27 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     case "try": {
       const hasFlow = containsKind(s.body, new Set(["return", "break", "continue"]));
       const body = emitStmts(env, childScope(scope), s.body);
-      const catchBody = s.catchBody
-        ? emitStmts(env, childScope(scope), s.catchBody) : "";
       const finallyBody = s.finallyBody
         ? emitStmts(env, childScope(scope), s.finallyBody) : "";
-      if (hasFlow || !s.catchBody) {
-        if (s.catchBody)
-          loss(env, "T1", "aot/try-flow",
-            "try body contains return/break/continue; catch not wired in emitted Rust, finally inlined after body");
-        return `{ ${body} ${finallyBody} }`;
-      }
       const catchScope = childScope(scope);
       const bind = s.catchParam
         ? bindPattern(env, catchScope, s.catchParam, "__err", true) : "";
       const catchCode = s.catchBody
-        ? emitStmts(env, catchScope, s.catchBody) : catchBody;
-      return `{ let __r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { ${body} })); if let Err(__panic) = __r { let __err = Value::object(vec![("message".to_string(), Value::str(format!("{:?}", __panic.downcast_ref::<&str>().map(|s| s.to_string()).unwrap_or_else(|| "thrown value".to_string()))))]); ${bind} ${catchCode} } ${finallyBody} }`;
+        ? emitStmts(env, catchScope, s.catchBody) : "";
+      if (hasFlow || !s.catchBody) {
+        if (s.catchBody) {
+          loss(env, "T1", "aot/try-flow",
+            "try body contains return/break/continue; catch not wired in emitted Rust, finally inlined after body");
+          // Emit catch in dead code with its param bound: names resolve
+          // (no false unresolved-name), semantics stay named as loss.
+          return `{ ${body} if false { let __err = Value::Undefined; ${bind} ${catchCode} } ${finallyBody} }`;
+        }
+        return `{ ${body} ${finallyBody} }`;
+      }
+      return `{ let __r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { ${body} })); if let Err(__panic) = __r { let __err = rt::take_thrown().unwrap_or_else(|| Value::object(vec![("message".to_string(), Value::str(format!("{:?}", __panic.downcast_ref::<&str>().map(|s| s.to_string()).unwrap_or_else(|| "thrown value".to_string()))))])); ${bind} ${catchCode} } ${finallyBody} }`;
     }
     case "throw":
-      return `panic!("slop throw: {:?}", ${emitExpr(env, scope, s.value)});`;
+      return `rt::throw_value(${emitExpr(env, scope, s.value)});`;
     case "break":
       return s.label ? `break '${sanitizeMod(s.label)};` : "break;";
     case "continue":

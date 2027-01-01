@@ -48,6 +48,8 @@ impl Value {
     pub fn func_mut<F: FnMut(&[Value]) -> Value + 'static>(f: F) -> Value {
         Value::FuncMut(Rc::new(RefCell::new(f)))
     }
+    /// Shared capture cell (Rc object): mutation propagates both ways.
+    pub fn cell(v: Value) -> Value { Value::obj(vec![("__cell", v)]) }
     pub fn truthy(&self) -> bool {
         match self {
             Value::Null | Value::Undefined => false,
@@ -367,14 +369,69 @@ pub fn __rt_method(recv: &Value, name: &str, args: &[Value]) -> Value {
             "includes" => Value::Bool(s.contains(&args[0].to_js_string())),
             "startsWith" => Value::Bool(s.starts_with(&args[0].to_js_string())),
             "endsWith" => Value::Bool(s.ends_with(&args[0].to_js_string())),
-            "split" => Value::arr(s.split(&args[0].to_js_string())
-                .map(|p| Value::Str(p.to_string())).collect()),
+            "split" => {
+                if matches!(&args[0], Value::Object(o) if o.borrow().contains_key("__regex")) {
+                    __rt_regex_split(s, &args[0],
+                        args.get(1).map(|v| v.to_num().max(0.0) as usize))
+                } else if args[0].is_nullish() {
+                    Value::arr(vec![Value::Str(s.to_string())])
+                } else {
+                    let sep = args[0].to_js_string();
+                    let mut parts: Vec<Value> = if sep.is_empty() {
+                        s.chars().map(|c| Value::Str(c.to_string())).collect()
+                    } else {
+                        s.split(&sep).map(|p| Value::Str(p.to_string())).collect()
+                    };
+                    if let Some(l) = args.get(1) {
+                        parts.truncate(l.to_num().max(0.0) as usize);
+                    }
+                    Value::arr(parts)
+                }
+            }
             "replace" | "replaceAll" => {
-                let from = args[0].to_js_string();
-                let to = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
-                Value::Str(if name == "replace" {
-                    s.replacen(&from, &to, 1)
-                } else { s.replace(&from, &to) })
+                let to = args.get(1).cloned().unwrap_or(Value::Undefined);
+                if matches!(&args[0], Value::Object(o) if o.borrow().contains_key("__regex")) {
+                    Value::Str(__rt_regex_replace(s, &args[0], &to,
+                        name == "replaceAll"))
+                } else {
+                    let needle = args[0].to_js_string();
+                    let fake = |start: usize| (start, start + needle.len(),
+                        vec![Some(needle.clone())], Vec::new());
+                    if name == "replace" {
+                        match s.find(&needle) {
+                            Some(pos) => {
+                                let m = fake(pos);
+                                Value::Str(format!("{}{}{}", &s[..pos],
+                                    __rt_replacer(&to, &m, s),
+                                    &s[pos + needle.len()..]))
+                            }
+                            None => Value::Str(s.to_string()),
+                        }
+                    } else if needle.is_empty() {
+                        Value::Str(s.to_string())
+                    } else {
+                        let mut out = String::new();
+                        let mut pos = 0;
+                        while let Some(rel) = s[pos..].find(&needle) {
+                            let at = pos + rel;
+                            out.push_str(&s[pos..at]);
+                            out.push_str(&__rt_replacer(&to, &fake(at), s));
+                            pos = at + needle.len();
+                        }
+                        out.push_str(&s[pos..]);
+                        Value::Str(out)
+                    }
+                }
+            }
+            "match" => __rt_regex_match(s, &args[0], false),
+            "matchAll" => __rt_regex_match(s, &args[0], true),
+            "search" => {
+                let obj = __rt_regex_coerce(&args[0], "");
+                match __rt_regex_find(&obj, s, 0) {
+                    Some((start, _, _, _)) =>
+                        Value::Num(s[..start].chars().count() as f64),
+                    None => Value::Num(-1.0),
+                }
             }
             "slice" | "substring" => {
                 let chars: Vec<char> = s.chars().collect();
@@ -413,6 +470,12 @@ pub fn __rt_method(recv: &Value, name: &str, args: &[Value]) -> Value {
             _ => Value::Undefined,
         },
         Value::Object(o) => {
+            if o.borrow().contains_key("__regex") {
+                return __rt_regex_method(recv, name, args);
+            }
+            if o.borrow().contains_key("__promise") {
+                return __rt_promise_method(recv, name, args);
+            }
             let m = o.borrow().get(name).cloned().unwrap_or(Value::Undefined);
             m.call(args)
         }
@@ -427,7 +490,360 @@ pub fn __rt_global(name: &str) -> Value {
         "undefined" => Value::Undefined,
         "NaN" => Value::Num(f64::NAN),
         "Infinity" => Value::Num(f64::INFINITY),
+        "RegExp" => Value::func(|a| {
+            let first = a.get(0).cloned().unwrap_or(Value::Undefined);
+            if matches!(&first, Value::Object(o) if o.borrow().contains_key("__regex")) {
+                let flags = a.get(1).map(|v| v.to_js_string())
+                    .unwrap_or_else(|| first.member("flags").to_js_string());
+                __rt_regex(&first.member("__regex").to_js_string(), &flags)
+            } else {
+                __rt_regex(&first.to_js_string(),
+                    &a.get(1).map(|v| v.to_js_string()).unwrap_or_default())
+            }
+        }),
+        "Promise" => Value::obj(vec![("__promise_ctor", Value::Bool(true))]),
         _ => host(name),
+    }
+}
+thread_local! {
+    static THROWN: RefCell<Option<Value>> = const { RefCell::new(None) };
+}
+pub fn __rt_throw(v: Value) -> ! {
+    THROWN.with(|t| *t.borrow_mut() = Some(v));
+    panic!("slop throw");
+}
+pub fn __rt_take_thrown() -> Value {
+    THROWN.with(|t| t.borrow_mut().take()).unwrap_or_else(|| Value::obj(vec![
+        ("message", Value::s("thrown value"))]))
+}
+/// Resolved-promise value for async closures (body already ran).
+pub fn __rt_promise_resolved(v: Value) -> Value {
+    match v {
+        Value::Object(ref o) if o.borrow().contains_key("__promise") => v,
+        _ => Value::obj(vec![("__promise", Value::s("fulfilled")),
+            ("__value", v)]),
+    }
+}
+pub fn __rt_promise_rejected(v: Value) -> Value {
+    Value::obj(vec![("__promise", Value::s("rejected")), ("__value", v)])
+}
+/// await in component Rust: unwrap resolved, pending host -> Undefined
+/// (named loss at emission; Rc values cannot suspend a thread).
+pub fn __rt_await(v: Value) -> Value {
+    match &v {
+        Value::Object(o) if o.borrow().contains_key("__promise") => {
+            match o.borrow().get("__promise").map(|x| x.to_js_string()).as_deref() {
+                Some("fulfilled") => v.member("__value"),
+                Some("rejected") => __rt_throw(v.member("__value")),
+                _ => Value::Undefined,
+            }
+        }
+        _ => v,
+    }
+}
+fn __rt_promise_method(recv: &Value, name: &str, args: &[Value]) -> Value {
+    let state = recv.member("__promise").to_js_string();
+    let value = recv.member("__value");
+    match name {
+        "then" => {
+            let handler = match state.as_str() {
+                "fulfilled" => args.get(0),
+                "rejected" => args.get(1),
+                _ => return Value::obj(vec![("__promise", Value::s("pending"))]),
+            };
+            match handler {
+                Some(h) if matches!(h, Value::Func(_) | Value::FuncMut(_)) => {
+                    let h = h.clone();
+                    match std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| h.call(&[value]))) {
+                        Ok(r) => __rt_promise_resolved(r),
+                        Err(_) => __rt_promise_rejected(__rt_take_thrown()),
+                    }
+                }
+                _ => recv.clone(),
+            }
+        }
+        "catch" => __rt_promise_method(recv, "then",
+            &[Value::Undefined, args.get(0).cloned().unwrap_or(Value::Undefined)]),
+        "finally" => {
+            if let Some(h) = args.get(0) { h.call(&[]); }
+            recv.clone()
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- RegExp via the Rust `regex` crate (same translation as wf1 rt) ----
+pub fn __rt_regex(pattern: &str, flags: &str) -> Value {
+    Value::obj(vec![
+        ("__regex", Value::Str(pattern.to_string())),
+        ("source", Value::Str(pattern.to_string())),
+        ("flags", Value::Str(flags.to_string())),
+        ("lastIndex", Value::Num(0.0)),
+        ("global", Value::Bool(flags.contains('g'))),
+        ("sticky", Value::Bool(flags.contains('y'))),
+        ("ignoreCase", Value::Bool(flags.contains('i'))),
+        ("multiline", Value::Bool(flags.contains('m'))),
+        ("dotAll", Value::Bool(flags.contains('s'))),
+        ("unicode", Value::Bool(flags.contains('u'))),
+    ])
+}
+fn __rt_regex_coerce(v: &Value, flags: &str) -> Value {
+    if matches!(v, Value::Object(o) if o.borrow().contains_key("__regex")) {
+        v.clone()
+    } else {
+        __rt_regex(&v.to_js_string(), flags)
+    }
+}
+fn __rt_translate_regex(pattern: &str, flags: &str) -> String {
+    let mut out = String::new();
+    let mut inline = String::new();
+    if flags.contains('i') { inline.push('i'); }
+    if flags.contains('m') { inline.push('m'); }
+    if flags.contains('s') { inline.push('s'); }
+    if !inline.is_empty() { out.push_str(&format!("(?{})", inline)); }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            let n = chars[i + 1];
+            match n {
+                '/' | ' ' | ',' | '-' if !in_class => out.push(n),
+                'c' if i + 2 < chars.len() && chars[i + 2].is_ascii_alphabetic() => {
+                    out.push_str(&format!("\\x{:02x}", (chars[i + 2] as u32) % 32));
+                    i += 1;
+                }
+                _ => { out.push('\\'); out.push(n); }
+            }
+            i += 2;
+            continue;
+        }
+        if c == '[' { in_class = true; }
+        if c == ']' { in_class = false; }
+        if c == '(' && i + 3 < chars.len() && chars[i + 1] == '?'
+            && chars[i + 2] == '<' && chars[i + 3] != '=' && chars[i + 3] != '!' {
+            out.push_str("(?P<");
+            i += 3;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+type RegexMatch = (usize, usize, Vec<Option<String>>, Vec<(String, Value)>);
+fn __rt_regex_compile(obj: &Value) -> Option<regex::Regex> {
+    let pat = obj.member("__regex").to_js_string();
+    let flags = obj.member("flags").to_js_string();
+    regex::RegexBuilder::new(&__rt_translate_regex(&pat, &flags))
+        .size_limit(10 << 20).build().ok()
+}
+fn __rt_regex_find(obj: &Value, text: &str, from: usize) -> Option<RegexMatch> {
+    let re = __rt_regex_compile(obj)?;
+    let flags = obj.member("flags").to_js_string();
+    let caps = re.captures_at(text, from)?;
+    let whole = caps.get(0)?;
+    if flags.contains('y') && whole.start() != from { return None; }
+    let groups = (0..caps.len()).map(|i| caps.get(i)
+        .map(|m| m.as_str().to_string())).collect();
+    let named = re.capture_names().flatten().map(|name| {
+        (name.to_string(), caps.name(name)
+            .map(|m| Value::Str(m.as_str().to_string()))
+            .unwrap_or(Value::Undefined))
+    }).collect();
+    Some((whole.start(), whole.end(), groups, named))
+}
+fn __rt_exec_result(m: &RegexMatch, text: &str) -> Value {
+    let mut pairs: Vec<(&str, Value)> = Vec::new();
+    let owned: Vec<(String, Value)> = m.2.iter().enumerate()
+        .map(|(i, g)| (i.to_string(), g.clone().map(Value::Str)
+            .unwrap_or(Value::Undefined))).collect();
+    let mut obj = BTreeMap::new();
+    for (k, v) in owned { obj.insert(k, v); }
+    obj.insert("length".into(), Value::Num(m.2.len() as f64));
+    obj.insert("index".into(),
+        Value::Num(text[..m.0].chars().count() as f64));
+    obj.insert("input".into(), Value::Str(text.to_string()));
+    obj.insert("groups".into(), if m.3.is_empty() { Value::Undefined }
+        else { Value::Object(Rc::new(RefCell::new(
+            m.3.iter().cloned().collect()))) });
+    let _ = &mut pairs;
+    Value::Object(Rc::new(RefCell::new(obj)))
+}
+fn __rt_regex_exec(obj: &Value, text: &str) -> Option<RegexMatch> {
+    let flags = obj.member("flags").to_js_string();
+    let stateful = flags.contains('g') || flags.contains('y');
+    let from = if stateful {
+        let idx = obj.member("lastIndex").to_num().max(0.0) as usize;
+        text.char_indices().nth(idx).map(|(b, _)| b).unwrap_or(text.len())
+    } else { 0 };
+    let found = __rt_regex_find(obj, text, from);
+    if stateful {
+        let next = match &found {
+            Some(m) => {
+                let end = if m.1 == m.0 {
+                    m.1 + text[m.1..].chars().next()
+                        .map(|c| c.len_utf8()).unwrap_or(0)
+                } else { m.1 };
+                text[..end].chars().count() as f64
+            }
+            None => 0.0,
+        };
+        obj.set_member("lastIndex", Value::Num(next));
+    }
+    found
+}
+fn __rt_regex_method(obj: &Value, name: &str, args: &[Value]) -> Value {
+    match name {
+        "test" => Value::Bool(
+            __rt_regex_exec(obj, &args[0].to_js_string()).is_some()),
+        "exec" => {
+            let text = args[0].to_js_string();
+            match __rt_regex_exec(obj, &text) {
+                Some(m) => __rt_exec_result(&m, &text),
+                None => Value::Null,
+            }
+        }
+        "toString" => Value::Str(format!("/{}/{}",
+            obj.member("__regex").to_js_string(),
+            obj.member("flags").to_js_string())),
+        _ => Value::Undefined,
+    }
+}
+fn __rt_replacer(replacer: &Value, m: &RegexMatch, text: &str) -> String {
+    if matches!(replacer, Value::Func(_) | Value::FuncMut(_)) {
+        let mut call_args: Vec<Value> = m.2.iter()
+            .map(|g| g.clone().map(Value::Str).unwrap_or(Value::Undefined))
+            .collect();
+        call_args.push(Value::Num(text[..m.0].chars().count() as f64));
+        call_args.push(Value::Str(text.to_string()));
+        if !m.3.is_empty() {
+            call_args.push(Value::Object(Rc::new(RefCell::new(
+                m.3.iter().cloned().collect()))));
+        }
+        return replacer.call(&call_args).to_js_string();
+    }
+    let template = replacer.to_js_string();
+    let mut out = String::new();
+    let chars: Vec<char> = template.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            let n = chars[i + 1];
+            match n {
+                '$' => { out.push('$'); i += 2; continue; }
+                '&' => { out.push_str(m.2[0].as_deref().unwrap_or("")); i += 2; continue; }
+                '`' => { out.push_str(&text[..m.0]); i += 2; continue; }
+                '\'' => { out.push_str(&text[m.1..]); i += 2; continue; }
+                '<' => {
+                    if let Some(close) = chars[i + 2..].iter().position(|c| *c == '>') {
+                        let name: String = chars[i + 2..i + 2 + close].iter().collect();
+                        if let Some((_, v)) = m.3.iter().find(|(k, _)| *k == name) {
+                            out.push_str(&v.to_js_string());
+                        }
+                        i += 2 + close + 1;
+                        continue;
+                    }
+                }
+                '0'..='9' => {
+                    let two = if i + 2 < chars.len() && chars[i + 2].is_ascii_digit() {
+                        Some((n as usize - '0' as usize) * 10
+                            + (chars[i + 2] as usize - '0' as usize))
+                    } else { None };
+                    let (idx, width) = match two {
+                        Some(t) if t >= 1 && t < m.2.len() => (t, 3),
+                        _ => (n as usize - '0' as usize, 2),
+                    };
+                    if idx >= 1 && idx < m.2.len() {
+                        out.push_str(m.2[idx].as_deref().unwrap_or(""));
+                        i += width;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+fn __rt_regex_replace(text: &str, obj: &Value, replacer: &Value,
+                      all: bool) -> String {
+    let flags = obj.member("flags").to_js_string();
+    let global = all || flags.contains('g');
+    let mut out = String::new();
+    let mut pos = 0usize;
+    loop {
+        let m = match __rt_regex_find(obj, text, pos) {
+            Some(m) => m,
+            None => break,
+        };
+        out.push_str(&text[pos..m.0]);
+        out.push_str(&__rt_replacer(replacer, &m, text));
+        pos = m.1;
+        if !global { break; }
+        if m.1 == m.0 {
+            if pos >= text.len() { break; }
+            let ch_len = text[pos..].chars().next().unwrap().len_utf8();
+            out.push_str(&text[pos..pos + ch_len]);
+            pos += ch_len;
+        }
+    }
+    out.push_str(&text[pos..]);
+    obj.set_member("lastIndex", Value::Num(0.0));
+    out
+}
+fn __rt_regex_split(text: &str, obj: &Value, limit: Option<usize>) -> Value {
+    let mut parts: Vec<Value> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if limit.map(|l| parts.len() >= l).unwrap_or(false) { break; }
+        let m = match __rt_regex_find(obj, text, pos) {
+            Some(m) => m,
+            None => break,
+        };
+        if m.0 == m.1 && m.0 == pos && pos > 0 {
+            if pos >= text.len() { break; }
+            pos += text[pos..].chars().next().unwrap().len_utf8();
+            continue;
+        }
+        parts.push(Value::Str(text[pos..m.0].to_string()));
+        for g in m.2.iter().skip(1) {
+            parts.push(g.clone().map(Value::Str).unwrap_or(Value::Undefined));
+        }
+        pos = m.1;
+        if pos > text.len() { break; }
+    }
+    if limit.map(|l| parts.len() < l).unwrap_or(true) {
+        parts.push(Value::Str(text[pos.min(text.len())..].to_string()));
+    }
+    if let Some(l) = limit { parts.truncate(l); }
+    Value::arr(parts)
+}
+fn __rt_regex_match(text: &str, arg: &Value, all: bool) -> Value {
+    let obj = __rt_regex_coerce(arg, if all { "g" } else { "" });
+    let flags = obj.member("flags").to_js_string();
+    if all || flags.contains('g') {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while let Some(m) = __rt_regex_find(&obj, text, pos) {
+            out.push(if all { __rt_exec_result(&m, text) }
+                else { Value::Str(m.2[0].clone().unwrap_or_default()) });
+            pos = if m.1 == m.0 {
+                m.1 + text[m.1..].chars().next()
+                    .map(|c| c.len_utf8()).unwrap_or(1)
+            } else { m.1 };
+            if pos > text.len() { break; }
+        }
+        if out.is_empty() && !all { Value::Null } else { Value::arr(out) }
+    } else {
+        match __rt_regex_exec(&obj, text) {
+            Some(m) => __rt_exec_result(&m, text),
+            None => Value::Null,
+        }
     }
 }
 pub fn __rt_new(callee: &Value, args: &[Value]) -> Value {
@@ -435,6 +851,34 @@ pub fn __rt_new(callee: &Value, args: &[Value]) -> Value {
     // objects with the constructor name; method calls route to host_call.
     // Named as a loss at emission time when statically known.
     match callee {
+        Value::Object(o) if o.borrow().contains_key("__promise_ctor") => {
+            // new Promise(executor): run executor with resolve/reject
+            let cell = Value::obj(vec![("__promise", Value::s("pending"))]);
+            let c1 = cell.clone();
+            let resolve = Value::func_mut(move |a: &[Value]| {
+                c1.set_member("__promise", Value::s("fulfilled"));
+                c1.set_member("__value", a.get(0).cloned()
+                    .unwrap_or(Value::Undefined));
+                Value::Undefined
+            });
+            let c2 = cell.clone();
+            let reject = Value::func_mut(move |a: &[Value]| {
+                c2.set_member("__promise", Value::s("rejected"));
+                c2.set_member("__value", a.get(0).cloned()
+                    .unwrap_or(Value::Undefined));
+                Value::Undefined
+            });
+            if let Some(exec) = args.get(0) {
+                let exec = exec.clone();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    exec.call(&[resolve, reject]);
+                })).is_err() {
+                    cell.set_member("__promise", Value::s("rejected"));
+                    cell.set_member("__value", __rt_take_thrown());
+                }
+            }
+            cell
+        }
         Value::Host(name) => {
             HOST_LOG.with(|l| l.borrow_mut().push(format!("new {}", name)));
             if name == "Date" && args.is_empty() {
@@ -451,4 +895,21 @@ pub fn __rt_new(callee: &Value, args: &[Value]) -> Value {
         }
         _ => Value::Undefined,
     }
+}
+
+pub fn __rt_instanceof(v: &Value, name: &str) -> Value {
+    let yes = match name {
+        "Error" | "TypeError" | "RangeError" | "SyntaxError"
+        | "ReferenceError" => matches!(v, Value::Object(_))
+            && !v.member("message").is_nullish(),
+        "RegExp" => matches!(v, Value::Object(o) if o.borrow().contains_key("__regex")),
+        "Promise" => matches!(v, Value::Object(o) if o.borrow().contains_key("__promise")),
+        "Array" => matches!(v, Value::Array(_)),
+        "Date" => matches!(v, Value::Object(o) if o.borrow().contains_key("__date_ms")),
+        "Object" => matches!(v, Value::Object(_) | Value::Array(_)
+            | Value::Func(_) | Value::FuncMut(_)),
+        "Function" => matches!(v, Value::Func(_) | Value::FuncMut(_)),
+        other => v.member("__class").to_js_string() == other,
+    };
+    Value::Bool(yes)
 }

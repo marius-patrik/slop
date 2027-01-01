@@ -70,7 +70,7 @@ export function moduleRustPath(id: string,
   for (let i = 0; i < segs.length - 1; i++)
     if (emitModuleIds?.has(raw.slice(0, i + 1).join("/")))
       segs[i] = segs[i] + "_children";
-  return "crate::" + segs.join("::");
+  return "crate::" + segs.map((seg) => sanitizeIdent(seg)).join("::");
 }
 export function hostModuleName(source: string): string {
   return sanitizeMod(source.replace(/^@/, "").replace(/[^A-Za-z0-9]+/g, "_"));
@@ -181,6 +181,8 @@ export async function convertFunctions(
   const registryEntries: string[] = [];
   let typedWrappers = 0, interfacesEmitted = 0, functionsRegistered = 0;
 
+  const moduleIndexOf = new Map(emitFiles.map((f, i) => [f, i]));
+  const hasInit = new Set<string>();
   emitFiles.forEach((file, idx) => {
     opts.onProgress?.(idx + 1, emitFiles.length);
     let mod: Module;
@@ -191,6 +193,7 @@ export async function convertFunctions(
     }
     const info = infos.get(file)!;
     const env = makeEnv(file);
+    env.moduleIndex = idx;
     env.moduleNames = info.declKinds;
     for (const imp of mod.imports) {
       for (const b of imp.bindings) {
@@ -219,7 +222,8 @@ export async function convertFunctions(
         }
       }
     }
-    const { code, typed, interfaces } = emitModule(env, mod, info);
+    const { code, typed, interfaces, init } = emitModule(env, mod, info);
+    if (init) hasInit.add(file);
     typedWrappers += typed; interfacesEmitted += interfaces;
     losses.push(...env.losses);
     const outPath = join(outDir, "src", ...moduleSegments(file)) + ".rs";
@@ -277,18 +281,60 @@ export async function convertFunctions(
   writeFileSync(join(outDir, "src", "__slop", "host", "mod.rs"),
     `// @generated host-binding stub modules.\n${hostModDecls.join("\n")}\n`);
   writeFileSync(join(outDir, "src", "__slop", "rt.rs"), RT_SOURCE);
+  // Module initialization: ESM evaluation order. ensure(i) runs deps
+  // first (post-order), then the module's top-level side effects once.
+  // Cycles: a module already on the init stack returns immediately
+  // (partially-initialized exports, as in ESM). Exported functions call
+  // ensure(own index) on entry; registry() initializes everything.
+  const initDeps = emitFiles.map((file) => {
+    const info = infos.get(file);
+    const deps = new Set<number>();
+    for (const imp of info?.imports ?? []) {
+      if (imp.resolved && moduleIndexOf.has(imp.resolved))
+        deps.add(moduleIndexOf.get(imp.resolved)!);
+    }
+    for (const exp of info?.exports.values() ?? []) {
+      if (!exp.from) continue;
+      const target = resolver(exp.from, file);
+      if (target.resolved && moduleIndexOf.has(target.resolved))
+        deps.add(moduleIndexOf.get(target.resolved)!);
+    }
+    return [...deps].sort((a, b) => a - b);
+  });
+  const initEntries = emitFiles.map((file, i) =>
+    `    (${rustStr(file)}, &[${initDeps[i]!.join(", ")}], ` +
+    `${hasInit.has(file)
+      ? `Some(${moduleRustPath(file, emitModuleIds)}::__init as fn() -> Value)`
+      : "None"}),`).join("\n");
+  writeFileSync(join(outDir, "src", "__slop", "init.rs"),
+    `// @generated module-init table: (id, dependency indices, __init).\n` +
+    `#![allow(dead_code)]\nuse crate::__slop::rt::Value;\n` +
+    `use std::sync::Mutex;\n\n` +
+    `pub static MODULES: &[(&str, &[usize], Option<fn() -> Value>)] = &[\n${initEntries}\n];\n\n` +
+    `static DONE: Mutex<Vec<bool>> = Mutex::new(Vec::new());\n` +
+    `thread_local! { static STACK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) }; }\n\n` +
+    `pub fn ensure(index: usize) {\n` +
+    `    if STACK.with(|s| s.borrow().contains(&index)) { return; }\n` +
+    `    { let mut done = DONE.lock().unwrap();\n` +
+    `      if done.len() < MODULES.len() { done.resize(MODULES.len(), false); }\n` +
+    `      if done[index] { return; } done[index] = true; }\n` +
+    `    STACK.with(|s| s.borrow_mut().push(index));\n` +
+    `    for dep in MODULES[index].1 { ensure(*dep); }\n` +
+    `    if let Some(init) = MODULES[index].2 { let _ = init(); }\n` +
+    `    STACK.with(|s| { s.borrow_mut().retain(|i| *i != index); });\n}\n\n` +
+    `pub fn init_all() { for i in 0..MODULES.len() { ensure(i); } }\n`);
   writeFileSync(join(outDir, "src", "__slop", "registry.rs"),
     `// @generated: one registry — axum API, MCP tools and clap CLI derive from this list.\n` +
     `#![allow(dead_code)]\nuse crate::__slop::rt::{self, RegistryEntry};\n` +
-    `pub fn registry() -> Vec<RegistryEntry> { vec![\n${registryEntries.join(",\n")}\n] }\n`);
+    `pub fn registry() -> Vec<RegistryEntry> { crate::__slop::init::init_all(); vec![\n${registryEntries.join(",\n")}\n] }\n`);
   writeFileSync(join(outDir, "src", "__slop", "mod.rs"),
-    `pub mod rt;\npub mod host;\npub mod registry;\n`);
+    `pub mod rt;\npub mod host;\npub mod registry;\npub mod init;\n`);
 
   // lib.rs module tree for emitted modules.
   writeFileSync(join(outDir, "src", "lib.rs"), emitLibTree(emitFiles));
   writeFileSync(join(outDir, "Cargo.toml"),
     `[package]\nname = "converted-app"\nversion = "0.1.0"\nedition = "2021"\n\n` +
-    `[lib]\npath = "src/lib.rs"\n\n[dependencies]\n`);
+    `[lib]\npath = "src/lib.rs"\n\n[dependencies]\nregex = "1"\n`);
 
   const byConstruct = new Map<string, { construct: string; tier: string; files: Set<string>; occurrences: number }>();
   for (const l of losses) {
@@ -427,7 +473,7 @@ function emitLibTree(emitFiles: string[]): string {
 }
 
 export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
-  { code: string; typed: number; interfaces: number } {
+  { code: string; typed: number; interfaces: number; init: boolean } {
   const lines: string[] = [
     `// @generated by slop convert (Workflow 1) from ${mod.id} — do not edit by hand.`,
     `#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]`,
@@ -446,19 +492,21 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
 
   const initStmts: Stmt[] = [];
   let typed = 0;
+  const ensure = env.moduleIndex !== undefined
+    ? `crate::__slop::init::ensure(${env.moduleIndex}); ` : "";
   const exportedLocals = new Set([...info.exports.values()].map((e) => e.local));
 
   for (const s of mod.body) {
     if (s.k === "fnDecl" && s.fn.k === "fn") {
       const scope = { locals: new Set<string>() };
-      lines.push(`pub fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${emitFnBody(env, scope, s.fn)} }`);
+      lines.push(`pub fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${ensure}${emitFnBody(env, scope, s.fn)} }`);
       if (exportedLocals.has(s.name)) {
         const wrapper = emitTypedWrapper(env, s.name, s.fn.params, s.fn.retTy);
         if (wrapper) { lines.push(wrapper); typed++; }
       }
     } else if (s.k === "classDecl") {
       const scope = { locals: new Set<string>() };
-      lines.push(`pub fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { rt::call_value(&(${emitExpr(env, scope, s.class)}), __args) }`);
+      lines.push(`pub fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(${emitExpr(env, scope, s.class)}), __args) }`);
     } else if (s.k === "var") {
       for (const d of s.decls) {
         const scope = { locals: new Set<string>() };
@@ -472,7 +520,7 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
           }
           if (d.init?.k === "fn" && exportedLocals.has(d.pattern.name)) {
             // Registry call target must be a fn item: emit a shim.
-            lines.push(`pub fn ${id}_call(__args: &[Value]) -> Value { rt::call_value(&(*${id}).clone(), __args) }`);
+            lines.push(`pub fn ${id}_call(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(*${id}).clone(), __args) }`);
           }
         } else {
           const names: string[] = [];
@@ -489,7 +537,7 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
     } else if (s.k === "export" && s.default) {
       const scope = { locals: new Set<string>() };
       if (s.default.k === "fn") {
-        lines.push(`pub fn __default(__args: &[Value]) -> Value { ${emitFnBody(env, scope, s.default)} }`);
+        lines.push(`pub fn __default(__args: &[Value]) -> Value { ${ensure}${emitFnBody(env, scope, s.default)} }`);
       } else if (s.default.k === "class") {
         lines.push(`pub fn __default(__args: &[Value]) -> Value { rt::call_value(&(${emitExpr(env, scope, s.default)}), __args) }`);
       } else {
@@ -520,10 +568,9 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
     const scope = { locals: new Set<string>() };
     const body = emitStmts(env, scope, initStmts);
     lines.push(`pub fn __init() -> Value { ${body} Value::Undefined }`);
-    loss(env, "T1", "aot/module-init",
-      "top-level side-effect statements emitted into __init(); not run automatically on import");
   }
-  return { code: lines.join("\n") + "\n", typed, interfaces };
+  return { code: lines.join("\n") + "\n", typed, interfaces,
+    init: initStmts.length > 0 };
 }
 
 export type { Expr };

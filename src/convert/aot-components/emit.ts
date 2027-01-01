@@ -217,6 +217,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   const deps = [
     `surface-node = { path = ${rustStr(opts.surfaceNodePath)} }`,
     `serde_json = "1"`,
+    `regex = "1"`,
     ...Object.entries(opts.extraDeps ?? {}).map(([k, v]) => `${k} = ${v}`),
   ];
   writeFileSync(join(opts.outDir, "Cargo.toml"),
