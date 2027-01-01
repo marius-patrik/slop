@@ -9,6 +9,8 @@ export type ModuleInfo = {
   exports: Map<string, { kind: ExportKind; local: string; from?: string;
     fromResolved?: string | null }>;
   declKinds: Map<string, ExportKind>;
+  /** type-only declaration names (interface/alias): erased, no Rust item */
+  typeNames: Set<string>;
   imports: Module["imports"];
   functions: { name: string; params: Param[]; retTy?: string; exported: boolean }[];
 };
@@ -75,7 +77,9 @@ export function moduleInfoOf(mod: Module): ModuleInfo {
       }
     }
   }
-  return { id: mod.id, exports, declKinds, imports: mod.imports, functions };
+  return { id: mod.id, exports, declKinds,
+    typeNames: new Set(mod.types.map((t) => t.name)),
+    imports: mod.imports, functions };
 }
 
 /** JSON-safe form for worker postMessage. */
@@ -84,6 +88,7 @@ export function serializeInfo(info: ModuleInfo) {
     id: info.id,
     exports: [...info.exports],
     declKinds: [...info.declKinds],
+    typeNames: [...info.typeNames],
     imports: info.imports,
     functions: info.functions,
   };
@@ -93,6 +98,7 @@ export function deserializeInfo(raw: ReturnType<typeof serializeInfo>): ModuleIn
     id: raw.id,
     exports: new Map(raw.exports),
     declKinds: new Map(raw.declKinds),
+    typeNames: new Set(raw.typeNames),
     imports: raw.imports,
     functions: raw.functions,
   };

@@ -83,6 +83,8 @@ export function logJoin(): string { return log.join(","); }
     writeFileSync(join(app, "src", "inner.ts"), `
 export function useThing(x: number): number { return x * 2; }
 export const answer = 42;
+export type Thing = { x: number };
+export interface Other { y: string }
 export default function hidden(): number { return 0; }
 `);
     writeFileSync(join(app, "src", "barrel.ts"), `

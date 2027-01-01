@@ -320,6 +320,11 @@ export async function convertFunctions(
               continue;
             const r = resolveExport(target.resolved, name);
             if (!r) continue;
+            // Type-only exports are erased (no Rust item at origin);
+            // re-emitting them as pub use is an unresolved import.
+            const origin = infos.get(r.moduleId);
+            if (origin?.typeNames.has(r.local)
+                && !origin.declKinds.has(r.local)) continue;
             const entry = { path: rustPath(r.moduleId, file), local: r.local };
             const prev = offered.get(name);
             if (prev && (prev.path !== entry.path || prev.local !== entry.local)) {
