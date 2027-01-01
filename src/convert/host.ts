@@ -110,6 +110,13 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     symbols: ["passkeyClient"],
     note: "plugin descriptor object; passkey ceremonies not modelled",
   },
+  "@trpc/client": {
+    tier: "partial",
+    symbols: ["createTRPCClient", "createTRPCProxyClient", "httpBatchLink",
+      "httpLink", "wsLink", "splitLink", "loggerLink", "createWSClient",
+      "TRPCClientError"],
+    note: "links are descriptors, client is the procedure proxy resolving null; no network",
+  },
   "@trpc/tanstack-react-query": {
     tier: "partial",
     symbols: ["createTRPCContext"],

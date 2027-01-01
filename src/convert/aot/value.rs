@@ -4904,6 +4904,30 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
                 ("removeItem".into(), Value::func(|_| Value::Undefined)),
             ]);
         }
+        // @trpc/client: links are descriptors; the client is the
+        // procedure proxy (no network, resolves null like useTRPC).
+        "@trpc/client.httpBatchLink" | "@trpc/client.httpLink"
+        | "@trpc/client.wsLink" | "@trpc/client.splitLink"
+        | "@trpc/client.loggerLink" => {
+            return Value::object(vec![
+                ("__trpcLink".into(), Value::Bool(true)),
+                ("url".into(), harg(args, 0).get("url")),
+            ]);
+        }
+        "@trpc/client.createWSClient" => {
+            return Value::object(vec![
+                ("close".into(), Value::func(|_| Value::Undefined)),
+            ]);
+        }
+        "@trpc/client.createTRPCClient"
+        | "@trpc/client.createTRPCProxyClient" => {
+            return Value::Host("trpc.proxy".to_string());
+        }
+        "@trpc/client.TRPCClientError" => {
+            return Value::object(vec![
+                ("message".into(), harg(args, 0)),
+            ]);
+        }
         // @trpc/tanstack-react-query: context + procedure proxy.
         // useTRPC() returns a Host proxy; member access extends the
         // procedure path, .queryOptions/.mutationOptions build react-
