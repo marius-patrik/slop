@@ -2821,11 +2821,12 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
     static LAZY_NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
-pub fn __rt_lazy_element(f: Box<dyn FnOnce() -> Node>) -> Node {
+pub fn __rt_lazy_element(name: &str, f: Box<dyn FnOnce() -> Node>) -> Node {
     let id = LAZY_NEXT.with(|c| { let v = c.get(); c.set(v + 1); v });
     LAZY_ELEMENTS.with(|m| m.borrow_mut().insert(id, f));
     let mut n = Node::new(Kind::Custom);
     n.attrs.insert("__lazy".to_string(), serde_json::json!(id));
+    n.attrs.insert("component".to_string(), serde_json::json!(name));
     n
 }
 /// Render every lazy element in a tree (depth-first, in order).

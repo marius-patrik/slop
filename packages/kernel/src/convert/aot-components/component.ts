@@ -640,7 +640,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           .map((n) => `let ${n} = ${n}.clone(); `).join("");
         return wrap(`{ let __props = ${propsCode}; ` +
           `let __key_str: Option<String> = ${keyCode}; ${styleClones}` +
-          `__rt_lazy_element(Box::new(move || { ` +
+          `__rt_lazy_element(${rustStr(tag)}, Box::new(move || { ` +
           `let (__key, __existing) = ` +
           `crate::child_entry(${rustStr(resolved.id)}, __key_str.clone()); ` +
           `let mut __child = crate::components::${modulePath(resolved.module)}::` +
