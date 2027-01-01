@@ -2257,6 +2257,18 @@ pub fn global(name: &str) -> Value {
 
 /// Registry entry: one registration per exported function; axum API, MCP
 /// tools and clap CLI are derived projections of this single list.
+/// One canonical procedure registry row: name/schema/auth/effects are
+/// data; the handler resolves by id inside the converted router value
+/// (call_procedure). axum/clap/MCP are projections of these rows.
+pub struct ProcedureEntry {
+    pub id: &'static str,
+    pub module: &'static str,
+    pub kind: &'static str,
+    pub auth: &'static str,
+    pub description: &'static str,
+    pub input_schema_json: &'static str,
+    pub effects: &'static [&'static str],
+}
 pub struct RegistryEntry {
     pub id: &'static str,
     pub module: &'static str,
@@ -6447,7 +6459,41 @@ fn trpc_procedure(state: Value) -> Value {
         let state = state.clone();
         obj.set(name, Value::func(move |a: &[Value]| {
             let next = state.clone();
-            next.set(name, harg(a, 0));
+            // Accumulate, never overwrite: .use() chains are the auth /
+            // idempotency / host-access enforcement, .input() chains
+            // merge, .meta() merges. Losing any of them silently would
+            // dispatch handlers without their guards.
+            match name {
+                "use" => {
+                    let cur = next.get("middlewares");
+                    let mut items = match &cur {
+                        Value::Array(items) => items.lock().unwrap().clone(),
+                        _ => Vec::new(),
+                    };
+                    items.push(harg(a, 0));
+                    next.set("middlewares", Value::array(items));
+                }
+                "input" => {
+                    let cur = next.get("inputs");
+                    let mut items = match &cur {
+                        Value::Array(items) => items.lock().unwrap().clone(),
+                        _ => Vec::new(),
+                    };
+                    items.push(harg(a, 0));
+                    next.set("inputs", Value::array(items));
+                    next.set("input", harg(a, 0));
+                }
+                "meta" => {
+                    let cur = next.get("meta");
+                    let merged = if matches!(cur, Value::Object(_)) { cur }
+                        else { Value::object(vec![]) };
+                    for k in harg(a, 0).keys() {
+                        merged.set(&k, harg(a, 0).get(&k));
+                    }
+                    next.set("meta", merged);
+                }
+                _ => { next.set(name, harg(a, 0)); }
+            }
             trpc_procedure(next)
         }));
     }
@@ -6458,12 +6504,186 @@ fn trpc_procedure(state: Value) -> Value {
                 ("__procedure".into(), Value::Bool(true)),
                 ("kind".into(), Value::str(kind)),
                 ("input".into(), state.get("input")),
+                ("inputs".into(), state.get("inputs")),
                 ("output".into(), state.get("output")),
+                ("meta".into(), state.get("meta")),
+                ("middlewares".into(), state.get("middlewares")),
                 ("handler".into(), harg(a, 0)),
             ])
         }));
     }
     obj
+}
+
+// ---- procedure dispatch: one registry, every surface ----
+// The converted router value is the handler table: nested
+// {__router, procedures:{...}} ending in {__procedure, handler,
+// middlewares, inputs, meta}. axum/clap/MCP all resolve the procedure
+// id here and run the real converted middleware chain + handler.
+// Auth is enforced twice: the registry auth class gates before the
+// chain (session required for protected/host), and the converted
+// .use() middlewares themselves run (host access, idempotency, RLS).
+
+/// Resolve a procedure id ("files.copy") inside a converted router.
+pub fn procedure_at(router: &Value, id: &str) -> Option<Value> {
+    let mut node = router.clone();
+    for seg in id.split('.') {
+        if matches!(node.get("__router"), Value::Bool(true)) {
+            node = node.get("procedures");
+        }
+        // mergeRouters shape: procedures is an array of routers.
+        if let Value::Array(items) = &node {
+            let mut found = Value::Undefined;
+            for item in items.lock().unwrap().iter() {
+                let procs = if matches!(item.get("__router"), Value::Bool(true)) {
+                    item.get("procedures")
+                } else { item.clone() };
+                let v = procs.get(seg);
+                if !matches!(v, Value::Undefined) { found = v; break; }
+            }
+            node = found;
+        } else {
+            node = node.get(seg);
+        }
+        if matches!(node, Value::Undefined) { return None; }
+    }
+    if matches!(node.get("__procedure"), Value::Bool(true)) {
+        Some(node)
+    } else { None }
+}
+
+pub fn procedure_error(code: &str, message: String) -> Value {
+    Value::object(vec![
+        ("name".into(), Value::str("TRPCError")),
+        ("code".into(), Value::str(code)),
+        ("message".into(), Value::Str(message)),
+    ])
+}
+
+fn normalize_thrown(v: Value) -> Value {
+    if matches!(v, Value::Object(_))
+        && !matches!(v.get("code"), Value::Undefined)
+        && !matches!(v.get("message"), Value::Undefined) {
+        return v;
+    }
+    let message = match &v {
+        Value::Object(_) => {
+            let m = v.get("message");
+            if matches!(m, Value::Undefined) { v.to_string_js() }
+            else { m.to_string_js() }
+        }
+        other => other.to_string_js(),
+    };
+    let mut err = procedure_error("INTERNAL_SERVER_ERROR", message);
+    err.set("cause", v);
+    err
+}
+
+fn catch_call<F: FnOnce() -> Value>(f: F) -> Result<Value, Value> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        move || await_value(f()))) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(normalize_thrown(take_thrown()
+            .unwrap_or_else(|| procedure_error(
+                "INTERNAL_SERVER_ERROR", "thrown value".into())))),
+    }
+}
+
+fn run_chain(proc: &Value, id: &str, kind: &str, ctx: Value,
+             input: &Value, idx: usize) -> Result<Value, Value> {
+    let middlewares = match proc.get("middlewares") {
+        Value::Array(items) => items.lock().unwrap().clone(),
+        _ => Vec::new(),
+    };
+    if idx >= middlewares.len() {
+        // Input validation: every .input() schema parses (tRPC
+        // semantics); object results merge in chain order.
+        let mut parsed = input.clone();
+        if let Value::Array(schemas) = proc.get("inputs") {
+            for schema in schemas.lock().unwrap().iter() {
+                let parse = schema.get("parse");
+                if !parse.is_func() { continue; }
+                let arg = parsed.clone();
+                let out = catch_call(|| parse.call(&[arg]))
+                    .map_err(|e| procedure_error("BAD_REQUEST",
+                        format!("invalid input for {id}: {}",
+                            e.get("message").to_string_js())))?;
+                if matches!(out, Value::Object(_))
+                    && matches!(parsed, Value::Object(_)) {
+                    for k in out.keys() { parsed.set(&k, out.get(&k)); }
+                } else {
+                    parsed = out;
+                }
+            }
+        }
+        let handler = proc.get("handler");
+        if !handler.is_func() {
+            return Err(procedure_error("INTERNAL_SERVER_ERROR",
+                format!("procedure {id} has no converted handler")));
+        }
+        let opts = Value::object(vec![
+            ("ctx".into(), ctx),
+            ("input".into(), parsed),
+            ("path".into(), Value::str(id)),
+            ("type".into(), Value::str(kind)),
+        ]);
+        return catch_call(|| handler.call(&[opts]));
+    }
+    let mw = middlewares[idx].clone();
+    let mw_fn = if matches!(mw.get("__middleware"), Value::Bool(true)) {
+        mw.get("fn")
+    } else { mw };
+    if !mw_fn.is_func() {
+        return run_chain(proc, id, kind, ctx, input, idx + 1);
+    }
+    let (proc2, id2, kind2, input2) =
+        (proc.clone(), id.to_string(), kind.to_string(), input.clone());
+    let ctx_for_next = ctx.clone();
+    let next = Value::func(move |a: &[Value]| {
+        let new_ctx = {
+            let c = harg(a, 0).get("ctx");
+            if matches!(c, Value::Undefined) { ctx_for_next.clone() } else { c }
+        };
+        match run_chain(&proc2, &id2, &kind2, new_ctx.clone(), &input2, idx + 1) {
+            Ok(data) => Value::object(vec![
+                ("ok".into(), Value::Bool(true)),
+                ("data".into(), data),
+                ("ctx".into(), new_ctx),
+            ]),
+            Err(e) => throw_value(e),
+        }
+    });
+    let raw = input.clone();
+    let opts = Value::object(vec![
+        ("ctx".into(), ctx.clone()),
+        ("path".into(), Value::str(id)),
+        ("type".into(), Value::str(kind)),
+        ("meta".into(), proc.get("meta")),
+        ("getRawInput".into(), Value::func(move |_| raw.clone())),
+        ("next".into(), next),
+    ]);
+    let result = catch_call(|| mw_fn.call(&[opts]))?;
+    // tRPC middleware result shape {ok, data|error, ctx}; a middleware
+    // returning next() yields it, one returning a value directly is
+    // the data (converted replay path returns {ok:true,data,ctx}).
+    match result.get("ok") {
+        Value::Bool(true) => Ok(result.get("data")),
+        Value::Bool(false) => Err(normalize_thrown(result.get("error"))),
+        _ => Ok(result),
+    }
+}
+
+/// Dispatch one procedure by id through its converted handler.
+/// `auth` is the canonical registry auth class; ctx must carry
+/// `session` for protected/host. Errors are TRPCError-shaped values.
+pub fn call_procedure(router: &Value, id: &str, kind: &str, auth: &str,
+                      ctx: Value, input: Value) -> Result<Value, Value> {
+    if auth != "public" && ctx.get("session").is_nullish() {
+        return Err(procedure_error("UNAUTHORIZED", "Sign in required".into()));
+    }
+    let proc = procedure_at(router, id).ok_or_else(|| procedure_error(
+        "NOT_FOUND", format!("unknown procedure {id}")))?;
+    run_chain(&proc, id, kind, ctx, &input, 0)
 }
 
 pub fn host_log() -> Vec<String> {
