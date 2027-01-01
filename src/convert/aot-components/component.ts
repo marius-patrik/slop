@@ -207,7 +207,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   const extraCaptures = (free: Set<string>, c: EmitCtx): string[] => {
     const out: string[] = [];
     for (const name of free)
-      if (localFns.has(name))
+      if (localFns.has(name) && !c.shadowed.has(name))
         for (const n of referencedLocals(localFns.get(name)!, c.env))
           if (!out.includes(n)) out.push(n);
     return out;

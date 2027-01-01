@@ -27,6 +27,10 @@ export type EmitHooks = {
 
 export class EmitCtx {
   env = new Set<string>();          // local JS names in scope
+  /** Names bound by an enclosing closure param / inner declaration:
+   *  they shadow same-named component local fns, so extraCaptures must
+   *  not expand them as local-fn references (spurious capture moves). */
+  shadowed = new Set<string>();
   losses: Loss[] = [];
   file = "";
   line = 1;
@@ -45,6 +49,7 @@ export class EmitCtx {
   child(): EmitCtx {
     const c = new EmitCtx(this.hooks);
     c.env = new Set(this.env);
+    c.shadowed = new Set(this.shadowed);
     c.losses = this.losses;
     c.file = this.file; c.line = this.line; c.returnKind = this.returnKind;
     c.inMethod = this.inMethod;
@@ -503,6 +508,9 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       inner.returnKind = "value";
       inner.breakLabel = null; inner.continueLabel = null; inner.inLoop = false;
       inner.inClosure = true;
+      const paramNames = new Set<string>();
+      for (const p of e.params) patternNames(p.pattern, paramNames);
+      for (const n of paramNames) inner.shadowed.add(n);
       const paramBinds: string[] = [];
       e.params.forEach((p, i) => {
         paramBinds.push(emitPatternBind(p.pattern,
@@ -516,8 +524,6 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       // must not trigger its transitive captures), but clone every
       // other free local in env even if shadowed by an inner
       // declaration (prop `frame` vs inner `const frame`).
-      const paramNames = new Set<string>();
-      for (const p of e.params) patternNames(p.pattern, paramNames);
       const free = new Set<string>();
       freeNames(e.body, paramNames, free);
       freeNames(e.exprBody, paramNames, free);

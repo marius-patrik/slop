@@ -230,3 +230,21 @@ describe("nested destructuring defaults (integrate2 chunk check)", () => {
     expect(out.code).not.toContain("let __v = __d");
   });
 });
+
+describe("param shadowing local fn (integrate2 chunk 6)", () => {
+  test("param named like a local fn does not pull its captures", () => {
+    const out = emit(`
+      export function Chart(props: any) {
+        const { to } = props.frame;
+        const snap = () => to;
+        const ticks = (snap: any) =>
+          snap.buckets.filter((i: any) => i % 2 === 0);
+        const other = () => to;
+        return <div>{ticks(props.snap)}{other()}{snap()}</div>;
+      }`, "Chart");
+    // ticks closure must not clone-capture v_to (spurious move, E0382)
+    const ticksAt = out.code.indexOf("v_ticks");
+    expect(out.code.slice(Math.max(0, ticksAt - 600), ticksAt))
+      .not.toContain("let mut v_to = v_to.clone()");
+  });
+});
