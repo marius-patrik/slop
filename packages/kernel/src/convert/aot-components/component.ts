@@ -88,7 +88,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     knownComponents: Set<string> | ComponentResolver,
     opts: { remBasePx?: number; cssVars?: Record<string, string>;
       structName?: string;
-      wf1Resolve?: import("./wf1-resolve").Wf1Resolver } = {}): EmittedComponent {
+      wf1Resolve?: import("./wf1-resolve").Wf1Resolver;
+      /** literal dynamic import -> Rust promise of the module
+       *  namespace (emit.ts builds it from the module set) */
+      dynamicImport?: (fromModule: string, specifier: string,
+        losses: Loss[], wf1Refs: Wf1Ref[]) => string | null;
+    } = {}): EmittedComponent {
   const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
@@ -367,8 +372,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     return `host(${rustStr(imp.source + "." + imp.imported)})`;
   };
 
+  const dynamicImport = (specifier: string, c: EmitCtx) =>
+    opts.dynamicImport?.(mod.id, specifier, losses, wf1Refs) ?? null;
   const ctx = new EmitCtx({
-    resolveName, callName, extraCaptures, asyncSpawn,
+    resolveName, callName, extraCaptures, asyncSpawn, dynamicImport,
     jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
     hookDecl: (pattern, hook, c) => emitHookDecl(pattern, hook, c),
     hookStmt: (hook, c) => emitHookStmt(hook, c),
@@ -1027,7 +1034,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     : emitStmts(fn.body, ctx);
 
   // ---- new(): state initializers (may read props) ----
-  const initCtx = new EmitCtx({ resolveName, asyncSpawn });
+  const initCtx = new EmitCtx({ resolveName, asyncSpawn, dynamicImport });
   initCtx.file = mod.id; initCtx.line = comp.line; initCtx.losses = losses;
   const initPropsBind = propsPattern
     ? emitPatternBind(propsPattern, "props.clone()", initCtx) : "";
@@ -1052,7 +1059,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       isEffect: boolean): string => {
     const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
-      asyncSpawn,
+      asyncSpawn, dynamicImport,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
@@ -1160,7 +1167,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (round === 0) localMethods = [...localFns].map(([name, fnExpr]) => {
     const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
-      asyncSpawn,
+      asyncSpawn, dynamicImport,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });

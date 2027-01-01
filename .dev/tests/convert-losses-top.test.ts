@@ -436,3 +436,39 @@ describe("motion props", () => {
     expect(emitted[0]!.code).toContain("__rt_apply_motion");
   });
 });
+
+describe("dynamic import", () => {
+  test("literal local/host imports resolve to namespace promises", async () => {
+    const { emitComponents } = await import(
+      "../../packages/kernel/src/convert/aot-components/emit");
+    const { lowerModule } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const resolve = (source: string) => source.startsWith(".")
+      ? { resolved: "lazy.tsx", kind: "module" as const }
+      : { resolved: null, kind: "host" as const };
+    const lazy = lowerModule("lazy.tsx", `
+      export default function Lazy() { return <div>lazy</div>; }
+      export const answer = 42;
+    `, resolve);
+    const app = lowerModule("app.tsx", `
+      import { useEffect } from "react";
+      export function App() {
+        useEffect(() => {
+          import("./lazy").then((m) => m.default);
+          import("i18next").then((m) => m.default);
+          import("qrcode").then((m) => m.default);
+        }, []);
+        return <div>app</div>;
+      }`, resolve);
+    const emitted = emitComponents([lazy.module, app.module],
+      [...lazy.components, ...app.components]);
+    const losses = emitted.flatMap((c) => c.losses)
+      .filter((l) => l.construct === "wf2/dynamic-import");
+    // Only the unprovided host package keeps the named loss.
+    expect(losses.length).toBe(1);
+    expect(losses[0]!.message).toContain("qrcode");
+    const code = emitted.find((c) => c.name === "App")!.code;
+    expect(code).toContain("promise_resolved(Value::obj");
+    expect(code).toContain('promise_resolved(host("i18next"))');
+  });
+});
