@@ -1,8 +1,9 @@
-// Runnable scan: bun src/convert/server/scan-dockflow.ts [dockflow-root]
-// Prints the registry stats + top losses as JSON. Read-only over DockFlow.
+// Runnable scan: bun src/convert/server/scan-app.ts <app-root>
+// Prints registry stats + top losses as JSON. Read-only over the app.
 import { extractRegistry } from "./extract";
 
-const root = process.argv[2] ?? `${process.env.HOME}/workspace/dockflow`;
+const root = process.argv[2];
+if (!root) { console.error("usage: scan-app.ts <app-root>"); process.exit(1); }
 const t0 = Date.now();
 const registry = extractRegistry(root);
 const byConstruct = new Map<string, number>();

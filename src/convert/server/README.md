@@ -18,7 +18,7 @@ const cliRs = generateClap(registry);      // nested subcommands, --json always
 const tools = generateMcpTools(registry);  // mirrors DockFlow MCP naming
 ```
 
-Scan report: `bun src/convert/server/scan-dockflow.ts [dockflow-root]`.
+Scan report: `bun src/convert/server/scan-app.ts [app-root]`.
 Tests: `bun test tests/convert-server.test.ts tests/convert-server-generate.test.ts`.
 
 No parser dependency: `scan.ts` is a faithful tokenizer (strings,

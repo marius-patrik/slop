@@ -1,11 +1,18 @@
 # slop
 
-Verified, polyglot, declare-once meta-framework.
+Verified, polyglot, declare-once meta-framework. **Vision:
+[docs/VISION.md](docs/VISION.md)** — stitch definitions across
+languages into one system, transform any language to anything
+(including non-existing languages: a language is a preset, data, not
+toolchain code, bootstrapped from its LSP), project one package to
+GUI/TUI/CLI/API/DB/MCP, and prove every transform: T0 exact /
+T1 bridged+reported / T2 refused, never silent loss.
 
-Slop together any code — designed to prevent slop: declare once,
-presets expand reversibly, any language in/out via presets + LSP
-bootstrap, T0 exact / T1 bridged / T2 native-only, loss report or
-refusal, never silent loss.
+Architecture: `src/core/` (IR, loss, preset format, LSP bootstrap,
+stitch) <- presets (`src/langs/`, frameworks, markup) + projections
+(`surfaces/`, `sdk/`, registry surfaces) <- proof workloads
+(`src/convert/`, `src/tsx-rune/`, `runtime/`). Core never imports a
+workload; tests enforce it.
 
 ## Status
 
@@ -55,7 +62,7 @@ re-exports every module; name collisions are aliased there
 (`Diagnostic` = file-api, `PresetDiagnostic`; `ImportRef` =
 incremental, `EjectImportRef`).
 
-## One conversion (DockFlow -> Rust stack)
+## Proof workload: one conversion (DockFlow -> Rust stack)
 
 `bun src/cli.ts convert <app> --out <dir>` converts a whole TS/TSX app
 in one re-runnable command: TS functions become Rust in place
@@ -67,7 +74,8 @@ Unsupported constructs are named losses, never silent rewrites.
 Contract, fidelity bar and current status: docs/ONE-CONVERSION.md.
 
 ## Docs
-- [One conversion](docs/ONE-CONVERSION.md) — two workflows, one primitive, fidelity bar, status
+- [Vision](docs/VISION.md) — canonical vision, architecture map, audit, roadmap
+- [One conversion](docs/ONE-CONVERSION.md) — proof workload: two workflows, one primitive, fidelity bar, status
 
 - [TSX -> Rune](docs/TSX-RUNE.md) — drop-in TSX transpiler subset, registry, refusals
 - [Frameworks](docs/FRAMEWORKS.md) — 498 presets, 4552 pair mappings, concept-table derivation
@@ -80,8 +88,7 @@ Contract, fidelity bar and current status: docs/ONE-CONVERSION.md.
 - [ADR-04 surfaces / eject / maturita](docs/slop-adr-04-surfaces-eject-maturita.md)
 - [Scaffold + agent rules](docs/slop-scaffold-agent-rules.md)
 - [Risks + spikes](docs/slop-risks-spikes.md)
-- [Vertical slice plan](docs/slop-vertical-slice-plan-2026-12-27.md)
-- [FORGE improved design](docs/forge-improved-design-2026-12-27.md)
+- [Archive](docs/archive/) — superseded design rounds, provenance only
 - [Universal transpiler design](docs/framework-universal-transpiler-design-2026-12-27.md)
 
 ## Stack (slice)

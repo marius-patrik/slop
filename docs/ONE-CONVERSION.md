@@ -1,5 +1,8 @@
 # One conversion: DockFlow -> Rust stack via slop
 
+Proof workload for the vision (docs/VISION.md), not the product.
+DockFlow is the evidence; the generic core/presets/projections are slop.
+
 Patrik, 2027-01-01: do not touch the DockFlow repo; slop may be touched.
 Months-long phased migration is rejected. The deliverable is ONE conversion:
 one command reads the whole DockFlow tree (read-only) and emits the Rust-stack

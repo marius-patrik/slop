@@ -21,7 +21,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 
 fn fixture() -> Node {
-    serde_json::from_str(include_str!("../../surface-tui/fixtures/dockflow-like.json"))
+    serde_json::from_str(include_str!("../../surface-tui/fixtures/app-shell.json"))
         .expect("fixture parses")
 }
 
