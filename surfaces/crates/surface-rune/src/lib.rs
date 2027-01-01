@@ -204,9 +204,6 @@ fn to_el_inh<S: Dispatch + 'static>(n: &Node, parent: &Inherited, is_root: bool)
     if let Some(Length::Px(px)) = s.max_width {
         e = e.max_w(px);
     }
-    if let Some(Length::Px(px)) = s.max_height {
-        e = e.max_h(px);
-    }
     let grow = match s.width {
         Some(Length::Flex(f)) => Some(f),
         _ => s.flex_grow,
@@ -315,6 +312,10 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
             out.push(Loss::new("rune", "style/variant", n,
                 format!("variant layer '{variant}' emitted but not applied by Rune surface yet (hover background is)")));
         }
+    }
+    if matches!(s.max_height, Some(Length::Px(_))) {
+        out.push(Loss::new("rune", "layout/max-height", n,
+            "max-height px emitted; no verified max_h builder at pin".into()));
     }
     if s.flex_wrap.as_deref().map(|v| v != "nowrap").unwrap_or(false) {
         out.push(Loss::new("rune", "layout/flex-wrap", n,
