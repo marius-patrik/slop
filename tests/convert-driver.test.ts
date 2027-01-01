@@ -84,15 +84,16 @@ describe("convert driver", () => {
     expect(bundleHasNoTimestamp(first["bundle.json"]!)).toBe(true);
   });
 
-  test("stubbed seams: exit 2, losses named, never claims clean", async () => {
+  test("integrated seams: exit 2, losses named, never claims clean", async () => {
     const out = join(root, "stubbed");
     const r = await convertApp({ appPath: app, outDir: out, slopRoot: root /* no runtime/surfaces */ });
     expect(r.exitCode).toBe(2);
-    expect(r.summary.stubbed).toContain("frontend");
-    expect(r.summary.stubbed).toContain("server");
-    expect(r.summary.lossesByConstruct["convert/frontend-stub"]).toBe(3);
-    expect(r.summary.lossesByConstruct["convert/server-stub"]).toBe(1);
+    expect(r.summary.stubbed).not.toContain("frontend");
+    expect(r.summary.stubbed).not.toContain("server");
+    expect(r.summary.lossesByConstruct["convert/server-no-registry"]).toBe(1);
     expect(r.summary.lossesByConstruct["convert/runtime-missing"]).toBe(1);
+    expect(existsSync(join(out, "functions-rust"))).toBe(true);
+    expect(existsSync(join(out, "components-rust"))).toBe(true);
     expect(readFileSync(join(out, "losses.md"), "utf8")).toContain("Parity is NOT claimed");
     expect(verifyOutput(out).ok).toBe(true);
   });
@@ -170,23 +171,24 @@ describe("convert driver", () => {
     expect(errors.some((e) => e.includes("bad kind"))).toBe(true);
   });
 
-  test("CLI: convert fixture exits 2 while stubbed, summary readable", () => {
+  test("CLI: convert fixture exits 2 with named losses, summary readable", () => {
     const out = join(root, "cli-out");
     const r = spawnSync("bun", ["src/cli.ts", "convert", app, "--out", out],
       { cwd: join(import.meta.dir, ".."), encoding: "utf8", timeout: 60_000 });
     expect(r.status).toBe(2);
     expect(r.stdout).toContain("converted fixture-app");
-    expect(r.stdout).toContain("STUBBED seams");
+    expect(r.stdout).toContain("workflow 1");
+    expect(r.stdout).toContain("workflow 2");
     expect(r.stdout).toContain("parity NOT claimed");
     expect(existsSync(join(out, "bundle.json"))).toBe(true);
-  });
+  }, 60_000);
 
   test("CLI: convert --dry-run exits 0 and writes nothing", () => {
     const r = spawnSync("bun", ["src/cli.ts", "convert", app, "--dry-run"],
       { cwd: join(import.meta.dir, ".."), encoding: "utf8", timeout: 60_000 });
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("dry-run");
-  });
+  }, 60_000);
 });
 
 function bundleHasNoTimestamp(json: string): boolean {

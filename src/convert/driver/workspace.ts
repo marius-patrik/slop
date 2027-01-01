@@ -93,15 +93,13 @@ export function emitWorkspace(opts: {
 //! The IR bundle is embedded verbatim; the runtime/surfaces crates execute
 //! and render it. Do not hand-edit; re-run the conversion.
 
-const BUNDLE: &str = include_str!("../../bundle.json");
 const APP_NAME: &str = ${rustStr(opts.appName)};
 const BUNDLE_SHA256: &str = ${rustStr(opts.bundleSha256)};
 
 fn main() {
     println!("{APP_NAME} (converted by slop)");
     println!("bundle sha256: {BUNDLE_SHA256}");
-    println!("bundle bytes:  {}", BUNDLE.len());
-    println!("modules:    {}", ${c.modules});
+        println!("modules:    {}", ${c.modules});
     println!("components: {}", ${c.components});
     println!("functions:  {}", ${c.functions});
     println!("procedures: {}", ${c.procedures});

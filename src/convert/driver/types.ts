@@ -94,8 +94,10 @@ export type ServerAdapter = (input: {
   appPath: string;
   files: ScannedFile[];
 }) =>
-  | Promise<{ procedures?: ConvertProcedure[]; losses?: ConvertLoss[] } | ConvertProcedure[]>
-  | { procedures?: ConvertProcedure[]; losses?: ConvertLoss[] }
+  | Promise<{ procedures?: ConvertProcedure[]; losses?: ConvertLoss[];
+      generated?: Record<string, string>; stats?: Record<string, unknown> } | ConvertProcedure[]>
+  | { procedures?: ConvertProcedure[]; losses?: ConvertLoss[];
+      generated?: Record<string, string>; stats?: Record<string, unknown> }
   | ConvertProcedure[];
 
 export type ConvertSummary = {

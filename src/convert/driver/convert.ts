@@ -1,9 +1,9 @@
 // The one conversion: scan (read-only) -> lower -> extract -> emit.
 // Exit codes: 0 converted clean · 2 converted with named losses · 1 failed.
 import {
-  existsSync, mkdirSync, readdirSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync,
 } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { loadFrontend, loadServer, normalizeLosses, SLOP_ROOT } from "./adapters";
 import { gitStatus, scanApp } from "./scan";
 import { byId, sha256, stableStringify } from "./stable";
@@ -23,6 +23,9 @@ export type ConvertOptions = {
   slopRoot?: string;
   /** injection seam for tests / integration; defaults load the real tracks */
   adapters?: { frontend?: FrontendAdapter; server?: ServerAdapter };
+  /** emit Workflow1/2 Rust trees + server generated files (default: on
+   *  unless adapters are injected, i.e. tests) */
+  workflows?: boolean;
   log?: (line: string) => void;
 };
 
@@ -36,6 +39,7 @@ export type ConvertResult = {
 const GENERATED = [
   ".slop-convert.json", "bundle.json", "losses.json", "losses.md",
   "summary.json", "Cargo.toml", "Cargo.lock", "README.md", "app", "crates",
+  "functions-rust", "components-rust", "server",
 ];
 
 function isInside(child: string, parent: string): boolean {
@@ -49,8 +53,7 @@ function isInside(child: string, parent: string): boolean {
 function disambiguate<T extends { id: string }>(
   items: T[], kind: string, losses: ConvertLoss[],
 ): T[] {
-  const sorted = [...items].sort((a, b) =>
-    byId(a, b) || stableStringify(a).localeCompare(stableStringify(b)));
+  const sorted = [...items].sort(byId); // stable: input order breaks ties
   const counts = new Map<string, number>();
   for (const item of sorted) counts.set(item.id, (counts.get(item.id) ?? 0) + 1);
   const seen = new Map<string, number>();
@@ -183,6 +186,59 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
   const extracted = await sv.fn({ appPath, files: scan.files });
   const procedures = Array.isArray(extracted) ? extracted : extracted.procedures ?? [];
   const serverLosses = Array.isArray(extracted) ? [] : normalizeLosses(extracted.losses);
+  const serverGenerated = Array.isArray(extracted) ? undefined : extracted.generated;
+  const serverStats = Array.isArray(extracted) ? undefined : extracted.stats;
+  if (serverGenerated) {
+    for (const [rel, text] of Object.entries(serverGenerated).sort()) {
+      const full = join(outDir, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, text);
+    }
+    log(`  server: ${procedures.length} procedures -> server/{axum.rs,clap.rs,mcp-tools.json,registry.json}`);
+  }
+
+  // Workflows 1+2: functions -> .rs tree (+TSX unchanged), components -> Rust.
+  const wfLosses: ConvertLoss[] = [];
+  let wfSummary: Record<string, unknown> | undefined;
+  const doWorkflows = opts.workflows ?? !opts.adapters;
+  if (doWorkflows) {
+    const slopRoot = opts.slopRoot ?? SLOP_ROOT;
+    log("workflow 1: TS functions -> Rust tree (TSX copied unchanged)…");
+    const { convertFunctions } = await import("../aot/functions");
+    const wf1 = await convertFunctions(appPath, join(outDir, "functions-rust"));
+    wfLosses.push(...normalizeLosses(wf1.losses));
+    log(`  wf1: ${wf1.modulesEmitted} .rs modules, ${wf1.componentsCopied} tsx copied, ${wf1.functionsRegistered} registered, ${wf1.losses.length} losses, ${(wf1.ms/1000).toFixed(1)}s`);
+    log("workflow 2: TSX components -> Rust (Rune + ratatui node tree)…");
+    const ir = (lowered as any)._ir as { modules: any[]; components: any[] } | undefined;
+    let wf2Info: Record<string, unknown> = { skipped: "no IR from frontend adapter" };
+    if (ir) {
+      const { emitCrate } = await import("../aot-components/emit");
+      const wf2 = emitCrate(ir.modules, ir.components, {
+        outDir: join(outDir, "components-rust"),
+        surfaceNodePath: join(slopRoot, "surfaces", "crates", "surface-node"),
+      });
+      wfLosses.push(...normalizeLosses(wf2.losses));
+      // make generated crate standalone: point at copied surfaces crate
+      const manifest = join(outDir, "components-rust", "Cargo.toml");
+      writeFileSync(manifest, readFileSync(manifest, "utf8")
+        .replace(join(slopRoot, "surfaces", "crates", "surface-node"),
+                 "../crates/surfaces/crates/surface-node"));
+      wf2Info = { components: wf2.components.length, losses: wf2.losses.length,
+                  wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length };
+      log(`  wf2: ${wf2.components.length} components, ${wf2.losses.length} losses`);
+    } else {
+      wfLosses.push({ tier: "T2", construct: "convert/wf2-no-ir", file: "", line: 0,
+        message: "frontend adapter returned no IR; components not emitted to Rust" });
+    }
+    wfSummary = {
+      wf1: { modulesEmitted: wf1.modulesEmitted, componentsCopied: wf1.componentsCopied,
+        functionsRegistered: wf1.functionsRegistered, typedWrappers: wf1.typedWrappers,
+        interfacesEmitted: wf1.interfacesEmitted,
+        hostPackages: wf1.hostPackages.length, losses: wf1.losses.length },
+      wf2: wf2Info,
+      serverStats,
+    };
+  }
 
   const idLosses: ConvertLoss[] = [];
   const bundle: ConvertBundle = {
@@ -194,14 +250,14 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     procedures: disambiguate(procedures, "procedure", idLosses),
     styles: lowered.styles && typeof lowered.styles === "object" && !Array.isArray(lowered.styles)
       ? lowered.styles : {},
-    losses: sortLosses([...normalizeLosses(lowered.losses), ...serverLosses, ...idLosses]),
+    losses: sortLosses([...normalizeLosses(lowered.losses), ...serverLosses, ...wfLosses, ...idLosses]),
   };
   const schemaErrors = validateBundle(bundle);
   if (schemaErrors.length)
     throw new ConvertError(`lowered bundle fails slop.convert/1 schema (${schemaErrors.length} errors):\n  ${schemaErrors.slice(0, 20).join("\n  ")}`);
 
   log(`emitting bundle + Rust workspace to ${outDir}…`);
-  const bundleJson = stableStringify(bundle);
+  const bundleJson = JSON.stringify(bundle); // IR key order is deterministic from lowering
   const bundleSha256 = sha256(bundleJson);
   writeFileSync(join(outDir, "bundle.json"), bundleJson);
 
@@ -218,7 +274,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
   if (ws.losses.length) {
     // Workspace losses belong in the bundle too; re-emit deterministically.
     bundle.losses = sortLosses([...bundle.losses, ...ws.losses]);
-    const reJson = stableStringify(bundle);
+    const reJson = JSON.stringify(bundle);
     writeFileSync(join(outDir, "bundle.json"), reJson);
     finalBundleSha = sha256(reJson);
   }
@@ -241,6 +297,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     coverage: cov,
     workspaceMembers: ws.members,
     copiedCrates: ws.copied,
+    workflows: wfSummary,
   }));
 
   const check = verifyOutput(outDir);
