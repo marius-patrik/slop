@@ -2,7 +2,7 @@
 // almost every construct lowers to data the Rust runtime executes; what
 // cannot is a named Loss (file:line), never a silent rewrite.
 import { tailwindClass } from "../../tsx-rune/ir";
-import { extraClass, splitVariants } from "./tailwind-extra";
+import { extraClass, splitVariants, themeClass } from "./tailwind-extra";
 import type {
   Arg, ClassMember, ComponentIndex, Expr, FunctionIndex, JsxAttr, Loss,
   Module, ModuleImport, NodeStyle, ObjProp, Param, Pattern, Stmt, TypeDecl,
@@ -169,7 +169,7 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
   const addStatic = (text: string) => {
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
-      const decls = tailwindClass(base) ?? extraClass(base);
+      const decls = themeClass(base) ?? tailwindClass(base) ?? extraClass(base);
       if (!decls) {
         if (!st.unknownClasses.includes(cls)) st.unknownClasses.push(cls);
         ctx.loss("T1", "convert/tailwind-unknown", node,
@@ -186,7 +186,7 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
       { when, decls: [], variantDecls: [] };
     for (const cls of text.split(/\s+/).filter(Boolean)) {
       const { variants, base } = splitVariants(cls);
-      const decls = tailwindClass(base) ?? extraClass(base);
+      const decls = themeClass(base) ?? tailwindClass(base) ?? extraClass(base);
       if (!decls) {
         if (!st.unknownClasses.includes(cls)) st.unknownClasses.push(cls);
         ctx.loss("T1", "convert/tailwind-unknown", node,

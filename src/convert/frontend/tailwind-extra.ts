@@ -256,6 +256,36 @@ function withOpacity(color: string, opacity: string | undefined): string {
   return `color-mix(in oklab, ${color} ${pct}, transparent)`;
 }
 
+/** DockFlow @theme overrides of Tailwind defaults (index.css type scale
+ *  + radius scale). These must win over the base subset: text-sm is
+ *  calc(13/14*1rem)=13px at the 14px root, not Tailwind's 0.875rem
+ *  (12.25px) — pixel-diff geometry proved the mismatch. Values stay
+ *  var(--*) so theme resolution supplies exact numbers. */
+const THEME_OVERRIDES: Record<string, StyleDecl[]> = {
+  ...Object.fromEntries(
+    [["xs", "1.4"], ["sm", "1.4"], ["base", "1.5"], ["lg", "1.4"],
+     ["xl", "1.35"], ["2xl", "1.3"], ["3xl", "1.25"], ["4xl", "1.2"]]
+    .map(([name, lh]) => [`text-${name}`, [
+      { property: "font-size", value: `var(--text-${name})` },
+      { property: "line-height", value: lh },
+    ]])),
+  rounded: [{ property: "border-radius", value: "var(--radius-sm)" }],
+  "rounded-sm": [{ property: "border-radius", value: "var(--radius-sm)" }],
+  "rounded-md": [{ property: "border-radius", value: "var(--radius-md)" }],
+  "rounded-lg": [{ property: "border-radius", value: "var(--radius-lg)" }],
+  "rounded-xl": [{ property: "border-radius", value: "var(--radius-xl)" }],
+  "rounded-2xl": [{ property: "border-radius", value: "var(--radius-2xl)" }],
+};
+
+export function themeClass(cls: string): StyleDecl[] | undefined {
+  const important = cls.endsWith("!");
+  const base = important ? cls.slice(0, -1) : cls;
+  const decls = THEME_OVERRIDES[base];
+  if (!decls) return undefined;
+  return decls.map((d) => important
+    ? { ...d, value: d.value + " !important" } : { ...d });
+}
+
 /** Resolve one utility class (variants already stripped) that the base
  *  subset could not. Undefined = still unknown, caller reports it. */
 export function extraClass(clsIn: string): StyleDecl[] | undefined {

@@ -48,7 +48,7 @@
           "b": 38,
           "a": 255
         },
-        "border_radius": 5.25,
+        "border_radius": 6.75,
         "animation": "pulse 2s cubic-bezier(0.4,0,0.6,1) infinite"
       },
       "attrs": {
@@ -76,7 +76,7 @@
           "b": 38,
           "a": 255
         },
-        "border_radius": 5.25,
+        "border_radius": 6.75,
         "flex_basis": {
           "unit": "px",
           "value": 0.0
@@ -99,8 +99,8 @@
           "b": 161,
           "a": 255
         },
-        "font_size": 12.25,
-        "line_height": 17.5
+        "font_size": 13.0,
+        "line_height": 18.2
       },
       "attrs": {
         "tag": "p"
@@ -123,8 +123,8 @@
           "b": 161,
           "a": 255
         },
-        "font_size": 12.25,
-        "line_height": 17.5
+        "font_size": 13.0,
+        "line_height": 18.2
       },
       "attrs": {
         "tag": "p"
@@ -177,10 +177,10 @@
           "a": 26
         },
         "border_radius": 8.75,
-        "font_size": 10.5,
+        "font_size": 12.0,
         "font_weight": 500,
         "overflow": "hidden",
-        "line_height": 14.0,
+        "line_height": 16.8,
         "white_space": "nowrap",
         "user_select": "none",
         "align_self": "flex-start",
