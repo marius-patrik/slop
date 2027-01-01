@@ -427,7 +427,7 @@ export async function convertFunctions(
         return `pub fn ${id}(_args: &[Value]) -> Value { ` +
           `${rt}::host_value(${rustStr(source)}, "*") }`;
       const icon = icons.get(sym);
-      if (icon && source === "lucide-react")
+      if (icon && (source === "lucide-react" || source === "lucide-animated"))
         return `pub fn ${id}(args: &[Value]) -> Value { ` +
           `${rt}::icon_value_paths(${rustStr(sym)}, ` +
           `${rustStr(icon.viewBox)}, ${rustStr(JSON.stringify(icon.node))}, args) }`;
