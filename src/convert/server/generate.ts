@@ -79,130 +79,34 @@ export function generateAxum(registry: Registry): string {
   return lines.join("\n");
 }
 
-// ---------- clap CLI ----------
+// ---------- clap CLI (table-driven) ----------
+//
+// Root fix, 2027-01-01: the old generator emitted 26,922 lines / 2.4 MB
+// of per-procedure builder code. Now procedures are DATA
+// (clap/registry-data.ts -> cli-registry.json) and one generic builder
+// (clap/builder.rs, emitted verbatim) constructs the command tree at
+// startup. generateClap returns that builder module; the driver also
+// writes cli-registry.json from generateCliRegistryJson beside it.
 
-interface TreeNode {
-  children: Map<string, TreeNode>;
-  procedure?: Procedure;
-}
+import { generateClapModule } from "./clap/builder";
+import {
+  generateCliRegistryJson,
+  generateInternedRegistryJson,
+} from "./clap/registry-data";
 
-function kebab(s: string): string {
-  return s.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/_/g, "-").toLowerCase();
-}
+export { generateCliRegistryJson, generateInternedRegistryJson };
+export {
+  buildCliRegistry,
+  buildSchemaGraph,
+  compactCliData,
+  expandSchema,
+  type CliArg,
+  type CliProcedure,
+  type CliRegistryData,
+} from "./clap/registry-data";
 
-function clapArgs(p: Procedure, indent: string): string[] {
-  const out: string[] = [];
-  const schema = p.inputSchema;
-  const props = schema?.type === "object"
-    ? (schema.properties as Record<string, JsonSchema> | undefined) ?? {}
-    : {};
-  const required = new Set((schema?.required as string[] | undefined) ?? []);
-  const wholeOptional = schema?.["x-slop-optional"] === true;
-  for (const [name, prop] of Object.entries(props)) {
-    const flag = kebab(name);
-    const req = required.has(name) && !wholeOptional;
-    const base = `${indent}.arg(clap::Arg::new(${rustStr(name)}).long(${rustStr(flag)})`;
-    if (prop.type === "boolean") {
-      out.push(`${base}.action(clap::ArgAction::SetTrue))`);
-    } else if (Array.isArray(prop.enum)) {
-      const values = (prop.enum as unknown[]).map((v) => rustStr(String(v))).join(", ");
-      out.push(`${base}.value_parser([${values}])${req ? ".required(true)" : ""})`);
-    } else if (prop.type === "string" || prop.type === "number" || prop.type === "integer") {
-      const parser = prop.type === "string" ? "clap::value_parser!(String)"
-        : prop.type === "integer" ? "clap::value_parser!(i64)" : "clap::value_parser!(f64)";
-      out.push(`${base}.value_parser(${parser})${req ? ".required(true)" : ""})`);
-    } else if (prop.type === "array") {
-      out.push(`${base}.num_args(0..).value_parser(clap::value_parser!(String))${req ? ".required(true)" : ""})`);
-    }
-    // nested object / union / unknown fields: supplied via --json (below)
-  }
-  out.push(
-    `${indent}.arg(clap::Arg::new("json").long("json").value_name("JSON")` +
-    `.help("Full procedure input as JSON; overrides typed flags"))`,
-  );
-  if (p.kind === "mutation") {
-    out.push(
-      `${indent}.arg(clap::Arg::new("idempotency-key").long("idempotency-key").value_name("KEY")` +
-      `.help("Idempotency-Key for this mutation"))`,
-    );
-  }
-  return out;
-}
-
-function emitTree(node: TreeNode, indent: string, lines: string[]) {
-  for (const [name, child] of [...node.children.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const cmd = kebab(name);
-    if (child.procedure && child.children.size === 0) {
-      const p = child.procedure;
-      lines.push(`${indent}.subcommand(`);
-      lines.push(`${indent}    clap::Command::new(${rustStr(cmd)})`);
-      lines.push(`${indent}        .about(${rustStr(`${p.id} (${p.kind}, ${p.auth})`)})`);
-      lines.push(...clapArgs(p, `${indent}        `));
-      lines.push(`${indent})`);
-    } else {
-      lines.push(`${indent}.subcommand(`);
-      lines.push(`${indent}    clap::Command::new(${rustStr(cmd)})`);
-      if (child.procedure) {
-        // procedure that is also a namespace: its own args live on the node
-        lines.push(...clapArgs(child.procedure, `${indent}        `));
-      }
-      emitTree(child, `${indent}        `, lines);
-      lines.push(`${indent})`);
-    }
-  }
-}
-
-export function generateClap(registry: Registry): string {
-  const root: TreeNode = { children: new Map() };
-  for (const p of registry.procedures) {
-    let node = root;
-    for (const seg of p.id.split(".")) {
-      if (!node.children.has(seg)) node.children.set(seg, { children: new Map() });
-      node = node.children.get(seg)!;
-    }
-    node.procedure = p;
-  }
-  const lines: string[] = [
-    HEADER,
-    "/// CLI derived from the procedure registry: one subcommand path per",
-    "/// procedure id, typed flags for scalar input fields, --json always.",
-    "pub fn cli() -> clap::Command {",
-    "    clap::Command::new(\"dockflow\")",
-    "        .about(\"DockFlow procedure CLI (generated from the registry)\")",
-    "        .arg(clap::Arg::new(\"remote\").long(\"remote\").value_name(\"URL\")",
-    "            .help(\"Call a remote server instead of the local runtime\")",
-    "            .global(true))",
-    "        .subcommand_required(true)",
-    "        .arg_required_else_help(true)",
-  ];
-  emitTree(root, "        ", lines);
-  lines.push(
-    "}",
-    "",
-    "/// Map parsed subcommand segments back to a procedure id.",
-    "pub fn procedure_id(segments: &[&str]) -> Option<&'static str> {",
-    "    PROCEDURES.iter().map(|p| p.id).find(|id| {",
-    "        id.split('.').map(kebab).collect::<Vec<_>>()",
-    "            == segments.iter().map(|s| s.to_string()).collect::<Vec<_>>()",
-    "    })",
-    "}",
-    "",
-    "fn kebab(s: &str) -> String {",
-    "    let mut out = String::new();",
-    "    for (i, c) in s.chars().enumerate() {",
-    "        if c == '_' { out.push('-'); }",
-    "        else if c.is_uppercase() {",
-    "            if i > 0 { out.push('-'); }",
-    "            out.extend(c.to_lowercase());",
-    "        } else { out.push(c); }",
-    "    }",
-    "    out",
-    "}",
-    "",
-    "use super::routes::PROCEDURES;",
-    "",
-  );
-  return lines.join("\n");
+export function generateClap(_registry: Registry): string {
+  return generateClapModule();
 }
 
 // ---------- MCP tools ----------
@@ -294,6 +198,7 @@ export function generateMcpToolsJson(registry: Registry): string {
   return JSON.stringify(generateMcpTools(registry), null, 1) + "\n";
 }
 
+/** Interned registry JSON (hash-consed schemas); was 72 MB inlined. */
 export function generateRegistryJson(registry: Registry): string {
-  return JSON.stringify(registry, null, 1) + "\n";
+  return generateInternedRegistryJson(registry);
 }
