@@ -169,6 +169,97 @@ pub struct Style {
     pub shadow: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+
+    /// Absolute/relative offsets (CSS top/right/bottom/left, inset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inset: Option<Inset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f32>,
+    /// Unitless line-height multiplier (resolved against font-size by surfaces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_height_ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex_wrap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_overflow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_variant_numeric: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_transform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_decoration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_events: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_select: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_fit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_self: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justify_items: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex_basis: Option<Length>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_offset: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_template_columns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_template_rows: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_row: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_break: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_wrap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_align: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_type: Option<String>,
+    /// Declarations with no typed field yet, carried verbatim so nothing is
+    /// silently dropped; surfaces name-drop what they cannot apply.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variants: BTreeMap<String, Box<Style>>,
 }
@@ -198,6 +289,29 @@ pub enum Length {
     Percent(f32),
     Flex(f32),
     Auto,
+    MaxContent,
+    MinContent,
+    FitContent,
+    /// Percent of viewport width / height (vw / vh units).
+    ViewportWidth(f32),
+    ViewportHeight(f32),
+    /// calc(P% + Xpx): percent of parent plus px offset (offset may be negative).
+    PercentPx(f32, f32),
+    /// ch units (width of '0' glyph; surfaces approximate from font size).
+    Ch(f32),
+}
+
+/// CSS inset offsets; each side independently optional (auto = None).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Inset {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<Length>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<Length>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<Length>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Length>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +321,9 @@ pub struct Color {
     pub b: u8,
     #[serde(default = "full_alpha")]
     pub a: u8,
+    /// CSS currentColor: surfaces resolve against the inherited text colour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current: bool,
 }
 
 fn full_alpha() -> u8 {
@@ -214,12 +331,18 @@ fn full_alpha() -> u8 {
 }
 
 impl Color {
+    pub fn rgb(r: u8, g: u8, b: u8) -> Color { Color { r, g, b, a: 255, current: false } }
+    pub fn current() -> Color { Color { r: 0, g: 0, b: 0, a: 255, current: true } }
+    /// Resolve currentColor against an inherited colour.
+    pub fn resolve(self, inherited: Option<Color>) -> Color {
+        if self.current { inherited.unwrap_or(Color::rgb(255, 255, 255)) } else { self }
+    }
     pub fn hex(s: &str) -> Option<Color> {
         let s = s.strip_prefix('#')?;
         let p = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok();
         match s.len() {
-            6 => Some(Color { r: p(0)?, g: p(2)?, b: p(4)?, a: 255 }),
-            8 => Some(Color { r: p(0)?, g: p(2)?, b: p(4)?, a: p(6)? }),
+            6 => Some(Color { r: p(0)?, g: p(2)?, b: p(4)?, a: 255, current: false }),
+            8 => Some(Color { r: p(0)?, g: p(2)?, b: p(4)?, a: p(6)?, current: false }),
             _ => None,
         }
     }
@@ -276,8 +399,27 @@ mod tests {
     }
 
     #[test]
+    fn style_fidelity_fields_round_trip() {
+        let src = r##"{"kind":"box","style":{"inset":{"top":{"unit":"px","value":8}},
+            "line_height":20,"white_space":"nowrap","flex_wrap":"wrap",
+            "color":{"r":0,"g":0,"b":0,"current":true},
+            "extra":{"clip":"rect(0 0 0 0)"},
+            "variants":{"hover":{"background":{"r":1,"g":2,"b":3}}}}}"##;
+        let n: Node = serde_json::from_str(src).unwrap();
+        assert_eq!(n.style.inset.unwrap().top, Some(Length::Px(8.0)));
+        assert!(n.style.color.unwrap().current);
+        assert_eq!(n.style.color.unwrap().resolve(Some(Color::rgb(9, 9, 9))),
+            Color::rgb(9, 9, 9));
+        assert!(n.style.variants.contains_key("hover"));
+        assert_eq!(n.style.extra.get("clip").map(|s| s.as_str()),
+            Some("rect(0 0 0 0)"));
+        let n2: Node = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(n, n2);
+    }
+
+    #[test]
     fn hex_color() {
-        assert_eq!(Color::hex("#1e1e2e"), Some(Color { r: 30, g: 30, b: 46, a: 255 }));
+        assert_eq!(Color::hex("#1e1e2e"), Some(Color { r: 30, g: 30, b: 46, a: 255, current: false }));
         assert_eq!(Color::hex("nope"), None);
     }
 }

@@ -71,6 +71,29 @@ describe("wf2 component emission", () => {
       .toBe(true);
   });
 
+  test("style fidelity: inset/line-height/white-space/flex-wrap/variants/vars", () => {
+    const out = emit(`
+      export function Card() {
+        return <div className="absolute top-2 left-4 flex flex-wrap leading-5 whitespace-nowrap text-ellipsis hover:bg-red-500 dark:text-white md:p-4"
+          style={{ fontSize: "var(--text-caption)", color: "currentColor",
+                   maxWidth: "none", width: "max-content" }}>
+          <span className="truncate">hello</span>
+        </div>;
+      }`, "Card");
+    const styleLosses = out.losses.filter((l) =>
+      l.construct.startsWith("wf2/style"));
+    expect(styleLosses).toEqual([]);
+    expect(out.code).toContain(".inset.get_or_insert_with");
+    expect(out.code).toContain("line_height");
+    expect(out.code).toContain('white_space = Some("nowrap"');
+    expect(out.code).toContain('flex_wrap = Some("wrap"');
+    expect(out.code).toContain('variants.insert("hover"');
+    expect(out.code).toContain('variants.insert("dark"');
+    expect(out.code).toContain("font_size = Some(11");
+    expect(out.code).toContain("Color::current()");
+    expect(out.code).toContain("Length::MaxContent");
+  });
+
   test("loss summary aggregates", () => {
     const s = lossSummary([
       { tier: "T1", construct: "x", file: "a", line: 1, message: "" },
