@@ -1,0 +1,432 @@
+import { describe, expect, test } from "bun:test";
+import { execSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { convertSource } from "../../packages/kernel/src/convert/frontend/project";
+import { emitComponent } from "../../packages/kernel/src/convert/aot-components/component";
+import { emitCrate, lossSummary } from "../../packages/kernel/src/convert/aot-components/emit";
+
+function emit(src: string, name: string) {
+  const r = convertSource("test.tsx", src);
+  const comp = r.components.find((c) => c.name === name)!;
+  return emitComponent(r.module, comp, new Set(r.components.map((c) => c.id)));
+}
+
+describe("wf2 component emission", () => {
+  test("counter: state slot, handler method, dispatch", () => {
+    const out = emit(`
+      import { useState } from "react";
+      export function Counter({ label }: { label: string }) {
+        const [count, setCount] = useState(0);
+        return <button className="flex gap-2 px-3" onClick={() => setCount(count + 1)}>
+          {label}: {count}
+        </button>;
+      }`, "Counter");
+    expect(out.structName).toBe("Counter");
+    expect(out.stateSlots).toBe(1);
+    expect(out.handlers).toEqual(["counter_h0"]);
+    expect(out.code).toContain("pub struct Counter");
+    expect(out.code).toContain("Kind::Button");
+    expect(out.code).toContain("fn counter_h0");
+    expect(out.code).toContain("pub fn dispatch");
+  });
+
+  test("effect registration + run_effects", () => {
+    const out = emit(`
+      import { useEffect, useState } from "react";
+      export function Timer() {
+        const [slow, setSlow] = useState(false);
+        useEffect(() => { const t = setTimeout(() => setSlow(true), 100);
+          return () => clearTimeout(t); }, []);
+        return <div>{slow ? "slow" : "fast"}</div>;
+      }`, "Timer");
+    expect(out.effects).toBe(1);
+    expect(out.code).toContain("register_effect(0");
+    expect(out.code).toContain("fn effect_0");
+    expect(out.code).toContain("pub fn run_effects");
+  });
+
+  test("child component + icon + host losses are named", () => {
+    const out = emit(`
+      import { Star } from "lucide-react";
+      import { Widget } from "./widget";
+      export function Panel({ title }: { title: string }) {
+        return <div className="flex flex-col"><Star className="size-4" />
+          <Widget title={title} /></div>;
+      }`, "Panel");
+    expect(out.code).toContain("Kind::Icon");
+    expect(out.code).toContain("Kind::Custom");
+    expect(out.losses.some((l) => l.construct ===
+      "wf2/child-component-not-emitted")).toBe(true);
+  });
+
+  test("wf1 function call by module path", () => {
+    const r = convertSource("a.tsx", `
+      import { formatDate } from "./dates";
+      export function When({ ts }: { ts: number }) {
+        return <span>{formatDate(ts)}</span>;
+      }`);
+    // convertSource resolver marks everything host; wf1 path needs resolved
+    // import, covered by proof crate. Here host loss must be named.
+    const comp = r.components.find((c) => c.name === "When")!;
+    const out = emitComponent(r.module, comp, new Set());
+    expect(out.losses.some((l) => l.construct === "wf2/host-binding"))
+      .toBe(true);
+  });
+
+  test("style fidelity: inset/line-height/white-space/flex-wrap/variants/vars", () => {
+    const out = emit(`
+      export function Card() {
+        return <div className="absolute top-2 left-4 flex flex-wrap leading-5 whitespace-nowrap text-ellipsis hover:bg-red-500 dark:text-white md:p-4"
+          style={{ fontSize: "var(--text-caption)", color: "currentColor",
+                   maxWidth: "none", width: "max-content" }}>
+          <span className="truncate">hello</span>
+        </div>;
+      }`, "Card");
+    const styleLosses = out.losses.filter((l) =>
+      l.construct.startsWith("wf2/style"));
+    expect(styleLosses).toEqual([]);
+    expect(out.code).toContain(".inset.get_or_insert_with");
+    expect(out.code).toContain("line_height");
+    expect(out.code).toContain('white_space = Some("nowrap"');
+    expect(out.code).toContain('flex_wrap = Some("wrap"');
+    expect(out.code).toContain('variants.insert("hover"');
+    expect(out.code).toContain('variants.insert("dark"');
+    expect(out.code).toContain("font_size = Some(11");
+    expect(out.code).toContain("Color::current()");
+    expect(out.code).toContain("Length::MaxContent");
+  });
+
+  test("loss summary aggregates", () => {
+    const s = lossSummary([
+      { tier: "T1", construct: "x", file: "a", line: 1, message: "" },
+      { tier: "T1", construct: "x", file: "b", line: 1, message: "" },
+    ]);
+    expect(s[0]).toEqual({ construct: "x", tier: "T1", files: 2,
+      occurrences: 2 });
+  });
+});
+
+describe("handler capture + compile-error classes (issue #111 fix track)", () => {
+  test("render local captured by handler is snapshotted, no loss", () => {
+    const out = emit(`
+      export function List({ items, onPick }: any) {
+        return <div>{items.map((item: any) => {
+          const label = item.name + "!";
+          return <button onClick={() => onPick(label)}>{label}</button>;
+        })}</div>;
+      }`, "List");
+    expect(out.losses.some((l) => l.construct === "wf2/handler-capture"))
+      .toBe(false);
+    expect(out.code).toContain("captures.lock().unwrap().insert");
+    expect(out.code).toContain(':label"');
+    expect(out.code).toContain("self.captures.lock().unwrap()");
+  });
+
+  test("effect capture snapshotted; local fn receives captures", () => {
+    const out = emit(`
+      import { useEffect } from "react";
+      export function Panel({ id, save }: any) {
+        const key = "panel:" + id;
+        const persist = () => save(key);
+        useEffect(() => { persist(); }, [key]);
+        return <button onClick={() => persist()}>Save</button>;
+      }`, "Panel");
+    expect(out.losses.some((l) => l.construct === "wf2/handler-capture"))
+      .toBe(false);
+    expect(out.code).toContain("__caps");
+    expect(out.code).toContain("effect_0:key");
+  });
+
+  test("JSX inside handler registers a generated method (no E0599)", () => {
+    const out = emit(`
+      export function Nest({ show }: any) {
+        return <div onClick={() => show(
+          <button onClick={() => show("inner")}>x</button>)}>outer</div>;
+      }`, "Nest");
+    for (const h of out.handlers)
+      expect(out.code).toContain(`fn ${h}(`);
+  });
+
+  test("Box/Value component structs renamed, std Box qualified", () => {
+    const box = emit(`
+      export function Box({ children }: any) {
+        return <div>{children}</div>;
+      }`, "Box");
+    expect(box.structName).toBe("BoxComponent");
+    expect(box.code).toContain("pub struct BoxComponent");
+    expect(box.code).not.toContain("Value::Node(Box::new");
+    const val = emit(`
+      export function Value({ v }: any) { return <span>{v}</span>; }`, "Value");
+    expect(val.structName).toBe("ValueComponent");
+    expect(val.code).toContain("pub props: Value");
+  });
+
+  test("local named add does not shadow __rt_add helper (no E0618)", () => {
+    const out = emit(`
+      export function Calc({ a, b }: any) {
+        const add = (x: any, y: any) => x + y;
+        return <button onClick={() => add(a + b, 1)}>{a + b}</button>;
+      }`, "Calc");
+    expect(out.code).toContain("__rt_add");
+    expect(out.code).not.toMatch(/[^_]v_add\(/);
+  });
+
+  test("switch break inside closure targets labeled block (no E0267)", () => {
+    const out = emit(`
+      export function Keys({ onKey }: any) {
+        const handle = (e: any) => {
+          switch (e.key) {
+            case "Enter": if (e.shift) { break; } onKey("enter"); break;
+            default: onKey("other");
+          }
+        };
+        return <div onKeyDown={handle}>x</div>;
+      }`, "Keys");
+    expect(out.code).toContain("break '__switch");
+    expect(out.code).not.toContain("\nbreak; }");
+  });
+
+  test("closure declaring y does not self-clone capture (no E0425)", () => {
+    const out = emit(`
+      export function Chart({ points }: any) {
+        const scale = (y: any) => { const y2 = y * 2; return y2; };
+        return <div onClick={() => scale(points)}>{points}</div>;
+      }`, "Chart");
+    expect(out.code).not.toContain("let mut v_y = v_y.clone()");
+  });
+
+  test("non-finite style values become losses, never NaN in Rust", () => {
+    const out = emit(`
+      export function Fade() {
+        return <div className="opacity-[var(--fade)]">x</div>;
+      }`, "Fade");
+    expect(out.code).not.toContain("NaN");
+  });
+});
+
+describe("transitive capture through local fn in map closure", () => {
+  test("setter referenced only via local fn is cloned into map closure", () => {
+    const out = emit(`
+      export function Shell({ groups }: any) {
+        const [tip, setTip] = useThing();
+        const hideTip = () => setTip(0);
+        return <div>{groups.map((g: any) => (
+          <button onMouseLeave={() => hideTip()}>{g.label}</button>
+        ))}</div>;
+      }`, "Shell");
+    // snapshot inside map closure references v_setTip; closure must clone it
+    expect(out.code).toContain("let mut v_setTip = v_setTip.clone();");
+    expect(out.losses.some((l) => l.construct === "wf2/handler-capture"))
+      .toBe(false);
+  });
+});
+
+describe("nested destructuring defaults (integrate2 chunk check)", () => {
+  test("default-pattern temp is cloned, not moved (no E0382)", () => {
+    const out = emit(`
+      export function Bar(props: any) {
+        const { side: sideProp = {}, show = true } = props;
+        return <div>{show ? "x" : "y"}</div>;
+      }`, "Bar");
+    expect(out.code).toContain(").clone(); if __v.is_nullish()");
+    expect(out.code).not.toContain("let __v = __d");
+  });
+});
+
+describe("param shadowing local fn (integrate2 chunk 6)", () => {
+  test("param named like a local fn does not pull its captures", () => {
+    const out = emit(`
+      export function Chart(props: any) {
+        const { to } = props.frame;
+        const snap = () => to;
+        const ticks = (snap: any) =>
+          snap.buckets.filter((i: any) => i % 2 === 0);
+        const other = () => to;
+        return <div>{ticks(props.snap)}{other()}{snap()}</div>;
+      }`, "Chart");
+    // ticks closure must not clone-capture v_to (spurious move, E0382)
+    const ticksAt = out.code.indexOf("v_ticks");
+    expect(out.code.slice(Math.max(0, ticksAt - 600), ticksAt))
+      .not.toContain("let mut v_to = v_to.clone()");
+  });
+});
+
+describe("wf2 async suspension (handlers/effects/locals/closures)", () => {
+  const src = `
+    import { useEffect, useState } from "react";
+    export function Panel({ save }: any) {
+      const delay = (ms: number, v: string): Promise<string> =>
+        new Promise((resolve) => setTimeout(() => resolve(v), ms));
+      const [status, setStatus] = useState("idle");
+      const [log, setLog] = useState("none");
+      const load = async () => {
+        setStatus("loading");
+        const v = await delay(25, "done");
+        setStatus(v);
+        return v;
+      };
+      useEffect(() => {
+        (async () => { const v = await delay(10, "effect"); setLog(v); })();
+      }, []);
+      return <div><span>{status}:{log}</span>
+        <button onClick={async () => {
+          const v = await load();
+          const s = await save();
+          setLog("clicked:" + v + ":" + s);
+        }}>go</button>
+        <button onClick={async () => {
+          try {
+            await Promise.reject(new Error("nope"));
+            setStatus("unreachable");
+          } catch (e: any) { setStatus("caught:" + e.message); }
+        }}>fail</button>
+        <button onClick={async () => {
+          await delay(5, "x");
+          throw new Error("boom");
+        }}>throw</button>
+      </div>;
+    }`;
+
+  test("no wf2/async-fn or wf2/await losses; spawn + suspend emitted", () => {
+    const out = emit(src, "Panel");
+    const constructs = out.losses.map((l) => l.construct);
+    expect(constructs).not.toContain("wf2/async-fn");
+    expect(constructs).not.toContain("wf2/await");
+    expect(constructs).not.toContain("wf2/await-outside-async");
+    expect(out.code).toContain("spawn_async_for(self.instance_id");
+    expect(out.code).toContain("__rt_await(");
+    expect(out.code).not.toContain("__rt_await_nonblocking");
+    expect(out.code).toContain("pub fn wait_async");
+  });
+
+  test("await in render is the named remaining loss", () => {
+    const out = emit(`
+      export async function Page({ load }: any) {
+        const v = await load();
+        return <div>{v}</div>;
+      }`, "Page");
+    expect(out.losses.some((l) =>
+      l.construct === "wf2/await-outside-async")).toBe(true);
+    expect(out.code).toContain("__rt_await_nonblocking");
+  });
+
+  test("differential vs TS semantics: suspend/resume/dirty/re-render",
+    async () => {
+      // Expected checkpoint sequence from real JS async semantics:
+      // sync prefix runs before the caller continues, continuations
+      // run after the host promise settles, state is preserved.
+      const delay = (ms: number, v: string) =>
+        new Promise<string>((r) => setTimeout(() => r(v), ms));
+      const save = () => ({ then(res: (v: string) => void) {
+        setTimeout(() => res("saved"), 5); } });
+      let status = "idle", log = "none";
+      const seq = [`${status}:${log}`];
+      await (async () => { log = await delay(10, "effect"); })();
+      seq.push(`${status}:${log}`);
+      const load = async () => {
+        status = "loading";
+        const v = await delay(25, "done");
+        status = v;
+        return v;
+      };
+      const clicked = (async () => {
+        const v = await load();
+        const s = await save();
+        log = "clicked:" + v + ":" + s;
+      })();
+      seq.push(`${status}:${log}`); // sync prefix: loading
+      await clicked;
+      seq.push(`${status}:${log}`);
+      try {
+        await Promise.reject(new Error("nope"));
+        status = "unreachable";
+      } catch (e: any) { status = "caught:" + e.message; }
+      seq.push(`${status}:${log}`);
+      const expected = seq.join("|");
+
+      const r = convertSource("src/Panel.tsx", src);
+      const out = mkdtempSync(join(homedir(),
+        "workspace/tmp-work/wf2-async-out-"));
+      const result = emitCrate([r.module], r.components, {
+        outDir: out,
+        crateName: "wf2-async-proof",
+        surfaceNodePath: join(import.meta.dir, "..", "..",
+          "packages/surfaces/crates/surface-node"),
+        mainRs: `
+use wf2_async_proof::components::src::panel::Panel;
+use wf2_async_proof::support::*;
+fn text(node: &Node, out: &mut String) {
+    if let Some(t) = &node.text { out.push_str(t); }
+    for c in &node.children { text(c, out); }
+}
+fn shown(panel: &mut Panel) -> String {
+    let mut s = String::new();
+    text(&panel.render(), &mut s);
+    s.trim_end_matches("gofailthrow").to_string()
+}
+fn main() {
+    // Host thenable: settles from another thread, like a host promise.
+    let save = Value::func(|_a: &[Value]| {
+        let inner = Value::object(vec![]);
+        inner.set("then", Value::func(|a: &[Value]| {
+            let resolve = a.get(0).cloned().unwrap_or(Value::Undefined);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                resolve.call(&[Value::s("saved")]);
+            });
+            Value::Undefined
+        }));
+        inner
+    });
+    let mut panel = Panel::new(Value::obj(vec![("save", save)]));
+    let mut seq = vec![shown(&mut panel)];
+    panel.run_effects();
+    assert!(async_wait_idle(5000), "effect async body settles");
+    assert!(panel.is_dirty(), "setState after await marks dirty");
+    seq.push(shown(&mut panel));
+    let ids = panel.handler_ids();
+    // >= 3, not == 3: emitJsx currently emits children twice
+    // (childVec + childValues), re-registering subtree handlers as
+    // unreferenced duplicates after the node-referenced ids[0..3].
+    // Pre-existing on main, named here rather than silently absorbed.
+    assert!(ids.len() >= 3, "three node-referenced handlers");
+    let p = panel.dispatch(ids[0], Value::Undefined);
+    assert!(panel.pending_async() >= 1, "handler suspended, not done");
+    assert!(panel.is_dirty(), "sync prefix setState marks dirty");
+    seq.push(shown(&mut panel)); // loading:effect, before settlement
+    assert!(panel.wait_async(5000), "handler resumes and settles");
+    assert_eq!(panel.pending_async(), 0);
+    assert!(panel.is_dirty(), "resumed setState marks dirty");
+    let _ = await_value(p);
+    seq.push(shown(&mut panel));
+    let p2 = panel.dispatch(ids[1], Value::Undefined);
+    assert!(panel.wait_async(5000));
+    let _ = await_value(p2);
+    seq.push(shown(&mut panel));
+    // Uncaught throw after await rejects the dispatch promise.
+    let p3 = panel.dispatch(ids[2], Value::Undefined);
+    assert!(panel.wait_async(5000));
+    let thrown = std::panic::catch_unwind(
+        std::panic::AssertUnwindSafe(|| await_value(p3)));
+    assert!(thrown.is_err(), "rejected promise throws on await");
+    assert_eq!(__rt_take_thrown().get("message").to_string_js(), "boom");
+    println!("seq={}", seq.join("|"));
+    println!("async suspension ok");
+}
+`,
+      });
+      expect(result.losses.filter((l) =>
+        l.construct === "wf2/async-fn" || l.construct === "wf2/await"))
+        .toEqual([]);
+      const run = execSync(
+        `${process.env.HOME}/.cargo/bin/cargo run --offline`, {
+          cwd: out, encoding: "utf8", timeout: 300_000,
+          env: { ...process.env, CARGO_BUILD_JOBS: "2",
+            CARGO_TARGET_DIR: join(homedir(), "workspace/tmp-work/wf2-async-target") },
+        });
+      expect(run).toContain(`seq=${expected}`);
+      expect(run).toContain("async suspension ok");
+    }, 320_000);
+});
