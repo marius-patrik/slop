@@ -714,9 +714,17 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
         const names = new Set<string>();
         collectNames(s.fn.body, names);
         const caps = [...names].filter((n) => scope.locals.has(n) && n !== s.name);
+        if (caps.length && !names.has(s.name)) {
+          // Capturing declaration: a Rust fn item cannot capture
+          // (E0434); emit as a closure cloning captures, like fn exprs.
+          scope.locals.delete(s.name);
+          const code = emitFnExpr(env, scope, s.fn);
+          scope.locals.add(s.name);
+          return `let mut ${identLocal(s.name)} = ${code};`;
+        }
         if (caps.length)
           loss(env, "T1", "aot/fndecl-capture",
-            `function declaration '${s.name}' references outer locals (${caps.join(", ")}); emitted as Rust fn item without captures, those names resolve to module/global scope`);
+            `recursive function declaration '${s.name}' references outer locals (${caps.join(", ")}); emitted as Rust fn item without captures, those names resolve to module/global scope`);
         return `fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${emitFnBody(env, fnScope, s.fn)} }\nlet mut ${identLocal(s.name)} = Value::func(|__a: &[Value]| ${sanitizeIdent(s.name)}(__a));`;
       }
       return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.fn)};`;

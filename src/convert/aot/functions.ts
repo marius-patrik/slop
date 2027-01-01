@@ -100,7 +100,18 @@ export async function convertFunctions(
     if (depth > 10) return null;
     const info = infos.get(moduleId);
     const exp = info?.exports.get(name);
-    if (!info || !exp) return null;
+    if (!info) return null;
+    if (!exp) {
+      // export * from '...' — the name is not listed locally.
+      for (const star of info.exports.values()) {
+        if (!star.from || star.local !== "*") continue;
+        const target = resolver(star.from, moduleId);
+        if (!target.resolved) continue;
+        const inner = resolveExport(target.resolved, name, depth + 1);
+        if (inner) return inner;
+      }
+      return null;
+    }
     if (!exp.from) return { kind: exp.kind, moduleId, local: exp.local };
     const target = resolver(exp.from, moduleId);
     if (target.resolved) {
