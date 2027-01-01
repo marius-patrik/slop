@@ -100,7 +100,7 @@
       ]
     },
     {
-      "kind": "box",
+      "kind": "button",
       "style": {
         "display": "inline-flex",
         "gap": 3.5,
@@ -148,7 +148,7 @@
         "outline_offset": 2.0,
         "extra": {
           "--marker": "group",
-          "transition-duration": "var(--motion-duration-fast)",
+          "transition-duration": "120ms",
           "transition-property": "color,background-color,border-color,box-shadow,transform"
         },
         "variants": {
@@ -264,6 +264,7 @@
         "data-variant": "ghost",
         "onClick": "[function]",
         "size": "sm",
+        "tag": "button",
         "variant": "ghost"
       },
       "children": [

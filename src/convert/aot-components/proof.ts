@@ -124,9 +124,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     // SLOP_TRANSITION_MS reaches hover through the transition spec.
     let env_f32 = |k: &str| std::env::var(k).ok()
         .and_then(|v| v.parse::<f32>().ok());
+    let rest = std::env::var("SLOP_REST").is_ok();
     to_el_with::<State>(&s.tree, &RuneState {
-        hovered_key: Some("Button".to_string()),
-        focused_key: Some("Button".to_string()),
+        hovered_key: if rest { None } else { Some("Button".to_string()) },
+        focused_key: if rest { None } else { Some("Button".to_string()) },
         time_ms: env_f32("SLOP_TIME_MS").unwrap_or(0.0),
         transition_ms: env_f32("SLOP_TRANSITION_MS"),
         ..RuneState::default()

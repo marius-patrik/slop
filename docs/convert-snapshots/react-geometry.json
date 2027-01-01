@@ -1,0 +1,100 @@
+{
+  "viewport": [
+    800,
+    500
+  ],
+  "rootFontPx": 14,
+  "state": "slow forced via virtual time, animations paused t=0",
+  "boxes": [
+    {
+      "tag": "div",
+      "slot": null,
+      "text": "",
+      "x": 0,
+      "y": 0,
+      "w": 800,
+      "h": 500,
+      "bg": "rgba(0, 0, 0, 0)",
+      "color": "oklch(0.985 0 0)",
+      "fontSize": "14px",
+      "fontWeight": "400",
+      "radius": "0px",
+      "opacity": "1"
+    },
+    {
+      "tag": "div",
+      "slot": "skeleton",
+      "text": "",
+      "x": 14,
+      "y": 14,
+      "w": 196,
+      "h": 28,
+      "bg": "oklch(0.269 0 0)",
+      "color": "oklch(0.985 0 0)",
+      "fontSize": "14px",
+      "fontWeight": "400",
+      "radius": "6.75px",
+      "opacity": "1"
+    },
+    {
+      "tag": "div",
+      "slot": "skeleton",
+      "text": "",
+      "x": 14,
+      "y": 52.5,
+      "w": 772,
+      "h": 341.125,
+      "bg": "oklch(0.269 0 0)",
+      "color": "oklch(0.985 0 0)",
+      "fontSize": "14px",
+      "fontWeight": "400",
+      "radius": "6.75px",
+      "opacity": "1"
+    },
+    {
+      "tag": "p",
+      "slot": null,
+      "text": "Converting pages 3 of 12",
+      "x": 14,
+      "y": 404.125,
+      "w": 772,
+      "h": 18.1875,
+      "bg": "rgba(0, 0, 0, 0)",
+      "color": "oklch(0.708 0 0)",
+      "fontSize": "13px",
+      "fontWeight": "400",
+      "radius": "0px",
+      "opacity": "1"
+    },
+    {
+      "tag": "p",
+      "slot": null,
+      "text": "This is taking longer than usual. Your work elsewhere in Dockflow stays available while it finishes.",
+      "x": 14,
+      "y": 432.8125,
+      "w": 772,
+      "h": 18.1875,
+      "bg": "rgba(0, 0, 0, 0)",
+      "color": "oklch(0.708 0 0)",
+      "fontSize": "13px",
+      "fontWeight": "400",
+      "radius": "0px",
+      "opacity": "1"
+    },
+    {
+      "tag": "button",
+      "slot": "button",
+      "text": "Cancel loading",
+      "x": 14,
+      "y": 461.5,
+      "w": 103.84375,
+      "h": 24.5,
+      "bg": "rgba(0, 0, 0, 0)",
+      "color": "oklch(0.985 0 0)",
+      "fontSize": "12px",
+      "fontWeight": "500",
+      "radius": "8.75px",
+      "opacity": "1"
+    }
+  ]
+}
