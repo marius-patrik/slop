@@ -237,7 +237,8 @@ export async function convertFunctions(
   const hostSymbols = new Map<string, Set<string>>();
   const addHost = (source: string, symbol: string) => {
     if (!hostSymbols.has(source)) hostSymbols.set(source, new Set());
-    hostSymbols.get(source)!.add(symbol);
+    // "*" is not a Rust identifier; namespace imports are __namespace.
+    hostSymbols.get(source)!.add(symbol === "*" ? "__namespace" : symbol);
   };
   for (const file of emitFiles) {
     const info = infos.get(file);
