@@ -70,7 +70,9 @@ productivity skills from mattpocock/skills (Matt Pocock, MIT) are
 copied into `.agents/skills/` alongside ponytail (DietrichGebert/
 ponytail, MIT); attribution and MIT terms retained, agents free to
 improve them, PRD.md/VISION.md win on conflict (e.g. the `pr` skill is
-for merge reports — slop merges freely, no PRs).
+for merge reports — slop merges freely, no PRs). The superpowers skills
+(obra/superpowers, MIT) are likewise copied into `.agents/skills/`;
+finishing-a-development-branch means merge to main for slop, no PR.
 
 ## Workflow
 
