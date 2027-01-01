@@ -8,8 +8,9 @@ import { componentClosure } from "./closure";
 import { emitCrate, lossSummary } from "./emit";
 import { deriveRemBase } from "./rem-base";
 
-const DOCKFLOW = "/home/hatch/workspace/dockflow";
+const DOCKFLOW = process.env.SLOP_SHELL_APP ?? "/home/hatch/workspace/dockflow";
 const SURFACES = join(import.meta.dir, "..", "..", "..", "surfaces");
+const tomlPath = (p: string) => p.replace(/\\/g, "/");
 export const SHELL_ENTRY = "packages/client/src/App.tsx";
 
 const mainRs = `
@@ -154,7 +155,7 @@ if (import.meta.main) { await (async () => {
   const wf1Dir = join(dirname(outDir), "dockflow-shell-functions");
   const wf1 = await convertFunctions(DOCKFLOW, wf1Dir, {
     includeFiles: wf1Files,
-    surfaceNodePath: join(SURFACES, "crates/surface-node"),
+    surfaceNodePath: tomlPath(join(SURFACES, "crates/surface-node")),
   });
   console.log(`wf1: ${wf1.modulesEmitted} modules, ` +
     `${wf1.functionsRegistered} registered, ${wf1.losses.length} losses`);
@@ -162,17 +163,17 @@ if (import.meta.main) { await (async () => {
     appPath: DOCKFLOW,
     remBasePx: remBase.px,
     outDir, crateName: "dockflow-shell",
-    surfaceNodePath: join(SURFACES, "crates/surface-node"),
+    surfaceNodePath: tomlPath(join(SURFACES, "crates/surface-node")),
     wf1: { crateName: "converted-app", path: "../dockflow-shell-functions" },
     mainRs,
     extraDeps: {
-      "surface-tui": `{ path = "${join(SURFACES, "crates/surface-tui")}" }`,
+      "surface-tui": `{ path = "${tomlPath(join(SURFACES, "crates/surface-tui"))}" }`,
     },
   });
   const cargoToml = join(outDir, "Cargo.toml");
   const toml = readFileSync(cargoToml, "utf8");
   const extra =
-    `surface-rune = { path = "${join(SURFACES, "crates/surface-rune")}", optional = true }\n` +
+    `surface-rune = { path = "${tomlPath(join(SURFACES, "crates/surface-rune"))}", optional = true }\n` +
     `rune = { git = "https://github.com/anomalyco/rune", rev = "ec612a2eae9ed1c13a577b1124bf7c8a426ab6bc", features = ["tooling"], optional = true }\n` +
     `\n[features]\nrune-shell = ["dep:surface-rune", "dep:rune"]\n` +
     `\n[[example]]\nname = "rune_shell"\nrequired-features = ["rune-shell"]\n`;
