@@ -309,7 +309,12 @@ fn to_el_inh<S: Dispatch + 'static>(
             e = e.w_full();
         }
     }
-    if s.flex_shrink.map(|v| v > 0.0).unwrap_or(false) {
+    // CSS flex-shrink floors at min-content (min-*: auto); Rune's
+    // shrink() goes below content (wrapping text collapsed to 4px).
+    // Only shrink when the author explicitly zeroed a min size.
+    let min_zero = matches!(s.min_width, Some(Length::Px(v)) if v == 0.0)
+        || matches!(s.min_height, Some(Length::Px(v)) if v == 0.0);
+    if min_zero && s.flex_shrink.map(|v| v > 0.0).unwrap_or(false) {
         e = e.shrink();
     }
     // Absolute positioning from inset left/top (right/bottom-only is a
