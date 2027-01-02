@@ -280,7 +280,7 @@ export function emitComponents(modules: Module[],
       if (comp) {
         entries.push(`(${rustStr(name)}, Value::func(|args: &[Value]| { ` +
           `let __props = args.get(0).cloned().unwrap_or(Value::obj(vec![])); ` +
-          `Value::Node(std::boxed::Box::new(__rt_lazy_element(Box::new(move || { ` +
+          `Value::Node(std::boxed::Box::new(__rt_lazy_element(${rustStr(name)}, Box::new(move || { ` +
           `let (__key, __existing) = crate::child_entry(${rustStr(comp.id)}, None); ` +
           `let mut __child = crate::components::${modulePath(comp.module)}::` +
           `${comp.structName}::new_with_state(__props, __existing); ` +

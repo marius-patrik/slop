@@ -920,9 +920,12 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
     }
   }
 
-  if (initStmts.length) {
+  // Always emit __init (possibly empty): dynamic-import lowering
+  // calls it unconditionally, and data modules (JSON) have no
+  // init statements but are still import targets.
+  {
     const scope = { locals: new Set<string>() };
-    const body = emitStmts(env, scope, initStmts);
+    const body = initStmts.length ? emitStmts(env, scope, initStmts) : "";
     lines.push(`pub fn __init() -> Value { ${body} Value::Undefined }`);
   }
   return { code: lines.join("\n") + "\n", typed, interfaces,
