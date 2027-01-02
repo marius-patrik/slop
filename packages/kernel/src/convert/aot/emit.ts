@@ -397,7 +397,9 @@ export function rustType(ty: string | undefined):
     string: { rust: "String", from: ".to_string_js()" },
     number: { rust: "f64", from: ".to_num()" },
     boolean: { rust: "bool", from: ".truthy()" },
-    bigint: { rust: "i64", from: ".to_num() as i64" },
+    // BigInt stays the dynamic Value: arbitrary precision has no
+    // fixed-width Rust type, and i64 would silently truncate.
+    bigint: { rust: "Value", from: ".clone()" },
   };
   if (simple[t]) {
     const s = simple[t]!;
@@ -439,7 +441,8 @@ export function schemaForType(ty: string | undefined): Record<string, unknown> {
   if (!ty) return {};
   const t = ty.trim();
   if (t === "string") return { type: "string" };
-  if (t === "number" || t === "bigint") return { type: "number" };
+  if (t === "number") return { type: "number" };
+  if (t === "bigint") return { "x-slop-type": "bigint" };
   if (t === "boolean") return { type: "boolean" };
   const arr = t.match(/^(.+)\[\]$/) ?? t.match(/^(?:Readonly)?Array<(.+)>$/);
   if (arr) return { type: "array", items: schemaForType(arr[1]) };
@@ -732,8 +735,8 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       return `Value::str(${rustStr(e.value)})`;
     case "undef": return "Value::Undefined";
     case "bigint":
-      loss(env, "T1", "aot/bigint", "bigint literal emitted as f64 number; precision beyond 2^53 lost");
-      return `Value::Num(${(Number(e.value) || 0).toFixed(1)})`;
+      // Real arbitrary-precision BigInt value (value.rs BigInt).
+      return `rt::bigint_literal(${rustStr(e.value)})`;
     case "regex": {
       const untranslatable = regexUntranslatable(e.pattern, e.flags);
       if (untranslatable)
@@ -880,9 +883,9 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       const inner = emitExpr(env, scope, e.expr);
       switch (e.op) {
         case "!": return `Value::Bool(!(${inner}).truthy())`;
-        case "-": return `Value::Num(-(${inner}).to_num())`;
-        case "+": return `Value::Num((${inner}).to_num())`;
-        case "~": return `Value::Num((!((${inner}).to_num() as i64)) as f64)`;
+        case "-": return `rt::neg(&(${inner}))`;
+        case "+": return `rt::unary_plus(&(${inner}))`;
+        case "~": return `rt::bit_not(&(${inner}))`;
         case "typeof": return `Value::str((${inner}).type_of())`;
         case "void": return `{ let _ = ${inner}; Value::Undefined }`;
         case "delete":
@@ -895,10 +898,10 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       }
     }
     case "update": {
-      const delta = e.op === "++" ? "1.0" : "-1.0";
+      const step = e.op === "++" ? "rt::inc" : "rt::dec";
       const read = emitExpr(env, scope, e.target);
       const write = emitAssignTarget(env, scope, e.target,
-        `Value::Num((${read}).to_num() + ${delta})`);
+        `${step}(&(${read}))`);
       return e.prefix
         ? `{ ${write}; ${emitExpr(env, scope, e.target)} }`
         : `{ let __old = ${read}; ${write}; __old }`;

@@ -439,8 +439,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       return `Value::s(${rustStr(String(e.value))})`;
     case "undef": return "Value::Undefined";
     case "bigint":
-      ctx.loss("T1", "wf2/bigint", "bigint lowered to f64 number");
-      return `Value::Num(${e.value}.0)`;
+      return `__rt_bigint(${rustStr(e.value)})`;
     case "regex": {
       const bad = regexUntranslatable(e.pattern, e.flags);
       if (bad) ctx.loss("T1", "wf2/regex",
@@ -503,8 +502,10 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         case "/": return `__rt_div(&${l}, &${r})`;
         case "%": return `__rt_mod(&${l}, &${r})`;
         case "**": return `__rt_pow(&${l}, &${r})`;
-        case "===": case "==": return `__rt_eq(&${l}, &${r})`;
-        case "!==": case "!=": return `Value::Bool(!__rt_eq(&${l}, &${r}).truthy())`;
+        case "===": return `__rt_strict_eq(&${l}, &${r})`;
+        case "==": return `__rt_loose_eq(&${l}, &${r})`;
+        case "!==": return `Value::Bool(!__rt_strict_eq(&${l}, &${r}).truthy())`;
+        case "!=": return `Value::Bool(!__rt_loose_eq(&${l}, &${r}).truthy())`;
         case "<": return `__rt_lt(&${l}, &${r})`;
         case "<=": return `__rt_le(&${l}, &${r})`;
         case ">": return `__rt_gt(&${l}, &${r})`;
@@ -518,10 +519,12 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
             : "Value::Bool(false)";
         case "in":
           return `Value::Bool(!${r}.member(&${l}.to_js_string()).is_nullish())`;
-        case "&": case "|": case "^": case "<<": case ">>": case ">>>": {
-          const op = e.op === ">>>" ? ">>" : e.op;
-          return `Value::Num((((${l}).to_num() as i64) ${op} ((${r}).to_num() as i64)) as f64)`;
-        }
+        case "&": return `__rt_bit_and(&${l}, &${r})`;
+        case "|": return `__rt_bit_or(&${l}, &${r})`;
+        case "^": return `__rt_bit_xor(&${l}, &${r})`;
+        case "<<": return `__rt_shl(&${l}, &${r})`;
+        case ">>": return `__rt_shr(&${l}, &${r})`;
+        case ">>>": return `__rt_ushr(&${l}, &${r})`;
         default:
           ctx.loss("T2", "wf2/binary-op", `operator ${e.op} not emitted`);
           return "Value::Undefined";
@@ -531,9 +534,9 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const x = emitExpr(e.expr, ctx);
       switch (e.op) {
         case "!": return `Value::Bool(!${x}.truthy())`;
-        case "-": return `Value::Num(-${x}.to_num())`;
-        case "+": return `Value::Num(${x}.to_num())`;
-        case "~": return `Value::Num((!(${x}.to_num() as i64)) as f64)`;
+        case "-": return `__rt_neg(&${x})`;
+        case "+": return `__rt_unary_plus(&${x})`;
+        case "~": return `__rt_bit_not(&${x})`;
         case "typeof": return `__rt_typeof(&${x})`;
         case "void": return `{ let _ = ${x}; Value::Undefined }`;
         case "delete":
@@ -549,21 +552,22 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     }
     case "update": {
       const delta = e.op === "++" ? "1.0" : "-1.0";
+      const step = e.op === "++" ? "__rt_inc" : "__rt_dec";
       if (e.target.k === "name" && ctx.env.has(e.target.name)) {
         const id = rustIdent(e.target.name);
         if (ctx.cells.has(e.target.name)) {
           return e.prefix
-            ? `{ let __n = Value::Num(${id}.member("__cell").to_num() + ${delta}); ${id}.set_member("__cell", __n.clone()); __n }`
-            : `{ let __o = ${id}.member("__cell"); ${id}.set_member("__cell", Value::Num(__o.to_num() + ${delta})); __o }`;
+            ? `{ let __n = ${step}(&${id}.member("__cell")); ${id}.set_member("__cell", __n.clone()); __n }`
+            : `{ let __o = ${id}.member("__cell"); ${id}.set_member("__cell", ${step}(&__o)); __o }`;
         }
         return e.prefix
-          ? `{ ${id} = Value::Num(${id}.to_num() + ${delta}); ${id}.clone() }`
-          : `{ let __o = ${id}.clone(); ${id} = Value::Num(${id}.to_num() + ${delta}); __o }`;
+          ? `{ ${id} = ${step}(&${id}); ${id}.clone() }`
+          : `{ let __o = ${id}.clone(); ${id} = ${step}(&${id}); __o }`;
       }
       if (e.target.k === "member") {
         const obj = emitExpr(e.target.object, ctx);
         return `{ let __o = (${obj}).clone(); let __old = __o.member(${rustStr(e.target.name)}); ` +
-          `let __new = Value::Num(__old.to_num() + ${delta}); ` +
+          `let __new = ${step}(&__old); ` +
           `__o.set_member(${rustStr(e.target.name)}, __new.clone()); ` +
           `${e.prefix ? "__new" : "__old"} }`;
       }
@@ -572,7 +576,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         const idx = emitExpr(e.target.index, ctx);
         return `{ let __o = (${obj}).clone(); let __i = ${idx}; ` +
           `let __old = __o.index(&__i); ` +
-          `let __new = Value::Num(__old.to_num() + ${delta}); ` +
+          `let __new = ${step}(&__old); ` +
           `__o.set_index(&__i, __new.clone()); ${e.prefix ? "__new" : "__old"} }`;
       }
       if (e.target.k === "name" && ctx.hooks.updateName) {

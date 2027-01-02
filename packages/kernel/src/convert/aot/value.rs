@@ -58,12 +58,419 @@ pub fn json_to_value(v: &serde_json::Value) -> Value {
     }
 }
 
+
+/// Arbitrary-precision signed integer: the JS BigInt value.
+/// Sign-magnitude, little-endian u32 limbs, no trailing zero limbs;
+/// zero is the empty magnitude with neg=false. All operations follow
+/// JS BigInt semantics exactly (truncating division, arithmetic
+/// shifts, infinite two's-complement bitwise ops) — a 64-bit mask or
+/// FNV hash keeps every bit, which an f64 cannot.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BigInt {
+    neg: bool,
+    mag: Vec<u32>,
+}
+
+impl BigInt {
+    pub fn zero() -> BigInt { BigInt { neg: false, mag: vec![] } }
+    pub fn is_zero(&self) -> bool { self.mag.is_empty() }
+    fn norm(mut self) -> BigInt {
+        while self.mag.last() == Some(&0) { self.mag.pop(); }
+        if self.mag.is_empty() { self.neg = false; }
+        self
+    }
+    pub fn from_i64(n: i64) -> BigInt {
+        let mut mag = vec![];
+        let mut v = n.unsigned_abs();
+        while v > 0 { mag.push((v & 0xffff_ffff) as u32); v >>= 32; }
+        BigInt { neg: n < 0, mag }.norm()
+    }
+    pub fn from_u64(n: u64) -> BigInt {
+        let mut mag = vec![];
+        let mut v = n;
+        while v > 0 { mag.push((v & 0xffff_ffff) as u32); v >>= 32; }
+        BigInt { neg: false, mag }.norm()
+    }
+    /// JS BigInt(string) / bigint literal text: optional sign, decimal
+    /// or 0x/0o/0b radix prefix, surrounding whitespace for the string
+    /// form. None on invalid syntax (caller throws SyntaxError).
+    pub fn parse(raw: &str) -> Option<BigInt> {
+        let s = raw.trim();
+        if s.is_empty() { return Some(BigInt::zero()); }
+        let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix('+') {
+            (false, r)
+        } else { (false, s) };
+        let (radix, digits) = if let Some(r) = rest.strip_prefix("0x")
+            .or_else(|| rest.strip_prefix("0X")) {
+            if neg { return None; } // BigInt("-0x1") throws in JS
+            (16, r)
+        } else if let Some(r) = rest.strip_prefix("0o")
+            .or_else(|| rest.strip_prefix("0O")) {
+            if neg { return None; }
+            (8, r)
+        } else if let Some(r) = rest.strip_prefix("0b")
+            .or_else(|| rest.strip_prefix("0B")) {
+            if neg { return None; }
+            (2, r)
+        } else { (10, rest) };
+        if digits.is_empty() { return None; }
+        let mut out = BigInt::zero();
+        for c in digits.chars() {
+            let d = c.to_digit(radix)?;
+            out = out.mul_small(radix).add_small(d);
+        }
+        out.neg = neg && !out.is_zero();
+        Some(out.norm())
+    }
+    fn mul_small(&self, m: u32) -> BigInt {
+        let mut mag = Vec::with_capacity(self.mag.len() + 1);
+        let mut carry: u64 = 0;
+        for &limb in &self.mag {
+            let cur = limb as u64 * m as u64 + carry;
+            mag.push((cur & 0xffff_ffff) as u32);
+            carry = cur >> 32;
+        }
+        if carry > 0 { mag.push(carry as u32); }
+        BigInt { neg: self.neg, mag }.norm()
+    }
+    fn add_small(&self, a: u32) -> BigInt {
+        let mut mag = self.mag.clone();
+        let mut carry = a as u64;
+        let mut i = 0;
+        while carry > 0 {
+            if i >= mag.len() { mag.push(0); }
+            let cur = mag[i] as u64 + carry;
+            mag[i] = (cur & 0xffff_ffff) as u32;
+            carry = cur >> 32;
+            i += 1;
+        }
+        BigInt { neg: self.neg, mag }.norm()
+    }
+    fn cmp_mag(&self, other: &BigInt) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        if self.mag.len() != other.mag.len() {
+            return self.mag.len().cmp(&other.mag.len());
+        }
+        for i in (0..self.mag.len()).rev() {
+            if self.mag[i] != other.mag[i] {
+                return self.mag[i].cmp(&other.mag[i]);
+            }
+        }
+        Equal
+    }
+    pub fn cmp(&self, other: &BigInt) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        match (self.neg, other.neg) {
+            (true, false) => Less,
+            (false, true) => Greater,
+            (false, false) => self.cmp_mag(other),
+            (true, true) => other.cmp_mag(self),
+        }
+    }
+    fn add_mag(&self, other: &BigInt) -> Vec<u32> {
+        let mut mag = Vec::with_capacity(self.mag.len().max(other.mag.len()) + 1);
+        let mut carry: u64 = 0;
+        for i in 0..self.mag.len().max(other.mag.len()) {
+            let cur = *self.mag.get(i).unwrap_or(&0) as u64
+                + *other.mag.get(i).unwrap_or(&0) as u64 + carry;
+            mag.push((cur & 0xffff_ffff) as u32);
+            carry = cur >> 32;
+        }
+        if carry > 0 { mag.push(carry as u32); }
+        mag
+    }
+    /// |self| - |other|, requires |self| >= |other|.
+    fn sub_mag(&self, other: &BigInt) -> Vec<u32> {
+        let mut mag = Vec::with_capacity(self.mag.len());
+        let mut borrow: i64 = 0;
+        for i in 0..self.mag.len() {
+            let cur = self.mag[i] as i64
+                - *other.mag.get(i).unwrap_or(&0) as i64 - borrow;
+            if cur < 0 {
+                mag.push((cur + (1i64 << 32)) as u32);
+                borrow = 1;
+            } else {
+                mag.push(cur as u32);
+                borrow = 0;
+            }
+        }
+        mag
+    }
+    pub fn negated(&self) -> BigInt {
+        BigInt { neg: !self.neg && !self.is_zero(), mag: self.mag.clone() }
+    }
+    pub fn add(&self, other: &BigInt) -> BigInt {
+        use std::cmp::Ordering::*;
+        if self.neg == other.neg {
+            return BigInt { neg: self.neg, mag: self.add_mag(other) }.norm();
+        }
+        match self.cmp_mag(other) {
+            Equal => BigInt::zero(),
+            Greater => BigInt { neg: self.neg, mag: self.sub_mag(other) }.norm(),
+            Less => BigInt { neg: other.neg, mag: other.sub_mag(self) }.norm(),
+        }
+    }
+    pub fn sub(&self, other: &BigInt) -> BigInt {
+        self.add(&other.negated())
+    }
+    pub fn mul(&self, other: &BigInt) -> BigInt {
+        if self.is_zero() || other.is_zero() { return BigInt::zero(); }
+        let mut mag = vec![0u32; self.mag.len() + other.mag.len()];
+        for (i, &a) in self.mag.iter().enumerate() {
+            let mut carry: u64 = 0;
+            for (j, &b) in other.mag.iter().enumerate() {
+                let cur = mag[i + j] as u64 + a as u64 * b as u64 + carry;
+                mag[i + j] = (cur & 0xffff_ffff) as u32;
+                carry = cur >> 32;
+            }
+            let mut k = i + other.mag.len();
+            while carry > 0 {
+                let cur = mag[k] as u64 + carry;
+                mag[k] = (cur & 0xffff_ffff) as u32;
+                carry = cur >> 32;
+                k += 1;
+            }
+        }
+        BigInt { neg: self.neg != other.neg, mag }.norm()
+    }
+    fn shl_bits(&self, bits: usize) -> BigInt {
+        if self.is_zero() { return BigInt::zero(); }
+        let limbs = bits / 32;
+        let rem = bits % 32;
+        let mut mag = vec![0u32; limbs];
+        let mut carry: u32 = 0;
+        for &limb in &self.mag {
+            mag.push((limb << rem) | carry);
+            carry = if rem == 0 { 0 } else { limb >> (32 - rem) };
+        }
+        if carry > 0 { mag.push(carry); }
+        BigInt { neg: self.neg, mag }.norm()
+    }
+    fn shr_bits_mag(&self, bits: usize) -> BigInt {
+        let limbs = bits / 32;
+        if limbs >= self.mag.len() { return BigInt::zero(); }
+        let rem = bits % 32;
+        let mut mag = Vec::with_capacity(self.mag.len() - limbs);
+        for i in limbs..self.mag.len() {
+            let lo = self.mag[i] >> rem;
+            let hi = if rem == 0 || i + 1 >= self.mag.len() { 0 }
+                else { self.mag[i + 1] << (32 - rem) };
+            mag.push(lo | hi);
+        }
+        BigInt { neg: false, mag }.norm()
+    }
+    fn bit_len(&self) -> usize {
+        match self.mag.last() {
+            None => 0,
+            Some(&top) => (self.mag.len() - 1) * 32
+                + (32 - top.leading_zeros() as usize),
+        }
+    }
+    /// Truncating division (JS BigInt / and %): quotient truncates
+    /// toward zero, remainder takes the dividend's sign.
+    /// None on division by zero (caller throws RangeError).
+    pub fn div_rem(&self, other: &BigInt) -> Option<(BigInt, BigInt)> {
+        use std::cmp::Ordering::*;
+        if other.is_zero() { return None; }
+        if self.cmp_mag(other) == Less {
+            return Some((BigInt::zero(), self.clone()));
+        }
+        // binary long division over magnitudes
+        let mut quot = BigInt::zero();
+        let mut rem = BigInt { neg: false, mag: self.mag.clone() };
+        let divisor = BigInt { neg: false, mag: other.mag.clone() };
+        let mut shift = self.bit_len() - other.bit_len();
+        loop {
+            let shifted = divisor.shl_bits(shift);
+            if rem.cmp_mag(&shifted) != Less {
+                rem = BigInt { neg: false, mag: rem.sub_mag(&shifted) }.norm();
+                quot = quot.add(&BigInt::from_u64(1).shl_bits(shift));
+            }
+            if shift == 0 { break; }
+            shift -= 1;
+        }
+        quot.neg = self.neg != other.neg && !quot.is_zero();
+        rem.neg = self.neg && !rem.is_zero();
+        Some((quot.norm(), rem.norm()))
+    }
+    /// None when the exponent is negative (caller throws RangeError).
+    pub fn pow(&self, exp: &BigInt) -> Option<BigInt> {
+        if exp.neg { return None; }
+        let mut result = BigInt::from_i64(1);
+        let mut base = self.clone();
+        let mut e = exp.clone();
+        while !e.is_zero() {
+            if e.mag.first().map(|l| l & 1).unwrap_or(0) == 1 {
+                result = result.mul(&base);
+            }
+            e = e.shr_bits_mag(1);
+            if !e.is_zero() { base = base.mul(&base); }
+        }
+        Some(result)
+    }
+    pub fn shl(&self, bits: &BigInt) -> BigInt {
+        if bits.neg {
+            return self.shr(&bits.negated());
+        }
+        let n = bits.to_usize_saturating();
+        self.shl_bits(n)
+    }
+    pub fn shr(&self, bits: &BigInt) -> BigInt {
+        if bits.neg {
+            return self.shl(&bits.negated());
+        }
+        let n = bits.to_usize_saturating();
+        if !self.neg {
+            return self.shr_bits_mag(n);
+        }
+        // arithmetic shift: floor division by 2^n
+        let mag = BigInt { neg: false, mag: self.mag.clone() };
+        let shifted = mag.shr_bits_mag(n);
+        let back = shifted.shl_bits(n);
+        let exact = back.cmp_mag(&mag) == std::cmp::Ordering::Equal;
+        let out = if exact { shifted } else { shifted.add_small(1) };
+        BigInt { neg: !out.is_zero(), mag: out.mag }.norm()
+    }
+    fn to_usize_saturating(&self) -> usize {
+        if self.mag.len() > 2 { return usize::MAX / 2; }
+        let v = self.mag.first().copied().unwrap_or(0) as u64
+            | (self.mag.get(1).copied().unwrap_or(0) as u64) << 32;
+        v.min((usize::MAX / 2) as u64) as usize
+    }
+    /// Infinite two's-complement bitwise op via a finite width that
+    /// covers both operands plus a sign bit.
+    fn bit_op(&self, other: &BigInt, op: fn(u32, u32) -> u32) -> BigInt {
+        let width = (self.bit_len().max(other.bit_len()) + 2).max(32);
+        let limbs = width.div_ceil(32);
+        let to_twos = |v: &BigInt| -> Vec<u32> {
+            let mut mag = vec![0u32; limbs];
+            mag[..v.mag.len().min(limbs)]
+                .copy_from_slice(&v.mag[..v.mag.len().min(limbs)]);
+            if v.neg {
+                // two's complement: invert and add one
+                for limb in mag.iter_mut() { *limb = !*limb; }
+                let mut carry: u64 = 1;
+                for limb in mag.iter_mut() {
+                    let cur = *limb as u64 + carry;
+                    *limb = (cur & 0xffff_ffff) as u32;
+                    carry = cur >> 32;
+                }
+            }
+            mag
+        };
+        let a = to_twos(self);
+        let b = to_twos(other);
+        let out: Vec<u32> = a.iter().zip(b.iter()).map(|(&x, &y)| op(x, y))
+            .collect();
+        let neg = out.last().map(|l| l & 0x8000_0000 != 0).unwrap_or(false);
+        if !neg {
+            return BigInt { neg: false, mag: out }.norm();
+        }
+        // back to sign-magnitude: invert and add one
+        let mut mag: Vec<u32> = out.iter().map(|l| !l).collect();
+        let mut carry: u64 = 1;
+        for limb in mag.iter_mut() {
+            let cur = *limb as u64 + carry;
+            *limb = (cur & 0xffff_ffff) as u32;
+            carry = cur >> 32;
+        }
+        BigInt { neg: true, mag }.norm()
+    }
+    pub fn bit_and(&self, other: &BigInt) -> BigInt {
+        self.bit_op(other, |a, b| a & b)
+    }
+    pub fn bit_or(&self, other: &BigInt) -> BigInt {
+        self.bit_op(other, |a, b| a | b)
+    }
+    pub fn bit_xor(&self, other: &BigInt) -> BigInt {
+        self.bit_op(other, |a, b| a ^ b)
+    }
+    pub fn bit_not(&self) -> BigInt {
+        // ~x === -x - 1
+        self.negated().sub(&BigInt::from_i64(1))
+    }
+    /// BigInt.asIntN(bits, x) / asUintN: wrap modulo 2^bits.
+    pub fn wrap_bits(&self, bits: usize, signed: bool) -> BigInt {
+        if bits == 0 { return BigInt::zero(); }
+        let mask = BigInt::from_i64(1).shl_bits(bits)
+            .sub(&BigInt::from_i64(1));
+        let wrapped = self.bit_and(&mask);
+        if signed && wrapped.bit_len() == bits {
+            // sign bit set: value - 2^bits
+            return wrapped.sub(&BigInt::from_i64(1).shl_bits(bits));
+        }
+        wrapped
+    }
+    pub fn to_f64(&self) -> f64 {
+        let mut v = 0.0f64;
+        for &limb in self.mag.iter().rev() {
+            v = v * 4294967296.0 + limb as f64;
+        }
+        if self.neg { -v } else { v }
+    }
+    pub fn to_string_radix(&self, radix: u32) -> String {
+        if self.is_zero() { return "0".to_string(); }
+        let mut mag = BigInt { neg: false, mag: self.mag.clone() };
+        let divisor = BigInt::from_u64(radix as u64);
+        let mut digits = Vec::new();
+        while !mag.is_zero() {
+            let (q, r) = mag.div_rem(&divisor).unwrap();
+            let d = r.mag.first().copied().unwrap_or(0);
+            digits.push(char::from_digit(d, radix).unwrap_or('0'));
+            mag = q;
+        }
+        let mut out = String::new();
+        if self.neg { out.push('-'); }
+        out.extend(digits.iter().rev());
+        out
+    }
+    /// Exact comparison against an f64 (JS relational ops between
+    /// BigInt and Number compare mathematically). None when the
+    /// number is NaN.
+    pub fn cmp_f64(&self, n: f64) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering::*;
+        if n.is_nan() { return None; }
+        if n == f64::INFINITY { return Some(Less); }
+        if n == f64::NEG_INFINITY { return Some(Greater); }
+        // integer part of n as BigInt when |n| < 2^63-ish via string
+        // decomposition: n = trunc(n) + frac
+        let trunc = n.trunc();
+        let int_part = if trunc.abs() < 9.223372036854776e18 {
+            BigInt::from_i64(trunc as i64)
+        } else {
+            // large integral double: exact via mantissa shift
+            let bits = trunc.to_bits();
+            let exp = ((bits >> 52) & 0x7ff) as i64 - 1075;
+            let mantissa = (bits & 0xf_ffff_ffff_ffff) | (1u64 << 52);
+            let base = BigInt::from_u64(mantissa);
+            let shifted = if exp >= 0 {
+                base.shl_bits(exp as usize)
+            } else {
+                base.shr_bits_mag((-exp) as usize)
+            };
+            if trunc < 0.0 { shifted.negated() } else { shifted }
+        };
+        match self.cmp(&int_part) {
+            Equal => {
+                let frac = n - trunc;
+                if frac > 0.0 { Some(Less) }
+                else if frac < 0.0 { Some(Greater) }
+                else { Some(Equal) }
+            }
+            other => Some(other),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Value {
     Undefined,
     Null,
     Bool(bool),
     Num(f64),
+    BigInt(BigInt),
     Str(String),
     Array(Arc<Mutex<Vec<Value>>>),
     Object(Arc<Mutex<Vec<(String, Value)>>>),
@@ -85,6 +492,7 @@ impl std::fmt::Debug for Value {
             Value::Null => write!(f, "null"),
             Value::Bool(b) => write!(f, "{}", b),
             Value::Num(n) => write!(f, "{}", fmt_num(*n)),
+            Value::BigInt(b) => write!(f, "{}n", b.to_string_radix(10)),
             Value::Str(s) => write!(f, "{:?}", s),
             Value::Array(a) => write!(f, "[{} items]", a.lock().unwrap().len()),
             Value::Object(_) => write!(f, "{{object}}"),
@@ -428,6 +836,14 @@ thread_local! {
     static THROWN: std::cell::RefCell<Option<Value>> =
         const { std::cell::RefCell::new(None) };
 }
+pub fn error_value(name: &str, message: &str) -> Value {
+    Value::object(vec![
+        ("__error".into(), Value::Bool(true)),
+        ("name".into(), Value::str(name)),
+        ("message".into(), Value::str(message)),
+        ("stack".into(), Value::Str(format!("{}: {}", name, message))),
+    ])
+}
 pub fn throw_value(v: Value) -> ! {
     if std::env::var_os("SLOP_TRACE_THROW").is_some() {
         eprintln!("throw: {} {}", v.type_of(),
@@ -500,6 +916,7 @@ impl Value {
             Value::Undefined | Value::Null => false,
             Value::Bool(b) => *b,
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
+            Value::BigInt(b) => !b.is_zero(),
             Value::Str(s) => !s.is_empty(),
             _ => true,
         }
@@ -507,6 +924,11 @@ impl Value {
     pub fn to_num(&self) -> f64 {
         match self {
             Value::Num(n) => *n,
+            // Number(bigint): exact mathematical value rounded to f64.
+            // Implicit numeric conversion of a BigInt throws in JS
+            // arithmetic; those paths special-case BigInt before
+            // reaching to_num (add/sub/... below).
+            Value::BigInt(b) => b.to_f64(),
             Value::Bool(b) => if *b { 1.0 } else { 0.0 },
             Value::Null => 0.0,
             Value::Str(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
@@ -523,6 +945,7 @@ impl Value {
             Value::Null => "null".into(),
             Value::Bool(b) => b.to_string(),
             Value::Num(n) => fmt_num(*n),
+            Value::BigInt(b) => b.to_string_radix(10),
             Value::Str(s) => s.clone(),
             Value::Array(a) => a.lock().unwrap().clone().iter().map(|v| match v {
                 Value::Undefined | Value::Null => String::new(),
@@ -558,6 +981,7 @@ impl Value {
             }
             Value::Bool(_) => "boolean",
             Value::Num(_) => "number",
+            Value::BigInt(_) => "bigint",
             Value::Str(_) => "string",
             Value::Func(_) | Value::FuncMut(_) => "function",
             Value::Node(_) => "object",
@@ -569,6 +993,7 @@ impl Value {
             (Value::Null, Value::Null) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::BigInt(a), Value::BigInt(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => Arc::ptr_eq(a, b),
             (Value::Object(_), Value::Object(_)) => {
@@ -593,6 +1018,12 @@ impl Value {
             (_, Value::Bool(_)) => self.loose_eq(&Value::Num(other.to_num())),
             (Value::Num(_), Value::Str(_)) | (Value::Str(_), Value::Num(_)) =>
                 self.to_num() == other.to_num(),
+            // BigInt loose equality: mathematical comparison against
+            // Number, parsed comparison against String
+            (Value::BigInt(b), Value::Num(n)) | (Value::Num(n), Value::BigInt(b)) =>
+                b.cmp_f64(*n) == Some(std::cmp::Ordering::Equal),
+            (Value::BigInt(b), Value::Str(s)) | (Value::Str(s), Value::BigInt(b)) =>
+                BigInt::parse(s).map(|p| p == *b).unwrap_or(false),
             _ => false,
         }
     }
@@ -724,6 +1155,29 @@ impl Value {
                 "length" => Value::Num(0.0),
                 _ => Value::Undefined,
             },
+            Value::BigInt(b) => match key {
+                "toString" => {
+                    let b = b.clone();
+                    Value::func(move |args| {
+                        let radix = if args.is_empty()
+                            || matches!(arg(args, 0), Value::Undefined) {
+                            10
+                        } else {
+                            arg(args, 0).to_num() as i64
+                        };
+                        if !(2..=36).contains(&radix) {
+                            return throw_value(error_value("RangeError",
+                                "toString() radix argument must be between 2 and 36"));
+                        }
+                        Value::Str(b.to_string_radix(radix as u32))
+                    })
+                }
+                "valueOf" => {
+                    let b = b.clone();
+                    Value::func(move |_| Value::BigInt(b.clone()))
+                }
+                _ => Value::Undefined,
+            },
             _ => Value::Undefined,
         }
     }
@@ -826,6 +1280,13 @@ impl Value {
             Value::Bool(b) => serde_json::Value::Bool(*b),
             Value::Num(n) => serde_json::Number::from_f64(*n)
                 .map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null),
+            Value::BigInt(b) => {
+                let text = b.to_string_radix(10);
+                text.parse::<i64>().map(|n| serde_json::json!(n))
+                    .or_else(|_| text.parse::<u64>()
+                        .map(|n| serde_json::json!(n)))
+                    .unwrap_or_else(|_| serde_json::Value::String(text))
+            }
             Value::Str(s) => serde_json::Value::String(s.clone()),
             Value::Array(a) => serde_json::Value::Array(
                 a.lock().unwrap().clone().iter().map(|v| v.to_json()).collect()),
@@ -976,36 +1437,193 @@ pub fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Undefined)
 }
 
-pub fn add(a: &Value, b: &Value) -> Value {
-    if matches!(a, Value::Str(_)) || matches!(b, Value::Str(_)) {
-        Value::Str(format!("{}{}", a.to_string_js(), b.to_string_js()))
-    } else {
-        Value::Num(a.to_num() + b.to_num())
+/// JS arithmetic: BigInt operands require BigInt on both sides
+/// (mixing throws TypeError), string concatenation wins for +.
+fn bigint_pair(a: &Value, b: &Value) -> Option<(BigInt, BigInt)> {
+    match (a, b) {
+        (Value::BigInt(x), Value::BigInt(y)) => Some((x.clone(), y.clone())),
+        (Value::BigInt(_), _) | (_, Value::BigInt(_)) => {
+            throw_value(error_value("TypeError",
+                "Cannot mix BigInt and other types, use explicit conversions"))
+        }
+        _ => None,
     }
 }
-pub fn sub(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() - b.to_num()) }
-pub fn mul(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() * b.to_num()) }
-pub fn div(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() / b.to_num()) }
-pub fn rem(a: &Value, b: &Value) -> Value { Value::Num(a.to_num() % b.to_num()) }
-pub fn pow(a: &Value, b: &Value) -> Value { Value::Num(a.to_num().powf(b.to_num())) }
+pub fn add(a: &Value, b: &Value) -> Value {
+    if matches!(a, Value::Str(_)) || matches!(b, Value::Str(_)) {
+        return Value::Str(format!("{}{}", a.to_string_js(), b.to_string_js()));
+    }
+    // object/array + : ToPrimitive then string concat if either is
+    // string-like after conversion; arrays join, objects [object Object]
+    if matches!(a, Value::Array(_) | Value::Object(_))
+        || matches!(b, Value::Array(_) | Value::Object(_)) {
+        return Value::Str(format!("{}{}", a.to_string_js(), b.to_string_js()));
+    }
+    if let Some((x, y)) = bigint_pair(a, b) {
+        return Value::BigInt(x.add(&y));
+    }
+    Value::Num(a.to_num() + b.to_num())
+}
+pub fn sub(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) { return Value::BigInt(x.sub(&y)); }
+    Value::Num(a.to_num() - b.to_num())
+}
+pub fn mul(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) { return Value::BigInt(x.mul(&y)); }
+    Value::Num(a.to_num() * b.to_num())
+}
+pub fn div(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) {
+        return match x.div_rem(&y) {
+            Some((q, _)) => Value::BigInt(q),
+            None => throw_value(error_value("RangeError",
+                "Division by zero")),
+        };
+    }
+    Value::Num(a.to_num() / b.to_num())
+}
+pub fn rem(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) {
+        return match x.div_rem(&y) {
+            Some((_, r)) => Value::BigInt(r),
+            None => throw_value(error_value("RangeError",
+                "Division by zero")),
+        };
+    }
+    Value::Num(a.to_num() % b.to_num())
+}
+pub fn pow(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) {
+        return match x.pow(&y) {
+            Some(v) => Value::BigInt(v),
+            None => throw_value(error_value("RangeError",
+                "Exponent must be positive")),
+        };
+    }
+    Value::Num(a.to_num().powf(b.to_num()))
+}
 fn cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    if let (Value::Str(x), Value::Str(y)) = (a, b) { return Some(x.cmp(y)); }
-    a.to_num().partial_cmp(&b.to_num())
+    // JS abstract relational comparison: string/string is
+    // lexicographic, BigInt compares mathematically against Number
+    // and parsed String, everything else numeric.
+    match (a, b) {
+        (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
+        (Value::BigInt(x), Value::BigInt(y)) => Some(x.cmp(y)),
+        (Value::BigInt(x), Value::Num(n)) => x.cmp_f64(*n),
+        (Value::Num(n), Value::BigInt(y)) =>
+            y.cmp_f64(*n).map(|o| o.reverse()),
+        (Value::BigInt(x), Value::Str(s)) =>
+            BigInt::parse(s).map(|p| x.cmp(&p)),
+        (Value::Str(s), Value::BigInt(y)) =>
+            BigInt::parse(s).map(|p| p.cmp(y)),
+        _ => a.to_num().partial_cmp(&b.to_num()),
+    }
 }
 pub fn lt(a: &Value, b: &Value) -> Value { Value::Bool(cmp(a, b) == Some(std::cmp::Ordering::Less)) }
 pub fn le(a: &Value, b: &Value) -> Value {
-    Value::Bool(matches!(cmp(a, b), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)))
+    Value::Bool(matches!(cmp(a, b),
+        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)))
 }
 pub fn gt(a: &Value, b: &Value) -> Value { Value::Bool(cmp(a, b) == Some(std::cmp::Ordering::Greater)) }
 pub fn ge(a: &Value, b: &Value) -> Value {
-    Value::Bool(matches!(cmp(a, b), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)))
+    Value::Bool(matches!(cmp(a, b),
+        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)))
 }
-pub fn bit_and(a: &Value, b: &Value) -> Value { Value::Num(((a.to_num() as i64) & (b.to_num() as i64)) as f64) }
-pub fn bit_or(a: &Value, b: &Value) -> Value { Value::Num(((a.to_num() as i64) | (b.to_num() as i64)) as f64) }
-pub fn bit_xor(a: &Value, b: &Value) -> Value { Value::Num(((a.to_num() as i64) ^ (b.to_num() as i64)) as f64) }
-pub fn shl(a: &Value, b: &Value) -> Value { Value::Num((((a.to_num() as i64) << ((b.to_num() as u32) & 31))) as f64) }
-pub fn shr(a: &Value, b: &Value) -> Value { Value::Num((((a.to_num() as i64) >> ((b.to_num() as u32) & 31))) as f64) }
-pub fn ushr(a: &Value, b: &Value) -> Value { Value::Num((((a.to_num() as i64 as u32) >> ((b.to_num() as u32) & 31))) as f64) }
+pub fn bit_and(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) { return Value::BigInt(x.bit_and(&y)); }
+    Value::Num(((a.to_num() as i64) & (b.to_num() as i64)) as f64)
+}
+pub fn bit_or(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) { return Value::BigInt(x.bit_or(&y)); }
+    Value::Num(((a.to_num() as i64) | (b.to_num() as i64)) as f64)
+}
+pub fn bit_xor(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) { return Value::BigInt(x.bit_xor(&y)); }
+    Value::Num(((a.to_num() as i64) ^ (b.to_num() as i64)) as f64)
+}
+pub fn shl(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) { return Value::BigInt(x.shl(&y)); }
+    Value::Num((((a.to_num() as i64) << ((b.to_num() as u32) & 31))) as f64)
+}
+pub fn shr(a: &Value, b: &Value) -> Value {
+    if let Some((x, y)) = bigint_pair(a, b) { return Value::BigInt(x.shr(&y)); }
+    Value::Num((((a.to_num() as i64) >> ((b.to_num() as u32) & 31))) as f64)
+}
+pub fn ushr(a: &Value, b: &Value) -> Value {
+    if matches!(a, Value::BigInt(_)) || matches!(b, Value::BigInt(_)) {
+        throw_value(error_value("TypeError",
+            "BigInts have no unsigned right shift, use >> instead"));
+    }
+    Value::Num((((a.to_num() as i64 as u32) >> ((b.to_num() as u32) & 31))) as f64)
+}
+/// Unary - / + / ~ and ++/-- with BigInt semantics: -bigint negates,
+/// +bigint throws, ~bigint is -x-1, ++/-- step by 1n.
+pub fn neg(a: &Value) -> Value {
+    match a {
+        Value::BigInt(b) => Value::BigInt(b.negated()),
+        _ => Value::Num(-a.to_num()),
+    }
+}
+pub fn unary_plus(a: &Value) -> Value {
+    match a {
+        Value::BigInt(_) => throw_value(error_value("TypeError",
+            "Cannot convert a BigInt value to a number")),
+        _ => Value::Num(a.to_num()),
+    }
+}
+pub fn bit_not(a: &Value) -> Value {
+    match a {
+        Value::BigInt(b) => Value::BigInt(b.bit_not()),
+        _ => Value::Num((!(a.to_num() as i64)) as f64),
+    }
+}
+pub fn inc(a: &Value) -> Value {
+    match a {
+        Value::BigInt(b) => Value::BigInt(b.add(&BigInt::from_i64(1))),
+        _ => Value::Num(a.to_num() + 1.0),
+    }
+}
+pub fn dec(a: &Value) -> Value {
+    match a {
+        Value::BigInt(b) => Value::BigInt(b.sub(&BigInt::from_i64(1))),
+        _ => Value::Num(a.to_num() - 1.0),
+    }
+}
+/// BigInt(value) conversion: integer number, numeric string, boolean;
+/// non-integer number throws RangeError, other types TypeError.
+pub fn to_bigint(v: &Value) -> Value {
+    match v {
+        Value::BigInt(b) => Value::BigInt(b.clone()),
+        Value::Bool(b) => Value::BigInt(BigInt::from_i64(*b as i64)),
+        Value::Num(n) => {
+            if n.fract() != 0.0 || !n.is_finite() {
+                throw_value(error_value("RangeError",
+                    "The number cannot be converted to a BigInt because it is not an integer"));
+            }
+            match BigInt::parse(&format!("{:.0}", n)) {
+                Some(b) => Value::BigInt(b),
+                None => throw_value(error_value("RangeError",
+                    "The number cannot be converted to a BigInt")),
+            }
+        }
+        Value::Str(s) => match BigInt::parse(s) {
+            Some(b) => Value::BigInt(b),
+            None => throw_value(error_value("SyntaxError",
+                &format!("Cannot convert {} to a BigInt", s))),
+        },
+        _ => throw_value(error_value("TypeError",
+            &format!("Cannot convert {} to a BigInt", v.type_of()))),
+    }
+}
+pub fn bigint_literal(text: &str) -> Value {
+    // Literal text from the frontend: decimal or 0x/0o/0b digits,
+    // possibly with numeric separators.
+    let cleaned: String = text.chars().filter(|c| *c != '_').collect();
+    match BigInt::parse(&cleaned) {
+        Some(b) => Value::BigInt(b),
+        None => Value::BigInt(BigInt::zero()),
+    }
+}
 
 pub fn call_value(f: &Value, args: &[Value]) -> Value { f.call(args) }
 pub fn construct(f: &Value, args: &[Value]) -> Value {
@@ -1448,6 +2066,12 @@ pub fn hook(name: &str, args: &[Value]) -> Value {
 fn cb(args: &[Value], i: usize) -> Value { arg(args, i) }
 
 pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
+    if matches!(obj, Value::BigInt(_)) {
+        let m = obj.get(name);
+        if m.is_callable() { return m.call(args); }
+        return throw_value(error_value("TypeError",
+            &format!("{}.{} is not a function", obj.to_string_js(), name)));
+    }
     if let Some(v) = host_object_method(obj, name, args) { return v; }
     if let Value::Host(n) = obj {
         return host_dispatch(&format!("{}.{}", n, name), args);
@@ -3236,6 +3860,9 @@ pub fn json_stringify(v: &Value) -> String {
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
+        // internal serialization only; the JSON.stringify global
+        // throws on BigInt before reaching here
+        Value::BigInt(b) => b.to_string_radix(10),
         Value::Promise(_) | Value::Node(_) => "{}".into(),
         Value::Host(_) => "undefined".into(),
     }
@@ -3407,7 +4034,7 @@ fn global_call(name: &str, args: &[Value]) -> Value {
         "Date" => Value::Str(iso_from_ms(now_ms())),
         "Symbol" => Value::object(vec![
             ("__symbol".into(), Value::Str(arg(args, 0).to_string_js()))]),
-        "BigInt" => Value::Num(arg(args, 0).to_num()),
+        "BigInt" => to_bigint(&arg(args, 0)),
         _ => panic!("slop rt: {} is not callable", name),
     }
 }
@@ -3436,7 +4063,24 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("Math", "sign") => f(|a| Value::Num(arg(a, 0).to_num().signum())),
         ("Math", "log") => f(|a| Value::Num(arg(a, 0).to_num().ln())),
         ("Math", "exp") => f(|a| Value::Num(arg(a, 0).to_num().exp())),
-        ("JSON", "stringify") => f(|a| Value::Str(json_stringify(&arg(a, 0)))),
+        ("JSON", "stringify") => f(|a| {
+            fn has_bigint(v: &Value, depth: usize) -> bool {
+                if depth > 64 { return false; }
+                match v {
+                    Value::BigInt(_) => true,
+                    Value::Array(items) => items.lock().unwrap().iter()
+                        .any(|x| has_bigint(x, depth + 1)),
+                    Value::Object(o) => o.lock().unwrap().iter()
+                        .any(|(_, x)| has_bigint(x, depth + 1)),
+                    _ => false,
+                }
+            }
+            if has_bigint(&arg(a, 0), 0) {
+                return throw_value(error_value("TypeError",
+                    "Do not know how to serialize a BigInt"));
+            }
+            Value::Str(json_stringify(&arg(a, 0)))
+        }),
         ("JSON", "parse") => f(|a| json_parse(&arg(a, 0).to_string_js())),
         ("Object", "keys") => f(|a| Value::array(
             arg(a, 0).keys().into_iter().map(Value::Str).collect())),
@@ -3489,6 +4133,30 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("Number", "isFinite") => f(|a| Value::Bool(arg(a, 0).to_num().is_finite())),
         ("Number", "parseInt") => f(|a| parse_int(&arg(a, 0).to_string_js())),
         ("Number", "parseFloat") => f(|a| parse_float(&arg(a, 0).to_string_js())),
+        ("BigInt", "asIntN") => f(|a| {
+            let bits = arg(a, 0).to_num();
+            if bits < 0.0 || !bits.is_finite() {
+                return throw_value(error_value("RangeError",
+                    "bits must be a non-negative integer"));
+            }
+            match to_bigint(&arg(a, 1)) {
+                Value::BigInt(b) =>
+                    Value::BigInt(b.wrap_bits(bits as usize, true)),
+                other => other,
+            }
+        }),
+        ("BigInt", "asUintN") => f(|a| {
+            let bits = arg(a, 0).to_num();
+            if bits < 0.0 || !bits.is_finite() {
+                return throw_value(error_value("RangeError",
+                    "bits must be a non-negative integer"));
+            }
+            match to_bigint(&arg(a, 1)) {
+                Value::BigInt(b) =>
+                    Value::BigInt(b.wrap_bits(bits as usize, false)),
+                other => other,
+            }
+        }),
         ("Number", "MAX_SAFE_INTEGER") => Some(Value::Num(9007199254740991.0)),
         ("Number", "MIN_SAFE_INTEGER") => Some(Value::Num(-9007199254740991.0)),
         ("Promise", "resolve") => f(|a| match arg(a, 0) {
@@ -4193,6 +4861,24 @@ pub fn __rt_le(a: &Value, b: &Value) -> Value { le(a, b) }
 pub fn __rt_gt(a: &Value, b: &Value) -> Value { gt(a, b) }
 pub fn __rt_ge(a: &Value, b: &Value) -> Value { ge(a, b) }
 pub fn __rt_typeof(a: &Value) -> Value { Value::s(a.type_of()) }
+pub fn __rt_bigint(text: &str) -> Value { bigint_literal(text) }
+pub fn __rt_neg(a: &Value) -> Value { neg(a) }
+pub fn __rt_unary_plus(a: &Value) -> Value { unary_plus(a) }
+pub fn __rt_bit_not(a: &Value) -> Value { bit_not(a) }
+pub fn __rt_inc(a: &Value) -> Value { inc(a) }
+pub fn __rt_dec(a: &Value) -> Value { dec(a) }
+pub fn __rt_bit_and(a: &Value, b: &Value) -> Value { bit_and(a, b) }
+pub fn __rt_bit_or(a: &Value, b: &Value) -> Value { bit_or(a, b) }
+pub fn __rt_bit_xor(a: &Value, b: &Value) -> Value { bit_xor(a, b) }
+pub fn __rt_shl(a: &Value, b: &Value) -> Value { shl(a, b) }
+pub fn __rt_shr(a: &Value, b: &Value) -> Value { shr(a, b) }
+pub fn __rt_ushr(a: &Value, b: &Value) -> Value { ushr(a, b) }
+pub fn __rt_strict_eq(a: &Value, b: &Value) -> Value {
+    Value::Bool(a.strict_eq(b))
+}
+pub fn __rt_loose_eq(a: &Value, b: &Value) -> Value {
+    Value::Bool(a.loose_eq(b))
+}
 pub fn __rt_method(recv: &Value, name: &str, args: &[Value]) -> Value {
     match recv {
         Value::Host(h) => host_dispatch(&format!("{}.{}", h, name), args),
@@ -6135,9 +6821,20 @@ fn zod_parse(spec: &Value, input: &Value, path: Vec<String>)
                 type_err("boolean".into(), &mut issues);
             }
         }
-        "bigint" => if !matches!(input, Value::Num(_)) {
-            type_err("bigint".into(), &mut issues);
-        },
+        "bigint" => {
+            if coerce {
+                match std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| to_bigint(input))) {
+                    Ok(v) => data = v,
+                    Err(_) => {
+                        let _ = take_thrown();
+                        type_err("bigint".into(), &mut issues);
+                    }
+                }
+            } else if !matches!(input, Value::BigInt(_)) {
+                type_err("bigint".into(), &mut issues);
+            }
+        }
         "date" => {
             if coerce && matches!(input, Value::Str(_) | Value::Num(_)) {
                 data = Value::object(vec![("__date_ms".into(),
@@ -7600,7 +8297,7 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
             ("__date_ms".into(), Value::Num(now_ms()))]),
         "Symbol" => return Value::Str(format!("Symbol({})",
             hstr(&harg(args, 0)))),
-        "BigInt" => return Value::Num(harg(args, 0).to_num()),
+        "BigInt" => return to_bigint(&harg(args, 0)),
         _ => {}
     }
     if let Some((global, key)) = n.split_once('.') {

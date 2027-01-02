@@ -459,9 +459,14 @@ function zodConstructor(name: string, s: Suffix, e: Expr, st: ZodState): ZodResu
     case "string": return ok({ type: "string" });
     case "number": case "coerce.number": return ok({ type: "number" });
     case "boolean": case "coerce.boolean": return ok({ type: "boolean" });
-    case "bigint": case "coerce.bigint":
-      loss(st, "T1", "zod/bigint", e, s.at, "bigint has no JSON type; emitted as integer");
-      return ok({ type: "integer" }, false);
+    case "bigint":
+      // JSON has no bigint type; the exact extension keyword is
+      // evaluated by validateSchema (typeof value === "bigint"),
+      // same precedent as x-slop-transform. The runtime Zod parse
+      // checks the real BigInt value variant.
+      return ok({ "x-slop-type": "bigint" });
+    case "coerce.bigint":
+      return ok({ "x-slop-type": "bigint", "x-slop-coerce": true });
     case "date": case "coerce.date":
       loss(st, "T1", "zod/date", e, s.at, "Date input emitted as date-time string");
       return ok({ type: "string", format: "date-time" }, false);
@@ -3050,6 +3055,12 @@ export function validateSchema(schema: JsonSchema, value: unknown,
   }
   if (Array.isArray(schema.enum) && !schema.enum.includes(v as never))
     fail(`not one of ${JSON.stringify(schema.enum)}`);
+  if (schema["x-slop-type"] === "bigint") {
+    if (schema["x-slop-coerce"] === true && typeof v !== "bigint") {
+      try { v = BigInt(v as never); }
+      catch { fail("cannot coerce to bigint"); }
+    } else if (typeof v !== "bigint") fail("expected bigint");
+  }
   const type = schema.type as string | undefined;
   if (type === "string" && typeof v !== "string") fail("expected string");
   if (type === "number" && typeof v !== "number") fail("expected number");
