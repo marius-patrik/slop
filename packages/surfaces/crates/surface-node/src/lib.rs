@@ -22,7 +22,8 @@ pub use resolve::{
     eval_css_length, resolve_css_vars, GridTrackSpec, TrackBound,
     resolve_light_dark, resolve_style, resolve_tree_counts, resolved_tree,
     split_top, split_ws_top, compound_apply, compound_tree,
-    compound_drag, compound_expired, resolve_placement,
+    compound_drag, compound_expired, embed_content, embed_text,
+    resolve_placement,
     slider_value_at, CssVal,
     NodeState, ResolvedStyle, SurfaceEnv,
 };

@@ -14,8 +14,8 @@ use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 use ratatui::Frame;
 use surface_node::{
-    animated_tree, resolved_tree, Color, DispatchEvent, Kind, Length, Loss,
-    Node, NodeState, SurfaceEnv,
+    animated_tree, embed_content, embed_text, resolved_tree, Color,
+    DispatchEvent, Kind, Length, Loss, Node, NodeState, SurfaceEnv,
 };
 
 pub use ratatui::layout::Rect as TuiRect;
@@ -691,10 +691,14 @@ fn leaf_text(n: &Node) -> String {
         }
         Kind::Icon => format!("<{}>", n.attr_str("name").unwrap_or("icon")),
         Kind::Image => format!("[image: {}]", n.attr_str("alt").unwrap_or("")),
-        Kind::Embed => format!(
-            "[embed: {} — not renderable in TUI, named loss]",
-            n.embed_kind()
-        ),
+        Kind::Embed => match embed_text(n) {
+            // Real content lines (monaco value, tiptap doc, xterm
+            // buffer, xyflow nodes/edges) render as text.
+            Some(lines) => lines.join("\n"),
+            None => format!(
+                "[embed: {} — not renderable in TUI, named loss]",
+                n.embed_kind()),
+        },
         Kind::Custom => format!("[custom: {}]", n.attr_str("name").unwrap_or("")),
         _ => n.text.clone().unwrap_or_default(),
     }
@@ -937,9 +941,15 @@ fn collect_losses(n: &Node, out: &mut Vec<Loss>) {
             "line-height quantised to cell rows".into()));
     }
     match n.kind {
-        Kind::Embed => out.push(Loss::new("tui", "embed", n, format!(
-            "embed '{}' rendered as named placeholder; content not available in TUI",
-            n.embed_kind()))),
+        Kind::Embed => out.push(Loss::new("tui", "embed", n,
+            if embed_content(n).is_some() {
+                format!("embed '{}' content rendered as text; editor \
+                    interaction chrome not available in TUI",
+                    n.embed_kind())
+            } else {
+                format!("embed '{}' rendered as named placeholder; \
+                    no content props carried", n.embed_kind())
+            })),
         Kind::Image => out.push(Loss::new("tui", "image", n,
             "image rendered as alt-text placeholder".into())),
         Kind::Grid => out.push(Loss::new("tui", "layout/grid", n,

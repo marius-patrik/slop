@@ -3185,20 +3185,50 @@ fn validate_field(f: &FormField) -> Option<&'static str> {
     None
 }
 
-/// HTML pattern attribute (implicitly anchored). Supports the
-/// character-class/quantifier subset form patterns use in practice:
-/// literals, `.`, classes `[...]` with ranges/negation, escapes
-/// \d\w\s, quantifiers * + ? {n} {n,} {n,m}, groups/alternation are
-/// matched by a small backtracking engine over the pattern AST.
+/// HTML pattern attribute (implicitly anchored): literals, `.`,
+/// classes with ranges/negation, escapes \d\w\s, quantifiers
+/// * + ? {n} {n,} {n,m}, groups and alternation, matched by a
+/// small backtracking engine over the pattern AST.
 fn pattern_matches(pattern: &str, value: &str) -> bool {
     #[derive(Clone)]
-    enum Atom { Char(char), Any, Class(Vec<(char, char)>, bool),
-                Digit, Word, Space }
-    fn parse(p: &[char], i: &mut usize) -> Option<Vec<(Atom, usize, usize)>> {
+    enum Atom {
+        Char(char), Any, Class(Vec<(char, char)>, bool),
+        Digit, Word, Space, Group(Vec<Vec<(Atom, usize, usize)>>),
+    }
+    fn parse_alt(p: &[char], i: &mut usize)
+        -> Option<Vec<Vec<(Atom, usize, usize)>>> {
+        let mut alts = vec![parse_seq(p, i)?];
+        while p.get(*i) == Some(&'|') {
+            *i += 1;
+            alts.push(parse_seq(p, i)?);
+        }
+        Some(alts)
+    }
+    fn parse_seq(p: &[char], i: &mut usize)
+        -> Option<Vec<(Atom, usize, usize)>> {
         let mut out = Vec::new();
-        while *i < p.len() {
+        while *i < p.len() && p[*i] != '|' && p[*i] != ')' {
             let atom = match p[*i] {
                 '.' => { *i += 1; Atom::Any }
+                '^' | '$' => { *i += 1; continue; }
+                '(' => {
+                    *i += 1;
+                    // Non-capturing / lookahead prefixes: (?: (?= (?!
+                    // Lookahead is approximated as a plain group;
+                    // form patterns using it for password rules
+                    // still validate the consuming part.
+                    if p.get(*i) == Some(&'?') {
+                        *i += 1;
+                        if matches!(p.get(*i), Some(':') | Some('=')
+                            | Some('!')) {
+                            *i += 1;
+                        }
+                    }
+                    let alts = parse_alt(p, i)?;
+                    if p.get(*i) != Some(&')') { return None; }
+                    *i += 1;
+                    Atom::Group(alts)
+                }
                 '\\' => {
                     *i += 1;
                     let c = *p.get(*i)?; *i += 1;
@@ -3213,7 +3243,12 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
                     if neg { *i += 1; }
                     let mut ranges = Vec::new();
                     while *i < p.len() && p[*i] != ']' {
-                        let lo = p[*i]; *i += 1;
+                        let lo = if p[*i] == '\\' {
+                            *i += 1;
+                            let c = *p.get(*i)?; *i += 1; c
+                        } else {
+                            let c = p[*i]; *i += 1; c
+                        };
                         if p.get(*i) == Some(&'-')
                             && p.get(*i + 1).is_some_and(|c| *c != ']') {
                             *i += 1;
@@ -3226,7 +3261,6 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
                     *i += 1;
                     Atom::Class(ranges, neg)
                 }
-                '(' | ')' | '|' => return None, // groups: named below
                 c => { *i += 1; Atom::Char(c) }
             };
             let (mut lo, mut hi) = (1usize, 1usize);
@@ -3255,15 +3289,21 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
         }
         Some(out)
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let mut i = 0;
-    let Some(atoms) = parse(&p, &mut i) else {
-        // Unsupported pattern syntax (groups/alternation): treat as
-        // matching rather than falsely invalidating the field; the
-        // form loss remainder names this in component.ts.
-        return true;
-    };
-    let v: Vec<char> = value.chars().collect();
+    fn atom_ends(a: &Atom, v: &[char], pos: usize,
+                 out: &mut Vec<usize>) {
+        match a {
+            Atom::Group(alts) => {
+                for alt in alts {
+                    seq_ends(alt, v, pos, out);
+                }
+            }
+            _ => {
+                if pos < v.len() && atom_ok(a, v[pos]) {
+                    out.push(pos + 1);
+                }
+            }
+        }
+    }
     fn atom_ok(a: &Atom, c: char) -> bool {
         match a {
             Atom::Char(x) => *x == c,
@@ -3274,26 +3314,51 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
             Atom::Class(ranges, neg) => {
                 ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi) != *neg
             }
+            Atom::Group(_) => false,
         }
     }
-    fn run(atoms: &[(Atom, usize, usize)], v: &[char]) -> bool {
-        if atoms.is_empty() { return v.is_empty(); }
+    fn seq_ends(atoms: &[(Atom, usize, usize)], v: &[char],
+                pos: usize, out: &mut Vec<usize>) {
+        if atoms.is_empty() {
+            out.push(pos);
+            return;
+        }
         let (atom, lo, hi) = &atoms[0];
-        let mut count = 0;
-        while count < *hi && count < v.len()
-            && atom_ok(atom, v[count]) {
-            count += 1;
-        }
-        let mut take = count;
+        // Positions reachable after k repetitions, k in [lo, hi].
+        let mut frontier = vec![pos];
+        let mut k = 0;
         loop {
-            if take >= *lo && run(&atoms[1..], &v[take..]) {
-                return true;
+            if k >= *lo {
+                for &p in &frontier {
+                    seq_ends(&atoms[1..], v, p, out);
+                }
             }
-            if take == 0 { return false; }
-            take -= 1;
+            if k >= *hi || frontier.is_empty() { break; }
+            let mut next = Vec::new();
+            for &p in &frontier {
+                atom_ends(atom, v, p, &mut next);
+            }
+            next.sort_unstable();
+            next.dedup();
+            // Zero-width repetition cannot progress; stop expanding.
+            if next == frontier { break; }
+            frontier = next;
+            k += 1;
+            if k > v.len() + 1 { break; }
         }
     }
-    run(&atoms, &v)
+    let p: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let Some(alts) = parse_alt(&p, &mut i) else {
+        return true; // unparseable pattern: do not falsely invalidate
+    };
+    if i != p.len() { return true; }
+    let v: Vec<char> = value.chars().collect();
+    let mut ends = Vec::new();
+    for alt in &alts {
+        seq_ends(alt, &v, 0, &mut ends);
+    }
+    ends.contains(&v.len())
 }
 
 /// Apply a compound dispatch id; returns handler ids + payloads the
@@ -4790,6 +4855,15 @@ mod compound_tests {
             && v["email"] == serde_json::json!("a@b.co")));
     }
     #[test]
+    fn pattern_groups_alternation_quantifiers() {
+        assert!(pattern_matches("(ab|cd)+", "abcdab"));
+        assert!(!pattern_matches("(ab|cd)+", "abx"));
+        assert!(pattern_matches("[A-Z][a-z]{2,}", "Hello"));
+        assert!(!pattern_matches("[A-Z][a-z]{2,}", "Hi"));
+        assert!(pattern_matches("\\d{3}-\\d{4}", "555-1234"));
+        assert!(!pattern_matches("\\d{3}-\\d{4}", "55-1234"));
+    }
+    #[test]
     fn panel_height_animation_spec() {
         let pkg = "@t6/collapsible";
         let mut root = node(pkg, "Root", Kind::Fragment);
@@ -4830,5 +4904,395 @@ mod compound_tests {
             serde_json::json!(true));
         assert_eq!(tree2.children[1].attrs["tab_index"],
             serde_json::json!(0));
+    }
+}
+
+/// Embed surface content: the real content an Embed node carries in
+/// its props (monaco value, tiptap doc, xterm buffer, xyflow
+/// nodes/edges), expanded to a plain node tree both surfaces render
+/// instead of a placeholder badge. None = no content props carried;
+/// the surface placeholder + named loss stays. Editor interaction
+/// chrome (cursor, selection, syntax services, canvas pan/zoom
+/// gestures) is the remaining surface obligation, named in the
+/// conversion loss; content rendering is not.
+pub fn embed_content(n: &Node) -> Option<Node> {
+    if n.kind != crate::Kind::Embed {
+        return None;
+    }
+    let kind = n.embed_kind().to_string();
+    let member = n.attr_str("member").unwrap_or("").to_string();
+    let mut root = Node::new(crate::Kind::Box);
+    root.key = n.key.clone();
+    root.style = n.style.clone();
+    root.attrs = n.attrs.clone();
+    root.handlers = n.handlers.clone();
+    root.attrs.insert("data-embed-content".into(),
+        serde_json::json!(kind));
+    let lines_box = |lines: &[String]| -> Vec<Node> {
+        lines.iter().map(|l| Node::text(l.clone())).collect()
+    };
+    let text_lines = |v: &serde_json::Value| -> Option<Vec<String>> {
+        v.as_str().map(|s| s.lines().map(String::from).collect())
+    };
+    match (kind.as_str(), member.as_str()) {
+        (_, "Background") => {
+            root.attrs.insert("data-embed-background".into(),
+                serde_json::json!({
+                    "variant": n.attr_str("variant").unwrap_or("dots"),
+                    "gap": n.attrs.get("gap").cloned()
+                        .unwrap_or(serde_json::json!(20)),
+                    "color": n.attr_str("color"),
+                }));
+            Some(root)
+        }
+        (_, "Controls") => {
+            root.kind = crate::Kind::Row;
+            for (label, event) in [("zoom-in", "zoomin"),
+                ("zoom-out", "zoomout"), ("fit-view", "fitview"),
+                ("lock", "interactivechange")] {
+                let mut b = Node::new(crate::Kind::Button);
+                b.attrs.insert("aria-label".into(),
+                    serde_json::json!(label));
+                b.children.push(Node::text(label));
+                if let Some(h) = n.handlers.iter()
+                    .find(|h| h.event == event) {
+                    b.handlers.push(crate::Handler {
+                        event: "press".into(), name: h.name.clone(),
+                    });
+                }
+                root.children.push(b);
+            }
+            Some(root)
+        }
+        (_, "MiniMap") => {
+            let nodes = n.attrs.get("nodes")
+                .and_then(|v| v.as_array()).cloned()
+                .unwrap_or_default();
+            root.attrs.insert("data-minimap".into(),
+                serde_json::json!({ "nodes": nodes.len() }));
+            for nd in &nodes {
+                let mut b = Node::new(crate::Kind::Box);
+                if let Some(pos) = nd.get("position") {
+                    b.style.extra.insert("left".into(), format!("{}px",
+                        pos.get("x").and_then(|v| v.as_f64())
+                            .unwrap_or(0.0)));
+                    b.style.extra.insert("top".into(), format!("{}px",
+                        pos.get("y").and_then(|v| v.as_f64())
+                            .unwrap_or(0.0)));
+                }
+                root.children.push(b);
+            }
+            Some(root)
+        }
+        (_, "Panel") | (_, "NodeToolbar") | (_, "BubbleMenu")
+        | (_, "FloatingMenu") => {
+            root.children = n.children.clone();
+            Some(root)
+        }
+        (_, "Handle") => {
+            root.attrs.insert("data-handle".into(), serde_json::json!({
+                "position": n.attr_str("position").unwrap_or("bottom"),
+                "type": n.attr_str("type").unwrap_or("source"),
+                "id": n.attr_str("id"),
+            }));
+            Some(root)
+        }
+        (_, "NodeResizer") | (_, "NodeResizeControl") => {
+            root.attrs.insert("data-resizer".into(), serde_json::json!({
+                "minWidth": n.attrs.get("minWidth").cloned(),
+                "minHeight": n.attrs.get("minHeight").cloned(),
+                "keepAspectRatio": n.attrs.get("keepAspectRatio")
+                    .cloned().unwrap_or(serde_json::json!(false)),
+            }));
+            root.children = n.children.clone();
+            Some(root)
+        }
+        ("xyflow", _) => {
+            let nodes = n.attrs.get("nodes")
+                .and_then(|v| v.as_array()).cloned();
+            let edges = n.attrs.get("edges")
+                .and_then(|v| v.as_array()).cloned();
+            if nodes.is_none() && edges.is_none()
+                && n.children.is_empty() {
+                return None;
+            }
+            if let Some(nodes) = nodes {
+                for nd in &nodes {
+                    let mut b = Node::new(crate::Kind::Box);
+                    if let Some(id) = nd.get("id") {
+                        b.attrs.insert("data-node-id".into(), id.clone());
+                    }
+                    if let Some(pos) = nd.get("position") {
+                        b.style.position = Some("absolute".into());
+                        b.style.extra.insert("left".into(),
+                            format!("{}px", pos.get("x")
+                                .and_then(|v| v.as_f64()).unwrap_or(0.0)));
+                        b.style.extra.insert("top".into(),
+                            format!("{}px", pos.get("y")
+                                .and_then(|v| v.as_f64()).unwrap_or(0.0)));
+                    }
+                    let label = nd.get("data")
+                        .and_then(|d| d.get("label"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| nd.get("id")
+                            .and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    b.children.push(Node::text(label));
+                    root.children.push(b);
+                }
+            }
+            if let Some(edges) = edges {
+                for e in &edges {
+                    let src = e.get("source").and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let dst = e.get("target").and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let label = e.get("label")
+                        .and_then(|v| v.as_str()).unwrap_or("");
+                    root.children.push(Node::text(if label.is_empty() {
+                        format!("{} -> {}", src, dst)
+                    } else {
+                        format!("{} -> {} ({})", src, dst, label)
+                    }));
+                }
+            }
+            root.children.extend(n.children.clone());
+            Some(root)
+        }
+        ("monaco", _) => {
+            root.attrs.insert("data-language".into(),
+                serde_json::json!(n.attr_str("language")
+                    .or_else(|| n.attr_str("defaultLanguage"))
+                    .unwrap_or("plaintext")));
+            root.attrs.insert("data-editable".into(),
+                serde_json::json!(!n.attrs.get("readOnly")
+                    .and_then(|v| v.as_bool()).unwrap_or(false)));
+            if member == "DiffEditor" {
+                root.kind = crate::Kind::Row;
+                for side in ["original", "modified"] {
+                    let mut col = Node::new(crate::Kind::Col);
+                    col.attrs.insert("data-diff-side".into(),
+                        serde_json::json!(side));
+                    if let Some(lines) = n.attrs.get(side)
+                        .and_then(text_lines) {
+                        col.children = lines_box(&lines);
+                    }
+                    root.children.push(col);
+                }
+                return Some(root);
+            }
+            let value = n.attrs.get("value")
+                .or_else(|| n.attrs.get("defaultValue"))
+                .and_then(text_lines)?;
+            root.kind = crate::Kind::Col;
+            root.children = lines_box(&value);
+            Some(root)
+        }
+        ("tiptap", _) => {
+            let content = n.attrs.get("content").cloned()
+                .or_else(|| n.attrs.get("editor")
+                    .and_then(|e| e.get("content").cloned()))
+                .or_else(|| n.attrs.get("editor")
+                    .and_then(|e| e.get("doc").cloned()));
+            let lines = match &content {
+                Some(serde_json::Value::String(html)) =>
+                    Some(html_lines(html)),
+                Some(doc @ serde_json::Value::Object(_)) =>
+                    Some(doc_lines(doc)),
+                _ => None,
+            };
+            match lines {
+                Some(lines) => {
+                    root.kind = crate::Kind::Col;
+                    root.attrs.insert("data-editable".into(),
+                        serde_json::json!(n.attrs.get("editable")
+                            .and_then(|v| v.as_bool()).unwrap_or(true)));
+                    root.children = lines_box(&lines);
+                    Some(root)
+                }
+                None if !n.children.is_empty() => {
+                    root.children = n.children.clone();
+                    Some(root)
+                }
+                None => None,
+            }
+        }
+        ("xterm", _) => {
+            let buffer = n.attrs.get("buffer")
+                .or_else(|| n.attrs.get("text"))
+                .or_else(|| n.attrs.get("value"))
+                .and_then(text_lines)?;
+            root.kind = crate::Kind::Col;
+            root.attrs.insert("data-editable".into(),
+                serde_json::json!(true));
+            root.children = lines_box(&buffer);
+            Some(root)
+        }
+        _ => None,
+    }
+}
+
+/// Plain-text lines of an embed's content, for text surfaces.
+pub fn embed_text(n: &Node) -> Option<Vec<String>> {
+    let content = embed_content(n)?;
+    fn collect(n: &Node, out: &mut Vec<String>) {
+        if let Some(t) = &n.text {
+            out.push(t.clone());
+        }
+        for c in &n.children {
+            collect(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    collect(&content, &mut out);
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn html_lines(html: &str) -> Vec<String> {
+    let mut s = html.to_string();
+    for tag in ["</p>", "</div>", "</li>", "</h1>", "</h2>", "</h3>",
+                "</h4>", "</h5>", "</h6>", "</blockquote>", "</pre>",
+                "<br>", "<br/>", "<br />"] {
+        s = s.replace(tag, "\n");
+    }
+    s = s.replace("<li>", "- ");
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.replace("&amp;", "&").replace("&lt;", "<")
+        .replace("&gt;", ">").replace("&quot;", "\"")
+        .replace("&#39;", "'").replace("&nbsp;", " ");
+    out.lines().map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty()).collect()
+}
+
+fn doc_lines(doc: &serde_json::Value) -> Vec<String> {
+    fn text_of(n: &serde_json::Value) -> String {
+        let mut s = n.get("text").and_then(|v| v.as_str())
+            .unwrap_or("").to_string();
+        if let Some(content) = n.get("content")
+            .and_then(|v| v.as_array()) {
+            for c in content {
+                s.push_str(&text_of(c));
+            }
+        }
+        s
+    }
+    fn walk(n: &serde_json::Value, out: &mut Vec<String>) {
+        let ty = n.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ty {
+            "heading" => {
+                let level = n.get("attrs")
+                    .and_then(|a| a.get("level"))
+                    .and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                out.push(format!("{} {}",
+                    "#".repeat(level.clamp(1, 6)), text_of(n)));
+            }
+            "paragraph" | "codeBlock" | "blockquote" => {
+                let t = text_of(n);
+                if !t.is_empty() { out.push(t); }
+            }
+            "listItem" => {
+                let t = text_of(n);
+                if !t.is_empty() { out.push(format!("- {}", t)); }
+            }
+            "hardBreak" => out.push(String::new()),
+            _ => {
+                if let Some(content) = n.get("content")
+                    .and_then(|v| v.as_array()) {
+                    for c in content {
+                        walk(c, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(doc, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod embed_tests {
+    use super::*;
+    use crate::Kind;
+    fn embed(kind: &str, member: &str) -> Node {
+        let mut n = Node::new(Kind::Embed);
+        n.attrs.insert("embed".into(), serde_json::json!(kind));
+        n.attrs.insert("member".into(), serde_json::json!(member));
+        n
+    }
+    #[test]
+    fn monaco_value_lines_and_language() {
+        let mut n = embed("monaco", "default");
+        n.attrs.insert("value".into(),
+            serde_json::json!("fn main() {\n  hi();\n}"));
+        n.attrs.insert("language".into(), serde_json::json!("rust"));
+        let content = embed_content(&n).expect("content");
+        assert_eq!(content.attrs["data-language"],
+            serde_json::json!("rust"));
+        assert_eq!(content.children.len(), 3);
+        assert_eq!(content.children[1].text.as_deref(), Some("  hi();"));
+        assert_eq!(embed_text(&n).unwrap()[0], "fn main() {");
+    }
+    #[test]
+    fn tiptap_doc_and_html() {
+        let mut n = embed("tiptap", "EditorContent");
+        n.attrs.insert("content".into(), serde_json::json!({
+            "type": "doc", "content": [
+                { "type": "heading", "attrs": { "level": 2 },
+                  "content": [{ "type": "text", "text": "Title" }] },
+                { "type": "paragraph",
+                  "content": [{ "type": "text", "text": "Body" }] },
+                { "type": "bulletList", "content": [
+                    { "type": "listItem", "content": [
+                        { "type": "paragraph", "content": [
+                            { "type": "text", "text": "one" }] }] }] },
+            ] }));
+        assert_eq!(embed_text(&n).unwrap(),
+            vec!["## Title", "Body", "- one"]);
+        let mut h = embed("tiptap", "EditorContent");
+        h.attrs.insert("content".into(),
+            serde_json::json!("<p>a &amp; b</p><ul><li>x</li></ul>"));
+        assert_eq!(embed_text(&h).unwrap(), vec!["a & b", "- x"]);
+    }
+    #[test]
+    fn xyflow_nodes_edges_and_controls() {
+        let mut n = embed("xyflow", "ReactFlow");
+        n.attrs.insert("nodes".into(), serde_json::json!([
+            { "id": "a", "position": { "x": 10, "y": 20 },
+              "data": { "label": "Start" } },
+            { "id": "b", "position": { "x": 200, "y": 20 },
+              "data": { "label": "End" } } ]));
+        n.attrs.insert("edges".into(), serde_json::json!([
+            { "id": "e1", "source": "a", "target": "b",
+              "label": "go" } ]));
+        let content = embed_content(&n).expect("content");
+        assert_eq!(content.children.len(), 3);
+        assert_eq!(content.children[0].style.extra["left"], "10px");
+        assert_eq!(embed_text(&n).unwrap(),
+            vec!["Start", "End", "a -> b (go)"]);
+        let controls = embed("xyflow", "Controls");
+        let content = embed_content(&controls).expect("controls");
+        assert_eq!(content.children.len(), 4);
+        assert!(content.children.iter()
+            .all(|c| c.kind == Kind::Button));
+    }
+    #[test]
+    fn xterm_buffer_and_no_content_none() {
+        let mut n = embed("xterm", "Terminal");
+        n.attrs.insert("buffer".into(),
+            serde_json::json!("$ ls\nfile.txt"));
+        assert_eq!(embed_text(&n).unwrap(), vec!["$ ls", "file.txt"]);
+        let bare = embed("monaco", "default");
+        assert!(embed_content(&bare).is_none(),
+            "no content props: placeholder + named loss stays");
     }
 }

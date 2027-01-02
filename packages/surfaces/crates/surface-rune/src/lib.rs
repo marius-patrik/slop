@@ -18,9 +18,9 @@ use rune::{
     JustifyItems, LineCap, ScrollSpec, Shape,
 };
 use surface_node::{
-    animated_tree, grid_track_specs, resolved_tree, transition_tree, Color,
-    DispatchEvent, GridTrackSpec, Kind, Length, Loss, Node, NodeState,
-    SurfaceEnv, TrackBound,
+    animated_tree, embed_content, grid_track_specs, resolved_tree,
+    transition_tree, Color, DispatchEvent, GridTrackSpec, Kind, Length,
+    Loss, Node, NodeState, SurfaceEnv, TrackBound,
 };
 
 /// Forced interaction state for snapshot rendering: node keys rendered as
@@ -380,6 +380,15 @@ fn to_el_inh<S: Dispatch + 'static>(
     hover_bgs: &std::collections::HashMap<Vec<usize>, Color>,
     path: &mut Vec<usize>,
 ) -> El {
+    // Embed with content props renders its expanded content tree
+    // (monaco lines, tiptap doc, xyflow nodes/edges, controls);
+    // only a content-less embed falls through to the badge.
+    if n.kind == Kind::Embed {
+        if let Some(expanded) = embed_content(n) {
+            return to_el_inh::<S>(&expanded, parent, is_root,
+                parent_row, hover_bgs, path);
+        }
+    }
     let s = &n.style;
     // Transparent wrappers (fragment / display:contents with no
     // box style of their own) generate no box in CSS: the child
@@ -1106,9 +1115,15 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
             "calc(percent + px) size not mapped yet".into()));
     }
     match n.kind {
-        Kind::Embed => out.push(Loss::new("rune", "embed", n, format!(
-            "embed '{}' rendered as named placeholder; native/webview host surface not wired yet",
-            n.embed_kind()))),
+        Kind::Embed => out.push(Loss::new("rune", "embed", n,
+            if embed_content(n).is_some() {
+                format!("embed '{}' content rendered; editor \
+                    interaction chrome (cursor/selection/gestures) \
+                    not wired yet", n.embed_kind())
+            } else {
+                format!("embed '{}' rendered as named placeholder; \
+                    no content props carried", n.embed_kind())
+            })),
         Kind::Image => out.push(Loss::new("rune", "image", n,
             "image rendered as alt-text placeholder; Rune image loading not wired yet".into())),
         Kind::Icon => {
