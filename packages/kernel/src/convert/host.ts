@@ -117,16 +117,19 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   "better-auth/react": {
     tier: "partial",
     symbols: ["createAuthClient"],
+    remainder: "live session fetch/auth network flows are not provided; signed-out null session only",
     note: "client object with useSession (null session, signed-out) and actions resolving {data,error}; no network",
   },
   "better-auth/client/plugins": {
     tier: "partial",
     symbols: ["twoFactorClient"],
+    remainder: "two-factor auth flows over the network are not provided; descriptor only",
     note: "plugin descriptor object; auth flows not modelled",
   },
   "@better-auth/passkey/client": {
     tier: "partial",
     symbols: ["passkeyClient"],
+    remainder: "WebAuthn passkey ceremonies are not provided; descriptor only",
     note: "plugin descriptor object; passkey ceremonies not modelled",
   },
   "@trpc/client": {
@@ -134,11 +137,13 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     symbols: ["createTRPCClient", "createTRPCProxyClient", "httpBatchLink",
       "httpLink", "wsLink", "splitLink", "loggerLink", "createWSClient",
       "TRPCClientError"],
+    remainder: "network transport is not provided; procedure proxy resolves null",
     note: "links are descriptors, client is the procedure proxy resolving null; no network",
   },
   "@trpc/tanstack-react-query": {
     tier: "partial",
     symbols: ["createTRPCContext"],
+    remainder: "network transport is not provided; query/mutation options resolve null",
     note: "TRPCProvider fragment, useTRPC procedure proxy: queryOptions/mutationOptions build react-query options resolving null; no network",
   },
   "zustand": {
@@ -228,10 +233,14 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   "node:crypto": {
     tier: "partial",
     partialSymbols: [],
-    symbols: ["randomUUID", "randomBytes", "createHash", "createHmac",
-      "timingSafeEqual", "default", "*"],
-    remainder: "asymmetric keys/sign/verify/cipher are not provided (no crypto crate in the emitted workspace yet)",
-    note: "SHA-256/512 + HMAC implemented in-tree; random from OS entropy",
+    symbols: ["randomUUID", "randomBytes", "randomInt", "randomFillSync",
+      "getRandomValues", "createHash", "createHmac", "timingSafeEqual",
+      "createCipheriv", "createDecipheriv", "generateKeyPairSync",
+      "createPublicKey", "createPrivateKey", "createSecretKey", "sign",
+      "verify", "diffieHellman", "pbkdf2Sync", "scryptSync", "hkdfSync",
+      "getHashes", "getCiphers", "constants", "default", "*"],
+    remainder: "RSA/DSA/DH-prime key generation and signing, ciphers other than AES-GCM/CBC/CTR/ECB, and X.509 are not provided",
+    note: "in-tree: SHA-1/224/256/384/512, MD5, HMAC, PBKDF2/scrypt/HKDF, AES, Ed25519/X25519/EC P-256 keys (JWK/DER/PEM), ECDSA; random from OS entropy",
   },
   "node:os": {
     tier: "provided",

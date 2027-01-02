@@ -3673,7 +3673,7 @@ fn random_bytes(n: usize) -> Vec<u8> {
     }
     buf
 }
-fn sha256(data: &[u8]) -> [u8; 32] {
+fn sha256_iv(data: &[u8], iv: [u32; 8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
         0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
@@ -3686,8 +3686,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
         0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
         0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
-    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
-        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let mut h: [u32; 8] = iv;
     let mut msg = data.to_vec();
     let bitlen = (data.len() as u64) * 8;
     msg.push(0x80);
@@ -3729,6 +3728,15 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for i in 0..8 { out[i*4..i*4+4].copy_from_slice(&h[i].to_be_bytes()); }
     out
+}
+fn sha256(data: &[u8]) -> [u8; 32] {
+    sha256_iv(data, [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19])
+}
+fn sha224(data: &[u8]) -> [u8; 28] {
+    let full = sha256_iv(data, [0xc1059ed8,0x367cd507,0x3070dd17,
+        0xf70e5939,0xffc00b31,0x68581511,0x64f98fa7,0xbefa4fa4]);
+    full[..28].try_into().unwrap()
 }
 fn platform_name() -> &'static str {
     if cfg!(target_os = "macos") { "darwin" }
@@ -6480,6 +6488,1276 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
     Value::Undefined
 }
 
+
+// ---- node:crypto asymmetric + AES (Ed25519/X25519/P-256/AES-GCM) ----
+// Bignum mod arithmetic over 4x64 limbs; moduli are prime
+// (2^255-19, P-256 p/n, Ed25519 l) so inverse is Fermat pow.
+type Big = [u64; 4];
+fn big_from_bytes_le(b: &[u8]) -> Big {
+    let mut out = [0u64; 4];
+    for (i, byte) in b.iter().enumerate().take(32) {
+        out[i / 8] |= (*byte as u64) << (8 * (i % 8));
+    }
+    out
+}
+fn big_to_bytes_le(a: &Big) -> Vec<u8> {
+    let mut out = Vec::new();
+    for w in a { out.extend_from_slice(&w.to_le_bytes()); }
+    out
+}
+fn big_from_bytes_be(b: &[u8]) -> Big {
+    let mut rev = b.to_vec();
+    rev.reverse();
+    big_from_bytes_le(&rev)
+}
+fn big_to_bytes_be(a: &Big) -> Vec<u8> {
+    let mut v = big_to_bytes_le(a);
+    v.reverse();
+    v
+}
+fn big_cmp(a: &Big, b: &Big) -> std::cmp::Ordering {
+    for i in (0..4).rev() {
+        if a[i] != b[i] { return a[i].cmp(&b[i]); }
+    }
+    std::cmp::Ordering::Equal
+}
+fn big_add_raw(a: &Big, b: &Big) -> (Big, u64) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let s = a[i] as u128 + b[i] as u128 + carry;
+        out[i] = s as u64;
+        carry = s >> 64;
+    }
+    (out, carry as u64)
+}
+fn big_sub_raw(a: &Big, b: &Big) -> Big {
+    let mut out = [0u64; 4];
+    let mut borrow = 0i128;
+    for i in 0..4 {
+        let d = a[i] as i128 - b[i] as i128 - borrow;
+        if d < 0 {
+            out[i] = (d + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            out[i] = d as u64;
+            borrow = 0;
+        }
+    }
+    out
+}
+fn big_mod_add(a: &Big, b: &Big, m: &Big) -> Big {
+    let (s, carry) = big_add_raw(a, b);
+    if carry > 0 || big_cmp(&s, m) != std::cmp::Ordering::Less {
+        big_sub_raw(&s, m)
+    } else { s }
+}
+fn big_mod_sub(a: &Big, b: &Big, m: &Big) -> Big {
+    if big_cmp(a, b) == std::cmp::Ordering::Less {
+        let (s, _) = big_add_raw(a, m);
+        big_sub_raw(&s, b)
+    } else {
+        big_sub_raw(a, b)
+    }
+}
+fn big_reduce512(x: &[u64; 8], m: &Big) -> Big {
+    // Knuth Algorithm D (base 2^64) for full-width moduli; bitwise
+    // long division fallback for narrow moduli.
+    if m[3] == 0 {
+        let mut rem = [0u64; 5];
+        let m5 = [m[0], m[1], m[2], m[3], 0];
+        for i in (0..512).rev() {
+            let bit = (x[i / 64] >> (i % 64)) & 1;
+            let mut carry = bit;
+            for limb in rem.iter_mut() {
+                let next = *limb >> 63;
+                *limb = (*limb << 1) | carry;
+                carry = next;
+            }
+            let ge = {
+                let mut cmp = std::cmp::Ordering::Equal;
+                for j in (0..5).rev() {
+                    if rem[j] != m5[j] {
+                        cmp = rem[j].cmp(&m5[j]);
+                        break;
+                    }
+                }
+                cmp != std::cmp::Ordering::Less
+            };
+            if ge {
+                let mut borrow = 0i128;
+                for j in 0..5 {
+                    let d = rem[j] as i128 - m5[j] as i128 - borrow;
+                    if d < 0 {
+                        rem[j] = (d + (1i128 << 64)) as u64;
+                        borrow = 1;
+                    } else {
+                        rem[j] = d as u64;
+                        borrow = 0;
+                    }
+                }
+            }
+        }
+        return [rem[0], rem[1], rem[2], rem[3]];
+    }
+    let shift = m[3].leading_zeros();
+    let mut vn = [0u64; 4];
+    let mut un = [0u64; 9];
+    if shift == 0 {
+        vn = *m;
+        un[..8].copy_from_slice(x);
+    } else {
+        for i in 0..4 {
+            vn[i] = (m[i] << shift)
+                | if i > 0 { m[i - 1] >> (64 - shift) } else { 0 };
+        }
+        for i in 0..8 {
+            un[i] = (x[i] << shift)
+                | if i > 0 { x[i - 1] >> (64 - shift) } else { 0 };
+        }
+        un[8] = x[7] >> (64 - shift);
+    }
+    for j in (0..=4usize).rev() {
+        let num = ((un[j + 4] as u128) << 64) | (un[j + 3] as u128);
+        let mut qhat = num / (vn[3] as u128);
+        let mut rhat = num % (vn[3] as u128);
+        loop {
+            if qhat >= (1u128 << 64)
+                || qhat * (vn[2] as u128)
+                    > ((rhat << 64) | (un[j + 2] as u128)) {
+                qhat -= 1;
+                rhat += vn[3] as u128;
+                if rhat < (1u128 << 64) { continue; }
+            }
+            break;
+        }
+        let mut borrow = 0i128;
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let prod = qhat * (vn[i] as u128) + carry;
+            carry = prod >> 64;
+            let d = un[j + i] as i128 - (prod as u64) as i128 - borrow;
+            if d < 0 {
+                un[j + i] = (d + (1i128 << 64)) as u64;
+                borrow = 1;
+            } else {
+                un[j + i] = d as u64;
+                borrow = 0;
+            }
+        }
+        let d = un[j + 4] as i128 - carry as i128 - borrow;
+        if d < 0 {
+            un[j + 4] = (d + (1i128 << 64)) as u64;
+            let mut c = 0u128;
+            for i in 0..4 {
+                let cur = un[j + i] as u128 + vn[i] as u128 + c;
+                un[j + i] = cur as u64;
+                c = cur >> 64;
+            }
+            un[j + 4] = un[j + 4].wrapping_add(c as u64);
+        } else {
+            un[j + 4] = d as u64;
+        }
+    }
+    let mut rem = [0u64; 4];
+    if shift == 0 {
+        rem.copy_from_slice(&un[..4]);
+    } else {
+        for i in 0..4 {
+            rem[i] = (un[i] >> shift)
+                | if i < 3 { un[i + 1] << (64 - shift) } else { 0 };
+        }
+    }
+    rem
+}
+fn big_mod_mul(a: &Big, b: &Big, m: &Big) -> Big {
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let idx = i + j;
+            let cur = prod[idx] as u128
+                + a[i] as u128 * b[j] as u128 + carry;
+            prod[idx] = cur as u64;
+            carry = cur >> 64;
+        }
+        prod[i + 4] = carry as u64;
+    }
+    big_reduce512(&prod, m)
+}
+fn big_mod_pow(base: &Big, exp: &Big, m: &Big) -> Big {
+    let mut result: Big = [1, 0, 0, 0];
+    let mut b = *base;
+    for i in 0..256 {
+        if (exp[i / 64] >> (i % 64)) & 1 == 1 {
+            result = big_mod_mul(&result, &b, m);
+        }
+        b = big_mod_mul(&b, &b, m);
+    }
+    result
+}
+fn big_mod_inv(a: &Big, m: &Big) -> Big {
+    // Fermat: a^(m-2) for prime m.
+    let exp = big_sub_raw(m, &[2, 0, 0, 0]);
+    big_mod_pow(a, &exp, m)
+}
+fn big_is_zero(a: &Big) -> bool { a.iter().all(|w| *w == 0) }
+fn big_from_u64(n: u64) -> Big { [n, 0, 0, 0] }
+fn big_reduce_bytes_le(b: &[u8], m: &Big) -> Big {
+    let mut x = [0u64; 8];
+    for (i, byte) in b.iter().enumerate().take(64) {
+        x[i / 8] |= (*byte as u64) << (8 * (i % 8));
+    }
+    big_reduce512(&x, m)
+}
+
+// Ed25519 (RFC 8032), extended coordinates, a = -1.
+const ED_P: Big = [0xffffffffffffffed, 0xffffffffffffffff,
+    0xffffffffffffffff, 0x7fffffffffffffff];
+const ED_L: Big = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6,
+    0, 0x1000000000000000];
+fn ed_d() -> Big {
+    // d = -121665 * inv(121666) mod p
+    let inv = big_mod_inv(&big_from_u64(121666), &ED_P);
+    let v = big_mod_mul(&big_from_u64(121665), &inv, &ED_P);
+    big_mod_sub(&[0, 0, 0, 0], &v, &ED_P)
+}
+fn ed_i() -> Big {
+    // sqrt(-1) = 2^((p-1)/4)
+    let exp = big_sub_raw(&ED_P, &[1, 0, 0, 0]);
+    let mut exp4 = [0u64; 4];
+    for i in 0..4 {
+        exp4[i] = exp[i] >> 2
+            | if i < 3 { exp[i + 1] << 62 } else { 0 };
+    }
+    big_mod_pow(&big_from_u64(2), &exp4, &ED_P)
+}
+#[derive(Clone, Copy)]
+struct EdPoint { x: Big, y: Big, z: Big, t: Big }
+fn ed_add(p: &EdPoint, q: &EdPoint) -> EdPoint {
+    let d = ed_d();
+    let a = big_mod_mul(
+        &big_mod_sub(&p.y, &p.x, &ED_P),
+        &big_mod_sub(&q.y, &q.x, &ED_P), &ED_P);
+    let b = big_mod_mul(
+        &big_mod_add(&p.y, &p.x, &ED_P),
+        &big_mod_add(&q.y, &q.x, &ED_P), &ED_P);
+    let c = big_mod_mul(&big_from_u64(2),
+        &big_mod_mul(&d, &big_mod_mul(&p.t, &q.t, &ED_P), &ED_P),
+        &ED_P);
+    let dd = big_mod_mul(&big_from_u64(2),
+        &big_mod_mul(&p.z, &q.z, &ED_P), &ED_P);
+    let e = big_mod_sub(&b, &a, &ED_P);
+    let f = big_mod_sub(&dd, &c, &ED_P);
+    let g = big_mod_add(&dd, &c, &ED_P);
+    let h = big_mod_add(&b, &a, &ED_P);
+    EdPoint {
+        x: big_mod_mul(&e, &f, &ED_P),
+        y: big_mod_mul(&g, &h, &ED_P),
+        t: big_mod_mul(&e, &h, &ED_P),
+        z: big_mod_mul(&f, &g, &ED_P),
+    }
+}
+fn ed_base() -> EdPoint {
+    // By = 4/5, Bx recovered.
+    let by = big_mod_mul(&big_from_u64(4),
+        &big_mod_inv(&big_from_u64(5), &ED_P), &ED_P);
+    let bx = ed_recover_x(&by, 0);
+    EdPoint { x: bx, y: by, z: big_from_u64(1),
+        t: big_mod_mul(&bx, &by, &ED_P) }
+}
+fn ed_recover_x(y: &Big, sign: u64) -> Big {
+    let d = ed_d();
+    let yy = big_mod_mul(y, y, &ED_P);
+    let num = big_mod_sub(&yy, &big_from_u64(1), &ED_P);
+    let den = big_mod_add(&big_mod_mul(&d, &yy, &ED_P),
+        &big_from_u64(1), &ED_P);
+    let xx = big_mod_mul(&num, &big_mod_inv(&den, &ED_P), &ED_P);
+    // x = xx^((p+3)/8)
+    let exp = {
+        let (s, _) = big_add_raw(&ED_P, &[3, 0, 0, 0]);
+        let mut e = [0u64; 4];
+        for i in 0..4 {
+            e[i] = s[i] >> 3 | if i < 3 { s[i + 1] << 61 } else { 0 };
+        }
+        e
+    };
+    let mut x = big_mod_pow(&xx, &exp, &ED_P);
+    if big_mod_mul(&x, &x, &ED_P) != xx {
+        x = big_mod_mul(&x, &ed_i(), &ED_P);
+    }
+    if x[0] & 1 != sign {
+        x = big_mod_sub(&[0, 0, 0, 0], &x, &ED_P);
+    }
+    x
+}
+fn ed_scalar_mul(p: &EdPoint, scalar: &Big) -> EdPoint {
+    let mut result = EdPoint {
+        x: [0, 0, 0, 0], y: big_from_u64(1),
+        z: big_from_u64(1), t: [0, 0, 0, 0],
+    };
+    let mut addend = *p;
+    for i in 0..256 {
+        if (scalar[i / 64] >> (i % 64)) & 1 == 1 {
+            result = ed_add(&result, &addend);
+        }
+        addend = ed_add(&addend, &addend);
+    }
+    result
+}
+fn ed_encode(p: &EdPoint) -> Vec<u8> {
+    let zinv = big_mod_inv(&p.z, &ED_P);
+    let x = big_mod_mul(&p.x, &zinv, &ED_P);
+    let y = big_mod_mul(&p.y, &zinv, &ED_P);
+    let mut out = big_to_bytes_le(&y);
+    if x[0] & 1 == 1 { out[31] |= 0x80; }
+    out
+}
+fn ed_decode(bytes: &[u8]) -> EdPoint {
+    let mut yb = bytes[..32].to_vec();
+    let sign = (yb[31] >> 7) as u64;
+    yb[31] &= 0x7f;
+    let y = big_from_bytes_le(&yb);
+    let x = ed_recover_x(&y, sign);
+    EdPoint { x, y, z: big_from_u64(1),
+        t: big_mod_mul(&x, &y, &ED_P) }
+}
+fn ed25519_public(seed: &[u8]) -> (Vec<u8>, Big, Vec<u8>) {
+    let h = sha512(seed);
+    let mut a_bytes = h[..32].to_vec();
+    a_bytes[0] &= 248;
+    a_bytes[31] &= 63;
+    a_bytes[31] |= 64;
+    let a = big_from_bytes_le(&a_bytes);
+    let public = ed_encode(&ed_scalar_mul(&ed_base(), &a));
+    (public, a, h[32..].to_vec())
+}
+fn ed25519_sign(seed: &[u8], msg: &[u8]) -> Vec<u8> {
+    let (public, a, prefix) = ed25519_public(seed);
+    let mut r_input = prefix;
+    r_input.extend_from_slice(msg);
+    let r = big_reduce_bytes_le(&sha512(&r_input), &ED_L);
+    let r_enc = ed_encode(&ed_scalar_mul(&ed_base(), &r));
+    let mut k_input = r_enc.clone();
+    k_input.extend_from_slice(&public);
+    k_input.extend_from_slice(msg);
+    let k = big_reduce_bytes_le(&sha512(&k_input), &ED_L);
+    let s = big_mod_add(&r, &big_mod_mul(&k, &a, &ED_L), &ED_L);
+    let mut out = r_enc;
+    out.extend_from_slice(&big_to_bytes_le(&s));
+    out
+}
+fn ed25519_verify(public: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    if public.len() != 32 || sig.len() != 64 { return false; }
+    let r_point = ed_decode(&sig[..32]);
+    let s = big_from_bytes_le(&sig[32..]);
+    if big_cmp(&s, &ED_L) != std::cmp::Ordering::Less { return false; }
+    let mut k_input = sig[..32].to_vec();
+    k_input.extend_from_slice(public);
+    k_input.extend_from_slice(msg);
+    let k = big_reduce_bytes_le(&sha512(&k_input), &ED_L);
+    let lhs = ed_scalar_mul(&ed_base(), &s);
+    let rhs = ed_add(&r_point,
+        &ed_scalar_mul(&ed_decode(public), &k));
+    ed_encode(&lhs) == ed_encode(&rhs)
+}
+// X25519 (RFC 7748 Montgomery ladder).
+fn x25519(scalar_bytes: &[u8], u_bytes: &[u8]) -> Vec<u8> {
+    let mut k = scalar_bytes[..32].to_vec();
+    k[0] &= 248;
+    k[31] &= 63;
+    k[31] |= 64;
+    let scalar = big_from_bytes_le(&k);
+    let mut ub = u_bytes[..32].to_vec();
+    ub[31] &= 0x7f;
+    let x1 = big_from_bytes_le(&ub);
+    let a24 = big_from_u64(121665);
+    let mut x2 = big_from_u64(1);
+    let mut z2 = [0u64; 4];
+    let mut x3 = x1;
+    let mut z3 = big_from_u64(1);
+    let mut swap = 0u64;
+    for i in (0..255).rev() {
+        let bit = (scalar[i / 64] >> (i % 64)) & 1;
+        swap ^= bit;
+        if swap == 1 {
+            std::mem::swap(&mut x2, &mut x3);
+            std::mem::swap(&mut z2, &mut z3);
+        }
+        swap = bit;
+        let a = big_mod_add(&x2, &z2, &ED_P);
+        let aa = big_mod_mul(&a, &a, &ED_P);
+        let b = big_mod_sub(&x2, &z2, &ED_P);
+        let bb = big_mod_mul(&b, &b, &ED_P);
+        let e = big_mod_sub(&aa, &bb, &ED_P);
+        let c = big_mod_add(&x3, &z3, &ED_P);
+        let d = big_mod_sub(&x3, &z3, &ED_P);
+        let da = big_mod_mul(&d, &a, &ED_P);
+        let cb = big_mod_mul(&c, &b, &ED_P);
+        x3 = big_mod_mul(
+            &big_mod_add(&da, &cb, &ED_P),
+            &big_mod_add(&da, &cb, &ED_P), &ED_P);
+        z3 = big_mod_mul(&x1, &big_mod_mul(
+            &big_mod_sub(&da, &cb, &ED_P),
+            &big_mod_sub(&da, &cb, &ED_P), &ED_P), &ED_P);
+        x2 = big_mod_mul(&aa, &bb, &ED_P);
+        z2 = big_mod_mul(&e, &big_mod_add(&aa,
+            &big_mod_mul(&a24, &e, &ED_P), &ED_P), &ED_P);
+    }
+    if swap == 1 {
+        std::mem::swap(&mut x2, &mut x3);
+        std::mem::swap(&mut z2, &mut z3);
+    }
+    let result = big_mod_mul(&x2, &big_mod_inv(&z2, &ED_P), &ED_P);
+    big_to_bytes_le(&result)
+}
+// P-256 (Jacobian coordinates).
+const P256_P: Big = [0xffffffffffffffff, 0x00000000ffffffff,
+    0, 0xffffffff00000001];
+const P256_N: Big = [0xf3b9cac2fc632551, 0xbce6faada7179e84,
+    0xffffffffffffffff, 0xffffffff00000000];
+fn p256_b() -> Big {
+    big_from_bytes_be(&hex_decode(
+        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"))
+}
+fn p256_g() -> (Big, Big) {
+    (big_from_bytes_be(&hex_decode(
+        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")),
+     big_from_bytes_be(&hex_decode(
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")))
+}
+#[derive(Clone, Copy)]
+struct JacPoint { x: Big, y: Big, z: Big }
+fn jac_double(p: &JacPoint) -> JacPoint {
+    if big_is_zero(&p.z) || big_is_zero(&p.y) {
+        return JacPoint { x: [0;4], y: big_from_u64(1), z: [0;4] };
+    }
+    let m = &P256_P;
+    let yy = big_mod_mul(&p.y, &p.y, m);
+    let s = big_mod_mul(&big_from_u64(4),
+        &big_mod_mul(&p.x, &yy, m), m);
+    // M = 3(x - z^2)(x + z^2) for a = -3
+    let zz = big_mod_mul(&p.z, &p.z, m);
+    let mm = big_mod_mul(&big_from_u64(3), &big_mod_mul(
+        &big_mod_sub(&p.x, &zz, m),
+        &big_mod_add(&p.x, &zz, m), m), m);
+    let x = big_mod_sub(&big_mod_mul(&mm, &mm, m),
+        &big_mod_mul(&big_from_u64(2), &s, m), m);
+    let yyyy = big_mod_mul(&yy, &yy, m);
+    let y = big_mod_sub(
+        &big_mod_mul(&mm, &big_mod_sub(&s, &x, m), m),
+        &big_mod_mul(&big_from_u64(8), &yyyy, m), m);
+    let z = big_mod_mul(&big_from_u64(2),
+        &big_mod_mul(&p.y, &p.z, m), m);
+    JacPoint { x, y, z }
+}
+fn jac_add(p: &JacPoint, q: &JacPoint) -> JacPoint {
+    if big_is_zero(&p.z) { return *q; }
+    if big_is_zero(&q.z) { return *p; }
+    let m = &P256_P;
+    let z1z1 = big_mod_mul(&p.z, &p.z, m);
+    let z2z2 = big_mod_mul(&q.z, &q.z, m);
+    let u1 = big_mod_mul(&p.x, &z2z2, m);
+    let u2 = big_mod_mul(&q.x, &z1z1, m);
+    let s1 = big_mod_mul(&p.y,
+        &big_mod_mul(&q.z, &z2z2, m), m);
+    let s2 = big_mod_mul(&q.y,
+        &big_mod_mul(&p.z, &z1z1, m), m);
+    if u1 == u2 {
+        if s1 != s2 {
+            return JacPoint { x: [0;4], y: big_from_u64(1), z: [0;4] };
+        }
+        return jac_double(p);
+    }
+    let h = big_mod_sub(&u2, &u1, m);
+    let r = big_mod_sub(&s2, &s1, m);
+    let hh = big_mod_mul(&h, &h, m);
+    let hhh = big_mod_mul(&h, &hh, m);
+    let x = big_mod_sub(&big_mod_sub(
+        &big_mod_mul(&r, &r, m), &hhh, m),
+        &big_mod_mul(&big_from_u64(2),
+            &big_mod_mul(&u1, &hh, m), m), m);
+    let y = big_mod_sub(
+        &big_mod_mul(&r, &big_mod_sub(
+            &big_mod_mul(&u1, &hh, m), &x, m), m),
+        &big_mod_mul(&s1, &hhh, m), m);
+    let z = big_mod_mul(&h,
+        &big_mod_mul(&p.z, &q.z, m), m);
+    JacPoint { x, y, z }
+}
+fn jac_scalar_mul(p: &JacPoint, scalar: &Big) -> JacPoint {
+    let mut result = JacPoint { x: [0;4], y: big_from_u64(1), z: [0;4] };
+    let mut addend = *p;
+    for i in 0..256 {
+        if (scalar[i / 64] >> (i % 64)) & 1 == 1 {
+            result = jac_add(&result, &addend);
+        }
+        addend = jac_double(&addend);
+    }
+    result
+}
+fn jac_affine(p: &JacPoint) -> (Big, Big) {
+    let zinv = big_mod_inv(&p.z, &P256_P);
+    let zinv2 = big_mod_mul(&zinv, &zinv, &P256_P);
+    let zinv3 = big_mod_mul(&zinv2, &zinv, &P256_P);
+    (big_mod_mul(&p.x, &zinv2, &P256_P),
+     big_mod_mul(&p.y, &zinv3, &P256_P))
+}
+fn p256_public(private: &Big) -> Vec<u8> {
+    let (gx, gy) = p256_g();
+    let point = jac_scalar_mul(
+        &JacPoint { x: gx, y: gy, z: big_from_u64(1) }, private);
+    let (x, y) = jac_affine(&point);
+    let mut out = vec![4u8];
+    out.extend_from_slice(&big_to_bytes_be(&x));
+    out.extend_from_slice(&big_to_bytes_be(&y));
+    out
+}
+fn ecdsa_sign(private: &Big, hash: &[u8]) -> (Big, Big) {
+    let z = big_reduce_bytes_le(
+        &hash.iter().rev().cloned().collect::<Vec<_>>(), &P256_N);
+    // RFC 6979 deterministic k with HMAC-SHA256.
+    let bx = {
+        let mut v = big_to_bytes_be(private);
+        let z_bytes = big_to_bytes_be(&z);
+        v.extend_from_slice(&z_bytes);
+        v
+    };
+    let mut v = vec![1u8; 32];
+    let mut k = vec![0u8; 32];
+    let mut data = v.clone();
+    data.push(0);
+    data.extend_from_slice(&bx);
+    k = hmac_sha256(&k, &data).to_vec();
+    v = hmac_sha256(&k, &v).to_vec();
+    let mut data = v.clone();
+    data.push(1);
+    data.extend_from_slice(&bx);
+    k = hmac_sha256(&k, &data).to_vec();
+    v = hmac_sha256(&k, &v).to_vec();
+    loop {
+        v = hmac_sha256(&k, &v).to_vec();
+        let candidate = big_from_bytes_be(&v);
+        if !big_is_zero(&candidate)
+            && big_cmp(&candidate, &P256_N)
+                == std::cmp::Ordering::Less {
+            let (gx, gy) = p256_g();
+            let point = jac_scalar_mul(
+                &JacPoint { x: gx, y: gy, z: big_from_u64(1) },
+                &candidate);
+            let (x, _) = jac_affine(&point);
+            let r = big_reduce_bytes_le(
+                &big_to_bytes_le(&x), &P256_N);
+            if !big_is_zero(&r) {
+                let kinv = big_mod_inv(&candidate, &P256_N);
+                let s = big_mod_mul(&kinv, &big_mod_add(&z,
+                    &big_mod_mul(&r, private, &P256_N), &P256_N),
+                    &P256_N);
+                if !big_is_zero(&s) {
+                    return (r, s);
+                }
+            }
+        }
+        let mut data = v.clone();
+        data.push(0);
+        k = hmac_sha256(&k, &data).to_vec();
+        v = hmac_sha256(&k, &v).to_vec();
+    }
+}
+fn ecdsa_verify(public: &[u8], hash: &[u8], r: &Big, s: &Big) -> bool {
+    if public.len() != 65 || public[0] != 4 { return false; }
+    if big_is_zero(r) || big_is_zero(s)
+        || big_cmp(r, &P256_N) != std::cmp::Ordering::Less
+        || big_cmp(s, &P256_N) != std::cmp::Ordering::Less {
+        return false;
+    }
+    let z = big_reduce_bytes_le(
+        &hash.iter().rev().cloned().collect::<Vec<_>>(), &P256_N);
+    let w = big_mod_inv(s, &P256_N);
+    let u1 = big_mod_mul(&z, &w, &P256_N);
+    let u2 = big_mod_mul(r, &w, &P256_N);
+    let (gx, gy) = p256_g();
+    let q = JacPoint {
+        x: big_from_bytes_be(&public[1..33]),
+        y: big_from_bytes_be(&public[33..65]),
+        z: big_from_u64(1),
+    };
+    let point = jac_add(
+        &jac_scalar_mul(&JacPoint { x: gx, y: gy, z: big_from_u64(1) },
+            &u1),
+        &jac_scalar_mul(&q, &u2));
+    if big_is_zero(&point.z) { return false; }
+    let (x, _) = jac_affine(&point);
+    big_reduce_bytes_le(&big_to_bytes_le(&x), &P256_N) == *r
+}
+
+// AES block cipher (encrypt/decrypt) + GCM/CBC/CTR modes.
+fn aes_sbox() -> ([u8; 256], [u8; 256]) {
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut r = 0u8;
+        while b != 0 {
+            if b & 1 != 0 { r ^= a; }
+            a = if a & 0x80 != 0 { (a << 1) ^ 0x1b } else { a << 1 };
+            b >>= 1;
+        }
+        r
+    }
+    let mut sbox = [0u8; 256];
+    let mut inv = [0u8; 256];
+    for i in 0..256 {
+        let x = i as u8;
+        let inverse = if x == 0 { 0 } else {
+            let mut result = 1u8;
+            let mut base = x;
+            let mut exp = 254u16;
+            while exp > 0 {
+                if exp & 1 == 1 { result = gf_mul(result, base); }
+                base = gf_mul(base, base);
+                exp >>= 1;
+            }
+            result
+        };
+        let s = inverse ^ inverse.rotate_left(1)
+            ^ inverse.rotate_left(2) ^ inverse.rotate_left(3)
+            ^ inverse.rotate_left(4) ^ 0x63;
+        sbox[i] = s;
+        inv[s as usize] = x;
+    }
+    (sbox, inv)
+}
+fn aes_key_expand(key: &[u8]) -> Vec<[u8; 16]> {
+    let (sbox, _) = aes_sbox();
+    let nk = key.len() / 4;
+    let nr = nk + 6;
+    let mut w: Vec<[u8; 4]> = Vec::new();
+    for i in 0..nk {
+        w.push([key[i*4], key[i*4+1], key[i*4+2], key[i*4+3]]);
+    }
+    let rcon = [1u8,2,4,8,16,32,64,128,27,54,108,216,171,77];
+    for i in nk..4*(nr+1) {
+        let mut temp = w[i-1];
+        if i % nk == 0 {
+            temp = [sbox[temp[1] as usize] ^ rcon[i/nk - 1],
+                sbox[temp[2] as usize], sbox[temp[3] as usize],
+                sbox[temp[0] as usize]];
+        } else if nk > 6 && i % nk == 4 {
+            temp = [sbox[temp[0] as usize], sbox[temp[1] as usize],
+                sbox[temp[2] as usize], sbox[temp[3] as usize]];
+        }
+        let prev = w[i-nk];
+        w.push([prev[0]^temp[0], prev[1]^temp[1],
+            prev[2]^temp[2], prev[3]^temp[3]]);
+    }
+    (0..=nr).map(|round| {
+        let mut rk = [0u8; 16];
+        for c in 0..4 {
+            rk[c*4..c*4+4].copy_from_slice(&w[round*4+c]);
+        }
+        rk
+    }).collect()
+}
+fn aes_encrypt_block(key: &[u8], block: &[u8]) -> [u8; 16] {
+    let (sbox, _) = aes_sbox();
+    let rounds = aes_key_expand(key);
+    let mut st = [0u8; 16];
+    st.copy_from_slice(&block[..16]);
+    let add_rk = |st: &mut [u8; 16], rk: &[u8; 16]| {
+        for i in 0..16 { st[i] ^= rk[i]; }
+    };
+    add_rk(&mut st, &rounds[0]);
+    for round in 1..rounds.len() {
+        for b in st.iter_mut() { *b = sbox[*b as usize]; }
+        // ShiftRows (column-major state)
+        let old = st;
+        for r in 0..4 {
+            for c in 0..4 {
+                st[c*4+r] = old[((c+r)%4)*4+r];
+            }
+        }
+        if round < rounds.len() - 1 {
+            // MixColumns
+            fn xtime(x: u8) -> u8 {
+                if x & 0x80 != 0 { (x << 1) ^ 0x1b } else { x << 1 }
+            }
+            for c in 0..4 {
+                let a = [st[c*4], st[c*4+1], st[c*4+2], st[c*4+3]];
+                st[c*4] = xtime(a[0]) ^ (xtime(a[1]) ^ a[1]) ^ a[2] ^ a[3];
+                st[c*4+1] = a[0] ^ xtime(a[1])
+                    ^ (xtime(a[2]) ^ a[2]) ^ a[3];
+                st[c*4+2] = a[0] ^ a[1] ^ xtime(a[2])
+                    ^ (xtime(a[3]) ^ a[3]);
+                st[c*4+3] = (xtime(a[0]) ^ a[0]) ^ a[1] ^ a[2]
+                    ^ xtime(a[3]);
+            }
+        }
+        add_rk(&mut st, &rounds[round]);
+    }
+    st
+}
+fn aes_decrypt_block(key: &[u8], block: &[u8]) -> [u8; 16] {
+    let (_, inv_sbox) = aes_sbox();
+    let rounds = aes_key_expand(key);
+    let mut st = [0u8; 16];
+    st.copy_from_slice(&block[..16]);
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut r = 0u8;
+        while b != 0 {
+            if b & 1 != 0 { r ^= a; }
+            a = if a & 0x80 != 0 { (a << 1) ^ 0x1b } else { a << 1 };
+            b >>= 1;
+        }
+        r
+    }
+    for round in (0..rounds.len()).rev() {
+        for i in 0..16 { st[i] ^= rounds[round][i]; }
+        if round == 0 { break; }
+        if round < rounds.len() - 1 {
+            for c in 0..4 {
+                let a = [st[c*4], st[c*4+1], st[c*4+2], st[c*4+3]];
+                st[c*4] = gf_mul(a[0],14) ^ gf_mul(a[1],11)
+                    ^ gf_mul(a[2],13) ^ gf_mul(a[3],9);
+                st[c*4+1] = gf_mul(a[0],9) ^ gf_mul(a[1],14)
+                    ^ gf_mul(a[2],11) ^ gf_mul(a[3],13);
+                st[c*4+2] = gf_mul(a[0],13) ^ gf_mul(a[1],9)
+                    ^ gf_mul(a[2],14) ^ gf_mul(a[3],11);
+                st[c*4+3] = gf_mul(a[0],11) ^ gf_mul(a[1],13)
+                    ^ gf_mul(a[2],9) ^ gf_mul(a[3],14);
+            }
+        }
+        // InvShiftRows
+        let old = st;
+        for r in 0..4 {
+            for c in 0..4 {
+                st[c*4+r] = old[((c+4-r)%4)*4+r];
+            }
+        }
+        for b in st.iter_mut() { *b = inv_sbox[*b as usize]; }
+    }
+    st
+}
+fn ghash(h: &[u8; 16], aad: &[u8], cipher: &[u8]) -> [u8; 16] {
+    fn gf128_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
+        // Bit-reflected GHASH multiplication.
+        let mut z = [0u8; 16];
+        let mut v = *y;
+        for i in 0..128 {
+            if (x[i/8] >> (7 - i%8)) & 1 == 1 {
+                for j in 0..16 { z[j] ^= v[j]; }
+            }
+            let lsb = v[15] & 1;
+            for j in (1..16).rev() {
+                v[j] = (v[j] >> 1) | (v[j-1] << 7);
+            }
+            v[0] >>= 1;
+            if lsb == 1 { v[0] ^= 0xe1; }
+        }
+        z
+    }
+    let mut y = [0u8; 16];
+    let process = |y: &mut [u8; 16], data: &[u8]| {
+        for chunk in data.chunks(16) {
+            for (i, b) in chunk.iter().enumerate() { y[i] ^= b; }
+            *y = gf128_mul(y, h);
+        }
+    };
+    process(&mut y, aad);
+    process(&mut y, cipher);
+    let mut len_block = [0u8; 16];
+    len_block[..8].copy_from_slice(
+        &((aad.len() as u64) * 8).to_be_bytes());
+    len_block[8..].copy_from_slice(
+        &((cipher.len() as u64) * 8).to_be_bytes());
+    for i in 0..16 { y[i] ^= len_block[i]; }
+    gf128_mul(&y, h)
+}
+fn aes_gcm_crypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut counter = [0u8; 16];
+    if iv.len() == 12 {
+        counter[..12].copy_from_slice(iv);
+        counter[15] = 2;
+    } else {
+        // GHASH-derived J0 for non-96-bit IVs.
+        let h = aes_encrypt_block(key, &[0u8; 16]);
+        counter = ghash(&h, &[], iv);
+        counter[15] = counter[15].wrapping_add(1);
+    }
+    let mut out = Vec::new();
+    for chunk in data.chunks(16) {
+        let ks = aes_encrypt_block(key, &counter);
+        for (i, b) in chunk.iter().enumerate() { out.push(b ^ ks[i]); }
+        // Increment rightmost 32 bits.
+        let mut ctr = u32::from_be_bytes(
+            counter[12..16].try_into().unwrap());
+        ctr = ctr.wrapping_add(1);
+        counter[12..16].copy_from_slice(&ctr.to_be_bytes());
+    }
+    out
+}
+fn aes_gcm_tag(key: &[u8], iv: &[u8], aad: &[u8], cipher: &[u8])
+    -> Vec<u8> {
+    let h = aes_encrypt_block(key, &[0u8; 16]);
+    let s = ghash(&h, aad, cipher);
+    let mut j0 = [0u8; 16];
+    if iv.len() == 12 {
+        j0[..12].copy_from_slice(iv);
+        j0[15] = 1;
+    } else {
+        j0 = ghash(&h, &[], iv);
+    }
+    let mask = aes_encrypt_block(key, &j0);
+    s.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect()
+}
+fn cipher_object(algo: String, key: Vec<u8>, iv: Vec<u8>,
+                 encrypt: bool) -> Value {
+    let state = Arc::new(Mutex::new((
+        Vec::<u8>::new(), // buffered input
+        Vec::<u8>::new(), // aad
+        Vec::<u8>::new(), // auth tag (decrypt)
+    )));
+    let obj = Value::object(vec![]);
+    let (a1, k1, i1, s1) = (algo.clone(), key.clone(), iv.clone(),
+        state.clone());
+    obj.set("update", Value::func(move |args: &[Value]| {
+        let data = bytes_of(&harg(args, 0));
+        let mut st = s1.lock().unwrap();
+        st.0.extend_from_slice(&data);
+        // Stream modes emit immediately; CBC buffers to final for
+        // padding. GCM/CTR are stream modes.
+        if a1.contains("gcm") || a1.contains("ctr") {
+            let buffered = std::mem::take(&mut st.0);
+            drop(st);
+            // Recompute from scratch is wrong for streaming; instead
+            // track via full-buffer in final. Emit empty here and
+            // the whole output in final (Node allows any split).
+            s1.lock().unwrap().0 = buffered;
+            return buffer_of(vec![]);
+        }
+        buffer_of(vec![])
+    }));
+    let (a2, k2, i2, s2) = (algo.clone(), key.clone(), iv.clone(),
+        state.clone());
+    obj.set("final", Value::func(move |_args: &[Value]| {
+        let (data, aad, tag) = {
+            let st = s2.lock().unwrap();
+            (st.0.clone(), st.1.clone(), st.2.clone())
+        };
+        buffer_of(cipher_final(&a2, &k2, &i2, &data, &aad, &tag,
+            encrypt))
+    }));
+    let s3 = state.clone();
+    obj.set("setAAD", Value::func(move |args: &[Value]| {
+        s3.lock().unwrap().1 = bytes_of(&harg(args, 0));
+        Value::Undefined
+    }));
+    let (a4, k4, i4, s4) = (algo.clone(), key.clone(), iv.clone(),
+        state.clone());
+    obj.set("getAuthTag", Value::func(move |_args: &[Value]| {
+        let (data, aad, _) = {
+            let st = s4.lock().unwrap();
+            (st.0.clone(), st.1.clone(), st.2.clone())
+        };
+        if a4.contains("gcm") && encrypt {
+            let cipher = aes_gcm_crypt(&k4, &i4, &data);
+            buffer_of(aes_gcm_tag(&k4, &i4, &aad, &cipher))
+        } else {
+            buffer_of(vec![])
+        }
+    }));
+    let s5 = state;
+    obj.set("setAuthTag", Value::func(move |args: &[Value]| {
+        s5.lock().unwrap().2 = bytes_of(&harg(args, 0));
+        Value::Undefined
+    }));
+    obj.set("setAutoPadding", Value::func(|_| Value::Undefined));
+    let _ = (algo, key, iv);
+    obj
+}
+fn cipher_final(algo: &str, key: &[u8], iv: &[u8], data: &[u8],
+                aad: &[u8], tag: &[u8], encrypt: bool) -> Vec<u8> {
+    if algo.contains("gcm") {
+        if encrypt {
+            aes_gcm_crypt(key, iv, data)
+        } else {
+            let expected = aes_gcm_tag(key, iv, aad, data);
+            if !tag.is_empty() && expected[..tag.len()] != *tag {
+                panic!("Unsupported state or unable to authenticate data");
+            }
+            aes_gcm_crypt(key, iv, data)
+        }
+    } else if algo.contains("ctr") {
+        // CTR: counter block = iv, increment full 128-bit big-endian.
+        let mut counter = [0u8; 16];
+        counter[..iv.len().min(16)]
+            .copy_from_slice(&iv[..iv.len().min(16)]);
+        let mut out = Vec::new();
+        for chunk in data.chunks(16) {
+            let ks = aes_encrypt_block(key, &counter);
+            for (i, b) in chunk.iter().enumerate() {
+                out.push(b ^ ks[i]);
+            }
+            for j in (0..16).rev() {
+                counter[j] = counter[j].wrapping_add(1);
+                if counter[j] != 0 { break; }
+            }
+        }
+        out
+    } else if algo.contains("cbc") {
+        if encrypt {
+            let pad = 16 - (data.len() % 16);
+            let mut padded = data.to_vec();
+            padded.extend(std::iter::repeat(pad as u8).take(pad));
+            let mut prev = [0u8; 16];
+            prev[..iv.len().min(16)]
+                .copy_from_slice(&iv[..iv.len().min(16)]);
+            let mut out = Vec::new();
+            for chunk in padded.chunks(16) {
+                let mut block = [0u8; 16];
+                for i in 0..16 { block[i] = chunk[i] ^ prev[i]; }
+                prev = aes_encrypt_block(key, &block);
+                out.extend_from_slice(&prev);
+            }
+            out
+        } else {
+            let mut prev = [0u8; 16];
+            prev[..iv.len().min(16)]
+                .copy_from_slice(&iv[..iv.len().min(16)]);
+            let mut out = Vec::new();
+            for chunk in data.chunks(16) {
+                if chunk.len() < 16 { break; }
+                let dec = aes_decrypt_block(key, chunk);
+                for i in 0..16 { out.push(dec[i] ^ prev[i]); }
+                prev.copy_from_slice(chunk);
+            }
+            if let Some(pad) = out.last().cloned() {
+                let pad = pad as usize;
+                if pad >= 1 && pad <= 16 && pad <= out.len() {
+                    out.truncate(out.len() - pad);
+                }
+            }
+            out
+        }
+    } else if algo.contains("ecb") {
+        let mut out = Vec::new();
+        if encrypt {
+            let pad = 16 - (data.len() % 16);
+            let mut padded = data.to_vec();
+            padded.extend(std::iter::repeat(pad as u8).take(pad));
+            for chunk in padded.chunks(16) {
+                out.extend_from_slice(&aes_encrypt_block(key, chunk));
+            }
+        } else {
+            for chunk in data.chunks(16) {
+                if chunk.len() < 16 { break; }
+                out.extend_from_slice(&aes_decrypt_block(key, chunk));
+            }
+            if let Some(pad) = out.last().cloned() {
+                let pad = pad as usize;
+                if pad >= 1 && pad <= 16 && pad <= out.len() {
+                    out.truncate(out.len() - pad);
+                }
+            }
+        }
+        out
+    } else {
+        panic!("host binding: cipher '{}' not provided", algo);
+    }
+}
+
+// KeyObject values: {__key_type, __key_public, __key_private, type,
+// asymmetricKeyType, export()}
+fn key_object(kind: &str, public: Vec<u8>,
+              private: Option<Vec<u8>>) -> Value {
+    let is_private = private.is_some();
+    let obj = Value::object(vec![
+        ("type".into(), Value::str(
+            if is_private { "private" } else { "public" })),
+        ("asymmetricKeyType".into(), Value::str(kind)),
+        ("__key_type".into(), Value::str(kind)),
+        ("__key_public".into(), buffer_of(public.clone())),
+        ("__key_private".into(), match &private {
+            Some(p) => buffer_of(p.clone()),
+            None => Value::Undefined,
+        }),
+    ]);
+    let (kind2, public2, private2) = (kind.to_string(), public, private);
+    obj.set("export", Value::func(move |args: &[Value]| {
+        let opts = harg(args, 0);
+        let format = hstr(&opts.get("format"));
+        let ty = hstr(&opts.get("type"));
+        match format.as_str() {
+            "jwk" => key_export_jwk(&kind2, &public2, &private2),
+            "der" => buffer_of(key_export_der(&kind2, &public2,
+                &private2, &ty)),
+            _ => {
+                // PEM
+                let der = key_export_der(&kind2, &public2, &private2,
+                    if ty == "undefined" || ty.is_empty() {
+                        if private2.is_some() { "pkcs8" } else { "spki" }
+                    } else { &ty });
+                let label = if private2.is_some()
+                    && ty != "spki" {
+                    "PRIVATE KEY"
+                } else { "PUBLIC KEY" };
+                let b64 = base64_encode(&der);
+                let mut pem = format!("-----BEGIN {}-----\n", label);
+                for chunk in b64.as_bytes().chunks(64) {
+                    pem.push_str(std::str::from_utf8(chunk).unwrap());
+                    pem.push('\n');
+                }
+                pem.push_str(&format!("-----END {}-----\n", label));
+                Value::Str(pem)
+            }
+        }
+    }));
+    obj
+}
+fn der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 128 {
+        out.push(len as u8);
+    } else if len < 256 {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    }
+}
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    der_len(&mut out, content.len());
+    out.extend_from_slice(content);
+    out
+}
+fn key_oid(kind: &str) -> Vec<u8> {
+    // AlgorithmIdentifier SEQUENCE
+    match kind {
+        "ed25519" => hex_decode("300506032b6570"),
+        "x25519" => hex_decode("300506032b656e"),
+        "ec" => hex_decode("301306072a8648ce3d020106082a8648ce3d030107"),
+        _ => vec![],
+    }
+}
+fn key_export_der(kind: &str, public: &[u8],
+                  private: &Option<Vec<u8>>, ty: &str) -> Vec<u8> {
+    if ty == "pkcs8" {
+        if let Some(priv_bytes) = private {
+            let inner = if kind == "ec" {
+                // ECPrivateKey ::= SEQUENCE { 1, OCTET STRING,
+                //   [1] BIT STRING public }
+                let mut seq = der_tlv(0x02, &[1]);
+                seq.extend(der_tlv(0x04, priv_bytes));
+                let mut bit = vec![0u8];
+                bit.extend_from_slice(public);
+                seq.extend(der_tlv(0xa1, &der_tlv(0x03, &bit)));
+                der_tlv(0x30, &seq)
+            } else {
+                der_tlv(0x04, priv_bytes)
+            };
+            let mut seq = der_tlv(0x02, &[0]);
+            seq.extend(key_oid(kind));
+            seq.extend(der_tlv(0x04, &inner));
+            return der_tlv(0x30, &seq);
+        }
+    }
+    // SPKI
+    let mut seq = key_oid(kind);
+    let mut bit = vec![0u8];
+    bit.extend_from_slice(public);
+    seq.extend(der_tlv(0x03, &bit));
+    der_tlv(0x30, &seq)
+}
+fn key_export_jwk(kind: &str, public: &[u8],
+                  private: &Option<Vec<u8>>) -> Value {
+    let obj = Value::object(vec![]);
+    match kind {
+        "ed25519" | "x25519" => {
+            obj.set("kty", Value::str("OKP"));
+            obj.set("crv", Value::str(
+                if kind == "ed25519" { "Ed25519" } else { "X25519" }));
+            obj.set("x", Value::Str(base64url_encode(public)));
+            if let Some(p) = private {
+                obj.set("d", Value::Str(base64url_encode(p)));
+            }
+        }
+        "ec" => {
+            obj.set("kty", Value::str("EC"));
+            obj.set("crv", Value::str("P-256"));
+            if public.len() == 65 {
+                obj.set("x", Value::Str(
+                    base64url_encode(&public[1..33])));
+                obj.set("y", Value::Str(
+                    base64url_encode(&public[33..65])));
+            }
+            if let Some(p) = private {
+                obj.set("d", Value::Str(base64url_encode(p)));
+            }
+        }
+        _ => {}
+    }
+    obj
+}
+fn parse_key_input(input: &Value, want_private: bool)
+    -> Option<(String, Vec<u8>, Option<Vec<u8>>)> {
+    // KeyObject passthrough
+    let kind = hstr(&input.get("__key_type"));
+    if kind != "undefined" && !kind.is_empty() {
+        let public = bytes_of(&input.get("__key_public"));
+        let private = match input.get("__key_private") {
+            Value::Undefined => None,
+            v => Some(bytes_of(&v)),
+        };
+        return Some((kind, public, private));
+    }
+    // {key, format, type} options object
+    let key_field = input.get("key");
+    if !matches!(key_field, Value::Undefined) {
+        let format = hstr(&input.get("format"));
+        if format == "jwk" {
+            return parse_jwk(&key_field);
+        }
+        let bytes = if matches!(key_field, Value::Str(_)) {
+            pem_decode(&hstr(&key_field))
+        } else {
+            bytes_of(&key_field)
+        };
+        return parse_der_key(&bytes, want_private);
+    }
+    // Bare PEM string / DER buffer
+    if matches!(input, Value::Str(_)) {
+        return parse_der_key(&pem_decode(&hstr(input)), want_private);
+    }
+    let bytes = bytes_of(input);
+    if !bytes.is_empty() {
+        return parse_der_key(&bytes, want_private);
+    }
+    None
+}
+fn pem_decode(pem: &str) -> Vec<u8> {
+    let body: String = pem.lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    base64_decode(&body)
+}
+fn parse_jwk(jwk: &Value) -> Option<(String, Vec<u8>, Option<Vec<u8>>)> {
+    let kty = hstr(&jwk.get("kty"));
+    let crv = hstr(&jwk.get("crv"));
+    let d = jwk.get("d");
+    let private = if matches!(d, Value::Undefined) {
+        None
+    } else {
+        Some(base64url_decode(&hstr(&d)))
+    };
+    match (kty.as_str(), crv.as_str()) {
+        ("OKP", "Ed25519") => {
+            let public = base64url_decode(&hstr(&jwk.get("x")));
+            Some(("ed25519".into(), public, private))
+        }
+        ("OKP", "X25519") => {
+            let public = base64url_decode(&hstr(&jwk.get("x")));
+            Some(("x25519".into(), public, private))
+        }
+        ("EC", "P-256") => {
+            let mut public = vec![4u8];
+            public.extend(base64url_decode(&hstr(&jwk.get("x"))));
+            public.extend(base64url_decode(&hstr(&jwk.get("y"))));
+            Some(("ec".into(), public, private))
+        }
+        _ => None,
+    }
+}
+fn der_read(data: &[u8], pos: &mut usize) -> Option<(u8, Vec<u8>)> {
+    if *pos >= data.len() { return None; }
+    let tag = data[*pos];
+    *pos += 1;
+    if *pos >= data.len() { return None; }
+    let mut len = data[*pos] as usize;
+    *pos += 1;
+    if len & 0x80 != 0 {
+        let n = len & 0x7f;
+        len = 0;
+        for _ in 0..n {
+            len = (len << 8) | data[*pos] as usize;
+            *pos += 1;
+        }
+    }
+    if *pos + len > data.len() { return None; }
+    let content = data[*pos..*pos+len].to_vec();
+    *pos += len;
+    Some((tag, content))
+}
+fn parse_der_key(der: &[u8], _want_private: bool)
+    -> Option<(String, Vec<u8>, Option<Vec<u8>>)> {
+    // Detect kind by OID bytes present.
+    let kind = if der.windows(3).any(|w| w == [0x2b, 0x65, 0x70]) {
+        "ed25519"
+    } else if der.windows(3).any(|w| w == [0x2b, 0x65, 0x6e]) {
+        "x25519"
+    } else if der.windows(7).any(|w|
+        w == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]) {
+        "ec"
+    } else {
+        return None;
+    };
+    let mut pos = 0;
+    let (_, seq) = der_read(der, &mut pos)?;
+    let mut p = 0;
+    let mut parts: Vec<(u8, Vec<u8>)> = Vec::new();
+    while p < seq.len() {
+        match der_read(&seq, &mut p) {
+            Some(part) => parts.push(part),
+            None => break,
+        }
+    }
+    // SPKI: [algId, BIT STRING]
+    // PKCS8: [version, algId, OCTET STRING]
+    if parts.len() >= 3 && parts[0].0 == 0x02 {
+        let inner = &parts[2].1;
+        if kind == "ec" {
+            // ECPrivateKey sequence inside
+            let mut q = 0;
+            if let Some((_, ec_seq)) = der_read(inner, &mut q) {
+                let mut r = 0;
+                let mut ec_parts = Vec::new();
+                while r < ec_seq.len() {
+                    match der_read(&ec_seq, &mut r) {
+                        Some(part) => ec_parts.push(part),
+                        None => break,
+                    }
+                }
+                let private = ec_parts.iter()
+                    .find(|(t, _)| *t == 0x04)
+                    .map(|(_, c)| c.clone())?;
+                let public = p256_public(
+                    &big_from_bytes_be(&private));
+                return Some((kind.into(), public, Some(private)));
+            }
+            return None;
+        }
+        // CurvePrivateKey ::= OCTET STRING wrapping the seed
+        let mut q = 0;
+        let private = match der_read(inner, &mut q) {
+            Some((0x04, seed)) => seed,
+            _ => inner.clone(),
+        };
+        let public = if kind == "ed25519" {
+            ed25519_public(&private).0
+        } else {
+            x25519(&private, &{
+                let mut base = vec![9u8];
+                base.resize(32, 0);
+                base
+            })
+        };
+        return Some((kind.into(), public, Some(private)));
+    }
+    if parts.len() >= 2 && parts[1].0 == 0x03 {
+        let public = parts[1].1[1..].to_vec();
+        return Some((kind.into(), public, None));
+    }
+    None
+}
+
 // ---- host batch: config identity, auth descriptors, dns/dgram,
 // async_hooks, simple-git, cbor-x, @noble hashes/ciphers, gesture,
 // fast-check, matter-js, ai pure helpers, ACP/MCP framing ----
@@ -6507,11 +7785,14 @@ fn host_batch_call(source: &str, rest: &str, args: &[Value]) -> Value {
             }
             _ => Value::Undefined,
         },
-        "@rsbuild/plugin-react" => Value::object(vec![
+        "@rsbuild/plugin-react" => match rest {
+            "pluginReact" => Value::object(vec![
             ("name".into(), Value::str("rsbuild:react")),
             ("options".into(), harg(args, 0)),
             ("setup".into(), Value::func(|_| Value::Undefined)),
-        ]),
+            ]),
+            _ => Value::Undefined,
+        },
         "better-auth/api" => {
             // APIError(status, {message, code}) / APIError.from(...)
             let status = hstr(&harg(args, 0));
@@ -6553,6 +7834,14 @@ fn host_batch_call(source: &str, rest: &str, args: &[Value]) -> Value {
                 "genericOAuth" => "generic-oauth",
                 "oneTap" => "one-tap",
                 "customSession" => "custom-session",
+                "bearer" => "bearer",
+                "admin" => "admin",
+                "organization" => "organization",
+                "openAPI" => "open-api",
+                "jwt" => "jwt",
+                "anonymous" => "anonymous",
+                "captcha" => "captcha",
+                "siwe" => "siwe",
                 other => other,
             };
             Value::object(vec![
@@ -6562,11 +7851,14 @@ fn host_batch_call(source: &str, rest: &str, args: &[Value]) -> Value {
                 ("schema".into(), Value::object(vec![])),
             ])
         }
-        "better-auth/adapters/drizzle" => Value::object(vec![
-            ("id".into(), Value::str("drizzle")),
-            ("db".into(), harg(args, 0)),
-            ("config".into(), harg(args, 1)),
-        ]),
+        "better-auth/adapters/drizzle" => match rest {
+            "drizzleAdapter" => Value::object(vec![
+                ("id".into(), Value::str("drizzle")),
+                ("db".into(), harg(args, 0)),
+                ("config".into(), harg(args, 1)),
+            ]),
+            _ => Value::Undefined,
+        },
         "better-auth/crypto" => match rest {
             "hashPassword" => {
                 let salt = random_bytes(16);
@@ -6597,24 +7889,31 @@ fn host_batch_call(source: &str, rest: &str, args: &[Value]) -> Value {
             let data = bytes_of(&harg(args, 0));
             buffer_of(match rest {
                 "sha512" => sha512(&data).to_vec(),
-                "sha384" => sha512(&data)[..48].to_vec(),
-                "sha224" => sha256(&data)[..28].to_vec(),
+                "sha384" => sha384(&data).to_vec(),
+                "sha224" => sha224(&data).to_vec(),
                 _ => sha256(&data).to_vec(),
             })
         }
-        "@noble/hashes/hkdf.js" => {
+        "@noble/hashes/hkdf.js" => match rest {
+            "hkdf" => {
             // hkdf(hash, ikm, salt, info, length)
             let ikm = bytes_of(&harg(args, 1));
             let salt = bytes_of(&harg(args, 2));
             let info = bytes_of(&harg(args, 3));
             let len = harg(args, 4).to_num().max(0.0) as usize;
             buffer_of(hkdf_sha256(&ikm, &salt, &info, len))
-        }
+            }
+            _ => Value::Undefined,
+        },
         "@noble/hashes/blake2.js" => {
             let data = bytes_of(&harg(args, 0));
             let opts = harg(args, 1);
             let key = bytes_of(&opts.get("key"));
-            if rest == "blake2s" {
+            if rest == "blake2b" || rest == "blake2s" && false {
+                let dk = opts.get("dkLen").to_num();
+                let out_len = if dk > 0.0 { dk as usize } else { 64 };
+                buffer_of(blake2(&data, &key, out_len, true))
+            } else if rest == "blake2s" {
                 buffer_of(blake2(&data, &key, 32, false).to_vec())
             } else {
                 let dk = opts.get("dkLen").to_num();
@@ -6631,9 +7930,12 @@ fn host_batch_call(source: &str, rest: &str, args: &[Value]) -> Value {
             let m = opts.get("m").to_num();
             let p = opts.get("p").to_num();
             let dk = opts.get("dkLen").to_num();
-            let kind = if rest.starts_with("argon2id") { 2 }
-                else if rest.starts_with("argon2i") { 1 }
-                else { 0 };
+            let kind = match rest {
+                "argon2id" | "argon2idAsync" => 2,
+                "argon2i" | "argon2iAsync" => 1,
+                "argon2d" | "argon2dAsync" => 0,
+                _ => 2,
+            };
             let out = argon2(&pw, &salt,
                 if t > 0.0 { t as u32 } else { 3 },
                 if m > 0.0 { m as u32 } else { 4096 },
@@ -6711,7 +8013,7 @@ fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], len: usize)
     out.truncate(len);
     out
 }
-fn sha512(data: &[u8]) -> [u8; 64] {
+fn sha512_iv(data: &[u8], iv: [u64; 8]) -> [u8; 64] {
     const K: [u64; 80] = [
         0x428a2f98d728ae22,0x7137449123ef65cd,0xb5c0fbcfec4d3b2f,
         0xe9b5dba58189dbbc,0x3956c25bf348b538,0x59f111f1b605d019,
@@ -6740,9 +8042,7 @@ fn sha512(data: &[u8]) -> [u8; 64] {
         0x28db77f523047d84,0x32caab7b40c72493,0x3c9ebe0a15c9bebc,
         0x431d67c49c100d4c,0x4cc5d4becb3e42b6,0x597f299cfc657e2a,
         0x5fcb6fab3ad6faec,0x6c44198c4a475817];
-    let mut h: [u64; 8] = [0x6a09e667f3bcc908,0xbb67ae8584caa73b,
-        0x3c6ef372fe94f82b,0xa54ff53a5f1d36f1,0x510e527fade682d1,
-        0x9b05688c2b3e6c1f,0x1f83d9abfb41bd6b,0x5be0cd19137e2179];
+    let mut h: [u64; 8] = iv;
     let mut msg = data.to_vec();
     let bitlen = (data.len() as u128) * 8;
     msg.push(0x80);
@@ -6783,6 +8083,18 @@ fn sha512(data: &[u8]) -> [u8; 64] {
     let mut out = [0u8; 64];
     for i in 0..8 { out[i*8..i*8+8].copy_from_slice(&h[i].to_be_bytes()); }
     out
+}
+
+fn sha512(data: &[u8]) -> [u8; 64] {
+    sha512_iv(data, [0x6a09e667f3bcc908,0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,0xa54ff53a5f1d36f1,0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,0x1f83d9abfb41bd6b,0x5be0cd19137e2179])
+}
+fn sha384(data: &[u8]) -> [u8; 48] {
+    let full = sha512_iv(data, [0xcbbb9d5dc1059ed8,0x629a292a367cd507,
+        0x9159015a3070dd17,0x152fecd8f70e5939,0x67332667ffc00b31,
+        0x8eb44a8768581511,0xdb0c2e0d64f98fa7,0x47b5481dbefa4fa4]);
+    full[..48].try_into().unwrap()
 }
 
 // BLAKE2b (wide=true) / BLAKE2s, unkeyed or keyed, variable output.
@@ -8937,6 +10249,11 @@ fn ai_call(rest: &str, args: &[Value]) -> Value {
         }
         "jsonSchema" | "zodSchema" => harg(args, 0),
         "smoothStream" => Value::func(|a: &[Value]| harg(a, 0)),
+        "generateText" | "streamText" | "generateObject"
+        | "streamObject" | "createUIMessageStreamResponse"
+        | "toUIMessageStream" | "DefaultChatTransport" => {
+            panic!("host binding: ai.{} live provider transport                 is not provided", rest);
+        }
         "createUIMessageStream" => {
             let opts = harg(args, 0);
             let execute = opts.get("execute");
@@ -8982,6 +10299,9 @@ fn acp_call(rest: &str, args: &[Value]) -> Value {
             obj
         }
         "PROTOCOL_VERSION" => Value::Num(1.0),
+        "client" | "agent" => {
+            panic!("host binding: @agentclientprotocol/sdk.{} live                 agent transport is not provided", rest);
+        }
         "ndJsonStream" => {
             // ndJsonStream(input, output): newline-delimited JSON
             // framing over the given streams, as data + writer.
@@ -9057,6 +10377,9 @@ fn mcp_call(rest: &str, args: &[Value]) -> Value {
             obj.set("connect", Value::func(|_| promise_of(Value::Undefined)));
             obj.set("close", Value::func(|_| promise_of(Value::Undefined)));
             obj
+        }
+        "createMcpHandler" => {
+            panic!("host binding: @modelcontextprotocol/server.                createMcpHandler HTTP transport is not provided");
         }
         "InMemoryTransport" => {
             // createLinkedPair() is the static; a bare construction
@@ -10412,6 +11735,77 @@ fn path_call(rest: &str, args: &[Value]) -> Value {
     }
 }
 
+fn hash_digest(algo: &str, data: &[u8]) -> Vec<u8> {
+    match algo {
+        "sha256" => sha256(data).to_vec(),
+        "sha512" => sha512(data).to_vec(),
+        "sha384" => sha384(data).to_vec(),
+        "sha224" => sha224(data).to_vec(),
+        "sha1" => sha1(data).to_vec(),
+        "md5" => md5(data).to_vec(),
+        "blake2b512" => blake2(data, &[], 64, true),
+        other => panic!("host binding: createHash('{}') not provided",
+            other),
+    }
+}
+fn md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+    const K: [u32; 64] = [
+        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,
+        0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,
+        0x6b901122,0xfd987193,0xa679438e,0x49b40821,0xf61e2562,0xc040b340,
+        0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+        0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,
+        0x676f02d9,0x8d2a4c8a,0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,
+        0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,0x289b7ec6,0xeaa127fa,
+        0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+        0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,
+        0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,
+        0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391];
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_le_bytes());
+    for chunk in msg.chunks(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes(
+                chunk[i*4..i*4+4].try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | ((!b) & d), i),
+                1 => ((d & b) | ((!d) & c), (5*i + 1) % 16),
+                2 => (b ^ c ^ d, (3*i + 5) % 16),
+                _ => (c ^ (b | !d), (7*i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f).wrapping_add(K[i])
+                    .wrapping_add(m[g]).rotate_left(S[i]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    for (i, v) in [a0, b0, c0, d0].iter().enumerate() {
+        out[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
 fn crypto_call(rest: &str, args: &[Value]) -> Value {
     match rest {
         "randomUUID" => {
@@ -10426,6 +11820,28 @@ fn crypto_call(rest: &str, args: &[Value]) -> Value {
         }
         "randomBytes" => buffer_of(random_bytes(
             harg(args, 0).to_num().max(0.0) as usize)),
+        "randomInt" => {
+            let (min, max) = if args.len() >= 2 {
+                (harg(args,0).to_num(), harg(args,1).to_num())
+            } else { (0.0, harg(args,0).to_num()) };
+            let span = (max - min).max(1.0) as u64;
+            let r = u64::from_le_bytes(
+                random_bytes(8).try_into().unwrap());
+            Value::Num(min + (r % span) as f64)
+        }
+        "randomFillSync" | "getRandomValues" => {
+            let target = harg(args, 0);
+            let len = target.get("length").to_num();
+            let len = if len.is_nan() || len <= 0.0 {
+                bytes_of(&target).len()
+            } else { len as usize };
+            let bytes = random_bytes(len);
+            target.set("__bytes", Value::array(bytes.iter()
+                .map(|b| Value::Num(*b as f64)).collect()));
+            target.set("__buffer", Value::array(bytes.iter()
+                .map(|b| Value::Num(*b as f64)).collect()));
+            target
+        }
         "createHash" => {
             let algo = hstr(&harg(args, 0)).to_lowercase();
             hash_object(algo, None)
@@ -10444,8 +11860,280 @@ fn crypto_call(rest: &str, args: &[Value]) -> Value {
             for i in 0..a.len() { diff |= a[i] ^ b[i]; }
             Value::Bool(diff == 0)
         }
+        "createCipheriv" => cipher_object(
+            hstr(&harg(args, 0)).to_lowercase(),
+            bytes_of(&harg(args, 1)), bytes_of(&harg(args, 2)), true),
+        "createDecipheriv" => cipher_object(
+            hstr(&harg(args, 0)).to_lowercase(),
+            bytes_of(&harg(args, 1)), bytes_of(&harg(args, 2)), false),
+        "generateKeyPairSync" => {
+            let kind = hstr(&harg(args, 0));
+            let (public, private) = generate_key_pair(&kind,
+                &harg(args, 1));
+            Value::object(vec![
+                ("publicKey".into(),
+                    key_object(&kind, public.clone(), None)),
+                ("privateKey".into(),
+                    key_object(&kind, public, Some(private))),
+            ])
+        }
+        "createPublicKey" => {
+            match parse_key_input(&harg(args, 0), false) {
+                Some((kind, public, _)) =>
+                    key_object(&kind, public, None),
+                None => panic!("host binding: createPublicKey input \
+                    not provided (ed25519/x25519/ec P-256)"),
+            }
+        }
+        "createPrivateKey" => {
+            match parse_key_input(&harg(args, 0), true) {
+                Some((kind, public, private)) =>
+                    key_object(&kind, public, private),
+                None => panic!("host binding: createPrivateKey input \
+                    not provided (ed25519/x25519/ec P-256)"),
+            }
+        }
+        "createSecretKey" => {
+            let bytes = bytes_of(&harg(args, 0));
+            Value::object(vec![
+                ("type".into(), Value::str("secret")),
+                ("__key_type".into(), Value::str("secret")),
+                ("__key_public".into(), buffer_of(bytes.clone())),
+                ("__key_private".into(), buffer_of(bytes)),
+            ])
+        }
+        "sign" => {
+            // sign(algorithm, data, keyOrOptions)
+            let algo = harg(args, 0);
+            let data = bytes_of(&harg(args, 1));
+            let key_input = harg(args, 2);
+            let dsa_encoding = hstr(&key_input.get("dsaEncoding"));
+            let key_value = {
+                let k = key_input.get("key");
+                if matches!(k, Value::Undefined) {
+                    key_input.clone()
+                } else { k }
+            };
+            let (kind, _public, private) =
+                parse_key_input(&key_value, true)
+                    .expect("sign: unsupported key");
+            let private = private.expect("sign: private key required");
+            match kind.as_str() {
+                "ed25519" => buffer_of(ed25519_sign(&private, &data)),
+                "ec" => {
+                    let algo_name = hstr(&algo).to_lowercase();
+                    let hash = hash_digest(
+                        if algo_name == "undefined"
+                            || algo_name.is_empty() {
+                            "sha256"
+                        } else { &algo_name }, &data);
+                    let (r, s) = ecdsa_sign(
+                        &big_from_bytes_be(&private), &hash);
+                    if dsa_encoding == "ieee-p1363" {
+                        let mut out = big_to_bytes_be(&r);
+                        out.extend_from_slice(&big_to_bytes_be(&s));
+                        buffer_of(out)
+                    } else {
+                        // DER SEQUENCE of two INTEGERs
+                        let der_int = |v: &Big| -> Vec<u8> {
+                            let mut bytes = big_to_bytes_be(v);
+                            while bytes.len() > 1 && bytes[0] == 0
+                                && bytes[1] & 0x80 == 0 {
+                                bytes.remove(0);
+                            }
+                            if bytes[0] & 0x80 != 0 {
+                                bytes.insert(0, 0);
+                            }
+                            der_tlv(0x02, &bytes)
+                        };
+                        let mut seq = der_int(&r);
+                        seq.extend(der_int(&s));
+                        buffer_of(der_tlv(0x30, &seq))
+                    }
+                }
+                other => panic!(
+                    "host binding: sign with {} not provided", other),
+            }
+        }
+        "verify" => {
+            let algo = harg(args, 0);
+            let data = bytes_of(&harg(args, 1));
+            let key_input = harg(args, 2);
+            let signature = bytes_of(&harg(args, 3));
+            let dsa_encoding = hstr(&key_input.get("dsaEncoding"));
+            let key_value = {
+                let k = key_input.get("key");
+                if matches!(k, Value::Undefined) {
+                    key_input.clone()
+                } else { k }
+            };
+            let (kind, public, _) =
+                parse_key_input(&key_value, false)
+                    .expect("verify: unsupported key");
+            match kind.as_str() {
+                "ed25519" => Value::Bool(
+                    ed25519_verify(&public, &data, &signature)),
+                "ec" => {
+                    let algo_name = hstr(&algo).to_lowercase();
+                    let hash = hash_digest(
+                        if algo_name == "undefined"
+                            || algo_name.is_empty() {
+                            "sha256"
+                        } else { &algo_name }, &data);
+                    let (r, s) = if dsa_encoding == "ieee-p1363"
+                        || signature.len() == 64 {
+                        (big_from_bytes_be(&signature[..32]),
+                         big_from_bytes_be(&signature[32..]))
+                    } else {
+                        let mut pos = 0;
+                        let (_, seq) = der_read(&signature, &mut pos)
+                            .unwrap_or((0, vec![]));
+                        let mut p = 0;
+                        let (_, rb) = der_read(&seq, &mut p)
+                            .unwrap_or((0, vec![]));
+                        let (_, sb) = der_read(&seq, &mut p)
+                            .unwrap_or((0, vec![]));
+                        (big_from_bytes_be(&rb),
+                         big_from_bytes_be(&sb))
+                    };
+                    Value::Bool(ecdsa_verify(&public, &hash, &r, &s))
+                }
+                other => panic!(
+                    "host binding: verify with {} not provided", other),
+            }
+        }
+        "diffieHellman" => {
+            let opts = harg(args, 0);
+            let (_, _, private) = parse_key_input(
+                &opts.get("privateKey"), true)
+                .expect("diffieHellman: private key");
+            let (kind, public, _) = parse_key_input(
+                &opts.get("publicKey"), false)
+                .expect("diffieHellman: public key");
+            let private = private.expect("diffieHellman: private");
+            match kind.as_str() {
+                "x25519" => buffer_of(x25519(&private, &public)),
+                "ec" => {
+                    let q = JacPoint {
+                        x: big_from_bytes_be(&public[1..33]),
+                        y: big_from_bytes_be(&public[33..65]),
+                        z: big_from_u64(1),
+                    };
+                    let point = jac_scalar_mul(&q,
+                        &big_from_bytes_be(&private));
+                    let (x, _) = jac_affine(&point);
+                    buffer_of(big_to_bytes_be(&x))
+                }
+                other => panic!(
+                    "host binding: diffieHellman {} not provided",
+                    other),
+            }
+        }
+        "pbkdf2Sync" => {
+            let pw = bytes_of(&harg(args, 0));
+            let salt = bytes_of(&harg(args, 1));
+            let iterations = harg(args, 2).to_num().max(1.0) as usize;
+            let keylen = harg(args, 3).to_num().max(0.0) as usize;
+            let algo = hstr(&harg(args, 4)).to_lowercase();
+            buffer_of(pbkdf2(&algo, &pw, &salt, iterations, keylen))
+        }
+        "scryptSync" => {
+            let pw = bytes_of(&harg(args, 0));
+            let salt = bytes_of(&harg(args, 1));
+            let keylen = harg(args, 2).to_num().max(0.0) as usize;
+            let opts = harg(args, 3);
+            let n = opts.get("N").to_num();
+            let r = opts.get("r").to_num();
+            let p = opts.get("p").to_num();
+            buffer_of(scrypt(&pw, &salt,
+                if n > 0.0 { n as usize } else { 16384 },
+                if r > 0.0 { r as usize } else { 8 },
+                if p > 0.0 { p as usize } else { 1 },
+                keylen))
+        }
+        "hkdfSync" => {
+            let ikm = bytes_of(&harg(args, 1));
+            let salt = bytes_of(&harg(args, 2));
+            let info = bytes_of(&harg(args, 3));
+            let keylen = harg(args, 4).to_num().max(0.0) as usize;
+            buffer_of(hkdf_sha256(&ikm, &salt, &info, keylen))
+        }
+        "getHashes" => Value::array(
+            ["sha1","sha224","sha256","sha384","sha512","md5"]
+                .iter().map(|s| Value::str(*s)).collect()),
+        "getCiphers" => Value::array(
+            ["aes-128-gcm","aes-192-gcm","aes-256-gcm","aes-128-cbc",
+             "aes-192-cbc","aes-256-cbc","aes-128-ctr","aes-256-ctr",
+             "aes-128-ecb","aes-256-ecb"]
+                .iter().map(|s| Value::str(*s)).collect()),
+        "constants" => Value::object(vec![]),
         _ => Value::Undefined,
     }
+}
+fn generate_key_pair(kind: &str, opts: &Value) -> (Vec<u8>, Vec<u8>) {
+    match kind {
+        "ed25519" => {
+            let seed = random_bytes(32);
+            (ed25519_public(&seed).0, seed)
+        }
+        "x25519" => {
+            let private = random_bytes(32);
+            let mut base = vec![9u8];
+            base.resize(32, 0);
+            (x25519(&private, &base), private)
+        }
+        "ec" => {
+            let curve = hstr(&opts.get("namedCurve"));
+            if curve != "P-256" && curve != "prime256v1"
+                && curve != "undefined" && !curve.is_empty() {
+                panic!("host binding: ec curve {} not provided", curve);
+            }
+            loop {
+                let private = random_bytes(32);
+                let scalar = big_from_bytes_be(&private);
+                if !big_is_zero(&scalar)
+                    && big_cmp(&scalar, &P256_N)
+                        == std::cmp::Ordering::Less {
+                    return (p256_public(&scalar), private);
+                }
+            }
+        }
+        other => panic!(
+            "host binding: generateKeyPairSync('{}') not provided \
+             (ed25519/x25519/ec P-256)", other),
+    }
+}
+fn pbkdf2(algo: &str, pw: &[u8], salt: &[u8], iterations: usize,
+          keylen: usize) -> Vec<u8> {
+    let hmac = |key: &[u8], data: &[u8]| -> Vec<u8> {
+        let block = if algo == "sha512" { 128 } else { 64 };
+        let mut k = if key.len() > block {
+            hash_digest(algo, key)
+        } else { key.to_vec() };
+        k.resize(block, 0);
+        let mut inner: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+        inner.extend_from_slice(data);
+        let ih = hash_digest(algo, &inner);
+        let mut outer: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+        outer.extend_from_slice(&ih);
+        hash_digest(algo, &outer)
+    };
+    let mut out = Vec::new();
+    let mut block_index = 1u32;
+    while out.len() < keylen {
+        let mut data = salt.to_vec();
+        data.extend_from_slice(&block_index.to_be_bytes());
+        let mut u = hmac(pw, &data);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = hmac(pw, &u);
+            for i in 0..t.len() { t[i] ^= u[i]; }
+        }
+        out.extend_from_slice(&t);
+        block_index += 1;
+    }
+    out.truncate(keylen);
+    out
 }
 fn hash_object(algo: String, hmac_key: Option<Vec<u8>>) -> Value {
     let data = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -10457,25 +12145,23 @@ fn hash_object(algo: String, hmac_key: Option<Vec<u8>>) -> Value {
         obj2.clone()
     }));
     obj.set("digest", Value::func(move |a: &[Value]| {
-        if algo != "sha256" {
-            panic!("host binding: createHash('{}') not provided \
-                (sha256 only)", algo);
-        }
         let digest = match &hmac_key {
-            None => sha256(&data.lock().unwrap()),
+            None => hash_digest(&algo, &data.lock().unwrap()),
             Some(key) => {
-                let mut k = if key.len() > 64 {
-                    sha256(key).to_vec()
+                let block = if algo == "sha512"
+                    || algo == "sha384" { 128 } else { 64 };
+                let mut k = if key.len() > block {
+                    hash_digest(&algo, key)
                 } else { key.clone() };
-                k.resize(64, 0);
+                k.resize(block, 0);
                 let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
                 let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
                 let mut inner = ipad;
                 inner.extend(data.lock().unwrap().iter());
-                let inner_hash = sha256(&inner);
+                let inner_hash = hash_digest(&algo, &inner);
                 let mut outer = opad;
                 outer.extend(inner_hash.iter());
-                sha256(&outer)
+                hash_digest(&algo, &outer)
             }
         };
         match hstr(&harg(a, 0)).as_str() {
@@ -10484,7 +12170,7 @@ fn hash_object(algo: String, hmac_key: Option<Vec<u8>>) -> Value {
             "base64" => Value::Str(base64_encode(&digest)),
             "latin1" | "binary" => Value::Str(digest.iter()
                 .map(|b| *b as char).collect()),
-            _ => buffer_of(digest.to_vec()),
+            _ => buffer_of(digest.clone()),
         }
     }));
     obj

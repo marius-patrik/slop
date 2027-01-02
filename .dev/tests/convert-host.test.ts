@@ -84,6 +84,40 @@ describe("host registry", () => {
       .toBeNull();
     expect(hostImportLossMessage("node:child_process",
       [{ imported: "spawn" }])).toBeNull();
+    // iter3 batch: real semantics, no loss
+    expect(hostImportLossMessage("node:crypto",
+      [{ imported: "generateKeyPairSync" }, { imported: "sign" },
+        { imported: "verify" }, { imported: "createCipheriv" },
+        { imported: "diffieHellman" }])).toBeNull();
+    expect(hostImportLossMessage("cbor-x",
+      [{ imported: "encode" }, { imported: "decode" }])).toBeNull();
+    expect(hostImportLossMessage("@noble/hashes/sha2.js",
+      [{ imported: "sha256" }, { imported: "sha384" }])).toBeNull();
+    expect(hostImportLossMessage("node:dns/promises",
+      [{ imported: "default" }, { imported: "lookup" }])).toBeNull();
+    expect(hostImportLossMessage("node:dgram",
+      [{ imported: "createSocket" }])).toBeNull();
+    expect(hostImportLossMessage("node:async_hooks",
+      [{ imported: "AsyncLocalStorage" }])).toBeNull();
+    expect(hostImportLossMessage("simple-git",
+      [{ imported: "simpleGit" }])).toBeNull();
+    expect(hostImportLossMessage("matter-js",
+      [{ imported: "default" }])).toBeNull();
+    // partial remainders are named, never "undefined"
+    for (const [src, sym] of [
+      ["@trpc/client", "createTRPCClient"],
+      ["better-auth/react", "createAuthClient"],
+      ["ai", "streamText"],
+      ["qrcode", "default"],
+      ["node:vm", "createContext"],
+    ] as const) {
+      const msg = hostImportLossMessage(src, [{ imported: sym }]);
+      expect(msg).toContain("partial");
+      expect(msg).not.toContain("undefined");
+    }
+    // provided helpers inside partial packages suppress
+    expect(hostImportLossMessage("ai",
+      [{ imported: "tool" }, { imported: "stepCountIs" }])).toBeNull();
   });
 
   test("frontend: provided imports emit no host-import loss", () => {
