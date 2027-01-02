@@ -58,6 +58,27 @@ function stripOptional(schema: JsonSchema): JsonSchema {
   return rest;
 }
 
+/**
+ * MCP projection policy, named once: procedures in the MCP transport's
+ * own namespace (`mcp.*` — token/grant management for the MCP surface
+ * itself) are not exposed as MCP tools. This mirrors the source app's
+ * own tool registry (DockFlow `packages/server/src/mcp/
+ * build-tool-registry.ts`: `if (path.startsWith('mcp.')) continue;`)
+ * and is a security boundary, not a loss: exposing token creation over
+ * MCP would let a tool caller mint its own credentials. Every other
+ * surface (axum /rpc, clap) still carries all procedures. The excluded
+ * set is enumerable from the registry via mcpExcludedProcedures, so
+ * tools + excluded == procedures always (DockFlow: 3,289 + 8 = 3,297).
+ */
+export const MCP_TRANSPORT_NAMESPACE = "mcp.";
+
+export function mcpExcludedProcedures(registry: Registry): string[] {
+  return registry.procedures
+    .filter((p) => p.id.startsWith(MCP_TRANSPORT_NAMESPACE))
+    .map((p) => p.id)
+    .sort();
+}
+
 export function generateMcpTools(registry: Registry): McpTool[] {
   const confirm = {
     type: "string",
@@ -71,7 +92,7 @@ export function generateMcpTools(registry: Registry): McpTool[] {
   };
   const tools: McpTool[] = [];
   for (const p of registry.procedures) {
-    if (p.id.startsWith("mcp.")) continue; // transport plumbing, as today
+    if (p.id.startsWith(MCP_TRANSPORT_NAMESPACE)) continue; // policy above
     const reserved: Record<string, JsonSchema> = p.kind === "mutation"
       ? { _confirm: confirm, _idempotencyKey: idempotency }
       : { _confirm: confirm };

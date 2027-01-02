@@ -8,6 +8,8 @@ export {
   generateCliRegistryJson,
   generateMcpTools,
   generateMcpToolsJson,
+  mcpExcludedProcedures,
+  MCP_TRANSPORT_NAMESPACE,
   generateRegistryJson,
   type McpTool,
 } from "./generate";

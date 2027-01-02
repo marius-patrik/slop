@@ -4,6 +4,7 @@ import {
   generateAxumTableDriven,
   generateClapModule,
   generateMcpTools,
+  mcpExcludedProcedures,
 } from "../../packages/kernel/src/convert/server/generate";
 import type { Registry } from "../../packages/kernel/src/convert/server/types";
 
@@ -95,5 +96,10 @@ describe("generateMcpTools", () => {
     const hprops = health.inputSchema.properties as Record<string, unknown>;
     expect(hprops._confirm).toBeDefined();
     expect(hprops._idempotencyKey).toBeUndefined();
+  });
+  test("excluded set is named and enumerable: tools + excluded == procedures", () => {
+    expect(mcpExcludedProcedures(registry)).toEqual(["mcp.createToken"]);
+    expect(tools.length + mcpExcludedProcedures(registry).length)
+      .toBe(registry.procedures.length);
   });
 });
