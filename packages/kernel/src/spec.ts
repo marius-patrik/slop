@@ -7,6 +7,8 @@ import { Losses } from "./loss";
 import { definePreset, getPreset, type LanguagePreset, type Semantics } from "./preset";
 import { canonicalizeMethods, exprStr, indent, mapExprs, stmtsStr, type StmtOpts } from "./emit";
 import "./langs/typescript";
+import { specFromDefinition } from "./preset-definition";
+import { kotlinDefinition, swiftDefinition } from "./preset-definitions";
 
 export type LanguageSpec = {
   name: string; extensions: string[]; semantics: Semantics;
@@ -264,19 +266,8 @@ export function presetFromSpec(spec: LanguageSpec): LanguagePreset {
   });
 }
 
-// Spec presets shipped: Kotlin + Swift (data only, ~15 lines each)
-presetFromSpec({
-  name: "Kotlin", extensions: ["kt", "kts"], fn: "fun", letConst: "val", letVar: "var", entry: "main",
-  print: "println", trueLit: "true", falseLit: "false", nullLit: "null", semi: false,
-  types: { int: "Int", float: "Double", bool: "Boolean", string: "String", void: "Unit", any: "Any" },
-  arrayOf: "List<{of}>",
-  semantics: { intOverflow: "wrap", division: "trunc", truthiness: "strict-bool", null: "null", string: "utf16", async: "coroutine", memory: "gc" },
-});
-presetFromSpec({
-  name: "Swift", extensions: ["swift"], fn: "func", letConst: "let", letVar: "var", entry: "top-level",
-  print: "print", trueLit: "true", falseLit: "false", nullLit: "nil", semi: false,
-  retArrow: " -> ",
-  types: { int: "Int", float: "Double", bool: "Bool", string: "String", void: "Void", any: "Any" },
-  arrayOf: "[{of}]",
-  semantics: { intOverflow: "panic", division: "trunc", truthiness: "strict-bool", null: "option", string: "utf8", async: "future", memory: "rc" },
-});
+// Spec presets shipped: Kotlin + Swift. Their tables live once, as
+// declarative definitions in preset-definitions.ts; the LanguageSpec
+// is derived, never hand-maintained in parallel.
+presetFromSpec(specFromDefinition(kotlinDefinition));
+presetFromSpec(specFromDefinition(swiftDefinition));

@@ -21,6 +21,12 @@ import {
   PresetCompileError, SEMANTICS_KEYS,
   type MappingEntry, type PresetPackage, type PresetRegistry,
 } from "./preset-registry";
+// preset-definition does not import this module, so no cycle: the
+// harvest -> definition bridge below derives from its schema.
+import {
+  packageFromDefinition, validateDefinition,
+  type LanguageDefinition, type NodeMapEntry,
+} from "./preset-definition";
 
 // ---------------------------------------------------------------- input
 
@@ -699,4 +705,191 @@ export async function harvestViaSpawner(
   } finally {
     await transport.dispose?.();
   }
+}
+
+// ------------------------------------------------- definition bridge
+
+export type DefinitionLspOptions = {
+  command: string; args?: string[]; pin?: string; languageId?: string;
+};
+
+/**
+ * Derive a draft LanguageDefinition from harvest proposals — the
+ * default "add a language" starting point. What the harvest can
+ * honestly supply becomes data; what it cannot stays visibly absent:
+ *
+ *   - nodeMap: decl/*, stmt/* and token/* proposals, each T1 with
+ *     its confidence + evidence in the note (unconfirmed, never T0);
+ *   - types: type/* proposals inverted to source-spelling -> ir:<kind>
+ *     (width/precision unknown from a name, so ir:int not ir:i64),
+ *     T1 object form for the same reason;
+ *   - idioms.calls: only the print spelling, the one IR-neutral call
+ *     the harvest identifies; other call/* proposals are stdlib
+ *     surface candidates, not idiom mappings;
+ *   - idioms.templates: {} — honestly empty. LSP yields no emission
+ *     templates; emitTemplate() refuses per construct until an
+ *     author writes them;
+ *   - semantics: present only when the author supplies them in opts.
+ *     Absent = draft (isDraft), exactly as preset-definition defines
+ *     it; harvest never infers them.
+ *
+ * The two hooks name the standing author work so it travels with the
+ * definition instead of living in a side document.
+ */
+export function definitionFromHarvest(
+  result: LspBootstrapResult,
+  opts?: { semantics?: Semantics; lsp?: DefinitionLspOptions },
+): LanguageDefinition {
+  const note = (p: PresetMappingProposal) =>
+    `LSP harvest proposal, unconfirmed (confidence ${p.confidence.toFixed(2)}): ` +
+    `${p.evidence[0] ?? p.key}`;
+  const nodeMap: Record<string, NodeMapEntry> = {};
+  const types: LanguageDefinition["types"] = {};
+  const typeConflicts: string[] = [];
+  let print: string | undefined;
+  for (const p of result.proposals) {
+    if (/^(decl|stmt|token)\//.test(p.key)) {
+      nodeMap[p.key] = { to: p.target, tier: "T1", note: note(p) };
+    } else if (p.key.startsWith("type/")) {
+      // Proposal key is the IR kind (type/int), target the source
+      // spelling (i32); the definition table is source -> IR.
+      const to = `ir:${p.key.slice("type/".length)}`;
+      if (types[p.target] === undefined)
+        types[p.target] = { to, tier: "T1", note: note(p) };
+      else
+        typeConflicts.push(`"${p.target}" also proposed as ${to}; kept first`);
+    } else if (p.key === "call/print") {
+      print = p.target;
+    }
+  }
+  print ??= result.specDraft.print;
+  const lsp = opts?.lsp ?? (result.server.command
+    ? { command: result.server.command, pin: result.server.version }
+    : undefined);
+  const def: LanguageDefinition = {
+    schema: "slop.language-definition/1",
+    id: result.language.id,
+    name: result.language.name,
+    version: result.packageDraft.version,
+    identity: {
+      extensions: result.language.extensions,
+      ...(lsp ? { lsp } : {}),
+    },
+    syntax: {
+      ...(result.capabilities.semanticTokens
+        ? { grammar: "lsp:semantic-tokens" } : {}),
+      nodeMap,
+      unmappedDefault: "refuse",
+    },
+    ...(opts?.semantics ? { semantics: opts.semantics } : {}),
+    types,
+    idioms: {
+      templates: {},
+      ...(print ? { calls: { print } } : {}),
+    },
+    hooks: [
+      { name: "harvest-unconfirmed",
+        why: "nodeMap/types/calls derive from unconfirmed LSP proposals " +
+          "(confidence < 1, provenance lsp-harvest); confirm each against " +
+          "fixtures (confirmProposals) before trusting it as a mapping" +
+          (typeConflicts.length
+            ? `; type conflicts for the author to adjudicate: ${typeConflicts.join("; ")}`
+            : "") },
+      { name: "templates-authored",
+        why: "LSP harvest supplies no emission templates, so idioms.templates " +
+          "is honestly empty and emission refuses per construct until an " +
+          "author writes templates proven by round-trip fixtures" },
+    ],
+    conformance: "P0",
+  };
+  // A definition with no extensions, a bad id, or partial author
+  // semantics is not a draft, it is broken — refuse it here by name.
+  validateDefinition(def);
+  return def;
+}
+
+export type AddLanguageViaLspOptions =
+  Parameters<typeof harvestViaTransport>[1] & {
+    /** Author-declared semantics; absent keeps the definition a draft. */
+    semantics?: Semantics;
+    /** The server identity recorded in the definition (pin it). */
+    lsp?: DefinitionLspOptions;
+  };
+
+export type AddLanguageViaLspResult = {
+  result: LspBootstrapResult;
+  definition: LanguageDefinition;
+  packageDraft: PresetPackage;
+  /** Author work the harvest cannot do, named in order. */
+  nextSteps: string[];
+};
+
+/**
+ * The default path for adding a language: harvest its own LSP server
+ * through the injected transport, derive the draft definition and
+ * registry package from the proposals, and name what remains author
+ * work. Nothing here confirms a proposal, declares semantics, writes
+ * a template, or invents a fixture expectation — those are the
+ * nextSteps, and the package stays draft until they are done.
+ * Caller owns the transport; it is not disposed here.
+ */
+export async function addLanguageViaLsp(
+  transport: LspTransport,
+  opts: AddLanguageViaLspOptions,
+): Promise<AddLanguageViaLspResult> {
+  const { semantics, lsp, ...harvestOpts } = opts;
+  const result = await harvestViaTransport(transport, {
+    ...harvestOpts,
+    languageId: harvestOpts.languageId ?? lsp?.languageId,
+    server: harvestOpts.server ?? (lsp
+      ? { command: [lsp.command, ...(lsp.args ?? [])].join(" "),
+          version: lsp.pin }
+      : undefined),
+  });
+  const definition = definitionFromHarvest(result, { semantics, lsp });
+  // packageFromDefinition stamps provenance "definition, confirmed";
+  // for a harvest draft that would break this module's honesty
+  // contract, so the draft package re-stamps every mapping as the
+  // unconfirmed lsp-harvest proposal it actually is, and stays
+  // draft even when the author already supplied semantics.
+  const derived = packageFromDefinition(definition);
+  const serverRef = [result.server.name, result.server.version]
+    .filter(Boolean).join(" ") || undefined;
+  const packageDraft: PresetPackage = {
+    ...derived,
+    draft: true,
+    description: `LSP-harvest draft${serverRef ? ` from ${serverRef}` : ""}; ` +
+      "unconfirmed proposals, templates unauthored" +
+      (semantics ? "" : ", semantics undeclared"),
+    mappings: (derived.mappings ?? []).map((m) => ({
+      ...m,
+      provenance: { source: "lsp-harvest", confirmed: false, ref: serverRef },
+    })),
+  };
+  const specMissing = result.specMissing.filter((f) => f !== "semantics");
+  const nextSteps = [
+    semantics
+      ? "prove the author-supplied semantics with fixtures; the harvest " +
+        "supplied no evidence for them"
+      : `declare semantics (${SEMANTICS_KEYS.join("/")}) from the language's ` +
+        "own documentation; LSP harvest cannot infer them and the " +
+        "definition stays a draft until they are authored",
+    "author idioms.templates (harvest emits none; templates is {}), " +
+      "proven by round-trip fixtures — emission refuses per construct " +
+      "until then",
+    `confirm or reject the ${result.proposals.length} unconfirmed harvest ` +
+      "proposals (confirmProposals); nodeMap/types are T1 proposals, " +
+      "not trusted entries",
+    "write conformance fixtures with real expectations (harvest fixtures " +
+      "are unconfirmed stubs, expected: null) and raise conformance " +
+      "above P0 only on fixture evidence",
+    ...(specMissing.length
+      ? [`supply the spec fields harvest could not evidence: ${specMissing.join(", ")}`]
+      : []),
+    ...(lsp?.pin
+      ? []
+      : ["pin the LSP server version (identity.lsp.pin) so re-harvests " +
+         "are reproducible"]),
+  ];
+  return { result, definition, packageDraft, nextSteps };
 }

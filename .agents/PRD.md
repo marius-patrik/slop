@@ -213,13 +213,22 @@ registry: every known format has a subset preset. Extensions are
 claims, not ownership; shared extensions (.m, .pl, .h, .v…) are
 reported as conflicts, never silently resolved.
 
-**Adding a language** — two paths, semantics block mandatory (all
-seven fields, no defaults):
-1. Spec preset (C-like languages, data only, ~15 lines).
-2. Hand preset with `definePreset`: lift parser for a named subset,
-   emit from IR, T1 bridges + T2 refusals, round-trip/cross tests,
-   one import line in `packages/kernel/src/langs/index.ts`.
-Target path (implemented 2027-01-01): declarative definition +
+**Adding a language** — default path (2027-01-02, PLAN 2):
+`add-language <name> [--lsp "cmd args"] [--ext ts] [--src fixture]`
+harvests the language's own LSP server live and derives a draft
+definition + registry package from the proposals
+(`addLanguageViaLsp` / `definitionFromHarvest`); semantics (all
+seven fields, no defaults), templates, proposal confirmation, and
+conformance fixtures remain named author work — harvest never
+supplies them. Builtin definitions (Rust, Blood, TypeScript,
+Kotlin, Swift) supply server/extension defaults. Fallbacks:
+spec preset (C-like, data only) and hand preset with
+`definePreset` for named-subset lift/emit. Preset tables derive
+from definitions: convert Rust/Blood presets are
+`emitPresetFromDefinition(definition)` shims (byte-identical to
+the former hand tables), Kotlin/Swift spec presets are
+`presetFromSpec(specFromDefinition(definition))`; the definition
+is the one canonical table. Declarative definition +
 LSP harvest. A language definition (`preset-definition.ts`, schema
 `slop.language-definition/1`: identity incl. LSP command+pin,
 syntax.nodeMap, semantics, types, effects, idioms.templates, seams,
@@ -232,20 +241,37 @@ and definition/references identity — unconfirmed, provenance-tagged,
 never auto-trusted; semantics are never harvested, always authored.
 Emitted code is verified by opening it in the target language's own
 server (`checkWithLsp` diagnostics oracle; pull-model diagnostics
-supported). Live proof `.dev/.dev/scripts/lsp-bootstrap-proof.ts`: Rust via
-rust-analyzer 1.101.0 — 10 capabilities, 29 proposals, oracle clean
-0 / broken syntax-error; Blood 0.0.30 (`blood lsp`) — 3 capabilities
-(documentSymbol/hover/definition only upstream), 7 proposals, oracle
-clean 0 / broken unbound_name. Hand definitions: 159 lines data-only
-for Rust+Blood+TypeScript vs 2,168-line hand Rust preset. Deviations
+supported). Live proof `.dev/scripts/lsp-bootstrap-proof.ts all` (2027-01-02,
+exit 0): Rust via rust-analyzer — 10 capabilities, 29 proposals,
+harvested draft definition 18 nodeMap/1 type, oracle clean 0 /
+broken syntax-error; Blood 0.0.30 (`blood lsp`) — 3 capabilities
+(documentSymbol/hover/definition only upstream), 7 proposals,
+draft 3 nodeMap/1 type, oracle clean 0 / broken unbound_name;
+TypeScript via typescript-language-server 6.1.0 (pinned in the
+definition; needs a workspace `typescript` install, proof pins
+5.9.3) — 9 capabilities, 24 proposals, draft 14 nodeMap/0 types
+(completion at probe evidences no keywords/types; named in
+specMissing), oracle clean 0 / broken 2552 undefinedName.
+Definitions: 371 lines data-only for 5 languages incl. the
+convert emit tables they now canonically own. Deviations
 from design §7A.1: semantics is the machine-checked 7-field block
 (extras as uninterpreted `semanticsExtra`), single `extends` +
 mixins, `{slot}` templates, TS data not `.df`. Retrofit boundary:
 convert frontend / AOT emitter stay hand code (named hooks); their
 tables are projected as definitions, not yet derived from them.
-Not done: TS live harvest, Blood signature-file parsing, preset ->
-generated LSP server, definition -> executable preset without spec
-bridge. Non-existing languages: definition + semantics, P0, no
+Generated LSP server for the IR: `lsp-server` CLI
+(`createIrLspServer`/`serveIrLsp` in `lsp-client.ts`) serves
+`slop.ir/1` JSON documents — documentSymbol/hover/definition/
+references/semanticTokens/completion/diagnostic (push+pull),
+all derived from `EXPR_TAGS`/`STMT_TAGS`/`IR_TAG_MAP`, unknown
+tags are severity-1 diagnostics at the exact span. Live loop
+verified 2027-01-02: harvesting slop's own IR server through
+`harvestViaTransport` yields 12 proposals; a bogus tag returns
+SLOP-LSP-201. Pattern-subtree tags are exempt from checking
+(no exported PATTERN_TAGS table yet; named in code).
+Not done: Blood signature-file parsing, definition -> executable
+preset without spec/emit bridge, PATTERN_TAGS export.
+Non-existing languages: definition + semantics, P0, no
 server to harvest yet.
 Frameworks/libraries: concept-table entries; pair mappings derive.
 
@@ -258,6 +284,7 @@ serialization/compression/decimal) with alias rename maps.
 `bun packages/kernel/src/cli.ts --help` is normative. Subcommands: `translate` (file /
 folder / .zip / GitHub repo), `framework`, `verify`, `corpus`,
 `list [--all]`, `presets [ref]`, `lsp-bootstrap <harvest.json>`,
+`add-language <name> [--lsp ..] [--ext ..] [--src ..]`, `lsp-server`,
 `stitch <app.json>|--capabilities`, `loss <report.json...>`,
 `verify-tiers`, `eject <dir> --out <dir>` / `eject --check <dir>`,
 `params <manifest.json> --src <dir>`, `schema-hash <value.json>`,
@@ -683,7 +710,7 @@ toolchain = skipped and named. Examples: `.dev/.dev/examples/add.py`/`add.ts`,
 |---|---|
 | Canonical IR, 2N adapters | Exists: one canonical IR (§4), PLAN 1 done 2027-01-02 |
 | Language = preset (data) | 455 presets, mostly hand-written; spec data presets exist |
-| LSP bootstrap | Prototype harvest -> draft; not default path |
+| LSP bootstrap | Default path 2027-01-02: add-language live harvest -> draft definition; Rust/Blood/TS proven; IR LSP server generated |
 | Non-existing languages | Possible via spec preset; no shipped example |
 | Markup/data/style | Built: Doc IR, taxonomy 455 formats |
 | Framework pairs | Built: 498 presets, 4,552 mappings, alias-level |

@@ -1,58 +1,9 @@
 import type { LanguagePreset } from "../preset.ts";
+import { emitPresetFromDefinition } from "../../../preset-definition.ts";
+import { rustDefinition } from "../../../preset-definitions.ts";
 
-/** Rust target preset — pure data for the generic engine. */
-export const rustPreset: LanguagePreset = {
-  name: "rust",
-  extension: "rs",
-  verifiedAgainst: "rustc 1.101.0",
-  syntax: {
-    pathSep: "::",
-    stmtTerminator: ";",
-    indent: "    ",
-    lineComment: "//",
-    pub: "pub ",
-    fn: "fn",
-    let: "let",
-    letMut: "let mut",
-    struct: "struct",
-    enum: "enum",
-    trait: "trait",
-    impl: "impl",
-    match: "match",
-    matchArm: "{pattern}{guard} => {body},",
-    closure: "|{params}| {body}",
-    derive: "#[derive({names})]",
-    borrowType: "&{ty}",
-    mutBorrowType: "&mut {ty}",
-    param: {
-      borrow: "{name}: &{ty}",
-      mut: "{name}: &mut {ty}",
-      move: "{name}: {ty}",
-      self: "&self",
-      selfMut: "&mut self",
-      selfMove: "self",
-    },
-    ref: "&{expr}",
-    refMut: "&mut {expr}",
-    deref: "*{expr}",
-    propagate: "{expr}?",
-    cast: "{expr} as {ty}",
-    range: "{from}..{to}",
-    rangeInclusive: "{from}..={to}",
-    variantUnit: "{name}",
-    variantTuple: "{name}({fields})",
-    variantNamed: "{name} { {fields} }",
-    structLit: "{path} { {fields} }",
-    methodStyle: "impl-block",
-    traitImpl: "impl-block",
-    selfName: "self",
-    stringQuote: '"',
-    literals: { true: "true", false: "false", null: "None" },
-  },
-  typeMap: {},
-  deriveMap: {},
-  nameMap: {},
-  operatorMap: {},
-  methodMap: {},
-  unsupported: {},
-};
+/** Rust target preset — derived from the canonical rustDefinition
+ *  (src/preset-definitions.ts); the emit table lives there, this is
+ *  only the derivation shim. */
+export const rustPreset: LanguagePreset =
+  emitPresetFromDefinition(rustDefinition);

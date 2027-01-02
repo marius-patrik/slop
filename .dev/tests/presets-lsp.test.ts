@@ -9,6 +9,10 @@ import {
   registerHarvestDraft, type LspHarvestInput, type LspTransport,
 } from "../../packages/kernel/src/lsp-bootstrap";
 import type { Semantics } from "../../packages/kernel/src/preset";
+import {
+  createIrLspServer, frameMessage, LspFrameParser, serveIrLsp,
+} from "../../packages/kernel/src/lsp-client";
+import { EXPR_TAGS, STMT_TAGS } from "../../packages/kernel/src/ir";
 
 const SEM: Semantics = {
   intOverflow: "panic", division: "trunc", truthiness: "strict-bool",
@@ -429,5 +433,408 @@ describe("LSP bootstrap", () => {
     expect(disposed).toBe(true);
     expect(r.server.command).toBe("toy-ls");
     expect(r.packageDraft.lsp?.command).toBe("toy-ls");
+  });
+});
+
+// ------------------------------------------------- generated IR LSP server
+
+const IR_URI = "file:///src/add.ir.json";
+const irModule = {
+  schema: "slop.ir/1",
+  id: "src/add.ts",
+  imports: [{
+    source: "./helper", resolved: "src/helper.ts", kind: "module",
+    bindings: [{ local: "helper", imported: "helper" }],
+  }],
+  exports: [{ local: "add", exported: "add" }],
+  types: [{ name: "Props", kind: "interface",
+    text: "interface Props { title: string }", line: 1 }],
+  body: [
+    { k: "fnDecl", name: "add", fn: { k: "fn", name: "add",
+      params: [
+        { pattern: { k: "name", name: "a" } },
+        { pattern: { k: "name", name: "b" } },
+      ],
+      body: [{ k: "return", value: { k: "binary", op: "+",
+        left: { k: "name", name: "a" },
+        right: { k: "call", callee: { k: "name", name: "helper" },
+          args: [{ expr: { k: "name", name: "b" } }] } } }],
+    } },
+    // tuplePat is a Pattern tag, not an expr/stmt tag: no diagnostic,
+    // and both bound names become symbols.
+    { k: "var", kind: "let", decls: [{
+      pattern: { k: "tuplePat", items: [
+        { k: "name", name: "count" }, { k: "name", name: "label" }] },
+      init: { k: "lit", value: 0 },
+    }] },
+    { k: "classDecl", name: "Widget", class: { k: "class", name: "Widget",
+      decorators: [], members: [
+        { kind: "field", name: "title", decorators: [] },
+        { kind: "method", name: "render", decorators: [],
+          value: { k: "fn", params: [], body: [
+            { k: "return", value: { k: "name", name: "add" } }] } },
+      ] } },
+    { k: "enum", name: "Legacy",
+      members: [{ name: "On", value: { k: "lit", value: 1 } }] },
+    { k: "structDecl", name: "Point",
+      fields: [{ name: "x", ty: "number" }, { name: "y", ty: "number" }] },
+    { k: "enumDecl", name: "Color",
+      variants: [{ name: "Red", fields: [] }] },
+    { k: "traitDecl", name: "Drawable",
+      methods: [{ name: "draw", params: [], retTy: "void" }] },
+    { k: "implDecl", trait: "Drawable", ty: "Point",
+      methods: [{ name: "draw", params: [], body: [] }] },
+    { k: "typeAlias", name: "UserId", ty: "string" },
+    { k: "constDecl", name: "MAX", ty: "number",
+      value: { k: "lit", value: 10 } },
+    { k: "constDecl", name: "total", value: { k: "call",
+      callee: { k: "name", name: "add" },
+      args: [{ expr: { k: "lit", value: 1 } }] } },
+  ],
+  losses: [],
+  lineCount: 40,
+};
+const irText = JSON.stringify(irModule, null, 2);
+
+/** LSP position of the nth (0-based) occurrence of `needle`, plus
+ *  `inside` characters into it. */
+function posOf(text: string, needle: string, occurrence = 0, inside = 1) {
+  let index = -1;
+  for (let i = 0; i <= occurrence; i++) {
+    index = text.indexOf(needle, index + 1);
+    if (index < 0) throw new Error(`needle not found: ${needle} #${occurrence}`);
+  }
+  const before = text.slice(0, index + inside);
+  return {
+    line: before.split("\n").length - 1,
+    character: before.length - (before.lastIndexOf("\n") + 1),
+  };
+}
+
+function openedIrServer(text = irText, uri = IR_URI) {
+  const server = createIrLspServer();
+  const call = (id: number, method: string, params?: unknown) =>
+    (server.handle({ jsonrpc: "2.0", id, method, params })[0] as any);
+  const notify = (method: string, params?: unknown) =>
+    server.handle({ jsonrpc: "2.0", method, params }) as any[];
+  const init = call(1, "initialize", { capabilities: {} });
+  notify("initialized", {});
+  const published = notify("textDocument/didOpen", {
+    textDocument: { uri, languageId: "slop-ir", version: 1, text },
+  });
+  return { server, call, notify, init, published };
+}
+
+describe("generated IR LSP server", () => {
+  test("initialize advertises the full generated surface; lifecycle", () => {
+    const { server, call, notify, init } = openedIrServer();
+    const caps = init.result.capabilities;
+    expect(caps.textDocumentSync).toEqual({ openClose: true, change: 1 });
+    expect(caps.documentSymbolProvider).toBe(true);
+    expect(caps.hoverProvider).toBe(true);
+    expect(caps.definitionProvider).toBe(true);
+    expect(caps.referencesProvider).toBe(true);
+    expect(caps.completionProvider).toBeDefined();
+    expect(caps.diagnosticProvider).toBeDefined();
+    expect(caps.semanticTokensProvider.full).toBe(true);
+    expect(caps.semanticTokensProvider.legend.tokenTypes)
+      .toContain("function");
+    expect(caps.semanticTokensProvider.legend.tokenModifiers)
+      .toEqual(["declaration", "readonly"]);
+    expect(init.result.serverInfo.name).toBe("slop-ir-lsp");
+
+    expect(call(99, "textDocument/rename", {}).error.code).toBe(-32601);
+    expect(call(100, "shutdown").result).toBeNull();
+    expect(server.shutdownReceived).toBe(true);
+    // After shutdown only exit is honoured.
+    expect(call(101, "textDocument/hover", {}).error.code).toBe(-32600);
+    notify("exit");
+    expect(server.exited).toBe(true);
+    expect(server.exitCode).toBe(0);
+
+    const abrupt = createIrLspServer();
+    abrupt.handle({ jsonrpc: "2.0", method: "exit" });
+    expect(abrupt.exitCode).toBe(1); // exit without shutdown
+  });
+
+  test("clean document: zero diagnostics, symbols from decls/types/imports", () => {
+    const { call, published } = openedIrServer();
+    expect(published).toHaveLength(1);
+    expect(published[0].method).toBe("textDocument/publishDiagnostics");
+    expect(published[0].params.diagnostics).toEqual([]);
+    const pull = call(2, "textDocument/diagnostic",
+      { textDocument: { uri: IR_URI } });
+    expect(pull.result).toEqual({ kind: "full", items: [] });
+
+    const symbols = call(3, "textDocument/documentSymbol",
+      { textDocument: { uri: IR_URI } }).result;
+    expect(symbols.map((s: any) => s.name)).toEqual([
+      "helper", "Props", "add", "count", "label", "Widget", "Legacy",
+      "Point", "Color", "Drawable", "Point", "UserId", "MAX", "total",
+    ]);
+    // First symbol per name: Point is both the structDecl and the
+    // implDecl that implements Drawable for it.
+    const byName = new Map<string, any>();
+    for (const s of symbols) if (!byName.has(s.name)) byName.set(s.name, s);
+    expect(byName.get("add").kind).toBe(12); // Function
+    expect(byName.get("Widget").kind).toBe(5); // Class
+    expect(byName.get("Point").kind).toBe(23); // Struct (first Point)
+    expect(byName.get("Color").kind).toBe(10); // Enum
+    expect(byName.get("Drawable").kind).toBe(11); // Interface
+    expect(byName.get("MAX").kind).toBe(14); // Constant
+    expect(byName.get("count").kind).toBe(13); // Variable
+    expect(byName.get("helper").detail).toContain('from "./helper"');
+    // Children: class members, struct fields, variants, trait methods.
+    expect(byName.get("Widget").children.map((s: any) => s.name))
+      .toEqual(["title", "render"]);
+    expect(byName.get("Point").children.map((s: any) => s.name))
+      .toEqual(["x", "y"]);
+    expect(byName.get("Color").children.map((s: any) => s.name))
+      .toEqual(["Red"]);
+    expect(byName.get("Drawable").children.map((s: any) => s.name))
+      .toEqual(["draw"]);
+    // selectionRange covers exactly the name text in the JSON.
+    const add = byName.get("add");
+    const line = irText.split("\n")[add.selectionRange.start.line];
+    expect(line.slice(add.selectionRange.start.character,
+      add.selectionRange.end.character)).toBe("add");
+    expect(add.range).toEqual(add.selectionRange);
+  });
+
+  test("hover derives tag and declaration descriptions from the tables", () => {
+    const { call } = openedIrServer();
+    const tagHover = call(2, "textDocument/hover", {
+      textDocument: { uri: IR_URI },
+      position: posOf(irText, '"fnDecl"'),
+    }).result;
+    expect(tagHover.contents.value).toContain("**fnDecl**");
+    expect(tagHover.contents.value).toContain("stmt tag");
+    expect(tagHover.contents.value).toContain(
+      `STMT_TAGS[${STMT_TAGS.indexOf("fnDecl")}]`);
+    expect(tagHover.contents.value).toContain("decl/fn"); // IR_TAG_MAP
+
+    const exprHover = call(3, "textDocument/hover", {
+      textDocument: { uri: IR_URI },
+      position: posOf(irText, '"binary"'),
+    }).result;
+    expect(exprHover.contents.value).toContain("expr tag");
+
+    // Third `"add"` string is the fnDecl name (after exports local/exported).
+    const declHover = call(4, "textDocument/hover", {
+      textDocument: { uri: IR_URI },
+      position: posOf(irText, '"add"', 2),
+    }).result;
+    expect(declHover.contents.value).toContain("**add**");
+    expect(declHover.contents.value).toContain("fnDecl declaration");
+    expect(declHover.contents.value).toContain("src/add.ts");
+  });
+
+  test("definition and references follow declaration name occurrences", () => {
+    const { call } = openedIrServer();
+    // Last `"add"` is the callee reference inside constDecl total.
+    const occurrences = irText.split('"add"').length - 1;
+    const referencePos = posOf(irText, '"add"', occurrences - 1);
+    const definition = call(2, "textDocument/definition", {
+      textDocument: { uri: IR_URI }, position: referencePos,
+    }).result;
+    expect(definition).toHaveLength(1);
+    expect(definition[0].uri).toBe(IR_URI);
+    const declLine = irText.split("\n")[definition[0].range.start.line];
+    // Pretty JSON: the fnDecl tag sits on the line above its name.
+    expect(irText.split("\n")[definition[0].range.start.line - 1])
+      .toContain('"k": "fnDecl"');
+    expect(declLine.slice(definition[0].range.start.character,
+      definition[0].range.end.character)).toBe("add");
+
+    const references = call(3, "textDocument/references", {
+      textDocument: { uri: IR_URI }, position: referencePos,
+      context: { includeDeclaration: true },
+    }).result;
+    // exports local+exported, fnDecl name, fn name, render body, total.
+    expect(references).toHaveLength(occurrences);
+    const withoutDecl = call(4, "textDocument/references", {
+      textDocument: { uri: IR_URI }, position: referencePos,
+      context: { includeDeclaration: false },
+    }).result;
+    expect(withoutDecl).toHaveLength(occurrences - 1);
+    expect(withoutDecl).not.toContainEqual(definition[0]);
+  });
+
+  test("semantic tokens delta-encode declaration names", () => {
+    const { call, init } = openedIrServer();
+    const legend = init.result.capabilities
+      .semanticTokensProvider.legend;
+    const { data } = call(2, "textDocument/semanticTokens/full",
+      { textDocument: { uri: IR_URI } }).result;
+    expect(data.length % 5).toBe(0);
+    const lines = irText.split("\n");
+    const decoded: { name: string; type: string; modifiers: number }[] = [];
+    let line = 0, character = 0;
+    for (let i = 0; i < data.length; i += 5) {
+      line += data[i];
+      character = data[i] === 0 ? character + data[i + 1] : data[i + 1];
+      decoded.push({
+        name: lines[line].slice(character, character + data[i + 2]),
+        type: legend.tokenTypes[data[i + 3]],
+        modifiers: data[i + 4],
+      });
+    }
+    const names = decoded.map((t) => t.name);
+    for (const expected of ["helper", "Props", "add", "count", "Widget",
+      "title", "render", "Point", "x", "Color", "Red", "Drawable",
+      "draw", "UserId", "MAX", "total"])
+      expect(names).toContain(expected);
+    expect(decoded.find((t) => t.name === "add")!.type).toBe("function");
+    expect(decoded.find((t) => t.name === "helper")!.type).toBe("namespace");
+    // Every token is a declaration; MAX is also readonly.
+    expect(decoded.every((t) => (t.modifiers & 1) === 1)).toBe(true);
+    expect(decoded.find((t) => t.name === "MAX")!.modifiers & 2).toBe(2);
+  });
+
+  test("completion offers every IR tag plus declaration names", () => {
+    const { call } = openedIrServer();
+    const { items } = call(2, "textDocument/completion", {
+      textDocument: { uri: IR_URI }, position: { line: 0, character: 0 },
+    }).result;
+    const labels = items.map((i: any) => i.label);
+    for (const tag of [...EXPR_TAGS, ...STMT_TAGS])
+      expect(labels).toContain(tag);
+    // Tags in both tables complete once, labelled as both.
+    expect(labels.filter((l: string) => l === "block")).toHaveLength(1);
+    expect(items.find((i: any) => i.label === "block").detail)
+      .toContain("expr+stmt");
+    for (const name of ["add", "helper", "Props", "Point", "MAX"])
+      expect(labels).toContain(name);
+    expect(labels).toContain("slop.ir/1");
+    expect(items.find((i: any) => i.label === "fnDecl").detail)
+      .toContain("stmt tag");
+  });
+
+  test("unknown expr/stmt tags are errors at the tag itself", () => {
+    const bad = JSON.stringify({
+      schema: "slop.ir/1", id: "src/bad.ts", imports: [], exports: [],
+      types: [], losses: [], lineCount: 3,
+      body: [
+        { k: "watDecl", name: "x" },
+        { k: "fnDecl", name: "f", fn: { k: "fn", params: [], body: [
+          { k: "expr", expr: { k: "nopeExpr" } }] } },
+      ],
+    }, null, 2);
+    const { call, published } = openedIrServer(bad);
+    const diagnostics = published[0].params.diagnostics;
+    expect(diagnostics).toHaveLength(2);
+    expect(diagnostics.every((d: any) => d.severity === 1)).toBe(true);
+    expect(diagnostics.map((d: any) => d.code))
+      .toEqual(["SLOP-LSP-201", "SLOP-LSP-201"]);
+    expect(diagnostics[0].message).toContain('unknown-tag: "watDecl"');
+    expect(diagnostics[1].message).toContain('unknown-tag: "nopeExpr"');
+    const lines = bad.split("\n");
+    for (const [diagnostic, tag] of
+      [[diagnostics[0], "watDecl"], [diagnostics[1], "nopeExpr"]] as const) {
+      const { start, end } = diagnostic.range;
+      expect(lines[start.line].slice(start.character, end.character))
+        .toBe(tag);
+    }
+    const pull = call(2, "textDocument/diagnostic",
+      { textDocument: { uri: IR_URI } }).result;
+    expect(pull.items).toEqual(diagnostics);
+  });
+
+  test("invalid JSON, missing schema/id are named diagnostics", () => {
+    const broken = openedIrServer("{ nope");
+    const invalid = broken.published[0].params.diagnostics;
+    expect(invalid).toHaveLength(1);
+    expect(invalid[0].severity).toBe(1);
+    expect(invalid[0].message).toContain("invalid-json:");
+    expect(broken.call(2, "textDocument/documentSymbol",
+      { textDocument: { uri: IR_URI } }).result).toEqual([]);
+
+    const bare = openedIrServer(JSON.stringify({ body: [] }));
+    const warnings = bare.published[0].params.diagnostics;
+    expect(warnings.every((d: any) => d.severity === 2)).toBe(true);
+    expect(warnings.map((d: any) => d.message.split(":")[0]).sort())
+      .toEqual(["missing-id", "missing-schema"]);
+
+    const wrongSchema = openedIrServer(JSON.stringify(
+      { schema: "slop.ir/99", id: "src/x.ts", body: [] }));
+    expect(wrongSchema.published[0].params.diagnostics[0].message)
+      .toContain('unknown-schema: "slop.ir/99"');
+  });
+
+  test("ConvertBundle documents span modules; didChange/didClose publish", () => {
+    const bundle = JSON.stringify({
+      schema: "slop.convert/1", root: ".",
+      modules: [
+        { id: "src/a.ts", imports: [], exports: [], types: [],
+          losses: [], lineCount: 1,
+          body: [{ k: "fnDecl", name: "alpha",
+            fn: { k: "fn", params: [], body: [] } }] },
+        { id: "src/b.ts", imports: [], exports: [], types: [],
+          losses: [], lineCount: 1,
+          body: [{ k: "constDecl", name: "beta",
+            value: { k: "lit", value: 2 } }] },
+      ],
+      components: [], functions: [], procedures: [], losses: [],
+      stats: { files: 2, filesZeroT2: 2, filesZeroLoss: 2, ms: 1,
+        lossesByConstruct: [] },
+    }, null, 2);
+    const { call, notify, published } = openedIrServer(bundle);
+    expect(published[0].params.diagnostics).toEqual([]);
+    const symbols = call(2, "textDocument/documentSymbol",
+      { textDocument: { uri: IR_URI } }).result;
+    expect(symbols.map((s: any) => s.name)).toEqual(["alpha", "beta"]);
+
+    // Full-sync change to a broken document, then back to clean.
+    const brokenChange = notify("textDocument/didChange", {
+      textDocument: { uri: IR_URI, version: 2 },
+      contentChanges: [{ text: JSON.stringify(
+        { schema: "slop.ir/1", id: "src/a.ts",
+          body: [{ k: "nopeStmt" }] }) }],
+    });
+    expect(brokenChange[0].params.diagnostics).toHaveLength(1);
+    expect(brokenChange[0].params.version).toBe(2);
+    const fixedChange = notify("textDocument/didChange", {
+      textDocument: { uri: IR_URI, version: 3 },
+      contentChanges: [{ text: bundle }],
+    });
+    expect(fixedChange[0].params.diagnostics).toEqual([]);
+    const closed = notify("textDocument/didClose",
+      { textDocument: { uri: IR_URI } });
+    expect(closed[0].params).toEqual({ uri: IR_URI, diagnostics: [] });
+  });
+
+  test("serveIrLsp runs the framed stdio loop end to end", async () => {
+    const framed = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+      { jsonrpc: "2.0", method: "initialized", params: {} },
+      { jsonrpc: "2.0", method: "textDocument/didOpen", params: {
+        textDocument: { uri: IR_URI, languageId: "slop-ir",
+          version: 1, text: irText } } },
+      { jsonrpc: "2.0", id: 2, method: "shutdown" },
+      { jsonrpc: "2.0", method: "exit" },
+    ].map(frameMessage);
+    const all = new Uint8Array(
+      framed.reduce((sum, chunk) => sum + chunk.length, 0));
+    let at = 0;
+    for (const chunk of framed) { all.set(chunk, at); at += chunk.length; }
+    async function* splitInput() {
+      // Deliberately unaligned chunks: framing must reassemble.
+      for (let i = 0; i < all.length; i += 7)
+        yield all.slice(i, i + 7);
+    }
+    const written: Uint8Array[] = [];
+    const code = await serveIrLsp({
+      input: splitInput(),
+      write: (chunk) => { written.push(chunk); },
+    });
+    expect(code).toBe(0);
+    const parser = new LspFrameParser();
+    const messages = written.flatMap((chunk) => parser.push(chunk)) as any[];
+    expect(messages.map((m) => m.method ?? `result:${m.id}`)).toEqual([
+      "result:1", "textDocument/publishDiagnostics", "result:2",
+    ]);
+    expect(messages[0].result.serverInfo.name).toBe("slop-ir-lsp");
+    expect(messages[1].params.diagnostics).toEqual([]);
+    expect(messages[2].result).toBeNull();
   });
 });

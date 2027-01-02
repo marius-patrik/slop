@@ -55,6 +55,59 @@ export const rustDefinition: LanguageDefinition = {
   seams: ["ffi-c", "wasm-component"],
   hooks: [{ name: "macro-expansion", why: "proc macros are arbitrary compile-time code" },
           { name: "borrow-check", why: "ownership validity is rustc's verdict, not a table" }],
+  verifiedAgainst: "rustc 1.101.0",
+  emit: {
+    syntax: {
+      pathSep: "::",
+      stmtTerminator: ";",
+      indent: "    ",
+      lineComment: "//",
+      pub: "pub ",
+      fn: "fn",
+      let: "let",
+      letMut: "let mut",
+      struct: "struct",
+      enum: "enum",
+      trait: "trait",
+      impl: "impl",
+      match: "match",
+      matchArm: "{pattern}{guard} => {body},",
+      closure: "|{params}| {body}",
+      derive: "#[derive({names})]",
+      borrowType: "&{ty}",
+      mutBorrowType: "&mut {ty}",
+      param: {
+        borrow: "{name}: &{ty}",
+        mut: "{name}: &mut {ty}",
+        move: "{name}: {ty}",
+        self: "&self",
+        selfMut: "&mut self",
+        selfMove: "self",
+      },
+      ref: "&{expr}",
+      refMut: "&mut {expr}",
+      deref: "*{expr}",
+      propagate: "{expr}?",
+      cast: "{expr} as {ty}",
+      range: "{from}..{to}",
+      rangeInclusive: "{from}..={to}",
+      variantUnit: "{name}",
+      variantTuple: "{name}({fields})",
+      variantNamed: "{name} { {fields} }",
+      structLit: "{path} { {fields} }",
+      methodStyle: "impl-block",
+      traitImpl: "impl-block",
+      selfName: "self",
+      stringQuote: '"',
+      literals: { true: "true", false: "false", null: "None" },
+    },
+    typeMap: {},
+    deriveMap: {},
+    nameMap: {},
+    operatorMap: {},
+    methodMap: {},
+    unsupported: {},
+  },
   conformance: "P1",
 };
 
@@ -108,6 +161,75 @@ export const bloodDefinition: LanguageDefinition = {
   seams: ["ffi-ptr"],
   hooks: [{ name: "derive-expansion", why: "@derive runs Blood functions at compile time" },
           { name: "ownership-check", why: "Blood's checker is the oracle; gaps upstream named" }],
+  verifiedAgainst: "blood 0.0.30 (#b47e811c)",
+  emit: {
+    syntax: {
+      pathSep: ".",
+      stmtTerminator: "",
+      indent: "    ",
+      lineComment: "//",
+      namespace: "namespace {name}",
+      pub: "pub ",
+      fn: "fn",
+      let: "let",
+      letMut: "let", // Blood let is mutable by default; no let mut
+      struct: "struct",
+      enum: "enum",
+      trait: "trait",
+      impl: "impl",
+      match: "match",
+      matchArm: "{pattern}{guard} => {body},",
+      closure: "{ {params} => {body} }",
+      derive: "@derive({names})",
+      borrowType: "view {ty}",
+      mutBorrowType: "mut {ty}",
+      param: {
+        borrow: "{name}: {ty}", // params borrow by default
+        mut: "mut {name}: {ty}",
+        move: "move {name}: {ty}",
+        self: "self_: {ty}",
+        selfMut: "mut self_: {ty}",
+        selfMove: "move self_: {ty}",
+      },
+      ref: "{expr}", // borrows are implicit at use sites
+      refMut: "mut {expr}",
+      deref: "{expr}",
+      propagate: "{expr}?",
+      cast: "{expr}.to_{ty}()", // no `as` in Blood
+      range: "{from}..{to}",
+      rangeInclusive: "{from}..={to}",
+      variantUnit: "{name}",
+      variantTuple: "{name}({fields})",
+      variantNamed: "{name} { {fields} }",
+      structLit: "{path} { {fields} }",
+      methodStyle: "qualified-fn", // pub fn Line.total(l: Line) -> u64
+      traitImpl: "impl-block", // verified blood 0.0.30: impl Trait for T { .. }
+      selfName: "self_",
+      stringQuote: '"',
+      literals: { true: "true", false: "false", null: ".None" },
+    },
+    typeMap: {
+      String: "str",
+      "&str": "str",
+      str: "str",
+      usize: "u64",
+      isize: "i64",
+      char: "u32",
+      HashMap: "Map",
+      HashSet: "Set",
+      BTreeMap: "Map",
+      BTreeSet: "Set",
+    },
+    deriveMap: { Clone: null, Copy: "Copy", Debug: "Show", PartialEq: "Eq", Eq: "Eq", Hash: "Hash", Default: null, Serialize: "std.Json", Deserialize: "std.Json" },
+    nameMap: { Some: "Option.Some", None: "Option.None", Ok: "Result.Ok", Err: "Result.Err" },
+    operatorMap: {},
+    methodMap: {},
+    unsupported: {
+      "rust/macro": "macros have no Blood equivalent; expansion required before emission",
+      "rust/lifetime": "Blood ownership has no lifetimes; borrows re-derived by checker",
+      "dyn-trait": "Blood has no dyn; use enum or generic bound",
+    },
+  },
   conformance: "P0",
 };
 
@@ -117,7 +239,7 @@ export const typescriptDefinition: LanguageDefinition = {
   identity: {
     extensions: ["ts", "tsx"],
     lsp: { command: "typescript-language-server", args: ["--stdio"],
-           languageId: "typescript" },
+           pin: "6.1.0", languageId: "typescript" },
     signatures: ["lib.d.ts"],
   },
   syntax: {
@@ -154,6 +276,95 @@ export const typescriptDefinition: LanguageDefinition = {
   conformance: "P1",
 };
 
+
+// Kotlin + Swift: spec-preset languages (src/spec.ts). The definition
+// is the one canonical table; spec.ts derives its LanguageSpec from
+// here via specFromDefinition. nodeMap is minimal and honest: only
+// what the spec lift actually normalises today.
+export const kotlinDefinition: LanguageDefinition = {
+  schema: "slop.language-definition/1",
+  id: "lang/kotlin", name: "Kotlin", version: "0.1.0",
+  identity: {
+    extensions: ["kt", "kts"],
+    lsp: { command: "kotlin-language-server", languageId: "kotlin" },
+  },
+  syntax: {
+    grammar: "tree-sitter:kotlin",
+    unmappedDefault: "refuse",
+    nodeMap: {
+      function_declaration: { to: "ir:fn" },
+      class_declaration: { to: "ir:struct", tier: "T1",
+        note: "data/sealed/object class + primary-constructor properties keyword-normalised by spec lift" },
+      when_expression: { to: "ir:match", tier: "T1",
+        note: "when normalised to switch shape by spec lift; exhaustiveness unchecked" },
+      suspend_function: { to: "ir:fn", tier: "T1",
+        note: "suspend fun normalised to async; coroutine semantics not modelled" },
+    },
+  },
+  semantics: { intOverflow: "wrap", division: "trunc", truthiness: "strict-bool",
+    null: "null", string: "utf16", async: "coroutine", memory: "gc" },
+  types: { Int: "ir:i64", Double: "ir:f64", Boolean: "ir:bool",
+    String: "ir:string", Unit: "ir:void", Any: "ir:any" },
+  idioms: {
+    naming: "camelCase", errorStyle: "exceptions",
+    templates: {
+      "ir:fn": "fun {name}({params}): {ret} {\n{body}\n}",
+      "ir:let": "val {name} = {value}",
+      "ir:return": "return {value}",
+    },
+    calls: { print: "println" },
+    fn: "fun", letConst: "val", letVar: "var",
+    literals: { true: "true", false: "false", null: "null" },
+    semi: false, entry: "main", arrayOf: "List<{of}>",
+  },
+  hooks: [{ name: "spec-lift",
+    why: "keyword-normalise to TypeScript shape, reuse TS lift (T1) until a hand preset replaces it" }],
+  conformance: "P0",
+};
+
+export const swiftDefinition: LanguageDefinition = {
+  schema: "slop.language-definition/1",
+  id: "lang/swift", name: "Swift", version: "0.1.0",
+  identity: {
+    extensions: ["swift"],
+    lsp: { command: "sourcekit-lsp", languageId: "swift" },
+  },
+  syntax: {
+    grammar: "tree-sitter:swift",
+    unmappedDefault: "refuse",
+    nodeMap: {
+      function_declaration: { to: "ir:fn" },
+      struct_declaration: { to: "ir:struct", tier: "T1",
+        note: "struct normalised to class shape by spec lift; value semantics not modelled" },
+      class_declaration: { to: "ir:struct", tier: "T1",
+        note: "reference semantics bridge via spec lift" },
+      do_catch_statement: { to: "ir:try", tier: "T1",
+        note: "do/catch + try/throws keyword-normalised by spec lift" },
+    },
+  },
+  semantics: { intOverflow: "panic", division: "trunc", truthiness: "strict-bool",
+    null: "option", string: "utf8", async: "future", memory: "rc" },
+  types: { Int: "ir:i64", Double: "ir:f64", Bool: "ir:bool",
+    String: "ir:string", Void: "ir:void", Any: "ir:any" },
+  idioms: {
+    naming: "camelCase", errorStyle: "exceptions",
+    templates: {
+      "ir:fn": "func {name}({params}) -> {ret} {\n{body}\n}",
+      "ir:let": "let {name} = {value}",
+      "ir:return": "return {value}",
+    },
+    calls: { print: "print" },
+    fn: "func", letConst: "let", letVar: "var",
+    literals: { true: "true", false: "false", null: "nil" },
+    semi: false, entry: "top-level", retArrow: " -> ",
+    arrayOf: "[{of}]",
+  },
+  hooks: [{ name: "spec-lift",
+    why: "keyword-normalise to TypeScript shape, reuse TS lift (T1) until a hand preset replaces it" }],
+  conformance: "P0",
+};
+
 export const builtinDefinitions: LanguageDefinition[] = [
   rustDefinition, bloodDefinition, typescriptDefinition,
+  kotlinDefinition, swiftDefinition,
 ];

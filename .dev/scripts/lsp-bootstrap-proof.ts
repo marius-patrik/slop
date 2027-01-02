@@ -1,19 +1,22 @@
 // Live LSP-bootstrap proof (§7A.3 / §7A.6 spike measurement):
-// harvest Rust from rust-analyzer and Blood from `blood lsp`, with
-// only the declarative definitions in src/preset-definitions.ts as
-// hand-written input. Prints JSON: proposals by classification,
-// capabilities, diagnostics-oracle verdicts, hand-written size.
+// harvest Rust from rust-analyzer, Blood from `blood lsp`, and
+// TypeScript from typescript-language-server (pinned, via bun x),
+// with only the declarative definitions in src/preset-definitions.ts
+// as hand-written input. Prints JSON: proposals by classification,
+// capabilities, diagnostics-oracle verdicts, the draft definition
+// derived from the harvest, hand-written size.
 //
-//   bun .dev/scripts/lsp-bootstrap-proof.ts [rust|blood|all]
+//   bun .dev/scripts/lsp-bootstrap-proof.ts [rust|blood|ts|all]
 //
 // Requires: rust-analyzer on PATH (or ~/.cargo/bin), blood installed
-// (~/.blood/bin/blood). Missing server = named skip, exit 2.
+// (~/.blood/bin/blood), bun (fetches the pinned TS server). Missing
+// server = named skip, exit 2.
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnLspServer, checkWithLsp } from "../../packages/kernel/src/lsp-client";
-import { harvestViaTransport } from "../../packages/kernel/src/lsp-bootstrap";
-import { definitionSize } from "../../packages/kernel/src/preset-definition";
-import { rustDefinition, bloodDefinition } from "../../packages/kernel/src/preset-definitions";
+import { definitionFromHarvest, harvestViaTransport } from "../../packages/kernel/src/lsp-bootstrap";
+import { definitionSize, isDraft } from "../../packages/kernel/src/preset-definition";
+import { rustDefinition, bloodDefinition, typescriptDefinition } from "../../packages/kernel/src/preset-definitions";
 import type { LanguageDefinition } from "../../packages/kernel/src/preset-definition";
 
 const ROOT = join(process.env.HOME!, "workspace/tmp-work/lsp-proof");
@@ -42,10 +45,27 @@ test "shapes" {
     assert area(Shape.Dot) == 0
 }
 `;
+const TS_SRC = `export interface Point {
+  x: number; y: number; label: string; visible: boolean;
+}
+export enum ShapeKind { Dot, Line }
+export class Segment {
+  constructor(public a: Point, public b: Point) {}
+  span(): number { return this.b.x - this.a.x; }
+}
+export function area(p: Point): number { return p.x * p.y; }
+const kind: ShapeKind = ShapeKind.Line;
+console.log(area({ x: 2, y: 3, label: "p", visible: true }), kind);
+`;
 
 function findBin(candidates: string[]): string | null {
   for (const c of candidates) if (existsSync(c)) return c;
   return null;
+}
+
+function onPath(bin: string): boolean {
+  return (process.env.PATH ?? "").split(":")
+    .some((dir) => dir && existsSync(join(dir, bin)));
 }
 
 async function prove(
@@ -59,6 +79,12 @@ async function prove(
       `[package]\nname = "lsp-proof"\nversion = "0.1.0"\nedition = "2021"\n`);
   if (def.id === "lang/blood")
     writeFileSync(join(dir, "package.blood"), `Package { name: "app" }\n`);
+  if (def.id === "lang/typescript")
+    writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({
+      compilerOptions: { target: "ES2022", module: "commonjs",
+        strict: true, noEmit: true },
+      include: ["src"],
+    }) + "\n");
   const path = join(dir, "src", file);
   writeFileSync(path, source);
   const uri = `file://${path}`;
@@ -104,6 +130,12 @@ async function prove(
     const byClass: Record<string, number> = {};
     for (const p of result.proposals)
       byClass[p.classification] = (byClass[p.classification] ?? 0) + 1;
+    // The default add-a-language path, measured: what definition the
+    // harvest alone derives (no author semantics => draft: true).
+    const harvested = definitionFromHarvest(result, {
+      lsp: { command, args, pin: def.identity.lsp?.pin,
+             languageId: def.identity.lsp?.languageId },
+    });
     return {
       language: def.id, server: result.server,
       capabilities: Object.entries(result.capabilities)
@@ -119,6 +151,9 @@ async function prove(
         brokenErrors: brokenDiags.filter((d) => d.severity === 1)
           .map((d) => `${d.code ?? ""} ${d.message}`),
       },
+      harvestedDefinition: { ...definitionSize(harvested),
+        draft: isDraft(harvested),
+        calls: harvested.idioms.calls ?? {} },
       handDefinition: definitionSize(def),
     };
   } finally {
@@ -146,12 +181,37 @@ if (which === "all" || which === "blood") {
     "namespace app\npub fn broken() -> i64 { undefined_name }\n",
     { line: 5, character: 8 });
 }
+if (which === "all" || which === "ts") {
+  if (!onPath("bun")) { out.ts = "SKIP bun not on PATH"; skipped = true; }
+  else {
+    // typescript-language-server refuses to initialize without a
+    // typescript installation in the workspace; pin one into the
+    // proof workspace (cached after first run).
+    const dir = join(ROOT, "typescript");
+    mkdirSync(dir, { recursive: true });
+    if (!existsSync(join(dir, "node_modules/typescript/package.json"))) {
+      writeFileSync(join(dir, "package.json"), JSON.stringify({
+        name: "lsp-proof-typescript", private: true,
+        dependencies: { typescript: "5.9.3" },
+      }) + "\n");
+      const install = Bun.spawnSync(["bun", "install"], { cwd: dir });
+      if (install.exitCode !== 0)
+        throw new Error(`bun install typescript@5.9.3 in ${dir} failed ` +
+          `(exit ${install.exitCode}): ${install.stderr.toString().slice(-500)}`);
+    }
+    out.ts = await prove(typescriptDefinition, "bun",
+      ["x", "typescript-language-server@6.1.0", "--stdio"],
+      dir, "main.ts", TS_SRC,
+      "export function broken(): number { return undefinedName; }\n",
+      { line: 10, character: 18 });
+  }
+}
 // Hand-written definition lines (the authoring cost being measured).
 const defsSource = readFileSync(
   join(import.meta.dir, "../../packages/kernel/src/preset-definitions.ts"), "utf8");
 out.handWritten = {
   presetDefinitionsLines: defsSource.split("\n").length,
-  note: "3 languages, data only; compare src/langs/*.ts hand presets + src/convert/frontend+ aot hand code",
+  note: "5 languages (rust/blood/typescript/kotlin/swift), data only; compare src/langs/*.ts hand presets + src/convert/frontend+ aot hand code",
 };
 console.log(JSON.stringify(out, null, 2));
 process.exit(skipped ? 2 : 0);

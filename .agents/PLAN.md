@@ -13,12 +13,16 @@
    preset projection (`View*`) derives via `IR_TAG_MAP` crossings,
    convert/Rust/Blood frontends and AOT emitters consume canonical
    nodes directly, driver/server mirrors deleted. Evidence in PRD §4.
-2. **LSP bootstrap as default.** New language = declarative definition
-   + LSP harvest (symbols, types, signatures; diagnostics as
-   verification oracle). Prove on Blood (anomalyco/blood) and Rust;
-   measure hand-written lines replaced. Rust frontend + preset engine
-   + Blood preset landed as data (PRD §15); next macro expansion,
-   Value/rt runtime port or typed emission, effects derivation.
+2. **LSP bootstrap as default — done 2027-01-02.** `add-language`
+   harvests the language's own LSP live -> draft definition +
+   package, author work named. Proven Rust (29 proposals), Blood
+   (7), TypeScript (24, typescript-language-server 6.1.0);
+   diagnostics oracle clean/broken each. Preset tables derive
+   from definitions (convert Rust/Blood emit, Kotlin/Swift spec;
+   byte-identical). Generated IR LSP server (`lsp-server`)
+   harvestable by the same client (12 proposals live).
+   Remaining named: Blood signature parsing, definition ->
+   executable preset without spec/emit bridge (PRD §6).
 3. **Preset-ify the deep frontends.** TS/TSX and Rust emission behind
    the preset interface; host bindings as preset data, not app code.
 4. **Stitching runner.** Seams executed, not just planned; manifest

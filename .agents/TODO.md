@@ -9,8 +9,12 @@
 ## Now
 
 - [x] One IR: merged 2027-01-02 (`slop.ir/1`, PRD §4).
-- [ ] LSP bootstrap default path; prove on Blood + Rust, measure
-      handwork replaced (PLAN 2).
+- [x] LSP bootstrap default path (PLAN 2, 2027-01-02):
+      add-language live harvest -> draft definition; Rust 29 /
+      Blood 7 / TS 24 proposals, oracle clean+broken; preset
+      tables derive from definitions byte-identical; generated
+      IR LSP server live-harvested (12 proposals). Remaining:
+      Blood signature parsing, definition->executable bridge.
 - [ ] Blood whole-app gate: macro expansion, Value/rt port or typed
       emission, effects derivation (PRD §15). Fixture proof green.
 - [ ] Full app shell converted, Rune + TUI screenshots, pixel diff vs

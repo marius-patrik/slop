@@ -48,6 +48,62 @@ export type NodeMapEntry = {
   refuse?: string;
 };
 
+/**
+ * Convert-engine emit table: the structural shape of
+ * convert/preset/preset.ts LanguagePreset minus name / extension /
+ * verifiedAgainst, which derive from id / identity.extensions[0] /
+ * the definition's verifiedAgainst. Declared structurally here so
+ * preset-definition does not import the convert tree (the convert
+ * shims import this module, not the reverse).
+ */
+export type EmitTable = {
+  syntax: {
+    pathSep: string;
+    stmtTerminator: string;
+    indent: string;
+    lineComment: string;
+    namespace?: string;
+    pub: string;
+    fn: string;
+    let: string;
+    letMut: string;
+    struct: string;
+    enum: string;
+    trait: string;
+    impl: string;
+    match: string;
+    matchArm: string;
+    closure: string;
+    derive: string;
+    borrowType: string;
+    mutBorrowType: string;
+    param: { borrow: string; mut: string; move: string;
+             self: string; selfMut: string; selfMove: string };
+    ref: string;
+    refMut: string;
+    deref: string;
+    propagate: string;
+    cast: string;
+    range: string;
+    rangeInclusive: string;
+    variantUnit: string;
+    variantTuple: string;
+    variantNamed: string;
+    structLit: string;
+    methodStyle: "impl-block" | "qualified-fn";
+    traitImpl: "impl-block" | "none";
+    selfName: string;
+    stringQuote: '"' | "'";
+    literals: { true: string; false: string; null: string };
+  };
+  typeMap: Record<string, string>;
+  operatorMap: Record<string, string>;
+  deriveMap: Record<string, string | null>;
+  nameMap: Record<string, string>;
+  methodMap: Record<string, string>;
+  unsupported: Record<string, string>;
+};
+
 export type LanguageDefinition = {
   schema: "slop.language-definition/1";
   /** "lang/blood", "local/my-lang" (§7A.1 namespacing). */
@@ -89,7 +145,23 @@ export type LanguageDefinition = {
     templates: Record<string, string>;
     /** IR-neutral call -> this language's spelling (print -> println). */
     calls?: Record<string, string>;
+    /** Spec-preset fields (src/spec.ts LanguageSpec), as data: the
+     *  keyword/literal spellings specFromDefinition derives from.
+     *  Absent = no spec preset for this language. */
+    fn?: string;
+    letConst?: string;
+    letVar?: string;
+    literals?: { true: string; false: string; null: string };
+    semi?: boolean;
+    entry?: "main" | "top-level";
+    retArrow?: string;
+    /** Array type template with {of}, e.g. "List<{of}>". */
+    arrayOf?: string;
   };
+  /** Toolchain pin the emit table was verified against, if any. */
+  verifiedAgainst?: string;
+  /** Convert-engine emit table; absent = no convert preset. */
+  emit?: EmitTable;
   seams?: string[];
   /** Genuinely procedural lowering, named — never hidden in templates. */
   hooks?: { name: string; why: string }[];
@@ -230,5 +302,87 @@ export function definitionSize(def: LanguageDefinition) {
     effectEntries: Object.keys(def.effects ?? {}).length,
     templates: Object.keys(def.idioms.templates).length,
     hooks: def.hooks?.length ?? 0,
+  };
+}
+
+/** IR type -> spec type kind (src/spec.ts LanguageSpec.types keys). */
+const IR_TYPE_KIND: Record<string, string> = {
+  "ir:i64": "int", "ir:i32": "int", "ir:u64": "int", "ir:u32": "int",
+  "ir:f64": "float", "ir:f32": "float",
+  "ir:bool": "bool", "ir:string": "string",
+  "ir:void": "void", "ir:any": "any",
+};
+
+/**
+ * Derive the spec-preset shape (src/spec.ts LanguageSpec) from the
+ * definition: types invert the definition's source->IR table
+ * (first source spelling per IR kind wins), print comes from
+ * idioms.calls, keyword/literal spellings from idioms. Semantics
+ * and the spec idiom fields are required — missing pieces are a
+ * named refusal, never defaults.
+ */
+export function specFromDefinition(def: LanguageDefinition): {
+  name: string; extensions: string[];
+  fn: string; letConst: string; letVar: string;
+  entry?: "main" | "top-level";
+  print: string; trueLit: string; falseLit: string; nullLit: string;
+  semi?: boolean; retArrow?: string;
+  types: Partial<Record<"int" | "float" | "bool" | "string" | "void"
+    | "any" | "array" | "map" | "option" | "named" | "fn", string>>;
+  arrayOf?: string;
+  semantics: Semantics;
+} {
+  const idioms = def.idioms;
+  const missing = [
+    ...(!def.semantics ? ["semantics"] : []),
+    ...(!idioms.fn ? ["idioms.fn"] : []),
+    ...(!idioms.letConst ? ["idioms.letConst"] : []),
+    ...(!idioms.letVar ? ["idioms.letVar"] : []),
+    ...(!idioms.calls?.print ? ["idioms.calls.print"] : []),
+    ...(!idioms.literals ? ["idioms.literals"] : []),
+  ];
+  if (missing.length)
+    throw new Error(
+      `SLOP-DEF-010 ${def.id}: specFromDefinition refused, ` +
+      `undeclared: ${missing.join(", ")}`);
+  const types: Record<string, string> = {};
+  for (const [source, t] of Object.entries(def.types)) {
+    const kind = IR_TYPE_KIND[typeof t === "string" ? t : t.to];
+    if (kind && !(kind in types)) types[kind] = source;
+  }
+  return {
+    name: def.name, extensions: def.identity.extensions,
+    fn: idioms.fn!, letConst: idioms.letConst!, letVar: idioms.letVar!,
+    ...(idioms.entry ? { entry: idioms.entry } : {}),
+    print: idioms.calls!.print,
+    trueLit: idioms.literals!.true, falseLit: idioms.literals!.false,
+    nullLit: idioms.literals!.null,
+    ...(idioms.semi !== undefined ? { semi: idioms.semi } : {}),
+    ...(idioms.retArrow ? { retArrow: idioms.retArrow } : {}),
+    types,
+    ...(idioms.arrayOf ? { arrayOf: idioms.arrayOf } : {}),
+    semantics: def.semantics!,
+  };
+}
+
+/**
+ * Derive the convert-engine preset (convert/preset/preset.ts
+ * LanguagePreset shape) from the definition: name is the lowercase
+ * id tail, extension identity.extensions[0], the rest is the emit
+ * table verbatim. No emit table = named refusal.
+ */
+export function emitPresetFromDefinition(def: LanguageDefinition):
+    { name: string; extension: string; verifiedAgainst?: string }
+    & EmitTable {
+  if (!def.emit)
+    throw new Error(
+      `SLOP-DEF-011 ${def.id}: emitPresetFromDefinition refused, ` +
+      `no emit table declared`);
+  return {
+    name: def.id.split("/").pop()!.toLowerCase(),
+    extension: def.identity.extensions[0]!,
+    ...(def.verifiedAgainst
+      ? { verifiedAgainst: def.verifiedAgainst } : {}),
+    ...def.emit,
   };
 }

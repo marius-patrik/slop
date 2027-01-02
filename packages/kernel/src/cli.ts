@@ -13,6 +13,8 @@
 //   bun packages/kernel/src/cli.ts corpus [--to rust,go] [--compile-only] [--fail-on-skip] [--json]
 //   bun packages/kernel/src/cli.ts presets [ref] [--json]               # preset-registry packages
 //   bun packages/kernel/src/cli.ts lsp-bootstrap harvest.json [--out draft.json] [--json]
+//   bun packages/kernel/src/cli.ts add-language <name> [--lsp "cmd args"] [--ext ts] [--src fixture] [--out definition.json] [--json]
+//   bun packages/kernel/src/cli.ts lsp-server    # generated LSP server for slop IR (stdio)
 //   bun packages/kernel/src/cli.ts stitch app.json [--allow-lossy] [--manifest] [--json]
 //   bun packages/kernel/src/cli.ts stitch --capabilities [--json]
 //   bun packages/kernel/src/cli.ts loss report.json [more.json...] [--compose] [--explain]
@@ -62,7 +64,8 @@ import {
   parseGitHubRepo,
   stripRepoRoot,
   PresetRegistry, packageFromLanguagePreset, presetHash, presetPin,
-  bootstrapFromLsp, parseLspHarvestJson,
+  bootstrapFromLsp, parseLspHarvestJson, addLanguageViaLsp,
+  spawnLspServer, serveIrLsp, builtinDefinitions,
   capabilityMatrix, manifestJson, tryPlanStitch,
   checkBudget, composeChain, explainReport, mergeReports,
   runVerifyTiers,
@@ -93,6 +96,9 @@ Usage:
   bun packages/kernel/src/cli.ts list [--all]
   bun packages/kernel/src/cli.ts presets [ref] [--json]
   bun packages/kernel/src/cli.ts lsp-bootstrap <harvest.json|-> [--out <draft.json>] [--json]
+  bun packages/kernel/src/cli.ts add-language <name> [--lsp "cmd args"] [--ext <ext>]
+                      [--src <fixture-file>] [--out <definition.json>] [--json]
+  bun packages/kernel/src/cli.ts lsp-server
   bun packages/kernel/src/cli.ts stitch <app.json|-> [--allow-lossy] [--manifest] [--json]
   bun packages/kernel/src/cli.ts stitch --capabilities [--json]
   bun packages/kernel/src/cli.ts loss <report.json|-> [more.json...] [--compose] [--explain]
@@ -203,6 +209,8 @@ type Args = {
   mode?: string;
   ir: boolean;
   dryRun: boolean;
+  lsp?: string;
+  ext?: string;
 };
 
 class UsageError extends Error {}
@@ -257,6 +265,8 @@ function parseArgs(argv: string[]): Args {
       case "--cache": args.cache = value("--cache"); break;
       case "--mode": args.mode = value("--mode"); break;
       case "--ir": args.ir = true; break;
+      case "--lsp": args.lsp = value("--lsp"); break;
+      case "--ext": args.ext = value("--ext"); break;
       case "--dry-run": case "--scan": args.dryRun = true; break;
       case "--help": case "-h": positional.push("--help"); break;
       default:
@@ -467,6 +477,59 @@ async function runLspBootstrap(args: Args): Promise<number> {
     console.log(result.honesty.note);
   }
   return 0;
+}
+
+/**
+ * Default path for a new language: harvest its own LSP server live,
+ * derive the draft definition + package, name remaining author work.
+ * Builtin definitions supply server/ext when --lsp/--ext omitted.
+ */
+async function runAddLanguage(args: Args): Promise<number> {
+  const name = needFile(args, "a language name (builtin definition name, or any name with --lsp/--ext)");
+  const def = builtinDefinitions.find((d) =>
+    d.name.toLowerCase() === name.toLowerCase() ||
+    d.id === name || d.id === `lang/${name.toLowerCase()}`);
+  const commandLine = args.lsp ??
+    (def?.identity.lsp
+      ? [def.identity.lsp.command, ...(def.identity.lsp.args ?? [])].join(" ")
+      : undefined);
+  if (!commandLine)
+    throw new UsageError(
+      `add-language ${name}: no builtin LSP definition; pass --lsp "<server command>" (the default path harvests the language's own server)`);
+  const ext = (args.ext ?? def?.identity.extensions[0] ?? "").replace(/^\./, "");
+  if (!ext) throw new UsageError(`add-language ${name}: pass --ext <extension>`);
+  const [command, ...cmdArgs] = commandLine.split(/\s+/);
+  const source = args.src ? await readInput(args.src) : "";
+  const fixturePath = args.src ?? `${name.toLowerCase()}.${ext}`;
+  const client = spawnLspServer(command!, cmdArgs, { timeoutMs: 60_000 });
+  try {
+    const { result, definition, packageDraft, nextSteps } =
+      await addLanguageViaLsp(client, {
+        language: { id: def?.id, name: def?.name ?? name, extensions: [ext] },
+        uri: `file://${fixturePath.startsWith("/") ? fixturePath : `${process.cwd()}/${fixturePath}`}`,
+        source, languageId: def?.identity.lsp?.languageId ?? name.toLowerCase(),
+        rootUri: `file://${process.cwd()}`,
+        lsp: { command: command!, args: cmdArgs, pin: def?.identity.lsp?.pin,
+               languageId: def?.identity.lsp?.languageId },
+      });
+    if (args.out) {
+      mkdirSync(dirname(args.out) || ".", { recursive: true });
+      writeFileSync(args.out, JSON.stringify(definition, null, 2) + "\n");
+      console.error(`slop: draft definition -> ${args.out} (unconfirmed, semantics undeclared)`);
+    }
+    if (args.json)
+      console.log(JSON.stringify({ definition, packageDraft, nextSteps,
+        proposals: result.proposals.length, capabilities: result.capabilities }, null, 2));
+    else {
+      console.log(`${definition.id}: ${result.proposals.length} proposal(s) harvested live from ${commandLine}`);
+      console.log(`draft definition: ${Object.keys(definition.syntax.nodeMap).length} nodeMap, ` +
+        `${Object.keys(definition.types).length} types, templates unauthored, semantics undeclared`);
+      for (const step of nextSteps) console.log(`next: ${step}`);
+    }
+    return 0;
+  } finally {
+    await client.dispose();
+  }
 }
 
 async function runStitch(args: Args): Promise<number> {
@@ -729,6 +792,8 @@ async function run(argv: string[]): Promise<number> {
   switch (args.command) {
     case "presets": return runPresets(args);
     case "lsp-bootstrap": return runLspBootstrap(args);
+    case "add-language": return runAddLanguage(args);
+    case "lsp-server": return serveIrLsp({ exit: true });
     case "stitch": return runStitch(args);
     case "loss": return runLoss(args);
     case "verify-tiers": return runVerifyTiersCmd(args);
@@ -743,7 +808,7 @@ async function run(argv: string[]): Promise<number> {
       force: args.force, json: args.json });
   }
   if (args.command !== "translate" && args.command !== "framework" && args.command !== "verify")
-    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | verify | corpus | list | presets | lsp-bootstrap | stitch | loss | verify-tiers | eject | params | schema-hash | incremental | file | tsx-rune | convert)`);
+    throw new UsageError(`unknown command "${args.command}" (expected translate | framework | verify | corpus | list | presets | lsp-bootstrap | add-language | lsp-server | stitch | loss | verify-tiers | eject | params | schema-hash | incremental | file | tsx-rune | convert)`);
   if (!args.to) throw new UsageError(`--to is required for ${args.command}`);
   if (!args.file)
     throw new UsageError(`${args.command} needs an input file (or "-" for stdin)`);

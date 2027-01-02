@@ -21,6 +21,15 @@ export * from "./project";
 export * from "./zip";
 export * from "./github";
 export * from "./lsp-bootstrap";
+export * from "./lsp-client";
+export * from "./preset-definitions";
+// preset-definition (Tier canonical in ir.ts)
+export {
+  definitionCoverage, definitionSize, emitPresetFromDefinition,
+  emitTemplate, isDraft, packageFromDefinition, specFromDefinition,
+  validateDefinition,
+  type EmitTable, type LanguageDefinition, type NodeMapEntry,
+} from "./preset-definition";
 export * from "./stitch";
 export * from "./loss-algebra";
 export * from "./verify-tiers";
