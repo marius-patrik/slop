@@ -530,8 +530,10 @@ export function emitName(env: EmitEnv, scope: Scope, name: string): string {
 export function emitModuleValue(name: string, kind: ExportKind): string {
   const id = sanitizeIdent(name);
   switch (kind) {
-    case "fn": case "class":
+    case "fn":
       return `Value::func(|__a: &[Value]| ${id}(__a))`;
+    case "class":
+      return `(*__class_${id}).clone()`;
     case "mutex":
       return `rt::__rt_mutex_get(&${id})`;
     case "value":
@@ -546,8 +548,10 @@ export function emitImportValue(env: EmitEnv, imp: ImportRef): string {
       // Real host value: constants, namespace object, or callable
       // (canonical registry in src/convert/host.ts).
       return `rt::host_value(${rustStr(imp.source)}, ${rustStr(imp.imported)})`;
-    case "fn": case "class":
+    case "fn":
       return `Value::func(|__a: &[Value]| ${imp.path}::${member}(__a))`;
+    case "class":
+      return `(*${imp.path}::__class_${member}).clone()`;
     case "mutex":
       return `rt::__rt_mutex_get(&${imp.path}::${member})`;
     case "value":

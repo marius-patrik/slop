@@ -202,7 +202,16 @@ export async function convertFunctions(
   // are functions components import; without them those refs stub.
   // Component bodies emit as JSX values here; Workflow 2 owns rendering.
   // The registry below still registers .ts functions only.
-  let emitFiles = [...emitFilesAll, ...copyFiles];
+  // Data files (json/yaml/toml/md/txt) are modules only when imported;
+  // discovering every one in the tree emitted tsconfig.json, READMEs
+  // and unimported profiles as Rust modules.
+  const imported = new Set<string>();
+  for (const info of infos.values())
+    for (const imp of info.imports)
+      if (imp.resolved) imported.add(imp.resolved);
+  const DATA_EXT = /\.(json|yaml|yml|toml|md|txt)$/;
+  let emitFiles = [...emitFilesAll.filter((f) =>
+    !DATA_EXT.test(f) || imported.has(f)), ...copyFiles];
   if (opts.includeFiles)
     emitFiles = emitFiles.filter((f) => opts.includeFiles!.has(f));
   else if (opts.include)
@@ -403,7 +412,9 @@ export async function convertFunctions(
             && origin.typeNames.has(r.local)) continue;
         const member = sanitizeIdent(r.local === "default" ? "__default" : r.local);
         const path = rustPath(r.moduleId, file);
-        const val = r.kind === "fn" || r.kind === "class"
+        const val = r.kind === "class"
+          ? `(*${path}::__class_${member}).clone()`
+          : r.kind === "fn"
           ? `Value::func(|__a: &[Value]| ${path}::${member}(__a))`
           : r.kind === "mutex" ? `rt::__rt_mutex_get(&${path}::${member})`
           : `(*${path}::${member}).clone()`;
@@ -863,7 +874,11 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
       }
     } else if (s.k === "classDecl") {
       const scope = { locals: new Set<string>() };
-      lines.push(`pub fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(${emitExpr(env, scope, s.class)}), __args) }`);
+      const id = sanitizeIdent(s.name);
+      // One canonical class object: statics live on it, value
+      // references clone it, the fn item is only the ctor shim.
+      lines.push(`pub static __class_${id}: LazyLock<Value> = LazyLock::new(|| ${emitExpr(env, scope, s.class)});`);
+      lines.push(`pub fn ${id}(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(*__class_${id}).clone(), __args) }`);
     } else if (s.k === "var") {
       for (const d of s.decls) {
         const scope = { locals: new Set<string>() };
@@ -897,7 +912,8 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
       if (s.default.k === "fn") {
         lines.push(`pub fn __default(__args: &[Value]) -> Value { ${ensure}${emitFnBody(env, scope, s.default)} }`);
       } else if (s.default.k === "class") {
-        lines.push(`pub fn __default(__args: &[Value]) -> Value { rt::call_value(&(${emitExpr(env, scope, s.default)}), __args) }`);
+        lines.push(`pub static __class___default: LazyLock<Value> = LazyLock::new(|| ${emitExpr(env, scope, s.default)});`);
+        lines.push(`pub fn __default(__args: &[Value]) -> Value { rt::call_value(&(*__class___default).clone(), __args) }`);
       } else {
         lines.push(`pub static __default: LazyLock<Value> = LazyLock::new(|| ${emitExpr(env, scope, s.default)});`);
       }
