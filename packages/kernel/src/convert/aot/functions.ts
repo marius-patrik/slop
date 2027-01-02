@@ -9,13 +9,13 @@ import {
   copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import type { Expr, Loss, Module, Param, Stmt } from "../ir";
+import type { Expr, Loss, Module, Param, Pattern, Stmt } from "../ir";
 import { discoverFiles } from "../frontend/project";
 import { lowerModule } from "../frontend/lower";
 import { loadAliases, makeResolver } from "../frontend/resolve";
 import {
-  emitExpr, emitFnBody, emitImportValue, emitInterface, emitStmts,
-  emitTypedWrapper,
+  bindPattern, emitExpr, emitFnBody, emitImportValue, emitInterface,
+  emitStmts, emitTypedWrapper, identLocal, patternNames,
   loss, makeEnv, rustStr, sanitizeIdent, sanitizeMod, schemaForType,
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
@@ -857,15 +857,37 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
             lines.push(`pub fn ${id}_call(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(*${id}).clone(), __args) }`);
           }
         } else {
-          const names: string[] = [];
-          collectPatternNames(d.pattern as never, names);
-          const tmp = `__destructure_${lines.length}`;
-          lines.push(`static ${tmp}: LazyLock<Value> = LazyLock::new(|| ${init});`);
-          for (const n of names) {
-            lines.push(`pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| (*${tmp}).clone().get(${rustStr(n)}));`);
+          // Real destructuring: bind the whole pattern once inside one
+          // LazyLock (object/array/nested/defaults/rest/computed keys,
+          // defaults may reference earlier binds), then each name is a
+          // static reading its slot. let/var names are Mutex statics,
+          // matching declKindsOf, so assignment paths agree.
+          const supported = (p: Pattern): boolean =>
+            p.k === "name" || p.k === "rest" && supported(p.pattern)
+            || p.k === "default" && supported(p.pattern)
+            || p.k === "array" && p.items.every((i) => !i || supported(i))
+            || p.k === "object" && p.props.every((x) => supported(x.value));
+          const names = [...patternNames(d.pattern)];
+          if (!supported(d.pattern) || names.length === 0) {
+            const tmp = `__destructure_${lines.length}`;
+            lines.push(`static ${tmp}: LazyLock<Value> = LazyLock::new(|| ${init});`);
+            for (const n of names)
+              lines.push(`pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| (*${tmp}).clone().get(${rustStr(n)}));`);
+            loss(env, "T1", "aot/top-level-destructure",
+              `top-level destructuring (${names.join(", ")}) has a pattern shape bindPattern cannot emit; per-name extraction by key`);
+          } else {
+            const tmp = `__destructure_${lines.length}`;
+            const bindScope = { locals: new Set<string>() };
+            const binds = bindPattern(env, bindScope, d.pattern, init, true);
+            const slots = names.map((n) => `${identLocal(n)}.clone()`).join(", ");
+            lines.push(`static ${tmp}: LazyLock<Vec<Value>> = LazyLock::new(|| { ${binds} vec![${slots}] });`);
+            names.forEach((n, i) => {
+              const slot = `(*${tmp})[${i}].clone()`;
+              lines.push(s.kind === "const"
+                ? `pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| ${slot});`
+                : `pub static ${sanitizeIdent(n)}: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(${slot}));`);
+            });
           }
-          loss(env, "T1", "aot/top-level-destructure",
-            `top-level destructuring (${names.join(", ")}) emitted as per-name extraction by key; array patterns extract by name, not index`);
         }
       }
     } else if (s.k === "export" && s.default) {

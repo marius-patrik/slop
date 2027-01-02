@@ -572,16 +572,38 @@ export function emitArgs(env: EmitEnv, scope: Scope, args: Arg[]): string {
   return `&{ let mut __args: Vec<Value> = Vec::new(); ${parts} __args }`;
 }
 
-/** Constructs JS RegExp has that the Rust regex crate cannot express. */
+/** Constructs neither regex engine in value.rs can express. The crate
+ *  handles ordinary patterns; the backtracking fallback handles
+ *  lookahead/lookbehind/backreferences/atomic groups/possessive
+ *  quantifiers. Remaining: the v (unicodeSets) flag (class set
+ *  operations), and \p{...} properties outside the fallback's set
+ *  combined with a fallback-only construct (the crate alone would
+ *  have accepted the property). */
+const FALLBACK_PROPS = new Set(["L", "Letter", "Lu", "Ll", "Lt", "Lm", "Lo",
+  "N", "Number", "Nd", "Nl", "No", "Alphabetic", "Alpha", "White_Space",
+  "Whitespace", "ASCII", "Any", "Assigned", "Uppercase", "Lowercase",
+  "Control", "Cc", "P", "Punctuation", "Z", "Separator", "S", "Symbol",
+  "M", "Mark", "C", "Other"]);
 export function regexUntranslatable(pattern: string, flags: string): string | null {
   if (flags.includes("v")) return "the v (unicodeSets) flag";
   let inClass = false;
+  let fallbackOnly = false;
+  let unsupportedProp: string | null = null;
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i]!;
     if (c === "\\") {
       const n = pattern[i + 1];
-      if (!inClass && n && /[1-9]/.test(n)) return "a backreference";
-      if (!inClass && n === "k") return "a named backreference";
+      if (!inClass && n && /[1-9]/.test(n)) fallbackOnly = true;
+      if (!inClass && n === "k" && pattern[i + 2] === "<") fallbackOnly = true;
+      if ((n === "p" || n === "P") && pattern[i + 2] === "{") {
+        const close = pattern.indexOf("}", i + 3);
+        if (close > i) {
+          const prop = pattern.slice(i + 3, close);
+          if (!FALLBACK_PROPS.has(prop)) unsupportedProp = prop;
+          i = close;
+          continue;
+        }
+      }
       i++;
       continue;
     }
@@ -589,15 +611,16 @@ export function regexUntranslatable(pattern: string, flags: string): string | nu
     if (c === "]") inClass = false;
     if (!inClass && c === "(" && pattern[i + 1] === "?") {
       const rest = pattern.slice(i + 2, i + 4);
-      if (rest.startsWith("=") || rest.startsWith("!")) return "lookahead";
-      if (rest.startsWith("<=") || rest.startsWith("<!")) return "lookbehind";
-      if (rest.startsWith(">")) return "an atomic group";
+      if (rest.startsWith("=") || rest.startsWith("!")
+          || rest.startsWith("<=") || rest.startsWith("<!")
+          || rest.startsWith(">")) fallbackOnly = true;
     }
     if (!inClass && (c === "*" || c === "+" || c === "?") &&
-        pattern[i + 1] === "+") return "a possessive quantifier";
-    if (!inClass && c === "}" && pattern[i + 1] === "+")
-      return "a possessive quantifier";
+        pattern[i + 1] === "+") fallbackOnly = true;
+    if (!inClass && c === "}" && pattern[i + 1] === "+") fallbackOnly = true;
   }
+  if (fallbackOnly && unsupportedProp)
+    return `\\p{${unsupportedProp}} combined with lookaround/backreference`;
   return null;
 }
 
@@ -620,7 +643,7 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       const untranslatable = regexUntranslatable(e.pattern, e.flags);
       if (untranslatable)
         loss(env, "T1", "aot/regex",
-          `RegExp /${e.pattern}/${e.flags} uses ${untranslatable}, which the Rust regex crate cannot express; emitted object throws on test/exec`);
+          `RegExp /${e.pattern}/${e.flags} uses ${untranslatable}, which neither regex engine in value.rs can express; emitted object throws on test/exec`);
       return `rt::regex_new(${rustStr(e.pattern)}, ${rustStr(e.flags)})`;
     }
     case "name": return emitName(env, scope, e.name);
@@ -747,15 +770,21 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       return out;
     }
     case "tagged": {
-      loss(env, "T1", "aot/tagged-template",
-        "tagged template emitted as tag(strings, ...values); raw strings not distinguished");
+      // Real tag call: tag(strings, ...values) where strings is a
+      // TemplateStringsArray (cooked + raw via rt::tagged_strings).
+      // Member tags keep their receiver, direct fn tags call directly.
       const strings = e.parts.filter((p) => typeof p === "string") as string[];
+      const raw = e.raw?.length === strings.length ? e.raw : strings;
       const values = e.parts.filter((p) => typeof p !== "string") as Expr[];
-      const args: Arg[] = [
-        { expr: { k: "array", items: strings.map((s) => ({ expr: { k: "lit", value: s } as Expr })) } },
-        ...values.map((v) => ({ expr: v })),
-      ];
-      return `rt::call_value(&(${emitExpr(env, scope, e.tag)}), ${emitArgs(env, scope, args)})`;
+      const stringsCode = `rt::tagged_strings(&[${strings.map(rustStr).join(", ")}], ` +
+        `&[${raw.map(rustStr).join(", ")}])`;
+      const argsCode = `&[${[stringsCode,
+        ...values.map((v) => emitExpr(env, scope, v))].join(", ")}]`;
+      const direct = directCall(env, scope, e.tag);
+      if (direct) return `${direct}(${argsCode})`;
+      if (e.tag.k === "member")
+        return `rt::call_method(&(${emitExpr(env, scope, e.tag.object)}), ${rustStr(e.tag.name)}, ${argsCode})`;
+      return `rt::call_value(&(${emitExpr(env, scope, e.tag)}), ${argsCode})`;
     }
     case "array": {
       if (!e.items.some((i) => i?.spread)) {
@@ -908,6 +937,7 @@ function emitAssign(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "assign" }
   return `{ let __v = ${combined}; ${emitAssignTarget(env, scope, e.target, "__v.clone()")} __v }`;
 }
 
+let bindTempSeq = 0;
 /** Bind a pattern to a value expression. decl=true introduces `let mut`. */
 export function bindPattern(env: EmitEnv, scope: Scope, pat: Pattern,
                             valueCode: string, decl: boolean): string {
@@ -933,28 +963,37 @@ export function bindPattern(env: EmitEnv, scope: Scope, pat: Pattern,
     case "index":
       return `(${emitExpr(env, scope, pat.object)}).set_index(&(${emitExpr(env, scope, pat.index)}), ${valueCode});`;
     case "array": {
-      const lines = [`let __arr = (${valueCode}).iter_values();`];
+      const arr = `__arr${bindTempSeq++}`;
+      const lines = [`let ${arr} = (${valueCode}).iter_values();`];
       pat.items.forEach((item, i) => {
         if (item) lines.push(bindPattern(env, scope, item,
-          `__arr.get(${i}).cloned().unwrap_or(Value::Undefined)`, decl));
+          `${arr}.get(${i}).cloned().unwrap_or(Value::Undefined)`, decl));
       });
       if (pat.rest) lines.push(bindPattern(env, scope, { k: "name", name: pat.rest },
-        `Value::array(__arr.iter().skip(${pat.items.length}).cloned().collect())`, decl));
+        `Value::array(${arr}.iter().skip(${pat.items.length}).cloned().collect())`, decl));
       return lines.join("\n");
     }
     case "object": {
-      const lines = [`let __obj = ${valueCode};`];
+      const obj = `__obj${bindTempSeq++}`;
+      const lines = [`let ${obj} = ${valueCode};`];
+      // Rest excludes every taken key, computed ones included; a
+      // computed key is evaluated once into a temp and reused.
       const taken: string[] = [];
       for (const p of pat.props) {
-        const key = p.computed
-          ? `(${emitExpr(env, scope, p.computed)}).to_string_js()` : rustStr(p.key);
-        if (!p.computed) taken.push(p.key);
-        lines.push(bindPattern(env, scope, p.value,
-          p.computed ? `__obj.get(&${key})` : `__obj.get(${key})`, decl));
+        if (p.computed) {
+          const key = `__key${bindTempSeq++}`;
+          lines.push(`let ${key} = (${emitExpr(env, scope, p.computed)}).to_string_js();`);
+          taken.push(`${key}.clone()`);
+          lines.push(bindPattern(env, scope, p.value, `${obj}.get(&${key})`, decl));
+        } else {
+          taken.push(`${rustStr(p.key)}.to_string()`);
+          lines.push(bindPattern(env, scope, p.value,
+            `${obj}.get(${rustStr(p.key)})`, decl));
+        }
       }
       if (pat.rest) {
         lines.push(bindPattern(env, scope, { k: "name", name: pat.rest },
-          `Value::object(__obj.keys().into_iter().filter(|k| ![${taken.map(rustStr).join(", ")}].contains(&k.as_str())).map(|k| { let v = __obj.get(&k); (k, v) }).collect())`, decl));
+          `Value::object(${obj}.keys().into_iter().filter(|k| !vec![${taken.join(", ")}].contains(k)).map(|k| { let v = ${obj}.get(&k); (k, v) }).collect())`, decl));
       }
       return lines.join("\n");
     }
