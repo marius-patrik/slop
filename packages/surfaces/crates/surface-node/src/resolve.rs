@@ -108,30 +108,75 @@ const CONTAINERS: [(&str, f32); 13] = [
     ("7xl", 1280.0),
 ];
 
-/// Grid track list -> column weights (fr) / fixed px. repeat(n, track)
-/// expands; minmax(a, b) takes b; auto = 1fr.
-pub fn grid_tracks(template: &str) -> Vec<(f32, Option<f32>)> {
+/// One bound of a grid track sizing function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackBound {
+    Auto,
+    Px(f32),
+    /// Fraction of the container (50% = 0.5).
+    Percent(f32),
+    Fr(f32),
+    MinContent,
+    MaxContent,
+    FitContentPx(f32),
+    FitContentPercent(f32),
+}
+
+/// A parsed grid track: minmax(min, max) kept whole. The minimum is
+/// load-bearing — minmax(0, 1fr) may shrink below content, plain 1fr
+/// (min auto) may not; dropping it made profile-grid columns
+/// content-sized instead of equal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridTrackSpec {
+    pub min: TrackBound,
+    pub max: TrackBound,
+}
+
+fn track_bound(s: &str) -> TrackBound {
+    let s = s.trim();
+    match s {
+        "auto" => return TrackBound::Auto,
+        "min-content" => return TrackBound::MinContent,
+        "max-content" => return TrackBound::MaxContent,
+        _ => {}
+    }
+    if let Some(inner) = s.strip_prefix("fit-content(")
+        .and_then(|r| r.strip_suffix(')')) {
+        return match track_bound(inner) {
+            TrackBound::Px(px) => TrackBound::FitContentPx(px),
+            TrackBound::Percent(p) => TrackBound::FitContentPercent(p),
+            _ => TrackBound::Auto,
+        };
+    }
+    if let Some(fr) = s.strip_suffix("fr") {
+        if let Ok(n) = fr.trim().parse() { return TrackBound::Fr(n); }
+    }
+    if let Some(px) = s.strip_suffix("px") {
+        if let Ok(n) = px.trim().parse() { return TrackBound::Px(n); }
+    }
+    if let Some(p) = s.strip_suffix('%') {
+        if let Ok(n) = p.trim().parse::<f32>() {
+            return TrackBound::Percent(n / 100.0);
+        }
+    }
+    // Bare 0 is a valid length in minmax(0, 1fr).
+    if let Ok(n) = s.parse::<f32>() { return TrackBound::Px(n); }
+    TrackBound::Auto
+}
+
+/// Grid template -> track specs. repeat(n, ...) expands (n may be
+/// auto-fill/auto-fit: one track, caller named-drops the repetition);
+/// named lines [name] are skipped.
+pub fn grid_track_specs(template: &str) -> Vec<GridTrackSpec> {
     let mut out = Vec::new();
     let mut rest = template.trim();
     while !rest.is_empty() {
-        if let Some(r) = rest.strip_prefix("repeat(") {
-            let Some(close) = r.find(')') else { break };
-            // repeat(n, minmax(0, 1fr)) — inner parens: find matching
-            let mut depth = 1i32; let mut end = None;
-            for (i, ch) in r.char_indices() {
-                match ch { '(' => depth += 1, ')' => { depth -= 1;
-                    if depth == 0 { end = Some(i); break; } } _ => {} }
+        if rest.starts_with('[') {
+            // Named line(s): [full-start] — no track.
+            match rest.find(']') {
+                Some(end) => { rest = rest[end + 1..].trim_start(); continue; }
+                None => break,
             }
-            let Some(end) = end else { break };
-            let inner = &r[..end];
-            if let Some((n, track)) = inner.split_once(',') {
-                let count: usize = n.trim().parse().unwrap_or(1);
-                let t = grid_tracks(track.trim());
-                for _ in 0..count { out.extend(t.iter().copied()); }
-            }
-            rest = r[end + 1..].trim_start();
-            let _ = close;
-            continue;
         }
         // one track: up to top-level whitespace
         let mut depth = 0i32; let mut end = rest.len();
@@ -142,23 +187,48 @@ pub fn grid_tracks(template: &str) -> Vec<(f32, Option<f32>)> {
         }
         let track = &rest[..end];
         rest = rest[end..].trim_start();
-        if track == "auto" || track.is_empty() {
-            if !track.is_empty() { out.push((1.0, None)); }
-        } else if let Some(fr) = track.strip_suffix("fr") {
-            out.push((fr.parse().unwrap_or(1.0), None));
-        } else if track.starts_with("minmax(") {
-            let inner = track.trim_start_matches("minmax(")
-                .trim_end_matches(')');
-            let hi = inner.rsplit(',').next().unwrap_or("1fr").trim();
-            out.extend(grid_tracks(hi));
-        } else if let Some(px) = track.strip_suffix("px") {
-            out.push((0.0, px.parse().ok()));
-        } else {
-            out.push((1.0, None));
+        if let Some(inner) = track.strip_prefix("repeat(")
+            .and_then(|r| r.strip_suffix(')')) {
+            if let Some((n, tracks)) = split_top(inner, ',')
+                .split_first().map(|(n, t)| (n.clone(), t.join(","))) {
+                let count: usize = n.trim().parse().unwrap_or(1);
+                let t = grid_track_specs(&tracks);
+                for _ in 0..count { out.extend(t.iter().copied()); }
+            }
+        } else if let Some(inner) = track.strip_prefix("minmax(")
+            .and_then(|r| r.strip_suffix(')')) {
+            let parts = split_top(inner, ',');
+            let min = parts.first().map(|s| track_bound(s))
+                .unwrap_or(TrackBound::Auto);
+            let max = parts.get(1).map(|s| track_bound(s))
+                .unwrap_or(TrackBound::Auto);
+            out.push(GridTrackSpec { min, max });
+        } else if !track.is_empty() {
+            let b = track_bound(track);
+            // A bare fr is minmax(auto, fr); other bare bounds are
+            // fixed at themselves (auto/min/max-content/px/%).
+            let min = if matches!(b, TrackBound::Fr(_)) {
+                TrackBound::Auto
+            } else { b };
+            out.push(GridTrackSpec { min, max: b });
         }
     }
-    if out.is_empty() { out.push((1.0, None)); }
+    if out.is_empty() {
+        out.push(GridTrackSpec {
+            min: TrackBound::Auto, max: TrackBound::Fr(1.0) });
+    }
     out
+}
+
+/// Grid track list -> column weights (fr) / fixed px, for surfaces
+/// that approximate grid as flex splits (TUI). Derived from the one
+/// canonical parser above.
+pub fn grid_tracks(template: &str) -> Vec<(f32, Option<f32>)> {
+    grid_track_specs(template).iter().map(|t| match t.max {
+        TrackBound::Fr(fr) => (fr, None),
+        TrackBound::Px(px) => (0.0, Some(px)),
+        _ => (1.0, None),
+    }).collect()
 }
 
 fn attr_truthy(node: &Node, name: &str) -> bool {
@@ -1194,7 +1264,7 @@ fn overlay(base: &mut Style, over: &Style) {
         grid_template_columns, grid_template_rows, grid_column, grid_row,
         background_image, fill, stroke, stroke_width, transform,
         transition, animation, word_break, overflow_wrap, list_style,
-        vertical_align, container_type
+        vertical_align, container_type, line_clamp
     );
     for (k, v) in &over.extra {
         base.extra.insert(k.clone(), v.clone());
@@ -1864,6 +1934,21 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
             "pointer-events" => set_str!(pointer_events),
             "user-select" => set_str!(user_select),
             "container-type" => set_str!(container_type),
+            "line-clamp" | "-webkit-line-clamp" => {
+                if v == "none" {
+                    style.line_clamp = None;
+                    applied.push(prop.clone());
+                } else {
+                    match v.parse::<u32>() {
+                        Ok(n) if n > 0 => {
+                            style.line_clamp = Some(n);
+                            applied.push(prop.clone());
+                        }
+                        _ => dropped.push((prop.clone(),
+                            format!("unparseable line-clamp '{v}'"))),
+                    }
+                }
+            }
             "border-style" => set_str!(border_style),
             "box-shadow" => set_str!(shadow),
             "grid-template-columns" => set_str!(grid_template_columns),
@@ -2405,6 +2490,32 @@ mod tests {
         assert!(r.dropped.is_empty(), "{:?}", r.dropped);
         assert_eq!(grid_tracks("repeat(3, minmax(0, 1fr))").len(), 3);
         assert_eq!(grid_tracks("minmax(0, 1fr)"), vec![(1.0, None)]);
+    }
+
+    #[test]
+    fn grid_track_specs_keep_minmax_minimum() {
+        // minmax(0, 1fr) shrinks below content; plain 1fr does not.
+        let t = grid_track_specs("repeat(3, minmax(0, 1fr))");
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[0], GridTrackSpec {
+            min: TrackBound::Px(0.0), max: TrackBound::Fr(1.0) });
+        assert_eq!(grid_track_specs("auto auto"), vec![
+            GridTrackSpec { min: TrackBound::Auto,
+                            max: TrackBound::Auto }; 2]);
+        assert_eq!(grid_track_specs("[full] 200px 1fr 25%"), vec![
+            GridTrackSpec { min: TrackBound::Px(200.0),
+                            max: TrackBound::Px(200.0) },
+            GridTrackSpec { min: TrackBound::Auto,
+                            max: TrackBound::Fr(1.0) },
+            GridTrackSpec { min: TrackBound::Percent(0.25),
+                            max: TrackBound::Percent(0.25) }]);
+        // line-clamp folds from extra into the typed field.
+        let n = node(r#"{"kind":"box","style":{"extra":{
+            "-webkit-line-clamp":"2"}}}"#);
+        let r = resolve_style(&n, &SurfaceEnv::default(),
+            &NodeState::default());
+        assert_eq!(r.style.line_clamp, Some(2));
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
     }
 
     #[test]
