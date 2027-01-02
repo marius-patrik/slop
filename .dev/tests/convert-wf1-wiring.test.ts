@@ -30,10 +30,70 @@ export default function greet(name: string): string { return "hello " + name; }
 `);
   writeFileSync(join(root, "src", "util", "index.ts"),
     `export * from "./format";\n`);
+  // Dynamic component resolution fixture: registry object holding
+  // arrow + identifier component values, icon map holding a factory
+  // result + a host (lucide) component value, member/index access
+  // yielding the component, and a render-prop callback returning JSX.
+  writeFileSync(join(root, "src", "elements.tsx"), `
+import { Box, Settings } from "lucide-react";
+export function MenubarElement() {
+  return <nav><span>File</span><span>Edit</span></nav>;
+}
+export function OmnibarElement({ region }: { region?: string }) {
+  return <div>Search {region}</div>;
+}
+export function SettingsButton() {
+  return <button><Settings />Settings</button>;
+}
+export const RENDERERS: Record<string, any> = {
+  menubar: () => <MenubarElement />,
+  omnibar: ({ region }: { region?: string }) =>
+    <OmnibarElement region={region} />,
+  settings: SettingsButton,
+};
+function lazyIcon(name: string, StaticIcon: any) {
+  function LazyIcon(props: any) {
+    return <span data-icon=""><StaticIcon size={props.size ?? 24} /></span>;
+  }
+  return LazyIcon;
+}
+const ANIMATED: Record<string, any> = {
+  "folder-tree": lazyIcon("FolderTree", Box),
+};
+function PanelIconWithTheme({ panelId }: { panelId: string }) {
+  const iconName = panelId === "files" ? "folder-tree" : "settings";
+  const Icon = ANIMATED[iconName] ?? Box;
+  return <Icon />;
+}
+function FilesIcon(props: any) {
+  return <PanelIconWithTheme panelId="files" {...props} />;
+}
+export const PANEL_ICONS: Record<string, any> = {
+  files: FilesIcon,
+  settings: Settings,
+};
+export function CardA() { return <div>Dockflow card</div>; }
+export function CardB() { return <div>VS Code card</div>; }
+export const PROFILE_CARDS = [
+  { id: "a", Card: CardA },
+  { id: "b", Card: CardB },
+];
+`);
+  writeFileSync(join(root, "src", "Shell.tsx"), `
+export function Shell({ items, renderGenericElement }: any) {
+  return <div>{items.map((node: any) => {
+    const rendered = renderGenericElement?.(node, {});
+    if (rendered === null || rendered === undefined) return null;
+    return <div data-layout-element={node.element}>{rendered}</div>;
+  })}</div>;
+}
+`);
   writeFileSync(join(root, "src", "App.tsx"), `
 import { useState } from "react";
 import greet, { shout, label, twice, total } from "./util/format";
 import { shout as shoutViaBarrel } from "./util/index";
+import { PANEL_ICONS, PROFILE_CARDS, RENDERERS } from "./elements";
+import { Shell } from "./Shell";
 const LOCAL_WIDTH = 320;
 function localHelper(n: number): number { return n + LOCAL_WIDTH; }
 export function App() {
@@ -44,6 +104,22 @@ export function App() {
       <span>{shoutViaBarrel(greet("patrik"))}</span><span>{total()}</span>
       <span>{localHelper(1)}</span>
       <button onClick={() => setN(twice(n))}>{n}</button>
+      <Shell
+        items={[{ element: "menubar" }, { element: "omnibar" },
+                { element: "settings" }]}
+        renderGenericElement={(node: any, props: any) => {
+          const Renderer = RENDERERS[node.element];
+          if (!Renderer) return null;
+          return <Renderer region="titlebar" />;
+        }} />
+      {["files", "settings"].map((id) => {
+        const Icon = PANEL_ICONS[id];
+        return <Icon key={id} />;
+      })}
+      {PROFILE_CARDS.map((p) => {
+        const Card = p.Card;
+        return <Card key={p.id} />;
+      })}
     </div>
   );
 }
@@ -57,10 +133,10 @@ describe("wf1 wiring", () => {
     const out = mkdtempSync(join(import.meta.dir, "..", "..", "..", "slop-wiring-out-"));
     const wf1 = await convertFunctions(app, join(out, "functions-rust"),
       { splitCrates: true });
-    expect(wf1.modulesEmitted).toBe(4); // 3 .ts + App.tsx
+    expect(wf1.modulesEmitted).toBe(7); // 3 .ts + tsconfig + 3 .tsx
     // Split per package group (acyclic here): src + packages/lib + slop-rt.
     expect(wf1.crates?.map((c) => c.name).sort())
-      .toEqual(["converted-packages-lib", "converted-src"]);
+      .toEqual(["converted-_root", "converted-packages-lib", "converted-src"]);
 
     const bundle = await convertProject(app, { collect: true });
     const wf2 = emitCrate(bundle.modules, bundle.components, {
@@ -73,6 +149,12 @@ use wf2_wiring_proof::components::src::app::App;
 use wf2_wiring_proof::support::Value;
 fn text(node: &wf2_wiring_proof::support::Node, out: &mut String) {
     if let Some(t) = &node.text { out.push_str(t); out.push('|'); }
+    if format!("{:?}", node.kind) == "Icon" {
+        out.push_str("icon:");
+        out.push_str(node.attrs.get("icon")
+            .and_then(|v| v.as_str()).unwrap_or("?"));
+        out.push('|');
+    }
     for c in &node.children { text(c, out); }
 }
 fn main() {
@@ -84,6 +166,20 @@ fn main() {
     assert!(s.contains("HELLO PATRIK!"), "barrel + default wf1 fns: {s}");
     assert!(s.contains("42"), "cross-crate wf1 call total()->add(): {s}");
     assert!(s.contains("321"), "module-level non-exported helper+const: {s}");
+    // Registry Renderer through render-prop: arrow + identifier values.
+    assert!(s.contains("File|") && s.contains("Edit|"),
+        "menubar registry arrow materializes: {s}");
+    assert!(s.contains("Search") && s.contains("titlebar"),
+        "omnibar registry arrow + props materializes: {s}");
+    assert!(s.contains("Settings|"),
+        "settings registry identifier materializes: {s}");
+    // Icon map: factory result wrapping a host glyph, and a bare
+    // host component value stored in the map.
+    assert!(s.contains("icon:Box|"), "panel icon factory glyph: {s}");
+    assert!(s.contains("icon:Settings|"), "panel icon host value: {s}");
+    // Component values stored in an array of objects.
+    assert!(s.contains("Dockflow card") && s.contains("VS Code card"),
+        "profile card components materialize: {s}");
     let ids = app.handler_ids();
     assert_eq!(ids.len(), 1);
     app.dispatch(ids[0], Value::Undefined);
