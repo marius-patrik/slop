@@ -18,7 +18,8 @@ pub use motion::{
     Easing, TransitionSpec,
 };
 pub use resolve::{
-    css_color, css_length, grid_tracks, css_px, eval_css_length, resolve_css_vars,
+    css_color, css_length, grid_track_specs, grid_tracks, css_px,
+    eval_css_length, resolve_css_vars, GridTrackSpec, TrackBound,
     resolve_light_dark, resolve_style, resolve_tree_counts, resolved_tree,
     split_top, split_ws_top, compound_apply, compound_tree, CssVal,
     NodeState, ResolvedStyle, SurfaceEnv,
@@ -275,6 +276,9 @@ pub struct Style {
     pub vertical_align: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_type: Option<String>,
+    /// line-clamp / -webkit-line-clamp: max rendered text lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_clamp: Option<u32>,
     /// Declarations with no typed field yet, carried verbatim so nothing is
     /// silently dropped; surfaces name-drop what they cannot apply.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
