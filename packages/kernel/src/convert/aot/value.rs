@@ -2205,6 +2205,20 @@ fn inline_style_text(prop: &str, val: &Value) -> String {
     val.to_string_js()
 }
 
+/// Caller className decls for a component tag (__callerStyle):
+/// applied over the rendered root, caller winning, mirroring wf2
+/// applyStyle on child components. Without this the component's
+/// own element __style replaced the caller's in the attrs object
+/// and caller sizing (setup button h-7 px-1.5) was dropped.
+fn apply_caller_style(node: &mut Node, props: &Value) {
+    if let Value::Object(decls) = props.get("__callerStyle") {
+        for (prop, val) in decls.lock().unwrap().clone() {
+            node.style.extra.insert(__rt_property_name(&prop),
+                inline_style_text(&prop, &val));
+        }
+    }
+    node.attrs.remove("__callerStyle");
+}
 /// Materialize a JSX element object ({__jsx, kind, attrs, children})
 /// into a surface Node. This is the one dynamic-component mechanism:
 /// a component value (function) is called with its props, a string
@@ -2239,7 +2253,9 @@ pub fn jsx_to_node(el: &Value) -> Node {
     };
     let mut node = match &tag {
         Value::Func(_) | Value::FuncMut(_) => {
-            return tag.call(&[props]).to_node_shallow();
+            let mut n = tag.call(&[props.clone()]).to_node_shallow();
+            apply_caller_style(&mut n, &props);
+            return n;
         }
         Value::Str(name) => {
             let kind = match name.as_str() {
@@ -2276,6 +2292,7 @@ pub fn jsx_to_node(el: &Value) -> Node {
             let result = tag.call(&[props.clone()]);
             if !matches!(result, Value::Undefined | Value::Null) {
                 let mut n = result.to_node_shallow();
+                apply_caller_style(&mut n, &props);
                 if !n.attrs.contains_key("component") {
                     n.attrs.insert("component".to_string(),
                         serde_json::json!(name));
@@ -2296,7 +2313,9 @@ pub fn jsx_to_node(el: &Value) -> Node {
             if tag.get("__react").to_string_js() == "Fragment" {
                 Node::new(Kind::Fragment)
             } else if tag.get("__call").is_callable() {
-                return tag.call(&[props]).to_node_shallow();
+                let mut n = tag.call(&[props.clone()]).to_node_shallow();
+                apply_caller_style(&mut n, &props);
+                return n;
             } else {
                 Node::new(Kind::Fragment)
             }
@@ -2325,7 +2344,7 @@ pub fn jsx_to_node(el: &Value) -> Node {
     if let Value::Object(pairs) = &attrs {
         for (k, v) in pairs.lock().unwrap().clone() {
             match k.as_str() {
-                "__style" => {
+                "__style" | "__callerStyle" => {
                     if let Value::Object(decls) = &v {
                         for (prop, val) in decls.lock().unwrap().clone() {
                             // React style keys are camelCase; the
@@ -5839,7 +5858,7 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                             // parking it in attrs left host
                             // primitives (menubar) with no display
                             // and their triggers stacked vertically.
-                            "style" | "__style" => {
+                            "style" | "__style" | "__callerStyle" => {
                                 if let Value::Object(decls) = &v {
                                     for (prop, val) in
                                         decls.lock().unwrap().clone() {
@@ -5880,8 +5899,10 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                     && component.get("default").is_callable() =>
                 render(&component.get("default"), props, tag, depth + 1),
             _ if component.is_callable() => {
-                let result = component.call(&[props]);
-                result_node(&result, tag, depth + 1)
+                let result = component.call(&[props.clone()]);
+                let mut n = result_node(&result, tag, depth + 1);
+                apply_caller_style(&mut n, &props);
+                n
             }
             _ => {
                 let mut n = Node::new(Kind::Custom);

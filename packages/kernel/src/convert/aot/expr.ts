@@ -813,6 +813,8 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         }
       }
       if (e.style) {
+        const styleKey = typeof e.tag === "string"
+          && !/^[A-Z]/.test(e.tag) ? "__style" : "__callerStyle";
         // Same contract as aot/emit.ts emitJsx: conditional decls
         // (cva axes) evaluate in source order into __style, the
         // opaque className remainder follows as className, dynamic
@@ -831,7 +833,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         if (decls.length || condParts.length)
           attrParts.push(`{ let mut __decls: Vec<(String, Value)> = vec![${decls.map(([k, v]) =>
             `(${rustStr(k)}.to_string(), Value::s(${rustStr(v)}))`).join(", ")}]; ` +
-            `${condParts.join(" ")} __attrs.push(("__style".to_string(), Value::object(__decls))); }`);
+            `${condParts.join(" ")} __attrs.push((${rustStr(styleKey)}.to_string(), Value::object(__decls))); }`);
         if (e.style.classExpr)
           attrParts.push(`__attrs.push(("className".to_string(), ${emitExpr(e.style.classExpr, ctx)}));`);
         const inline = [

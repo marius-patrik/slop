@@ -1506,6 +1506,13 @@ export function emitJsx(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "jsx" 
     }
   }
   if (e.style) {
+    // Component tags: the caller's className decls travel as
+    // __callerStyle, applied over the rendered root at materialize
+    // (wf2 applyStyle semantics). As plain __style they were lost:
+    // the component's own element __style replaced them in the
+    // attrs object (setup button px-1.5/h-7 dropped for size sm).
+    const styleKey = typeof e.tag === "string" && !/^[A-Z]/.test(e.tag)
+      ? "__style" : "__callerStyle";
     // Static decls plus runtime-gated decls (cva variant axes,
     // cn(cond && "x")): the conditional arms evaluate here, in
     // source order, later decls winning in the __style object.
@@ -1525,7 +1532,7 @@ export function emitJsx(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "jsx" 
     if (decls.length || condParts.length)
       attrParts.push(`{ let mut __decls: Vec<(String, Value)> = vec![${decls.map(([k, v]) =>
         `(${rustStr(k)}.to_string(), Value::str(${rustStr(v)}))`).join(", ")}]; ` +
-        `${condParts.join(" ")} __attrs.push(("__style".to_string(), Value::object(__decls))); }`);
+        `${condParts.join(" ")} __attrs.push((${rustStr(styleKey)}.to_string(), Value::object(__decls))); }`);
     // Opaque className remainder resolves at materialize through
     // the registered class table, after __style (merge order).
     if (e.style.classExpr)
