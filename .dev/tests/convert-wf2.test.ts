@@ -4,6 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { convertSource } from "../../packages/kernel/src/convert/frontend/project";
+import { parseCss } from "../../packages/kernel/src/convert/frontend/lower";
 import { emitComponent } from "../../packages/kernel/src/convert/aot-components/component";
 import { emitCrate, lossSummary } from "../../packages/kernel/src/convert/aot-components/emit";
 
@@ -441,4 +442,71 @@ fn main() {
       expect(run).toContain(`seq=${expected}`);
       expect(run).toContain("async suspension ok");
     }, 320_000);
+
+  test("viewport env, promise child, selector rules at 800px", () => {
+    // Shell iteration 5 layout defects: window.innerWidth was
+    // Undefined (nothing shed at 800px), an async child rendered
+    // "[object Promise]" text, and attribute-selector app CSS
+    // (@media statusbar shedding) never reached the tree.
+    const src = `
+      export function Panel() {
+        const w = window.innerWidth;
+        const narrow = window.matchMedia("(max-width: 900px)").matches;
+        const mobile = window.matchMedia("(max-width: 767px)").matches;
+        return (
+          <div data-shell-region="statusbar">
+            <span data-shell-element="git-status">
+              {w}:{String(narrow)}:{String(mobile)}
+            </span>
+            {Promise.resolve("settled")}
+            {new Promise(() => {})}
+          </div>
+        );
+      }`;
+    const r = convertSource("src/Panel.tsx", src);
+    const out = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/wf2-viewport-out-"));
+    emitCrate([r.module], r.components, {
+      outDir: out,
+      crateName: "wf2-viewport-proof",
+      surfaceNodePath: join(import.meta.dir, "..", "..",
+        "packages/surfaces/crates/surface-node"),
+      cssSelectorRules: parseCss(`
+        @media (max-width: 900px) {
+          [data-shell-region="statusbar"] >
+            [data-shell-element="git-status"] { display: none; }
+        }
+        [data-shell-region="statusbar"] > [data-shell-element] {
+          height: 25px;
+        }`).selectorRules,
+      mainRs: `
+use wf2_viewport_proof::components::src::panel::Panel;
+use wf2_viewport_proof::support::*;
+fn main() {
+    __rt_init_class_table();
+    __rt_set_viewport(800.0, 500.0);
+    let mut panel = Panel::new(Value::obj(vec![]));
+    let tree = __rt_materialize(panel.render());
+    println!("{}", serde_json::to_string(&tree).unwrap());
+}
+`,
+    });
+    const run = execSync(
+      `${process.env.HOME}/.cargo/bin/cargo run --offline`, {
+        cwd: out, encoding: "utf8", timeout: 300_000,
+        env: { ...process.env, CARGO_BUILD_JOBS: "2",
+          CARGO_TARGET_DIR: join(homedir(),
+            "workspace/tmp-work/wf2-viewport-target") },
+      });
+    expect(run).toContain("800");
+    expect(run).toContain("true");
+    expect(run).toContain("false");
+    expect(run).toContain("settled");
+    expect(run).not.toContain("[object Promise]");
+    // Selector rules landed: unconditional height in extra, the
+    // @media display:none in its variant layer for the resolver.
+    expect(run).toContain('"height":"25px"');
+    expect(run).toContain("@media (max-width: 900px)");
+    expect(run).toContain('"display":"none"');
+  }, 320_000);
 });

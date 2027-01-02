@@ -150,6 +150,12 @@ export function freeNames(e: unknown, bound: Set<string>, out: Set<string>) {
       case "name":
         if (typeof o.name === "string" && !b.has(o.name)) out.add(o.name);
         return;
+      case "jsx":
+        // A capitalized JSX tag is a component value reference.
+        if (typeof o.tag === "string" && /^[A-Z]/.test(o.tag)
+            && !b.has(o.tag)) out.add(o.tag);
+        for (const v of Object.values(o)) walk(v, b);
+        return;
       case "fn": {
         const inner = new Set(b);
         for (const p of (o.params as { pattern: Pattern }[]) ?? []) {

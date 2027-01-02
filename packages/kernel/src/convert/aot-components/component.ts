@@ -1918,8 +1918,26 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
 
   const emitDecls = (declsIn: { property: string; value: string }[],
       target: string, sink: string[]) => {
+    // Expand logical shorthands (padding-inline, inset-block, ...)
+    // into physical longhands the merge/switch below understands;
+    // otherwise they fell into extra and dropped at resolve.
+    const LOGICAL: Record<string, [string, string]> = {
+      "padding-inline": ["padding-left", "padding-right"],
+      "padding-block": ["padding-top", "padding-bottom"],
+      "margin-inline": ["margin-left", "margin-right"],
+      "margin-block": ["margin-top", "margin-bottom"],
+      "inset-inline": ["left", "right"],
+      "inset-block": ["top", "bottom"],
+    };
+    const decls: { property: string; value: string }[] = [];
+    for (const d of declsIn) {
+      const pair = LOGICAL[d.property];
+      if (!pair) { decls.push(d); continue; }
+      const parts = splitWs(d.value);
+      decls.push({ property: pair[0], value: parts[0] ?? d.value });
+      decls.push({ property: pair[1], value: parts[1] ?? parts[0] ?? d.value });
+    }
     // Merge per-side + logical padding/margin into Edges fields.
-    const decls = [...declsIn];
     for (const base of ["padding", "margin"] as const) {
       const sideOf: Record<string, string> = {
         top: "top", right: "right", bottom: "bottom", left: "left",
@@ -1951,11 +1969,6 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         }
       }
     }
-    const fontSizePx = (() => {
-      const d = decls.find((x) => x.property === "font-size");
-      return d ? px(d.value) : null;
-    })();
-
     for (const d of decls) {
       const v = d.value.trim().replace(/\s*!important$/, "");
       const extra = () => sink.push(
@@ -2075,14 +2088,19 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         }
         case "line-height": {
           if (v === "normal") break;
-          const p = px(v);
-          if (p !== null && /(px|rem|em|calc|var)/.test(v))
-            set("line_height", f32(p));
-          else if (!isNaN(parseFloat(v))) {
-            if (fontSizePx !== null)
-              set("line_height", f32(parseFloat(v) * fontSizePx));
-            else set("line_height_ratio", f32(parseFloat(v)));
-          } else set("line_height", null);
+          // Decide on the RESOLVED value: var(--text-sm--line-height)
+          // resolves to the unitless factor 1.4, which is a ratio,
+          // not 1.4px (that collapsed wrapping text to 4.2px tall).
+          // Unitless/% inherits as a factor, never as computed px.
+          const r = resolveVars(v);
+          if (r !== null && /^-?[\d.]+$/.test(r.trim()))
+            set("line_height_ratio", f32(parseFloat(r)));
+          else if (r !== null && /^-?[\d.]+%$/.test(r.trim()))
+            set("line_height_ratio", f32(parseFloat(r) / 100));
+          else {
+            const p = px(v);
+            set("line_height", p === null ? null : f32(p));
+          }
           break;
         }
         case "letter-spacing":
@@ -2108,9 +2126,12 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
           str("overflow"); break;
         case "position": str("position"); break;
         case "top": case "right": case "bottom": case "left":
-        case "inset-inline-start": case "inset-inline-end": {
+        case "inset-inline-start": case "inset-inline-end":
+        case "inset-block-start": case "inset-block-end": {
           const side = d.property === "inset-inline-start" ? "left"
-            : d.property === "inset-inline-end" ? "right" : d.property;
+            : d.property === "inset-inline-end" ? "right"
+            : d.property === "inset-block-start" ? "top"
+            : d.property === "inset-block-end" ? "bottom" : d.property;
           const len = v === "auto" ? null : length(v);
           if (v !== "auto" && len === null) {
             extra();

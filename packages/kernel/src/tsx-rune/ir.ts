@@ -421,8 +421,10 @@ const STATIC: Record<string, RuneStyleDecl[]> = {
   "invisible": [{ property: "visibility", value: "hidden" }],
   "sr-only": [
     { property: "position", value: "absolute" }, { property: "width", value: "1px" },
-    { property: "height", value: "1px" }, { property: "overflow", value: "hidden" },
+    { property: "height", value: "1px" }, { property: "padding", value: "0" },
+    { property: "margin", value: "-1px" }, { property: "overflow", value: "hidden" },
     { property: "clip", value: "rect(0, 0, 0, 0)" }, { property: "white-space", value: "nowrap" },
+    { property: "border-width", value: "0" },
   ],
 };
 

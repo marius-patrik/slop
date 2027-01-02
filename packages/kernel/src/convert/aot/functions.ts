@@ -9,18 +9,18 @@ import {
   copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import type { Expr, Loss, Module, Param, Pattern, Stmt } from "../ir";
+import type { Expr, Loss, Module, Param, Stmt } from "../ir";
 import { discoverFiles } from "../frontend/project";
 import { lowerModule } from "../frontend/lower";
 import { loadAliases, makeResolver } from "../frontend/resolve";
 import {
-  bindPattern, emitExpr, emitFnBody, emitImportValue, emitInterface,
-  emitStmts, emitTypedWrapper, identLocal, patternNames,
+  emitExpr, emitFnBody, emitImportValue, emitInterface, emitStmts,
+  emitTypedWrapper,
   loss, makeEnv, rustStr, sanitizeIdent, sanitizeMod, schemaForType,
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
 import { VALUE_SOURCE } from "./value";
-import { HOST_BINDINGS, hostSymbolTier } from "../host";
+import { hostSymbolTier } from "../host";
 import { extractIcons } from "../host-icons";
 import {
   collectPatternNames, deserializeInfo, moduleInfoOf,
@@ -81,7 +81,7 @@ export type ConvertFunctionsResult = {
   ms: number;
 };
 
-const EMIT_EXTS = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"];
+const EMIT_EXTS = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"];
 const COPY_EXTS = [".tsx", ".jsx"];
 
 export function isEmitFile(f: string): boolean {
@@ -93,7 +93,7 @@ export function isCopyFile(f: string): boolean {
 
 /** module id -> Rust path segments under crate:: (mirrored tree). */
 export function moduleSegments(id: string): string[] {
-  const noExt = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "");
+  const noExt = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "");
   return noExt.split("/").map(sanitizeMod);
 }
 export function moduleRustPath(id: string,
@@ -101,7 +101,7 @@ export function moduleRustPath(id: string,
   const segs = moduleSegments(id);
   // foo.ts + foo/ sibling: children live under foo_children in the
   // module tree (emitLibTree), so paths through foo must say so.
-  const raw = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "").split("/");
+  const raw = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "").split("/");
   for (let i = 0; i < segs.length - 1; i++)
     if (emitModuleIds?.has(raw.slice(0, i + 1).join("/")))
       segs[i] = segs[i] + "_children";
@@ -118,7 +118,8 @@ export async function convertFunctions(
   appPath: string, outDir: string, opts: ConvertFunctionsOptions = {},
 ): Promise<ConvertFunctionsResult> {
   const t0 = performance.now();
-  const allFiles = discoverFiles(appPath);
+  const allFiles = discoverFiles(appPath, {
+    extensions: [...EMIT_EXTS, ...COPY_EXTS] });
   const emitFilesAll = allFiles.filter(isEmitFile);
   const copyFiles = allFiles.filter(isCopyFile);
   const resolver = makeResolver(appPath, loadAliases(appPath));
@@ -208,7 +209,7 @@ export async function convertFunctions(
   if (opts.limit) emitFiles = emitFiles.slice(0, opts.limit);
   const emitSet = new Set(emitFiles);
   const emitModuleIds = new Set(emitFiles.map((f) =>
-    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "")));
 
   // Split-crate plan: one crate per package group, merged by strongly
   // connected component (DockFlow packages/client<->lib<->server<->plugins
@@ -384,15 +385,7 @@ export async function convertFunctions(
     }
     env.dynamicImport = (spec: string): string | null => {
       const target = resolver(spec, file);
-      if (!target.resolved || !emitSet.has(target.resolved)) {
-        // Provided/partial host package: resolve its namespace value
-        // (same host_value a static namespace import binds). Partial
-        // remainders are named once by the frontend dynamic-import
-        // loss; missing packages return null and keep the aot loss.
-        if (target.kind === "host" && HOST_BINDINGS[spec])
-          return `Value::promise(rt::host_value(${rustStr(spec)}, "*"))`;
-        return null;
-      }
+      if (!target.resolved || !emitSet.has(target.resolved)) return null;
       const pairs: string[] = [];
       for (const name of infos.get(target.resolved)?.exports.keys() ?? []) {
         if (name.startsWith("*:")) continue;
@@ -412,7 +405,24 @@ export async function convertFunctions(
       }
       return `Value::promise(Value::object(vec![${pairs.join(", ")}]))`;
     };
-    const { code, typed, interfaces, init } = emitModule(env, mod, info);
+    let emitted: ReturnType<typeof emitModule>;
+    try { emitted = emitModule(env, mod, info); }
+    catch (e) {
+      // One module's emit crash must not kill the whole conversion:
+      // stub its exports as Undefined and name the loss.
+      losses.push({ tier: "T2", construct: "aot/emit-crash", file,
+        line: 1, message: String(e).slice(0, 200) });
+      const statics = [...info.exports.keys()].map((name) =>
+        `pub static ${sanitizeIdent(name === "default" ? "__default" : name)}: ` +
+        `LazyLock<Value> = LazyLock::new(|| Value::Undefined);`);
+      emitted = { typed: 0, interfaces: 0, init: false, code:
+        `// @generated stub: emit crashed for ${file}\n` +
+        `#![allow(dead_code, non_snake_case, unused)]\n` +
+        `use crate::__slop::rt::Value;\nuse std::sync::LazyLock;\n` +
+        `${statics.join("\n")}\n` +
+        `pub fn __init() -> Value { Value::Undefined }\n` };
+    }
+    const { code, typed, interfaces, init } = emitted;
     if (init) hasInit.add(file);
     typedWrappers += typed; interfacesEmitted += interfaces;
     losses.push(...env.losses);
@@ -421,7 +431,7 @@ export async function convertFunctions(
     // __slop/. Stem collisions (foo.ts + foo.tsx) cannot both be foo.rs:
     // the later one is <stem>.<ext>.rs, named as a loss.
     const relRs = inplaceRsPath(file, emitFiles);
-    if (relRs !== file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, ".rs"))
+    if (relRs !== file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, ".rs"))
       losses.push({ tier: "T1", construct: "aot/inplace-collision", file,
         line: 1, message: `${file} stem collides with another emitted ` +
           `module; emitted as ${relRs} instead of in-place .rs` });
@@ -553,7 +563,7 @@ export async function convertFunctions(
   const initRsFor = (files: string[]): string => {
     // __init paths resolve inside this crate: local segment convention.
     const localIds = new Set(files.map((f) =>
-      f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
+      f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "")));
     const entries = files.map((file) =>
       `    (${rustStr(file)}, &[${initDepsOf(file)
         .map((d) => `${depEnsurePath(file, d)} as fn()`).join(", ")}], ` +
@@ -739,10 +749,10 @@ async function indexTree(root: string, files: string[]): Promise<Map<string, Mod
  *  Stem collisions (foo.ts + foo.tsx in one dir) cannot both be foo.rs;
  *  the first (sorted) keeps foo.rs, later ones are <stem>.<ext>.rs. */
 export function inplaceRsPath(file: string, emitFiles: string[]): string {
-  const stem = file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "");
+  const stem = file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "");
   const ext = file.slice(stem.length + 1);
   const rivals = emitFiles
-    .filter((f) => f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "") === stem)
+    .filter((f) => f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "") === stem)
     .sort();
   return rivals.length > 1 && rivals[0] !== file
     ? `${stem}.${ext}.rs` : `${stem}.rs`;
@@ -865,37 +875,15 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
             lines.push(`pub fn ${id}_call(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(*${id}).clone(), __args) }`);
           }
         } else {
-          // Real destructuring: bind the whole pattern once inside one
-          // LazyLock (object/array/nested/defaults/rest/computed keys,
-          // defaults may reference earlier binds), then each name is a
-          // static reading its slot. let/var names are Mutex statics,
-          // matching declKindsOf, so assignment paths agree.
-          const supported = (p: Pattern): boolean =>
-            p.k === "name" || p.k === "rest" && supported(p.pattern)
-            || p.k === "default" && supported(p.pattern)
-            || p.k === "array" && p.items.every((i) => !i || supported(i))
-            || p.k === "object" && p.props.every((x) => supported(x.value));
-          const names = [...patternNames(d.pattern)];
-          if (!supported(d.pattern) || names.length === 0) {
-            const tmp = `__destructure_${lines.length}`;
-            lines.push(`static ${tmp}: LazyLock<Value> = LazyLock::new(|| ${init});`);
-            for (const n of names)
-              lines.push(`pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| (*${tmp}).clone().get(${rustStr(n)}));`);
-            loss(env, "T1", "aot/top-level-destructure",
-              `top-level destructuring (${names.join(", ")}) has a pattern shape bindPattern cannot emit; per-name extraction by key`);
-          } else {
-            const tmp = `__destructure_${lines.length}`;
-            const bindScope = { locals: new Set<string>() };
-            const binds = bindPattern(env, bindScope, d.pattern, init, true);
-            const slots = names.map((n) => `${identLocal(n)}.clone()`).join(", ");
-            lines.push(`static ${tmp}: LazyLock<Vec<Value>> = LazyLock::new(|| { ${binds} vec![${slots}] });`);
-            names.forEach((n, i) => {
-              const slot = `(*${tmp})[${i}].clone()`;
-              lines.push(s.kind === "const"
-                ? `pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| ${slot});`
-                : `pub static ${sanitizeIdent(n)}: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(${slot}));`);
-            });
+          const names: string[] = [];
+          collectPatternNames(d.pattern as never, names);
+          const tmp = `__destructure_${lines.length}`;
+          lines.push(`static ${tmp}: LazyLock<Value> = LazyLock::new(|| ${init});`);
+          for (const n of names) {
+            lines.push(`pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| (*${tmp}).clone().get(${rustStr(n)}));`);
           }
+          loss(env, "T1", "aot/top-level-destructure",
+            `top-level destructuring (${names.join(", ")}) emitted as per-name extraction by key; array patterns extract by name, not index`);
         }
       }
     } else if (s.k === "export" && s.default) {
@@ -950,15 +938,16 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
     }
   }
 
-  // __init always exists: wf2 dynamic-import and the init table call
-  // it unconditionally for local modules.
+  // Always emit __init (possibly empty): dynamic-import lowering
+  // calls it unconditionally, and data modules (JSON) have no
+  // init statements but are still import targets.
   {
     const scope = { locals: new Set<string>() };
     const body = initStmts.length ? emitStmts(env, scope, initStmts) : "";
     lines.push(`pub fn __init() -> Value { ${body} Value::Undefined }`);
   }
   return { code: lines.join("\n") + "\n", typed, interfaces,
-    init: true };
+    init: initStmts.length > 0 };
 }
 
 export type { Expr };
@@ -1198,7 +1187,7 @@ function planSplitCrates(emitFiles: string[],
       if (!idsCache.has(crateName)) {
         const c = crates.find((x) => x.name === crateName)!;
         idsCache.set(crateName, new Set(c.files.map((f) =>
-          f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, ""))));
+          f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, ""))));
       }
       return idsCache.get(crateName)!;
     },
@@ -1254,7 +1243,7 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
     node.set(segs[segs.length - 1]!, leaf);
   };
   const globalIds = new Set(emitFiles.map((f) =>
-    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "")));
   for (const c of split.crates) {
     const ident = c.name.replace(/-/g, "_");
     if (c.partitioned) {

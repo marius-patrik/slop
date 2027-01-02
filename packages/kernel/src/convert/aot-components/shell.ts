@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { componentClosure } from "./closure";
 import { emitCrate, lossSummary } from "./emit";
 import { deriveRemBase } from "./rem-base";
+import { scanAppCss } from "../frontend/project";
 
 const DOCKFLOW = process.env.SLOP_SHELL_APP ?? "/home/hatch/workspace/dockflow";
 const SURFACES = join(import.meta.dir, "..", "..", "..", "..", "surfaces");
@@ -34,6 +35,10 @@ fn main() {
         .spawn(run).unwrap().join().unwrap();
 }
 fn run() {
+    __rt_init_class_table();
+    // Same 800x500 the surface env renders at: JS breakpoint logic
+    // (sidebar auto-collapse, chrome plan) must shed identically.
+    __rt_set_viewport(800.0, 500.0);
     let out = std::env::args().nth(1)
         .unwrap_or_else(|| ".".to_string());
     let rendered = std::panic::catch_unwind(|| {
@@ -115,6 +120,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 static TREE: std::sync::OnceLock<Node> = std::sync::OnceLock::new();
 fn init() -> State {
+    __rt_init_class_table();
+    __rt_set_viewport(800.0, 500.0);
     if let Some(tree) = TREE.get() { return State { tree: tree.clone() }; }
     let _ = await_value(
         converted_app::packages::client::src::i18n::index::ensureLanguage(
@@ -160,7 +167,15 @@ if (import.meta.main) { await (async () => {
   const outDir = process.argv[2]
     ?? "/home/hatch/workspace/tmp-work/dockflow-shell-crate";
   const entry = process.argv[3] ?? SHELL_ENTRY;
-  const closure = componentClosure(DOCKFLOW, [entry], 4000);
+  // App stylesheet: custom classes (.skip-link) and custom
+  // properties (--panel-menu-row-height, --titlebar-height-px)
+  // resolve from the app's own CSS, same as the driver path.
+  // Without this they silently dropped and the shell layout
+  // collapsed (visible skip link, zero-height bars, tall rows).
+  const appCss = scanAppCss(DOCKFLOW);
+  console.log(`app css: ${Object.keys(appCss.cssClasses).length} classes, ` +
+    `${Object.keys(appCss.cssVars).length} vars`);
+  const closure = componentClosure(DOCKFLOW, [entry], 4000, appCss);
   console.log(`closure: ${closure.files.length} modules, ` +
     `${closure.components.length} components, capped=${closure.capped}, ` +
     `missing=${closure.missing.length}`);
@@ -182,7 +197,10 @@ if (import.meta.main) { await (async () => {
     f.startsWith("packages/client/src/") ||
     f.startsWith("packages/lib/src/") ||
     f.startsWith("plugins/preferences/") ||
-    /^plugins\/[^/]+\/functions\//.test(f);
+    /^plugins\/[^/]+\/functions\//.test(f) ||
+    // JSON imports are data wherever they live (package.json
+    // version readout rendered as "[function]" when stubbed).
+    f.endsWith(".json");
   const wf1Files = new Set<string>(closure.files);
   const wf1Modules = new Map(closure.modules.map((m) => [m.id, m]));
   const queue = [...closure.files];
@@ -191,7 +209,7 @@ if (import.meta.main) { await (async () => {
     let src: string;
     try { src = readFileSync(join(DOCKFLOW, f), "utf8"); }
     catch { continue; }
-    const { module } = lowerModule(f, src, resolver);
+    const { module } = lowerModule(f, src, resolver, appCss);
     wf1Modules.set(f, module);
     for (const imp of module.imports)
       if (imp.resolved && inScope(imp.resolved) && !wf1Files.has(imp.resolved)) {
@@ -227,6 +245,9 @@ if (import.meta.main) { await (async () => {
   const result = emitCrate([...wf1Modules.values()], closure.components, {
     appPath: DOCKFLOW,
     remBasePx: remBase.px,
+    cssVars: appCss.cssVars,
+    cssClasses: appCss.cssClasses,
+    cssSelectorRules: appCss.cssSelectorRules,
     outDir, crateName: "dockflow-shell",
     surfaceNodePath: tomlPath(join(SURFACES, "crates/surface-node")),
     wf1: { crateName: "converted-app", path: "../dockflow-shell-functions" },

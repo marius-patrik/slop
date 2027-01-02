@@ -284,6 +284,9 @@ export function analyzeCells(fn: Extract<Expr, { k: "fn" }>): Set<string> {
     }
     if (n.k === "name" && typeof n.name === "string" && depth > 0)
       captured.add(n.name);
+    if (n.k === "jsx" && typeof n.tag === "string"
+        && /^[A-Z]/.test(n.tag) && depth > 0)
+      captured.add(n.tag);
     if (n.k === "var") {
       for (const d of n.decls as { pattern: Pattern; init?: Expr }[]) {
         const names = new Set<string>();
@@ -434,6 +437,10 @@ function collectNames(node: unknown, out: Set<string>) {
   if (!node || typeof node !== "object") return;
   const n = node as Record<string, unknown>;
   if (n.k === "name" && typeof n.name === "string") out.add(n.name);
+  // A capitalized JSX tag is a component value reference, so a
+  // closure/factory returning <StaticIcon/> captures StaticIcon.
+  if (n.k === "jsx" && typeof n.tag === "string" && /^[A-Z]/.test(n.tag))
+    out.add(n.tag);
   for (const v of Object.values(n)) {
     if (Array.isArray(v)) v.forEach((x) => collectNames(x, out));
     else if (v && typeof v === "object") collectNames(v, out);
@@ -676,11 +683,17 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
             `namespace member '${e.name}' of '${imp.source}' is not a known export; emitted as undefined`);
           return "Value::Undefined";
         }
-        if (imp?.kind === "host"
-          && (imp.imported === "default" || imp.imported === "*")) {
-          // path.join, React.useState, z.string: member of a host
-          // namespace/default import resolves through the registry.
-          return `rt::host_value(${rustStr(imp.source)}, ${rustStr(e.name)})`;
+        if (imp?.kind === "host") {
+          // path.join, React.useState, z.string, Menu.Root,
+          // motion.div: member of a host import resolves through
+          // the registry under its full dotted name. Reading the
+          // member off the imported value instead gave Undefined
+          // for compound components (the value is a callable, and
+          // callables carry no members), so <Menu.Root> in a plain
+          // function rendered nothing.
+          const symbol = imp.imported === "default" || imp.imported === "*"
+            ? e.name : `${imp.imported}.${e.name}`;
+          return `rt::host_value(${rustStr(imp.source)}, ${rustStr(symbol)})`;
         }
       }
       return `(${emitExpr(env, scope, e.object)}).get(${rustStr(e.name)})`;
@@ -1175,8 +1188,18 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
 }
 
 export function emitJsx(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "jsx" }>): string {
+  // JSX semantics: a lowercase tag is a host element name, anything
+  // else is a component *value* — an identifier (import, local,
+  // registry/icon-map entry, prop) or member access. Emitting the
+  // name as a string made every component reached through a plain
+  // function (registry arrows, icon factories, render props) a dead
+  // box carrying the component's name instead of its rendered tree;
+  // jsx_to_node calls the value with props, as React does.
   const tag = typeof e.tag === "string"
-    ? `Value::str(${rustStr(e.tag)})` : emitExpr(env, scope, e.tag);
+    ? (/^[A-Z]/.test(e.tag)
+      ? emitName(env, scope, e.tag)
+      : `Value::str(${rustStr(e.tag)})`)
+    : emitExpr(env, scope, e.tag);
   const attrParts: string[] = [];
   for (const a of e.attrs) {
     if ("spread" in a) {

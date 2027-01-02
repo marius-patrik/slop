@@ -298,6 +298,79 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
                 Seg::Match(10) } else { Seg::NoMatch };
         }
     }
+    // App-defined breakpoints (Tailwind v4 @theme --breakpoint-<name>):
+    // the definitions travel in env.customs, so max-status-shed-lg: /
+    // min-shell: / max-standard: evaluate like the built-ins instead
+    // of dropping as unknown segments (statusbar shedding at 800px
+    // silently never applied).
+    {
+        let (name, is_max) = if let Some(n) = seg.strip_prefix("max-") {
+            (n, true)
+        } else if let Some(n) = seg.strip_prefix("min-") {
+            (n, false)
+        } else {
+            (seg, false)
+        };
+        if !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            let px = env.customs.get(&format!("breakpoint-{name}"))
+                .or_else(|| env.customs.get(&format!("--breakpoint-{name}")))
+                .and_then(|v| parse_len_px(v));
+            if let Some(px) = px {
+                let m = if is_max { env.viewport_width_px < px }
+                    else { env.viewport_width_px >= px };
+                return if m { Seg::Match(10) } else { Seg::NoMatch };
+            }
+        }
+    }
+    // At-rule variants from app CSS (@layer base, @media (...),
+    // @supports (...)): cascade layers always apply (lowest class,
+    // unlayered wins); media conditions evaluate against the env;
+    // supports/container conditions we cannot evaluate drop by name.
+    if seg.starts_with("@layer") {
+        return Seg::Match(5);
+    }
+    if let Some(cond) = seg.strip_prefix("@media") {
+        let cond = cond.trim();
+        let mut verdict = Seg::Match(15);
+        for part in cond.split(" and ") {
+            let part = part.trim().trim_matches(|c| c == '(' || c == ')');
+            let m = match part.split_once(':') {
+                Some(("min-width", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_width_px >= px),
+                Some(("max-width", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_width_px <= px),
+                Some(("min-height", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_height_px >= px),
+                Some(("max-height", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_height_px <= px),
+                Some(("prefers-color-scheme", v)) =>
+                    Some((v.trim() == "dark") == env.dark),
+                Some(("prefers-reduced-motion", v)) =>
+                    Some((v.trim() == "reduce") == env.reduced_motion),
+                Some(("pointer", v)) =>
+                    Some((v.trim() == "coarse") == env.pointer_coarse),
+                Some(("hover", v)) =>
+                    Some((v.trim() == "none") == env.pointer_coarse),
+                _ => None,
+            };
+            match m {
+                Some(true) => {}
+                Some(false) => { verdict = Seg::NoMatch; break; }
+                None => {
+                    verdict = Seg::Unknown(format!(
+                        "media condition '{part}' not evaluated"));
+                    break;
+                }
+            }
+        }
+        return verdict;
+    }
+    if seg.starts_with("@supports") || seg.starts_with("@container")
+        || seg.starts_with("@scope") {
+        return Seg::Unknown(format!(
+            "at-rule variant '{seg}' not evaluated by surfaces"));
+    }
     // Container variants: @md, @max-md, @min-[400px], @[400px]
     if let Some(rest0) = seg.strip_prefix('@') {
         // Named container suffix (@md/sidebar) selects the container;
@@ -531,14 +604,20 @@ pub fn split_ws_top(s: &str) -> Vec<String> {
 }
 
 /// Substitute var(--name[, fallback]) using `lookup` (name includes --).
-/// None when a variable is unknown and has no fallback: the declaration
-/// is invalid at computed-value time in CSS, and callers name-drop it.
+/// An unknown variable with no fallback stays as var(--name) text:
+/// min()/max()/clamp() evaluation then uses its resolvable arguments
+/// (runtime-only properties like --min-target-size must not zero a
+/// whole height chain), and plain-value parsers name-drop the rest.
 pub fn resolve_css_vars(v: &str,
                         lookup: &dyn Fn(&str) -> Option<String>)
     -> Option<String> {
     let mut out = v.to_string();
+    let mut scan = 0usize;
     for _ in 0..32 {
-        let Some(i) = out.find("var(--") else { return Some(out) };
+        let Some(rel) = out[scan..].find("var(--") else {
+            return Some(out);
+        };
+        let i = scan + rel;
         let mut depth = 0i32;
         let mut j = None;
         for (k, ch) in out[i..].char_indices() {
@@ -549,17 +628,23 @@ pub fn resolve_css_vars(v: &str,
             }
         }
         let j = j?;
-        let inner = &out[i + 4..j];
-        let parts = split_top(inner, ',');
+        let inner = out[i + 4..j].to_string();
+        let parts = split_top(&inner, ',');
         let name = parts[0].trim();
         let replacement = lookup(name).or_else(|| {
             if parts.len() > 1 {
                 Some(parts[1..].join(",").trim().to_string())
             } else { None }
-        })?;
-        out = format!("{}{}{}", &out[..i], replacement, &out[j + 1..]);
+        });
+        match replacement {
+            Some(r) => {
+                out = format!("{}{}{}", &out[..i], r, &out[j + 1..]);
+                scan = i;
+            }
+            None => { scan = j + 1; }
+        }
     }
-    None
+    Some(out)
 }
 
 /// light-dark(light, dark) picks by theme; generic over value kind.
@@ -635,17 +720,41 @@ fn eval_css_length_inner(v: &str, env: &SurfaceEnv, font_px: f32)
     -> Option<CssVal> {
     let v = v.trim().trim_end_matches("!important").trim();
     for fname in ["calc", "min", "max", "clamp", "round"] {
-        if let Some(rest) = v.strip_prefix(fname)
+        // Only when the call spans the whole string: "max(a) + max(b)"
+        // is arithmetic over two calls, not one max() (titlebar
+        // height chain lost its second term to this).
+        let whole_call = v.strip_prefix(fname)
             .and_then(|r| r.strip_prefix('('))
+            .filter(|r| {
+                let mut depth = 1i32;
+                for (i, c) in r.char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return i == r.len() - 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            });
+        if let Some(rest) = whole_call
             .and_then(|r| r.strip_suffix(')')) {
             if fname == "calc" {
                 return eval_css_length(rest, env, font_px);
             }
+            // min/max/clamp with an unresolvable argument (a custom
+            // property only the runtime sets, e.g. --min-target-size)
+            // use the resolvable arguments instead of dropping the
+            // whole length to zero height.
             let args: Vec<CssVal> = split_top(rest, ',').iter()
                 .filter(|a| !matches!(a.trim(),
                     "nearest" | "up" | "down" | "to-zero"))
-                .map(|a| eval_css_length(a, env, font_px))
-                .collect::<Option<Vec<_>>>()?;
+                .filter_map(|a| eval_css_length(a, env, font_px))
+                .collect();
             if args.is_empty() { return None; }
             // Compare with percent evaluated against the container (the
             // containing block approximation this resolver documents).
@@ -1314,9 +1423,13 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                 set_px!(border_width, px(v));
             }
             // sr-only clip: visually hidden, keep for a11y tree.
+            // clip:auto (not-sr-only) restores visibility.
             "clip" | "clip-path" => {
                 if v.contains("rect(0") || v.contains("inset(50%") {
                     style.visibility = Some("hidden".into());
+                    applied.push(prop.clone());
+                } else if v == "auto" || v == "none" {
+                    style.visibility = Some("visible".into());
                     applied.push(prop.clone());
                 } else {
                     dropped.push((prop.clone(),
@@ -1409,7 +1522,14 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
             "line-height" => {
                 if v == "normal" { applied.push(prop.clone()); }
                 else if let Ok(n) = v.parse::<f32>() {
+                    // Unitless line-height is a factor, never px.
                     style.line_height_ratio = Some(n);
+                    style.line_height = None;
+                    applied.push(prop.clone());
+                } else if let Some(n) = v.strip_suffix('%')
+                    .and_then(|x| x.trim().parse::<f32>().ok()) {
+                    style.line_height_ratio = Some(n / 100.0);
+                    style.line_height = None;
                     applied.push(prop.clone());
                 } else { set_px!(line_height, px_strict(v)); }
             }
@@ -1444,6 +1564,63 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                     _ => dropped.push((prop.clone(),
                         format!("unparseable {prop} '{v}'"))),
                 }
+            }
+            // Logical shorthands: padding-inline/-block,
+            // margin-inline/-block, inset-inline/-block (1-2 values).
+            "padding-inline" | "padding-block" | "margin-inline"
+            | "margin-block" | "inset-inline" | "inset-block" => {
+                let parts = split_ws_top(v);
+                let first = parts.first().map(|s| s.as_str()).unwrap_or(v);
+                let second = parts.get(1).map(|s| s.as_str())
+                    .unwrap_or(first);
+                let ok = match prop.as_str() {
+                    "inset-inline" | "inset-block" => {
+                        let sides = if prop == "inset-inline" {
+                            ["left", "right"] } else { ["top", "bottom"] };
+                        let mut ok = true;
+                        for (side, part) in sides.iter()
+                            .zip([first, second].iter()) {
+                            if *part == "auto" { continue; }
+                            match css_length(part, env, font_px) {
+                                Some(l) => {
+                                    let inset = style.inset
+                                        .get_or_insert_with(Default::default);
+                                    match *side {
+                                        "top" => inset.top = Some(l),
+                                        "right" => inset.right = Some(l),
+                                        "bottom" => inset.bottom = Some(l),
+                                        _ => inset.left = Some(l),
+                                    }
+                                }
+                                None => { ok = false; break; }
+                            }
+                        }
+                        ok
+                    }
+                    _ => {
+                        match (px(first), px(second)) {
+                            (Some(a), Some(b)) => {
+                                let edges = if prop.starts_with("padding") {
+                                    style.padding
+                                        .get_or_insert_with(Default::default)
+                                } else {
+                                    style.margin
+                                        .get_or_insert_with(Default::default)
+                                };
+                                if prop.ends_with("inline") {
+                                    edges.left = a; edges.right = b;
+                                } else {
+                                    edges.top = a; edges.bottom = b;
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                };
+                if ok { applied.push(prop.clone()); }
+                else { dropped.push((prop.clone(),
+                    format!("unparseable {prop} '{v}'"))); }
             }
             "margin-inline-start" | "margin-left" | "margin-inline-end"
             | "margin-right" | "margin-top" | "margin-bottom"
@@ -1795,6 +1972,19 @@ fn resolve_style_inherited(node: &Node, env: &SurfaceEnv, st: &NodeState,
         apply_extra(&mut style, env, inherited);
     applied.extend(extra_applied);
     dropped.extend(extra_dropped);
+    // Tailwind preflight: border-color defaults to the theme
+    // --border custom property, not currentColor (white bars).
+    if style.border_width.is_some() && style.border_color.is_none() {
+        if let Some(v) = inherited.get("border")
+            .or_else(|| inherited.get("--border"))
+        {
+            let resolved = resolve_css_vars(v, &|name| {
+                inherited.get(name.trim_start_matches("--")).cloned()
+                    .or_else(|| inherited.get(name).cloned())
+            }).unwrap_or_else(|| v.clone());
+            style.border_color = css_color(&resolved, env.dark);
+        }
+    }
     ResolvedStyle { style, applied, dropped }
 }
 
@@ -1990,6 +2180,31 @@ mod tests {
     }
 
     #[test]
+    fn app_defined_breakpoints_from_customs() {
+        // @theme --breakpoint-status-shed-lg: 980px etc. travel in
+        // env.customs; at an 800px viewport max-* sheds, min-* does not.
+        let n = node(r#"{"kind":"box","style":{"display":"flex","variants":{
+            "max-status-shed-lg":{"display":"none"},
+            "min-shell":{"gap":4},
+            "max-standard":{"opacity":0.5}}}}"#);
+        let mut env = SurfaceEnv { viewport_width_px: 800.0,
+            ..Default::default() };
+        env.customs.insert("breakpoint-status-shed-lg".into(), "980px".into());
+        env.customs.insert("breakpoint-shell".into(), "720px".into());
+        env.customs.insert("breakpoint-standard".into(), "960px".into());
+        let r = resolve_style(&n, &env, &NodeState::default());
+        assert_eq!(r.style.display.as_deref(), Some("none"));
+        assert_eq!(r.style.gap, Some(4.0));
+        assert_eq!(r.style.opacity, Some(0.5));
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        // Wide viewport: max-* layers inactive, not dropped.
+        let r2 = resolve_style(&n, &SurfaceEnv {
+            viewport_width_px: 1280.0, ..env }, &NodeState::default());
+        assert_eq!(r2.style.display.as_deref(), Some("flex"));
+        assert!(r2.dropped.is_empty(), "{:?}", r2.dropped);
+    }
+
+    #[test]
     fn container_and_unknown_segments() {
         let n = node(r#"{"kind":"box","style":{"variants":{
             "@md":{"gap":4},"@max-md":{"gap":2},
@@ -2172,5 +2387,57 @@ mod tests {
         assert!(r.dropped.is_empty(), "{:?}", r.dropped);
         assert_eq!(grid_tracks("repeat(3, minmax(0, 1fr))").len(), 3);
         assert_eq!(grid_tracks("minmax(0, 1fr)"), vec![(1.0, None)]);
+    }
+
+    #[test]
+    fn app_css_layer_media_and_logical_shorthands() {
+        // .skip-link shape: @layer base decls apply, focus-visible
+        // layer removes the off-canvas transform only when focused.
+        let n = node(r#"{"kind":"box","style":{
+            "position":"fixed",
+            "variants":{
+              "@layer base":{"transform":"translateY(-200%)","gap":4},
+              "@layer base:focus-visible":{"transform":"none"},
+              "@media (min-width: 700px)":{"opacity":0.5},
+              "@media (prefers-color-scheme: light)":{"opacity":0.1}},
+            "extra":{"padding-inline":"0.5rem",
+                     "inset-block":"2px 4px",
+                     "line-height":"140%",
+                     "clip":"rect(0, 0, 0, 0)"}}}"#);
+        let env = SurfaceEnv { viewport_width_px: 800.0,
+            ..Default::default() };
+        let r = resolve_style(&n, &env, &NodeState::default());
+        assert_eq!(r.style.transform.as_deref(),
+            Some("translateY(-200%)"));
+        assert_eq!(r.style.gap, Some(4.0));
+        assert_eq!(r.style.opacity, Some(0.5));
+        assert_eq!(r.style.padding.unwrap().left, 8.0);
+        assert_eq!(r.style.padding.unwrap().right, 8.0);
+        let inset = r.style.inset.unwrap();
+        assert_eq!(inset.top, Some(Length::Px(2.0)));
+        assert_eq!(inset.bottom, Some(Length::Px(4.0)));
+        assert_eq!(r.style.line_height_ratio, Some(1.4));
+        assert_eq!(r.style.line_height, None);
+        assert_eq!(r.style.visibility.as_deref(), Some("hidden"));
+        let rf = resolve_style(&n, &env, &NodeState {
+            focus_visible: true, ..Default::default() });
+        assert_eq!(rf.style.transform.as_deref(), Some("none"));
+        // not-sr-only clip:auto restores visibility.
+        let n2 = node(r#"{"kind":"box","style":{"visibility":"hidden",
+            "extra":{"clip":"auto"}}}"#);
+        let r2 = resolve_style(&n2, &env, &NodeState::default());
+        assert_eq!(r2.style.visibility.as_deref(), Some("visible"));
+        // max() with a runtime-only custom property keeps the
+        // resolvable argument (titlebar height chain).
+        let v = eval_css_length(
+            "max(var(--min-target-size), round(1.75rem, 1px))",
+            &env, 14.0).unwrap();
+        assert_eq!(v.px, 28.0);
+        // Full titlebar chain after var substitution.
+        let v = eval_css_length(
+            "calc(max(var(--min-target-size), \
+             round(1.75rem, 1px)) + max(round(calc(4px * 1), 2px), 4px))",
+            &env, 14.0).unwrap();
+        assert_eq!(v.px, 32.0);
     }
 }

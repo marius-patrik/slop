@@ -12,7 +12,7 @@
 //! named loss (see `losses`), not silently assumed away.
 
 use rune::tok::TextStyle;
-use rune::{col, el, row, text, Color as RColor, El, ScrollSpec};
+use rune::{col, el, row, text, Color as RColor, El, LineCap, ScrollSpec, Shape};
 use surface_node::{
     animated_tree, resolved_tree, transition_tree, Color, DispatchEvent, Kind,
     Length, Loss, Node, NodeState, SurfaceEnv,
@@ -116,49 +116,158 @@ fn leaf_label(n: &Node) -> String {
     }
 }
 
+/// Real icon geometry from node attrs (`paths`: lucide-style
+/// [["path",{d}],["circle",{cx,cy,r}],...] plus `viewBox`), stroked
+/// in the inherited colour. None = no path data (named loss).
+fn icon_shape(n: &Node, color: Color) -> Option<Shape> {
+    let paths = n.attrs.get("paths")?.as_array()?;
+    let vb: Vec<f32> = n.attr_str("viewBox").unwrap_or("0 0 24 24")
+        .split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    let (vw, vh) = if vb.len() == 4 { (vb[2], vb[3]) } else { (24.0, 24.0) };
+    let size = match n.style.width {
+        Some(Length::Px(px)) => px,
+        _ => 16.0,
+    };
+    let stroke = n.style.stroke_width
+        .unwrap_or(2.0 * size / vw.max(1.0));
+    let num = |attrs: &serde_json::Map<String, serde_json::Value>,
+               k: &str| -> f32 {
+        attrs.get(k).and_then(|v| v.as_str()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| v.as_f64().map(|f| f as f32)))
+            .unwrap_or(0.0)
+    };
+    let mut shape = Shape::new().view_box(vw, vh);
+    let mut any = false;
+    for item in paths {
+        let Some(pair) = item.as_array() else { continue };
+        let (Some(tag), Some(attrs)) = (
+            pair.first().and_then(|v| v.as_str()),
+            pair.get(1).and_then(|v| v.as_object()),
+        ) else { continue };
+        let d = match tag {
+            "path" => attrs.get("d").and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            "circle" => {
+                let (cx, cy, r) = (num(attrs, "cx"), num(attrs, "cy"),
+                    num(attrs, "r"));
+                Some(format!(
+                    "M {} {} a {r} {r} 0 1 0 {} 0 a {r} {r} 0 1 0 {} 0",
+                    cx - r, cy, 2.0 * r, -2.0 * r))
+            }
+            "ellipse" => {
+                let (cx, cy, rx, ry) = (num(attrs, "cx"), num(attrs, "cy"),
+                    num(attrs, "rx"), num(attrs, "ry"));
+                Some(format!(
+                    "M {} {} a {rx} {ry} 0 1 0 {} 0 a {rx} {ry} 0 1 0 {} 0",
+                    cx - rx, cy, 2.0 * rx, -2.0 * rx))
+            }
+            "rect" => {
+                let (x, y, w, h) = (num(attrs, "x"), num(attrs, "y"),
+                    num(attrs, "width"), num(attrs, "height"));
+                Some(format!("M {x} {y} h {w} v {h} h {} Z", -w))
+            }
+            "line" => Some(format!("M {} {} L {} {}",
+                num(attrs, "x1"), num(attrs, "y1"),
+                num(attrs, "x2"), num(attrs, "y2"))),
+            "polyline" | "polygon" => {
+                let pts = attrs.get("points").and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let nums: Vec<&str> = pts.split(|c: char| {
+                    c == ',' || c.is_whitespace()
+                }).filter(|s| !s.is_empty()).collect();
+                if nums.len() < 4 { None } else {
+                    let mut d = format!("M {} {}", nums[0], nums[1]);
+                    for pair in nums[2..].chunks(2) {
+                        if pair.len() == 2 {
+                            d += &format!(" L {} {}", pair[0], pair[1]);
+                        }
+                    }
+                    if tag == "polygon" { d += " Z"; }
+                    Some(d)
+                }
+            }
+            _ => None,
+        };
+        if let Some(d) = d {
+            shape = shape.stroke_svg(&d, stroke, LineCap::Round,
+                rcolor(color));
+            any = true;
+        }
+    }
+    any.then_some(shape)
+}
+
 fn is_row(n: &Node) -> bool {
-    n.kind == Kind::Row || n.style.flex_direction.as_deref() == Some("row")
+    // CSS flex containers default to row: display:flex/inline-flex
+    // with no flex-direction is a row, not a column (sidebar menu
+    // rows and the titlebar stacked vertically without this).
+    match n.style.flex_direction.as_deref() {
+        Some("row") | Some("row-reverse") => true,
+        Some("column") | Some("column-reverse") => false,
+        _ => n.kind == Kind::Row
+            || matches!(n.style.display.as_deref(),
+                Some("flex") | Some("inline-flex")),
+    }
 }
 
 /// Inherited text properties (CSS inheritance): colour, font size/weight,
 /// line height and letter spacing flow from ancestors to text leaves.
 /// Without this, a coloured container rendered near-white text (DIFF.md
 /// defect 2).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Inherited {
     color: Color,
     font_size: f32,
     font_weight: u16,
-    line_height: Option<f32>,
+    /// Unitless line-height inherits as a factor of each element's
+    /// own font size; a length inherits as computed px. Keep both
+    /// apart or a 1.4 factor on a 13px box became 1.4px lines.
+    line_height_px: Option<f32>,
+    line_height_ratio: Option<f32>,
     letter_spacing: Option<f32>,
     italic: bool,
+    text_align: Option<String>,
 }
 
 impl Inherited {
     fn root() -> Inherited {
         Inherited { color: Color::rgb(255, 255, 255), font_size: 13.0,
-            font_weight: 400, line_height: None, letter_spacing: None,
-            italic: false }
+            font_weight: 400, line_height_px: None,
+            line_height_ratio: None, letter_spacing: None,
+            italic: false, text_align: None }
     }
     fn child(&self, n: &Node) -> Inherited {
         let s = &n.style;
+        let (line_height_px, line_height_ratio) =
+            if let Some(r) = s.line_height_ratio {
+                (None, Some(r))
+            } else if let Some(px) = s.line_height {
+                (Some(px), None)
+            } else {
+                (self.line_height_px, self.line_height_ratio)
+            };
         Inherited {
             color: s.color.map(|c| c.resolve(Some(self.color))).unwrap_or(self.color),
             font_size: s.font_size.unwrap_or(self.font_size),
             font_weight: s.font_weight.unwrap_or(self.font_weight),
-            line_height: s.line_height
-                .or_else(|| s.line_height_ratio.map(|r| r * s.font_size.unwrap_or(self.font_size)))
-                .or(self.line_height),
+            line_height_px,
+            line_height_ratio,
             letter_spacing: s.letter_spacing.or(self.letter_spacing),
             italic: s.font_style.as_deref().map(|v| v == "italic" || v == "oblique")
                 .unwrap_or(self.italic),
+            text_align: s.text_align.clone().or_else(|| self.text_align.clone()),
         }
+    }
+    fn line_height(&self) -> Option<f32> {
+        self.line_height_px
+            .or_else(|| self.line_height_ratio.map(|r| r * self.font_size))
     }
 }
 
 fn text_style(n: &Node, inh: &Inherited) -> TextStyle {
     let mut ts = TextStyle::new(inh.font_size, inh.font_weight as f32);
-    if let Some(lh) = inh.line_height { ts.line_height = lh; }
+    if let Some(lh) = inh.line_height() { ts.line_height = lh; }
     if let Some(ls) = inh.letter_spacing { ts.tracking = ls; }
     ts.italic = inh.italic;
     let _ = n;
@@ -262,13 +371,34 @@ fn to_el_inh<S: Dispatch + 'static>(
         if is_row(n) { row() } else { col() }
     } else if n.kind == Kind::Text {
         text(n.text.clone().unwrap_or_default())
+    } else if n.kind == Kind::Icon {
+        match icon_shape(n, inh.color) {
+            Some(shape) => el().shape(shape),
+            None => el().child(
+                text(leaf_label(n))
+                    .font(text_style(n, &inh))
+                    .color(rcolor(inh.color)),
+            ),
+        }
     } else {
         // Interactive/leaf kinds render as a labelled box until their real
-        // Rune controls are wired (named losses in `losses`).
-        el().child(
+        // Rune controls are wired (named losses in `losses`). The label
+        // wraps and the box clips: a placeholder must stay inside its
+        // own box, never paint over siblings (dockview embed label
+        // overlaid the welcome content).
+        // Embed/overlay placeholders are named-loss badges, not
+        // content: small and muted in the box corner so they do not
+        // compete with sibling content painted over the embed area.
+        let badge = matches!(n.kind, Kind::Embed | Kind::Overlay);
+        let mut ts = text_style(n, &inh);
+        if badge { ts = TextStyle::new(10.0, 400.0); }
+        let mut c = inh.color;
+        if badge { c.a = c.a.min(140); }
+        el().clip_rounded(s.border_radius.unwrap_or(0.0)).child(
             text(leaf_label(n))
-                .font(text_style(n, &inh))
-                .color(rcolor(inh.color)),
+                .font(ts)
+                .color(rcolor(c))
+                .wrap(),
         )
     };
 
@@ -295,6 +425,14 @@ fn to_el_inh<S: Dispatch + 'static>(
     if s.visibility.as_deref() == Some("hidden") {
         e = e.opacity(0.0);
     }
+    // overflow:hidden/clip clips descendants to the box (embed
+    // placeholders and sr-only 1px boxes painted over siblings).
+    if matches!(s.overflow.as_deref(), Some("hidden") | Some("clip")) {
+        e = e.clip_rounded(s.border_radius.unwrap_or(0.0));
+    }
+    if let Some(t) = &s.transform {
+        e = apply_transform(e, t, s);
+    }
     if matches!(s.overflow.as_deref(), Some("auto") | Some("scroll")) {
         e = e.scroll(ScrollSpec { stick_bottom: false });
         // max-height:100% + overflow:auto caps at the parent and
@@ -320,12 +458,14 @@ fn to_el_inh<S: Dispatch + 'static>(
     // Absolute positioning from inset left/top (right/bottom-only is a
     // named loss in `losses`).
     if matches!(s.position.as_deref(), Some("absolute") | Some("fixed")) {
-        if let Some(ins) = s.inset {
+        // Out of flow even when only right/bottom inset is known
+        // (anchoring to the far edge is a named loss); staying in
+        // flow pushed following content down the page.
+        let ins = s.inset.unwrap_or_default();
+        {
             let x = match ins.left { Some(Length::Px(px)) => Some(px), _ => None };
             let y = match ins.top { Some(Length::Px(px)) => Some(px), _ => None };
-            if x.is_some() || y.is_some() {
-                e = e.absolute(x.unwrap_or(0.0), y.unwrap_or(0.0));
-            }
+            e = e.absolute(x.unwrap_or(0.0), y.unwrap_or(0.0));
             // inset left+right / top+bottom stretch the box (CSS
             // absolute sizing); without this an inset-0 overlay
             // collapses to content size.
@@ -430,6 +570,12 @@ fn to_el_inh<S: Dispatch + 'static>(
             Some("nowrap") | Some("pre") => e.nowrap(),
             _ => e.wrap(),
         };
+        e = match inh.text_align.as_deref() {
+            Some("center") => e.align(rune::Align::Center),
+            Some("right") | Some("end") => e.align(rune::Align::End),
+            Some("left") | Some("start") => e.align(rune::Align::Start),
+            _ => e,
+        };
         if s.text_overflow.as_deref() == Some("ellipsis") {
             e = e.truncate();
         }
@@ -458,8 +604,12 @@ fn to_el_inh<S: Dispatch + 'static>(
     // participate in this node's layout directly.
     let mut flat: Vec<(&Node, Vec<usize>)> = Vec::new();
     flat_children(n, path, &mut flat);
-    let child_row = n.kind == Kind::Row
-        || s.flex_direction.as_deref() == Some("row");
+    // One row definition (is_row): display:flex with no explicit
+    // direction is a row, so a child's flex-basis is its width.
+    // Re-deriving it here as kind/direction only made basis-0 label
+    // spans in display:flex rows height 0 (sidebar labels clipped
+    // to slivers).
+    let child_row = is_row(n);
     let is_grid = s.display.as_deref() == Some("grid")
         || n.kind == Kind::Grid;
     if is_grid {
@@ -500,6 +650,140 @@ fn to_el_inh<S: Dispatch + 'static>(
         e = e.child(to_el_inh::<S>(c, &inh, false, child_row, hover_bgs, &mut p));
     }
     e
+}
+
+/// CSS transform -> Rune affine matrix [a,b,c,d,tx,ty].
+/// translate/scale/rotate/matrix with px lengths map exactly;
+/// percent translates resolve against the element's own px size
+/// when known. A percent translate of >=100% paints the box
+/// entirely outside its layout box (the off-canvas skip-link
+/// pattern, revealed by its focus variant): Rune has no percent
+/// translate, so it renders hidden until the variant removes the
+/// transform. Unparseable transforms stay named losses.
+fn apply_transform(e: El, t: &str, s: &surface_node::Style) -> El {
+    let t = t.trim();
+    if t == "none" || t.is_empty() { return e; }
+    let mut m = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut rest = t;
+    let mut off_canvas = false;
+    while !rest.trim().is_empty() {
+        let rest_t = rest.trim_start();
+        let Some(open) = rest_t.find('(') else { return e };
+        let name = &rest_t[..open];
+        let Some(close) = rest_t[open..].find(')') else { return e };
+        let args: Vec<&str> = rest_t[open + 1..open + close]
+            .split(|c| c == ',' || c == ' ')
+            .filter(|a| !a.is_empty()).collect();
+        rest = &rest_t[open + close + 1..];
+        let px = |a: &str, size: Option<f32>| -> Option<f32> {
+            if let Some(p) = a.strip_suffix('%') {
+                let p: f32 = p.parse().ok()?;
+                if p.abs() >= 100.0 { return Some(f32::INFINITY * p.signum()); }
+                size.map(|sz| p / 100.0 * sz)
+            } else {
+                a.strip_suffix("px").unwrap_or(a).parse().ok()
+            }
+        };
+        let w = match s.width { Some(Length::Px(v)) => Some(v), _ => None };
+        let h = match s.height { Some(Length::Px(v)) => Some(v), _ => None };
+        let mul = |m: [f32; 6], n: [f32; 6]| [
+            m[0] * n[0] + m[2] * n[1],
+            m[1] * n[0] + m[3] * n[1],
+            m[0] * n[2] + m[2] * n[3],
+            m[1] * n[2] + m[3] * n[3],
+            m[0] * n[4] + m[2] * n[5] + m[4],
+            m[1] * n[4] + m[3] * n[5] + m[5],
+        ];
+        match name {
+            "translate" | "translate3d" => {
+                let (Some(x), Some(y)) = (
+                    args.first().and_then(|a| px(a, w)),
+                    args.get(1).map(|a| px(a, h)).unwrap_or(Some(0.0)),
+                ) else { return e };
+                if !x.is_finite() || !y.is_finite() { off_canvas = true; }
+                else { m = mul(m, [1.0, 0.0, 0.0, 1.0, x, y]); }
+            }
+            "translateX" => {
+                let Some(x) = args.first().and_then(|a| px(a, w))
+                    else { return e };
+                if !x.is_finite() { off_canvas = true; }
+                else { m = mul(m, [1.0, 0.0, 0.0, 1.0, x, 0.0]); }
+            }
+            "translateY" => {
+                let Some(y) = args.first().and_then(|a| px(a, h))
+                    else { return e };
+                if !y.is_finite() { off_canvas = true; }
+                else { m = mul(m, [1.0, 0.0, 0.0, 1.0, 0.0, y]); }
+            }
+            "scale" | "scale3d" => {
+                let Some(sx) = args.first().and_then(|a| a.parse::<f32>().ok())
+                    else { return e };
+                let sy = args.get(1).and_then(|a| a.parse::<f32>().ok())
+                    .unwrap_or(sx);
+                m = mul(m, [sx, 0.0, 0.0, sy, 0.0, 0.0]);
+            }
+            "scaleX" => {
+                let Some(sx) = args.first().and_then(|a| a.parse::<f32>().ok())
+                    else { return e };
+                m = mul(m, [sx, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            }
+            "scaleY" => {
+                let Some(sy) = args.first().and_then(|a| a.parse::<f32>().ok())
+                    else { return e };
+                m = mul(m, [1.0, 0.0, 0.0, sy, 0.0, 0.0]);
+            }
+            "rotate" => {
+                let Some(a) = args.first() else { return e };
+                let rad = if let Some(d) = a.strip_suffix("deg") {
+                    d.parse::<f32>().map(|d| d.to_radians()).ok()
+                } else if let Some(r) = a.strip_suffix("rad") {
+                    r.parse::<f32>().ok()
+                } else if let Some(tn) = a.strip_suffix("turn") {
+                    tn.parse::<f32>().map(|t| t * std::f32::consts::TAU).ok()
+                } else { None };
+                let Some(rad) = rad else { return e };
+                let (sin, cos) = rad.sin_cos();
+                m = mul(m, [cos, sin, -sin, cos, 0.0, 0.0]);
+            }
+            "matrix" => {
+                if args.len() != 6 { return e; }
+                let mut n = [0.0f32; 6];
+                for (i, a) in args.iter().enumerate() {
+                    let Ok(v) = a.parse::<f32>() else { return e };
+                    n[i] = v;
+                }
+                m = mul(m, n);
+            }
+            _ => return e,
+        }
+    }
+    if off_canvas { return e.opacity(0.0); }
+    if m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+        e.transform_matrix(m)
+    } else {
+        e
+    }
+}
+
+/// Whether apply_transform maps this transform (else named loss).
+fn transform_mapped(t: &str) -> bool {
+    let t = t.trim();
+    t == "none" || t.is_empty() || {
+        let mut rest = t;
+        let mut ok = true;
+        while !rest.trim().is_empty() {
+            let rest_t = rest.trim_start();
+            let Some(open) = rest_t.find('(') else { ok = false; break };
+            if !matches!(&rest_t[..open],
+                "translate" | "translate3d" | "translateX" | "translateY"
+                | "scale" | "scale3d" | "scaleX" | "scaleY" | "rotate"
+                | "matrix") { ok = false; break; }
+            let Some(close) = rest_t[open..].find(')') else {
+                ok = false; break };
+            rest = &rest_t[open + close + 1..];
+        }
+        ok
+    }
 }
 
 /// Parse the first CSS box-shadow layer "x y blur [spread] color" into
@@ -568,9 +852,11 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
         out.push(Loss::new("rune", "style/text-decoration", n,
             "underline emitted; span-range underline wiring pending".into()));
     }
-    if s.transform.is_some() {
-        out.push(Loss::new("rune", "style/transform", n,
-            "transform emitted; Rune transform mapping pending".into()));
+    if let Some(t) = &s.transform {
+        if !transform_mapped(t) {
+            out.push(Loss::new("rune", "style/transform", n,
+                format!("transform '{t}' not mapped to a Rune affine")));
+        }
     }
     if s.background_image.is_some() {
         out.push(Loss::new("rune", "style/background-image", n,
@@ -588,8 +874,12 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
             n.embed_kind()))),
         Kind::Image => out.push(Loss::new("rune", "image", n,
             "image rendered as alt-text placeholder; Rune image loading not wired yet".into())),
-        Kind::Icon => out.push(Loss::new("rune", "icon", n,
-            "icon rendered as name placeholder; lucide -> Rune icon mapping not wired yet".into())),
+        Kind::Icon => {
+            if icon_shape(n, Color::rgb(255, 255, 255)).is_none() {
+                out.push(Loss::new("rune", "icon", n,
+                    "icon has no path data; rendered as name placeholder".into()));
+            }
+        }
         Kind::Input => out.push(Loss::new("rune", "control/input", n,
             "input rendered as labelled box; Rune text_input/TextEdit wiring pending".into())),
         Kind::Select | Kind::Slider => out.push(Loss::new("rune", "control", n,

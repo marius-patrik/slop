@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { convertProject, convertSource } from "../../packages/kernel/src/convert/frontend";
 import { EXPR_TAGS, STMT_TAGS } from "../../packages/kernel/src/convert/ir";
+import { lowerModule, parseCss } from "../../packages/kernel/src/convert/frontend/lower";
+import { resolveUtilityClass } from "../../packages/kernel/src/convert/frontend/tailwind-extra";
 
 const SAMPLE = `
 import { useState, useEffect } from "react";
@@ -79,5 +81,71 @@ describe("convert frontend", () => {
     expect(bundle.schema).toBe("slop.convert/1");
     expect(bundle.stats.files).toBeGreaterThan(0);
     expect(bundle.components.map((c) => c.name)).toContain("Counter");
+  });
+
+  test("parseCss scopes custom properties by selector", () => {
+    const { classes, vars, darkVars } = parseCss(`
+      :root { --background: black; --row-height: 2rem; }
+      .light { --background: white; }
+      .dark { --background: #111; }
+      html[data-density="compact"] { --row-height: 1rem; }
+      .card { --pad: 4px; padding: var(--pad); }
+      @layer base { .skip-link { position: fixed;
+        transform: translateY(-200%); }
+        .skip-link:focus-visible { transform: none; } }
+    `);
+    // .light and conditional definitions never poison globals.
+    expect(vars["background"]).toBe("black");
+    expect(vars["row-height"]).toBe("2rem");
+    expect(vars["pad"]).toBeUndefined();
+    expect(darkVars["background"]).toBe("#111");
+    expect(classes["skip-link"]!.decls).toContainEqual(
+      { property: "transform", value: "translateY(-200%)" });
+    expect(classes["skip-link"]!.variantDecls).toContainEqual(
+      { variant: "@layer base:focus-visible",
+        property: "transform", value: "none" });
+  });
+
+  test("parseCss keeps attribute-selector rules as data", () => {
+    const { selectorRules } = parseCss(`
+      @media (max-width: 900px) {
+        [data-shell-region="statusbar"] >
+          [data-shell-element="git-status"] { display: none; }
+      }
+      [data-shell-region="titlebar"] > [data-shell-element] {
+        height: var(--titlebar-element-height);
+      }
+      .card { padding: 4px; }
+    `);
+    // The @media rule keeps its variant; the innermost rescan must
+    // not add an unconditional copy that applies at every width.
+    expect(selectorRules).toContainEqual({
+      selector: '[data-shell-region="statusbar"] > [data-shell-element="git-status"]',
+      variant: "@media (max-width: 900px)",
+      decls: [{ property: "display", value: "none" }],
+    });
+    expect(selectorRules.filter((r) =>
+      r.selector.includes("git-status"))).toHaveLength(1);
+    expect(selectorRules).toContainEqual({
+      selector: '[data-shell-region="titlebar"] > [data-shell-element]',
+      variant: null,
+      decls: [{ property: "height",
+        value: "var(--titlebar-element-height)" }],
+    });
+  });
+
+  test("json imports lower as data modules, sr-only carries clip", () => {
+    const { module } = lowerModule("package.json",
+      JSON.stringify({ name: "app", version: "0.1.4323" }),
+      () => ({ resolved: null, kind: "unresolved" as const }));
+    expect(module.exports).toContainEqual(
+      { local: "__json_default", exported: "default" });
+    expect(module.exports).toContainEqual(
+      { local: "version", exported: "version" });
+    expect(JSON.stringify(module.body)).toContain("0.1.4323");
+    expect(resolveUtilityClass("sr-only")).toContainEqual(
+      { property: "clip", value: "rect(0, 0, 0, 0)" });
+    expect(resolveUtilityClass("not-sr-only")).toContainEqual(
+      { property: "clip", value: "auto" });
   });
 });
