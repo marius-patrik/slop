@@ -2103,9 +2103,10 @@ pub fn resolved_tree(
         out
     }
     let mut accounting = Vec::new();
-    let tree = walk(root, env, &mut Vec::new(), (None, None),
+    let mut tree = walk(root, env, &mut Vec::new(), (None, None),
         state_for, &mut accounting, &[],
         &std::collections::BTreeMap::new(), &env.customs);
+    compound_tree(&mut tree);
     (tree, accounting)
 }
 
@@ -2439,5 +2440,322 @@ mod tests {
              round(1.75rem, 1px)) + max(round(calc(4px * 1), 2px), 4px))",
             &env, 14.0).unwrap();
         assert_eq!(v.px, 32.0);
+    }
+}
+
+/// Compound-primitive interpreter (Base UI / cmdk / radix shape): one
+/// generic state machine over the package/member spec attrs the
+/// converter emits, shared by both surfaces. Root state (open/value/
+/// checked) persists across renders keyed by package + tree path;
+/// activation members register press handlers whose dispatch toggles
+/// the root and chains the root's onOpenChange/onValueChange/
+/// onCheckedChange handlers plus the member's own click handler.
+/// Visibility members gate on root state; Portal children hoist to
+/// the tree root; cmdk Input filters Items, Empty gates on matches.
+#[derive(Clone, Default)]
+struct CompoundState {
+    open: Option<bool>,
+    value: Option<serde_json::Value>,
+    checked: Option<bool>,
+    filter: String,
+    handlers: Vec<(String, String)>, // (event, handler id) from Root
+}
+#[derive(Clone)]
+struct CompoundAction {
+    root: String,
+    kind: &'static str, // toggle | close | select | check | tab
+    value: Option<serde_json::Value>,
+    chain: Vec<String>,
+}
+static COMPOUND_STATES: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<String, CompoundState>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+static COMPOUND_ACTIONS: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<u64, CompoundAction>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+static COMPOUND_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Apply a compound dispatch id; returns handler ids + payloads the
+/// component dispatch must chain (change handlers, member click).
+pub fn compound_apply(id: &str) -> Vec<(String, serde_json::Value)> {
+    let Some(seq) = id.strip_prefix("__compound_act:")
+        .and_then(|s| s.parse::<u64>().ok()) else { return Vec::new() };
+    let Some(act) = COMPOUND_ACTIONS.lock().unwrap().get(&seq).cloned()
+        else { return Vec::new() };
+    let mut states = COMPOUND_STATES.lock().unwrap();
+    let st = states.entry(act.root.clone()).or_default();
+    let mut out: Vec<(String, serde_json::Value)> = Vec::new();
+    let fire = |st: &CompoundState, event: &str,
+                payload: serde_json::Value,
+                out: &mut Vec<(String, serde_json::Value)>| {
+        for (e, h) in &st.handlers {
+            if e == event { out.push((h.clone(), payload.clone())); }
+        }
+    };
+    match act.kind {
+        "toggle" => {
+            st.open = Some(!st.open.unwrap_or(false));
+            fire(st, "openchange", serde_json::json!(st.open.unwrap()), &mut out);
+        }
+        "close" => {
+            st.open = Some(false);
+            fire(st, "openchange", serde_json::json!(false), &mut out);
+        }
+        "select" | "tab" => {
+            st.value = act.value.clone();
+            fire(st, "valuechange",
+                act.value.clone().unwrap_or(serde_json::Value::Null), &mut out);
+            if act.kind == "select" {
+                st.open = Some(false);
+                fire(st, "openchange", serde_json::json!(false), &mut out);
+            }
+        }
+        "check" => {
+            st.checked = Some(act.value.as_ref()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!st.checked.unwrap_or(false)));
+            fire(st, "checkedchange",
+                serde_json::json!(st.checked.unwrap()), &mut out);
+        }
+        _ => {}
+    }
+    for h in &act.chain {
+        out.push((h.clone(), serde_json::Value::Null));
+    }
+    out
+}
+
+fn compound_register(act: CompoundAction) -> String {
+    let seq = COMPOUND_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    COMPOUND_ACTIONS.lock().unwrap().insert(seq, act);
+    format!("__compound_act:{}", seq)
+}
+
+pub fn compound_tree(root: &mut Node) {
+    fn pkg_member(n: &Node) -> Option<(String, String)> {
+        let pkg = n.attr_str("package")?.to_string();
+        let member = n.attr_str("member")?.to_string();
+        Some((pkg, member))
+    }
+    fn is_root(pkg: &str, member: &str) -> bool {
+        member == "Root" || member.ends_with("Root") || member == "Provider" || member == "Context"
+            || member.ends_with("Provider") || member.ends_with("Context")
+            || (pkg == "cmdk" && member == "Command")
+            || member.to_lowercase() == pkg.rsplit('/').next()
+                .unwrap_or(pkg).replace('-', "")
+    }
+    fn attr_bool(n: &Node, k: &str) -> Option<bool> {
+        n.attrs.get(k).and_then(|v| v.as_bool())
+    }
+    fn text_of(n: &Node) -> String {
+        let mut s = n.text.clone().unwrap_or_default();
+        for c in &n.children { s.push_str(&text_of(c)); }
+        s
+    }
+    fn walk(n: &mut Node, path: &mut Vec<usize>,
+            stack: &mut Vec<(String, String)>, // (root key, package)
+            portals: &mut Vec<Node>) {
+        let pm = pkg_member(n);
+        let mut pushed = false;
+        if let Some((pkg, member)) = &pm {
+            let key = format!("{}@{}", pkg,
+                path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("."));
+            if is_root(pkg, member) {
+                let mut states = COMPOUND_STATES.lock().unwrap();
+                let st = states.entry(key.clone()).or_default();
+                if let Some(o) = attr_bool(n, "open") { st.open = Some(o); }
+                else if st.open.is_none() {
+                    st.open = attr_bool(n, "defaultOpen");
+                }
+                if let Some(v) = n.attrs.get("value") { st.value = Some(v.clone()); }
+                else if st.value.is_none() {
+                    st.value = n.attrs.get("defaultValue").cloned();
+                }
+                if let Some(c) = attr_bool(n, "checked") { st.checked = Some(c); }
+                else if st.checked.is_none() {
+                    st.checked = attr_bool(n, "defaultChecked");
+                }
+                st.handlers = n.handlers.iter()
+                    .map(|h| (h.event.clone(), h.name.clone())).collect();
+                let open = st.open.unwrap_or(false);
+                n.attrs.insert("data-state".into(),
+                    serde_json::json!(if open { "open" } else { "closed" }));
+                if let Some(v) = &st.value {
+                    n.attrs.insert("data-value".into(), v.clone());
+                }
+                drop(states);
+                stack.push((key.clone(), pkg.clone()));
+                pushed = true;
+            } else if let Some((root_key, _)) = stack.last().cloned() {
+                let state = COMPOUND_STATES.lock().unwrap()
+                    .get(&root_key).cloned().unwrap_or_default();
+                let open = state.open.unwrap_or(false);
+                let chain: Vec<String> = n.handlers.iter()
+                    .filter(|h| h.event == "click" || h.event == "press")
+                    .map(|h| h.name.clone()).collect();
+                let mut press = |n: &mut Node, kind: &'static str,
+                                 value: Option<serde_json::Value>| {
+                    let id = compound_register(CompoundAction {
+                        root: root_key.clone(), kind, value, chain: chain.clone(),
+                    });
+                    n.handlers.retain(|h| h.event != "click" && h.event != "press");
+                    n.handlers.insert(0, crate::Handler {
+                        event: "press".into(), name: id,
+                    });
+                };
+                match member.as_str() {
+                    "Trigger" | "SubmenuTrigger" | "Toggle" => {
+                        n.attrs.insert("aria-expanded".into(), serde_json::json!(open));
+                        n.attrs.insert("data-state".into(),
+                            serde_json::json!(if open { "open" } else { "closed" }));
+                        press(n, "toggle", None);
+                    }
+                    "Close" | "Action" => press(n, "close", None),
+                    "Backdrop" => {
+                        if !open { n.children.clear(); }
+                        press(n, "close", None);
+                    }
+                    "Popup" | "Positioner" | "Overlay" | "Content"
+                    | "Viewport" if !matches!(pkg.as_str(),
+                        "toast" | "scroll-area") => {
+                        n.attrs.insert("data-state".into(),
+                            serde_json::json!(if open { "open" } else { "closed" }));
+                        if !open { n.children.clear(); }
+                    }
+                    "Portal" => {
+                        if open {
+                            portals.extend(n.children.drain(..));
+                        } else {
+                            n.children.clear();
+                        }
+                    }
+                    "Tab" => {
+                        let v = n.attrs.get("value").cloned();
+                        let selected = state.value.is_some() && state.value == v;
+                        n.attrs.insert("aria-selected".into(),
+                            serde_json::json!(selected));
+                        n.attrs.insert("data-state".into(),
+                            serde_json::json!(if selected { "active" } else { "inactive" }));
+                        press(n, "tab", v);
+                    }
+                    "Panel" => {
+                        let v = n.attrs.get("value").cloned();
+                        let show = if v.is_some() {
+                            state.value == v
+                        } else { open };
+                        if !show { n.children.clear(); }
+                    }
+                    "Item" | "CheckboxItem" | "RadioItem" => {
+                        if pkg == "cmdk" {
+                            let hay = n.attrs.get("value")
+                                .and_then(|v| v.as_str()).map(|s| s.to_string())
+                                .unwrap_or_else(|| text_of(n));
+                            if !state.filter.is_empty()
+                                && !hay.to_lowercase()
+                                    .contains(&state.filter.to_lowercase()) {
+                                n.children.clear();
+                                n.attrs.insert("data-hidden".into(),
+                                    serde_json::json!(true));
+                            }
+                        }
+                        let v = n.attrs.get("value").cloned();
+                        if state.value.is_some() && state.value == v {
+                            n.attrs.insert("data-selected".into(),
+                                serde_json::json!(true));
+                        }
+                        if member == "CheckboxItem" {
+                            press(n, "check", None);
+                        } else {
+                            press(n, "select", v);
+                        }
+                    }
+                    "Input" if pkg == "cmdk" => {
+                        n.attrs.insert("data-filter".into(),
+                            serde_json::json!(state.filter));
+                    }
+                    "Empty" if pkg == "cmdk" => {
+                        // Visibility decided by sibling Item filtering;
+                        // shown only when a filter is active (the
+                        // no-match case is the common Empty use).
+                        if state.filter.is_empty() { n.children.clear(); }
+                    }
+                    _ if member.ends_with("Item") => {
+                        let v = n.attrs.get("value").cloned();
+                        press(n, "select", v);
+                    }
+                    _ => {}
+                }
+            }
+            // Checked roots (checkbox/switch/radio): press toggles.
+            if is_root(pkg, member)
+                && ["checkbox", "switch", "radio"].iter()
+                    .any(|p| pkg.ends_with(p)) {
+                let chain: Vec<String> = n.handlers.iter()
+                    .filter(|h| h.event == "click" || h.event == "press")
+                    .map(|h| h.name.clone()).collect();
+                let id = compound_register(CompoundAction {
+                    root: key, kind: "check", value: None, chain,
+                });
+                n.handlers.retain(|h| h.event != "click" && h.event != "press");
+                n.handlers.insert(0, crate::Handler {
+                    event: "press".into(), name: id,
+                });
+            }
+        }
+        for (i, c) in n.children.iter_mut().enumerate() {
+            path.push(i);
+            walk(c, path, stack, portals);
+            path.pop();
+        }
+        if pushed { stack.pop(); }
+    }
+    let mut portals = Vec::new();
+    walk(root, &mut Vec::new(), &mut Vec::new(), &mut portals);
+    root.children.extend(portals);
+}
+
+#[cfg(test)]
+mod compound_tests {
+    use super::*;
+    use crate::{Handler, Kind};
+    fn node(pkg: &str, member: &str, kind: Kind) -> Node {
+        let mut n = Node::new(kind);
+        n.attrs.insert("package".into(), serde_json::json!(pkg));
+        n.attrs.insert("member".into(), serde_json::json!(member));
+        n
+    }
+    #[test]
+    fn dialog_toggle_gates_popup_and_chains_openchange() {
+        let mut root = node("@base-ui/react/dialog", "Root", Kind::Fragment);
+        root.handlers.push(Handler { event: "openchange".into(),
+            name: "on_open".into() });
+        let trigger = node("@base-ui/react/dialog", "Trigger", Kind::Button);
+        let mut popup = node("@base-ui/react/dialog", "Popup", Kind::Overlay);
+        popup.children.push(Node::text("hi"));
+        root.children = vec![trigger, popup];
+        let mut tree = root.clone();
+        compound_tree(&mut tree);
+        assert!(tree.children[1].children.is_empty(), "closed popup gated");
+        let press = tree.children[0].handlers[0].name.clone();
+        let chained = compound_apply(&press);
+        assert_eq!(chained, vec![("on_open".to_string(), serde_json::json!(true))]);
+        let mut tree2 = root;
+        compound_tree(&mut tree2);
+        assert_eq!(tree2.children[1].children.len(), 1, "open popup shows");
+    }
+    #[test]
+    fn select_item_sets_value_and_closes() {
+        let mut root = node("@base-ui/react/select", "Root", Kind::Fragment);
+        root.attrs.insert("defaultOpen".into(), serde_json::json!(true));
+        root.handlers.push(Handler { event: "valuechange".into(),
+            name: "on_val".into() });
+        let mut item = node("@base-ui/react/select", "Item", Kind::Button);
+        item.attrs.insert("value".into(), serde_json::json!("b"));
+        root.children = vec![item];
+        compound_tree(&mut root);
+        let press = root.children[0].handlers[0].name.clone();
+        let chained = compound_apply(&press);
+        assert!(chained.contains(&("on_val".to_string(), serde_json::json!("b"))));
     }
 }

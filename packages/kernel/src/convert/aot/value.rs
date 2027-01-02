@@ -27,9 +27,31 @@ pub fn register_spread_handler(event: &str, f: Value) -> Handler {
     Handler { event: event.to_string(), name: id }
 }
 pub fn dispatch_spread_handler(id: &str, event: Value) -> Value {
+    if id.starts_with("__compound_act:") {
+        // Compound-primitive activation: state transition in
+        // surface-node, chained component handlers returned for the
+        // generated dispatch to run (change handlers, member click).
+        let chain = surface_node::compound_apply(id);
+        let items: Vec<Value> = chain.into_iter().map(|(h, payload)| {
+            Value::array(vec![Value::str(h), json_to_value(&payload)])
+        }).collect();
+        return Value::object(vec![("__chain".into(), Value::array(items))]);
+    }
     let f = SPREAD_HANDLERS.lock().unwrap().iter()
         .find(|(k, _)| k == id).map(|(_, v)| v.clone());
     match f { Some(f) => f.call(&[event]), None => Value::Undefined }
+}
+pub fn json_to_value(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => Value::Num(n.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(s) => Value::str(s.clone()),
+        serde_json::Value::Array(a) =>
+            Value::array(a.iter().map(json_to_value).collect()),
+        serde_json::Value::Object(o) => Value::object(
+            o.iter().map(|(k, v)| (k.clone(), json_to_value(v))).collect()),
+    }
 }
 
 #[derive(Clone)]
