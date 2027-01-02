@@ -168,6 +168,7 @@ if (import.meta.main) {
     remBasePx: remBase.px,
     cssVars: appCss.cssVars,
     cssClasses: appCss.cssClasses,
+    cssSelectorRules: appCss.cssSelectorRules,
     outDir, crateName: "wf2-proof",
     surfaceNodePath: join(SURFACES, "crates/surface-node"),
     mainRs,

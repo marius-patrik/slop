@@ -26,7 +26,7 @@ import { buildWf1Resolver } from "./wf1-resolve";
 import { extractIcons, iconTableRs, type IconData } from "../host-icons";
 import { resolveUtilityClass, splitVariants }
   from "../frontend/tailwind-extra";
-import type { CssClassTable } from "../frontend/lower";
+import type { CssClassTable, CssSelectorRule } from "../frontend/lower";
 import { THEME_DARK } from "./theme";
 import { resolveSpecifierToModule } from "../frontend/resolve";
 import { HOST_BINDINGS } from "../host";
@@ -44,6 +44,9 @@ export type EmitCrateOptions = {
   cssVars?: Record<string, string>;
   /** app CSS classes, included in the runtime class table */
   cssClasses?: CssClassTable;
+  /** app CSS selector rules (attribute/tag/ancestor subjects),
+   *  matched against the tree at materialize time */
+  cssSelectorRules?: CssSelectorRule[];
   /** source app path: icon path data is extracted from its node_modules */
   appPath?: string;
   extraDeps?: Record<string, string>; // name -> toml value
@@ -69,7 +72,8 @@ export type EmitCrateResult = {
  *  outside the resolved subset, lands in Style.extra by name there. */
 export function classTableRs(modules: Module[],
     opts: { cssVars?: Record<string, string>;
-      cssClasses?: CssClassTable; remBasePx?: number } = {}):
+      cssClasses?: CssClassTable; cssSelectorRules?: CssSelectorRule[];
+      remBasePx?: number } = {}):
     { code: string; size: number } {
   const tokens = new Set<string>(Object.keys(opts.cssClasses ?? {}));
   // Walk once per object identity: module graphs share subtrees (and may
@@ -114,15 +118,31 @@ export function classTableRs(modules: Module[],
   const varRows = Object.entries(vars).sort(([a], [b]) => a < b ? -1 : 1)
     .map(([k, v]) => `(${rustStr(k)}, ${rustStr(v)})`);
   const rem = opts.remBasePx ?? 16;
+  // Only the matchable subset travels: tag/class/id/attribute
+  // compounds with descendant/child combinators and :not(...).
+  // State/structural pseudo-classes and pseudo-elements have no
+  // node state to match against at materialize time.
+  const selectorRows = (opts.cssSelectorRules ?? [])
+    .filter((r) => !/::|:(hover|focus|active|visited|checked|disabled|enabled|first|last|nth|has|is|where|empty|target)\b|[+~]/.test(r.selector))
+    .map((r) =>
+    `(${rustStr(r.selector)}, ${rustStr(r.variant ?? "")}, &[${r.decls
+      .map((d) => `(${rustStr(d.property)}, ${rustStr(d.value)})`)
+      .join(", ")}])`);
   const code = `
 // @generated: canonical utility class table + theme/app CSS variables
 // as data for dynamic className resolution at render.
 pub static __RT_CLASS_TABLE: __RtClassTable = &[${rows.join(",\n")}];
 pub static __RT_CSS_VARS: __RtVars = &[${varRows.join(",\n")}];
+/// App CSS selector rules as data: (selector, at-rule variant, decls).
+pub static __RT_SELECTOR_RULES: __RtSelectorRules =
+    &[${selectorRows.join(",\n")}];
 /// Surface env seeded with the app theme custom properties, so
 /// runtime style objects referencing var(--theme-*) resolve on
 /// Rune/TUI instead of dropping by name.
 pub fn __rt_surface_env() -> surface_node::SurfaceEnv {
+    // One viewport: JS window.innerWidth/matchMedia and CSS variant
+    // resolution shed at the same width.
+    __rt_set_viewport(800.0, 500.0);
     surface_node::SurfaceEnv {
         rem_px: ${Number.isInteger(rem) ? `${rem}.0` : rem},
         viewport_width_px: 800.0,
@@ -141,6 +161,7 @@ pub fn __rt_apply_class_expr(style: &mut Style, v: &Value) {
 /// elements (useRender/createElement) resolve className too.
 pub fn __rt_init_class_table() {
     __rt_register_class_applier(__rt_apply_class_expr);
+    __rt_register_selector_rules(__RT_SELECTOR_RULES);
 }
 `;
   return { code, size: rows.length };
@@ -414,6 +435,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   // canonical Value from it; standalone, the same source is emitted here.
   const classTable = classTableRs(modules, {
     cssVars: opts.cssVars, cssClasses: opts.cssClasses,
+    cssSelectorRules: opts.cssSelectorRules,
     remBasePx: opts.remBasePx });
   writeIfChanged(join(src, "support.rs"), (opts.wf1
     ? `// @generated: one canonical Value, re-exported from Workflow 1.\n` +

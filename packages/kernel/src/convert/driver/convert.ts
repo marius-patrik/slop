@@ -239,6 +239,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
         remBasePx: remBase.px,
         cssVars: appCss.cssVars,
         cssClasses: appCss.cssClasses,
+        cssSelectorRules: appCss.cssSelectorRules,
         outDir: join(outDir, "components-rust"),
         surfaceNodePath: join(slopRoot, "packages", "surfaces", "crates", "surface-node"),
         // Components call the real Workflow 1 functions crate; one Value.

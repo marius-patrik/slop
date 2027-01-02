@@ -8,7 +8,7 @@ import {
   CONVERT_SCHEMA, type ComponentIndex, type ConvertBundle, type ConvertStats,
   type FunctionIndex, type Loss, type Module,
 } from "../ir";
-import { lowerModule, parseCss, resolveImportedClassConsts, resolveUnknownClasses, type CssClassTable } from "./lower";
+import { lowerModule, parseCss, resolveImportedClassConsts, resolveUnknownClasses, type CssClassTable, type CssSelectorRule } from "./lower";
 import { loadAliases, makeResolver } from "./resolve";
 
 export type ConvertOptions = {
@@ -66,8 +66,10 @@ function timeoutResult(file: string, ms: number): FileResult {
 /** App CSS: simple class rules + custom properties, so custom classes
  *  (dockflow-*, as-*) and var() resolve from the app's own stylesheet. */
 export function scanAppCss(root: string):
-    { cssClasses: CssClassTable; cssVars: Record<string, string> } {
+    { cssClasses: CssClassTable; cssVars: Record<string, string>;
+      cssSelectorRules: CssSelectorRule[] } {
   const cssClasses: CssClassTable = {};
+  const cssSelectorRules: CssSelectorRule[] = [];
   const cssVars: Record<string, string> = {};
   const darkVars: Record<string, string> = {};
   let cssFiles: string[] = [];
@@ -86,12 +88,13 @@ export function scanAppCss(root: string):
       }
       Object.assign(cssVars, parsed.vars);
       Object.assign(darkVars, parsed.darkVars);
+      cssSelectorRules.push(...parsed.selectorRules);
     } catch { /* unreadable css: classes stay unknown losses */ }
   }
   // Surfaces render the dark theme: .dark definitions override the
   // :root defaults regardless of stylesheet order.
   Object.assign(cssVars, darkVars);
-  return { cssClasses, cssVars };
+  return { cssClasses, cssVars, cssSelectorRules };
 }
 
 async function runPool(root: string, files: string[],

@@ -106,6 +106,34 @@ describe("convert frontend", () => {
         property: "transform", value: "none" });
   });
 
+  test("parseCss keeps attribute-selector rules as data", () => {
+    const { selectorRules } = parseCss(`
+      @media (max-width: 900px) {
+        [data-shell-region="statusbar"] >
+          [data-shell-element="git-status"] { display: none; }
+      }
+      [data-shell-region="titlebar"] > [data-shell-element] {
+        height: var(--titlebar-element-height);
+      }
+      .card { padding: 4px; }
+    `);
+    // The @media rule keeps its variant; the innermost rescan must
+    // not add an unconditional copy that applies at every width.
+    expect(selectorRules).toContainEqual({
+      selector: '[data-shell-region="statusbar"] > [data-shell-element="git-status"]',
+      variant: "@media (max-width: 900px)",
+      decls: [{ property: "display", value: "none" }],
+    });
+    expect(selectorRules.filter((r) =>
+      r.selector.includes("git-status"))).toHaveLength(1);
+    expect(selectorRules).toContainEqual({
+      selector: '[data-shell-region="titlebar"] > [data-shell-element]',
+      variant: null,
+      decls: [{ property: "height",
+        value: "var(--titlebar-element-height)" }],
+    });
+  });
+
   test("json imports lower as data modules, sr-only carries clip", () => {
     const { module } = lowerModule("package.json",
       JSON.stringify({ name: "app", version: "0.1.4323" }),

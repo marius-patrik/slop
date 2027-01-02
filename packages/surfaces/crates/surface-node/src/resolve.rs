@@ -298,6 +298,31 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
                 Seg::Match(10) } else { Seg::NoMatch };
         }
     }
+    // App-defined breakpoints (Tailwind v4 @theme --breakpoint-<name>):
+    // the definitions travel in env.customs, so max-status-shed-lg: /
+    // min-shell: / max-standard: evaluate like the built-ins instead
+    // of dropping as unknown segments (statusbar shedding at 800px
+    // silently never applied).
+    {
+        let (name, is_max) = if let Some(n) = seg.strip_prefix("max-") {
+            (n, true)
+        } else if let Some(n) = seg.strip_prefix("min-") {
+            (n, false)
+        } else {
+            (seg, false)
+        };
+        if !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            let px = env.customs.get(&format!("breakpoint-{name}"))
+                .or_else(|| env.customs.get(&format!("--breakpoint-{name}")))
+                .and_then(|v| parse_len_px(v));
+            if let Some(px) = px {
+                let m = if is_max { env.viewport_width_px < px }
+                    else { env.viewport_width_px >= px };
+                return if m { Seg::Match(10) } else { Seg::NoMatch };
+            }
+        }
+    }
     // At-rule variants from app CSS (@layer base, @media (...),
     // @supports (...)): cascade layers always apply (lowest class,
     // unlayered wins); media conditions evaluate against the env;
@@ -2152,6 +2177,31 @@ mod tests {
         let r3 = resolve_style(&n, &SurfaceEnv { dark: false, ..env },
             &NodeState::default());
         assert_eq!(r3.style.background.unwrap().r, 1);
+    }
+
+    #[test]
+    fn app_defined_breakpoints_from_customs() {
+        // @theme --breakpoint-status-shed-lg: 980px etc. travel in
+        // env.customs; at an 800px viewport max-* sheds, min-* does not.
+        let n = node(r#"{"kind":"box","style":{"display":"flex","variants":{
+            "max-status-shed-lg":{"display":"none"},
+            "min-shell":{"gap":4},
+            "max-standard":{"opacity":0.5}}}}"#);
+        let mut env = SurfaceEnv { viewport_width_px: 800.0,
+            ..Default::default() };
+        env.customs.insert("breakpoint-status-shed-lg".into(), "980px".into());
+        env.customs.insert("breakpoint-shell".into(), "720px".into());
+        env.customs.insert("breakpoint-standard".into(), "960px".into());
+        let r = resolve_style(&n, &env, &NodeState::default());
+        assert_eq!(r.style.display.as_deref(), Some("none"));
+        assert_eq!(r.style.gap, Some(4.0));
+        assert_eq!(r.style.opacity, Some(0.5));
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        // Wide viewport: max-* layers inactive, not dropped.
+        let r2 = resolve_style(&n, &SurfaceEnv {
+            viewport_width_px: 1280.0, ..env }, &NodeState::default());
+        assert_eq!(r2.style.display.as_deref(), Some("flex"));
+        assert!(r2.dropped.is_empty(), "{:?}", r2.dropped);
     }
 
     #[test]

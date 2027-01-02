@@ -604,8 +604,12 @@ fn to_el_inh<S: Dispatch + 'static>(
     // participate in this node's layout directly.
     let mut flat: Vec<(&Node, Vec<usize>)> = Vec::new();
     flat_children(n, path, &mut flat);
-    let child_row = n.kind == Kind::Row
-        || s.flex_direction.as_deref() == Some("row");
+    // One row definition (is_row): display:flex with no explicit
+    // direction is a row, so a child's flex-basis is its width.
+    // Re-deriving it here as kind/direction only made basis-0 label
+    // spans in display:flex rows height 0 (sidebar labels clipped
+    // to slivers).
+    let child_row = is_row(n);
     let is_grid = s.display.as_deref() == Some("grid")
         || n.kind == Kind::Grid;
     if is_grid {
