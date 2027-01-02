@@ -136,6 +136,11 @@ pub struct Style {
     pub padding: Option<Edges>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<Edges>,
+    /// margin-inline: auto (centres a max-width-capped box).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub margin_inline_auto: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub margin_block_auto: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<Length>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
