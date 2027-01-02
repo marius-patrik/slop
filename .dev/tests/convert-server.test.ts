@@ -243,6 +243,11 @@ const PRESETS = { flat: 1, warm: 2 } as const;
 function serializedBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
 }
+const WIKI_EXTENSIONS = [".md", ".markdown"];
+function wikiExtension(path: string): string | null {
+  const lower = path.toLowerCase();
+  return WIKI_EXTENSIONS.find((ext) => lower.endsWith(ext)) ?? null;
+}
 function isWikiPath(path: string): boolean {
   if (!path || path.startsWith("/") || path.includes("\\\\")) return false;
   const segments = path.split("/");
@@ -250,7 +255,7 @@ function isWikiPath(path: string): boolean {
     return false;
   }
   if (segments[0] === ".git") return false;
-  return [".md", ".markdown"].find((ext) => path.toLowerCase().endsWith(ext)) !== undefined;
+  return wikiExtension(path) !== null;
 }
 export const exact2Input = z.object({
   limit: z.number().int().min(1).max(LIMITS.pageMax),

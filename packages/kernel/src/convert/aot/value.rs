@@ -4806,7 +4806,14 @@ pub fn global(name: &str) -> Value {
     if matches!(v, Value::Func(_)) {
         register_class_name(&v, name);
     }
-    v
+    // Unimplemented host globals (DOM constructors like Element,
+    // Document, KeyframeEffect) are named host values, not
+    // Undefined: instanceof/member access dispatch by name instead
+    // of throwing on an undefined constructor.
+    match v {
+        Value::Undefined if name != "undefined" => host(name),
+        v => v,
+    }
 }
 fn global_inner(name: &str) -> Value {
     match name {

@@ -785,11 +785,41 @@ function blockReturn(body: Expr): Expr | null {
   const t = e.toks;
   if (t[e.a]?.v !== "{" || matchAt(t, e.a) !== e.b - 1) return e;
   let i = e.a + 1;
-  if (t[i]?.v !== "return") return null;
-  let end = e.b - 1;
-  if (t[end - 1]?.v === ";") end--;
-  if (findTop(t, i + 1, end, ";") >= 0) return null;
-  return { ...e, a: i + 1, b: end };
+  if (t[i]?.v === "return") {
+    let end = e.b - 1;
+    if (t[end - 1]?.v === ";") end--;
+    if (findTop(t, i + 1, end, ";") >= 0) return null;
+    return { ...e, a: i + 1, b: end };
+  }
+  // Leading locals then a single return:
+  //   const lower = path.toLowerCase();
+  //   return EXTS.find((x) => lower.endsWith(x)) ?? null;
+  // Substitute locals into the return (reverse order). A local used
+  // more than once may only substitute a pure initializer, or the
+  // substitution would duplicate its evaluation.
+  const stmts = parsePredStmts(e, e.a + 1, e.b - 1);
+  if (!stmts || stmts.length < 2) return null;
+  const last = stmts[stmts.length - 1]!;
+  if (last.k !== "return" || !last.expr) return null;
+  const locals = stmts.slice(0, -1);
+  if (!locals.every((s) => s.k === "local")) return null;
+  let result: Expr = last.expr;
+  for (let k = locals.length - 1; k >= 0; k--) {
+    const local = locals[k] as { k: "local"; name: string; expr: Expr };
+    const uses = countIdentUses(
+      [...locals.slice(k + 1), last], local.name);
+    if (uses > 1 && !isPureInit(local.expr,
+        { param: "", aliases: new Map(), base: {}, st: null as never,
+          depth: 0 })) return null;
+    const substituted = substIdent(result, local.name, local.expr);
+    if (!substituted) return null;
+    result = substituted;
+    // Later locals were already substituted into result; earlier
+    // locals referenced by this initializer are handled when their
+    // turn comes only if they appear in result — they do, through
+    // this substitution.
+  }
+  return result;
 }
 
 /** Statement-level predicate bodies: guard clauses and multiple
