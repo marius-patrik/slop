@@ -510,3 +510,25 @@ describe("dynamic import", () => {
     expect(fe[0]!.message).toContain("non-literal");
   });
 });
+
+describe("dynamic data import", () => {
+  test("yaml only reached via import() emits as data module", async () => {
+    const app = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/l6-dyndata-app-"));
+    mkdirSync(join(app, "src"), { recursive: true });
+    writeFileSync(join(app, "tsconfig.json"), "{}");
+    writeFileSync(join(app, "src", "profile.yaml"), "name: test\n");
+    writeFileSync(join(app, "src", "load.ts"), `
+      export async function load() {
+        const m = await import("./profile.yaml");
+        return m.default;
+      }`);
+    const out = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/l6-dyndata-out-"));
+    const r = await convertFunctions(app, out, {});
+    expect(r.losses.filter((l) =>
+      l.construct === "aot/dynamic-import")).toEqual([]);
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(join(out, "src", "profile.rs"))).toBe(true);
+  });
+});

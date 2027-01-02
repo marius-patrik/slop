@@ -273,9 +273,17 @@ export async function convertFunctions(
   // discovering every one in the tree emitted tsconfig.json, READMEs
   // and unimported profiles as Rust modules.
   const imported = new Set<string>();
-  for (const info of infos.values())
+  for (const info of infos.values()) {
     for (const imp of info.imports)
       if (imp.resolved) imported.add(imp.resolved);
+    // Dynamic import() targets are imported too: a data file only
+    // reached via import('./x.yaml') is still a module the app loads
+    // (theme-stack profiles), not a pending-promise loss.
+    for (const spec of info.dynamicImports) {
+      const t = resolver(spec, info.id);
+      if (t.resolved) imported.add(t.resolved);
+    }
+  }
   const DATA_EXT = /\.(json|yaml|yml|toml|md|txt)$/;
   let emitFiles = [...emitFilesAll.filter((f) =>
     !DATA_EXT.test(f) || imported.has(f)), ...copyFiles];
