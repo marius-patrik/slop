@@ -81,7 +81,8 @@ export type ConvertFunctionsResult = {
   ms: number;
 };
 
-const EMIT_EXTS = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"];
+const EMIT_EXTS = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json",
+  ".yaml", ".yml", ".toml", ".md", ".txt"];
 const COPY_EXTS = [".tsx", ".jsx"];
 
 export function isEmitFile(f: string): boolean {

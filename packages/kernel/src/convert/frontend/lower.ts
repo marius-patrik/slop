@@ -1142,6 +1142,26 @@ export function lowerModule(id: string, source: string,
   // JSON imports are data modules (bundler semantics: default export
   // is the parsed value, top-level keys are named exports), not
   // host assets — stubbing package.json rendered "[function]".
+  // Text data imports (yaml/toml/md/txt) are raw-string modules
+  // (bundler ?raw semantics; the app parses them itself, e.g.
+  // parseYaml(profile.yaml)). Stubbing them rendered profile
+  // cards as "[object Object]" in the shell tree.
+  if (/\.(ya?ml|toml|md|txt)$/.test(id)) {
+    const body: Stmt[] = [{
+      k: "var", kind: "const",
+      decls: [{ pattern: { k: "name", name: "__text_default" },
+        init: { k: "lit", value: source } }],
+    }, { k: "export",
+      names: [{ local: "__text_default", exported: "default" }],
+      default: { k: "name", name: "__text_default" } }];
+    return {
+      module: { id, imports: [],
+        exports: [{ local: "__text_default", exported: "default" }],
+        types: [], body, losses: [],
+        lineCount: source.split("\n").length },
+      components: [], functions: [],
+    };
+  }
   if (id.endsWith(".json")) {
     const toExpr = (v: unknown): Expr =>
       v === null || typeof v === "string" || typeof v === "number"
