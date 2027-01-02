@@ -28,18 +28,42 @@ fn count(node: &Node, kinds: &mut BTreeMap<String, usize>,
 }
 
 fn main() {
+    // Deep component trees recurse per level; default 8MB stack
+    // overflows on the full shell.
+    std::thread::Builder::new().stack_size(512 << 20)
+        .spawn(run).unwrap().join().unwrap();
+}
+fn run() {
     let out = std::env::args().nth(1)
         .unwrap_or_else(|| ".".to_string());
     let rendered = std::panic::catch_unwind(|| {
+        // Entry point awaits i18nReady before first render
+        // (packages/client/src/index.tsx); do the same here or
+        // every translated string renders as its raw key.
+        eprintln!("stage: i18n");
+        let _ = await_value(
+            converted_app::packages::client::src::i18n::index::ensureLanguage(
+                &[Value::s("en")]));
         let mut app = App::new(Value::obj(vec![]));
         eprintln!("stage: first render");
         let tree = __rt_materialize(app.render());
         eprintln!("stage: effects");
         app.run_effects();
-        eprintln!("stage: second render");
-        // Effects may set state (session/layout); render once more so
-        // the snapshot is the settled shell, not first paint.
-        __rt_materialize(app.render())
+        eprintln!("stage: settle renders");
+        // Effects/async (i18n bundle registration, layout ready,
+        // lazy panels) settle asynchronously; render until the
+        // tree is stable so the snapshot is the settled shell.
+        let mut prev = String::new();
+        let mut tree = __rt_materialize(app.render());
+        for _ in 0..60 {
+            let cur = serde_json::to_string(&tree).unwrap_or_default();
+            if cur == prev { break; }
+            prev = cur;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            app.run_effects();
+            tree = __rt_materialize(app.render());
+        }
+        tree
     });
     let tree = match rendered {
         Ok(t) => t,
@@ -83,14 +107,33 @@ impl Dispatch for State {
     fn dispatch(&mut self, ev: DispatchEvent) { eprintln!("dispatch: {ev:?}"); }
 }
 fn view(s: &State, _: &mut Cx<State>) -> El { to_el::<State>(&s.tree) }
+static TREE: std::sync::OnceLock<Node> = std::sync::OnceLock::new();
 fn init() -> State {
+    if let Some(tree) = TREE.get() { return State { tree: tree.clone() }; }
+    let _ = await_value(
+        converted_app::packages::client::src::i18n::index::ensureLanguage(
+            &[Value::s("en")]));
     let mut app = App::new(Value::obj(vec![]));
     let _ = __rt_materialize(app.render());
     app.run_effects();
-    State { tree: __rt_materialize(app.render()) }
+    let mut prev = String::new();
+    let mut tree = __rt_materialize(app.render());
+    for _ in 0..60 {
+        let json = serde_json::to_string(&tree).unwrap_or_default();
+        if json == prev { break; }
+        prev = json;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        app.run_effects();
+        tree = __rt_materialize(app.render());
+    }
+    State { tree }
 }
 fn main() {
-    let tree = init().tree;
+    // Render on a big-stack thread (deep tree recursion), then run
+    // the window on the main thread with the settled tree.
+    let tree = std::thread::Builder::new().stack_size(512 << 20)
+        .spawn(|| init().tree).unwrap().join().unwrap();
+    let _ = TREE.set(tree.clone());
     let losses = losses(&tree);
     eprintln!("{} named Rune losses", losses.len());
     let mut by: std::collections::BTreeMap<String, usize> =
@@ -98,7 +141,11 @@ fn main() {
     for l in &losses { *by.entry(l.construct.clone()).or_default() += 1; }
     for (k, n) in &by { eprintln!("  loss {k}: {n}"); }
     // 800x500 logical = 1600x1000 PNG, same as the React shell reference.
-    rune::run(AppSpec::<State>::new("DockFlow shell (converted)", (800.0, 500.0), init, view));
+    // View conversion recurses per tree level too: big-stack thread.
+    std::thread::Builder::new().stack_size(512 << 20).spawn(|| {
+        rune::run(AppSpec::<State>::new(
+            "DockFlow shell (converted)", (800.0, 500.0), init, view));
+    }).unwrap().join().unwrap();
 }
 `;
 
@@ -143,6 +190,17 @@ if (import.meta.main) { await (async () => {
       if (imp.resolved && inScope(imp.resolved) && !wf1Files.has(imp.resolved)) {
         wf1Files.add(imp.resolved); queue.push(imp.resolved);
       }
+    // Dynamic import() literals (locale bundles, lazy panels) are
+    // real dependencies: follow them into the closure or the
+    // resolved namespace has nothing to resolve to.
+    const dynSpecs = [...src.matchAll(/import\(\s*['"]([^'"]+)['"]\s*\)/g)]
+      .map((m) => m[1]!);
+    for (const spec of dynSpecs) {
+      const t = resolver(spec, f);
+      if (t.resolved && inScope(t.resolved) && !wf1Files.has(t.resolved)) {
+        wf1Files.add(t.resolved); queue.push(t.resolved);
+      }
+    }
     for (const e of module.exports)
       if (e.from) {
         const t = resolver(e.from, f);

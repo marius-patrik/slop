@@ -177,6 +177,9 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
   const st: NodeStyle = { decls: [], variantDecls: [], unknownClasses: [] };
   const addStatic = (text: string) => {
     for (const cls of text.split(/\s+/).filter(Boolean)) {
+      // Template prefix fragment (codicon-${name}): the runtime
+      // classExpr carries the full token; this is not a class.
+      if (cls.endsWith("-") && cls.length > 1) continue;
       const { variants, base } = splitVariants(cls);
       const decls = resolveUtilityClass(base);
       if (!decls && ctx.cssClass(base)) {
@@ -204,6 +207,7 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
     const entry: NonNullable<NodeStyle["conditionalDecls"]>[number] =
       { when, decls: [], variantDecls: [] };
     for (const cls of text.split(/\s+/).filter(Boolean)) {
+      if (cls.endsWith("-") && cls.length > 1) continue;
       const { variants, base } = splitVariants(cls);
       const decls = resolveUtilityClass(base);
       if (!decls && ctx.cssClass(base)) {
@@ -691,7 +695,13 @@ function stmt(ctx: Ctx, node: AstNode): Stmt[] {
       return []; // imports live in module.imports, not body
     case "TSInterfaceDeclaration": case "TSTypeAliasDeclaration":
       return []; // recorded in module.types
-    case "TSDeclareFunction": case "TSDeclareVariable":
+    case "TSDeclareFunction":
+      // declare=false is an overload signature: type-only, the
+      // implementation declaration carries the binding. Emitting it
+      // as an ambient static duplicates the name (E0428/E0618).
+      if (!node.declare) return [];
+      return ambientDecl(ctx, node, node.id?.name ? [node.id.name] : []);
+    case "TSDeclareVariable":
       return ambientDecl(ctx, node, node.id?.name ? [node.id.name] : []);
     case "EmptyStatement": return [{ k: "empty" }];
     case "DebuggerStatement":
@@ -739,7 +749,9 @@ function exportStmt(ctx: Ctx, node: AstNode): Stmt[] {
   const names = (node.specifiers ?? []).map((s: any) => ({
     local: s.local?.name ?? String(s.local?.value),
     exported: s.exported?.name ?? String(s.exported?.value) }));
-  if (node.declaration?.id?.name)
+  if (node.declaration?.id?.name
+      && !(node.declaration.type === "TSDeclareFunction"
+        && !node.declaration.declare))
     names.push({ local: node.declaration.id.name, exported: node.declaration.id.name });
   if (node.declaration?.type === "VariableDeclaration")
     for (const d of node.declaration.declarations) {
@@ -782,37 +794,211 @@ export type LoweredModule = {
   functions: FunctionIndex[];
 };
 
-/** Parse simple CSS rules: `.cls { decls }`, `.cls:hover { decls }`,
- *  `:root { --var: value }`. Complex selectors are skipped (named by
- *  their absence: classes stay unknown losses). */
+/** Parse CSS rules into a class table. Simple `.cls { decls }` and
+ *  `.cls:hover` / `.cls::before` become decls/variantDecls. Selector-
+ *  scoped rules (`.parent:hover .cls`, `[data-x] .cls`, `.cls.on`)
+ *  cannot flatten to the class alone, so their decls are preserved as
+ *  variantDecls keyed by the full selector — the class is known and
+ *  its rules travel as data for the surface, never an unknown loss.
+ *  @media/@supports/@layer/@container nest with the at-rule as
+ *  variant; @utility name { } is a Tailwind v4 custom utility class;
+ *  nested rules (&:hover, descendants) and @apply expand. */
 export function parseCss(text: string):
     { classes: CssClassTable; vars: Record<string, string> } {
   const classes: CssClassTable = {};
   const vars: Record<string, string> = {};
   const clean = text.replace(/\/\*[\s\S]*?\*\//g, "");
-  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
-  let m: RegExpExecArray | null;
-  while ((m = ruleRe.exec(clean))) {
-    const selectors = m[1]!.split(",").map((x) => x.trim());
+
+  const entryFor = (name: string) =>
+    classes[name] ??= { decls: [], variantDecls: [] };
+  const addDecls = (name: string, variant: string | null,
+      decls: StyleDecl[]) => {
+    if (!decls.length) return;
+    const e = entryFor(name);
+    for (const d of decls) {
+      if (variant) {
+        if (!e.variantDecls.some((x) => x.variant === variant
+            && x.property === d.property && x.value === d.value))
+          e.variantDecls.push({ variant, ...d });
+      } else if (!e.decls.some((x) => x.property === d.property
+          && x.value === d.value)) e.decls.push(d);
+    }
+  };
+  const parseDecl = (part: string, decls: StyleDecl[]) => {
+    const t = part.trim();
+    if (!t) return;
+    if (t.startsWith("@apply ")) {
+      for (const tok of t.slice(7).trim().split(/\s+/).filter(Boolean)) {
+        const { variants, base } = splitVariants(tok);
+        const resolved = resolveUtilityClass(base)
+          ?? classes[base]?.decls;
+        if (resolved) decls.push(...resolved.map((d) => variants.length
+          ? { property: `--apply-${variants.join("-")}-${d.property}`,
+              value: d.value } : d));
+        else decls.push({ property: "--apply", value: tok });
+      }
+      return;
+    }
+    const i = t.indexOf(":");
+    if (i < 0) return;
+    const property = t.slice(0, i).trim();
+    const value = t.slice(i + 1).trim();
+    if (!/^(--)?-?[a-z][a-z0-9-]*$/.test(property) || !value) return;
+    if (/[`]|\$\{|=>|</.test(value)) return; // JS, not CSS
+    decls.push({ property, value });
+    if (property.startsWith("--")) vars[property.slice(2)] = value;
+  };
+  // Split a rule body into declarations and nested rules.
+  const parseBody = (body: string): { decls: StyleDecl[];
+      nested: [string, string][] } => {
     const decls: StyleDecl[] = [];
-    for (const part of m[2]!.split(";")) {
-      const i = part.indexOf(":");
-      if (i < 0) continue;
-      const property = part.slice(0, i).trim();
-      const value = part.slice(i + 1).trim();
-      if (!/^(--)?[a-z][a-z0-9-]*$/.test(property) || !value) continue;
-      decls.push({ property, value });
-      if (property.startsWith("--")) vars[property.slice(2)] = value;
+    const nested: [string, string][] = [];
+    let i = 0, start = 0, depth = 0;
+    const flushDecl = (end: number) => parseDecl(body.slice(start, end), decls);
+    while (i < body.length) {
+      const ch = body[i]!;
+      if (ch === "{") {
+        const sel = body.slice(start, i).trim();
+        let d = 1, j = i + 1;
+        while (j < body.length && d > 0) {
+          if (body[j] === "{") d++;
+          else if (body[j] === "}") d--;
+          j++;
+        }
+        nested.push([sel, body.slice(i + 1, j - 1)]);
+        i = j; start = j; depth = 0;
+        continue;
+      }
+      if (ch === ";" && depth === 0) { flushDecl(i); start = i + 1; }
+      if (ch === "(" || ch === "[") depth++;
+      if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+      i++;
     }
-    if (!decls.length) continue;
-    for (const sel of selectors) {
-      const cm = sel.match(/^\.([A-Za-z_][\w-]*)(?::([a-z-]+))?$/);
-      if (!cm) continue;
-      const entry = classes[cm[1]!] ??= { decls: [], variantDecls: [] };
-      if (cm[2]) entry.variantDecls.push(
-        ...decls.map((d) => ({ variant: cm[2]!, ...d })));
-      else entry.decls.push(...decls);
+    flushDecl(body.length);
+    return { decls, nested };
+  };
+  const subjectClasses = (sel: string): string[] => {
+    // Last compound selector (the subject the decls apply to).
+    let depth = 0, last = 0;
+    for (let i = 0; i < sel.length; i++) {
+      const ch = sel[i]!;
+      if (ch === "(" || ch === "[") depth++;
+      else if (ch === ")" || ch === "]") depth--;
+      else if (depth === 0 && (ch === ">" || ch === "+" || ch === "~"
+          || /\s/.test(ch))) last = i + 1;
     }
+    const subject = sel.slice(last).trim();
+    return [...subject.matchAll(/\.((?:\\.|[A-Za-z_])[\w-]*)/g)]
+      .map((m) => m[1]!.replace(/\\(.)/g, "$1"));
+  };
+  const applyRule = (selectorText: string, body: string,
+      atVariant: string | null) => {
+    const { decls, nested } = parseBody(body);
+    for (const rawSel0 of selectorText.split(",").map((x) => x.trim())
+        .filter(Boolean)) {
+      // Style strings embed CSS in TS: drop the JS prefix before the
+      // template literal, and reject preludes that are JS/JSX, not
+      // selectors (quotes/equals outside attribute brackets).
+      const rawSel = rawSel0.includes("`")
+        ? rawSel0.slice(rawSel0.lastIndexOf("`") + 1).trim() : rawSel0;
+      if (rawSel.length > 300 || /[<`$]|=>/.test(rawSel)) continue;
+      if (/["'=]/.test(rawSel.replace(/\[[^\]]*\]/g, ""))) continue;
+      if (/\b(function|return|const|let|var|import|export)\b/
+          .test(rawSel.replace(/\[[^\]]*\]/g, ""))) continue;
+      const sel = rawSel.replace(/\s+/g, " ");
+      const simple = sel.match(
+        /^\.([A-Za-z_][\w-]*)(?:::?([a-z-]+)(?:\([^)]*\))?)?$/);
+      if (simple) {
+        const variant = [atVariant, simple[2]].filter(Boolean).join(":");
+        addDecls(simple[1]!, variant || null, decls);
+      } else {
+        const subjects = subjectClasses(sel);
+        for (const cls of subjects)
+          addDecls(cls, [atVariant, `selector:${sel}`]
+            .filter(Boolean).join(":"), decls);
+        // Anchor classes (.row:hover .meta): known selector anchors
+        // with no declarations of their own.
+        for (const m of sel.matchAll(/\.([A-Za-z_][\w-]*)/g))
+          if (!subjects.includes(m[1]!) && !classes[m[1]!])
+            addDecls(m[1]!, null,
+              [{ property: "--marker", value: m[1]! }]);
+      }
+      for (const [nsel, nbody] of nested) {
+        if (nsel.startsWith("@")) { applyAt(nsel, nbody, sel); continue; }
+        const combined = nsel.includes("&")
+          ? nsel.replace(/&/g, sel) : `${sel} ${nsel}`;
+        applyRule(combined, nbody, atVariant);
+      }
+    }
+    if (!selectorText.trim()) {
+      // Bare block (style-string fragment): vars already recorded.
+      for (const [nsel, nbody] of nested) applyRule(nsel, nbody, atVariant);
+    }
+  };
+  const applyAt = (prelude: string, body: string, parentSel?: string) => {
+    const m = prelude.match(/^@([a-z-]+)\s*(.*)$/s);
+    if (!m) return;
+    const [, name, rest] = m as unknown as [string, string, string];
+    if (name === "utility" && rest.trim()) {
+      applyRule(`.${rest.trim().split(/\s+/)[0]}`, body, null);
+      return;
+    }
+    if (["media", "supports", "layer", "container", "scope"]
+        .includes(name)) {
+      const variant = `@${name}${rest.trim() ? ` ${rest.trim()}` : ""}`;
+      if (parentSel) {
+        const { decls, nested } = parseBody(body);
+        for (const cls of subjectClasses(parentSel))
+          addDecls(cls, variant, decls);
+        for (const [nsel, nbody] of nested)
+          applyRule(nsel.includes("&")
+            ? nsel.replace(/&/g, parentSel) : `${parentSel} ${nsel}`,
+            nbody, variant);
+      } else parseRules(body, variant);
+      return;
+    }
+    if (name === "keyframes" || name.endsWith("keyframes")) return;
+    // @theme/@font-face/@page/@property/...: record vars only.
+    parseBody(body);
+  };
+  const parseRules = (text: string, atVariant: string | null) => {
+    let i = 0;
+    while (i < text.length) {
+      const open = text.indexOf("{", i);
+      if (open < 0) break;
+      // Prelude is the text since the last rule end / semicolon.
+      let start = i;
+      const semi = text.lastIndexOf(";", open);
+      if (semi >= i) start = semi + 1;
+      const prelude = text.slice(start, open).trim();
+      let d = 1, j = open + 1;
+      while (j < text.length && d > 0) {
+        if (text[j] === "{") d++;
+        else if (text[j] === "}") d--;
+        j++;
+      }
+      const body = text.slice(open + 1, j - 1);
+      if (prelude.startsWith("@")) applyAt(prelude, body);
+      else if (prelude) applyRule(prelude, body, atVariant);
+      i = j;
+    }
+  };
+  parseRules(clean, null);
+  // Embedded CSS in TS/TSX: brace matching over JS can desync
+  // (braces in strings/regexes), so also scan innermost rules
+  // anywhere in the text. Dedupe in addDecls makes this idempotent
+  // for plain CSS files.
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let rm: RegExpExecArray | null;
+  while ((rm = ruleRe.exec(clean))) {
+    const prelude = rm[1]!.split(/[;`]/).pop()!.trim();
+    if (!prelude || prelude.startsWith("@")) continue;
+    // Selector must start like one (class/id/attribute/pseudo/
+    // element), not JS code that happens to precede a block.
+    if (!/^[.#[:*a-zA-Z]/.test(prelude)) continue;
+    if (/[<]|=>|\bfunction\b|\breturn\b|\bconst\b/.test(prelude))
+      continue;
+    applyRule(prelude, rm[2]!, null);
   }
   return { classes, vars };
 }
@@ -1089,6 +1275,7 @@ export function lowerModule(id: string, source: string,
     module: { id, imports, exports: exportsList, types, body,
       losses: ctx.losses, lineCount: source.split("\n").length,
       cssVars: ctx.cssVars,
+      cssClasses: ctx.localCssClasses,
       constStrings: Object.fromEntries(ctx.constStrings) },
     components, functions,
   };
@@ -1225,4 +1412,52 @@ export function resolveImportedClassConsts(modules: Module[]): Set<string> {
     walk(mod.body);
   }
   return stillDynamic;
+}
+
+/** Second pass: classes defined in another module's style strings (or
+ *  selector-scoped rules anywhere in the app) resolve unknownClasses
+ *  left by per-file lowering. The merged table is every module's
+ *  local CSS classes; a token that resolves moves its decls (and
+ *  selector-variant decls) onto the node and leaves unknownClasses. */
+export function resolveUnknownClasses(modules: Module[]): number {
+  const table: CssClassTable = {};
+  for (const mod of modules) {
+    for (const [name, entry] of Object.entries(mod.cssClasses ?? {})) {
+      const e = table[name] ??= { decls: [], variantDecls: [] };
+      e.decls.push(...entry.decls);
+      e.variantDecls.push(...entry.variantDecls);
+    }
+  }
+  let resolved = 0;
+  const walk = (x: unknown): void => {
+    if (!x || typeof x !== "object") return;
+    if (Array.isArray(x)) { x.forEach(walk); return; }
+    const o = x as Record<string, unknown>;
+    if (o.k === "jsx" && o.style) {
+      const st = o.style as NodeStyle;
+      if (st.unknownClasses.length) {
+        const keep: string[] = [];
+        for (const cls of st.unknownClasses) {
+          const { variants, base } = splitVariants(cls);
+          const entry = table[base];
+          if (!entry || (!entry.decls.length && !entry.variantDecls.length)) {
+            keep.push(cls);
+            continue;
+          }
+          resolved++;
+          for (const d of entry.decls)
+            if (variants.length) st.variantDecls.push(
+              { variant: variants.join(":"), ...d });
+            else st.decls.push(d);
+          for (const d of entry.variantDecls)
+            st.variantDecls.push(variants.length
+              ? { ...d, variant: [...variants, d.variant].join(":") } : d);
+        }
+        st.unknownClasses = keep;
+      }
+    }
+    for (const v of Object.values(o)) walk(v);
+  };
+  for (const mod of modules) walk(mod.body);
+  return resolved;
 }

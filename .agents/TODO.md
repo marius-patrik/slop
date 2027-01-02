@@ -14,10 +14,19 @@
 - [ ] Blood whole-app gate: macro expansion, Value/rt port or typed
       emission, effects derivation (PRD §15). Fixture proof green.
 - [ ] Full app shell converted, Rune + TUI screenshots, pixel diff vs
-      React same state. Shell emitter merged from shell/full
-      (80-node shell, lazy elements, state-slot deadlock fixes;
-      docs/convert-snapshots/shell.tree.json + tui-shell.txt);
-      Rune screenshot + pixel diff still owed.
+      React same state. Iteration 2 (2027-01-02): 501 nodes, 0 Custom
+      placeholders (dynamic component values materialize: Renderer x18,
+      ShellBar x3, SortableContext x4, Dockview embed + onReady,
+      providers), 54 text nodes with real i18n (entry i18nReady
+      awaited, dynamic import() resolves namespace), root 800x500
+      theme bg #010101, snapshots in .dev/snapshots/ (shell.tree.json,
+      tui-shell.txt, rune-shell.png). Pixel diff vs React shell:
+      exact 19.86% (was 40.55% on mostly-black frame), near<=8
+      91.83% (was 89.09%), MAE 7.21 (was 11.88). Remaining ranked:
+      Rune/TUI layout fidelity (grid-as-col, flex grow/basis heights
+      overflow, extra-style var() heights unresolved, absolute inset
+      calc), Dockview panel materialization, host register* stubs,
+      variant-extra losses 186.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
@@ -33,7 +42,12 @@
 - [ ] Non-existing language example, both directions.
 - [ ] Identical-to-React fidelity: remaining style/host/motion losses
       ranked by screen impact.
-- [ ] Whole components crate compile without OOM (bin partitioning).
+- [ ] Whole components crate compile without OOM (bin partitioning);
+      single 212 MB crate check on desktop exceeded 25 min.
+- [ ] Losses remaining 2,418 total (2027-01-02): icon-paths 555,
+      custom-hook-host 226, host-import 195, dynamic-import 147x2
+      stages, host-component-semantics 141, top-level-destructure
+      132, tagged-template 129, regex 107.
 
 ## Housekeeping
 

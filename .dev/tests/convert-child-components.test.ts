@@ -182,7 +182,7 @@ describe("child component resolution", () => {
     expect(code).not.toContain("Kind::Custom");
   });
 
-  test("motion/react static props emit enter spec, dynamic named", () => {
+  test("motion/react props emit runtime motion spec, static and dynamic", () => {
     const { modules, components } = project({
       "app/m.tsx": `
         import { motion } from "motion/react";
@@ -198,15 +198,13 @@ describe("child component resolution", () => {
     }, {});
     const emitted = emitComponents(modules, components);
     const code = emitted.map((c) => c.code).join("\n");
-    expect(code).toContain("enter 180ms cubic-bezier(0.22,1,0.36,1) 0ms");
-    expect(code).toContain("--tw-enter-opacity");
-    expect(code).toContain("--tw-enter-translate-y");
+    // Props evaluate at render; __rt_apply_motion derives the enter
+    // spec (180ms cubic-bezier), rest style and gesture variants.
+    expect(code).toContain("__rt_apply_motion");
     expect(code).toContain('"tag".to_string(), serde_json::json!("div")');
     const losses = emitted.flatMap((c) => c.losses)
       .filter((l) => l.construct === "wf2/motion-animation");
-    // Only the dynamic span loses; the static div is fully emitted.
-    expect(losses.length).toBe(1);
-    expect(losses[0]!.message).toContain("dynamic animate.rotate");
+    expect(losses.length).toBe(0);
   });
 
   test("resolver: export * does not re-export default", () => {

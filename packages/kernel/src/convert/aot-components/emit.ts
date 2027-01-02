@@ -28,6 +28,9 @@ import { resolveUtilityClass, splitVariants }
   from "../frontend/tailwind-extra";
 import type { CssClassTable } from "../frontend/lower";
 import { THEME_DARK } from "./theme";
+import { resolveSpecifierToModule } from "../frontend/resolve";
+import { HOST_BINDINGS } from "../host";
+import { isEmitFile, moduleRustPath } from "../aot/functions";
 
 export type EmitCrateOptions = {
   outDir: string;
@@ -224,6 +227,77 @@ export function emitComponents(modules: Module[],
   }
   const known = buildComponentResolver(modules, components, canonical);
   const wf1Resolve = opts.wf1 ? buildWf1Resolver(modules) : undefined;
+  // Dynamic import() of a literal specifier: a promise of the module
+  // namespace. Local modules build the namespace from their exports
+  // (components as callable lazy elements, values/functions through
+  // wf1 resolution, host re-exports as host bindings) and run the
+  // wf1 module init for side effects. Provided host packages resolve
+  // to their host namespace value. Anything else keeps the named
+  // wf2/dynamic-import loss in expr.ts.
+  const moduleIds = new Set(modules.map((m) => m.id));
+  const exportNames = (moduleId: string, seen = new Set<string>()):
+      string[] => {
+    if (seen.has(moduleId)) return [];
+    seen.add(moduleId);
+    const mod = byModule.get(moduleId);
+    if (!mod) return [];
+    const names: string[] = [];
+    for (const e of mod.exports) {
+      if (e.exported === "*" && e.from) {
+        const target = resolveSpecifierToModule(e.from, moduleId, moduleIds);
+        if (target) for (const n of exportNames(target, seen))
+          if (n !== "default" && !names.includes(n)) names.push(n);
+      } else if (!names.includes(e.exported)) names.push(e.exported);
+    }
+    return names;
+  };
+  const dynamicImport = (fromModule: string, specifier: string,
+      _losses: Loss[], wf1Refs: Wf1Ref[]): string | null => {
+    const target = resolveSpecifierToModule(specifier, fromModule, moduleIds);
+    if (!target) {
+      const pkg = HOST_BINDINGS[specifier];
+      if (pkg && pkg.tier === "provided")
+        return `promise_resolved(host(${rustStr(specifier)}))`;
+      return null;
+    }
+    const entries: string[] = [];
+    for (const name of exportNames(target)) {
+      const comp = known.resolveExport(target, name);
+      if (comp) {
+        entries.push(`(${rustStr(name)}, Value::func(|args: &[Value]| { ` +
+          `let __props = args.get(0).cloned().unwrap_or(Value::obj(vec![])); ` +
+          `Value::Node(std::boxed::Box::new(__rt_lazy_element(Box::new(move || { ` +
+          `let (__key, __existing) = crate::child_entry(${rustStr(comp.id)}, None); ` +
+          `let mut __child = crate::components::${modulePath(comp.module)}::` +
+          `${comp.structName}::new_with_state(__props, __existing); ` +
+          `crate::store_child_entry(__key, (__child.state.clone(), ` +
+          `__child.child_states.clone(), __child.dirty.clone(), ` +
+          `__child.instance_id)); ` +
+          `__child.render() })))) }))`);
+        continue;
+      }
+      const r = wf1Resolve?.(target, name);
+      if (r && "target" in r) {
+        wf1Refs.push({ module: target, name, target: r.target,
+          host: r.host });
+        entries.push(`(${rustStr(name)}, ${r.target})`);
+      } else {
+        wf1Refs.push({ module: target, name,
+          reason: r?.reason ?? "dynamic import namespace, no wf1 crate wired" });
+        entries.push(`(${rustStr(name)}, Value::func(|args: &[Value]| ` +
+          `crate::wf1_stubs::${modulePath(target)}::` +
+          `${snake(name === "default" ? "default" : name)}(args)))`);
+      }
+    }
+    const init = opts.wf1 && isEmitFile(target)
+      ? `let _ = ${moduleRustPath(target,
+          new Set(modules.map((m) => m.id.replace(
+            /\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, ""))))
+          .replace(/^crate::/, "crate::wf1::")}::__init(); `
+      : "";
+    return `{ ${init}promise_resolved(Value::obj(vec![${entries.join(", ")}])) }`;
+  };
+
   const out: EmittedComponent[] = [];
   const emittedIdentities = new Set<object>();
   for (const comp of components) {
@@ -249,7 +323,8 @@ export function emitComponents(modules: Module[],
     }
     if (id) emittedIdentities.add(id);
     out.push(emitComponent(mod, comp, known,
-      { ...opts, wf1Resolve, structName: canon.structName }));
+      { ...opts, wf1Resolve, dynamicImport,
+        structName: canon.structName }));
   }
   return out;
 }

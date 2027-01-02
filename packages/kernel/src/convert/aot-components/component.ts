@@ -88,7 +88,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     knownComponents: Set<string> | ComponentResolver,
     opts: { remBasePx?: number; cssVars?: Record<string, string>;
       structName?: string;
-      wf1Resolve?: import("./wf1-resolve").Wf1Resolver } = {}): EmittedComponent {
+      wf1Resolve?: import("./wf1-resolve").Wf1Resolver;
+      /** literal dynamic import -> Rust promise of the module
+       *  namespace (emit.ts builds it from the module set) */
+      dynamicImport?: (fromModule: string, specifier: string,
+        losses: Loss[], wf1Refs: Wf1Ref[]) => string | null;
+    } = {}): EmittedComponent {
   const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
@@ -367,8 +372,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     return `host(${rustStr(imp.source + "." + imp.imported)})`;
   };
 
+  const dynamicImport = (specifier: string, c: EmitCtx) =>
+    opts.dynamicImport?.(mod.id, specifier, losses, wf1Refs) ?? null;
   const ctx = new EmitCtx({
-    resolveName, callName, extraCaptures, asyncSpawn,
+    resolveName, callName, extraCaptures, asyncSpawn, dynamicImport,
     jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
     hookDecl: (pattern, hook, c) => emitHookDecl(pattern, hook, c),
     hookStmt: (hook, c) => emitHookStmt(hook, c),
@@ -516,7 +523,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // Fragment: children render in place; attrs/handlers have no node.
       const fragChildren = e.children.map((ch) => ch.k === "jsxText"
         ? `Node::text(${rustStr(ch.text)})`
-        : `(${emitExpr(ch, c)}).to_node()`);
+        : `(${emitExpr(ch, c)}).to_node_shallow()`);
       return `{ let mut __n = Node::new(Kind::Fragment); ` +
         `__n.children = vec![${fragChildren.join(", ")}]; ` +
         `${styleCode(e, c, "__n", remBasePx)} __n }`;
@@ -552,7 +559,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         const captured = referencedLocals(fnExpr, c.env);
         handlers.push({ id, fn: fnExpr, captured });
         snapshots.push({ id, names: captured });
-        if (a.value !== true)
+        // Prop pairs are only consumed for component tags; emitting
+        // them for DOM tags re-emits the handler subtree (duplicate
+        // handler registration + losses).
+        if (a.value !== true && (/^[A-Z]/.test(tag) || tag.includes(".")))
           propPairs.push(`(${rustStr(a.name)}, ${emitExpr(a.value, c)})`);
         handlerList.push(`Handler { event: ${rustStr(EVENT_MAP[a.name] ??
           a.name.slice(2).toLowerCase())}.to_string(), name: ${rustStr(id)}.to_string() }`);
@@ -561,18 +571,25 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       if (a.name === "className" || a.name === "style") continue; // in e.style
       const v = a.value === true ? "Value::Bool(true)" : emitExpr(a.value, c);
       attrs.push(`(${rustStr(a.name)}.to_string(), (${v}).to_json())`);
-      propPairs.push(`(${rustStr(a.name)}, ${v})`);
+      if (/^[A-Z]/.test(tag) || tag.includes("."))
+        propPairs.push(`(${rustStr(a.name)}, ${v})`);
     }
-    const children = e.children.map((ch) => ch.k === "jsxText"
-      ? `Node::text(${rustStr(ch.text)})`
-      : `(${emitExpr(ch, c)}).to_node_shallow()`);
-    const childVec = `vec![${children.join(", ")}]`;
-    // Children as unevaluated Values for component props: lazy
-    // elements stay unrendered until the child inserts them.
-    const childValues = e.children.map((ch) => ch.k === "jsxText"
-      ? `Value::s(${rustStr(ch.text)})`
-      : `(${emitExpr(ch, c)})`);
-    const childValueVec = `vec![${childValues.join(", ")}]`;
+    // Children are emitted exactly once, in exactly one form:
+    // node children for DOM/host/custom tags, unevaluated Values
+    // for resolved component props (lazy elements stay unrendered
+    // until the child inserts them). Emitting both forms
+    // re-registered every subtree handler and loss and duplicated
+    // the subtree code in the output (173,731 handlers / 898 MB).
+    let childVecCache: string | null = null;
+    const childVec = (): string => childVecCache ??= `vec![${e.children.map(
+      (ch) => ch.k === "jsxText"
+        ? `Node::text(${rustStr(ch.text)})`
+        : `(${emitExpr(ch, c)}).to_node_shallow()`).join(", ")}]`;
+    let childValueVecCache: string | null = null;
+    const childValueVec = (): string => childValueVecCache ??=
+      `vec![${e.children.map((ch) => ch.k === "jsxText"
+        ? `Value::s(${rustStr(ch.text)})`
+        : `(${emitExpr(ch, c)})`).join(", ")}]`;
     // Spread props merged into node attrs at runtime; a spread `children`
     // key becomes node children when no explicit children were written.
     const spreadCode = spreadProps.map((sp) =>
@@ -585,10 +602,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
     if (tag === "") {
       return wrap(`{ let mut __n = Node::new(Kind::Fragment); ` +
-        `__n.children = ${childVec}; ${spreadCode} __n }`);
+        `__n.children = ${childVec()}; ${spreadCode} __n }`);
     }
     if (/^[A-Z]/.test(tag) || tag.includes(".")) {
-      const imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
+      let imp = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
+      // Alias chain ending at a host member (const Select =
+      // SelectPrimitive.Root): the tag is that host component.
+      if (!(knownComponents instanceof Set)) {
+        const hostRef = knownComponents.hostComponent(mod, tag);
+        if (hostRef && (!imp || imp.resolved))
+          imp = { source: hostRef.source, resolved: null,
+            kind: "host", imported: hostRef.imported };
+      }
       if (imp?.source === "lucide-react"
         || imp?.source === "lucide-animated"
         || imp?.source === "@hugeicons/core-free-icons") {
@@ -626,7 +651,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
             return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
           }).join("") +
-          `__props.set_member("children", Value::arr(${childValueVec})); __props }`;
+          `__props.set_member("children", Value::arr(${childValueVec()})); __props }`;
         const keyCode = keyExpr
           ? `Some((${keyExpr}).to_js_string())` : "None";
         // Lazy element: props evaluate now (parent render), the
@@ -640,7 +665,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           .map((n) => `let ${n} = ${n}.clone(); `).join("");
         return wrap(`{ let __props = ${propsCode}; ` +
           `let __key_str: Option<String> = ${keyCode}; ${styleClones}` +
-          `__rt_lazy_element(Box::new(move || { ` +
+          `__rt_lazy_element(${rustStr(tag)}, Box::new(move || { ` +
           `let (__key, __existing) = ` +
           `crate::child_entry(${rustStr(resolved.id)}, __key_str.clone()); ` +
           `let mut __child = crate::components::${modulePath(resolved.module)}::` +
@@ -671,9 +696,14 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             `if std::env::var_os("SLOP_TRACE_CONTEXT").is_some() { ` +
             `eprintln!("provider value type={} ctx={:p}", (${valueCode}).type_of(), __ctx.object_ptr()); } ` +
             `__ctx.set("_currentValue", ${valueCode}); ` +
-            `let __children: Vec<Node> = ${childVec}.into_iter()` +
+            `let __children: Vec<Node> = ${childVec()}.into_iter()` +
             `.map(__rt_materialize).collect(); ` +
-            `__ctx.set("_currentValue", __prev); ` +
+            // Lazy surface elements inserted outside this subtree's
+            // synchronous materialization (declarative surfaces) still
+            // belong to this provider in the element tree: keep the
+            // value ambient when there was no outer provider to restore.
+            `if !matches!(__prev, Value::Null | Value::Undefined) { ` +
+            `__ctx.set("_currentValue", __prev); } ` +
             `let mut __n = Node::new(Kind::Fragment); ` +
             `__n.attrs.insert("component".to_string(), ` +
             `serde_json::json!(${rustStr(tag)})); ` +
@@ -691,9 +721,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // converted tree diffs against the React tree element-for-element).
       // Only elements verified from Base UI's rendered output are claimed;
       // unknown members carry no tag rather than a guessed one.
-      const baseUi = ((): { kind: string; tag: string | null } | null => {
+      const baseUi = ((): { kind: string; tag: string | null;
+          member: string; pkg: string; exact: boolean } | null => {
         if (!imp?.source.startsWith("@base-ui/")) return null;
-        const member = tag.includes(".") ? tag.split(".").pop()! : imp.imported;
+        const member = tag.includes(".") ? tag.split(".").pop()!
+          : imp.imported.split(".").pop()!;
         const pkg = imp.source.split("/").pop()!;
         // Direct root primitives: @base-ui/react/button exports `Button`
         // itself (rendered as <button>), likewise Input/Separator. These
@@ -703,48 +735,96 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           member.toLowerCase() === pkg.replace(/-/g, "");
         if (member === "Root" || directRoot) {
           if (pkg === "switch" || pkg === "checkbox")
-            return { kind: "Toggle", tag: "button" };
-          if (pkg === "slider") return { kind: "Slider", tag: "div" };
-          if (pkg === "input") return { kind: "Input", tag: "input" };
-          if (pkg === "button") return { kind: "Button", tag: "button" };
-          if (pkg === "separator") return { kind: "Box", tag: "div" };
+            return { kind: "Toggle", tag: "button", member, pkg, exact: false };
+          if (pkg === "slider") return { kind: "Slider", tag: "div", member, pkg, exact: false };
+          if (pkg === "input") return { kind: "Input", tag: "input", member, pkg, exact: false };
+          if (pkg === "button") return { kind: "Button", tag: "button", member, pkg, exact: false };
+          if (pkg === "separator") return { kind: "Box", tag: "div", member, pkg, exact: false };
           if (["tabs", "radio-group", "scroll-area", "progress",
                "collapsible", "toolbar", "toggle-group", "accordion",
                "fieldset", "form", "number-field", "otp-field",
                "autocomplete", "combobox"].includes(pkg))
-            return { kind: "Box", tag: "div" };
-          if (pkg === "avatar") return { kind: "Box", tag: "span" };
-          return { kind: "Fragment", tag: null };
+            return { kind: "Box", tag: "div", member, pkg, exact: false };
+          if (pkg === "avatar") return { kind: "Box", tag: "span", member, pkg, exact: false };
+          return { kind: "Fragment", tag: null, member, pkg, exact: false };
         }
         if (["Provider", "Portal", "Group"].includes(member))
-          return { kind: "Fragment", tag: null };
+          return { kind: "Fragment", tag: null, member, pkg, exact: false };
         // Items render as divs (role=menuitem/option) but stay focusable
         // Button kind; triggers/close/tab render real <button>s.
         if (["Item", "CheckboxItem", "RadioItem"].includes(member))
-          return { kind: "Button", tag: "div" };
+          return { kind: "Button", tag: "div", member, pkg, exact: false };
         if (["Trigger", "Close", "Action", "SubmenuTrigger", "Tab",
              "Toggle"].includes(member))
-          return { kind: "Button", tag: "button" };
+          return { kind: "Button", tag: "button", member, pkg, exact: false };
         if (["Popup", "Positioner", "Viewport", "Backdrop", "Content"]
             .includes(member))
-          return { kind: "Overlay", tag: "div" };
+          return { kind: "Overlay", tag: "div", member, pkg, exact: false };
         if (["Icon", "Indicator", "Arrow", "CheckboxItemIndicator",
              "ItemIndicator", "ScrollUpArrow", "ScrollDownArrow"]
             .includes(member))
-          return { kind: "Icon", tag: "svg" };
-        if (member === "Input") return { kind: "Input", tag: "input" };
-        if (member === "Image") return { kind: "Image", tag: "img" };
-        if (member === "Separator") return { kind: "Box", tag: "div" };
+          return { kind: "Icon", tag: "svg", member, pkg, exact: false };
+        if (member === "Input") return { kind: "Input", tag: "input", member, pkg, exact: false };
+        if (member === "Image") return { kind: "Image", tag: "img", member, pkg, exact: false };
+        if (member === "Separator") return { kind: "Box", tag: "div", member, pkg, exact: false };
         // Title/Description/Label/Value/ItemText/Panel/List/
         // Track/Thumb/Fallback/...: structural box with real children.
-        return { kind: "Box", tag: null };
+        return { kind: "Box", tag: null, member, pkg, exact: false };
       })();
       const baseUiKind = baseUi?.kind ?? null;
+      // Members whose rendered node + props + children are exact and
+      // carry no behaviour of their own (titles, labels, separators,
+      // images, indicators, direct button/input/avatar/separator):
+      // no host-semantics loss. Roots/triggers/popups/items keep the
+      // named loss: open state, positioning and focus are behaviour.
+      const baseUiExact = !!baseUi && (
+        ["Title", "Description", "Label", "GroupLabel", "ItemText",
+         "Separator", "Image", "Fallback", "List", "Group", "Value",
+         "Arrow", "Indicator", "Icon", "CheckboxItemIndicator",
+         "RadioItemIndicator", "ItemIndicator", "ScrollUpArrow",
+         "ScrollDownArrow"].includes(baseUi.member)
+        || (["button", "input", "separator", "avatar"].includes(baseUi.pkg)
+          && (baseUi.member === "Root"
+            || baseUi.member.toLowerCase()
+              === baseUi.pkg.replace(/-/g, ""))));
       const embedKind = imp?.source.includes("monaco") ? "monaco"
         : imp?.source.includes("xyflow") ? "xyflow"
         : imp?.source.includes("tiptap") ? "tiptap"
         : imp?.source.includes("xterm") ? "xterm" : null;
+      // Compound host primitives (cmdk, react-resizable-panels,
+      // dnd-kit sortable, ...): the member name determines the node
+      // kind exactly as it does for Base UI; behaviour stays a named
+      // host-component-semantics loss below.
+      const compoundMember = imp && !imp.resolved
+        ? (tag.includes(".") ? tag.split(".").pop()!
+          : imp.imported.split(".").pop()!) : null;
+      const compoundKind = !baseUiKind && !embedKind && imp && !imp.resolved
+          && imp.source !== "react" && !imp.source.startsWith("motion/")
+          && imp.source !== "framer-motion"
+          && imp.source !== "@tanstack/react-query"
+          && imp.source !== "react-i18next"
+          && imp.source !== "@hugeicons/react"
+        ? compoundMember === "Root" || compoundMember === "Provider"
+            || compoundMember === "Context" || compoundMember === "Portal"
+          ? "Fragment"
+          : ["Trigger", "Item", "Close", "Tab", "Action", "Toggle"]
+              .includes(compoundMember!) ? "Button"
+          : compoundMember === "Input" ? "Input"
+          : ["Popup", "Positioner", "Viewport", "Backdrop", "Overlay",
+             "Content"].includes(compoundMember!) ? "Overlay"
+          : ["Icon", "Indicator", "Arrow"].includes(compoundMember!)
+            ? "Icon"
+          : compoundMember!.endsWith("Context")
+              || compoundMember!.endsWith("Provider") ? "Fragment"
+          : compoundMember!.endsWith("Overlay") ? "Overlay"
+          : ["List", "Group", "Panel", "Separator", "Title",
+             "Description", "Label", "Empty", "Handle", "Track",
+             "Thumb", "Value", "Fallback", "Image"].includes(compoundMember!)
+            ? "Box"
+          : null
+        : null;
       const hostKind = baseUiKind
+        ?? compoundKind
         ?? (embedKind ? "Embed" : null)
         ?? (imp?.source === "react" &&
           (["Fragment", "Suspense", "StrictMode"].includes(imp.imported) ||
@@ -756,142 +836,63 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             && imp.imported === "QueryClientProvider")
           || (imp?.source === "react-i18next"
             && imp.imported === "I18nextProvider")
-          || (imp?.source === "motion/react"
-            && ["MotionConfig", "LayoutGroup"].includes(imp.imported))
+          || ((imp?.source === "motion/react"
+              || imp?.source === "framer-motion")
+            && ["MotionConfig", "LayoutGroup", "AnimatePresence"]
+              .includes(imp.imported))
           ? "Fragment"
-        : imp?.source === "motion/react" && imp.imported === "AnimatePresence"
-          ? "Fragment"
-        : imp?.source === "motion/react" && tag.startsWith("motion.")
-          ? (KIND_MAP[tag.slice(7)] ?? "Box") : null);
-      // motion/react animation props: static initial/animate/transition
-      // objects become a canonical enter-animation spec + rest style
-      // (surface-node motion.rs animates it). Dynamic values, springs,
-      // gestures, layout and exit-on-unmount stay named losses.
+        : (imp?.source === "motion/react"
+            || imp?.source === "framer-motion")
+            && (tag.startsWith("motion.")
+              || imp.imported.startsWith("motion."))
+          ? (KIND_MAP[tag.startsWith("motion.")
+              ? tag.slice(7) : imp.imported.slice(7)] ?? "Box")
+        : (imp?.source === "motion/react"
+            || imp?.source === "framer-motion")
+            && (tag.startsWith("Reorder.")
+              || imp.imported.startsWith("Reorder."))
+          ? (tag.endsWith(".Item") || imp.imported.endsWith(".Item")
+            ? "Box" : "List")
+          : null);
+      // Motion props are evaluated at render and applied by
+      // __rt_apply_motion: resolved spec as node data, animate
+      // target as rest style, initial as enter animation, gestures
+      // as variant styles. Dynamic targets/variants/springs/
+      // keyframes/exit/layout all flow through the runtime helper.
+      // AnimatePresence/MotionConfig/LayoutGroup/Reorder carry
+      // their props as the same spec on their node.
+      const isMotionSource = imp?.source === "motion/react"
+        || imp?.source === "framer-motion";
       const motionCode = ((): string => {
-        if (imp?.source !== "motion/react" || !tag.startsWith("motion."))
-          return "";
-        const prop = (name: string) => {
-          const a = e.attrs.find((x) => "name" in x && x.name === name);
-          return a && "value" in a && a.value !== true ? a.value : null;
-        };
-        const num = (x: Expr | undefined): number | null =>
-          x?.k === "lit" && typeof x.value === "number" ? x.value
-          : x?.k === "unary" && x.op === "-" ? (() => {
-              const n = num(x.expr); return n === null ? null : -n; })()
-          : null;
-        const obj = (x: Expr | null): Map<string, Expr> | null => {
-          if (x?.k !== "object") return null;
-          const m = new Map<string, Expr>();
-          for (const p of x.props) {
-            if ("spread" in p || p.computed) return null;
-            m.set(p.key, p.value);
-          }
-          return m;
-        };
-        const reasons: string[] = [];
-        const initialE = prop("initial"), animateE = prop("animate");
-        const exitE = prop("exit"), transitionE = prop("transition");
-        for (const g of ["whileHover", "whileTap", "whileFocus",
-                         "whileInView", "layout", "layoutId", "drag"])
-          if (prop(g)) reasons.push(`${g} gesture/layout not emitted`);
-        if (exitE) reasons.push(
-          "exit animation needs AnimatePresence unmount lifecycle, not emitted");
-        const animate = obj(animateE);
-        if (animateE && !animate)
-          reasons.push("dynamic animate target not emitted");
-        const initialFalse = initialE?.k === "lit" && initialE.value === false;
-        const initial = initialFalse ? null : obj(initialE);
-        if (initialE && !initialFalse && !initial)
-          reasons.push("dynamic initial state not emitted");
-        // Transition: static object only.
-        let durationMs = 300, delayMs = 0, easing = "ease-out";
-        const tr = obj(transitionE);
-        if (transitionE && !tr)
-          reasons.push("dynamic transition (identifier/expression) approximated as 300ms ease-out");
-        if (tr) {
-          const dur = num(tr.get("duration"));
-          if (dur !== null) durationMs = dur * 1000;
-          const del = num(tr.get("delay"));
-          if (del !== null) delayMs = del * 1000;
-          const ease = tr.get("ease");
-          if (ease?.k === "lit" && typeof ease.value === "string")
-            easing = ease.value;
-          else if (ease?.k === "array") {
-            const ns = ease.items.map((i) => i && !i.spread ? num(i.expr) : null);
-            if (ns.length === 4 && ns.every((n) => n !== null))
-              easing = `cubic-bezier(${ns.join(",")})`;
-          }
-          const type = tr.get("type");
-          if (type?.k === "lit" && type.value === "spring") {
-            easing = "cubic-bezier(0.34,1.56,0.64,1)";
-            if (dur === null) durationMs = 300;
-            reasons.push("spring physics approximated as spring cubic-bezier");
-          }
-        }
-        const KEYS = ["opacity", "x", "y", "scale", "rotate"];
-        const vals = (m: Map<string, Expr> | null) => {
-          const out: Record<string, number> = {};
-          if (!m) return out;
-          for (const [k, v] of m) {
-            if (!KEYS.includes(k)) {
-              reasons.push(`animate.${k} not in canonical motion keys`);
-              continue;
-            }
-            const n = num(v);
-            if (n === null) reasons.push(`dynamic animate.${k} not emitted`);
-            else out[k] = n;
-          }
-          return out;
-        };
-        const rest = vals(animate), from = vals(initial);
-        const code: string[] = [];
-        // Rest style from animate target.
-        if (rest.opacity !== undefined)
-          code.push(`__n.style.opacity = Some(${rest.opacity});`);
-        const tf: string[] = [];
-        if (rest.x || rest.y)
-          tf.push(`translate(${rest.x ?? 0}px, ${rest.y ?? 0}px)`);
-        if (rest.scale !== undefined && rest.scale !== 1)
-          tf.push(`scale(${rest.scale})`);
-        if (rest.rotate) tf.push(`rotate(${rest.rotate}deg)`);
-        if (tf.length)
-          code.push(`__n.style.transform = Some(${rustStr(tf.join(" "))}.to_string());`);
-        // Enter animation from initial -> animate.
-        if (initial && Object.keys(from).length) {
-          const enter: Record<string, string> = {};
-          if (from.opacity !== undefined)
-            enter["--tw-enter-opacity"] =
-              String(from.opacity / (rest.opacity || 1));
-          if (from.x !== undefined || from.y !== undefined) {
-            enter["--tw-enter-translate-x"] = `${(from.x ?? 0) - (rest.x ?? 0)}px`;
-            enter["--tw-enter-translate-y"] = `${(from.y ?? 0) - (rest.y ?? 0)}px`;
-          }
-          if (from.scale !== undefined)
-            enter["--tw-enter-scale"] = String(from.scale / (rest.scale || 1));
-          if (from.rotate !== undefined)
-            enter["--tw-enter-rotate"] = String(from.rotate - (rest.rotate ?? 0));
-          for (const [k, v] of Object.entries(enter))
-            code.push(`__n.style.extra.insert(${rustStr(k)}.to_string(), ${rustStr(v)}.to_string());`);
-          code.push(`__n.style.animation = Some(${rustStr(
-            `enter ${durationMs}ms ${easing} ${delayMs}ms`)}.to_string());`);
-        }
-        if (reasons.length)
-          c.loss("T1", "wf2/motion-animation",
-            `<${tag}> motion props partially emitted: ${[...new Set(reasons)].join("; ")}`);
-        return code.join(" ");
+        if (!isMotionSource) return "";
+        const propsCode = `{ let __mp = Value::obj(vec![]); ` +
+          spreadProps.map((sp) =>
+            `if let Value::Object(__m) = &(${sp}) { for (__k, __v) in ` +
+            `__m.lock().unwrap().iter() { __mp.set_member(__k, __v.clone()); } } `).join("") +
+          propPairs.map((pp) => {
+            const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
+            return `__mp.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
+          }).join("") +
+          `__mp }`;
+        return `__rt_apply_motion(&mut __n, &${propsCode}, ` +
+          `${Number.isInteger(remBasePx) ? `${remBasePx}.0` : remBasePx});`;
       })();
       if (hostKind) {
         if (imp?.imported === "Suspense" || tag === "React.Suspense")
           c.loss("T1", "wf2/suspense-fallback",
             "Suspense children rendered; fallback prop not emitted");
-        if (imp?.source === "motion/react" && !tag.startsWith("motion."))
-          c.loss("T1", "wf2/motion-animation",
-            `<${tag}> rendered as plain element; animation props not emitted`);
-        if (baseUiKind)
+        if (baseUiKind && !baseUiExact)
           c.loss("T1", "wf2/host-component-semantics",
             `<${tag}> from ${imp!.source} rendered as ${baseUiKind} node ` +
-            `with real children/props; positioning, focus trap, open ` +
-            `state and animation are host behaviour not emitted`);
+            `with real children/props and package/member spec in attrs; ` +
+            `positioning, focus trap, open state and animation are ` +
+            `host behaviour not emitted`);
+        if (compoundKind)
+          c.loss("T1", "wf2/host-component-semantics",
+            `<${tag}> from ${imp!.source} rendered as ${compoundKind} ` +
+            `node with real children/props and package/member spec in ` +
+            `attrs; compound-primitive behaviour is host behaviour ` +
+            `not emitted`);
         if (embedKind)
           c.loss("T1", "wf2/host-embed",
             `<${tag}> from ${imp!.source} rendered as Embed(${embedKind}); ` +
@@ -906,14 +907,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             ? `(${spreadProps[0]}).get("open")` : null;
         const childrenCode = openCode
           ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
-            `{ ${childVec} } else { vec![] }`
-          : childVec;
+            `{ ${childVec()} } else { vec![] }`
+          : childVec();
         const hostTag = baseUi?.tag
-          ?? (imp?.source === "motion/react" && tag.startsWith("motion.")
-            ? tag.slice(7) : null)
+          ?? (isMotionSource && tag.startsWith("motion.")
+            ? tag.slice(7)
+            : isMotionSource && imp!.imported.startsWith("motion.")
+              ? imp!.imported.slice(7) : null)
           ?? (imp?.source === "@hugeicons/react" ? "svg" : null);
         return `{ let mut __n = Node::new(Kind::${hostKind}); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+          (imp ? `__n.attrs.insert("package".to_string(), serde_json::json!(${rustStr(imp.source)})); ` +
+            `__n.attrs.insert("member".to_string(), serde_json::json!(${rustStr(compoundMember ?? imp.imported)})); ` : "") +
           (hostTag ? `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(hostTag)})); ` : "") +
           (embedKind ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(embedKind)})); ` : "") +
           `__n.children = ${childrenCode}; ` +
@@ -958,29 +963,45 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `__n.attrs.insert("viewBox".to_string(), serde_json::json!(__vb)); ` +
           `if let Ok(__p) = serde_json::from_str::<serde_json::Value>(__paths) { ` +
           `__n.attrs.insert("paths".to_string(), __p); } } ` +
-          `__n.children = ${childVec}; ${spreadCode}` +
+          `__n.children = ${childVec()}; ${spreadCode}` +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
       }
-      if (classified === "dynamic")
-        c.loss("T1", "wf2/dynamic-component",
-          `<${tag}> is a dynamic component value; placeholder Custom node with props/children preserved`);
-      else
-      c.loss("T1", "wf2/child-component-not-emitted",
-        knownComponents instanceof Set
-          ? `<${tag}> not in emitted component set; placeholder Custom node with props in attrs`
-          : knownComponents.reason(mod, tag) +
-            `; placeholder Custom node with props in attrs`);
-      const kind = imp?.source.startsWith("@base-ui/")
-          && /button/i.test(tag) ? "Button" : "Custom";
-      return `{ let mut __n = Node::new(Kind::${kind}); ` +
-        `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-        `__n.attrs.insert("name".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-        `__n.children = ${childVec}; ${spreadCode}` +
-        attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
-        (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
-        ` ${styleCode(e, c, "__n", remBasePx)} __n }`;
+      // Dynamic / host / factory component value: materialize by
+      // calling the tag value with props (rt::jsx + jsx_to_node is
+      // the one mechanism: function components call through, string
+      // tags are host elements, host providers render children,
+      // embeds fire their lifecycle). A component that is neither
+      // emitted nor a callable value keeps its named loss and
+      // renders empty rather than a placeholder box.
+      if (classified === null
+          && (!imp || imp.source.startsWith(".")
+            || imp.source.startsWith("@/")))
+        c.loss("T1", "wf2/child-component-not-emitted",
+          knownComponents instanceof Set
+            ? `<${tag}> not in emitted component set; called as a component value if callable`
+            : knownComponents.reason(mod, tag) +
+              `; called as a component value if callable`);
+      const tagParts = tag.split(".");
+      let tagExpr: Expr = { k: "name", name: tagParts[0]! };
+      for (const part of tagParts.slice(1))
+        tagExpr = { k: "member", object: tagExpr, name: part };
+      const dynProps = `{ let __props = Value::obj(vec![]); ` +
+        spreadProps.map((sp) =>
+          `if let Value::Object(__m) = &(${sp}) { for (__k, __v) in ` +
+          `__m.lock().unwrap().iter() { __props.set_member(__k, __v.clone()); } } `).join("") +
+        propPairs.map((pp) => {
+          const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
+          return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
+        }).join("") + `__props }`;
+      return wrap(`{ let mut __n = crate::support::jsx(` +
+        `${emitExpr(tagExpr, c)}, ${dynProps}, ` +
+        `Value::arr(${childValueVec()})).to_node_shallow(); ` +
+        `if !__n.attrs.contains_key("component") { ` +
+        `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); } ` +
+        (handlerList.length ? `__n.handlers = vec![${handlerList.join(", ")}]; ` : "") +
+        `${styleCode(e, c, "__n", remBasePx)} __n }`);
     }
 
     const decls = e.style?.decls ?? [];
@@ -991,7 +1012,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         : display === "grid" ? "Grid" : "Box");
     return wrap(`{ let mut __n = Node::new(Kind::${kind}); ` +
       `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-      `__n.children = ${childVec}; ${spreadCode}` +
+      `__n.children = ${childVec()}; ${spreadCode}` +
       attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
       (keyExpr ? ` __n.key = Some((${keyExpr}).to_js_string());` : "") +
       (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
@@ -1008,7 +1029,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     : emitStmts(fn.body, ctx);
 
   // ---- new(): state initializers (may read props) ----
-  const initCtx = new EmitCtx({ resolveName, asyncSpawn });
+  const initCtx = new EmitCtx({ resolveName, asyncSpawn, dynamicImport });
   initCtx.file = mod.id; initCtx.line = comp.line; initCtx.losses = losses;
   const initPropsBind = propsPattern
     ? emitPatternBind(propsPattern, "props.clone()", initCtx) : "";
@@ -1033,7 +1054,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       isEffect: boolean): string => {
     const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
-      asyncSpawn,
+      asyncSpawn, dynamicImport,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
@@ -1141,7 +1162,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (round === 0) localMethods = [...localFns].map(([name, fnExpr]) => {
     const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
-      asyncSpawn,
+      asyncSpawn, dynamicImport,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });

@@ -207,6 +207,23 @@ fn to_el_inh<S: Dispatch + 'static>(
     path: &mut Vec<usize>,
 ) -> El {
     let s = &n.style;
+    // Transparent wrappers (fragment / display:contents with no
+    // box style of their own) generate no box in CSS: the child
+    // takes their place in layout, or percent/flex chains through
+    // provider fragments collapse to content size.
+    let transparent = (n.kind == Kind::Fragment
+        || s.display.as_deref() == Some("contents"))
+        && s.background.is_none() && s.width.is_none()
+        && s.height.is_none() && s.padding.is_none()
+        && s.margin.is_none() && s.gap.is_none()
+        && s.flex_grow.is_none() && s.border_width.is_none();
+    if transparent && n.children.len() == 1 {
+        path.push(0);
+        let e = to_el_inh::<S>(&n.children[0], parent, is_root,
+            hover_bgs, path);
+        path.pop();
+        return e;
+    }
     let inh = parent.child(n);
     let container = matches!(
         n.kind,
@@ -280,6 +297,10 @@ fn to_el_inh<S: Dispatch + 'static>(
             e = e.border(bw, s.border_color.or(s.color).map(rcolor).unwrap_or(RColor::WHITE));
         }
     }
+    if is_root {
+        // The surface root fills the viewport (html/body/#root).
+        e = e.w_full().h_full();
+    }
     match s.width {
         Some(Length::Px(px)) => e = e.w(px),
         Some(Length::Percent(p)) if p >= 100.0 => e = e.w_full(),
@@ -290,8 +311,13 @@ fn to_el_inh<S: Dispatch + 'static>(
         Some(Length::Percent(p)) if p >= 100.0 => e = e.h_full(),
         _ => {}
     }
-    if let Some(Length::Px(px)) = s.min_height {
-        e = e.min_h(px);
+    match s.min_height {
+        Some(Length::Px(px)) => e = e.min_h(px),
+        Some(Length::Percent(p)) if p >= 100.0 => e = e.h_full(),
+        _ => {}
+    }
+    if let Some(Length::Percent(p)) = s.min_width {
+        if p >= 100.0 { e = e.w_full(); }
     }
     if let Some(Length::Px(px)) = s.min_width {
         e = e.min_w(px);
@@ -366,10 +392,21 @@ fn to_el_inh<S: Dispatch + 'static>(
             });
         });
     }
+    // Single-cell grid (grid-template-areas stack): every child
+    // occupies the same cell, overlaying in order — as a flex col
+    // they stack vertically and overflow the viewport.
+    let grid_stack = s.display.as_deref() == Some("grid")
+        && s.grid_template_columns.as_deref()
+            .map(|t| !t.contains("repeat(")
+                && t.split_whitespace().count() <= 2)
+            .unwrap_or(false);
     for (i, c) in n.children.iter().enumerate() {
         path.push(i);
-        e = e.child(to_el_inh::<S>(c, &inh, false, hover_bgs, path));
+        let child = to_el_inh::<S>(c, &inh, false, hover_bgs, path);
         path.pop();
+        e = e.child(if grid_stack {
+            child.absolute(0.0, 0.0).w_full().h_full()
+        } else { child });
     }
     e
 }

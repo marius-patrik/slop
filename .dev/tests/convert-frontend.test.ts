@@ -61,6 +61,18 @@ describe("convert frontend", () => {
         .toContain(t as any);
   });
 
+  test("overload signatures are type-only, implementation binds once", () => {
+    const { module } = convertSource("x.ts",
+      "export function f(): number;\nexport function f(x: string): number;\n" +
+      "export function f(x?: string) { return 1; }\n");
+    const decls = module.body.filter((s: any) =>
+      (s.k === "fnDecl" && s.name === "f") ||
+      (s.k === "var" && s.decls?.some((d: any) => d.pattern?.name === "f")));
+    expect(decls).toHaveLength(1);
+    expect(module.losses.some((l) =>
+      l.construct === "convert/ambient-declare")).toBe(false);
+  });
+
   test("convertProject over a temp tree with watchdog pool", async () => {
     const dir = `${import.meta.dir}/../examples/tsx-rune`;
     const bundle = await convertProject(dir, { collect: true, trackedOnly: false });

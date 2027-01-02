@@ -219,7 +219,7 @@ export async function convertFunctions(
         catch { return [f, 0] as const; }
       })) : undefined;
   const split = opts.splitCrates
-    ? planSplitCrates(emitFiles, infos, emitSet, opts.maxModulesPerCrate,
+    ? planSplitCrates(emitFiles, infos, emitSet, resolver, opts.maxModulesPerCrate,
         weights, opts.maxSourceBytesPerCrate)
     : null;
   const rustPath = (target: string, fromFile: string): string => {
@@ -382,6 +382,28 @@ export async function convertFunctions(
       }
       if (stars.length) env.starReexports = stars;
     }
+    env.dynamicImport = (spec: string): string | null => {
+      const target = resolver(spec, file);
+      if (!target.resolved || !emitSet.has(target.resolved)) return null;
+      const pairs: string[] = [];
+      for (const name of infos.get(target.resolved)?.exports.keys() ?? []) {
+        if (name.startsWith("*:")) continue;
+        const r = resolveExport(target.resolved, name);
+        if (!r || r.host || !emitSet.has(r.moduleId)) continue;
+        // Type-only exports are erased: no Rust item at origin.
+        const origin = infos.get(r.moduleId);
+        if (origin && !origin.declKinds.has(r.local)
+            && origin.typeNames.has(r.local)) continue;
+        const member = sanitizeIdent(r.local === "default" ? "__default" : r.local);
+        const path = rustPath(r.moduleId, file);
+        const val = r.kind === "fn" || r.kind === "class"
+          ? `Value::func(|__a: &[Value]| ${path}::${member}(__a))`
+          : r.kind === "mutex" ? `rt::__rt_mutex_get(&${path}::${member})`
+          : `(*${path}::${member}).clone()`;
+        pairs.push(`(${JSON.stringify(name)}.to_string(), ${val})`);
+      }
+      return `Value::promise(Value::object(vec![${pairs.join(", ")}]))`;
+    };
     const { code, typed, interfaces, init } = emitModule(env, mod, info);
     if (init) hasInit.add(file);
     typedWrappers += typed; interfacesEmitted += interfaces;
@@ -476,7 +498,10 @@ export async function convertFunctions(
         return `pub fn ${id}(args: &[Value]) -> Value { ` +
           `${rt}::host_call(${rustStr(source)}, ` +
           `${rustStr(sym)}, args) }`;
-      return `pub fn ${id}(_args: &[Value]) -> Value { panic!("host binding not provided: ${source} :: ${sym}") }`;
+      // Unprovided: named loss at conversion, HOST_LOG at runtime,
+      // Undefined value — never a panic that kills the whole app.
+      return `pub fn ${id}(args: &[Value]) -> Value { ` +
+        `${rt}::host_call(${rustStr(source)}, ${rustStr(sym)}, args) }`;
     }).join("\n");
     writeFileSync(join(hostDir, modName + ".rs"),
       `// @generated host bindings for '${source}' — provided symbols call\n` +
@@ -930,7 +955,9 @@ type SplitPlan = {
 
 /** Module-level edges (imports + re-exports) between emitted files. */
 function moduleEdges(emitFiles: string[], infos: Map<string, ModuleInfo>,
-    emitSet: Set<string>): Map<string, string[]> {
+    emitSet: Set<string>,
+    resolver: (spec: string, from: string) =>
+      { resolved: string | null }): Map<string, string[]> {
   const edges = new Map<string, string[]>();
   for (const f of emitFiles) {
     const info = infos.get(f);
@@ -941,6 +968,12 @@ function moduleEdges(emitFiles: string[], infos: Map<string, ModuleInfo>,
     for (const e of info?.exports.values() ?? [])
       if (e.fromResolved && emitSet.has(e.fromResolved) &&
           e.fromResolved !== f) tos.add(e.fromResolved);
+    // Literal dynamic imports emit direct cross-crate paths, so they
+    // are crate-graph edges exactly like static imports.
+    for (const spec of info?.dynamicImports ?? []) {
+      const t = resolver(spec, f).resolved;
+      if (t && emitSet.has(t) && t !== f) tos.add(t);
+    }
     edges.set(f, [...tos].sort());
   }
   return edges;
@@ -1034,6 +1067,8 @@ export function partitionModules(files: string[],
  *  package groups cycle, modules (almost) don't. */
 function planSplitCrates(emitFiles: string[],
     infos: Map<string, ModuleInfo>, emitSet: Set<string>,
+    resolver: (spec: string, from: string) =>
+      { resolved: string | null },
     maxModules?: number, weights?: Map<string, number>,
     maxBytes?: number): SplitPlan {
   const groups = new Map<string, string[]>();
@@ -1056,6 +1091,8 @@ function planSplitCrates(emitFiles: string[],
     const g = groupOf(f);
     for (const imp of info.imports) addEdge(g, imp.resolved);
     for (const e of info.exports.values()) addEdge(g, e.fromResolved);
+    for (const spec of info.dynamicImports)
+      addEdge(g, resolver(spec, f).resolved);
   }
   // Tarjan SCC over groups.
   const index = new Map<string, number>(), low = new Map<string, number>();
@@ -1093,7 +1130,7 @@ function planSplitCrates(emitFiles: string[],
   // intervals, so a bin's deps are earlier bins + acyclic group crates
   // (a dep back into a partitioned crate from a group crate would have
   // merged their groups into one SCC above).
-  const mEdges = moduleEdges(emitFiles, infos, emitSet);
+  const mEdges = moduleEdges(emitFiles, infos, emitSet, resolver);
   if (maxModules && maxModules > 0) {
     const next: SplitCrate[] = [];
     for (const c of crates) {
