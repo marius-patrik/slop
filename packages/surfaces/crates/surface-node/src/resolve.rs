@@ -695,8 +695,28 @@ fn eval_css_length_inner(v: &str, env: &SurfaceEnv, font_px: f32)
     -> Option<CssVal> {
     let v = v.trim().trim_end_matches("!important").trim();
     for fname in ["calc", "min", "max", "clamp", "round"] {
-        if let Some(rest) = v.strip_prefix(fname)
+        // Only when the call spans the whole string: "max(a) + max(b)"
+        // is arithmetic over two calls, not one max() (titlebar
+        // height chain lost its second term to this).
+        let whole_call = v.strip_prefix(fname)
             .and_then(|r| r.strip_prefix('('))
+            .filter(|r| {
+                let mut depth = 1i32;
+                for (i, c) in r.char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return i == r.len() - 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            });
+        if let Some(rest) = whole_call
             .and_then(|r| r.strip_suffix(')')) {
             if fname == "calc" {
                 return eval_css_length(rest, env, font_px);
@@ -2363,5 +2383,11 @@ mod tests {
             "max(var(--min-target-size), round(1.75rem, 1px))",
             &env, 14.0).unwrap();
         assert_eq!(v.px, 28.0);
+        // Full titlebar chain after var substitution.
+        let v = eval_css_length(
+            "calc(max(var(--min-target-size), \
+             round(1.75rem, 1px)) + max(round(calc(4px * 1), 2px), 4px))",
+            &env, 14.0).unwrap();
+        assert_eq!(v.px, 32.0);
     }
 }

@@ -15507,17 +15507,40 @@ fn base_ui_call(source: &str, rest: &str, args: &[Value]) -> Value {
             out
         }
         "useRender" => {
-            // useRender({render, props, state}) -> element value.
+            // useRender({defaultTagName, render, props, state}):
+            // render element gets props merged in (className concat,
+            // render's own props win otherwise); no render -> element
+            // of defaultTagName. Returning the render element bare
+            // dropped className/children (sidebar menu buttons).
             let opts = harg(args, 0);
             let render = opts.get("render");
             let props = opts.get("props");
+            let merged = base_ui_call(source, "mergeProps",
+                &[props.clone()]);
+            if let Value::Object(state) = opts.get("state") {
+                for (k, v) in state.lock().unwrap().iter() {
+                    if matches!(v, Value::Str(_) | Value::Bool(_)
+                        | Value::Num(_))
+                    {
+                        merged.set(&format!("data-{k}"), v.clone());
+                    }
+                }
+            }
             if render.is_callable() {
-                render.call(&[props])
-            } else if matches!(render, Value::Object(_)) {
-                render
+                render.call(&[merged])
+            } else if matches!(render, Value::Object(_))
+                && render.get("__element").truthy()
+            {
+                let own = render.get("props");
+                let final_props = base_ui_call(source, "mergeProps",
+                    &[merged, own]);
+                react_element(render.get("type"), final_props, vec![])
             } else {
-                react_element(Value::str("div"), props.clone(),
-                    vec![props.get("children")])
+                let tag = opts.get("defaultTagName");
+                let tag = if tag.is_nullish() {
+                    Value::str("div")
+                } else { tag };
+                react_element(tag, merged, vec![])
             }
         }
         _ => {
