@@ -258,7 +258,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
         // Partition components into topo-ordered bin crates (module
         // SCCs atomic) like wf1: one 212MB crate OOMs rustc.
         maxModulesPerCrate: 400,
-        maxSourceBytesPerCrate: 4_000_000,
+        maxSourceBytesPerCrate: 2_500_000,
       });
       wfLosses.push(...normalizeLosses(wf2.losses));
       // make generated crates standalone: point at copied surfaces crate

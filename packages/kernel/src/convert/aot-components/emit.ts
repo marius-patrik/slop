@@ -12,7 +12,7 @@ export function writeIfChanged(path: string, content: string): void {
   if (existsSync(path) && readFileSync(path, "utf8") === content) return;
   writeFileSync(path, content);
 }
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import type { ComponentIndex, Loss, Module } from "../ir";
 import {
   emitComponent, findComponentFn, moduleFile, modulePath,
@@ -30,7 +30,7 @@ import type { CssClassTable, CssSelectorRule } from "../frontend/lower";
 import { THEME_DARK } from "./theme";
 import { resolveSpecifierToModule } from "../frontend/resolve";
 import { HOST_BINDINGS } from "../host";
-import { isEmitFile, moduleRustPath } from "../aot/functions";
+import { isEmitFile, moduleRustPath, partitionModules } from "../aot/functions";
 
 export type EmitCrateOptions = {
   outDir: string;
@@ -52,6 +52,11 @@ export type EmitCrateOptions = {
   extraDeps?: Record<string, string>; // name -> toml value
   /** real Workflow 1 functions crate to depend on (name as in its Cargo.toml) */
   wf1?: { crateName: string; path: string };
+  /** partition components into topo-ordered bin crates (module SCCs
+   *  atomic, like wf1) when over either cap: one giant crate OOMs
+   *  rustc. Root crate stays a facade at the same paths. */
+  maxModulesPerCrate?: number;
+  maxSourceBytesPerCrate?: number;
 };
 
 export type EmitCrateResult = {
@@ -61,6 +66,10 @@ export type EmitCrateResult = {
   files: string[];
   /** entries in the runtime class table emitted as data */
   classTableSize: number;
+  /** bin crate names when partitioned (topo order, deps first) */
+  bins?: string[];
+  /** shared runtime crate name when partitioned */
+  rtCrate?: string;
 };
 
 /** Runtime class table as data: every class-shaped token in the corpus
@@ -369,6 +378,80 @@ export function emitComponents(modules: Module[],
   return out;
 }
 
+/** Child-instance state runtime, shared verbatim by the single crate
+ *  and the partitioned wf2-rt crate (one definition). */
+const CHILD_STATE_RS = `
+/// Child component instance state keyed by tree path, recursive so
+/// grandchildren persist across parent re-renders too. The dirty
+/// flag and instance id ride along so a setState from a resumed
+/// async body still marks the recreated child dirty and its
+/// in-flight async work stays owned by the same instance.
+pub type ChildEntry = (std::sync::Arc<std::sync::Mutex<Vec<support::Value>>>,
+    ChildStates, std::sync::Arc<std::sync::atomic::AtomicBool>, u64);
+#[derive(Clone, Default)]
+pub struct ChildStates(pub std::sync::Arc<std::sync::Mutex<
+    std::collections::HashMap<String, ChildEntry>>>);
+
+pub type ChildOrdinals = std::sync::Arc<std::sync::Mutex<
+    std::collections::HashMap<String, usize>>>;
+
+pub type ChildContext = Vec<(u64, ChildStates, ChildOrdinals)>;
+thread_local! {
+    static CHILD_STACK: std::cell::RefCell<ChildContext> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Global, not thread-local: async bodies create components on
+/// their own threads and instance ids must stay unique.
+static NEXT_INSTANCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+pub fn next_instance_id() -> u64 {
+    NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) }
+/// Snapshot/restore the child-context stack across an async
+/// suspension: the spawned body thread starts with an empty
+/// thread-local stack, so child components created after an
+/// await would lose their tree-path state identity without it.
+pub fn child_context_snapshot() -> ChildContext {
+    CHILD_STACK.with(|s| s.borrow().clone()) }
+pub fn restore_child_context(ctx: ChildContext) {
+    CHILD_STACK.with(|s| *s.borrow_mut() = ctx); }
+pub fn push_child_context(id: u64, states: ChildStates,
+    ordinals: ChildOrdinals) {
+    CHILD_STACK.with(|s| s.borrow_mut().push((id, states, ordinals))); }
+pub fn pop_child_context() {
+    CHILD_STACK.with(|s| { s.borrow_mut().pop(); }); }
+/// Key = tree path within the rendering parent instance: explicit key
+/// prop, else render ordinal per component id. No parent self is
+/// captured, so child instantiation inside closures compiles.
+pub fn child_entry(child_id: &str, key: Option<String>)
+    -> (String, Option<ChildEntry>) {
+    if std::env::var_os("SLOP_TRACE_RENDER").is_some() { eprintln!("entry {child_id}"); }
+    CHILD_STACK.with(|s| {
+        let stack = s.borrow();
+        match stack.last() {
+            Some((_, states, ordinals)) => {
+                let k = match key {
+                    Some(k) => format!("{0}#key:{1}", child_id, k),
+                    None => { let mut o = ordinals.lock().unwrap();
+                        let n = o.entry(child_id.to_string()).or_insert(0);
+                        let k = format!("{0}#{1}", child_id, n); *n += 1; k }
+                };
+                let existing = states.0.lock().unwrap().get(&k).cloned();
+                (k, existing)
+            }
+            None => (format!("{0}#detached", child_id), None),
+        }
+    })
+}
+pub fn store_child_entry(key: String, entry: ChildEntry) {
+    if std::env::var_os("SLOP_TRACE_RENDER").is_some() { eprintln!("store {key}"); }
+    CHILD_STACK.with(|s| {
+        if let Some((_, states, _)) = s.borrow().last() {
+            states.0.lock().unwrap().insert(key, entry);
+        }
+    });
+}
+`;
+
 export function emitCrate(modules: Module[], components: ComponentIndex[],
     opts: EmitCrateOptions): EmitCrateResult {
   const emitted = emitComponents(modules, components,
@@ -401,6 +484,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   const written: string[] = [];
   const src = join(opts.outDir, "src");
   rmSync(src, { recursive: true, force: true }); // no stale modules
+  rmSync(join(opts.outDir, "crates"), { recursive: true, force: true });
   mkdirSync(src, { recursive: true });
 
   // components grouped by module file (multiple components per file merge)
@@ -412,9 +496,8 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   }
   const header = "#[allow(unused_imports)]\nuse crate::support::*;\n" +
     "use std::sync::{Arc, Mutex};\n\n";
-  writeModTree(join(src, "components"),
-    new Map([...compFiles].map(([k, v]) => [k, header + v.join("\n")])),
-    written);
+  const compContent = new Map([...compFiles].map(([k, v]) =>
+    [k, header + v.join("\n")]));
 
   // wf1 stubs grouped by module
   const wf1Files = new Map<string, string[]>();
@@ -427,9 +510,8 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
       `(args: &[Value]) -> Value { let _ = args; ` +
       `host(${rustStr("wf1:" + r.module + "#" + r.name)}).call(args) }`);
   }
-  writeModTree(join(src, "wf1_stubs"),
-    new Map([...wf1Files].map(([k, v]) => [k, v.join("\n") + "\n"])),
-    written);
+  const stubContent = new Map([...wf1Files].map(([k, v]) =>
+    [k, v.join("\n") + "\n"]));
 
   // One Value identity: with a real wf1 crate, support re-exports the
   // canonical Value from it; standalone, the same source is emitted here.
@@ -437,11 +519,10 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     cssVars: opts.cssVars, cssClasses: opts.cssClasses,
     cssSelectorRules: opts.cssSelectorRules,
     remBasePx: opts.remBasePx });
-  writeIfChanged(join(src, "support.rs"), (opts.wf1
+  const supportCode = (opts.wf1
     ? `// @generated: one canonical Value, re-exported from Workflow 1.\n` +
       `pub use ${opts.wf1.crateName.replace(/-/g, "_")}::__slop::rt::*;\n`
-    : supportRs()) + classTable.code);
-  written.push(join(src, "support.rs"));
+    : supportRs()) + classTable.code;
   // Icon path data (lucide + hugeicons) for the icons actually imported
   // by the emitted modules, extracted read-only from the source app.
   const iconSymbols = new Map<string, Set<string>>();
@@ -468,102 +549,209 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     losses.push({ tier: "T1", construct: "wf2/icon-paths", file: "",
       line: 1, message: `icon ${sym} path data not found in source ` +
         `app node_modules; Icon node carries the name only` });
-  writeIfChanged(join(src, "icons.rs"), iconTableRs(icons));
-  written.push(join(src, "icons.rs"));
-  writeIfChanged(join(src, "lib.rs"),
-    "pub mod support;\npub mod icons;\npub mod components;\n" +
+  const iconsCode = iconTableRs(icons);
+  const extraDeps = Object.entries(opts.extraDeps ?? {})
+    .map(([k, v]) => `${k} = ${v}`);
+  const manifest = (name: string, deps: string[], workspace = "") =>
+    `[package]\nname = ${rustStr(name)}\n` +
+    `version = "0.1.0"\nedition = "2021"\n\n[dependencies]\n` +
+    deps.join("\n") + "\n" + workspace;
+  const write = (path: string, content: string) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeIfChanged(path, content);
+    written.push(path);
+  };
+
+  // Partitioning: component files are the units, cross-component
+  // references (crate::components::<module path>::<Struct>) are the
+  // edges. Module SCCs stay atomic (partitionModules, shared with
+  // wf1), bins are topo-ordered so bin deps only point backwards.
+  const totalBytes = [...compContent.values()]
+    .reduce((n, c) => n + c.length, 0);
+  const partitioned = (opts.maxModulesPerCrate
+      && compContent.size > opts.maxModulesPerCrate)
+    || (opts.maxSourceBytesPerCrate
+      && totalBytes > opts.maxSourceBytesPerCrate);
+  if (!partitioned) {
+    writeModTree(join(src, "components"), compContent, written);
+    writeModTree(join(src, "wf1_stubs"), stubContent, written);
+    write(join(src, "support.rs"), supportCode);
+    write(join(src, "icons.rs"), iconsCode);
+    write(join(src, "lib.rs"),
+      "pub mod support;\npub mod icons;\npub mod components;\n" +
+      (wf1Stubs.length ? "pub mod wf1_stubs;\n" : "") +
+      (opts.wf1
+        ? `pub use ${opts.wf1.crateName.replace(/-/g, "_")} as wf1;\n` : "") +
+      CHILD_STATE_RS);
+    if (opts.mainRs) write(join(src, "main.rs"), opts.mainRs);
+    write(join(opts.outDir, "Cargo.toml"),
+      manifest(opts.crateName ?? "wf2-components", [
+        `surface-node = { path = ${rustStr(opts.surfaceNodePath)} }`,
+        `serde_json = "1"`,
+        `regex = "1"`,
+        ...(opts.wf1
+          ? [`${opts.wf1.crateName} = { path = ${rustStr(opts.wf1.path)} }`]
+          : []),
+        ...extraDeps,
+      ], "\n[profile.dev]\ndebug = 0\ncodegen-units = 16\n\n[workspace]\n"));
+    return { components: emitted, losses, wf1Stubs, files: written,
+      classTableSize: classTable.size };
+  }
+
+  const pathOf = (rel: string) =>
+    rel.replace(/\.rs$/, "").split("/").join("::");
+  const relOfPath = new Map([...compContent.keys()]
+    .map((rel) => [pathOf(rel), rel]));
+  // Longest known module-path prefix of a crate::components:: ref.
+  const refTarget = (segs: string[]): string | null => {
+    for (let n = segs.length; n > 0; n--) {
+      const rel = relOfPath.get(segs.slice(0, n).join("::"));
+      if (rel) return rel;
+    }
+    return null;
+  };
+  const REF_RE = /crate::components::([a-z0-9_]+(?:::[a-z0-9_]+)+)::/g;
+  const edges = new Map<string, string[]>();
+  for (const [rel, code] of compContent) {
+    const tos = new Set<string>();
+    for (const m of code.matchAll(REF_RE)) {
+      const t = refTarget(m[1]!.split("::"));
+      if (t && t !== rel) tos.add(t);
+    }
+    edges.set(rel, [...tos].sort());
+  }
+  const weights = new Map([...compContent]
+    .map(([rel, code]) => [rel, code.length]));
+  const binFiles = partitionModules([...compContent.keys()], edges,
+    opts.maxModulesPerCrate ?? Number.MAX_SAFE_INTEGER,
+    weights, opts.maxSourceBytesPerCrate);
+  const width = String(binFiles.length - 1).length;
+  const binNames = binFiles.map((_, i) =>
+    `wf2-bin-${String(i).padStart(width, "0")}`);
+  const binOf = new Map<string, number>();
+  binFiles.forEach((files, i) => files.forEach((f) => binOf.set(f, i)));
+  const binDeps = binFiles.map((files, i) => {
+    const deps = new Set<number>();
+    for (const f of files) for (const t of edges.get(f) ?? []) {
+      const j = binOf.get(t)!;
+      if (j !== i) deps.add(j);
+    }
+    return [...deps].sort((a, b) => a - b);
+  });
+  // Cross-bin refs name the owning bin crate; own-bin refs keep the
+  // crate::components:: path, and crate::support/icons/wf1/wf1_stubs/
+  // child-state resolve through each bin's wf2-rt re-exports, so
+  // emitted component code is otherwise unchanged.
+  const rewrite = (code: string, own: number) =>
+    code.replace(REF_RE, (whole, path: string) => {
+      const t = refTarget(path.split("::"));
+      if (!t) return whole;
+      const j = binOf.get(t)!;
+      return j === own ? whole
+        : `::${binNames[j]!.replace(/-/g, "_")}::components::${path}::`;
+    });
+
+  // wf2-rt: the one support/icons/stubs/child-state definition.
+  const rtDir = join(opts.outDir, "crates", "wf2-rt");
+  writeModTree(join(rtDir, "src", "wf1_stubs"), stubContent, written);
+  write(join(rtDir, "src", "support.rs"), supportCode);
+  write(join(rtDir, "src", "icons.rs"), iconsCode);
+  write(join(rtDir, "src", "lib.rs"),
+    "#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n" +
+    "pub mod support;\npub mod icons;\n" +
     (wf1Stubs.length ? "pub mod wf1_stubs;\n" : "") +
     (opts.wf1
       ? `pub use ${opts.wf1.crateName.replace(/-/g, "_")} as wf1;\n` : "") +
-    "\n" +
-    "/// Child component instance state keyed by tree path, recursive so\n" +
-    "/// grandchildren persist across parent re-renders too. The dirty\n" +
-    "/// flag and instance id ride along so a setState from a resumed\n" +
-    "/// async body still marks the recreated child dirty and its\n" +
-    "/// in-flight async work stays owned by the same instance.\n" +
-    "pub type ChildEntry = (std::sync::Arc<std::sync::Mutex<Vec<support::Value>>>,\n" +
-    "    ChildStates, std::sync::Arc<std::sync::atomic::AtomicBool>, u64);\n" +
-    "#[derive(Clone, Default)]\n" +
-    "pub struct ChildStates(pub std::sync::Arc<std::sync::Mutex<\n" +
-    "    std::collections::HashMap<String, ChildEntry>>>);\n\n" +
-    "pub type ChildOrdinals = std::sync::Arc<std::sync::Mutex<\n" +
-    "    std::collections::HashMap<String, usize>>>;\n\n" +
-    "pub type ChildContext = Vec<(u64, ChildStates, ChildOrdinals)>;\n" +
-    "thread_local! {\n" +
-    "    static CHILD_STACK: std::cell::RefCell<ChildContext> =\n" +
-    "        const { std::cell::RefCell::new(Vec::new()) };\n" +
-    "}\n" +
-    "/// Global, not thread-local: async bodies create components on\n" +
-    "/// their own threads and instance ids must stay unique.\n" +
-    "static NEXT_INSTANCE: std::sync::atomic::AtomicU64 =\n" +
-    "    std::sync::atomic::AtomicU64::new(1);\n" +
-    "pub fn next_instance_id() -> u64 {\n" +
-    "    NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) }\n" +
-    "/// Snapshot/restore the child-context stack across an async\n" +
-    "/// suspension: the spawned body thread starts with an empty\n" +
-    "/// thread-local stack, so child components created after an\n" +
-    "/// await would lose their tree-path state identity without it.\n" +
-    "pub fn child_context_snapshot() -> ChildContext {\n" +
-    "    CHILD_STACK.with(|s| s.borrow().clone()) }\n" +
-    "pub fn restore_child_context(ctx: ChildContext) {\n" +
-    "    CHILD_STACK.with(|s| *s.borrow_mut() = ctx); }\n" +
-    "pub fn push_child_context(id: u64, states: ChildStates,\n" +
-    "    ordinals: ChildOrdinals) {\n" +
-    "    CHILD_STACK.with(|s| s.borrow_mut().push((id, states, ordinals))); }\n" +
-    "pub fn pop_child_context() {\n" +
-    "    CHILD_STACK.with(|s| { s.borrow_mut().pop(); }); }\n" +
-    "/// Key = tree path within the rendering parent instance: explicit key\n" +
-    "/// prop, else render ordinal per component id. No parent `self` is\n" +
-    "/// captured, so child instantiation inside closures compiles.\n" +
-    "pub fn child_entry(child_id: &str, key: Option<String>)\n" +
-    "    -> (String, Option<ChildEntry>) {\n" +
-    "    if std::env::var_os(\"SLOP_TRACE_RENDER\").is_some() { eprintln!(\"entry {child_id}\"); }\n" +
-    "    CHILD_STACK.with(|s| {\n" +
-    "        let stack = s.borrow();\n" +
-    "        match stack.last() {\n" +
-    "            Some((_, states, ordinals)) => {\n" +
-    "                let k = match key {\n" +
-    "                    Some(k) => format!(\"{0}#key:{1}\", child_id, k),\n" +
-    "                    None => { let mut o = ordinals.lock().unwrap();\n" +
-    "                        let n = o.entry(child_id.to_string()).or_insert(0);\n" +
-    "                        let k = format!(\"{0}#{1}\", child_id, n); *n += 1; k }\n" +
-    "                };\n" +
-    "                let existing = states.0.lock().unwrap().get(&k).cloned();\n" +
-    "                (k, existing)\n" +
-    "            }\n" +
-    "            None => (format!(\"{0}#detached\", child_id), None),\n" +
-    "        }\n" +
-    "    })\n" +
-    "}\n" +
-    "pub fn store_child_entry(key: String, entry: ChildEntry) {\n" +
-    "    if std::env::var_os(\"SLOP_TRACE_RENDER\").is_some() { eprintln!(\"store {key}\"); }\n" +
-    "    CHILD_STACK.with(|s| {\n" +
-    "        if let Some((_, states, _)) = s.borrow().last() {\n" +
-    "            states.0.lock().unwrap().insert(key, entry);\n" +
-    "        }\n" +
-    "    });\n" +
-    "}\n");
-  written.push(join(src, "lib.rs"));
-  if (opts.mainRs) {
-    writeIfChanged(join(src, "main.rs"), opts.mainRs);
-    written.push(join(src, "main.rs"));
-  }
-  const deps = [
+    CHILD_STATE_RS);
+  const wf1Path = opts.wf1
+    ? (opts.wf1.path.startsWith("/") ? opts.wf1.path
+      : relative(rtDir, join(opts.outDir, opts.wf1.path)))
+    : null;
+  write(join(rtDir, "Cargo.toml"), manifest("wf2-rt", [
     `surface-node = { path = ${rustStr(opts.surfaceNodePath)} }`,
     `serde_json = "1"`,
     `regex = "1"`,
     ...(opts.wf1
-      ? [`${opts.wf1.crateName} = { path = ${rustStr(opts.wf1.path)} }`] : []),
-    ...Object.entries(opts.extraDeps ?? {}).map(([k, v]) => `${k} = ${v}`),
-  ];
-  writeIfChanged(join(opts.outDir, "Cargo.toml"),
-    `[package]\nname = ${rustStr(opts.crateName ?? "wf2-components")}\n` +
-    `version = "0.1.0"\nedition = "2021"\n\n[dependencies]\n` +
-    deps.join("\n") +
-    "\n\n[profile.dev]\ndebug = 0\ncodegen-units = 16\n\n[workspace]\n");
-  written.push(join(opts.outDir, "Cargo.toml"));
+      ? [`${opts.wf1.crateName} = { path = ${rustStr(wf1Path!)} }`] : []),
+    ...extraDeps,
+  ]));
+
+  const rtReexports =
+    "pub use wf2_rt::{support, icons" +
+    (wf1Stubs.length ? ", wf1_stubs" : "") +
+    ", ChildEntry, ChildStates, ChildOrdinals, ChildContext" +
+    ", next_instance_id, child_context_snapshot, restore_child_context" +
+    ", push_child_context, pop_child_context, child_entry" +
+    ", store_child_entry};\n" +
+    (opts.wf1 ? "pub use wf2_rt::wf1;\n" : "");
+  binFiles.forEach((files, i) => {
+    const dir = join(opts.outDir, "crates", binNames[i]!);
+    writeModTree(join(dir, "src", "components"),
+      new Map(files.map((rel) =>
+        [rel, rewrite(compContent.get(rel)!, i)])), written);
+    write(join(dir, "src", "lib.rs"),
+      "#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n" +
+      "pub mod components;\n" + rtReexports);
+    write(join(dir, "Cargo.toml"), manifest(binNames[i]!, [
+      `wf2-rt = { path = "../wf2-rt" }`,
+      `serde_json = "1"`,
+      `regex = "1"`,
+      ...binDeps[i]!.map((j) =>
+        `${binNames[j]} = { path = "../${binNames[j]}" }`),
+      ...extraDeps,
+    ]));
+  });
+
+  // Root facade: same paths as the single crate. components tree
+  // merges per-module leaves from their owning bins; a file module
+  // with child modules globs its own items and names children.
+  type Tree = { leaf?: string; children: Map<string, Tree> };
+  const root: Tree = { children: new Map() };
+  for (const rel of [...compContent.keys()].sort()) {
+    const segs = rel.replace(/\.rs$/, "").split("/");
+    let node = root;
+    for (const seg of segs) {
+      if (!node.children.has(seg))
+        node.children.set(seg, { children: new Map() });
+      node = node.children.get(seg)!;
+    }
+    node.leaf = `${binNames[binOf.get(rel)!]!.replace(/-/g, "_")}` +
+      `::components::${segs.join("::")}`;
+  }
+  const renderTree = (node: Tree, depth: number): string => {
+    const pad = "    ".repeat(depth);
+    const lines: string[] = [];
+    for (const [name, child] of [...node.children].sort()) {
+      if (child.leaf && !child.children.size) {
+        lines.push(`${pad}pub use ${child.leaf};`);
+      } else {
+        lines.push(`${pad}pub mod ${name} {`);
+        if (child.leaf)
+          lines.push(`${pad}    pub use ${child.leaf}::*;`);
+        lines.push(renderTree(child, depth + 1));
+        lines.push(`${pad}}`);
+      }
+    }
+    return lines.join("\n");
+  };
+  write(join(src, "lib.rs"),
+    "#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n" +
+    rtReexports +
+    "pub mod components {\n" + renderTree(root, 1) + "\n}\n");
+  if (opts.mainRs) write(join(src, "main.rs"), opts.mainRs);
+  const members = ["wf2-rt", ...binNames];
+  write(join(opts.outDir, "Cargo.toml"),
+    manifest(opts.crateName ?? "wf2-components", [
+      `surface-node = { path = ${rustStr(opts.surfaceNodePath)} }`,
+      `serde_json = "1"`,
+      `regex = "1"`,
+      `wf2-rt = { path = "crates/wf2-rt" }`,
+      ...binNames.map((n) => `${n} = { path = "crates/${n}" }`),
+      ...extraDeps,
+    ], "\n[profile.dev]\ndebug = 0\ncodegen-units = 16\n\n[workspace]\n" +
+      `members = [${members.map((m) => rustStr("crates/" + m)).join(", ")}]\n`));
   return { components: emitted, losses, wf1Stubs, files: written,
-    classTableSize: classTable.size };
+    classTableSize: classTable.size, bins: binNames, rtCrate: "wf2-rt" };
 }
 
 export function lossSummary(losses: Loss[]) {

@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { execSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { convertSource } from "../../packages/kernel/src/convert/frontend/project";
+import { convertProject, convertSource } from "../../packages/kernel/src/convert/frontend/project";
 import { parseCss } from "../../packages/kernel/src/convert/frontend/lower";
 import { emitComponent } from "../../packages/kernel/src/convert/aot-components/component";
 import { emitCrate, lossSummary } from "../../packages/kernel/src/convert/aot-components/emit";
@@ -626,5 +626,63 @@ fn main() {
     expect(run).toContain('"height":"25px"');
     expect(run).toContain("@media (max-width: 900px)");
     expect(run).toContain('"display":"none"');
+  }, 320_000);
+});
+
+describe("wf2 partitioned bins", () => {
+  test("cross-bin refs, rt crate, facade paths compile and render", async () => {
+    const app = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/wf2-partition-app-"));
+    mkdirSync(join(app, "src", "foo"), { recursive: true });
+    writeFileSync(join(app, "tsconfig.json"), "{}");
+    writeFileSync(join(app, "src", "Leaf.tsx"),
+      `export function Leaf() { return <span>leaf</span>; }`);
+    writeFileSync(join(app, "src", "Mid.tsx"), `
+      import { Leaf } from "./Leaf";
+      export function Mid() { return <div>mid<Leaf /></div>; }`);
+    writeFileSync(join(app, "src", "Top.tsx"), `
+      import { Mid } from "./Mid";
+      export function Top() { return <section>top<Mid /></section>; }`);
+    writeFileSync(join(app, "src", "Foo.tsx"),
+      `export function Foo() { return <span>foo</span>; }`);
+    writeFileSync(join(app, "src", "foo", "Bar.tsx"),
+      `export function Bar() { return <span>bar</span>; }`);
+    const bundle = await convertProject(app, { collect: true });
+    const out = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/wf2-partition-out-"));
+    const result = emitCrate(bundle.modules, bundle.components, {
+        outDir: out,
+        crateName: "wf2-partition-proof",
+        surfaceNodePath: join(import.meta.dir, "..", "..",
+          "packages/surfaces/crates/surface-node"),
+        maxModulesPerCrate: 1,
+        mainRs: `
+use wf2_partition_proof::components::src::top::Top;
+use wf2_partition_proof::components::src::foo::Foo;
+use wf2_partition_proof::components::src::foo::bar::Bar;
+use wf2_partition_proof::support::*;
+fn text(node: &Node, out: &mut String) {
+    if let Some(t) = &node.text { out.push_str(t); }
+    for c in &node.children { text(c, out); }
+}
+fn main() {
+    let mut s = String::new();
+    text(&__rt_materialize(Top::new(Value::obj(vec![])).render()), &mut s);
+    text(&Foo::new(Value::obj(vec![])).render(), &mut s);
+    text(&Bar::new(Value::obj(vec![])).render(), &mut s);
+    println!("tree={}", s);
+}
+`,
+      });
+    expect(result.rtCrate).toBe("wf2-rt");
+    expect(result.bins?.length).toBe(5);
+    const run = execSync(
+      `${process.env.HOME}/.cargo/bin/cargo run --offline`, {
+        cwd: out, encoding: "utf8", timeout: 300_000,
+        env: { ...process.env, CARGO_BUILD_JOBS: "2",
+          CARGO_TARGET_DIR: join(homedir(),
+            "workspace/tmp-work/wf2-partition-target") },
+      });
+    expect(run).toContain("tree=topmidleaffoobar");
   }, 320_000);
 });
