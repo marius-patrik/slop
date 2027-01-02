@@ -1887,8 +1887,19 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
       inner.breakLabel = scope.pendingLabel ?? `__loop${loopSeq++}`; inner.loopLabel = inner.breakLabel;
       const bind = bindForLeft(env, inner, s.left, "__item");
-      if (s.await) loss(env, "T1", "aot/for-await", "for-await emitted as plain for-of over resolved values");
       const lbl = `'${sanitizeMod(inner.breakLabel!)}: `;
+      if (s.await) {
+        // Async iterator protocol: obtain iterator once, await each
+        // next() result, bind value until done; the cleanup guard
+        // calls iterator.return() on break/return/throw and is
+        // disarmed on natural exhaustion.
+        return `{ let __it = rt::async_iterator(&(${emitExpr(env, scope, s.right)})); ` +
+          `let mut __guard = rt::iterator_cleanup(&__it); ` +
+          `${lbl}loop { let __res = rt::await_value(rt::iterator_next(&__it)); ` +
+          `if rt::iterator_done(&__res) { __guard.disarm(); break; } ` +
+          `let __item = rt::iterator_value(&__res); ${bind} ` +
+          `${emitStmts(env, inner, s.body)} } }`;
+      }
       return `${lbl}for __item in (${emitExpr(env, scope, s.right)}).iter_values() { ${bind} ${emitStmts(env, inner, s.body)} }`;
     }
     case "forIn": {

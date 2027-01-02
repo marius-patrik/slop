@@ -990,6 +990,15 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       } else if (left && typeof left === "object" && "k" in left) {
         bind = emitPatternBind(left as Pattern, "__item.clone()", inner, false);
       } else bind = "";
+      if (s.k === "forOf" && (s as { await?: boolean }).await) {
+        // Async iterator protocol, same rt helpers as AOT emission.
+        return `{ let __it = __rt_async_iterator(&${emitExpr(s.right, ctx)}); ` +
+          `let mut __guard = __rt_iterator_cleanup(&__it); ` +
+          `'${loopLabel}: loop { let __res = __rt_await(__rt_iterator_next(&__it)); ` +
+          `if __rt_iterator_done(&__res) { __guard.disarm(); break; } ` +
+          `let __item = __rt_iterator_value(&__res); ${bind} ` +
+          `${emitStmts(s.body, inner)} } }`;
+      }
       const iter = s.k === "forOf"
         ? `__rt_method(&${emitExpr(s.right, ctx)}, "slice", &[])`
         : `host("Object").call(&[Value::s("keys"), ${emitExpr(s.right, ctx)}])`;

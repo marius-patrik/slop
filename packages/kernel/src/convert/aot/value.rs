@@ -1980,6 +1980,196 @@ pub fn instanceof_value(v: &Value, ctor: &Value) -> Value {
         }
     }
 }
+/// Async iterator protocol (for-await): obtain an iterator from an
+/// async iterable (Symbol.asyncIterator), an iterator object
+/// (next()), a readable stream (__chunks / getReader), or — as JS
+/// for-await allows — a sync iterable (array/string/Map/Set/typed
+/// array, iterated live by index). Anything else throws TypeError.
+pub fn async_iterator(v: &Value) -> Value {
+    for key in ["__asyncIterator", "@@asyncIterator",
+        "Symbol(Symbol.asyncIterator)"] {
+        let m = v.get(key);
+        if m.is_callable() {
+            let it = m.call(&[]);
+            if it.get("next").is_callable() { return it; }
+            throw_value(error_value("TypeError",
+                "Result of the Symbol.asyncIterator method is not an object"));
+        }
+    }
+    if v.get("next").is_callable() {
+        return v.clone();
+    }
+    // Node readable stream / Bun file stream: consume __chunks.
+    if matches!(v.get("__chunks"), Value::Array(_)) {
+        let src = v.clone();
+        let obj = Value::object(vec![]);
+        let s2 = src.clone();
+        obj.set("next", Value::func(move |_| {
+            match s2.get("__chunks") {
+                Value::Array(chunks) => {
+                    let mut chunks = chunks.lock().unwrap();
+                    if chunks.is_empty() {
+                        Value::object(vec![
+                            ("done".into(), Value::Bool(true)),
+                            ("value".into(), Value::Undefined)])
+                    } else {
+                        let chunk = chunks.remove(0);
+                        Value::object(vec![
+                            ("done".into(), Value::Bool(false)),
+                            ("value".into(), chunk)])
+                    }
+                }
+                _ => Value::object(vec![
+                    ("done".into(), Value::Bool(true)),
+                    ("value".into(), Value::Undefined)]),
+            }
+        }));
+        let s3 = src.clone();
+        obj.set("return", Value::func(move |_| {
+            if let Value::Array(chunks) = s3.get("__chunks") {
+                chunks.lock().unwrap().clear();
+            }
+            let destroy = s3.get("destroy");
+            if destroy.is_callable() { destroy.call(&[]); }
+            Value::object(vec![
+                ("done".into(), Value::Bool(true)),
+                ("value".into(), Value::Undefined)])
+        }));
+        return obj;
+    }
+    // Web ReadableStream: reader.read() promises are the protocol.
+    let get_reader = v.get("getReader");
+    if get_reader.is_callable() {
+        let reader = get_reader.call(&[]);
+        let obj = Value::object(vec![]);
+        let r2 = reader.clone();
+        obj.set("next", Value::func(move |_| {
+            r2.get("read").call(&[])
+        }));
+        let r3 = reader.clone();
+        obj.set("return", Value::func(move |_| {
+            let cancel = r3.get("cancel");
+            if cancel.is_callable() { cancel.call(&[]) }
+            else { Value::object(vec![
+                ("done".into(), Value::Bool(true)),
+                ("value".into(), Value::Undefined)]) }
+        }));
+        return obj;
+    }
+    // Sync iterable fallback, live by index where the source is.
+    let live: Option<Value> = match v {
+        Value::Array(_) => Some(v.clone()),
+        Value::Object(_) => {
+            for key in ["__tagged", "__entries", "__set"] {
+                let items = v.get(key);
+                if matches!(items, Value::Array(_)) {
+                    return sync_iterator(items);
+                }
+            }
+            if !matches!(v.get("__bytes"), Value::Undefined) {
+                Some(Value::array(v.iter_values()))
+            } else { None }
+        }
+        Value::Str(_) => Some(Value::array(v.iter_values())),
+        _ => None,
+    };
+    if let Some(items) = live {
+        return sync_iterator(items);
+    }
+    throw_value(error_value("TypeError",
+        &format!("{} is not async iterable", v.to_string_js())))
+}
+fn sync_iterator(items: Value) -> Value {
+    let index = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let obj = Value::object(vec![]);
+    let idx = index.clone();
+    obj.set("next", Value::func(move |_| {
+        let mut i = idx.lock().unwrap();
+        let values = items.iter_values();
+        if *i >= values.len() {
+            Value::object(vec![
+                ("done".into(), Value::Bool(true)),
+                ("value".into(), Value::Undefined)])
+        } else {
+            let value = values[*i].clone();
+            *i += 1;
+            Value::object(vec![
+                ("done".into(), Value::Bool(false)),
+                ("value".into(), value)])
+        }
+    }));
+    obj.set("return", Value::func(|_| Value::object(vec![
+        ("done".into(), Value::Bool(true)),
+        ("value".into(), Value::Undefined)])));
+    obj
+}
+pub fn iterator_next(it: &Value) -> Value {
+    let next = it.get("next");
+    if !next.is_callable() {
+        throw_value(error_value("TypeError",
+            "iterator.next is not a function"));
+    }
+    next.call(&[])
+}
+pub fn iterator_done(result: &Value) -> bool {
+    if !matches!(result, Value::Object(_) | Value::Array(_)) {
+        throw_value(error_value("TypeError",
+            "Iterator result is not an object"));
+    }
+    result.get("done").truthy()
+}
+pub fn iterator_value(result: &Value) -> Value {
+    result.get("value")
+}
+/// Abrupt-completion cleanup for for-await: JS calls
+/// iterator.return() on break/return/throw, not on natural
+/// exhaustion. A Drop guard covers all three abrupt paths in
+/// emitted Rust (break leaves the block, return leaves the fn,
+/// throw unwinds); natural exhaustion disarms it. Errors from
+/// return() are suppressed here — on the throw path JS suppresses
+/// them too; on break/return they would propagate in JS, which a
+/// Drop cannot do, so cleanup failure is the one inexact corner.
+pub struct IteratorCleanup {
+    it: Value,
+    armed: bool,
+}
+impl IteratorCleanup {
+    pub fn disarm(&mut self) { self.armed = false; }
+}
+impl Drop for IteratorCleanup {
+    fn drop(&mut self) {
+        if !self.armed { return; }
+        let it = self.it.clone();
+        let _ = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(move || {
+                let ret = it.get("return");
+                if ret.is_callable() {
+                    let result = ret.call(&[]);
+                    // Await async cleanup when it returns a promise,
+                    // unless already unwinding (awaiting then could
+                    // re-enter the throw machinery).
+                    if !std::thread::panicking() {
+                        let _ = await_value(result);
+                    }
+                }
+            }));
+        let _ = take_thrown();
+    }
+}
+pub fn iterator_cleanup(it: &Value) -> IteratorCleanup {
+    IteratorCleanup { it: it.clone(), armed: true }
+}
+pub fn __rt_async_iterator(v: &Value) -> Value { async_iterator(v) }
+pub fn __rt_iterator_next(it: &Value) -> Value { iterator_next(it) }
+pub fn __rt_iterator_done(result: &Value) -> bool {
+    iterator_done(result)
+}
+pub fn __rt_iterator_value(result: &Value) -> Value {
+    iterator_value(result)
+}
+pub fn __rt_iterator_cleanup(it: &Value) -> IteratorCleanup {
+    iterator_cleanup(it)
+}
 pub fn in_op(key: &Value, obj: &Value) -> Value {
     let k = key.to_string_js();
     Value::Bool(obj.keys().contains(&k) || !matches!(obj.get(&k), Value::Undefined))

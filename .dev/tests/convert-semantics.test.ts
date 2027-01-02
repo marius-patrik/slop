@@ -344,6 +344,28 @@ export async function asyncChecks(): Promise<string> {
   }
   const chained = await delay(1, "c").then((v) => v + "d");
   out.push(chained);
+  // for-await over an async iterator object (next() -> Promise).
+  let cleaned = "";
+  const makeIter = (items: string[], tag: string) => {
+    let i = 0;
+    return {
+      next: () => Promise.resolve(i < items.length
+        ? { done: false, value: items[i++] }
+        : { done: true, value: undefined }),
+      return: () => { cleaned += tag; return Promise.resolve({ done: true }); },
+    };
+  };
+  for await (const item of makeIter(["p", "q"], "A") as any) {
+    out.push(item);
+  }
+  out.push("clean1=" + cleaned);
+  for await (const item of makeIter(["r", "s", "t"], "B") as any) {
+    out.push(item);
+    break;
+  }
+  out.push("clean2=" + cleaned);
+  // Sync iterable fallback.
+  for await (const item of ["u", "v"]) out.push(item);
   return out.join(";");
 }
 `);
@@ -449,6 +471,7 @@ describe("semantics conversion (differential vs JS)", () => {
     expect(constructs.get("aot/unresolved-name") ?? 0).toBe(0);
     expect(constructs.get("aot/bigint") ?? 0).toBe(0);
     expect(constructs.get("aot/instanceof") ?? 0).toBe(0);
+    expect(constructs.get("aot/for-await") ?? 0).toBe(0);
 
     mkdirSync(join(out, "examples"), { recursive: true });
     writeFileSync(join(out, "examples", "smoke.rs"), `
@@ -476,7 +499,8 @@ fn main() {
     assert_eq!(call(converted_app::src::a::order), "b,a");
     assert_eq!(call(converted_app::src::c::cycle), "c,d");
     let p = converted_app::src::r#async::asyncChecks(&[]);
-    assert_eq!(rt::await_value(p).to_string_js(), "ab;xy;nope;cd");
+    assert_eq!(rt::await_value(p).to_string_js(),
+        "ab;xy;nope;cd;p;q;clean1=;r;clean2=B;u;v");
     println!("semantics smoke ok");
 }
 `);
