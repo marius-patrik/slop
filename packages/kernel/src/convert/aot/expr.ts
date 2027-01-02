@@ -35,6 +35,17 @@ export type EmitHooks = {
   /** Dynamic import() with a literal specifier -> Rust promise
    *  expression, or null to keep the named host-obligation loss. */
   dynamicImport?: (specifier: string, ctx: EmitCtx) => string | null;
+  /** Assign to a name that is not a local (module-level `let` cell
+   *  shared across renders, resolved by the component layer to the
+   *  wf1 mutex static). `apply(cur)` builds the new value from the
+   *  current-value Rust expression (compound ops); the returned
+   *  expression evaluates to the assigned value. Null keeps the
+   *  named wf2/assign-target loss. */
+  assignName?: (name: string, apply: (cur: string) => string,
+    ctx: EmitCtx) => string | null;
+  /** ++/-- on a non-local name (same module cell as assignName). */
+  updateName?: (name: string, delta: string, prefix: boolean,
+    ctx: EmitCtx) => string | null;
 };
 
 export class EmitCtx {
@@ -324,9 +335,27 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
   const lines: string[] = [];
   const tmp = `__d${Math.abs(hash(valueExpr + JSON.stringify(p))) % 100000}`;
   lines.push(`let ${tmp} = ${valueExpr};`);
+  const bindRest = (name: string, restVal: string) => {
+    if (!declare && !ctx.env.has(name) && ctx.hooks.assignName) {
+      const code = ctx.hooks.assignName(name, () => restVal, ctx);
+      if (code) { lines.push(`let _ = ${code};`); return; }
+    }
+    ctx.env.add(name);
+    lines.push(declare
+      ? `let mut ${rustIdent(name)} = ${ctx.cells.has(name) ? `Value::cell(${restVal})` : restVal};`
+      : ctx.cells.has(name)
+        ? `${rustIdent(name)}.set_member("__cell", ${restVal});`
+        : `${rustIdent(name)} = ${restVal};`);
+  };
   const bind = (pat: Pattern, src: string) => {
     switch (pat.k) {
       case "name": {
+        // Destructuring assignment to a non-local (module `let` cell):
+        // `({ last } = next)` writes the shared cell, not a fresh local.
+        if (!declare && !ctx.env.has(pat.name) && ctx.hooks.assignName) {
+          const code = ctx.hooks.assignName(pat.name, () => src, ctx);
+          if (code) { lines.push(`let _ = ${code};`); break; }
+        }
         ctx.env.add(pat.name);
         const cell = ctx.cells.has(pat.name);
         lines.push(declare
@@ -349,16 +378,11 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
           }
         }
         if (pat.rest) {
-          ctx.env.add(pat.rest);
           const restVal = `{ let __src = ${src}.clone(); ` +
             `let __excl: Vec<String> = vec![${excluded.join(", ")}]; ` +
             `Value::obj(__src.keys().iter().filter(|__k| !__excl.contains(__k))` +
             `.map(|__k| (__k.as_str(), __src.member(__k))).collect::<Vec<_>>()) }`;
-          lines.push(declare
-            ? `let mut ${rustIdent(pat.rest)} = ${ctx.cells.has(pat.rest) ? `Value::cell(${restVal})` : restVal};`
-            : ctx.cells.has(pat.rest)
-              ? `${rustIdent(pat.rest)}.set_member("__cell", ${restVal});`
-              : `${rustIdent(pat.rest)} = ${restVal};`);
+          bindRest(pat.rest, restVal);
         }
         break;
       }
@@ -369,16 +393,9 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
             `__rt_method(&${src}, "slice", &[Value::Num(${i}.0)])`);
           else bind(item, `${src}.index(&Value::Num(${i}.0))`);
         });
-        if (pat.rest) {
-          ctx.env.add(pat.rest);
-          const restVal =
-            `__rt_method(&${src}, "slice", &[Value::Num(${pat.items.length}.0)])`;
-          lines.push(declare
-            ? `let mut ${rustIdent(pat.rest)} = ${ctx.cells.has(pat.rest) ? `Value::cell(${restVal})` : restVal};`
-            : ctx.cells.has(pat.rest)
-              ? `${rustIdent(pat.rest)}.set_member("__cell", ${restVal});`
-              : `${rustIdent(pat.rest)} = ${restVal};`);
-        }
+        if (pat.rest)
+          bindRest(pat.rest,
+            `__rt_method(&${src}, "slice", &[Value::Num(${pat.items.length}.0)])`);
         break;
       case "default":
         bind(pat.pattern,
@@ -558,11 +575,20 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
           `let __new = Value::Num(__old.to_num() + ${delta}); ` +
           `__o.set_index(&__i, __new.clone()); ${e.prefix ? "__new" : "__old"} }`;
       }
-      ctx.loss("T1", "wf2/update-target", "++/-- on non-local target approximated");
+      if (e.target.k === "name" && ctx.hooks.updateName) {
+        const code = ctx.hooks.updateName(e.target.name, delta,
+          e.prefix, ctx);
+        if (code) return code;
+      }
+      ctx.loss("T1", "wf2/update-target",
+        `++/-- on '${e.target.k === "name" ? e.target.name : e.target.k}' ` +
+        `not emitted (not a local or module cell)`);
       return emitExpr(e.target, ctx);
     }
     case "assign": {
-      const val = emitExpr(e.value, ctx);
+      // Compound ops emit the RHS once, inside apply's binary;
+      // emitting it here too duplicated its losses.
+      const val = e.op === "=" ? emitExpr(e.value, ctx) : "";
       const apply = (cur: string) => e.op === "=" ? val
         : emitExpr({ k: "binary", op: e.op.slice(0, -1),
             left: { k: "name", name: "\0cur" }, right: e.value },
@@ -574,14 +600,32 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
           return `{ let __v = ${apply(`${id}.member("__cell")`)}; ${id}.set_member("__cell", __v.clone()); __v }`;
         return `{ ${id} = ${apply(`${id}.clone()`)}; ${id}.clone() }`;
       }
-      if ("k" in e.target && e.target.k === "member")
-        return `${emitExpr(e.target.object, ctx)}.set_member(${rustStr(e.target.name)}, ${val})`;
-      if ("k" in e.target && e.target.k === "index")
-        return `${emitExpr(e.target.object, ctx)}.set_index(&${emitExpr(e.target.index, ctx)}, ${val})`;
+      if ("k" in e.target && e.target.k === "member") {
+        if (e.op === "=")
+          return `${emitExpr(e.target.object, ctx)}.set_member(${rustStr(e.target.name)}, ${val})`;
+        // Compound: read-modify-write on one object evaluation.
+        return `{ let __o = ${emitExpr(e.target.object, ctx)}; ` +
+          `let __v = ${apply(`__o.member(${rustStr(e.target.name)})`)}; ` +
+          `__o.set_member(${rustStr(e.target.name)}, __v.clone()); __v }`;
+      }
+      if ("k" in e.target && e.target.k === "index") {
+        if (e.op === "=")
+          return `${emitExpr(e.target.object, ctx)}.set_index(&${emitExpr(e.target.index, ctx)}, ${val})`;
+        return `{ let __o = ${emitExpr(e.target.object, ctx)}; ` +
+          `let __i = ${emitExpr(e.target.index, ctx)}; ` +
+          `let __v = ${apply(`__o.index(&__i)`)}; ` +
+          `__o.set_index(&__i, __v.clone()); __v }`;
+      }
       if ("k" in e.target && (e.target.k === "object" || e.target.k === "array"))
         return `{ let __v = ${val}; ${emitPatternBind(e.target as Pattern, "__v.clone()", ctx, false)} __v }`;
-      ctx.loss("T2", "wf2/assign-target", "assignment target not emitted");
-      return val;
+      if ("k" in e.target && e.target.k === "name" && ctx.hooks.assignName) {
+        const code = ctx.hooks.assignName(e.target.name, apply, ctx);
+        if (code) return code;
+      }
+      ctx.loss("T2", "wf2/assign-target",
+        `assignment to '${"k" in e.target && e.target.k === "name" ? e.target.name : "target"}' ` +
+        `not emitted (not a local or module cell)`);
+      return e.op === "=" ? val : emitExpr(e.value, ctx);
     }
     case "cond":
       return `if ${emitExpr(e.cond, ctx)}.truthy() { ${emitExpr(e.then, ctx)} } ` +

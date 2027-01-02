@@ -846,9 +846,11 @@ impl Value {
         }
     }
     /// Insertion into a rendered tree: lazy elements render now,
-    /// under whatever context providers are active.
+    /// under whatever context providers are active. Pending markers
+    /// survive: an enclosing Suspense boundary above this insertion
+    /// still has to see them; only the root materialize strips.
     pub fn to_node(&self) -> Node {
-        __rt_materialize(self.to_node_shallow())
+        __rt_materialize_keep_pending(self.to_node_shallow())
     }
     /// Node without rendering lazy elements (placeholders kept).
     /// JSX children construction uses this so elements created in a
@@ -878,13 +880,23 @@ impl Value {
                 __rt_render_dynamic_component(self, Value::Undefined,
                     "element"),
             // An async component / lazy host result is a Promise in
-            // child position: React suspends (renders the fallback,
-            // here nothing yet) — never the JS stringification
-            // "[object Promise]" as visible text (7 stray texts in
-            // the shell tree). Settled values render their value.
+            // child position: React suspends — never the JS
+            // stringification "[object Promise]" as visible text
+            // (7 stray texts in the shell tree). Settled values
+            // render their value; pending renders an empty fragment
+            // carrying the __pending marker the nearest enclosing
+            // Suspense boundary (__rt_suspense) scans for to render
+            // its fallback instead. Rejected renders empty: there
+            // is no error-boundary propagation in this runtime.
             Value::Promise(p) => match p.peek() {
                 Some(Ok(v)) => v.to_node_shallow(),
-                _ => Node::new(Kind::Fragment),
+                Some(Err(_)) => Node::new(Kind::Fragment),
+                None => {
+                    let mut n = Node::new(Kind::Fragment);
+                    n.attrs.insert("__pending".to_string(),
+                        serde_json::json!(true));
+                    n
+                }
             },
             other => Node::text(other.to_string_js()),
         }
@@ -4245,19 +4257,51 @@ pub fn __rt_lazy_element(name: &str, f: Box<dyn FnOnce() -> Node>) -> Node {
     n
 }
 /// Render every lazy element in a tree (depth-first, in order).
+/// Root materialize: __pending markers are stripped — by then any
+/// Suspense boundary that could have rendered a fallback has run.
 pub fn __rt_materialize(n: Node) -> Node {
-    materialize_in(n, &[])
+    materialize_in(n, &[], true)
 }
-fn materialize_in(mut n: Node, ancestors: &[Node]) -> Node {
+/// Materialize inside the tree (provider children, component
+/// return): pending markers survive for an enclosing Suspense.
+pub fn __rt_materialize_keep_pending(n: Node) -> Node {
+    materialize_in(n, &[], false)
+}
+fn node_has_pending(n: &Node) -> bool {
+    n.attrs.get("__pending").and_then(|v| v.as_bool()).unwrap_or(false)
+        || n.children.iter().any(node_has_pending)
+}
+/// Suspense boundary: children materialize (lazy elements render);
+/// if any descendant is a pending promise/lazy child (the
+/// __pending marker), the fallback node renders instead of the
+/// children — React's boundary semantics for pending children.
+/// What this does not model: suspension thrown from inside a
+/// descendant's render (use()/await-in-render — those sites carry
+/// their own named losses) and rejected children propagating to
+/// an error boundary (none exists in this runtime; a rejected
+/// promise child renders empty).
+pub fn __rt_suspense(children: Vec<Node>, fallback: Node) -> Node {
+    let rendered: Vec<Node> = children.into_iter()
+        .map(__rt_materialize_keep_pending).collect();
+    if rendered.iter().any(node_has_pending) {
+        return fallback;
+    }
+    let mut n = Node::new(Kind::Fragment);
+    n.children = rendered;
+    n
+}
+fn materialize_in(mut n: Node, ancestors: &[Node],
+    strip_pending: bool) -> Node {
     if let Some(id) = n.attrs.get("__lazy").and_then(|v| v.as_u64()) {
         if std::env::var_os("SLOP_TRACE_LAZY").is_some() {
             eprintln!("lazy {}", n.attrs.get("component")
                 .map(|v| v.to_string()).unwrap_or_default());
         }
         if let Some(f) = take_lazy_element(id) {
-            return materialize_in(f(), ancestors);
+            return materialize_in(f(), ancestors, strip_pending);
         }
     }
+    if strip_pending { n.attrs.remove("__pending"); }
     apply_selector_rules(&mut n, ancestors);
     let mut chain: Vec<Node> = ancestors.to_vec();
     // Ancestors only need tag/attrs for selector matching.
@@ -4265,7 +4309,7 @@ fn materialize_in(mut n: Node, ancestors: &[Node]) -> Node {
     self_ref.children = Vec::new();
     chain.push(self_ref);
     n.children = n.children.into_iter()
-        .map(|c| materialize_in(c, &chain)).collect();
+        .map(|c| materialize_in(c, &chain, strip_pending)).collect();
     n
 }
 
@@ -13265,10 +13309,37 @@ fn react_call(rest: &str, args: &[Value]) -> Value {
         },
         "memo" | "forwardRef" => harg(args, 0),
         "lazy" => {
+            // React.lazy: the factory runs once and its promise is
+            // cached; while pending the component suspends (the
+            // pending promise itself is the child value, so the
+            // nearest Suspense renders its fallback); a rejected
+            // factory throws to the nearest error boundary / try.
             let factory = harg(args, 0);
+            let slot: Arc<Mutex<Option<Value>>> =
+                Arc::new(Mutex::new(None));
             Value::func(move |a: &[Value]| {
-                let loaded = factory.call(&[]);
-                let comp = loaded.get("default");
+                // Guard must drop before the factory call / re-lock:
+                // a match-scrutinee temporary would hold it across
+                // the arms and deadlock on the second lock.
+                let cached = { slot.lock().unwrap().clone() };
+                let loaded = match cached {
+                    Some(v) => v,
+                    None => {
+                        let v = factory.call(&[]);
+                        let mut guard = slot.lock().unwrap();
+                        if guard.is_none() { *guard = Some(v.clone()); }
+                        guard.clone().unwrap()
+                    }
+                };
+                let ns = match &loaded {
+                    Value::Promise(p) => match p.peek() {
+                        Some(Ok(v)) => v,
+                        Some(Err(e)) => __rt_throw(e),
+                        None => return loaded.clone(),
+                    },
+                    other => other.clone(),
+                };
+                let comp = ns.get("default");
                 if comp.is_callable() {
                     comp.call(a)
                 } else { Value::Null }

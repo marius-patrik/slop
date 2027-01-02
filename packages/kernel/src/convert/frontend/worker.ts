@@ -4,14 +4,15 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { lowerModule } from "./lower";
-import { makeResolver, type Aliases } from "./resolve";
+import { makeAssetCssReader, makeResolver, type Aliases } from "./resolve";
 
 declare const self: Worker;
 
 let resolver: ReturnType<typeof makeResolver> | null = null;
 let root = "";
 let css: { cssClasses: Record<string, never>;
-  cssVars: Record<string, string> } | undefined;
+  cssVars: Record<string, string>; cssFiles?: string[] } | undefined;
+let assetCss: ReturnType<typeof makeAssetCssReader> | null = null;
 
 self.onmessage = (e: MessageEvent) => {
   const msg = e.data;
@@ -19,6 +20,7 @@ self.onmessage = (e: MessageEvent) => {
     root = msg.root;
     css = msg.css;
     resolver = makeResolver(root, msg.aliases as Aliases);
+    assetCss = makeAssetCssReader(root, msg.aliases as Aliases);
     self.postMessage({ type: "ready" });
     return;
   }
@@ -26,7 +28,7 @@ self.onmessage = (e: MessageEvent) => {
     const { file, collect } = msg;
     try {
       const source = readFileSync(join(root, file), "utf8");
-      const r = lowerModule(file, source, resolver!, css);
+      const r = lowerModule(file, source, resolver!, { ...css, assetCss: assetCss ?? undefined });
       self.postMessage({ type: "done", file,
         module: collect ? r.module : undefined,
         components: r.components, functions: r.functions,

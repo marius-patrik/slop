@@ -186,9 +186,13 @@ if (import.meta.main) { await (async () => {
   // host stubs): transitive import closure over .ts/.tsx, converted
   // as one functions crate the components crate depends on.
   const { convertFunctions } = await import("../aot/functions");
-  const { loadAliases, makeResolver } = await import("../frontend/resolve");
+  const { loadAliases, makeAssetCssReader, makeResolver } =
+    await import("../frontend/resolve");
   const { lowerModule } = await import("../frontend/lower");
-  const resolver = makeResolver(DOCKFLOW, loadAliases(DOCKFLOW));
+  const aliases = loadAliases(DOCKFLOW);
+  const resolver = makeResolver(DOCKFLOW, aliases);
+  const lowerOpts = { ...appCss,
+    assetCss: makeAssetCssReader(DOCKFLOW, aliases) };
   // Data-logic scope only: following every barrel import pulls the
   // whole app (6,000+ files). Store/settings/layout live in
   // client+lib; plugin component/function modules already in the
@@ -209,7 +213,7 @@ if (import.meta.main) { await (async () => {
     let src: string;
     try { src = readFileSync(join(DOCKFLOW, f), "utf8"); }
     catch { continue; }
-    const { module } = lowerModule(f, src, resolver, appCss);
+    const { module } = lowerModule(f, src, resolver, lowerOpts);
     wf1Modules.set(f, module);
     for (const imp of module.imports)
       if (imp.resolved && inScope(imp.resolved) && !wf1Files.has(imp.resolved)) {

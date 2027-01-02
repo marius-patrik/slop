@@ -29,7 +29,7 @@ import { resolveUtilityClass, splitVariants }
 import type { CssClassTable, CssSelectorRule } from "../frontend/lower";
 import { THEME_DARK } from "./theme";
 import { resolveSpecifierToModule } from "../frontend/resolve";
-import { HOST_BINDINGS } from "../host";
+import { HOST_BINDINGS, hostSymbolTier } from "../host";
 import { isEmitFile, moduleRustPath, partitionModules } from "../aot/functions";
 
 export type EmitCrateOptions = {
@@ -84,7 +84,25 @@ export function classTableRs(modules: Module[],
       cssClasses?: CssClassTable; cssSelectorRules?: CssSelectorRule[];
       remBasePx?: number } = {}):
     { code: string; size: number } {
-  const tokens = new Set<string>(Object.keys(opts.cssClasses ?? {}));
+  // Imported stylesheet data (side-effect CSS imports resolved in
+  // lowering, incl. node_modules sheets) merges with the app scan:
+  // one class table, one selector-rule table, deduped by content.
+  const cssClasses: CssClassTable = {};
+  const mergeClasses = (table: CssClassTable) => {
+    for (const [k, v] of Object.entries(table)) {
+      const entry = cssClasses[k] ??= { decls: [], variantDecls: [] };
+      for (const d of v.decls)
+        if (!entry.decls.some((x) => x.property === d.property &&
+            x.value === d.value)) entry.decls.push(d);
+      for (const d of v.variantDecls)
+        if (!entry.variantDecls.some((x) => x.variant === d.variant &&
+            x.property === d.property && x.value === d.value))
+          entry.variantDecls.push(d);
+    }
+  };
+  mergeClasses(opts.cssClasses ?? {});
+  for (const m of modules) if (m.cssClasses) mergeClasses(m.cssClasses);
+  const tokens = new Set<string>(Object.keys(cssClasses));
   // Walk once per object identity: module graphs share subtrees (and may
   // cycle through parent refs); re-walking shared nodes is exponential
   // and OOM-killed whole-app conversion.
@@ -111,8 +129,8 @@ export function classTableRs(modules: Module[],
     const decls = resolveUtilityClass(base);
     if (decls) {
       for (const d of decls) entries.push([prefix, d.property, d.value]);
-    } else if (opts.cssClasses && Object.hasOwn(opts.cssClasses, base)) {
-      const entry = opts.cssClasses[base]!;
+    } else if (Object.hasOwn(cssClasses, base)) {
+      const entry = cssClasses[base]!;
       for (const d of entry.decls)
         entries.push([prefix, d.property, d.value]);
       for (const d of entry.variantDecls)
@@ -131,7 +149,16 @@ export function classTableRs(modules: Module[],
   // compounds with descendant/child combinators and :not(...).
   // State/structural pseudo-classes and pseudo-elements have no
   // node state to match against at materialize time.
-  const selectorRows = (opts.cssSelectorRules ?? [])
+  const selectorRuleSeen = new Set<string>();
+  const allSelectorRules = [...(opts.cssSelectorRules ?? []),
+    ...modules.flatMap((m) => m.cssSelectorRules ?? [])]
+    .filter((r) => {
+      const key = JSON.stringify(r);
+      if (selectorRuleSeen.has(key)) return false;
+      selectorRuleSeen.add(key);
+      return true;
+    });
+  const selectorRows = allSelectorRules
     .filter((r) => !/::|:(hover|focus|active|visited|checked|disabled|enabled|first|last|nth|has|is|where|empty|target)\b|[+~]/.test(r.selector))
     .map((r) =>
     `(${rustStr(r.selector)}, ${rustStr(r.variant ?? "")}, &[${r.decls
@@ -465,8 +492,26 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     if (!r.target) wf1Map.set(`${r.module}#${r.name}`, r);
     else if (r.host && !wf1Map.has(`host#${r.module}#${r.name}`)) {
       wf1Map.set(`host#${r.module}#${r.name}`, r);
-      losses.push({ tier: "T1", construct: "wf2/host-binding", file: r.module,
-        line: 1, message: `${r.name} is import-then-export of host binding ${r.host}` });
+      // Import-then-export of a host binding (i18n/index.ts
+      // `export default i18n` from 'i18next'): the value IS the host
+      // binding, so the canonical registry decides the loss exactly
+      // as for a direct import — provided symbols (i18next.default)
+      // emit none; partial/missing keep one named loss. The host
+      // string is `<source>.<imported>`; the source is the longest
+      // registry key that prefixes it.
+      const source = Object.keys(HOST_BINDINGS)
+        .filter((k) => r.host!.startsWith(k + "."))
+        .sort((a, b) => b.length - a.length)[0];
+      const symbol = source ? r.host!.slice(source.length + 1) : null;
+      const tier = source && symbol
+        ? hostSymbolTier(source, symbol) : null;
+      if (tier !== "provided")
+        losses.push({ tier: "T1", construct: "wf2/host-binding",
+          file: r.module, line: 1,
+          message: tier === "partial"
+            ? `${r.name} is import-then-export of partially provided ` +
+              `host binding ${r.host}: ${HOST_BINDINGS[source!]?.remainder}`
+            : `${r.name} is import-then-export of host binding ${r.host}` });
     }
   }
   const stubSeen = new Set<string>();

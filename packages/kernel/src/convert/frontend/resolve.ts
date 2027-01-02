@@ -87,6 +87,62 @@ export function makeResolver(root: string, aliases: Aliases): ImportResolver {
 
 export type { ModuleImport };
 
+/** Side-effect stylesheet reader: resolves a CSS import specifier to
+ *  the file a bundler would load — relative/alias paths in the app,
+ *  bare specifiers through node_modules walking up from the
+ *  importing file to the conversion root (monorepo hoisting).
+ *  Returns the app-relative path and text, or null when no such
+ *  file exists (the import then keeps its named asset loss).
+ *  Read-only; paths escaping the root are refused. */
+export type AssetCssReader = (source: string, fromFile: string) =>
+  { path: string; text: string } | null;
+
+export function makeAssetCssReader(root: string,
+    aliases: Aliases): AssetCssReader {
+  const aliasEntries = Object.entries(aliases)
+    .sort((a, b) => b[0].length - a[0].length);
+  const read = (rel: string) => {
+    const abs = pathResolve(root, rel);
+    const inside = relative(root, abs);
+    if (inside.startsWith("..")) return null;
+    try {
+      if (!statSync(abs).isFile()) return null;
+      return { path: inside.split("\\").join("/"),
+        text: readFileSync(abs, "utf8") };
+    } catch { return null; }
+  };
+  return (source, fromFile) => {
+    if (source.startsWith(".") || source.startsWith("/"))
+      return read(source.startsWith("/")
+        ? source.slice(1)
+        : relative(root, pathResolve(root, dirname(fromFile), source)));
+    for (const [pattern, targets] of aliasEntries) {
+      const star = pattern.indexOf("*");
+      let rest: string | null = null;
+      if (star === -1) { if (source === pattern) rest = ""; }
+      else if (source.startsWith(pattern.slice(0, star)) &&
+               source.endsWith(pattern.slice(star + 1)))
+        rest = source.slice(star, source.length - (pattern.length - star - 1));
+      if (rest === null) continue;
+      for (const t of targets) {
+        const hit = read(t.replace("*", rest));
+        if (hit) return hit;
+      }
+      return null;
+    }
+    // Bare specifier: node_modules from the importing file's
+    // directory up to the root, like Node/bundler resolution.
+    let dir = dirname(fromFile);
+    for (;;) {
+      const hit = read(join(dir, "node_modules", source));
+      if (hit) return hit;
+      if (dir === "." || dir === "") break;
+      dir = dirname(dir);
+    }
+    return null;
+  };
+}
+
 /** Resolve an import/re-export specifier to a module id using only the
  *  known module set (no filesystem). Used for re-export chains
  *  (`export * from '@dockflow/lib/...'`, barrel files) where the module

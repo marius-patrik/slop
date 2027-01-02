@@ -213,6 +213,11 @@ export type Module = {
   /** classes defined in this module's style strings (parseCss) */
   cssClasses?: Record<string,
     { decls: StyleDecl[]; variantDecls: VariantStyleDecl[] }>;
+  /** selector rules from side-effect stylesheet imports resolved
+   *  outside the app CSS scan (node_modules sheets), as data for
+   *  the runtime selector matcher */
+  cssSelectorRules?: { selector: string; variant: string | null;
+    decls: StyleDecl[] }[];
   /** module-unique const string bindings (className building blocks) */
   constStrings?: Record<string, string>;
 };
