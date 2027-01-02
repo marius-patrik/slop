@@ -112,6 +112,17 @@
       "Dockflow" RepoSelector label still absent (dockflow#0
       occurrence is the profile card), 0-of-5 vertical stack,
       get-set-up rows dy +43, statusbar sr-only/icon boxes.
+      Iter8/geometry4 in progress (2027-01-02): baseline
+      re-measured from geometry3 artifacts 56/57, dx 16.1,
+      dy 18.7, dw 8.2, dh 2.5, pixel exact 25.45%. Clusters:
+      small 43, flow/order 6, responsive/position 4,
+      height 2, flex/width 1. Worst: dockflow#0 identity
+      (titlebar RepoSelector label absent, matched profile
+      card dy 260), omnibar stack (workspace/search/ctrl+k),
+      0-of-5 vertical stack dh 63, get-set-up dy +40..44,
+      statusbar dx 72/dy -17. Two units running (omnibar/
+      titlebar; get-set-up/statusbar), VM jobs=1, no after
+      delta yet — not verified until re-measured.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
