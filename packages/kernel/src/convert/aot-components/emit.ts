@@ -674,7 +674,9 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     write(join(src, "icons.rs"), iconsCode);
     write(join(src, "lib.rs"),
       `pub static COMPONENT_COUNT: usize = ${emitted.length};\n` +
-      "pub mod support;\npub mod icons;\npub mod components;\n" +
+      "pub mod support;\npub mod icons;\n" +
+      // Zero components: no module tree is written, declare inline.
+      (compFiles.size ? "pub mod components;\n" : "pub mod components {}\n") +
       (wf1Stubs.length ? "pub mod wf1_stubs;\n" : "") +
       (opts.wf1
         ? `pub use ${opts.wf1.crateName.replace(/-/g, "_")} as wf1;\n` : "") +
