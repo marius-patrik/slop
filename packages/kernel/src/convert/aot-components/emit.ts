@@ -580,7 +580,11 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     const rel = fileOf.get(c.module) ?? moduleFile(c.module);
     if (!compFiles.has(rel)) compFiles.set(rel, []);
     compFiles.get(rel)!.push(c.code);
+    // Code now lives in compFiles; retaining it on every emitted
+    // record too doubles peak memory at app scale (OOM in wf2).
+    c.code = "";
   }
+  (globalThis as any).Bun?.gc?.(true);
   const header = "#[allow(unused_imports)]\nuse crate::support::*;\n" +
     "use std::sync::{Arc, Mutex};\n\n";
   // Joined per file only at write time: holding every joined copy
