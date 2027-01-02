@@ -5385,6 +5385,191 @@ pub fn __rt_suspense(children: Vec<Node>, fallback: Node) -> Node {
     n.children = rendered;
     n
 }
+/// Style overlay: fields set in `over` win over `base`, nested
+/// maps (extra/variants/inset/edges) merge key by key. Generic
+/// over the serialized Style so a new typed field merges without
+/// a second field list here drifting from surface-node.
+fn merge_style_over(base: &Style, over: &Style) -> Style {
+    fn overlay(base: &mut serde_json::Value, over: serde_json::Value) {
+        match (base, over) {
+            (serde_json::Value::Object(b), serde_json::Value::Object(o)) => {
+                for (k, v) in o {
+                    match b.get_mut(&k) {
+                        Some(existing) => overlay(existing, v),
+                        None => { b.insert(k, v); }
+                    }
+                }
+            }
+            (slot, v) => *slot = v,
+        }
+    }
+    let mut merged = serde_json::to_value(base)
+        .unwrap_or(serde_json::Value::Null);
+    overlay(&mut merged,
+        serde_json::to_value(over).unwrap_or(serde_json::Value::Null));
+    serde_json::from_value(merged).unwrap_or_else(|_| base.clone())
+}
+
+/// Merge a forwarding node's style/attrs/handlers/key onto the
+/// node it materialized to. A lazy element placeholder carries
+/// the className/style/attrs its parent forwarded (styleCode in
+/// component emission, render-prop host attrs); replacing the
+/// placeholder with the rendered root discarded them, so a
+/// forwarded flex/gap/padding never reached layout.
+fn merge_forwarded_over(mut node: Node, over: &Node) -> Node {
+    node.style = merge_style_over(&node.style, &over.style);
+    for (k, v) in &over.attrs {
+        if k != "__lazy" && k != "__pending" {
+            node.attrs.insert(k.clone(), v.clone());
+        }
+    }
+    if over.key.is_some() { node.key = over.key.clone(); }
+    node.handlers.extend(over.handlers.iter().cloned());
+    node
+}
+
+/// Apply host/primitive props onto a render-prop element node
+/// (Base UI mergeProps order: host props first, the element's
+/// own props win; className concatenates through the class
+/// applier, children fill only an element with none).
+fn apply_render_props(node: &mut Node, props: &Value,
+                      children: Vec<Node>) {
+    if let Value::Object(pairs) = props {
+        for (k, v) in pairs.lock().unwrap().clone() {
+            match k.as_str() {
+                "children" => {
+                    if node.children.is_empty() {
+                        node.children = match &v {
+                            Value::Array(a) => a.lock().unwrap().iter()
+                                .map(|c| c.to_node_shallow()).collect(),
+                            Value::Undefined | Value::Null
+                            | Value::Bool(_) => vec![],
+                            other => vec![other.to_node_shallow()],
+                        };
+                    }
+                }
+                "className" | "class" => {
+                    __rt_apply_registered_class(&mut node.style, &v);
+                }
+                "style" | "__style" => {
+                    if let Value::Object(decls) = &v {
+                        for (prop, val) in decls.lock().unwrap().clone() {
+                            node.style.extra.insert(
+                                __rt_property_name(&prop),
+                                val.to_string_js());
+                        }
+                    }
+                }
+                "key" => {
+                    if node.key.is_none() {
+                        node.key = Some(v.to_js_string());
+                    }
+                }
+                // Handlers chain through the emitted Handler list /
+                // dispatch registry, not node attrs; ref/render are
+                // element machinery, never DOM attrs.
+                "ref" | "render" => {}
+                _ if k.starts_with("on") && v.is_callable() => {}
+                _ => {
+                    node.attrs.entry(k).or_insert_with(|| v.to_json());
+                }
+            }
+        }
+    }
+    if node.children.is_empty() && !children.is_empty() {
+        node.children = children;
+    }
+}
+
+/// Base UI `render` prop materialization: the render element
+/// replaces the primitive's default element, receiving the
+/// primitive's props and children. Element, function, single-
+/// child array (children-as-element), lazy Node and runtime
+/// element-object forms all land here; without this the trigger
+/// synthesized an empty box and the real button (its label,
+/// flex row, padding) never entered the tree.
+pub fn __rt_render_prop(render: &Value, children: Vec<Node>,
+                        props: &Value) -> Node {
+    if render.is_callable() {
+        let merged = props.shallow_clone();
+        if matches!(merged.get("children"), Value::Undefined) {
+            merged.set("children", Value::arr(children.into_iter()
+                .map(|c| Value::Node(Box::new(c))).collect()));
+        }
+        return render.call(&[merged]).to_node_shallow();
+    }
+    match render {
+        Value::Array(a) => {
+            let items = a.lock().unwrap().clone();
+            if items.len() == 1 {
+                return __rt_render_prop(&items[0], children, props);
+            }
+            let mut frag = Node::new(Kind::Fragment);
+            frag.children = items.iter()
+                .map(|item| __rt_render_prop(item, vec![],
+                    &Value::obj(vec![])))
+                .collect();
+            frag
+        }
+        Value::Node(n) => {
+            let mut node = (**n).clone();
+            apply_render_props(&mut node, props, children);
+            node
+        }
+        Value::Object(_) if render.get("__element").truthy()
+            || render.get("__jsx").truthy() => {
+            // Element object: host props merge under its own
+            // (className concatenates, own children win), then
+            // materialize through the one element mechanism.
+            let own = if render.get("__jsx").truthy() {
+                render.get("attrs")
+            } else { render.get("props") };
+            let merged = props.shallow_clone();
+            if let Value::Object(pairs) = &own {
+                for (k, v) in pairs.lock().unwrap().clone() {
+                    if (k == "className" || k == "class")
+                        && !matches!(merged.get(&k),
+                            Value::Undefined | Value::Null) {
+                        merged.set(&k, Value::Str(format!("{} {}",
+                            merged.get(&k).to_js_string(),
+                            v.to_js_string())));
+                    } else {
+                        merged.set(&k, v);
+                    }
+                }
+            }
+            if matches!(merged.get("children"), Value::Undefined)
+                && !children.is_empty() {
+                merged.set("children", Value::arr(children.into_iter()
+                    .map(|c| Value::Node(Box::new(c))).collect()));
+            }
+            if render.get("__jsx").truthy() {
+                let el = Value::object(vec![
+                    ("__jsx".into(), Value::Bool(true)),
+                    ("kind".into(), render.get("kind")),
+                    ("attrs".into(), merged),
+                    ("children".into(), render.get("children")),
+                ]);
+                el.to_node_shallow()
+            } else {
+                let el = Value::object(vec![
+                    ("__element".into(), Value::Bool(true)),
+                    ("type".into(), render.get("type")),
+                    ("key".into(), render.get("key")),
+                    ("ref".into(), render.get("ref")),
+                    ("props".into(), merged),
+                ]);
+                el.to_node_shallow()
+            }
+        }
+        _ => {
+            let mut frag = Node::new(Kind::Fragment);
+            frag.children = children;
+            frag
+        }
+    }
+}
+
 fn materialize_in(mut n: Node, ancestors: &[Node],
     strip_pending: bool) -> Node {
     if let Some(id) = n.attrs.get("__lazy").and_then(|v| v.as_u64()) {
@@ -5393,7 +5578,8 @@ fn materialize_in(mut n: Node, ancestors: &[Node],
                 .map(|v| v.to_string()).unwrap_or_default());
         }
         if let Some(f) = take_lazy_element(id) {
-            return materialize_in(f(), ancestors, strip_pending);
+            let rendered = materialize_in(f(), ancestors, strip_pending);
+            return merge_forwarded_over(rendered, &n);
         }
     }
     if strip_pending { n.attrs.remove("__pending"); }
@@ -5681,6 +5867,28 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                         let val = v.get(k);
                         if !matches!(val, Value::Undefined) {
                             n.attrs.insert(k.to_string(), val.to_json());
+                        }
+                    }
+                    // Element objects created before/without path
+                    // data (host icon values, factory specs) resolve
+                    // through the registered icon table by name.
+                    let paths_empty = n.attrs.get("paths")
+                        .and_then(|p| p.as_array())
+                        .map(|a| a.is_empty()).unwrap_or(true);
+                    if paths_empty {
+                        let name = v.get("icon").to_string_js();
+                        let name = if name.is_empty()
+                            || name == "undefined" {
+                            v.get("name").to_string_js()
+                        } else { name };
+                        if let Some((view_box, paths)) =
+                            __rt_icon_lookup(&name) {
+                            n.attrs.insert("viewBox".to_string(),
+                                serde_json::json!(view_box));
+                            if let Ok(p) = serde_json::from_str::<
+                                serde_json::Value>(paths) {
+                                n.attrs.insert("paths".to_string(), p);
+                            }
                         }
                     }
                     return n;
@@ -14302,8 +14510,30 @@ fn trpc_fetch_dispatch(endpoint: &str, req: &Value, router: &Value,
     response
 }
 
+/// The icon path table lives in the components crate; the
+/// canonical Value/host bindings live here. The components crate
+/// registers its lookup at startup (same pattern as the class
+/// applier) so a host icon value carries real path data instead
+/// of an empty paths array the surface renders as placeholder
+/// text sized like a label.
+static ICON_LOOKUP: std::sync::OnceLock<
+    fn(&str) -> Option<(&'static str, &'static str)>> =
+    std::sync::OnceLock::new();
+pub fn __rt_register_icon_lookup(
+    f: fn(&str) -> Option<(&'static str, &'static str)>) {
+    let _ = ICON_LOOKUP.set(f);
+}
+pub fn __rt_icon_lookup(icon: &str)
+    -> Option<(&'static str, &'static str)> {
+    ICON_LOOKUP.get().and_then(|f| f(icon))
+}
+
 fn icon_value(icon: &str, args: &[Value]) -> Value {
-    icon_value_paths(icon, "0 0 24 24", "", args)
+    match __rt_icon_lookup(icon) {
+        Some((view_box, paths)) =>
+            icon_value_paths(icon, view_box, paths, args),
+        None => icon_value_paths(icon, "0 0 24 24", "", args),
+    }
 }
 pub fn icon_value_paths(icon: &str, view_box: &str, paths_json: &str,
     args: &[Value]) -> Value {
@@ -23991,6 +24221,15 @@ fn base_ui_call(source: &str, rest: &str, args: &[Value]) -> Value {
                 let final_props = base_ui_call(source, "mergeProps",
                     &[merged, own]);
                 react_element(render.get("type"), final_props, vec![])
+            } else if matches!(render, Value::Node(_) | Value::Array(_))
+                || (matches!(render, Value::Object(_))
+                    && render.get("__jsx").truthy())
+            {
+                // JSX emission carries elements as Node values, not
+                // __element objects: merging props onto the node is
+                // the same render replacement, not the default tag.
+                Value::Node(Box::new(__rt_render_prop(
+                    &render, vec![], &merged)))
             } else {
                 let tag = opts.get("defaultTagName");
                 let tag = if tag.is_nullish() {

@@ -185,6 +185,41 @@ describe("child component resolution", () => {
     expect(code).not.toContain("Kind::Custom");
   });
 
+  test("base-ui render prop materializes the render element", () => {
+    // PopoverTrigger render={<button/>} with trigger children, and
+    // render={trigger} with none: the render element replaces the
+    // primitive's default element (__rt_render_prop merges host
+    // props + children onto it). Synthesizing the default node
+    // dropped the button and column-stacked its children.
+    const { modules, components } = project({
+      "app/r.tsx": `
+        import { Popover } from "@base-ui/react/popover";
+        import { Tooltip } from "@base-ui/react/tooltip";
+        export function R({ trigger }: any) {
+          return <div>
+            <Popover.Root>
+              <Popover.Trigger data-slot="popover-trigger"
+                render={<button className="flex gap-1" />}>
+                <span>Workspace</span>
+              </Popover.Trigger>
+            </Popover.Root>
+            <Tooltip.Root>
+              <Tooltip.Trigger render={trigger} />
+            </Tooltip.Root>
+          </div>;
+        }`,
+    }, {});
+    const emitted = emitComponents(modules, components);
+    const code = emitted.map((c) => c.code).join("\n");
+    expect(code.match(/__rt_render_prop/g)).toHaveLength(2);
+    // The render element is not also parked in attrs as JSON.
+    expect(code).not.toContain('"render".to_string()');
+    // data-slot is set by the primitive and wins over the
+    // render element's own.
+    expect(code).toContain(
+      '__n.attrs.insert("data-slot".to_string()');
+  });
+
   test("motion/react props emit runtime motion spec, static and dynamic", () => {
     const { modules, components } = project({
       "app/m.tsx": `
