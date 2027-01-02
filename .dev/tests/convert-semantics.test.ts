@@ -378,6 +378,37 @@ export function bigintChecks(): string {
   return out.join(";");
 }
 `);
+  writeFileSync(join(root, "src", "instance.ts"), `
+class Animal { speak(): string { return "..."; } }
+class Dog extends Animal { speak(): string { return "woof"; } }
+class Puppy extends Dog {}
+class Rock {}
+const ns = { Animal, Dog };
+export function instanceChecks(): string {
+  const d = new Dog();
+  const p = new Puppy();
+  const out: string[] = [];
+  out.push(String(d instanceof Dog), String(d instanceof Animal),
+    String(d instanceof Rock), String(p instanceof Animal),
+    String(p instanceof Dog), String(p instanceof Puppy));
+  // Non-name right operand: member access on a namespace object.
+  out.push(String(d instanceof ns.Animal), String(d instanceof ns.Dog),
+    String(new Rock() instanceof ns.Animal));
+  out.push(String(d instanceof Object), String([] instanceof Array),
+    String(new Error("x") instanceof Error),
+    String(new TypeError("x") instanceof Error),
+    String(new Error("x") instanceof TypeError),
+    String((5 as any) instanceof Animal),
+    String(null instanceof Animal));
+  try {
+    const bad = d instanceof (5 as any);
+    out.push("bad:" + bad);
+  } catch (e) {
+    out.push(e instanceof TypeError ? "TypeError" : String(e));
+  }
+  return out.join(";");
+}
+`);
   writeFileSync(join(root, "src", "b.ts"), `
 export const log: string[] = [];
 log.push("b");
@@ -417,6 +448,7 @@ describe("semantics conversion (differential vs JS)", () => {
     expect(constructs.get("aot/module-init") ?? 0).toBe(0);
     expect(constructs.get("aot/unresolved-name") ?? 0).toBe(0);
     expect(constructs.get("aot/bigint") ?? 0).toBe(0);
+    expect(constructs.get("aot/instanceof") ?? 0).toBe(0);
 
     mkdirSync(join(out, "examples"), { recursive: true });
     writeFileSync(join(out, "examples", "smoke.rs"), `
@@ -435,6 +467,8 @@ fn main() {
         "a\\n|b\\t|c#a\\\\n|b\\\\t|c#1,2#3#true;x9y;a\\\\n1b");
     assert_eq!(call(converted_app::src::bigint::bigintChecks),
         "18446744073709551615;10000000000000000;8ba5f07b55ec3da;true;true;true;false;bigint;-3;-1;18446744073709551616;-6;-2;255;42;43;43;42;3735928559;1111011;44;-56;TypeError;RangeError;TypeError;v=9007199254740993;f;42");
+    assert_eq!(call(converted_app::src::instance::instanceChecks),
+        "true;true;false;true;true;true;true;true;false;true;true;true;true;false;false;false;TypeError");
     assert_eq!(call(converted_app::src::capture::captureChecks),
         "2;2;10;0,1,2;6");
     assert_eq!(call(converted_app::src::capture::catchCheck), "boom");

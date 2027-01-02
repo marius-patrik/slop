@@ -1040,11 +1040,10 @@ function emitBinary(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "binary" }
     case ">>>": return `rt::ushr(&(${l()}), &(${r()}))`;
     case "in": return `rt::in_op(&(${l()}), &(${r()}))`;
     case "instanceof":
-      if (e.right.k === "name")
-        return `rt::instanceof_named(&(${l()}), ${rustStr(e.right.name)})`;
-      loss(env, "T1", "aot/instanceof",
-        "instanceof with non-name right operand emitted as false; no prototype chain to test");
-      return `{ let _ = ${l()}; let _ = ${r()}; Value::Bool(false) }`;
+      // Constructor as a value: rt resolves converted classes,
+      // host constructors (Three.Mesh, z.ZodObject) and globals
+      // against the instance prototype chain (__class_chain).
+      return `rt::instanceof_value(&(${l()}), &(${r()}))`;
     default:
       loss(env, "T1", "aot/binary-op", `binary operator '${e.op}' emitted as left operand`);
       return l();
@@ -1385,7 +1384,7 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
     `__this.set(&${keyOf(f, inner)}, ${f.value ? emitExpr(env, inner, f.value) : "Value::Undefined"});`)
     .join("\n");
   const lines: string[] = ["let __this = Value::object(vec![]);"];
-  if (e.name) lines.push(`__this.set("__class", Value::str(${rustStr(e.name)}));`);
+  if (e.name) lines.push(`rt::stamp_class(&__this, ${rustStr(e.name)});`);
   // Methods install before the base merge and before field
   // initializers: base-constructor dispatch and field initializers
   // see derived overrides (JS prototype semantics), and the merge
@@ -1429,7 +1428,11 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
       || containsKind(e.super, new Set(["this", "super"])))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
   const ctorFn = `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
-  if (!statics.length && !e.decorators.length) return ctorFn;
+  if (!statics.length && !e.decorators.length) {
+    return e.name
+      ? `rt::register_class_name(&(${ctorFn}), ${rustStr(e.name)})`
+      : ctorFn;
+  }
   // Statics live on a callable class object: __call is the constructor,
   // static fields/methods/accessors and static blocks run once here
   // with this = the class object. Decorators apply in order, each

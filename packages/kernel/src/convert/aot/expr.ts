@@ -514,9 +514,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         case "||": return `{ let __l = ${l}; if __l.truthy() { __l } else { ${r} } }`;
         case "??": return `{ let __l = ${l}; if __l.is_nullish() { ${r} } else { __l } }`;
         case "instanceof":
-          return e.right.k === "name"
-            ? `__rt_instanceof(&${l}, ${rustStr(e.right.name)})`
-            : "Value::Bool(false)";
+          return `__rt_instanceof_value(&${l}, &${r})`;
         case "in":
           return `Value::Bool(!${r}.member(&${l}.to_js_string()).is_nullish())`;
         case "&": return `__rt_bit_and(&${l}, &${r})`;

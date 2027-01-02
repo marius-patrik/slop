@@ -1657,6 +1657,19 @@ pub fn super_merge(this: &Value, base: Value, snap_key: &str) -> Value {
         if let Value::Object(snap_pairs) = &snapshot {
             *snap_pairs.lock().unwrap() = pairs.clone();
         }
+        // Prototype chain: base class chain appends to the derived
+        // instance's chain so instanceof Base holds for derived.
+        {
+            let base_chain = class_chain(&base);
+            if !base_chain.is_empty() {
+                let mut chain = class_chain(this);
+                for name in base_chain {
+                    if !chain.contains(&name) { chain.push(name); }
+                }
+                this.set("__class_chain", Value::array(
+                    chain.into_iter().map(|n| Value::Str(n)).collect()));
+            }
+        }
         if let Value::Object(this_pairs) = this {
             let mut tp = this_pairs.lock().unwrap();
             match tp.iter_mut().find(|(k, _)| k == snap_key) {
@@ -1754,34 +1767,218 @@ pub fn promise_then(p: &Arc<PromiseInner>, on_ok: Value, on_err: Value) -> Value
     });
     out
 }
-pub fn instanceof_named(v: &Value, name: &str) -> Value {
-    let yes = match name {
-        "Error" | "TypeError" | "RangeError" | "SyntaxError"
-        | "ReferenceError" => matches!(v, Value::Object(_))
-            && !matches!(v.get("message"), Value::Undefined),
+/// Class-name registry for plain constructor functions (a class
+/// without statics is a bare Func and cannot carry a name field):
+/// keyed by the Arc pointer of the function/object value.
+static CLASS_NAMES: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> =
+    std::sync::Mutex::new(None);
+pub fn register_class_name(f: &Value, name: &str) -> Value {
+    let key = match f {
+        Value::Func(a) => std::sync::Arc::as_ptr(a) as *const () as usize,
+        Value::Object(o) => std::sync::Arc::as_ptr(o) as *const () as usize,
+        _ => 0,
+    };
+    if key != 0 {
+        let mut guard = CLASS_NAMES.lock().unwrap();
+        guard.get_or_insert_with(Default::default)
+            .insert(key, name.to_string());
+    }
+    f.clone()
+}
+fn registered_class_name(f: &Value) -> Option<String> {
+    let key = match f {
+        Value::Func(a) => std::sync::Arc::as_ptr(a) as *const () as usize,
+        Value::Object(o) => std::sync::Arc::as_ptr(o) as *const () as usize,
+        _ => return None,
+    };
+    CLASS_NAMES.lock().unwrap().as_ref()
+        .and_then(|m| m.get(&key).cloned())
+}
+/// Stamp a fresh instance with its class: __class (most derived)
+/// plus __class_chain (derived-first prototype chain by name).
+pub fn stamp_class(this: &Value, name: &str) {
+    this.set("__class", Value::str(name));
+    let mut chain = class_chain(this);
+    if !chain.iter().any(|n| n == name) {
+        chain.insert(0, name.to_string());
+    }
+    this.set("__class_chain", Value::array(
+        chain.into_iter().map(Value::Str).collect()));
+}
+/// The prototype chain of a value as class names, most derived
+/// first: explicit __class_chain/__class from converted classes,
+/// host-object kinds (three.js __three with its hierarchy, zod
+/// schema spec type, OTPAuth stamps), error names.
+pub fn class_chain(v: &Value) -> Vec<String> {
+    let mut chain: Vec<String> = Vec::new();
+    let mut push = |chain: &mut Vec<String>, name: &str| {
+        if !name.is_empty() && !chain.iter().any(|n| n == name) {
+            chain.push(name.to_string());
+        }
+    };
+    if let Value::Array(items) = v.get("__class_chain") {
+        for item in items.lock().unwrap().iter() {
+            push(&mut chain, &item.to_string_js());
+        }
+    }
+    let cls = v.get("__class");
+    if let Value::Str(name) = cls { push(&mut chain, &name); }
+    // three.js host objects carry their kind; hierarchy per three's
+    // class tree (the subset the runtime constructs).
+    let three = v.get("__three");
+    if let Value::Str(kind) = three {
+        push(&mut chain, &kind);
+        let parents: &[&str] = match kind.as_str() {
+            "Mesh" | "Line" | "LineSegments" | "Points" | "Sprite"
+            | "Group" | "Scene" | "Bone" | "SkinnedMesh" | "InstancedMesh"
+            | "LOD" | "Camera" | "Light" | "DirectionalLight"
+            | "PointLight" | "SpotLight" | "AmbientLight"
+            | "HemisphereLight" | "RectAreaLight" => &["Object3D"],
+            "PerspectiveCamera" | "OrthographicCamera" =>
+                &["Camera", "Object3D"],
+            "BufferGeometry" | "BoxGeometry" | "SphereGeometry"
+            | "PlaneGeometry" | "CylinderGeometry" | "ConeGeometry"
+            | "TorusGeometry" | "CircleGeometry" | "RingGeometry"
+            | "TubeGeometry" | "LatheGeometry" | "ExtrudeGeometry"
+            | "ShapeGeometry" | "TextGeometry" => &["BufferGeometry"],
+            "MeshBasicMaterial" | "MeshStandardMaterial"
+            | "MeshPhongMaterial" | "MeshLambertMaterial"
+            | "MeshPhysicalMaterial" | "MeshToonMaterial"
+            | "MeshNormalMaterial" | "MeshDepthMaterial"
+            | "LineBasicMaterial" | "PointsMaterial" | "SpriteMaterial"
+            | "ShaderMaterial" | "RawShaderMaterial" => &["Material"],
+            "Texture" | "CanvasTexture" | "DataTexture" | "VideoTexture"
+            | "CubeTexture" => &["Texture"],
+            _ => &[],
+        };
+        for parent in parents { push(&mut chain, parent); }
+        push(&mut chain, "EventDispatcher");
+    }
+    // zod schemas: spec type names the Zod class; every schema is a
+    // ZodType (ZodSchema in v3 spelling).
+    let spec = v.get("__zod");
+    if matches!(spec, Value::Object(_)) {
+        let ty = spec.get("type").to_string_js();
+        let class = match ty.as_str() {
+            "string" => "ZodString", "number" => "ZodNumber",
+            "boolean" => "ZodBoolean", "bigint" => "ZodBigInt",
+            "date" => "ZodDate", "object" => "ZodObject",
+            "array" | "array-of" => "ZodArray", "optional" => "ZodOptional",
+            "nullable" => "ZodNullable", "nullish" => "ZodOptional",
+            "default" => "ZodDefault", "catch" => "ZodCatch",
+            "union" => "ZodUnion", "intersection" => "ZodIntersection",
+            "enum" => "ZodEnum", "nativeEnum" => "ZodNativeEnum",
+            "literal" => "ZodLiteral", "record" => "ZodRecord",
+            "tuple" => "ZodTuple", "map" => "ZodMap", "set" => "ZodSet",
+            "function" => "ZodFunction", "lazy" => "ZodLazy",
+            "promise" => "ZodPromise", "transform" | "refine"
+            | "pipe" => "ZodEffects", "any" => "ZodAny",
+            "unknown" => "ZodUnknown", "never" => "ZodNever",
+            "void" => "ZodVoid", "null" => "ZodNull",
+            "undefined" => "ZodUndefined", "nan" => "ZodNaN",
+            "symbol" => "ZodSymbol", "discriminatedUnion" =>
+                "ZodDiscriminatedUnion",
+            _ => "",
+        };
+        push(&mut chain, class);
+        push(&mut chain, "ZodType");
+        push(&mut chain, "ZodSchema");
+    }
+    chain
+}
+fn instanceof_name(v: &Value, name: &str) -> bool {
+    // Primitive left operand is never an instance (JS: false, no throw).
+    let object_like = matches!(v, Value::Object(_) | Value::Array(_)
+        | Value::Func(_) | Value::FuncMut(_) | Value::Promise(_)
+        | Value::Node(_) | Value::Host(_));
+    match name {
+        "Error" => object_like
+            && (!matches!(v.get("message"), Value::Undefined)
+                && (v.get("__error").truthy()
+                    || class_chain(v).iter().any(|n| n.ends_with("Error")))),
+        "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError"
+        | "EvalError" | "URIError" | "AggregateError" =>
+            v.get("name").to_string_js() == name
+                || class_chain(v).iter().any(|n| n == name),
         "Date" => !matches!(v.get("__date_ms"), Value::Undefined),
         "RegExp" => !matches!(v.get("__regex"), Value::Undefined),
         "Array" => matches!(v, Value::Array(_))
             || !matches!(v.get("__tagged"), Value::Undefined),
         "Map" => !matches!(v.get("__entries"), Value::Undefined),
         "Set" => !matches!(v.get("__set"), Value::Undefined),
+        "WeakMap" => !matches!(v.get("__weakmap"), Value::Undefined),
+        "WeakSet" => !matches!(v.get("__weakset"), Value::Undefined),
         "Promise" => matches!(v, Value::Promise(_)),
-        "Object" => matches!(v, Value::Object(_) | Value::Array(_)
-            | Value::Func(_) | Value::FuncMut(_) | Value::Promise(_)),
-        "Function" => v.is_func(),
+        "Object" => object_like,
+        "Function" => v.is_func()
+            || matches!(v, Value::Host(_))
+            || !matches!(v.get("__call"), Value::Undefined),
         "Uint8Array" | "Uint8ClampedArray" | "Int8Array" | "Uint16Array"
         | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array"
-        | "Float64Array" => v.get("__typed").to_string_js() == name,
+        | "Float64Array" | "BigInt64Array" | "BigUint64Array" =>
+            v.get("__typed").to_string_js() == name,
         "ArrayBuffer" => !matches!(v.get("__arraybuffer"), Value::Undefined),
         "DataView" => !matches!(v.get("__dataview"), Value::Undefined),
-        "String" | "Number" | "Boolean" => false,
+        "String" | "Number" | "Boolean" | "BigInt" | "Symbol" => false,
         "Service" | "PluginService" =>
             v.get("__cordis_service").truthy()
             || !matches!(v.get("__class"), Value::Undefined)
                 && v.get("ctx").get("__cordis_state").to_num() > 0.0,
-        other => v.get("__class").to_string_js() == other,
+        other => object_like
+            && class_chain(v).iter().any(|n| n == other),
+    }
+}
+pub fn instanceof_named(v: &Value, name: &str) -> Value {
+    Value::Bool(instanceof_name(v, name))
+}
+/// `v instanceof ctor` with the constructor as a value: converted
+/// classes (registered name / class object), host constructors
+/// (Three.Mesh, z.ZodObject, OTPAuth.TOTP arrive as Host paths),
+/// globals (Error, Array, ...). Non-callable right operand throws
+/// TypeError, as in JS.
+pub fn instanceof_value(v: &Value, ctor: &Value) -> Value {
+    // Symbol.hasInstance override on the constructor object.
+    let has_instance = ctor.get("__hasInstance");
+    if has_instance.is_callable() {
+        return Value::Bool(has_instance.call(&[v.clone()]).truthy());
+    }
+    let name: Option<String> = match ctor {
+        Value::Host(n) => {
+            let last = n.rsplit('.').next().unwrap_or(n.as_str());
+            Some(last.strip_prefix("class:").unwrap_or(last).to_string())
+        }
+        Value::Func(_) | Value::FuncMut(_) => registered_class_name(ctor),
+        Value::Object(_) => {
+            if let Some(marker) = ctor.marker() {
+                Some(marker)
+            } else if !matches!(ctor.get("__call"), Value::Undefined) {
+                let n = ctor.get("name");
+                if let Value::Str(s) = n { Some(s) }
+                else { registered_class_name(ctor) }
+            } else {
+                registered_class_name(ctor)
+            }
+        }
+        _ => None,
     };
-    Value::Bool(yes)
+    match name {
+        Some(name) if !name.is_empty() =>
+            Value::Bool(instanceof_name(v, &name)),
+        _ => {
+            // Anonymous/plain function: instances it constructed via
+            // `new fn()` carry no class stamp; identity is the only
+            // exact test and there is none to make. JS would test the
+            // prototype object, which converted values do not carry —
+            // but a callable right side must not throw.
+            if ctor.is_callable()
+                || !matches!(ctor.get("__call"), Value::Undefined) {
+                Value::Bool(false)
+            } else {
+                throw_value(error_value("TypeError",
+                    "Right-hand side of 'instanceof' is not callable"))
+            }
+        }
+    }
 }
 pub fn in_op(key: &Value, obj: &Value) -> Value {
     let k = key.to_string_js();
@@ -4410,16 +4607,28 @@ pub fn clear_timer(id: f64) {
 }
 
 pub fn global(name: &str) -> Value {
+    // Plain-func globals (Error, Map, Uint8Array, ...) register
+    // their name so `x instanceof TypeError` resolves the ctor.
+    let v = global_inner(name);
+    if matches!(v, Value::Func(_)) {
+        register_class_name(&v, name);
+    }
+    v
+}
+fn global_inner(name: &str) -> Value {
     match name {
         "String" | "Number" | "Boolean" | "Array" | "Object" | "Date"
         | "Symbol" | "BigInt" => callable_marker(name),
         "Math" | "JSON" | "Promise" | "console" | "Reflect" => marker_obj(name),
-        "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" =>
-            Value::func(|a| Value::object(vec![
-                ("name".into(), Value::Str("Error".into())),
-                ("message".into(), Value::Str(arg(a, 0).to_string_js())),
-                ("stack".into(), Value::Str(String::new())),
-            ])),
+        "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" => {
+            let kind = name.to_string();
+            Value::func(move |a| {
+                let obj = error_value(&kind, &arg(a, 0).to_string_js());
+                obj.set("__class_chain", Value::array(vec![
+                    Value::Str(kind.clone()), Value::str("Error")]));
+                obj
+            })
+        }
         "Map" => Value::func(|a| {
             let entries = arg(a, 0).iter_values();
             Value::object(vec![("__entries".into(), Value::array(entries))])
@@ -23785,6 +23994,9 @@ fn otpauth_call(rest: &str, args: &[Value]) -> Value {
                 else { opts.get("period").to_num() };
             let counter = opts.get("counter").to_num() as u64;
             let obj = Value::object(vec![
+                ("__class".into(), Value::Str(rest_owned.clone())),
+                ("__class_chain".into(), Value::array(vec![
+                    Value::Str(rest_owned.clone())])),
                 ("issuer".into(), opts.get("issuer")),
                 ("label".into(), opts.get("label")),
                 ("digits".into(), Value::Num(digits as f64)),
@@ -25544,6 +25756,9 @@ pub fn __rt_regex(pattern: &str, flags: &str) -> Value {
 }
 pub fn __rt_tagged_strings(cooked: &[&str], raw: &[&str]) -> Value {
     tagged_strings(cooked, raw)
+}
+pub fn __rt_instanceof_value(v: &Value, ctor: &Value) -> Value {
+    instanceof_value(v, ctor)
 }
 pub fn __rt_instanceof(v: &Value, name: &str) -> Value {
     instanceof_named(v, name)
