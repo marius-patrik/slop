@@ -25,6 +25,7 @@ export { generateClapModule } from "./clap/builder";
 import {
   generateCliRegistryJson,
   generateInternedRegistryJson,
+  stableStringify,
 } from "./clap/registry-data";
 
 export { generateCliRegistryJson, generateInternedRegistryJson };
@@ -146,8 +147,39 @@ export function generateMcpTools(registry: Registry): McpTool[] {
   return tools.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/**
+ * MCP tools data file, hash-consed like the CLI registry: every unique
+ * input-schema subtree is stored once in `nodes[]`, tools reference
+ * their root by index, children are {"$slopRef": index}. The inlined
+ * form was 70 MB at DockFlow scale (3,289 tools), embedded in the
+ * binary and parsed on first MCP call; interned it is the same order
+ * as cli-registry.json. The Rust surface expands once and caches the
+ * serialized tools/list array.
+ */
 export function generateMcpToolsJson(registry: Registry): string {
-  return JSON.stringify(generateMcpTools(registry), null, 1) + "\n";
+  const nodeIndex = new Map<string, number>();
+  const nodes: unknown[] = [];
+  const intern = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(intern);
+    if (value === null || typeof value !== "object") return value;
+    const obj: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) obj[k] = intern(v);
+    }
+    const key = stableStringify(obj);
+    let idx = nodeIndex.get(key);
+    if (idx === undefined) {
+      idx = nodes.length;
+      nodeIndex.set(key, idx);
+      nodes.push(obj);
+    }
+    return { $slopRef: idx };
+  };
+  const tools = generateMcpTools(registry).map((t) => ({
+    ...t,
+    inputSchema: (intern(t.inputSchema) as { $slopRef: number }).$slopRef,
+  }));
+  return stableStringify({ schema: "slop.mcp-tools/2", nodes, tools }) + "\n";
 }
 
 /** Interned registry JSON (hash-consed schemas); was 72 MB inlined. */

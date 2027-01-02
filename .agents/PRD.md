@@ -597,6 +597,24 @@ effects deadlocked dispatch), driver/emitCrate peak-memory
 drops (wf2 OOM), root debug=0 profile. Not verified: release
 profile size/startup, confirmed destructive MCP at scale
 (fixture proves), live DockFlow view.
+Release-perf track (2027-01-02, PLAN.md table): MCP 3,289 vs
+3,297 explained — exactly the 8 `mcp.*` transport-namespace
+procedures excluded by named policy
+(`MCP_TRANSPORT_NAMESPACE`, `mcpExcludedProcedures()` in
+server/generate.ts; tools + excluded == procedures, tested),
+mirroring the source app's own tool registry; axum/clap carry
+all 3,297. `mcp-tools.json` hash-consed (`slop.mcp-tools/2`):
+70 MB -> 2,323,170 B, binary 470,665,424 -> 399,967,544 B
+(debug), tools/list first call 19.3 s -> 10.2 s, cached
+85-102 ms (31.6 MB response). Conversion re-timed: 511.9 s
+workers=1, peak RSS 5.05 GB, bundle sha identical
+`53615e2f`, read-only verified. Serve ready 7.4 s, RSS
+287 MB, /rpc/health median 1.62 ms p95 2.07 ms. Release
+opt-level=3 build not completed on the 1.5-CPU-quota VM
+(converted bins >10 min each, 198 crates; desktop SSH down);
+exact rerun command in PLAN.md. Original runtime not
+measurable same-host (incomplete node_modules in the VM
+DockFlow checkout).
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 

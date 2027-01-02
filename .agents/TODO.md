@@ -134,8 +134,13 @@
       responsive cluster), omnibar search dx -54.8/dw
       +52.1 + workspace dx -39.8, get-set-up column dy
       -19..-23, menubar Help dx +22.1. Not identical.
-- [ ] Performance vs original: build time, compiled size, RAM,
-      execution speed, latency — measured table in PRD status.
+- [ ] Performance vs original: whole-app table in PLAN.md
+      (2027-01-02: conversion 511.9 s, debug binary 400 MB after
+      MCP interning, serve RSS 287 MB, /rpc/health p95 2.07 ms).
+      Remaining: release-profile build/size/startup on desktop
+      (VM 1.5-CPU quota too slow, bins >10 min each) and
+      original-side runtime same-host (VM DockFlow node_modules
+      incomplete).
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
       green (PRD §16). Next: regex (123) + unresolved-name (96);
       Bun.spawn/Bun.serve bindings; oxc as crate; stage-1 CLI parity;

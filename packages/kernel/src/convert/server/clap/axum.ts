@@ -180,15 +180,63 @@ struct McpToolRow {
     path: String,
     tool_class: String,
     #[serde(default)] description: String,
-    #[serde(default)] input_schema: serde_json::Value,
+    /// Index into the hash-consed schema nodes (slop.mcp-tools/2).
+    #[serde(default)] input_schema: usize,
     #[serde(default)] input_kind: String,
     #[serde(default)] effects: Vec<String>,
 }
 
-fn mcp_tools() -> &'static Vec<McpToolRow> {
-    static TOOLS: OnceLock<Vec<McpToolRow>> = OnceLock::new();
-    TOOLS.get_or_init(|| serde_json::from_str(MCP_TOOLS_JSON)
+#[derive(Deserialize)]
+struct McpToolsData {
+    nodes: Vec<serde_json::Value>,
+    tools: Vec<McpToolRow>,
+}
+
+fn mcp_data() -> &'static McpToolsData {
+    static DATA: OnceLock<McpToolsData> = OnceLock::new();
+    DATA.get_or_init(|| serde_json::from_str(MCP_TOOLS_JSON)
         .expect("mcp-tools.json is valid"))
+}
+
+fn mcp_tools() -> &'static Vec<McpToolRow> { &mcp_data().tools }
+
+fn expand_schema(nodes: &[serde_json::Value], value: &serde_json::Value)
+    -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items.iter().map(|v| expand_schema(nodes, v)).collect()),
+        serde_json::Value::Object(map) => {
+            if map.len() == 1 {
+                if let Some(idx) = map.get("$slopRef")
+                    .and_then(|v| v.as_u64()) {
+                    return expand_schema(nodes, &nodes[idx as usize]);
+                }
+            }
+            serde_json::Value::Object(map.iter()
+                .map(|(k, v)| (k.clone(), expand_schema(nodes, v)))
+                .collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Serialized tools/list array, expanded and cached once: the schema
+/// set is static data, re-expanding/cloning it per request was the
+/// MCP surface's dominant cost at whole-app scale.
+fn mcp_tools_list_json() -> &'static str {
+    static LIST: OnceLock<String> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let data = mcp_data();
+        let tools: Vec<serde_json::Value> = data.tools.iter().map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": expand_schema(&data.nodes,
+                    &serde_json::json!({ "$slopRef": t.input_schema })),
+            })
+        }).collect();
+        serde_json::to_string(&tools).expect("tools list serializes")
+    })
 }
 
 fn rpc_error(id: &serde_json::Value, code: i64, message: String)
@@ -230,13 +278,13 @@ async fn mcp_handler(
             "serverInfo": { "name": "dockflow", "version": "0.1.0" },
         })),
         "notifications/initialized" => rpc_result(&id, serde_json::json!({})),
-        "tools/list" => rpc_result(&id, serde_json::json!({
-            "tools": mcp_tools().iter().map(|t| serde_json::json!({
-                "name": t.name,
-                "description": t.description,
-                "inputSchema": t.input_schema,
-            })).collect::<Vec<_>>(),
-        })),
+        "tools/list" => {
+            let body = format!(
+                "{{\\"jsonrpc\\":\\"2.0\\",\\"id\\":{},\\"result\\":{{\\"tools\\":{}}}}}",
+                id, mcp_tools_list_json());
+            return ([(axum::http::header::CONTENT_TYPE,
+                "application/json")], body).into_response();
+        }
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str())
                 .unwrap_or("").to_string();

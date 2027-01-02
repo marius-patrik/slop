@@ -84,3 +84,43 @@ registry dispatch (clap dispatch is stub), shell (not component)
 render/RSS both sides, incremental Rust rebuild (touch bench.rs)
 timing. Next: quiet re-run, then optimise JSON/Value path and TUI
 layout, which are the measured converted-side hot spots.
+
+## Perf: whole converted app (measured 2027-01-02, this VM)
+
+Host: 4 vCPU visible, 1.5 CPU quota, 8 GB RAM; parallel tracks
+contending (load ~3), so walls are upper bounds, mins least-contended.
+DockFlow read-only verified after every run (`git status` clean,
+conversion `readOnlyVerified: true`).
+
+| Metric | Original | Converted |
+|---|---|---|
+| Conversion one command | n/a | **511.9 s** wall, workers=1 (durationMs 501,341), peak child RSS 5.05 GB, exit 2, 242 losses, bundle sha `53615e2f` identical to whole-app-link run. Workers=2 attempt OOM-killed at 723 s / 4.8 GB under parallel-track contention |
+| Whole-app build | client rsbuild not measured (writes into read-only tree); server deps incomplete in VM checkout (`@better-auth/passkey` missing), original runtime not measurable same-host without installing into the tree | debug (debug=0): ~1 h 47 m wall to binary (summary 14:51 -> binary 16:38 UTC, jobs=1). **Release (opt-level=3, codegen-units=4): not completed on this VM** — jobs=1 reached 20/198 crates in ~17 min, jobs=3 started 58 crates in ~25 min with converted bins taking >10 min each; desktop SSH down (`Connection closed by UNKNOWN port 65535`). Exact rerun: `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 cargo build --release --offline -j3` in the conversion out dir, on desktop |
+| Binary size | server src 35 MB + client src 37 MB (source only, no bundle measured) | debug 470,665,424 B; after MCP data interning (below) **399,967,544 B**; stripped copy of pre-interning binary 389,413,040 B. Release size not verified |
+| Startup | Bun empty start ~7 ms; appRouter import not measurable (missing deps, above) | `--help` median 138 ms (min 128, n=5); `procedures` median 7.0 s (router-closure init, 3,297/3,297 mapped); `health --output json` median 7.0 s cold process; `serve` ready (first /rpc/health) 7.4 s |
+| RAM | not measured same-host (above) | serve VmRSS/VmHWM 287 MB after ready; peak child RSS across CLI runs 0.82 GB (post-interning bench; 1.78 GB pre-interning, MCP parse) |
+| Latency | not measured same-host (above) | POST /rpc/health median 1.62 ms, p95 2.07 ms, min 1.29 ms (n=50, warm serve). MCP tools/list: 3,289 tools, 31.6 MB response; first call 10.2 s (expand+serialize, debug), cached calls 85-102 ms |
+
+MCP gap explained and fixed generically: 3,289 tools vs 3,297
+procedures is exactly the 8 `mcp.*` transport-namespace procedures
+(ackUiCommand, createToken, listGrants, listTokens,
+pendingUiCommands, revokeGrant, revokeToken, status), excluded by
+named policy `MCP_TRANSPORT_NAMESPACE` in
+`packages/kernel/src/convert/server/generate.ts`, mirroring the
+source app's own registry (`packages/server/src/mcp/
+build-tool-registry.ts:80`) — token management is not exposed over
+MCP itself. `mcpExcludedProcedures()` makes the set enumerable;
+tools + excluded == procedures is tested. axum/clap carry all 3,297.
+
+MCP data root fix en route: `mcp-tools.json` was 70 MB inlined
+schemas embedded in the binary; now hash-consed
+(`slop.mcp-tools/2`, same interning as cli-registry) at
+**2,323,170 B**, Rust expands once and caches the serialized
+tools/list array. Binary -70.7 MB, first tools/list 19.3 s -> 10.2 s
+(debug), repeat 85-102 ms.
+
+Not verified: release-profile size/startup/RSS/latency (build rate
+above; needs desktop or a quiet many-core host), original-side
+runtime numbers same-host (incomplete node_modules in VM checkout;
+installing would write into the read-only tree), quiet-machine
+absolutes.

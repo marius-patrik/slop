@@ -4,6 +4,7 @@ import {
   generateAxumTableDriven,
   generateClapModule,
   generateMcpTools,
+  generateMcpToolsJson,
   mcpExcludedProcedures,
 } from "../../packages/kernel/src/convert/server/generate";
 import type { Registry } from "../../packages/kernel/src/convert/server/types";
@@ -101,5 +102,21 @@ describe("generateMcpTools", () => {
     expect(mcpExcludedProcedures(registry)).toEqual(["mcp.createToken"]);
     expect(tools.length + mcpExcludedProcedures(registry).length)
       .toBe(registry.procedures.length);
+  });
+  test("interned JSON expands back to exactly the same tools", () => {
+    const data = JSON.parse(generateMcpToolsJson(registry));
+    expect(data.schema).toBe("slop.mcp-tools/2");
+    const expand = (v: any): any =>
+      Array.isArray(v) ? v.map(expand)
+      : v && typeof v === "object"
+        ? (Object.keys(v).length === 1 && typeof v.$slopRef === "number"
+            ? expand(data.nodes[v.$slopRef])
+            : Object.fromEntries(
+                Object.entries(v).map(([k, x]) => [k, expand(x)])))
+        : v;
+    const expanded = data.tools.map((t: any) => ({
+      ...t, inputSchema: expand({ $slopRef: t.inputSchema }),
+    }));
+    expect(expanded).toEqual(JSON.parse(JSON.stringify(tools)));
   });
 });
