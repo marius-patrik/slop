@@ -376,7 +376,10 @@ all 35 function bins + root facade cargo-check clean. Data:
 `.dev/trees/{files,commands}.txt`,
 `.dev/snapshots/` (React/Rune/TUI snapshots, pixel diff
 PanelLoading 95.50% exact / 97.65% within 8/255, rest-vs-hover,
-pre-type-scale-fix). Not verified: identical-to-React shell,
+pre-type-scale-fix). Shell geometry4 (2027-01-02): matched
+56/57 boxes vs React, dx mean 8.9, dy 13.15, pixel exact
+27.11% — converging, not identical (TODO.md delta table).
+Not verified: identical-to-React shell,
 whole components crate compile (OOM in 6 GB VM, chunk evidence only),
 Losses-zero round merged (2027-01-01): style-value/dynamic-class/
 dynamic-style resolve at runtime, wf2 async suspension, canonical

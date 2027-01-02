@@ -47,4 +47,4 @@
                                                                            │            Try a sample workspace             │
                                                                            │  Creates a clearly labelled “Sample           │
                                                                            │  workspace” folder with a demo document,      │
-[object Object]                                                            └──────────┌─────────────────────────┐──────────┘
+                                                                           └──────────┌─────────────────────────┐──────────┘

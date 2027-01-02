@@ -112,17 +112,28 @@
       "Dockflow" RepoSelector label still absent (dockflow#0
       occurrence is the profile card), 0-of-5 vertical stack,
       get-set-up rows dy +43, statusbar sr-only/icon boxes.
-      Iter8/geometry4 in progress (2027-01-02): baseline
-      re-measured from geometry3 artifacts 56/57, dx 16.1,
-      dy 18.7, dw 8.2, dh 2.5, pixel exact 25.45%. Clusters:
-      small 43, flow/order 6, responsive/position 4,
-      height 2, flex/width 1. Worst: dockflow#0 identity
-      (titlebar RepoSelector label absent, matched profile
-      card dy 260), omnibar stack (workspace/search/ctrl+k),
-      0-of-5 vertical stack dh 63, get-set-up dy +40..44,
-      statusbar dx 72/dy -17. Two units running (omnibar/
-      titlebar; get-set-up/statusbar), VM jobs=1, no after
-      delta yet — not verified until re-measured.
+      Iter8/geometry4 measured (2027-01-02, VM jobs=1, same
+      DockFlow checkout a67d168d8 both sides): matched 56/57,
+      dx 8.9/140.7, dy 13.15/260, dw 5.4/52.1, dh 0.38/7.2,
+      pixel exact 27.11% near 81.01% MAE 16.80 (baseline
+      56/57, dx 16.1, dy 18.7, dw 8.2, dh 2.5, 25.45%).
+      Clusters: small 54, responsive/position 1, flex/width
+      1 (was small 43, flow 6, responsive 4, height 2,
+      flex 1). Tree 620 nodes/25 icons/90 texts,
+      missingTexts 2 (zed desc quote form, "0 of 5 done"
+      split). Rune losses 81 (variant-extra 51, shadow 20,
+      background-image 6, control/input 2, embed 1,
+      overlay 1). Fixes: render-prop materialization
+      (spread-carried, dynamic element, recursion strip,
+      icon lookup registry), caller className decls over
+      component root, selector :is/:where + attribute
+      operators, inline text fragments as one run,
+      conditional decls in jsx emission. Remaining ranked:
+      dockflow#0 identity (titlebar RepoSelector label
+      absent, matched profile card dy 260 — the one
+      responsive cluster), omnibar search dx -54.8/dw
+      +52.1 + workspace dx -39.8, get-set-up column dy
+      -19..-23, menubar Help dx +22.1. Not identical.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
