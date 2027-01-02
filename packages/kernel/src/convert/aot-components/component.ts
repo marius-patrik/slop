@@ -121,16 +121,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         `pub state: Arc<Mutex<Vec<Value>>>, ` +
         `pub child_states: crate::ChildStates, ` +
         `pub dirty: Arc<std::sync::atomic::AtomicBool>, ` +
-        `pub instance_id: u64 }\nimpl ${structName} { ` +
+        `pub instance_id: u64, ` +
+        `pub effect_deps: Arc<Mutex<Vec<Option<Value>>>> }\nimpl ${structName} { ` +
         `pub fn new(props: Value) -> Self { Self::new_with_state(props, None) } ` +
         `pub fn new_with_state(props: Value, existing: Option<crate::ChildEntry>) ` +
-        `-> Self { match existing { Some((state, child_states, dirty, instance_id)) => ` +
-        `${structName} { props, state, child_states, dirty, instance_id }, ` +
+        `-> Self { match existing { Some((state, child_states, dirty, instance_id, effect_deps)) => ` +
+        `${structName} { props, state, child_states, dirty, instance_id, effect_deps }, ` +
         `None => ${structName} { props, ` +
         `state: Arc::new(Mutex::new(vec![])), ` +
         `child_states: crate::ChildStates::default(), ` +
         `dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)), ` +
-        `instance_id: crate::next_instance_id() } } } ` +
+        `instance_id: crate::next_instance_id(), ` +
+        `effect_deps: Arc::new(Mutex::new(vec![])) } } } ` +
         `pub fn is_dirty(&self) -> bool { ` +
         `self.dirty.load(std::sync::atomic::Ordering::SeqCst) } ` +
         `pub fn take_dirty(&self) -> bool { ` +
@@ -736,8 +738,16 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `${resolved.structName}::new_with_state(__props, __existing); ` +
           `crate::store_child_entry(__key, (__child.state.clone(), ` +
           `__child.child_states.clone(), __child.dirty.clone(), ` +
-          `__child.instance_id)); ` +
+          `__child.instance_id, __child.effect_deps.clone())); ` +
           `let mut __n = __child.render(); ` +
+          // Child effects run after the child renders (children
+          // before parents, as in React's commit): without this only
+          // the root component's effects ever ran, so registrations
+          // in a child shell component (keybindings, listeners)
+          // never happened and binding labels rendered empty.
+          // effect_deps persist in the child entry, so deps-gated
+          // effects do not re-run on every parent render.
+          `__child.run_effects(); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           `__n.key = __key_str; ` +
           `${style} __n })) }`);
@@ -1464,7 +1474,7 @@ pub struct ${structName} {
     /// Render-local captures snapshotted per handler/effect at
     /// registration: key "<handler-or-effect-id>:<name>".
     pub captures: Arc<Mutex<std::collections::HashMap<String, Value>>>,
-    effect_deps: Vec<Option<Value>>,
+    pub effect_deps: Arc<Mutex<Vec<Option<Value>>>>,
     pending_effects: Mutex<Vec<(usize, Value)>>,
     /// Child component state keyed by tree path (component id + key prop
     /// or render ordinal), so child hooks persist across parent renders.
@@ -1482,12 +1492,17 @@ impl ${structName} {
         existing: Option<crate::ChildEntry>) -> Self {
         if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
             eprintln!("new ${structName}"); }
-        if let Some((state, child_states, dirty, instance_id)) = existing {
+        if let Some((state, child_states, dirty, instance_id,
+                     effect_deps)) = existing {
             if state.lock().unwrap().len() == ${inits.length} {
+                if effect_deps.lock().unwrap().len() != ${effects.length} {
+                    *effect_deps.lock().unwrap() =
+                        vec![None; ${effects.length}];
+                }
                 return ${structName} { props, state,
                     captures: Arc::new(Mutex::new(
                         std::collections::HashMap::new())),
-                    effect_deps: vec![None; ${effects.length}],
+                    effect_deps,
                     pending_effects: Mutex::new(Vec::new()),
                     child_states,
                     child_ordinals: Default::default(),
@@ -1508,7 +1523,7 @@ impl ${structName} {
             eprintln!("inits-done ${structName}"); }
         ${structName} { props, state: __inits,
             captures: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            effect_deps: vec![None; ${effects.length}],
+            effect_deps: Arc::new(Mutex::new(vec![None; ${effects.length}])),
             pending_effects: Mutex::new(Vec::new()),
             child_states: crate::ChildStates::default(),
             child_ordinals: Default::default(),
@@ -1592,12 +1607,17 @@ impl ${structName} {
         let mut __out: Vec<Value> = Vec::new();
         let pending = std::mem::take(&mut *self.pending_effects.lock().unwrap());
         for (index, deps) in pending {
-            let changed = match &self.effect_deps[index] {
-                None => true,
-                Some(prev) => prev.to_js_string() != deps.to_js_string(),
+            let changed = {
+                let mut stored = self.effect_deps.lock().unwrap();
+                if stored.len() <= index { stored.resize(index + 1, None); }
+                let changed = match &stored[index] {
+                    None => true,
+                    Some(prev) => prev.to_js_string() != deps.to_js_string(),
+                };
+                if changed { stored[index] = Some(deps); }
+                changed
             };
             if changed {
-                self.effect_deps[index] = Some(deps);
                 match index {
                     ${effectArms}
                     _ => {}

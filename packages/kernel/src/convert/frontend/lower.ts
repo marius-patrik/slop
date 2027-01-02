@@ -53,6 +53,21 @@ class Ctx {
   cvaDefs = new Map<string, CvaDef>();
   /** module-unique const string bindings (className building blocks) */
   constStrings = new Map<string, string>();
+  /** module-unique const class-expression bindings whose init is not a
+   *  static string (cn(...) with conditional arms, ternaries): the
+   *  init AST inlines into styleOf so its static arms become decls and
+   *  its conditional arms conditionalDecls, instead of the whole
+   *  className going opaque behind the identifier (a local
+   *  `const barClass = cn("relative flex ...", variant === "header"
+   *  && "...")` used as className={barClass} lost display:flex on
+   *  every path that only carries static decls, stacking the bar's
+   *  children vertically). Scope range = enclosing function (or the
+   *  module), so inlining never crosses into a scope where the
+   *  init's free names mean something else. */
+  constClassExprs = new Map<string, {
+    init: AstNode; declStart: number; scopeStart: number; scopeEnd: number;
+  }>();
+  constClassExprStack = new Set<string>();
   private seen = new Set<string>();
   private lineStarts: number[] = [0];
   constructor(public file: string, public source: string) {
@@ -269,6 +284,20 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
     if (v.type === "Identifier" && (v.name === "undefined")) return true;
     if (v.type === "Identifier" && ctx.constStrings.has(v.name)) {
       put(ctx.constStrings.get(v.name)!); return true;
+    }
+    if (v.type === "Identifier" && ctx.constClassExprs.has(v.name)
+        && !ctx.constClassExprStack.has(v.name)) {
+      const entry = ctx.constClassExprs.get(v.name)!;
+      // Only inline at a use site inside the declaring scope, after
+      // the declaration: the init's free names (variant, multiline)
+      // resolve there exactly as they did at the const.
+      if (node.start > entry.declStart
+          && node.start >= entry.scopeStart && node.start <= entry.scopeEnd) {
+        ctx.constClassExprStack.add(v.name);
+        const ok = addClassExpr(entry.init, when);
+        ctx.constClassExprStack.delete(v.name);
+        return ok;
+      }
     }
     if (v.type === "TemplateLiteral") {
       // Static quasis resolve now; interpolations recurse (ternaries,
@@ -1314,6 +1343,96 @@ export function lowerModule(id: string, source: string,
         if (v !== null) { ctx.constStrings.set(name, v); changed = true; }
       }
       if (!changed) break;
+    }
+  }
+  // Const class-expression bindings (see Ctx.constClassExprs): a
+  // module-unique const whose init is class-shaped data — literal,
+  // template, concat, &&/||/??, ternary, array/object arms, another
+  // such const, or a cn/clsx/twMerge call over those. Arbitrary calls
+  // are not inlined (side effects / opaque values stay opaque).
+  // A name bound anywhere else (import, parameter, let/var, function,
+  // destructuring, catch) is excluded: shadowing would make the
+  // identifier at a use site a different binding.
+  {
+    const boundElsewhere: { name: string; start: number; end: number }[] = [];
+    const patternNames = (p: any, out: Set<string>): void => {
+      if (!p || typeof p !== "object") return;
+      if (p.type === "Identifier") { out.add(p.name); return; }
+      for (const v of Object.values(p)) {
+        if (Array.isArray(v)) v.forEach((x) => patternNames(x, out));
+        else if (v && typeof v === "object" && (v as any).type)
+          patternNames(v, out);
+      }
+    };
+    const bindNames = (p: any, scope: { start: number; end: number }) => {
+      const names = new Set<string>();
+      patternNames(p, names);
+      for (const name of names)
+        boundElsewhere.push({ name, start: scope.start, end: scope.end });
+    };
+    const candidates: {
+      name: string; init: any; declStart: number;
+      scopeStart: number; scopeEnd: number;
+    }[] = [];
+    const classShaped = (n: any): boolean => {
+      if (!n || typeof n !== "object") return false;
+      switch (n.type) {
+        case "Literal": return typeof n.value === "string" || n.value == null;
+        case "TemplateLiteral": return true;
+        case "Identifier": return true;
+        case "BinaryExpression": return n.operator === "+";
+        case "LogicalExpression": return true;
+        case "ConditionalExpression": return true;
+        case "ArrayExpression": case "ObjectExpression": return true;
+        case "CallExpression":
+          return n.callee.type === "Identifier"
+            && ["cn", "clsx", "twMerge", "classNames", "cx"]
+              .includes(n.callee.name);
+        default: return false;
+      }
+    };
+    const walk = (n: any, scope: { start: number; end: number }): void => {
+      if (!n || typeof n !== "object") return;
+      if (Array.isArray(n)) { n.forEach((x) => walk(x, scope)); return; }
+      const isFn = ["FunctionDeclaration", "FunctionExpression",
+        "ArrowFunctionExpression"].includes(n.type);
+      if (isFn) {
+        scope = { start: n.start ?? scope.start, end: n.end ?? scope.end };
+        if (n.id?.type === "Identifier") bindNames(n.id, scope);
+        for (const p of n.params ?? []) bindNames(p, scope);
+      }
+      if (n.type === "ImportDeclaration")
+        for (const s of n.specifiers ?? [])
+          if (s.local) bindNames(s.local, scope);
+      if (n.type === "ClassDeclaration" && n.id)
+        bindNames(n.id, scope);
+      if (n.type === "CatchClause" && n.param)
+        bindNames(n.param, scope);
+      if (n.type === "VariableDeclaration") {
+        for (const d of n.declarations ?? []) {
+          if (n.kind === "const" && d.id?.type === "Identifier"
+              && d.id.name !== "className" && d.init
+              && classShaped(d.init)) {
+            candidates.push({ name: d.id.name, init: d.init,
+              declStart: d.start ?? n.start ?? 0,
+              scopeStart: scope.start, scopeEnd: scope.end });
+          } else bindNames(d.id, scope);
+        }
+      }
+      for (const v of Object.values(n)) walk(v, scope);
+    };
+    walk(program.body, { start: 0, end: source.length });
+    const counts = new Map<string, number>();
+    for (const c of candidates)
+      counts.set(c.name, (counts.get(c.name) ?? 0) + 1);
+    for (const c of candidates) {
+      // A shadowing binding only matters when its scope overlaps the
+      // declaring scope (a same-named parameter in an unrelated
+      // function does not shadow this const at its use sites).
+      if (counts.get(c.name)! > 1 || ctx.constStrings.has(c.name)
+          || boundElsewhere.some((b) => b.name === c.name
+            && b.start < c.scopeEnd && c.scopeStart < b.end)) continue;
+      ctx.constClassExprs.set(c.name, c);
     }
   }
   for (const node of program.body as AstNode[]) {
