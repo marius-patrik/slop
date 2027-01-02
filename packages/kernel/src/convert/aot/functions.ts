@@ -405,7 +405,24 @@ export async function convertFunctions(
       }
       return `Value::promise(Value::object(vec![${pairs.join(", ")}]))`;
     };
-    const { code, typed, interfaces, init } = emitModule(env, mod, info);
+    let emitted: ReturnType<typeof emitModule>;
+    try { emitted = emitModule(env, mod, info); }
+    catch (e) {
+      // One module's emit crash must not kill the whole conversion:
+      // stub its exports as Undefined and name the loss.
+      losses.push({ tier: "T2", construct: "aot/emit-crash", file,
+        line: 1, message: String(e).slice(0, 200) });
+      const statics = [...info.exports.keys()].map((name) =>
+        `pub static ${sanitizeIdent(name === "default" ? "__default" : name)}: ` +
+        `LazyLock<Value> = LazyLock::new(|| Value::Undefined);`);
+      emitted = { typed: 0, interfaces: 0, init: false, code:
+        `// @generated stub: emit crashed for ${file}\n` +
+        `#![allow(dead_code, non_snake_case, unused)]\n` +
+        `use crate::__slop::rt::Value;\nuse std::sync::LazyLock;\n` +
+        `${statics.join("\n")}\n` +
+        `pub fn __init() -> Value { Value::Undefined }\n` };
+    }
+    const { code, typed, interfaces, init } = emitted;
     if (init) hasInit.add(file);
     typedWrappers += typed; interfacesEmitted += interfaces;
     losses.push(...env.losses);

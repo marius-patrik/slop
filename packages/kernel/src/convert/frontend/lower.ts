@@ -1044,7 +1044,7 @@ export function lowerModule(id: string, source: string,
         || typeof v === "boolean"
         ? { k: "lit", value: v as string | number | boolean | null }
         : Array.isArray(v)
-          ? { k: "array", items: v.map(toExpr) }
+          ? { k: "array", items: v.map((item) => ({ expr: toExpr(item) })) }
           : { k: "object", props: Object.entries(v as object).map(
               ([key, value]) => ({ key, value: toExpr(value),
                 kind: "init" as const })) };
