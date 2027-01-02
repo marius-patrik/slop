@@ -13,7 +13,7 @@
 // cross to SQL by emitting select-shaped IR when fully representable —
 // see toSelect). Graph/traversal and time-series stages refuse T2 into
 // dialects that cannot express them; nothing is silently flattened.
-import type { Decl, Expr, Module, Stmt } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewStmt as Stmt} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type Semantics } from "../preset";

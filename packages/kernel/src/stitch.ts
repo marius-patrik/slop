@@ -21,7 +21,7 @@
 // an edge, planning refuses with a LossReport naming every blocker.
 // Glue is a stub: transport + typed signatures are generated, the
 // callee's own handler bodies are TODOs the owner fills in.
-import type { Module, Type } from "./ir";
+import type {ViewModule as Module, ViewType as Type} from "./ir";
 import { Losses, Refusal, type LossEntry, type LossReport, type Tier } from "./loss";
 import { getPreset, semanticsDelta } from "./preset";
 import { getFramework } from "./frameworks";

@@ -13,7 +13,7 @@ export function writeIfChanged(path: string, content: string): void {
   writeFileSync(path, content);
 }
 import { dirname, join, relative } from "node:path";
-import type { ComponentIndex, Loss, Module } from "../ir";
+import type { ComponentIndex, Loss, Module } from "../../ir";
 import {
   emitComponent, findComponentFn, moduleFile, modulePath,
   type EmittedComponent, type Wf1Ref,

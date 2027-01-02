@@ -52,7 +52,7 @@ console.log(sumTo(10));
 `;
     const r = translate(src, "ts", "python");
     expect(r.code).toContain("def sumTo(n: float) -> float:");
-    expect(r.code).toContain("while");
+    expect(r.code).toContain("for i in range(1, n + 1):"); // canonical range loop
     expect(r.code).toContain("print(sumTo(10))");
     expect(r.code).not.toContain("console.log");
   });
@@ -234,5 +234,44 @@ describe("preset semantics validation", () => {
         expect(p.semantics[k as keyof typeof p.semantics]).toBeTruthy();
     expect(listPresets().map((p) => p.name)).toContain("TypeScript");
     expect(listPresets().map((p) => p.name)).toContain("Python");
+  });
+});
+
+describe("one canonical IR (PLAN 1)", () => {
+  test("projection tags enumerate into canonical tags, one definition", async () => {
+    const ir = await import("../../packages/kernel/src/ir");
+    expect(ir.IR_SCHEMA).toBe("slop.ir/1");
+    for (const tag of Object.values(ir.IR_TAG_MAP.expr))
+      expect(ir.EXPR_TAGS).toContain(tag);
+    for (const tag of Object.values(ir.IR_TAG_MAP.stmt))
+      expect(ir.STMT_TAGS).toContain(tag);
+    // no second IR definition file remains
+    expect(await Bun.file("packages/kernel/src/convert/ir.ts").exists()).toBe(false);
+  });
+
+  test("Counter crosses canonical IR losslessly and emits identically", async () => {
+    const { viewModuleToCanonical, canonicalModuleToView } =
+      await import("../../packages/kernel/src/ir");
+    const src = `export class Counter { count = 0;
+      inc(): number { this.count += 1; return this.count; } }
+      export function add(a: number, b = 2): number { return a + b; }`;
+    for (const to of ["python", "rust", "go", "typescript"]) {
+      const r = translate(src, "ts", to);
+      expect(r.canonicalIr.body.map((s) => s.k)).toContain("classDecl");
+      const back = canonicalModuleToView(r.canonicalIr);
+      expect(back.losses).toEqual([]);
+      const again = viewModuleToCanonical(back.module);
+      expect(again.losses).toEqual([]);
+      expect(JSON.stringify(again.module.body)).toBe(JSON.stringify(r.canonicalIr.body));
+    }
+  });
+
+  test("canonical-only constructs project with named losses, never silent", async () => {
+    const { canonicalModuleToView } = await import("../../packages/kernel/src/ir");
+    const { convertSource } = await import("../../packages/kernel/src/convert/frontend");
+    const { module } = convertSource("Panel.tsx",
+      `export function Panel() { return <section className="flex">hi</section>; }`);
+    const view = canonicalModuleToView(module);
+    expect(view.losses.some((l) => l.construct === "ir/jsx")).toBe(true);
   });
 });

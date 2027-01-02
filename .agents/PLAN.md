@@ -8,10 +8,11 @@
 
 ## Roadmap, ordered by vision
 
-1. **One IR.** Merge translator IR (`packages/kernel/src/ir.ts`) and convert IR
-   (`slop.convert/1`, `packages/kernel/src/convert/ir.ts`) into one canonical
-   definition; both frontends and all emitters derive from it.
-   Second IR = second definition = design wrong.
+1. **One IR — done 2027-01-02.** Translator + convert IRs merged into
+   the one canonical definition (`slop.ir/1`, `packages/kernel/src/ir.ts`);
+   preset projection (`View*`) derives via `IR_TAG_MAP` crossings,
+   convert/Rust/Blood frontends and AOT emitters consume canonical
+   nodes directly, driver/server mirrors deleted. Evidence in PRD §4.
 2. **LSP bootstrap as default.** New language = declarative definition
    + LSP harvest (symbols, types, signatures; diagnostics as
    verification oracle). Prove on Blood (anomalyco/blood) and Rust;

@@ -19,8 +19,8 @@
 // (Bash/Fish) and is reported T1. Nix mutation/loops bridge through
 // shadowing + recursion, reported T1. COBOL/Ada/Fortran/Pascal hoist
 // declarations, reported where the shape changes.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset, type Semantics } from "../preset";

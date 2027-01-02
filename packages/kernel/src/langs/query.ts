@@ -17,7 +17,7 @@
 // graph<->graph, path<->path, metrics<->metrics, pipeline<->pipeline,
 // pipeline<->select (KQL/Flux), select->graph (Cypher/GQL/Gremlin/SPARQL).
 // Everything outside each named subset is T2, never silently dropped.
-import type { Decl, Expr, Module, Stmt } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewStmt as Stmt} from "../ir";
 import { Losses } from "../loss";
 import { definePreset, type Semantics } from "../preset";
 import { sql } from "./sql";

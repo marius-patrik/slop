@@ -4,7 +4,7 @@
 // through src/file-api.ts so diagnostics + line maps come along for free.
 // See .agents/PRD.md §12 for semantics and limits.
 import { createHash } from "node:crypto";
-import { canonical } from "./ir";
+import {canonical} from "./ir";
 import type { LossReport } from "./loss";
 import { getPreset, listPresets, type LanguagePreset } from "./preset";
 import { isBinaryContent, presetForPath, type TreeFile } from "./project";

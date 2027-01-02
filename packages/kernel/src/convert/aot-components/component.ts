@@ -3,7 +3,7 @@
 // expr.ts (shared-core candidate); this file is the component-specific
 // layer: props, hook state slots, handlers, effects, JSX -> Node, child
 // components, wf1 function calls by module path.
-import type { ComponentIndex, Expr, Loss, Module, Pattern } from "../ir";
+import type { ComponentIndex, Expr, Loss, Module, Pattern } from "../../ir";
 import {
   EmitCtx, declaredNames, emitExpr, emitPatternBind, emitStmts, freeNames,
   pascal, patternNames, rustIdent, rustStr, snake,

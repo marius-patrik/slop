@@ -5,7 +5,7 @@
 // the emission set would render as a placeholder.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ComponentIndex, Module } from "../ir";
+import type { ComponentIndex, Module } from "../../ir";
 import { loadAliases, makeAssetCssReader, makeResolver } from "../frontend/resolve";
 import { lowerModule, type CssClassTable } from "../frontend/lower";
 

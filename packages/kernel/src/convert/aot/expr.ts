@@ -5,7 +5,7 @@
 // -> Rust) needs exactly this layer; at integration this file should move
 // into src/convert/aot/ unchanged and both workflows import it. The
 // component-specific layer (component.ts/jsx.ts) plugs in through EmitHooks.
-import type { Arg, Expr, Loss, Pattern, Stmt } from "../ir";
+import type { Arg, Expr, Loss, Pattern, Stmt } from "../../ir";
 import { analyzeCells, crossingFlow, regexUntranslatable, rustStr }
   from "./emit";
 import { staticImportSpecifier } from "../host";

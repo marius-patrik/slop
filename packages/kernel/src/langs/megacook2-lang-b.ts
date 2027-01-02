@@ -14,8 +14,8 @@
 // memory operands refuse. Extensions already owned elsewhere are NOT
 // claimed: .m (matlab/objc), .pl/.pm (perl), .sc (scala), .i (intercal),
 // .asm (x86-64) — those presets keep their keys; name/id still resolve.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
 import { indent, lowerModule, mergeMainDecls } from "../emit";

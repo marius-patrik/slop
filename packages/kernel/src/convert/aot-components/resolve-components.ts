@@ -4,7 +4,7 @@
 // local aliases/wrappers, namespace member tags (<Ns.Foo />) and same-file
 // components. One resolver used by every emission path; a tag that does
 // not resolve gets a named reason, never a guess.
-import type { ComponentIndex, Module } from "../ir";
+import type { ComponentIndex, Module } from "../../ir";
 import { pascal } from "../aot/expr";
 import { resolveSpecifierToModule } from "../frontend/resolve";
 

@@ -19,7 +19,7 @@
 // source form HTML-escapes. Emitters that cannot express the requested
 // escaping refuse T2 (or bridge T1 where a config note is the honest
 // answer) — never silently flip it.
-import type { Decl, Expr, Param } from "./ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewParam as Param} from "./ir";
 
 export type TplFilter = { name: string; args: Expr[] };
 

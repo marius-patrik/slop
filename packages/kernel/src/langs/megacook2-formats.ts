@@ -29,8 +29,8 @@
 // claiming name "TeX" would steal the .tex registry key), .xml stays XML
 // (DocBook keeps .dbk), .sh stays Bash (POSIX shell: no extension),
 // .pp stays Pascal (Puppet: no extension).
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T, canonical } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T, canonical} from "../ir";
 import {
   blocksToData, dataToBlocks, docDecls, emitYaml, isDocMarker,
   normalizeInlines, parseYaml, plainText,

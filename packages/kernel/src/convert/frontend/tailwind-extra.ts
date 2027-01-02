@@ -6,7 +6,7 @@
 // --background, --muted-foreground, --text-caption, --button-radius, ...).
 // A theme utility resolves to the CSS variable it names — exact, because
 // the theme defines the variable; the runtime supplies variable values.
-import type { StyleDecl } from "../ir";
+import type { StyleDecl } from "../../ir";
 import { tailwindClass } from "../../tsx-rune/ir";
 
 const SPACING: Record<string, string> = {

@@ -9,8 +9,8 @@
 // (requires/ensures/invariant/decreases), dependent/refinement types, axioms,
 // sorry/admit/holes are native T2 — never silently dropped or approximated.
 // See .agents/PRD.md §6 for the exact subset per language.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";
 

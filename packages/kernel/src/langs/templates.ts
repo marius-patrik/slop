@@ -35,7 +35,7 @@
 //   astro/svelte/vue, off for liquid/smarty/velocity/freemarker (all are
 //   config-dependent in reality; the output node's `escaped` flag is
 //   explicit and emitters use the target's raw/escaped form to keep it).
-import type { Decl, Expr, Method, Module, Param, Stmt } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewMethod as Method, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt} from "../ir";
 import { Losses } from "../loss";
 import { definePreset, type Semantics } from "../preset";
 import {

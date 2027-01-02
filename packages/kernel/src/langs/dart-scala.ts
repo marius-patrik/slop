@@ -32,8 +32,8 @@
 // inheritance/implements dropped, named arguments positional-ised,
 // annotations dropped, Set -> array, Option/Some -> value/null,
 // xs.length -> len(xs), print/println -> print, index xs(i) on Scala emit.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";

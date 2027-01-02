@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { convertProject, convertSource } from "../../packages/kernel/src/convert/frontend";
-import { EXPR_TAGS, STMT_TAGS } from "../../packages/kernel/src/convert/ir";
+import { EXPR_TAGS, STMT_TAGS } from "../../packages/kernel/src/ir";
 import { lowerModule, parseCss } from "../../packages/kernel/src/convert/frontend/lower";
 import { resolveUtilityClass } from "../../packages/kernel/src/convert/frontend/tailwind-extra";
 

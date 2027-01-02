@@ -7,7 +7,7 @@
 // not a VLQ source map, and every entry says how it was derived.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { Module, Span } from "./ir";
+import type {ViewModule as Module, Span} from "./ir";
 import { Refusal, type LossReport, type Tier } from "./loss";
 import { getPreset, type LanguagePreset } from "./preset";
 import { presetForPath, isBinaryContent } from "./project";

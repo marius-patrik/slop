@@ -1,5 +1,5 @@
 // Declarative language preset: everything a target language needs to emit
-// canonical IR (src/convert/ir.ts) as data, not code.
+// canonical IR (src/ir.ts) as data, not code.
 //
 // This is the interface LSP bootstrap derives into (.agents/PRD.md §15):
 // a language definition / LSP model fills these fields; the generic engine

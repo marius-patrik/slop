@@ -9,7 +9,7 @@ import {
   copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import type { Expr, Loss, Module, Param, Stmt } from "../ir";
+import type { Expr, Loss, Module, Param, Stmt } from "../../ir";
 import { discoverFiles, scanAppCssFiles } from "../frontend/project";
 import { lowerModule } from "../frontend/lower";
 import { loadAliases, makeAssetCssReader, makeResolver } from "../frontend/resolve";

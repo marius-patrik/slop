@@ -1,6 +1,6 @@
 // Shared lexer + expression parser. Language files supply statement/decl grammar.
-import type { Expr, Param, Span, Stmt, Type } from "./ir";
-import { T } from "./ir";
+import type {ViewExpr as Expr, ViewParam as Param, Span, ViewStmt as Stmt, ViewType as Type} from "./ir";
+import {T} from "./ir";
 import { switchToIf } from "./emit";
 
 const switchToIfCore = (subject: Expr, cases: { values: Expr[] | null; body: Stmt[] }[]): Stmt[] =>

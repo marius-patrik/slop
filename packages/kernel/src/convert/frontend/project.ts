@@ -7,7 +7,7 @@ import { join, relative } from "node:path";
 import {
   CONVERT_SCHEMA, type ComponentIndex, type ConvertBundle, type ConvertStats,
   type FunctionIndex, type Loss, type Module,
-} from "../ir";
+} from "../../ir";
 import { lowerModule, parseCss, resolveImportedClassConsts, resolveUnknownClasses, type CssClassTable, type CssSelectorRule } from "./lower";
 import { loadAliases, makeResolver } from "./resolve";
 

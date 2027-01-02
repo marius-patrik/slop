@@ -1,6 +1,6 @@
 // Shared emit helpers. Language files supply syntax tables.
-import type { Decl, Expr, Module, Stmt, Type } from "./ir";
-import { T } from "./ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewStmt as Stmt, ViewType as Type} from "./ir";
+import {T} from "./ir";
 import type { Losses } from "./loss";
 
 export const indent = (s: string, n = 1) =>

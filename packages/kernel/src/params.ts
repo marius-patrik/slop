@@ -9,7 +9,7 @@
 //   2. extractConsumedParams() — heuristic scan of source text
 //   3. IR function parameters vs. name references in the body
 //      (collectIrParamUses, scope-aware for shadowing)
-import type { Expr, Module, Stmt } from "./ir";
+import type {ViewExpr as Expr, ViewModule as Module, ViewStmt as Stmt} from "./ir";
 import { semanticHash } from "./schema-hash";
 
 export type ParamType =

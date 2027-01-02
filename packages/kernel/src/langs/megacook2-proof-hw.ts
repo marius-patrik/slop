@@ -17,8 +17,8 @@
 // Extension ownership: acl2 does NOT claim .lisp (Common Lisp owns it),
 // prism does NOT claim .pm (Perl), systemverilog does NOT claim .sv
 // (Verilog) — taxonomy still records the real-world sharing.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";

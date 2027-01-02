@@ -6,9 +6,9 @@
 // T2 (refused) cross-format. Nothing is silently dropped: code decls
 // emitted to markup bridge as a code listing (T1), document decls emitted
 // to code languages refuse via the native marker in docDecls() (T2).
-import type { Decl, Expr, Module } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module} from "../ir";
 import type { TplNode } from "../template-ir";
-import { canonical } from "../ir";
+import {canonical} from "../ir";
 import {
   blocksToData, dataToBlocks, docDecls, emitToml, emitYaml, isDocMarker,
   normalizeInlines, parseToml, parseYaml, plainText,

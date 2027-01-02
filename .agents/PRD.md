@@ -114,46 +114,51 @@ never passed. Bool printing canonicalises to `true`/`false` across
 presets. Unsupported constructs refuse T2 per-preset; subset
 translators are honest subsets, not full compilers.
 
-## 4. Intermediate representations
+## 4. The one canonical IR (`slop.ir/1`)
 
-There are currently two IRs; merging them into one canonical
-definition is roadmap item 1 (PLAN.md). Until then both are normative
-as specified here, and neither may grow a parallel sibling.
+One IR, one definition: `packages/kernel/src/ir.ts`. The former
+translator IR and convert IR merged 2027-01-02 (PLAN 1); the convert
+vocabulary is the canonical node set because it is the exact superset
+(patterns, JSX, hooks, classes, Rust/Blood constructs). Every frontend
+lifts to it and every emitter emits from it or from a named projection
+of it: 2N adapters, never N² pairs. A second IR is a second definition
+and is forbidden; neither may a parallel sibling grow.
 
-### 4.1 Translator IR (`packages/kernel/src/ir.ts`)
+- Canonical nodes are tagged objects `{k: "...", ...}`; `EXPR_TAGS` /
+  `STMT_TAGS` in `ir.ts` enumerate the set. The Rust runtime mirrors it
+  (`packages/runtime/crates/slop-runtime/src/ir.rs`); changing a tag
+  means changing that one definition and regenerating the mirror.
+- `Module`: id, imports (resolved/host/asset/unresolved + bindings),
+  exports, types, body statements, losses, lineCount, CSS data.
+  `ConvertBundle` (`slop.convert/1`) is the whole-app document in this
+  IR: modules, component/function indexes (projections of module
+  bodies, not second definitions), procedures, losses, stats.
+- Preset projection: preset lift/emit consume the `View*` subset types
+  in the same file (decl/expr/stmt, class/try/throw/new/generics,
+  async/await, imports, canonical string/collection methods).
+  `IR_TAG_MAP` enumerates every projection tag and its canonical tag;
+  `viewModuleToCanonical` / `canonicalModuleToView` are the only
+  crossings and are total — whatever cannot cross exactly (JSX/hooks/
+  match/patterns into the projection; multi-catch, generic bounds,
+  kwargs out of it) is a named Loss, never silent. `translate()`
+  crosses lift -> canonical -> projection -> emit and reports crossing
+  losses; `TranslateResult.canonicalIr` exposes the canonical module.
+- Doc/Template/Rune node trees (`doc-ir.ts`, `template-ir.ts`,
+  `tsx-rune/ir.ts`) are format projections carried as projection
+  payloads, not code IRs. Query, schema, config, build, shell, proof,
+  hardware, diagram, regex, grammar, music and esoteric formats are
+  taxonomy-registered with subset presets (§6).
+- Driver/server loss and tier types derive from the canonical `Loss` /
+  `Tier`; local mirrors were deleted in the merge.
 
-Language-neutral decl/expr/stmt IR for preset translation: modules of
-declarations (functions, classes, interfaces), statements and
-expressions including class/try/throw/new/generics, async/await,
-imports (aliases/namespace), canonical string/collection methods
-(upper/lower/trim/split/join/contains/append…). Presets lift source
-to IR and emit target from IR: 2N adapters, never N² pairs. Presets
-without native support get a reported lowering (class -> struct +
-functions T1, try/throw T2) instead of crashing or dropping.
-
-Sibling IRs for non-code formats: Doc IR (`packages/kernel/src/doc-ir.ts`, markup/
-data/style node trees) and Template IR (`packages/kernel/src/template-ir.ts`,
-templates/components). Query, schema, config, build, shell, proof,
-hardware, diagram, regex, grammar, music and esoteric formats are
-taxonomy-registered with subset presets (§6).
-
-### 4.2 Convert IR (`slop.convert/1`, `packages/kernel/src/convert/ir.ts`)
-
-JSON bundle schema for whole-app conversion. Single definition of the
-tag set in `packages/kernel/src/convert/ir.ts`; Rust runtime mirrors it
-(`packages/runtime/crates/slop-runtime/src/ir.rs`). Changing a tag means
-changing that one definition and regenerating mirrors.
-
-- `modules[]`: id (path), imports[{name, from, kind}], exports[], body[]
-- `components[]`: id, module, name, props[], hooks[], render tree
-- `functions[]`: id, module, name, params[], body[], async, generator
-- `procedures[]`: id (router path), kind query|mutation, input schema
-  (from Zod), auth, body function id
-- `styles`: resolved style declarations per node (Tailwind + inline +
-  theme tokens); class strings are not the source of truth
-- `losses[]`: {tier, construct, file, line, message}
-
-Expression/statement nodes are tagged objects `{k: "...", ...}`.
+Evidence (2027-01-02): core suite 23 pass incl. tag-map enumeration,
+Counter canonical round-trip byte-identical body with zero crossing
+losses across Python/Rust/Go/TypeScript emission, JSX projection named
+loss; Rust->IR->Blood 5 pass (fixture path fixed en route);
+convert-aot + convert-semantics 11 pass. Pre-existing failure named:
+convert-frontend tailwind-unknown expectation also fails on main
+aff4285. Range loops now project canonically (`for i in range(...)`
+in Python where a while loop was emitted before).
 
 ## 5. Kernel modules (`packages/kernel/src/`)
 
@@ -165,7 +170,7 @@ CLI entry `packages/kernel/src/cli.ts`; `bun packages/kernel/src/cli.ts --help` 
 | Module | Responsibility |
 |---|---|
 | `core/architecture.ts`, `core/index.ts` | architecture map as data; core facade |
-| `ir.ts` | translator IR (§4.1) |
+| `ir.ts` | the one canonical IR + preset projection (§4) |
 | `doc-ir.ts`, `template-ir.ts` | markup/data and template IRs |
 | `loss.ts`, `loss-algebra.ts` | loss tiers, refusal, report algebra |
 | `preset.ts` | preset definition (`definePreset`), registry lookup |
@@ -676,7 +681,7 @@ toolchain = skipped and named. Examples: `.dev/.dev/examples/add.py`/`add.ts`,
 
 | Vision element | Reality |
 |---|---|
-| Canonical IR, 2N adapters | Exists, but two IRs (§4); merge is PLAN 1 |
+| Canonical IR, 2N adapters | Exists: one canonical IR (§4), PLAN 1 done 2027-01-02 |
 | Language = preset (data) | 455 presets, mostly hand-written; spec data presets exist |
 | LSP bootstrap | Prototype harvest -> draft; not default path |
 | Non-existing languages | Possible via spec preset; no shipped example |
@@ -696,8 +701,8 @@ pixel-identical shell, whole components crate compile.
 
 ## 15. Rust frontend, preset engine, Blood target
 
-Rust is a source language into the one canonical IR (`slop.convert/1`,
-`packages/kernel/src/convert/ir.ts`); every target language is a declarative preset
+Rust is a source language into the one canonical IR (`slop.ir/1`,
+`packages/kernel/src/ir.ts`); every target language is a declarative preset
 interpreted by one generic engine. No bespoke per-language emitters.
 
 - `packages/rust-frontend` — syn-based Rust parser lowering to IR

@@ -3,7 +3,7 @@
 // so markup->markup is lift+emit through this tree, never N^2 converters.
 // Type-only import of Decl from ir.ts; ir.ts imports DocBlock type-only from
 // here — no runtime cycle either way.
-import type { Decl } from "./ir";
+import type {ViewDecl as Decl} from "./ir";
 import { Losses } from "./loss";
 
 export type DocData =

@@ -8,7 +8,7 @@
 
 ## Now
 
-- [ ] One IR: merge translator + convert IRs (PLAN 1).
+- [x] One IR: merged 2027-01-02 (`slop.ir/1`, PRD §4).
 - [ ] LSP bootstrap default path; prove on Blood + Rust, measure
       handwork replaced (PLAN 2).
 - [ ] Blood whole-app gate: macro expansion, Value/rt port or typed

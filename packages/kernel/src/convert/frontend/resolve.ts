@@ -2,7 +2,7 @@
 // Resolution is existence-checked against the conversion root (read-only).
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve as pathResolve } from "node:path";
-import type { ModuleImport } from "../ir";
+import type { ModuleImport } from "../../ir";
 import type { ImportResolver } from "./lower";
 
 export type Aliases = Record<string, string[]>;

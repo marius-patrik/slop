@@ -1,7 +1,7 @@
 // Per-module index extraction for Workflow 1: exports, declaration kinds,
 // imports and function signatures. Shared by the driver (main thread) and
 // the index worker pool so the whole tree indexes in parallel.
-import type { Expr, Module, Param } from "../ir";
+import type { Expr, Module, Param } from "../../ir";
 import { staticImportSpecifier } from "../host";
 import type { ExportKind } from "./emit";
 

@@ -17,8 +17,8 @@
 // naming the shape it needs instead of emitting plausible garbage.
 // MIDI is deliberately NOT here: it is a binary format and this preset
 // surface is text; it stays taxonomy-registered (see .agents/PRD.md appendix A).
-import type { Decl, Module, Param, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewModule as Module, ViewParam as Param, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import {
   blocksToData, dataToBlocks, docDecls, isDocMarker, parseYaml,
   type DocBlock, type DocData,

@@ -12,7 +12,7 @@ export interface ArchitectureEntry {
 }
 
 export const ARCHITECTURE: ArchitectureEntry[] = [
-  { path: "packages/kernel/src/ir.ts", layer: "core", role: "canonical translator IR" },
+  { path: "packages/kernel/src/ir.ts", layer: "core", role: "the one canonical IR + preset projection" },
   { path: "packages/kernel/src/loss.ts", layer: "core", role: "T0/T1/T2 loss report" },
   { path: "packages/kernel/src/preset.ts", layer: "core", role: "preset interface: lift/emit + mandatory semantics" },
   { path: "packages/kernel/src/spec.ts", layer: "core", role: "language as data: spec preset" },

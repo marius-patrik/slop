@@ -12,7 +12,7 @@
 //    interpreter over malbolgeInit/crazy/rotr helpers (T1 shim), because
 //    no honest structured form exists. Emit recognises the mem array.
 // Emit back recognises those shapes plus print("…") string programs.
-import type { Decl, Expr, Module, Stmt } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewStmt as Stmt} from "../ir";
 import { Losses } from "../loss";
 import { definePreset, type Semantics } from "../preset";
 

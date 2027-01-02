@@ -1,6 +1,6 @@
 // Language preset = data + lift/emit. Semantics block is mandatory:
 // undeclared overflow/division/truthiness/null/string/async/memory = invalid preset.
-import type { Module } from "./ir";
+import type {ViewModule as Module} from "./ir";
 import { Losses } from "./loss";
 
 export type Semantics = {

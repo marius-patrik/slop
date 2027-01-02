@@ -3,8 +3,8 @@
 // pointers bridged as option (T1), printf/puts <-> print, for/while/do-while,
 // goto/malloc/macros: T2 loss entries, never silent drops.
 // switch (fallthrough preserved) and ternary lower exactly/T1.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type Semantics } from "../preset";

@@ -15,7 +15,7 @@
 //   statement (LOLCODE/ArnoldC/Rockstar/INTERCAL/HQ9+): ordinary IR stmts.
 //   combinatory (Unlambda/Lazy K/Binary Lambda): apply(f, x) call trees.
 // Every preset names its subset; outside it = T2 refusal, never a guess.
-import type { Decl, Expr, Module, Stmt } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewStmt as Stmt} from "../ir";
 import { Losses } from "../loss";
 import { definePreset, type Semantics } from "../preset";
 

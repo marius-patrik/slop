@@ -23,7 +23,7 @@
 //   named remainder (DB execution, animation, ...) keeps the loss. The
 //   `remainder` text is what the loss message carries.
 
-import type { Expr } from "./ir";
+import type { Expr } from "../ir";
 
 export type HostTier = "provided" | "partial";
 

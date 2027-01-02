@@ -14,7 +14,7 @@
 // may be registered as an explicit draft (e.g. an LSP harvest) with
 // semantics missing, but composing it into a usable language preset
 // refuses until every semantics key is declared by a human/agent.
-import { canonical } from "./ir";
+import {canonical} from "./ir";
 import type { Tier } from "./loss";
 import type { LanguagePreset, Semantics } from "./preset";
 

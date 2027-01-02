@@ -1,17 +1,11 @@
-// Driver-local mirror of the slop.convert/1 contract in .agents/PRD.md §8.
-// The canonical tag set lives in src/convert/ir.ts (frontend track); when that
-// lands, this file should re-export from it instead of mirroring. Until then
-// the driver treats expression/statement trees as opaque tagged objects.
+// Driver bundle types. The IR itself is defined once in
+// packages/kernel/src/ir.ts (slop.ir/1); this file only adds the
+// driver document shape around it, deriving loss/tier from there.
+import type { Loss, Tier } from "../../ir";
+export type { Tier };
 
-export type Tier = "T0" | "T1" | "T2";
-
-export type ConvertLoss = {
-  tier: Tier;
-  construct: string;
-  file: string; // app-relative path, "" for whole-app losses
-  line: number; // 1-based, 0 when not applicable
-  message: string;
-};
+/** Canonical Loss, widened to admit T0 records at the driver boundary. */
+export type ConvertLoss = Omit<Loss, "tier"> & { tier: Tier };
 
 export type ConvertModule = {
   id: string;

@@ -3,8 +3,8 @@
 // IR; proof obligations (theorems, asserts, contracts, temporal/relational
 // formulas, rewrite rules, ghost code) are native T2, named per construct,
 // never silently dropped. See .agents/PRD.md §6.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { definePreset, type Semantics } from "../preset";
 import {

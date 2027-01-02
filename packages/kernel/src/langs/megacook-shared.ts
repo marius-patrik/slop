@@ -4,8 +4,8 @@
 // their declaration grammar + native-construct scans; this file owns the
 // brace-statement grammar, expression emit, and emit-capability scan that
 // Fe/Noir/Cadence/Frama-C/SPARK-ish bodies share.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { exprStr, incdecAssign, indent, stmtStr, type StmtOpts } from "../emit";

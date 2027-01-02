@@ -1,8 +1,8 @@
 // Go preset — lift Go to IR, emit gofmt-ish Go from IR.
 // Goroutines / channels / select are native-only (T2); switch/defer lower to if/try:
 // reported, never silently dropped. Pointers bridge via IR option (T1).
-import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewMethod as Method, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";

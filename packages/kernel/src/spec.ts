@@ -2,7 +2,7 @@
 // presetFromSpec({ name:"Kotlin", fn:"fun", let:"val", var:"var", ... })
 // Lift = keyword-normalise to TypeScript shape, reuse TS lift (T1 reported).
 // Emit = template over IR. Full hand preset later replaces it, same id.
-import type { Decl, Expr, Module, Type } from "./ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewType as Type} from "./ir";
 import { Losses } from "./loss";
 import { definePreset, getPreset, type LanguagePreset, type Semantics } from "./preset";
 import { canonicalizeMethods, exprStr, indent, mapExprs, stmtsStr, type StmtOpts } from "./emit";

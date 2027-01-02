@@ -13,7 +13,7 @@
 // client's semantic hash as accepted (a declared compat alias, never guessed
 // from version numbers alone).
 import { createHash } from "node:crypto";
-import type { Module } from "./ir";
+import type {ViewModule as Module} from "./ir";
 
 export type JsonValue =
   | null | boolean | number | string

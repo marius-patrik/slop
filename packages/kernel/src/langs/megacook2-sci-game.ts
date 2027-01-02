@@ -15,8 +15,8 @@
 // Extensions: taxonomy names kept; ".m" is already owned (Mathematica/
 // MATLAB) so Magma does not claim it; AMPL and OPL share ".mod" in the
 // taxonomy — AMPL claims it, OPL claims none rather than stealing it.
-import type { Decl, DocBlock, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, DocBlock, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { docDecls, isDocMarker, plainText, text as docText } from "../doc-ir";
 import { Losses } from "../loss";
 import { definePreset, type LanguagePreset, type Semantics } from "../preset";

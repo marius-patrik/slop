@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { lowerRustFiles } from "../../packages/kernel/src/convert/rust-frontend.ts";
 import { emitModule, rustPreset, bloodPreset, PRESETS } from "../../packages/kernel/src/convert/preset/index.ts";
 
-const fixture = "tests/fixtures/rust-blood/shapes.rs";
+const fixture = ".dev/tests/fixtures/rust-blood/shapes.rs";
 const bloodBin = process.env.BLOOD_BIN
   ?? join(process.env.HOME ?? "", "workspace/tmp-work/blood/toolchain/blood");
 

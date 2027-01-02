@@ -1,6 +1,6 @@
 // Loss / refusal — INV-1: exact, bridged-with-loss-entry, or refused. No fourth.
 // T0 exact · T1 bridged (shim/idiom change, semantics kept, reported) · T2 native-only (refuse)
-import type { Span } from "./ir";
+import type {Span} from "./ir";
 
 export type Tier = "T0" | "T1" | "T2";
 

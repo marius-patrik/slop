@@ -5,7 +5,7 @@
 // not), and named types. `calls` renames apply in callee position only
 // (e.g. res.json -> return is only valid as a call). Anything the map
 // does not cover stays verbatim and is reported T1, never silently kept.
-import type { Expr, Module } from "./ir";
+import type {ViewExpr as Expr, ViewModule as Module} from "./ir";
 import { Losses, Refusal, type LossReport } from "./loss";
 import { flattenName } from "./emit";
 import { translate, type TranslateResult } from "./translate";

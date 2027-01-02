@@ -1,5 +1,5 @@
-import type { Module } from "./ir";
-import { irHash } from "./ir";
+import type { Module as CanonicalModule, ViewModule as Module } from "./ir";
+import { canonicalModuleToView, irHash, viewModuleToCanonical } from "./ir";
 import { Losses, Refusal, type LossReport } from "./loss";
 import { getPreset, semanticsDelta, type LanguagePreset } from "./preset";
 import { lowerModule } from "./emit";
@@ -7,7 +7,10 @@ import "./langs/index";
 
 export type TranslateResult = {
   code: string;
+  /** preset projection of the one canonical IR (see ir.ts) */
   ir: Module;
+  /** the one canonical IR module every frontend/emitter derives from */
+  canonicalIr: CanonicalModule;
   irHash: string;
   report: LossReport;
 };
@@ -54,15 +57,21 @@ export function translate(
     "lang/expect", "lang/oil", // oil emitter natively handles try/ternary/func
     "lang/razor", "lang/thymeleaf", "lang/xslt", "lang/pug", "lang/haml",
     "lang/slim", "lang/astro", "lang/svelte", "lang/vue"]);
-  const module = NATIVE.has(dst.id) ? lifted.module
-    : lowerModule(lifted.module, losses, dst.name.toLowerCase());
+  // One IR: lift crosses into the canonical IR and emitters consume
+  // its preset projection. Crossing losses are named in the report.
+  const canonical = viewModuleToCanonical(lifted.module, lifted.module.name ?? "");
+  const projected = canonicalModuleToView(canonical.module);
+  for (const l of [...canonical.losses, ...projected.losses])
+    losses.add(l.tier, l.construct, l.message);
+  const module = NATIVE.has(dst.id) ? projected.module
+    : lowerModule(projected.module, losses, dst.name.toLowerCase());
   const emitted = dst.emit(module);
   losses.merge(emitted.losses);
 
   const refused = losses.tier === "T2" && !opts.allowLossy;
   const report = losses.report(src.id, dst.id, refused);
   if (refused) throw new Refusal(report);
-  return { code: emitted.code, ir: lifted.module, irHash: irHash(lifted.module), report };
+  return { code: emitted.code, ir: lifted.module, canonicalIr: canonical.module, irHash: irHash(lifted.module), report };
 }
 
 /** Non-throwing variant for UIs: refusal comes back as data. */

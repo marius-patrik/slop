@@ -8,7 +8,7 @@
 // emitted exactly is a named Loss; there are no placeholder bodies.
 import type {
   Arg, ClassMember, Expr, Loss, Module, Param, Pattern, Stmt,
-} from "../ir";
+} from "../../ir";
 import { staticImportSpecifier } from "../host";
 
 export type ExportKind = "fn" | "value" | "mutex" | "class";

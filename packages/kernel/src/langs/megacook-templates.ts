@@ -14,7 +14,7 @@
 // a..b -> range(a,b) inclusive. Anything outside the named subset
 // (extends/include/block/macro/partial/component, context-pushing
 // sections, host code blocks) is a named T2, never silently dropped.
-import type { Decl, Expr, Module, Stmt } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewStmt as Stmt} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset, type Semantics } from "../preset";

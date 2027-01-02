@@ -8,8 +8,8 @@
 // carries keywords, print, types, entry point and its T2 scan. Config/data
 // formats (Dockerfile, Makefile, HCL, CUE, sed, ...) lift to const/map/call
 // decls and refuse fn bodies on emit, like the schema presets in misc.ts.
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser, type Tok } from "../parse";
 import { definePreset, getPreset, type LanguagePreset, type Semantics } from "../preset";

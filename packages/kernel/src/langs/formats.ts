@@ -19,8 +19,8 @@
 //    redirection are native T2 in this subset (quoting/word-splitting are
 //    the semantics, so they are not faked as function calls).
 //  - stylesheet presets lift to rule/var blocks (CSS/SCSS contract).
-import type { Decl, Expr, Module, Param, Stmt, Type } from "../ir";
-import { T, canonical } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T, canonical} from "../ir";
 import {
   blocksToData, dataToBlocks, docDecls, emitYaml, isDocMarker,
   normalizeInlines, parseYaml, plainText,

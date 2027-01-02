@@ -6,7 +6,7 @@ import type {
   Arg, ClassMember, ComponentIndex, Expr, FunctionIndex, JsxAttr, Loss,
   Module, ModuleImport, NodeStyle, ObjProp, Param, Pattern, Stmt,
   StyleDecl, TypeDecl, VariantStyleDecl,
-} from "../ir";
+} from "../../ir";
 import { parseModule, type AstNode } from "./parser";
 import { HOST_BINDINGS, hostImportLossMessage } from "../host";
 

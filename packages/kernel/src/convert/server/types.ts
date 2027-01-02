@@ -6,13 +6,9 @@
 export type AuthClass = "public" | "protected" | "host";
 export type ProcedureKind = "query" | "mutation";
 
-export interface Loss {
-  tier: "T1" | "T2";
-  construct: string;
-  file: string;
-  line: number;
-  message: string;
-}
+/** Canonical IR loss (packages/kernel/src/ir.ts), not a local mirror. */
+export type { Loss } from "../../ir";
+import type { Loss } from "../../ir";
 
 export type JsonSchema = Record<string, unknown>;
 

@@ -4,8 +4,8 @@
 // interface-class; async fn/.await modelled (T1: executor/spawn not in IR);
 // unsafe/spawn/Result/`?`: T2
 // entries (never a crash) — translate() refuses unless allowLossy.
-import type { Decl, Expr, Method, Module, Param, Stmt, Type } from "../ir";
-import { T } from "../ir";
+import type {ViewDecl as Decl, ViewExpr as Expr, ViewMethod as Method, ViewModule as Module, ViewParam as Param, ViewStmt as Stmt, ViewType as Type} from "../ir";
+import {T} from "../ir";
 import { Losses } from "../loss";
 import { lex, Parser } from "../parse";
 import { definePreset } from "../preset";

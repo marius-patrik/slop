@@ -4,7 +4,7 @@
 // itself uses for imports, so call sites and definitions cannot drift.
 // Anything that cannot resolve to a real wf1 item returns a named reason;
 // the caller keeps a stub for exactly those and counts them.
-import type { Module } from "../ir";
+import type { Module } from "../../ir";
 import { sanitizeIdent } from "../aot/emit";
 import { isCopyFile, isEmitFile, moduleRustPath } from "../aot/functions";
 import { moduleInfoOf, type ModuleInfo } from "../aot/module-info";
