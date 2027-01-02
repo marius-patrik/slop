@@ -545,8 +545,50 @@ fn to_el_inh<S: Dispatch + 'static>(
             Some(Length::Px(v)) => Some(v),
             _ => None,
         };
-        e = e.pin(px(ins.left), px(ins.top), px(ins.right),
-                  px(ins.bottom));
+        // Percent translate resolves against the element's own size
+        // (CSS); Rune transforms are px and do not move the layout
+        // box the geometry snap reads, so fold it into the pin:
+        // translateY(-200%) on the fixed skip link (top:8, height
+        // ~37) must land at y=-66, not stay visible at y=16.
+        // Height estimate: explicit height, else one text line
+        // (font-size x line-height ratio) + vertical padding.
+        let (mut pin_l, mut pin_t) = (px(ins.left), px(ins.top));
+        if let Some(t) = &s.transform {
+            let est_h = match s.height {
+                Some(Length::Px(v)) => Some(v),
+                _ => {
+                    let fs = s.font_size.unwrap_or(14.0);
+                    let lh = s.line_height_ratio.unwrap_or(1.4);
+                    let pad = s.padding.map(|p| p.top + p.bottom)
+                        .unwrap_or(0.0);
+                    Some(fs * lh + pad)
+                }
+            };
+            let est_w = match s.width { Some(Length::Px(v)) => Some(v), _ => None };
+            for (name, arg, est, is_top) in [
+                ("translateY", 0usize, est_h, true),
+                ("translateX", 0usize, est_w, false),
+                ("translate", 1usize, est_h, true),
+            ] {
+                let pin = if is_top { &mut pin_t } else { &mut pin_l };
+                if let Some(open) = t.find(&format!("{name}(")) {
+                    let inner = &t[open + name.len() + 1..];
+                    if let Some(close) = inner.find(')') {
+                        let args: Vec<&str> = inner[..close]
+                            .split(|c| c == ',' || c == ' ')
+                            .filter(|a| !a.is_empty()).collect();
+                        if let (Some(a), Some(est), Some(base)) =
+                            (args.get(arg), est, *pin) {
+                            if let Some(pct) = a.strip_suffix('%')
+                                .and_then(|p| p.parse::<f32>().ok()) {
+                                *pin = Some(base + pct / 100.0 * est);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        e = e.pin(pin_l, pin_t, px(ins.right), px(ins.bottom));
         if let Some(Length::Percent(p)) = ins.left {
             e = e.left_frac(p / 100.0);
         }

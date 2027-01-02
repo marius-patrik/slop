@@ -91,6 +91,27 @@
       offset dy ~-22, profile grid row/column placement (zed
       card), flex-wrap row (export settings), skip-link
       visible, ctrl+k kbd missing.
+      Iter7/geometry3 measured (2027-01-02, VM, same checkout):
+      matched 56/57, dx 16.1/170.5, dy 18.7/260, dw 8.2/123.6,
+      dh 2.5/63, missingTexts 2 (zed desc quote form, "0 of 5
+      done" split), tree 528 nodes/83 texts, pixel exact 25.45%
+      near 81.35% MAE 17.10. Clusters: small 43, flow 6,
+      responsive 4, height 2, flex/width 1. Rune losses 73
+      (variant-extra 1576 -> 29: universal scrollbar/border
+      decls were accounting inflation, variant-prefixed extra
+      now evaluates, deduped by declaration), TUI losses 382.
+      Fixes: const cn() class bindings inline (omnibar bar flex),
+      child effects run (ctrl+k back), grid native tracks +
+      line-clamp (profile cards), flex-wrap, button label boxes,
+      absolute pin/max-height/shrink (welcome dy -22 -> -1.5),
+      skip-link percent-translate pin offset (y -63 vs React
+      -66), React.lazy awaits factory, dynamic-import lazy-UI
+      follow, shell wf1 split bins (single crate OOM).
+      Remaining ranked: omnibar internal stack (workspace/search
+      still column-stacked inside bar, search text w0), titlebar
+      "Dockflow" RepoSelector label still absent (dockflow#0
+      occurrence is the profile card), 0-of-5 vertical stack,
+      get-set-up rows dy +43, statusbar sr-only/icon boxes.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice

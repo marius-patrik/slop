@@ -12249,7 +12249,10 @@ fn react_call(rest: &str, args: &[Value]) -> Value {
         "lazy" => {
             let factory = harg(args, 0);
             Value::func(move |a: &[Value]| {
-                let loaded = factory.call(&[]);
+                // React.lazy factory returns a Promise of the module;
+                // await it (dynamic import resolves synchronously in
+                // the converted runtime) or .default reads Null.
+                let loaded = await_value(factory.call(&[]));
                 let comp = loaded.get("default");
                 if comp.is_callable() {
                     comp.call(a)

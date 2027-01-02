@@ -217,12 +217,24 @@ if (import.meta.main) { await (async () => {
       }
     // Dynamic import() literals (locale bundles, lazy panels) are
     // real dependencies: follow them into the closure or the
-    // resolved namespace has nothing to resolve to.
+    // resolved namespace has nothing to resolve to. Followed even
+    // out of static scope (React.lazy targets live in plugin
+    // components/; widening static scope to all plugin components
+    // blew the closure to the 6000 cap) — their own static imports
+    // still obey inScope.
     const dynSpecs = [...src.matchAll(/import\(\s*['"]([^'"]+)['"]\s*\)/g)]
       .map((m) => m[1]!);
     for (const spec of dynSpecs) {
       const t = resolver(spec, f);
-      if (t.resolved && inScope(t.resolved) && !wf1Files.has(t.resolved)) {
+      // Only lazy UI/locale targets: following every dynamic
+      // import pulls server/plugin function trees into the shell
+      // crate (3288 files, converted-app OOM) for code the shell
+      // never renders.
+      const lazyUi = t.resolved && (t.resolved.endsWith(".tsx") ||
+        /\/(components|i18n|locales?)\//.test(t.resolved) ||
+        /\.(json|ya?ml)$/.test(t.resolved));
+      if (t.resolved && (inScope(t.resolved) || lazyUi) &&
+          !wf1Files.has(t.resolved)) {
         wf1Files.add(t.resolved); queue.push(t.resolved);
       }
     }
@@ -238,6 +250,11 @@ if (import.meta.main) { await (async () => {
   const wf1Dir = join(dirname(outDir), "dockflow-shell-functions");
   const wf1 = await convertFunctions(DOCKFLOW, wf1Dir, {
     includeFiles: wf1Files,
+    // Split + cap bins: one 3,240-module converted-app crate
+    // OOM-kills rustc in the VM (SIGKILL at the 6GB cap).
+    splitCrates: true,
+    maxModulesPerCrate: 800,
+    maxSourceBytesPerCrate: 8_000_000,
     surfaceNodePath: tomlPath(join(SURFACES, "crates/surface-node")),
   });
   console.log(`wf1: ${wf1.modulesEmitted} modules, ` +
