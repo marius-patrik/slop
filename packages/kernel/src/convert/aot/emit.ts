@@ -1113,7 +1113,9 @@ export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "f
       "rt::arg(&__args_vec,");
     const clones = [...scope.locals].map((n) =>
       `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
-      (scope.thisName ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
+      (scope.thisName && (containsKind(fn.body, new Set(["this"]))
+        || containsKind(fn.exprBody, new Set(["this"])))
+        ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
     return `{ ${clones} rt::spawn_async({ let __args_vec: Vec<Value> = __args.to_vec(); ` +
       `move || -> Value { ${asyncPrologue}\n${body}\nValue::Undefined } }) }`;
   }
