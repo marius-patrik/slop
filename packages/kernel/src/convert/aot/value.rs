@@ -752,6 +752,15 @@ impl Value {
             Value::Num(n) => Node::text(fmt_num(*n)),
             Value::Object(_) if self.get("__jsx").truthy() =>
                 jsx_to_node(self),
+            // An async component / lazy host result is a Promise in
+            // child position: React suspends (renders the fallback,
+            // here nothing yet) — never the JS stringification
+            // "[object Promise]" as visible text (7 stray texts in
+            // the shell tree). Settled values render their value.
+            Value::Promise(p) => match p.peek() {
+                Some(Ok(v)) => v.to_node_shallow(),
+                _ => Node::new(Kind::Fragment),
+            },
             other => Node::text(other.to_string_js()),
         }
     }
@@ -1024,7 +1033,10 @@ pub fn jsx_to_node(el: &Value) -> Node {
                 "__style" => {
                     if let Value::Object(decls) = &v {
                         for (prop, val) in decls.lock().unwrap().clone() {
-                            node.style.extra.insert(prop,
+                            // React style keys are camelCase; the
+                            // surface resolver keys on kebab-case.
+                            node.style.extra.insert(
+                                __rt_property_name(&prop),
                                 val.to_string_js());
                         }
                     }
@@ -1039,7 +1051,8 @@ pub fn jsx_to_node(el: &Value) -> Node {
                 "style" => {
                     if let Value::Object(decls) = &v {
                         for (prop, val) in decls.lock().unwrap().clone() {
-                            node.style.extra.insert(prop,
+                            node.style.extra.insert(
+                                __rt_property_name(&prop),
                                 val.to_string_js());
                         }
                     }
@@ -2195,6 +2208,62 @@ pub fn json_parse(s: &str) -> Value {
 fn marker_obj(name: &str) -> Value {
     Value::object(vec![("__global".into(), Value::Str(name.into()))])
 }
+
+/// The one viewport the converted app renders into: window.innerWidth/
+/// innerHeight and matchMedia read it, the surface env
+/// (surface_node::SurfaceEnv) is seeded from the same size by the
+/// emitter, so JS breakpoint logic (useIsMobile, chrome plans,
+/// sidebar auto-collapse) and CSS variant resolution shed at the
+/// same width. Without it innerWidth was Undefined, every
+/// `width < threshold` comparison was NaN-false, and nothing ever
+/// shed. Default matches SurfaceEnv::default (1280x800); the shell
+/// emitter sets the snapshot size before first render.
+static VIEWPORT: Mutex<(f64, f64)> = Mutex::new((1280.0, 800.0));
+pub fn __rt_set_viewport(width: f64, height: f64) {
+    *VIEWPORT.lock().unwrap() = (width, height);
+}
+pub fn __rt_viewport() -> (f64, f64) { *VIEWPORT.lock().unwrap() }
+
+fn match_media(query: &str) -> bool {
+    let (w, h) = __rt_viewport();
+    // Comma = disjunction, `and` = conjunction of (feature: value).
+    query.split(',').any(|alt| {
+        alt.split(" and ").all(|part| {
+            let part = part.trim().trim_matches(|c| c == '(' || c == ')');
+            let Some((feature, value)) = part.split_once(':') else {
+                return matches!(part, "screen" | "all");
+            };
+            let value = value.trim();
+            let px = value.strip_suffix("px")
+                .and_then(|n| n.trim().parse::<f64>().ok())
+                .or_else(|| value.strip_suffix("rem")
+                    .and_then(|n| n.trim().parse::<f64>().ok())
+                    .map(|n| n * 16.0));
+            match feature.trim() {
+                "min-width" => px.map(|p| w >= p).unwrap_or(false),
+                "max-width" => px.map(|p| w <= p).unwrap_or(false),
+                "min-height" => px.map(|p| h >= p).unwrap_or(false),
+                "max-height" => px.map(|p| h <= p).unwrap_or(false),
+                "prefers-reduced-motion" => value == "no-preference",
+                "prefers-color-scheme" => value == "dark",
+                "pointer" => value == "fine",
+                "hover" => value == "hover",
+                _ => false,
+            }
+        })
+    })
+}
+fn media_query_list(query: String) -> Value {
+    Value::object(vec![
+        ("matches".into(), Value::Bool(match_media(&query))),
+        ("media".into(), Value::Str(query)),
+        ("addEventListener".into(), Value::func(|_| Value::Undefined)),
+        ("removeEventListener".into(), Value::func(|_| Value::Undefined)),
+        ("addListener".into(), Value::func(|_| Value::Undefined)),
+        ("removeListener".into(), Value::func(|_| Value::Undefined)),
+        ("dispatchEvent".into(), Value::func(|_| Value::Bool(true))),
+    ])
+}
 fn callable_marker(name: &str) -> Value {
     Value::object(vec![("__global".into(), Value::Str(name.into())),
         ("__callable".into(), Value::Bool(true))])
@@ -2433,6 +2502,20 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("Bun", "version") => Some(Value::Str("slop-rt".into())),
         ("Bun", _) => Some(Value::func(|_| panic!(
             "slop rt: Bun API is a host binding, not yet provided"))),
+        // window / globalThis viewport surface (see VIEWPORT above).
+        ("globalThis", "innerWidth") | ("globalThis", "outerWidth") =>
+            Some(Value::Num(__rt_viewport().0)),
+        ("globalThis", "innerHeight") | ("globalThis", "outerHeight") =>
+            Some(Value::Num(__rt_viewport().1)),
+        ("globalThis", "devicePixelRatio") => Some(Value::Num(1.0)),
+        ("globalThis", "scrollX") | ("globalThis", "scrollY") =>
+            Some(Value::Num(0.0)),
+        ("globalThis", "matchMedia") => f(|a|
+            media_query_list(arg(a, 0).to_string_js())),
+        ("globalThis", "addEventListener")
+        | ("globalThis", "removeEventListener") =>
+            f(|_| Value::Undefined),
+        ("globalThis", "dispatchEvent") => f(|_| Value::Bool(true)),
         ("globalThis", _) => None,
         _ => None,
     }
@@ -2663,6 +2746,11 @@ pub fn global(name: &str) -> Value {
         "structuredClone" => Value::func(|a| arg(a, 0)),
         "fetch" => Value::func(|a| host_dispatch("fetch", a)),
         "globalThis" | "window" | "self" => marker_obj("globalThis"),
+        "innerWidth" | "outerWidth" => Value::Num(__rt_viewport().0),
+        "innerHeight" | "outerHeight" => Value::Num(__rt_viewport().1),
+        "devicePixelRatio" => Value::Num(1.0),
+        "matchMedia" => Value::func(|a|
+            media_query_list(arg(a, 0).to_string_js())),
         "document" | "navigator" | "localStorage" | "sessionStorage" =>
             marker_obj(name),
         "process" => Value::object(vec![
@@ -2844,18 +2932,243 @@ pub fn __rt_lazy_element(name: &str, f: Box<dyn FnOnce() -> Node>) -> Node {
     n
 }
 /// Render every lazy element in a tree (depth-first, in order).
-pub fn __rt_materialize(mut n: Node) -> Node {
+pub fn __rt_materialize(n: Node) -> Node {
+    materialize_in(n, &[])
+}
+fn materialize_in(mut n: Node, ancestors: &[Node]) -> Node {
     if let Some(id) = n.attrs.get("__lazy").and_then(|v| v.as_u64()) {
         if std::env::var_os("SLOP_TRACE_LAZY").is_some() {
             eprintln!("lazy {}", n.attrs.get("component")
                 .map(|v| v.to_string()).unwrap_or_default());
         }
         if let Some(f) = take_lazy_element(id) {
-            return __rt_materialize(f());
+            return materialize_in(f(), ancestors);
         }
     }
-    n.children = n.children.into_iter().map(__rt_materialize).collect();
+    apply_selector_rules(&mut n, ancestors);
+    let mut chain: Vec<Node> = ancestors.to_vec();
+    // Ancestors only need tag/attrs for selector matching.
+    let mut self_ref = n.clone();
+    self_ref.children = Vec::new();
+    chain.push(self_ref);
+    n.children = n.children.into_iter()
+        .map(|c| materialize_in(c, &chain)).collect();
     n
+}
+
+/// App CSS selector rules as data: (selector, at-rule variant, decls).
+/// Rules whose subject is not a lone class cannot flatten into the
+/// class table; they match here against node tag/attrs + ancestors
+/// (the chrome shedding/element-height rules are attribute
+/// selectors). Matchable subset: tag/*, .class, #id, [attr],
+/// [attr=value], :not(compound), descendant and child combinators.
+/// Anything else never matches (emission filters state/structural
+/// pseudo-classes out of the table).
+pub type __RtSelectorRules =
+    &'static [(&'static str, &'static str,
+                &'static [(&'static str, &'static str)])];
+static SELECTOR_RULES: std::sync::OnceLock<__RtSelectorRules> =
+    std::sync::OnceLock::new();
+pub fn __rt_register_selector_rules(rules: __RtSelectorRules) {
+    let _ = SELECTOR_RULES.set(rules);
+}
+
+#[derive(Debug, Clone)]
+enum SimpleSel {
+    Tag(String),
+    Class(String),
+    Id(String),
+    Attr(String, Option<String>),
+    Not(Vec<SimpleSel>),
+}
+#[derive(Debug, Clone)]
+struct ParsedRule {
+    /// (child combinator to previous compound, compound) left-to-right
+    compounds: Vec<(bool, Vec<SimpleSel>)>,
+    variant: &'static str,
+    decls: &'static [(&'static str, &'static str)],
+}
+fn parse_compound(s: &str) -> Option<Vec<SimpleSel>> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let (simple, tail) = if let Some(r) = rest.strip_prefix('.') {
+            let end = r.find(|c: char| !c.is_ascii_alphanumeric()
+                && c != '-' && c != '_').unwrap_or(r.len());
+            if end == 0 { return None; }
+            (SimpleSel::Class(r[..end].to_string()), &r[end..])
+        } else if let Some(r) = rest.strip_prefix('#') {
+            let end = r.find(|c: char| !c.is_ascii_alphanumeric()
+                && c != '-' && c != '_').unwrap_or(r.len());
+            if end == 0 { return None; }
+            (SimpleSel::Id(r[..end].to_string()), &r[end..])
+        } else if let Some(r) = rest.strip_prefix('[') {
+            let end = r.find(']')?;
+            let inner = &r[..end];
+            let simple = match inner.split_once('=') {
+                Some((k, v)) => SimpleSel::Attr(k.trim().to_string(),
+                    Some(v.trim().trim_matches(|c| c == '"' || c == '\'')
+                        .to_string())),
+                None => SimpleSel::Attr(inner.trim().to_string(), None),
+            };
+            (simple, &r[end + 1..])
+        } else if let Some(r) = rest.strip_prefix(":not(") {
+            let end = r.find(')')?;
+            (SimpleSel::Not(parse_compound(&r[..end])?), &r[end + 1..])
+        } else if rest.starts_with(':') {
+            return None;
+        } else {
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric()
+                && c != '-' && c != '_' && c != '*').unwrap_or(rest.len());
+            if end == 0 { return None; }
+            (SimpleSel::Tag(rest[..end].to_lowercase()), &rest[end..])
+        };
+        out.push(simple);
+        rest = tail;
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+fn parse_selector(sel: &str) -> Option<Vec<(bool, Vec<SimpleSel>)>> {
+    // Split on top-level combinators (bracket/paren aware).
+    let mut parts: Vec<(bool, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut child_next = false;
+    let mut depth = 0i32;
+    let mut chars = sel.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '[' | '(' => { depth += 1; cur.push(c); }
+            ']' | ')' => { depth -= 1; cur.push(c); }
+            '>' if depth == 0 => {
+                if !cur.trim().is_empty() {
+                    parts.push((child_next, cur.trim().to_string()));
+                    cur = String::new();
+                }
+                child_next = true;
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.trim().is_empty() {
+                    parts.push((child_next, cur.trim().to_string()));
+                    cur = String::new();
+                    child_next = false;
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push((child_next, cur.trim().to_string()));
+    }
+    let mut out = Vec::new();
+    for (child, compound) in parts {
+        out.push((child, parse_compound(&compound)?));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+fn parsed_selector_rules() -> &'static [ParsedRule] {
+    static PARSED: std::sync::OnceLock<Vec<ParsedRule>> =
+        std::sync::OnceLock::new();
+    PARSED.get_or_init(|| {
+        SELECTOR_RULES.get().map(|rules| rules.iter()
+            .filter_map(|(sel, variant, decls)| parse_selector(sel)
+                .map(|compounds| ParsedRule {
+                    compounds, variant, decls }))
+            .collect()).unwrap_or_default()
+    })
+}
+fn attr_string(n: &Node, key: &str) -> Option<String> {
+    match n.attrs.get(key) {
+        // React renders null/false attributes as absent.
+        None | Some(serde_json::Value::Null)
+        | Some(serde_json::Value::Bool(false)) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Bool(true)) => Some(String::new()),
+        Some(v) => Some(v.to_string()),
+    }
+}
+fn compound_matches(compound: &[SimpleSel], n: &Node) -> bool {
+    compound.iter().all(|simple| match simple {
+        SimpleSel::Tag(t) => t == "*"
+            || attr_string(n, "tag").map(|x| x.to_lowercase())
+                .as_deref() == Some(t.as_str()),
+        SimpleSel::Class(c) => ["class", "class_name", "className"]
+            .iter().any(|k| attr_string(n, k)
+                .map(|v| v.split_whitespace().any(|x| x == c))
+                .unwrap_or(false)),
+        SimpleSel::Id(i) => attr_string(n, "id").as_deref()
+            == Some(i.as_str()),
+        SimpleSel::Attr(k, want) => match (attr_string(n, k), want) {
+            (Some(_), None) => true,
+            (Some(v), Some(w)) => &v == w,
+            _ => false,
+        },
+        SimpleSel::Not(inner) => !compound_matches(inner, n),
+    })
+}
+fn selector_matches(rule: &ParsedRule, n: &Node, ancestors: &[Node])
+    -> bool {
+    // Right-to-left: subject matches n, earlier compounds match
+    // ancestors (direct parent for >, any ancestor otherwise).
+    let mut idx = rule.compounds.len();
+    if idx == 0 { return false; }
+    idx -= 1;
+    if !compound_matches(&rule.compounds[idx].1, n) { return false; }
+    let mut anc = ancestors.len();
+    while idx > 0 {
+        let child = rule.compounds[idx].0;
+        idx -= 1;
+        if child {
+            if anc == 0
+                || !compound_matches(&rule.compounds[idx].1,
+                                     &ancestors[anc - 1]) {
+                return false;
+            }
+            anc -= 1;
+        } else {
+            let mut found = false;
+            while anc > 0 {
+                anc -= 1;
+                if compound_matches(&rule.compounds[idx].1,
+                                    &ancestors[anc]) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found { return false; }
+        }
+    }
+    true
+}
+fn apply_selector_rules(n: &mut Node, ancestors: &[Node]) {
+    let rules = parsed_selector_rules();
+    if rules.is_empty() { return; }
+    // Declarations already in extra (inline style objects, dynamic
+    // classes) win over selector rules; selector rules override
+    // each other in source order, and typed class decls via the
+    // resolver's extra application (unlayered app CSS beats layered
+    // utilities).
+    let preexisting: std::collections::HashSet<String> =
+        n.style.extra.keys().cloned().collect();
+    for rule in rules {
+        if !selector_matches(rule, n, ancestors) { continue; }
+        for (prop, value) in rule.decls {
+            if rule.variant.is_empty() {
+                if !preexisting.contains(*prop) {
+                    n.style.extra.insert(prop.to_string(),
+                                         value.to_string());
+                }
+            } else {
+                let layer = n.style.variants
+                    .entry(rule.variant.to_string())
+                    .or_insert_with(|| Box::new(Style::default()));
+                if !layer.extra.contains_key(*prop)
+                    || !preexisting.contains(*prop) {
+                    layer.extra.insert(prop.to_string(),
+                                       value.to_string());
+                }
+            }
+        }
+    }
 }
 fn take_lazy_element(id: u64) -> Option<Box<dyn FnOnce() -> Node>> {
     LAZY_ELEMENTS.with(|m| m.borrow_mut().remove(&id))

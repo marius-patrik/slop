@@ -26,6 +26,20 @@ export type CvaDef = {
 export type CssClassTable = Record<string,
   { decls: StyleDecl[]; variantDecls: VariantStyleDecl[] }>;
 
+/** One app-CSS selector rule whose subject is not a lone class
+ *  (`[data-shell-region="statusbar"] > [data-shell-element="git-status"]`,
+ *  `@media (max-width: 900px) { ... }`): it cannot flatten into the
+ *  class table, so it travels as data and the runtime matches it
+ *  against node tag/attrs + ancestors at materialize time. Dropping
+ *  these silently lost every attribute-selector chrome rule
+ *  (statusbar shedding, titlebar element height). */
+export type CssSelectorRule = {
+  selector: string;
+  /** enclosing at-rule variant, e.g. "@media (max-width: 900px)" */
+  variant: string | null;
+  decls: StyleDecl[];
+};
+
 class Ctx {
   losses: Loss[] = [];
   cssClasses: CssClassTable = {};
@@ -805,8 +819,10 @@ export type LoweredModule = {
  *  nested rules (&:hover, descendants) and @apply expand. */
 export function parseCss(text: string):
     { classes: CssClassTable; vars: Record<string, string>;
-      darkVars: Record<string, string> } {
+      darkVars: Record<string, string>;
+      selectorRules: CssSelectorRule[] } {
   const classes: CssClassTable = {};
+  const selectorRules: CssSelectorRule[] = [];
   const vars: Record<string, string> = {};
   const darkVars: Record<string, string> = {};
   // Custom properties are scoped: only :root/html/@theme definitions
@@ -941,6 +957,20 @@ export function parseCss(text: string):
         for (const cls of subjects)
           addDecls(cls, [atVariant, `selector:${sel}`]
             .filter(Boolean).join(":"), decls);
+        // The rule as data for runtime selector matching: subject
+        // classes alone cannot express attribute/tag/ancestor
+        // conditions, and a subject with no class at all
+        // ([data-shell-element="git-status"]) previously vanished.
+        // The innermost-rule rescan below re-finds @media rules
+        // without their at-rule context; an unconditional copy of a
+        // conditional rule would apply at every width, so it is
+        // dropped when the structured parse already recorded it.
+        if (decls.length && !selectorRules.some((r) =>
+            r.selector === sel
+            && JSON.stringify(r.decls) === JSON.stringify(decls)
+            && (r.variant === atVariant
+              || (atVariant === null && r.variant !== null))))
+          selectorRules.push({ selector: sel, variant: atVariant, decls });
         // Anchor classes (.row:hover .meta): known selector anchors
         // with no declarations of their own.
         for (const m of sel.matchAll(/\.([A-Za-z_][\w-]*)/g))
@@ -1028,7 +1058,7 @@ export function parseCss(text: string):
       continue;
     applyRule(prelude, rm[2]!, null);
   }
-  return { classes, vars, darkVars };
+  return { classes, vars, darkVars, selectorRules };
 }
 
 export function lowerModule(id: string, source: string,
