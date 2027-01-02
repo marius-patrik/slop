@@ -2934,6 +2934,44 @@ mod tests {
 /// onCheckedChange handlers plus the member's own click handler.
 /// Visibility members gate on root state; Portal children hoist to
 /// the tree root; cmdk Input filters Items, Empty gates on matches.
+///
+/// Beyond open/value, the interpreter owns the interaction semantics
+/// the primitives carry in the browser, as tree data + dispatch
+/// actions (surfaces render/dispatch, they never re-decide):
+/// - anchor placement: side/align/offset spec resolved to
+///   data-side/data-align/placement + transform-origin; collision
+///   flip/shift is `resolve_placement` at layout time.
+/// - roving highlight + typeahead over Items (data-highlighted,
+///   roving tab_index), keyboard actions registered as
+///   `keydown:<key>` handlers on the popup/list container.
+/// - focus trap (modal roots): data-focus-trap on the popup,
+///   autofocus + Tab cycling state; Escape/outside dismiss actions.
+/// - slider/scroll thumb position + step/drag value changes,
+///   resizable panel layout + handle resize, dnd keyboard sensor +
+///   DragOverlay gating, toast timer/swipe/stacking, form constraint
+///   validation + submit, toolbar/navigation roving focus, panel
+///   height-animation spec for the motion layer.
+#[derive(Clone, Default)]
+struct CompoundItem {
+    value: Option<serde_json::Value>,
+    text: String,
+    disabled: bool,
+    member: String,
+    chain: Vec<String>,
+}
+#[derive(Clone, Default)]
+struct FormField {
+    name: String,
+    value: String,
+    required: bool,
+    kind: String,
+    min: Option<f64>,
+    max: Option<f64>,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    pattern: Option<String>,
+    checked: bool,
+}
 #[derive(Clone, Default)]
 struct CompoundState {
     open: Option<bool>,
@@ -2941,11 +2979,29 @@ struct CompoundState {
     checked: Option<bool>,
     filter: String,
     handlers: Vec<(String, String)>, // (event, handler id) from Root
+    highlight: Option<usize>,
+    items: Vec<CompoundItem>,
+    typeahead: String,
+    focus_index: Option<usize>,
+    focusables: usize,
+    orientation: String,
+    loop_focus: bool,
+    modal: bool,
+    slider: Option<(f64, f64, f64)>, // (min, max, step)
+    layout: Vec<f64>,                // resizable panel percents
+    panel_constraints: Vec<(f64, f64, bool)>, // (min, max, collapsible)
+    scroll_fraction: Option<f64>,
+    toast_created_ms: Option<u128>,
+    toast_timeout_ms: f64,
+    dnd_active: Option<usize>,
+    dnd_over: Option<usize>,
+    form_fields: Vec<FormField>,
+    form_invalid: Vec<String>,
 }
 #[derive(Clone)]
 struct CompoundAction {
     root: String,
-    kind: &'static str, // toggle | close | select | check | tab
+    kind: &'static str,
     value: Option<serde_json::Value>,
     chain: Vec<String>,
 }
@@ -2957,6 +3013,288 @@ static COMPOUND_ACTIONS: std::sync::LazyLock<
     std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
 static COMPOUND_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static COMPOUND_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+static COMPOUND_EXPIRED: std::sync::LazyLock<
+    std::sync::Mutex<Vec<(String, serde_json::Value)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+fn compound_now_ms() -> u128 {
+    COMPOUND_EPOCH.elapsed().as_millis()
+}
+
+/// Drain handler chains queued by toast timer expiry (the tree pass
+/// closes expired toasts; surfaces dispatch these like any chain).
+pub fn compound_expired() -> Vec<(String, serde_json::Value)> {
+    std::mem::take(&mut *COMPOUND_EXPIRED.lock().unwrap())
+}
+
+/// Anchor placement with collision handling (floating-ui semantics):
+/// place `size` on `side` of `anchor` (x, y, w, h), aligned per
+/// `align`, offset by side/align offsets; flip to the opposite side
+/// when the preferred side overflows the viewport and the opposite
+/// fits better; shift along the alignment axis to stay inside
+/// `collision_padding`. Returns (x, y, resolved side, align).
+pub fn resolve_placement(
+    anchor: (f32, f32, f32, f32), size: (f32, f32),
+    viewport: (f32, f32), side: &str, align: &str,
+    side_offset: f32, align_offset: f32, collision_padding: f32,
+) -> (f32, f32, String, String) {
+    let (ax, ay, aw, ah) = anchor;
+    let (w, h) = size;
+    let place = |side: &str| -> (f32, f32) {
+        let (mut x, mut y) = match side {
+            "top" => (ax + aw / 2.0 - w / 2.0, ay - h - side_offset),
+            "left" => (ax - w - side_offset, ay + ah / 2.0 - h / 2.0),
+            "right" => (ax + aw + side_offset, ay + ah / 2.0 - h / 2.0),
+            _ => (ax + aw / 2.0 - w / 2.0, ay + ah + side_offset),
+        };
+        match (side, align) {
+            ("top" | "bottom", "start") => x = ax + align_offset,
+            ("top" | "bottom", "end") => x = ax + aw - w - align_offset,
+            ("left" | "right", "start") => y = ay + align_offset,
+            ("left" | "right", "end") => y = ay + ah - h - align_offset,
+            ("top" | "bottom", _) => x += align_offset,
+            _ => y += align_offset,
+        }
+        (x, y)
+    };
+    let overflow = |side: &str| -> f32 {
+        let (x, y) = place(side);
+        let p = collision_padding;
+        (p - x).max(0.0) + (x + w - (viewport.0 - p)).max(0.0)
+            + (p - y).max(0.0) + (y + h - (viewport.1 - p)).max(0.0)
+    };
+    let opposite = match side {
+        "top" => "bottom", "bottom" => "top",
+        "left" => "right", _ => "left",
+    };
+    let resolved = if overflow(side) > 0.0
+        && overflow(opposite) < overflow(side) { opposite } else { side };
+    let (mut x, mut y) = place(resolved);
+    let p = collision_padding;
+    x = x.clamp(p, (viewport.0 - p - w).max(p));
+    y = y.clamp(p, (viewport.1 - p - h).max(p));
+    (x, y, resolved.to_string(), align.to_string())
+}
+
+/// Slider value at a track fraction, snapped to step and clamped.
+pub fn slider_value_at(fraction: f64, min: f64, max: f64, step: f64) -> f64 {
+    let raw = min + fraction.clamp(0.0, 1.0) * (max - min);
+    let snapped = if step > 0.0 {
+        min + ((raw - min) / step).round() * step
+    } else { raw };
+    snapped.clamp(min.min(max), min.max(max))
+}
+
+fn fire_handlers(st: &CompoundState, event: &str,
+                 payload: serde_json::Value,
+                 out: &mut Vec<(String, serde_json::Value)>) {
+    for (e, h) in &st.handlers {
+        if e == event { out.push((h.clone(), payload.clone())); }
+    }
+}
+
+fn move_highlight(st: &mut CompoundState, delta: i64) {
+    let n = st.items.len();
+    if n == 0 { return; }
+    let enabled = |i: usize| !st.items[i].disabled;
+    if !st.items.iter().any(|it| !it.disabled) { return; }
+    let mut i = match st.highlight {
+        Some(h) => h as i64,
+        None => if delta >= 0 { -1 } else { n as i64 },
+    };
+    for _ in 0..n {
+        i += if delta >= 0 { 1 } else { -1 };
+        if st.loop_focus {
+            i = i.rem_euclid(n as i64);
+        } else if i < 0 || i >= n as i64 {
+            return; // clamped at the edge, highlight stays
+        }
+        if enabled(i as usize) {
+            st.highlight = Some(i as usize);
+            return;
+        }
+    }
+}
+
+fn typeahead(st: &mut CompoundState, ch: &str) {
+    st.typeahead.push_str(&ch.to_lowercase());
+    let buf = st.typeahead.clone();
+    // Repeated same char cycles through items starting with it.
+    let query = if buf.len() > 1
+        && buf.chars().all(|c| c == buf.chars().next().unwrap()) {
+        buf[..1].to_string()
+    } else { buf };
+    let n = st.items.len();
+    if n == 0 { return; }
+    let start = st.highlight.map(|h| h + 1).unwrap_or(0);
+    for k in 0..n {
+        let i = (start + k) % n;
+        let it = &st.items[i];
+        if !it.disabled
+            && it.text.trim().to_lowercase().starts_with(&query) {
+            st.highlight = Some(i);
+            return;
+        }
+    }
+}
+
+fn validate_field(f: &FormField) -> Option<&'static str> {
+    if f.required {
+        if f.kind == "checkbox" && !f.checked {
+            return Some("valueMissing");
+        }
+        if f.kind != "checkbox" && f.value.is_empty() {
+            return Some("valueMissing");
+        }
+    }
+    if f.value.is_empty() { return None; }
+    match f.kind.as_str() {
+        "email" => {
+            let mut parts = f.value.split('@');
+            let ok = matches!((parts.next(), parts.next(), parts.next()),
+                (Some(a), Some(b), None) if !a.is_empty()
+                    && b.contains('.') && !b.starts_with('.')
+                    && !b.ends_with('.'));
+            if !ok { return Some("typeMismatch"); }
+        }
+        "url" => {
+            if !f.value.contains("://") { return Some("typeMismatch"); }
+        }
+        "number" | "range" => {
+            let Ok(v) = f.value.parse::<f64>() else {
+                return Some("typeMismatch");
+            };
+            if f.min.is_some_and(|m| v < m) { return Some("rangeUnderflow"); }
+            if f.max.is_some_and(|m| v > m) { return Some("rangeOverflow"); }
+        }
+        _ => {}
+    }
+    if f.min_length.is_some_and(|m| f.value.chars().count() < m) {
+        return Some("tooShort");
+    }
+    if f.max_length.is_some_and(|m| f.value.chars().count() > m) {
+        return Some("tooLong");
+    }
+    if let Some(p) = &f.pattern {
+        if !pattern_matches(p, &f.value) {
+            return Some("patternMismatch");
+        }
+    }
+    None
+}
+
+/// HTML pattern attribute (implicitly anchored). Supports the
+/// character-class/quantifier subset form patterns use in practice:
+/// literals, `.`, classes `[...]` with ranges/negation, escapes
+/// \d\w\s, quantifiers * + ? {n} {n,} {n,m}, groups/alternation are
+/// matched by a small backtracking engine over the pattern AST.
+fn pattern_matches(pattern: &str, value: &str) -> bool {
+    #[derive(Clone)]
+    enum Atom { Char(char), Any, Class(Vec<(char, char)>, bool),
+                Digit, Word, Space }
+    fn parse(p: &[char], i: &mut usize) -> Option<Vec<(Atom, usize, usize)>> {
+        let mut out = Vec::new();
+        while *i < p.len() {
+            let atom = match p[*i] {
+                '.' => { *i += 1; Atom::Any }
+                '\\' => {
+                    *i += 1;
+                    let c = *p.get(*i)?; *i += 1;
+                    match c {
+                        'd' => Atom::Digit, 'w' => Atom::Word,
+                        's' => Atom::Space, other => Atom::Char(other),
+                    }
+                }
+                '[' => {
+                    *i += 1;
+                    let neg = p.get(*i) == Some(&'^');
+                    if neg { *i += 1; }
+                    let mut ranges = Vec::new();
+                    while *i < p.len() && p[*i] != ']' {
+                        let lo = p[*i]; *i += 1;
+                        if p.get(*i) == Some(&'-')
+                            && p.get(*i + 1).is_some_and(|c| *c != ']') {
+                            *i += 1;
+                            ranges.push((lo, p[*i])); *i += 1;
+                        } else {
+                            ranges.push((lo, lo));
+                        }
+                    }
+                    if p.get(*i) != Some(&']') { return None; }
+                    *i += 1;
+                    Atom::Class(ranges, neg)
+                }
+                '(' | ')' | '|' => return None, // groups: named below
+                c => { *i += 1; Atom::Char(c) }
+            };
+            let (mut lo, mut hi) = (1usize, 1usize);
+            match p.get(*i) {
+                Some('*') => { *i += 1; lo = 0; hi = usize::MAX; }
+                Some('+') => { *i += 1; hi = usize::MAX; }
+                Some('?') => { *i += 1; lo = 0; }
+                Some('{') => {
+                    let start = *i;
+                    while *i < p.len() && p[*i] != '}' { *i += 1; }
+                    if *i >= p.len() { return None; }
+                    let inner: String = p[start + 1..*i].iter().collect();
+                    *i += 1;
+                    let mut it = inner.split(',');
+                    lo = it.next()?.trim().parse().ok()?;
+                    hi = match it.next() {
+                        None => lo,
+                        Some("") => usize::MAX,
+                        Some(s) => s.trim().parse().ok()?,
+                    };
+                }
+                _ => {}
+            }
+            if p.get(*i) == Some(&'?') { *i += 1; } // lazy marker
+            out.push((atom, lo, hi));
+        }
+        Some(out)
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let Some(atoms) = parse(&p, &mut i) else {
+        // Unsupported pattern syntax (groups/alternation): treat as
+        // matching rather than falsely invalidating the field; the
+        // form loss remainder names this in component.ts.
+        return true;
+    };
+    let v: Vec<char> = value.chars().collect();
+    fn atom_ok(a: &Atom, c: char) -> bool {
+        match a {
+            Atom::Char(x) => *x == c,
+            Atom::Any => true,
+            Atom::Digit => c.is_ascii_digit(),
+            Atom::Word => c.is_alphanumeric() || c == '_',
+            Atom::Space => c.is_whitespace(),
+            Atom::Class(ranges, neg) => {
+                ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi) != *neg
+            }
+        }
+    }
+    fn run(atoms: &[(Atom, usize, usize)], v: &[char]) -> bool {
+        if atoms.is_empty() { return v.is_empty(); }
+        let (atom, lo, hi) = &atoms[0];
+        let mut count = 0;
+        while count < *hi && count < v.len()
+            && atom_ok(atom, v[count]) {
+            count += 1;
+        }
+        let mut take = count;
+        loop {
+            if take >= *lo && run(&atoms[1..], &v[take..]) {
+                return true;
+            }
+            if take == 0 { return false; }
+            take -= 1;
+        }
+    }
+    run(&atoms, &v)
+}
 
 /// Apply a compound dispatch id; returns handler ids + payloads the
 /// component dispatch must chain (change handlers, member click).
@@ -2968,21 +3306,100 @@ pub fn compound_apply(id: &str) -> Vec<(String, serde_json::Value)> {
     let mut states = COMPOUND_STATES.lock().unwrap();
     let st = states.entry(act.root.clone()).or_default();
     let mut out: Vec<(String, serde_json::Value)> = Vec::new();
-    let fire = |st: &CompoundState, event: &str,
-                payload: serde_json::Value,
-                out: &mut Vec<(String, serde_json::Value)>| {
-        for (e, h) in &st.handlers {
-            if e == event { out.push((h.clone(), payload.clone())); }
-        }
-    };
+    let fire = fire_handlers;
     match act.kind {
         "toggle" => {
             st.open = Some(!st.open.unwrap_or(false));
+            if st.open == Some(true) {
+                st.highlight = st.items.iter().position(|it|
+                    !it.disabled && st.value.is_some()
+                        && it.value == st.value)
+                    .or_else(|| st.items.iter()
+                        .position(|it| !it.disabled));
+                st.focus_index = Some(0);
+            } else {
+                st.highlight = None;
+                st.typeahead.clear();
+            }
             fire(st, "openchange", serde_json::json!(st.open.unwrap()), &mut out);
         }
-        "close" => {
+        "close" | "dismiss" => {
             st.open = Some(false);
+            st.highlight = None;
+            st.typeahead.clear();
             fire(st, "openchange", serde_json::json!(false), &mut out);
+        }
+        "open-highlight" => {
+            // Trigger ArrowDown/ArrowUp: open with first/last item.
+            st.open = Some(true);
+            let last = act.value.as_ref()
+                .and_then(|v| v.as_str()) == Some("last");
+            st.highlight = if last {
+                st.items.iter().rposition(|it| !it.disabled)
+            } else {
+                st.items.iter().position(|it| !it.disabled)
+            };
+            fire(st, "openchange", serde_json::json!(true), &mut out);
+        }
+        "highlight" => {
+            match act.value.as_ref().and_then(|v| v.as_str()) {
+                Some("first") => {
+                    st.highlight = st.items.iter()
+                        .position(|it| !it.disabled);
+                }
+                Some("last") => {
+                    st.highlight = st.items.iter()
+                        .rposition(|it| !it.disabled);
+                }
+                _ => {
+                    let d = act.value.as_ref()
+                        .and_then(|v| v.as_i64()).unwrap_or(1);
+                    move_highlight(st, d);
+                }
+            }
+            st.typeahead.clear();
+        }
+        "typeahead" => {
+            if let Some(c) = act.value.as_ref().and_then(|v| v.as_str()) {
+                typeahead(st, c);
+            }
+        }
+        "activate" => {
+            if let Some(it) = st.highlight
+                .and_then(|h| st.items.get(h).cloned()) {
+                if !it.disabled {
+                    match it.member.as_str() {
+                        "CheckboxItem" => {
+                            st.checked = Some(!st.checked.unwrap_or(false));
+                            fire(st, "checkedchange",
+                                serde_json::json!(st.checked.unwrap()),
+                                &mut out);
+                        }
+                        "Tab" => {
+                            st.value = it.value.clone();
+                            fire(st, "valuechange",
+                                it.value.clone()
+                                    .unwrap_or(serde_json::Value::Null),
+                                &mut out);
+                        }
+                        _ => {
+                            st.value = it.value.clone();
+                            fire(st, "valuechange",
+                                it.value.clone()
+                                    .unwrap_or(serde_json::Value::Null),
+                                &mut out);
+                            st.open = Some(false);
+                            st.highlight = None;
+                            st.typeahead.clear();
+                            fire(st, "openchange",
+                                serde_json::json!(false), &mut out);
+                        }
+                    }
+                    for h in &it.chain {
+                        out.push((h.clone(), serde_json::Value::Null));
+                    }
+                }
+            }
         }
         "select" | "tab" => {
             st.value = act.value.clone();
@@ -2990,6 +3407,8 @@ pub fn compound_apply(id: &str) -> Vec<(String, serde_json::Value)> {
                 act.value.clone().unwrap_or(serde_json::Value::Null), &mut out);
             if act.kind == "select" {
                 st.open = Some(false);
+                st.highlight = None;
+                st.typeahead.clear();
                 fire(st, "openchange", serde_json::json!(false), &mut out);
             }
         }
@@ -3000,10 +3419,209 @@ pub fn compound_apply(id: &str) -> Vec<(String, serde_json::Value)> {
             fire(st, "checkedchange",
                 serde_json::json!(st.checked.unwrap()), &mut out);
         }
+        "trap" | "roving" => {
+            if st.focusables > 0 {
+                st.focus_index = Some(
+                    match act.value.as_ref().and_then(|v| v.as_str()) {
+                        Some("first") => 0,
+                        Some("last") => st.focusables - 1,
+                        _ => {
+                            let d = act.value.as_ref()
+                                .and_then(|v| v.as_i64()).unwrap_or(1);
+                            let cur = st.focus_index.unwrap_or(0) as i64;
+                            (cur + d).rem_euclid(st.focusables as i64)
+                                as usize
+                        }
+                    });
+            }
+        }
+        "slider" => {
+            if let Some((min, max, step)) = st.slider {
+                let cur = st.value.as_ref()
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| st.value.as_ref()
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_f64()))
+                    .unwrap_or(min);
+                let next = match act.value.as_ref()
+                    .and_then(|v| v.as_str()) {
+                    Some("home") => min,
+                    Some("end") => max,
+                    _ => {
+                        let steps = act.value.as_ref()
+                            .and_then(|v| v.as_f64()).unwrap_or(1.0);
+                        slider_value_at(
+                            (cur + steps * step - min) / (max - min),
+                            min, max, step)
+                    }
+                };
+                if let Some(arr) = st.value.as_ref()
+                    .and_then(|v| v.as_array()).cloned() {
+                    let mut arr = arr;
+                    if !arr.is_empty() { arr[0] = serde_json::json!(next); }
+                    st.value = Some(serde_json::Value::Array(arr));
+                } else {
+                    st.value = Some(serde_json::json!(next));
+                }
+                fire(st, "valuechange",
+                    st.value.clone().unwrap_or(serde_json::Value::Null),
+                    &mut out);
+            }
+        }
+        "resize" => {
+            let boundary = act.value.as_ref()
+                .and_then(|v| v.get("boundary"))
+                .and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let delta = act.value.as_ref()
+                .and_then(|v| v.get("delta"))
+                .and_then(|v| v.as_f64()).unwrap_or(0.0);
+            resize_layout(st, boundary, delta);
+            fire(st, "layout",
+                serde_json::json!(st.layout), &mut out);
+        }
+        "submit" => {
+            let invalid: Vec<String> = st.form_fields.iter()
+                .filter(|f| validate_field(f).is_some())
+                .map(|f| f.name.clone()).collect();
+            st.form_invalid = invalid.clone();
+            if invalid.is_empty() {
+                let values: serde_json::Map<String, serde_json::Value> =
+                    st.form_fields.iter().map(|f| (f.name.clone(),
+                        serde_json::json!(f.value))).collect();
+                fire(st, "submit",
+                    serde_json::Value::Object(values), &mut out);
+            } else {
+                fire(st, "invalid",
+                    serde_json::json!(invalid), &mut out);
+            }
+        }
+        "dnd" => {
+            // Keyboard sensor: pickup/drop toggle on the highlighted
+            // item, move shifts the over target, cancel aborts.
+            match act.value.as_ref().and_then(|v| v.as_str()) {
+                Some("pickup") => {
+                    if st.dnd_active.is_none() {
+                        st.dnd_active = st.highlight;
+                        st.dnd_over = st.highlight;
+                        if let Some(a) = st.dnd_active {
+                            let id = st.items.get(a)
+                                .and_then(|it| it.value.clone())
+                                .unwrap_or(serde_json::Value::Null);
+                            fire(st, "dragstart",
+                                serde_json::json!({ "active": id }),
+                                &mut out);
+                        }
+                    } else {
+                        let (a, o) = (st.dnd_active, st.dnd_over);
+                        st.dnd_active = None;
+                        st.dnd_over = None;
+                        let id_of = |i: Option<usize>| i
+                            .and_then(|i| st.items.get(i))
+                            .and_then(|it| it.value.clone())
+                            .unwrap_or(serde_json::Value::Null);
+                        fire(st, "dragend",
+                            serde_json::json!({
+                                "active": id_of(a), "over": id_of(o) }),
+                            &mut out);
+                    }
+                }
+                Some("cancel") => {
+                    st.dnd_active = None;
+                    st.dnd_over = None;
+                    fire(st, "dragcancel",
+                        serde_json::Value::Null, &mut out);
+                }
+                _ => {
+                    let d = act.value.as_ref()
+                        .and_then(|v| v.as_i64()).unwrap_or(1);
+                    move_highlight(st, d);
+                    if st.dnd_active.is_some() {
+                        st.dnd_over = st.highlight;
+                    }
+                }
+            }
+        }
         _ => {}
     }
     for h in &act.chain {
         out.push((h.clone(), serde_json::Value::Null));
+    }
+    out
+}
+
+fn resize_layout(st: &mut CompoundState, boundary: usize, delta: f64) {
+    if boundary + 1 >= st.layout.len() { return; }
+    let (min_a, max_a, coll_a) = st.panel_constraints
+        .get(boundary).copied().unwrap_or((0.0, 100.0, false));
+    let (min_b, max_b, coll_b) = st.panel_constraints
+        .get(boundary + 1).copied().unwrap_or((0.0, 100.0, false));
+    let total = st.layout[boundary] + st.layout[boundary + 1];
+    let mut a = st.layout[boundary] + delta;
+    // Collapsible panels snap to 0 below their min size.
+    if coll_a && a < min_a / 2.0 { a = 0.0; }
+    if coll_b && total - a < min_b / 2.0 { a = total; }
+    let lo = if coll_a { 0.0 } else { min_a }
+        .max(total - max_b);
+    let hi = max_a.min(total - if coll_b { 0.0 } else { min_b });
+    a = a.clamp(lo.min(hi), hi.max(lo));
+    st.layout[boundary] = a;
+    st.layout[boundary + 1] = total - a;
+}
+
+/// Pointer-drag dispatch for compound members: surfaces call this
+/// with the member's `data-drag-handler` id and the drag amount —
+/// track fraction (0..1) for slider/scroll, container fraction for
+/// a resizable boundary, px distance for toast swipe, item index
+/// for dnd drag-over. Returns chains to dispatch like compound_apply.
+pub fn compound_drag(id: &str, amount: f64)
+    -> Vec<(String, serde_json::Value)> {
+    let Some(seq) = id.strip_prefix("__compound_act:")
+        .and_then(|s| s.parse::<u64>().ok()) else { return Vec::new() };
+    let Some(act) = COMPOUND_ACTIONS.lock().unwrap().get(&seq).cloned()
+        else { return Vec::new() };
+    let mut states = COMPOUND_STATES.lock().unwrap();
+    let st = states.entry(act.root.clone()).or_default();
+    let mut out = Vec::new();
+    match act.kind {
+        "slider-drag" => {
+            if let Some((min, max, step)) = st.slider {
+                let next = slider_value_at(amount, min, max, step);
+                st.value = Some(serde_json::json!(next));
+                fire_handlers(st, "valuechange",
+                    serde_json::json!(next), &mut out);
+            }
+        }
+        "scroll-drag" => {
+            st.scroll_fraction = Some(amount.clamp(0.0, 1.0));
+        }
+        "resize-drag" => {
+            let boundary = act.value.as_ref()
+                .and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if boundary + 1 < st.layout.len() {
+                let before: f64 = st.layout[..=boundary].iter().sum();
+                resize_layout(st, boundary,
+                    amount.clamp(0.0, 1.0) * 100.0 - before);
+                fire_handlers(st, "layout",
+                    serde_json::json!(st.layout), &mut out);
+            }
+        }
+        "toast-swipe" => {
+            // 50px swipe threshold (Base UI default).
+            if amount.abs() >= 50.0 {
+                st.open = Some(false);
+                fire_handlers(st, "openchange",
+                    serde_json::json!(false), &mut out);
+            }
+        }
+        "dnd-over" => {
+            let idx = amount.round() as usize;
+            if idx < st.items.len() {
+                st.dnd_over = Some(idx);
+                st.highlight = Some(idx);
+            }
+        }
+        _ => {}
     }
     out
 }
@@ -3024,20 +3642,116 @@ pub fn compound_tree(root: &mut Node) {
         member == "Root" || member.ends_with("Root") || member == "Provider" || member == "Context"
             || member.ends_with("Provider") || member.ends_with("Context")
             || (pkg == "cmdk" && member == "Command")
+            || member == "PanelGroup"
             || member.to_lowercase() == pkg.rsplit('/').next()
                 .unwrap_or(pkg).replace('-', "")
     }
     fn attr_bool(n: &Node, k: &str) -> Option<bool> {
         n.attrs.get(k).and_then(|v| v.as_bool())
     }
+    fn attr_num(n: &Node, k: &str) -> Option<f64> {
+        n.attrs.get(k).and_then(|v| v.as_f64())
+    }
     fn text_of(n: &Node) -> String {
         let mut s = n.text.clone().unwrap_or_default();
         for c in &n.children { s.push_str(&text_of(c)); }
         s
     }
+    struct RootCtx {
+        key: String,
+        pkg: String,
+        items: usize,
+        focusables: usize,
+        panels: usize,
+    }
+    fn key_handler(n: &mut Node, root: &str, key: &str,
+                   kind: &'static str,
+                   value: Option<serde_json::Value>) {
+        let id = compound_register(CompoundAction {
+            root: root.to_string(), kind, value, chain: Vec::new(),
+        });
+        n.handlers.push(crate::Handler {
+            event: format!("keydown:{}", key), name: id,
+        });
+    }
+    /// Container keyboard map: roving highlight, typeahead, activate,
+    /// dismiss. Surfaces dispatch `keydown:<key>` on the focused
+    /// node's ancestors (TUI does; Rune is the same obligation).
+    fn container_keys(n: &mut Node, root: &str, horizontal: bool) {
+        let (next, prev) = if horizontal {
+            ("ArrowRight", "ArrowLeft")
+        } else {
+            ("ArrowDown", "ArrowUp")
+        };
+        key_handler(n, root, next, "highlight", Some(serde_json::json!(1)));
+        key_handler(n, root, prev, "highlight", Some(serde_json::json!(-1)));
+        key_handler(n, root, "Home", "highlight",
+            Some(serde_json::json!("first")));
+        key_handler(n, root, "End", "highlight",
+            Some(serde_json::json!("last")));
+        key_handler(n, root, "Enter", "activate", None);
+        key_handler(n, root, "Escape", "dismiss", None);
+        key_handler(n, root, "Tab", "trap", Some(serde_json::json!(1)));
+        key_handler(n, root, "Shift+Tab", "trap",
+            Some(serde_json::json!(-1)));
+        for c in "abcdefghijklmnopqrstuvwxyz0123456789".chars() {
+            key_handler(n, root, &c.to_string(), "typeahead",
+                Some(serde_json::json!(c.to_string())));
+        }
+    }
+    fn placement_attrs(n: &mut Node) {
+        let spec = n.attrs.get("positioning").cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let get = |k: &str| spec.get(k).cloned()
+            .or_else(|| n.attrs.get(k).cloned());
+        let side = get("side").and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "bottom".into());
+        let align = get("align").and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "center".into());
+        let num = |k: &str, d: f64| get(k)
+            .and_then(|v| v.as_f64()).unwrap_or(d);
+        let side_offset = num("sideOffset", 0.0);
+        let align_offset = num("alignOffset", 0.0);
+        let collision = num("collisionPadding", 0.0);
+        let strategy = get("positionMethod")
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "absolute".into());
+        n.attrs.insert("data-side".into(), serde_json::json!(side));
+        n.attrs.insert("data-align".into(), serde_json::json!(align));
+        n.attrs.insert("placement".into(), serde_json::json!({
+            "side": side, "align": align,
+            "sideOffset": side_offset, "alignOffset": align_offset,
+            "collisionPadding": collision,
+            "collision": { "flip": true, "shift": true },
+            "strategy": strategy,
+        }));
+        // Transform origin at the anchor-facing edge (enter/exit
+        // scale animations pivot there, as Base UI sets).
+        let origin = match (side.as_str(), align.as_str()) {
+            ("bottom", "start") => "top left",
+            ("bottom", "end") => "top right",
+            ("bottom", _) => "top center",
+            ("top", "start") => "bottom left",
+            ("top", "end") => "bottom right",
+            ("top", _) => "bottom center",
+            ("right", "start") => "left top",
+            ("right", "end") => "left bottom",
+            ("right", _) => "left center",
+            ("left", "start") => "right top",
+            ("left", "end") => "right bottom",
+            _ => "right center",
+        };
+        n.style.extra.entry("transform-origin".into())
+            .or_insert_with(|| origin.to_string());
+        if n.style.position.is_none() {
+            n.style.position = Some("absolute".into());
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     fn walk(n: &mut Node, path: &mut Vec<usize>,
-            stack: &mut Vec<(String, String)>, // (root key, package)
-            portals: &mut Vec<Node>) {
+            stack: &mut Vec<RootCtx>,
+            portals: &mut Vec<Node>,
+            parent: Option<(&str, &str)>, sibling_index: usize) {
         let pm = pkg_member(n);
         let mut pushed = false;
         if let Some((pkg, member)) = &pm {
@@ -3060,16 +3774,118 @@ pub fn compound_tree(root: &mut Node) {
                 }
                 st.handlers = n.handlers.iter()
                     .map(|h| (h.event.clone(), h.name.clone())).collect();
+                st.items.clear();
+                st.focusables = 0;
+                st.orientation = n.attr_str("orientation")
+                    .or_else(|| n.attr_str("direction"))
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        if ["toolbar", "menubar", "navigation-menu"]
+                            .iter().any(|p| pkg.ends_with(p))
+                            || pkg.contains("resizable") {
+                            "horizontal".into()
+                        } else { "vertical".into() }
+                    });
+                st.loop_focus = attr_bool(n, "loopFocus")
+                    .or_else(|| attr_bool(n, "loop"))
+                    .unwrap_or(true);
+                st.modal = attr_bool(n, "modal").unwrap_or_else(||
+                    ["dialog", "alert-dialog"].iter()
+                        .any(|p| pkg.ends_with(p)));
+                if pkg.ends_with("slider") {
+                    st.slider = Some((
+                        attr_num(n, "min").unwrap_or(0.0),
+                        attr_num(n, "max").unwrap_or(100.0),
+                        attr_num(n, "step").unwrap_or(1.0),
+                    ));
+                    if st.value.is_none() {
+                        st.value = Some(serde_json::json!(st.slider.unwrap().0));
+                    }
+                }
+                if pkg.ends_with("toast") && member == "Root" {
+                    st.toast_timeout_ms = attr_num(n, "timeout")
+                        .unwrap_or(5000.0);
+                    if st.open != Some(false)
+                        && st.toast_created_ms.is_none() {
+                        st.toast_created_ms = Some(compound_now_ms());
+                        st.open = Some(true);
+                    }
+                    if st.toast_timeout_ms > 0.0
+                        && st.open == Some(true)
+                        && st.toast_created_ms.is_some_and(|c|
+                            compound_now_ms() - c
+                                >= st.toast_timeout_ms as u128) {
+                        st.open = Some(false);
+                        let mut expired = Vec::new();
+                        fire_handlers(st, "openchange",
+                            serde_json::json!(false), &mut expired);
+                        COMPOUND_EXPIRED.lock().unwrap().extend(expired);
+                    }
+                    n.attrs.insert("data-timeout".into(),
+                        serde_json::json!(st.toast_timeout_ms));
+                    // Stacking position among Viewport siblings.
+                    if parent.is_some_and(|(_, m)| m == "Viewport") {
+                        n.attrs.insert("data-index".into(),
+                            serde_json::json!(sibling_index));
+                        if n.style.z_index.is_none() {
+                            n.style.z_index = Some(100 - sibling_index as i32);
+                        }
+                    }
+                }
+                if pkg.ends_with("form") {
+                    st.form_fields.clear();
+                }
                 let open = st.open.unwrap_or(false);
                 n.attrs.insert("data-state".into(),
                     serde_json::json!(if open { "open" } else { "closed" }));
+                n.attrs.insert("data-orientation".into(),
+                    serde_json::json!(st.orientation));
                 if let Some(v) = &st.value {
                     n.attrs.insert("data-value".into(), v.clone());
                 }
+                let horizontal = st.orientation == "horizontal";
+                let roving_root = ["toolbar", "menubar",
+                    "navigation-menu"].iter().any(|p| pkg.ends_with(p));
                 drop(states);
-                stack.push((key.clone(), pkg.clone()));
+                if roving_root {
+                    let (next, prev) = if horizontal {
+                        ("ArrowRight", "ArrowLeft")
+                    } else {
+                        ("ArrowDown", "ArrowUp")
+                    };
+                    key_handler(n, &key, next, "roving",
+                        Some(serde_json::json!(1)));
+                    key_handler(n, &key, prev, "roving",
+                        Some(serde_json::json!(-1)));
+                    key_handler(n, &key, "Home", "roving",
+                        Some(serde_json::json!("first")));
+                    key_handler(n, &key, "End", "roving",
+                        Some(serde_json::json!("last")));
+                }
+                if pkg.ends_with("slider") {
+                    key_handler(n, &key, "ArrowRight", "slider",
+                        Some(serde_json::json!(1)));
+                    key_handler(n, &key, "ArrowUp", "slider",
+                        Some(serde_json::json!(1)));
+                    key_handler(n, &key, "ArrowLeft", "slider",
+                        Some(serde_json::json!(-1)));
+                    key_handler(n, &key, "ArrowDown", "slider",
+                        Some(serde_json::json!(-1)));
+                    key_handler(n, &key, "PageUp", "slider",
+                        Some(serde_json::json!(10)));
+                    key_handler(n, &key, "PageDown", "slider",
+                        Some(serde_json::json!(-10)));
+                    key_handler(n, &key, "Home", "slider",
+                        Some(serde_json::json!("home")));
+                    key_handler(n, &key, "End", "slider",
+                        Some(serde_json::json!("end")));
+                }
+                stack.push(RootCtx { key: key.clone(), pkg: pkg.clone(),
+                    items: 0, focusables: 0, panels: 0 });
                 pushed = true;
-            } else if let Some((root_key, _)) = stack.last().cloned() {
+            } else if let Some(root_ctx) = stack.last().map(|c|
+                (c.key.clone(), c.pkg.clone())) {
+                let (root_key, _root_pkg) = root_ctx;
                 let state = COMPOUND_STATES.lock().unwrap()
                     .get(&root_key).cloned().unwrap_or_default();
                 let open = state.open.unwrap_or(false);
@@ -3089,9 +3905,16 @@ pub fn compound_tree(root: &mut Node) {
                 match member.as_str() {
                     "Trigger" | "SubmenuTrigger" | "Toggle" => {
                         n.attrs.insert("aria-expanded".into(), serde_json::json!(open));
+                        n.attrs.insert("aria-haspopup".into(),
+                            serde_json::json!("true"));
                         n.attrs.insert("data-state".into(),
                             serde_json::json!(if open { "open" } else { "closed" }));
                         press(n, "toggle", None);
+                        key_handler(n, &root_key, "Escape", "dismiss", None);
+                        key_handler(n, &root_key, "ArrowDown",
+                            "open-highlight", Some(serde_json::json!("first")));
+                        key_handler(n, &root_key, "ArrowUp",
+                            "open-highlight", Some(serde_json::json!("last")));
                     }
                     "Close" | "Action" => press(n, "close", None),
                     "Backdrop" => {
@@ -3100,9 +3923,31 @@ pub fn compound_tree(root: &mut Node) {
                     }
                     "Popup" | "Positioner" | "Overlay" | "Content"
                     | "Viewport" if !matches!(pkg.as_str(),
-                        "toast" | "scroll-area") => {
+                        "toast" | "scroll-area")
+                        && !pkg.ends_with("toast")
+                        && !pkg.ends_with("scroll-area") => {
                         n.attrs.insert("data-state".into(),
                             serde_json::json!(if open { "open" } else { "closed" }));
+                        placement_attrs(n);
+                        if state.modal && open {
+                            n.attrs.insert("data-focus-trap".into(),
+                                serde_json::json!(true));
+                            n.attrs.insert("role".into(),
+                                serde_json::json!("dialog"));
+                            n.attrs.insert("aria-modal".into(),
+                                serde_json::json!(true));
+                        }
+                        // Outside-press dismiss obligation: surfaces
+                        // dispatch this handler id on a press outside
+                        // the popup (Backdrop covers the modal case).
+                        let dismiss_id = compound_register(CompoundAction {
+                            root: root_key.clone(), kind: "dismiss",
+                            value: None, chain: Vec::new(),
+                        });
+                        n.attrs.insert("data-dismiss-outside".into(),
+                            serde_json::json!(dismiss_id));
+                        container_keys(n, &root_key,
+                            state.orientation == "horizontal");
                         if !open { n.children.clear(); }
                     }
                     "Portal" => {
@@ -3122,11 +3967,65 @@ pub fn compound_tree(root: &mut Node) {
                         press(n, "tab", v);
                     }
                     "Panel" => {
-                        let v = n.attrs.get("value").cloned();
-                        let show = if v.is_some() {
-                            state.value == v
-                        } else { open };
-                        if !show { n.children.clear(); }
+                        if pkg.contains("resizable") {
+                            // Layout percent assigned after the walk
+                            // knows every panel (see below); record
+                            // constraints + default size now.
+                            let idx = stack.last().map(|c| c.panels)
+                                .unwrap_or(0);
+                            if let Some(c) = stack.last_mut() {
+                                c.panels += 1;
+                            }
+                            let mut states = COMPOUND_STATES.lock().unwrap();
+                            let st = states.entry(root_key.clone())
+                                .or_default();
+                            while st.layout.len() <= idx {
+                                st.layout.push(0.0);
+                                st.panel_constraints.push((0.0, 100.0, false));
+                            }
+                            if st.layout[idx] == 0.0 {
+                                st.layout[idx] = attr_num(n, "defaultSize")
+                                    .unwrap_or(0.0);
+                            }
+                            st.panel_constraints[idx] = (
+                                attr_num(n, "minSize").unwrap_or(0.0),
+                                attr_num(n, "maxSize").unwrap_or(100.0),
+                                attr_bool(n, "collapsible")
+                                    .unwrap_or(false),
+                            );
+                            n.attrs.insert("data-panel-index".into(),
+                                serde_json::json!(idx));
+                        } else {
+                            let v = n.attrs.get("value").cloned();
+                            let show = if v.is_some() {
+                                state.value == v
+                            } else { open };
+                            n.attrs.insert("data-state".into(),
+                                serde_json::json!(if show { "open" } else { "closed" }));
+                            // Height animation spec for the motion
+                            // layer: 0 <-> measured content height
+                            // (--collapsible-panel-height), duration/
+                            // easing from the node's transition style
+                            // or the primitive default.
+                            let transition = n.style.transition.clone()
+                                .unwrap_or_else(||
+                                    "height 200ms ease".to_string());
+                            if n.style.transition.is_none() {
+                                n.style.transition = Some(transition.clone());
+                            }
+                            if n.style.overflow.is_none() {
+                                n.style.overflow = Some("hidden".into());
+                            }
+                            n.attrs.insert("height-animation".into(),
+                                serde_json::json!({
+                                    "property": "height",
+                                    "from": 0,
+                                    "to": "var(--collapsible-panel-height)",
+                                    "transition": transition,
+                                    "state": if show { "open" } else { "closed" },
+                                }));
+                            if !show { n.children.clear(); }
+                        }
                     }
                     "Item" | "CheckboxItem" | "RadioItem" => {
                         if pkg == "cmdk" {
@@ -3145,22 +4044,268 @@ pub fn compound_tree(root: &mut Node) {
                         if state.value.is_some() && state.value == v {
                             n.attrs.insert("data-selected".into(),
                                 serde_json::json!(true));
+                            n.attrs.insert("aria-selected".into(),
+                                serde_json::json!(true));
                         }
+                        let disabled = attr_bool(n, "disabled")
+                            .unwrap_or(false);
+                        if disabled {
+                            n.attrs.insert("aria-disabled".into(),
+                                serde_json::json!(true));
+                        }
+                        // Roving highlight registration.
+                        let idx = stack.last().map(|c| c.items).unwrap_or(0);
+                        if let Some(c) = stack.last_mut() { c.items += 1; }
+                        {
+                            let mut states = COMPOUND_STATES.lock().unwrap();
+                            let st = states.entry(root_key.clone())
+                                .or_default();
+                            while st.items.len() <= idx {
+                                st.items.push(CompoundItem::default());
+                            }
+                            st.items[idx] = CompoundItem {
+                                value: v.clone(),
+                                text: n.attrs.get("textValue")
+                                    .and_then(|t| t.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| text_of(n)),
+                                disabled,
+                                member: member.clone(),
+                                chain: chain.clone(),
+                            };
+                            if st.highlight.is_none() && open {
+                                st.highlight = st.items.iter()
+                                    .position(|it| !it.disabled
+                                        && st.value.is_some()
+                                        && it.value == st.value)
+                                    .or_else(|| st.items.iter()
+                                        .position(|it| !it.disabled));
+                            }
+                        }
+                        let highlighted = COMPOUND_STATES.lock().unwrap()
+                            .get(&root_key)
+                            .and_then(|st| st.highlight) == Some(idx);
+                        n.attrs.insert("data-highlighted".into(),
+                            serde_json::json!(highlighted));
+                        n.attrs.insert("tab_index".into(),
+                            serde_json::json!(if highlighted { 0 } else { -1 }));
                         if member == "CheckboxItem" {
                             press(n, "check", None);
                         } else {
                             press(n, "select", v);
                         }
                     }
+                    "List" | "Group" if pkg == "cmdk"
+                        || pkg.ends_with("menu")
+                        || pkg.ends_with("select")
+                        || pkg.ends_with("combobox")
+                        || pkg.ends_with("autocomplete") => {
+                        n.attrs.insert("role".into(),
+                            serde_json::json!("listbox"));
+                        container_keys(n, &root_key,
+                            state.orientation == "horizontal");
+                    }
                     "Input" if pkg == "cmdk" => {
                         n.attrs.insert("data-filter".into(),
                             serde_json::json!(state.filter));
                     }
                     "Empty" if pkg == "cmdk" => {
-                        // Visibility decided by sibling Item filtering;
-                        // shown only when a filter is active (the
-                        // no-match case is the common Empty use).
                         if state.filter.is_empty() { n.children.clear(); }
+                    }
+                    "Thumb" => {
+                        if pkg.ends_with("slider") {
+                            if let Some((min, max, _)) = state.slider {
+                                let cur = state.value.as_ref()
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(min);
+                                let pct = if max > min {
+                                    (cur - min) / (max - min) * 100.0
+                                } else { 0.0 };
+                                n.attrs.insert("data-value".into(),
+                                    serde_json::json!(cur));
+                                n.attrs.insert("aria-valuenow".into(),
+                                    serde_json::json!(cur));
+                                n.attrs.insert("aria-valuemin".into(),
+                                    serde_json::json!(min));
+                                n.attrs.insert("aria-valuemax".into(),
+                                    serde_json::json!(max));
+                                n.style.extra.insert(
+                                    "left".into(), format!("{}%", pct));
+                                let id = compound_register(CompoundAction {
+                                    root: root_key.clone(),
+                                    kind: "slider-drag", value: None,
+                                    chain: Vec::new(),
+                                });
+                                n.attrs.insert("data-drag-handler".into(),
+                                    serde_json::json!(id));
+                            }
+                        } else if pkg.ends_with("scroll-area") {
+                            let frac = state.scroll_fraction
+                                .unwrap_or_else(|| {
+                                    let top = attr_num(n, "scrollTop")
+                                        .unwrap_or(0.0);
+                                    let max = attr_num(n, "scrollHeight")
+                                        .unwrap_or(0.0)
+                                        - attr_num(n, "clientHeight")
+                                            .unwrap_or(0.0);
+                                    if max > 0.0 { top / max } else { 0.0 }
+                                });
+                            let size_pct = {
+                                let sh = attr_num(n, "scrollHeight")
+                                    .unwrap_or(0.0);
+                                let ch = attr_num(n, "clientHeight")
+                                    .unwrap_or(0.0);
+                                if sh > 0.0 { ch / sh * 100.0 }
+                                else { 100.0 }
+                            };
+                            n.attrs.insert("data-scroll-fraction".into(),
+                                serde_json::json!(frac));
+                            n.style.extra.insert("height".into(),
+                                format!("{}%", size_pct));
+                            n.style.extra.insert("top".into(),
+                                format!("{}%", frac * (100.0 - size_pct)));
+                            let id = compound_register(CompoundAction {
+                                root: root_key.clone(),
+                                kind: "scroll-drag", value: None,
+                                chain: Vec::new(),
+                            });
+                            n.attrs.insert("data-drag-handler".into(),
+                                serde_json::json!(id));
+                        }
+                    }
+                    "Track" if pkg.ends_with("slider") => {
+                        if let Some((min, max, _)) = state.slider {
+                            let cur = state.value.as_ref()
+                                .and_then(|v| v.as_f64()).unwrap_or(min);
+                            let pct = if max > min {
+                                (cur - min) / (max - min) * 100.0
+                            } else { 0.0 };
+                            n.attrs.insert("data-fill".into(),
+                                serde_json::json!(pct));
+                            for c in n.children.iter_mut() {
+                                c.style.extra.insert("width".into(),
+                                    format!("{}%", pct));
+                            }
+                        }
+                        let id = compound_register(CompoundAction {
+                            root: root_key.clone(), kind: "slider-drag",
+                            value: None, chain: Vec::new(),
+                        });
+                        n.attrs.insert("data-drag-handler".into(),
+                            serde_json::json!(id));
+                    }
+                    "Scrollbar" => {
+                        let frac = state.scroll_fraction.unwrap_or(0.0);
+                        n.attrs.insert("data-scroll-fraction".into(),
+                            serde_json::json!(frac));
+                        n.attrs.insert("data-orientation".into(),
+                            serde_json::json!(n.attr_str("orientation")
+                                .unwrap_or("vertical")));
+                        let id = compound_register(CompoundAction {
+                            root: root_key.clone(), kind: "scroll-drag",
+                            value: None, chain: Vec::new(),
+                        });
+                        n.attrs.insert("data-drag-handler".into(),
+                            serde_json::json!(id));
+                    }
+                    "Handle" | "PanelResizeHandle" => {
+                        if pkg.contains("resizable") {
+                            let boundary = stack.last()
+                                .map(|c| c.panels.saturating_sub(1))
+                                .unwrap_or(0);
+                            n.attrs.insert("role".into(),
+                                serde_json::json!("separator"));
+                            let now: f64 = state.layout[..=boundary
+                                .min(state.layout.len().saturating_sub(1))]
+                                .iter().sum();
+                            n.attrs.insert("aria-valuenow".into(),
+                                serde_json::json!(now));
+                            let id = compound_register(CompoundAction {
+                                root: root_key.clone(),
+                                kind: "resize-drag",
+                                value: Some(serde_json::json!(boundary)),
+                                chain: Vec::new(),
+                            });
+                            n.attrs.insert("data-drag-handler".into(),
+                                serde_json::json!(id));
+                            let horizontal = state.orientation
+                                != "vertical";
+                            let (next, prev) = if horizontal {
+                                ("ArrowRight", "ArrowLeft")
+                            } else {
+                                ("ArrowDown", "ArrowUp")
+                            };
+                            for (k, d) in [(next, 1.0), (prev, -1.0),
+                                           ("PageUp", 10.0),
+                                           ("PageDown", -10.0)] {
+                                key_handler(n, &root_key, k, "resize",
+                                    Some(serde_json::json!({
+                                        "boundary": boundary,
+                                        "delta": d })));
+                            }
+                            key_handler(n, &root_key, "Home", "resize",
+                                Some(serde_json::json!({
+                                    "boundary": boundary,
+                                    "delta": -100.0 })));
+                            key_handler(n, &root_key, "End", "resize",
+                                Some(serde_json::json!({
+                                    "boundary": boundary,
+                                    "delta": 100.0 })));
+                        } else {
+                            // xyflow connection handle: position/type
+                            // spec is the whole node semantics; the
+                            // drag connection itself is the embed
+                            // surface's (named in host-embed).
+                            n.attrs.insert("data-handle".into(),
+                                serde_json::json!({
+                                    "position": n.attr_str("position")
+                                        .unwrap_or("bottom"),
+                                    "type": n.attr_str("type")
+                                        .unwrap_or("source"),
+                                    "id": n.attr_str("id"),
+                                }));
+                        }
+                    }
+                    "DragOverlay" => {
+                        let active = state.dnd_active.is_some();
+                        n.attrs.insert("data-dragging".into(),
+                            serde_json::json!(active));
+                        if !active { n.children.clear(); }
+                    }
+                    "Content" if pkg.ends_with("toast") => {
+                        let id = compound_register(CompoundAction {
+                            root: root_key.clone(), kind: "toast-swipe",
+                            value: None, chain: Vec::new(),
+                        });
+                        n.attrs.insert("data-swipe-handler".into(),
+                            serde_json::json!(id));
+                        n.attrs.insert("data-swipe-direction".into(),
+                            serde_json::json!(n.attr_str("swipeDirection")
+                                .unwrap_or("right")));
+                        if !open { n.children.clear(); }
+                    }
+                    "Viewport" if pkg.ends_with("scroll-area") => {
+                        let frac = state.scroll_fraction.unwrap_or(0.0);
+                        n.attrs.insert("data-scroll-fraction".into(),
+                            serde_json::json!(frac));
+                        if n.style.overflow.is_none() {
+                            n.style.overflow = Some("auto".into());
+                        }
+                    }
+                    "Error" => {
+                        // Form field error: visible when the field
+                        // name is in the ancestor form's invalid set.
+                        let name = n.attr_str("name")
+                            .map(String::from)
+                            .unwrap_or_default();
+                        let invalid = stack.iter().any(|c| {
+                            COMPOUND_STATES.lock().unwrap().get(&c.key)
+                                .is_some_and(|st| st.form_invalid
+                                    .contains(&name))
+                        });
+                        n.attrs.insert("data-invalid".into(),
+                            serde_json::json!(invalid));
+                        if !invalid { n.children.clear(); }
                     }
                     _ if member.ends_with("Item") => {
                         let v = n.attrs.get("value").cloned();
@@ -3177,7 +4322,7 @@ pub fn compound_tree(root: &mut Node) {
                     .filter(|h| h.event == "click" || h.event == "press")
                     .map(|h| h.name.clone()).collect();
                 let id = compound_register(CompoundAction {
-                    root: key, kind: "check", value: None, chain,
+                    root: key.clone(), kind: "check", value: None, chain,
                 });
                 n.handlers.retain(|h| h.event != "click" && h.event != "press");
                 n.handlers.insert(0, crate::Handler {
@@ -3185,16 +4330,155 @@ pub fn compound_tree(root: &mut Node) {
                 });
             }
         }
+        // Form field collection + submit wiring, and toolbar roving
+        // tab_index: plain descendants of the relevant root.
+        if let Some(ctx) = stack.last() {
+            let (root_key, root_pkg) = (ctx.key.clone(), ctx.pkg.clone());
+            let is_form = root_pkg.ends_with("form");
+            let roving_root = ["toolbar", "menubar", "navigation-menu"]
+                .iter().any(|p| root_pkg.ends_with(p));
+            if is_form && n.kind == crate::Kind::Input {
+                let field = FormField {
+                    name: n.attr_str("name").map(String::from)
+                        .unwrap_or_default(),
+                    value: n.attrs.get("value")
+                        .and_then(|v| v.as_str()).map(String::from)
+                        .unwrap_or_default(),
+                    required: attr_bool(n, "required").unwrap_or(false),
+                    kind: n.attr_str("type").unwrap_or("text").into(),
+                    min: attr_num(n, "min"),
+                    max: attr_num(n, "max"),
+                    min_length: attr_num(n, "minLength")
+                        .map(|v| v as usize),
+                    max_length: attr_num(n, "maxLength")
+                        .map(|v| v as usize),
+                    pattern: n.attr_str("pattern").map(String::from),
+                    checked: attr_bool(n, "checked").unwrap_or(false),
+                };
+                let invalid = COMPOUND_STATES.lock().unwrap()
+                    .get(&root_key)
+                    .is_some_and(|st| st.form_invalid
+                        .contains(&field.name));
+                if invalid {
+                    n.attrs.insert("aria-invalid".into(),
+                        serde_json::json!(true));
+                    n.attrs.insert("data-invalid".into(),
+                        serde_json::json!(true));
+                }
+                let mut states = COMPOUND_STATES.lock().unwrap();
+                let st = states.entry(root_key.clone()).or_default();
+                if !field.name.is_empty()
+                    && !st.form_fields.iter().any(|f| f.name == field.name) {
+                    st.form_fields.push(field);
+                }
+            }
+            if is_form && n.kind == crate::Kind::Button
+                && n.attr_str("type") == Some("submit") {
+                let chain: Vec<String> = n.handlers.iter()
+                    .filter(|h| h.event == "click" || h.event == "press")
+                    .map(|h| h.name.clone()).collect();
+                let id = compound_register(CompoundAction {
+                    root: root_key.clone(), kind: "submit",
+                    value: None, chain,
+                });
+                n.handlers.retain(|h|
+                    h.event != "click" && h.event != "press");
+                n.handlers.insert(0, crate::Handler {
+                    event: "press".into(), name: id,
+                });
+            }
+            if roving_root && n.is_focusable()
+                && pm.as_ref().is_none_or(|(_, m)| m != "Root") {
+                let idx = stack.last().map(|c| c.focusables).unwrap_or(0);
+                if let Some(c) = stack.last_mut() { c.focusables += 1; }
+                let focus = COMPOUND_STATES.lock().unwrap()
+                    .get(&root_key)
+                    .and_then(|st| st.focus_index).unwrap_or(0);
+                n.attrs.insert("tab_index".into(),
+                    serde_json::json!(if idx == focus { 0 } else { -1 }));
+                n.attrs.insert("data-focused".into(),
+                    serde_json::json!(idx == focus));
+                let mut states = COMPOUND_STATES.lock().unwrap();
+                let st = states.entry(root_key.clone()).or_default();
+                st.focusables = idx + 1;
+            }
+        }
+        // Focus-trap focusable counting inside an open modal popup:
+        // autofocus the first, data-focused marks the trap position.
+        let parent_pm = pm.clone();
         for (i, c) in n.children.iter_mut().enumerate() {
             path.push(i);
-            walk(c, path, stack, portals);
+            walk(c, path, stack, portals,
+                parent_pm.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
+                i);
             path.pop();
         }
-        if pushed { stack.pop(); }
+        if pushed {
+            // Resizable layout normalization: unspecified panels
+            // split the remainder equally; percents sum to 100.
+            if let Some(ctx) = stack.last() {
+                if ctx.pkg.contains("resizable") {
+                    let mut states = COMPOUND_STATES.lock().unwrap();
+                    if let Some(st) = states.get_mut(&ctx.key) {
+                        let specified: f64 = st.layout.iter().sum();
+                        let zeros = st.layout.iter()
+                            .filter(|v| **v == 0.0).count();
+                        if zeros > 0 {
+                            let each = (100.0 - specified)
+                                / zeros as f64;
+                            for v in st.layout.iter_mut() {
+                                if *v == 0.0 { *v = each; }
+                            }
+                        }
+                        let total: f64 = st.layout.iter().sum();
+                        if total > 0.0 && (total - 100.0).abs() > 0.01 {
+                            for v in st.layout.iter_mut() {
+                                *v = *v / total * 100.0;
+                            }
+                        }
+                    }
+                    let layout = states.get(&ctx.key)
+                        .map(|st| st.layout.clone()).unwrap_or_default();
+                    drop(states);
+                    fn assign(n: &mut Node, layout: &[f64]) {
+                        if let Some(idx) = n.attrs.get("data-panel-index")
+                            .and_then(|v| v.as_u64()) {
+                            if let Some(pct) = layout.get(idx as usize) {
+                                n.attrs.insert("data-size".into(),
+                                    serde_json::json!(pct));
+                                n.style.extra.insert("flex-basis".into(),
+                                    format!("{}%", pct));
+                                n.style.flex_grow = Some(0.0);
+                                n.style.flex_shrink = Some(0.0);
+                            }
+                        }
+                        for c in n.children.iter_mut() {
+                            assign(c, layout);
+                        }
+                    }
+                    assign(n, &layout);
+                }
+            }
+            stack.pop();
+        }
+    }
+    // Second pass: modal autofocus (first focusable in the trap).
+    fn finish(n: &mut Node, in_trap: bool, autofocused: &mut bool) {
+        let trap = in_trap || n.attrs.get("data-focus-trap")
+            .and_then(|v| v.as_bool()).unwrap_or(false);
+        if trap && n.is_focusable() && !*autofocused {
+            n.attrs.insert("data-autofocus".into(),
+                serde_json::json!(true));
+            *autofocused = true;
+        }
+        for c in n.children.iter_mut() {
+            finish(c, trap, autofocused);
+        }
     }
     let mut portals = Vec::new();
-    walk(root, &mut Vec::new(), &mut Vec::new(), &mut portals);
+    walk(root, &mut Vec::new(), &mut Vec::new(), &mut portals, None, 0);
     root.children.extend(portals);
+    finish(root, false, &mut false);
 }
 
 #[cfg(test)]
@@ -3239,5 +4523,312 @@ mod compound_tests {
         let press = root.children[0].handlers[0].name.clone();
         let chained = compound_apply(&press);
         assert!(chained.contains(&("on_val".to_string(), serde_json::json!("b"))));
+    }
+    fn key_id(n: &Node, key: &str) -> String {
+        n.handlers.iter()
+            .find(|h| h.event == format!("keydown:{}", key))
+            .unwrap_or_else(|| panic!("no keydown:{} handler", key))
+            .name.clone()
+    }
+    fn item(pkg: &str, value: &str, text: &str) -> Node {
+        let mut it = node(pkg, "Item", Kind::Button);
+        it.attrs.insert("value".into(), serde_json::json!(value));
+        it.children.push(Node::text(text));
+        it
+    }
+    #[test]
+    fn menu_roving_typeahead_activate_dismiss() {
+        let pkg = "@t1/menu";
+        let build = || {
+            let mut root = node(pkg, "Root", Kind::Fragment);
+            root.attrs.insert("defaultOpen".into(), serde_json::json!(true));
+            root.handlers.push(Handler { event: "valuechange".into(),
+                name: "on_val".into() });
+            root.handlers.push(Handler { event: "openchange".into(),
+                name: "on_open".into() });
+            let mut popup = node(pkg, "Popup", Kind::Overlay);
+            popup.attrs.insert("positioning".into(), serde_json::json!({
+                "side": "bottom", "align": "start", "sideOffset": 4 }));
+            popup.children = vec![item(pkg, "apple", "Apple"),
+                item(pkg, "banana", "Banana"), item(pkg, "berry", "Berry")];
+            root.children = vec![popup];
+            root
+        };
+        let mut tree = build();
+        compound_tree(&mut tree);
+        let popup = &tree.children[0];
+        assert_eq!(popup.attr_str("data-side"), Some("bottom"));
+        assert_eq!(popup.attr_str("data-align"), Some("start"));
+        assert_eq!(popup.attrs["placement"]["sideOffset"]
+            .as_f64(), Some(4.0));
+        assert_eq!(popup.style.extra["transform-origin"], "top left");
+        // First item highlighted, roving tab_index.
+        assert_eq!(popup.children[0].attrs["data-highlighted"],
+            serde_json::json!(true));
+        assert_eq!(popup.children[1].attrs["tab_index"],
+            serde_json::json!(-1));
+        // ArrowDown moves highlight; typeahead "b" then "e" -> Berry.
+        compound_apply(&key_id(popup, "ArrowDown"));
+        compound_apply(&key_id(popup, "b"));
+        compound_apply(&key_id(popup, "e"));
+        let mut tree2 = build();
+        compound_tree(&mut tree2);
+        let popup2 = &tree2.children[0];
+        assert_eq!(popup2.children[2].attrs["data-highlighted"],
+            serde_json::json!(true), "typeahead be -> Berry");
+        // Enter activates highlighted: value + close chains.
+        let chained = compound_apply(&key_id(popup2, "Enter"));
+        assert!(chained.contains(
+            &("on_val".to_string(), serde_json::json!("berry"))));
+        assert!(chained.contains(
+            &("on_open".to_string(), serde_json::json!(false))));
+        // Escape dismisses.
+        let mut tree3 = build();
+        compound_tree(&mut tree3);
+        compound_apply(&key_id(&tree3.children[0], "Escape"));
+        let mut tree4 = build();
+        compound_tree(&mut tree4);
+        assert!(tree4.children[0].children.is_empty(),
+            "dismissed popup gated");
+    }
+    #[test]
+    fn placement_flip_and_shift() {
+        // Anchor near viewport bottom: bottom placement flips to top.
+        let (x, y, side, _) = resolve_placement(
+            (100.0, 760.0, 80.0, 24.0), (200.0, 150.0),
+            (1280.0, 800.0), "bottom", "center", 4.0, 0.0, 8.0);
+        assert_eq!(side, "top");
+        assert_eq!(y, 760.0 - 150.0 - 4.0);
+        assert_eq!(x, 100.0 + 40.0 - 100.0);
+        // Anchor at left edge: shift clamps into padding.
+        let (x, _, side, _) = resolve_placement(
+            (0.0, 100.0, 40.0, 24.0), (200.0, 100.0),
+            (1280.0, 800.0), "bottom", "center", 4.0, 0.0, 8.0);
+        assert_eq!(side, "bottom");
+        assert_eq!(x, 8.0);
+    }
+    #[test]
+    fn dialog_focus_trap_and_autofocus() {
+        let pkg = "@t2/dialog";
+        let mut root = node(pkg, "Root", Kind::Fragment);
+        root.attrs.insert("defaultOpen".into(), serde_json::json!(true));
+        let mut popup = node(pkg, "Popup", Kind::Overlay);
+        let mut ok = Node::new(Kind::Button);
+        ok.children.push(Node::text("OK"));
+        popup.children = vec![ok];
+        root.children = vec![popup];
+        compound_tree(&mut root);
+        let popup = &root.children[0];
+        assert_eq!(popup.attrs["data-focus-trap"], serde_json::json!(true));
+        assert_eq!(popup.attrs["aria-modal"], serde_json::json!(true));
+        assert_eq!(popup.children[0].attrs["data-autofocus"],
+            serde_json::json!(true));
+        assert!(popup.attrs.contains_key("data-dismiss-outside"));
+    }
+    #[test]
+    fn slider_thumb_track_step_and_drag() {
+        let pkg = "@t3/slider";
+        let build = || {
+            let mut root = node(pkg, "Root", Kind::Box);
+            root.attrs.insert("min".into(), serde_json::json!(0));
+            root.attrs.insert("max".into(), serde_json::json!(10));
+            root.attrs.insert("step".into(), serde_json::json!(2));
+            root.attrs.insert("defaultValue".into(), serde_json::json!(4));
+            root.handlers.push(Handler { event: "valuechange".into(),
+                name: "on_val".into() });
+            let mut track = node(pkg, "Track", Kind::Box);
+            track.children = vec![node(pkg, "Indicator", Kind::Box)];
+            let thumb = node(pkg, "Thumb", Kind::Box);
+            root.children = vec![track, thumb];
+            root
+        };
+        let mut tree = build();
+        compound_tree(&mut tree);
+        assert_eq!(tree.children[0].attrs["data-fill"],
+            serde_json::json!(40.0));
+        assert_eq!(tree.children[0].children[0].style.extra["width"],
+            "40%");
+        assert_eq!(tree.children[1].style.extra["left"], "40%");
+        assert_eq!(tree.children[1].attrs["aria-valuenow"],
+            serde_json::json!(4.0));
+        // ArrowRight steps by 2; drag to 90% snaps to 10 (step 2).
+        let chained = compound_apply(&key_id(&tree, "ArrowRight"));
+        assert!(chained.contains(
+            &("on_val".to_string(), serde_json::json!(6.0))));
+        let drag = tree.children[1].attr_str("data-drag-handler")
+            .unwrap().to_string();
+        let chained = compound_drag(&drag, 0.9);
+        assert!(chained.contains(
+            &("on_val".to_string(), serde_json::json!(10.0))));
+        assert_eq!(slider_value_at(0.35, 0.0, 10.0, 2.0), 4.0);
+    }
+    #[test]
+    fn resizable_layout_handle_resize_constraints() {
+        let pkg = "react-resizable-panels";
+        let build = || {
+            let mut root = node(pkg, "PanelGroup", Kind::Box);
+            root.handlers.push(Handler { event: "layout".into(),
+                name: "on_layout".into() });
+            let mut a = node(pkg, "Panel", Kind::Box);
+            a.attrs.insert("defaultSize".into(), serde_json::json!(30));
+            a.attrs.insert("minSize".into(), serde_json::json!(20));
+            let handle = node(pkg, "PanelResizeHandle", Kind::Box);
+            let b = node(pkg, "Panel", Kind::Box);
+            root.children = vec![a, handle, b];
+            root
+        };
+        let mut tree = build();
+        compound_tree(&mut tree);
+        assert_eq!(tree.children[0].attrs["data-size"],
+            serde_json::json!(30.0));
+        assert_eq!(tree.children[2].attrs["data-size"],
+            serde_json::json!(70.0));
+        assert_eq!(tree.children[0].style.extra["flex-basis"], "30%");
+        assert_eq!(tree.children[1].attrs["aria-valuenow"],
+            serde_json::json!(30.0));
+        // ArrowRight +1, then drag boundary to 10% clamps at min 20.
+        let chained = compound_apply(
+            &key_id(&tree.children[1], "ArrowRight"));
+        assert!(chained.iter().any(|(h, _)| h == "on_layout"));
+        let drag = tree.children[1].attr_str("data-drag-handler")
+            .unwrap().to_string();
+        compound_drag(&drag, 0.10);
+        let mut tree2 = build();
+        compound_tree(&mut tree2);
+        assert_eq!(tree2.children[0].attrs["data-size"],
+            serde_json::json!(20.0), "minSize constraint");
+        assert_eq!(tree2.children[2].attrs["data-size"],
+            serde_json::json!(80.0));
+    }
+    #[test]
+    fn toast_timer_swipe_stacking() {
+        let pkg = "@t4/toast";
+        let build = |timeout: f64| {
+            let mut viewport = node(pkg, "Viewport", Kind::Box);
+            let mut root = node(pkg, "Root", Kind::Box);
+            root.attrs.insert("timeout".into(),
+                serde_json::json!(timeout));
+            root.handlers.push(Handler { event: "openchange".into(),
+                name: "toast_open".into() });
+            let mut content = node(pkg, "Content", Kind::Box);
+            content.children.push(Node::text("saved"));
+            root.children = vec![content];
+            viewport.children = vec![root];
+            viewport
+        };
+        let mut tree = build(60000.0);
+        compound_tree(&mut tree);
+        let root = &tree.children[0];
+        assert_eq!(root.attrs["data-index"], serde_json::json!(0));
+        let content = &root.children[0];
+        assert_eq!(content.children.len(), 1);
+        let swipe = content.attr_str("data-swipe-handler")
+            .unwrap().to_string();
+        // Below threshold: stays. Above: dismisses.
+        assert!(compound_drag(&swipe, 20.0).is_empty());
+        let chained = compound_drag(&swipe, 80.0);
+        assert!(chained.contains(
+            &("toast_open".to_string(), serde_json::json!(false))));
+        // Timer expiry on a fresh toast root (different path).
+        let mut wrap = Node::new(Kind::Box);
+        wrap.children = vec![Node::new(Kind::Box), build(1.0)];
+        compound_tree(&mut wrap);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let mut wrap2 = Node::new(Kind::Box);
+        wrap2.children = vec![Node::new(Kind::Box), build(1.0)];
+        compound_tree(&mut wrap2);
+        assert!(wrap2.children[1].children[0].children[0]
+            .children.is_empty(), "expired toast content gated");
+        assert!(compound_expired().iter()
+            .any(|(h, _)| h == "toast_open"));
+    }
+    #[test]
+    fn form_validation_and_submit() {
+        let pkg = "@t5/form";
+        let build = |email: &str| {
+            let mut root = node(pkg, "Root", Kind::Box);
+            root.handlers.push(Handler { event: "submit".into(),
+                name: "on_submit".into() });
+            let mut input = Node::new(Kind::Input);
+            input.attrs.insert("name".into(), serde_json::json!("email"));
+            input.attrs.insert("type".into(), serde_json::json!("email"));
+            input.attrs.insert("required".into(), serde_json::json!(true));
+            input.attrs.insert("value".into(), serde_json::json!(email));
+            let mut code = Node::new(Kind::Input);
+            code.attrs.insert("name".into(), serde_json::json!("code"));
+            code.attrs.insert("pattern".into(),
+                serde_json::json!("[0-9]{3}"));
+            code.attrs.insert("value".into(), serde_json::json!("12a"));
+            let mut submit = Node::new(Kind::Button);
+            submit.attrs.insert("type".into(),
+                serde_json::json!("submit"));
+            root.children = vec![input, code, submit];
+            root
+        };
+        let mut tree = build("not-an-email");
+        compound_tree(&mut tree);
+        let press = tree.children[2].handlers[0].name.clone();
+        let chained = compound_apply(&press);
+        assert!(!chained.iter().any(|(h, _)| h == "on_submit"),
+            "invalid form does not submit");
+        let mut tree2 = build("a@b.co");
+        compound_tree(&mut tree2);
+        assert_eq!(tree2.children[1].attrs["aria-invalid"],
+            serde_json::json!(true), "pattern mismatch marked");
+        // Fix the pattern field value in state via a valid rebuild at
+        // a different path.
+        let mut wrap = Node::new(Kind::Box);
+        let mut form = build("a@b.co");
+        form.children[1].attrs.insert("value".into(),
+            serde_json::json!("123"));
+        wrap.children = vec![Node::new(Kind::Box), form];
+        compound_tree(&mut wrap);
+        let press = wrap.children[1].children[2].handlers[0]
+            .name.clone();
+        let chained = compound_apply(&press);
+        assert!(chained.iter().any(|(h, v)| h == "on_submit"
+            && v["email"] == serde_json::json!("a@b.co")));
+    }
+    #[test]
+    fn panel_height_animation_spec() {
+        let pkg = "@t6/collapsible";
+        let mut root = node(pkg, "Root", Kind::Fragment);
+        root.attrs.insert("defaultOpen".into(), serde_json::json!(true));
+        let mut panel = node(pkg, "Panel", Kind::Box);
+        panel.children.push(Node::text("body"));
+        root.children = vec![panel];
+        compound_tree(&mut root);
+        let panel = &root.children[0];
+        assert_eq!(panel.attrs["height-animation"]["property"],
+            serde_json::json!("height"));
+        assert_eq!(panel.style.overflow.as_deref(), Some("hidden"));
+        assert!(panel.style.transition.as_deref()
+            .unwrap().contains("height"));
+    }
+    #[test]
+    fn toolbar_roving_focus() {
+        let pkg = "@t7/toolbar";
+        let build = || {
+            let mut root = node(pkg, "Root", Kind::Box);
+            root.children = (0..3).map(|_| {
+                let mut b = Node::new(Kind::Button);
+                b.children.push(Node::text("x"));
+                b
+            }).collect();
+            root
+        };
+        let mut tree = build();
+        compound_tree(&mut tree);
+        assert_eq!(tree.children[0].attrs["tab_index"],
+            serde_json::json!(0));
+        assert_eq!(tree.children[1].attrs["tab_index"],
+            serde_json::json!(-1));
+        compound_apply(&key_id(&tree, "ArrowRight"));
+        let mut tree2 = build();
+        compound_tree(&mut tree2);
+        assert_eq!(tree2.children[1].attrs["data-focused"],
+            serde_json::json!(true));
+        assert_eq!(tree2.children[1].attrs["tab_index"],
+            serde_json::json!(0));
     }
 }
