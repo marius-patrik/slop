@@ -297,6 +297,17 @@ fn to_el_inh<S: Dispatch + 'static>(
     }
     if matches!(s.overflow.as_deref(), Some("auto") | Some("scroll")) {
         e = e.scroll(ScrollSpec { stick_bottom: false });
+        // max-height:100% + overflow:auto caps at the parent and
+        // scrolls inside; without a cap the content height wins
+        // and justify-center pushes it above the viewport.
+        if matches!(s.max_height, Some(Length::Percent(p)) if p >= 100.0)
+            && s.height.is_none() {
+            e = e.h_full();
+        }
+        if matches!(s.max_width, Some(Length::Percent(p)) if p >= 100.0)
+            && s.width.is_none() {
+            e = e.w_full();
+        }
     }
     if s.flex_shrink.map(|v| v > 0.0).unwrap_or(false) {
         e = e.shrink();
