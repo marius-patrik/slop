@@ -824,20 +824,24 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       return `{ let mut __items: Vec<Value> = Vec::new(); ${parts} Value::array(__items) }`;
     }
     case "object": {
+      // Method/accessor values bind `this` to the object itself:
+      // construct first, then set each prop with thisName = __obj.
+      const objScope: Scope = { ...scope, thisName: "__obj" };
       const parts: string[] = [];
       for (const p of e.props) {
         if ("spread" in p) {
-          parts.push(`{ let __src = ${emitExpr(env, scope, p.spread)}; for __k in __src.keys() { __pairs.push((__k.clone(), __src.get(&__k))); } }`);
+          parts.push(`{ let __src = ${emitExpr(env, scope, p.spread)}; for __k in __src.keys() { __obj.set(&__k, __src.get(&__k)); } }`);
         } else if (p.computed) {
-          parts.push(`__pairs.push(((${emitExpr(env, scope, p.computed)}).to_string_js(), ${emitExpr(env, scope, p.value)}));`);
+          const k = p.kind === "init" ? "" : `__${p.kind}_`;
+          parts.push(k
+            ? `__obj.set(&format!("{}{}", ${rustStr(k)}, (${emitExpr(env, scope, p.computed)}).to_string_js()), ${emitExpr(env, objScope, p.value)});`
+            : `__obj.set(&(${emitExpr(env, scope, p.computed)}).to_string_js(), ${emitExpr(env, objScope, p.value)});`);
         } else {
-          if (p.kind !== "init")
-            loss(env, "T1", "aot/accessor",
-              `object ${p.kind}ter '${p.key}' stored as function value; not invoked on access`);
-          parts.push(`__pairs.push((${rustStr(p.key)}.to_string(), ${emitExpr(env, scope, p.value)}));`);
+          const k = p.kind === "init" ? p.key : `__${p.kind}_${p.key}`;
+          parts.push(`__obj.set(${rustStr(k)}, ${emitExpr(env, objScope, p.value)});`);
         }
       }
-      return `{ let mut __pairs: Vec<(String, Value)> = Vec::new(); ${parts.join(" ")} Value::object(__pairs) }`;
+      return `{ let __obj = Value::object(vec![]); ${parts.join(" ")} __obj }`;
     }
     case "fn": return emitFnExpr(env, scope, e);
     case "class": return emitClassExpr(env, scope, e);
@@ -1139,20 +1143,35 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
 
 export function emitClassExpr(env: EmitEnv, scope: Scope,
                               e: Extract<Expr, { k: "class" }>): string {
-  const ctor = e.members.find((m) => m.kind === "method" && m.name === "constructor");
+  const ctor = e.members.find((m) => m.kind === "method" && m.name === "constructor" && !m.static);
   const fields = e.members.filter((m) => m.kind === "field" && !m.static);
   const methods = e.members.filter((m) =>
     (m.kind === "method" || m.kind === "get" || m.kind === "set") &&
     m.name !== "constructor" && !m.static);
-  const statics = e.members.filter((m) => m.static);
-  if (statics.length)
-    loss(env, "T1", "aot/class-statics",
-      `class ${e.name ?? "(anonymous)"} static members (${statics.map((s) => s.name).join(", ")}) not emitted on the constructor value`);
-  if (e.decorators.length)
-    loss(env, "T1", "aot/decorators", "class decorators not emitted");
+  const statics = e.members.filter((m) => m.static || m.kind === "staticBlock");
   const inner: Scope = { locals: new Set(scope.locals), thisName: "__this",
     cells: scope.cells ? new Set(scope.cells) : undefined,
     hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined };
+  // Member key as a Rust String expression; computed keys evaluate in
+  // the defining scope, accessors store under __get_/__set_ (runtime
+  // get/set invoke them), private names under #name.
+  const keyOf = (m: typeof e.members[number], sc: Scope): string => {
+    const base = m.computed
+      ? `(${emitExpr(env, sc, m.computed)}).to_string_js()`
+      : rustStr((m.private ? "#" : "") + m.name);
+    if (m.kind === "get" || m.kind === "set")
+      return m.computed ? `format!("__${m.kind}_{{}}", ${base})`
+        : rustStr(`__${m.kind}_` + (m.private ? "#" : "") + m.name);
+    return m.computed ? base : rustStr((m.private ? "#" : "") + m.name);
+  };
+  const methodValue = (m: typeof e.members[number], thisVar: string): string | null => {
+    if (m.value?.k !== "fn") return null;
+    const methodScope: Scope = { locals: new Set(scope.locals), thisName: "__this",
+      cells: scope.cells ? new Set(scope.cells) : undefined };
+    const caps = [...scope.locals].map((n) =>
+      `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ");
+    return `{ ${caps} let __this = ${thisVar}.clone(); Value::func(move |__args: &[Value]| -> Value { ${emitFnBody(env, methodScope, m.value)} }) }`;
+  };
   const lines: string[] = [];
   if (e.super) {
     lines.push(`let __this = { let __base = rt::construct(&(${emitExpr(env, scope, e.super)}), __args); match __base { Value::Object(_) => __base, _ => Value::object(vec![]) } };`);
@@ -1160,31 +1179,48 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
     lines.push("let __this = Value::object(vec![]);");
   }
   if (e.name) lines.push(`__this.set("__class", Value::str(${rustStr(e.name)}));`);
-  for (const f of fields) {
-    const key = f.private ? "#" + f.name : f.name;
-    lines.push(`__this.set(${rustStr(key)}, ${f.value ? emitExpr(env, inner, f.value) : "Value::Undefined"});`);
-  }
+  for (const f of fields)
+    lines.push(`__this.set(&${keyOf(f, inner)}, ${f.value ? emitExpr(env, inner, f.value) : "Value::Undefined"});`);
   for (const m of methods) {
-    if (m.kind !== "method")
-      loss(env, "T1", "aot/accessor",
-        `class ${m.kind}ter '${m.name}' stored as function value; not invoked on access`);
-    if (m.value?.k === "fn") {
-      const methodScope: Scope = { locals: new Set(), thisName: "__this" };
-      lines.push(`{ let __this2 = __this.clone(); __this.set(${rustStr(m.private ? "#" + m.name : m.name)}, { let __this = __this2; Value::func(move |__args: &[Value]| -> Value { ${emitFnBody(env, methodScope, m.value)} }) }); }`);
-    }
+    const v = methodValue(m, "__this");
+    if (v) lines.push(`__this.set(&${keyOf(m, inner)}, ${v});`);
   }
-  if (ctor?.value?.k === "fn") {
+  if (ctor?.value?.k === "fn")
     lines.push(emitFnBody(env, inner, ctor.value).replace(/\nValue::Undefined$/, ""));
-  }
   lines.push("__this");
   const names = new Set<string>();
   collectNames(e.members, names);
   const captures = [...names].filter((n) => scope.locals.has(n));
   const captureCode = captures.map((n) =>
     `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
-    (scope.thisName && (containsKind(e.body, new Set(["this"])) || containsKind(e.exprBody, new Set(["this"])))
+    (scope.thisName && containsKind(e.members, new Set(["this"]))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
-  return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
+  const ctorFn = `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
+  if (!statics.length && !e.decorators.length) return ctorFn;
+  // Statics live on a callable class object: __call is the constructor,
+  // static fields/methods/accessors and static blocks run once here
+  // with this = the class object. Decorators apply in order, each
+  // receiving (and optionally replacing) the class value.
+  const clsScope: Scope = { locals: new Set(scope.locals), thisName: "__cls",
+    cells: scope.cells ? new Set(scope.cells) : undefined };
+  const clsLines: string[] = [
+    `let __cls = Value::object(vec![("__call".to_string(), ${ctorFn})]);`,
+  ];
+  if (e.name) clsLines.push(`__cls.set("name", Value::str(${rustStr(e.name)}));`);
+  for (const m of statics) {
+    if (m.kind === "staticBlock") {
+      clsLines.push(`{ let __this = __cls.clone(); ${emitStmts(env, { ...clsScope, thisName: "__this" }, m.body ?? [])} }`);
+    } else if (m.kind === "field") {
+      clsLines.push(`__cls.set(&${keyOf(m, clsScope)}, ${m.value ? emitExpr(env, clsScope, m.value) : "Value::Undefined"});`);
+    } else {
+      const v = methodValue(m, "__cls");
+      if (v) clsLines.push(`__cls.set(&${keyOf(m, clsScope)}, ${v});`);
+    }
+  }
+  for (const d of [...e.decorators].reverse())
+    clsLines.push(`let __cls = { let __r = (${emitExpr(env, scope, d)}).call(&[__cls.clone()]); if matches!(__r, Value::Undefined) { __cls } else { __r } };`);
+  clsLines.push("__cls");
+  return `{ ${captureCode} ${clsLines.join("\n")} }`;
 }
 
 export function emitJsx(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "jsx" }>): string {

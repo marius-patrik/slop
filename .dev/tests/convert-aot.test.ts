@@ -41,9 +41,23 @@ export async function load(path: string): Promise<string> {
 }
 export class Box {
   value: number;
+  static count = 0;
+  static make(v: number): Box { Box.count += 1; return new Box(v); }
+  static { Box.count = 10; }
   constructor(v: number) { this.value = v; }
   double(): number { return this.value * 2; }
+  get triple(): number { return this.value * 3; }
+  set triple(v: number) { this.value = v / 3; }
+  ["quad" + "ruple"](): number { return this.value * 4; }
 }
+export function boxFeatures(): number {
+  const b = Box.make(2);
+  b.triple = 9;
+  return b.double() + b.triple + b.quadruple() + Box.count;
+}
+export const objAcc = { _v: 5, get v(): number { return this._v; },
+  set v(x: number) { this._v = x; } };
+export function objFeatures(): number { objAcc.v = 7; return objAcc.v; }
 export function makeBox(v: number): number { return new Box(v).double(); }
 export function originSum(): number {
   return math.add(math.ORIGIN.x, math.ORIGIN.y) + math.bump();
@@ -106,6 +120,8 @@ fn main() {
         "hello patrik, hello patrik");
     assert_eq!(converted_app::src::greeter::total_typed(vec![1.0, 2.0, 3.0]), 12.0);
     assert_eq!(converted_app::src::greeter::makeBox_typed(21.0), 42.0);
+    assert_eq!(converted_app::src::greeter::boxFeatures_typed(), 38.0);
+    assert_eq!(converted_app::src::greeter::objFeatures_typed(), 7.0);
     assert_eq!(converted_app::src::greeter::originSum_typed(), 1.0);
     let reg = registry();
     let greet = reg.iter().find(|e| e.id == "src/greeter.ts#greet").unwrap();

@@ -625,6 +625,14 @@ impl Value {
                         }
                     }
                 }
+                if !key.starts_with("__get_") && !key.starts_with("__set_") {
+                    let gk = format!("__get_{}", key);
+                    if let Some(g) = pairs.iter().find(|(k, _)| *k == gk)
+                        .map(|(_, v)| v.clone()) {
+                        drop(pairs);
+                        if g.is_callable() { return g.call(&[]); }
+                    }
+                }
                 pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
                     .unwrap_or(Value::Undefined)
             }
@@ -668,6 +676,15 @@ impl Value {
         }
         match self {
             Value::Object(o) => {
+                if !key.starts_with("__get_") && !key.starts_with("__set_") {
+                    let sk = format!("__set_{}", key);
+                    let setter = { let pairs = o.lock().unwrap();
+                        pairs.iter().find(|(k, _)| *k == sk)
+                            .map(|(_, v)| v.clone()) };
+                    if let Some(f) = setter {
+                        if f.is_callable() { f.call(&[val.clone()]); return val; }
+                    }
+                }
                 let mut pairs = o.lock().unwrap();
                 if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == key) { slot.1 = val.clone(); }
                 else { pairs.push((key.to_string(), val.clone())); }
@@ -814,9 +831,16 @@ impl Value {
             Value::Object(o) => {
                 let pairs = o.lock().unwrap();
                 let tagged = pairs.iter().any(|(k, _)| k == "__tagged");
-                pairs.iter().map(|(k, _)| k.clone())
+                let mut ks: Vec<String> = pairs.iter().map(|(k, _)| k.clone())
                     .filter(|k| !k.starts_with("__")
-                        && !(tagged && k == "length")).collect()
+                        && !(tagged && k == "length")).collect();
+                for (k, _) in pairs.iter() {
+                    if let Some(n) = k.strip_prefix("__get_")
+                        .or_else(|| k.strip_prefix("__set_")) {
+                        if !ks.iter().any(|x| x == n) { ks.push(n.to_string()); }
+                    }
+                }
+                ks
             }
             Value::Array(a) => (0..a.lock().unwrap().len()).map(|i| i.to_string()).collect(),
             Value::Str(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
@@ -4274,7 +4298,7 @@ pub fn __rt_capture_get(
 
 impl Value {
     pub fn is_callable(&self) -> bool {
-        matches!(self, Value::Func(_) | Value::Host(_))
+        matches!(self, Value::Func(_) | Value::FuncMut(_) | Value::Host(_))
     }
 }
 

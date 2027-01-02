@@ -174,9 +174,17 @@ function classExpr(ctx: Ctx, node: AstNode): Expr {
       ctx.loss("T2", `convert/class-member-${m.type}`, m, `unsupported class member ${m.type}`);
     }
   }
-  if (members.length || node.superClass)
+  // Class semantics are implemented in the AOT emitter + runtime
+  // (constructor, fields, methods, accessors, statics, static blocks,
+  // computed keys, class decorators, super construction). The loss
+  // remains only for the named remainder: member decorators and
+  // #private brand checks (private names are stored, not branded).
+  const remainder: string[] = [];
+  if (members.some((m) => m.decorators.length)) remainder.push("member decorators");
+  if (members.some((m) => m.private)) remainder.push("#private brand checks");
+  if (remainder.length)
     ctx.loss("T1", "convert/class", node,
-      "class lowered as data; runtime must implement class/prototype/private semantics", true);
+      `class remainder not implemented: ${remainder.join(", ")}`, true);
   return { k: "class", name: node.id?.name,
     super: node.superClass ? expr(ctx, node.superClass) : undefined,
     members,
