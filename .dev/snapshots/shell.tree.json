@@ -14,7 +14,9 @@
       "removeQueries": "[function]",
       "setQueryData": "[function]"
     },
-    "component": "AppProviders"
+    "component": "AppProviders",
+    "member": "QueryClientProvider",
+    "package": "@tanstack/react-query"
   },
   "children": [
     {
@@ -42,7 +44,9 @@
           "attrs": {
             "component": "DelayedTooltipProvider",
             "data-slot": "tooltip-provider",
-            "delay": 400.0
+            "delay": 400.0,
+            "member": "Provider",
+            "package": "@base-ui/react/tooltip"
           },
           "children": [
             {
@@ -69,6 +73,7 @@
                       "a": 255
                     },
                     "extra": {
+                      "--marker": "dark",
                       "--shell-sidebar-bottom": "0px",
                       "--shell-sidebar-top": "0px"
                     }
@@ -83,7 +88,82 @@
                   "children": [
                     {
                       "kind": "box",
-                      "style": {},
+                      "style": {
+                        "padding": {
+                          "top": 8.0,
+                          "right": 12.0,
+                          "bottom": 8.0,
+                          "left": 12.0
+                        },
+                        "background": {
+                          "r": 229,
+                          "g": 229,
+                          "b": 229,
+                          "a": 255
+                        },
+                        "color": {
+                          "r": 23,
+                          "g": 23,
+                          "b": 23,
+                          "a": 255
+                        },
+                        "border_radius": 8.75,
+                        "position": "fixed",
+                        "z_index": 100,
+                        "inset": {
+                          "top": {
+                            "unit": "px",
+                            "value": 8.0
+                          },
+                          "left": {
+                            "unit": "px",
+                            "value": 8.0
+                          }
+                        },
+                        "transform": "translateY(-200%)",
+                        "variants": {
+                          "@layer base": {
+                            "padding": {
+                              "top": 8.0,
+                              "right": 12.0,
+                              "bottom": 8.0,
+                              "left": 12.0
+                            },
+                            "background": {
+                              "r": 229,
+                              "g": 229,
+                              "b": 229,
+                              "a": 255
+                            },
+                            "color": {
+                              "r": 23,
+                              "g": 23,
+                              "b": 23,
+                              "a": 255
+                            },
+                            "border_radius": 8.75,
+                            "position": "fixed",
+                            "z_index": 100,
+                            "inset": {
+                              "top": {
+                                "unit": "px",
+                                "value": 8.0
+                              },
+                              "left": {
+                                "unit": "px",
+                                "value": 8.0
+                              }
+                            },
+                            "transform": "translateY(-200%)"
+                          },
+                          "@layer base:focus-visible": {
+                            "transform": "none"
+                          },
+                          "focus-visible": {
+                            "transform": "none"
+                          }
+                        }
+                      },
                       "attrs": {
                         "href": "#main-content",
                         "tag": "a"
@@ -151,6 +231,8 @@
                                   "attrs": {
                                     "collisionDetection": "[host:@dnd-kit/core.closestCenter]",
                                     "component": "ShellLayoutProvider",
+                                    "member": "DndContext",
+                                    "package": "@dnd-kit/core",
                                     "sensors": [
                                       {},
                                       {}
@@ -296,7 +378,9 @@
                                                                       "kind": "fragment",
                                                                       "style": {},
                                                                       "attrs": {
-                                                                        "component": "Fragment"
+                                                                        "component": "Fragment",
+                                                                        "member": "Fragment",
+                                                                        "package": "react"
                                                                       },
                                                                       "children": [
                                                                         {
@@ -427,7 +511,9 @@
                                                                                               "kind": "fragment",
                                                                                               "style": {},
                                                                                               "attrs": {
-                                                                                                "component": "Fragment"
+                                                                                                "component": "Fragment",
+                                                                                                "member": "Fragment",
+                                                                                                "package": "react"
                                                                                               },
                                                                                               "children": [
                                                                                                 {
@@ -559,7 +645,7 @@
                                                                                                                       "kind": "fragment",
                                                                                                                       "style": {},
                                                                                                                       "attrs": {
-                                                                                                                        "component": "@dnd-kit/sortable.SortableContext",
+                                                                                                                        "component": "SortableContext",
                                                                                                                         "items": [
                                                                                                                           "menubar@titlebar",
                                                                                                                           "repo-selector@titlebar",
@@ -568,6 +654,8 @@
                                                                                                                           "app-version@titlebar",
                                                                                                                           "layout-controls@titlebar"
                                                                                                                         ],
+                                                                                                                        "member": "SortableContext",
+                                                                                                                        "package": "@dnd-kit/sortable",
                                                                                                                         "strategy": "[host:@dnd-kit/sortable.horizontalListSortingStrategy]"
                                                                                                                       },
                                                                                                                       "children": [
@@ -961,7 +1049,7 @@
                                                                                                                                       "style": {},
                                                                                                                                       "attrs": {
                                                                                                                                         "component": "Renderer",
-                                                                                                                                        "content": "Dockflow [function] — open Settings",
+                                                                                                                                        "content": "Dockflow 0.1.6241 — open Settings",
                                                                                                                                         "tag": "Tip"
                                                                                                                                       },
                                                                                                                                       "children": [
@@ -990,7 +1078,7 @@
                                                                                                                                             {
                                                                                                                                               "kind": "text",
                                                                                                                                               "style": {},
-                                                                                                                                              "text": "Dockflow [function]"
+                                                                                                                                              "text": "Dockflow 0.1.6241"
                                                                                                                                             }
                                                                                                                                           ]
                                                                                                                                         }
@@ -1194,10 +1282,12 @@
                                                                                                                       "kind": "fragment",
                                                                                                                       "style": {},
                                                                                                                       "attrs": {
-                                                                                                                        "component": "@dnd-kit/sortable.SortableContext",
+                                                                                                                        "component": "SortableContext",
                                                                                                                         "items": [
                                                                                                                           "toolbar-actions@toolbar"
                                                                                                                         ],
+                                                                                                                        "member": "SortableContext",
+                                                                                                                        "package": "@dnd-kit/sortable",
                                                                                                                         "strategy": "[host:@dnd-kit/sortable.horizontalListSortingStrategy]"
                                                                                                                       },
                                                                                                                       "children": [
@@ -1305,7 +1395,9 @@
                                                                                               "kind": "fragment",
                                                                                               "style": {},
                                                                                               "attrs": {
-                                                                                                "component": "Fragment"
+                                                                                                "component": "Fragment",
+                                                                                                "member": "Fragment",
+                                                                                                "package": "react"
                                                                                               },
                                                                                               "children": [
                                                                                                 {
@@ -1347,7 +1439,9 @@
                                                                                                           "kind": "fragment",
                                                                                                           "style": {},
                                                                                                           "attrs": {
-                                                                                                            "component": "Fragment"
+                                                                                                            "component": "Fragment",
+                                                                                                            "member": "Fragment",
+                                                                                                            "package": "react"
                                                                                                           },
                                                                                                           "children": [
                                                                                                             {
@@ -1395,7 +1489,9 @@
                                                                                               "kind": "fragment",
                                                                                               "style": {},
                                                                                               "attrs": {
-                                                                                                "component": "Fragment"
+                                                                                                "component": "Fragment",
+                                                                                                "member": "Fragment",
+                                                                                                "package": "react"
                                                                                               },
                                                                                               "children": [
                                                                                                 {
@@ -1468,12 +1564,6 @@
                                                                                                                 {
                                                                                                                   "kind": "box",
                                                                                                                   "style": {
-                                                                                                                    "padding": {
-                                                                                                                      "top": 2.0,
-                                                                                                                      "right": 2.0,
-                                                                                                                      "bottom": 2.0,
-                                                                                                                      "left": 2.0
-                                                                                                                    },
                                                                                                                     "width": {
                                                                                                                       "unit": "percent",
                                                                                                                       "value": 100.0
@@ -1497,7 +1587,10 @@
                                                                                                                       "value": 0.0
                                                                                                                     },
                                                                                                                     "outline": "2px solid transparent",
-                                                                                                                    "outline_offset": 2.0
+                                                                                                                    "outline_offset": 2.0,
+                                                                                                                    "extra": {
+                                                                                                                      "padding": "calc(var(--main-gap)/2)"
+                                                                                                                    }
                                                                                                                   },
                                                                                                                   "attrs": {
                                                                                                                     "id": "main-content",
@@ -1508,6 +1601,18 @@
                                                                                                                     {
                                                                                                                       "kind": "box",
                                                                                                                       "style": {
+                                                                                                                        "padding": {
+                                                                                                                          "top": 0.0,
+                                                                                                                          "right": 0.0,
+                                                                                                                          "bottom": 0.0,
+                                                                                                                          "left": 0.0
+                                                                                                                        },
+                                                                                                                        "margin": {
+                                                                                                                          "top": 0.0,
+                                                                                                                          "right": 0.0,
+                                                                                                                          "bottom": 0.0,
+                                                                                                                          "left": 0.0
+                                                                                                                        },
                                                                                                                         "width": {
                                                                                                                           "unit": "percent",
                                                                                                                           "value": 100.0
@@ -1524,15 +1629,127 @@
                                                                                                                           "unit": "px",
                                                                                                                           "value": 0.0
                                                                                                                         },
+                                                                                                                        "background": {
+                                                                                                                          "r": 0,
+                                                                                                                          "g": 0,
+                                                                                                                          "b": 0,
+                                                                                                                          "a": 0
+                                                                                                                        },
                                                                                                                         "color": {
                                                                                                                           "r": 250,
                                                                                                                           "g": 250,
                                                                                                                           "b": 250,
                                                                                                                           "a": 255
                                                                                                                         },
+                                                                                                                        "border_width": 0.0,
+                                                                                                                        "border_color": {
+                                                                                                                          "r": 0,
+                                                                                                                          "g": 0,
+                                                                                                                          "b": 0,
+                                                                                                                          "a": 0
+                                                                                                                        },
                                                                                                                         "position": "relative",
+                                                                                                                        "shadow": "none",
                                                                                                                         "extra": {
                                                                                                                           "--main-effective-radius": "var(--main-radius)"
+                                                                                                                        },
+                                                                                                                        "variants": {
+                                                                                                                          "selector:html[data-density-region-main=\"comfortable\"] .dockflow-main-card": {
+                                                                                                                            "extra": {
+                                                                                                                              "--chrome-control-height": "1.75rem",
+                                                                                                                              "--density-card-spacing": "1rem",
+                                                                                                                              "--density-card-spacing-sm": "0.75rem",
+                                                                                                                              "--density-check-size": "1rem",
+                                                                                                                              "--density-control-height": "2rem",
+                                                                                                                              "--density-control-height-lg": "2.25rem",
+                                                                                                                              "--density-control-height-sm": "1.75rem",
+                                                                                                                              "--density-control-height-xs": "1.5rem",
+                                                                                                                              "--density-gap": "0.5rem",
+                                                                                                                              "--density-item-pad-y": "0.625rem",
+                                                                                                                              "--density-list-pad-y": "0.375rem",
+                                                                                                                              "--density-menu-item-pad-x": "0.375rem",
+                                                                                                                              "--density-menu-item-pad-y": "0.25rem",
+                                                                                                                              "--density-pad": "1",
+                                                                                                                              "--density-pad-x": "0.625rem",
+                                                                                                                              "--density-pad-y": "0.25rem",
+                                                                                                                              "--density-row-height": "2rem",
+                                                                                                                              "--density-row-height-lg": "3rem",
+                                                                                                                              "--density-row-height-sm": "1.75rem",
+                                                                                                                              "--density-sidebar-pad": "0.5rem",
+                                                                                                                              "--density-tab-close-pad": "0.125rem",
+                                                                                                                              "--density-tab-gap": "0.375rem",
+                                                                                                                              "--density-tab-inset": "0.25rem",
+                                                                                                                              "--density-tab-pad-x": "0.5rem",
+                                                                                                                              "--density-table-cell-pad-x": "0.5rem",
+                                                                                                                              "--density-table-cell-pad-y": "0.5rem",
+                                                                                                                              "--density-table-head-height": "2.5rem",
+                                                                                                                              "--tabbar-control-size": "1.75rem"
+                                                                                                                            }
+                                                                                                                          },
+                                                                                                                          "selector:html[data-density-region-main=\"compact\"] .dockflow-main-card": {
+                                                                                                                            "extra": {
+                                                                                                                              "--chrome-control-height": "1.5rem",
+                                                                                                                              "--density-card-spacing": "0.75rem",
+                                                                                                                              "--density-card-spacing-sm": "0.5rem",
+                                                                                                                              "--density-check-size": "0.875rem",
+                                                                                                                              "--density-control-height": "1.75rem",
+                                                                                                                              "--density-control-height-lg": "2rem",
+                                                                                                                              "--density-control-height-sm": "1.5rem",
+                                                                                                                              "--density-control-height-xs": "1.375rem",
+                                                                                                                              "--density-gap": "0.375rem",
+                                                                                                                              "--density-item-pad-y": "0.375rem",
+                                                                                                                              "--density-list-pad-y": "0.25rem",
+                                                                                                                              "--density-menu-item-pad-x": "0.3125rem",
+                                                                                                                              "--density-menu-item-pad-y": "0.125rem",
+                                                                                                                              "--density-pad": "0.75",
+                                                                                                                              "--density-pad-x": "0.5rem",
+                                                                                                                              "--density-pad-y": "0.125rem",
+                                                                                                                              "--density-row-height": "1.75rem",
+                                                                                                                              "--density-row-height-lg": "2.625rem",
+                                                                                                                              "--density-row-height-sm": "1.5rem",
+                                                                                                                              "--density-sidebar-pad": "0.375rem",
+                                                                                                                              "--density-tab-close-pad": "0.0625rem",
+                                                                                                                              "--density-tab-gap": "0.25rem",
+                                                                                                                              "--density-tab-inset": "0.1875rem",
+                                                                                                                              "--density-tab-pad-x": "0.375rem",
+                                                                                                                              "--density-table-cell-pad-x": "0.375rem",
+                                                                                                                              "--density-table-cell-pad-y": "0.25rem",
+                                                                                                                              "--density-table-head-height": "2rem",
+                                                                                                                              "--tabbar-control-size": "1.5rem"
+                                                                                                                            }
+                                                                                                                          },
+                                                                                                                          "selector:html[data-density-region-main=\"spacious\"] .dockflow-main-card": {
+                                                                                                                            "extra": {
+                                                                                                                              "--chrome-control-height": "2rem",
+                                                                                                                              "--density-card-spacing": "1.25rem",
+                                                                                                                              "--density-card-spacing-sm": "1rem",
+                                                                                                                              "--density-check-size": "1.125rem",
+                                                                                                                              "--density-control-height": "2.375rem",
+                                                                                                                              "--density-control-height-lg": "2.625rem",
+                                                                                                                              "--density-control-height-sm": "2rem",
+                                                                                                                              "--density-control-height-xs": "1.75rem",
+                                                                                                                              "--density-gap": "0.75rem",
+                                                                                                                              "--density-item-pad-y": "0.875rem",
+                                                                                                                              "--density-list-pad-y": "0.5625rem",
+                                                                                                                              "--density-menu-item-pad-x": "0.5rem",
+                                                                                                                              "--density-menu-item-pad-y": "0.4375rem",
+                                                                                                                              "--density-pad": "1.25",
+                                                                                                                              "--density-pad-x": "0.875rem",
+                                                                                                                              "--density-pad-y": "0.375rem",
+                                                                                                                              "--density-row-height": "2.375rem",
+                                                                                                                              "--density-row-height-lg": "3.375rem",
+                                                                                                                              "--density-row-height-sm": "2.125rem",
+                                                                                                                              "--density-sidebar-pad": "0.75rem",
+                                                                                                                              "--density-tab-close-pad": "0.1875rem",
+                                                                                                                              "--density-tab-gap": "0.5rem",
+                                                                                                                              "--density-tab-inset": "0.375rem",
+                                                                                                                              "--density-tab-pad-x": "0.75rem",
+                                                                                                                              "--density-table-cell-pad-x": "0.75rem",
+                                                                                                                              "--density-table-cell-pad-y": "0.75rem",
+                                                                                                                              "--density-table-head-height": "3rem",
+                                                                                                                              "--tabbar-control-size": "2rem"
+                                                                                                                            }
+                                                                                                                          }
                                                                                                                         }
                                                                                                                       },
                                                                                                                       "attrs": {
@@ -1549,6 +1766,156 @@
                                                                                                                             "height": {
                                                                                                                               "unit": "percent",
                                                                                                                               "value": 100.0
+                                                                                                                            },
+                                                                                                                            "extra": {
+                                                                                                                              "--dv-active-sash-color": "var(--sash-hover-color)",
+                                                                                                                              "--dv-active-sash-transition-delay": "0s",
+                                                                                                                              "--dv-active-sash-transition-duration": "0.12s",
+                                                                                                                              "--dv-activegroup-hiddenpanel-tab-background-color": "var(--tab-background)",
+                                                                                                                              "--dv-activegroup-hiddenpanel-tab-color": "var(--tab-foreground)",
+                                                                                                                              "--dv-activegroup-visiblepanel-tab-background-color": "var(--tab-active-background)",
+                                                                                                                              "--dv-activegroup-visiblepanel-tab-color": "var(--tab-active-foreground)",
+                                                                                                                              "--dv-border-radius": "var(--radius)",
+                                                                                                                              "--dv-drag-over-background-color": "var(--drop-indicator-background)",
+                                                                                                                              "--dv-drag-over-border-color": "var(--drop-indicator-color)",
+                                                                                                                              "--dv-floating-border": "var(--border-width) solid var(--main-border)",
+                                                                                                                              "--dv-floating-box-shadow": "var(--shadow-lg)",
+                                                                                                                              "--dv-group-view-background-color": "var(--background)",
+                                                                                                                              "--dv-icon-hover-background-color": "var(--group-control-hover-background)",
+                                                                                                                              "--dv-inactivegroup-hiddenpanel-tab-background-color": "var(--tab-background)",
+                                                                                                                              "--dv-inactivegroup-hiddenpanel-tab-color": "var(--tab-foreground)",
+                                                                                                                              "--dv-inactivegroup-visiblepanel-tab-background-color": "var(--tab-active-background)",
+                                                                                                                              "--dv-inactivegroup-visiblepanel-tab-color": "var(--tab-active-foreground)",
+                                                                                                                              "--dv-overlay-z-index": "40",
+                                                                                                                              "--dv-paneview-header-border-color": "var(--border)",
+                                                                                                                              "--dv-sash-color": "var(--sash-color)",
+                                                                                                                              "--dv-separator-border": "transparent",
+                                                                                                                              "--dv-tab-border-radius": "var(--radius-sm)",
+                                                                                                                              "--dv-tab-divider-color": "var(--tab-separator-color)",
+                                                                                                                              "--dv-tabs-and-actions-container-background-color": "var(--tab-background)",
+                                                                                                                              "--dv-tabs-and-actions-container-height": "var(--tabbar-height)"
+                                                                                                                            },
+                                                                                                                            "variants": {
+                                                                                                                              "selector:.dockflow-main-card .dockview-theme-dark": {
+                                                                                                                                "background": {
+                                                                                                                                  "r": 0,
+                                                                                                                                  "g": 0,
+                                                                                                                                  "b": 0,
+                                                                                                                                  "a": 0
+                                                                                                                                },
+                                                                                                                                "shadow": "none"
+                                                                                                                              },
+                                                                                                                              "selector::is(.dockview-theme-dark": {
+                                                                                                                                "background": {
+                                                                                                                                  "r": 23,
+                                                                                                                                  "g": 23,
+                                                                                                                                  "b": 23,
+                                                                                                                                  "a": 26
+                                                                                                                                },
+                                                                                                                                "extra": {
+                                                                                                                                  "transition": "background-color 120ms cubic-bezier(0.4, 0, 0.2, 1),\n    color 120ms cubic-bezier(0.4, 0, 0.2, 1),\n    border-color 120ms cubic-bezier(0.4, 0, 0.2, 1)"
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector::not([data-highlight-style]) ) :is(.dockview-theme-dark": {
+                                                                                                                                "extra": {
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-background-color": "var(--highlight-fill)",
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-color": "var(--highlight-foreground)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-background-color": "var(--highlight-fill)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-color": "var(--highlight-foreground)"
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector::not([data-highlight-style])) :is(.dockview-theme-dark": {
+                                                                                                                                "background": {
+                                                                                                                                  "r": 23,
+                                                                                                                                  "g": 23,
+                                                                                                                                  "b": 23,
+                                                                                                                                  "a": 26
+                                                                                                                                },
+                                                                                                                                "extra": {
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-background-color": "var(--highlight-fill)",
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-color": "var(--highlight-foreground)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-background-color": "var(--highlight-fill)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-color": "var(--highlight-foreground)"
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector:[data-tab-style=\"filled\"])[data-highlight-style]:not( [data-highlight-style=\"fill\"] ) :is(.dockview-theme-dark": {
+                                                                                                                                "extra": {
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-background-color": "transparent",
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-color": "var(--highlight-foreground)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-background-color": "transparent",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-color": "var(--highlight-foreground)"
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector:html[data-tab-style=\"filled\"] .dockview-theme-dark": {
+                                                                                                                                "extra": {
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-background-color": "var(--primary)",
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-color": "var(--primary-foreground)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-background-color": "color-mix(\n    in oklch,\n    var(--primary) 55%,\n    var(--tab-active-background)\n  )",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-color": "var(--tab-active-foreground)"
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector:html[data-tab-style=\"filled\"] :is(.dockview-theme-dark": {
+                                                                                                                                "background": {
+                                                                                                                                  "r": 182,
+                                                                                                                                  "g": 182,
+                                                                                                                                  "b": 182,
+                                                                                                                                  "a": 202
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector:html[data-tab-style=\"flat\"] .dockview-theme-dark": {
+                                                                                                                                "extra": {
+                                                                                                                                  "--dv-activegroup-hiddenpanel-tab-background-color": "var(--tab-background)",
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-background-color": "var(--tab-active-background)",
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-color": "var(--tab-active-foreground)",
+                                                                                                                                  "--dv-inactivegroup-hiddenpanel-tab-background-color": "var(--tab-background)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-background-color": "var(--tab-active-background)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-color": "var(--tab-active-foreground)"
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector:html[data-tab-style=\"flat\"] :is(.dockview-theme-dark": {
+                                                                                                                                "background": {
+                                                                                                                                  "r": 23,
+                                                                                                                                  "g": 23,
+                                                                                                                                  "b": 23,
+                                                                                                                                  "a": 26
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector:html[data-tab-style=\"molded\"] .dockview-theme-dark": {
+                                                                                                                                "extra": {
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-background-color": "var(--tab-active-background)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-background-color": "var(--tab-active-background)"
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector:html[data-tab-style=\"pill\"] .dockview-theme-dark": {
+                                                                                                                                "extra": {
+                                                                                                                                  "--dv-activegroup-hiddenpanel-tab-background-color": "var(--tab-pill-background)",
+                                                                                                                                  "--dv-activegroup-hiddenpanel-tab-color": "var(--tab-pill-foreground)",
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-background-color": "var(--tab-pill-active-background)",
+                                                                                                                                  "--dv-activegroup-visiblepanel-tab-color": "var(--tab-pill-active-foreground)",
+                                                                                                                                  "--dv-inactivegroup-hiddenpanel-tab-background-color": "var(--tab-pill-background)",
+                                                                                                                                  "--dv-inactivegroup-hiddenpanel-tab-color": "var(--tab-pill-foreground)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-background-color": "var(--tab-pill-active-background)",
+                                                                                                                                  "--dv-inactivegroup-visiblepanel-tab-color": "var(--tab-pill-active-foreground)",
+                                                                                                                                  "--dv-tab-divider-color": "transparent",
+                                                                                                                                  "--dv-tabs-and-actions-container-background-color": "var(--tab-background)"
+                                                                                                                                }
+                                                                                                                              },
+                                                                                                                              "selector:html[data-tab-style=\"pill\"] :is(.dockview-theme-dark": {
+                                                                                                                                "background": {
+                                                                                                                                  "r": 60,
+                                                                                                                                  "g": 60,
+                                                                                                                                  "b": 60,
+                                                                                                                                  "a": 66
+                                                                                                                                },
+                                                                                                                                "color": {
+                                                                                                                                  "r": 250,
+                                                                                                                                  "g": 250,
+                                                                                                                                  "b": 250,
+                                                                                                                                  "a": 255
+                                                                                                                                },
+                                                                                                                                "shadow": "none",
+                                                                                                                                "background_image": "none"
+                                                                                                                              }
                                                                                                                             }
                                                                                                                           },
                                                                                                                           "attrs": {
@@ -1640,12 +2007,12 @@
                                                                                                                                   "style": {
                                                                                                                                     "font_size": 20.0,
                                                                                                                                     "font_weight": 600,
-                                                                                                                                    "line_height": 27.0,
+                                                                                                                                    "line_height_ratio": 1.35,
                                                                                                                                     "letter_spacing": -0.35,
                                                                                                                                     "variants": {
                                                                                                                                       "sm": {
                                                                                                                                         "font_size": 24.0,
-                                                                                                                                        "line_height": 31.2
+                                                                                                                                        "line_height_ratio": 1.3
                                                                                                                                       }
                                                                                                                                     }
                                                                                                                                   },
@@ -1678,7 +2045,7 @@
                                                                                                                                       "a": 255
                                                                                                                                     },
                                                                                                                                     "font_size": 13.0,
-                                                                                                                                    "line_height": 1.4,
+                                                                                                                                    "line_height_ratio": 1.4,
                                                                                                                                     "extra": {
                                                                                                                                       "text-wrap": "balance"
                                                                                                                                     }
@@ -1749,7 +2116,7 @@
                                                                                                                                         "font_size": 12.0,
                                                                                                                                         "font_weight": 500,
                                                                                                                                         "overflow": "hidden",
-                                                                                                                                        "line_height": 16.8,
+                                                                                                                                        "line_height_ratio": 1.4,
                                                                                                                                         "white_space": "nowrap",
                                                                                                                                         "user_select": "none",
                                                                                                                                         "outline": "2px solid transparent",
@@ -1871,7 +2238,9 @@
                                                                                                                                         "data-size": "sm",
                                                                                                                                         "data-slot": "button",
                                                                                                                                         "data-variant": "outline",
+                                                                                                                                        "member": "Button",
                                                                                                                                         "onClick": "[function]",
+                                                                                                                                        "package": "@base-ui/react/button",
                                                                                                                                         "tag": "button"
                                                                                                                                       },
                                                                                                                                       "children": [
@@ -1924,7 +2293,7 @@
                                                                                                                                         "font_size": 12.0,
                                                                                                                                         "font_weight": 500,
                                                                                                                                         "overflow": "hidden",
-                                                                                                                                        "line_height": 16.8,
+                                                                                                                                        "line_height_ratio": 1.4,
                                                                                                                                         "white_space": "nowrap",
                                                                                                                                         "user_select": "none",
                                                                                                                                         "outline": "2px solid transparent",
@@ -2046,7 +2415,9 @@
                                                                                                                                         "data-size": "sm",
                                                                                                                                         "data-slot": "button",
                                                                                                                                         "data-variant": "outline",
+                                                                                                                                        "member": "Button",
                                                                                                                                         "onClick": "[function]",
+                                                                                                                                        "package": "@base-ui/react/button",
                                                                                                                                         "tag": "button"
                                                                                                                                       },
                                                                                                                                       "children": [
@@ -2099,7 +2470,7 @@
                                                                                                                                         "font_size": 12.0,
                                                                                                                                         "font_weight": 500,
                                                                                                                                         "overflow": "hidden",
-                                                                                                                                        "line_height": 16.8,
+                                                                                                                                        "line_height_ratio": 1.4,
                                                                                                                                         "white_space": "nowrap",
                                                                                                                                         "user_select": "none",
                                                                                                                                         "outline": "2px solid transparent",
@@ -2221,7 +2592,9 @@
                                                                                                                                         "data-size": "sm",
                                                                                                                                         "data-slot": "button",
                                                                                                                                         "data-variant": "outline",
+                                                                                                                                        "member": "Button",
                                                                                                                                         "onClick": "[function]",
+                                                                                                                                        "package": "@base-ui/react/button",
                                                                                                                                         "tag": "button"
                                                                                                                                       },
                                                                                                                                       "children": [
@@ -2274,7 +2647,7 @@
                                                                                                                                         "font_size": 12.0,
                                                                                                                                         "font_weight": 500,
                                                                                                                                         "overflow": "hidden",
-                                                                                                                                        "line_height": 16.8,
+                                                                                                                                        "line_height_ratio": 1.4,
                                                                                                                                         "white_space": "nowrap",
                                                                                                                                         "user_select": "none",
                                                                                                                                         "outline": "2px solid transparent",
@@ -2396,7 +2769,9 @@
                                                                                                                                         "data-size": "sm",
                                                                                                                                         "data-slot": "button",
                                                                                                                                         "data-variant": "outline",
+                                                                                                                                        "member": "Button",
                                                                                                                                         "onClick": "[function]",
+                                                                                                                                        "package": "@base-ui/react/button",
                                                                                                                                         "tag": "button"
                                                                                                                                       },
                                                                                                                                       "children": [
@@ -2433,7 +2808,7 @@
                                                                                                                                       "a": 255
                                                                                                                                     },
                                                                                                                                     "font_size": 12.0,
-                                                                                                                                    "line_height": 16.8
+                                                                                                                                    "line_height_ratio": 1.4
                                                                                                                                   },
                                                                                                                                   "attrs": {
                                                                                                                                     "data-empty-hint": "sidebar",
@@ -2499,7 +2874,7 @@
                                                                                                                                                 },
                                                                                                                                                 "font_size": 12.0,
                                                                                                                                                 "font_weight": 500,
-                                                                                                                                                "line_height": 16.8,
+                                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                                 "text_align": "start",
                                                                                                                                                 "letter_spacing": 0.35,
                                                                                                                                                 "text_transform": "uppercase"
@@ -2525,7 +2900,7 @@
                                                                                                                                                   "a": 255
                                                                                                                                                 },
                                                                                                                                                 "font_size": 12.0,
-                                                                                                                                                "line_height": 16.8
+                                                                                                                                                "line_height_ratio": 1.4
                                                                                                                                               },
                                                                                                                                               "attrs": {
                                                                                                                                                 "tag": "p"
@@ -2608,7 +2983,7 @@
                                                                                                                                           "style": {
                                                                                                                                             "font_size": 13.0,
                                                                                                                                             "font_weight": 500,
-                                                                                                                                            "line_height": 18.2
+                                                                                                                                            "line_height_ratio": 1.4
                                                                                                                                           },
                                                                                                                                           "attrs": {
                                                                                                                                             "tag": "p"
@@ -2631,7 +3006,7 @@
                                                                                                                                               "a": 255
                                                                                                                                             },
                                                                                                                                             "font_size": 12.0,
-                                                                                                                                            "line_height": 1.4
+                                                                                                                                            "line_height_ratio": 1.4
                                                                                                                                           },
                                                                                                                                           "attrs": {
                                                                                                                                             "tag": "p"
@@ -2686,7 +3061,7 @@
                                                                                                                                             "font_size": 12.0,
                                                                                                                                             "font_weight": 500,
                                                                                                                                             "overflow": "hidden",
-                                                                                                                                            "line_height": 16.8,
+                                                                                                                                            "line_height_ratio": 1.4,
                                                                                                                                             "white_space": "nowrap",
                                                                                                                                             "user_select": "none",
                                                                                                                                             "outline": "2px solid transparent",
@@ -2809,7 +3184,9 @@
                                                                                                                                             "data-slot": "button",
                                                                                                                                             "data-variant": "outline",
                                                                                                                                             "disabled": false,
+                                                                                                                                            "member": "Button",
                                                                                                                                             "onClick": "[function]",
+                                                                                                                                            "package": "@base-ui/react/button",
                                                                                                                                             "tag": "button"
                                                                                                                                           },
                                                                                                                                           "children": [
@@ -2866,7 +3243,7 @@
                                                                                                                                           "style": {
                                                                                                                                             "font_size": 13.0,
                                                                                                                                             "font_weight": 500,
-                                                                                                                                            "line_height": 18.2
+                                                                                                                                            "line_height_ratio": 1.4
                                                                                                                                           },
                                                                                                                                           "attrs": {
                                                                                                                                             "tag": "p"
@@ -2889,7 +3266,7 @@
                                                                                                                                               "a": 255
                                                                                                                                             },
                                                                                                                                             "font_size": 12.0,
-                                                                                                                                            "line_height": 1.4
+                                                                                                                                            "line_height_ratio": 1.4
                                                                                                                                           },
                                                                                                                                           "attrs": {
                                                                                                                                             "tag": "p"
@@ -2998,7 +3375,7 @@
                                                                                                                                                 "font_size": 12.0,
                                                                                                                                                 "font_weight": 500,
                                                                                                                                                 "overflow": "hidden",
-                                                                                                                                                "line_height": 16.8,
+                                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                                 "white_space": "nowrap",
                                                                                                                                                 "user_select": "none",
                                                                                                                                                 "outline": "2px solid transparent",
@@ -3121,7 +3498,9 @@
                                                                                                                                                 "data-slot": "button",
                                                                                                                                                 "data-variant": "outline",
                                                                                                                                                 "disabled": false,
+                                                                                                                                                "member": "Button",
                                                                                                                                                 "onClick": "[function]",
+                                                                                                                                                "package": "@base-ui/react/button",
                                                                                                                                                 "tag": "button"
                                                                                                                                               },
                                                                                                                                               "children": [
@@ -3174,7 +3553,7 @@
                                                                                                                                                 "font_size": 12.0,
                                                                                                                                                 "font_weight": 500,
                                                                                                                                                 "overflow": "hidden",
-                                                                                                                                                "line_height": 16.8,
+                                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                                 "white_space": "nowrap",
                                                                                                                                                 "user_select": "none",
                                                                                                                                                 "outline": "2px solid transparent",
@@ -3297,7 +3676,9 @@
                                                                                                                                                 "data-slot": "button",
                                                                                                                                                 "data-variant": "outline",
                                                                                                                                                 "disabled": false,
+                                                                                                                                                "member": "Button",
                                                                                                                                                 "onClick": "[function]",
+                                                                                                                                                "package": "@base-ui/react/button",
                                                                                                                                                 "tag": "button"
                                                                                                                                               },
                                                                                                                                               "children": [
@@ -3350,7 +3731,7 @@
                                                                                                                                                 "font_size": 12.0,
                                                                                                                                                 "font_weight": 500,
                                                                                                                                                 "overflow": "hidden",
-                                                                                                                                                "line_height": 16.8,
+                                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                                 "white_space": "nowrap",
                                                                                                                                                 "user_select": "none",
                                                                                                                                                 "outline": "2px solid transparent",
@@ -3473,7 +3854,9 @@
                                                                                                                                                 "data-slot": "button",
                                                                                                                                                 "data-variant": "outline",
                                                                                                                                                 "disabled": false,
+                                                                                                                                                "member": "Button",
                                                                                                                                                 "onClick": "[function]",
+                                                                                                                                                "package": "@base-ui/react/button",
                                                                                                                                                 "tag": "button"
                                                                                                                                               },
                                                                                                                                               "children": [
@@ -3558,7 +3941,7 @@
                                                                                                                                               "style": {
                                                                                                                                                 "font_size": 19.25,
                                                                                                                                                 "font_weight": 600,
-                                                                                                                                                "line_height": 24.0625,
+                                                                                                                                                "line_height_ratio": 1.25,
                                                                                                                                                 "letter_spacing": -0.35
                                                                                                                                               },
                                                                                                                                               "attrs": {
@@ -3583,7 +3966,7 @@
                                                                                                                                                   "a": 204
                                                                                                                                                 },
                                                                                                                                                 "font_size": 14.0,
-                                                                                                                                                "line_height": 21.0,
+                                                                                                                                                "line_height_ratio": 1.5,
                                                                                                                                                 "font_variant_numeric": "tabular-nums"
                                                                                                                                               },
                                                                                                                                               "attrs": {
@@ -3709,10 +4092,10 @@
                                                                                                                                                         "display": "flex",
                                                                                                                                                         "gap": 12.25,
                                                                                                                                                         "padding": {
-                                                                                                                                                          "top": 1.75,
-                                                                                                                                                          "right": 8.75,
-                                                                                                                                                          "bottom": 1.75,
-                                                                                                                                                          "left": 8.75
+                                                                                                                                                          "top": 14.0,
+                                                                                                                                                          "right": 12.25,
+                                                                                                                                                          "bottom": 14.0,
+                                                                                                                                                          "left": 12.25
                                                                                                                                                         },
                                                                                                                                                         "width": {
                                                                                                                                                           "unit": "percent",
@@ -3750,7 +4133,7 @@
                                                                                                                                                         "font_size": 12.0,
                                                                                                                                                         "font_weight": 500,
                                                                                                                                                         "overflow": "hidden",
-                                                                                                                                                        "line_height": 16.8,
+                                                                                                                                                        "line_height_ratio": 1.4,
                                                                                                                                                         "white_space": "normal",
                                                                                                                                                         "text_align": "start",
                                                                                                                                                         "user_select": "none",
@@ -3761,8 +4144,6 @@
                                                                                                                                                           "background": "var(--setup-row-next-background)",
                                                                                                                                                           "background-clip": "padding-box",
                                                                                                                                                           "box-shadow": "inset 0 0 0 1px var(--setup-row-next-border)",
-                                                                                                                                                          "padding-block": "var(--setup-row-padding-y, var(--setup-checklist-row-padding-block))",
-                                                                                                                                                          "padding-inline": "var(--setup-row-padding-x)",
                                                                                                                                                           "transition-duration": "120ms",
                                                                                                                                                           "transition-property": "color, background-color, border-color, text-decoration-color, fill, stroke"
                                                                                                                                                         },
@@ -3873,9 +4254,11 @@
                                                                                                                                                         "data-size": "sm",
                                                                                                                                                         "data-slot": "button",
                                                                                                                                                         "data-variant": "row",
+                                                                                                                                                        "member": "Button",
                                                                                                                                                         "onClick": "[function]",
                                                                                                                                                         "onMouseEnter": "[function]",
                                                                                                                                                         "onMouseLeave": "[function]",
+                                                                                                                                                        "package": "@base-ui/react/button",
                                                                                                                                                         "tag": "button",
                                                                                                                                                         "type": "button"
                                                                                                                                                       },
@@ -3971,7 +4354,7 @@
                                                                                                                                                                 "font_size": 15.75,
                                                                                                                                                                 "font_weight": 600,
                                                                                                                                                                 "overflow": "hidden",
-                                                                                                                                                                "line_height": 22.05,
+                                                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                                                 "white_space": "nowrap",
                                                                                                                                                                 "text_overflow": "ellipsis"
                                                                                                                                                               },
@@ -3997,7 +4380,7 @@
                                                                                                                                                                   "a": 204
                                                                                                                                                                 },
                                                                                                                                                                 "font_size": 14.0,
-                                                                                                                                                                "line_height": 21.0,
+                                                                                                                                                                "line_height_ratio": 1.5,
                                                                                                                                                                 "extra": {
                                                                                                                                                                   "text-wrap": "pretty"
                                                                                                                                                                 }
@@ -4040,7 +4423,7 @@
                                                                                                                                                             "border_radius": 9999.0,
                                                                                                                                                             "font_size": 12.0,
                                                                                                                                                             "font_weight": 500,
-                                                                                                                                                            "line_height": 16.8
+                                                                                                                                                            "line_height_ratio": 1.4
                                                                                                                                                           },
                                                                                                                                                           "attrs": {
                                                                                                                                                             "tag": "span"
@@ -4073,17 +4456,7 @@
                                                                                                                                                             }
                                                                                                                                                           },
                                                                                                                                                           "attrs": {
-                                                                                                                                                            "animated": true,
                                                                                                                                                             "icon": "ChevronRight",
-                                                                                                                                                            "motion": {
-                                                                                                                                                              "animateOnHover": true,
-                                                                                                                                                              "factory": "lazyAnimatedIcon",
-                                                                                                                                                              "fallback": "static-glyph",
-                                                                                                                                                              "glyph": "ChevronRight",
-                                                                                                                                                              "kind": "animated-icon",
-                                                                                                                                                              "reducedMotion": "respect",
-                                                                                                                                                              "trigger": "hover-ancestor"
-                                                                                                                                                            },
                                                                                                                                                             "name": "ChevronRight"
                                                                                                                                                           }
                                                                                                                                                         }
@@ -4105,10 +4478,10 @@
                                                                                                                                                         "display": "flex",
                                                                                                                                                         "gap": 12.25,
                                                                                                                                                         "padding": {
-                                                                                                                                                          "top": 1.75,
-                                                                                                                                                          "right": 8.75,
-                                                                                                                                                          "bottom": 1.75,
-                                                                                                                                                          "left": 8.75
+                                                                                                                                                          "top": 14.0,
+                                                                                                                                                          "right": 12.25,
+                                                                                                                                                          "bottom": 14.0,
+                                                                                                                                                          "left": 12.25
                                                                                                                                                         },
                                                                                                                                                         "width": {
                                                                                                                                                           "unit": "percent",
@@ -4146,7 +4519,7 @@
                                                                                                                                                         "font_size": 12.0,
                                                                                                                                                         "font_weight": 500,
                                                                                                                                                         "overflow": "hidden",
-                                                                                                                                                        "line_height": 16.8,
+                                                                                                                                                        "line_height_ratio": 1.4,
                                                                                                                                                         "white_space": "normal",
                                                                                                                                                         "text_align": "start",
                                                                                                                                                         "user_select": "none",
@@ -4155,8 +4528,6 @@
                                                                                                                                                         "extra": {
                                                                                                                                                           "--marker": "group",
                                                                                                                                                           "background-clip": "padding-box",
-                                                                                                                                                          "padding-block": "var(--setup-row-padding-y, var(--setup-checklist-row-padding-block))",
-                                                                                                                                                          "padding-inline": "var(--setup-row-padding-x)",
                                                                                                                                                           "transition-duration": "120ms",
                                                                                                                                                           "transition-property": "color, background-color, border-color, text-decoration-color, fill, stroke"
                                                                                                                                                         },
@@ -4267,9 +4638,11 @@
                                                                                                                                                         "data-size": "sm",
                                                                                                                                                         "data-slot": "button",
                                                                                                                                                         "data-variant": "row",
+                                                                                                                                                        "member": "Button",
                                                                                                                                                         "onClick": "[function]",
                                                                                                                                                         "onMouseEnter": "[function]",
                                                                                                                                                         "onMouseLeave": "[function]",
+                                                                                                                                                        "package": "@base-ui/react/button",
                                                                                                                                                         "tag": "button",
                                                                                                                                                         "type": "button"
                                                                                                                                                       },
@@ -4365,7 +4738,7 @@
                                                                                                                                                                 "font_size": 15.75,
                                                                                                                                                                 "font_weight": 500,
                                                                                                                                                                 "overflow": "hidden",
-                                                                                                                                                                "line_height": 22.05,
+                                                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                                                 "white_space": "nowrap",
                                                                                                                                                                 "text_overflow": "ellipsis"
                                                                                                                                                               },
@@ -4410,17 +4783,7 @@
                                                                                                                                                             }
                                                                                                                                                           },
                                                                                                                                                           "attrs": {
-                                                                                                                                                            "animated": true,
                                                                                                                                                             "icon": "ChevronRight",
-                                                                                                                                                            "motion": {
-                                                                                                                                                              "animateOnHover": true,
-                                                                                                                                                              "factory": "lazyAnimatedIcon",
-                                                                                                                                                              "fallback": "static-glyph",
-                                                                                                                                                              "glyph": "ChevronRight",
-                                                                                                                                                              "kind": "animated-icon",
-                                                                                                                                                              "reducedMotion": "respect",
-                                                                                                                                                              "trigger": "hover-ancestor"
-                                                                                                                                                            },
                                                                                                                                                             "name": "ChevronRight"
                                                                                                                                                           }
                                                                                                                                                         }
@@ -4442,10 +4805,10 @@
                                                                                                                                                         "display": "flex",
                                                                                                                                                         "gap": 12.25,
                                                                                                                                                         "padding": {
-                                                                                                                                                          "top": 1.75,
-                                                                                                                                                          "right": 8.75,
-                                                                                                                                                          "bottom": 1.75,
-                                                                                                                                                          "left": 8.75
+                                                                                                                                                          "top": 14.0,
+                                                                                                                                                          "right": 12.25,
+                                                                                                                                                          "bottom": 14.0,
+                                                                                                                                                          "left": 12.25
                                                                                                                                                         },
                                                                                                                                                         "width": {
                                                                                                                                                           "unit": "percent",
@@ -4483,7 +4846,7 @@
                                                                                                                                                         "font_size": 12.0,
                                                                                                                                                         "font_weight": 500,
                                                                                                                                                         "overflow": "hidden",
-                                                                                                                                                        "line_height": 16.8,
+                                                                                                                                                        "line_height_ratio": 1.4,
                                                                                                                                                         "white_space": "normal",
                                                                                                                                                         "text_align": "start",
                                                                                                                                                         "user_select": "none",
@@ -4492,8 +4855,6 @@
                                                                                                                                                         "extra": {
                                                                                                                                                           "--marker": "group",
                                                                                                                                                           "background-clip": "padding-box",
-                                                                                                                                                          "padding-block": "var(--setup-row-padding-y, var(--setup-checklist-row-padding-block))",
-                                                                                                                                                          "padding-inline": "var(--setup-row-padding-x)",
                                                                                                                                                           "transition-duration": "120ms",
                                                                                                                                                           "transition-property": "color, background-color, border-color, text-decoration-color, fill, stroke"
                                                                                                                                                         },
@@ -4604,9 +4965,11 @@
                                                                                                                                                         "data-size": "sm",
                                                                                                                                                         "data-slot": "button",
                                                                                                                                                         "data-variant": "row",
+                                                                                                                                                        "member": "Button",
                                                                                                                                                         "onClick": "[function]",
                                                                                                                                                         "onMouseEnter": "[function]",
                                                                                                                                                         "onMouseLeave": "[function]",
+                                                                                                                                                        "package": "@base-ui/react/button",
                                                                                                                                                         "tag": "button",
                                                                                                                                                         "type": "button"
                                                                                                                                                       },
@@ -4702,7 +5065,7 @@
                                                                                                                                                                 "font_size": 15.75,
                                                                                                                                                                 "font_weight": 500,
                                                                                                                                                                 "overflow": "hidden",
-                                                                                                                                                                "line_height": 22.05,
+                                                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                                                 "white_space": "nowrap",
                                                                                                                                                                 "text_overflow": "ellipsis"
                                                                                                                                                               },
@@ -4747,17 +5110,7 @@
                                                                                                                                                             }
                                                                                                                                                           },
                                                                                                                                                           "attrs": {
-                                                                                                                                                            "animated": true,
                                                                                                                                                             "icon": "ChevronRight",
-                                                                                                                                                            "motion": {
-                                                                                                                                                              "animateOnHover": true,
-                                                                                                                                                              "factory": "lazyAnimatedIcon",
-                                                                                                                                                              "fallback": "static-glyph",
-                                                                                                                                                              "glyph": "ChevronRight",
-                                                                                                                                                              "kind": "animated-icon",
-                                                                                                                                                              "reducedMotion": "respect",
-                                                                                                                                                              "trigger": "hover-ancestor"
-                                                                                                                                                            },
                                                                                                                                                             "name": "ChevronRight"
                                                                                                                                                           }
                                                                                                                                                         }
@@ -4779,10 +5132,10 @@
                                                                                                                                                         "display": "flex",
                                                                                                                                                         "gap": 12.25,
                                                                                                                                                         "padding": {
-                                                                                                                                                          "top": 1.75,
-                                                                                                                                                          "right": 8.75,
-                                                                                                                                                          "bottom": 1.75,
-                                                                                                                                                          "left": 8.75
+                                                                                                                                                          "top": 14.0,
+                                                                                                                                                          "right": 12.25,
+                                                                                                                                                          "bottom": 14.0,
+                                                                                                                                                          "left": 12.25
                                                                                                                                                         },
                                                                                                                                                         "width": {
                                                                                                                                                           "unit": "percent",
@@ -4820,7 +5173,7 @@
                                                                                                                                                         "font_size": 12.0,
                                                                                                                                                         "font_weight": 500,
                                                                                                                                                         "overflow": "hidden",
-                                                                                                                                                        "line_height": 16.8,
+                                                                                                                                                        "line_height_ratio": 1.4,
                                                                                                                                                         "white_space": "normal",
                                                                                                                                                         "text_align": "start",
                                                                                                                                                         "user_select": "none",
@@ -4829,8 +5182,6 @@
                                                                                                                                                         "extra": {
                                                                                                                                                           "--marker": "group",
                                                                                                                                                           "background-clip": "padding-box",
-                                                                                                                                                          "padding-block": "var(--setup-row-padding-y, var(--setup-checklist-row-padding-block))",
-                                                                                                                                                          "padding-inline": "var(--setup-row-padding-x)",
                                                                                                                                                           "transition-duration": "120ms",
                                                                                                                                                           "transition-property": "color, background-color, border-color, text-decoration-color, fill, stroke"
                                                                                                                                                         },
@@ -4941,9 +5292,11 @@
                                                                                                                                                         "data-size": "sm",
                                                                                                                                                         "data-slot": "button",
                                                                                                                                                         "data-variant": "row",
+                                                                                                                                                        "member": "Button",
                                                                                                                                                         "onClick": "[function]",
                                                                                                                                                         "onMouseEnter": "[function]",
                                                                                                                                                         "onMouseLeave": "[function]",
+                                                                                                                                                        "package": "@base-ui/react/button",
                                                                                                                                                         "tag": "button",
                                                                                                                                                         "type": "button"
                                                                                                                                                       },
@@ -5039,7 +5392,7 @@
                                                                                                                                                                 "font_size": 15.75,
                                                                                                                                                                 "font_weight": 500,
                                                                                                                                                                 "overflow": "hidden",
-                                                                                                                                                                "line_height": 22.05,
+                                                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                                                 "white_space": "nowrap",
                                                                                                                                                                 "text_overflow": "ellipsis"
                                                                                                                                                               },
@@ -5084,17 +5437,7 @@
                                                                                                                                                             }
                                                                                                                                                           },
                                                                                                                                                           "attrs": {
-                                                                                                                                                            "animated": true,
                                                                                                                                                             "icon": "ChevronRight",
-                                                                                                                                                            "motion": {
-                                                                                                                                                              "animateOnHover": true,
-                                                                                                                                                              "factory": "lazyAnimatedIcon",
-                                                                                                                                                              "fallback": "static-glyph",
-                                                                                                                                                              "glyph": "ChevronRight",
-                                                                                                                                                              "kind": "animated-icon",
-                                                                                                                                                              "reducedMotion": "respect",
-                                                                                                                                                              "trigger": "hover-ancestor"
-                                                                                                                                                            },
                                                                                                                                                             "name": "ChevronRight"
                                                                                                                                                           }
                                                                                                                                                         }
@@ -5116,10 +5459,10 @@
                                                                                                                                                         "display": "flex",
                                                                                                                                                         "gap": 12.25,
                                                                                                                                                         "padding": {
-                                                                                                                                                          "top": 1.75,
-                                                                                                                                                          "right": 8.75,
-                                                                                                                                                          "bottom": 1.75,
-                                                                                                                                                          "left": 8.75
+                                                                                                                                                          "top": 14.0,
+                                                                                                                                                          "right": 12.25,
+                                                                                                                                                          "bottom": 14.0,
+                                                                                                                                                          "left": 12.25
                                                                                                                                                         },
                                                                                                                                                         "width": {
                                                                                                                                                           "unit": "percent",
@@ -5157,7 +5500,7 @@
                                                                                                                                                         "font_size": 12.0,
                                                                                                                                                         "font_weight": 500,
                                                                                                                                                         "overflow": "hidden",
-                                                                                                                                                        "line_height": 16.8,
+                                                                                                                                                        "line_height_ratio": 1.4,
                                                                                                                                                         "white_space": "normal",
                                                                                                                                                         "text_align": "start",
                                                                                                                                                         "user_select": "none",
@@ -5166,8 +5509,6 @@
                                                                                                                                                         "extra": {
                                                                                                                                                           "--marker": "group",
                                                                                                                                                           "background-clip": "padding-box",
-                                                                                                                                                          "padding-block": "var(--setup-row-padding-y, var(--setup-checklist-row-padding-block))",
-                                                                                                                                                          "padding-inline": "var(--setup-row-padding-x)",
                                                                                                                                                           "transition-duration": "120ms",
                                                                                                                                                           "transition-property": "color, background-color, border-color, text-decoration-color, fill, stroke"
                                                                                                                                                         },
@@ -5278,9 +5619,11 @@
                                                                                                                                                         "data-size": "sm",
                                                                                                                                                         "data-slot": "button",
                                                                                                                                                         "data-variant": "row",
+                                                                                                                                                        "member": "Button",
                                                                                                                                                         "onClick": "[function]",
                                                                                                                                                         "onMouseEnter": "[function]",
                                                                                                                                                         "onMouseLeave": "[function]",
+                                                                                                                                                        "package": "@base-ui/react/button",
                                                                                                                                                         "tag": "button",
                                                                                                                                                         "type": "button"
                                                                                                                                                       },
@@ -5376,7 +5719,7 @@
                                                                                                                                                                 "font_size": 15.75,
                                                                                                                                                                 "font_weight": 500,
                                                                                                                                                                 "overflow": "hidden",
-                                                                                                                                                                "line_height": 22.05,
+                                                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                                                 "white_space": "nowrap",
                                                                                                                                                                 "text_overflow": "ellipsis"
                                                                                                                                                               },
@@ -5421,17 +5764,7 @@
                                                                                                                                                             }
                                                                                                                                                           },
                                                                                                                                                           "attrs": {
-                                                                                                                                                            "animated": true,
                                                                                                                                                             "icon": "ChevronRight",
-                                                                                                                                                            "motion": {
-                                                                                                                                                              "animateOnHover": true,
-                                                                                                                                                              "factory": "lazyAnimatedIcon",
-                                                                                                                                                              "fallback": "static-glyph",
-                                                                                                                                                              "glyph": "ChevronRight",
-                                                                                                                                                              "kind": "animated-icon",
-                                                                                                                                                              "reducedMotion": "respect",
-                                                                                                                                                              "trigger": "hover-ancestor"
-                                                                                                                                                            },
                                                                                                                                                             "name": "ChevronRight"
                                                                                                                                                           }
                                                                                                                                                         }
@@ -5505,7 +5838,7 @@
                                                                                                                                                 "font_size": 14.0,
                                                                                                                                                 "font_weight": 500,
                                                                                                                                                 "overflow": "hidden",
-                                                                                                                                                "line_height": 21.0,
+                                                                                                                                                "line_height_ratio": 1.5,
                                                                                                                                                 "white_space": "nowrap",
                                                                                                                                                 "user_select": "none",
                                                                                                                                                 "outline": "2px solid transparent",
@@ -5627,7 +5960,9 @@
                                                                                                                                                 "data-size": "sm",
                                                                                                                                                 "data-slot": "button",
                                                                                                                                                 "data-variant": "ghost",
+                                                                                                                                                "member": "Button",
                                                                                                                                                 "onClick": "[function]",
+                                                                                                                                                "package": "@base-ui/react/button",
                                                                                                                                                 "tag": "button"
                                                                                                                                               },
                                                                                                                                               "children": [
@@ -5660,7 +5995,7 @@
                                                                                                                                   "a": 179
                                                                                                                                 },
                                                                                                                                 "font_size": 12.0,
-                                                                                                                                "line_height": 16.8,
+                                                                                                                                "line_height_ratio": 1.4,
                                                                                                                                 "text_align": "start",
                                                                                                                                 "grid_template_columns": "auto auto",
                                                                                                                                 "variants": {
@@ -5682,7 +6017,9 @@
                                                                                                                                       "kind": "fragment",
                                                                                                                                       "style": {},
                                                                                                                                       "attrs": {
-                                                                                                                                        "component": "Fragment"
+                                                                                                                                        "component": "Fragment",
+                                                                                                                                        "member": "Fragment",
+                                                                                                                                        "package": "react"
                                                                                                                                       },
                                                                                                                                       "children": [
                                                                                                                                         {
@@ -5778,7 +6115,7 @@
                                                                                                                                                             "border_radius": 4.75,
                                                                                                                                                             "font_size": 11.0,
                                                                                                                                                             "shadow": "var(--kbd-shadow)",
-                                                                                                                                                            "line_height": 1.0,
+                                                                                                                                                            "line_height_ratio": 1.0,
                                                                                                                                                             "font_family": "ui-sans-serif, system-ui, sans-serif",
                                                                                                                                                             "pointer_events": "none",
                                                                                                                                                             "user_select": "none",
@@ -5883,7 +6220,7 @@
                                                                                                                                                             "border_radius": 4.75,
                                                                                                                                                             "font_size": 11.0,
                                                                                                                                                             "shadow": "var(--kbd-shadow)",
-                                                                                                                                                            "line_height": 1.0,
+                                                                                                                                                            "line_height_ratio": 1.0,
                                                                                                                                                             "font_family": "ui-sans-serif, system-ui, sans-serif",
                                                                                                                                                             "pointer_events": "none",
                                                                                                                                                             "user_select": "none",
@@ -6036,7 +6373,9 @@
                                                                                               "kind": "fragment",
                                                                                               "style": {},
                                                                                               "attrs": {
-                                                                                                "component": "Fragment"
+                                                                                                "component": "Fragment",
+                                                                                                "member": "Fragment",
+                                                                                                "package": "react"
                                                                                               },
                                                                                               "children": [
                                                                                                 {
@@ -6165,7 +6504,7 @@
                                                                                                                   "kind": "fragment",
                                                                                                                   "style": {},
                                                                                                                   "attrs": {
-                                                                                                                    "component": "@dnd-kit/sortable.SortableContext",
+                                                                                                                    "component": "SortableContext",
                                                                                                                     "items": [
                                                                                                                       "git-status@statusbar",
                                                                                                                       "setup-status@statusbar",
@@ -6175,6 +6514,8 @@
                                                                                                                       "secondary-sidebar-toggle@statusbar",
                                                                                                                       "sidebar-toggle@statusbar"
                                                                                                                     ],
+                                                                                                                    "member": "SortableContext",
+                                                                                                                    "package": "@dnd-kit/sortable",
                                                                                                                     "strategy": "[host:@dnd-kit/sortable.horizontalListSortingStrategy]"
                                                                                                                   },
                                                                                                                   "children": [
@@ -6891,9 +7232,12 @@
                                                                                                                                           "kind": "box",
                                                                                                                                           "style": {
                                                                                                                                             "extra": {
+                                                                                                                                              "border-width": "0",
                                                                                                                                               "clip": "rect(0, 0, 0, 0)",
                                                                                                                                               "height": "1px",
+                                                                                                                                              "margin": "-1px",
                                                                                                                                               "overflow": "hidden",
+                                                                                                                                              "padding": "0",
                                                                                                                                               "position": "absolute",
                                                                                                                                               "white-space": "nowrap",
                                                                                                                                               "width": "1px"
@@ -7336,12 +7680,14 @@
                                                                                                                       "kind": "fragment",
                                                                                                                       "style": {},
                                                                                                                       "attrs": {
-                                                                                                                        "component": "@dnd-kit/sortable.SortableContext",
+                                                                                                                        "component": "SortableContext",
                                                                                                                         "items": [
                                                                                                                           "pinned-list@sidebar",
                                                                                                                           "file-tree@sidebar",
                                                                                                                           "account-menu@sidebar"
                                                                                                                         ],
+                                                                                                                        "member": "SortableContext",
+                                                                                                                        "package": "@dnd-kit/sortable",
                                                                                                                         "strategy": "[host:@dnd-kit/sortable.verticalListSortingStrategy]"
                                                                                                                       },
                                                                                                                       "children": [
@@ -9128,7 +9474,7 @@
                                                                                                                 "value": 0.0
                                                                                                               }
                                                                                                             },
-                                                                                                            "line_height": 18.2,
+                                                                                                            "line_height_ratio": 1.4,
                                                                                                             "white_space": "normal",
                                                                                                             "text_align": "start",
                                                                                                             "user_select": "none",
@@ -9320,9 +9666,11 @@
                                                                                                             "data-size": "none",
                                                                                                             "data-slot": "button",
                                                                                                             "data-variant": "plain",
+                                                                                                            "member": "Button",
                                                                                                             "onClick": "[function]",
                                                                                                             "onDoubleClick": "[function]",
                                                                                                             "onPointerDown": "[function]",
+                                                                                                            "package": "@base-ui/react/button",
                                                                                                             "tabIndex": -1.0,
                                                                                                             "tag": "button"
                                                                                                           }
@@ -9521,11 +9869,13 @@
                                       "kind": "overlay",
                                       "style": {},
                                       "attrs": {
-                                        "component": "@dnd-kit/core.DragOverlay",
+                                        "component": "DragOverlay",
                                         "dropAnimation": {
                                           "duration": 180.0,
                                           "easing": "cubic-bezier(0.4, 0, 0.2, 1)"
-                                        }
+                                        },
+                                        "member": "DragOverlay",
+                                        "package": "@dnd-kit/core"
                                       },
                                       "children": [
                                         {
@@ -9576,22 +9926,26 @@
                       "style": {},
                       "attrs": {
                         "component": "Suspense",
-                        "fallback": null
+                        "fallback": null,
+                        "member": "Suspense",
+                        "package": "react"
                       },
                       "children": [
                         {
-                          "kind": "fragment",
+                          "kind": "text",
                           "style": {},
                           "attrs": {
                             "component": "RemoteServerStartupGate"
-                          }
+                          },
+                          "text": "[object Promise]"
                         },
                         {
-                          "kind": "fragment",
+                          "kind": "text",
                           "style": {},
                           "attrs": {
                             "component": "RemoteSessionDialogs"
-                          }
+                          },
+                          "text": "[object Promise]"
                         }
                       ]
                     },
@@ -9649,15 +10003,18 @@
                       "style": {},
                       "attrs": {
                         "component": "Suspense",
-                        "fallback": null
+                        "fallback": null,
+                        "member": "Suspense",
+                        "package": "react"
                       },
                       "children": [
                         {
-                          "kind": "fragment",
+                          "kind": "text",
                           "style": {},
                           "attrs": {
                             "component": "McpUiCommandHost"
-                          }
+                          },
+                          "text": "[object Promise]"
                         }
                       ]
                     },
@@ -9673,22 +10030,26 @@
                       "style": {},
                       "attrs": {
                         "component": "Suspense",
-                        "fallback": null
+                        "fallback": null,
+                        "member": "Suspense",
+                        "package": "react"
                       },
                       "children": [
                         {
-                          "kind": "fragment",
+                          "kind": "text",
                           "style": {},
                           "attrs": {
                             "component": "KeychainBridgeHost"
-                          }
+                          },
+                          "text": "[object Promise]"
                         },
                         {
-                          "kind": "fragment",
+                          "kind": "text",
                           "style": {},
                           "attrs": {
                             "component": "KeychainShareRedeemHost"
-                          }
+                          },
+                          "text": "[object Promise]"
                         }
                       ]
                     },
@@ -9697,7 +10058,9 @@
                       "style": {},
                       "attrs": {
                         "component": "LazyDialogs",
-                        "fallback": null
+                        "fallback": null,
+                        "member": "Suspense",
+                        "package": "react"
                       },
                       "children": [
                         {
@@ -9713,18 +10076,20 @@
                           "style": {}
                         },
                         {
-                          "kind": "fragment",
+                          "kind": "text",
                           "style": {},
                           "attrs": {
                             "component": "InviteAcceptDialog"
-                          }
+                          },
+                          "text": "[object Promise]"
                         },
                         {
-                          "kind": "fragment",
+                          "kind": "text",
                           "style": {},
                           "attrs": {
                             "component": "ManageHostsHost"
-                          }
+                          },
+                          "text": "[object Promise]"
                         }
                       ]
                     },
@@ -9748,7 +10113,9 @@
                       "style": {},
                       "attrs": {
                         "component": "ConfirmDialogHost",
-                        "data-slot": "alert-dialog"
+                        "data-slot": "alert-dialog",
+                        "member": "Root",
+                        "package": "@base-ui/react/alert-dialog"
                       }
                     },
                     {
@@ -9764,6 +10131,8 @@
                       "attrs": {
                         "component": "Toaster",
                         "limit": 3.0,
+                        "member": "Provider",
+                        "package": "@base-ui/react/toast",
                         "timeout": 6000.0,
                         "toastManager": {
                           " subscribe": "[function]",
@@ -9787,7 +10156,9 @@
                           "style": {},
                           "attrs": {
                             "component": "ToastPortal",
-                            "data-slot": "toast-portal"
+                            "data-slot": "toast-portal",
+                            "member": "Portal",
+                            "package": "@base-ui/react/toast"
                           },
                           "children": [
                             {
@@ -9843,6 +10214,8 @@
                               "attrs": {
                                 "component": "ToastViewport",
                                 "data-slot": "toast-viewport",
+                                "member": "Viewport",
+                                "package": "@base-ui/react/toast",
                                 "tag": "div"
                               },
                               "children": [
