@@ -1,7 +1,8 @@
 // Per-module index extraction for Workflow 1: exports, declaration kinds,
 // imports and function signatures. Shared by the driver (main thread) and
 // the index worker pool so the whole tree indexes in parallel.
-import type { Module, Param } from "../ir";
+import type { Expr, Module, Param } from "../ir";
+import { staticImportSpecifier } from "../host";
 import type { ExportKind } from "./emit";
 
 export type ModuleInfo = {
@@ -82,14 +83,10 @@ export function moduleInfoOf(mod: Module): ModuleInfo {
   const dynamicImports = new Set<string>();
   const walk = (v: unknown): void => {
     if (!v || typeof v !== "object") return;
-    const o = v as { k?: string; source?: { k?: string; value?: unknown;
-      parts?: unknown[] } };
+    const o = v as { k?: string; source?: Expr };
     if (o.k === "import" && o.source) {
-      if (o.source.k === "lit" && typeof o.source.value === "string")
-        dynamicImports.add(o.source.value);
-      else if (o.source.k === "template"
-          && o.source.parts?.every((x) => typeof x === "string"))
-        dynamicImports.add((o.source.parts as string[]).join(""));
+      const spec = staticImportSpecifier(o.source);
+      if (spec !== null) dynamicImports.add(spec);
     }
     for (const x of Object.values(v)) walk(x);
   };

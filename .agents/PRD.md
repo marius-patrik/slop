@@ -418,6 +418,25 @@ host-component-semantics 141, top-level-destructure 132,
 tagged-template 129, regex 107. Functions cargo bins check on
 desktop; whole components crate check is slow (single 212 MB crate,
 bin partitioning still TODO).
+Losses iteration 3 track C (2027-01-02, frontend stage over current
+DockFlow, 17,365 files): convert/host-import 190 -> 140 and
+convert/dynamic-import 142 -> 57. Dynamic import losses are emitted
+once per site by the frontend (non-literal, unresolved, or
+partial/missing host namespace, remainder named); literal, const,
+template-static, and concatenated specifiers fold to one canonical
+specifier derivation shared by frontend, crate edges, and both
+emitters, and provided host namespaces resolve in wf1 too. Host
+bindings added with in-tree Rust semantics: node:crypto asymmetric
+surface (Ed25519/X25519/EC P-256 keys, sign/verify, ECDH, AES
+GCM/CBC/CTR/ECB, PBKDF2/scrypt/HKDF, SHA-1/224/384/MD5), cbor-x,
+@noble hashes/ciphers, node:dns/dgram/async_hooks, simple-git,
+matter-js, fast-check, @use-gesture/react, better-auth plugin/auth
+descriptors + scrypt password hashing, config identity
+(drizzle-kit/rsbuild), three examples loaders/controls, ai/ACP/MCP
+pure helpers. Remaining host-import is dominated by named partial
+remainders: sharp 61 (libvips formats), pg 17 (wire protocol),
+embedded-postgres 6 (native binary); the rest are named
+transport/native/browser remainders, never silent.
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 

@@ -8,6 +8,7 @@
 import type { Arg, Expr, Loss, Pattern, Stmt } from "../ir";
 import { analyzeCells, crossingFlow, regexUntranslatable, rustStr }
   from "./emit";
+import { staticImportSpecifier } from "../host";
 export { rustStr };
 
 export type EmitHooks = {
@@ -722,11 +723,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       return `{ ${e.exprs.map((x) => `let _ = ${emitExpr(x, ctx)};`).join(" ")} ` +
         `${e.exprs.length ? emitExpr(e.exprs[e.exprs.length - 1]!, ctx) : "Value::Undefined"} }`;
     case "import": {
-      const spec = e.source.k === "lit" && typeof e.source.value === "string"
-        ? e.source.value
-        : e.source.k === "template"
-          && e.source.parts.every((part) => typeof part === "string")
-          ? e.source.parts.join("") : null;
+      const spec = staticImportSpecifier(e.source);
       if (spec !== null && ctx.hooks.dynamicImport) {
         const hit = ctx.hooks.dynamicImport(spec, ctx);
         if (hit) return hit;

@@ -20,7 +20,7 @@ import {
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
 import { VALUE_SOURCE } from "./value";
-import { hostSymbolTier } from "../host";
+import { HOST_BINDINGS, hostSymbolTier } from "../host";
 import { extractIcons } from "../host-icons";
 import {
   collectPatternNames, deserializeInfo, moduleInfoOf,
@@ -384,7 +384,15 @@ export async function convertFunctions(
     }
     env.dynamicImport = (spec: string): string | null => {
       const target = resolver(spec, file);
-      if (!target.resolved || !emitSet.has(target.resolved)) return null;
+      if (!target.resolved || !emitSet.has(target.resolved)) {
+        // Provided/partial host package: resolve its namespace value
+        // (same host_value a static namespace import binds). Partial
+        // remainders are named once by the frontend dynamic-import
+        // loss; missing packages return null and keep the aot loss.
+        if (target.kind === "host" && HOST_BINDINGS[spec])
+          return `Value::promise(rt::host_value(${rustStr(spec)}, "*"))`;
+        return null;
+      }
       const pairs: string[] = [];
       for (const name of infos.get(target.resolved)?.exports.keys() ?? []) {
         if (name.startsWith("*:")) continue;
