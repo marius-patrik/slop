@@ -1661,28 +1661,8 @@
                                                                                                                                   ]
                                                                                                                                 },
                                                                                                                                 {
-                                                                                                                                  "kind": "box",
-                                                                                                                                  "style": {
-                                                                                                                                    "color": {
-                                                                                                                                      "r": 161,
-                                                                                                                                      "g": 161,
-                                                                                                                                      "b": 161,
-                                                                                                                                      "a": 255
-                                                                                                                                    },
-                                                                                                                                    "font_size": 13.0,
-                                                                                                                                    "line_height": 18.2
-                                                                                                                                  },
-                                                                                                                                  "attrs": {
-                                                                                                                                    "data-seasonal-egg": "new-year",
-                                                                                                                                    "tag": "p"
-                                                                                                                                  },
-                                                                                                                                  "children": [
-                                                                                                                                    {
-                                                                                                                                      "kind": "text",
-                                                                                                                                      "style": {},
-                                                                                                                                      "text": "Happy New Year — fresh workspace, fresh start."
-                                                                                                                                    }
-                                                                                                                                  ]
+                                                                                                                                  "kind": "fragment",
+                                                                                                                                  "style": {}
                                                                                                                                 },
                                                                                                                                 {
                                                                                                                                   "kind": "box",

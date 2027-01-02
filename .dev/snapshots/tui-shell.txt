@@ -1,50 +1,50 @@
 Skip to workspace
-┌┐
-Explorer
-└┘
-Source Control
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐┌┐
+│                                                                                                                                                 Dockflow [function]  │Explorer
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘└┘
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐Source Control
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+                                                                                                                                                                        Repository
 
-Repository
+                                                                                                                                                                        Diagram
 
-Diagram
+                                                                                                                                                                        Database
 
-Database
+                                                                                                                                                                        Document
 
-Document
+                                                                                                                                                                        Code
 
-Code
+                                                                                                                                                                        Image
 
-Image
+                                                                                                                                                                        Agent
 
-Agent
+                                                                                                                                                                        Browser
 
-Browser
+                                                                                                                                                                        Keychain
 
-Keychain
-
-Terminal
-
-Preferences
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+                                                                                                                                                                        Terminal
+[embed: dockview — not renderable in TUI, named loss]                     Welcome to Dockflow
+                 Your files, code, git, GitHub, agent, browser, documents and keychain in one workspace. Start with one of these, or search everything.                 Preferences
+                                                     ┌────────────┐ ┌───────────────┐ ┌──────────────┐ ┌─────────┐
+                                                     │ Open Files │ │ Start a agent │ │ New document │ │ Search… │
+                                                     └────────────┘ └───────────────┘ └──────────────┘ └─────────┘
+                                                          Pick a panel from the sidebar, or search everything.
+  Pick a lookApplies instantly — change it any time in Settings → Profiles.
+  ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+  │                                                                      Try a sample workspace                                                                      │
+  │  Creates a clearly labelled “Sample workspace” folder with a demo document, diagram and table, a sample chat and a real database table. Delete it all in one     │
+  │                                                                   ┌─────────────────────────┐                                                                    │
+  │                                                                   │ Create sample workspace │                                                                    │
+  │                                                                   └─────────────────────────┘                                                                    │
+  └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+                        ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+                        │                                              Bring your setup with you                                               │
+                        │  Import VS Code settings or a theme, or browser bookmarks. You see a preview first, and every import can be undone.  │
+                        │                    ┌───────────────────────────┐ ┌────────────────────┐ ┌──────────────────────┐                     │
+                        │                    │ VS Code settings / theme… │ │ Browser bookmarks… │ │ Export settings.json │                     │
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                       └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘                       │
+│ sign in for git───────────────────────────────────────────────┐                                                                                                      │
+│ Checkout branch                                               │                                                                                                      │
+│ No branches  of                                               │                                                                                                      │
+└─Open Source Control──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

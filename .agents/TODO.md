@@ -14,19 +14,29 @@
 - [ ] Blood whole-app gate: macro expansion, Value/rt port or typed
       emission, effects derivation (PRD §15). Fixture proof green.
 - [ ] Full app shell converted, Rune + TUI screenshots, pixel diff vs
-      React same state. Iteration 2 (2027-01-02): 501 nodes, 0 Custom
-      placeholders (dynamic component values materialize: Renderer x18,
-      ShellBar x3, SortableContext x4, Dockview embed + onReady,
-      providers), 54 text nodes with real i18n (entry i18nReady
-      awaited, dynamic import() resolves namespace), root 800x500
-      theme bg #010101, snapshots in .dev/snapshots/ (shell.tree.json,
-      tui-shell.txt, rune-shell.png). Pixel diff vs React shell:
-      exact 19.86% (was 40.55% on mostly-black frame), near<=8
-      91.83% (was 89.09%), MAE 7.21 (was 11.88). Remaining ranked:
-      Rune/TUI layout fidelity (grid-as-col, flex grow/basis heights
-      overflow, extra-style var() heights unresolved, absolute inset
-      calc), Dockview panel materialization, host register* stubs,
-      variant-extra losses 186.
+      React same state. Iteration 3 (2027-01-02): generic layout
+      mechanisms landed — fragment/display:contents splice,
+      display:none, multi-track + single-cell grid, flex-basis on
+      parent axis + precedence over main size, shrink floors
+      (min-content; Rune shrink only with explicit min-0), theme
+      custom properties seeding var() resolution, absolute inset-pair
+      stretch, max-height:100% scroll cap, buffer clipping,
+      intrinsic memoisation, shallow node copies, and a root fix:
+      colour functions (color-mix) in length slots recursed forever
+      in eval_css_length once theme vars resolved. Rune PNG now
+      shows sidebar (right, 256px) + welcome recognisably; TUI full
+      (welcome, actions, cards, sidebar). Losses: Rune 205 -> 119,
+      variant-extra 186 -> 99, TUI 293. Pixel diff vs React shell
+      reference (different state/version: profile cards + menu bar
+      there, sample-workspace cards here): exact 21.78% (was
+      19.86%), near<=8 87.64% (was 91.83%), MAE 12.71 (was 7.21) —
+      near/MAE regressed because content is now present but
+      misplaced vs a mostly-black frame matching by absence.
+      Remaining ranked: wrapping-text height/shrink in Rune,
+      welcome vertical placement (justify-center + scroll cap),
+      skip-link visible, titlebar alignment, embed placeholder
+      overlay, sidebar row height/icons, same-state React reference,
+      Dockview panel materialization, host register* stubs.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
