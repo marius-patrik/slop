@@ -300,6 +300,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       // Emitted code is on disk; retaining every component string
       // through bundle emission OOMs at app scale.
       for (const c of wf2.components) c.code = "";
+      (globalThis as any).Bun?.gc?.(true);
     } else {
       wfLosses.push({ tier: "T2", construct: "convert/wf2-no-ir", file: "", line: 0,
         message: "frontend adapter returned no IR; components not emitted to Rust" });
@@ -316,6 +317,13 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     };
   }
 
+  // Stage intermediates (server generated strings, IR alias) are on
+  // disk / shared into the bundle; drop the extra references and
+  // collect before bundle emission, the peak-memory stage.
+  (lowered as any)._ir = undefined;
+  if (extracted && typeof extracted === "object")
+    (extracted as any).generated = undefined;
+  (globalThis as any).Bun?.gc?.(true);
   const idLosses: ConvertLoss[] = [];
   const bundle: ConvertBundle = {
     schema: "slop.convert/1",
