@@ -2195,7 +2195,23 @@ pub fn jsx(tag: Value, attrs: Value, children: Value) -> Value {
 /// embed surface. Static JSX in components emits Nodes directly;
 /// JSX built by wf1 functions and dynamic tags (<Renderer/>) land
 /// here, so both paths render identically.
-pub fn jsx_to_node(el: &Value) -> Node {
+pub /// Inline style value as CSS text: React appends px to numeric
+/// values except unitless properties (and custom properties).
+fn inline_style_text(prop: &str, val: &Value) -> String {
+    if let Value::Num(n) = val {
+        let unitless = prop.starts_with("--") || matches!(prop,
+            "opacity" | "zIndex" | "z-index" | "fontWeight"
+            | "font-weight" | "lineHeight" | "line-height" | "flex"
+            | "flexGrow" | "flex-grow" | "flexShrink" | "flex-shrink"
+            | "order" | "zoom" | "scale" | "aspectRatio"
+            | "aspect-ratio" | "columnCount" | "column-count");
+        if !unitless {
+            return format!("{}px", fmt_num(*n));
+        }
+    }
+    val.to_string_js()
+}
+fn jsx_to_node(el: &Value) -> Node {
     let tag = el.get("kind");
     let attrs = el.get("attrs");
     // React createElement semantics: spread-carried children in
@@ -2315,7 +2331,7 @@ pub fn jsx_to_node(el: &Value) -> Node {
                             // surface resolver keys on kebab-case.
                             node.style.extra.insert(
                                 __rt_property_name(&prop),
-                                val.to_string_js());
+                                inline_style_text(&prop, &val));
                         }
                     }
                 }
@@ -2331,7 +2347,7 @@ pub fn jsx_to_node(el: &Value) -> Node {
                         for (prop, val) in decls.lock().unwrap().clone() {
                             node.style.extra.insert(
                                 __rt_property_name(&prop),
-                                val.to_string_js());
+                                inline_style_text(&prop, &val));
                         }
                     }
                 }
@@ -5570,6 +5586,16 @@ fn selector_matches(rule: &ParsedRule, n: &Node, ancestors: &[Node])
         let child = rule.compounds[idx].0;
         idx -= 1;
         if child {
+            // Fragments generate no DOM box: the converted tree
+            // keeps provider/SortableContext fragments between a
+            // region container and its element wrappers, but CSS
+            // child combinators see through them (the statusbar
+            // shedding rules `[data-shell-region="statusbar"] >
+            // [data-shell-element="git-status"]` never matched).
+            while anc > 0
+                && ancestors[anc - 1].kind == Kind::Fragment {
+                anc -= 1;
+            }
             if anc == 0
                 || !compound_matches(&rule.compounds[idx].1,
                                      &ancestors[anc - 1]) {
@@ -5747,7 +5773,7 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                                         decls.lock().unwrap().clone() {
                                         n.style.extra.insert(
                                             __rt_property_name(&prop),
-                                            val.to_string_js());
+                                            inline_style_text(&prop, &val));
                                     }
                                 }
                             }
