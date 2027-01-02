@@ -106,7 +106,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
        *  namespace (emit.ts builds it from the module set) */
       dynamicImport?: (fromModule: string, specifier: string,
         losses: Loss[], wf1Refs: Wf1Ref[]) => string | null;
+      /** collision-aware module path (emit.ts assigns unique paths
+       *  when snake_case module files collide) */
+      modulePathOf?: (module: string) => string;
     } = {}): EmittedComponent {
+  const pathOf = opts.modulePathOf ?? modulePath;
   const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
@@ -116,7 +120,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     losses.push({ tier: "T2", construct: "wf2/component-not-found",
       file: mod.id, line: comp.line, message: `component ${comp.name} body not found` });
     return { id: comp.id, name: comp.name, module: mod.id,
-      rustModule: modulePath(mod.id), structName,
+      rustModule: pathOf(mod.id), structName,
       code: `pub struct ${structName} { pub props: Value, ` +
         `pub state: Arc<Mutex<Vec<Value>>>, ` +
         `pub child_states: crate::ChildStates, ` +
@@ -360,7 +364,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         }
         wf1Refs.push({ module: mod.id, name,
           reason: r?.reason ?? "module-level declaration, no wf1 crate wired" });
-        return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(mod.id)}::` +
+        return `Value::func(|args: &[Value]| crate::wf1_stubs::${pathOf(mod.id)}::` +
           `${snake(name)}(args))`;
       }
       // React builtin hook with no import under its own name:
@@ -382,7 +386,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       }
       wf1Refs.push({ module: imp.resolved, name: imp.imported,
         reason: r?.reason ?? "no wf1 crate wired (standalone components crate)" });
-      return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(imp.resolved)}::` +
+      return `Value::func(|args: &[Value]| crate::wf1_stubs::${pathOf(imp.resolved)}::` +
         `${snake(imp.imported === "default" ? "default" : imp.imported)}(args))`;
     }
     // Canonical host registry (src/convert/host.ts): provided symbols
@@ -779,7 +783,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `__rt_lazy_element(${rustStr(tag)}, Box::new(move || { ` +
           `let (__key, __existing) = ` +
           `crate::child_entry(${rustStr(resolved.id)}, __key_str.clone()); ` +
-          `let mut __child = crate::components::${modulePath(resolved.module)}::` +
+          `let mut __child = crate::components::${pathOf(resolved.module)}::` +
           `${resolved.structName}::new_with_state(__props, __existing); ` +
           `crate::store_child_entry(__key, (__child.state.clone(), ` +
           `__child.child_states.clone(), __child.dirty.clone(), ` +
@@ -1683,7 +1687,7 @@ impl ${structName} {
     seenLoss.add(k); return true;
   });
   return { id: comp.id, name: comp.name, module: mod.id,
-    rustModule: modulePath(mod.id), structName, code, losses: deduped, wf1Refs,
+    rustModule: pathOf(mod.id), structName, code, losses: deduped, wf1Refs,
     handlers: handlers.map((h) => h.id), effects: effects.length,
     stateSlots: hookSlot };
 }

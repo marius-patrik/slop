@@ -106,18 +106,16 @@
 - [ ] Non-existing language example, both directions.
 - [ ] Identical-to-React fidelity: remaining style/host/motion losses
       ranked by screen impact.
-- [ ] Whole components crate cargo check clean (single
-      wf2-components crate OOM-killed in 6 GB VM 2027-01-02 iter5,
-      zero compile errors before kill, desktop SSH down — rerun on
-      desktop or partition components crate like functions bins).
-- [ ] Losses remaining 483 total (2027-01-02 iter5, two VM recounts
-      byte-identical bundle f09115bb, functions bins cargo clean):
-      host-import 118 (sharp 61, pg 17, embedded-postgres 6, named
-      DB/network/browser/native), dynamic-import 78 across stages,
-      host-component-semantics 36, wf2/host-binding 24,
-      wf2/host-embed 23, asset-import 18, namespace-value 17,
-      assign-target 17, suspense-fallback 16, super 15, zod refine
-      13, wf1-stub 13, rest <=9 each named in losses.json.
+- [ ] Losses remaining 346 total (2027-01-02 iter6, two VM recounts
+      byte-identical bundle b5c8d96d, components partitioned into
+      91 wf2 bins + wf2-rt): host-import 118 (sharp 61, pg 17,
+      embedded-postgres 6, named DB/network/browser/native),
+      dynamic-import 52 (non-literal + partial host namespaces),
+      host-component-semantics 36, wf2/host-binding 23 (vgpu/shaka/
+      trpc partials), wf2/host-embed 23 (monaco/xyflow/tiptap
+      surface obligation), zod refine 13, bigint 9, zod max 9,
+      capture-mutation 7, for-await 7, zod enum 6, instanceof 5,
+      assign-target 5 (closure capture), jsx-no-hook 5, rest <=2.
 
 ## Housekeeping
 

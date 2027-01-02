@@ -871,3 +871,22 @@ fn main() {
     }
   });
 });
+
+describe("wf2 module file collisions", () => {
+  test("snake-colliding modules get unique files and paths", async () => {
+    const { moduleFilesFor } = await import(
+      "../../packages/kernel/src/convert/aot-components/emit");
+    const map = moduleFilesFor([
+      "src/GroupHeaderActions.tsx",
+      "src/group-header-actions.tsx",
+      "src/Panel.tsx",
+    ]);
+    expect(map.get("src/Panel.tsx")).toBe("src/panel.rs");
+    expect(new Set(map.values()).size).toBe(3);
+    expect([...map.values()].sort()).toEqual([
+      "src/group_header_actions.rs",
+      "src/group_header_actions_2.rs",
+      "src/panel.rs",
+    ]);
+  });
+});

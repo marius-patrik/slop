@@ -249,10 +249,42 @@ function writeModTree(root: string, files: Map<string, string>,
   }
 }
 
+/** Unique Rust module file per source module. snake_case paths
+ *  collide (GroupHeaderActions.tsx vs group-header-actions.tsx ->
+ *  one group_header_actions.rs, duplicate struct definitions);
+ *  colliding modules get deterministic _2/_3 suffixes by sorted
+ *  module id, every reference uses the assigned path. */
+export function moduleFilesFor(moduleIds: Iterable<string>):
+    Map<string, string> {
+  const byRel = new Map<string, string[]>();
+  for (const id of new Set(moduleIds)) {
+    const rel = moduleFile(id);
+    if (!byRel.has(rel)) byRel.set(rel, []);
+    byRel.get(rel)!.push(id);
+  }
+  const out = new Map<string, string>();
+  for (const [rel, ids] of byRel) {
+    ids.sort();
+    ids.forEach((id, i) => out.set(id,
+      i === 0 ? rel : rel.replace(/\.rs$/, `_${i + 1}.rs`)));
+  }
+  return out;
+}
+export const modulePathOfFile = (rel: string) =>
+  rel.replace(/\.rs$/, "").split("/").join("::");
+
 export function emitComponents(modules: Module[],
     components: ComponentIndex[],
     opts: { remBasePx?: number; wf1?: boolean;
       cssVars?: Record<string, string> } = {}): EmittedComponent[] {
+  const fileOf = moduleFilesFor([
+    ...modules.map((m) => m.id),
+    ...components.map((c) => c.module),
+    ...modules.flatMap((m) => m.imports
+      .map((i) => i.resolved).filter(Boolean) as string[]),
+  ]);
+  const pathOf = (module: string) =>
+    modulePathOfFile(fileOf.get(module) ?? moduleFile(module));
   const byModule = new Map(modules.map((m) => [m.id, m]));
   // Canonical identity: one underlying function = one emission.
   // `export function Foo` + `export default Foo` (and memo/alias
@@ -347,7 +379,7 @@ export function emitComponents(modules: Module[],
           `let __props = args.get(0).cloned().unwrap_or(Value::obj(vec![])); ` +
           `Value::Node(std::boxed::Box::new(__rt_lazy_element(${rustStr(name)}, Box::new(move || { ` +
           `let (__key, __existing) = crate::child_entry(${rustStr(comp.id)}, None); ` +
-          `let mut __child = crate::components::${modulePath(comp.module)}::` +
+          `let mut __child = crate::components::${pathOf(comp.module)}::` +
           `${comp.structName}::new_with_state(__props, __existing); ` +
           `crate::store_child_entry(__key, (__child.state.clone(), ` +
           `__child.child_states.clone(), __child.dirty.clone(), ` +
@@ -364,7 +396,7 @@ export function emitComponents(modules: Module[],
         wf1Refs.push({ module: target, name,
           reason: r?.reason ?? "dynamic import namespace, no wf1 crate wired" });
         entries.push(`(${rustStr(name)}, Value::func(|args: &[Value]| ` +
-          `crate::wf1_stubs::${modulePath(target)}::` +
+          `crate::wf1_stubs::${pathOf(target)}::` +
           `${snake(name === "default" ? "default" : name)}(args)))`);
       }
     }
@@ -394,7 +426,7 @@ export function emitComponents(modules: Module[],
       if (alias) taken.add(own);
       out.push({
         id: comp.id, name: comp.name, module: comp.module,
-        rustModule: modulePath(comp.module), structName: canon.structName,
+        rustModule: pathOf(comp.module), structName: canon.structName,
         code: alias ? `pub type ${own} = ${canon.structName};` : "",
         losses: [], wf1Refs: [], handlers: [], effects: 0, stateSlots: 0,
       });
@@ -402,7 +434,7 @@ export function emitComponents(modules: Module[],
     }
     if (id) emittedIdentities.add(id);
     out.push(emitComponent(mod, comp, known,
-      { ...opts, wf1Resolve, dynamicImport,
+      { ...opts, wf1Resolve, dynamicImport, modulePathOf: pathOf,
         structName: canon.structName }));
   }
   return out;
@@ -514,9 +546,14 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
             : `${r.name} is import-then-export of host binding ${r.host}` });
     }
   }
+  const fileOf = moduleFilesFor([
+    ...modules.map((m) => m.id),
+    ...components.map((c) => c.module),
+    ...wf1Map.values(),
+  ].map((x) => typeof x === "string" ? x : x.module));
   const stubSeen = new Set<string>();
   const wf1Stubs = [...wf1Map.values()].filter((r) => !r.target).filter((r) => {
-    const key = `${moduleFile(r.module)}#${snake(r.name === "default" ? "default" : r.name)}`;
+    const key = `${fileOf.get(r.module) ?? moduleFile(r.module)}#${snake(r.name === "default" ? "default" : r.name)}`;
     if (stubSeen.has(key)) {
       losses.push({ tier: "T1", construct: "wf2/duplicate-stub", file: r.module,
         line: 1, message: `wf1 stub ${key} collides after snake_case; first kept` });
@@ -538,7 +575,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   // components grouped by module file (multiple components per file merge)
   const compFiles = new Map<string, string[]>();
   for (const c of emitted) {
-    const rel = moduleFile(c.module);
+    const rel = fileOf.get(c.module) ?? moduleFile(c.module);
     if (!compFiles.has(rel)) compFiles.set(rel, []);
     compFiles.get(rel)!.push(c.code);
   }
@@ -552,7 +589,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   // wf1 stubs grouped by module
   const wf1Files = new Map<string, string[]>();
   for (const r of wf1Stubs) {
-    const rel = moduleFile(r.module);
+    const rel = fileOf.get(r.module) ?? moduleFile(r.module);
     if (!wf1Files.has(rel)) wf1Files.set(rel, [
       "use crate::support::*;\n"]);
     wf1Files.get(rel)!.push(
