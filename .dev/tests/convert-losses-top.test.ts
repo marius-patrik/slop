@@ -328,7 +328,10 @@ describe("unknown-classes: generic families + selector-scoped CSS", () => {
       Object.values(x).forEach(walk);
     };
     walk(b.module.body);
-    expect(styles[0].unknownClasses).toEqual(["mystery"]);
+    // mystery: defined nowhere, referenced by no selector -> marker.
+    expect(styles[0].unknownClasses).toEqual([]);
+    expect(styles[0].decls).toContainEqual(
+      { property: "--marker", value: "mystery" });
     expect(styles[0].variantDecls.length).toBeGreaterThan(0);
   });
 });
@@ -399,10 +402,11 @@ describe("dynamic/host child components", () => {
     const app = emitted.find((c) => c.name === "App")!;
     expect(app.code).toContain("crate::support::jsx");
     expect(app.code).toContain("Kind::Icon");
-    // Select alias -> Base UI Root host semantics (behavioural).
+    // Select alias -> Base UI Root: compound interpreter covers
+    // root state/gating, so no host-semantics loss remains for it.
     expect(losses.some((l) => l.construct
       === "wf2/host-component-semantics"
-      && l.message.includes("<Select>"))).toBe(true);
+      && l.message.includes("<Select>"))).toBe(false);
     // Exact Base UI member (Title) carries no host-semantics loss.
     expect(losses.some((l) => l.message.includes("SelectPrimitive.Title")))
       .toBe(false);

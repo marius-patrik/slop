@@ -385,6 +385,11 @@ export async function convertFunctions(
     }
     env.dynamicImport = (spec: string): string | null => {
       const target = resolver(spec, file);
+      // Host namespace (provided or partial): frontend already named
+      // the partial remainder once; emitting a second loss here was
+      // the double count. Resolve the namespace promise.
+      if (target.kind === "host")
+        return `Value::promise(rt::host(${JSON.stringify(spec)}))`;
       if (!target.resolved || !emitSet.has(target.resolved)) return null;
       const pairs: string[] = [];
       for (const name of infos.get(target.resolved)?.exports.keys() ?? []) {

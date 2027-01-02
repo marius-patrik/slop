@@ -637,7 +637,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `else if __k.starts_with("on") && __k.len() > 2 ` +
       `&& __k[2..].chars().next().is_some_and(|c| c.is_ascii_uppercase()) ` +
       `&& __v.is_callable() { ` +
-      `__n.handlers.push(crate::register_spread_handler(` +
+      `__n.handlers.push(crate::support::register_spread_handler(` +
       `&__k[2..].to_lowercase(), __v.clone())); } ` +
       `else if __k != "className" && __k != "style" { ` +
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
@@ -1533,7 +1533,7 @@ impl ${structName} {
         match handler {
             ${dispatchArms}
             _ => {
-                let __r = crate::dispatch_spread_handler(handler, event);
+                let __r = crate::support::dispatch_spread_handler(handler, event);
                 for __pair in __r.get("__chain").iter_values() {
                     let __h = __pair.get_index(&Value::Num(0.0)).to_string_js();
                     let __p = __pair.get_index(&Value::Num(1.0));
@@ -2273,8 +2273,8 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         `&(${emitExpr(sp.expr, ctx)}), ${f32(remBasePx)});` })),
   ].sort((a, b) => a.order - b.order);
   for (const entry of inlineEntries) out.push(entry.code);
-  if (e.style.unknownClasses.length)
-    ctx.loss("T1", "wf2/unknown-classes",
-      `unknown classes preserved as loss: ${e.style.unknownClasses.join(" ")}`);
+  // unknownClasses remainder is owned by the frontend loss
+  // (convert/tailwind-unknown after resolveUnknownClasses); a second
+  // wf2 loss per node was double counting the same token.
   return out.join(" ");
 }

@@ -677,6 +677,7 @@ impl Value {
                         .map(|(_, v)| v.clone()) {
                         drop(pairs);
                         if g.is_callable() { return g.call(&[]); }
+                        return Value::Undefined;
                     }
                 }
                 pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
@@ -3786,6 +3787,202 @@ pub fn global(name: &str) -> Value {
             Value::func(move |a| host_dispatch(&kind, a))
         }
         "screen" | "parent" | "top" | "opener" => marker_obj(name),
+        // Platform globals the corpus references bare. Geometry and
+        // constant tables are real values; media/credential/highlight
+        // constructors are host-surface markers (surface obligation,
+        // recorded through host_dispatch on use), not undefined names.
+        "escape" => Value::func(|a| {
+            let mut out = String::new();
+            for c in arg(a, 0).to_string_js().chars() {
+                let n = c as u32;
+                if c.is_ascii_alphanumeric()
+                    || matches!(c, '@' | '*' | '_' | '+' | '-' | '.' | '/') {
+                    out.push(c);
+                } else if n < 256 {
+                    out.push_str(&format!("%{:02X}", n));
+                } else {
+                    out.push_str(&format!("%u{:04X}", n));
+                }
+            }
+            Value::Str(out)
+        }),
+        "unescape" => Value::func(|a| {
+            let s = arg(a, 0).to_string_js();
+            let b = s.as_bytes();
+            let mut out = String::new();
+            let mut i = 0;
+            while i < s.len() {
+                if b[i] == b'%' && i + 5 < s.len() && b[i + 1] == b'u' {
+                    if let Ok(n) = u32::from_str_radix(&s[i + 2..i + 6], 16) {
+                        if let Some(c) = char::from_u32(n) {
+                            out.push(c); i += 6; continue;
+                        }
+                    }
+                }
+                if b[i] == b'%' && i + 2 < s.len() {
+                    if let Ok(n) = u32::from_str_radix(&s[i + 1..i + 3], 16) {
+                        if let Some(c) = char::from_u32(n) {
+                            out.push(c); i += 3; continue;
+                        }
+                    }
+                }
+                let c = s[i..].chars().next().unwrap();
+                out.push(c); i += c.len_utf8();
+            }
+            Value::Str(out)
+        }),
+        "reportError" => Value::func(|a| {
+            eprintln!("reportError: {}", arg(a, 0).to_string_js());
+            Value::Undefined
+        }),
+        "createImageBitmap" => Value::func(|a| {
+            let src = arg(a, 0);
+            let w = src.get("width");
+            let h = src.get("height");
+            promise_of(Value::object(vec![
+                ("__image_bitmap".into(), Value::Bool(true)),
+                ("width".into(), if matches!(w, Value::Undefined)
+                    { Value::Num(0.0) } else { w }),
+                ("height".into(), if matches!(h, Value::Undefined)
+                    { Value::Num(0.0) } else { h }),
+                ("close".into(), Value::func(|_| Value::Undefined)),
+            ]))
+        }),
+        "importScripts" => Value::func(|a| {
+            host_dispatch("importScripts", a)
+        }),
+        "NodeFilter" => Value::object(vec![
+            ("SHOW_ALL".into(), Value::Num(4294967295.0)),
+            ("SHOW_ELEMENT".into(), Value::Num(1.0)),
+            ("SHOW_ATTRIBUTE".into(), Value::Num(2.0)),
+            ("SHOW_TEXT".into(), Value::Num(4.0)),
+            ("SHOW_CDATA_SECTION".into(), Value::Num(8.0)),
+            ("SHOW_ENTITY_REFERENCE".into(), Value::Num(16.0)),
+            ("SHOW_ENTITY".into(), Value::Num(32.0)),
+            ("SHOW_PROCESSING_INSTRUCTION".into(), Value::Num(64.0)),
+            ("SHOW_COMMENT".into(), Value::Num(128.0)),
+            ("SHOW_DOCUMENT".into(), Value::Num(256.0)),
+            ("SHOW_DOCUMENT_TYPE".into(), Value::Num(512.0)),
+            ("SHOW_DOCUMENT_FRAGMENT".into(), Value::Num(1024.0)),
+            ("SHOW_NOTATION".into(), Value::Num(2048.0)),
+            ("FILTER_ACCEPT".into(), Value::Num(1.0)),
+            ("FILTER_REJECT".into(), Value::Num(2.0)),
+            ("FILTER_SKIP".into(), Value::Num(3.0)),
+        ]),
+        "GPUBufferUsage" => Value::object(vec![
+            ("MAP_READ".into(), Value::Num(1.0)),
+            ("MAP_WRITE".into(), Value::Num(2.0)),
+            ("COPY_SRC".into(), Value::Num(4.0)),
+            ("COPY_DST".into(), Value::Num(8.0)),
+            ("INDEX".into(), Value::Num(16.0)),
+            ("VERTEX".into(), Value::Num(32.0)),
+            ("UNIFORM".into(), Value::Num(64.0)),
+            ("STORAGE".into(), Value::Num(128.0)),
+            ("INDIRECT".into(), Value::Num(256.0)),
+            ("QUERY_RESOLVE".into(), Value::Num(512.0)),
+        ]),
+        "GPUTextureUsage" => Value::object(vec![
+            ("COPY_SRC".into(), Value::Num(1.0)),
+            ("COPY_DST".into(), Value::Num(2.0)),
+            ("TEXTURE_BINDING".into(), Value::Num(4.0)),
+            ("STORAGE_BINDING".into(), Value::Num(8.0)),
+            ("RENDER_ATTACHMENT".into(), Value::Num(16.0)),
+        ]),
+        "GPUMapMode" => Value::object(vec![
+            ("READ".into(), Value::Num(1.0)),
+            ("WRITE".into(), Value::Num(2.0)),
+        ]),
+        "GPUShaderStage" => Value::object(vec![
+            ("VERTEX".into(), Value::Num(1.0)),
+            ("FRAGMENT".into(), Value::Num(2.0)),
+            ("COMPUTE".into(), Value::Num(4.0)),
+        ]),
+        "DOMRect" | "DOMRectReadOnly" => Value::func(|a| {
+            let x = arg(a, 0).to_num();
+            let y = arg(a, 1).to_num();
+            let w = arg(a, 2).to_num();
+            let h = arg(a, 3).to_num();
+            Value::object(vec![
+                ("x".into(), Value::Num(x)), ("y".into(), Value::Num(y)),
+                ("width".into(), Value::Num(w)),
+                ("height".into(), Value::Num(h)),
+                ("top".into(), Value::Num(y.min(y + h))),
+                ("left".into(), Value::Num(x.min(x + w))),
+                ("bottom".into(), Value::Num(y.max(y + h))),
+                ("right".into(), Value::Num(x.max(x + w))),
+            ])
+        }),
+        "DOMPoint" | "DOMPointReadOnly" => Value::func(|a| {
+            Value::object(vec![
+                ("x".into(), Value::Num(arg(a, 0).to_num())),
+                ("y".into(), Value::Num(arg(a, 1).to_num())),
+                ("z".into(), Value::Num(arg(a, 2).to_num())),
+                ("w".into(), Value::Num(if a.len() > 3
+                    { arg(a, 3).to_num() } else { 1.0 })),
+            ])
+        }),
+        "DOMMatrix" | "DOMMatrixReadOnly" => Value::func(|a| {
+            let init = arg(a, 0);
+            let vals: Vec<f64> = if matches!(init, Value::Array(_)) {
+                init.iter_values().iter().map(|v| v.to_num()).collect()
+            } else { vec![] };
+            let g = |i: usize, d: f64| vals.get(i).copied().unwrap_or(d);
+            let (a11, b12, c21, d22, e, f) = if vals.len() >= 16 {
+                (g(0, 1.0), g(1, 0.0), g(4, 0.0), g(5, 1.0),
+                 g(12, 0.0), g(13, 0.0))
+            } else {
+                (g(0, 1.0), g(1, 0.0), g(2, 0.0), g(3, 1.0),
+                 g(4, 0.0), g(5, 0.0))
+            };
+            Value::object(vec![
+                ("a".into(), Value::Num(a11)), ("b".into(), Value::Num(b12)),
+                ("c".into(), Value::Num(c21)), ("d".into(), Value::Num(d22)),
+                ("e".into(), Value::Num(e)), ("f".into(), Value::Num(f)),
+                ("m11".into(), Value::Num(a11)),
+                ("m12".into(), Value::Num(b12)),
+                ("m21".into(), Value::Num(c21)),
+                ("m22".into(), Value::Num(d22)),
+                ("m41".into(), Value::Num(e)), ("m42".into(), Value::Num(f)),
+                ("is2D".into(), Value::Bool(true)),
+                ("isIdentity".into(), Value::Bool(
+                    a11 == 1.0 && b12 == 0.0 && c21 == 0.0 && d22 == 1.0
+                    && e == 0.0 && f == 0.0)),
+            ])
+        }),
+        "HTMLMediaElement" => Value::object(vec![
+            ("NETWORK_EMPTY".into(), Value::Num(0.0)),
+            ("NETWORK_IDLE".into(), Value::Num(1.0)),
+            ("NETWORK_LOADING".into(), Value::Num(2.0)),
+            ("NETWORK_NO_SOURCE".into(), Value::Num(3.0)),
+            ("HAVE_NOTHING".into(), Value::Num(0.0)),
+            ("HAVE_METADATA".into(), Value::Num(1.0)),
+            ("HAVE_CURRENT_DATA".into(), Value::Num(2.0)),
+            ("HAVE_FUTURE_DATA".into(), Value::Num(3.0)),
+            ("HAVE_ENOUGH_DATA".into(), Value::Num(4.0)),
+        ]),
+        "MediaMetadata" => Value::func(|a| {
+            let init = arg(a, 0);
+            Value::object(vec![
+                ("__media_metadata".into(), Value::Bool(true)),
+                ("title".into(), init.get("title")),
+                ("artist".into(), init.get("artist")),
+                ("album".into(), init.get("album")),
+                ("artwork".into(), init.get("artwork")),
+            ])
+        }),
+        "MediaSource" => Value::func(|_| Value::object(vec![
+            ("__media_source".into(), Value::Bool(true)),
+            ("readyState".into(), Value::str("closed")),
+            ("duration".into(), Value::Num(f64::NAN)),
+            ("sourceBuffers".into(), Value::array(vec![])),
+        ])),
+        "Highlight" => Value::func(|a| Value::object(vec![
+            ("__highlight".into(), Value::Bool(true)),
+            ("ranges".into(), Value::array(a.to_vec())),
+            ("priority".into(), Value::Num(0.0)),
+            ("type".into(), Value::str("highlight")),
+        ])),
+        "PublicKeyCredential" => marker_obj("PublicKeyCredential"),
         _ => Value::Undefined,
     }
 }

@@ -162,6 +162,12 @@ const GLOBALS = new Set(["Math", "JSON", "Object", "Array", "String", "Number",
   "showSaveFilePicker", "showDirectoryPicker", "launchQueue",
   "documentPictureInPicture", "ReportingObserver", "LayoutShift",
   "LargestContentfulPaint", "PerformanceEntry", "PerformanceMeasure",
+  "createImageBitmap", "escape", "unescape", "NodeFilter", "DOMMatrix",
+  "DOMMatrixReadOnly", "DOMRect", "DOMRectReadOnly", "DOMPoint",
+  "DOMPointReadOnly", "PublicKeyCredential", "GPUBufferUsage",
+  "GPUTextureUsage", "GPUMapMode", "GPUShaderStage", "HTMLMediaElement",
+  "MediaMetadata", "MediaSource", "Highlight", "reportError",
+  "importScripts",
   "PerformanceNavigationTiming", "PerformanceResourceTiming"]);
 
 export type Scope = {
@@ -1120,7 +1126,25 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
   const names = new Set<string>();
   collectNames(e.body, names);
   if (e.exprBody) collectNames(e.exprBody, names);
-  const captures = [...names].filter((n) => scope.locals.has(n));
+  // Parameter defaults reference outer locals too: scan params, then
+  // drop names the params themselves bind (shadowing).
+  const paramNames = new Set<string>();
+  collectNames(e.params, paramNames);
+  const bound = new Set<string>();
+  const walkPat = (pat: Pattern): void => {
+    if (pat.k === "name") bound.add(pat.name);
+    else if (pat.k === "array") { pat.items.forEach((i) => i && walkPat(i));
+      if (pat.rest) bound.add(pat.rest); }
+    else if (pat.k === "object") { pat.props.forEach((x) => walkPat(x.value));
+      if (pat.rest) bound.add(pat.rest); }
+    else if (pat.k === "default" || pat.k === "rest") walkPat(pat.pattern);
+  };
+  for (const p of e.params) walkPat(p.pattern);
+  for (const n of paramNames) if (!bound.has(n)) names.add(n);
+  const captures = [...names].filter((n) => scope.locals.has(n) && !bound.has(n));
+  // Named function expression referencing itself: self cell.
+  const selfRef = !!e.name && names.has(e.name)
+    && !scope.locals.has(e.name) && !bound.has(e.name);
   const assignedInside = assignedNames(e.body);
   if (e.exprBody) assignedNames(e.exprBody, assignedInside);
   const mutated = captures.filter((n) => assignedInside.has(n) &&
@@ -1133,11 +1157,21 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
     (scope.thisName && (containsKind(e.body, new Set(["this"])) || containsKind(e.exprBody, new Set(["this"])))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
   const innerScope: Scope = { locals: new Set(captures), thisName: scope.thisName,
-    cells: new Set(captures.filter((n) => scope.cells?.has(n))) };
+    cells: new Set(captures.filter((n) => scope.cells?.has(n))),
+    fnItems: scope.fnItems ? new Set(scope.fnItems) : undefined };
+  if (selfRef) {
+    innerScope.locals.add(e.name!);
+    (innerScope.cells ??= new Set()).add(e.name!);
+  }
   const body = emitFnBody(env, innerScope, e);
   // Fn (lock-free, reentrant/recursive) unless the closure assigns to a
   // captured local that is not a shared cell.
   const ctor = mutated.length ? "Value::func_mut" : "Value::func";
+  if (selfRef)
+    return `{ ${captureCode} let mut ${identLocal(e.name!)} = Value::cell(Value::Undefined); ` +
+      `let __self_cell = ${identLocal(e.name!)}.clone(); ` +
+      `let __self_fn = ${ctor}(move |__args: &[Value]| -> Value { ${body} }); ` +
+      `__self_cell.set("__cell", __self_fn.clone()); __self_fn }`;
   return `{ ${captureCode} ${ctor}(move |__args: &[Value]| -> Value { ${body} }) }`;
 }
 
@@ -1466,6 +1500,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
         // Hoisted Rust fn item: recursion works, captures do not.
         const names = new Set<string>();
         collectNames(s.fn.body, names);
+        collectNames(s.fn.params, names);
         const caps = [...names].filter((n) => scope.locals.has(n) && n !== s.name &&
           !scope.fnItems?.has(n));
         if (caps.length && !names.has(s.name)) {
