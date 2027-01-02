@@ -44,6 +44,19 @@ const EVENT_MAP: Record<string, string> = {
   onClick: "click", onChange: "change", onSubmit: "submit",
   onKeyDown: "key", onKeyUp: "key", onPress: "press",
 };
+// React's own hooks (host.ts REACT_HOOKS, tier "provided"): real
+// semantics in the runtime hook() dispatch. `React.useX(...)` lowers
+// to a bare hook name with the React qualifier dropped, so a builtin
+// in expression/bare position has no import binding under its own
+// name; resolving it to host("react.useX") is the same binding the
+// declaration path emits, not a host stub.
+const REACT_HOOKS = new Set([
+  "useState", "useEffect", "useLayoutEffect", "useRef", "useMemo",
+  "useCallback", "useId", "useSyncExternalStore", "useContext",
+  "useReducer", "useTransition", "useDeferredValue",
+  "useImperativeHandle", "useEffectEvent", "useInsertionEffect",
+  "useOptimistic", "useActionState", "useDebugValue",
+]);
 
 export function findComponentFn(mod: Module, name: string): Expr | null {
   const localFns = new Map<string, Expr>();
@@ -142,8 +155,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (s.k === "fnDecl" || s.k === "classDecl")
       moduleDecls.set(s.name, "fn");
     else if (s.k === "var") for (const d of s.decls)
-      if (d.pattern.k === "name")
-        moduleDecls.set(d.pattern.name, s.kind === "const" ? "value" : "mutex");
+      // Destructured module bindings are real module values too:
+      // `export const { useSession } = authClient`, `const { useX } =
+      // ns`. Name-pattern-only registration left same-file uses of
+      // destructured hooks unresolved (host stub + loss).
+      for (const name of patternNames(d.pattern))
+        moduleDecls.set(name, s.kind === "const" ? "value" : "mutex");
   }
   const imports = new Map<string, { source: string; resolved: string | null;
     kind: string; imported: string }>();
@@ -160,7 +177,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (stmt.k === "fnDecl") moduleFns.add(stmt.name);
     if (stmt.k === "var")
       for (const d of stmt.decls)
-        if (d.pattern.k === "name") moduleFns.add(d.pattern.name);
+        for (const name of patternNames(d.pattern)) moduleFns.add(name);
   }
   for (const s of fn.body) {
     if (s.k === "fnDecl") localFns.set(s.name, s.fn);
@@ -346,6 +363,14 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(mod.id)}::` +
           `${snake(name)}(args))`;
       }
+      // React builtin hook with no import under its own name:
+      // `React.useSyncExternalStore(...)` in expression position
+      // (the dominant custom-hook-host shape), or a bare builtin the
+      // declaration path did not intercept. Provided host semantics,
+      // no loss. A local binding of the same name shadows it.
+      if (REACT_HOOKS.has(name) && !ctx.env.has(name) &&
+          !ctx.shadowed.has(name))
+        return `host(${rustStr("react." + name)})`;
       return null;
     }
     if (imp.resolved) {
@@ -450,7 +475,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       case "useTransition": case "useDeferredValue":
       case "useImperativeHandle": case "useOptimistic":
       case "useActionState": case "useDebugValue":
-      case "useInsertionEffect": {
+      case "useInsertionEffect": case "useEffectEvent":
+      case "useEffect": case "useLayoutEffect": {
         stateInits[slot] = { kind: "none" };
         const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
         return emitPatternBind(pattern,
@@ -458,17 +484,28 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       }
       default: {
         // Custom hook: ordinary call through wf1/host resolution.
+        // Resolution order mirrors ordinary calls: import (wf1
+        // re-export chains followed by the resolver, host registry
+        // for packages), module-level binding (incl. destructured),
+        // then any local binding in scope — destructured from a
+        // namespace/context/props, aliased (`const useX = ns.useX`),
+        // or a local function. Only a hook with no binding anywhere
+        // keeps the loss and the host stub.
         stateInits[slot] = { kind: "none" };
-        const callee = resolveName(hook.name, c) ??
-          (localFns.has(hook.name) && c.env.has(hook.name)
-            ? `${rustIdent(hook.name)}.clone()` : null) ??
-          `host(${rustStr(hook.name)})`;
+        const local = c.env.has(hook.name) && !imports.has(hook.name) &&
+          !moduleFns.has(hook.name);
+        const callee = local
+          ? `${rustIdent(hook.name)}.clone()`
+          : resolveName(hook.name, c) ??
+            `host(${rustStr(hook.name)})`;
         if (!imports.has(hook.name) && !localFns.has(hook.name) &&
-            !moduleFns.has(hook.name))
+            !moduleFns.has(hook.name) && !local)
           c.loss("T1", "wf2/custom-hook-host",
-            `custom hook ${hook.name} resolved via host/wf1 binding`);
+            `custom hook ${hook.name} has no import, module or local ` +
+            `binding; emitted as host stub`);
         const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
-        if (hook.name === "useTranslation"
+        if (hook.name === "useTranslation" && !local
+          && !moduleFns.has(hook.name)
           && imports.get(hook.name)?.source !== "react-i18next")
           return emitPatternBind(pattern,
             `Value::obj(vec![("t", host("t")), ("i18n", host("i18n"))])`, c);
