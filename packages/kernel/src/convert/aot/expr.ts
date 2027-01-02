@@ -6,7 +6,9 @@
 // into src/convert/aot/ unchanged and both workflows import it. The
 // component-specific layer (component.ts/jsx.ts) plugs in through EmitHooks.
 import type { Arg, Expr, Loss, Pattern, Stmt } from "../ir";
-import { analyzeCells, crossingFlow, regexUntranslatable } from "./emit";
+import { analyzeCells, crossingFlow, regexUntranslatable, rustStr }
+  from "./emit";
+export { rustStr };
 
 export type EmitHooks = {
   /** JSX expression -> Rust Node expression. Component layer only. */
@@ -99,11 +101,7 @@ export class EmitCtx {
 
 export const rustIdent = (name: string) =>
   "v_" + name.replace(/[^A-Za-z0-9_]/g, "_");
-export const rustStr = (s: string) => JSON.stringify(s)
-  .replace(/\\u([0-9a-fA-F]{4})/g, "\\u{$1}")
-  .replace(/(?<!\\)\\b/g, "\\u{8}") // Rust has no \b escape
-  .replace(/(?<!\\)\\f/g, "\\u{c}") // Rust has no \f escape
-  .replace(/[\uD800-\uDFFF]/g, "\uFFFD");
+// rustStr is the one canonical definition in emit.ts (re-exported).
 export const snake = (s: string) => {
   const out = s
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[^A-Za-z0-9]+/g, "_")
@@ -330,7 +328,10 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
       }
       case "array":
         pat.items.forEach((item, i) => {
-          if (item) bind(item, `${src}.index(&Value::Num(${i}.0))`);
+          if (!item) return;
+          if (item.k === "rest") bind(item.pattern,
+            `__rt_method(&${src}, "slice", &[Value::Num(${i}.0)])`);
+          else bind(item, `${src}.index(&Value::Num(${i}.0))`);
         });
         if (pat.rest) {
           ctx.env.add(pat.rest);

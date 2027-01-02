@@ -84,11 +84,24 @@ export function identLocal(name: string): string {
   return name === "_" ? "_" : sanitizeIdent("v_" + name);
 }
 
+/** Rust string literal for a JS string, built per char: regex
+ *  rewriting JSON text corrupts literal backslash sequences in the
+ *  source (a RegExp pattern "\b" became a backspace char). */
 export function rustStr(s: string): string {
-  return JSON.stringify(s)
-    .replace(/\\u([0-9a-fA-F]{4})/g, "\\u{$1}")
-    .replace(/\\b/g, "\\u{8}")
-    .replace(/\\f/g, "\\u{c}");
+  let out = '"';
+  for (const ch of s) {
+    const code = ch.codePointAt(0)!;
+    if (ch === '"') out += '\\"';
+    else if (ch === "\\") out += "\\\\";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (code >= 0xd800 && code <= 0xdfff) out += "\\u{fffd}";
+    else if (code < 0x20 || code === 0x7f)
+      out += `\\u{${code.toString(16)}}`;
+    else out += ch;
+  }
+  return out + '"';
 }
 
 const GLOBALS = new Set(["Math", "JSON", "Object", "Array", "String", "Number",
@@ -966,7 +979,11 @@ export function bindPattern(env: EmitEnv, scope: Scope, pat: Pattern,
       const arr = `__arr${bindTempSeq++}`;
       const lines = [`let ${arr} = (${valueCode}).iter_values();`];
       pat.items.forEach((item, i) => {
-        if (item) lines.push(bindPattern(env, scope, item,
+        if (!item) return;
+        // Array rest arrives as a rest item, not pat.rest.
+        if (item.k === "rest") lines.push(bindPattern(env, scope, item.pattern,
+          `Value::array(${arr}.iter().skip(${i}).cloned().collect())`, decl));
+        else lines.push(bindPattern(env, scope, item,
           `${arr}.get(${i}).cloned().unwrap_or(Value::Undefined)`, decl));
       });
       if (pat.rest) lines.push(bindPattern(env, scope, { k: "name", name: pat.rest },

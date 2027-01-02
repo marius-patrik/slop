@@ -730,10 +730,18 @@ impl Value {
             Value::Str(s) => serde_json::Value::String(s.clone()),
             Value::Array(a) => serde_json::Value::Array(
                 a.lock().unwrap().clone().iter().map(|v| v.to_json()).collect()),
-            Value::Object(o) => serde_json::Value::Object(
-                o.lock().unwrap().clone().iter()
-                    .filter(|(k, _)| !k.starts_with("__"))
-                    .map(|(k, v)| (k.clone(), v.to_json())).collect()),
+            Value::Object(o) => {
+                let tagged = self.get("__tagged");
+                if let Value::Array(a) = tagged {
+                    serde_json::Value::Array(a.lock().unwrap().clone()
+                        .iter().map(|v| v.to_json()).collect())
+                } else {
+                    serde_json::Value::Object(
+                        o.lock().unwrap().clone().iter()
+                            .filter(|(k, _)| !k.starts_with("__"))
+                            .map(|(k, v)| (k.clone(), v.to_json())).collect())
+                }
+            }
             _ => serde_json::Value::String(self.to_string_js()),
         }
     }
@@ -1544,7 +1552,9 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
                 // String pattern: $ substitution / function replacer apply.
                 let fake = |start: usize| RegexMatch {
                     start, end: start + needle.len(),
-                    groups: vec![Some(needle.clone())], named: vec![],
+                    groups: vec![Some(needle.clone())],
+                    spans: vec![Some((start, start + needle.len()))],
+                    named: vec![], named_spans: vec![],
                 };
                 if name == "replace" {
                     match s.find(&needle) {
@@ -2533,6 +2543,17 @@ fn re_run_seq(nodes: &[ReNode], idx: usize, ctx: &mut ReCtx, pos: usize,
     re_run(&nodes[idx], ctx, pos, caps,
         &mut |ctx, next, caps| re_run_seq(nodes, idx + 1, ctx, next, caps, k))
 }
+fn re_collect_groups(node: &ReNode, out: &mut Vec<usize>) {
+    match node {
+        ReNode::Group(Some(idx), inner) => { out.push(*idx); re_collect_groups(inner, out); }
+        ReNode::Group(None, inner) | ReNode::Atomic(inner)
+        | ReNode::Look(_, _, inner) | ReNode::Repeat(inner, ..) =>
+            re_collect_groups(inner, out),
+        ReNode::Concat(ns) | ReNode::Alt(ns) =>
+            ns.iter().for_each(|n| re_collect_groups(n, out)),
+        _ => {}
+    }
+}
 fn re_repeat(inner: &ReNode, min: u32, max: Option<u32>, greedy: bool,
              count: u32, ctx: &mut ReCtx, pos: usize, caps: &mut Caps,
              k: ReCont) -> bool {
@@ -2542,6 +2563,13 @@ fn re_repeat(inner: &ReNode, min: u32, max: Option<u32>, greedy: bool,
     let try_more = |ctx: &mut ReCtx, caps: &mut Caps, k: ReCont| -> bool {
         if !can_more { return false; }
         let saved = caps.clone();
+        // JS clears captures inside a quantified atom before each
+        // iteration ((?:(a)|(b))+\1 does not see stale group 1).
+        let mut inner_groups = Vec::new();
+        re_collect_groups(inner, &mut inner_groups);
+        for idx in inner_groups {
+            if idx < caps.len() { caps[idx] = None; }
+        }
         let ok = re_run(inner, ctx, pos, caps, &mut |ctx, next, caps| {
             if next == pos {
                 // Empty iteration: counts toward min, then stops
@@ -2584,9 +2612,11 @@ fn exec_result(m: &RegexMatch, text: &str, flags: &str) -> Value {
                 Value::Num(char_index(text, a)),
                 Value::Num(char_index(text, b))]))
             .unwrap_or(Value::Undefined);
-        let mut indices: Vec<(String, Value)> = m.spans.iter().enumerate()
-            .map(|(i, s)| (i.to_string(), span_value(s))).collect();
+        let items: Vec<Value> = m.spans.iter().map(span_value).collect();
+        let mut indices: Vec<(String, Value)> = items.iter().enumerate()
+            .map(|(i, v)| (i.to_string(), v.clone())).collect();
         indices.push(("length".into(), Value::Num(m.spans.len() as f64)));
+        indices.push(("__tagged".into(), Value::array(items)));
         indices.push(("groups".into(), if m.named_spans.is_empty() {
             Value::Undefined
         } else {
@@ -2915,6 +2945,9 @@ pub fn json_stringify(v: &Value) -> String {
             other => json_stringify(other),
         }).collect::<Vec<_>>().join(",")),
         Value::Object(o) => {
+            if let Value::Array(a) = v.get("__tagged") {
+                return json_stringify(&Value::Array(a));
+            }
             let parts: Vec<String> = o.lock().unwrap().clone().iter()
                 .filter(|(k, v)| !k.starts_with("__")
                     && !matches!(v, Value::Undefined | Value::Func(_) | Value::FuncMut(_)))
@@ -3100,6 +3133,19 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("Array", "of") => f(|a| Value::array(a.to_vec())),
         ("String", "fromCharCode") => f(|a| Value::Str(a.iter()
             .filter_map(|v| char::from_u32(v.to_num() as u32)).collect())),
+        ("String", "raw") => f(|a| {
+            let strings = arg(a, 0);
+            let raw = strings.get("raw");
+            let parts = if matches!(raw, Value::Undefined) {
+                strings.iter_values()
+            } else { raw.iter_values() };
+            let mut out = String::new();
+            for (i, part) in parts.iter().enumerate() {
+                out.push_str(&part.to_string_js());
+                if i + 1 < a.len() { out.push_str(&a[i + 1].to_string_js()); }
+            }
+            Value::Str(out)
+        }),
         ("Number", "isInteger") => f(|a| { let n = arg(a, 0).to_num();
             Value::Bool(n.is_finite() && n.fract() == 0.0) }),
         ("Number", "isNaN") => f(|a| Value::Bool(arg(a, 0).to_num().is_nan())),
