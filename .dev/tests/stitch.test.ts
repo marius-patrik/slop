@@ -396,3 +396,379 @@ describe("manifest + IR integration", () => {
       .toContain("stick to one instance");
   });
 });
+
+// ---------------------------------------------------------------- runner
+// Live end-to-end: plan -> write glue/manifest/handlers -> spawn
+// callees, health-check, env-wire -> call through generated client
+// glue -> teardown. Real TS<->Python processes, no mocks.
+import { afterAll, setDefaultTimeout } from "bun:test";
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  StitchRunError, deployStitch, runStitch, startStitch, stitchHandlerFile,
+  writeStitchDeployment,
+} from "../../packages/kernel/src/stitch";
+
+// CLI spawns import every preset; live runs spawn python/bun children.
+setDefaultTimeout(60_000);
+
+const tmpRoots: string[] = [];
+function tmp(): string {
+  // Scratch in ~/workspace/tmp-work per repo convention; fall back to
+  // the OS tmp dir when that tree is unavailable (CI, quota).
+  for (const base of [join(homedir(), "workspace", "tmp-work"), tmpdir()]) {
+    try {
+      const dir = mkdtempSync(join(base, "slop-stitch-run-"));
+      tmpRoots.push(dir);
+      return dir;
+    } catch { /* try next base */ }
+  }
+  throw new Error("no writable scratch dir");
+}
+afterAll(() => {
+  for (const d of tmpRoots) rmSync(d, { recursive: true, force: true });
+});
+
+const pidAlive = (pid: number) => {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+
+async function expectRunError(p: Promise<unknown>, code: string) {
+  try {
+    await p;
+  } catch (e) {
+    expect(e).toBeInstanceOf(StitchRunError);
+    expect((e as StitchRunError).code).toBe(code);
+    return e as StitchRunError;
+  }
+  throw new Error(`expected StitchRunError ${code}, but the run succeeded`);
+}
+
+const liveApp = (prefer: "sidecar-process" | "service-http"): StitchApp => ({
+  name: "live",
+  modules: [
+    web,
+    {
+      ...ml,
+      handlers: "def predict(xs):\n    return sum(xs) * 2\n",
+    },
+  ],
+  edges: [{ from: "web", to: "ml", constraints: { prefer } }],
+});
+
+describe("runner: wired glue", () => {
+  test("handlers wire real dispatch into server glue, no TODO", () => {
+    const plan = tryPlanStitch(liveApp("sidecar-process"));
+    const server = plan.glue.find((g) => g.path.endsWith(".server.py"))!;
+    expect(server.code).toContain("import ml_handlers as _handlers");
+    expect(server.code).toContain('_handlers.predict(args["xs"])');
+    expect(server.code).not.toContain("TODO");
+    expect(server.code).toContain("__health");
+    expect(stitchHandlerFile({ id: "ml", lang: "python" }))
+      .toBe("handlers/ml_handlers.py");
+    // Without wiring the stub stays a stub (planner honesty).
+    const stub = tryPlanStitch(app()).glue
+      .find((g) => g.path.endsWith(".server.py"))!;
+    expect(stub.code).toContain("TODO");
+  });
+
+  test("writeStitchDeployment writes artifacts without spawning", () => {
+    const out = join(tmp(), "out");
+    const { plan, written } = writeStitchDeployment(
+      liveApp("service-http"), { outDir: out });
+    expect(plan.refused).toBe(false);
+    for (const rel of ["manifest.json", "report.json", "run.json",
+      "glue/web__ml.client.ts", "glue/web__ml.server.py",
+      "handlers/ml_handlers.py"])
+      expect(written).toContain(rel);
+    expect(JSON.parse(readFileSync(join(out, "manifest.json"), "utf8")).app)
+      .toBe("live");
+    expect(readFileSync(join(out, "handlers/ml_handlers.py"), "utf8"))
+      .toContain("def predict");
+  });
+});
+
+describe("runner: live cross-language calls", () => {
+  test("TS host -> Python sidecar via generated glue returns 12, torn down", async () => {
+    const out = join(tmp(), "out");
+    const result = await runStitch(liveApp("sidecar-process"), {
+      outDir: out,
+      calls: [{ module: "ml", fn: "predict", args: [[1, 2, 3]] }],
+    });
+    expect(result.calls).toEqual([{
+      call: "ml.predict", module: "ml", fn: "predict", ok: true, result: 12,
+    }]);
+    expect(JSON.parse(result.env.SLOP_ML_BIN!)[0]).toBe("python3");
+    expect(result.health).toEqual([expect.objectContaining({
+      module: "ml", seam: "sidecar-process", ok: true,
+    })]);
+    for (const rel of result.written)
+      expect(existsSync(join(out, rel)), rel).toBe(true);
+    expect(result.written).toContain("host/web.driver.ts");
+    const events = result.events.map((e) => e.event);
+    expect(events.indexOf("healthy")).toBeLessThan(events.indexOf("call"));
+    // Probe, host driver, and the serving sidecar are all reaped.
+    expect(result.processes.map((p) => p.role).sort())
+      .toEqual(["host-driver", "sidecar", "sidecar-probe"]);
+    for (const p of result.processes) expect(pidAlive(p.pid), p.role).toBe(false);
+  });
+
+  test("TS host -> Python HTTP service via generated glue, server reaped", async () => {
+    const out = join(tmp(), "out");
+    const result = await runStitch(liveApp("service-http"), {
+      outDir: out,
+      calls: [{ module: "ml", fn: "predict", args: { xs: [4, 5] } }],
+    });
+    expect(result.calls[0]!.result).toBe(18);
+    expect(result.env.SLOP_ML_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(result.endpoints["web->ml"]).toBe(result.env.SLOP_ML_URL);
+    const server = result.processes.find((p) => p.role === "server")!;
+    expect(pidAlive(server.pid)).toBe(false);
+    expect(result.events.map((e) => e.event)).toContain("teardown");
+  });
+
+  test("Python host -> TS callee over HTTP and sidecar (reverse direction)", async () => {
+    const reverse = (prefer: "sidecar-process" | "service-http"): StitchApp => ({
+      name: "reverse",
+      modules: [
+        { id: "cli", lang: "python",
+          exports: [{ name: "main", params: [], ret: T.void }] },
+        { id: "svc", lang: "typescript",
+          handlers: "export function greet(name: string): string {\n" +
+            "  return `hello ${name}`;\n}\n",
+          exports: [{ name: "greet",
+            params: [{ name: "name", type: T.string }], ret: T.string }] },
+      ],
+      edges: [{ from: "cli", to: "svc", constraints: { prefer } }],
+    });
+    for (const seam of ["service-http", "sidecar-process"] as const) {
+      const result = await runStitch(reverse(seam), {
+        outDir: join(tmp(), "out"),
+        calls: [{ module: "svc", fn: "greet", args: ["Ada"] }],
+      });
+      expect(result.calls[0]!.result).toBe("hello Ada");
+      for (const p of result.processes) expect(pidAlive(p.pid), p.role).toBe(false);
+    }
+  });
+
+  test("handlerModule file and entry file are copied into the deployment", async () => {
+    const src = tmp();
+    writeFileSync(join(src, "ml.py"), "def predict(xs):\n    return len(xs)\n");
+    for (const wiring of [{ handlerModule: "ml.py" }, { entry: "ml.py" }]) {
+      const out = join(tmp(), "out");
+      const result = await runStitch({
+        name: "file-wired",
+        modules: [web, { ...ml, ...wiring }],
+      }, {
+        outDir: out, baseDir: src,
+        calls: [{ module: "ml", fn: "predict", args: [[9, 9, 9, 9]] }],
+      });
+      expect(result.calls[0]!.result).toBe(4);
+      expect(readFileSync(join(out, "handlers/ml_handlers.py"), "utf8"))
+        .toContain("def predict");
+    }
+  });
+
+  test("explicit command callee speaking the sidecar protocol", async () => {
+    const src = tmp();
+    writeFileSync(join(src, "svc.py"), [
+      "import json, sys",
+      "for line in sys.stdin:",
+      "    msg = json.loads(line)",
+      "    if msg['fn'] == '__health':",
+      "        out = {'result': {'ok': True, 'module': 'ml', 'exports': ['predict']}}",
+      "    elif msg['fn'] == 'predict':",
+      "        out = {'result': sum(msg['args']['xs']) + 100}",
+      "    else:",
+      "        out = {'error': 'unknown fn'}",
+      "    sys.stdout.write(json.dumps(out) + '\\n'); sys.stdout.flush()",
+      "",
+    ].join("\n"));
+    const result = await runStitch({
+      name: "command-callee",
+      modules: [web, { ...ml, command: ["python3", join(src, "svc.py")] }],
+    }, {
+      outDir: join(tmp(), "out"),
+      calls: [{ module: "ml", fn: "predict", args: [[1, 2]] }],
+    });
+    expect(result.calls[0]!.result).toBe(103);
+  });
+
+  test("host command is the app: seam env wired, exit captured", async () => {
+    const src = tmp();
+    const out = join(tmp(), "out");
+    writeFileSync(join(src, "host.ts"),
+      `import { predict, __slopClose } from ${JSON.stringify(join(out, "glue/web__ml.client.ts"))};\n` +
+      `console.log("host-result", await predict([10, 20]));\nawait __slopClose();\n`);
+    const result = await runStitch({
+      name: "host-command",
+      modules: [
+        { ...web, command: ["bun", join(src, "host.ts")] },
+        { ...ml, handlers: "def predict(xs):\n    return sum(xs)\n" },
+      ],
+    }, { outDir: out, baseDir: src });
+    expect(result.hostExit).toBe(0);
+    expect(result.hostStdout).toContain("host-result 30");
+    for (const p of result.processes) expect(pidAlive(p.pid), p.role).toBe(false);
+  });
+
+  test("deploy handle serves HTTP until stop(), then reaps", async () => {
+    const out = join(tmp(), "out");
+    const handle = await deployStitch(liveApp("service-http"), { outDir: out });
+    const base = handle.result.endpoints["web->ml"]!;
+    const health = await (await fetch(`${base}/__slop/ml/__health`)).json();
+    expect(health.result).toEqual({ ok: true, module: "ml", exports: ["predict"] });
+    const res = await fetch(`${base}/__slop/ml/predict`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ xs: [7, 8] }),
+    });
+    expect((await res.json()).result).toBe(30);
+    const runJson = JSON.parse(readFileSync(join(out, "run.json"), "utf8"));
+    expect(runJson.mode).toBe("deploy");
+    expect(runJson.env.SLOP_ML_URL).toBe(base);
+    const server = handle.result.processes.find((p) => p.role === "server")!;
+    const stopped = await handle.stop();
+    expect(pidAlive(server.pid)).toBe(false);
+    expect(stopped.events.map((e) => e.event)).toContain("teardown");
+    await handle.stop(); // idempotent
+  });
+});
+
+describe("runner: named failures, nothing silent", () => {
+  test("refused plan: named error, artifacts as evidence, nothing spawned", async () => {
+    const out = join(tmp(), "out");
+    const err = await expectRunError(runStitch(app({
+      edges: [{ from: "web", to: "ml",
+        constraints: { maxLatencyUs: 1, sharedMemory: true } }],
+    }), { outDir: out }), "stitch-runner/refused-plan");
+    expect(err.report!.entries.some((e) => e.tier === "T2")).toBe(true);
+    expect(err.result!.processes).toEqual([]);
+    expect(existsSync(join(out, "manifest.json"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(out, "manifest.json"), "utf8")).refused)
+      .toBe(true);
+  });
+
+  test("no handler wiring refuses instead of running the TODO stub", async () => {
+    const err = await expectRunError(
+      runStitch({ name: "stub", modules: [web, ml] },
+        { outDir: join(tmp(), "out") }),
+      "stitch-runner/no-handler-wiring");
+    expect(err.message).toContain("TODO stub");
+    expect(err.result!.processes).toEqual([]);
+  });
+
+  test("missing handler export fails health by name", async () => {
+    const bad: StitchApp = {
+      name: "missing",
+      modules: [web, { ...ml, handlers: "def other(xs):\n    return 0\n" }],
+    };
+    const err = await expectRunError(
+      runStitch(bad, { outDir: join(tmp(), "out") }),
+      "stitch-runner/callee-exit");
+    expect(err.message).toContain("missing export(s): predict");
+  });
+
+  test("handler exception surfaces as call-failed with its message", async () => {
+    const boom: StitchApp = {
+      name: "boom",
+      modules: [web, { ...ml,
+        handlers: "def predict(xs):\n    raise ValueError('boom-42')\n" }],
+      edges: [{ from: "web", to: "ml", constraints: { prefer: "service-http" } }],
+    };
+    const err = await expectRunError(runStitch(boom, {
+      outDir: join(tmp(), "out"),
+      calls: [{ module: "ml", fn: "predict", args: [[1]] }],
+    }), "stitch-runner/call-failed");
+    expect(err.message).toContain("boom-42");
+    for (const p of err.result!.processes) expect(pidAlive(p.pid), p.role).toBe(false);
+  });
+
+  test("unknown call / bad args / non-empty out / FFI seam refuse by name", async () => {
+    await expectRunError(runStitch(liveApp("sidecar-process"), {
+      outDir: join(tmp(), "out"),
+      calls: [{ module: "ml", fn: "nope", args: [] }],
+    }), "stitch-runner/unknown-call");
+    await expectRunError(runStitch(liveApp("sidecar-process"), {
+      outDir: join(tmp(), "out"),
+      calls: [{ module: "ml", fn: "predict", args: { ys: [1] } }],
+    }), "stitch-runner/invalid-call-args");
+    const occupied = tmp();
+    writeFileSync(join(occupied, "keep.txt"), "keep");
+    await expectRunError(runStitch(liveApp("sidecar-process"),
+      { outDir: occupied }), "stitch-runner/out-not-empty");
+    expect(readFileSync(join(occupied, "keep.txt"), "utf8")).toBe("keep");
+    // Default TS -> Rust plan picks FFI; the runner refuses it by name.
+    const err = await expectRunError(runStitch(
+      { name: "ffi", modules: [web, core] }, { outDir: join(tmp(), "out") }),
+      "stitch-runner/unsupported-seam");
+    expect(err.message).toContain("in-process-ffi");
+  });
+});
+
+describe("runner: CLI run/deploy modes", () => {
+  const CLI = join(import.meta.dir, "..", "..", "packages", "kernel", "src", "cli.ts");
+  const cli = (args: string[]) => {
+    const p = Bun.spawnSync(["bun", CLI, ...args]);
+    return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
+  };
+  const appJson = (dir: string, value: unknown) => {
+    const path = join(dir, "app.json");
+    writeFileSync(path, JSON.stringify(value));
+    return path;
+  };
+  const liveJson = {
+    name: "demo",
+    modules: [
+      { id: "web", lang: "typescript",
+        exports: [{ name: "page", params: [], ret: { kind: "string" } }] },
+      { id: "ml", lang: "python",
+        handlers: "def predict(xs):\n    return sum(xs) * 2\n",
+        exports: [{ name: "predict",
+          params: [{ name: "xs", type: { kind: "array", of: { kind: "float" } } }],
+          ret: { kind: "float" } }] },
+    ],
+  };
+
+  test("stitch run --call --json returns the live result", () => {
+    const dir = tmp();
+    const out = join(dir, "out");
+    const r = cli(["stitch", "run", appJson(dir, liveJson), "--out", out,
+      "--call", "ml.predict=[[1,2,3]]", "--json"]);
+    expect(r.code).toBe(0);
+    const result = JSON.parse(r.out);
+    expect(result.calls[0].result).toBe(12);
+    expect(existsSync(join(out, "manifest.json"))).toBe(true);
+    expect(existsSync(join(out, "handlers/ml_handlers.py"))).toBe(true);
+  });
+
+  test("stitch deploy --timeout-ms serves then tears down; plan --out writes", () => {
+    const dir = tmp();
+    const file = appJson(dir, liveJson);
+    const deploy = cli(["stitch", "deploy", file, "--out", join(dir, "dep"),
+      "--timeout-ms", "300"]);
+    expect(deploy.code).toBe(0);
+    expect(deploy.out).toContain("deployed");
+    expect(deploy.out).toContain("SLOP_ML_BIN=");
+    expect(deploy.out).toContain("stopped");
+    const plan = cli(["stitch", file, "--out", join(dir, "planned")]);
+    expect(plan.code).toBe(0);
+    expect(existsSync(join(dir, "planned", "manifest.json"))).toBe(true);
+    expect(existsSync(join(dir, "planned", "glue", "web__ml.server.py"))).toBe(true);
+  });
+
+  test("stitch run on a refused plan exits 2 with the named code", () => {
+    const dir = tmp();
+    const refused = {
+      ...liveJson,
+      edges: [{ from: "web", to: "ml",
+        constraints: { maxLatencyUs: 1, sharedMemory: true } }],
+    };
+    const r = cli(["stitch", "run", appJson(dir, refused),
+      "--out", join(dir, "out")]);
+    expect(r.code).toBe(2);
+    expect(r.err).toContain("stitch-runner/refused-plan");
+  });
+});

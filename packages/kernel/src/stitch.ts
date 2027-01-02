@@ -19,8 +19,20 @@
 // hard constraint (latency, shared memory, non-serializable types,
 // platform, isolation) is never silently downgraded: if no seam fits
 // an edge, planning refuses with a LossReport naming every blocker.
-// Glue is a stub: transport + typed signatures are generated, the
-// callee's own handler bodies are TODOs the owner fills in.
+// Glue transport + typed signatures are generated. Without handler
+// wiring the callee's handler bodies are TODO stubs; with wiring
+// (`handlers` inline source, `handlerModule` file, or an explicit
+// `command` speaking the seam protocol) the generated server imports
+// and dispatches to the real handlers, and the runner at the bottom
+// of this file (runStitch / startStitch) writes glue+manifest to an
+// out dir and actually runs the app: callees first, health-checked,
+// env-wired, torn down in reverse order, every failure named.
+import { spawn, type ChildProcess } from "node:child_process";
+import {
+  existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type {ViewModule as Module, ViewType as Type} from "./ir";
 import { Losses, Refusal, type LossEntry, type LossReport, type Tier } from "./loss";
 import { getPreset, semanticsDelta } from "./preset";
@@ -210,8 +222,36 @@ export type StitchModule = {
   exports?: StitchExport[];
   /** IR module whose exported functions become the boundary surface. */
   module?: Module;
-  /** Source entry / command hint, carried into the manifest verbatim. */
+  /** Source entry / command hint, carried into the manifest verbatim.
+   *  Runner: if it names an existing file and no other wiring is set,
+   *  it is treated as `handlerModule`. */
   entry?: string;
+  /** Inline handler source in this module's language, defining one
+   *  function per export (Python `def predict(xs): ...`, TS
+   *  `export function predict(xs) {...}`). The runner writes it to
+   *  `handlers/<id>_handlers.<ext>` in the out dir and the generated
+   *  server glue imports + dispatches to it — real wiring, no TODO. */
+  handlers?: string;
+  /** Path to a file defining one function per export, same contract
+   *  as `handlers`. Relative paths resolve against the runner's
+   *  baseDir (CLI: the app.json directory). The file is copied into
+   *  the out dir so the deployment is self-contained (single file:
+   *  sibling imports are not copied — a named runner limit). */
+  handlerModule?: string;
+  /** Explicit argv that starts this module. As a callee it must speak
+   *  the seam protocol (sidecar: JSON-lines incl. `__health`; http:
+   *  POST /__slop/<id>/<fn> + GET /__slop/<id>/__health, PORT env).
+   *  As the host it is the app process: spawned after callees are
+   *  healthy, with every seam env var wired. Overrides generated
+   *  server glue. Relative argv[0]/paths are the caller's problem;
+   *  cwd is the runner baseDir. */
+  command?: string[];
+  /** Extra environment for this module's process (merged over the
+   *  inherited env, under the seam env vars the runner wires). */
+  env?: Record<string, string>;
+  /** HTTP health path override for a `command` callee that does not
+   *  implement /__slop/<id>/__health. Any 2xx counts as healthy. */
+  healthPath?: string;
   /** Platforms this module can run on; default: any. */
   platforms?: Platform[];
   /** Holds in-memory state across calls (sessions, caches, models). */
@@ -697,23 +737,38 @@ function tsClient(from: StitchModule, to: StitchModule, seam: SeamKind, used: St
       `  const res = await fetch(base + "/__slop/${to.id}/" + fn, {\n` +
       `    method: "POST", headers: { "content-type": "application/json" },\n` +
       `    body: JSON.stringify(args),\n  });\n` +
-      `  if (!res.ok) throw new Error("${to.id}." + fn + " failed: " + res.status);\n` +
-      `  return (await res.json()).result as T;\n}\n` +
+      `  const msg = await res.json().catch(() => ({}));\n` +
+      `  if (!res.ok || msg.error) throw new Error("${to.id}." + fn + " failed: " + (msg.error ?? res.status));\n` +
+      `  return msg.result as T;\n}\n` +
       used.map((e) => `${sig(e)} {\n  return call("${e.name}", ${args(e)});\n}`).join("\n") + "\n";
   if (seam === "sidecar-process")
     return head +
       `// JSON-lines sidecar: one {"fn","args"} line in, one {"result"|"error"} line out.\n` +
+      `// $${env} is a plain command or a JSON argv array (the runner sets the latter).\n` +
       `declare const Bun: any;\n` +
-      `const proc = Bun.spawn([process.env.${env} ?? "${to.id}"], { stdin: "pipe", stdout: "pipe" });\n` +
-      `const reader = proc.stdout.getReader();\nlet buf = "";\n` +
-      `async function call<T>(fn: string, args: unknown): Promise<T> {\n` +
-      `  proc.stdin.write(JSON.stringify({ fn, args }) + "\\n");\n` +
-      `  while (!buf.includes("\\n")) {\n    const { value, done } = await reader.read();\n` +
-      `    if (done) throw new Error("${to.id} sidecar exited");\n` +
-      `    buf += new TextDecoder().decode(value);\n  }\n` +
-      `  const line = buf.slice(0, buf.indexOf("\\n")); buf = buf.slice(buf.indexOf("\\n") + 1);\n` +
-      `  const msg = JSON.parse(line);\n  if (msg.error) throw new Error("${to.id}." + fn + ": " + msg.error);\n` +
-      `  return msg.result as T;\n}\n` +
+      `const _cmdRaw = process.env.${env} ?? "${to.id}";\n` +
+      `const _cmd: string[] = _cmdRaw.trimStart().startsWith("[") ? JSON.parse(_cmdRaw) : [_cmdRaw];\n` +
+      `const proc = Bun.spawn(_cmd, { stdin: "pipe", stdout: "pipe", stderr: "inherit" });\n` +
+      `export const __slopSidecarPid: number = proc.pid;\n` +
+      `/** Teardown: close the protocol pipe (sidecar sees EOF) and reap it. */\n` +
+      `export async function __slopClose(): Promise<void> {\n` +
+      `  try { proc.stdin.end(); } catch {}\n` +
+      `  const done = proc.exited.catch(() => undefined);\n` +
+      `  const grace = new Promise((r) => setTimeout(r, 250)); // Bun stdin.end() may not deliver EOF; SIGTERM follows\n` +
+      `  if (await Promise.race([done.then(() => true), grace.then(() => false)])) return;\n` +
+      `  try { proc.kill("SIGTERM"); } catch {}\n  await Promise.race([done, new Promise((r) => setTimeout(r, 1000))]);\n` +
+      `  try { proc.kill("SIGKILL"); } catch {}\n}\n` +
+      `const reader = proc.stdout.getReader();\nlet buf = "";\nlet queue: Promise<unknown> = Promise.resolve();\n` +
+      `function call<T>(fn: string, args: unknown): Promise<T> {\n` +
+      `  const run = async (): Promise<T> => {\n` +
+      `    proc.stdin.write(JSON.stringify({ fn, args }) + "\\n");\n` +
+      `    while (!buf.includes("\\n")) {\n      const { value, done } = await reader.read();\n` +
+      `      if (done) throw new Error("${to.id} sidecar exited");\n` +
+      `      buf += new TextDecoder().decode(value);\n    }\n` +
+      `    const line = buf.slice(0, buf.indexOf("\\n")); buf = buf.slice(buf.indexOf("\\n") + 1);\n` +
+      `    const msg = JSON.parse(line);\n    if (msg.error) throw new Error("${to.id}." + fn + ": " + msg.error);\n` +
+      `    return msg.result as T;\n  };\n` +
+      `  const p = queue.then(run, run);\n  queue = p.catch(() => undefined);\n  return p;\n}\n` +
       used.map((e) => `${sig(e)} {\n  return call("${e.name}", ${args(e)});\n}`).join("\n") + "\n";
   if (seam === "wasm")
     return head +
@@ -743,24 +798,38 @@ function pyClient(from: StitchModule, to: StitchModule, seam: SeamKind, used: St
   const args = (e: StitchExport) => `{${e.params.map((p) => `"${p.name}": ${p.name}`).join(", ")}}`;
   if (seam === "service-http" || seam === "container")
     return head +
-      `import json, os, urllib.request\n\n` +
+      `import json, os, urllib.error, urllib.request\n\n` +
       `_BASE = os.environ.get("${env}", "http://127.0.0.1:0")  # set ${env} to the ${to.id} endpoint\n\n` +
       `def _call(fn: str, args: dict) -> Any:\n` +
       `    req = urllib.request.Request(\n        f"{_BASE}/__slop/${to.id}/{fn}",\n` +
       `        data=json.dumps(args).encode(), headers={"content-type": "application/json"})\n` +
-      `    with urllib.request.urlopen(req) as res:\n        return json.load(res)["result"]\n\n` +
+      `    try:\n        with urllib.request.urlopen(req) as res:\n            msg = json.load(res)\n` +
+      `    except urllib.error.HTTPError as e:\n` +
+      `        try:\n            msg = json.loads(e.read() or b"{}")\n        except Exception:\n            msg = {}\n` +
+      `        raise RuntimeError(f"${to.id}.{fn} failed: {msg.get('error', e.code)}") from None\n` +
+      `    if "error" in msg:\n        raise RuntimeError(f"${to.id}.{fn}: {msg['error']}")\n` +
+      `    return msg["result"]\n\n` +
       used.map((e) => `${sig(e)}\n    return _call("${e.name}", ${args(e)})`).join("\n\n") + "\n";
   if (seam === "sidecar-process")
     return head +
-      `import json, os, subprocess\n\n` +
+      `import json, os, subprocess, threading\n\n` +
       `# JSON-lines sidecar: one {"fn","args"} line in, one {"result"|"error"} line out.\n` +
-      `_proc = subprocess.Popen([os.environ.get("${env}", "${to.id}")],\n` +
-      `                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n\n` +
-      `def _call(fn: str, args: dict) -> Any:\n` +
-      `    _proc.stdin.write(json.dumps({"fn": fn, "args": args}) + "\\n")\n    _proc.stdin.flush()\n` +
-      `    msg = json.loads(_proc.stdout.readline())\n` +
-      `    if "error" in msg:\n        raise RuntimeError(f"${to.id}.{fn}: {msg['error']}")\n` +
-      `    return msg["result"]\n\n` +
+      `# $${env} is a plain command or a JSON argv array (the runner sets the latter).\n` +
+      `_raw = os.environ.get("${env}", "${to.id}")\n` +
+      `_cmd = json.loads(_raw) if _raw.lstrip().startswith("[") else [_raw]\n` +
+      `_proc = subprocess.Popen(_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n` +
+      `__slop_sidecar_pid = _proc.pid\n_lock = threading.Lock()\n\n` +
+      `def __slop_close() -> None:\n    """Teardown: close the protocol pipe (sidecar sees EOF) and reap it."""\n` +
+      `    try:\n        _proc.stdin.close()\n    except Exception:\n        pass\n` +
+      `    try:\n        _proc.wait(timeout=2)\n    except Exception:\n        _proc.terminate()\n` +
+      `        try:\n            _proc.wait(timeout=1)\n        except Exception:\n            _proc.kill()\n\n` +
+      `def _call(fn: str, args: dict) -> Any:\n    with _lock:\n` +
+      `        _proc.stdin.write(json.dumps({"fn": fn, "args": args}) + "\\n")\n        _proc.stdin.flush()\n` +
+      `        line = _proc.stdout.readline()\n` +
+      `        if not line:\n            raise RuntimeError("${to.id} sidecar exited")\n` +
+      `        msg = json.loads(line)\n` +
+      `        if "error" in msg:\n            raise RuntimeError(f"${to.id}.{fn}: {msg['error']}")\n` +
+      `        return msg["result"]\n\n` +
       used.map((e) => `${sig(e)}\n    return _call("${e.name}", ${args(e)})`).join("\n\n") + "\n";
   if (seam === "wasm")
     return head +
@@ -833,60 +902,124 @@ function rustClient(from: StitchModule, to: StitchModule, seam: SeamKind, used: 
     used.map((e) => `${sig(e)} {\n    let _ = (${e.params.map((p) => p.name).join(", ")});\n    let raw = unsafe { ${e.name}(${e.params.map(() => `CString::new("{}").unwrap().as_ptr()`).join(", ")}) };\n    let _json = unsafe { CStr::from_ptr(raw) }.to_str().map_err(|e| e.to_string())?;\n    todo!("slop stitch stub: serialize args / deserialize ${typeLabel(e.ret)} for ${e.name}")\n}`).join("\n\n") + "\n";
 }
 
+/** File (relative to the out dir) the runner writes a module's handler
+ *  source to; generated server glue imports it from `../handlers/`. */
+export function stitchHandlerFile(m: StitchModule): string {
+  const base = m.id.replace(/[^A-Za-z0-9_]+/g, "_") + "_handlers";
+  return `handlers/${base}.${extFor(normalizeLang(m.lang))}`;
+}
+
 function serverStub(to: StitchModule, seam: SeamKind, used: StitchExport[]): string {
   const lang = normalizeLang(to.lang);
+  const wired = (lang === "typescript" || lang === "javascript" || lang === "python") &&
+    !!(to.handlers || to.handlerModule);
+  const handlerBase = to.id.replace(/[^A-Za-z0-9_]+/g, "_") + "_handlers";
+  const exportsJson = JSON.stringify(used.map((e) => e.name));
   const head = (c: string) =>
-    `${c} slop stitch glue (generated stub): ${to.id} (${to.lang}${to.framework ? `/${to.framework}` : ""}) serving via ${seam}.\n` +
-    `${c} Handler bodies are TODOs: wire each export to the real ${to.id} code.\n`;
+    `${c} slop stitch glue (generated${wired ? ", handlers wired" : " stub"}): ${to.id} (${to.lang}${to.framework ? `/${to.framework}` : ""}) serving via ${seam}.\n` +
+    (wired
+      ? `${c} Dispatches to the handlers in ../handlers/${handlerBase}.${extFor(lang)} — real dispatch, no stub bodies.\n`
+      : `${c} Handler bodies are TODOs: wire each export to the real ${to.id} code ` +
+        `(or declare handlers/handlerModule/command and let the runner wire it).\n`);
   if (lang === "typescript" || lang === "javascript") {
-    if (seam === "service-http" || seam === "container")
-      return head("//") +
+    const record = wired
+      ? `import { ${used.map((e) => `${e.name} as _${e.name}`).join(", ")} } from "../handlers/${handlerBase}.ts";\n` +
         `const handlers: Record<string, (args: any) => unknown> = {\n` +
+        used.map((e) => `  ${e.name}: (args) => _${e.name}(${e.params.map((p) => `args.${p.name}`).join(", ")}),`).join("\n") +
+        `\n};\n`
+      : `const handlers: Record<string, (args: any) => unknown> = {\n` +
         used.map((e) => `  ${e.name}: (args) => { throw new Error("TODO: ${to.id}.${e.name}(${e.params.map((p) => `args.${p.name}`).join(", ")}) -> ${typeLabel(e.ret)}"); },`).join("\n") +
-        `\n};\n// Bun.serve; Node: same handler shape behind node:http.\n` +
-        `declare const Bun: any;\nBun.serve({\n  port: Number(process.env.PORT ?? 0),\n` +
-        `  async fetch(req: Request) {\n    const m = new URL(req.url).pathname.match(/^\\/__slop\\/${to.id}\\/(\\w+)$/);\n` +
-        `    if (!m || req.method !== "POST") return new Response("not found", { status: 404 });\n` +
-        `    const handler = handlers[m[1]!];\n    if (!handler) return new Response("unknown fn", { status: 404 });\n` +
-        `    try { return Response.json({ result: await handler(await req.json()) }); }\n` +
-        `    catch (e) { return Response.json({ error: String(e) }, { status: 500 }); }\n  },\n});\n`;
+        `\n};\n`;
+    if (seam === "service-http" || seam === "container") {
+      const idRe = to.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return head("//") + record +
+        `// Bun.serve; Node: same handler shape behind node:http.\n` +
+        `declare const Bun: any;\nconst server = Bun.serve({\n` +
+        `  hostname: process.env.HOST ?? "127.0.0.1",\n  port: Number(process.env.PORT ?? 0),\n` +
+        `  async fetch(req: Request) {\n    const path = new URL(req.url).pathname;\n` +
+        `    if (req.method === "GET" && path === "/__slop/${to.id}/__health")\n` +
+        `      return Response.json({ result: { ok: true, module: "${to.id}", exports: ${exportsJson} } });\n` +
+        `    const m = path.match(/^\\/__slop\\/${idRe}\\/(\\w+)$/);\n` +
+        `    if (!m || req.method !== "POST") return Response.json({ error: "not found" }, { status: 404 });\n` +
+        `    const handler = handlers[m[1]!];\n` +
+        `    if (!handler) return Response.json({ error: "unknown fn " + m[1] + " for ${to.id}" }, { status: 404 });\n` +
+        `    try { return Response.json({ result: (await handler(await req.json())) ?? null }); }\n` +
+        `    catch (e) { return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 }); }\n  },\n});\n` +
+        `console.error("SLOP_READY " + JSON.stringify({ module: "${to.id}", port: server.port }));\n`;
+    }
     if (seam === "sidecar-process")
+      return head("//") + record +
+        `// JSON-lines on stdin/stdout. stdout is the protocol: log to stderr only.\n` +
+        `let buf = "";\nlet chain: Promise<void> = Promise.resolve();\n` +
+        `const write = (msg: unknown) => process.stdout.write(JSON.stringify(msg) + "\\n");\n` +
+        `process.stdin.on("data", (chunk) => {\n  buf += chunk;\n  let i;\n` +
+        `  while ((i = buf.indexOf("\\n")) >= 0) {\n    const line = buf.slice(0, i); buf = buf.slice(i + 1);\n` +
+        `    if (!line.trim()) continue;\n    chain = chain.then(async () => {\n      try {\n` +
+        `        const { fn, args } = JSON.parse(line);\n` +
+        `        if (fn === "__health") return write({ result: { ok: true, module: "${to.id}", exports: ${exportsJson} } });\n` +
+        `        const handler = handlers[fn];\n` +
+        `        if (!handler) throw new Error("unknown fn " + fn + " for ${to.id}");\n` +
+        `        write({ result: (await handler(args ?? {})) ?? null });\n` +
+        `      } catch (e) { write({ error: e instanceof Error ? e.message : String(e) }); }\n    });\n  }\n});\n` +
+        `process.stdin.on("end", async () => { await chain; process.exit(0); });\n`;
+    if (wired)
       return head("//") +
-        `const handlers: Record<string, (args: any) => unknown> = {\n` +
-        used.map((e) => `  ${e.name}: (args) => { throw new Error("TODO: ${to.id}.${e.name} -> ${typeLabel(e.ret)}"); },`).join("\n") +
-        `\n};\n// JSON-lines on stdin/stdout. stdout is the protocol: log to stderr only.\n` +
-        `let buf = "";\nprocess.stdin.on("data", async (chunk) => {\n  buf += chunk;\n` +
-        `  let i;\n  while ((i = buf.indexOf("\\n")) >= 0) {\n    const line = buf.slice(0, i); buf = buf.slice(i + 1);\n` +
-        `    const { fn, args } = JSON.parse(line);\n` +
-        `    try { process.stdout.write(JSON.stringify({ result: await handlers[fn]!(args) }) + "\\n"); }\n` +
-        `    catch (e) { process.stdout.write(JSON.stringify({ error: String(e) }) + "\\n"); }\n  }\n});\n`;
+        `export { ${used.map((e) => e.name).join(", ")} } from "../handlers/${handlerBase}.ts";\n`;
     return head("//") +
       used.map((e) => `export function ${e.name}(${e.params.map((p) => `${p.name}: ${boundaryTypeName(p.type, "typescript")}`).join(", ")}): ${boundaryTypeName(e.ret, "typescript")} {\n  throw new Error("TODO: ${to.id}.${e.name}");\n}`).join("\n") + "\n";
   }
   if (lang === "python") {
-    const handlers = `HANDLERS = {\n` +
-      used.map((e) => `    "${e.name}": lambda args: (_ for _ in ()).throw(NotImplementedError("TODO: ${to.id}.${e.name} -> ${typeLabel(e.ret)}")),`).join("\n") +
-      `\n}\n`;
+    const health = `{"ok": True, "module": ${JSON.stringify(to.id)}, "exports": ${exportsJson}}`;
+    const handlers = wired
+      ? `import os, sys\n` +
+        `sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "handlers"))\n` +
+        `import ${handlerBase} as _handlers\n\n` +
+        `_missing = [n for n in ${exportsJson} if not callable(getattr(_handlers, n, None))]\n` +
+        `if _missing:\n    print("slop stitch: ${to.id} handler module missing export(s): " + ", ".join(_missing), file=sys.stderr, flush=True)\n    raise SystemExit(3)\n\n` +
+        `HANDLERS = {\n` +
+        used.map((e) => `    "${e.name}": lambda args: _handlers.${e.name}(${e.params.map((p) => `args[${JSON.stringify(p.name)}]`).join(", ")}),`).join("\n") +
+        `\n}\n`
+      : `HANDLERS = {\n` +
+        used.map((e) => `    "${e.name}": lambda args: (_ for _ in ()).throw(NotImplementedError("TODO: ${to.id}.${e.name} -> ${typeLabel(e.ret)}")),`).join("\n") +
+        `\n}\n`;
     if (seam === "service-http" || seam === "container")
-      return head("#") + `import json, os\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n\n` + handlers +
-        `\nclass Handler(BaseHTTPRequestHandler):\n    def do_POST(self):\n` +
+      return head("#") + `import json, os, sys\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n\n` + handlers +
+        `\nclass Handler(BaseHTTPRequestHandler):\n` +
+        `    def _send(self, status, obj):\n` +
+        `        body = json.dumps(obj).encode()\n        self.send_response(status)\n` +
+        `        self.send_header("content-type", "application/json")\n` +
+        `        self.send_header("content-length", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n` +
+        `    def do_GET(self):\n` +
+        `        if self.path == "/__slop/${to.id}/__health":\n            return self._send(200, {"result": ${health}})\n` +
+        `        return self._send(404, {"error": "not found"})\n` +
+        `    def do_POST(self):\n` +
         `        fn = self.path.rsplit("/", 1)[-1]\n` +
         `        if not self.path.startswith("/__slop/${to.id}/") or fn not in HANDLERS:\n` +
-        `            return self.send_error(404)\n` +
-        `        args = json.loads(self.rfile.read(int(self.headers["content-length"])))\n` +
-        `        try:\n            body = json.dumps({"result": HANDLERS[fn](args)}).encode()\n` +
+        `            return self._send(404, {"error": f"unknown fn {fn} for ${to.id}"})\n` +
+        `        try:\n            args = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")\n` +
+        `            result = HANDLERS[fn](args)\n` +
         `        except Exception as e:  # noqa: BLE001 - protocol error channel\n` +
-        `            body = json.dumps({"error": str(e)}).encode()\n` +
-        `        self.send_response(200)\n        self.send_header("content-type", "application/json")\n` +
-        `        self.send_header("content-length", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n\n` +
-        `if __name__ == "__main__":\n    HTTPServer(("127.0.0.1", int(os.environ.get("PORT", "0"))), Handler).serve_forever()\n`;
+        `            return self._send(500, {"error": str(e)})\n` +
+        `        return self._send(200, {"result": result})\n` +
+        `    def log_message(self, *args):\n        pass\n\n` +
+        `if __name__ == "__main__":\n` +
+        `    _server = HTTPServer((os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "0"))), Handler)\n` +
+        `    print("SLOP_READY " + json.dumps({"module": "${to.id}", "port": _server.server_address[1]}), file=sys.stderr, flush=True)\n` +
+        `    _server.serve_forever()\n`;
     if (seam === "sidecar-process")
       return head("#") + `import json, sys\n\n` + handlers +
         `\n# JSON-lines on stdin/stdout. stdout is the protocol: log to stderr only.\n` +
-        `for line in sys.stdin:\n    msg = json.loads(line)\n    try:\n` +
-        `        out = {"result": HANDLERS[msg["fn"]](msg["args"])}\n` +
+        `for line in sys.stdin:\n    if not line.strip():\n        continue\n    try:\n` +
+        `        msg = json.loads(line)\n        fn = msg.get("fn")\n` +
+        `        if fn == "__health":\n            out = {"result": ${health}}\n` +
+        `        elif fn not in HANDLERS:\n            out = {"error": f"unknown fn {fn} for ${to.id}"}\n` +
+        `        else:\n            out = {"result": HANDLERS[fn](msg.get("args") or {})}\n` +
         `    except Exception as e:  # noqa: BLE001 - protocol error channel\n` +
         `        out = {"error": str(e)}\n    sys.stdout.write(json.dumps(out) + "\\n")\n    sys.stdout.flush()\n`;
+    if (wired)
+      return head("#") +
+        `import os, sys\nsys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "handlers"))\n` +
+        `from ${handlerBase} import ${used.map((e) => e.name).join(", ")}  # noqa: F401\n`;
     return head("#") +
       used.map((e) => `def ${e.name}(${e.params.map((p) => `${p.name}: ${boundaryTypeName(p.type, "python")}`).join(", ")}) -> ${boundaryTypeName(e.ret, "python")}:\n    raise NotImplementedError("TODO: ${to.id}.${e.name}")`).join("\n\n") + "\n";
   }
@@ -1166,3 +1299,737 @@ export function manifestJson(plan: StitchPlan): string {
 }
 
 export type { LossEntry, LossReport, Tier };
+
+// ------------------------------------------------------------------ runner
+//
+// Executes a stitch plan end-to-end: plan -> write glue + manifest +
+// handler files to an out dir -> start callees in startupOrder
+// (callee-first), health-check each, wire seam env vars -> run the
+// host (its `command`, or generated-client-glue calls via a generated
+// host driver) -> tear down in reverse order. Every failure is a
+// StitchRunError with a named `code`; nothing falls back to a TODO
+// stub silently — a callee without handler wiring refuses to start.
+//
+// Supported live seams: sidecar-process and service-http (container
+// only via an explicit `command`, with no container isolation —
+// named in limits). in-process-ffi / wasm need a built artifact and
+// refuse by name. Generated server glue exists for TypeScript and
+// Python callees; other languages run via `command`. Host calls via
+// generated client glue exist for TypeScript and Python hosts; other
+// hosts run via `command`.
+
+export type StitchCall = {
+  module: string;
+  fn: string;
+  /** Positional args, an object keyed by param name, or a single
+   *  scalar for a one-param export. Values must be JSON values. */
+  args?: unknown[] | Record<string, unknown> | unknown;
+};
+
+export type StitchRunOptions = {
+  outDir: string;
+  /** Relative handlerModule/entry paths and command cwd resolve here.
+   *  Default: process.cwd() (CLI: the app.json directory). */
+  baseDir?: string;
+  /** Write into a non-empty outDir (default: refuse, named). */
+  force?: boolean;
+  allowLossy?: boolean;
+  healthTimeoutMs?: number;
+  /** Host command / host-call phase timeout. */
+  timeoutMs?: number;
+  python?: string;
+  bun?: string;
+  env?: Record<string, string>;
+  onEvent?: (event: StitchRunEvent) => void;
+};
+
+export type StitchRunEvent = {
+  event: string;
+  module?: string;
+  seam?: string;
+  detail?: string;
+  pid?: number;
+  atMs: number;
+};
+
+export type StitchCallResult = {
+  call: string;
+  module: string;
+  fn: string;
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+};
+
+export type StitchRunResult = {
+  schema: "slop.stitch.run/1";
+  app: string;
+  mode: "run" | "deploy";
+  outDir: string;
+  written: string[];
+  tier: Tier;
+  refused: boolean;
+  startupOrder: string[];
+  /** Seam env vars as wired (BIN = JSON argv, URL = base URL). */
+  env: Record<string, string>;
+  endpoints: Record<string, string>;
+  commands: Record<string, string[]>;
+  health: { module: string; seam: SeamKind; ok: boolean; detail: string }[];
+  calls: StitchCallResult[];
+  hostExit?: number | null;
+  hostStdout?: string;
+  hostStderr?: string;
+  processes: { module: string; role: string; pid: number }[];
+  events: StitchRunEvent[];
+  limits: string[];
+  report: LossReport;
+  manifest: StitchManifest;
+};
+
+export class StitchRunError extends Error {
+  constructor(
+    public code: string,
+    message: string,
+    public result?: StitchRunResult,
+    public report?: LossReport,
+  ) {
+    super(message);
+    this.name = "StitchRunError";
+  }
+}
+
+export type StitchRunHandle = {
+  result: StitchRunResult;
+  /** Resolves with the host command's exit code, or undefined when
+   *  the host has no command. */
+  waitHost: () => Promise<number | null | undefined>;
+  stop: () => Promise<StitchRunResult>;
+};
+
+type Proc = {
+  argv: string[];
+  child: ChildProcess;
+  stdout: string;
+  stderr: string;
+  exited: Promise<number | null>;
+  exitCode: number | null | undefined;
+  spawnError?: Error;
+  readyPort?: number;
+};
+
+const tail = (s: string, n = 2000) => (s.length > n ? "…" + s.slice(-n) : s);
+// unref: a losing Promise.race timer must not keep the host process alive.
+const sleep = (ms: number) => new Promise((r) => {
+  const t = setTimeout(r, ms);
+  (t as { unref?: () => void }).unref?.();
+});
+
+function spawnProc(argv: string[], cwd: string, env: Record<string, string>): Proc {
+  const child = spawn(argv[0]!, argv.slice(1), {
+    cwd, env, detached: process.platform !== "win32",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const proc: Proc = {
+    argv, child, stdout: "", stderr: "", exitCode: undefined,
+    exited: new Promise((resolveExit) => {
+      child.on("error", (e) => { proc.spawnError = e; proc.exitCode = null; resolveExit(null); });
+      child.on("close", (code) => { proc.exitCode = code; resolveExit(code); });
+    }),
+  };
+  const collect = (which: "stdout" | "stderr") => (chunk: Buffer) => {
+    const text = chunk.toString("utf8");
+    proc[which] = tail(proc[which] + text, 65_536);
+    for (const line of text.split("\n")) {
+      const m = line.match(/^SLOP_READY\s+(\{.*\})\s*$/);
+      if (m) {
+        try { proc.readyPort = JSON.parse(m[1]!).port; } catch { /* not ours */ }
+      }
+    }
+  };
+  child.stdout!.on("data", collect("stdout"));
+  child.stderr!.on("data", collect("stderr"));
+  return proc;
+}
+
+async function killProc(proc: Proc, graceMs = 2000): Promise<void> {
+  if (proc.exitCode !== undefined) return;
+  const signal = (sig: NodeJS.Signals) => {
+    try {
+      if (process.platform !== "win32" && proc.child.pid)
+        process.kill(-proc.child.pid, sig);
+      else proc.child.kill(sig);
+    } catch { try { proc.child.kill(sig); } catch { /* already gone */ } }
+  };
+  try { proc.child.stdin?.end(); } catch { /* pipe already closed */ }
+  signal("SIGTERM");
+  if (await Promise.race([proc.exited.then(() => true), sleep(graceMs).then(() => false)]))
+    return;
+  signal("SIGKILL");
+  await Promise.race([proc.exited, sleep(1000)]);
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const srv = createServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolvePort(port));
+    });
+  });
+}
+
+function createRunner(app: StitchApp, opts: StitchRunOptions, mode: "run" | "deploy") {
+  const baseDir = resolve(opts.baseDir ?? process.cwd());
+  const outDir = resolve(opts.outDir);
+  const healthTimeoutMs = opts.healthTimeoutMs ?? 10_000;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const python = opts.python ?? "python3";
+  const bun = opts.bun ?? "bun";
+  const t0 = Date.now();
+
+  // Normalize: an `entry` naming an existing file is handler wiring.
+  const modules = (app.modules ?? []).map((m) => {
+    if (!m.handlers && !m.handlerModule && !m.command && m.entry &&
+        existsSync(resolve(baseDir, m.entry)))
+      return { ...m, handlerModule: m.entry };
+    return m;
+  });
+  const normalized: StitchApp = { ...app, modules };
+  const byId = new Map(modules.map((m) => [m.id, m]));
+  const hostId = app.host ?? modules[0]?.id;
+  const plan = tryPlanStitch(normalized);
+
+  const events: StitchRunEvent[] = [];
+  const written: string[] = [];
+  const env: Record<string, string> = {};
+  const endpoints: Record<string, string> = {};
+  const commands: Record<string, string[]> = {};
+  const health: StitchRunResult["health"] = [];
+  const calls: StitchCallResult[] = [];
+  const processes: StitchRunResult["processes"] = [];
+  const limits: string[] = [
+    "live seams: sidecar-process + service-http (container only via explicit command, no container isolation); in-process-ffi/wasm refuse by name (built artifact required)",
+    "generated server glue: typescript/python callees; other languages need an explicit command speaking the seam protocol",
+    "sidecar health is probed on a throwaway instance (the serving instance is spawned by the generated client glue); handler import side effects run in both",
+    "handlerModule is copied as a single file into the out dir; sibling imports are not copied",
+    "host calls go through generated client glue for typescript/python hosts and only along host edges; values must be JSON values",
+  ];
+  const running: { module: string; seam: SeamKind; proc: Proc }[] = [];
+  let hostProc: Proc | undefined;
+  let stopped = false;
+
+  const result = (): StitchRunResult => ({
+    schema: "slop.stitch.run/1", app: app.name, mode, outDir, written,
+    tier: plan.tier, refused: plan.refused,
+    startupOrder: plan.manifest.startupOrder,
+    env, endpoints, commands, health, calls, processes, events, limits,
+    report: plan.report, manifest: plan.manifest,
+    ...(hostProc ? {
+      hostExit: hostProc.exitCode ?? null,
+      hostStdout: tail(hostProc.stdout), hostStderr: tail(hostProc.stderr),
+    } : {}),
+  });
+  const fail = (code: string, message: string): StitchRunError =>
+    new StitchRunError(code, message, result(), plan.report);
+  const emit = (event: string, extra: Partial<StitchRunEvent> = {}) => {
+    const e: StitchRunEvent = { event, atMs: Date.now() - t0, ...extra };
+    events.push(e);
+    try { opts.onEvent?.(e); } catch { /* observer errors never break the run */ }
+  };
+
+  const seamEnvFor = (moduleId: string): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const s of plan.seams)
+      if (s.from === moduleId && env[s.env] !== undefined) out[s.env] = env[s.env]!;
+    return out;
+  };
+  const processEnv = (m: StitchModule, extra: Record<string, string> = {}) => ({
+    ...process.env, ...(opts.env ?? {}), ...(m.env ?? {}),
+    ...seamEnvFor(m.id), ...extra,
+    SLOP_MODULE_ID: m.id, PYTHONUNBUFFERED: "1", PYTHONDONTWRITEBYTECODE: "1",
+  } as Record<string, string>);
+
+  function writeArtifacts(): void {
+    for (const m of modules) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(m.id) || m.id.includes(".."))
+        throw fail("stitch-runner/invalid-module-id",
+          `module id "${m.id}" is not a safe path segment ([A-Za-z0-9._-], no "..")`);
+      for (const e of moduleExports(m))
+        if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(e.name))
+          throw fail("stitch-runner/invalid-export-name",
+            `export "${e.name}" of module ${m.id} is not an identifier; generated glue cannot name it`);
+      if (m.handlerModule && !m.command && !existsSync(resolve(baseDir, m.handlerModule)))
+        throw fail("stitch-runner/missing-handler-file",
+          `module ${m.id}: handlerModule "${m.handlerModule}" not found under ${baseDir}`);
+    }
+    if (existsSync(outDir) && statSync(outDir).isDirectory() &&
+        readdirSync(outDir).length && !opts.force)
+      throw fail("stitch-runner/out-not-empty",
+        `out dir ${outDir} is not empty; pass force / --force to write into it`);
+    const write = (rel: string, code: string) => {
+      const path = join(outDir, rel);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, code);
+      if (!written.includes(rel)) written.push(rel);
+    };
+    write("manifest.json", manifestJson(plan));
+    write("report.json", JSON.stringify(plan.report, null, 2) + "\n");
+    for (const g of plan.glue) write(g.path, g.code);
+    for (const m of modules) {
+      if (m.command || (!m.handlers && !m.handlerModule)) continue;
+      const rel = stitchHandlerFile(m);
+      write(rel, m.handlers ??
+        readFileSync(resolve(baseDir, m.handlerModule!), "utf8"));
+    }
+    emit("write", { detail: `${written.length} files -> ${outDir}` });
+  }
+
+  function writeRunJson(extra: Record<string, unknown> = {}): void {
+    try {
+      mkdirSync(outDir, { recursive: true });
+      const { report: _r, manifest: _m, ...rest } = result();
+      if (!written.includes("run.json")) written.push("run.json");
+      writeFileSync(join(outDir, "run.json"),
+        JSON.stringify({ ...rest, ...extra }, null, 2) + "\n");
+    } catch { /* run.json is evidence, never the failure itself */ }
+  }
+
+  /** argv that starts a callee, or a named refusal. */
+  function calleeArgv(seam: PlannedSeam, to: StitchModule): string[] {
+    if (to.command?.length) return to.command;
+    if (!to.handlers && !to.handlerModule)
+      throw fail("stitch-runner/no-handler-wiring",
+        `module ${to.id} (${to.lang}) has no handlers, handlerModule, entry file, or command; ` +
+        `refusing to run the TODO stub for ${seam.from} -> ${to.id}`);
+    const lang = normalizeLang(to.lang);
+    const server = seam.glueFiles.find((f) => f.includes(".server."));
+    if (!server)
+      throw fail("stitch-runner/no-server-glue",
+        `no generated server glue for ${seam.from} -> ${to.id} via ${seam.seam}`);
+    if (lang === "python") return [python, join(outDir, server)];
+    if (lang === "typescript" || lang === "javascript") return [bun, join(outDir, server)];
+    throw fail("stitch-runner/unsupported-server-lang",
+      `no generated ${seam.seam} server for language ${lang} (module ${to.id}); ` +
+      `give it a command speaking the seam protocol`);
+  }
+
+  async function healthHttp(seam: PlannedSeam, to: StitchModule, proc: Proc,
+    allocatedPort: number): Promise<string> {
+    const deadline = Date.now() + healthTimeoutMs;
+    let lastErr = "no attempt yet";
+    while (Date.now() < deadline) {
+      if (proc.spawnError)
+        throw fail("stitch-runner/command-not-found",
+          `cannot start ${to.id} (${proc.argv.join(" ")}): ${proc.spawnError.message}`);
+      if (proc.exitCode !== undefined)
+        throw fail("stitch-runner/callee-exit",
+          `${to.id} exited (${proc.exitCode}) before becoming healthy; stderr: ${tail(proc.stderr) || "(empty)"}`);
+      const port = proc.readyPort ?? allocatedPort;
+      if (port) {
+        const url = `http://127.0.0.1:${port}${to.healthPath ?? `/__slop/${to.id}/__health`}`;
+        try {
+          const res = await fetch(url, { signal: AbortSignal.timeout(1000) });
+          if (res.ok) {
+            const body = await res.json().catch(() => ({})) as
+              { result?: { exports?: string[] } };
+            const missing = seam.calls.filter(
+              (c) => body.result?.exports && !body.result.exports.includes(c));
+            if (missing.length)
+              throw fail("stitch-runner/missing-handler",
+                `${to.id} health reports exports [${body.result!.exports!.join(", ")}], ` +
+                `missing called export(s): ${missing.join(", ")}`);
+            return `http://127.0.0.1:${port}`;
+          }
+          lastErr = `${url} -> ${res.status}`;
+        } catch (e) {
+          if (e instanceof StitchRunError) throw e;
+          lastErr = `${url}: ${(e as Error).message}`;
+        }
+      }
+      await sleep(50);
+    }
+    throw fail("stitch-runner/health-timeout",
+      `${to.id} not healthy within ${healthTimeoutMs}ms (${lastErr}); stderr: ${tail(proc.stderr) || "(empty)"}`);
+  }
+
+  async function healthSidecar(seam: PlannedSeam, to: StitchModule,
+    argv: string[], procEnv: Record<string, string>): Promise<void> {
+    const probe = spawnProc(argv, baseDir, procEnv);
+    processes.push({ module: to.id, role: "sidecar-probe", pid: probe.child.pid ?? -1 });
+    emit("spawn", { module: to.id, seam: seam.seam!, pid: probe.child.pid,
+      detail: `health probe: ${argv.join(" ")}` });
+    try {
+      const line = await new Promise<string>((resolveLine, reject) => {
+        let buf = "";
+        const timer = setTimeout(() => reject(fail("stitch-runner/health-timeout",
+          `${to.id} sidecar did not answer __health within ${healthTimeoutMs}ms; stderr: ${tail(probe.stderr) || "(empty)"}`)),
+          healthTimeoutMs);
+        probe.child.stdout!.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          const i = buf.indexOf("\n");
+          if (i >= 0) { clearTimeout(timer); resolveLine(buf.slice(0, i)); }
+        });
+        probe.exited.then((code) => {
+          clearTimeout(timer);
+          reject(probe.spawnError
+            ? fail("stitch-runner/command-not-found",
+                `cannot start ${to.id} (${argv.join(" ")}): ${probe.spawnError.message}`)
+            : fail("stitch-runner/callee-exit",
+                `${to.id} sidecar exited (${code}) before answering __health; stderr: ${tail(probe.stderr) || "(empty)"}`));
+        });
+        probe.child.stdin!.write(JSON.stringify({ fn: "__health", args: {} }) + "\n");
+      });
+      let msg: { result?: { ok?: boolean; exports?: string[] }; error?: string };
+      try { msg = JSON.parse(line); }
+      catch {
+        throw fail("stitch-runner/health-protocol",
+          `${to.id} sidecar answered __health with non-JSON: ${tail(line, 200)}`);
+      }
+      if (msg.error || !msg.result?.ok)
+        throw fail("stitch-runner/health-protocol",
+          `${to.id} sidecar __health failed: ${msg.error ?? line}`);
+      const missing = seam.calls.filter(
+        (c) => msg.result!.exports && !msg.result!.exports.includes(c));
+      if (missing.length)
+        throw fail("stitch-runner/missing-handler",
+          `${to.id} health reports exports [${msg.result.exports!.join(", ")}], ` +
+          `missing called export(s): ${missing.join(", ")}`);
+    } finally {
+      await killProc(probe);
+      emit("teardown", { module: to.id, seam: seam.seam!, detail: "health probe stopped" });
+    }
+  }
+
+  async function startCallees(): Promise<void> {
+    const order = plan.manifest.startupOrder;
+    const seams = [...plan.seams].sort(
+      (a, b) => order.indexOf(a.to) - order.indexOf(b.to));
+    for (const seam of seams) {
+      const to = byId.get(seam.to)!;
+      const key = `${seam.from}->${seam.to}`;
+      if (!seam.seam)
+        throw fail("stitch-runner/refused-seam",
+          `no seam can stitch ${key}; see the loss report (allowLossy cannot run a refused seam)`);
+      if (seam.seam === "in-process-ffi" || seam.seam === "wasm")
+        throw fail("stitch-runner/unsupported-seam",
+          `${key} via ${seam.seam} needs a built artifact loaded in-process; ` +
+          `the runner executes sidecar-process/service-http seams (re-plan with prefer/allowSeams, or build the artifact and wire it by hand)`);
+      if (seam.seam === "container" && !to.command?.length)
+        throw fail("stitch-runner/unsupported-seam",
+          `${key} via container has no container runtime wiring in the runner; ` +
+          `give ${to.id} a command (runs as a plain HTTP process, no container isolation) or re-plan as service-http`);
+      if (seam.seam === "container")
+        limits.push(`${key}: container seam run via explicit command as a plain process — no container isolation`);
+      const argv = calleeArgv(seam, to);
+      commands[key] = argv;
+      if (seam.seam === "sidecar-process") {
+        env[seam.env] = JSON.stringify(argv);
+        endpoints[key] = `sidecar:${argv.join(" ")}`;
+        if (mode === "deploy")
+          limits.push(`${key}: sidecar callees are client-owned — deploy health-probes and wires ${seam.env}; the serving instance spawns when the host imports the client glue`);
+        await healthSidecar(seam, to, argv, processEnv(to, { SLOP_SEAM: seam.seam }));
+        health.push({ module: to.id, seam: seam.seam, ok: true,
+          detail: "__health ok on probe instance; serving instance spawns via client glue" });
+        emit("healthy", { module: to.id, seam: seam.seam, detail: endpoints[key] });
+      } else { // service-http | container(command)
+        const allocated = to.command?.length ? await freePort() : 0;
+        const proc = spawnProc(argv, baseDir, processEnv(to, {
+          SLOP_SEAM: seam.seam, HOST: "127.0.0.1", PORT: String(allocated),
+        }));
+        running.push({ module: to.id, seam: seam.seam, proc });
+        processes.push({ module: to.id, role: "server", pid: proc.child.pid ?? -1 });
+        emit("spawn", { module: to.id, seam: seam.seam, pid: proc.child.pid,
+          detail: argv.join(" ") });
+        const base = await healthHttp(seam, to, proc, allocated);
+        env[seam.env] = base;
+        endpoints[key] = base;
+        health.push({ module: to.id, seam: seam.seam, ok: true, detail: `${base}/__slop/${to.id}/__health ok` });
+        emit("healthy", { module: to.id, seam: seam.seam, detail: base });
+      }
+    }
+  }
+
+  function validateCalls(list: StitchCall[]): { seam: PlannedSeam; call: StitchCall; args: unknown[] }[] {
+    const host = hostId ? byId.get(hostId) : undefined;
+    if (!host) throw fail("stitch-runner/no-host", "app has no host module");
+    if (host.command?.length && list.length)
+      throw fail("stitch-runner/host-command-and-calls",
+        `host ${host.id} has a command (it is the app) and calls were also requested; pick one`);
+    const hostLang = normalizeLang(host.lang);
+    if (list.length && hostLang !== "typescript" && hostLang !== "javascript" &&
+        hostLang !== "python")
+      throw fail("stitch-runner/unsupported-host-lang",
+        `no generated client-glue driver for host language ${hostLang} (${host.id}); ` +
+        `give the host a command instead`);
+    return list.map((call) => {
+      const seam = plan.seams.find(
+        (s) => s.from === host.id && s.to === call.module && s.calls.includes(call.fn));
+      if (!seam)
+        throw fail("stitch-runner/unknown-call",
+          `${call.module}.${call.fn} is not a call on a host edge from ${host.id} ` +
+          `(host edges: ${plan.seams.filter((s) => s.from === host.id)
+            .map((s) => `${s.to}.[${s.calls.join(",")}]`).join(", ") || "none"})`);
+      const exp = moduleExports(byId.get(call.module)!).find((e) => e.name === call.fn)!;
+      let args: unknown[];
+      if (Array.isArray(call.args)) args = call.args;
+      else if (call.args && typeof call.args === "object") {
+        const obj = call.args as Record<string, unknown>;
+        const unknown = Object.keys(obj).filter(
+          (k) => !exp.params.some((p) => p.name === k));
+        if (unknown.length)
+          throw fail("stitch-runner/invalid-call-args",
+            `${call.module}.${call.fn}: unknown arg(s) ${unknown.join(", ")} ` +
+            `(params: ${exp.params.map((p) => p.name).join(", ") || "none"})`);
+        const missing = exp.params.filter((p) => !(p.name in obj));
+        if (missing.length)
+          throw fail("stitch-runner/invalid-call-args",
+            `${call.module}.${call.fn}: missing arg(s) ${missing.map((p) => p.name).join(", ")}`);
+        args = exp.params.map((p) => obj[p.name]);
+      } else if (call.args === undefined) args = [];
+      else args = [call.args];
+      if (args.length !== exp.params.length)
+        throw fail("stitch-runner/invalid-call-args",
+          `${call.module}.${call.fn} takes ${exp.params.length} arg(s) ` +
+          `(${exp.params.map((p) => p.name).join(", ") || "none"}), got ${args.length}`);
+      return { seam, call, args };
+    });
+  }
+
+  async function runCalls(list: StitchCall[]): Promise<void> {
+    const validated = validateCalls(list);
+    if (!validated.length) return;
+    const host = byId.get(hostId!)!;
+    const hostLang = normalizeLang(host.lang);
+    const hostSeams = [...new Map(validated.map((v) => [
+      `${v.seam.from}->${v.seam.to}`, v.seam])).values()];
+    const embedded = validated.map((v) => ({
+      i: hostSeams.indexOf(v.seam), call: `${v.call.module}.${v.call.fn}`,
+      module: v.call.module, fn: v.call.fn, args: v.args,
+    }));
+    let driverRel: string, driverArgv: string[];
+    if (hostLang === "python") {
+      driverRel = `host/${host.id}.driver.py`;
+      const clients = hostSeams.map((s) =>
+        join(outDir, s.glueFiles.find((f) => f.includes(".client."))!));
+      const code =
+        `# slop stitch host driver (generated): calls via generated client glue.\n` +
+        `import importlib.util, json, sys\n\n` +
+        `def _load(name, path):\n    spec = importlib.util.spec_from_file_location(name, path)\n` +
+        `    mod = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(mod)\n    return mod\n\n` +
+        `clients = [_load("slop_client_%d" % i, p) for i, p in enumerate(${JSON.stringify(clients)})]\n` +
+        `print(json.dumps({"meta": {"sidecarPids": {${hostSeams.map((s, i) =>
+          `${JSON.stringify(s.to)}: getattr(clients[${i}], "__slop_sidecar_pid", None)`).join(", ")}}}}), flush=True)\n` +
+        `calls = json.loads(${JSON.stringify(JSON.stringify(embedded))})\nfailed = False\n` +
+        `for c in calls:\n    try:\n        result = getattr(clients[c["i"]], c["fn"])(*c["args"])\n` +
+        `        print(json.dumps({"call": c["call"], "ok": True, "result": result}), flush=True)\n` +
+        `    except Exception as e:  # noqa: BLE001 - reported to the runner\n` +
+        `        failed = True\n        print(json.dumps({"call": c["call"], "ok": False, "error": str(e)}), flush=True)\n` +
+        `for client in clients:\n    close = getattr(client, "__slop_close", None)\n    if close:\n        close()\n` +
+        `sys.exit(3 if failed else 0)\n`;
+      mkdirSync(join(outDir, "host"), { recursive: true });
+      writeFileSync(join(outDir, driverRel), code);
+      driverArgv = [python, join(outDir, driverRel)];
+    } else {
+      driverRel = `host/${host.id}.driver.ts`;
+      const imports = hostSeams.map((s, i) =>
+        `import * as c${i} from "../${s.glueFiles.find((f) => f.includes(".client."))!}";`).join("\n");
+      const code =
+        `// slop stitch host driver (generated): calls via generated client glue.\n${imports}\n` +
+        `const clients: any[] = [${hostSeams.map((_, i) => `c${i}`).join(", ")}];\n` +
+        `console.log(JSON.stringify({ meta: { sidecarPids: { ${hostSeams.map((s, i) =>
+          `${JSON.stringify(s.to)}: (c${i} as any).__slopSidecarPid ?? null`).join(", ")} } } }));\n` +
+        `const calls = ${JSON.stringify(embedded)};\nlet failed = false;\n` +
+        `for (const c of calls) {\n  try {\n    const result = await clients[c.i][c.fn](...c.args);\n` +
+        `    console.log(JSON.stringify({ call: c.call, ok: true, result: result ?? null }));\n` +
+        `  } catch (e) {\n    failed = true;\n` +
+        `    console.log(JSON.stringify({ call: c.call, ok: false, error: e instanceof Error ? e.message : String(e) }));\n  }\n}\n` +
+        `for (const client of clients) if (typeof client.__slopClose === "function") await client.__slopClose();\n` +
+        `process.exitCode = failed ? 3 : 0;\n`;
+      mkdirSync(join(outDir, "host"), { recursive: true });
+      writeFileSync(join(outDir, driverRel), code);
+      driverArgv = [bun, join(outDir, driverRel)];
+    }
+    if (!written.includes(driverRel)) written.push(driverRel);
+    emit("spawn", { module: host.id, detail: `host driver: ${driverArgv.join(" ")}` });
+    const proc = spawnProc(driverArgv, baseDir, processEnv(host));
+    processes.push({ module: host.id, role: "host-driver", pid: proc.child.pid ?? -1 });
+    const timedOut = await Promise.race([
+      proc.exited.then(() => false),
+      sleep(timeoutMs).then(() => true),
+    ]);
+    if (timedOut) {
+      await killProc(proc, 500);
+      throw fail("stitch-runner/timeout",
+        `host calls did not finish within ${timeoutMs}ms; stderr: ${tail(proc.stderr) || "(empty)"}`);
+    }
+    if (proc.spawnError)
+      throw fail("stitch-runner/command-not-found",
+        `cannot start host driver (${driverArgv.join(" ")}): ${proc.spawnError.message}`);
+    // Exit can be observed before the last stdout chunks are delivered
+    // (Bun's node:child_process compat); drain until every call line
+    // has arrived or a bounded grace expires.
+    for (const deadline = Date.now() + 2000; Date.now() < deadline;) {
+      const seen = proc.stdout.split("\n")
+        .filter((l) => l.includes('"call"')).length;
+      if (seen >= validated.length) break;
+      await sleep(25);
+    }
+    for (const line of proc.stdout.split("\n")) {
+      if (!line.trim()) continue;
+      let msg: { meta?: { sidecarPids?: Record<string, number | null> } } &
+        Partial<StitchCallResult>;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.meta?.sidecarPids) {
+        for (const [mod, pid] of Object.entries(msg.meta.sidecarPids))
+          if (typeof pid === "number")
+            processes.push({ module: mod, role: "sidecar", pid });
+      } else if (msg.call)
+        calls.push({ call: msg.call, module: msg.call.split(".")[0]!,
+          fn: msg.call.split(".").slice(1).join("."), ok: !!msg.ok,
+          ...(msg.ok ? { result: msg.result } : { error: msg.error }) });
+    }
+    for (const c of calls)
+      emit("call", { module: c.module, detail: `${c.call} ${c.ok ? "ok" : `failed: ${c.error}`}` });
+    const failedCall = calls.find((c) => !c.ok);
+    if (failedCall)
+      throw fail("stitch-runner/call-failed",
+        `${failedCall.call} failed: ${failedCall.error}` +
+        (proc.stderr.trim() ? `; host stderr: ${tail(proc.stderr)}` : ""));
+    if (calls.length !== validated.length || proc.exitCode !== 0)
+      throw fail("stitch-runner/host-exit",
+        `host driver exited (${proc.exitCode}) with ${calls.length}/${validated.length} call result(s); ` +
+        `stderr: ${tail(proc.stderr) || "(empty)"}; stdout: ${tail(proc.stdout) || "(empty)"}`);
+  }
+
+  async function stop(): Promise<StitchRunResult> {
+    if (stopped) return result();
+    stopped = true;
+    if (hostProc && hostProc.exitCode === undefined) {
+      emit("teardown", { module: hostId, detail: "stopping host command" });
+      await killProc(hostProc);
+    }
+    for (const { module, seam, proc } of [...running].reverse()) {
+      emit("teardown", { module, seam, pid: proc.child.pid, detail: "stopping server" });
+      await killProc(proc);
+    }
+    running.length = 0;
+    writeRunJson();
+    return result();
+  }
+
+  async function start(): Promise<StitchRunHandle> {
+    try {
+      writeArtifacts();
+      if (plan.refused && !opts.allowLossy)
+        throw fail("stitch-runner/refused-plan",
+          `stitch plan for "${app.name}" is refused (T2): ` +
+          plan.report.entries.filter((e) => e.tier === "T2")
+            .map((e) => `${e.construct}: ${e.message}`).join(" · "));
+      await startCallees();
+      const host = hostId ? byId.get(hostId) : undefined;
+      if (host?.command?.length) {
+        hostProc = spawnProc(host.command, baseDir, processEnv(host));
+        processes.push({ module: host.id, role: "host", pid: hostProc.child.pid ?? -1 });
+        emit("spawn", { module: host.id, pid: hostProc.child.pid,
+          detail: `host command: ${host.command.join(" ")}` });
+        // A host that dies instantly / cannot start is a startup failure.
+        await sleep(50);
+        if (hostProc.spawnError)
+          throw fail("stitch-runner/command-not-found",
+            `cannot start host ${host.id} (${host.command.join(" ")}): ${hostProc.spawnError.message}`);
+      }
+      writeRunJson();
+      emit("healthy", { detail: `${mode}: all callees healthy, env wired` });
+      return {
+        result: result(),
+        waitHost: async () => hostProc ? hostProc.exited : undefined,
+        stop,
+      };
+    } catch (e) {
+      const err = e instanceof StitchRunError ? e
+        : fail("stitch-runner/internal", `stitch runner failed: ${(e as Error).message}`);
+      emit("error", { detail: `${err.code}: ${err.message}` });
+      await stop().catch(() => undefined);
+      writeRunJson({ error: { code: err.code, message: err.message } });
+      err.result = result();
+      throw err;
+    }
+  }
+
+  return { plan, start, stop, runCalls, validateCalls, result, fail, emit, writeArtifacts, writeRunJson,
+    hostProc: () => hostProc, timeoutMs };
+}
+
+/** Start a stitched app and keep it running (deploy mode): callees
+ *  health-checked, seam env wired, host command (if any) spawned.
+ *  The caller owns teardown via handle.stop(). */
+export async function startStitch(
+  app: StitchApp, opts: StitchRunOptions & { mode?: "run" | "deploy" },
+): Promise<StitchRunHandle> {
+  return createRunner(app, opts, opts.mode ?? "deploy").start();
+}
+
+/** Deploy mode: same as startStitch with mode "deploy". */
+export async function deployStitch(
+  app: StitchApp, opts: StitchRunOptions,
+): Promise<StitchRunHandle> {
+  return startStitch(app, { ...opts, mode: "deploy" });
+}
+
+/**
+ * Run a stitched app end-to-end and tear it down: write glue +
+ * manifest + handlers to opts.outDir, start callees callee-first with
+ * health checks, then either wait for the host command to exit or
+ * perform `calls` through the generated client glue, then stop
+ * everything in reverse order. Throws StitchRunError (named code,
+ * partial result + loss report attached) on any failure; teardown
+ * runs either way.
+ */
+export async function runStitch(
+  app: StitchApp,
+  opts: StitchRunOptions & { calls?: StitchCall[] },
+): Promise<StitchRunResult> {
+  const runner = createRunner(app, opts, "run");
+  const list = opts.calls ?? [];
+  runner.validateCalls(list); // named errors before anything spawns
+  const handle = await runner.start();
+  try {
+    const hostProc = runner.hostProc();
+    if (hostProc) {
+      const timedOut = await Promise.race([
+        hostProc.exited.then(() => false),
+        sleep(runner.timeoutMs).then(() => true),
+      ]);
+      if (timedOut)
+        throw runner.fail("stitch-runner/timeout",
+          `host command did not exit within ${runner.timeoutMs}ms; stderr: ${tail(hostProc.stderr) || "(empty)"}`);
+      if (hostProc.exitCode !== 0)
+        throw runner.fail("stitch-runner/host-exit",
+          `host command exited (${hostProc.exitCode}); stdout: ${tail(hostProc.stdout) || "(empty)"}; stderr: ${tail(hostProc.stderr) || "(empty)"}`);
+      runner.emit("call", { detail: "host command exited 0" });
+    } else {
+      await runner.runCalls(list);
+    }
+  } catch (e) {
+    await handle.stop().catch(() => undefined);
+    if (e instanceof StitchRunError) { e.result = runner.result(); throw e; }
+    throw runner.fail("stitch-runner/internal",
+      `stitch runner failed: ${(e as Error).message}`);
+  }
+  return handle.stop();
+}
+
+/** Write the deployment artifacts (manifest, report, glue, handler
+ *  files, run.json) without starting anything. A refused plan still
+ *  writes its manifest/report as evidence; check plan.refused. */
+export function writeStitchDeployment(
+  app: StitchApp, opts: StitchRunOptions,
+): { plan: StitchPlan; written: string[]; outDir: string; result: StitchRunResult } {
+  const runner = createRunner(app, opts, "deploy");
+  runner.writeArtifacts();
+  runner.writeRunJson();
+  const result = runner.result();
+  return { plan: runner.plan, written: result.written, outDir: result.outDir, result };
+}

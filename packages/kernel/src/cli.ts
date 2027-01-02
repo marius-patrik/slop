@@ -15,7 +15,9 @@
 //   bun packages/kernel/src/cli.ts lsp-bootstrap harvest.json [--out draft.json] [--json]
 //   bun packages/kernel/src/cli.ts add-language <name> [--lsp "cmd args"] [--ext ts] [--src fixture] [--out definition.json] [--json]
 //   bun packages/kernel/src/cli.ts lsp-server    # generated LSP server for slop IR (stdio)
-//   bun packages/kernel/src/cli.ts stitch app.json [--allow-lossy] [--manifest] [--json]
+//   bun packages/kernel/src/cli.ts stitch app.json [--out dir] [--allow-lossy] [--manifest] [--json]
+//   bun packages/kernel/src/cli.ts stitch run app.json --out dir [--call ml.predict='[[1,2]]'] [--json]
+//   bun packages/kernel/src/cli.ts stitch deploy app.json --out dir [--timeout-ms n] [--json]
 //   bun packages/kernel/src/cli.ts stitch --capabilities [--json]
 //   bun packages/kernel/src/cli.ts loss report.json [more.json...] [--compose] [--explain]
 //                  [--budget-max-tier T1] [--budget-max-entries N] [--json]
@@ -40,8 +42,10 @@
 // verify-tiers: 0 passed-requested · 2 refused · 3 failed · 4 incomplete.
 // loss/params/schema-hash --expect-hash/eject --check: 0 clean ·
 // 2 refused/budget-exceeded/invalid/dead/mismatch/not-standalone.
+// stitch run/deploy: 0 ran/served · 2 refused plan/seam · 3 runner
+// failure (health/call/host — named stitch-runner/* code on stderr).
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import {
   Refusal,
   getPreset,
@@ -67,6 +71,7 @@ import {
   bootstrapFromLsp, parseLspHarvestJson, addLanguageViaLsp,
   spawnLspServer, serveIrLsp, builtinDefinitions,
   capabilityMatrix, manifestJson, tryPlanStitch,
+  runStitch as runStitchApp, startStitch, writeStitchDeployment, StitchRunError,
   checkBudget, composeChain, explainReport, mergeReports,
   runVerifyTiers,
   checkEject, ejectToDirectory,
@@ -75,7 +80,7 @@ import {
   TranslationCache, executeIncremental,
   translateFile,
   transpileTsx,
-  type LossBudget, type LossReport, type ParamManifest, type StitchApp,
+  type LossBudget, type LossReport, type ParamManifest, type StitchApp, type StitchCall,
   type Tier, type VerifyTier,
   type TreeFile,
 } from "./index";
@@ -99,7 +104,12 @@ Usage:
   bun packages/kernel/src/cli.ts add-language <name> [--lsp "cmd args"] [--ext <ext>]
                       [--src <fixture-file>] [--out <definition.json>] [--json]
   bun packages/kernel/src/cli.ts lsp-server
-  bun packages/kernel/src/cli.ts stitch <app.json|-> [--allow-lossy] [--manifest] [--json]
+  bun packages/kernel/src/cli.ts stitch <app.json|-> [--out <dir>] [--allow-lossy] [--manifest] [--json]
+  bun packages/kernel/src/cli.ts stitch run <app.json|-> --out <dir>
+                      [--call <module>.<fn>[=<json-args>]]... [--args <json-args>]
+                      [--timeout-ms <n>] [--force] [--allow-lossy] [--json]
+  bun packages/kernel/src/cli.ts stitch deploy <app.json|-> --out <dir>
+                      [--timeout-ms <n>] [--force] [--allow-lossy] [--json]
   bun packages/kernel/src/cli.ts stitch --capabilities [--json]
   bun packages/kernel/src/cli.ts loss <report.json|-> [more.json...] [--compose] [--explain]
                       [--budget-max-tier <T0|T1|T2>] [--budget-max-entries <n>] [--json]
@@ -142,6 +152,11 @@ Options:
   --json          (all commands) machine-readable result on stdout.
   --capabilities  stitch: print the seam/language capability matrix.
   --manifest      stitch: print only the stitch manifest JSON.
+  --call          stitch run: call <module>.<fn> through the generated
+                  client glue (repeatable; args as =<json> or one --args).
+  --args <json>   stitch run: JSON args for a single --call.
+  --timeout-ms    stitch run: host/call timeout. stitch deploy: serve
+                  that long instead of until SIGINT/SIGTERM.
   --compose       loss: compose reports as a chain (endpoints must match)
                   instead of merging them.
   --explain       loss: human-readable explanation instead of JSON.
@@ -168,6 +183,7 @@ corpus: 0 no failures · 3 failures (or skips with --fail-on-skip)
 verify-tiers: 0 passed-requested · 2 refused · 3 failed · 4 incomplete
 loss/params/schema-hash/eject --check: 0 clean · 2 refused/invalid/dead/mismatch
 convert: 0 clean · 2 converted with named losses · 1 failed (dry-run scan: 0)
+stitch run/deploy: 0 ran/served · 2 refused · 3 runner failure (named code)
 Code goes to stdout; reports and errors go to stderr, so stdout stays pipeable.
 `;
 
@@ -211,6 +227,9 @@ type Args = {
   dryRun: boolean;
   lsp?: string;
   ext?: string;
+  call: string[];
+  callArgs?: string;
+  timeoutMs?: string;
 };
 
 class UsageError extends Error {}
@@ -219,7 +238,7 @@ function parseArgs(argv: string[]): Args {
   const args: Args = { command: "", allowLossy: false, report: false,
     compileOnly: false, failOnSkip: false, json: false, all: false, include: [], exclude: [], noCopy: false,
     rest: [], capabilities: false, manifest: false, compose: false, explain: false,
-    check: false, force: false, ir: false, dryRun: false };
+    check: false, force: false, ir: false, dryRun: false, call: [] };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -268,6 +287,9 @@ function parseArgs(argv: string[]): Args {
       case "--lsp": args.lsp = value("--lsp"); break;
       case "--ext": args.ext = value("--ext"); break;
       case "--dry-run": case "--scan": args.dryRun = true; break;
+      case "--call": args.call.push(value("--call")); break;
+      case "--args": args.callArgs = value("--args"); break;
+      case "--timeout-ms": args.timeoutMs = value("--timeout-ms"); break;
       case "--help": case "-h": positional.push("--help"); break;
       default:
         if (a.startsWith("-") && a !== "-") throw new UsageError(`unknown option "${a}"`);
@@ -277,7 +299,7 @@ function parseArgs(argv: string[]): Args {
   args.command = positional[0] ?? "";
   args.file = positional[1];
   args.rest = positional.slice(2);
-  if (args.rest.length && args.command !== "loss")
+  if (args.rest.length && args.command !== "loss" && args.command !== "stitch")
     throw new UsageError(`unexpected extra argument "${args.rest[0]}" (one input file only)`);
   return args;
 }
@@ -532,7 +554,7 @@ async function runAddLanguage(args: Args): Promise<number> {
   }
 }
 
-async function runStitch(args: Args): Promise<number> {
+async function runStitchCmd(args: Args): Promise<number> {
   if (args.capabilities) {
     const matrix = capabilityMatrix();
     if (args.json) console.log(JSON.stringify(matrix, null, 2));
@@ -544,22 +566,134 @@ async function runStitch(args: Args): Promise<number> {
     }
     return 0;
   }
-  const file = needFile(args, "an app JSON file (or \"-\" for stdin), or --capabilities");
-  const plan = tryPlanStitch(await readJsonInput(file) as StitchApp);
-  if (args.manifest) process.stdout.write(manifestJson(plan));
-  else if (args.json) console.log(JSON.stringify(plan, null, 2));
-  else {
-    console.log(`${plan.name}: tier ${plan.tier}${plan.refused ? " (REFUSED)" : ""}`);
-    for (const seam of plan.seams)
-      console.log(`  ${seam.from} -> ${seam.to}  ${seam.seam}  ${seam.tier}`);
-    for (const glue of plan.glue) console.log(`  glue ${glue.path}`);
+  // stitch [run|deploy] <app.json|-> — bare stitch is plan-only.
+  let mode: "plan" | "run" | "deploy" = "plan";
+  let file = args.file;
+  if (file === "run" || file === "deploy") {
+    mode = file;
+    file = args.rest[0];
+    if (args.rest.length > 1)
+      throw new UsageError(`stitch ${mode}: unexpected extra argument "${args.rest[1]}"`);
+  } else if (args.rest.length) {
+    throw new UsageError(`stitch: unexpected extra argument "${args.rest[0]}" ` +
+      `(modes: stitch <app.json> | stitch run <app.json> | stitch deploy <app.json>)`);
   }
-  if (plan.refused && !args.allowLossy) {
-    printReport(plan.report);
-    return 2;
+  if (!file)
+    throw new UsageError("stitch needs an app JSON file (or \"-\" for stdin), or --capabilities");
+  const app = await readJsonInput(file) as StitchApp;
+  const baseDir = file === "-" ? process.cwd() : dirname(resolve(file));
+
+  if (mode === "plan") {
+    const plan = tryPlanStitch(app);
+    if (args.out) {
+      const { written } = writeStitchDeployment(app, {
+        outDir: args.out, baseDir, force: args.force, allowLossy: args.allowLossy,
+      });
+      console.error(`slop: stitch deployment artifacts -> ${args.out} (${written.join(", ")})`);
+    }
+    if (args.manifest) process.stdout.write(manifestJson(plan));
+    else if (args.json) console.log(JSON.stringify(plan, null, 2));
+    else {
+      console.log(`${plan.name}: tier ${plan.tier}${plan.refused ? " (REFUSED)" : ""}`);
+      for (const seam of plan.seams)
+        console.log(`  ${seam.from} -> ${seam.to}  ${seam.seam}  ${seam.tier}`);
+      for (const glue of plan.glue) console.log(`  glue ${glue.path}`);
+    }
+    if (plan.refused && !args.allowLossy) {
+      printReport(plan.report);
+      return 2;
+    }
+    if (args.report) printReport(plan.report);
+    return 0;
   }
-  if (args.report) printReport(plan.report);
-  return 0;
+
+  if (!args.out)
+    throw new UsageError(`stitch ${mode} needs --out <dir> for glue/manifest/handlers`);
+  let timeoutMs: number | undefined;
+  if (args.timeoutMs !== undefined) {
+    timeoutMs = Number(args.timeoutMs);
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0)
+      throw new UsageError(`--timeout-ms must be a positive integer, got "${args.timeoutMs}"`);
+  }
+  const calls: StitchCall[] = args.call.map((spec) => {
+    const m = spec.match(/^([^.=]+)\.([^.=]+)(?:=([\s\S]*))?$/);
+    if (!m) throw new UsageError(`--call must be <module>.<fn>[=<json-args>], got "${spec}"`);
+    const argsJson = m[3] ?? (args.call.length === 1 ? args.callArgs : undefined);
+    let callArgs: unknown;
+    if (argsJson !== undefined) {
+      try { callArgs = JSON.parse(argsJson); }
+      catch (e) {
+        throw new UsageError(`--call ${m[1]}.${m[2]}: invalid JSON args: ${(e as Error).message}`);
+      }
+    }
+    return { module: m[1]!, fn: m[2]!, args: callArgs };
+  });
+  if (args.callArgs !== undefined && args.call.length !== 1)
+    throw new UsageError("--args applies to a single --call; use --call <module>.<fn>=<json-args> for several");
+  if (mode === "deploy" && calls.length)
+    throw new UsageError("stitch deploy takes no --call (deploy serves; stitch run calls)");
+
+  const onEvent = args.json ? undefined : (e: { event: string; module?: string; detail?: string }) =>
+    console.error(`slop: stitch ${e.event}${e.module ? ` ${e.module}` : ""}${e.detail ? ` — ${e.detail}` : ""}`);
+  const runOpts = {
+    outDir: args.out, baseDir, force: args.force,
+    allowLossy: args.allowLossy, timeoutMs, onEvent,
+  };
+  try {
+    if (mode === "run") {
+      const result = await runStitchApp(app, { ...runOpts, calls });
+      if (args.json) console.log(JSON.stringify(result, null, 2));
+      else {
+        console.log(`${result.app}: ran via ${Object.entries(result.endpoints)
+          .map(([k, v]) => `${k} ${v}`).join(", ") || "no seams"}`);
+        for (const c of result.calls)
+          console.log(`  ${c.call} -> ${JSON.stringify(c.result)}`);
+        if (result.hostExit !== undefined)
+          console.log(`  host exited ${result.hostExit}`);
+        console.log(`  artifacts -> ${result.outDir} (${result.written.join(", ")})`);
+      }
+      if (args.report) printReport(result.report);
+      return 0;
+    }
+    // deploy: start, report endpoints/env, serve until signal,
+    // --timeout-ms, or the host command exits; then tear down.
+    const handle = await startStitch(app, { ...runOpts, mode: "deploy" });
+    const started = handle.result;
+    if (args.json) console.log(JSON.stringify(started, null, 2));
+    else {
+      console.log(`${started.app}: deployed (tier ${started.tier})`);
+      for (const [k, v] of Object.entries(started.endpoints))
+        console.log(`  ${k}  ${v}`);
+      for (const [k, v] of Object.entries(started.env))
+        console.log(`  ${k}=${v}`);
+      console.log(`  artifacts -> ${started.outDir} (${started.written.join(", ")})`);
+      console.log(timeoutMs
+        ? `  serving for ${timeoutMs}ms (or until the host exits)`
+        : "  serving until SIGINT/SIGTERM (or until the host exits)");
+    }
+    const hostExit = await Promise.race([
+      handle.waitHost(),
+      new Promise<undefined>((r) => {
+        if (timeoutMs) setTimeout(() => r(undefined), timeoutMs);
+        process.once("SIGINT", () => r(undefined));
+        process.once("SIGTERM", () => r(undefined));
+      }),
+    ]);
+    const result = await handle.stop();
+    if (!args.json) console.log(`${result.app}: stopped, all callees torn down`);
+    if (args.report) printReport(result.report);
+    return hostExit !== undefined && hostExit !== 0 ? 3 : 0;
+  } catch (e) {
+    if (e instanceof StitchRunError) {
+      console.error(`slop: [${e.code}] ${e.message}`);
+      if (args.json && e.result) console.log(JSON.stringify(e.result, null, 2));
+      if (e.report && (e.code === "stitch-runner/refused-plan" || args.report))
+        printReport(e.report);
+      return e.code === "stitch-runner/refused-plan" ||
+        e.code === "stitch-runner/refused-seam" ? 2 : 3;
+    }
+    throw e;
+  }
 }
 
 async function runLoss(args: Args): Promise<number> {
@@ -794,7 +928,7 @@ async function run(argv: string[]): Promise<number> {
     case "lsp-bootstrap": return runLspBootstrap(args);
     case "add-language": return runAddLanguage(args);
     case "lsp-server": return serveIrLsp({ exit: true });
-    case "stitch": return runStitch(args);
+    case "stitch": return runStitchCmd(args);
     case "loss": return runLoss(args);
     case "verify-tiers": return runVerifyTiersCmd(args);
     case "eject": return runEject(args);
