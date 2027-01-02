@@ -410,14 +410,29 @@ components dispatch, motion props evaluate at render, literal dynamic
 import resolves to the module namespace. Whole one-command conversion
 on desktop (12 cores; VM OOMs) over a DockFlow snapshot
 (ea9ebfe3e): 17,515 files, 3,478 components, 3,299 procedures,
-**2,418 total losses** (trajectory 9,592 -> 3,060 -> 2,513 -> 2,418 after shell-iter2 merge), second
-run byte-identical bundle sha 260eaf1a. Top remaining: wf2/icon-paths
-555, wf2/custom-hook-host 226, convert/host-import 195,
-dynamic-import 147 (counted in both convert and aot stages),
-host-component-semantics 141, top-level-destructure 132,
-tagged-template 129, regex 107. Functions cargo bins check on
-desktop; whole components crate check is slow (single 212 MB crate,
-bin partitioning still TODO).
+**2,418 total losses** (trajectory 9,592 -> 3,060 -> 2,513 -> 2,418
+after shell-iter2 merge). Losses iteration 3 (2027-01-02, desktop
+recount over dockflow-snap, two runs byte-identical bundle sha
+3219baa2): **1,050 total losses**. Eliminated: wf2/icon-paths 555
+(package resolution mirrors app/bun: workspace, store, lockfile-
+version cache; barrel/stub aliases, mapped-array geometry),
+wf2/custom-hook-host 226 (React.* builtins resolve to provided host
+bindings), top-level-destructure 132, tagged-template 129, regex
+107 except v-flag/unsupported-\p named residuals (backtracking
+fallback engine in value.rs). Reduced: host-import 195 -> 142
+(named native/transport remainders, sharp 61/pg 17 dominant),
+dynamic-import 294 counted-twice -> 91 across stages (once per site
+frontend, deduped in driver), host-component-semantics 141 -> 127
+(exact structural members expanded, remainder split by missing
+behaviour). Components emission is bin-partitioned like functions
+(55 bins, 400 modules / 4 MB caps, rt crate + root facade, emitted
+code byte-identical); desktop cargo check of the bins found and
+root-fixed __init-always and JSX tag/style captures, then desktop
+SSH dropped mid-check with zero errors in the final run — whole
+components workspace clean is NOT yet verified. Top remaining:
+host-import 142, host-component-semantics 127, convert/class 80,
+aot/unresolved-name 66, tailwind-unknown 63, dynamic-import 59+23+9,
+aot/host-binding 58.
 Losses iteration 3 track C (2027-01-02, frontend stage over current
 DockFlow, 17,365 files): convert/host-import 190 -> 140 and
 convert/dynamic-import 142 -> 57. Dynamic import losses are emitted

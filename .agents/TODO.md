@@ -52,12 +52,13 @@
 - [ ] Non-existing language example, both directions.
 - [ ] Identical-to-React fidelity: remaining style/host/motion losses
       ranked by screen impact.
-- [ ] Whole components crate compile without OOM (bin partitioning);
-      single 212 MB crate check on desktop exceeded 25 min.
-- [ ] Losses remaining 2,418 total (2027-01-02): icon-paths 555,
-      custom-hook-host 226, host-import 195, dynamic-import 147x2
-      stages, host-component-semantics 141, top-level-destructure
-      132, tagged-template 129, regex 107.
+- [ ] Whole components workspace cargo check clean on desktop
+      (55 bins now; final run zero errors before desktop SSH dropped
+      mid-check 2027-01-02 — rerun to completion).
+- [ ] Losses remaining 1,050 total (2027-01-02 iter3): host-import
+      142, host-component-semantics 127, convert/class 80,
+      aot/unresolved-name 66, tailwind-unknown 63, dynamic-import
+      91 across stages, aot/host-binding 58, unknown-classes 40.
 
 ## Housekeeping
 
