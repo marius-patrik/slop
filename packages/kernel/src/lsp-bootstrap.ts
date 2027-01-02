@@ -288,7 +288,7 @@ export function bootstrapFromLsp(input: LspHarvestInput): LspBootstrapResult {
   // merges, confidence rises slightly, never reaches 1 (unconfirmed).
   const byKeyTarget = new Map<string, PresetMappingProposal>();
   const propose = (p: Omit<PresetMappingProposal, "provenance" | "tier"> & { heuristic?: boolean; source?: string }) => {
-    const id = `${p.key} ${p.target}`;
+    const id = `${p.key}\0${p.target}`;
     const prev = byKeyTarget.get(id);
     if (prev) {
       prev.evidence = [...new Set([...prev.evidence, ...p.evidence])].slice(0, 8);

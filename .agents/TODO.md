@@ -152,10 +152,15 @@
 
 ## Next
 
-- [ ] Preset-ify TS/TSX + Rust deep frontends; host bindings as data.
-- [ ] Stitching runner: two-language app deployed end to end.
-- [ ] SDK declare-once beyond Counter spike; dead-parameter failure.
-- [ ] Non-existing language example, both directions.
+- [x] Host bindings as preset data (2027-01-02: 160 rows -> 223 pkgs,
+      identity-proven). Remaining: TS/TSX + Rust deep frontends
+      behind preset interface.
+- [x] Stitching runner (2027-01-02): live TS<->Python sidecar/HTTP,
+      run/deploy CLI, 45 tests. Limits PRD §12.
+- [x] SDK declare-once Counter (2027-01-02): GUI/CLI/API/MCP/TUI
+      trails [1,2,7,6], dead-param failure every surface, 178 tests.
+- [x] Non-existing language Quire (2027-01-02): pure definition,
+      IR both directions, generated LSP harvested live, P0 lexical.
 - [ ] Identical-to-React fidelity: remaining style/host/motion losses
       ranked by screen impact.
 - [ ] Losses remaining 242 total (2027-01-02 iter7, two VM recounts

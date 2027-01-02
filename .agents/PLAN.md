@@ -23,14 +23,18 @@
    harvestable by the same client (12 proposals live).
    Remaining named: Blood signature parsing, definition ->
    executable preset without spec/emit bridge (PRD §6).
-3. **Preset-ify the deep frontends.** TS/TSX and Rust emission behind
-   the preset interface; host bindings as preset data, not app code.
-4. **Stitching runner.** Seams executed, not just planned; manifest
-   deploys a two-language app end to end.
-5. **SDK declare-once for real.** Definition -> GUI/TUI/CLI/API/MCP/DB
-   parity with dead-parameter failure, beyond the Counter spike.
-6. **Non-existing language example.** Invent one, preset it, translate
-   to/from Rust and TS.
+3. **Preset-ify the deep frontends.** Host bindings as preset data
+   done 2027-01-02 (160 rows -> 223 packages, identity-proven).
+   Remaining: TS/TSX and Rust emission behind the preset interface.
+4. **Stitching runner.** Done 2027-01-02: seams executed live
+   (sidecar/HTTP two-language), manifest deploys end to end;
+   FFI/wasm/container limits named in PRD §12.
+5. **SDK declare-once for real.** Done for Counter 2027-01-02:
+   GUI/CLI/API/MCP/TUI identical trails, dead-parameter failure
+   every surface, no JSX runtime. DB parity not claimed.
+6. **Non-existing language example.** Done 2027-01-02: Quire,
+   pure definition data, IR both directions, generated LSP server
+   harvested live. Rust/TS via IR, not direct pair presets.
 7. **Self-hosting.** slop rewrites slop into Rust (then Blood), module
    set by module set, same proof bar as any workload. Prep measured
    2027-01-01: self-conversion 472 losses / 3,134 functions, proof

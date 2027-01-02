@@ -682,13 +682,27 @@ No JSX runtime (Patrik 2027-01-01): views are declared as ViewNode
 IR data (`packages/sdk/src/v2/view-ir.ts`, `el()`), compiled/projected
 to Rust and surfaces via IR, never interpreted on a JS JSX runtime;
 `jsx-runtime.ts`/`jsx-dev-runtime.ts` deleted, examples are `.ts`.
-Honest limit: spike, not a usable SDK yet (PLAN 5).
+Declare-once real for Counter (2027-01-02, PLAN 5): one definition,
+same sequence GUI/CLI/API/MCP/TUI trails identical [1,2,7,6], view IR
+deep-equal, dead/unknown parameter fails loudly on every surface,
+params (step/accent) live on every surface; SDK tests 178 pass.
+Limits: gui/ host chrome still React/Vite (component views are IR),
+GUI proof via rendered form + client request, not browser click.
 
 ## 12. Stitching, eject, incremental, params
 
-Stitch planner (`packages/kernel/src/stitch.ts`): five seams, capability matrix, seam
-plan, glue stubs, manifest; boundary types carry loss tiers; refusal
-when a seam cannot be honoured; runner not yet proven. Eject emits
+Stitch planner + runner (`packages/kernel/src/stitch.ts`, 2027-01-02,
+PLAN 4): five seams, capability matrix, seam plan, glue, manifest;
+boundary types carry loss tiers; refusal when a seam cannot be
+honoured. Runner executes the plan: writes deployment (manifest,
+glue, handlers, run.json), spawns callees callee-first, health-checks,
+wires seam env, calls through generated client glue, tears down
+reverse-order; CLI `stitch run|deploy`. Live proof: TS host -> Python
+sidecar/HTTP and Python -> TS, pids verified dead; 45 stitch tests.
+Limits: live seams sidecar + service-http; FFI/wasm refuse by name
+(built artifact required), container only via explicit command
+(no isolation, flagged); generated glue TS/Python, others explicit
+command. Eject emits
 standalone project (package.json, README, run.sh, manifest) with
 `--check`. Incremental translation caches per-file results. Params
 reports dead parameters. Schema-hash prevents silent drift.
@@ -711,20 +725,25 @@ toolchain = skipped and named. Examples: `.dev/.dev/examples/add.py`/`add.ts`,
 | Canonical IR, 2N adapters | Exists: one canonical IR (§4), PLAN 1 done 2027-01-02 |
 | Language = preset (data) | 455 presets, mostly hand-written; spec data presets exist |
 | LSP bootstrap | Default path 2027-01-02: add-language live harvest -> draft definition; Rust/Blood/TS proven; IR LSP server generated |
-| Non-existing languages | Possible via spec preset; no shipped example |
+| Non-existing languages | Quire (lang/quire) shipped 2027-01-02: pure definition data, IR->Quire exact, declaration->IR, definition-generated LSP server harvested live via add-language; lexical only, P0 |
 | Markup/data/style | Built: Doc IR, taxonomy 455 formats |
 | Framework pairs | Built: 498 presets, 4,552 mappings, alias-level |
-| Stitching | Planner + glue/manifest; runner not proven |
-| Declare-once SDK | Spike: Counter, five surfaces |
+| Stitching | Planner + runner executed live two-language (sidecar/HTTP); FFI/wasm/container limits named §12 |
+| Declare-once SDK | Counter parity GUI/CLI/API/MCP/TUI identical trails, dead-param failure every surface, 178 SDK tests |
 | Surface projections | Real: Rune + ratatui same tree; registry -> axum/clap/MCP |
 | Eject / incremental | CLI modules built; depth partially verified |
 | Whole-app conversion | Proven proof workload (§8 status) |
 | Rust/Blood targets | Preset engine + Rust/Blood presets as data; fixture Rust->IR->Blood check/test green (§15) |
 | Self-hosting | Measured: self-conversion 472 losses / 3,134 functions, proof slice green (§16) |
 
+Host bindings are preset data (2027-01-02, PLAN 3 partial):
+223 packages / 1,252 symbols derived from 160 declarative rows via
+generic host-preset engine, deep-equal + 1,923 probes byte-identical
+to hand-written table; icon dispatch data, format parsers stay code.
+TS/TSX + Rust deep frontends not yet behind preset interface.
+
 Not verified: full test suite on every change (subsets named per
-change), eject/incremental depth, stitch runner, SDK beyond spike,
-pixel-identical shell, whole components crate compile.
+change), eject/incremental depth, pixel-identical shell.
 
 ## 15. Rust frontend, preset engine, Blood target
 

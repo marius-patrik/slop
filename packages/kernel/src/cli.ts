@@ -69,7 +69,7 @@ import {
   stripRepoRoot,
   PresetRegistry, packageFromLanguagePreset, presetHash, presetPin,
   bootstrapFromLsp, parseLspHarvestJson, addLanguageViaLsp,
-  spawnLspServer, serveIrLsp, builtinDefinitions,
+  spawnLspServer, serveIrLsp, builtinDefinitions, definitionLspTransport,
   capabilityMatrix, manifestJson, tryPlanStitch,
   runStitch as runStitchApp, startStitch, writeStitchDeployment, StitchRunError,
   checkBudget, composeChain, explainReport, mergeReports,
@@ -511,19 +511,22 @@ async function runAddLanguage(args: Args): Promise<number> {
   const def = builtinDefinitions.find((d) =>
     d.name.toLowerCase() === name.toLowerCase() ||
     d.id === name || d.id === `lang/${name.toLowerCase()}`);
+  const generated = !args.lsp && def?.identity.lsp?.generated === true;
   const commandLine = args.lsp ??
-    (def?.identity.lsp
+    (def?.identity.lsp?.command
       ? [def.identity.lsp.command, ...(def.identity.lsp.args ?? [])].join(" ")
-      : undefined);
+      : generated ? "definition-generated LSP server (lexical, in-process)" : undefined);
   if (!commandLine)
     throw new UsageError(
       `add-language ${name}: no builtin LSP definition; pass --lsp "<server command>" (the default path harvests the language's own server)`);
   const ext = (args.ext ?? def?.identity.extensions[0] ?? "").replace(/^\./, "");
   if (!ext) throw new UsageError(`add-language ${name}: pass --ext <extension>`);
-  const [command, ...cmdArgs] = commandLine.split(/\s+/);
+  const [command, ...cmdArgs] = generated ? [undefined] : commandLine.split(/\s+/);
   const source = args.src ? await readInput(args.src) : "";
   const fixturePath = args.src ?? `${name.toLowerCase()}.${ext}`;
-  const client = spawnLspServer(command!, cmdArgs, { timeoutMs: 60_000 });
+  const client = generated
+    ? definitionLspTransport(def!)
+    : spawnLspServer(command!, cmdArgs, { timeoutMs: 60_000 });
   try {
     const { result, definition, packageDraft, nextSteps } =
       await addLanguageViaLsp(client, {
@@ -531,7 +534,7 @@ async function runAddLanguage(args: Args): Promise<number> {
         uri: `file://${fixturePath.startsWith("/") ? fixturePath : `${process.cwd()}/${fixturePath}`}`,
         source, languageId: def?.identity.lsp?.languageId ?? name.toLowerCase(),
         rootUri: `file://${process.cwd()}`,
-        lsp: { command: command!, args: cmdArgs, pin: def?.identity.lsp?.pin,
+        lsp: { command, args: cmdArgs, pin: def?.identity.lsp?.pin, generated,
                languageId: def?.identity.lsp?.languageId },
       });
     if (args.out) {
