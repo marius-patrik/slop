@@ -581,7 +581,11 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     const rel = fileOf.get(c.module) ?? moduleFile(c.module);
     if (!compFiles.has(rel)) compFiles.set(rel, []);
     compFiles.get(rel)!.push(c.code);
+    // Code now lives in compFiles; retaining it on every emitted
+    // record too doubles peak memory at app scale (OOM in wf2).
+    c.code = "";
   }
+  (globalThis as any).Bun?.gc?.(true);
   const header = "#[allow(unused_imports)]\nuse crate::support::*;\n" +
     "use std::sync::{Arc, Mutex};\n\n";
   // Joined per file only at write time: holding every joined copy
@@ -670,7 +674,10 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     write(join(src, "support.rs"), supportCode);
     write(join(src, "icons.rs"), iconsCode);
     write(join(src, "lib.rs"),
-      "pub mod support;\npub mod icons;\npub mod components;\n" +
+      `pub static COMPONENT_COUNT: usize = ${emitted.length};\n` +
+      "pub mod support;\npub mod icons;\n" +
+      // Zero components: no module tree is written, declare inline.
+      (compFiles.size ? "pub mod components;\n" : "pub mod components {}\n") +
       (wf1Stubs.length ? "pub mod wf1_stubs;\n" : "") +
       (opts.wf1
         ? `pub use ${opts.wf1.crateName.replace(/-/g, "_")} as wf1;\n` : "") +
@@ -829,6 +836,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   };
   write(join(src, "lib.rs"),
     "#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n" +
+    `pub static COMPONENT_COUNT: usize = ${emitted.length};\n` +
     rtReexports +
     "pub mod components {\n" + renderTree(root, 1) + "\n}\n");
   if (opts.mainRs) write(join(src, "main.rs"), opts.mainRs);

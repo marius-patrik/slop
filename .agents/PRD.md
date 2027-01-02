@@ -574,6 +574,29 @@ wf2/host-embed 15, host-component-semantics 5, rest <=2 each
 unresolved-import/procedure-raw/zod refine+transform 2 each,
 router/child/handler/import-meta/this/zod regex-cycle-lazy 1
 each) named in losses.json.
+Whole-app link (2027-01-02, VM jobs=1, desktop SSH down): fresh
+conversion (17,361 files, 3,437 components in 93 bins, 3,297
+procedures, 242 losses, bundle 53615e2f, DockFlow read-only
+verified) builds/links one binary — generated `app/` wires
+functions-rust + components-rust + server cli/axum surfaces
+(clap default, `serve [addr]` axum /rpc + MCP, `procedures`
+count; session via SLOP_SESSION_USER / x-slop-session-user,
+host obligation). Binary 470,665,424 bytes debug profile
+debug=0 at workspace root (without it: 2.54 GB binary, 41 GB
+target, >15 min link). Live: `procedures` 3,297 registered /
+3,297 mapped (11.1s incl. router-closure init; --help 0.22s,
+3,297 procedures), clap `health --output json` executes real
+handler (`database:not-configured, ok:false`), serve prints
+3,297/3,297 mapped + 3,437 components, POST /rpc/health 64ms,
+protected files.list unauthenticated 401 UNAUTHORIZED, unknown
+procedure 404, MCP tools/list 3,289 tools, MCP files.delete
+gated `_confirm` (not confirmed). Serve RSS 1.7 GB. Root fixes
+en route: router()/registry() no longer init_all every module
+(ESM closure only — unrelated .dev/client top-level side
+effects deadlocked dispatch), driver/emitCrate peak-memory
+drops (wf2 OOM), root debug=0 profile. Not verified: release
+profile size/startup, confirmed destructive MCP at scale
+(fixture proves), live DockFlow view.
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 

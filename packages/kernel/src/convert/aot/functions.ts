@@ -734,16 +734,28 @@ export async function convertFunctions(
   const routerPath = opts.router
     ? `${moduleRustPath(opts.router.module, emitModuleIds)}::${sanitizeIdent(opts.router.export)}`
     : null;
+  // ESM semantics: importing the router initializes its dependency
+  // closure only. init_all() also runs every unrelated module's
+  // top-level side effects (.dev scripts, client stores), which can
+  // block dispatch forever; ensure(router) is the exact closure.
+  const routerEnsure = opts.router && localIndexOf.has(opts.router.module)
+    ? (split
+      ? `${split.crateOf(opts.router.module).replace(/-/g, "_")}::__slop::init::ensure_${localIndexOf.get(opts.router.module)}();`
+      : `crate::__slop::init::ensure_${localIndexOf.get(opts.router.module)}();`)
+    : initAllCall;
   if ((opts.procedures?.length ?? 0) && !routerPath)
     losses.push({ tier: "T2", construct: "convert/procedure-router", file: "",
       line: 0, message: "procedures extracted but no converted router value named; dispatch cannot resolve handlers" });
   const registryRs =
     `// @generated: one registry — axum API, MCP tools and clap CLI derive from this list.\n` +
     `#![allow(dead_code)]\nuse crate::__slop::rt::{self, RegistryEntry, Value};\n` +
-    `pub fn registry() -> Vec<RegistryEntry> { ${initAllCall} vec![\n${registryEntries.join(",\n")}\n] }\n` +
+    // Entries are function pointers; each ensures its own module
+    // closure on call. No init_all: unrelated top-level side
+    // effects must not run (or block) to list the registry.
+    `pub fn registry() -> Vec<RegistryEntry> { vec![\n${registryEntries.join(",\n")}\n] }\n` +
     `pub static PROCEDURES: &[rt::ProcedureEntry] = &[\n${procedureRows.join(",\n")}\n];\n` +
     (routerPath
-      ? `pub fn router() -> Value { ${initAllCall} (*${routerPath}).clone() }\n` +
+      ? `pub fn router() -> Value { ${routerEnsure} (*${routerPath}).clone() }\n` +
         `pub fn procedure(id: &str) -> Option<&'static rt::ProcedureEntry> { PROCEDURES.iter().find(|p| p.id == id) }\n` +
         `/// Procedures whose handler resolves inside the converted router.\n` +
         `pub fn mapped_procedures() -> usize { let r = router(); PROCEDURES.iter().filter(|p| rt::procedure_at(&r, p.id).is_some()).count() }\n` +
