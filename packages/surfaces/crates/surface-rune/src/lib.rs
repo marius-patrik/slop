@@ -408,12 +408,40 @@ fn to_el_inh<S: Dispatch + 'static>(
         return e;
     }
     let inh = parent.child(n);
+    // Inline formatting: a non-flex box whose children are only
+    // text fragments ({doneCount} of {steps.length} done) is one
+    // inline text run, not a column of words. Stacking fragments
+    // made "0 of 5 done" 33x84 (widest word, four lines) and
+    // pushed every get-set-up row down 63px. Fragments arrive
+    // trimmed (JSX whitespace rules), so join with single spaces,
+    // matching the direct-text label reconstruction below.
+    let inline_text: Option<String> = {
+        let texts: Vec<&Node> = n.children.iter()
+            .filter(|c| c.kind == Kind::Text
+                && c.style.display.as_deref() != Some("none"))
+            .collect();
+        let plain = texts.iter().all(|c| c.style.font_size.is_none()
+            && c.style.color.is_none() && c.style.font_weight.is_none());
+        if texts.len() > 1 && plain
+            && !matches!(s.display.as_deref(),
+                Some("flex") | Some("inline-flex") | Some("grid"))
+            && s.flex_direction.is_none()
+            && n.children.iter().all(|c| c.kind == Kind::Text
+                || c.style.display.as_deref() == Some("none")
+                || (c.kind == Kind::Fragment && c.children.is_empty()))
+        {
+            Some(texts.iter().filter_map(|c| c.text.as_deref())
+                .collect::<Vec<_>>().join(" "))
+        } else { None }
+    };
     let container = matches!(
         n.kind,
         Kind::Fragment | Kind::Box | Kind::Row | Kind::Col | Kind::Grid
             | Kind::List | Kind::Table | Kind::Overlay
     );
-    let mut e = if container || !n.children.is_empty() {
+    let mut e = if let Some(t) = &inline_text {
+        text(t.clone())
+    } else if container || !n.children.is_empty() {
         if is_row(n) { row() } else { col() }
     } else if n.kind == Kind::Text {
         text(n.text.clone().unwrap_or_default())
@@ -766,7 +794,7 @@ fn to_el_inh<S: Dispatch + 'static>(
     if let Some(bg) = hover_bgs.get(path.as_slice()) {
         e = e.hover(rcolor(*bg));
     }
-    if n.kind == Kind::Text {
+    if n.kind == Kind::Text || inline_text.is_some() {
         e = e.font(text_style(n, &inh)).color(rcolor(inh.color));
         e = match s.white_space.as_deref() {
             Some("nowrap") | Some("pre") => e.nowrap(),
@@ -830,6 +858,10 @@ fn to_el_inh<S: Dispatch + 'static>(
                 handler: handler.clone(),
             });
         });
+    }
+    if inline_text.is_some() {
+        // Fragments already merged into the text element above.
+        return e;
     }
     // Flatten transparent fragments / display:none first: children
     // participate in this node's layout directly.
