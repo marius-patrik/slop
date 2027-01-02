@@ -207,11 +207,17 @@ describe("child component resolution", () => {
               <Tooltip.Trigger render={trigger} />
             </Tooltip.Root>
           </div>;
+        }
+        // ui wrapper shape: render forwarded through {...props}.
+        export function Trigger({ ...props }: any) {
+          return <Popover.Trigger data-slot="popover-trigger"
+            {...props} />;
         }`,
     }, {});
     const emitted = emitComponents(modules, components);
     const code = emitted.map((c) => c.code).join("\n");
     expect(code.match(/__rt_render_prop/g)).toHaveLength(2);
+    expect(code).toContain("__rt_host_render");
     // The render element is not also parked in attrs as JSON.
     expect(code).not.toContain('"render".to_string()');
     // data-slot is set by the primitive and wins over the

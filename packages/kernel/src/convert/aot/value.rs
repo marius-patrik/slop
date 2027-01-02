@@ -5570,6 +5570,23 @@ pub fn __rt_render_prop(render: &Value, children: Vec<Node>,
     }
 }
 
+/// Host primitive node with a possible spread-carried render
+/// element (ui wrappers forward {...props}): a render in any
+/// spread replaces the default node, otherwise the default node
+/// carries the children exactly as synthesized emission did.
+pub fn __rt_host_render(spreads: Vec<Value>, children: Vec<Node>,
+                        props: &Value, default: Node) -> Node {
+    for spread in &spreads {
+        let render = spread.get("render");
+        if !render.is_nullish() {
+            return __rt_render_prop(&render, children, props);
+        }
+    }
+    let mut node = default;
+    node.children = children;
+    node
+}
+
 fn materialize_in(mut n: Node, ancestors: &[Node],
     strip_pending: bool) -> Node {
     if let Some(id) = n.attrs.get("__lazy").and_then(|v| v.as_u64()) {
