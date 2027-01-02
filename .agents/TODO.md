@@ -31,6 +31,28 @@
       statusbar stray text, embed badge overlaps heading edge.
       Rune losses 110, TUI 289. Snapshots from desktop DockFlow
       checkout (newer CSS than VM reference checkout).
+      Iteration 5 approach (Patrik 2027-01-02): stop screenshot
+      defect-chasing, geometry-driven convergence. React reference
+      element geometry+computed styles (react-pixel.mjs probe:
+      identity path, box, display/flex/grid/overflow/line-height)
+      vs converted Rune boxes (snap JSON beside rune-shell.png),
+      matched by tree identity, deltas clustered by cause
+      (flex/grid/var/responsive/icon/cva), fix mechanism once per
+      cluster, re-measure numerically each iteration:
+      `node .dev/snapshots/pixel-diff.mjs geometry`.
+      Baseline (iter4 tree): reactBoxes 57, runeBoxes 0 (snap JSON
+      not yet captured), tree 498 nodes / 5 icons / 53 texts,
+      missingTexts 27 (menubar File/Edit/View/Window/Help,
+      omnibar, profile-picker cards). Pixel exact 20.84% is a
+      summary only; delta table is the work list.
+      Iter5 mechanism fixes landed: dynamic component values
+      materialize (registry Renderer/icon-map/render-prop; wf1 JSX
+      emitted tag name as string), viewport env
+      (innerWidth/matchMedia at 800x500), app-CSS selector rules,
+      custom breakpoints, promise child renders nothing,
+      surface-rune row derivation. After-measurement owed:
+      desktop emit/build/snap same checkout for both, geometry
+      delta table + pixel %.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
