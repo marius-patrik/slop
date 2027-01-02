@@ -285,6 +285,17 @@ let loopSeq = 0;
  *  closure, outside after capture, or the declaration itself for
  *  self-recursive const arrows like `const walk = () => walk()`). */
 export function analyzeCells(fn: Extract<Expr, { k: "fn" }>): Set<string> {
+  return analyzeCellsIn([fn.body, fn.exprBody],
+    fn.params.map((p) => p.pattern));
+}
+/** Same analysis for a statement list scope (module __init,
+ *  namespace body): top-level/block locals captured and assigned by
+ *  closures must be shared cells, exactly as in a function body. */
+export function analyzeCellsStmts(stmts: Stmt[]): Set<string> {
+  return analyzeCellsIn([stmts], []);
+}
+function analyzeCellsIn(roots: unknown[],
+    paramPatterns: Pattern[]): Set<string> {
   const declared = new Set<string>();
   const assigned = new Set<string>();
   const captured = new Set<string>();
@@ -299,7 +310,7 @@ export function analyzeCells(fn: Extract<Expr, { k: "fn" }>): Set<string> {
       default: break;
     }
   };
-  for (const p of fn.params) patternNames(p.pattern, declared);
+  for (const pat of paramPatterns) patternNames(pat, declared);
   const walk = (node: unknown, depth: number): void => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) { node.forEach((n) => walk(n, depth)); return; }
@@ -363,8 +374,7 @@ export function analyzeCells(fn: Extract<Expr, { k: "fn" }>): Set<string> {
       patternNames(n.catchParam as Pattern, declared);
     for (const v of Object.values(n)) walk(v, depth);
   };
-  walk(fn.body, 0);
-  walk(fn.exprBody, 0);
+  for (const root of roots) walk(root, 0);
   const cells = new Set<string>();
   for (const name of declared)
     if (captured.has(name) && assigned.has(name)) cells.add(name);
@@ -1673,7 +1683,8 @@ export function emitNamespaceBody(env: EmitEnv, scope: Scope, name: string,
   const inner = childScope(scope);
   inner.predeclared = undefined;
   inner.locals.add(name);
-  inner.cells ??= new Set();
+  inner.cells = new Set([...(inner.cells ?? []),
+    ...analyzeCellsStmts(body)]);
   inner.hoistedVars ??= new Set();
   for (const n of live) {
     inner.locals.add(n); inner.cells.add(n); inner.hoistedVars.add(n);

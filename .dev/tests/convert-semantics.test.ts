@@ -431,6 +431,31 @@ export function instanceChecks(): string {
   return out.join(";");
 }
 `);
+  writeFileSync(join(root, "src", "initcapture.ts"), `
+// Module-init block locals captured and assigned by closures (cells),
+// plus the release/gate shape in a function body.
+export const log: string[] = [];
+{
+  let count = 0;
+  const inc = () => { count += 1; };
+  inc(); inc();
+  log.push(String(count));
+  let rejected = false;
+  const failing = Promise.reject(new Error("x"));
+  failing.catch(() => { rejected = true; log.push(String(rejected)); });
+}
+export async function initCaptureChecks(): Promise<string> {
+  let release = (): void => undefined;
+  let released = false;
+  const gate = new Promise<void>((resolve) => {
+    release = () => { released = true; resolve(); };
+  });
+  release();
+  await gate;
+  await new Promise((r) => setTimeout(r, 1));
+  return [String(released), log.join(",")].join(";");
+}
+`);
   writeFileSync(join(root, "src", "b.ts"), `
 export const log: string[] = [];
 log.push("b");
@@ -501,6 +526,8 @@ fn main() {
     let p = converted_app::src::r#async::asyncChecks(&[]);
     assert_eq!(rt::await_value(p).to_string_js(),
         "ab;xy;nope;cd;p;q;clean1=;r;clean2=B;u;v");
+    let p2 = converted_app::src::initcapture::initCaptureChecks(&[]);
+    assert_eq!(rt::await_value(p2).to_string_js(), "true;2,true");
     println!("semantics smoke ok");
 }
 `);

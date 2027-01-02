@@ -14,7 +14,8 @@ import { discoverFiles, scanAppCssFiles } from "../frontend/project";
 import { lowerModule } from "../frontend/lower";
 import { loadAliases, makeAssetCssReader, makeResolver } from "../frontend/resolve";
 import {
-  bindPattern, emitExpr, emitFnBody, emitImportValue, emitInterface,
+  analyzeCellsStmts, bindPattern, emitExpr, emitFnBody, emitImportValue,
+  emitInterface,
   emitNamespaceBody, emitStmts, emitTypedWrapper, identLocal,
   loss, makeEnv, rustStr, sanitizeIdent, sanitizeMod, schemaForType,
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
@@ -1129,7 +1130,10 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
   // calls it unconditionally, and data modules (JSON) have no
   // init statements but are still import targets.
   {
-    const scope = { locals: new Set<string>() };
+    // Module-init locals captured+assigned by closures are shared
+    // cells, same analysis as a function body.
+    const scope = { locals: new Set<string>(),
+      cells: analyzeCellsStmts(initStmts) };
     const body = initStmts.length ? emitStmts(env, scope, initStmts) : "";
     lines.push(`pub fn __init() -> Value { ${body} Value::Undefined }`);
   }
