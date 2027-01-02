@@ -44,7 +44,7 @@
       ranked by screen impact.
 - [ ] Whole components crate compile without OOM (bin partitioning);
       single 212 MB crate check on desktop exceeded 25 min.
-- [ ] Losses remaining 2,419 total (2027-01-02): icon-paths 555,
+- [ ] Losses remaining 2,418 total (2027-01-02): icon-paths 555,
       custom-hook-host 226, host-import 195, dynamic-import 147x2
       stages, host-component-semantics 141, top-level-destructure
       132, tagged-template 129, regex 107.
