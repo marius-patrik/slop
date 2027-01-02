@@ -24,9 +24,13 @@ import {
 // preset-definition does not import this module, so no cycle: the
 // harvest -> definition bridge below derives from its schema.
 import {
-  packageFromDefinition, validateDefinition,
+  IR_TYPE_KIND, packageFromDefinition, specFromDefinition,
+  validateDefinition,
   type LanguageDefinition, type NodeMapEntry,
 } from "./preset-definition";
+// Framing stays canonical in lsp-client; its import of LspTransport
+// from this module is type-only, so this is not a runtime cycle.
+import { frameMessage, LspFrameParser } from "./lsp-client";
 
 // ---------------------------------------------------------------- input
 
@@ -283,7 +287,7 @@ export function bootstrapFromLsp(input: LspHarvestInput): LspBootstrapResult {
   // Proposal aggregation: same key+target from several evidence kinds
   // merges, confidence rises slightly, never reaches 1 (unconfirmed).
   const byKeyTarget = new Map<string, PresetMappingProposal>();
-  const propose = (p: Omit<PresetMappingProposal, "provenance" | "tier"> & { heuristic?: boolean }) => {
+  const propose = (p: Omit<PresetMappingProposal, "provenance" | "tier"> & { heuristic?: boolean; source?: string }) => {
     const id = `${p.key} ${p.target}`;
     const prev = byKeyTarget.get(id);
     if (prev) {
@@ -296,7 +300,8 @@ export function bootstrapFromLsp(input: LspHarvestInput): LspBootstrapResult {
       confidence: Math.min(0.95, p.confidence), evidence: p.evidence.slice(0, 8),
       classification: p.classification, note: p.note,
       provenance: {
-        source: p.heuristic ? "lsp-harvest+keyword-heuristic" : "lsp-harvest",
+        source: p.source ?? (p.heuristic
+          ? "lsp-harvest+keyword-heuristic" : "lsp-harvest"),
         confirmed: false, ref: serverRef,
       },
     });
@@ -343,11 +348,25 @@ export function bootstrapFromLsp(input: LspHarvestInput): LspBootstrapResult {
   // completion -> keywords, print call, type names
   const completionItems = asArray(isObj(input.completion) ? input.completion.items : input.completion);
   const keywords = new Set<string>(), typeLabels = new Set<string>();
+  // Declared-detail annotations: a definition-generated server marks
+  // completion items with detail "slop-spec:<field>" (or
+  // "slop-spec:type:<kind>") stating the spec role of the label.
+  // That is explicit server declaration, not a keyword heuristic, so
+  // it outranks heuristic guesses below — but it is still harvest
+  // evidence, unconfirmed like everything else here. Real servers'
+  // signature details never match the anchored pattern.
+  const declared = new Map<string, string>();
   let printCandidate: string | undefined, skippedItems = 0;
   for (const item of completionItems) {
     if (!isObj(item) || typeof item.label !== "string") { skippedItems++; continue; }
     const kindName = typeof item.kind === "number" ? COMPLETION_KIND[item.kind] : undefined;
     const label = item.label.trim();
+    const detailMatch = typeof item.detail === "string"
+      ? /^slop-spec:(fn|letConst|letVar|print|trueLit|falseLit|nullLit|type:(?:int|float|bool|string|void|any))$/
+          .exec(item.detail.trim())
+      : null;
+    if (detailMatch && /^[A-Za-z_][A-Za-z0-9_.]*$/.test(label))
+      declared.set(detailMatch[1]!, label);
     if (kindName === "Keyword") keywords.add(label);
     if (kindName && ["Class", "Struct", "Interface", "TypeParameter"].includes(kindName)) typeLabels.add(label);
     if ((kindName === "Function" || kindName === "Method") && PRINT_CALLS.includes(label))
@@ -362,25 +381,57 @@ export function bootstrapFromLsp(input: LspHarvestInput): LspBootstrapResult {
 
   // Keyword heuristics over completion keywords (+ symbol details for types)
   const pickKeyword = (table: string[], field: string): string | undefined => {
+    if (declared.has(field)) return undefined; // declared detail below
     const hit = table.find((k) => keywords.has(k));
     if (hit) propose({ key: `keyword/${field}`, target: hit, confidence: 0.55, heuristic: true,
       classification: "keyword", evidence: [`completion keyword "${hit}" matches known ${field} keywords`] });
     return hit;
   };
-  const fn = pickKeyword(FN_KEYWORDS, "fn");
-  const letConst = pickKeyword(LET_CONST_KEYWORDS, "letConst");
-  const letVar = pickKeyword(LET_VAR_KEYWORDS, "letVar");
-  const trueLit = keywords.has("true") ? "true" : undefined;
-  const falseLit = keywords.has("false") ? "false" : undefined;
-  const nullLit = ["null", "nil", "None", "none", "undefined"].find((k) => keywords.has(k));
+  let fn = pickKeyword(FN_KEYWORDS, "fn");
+  let letConst = pickKeyword(LET_CONST_KEYWORDS, "letConst");
+  let letVar = pickKeyword(LET_VAR_KEYWORDS, "letVar");
+  let trueLit = keywords.has("true") ? "true" : undefined;
+  let falseLit = keywords.has("false") ? "false" : undefined;
+  let nullLit = ["null", "nil", "None", "none", "undefined"].find((k) => keywords.has(k));
   for (const [field, lit] of [["trueLit", trueLit], ["falseLit", falseLit], ["nullLit", nullLit]] as const)
-    if (lit) propose({ key: `keyword/${field}`, target: lit, confidence: 0.6, heuristic: true,
+    if (lit && !declared.has(field)) propose({ key: `keyword/${field}`, target: lit, confidence: 0.6, heuristic: true,
       classification: "keyword", evidence: [`completion keyword "${lit}"`] });
-  if (printCandidate)
+  if (printCandidate && !declared.has("print"))
     propose({ key: "call/print", target: printCandidate, confidence: 0.65, heuristic: true,
       classification: "call", evidence: [`completion offers "${printCandidate}"`] });
 
+  // Declared detail outranks heuristics: the server stated the role.
+  // A disagreement is named, never silently merged.
+  const declaredField = (field: string, heuristic: string | undefined,
+      key: string, classification: ProposalClassification) => {
+    const label = declared.get(field);
+    if (!label) return heuristic;
+    if (heuristic && heuristic !== label)
+      warnings.push({ code: "SLOP-LSP-008",
+        message: `declared detail for "${field}" is "${label}", ` +
+          `keyword heuristic guessed "${heuristic}" — declared wins, author must adjudicate` });
+    propose({ key, target: label, confidence: 0.8, classification,
+      source: "lsp-harvest+declared-detail",
+      evidence: [`completion "${label}" detail="slop-spec:${field}" (server-declared spec role)`] });
+    return label;
+  };
+  fn = declaredField("fn", fn, "keyword/fn", "keyword");
+  letConst = declaredField("letConst", letConst, "keyword/letConst", "keyword");
+  letVar = declaredField("letVar", letVar, "keyword/letVar", "keyword");
+  trueLit = declaredField("trueLit", trueLit, "keyword/trueLit", "keyword");
+  falseLit = declaredField("falseLit", falseLit, "keyword/falseLit", "keyword");
+  nullLit = declaredField("nullLit", nullLit, "keyword/nullLit", "keyword");
+  printCandidate = declaredField("print", printCandidate, "call/print", "call");
+
   const types: LanguageSpec["types"] = {};
+  for (const [field, label] of declared) {
+    if (!field.startsWith("type:")) continue;
+    const irKind = field.slice("type:".length) as keyof LanguageSpec["types"];
+    types[irKind] = label;
+    propose({ key: `type/${irKind}`, target: label, confidence: 0.8,
+      classification: "type", source: "lsp-harvest+declared-detail",
+      evidence: [`completion "${label}" detail="slop-spec:${field}" (server-declared spec role)`] });
+  }
   const detailTypes = symbols.flatMap((s) => (s.detail ?? "").match(/[A-Za-z][A-Za-z0-9]*/g) ?? []);
   for (const label of [...typeLabels, ...detailTypes]) {
     const irKind = TYPE_NAMES[label];
@@ -710,7 +761,10 @@ export async function harvestViaSpawner(
 // ------------------------------------------------- definition bridge
 
 export type DefinitionLspOptions = {
-  command: string; args?: string[]; pin?: string; languageId?: string;
+  /** External server command. Absent only when `generated` is true:
+   *  the server was generated from a definition, no binary exists. */
+  command?: string; args?: string[]; pin?: string; languageId?: string;
+  generated?: boolean;
 };
 
 /**
@@ -763,9 +817,14 @@ export function definitionFromHarvest(
     }
   }
   print ??= result.specDraft.print;
-  const lsp = opts?.lsp ?? (result.server.command
-    ? { command: result.server.command, pin: result.server.version }
-    : undefined);
+  const lsp = opts?.lsp?.generated
+    ? { generated: true, languageId: opts.lsp.languageId }
+    : opts?.lsp?.command
+      ? { command: opts.lsp.command, args: opts.lsp.args,
+          pin: opts.lsp.pin, languageId: opts.lsp.languageId }
+      : result.server.command
+        ? { command: result.server.command, pin: result.server.version }
+        : undefined;
   const def: LanguageDefinition = {
     schema: "slop.language-definition/1",
     id: result.language.id,
@@ -841,10 +900,12 @@ export async function addLanguageViaLsp(
   const result = await harvestViaTransport(transport, {
     ...harvestOpts,
     languageId: harvestOpts.languageId ?? lsp?.languageId,
-    server: harvestOpts.server ?? (lsp
-      ? { command: [lsp.command, ...(lsp.args ?? [])].join(" "),
-          version: lsp.pin }
-      : undefined),
+    server: harvestOpts.server ?? (lsp?.generated
+      ? { command: `slop-generated:${harvestOpts.language.id ?? harvestOpts.language.name}` }
+      : lsp?.command
+        ? { command: [lsp.command, ...(lsp.args ?? [])].join(" "),
+            version: lsp.pin }
+        : undefined),
   });
   const definition = definitionFromHarvest(result, { semantics, lsp });
   // packageFromDefinition stamps provenance "definition, confirmed";
@@ -886,10 +947,539 @@ export async function addLanguageViaLsp(
     ...(specMissing.length
       ? [`supply the spec fields harvest could not evidence: ${specMissing.join(", ")}`]
       : []),
-    ...(lsp?.pin
-      ? []
-      : ["pin the LSP server version (identity.lsp.pin) so re-harvests " +
-         "are reproducible"]),
+    ...(lsp?.generated
+      ? ["no external LSP binary exists for this language; the harvested " +
+         "server was generated from the definition and is lexical only " +
+         "(no parser, typechecker, or semantic diagnostics)"]
+      : lsp?.pin
+        ? []
+        : ["pin the LSP server version (identity.lsp.pin) so re-harvests " +
+           "are reproducible"]),
   ];
   return { result, definition, packageDraft, nextSteps };
+}
+
+// ------------------------------------------- definition -> preset/server
+//
+// The invented-language path: a language with no toolchain at all is
+// still just a LanguageDefinition. presetFromDefinition derives the
+// executable spec preset from its tables; createDefinitionLspServer
+// generates a lexical LSP server from the same tables, which the
+// add-language harvest above then reads back like any other server.
+// Nothing language-specific lives in this code — swap the definition
+// and the preset and server change with it.
+
+/**
+ * Derive the executable LanguagePreset from a definition: spec
+ * fields via specFromDefinition, lift/emit via the generic spec
+ * engine. Side effect (documented, explicit): registers globally in
+ * src/preset.ts under lang/<name>, so the definition id must be
+ * exactly that — a mismatch is a named refusal, not a silent rename.
+ * A declared " -> " return arrow is normalised to ": " before the
+ * spec lift's keyword pass, driven by idioms.retArrow as data.
+ */
+export function presetFromDefinition(def: LanguageDefinition): LanguagePreset {
+  validateDefinition(def);
+  const expectedId = `lang/${def.name.toLowerCase()}`;
+  if (def.id !== expectedId)
+    throw new Error(
+      `SLOP-DEF-014 ${def.id}: presetFromDefinition refused, spec preset ` +
+      `registers as ${expectedId}; rename the definition or materialize by hand`);
+  const preset = presetFromSpec(specFromDefinition(def));
+  if (def.idioms.calls) {
+    preset.emitCalls = { ...def.idioms.calls };
+    preset.liftCalls = Object.fromEntries(
+      Object.entries(def.idioms.calls).map(([ir, spelling]) => [spelling, ir]));
+  }
+  if (def.idioms.retArrow?.includes("->")) {
+    const lift = preset.lift.bind(preset);
+    preset.lift = (source: string) => lift(source.replace(
+      /\)\s*->\s*([A-Za-z_][\w<>[\], ]*?)\s*\{/g, "): $1 {"));
+  }
+  return preset;
+}
+
+export interface DefinitionLspServer {
+  /** Feed one JSON-RPC message; get responses/notifications back. */
+  handle(message: unknown): unknown[];
+  readonly exited: boolean;
+  readonly exitCode: number | null;
+  readonly shutdownReceived: boolean;
+}
+
+export const DEFINITION_LSP_TOKEN_TYPES = [
+  "keyword", "function", "struct", "enum", "interface", "variable", "type",
+] as const;
+export const DEFINITION_LSP_TOKEN_MODIFIERS = ["declaration", "readonly"] as const;
+
+/** IR construct -> editor rendering for declaration keywords. */
+const DECL_IR: Record<string, { symbolKind: number; tokenType: string }> = {
+  "ir:fn": { symbolKind: 12, tokenType: "function" },
+  "ir:struct": { symbolKind: 23, tokenType: "struct" },
+  "ir:enum": { symbolKind: 10, tokenType: "enum" },
+  "ir:const": { symbolKind: 14, tokenType: "variable" },
+  "ir:let": { symbolKind: 13, tokenType: "variable" },
+};
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Generate a lexical LSP server from a language definition — the
+ * server for a language that has none (identity.lsp.generated).
+ * Everything it knows derives from the definition tables: nodeMap
+ * keywords spell declarations and refused constructs, idioms spell
+ * fn/let/literals/print, types spell type names, emit syntax adds
+ * its keywords. Completion items carry slop-spec:<field> detail so
+ * the harvest can recover spec roles explicitly.
+ *
+ * Honest limit: this is a lexical surface, not a parser or
+ * typechecker. Diagnostics are refused-construct keywords and
+ * unbalanced delimiters only; there are no semantic diagnostics,
+ * because no semantics engine exists for the definition to derive
+ * one from.
+ */
+export function createDefinitionLspServer(
+  def: LanguageDefinition,
+): DefinitionLspServer {
+  validateDefinition(def);
+  const tail = def.id.split("/").pop()!;
+  const lineComment = def.emit?.syntax.lineComment ?? "//";
+
+  type DeclSpec = { keyword: string; construct: string; to: string;
+    symbolKind: number; tokenType: string; readonly: boolean };
+  const declSpecs: DeclSpec[] = [];
+  for (const [construct, entry] of Object.entries(def.syntax.nodeMap)) {
+    const decl = entry.to ? DECL_IR[entry.to] : undefined;
+    if (entry.keyword && decl) {
+      const readonly = entry.keyword === def.idioms.letConst;
+      declSpecs.push({ keyword: entry.keyword, construct, to: entry.to!,
+        ...decl, symbolKind: readonly ? 14 : decl.symbolKind, readonly });
+    }
+  }
+  const addDecl = (keyword: string | undefined, to: string) => {
+    if (keyword && IDENT.test(keyword) &&
+        !declSpecs.some((d) => d.keyword === keyword))
+      declSpecs.push({ keyword, construct: `idioms/${to.slice(3)}`, to,
+        ...DECL_IR[to]!, readonly: keyword === def.idioms.letConst });
+  };
+  addDecl(def.idioms.fn, "ir:fn");
+  addDecl(def.idioms.letConst, "ir:const");
+  addDecl(def.idioms.letVar, "ir:let");
+
+  const keywordConstruct = new Map<string, string>();
+  for (const [construct, entry] of Object.entries(def.syntax.nodeMap))
+    if (entry.keyword) keywordConstruct.set(entry.keyword, construct);
+  const keywords = new Set<string>(keywordConstruct.keys());
+  for (const kw of [def.idioms.fn, def.idioms.letConst, def.idioms.letVar,
+      def.idioms.literals?.true, def.idioms.literals?.false,
+      def.idioms.literals?.null,
+      def.emit?.syntax.fn, def.emit?.syntax.let, def.emit?.syntax.letMut,
+      def.emit?.syntax.struct, def.emit?.syntax.enum, def.emit?.syntax.trait,
+      def.emit?.syntax.impl, def.emit?.syntax.match])
+    if (kw && IDENT.test(kw.trim())) keywords.add(kw.trim());
+  const typeNames = Object.keys(def.types).filter((t) => IDENT.test(t));
+  const calls = def.idioms.calls ?? {};
+  const refused = Object.entries(def.syntax.nodeMap)
+    .filter(([, e]) => e.to === null && e.keyword)
+    .map(([construct, e]) => ({ construct, keyword: e.keyword!, refuse: e.refuse! }));
+
+  const documents = new Map<string, { text: string; version?: number }>();
+  let shutdownReceived = false, exited = false, exitCode: number | null = null;
+
+  // Mask strings and line comments with spaces, preserving offsets,
+  // so lexical scans never fire inside them.
+  const mask = (text: string): string => text.split("\n").map((line) => {
+    let out = "", i = 0;
+    while (i < line.length) {
+      if (line.startsWith(lineComment, i)) { out += " ".repeat(line.length - i); break; }
+      const ch = line[i]!;
+      if (ch === '"' || ch === "'") {
+        let j = i + 1;
+        while (j < line.length && line[j] !== ch) { if (line[j] === "\\") j++; j++; }
+        const end = Math.min(j + 1, line.length);
+        out += " ".repeat(end - i); i = end;
+      } else { out += ch; i++; }
+    }
+    return out;
+  }).join("\n");
+
+  const range = (line: number, start: number, end: number) => ({
+    start: { line, character: start }, end: { line, character: end } });
+
+  type Symbol = { name: string; kind: number; detail: string;
+    range: ReturnType<typeof range>; selectionRange: ReturnType<typeof range>;
+    tokenType: string; readonly: boolean; construct: string };
+  const symbolsFor = (text: string): Symbol[] => {
+    const masked = mask(text).split("\n");
+    const original = text.split("\n");
+    const out: Symbol[] = [];
+    masked.forEach((line, lineNo) => {
+      for (const spec of declSpecs) {
+        const m = new RegExp(
+          `^\\s*(?:[A-Za-z_][A-Za-z0-9_]*\\s+)?${escapeRegExp(spec.keyword)}\\s+([A-Za-z_][A-Za-z0-9_]*)`,
+        ).exec(line);
+        if (!m) continue;
+        const start = line.indexOf(m[1]!, m.index + m[0].length - m[1]!.length);
+        out.push({ name: m[1]!, kind: spec.symbolKind,
+          detail: original[lineNo]!.trim().slice(0, 120),
+          range: range(lineNo, start, start + m[1]!.length),
+          selectionRange: range(lineNo, start, start + m[1]!.length),
+          tokenType: spec.tokenType, readonly: spec.readonly,
+          construct: spec.construct });
+        break;
+      }
+    });
+    return out;
+  };
+
+  const diagnosticsFor = (text: string) => {
+    const masked = mask(text);
+    const diagnostics: { range: ReturnType<typeof range>; severity: number;
+      code: string; source: string; message: string }[] = [];
+    masked.split("\n").forEach((line, lineNo) => {
+      for (const r of refused)
+        for (const m of line.matchAll(
+            new RegExp(`\\b${escapeRegExp(r.keyword)}\\b`, "g")))
+          diagnostics.push({
+            range: range(lineNo, m.index, m.index + r.keyword.length),
+            severity: 1, code: "SLOP-LSP-202", source: def.id,
+            message: `refused-construct: ${r.construct} (${r.keyword}) — ${r.refuse}` });
+    });
+    const pairs: Record<string, string> = { "}": "{", ")": "(", "]": "[" };
+    const stack: { ch: string; line: number; character: number }[] = [];
+    masked.split("\n").forEach((line, lineNo) => {
+      [...line].forEach((ch, character) => {
+        if ("{[(".includes(ch)) stack.push({ ch, line: lineNo, character });
+        else if (pairs[ch]) {
+          if (stack.pop()?.ch !== pairs[ch])
+            diagnostics.push({ range: range(lineNo, character, character + 1),
+              severity: 1, code: "SLOP-LSP-203", source: def.id,
+              message: `unbalanced-delimiter: "${ch}" without matching "${pairs[ch]}"` });
+        }
+      });
+    });
+    for (const open of stack)
+      diagnostics.push({ range: range(open.line, open.character, open.character + 1),
+        severity: 1, code: "SLOP-LSP-203", source: def.id,
+        message: `unbalanced-delimiter: "${open.ch}" never closed` });
+    return diagnostics;
+  };
+
+  const occurrences = (text: string, word: string) => {
+    const out: ReturnType<typeof range>[] = [];
+    mask(text).split("\n").forEach((line, lineNo) => {
+      for (const m of line.matchAll(new RegExp(`\\b${escapeRegExp(word)}\\b`, "g")))
+        out.push(range(lineNo, m.index, m.index + word.length));
+    });
+    return out;
+  };
+
+  const wordAt = (text: string, position?: { line: number; character: number }) => {
+    if (!position) return undefined;
+    const line = text.split("\n")[position.line] ?? "";
+    const m = [...line.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)]
+      .find((x) => x.index <= position.character &&
+        position.character <= x.index + x[0].length);
+    return m?.[0];
+  };
+
+  const completionItems = (text: string) => {
+    const items: { label: string; kind: number; detail: string }[] = [];
+    const specItem = (label: string | undefined, field: string, kind = 14) => {
+      if (label && IDENT.test(label))
+        items.push({ label, kind, detail: `slop-spec:${field}` });
+    };
+    specItem(def.idioms.fn, "fn");
+    specItem(def.idioms.letConst, "letConst");
+    specItem(def.idioms.letVar, "letVar");
+    specItem(def.idioms.literals?.true, "trueLit");
+    specItem(def.idioms.literals?.false, "falseLit");
+    specItem(def.idioms.literals?.null, "nullLit");
+    for (const [ir, spelling] of Object.entries(calls))
+      items.push({ label: spelling, kind: 3,
+        detail: ir === "print" ? "slop-spec:print" : `slop-spec:call:${ir}` });
+    const seenKinds = new Set<string>();
+    for (const [source, t] of Object.entries(def.types)) {
+      if (!IDENT.test(source)) continue;
+      const to = typeof t === "string" ? t : t.to;
+      const kind = IR_TYPE_KIND[to];
+      const declaredKind = kind && !seenKinds.has(kind) ? kind : undefined;
+      if (kind) seenKinds.add(kind);
+      items.push({ label: source, kind: 7,
+        detail: declaredKind ? `slop-spec:type:${declaredKind}`
+          : `${def.id} type -> ${to}` });
+    }
+    const offered = new Set(items.map((i) => i.label));
+    for (const kw of [...keywords].sort())
+      if (!offered.has(kw))
+        items.push({ label: kw, kind: 14,
+          detail: keywordConstruct.has(kw)
+            ? `${def.id} keyword -> ${keywordConstruct.get(kw)}`
+            : `${def.id} keyword` });
+    const completionKind: Record<number, number> =
+      { 12: 3, 23: 22, 10: 13, 14: 21, 13: 6 };
+    for (const s of symbolsFor(text))
+      if (!offered.has(s.name))
+        items.push({ label: s.name,
+          kind: completionKind[s.kind] ?? 6, detail: s.detail });
+    return items;
+  };
+
+  const semanticTokens = (text: string) => {
+    type Tok = { line: number; character: number; length: number;
+      type: string; modifiers: number; priority: number };
+    const toks: Tok[] = [];
+    for (const s of symbolsFor(text))
+      toks.push({ line: s.range.start.line, character: s.range.start.character,
+        length: s.name.length, type: s.tokenType,
+        modifiers: 1 | (s.readonly ? 2 : 0), priority: 0 });
+    const add = (word: string, type: string, priority: number) => {
+      for (const r of occurrences(text, word))
+        toks.push({ line: r.start.line, character: r.start.character,
+          length: word.length, type, modifiers: 0, priority });
+    };
+    for (const spelling of Object.values(calls)) add(spelling, "function", 1);
+    for (const t of typeNames) add(t, "type", 2);
+    for (const kw of keywords) add(kw, "keyword", 3);
+    toks.sort((a, b) => a.line - b.line || a.character - b.character ||
+      a.priority - b.priority);
+    const data: number[] = [];
+    let prevLine = 0, prevChar = 0, acceptedEnd = -1, acceptedLine = -1;
+    for (const tok of toks) {
+      if (tok.line === acceptedLine && tok.character < acceptedEnd) continue;
+      const dLine = tok.line - prevLine;
+      data.push(dLine, dLine === 0 ? tok.character - prevChar : tok.character,
+        tok.length,
+        (DEFINITION_LSP_TOKEN_TYPES as readonly string[]).indexOf(tok.type),
+        tok.modifiers);
+      prevLine = tok.line; prevChar = tok.character;
+      acceptedLine = tok.line; acceptedEnd = tok.character + tok.length;
+    }
+    return { data };
+  };
+
+  const hoverFor = (text: string, word: string | undefined) => {
+    if (!word) return null;
+    const md = (value: string) => ({ contents: { kind: "markdown", value } });
+    const typeEntry = def.types[word];
+    if (typeEntry)
+      return md(`**${word}** — ${def.id} type -> ` +
+        `\`${typeof typeEntry === "string" ? typeEntry : typeEntry.to}\``);
+    const construct = keywordConstruct.get(word);
+    if (construct) {
+      const entry = def.syntax.nodeMap[construct]!;
+      return md(`**${word}** — ${def.id} ${construct} -> ` +
+        (entry.to ? `\`${entry.to}\`` : `refused: ${entry.refuse}`));
+    }
+    const callIr = Object.entries(calls).find(([, s]) => s === word)?.[0];
+    if (callIr) return md(`**${word}** — ${def.id} spelling of \`${callIr}\``);
+    const symbol = symbolsFor(text).find((s) => s.name === word);
+    if (symbol) return md(`**${word}** — ${symbol.construct} declaration\n\n\`${symbol.detail}\``);
+    if (keywords.has(word)) return md(`**${word}** — ${def.id} keyword`);
+    return null;
+  };
+
+  const result = (id: unknown, value: unknown) =>
+    ({ jsonrpc: "2.0", id, result: value });
+  const error = (id: unknown, code: number, message: string) =>
+    ({ jsonrpc: "2.0", id, error: { code, message } });
+  const publish = (uri: string) => {
+    const doc = documents.get(uri);
+    return { jsonrpc: "2.0", method: "textDocument/publishDiagnostics",
+      params: { uri, version: doc?.version,
+        diagnostics: doc ? diagnosticsFor(doc.text) : [] } };
+  };
+
+  const handle = (message: unknown): unknown[] => {
+    if (!isObj(message) || typeof message.method !== "string") return [];
+    const { id, method } = message as { id?: unknown; method: string };
+    const params = isObj(message.params) ? message.params : {};
+    const isRequest = id !== undefined && id !== null;
+    if (method === "exit") {
+      exited = true;
+      exitCode = shutdownReceived ? 0 : 1;
+      return [];
+    }
+    if (shutdownReceived)
+      return isRequest ? [error(id, -32600, "server shut down")] : [];
+    const textDocument = isObj(params.textDocument) ? params.textDocument : {};
+    const uri = typeof textDocument.uri === "string" ? textDocument.uri : "";
+    const doc = documents.get(uri);
+    const text = doc?.text ?? "";
+    const position = isObj(params.position)
+      ? params.position as { line: number; character: number } : undefined;
+    switch (method) {
+      case "initialize":
+        return [result(id, {
+          capabilities: {
+            textDocumentSync: { openClose: true, change: 1 },
+            documentSymbolProvider: true,
+            hoverProvider: true,
+            definitionProvider: true,
+            referencesProvider: true,
+            completionProvider: {},
+            diagnosticProvider: { interFileDependencies: false,
+              workspaceDiagnostics: false },
+            signatureHelpProvider: { triggerCharacters: ["("] },
+            semanticTokensProvider: {
+              legend: { tokenTypes: [...DEFINITION_LSP_TOKEN_TYPES],
+                tokenModifiers: [...DEFINITION_LSP_TOKEN_MODIFIERS] },
+              full: true,
+            },
+          },
+          serverInfo: { name: `slop-generated-${tail}-lsp`,
+            version: def.version },
+        })];
+      case "initialized":
+        return [];
+      case "shutdown":
+        shutdownReceived = true;
+        return [result(id, null)];
+      case "textDocument/didOpen":
+      case "textDocument/didChange": {
+        const changes = asArray(params.contentChanges);
+        const changeText = isObj(changes[changes.length - 1])
+          ? (changes[changes.length - 1] as { text?: unknown }).text
+          : undefined;
+        documents.set(uri, {
+          text: typeof textDocument.text === "string" ? textDocument.text
+            : typeof changeText === "string" ? changeText : text,
+          version: typeof textDocument.version === "number"
+            ? textDocument.version : undefined,
+        });
+        return [publish(uri)];
+      }
+      case "textDocument/didClose":
+        documents.delete(uri);
+        return [{ jsonrpc: "2.0", method: "textDocument/publishDiagnostics",
+          params: { uri, diagnostics: [] } }];
+      case "textDocument/documentSymbol":
+        return [result(id, symbolsFor(text).map(
+          ({ tokenType: _t, readonly: _r, construct: _c, ...s }) => s))];
+      case "textDocument/semanticTokens/full":
+        return [result(id, semanticTokens(text))];
+      case "textDocument/completion":
+        return [result(id, { isIncomplete: false, items: completionItems(text) })];
+      case "textDocument/hover":
+        return [result(id, hoverFor(text, wordAt(text, position)))];
+      case "textDocument/definition": {
+        const word = wordAt(text, position);
+        const symbol = symbolsFor(text).find((s) => s.name === word);
+        return [result(id, symbol ? [{ uri, range: symbol.range }] : [])];
+      }
+      case "textDocument/references": {
+        const word = wordAt(text, position);
+        if (!word) return [result(id, [])];
+        const includeDeclaration = isObj(params.context) &&
+          params.context.includeDeclaration === true;
+        const symbol = symbolsFor(text).find((s) => s.name === word);
+        return [result(id, occurrences(text, word)
+          .filter((r) => includeDeclaration || !symbol ||
+            r.start.line !== symbol.range.start.line ||
+            r.start.character !== symbol.range.start.character)
+          .map((r) => ({ uri, range: r })))];
+      }
+      case "textDocument/signatureHelp": {
+        const word = wordAt(text, position);
+        const symbol = symbolsFor(text).find((s) => s.name === word);
+        return [result(id, symbol
+          ? { signatures: [{ label: symbol.detail }], activeSignature: 0,
+              activeParameter: 0 }
+          : null)];
+      }
+      case "textDocument/diagnostic":
+        return [result(id, { kind: "full", items: diagnosticsFor(text) })];
+      default:
+        return isRequest
+          ? [error(id, -32601, `method not supported by generated ${def.id} server: ${method}`)]
+          : [];
+    }
+  };
+
+  return {
+    handle,
+    get exited() { return exited; },
+    get exitCode() { return exitCode; },
+    get shutdownReceived() { return shutdownReceived; },
+  };
+}
+
+/**
+ * In-process LspTransport over a generated definition server, so
+ * addLanguageViaLsp/harvestViaTransport run against it unchanged.
+ * Diagnostics publish synchronously on open/change and are collected
+ * per URI like the real client's.
+ */
+export function definitionLspTransport(def: LanguageDefinition):
+    LspTransport & { diagnostics(uri: string): unknown[] } {
+  const server = createDefinitionLspServer(def);
+  const diagnosticsByUri = new Map<string, unknown[]>();
+  let nextId = 1;
+  const collect = (messages: unknown[]) => {
+    for (const m of messages) {
+      if (!isObj(m) || m.method !== "textDocument/publishDiagnostics") continue;
+      const p = isObj(m.params) ? m.params : {};
+      if (typeof p.uri === "string")
+        diagnosticsByUri.set(p.uri, asArray(p.diagnostics));
+    }
+  };
+  return {
+    async request(method, params) {
+      const id = nextId++;
+      const messages = server.handle({ jsonrpc: "2.0", id, method, params });
+      collect(messages);
+      const response = messages.find((m) => isObj(m) && m.id === id) as
+        { result?: unknown; error?: { message: string } } | undefined;
+      if (response?.error) throw new Error(response.error.message);
+      return response?.result ?? null;
+    },
+    notify(method, params) {
+      collect(server.handle({ jsonrpc: "2.0", method, params }));
+    },
+    diagnostics: (uri) => diagnosticsByUri.get(uri) ?? [],
+    async waitDiagnostics(uri) {
+      return diagnosticsByUri.get(uri) ?? [];
+    },
+    async dispose() {
+      collect(server.handle({ jsonrpc: "2.0", id: nextId++, method: "shutdown" }));
+      server.handle({ jsonrpc: "2.0", method: "exit" });
+    },
+  };
+}
+
+export type DefinitionLspServeOptions = {
+  input?: AsyncIterable<Uint8Array | string>;
+  write?: (chunk: Uint8Array) => void | Promise<void>;
+  exit?: boolean;
+};
+
+/**
+ * Stdio loop for a generated definition server, mirroring serveIrLsp:
+ * framed JSON-RPC in, framed responses out, resolves with the LSP
+ * exit code. This is what makes the generated server harvestable
+ * live as a real subprocess, not only in-process.
+ */
+export async function serveDefinitionLsp(
+  def: LanguageDefinition,
+  opts: DefinitionLspServeOptions = {},
+): Promise<number> {
+  const server = createDefinitionLspServer(def);
+  const parser = new LspFrameParser();
+  const input = opts.input ?? (process.stdin as AsyncIterable<Uint8Array>);
+  const write = opts.write ??
+    ((chunk: Uint8Array) => { process.stdout.write(chunk); });
+  const encoder = new TextEncoder();
+  outer:
+  for await (const chunk of input) {
+    const bytes = typeof chunk === "string" ? encoder.encode(chunk) : chunk;
+    for (const message of parser.push(bytes)) {
+      for (const outgoing of server.handle(message))
+        await write(frameMessage(outgoing));
+      if (server.exited) break outer;
+    }
+  }
+  const code = server.exitCode ?? (server.shutdownReceived ? 0 : 1);
+  if (opts.exit) process.exit(code);
+  return code;
 }

@@ -364,7 +364,150 @@ export const swiftDefinition: LanguageDefinition = {
   conformance: "P0",
 };
 
+// Quire: a non-existing language, invented here purely as data.
+// There is no Quire compiler, grammar, stdlib, or LSP binary anywhere;
+// this definition IS the language. Everything else derives from the
+// tables below mechanically: registry package, spec preset (lift +
+// emit via the generic spec engine), convert emit preset, template
+// emission, and a lexical LSP server generated from the definition
+// (identity.lsp.generated) that the add-language harvest then reads
+// back live. Conformance stays P0 and verifiedAgainst is absent:
+// no toolchain exists that could verify emitted Quire, and claiming
+// otherwise would be the exact false green the definition format
+// exists to prevent.
+export const quireDefinition: LanguageDefinition = {
+  schema: "slop.language-definition/1",
+  id: "lang/quire", name: "Quire", version: "0.1.0",
+  identity: {
+    extensions: ["quire"],
+    lsp: { generated: true, languageId: "quire" },
+  },
+  syntax: {
+    grammar: "definition-generated-lexical",
+    unmappedDefault: "refuse",
+    nodeMap: {
+      chant_declaration: { to: "ir:fn", keyword: "chant",
+        fields: { name: "name", params: "params", body: "body" } },
+      scroll_declaration: { to: "ir:struct", keyword: "scroll" },
+      kindred_declaration: { to: "ir:enum", keyword: "kindred" },
+      vow_declaration: { to: "ir:native", keyword: "vow", tier: "T1",
+        note: "vows bridge via adapter; no IR trait construct yet" },
+      bind_statement: { to: "ir:let", keyword: "bind" },
+      loose_statement: { to: "ir:let", keyword: "loose" },
+      return_statement: { to: "ir:return", keyword: "return" },
+      weigh_expression: { to: "ir:match", keyword: "weigh" },
+      hum_expression: { to: "ir:closure", keyword: "hum" },
+      await_expression: { to: "ir:await", keyword: "await" },
+      spell_block: { to: null, keyword: "spell",
+        refuse: "spell blocks are compile-time expansion; no Quire expansion engine exists, refused T2 never guessed" },
+      raw_block: { to: null, keyword: "raw",
+        refuse: "raw host access is T2 native-only" },
+    },
+  },
+  semantics: { intOverflow: "panic", division: "trunc", truthiness: "strict-bool",
+    null: "option", string: "utf8", async: "future", memory: "rc" },
+  semanticsExtra: {
+    invented: "Quire does not exist outside this definition; every claim here is definition-declared and no toolchain verifies it",
+    nullModel: "voidless is the empty Maybe<T> value, not a null reference",
+    memoryModel: "reference counting declared; no runtime exists to enforce it",
+  },
+  types: { Whole: "ir:i64", Count: "ir:u64", Real: "ir:f64", Truth: "ir:bool",
+    Text: "ir:string", Hush: "ir:void", Anything: "ir:any",
+    "List<T>": "ir:list<T>", "Maybe<T>": "ir:option<T>",
+    "Outcome<T,E>": "ir:result<T,E>" },
+  effects: { "quire.scroll.": "fs", "quire.bell.": "net",
+    "quire.env.": "env.read" },
+  idioms: {
+    naming: "snake_case", errorStyle: "outcome",
+    templates: {
+      "ir:fn": "chant {name}({params}) -> {ret} {\n{body}\n}",
+      "ir:struct": "scroll {name} {\n{fields}\n}",
+      "ir:enum": "kindred {name} {\n{variants}\n}",
+      "ir:let": "bind {name} = {value};",
+      "ir:let-var": "loose {name} = {value};",
+      "ir:return": "return {value};",
+      "ir:match": "weigh {subject} {\n{arms}\n}",
+      "ir:closure": "hum({params}) -> {body}",
+    },
+    calls: { print: "sing" },
+    fn: "chant", letConst: "bind", letVar: "loose",
+    literals: { true: "aye", false: "nay", null: "voidless" },
+    semi: true, entry: "main", retArrow: " -> ", arrayOf: "List<{of}>",
+  },
+  emit: {
+    syntax: {
+      pathSep: ".",
+      stmtTerminator: ";",
+      indent: "    ",
+      lineComment: "//",
+      namespace: "quire {name}",
+      pub: "open ",
+      fn: "chant",
+      let: "bind",
+      letMut: "loose",
+      struct: "scroll",
+      enum: "kindred",
+      trait: "vow",
+      impl: "fulfil",
+      match: "weigh",
+      matchArm: "{pattern}{guard} => {body},",
+      closure: "hum({params}) -> {body}",
+      derive: "@mark({names})",
+      borrowType: "lent {ty}",
+      mutBorrowType: "lent mut {ty}",
+      param: {
+        borrow: "{name}: lent {ty}",
+        mut: "{name}: lent mut {ty}",
+        move: "{name}: {ty}",
+        self: "self",
+        selfMut: "loose self",
+        selfMove: "given self",
+      },
+      ref: "lent {expr}",
+      refMut: "lent mut {expr}",
+      deref: "*{expr}",
+      propagate: "{expr}?",
+      cast: "{expr} as {ty}",
+      range: "{from}..{to}",
+      rangeInclusive: "{from}..={to}",
+      variantUnit: "{name}",
+      variantTuple: "{name}({fields})",
+      variantNamed: "{name} { {fields} }",
+      structLit: "{path} { {fields} }",
+      methodStyle: "impl-block",
+      traitImpl: "impl-block",
+      selfName: "self",
+      stringQuote: '"',
+      literals: { true: "aye", false: "nay", null: "voidless" },
+    },
+    typeMap: {
+      String: "Text", "&str": "Text", str: "Text",
+      i64: "Whole", i32: "Whole", u64: "Count", f64: "Real",
+      bool: "Truth", Vec: "List", Option: "Maybe", Result: "Outcome",
+      HashMap: "Map", HashSet: "Set",
+    },
+    deriveMap: { Clone: null, Copy: "Copy", Debug: "Show",
+      PartialEq: "Eq", Eq: "Eq", Hash: "Hash", Default: null },
+    nameMap: { Some: "Maybe.Some", None: "Maybe.None",
+      Ok: "Outcome.Ok", Err: "Outcome.Err" },
+    operatorMap: {},
+    methodMap: {},
+    unsupported: {
+      "rust/macro": "Quire has no macros; spell blocks are refused, expansion required before emission",
+      "rust/lifetime": "Quire borrows are lent annotations; lifetimes are not represented",
+      "dyn-trait": "vows are static in this definition; no dyn dispatch",
+    },
+  },
+  hooks: [
+    { name: "no-toolchain",
+      why: "Quire is invented: no compiler or LSP binary exists to verify emitted code; the generated definition LSP server is lexical only" },
+    { name: "spec-lift",
+      why: "keyword-normalise to TypeScript shape, reuse TS lift (T1) until a real Quire parser exists" },
+  ],
+  conformance: "P0",
+};
+
 export const builtinDefinitions: LanguageDefinition[] = [
   rustDefinition, bloodDefinition, typescriptDefinition,
-  kotlinDefinition, swiftDefinition,
+  kotlinDefinition, swiftDefinition, quireDefinition,
 ];
