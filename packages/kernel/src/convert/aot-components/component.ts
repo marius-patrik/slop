@@ -774,8 +774,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         const style = styleCode(e, c, "__n", remBasePx);
         // Style variant conditions reference parent locals; clone
         // them into the lazy closure so later parent uses still work.
+        // Only parent-scope locals: style code also contains nested
+        // closures whose own params (v_s in a map callback) are not
+        // parent bindings and must not be cloned here.
+        const parentIdents = new Set([...c.env].map((n) => rustIdent(n)));
         const styleLocals = [...new Set(
-          [...style.matchAll(/\bv_[A-Za-z0-9_]+/g)].map((m) => m[0]))];
+          [...style.matchAll(/\bv_[A-Za-z0-9_]+/g)].map((m) => m[0]))]
+          .filter((n) => parentIdents.has(n));
         const styleClones = styleLocals
           .map((n) => `let ${n} = ${n}.clone(); `).join("");
         return wrap(`{ let __props = ${propsCode}; ` +
