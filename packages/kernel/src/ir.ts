@@ -93,7 +93,7 @@ export type JsxAttr =
   | { spread: Expr };
 
 export type Expr =
-  | { k: "lit"; value: string | number | boolean | null }
+  | { k: "lit"; value: string | number | boolean | null; float?: boolean }
   | { k: "undef" }
   | { k: "bigint"; value: string }
   | { k: "regex"; pattern: string; flags: string }
@@ -113,7 +113,7 @@ export type Expr =
   | { k: "cond"; cond: Expr; then: Expr; else: Expr }
   | { k: "template"; parts: (string | Expr)[] }
   | { k: "tagged"; tag: Expr; parts: (string | Expr)[]; raw: string[] }
-  | { k: "array"; items: (Arg | null)[] }
+  | { k: "array"; items: (Arg | null)[]; list?: boolean; repeat?: Expr }
   | { k: "object"; props: ObjProp[] }
   | { k: "fn"; name?: string; params: Param[]; body: Stmt[]; async?: boolean;
       generator?: boolean; arrow?: boolean; exprBody?: Expr; retTy?: string;
@@ -137,7 +137,7 @@ export type Expr =
   | { k: "range"; from?: Expr; to?: Expr; inclusive?: boolean }
   | { k: "cast"; expr: Expr; ty: string }
   | { k: "block"; body: Stmt[]; tail?: Expr }
-  | { k: "macro"; name: string; tokens: string }
+  | { k: "macro"; name: string; tokens: string; args?: Expr[] }
   | { k: "unsupported"; construct: string; source: string };
 
 export type Arg = { spread?: boolean; expr: Expr };
@@ -173,7 +173,7 @@ export type Stmt =
   | { k: "switch"; disc: Expr; cases: { test?: Expr; body: Stmt[] }[] }
   | { k: "try"; body: Stmt[]; catchParam?: Pattern; catchBody?: Stmt[]; finallyBody?: Stmt[] }
   | { k: "throw"; value: Expr }
-  | { k: "break"; label?: string }
+  | { k: "break"; label?: string; value?: Expr }
   | { k: "continue"; label?: string }
   | { k: "label"; name: string; body: Stmt[] }
   | { k: "enum"; name: string; members: { name: string; value?: Expr }[]; const?: boolean }
@@ -185,9 +185,11 @@ export type Stmt =
   | { k: "enumDecl"; name: string; generics?: string[]; derives?: string[]; pub?: boolean; line?: number;
       variants: { name: string; fields: { name?: string; ty: string }[] }[] }
   | { k: "traitDecl"; name: string; generics?: string[]; superTraits?: string[]; pub?: boolean; line?: number;
-      methods: { name: string; params: Param[]; retTy?: string; body?: Stmt[] }[] }
+      methods: { name: string; params: Param[]; retTy?: string; body?: Stmt[];
+        async?: boolean; effects?: { needs?: string[]; fails?: string[] } }[] }
   | { k: "implDecl"; trait?: string; ty: string; generics?: string[]; line?: number;
-      methods: { name: string; params: Param[]; retTy?: string; body: Stmt[]; pub?: boolean }[] }
+      methods: { name: string; params: Param[]; retTy?: string; body: Stmt[]; pub?: boolean;
+        async?: boolean; effects?: { needs?: string[]; fails?: string[] } }[] }
   | { k: "typeAlias"; name: string; generics?: string[]; ty: string; pub?: boolean; line?: number }
   | { k: "constDecl"; name: string; ty?: string; value: Expr; mutable?: boolean; pub?: boolean; line?: number }
   | { k: "unsupported"; construct: string; source: string };

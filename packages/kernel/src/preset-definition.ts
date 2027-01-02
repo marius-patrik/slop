@@ -100,6 +100,21 @@ export type EmitTable = {
     selfName: string;
     stringQuote: '"' | "'";
     literals: { true: string; false: string; null: string };
+    /** growable-list literal template {items}; default "[{items}]" */
+    listLit?: string;
+    /** repeat literal template {item} {count} (vec![v; n]) */
+    arrayRepeat?: string;
+    /** string template rendering: interpolation vs format call */
+    templateStyle?: "interp" | "format";
+    /** effect clauses appended to a signature: {names} */
+    failsClause?: string;
+    needsClause?: string;
+    /** fail/throw statement template {expr} inside a fails fn */
+    failStmt?: string;
+    /** async fn prefix, e.g. "async "; omit = named loss */
+    asyncPrefix?: string;
+    /** import line template {path}; omit = qualify at use sites */
+    useStmt?: string;
   };
   typeMap: Record<string, string>;
   operatorMap: Record<string, string>;
@@ -107,6 +122,16 @@ export type EmitTable = {
   nameMap: Record<string, string>;
   methodMap: Record<string, string>;
   unsupported: Record<string, string>;
+  /** parsed macro args rendered by template: {args} {arg0} {arg1} */
+  macroMap?: Record<string, string>;
+  /** named loss emitted when a macroMap template bridges semantics */
+  macroLoss?: Record<string, string>;
+  /** runtime prelude source emitted when the module references
+   *  a name in preludeProvides (e.g. the Value/rt port) */
+  prelude?: string;
+  preludeProvides?: string[];
+  /** canonical effect name -> target service name for needsClause */
+  needsMap?: Record<string, string>;
 };
 
 export type LanguageDefinition = {

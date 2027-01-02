@@ -8,7 +8,10 @@
 //! Anything not lowered exactly is a named Loss; unhandled constructs are
 //! counted by name in stats so corpus coverage is measurable. Lifetimes are
 //! erased with a named loss (Blood has no lifetimes; other targets may
-//! re-derive them). Macros are carried as tokens with a named loss.
+//! re-derive them). Common declarative macros expand to neutral IR
+//! (vec!/matches!/format!) or carry parsed args for preset templates
+//! (panic!/assert family); every other macro is classified by name
+//! (`rust/macro-<name>`, T1) so corpus counts name the actual blocker.
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -35,7 +38,9 @@ impl Ctx {
         }));
     }
     fn unsupported(&mut self, construct: &str, line: usize, source: String) -> Value {
-        self.loss("T2", construct, line, format!("not lowered: {construct}"));
+        let snippet: String = source.chars().take(120).collect();
+        self.loss("T2", construct, line,
+                  format!("not lowered: {construct}: {snippet}"));
         json!({"k": "unsupported", "construct": construct, "source": source})
     }
 }
@@ -172,8 +177,32 @@ fn pattern(ctx: &mut Ctx, p: &syn::Pat) -> Value {
             v
         }
         syn::Pat::Rest(_) => json!({"k": "wildcard"}),
+        syn::Pat::Slice(ps) => json!({"k": "array",
+            "items": ps.elems.iter().map(|e| match e {
+                syn::Pat::Rest(_) => Value::Null,
+                other => pattern(ctx, other),
+            }).collect::<Vec<_>>()}),
+        syn::Pat::Const(pc) => {
+            // const { .. } pattern: single tail literal/path only
+            match pc.block.stmts.as_slice() {
+                [syn::Stmt::Expr(syn::Expr::Lit(l), None)] =>
+                    json!({"k": "litPat", "value": lit_value(&l.lit)}),
+                [syn::Stmt::Expr(other, None)] => json!({"k": "variant",
+                    "path": tokens(other).replace(" :: ", "::"), "fields": []}),
+                _ => {
+                    ctx.loss("T1", "rust/pattern-const", line(pc), tokens(pc));
+                    json!({"k": "wildcard"})
+                }
+            }
+        }
+        syn::Pat::Macro(pm) => {
+            let name = macro_leaf(&pm.mac);
+            ctx.loss("T1", &format!("rust/pattern-macro-{name}"), line(pm),
+                     format!("pattern macro {name}! not expanded; wildcard emitted"));
+            json!({"k": "wildcard"})
+        }
         other => {
-            ctx.loss("T2", "rust/pattern", line(other), tokens(other));
+            ctx.loss("T2", "rust/pattern-verbatim", line(other), tokens(other));
             json!({"k": "wildcard"})
         }
     }
@@ -262,7 +291,10 @@ fn block_stmts(ctx: &mut Ctx, block: &syn::Block) -> (Vec<Value>, Option<Value>)
             }
             syn::Stmt::Item(item) => stmts.extend(item_stmts(ctx, item)),
             syn::Stmt::Expr(e, semi) => {
-                if last && semi.is_none() && !is_stmt_expr(e) {
+                if matches!(e, syn::Expr::Verbatim(v)
+                    if v.to_string().trim().trim_matches(';').is_empty()) {
+                    // empty statement: no IR node
+                } else if last && semi.is_none() && !is_stmt_expr(e) {
                     tail = Some(expr(ctx, e));
                 } else {
                     stmts.push(expr_stmt(ctx, e));
@@ -288,7 +320,8 @@ fn expr_stmt(ctx: &mut Ctx, e: &syn::Expr) -> Value {
         syn::Expr::Return(r) => json!({"k": "return",
             "value": r.expr.as_ref().map(|x| expr(ctx, x))}),
         syn::Expr::Break(b) => json!({"k": "break",
-            "label": b.label.as_ref().map(|l| l.ident.to_string())}),
+            "label": b.label.as_ref().map(|l| l.ident.to_string()),
+            "value": b.expr.as_ref().map(|x| expr(ctx, x))}),
         syn::Expr::Continue(c) => json!({"k": "continue",
             "label": c.label.as_ref().map(|l| l.ident.to_string())}),
         syn::Expr::If(i) => if_stmt(ctx, i),
@@ -296,8 +329,28 @@ fn expr_stmt(ctx: &mut Ctx, e: &syn::Expr) -> Value {
             "left": {"k": "var", "kind": "let", "decls": [{"pattern": pattern(ctx, &f.pat)}]},
             "right": expr(ctx, &f.expr),
             "body": block_stmts(ctx, &f.body).0}),
-        syn::Expr::While(w) => json!({"k": "while", "cond": expr(ctx, &w.cond),
-            "body": block_stmts(ctx, &w.body).0}),
+        syn::Expr::While(w) => match &*w.cond {
+            // while let pat = scrut { body } == loop { match scrut {
+            //   pat => body, _ => break } }
+            syn::Expr::Let(l) => {
+                let (body, tail) = block_stmts(ctx, &w.body);
+                let mut body = body;
+                if let Some(t) = tail { body.push(json!({"k": "expr", "expr": t})); }
+                json!({"k": "while", "cond": {"k": "lit", "value": true},
+                    "body": [json!({"k": "expr", "expr": {"k": "match",
+                        "scrutinee": expr(ctx, &l.expr),
+                        "arms": [
+                            {"pattern": pattern(ctx, &l.pat), "guard": Value::Null,
+                             "body": {"k": "block", "body": body, "tail": Value::Null}},
+                            {"pattern": {"k": "wildcard"}, "guard": Value::Null,
+                             "body": {"k": "block", "body": [
+                                 {"k": "break", "label": Value::Null, "value": Value::Null}],
+                                 "tail": Value::Null}},
+                        ]}})]})
+            }
+            _ => json!({"k": "while", "cond": expr(ctx, &w.cond),
+                "body": block_stmts(ctx, &w.body).0}),
+        },
         syn::Expr::Loop(l) => json!({"k": "while", "cond": {"k": "lit", "value": true},
             "body": block_stmts(ctx, &l.body).0}),
         _ => json!({"k": "expr", "expr": expr(ctx, e)}),
@@ -305,6 +358,34 @@ fn expr_stmt(ctx: &mut Ctx, e: &syn::Expr) -> Value {
 }
 
 fn if_stmt(ctx: &mut Ctx, i: &syn::ExprIf) -> Value {
+    // if let pat = scrut { then } else { els } and let-chains
+    // (if let .. && cond) desugar to match, the one neutral form every
+    // preset emits; bindings stay scoped to the then arm.
+    if let syn::Expr::Let(l) = &*i.cond {
+        return let_match_stmt(ctx, l, i);
+    }
+    if let syn::Expr::Binary(b) = &*i.cond {
+        if matches!(b.op, syn::BinOp::And(_)) {
+            if let syn::Expr::Let(l) = &*b.left {
+                let inner = syn::ExprIf {
+                    attrs: vec![], if_token: i.if_token, cond: b.right.clone(),
+                    then_branch: i.then_branch.clone(),
+                    else_branch: i.else_branch.clone(),
+                };
+                let outer = syn::ExprIf {
+                    attrs: vec![], if_token: i.if_token,
+                    cond: b.left.clone(),
+                    then_branch: syn::Block {
+                        brace_token: i.then_branch.brace_token,
+                        stmts: vec![syn::Stmt::Expr(
+                            syn::Expr::If(inner), None)],
+                    },
+                    else_branch: i.else_branch.clone(),
+                };
+                return let_match_stmt(ctx, l, &outer);
+            }
+        }
+    }
     let (then, tail) = block_stmts(ctx, &i.then_branch);
     let mut then = then;
     if let Some(t) = tail {
@@ -324,17 +405,275 @@ fn if_stmt(ctx: &mut Ctx, i: &syn::ExprIf) -> Value {
     json!({"k": "if", "cond": expr(ctx, &i.cond), "then": then, "else": els})
 }
 
+fn let_match_stmt(ctx: &mut Ctx, l: &syn::ExprLet, i: &syn::ExprIf) -> Value {
+    // Arm bodies keep their tail as the block tail: if-let in value
+    // position must carry the branch value through the match.
+    let (then, then_tail) = block_stmts(ctx, &i.then_branch);
+    let (els, els_tail): (Vec<Value>, Option<Value>) = match &i.else_branch {
+        Some((_, e)) => match &**e {
+            syn::Expr::If(nested) => (vec![if_stmt(ctx, nested)], None),
+            syn::Expr::Block(b) => block_stmts(ctx, &b.block),
+            other => (vec![expr_stmt(ctx, other)], None),
+        },
+        None => (vec![], None),
+    };
+    json!({"k": "expr", "expr": {"k": "match",
+        "scrutinee": expr(ctx, &l.expr),
+        "arms": [
+            {"pattern": pattern(ctx, &l.pat), "guard": Value::Null,
+             "body": {"k": "block", "body": then, "tail": then_tail}},
+            {"pattern": {"k": "wildcard"}, "guard": Value::Null,
+             "body": {"k": "block", "body": els, "tail": els_tail}},
+        ]}})
+}
+
+/// Leaf name of a macro path (`std::vec` -> `vec`).
+fn macro_leaf(mac: &syn::Macro) -> String {
+    mac.path.segments.last()
+        .map(|s| s.ident.to_string()).unwrap_or_default()
+}
+
+/// Macros whose expansion is neutral IR (vec/matches/format) or parsed
+/// args a preset template renders (panic/assert family). Everything
+/// else is classified `rust/macro-<name>` (T1) — named, counted, never
+/// silently dropped. Shared by lowering and the stats visitor so the
+/// corpus numbers describe the same classification the IR carries.
+const TEMPLATED_MACROS: &[&str] = &[
+    "panic", "todo", "unimplemented", "unreachable",
+    "assert", "assert_eq", "assert_ne",
+    "debug_assert", "debug_assert_eq", "debug_assert_ne",
+];
+
+fn split_top_level(tokens: &proc_macro2::TokenStream, sep: char)
+    -> Vec<proc_macro2::TokenStream>
+{
+    let mut parts: Vec<proc_macro2::TokenStream> = vec![Default::default()];
+    for tt in tokens.clone() {
+        match &tt {
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == sep => {
+                parts.push(Default::default());
+            }
+            _ => parts.last_mut().unwrap().extend([tt]),
+        }
+    }
+    parts
+}
+
+fn parse_expr_tokens(ts: proc_macro2::TokenStream) -> Option<syn::Expr> {
+    syn::parse2::<syn::Expr>(raw_keyword_segments(ts)).ok()
+}
+
+/// rustc accepts keyword path segments (`crate::box::r#box` in
+/// generated code); syn's expression parser rejects a bare `box`
+/// segment. Rewrite bare keyword idents to raw idents token-wise —
+/// inside macro tokens a bare `box` is a path segment, never a value.
+fn raw_keyword_segments(ts: proc_macro2::TokenStream)
+    -> proc_macro2::TokenStream
+{
+    ts.into_iter().map(|tt| match tt {
+        proc_macro2::TokenTree::Ident(id) if id == "box" =>
+            proc_macro2::TokenTree::Ident(
+                proc_macro2::Ident::new_raw("box", id.span())),
+        proc_macro2::TokenTree::Group(g) =>
+            proc_macro2::TokenTree::Group(proc_macro2::Group::new(
+                g.delimiter(), raw_keyword_segments(g.stream()))),
+        other => other,
+    }).collect()
+}
+
+fn parse_macro_args(mac: &syn::Macro) -> Option<Vec<syn::Expr>> {
+    if mac.tokens.is_empty() { return Some(vec![]); }
+    let mut out = Vec::new();
+    for part in split_top_level(&mac.tokens, ',') {
+        if part.is_empty() { continue; } // trailing comma
+        out.push(parse_expr_tokens(part)?);
+    }
+    Some(out)
+}
+
+struct MatchesArgs {
+    scrutinee: syn::Expr,
+    pat: syn::Pat,
+    guard: Option<syn::Expr>,
+}
+struct MatchesRest { pat: syn::Pat, guard: Option<syn::Expr> }
+impl syn::parse::Parse for MatchesRest {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let pat = syn::Pat::parse_multi_with_leading_vert(input)?;
+        let guard = if input.peek(syn::Token![if]) {
+            input.parse::<syn::Token![if]>()?;
+            Some(input.parse::<syn::Expr>()?)
+        } else { None };
+        Ok(MatchesRest { pat, guard })
+    }
+}
+fn parse_matches(mac: &syn::Macro) -> Option<MatchesArgs> {
+    let parts = split_top_level(&mac.tokens, ',');
+    let (first, rest) = parts.split_first()?;
+    if rest.is_empty() { return None; }
+    let scrutinee = parse_expr_tokens(first.clone())?;
+    let mut rest_ts = proc_macro2::TokenStream::new();
+    for (i, part) in rest.iter().enumerate() {
+        if i > 0 {
+            rest_ts.extend([proc_macro2::TokenTree::Punct(
+                proc_macro2::Punct::new(',', proc_macro2::Spacing::Alone))]);
+        }
+        rest_ts.extend(part.clone());
+    }
+    let rest = syn::parse2::<MatchesRest>(rest_ts).ok()?;
+    Some(MatchesArgs { scrutinee, pat: rest.pat, guard: rest.guard })
+}
+
+struct VecRepeat { value: syn::Expr, count: syn::Expr }
+fn parse_vec_repeat(mac: &syn::Macro) -> Option<VecRepeat> {
+    let parts = split_top_level(&mac.tokens, ';');
+    if parts.len() != 2 { return None; }
+    Some(VecRepeat {
+        value: parse_expr_tokens(parts[0].clone())?,
+        count: parse_expr_tokens(parts[1].clone())?,
+    })
+}
+
+/// format!("lit {} {name} {0:?}", args..) -> IR template parts.
+/// Literal args inline as text (Blood interpolation of an untyped
+/// literal does not check); a non-empty format spec is a named T1
+/// (`rust/format-spec`): Display/Debug distinction is not in the IR.
+fn format_template(ctx: &mut Ctx, mac: &syn::Macro) -> Option<Value> {
+    let args = parse_macro_args(mac)?;
+    let (first, rest) = args.split_first()?;
+    let fmt = match first {
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Str(s) => s.value(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut positional: Vec<&syn::Expr> = Vec::new();
+    let mut named: std::collections::BTreeMap<String, &syn::Expr> =
+        std::collections::BTreeMap::new();
+    for a in rest {
+        match a {
+            syn::Expr::Assign(asg) => match &*asg.left {
+                syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+                    named.insert(p.path.segments[0].ident.to_string(),
+                                 &asg.right);
+                }
+                _ => positional.push(a),
+            },
+            _ => positional.push(a),
+        }
+    }
+    let mut parts: Vec<Value> = Vec::new();
+    let mut text = String::new();
+    let mut next_pos = 0usize;
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '{' if chars.get(i + 1) == Some(&'{') => { text.push('{'); i += 2; }
+            '}' if chars.get(i + 1) == Some(&'}') => { text.push('}'); i += 2; }
+            '{' => {
+                let close = chars[i..].iter().position(|c| *c == '}')? + i;
+                let hole: String = chars[i + 1..close].iter().collect();
+                let (selector, spec) = match hole.split_once(':') {
+                    Some((sel, spec)) => (sel, spec),
+                    None => (hole.as_str(), ""),
+                };
+                if !spec.is_empty() {
+                    ctx.loss("T1", "rust/format-spec", line(mac),
+                        format!("format spec :{spec} not in IR; value interpolated plain"));
+                }
+                let arg: Option<&syn::Expr> = if selector.is_empty() {
+                    let a = positional.get(next_pos).copied();
+                    next_pos += 1;
+                    a
+                } else if let Ok(idx) = selector.parse::<usize>() {
+                    positional.get(idx).copied()
+                } else {
+                    named.get(selector).copied()
+                };
+                if !text.is_empty() {
+                    parts.push(json!(std::mem::take(&mut text)));
+                }
+                match arg {
+                    Some(syn::Expr::Lit(l)) => {
+                        parts.push(json!(match &l.lit {
+                            syn::Lit::Str(s) => s.value(),
+                            other => tokens(other),
+                        }));
+                    }
+                    Some(e) => parts.push(expr(ctx, e)),
+                    None if !selector.is_empty()
+                        && selector.parse::<usize>().is_err() => {
+                        // captured identifier {name} with no argument
+                        parts.push(json!({"k": "name", "name": selector}));
+                    }
+                    None => return None,
+                }
+                i = close + 1;
+            }
+            c => { text.push(c); i += 1; }
+        }
+    }
+    if !text.is_empty() || parts.is_empty() {
+        parts.push(json!(text));
+    }
+    Some(json!({"k": "template", "parts": parts}))
+}
+
 fn macro_expr(ctx: &mut Ctx, mac: &syn::Macro) -> Value {
-    let name = tokens(&mac.path).replace(" :: ", "::");
-    ctx.loss("T1", "rust/macro", line(mac),
-             format!("macro {name}! carried as tokens; target preset must expand or name it"));
-    json!({"k": "macro", "name": name, "tokens": mac.tokens.to_string()})
+    let name = macro_leaf(mac);
+    let expanded = match name.as_str() {
+        "vec" => {
+            if let Some(rep) = parse_vec_repeat(mac) {
+                Some(json!({"k": "array", "list": true,
+                    "items": [{"expr": expr(ctx, &rep.value)}],
+                    "repeat": expr(ctx, &rep.count)}))
+            } else {
+                parse_macro_args(mac).map(|args| json!({
+                    "k": "array", "list": true,
+                    "items": args.iter()
+                        .map(|a| json!({"expr": expr(ctx, a)}))
+                        .collect::<Vec<_>>()}))
+            }
+        }
+        "matches" => parse_matches(mac)
+            .map(|m| json!({"k": "match",
+                "scrutinee": expr(ctx, &m.scrutinee),
+                "arms": [
+                    {"pattern": pattern(ctx, &m.pat),
+                     "guard": m.guard.as_ref().map(|g| expr(ctx, g)),
+                     "body": {"k": "lit", "value": true}},
+                    {"pattern": {"k": "wildcard"}, "guard": Value::Null,
+                     "body": {"k": "lit", "value": false}},
+                ]})),
+        "format" => format_template(ctx, mac),
+        _ => None,
+    };
+    if let Some(v) = expanded {
+        ctx.ok(&format!("macro-{name}"));
+        return v;
+    }
+    if TEMPLATED_MACROS.contains(&name.as_str()) {
+        if let Some(args) = parse_macro_args(mac) {
+            ctx.ok(&format!("macro-{name}"));
+            return json!({"k": "macro", "name": name,
+                "tokens": mac.tokens.to_string(),
+                "args": args.iter().map(|a| expr(ctx, a)).collect::<Vec<_>>()});
+        }
+    }
+    let full = tokens(&mac.path).replace(" :: ", "::");
+    let snippet: String = mac.tokens.to_string().chars().take(160).collect();
+    ctx.loss("T1", &format!("rust/macro-{name}"), line(mac),
+             format!("macro {full}! not expanded; carried as tokens, target preset must name it: {snippet}"));
+    json!({"k": "macro", "name": full, "tokens": mac.tokens.to_string()})
 }
 
 fn expr(ctx: &mut Ctx, e: &syn::Expr) -> Value {
     ctx.ok("expr");
     match e {
-        syn::Expr::Lit(l) => json!({"k": "lit", "value": lit_value(&l.lit)}),
+        syn::Expr::Lit(l) => json!({"k": "lit", "value": lit_value(&l.lit),
+            "float": matches!(l.lit, syn::Lit::Float(_))}),
         syn::Expr::Path(p) => {
             let path = tokens(&p.path).replace(" :: ", "::");
             if path == "None" || path.ends_with("::None") {
@@ -387,9 +726,37 @@ fn expr(ctx: &mut Ctx, e: &syn::Expr) -> Value {
                 "guard": arm.guard.as_ref().map(|(_, g)| expr(ctx, g)),
                 "body": expr(ctx, &arm.body)})).collect::<Vec<_>>()}),
         syn::Expr::If(i) => {
-            // if-as-expression: block with conditional tail via match on bool
-            // is lossy; keep as block expr wrapping the if statement.
-            json!({"k": "block", "body": [if_stmt(ctx, i)]})
+            // if-as-expression: IR cond when both branches are a single
+            // tail expression and the condition is not a let; otherwise
+            // a block wrapping the if statement (value not carried).
+            fn tail_of<'a>(b: &'a syn::Block) -> Option<&'a syn::Expr> {
+                match b.stmts.as_slice() {
+                    [syn::Stmt::Expr(e, None)] => Some(e),
+                    _ => None,
+                }
+            }
+            let els_tail = i.else_branch.as_ref().and_then(|(_, e)| match &**e {
+                syn::Expr::Block(b) => tail_of(&b.block),
+                syn::Expr::If(_) => Some(&**e),
+                _ => None,
+            });
+            // if-let in value position: the desugared match IS the
+            // value; wrapping it in a block statement would drop it.
+            let let_cond = matches!(&*i.cond, syn::Expr::Let(_))
+                || matches!(&*i.cond, syn::Expr::Binary(b)
+                    if matches!(b.op, syn::BinOp::And(_))
+                    && matches!(&*b.left, syn::Expr::Let(_)));
+            if let_cond {
+                return if_stmt(ctx, i)["expr"].clone();
+            }
+            match (tail_of(&i.then_branch), els_tail) {
+                (Some(then), Some(els))
+                    if !matches!(&*i.cond, syn::Expr::Let(_)) =>
+                    json!({"k": "cond", "cond": expr(ctx, &i.cond),
+                        "then": expr(ctx, then), "else": expr(ctx, els)}),
+                _ => json!({"k": "block", "body": [if_stmt(ctx, i)],
+                            "tail": Value::Null}),
+            }
         }
         syn::Expr::Block(b) => {
             let (body, tail) = block_stmts(ctx, &b.block);
@@ -418,7 +785,67 @@ fn expr(ctx: &mut Ctx, e: &syn::Expr) -> Value {
         syn::Expr::Macro(m) => macro_expr(ctx, &m.mac),
         syn::Expr::Return(r) => json!({"k": "block", "body": [json!({"k": "return",
             "value": r.expr.as_ref().map(|x| expr(ctx, x))})]}),
-        other => ctx.unsupported("rust/expr", line(other), tokens(other)),
+        // Control-flow expressions lower to a block wrapping the same
+        // statement form; break values ride the break statement.
+        syn::Expr::Loop(_) | syn::Expr::While(_) | syn::Expr::ForLoop(_)
+        | syn::Expr::Break(_) | syn::Expr::Continue(_) =>
+            json!({"k": "block", "body": [expr_stmt(ctx, e)], "tail": Value::Null}),
+        syn::Expr::Const(c) => {
+            let (body, tail) = block_stmts(ctx, &c.block);
+            json!({"k": "block", "body": body, "tail": tail})
+        }
+        syn::Expr::Async(a) => {
+            ctx.loss("T1", "rust/async-block", line(a),
+                "async block lowered as plain block; future/task semantics are the target's".into());
+            let (body, tail) = block_stmts(ctx, &a.block);
+            json!({"k": "block", "body": body, "tail": tail})
+        }
+        syn::Expr::Unsafe(u) => {
+            ctx.loss("T1", "rust/unsafe", line(u),
+                "unsafe block lowered as plain block; unsafe obligations named, not checked".into());
+            let (body, tail) = block_stmts(ctx, &u.block);
+            json!({"k": "block", "body": body, "tail": tail})
+        }
+        syn::Expr::TryBlock(t) => {
+            ctx.loss("T1", "rust/try-block", line(t),
+                "try block lowered as plain block; Result wrapping is the target's".into());
+            let (body, tail) = block_stmts(ctx, &t.block);
+            json!({"k": "block", "body": body, "tail": tail})
+        }
+        syn::Expr::Let(l) => {
+            // let in value position (if/while-let desugar in stmt
+            // position); bindings do not escape this match.
+            ctx.loss("T1", "rust/let-expr", line(l),
+                "let expression lowered to match bool; bindings scoped to the arm".into());
+            json!({"k": "match", "scrutinee": expr(ctx, &l.expr),
+                "arms": [
+                    {"pattern": pattern(ctx, &l.pat), "guard": Value::Null,
+                     "body": {"k": "lit", "value": true}},
+                    {"pattern": {"k": "wildcard"}, "guard": Value::Null,
+                     "body": {"k": "lit", "value": false}},
+                ]})
+        }
+        syn::Expr::Yield(y) => {
+            ctx.loss("T1", "rust/yield", line(y),
+                "yield lowered to its value; generator semantics named".into());
+            y.expr.as_ref().map(|x| expr(ctx, x))
+                .unwrap_or_else(|| json!({"k": "tuple", "items": []}))
+        }
+        syn::Expr::Infer(_) => {
+            ctx.loss("T1", "rust/infer", line(e),
+                "inferred placeholder lowered to _".into());
+            json!({"k": "name", "name": "_"})
+        }
+        syn::Expr::RawAddr(r) => {
+            ctx.loss("T1", "rust/raw-addr", line(r),
+                "raw address lowered to reference".into());
+            json!({"k": "ref", "mutable": matches!(r.mutability,
+                syn::PointerMutability::Mut(_)), "expr": expr(ctx, &r.expr)})
+        }
+        syn::Expr::Verbatim(v) if v.to_string().trim().trim_matches(';').is_empty() =>
+            // empty statement (`;;` in generated code): no semantics
+            json!({"k": "tuple", "items": []}),
+        other => ctx.unsupported("rust/expr-verbatim", line(other), tokens(other)),
     }
 }
 
@@ -481,6 +908,7 @@ fn item_stmts(ctx: &mut Ctx, item: &syn::Item) -> Vec<Value> {
                 syn::TraitItem::Fn(m) => Some(json!({
                     "name": m.sig.ident.to_string(),
                     "params": params(ctx, &m.sig),
+                    "async": m.sig.asyncness.is_some(),
                     "retTy": ret_ty(ctx, &m.sig),
                     "body": m.default.as_ref().map(|b| {
                         let (mut s, tail) = block_stmts(ctx, b);
@@ -501,6 +929,7 @@ fn item_stmts(ctx: &mut Ctx, item: &syn::Item) -> Vec<Value> {
                     let f = fn_value(ctx, &m.sig, Some(&m.block), is_pub(&m.vis));
                     Some(json!({"name": m.sig.ident.to_string(),
                         "params": f["params"].clone(), "retTy": f["retTy"].clone(),
+                        "async": f["async"].clone(),
                         "body": f["body"].clone(), "pub": is_pub(&m.vis)}))
                 }
                 other => {
@@ -537,12 +966,49 @@ fn item_stmts(ctx: &mut Ctx, item: &syn::Item) -> Vec<Value> {
             }
         },
         syn::Item::Macro(m) => {
-            vec![json!({"k": "expr", "expr": macro_expr(ctx, &m.mac)})]
+            if let Some(ident) = &m.ident {
+                // macro_rules! definition: named, not expanded; call
+                // sites of the defined macro classify by their name.
+                ctx.loss("T1", "rust/macro-rules", line(m),
+                    format!("macro_rules! {ident} definition not expanded"));
+                vec![]
+            } else {
+                vec![json!({"k": "expr", "expr": macro_expr(ctx, &m.mac)})]
+            }
         }
-        other => vec![json!({"k": "unsupported", "construct": "rust/item",
+        syn::Item::Union(u) => {
+            ctx.loss("T1", "rust/union", line(u),
+                "union lowered as struct; overlapping fields named".into());
+            vec![json!({"k": "structDecl", "name": u.ident.to_string(),
+                "generics": generics(ctx, &u.generics), "derives": derives(&u.attrs),
+                "fields": u.fields.named.iter().map(|f| json!({
+                    "name": f.ident.as_ref().unwrap().to_string(),
+                    "ty": ty(ctx, &f.ty), "pub": is_pub(&f.vis)})).collect::<Vec<_>>(),
+                "tupleFields": [], "pub": is_pub(&u.vis), "line": line(u)})]
+        }
+        syn::Item::ExternCrate(ec) => {
+            ctx.loss("T1", "rust/extern-crate", line(ec),
+                format!("extern crate {} has no IR form; paths must qualify", ec.ident));
+            vec![]
+        }
+        syn::Item::TraitAlias(ta) => {
+            ctx.loss("T1", "rust/trait-alias", line(ta),
+                "trait alias lowered as type alias over its bounds".into());
+            vec![json!({"k": "typeAlias", "name": ta.ident.to_string(),
+                "generics": generics(ctx, &ta.generics),
+                "ty": ta.bounds.iter().map(|b| tokens(b)).collect::<Vec<_>>().join(" + "),
+                "pub": is_pub(&ta.vis), "line": line(ta)})]
+        }
+        syn::Item::ForeignMod(fm) => {
+            ctx.loss("T2", "rust/foreign-mod", line(fm),
+                "extern block not lowered; FFI surface named".into());
+            vec![json!({"k": "unsupported", "construct": "rust/foreign-mod",
+                         "source": tokens(fm)})]
+        }
+        other => vec![json!({"k": "unsupported", "construct": "rust/item-verbatim",
                              "source": tokens(other)})]
             .into_iter()
-            .inspect(|_| ctx.loss("T2", "rust/item", line(other), tokens(other)))
+            .inspect(|_| ctx.loss("T2", "rust/item-verbatim", line(other), tokens(other)))
             .collect(),
     }
 }
@@ -667,6 +1133,60 @@ impl StatsVisitor {
         if t2 { self.t2 = true; }
     }
 }
+impl StatsVisitor {
+    /// Mirror of macro_expr classification: expanded/templated macros
+    /// count handled by name and their argument expressions are
+    /// visited; anything else is `rust/macro-<name>` (T1).
+    fn macro_class(&mut self, mac: &syn::Macro) {
+        let name = macro_leaf(mac);
+        let visit_args = |v: &mut Self, args: &[syn::Expr]| {
+            for a in args { syn::visit::Visit::visit_expr(v, a); }
+        };
+        match name.as_str() {
+            "vec" => {
+                if let Some(rep) = parse_vec_repeat(mac) {
+                    self.ok("macro-vec");
+                    visit_args(self, &[rep.value, rep.count]);
+                } else if let Some(args) = parse_macro_args(mac) {
+                    self.ok("macro-vec");
+                    visit_args(self, &args);
+                } else { self.bad("rust/macro-vec", false); }
+            }
+            "matches" => {
+                if let Some(m) = parse_matches(mac) {
+                    self.ok("macro-matches");
+                    syn::visit::Visit::visit_expr(self, &m.scrutinee);
+                    syn::visit::Visit::visit_pat(self, &m.pat);
+                    if let Some(g) = &m.guard {
+                        syn::visit::Visit::visit_expr(self, g);
+                    }
+                } else { self.bad("rust/macro-matches", false); }
+            }
+            "format" => {
+                // format_template also records format-spec losses in
+                // lowering; stats counts the macro handled and visits
+                // args (spec losses are per-hole, lowering-only).
+                if let Some(args) = parse_macro_args(mac) {
+                    let is_str = matches!(args.first(),
+                        Some(syn::Expr::Lit(l)) if matches!(l.lit, syn::Lit::Str(_)));
+                    if is_str {
+                        self.ok("macro-format");
+                        visit_args(self, &args[1..]);
+                    } else { self.bad("rust/macro-format", false); }
+                } else { self.bad("rust/macro-format", false); }
+            }
+            _ if TEMPLATED_MACROS.contains(&name.as_str()) => {
+                if let Some(args) = parse_macro_args(mac) {
+                    self.ok(&format!("macro-{name}"));
+                    visit_args(self, &args);
+                } else {
+                    self.bad(&format!("rust/macro-{name}"), false);
+                }
+            }
+            _ => self.bad(&format!("rust/macro-{name}"), false),
+        }
+    }
+}
 impl<'ast> syn::visit::Visit<'ast> for StatsVisitor {
     fn visit_item(&mut self, i: &'ast syn::Item) {
         self.ok("item");
@@ -677,14 +1197,32 @@ impl<'ast> syn::visit::Visit<'ast> for StatsVisitor {
             syn::Item::Mod(m) => {
                 if m.content.is_none() { self.bad("rust/mod-file", false); }
             }
-            syn::Item::Macro(_) => self.bad("rust/macro", false),
-            _ => self.bad("rust/item", true),
+            syn::Item::Macro(m) => {
+                if m.ident.is_some() {
+                    self.bad("rust/macro-rules", false);
+                    return;
+                }
+                self.macro_class(&m.mac);
+                return;
+            }
+            syn::Item::Union(_) => self.bad("rust/union", false),
+            syn::Item::ExternCrate(_) => self.bad("rust/extern-crate", false),
+            syn::Item::TraitAlias(_) => self.bad("rust/trait-alias", false),
+            syn::Item::ForeignMod(_) => self.bad("rust/foreign-mod", true),
+            _ => self.bad("rust/item-verbatim", true),
         }
         syn::visit::visit_item(self, i);
+    }
+    fn visit_stmt_macro(&mut self, m: &'ast syn::StmtMacro) {
+        self.macro_class(&m.mac);
     }
     fn visit_expr(&mut self, e: &'ast syn::Expr) {
         self.ok("expr");
         match e {
+            syn::Expr::Macro(m) => {
+                self.macro_class(&m.mac);
+                return;
+            }
             syn::Expr::Lit(_) | syn::Expr::Path(_) | syn::Expr::Field(_)
             | syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Binary(_)
             | syn::Expr::Unary(_) | syn::Expr::Reference(_) | syn::Expr::Try(_)
@@ -694,10 +1232,21 @@ impl<'ast> syn::visit::Visit<'ast> for StatsVisitor {
             | syn::Expr::Closure(_) | syn::Expr::Index(_) | syn::Expr::Assign(_)
             | syn::Expr::Paren(_) | syn::Expr::Group(_) | syn::Expr::Return(_)
             | syn::Expr::Break(_) | syn::Expr::Continue(_) | syn::Expr::ForLoop(_)
-            | syn::Expr::While(_) | syn::Expr::Loop(_) => {}
-            syn::Expr::Macro(_) => self.bad("rust/macro", false),
+            | syn::Expr::While(_) | syn::Expr::Loop(_) | syn::Expr::Const(_) => {}
             syn::Expr::Repeat(_) => self.bad("rust/array-repeat", false),
-            _ => self.bad("rust/expr", true),
+            syn::Expr::Async(_) => self.bad("rust/async-block", false),
+            syn::Expr::Unsafe(_) => self.bad("rust/unsafe", false),
+            syn::Expr::TryBlock(_) => self.bad("rust/try-block", false),
+            syn::Expr::Let(_) => {
+                // if/while-let desugar exactly in stmt position; the
+                // visitor cannot see position, so let counts handled
+                // here and lowering names value-position lets T1.
+            }
+            syn::Expr::Verbatim(v) if v.to_string().trim().trim_matches(';').is_empty() => {}
+            syn::Expr::Yield(_) => self.bad("rust/yield", false),
+            syn::Expr::Infer(_) => self.bad("rust/infer", false),
+            syn::Expr::RawAddr(_) => self.bad("rust/raw-addr", false),
+            _ => self.bad("rust/expr-verbatim", true),
         }
         syn::visit::visit_expr(self, e);
     }
@@ -708,8 +1257,12 @@ impl<'ast> syn::visit::Visit<'ast> for StatsVisitor {
             | syn::Pat::TupleStruct(_) | syn::Pat::Struct(_) | syn::Pat::Tuple(_)
             | syn::Pat::Or(_) | syn::Pat::Range(_) | syn::Pat::Reference(_)
             | syn::Pat::Path(_) | syn::Pat::Paren(_) | syn::Pat::Type(_)
-            | syn::Pat::Rest(_) => {}
-            _ => self.bad("rust/pattern", true),
+            | syn::Pat::Rest(_) | syn::Pat::Slice(_) | syn::Pat::Const(_) => {}
+            syn::Pat::Macro(pm) => {
+                self.bad(&format!("rust/pattern-macro-{}", macro_leaf(&pm.mac)), false);
+                return;
+            }
+            _ => self.bad("rust/pattern-verbatim", true),
         }
         syn::visit::visit_pat(self, p);
     }

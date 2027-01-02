@@ -10,7 +10,63 @@ export type EmitResult = { code: string; losses: Loss[] };
 
 class Emitter {
   losses: Loss[] = [];
-  constructor(private p: LanguagePreset, private file: string) {}
+  /** use-path qualification: leaf name -> full source path, collected
+   *  from the module's use/export statements. Targets without an
+   *  import line (Blood) qualify at use sites instead of losing the
+   *  import; names the preset prelude provides are not qualified. */
+  aliases = new Map<string, string>();
+  provided = new Set<string>();
+  /** >0 while emitting a fn whose Result return became fails {} */
+  inFailsFn = 0;
+  constructor(private p: LanguagePreset, private file: string,
+              body: Stmt[] = []) {
+    const provides = new Set(p.preludeProvides ?? []);
+    for (const st of body) {
+      if (st.k !== "export") continue;
+      for (const n of st.names) {
+        // frontend use_names: local = full path, exported = leaf
+        const full = n.local.replace(/^crate::/, "").replace(/::self$/, "");
+        const leaf = n.exported === "self"
+          ? full.split("::").pop() ?? full : n.exported;
+        if (leaf === "*") continue;
+        if (provides.has(leaf) || provides.has(full.split("::").pop() ?? "")) {
+          this.provided.add(leaf);
+        } else if (full.includes("::")) {
+          this.aliases.set(leaf, full);
+        }
+      }
+    }
+  }
+
+  /** Qualify a possibly-pathed name: single segment through aliases,
+   *  multi-segment by separator mapping (Value::Num -> Value.Num). */
+  qualifyPath(raw: string): string {
+    if (!raw.includes("::")) return this.qualify(raw);
+    const segments = raw.split("::");
+    const head = segments[0];
+    const rest = segments.slice(1);
+    // crate:: is Rust-internal; targets with a namespace line drop it
+    if (head === "crate" && this.p.syntax.namespace) {
+      return rest.join(this.p.syntax.pathSep);
+    }
+    if (this.provided.has(head) || this.p.nameMap[head]) {
+      return [this.p.nameMap[head] ?? head, ...rest]
+        .join(this.p.syntax.pathSep);
+    }
+    const full = this.aliases.get(head);
+    if (full) {
+      return [...full.split("::"), ...rest].join(this.p.syntax.pathSep);
+    }
+    return this.path(raw);
+  }
+
+  /** Qualify a bare name through use aliases / prelude provision. */
+  qualify(name: string): string {
+    if (this.provided.has(name)) return this.p.nameMap[name] ?? name;
+    const full = this.aliases.get(name);
+    if (full) return this.path(full);
+    return this.p.nameMap[name] ?? this.path(name);
+  }
 
   loss(construct: string, message: string) {
     this.losses.push({ tier: "T1", construct, file: this.file, line: 1, message });
@@ -32,7 +88,12 @@ class Emitter {
     }
     // path separators + head renames, recursively inside generics
     t = t.split("::").join(this.p.syntax.pathSep);
-    t = t.replace(/[A-Za-z_][A-Za-z0-9_]*/g, (id) => this.p.typeMap[id] ?? id);
+    t = t.replace(/[A-Za-z_][A-Za-z0-9_]*/g, (id) => {
+      if (this.p.typeMap[id]) return this.p.typeMap[id];
+      if (this.provided.has(id)) return this.p.nameMap[id] ?? id;
+      const full = this.aliases.get(id);
+      return full ? this.path(full) : id;
+    });
     if (this.p.unsupported["dyn-trait"] && /\bdyn\b/.test(t)) {
       this.loss("preset/dyn-trait", this.p.unsupported["dyn-trait"]);
     }
@@ -45,7 +106,7 @@ class Emitter {
       case "wildcard": return "_";
       case "litPat": return this.literal(pat.value);
       case "variant": {
-        const path = this.path(pat.path);
+        const path = this.qualifyPath(pat.path);
         if (pat.fields.length === 0) return path;
         if (pat.named) {
           return `${path} { ${pat.fields.map((f) => this.pattern(f)).join(", ")} }`;
@@ -61,8 +122,12 @@ class Emitter {
         });
       case "object":
         return `{ ${pat.props.map((pr) => pr.key).join(", ")} }`;
-      case "array":
-        return `[${pat.items.map((i) => (i ? this.pattern(i) : "_")).join(", ")}]`;
+      case "array": {
+        if (this.p.unsupported["slice-pattern"]) {
+          this.loss("preset/slice-pattern", this.p.unsupported["slice-pattern"]);
+        }
+        return `[${pat.items.map((i) => (i ? this.pattern(i) : "..")).join(", ")}]`;
+      }
       case "default": return this.pattern(pat.pattern);
       case "rest": return this.pattern(pat.pattern);
       case "member": return pat.name;
@@ -70,19 +135,22 @@ class Emitter {
     }
   }
 
-  literal(v: string | number | boolean | null): string {
+  literal(v: string | number | boolean | null, float?: boolean): string {
     if (v === null) return this.p.syntax.literals.null;
     if (typeof v === "boolean") return v ? this.p.syntax.literals.true : this.p.syntax.literals.false;
-    if (typeof v === "number") return String(v);
+    if (typeof v === "number") {
+      // 1.0 must not collapse to 1: Blood (and Rust) type them apart
+      return float && Number.isInteger(v) ? `${v}.0` : String(v);
+    }
     return JSON.stringify(v);
   }
 
   expr(e: Expr): string {
     const s = this.p.syntax;
     switch (e.k) {
-      case "lit": return this.literal(e.value);
+      case "lit": return this.literal(e.value, e.float);
       case "undef": return s.literals.null;
-      case "name": return e.name === "self" ? this.p.syntax.selfName : (this.p.nameMap[e.name] ?? this.path(e.name));
+      case "name": return e.name === "self" ? this.p.syntax.selfName : this.qualifyPath(e.name);
       case "this": return this.p.syntax.selfName;
       case "member": return `${this.expr(e.object)}.${this.p.methodMap[e.name] ?? e.name}`;
       case "index": return `${this.expr(e.object)}[${this.expr(e.index)}]`;
@@ -106,9 +174,32 @@ class Emitter {
         return `${target} ${e.op} ${this.expr(e.value)}`;
       }
       case "cond": return `(if ${this.expr(e.cond)} { ${this.expr(e.then)} } else { ${this.expr(e.else)} })`;
-      case "template":
-        return JSON.stringify(e.parts.map((x) => (typeof x === "string" ? x : "")).join(""));
-      case "array": return `[${e.items.map((i) => (i ? this.expr(i.expr) : s.literals.null)).join(", ")}]`;
+      case "template": {
+        // Parts are literal text and interpolated expressions; dropping
+        // the expressions would be silent loss, so both renderings
+        // carry them: interpolation ("${expr}") or a format call.
+        const exprs = e.parts.filter((x) => typeof x !== "string") as Expr[];
+        if (this.p.syntax.templateStyle === "format") {
+          const fmt = e.parts.map((x) => typeof x === "string"
+            ? x.replace(/\{/g, "{{").replace(/\}/g, "}}") : "{}").join("");
+          const args = exprs.map((x) => this.expr(x)).join(", ");
+          return `format!(${JSON.stringify(fmt)}${args ? ", " + args : ""})`;
+        }
+        const body = e.parts.map((x) => typeof x === "string"
+          ? x.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+              .replace(/\$/g, "$$").replace(/\n/g, "\\n")
+          : `\${${this.expr(x)}}`).join("");
+        return `"${body}"`;
+      }
+      case "array": {
+        if (e.repeat && e.items[0]) {
+          return fill(s.arrayRepeat ?? "[{item}; {count}]", {
+            item: this.expr(e.items[0].expr), count: this.expr(e.repeat) });
+        }
+        const items = e.items.map((i) => (i ? this.expr(i.expr) : s.literals.null)).join(", ");
+        return e.list && s.listLit
+          ? fill(s.listLit, { items }) : `[${items}]`;
+      }
       case "object":
         return `{ ${e.props.map((pr) => "spread" in pr ? `..${this.expr(pr.spread)}` : `${pr.key}: ${this.expr(pr.value)}`).join(", ")} }`;
       case "fn": {
@@ -132,7 +223,7 @@ class Emitter {
       case "structLit": {
         const fields = e.fields.map((f) => `${f.name}: ${this.expr(f.value)}`);
         if (e.rest) fields.push(`..${this.expr(e.rest)}`);
-        return fill(s.structLit, { path: this.path(e.path), fields: fields.join(", ") });
+        return fill(s.structLit, { path: this.qualifyPath(e.path), fields: fields.join(", ") });
       }
       case "range":
         return fill(e.inclusive ? s.rangeInclusive : s.range, {
@@ -146,8 +237,28 @@ class Emitter {
         return `{\n${inner}${tail}\n}`;
       }
       case "macro": {
+        const leaf = e.name.split("::").pop() ?? e.name;
+        const template = this.p.macroMap?.[leaf];
+        if (template && e.args) {
+          const rendered = e.args.map((a) => this.expr(a));
+          // Bridged-semantics loss only when the template actually
+          // drops an argument (e.g. a panic/assert message).
+          const referenced = template.includes("{args}")
+            ? rendered.length
+            : Math.max(0, ...[...template.matchAll(/\{arg(\d)\}/g)]
+                .map((m) => Number(m[1]) + 1));
+          if (this.p.macroLoss?.[leaf] && rendered.length > referenced) {
+            this.loss(`preset/macro-${leaf}`, this.p.macroLoss[leaf]);
+          }
+          return fill(template, {
+            args: rendered.join(", "),
+            arg0: rendered[0] ?? "", arg1: rendered[1] ?? "",
+            arg2: rendered[2] ?? "",
+          });
+        }
         const reason = this.p.unsupported["rust/macro"];
-        this.loss("preset/macro", reason ?? `macro ${e.name}! carried verbatim`);
+        this.loss(`preset/macro-${leaf}`,
+          reason ?? `macro ${e.name}! carried verbatim`);
         return reason ? s.literals.null : `${e.name}!(${e.tokens})`;
       }
       case "jsx": case "jsxText": case "class": case "hook": case "regex":
@@ -176,12 +287,72 @@ class Emitter {
     return fill(t, { name, ty: bare || ty });
   }
 
+  /** Split Result<T, E> at the top-level comma; null when not Result. */
+  resultParts(retTy: string | undefined): { ok: string; err: string } | null {
+    if (!retTy) return null;
+    const m = retTy.match(/^(?:[\w:]+::)?Result<(.+)>$/s);
+    if (!m) return null;
+    let depth = 0;
+    for (let i = 0; i < m[1].length; i++) {
+      const c = m[1][i];
+      if (c === "<" || c === "(" || c === "[") depth++;
+      else if (c === ">" || c === ")" || c === "]") depth--;
+      else if (c === "," && depth === 0) {
+        return { ok: m[1].slice(0, i).trim(), err: m[1].slice(i + 1).trim() };
+      }
+    }
+    return null;
+  }
+
+  /** True when this preset renders Result returns as fails {}: the
+   *  signature unwraps to T and Ok/Err returns become value/fail. */
+  failsMode(retTy: string | undefined,
+            effects: { fails?: string[] } | undefined): boolean {
+    return Boolean(this.p.syntax.failsClause && effects?.fails?.length
+      && this.resultParts(retTy));
+  }
+
   fnSig(name: string, params: Param[], retTy: string | undefined,
-        generics: string[] | undefined, pub: boolean | undefined): string {
+        generics: string[] | undefined, pub: boolean | undefined,
+        opts: { async?: boolean;
+                effects?: { needs?: string[]; fails?: string[] } } = {}): string {
     const s = this.p.syntax;
     const gen = generics && generics.length ? `<${generics.join(", ")}>` : "";
-    const ret = retTy && retTy !== "()" ? ` -> ${this.type(retTy)}` : "";
-    return `${pub ? s.pub : ""}${s.fn} ${name}${gen}(${params.map((p) => this.param(p)).join(", ")})${ret}`;
+    let asyncPrefix = "";
+    if (opts.async) {
+      if (s.asyncPrefix !== undefined) asyncPrefix = s.asyncPrefix;
+      else this.loss("preset/async",
+        `${this.p.name} preset has no async fn form; emitted synchronous, task semantics named`);
+    }
+    const fails = this.failsMode(retTy, opts.effects);
+    const shownRet = fails ? this.resultParts(retTy)!.ok : retTy;
+    const ret = shownRet && shownRet !== "()" ? ` -> ${this.type(shownRet)}` : "";
+    let clauses = "";
+    if (opts.effects?.needs?.length && s.needsClause) {
+      const services: string[] = [];
+      for (const need of opts.effects.needs) {
+        const svc = this.p.needsMap?.[need];
+        if (svc) services.push(svc);
+        else this.loss("preset/needs",
+          `effect ${need} has no ${this.p.name} service mapping; needs clause omits it`);
+      }
+      if (services.length) {
+        clauses += fill(s.needsClause, { names: services.join(", ") });
+      }
+    }
+    if (fails) {
+      clauses += fill(s.failsClause!, {
+        names: opts.effects!.fails!.map((f) => this.type(f)).join(", ") });
+    }
+    return `${pub ? s.pub : ""}${asyncPrefix}${s.fn} ${name}${gen}(${params.map((p) => this.param(p)).join(", ")})${ret}${clauses}`;
+  }
+
+  /** Emit a fn body, unwrapping Ok/Err returns in fails mode. */
+  fnBody(body: Stmt[], depth: number, fails: boolean): string {
+    if (fails) this.inFailsFn++;
+    const out = this.block(body, depth);
+    if (fails) this.inFailsFn--;
+    return out;
   }
 
   block(body: Stmt[], depth: number): string {
@@ -203,11 +374,25 @@ class Emitter {
         if (!d) return "";
         const mutable = d.pattern.k === "name" && d.pattern.mutable;
         const kw = mutable ? s.letMut : s.let;
-        const ty = d.ty ? `: ${this.type(d.ty)}` : "";
+        const declTy = d.ty ?? (d.pattern as { ty?: string }).ty;
+        const ty = declTy ? `: ${this.type(declTy)}` : "";
         const init = d.init ? ` = ${this.expr(d.init)}` : "";
         return `${ind}${kw} ${this.pattern(d.pattern)}${ty}${init}${term}`;
       }
-      case "return": return `${ind}return${st.value ? " " + this.expr(st.value) : ""}${term}`;
+      case "return": {
+        if (this.inFailsFn > 0 && st.value?.k === "call"
+            && st.value.callee.k === "name") {
+          const leaf = st.value.callee.name.split("::").pop();
+          const arg = st.value.args[0] ? this.expr(st.value.args[0].expr) : "";
+          if (leaf === "Ok") return `${ind}return ${arg}${term}`;
+          if (leaf === "Err") {
+            return `${ind}${fill(s.failStmt ?? "fail {expr}", { expr: arg })}${term}`;
+          }
+        }
+        return `${ind}return${st.value ? " " + this.expr(st.value) : ""}${term}`;
+      }
+      case "throw":
+        return `${ind}${fill(s.failStmt ?? "throw {expr}", { expr: this.expr(st.value) })}${term}`;
       case "if": {
         const els = st.else ? ` else ${this.block(st.else, depth)}` : "";
         return `${ind}if ${this.expr(st.cond)} ${this.block(st.then, depth)}${els}`;
@@ -220,13 +405,16 @@ class Emitter {
       }
       case "while":
         return `${ind}while ${this.expr(st.cond)} ${this.block(st.body, depth)}`;
-      case "break": return `${ind}break${term}`;
+      case "break":
+        return `${ind}break${st.value ? " " + this.expr(st.value) : ""}${term}`;
       case "continue": return `${ind}continue${term}`;
       case "fnDecl": {
         const f = st.fn;
         if (f.k !== "fn") return "";
-        const sig = this.fnSig(st.name, f.params, f.retTy, f.generics, f.pub);
-        return `${ind}${sig} ${this.block(f.body, depth)}`;
+        const sig = this.fnSig(st.name, f.params, f.retTy, f.generics, f.pub,
+          { async: f.async, effects: f.effects });
+        return `${ind}${sig} ${this.fnBody(f.body, depth,
+          this.failsMode(f.retTy, f.effects))}`;
       }
       case "structDecl": {
         const gen = st.generics?.length ? `<${st.generics.join(", ")}>` : "";
@@ -257,9 +445,11 @@ class Emitter {
       case "traitDecl": {
         const gen = st.generics?.length ? `<${st.generics.join(", ")}>` : "";
         const methods = st.methods.map((m) => {
-          const sig = this.fnSig(m.name, m.params, m.retTy, undefined, false);
+          const sig = this.fnSig(m.name, m.params, m.retTy, undefined, false,
+            { async: m.async, effects: m.effects });
           return m.body
-            ? `${ind}${s.indent}${sig} ${this.block(m.body, depth + 1)}`
+            ? `${ind}${s.indent}${sig} ${this.fnBody(m.body, depth + 1,
+                this.failsMode(m.retTy, m.effects))}`
             : `${ind}${s.indent}${sig}${term}`;
         }).join("\n");
         return `${ind}${st.pub ? s.pub : ""}${s.trait} ${st.name}${gen} {\n${methods}\n${ind}}`;
@@ -275,8 +465,10 @@ class Emitter {
             const params = m.params.map((p) =>
               p.pattern.k === "name" && p.pattern.name === "self"
                 ? { ...p, ty: tyName } : p);
-            const sig = this.fnSig(`${tyName}.${m.name}`, params, m.retTy, undefined, m.pub);
-            return `${ind}${sig} ${this.block(m.body, depth)}`;
+            const sig = this.fnSig(`${tyName}.${m.name}`, params, m.retTy, undefined, m.pub,
+              { async: m.async, effects: m.effects });
+            return `${ind}${sig} ${this.fnBody(m.body, depth,
+              this.failsMode(m.retTy, m.effects))}`;
           }).join("\n\n");
         }
         const head = st.trait
@@ -286,8 +478,10 @@ class Emitter {
         const methods = st.methods.map((m) => {
           const params = m.params.map((p) =>
             p.pattern.k === "name" && p.pattern.name === "self" ? { ...p, ty: tyName } : p);
-          const sig = this.fnSig(m.name, params, m.retTy, undefined, m.pub);
-          return `${ind}${s.indent}${sig} ${this.block(m.body, depth + 1)}`;
+          const sig = this.fnSig(m.name, params, m.retTy, undefined, m.pub,
+            { async: m.async, effects: m.effects });
+          return `${ind}${s.indent}${sig} ${this.fnBody(m.body, depth + 1,
+            this.failsMode(m.retTy, m.effects))}`;
         }).join("\n\n");
         return `${ind}${head} {\n${methods}\n${ind}}`;
       }
@@ -297,9 +491,27 @@ class Emitter {
       }
       case "constDecl":
         return `${ind}${st.pub ? s.pub : ""}const ${st.name}${st.ty ? `: ${this.type(st.ty)}` : ""} = ${this.expr(st.value)}${term}`;
-      case "export":
-        this.loss("preset/use", `use/import of ${st.from ?? ""} has no ${this.p.name} equivalent in preset; paths must be fully qualified`);
+      case "export": {
+        if (s.useStmt) {
+          return st.names.map((n) => {
+            const full = n.local.replace(/^crate::/, "");
+            return `${ind}${fill(s.useStmt!, { path: this.path(full) })}${term}`;
+          }).join("\n");
+        }
+        const unresolved = st.names.filter((n) => {
+          const leaf = n.exported === "self"
+            ? n.local.replace(/::self$/, "").split("::").pop() ?? ""
+            : n.exported;
+          return leaf === "*"
+            || (!this.provided.has(leaf) && !this.aliases.has(leaf)
+                && !n.local.includes("::"));
+        });
+        if (unresolved.length) {
+          this.loss("preset/use",
+            `use of ${unresolved.map((n) => n.local).join(", ")} cannot qualify in ${this.p.name}; glob/bare imports named`);
+        }
         return "";
+      }
       case "empty": return "";
       default:
         this.loss(`preset/${st.k}`, `IR statement ${st.k} not expressible via ${this.p.name} preset`);
@@ -311,10 +523,18 @@ class Emitter {
 /** Emit one IR module through a preset. `namespace` names the module for
  *  languages with a namespace line (Blood); ignored otherwise. */
 export function emitModule(mod: Module, preset: LanguagePreset, namespace?: string): EmitResult {
-  const e = new Emitter(preset, mod.id);
+  const e = new Emitter(preset, mod.id, mod.body);
   const parts: string[] = [];
   if (preset.syntax.namespace && namespace) {
     parts.push(fill(preset.syntax.namespace, { name: namespace }));
+  }
+  // Runtime prelude (e.g. the Blood Value/rt port) rides along only
+  // when the module actually references a provided name.
+  if (preset.prelude && preset.preludeProvides?.length) {
+    const text = JSON.stringify(mod.body);
+    const used = preset.preludeProvides.some((name) =>
+      new RegExp(`\\b${name}\\b`).test(text));
+    if (used) parts.push(preset.prelude);
   }
   parts.push(e.stmts(mod.body, 0));
   return { code: parts.filter(Boolean).join("\n\n") + "\n", losses: e.losses };

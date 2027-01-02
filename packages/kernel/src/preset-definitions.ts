@@ -100,6 +100,11 @@ export const rustDefinition: LanguageDefinition = {
       selfName: "self",
       stringQuote: '"',
       literals: { true: "true", false: "false", null: "None" },
+      listLit: "vec![{items}]",
+      arrayRepeat: "vec![{item}; {count}]",
+      templateStyle: "format",
+      asyncPrefix: "async ",
+      useStmt: "use {path}",
     },
     typeMap: {},
     deriveMap: {},
@@ -107,6 +112,16 @@ export const rustDefinition: LanguageDefinition = {
     operatorMap: {},
     methodMap: {},
     unsupported: {},
+    macroMap: {
+      panic: "panic!({args})", todo: "todo!({args})",
+      unimplemented: "unimplemented!({args})",
+      unreachable: "unreachable!({args})",
+      assert: "assert!({args})", assert_eq: "assert_eq!({args})",
+      assert_ne: "assert_ne!({args})",
+      debug_assert: "debug_assert!({args})",
+      debug_assert_eq: "debug_assert_eq!({args})",
+      debug_assert_ne: "debug_assert_ne!({args})",
+    },
   },
   conformance: "P1",
 };
@@ -207,6 +222,12 @@ export const bloodDefinition: LanguageDefinition = {
       selfName: "self_",
       stringQuote: '"',
       literals: { true: "true", false: "false", null: ".None" },
+      listLit: "[{items}]",
+      arrayRepeat: "Vec.filled({count}, {item})",
+      templateStyle: "interp",
+      failsClause: " fails { {names} }",
+      needsClause: " needs { {names} }",
+      failStmt: "fail {expr}",
     },
     typeMap: {
       String: "str",
@@ -221,14 +242,322 @@ export const bloodDefinition: LanguageDefinition = {
       BTreeSet: "Set",
     },
     deriveMap: { Clone: null, Copy: "Copy", Debug: "Show", PartialEq: "Eq", Eq: "Eq", Hash: "Hash", Default: null, Serialize: "std.Json", Deserialize: "std.Json" },
-    nameMap: { Some: "Option.Some", None: "Option.None", Ok: "Result.Ok", Err: "Result.Err" },
+    nameMap: { Some: "Option.Some", None: "Option.None", Ok: "Result.Ok", Err: "Result.Err", rt: "Rt" },
     operatorMap: {},
     methodMap: {},
     unsupported: {
-      "rust/macro": "macros have no Blood equivalent; expansion required before emission",
+      "rust/macro": "unexpanded macro has no Blood equivalent; expansion required before emission",
       "rust/lifetime": "Blood ownership has no lifetimes; borrows re-derived by checker",
       "dyn-trait": "Blood has no dyn; use enum or generic bound",
+      "slice-pattern": "Blood has no slice patterns; match on length/index instead",
     },
+    macroMap: {
+      panic: "assert false", todo: "assert false",
+      unimplemented: "assert false", unreachable: "assert false",
+      assert: "assert {arg0}", assert_eq: "assert {arg0} == {arg1}",
+      assert_ne: "assert {arg0} != {arg1}",
+      debug_assert: "assert {arg0}",
+      debug_assert_eq: "assert {arg0} == {arg1}",
+      debug_assert_ne: "assert {arg0} != {arg1}",
+    },
+    macroLoss: {
+      panic: "panic message not carried; Blood assert false traps without it",
+      todo: "todo message not carried; Blood assert false traps without it",
+      unimplemented: "unimplemented message not carried; assert false traps",
+      unreachable: "unreachable message not carried; assert false traps",
+      assert: "assert message argument not carried in Blood assert",
+      assert_eq: "assert_eq message argument not carried in Blood assert",
+      assert_ne: "assert_ne message argument not carried in Blood assert",
+    },
+    needsMap: {
+      fs: "std.sys.Fs", "env.read": "std.sys.Env",
+      process: "std.sys.Process", stdio: "std.sys.Stdio", host: "std.sys.Host",
+    },
+    preludeProvides: ["Value", "rt", "Rt"],
+    prelude: `// Value/rt runtime port (slice): dynamic Value + Rt helpers for
+// converted modules. Value semantics: Array/Object clone on
+// assignment, unlike the Rust Arc<Mutex> shared mutation;
+// Func/Promise variants and host dispatch beyond Math/Number
+// are the named remainder (PRD \u00a715).
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Array(Vec<Value>),
+    Object(Map<str, Value>),
+}
+pub struct Rt { }
+pub fn Value.undef() -> Value { Value.Undefined }
+pub fn Value.null() -> Value { Value.Null }
+pub fn Value.bool(b: bool) -> Value { Value.Bool(b) }
+pub fn Value.num(n: f64) -> Value { Value.Num(n) }
+pub fn Value.str(s: str) -> Value { Value.Str(s.clone()) }
+pub fn Value.from(n: f64) -> Value { Value.Num(n) }
+pub fn Value.array(items: Vec<Value>) -> Value { Value.Array(items.clone()) }
+pub fn Value.object(pairs: Vec<(str, Value)>) -> Value {
+    let m: Map<str, Value> = Map.new()
+    for pair in pairs { m.insert(pair.0.clone(), move pair.1.clone()) }
+    Value.Object(m)
+}
+pub fn Value.truthy(self_: Value) -> bool {
+    match self_ {
+        Value.Undefined => false,
+        Value.Null => false,
+        Value.Bool(b) => b,
+        Value.Num(n) => n != 0.0 && n == n,
+        Value.Str(s) => s != "",
+        Value.Array(_) => true,
+        Value.Object(_) => true,
+    }
+}
+pub fn Value.to_num(self_: Value) -> f64 {
+    match self_ {
+        Value.Num(n) => n,
+        Value.Bool(b) => if b { 1.0 } else { 0.0 },
+        Value.Null => 0.0,
+        Value.Str(s) => match try std.num.parse_f64(s.trim()) {
+            Result.Ok(n) => n,
+            Result.Err(_) => std.f64.NAN,
+        },
+        Value.Array(xs) => if xs.len() == 0 { 0.0 }
+            else if xs.len() == 1 { xs[0].to_num() }
+            else { std.f64.NAN },
+        Value.Undefined => std.f64.NAN,
+        Value.Object(_) => std.f64.NAN,
+    }
+}
+pub fn Rt.fmt_num(n: f64) -> str {
+    if n != n { return "NaN" }
+    if n != 0.0 && n + n == n {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }
+    }
+    if n == n.trunc() && n.abs() < 1000000000000000.0 {
+        return std.text.show(n.to_i64())
+    }
+    std.text.show(n)
+}
+pub fn Value.to_string_js(self_: Value) -> str {
+    match self_ {
+        Value.Undefined => "undefined",
+        Value.Null => "null",
+        Value.Bool(b) => if b { "true" } else { "false" },
+        Value.Num(n) => Rt.fmt_num(n),
+        Value.Str(s) => s.clone(),
+        Value.Array(xs) => {
+            let parts: Vec<str> = Vec.new()
+            for x in xs {
+                match x {
+                    Value.Undefined => parts.push(""),
+                    Value.Null => parts.push(""),
+                    other => parts.push(other.to_string_js()),
+                }
+            }
+            std.text.join(parts, ",")
+        },
+        Value.Object(_) => "[object Object]",
+    }
+}
+pub fn Value.type_of(self_: Value) -> str {
+    match self_ {
+        Value.Undefined => "undefined",
+        Value.Bool(_) => "boolean",
+        Value.Num(_) => "number",
+        Value.Str(_) => "string",
+        Value.Null => "object",
+        Value.Array(_) => "object",
+        Value.Object(_) => "object",
+    }
+}
+pub fn Value.get(self_: Value, key: str) -> Value {
+    match self_ {
+        Value.Object(m) => match m.lookup(key) {
+            Option.Some(v) => v,
+            Option.None => Value.Undefined,
+        },
+        Value.Array(xs) => {
+            if key == "length" { return Value.Num(xs.len().to_f64()) }
+            let parsed: Option<u64> = try std.num.parse_u64(key)
+            match parsed {
+                Option.Some(i) => if i < xs.len() { xs[i].clone() } else { Value.Undefined },
+                Option.None => Value.Undefined,
+            }
+        },
+        Value.Str(s) => {
+            if key == "length" { return Value.Num(s.len().to_f64()) }
+            Value.Undefined
+        },
+        Value.Undefined => Value.Undefined,
+        Value.Null => Value.Undefined,
+        Value.Bool(_) => Value.Undefined,
+        Value.Num(_) => Value.Undefined,
+    }
+}
+pub fn Value.set(mut self_: Value, key: str, val: Value) -> Value {
+    match self_.clone() {
+        Value.Object(m) => {
+            let mm = m
+            mm.insert(key.clone(), move val.clone())
+            self_ = Value.Object(mm)
+        },
+        Value.Array(xs) => {
+            let parsed: Option<u64> = try std.num.parse_u64(key)
+            match parsed {
+                Option.Some(i) => {
+                    if i < xs.len() {
+                        let ys = xs
+                        ys[i] = val.clone()
+                        self_ = Value.Array(ys)
+                    }
+                },
+                Option.None => { },
+            }
+        },
+        _ => { },
+    }
+    val.clone()
+}
+pub fn Value.get_index(self_: Value, idx: Value) -> Value {
+    match idx {
+        Value.Num(n) => self_.get(Rt.fmt_num(n)),
+        other => self_.get(other.to_string_js()),
+    }
+}
+pub fn Value.set_index(mut self_: Value, idx: Value, val: Value) -> Value {
+    match idx {
+        Value.Num(n) => self_.set(Rt.fmt_num(n), val),
+        other => self_.set(other.to_string_js(), val),
+    }
+}
+pub fn Value.keys(self_: Value) -> Vec<str> {
+    match self_ {
+        Value.Object(m) => m.keys_view().to_vec(),
+        Value.Array(xs) => {
+            let out: Vec<str> = Vec.new()
+            let i: u64 = 0
+            for x in xs { out.push(std.text.show(i)); i = i + 1 }
+            out
+        },
+        Value.Undefined => Vec.new(),
+        Value.Null => Vec.new(),
+        Value.Bool(_) => Vec.new(),
+        Value.Num(_) => Vec.new(),
+        Value.Str(_) => Vec.new(),
+    }
+}
+pub fn Value.iter_values(self_: Value) -> Vec<Value> {
+    match self_ {
+        Value.Array(xs) => xs.clone(),
+        Value.Undefined => Vec.new(),
+        Value.Null => Vec.new(),
+        Value.Bool(_) => Vec.new(),
+        Value.Num(_) => Vec.new(),
+        Value.Str(_) => Vec.new(),
+        Value.Object(_) => Vec.new(),
+    }
+}
+pub fn Value.as_array(self_: Value) -> Vec<Value> { self_.iter_values() }
+pub fn Value.strict_eq(self_: Value, other: Value) -> bool {
+    match self_ {
+        Value.Undefined => match other { Value.Undefined => true, _ => false },
+        Value.Null => match other { Value.Null => true, _ => false },
+        Value.Bool(a) => match other { Value.Bool(b) => a == b, _ => false },
+        Value.Num(a) => match other { Value.Num(b) => a == b, _ => false },
+        Value.Str(a) => match other { Value.Str(b) => a == b, _ => false },
+        Value.Array(_) => false,
+        Value.Object(_) => false,
+    }
+}
+pub fn Value.loose_eq(self_: Value, other: Value) -> bool {
+    if self_.strict_eq(other) { return true }
+    let nullish = match self_ {
+        Value.Null => true, Value.Undefined => true, _ => false,
+    }
+    let other_nullish = match other {
+        Value.Null => true, Value.Undefined => true, _ => false,
+    }
+    if nullish && other_nullish { return true }
+    self_.to_num() == other.to_num()
+}
+pub fn Value.call(self_: Value, args: Vec<Value>) -> Value {
+    assert false
+    Value.Undefined
+}
+pub fn Rt.arg(args: [Value], i: u64) -> Value {
+    if i < args.len() { args[i] } else { Value.Undefined }
+}
+pub fn Rt.add(a: Value, b: Value) -> Value {
+    match a {
+        Value.Str(_) => Value.Str(Rt.concat(a.to_string_js(), b.to_string_js())),
+        _ => match b {
+            Value.Str(_) => Value.Str(Rt.concat(a.to_string_js(), b.to_string_js())),
+            _ => Value.Num(a.to_num() + b.to_num()),
+        },
+    }
+}
+pub fn Rt.sub(a: Value, b: Value) -> Value { Value.Num(a.to_num() - b.to_num()) }
+pub fn Rt.mul(a: Value, b: Value) -> Value { Value.Num(a.to_num() * b.to_num()) }
+pub fn Rt.div(a: Value, b: Value) -> Value { Value.Num(a.to_num() / b.to_num()) }
+pub fn Rt.rem(a: Value, b: Value) -> Value {
+    let x = a.to_num()
+    let y = b.to_num()
+    Value.Num(x - (x / y).trunc() * y)
+}
+pub fn Rt.pow(a: Value, b: Value) -> Value {
+    Value.Num(std.f64.pow(a.to_num(), b.to_num()))
+}
+pub fn Rt.lt(a: Value, b: Value) -> Value { Value.Bool(a.to_num() < b.to_num()) }
+pub fn Rt.le(a: Value, b: Value) -> Value { Value.Bool(a.to_num() <= b.to_num()) }
+pub fn Rt.gt(a: Value, b: Value) -> Value { Value.Bool(a.to_num() > b.to_num()) }
+pub fn Rt.ge(a: Value, b: Value) -> Value { Value.Bool(a.to_num() >= b.to_num()) }
+pub fn Rt.global(name: str) -> Value {
+    Value.object([("__global", Value.Str(name.clone()))])
+}
+pub fn Rt.call_value(f: Value, args: Vec<Value>) -> Value { f.call(args) }
+pub fn Rt.await_value(v: Value) -> Value { v.clone() }
+pub fn Rt.concat(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s
+}
+pub fn Rt.call_method(obj: Value, name: str, args: Vec<Value>) -> Value {
+    let marker = obj.get("__global")
+    match marker {
+        Value.Str(g) => {
+            if g == "Math" {
+                let x = Rt.arg(args.view_of(), 0).to_num()
+                let y = Rt.arg(args.view_of(), 1).to_num()
+                if name == "max" { return Value.Num(if x > y { x } else { y }) }
+                if name == "min" { return Value.Num(if x < y { x } else { y }) }
+                if name == "floor" { return Value.Num(x.floor()) }
+                if name == "ceil" { return Value.Num(x.ceil()) }
+                if name == "round" { return Value.Num(x.round()) }
+                if name == "trunc" { return Value.Num(x.trunc()) }
+                if name == "abs" { return Value.Num(x.abs()) }
+                if name == "pow" { return Value.Num(std.f64.pow(x, y)) }
+                if name == "sqrt" { return Value.Num(std.f64.sqrt(x)) }
+                if name == "sign" {
+                    return Value.Num(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 })
+                }
+                assert false
+                return Value.Undefined
+            }
+            if g == "Number" {
+                let x = Rt.arg(args.view_of(), 0).to_num()
+                if name == "isNaN" { return Value.Bool(x != x) }
+                if name == "isFinite" { return Value.Bool(x == x && x + x != x || x == 0.0) }
+                if name == "isInteger" { return Value.Bool(x == x.trunc()) }
+                assert false
+                return Value.Undefined
+            }
+            assert false
+            return Value.Undefined
+        },
+        _ => Value.Undefined,
+    }
+}
+`,
   },
   conformance: "P0",
 };

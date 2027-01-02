@@ -15,8 +15,16 @@
       tables derive from definitions byte-identical; generated
       IR LSP server live-harvested (12 proposals). Remaining:
       Blood signature parsing, definition->executable bridge.
-- [ ] Blood whole-app gate: macro expansion, Value/rt port or typed
-      emission, effects derivation (PRD §15). Fixture proof green.
+- [ ] Blood whole-app gate (PRD §15). Done 2027-01-02: macro
+      expansion/classification (corpus macros 83,295 -> 0 unexpanded),
+      Value/rt prelude slice (converted backoff module blood
+      check+test green, zero losses), effects derivation
+      (Result->fails, host->needs), use-path qualification; corpus
+      99.98% zero T2 (15,513/15,516, deterministic rerun).
+      Remaining: prelude remainder (Func/Promise variants, shared
+      mutation aliasing, host dispatch beyond Math/Number, JSON),
+      per-module blood check over the corpus as oracle, 3
+      parse-error files, async fn form.
 - [ ] Full app shell converted, Rune + TUI screenshots, pixel diff vs
       React same state. Iteration 4 (2027-01-02): same-state React
       reference captured (real App, headless Chrome, 800x500@2x,

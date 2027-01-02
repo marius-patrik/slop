@@ -769,10 +769,26 @@ interpreted by one generic engine. No bespoke per-language emitters.
   `typeAlias`, `constDecl`; variant/tuple/or/range/literal patterns;
   ownership (`borrow`/`mut`/`move`) on params; generics and effects
   (`needs`/`fails`).
+- Macros (2027-01-02): `vec!`/`matches!`/`format!` expand to neutral
+  IR (list literal incl. `vec![v; n]`, match-bool, template parts;
+  format spec is T1 `rust/format-spec`); panic/assert family carries
+  parsed args rendered by preset `macroMap` templates (Rust verbatim
+  form, Blood `assert`/`assert false`, dropped message named
+  `preset/macro-<name>`); every other macro classifies by name
+  `rust/macro-<name>` (T1, tokens carried). Macro args split at
+  top-level token separators, so deeply nested generated code parses;
+  bare keyword path segments (`crate::box::`) rewrite to raw idents.
+  Control-flow expressions (loop/while/for/break-value), if-let and
+  while-let (match desugar, branch tails carried), slice/const
+  patterns, union/extern-crate/trait-alias items lower; async/unsafe/
+  try blocks, yield, let-in-value-position are T1 named
+  (`rust/async-block`, `rust/unsafe`, `rust/try-block`, `rust/yield`,
+  `rust/let-expr`). Empty statements (`;;`) lower to nothing.
 - Named losses, never silent: `rust/lifetime` (erased, targets
-  re-derive), `rust/macro` (tokens; Rust emits verbatim, Blood names
-  the loss), `rust/let-else`, `rust/array-repeat`, `rust/mod-file`,
-  `rust/pattern`, `rust/expr`, `rust/item` (T2).
+  re-derive), `rust/macro-<name>`, `rust/let-else`,
+  `rust/array-repeat`, `rust/mod-file`, `rust/pattern-macro-<name>`,
+  `rust/expr-verbatim` / `rust/pattern-verbatim` /
+  `rust/item-verbatim` / `rust/foreign-mod` (T2).
 - Boundary: `packages/kernel/src/convert/aot/` is semantic lowering (dynamic `Value`)
   for untyped TS, not surface-syntax emission. Unifying = AOT emitter
   becomes Rust preset + named semantic-lowering layer. Future work,
@@ -793,29 +809,62 @@ Rust -> Blood mapping (preset data): `a::b::C` -> `a.b.C`;
 `HashMap`/`HashSet` -> `Map`/`Set`; `Some(x)`/`None` ->
 `Option.Some(x)`/`Option.None`; derive Clone/Copy/Debug/PartialEq ->
 `@derive(Copy, Show, Eq)`; `x as u64` -> `x.to_u64()`; lifetimes
-erased (`rust/lifetime`), macros `preset/macro`, `dyn Trait`
-`preset/dyn-trait`, `use` `preset/use` (qualify paths). Effects:
-Blood `needs {}` / `fails {}`; deriving from Rust `Result`/host calls
-is future work, named.
+erased (`rust/lifetime`), unexpanded macros `preset/macro-<name>`,
+`dyn Trait` `preset/dyn-trait`, slice patterns
+`preset/slice-pattern` (Blood has none). `use` paths qualify at use
+sites from the module's use statements (Blood has no imports; Rust
+re-emits the `use` line); glob/bare imports name `preset/use`.
+Effects derivation (2027-01-02, from the canonical rustDefinition
+rows in `rust-frontend.ts`): `Result<T, E>` return -> Blood
+`-> T fails { E }` with `Ok(x)`/`Err(e)` returns unwrapped to
+value/`fail e` and `?` propagating; host-prefix paths
+(`std::fs::` etc.) -> `needs { std.sys.Fs }` via preset `needsMap`
+(unmapped effect, e.g. `net`, names `preset/needs`). Syntactic only:
+Result aliases and re-exported host paths are not seen. Async fns:
+Rust re-emits `async`, Blood names `preset/async`.
 
-Proof (2027-01-01, Blood 0.0.30): fixture
+Value/rt port slice (2027-01-02): the Blood preset carries a runtime
+prelude as data (`prelude`/`preludeProvides` in the bloodDefinition
+emit table), emitted only when a module references `Value`/`rt`.
+Slice: `Value` enum (Undefined/Null/Bool/Num/Str/Array/Object),
+constructors, `truthy`/`to_num`/`to_string_js`/`type_of`/`get`/`set`/
+index/keys/iter/strict+loose eq, `Rt` arg/arithmetic/compare/global/
+call_method (Math + Number dispatch)/call_value/await_value.
+Named remainder: value semantics (Array/Object clone on assignment,
+unlike Rust `Arc<Mutex>` shared mutation), no Func/Promise variants
+(closures as values, `Value.call` traps), host dispatch beyond
+Math/Number, `Value.from` f64 only, JSON/host surfaces absent.
+Whole-app Blood still needs that remainder plus per-module
+`blood check` as oracle.
+
+Proof (2027-01-01, extended 2027-01-02, Blood 0.0.30): fixture
 `.dev/tests/fixtures/rust-blood/shapes.rs` (struct, enum data, trait,
-inherent + trait impl, match, borrow, `Option`): Rust -> IR zero
-losses -> Blood passes `blood check` + `blood test` (1 passed);
-Rust -> IR -> Rust compiles and runs, identical assertions.
-`.dev/tests/convert-rust-blood.test.ts` reproduces both; Blood leg skips
-with named warning when toolchain absent. Real converted module
-lowers zero-loss and emits Blood; does not yet `blood check` —
-`Value`/`rt` runtime port to Blood (or typed emission) is the gate
-for whole-app Blood, named.
+inherent + trait impl, match, borrow, `Option`, `Result`->fails,
+vec/matches/format/assert_eq expansion, if-let, panic): Rust -> IR
+zero losses -> Blood passes `blood check` + `blood test`, only loss
+`preset/macro-panic` (message); Rust -> IR -> Rust compiles and
+runs, identical assertions. A real converted runtime-dependent
+module (DockFlow functions-rust `backoff_seconds.rs` body verbatim in
+the test) lowers and emits with zero losses at both stages and
+passes `blood check` + `blood test` against the prelude slice
+(backoff 1->5, 3->20, 10->300). `.dev/tests/convert-rust-blood.test.ts`
+(8 tests) reproduces all of it; Blood legs skip with named warning
+when the toolchain is absent.
 
 Corpus readiness (converted DockFlow Rust functions tree,
-`.dev/scripts/corpus-rust.ts`, 2027-01-01): 17,358 files, 83.2% zero T2
-(14,442 files), 16,599,795 expressions handled; unhandled ranked
-`rust/macro` 104,231, `rust/expr` 8,762, `rust/lifetime` in 5,738
-files; 118,731 loss occurrences. Order: macro expansion, runtime
-port/typed emission, effects derivation, `use`-path qualification,
-per-module `blood check` as oracle.
+`.dev/scripts/corpus-rust.ts --jobs 2`, deterministic: identical
+output on rerun). 2027-01-01 tree: 17,358 files, 83.2% zero T2.
+2027-01-02 tree (functions-rust, `__slop/` excluded): 15,516 files;
+before this slice 88.09% zero T2 (13,668), `rust/macro` 83,295,
+`rust/expr` 5,511 T2; after: **99.98% zero T2 (15,513/15,516)**,
+macros expanded vec 75,337 / matches 25,972 / format 777 / panic
+4,483 with zero unexpanded, remaining unhandled only
+`rust/mod-file` 15,516 (T1, corpus lowers each file as its own
+module), `rust/lifetime` 4, `rust/parse-error` 3 (the 3 non-zero-T2
+files). Handled-expression totals are not comparable across the
+slice (macro arguments are now visited: 11,909,281 -> 13,877,666).
+Next: prelude remainder (Func/Promise, shared mutation, host
+dispatch), per-module `blood check` as oracle over the corpus.
 
 ## 16. Self-hosting (slop rewrites slop)
 

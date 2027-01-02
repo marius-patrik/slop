@@ -61,6 +61,21 @@ export type LanguagePreset = {
     stringQuote: '"' | "'";
     /** boolean/null literal spellings */
     literals: { true: string; false: string; null: string };
+    /** growable-list literal template {items}; default "[{items}]" */
+    listLit?: string;
+    /** repeat literal template {item} {count} (vec![v; n]) */
+    arrayRepeat?: string;
+    /** string template rendering: interpolation vs format call */
+    templateStyle?: "interp" | "format";
+    /** effect clauses appended to a signature: {names} */
+    failsClause?: string;
+    needsClause?: string;
+    /** fail/throw statement template {expr} inside a fails fn */
+    failStmt?: string;
+    /** async fn prefix, e.g. "async "; omit = named loss */
+    asyncPrefix?: string;
+    /** import line template {path}; omit = qualify at use sites */
+    useStmt?: string;
   };
   /** exact type-name renames (head identifier), e.g. String -> str */
   typeMap: Record<string, string>;
@@ -74,6 +89,16 @@ export type LanguagePreset = {
   methodMap: Record<string, string>;
   /** constructs this preset cannot express: construct -> reason (named loss) */
   unsupported: Record<string, string>;
+  /** parsed macro args rendered by template: {args} {arg0} {arg1} */
+  macroMap?: Record<string, string>;
+  /** named loss emitted when a macroMap template bridges semantics */
+  macroLoss?: Record<string, string>;
+  /** runtime prelude source emitted when the module references
+   *  a name in preludeProvides (e.g. the Value/rt port) */
+  prelude?: string;
+  preludeProvides?: string[];
+  /** canonical effect name -> target service name for needsClause */
+  needsMap?: Record<string, string>;
 };
 
 export function fill(template: string, vars: Record<string, string>): string {
