@@ -549,5 +549,18 @@ async fn main() {
     console.log(run);
     expect(run).toContain("mapped 4/4");
     expect(run).toContain("dispatch proof ok");
+    // The generated app/ binary itself links functions+components+
+    // surfaces and dispatches: no hand-written proof crate needed.
+    execSync(`${process.env.HOME}/.cargo/bin/cargo build --offline -p converted-app-bin`,
+      { cwd: out, encoding: "utf8", timeout: 600_000,
+        env: { ...process.env, CARGO_BUILD_JOBS: "2" } });
+    const bin = join(out, "target", "debug", "converted-app-bin");
+    const procs = execSync(`${bin} procedures`, { encoding: "utf8" });
+    expect(procs).toContain("4 registered, 4 mapped");
+    const help = execSync(`${bin} --help`, { encoding: "utf8" });
+    expect(help).toContain("files");
+    const cliOut = execSync(
+      `${bin} math add --a 2 --b 40 --output json`, { encoding: "utf8" });
+    expect(cliOut).toContain('"sum": 42');
   }, 660_000);
 });

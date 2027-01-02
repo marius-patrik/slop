@@ -669,6 +669,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     write(join(src, "support.rs"), supportCode);
     write(join(src, "icons.rs"), iconsCode);
     write(join(src, "lib.rs"),
+      `pub static COMPONENT_COUNT: usize = ${emitted.length};\n` +
       "pub mod support;\npub mod icons;\npub mod components;\n" +
       (wf1Stubs.length ? "pub mod wf1_stubs;\n" : "") +
       (opts.wf1
@@ -828,6 +829,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   };
   write(join(src, "lib.rs"),
     "#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n" +
+    `pub static COMPONENT_COUNT: usize = ${emitted.length};\n` +
     rtReexports +
     "pub mod components {\n" + renderTree(root, 1) + "\n}\n");
   if (opts.mainRs) write(join(src, "main.rs"), opts.mainRs);

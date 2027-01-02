@@ -377,6 +377,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       functions: bundle.functions.length, procedures: bundle.procedures.length,
       losses: bundle.losses.length,
     },
+    wired: doWorkflows && !!serverGenerated,
   });
   for (const m of ws.missing) if (!stubbed.includes(m)) stubbed.push(m);
   let finalBundleSha = bundleSha256;
