@@ -5447,8 +5447,16 @@ enum SimpleSel {
     Tag(String),
     Class(String),
     Id(String),
-    Attr(String, Option<String>),
+    /// (key, operator, value): operator is one of "", "~=", "|=",
+    /// "^=", "$=", "*=" (CSS attribute matchers).
+    Attr(String, &'static str, Option<String>),
     Not(Vec<SimpleSel>),
+    /// :is(...) / :where(...) — any alternative compound matches.
+    /// App CSS keys density rules on
+    /// `:is([data-slot="button"][data-size="default"], ...)`; the
+    /// whole rule was dropped when :is failed to parse, so card
+    /// buttons kept utility gap-0.5 instead of var(--button-gap).
+    Is(Vec<Vec<SimpleSel>>),
 }
 #[derive(Debug, Clone)]
 struct ParsedRule {
@@ -5456,6 +5464,40 @@ struct ParsedRule {
     compounds: Vec<(bool, Vec<SimpleSel>)>,
     variant: &'static str,
     decls: &'static [(&'static str, &'static str)],
+}
+/// Index of the ')' closing the '(' just consumed (depth-aware,
+/// bracket-aware for attribute selectors inside).
+fn matching_paren(s: &str) -> Option<usize> {
+    let mut depth = 1i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth -= 1;
+                if depth == 0 { return Some(i); }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+fn split_top_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
 }
 fn parse_compound(s: &str) -> Option<Vec<SimpleSel>> {
     let mut out = Vec::new();
@@ -5475,15 +5517,35 @@ fn parse_compound(s: &str) -> Option<Vec<SimpleSel>> {
             let end = r.find(']')?;
             let inner = &r[..end];
             let simple = match inner.split_once('=') {
-                Some((k, v)) => SimpleSel::Attr(k.trim().to_string(),
-                    Some(v.trim().trim_matches(|c| c == '"' || c == '\'')
-                        .to_string())),
-                None => SimpleSel::Attr(inner.trim().to_string(), None),
+                Some((k, v)) => {
+                    let (k, op) = match k.trim().strip_suffix(
+                        ['~', '|', '^', '$', '*']) {
+                        Some(base) => (base.trim(),
+                            match k.trim().chars().last() {
+                                Some('~') => "~=", Some('|') => "|=",
+                                Some('^') => "^=", Some('$') => "$=",
+                                _ => "*=",
+                            }),
+                        None => (k.trim(), ""),
+                    };
+                    SimpleSel::Attr(k.to_string(), op,
+                        Some(v.trim().trim_matches(
+                            |c| c == '"' || c == '\'').to_string()))
+                }
+                None => SimpleSel::Attr(inner.trim().to_string(), "",
+                    None),
             };
             (simple, &r[end + 1..])
         } else if let Some(r) = rest.strip_prefix(":not(") {
-            let end = r.find(')')?;
+            let end = matching_paren(r)?;
             (SimpleSel::Not(parse_compound(&r[..end])?), &r[end + 1..])
+        } else if let Some(r) = rest.strip_prefix(":is(")
+            .or_else(|| rest.strip_prefix(":where(")) {
+            let end = matching_paren(r)?;
+            let alts = split_top_commas(&r[..end]).iter()
+                .map(|a| parse_compound(a.trim()))
+                .collect::<Option<Vec<_>>>()?;
+            (SimpleSel::Is(alts), &r[end + 1..])
         } else if rest.starts_with(':') {
             return None;
         } else {
@@ -5566,12 +5628,21 @@ fn compound_matches(compound: &[SimpleSel], n: &Node) -> bool {
                 .unwrap_or(false)),
         SimpleSel::Id(i) => attr_string(n, "id").as_deref()
             == Some(i.as_str()),
-        SimpleSel::Attr(k, want) => match (attr_string(n, k), want) {
+        SimpleSel::Attr(k, op, want) => match (attr_string(n, k), want) {
             (Some(_), None) => true,
-            (Some(v), Some(w)) => &v == w,
+            (Some(v), Some(w)) => match *op {
+                "~=" => v.split_whitespace().any(|x| x == w),
+                "|=" => &v == w || v.starts_with(&format!("{w}-")),
+                "^=" => v.starts_with(w.as_str()),
+                "$=" => v.ends_with(w.as_str()),
+                "*=" => v.contains(w.as_str()),
+                _ => &v == w,
+            },
             _ => false,
         },
         SimpleSel::Not(inner) => !compound_matches(inner, n),
+        SimpleSel::Is(alts) => alts.iter()
+            .any(|alt| compound_matches(alt, n)),
     })
 }
 fn selector_matches(rule: &ParsedRule, n: &Node, ancestors: &[Node])
