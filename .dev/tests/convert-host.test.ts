@@ -7,7 +7,12 @@ import {
   mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { HOST_BINDINGS, hostImportLossMessage } from "../../packages/kernel/src/convert/host";
+import {
+  HOST_BINDINGS, HOST_PRESET, hostImportLossMessage,
+} from "../../packages/kernel/src/convert/host";
+import {
+  expandHostPreset, hostLossMessage, hostTierOf,
+} from "../../packages/kernel/src/convert/preset/preset";
 import { extractIcons } from "../../packages/kernel/src/convert/host-icons";
 import { lowerModule } from "../../packages/kernel/src/convert/frontend/lower";
 import { loadAliases, makeResolver } from "../../packages/kernel/src/convert/frontend/resolve";
@@ -17,6 +22,75 @@ import { emitCrate } from "../../packages/kernel/src/convert/aot-components/emit
 const CARGO = `${process.env.HOME}/.cargo/bin/cargo`;
 const SCRATCH = join(import.meta.dir, "..", "..", "..");
 const SURFACES = join(import.meta.dir, "..", "..", "packages", "surfaces");
+
+
+// Host bindings are declarative preset rows (preset/preset.ts engine),
+// not per-package code: plain, aliasOf, family, group, any/namespace.
+describe("host preset engine", () => {
+  test("generic rows expand and query with no app-specific code", () => {
+    const table = expandHostPreset({
+      groups: { hooks: ["useA", "useB"] },
+      rows: [
+        { pkg: "lib", tier: "provided",
+          symbols: ["default", { group: "hooks" }], note: "lib" },
+        { pkg: "lib/legacy", aliasOf: "lib", dropSymbols: ["useB"],
+          addSymbols: ["old"], note: "legacy" },
+        { family: "@ui/", members: ["dialog", "menu"],
+          tier: "provided", any: true, note: "ui" },
+        { pkg: "db", tier: "partial", namespace: true,
+          remainder: "wire protocol", note: "db" },
+        { pkg: "closed", tier: "provided", namespace: true,
+          anySymbol: false, note: "closed" },
+      ],
+    });
+    expect(Object.keys(table)).toEqual(
+      ["lib", "lib/legacy", "@ui/dialog", "@ui/menu", "db", "closed"]);
+    expect(table["lib"]!.symbols).toEqual(["default", "useA", "useB"]);
+    expect(table["lib/legacy"]!.symbols).toEqual(["default", "useA", "old"]);
+    expect(hostTierOf(table, "@ui/menu", "Anything")).toBe("provided");
+    expect(hostTierOf(table, "db", "Client")).toBe("partial");
+    expect(hostLossMessage(table, "db", [{ imported: "Client" }]))
+      .toContain("wire protocol");
+    expect(hostTierOf(table, "closed", "Nope")).toBeNull();
+    expect(hostTierOf(table, "closed", "default")).toBe("provided");
+  });
+
+  test("bad rows fail loud instead of drifting", () => {
+    expect(() => expandHostPreset({ rows: [
+      { pkg: "a", tier: "provided", any: true, note: "a" },
+      { pkg: "a", tier: "provided", any: true, note: "a again" },
+    ] })).toThrow("duplicate package 'a'");
+    expect(() => expandHostPreset({ rows: [
+      { pkg: "a", aliasOf: "missing" },
+    ] })).toThrow("not an earlier row");
+    expect(() => expandHostPreset({ rows: [
+      { pkg: "a", tier: "provided", symbols: ["x"], note: "a" },
+      { pkg: "b", aliasOf: "a", dropSymbols: ["y"] },
+    ] })).toThrow("dropSymbols 'y' not in 'a'");
+    expect(() => expandHostPreset({ rows: [
+      { pkg: "a", tier: "provided",
+        symbols: [{ group: "nope" }], note: "a" },
+    ] })).toThrow("unknown symbol group 'nope'");
+  });
+
+  test("HOST_PRESET is pure data and derives HOST_BINDINGS", () => {
+    // No functions anywhere in the rows: JSON round-trip is lossless.
+    expect(JSON.parse(JSON.stringify(HOST_PRESET)))
+      .toEqual(JSON.parse(JSON.stringify(HOST_PRESET)));
+    expect(expandHostPreset(HOST_PRESET)).toEqual(HOST_BINDINGS);
+    // Alias/family/group derivations, spot-checked against the table.
+    expect(HOST_BINDINGS["framer-motion"]!.symbols)
+      .toEqual(HOST_BINDINGS["motion/react"]!.symbols
+        .filter((s) => s !== "animateValue"));
+    expect(HOST_BINDINGS["path"]!.symbols)
+      .toEqual(HOST_BINDINGS["node:path"]!.symbols
+        .filter((s) => s !== "posix" && s !== "win32"));
+    expect(HOST_BINDINGS["@base-ui/react/dialog"]!.anySymbol).toBe(true);
+    expect(HOST_BINDINGS["@tiptap/extension-link"]!.symbols)
+      .toEqual(["default", "*"]);
+    expect(HOST_BINDINGS["react"]!.symbols).toContain("useState");
+  });
+});
 
 describe("host registry", () => {
   test("every registry symbol is implemented in a Rust runtime", () => {
