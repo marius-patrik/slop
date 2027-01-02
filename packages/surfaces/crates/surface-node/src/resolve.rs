@@ -579,14 +579,20 @@ pub fn split_ws_top(s: &str) -> Vec<String> {
 }
 
 /// Substitute var(--name[, fallback]) using `lookup` (name includes --).
-/// None when a variable is unknown and has no fallback: the declaration
-/// is invalid at computed-value time in CSS, and callers name-drop it.
+/// An unknown variable with no fallback stays as var(--name) text:
+/// min()/max()/clamp() evaluation then uses its resolvable arguments
+/// (runtime-only properties like --min-target-size must not zero a
+/// whole height chain), and plain-value parsers name-drop the rest.
 pub fn resolve_css_vars(v: &str,
                         lookup: &dyn Fn(&str) -> Option<String>)
     -> Option<String> {
     let mut out = v.to_string();
+    let mut scan = 0usize;
     for _ in 0..32 {
-        let Some(i) = out.find("var(--") else { return Some(out) };
+        let Some(rel) = out[scan..].find("var(--") else {
+            return Some(out);
+        };
+        let i = scan + rel;
         let mut depth = 0i32;
         let mut j = None;
         for (k, ch) in out[i..].char_indices() {
@@ -597,17 +603,23 @@ pub fn resolve_css_vars(v: &str,
             }
         }
         let j = j?;
-        let inner = &out[i + 4..j];
-        let parts = split_top(inner, ',');
+        let inner = out[i + 4..j].to_string();
+        let parts = split_top(&inner, ',');
         let name = parts[0].trim();
         let replacement = lookup(name).or_else(|| {
             if parts.len() > 1 {
                 Some(parts[1..].join(",").trim().to_string())
             } else { None }
-        })?;
-        out = format!("{}{}{}", &out[..i], replacement, &out[j + 1..]);
+        });
+        match replacement {
+            Some(r) => {
+                out = format!("{}{}{}", &out[..i], r, &out[j + 1..]);
+                scan = i;
+            }
+            None => { scan = j + 1; }
+        }
     }
-    None
+    Some(out)
 }
 
 /// light-dark(light, dark) picks by theme; generic over value kind.
@@ -1915,6 +1927,19 @@ fn resolve_style_inherited(node: &Node, env: &SurfaceEnv, st: &NodeState,
         apply_extra(&mut style, env, inherited);
     applied.extend(extra_applied);
     dropped.extend(extra_dropped);
+    // Tailwind preflight: border-color defaults to the theme
+    // --border custom property, not currentColor (white bars).
+    if style.border_width.is_some() && style.border_color.is_none() {
+        if let Some(v) = inherited.get("border")
+            .or_else(|| inherited.get("--border"))
+        {
+            let resolved = resolve_css_vars(v, &|name| {
+                inherited.get(name.trim_start_matches("--")).cloned()
+                    .or_else(|| inherited.get(name).cloned())
+            }).unwrap_or_else(|| v.clone());
+            style.border_color = css_color(&resolved, env.dark);
+        }
+    }
     ResolvedStyle { style, applied, dropped }
 }
 

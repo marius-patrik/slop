@@ -1029,7 +1029,21 @@ pub fn jsx_to_node(el: &Value) -> Node {
                         }
                     }
                 }
-                "className" | "style" => {}
+                // Runtime elements (useRender/mergeProps, createElement)
+                // carry className/style as props: apply them like JSX
+                // emission does instead of dropping (sidebar menu
+                // buttons lost their cva flex/items-center base).
+                "className" | "class" => {
+                    __rt_apply_class_expr(&mut node.style, &v);
+                }
+                "style" => {
+                    if let Value::Object(decls) = &v {
+                        for (prop, val) in decls.lock().unwrap().clone() {
+                            node.style.extra.insert(prop,
+                                val.to_string_js());
+                        }
+                    }
+                }
                 _ if k.starts_with("on") && v.is_callable() => {}
                 _ => {
                     node.attrs.insert(k, v.to_json());
