@@ -163,7 +163,7 @@ export type Stmt =
   | { k: "label"; name: string; body: Stmt[] }
   | { k: "enum"; name: string; members: { name: string; value?: Expr }[]; const?: boolean }
   | { k: "namespace"; name: string; body: Stmt[] }
-  | { k: "export"; line?: number; names: { local: string; exported: string }[]; from?: string; default?: Expr }
+  | { k: "export"; line?: number; names: { local: string; exported: string; typeOnly?: boolean }[]; from?: string; default?: Expr }
   | { k: "empty" }
   | { k: "structDecl"; name: string; generics?: string[]; derives?: string[];
       fields: { name: string; ty: string; pub?: boolean }[]; tupleFields?: string[]; pub?: boolean; line?: number }
@@ -200,7 +200,7 @@ export type TypeDecl = { name: string; kind: "interface" | "alias" | "enum-type"
 export type Module = {
   id: string; // path relative to conversion root
   imports: ModuleImport[];
-  exports: { local: string; exported: string; from?: string;
+  exports: { local: string; exported: string; typeOnly?: boolean; from?: string;
     /** resolved module id for `export ... from`, same resolver as imports */
     fromResolved?: string | null }[];
   types: TypeDecl[];

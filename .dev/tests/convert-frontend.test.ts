@@ -159,3 +159,24 @@ describe("convert frontend", () => {
     expect(module.losses).toEqual([]);
   });
 });
+
+describe("type-only exports", () => {
+  test("interface/alias/export-type marked erased, values not", () => {
+    const { module } = convertSource("x.ts", `
+      export interface Req { id: string }
+      export type Alias = { n: number };
+      export const value = 1;
+      const hidden = 2;
+      export { hidden };
+      export type { Req as ReqAgain } from "./y";
+      export { value as valueAgain } from "./y";
+    `);
+    const by = new Map(module.exports.map((e) => [e.exported, e.typeOnly]));
+    expect(by.get("Req")).toBe(true);
+    expect(by.get("Alias")).toBe(true);
+    expect(by.get("ReqAgain")).toBe(true);
+    expect(by.get("value")).toBeUndefined();
+    expect(by.get("hidden")).toBeUndefined();
+    expect(by.get("valueAgain")).toBeUndefined();
+  });
+});

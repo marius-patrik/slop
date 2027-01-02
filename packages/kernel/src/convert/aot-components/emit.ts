@@ -292,6 +292,9 @@ export function emitComponents(modules: Module[],
     if (!mod) return [];
     const names: string[] = [];
     for (const e of mod.exports) {
+      // Type-only exports are erased: no runtime namespace member,
+      // no wf1 stub, no loss (export interface / export type { X }).
+      if (e.typeOnly) continue;
       if (e.exported === "*" && e.from) {
         const target = resolveSpecifierToModule(e.from, moduleId, moduleIds);
         if (target) for (const n of exportNames(target, seen))

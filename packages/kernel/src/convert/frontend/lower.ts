@@ -840,16 +840,23 @@ function exportStmt(ctx: Ctx, node: AstNode): Stmt[] {
   }
   if (node.type === "ExportAllDeclaration")
     return [{ k: "export", from: node.source.value,
-      names: [{ local: "*", exported: node.exported?.name ?? "*" }] }];
+      names: [{ local: "*", exported: node.exported?.name ?? "*",
+        typeOnly: node.exportKind === "type" || undefined }] }];
   const out: Stmt[] = [];
   if (node.declaration) out.push(...stmt(ctx, node.declaration));
   const names = (node.specifiers ?? []).map((s: any) => ({
     local: s.local?.name ?? String(s.local?.value),
-    exported: s.exported?.name ?? String(s.exported?.value) }));
+    exported: s.exported?.name ?? String(s.exported?.value),
+    typeOnly: s.exportKind === "type" || node.exportKind === "type"
+      || undefined }));
   if (node.declaration?.id?.name
       && !(node.declaration.type === "TSDeclareFunction"
         && !node.declaration.declare))
-    names.push({ local: node.declaration.id.name, exported: node.declaration.id.name });
+    names.push({ local: node.declaration.id.name,
+      exported: node.declaration.id.name,
+      typeOnly: node.declaration.type === "TSInterfaceDeclaration"
+        || node.declaration.type === "TSTypeAliasDeclaration"
+        || node.exportKind === "type" || undefined });
   if (node.declaration?.type === "VariableDeclaration")
     for (const d of node.declaration.declarations) {
       if (d.id.type === "Identifier") names.push({ local: d.id.name, exported: d.id.name });
