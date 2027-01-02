@@ -150,8 +150,11 @@ describe("child component resolution", () => {
       expect(code).toContain(kind);
     const losses = emitted.flatMap((c) => c.losses)
       .filter((l) => l.construct === "wf2/host-component-semantics");
-    expect(losses.length).toBeGreaterThan(10);
-    expect(losses[0]!.message).toContain("@base-ui/react/");
+    // Menu/Dialog/Select/Toast members are fully covered by the
+    // compound interpreter (placement, focus trap, dismiss, roving
+    // highlight, typeahead, toast timer/swipe/stacking), so no
+    // host-component-semantics loss remains for this fixture.
+    expect(losses).toEqual([]);
   });
 
   test("base-ui direct root primitives carry kind + element tag", () => {

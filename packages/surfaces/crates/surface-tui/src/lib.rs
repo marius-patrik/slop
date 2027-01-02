@@ -14,8 +14,8 @@ use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 use ratatui::Frame;
 use surface_node::{
-    animated_tree, resolved_tree, Color, DispatchEvent, Kind, Length, Loss,
-    Node, NodeState, SurfaceEnv,
+    animated_tree, embed_content, embed_text, resolved_tree, Color,
+    DispatchEvent, Kind, Length, Loss, Node, NodeState, SurfaceEnv,
 };
 
 pub use ratatui::layout::Rect as TuiRect;
@@ -691,10 +691,14 @@ fn leaf_text(n: &Node) -> String {
         }
         Kind::Icon => format!("<{}>", n.attr_str("name").unwrap_or("icon")),
         Kind::Image => format!("[image: {}]", n.attr_str("alt").unwrap_or("")),
-        Kind::Embed => format!(
-            "[embed: {} — not renderable in TUI, named loss]",
-            n.embed_kind()
-        ),
+        Kind::Embed => match embed_text(n) {
+            // Real content lines (monaco value, tiptap doc, xterm
+            // buffer, xyflow nodes/edges) render as text.
+            Some(lines) => lines.join("\n"),
+            None => format!(
+                "[embed: {} — not renderable in TUI, named loss]",
+                n.embed_kind()),
+        },
         Kind::Custom => format!("[custom: {}]", n.attr_str("name").unwrap_or("")),
         _ => n.text.clone().unwrap_or_default(),
     }
@@ -937,9 +941,15 @@ fn collect_losses(n: &Node, out: &mut Vec<Loss>) {
             "line-height quantised to cell rows".into()));
     }
     match n.kind {
-        Kind::Embed => out.push(Loss::new("tui", "embed", n, format!(
-            "embed '{}' rendered as named placeholder; content not available in TUI",
-            n.embed_kind()))),
+        Kind::Embed => out.push(Loss::new("tui", "embed", n,
+            if embed_content(n).is_some() {
+                format!("embed '{}' content rendered as text; editor \
+                    interaction chrome not available in TUI",
+                    n.embed_kind())
+            } else {
+                format!("embed '{}' rendered as named placeholder; \
+                    no content props carried", n.embed_kind())
+            })),
         Kind::Image => out.push(Loss::new("tui", "image", n,
             "image rendered as alt-text placeholder".into())),
         Kind::Grid => out.push(Loss::new("tui", "layout/grid", n,
@@ -962,6 +972,71 @@ pub fn on_key(
     state: &mut TuiState,
     ev: KeyEvent,
 ) -> Option<DispatchEvent> {
+    // Compound-primitive keyboard map: `keydown:<key>` handlers on
+    // the focused node or its ancestors (roving highlight, typeahead,
+    // dismiss, slider step, resize) dispatch as press actions.
+    let focused_path = state.focused
+        .and_then(|i| lay.focusables.get(i))
+        .map(|f| f.path.clone());
+    if let Some(path) = &focused_path {
+        let key_name = match ev.code {
+            KeyCode::Down => Some("ArrowDown".to_string()),
+            KeyCode::Up => Some("ArrowUp".to_string()),
+            KeyCode::Left => Some("ArrowLeft".to_string()),
+            KeyCode::Right => Some("ArrowRight".to_string()),
+            KeyCode::Home => Some("Home".to_string()),
+            KeyCode::End => Some("End".to_string()),
+            KeyCode::PageUp => Some("PageUp".to_string()),
+            KeyCode::PageDown => Some("PageDown".to_string()),
+            KeyCode::Esc => Some("Escape".to_string()),
+            KeyCode::Enter => Some("Enter".to_string()),
+            KeyCode::Char(c)
+                if !ev.modifiers.contains(KeyModifiers::CONTROL) =>
+                Some(c.to_string()),
+            _ => None,
+        };
+        let typing = node_at(root, path).kind == Kind::Input
+            && matches!(ev.code, KeyCode::Char(_));
+        if let Some(name) = key_name.filter(|_| !typing) {
+            let event = format!("keydown:{}", name);
+            for len in (0..=path.len()).rev() {
+                let n = node_at(root, &path[..len]);
+                if let Some(h) = n.handlers.iter()
+                    .find(|h| h.event == event) {
+                    return Some(DispatchEvent::Press {
+                        key: n.key.clone(),
+                        handler: h.name.clone(),
+                    });
+                }
+            }
+        }
+        // Focus trap: Tab cycles only focusables inside the trap.
+        if matches!(ev.code, KeyCode::Tab | KeyCode::BackTab) {
+            let trap = (0..=path.len()).rev().find(|&len| {
+                node_at(root, &path[..len]).attrs.get("data-focus-trap")
+                    .and_then(|v| v.as_bool()).unwrap_or(false)
+            });
+            if let Some(trap_len) = trap {
+                let inside: Vec<usize> = lay.focusables.iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.path.len() >= trap_len
+                        && f.path[..trap_len] == path[..trap_len])
+                    .map(|(i, _)| i).collect();
+                if !inside.is_empty() {
+                    let cur = state.focused
+                        .and_then(|i| inside.iter().position(|x| *x == i))
+                        .unwrap_or(0);
+                    let next = if ev.code == KeyCode::Tab {
+                        (cur + 1) % inside.len()
+                    } else {
+                        (cur + inside.len() - 1) % inside.len()
+                    };
+                    state.focused = Some(inside[next]);
+                    return None;
+                }
+            }
+        }
+    }
     match ev.code {
         KeyCode::Tab => {
             if !lay.focusables.is_empty() {
@@ -1030,8 +1105,37 @@ pub fn on_mouse(
     state: &mut TuiState,
     ev: MouseEvent,
 ) -> Option<DispatchEvent> {
+    on_mouse_in(None, lay, state, ev)
+}
+
+/// Mouse with the tree: a click outside an open popup carrying
+/// `data-dismiss-outside` dispatches its dismiss action first
+/// (compound outside-press dismiss); otherwise as on_mouse.
+pub fn on_mouse_in(
+    root: Option<&Node>,
+    lay: &Layout,
+    state: &mut TuiState,
+    ev: MouseEvent,
+) -> Option<DispatchEvent> {
     if ev.kind != MouseEventKind::Down(MouseButton::Left) {
         return None;
+    }
+    if let Some(root) = root {
+        for p in &lay.placed {
+            let n = node_at(root, &p.path);
+            if let Some(id) = n.attr_str("data-dismiss-outside") {
+                let inside = ev.column >= p.rect.x
+                    && ev.column < p.rect.x + p.rect.width
+                    && ev.row >= p.rect.y
+                    && ev.row < p.rect.y + p.rect.height;
+                if !inside && !n.children.is_empty() {
+                    return Some(DispatchEvent::Press {
+                        key: n.key.clone(),
+                        handler: id.to_string(),
+                    });
+                }
+            }
+        }
     }
     // Last placed wins (paint order).
     let (idx, f) = lay
@@ -1299,5 +1403,57 @@ mod tests {
             .expect("after row");
         assert!(after >= 4, "after at row {after}\n{snap}");
         assert!(!snap.contains("Skip to workspace"), "{snap}");
+    }
+
+    #[test]
+    fn compound_keydown_and_focus_trap_routing() {
+        // Popup container carries keydown handlers; the focused item
+        // routes ArrowDown/Escape to them via ancestor lookup, and
+        // Tab cycles only inside the focus trap.
+        let tree: Node = serde_json::from_str(r#"{
+            "kind":"box","children":[
+              {"kind":"button","key":"outside","text":"out",
+               "handlers":[{"event":"press","name":"h_out"}]},
+              {"kind":"overlay","key":"popup",
+               "attrs":{"data-focus-trap":true,
+                        "data-dismiss-outside":"__compound_act:99"},
+               "handlers":[
+                 {"event":"keydown:ArrowDown","name":"__compound_act:1"},
+                 {"event":"keydown:Escape","name":"__compound_act:2"}],
+               "children":[
+                 {"kind":"button","key":"i1","text":"one",
+                  "attrs":{"tab_index":0},
+                  "handlers":[{"event":"press","name":"h1"}]},
+                 {"kind":"button","key":"i2","text":"two",
+                  "attrs":{"tab_index":0},
+                  "handlers":[{"event":"press","name":"h2"}]}]}]}"#)
+            .unwrap();
+        let lay = layout(&tree, Rect::new(0, 0, 80, 24));
+        let keys: Vec<_> = lay.focusables.iter()
+            .filter_map(|f| f.key.clone()).collect();
+        assert_eq!(keys, vec!["outside", "i1", "i2"]);
+        let mut state = TuiState { focused: Some(1),
+            ..TuiState::default() };
+        let ev = on_key(&tree, &lay, &mut state, key(KeyCode::Down));
+        assert!(matches!(ev, Some(DispatchEvent::Press { ref handler, .. })
+            if handler == "__compound_act:1"), "{ev:?}");
+        let ev = on_key(&tree, &lay, &mut state, key(KeyCode::Esc));
+        assert!(matches!(ev, Some(DispatchEvent::Press { ref handler, .. })
+            if handler == "__compound_act:2"), "{ev:?}");
+        // Tab inside trap: i1 -> i2 -> i1, never "outside".
+        assert!(on_key(&tree, &lay, &mut state, key(KeyCode::Tab))
+            .is_none());
+        assert_eq!(state.focused, Some(2));
+        assert!(on_key(&tree, &lay, &mut state, key(KeyCode::Tab))
+            .is_none());
+        assert_eq!(state.focused, Some(1), "trap wraps inside popup");
+        // Outside click dismisses.
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 79, row: 23, modifiers: KeyModifiers::NONE,
+        };
+        let ev = on_mouse_in(Some(&tree), &lay, &mut state, mouse);
+        assert!(matches!(ev, Some(DispatchEvent::Press { ref handler, .. })
+            if handler == "__compound_act:99"), "{ev:?}");
     }
 }

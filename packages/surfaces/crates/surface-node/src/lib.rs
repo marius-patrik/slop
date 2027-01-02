@@ -21,7 +21,10 @@ pub use resolve::{
     css_color, css_length, grid_track_specs, grid_tracks, css_px,
     eval_css_length, resolve_css_vars, GridTrackSpec, TrackBound,
     resolve_light_dark, resolve_style, resolve_tree_counts, resolved_tree,
-    split_top, split_ws_top, compound_apply, compound_tree, CssVal,
+    split_top, split_ws_top, compound_apply, compound_tree,
+    compound_drag, compound_expired, embed_content, embed_text,
+    resolve_placement,
+    slider_value_at, CssVal,
     NodeState, ResolvedStyle, SurfaceEnv,
 };
 
@@ -79,6 +82,12 @@ impl Node {
             .map(|h| h.name.as_str())
     }
     pub fn is_focusable(&self) -> bool {
+        // tab_index -1 = roving-focus member, reachable by arrow
+        // keys, not by Tab (HTML semantics).
+        if self.attrs.get("tab_index").and_then(|v| v.as_i64())
+            == Some(-1) {
+            return false;
+        }
         matches!(
             self.kind,
             Kind::Button | Kind::Input | Kind::Toggle | Kind::Select | Kind::Slider

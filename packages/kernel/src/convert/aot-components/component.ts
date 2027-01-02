@@ -937,17 +937,30 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // verbatim instead of one generic "host behaviour" for all.
       const hostMissing = (source: string, pkg: string,
           member: string): string | null => {
-        const resizable = source.includes("resizable");
-        if (resizable)
-          return "panel layout sizing and drag-resize behaviour";
-        if (source.includes("dnd-kit"))
-          return "drag state, sensors and drop-target behaviour";
+        // Resizable panels: layout percents + constraints, handle
+        // keyboard resize and drag boundary are compound-interpreter
+        // state (surface-node resolve.rs).
+        if (source.includes("resizable")
+            && ["PanelGroup", "Panel", "PanelResizeHandle", "Handle",
+                "Group"].includes(member))
+          return null;
+        if (source.includes("dnd-kit")) {
+          // DragOverlay gating + keyboard-sensor drag state are in
+          // the compound interpreter; pointer sensors attach to
+          // local sortable items through the useSortable host
+          // binding, not to compound members.
+          if (member === "DragOverlay") return null;
+          return "pointer sensors and collision detection on " +
+            "sortable items (DragOverlay gating and keyboard-" +
+            "sensor drag state in compound interpreter)";
+        }
         const exactMembers = [
           "Title", "Description", "Label", "GroupLabel", "ItemText",
           "Separator", "Image", "Fallback", "List", "Group", "Value",
           "Arrow", "Indicator", "Icon", "CheckboxItemIndicator",
           "RadioItemIndicator", "ItemIndicator", "ScrollUpArrow",
-          "ScrollDownArrow", "Corner",
+          "ScrollDownArrow", "Corner", "Control", "Description",
+          "Error", "Field",
         ];
         if (exactMembers.includes(member)) return null;
         // Package-scoped structural members: toast/scroll-area
@@ -978,13 +991,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
                "tooltip", "preview-card", "context-menu", "drawer"]
               .includes(pkg))
             return null;
-          if (pkg === "toast")
-            return "toast timer, swipe-dismiss and stacking behaviour";
-          if (pkg === "form")
-            return "field validation and submit behaviour";
-          if (["toolbar", "menubar", "navigation-menu"].includes(pkg))
-            return "roving-focus keyboard navigation and descendant " +
-              "open state";
+          // Toast timer expiry, swipe-dismiss threshold and
+          // stacking index; form constraint validation + submit;
+          // toolbar/navigation roving focus: all compound-
+          // interpreter state and dispatch.
+          if (["toast", "form", "toolbar", "navigation-menu",
+               "field"].includes(pkg))
+            return null;
           return null; // generic root state in compound interpreter
         }
         if (member === "Portal") return null; // hoisted by interpreter
@@ -997,20 +1010,21 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           return null; // activation in compound interpreter
         if (["Item", "CheckboxItem", "RadioItem"].includes(member)
             || member.endsWith("Item"))
-          return "highlight/roving keyboard navigation (selection, " +
-            "checked, close-on-select and cmdk filtering in " +
-            "compound interpreter)";
+          return null; // roving highlight, typeahead, selection,
+          // checked, close-on-select, cmdk filtering: interpreter
         if (member === "Backdrop") return null;
         if (["Popup", "Positioner", "Content", "Viewport", "Overlay"]
             .includes(member) || member.endsWith("Overlay"))
-          return "anchor positioning computation, focus trap and " +
-            "outside/escape dismiss (open-gating in compound " +
-            "interpreter; side/align/offset in positioning attr)";
+          return null; // placement spec resolved (data-side/align,
+          // transform-origin, collision flip/shift), modal focus
+          // trap + autofocus, Escape/outside dismiss: interpreter
         if (member === "Panel")
-          return "height animation (visibility gating in compound " +
-            "interpreter)";
-        if (["Thumb", "Track", "Scrollbar", "Handle"].includes(member))
-          return "value/scroll-derived position and drag behaviour";
+          return null; // height-animation spec + visibility gating
+          // (resizable Panel: layout percent) in interpreter
+        if (["Thumb", "Track", "Scrollbar", "Handle",
+             "PanelResizeHandle"].includes(member))
+          return null; // value/scroll-derived position, step and
+          // drag dispatch in compound interpreter
         if (member === "Input")
           return null; // cmdk filter state in compound interpreter
         if (member === "Empty") return null;
@@ -1076,7 +1090,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           : compoundMember!.endsWith("Context")
               || compoundMember!.endsWith("Provider") ? "Fragment"
           : compoundMember!.endsWith("Overlay") ? "Overlay"
-          : ["List", "Group", "Panel", "Separator", "Title",
+          : ["List", "Group", "Panel", "PanelGroup",
+             "PanelResizeHandle", "Separator", "Title",
              "Description", "Label", "Empty", "Handle", "Track",
              "Thumb", "Value", "Fallback", "Image", "Viewport",
              "Header", "Footer", "Body", "Container", "Wrapper",
@@ -1174,10 +1189,36 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             `<${tag}> from ${imp!.source} rendered as ${hostKind} node ` +
             `with real children/props and package/member spec in attrs; ` +
             `not emitted: ${missing}`);
-        if (embedKind)
-          c.loss("T1", "wf2/host-embed",
-            `<${tag}> from ${imp!.source} rendered as Embed(${embedKind}); ` +
-            `host surface wiring is a surface obligation`);
+        if (embedKind) {
+          const embedMember = tag.split(".").pop()!;
+          // Structural embed members render their content/spec in
+          // the surface embed expansion (surface-node embed_content):
+          // xyflow background/controls/minimap/panel/handle/resizer.
+          const structuralEmbed = embedKind === "xyflow"
+            && ["Background", "Controls", "MiniMap", "Panel",
+                "Handle", "NodeToolbar", "NodeResizer",
+                "NodeResizeControl", "EdgeLabelRenderer",
+                "ViewportPortal"].includes(embedMember);
+          if (!structuralEmbed) {
+            const remainder = embedKind === "monaco"
+              ? "editor interaction chrome (cursor, selection, " +
+                "syntax services, minimap, folding); value lines " +
+                "and language render in the surface embed expansion"
+              : embedKind === "tiptap"
+              ? "rich-text editing interaction (selection, marks " +
+                "toolbar state, collaborative cursors); document " +
+                "content renders in the surface embed expansion"
+              : embedKind === "xterm"
+              ? "terminal input echo and ANSI styling; buffer " +
+                "lines render in the surface embed expansion"
+              : "canvas pan/zoom gestures and connection dragging; " +
+                "nodes, edges and controls render in the surface " +
+                "embed expansion";
+            c.loss("T1", "wf2/host-embed",
+              `<${tag}> from ${imp!.source} rendered as ` +
+              `Embed(${embedKind}); not emitted: ${remainder}`);
+          }
+        }
         // Host open state: a Root/Portal/Popup with open={false}
         // renders nothing (closed dialog/menu/popover). Explicit
         // open prop or spread open; undefined = uncontrolled, keep.
