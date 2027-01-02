@@ -79,6 +79,12 @@ export function emitWorkspace(opts: {
     `members = [${members.map(rustStr).join(", ")}]`,
     ...(excludes.length ? [`exclude = [${excludes.sort().map(rustStr).join(", ")}]`] : []),
     "",
+    // Whole-app link: debug info made a 2.5 GB binary / 41 GB target
+    // and a >15 min link at DockFlow scale. Profile lives at the
+    // workspace root; dep-workspace profiles are ignored by cargo.
+    "[profile.dev]",
+    "debug = 0",
+    "",
   ].join("\n");
   writeFileSync(join(outDir, "Cargo.toml"), cargoToml);
 
