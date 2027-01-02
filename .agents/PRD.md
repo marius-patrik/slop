@@ -522,7 +522,12 @@ crates (module SCCs atomic, 400 modules / 2.5MB caps; 91 bins at
 DockFlow scale) + wf2-rt (support/icons/stubs/child state, one
 definition), root facade at the single-crate paths, cross-bin
 refs name the owning bin. Driver peak memory: emitted wf2 code
-dropped + gc before bundle emit.
+dropped + gc before bundle emit. Whole components workspace
+cargo check clean on VM (91 bins + wf2-rt + facade + functions
+crates as deps, -j1, exit 0) — first verified whole-components
+compile; it exposed and fixed snake-colliding module files
+(GroupHeaderActions vs group-header-actions) and style-local
+clones of closure-bound names.
 Top remaining: host-import 118, dynamic-import 52,
 host-component-semantics 36, wf2/host-binding 23, wf2/host-embed
 23, zod refine 13, bigint 9, zod max 9, capture-mutation 7,

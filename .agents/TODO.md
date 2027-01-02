@@ -108,7 +108,8 @@
       ranked by screen impact.
 - [ ] Losses remaining 346 total (2027-01-02 iter6, two VM recounts
       byte-identical bundle b5c8d96d, components partitioned into
-      91 wf2 bins + wf2-rt): host-import 118 (sharp 61, pg 17,
+      91 wf2 bins + wf2-rt, whole components
+      workspace cargo check clean): host-import 118 (sharp 61, pg 17,
       embedded-postgres 6, named DB/network/browser/native),
       dynamic-import 52 (non-literal + partial host namespaces),
       host-component-semantics 36, wf2/host-binding 23 (vgpu/shaka/
