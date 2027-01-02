@@ -1131,6 +1131,10 @@ mod tests {
     }
     #[test]
     fn shell_tree_snapshot_shows_welcome_and_sidebar() {
+        std::thread::Builder::new().stack_size(256 << 20)
+            .spawn(shell_tree_inner).unwrap().join().unwrap();
+    }
+    fn shell_tree_inner() {
         let json = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../../.dev/snapshots/shell.tree.json")).unwrap();

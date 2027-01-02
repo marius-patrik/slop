@@ -623,6 +623,16 @@ fn unit_val(n: f32, unit: &str, env: &SurfaceEnv, font_px: f32)
 /// symbolic (pct) so width: calc(100% - 2px) keeps its meaning.
 pub fn eval_css_length(v: &str, env: &SurfaceEnv, font_px: f32)
     -> Option<CssVal> {
+    thread_local! { static D: std::cell::Cell<usize> =
+        std::cell::Cell::new(0); }
+    let d = D.with(|d| { d.set(d.get() + 1); d.get() });
+    if d > 32 { D.with(|d| d.set(d.get() - 1)); return None; }
+    let r = eval_css_length_inner(v, env, font_px);
+    D.with(|d| d.set(d.get() - 1));
+    r
+}
+fn eval_css_length_inner(v: &str, env: &SurfaceEnv, font_px: f32)
+    -> Option<CssVal> {
     let v = v.trim().trim_end_matches("!important").trim();
     for fname in ["calc", "min", "max", "clamp", "round"] {
         if let Some(rest) = v.strip_prefix(fname)
@@ -719,6 +729,15 @@ pub fn eval_css_length(v: &str, env: &SurfaceEnv, font_px: f32)
                     i += 1;
                 }
                 let call: String = chars[start..i].iter().collect();
+                // Only length functions recurse; color-mix() etc.
+                // reaching a length slot is a named drop, and
+                // recursing on the same string never terminates.
+                let fname: String = chars[start..]
+                    .iter().take_while(|c| **c != '(').collect();
+                if !matches!(fname.as_str(),
+                    "calc" | "min" | "max" | "clamp" | "round") {
+                    return None;
+                }
                 toks.push(Tok::Val(eval_css_length(&call, env, font_px)?));
                 continue;
             }
@@ -2119,6 +2138,11 @@ mod tests {
         let env = SurfaceEnv::default();
         // calc without spaces around the operator (DockFlow arbitrary
         // values strip them): 100% - 2px, not 100% + (-2px) term soup.
+        // A colour function in a length slot (theme var resolving
+        // to color-mix) must drop, not recurse forever.
+        assert_eq!(eval_css_length(
+            "color-mix(in oklch, oklch(0.985 0 0) 12%, transparent)",
+            &env, 16.0), None);
         assert_eq!(eval_css_length("calc(100%-2px)", &env, 16.0),
             Some(CssVal { px: -2.0, pct: 100.0 }));
         assert_eq!(eval_css_length("calc(14px-2*8px)", &env, 16.0),
