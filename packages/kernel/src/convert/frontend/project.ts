@@ -72,7 +72,7 @@ export function scanAppCss(root: string):
   const darkVars: Record<string, string> = {};
   let cssFiles: string[] = [];
   try {
-    cssFiles = execSync("git ls-files '*.css'", { cwd: root,
+    cssFiles = execSync('git ls-files "*.css"', { cwd: root,
       encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
       .split("\n").filter(Boolean);
   } catch { /* not a git repo: no app CSS */ }
