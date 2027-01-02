@@ -74,6 +74,17 @@ function disambiguate<T extends { id: string }>(
 }
 
 function sortLosses(losses: ConvertLoss[]): ConvertLoss[] {
+  // One site, one loss: stages name the same construct with their own
+  // prefix (convert/dynamic-import vs wf2/dynamic-import at the same
+  // file+line). Keep the earliest stage's record.
+  const sites = new Set<string>();
+  losses = losses.filter((l) => {
+    if (!l.construct.endsWith("/dynamic-import") || !l.file) return true;
+    const k = `${l.file}:${l.line}`;
+    if (sites.has(k)) return false;
+    sites.add(k);
+    return true;
+  });
   const seen = new Set<string>();
   return losses
     .filter((l) => {

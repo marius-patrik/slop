@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { execSync } from "node:child_process";
 import {
-  mkdirSync, mkdtempSync, readFileSync, writeFileSync,
+  mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { HOST_BINDINGS, hostImportLossMessage } from "../../packages/kernel/src/convert/host";
@@ -593,7 +593,10 @@ fn main() {
     const hostLosses = result.losses.filter(
       (l) => l.construct === "wf2/host-binding");
     expect(hostLosses).toEqual([]);
-    const iconsRs = readFileSync(join(out, "src/icons.rs"), "utf8");
+    // Bins layout: icon table lives in the rt crate.
+    const rt = readdirSync(join(out, "crates")).find((d) => d.endsWith("-rt"))!;
+    const iconsRs = readFileSync(
+      join(out, "crates", rt, "src/icons.rs"), "utf8");
     expect(iconsRs).toContain("m21 21-4.34-4.34");
     const run = execSync(`${CARGO} run --offline`, {
       cwd: out, encoding: "utf8", timeout: 300_000,
