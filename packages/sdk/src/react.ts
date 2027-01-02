@@ -1,9 +1,12 @@
-// react.ts — React adapter for slop SDK components, without depending on
+// react.ts — host projection of ViewNode IR data, without depending on
 // React: the host passes its React (or anything createElement-shaped).
-// Zero deps; type-only imports from define.ts (parallel track).
+// This is not a JSX runtime and implies none: components declare views
+// as IR data via h()/el(); this adapter only walks that data and calls
+// the host's createElement. No JSX syntax, pragma, or jsx-runtime
+// import exists in the SDK. Zero deps.
 
 import type { ComponentDef, VNode } from "./define.ts";
-import type { ActionLike, InstanceLike } from "./gui.ts";
+import { actionDefaults, type ActionLike, type InstanceLike } from "./gui.ts";
 
 export type { InstanceLike };
 
@@ -34,14 +37,6 @@ export function toReact(node: VNode | string, react: ReactLike): any {
   }
   const children = (node.children ?? []).map((child) => toReact(child, react));
   return react.createElement(String(node.tag), props, ...children);
-}
-
-function defaultsFor(action: ActionLike): Record<string, any> {
-  const params: Record<string, any> = {};
-  for (const [name, param] of Object.entries(action.params ?? {})) {
-    if (param.default !== undefined) params[name] = param.default;
-  }
-  return params;
 }
 
 /**
@@ -81,7 +76,7 @@ export function createReactComponent(
           type: "button",
           "data-action": name,
           onClick: () => {
-            const result = instance.dispatch(name, defaultsFor(action));
+            const result = instance.dispatch(name, actionDefaults(instance, action));
             // Async dispatch: re-render once it settles. Sync dispatch
             // (or a non-promise return) ticks immediately.
             if (result && typeof (result as any).then === "function") {

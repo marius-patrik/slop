@@ -107,6 +107,26 @@ function inputTypeFor(param: ParamDef): string {
   }
 }
 
+/** Canonical per-action param defaults, shared by GUI/TUI/React so the
+ * surfaces cannot drift: declared defaults, except an `amount` param
+ * defaults to the component's `step` param when one is set (Counter:
+ * step is the amount one increment/decrement moves; it also prefills
+ * a required amount). Explicit caller params always override. */
+export function actionDefaults(
+  instance: InstanceLike,
+  action: ActionLike,
+): Record<string, any> {
+  const params: Record<string, any> = {};
+  for (const [name, param] of Object.entries(action.params ?? {})) {
+    if (name === "amount" && typeof instance.params?.step === "number") {
+      params[name] = instance.params.step;
+    } else if (param.default !== undefined) {
+      params[name] = param.default;
+    }
+  }
+  return params;
+}
+
 function paramInput(
   instance: InstanceLike,
   actionName: string,
@@ -114,13 +134,7 @@ function paramInput(
   param: ParamDef,
 ): string {
   const type = inputTypeFor(param);
-  // Convention: a component `step` param is the GUI default for an
-  // action's `amount` param (e.g. Counter), unless the action param
-  // declares its own default.
-  let def = param.default;
-  if (def === undefined && paramName === "amount" && typeof instance.params?.step === "number") {
-    def = instance.params.step;
-  }
+  const def = actionDefaults(instance, instance.def.actions[actionName] as ActionLike)[paramName];
   const id = `param-${actionName}-${paramName}`;
   let attrs = `id="${escapeAttr(id)}" type="${type}" data-param="${escapeAttr(paramName)}" data-param-type="${escapeAttr(param.type)}"`;
   if (type === "number") {

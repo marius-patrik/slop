@@ -27,7 +27,11 @@ export interface VNode {
   children: (VNode | string)[];
 }
 
-/** Anything h() accepts as a child; arrays are flattened recursively. */
+/** Anything h() accepts as a child; arrays are flattened recursively.
+ * h() is the ViewNode IR constructor: a view is plain data
+ * ({ tag, props, children }), declared once and projected by every
+ * surface. There is no JSX runtime in the SDK: no JSX syntax, pragma,
+ * or jsx-runtime import anywhere in the component/example path. */
 export type VNodeChild = VNode | string | number | readonly VNodeChild[];
 
 export function h(
@@ -86,7 +90,7 @@ export interface ComponentDef<S = any> {
   props?: Params;
   initialState: (props: Record<string, unknown>) => S;
   actions: Record<string, ActionDef<S>>;
-  view: (ctx: { props: Record<string, unknown>; state: S }) => VNode;
+  view: (ctx: { props: Record<string, unknown>; params: Record<string, unknown>; state: S }) => VNode;
   tests?: DefinitionTest[];
   params?: Params;
 }

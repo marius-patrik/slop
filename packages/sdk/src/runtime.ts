@@ -38,7 +38,7 @@ export class Instance<S = any> {
   }
 
   view(): VNode {
-    return this.def.view({ props: this.props, state: this.state });
+    return this.def.view({ props: this.props, params: this.params, state: this.state });
   }
 
   snapshot(): {

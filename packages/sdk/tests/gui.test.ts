@@ -163,10 +163,13 @@ describe("renderHtml", () => {
 
   test("step param is the GUI default for amount", () => {
     const html = renderHtml(fakeInstance({ params: { step: 5, accent: "#a3a3a3" } }));
-    // add.amount has no own default -> step fills it; increment keeps its own.
+    // step is the amount one increment moves (counter.df), so it is the
+    // GUI default for every amount param, overriding the action default;
+    // it also prefills add's required amount. Same rule on TUI/React
+    // via actionDefaults.
     expect(html).toContain('id="param-add-amount"');
     expect(html).toMatch(/id="param-add-amount"[^>]*value="5"/);
-    expect(html).toMatch(/id="param-increment-amount"[^>]*value="1"/);
+    expect(html).toMatch(/id="param-increment-amount"[^>]*value="5"/);
   });
 
   test("view content is escaped end-to-end", () => {
