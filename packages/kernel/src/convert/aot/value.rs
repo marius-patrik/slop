@@ -12,6 +12,26 @@ use std::hash::{Hash, Hasher};
 
 pub use surface_node::{Color, Edges, Handler, Inset, Kind, Length, Node, Style};
 
+/// Spread-prop handlers (`{...props}` carrying onOpenChange etc.) have
+/// no static handler id: registering the closure here gives the node a
+/// stable dispatch id, and component dispatch falls back to this
+/// registry for ids it does not own. One registry, derived ids.
+static SPREAD_HANDLERS: std::sync::LazyLock<Mutex<Vec<(String, Value)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static SPREAD_HANDLER_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub fn register_spread_handler(event: &str, f: Value) -> Handler {
+    let n = SPREAD_HANDLER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("__spread_h{}", n);
+    SPREAD_HANDLERS.lock().unwrap().push((id.clone(), f));
+    Handler { event: event.to_string(), name: id }
+}
+pub fn dispatch_spread_handler(id: &str, event: Value) -> Value {
+    let f = SPREAD_HANDLERS.lock().unwrap().iter()
+        .find(|(k, _)| k == id).map(|(_, v)| v.clone());
+    match f { Some(f) => f.call(&[event]), None => Value::Undefined }
+}
+
 #[derive(Clone)]
 pub enum Value {
     Undefined,

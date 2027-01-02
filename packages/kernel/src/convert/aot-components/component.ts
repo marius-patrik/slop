@@ -634,6 +634,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `for (__k, __v) in __m.lock().unwrap().iter() { ` +
       `if __k == "children" { if __n.children.is_empty() { ` +
       `__n.children = __v.to_node_shallow().children; } } ` +
+      `else if __k.starts_with("on") && __k.len() > 2 ` +
+      `&& __k[2..].chars().next().is_some_and(|c| c.is_ascii_uppercase()) ` +
+      `&& __v.is_callable() { ` +
+      `__n.handlers.push(crate::register_spread_handler(` +
+      `&__k[2..].to_lowercase(), __v.clone())); } ` +
       `else if __k != "className" && __k != "style" { ` +
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
@@ -1530,7 +1535,7 @@ impl ${structName} {
     fn dispatch_inner(&mut self, handler: &str, event: Value) -> Value {
         match handler {
             ${dispatchArms}
-            _ => Value::Undefined,
+            _ => crate::dispatch_spread_handler(handler, event),
         }
     }
     pub fn handler_ids(&self) -> Vec<&'static str> {
