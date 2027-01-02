@@ -104,27 +104,102 @@ function literalValue(e: Expr): { ok: boolean; value?: unknown } {
   return { ok: false };
 }
 
-function stringArray(e: Expr, st: ZodState): string[] | null {
+/** Literal list behind a z.enum / z.literal argument: array literal
+ *  (spread elements resolved recursively), const array/object (values),
+ *  member of a const object, Object.values/keys of a const object,
+ *  Object.freeze(...) wrapper. Null when any element is not a literal
+ *  of the requested kind — never a partial list. */
+function literalList(e: Expr, st: ZodState, stringsOnly: boolean,
+    depth = 0): unknown[] | null {
+  if (depth > 16) return null;
   const s = strip(e);
   const t = s.toks;
+  const okVal = (v: unknown) => v !== undefined
+    && (!stringsOnly || typeof v === "string");
   if (t[s.a]?.v === "[") {
-    const out: string[] = [];
+    const out: unknown[] = [];
     for (const [a, b] of splitTop(t, s.a + 1, s.b - 1)) {
+      if (t[a]?.v === "...") {
+        const inner = literalList({ ...s, a: a + 1, b }, st, stringsOnly,
+          depth + 1);
+        if (!inner) return null;
+        out.push(...inner);
+        continue;
+      }
       const lit = literalValue({ ...s, a, b });
-      if (typeof lit.value !== "string") return null;
+      if (!lit.ok || !okVal(lit.value)) {
+        // const reference to a literal element
+        const num = evalNumber({ ...s, a, b }, st);
+        if (num === null || !okVal(num)) return null;
+        out.push(num);
+        continue;
+      }
       out.push(lit.value);
     }
     return out;
   }
-  if (s.b - s.a === 3 && t[s.a]!.t === "id" && t[s.a + 1]!.v === "." && t[s.a + 2]!.t === "id") {
-    const resolved = s.resolveIdent(t[s.a]!.v);
+  if (t[s.a]?.v === "{") {
+    // const object: enum values are its literal values (spread merged)
+    const out: unknown[] = [];
+    for (const [a, b] of splitTop(t, s.a + 1, s.b - 1)) {
+      if (t[a]?.v === "...") {
+        const inner = literalList({ ...s, a: a + 1, b }, st, stringsOnly,
+          depth + 1);
+        if (!inner) return null;
+        out.push(...inner);
+        continue;
+      }
+      const colon = findTop(t, a, b, ":");
+      if (colon < 0) return null;
+      const lit = literalValue({ ...s, a: colon + 1, b });
+      if (!lit.ok || !okVal(lit.value)) return null;
+      out.push(lit.value);
+    }
+    return out;
+  }
+  // Object.values(CONST) / Object.keys(CONST) / Object.freeze([...])
+  const call = splitCall(s);
+  if (call && call.args.length === 1) {
+    const callee = src(strip(call.callee)).replace(/ /g, "");
+    if (callee === "Object.freeze")
+      return literalList(call.args[0]!, st, stringsOnly, depth + 1);
+    if (callee === "Object.values" || callee === "Object.keys") {
+      const arg = strip(call.args[0]!);
+      const obj = arg.toks[arg.a]?.v === "{" ? arg
+        : arg.b - arg.a === 1 && arg.toks[arg.a]?.t === "id"
+          ? (() => { const r = st.subst.get(arg.toks[arg.a]!.v)
+              ?? arg.resolveIdent(arg.toks[arg.a]!.v);
+            return r ? strip(r) : null; })()
+          : null;
+      if (!obj || obj.toks[obj.a]?.v !== "{") return null;
+      if (callee === "Object.values")
+        return literalList(obj, st, stringsOnly, depth + 1);
+      const keys: string[] = [];
+      for (const [a, b] of splitTop(obj.toks, obj.a + 1, obj.b - 1)) {
+        if (obj.toks[a]?.v === "...") return null;
+        const colon = findTop(obj.toks, a, b, ":");
+        const keyTok = obj.toks[a]!;
+        if (colon < 0 || (keyTok.t !== "id" && keyTok.t !== "str"))
+          return null;
+        keys.push(keyTok.v);
+      }
+      return keys;
+    }
+    return null;
+  }
+  if (s.b - s.a === 3 && t[s.a]!.t === "id" && t[s.a + 1]!.v === "."
+      && t[s.a + 2]!.t === "id") {
+    const dotted = s.resolveIdent(`${t[s.a]!.v}.${t[s.a + 2]!.v}`);
+    if (dotted) return literalList(dotted, st, stringsOnly, depth + 1);
+    const resolved = st.subst.get(t[s.a]!.v) ?? s.resolveIdent(t[s.a]!.v);
     if (resolved) {
       const r = strip(resolved);
       if (r.toks[r.a]?.v === "{") {
         for (const [a, b] of splitTop(r.toks, r.a + 1, r.b - 1)) {
           const colon = findTop(r.toks, a, b, ":");
           if (colon > a && r.toks[a]!.v === t[s.a + 2]!.v)
-            return stringArray({ ...r, a: colon + 1, b }, st);
+            return literalList({ ...r, a: colon + 1, b }, st, stringsOnly,
+              depth + 1);
         }
       }
     }
@@ -133,26 +208,15 @@ function stringArray(e: Expr, st: ZodState): string[] | null {
   if (s.b - s.a === 1 && t[s.a]!.t === "id") {
     const name = t[s.a]!.v;
     const sub = st.subst.get(name);
-    if (sub) return stringArray(sub, st);
+    if (sub) return literalList(sub, st, stringsOnly, depth + 1);
     const resolved = s.resolveIdent(name);
-    if (resolved) {
-      const r = strip(resolved);
-      if (r.toks[r.a]?.v === "{") {
-        // const object: enum values are its string values
-        const out: string[] = [];
-        for (const [a, b] of splitTop(r.toks, r.a + 1, r.b - 1)) {
-          const colon = findTop(r.toks, a, b, ":");
-          if (colon < 0) return null;
-          const lit = literalValue({ ...r, a: colon + 1, b });
-          if (typeof lit.value !== "string") return null;
-          out.push(lit.value);
-        }
-        return out;
-      }
-      return stringArray(resolved, st);
-    }
+    if (resolved) return literalList(resolved, st, stringsOnly, depth + 1);
   }
   return null;
+}
+
+function stringArray(e: Expr, st: ZodState): string[] | null {
+  return literalList(e, st, true) as string[] | null;
 }
 
 function findTop(t: Tok[], a: number, b: number, v: string): number {
@@ -395,9 +459,14 @@ function zodConstructor(name: string, s: Suffix, e: Expr, st: ZodState): ZodResu
     case "string": return ok({ type: "string" });
     case "number": case "coerce.number": return ok({ type: "number" });
     case "boolean": case "coerce.boolean": return ok({ type: "boolean" });
-    case "bigint": case "coerce.bigint":
-      loss(st, "T1", "zod/bigint", e, s.at, "bigint has no JSON type; emitted as integer");
-      return ok({ type: "integer" }, false);
+    case "bigint":
+      // JSON has no bigint type; the exact extension keyword is
+      // evaluated by validateSchema (typeof value === "bigint"),
+      // same precedent as x-slop-transform. The runtime Zod parse
+      // checks the real BigInt value variant.
+      return ok({ "x-slop-type": "bigint" });
+    case "coerce.bigint":
+      return ok({ "x-slop-type": "bigint", "x-slop-coerce": true });
     case "date": case "coerce.date":
       loss(st, "T1", "zod/date", e, s.at, "Date input emitted as date-time string");
       return ok({ type: "string", format: "date-time" }, false);
@@ -415,8 +484,8 @@ function zodConstructor(name: string, s: Suffix, e: Expr, st: ZodState): ZodResu
     case "literal": {
       const a = argExpr(e, s, 0);
       if (!a) return ok({}, false);
-      const arr = stringArray(a, st);
-      if (arr) return ok({ enum: arr });
+      const arr = literalList(a, st, false);
+      if (arr && arr.length) return ok({ enum: arr });
       const lit = literalValue(a);
       if (lit.ok) return ok({ const: lit.value });
       loss(st, "T2", "zod/literal", e, s.at, "non-literal z.literal argument");
@@ -424,9 +493,11 @@ function zodConstructor(name: string, s: Suffix, e: Expr, st: ZodState): ZodResu
     }
     case "enum": case "nativeEnum": {
       const a = argExpr(e, s, 0);
-      const arr = a ? stringArray(a, st) : null;
-      if (arr) return ok({ type: "string", enum: arr });
-      loss(st, "T2", "zod/enum", e, s.at, "z.enum argument not a resolvable string list");
+      const arr = a ? literalList(a, st, false) : null;
+      if (arr && arr.length)
+        return ok(arr.every((v) => typeof v === "string")
+          ? { type: "string", enum: arr } : { enum: arr });
+      loss(st, "T2", "zod/enum", e, s.at, "z.enum argument not a resolvable literal list");
       return ok({ type: "string" }, false);
     }
     case "array": {
@@ -714,42 +785,421 @@ function blockReturn(body: Expr): Expr | null {
   const t = e.toks;
   if (t[e.a]?.v !== "{" || matchAt(t, e.a) !== e.b - 1) return e;
   let i = e.a + 1;
-  if (t[i]?.v !== "return") return null;
-  let end = e.b - 1;
-  if (t[end - 1]?.v === ";") end--;
-  if (findTop(t, i + 1, end, ";") >= 0) return null;
-  return { ...e, a: i + 1, b: end };
+  if (t[i]?.v === "return") {
+    let end = e.b - 1;
+    if (t[end - 1]?.v === ";") end--;
+    if (findTop(t, i + 1, end, ";") >= 0) return null;
+    return { ...e, a: i + 1, b: end };
+  }
+  // Leading locals then a single return:
+  //   const lower = path.toLowerCase();
+  //   return EXTS.find((x) => lower.endsWith(x)) ?? null;
+  // Substitute locals into the return (reverse order). A local used
+  // more than once may only substitute a pure initializer, or the
+  // substitution would duplicate its evaluation.
+  const stmts = parsePredStmts(e, e.a + 1, e.b - 1);
+  if (!stmts || stmts.length < 2) return null;
+  const last = stmts[stmts.length - 1]!;
+  if (last.k !== "return" || !last.expr) return null;
+  const locals = stmts.slice(0, -1);
+  if (!locals.every((s) => s.k === "local")) return null;
+  let result: Expr = last.expr;
+  for (let k = locals.length - 1; k >= 0; k--) {
+    const local = locals[k] as { k: "local"; name: string; expr: Expr };
+    const uses = countIdentUses(
+      [...locals.slice(k + 1), last], local.name);
+    if (uses > 1 && !isPureInit(local.expr,
+        { param: "", aliases: new Map(), base: {}, st: null as never,
+          depth: 0 })) return null;
+    const substituted = substIdent(result, local.name, local.expr);
+    if (!substituted) return null;
+    result = substituted;
+    // Later locals were already substituted into result; earlier
+    // locals referenced by this initializer are handled when their
+    // turn comes only if they appear in result — they do, through
+    // this substitution.
+  }
+  return result;
 }
 
-/** superRefine/check body: `if (cond) ctx.addIssue(...)` (optionally
- *  braced, optionally with an else-free early return shape) is the
- *  predicate `!cond`. Anything richer stays a loss. */
-function issueGuardPredicate(body: Expr): Expr | null {
+/** Statement-level predicate bodies: guard clauses and multiple
+ *  returns (`if (!v) return false; return v.length > 2`), locals,
+ *  destructuring from the value, if/else returns. Parsed to a small
+ *  statement tree and evaluated to a schema with continuation
+ *  semantics: falling off the end is a falsy return. Anything outside
+ *  the tree (loops, throws, side-effect statements) returns null and
+ *  stays a named loss — never a partial predicate. */
+type PredStmt =
+  | { k: "return"; expr: Expr | null }
+  | { k: "if"; cond: Expr; then: PredStmt[]; else: PredStmt[] }
+  | { k: "local"; name: string; expr: Expr }
+  | { k: "destructure"; from: Expr; props: { key: string; local: string }[] }
+  | { k: "block"; body: PredStmt[] }
+  | { k: "expr"; expr: Expr };
+
+function parsePredStmts(e: Expr, a: number, b: number): PredStmt[] | null {
+  const out: PredStmt[] = [];
+  let i = a;
+  while (i < b) {
+    if (e.toks[i]?.v === ";") { i++; continue; }
+    const one = parsePredStmt(e, i, b);
+    if (!one) return null;
+    out.push(one.stmt);
+    i = one.next;
+  }
+  return out;
+}
+
+function parsePredStmt(e: Expr, a: number, b: number):
+    { stmt: PredStmt; next: number } | null {
+  const t = e.toks;
+  const semiEnd = (from: number): number => {
+    let depth = 0;
+    for (let i = from; i < b; i++) {
+      const v = t[i]!.v;
+      if (t[i]!.t === "punct" && "([{".includes(v)) depth++;
+      else if (t[i]!.t === "punct" && ")]}".includes(v)) depth--;
+      else if (depth === 0 && v === ";") return i;
+    }
+    return b;
+  };
+  const head = t[a]?.v;
+  if (head === "{") {
+    const close = matchAt(t, a);
+    if (close < 0 || close >= b) return null;
+    const body = parsePredStmts(e, a + 1, close);
+    return body ? { stmt: { k: "block", body }, next: close + 1 } : null;
+  }
+  if (head === "if" && t[a + 1]?.v === "(") {
+    const condClose = matchAt(t, a + 1);
+    if (condClose < 0) return null;
+    const thenOne = parsePredStmt(e, condClose + 1, b);
+    if (!thenOne) return null;
+    const then = thenOne.stmt.k === "block" ? thenOne.stmt.body : [thenOne.stmt];
+    let next = thenOne.next;
+    let els: PredStmt[] = [];
+    if (t[next]?.v === "else") {
+      const elseOne = parsePredStmt(e, next + 1, b);
+      if (!elseOne) return null;
+      els = elseOne.stmt.k === "block" ? elseOne.stmt.body : [elseOne.stmt];
+      next = elseOne.next;
+    }
+    return { stmt: { k: "if", cond: { ...e, a: a + 2, b: condClose },
+      then, else: els }, next };
+  }
+  if (head === "return") {
+    const end = semiEnd(a + 1);
+    return { stmt: { k: "return",
+      expr: end > a + 1 ? { ...e, a: a + 1, b: end } : null },
+      next: Math.min(end + 1, b) };
+  }
+  if (head === "const" || head === "let" || head === "var") {
+    const end = semiEnd(a + 1);
+    // single declarator only
+    if (findTop(t, a + 1, end, ",") >= 0) return null;
+    const eq = findTop(t, a + 1, end, "=");
+    if (eq < 0) return null;
+    if (t[a + 1]?.t === "id" && eq === a + 2)
+      return { stmt: { k: "local", name: t[a + 1]!.v,
+        expr: { ...e, a: eq + 1, b: end } }, next: Math.min(end + 1, b) };
+    if (t[a + 1]?.v === "{" && matchAt(t, a + 1) === eq - 1) {
+      const props: { key: string; local: string }[] = [];
+      for (const [x, y] of splitTop(t, a + 2, eq - 1)) {
+        const colon = findTop(t, x, y, ":");
+        if (findTop(t, x, y, "=") >= 0 || t[x]?.v === "...") return null;
+        const key = t[x]!.v;
+        const local = colon > x ? t[colon + 1]!.v : key;
+        if (!key || !local) return null;
+        props.push({ key, local });
+      }
+      return { stmt: { k: "destructure",
+        from: { ...e, a: eq + 1, b: end }, props },
+        next: Math.min(end + 1, b) };
+    }
+    return null;
+  }
+  if (["for", "while", "do", "switch", "try", "throw", "class",
+      "function"].includes(head ?? ""))
+    return null;
+  const end = semiEnd(a);
+  if (end === a) return null;
+  return { stmt: { k: "expr", expr: { ...e, a, b: end } },
+    next: Math.min(end + 1, b) };
+}
+
+/** Substitute identifier `name` in an expression with a parenthesized
+ *  copy of `replacement` tokens. The result keeps the original
+ *  expression's name resolution (the replacement is a value path or a
+ *  same-module local initializer). Null when substitution could change
+ *  meaning: the name is bound inside (arrow param / declaration) or
+ *  used as a property key. */
+function substIdent(e: Expr, name: string, replacement: Expr): Expr | null {
+  const t = e.toks;
+  const out: Tok[] = [];
+  let uses = 0;
+  for (let i = e.a; i < e.b; i++) {
+    const tok = t[i]!;
+    if (tok.t === "id" && tok.v === name) {
+      const prev = t[i - 1]?.v;
+      const next = t[i + 1]?.v;
+      if (prev === "." || prev === "?.") { out.push(tok); continue; }
+      if (next === ":" && (prev === "{" || prev === ","))
+        { out.push(tok); continue; } // object key
+      if (prev === "const" || prev === "let" || prev === "var"
+          || prev === "function" || next === "=>")
+        return null; // bound inside
+      uses++;
+      out.push({ t: "punct", v: "(", line: tok.line, start: 0, end: 0 });
+      for (let j = replacement.a; j < replacement.b; j++)
+        out.push(replacement.toks[j]!);
+      out.push({ t: "punct", v: ")", line: tok.line, start: 0, end: 0 });
+      continue;
+    }
+    out.push(tok);
+  }
+  void uses;
+  return { ...e, toks: out, a: 0, b: out.length };
+}
+
+function countIdentUses(stmts: PredStmt[], name: string): number {
+  let n = 0;
+  const scan = (e: Expr | null) => {
+    if (!e) return;
+    for (let i = e.a; i < e.b; i++)
+      if (e.toks[i]?.t === "id" && e.toks[i]!.v === name
+          && e.toks[i - 1]?.v !== "." && e.toks[i - 1]?.v !== "?.")
+        n++;
+  };
+  const walk = (list: PredStmt[]) => {
+    for (const s of list) {
+      if (s.k === "return" || s.k === "expr") scan(s.expr);
+      else if (s.k === "local") scan(s.expr);
+      else if (s.k === "destructure") scan(s.from);
+      else if (s.k === "if") { scan(s.cond); walk(s.then); walk(s.else); }
+      else if (s.k === "block") walk(s.body);
+    }
+  };
+  walk(stmts);
+  return n;
+}
+
+function substStmts(stmts: PredStmt[], name: string,
+    replacement: Expr): PredStmt[] | null {
+  const out: PredStmt[] = [];
+  for (const s of stmts) {
+    switch (s.k) {
+      case "return": {
+        if (!s.expr) { out.push(s); break; }
+        const expr = substIdent(s.expr, name, replacement);
+        if (!expr) return null;
+        out.push({ k: "return", expr });
+        break;
+      }
+      case "expr": {
+        const expr = substIdent(s.expr, name, replacement);
+        if (!expr) return null;
+        out.push({ k: "expr", expr });
+        break;
+      }
+      case "local": {
+        if (s.name === name) return null; // rebinding shadows
+        const expr = substIdent(s.expr, name, replacement);
+        if (!expr) return null;
+        out.push({ k: "local", name: s.name, expr });
+        break;
+      }
+      case "destructure": {
+        if (s.props.some((p) => p.local === name)) return null;
+        const from = substIdent(s.from, name, replacement);
+        if (!from) return null;
+        out.push({ k: "destructure", from, props: s.props });
+        break;
+      }
+      case "if": {
+        const cond = substIdent(s.cond, name, replacement);
+        const then = substStmts(s.then, name, replacement);
+        const els = substStmts(s.else, name, replacement);
+        if (!cond || !then || !els) return null;
+        out.push({ k: "if", cond, then, else: els });
+        break;
+      }
+      case "block": {
+        const body = substStmts(s.body, name, replacement);
+        if (!body) return null;
+        out.push({ k: "block", body });
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+
+/** Pure initializer forms that may be inlined at multiple use sites:
+ *  paths, literals, arithmetic, and pure string/array methods on a
+ *  pure receiver with pure arguments. */
+function isPureInit(raw: Expr, ctx: PredCtx, depth = 0): boolean {
+  if (depth > 12) return false;
+  const e = strip(raw);
+  if (literalValue(e).ok) return true;
+  if (targetPath(e, ctx)) return true;
+  if (arithTree(e, ctx)) return true;
+  const call = splitCall(e);
+  if (call) {
+    const callee = strip(call.callee);
+    const method = /\.([A-Za-z_$][A-Za-z0-9_$]*)$/
+      .exec(src(callee).replace(/ /g, ""))?.[1];
+    if (method && ["split", "trim", "toLowerCase", "toUpperCase",
+        "slice", "substring", "concat", "join", "padStart", "padEnd",
+        "repeat", "replace", "replaceAll", "normalize", "at",
+        "flat", "keys", "values", "entries"].includes(method)) {
+      const recv: Expr = { ...callee, b: callee.b - 2 };
+      return isPureInit(recv, ctx, depth + 1)
+        && call.args.every((a) => isPureInit(a, ctx, depth + 1));
+    }
+    if (src(callee).replace(/ /g, "") === "JSON.stringify"
+        && call.args.length === 1)
+      return isPureInit(call.args[0]!, ctx, depth + 1);
+  }
+  return false;
+}
+
+const FALSE_SCHEMA: JsonSchema = { not: {} };
+
+function evalPredStmts(stmts: PredStmt[], ctx: PredCtx,
+    cont: JsonSchema): JsonSchema | null {
+  if (ctx.depth > 24) return null;
+  if (!stmts.length) return cont;
+  const [head, ...rest] = stmts as [PredStmt, ...PredStmt[]];
+  switch (head.k) {
+    case "return":
+      // statements after a return are unreachable
+      return head.expr
+        ? predSchema(head.expr, { ...ctx, depth: ctx.depth + 1 })
+        : FALSE_SCHEMA;
+    case "local": {
+      if (head.name === ctx.param || ctx.aliases.has(head.name))
+        return null;
+      const uses = countIdentUses(rest, head.name);
+      // an initializer evaluated once may only be inlined at
+      // multiple sites when it is pure; a single use is always exact
+      if (uses !== 1 && !isPureInit(head.expr, ctx)) return null;
+      if (uses === 0) return evalPredStmts(rest, ctx, cont);
+      const sub = substStmts(rest, head.name, strip(head.expr));
+      if (!sub) return null;
+      return evalPredStmts(sub, ctx, cont);
+    }
+    case "destructure": {
+      const from = targetPath(head.from, ctx);
+      if (!from) return null;
+      const aliases = new Map(ctx.aliases);
+      for (const p of head.props) {
+        if (p.local === ctx.param) return null;
+        aliases.set(p.local, [...from, p.key]);
+      }
+      return evalPredStmts(rest, { ...ctx, aliases }, cont);
+    }
+    case "block": {
+      const restSchema = evalPredStmts(rest, ctx, cont);
+      if (!restSchema) return null;
+      return evalPredStmts(head.body, ctx, restSchema);
+    }
+    case "if": {
+      const cond = predSchema(head.cond, { ...ctx, depth: ctx.depth + 1 });
+      if (!cond) return null;
+      const restSchema = evalPredStmts(rest, ctx, cont);
+      if (!restSchema) return null;
+      const thenSchema = evalPredStmts(head.then, ctx, restSchema);
+      const elseSchema = evalPredStmts(head.else, ctx, restSchema);
+      if (!thenSchema || !elseSchema) return null;
+      if (JSON.stringify(thenSchema) === JSON.stringify(elseSchema))
+        return thenSchema;
+      if (JSON.stringify(thenSchema) === JSON.stringify(FALSE_SCHEMA))
+        return mergeSchemas(negateSchema(cond), elseSchema);
+      if (JSON.stringify(elseSchema) === JSON.stringify(FALSE_SCHEMA))
+        return mergeSchemas(cond, thenSchema);
+      return { anyOf: [mergeSchemas(cond, thenSchema),
+        mergeSchemas(negateSchema(cond), elseSchema)] };
+    }
+    case "expr":
+      return null; // side-effect statement: not a pure predicate
+  }
+}
+
+/** Block-bodied predicate -> schema, or null. */
+function blockPredicate(body: Expr, ctx: PredCtx): JsonSchema | null {
   const e = strip(body);
   const t = e.toks;
   if (t[e.a]?.v !== "{" || matchAt(t, e.a) !== e.b - 1) return null;
-  let i = e.a + 1;
-  const end = e.b - 1;
-  if (t[i]?.v !== "if" || t[i + 1]?.v !== "(") return null;
-  const condClose = matchAt(t, i + 1);
-  let j = condClose + 1;
-  if (t[j]?.v === "{") {
-    const blockEnd = matchAt(t, j);
-    if (blockEnd !== end - 1 && !(blockEnd === end - 2 && t[end - 1]?.v === ";")) return null;
-    j++;
-    var stmtEnd = blockEnd;
-  } else {
-    var stmtEnd = end;
-    if (t[stmtEnd - 1]?.v === ";") stmtEnd--;
-  }
-  // the guarded statement must only report an issue
-  const stmt = src({ ...e, a: j, b: stmtEnd });
-  if (!/\b(addIssue|issues\s*\.\s*push)\b/.test(stmt)) return null;
-  if (/\b(return|throw)\b/.test(stmt.replace(/addIssue|issues/g, ""))) {
-    // `return ctx.addIssue(...)` is fine; other returns are not
-    if (!/^\s*return\b[^;]*\b(addIssue|issues\s*\.\s*push)\b/.test(stmt)) return null;
-  }
-  return { ...e, a: i + 2, b: condClose }; // caller negates
+  const stmts = parsePredStmts(e, e.a + 1, e.b - 1);
+  if (!stmts) return null;
+  return evalPredStmts(stmts, ctx, FALSE_SCHEMA);
+}
+
+/** superRefine/check body: sequence of issue guards
+ *  (`if (cond) ctx.addIssue(...)`, optionally braced, early returns,
+ *  locals) is the conjunction of the negated guard conditions that
+ *  are actually reached. Anything else stays a loss. */
+function issuePredicate(body: Expr, ctx: PredCtx): JsonSchema | null {
+  const e = strip(body);
+  const t = e.toks;
+  if (t[e.a]?.v !== "{" || matchAt(t, e.a) !== e.b - 1) return null;
+  const stmts = parsePredStmts(e, e.a + 1, e.b - 1);
+  if (!stmts) return null;
+  const isIssue = (expr: Expr): boolean => {
+    const s = src(strip(expr));
+    return /\b(addIssue|issues\s*\.\s*push)\b/.test(s)
+      && !/\b(throw|await|yield)\b/.test(s);
+  };
+  const evalSeq = (list: PredStmt[], depth: number): JsonSchema | null => {
+    if (depth > 24) return null;
+    if (!list.length) return {};
+    const [head, ...rest] = list as [PredStmt, ...PredStmt[]];
+    switch (head.k) {
+      case "return":
+        // `return ctx.addIssue(...)` still reports the issue
+        return head.expr && isIssue(head.expr) ? FALSE_SCHEMA : {};
+      case "expr":
+        return isIssue(head.expr) ? FALSE_SCHEMA : null;
+      case "local": {
+        if (head.name === ctx.param || ctx.aliases.has(head.name))
+          return null;
+        const uses = countIdentUses(rest, head.name);
+        if (uses === 0) return evalSeq(rest, depth + 1);
+        const sub = substStmts(rest, head.name, strip(head.expr));
+        return sub ? evalSeq(sub, depth + 1) : null;
+      }
+      case "destructure": {
+        const from = targetPath(head.from, ctx);
+        if (!from) return null;
+        const aliases = new Map(ctx.aliases);
+        for (const p of head.props) aliases.set(p.local, [...from, p.key]);
+        const saved = ctx.aliases;
+        ctx.aliases = aliases;
+        const r = evalSeq(rest, depth + 1);
+        ctx.aliases = saved;
+        return r;
+      }
+      case "block":
+        return evalSeq([...head.body, ...rest], depth + 1);
+      case "if": {
+        const cond = predSchema(head.cond, { ...ctx, depth: depth + 1 });
+        if (!cond) return null;
+        const thenSchema = evalSeq([...head.then, ...rest], depth + 1);
+        const elseSchema = evalSeq([...head.else, ...rest], depth + 1);
+        if (!thenSchema || !elseSchema) return null;
+        if (JSON.stringify(thenSchema) === JSON.stringify(elseSchema))
+          return thenSchema;
+        if (JSON.stringify(thenSchema) === JSON.stringify(FALSE_SCHEMA))
+          return mergeSchemas(negateSchema(cond), elseSchema);
+        if (JSON.stringify(elseSchema) === JSON.stringify(FALSE_SCHEMA))
+          return mergeSchemas(cond, thenSchema);
+        return { anyOf: [mergeSchemas(cond, thenSchema),
+          mergeSchemas(negateSchema(cond), elseSchema)] };
+      }
+    }
+  };
+  return evalSeq(stmts, 0);
 }
 
 function schemaAtPath(base: JsonSchema, path: string[]): JsonSchema | null {
@@ -911,7 +1361,7 @@ function regexOf(raw: Expr, ctx: PredCtx): string | null {
   return null;
 }
 
-type LengthKind = "length" | "keys" | "definedValues" | "trimLength";
+type LengthKind = "length" | "keys" | "definedValues" | "trimLength" | "optLength";
 interface LengthOf { path: string[]; kind: LengthKind }
 
 /** `v.length`, `v.a.length`, `Object.keys(v).length`,
@@ -920,7 +1370,13 @@ interface LengthOf { path: string[]; kind: LengthKind }
 function lengthOf(raw: Expr, ctx: PredCtx): LengthOf | null {
   const e = strip(raw);
   const t = e.toks;
-  if (t[e.b - 1]?.v !== "length" || t[e.b - 2]?.v !== ".") return null;
+  if (t[e.b - 1]?.v !== "length") return null;
+  if (t[e.b - 2]?.v === "?.") {
+    // v.text?.length: undefined when the field is nullish
+    const p = targetPath({ ...e, b: e.b - 2 }, ctx);
+    return p ? { path: p, kind: "optLength" } : null;
+  }
+  if (t[e.b - 2]?.v !== ".") return null;
   const head: Expr = { ...e, b: e.b - 2 };
   const p = targetPath(head, ctx);
   if (p) return { path: p, kind: "length" };
@@ -1008,6 +1464,7 @@ function boundSchema(op: string, bound: number, lo: string, hi: string): JsonSch
 }
 
 function lengthComparison(l: LengthOf, op: string, bound: number, ctx: PredCtx): JsonSchema | null {
+  if (l.kind === "optLength") return null; // arith comparison handles it
   if (l.kind === "trimLength") {
     // only emptiness of the trimmed string is a pattern
     if ((op === ">" && bound === 0) || (op === ">=" && bound === 1) || (op === "!==" && bound === 0))
@@ -1060,7 +1517,293 @@ function lengthComparison(l: LengthOf, op: string, bound: number, ctx: PredCtx):
   return null; // .length of unknown type: string/array/object differ
 }
 
+
+/** Buffer.byteLength(arg, enc?) / new TextEncoder().encode(arg).length
+ *  where arg is the value, a field, JSON.stringify of it, or its trim.
+ *  JSON Schema has no byte-length keyword; the fragment carries the
+ *  exact bound as x-slop-byte-length, which validateSchema (the
+ *  canonical consumer) evaluates with the same byte semantics. */
+interface ByteLengthOf { path: string[]; of: string; encoding: string; fallback?: string }
+function byteLengthOf(raw: Expr, ctx: PredCtx): ByteLengthOf | null {
+  const e = strip(raw);
+  let arg: Expr | null = null;
+  let encoding = "utf8";
+  const call = splitCall(e);
+  if (call && src(strip(call.callee)).replace(/ /g, "") === "Buffer.byteLength"
+      && call.args.length >= 1) {
+    arg = call.args[0]!;
+    if (call.args[1]) {
+      const enc = literalValue(call.args[1]);
+      if (typeof enc.value !== "string") return null;
+      encoding = enc.value.toLowerCase().replace("-", "");
+    }
+  } else if (e.toks[e.b - 1]?.v === "length" && e.toks[e.b - 2]?.v === ".") {
+    const inner = splitCall({ ...e, b: e.b - 2 });
+    if (inner && inner.args.length === 1
+        && src(strip(inner.callee)).replace(/ /g, "")
+          .endsWith("TextEncoder().encode"))
+      arg = inner.args[0]!;
+  }
+  if (!arg) return null;
+  if (!["utf8", "ascii", "latin1", "binary", "base64", "hex",
+      "utf16le", "ucs2"].includes(encoding))
+    return null;
+  const p = targetPath(arg, ctx);
+  if (p) return { path: p, of: "value", encoding };
+  // JSON.stringify(v) ?? '' — the fallback covers unserializable v
+  const coalesce = splitOps(strip(arg), ["??"]);
+  if (coalesce && coalesce.parts.length === 2) {
+    const fb = literalValue(coalesce.parts[1]!);
+    const innerCall = splitCall(coalesce.parts[0]!);
+    if (typeof fb.value === "string" && innerCall
+        && src(strip(innerCall.callee)).replace(/ /g, "") === "JSON.stringify"
+        && innerCall.args.length === 1) {
+      const p2 = targetPath(innerCall.args[0]!, ctx);
+      if (p2) return { path: p2, of: "json", encoding, fallback: fb.value };
+    }
+    return null;
+  }
+  const inner = splitCall(arg);
+  if (inner) {
+    const callee = src(strip(inner.callee)).replace(/ /g, "");
+    if (callee === "JSON.stringify" && inner.args.length === 1) {
+      const p2 = targetPath(inner.args[0]!, ctx);
+      if (p2) return { path: p2, of: "json", encoding };
+    }
+    if (callee.endsWith(".trim") && inner.args.length === 0) {
+      const recv = strip(inner.callee);
+      const p2 = targetPath({ ...recv, b: recv.b - 2 }, ctx);
+      if (p2) return { path: p2, of: "trim", encoding };
+    }
+  }
+  return null;
+}
+
+/** Arithmetic expression tree over value paths, for cross-field
+ *  comparisons JSON Schema cannot state (points.length === u * v,
+ *  start < end, a + b <= 10). Carried as x-slop-compare data and
+ *  evaluated by validateSchema with exact JS arithmetic semantics —
+ *  runtime execution of the predicate, never an approximation. */
+type ArithTree = Record<string, unknown>;
+function arithTree(raw: Expr, ctx: PredCtx, depth = 0): ArithTree | null {
+  if (depth > 24) return null;
+  const e = strip(raw);
+  const t = e.toks;
+  const bl = byteLengthOf(e, ctx);
+  if (bl) return { byteLength: bl };
+  if (t[e.b - 1]?.v === "length" && t[e.b - 2]?.v === ".") {
+    const split = splitCall({ ...e, b: e.b - 2 });
+    if (split && split.args.length === 1) {
+      const sc = strip(split.callee);
+      if (src(sc).replace(/ /g, "").endsWith(".split")) {
+        const recv = targetPath({ ...sc, b: sc.b - 2 }, ctx);
+        const sep = literalValue(split.args[0]!);
+        if (recv && typeof sep.value === "string")
+          return { splitLength: [recv, sep.value] };
+      }
+    }
+  }
+  const l = lengthOf(e, ctx);
+  if (l) {
+    if (l.kind === "length") return { length: l.path };
+    if (l.kind === "keys") return { keys: l.path };
+    if (l.kind === "trimLength") return { trimLength: l.path };
+    if (l.kind === "optLength") return { optLength: l.path };
+    return null; // definedValues: enumeration form handles it
+  }
+  const p = targetPath(e, ctx);
+  if (p) return { path: p };
+  const num = evalNumber(e, ctx.st);
+  if (num !== null) return { const: num };
+  const lit = literalValue(e);
+  if (lit.ok && (typeof lit.value === "string"
+      || typeof lit.value === "boolean" || lit.value === null))
+    return { const: lit.value };
+  if (e.b - e.a > 1 && ["-", "+", "~"].includes(t[e.a]!.v)) {
+    const arg = arithTree({ ...e, a: e.a + 1 }, ctx, depth + 1);
+    return arg ? { unary: t[e.a]!.v, arg } : null;
+  }
+  const call = splitCall(e);
+  if (call) {
+    const callee = src(strip(call.callee)).replace(/ /g, "");
+    if (callee.startsWith("Math.")
+        && ["min", "max", "abs", "floor", "ceil", "round", "trunc",
+          "sign", "pow", "hypot", "sqrt"].includes(callee.slice(5))) {
+      const args: ArithTree[] = [];
+      for (const a of call.args) {
+        const tree = arithTree(a, ctx, depth + 1);
+        if (!tree) return null;
+        args.push(tree);
+      }
+      return { call: callee, args };
+    }
+    if (callee === "Number" && call.args.length === 1) {
+      const arg = arithTree(call.args[0]!, ctx, depth + 1);
+      return arg ? { call: "Number", args: [arg] } : null;
+    }
+    // other calls fall through: named-helper inlining below
+  }
+  // a ?? b / a || b over arith operands
+  for (const op of ["??", "||"]) {
+    const parts = splitOps(e, [op]);
+    if (parts && parts.parts.length >= 2) {
+      const args: ArithTree[] = [];
+      for (const part of parts.parts) {
+        const tree = arithTree(part, ctx, depth + 1);
+        if (!tree) return null;
+        args.push(tree);
+      }
+      return { coalesce: op, args };
+    }
+  }
+  // index access: v.items[0], v['key'], segments[0] via split below
+  if (t[e.b - 1]?.v === "]") {
+    let d = 0;
+    for (let i = e.b - 1; i >= e.a; i--) {
+      if (t[i]!.v === "]") d++;
+      else if (t[i]!.v === "[" && --d === 0) {
+        if (i === e.a) break;
+        const idx = literalValue({ ...e, a: i + 1, b: e.b - 1 });
+        const base = arithTree({ ...e, b: i }, ctx, depth + 1);
+        if (base && idx.ok
+            && (typeof idx.value === "string"
+              || typeof idx.value === "number"))
+          return { index: [base, idx.value] };
+        // v.split(sep)[n]
+        const split = splitCall({ ...e, b: i });
+        if (split && split.args.length === 1 && typeof idx.value === "number") {
+          const sc = strip(split.callee);
+          if (src(sc).replace(/ /g, "").endsWith(".split")) {
+            const recv = targetPath({ ...sc, b: sc.b - 2 }, ctx);
+            const sep = literalValue(split.args[0]!);
+            if (recv && typeof sep.value === "string")
+              return { splitIndex: [recv, sep.value, idx.value] };
+          }
+        }
+        return null;
+      }
+    }
+  }
+  // named helper call with a single-return body: serializedBytes(v)
+  {
+    const inlined = inlineNamedCall(e, { ...ctx, depth: ctx.depth + 1 });
+    if (inlined) return arithTree(inlined, ctx, depth + 1);
+  }
+  // binary arithmetic, lowest precedence first; ** right-associative
+  const levels: [string[], boolean][] = [
+    [["|"], false], [["^"], false], [["&"], false],
+    [["<<", ">>", ">>>"], false], [["+", "-"], false],
+    [["*", "/", "%"], false], [["**"], true],
+  ];
+  for (const [ops, rightAssoc] of levels) {
+    let d = 0;
+    let split = -1;
+    for (let i = e.a; i < e.b; i++) {
+      const v = t[i]!.v;
+      if (t[i]!.t === "punct" && "([{".includes(v)) d++;
+      else if (t[i]!.t === "punct" && ")]}".includes(v)) d--;
+      else if (d === 0 && i > e.a && ops.includes(v)) {
+        if ((v === "+" || v === "-")
+            && ["+", "-", "*", "/", "%", "**", "(", ",", "?", ":",
+              "<<", ">>", ">>>", "&", "|", "^", "~", "!"]
+              .includes(t[i - 1]!.v))
+          continue; // unary sign, not binary
+        split = i;
+        if (rightAssoc) break;
+      }
+    }
+    if (split > e.a) {
+      const left = arithTree({ ...e, b: split }, ctx, depth + 1);
+      const right = arithTree({ ...e, a: split + 1 }, ctx, depth + 1);
+      if (!left || !right) return null;
+      return { op: t[split]!.v, args: [left, right] };
+    }
+  }
+  return null;
+}
+
+function treeHasPath(tree: ArithTree): boolean {
+  if ("path" in tree || "length" in tree || "keys" in tree
+      || "trimLength" in tree || "optLength" in tree
+      || "byteLength" in tree || "index" in tree || "splitIndex" in tree
+      || "splitLength" in tree)
+    return true;
+  const args = tree.args as ArithTree[] | undefined;
+  if (args) return args.some(treeHasPath);
+  if (tree.arg) return treeHasPath(tree.arg as ArithTree);
+  return false;
+}
+
+
+/** Does the expression reference the predicate parameter (or an alias)?
+ *  Such an operand must never const-fold through a same-named module
+ *  const that the parameter shadows. */
+function mentionsParam(raw: Expr, ctx: PredCtx): boolean {
+  const e = strip(raw);
+  for (let i = e.a; i < e.b; i++) {
+    const tok = e.toks[i]!;
+    if (tok.t === "id" && (tok.v === ctx.param || ctx.aliases.has(tok.v))
+        && e.toks[i - 1]?.v !== ".")
+      return true;
+  }
+  return false;
+}
+
+/** Cross-field / arithmetic comparison as exact x-slop-compare data. */
+function arithComparison(left: Expr, op: string, right: Expr,
+    ctx: PredCtx): JsonSchema | null {
+  if (!["===", "!==", "==", "!=", "<", "<=", ">", ">="].includes(op))
+    return null;
+  const l = arithTree(left, ctx);
+  const r = arithTree(right, ctx);
+  if (!l || !r || (!treeHasPath(l) && !treeHasPath(r))) return null;
+  return { "x-slop-compare": { op, left: l, right: r } };
+}
+
 function comparison(left: Expr, op: string, right: Expr, ctx: PredCtx): JsonSchema | null {
+  // named helper call inlined: wikiExtension(path) !== null,
+  // serializedBytes(value) <= maxBytes
+  if (ctx.depth <= 8) {
+    const li = inlineNamedCall(left, ctx);
+    if (li) return comparison(li, op, right, { ...ctx, depth: ctx.depth + 1 });
+    const ri = inlineNamedCall(right, ctx);
+    if (ri) return comparison(left, op, ri, { ...ctx, depth: ctx.depth + 1 });
+  }
+  // find(...) !== null (optionally ?? null wrapped): found-ness pattern
+  if (op === "===" || op === "!==") {
+    for (const [side, other] of [[left, right], [right, left]] as const) {
+      const lit = literalValue(other);
+      if (!lit.ok || (lit.value !== null && lit.value !== undefined))
+        continue;
+      let unwrapped = strip(side);
+      const coalesce = splitOps(unwrapped, ["??"]);
+      if (coalesce && coalesce.parts.length === 2) {
+        const fb = literalValue(coalesce.parts[1]!);
+        if (fb.ok && (fb.value === null || fb.value === undefined))
+          unwrapped = strip(coalesce.parts[0]!);
+      }
+      const frag = findPattern(unwrapped, ctx);
+      if (frag) return op === "!==" ? frag : negateSchema(frag);
+    }
+  }
+  // byte-length bound: exact fragment, evaluated by validateSchema
+  for (const [side, other, flip] of [[left, right, false], [right, left, true]] as const) {
+    const bl = byteLengthOf(side, ctx);
+    if (bl) {
+      const bound = mentionsParam(other, ctx)
+        ? null : evalNumber(other, ctx.st);
+      if (bound !== null)
+        return wrapPath(bl.path, { "x-slop-byte-length": {
+          of: bl.of, encoding: bl.encoding,
+          ...(bl.fallback !== undefined ? { fallback: bl.fallback } : {}),
+          op: flip ? FLIP[op]! : op, bound } }, true);
+    }
+  }
+  return comparisonExact(left, op, right, ctx)
+    ?? arithComparison(left, op, right, ctx);
+}
+
+function comparisonExact(left: Expr, op: string, right: Expr, ctx: PredCtx): JsonSchema | null {
   // typeof v === 'string'
   for (const [side, other, flipped] of [[left, right, false], [right, left, true]] as const) {
     const s = strip(side);
@@ -1090,7 +1833,8 @@ function comparison(left: Expr, op: string, right: Expr, ctx: PredCtx): JsonSche
   for (const [side, other, flip] of [[left, right, false], [right, left, true]] as const) {
     const l = lengthOf(side, ctx);
     if (l) {
-      const bound = evalNumber(other, ctx.st);
+      const bound = mentionsParam(other, ctx)
+        ? null : evalNumber(other, ctx.st);
       if (bound === null) return null; // e.g. points.length === u * v
       return lengthComparison(l, flip ? FLIP[op]! : op, bound, ctx);
     }
@@ -1176,6 +1920,90 @@ function comparison(left: Expr, op: string, right: Expr, ctx: PredCtx): JsonSche
   return null; // loose equality coercion, string ordering, ...
 }
 
+
+/** Regex for one split segment satisfying a predicate fragment
+ *  (enum/const/pattern/length bounds), or null. The segment cannot
+ *  contain the separator, which is what makes the composed pattern
+ *  exact. */
+function segmentPattern(frag: JsonSchema, sep: string): string | null {
+  const notSep = `[^${escRe(sep)}]`;
+  if (Array.isArray(frag.enum)) {
+    const vals = frag.enum as unknown[];
+    if (!vals.every((v) => typeof v === "string")) return null;
+    return `(?:${vals.map((v) => escRe(v as string)).join("|")})`;
+  }
+  if ("const" in frag && typeof frag.const === "string")
+    return escRe(frag.const);
+  if (typeof frag.pattern === "string") {
+    let body = frag.pattern;
+    const anchoredStart = body.startsWith("^");
+    const anchoredEnd = body.endsWith("$") && !body.endsWith("\\$");
+    if (anchoredStart) body = body.slice(1);
+    if (anchoredEnd) body = body.slice(0, -1);
+    return `${anchoredStart ? "" : `${notSep}*?`}(?:${body})`
+      + `${anchoredEnd ? "" : `${notSep}*`}`;
+  }
+  const min = typeof frag.minLength === "number" ? frag.minLength : null;
+  const max = typeof frag.maxLength === "number" ? frag.maxLength : null;
+  if (min !== null || max !== null)
+    return `${notSep}{${min ?? 0},${max ?? ""}}`;
+  if (Array.isArray(frag.anyOf)) {
+    const parts: string[] = [];
+    for (const sub of frag.anyOf as JsonSchema[]) {
+      const part = segmentPattern(sub, sep);
+      if (part === null) return null;
+      parts.push(part);
+    }
+    return `(?:${parts.join("|")})`;
+  }
+  return null;
+}
+
+/** CONST.find/some(x => v.endsWith(x)) and startsWith/includes forms:
+ *  membership in a literal list tested against the value, as an exact
+ *  pattern. Also v.toLowerCase().endsWith(x) (case-insensitive). */
+function findPattern(raw: Expr, ctx: PredCtx): JsonSchema | null {
+  const call = splitCall(raw);
+  if (!call || call.args.length !== 1) return null;
+  const callee = strip(call.callee);
+  const calleeSrc = src(callee).replace(/ /g, "");
+  const method = /\.(find|some)$/.exec(calleeSrc)?.[1];
+  if (!method) return null;
+  const recv: Expr = { ...callee, b: callee.b - 2 };
+  const values = literalArray(recv, ctx);
+  if (!values || !values.every((v) => typeof v === "string")) return null;
+  const arrow = parseArrow(call.args[0]!);
+  if (!arrow) return null;
+  const body = blockReturn(arrow.body);
+  if (!body) return null;
+  const inner = splitCall(body);
+  if (!inner || inner.args.length !== 1) return null;
+  const innerCallee = strip(inner.callee);
+  const innerMethod = /\.(endsWith|startsWith|includes)$/
+    .exec(src(innerCallee).replace(/ /g, ""))?.[1];
+  if (!innerMethod) return null;
+  const arg = strip(inner.args[0]!);
+  if (arg.b - arg.a !== 1 || arg.toks[arg.a]?.v !== arrow.param)
+    return null;
+  let recvExpr: Expr = { ...innerCallee, b: innerCallee.b - 2 };
+  let insensitive = false;
+  const caseCall = splitCall(recvExpr);
+  if (caseCall && caseCall.args.length === 0) {
+    const cc = strip(caseCall.callee);
+    if (/\.(toLowerCase|toUpperCase)$/.test(src(cc).replace(/ /g, ""))) {
+      insensitive = true;
+      recvExpr = { ...cc, b: cc.b - 2 };
+    }
+  }
+  const p = targetPath(recvExpr, ctx);
+  if (!p) return null;
+  const alt = (values as string[]).map(escRe).join("|");
+  const pattern = innerMethod === "endsWith" ? `(?:${alt})$`
+    : innerMethod === "startsWith" ? `^(?:${alt})` : `(?:${alt})`;
+  return wrapPath(p, { pattern: insensitive ? `(?i)${pattern}` : pattern },
+    true);
+}
+
 /** Call-shaped predicate leaves. */
 function callPredicate(e: Expr, ctx: PredCtx): JsonSchema | null {
   const call = splitCall(e);
@@ -1247,10 +2075,46 @@ function callPredicate(e: Expr, ctx: PredCtx): JsonSchema | null {
       if (values) return wrapPath(p, { enum: values }, true);
     }
   }
+  // CONST.find/some(x => v.endsWith(x)) membership pattern
+  {
+    const frag = findPattern(e, ctx);
+    if (frag) return frag;
+  }
   // method on the target: v.includes/startsWith/endsWith/every/some/...
   const method = /\.([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(calleeSrc)?.[1];
   if (method) {
     const recv: Expr = { ...callee, b: callee.b - 2 };
+    // v.split(sep).some/every(segment => pred)
+    if ((method === "some" || method === "every") && arg0) {
+      const split = splitCall(recv);
+      if (split && src(strip(split.callee)).replace(/ /g, "").endsWith(".split")
+          && split.args.length === 1) {
+        const sc = strip(split.callee);
+        const p = targetPath({ ...sc, b: sc.b - 2 }, ctx);
+        const sep = literalValue(split.args[0]!);
+        const arrow = parseArrow(arg0);
+        if (!p || typeof sep.value !== "string" || sep.value.length !== 1
+            || !arrow || ctx.depth > 8)
+          return null;
+        const body = blockReturn(arrow.body)
+          ?? null;
+        const frag = body
+          ? predSchema(body, { param: arrow.param,
+              aliases: arrow.aliases, base: { type: "string" },
+              st: ctx.st, depth: ctx.depth + 1 })
+          : blockPredicate(arrow.body, { param: arrow.param,
+              aliases: arrow.aliases, base: { type: "string" },
+              st: ctx.st, depth: ctx.depth + 1 });
+        if (!frag) return null;
+        const seg = segmentPattern(frag, sep.value);
+        if (seg === null) return null;
+        const s = escRe(sep.value);
+        const pattern = method === "some"
+          ? `(^|${s})(?:${seg})(${s}|$)`
+          : `^(?:${seg})(?:${s}(?:${seg}))*$`;
+        return wrapPath(p, { pattern }, true);
+      }
+    }
     // v.split(sep).includes(segment)
     if (method === "includes" && arg0) {
       const split = splitCall(recv);
@@ -1306,6 +2170,12 @@ function callPredicate(e: Expr, ctx: PredCtx): JsonSchema | null {
         return null;
       }
     }
+  }
+  // named helper with a single-return body, inlined
+  if (ctx.depth <= 8) {
+    const inlined = inlineNamedCall(e, ctx);
+    if (inlined)
+      return predSchema(inlined, { ...ctx, depth: ctx.depth + 1 });
   }
   // named predicate applied to the value or a field: isThing(v.a)
   if (callee.b - callee.a === 1 && callee.toks[callee.a]?.t === "id" && arg0
@@ -1441,15 +2311,14 @@ function predSchema(raw: Expr, ctx: PredCtx): JsonSchema | null {
   return callPredicate(e, ctx);
 }
 
-/** Verify a resolved function body has exactly one return (the one
- *  resolveFn handed us) and no throw, by scanning its defining file.
- *  resolveFn returns the first return only, so without this check a
- *  guard-clause predicate would convert to a partial, inexact schema. */
-function verifiedSingleReturn(ret: Expr, name: string): boolean {
+/** Locate a function declaration's body by scanning its defining
+ *  file (resolveFn returns only the first return expression, so the
+ *  whole body must be recovered to convert guard clauses exactly —
+ *  converting the first return alone would be a partial predicate). */
+function functionBody(ret: Expr, name: string): Expr | null {
   const t = ret.toks;
   for (let i = 0; i + 1 < t.length; i++) {
     if (t[i]?.v !== "function" || t[i + 1]?.v !== name) continue;
-    // body: first '{' after the parameter list whose match contains ret
     let j = i + 2;
     if (t[j]?.v === "<") { // generics
       let d = 0;
@@ -1465,31 +2334,77 @@ function verifiedSingleReturn(ret: Expr, name: string): boolean {
     if (t[j]?.v !== "{") continue;
     const bodyEnd = matchAt(t, j);
     if (ret.a <= j || ret.b > bodyEnd) continue;
-    let returns = 0;
-    for (let k = j + 1; k < bodyEnd; k++) {
-      if (t[k]?.v === "return") returns++;
-      if (t[k]?.v === "throw") return false;
-    }
-    return returns === 1 && t[ret.a - 1]?.v === "return";
+    return { ...ret, a: j, b: bodyEnd + 1 };
   }
-  return false;
+  return null;
+}
+
+/** Parse a function expression `function name?(params) { body }`
+ *  (const-assigned validator) into param + body, or null. */
+function parseFunctionExpr(raw: Expr):
+    { param: string; aliases: Map<string, string[]>; body: Expr } | null {
+  const e = strip(raw);
+  const t = e.toks;
+  let i = e.a;
+  if (t[i]?.v === "async") return null;
+  if (t[i]?.v !== "function") return null;
+  i++;
+  if (t[i]?.t === "id") i++; // optional name
+  if (t[i]?.v === "<") {
+    let d = 0;
+    while (i < e.b) {
+      if (t[i]!.v === "<") d++;
+      else if (t[i]!.v === ">" && --d === 0) { i++; break; }
+      i++;
+    }
+  }
+  if (t[i]?.v !== "(") return null;
+  const paramsClose = matchAt(t, i);
+  if (paramsClose < 0) return null;
+  const parts = splitTop(t, i + 1, paramsClose);
+  if (!parts.length) return null;
+  const [pa, pb] = parts[0]!;
+  const aliases = new Map<string, string[]>();
+  let param = "";
+  if (t[pa]?.v === "{") {
+    param = "\0value";
+    for (const [x, y] of splitTop(t, pa + 1, matchAt(t, pa))) {
+      const colon = findTop(t, x, y, ":");
+      if (findTop(t, x, y, "=") >= 0 || t[x]?.v === "...") return null;
+      const key = t[x]!.v;
+      const local = colon > x ? t[colon + 1]!.v : key;
+      if (!local) return null;
+      aliases.set(local, [key]);
+    }
+  } else if (t[pa]?.t === "id") {
+    param = t[pa]!.v;
+  } else return null;
+  void pb;
+  let j = paramsClose + 1;
+  while (j < e.b && t[j]?.v !== "{" && t[j]?.v !== ";") j++;
+  if (t[j]?.v !== "{" || matchAt(t, j) !== e.b - 1) return null;
+  return { param, aliases, body: { ...e, a: j, b: e.b } };
 }
 
 /** Predicate schema for a named function reference, or null. */
 function namedPredicate(name: string, at: Expr, base: JsonSchema,
     st: ZodState, depth: number): JsonSchema | null {
   if (depth > 8) return null;
-  // const arrow: the whole initializer is visible, so its body shape
-  // (single expression / single return) is verified directly
+  // const arrow / function expression: the whole initializer is
+  // visible, so its body shape is verified directly
   const resolved = at.resolveIdent(name);
   if (resolved) {
     const arrow = parseArrow(resolved);
-    if (arrow) {
-      const body = blockReturn(arrow.body);
-      if (!body) return null;
-      return predSchema(body, {
-        param: arrow.param, aliases: arrow.aliases, base, st, depth: depth + 1,
-      });
+    const fnExpr = arrow ? null : parseFunctionExpr(resolved);
+    const parsed = arrow ?? fnExpr;
+    if (parsed) {
+      const ctx: PredCtx = {
+        param: parsed.param, aliases: parsed.aliases, base, st,
+        depth: depth + 1,
+      };
+      const body = blockReturn(parsed.body);
+      if (body) return predSchema(body, ctx);
+      return blockPredicate(parsed.body, ctx);
     }
     const r = strip(resolved);
     if (r.b - r.a === 1 && r.toks[r.a]?.t === "id")
@@ -1497,10 +2412,49 @@ function namedPredicate(name: string, at: Expr, base: JsonSchema,
   }
   const fn = at.resolveFn(name);
   if (!fn || fn.params.length === 0) return null;
-  if (!verifiedSingleReturn(fn.ret, name)) return null;
-  return predSchema(fn.ret, {
+  const body = functionBody(fn.ret, name);
+  if (!body) return null;
+  const ctx: PredCtx = {
     param: fn.params[0]!, aliases: new Map(), base, st, depth: depth + 1,
-  });
+  };
+  const single = blockReturn(body);
+  if (single) return predSchema(single, ctx);
+  return blockPredicate(body, ctx);
+}
+
+/** Inline a single-argument call to a named function whose body is a
+ *  single return: `serializedBytes(value)`, `wikiExtension(path)`.
+ *  The parameter is substituted with the argument expression; the
+ *  result keeps the callee module's name resolution. Null when the
+ *  callee is not such a function. */
+function inlineNamedCall(raw: Expr, ctx: PredCtx): Expr | null {
+  if (ctx.depth > 8) return null;
+  const call = splitCall(raw);
+  if (!call || call.args.length !== 1) return null;
+  const callee = strip(call.callee);
+  if (callee.b - callee.a !== 1 || callee.toks[callee.a]?.t !== "id")
+    return null;
+  const name = callee.toks[callee.a]!.v;
+  if (name === ctx.param || ctx.aliases.has(name)) return null;
+  const arg = strip(call.args[0]!);
+  const resolved = callee.resolveIdent(name);
+  if (resolved) {
+    const parsed = parseArrow(resolved) ?? parseFunctionExpr(resolved);
+    if (parsed) {
+      const body = blockReturn(parsed.body);
+      if (!body) return null;
+      if (parsed.aliases.size) return null;
+      return substIdent(body, parsed.param, arg);
+    }
+    return null;
+  }
+  const fn = callee.resolveFn(name);
+  if (!fn || fn.params.length !== 1) return null;
+  const body = functionBody(fn.ret, name);
+  if (!body) return null;
+  const single = blockReturn(body);
+  if (!single) return null;
+  return substIdent(single, fn.params[0]!, arg);
 }
 
 /** .refine/.superRefine/.check argument -> exact JSON Schema fragment
@@ -1518,21 +2472,16 @@ function refineFragment(arg: Expr, kind: string, base: JsonSchema,
     }
     return null;
   }
-  const arrow = parseArrow(e);
+  const arrow = parseArrow(e) ?? parseFunctionExpr(e);
   if (arrow) {
     const ctx: PredCtx = {
       param: arrow.param, aliases: arrow.aliases, base, st, depth: 0,
     };
     const body = blockReturn(arrow.body);
     if (body) return predSchema(body, ctx);
-    if (kind === "superRefine" || kind === "check") {
-      const guard = issueGuardPredicate(arrow.body);
-      if (guard) {
-        const s = predSchema(guard, ctx);
-        return s ? negateSchema(s) : null;
-      }
-    }
-    return null;
+    if (kind === "superRefine" || kind === "check")
+      return issuePredicate(arrow.body, ctx);
+    return blockPredicate(arrow.body, ctx);
   }
   if (e.b - e.a === 1 && t[e.a]?.t === "id")
     return namedPredicate(t[e.a]!.v, e, base, st, 0);
@@ -1775,41 +2724,295 @@ function applyChain(r: ZodResult, s: Suffix, e: Expr, st: ZodState): ZodResult {
 }
 
 
-/** Evaluate a numeric literal / const reference / simple arithmetic expr. */
+const NUMBER_CONSTS: Record<string, number> = {
+  MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
+  MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
+  MAX_VALUE: Number.MAX_VALUE, MIN_VALUE: Number.MIN_VALUE,
+  EPSILON: Number.EPSILON, POSITIVE_INFINITY: Infinity,
+  NEGATIVE_INFINITY: -Infinity, NaN,
+};
+const MATH_CONSTS: Record<string, number> = {
+  PI: Math.PI, E: Math.E, LN2: Math.LN2, LN10: Math.LN10,
+  LOG2E: Math.LOG2E, LOG10E: Math.LOG10E, SQRT2: Math.SQRT2,
+  SQRT1_2: Math.SQRT1_2,
+};
+
+/** Evaluate a numeric literal / const reference / arithmetic expr over
+ *  evaluable operands: member of a const object (LIMITS.max), .length
+ *  of a const array/string, Number/Math constants and pure Math calls,
+ *  bitwise ops — all with JS semantics, so the bound is exact. */
 function evalNumber(raw: Expr, st: ZodState): number | null {
   const e = strip(raw);
   const lit = literalValue(e);
   if (typeof lit.value === "number") return lit.value;
   const t = e.toks;
+  if (st.depth > 40) return null;
+  const deeper = (x: Expr) => evalNumber(x, { ...st, depth: st.depth + 1 });
   if (e.b - e.a === 1 && t[e.a]!.t === "id") {
     const sub = st.subst.get(t[e.a]!.v);
-    if (sub) return evalNumber(sub, st);
+    if (sub) return deeper(sub);
     const resolved = e.resolveIdent(t[e.a]!.v);
-    if (resolved && st.depth < 40) {
-      st.depth++;
-      const v = evalNumber(resolved, { ...st, depth: st.depth });
-      st.depth--;
-      return v;
+    return resolved ? deeper(resolved) : null;
+  }
+  // unary -x / +x / ~x
+  if (e.b - e.a > 1 && ["-", "+", "~"].includes(t[e.a]!.v)) {
+    const v = deeper({ ...e, a: e.a + 1 });
+    if (v === null) return null;
+    return t[e.a]!.v === "-" ? -v : t[e.a]!.v === "+" ? +v : ~v;
+  }
+  // member access: Number.X / Math.X / CONST.field / CONST.length
+  if (e.b - e.a === 3 && t[e.a]!.t === "id" && t[e.a + 1]!.v === "."
+      && t[e.a + 2]!.t === "id") {
+    const [obj, field] = [t[e.a]!.v, t[e.a + 2]!.v];
+    if (obj === "Number" && field in NUMBER_CONSTS)
+      return NUMBER_CONSTS[field]!;
+    if (obj === "Math" && field in MATH_CONSTS) return MATH_CONSTS[field]!;
+    const dotted = e.resolveIdent(`${obj}.${field}`);
+    if (dotted) return deeper(dotted);
+    const base = st.subst.get(obj) ?? e.resolveIdent(obj);
+    if (base) {
+      const r = strip(base);
+      if (field === "length") {
+        if (r.toks[r.a]?.v === "[")
+          return splitTop(r.toks, r.a + 1, r.b - 1).length;
+        const s = literalValue(r);
+        if (typeof s.value === "string") return s.value.length;
+      }
+      if (r.toks[r.a]?.v === "{") {
+        for (const [x, y] of splitTop(r.toks, r.a + 1, r.b - 1)) {
+          const colon = findTop(r.toks, x, y, ":");
+          if (colon > x && r.toks[x]!.v === field)
+            return deeper({ ...r, a: colon + 1, b: y });
+        }
+      }
+    }
+    return null;
+  }
+  // "str".length / [..].length
+  if (e.b - e.a >= 3 && t[e.b - 1]!.v === "length" && t[e.b - 2]!.v === ".") {
+    const head = strip({ ...e, b: e.b - 2 });
+    if (head.toks[head.a]?.v === "[")
+      return splitTop(head.toks, head.a + 1, head.b - 1).length;
+    const s = literalValue(head);
+    if (typeof s.value === "string") return s.value.length;
+  }
+  // pure calls: Math.min/max/floor/... , Number(x), parseInt("..", r)
+  const call = splitCall(e);
+  if (call) {
+    const callee = src(strip(call.callee)).replace(/ /g, "");
+    const args = call.args.map((a) => deeper(a));
+    if (callee.startsWith("Math.") && args.every((a) => a !== null)) {
+      const fn = (Math as unknown as Record<string, unknown>)[callee.slice(5)];
+      if (typeof fn === "function"
+          && ["min", "max", "floor", "ceil", "round", "trunc", "abs",
+            "sign", "pow", "sqrt", "cbrt", "log2", "log10", "hypot",
+            "imul", "clz32", "fround"].includes(callee.slice(5)))
+        return (fn as (...xs: number[]) => number)(...(args as number[]));
+    }
+    if (callee === "Number" && args.length === 1) return args[0] ?? null;
+    if ((callee === "parseInt" || callee === "Number.parseInt")
+        && call.args[0]) {
+      const s = literalValue(call.args[0]);
+      if (typeof s.value === "string")
+        return parseInt(s.value, args[1] ?? undefined);
     }
     return null;
   }
   // binary arithmetic over evaluable operands, lowest precedence last
-  for (const ops of [["+", "-"], ["*", "/", "%"], ["**"]]) {
+  const levels: [string[], (l: number, r: number) => number][] = [
+    [["|"], (l, r) => l | r],
+    [["^"], (l, r) => l ^ r],
+    [["&"], (l, r) => l & r],
+    [["<<", ">>", ">>>"], (l, r) => 0], // dispatched below
+    [["+", "-"], (l, r) => 0],
+    [["*", "/", "%"], (l, r) => 0],
+    [["**"], (l, r) => l ** r],
+  ];
+  for (const [ops] of levels) {
     let depth = 0;
-    for (let i = e.b - 1; i > e.a; i--) {
+    // ** is right-associative: split at its first top-level occurrence
+    const idxs = ops[0] === "**"
+      ? Array.from({ length: e.b - e.a - 1 }, (_, k) => e.a + 1 + k)
+      : Array.from({ length: e.b - e.a - 1 }, (_, k) => e.b - 1 - k);
+    const fwd = ops[0] === "**";
+    for (const i of idxs) {
       const v = t[i]!.v;
-      if (t[i]!.t === "punct" && ")]}".includes(v)) depth++;
-      else if (t[i]!.t === "punct" && "([{".includes(v)) depth--;
+      if (t[i]!.t === "punct" && ")]}".includes(v)) depth += fwd ? -1 : 1;
+      else if (t[i]!.t === "punct" && "([{".includes(v)) depth += fwd ? 1 : -1;
       else if (depth === 0 && ops.includes(v)) {
-        const l = evalNumber({ ...e, b: i }, st);
-        const r = evalNumber({ ...e, a: i + 1 }, st);
+        // a leading sign belongs to the left operand's unary, and a
+        // sign right after another operator is unary too
+        if ((v === "+" || v === "-")
+            && ["+", "-", "*", "/", "%", "**", "(", ",", "?", ":",
+              "<<", ">>", ">>>", "&", "|", "^", "~", "!"]
+              .includes(t[i - 1]!.v))
+          continue;
+        const l = deeper({ ...e, b: i });
+        const r = deeper({ ...e, a: i + 1 });
         if (l === null || r === null) return null;
-        return v === "+" ? l + r : v === "-" ? l - r : v === "*" ? l * r
-          : v === "/" ? l / r : v === "%" ? l % r : l ** r;
+        switch (v) {
+          case "|": return l | r;
+          case "^": return l ^ r;
+          case "&": return l & r;
+          case "<<": return l << r;
+          case ">>": return l >> r;
+          case ">>>": return l >>> r;
+          case "+": return l + r;
+          case "-": return l - r;
+          case "*": return l * r;
+          case "/": return l / r;
+          case "%": return l % r;
+          default: return l ** r;
+        }
       }
     }
   }
   return null;
+}
+
+
+/** Byte length with Buffer.byteLength semantics for the encodings
+ *  refine conversion emits. */
+function byteLengthOfValue(str: string, encoding: string): number {
+  const buf = (globalThis as { Buffer?: typeof Buffer }).Buffer;
+  if (buf) return buf.byteLength(str, encoding as BufferEncoding);
+  switch (encoding) {
+    case "utf8": return new TextEncoder().encode(str).length;
+    case "ascii": case "latin1": case "binary": return str.length;
+    case "utf16le": case "ucs2": return str.length * 2;
+    case "hex": return Math.floor(str.length / 2);
+    case "base64": return Math.floor(str.replace(/=+$/, "").length * 3 / 4);
+    default: return NaN;
+  }
+}
+
+const THROW = Symbol("throw");
+
+/** Evaluate an x-slop-compare arithmetic tree against a value with
+ *  exact JS semantics. THROW marks the cases where the original
+ *  predicate throws (length of nullish, keys of nullish): validation
+ *  fails, as it does when a refine throws. */
+function evalArithTree(tree: ArithTree, root: unknown): unknown {
+  const getPath = (path: string[]): unknown => {
+    let cur: unknown = root;
+    for (const f of path) {
+      if (cur === null || cur === undefined) return undefined;
+      cur = (cur as Record<string, unknown>)[f];
+    }
+    return cur;
+  };
+  const len = (v: unknown): unknown => {
+    if (typeof v === "string" || Array.isArray(v)) return v.length;
+    if (v !== null && typeof v === "object"
+        && typeof (v as { length?: unknown }).length === "number")
+      return (v as { length: number }).length;
+    return THROW;
+  };
+  if ("const" in tree) return tree.const;
+  if ("path" in tree) return getPath(tree.path as string[]);
+  if ("length" in tree) return len(getPath(tree.length as string[]));
+  if ("optLength" in tree) {
+    const v = getPath(tree.optLength as string[]);
+    return v === null || v === undefined ? undefined : len(v);
+  }
+  if ("trimLength" in tree) {
+    const v = getPath(tree.trimLength as string[]);
+    return typeof v === "string" ? v.trim().length : THROW;
+  }
+  if ("keys" in tree) {
+    const v = getPath(tree.keys as string[]);
+    return v !== null && (typeof v === "object" || typeof v === "function")
+      ? Object.keys(v as object).length : THROW;
+  }
+  if ("byteLength" in tree) {
+    const bl = tree.byteLength as ByteLengthOf;
+    const v = getPath(bl.path);
+    const str = bl.of === "json"
+      ? JSON.stringify(v) ?? bl.fallback
+      : bl.of === "trim"
+        ? typeof v === "string" ? v.trim() : undefined
+        : v;
+    return typeof str === "string"
+      ? byteLengthOfValue(str, bl.encoding) : THROW;
+  }
+  if ("splitIndex" in tree) {
+    const [path, sep, n] = tree.splitIndex as [string[], string, number];
+    const v = getPath(path);
+    return typeof v === "string" ? v.split(sep)[n] : THROW;
+  }
+  if ("splitLength" in tree) {
+    const [path, sep] = tree.splitLength as [string[], string];
+    const v = getPath(path);
+    return typeof v === "string" ? v.split(sep).length : THROW;
+  }
+  if ("index" in tree) {
+    const [base, idx] = tree.index as [ArithTree, string | number];
+    const b = evalArithTree(base, root);
+    if (b === THROW) return THROW;
+    if (b === null || b === undefined) return THROW;
+    return (b as Record<string, unknown>)[idx as string];
+  }
+  if ("coalesce" in tree) {
+    const args = tree.args as ArithTree[];
+    let cur = evalArithTree(args[0]!, root);
+    for (const arg of args.slice(1)) {
+      const done = tree.coalesce === "??"
+        ? cur !== null && cur !== undefined : !!cur;
+      if (done) break;
+      cur = evalArithTree(arg, root);
+    }
+    return cur;
+  }
+  if ("unary" in tree) {
+    const a = evalArithTree(tree.arg as ArithTree, root);
+    if (a === THROW) return THROW;
+    return tree.unary === "-" ? -(a as number)
+      : tree.unary === "+" ? +(a as number) : ~(a as number);
+  }
+  if ("call" in tree) {
+    const args = (tree.args as ArithTree[])
+      .map((a) => evalArithTree(a, root));
+    if (args.includes(THROW)) return THROW;
+    if (tree.call === "Number") return Number(args[0]);
+    const fn = (Math as unknown as Record<string, unknown>)[
+      (tree.call as string).slice(5)];
+    return typeof fn === "function"
+      ? (fn as (...xs: unknown[]) => unknown)(...args) : THROW;
+  }
+  if ("op" in tree) {
+    const [l, r] = (tree.args as ArithTree[])
+      .map((a) => evalArithTree(a, root));
+    if (l === THROW || r === THROW) return THROW;
+    switch (tree.op) {
+      case "+": return (l as number) + (r as number);
+      case "-": return (l as number) - (r as number);
+      case "*": return (l as number) * (r as number);
+      case "/": return (l as number) / (r as number);
+      case "%": return (l as number) % (r as number);
+      case "**": return (l as number) ** (r as number);
+      case "&": return (l as number) & (r as number);
+      case "|": return (l as number) | (r as number);
+      case "^": return (l as number) ^ (r as number);
+      case "<<": return (l as number) << (r as number);
+      case ">>": return (l as number) >> (r as number);
+      case ">>>": return (l as number) >>> (r as number);
+    }
+  }
+  return THROW;
+}
+
+function compareValues(op: string, l: unknown, r: unknown): boolean {
+  switch (op) {
+    case "===": return l === r;
+    case "!==": return l !== r;
+    case "==": return l == r; // eslint-disable-line eqeqeq
+    case "!=": return l != r; // eslint-disable-line eqeqeq
+    case "<": return (l as number) < (r as number);
+    case "<=": return (l as number) <= (r as number);
+    case ">": return (l as number) > (r as number);
+    case ">=": return (l as number) >= (r as number);
+    default: return false;
+  }
 }
 
 /** Canonical validation semantics for emitted schemas, transforms
@@ -1831,6 +3034,32 @@ export function validateSchema(schema: JsonSchema, value: unknown,
     if (typeof v !== "string") { fail(`expected string before .${transform}()`); }
     else v = transform === "trim" ? v.trim()
       : transform === "toLowerCase" ? v.toLowerCase() : v.toUpperCase();
+  }
+  // exact extension keywords from refine conversion: byte-length
+  // bounds and cross-field arithmetic comparisons, evaluated with
+  // the predicate's own semantics
+  const byteLen = schema["x-slop-byte-length"] as
+    { of: string; encoding: string; fallback?: string;
+      op: string; bound: number } | undefined;
+  if (byteLen) {
+    const str = byteLen.of === "json"
+      ? JSON.stringify(v) ?? byteLen.fallback
+      : byteLen.of === "trim"
+        ? typeof v === "string" ? v.trim() : undefined
+        : v;
+    if (typeof str !== "string"
+        || !compareValues(byteLen.op,
+          byteLengthOfValue(str, byteLen.encoding), byteLen.bound))
+      fail(`byte length ${byteLen.op} ${byteLen.bound} violated`);
+  }
+  const compare = schema["x-slop-compare"] as
+    { op: string; left: ArithTree; right: ArithTree } | undefined;
+  if (compare) {
+    const l = evalArithTree(compare.left, v);
+    const r = evalArithTree(compare.right, v);
+    if (l === THROW || r === THROW
+        || !compareValues(compare.op, l, r))
+      fail(`cross-field comparison ${compare.op} violated`);
   }
   if (Array.isArray(schema.anyOf)) {
     let matched = false;
@@ -1856,6 +3085,12 @@ export function validateSchema(schema: JsonSchema, value: unknown,
   }
   if (Array.isArray(schema.enum) && !schema.enum.includes(v as never))
     fail(`not one of ${JSON.stringify(schema.enum)}`);
+  if (schema["x-slop-type"] === "bigint") {
+    if (schema["x-slop-coerce"] === true && typeof v !== "bigint") {
+      try { v = BigInt(v as never); }
+      catch { fail("cannot coerce to bigint"); }
+    } else if (typeof v !== "bigint") fail("expected bigint");
+  }
   const type = schema.type as string | undefined;
   if (type === "string" && typeof v !== "string") fail("expected string");
   if (type === "number" && typeof v !== "number") fail("expected number");

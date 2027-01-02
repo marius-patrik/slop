@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { execSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { convertSource } from "../../packages/kernel/src/convert/frontend/project";
-import { parseCss } from "../../packages/kernel/src/convert/frontend/lower";
+import { convertProject, convertSource } from "../../packages/kernel/src/convert/frontend/project";
+import { lowerModule, parseCss } from "../../packages/kernel/src/convert/frontend/lower";
+import { makeAssetCssReader } from "../../packages/kernel/src/convert/frontend/resolve";
+import { convertFunctions } from "../../packages/kernel/src/convert/aot/functions";
 import { emitComponent } from "../../packages/kernel/src/convert/aot-components/component";
 import { emitCrate, lossSummary } from "../../packages/kernel/src/convert/aot-components/emit";
 
@@ -337,6 +339,39 @@ fn main() {
   }, 320_000);
 });
 
+describe("wf2 forward capture cells (assign-target)", () => {
+  test("own-initializer and forward-declared captures assign cells", () => {
+    const out = emit(`
+      export function Gallery({ schedule }: any) {
+        let frame = schedule(() => {
+          frame = schedule(() => undefined);
+        });
+        const wake = () => {
+          if (resizePending) resizePending = false;
+        };
+        let resizePending = false;
+        const resize = () => { resizePending = true; wake(); };
+        return <div onClick={resize}>{String(frame)}</div>;
+      }`, "Gallery");
+    expect(out.losses.filter((l) =>
+      l.construct === "wf2/assign-target")).toEqual([]);
+    expect(out.code).toContain("Value::cell");
+  });
+});
+
+describe("wf2 JSX in parameter defaults (jsx-no-hook)", () => {
+  test("default element emits as __jsx element object, no loss", () => {
+    const out = emit(`
+      export function Toast({ render = <button className="x">ok</button>,
+          icon = <span>*</span> }: any) {
+        return <div>{render}{icon}</div>;
+      }`, "Toast");
+    expect(out.losses.filter((l) =>
+      l.construct === "wf2/jsx-no-hook")).toEqual([]);
+    expect(out.code).toContain("__rt_jsx");
+  });
+});
+
 describe("transitive capture through local fn in map closure", () => {
   test("setter referenced only via local fn is cloned into map closure", () => {
     const out = emit(`
@@ -627,4 +662,264 @@ fn main() {
     expect(run).toContain("@media (max-width: 900px)");
     expect(run).toContain('"display":"none"');
   }, 320_000);
+});
+
+describe("wf2 partitioned bins", () => {
+  test("cross-bin refs, rt crate, facade paths compile and render", async () => {
+    const app = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/wf2-partition-app-"));
+    mkdirSync(join(app, "src", "foo"), { recursive: true });
+    writeFileSync(join(app, "tsconfig.json"), "{}");
+    writeFileSync(join(app, "src", "Leaf.tsx"),
+      `export function Leaf() { return <span>leaf</span>; }`);
+    writeFileSync(join(app, "src", "Mid.tsx"), `
+      import { Leaf } from "./Leaf";
+      export function Mid() { return <div>mid<Leaf /></div>; }`);
+    writeFileSync(join(app, "src", "Top.tsx"), `
+      import { Mid } from "./Mid";
+      export function Top() { return <section>top<Mid /></section>; }`);
+    writeFileSync(join(app, "src", "Foo.tsx"),
+      `export function Foo() { return <span>foo</span>; }`);
+    writeFileSync(join(app, "src", "foo", "Bar.tsx"),
+      `export function Bar() { return <span>bar</span>; }`);
+    const bundle = await convertProject(app, { collect: true });
+    const out = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/wf2-partition-out-"));
+    const result = emitCrate(bundle.modules, bundle.components, {
+        outDir: out,
+        crateName: "wf2-partition-proof",
+        surfaceNodePath: join(import.meta.dir, "..", "..",
+          "packages/surfaces/crates/surface-node"),
+        maxModulesPerCrate: 1,
+        mainRs: `
+use wf2_partition_proof::components::src::top::Top;
+use wf2_partition_proof::components::src::foo::Foo;
+use wf2_partition_proof::components::src::foo::bar::Bar;
+use wf2_partition_proof::support::*;
+fn text(node: &Node, out: &mut String) {
+    if let Some(t) = &node.text { out.push_str(t); }
+    for c in &node.children { text(c, out); }
+}
+fn main() {
+    let mut s = String::new();
+    text(&__rt_materialize(Top::new(Value::obj(vec![])).render()), &mut s);
+    text(&Foo::new(Value::obj(vec![])).render(), &mut s);
+    text(&Bar::new(Value::obj(vec![])).render(), &mut s);
+    println!("tree={}", s);
+}
+`,
+      });
+    expect(result.rtCrate).toBe("wf2-rt");
+    expect(result.bins?.length).toBe(5);
+    const run = execSync(
+      `${process.env.HOME}/.cargo/bin/cargo run --offline`, {
+        cwd: out, encoding: "utf8", timeout: 300_000,
+        env: { ...process.env, CARGO_BUILD_JOBS: "2",
+          CARGO_TARGET_DIR: join(homedir(),
+            "workspace/tmp-work/wf2-partition-target") },
+      });
+    expect(run).toContain("tree=topmidleaffoobar");
+  }, 320_000);
+});
+
+describe("losses6 wf2: module cells, suspense fallback, asset css, host duplicate", () => {
+  const resolverFor = (map: Record<string, string>) =>
+    (source: string) => map[source]
+      ? { resolved: map[source], kind: "module" as const }
+      : { resolved: null, kind: "host" as const };
+
+  test("module let assign/update + suspense + i18next re-export compile and run", async () => {
+    const app = mkdtempSync(join(homedir(), "workspace/tmp-work/l6-app-"));
+    mkdirSync(join(app, "src"), { recursive: true });
+    writeFileSync(join(app, "tsconfig.json"), "{}");
+    const i18nSrc = `
+      import i18n from "i18next";
+      export default i18n;
+    `;
+    const counterSrc = `
+      import { Suspense, lazy } from "react";
+      import i18n from "./i18n";
+      let seq = 0;
+      let last: string | null = null;
+      const Pending = lazy(() => new Promise<any>(() => {}));
+      const Ready = lazy(() =>
+        Promise.resolve({ default: () => <span>ready</span> }));
+      export function Counter() {
+        seq++;
+        last = "n" + seq;
+        return <div onClick={() => { seq += 10; last = "clicked"; }}>
+          <span>{seq}:{last}:{typeof i18n.t}</span>
+          <Suspense fallback={<span>waiting</span>}><Pending /></Suspense>
+          <Suspense fallback={<span>waiting2</span>}><Ready /></Suspense>
+          <Suspense fallback={null}>{new Promise(() => {})}</Suspense>
+        </div>;
+      }
+      export function Reader() {
+        return <span>reader:{seq}:{last}</span>;
+      }
+    `;
+    writeFileSync(join(app, "src", "i18n.ts"), i18nSrc);
+    writeFileSync(join(app, "src", "counter.tsx"), counterSrc);
+    const wf1Out = mkdtempSync(join(homedir(), "workspace/tmp-work/l6-wf1-"));
+    await convertFunctions(app, wf1Out);
+    const resolve = resolverFor({ "./i18n": "src/i18n.ts" });
+    const i18nMod = lowerModule("src/i18n.ts", i18nSrc, resolve).module;
+    const counter = lowerModule("src/counter.tsx", counterSrc, resolve);
+    const out = mkdtempSync(join(homedir(), "workspace/tmp-work/l6-out-"));
+    const result = emitCrate([i18nMod, counter.module], counter.components, {
+      outDir: out,
+      crateName: "wf2-losses6-proof",
+      surfaceNodePath: join(import.meta.dir, "..", "..",
+        "packages/surfaces/crates/surface-node"),
+      wf1: { crateName: "converted-app", path: wf1Out },
+      mainRs: `
+use wf2_losses6_proof::components::src::counter::{Counter, Reader};
+use wf2_losses6_proof::support::*;
+fn text(node: &Node, out: &mut String) {
+    if let Some(t) = &node.text { out.push_str(t); }
+    for c in &node.children { text(c, out); }
+}
+fn shown(node: Node) -> String {
+    let mut s = String::new();
+    text(&__rt_materialize(node), &mut s);
+    s
+}
+fn main() {
+    let mut a = Counter::new(Value::obj(vec![]));
+    println!("a={}", shown(a.render()));
+    let mut b = Counter::new(Value::obj(vec![]));
+    println!("b={}", shown(b.render()));
+    let ids = a.handler_ids();
+    a.dispatch(ids[0], Value::Undefined);
+    let mut r = Reader::new(Value::obj(vec![]));
+    println!("r={}", shown(r.render()));
+}
+`,
+    });
+    const constructs = result.losses.map((l) => l.construct);
+    expect(constructs).not.toContain("wf2/assign-target");
+    expect(constructs).not.toContain("wf2/update-target");
+    expect(constructs).not.toContain("wf2/suspense-fallback");
+    expect(constructs).not.toContain("wf2/child-component-not-emitted");
+    // i18next.default is provided: import-then-export is not a loss.
+    expect(result.losses.filter((l) =>
+      l.construct === "wf2/host-binding")).toEqual([]);
+    const run = execSync(
+      `${process.env.HOME}/.cargo/bin/cargo run --offline`, {
+        cwd: out, encoding: "utf8", timeout: 300_000,
+        env: { ...process.env, CARGO_BUILD_JOBS: "2",
+          CARGO_TARGET_DIR: join(homedir(),
+            "workspace/tmp-work/wf2-losses6-target") },
+      });
+    // Module cell shared across instances/renders; pending lazy
+    // renders the fallback, ready lazy renders its component.
+    expect(run).toContain("a=1:n1:functionwaitingready");
+    expect(run).toContain("b=2:n2:functionwaitingready");
+    expect(run).not.toContain("waiting2");
+    expect(run).toContain("r=reader:12:clicked");
+  }, 320_000);
+
+  test("partial host import-then-export keeps its named loss", () => {
+    const trpcSrc = `
+      import { createTRPCClient } from "@trpc/client";
+      export { createTRPCClient };
+    `;
+    const panelSrc = `
+      import { createTRPCClient } from "./trpc";
+      export function Panel() {
+        const client = createTRPCClient;
+        return <div>{typeof client}</div>;
+      }
+    `;
+    const resolve = resolverFor({ "./trpc": "src/trpc.ts" });
+    const trpcMod = lowerModule("src/trpc.ts", trpcSrc, resolve).module;
+    const panel = lowerModule("src/panel.tsx", panelSrc, resolve);
+    const out = mkdtempSync(join(homedir(), "workspace/tmp-work/l6-host-"));
+    const result = emitCrate([trpcMod, panel.module], panel.components, {
+      outDir: out,
+      crateName: "wf2-losses6-host",
+      surfaceNodePath: join(import.meta.dir, "..", "..",
+        "packages/surfaces/crates/surface-node"),
+      wf1: { crateName: "converted-app", path: "/nonexistent-wf1" },
+    });
+    const host = result.losses.filter((l) =>
+      l.construct === "wf2/host-binding");
+    expect(host).toHaveLength(1);
+    expect(host[0]!.message).toContain("partially provided");
+    expect(host[0]!.message).toContain("@trpc/client.createTRPCClient");
+  });
+
+  test("module let assign without wf1 cell stays a named loss", () => {
+    const out = emit(`
+      let last: string | null = null;
+      export function Tip() {
+        last = "x";
+        return <div>{last}</div>;
+      }`, "Tip");
+    const loss = out.losses.find((l) =>
+      l.construct === "wf2/assign-target");
+    expect(loss?.message).toContain("'last'");
+  });
+
+  test("side-effect CSS: app-scanned and node_modules sheets are data", () => {
+    // App stylesheet already in the scan: no loss, no reader needed.
+    const app = lowerModule("src/a.tsx", `
+      import "./index.css";
+      export function A() { return <div className="app-box">a</div>; }
+    `, resolverFor({}), { cssFiles: ["src/index.css"] });
+    expect(app.module.losses.filter((l) =>
+      l.construct === "convert/asset-import")).toEqual([]);
+
+    // node_modules sheet: parsed into module data + class table.
+    const root = mkdtempSync(join(homedir(), "workspace/tmp-work/l6-css-"));
+    mkdirSync(join(root, "node_modules", "pkg"), { recursive: true });
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "node_modules", "pkg", "style.css"),
+      ".pkg-box { color: red; }\n.pkg-box > span { font-weight: bold; }\n");
+    const reader = makeAssetCssReader(root, {});
+    const mod = lowerModule("src/b.tsx", `
+      import "pkg/style.css";
+      export function B() { return <div className="pkg-box"><span>b</span></div>; }
+    `, resolverFor({}), { assetCss: reader });
+    expect(mod.module.losses.filter((l) =>
+      l.construct === "convert/asset-import")).toEqual([]);
+    expect(mod.module.cssClasses?.["pkg-box"]?.decls)
+      .toContainEqual({ property: "color", value: "red" });
+    expect(mod.module.cssSelectorRules?.map((r) => r.selector))
+      .toContain(".pkg-box > span");
+    const table = classTableRs([mod.module]);
+    expect(table.code).toContain('"pkg-box"');
+    expect(table.code).toContain(".pkg-box > span");
+
+    // Bound / unresolvable / non-CSS assets keep the named loss.
+    for (const src of [
+      `import styles from "./x.module.css"; export const y = styles;`,
+      `import "./missing.css"; export const y = 1;`,
+      `import "./logo.png"; export const y = 1;`,
+    ]) {
+      const r = lowerModule("src/c.ts", src, resolverFor({}),
+        { assetCss: reader, cssFiles: [] });
+      expect(r.module.losses.some((l) =>
+        l.construct === "convert/asset-import")).toBe(true);
+    }
+  });
+});
+
+describe("wf2 module file collisions", () => {
+  test("snake-colliding modules get unique files and paths", async () => {
+    const { moduleFilesFor } = await import(
+      "../../packages/kernel/src/convert/aot-components/emit");
+    const map = moduleFilesFor([
+      "src/GroupHeaderActions.tsx",
+      "src/group-header-actions.tsx",
+      "src/Panel.tsx",
+    ]);
+    expect(map.get("src/Panel.tsx")).toBe("src/panel.rs");
+    expect(new Set(map.values()).size).toBe(3);
+    expect([...map.values()].sort()).toEqual([
+      "src/group_header_actions.rs",
+      "src/group_header_actions_2.rs",
+      "src/panel.rs",
+    ]);
+  });
 });

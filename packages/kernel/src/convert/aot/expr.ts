@@ -35,6 +35,17 @@ export type EmitHooks = {
   /** Dynamic import() with a literal specifier -> Rust promise
    *  expression, or null to keep the named host-obligation loss. */
   dynamicImport?: (specifier: string, ctx: EmitCtx) => string | null;
+  /** Assign to a name that is not a local (module-level `let` cell
+   *  shared across renders, resolved by the component layer to the
+   *  wf1 mutex static). `apply(cur)` builds the new value from the
+   *  current-value Rust expression (compound ops); the returned
+   *  expression evaluates to the assigned value. Null keeps the
+   *  named wf2/assign-target loss. */
+  assignName?: (name: string, apply: (cur: string) => string,
+    ctx: EmitCtx) => string | null;
+  /** ++/-- on a non-local name (same module cell as assignName). */
+  updateName?: (name: string, delta: string, prefix: boolean,
+    ctx: EmitCtx) => string | null;
 };
 
 export class EmitCtx {
@@ -324,9 +335,27 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
   const lines: string[] = [];
   const tmp = `__d${Math.abs(hash(valueExpr + JSON.stringify(p))) % 100000}`;
   lines.push(`let ${tmp} = ${valueExpr};`);
+  const bindRest = (name: string, restVal: string) => {
+    if (!declare && !ctx.env.has(name) && ctx.hooks.assignName) {
+      const code = ctx.hooks.assignName(name, () => restVal, ctx);
+      if (code) { lines.push(`let _ = ${code};`); return; }
+    }
+    ctx.env.add(name);
+    lines.push(declare
+      ? `let mut ${rustIdent(name)} = ${ctx.cells.has(name) ? `Value::cell(${restVal})` : restVal};`
+      : ctx.cells.has(name)
+        ? `${rustIdent(name)}.set_member("__cell", ${restVal});`
+        : `${rustIdent(name)} = ${restVal};`);
+  };
   const bind = (pat: Pattern, src: string) => {
     switch (pat.k) {
       case "name": {
+        // Destructuring assignment to a non-local (module `let` cell):
+        // `({ last } = next)` writes the shared cell, not a fresh local.
+        if (!declare && !ctx.env.has(pat.name) && ctx.hooks.assignName) {
+          const code = ctx.hooks.assignName(pat.name, () => src, ctx);
+          if (code) { lines.push(`let _ = ${code};`); break; }
+        }
         ctx.env.add(pat.name);
         const cell = ctx.cells.has(pat.name);
         lines.push(declare
@@ -349,16 +378,11 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
           }
         }
         if (pat.rest) {
-          ctx.env.add(pat.rest);
           const restVal = `{ let __src = ${src}.clone(); ` +
             `let __excl: Vec<String> = vec![${excluded.join(", ")}]; ` +
             `Value::obj(__src.keys().iter().filter(|__k| !__excl.contains(__k))` +
             `.map(|__k| (__k.as_str(), __src.member(__k))).collect::<Vec<_>>()) }`;
-          lines.push(declare
-            ? `let mut ${rustIdent(pat.rest)} = ${ctx.cells.has(pat.rest) ? `Value::cell(${restVal})` : restVal};`
-            : ctx.cells.has(pat.rest)
-              ? `${rustIdent(pat.rest)}.set_member("__cell", ${restVal});`
-              : `${rustIdent(pat.rest)} = ${restVal};`);
+          bindRest(pat.rest, restVal);
         }
         break;
       }
@@ -369,16 +393,9 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
             `__rt_method(&${src}, "slice", &[Value::Num(${i}.0)])`);
           else bind(item, `${src}.index(&Value::Num(${i}.0))`);
         });
-        if (pat.rest) {
-          ctx.env.add(pat.rest);
-          const restVal =
-            `__rt_method(&${src}, "slice", &[Value::Num(${pat.items.length}.0)])`;
-          lines.push(declare
-            ? `let mut ${rustIdent(pat.rest)} = ${ctx.cells.has(pat.rest) ? `Value::cell(${restVal})` : restVal};`
-            : ctx.cells.has(pat.rest)
-              ? `${rustIdent(pat.rest)}.set_member("__cell", ${restVal});`
-              : `${rustIdent(pat.rest)} = ${restVal};`);
-        }
+        if (pat.rest)
+          bindRest(pat.rest,
+            `__rt_method(&${src}, "slice", &[Value::Num(${pat.items.length}.0)])`);
         break;
       case "default":
         bind(pat.pattern,
@@ -422,8 +439,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       return `Value::s(${rustStr(String(e.value))})`;
     case "undef": return "Value::Undefined";
     case "bigint":
-      ctx.loss("T1", "wf2/bigint", "bigint lowered to f64 number");
-      return `Value::Num(${e.value}.0)`;
+      return `__rt_bigint(${rustStr(e.value)})`;
     case "regex": {
       const bad = regexUntranslatable(e.pattern, e.flags);
       if (bad) ctx.loss("T1", "wf2/regex",
@@ -486,8 +502,10 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         case "/": return `__rt_div(&${l}, &${r})`;
         case "%": return `__rt_mod(&${l}, &${r})`;
         case "**": return `__rt_pow(&${l}, &${r})`;
-        case "===": case "==": return `__rt_eq(&${l}, &${r})`;
-        case "!==": case "!=": return `Value::Bool(!__rt_eq(&${l}, &${r}).truthy())`;
+        case "===": return `__rt_strict_eq(&${l}, &${r})`;
+        case "==": return `__rt_loose_eq(&${l}, &${r})`;
+        case "!==": return `Value::Bool(!__rt_strict_eq(&${l}, &${r}).truthy())`;
+        case "!=": return `Value::Bool(!__rt_loose_eq(&${l}, &${r}).truthy())`;
         case "<": return `__rt_lt(&${l}, &${r})`;
         case "<=": return `__rt_le(&${l}, &${r})`;
         case ">": return `__rt_gt(&${l}, &${r})`;
@@ -496,15 +514,15 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         case "||": return `{ let __l = ${l}; if __l.truthy() { __l } else { ${r} } }`;
         case "??": return `{ let __l = ${l}; if __l.is_nullish() { ${r} } else { __l } }`;
         case "instanceof":
-          return e.right.k === "name"
-            ? `__rt_instanceof(&${l}, ${rustStr(e.right.name)})`
-            : "Value::Bool(false)";
+          return `__rt_instanceof_value(&${l}, &${r})`;
         case "in":
           return `Value::Bool(!${r}.member(&${l}.to_js_string()).is_nullish())`;
-        case "&": case "|": case "^": case "<<": case ">>": case ">>>": {
-          const op = e.op === ">>>" ? ">>" : e.op;
-          return `Value::Num((((${l}).to_num() as i64) ${op} ((${r}).to_num() as i64)) as f64)`;
-        }
+        case "&": return `__rt_bit_and(&${l}, &${r})`;
+        case "|": return `__rt_bit_or(&${l}, &${r})`;
+        case "^": return `__rt_bit_xor(&${l}, &${r})`;
+        case "<<": return `__rt_shl(&${l}, &${r})`;
+        case ">>": return `__rt_shr(&${l}, &${r})`;
+        case ">>>": return `__rt_ushr(&${l}, &${r})`;
         default:
           ctx.loss("T2", "wf2/binary-op", `operator ${e.op} not emitted`);
           return "Value::Undefined";
@@ -514,9 +532,9 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const x = emitExpr(e.expr, ctx);
       switch (e.op) {
         case "!": return `Value::Bool(!${x}.truthy())`;
-        case "-": return `Value::Num(-${x}.to_num())`;
-        case "+": return `Value::Num(${x}.to_num())`;
-        case "~": return `Value::Num((!(${x}.to_num() as i64)) as f64)`;
+        case "-": return `__rt_neg(&${x})`;
+        case "+": return `__rt_unary_plus(&${x})`;
+        case "~": return `__rt_bit_not(&${x})`;
         case "typeof": return `__rt_typeof(&${x})`;
         case "void": return `{ let _ = ${x}; Value::Undefined }`;
         case "delete":
@@ -532,21 +550,22 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     }
     case "update": {
       const delta = e.op === "++" ? "1.0" : "-1.0";
+      const step = e.op === "++" ? "__rt_inc" : "__rt_dec";
       if (e.target.k === "name" && ctx.env.has(e.target.name)) {
         const id = rustIdent(e.target.name);
         if (ctx.cells.has(e.target.name)) {
           return e.prefix
-            ? `{ let __n = Value::Num(${id}.member("__cell").to_num() + ${delta}); ${id}.set_member("__cell", __n.clone()); __n }`
-            : `{ let __o = ${id}.member("__cell"); ${id}.set_member("__cell", Value::Num(__o.to_num() + ${delta})); __o }`;
+            ? `{ let __n = ${step}(&${id}.member("__cell")); ${id}.set_member("__cell", __n.clone()); __n }`
+            : `{ let __o = ${id}.member("__cell"); ${id}.set_member("__cell", ${step}(&__o)); __o }`;
         }
         return e.prefix
-          ? `{ ${id} = Value::Num(${id}.to_num() + ${delta}); ${id}.clone() }`
-          : `{ let __o = ${id}.clone(); ${id} = Value::Num(${id}.to_num() + ${delta}); __o }`;
+          ? `{ ${id} = ${step}(&${id}); ${id}.clone() }`
+          : `{ let __o = ${id}.clone(); ${id} = ${step}(&${id}); __o }`;
       }
       if (e.target.k === "member") {
         const obj = emitExpr(e.target.object, ctx);
         return `{ let __o = (${obj}).clone(); let __old = __o.member(${rustStr(e.target.name)}); ` +
-          `let __new = Value::Num(__old.to_num() + ${delta}); ` +
+          `let __new = ${step}(&__old); ` +
           `__o.set_member(${rustStr(e.target.name)}, __new.clone()); ` +
           `${e.prefix ? "__new" : "__old"} }`;
       }
@@ -555,14 +574,23 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         const idx = emitExpr(e.target.index, ctx);
         return `{ let __o = (${obj}).clone(); let __i = ${idx}; ` +
           `let __old = __o.index(&__i); ` +
-          `let __new = Value::Num(__old.to_num() + ${delta}); ` +
+          `let __new = ${step}(&__old); ` +
           `__o.set_index(&__i, __new.clone()); ${e.prefix ? "__new" : "__old"} }`;
       }
-      ctx.loss("T1", "wf2/update-target", "++/-- on non-local target approximated");
+      if (e.target.k === "name" && ctx.hooks.updateName) {
+        const code = ctx.hooks.updateName(e.target.name, delta,
+          e.prefix, ctx);
+        if (code) return code;
+      }
+      ctx.loss("T1", "wf2/update-target",
+        `++/-- on '${e.target.k === "name" ? e.target.name : e.target.k}' ` +
+        `not emitted (not a local or module cell)`);
       return emitExpr(e.target, ctx);
     }
     case "assign": {
-      const val = emitExpr(e.value, ctx);
+      // Compound ops emit the RHS once, inside apply's binary;
+      // emitting it here too duplicated its losses.
+      const val = e.op === "=" ? emitExpr(e.value, ctx) : "";
       const apply = (cur: string) => e.op === "=" ? val
         : emitExpr({ k: "binary", op: e.op.slice(0, -1),
             left: { k: "name", name: "\0cur" }, right: e.value },
@@ -574,14 +602,32 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
           return `{ let __v = ${apply(`${id}.member("__cell")`)}; ${id}.set_member("__cell", __v.clone()); __v }`;
         return `{ ${id} = ${apply(`${id}.clone()`)}; ${id}.clone() }`;
       }
-      if ("k" in e.target && e.target.k === "member")
-        return `${emitExpr(e.target.object, ctx)}.set_member(${rustStr(e.target.name)}, ${val})`;
-      if ("k" in e.target && e.target.k === "index")
-        return `${emitExpr(e.target.object, ctx)}.set_index(&${emitExpr(e.target.index, ctx)}, ${val})`;
+      if ("k" in e.target && e.target.k === "member") {
+        if (e.op === "=")
+          return `${emitExpr(e.target.object, ctx)}.set_member(${rustStr(e.target.name)}, ${val})`;
+        // Compound: read-modify-write on one object evaluation.
+        return `{ let __o = ${emitExpr(e.target.object, ctx)}; ` +
+          `let __v = ${apply(`__o.member(${rustStr(e.target.name)})`)}; ` +
+          `__o.set_member(${rustStr(e.target.name)}, __v.clone()); __v }`;
+      }
+      if ("k" in e.target && e.target.k === "index") {
+        if (e.op === "=")
+          return `${emitExpr(e.target.object, ctx)}.set_index(&${emitExpr(e.target.index, ctx)}, ${val})`;
+        return `{ let __o = ${emitExpr(e.target.object, ctx)}; ` +
+          `let __i = ${emitExpr(e.target.index, ctx)}; ` +
+          `let __v = ${apply(`__o.index(&__i)`)}; ` +
+          `__o.set_index(&__i, __v.clone()); __v }`;
+      }
       if ("k" in e.target && (e.target.k === "object" || e.target.k === "array"))
         return `{ let __v = ${val}; ${emitPatternBind(e.target as Pattern, "__v.clone()", ctx, false)} __v }`;
-      ctx.loss("T2", "wf2/assign-target", "assignment target not emitted");
-      return val;
+      if ("k" in e.target && e.target.k === "name" && ctx.hooks.assignName) {
+        const code = ctx.hooks.assignName(e.target.name, apply, ctx);
+        if (code) return code;
+      }
+      ctx.loss("T2", "wf2/assign-target",
+        `assignment to '${"k" in e.target && e.target.k === "name" ? e.target.name : "target"}' ` +
+        `not emitted (not a local or module cell)`);
+      return e.op === "=" ? val : emitExpr(e.value, ctx);
     }
     case "cond":
       return `if ${emitExpr(e.cond, ctx)}.truthy() { ${emitExpr(e.then, ctx)} } ` +
@@ -746,8 +792,34 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       return `host(${rustStr("class:" + (e.name ?? "anonymous"))})`;
     case "jsx": {
       if (ctx.hooks.jsx) return ctx.hooks.jsx(e, ctx);
-      ctx.loss("T2", "wf2/jsx-no-hook", "JSX without component layer");
-      return "Value::Undefined";
+      // No component-layer hook (e.g. JSX in a parameter default):
+      // emit the React element object itself, as AOT emitJsx does.
+      // jsx_to_node materializes __jsx elements when rendered, so a
+      // default render/icon element reaches the host component as a
+      // real element instead of Undefined.
+      const tag = typeof e.tag === "string"
+        ? (/^[A-Z]/.test(e.tag)
+          ? emitExpr({ k: "name", name: e.tag } as Expr, ctx)
+          : `Value::s(${rustStr(e.tag)})`)
+        : emitExpr(e.tag, ctx);
+      const attrParts: string[] = [];
+      for (const a of e.attrs) {
+        if ("spread" in a) {
+          attrParts.push(`{ let __src = ${emitExpr(a.spread, ctx)}; for __k in __src.keys() { __attrs.push((__k.clone(), __src.member(&__k))); } }`);
+        } else {
+          const v = a.value === true ? "Value::Bool(true)"
+            : emitExpr(a.value, ctx);
+          attrParts.push(`__attrs.push((${rustStr(a.name)}.to_string(), ${v}));`);
+        }
+      }
+      if (e.style && (e.style.decls.length || e.style.variantDecls.length)) {
+        const decls = [...e.style.decls.map((d) => [d.property, d.value] as const),
+          ...e.style.variantDecls.map((d) => [`${d.variant}:${d.property}`, d.value] as const)];
+        attrParts.push(`__attrs.push(("__style".to_string(), Value::object(vec![${decls.map(([k, v]) =>
+          `(${rustStr(k)}.to_string(), Value::s(${rustStr(v)}))`).join(", ")}])));`);
+      }
+      const children = e.children.map((c) => emitExpr(c, ctx)).join(", ");
+      return `__rt_jsx(${tag}, { let mut __attrs: Vec<(String, Value)> = Vec::new(); ${attrParts.join(" ")} Value::object(__attrs) }, Value::arr(vec![${children}]))`;
     }
     case "jsxText": return `Value::s(${rustStr(e.text)})`;
     case "await":
@@ -787,8 +859,71 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
   }
 }
 
+/** Names referenced from inside a nested function in this node. */
+function nestedFnRefs(node: unknown, out = new Set<string>()): Set<string> {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    node.forEach((n) => nestedFnRefs(n, out));
+    return out;
+  }
+  const n = node as Record<string, unknown>;
+  if (n.k === "fn") {
+    freeNames(n.body, new Set(), out);
+    freeNames(n.exprBody, new Set(), out);
+    return out;
+  }
+  for (const v of Object.values(n)) nestedFnRefs(v, out);
+  return out;
+}
+
 export function emitStmts(stmts: Stmt[], ctx: EmitCtx): string {
-  return stmts.map((s) => emitStmt(s, ctx)).filter(Boolean).join("\n");
+  // Forward capture: a direct declaration referenced from a closure
+  // in an earlier statement (or in its own initializer, e.g.
+  // `let frame = requestAnimationFrame(() => { frame = ... })`)
+  // must exist as a shared cell before that closure is created, or
+  // the closure cannot capture/assign it (wf2/assign-target).
+  // Prebind those names as cells at the list top; the declaration
+  // statement then assigns the cell (predeclared path).
+  const prebind: string[] = [];
+  const declaredAt = new Map<string, number>();
+  stmts.forEach((s, i) => {
+    if (s.k === "var") {
+      for (const d of s.decls)
+        for (const n of patternNames(d.pattern))
+          if (!declaredAt.has(n)) declaredAt.set(n, i);
+    } else if (s.k === "fnDecl" || s.k === "classDecl") {
+      if (!declaredAt.has(s.name)) declaredAt.set(s.name, i);
+    }
+  });
+  for (const [name, at] of declaredAt) {
+    if (ctx.env.has(name) || ctx.predeclared.has(name)) continue;
+    let forward = false;
+    for (let i = 0; i < at && !forward; i++)
+      forward = nestedFnRefs(stmts[i]).has(name);
+    if (!forward) {
+      const s = stmts[at]!;
+      if (s.k === "var")
+        forward = s.decls.some((d) =>
+          patternNames(d.pattern).has(name) && d.init
+          && nestedFnRefs(d.init).has(name));
+    }
+    if (!forward) continue;
+    // Prebind every name of the declaring statement: the var
+    // predeclared path requires all pattern names predeclared.
+    const s = stmts[at]!;
+    const names = s.k === "var"
+      ? [...new Set(s.decls.flatMap((d) => [...patternNames(d.pattern)]))]
+      : [name];
+    for (const n of names) {
+      if (ctx.env.has(n) || ctx.predeclared.has(n)) continue;
+      ctx.env.add(n);
+      ctx.cells.add(n);
+      ctx.predeclared.add(n);
+      prebind.push(`let mut ${rustIdent(n)} = Value::cell(Value::Undefined);`);
+    }
+  }
+  const body = stmts.map((s) => emitStmt(s, ctx)).filter(Boolean).join("\n");
+  return [...prebind, body].filter(Boolean).join("\n");
 }
 
 export function emitStmt(s: Stmt, ctx: EmitCtx): string {
@@ -944,6 +1079,15 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       } else if (left && typeof left === "object" && "k" in left) {
         bind = emitPatternBind(left as Pattern, "__item.clone()", inner, false);
       } else bind = "";
+      if (s.k === "forOf" && (s as { await?: boolean }).await) {
+        // Async iterator protocol, same rt helpers as AOT emission.
+        return `{ let __it = __rt_async_iterator(&${emitExpr(s.right, ctx)}); ` +
+          `let mut __guard = __rt_iterator_cleanup(&__it); ` +
+          `'${loopLabel}: loop { let __res = __rt_await(__rt_iterator_next(&__it)); ` +
+          `if __rt_iterator_done(&__res) { __guard.disarm(); break; } ` +
+          `let __item = __rt_iterator_value(&__res); ${bind} ` +
+          `${emitStmts(s.body, inner)} } }`;
+      }
       const iter = s.k === "forOf"
         ? `__rt_method(&${emitExpr(s.right, ctx)}, "slice", &[])`
         : `host("Object").call(&[Value::s("keys"), ${emitExpr(s.right, ctx)}])`;

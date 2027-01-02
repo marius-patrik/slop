@@ -509,4 +509,47 @@ describe("dynamic import", () => {
     expect(fe.length).toBe(1);
     expect(fe[0]!.message).toContain("non-literal");
   });
+
+  test("conditional specifier branches resolve as literal imports", async () => {
+    const { lowerModule } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const { moduleInfoOf } = await import(
+      "../../packages/kernel/src/convert/aot/module-info");
+    const resolve = (source: string) => source.startsWith(".")
+      ? { resolved: "lazy.ts", kind: "module" as const }
+      : { resolved: null, kind: "host" as const };
+    const m = lowerModule("app.ts", `
+      export async function load(flag: boolean) {
+        const a = await import(flag ? "./lazy" : "./other");
+        const b = await import("./lazy" || "./other");
+        return [a, b];
+      }`, resolve);
+    expect(moduleInfoOf(m.module).dynamicImports)
+      .toEqual(["./lazy", "./other"]);
+    expect(m.module.losses.filter((l) =>
+      l.construct === "convert/dynamic-import")).toEqual([]);
+    expect(JSON.stringify(m.module)).toContain('"k":"cond"');
+  });
+});
+
+describe("dynamic data import", () => {
+  test("yaml only reached via import() emits as data module", async () => {
+    const app = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/l6-dyndata-app-"));
+    mkdirSync(join(app, "src"), { recursive: true });
+    writeFileSync(join(app, "tsconfig.json"), "{}");
+    writeFileSync(join(app, "src", "profile.yaml"), "name: test\n");
+    writeFileSync(join(app, "src", "load.ts"), `
+      export async function load() {
+        const m = await import("./profile.yaml");
+        return m.default;
+      }`);
+    const out = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/l6-dyndata-out-"));
+    const r = await convertFunctions(app, out, {});
+    expect(r.losses.filter((l) =>
+      l.construct === "aot/dynamic-import")).toEqual([]);
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(join(out, "src", "profile.rs"))).toBe(true);
+  });
 });

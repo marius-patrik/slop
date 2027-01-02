@@ -45,6 +45,14 @@ class Ctx {
   cssClasses: CssClassTable = {};
   localCssClasses: CssClassTable = {};
   cssVars: Record<string, string> = {};
+  /** app CSS files already scanned into the class/selector tables
+   *  (scanAppCss): a side-effect import of one is provided as data */
+  cssFiles = new Set<string>();
+  /** resolvable side-effect stylesheet reader (app/node_modules) */
+  assetCss: ((source: string, fromFile: string) =>
+    { path: string; text: string } | null) | null = null;
+  /** selector rules from imported stylesheets not in the app scan */
+  importedSelectorRules: CssSelectorRule[] = [];
   cssClass(name: string) {
     return this.localCssClasses[name] ?? this.cssClasses[name];
   }
@@ -53,6 +61,21 @@ class Ctx {
   cvaDefs = new Map<string, CvaDef>();
   /** module-unique const string bindings (className building blocks) */
   constStrings = new Map<string, string>();
+  /** module-unique const class-expression bindings whose init is not a
+   *  static string (cn(...) with conditional arms, ternaries): the
+   *  init AST inlines into styleOf so its static arms become decls and
+   *  its conditional arms conditionalDecls, instead of the whole
+   *  className going opaque behind the identifier (a local
+   *  `const barClass = cn("relative flex ...", variant === "header"
+   *  && "...")` used as className={barClass} lost display:flex on
+   *  every path that only carries static decls, stacking the bar's
+   *  children vertically). Scope range = enclosing function (or the
+   *  module), so inlining never crosses into a scope where the
+   *  init's free names mean something else. */
+  constClassExprs = new Map<string, {
+    init: AstNode; declStart: number; scopeStart: number; scopeEnd: number;
+  }>();
+  constClassExprStack = new Set<string>();
   private seen = new Set<string>();
   private lineStarts: number[] = [0];
   constructor(public file: string, public source: string) {
@@ -269,6 +292,20 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
     if (v.type === "Identifier" && (v.name === "undefined")) return true;
     if (v.type === "Identifier" && ctx.constStrings.has(v.name)) {
       put(ctx.constStrings.get(v.name)!); return true;
+    }
+    if (v.type === "Identifier" && ctx.constClassExprs.has(v.name)
+        && !ctx.constClassExprStack.has(v.name)) {
+      const entry = ctx.constClassExprs.get(v.name)!;
+      // Only inline at a use site inside the declaring scope, after
+      // the declaration: the init's free names (variant, multiline)
+      // resolve there exactly as they did at the const.
+      if (node.start > entry.declStart
+          && node.start >= entry.scopeStart && node.start <= entry.scopeEnd) {
+        ctx.constClassExprStack.add(v.name);
+        const ok = addClassExpr(entry.init, when);
+        ctx.constClassExprStack.delete(v.name);
+        return ok;
+      }
     }
     if (v.type === "TemplateLiteral") {
       // Static quasis resolve now; interpolations recurse (ternaries,
@@ -646,6 +683,62 @@ function expr(ctx: Ctx, node: AstNode): Expr {
       // loss remains only where no stage can resolve it: a truly
       // dynamic specifier, an unresolved specifier, or a host package
       // that is partial/missing in the canonical registry.
+      // Conditional specifier with statically-known branches:
+      // import(cond ? "./a" : "./b") lowers to a conditional of two
+      // literal imports, each classified/resolved on its own. The
+      // test evaluates once, exactly as JS evaluates the specifier.
+      const lowerImport = (src: AstNode): Expr | null => {
+        const inner = src?.type === "TSAsExpression"
+          || src?.type === "ParenthesizedExpression"
+          ? src.expression : src;
+        if (inner?.type === "ConditionalExpression") {
+          const then = lowerImport(inner.consequent);
+          const els = then && lowerImport(inner.alternate);
+          if (then && els)
+            return { k: "cond", cond: expr(ctx, inner.test),
+              then, else: els };
+          return null;
+        }
+        if (inner?.type === "LogicalExpression") {
+          // Static left operand decides ||/&&/?? exactly.
+          const left = staticString(ctx, inner.left);
+          if (left !== null) {
+            const pickLeft = inner.operator === "??"
+              || (inner.operator === "||" && left !== "")
+              || (inner.operator === "&&" && left === "");
+            return pickLeft ? lowerImport(inner.left)
+              : lowerImport(inner.right);
+          }
+          return null;
+        }
+        const branchSpec = staticString(ctx, inner);
+        if (branchSpec === null) return null;
+        return classifyImport(branchSpec);
+      };
+      const classifyImport = (spec: string): Expr => {
+        const r = ASSET_RE.test(spec)
+          ? { resolved: null, kind: "asset" as const }
+          : ctx.resolveImport(spec, ctx.file);
+        if (r.kind === "host") {
+          const pkg = HOST_BINDINGS[spec];
+          if (!pkg)
+            ctx.loss("T1", "convert/dynamic-import", node,
+              `dynamic import('${spec}') has no provided host namespace; ` +
+              `host binding`, true);
+          else if (pkg.tier === "partial"
+              && !(pkg.partialSymbols && pkg.partialSymbols.length === 0))
+            ctx.loss("T1", "convert/dynamic-import", node,
+              `dynamic import('${spec}') resolves to a partial host ` +
+              `namespace: ${pkg.remainder}`, true);
+        } else if (r.kind === "unresolved") {
+          ctx.loss("T1", "convert/dynamic-import", node,
+            `dynamic import('${spec}') cannot resolve to a converted ` +
+            `module; host binding`, true);
+        }
+        return { k: "import", source: { k: "lit", value: spec } };
+      };
+      const lowered = lowerImport(node.source);
+      if (lowered) return lowered;
       const spec = staticString(ctx, node.source);
       if (spec === null) {
         ctx.loss("T1", "convert/dynamic-import", node,
@@ -778,10 +871,11 @@ function stmt(ctx: Ctx, node: AstNode): Stmt[] {
           name: m.id.name ?? String(m.id.value),
           value: m.initializer ? expr(ctx, m.initializer) : undefined })) }];
     case "TSModuleDeclaration": {
+      // Faithful lowering: the namespace statement carries its body;
+      // each emitter builds the addressable object or names its own
+      // limitation (aot/namespace, wf2/namespace).
       if (!node.body) return [];
       const inner = node.body.type === "TSModuleBlock" ? node.body.body : [node.body];
-      ctx.loss("T1", "convert/namespace", node,
-        "namespace lowered as nested body; runtime merges into object binding", true);
       return [{ k: "namespace", name: node.id.name ?? String(node.id.value),
         body: stmts(ctx, inner) }];
     }
@@ -840,16 +934,23 @@ function exportStmt(ctx: Ctx, node: AstNode): Stmt[] {
   }
   if (node.type === "ExportAllDeclaration")
     return [{ k: "export", from: node.source.value,
-      names: [{ local: "*", exported: node.exported?.name ?? "*" }] }];
+      names: [{ local: "*", exported: node.exported?.name ?? "*",
+        typeOnly: node.exportKind === "type" || undefined }] }];
   const out: Stmt[] = [];
   if (node.declaration) out.push(...stmt(ctx, node.declaration));
   const names = (node.specifiers ?? []).map((s: any) => ({
     local: s.local?.name ?? String(s.local?.value),
-    exported: s.exported?.name ?? String(s.exported?.value) }));
+    exported: s.exported?.name ?? String(s.exported?.value),
+    typeOnly: s.exportKind === "type" || node.exportKind === "type"
+      || undefined }));
   if (node.declaration?.id?.name
       && !(node.declaration.type === "TSDeclareFunction"
         && !node.declaration.declare))
-    names.push({ local: node.declaration.id.name, exported: node.declaration.id.name });
+    names.push({ local: node.declaration.id.name,
+      exported: node.declaration.id.name,
+      typeOnly: node.declaration.type === "TSInterfaceDeclaration"
+        || node.declaration.type === "TSTypeAliasDeclaration"
+        || node.exportKind === "type" || undefined });
   if (node.declaration?.type === "VariableDeclaration")
     for (const d of node.declaration.declarations) {
       if (d.id.type === "Identifier") names.push({ local: d.id.name, exported: d.id.name });
@@ -1147,7 +1248,12 @@ export function parseCss(text: string):
 export function lowerModule(id: string, source: string,
                             resolve: ImportResolver,
                             opts: { cssClasses?: CssClassTable;
-                              cssVars?: Record<string, string> } = {}): LoweredModule {
+                              cssVars?: Record<string, string>;
+                              cssFiles?: string[];
+                              assetCss?: (source: string,
+                                fromFile: string) =>
+                                { path: string; text: string } | null;
+                            } = {}): LoweredModule {
   // JSON imports are data modules (bundler semantics: default export
   // is the parsed value, top-level keys are named exports), not
   // host assets — stubbing package.json rendered "[function]".
@@ -1216,6 +1322,8 @@ export function lowerModule(id: string, source: string,
   const ctx = new Ctx(id, source);
   ctx.resolveImport = resolve;
   ctx.cssClasses = opts.cssClasses ?? {};
+  ctx.cssFiles = new Set(opts.cssFiles ?? []);
+  ctx.assetCss = opts.assetCss ?? null;
   ctx.cssVars = {}; // local only; app vars reach emission separately
   // Component-local CSS in style strings: .cls { --x: v; prop: v } and
   // bare custom-property definitions anywhere in the source.
@@ -1316,6 +1424,96 @@ export function lowerModule(id: string, source: string,
       if (!changed) break;
     }
   }
+  // Const class-expression bindings (see Ctx.constClassExprs): a
+  // module-unique const whose init is class-shaped data — literal,
+  // template, concat, &&/||/??, ternary, array/object arms, another
+  // such const, or a cn/clsx/twMerge call over those. Arbitrary calls
+  // are not inlined (side effects / opaque values stay opaque).
+  // A name bound anywhere else (import, parameter, let/var, function,
+  // destructuring, catch) is excluded: shadowing would make the
+  // identifier at a use site a different binding.
+  {
+    const boundElsewhere: { name: string; start: number; end: number }[] = [];
+    const patternNames = (p: any, out: Set<string>): void => {
+      if (!p || typeof p !== "object") return;
+      if (p.type === "Identifier") { out.add(p.name); return; }
+      for (const v of Object.values(p)) {
+        if (Array.isArray(v)) v.forEach((x) => patternNames(x, out));
+        else if (v && typeof v === "object" && (v as any).type)
+          patternNames(v, out);
+      }
+    };
+    const bindNames = (p: any, scope: { start: number; end: number }) => {
+      const names = new Set<string>();
+      patternNames(p, names);
+      for (const name of names)
+        boundElsewhere.push({ name, start: scope.start, end: scope.end });
+    };
+    const candidates: {
+      name: string; init: any; declStart: number;
+      scopeStart: number; scopeEnd: number;
+    }[] = [];
+    const classShaped = (n: any): boolean => {
+      if (!n || typeof n !== "object") return false;
+      switch (n.type) {
+        case "Literal": return typeof n.value === "string" || n.value == null;
+        case "TemplateLiteral": return true;
+        case "Identifier": return true;
+        case "BinaryExpression": return n.operator === "+";
+        case "LogicalExpression": return true;
+        case "ConditionalExpression": return true;
+        case "ArrayExpression": case "ObjectExpression": return true;
+        case "CallExpression":
+          return n.callee.type === "Identifier"
+            && ["cn", "clsx", "twMerge", "classNames", "cx"]
+              .includes(n.callee.name);
+        default: return false;
+      }
+    };
+    const walk = (n: any, scope: { start: number; end: number }): void => {
+      if (!n || typeof n !== "object") return;
+      if (Array.isArray(n)) { n.forEach((x) => walk(x, scope)); return; }
+      const isFn = ["FunctionDeclaration", "FunctionExpression",
+        "ArrowFunctionExpression"].includes(n.type);
+      if (isFn) {
+        scope = { start: n.start ?? scope.start, end: n.end ?? scope.end };
+        if (n.id?.type === "Identifier") bindNames(n.id, scope);
+        for (const p of n.params ?? []) bindNames(p, scope);
+      }
+      if (n.type === "ImportDeclaration")
+        for (const s of n.specifiers ?? [])
+          if (s.local) bindNames(s.local, scope);
+      if (n.type === "ClassDeclaration" && n.id)
+        bindNames(n.id, scope);
+      if (n.type === "CatchClause" && n.param)
+        bindNames(n.param, scope);
+      if (n.type === "VariableDeclaration") {
+        for (const d of n.declarations ?? []) {
+          if (n.kind === "const" && d.id?.type === "Identifier"
+              && d.id.name !== "className" && d.init
+              && classShaped(d.init)) {
+            candidates.push({ name: d.id.name, init: d.init,
+              declStart: d.start ?? n.start ?? 0,
+              scopeStart: scope.start, scopeEnd: scope.end });
+          } else bindNames(d.id, scope);
+        }
+      }
+      for (const v of Object.values(n)) walk(v, scope);
+    };
+    walk(program.body, { start: 0, end: source.length });
+    const counts = new Map<string, number>();
+    for (const c of candidates)
+      counts.set(c.name, (counts.get(c.name) ?? 0) + 1);
+    for (const c of candidates) {
+      // A shadowing binding only matters when its scope overlaps the
+      // declaring scope (a same-named parameter in an unrelated
+      // function does not shadow this const at its use sites).
+      if (counts.get(c.name)! > 1 || ctx.constStrings.has(c.name)
+          || boundElsewhere.some((b) => b.name === c.name
+            && b.start < c.scopeEnd && c.scopeStart < b.end)) continue;
+      ctx.constClassExprs.set(c.name, c);
+    }
+  }
   for (const node of program.body as AstNode[]) {
     const decl = node.type.startsWith("Export") ? node.declaration : node;
     if (decl?.type !== "VariableDeclaration") continue;
@@ -1384,9 +1582,54 @@ export function lowerModule(id: string, source: string,
         const msg = hostImportLossMessage(sourceName, bindings);
         if (msg) ctx.loss("T1", "convert/host-import", node, msg, true);
       }
-      if (r.kind === "asset")
-        ctx.loss("T1", "convert/asset-import", node,
-          `asset '${sourceName}' must be provided by runtime host bindings`, true);
+      if (r.kind === "asset") {
+        // Side-effect stylesheet import: provided as data, not a
+        // host obligation, when the file is resolvable — already
+        // in the app CSS scan (its classes/selector rules are in
+        // the tables), or readable in the app/node_modules, in
+        // which case the sheet is parsed here and its classes,
+        // vars and selector rules travel on the module as data.
+        // Anything else (bound CSS-module import, non-CSS asset,
+        // unresolvable path) keeps the named loss.
+        // A relative import landing in the scanned set is
+        // provided as data without even reading the sheet.
+        const scannedRel = bindings.length === 0 &&
+            sourceName.startsWith(".")
+          ? (() => {
+              const parts = id.split("/").slice(0, -1);
+              for (const seg of sourceName.split("/")) {
+                if (seg === "..") parts.pop();
+                else if (seg !== ".") parts.push(seg);
+              }
+              return parts.join("/");
+            })() : null;
+        const inScan = scannedRel !== null &&
+          ctx.cssFiles.has(scannedRel);
+        const sheet = !inScan && bindings.length === 0 &&
+            /\.css$/i.test(sourceName)
+          ? ctx.assetCss?.(sourceName, id) ?? null : null;
+        if (inScan || (sheet && ctx.cssFiles.has(sheet.path))) {
+          // In the scanned set: already data in the app tables.
+        } else if (sheet) {
+          const parsed = parseCss(sheet.text);
+          for (const [k, v] of Object.entries(parsed.classes)) {
+            const entry = ctx.localCssClasses[k] ??=
+              { decls: [], variantDecls: [] };
+            entry.decls.push(...v.decls);
+            entry.variantDecls.push(...v.variantDecls);
+          }
+          Object.assign(ctx.cssVars, parsed.vars, parsed.darkVars);
+          ctx.importedSelectorRules.push(...parsed.selectorRules);
+        } else {
+          ctx.loss("T1", "convert/asset-import", node,
+            bindings.length
+              ? `asset '${sourceName}' imported with bindings; ` +
+                `bound asset value must be provided by runtime host bindings`
+              : `asset '${sourceName}' is not a resolvable side-effect ` +
+                `stylesheet in the app or node_modules; must be ` +
+                `provided by runtime host bindings`, true);
+        }
+      }
       if (r.kind === "unresolved")
         ctx.loss("T2", "convert/unresolved-import", node,
           `cannot resolve import '${sourceName}'`, true);
@@ -1432,6 +1675,11 @@ export function lowerModule(id: string, source: string,
   // Wrapped/aliased components: const X = memo(fn), forwardRef(fn),
   // observer(fn), withThing(fn), const X = Y. Unwrap to the real fn so the
   // component is indexed under the name importers actually use.
+  // NOT lazy(fn): the factory returns a promise of a module
+  // namespace, it is not the render function — indexing it as the
+  // component rendered the settled namespace object as text. A
+  // lazy component is a dynamic component value (host lazy),
+  // pending under Suspense until its factory settles.
   const localFns = new Map<string, Expr>();
   for (const s of body) {
     if (s.k === "fnDecl") localFns.set(s.name, s.fn);
@@ -1446,7 +1694,7 @@ export function lowerModule(id: string, source: string,
     if (e.k === "call") {
       const callee = e.callee.k === "name" ? e.callee.name
         : e.callee.k === "member" ? e.callee.name : "";
-      if (!/^(memo|forwardRef|observer|lazy|with[A-Z]\w*)$/.test(callee))
+      if (!/^(memo|forwardRef|observer|with[A-Z]\w*)$/.test(callee))
         return null;
       for (const a of e.args) {
         const inner = unwrapFn(a.expr, depth + 1);
@@ -1483,6 +1731,8 @@ export function lowerModule(id: string, source: string,
       losses: ctx.losses, lineCount: source.split("\n").length,
       cssVars: ctx.cssVars,
       cssClasses: ctx.localCssClasses,
+      cssSelectorRules: ctx.importedSelectorRules.length
+        ? ctx.importedSelectorRules : undefined,
       constStrings: Object.fromEntries(ctx.constStrings) },
     components, functions,
   };

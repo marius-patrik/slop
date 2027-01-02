@@ -344,7 +344,116 @@ export async function asyncChecks(): Promise<string> {
   }
   const chained = await delay(1, "c").then((v) => v + "d");
   out.push(chained);
+  // for-await over an async iterator object (next() -> Promise).
+  let cleaned = "";
+  const makeIter = (items: string[], tag: string) => {
+    let i = 0;
+    return {
+      next: () => Promise.resolve(i < items.length
+        ? { done: false, value: items[i++] }
+        : { done: true, value: undefined }),
+      return: () => { cleaned += tag; return Promise.resolve({ done: true }); },
+    };
+  };
+  for await (const item of makeIter(["p", "q"], "A") as any) {
+    out.push(item);
+  }
+  out.push("clean1=" + cleaned);
+  for await (const item of makeIter(["r", "s", "t"], "B") as any) {
+    out.push(item);
+    break;
+  }
+  out.push("clean2=" + cleaned);
+  // Sync iterable fallback.
+  for await (const item of ["u", "v"]) out.push(item);
   return out.join(";");
+}
+`);
+  writeFileSync(join(root, "src", "bigint.ts"), `
+export function bigintChecks(): string {
+  const out: string[] = [];
+  const mask = (1n << 64n) - 1n;
+  out.push(mask.toString(), (mask + 1n).toString(16));
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of [104, 105]) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x100000001b3n) & mask;
+  }
+  out.push(hash.toString(16));
+  out.push(String(0xffffffffffffffffn === mask), String(mask > 1e18),
+    String(10n == 10), String(10n === (10 as any)), typeof mask);
+  out.push(String(-7n / 2n), String(-7n % 2n), String(2n ** 64n),
+    String(~5n), String(-8n >> 2n), String(-1n & 0xffn));
+  let n = 41n;
+  n++;
+  out.push(String(n), String(++n), String(n--), String(n));
+  out.push(BigInt("0xdeadbeef").toString(), BigInt(123).toString(2),
+    String(BigInt.asUintN(8, 300n)), String(BigInt.asIntN(8, 200n)));
+  try { const bad = (1n as any) + 1; out.push("mixed:" + bad); }
+  catch (e) { out.push(e instanceof TypeError ? "TypeError" : String(e)); }
+  try { out.push(String(1n / 0n)); }
+  catch (e) { out.push(e instanceof RangeError ? "RangeError" : String(e)); }
+  try { out.push(JSON.stringify({ x: 1n })); }
+  catch (e) { out.push(e instanceof TypeError ? "TypeError" : String(e)); }
+  out.push("v=" + 9007199254740993n, String(0n ? "t" : "f"),
+    String(Number(42n)));
+  return out.join(";");
+}
+`);
+  writeFileSync(join(root, "src", "instance.ts"), `
+class Animal { speak(): string { return "..."; } }
+class Dog extends Animal { speak(): string { return "woof"; } }
+class Puppy extends Dog {}
+class Rock {}
+const ns = { Animal, Dog };
+export function instanceChecks(): string {
+  const d = new Dog();
+  const p = new Puppy();
+  const out: string[] = [];
+  out.push(String(d instanceof Dog), String(d instanceof Animal),
+    String(d instanceof Rock), String(p instanceof Animal),
+    String(p instanceof Dog), String(p instanceof Puppy));
+  // Non-name right operand: member access on a namespace object.
+  out.push(String(d instanceof ns.Animal), String(d instanceof ns.Dog),
+    String(new Rock() instanceof ns.Animal));
+  out.push(String(d instanceof Object), String([] instanceof Array),
+    String(new Error("x") instanceof Error),
+    String(new TypeError("x") instanceof Error),
+    String(new Error("x") instanceof TypeError),
+    String((5 as any) instanceof Animal),
+    String(null instanceof Animal));
+  try {
+    const bad = d instanceof (5 as any);
+    out.push("bad:" + bad);
+  } catch (e) {
+    out.push(e instanceof TypeError ? "TypeError" : String(e));
+  }
+  return out.join(";");
+}
+`);
+  writeFileSync(join(root, "src", "initcapture.ts"), `
+// Module-init block locals captured and assigned by closures (cells),
+// plus the release/gate shape in a function body.
+export const log: string[] = [];
+{
+  let count = 0;
+  const inc = () => { count += 1; };
+  inc(); inc();
+  log.push(String(count));
+  let rejected = false;
+  const failing = Promise.reject(new Error("x"));
+  failing.catch(() => { rejected = true; log.push(String(rejected)); });
+}
+export async function initCaptureChecks(): Promise<string> {
+  let release = (): void => undefined;
+  let released = false;
+  const gate = new Promise<void>((resolve) => {
+    release = () => { released = true; resolve(); };
+  });
+  release();
+  await gate;
+  await new Promise((r) => setTimeout(r, 1));
+  return [String(released), log.join(",")].join(";");
 }
 `);
   writeFileSync(join(root, "src", "b.ts"), `
@@ -385,6 +494,9 @@ describe("semantics conversion (differential vs JS)", () => {
     expect(constructs.get("aot/await") ?? 0).toBe(0);
     expect(constructs.get("aot/module-init") ?? 0).toBe(0);
     expect(constructs.get("aot/unresolved-name") ?? 0).toBe(0);
+    expect(constructs.get("aot/bigint") ?? 0).toBe(0);
+    expect(constructs.get("aot/instanceof") ?? 0).toBe(0);
+    expect(constructs.get("aot/for-await") ?? 0).toBe(0);
 
     mkdirSync(join(out, "examples"), { recursive: true });
     writeFileSync(join(out, "examples", "smoke.rs"), `
@@ -401,6 +513,10 @@ fn main() {
         "0,1,;,1,;,2,3,;,4,;,def,two,nulldef,strdef,b,1/2,YY,6,H,w1,end1,w3,end3,22,5,2,t0,end0,t2,end2,in,fin,inner,outer,after");
     assert_eq!(call(converted_app::src::tagged::taggedChecks),
         "a\\n|b\\t|c#a\\\\n|b\\\\t|c#1,2#3#true;x9y;a\\\\n1b");
+    assert_eq!(call(converted_app::src::bigint::bigintChecks),
+        "18446744073709551615;10000000000000000;8ba5f07b55ec3da;true;true;true;false;bigint;-3;-1;18446744073709551616;-6;-2;255;42;43;43;42;3735928559;1111011;44;-56;TypeError;RangeError;TypeError;v=9007199254740993;f;42");
+    assert_eq!(call(converted_app::src::instance::instanceChecks),
+        "true;true;false;true;true;true;true;true;false;true;true;true;true;false;false;false;TypeError");
     assert_eq!(call(converted_app::src::capture::captureChecks),
         "2;2;10;0,1,2;6");
     assert_eq!(call(converted_app::src::capture::catchCheck), "boom");
@@ -408,7 +524,10 @@ fn main() {
     assert_eq!(call(converted_app::src::a::order), "b,a");
     assert_eq!(call(converted_app::src::c::cycle), "c,d");
     let p = converted_app::src::r#async::asyncChecks(&[]);
-    assert_eq!(rt::await_value(p).to_string_js(), "ab;xy;nope;cd");
+    assert_eq!(rt::await_value(p).to_string_js(),
+        "ab;xy;nope;cd;p;q;clean1=;r;clean2=B;u;v");
+    let p2 = converted_app::src::initcapture::initCaptureChecks(&[]);
+    assert_eq!(rt::await_value(p2).to_string_js(), "true;2,true");
     println!("semantics smoke ok");
 }
 `);

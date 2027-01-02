@@ -311,7 +311,23 @@ export function buildComponentResolver(
     const root = tag.split(".")[0]!;
     const imp = fromModule.imports.find((i) =>
       i.bindings.some((b) => b.local === root && !b.typeOnly));
-    if (imp) return isFactoryProvider(fromModule, tag) ? "provider" : null;
+    if (imp) {
+      if (isFactoryProvider(fromModule, tag)) return "provider";
+      // Imported lazy component: export const X = lazy(factory) is
+      // a dynamic component value (host lazy), not a missing
+      // emission — pending under Suspense until the factory settles.
+      if (imp.resolved && !tag.includes(".")) {
+        const binding = imp.bindings.find((b) => b.local === root)!;
+        const init = findExportDecl(imp.resolved, binding.imported,
+          new Set())?.init;
+        const callee = init?.k === "call"
+          ? init.callee.k === "name" ? init.callee.name
+            : init.callee.k === "member" ? init.callee.name : ""
+          : "";
+        if (callee === "lazy") return "dynamic";
+      }
+      return null;
+    }
     if (isFactoryProvider(fromModule, tag)) return "provider";
     // Local variable holding a component value: const Icon = MAP[id],
     // <action.icon /> — dynamic dispatch, not a missing emission.

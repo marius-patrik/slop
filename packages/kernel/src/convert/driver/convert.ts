@@ -73,16 +73,31 @@ function disambiguate<T extends { id: string }>(
   return sorted.sort(byId);
 }
 
-function sortLosses(losses: ConvertLoss[]): ConvertLoss[] {
-  // One site, one loss: stages name the same construct with their own
-  // prefix (convert/dynamic-import vs wf2/dynamic-import at the same
-  // file+line). Keep the earliest stage's record.
-  const sites = new Set<string>();
+export function sortLosses(losses: ConvertLoss[]): ConvertLoss[] {
+  // One site, one loss: stages name the same dynamic import with
+  // their own prefix and their own line (frontend site line, aot
+  // line 1, wf2 component line). Group by file + specifier (or
+  // non-literal), keep as many as the stage that saw the most sites
+  // in that file, earliest stage first (input order is stage order).
+  const dynKey = (l: ConvertLoss) => {
+    const spec = l.message.match(/dynamic import\('([^']*)'\)/)?.[1];
+    return `${l.file}\0${spec ?? "non-literal"}`;
+  };
+  const groups = new Map<string, Map<string, number>>();
+  for (const l of losses) {
+    if (!l.construct.endsWith("/dynamic-import") || !l.file) continue;
+    const g = groups.get(dynKey(l)) ?? new Map<string, number>();
+    g.set(l.construct, (g.get(l.construct) ?? 0) + 1);
+    groups.set(dynKey(l), g);
+  }
+  const kept = new Map<string, number>();
   losses = losses.filter((l) => {
     if (!l.construct.endsWith("/dynamic-import") || !l.file) return true;
-    const k = `${l.file}:${l.line}`;
-    if (sites.has(k)) return false;
-    sites.add(k);
+    const k = dynKey(l);
+    const cap = Math.max(...groups.get(k)!.values());
+    const n = kept.get(k) ?? 0;
+    if (n >= cap) return false;
+    kept.set(k, n + 1);
     return true;
   });
   const seen = new Set<string>();
@@ -258,7 +273,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
         // Partition components into topo-ordered bin crates (module
         // SCCs atomic) like wf1: one 212MB crate OOMs rustc.
         maxModulesPerCrate: 400,
-        maxSourceBytesPerCrate: 4_000_000,
+        maxSourceBytesPerCrate: 2_500_000,
       });
       wfLosses.push(...normalizeLosses(wf2.losses));
       // make generated crates standalone: point at copied surfaces crate
@@ -282,6 +297,10 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
                   wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length,
                   bins };
       log(`  wf2: ${wf2.components.length} components in ${bins.length} bins, ${wf2.losses.length} losses`);
+      // Emitted code is on disk; retaining every component string
+      // through bundle emission OOMs at app scale.
+      for (const c of wf2.components) c.code = "";
+      (globalThis as any).Bun?.gc?.(true);
     } else {
       wfLosses.push({ tier: "T2", construct: "convert/wf2-no-ir", file: "", line: 0,
         message: "frontend adapter returned no IR; components not emitted to Rust" });
@@ -298,6 +317,13 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     };
   }
 
+  // Stage intermediates (server generated strings, IR alias) are on
+  // disk / shared into the bundle; drop the extra references and
+  // collect before bundle emission, the peak-memory stage.
+  (lowered as any)._ir = undefined;
+  if (extracted && typeof extracted === "object")
+    (extracted as any).generated = undefined;
+  (globalThis as any).Bun?.gc?.(true);
   const idLosses: ConvertLoss[] = [];
   const bundle: ConvertBundle = {
     schema: "slop.convert/1",

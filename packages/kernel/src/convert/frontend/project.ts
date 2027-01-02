@@ -65,19 +65,24 @@ function timeoutResult(file: string, ms: number): FileResult {
 
 /** App CSS: simple class rules + custom properties, so custom classes
  *  (dockflow-*, as-*) and var() resolve from the app's own stylesheet. */
+/** Tracked app CSS files (the scanned set side-effect stylesheet
+ *  imports are checked against). */
+export function scanAppCssFiles(root: string): string[] {
+  try {
+    return execSync('git ls-files "*.css"', { cwd: root,
+      encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+      .split("\n").filter(Boolean);
+  } catch { return []; /* not a git repo: no app CSS */ }
+}
+
 export function scanAppCss(root: string):
     { cssClasses: CssClassTable; cssVars: Record<string, string>;
-      cssSelectorRules: CssSelectorRule[] } {
+      cssSelectorRules: CssSelectorRule[]; cssFiles: string[] } {
   const cssClasses: CssClassTable = {};
   const cssSelectorRules: CssSelectorRule[] = [];
   const cssVars: Record<string, string> = {};
   const darkVars: Record<string, string> = {};
-  let cssFiles: string[] = [];
-  try {
-    cssFiles = execSync('git ls-files "*.css"', { cwd: root,
-      encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
-      .split("\n").filter(Boolean);
-  } catch { /* not a git repo: no app CSS */ }
+  const cssFiles = scanAppCssFiles(root);
   for (const f of cssFiles) {
     try {
       const parsed = parseCss(readFileSync(join(root, f), "utf8"));
@@ -94,7 +99,7 @@ export function scanAppCss(root: string):
   // Surfaces render the dark theme: .dark definitions override the
   // :root defaults regardless of stylesheet order.
   Object.assign(cssVars, darkVars);
-  return { cssClasses, cssVars, cssSelectorRules };
+  return { cssClasses, cssVars, cssSelectorRules, cssFiles };
 }
 
 async function runPool(root: string, files: string[],

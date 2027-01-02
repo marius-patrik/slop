@@ -91,6 +91,27 @@
       offset dy ~-22, profile grid row/column placement (zed
       card), flex-wrap row (export settings), skip-link
       visible, ctrl+k kbd missing.
+      Iter7/geometry3 measured (2027-01-02, VM, same checkout):
+      matched 56/57, dx 16.1/170.5, dy 18.7/260, dw 8.2/123.6,
+      dh 2.5/63, missingTexts 2 (zed desc quote form, "0 of 5
+      done" split), tree 528 nodes/83 texts, pixel exact 25.45%
+      near 81.35% MAE 17.10. Clusters: small 43, flow 6,
+      responsive 4, height 2, flex/width 1. Rune losses 73
+      (variant-extra 1576 -> 29: universal scrollbar/border
+      decls were accounting inflation, variant-prefixed extra
+      now evaluates, deduped by declaration), TUI losses 382.
+      Fixes: const cn() class bindings inline (omnibar bar flex),
+      child effects run (ctrl+k back), grid native tracks +
+      line-clamp (profile cards), flex-wrap, button label boxes,
+      absolute pin/max-height/shrink (welcome dy -22 -> -1.5),
+      skip-link percent-translate pin offset (y -63 vs React
+      -66), React.lazy awaits factory, dynamic-import lazy-UI
+      follow, shell wf1 split bins (single crate OOM).
+      Remaining ranked: omnibar internal stack (workspace/search
+      still column-stacked inside bar, search text w0), titlebar
+      "Dockflow" RepoSelector label still absent (dockflow#0
+      occurrence is the profile card), 0-of-5 vertical stack,
+      get-set-up rows dy +43, statusbar sr-only/icon boxes.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
@@ -106,18 +127,20 @@
 - [ ] Non-existing language example, both directions.
 - [ ] Identical-to-React fidelity: remaining style/host/motion losses
       ranked by screen impact.
-- [ ] Whole components crate cargo check clean (single
-      wf2-components crate OOM-killed in 6 GB VM 2027-01-02 iter5,
-      zero compile errors before kill, desktop SSH down — rerun on
-      desktop or partition components crate like functions bins).
-- [ ] Losses remaining 483 total (2027-01-02 iter5, two VM recounts
-      byte-identical bundle f09115bb, functions bins cargo clean):
-      host-import 118 (sharp 61, pg 17, embedded-postgres 6, named
-      DB/network/browser/native), dynamic-import 78 across stages,
-      host-component-semantics 36, wf2/host-binding 24,
-      wf2/host-embed 23, asset-import 18, namespace-value 17,
-      assign-target 17, suspense-fallback 16, super 15, zod refine
-      13, wf1-stub 13, rest <=9 each named in losses.json.
+- [ ] Losses remaining 242 total (2027-01-02 iter7, two VM recounts
+      byte-identical bundle 53615e2f, functions + whole components
+      workspace cargo check clean): host-import 118 (sharp 61, pg 17,
+      embedded-postgres 6, named DB/network/browser/native),
+      dynamic-import 52 (19 non-literal + 33 partial host
+      namespaces), wf2/host-binding 23 (vgpu 16, trpc/ai/shaka/
+      jassub/pdfjs partials), wf2/host-embed 15 (monaco 11, xyflow
+      3, tiptap 1 interaction chrome), host-component-semantics 5
+      (dnd-kit sensors/collision 4, cmdk root 1), rest <=2 each.
+      Next implementable: dnd pointer sensors/collision, cmdk root,
+      seti-icons data, mermaid/clipper2/harfbuzz partials, generator
+      2, hook-host 2, class member decorators 2, zod transform/
+      cycle/lazy/regex, procedure/raw 2. Rune keydown routing
+      surface obligation (TUI done).
 
 ## Housekeeping
 

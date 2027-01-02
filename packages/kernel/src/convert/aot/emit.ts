@@ -42,6 +42,10 @@ export type EmitEnv = {
   starReexports?: { source: string;
     names: { exported: string; path: string; local: string }[];
     ambiguous: string[] }[];
+  /** export * as ns from '<source>' resolved to member refs
+   *  (driver-built): emitted as a namespace object static. */
+  namespaceReexports?: { exported: string; source: string;
+    members?: Map<string, ImportRef> }[];
 };
 
 export function makeEnv(file: string): EmitEnv {
@@ -120,6 +124,9 @@ const GLOBALS = new Set(["Math", "JSON", "Object", "Array", "String", "Number",
   "IntersectionObserver", "Worker", "Blob", "File", "FormData", "Headers",
   "Request", "Response", "Event", "CustomEvent", "AbortController", "Image",
   "Audio", "HTMLElement", "Element", "Node", "atob", "btoa", "crypto",
+  "Document", "Window", "HTMLSlotElement", "KeyframeEffect", "Animation",
+  "CSSAnimation", "CSSTransition", "DocumentType", "HTMLDocument",
+  "XMLDocument", "Range", "Selection",
   // Typed arrays / binary data (rt implements these)
   "Uint8Array", "Uint8ClampedArray", "Int8Array", "Uint16Array", "Int16Array",
   "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "BigInt64Array",
@@ -212,6 +219,18 @@ export type Scope = {
   /** exported name -> host re-export (export { X as Y } from 'pkg'
    *  where pkg is not an emitted module): item is the host value */
   hostReexports?: Map<string, { source: string; local: string }>;
+  /** Lexical `super` of the enclosing class member: base class expr
+   *  (evaluated in baseScope, the class-definition scope), the
+   *  per-class snapshot key under which rt::super_merge stashes the
+   *  base instance's members on `this` for super.x / super.m(), and
+   *  for the constructor the derived field-initializer code that
+   *  must run immediately after super(...) returns. */
+  superInfo?: { key: string; base: Expr; baseScope: Scope;
+    static?: boolean; fieldInit?: string };
+  /** Directly inside the derived constructor body (not a nested
+   *  function): super(...) here runs field initializers and the
+   *  double-super guard variable is in scope. */
+  superCtor?: boolean;
 };
 
 export function childScope(scope: Scope): Scope {
@@ -229,7 +248,8 @@ export function childScope(scope: Scope): Scope {
       ? new Set(scope.earlyFnAssigned) : undefined,
     predeclared: scope.predeclared
       ? new Set(scope.predeclared) : undefined,
-    hostReexports: scope.hostReexports };
+    hostReexports: scope.hostReexports,
+    superInfo: scope.superInfo, superCtor: scope.superCtor };
 }
 
 /** `var` declaration names in a function body, not crossing nested
@@ -268,6 +288,17 @@ let loopSeq = 0;
  *  closure, outside after capture, or the declaration itself for
  *  self-recursive const arrows like `const walk = () => walk()`). */
 export function analyzeCells(fn: Extract<Expr, { k: "fn" }>): Set<string> {
+  return analyzeCellsIn([fn.body, fn.exprBody],
+    fn.params.map((p) => p.pattern));
+}
+/** Same analysis for a statement list scope (module __init,
+ *  namespace body): top-level/block locals captured and assigned by
+ *  closures must be shared cells, exactly as in a function body. */
+export function analyzeCellsStmts(stmts: Stmt[]): Set<string> {
+  return analyzeCellsIn([stmts], []);
+}
+function analyzeCellsIn(roots: unknown[],
+    paramPatterns: Pattern[]): Set<string> {
   const declared = new Set<string>();
   const assigned = new Set<string>();
   const captured = new Set<string>();
@@ -282,7 +313,7 @@ export function analyzeCells(fn: Extract<Expr, { k: "fn" }>): Set<string> {
       default: break;
     }
   };
-  for (const p of fn.params) patternNames(p.pattern, declared);
+  for (const pat of paramPatterns) patternNames(pat, declared);
   const walk = (node: unknown, depth: number): void => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) { node.forEach((n) => walk(n, depth)); return; }
@@ -346,8 +377,7 @@ export function analyzeCells(fn: Extract<Expr, { k: "fn" }>): Set<string> {
       patternNames(n.catchParam as Pattern, declared);
     for (const v of Object.values(n)) walk(v, depth);
   };
-  walk(fn.body, 0);
-  walk(fn.exprBody, 0);
+  for (const root of roots) walk(root, 0);
   const cells = new Set<string>();
   for (const name of declared)
     if (captured.has(name) && assigned.has(name)) cells.add(name);
@@ -380,7 +410,9 @@ export function rustType(ty: string | undefined):
     string: { rust: "String", from: ".to_string_js()" },
     number: { rust: "f64", from: ".to_num()" },
     boolean: { rust: "bool", from: ".truthy()" },
-    bigint: { rust: "i64", from: ".to_num() as i64" },
+    // BigInt stays the dynamic Value: arbitrary precision has no
+    // fixed-width Rust type, and i64 would silently truncate.
+    bigint: { rust: "Value", from: ".clone()" },
   };
   if (simple[t]) {
     const s = simple[t]!;
@@ -422,7 +454,8 @@ export function schemaForType(ty: string | undefined): Record<string, unknown> {
   if (!ty) return {};
   const t = ty.trim();
   if (t === "string") return { type: "string" };
-  if (t === "number" || t === "bigint") return { type: "number" };
+  if (t === "number") return { type: "number" };
+  if (t === "bigint") return { "x-slop-type": "bigint" };
   if (t === "boolean") return { type: "boolean" };
   const arr = t.match(/^(.+)\[\]$/) ?? t.match(/^(?:Readonly)?Array<(.+)>$/);
   if (arr) return { type: "array", items: schemaForType(arr[1]) };
@@ -460,6 +493,18 @@ function collectNames(node: unknown, out: Set<string>) {
     if (Array.isArray(v)) v.forEach((x) => collectNames(x, out));
     else if (v && typeof v === "object") collectNames(v, out);
   }
+}
+
+/** A super(...) constructor call anywhere in the node (not crossing
+ *  nested function/class boundaries, where it is not this ctor's). */
+function containsSuperCall(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some(containsSuperCall);
+  const n = node as Record<string, unknown>;
+  if (n.k === "fn" || n.k === "class") return false;
+  if (n.k === "call" && (n.callee as Record<string, unknown>)?.k === "super")
+    return true;
+  return Object.values(n).some(containsSuperCall);
 }
 
 function containsKind(node: unknown, kinds: Set<string>): boolean {
@@ -565,10 +610,22 @@ export function emitImportValue(env: EmitEnv, imp: ImportRef): string {
       return `rt::__rt_mutex_get(&${imp.path}::${member})`;
     case "value":
       return `(*${imp.path}::${member}).clone()`;
-    case "namespace":
-      loss(env, "T1", "aot/namespace-value",
-        `namespace import from '${imp.source}' used as a value; emitted as empty object, member accesses are resolved statically`);
-      return "Value::object(vec![])";
+    case "namespace": {
+      // Real namespace object: every resolved export as a member,
+      // read at evaluation time (fn/class values, mutex/value
+      // current contents, host values, nested namespaces), so
+      // passing, spreading, destructuring and Object.keys(ns) all
+      // see the members. Member accesses still resolve statically
+      // where the member is known.
+      if (!imp.members) {
+        loss(env, "T1", "aot/namespace-value",
+          `namespace import from '${imp.source}' used as a value but its exports are not resolved; emitted as empty object`);
+        return "Value::object(vec![])";
+      }
+      const pairs = [...imp.members].map(([name, m]) =>
+        `(${rustStr(name)}.to_string(), ${emitImportValue(env, m)})`);
+      return `Value::object(vec![${pairs.join(", ")}])`;
+    }
   }
 }
 
@@ -664,6 +721,20 @@ export function regexUntranslatable(pattern: string, flags: string): string | nu
   return null;
 }
 
+/** Rust expr for the object `super` reads members from: the base
+ *  class value for static members, the base-member snapshot that
+ *  rt::super_merge stashed on `this` for instance members. Null
+ *  when there is no enclosing class super (object-literal method,
+ *  plain function): caller names the loss. */
+export function superObjectExpr(env: EmitEnv, scope: Scope): string | null {
+  const info = scope.superInfo;
+  if (!info) return null;
+  if (info.static) return `(${emitExpr(env, info.baseScope, info.base)})`;
+  return `${scope.thisName ?? "__this"}.get(${rustStr(info.key)})`;
+}
+
+let classSeq = 0;
+
 export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
   switch (e.k) {
     case "lit":
@@ -677,8 +748,8 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       return `Value::str(${rustStr(e.value)})`;
     case "undef": return "Value::Undefined";
     case "bigint":
-      loss(env, "T1", "aot/bigint", "bigint literal emitted as f64 number; precision beyond 2^53 lost");
-      return `Value::Num(${(Number(e.value) || 0).toFixed(1)})`;
+      // Real arbitrary-precision BigInt value (value.rs BigInt).
+      return `rt::bigint_literal(${rustStr(e.value)})`;
     case "regex": {
       const untranslatable = regexUntranslatable(e.pattern, e.flags);
       if (untranslatable)
@@ -689,10 +760,21 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
     case "name": return emitName(env, scope, e.name);
     case "this":
       return scope.thisName ? `${scope.thisName}.clone()` : "Value::Undefined";
-    case "super":
-      loss(env, "T1", "aot/super", "super reference outside constructor call emitted as undefined");
+    case "super": {
+      const obj = superObjectExpr(env, scope);
+      if (obj) return obj;
+      loss(env, "T1", "aot/super",
+        "super reference with no enclosing class (object-literal method or plain function) emitted as undefined; no prototype object to read from");
       return "Value::Undefined";
+    }
     case "member": {
+      if (e.object.k === "super") {
+        const obj = superObjectExpr(env, scope);
+        if (obj) return `${obj}.get(${rustStr(e.name)})`;
+        loss(env, "T1", "aot/super",
+          `super.${e.name} with no enclosing class emitted as undefined; no prototype object to read from`);
+        return "Value::Undefined";
+      }
       if (e.object.k === "name" && !scope.locals.has(e.object.name)) {
         const imp = env.imports.get(e.object.name);
         if (imp?.kind === "namespace") {
@@ -717,8 +799,17 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       }
       return `(${emitExpr(env, scope, e.object)}).get(${rustStr(e.name)})`;
     }
-    case "index":
+    case "index": {
+      if (e.object.k === "super") {
+        const obj = superObjectExpr(env, scope);
+        if (obj)
+          return `${obj}.get_index(&(${emitExpr(env, scope, e.index)}))`;
+        loss(env, "T1", "aot/super",
+          "super[...] with no enclosing class emitted as undefined; no prototype object to read from");
+        return "Value::Undefined";
+      }
       return `(${emitExpr(env, scope, e.object)}).get_index(&(${emitExpr(env, scope, e.index)}))`;
+    }
     case "private":
       return `(${emitExpr(env, scope, e.object)}).get(${rustStr("#" + e.name)})`;
     case "hook": {
@@ -748,14 +839,39 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       if (direct) return `${direct}(${emitArgs(env, scope, e.args)})`;
       if (e.callee.k === "member") {
         if (e.callee.object.k === "super") {
-          loss(env, "T1", "aot/super", "super method call emitted as method call on this");
+          const obj = superObjectExpr(env, scope);
+          if (obj)
+            return `rt::call_method(&${obj}, ${rustStr(e.callee.name)}, ${emitArgs(env, scope, e.args)})`;
+          loss(env, "T1", "aot/super",
+            `super.${e.callee.name}() with no enclosing class emitted as method call on this; no prototype object to dispatch to`);
           return `rt::call_method(&${scope.thisName ?? "Value::Undefined"}.clone(), ${rustStr(e.callee.name)}, ${emitArgs(env, scope, e.args)})`;
         }
         return `rt::call_method(&(${emitExpr(env, scope, e.callee.object)}), ${rustStr(e.callee.name)}, ${emitArgs(env, scope, e.args)})`;
       }
       if (e.callee.k === "super") {
-        loss(env, "T1", "aot/super", "super() constructor call not emitted; fields of base class not initialised by it");
-        return "Value::Undefined";
+        const info = scope.superInfo;
+        if (!info || info.static) {
+          loss(env, "T1", "aot/super",
+            "super() constructor call with no enclosing derived class emitted as undefined; base class not initialised by it");
+          return "Value::Undefined";
+        }
+        // Construct the base with exactly the super(...) arguments
+        // and merge it into `this` (rt::super_merge: base members
+        // fill in under the already-installed derived methods,
+        // snapshot stashed for super.x, base object forwards to
+        // `this` so base methods see derived mutations), then run
+        // the derived field initializers, as JS does.
+        const merge = `rt::super_merge(&__this, ` +
+          `rt::construct(&(${emitExpr(env, info.baseScope, info.base)}), ` +
+          `${emitArgs(env, scope, e.args)}), ${rustStr(info.key)});`;
+        if (!scope.superCtor) {
+          loss(env, "T1", "aot/super",
+            "super() inside a nested function emitted as base construction and merge without derived field initializers");
+          return `{ ${merge} __this.clone() }`;
+        }
+        return `{ if __super_done { Value::Undefined } else { ` +
+          `__super_done = true; ${merge} ${info.fieldInit ?? ""} ` +
+          `__this.clone() } }`;
       }
       return `rt::call_value(&(${emitExpr(env, scope, e.callee)}), ${emitArgs(env, scope, e.args)})`;
     }
@@ -780,9 +896,9 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       const inner = emitExpr(env, scope, e.expr);
       switch (e.op) {
         case "!": return `Value::Bool(!(${inner}).truthy())`;
-        case "-": return `Value::Num(-(${inner}).to_num())`;
-        case "+": return `Value::Num((${inner}).to_num())`;
-        case "~": return `Value::Num((!((${inner}).to_num() as i64)) as f64)`;
+        case "-": return `rt::neg(&(${inner}))`;
+        case "+": return `rt::unary_plus(&(${inner}))`;
+        case "~": return `rt::bit_not(&(${inner}))`;
         case "typeof": return `Value::str((${inner}).type_of())`;
         case "void": return `{ let _ = ${inner}; Value::Undefined }`;
         case "delete":
@@ -795,10 +911,10 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       }
     }
     case "update": {
-      const delta = e.op === "++" ? "1.0" : "-1.0";
+      const step = e.op === "++" ? "rt::inc" : "rt::dec";
       const read = emitExpr(env, scope, e.target);
       const write = emitAssignTarget(env, scope, e.target,
-        `Value::Num((${read}).to_num() + ${delta})`);
+        `${step}(&(${read}))`);
       return e.prefix
         ? `{ ${write}; ${emitExpr(env, scope, e.target)} }`
         : `{ let __old = ${read}; ${write}; __old }`;
@@ -850,14 +966,21 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       for (const p of e.props) {
         if ("spread" in p) {
           parts.push(`{ let __src = ${emitExpr(env, scope, p.spread)}; for __k in __src.keys() { __obj.set(&__k, __src.get(&__k)); } }`);
-        } else if (p.computed) {
-          const k = p.kind === "init" ? "" : `__${p.kind}_`;
-          parts.push(k
-            ? `__obj.set(&format!("{}{}", ${rustStr(k)}, (${emitExpr(env, scope, p.computed)}).to_string_js()), ${emitExpr(env, objScope, p.value)});`
-            : `__obj.set(&(${emitExpr(env, scope, p.computed)}).to_string_js(), ${emitExpr(env, objScope, p.value)});`);
         } else {
-          const k = p.kind === "init" ? p.key : `__${p.kind}_${p.key}`;
-          parts.push(`__obj.set(${rustStr(k)}, ${emitExpr(env, objScope, p.value)});`);
+          // Only method/accessor values bind `this` to the object;
+          // plain values and arrow props keep the enclosing `this`
+          // (and lexical super).
+          const valueScope = p.value.k === "fn" && !p.value.arrow
+            ? objScope : scope;
+          if (p.computed) {
+            const k = p.kind === "init" ? "" : `__${p.kind}_`;
+            parts.push(k
+              ? `__obj.set(&format!("{}{}", ${rustStr(k)}, (${emitExpr(env, scope, p.computed)}).to_string_js()), ${emitExpr(env, valueScope, p.value)});`
+              : `__obj.set(&(${emitExpr(env, scope, p.computed)}).to_string_js(), ${emitExpr(env, valueScope, p.value)});`);
+          } else {
+            const k = p.kind === "init" ? p.key : `__${p.kind}_${p.key}`;
+            parts.push(`__obj.set(${rustStr(k)}, ${emitExpr(env, valueScope, p.value)});`);
+          }
         }
       }
       return `{ let __obj = Value::object(vec![]); ${parts.join(" ")} __obj }`;
@@ -930,11 +1053,10 @@ function emitBinary(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "binary" }
     case ">>>": return `rt::ushr(&(${l()}), &(${r()}))`;
     case "in": return `rt::in_op(&(${l()}), &(${r()}))`;
     case "instanceof":
-      if (e.right.k === "name")
-        return `rt::instanceof_named(&(${l()}), ${rustStr(e.right.name)})`;
-      loss(env, "T1", "aot/instanceof",
-        "instanceof with non-name right operand emitted as false; no prototype chain to test");
-      return `{ let _ = ${l()}; let _ = ${r()}; Value::Bool(false) }`;
+      // Constructor as a value: rt resolves converted classes,
+      // host constructors (Three.Mesh, z.ZodObject) and globals
+      // against the instance prototype chain (__class_chain).
+      return `rt::instanceof_value(&(${l()}), &(${r()}))`;
     default:
       loss(env, "T1", "aot/binary-op", `binary operator '${e.op}' emitted as left operand`);
       return l();
@@ -964,8 +1086,27 @@ export function emitAssignTarget(env: EmitEnv, scope: Scope,
       : `let mut ${identLocal(name)} = ${valueCode};`;
   }
   const t = target as Expr;
+  if (t.k === "member" && t.object.k === "super") {
+    // JS super.x = v sets on the receiver (`this`), not the base.
+    if (scope.superInfo?.static)
+      return `(${emitExpr(env, scope.superInfo.baseScope, scope.superInfo.base)}).set(${rustStr(t.name)}, ${valueCode});`;
+    if (scope.superInfo)
+      return `${scope.thisName ?? "__this"}.set(${rustStr(t.name)}, ${valueCode});`;
+    loss(env, "T1", "aot/super",
+      `assignment to super.${t.name} with no enclosing class not emitted`);
+    return `let _ = ${valueCode};`;
+  }
   if (t.k === "member")
     return `(${emitExpr(env, scope, t.object)}).set(${rustStr(t.name)}, ${valueCode});`;
+  if (t.k === "index" && t.object.k === "super") {
+    if (scope.superInfo?.static)
+      return `(${emitExpr(env, scope.superInfo.baseScope, scope.superInfo.base)}).set_index(&(${emitExpr(env, scope, t.index)}), ${valueCode});`;
+    if (scope.superInfo)
+      return `${scope.thisName ?? "__this"}.set_index(&(${emitExpr(env, scope, t.index)}), ${valueCode});`;
+    loss(env, "T1", "aot/super",
+      "assignment to super[...] with no enclosing class not emitted");
+    return `let _ = ${valueCode};`;
+  }
   if (t.k === "index")
     return `(${emitExpr(env, scope, t.object)}).set_index(&(${emitExpr(env, scope, t.index)}), ${valueCode});`;
   if (t.k === "private")
@@ -1126,8 +1267,8 @@ export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "f
       "rt::arg(&__args_vec,");
     const clones = [...scope.locals].map((n) =>
       `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
-      (scope.thisName && (containsKind(fn.body, new Set(["this"]))
-        || containsKind(fn.exprBody, new Set(["this"])))
+      (scope.thisName && (containsKind(fn.body, new Set(["this", "super"]))
+        || containsKind(fn.exprBody, new Set(["this", "super"])))
         ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
     return `{ ${clones} rt::spawn_async({ let __args_vec: Vec<Value> = __args.to_vec(); ` +
       `move || -> Value { ${asyncPrologue}\n${body}\nValue::Undefined } }) }`;
@@ -1141,6 +1282,12 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
   const names = new Set<string>();
   collectNames(e.body, names);
   if (e.exprBody) collectNames(e.exprBody, names);
+  // Static super reads the base class value, whose names are not in
+  // the arrow body (only the super node is): capture them too.
+  if (e.arrow && scope.superInfo?.static
+      && (containsKind(e.body, new Set(["super"]))
+        || containsKind(e.exprBody, new Set(["super"]))))
+    collectNames(scope.superInfo.base, names);
   // Parameter defaults reference outer locals too: scan params, then
   // drop names the params themselves bind (shadowing).
   const paramNames = new Set<string>();
@@ -1169,11 +1316,15 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
       `closure captures ${mutated.join(", ")} by clone; assignments to captured variables do not propagate to the outer scope`);
   const captureCode = captures.map((n) =>
     `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
-    (scope.thisName && (containsKind(e.body, new Set(["this"])) || containsKind(e.exprBody, new Set(["this"])))
+    (scope.thisName && (containsKind(e.body, new Set(["this", "super"])) || containsKind(e.exprBody, new Set(["this", "super"])))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
   const innerScope: Scope = { locals: new Set(captures), thisName: scope.thisName,
     cells: new Set(captures.filter((n) => scope.cells?.has(n))),
-    fnItems: scope.fnItems ? new Set(scope.fnItems) : undefined };
+    fnItems: scope.fnItems ? new Set(scope.fnItems) : undefined,
+    // super is lexical through arrows only; a plain nested function
+    // (or object method) has no enclosing class super.
+    superInfo: e.arrow ? scope.superInfo : undefined,
+    superCtor: false };
   if (selfRef) {
     innerScope.locals.add(e.name!);
     (innerScope.cells ??= new Set()).add(e.name!);
@@ -1198,9 +1349,14 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
     (m.kind === "method" || m.kind === "get" || m.kind === "set") &&
     m.name !== "constructor" && !m.static);
   const statics = e.members.filter((m) => m.static || m.kind === "staticBlock");
+  const superKey = e.super ? `__super_${env.file}:${classSeq++}` : "";
+  const superInfo: Scope["superInfo"] = e.super
+    ? { key: superKey, base: e.super, baseScope: scope } : undefined;
   const inner: Scope = { locals: new Set(scope.locals), thisName: "__this",
     cells: scope.cells ? new Set(scope.cells) : undefined,
-    hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined };
+    hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined,
+    superInfo };
+  if (e.name) inner.locals.delete(e.name);
   // Member key as a Rust String expression; computed keys evaluate in
   // the defining scope, accessors store under __get_/__set_ (runtime
   // get/set invoke them), private names under #name.
@@ -1213,56 +1369,111 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
         : rustStr(`__${m.kind}_` + (m.private ? "#" : "") + m.name);
     return m.computed ? base : rustStr((m.private ? "#" : "") + m.name);
   };
-  const methodValue = (m: typeof e.members[number], thisVar: string): string | null => {
+  const methodValue = (m: typeof e.members[number], thisVar: string,
+                       isStatic = false): string | null => {
     if (m.value?.k !== "fn") return null;
     const methodScope: Scope = { locals: new Set(scope.locals), thisName: "__this",
-      cells: scope.cells ? new Set(scope.cells) : undefined };
-    const caps = [...scope.locals].map((n) =>
-      `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ");
+      cells: scope.cells ? new Set(scope.cells) : undefined,
+      superInfo: superInfo
+        ? { ...superInfo, static: isStatic || undefined } : undefined };
+    // Static members referencing the class by name bind the class
+    // object directly: dereferencing the module __class_ static
+    // from inside its own LazyLock initializer deadlocks.
+    if (isStatic && e.name) methodScope.locals.add(e.name);
+    else if (e.name) methodScope.locals.delete(e.name);
+    const caps = [...scope.locals]
+      .filter((n) => n !== e.name)
+      .map((n) => `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`)
+      .join(" ") +
+      (isStatic && e.name
+        ? ` let mut ${identLocal(e.name)} = ${thisVar}.clone();` : "");
     return `{ ${caps} let __this = ${thisVar}.clone(); Value::func(move |__args: &[Value]| -> Value { ${emitFnBody(env, methodScope, m.value)} }) }`;
   };
-  const lines: string[] = [];
-  if (e.super) {
-    lines.push(`let __this = { let __base = rt::construct(&(${emitExpr(env, scope, e.super)}), __args); match __base { Value::Object(_) => __base, _ => Value::object(vec![]) } };`);
-  } else {
-    lines.push("let __this = Value::object(vec![]);");
-  }
-  if (e.name) lines.push(`__this.set("__class", Value::str(${rustStr(e.name)}));`);
-  for (const f of fields)
-    lines.push(`__this.set(&${keyOf(f, inner)}, ${f.value ? emitExpr(env, inner, f.value) : "Value::Undefined"});`);
+  // Derived field initializers run immediately after super(...)
+  // returns (or at construction when there is no base / no explicit
+  // constructor), so they are emitted once as a code block the
+  // super() call site splices in.
+  const fieldInit = fields.map((f) =>
+    `__this.set(&${keyOf(f, inner)}, ${f.value ? emitExpr(env, inner, f.value) : "Value::Undefined"});`)
+    .join("\n");
+  const lines: string[] = ["let __this = Value::object(vec![]);"];
+  if (e.name) lines.push(`rt::stamp_class(&__this, ${rustStr(e.name)});`);
+  // Methods install before the base merge and before field
+  // initializers: base-constructor dispatch and field initializers
+  // see derived overrides (JS prototype semantics), and the merge
+  // never overwrites them.
   for (const m of methods) {
     const v = methodValue(m, "__this");
     if (v) lines.push(`__this.set(&${keyOf(m, inner)}, ${v});`);
   }
-  if (ctor?.value?.k === "fn")
-    lines.push(emitFnBody(env, inner, ctor.value).replace(/\nValue::Undefined$/, ""));
+  if (ctor?.value?.k === "fn") {
+    if (e.super) {
+      lines.push("let mut __super_done = false;");
+      const ctorScope: Scope = { ...inner, superCtor: true,
+        superInfo: { ...superInfo!, fieldInit } };
+      if (!containsSuperCall(ctor.value.body))
+        loss(env, "T1", "aot/super",
+          `derived class ${e.name ?? "(anonymous)"} constructor never calls super(); base class fields are not initialised and derived field initializers do not run`);
+      lines.push(emitFnBody(env, ctorScope, ctor.value)
+        .replace(/\nValue::Undefined$/, ""));
+    } else {
+      if (fieldInit) lines.push(fieldInit);
+      lines.push(emitFnBody(env, inner, ctor.value)
+        .replace(/\nValue::Undefined$/, ""));
+    }
+  } else if (e.super) {
+    // Default derived constructor: super(...args), then fields.
+    lines.push(`rt::super_merge(&__this, rt::construct(&(${emitExpr(env, scope, e.super)}), __args), ${rustStr(superKey)});`);
+    if (fieldInit) lines.push(fieldInit);
+  } else if (fieldInit) {
+    lines.push(fieldInit);
+  }
   lines.push("__this");
   const names = new Set<string>();
   collectNames(e.members, names);
-  const captures = [...names].filter((n) => scope.locals.has(n));
+  if (e.super) collectNames(e.super, names);
+  collectNames(e.decorators, names);
+  const captures = [...names].filter((n) =>
+    scope.locals.has(n) && n !== e.name);
   const captureCode = captures.map((n) =>
     `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
-    (scope.thisName && containsKind(e.members, new Set(["this"]))
+    (scope.thisName && (containsKind(e.members, new Set(["this"]))
+      || containsKind(e.super, new Set(["this", "super"])))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
   const ctorFn = `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
-  if (!statics.length && !e.decorators.length) return ctorFn;
+  if (!statics.length && !e.decorators.length) {
+    return e.name
+      ? `rt::register_class_name(&(${ctorFn}), ${rustStr(e.name)})`
+      : ctorFn;
+  }
   // Statics live on a callable class object: __call is the constructor,
   // static fields/methods/accessors and static blocks run once here
   // with this = the class object. Decorators apply in order, each
   // receiving (and optionally replacing) the class value.
   const clsScope: Scope = { locals: new Set(scope.locals), thisName: "__cls",
-    cells: scope.cells ? new Set(scope.cells) : undefined };
+    cells: scope.cells ? new Set(scope.cells) : undefined,
+    superInfo: superInfo ? { ...superInfo, static: true } : undefined };
+  if (e.name) clsScope.locals.add(e.name);
   const clsLines: string[] = [
     `let __cls = Value::object(vec![("__call".to_string(), ${ctorFn})]);`,
   ];
-  if (e.name) clsLines.push(`__cls.set("name", Value::str(${rustStr(e.name)}));`);
+  // Static inheritance: base statics fill in under derived ones.
+  if (e.super)
+    clsLines.push(`rt::merge_statics(&__cls, &(${emitExpr(env, scope, e.super)}));`);
+  if (e.name) {
+    clsLines.push(`__cls.set("name", Value::str(${rustStr(e.name)}));`);
+    // Class-name self-reference in static field initializers and
+    // static blocks binds the class object, not the module static
+    // whose LazyLock initializer is running (re-entry deadlocks).
+    clsLines.push(`let mut ${identLocal(e.name)} = __cls.clone();`);
+  }
   for (const m of statics) {
     if (m.kind === "staticBlock") {
       clsLines.push(`{ let __this = __cls.clone(); ${emitStmts(env, { ...clsScope, thisName: "__this" }, m.body ?? [])} }`);
     } else if (m.kind === "field") {
       clsLines.push(`__cls.set(&${keyOf(m, clsScope)}, ${m.value ? emitExpr(env, clsScope, m.value) : "Value::Undefined"});`);
     } else {
-      const v = methodValue(m, "__cls");
+      const v = methodValue(m, "__cls", true);
       if (v) clsLines.push(`__cls.set(&${keyOf(m, clsScope)}, ${v});`);
     }
   }
@@ -1457,6 +1668,48 @@ export function emitStmts(env: EmitEnv, scope: Scope, stmts: Stmt[]): string {
   return prebind + stmts.map((s) => emitStmt(env, scope, s)).filter(Boolean).join("\n");
 }
 
+/** TS namespace body -> statements populating the namespace object
+ *  at `target` (a Rust expr evaluating to the object). Exported
+ *  members become object members; exported bindings that are
+ *  assigned inside the body are shared cells exposed through
+ *  getter/setter pairs, so Ns.x stays a live binding. */
+export function emitNamespaceBody(env: EmitEnv, scope: Scope, name: string,
+                                  body: Stmt[], target: string): string {
+  const exported: { local: string; exported: string }[] = [];
+  for (const s of body)
+    if (s.k === "export" && !s.from)
+      for (const n of s.names)
+        if (n.local !== "*") exported.push(n);
+  const assigned = assignedNames(body);
+  const live = exported.filter((n) => assigned.has(n.local))
+    .map((n) => n.local);
+  const inner = childScope(scope);
+  inner.predeclared = undefined;
+  inner.locals.add(name);
+  inner.cells = new Set([...(inner.cells ?? []),
+    ...analyzeCellsStmts(body)]);
+  inner.hoistedVars ??= new Set();
+  for (const n of live) {
+    inner.locals.add(n); inner.cells.add(n); inner.hoistedVars.add(n);
+  }
+  const prelude = target === identLocal(name) ? ""
+    : `let mut ${identLocal(name)} = ${target}.clone();`;
+  const prebind = live.map((n) =>
+    `let mut ${identLocal(n)} = Value::cell(Value::Undefined);`).join("\n");
+  const code = emitStmts(env, inner, body);
+  const sets = exported.map((n) => {
+    if (live.includes(n.local)) {
+      const id = identLocal(n.local);
+      return `${target}.set(${rustStr("__get_" + n.exported)}, ` +
+        `{ let mut ${id} = ${id}.clone(); Value::func(move |__a: &[Value]| ${id}.get("__cell")) });\n` +
+        `${target}.set(${rustStr("__set_" + n.exported)}, ` +
+        `{ let mut ${id} = ${id}.clone(); Value::func(move |__a: &[Value]| ${id}.set("__cell", rt::arg(__a, 0))) });`;
+    }
+    return `${target}.set(${rustStr(n.exported)}, ${emitName(env, inner, n.local)});`;
+  }).join("\n");
+  return `{ ${prelude}\n${prebind}\n${code}\n${sets} }`;
+}
+
 export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
   switch (s.k) {
     case "empty": return "";
@@ -1648,8 +1901,19 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
       inner.breakLabel = scope.pendingLabel ?? `__loop${loopSeq++}`; inner.loopLabel = inner.breakLabel;
       const bind = bindForLeft(env, inner, s.left, "__item");
-      if (s.await) loss(env, "T1", "aot/for-await", "for-await emitted as plain for-of over resolved values");
       const lbl = `'${sanitizeMod(inner.breakLabel!)}: `;
+      if (s.await) {
+        // Async iterator protocol: obtain iterator once, await each
+        // next() result, bind value until done; the cleanup guard
+        // calls iterator.return() on break/return/throw and is
+        // disarmed on natural exhaustion.
+        return `{ let __it = rt::async_iterator(&(${emitExpr(env, scope, s.right)})); ` +
+          `let mut __guard = rt::iterator_cleanup(&__it); ` +
+          `${lbl}loop { let __res = rt::await_value(rt::iterator_next(&__it)); ` +
+          `if rt::iterator_done(&__res) { __guard.disarm(); break; } ` +
+          `let __item = rt::iterator_value(&__res); ${bind} ` +
+          `${emitStmts(env, inner, s.body)} } }`;
+      }
       return `${lbl}for __item in (${emitExpr(env, scope, s.right)}).iter_values() { ${bind} ${emitStmts(env, inner, s.body)} }`;
     }
     case "forIn": {
@@ -1862,11 +2126,25 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
         : `let mut ${identLocal(s.name)} = Value::object(vec![${pairs.join(", ")}]);`;
     }
     case "namespace": {
-      loss(env, "T1", "aot/namespace",
-        `namespace '${s.name}' body emitted inline; exported members not addressable as ${s.name}.x`);
-      const inner = childScope(scope);
-      inner.predeclared = undefined;
-      return `{ ${emitStmts(env, inner, s.body)} }`;
+      // Addressable namespace object; repeated declarations merge
+      // into the same object (TS declaration merging).
+      const id = identLocal(s.name);
+      const cell = scope.cells?.has(s.name);
+      const target = cell ? `${id}.get("__cell")` : id;
+      let decl: string;
+      if (scope.predeclared?.has(s.name)) {
+        decl = `${id}.set("__cell", Value::object(vec![]));`;
+      } else if (scope.locals.has(s.name)) {
+        decl = `if !matches!(${target}, Value::Object(_)) { ` +
+          (cell ? `${id}.set("__cell", Value::object(vec![]));`
+            : `${id} = Value::object(vec![]);`) + " }";
+      } else {
+        scope.locals.add(s.name);
+        decl = cell
+          ? `let mut ${id} = Value::cell(Value::object(vec![]));`
+          : `let mut ${id} = Value::object(vec![]);`;
+      }
+      return `${decl}\n${emitNamespaceBody(env, scope, s.name, s.body, target)}`;
     }
     case "export":
       return "";

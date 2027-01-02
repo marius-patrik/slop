@@ -8,7 +8,7 @@ import type { ExportKind } from "./emit";
 export type ModuleInfo = {
   id: string;
   exports: Map<string, { kind: ExportKind; local: string; from?: string;
-    fromResolved?: string | null }>;
+    fromResolved?: string | null; typeOnly?: boolean }>;
   declKinds: Map<string, ExportKind>;
   /** type-only declaration names (interface/alias): erased, no Rust item */
   typeNames: Set<string>;
@@ -39,6 +39,8 @@ export function declKindsOf(mod: Module): Map<string, ExportKind> {
     if (s.k === "fnDecl") kinds.set(s.name, "fn");
     else if (s.k === "classDecl") kinds.set(s.name, "class");
     else if (s.k === "enum") kinds.set(s.name, "value");
+    else if (s.k === "namespace" && !kinds.has(s.name))
+      kinds.set(s.name, "value");
     else if (s.k === "var") {
       for (const d of s.decls) {
         const names: string[] = [];
@@ -61,7 +63,7 @@ export function moduleInfoOf(mod: Module): ModuleInfo {
     // Multiple `export * from ...` must not overwrite each other.
     const key = e.exported === "*" ? `*:${e.from ?? ""}` : e.exported;
     exports.set(key, { kind: declKinds.get(local) ?? "value", local, from: e.from,
-      fromResolved: e.fromResolved });
+      fromResolved: e.fromResolved, typeOnly: e.typeOnly });
   }
   if (declKinds.has("__default") && !exports.has("default"))
     exports.set("default", { kind: declKinds.get("__default")!, local: "__default" });

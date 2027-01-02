@@ -10,7 +10,11 @@ import { isCopyFile, isEmitFile, moduleRustPath } from "../aot/functions";
 import { moduleInfoOf, type ModuleInfo } from "../aot/module-info";
 
 export type Wf1Resolution =
-  | { target: string; origin: string; local: string; host?: string }
+  | { target: string; origin: string; local: string; host?: string;
+      /** module-level `let`/`var`: Rust path of the shared mutex
+       *  static, so component assignment writes the same cell wf1
+       *  functions read/write (`__rt_mutex_set(&<mutex>, v)`) */
+      mutex?: string }
   | { reason: string };
 
 export type Wf1Resolver = (moduleId: string, imported: string) => Wf1Resolution;
@@ -110,6 +114,7 @@ export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
       : kind === "mutex"
         ? `__rt_mutex_get(&${path}::${member})`
         : `(*${path}::${member}).clone()`;
-    return { target, origin: r.moduleId, local: r.local };
+    return { target, origin: r.moduleId, local: r.local,
+      ...(kind === "mutex" ? { mutex: `${path}::${member}` } : {}) };
   };
 }

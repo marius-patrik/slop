@@ -498,6 +498,79 @@ Top remaining: host-import 118, dynamic-import 78 across stages,
 host-component-semantics 36, wf2/host-binding 24, wf2/host-embed 23,
 asset-import 18, namespace-value 17, assign-target 17,
 suspense-fallback 16, super 15, zod refine 13, wf1-stub 13.
+Losses iteration 6 (2027-01-02, VM recount workers=2 then 1 over
+DockFlow a67d168d8, read-only verified, two runs byte-identical
+bundle sha b5c8d96d): **346 total losses** (483 -> 346; T1 325,
+T2 21). Root-fixed: namespace-value 17 -> 0, namespace-member
+5 -> 0, convert/namespace 6 -> 0 (real namespace objects from
+star-expanded export resolution; TS namespace objects with live
+bindings), super 15 -> 0 (super(args) constructs base at call
+point, merge + super member/getter dispatch, static super),
+assign-target 17 -> 5 + update-target 7 -> 0 (module let/var
+cells are the wf1 mutex statics; remainder closure-capture
+assignment), suspense-fallback 16 -> 0 (fallback renders for
+pending lazy/promise children; React.lazy cached/suspends),
+asset-import 18 -> 0 (side-effect CSS provided as data: app scan
+set or node_modules sheet parsed into class/selector tables),
+wf1-stub 13 -> 0 (type-only exports erased in IR, no stub),
+host-binding 24 -> 23 (provided import-then-export no loss),
+dynamic-import 78 -> 52 (one site one loss across stages by
+file+specifier; dynamic-imported data files are emitted modules —
+the old file+line dedupe had hidden 96 yaml sites as 2).
+Components partitioned like wf1 bins: topo-ordered wf2-bin-*
+crates (module SCCs atomic, 400 modules / 2.5MB caps; 91 bins at
+DockFlow scale) + wf2-rt (support/icons/stubs/child state, one
+definition), root facade at the single-crate paths, cross-bin
+refs name the owning bin. Driver peak memory: emitted wf2 code
+dropped + gc before bundle emit. Whole components workspace
+cargo check clean on VM (91 bins + wf2-rt + facade + functions
+crates as deps, -j1, exit 0) — first verified whole-components
+compile; it exposed and fixed snake-colliding module files
+(GroupHeaderActions vs group-header-actions) and style-local
+clones of closure-bound names.
+Top remaining: host-import 118, dynamic-import 52,
+host-component-semantics 36, wf2/host-binding 23, wf2/host-embed
+23, zod refine 13, bigint 9, zod max 9, capture-mutation 7,
+for-await 7, zod enum 6, instanceof 5, assign-target 5,
+jsx-no-hook 5, rest <=2 each named in losses.json.
+Losses iteration 7 (2027-01-02, VM recount workers=2 then 1 over
+DockFlow a67d168d8, read-only verified, two runs byte-identical
+bundle sha 53615e2f): **242 total losses** (346 -> 242; T1 237,
+T2 5). Root-fixed: host-component-semantics 36 -> 5 (compound
+interpreter owns anchor placement with collision flip/shift,
+roving highlight/typeahead, modal focus trap + outside dismiss,
+slider/scroll/resizable/dnd drag + keyboard sensors, toast
+timer/swipe, form constraint validation, toolbar/menubar roving,
+panel height-animation spec; TUI keydown routing + trap Tab +
+outside-press; remainder dnd-kit SortableContext/DndContext
+pointer sensors/collision 4 + cmdk root 1), host-embed 23 -> 15
+(embed content expansion monaco/tiptap/xterm/xyflow lines/nodes;
+remainder editor/canvas interaction chrome: monaco 11, xyflow 3,
+tiptap 1), zod refine 13 -> 2 (byte-length, cross-field
+arithmetic, multi-return validators exact; remainder bounded-JSON
+walk x2), zod max 9 -> 0, zod enum 6 -> 0, bigint 9 -> 0
+(arbitrary-precision Value::BigInt both emitters + zod),
+capture-mutation 7 -> 0 + assign-target 5 -> 0 (capture cells
+module-init/namespace/wf2 forward-capture), for-await 7 -> 0
+(async iterator protocol, return() cleanup on break/throw),
+instanceof 5 -> 0 (prototype chain), jsx-no-hook 5 -> 0
+(parameter-default JSX element objects), unresolved-name 1 -> 0.
+Functions workspace cargo check clean (10m14s -j1) and whole
+components workspace cargo check clean (22m17s -j1), exit 0 both.
+Named corners: for-await return() errors suppressed in Drop guard;
+instanceof identity by class name/chain; Rune keydown routing is
+a surface obligation (TUI implements it).
+Remaining exact: host-import 118 (sharp 61 libvips formats, pg 17
+wire protocol, embedded-postgres 6, DB/network/browser/native
+named per package), dynamic-import 52 (19 non-literal specifiers,
+33 partial host namespaces: clipper2 9, pg 6, sharp 5, tauri 7,
+harfbuzz 2, seti 2, wisp/mermaid 1 each), wf2/host-binding 23
+(vgpu 16 WebGPU, trpc/ai/shaka/jassub/pdfjs partials),
+wf2/host-embed 15, host-component-semantics 5, rest <=2 each
+(generator/hook-host/ambient-declare/class/tailwind-unknown/
+unresolved-import/procedure-raw/zod refine+transform 2 each,
+router/child/handler/import-meta/this/zod regex-cycle-lazy 1
+each) named in losses.json.
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 

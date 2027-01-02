@@ -194,3 +194,34 @@ describe("convert driver", () => {
 function bundleHasNoTimestamp(json: string): boolean {
   return !/"(generatedAt|timestamp|convertedAt)"/.test(json);
 }
+
+describe("dynamic-import loss dedupe", () => {
+  test("one site one loss across stages; distinct sites kept", async () => {
+    const { sortLosses } = await import(
+      "../../packages/kernel/src/convert/driver/index");
+    const l = (construct: string, file: string, line: number,
+      message: string) => ({ tier: "T1" as const, construct, file, line, message });
+    const out = sortLosses([
+      l("convert/dynamic-import", "a.ts", 59,
+        "dynamic import() with a non-literal specifier cannot resolve"),
+      l("aot/dynamic-import", "a.ts", 1,
+        "dynamic import() with a non-literal specifier emitted as pending"),
+      l("convert/dynamic-import", "b.tsx", 175,
+        "dynamic import('@tauri-apps/api/event') resolves to a partial host namespace"),
+      l("wf2/dynamic-import", "b.tsx", 45,
+        "dynamic import('@tauri-apps/api/event') has no emitted module"),
+      // Two distinct non-literal sites in one file stay two.
+      l("convert/dynamic-import", "c.ts", 10,
+        "dynamic import() with a non-literal specifier cannot resolve"),
+      l("convert/dynamic-import", "c.ts", 20,
+        "dynamic import() with a non-literal specifier cannot resolve"),
+      l("aot/dynamic-import", "c.ts", 1,
+        "dynamic import() with a non-literal specifier emitted as pending"),
+      l("aot/dynamic-import", "c.ts", 1,
+        "dynamic import() with a non-literal specifier emitted as pending"),
+    ]);
+    expect(out.length).toBe(4);
+    expect(out.filter((x) => x.file === "a.ts")[0]!.construct)
+      .toBe("convert/dynamic-import");
+  });
+});

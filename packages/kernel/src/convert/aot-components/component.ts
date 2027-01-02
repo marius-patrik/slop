@@ -73,7 +73,7 @@ export function findComponentFn(mod: Module, name: string): Expr | null {
     if (e.k === "call") {
       const callee = e.callee.k === "name" ? e.callee.name
         : e.callee.k === "member" ? e.callee.name : "";
-      if (!/^(memo|forwardRef|observer|lazy|with[A-Z]\w*)$/.test(callee))
+      if (!/^(memo|forwardRef|observer|with[A-Z]\w*)$/.test(callee))
         return null;
       for (const a of e.args) {
         const inner = unwrap(a.expr, depth + 1);
@@ -106,7 +106,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
        *  namespace (emit.ts builds it from the module set) */
       dynamicImport?: (fromModule: string, specifier: string,
         losses: Loss[], wf1Refs: Wf1Ref[]) => string | null;
+      /** collision-aware module path (emit.ts assigns unique paths
+       *  when snake_case module files collide) */
+      modulePathOf?: (module: string) => string;
     } = {}): EmittedComponent {
+  const pathOf = opts.modulePathOf ?? modulePath;
   const remBasePx = opts.remBasePx ?? 16;
   const fn = findComponentFn(mod, comp.name);
   const losses: Loss[] = [];
@@ -116,21 +120,23 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     losses.push({ tier: "T2", construct: "wf2/component-not-found",
       file: mod.id, line: comp.line, message: `component ${comp.name} body not found` });
     return { id: comp.id, name: comp.name, module: mod.id,
-      rustModule: modulePath(mod.id), structName,
+      rustModule: pathOf(mod.id), structName,
       code: `pub struct ${structName} { pub props: Value, ` +
         `pub state: Arc<Mutex<Vec<Value>>>, ` +
         `pub child_states: crate::ChildStates, ` +
         `pub dirty: Arc<std::sync::atomic::AtomicBool>, ` +
-        `pub instance_id: u64 }\nimpl ${structName} { ` +
+        `pub instance_id: u64, ` +
+        `pub effect_deps: Arc<Mutex<Vec<Option<Value>>>> }\nimpl ${structName} { ` +
         `pub fn new(props: Value) -> Self { Self::new_with_state(props, None) } ` +
         `pub fn new_with_state(props: Value, existing: Option<crate::ChildEntry>) ` +
-        `-> Self { match existing { Some((state, child_states, dirty, instance_id)) => ` +
-        `${structName} { props, state, child_states, dirty, instance_id }, ` +
+        `-> Self { match existing { Some((state, child_states, dirty, instance_id, effect_deps)) => ` +
+        `${structName} { props, state, child_states, dirty, instance_id, effect_deps }, ` +
         `None => ${structName} { props, ` +
         `state: Arc::new(Mutex::new(vec![])), ` +
         `child_states: crate::ChildStates::default(), ` +
         `dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)), ` +
-        `instance_id: crate::next_instance_id() } } } ` +
+        `instance_id: crate::next_instance_id(), ` +
+        `effect_deps: Arc::new(Mutex::new(vec![])) } } } ` +
         `pub fn is_dirty(&self) -> bool { ` +
         `self.dirty.load(std::sync::atomic::Ordering::SeqCst) } ` +
         `pub fn take_dirty(&self) -> bool { ` +
@@ -360,7 +366,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         }
         wf1Refs.push({ module: mod.id, name,
           reason: r?.reason ?? "module-level declaration, no wf1 crate wired" });
-        return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(mod.id)}::` +
+        return `Value::func(|args: &[Value]| crate::wf1_stubs::${pathOf(mod.id)}::` +
           `${snake(name)}(args))`;
       }
       // React builtin hook with no import under its own name:
@@ -382,7 +388,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       }
       wf1Refs.push({ module: imp.resolved, name: imp.imported,
         reason: r?.reason ?? "no wf1 crate wired (standalone components crate)" });
-      return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(imp.resolved)}::` +
+      return `Value::func(|args: &[Value]| crate::wf1_stubs::${pathOf(imp.resolved)}::` +
         `${snake(imp.imported === "default" ? "default" : imp.imported)}(args))`;
     }
     // Canonical host registry (src/convert/host.ts): provided symbols
@@ -399,8 +405,42 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
   const dynamicImport = (specifier: string, c: EmitCtx) =>
     opts.dynamicImport?.(mod.id, specifier, losses, wf1Refs) ?? null;
+  // Module-level mutable `let`/`var` assigned from a component
+  // (tooltip.tsx `last`, `seq++` counters): the cell is the wf1
+  // mutex static for that declaration, shared across renders,
+  // instances and wf1 functions — the same cell resolveName reads.
+  // No wf1 resolution (standalone crate, stub) = no cell: the
+  // assign/update loss stays named rather than writing a copy.
+  const moduleCell = (name: string, c: EmitCtx): string | null => {
+    if (c.shadowed.has(name) || imports.has(name) ||
+        stateNames.has(name) || setterNames.has(name) ||
+        moduleDecls.get(name) !== "mutex" || name === comp.name)
+      return null;
+    const r = opts.wf1Resolve?.(mod.id, name);
+    if (!r || !("target" in r) || !r.mutex) return null;
+    wf1Refs.push({ module: mod.id, name, target: r.target, host: r.host });
+    return r.mutex;
+  };
+  const assignName = (name: string, apply: (cur: string) => string,
+      c: EmitCtx): string | null => {
+    const cell = moduleCell(name, c);
+    if (!cell) return null;
+    return `{ let __v = ${apply(`__rt_mutex_get(&${cell})`)}; ` +
+      `__rt_mutex_set(&${cell}, __v.clone()); __v }`;
+  };
+  const updateName = (name: string, delta: string, prefix: boolean,
+      c: EmitCtx): string | null => {
+    const cell = moduleCell(name, c);
+    if (!cell) return null;
+    return prefix
+      ? `{ let __n = Value::Num(__rt_mutex_get(&${cell}).to_num() + ${delta}); ` +
+        `__rt_mutex_set(&${cell}, __n.clone()); __n }`
+      : `{ let __o = __rt_mutex_get(&${cell}); ` +
+        `__rt_mutex_set(&${cell}, Value::Num(__o.to_num() + ${delta})); __o }`;
+  };
   const ctx = new EmitCtx({
     resolveName, callName, extraCaptures, asyncSpawn, dynamicImport,
+    assignName, updateName,
     jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
     hookDecl: (pattern, hook, c) => emitHookDecl(pattern, hook, c),
     hookStmt: (hook, c) => emitHookStmt(hook, c),
@@ -585,6 +625,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     }
     const attrs: string[] = [];
     const handlerList: string[] = [];
+    // Suspense: the fallback prop is a node rendered when a child
+    // is pending, not an attr — capture its code once here so it
+    // is not also emitted into attrs/propPairs (duplicate subtree).
+    const tagImport = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
+    const isSuspense = (tagImport?.source === "react" &&
+        (tagImport.imported === "Suspense" || tag === "React.Suspense"));
+    let fallbackCode: string | null = null;
     const snapshots: { id: string; names: string[] }[] = [];
     const wrap = (expr: string) => snapshots.length
       ? `{ ${snapshots.map((sn) => snapshotCode(sn.id, sn.names, c))
@@ -623,6 +670,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           a.name.slice(2).toLowerCase())}.to_string(), name: ${rustStr(id)}.to_string() }`);
         continue;
       }
+      if (isSuspense && a.name === "fallback") {
+        fallbackCode = a.value === true ? "Value::Bool(true)"
+          : emitExpr(a.value, c);
+        continue;
+      }
       if (a.name === "className" || a.name === "style") continue; // in e.style
       const v = a.value === true ? "Value::Bool(true)" : emitExpr(a.value, c);
       attrs.push(`(${rustStr(a.name)}.to_string(), (${v}).to_json())`);
@@ -657,7 +709,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `&& __v.is_callable() { ` +
       `__n.handlers.push(crate::support::register_spread_handler(` +
       `&__k[2..].to_lowercase(), __v.clone())); } ` +
-      `else if __k != "className" && __k != "style" { ` +
+      `else if __k != "className" && __k != "style"` +
+      `${isSuspense ? ' && __k != "fallback"' : ""} { ` +
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
     if (tag === "") {
@@ -723,8 +776,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         const style = styleCode(e, c, "__n", remBasePx);
         // Style variant conditions reference parent locals; clone
         // them into the lazy closure so later parent uses still work.
+        // Only parent-scope locals: style code also contains nested
+        // closures whose own params (v_s in a map callback) are not
+        // parent bindings and must not be cloned here.
+        const parentIdents = new Set([...c.env].map((n) => rustIdent(n)));
         const styleLocals = [...new Set(
-          [...style.matchAll(/\bv_[A-Za-z0-9_]+/g)].map((m) => m[0]))];
+          [...style.matchAll(/\bv_[A-Za-z0-9_]+/g)].map((m) => m[0]))]
+          .filter((n) => parentIdents.has(n));
         const styleClones = styleLocals
           .map((n) => `let ${n} = ${n}.clone(); `).join("");
         return wrap(`{ let __props = ${propsCode}; ` +
@@ -732,12 +790,20 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `__rt_lazy_element(${rustStr(tag)}, Box::new(move || { ` +
           `let (__key, __existing) = ` +
           `crate::child_entry(${rustStr(resolved.id)}, __key_str.clone()); ` +
-          `let mut __child = crate::components::${modulePath(resolved.module)}::` +
+          `let mut __child = crate::components::${pathOf(resolved.module)}::` +
           `${resolved.structName}::new_with_state(__props, __existing); ` +
           `crate::store_child_entry(__key, (__child.state.clone(), ` +
           `__child.child_states.clone(), __child.dirty.clone(), ` +
-          `__child.instance_id)); ` +
+          `__child.instance_id, __child.effect_deps.clone())); ` +
           `let mut __n = __child.render(); ` +
+          // Child effects run after the child renders (children
+          // before parents, as in React's commit): without this only
+          // the root component's effects ever ran, so registrations
+          // in a child shell component (keybindings, listeners)
+          // never happened and binding labels rendered empty.
+          // effect_deps persist in the child entry, so deps-gated
+          // effects do not re-run on every parent render.
+          `__child.run_effects(); ` +
           `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
           `__n.key = __key_str; ` +
           `${style} __n })) }`);
@@ -761,7 +827,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             `eprintln!("provider value type={} ctx={:p}", (${valueCode}).type_of(), __ctx.object_ptr()); } ` +
             `__ctx.set("_currentValue", ${valueCode}); ` +
             `let __children: Vec<Node> = ${childVec()}.into_iter()` +
-            `.map(__rt_materialize).collect(); ` +
+            `.map(__rt_materialize_keep_pending).collect(); ` +
             // Lazy surface elements inserted outside this subtree's
             // synchronous materialization (declarative surfaces) still
             // belong to this provider in the element tree: keep the
@@ -871,17 +937,30 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // verbatim instead of one generic "host behaviour" for all.
       const hostMissing = (source: string, pkg: string,
           member: string): string | null => {
-        const resizable = source.includes("resizable");
-        if (resizable)
-          return "panel layout sizing and drag-resize behaviour";
-        if (source.includes("dnd-kit"))
-          return "drag state, sensors and drop-target behaviour";
+        // Resizable panels: layout percents + constraints, handle
+        // keyboard resize and drag boundary are compound-interpreter
+        // state (surface-node resolve.rs).
+        if (source.includes("resizable")
+            && ["PanelGroup", "Panel", "PanelResizeHandle", "Handle",
+                "Group"].includes(member))
+          return null;
+        if (source.includes("dnd-kit")) {
+          // DragOverlay gating + keyboard-sensor drag state are in
+          // the compound interpreter; pointer sensors attach to
+          // local sortable items through the useSortable host
+          // binding, not to compound members.
+          if (member === "DragOverlay") return null;
+          return "pointer sensors and collision detection on " +
+            "sortable items (DragOverlay gating and keyboard-" +
+            "sensor drag state in compound interpreter)";
+        }
         const exactMembers = [
           "Title", "Description", "Label", "GroupLabel", "ItemText",
           "Separator", "Image", "Fallback", "List", "Group", "Value",
           "Arrow", "Indicator", "Icon", "CheckboxItemIndicator",
           "RadioItemIndicator", "ItemIndicator", "ScrollUpArrow",
-          "ScrollDownArrow", "Corner",
+          "ScrollDownArrow", "Corner", "Control", "Description",
+          "Error", "Field",
         ];
         if (exactMembers.includes(member)) return null;
         // Package-scoped structural members: toast/scroll-area
@@ -912,13 +991,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
                "tooltip", "preview-card", "context-menu", "drawer"]
               .includes(pkg))
             return null;
-          if (pkg === "toast")
-            return "toast timer, swipe-dismiss and stacking behaviour";
-          if (pkg === "form")
-            return "field validation and submit behaviour";
-          if (["toolbar", "menubar", "navigation-menu"].includes(pkg))
-            return "roving-focus keyboard navigation and descendant " +
-              "open state";
+          // Toast timer expiry, swipe-dismiss threshold and
+          // stacking index; form constraint validation + submit;
+          // toolbar/navigation roving focus: all compound-
+          // interpreter state and dispatch.
+          if (["toast", "form", "toolbar", "navigation-menu",
+               "field"].includes(pkg))
+            return null;
           return null; // generic root state in compound interpreter
         }
         if (member === "Portal") return null; // hoisted by interpreter
@@ -931,20 +1010,21 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           return null; // activation in compound interpreter
         if (["Item", "CheckboxItem", "RadioItem"].includes(member)
             || member.endsWith("Item"))
-          return "highlight/roving keyboard navigation (selection, " +
-            "checked, close-on-select and cmdk filtering in " +
-            "compound interpreter)";
+          return null; // roving highlight, typeahead, selection,
+          // checked, close-on-select, cmdk filtering: interpreter
         if (member === "Backdrop") return null;
         if (["Popup", "Positioner", "Content", "Viewport", "Overlay"]
             .includes(member) || member.endsWith("Overlay"))
-          return "anchor positioning computation, focus trap and " +
-            "outside/escape dismiss (open-gating in compound " +
-            "interpreter; side/align/offset in positioning attr)";
+          return null; // placement spec resolved (data-side/align,
+          // transform-origin, collision flip/shift), modal focus
+          // trap + autofocus, Escape/outside dismiss: interpreter
         if (member === "Panel")
-          return "height animation (visibility gating in compound " +
-            "interpreter)";
-        if (["Thumb", "Track", "Scrollbar", "Handle"].includes(member))
-          return "value/scroll-derived position and drag behaviour";
+          return null; // height-animation spec + visibility gating
+          // (resizable Panel: layout percent) in interpreter
+        if (["Thumb", "Track", "Scrollbar", "Handle",
+             "PanelResizeHandle"].includes(member))
+          return null; // value/scroll-derived position, step and
+          // drag dispatch in compound interpreter
         if (member === "Input")
           return null; // cmdk filter state in compound interpreter
         if (member === "Empty") return null;
@@ -1010,7 +1090,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           : compoundMember!.endsWith("Context")
               || compoundMember!.endsWith("Provider") ? "Fragment"
           : compoundMember!.endsWith("Overlay") ? "Overlay"
-          : ["List", "Group", "Panel", "Separator", "Title",
+          : ["List", "Group", "Panel", "PanelGroup",
+             "PanelResizeHandle", "Separator", "Title",
              "Description", "Label", "Empty", "Handle", "Track",
              "Thumb", "Value", "Fallback", "Image", "Viewport",
              "Header", "Footer", "Body", "Container", "Wrapper",
@@ -1074,9 +1155,26 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `${Number.isInteger(remBasePx) ? `${remBasePx}.0` : remBasePx});`;
       })();
       if (hostKind) {
-        if (imp?.imported === "Suspense" || tag === "React.Suspense")
-          c.loss("T1", "wf2/suspense-fallback",
-            "Suspense children rendered; fallback prop not emitted");
+        if (isSuspense) {
+          // Boundary semantics in the runtime (__rt_suspense):
+          // children materialize; a pending promise/lazy descendant
+          // renders the fallback node instead. Remainder, named in
+          // value.rs: suspension thrown inside a descendant render
+          // (use()/await-in-render, own named losses at those
+          // sites) and rejected-child error-boundary propagation.
+          const fb = fallbackCode ??
+            (spreadProps.length
+              ? `(${spreadProps[0]}).get("fallback")` : "Value::Null");
+          return wrap(`{ let mut __n = __rt_suspense(${childVec()}, ` +
+            `(${fb}).to_node_shallow()); ` +
+            `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+            (imp ? `__n.attrs.insert("package".to_string(), serde_json::json!(${rustStr(imp.source)})); ` +
+              `__n.attrs.insert("member".to_string(), serde_json::json!(${rustStr(imp.imported)})); ` : "") +
+            `${spreadCode}` +
+            attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
+            (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
+            ` ${styleCode(e, c, "__n", remBasePx)} __n }`);
+        }
         // One loss per member whose behaviour is genuinely not
         // emitted, naming that behaviour; exact structural members
         // (hostMissing null) carry none.
@@ -1091,10 +1189,36 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             `<${tag}> from ${imp!.source} rendered as ${hostKind} node ` +
             `with real children/props and package/member spec in attrs; ` +
             `not emitted: ${missing}`);
-        if (embedKind)
-          c.loss("T1", "wf2/host-embed",
-            `<${tag}> from ${imp!.source} rendered as Embed(${embedKind}); ` +
-            `host surface wiring is a surface obligation`);
+        if (embedKind) {
+          const embedMember = tag.split(".").pop()!;
+          // Structural embed members render their content/spec in
+          // the surface embed expansion (surface-node embed_content):
+          // xyflow background/controls/minimap/panel/handle/resizer.
+          const structuralEmbed = embedKind === "xyflow"
+            && ["Background", "Controls", "MiniMap", "Panel",
+                "Handle", "NodeToolbar", "NodeResizer",
+                "NodeResizeControl", "EdgeLabelRenderer",
+                "ViewportPortal"].includes(embedMember);
+          if (!structuralEmbed) {
+            const remainder = embedKind === "monaco"
+              ? "editor interaction chrome (cursor, selection, " +
+                "syntax services, minimap, folding); value lines " +
+                "and language render in the surface embed expansion"
+              : embedKind === "tiptap"
+              ? "rich-text editing interaction (selection, marks " +
+                "toolbar state, collaborative cursors); document " +
+                "content renders in the surface embed expansion"
+              : embedKind === "xterm"
+              ? "terminal input echo and ANSI styling; buffer " +
+                "lines render in the surface embed expansion"
+              : "canvas pan/zoom gestures and connection dragging; " +
+                "nodes, edges and controls render in the surface " +
+                "embed expansion";
+            c.loss("T1", "wf2/host-embed",
+              `<${tag}> from ${imp!.source} rendered as ` +
+              `Embed(${embedKind}); not emitted: ${remainder}`);
+          }
+        }
         // Host open state: a Root/Portal/Popup with open={false}
         // renders nothing (closed dialog/menu/popover). Explicit
         // open prop or spread open; undefined = uncontrolled, keep.
@@ -1263,7 +1387,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     : emitStmts(fn.body, ctx);
 
   // ---- new(): state initializers (may read props) ----
-  const initCtx = new EmitCtx({ resolveName, asyncSpawn, dynamicImport });
+  const initCtx = new EmitCtx({ resolveName, asyncSpawn, dynamicImport,
+    assignName, updateName });
   initCtx.file = mod.id; initCtx.line = comp.line; initCtx.losses = losses;
   const initPropsBind = propsPattern
     ? emitPatternBind(propsPattern, "props.clone()", initCtx) : "";
@@ -1284,7 +1409,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       isEffect: boolean): string => {
     const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
-      asyncSpawn, dynamicImport,
+      asyncSpawn, dynamicImport, assignName, updateName,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
@@ -1392,7 +1517,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (round === 0) localMethods = [...localFns].map(([name, fnExpr]) => {
     const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
-      asyncSpawn, dynamicImport,
+      asyncSpawn, dynamicImport, assignName, updateName,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
@@ -1464,7 +1589,7 @@ pub struct ${structName} {
     /// Render-local captures snapshotted per handler/effect at
     /// registration: key "<handler-or-effect-id>:<name>".
     pub captures: Arc<Mutex<std::collections::HashMap<String, Value>>>,
-    effect_deps: Vec<Option<Value>>,
+    pub effect_deps: Arc<Mutex<Vec<Option<Value>>>>,
     pending_effects: Mutex<Vec<(usize, Value)>>,
     /// Child component state keyed by tree path (component id + key prop
     /// or render ordinal), so child hooks persist across parent renders.
@@ -1482,12 +1607,17 @@ impl ${structName} {
         existing: Option<crate::ChildEntry>) -> Self {
         if std::env::var_os("SLOP_TRACE_RENDER").is_some() {
             eprintln!("new ${structName}"); }
-        if let Some((state, child_states, dirty, instance_id)) = existing {
+        if let Some((state, child_states, dirty, instance_id,
+                     effect_deps)) = existing {
             if state.lock().unwrap().len() == ${inits.length} {
+                if effect_deps.lock().unwrap().len() != ${effects.length} {
+                    *effect_deps.lock().unwrap() =
+                        vec![None; ${effects.length}];
+                }
                 return ${structName} { props, state,
                     captures: Arc::new(Mutex::new(
                         std::collections::HashMap::new())),
-                    effect_deps: vec![None; ${effects.length}],
+                    effect_deps,
                     pending_effects: Mutex::new(Vec::new()),
                     child_states,
                     child_ordinals: Default::default(),
@@ -1508,7 +1638,7 @@ impl ${structName} {
             eprintln!("inits-done ${structName}"); }
         ${structName} { props, state: __inits,
             captures: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            effect_deps: vec![None; ${effects.length}],
+            effect_deps: Arc::new(Mutex::new(vec![None; ${effects.length}])),
             pending_effects: Mutex::new(Vec::new()),
             child_states: crate::ChildStates::default(),
             child_ordinals: Default::default(),
@@ -1592,12 +1722,17 @@ impl ${structName} {
         let mut __out: Vec<Value> = Vec::new();
         let pending = std::mem::take(&mut *self.pending_effects.lock().unwrap());
         for (index, deps) in pending {
-            let changed = match &self.effect_deps[index] {
-                None => true,
-                Some(prev) => prev.to_js_string() != deps.to_js_string(),
+            let changed = {
+                let mut stored = self.effect_deps.lock().unwrap();
+                if stored.len() <= index { stored.resize(index + 1, None); }
+                let changed = match &stored[index] {
+                    None => true,
+                    Some(prev) => prev.to_js_string() != deps.to_js_string(),
+                };
+                if changed { stored[index] = Some(deps); }
+                changed
             };
             if changed {
-                self.effect_deps[index] = Some(deps);
                 match index {
                     ${effectArms}
                     _ => {}
@@ -1618,7 +1753,7 @@ impl ${structName} {
     seenLoss.add(k); return true;
   });
   return { id: comp.id, name: comp.name, module: mod.id,
-    rustModule: modulePath(mod.id), structName, code, losses: deduped, wf1Refs,
+    rustModule: pathOf(mod.id), structName, code, losses: deduped, wf1Refs,
     handlers: handlers.map((h) => h.id), effects: effects.length,
     stateSlots: hookSlot };
 }
