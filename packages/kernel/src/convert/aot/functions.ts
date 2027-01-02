@@ -14,8 +14,8 @@ import { discoverFiles } from "../frontend/project";
 import { lowerModule } from "../frontend/lower";
 import { loadAliases, makeResolver } from "../frontend/resolve";
 import {
-  emitExpr, emitFnBody, emitImportValue, emitInterface, emitStmts,
-  emitTypedWrapper,
+  bindPattern, emitExpr, emitFnBody, emitImportValue, emitInterface,
+  emitStmts, emitTypedWrapper, identLocal,
   loss, makeEnv, rustStr, sanitizeIdent, sanitizeMod, schemaForType,
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
@@ -896,15 +896,33 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
             lines.push(`pub fn ${id}_call(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(*${id}).clone(), __args) }`);
           }
         } else {
-          const names: string[] = [];
-          collectPatternNames(d.pattern as never, names);
+          // Bind the pattern once, exactly as a local declaration
+          // does (array index, nested, rename, default, rest and
+          // computed keys all via bindPattern), in one shared tmp:
+          // the initializer, computed keys and defaults evaluate
+          // exactly once, in pattern order, and a default may
+          // reference an earlier binding as the local bindPattern
+          // just bound. Each name then gets its own static of the
+          // same kind a plain declaration would (const: value,
+          // let/var: mutex), extracting from the bound tmp object
+          // (an internal name->value map, not the source value).
+          const collected: string[] = [];
+          collectPatternNames(d.pattern as never, collected);
+          const names = [...new Set(collected)].filter((n) => n !== "_");
           const tmp = `__destructure_${lines.length}`;
-          lines.push(`static ${tmp}: LazyLock<Value> = LazyLock::new(|| ${init});`);
+          const bindScope = { locals: new Set<string>() };
+          const bound = bindPattern(env, bindScope, d.pattern,
+            `(${init})`, true);
+          const pairs = names.map((n) =>
+            `(${rustStr(n)}.to_string(), ${identLocal(n)})`).join(", ");
+          const trace = `if std::env::var_os("SLOP_TRACE_INIT").is_some() { eprintln!("static ${mod.id}#${names.join(",")}"); } `;
+          lines.push(`static ${tmp}: LazyLock<Value> = LazyLock::new(|| { ${trace}${bound} Value::object(vec![${pairs}]) });`);
           for (const n of names) {
-            lines.push(`pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| (*${tmp}).clone().get(${rustStr(n)}));`);
+            const extract = `(*${tmp}).clone().get(${rustStr(n)})`;
+            lines.push(s.kind === "const"
+              ? `pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| ${extract});`
+              : `pub static ${sanitizeIdent(n)}: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(${extract}));`);
           }
-          loss(env, "T1", "aot/top-level-destructure",
-            `top-level destructuring (${names.join(", ")}) emitted as per-name extraction by key; array patterns extract by name, not index`);
         }
       }
     } else if (s.k === "export" && s.default) {

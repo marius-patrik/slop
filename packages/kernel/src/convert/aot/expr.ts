@@ -56,7 +56,16 @@ export class EmitCtx {
   breakLabel: string | null = null;
   /** Labeled body block of a `for`; `continue` breaks it so step runs. */
   continueLabel: string | null = null;
+  /** Innermost loop label; `continue` targets it explicitly (a
+   *  switch is also a Rust loop, so a bare `continue` inside one
+   *  would continue the switch, not the enclosing loop). */
+  loopLabel: string | null = null;
   inLoop = false;
+  /** Names pre-bound as cells by an enclosing switch CaseBlock
+   *  (shared lexical scope across cases): a declaration directly
+   *  in a case body assigns the cell instead of shadowing it.
+   *  Cleared on entering any nested lexical scope. */
+  predeclared = new Set<string>();
   /** Inside a try body/catch: crossing return/break/continue capture. */
   tryFlow: { label: string; var: string } | null = null;
   breakDepth = 0;
@@ -84,7 +93,9 @@ export class EmitCtx {
     c.captureStore = this.captureStore;
     c.breakLabel = this.breakLabel;
     c.continueLabel = this.continueLabel;
+    c.loopLabel = this.loopLabel;
     c.inLoop = this.inLoop;
+    c.predeclared = new Set(this.predeclared);
     c.inClosure = this.inClosure;
     c.asyncCtx = this.asyncCtx;
     c.tryFlow = this.tryFlow;
@@ -339,10 +350,15 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
         }
         if (pat.rest) {
           ctx.env.add(pat.rest);
-          lines.push(`let mut ${rustIdent(pat.rest)} = { let __src = ${src}.clone(); ` +
+          const restVal = `{ let __src = ${src}.clone(); ` +
             `let __excl: Vec<String> = vec![${excluded.join(", ")}]; ` +
             `Value::obj(__src.keys().iter().filter(|__k| !__excl.contains(__k))` +
-            `.map(|__k| (__k.as_str(), __src.member(__k))).collect::<Vec<_>>()) };`);
+            `.map(|__k| (__k.as_str(), __src.member(__k))).collect::<Vec<_>>()) }`;
+          lines.push(declare
+            ? `let mut ${rustIdent(pat.rest)} = ${ctx.cells.has(pat.rest) ? `Value::cell(${restVal})` : restVal};`
+            : ctx.cells.has(pat.rest)
+              ? `${rustIdent(pat.rest)}.set_member("__cell", ${restVal});`
+              : `${rustIdent(pat.rest)} = ${restVal};`);
         }
         break;
       }
@@ -355,8 +371,13 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
         });
         if (pat.rest) {
           ctx.env.add(pat.rest);
-          lines.push(`let mut ${rustIdent(pat.rest)} = ` +
-            `__rt_method(&${src}, "slice", &[Value::Num(${pat.items.length}.0)]);`);
+          const restVal =
+            `__rt_method(&${src}, "slice", &[Value::Num(${pat.items.length}.0)])`;
+          lines.push(declare
+            ? `let mut ${rustIdent(pat.rest)} = ${ctx.cells.has(pat.rest) ? `Value::cell(${restVal})` : restVal};`
+            : ctx.cells.has(pat.rest)
+              ? `${rustIdent(pat.rest)}.set_member("__cell", ${restVal});`
+              : `${rustIdent(pat.rest)} = ${restVal};`);
         }
         break;
       case "default":
@@ -625,7 +646,9 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       const inner = ctx.child();
       inner.cells = new Set([...ctx.cells, ...analyzeCells(e)]);
       inner.returnKind = "value";
-      inner.breakLabel = null; inner.continueLabel = null; inner.inLoop = false;
+      inner.breakLabel = null; inner.continueLabel = null;
+      inner.loopLabel = null; inner.inLoop = false;
+      inner.predeclared = new Set();
       inner.inClosure = true;
       inner.asyncCtx = !!e.async;
       inner.tryFlow = null; inner.breakDepth = 0; inner.continueDepth = 0;
@@ -798,12 +821,29 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
             continue;
           }
         }
+        // Switch CaseBlock binding: pre-bound as a cell at switch
+        // entry, so the declaration assigns it (bare `var x;` does
+        // not reset it, bare `let x;` initializes undefined).
+        const names = [...patternNames(d.pattern)];
+        if (names.length &&
+            names.every((n) => ctx.predeclared.has(n) ||
+              (s.kind === "var" && ctx.env.has(n)))) {
+          if (!d.init && s.kind === "var") continue;
+          out.push(emitPatternBind(d.pattern,
+            d.init ? emitExpr(d.init, ctx) : "Value::Undefined",
+            ctx, false));
+          continue;
+        }
         out.push(emitPatternBind(d.pattern,
           d.init ? emitExpr(d.init, ctx) : "Value::Undefined", ctx));
       }
       return out.join("\n");
     }
     case "fnDecl": {
+      // Switch CaseBlock fnDecl is lexical (TDZ until its case
+      // executes): assign the pre-bound cell when it runs.
+      if (ctx.predeclared.has(s.name))
+        return `${rustIdent(s.name)}.set_member("__cell", ${emitExpr(s.fn, ctx)});`;
       // Self-recursive declarations: the name is not bound while the
       // closure is created, so it must not be captured (E0425
       // `let mut v_tick = v_tick.clone()`). Self-reference resolves via
@@ -825,10 +865,14 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
         ? `let mut ${rustIdent(s.name)} = Value::cell(${code});`
         : `let mut ${rustIdent(s.name)} = ${code};`;
     }
-    case "classDecl":
+    case "classDecl": {
       ctx.env.add(s.name);
       ctx.loss("T2", "wf2/class", `class ${s.name} not emitted`);
-      return `let mut ${rustIdent(s.name)} = host(${rustStr("class:" + s.name)});`;
+      const hostVal = `host(${rustStr("class:" + s.name)})`;
+      return ctx.predeclared.has(s.name)
+        ? `${rustIdent(s.name)}.set_member("__cell", ${hostVal});`
+        : `let mut ${rustIdent(s.name)} = ${hostVal};`;
+    }
     case "return": {
       const v = s.value ? emitExpr(s.value, ctx) : "Value::Undefined";
       if (ctx.tryFlow)
@@ -838,44 +882,60 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       return ctx.returnKind === "node"
         ? `return (${v}).to_node();` : `return ${v};`;
     }
-    case "if":
-      return `if ${emitExpr(s.cond, ctx)}.truthy() { ${emitStmts(s.then, ctx.child())} }` +
-        (s.else ? ` else { ${emitStmts(s.else, ctx.child())} }` : "");
-    case "block": return `{ ${emitStmts(s.body, ctx.child())} }`;
+    case "if": {
+      const thenCtx = ctx.child(); thenCtx.predeclared = new Set();
+      const elseCtx = ctx.child(); elseCtx.predeclared = new Set();
+      return `if ${emitExpr(s.cond, ctx)}.truthy() { ${emitStmts(s.then, thenCtx)} }` +
+        (s.else ? ` else { ${emitStmts(s.else, elseCtx)} }` : "");
+    }
+    case "block": {
+      const inner = ctx.child(); inner.predeclared = new Set();
+      return `{ ${emitStmts(s.body, inner)} }`;
+    }
     case "while": {
       const inner = ctx.child();
       const label = ctx.pendingLabel ?? `__loop${switchSeq++}`;
-      inner.breakLabel = label; inner.continueLabel = null; inner.inLoop = true;
+      inner.breakLabel = label; inner.continueLabel = null;
+      inner.loopLabel = label; inner.inLoop = true;
+      inner.predeclared = new Set();
       inner.breakDepth++; inner.continueDepth++; inner.pendingLabel = null;
       return `'${label}: while ${emitExpr(s.cond, ctx)}.truthy() { ${emitStmts(s.body, inner)} }`;
     }
     case "doWhile": {
       const inner = ctx.child();
       const label = ctx.pendingLabel ?? `__loop${switchSeq++}`;
-      inner.breakLabel = label; inner.continueLabel = null; inner.inLoop = true;
+      inner.breakLabel = label; inner.continueLabel = null;
+      inner.loopLabel = label; inner.inLoop = true;
+      inner.predeclared = new Set();
       inner.breakDepth++; inner.continueDepth++; inner.pendingLabel = null;
       return `'${label}: loop { ${emitStmts(s.body, inner)} ` +
         `if !${emitExpr(s.cond, ctx)}.truthy() { break; } }`;
     }
     case "for": {
-      const init = !s.init ? ""
-        : "k" in s.init && (s.init as Stmt).k === "var"
-          ? emitStmt(s.init as Stmt, ctx)
-          : `let _ = ${emitExpr(s.init as Expr, ctx)};`;
       // Body in a labeled block so `continue` still runs the step.
+      // Init/cond/step/body share the for scope (a for-let does not
+      // leak past the loop, and shadows a same-named case binding).
       const label = `__for${switchSeq++}`;
       const loopLabel = ctx.pendingLabel ?? `__loop${switchSeq++}`;
       const inner = ctx.child();
-      inner.breakLabel = loopLabel; inner.continueLabel = label; inner.inLoop = true;
+      inner.breakLabel = loopLabel; inner.continueLabel = label;
+      inner.loopLabel = loopLabel; inner.inLoop = true;
+      inner.predeclared = new Set();
       inner.breakDepth++; inner.continueDepth++; inner.pendingLabel = null;
-      return `{ ${init} '${loopLabel}: while ${s.cond ? `${emitExpr(s.cond, ctx)}.truthy()` : "true"} { ` +
+      const init = !s.init ? ""
+        : "k" in s.init && (s.init as Stmt).k === "var"
+          ? emitStmt(s.init as Stmt, inner)
+          : `let _ = ${emitExpr(s.init as Expr, inner)};`;
+      return `{ ${init} '${loopLabel}: while ${s.cond ? `${emitExpr(s.cond, inner)}.truthy()` : "true"} { ` +
         `'${label}: { ${emitStmts(s.body, inner)} } ` +
-        `${s.step ? `let _ = ${emitExpr(s.step, ctx)};` : ""} } }`;
+        `${s.step ? `let _ = ${emitExpr(s.step, inner)};` : ""} } }`;
     }
     case "forOf": case "forIn": {
       const inner = ctx.child();
       const loopLabel = ctx.pendingLabel ?? `__loop${switchSeq++}`;
-      inner.breakLabel = loopLabel; inner.continueLabel = null; inner.inLoop = true;
+      inner.breakLabel = loopLabel; inner.continueLabel = null;
+      inner.loopLabel = loopLabel; inner.inLoop = true;
+      inner.predeclared = new Set();
       inner.breakDepth++; inner.continueDepth++; inner.pendingLabel = null;
       const left = s.left as Stmt;
       let bind: string;
@@ -893,41 +953,80 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
         `'${loopLabel}: for __item in __a.lock().unwrap().clone() { ${bind} ${emitStmts(s.body, inner)} } }`;
     }
     case "switch": {
-      ctx.loss("T1", "wf2/switch", "switch lowered to if-chain without fallthrough");
+      // JS semantics, not an if-chain: discriminant once (outer
+      // scope), CaseBlock shared lexical scope instantiated
+      // (direct declarations in any case pre-bound as cells), case
+      // tests in source order until the first strict match (a
+      // middle default does not
+      // stop test evaluation; it is the entry point only when
+      // nothing matches), then bodies from the entry index in
+      // order, falling through until break/return/continue.
+      // Break targets the switch loop; continue keeps the
+      // enclosing loop's label/continueLabel.
+      const id = switchSeq++;
+      const label = `__switch${id}`;
       const disc = emitExpr(s.disc, ctx);
-      const label = `__switch${switchSeq++}`;
-      const inner = ctx.child(); inner.breakLabel = label;
+      const inner = ctx.child();
+      inner.breakLabel = label;
       inner.breakDepth++;
-      let out = `'${label}: { let __disc = ${disc}; `;
-      let first = true;
-      for (const c of s.cases) {
-        if (c.test) {
-          out += `${first ? "if" : "else if"} __rt_eq(&__disc, &${emitExpr(c.test, ctx)}).truthy() ` +
-            `{ ${emitStmts(c.body, inner.child())} } `;
-          first = false;
-        } else {
-          out += `${first ? "" : "else "}{ ${emitStmts(c.body, inner.child())} }`;
+      inner.pendingLabel = null;
+      const declared = new Set<string>();
+      for (const c of s.cases) for (const stmt of c.body) {
+        if (stmt.k === "var") {
+          for (const d of stmt.decls)
+            for (const n of patternNames(d.pattern))
+              // A `var` naming an existing binding is that binding,
+              // not a CaseBlock lexical: do not shadow it.
+              if (stmt.kind !== "var" || !ctx.env.has(n))
+                declared.add(n);
+        } else if (stmt.k === "fnDecl") {
+          declared.add(stmt.name);
+        } else if (stmt.k === "classDecl" || stmt.k === "enum") {
+          declared.add(stmt.name);
         }
       }
-      return out + "}";
+      inner.predeclared = declared;
+      for (const n of declared) {
+        inner.env.add(n);
+        inner.cells.add(n);
+      }
+      const prebind = [...declared].map((n) =>
+        `let mut ${rustIdent(n)} = Value::cell(Value::Undefined);`)
+        .join("\n");
+      const defaultIdx = s.cases.findIndex((c) => !c.test);
+      const tests = s.cases.map((c, i) => c.test
+        ? `if __start${id} < 0 && __disc${id}.strict_eq(&(${emitExpr(c.test, inner)})) { __start${id} = ${i}; }`
+        : "").filter(Boolean).join("\n");
+      const bodies = s.cases.map((c, i) => {
+        const body = emitStmts(c.body, inner);
+        return body ? `if __start${id} <= ${i} { ${body} }` : "";
+      }).filter(Boolean).join("\n");
+      return `{ let __disc${id} = ${disc}; ${prebind} ` +
+        `let mut __start${id}: i64 = -1; ${tests} ` +
+        `if __start${id} < 0 { __start${id} = ${defaultIdx >= 0 ? defaultIdx : s.cases.length}; } ` +
+        `'${label}: loop { ${bodies} break; } }`;
     }
     case "try": {
       const id = ++switchSeq;
       const label = `__try${id}`, flowVar = `__flow${id}`;
       const bodyCtx = ctx.child();
+      bodyCtx.predeclared = new Set();
       bodyCtx.tryFlow = { label, var: flowVar };
       bodyCtx.breakDepth = 0; bodyCtx.continueDepth = 0;
       bodyCtx.labels = new Set(); bodyCtx.pendingLabel = null;
       const body = emitStmts(s.body, bodyCtx);
       const catchCtx = ctx.child();
+      catchCtx.predeclared = new Set();
       catchCtx.tryFlow = { label, var: flowVar };
       catchCtx.breakDepth = 0; catchCtx.continueDepth = 0;
       catchCtx.labels = new Set(); catchCtx.pendingLabel = null;
       const bind = s.catchParam
         ? emitPatternBind(s.catchParam, "__err.clone()", catchCtx) : "";
       const catchCode = s.catchBody ? emitStmts(s.catchBody, catchCtx) : "";
+      const finallyCtx = ctx.child();
+      finallyCtx.predeclared = new Set();
       const finallyCode = s.finallyBody
-        ? emitStmts(s.finallyBody, ctx.child()) : "";
+        ? emitStmts(s.finallyBody, finallyCtx) : "";
       const flow = crossingFlow([s.body, s.catchBody ?? []]);
       const arms: string[] = [];
       if (flow.ret) arms.push(ctx.returnKind === "node"
@@ -935,7 +1034,9 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       if (flow.brk && ctx.breakLabel) arms.push(`2 => break '${ctx.breakLabel}`);
       if (flow.cont && (ctx.continueLabel || ctx.inLoop))
         arms.push(ctx.continueLabel
-          ? `3 => break '${ctx.continueLabel}` : "3 => continue");
+          ? `3 => break '${ctx.continueLabel}`
+          : ctx.loopLabel ? `3 => continue '${ctx.loopLabel}`
+          : "3 => continue");
       const reemit = ctx.tryFlow
         ? `if ${flowVar}.0 != 0 { ${ctx.tryFlow.var} = ${flowVar}; ` +
           `break '${ctx.tryFlow.label}; }`
@@ -971,6 +1072,10 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
     }
     case "continue": {
       const lbl = s.label ? rustIdent(s.label) : undefined;
+      // Labelled continue to a C-style for still runs its step.
+      if (lbl && lbl === ctx.loopLabel && ctx.continueLabel &&
+          !ctx.tryFlow)
+        return `break '${ctx.continueLabel};`;
       if (lbl && ctx.labels.has(lbl)) return `continue '${lbl};`;
       if (ctx.tryFlow && (lbl || ctx.continueDepth === 0)) {
         if (lbl) ctx.loss("T1", "wf2/try-labelled-continue",
@@ -981,6 +1086,7 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       }
       if (lbl) return `continue '${lbl};`;
       if (ctx.continueLabel) return `break '${ctx.continueLabel};`;
+      if (ctx.loopLabel) return `continue '${ctx.loopLabel};`;
       if (ctx.inLoop) return "continue;";
       ctx.loss("T1", "wf2/continue-outside-loop",
         "continue outside loop dropped");
@@ -1001,11 +1107,16 @@ export function emitStmt(s: Stmt, ctx: EmitCtx): string {
       ctx.env.add(s.name);
       const members = s.members.map((m, i) =>
         `(${rustStr(m.name)}, ${m.value ? emitExpr(m.value, ctx) : `Value::Num(${i}.0)`})`);
-      return `let mut ${rustIdent(s.name)} = Value::obj(vec![${members.join(", ")}]);`;
+      const enumVal = `Value::obj(vec![${members.join(", ")}])`;
+      return ctx.predeclared.has(s.name)
+        ? `${rustIdent(s.name)}.set_member("__cell", ${enumVal});`
+        : `let mut ${rustIdent(s.name)} = ${enumVal};`;
     }
-    case "namespace":
+    case "namespace": {
       ctx.loss("T1", "wf2/namespace", `namespace ${s.name} body emitted inline`);
-      return emitStmts(s.body, ctx);
+      const inner = ctx.child(); inner.predeclared = new Set();
+      return emitStmts(s.body, inner);
+    }
     case "export": return "";
     case "unsupported":
       ctx.loss("T2", `wf2/unsupported-${s.construct}`,

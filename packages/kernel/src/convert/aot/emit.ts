@@ -202,6 +202,13 @@ export type Scope = {
   /** fnDecls already assigned at stmt-list top (referenced before
    *  their declaration line): declaration statement is a no-op */
   earlyFnAssigned?: Set<string>;
+  /** Names pre-bound as cells by an enclosing switch CaseBlock
+   *  (shared lexical scope across cases): a declaration directly in
+   *  a case body assigns the cell instead of shadowing it, so a
+   *  later case entered by fallthrough/entry sees the binding.
+   *  Cleared on entering any nested lexical scope (block, loop,
+   *  try, function), where a same-named declaration shadows. */
+  predeclared?: Set<string>;
   /** exported name -> host re-export (export { X as Y } from 'pkg'
    *  where pkg is not an emitted module): item is the host value */
   hostReexports?: Map<string, { source: string; local: string }>;
@@ -220,6 +227,8 @@ export function childScope(scope: Scope): Scope {
     hoistedVars: scope.hoistedVars ? new Set(scope.hoistedVars) : undefined,
     earlyFnAssigned: scope.earlyFnAssigned
       ? new Set(scope.earlyFnAssigned) : undefined,
+    predeclared: scope.predeclared
+      ? new Set(scope.predeclared) : undefined,
     hostReexports: scope.hostReexports };
 }
 
@@ -1044,7 +1053,7 @@ export function bindPattern(env: EmitEnv, scope: Scope, pat: Pattern,
       }
       if (pat.rest) {
         lines.push(bindPattern(env, scope, { k: "name", name: pat.rest },
-          `Value::object(${obj}.keys().into_iter().filter(|k| !vec![${taken.join(", ")}].contains(k)).map(|k| { let v = ${obj}.get(&k); (k, v) }).collect())`, decl));
+          `Value::object(${obj}.keys().into_iter().filter(|__k| !vec![${taken.join(", ")}].contains(__k)).map(|__k| { let __v = ${obj}.get(&__k); (__k, __v) }).collect())`, decl));
       }
       return lines.join("\n");
     }
@@ -1072,7 +1081,7 @@ export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "f
   inner.tryFlow = undefined; inner.breakDepth = 0; inner.continueDepth = 0;
   inner.labels = new Set(); inner.continueLabel = undefined;
   inner.pendingLabel = undefined; inner.breakLabel = undefined;
-  inner.loopLabel = undefined;
+  inner.loopLabel = undefined; inner.predeclared = undefined;
   inner.cells = new Set([...(scope.cells ?? []), ...analyzeCells(fn)]);
   const prologue = paramPrologue(env, inner, fn.params);
   // Hoist `var` bindings to function top (undefined until assigned),
@@ -1454,6 +1463,21 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     case "expr": return `let _ = ${emitExpr(env, scope, s.expr)};`;
     case "var":
       return s.decls.map((d) => {
+        // Switch CaseBlock binding: pre-bound as a cell at switch
+        // entry (shared scope across cases), so the declaration
+        // assigns the cell; a bare `var x;` does not reset it, a
+        // bare `let x;` initializes it to undefined.
+        if (scope.predeclared?.size) {
+          const names = [...patternNames(d.pattern)]
+            .filter((n) => n !== "_");
+          if (names.length &&
+              names.every((n) => scope.predeclared!.has(n))) {
+            if (!d.init && s.kind === "var") return "";
+            return bindPattern(env, scope, d.pattern,
+              d.init ? emitExpr(env, scope, d.init)
+                : "Value::Undefined", false);
+          }
+        }
         // Self-recursive binding: const walk = () => walk(). The cell
         // must exist before the initializer closure captures it.
         if (d.pattern.k === "name" && d.init &&
@@ -1495,6 +1519,13 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       }).join("\n");
     case "fnDecl": {
       if (scope.earlyFnAssigned?.has(s.name)) return "";
+      // Switch CaseBlock fnDecl is lexical (TDZ until its case
+      // executes, unlike a plain block): assign the pre-bound
+      // cell when the declaration statement runs.
+      if (scope.predeclared?.has(s.name))
+        return `${identLocal(s.name)}.set("__cell", ${s.fn.k === "fn"
+          ? emitFnExpr(env, scope, s.fn)
+          : emitExpr(env, scope, s.fn)});`;
       if (scope.hoistFnCells?.has(s.name) && s.fn.k === "fn") {
         const code = emitFnExpr(env, scope, s.fn);
         return `${identLocal(s.name)}.set("__cell", ${code});`;
@@ -1548,8 +1579,8 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.fn)};`;
     }
     case "classDecl": {
-      const prebound = scope.hoistedVars?.has(s.name)
-        && scope.cells?.has(s.name);
+      const prebound = scope.predeclared?.has(s.name) ||
+        (scope.hoistedVars?.has(s.name) && scope.cells?.has(s.name));
       scope.locals.add(s.name);
       return prebound
         ? `${identLocal(s.name)}.set("__cell", ${emitExpr(env, scope, s.class)});`
@@ -1562,14 +1593,22 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       return `return ${v};`;
     }
     case "if": {
-      const then = emitStmts(env, childScope(scope), s.then);
-      const els = s.else ? emitStmts(env, childScope(scope), s.else) : "";
+      const thenScope = childScope(scope);
+      thenScope.predeclared = undefined;
+      const then = emitStmts(env, thenScope, s.then);
+      const elseScope = childScope(scope);
+      elseScope.predeclared = undefined;
+      const els = s.else ? emitStmts(env, elseScope, s.else) : "";
       return `if (${emitExpr(env, scope, s.cond)}).truthy() { ${then} }${els ? ` else { ${els} }` : ""}`;
     }
-    case "block":
-      return `{ ${emitStmts(env, childScope(scope), s.body)} }`;
+    case "block": {
+      const inner = childScope(scope);
+      inner.predeclared = undefined;
+      return `{ ${emitStmts(env, inner, s.body)} }`;
+    }
     case "for": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       let init = "";
       if (s.init) {
         init = "k" in s.init && ["var", "expr"].includes((s.init as Stmt).k)
@@ -1603,6 +1642,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     }
     case "forOf": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       inner.breakDepth = (scope.breakDepth ?? 0) + 1;
       inner.continueDepth = (scope.continueDepth ?? 0) + 1;
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
@@ -1614,6 +1654,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     }
     case "forIn": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       inner.breakDepth = (scope.breakDepth ?? 0) + 1;
       inner.continueDepth = (scope.continueDepth ?? 0) + 1;
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
@@ -1624,6 +1665,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     }
     case "while": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       inner.breakDepth = (scope.breakDepth ?? 0) + 1;
       inner.continueDepth = (scope.continueDepth ?? 0) + 1;
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
@@ -1633,6 +1675,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     }
     case "doWhile": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       inner.breakDepth = (scope.breakDepth ?? 0) + 1;
       inner.continueDepth = (scope.continueDepth ?? 0) + 1;
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
@@ -1641,56 +1684,83 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       return `${lbl}loop { ${emitStmts(env, inner, s.body)} if !(${emitExpr(env, scope, s.cond)}).truthy() { break; } }`;
     }
     case "switch": {
-      // Group fallthrough-empty cases with the next non-empty body.
-      const groups: { tests: (Expr | undefined)[]; body: Stmt[] }[] = [];
-      let pending: (Expr | undefined)[] = [];
-      for (const c of s.cases) {
-        pending.push(c.test);
-        if (c.body.length && !(c.body.length === 1 && c.body[0]!.k === "break")) {
-          groups.push({ tests: pending, body: c.body.filter((b) => !(b.k === "break" && !b.label)) });
-          pending = [];
-        } else if (c.body.length) {
-          groups.push({ tests: pending, body: [] });
-          pending = [];
-        }
-      }
-      if (pending.length) groups.push({ tests: pending, body: [] });
-      if (containsKind(s.cases, new Set(["continue"])))
-        loss(env, "T1", "aot/switch-continue", "continue inside switch emitted as break of switch block");
+      // JS semantics, not an if-chain: evaluate the discriminant
+      // once (in the outer scope), instantiate the CaseBlock's
+      // shared lexical scope (every direct declaration in any case
+      // pre-bound as a cell), then
+      // evaluate case tests in source order until the first strict
+      // match -- a default in the middle does not stop test
+      // evaluation, it is only remembered as the entry point when
+      // nothing matches. Bodies then execute from the entry index
+      // in order, falling through until break/return/continue.
+      // Unlabeled break targets the switch loop; continue keeps
+      // the enclosing loop's label/continueLabel from the outer
+      // scope (the switch does not replace them).
+      const id = loopSeq++;
+      const discCode = emitExpr(env, scope, s.disc);
       const switchScope = childScope(scope);
       switchScope.breakDepth = (scope.breakDepth ?? 0) + 1;
-      switchScope.breakLabel = `__switch${loopSeq++}`;
-      const arms = groups.map((g) => {
-        const cond = g.tests.some((t) => t === undefined)
-          ? "true"
-          : g.tests.map((t) => `__disc.strict_eq(&(${emitExpr(env, scope, t!)}))`).join(" || ");
-        return `if ${cond} { ${emitStmts(env, childScope(switchScope), g.body)} }`;
-      });
-      // else-if chain in order; default (true) must be last resort: reorder
-      // so explicit cases test first, default arm becomes final else.
-      const explicit = groups.map((g, i) => ({ g, arm: arms[i]! }))
-        .filter(({ g }) => !g.tests.some((t) => t === undefined));
-      const dflt = groups.find((g) => g.tests.some((t) => t === undefined));
-      let chain = explicit.map(({ arm }) => arm).join(" else ");
-      if (dflt) {
-        const body = emitStmts(env, childScope(switchScope), dflt.body);
-        chain = chain ? `${chain} else { ${body} }` : `{ ${body} }`;
+      switchScope.breakLabel = `__switch${id}`;
+      switchScope.pendingLabel = undefined;
+      const declared = new Set<string>();
+      for (const c of s.cases) for (const stmt of c.body) {
+        if (stmt.k === "var") {
+          for (const d of stmt.decls)
+            for (const n of patternNames(d.pattern))
+              // A `var` already bound in the enclosing function
+              // (hoisted/param/capture) is that binding, not a
+              // CaseBlock lexical: do not shadow it with a cell,
+              // so its value persists after the switch.
+              if (n !== "_" && (stmt.kind !== "var" ||
+                  (!scope.locals.has(n) &&
+                   !scope.hoistedVars?.has(n))))
+                declared.add(n);
+        } else if (stmt.k === "fnDecl") {
+          declared.add(stmt.name);
+        } else if (stmt.k === "classDecl" || stmt.k === "enum") {
+          declared.add(stmt.name);
+        }
       }
-      return `{ let __disc = ${emitExpr(env, scope, s.disc)}; '${switchScope.breakLabel}: loop { ${chain} break; } }`;
+      switchScope.predeclared = declared;
+      switchScope.cells ??= new Set();
+      for (const n of declared) {
+        switchScope.cells.add(n);
+        switchScope.locals.add(n);
+      }
+      const prebind = [...declared].map((n) =>
+        `let mut ${identLocal(n)} = Value::cell(Value::Undefined);`)
+        .join("\n");
+      const defaultIdx = s.cases.findIndex((c) => !c.test);
+      const tests = s.cases.map((c, i) => c.test
+        ? `if __start${id} < 0 && __disc${id}.strict_eq(&(${emitExpr(env, switchScope, c.test)})) { __start${id} = ${i}; }`
+        : "").filter(Boolean).join("\n");
+      const bodies = s.cases.map((c, i) => {
+        const body = c.body.map((stmt) => emitStmt(env, switchScope, stmt))
+          .filter(Boolean).join("\n");
+        return body ? `if __start${id} <= ${i} { ${body} }` : "";
+      }).filter(Boolean).join("\n");
+      return `{ let __disc${id} = ${discCode}; ${prebind} ` +
+        `let mut __start${id}: i64 = -1; ${tests} ` +
+        `if __start${id} < 0 { __start${id} = ${defaultIdx >= 0 ? defaultIdx : s.cases.length}; } ` +
+        `'${switchScope.breakLabel}: loop { ${bodies} break; } }`;
     }
     case "try": {
       const id = ++trySeq;
       const label = `__try${id}`, flowVar = `__flow${id}`;
       const bodyScope = childScope(scope);
       bodyScope.tryFlow = { label, var: flowVar };
+      bodyScope.predeclared = undefined;
       bodyScope.breakDepth = 0; bodyScope.continueDepth = 0;
       bodyScope.labels = new Set(); bodyScope.continueLabel = undefined;
       bodyScope.pendingLabel = undefined;
       const body = emitStmts(env, bodyScope, s.body);
+      const finallyScope = childScope(scope);
+      finallyScope.predeclared = undefined;
       const finallyBody = s.finallyBody
-        ? emitStmts(env, childScope(scope), s.finallyBody) : "";
+        ? emitStmts(env, finallyScope, s.finallyBody) : "";
       const catchScope = childScope(scope);
       catchScope.tryFlow = { label, var: flowVar };
+      catchScope.predeclared = undefined;
       catchScope.breakDepth = 0; catchScope.continueDepth = 0;
       catchScope.labels = new Set(); catchScope.continueLabel = undefined;
       catchScope.pendingLabel = undefined;
@@ -1741,6 +1811,11 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       return scope.breakLabel ? `break '${sanitizeMod(scope.breakLabel)};` : "break;";
     }
     case "continue": {
+      // Labelled continue to a C-style for still runs its step:
+      // break the labelled body block, do not continue the loop.
+      if (s.label && s.label === scope.loopLabel &&
+          scope.continueLabel && !scope.tryFlow)
+        return `break '${scope.continueLabel};`;
       if (s.label && scope.labels?.has(s.label))
         return `continue '${sanitizeMod(s.label)};`;
       if (scope.tryFlow && (s.label || (scope.continueDepth ?? 0) === 0)) {
@@ -1781,14 +1856,18 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
         }
         return `(${rustStr(m.name)}.to_string(), ${v})`;
       });
-      return scope.hoistedVars?.has(s.name) && scope.cells?.has(s.name)
+      return scope.predeclared?.has(s.name) ||
+          (scope.hoistedVars?.has(s.name) && scope.cells?.has(s.name))
         ? `${identLocal(s.name)}.set("__cell", Value::object(vec![${pairs.join(", ")}]));`
         : `let mut ${identLocal(s.name)} = Value::object(vec![${pairs.join(", ")}]);`;
     }
-    case "namespace":
+    case "namespace": {
       loss(env, "T1", "aot/namespace",
         `namespace '${s.name}' body emitted inline; exported members not addressable as ${s.name}.x`);
-      return `{ ${emitStmts(env, childScope(scope), s.body)} }`;
+      const inner = childScope(scope);
+      inner.predeclared = undefined;
+      return `{ ${emitStmts(env, inner, s.body)} }`;
+    }
     case "export":
       return "";
     case "unsupported":

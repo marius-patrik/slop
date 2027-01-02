@@ -199,6 +199,8 @@ describe("handler capture + compile-error classes (issue #111 fix track)", () =>
       }`, "Keys");
     expect(out.code).toContain("break '__switch");
     expect(out.code).not.toContain("\nbreak; }");
+    expect(out.losses.some((l) => l.construct === "wf2/switch"))
+      .toBe(false);
   });
 
   test("closure declaring y does not self-clone capture (no E0425)", () => {
@@ -217,6 +219,122 @@ describe("handler capture + compile-error classes (issue #111 fix track)", () =>
       }`, "Fade");
     expect(out.code).not.toContain("NaN");
   });
+});
+
+describe("wf2 switch semantics (fallthrough/default/continue)", () => {
+  test("executes with JS semantics, no wf2/switch loss", () => {
+    const src = `
+      export function Switcher() {
+        const out: string[] = [];
+        for (let i = 0; i < 5; i++) {
+          switch (i) {
+            case 0: out.push("0");
+            case 1: out.push("1"); break;
+            default: out.push("d");
+            case 2: out.push("2"); continue;
+            case 3: out.push("3"); break;
+            case 4: out.push("4");
+          }
+          out.push(";");
+        }
+        switch (9) {
+          case 1: out.push("one"); break;
+          default: out.push("def");
+          case 2: out.push("two"); break;
+          case 3: out.push("three");
+        }
+        switch (null as any) {
+          case undefined: out.push("undef"); break;
+          default: out.push("nulldef");
+        }
+        switch (1) {
+          case 1: const y = "Y"; const readY = () => y;
+          case 2: out.push(y + readY()); break;
+          default: out.push("no");
+        }
+        let n = 0;
+        while (n < 3) {
+          n++;
+          switch (n) {
+            case 2: continue;
+            default: out.push("w" + n);
+          }
+          out.push("end" + n);
+        }
+        let steps = 0;
+        outer: for (let i = 0; i < 3; i++) {
+          switch (i) {
+            case 1: continue outer;
+            default: steps += 10;
+          }
+          steps += 1;
+        }
+        out.push("" + steps);
+        var ww = 1;
+        switch (2) {
+          case 2: var ww = 2; break;
+        }
+        out.push("" + ww);
+        for (let i = 0; i < 3; i++) {
+          try {
+            switch (i) {
+              case 1: continue;
+              default: out.push("t" + i);
+            }
+          } catch (e) { out.push("catch"); }
+          out.push("end" + i);
+        }
+        switch (1) {
+          case 1:
+            try { out.push("in"); break; } finally { out.push("fin"); }
+          case 2: out.push("unreach");
+        }
+        switch (1) {
+          case 1:
+            switch (2) {
+              case 2: out.push("inner"); break;
+              default: out.push("id");
+            }
+            out.push("outer"); break;
+          default: out.push("od");
+        }
+        return <div>{out.join(",")}</div>;
+      }`;
+    const r = convertSource("src/Switcher.tsx", src);
+    const out = mkdtempSync(join(homedir(),
+      "workspace/tmp-work/wf2-switch-out-"));
+    const result = emitCrate([r.module], r.components, {
+      outDir: out,
+      crateName: "wf2-switch-proof",
+      surfaceNodePath: join(import.meta.dir, "..", "..",
+        "packages/surfaces/crates/surface-node"),
+      mainRs: `
+use wf2_switch_proof::components::src::switcher::Switcher;
+use wf2_switch_proof::support::*;
+fn text(node: &Node, out: &mut String) {
+    if let Some(t) = &node.text { out.push_str(t); }
+    for c in &node.children { text(c, out); }
+}
+fn main() {
+    let mut panel = Switcher::new(Value::obj(vec![]));
+    let mut s = String::new();
+    text(&panel.render(), &mut s);
+    println!("seq={}", s);
+}
+`,
+    });
+    expect(result.losses.filter((l) => l.construct === "wf2/switch"))
+      .toEqual([]);
+    const run = execSync(
+      `${process.env.HOME}/.cargo/bin/cargo run --offline`, {
+        cwd: out, encoding: "utf8", timeout: 300_000,
+        env: { ...process.env, CARGO_BUILD_JOBS: "2",
+          CARGO_TARGET_DIR: join(homedir(),
+            "workspace/tmp-work/wf2-async-target") },
+      });
+    expect(run).toContain(
+      "seq=0,1,;,1,;,2,3,;,4,;,def,two,nulldef,YY,w1,end1,w3,end3,22,2,t0,end0,t2,end2,in,fin,inner,outer");
+  }, 320_000);
 });
 
 describe("transitive capture through local fn in map closure", () => {
