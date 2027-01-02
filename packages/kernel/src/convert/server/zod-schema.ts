@@ -533,6 +533,21 @@ function zodConstructor(name: string, s: Suffix, e: Expr, st: ZodState): ZodResu
     }
     case "preprocess": case "pipe": {
       const inner = subSchema(e, s, name === "pipe" ? 0 : 1, st);
+      if (name === "pipe") {
+        const out = subSchema(e, s, 1, st);
+        if (inner.exact && out.exact
+          && JSON.stringify(out.schema) === JSON.stringify(inner.schema))
+          return inner;
+      } else {
+        // z.preprocess(v => v, schema): identity preprocess is exact
+        const fnArg = argExpr(e, s, 0);
+        const arrow = fnArg ? parseArrow(fnArg) : null;
+        const body = arrow ? blockReturn(arrow.body) : null;
+        if (arrow && body) {
+          const b = strip(body);
+          if (b.b - b.a === 1 && b.toks[b.a]?.v === arrow.param) return inner;
+        }
+      }
       loss(st, "T1", `zod/${name}`, e, s.at, `z.${name} transform semantics not in JSON Schema`);
       return { ...inner, exact: false };
     }
@@ -637,6 +652,897 @@ function objectSchema(a: Expr, e: Expr, st: ZodState, kind: string): ZodResult {
   if (required.length) schema.required = required;
   if (kind === "strictObject") schema.additionalProperties = false;
   return { schema, exact, optional: false };
+}
+
+// ---- .refine/.superRefine/.check predicates -> JSON Schema ----
+// Recognisable predicate shapes convert exactly; anything else returns
+// null and stays a T1 loss with its source carried (never approximated).
+// The base schema is context: it says whether .length is string or array
+// length, which properties exist for defined-count / cross-field enum
+// checks, and what .includes means.
+
+interface PredCtx {
+  param: string;
+  /** destructured parameter names -> property path from the value */
+  aliases: Map<string, string[]>;
+  base: JsonSchema;
+  st: ZodState;
+  depth: number;
+}
+
+interface Arrow { param: string; aliases: Map<string, string[]>; body: Expr }
+
+function parseArrow(raw: Expr): Arrow | null {
+  const e = strip(raw);
+  const t = e.toks;
+  const arrow = findTop(t, e.a, e.b, "=>");
+  if (arrow < 0) return null;
+  let a = e.a;
+  if (t[a]?.v === "async") return null; // async predicate: not a boolean shape
+  const aliases = new Map<string, string[]>();
+  let param = "";
+  if (t[a]?.v === "(" && matchAt(t, a) === arrow - 1 || (t[a]?.v === "(" && t[matchAt(t, a) + 1]?.v === ":")) {
+    const close = matchAt(t, a);
+    const parts = splitTop(t, a + 1, close);
+    if (parts.length === 0) return null;
+    const [pa, pb] = parts[0]!;
+    if (t[pa]?.v === "{") {
+      // destructured object parameter: ({ a, b: c }) => ...
+      param = "\0value";
+      for (const [x, y] of splitTop(t, pa + 1, matchAt(t, pa))) {
+        const colon = findTop(t, x, y, ":");
+        const eq = findTop(t, x, y, "=");
+        if (eq >= 0) return null; // defaults change presence semantics
+        const key = t[x]!.v;
+        const local = colon > x ? t[colon + 1]!.v : key;
+        if (t[x]?.v === "..." || !local) return null;
+        aliases.set(local, [key]);
+      }
+    } else if (t[pa]?.t === "id") {
+      param = t[pa]!.v;
+    } else return null;
+  } else if (arrow - a === 1 && t[a]?.t === "id") {
+    param = t[a]!.v;
+  } else return null;
+  return { param, aliases, body: { ...e, a: arrow + 1, b: e.b } };
+}
+
+/** Block body -> the single returned expression, or null. A block with
+ *  any other statement (guards, throws, locals) is not converted. */
+function blockReturn(body: Expr): Expr | null {
+  const e = strip(body);
+  const t = e.toks;
+  if (t[e.a]?.v !== "{" || matchAt(t, e.a) !== e.b - 1) return e;
+  let i = e.a + 1;
+  if (t[i]?.v !== "return") return null;
+  let end = e.b - 1;
+  if (t[end - 1]?.v === ";") end--;
+  if (findTop(t, i + 1, end, ";") >= 0) return null;
+  return { ...e, a: i + 1, b: end };
+}
+
+/** superRefine/check body: `if (cond) ctx.addIssue(...)` (optionally
+ *  braced, optionally with an else-free early return shape) is the
+ *  predicate `!cond`. Anything richer stays a loss. */
+function issueGuardPredicate(body: Expr): Expr | null {
+  const e = strip(body);
+  const t = e.toks;
+  if (t[e.a]?.v !== "{" || matchAt(t, e.a) !== e.b - 1) return null;
+  let i = e.a + 1;
+  const end = e.b - 1;
+  if (t[i]?.v !== "if" || t[i + 1]?.v !== "(") return null;
+  const condClose = matchAt(t, i + 1);
+  let j = condClose + 1;
+  if (t[j]?.v === "{") {
+    const blockEnd = matchAt(t, j);
+    if (blockEnd !== end - 1 && !(blockEnd === end - 2 && t[end - 1]?.v === ";")) return null;
+    j++;
+    var stmtEnd = blockEnd;
+  } else {
+    var stmtEnd = end;
+    if (t[stmtEnd - 1]?.v === ";") stmtEnd--;
+  }
+  // the guarded statement must only report an issue
+  const stmt = src({ ...e, a: j, b: stmtEnd });
+  if (!/\b(addIssue|issues\s*\.\s*push)\b/.test(stmt)) return null;
+  if (/\b(return|throw)\b/.test(stmt.replace(/addIssue|issues/g, ""))) {
+    // `return ctx.addIssue(...)` is fine; other returns are not
+    if (!/^\s*return\b[^;]*\b(addIssue|issues\s*\.\s*push)\b/.test(stmt)) return null;
+  }
+  return { ...e, a: i + 2, b: condClose }; // caller negates
+}
+
+function schemaAtPath(base: JsonSchema, path: string[]): JsonSchema | null {
+  let cur: JsonSchema = base;
+  for (const f of path) {
+    const props = cur.properties as Record<string, JsonSchema> | undefined;
+    if (!props || !(f in props)) return null;
+    cur = props[f]!;
+  }
+  return cur;
+}
+
+/** Wrap a constraint on value[path] as a schema on the value itself.
+ *  `required`: absent property makes the predicate false (or throws),
+ *  so presence is required. Otherwise absence satisfies the predicate
+ *  (e.g. `v.a !== 1`), encoded as not(required + violating value). */
+function wrapPath(path: string[], inner: JsonSchema, required: boolean): JsonSchema {
+  if (path.length === 0) return inner;
+  let cur = inner;
+  for (let i = path.length - 1; i >= 0; i--) {
+    const f = path[i]!;
+    if (!required && i === path.length - 1) {
+      cur = { anyOf: [{ not: { required: [f] } }, { properties: { [f]: cur } }] };
+    } else {
+      cur = { properties: { [f]: cur }, required: [f] };
+    }
+  }
+  return cur;
+}
+
+const isPlainObj = (v: unknown): v is JsonSchema =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Conjoin two schemas, merging keys where that is exact and falling
+ *  back to allOf on any conflict. */
+function mergeSchemas(a: JsonSchema, b: JsonSchema): JsonSchema {
+  const out: JsonSchema = { ...a };
+  for (const [k, v] of Object.entries(b)) {
+    if (!(k in out)) { out[k] = v; continue; }
+    const cur = out[k];
+    if (JSON.stringify(cur) === JSON.stringify(v)) continue;
+    const tightenMax = ["minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties"];
+    const tightenMin = ["maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties"];
+    if (tightenMax.includes(k) && typeof cur === "number" && typeof v === "number") {
+      out[k] = Math.max(cur, v); continue;
+    }
+    if (tightenMin.includes(k) && typeof cur === "number" && typeof v === "number") {
+      out[k] = Math.min(cur, v); continue;
+    }
+    if (k === "required" && Array.isArray(cur) && Array.isArray(v)) {
+      out[k] = [...new Set([...(cur as string[]), ...(v as string[])])]; continue;
+    }
+    if (k === "properties" && isPlainObj(cur) && isPlainObj(v)) {
+      const props: Record<string, JsonSchema> = { ...(cur as Record<string, JsonSchema>) };
+      for (const [f, sub] of Object.entries(v as Record<string, JsonSchema>))
+        props[f] = f in props ? mergeSchemas(props[f]!, sub) : sub;
+      out[k] = props; continue;
+    }
+    if (k === "items" && isPlainObj(cur) && isPlainObj(v)) {
+      out[k] = mergeSchemas(cur, v); continue;
+    }
+    if (k === "enum" && Array.isArray(cur) && Array.isArray(v)) {
+      out[k] = (cur as unknown[]).filter((x) => (v as unknown[]).includes(x)); continue;
+    }
+    if (k === "allOf" && Array.isArray(cur) && Array.isArray(v)) {
+      out[k] = [...cur, ...v]; continue;
+    }
+    // conflict: keep both, exactly, via allOf
+    return { ...a, allOf: [...((a.allOf as JsonSchema[] | undefined) ?? []), b] };
+  }
+  return out;
+}
+
+/** Split at top-level occurrences of any of `ops`; null if none. */
+function splitOps(e: Expr, ops: string[]): { parts: Expr[]; ops: string[] } | null {
+  const t = e.toks;
+  const parts: Expr[] = [];
+  const found: string[] = [];
+  let depth = 0;
+  let start = e.a;
+  for (let i = e.a; i < e.b; i++) {
+    const v = t[i]!.v;
+    if (t[i]!.t === "punct" && "([{".includes(v)) depth++;
+    else if (t[i]!.t === "punct" && ")]}".includes(v)) depth--;
+    else if (depth === 0 && ops.includes(v) && i > start) {
+      parts.push({ ...e, a: start, b: i });
+      found.push(v);
+      start = i + 1;
+    }
+  }
+  if (!found.length) return null;
+  parts.push({ ...e, a: start, b: e.b });
+  return { parts, ops: found };
+}
+
+/** Property path of a target expression (`v`, `v.a.b`, `v?.a`, `v['a']`,
+ *  destructured alias), or null. */
+function targetPath(raw: Expr, ctx: PredCtx): string[] | null {
+  const e = strip(raw);
+  const t = e.toks;
+  if (e.b - e.a === 1 && t[e.a]?.t === "id") {
+    if (t[e.a]!.v === ctx.param) return [];
+    return ctx.aliases.get(t[e.a]!.v) ?? null;
+  }
+  // chain of .field / ?.field / ['field'] on the parameter or an alias
+  let i = e.a;
+  if (t[i]?.t !== "id") return null;
+  let path: string[] | null;
+  if (t[i]!.v === ctx.param) path = [];
+  else path = ctx.aliases.get(t[i]!.v) ? [...ctx.aliases.get(t[i]!.v)!] : null;
+  if (!path) return null;
+  i++;
+  while (i < e.b) {
+    if ((t[i]?.v === "." || t[i]?.v === "?.") && t[i + 1]?.t === "id") {
+      path.push(t[i + 1]!.v);
+      i += 2;
+    } else if (t[i]?.v === "[" && t[i + 1]?.t === "str" && t[i + 2]?.v === "]") {
+      path.push(t[i + 1]!.v);
+      i += 3;
+    } else return null;
+  }
+  return path;
+}
+
+/** Literal / const-reference value of an operand, if statically known. */
+function constValue(raw: Expr, ctx: PredCtx): { ok: boolean; value?: unknown } {
+  const lit = literalValue(raw);
+  if (lit.ok) return lit;
+  const num = evalNumber(raw, ctx.st);
+  if (num !== null) return { ok: true, value: num };
+  const e = strip(raw);
+  if (e.b - e.a === 1 && e.toks[e.a]?.t === "id" && ctx.depth < 8) {
+    const resolved = e.resolveIdent(e.toks[e.a]!.v);
+    if (resolved) return constValue(resolved, { ...ctx, depth: ctx.depth + 1 });
+  }
+  return { ok: false };
+}
+
+/** Regex literal token -> JSON Schema pattern, or null. Flags i/s/m
+ *  become inline modifiers; g/y are stateful and rejected. */
+function regexPattern(tokV: string): string | null {
+  const m = /^\/(.*)\/([a-z]*)$/s.exec(tokV);
+  if (!m) return null;
+  const flags = m[2]!;
+  if (/[gy]/.test(flags)) return null;
+  const inline = flags.split("").filter((f) => "ism".includes(f)).join("");
+  if (inline.length !== flags.replace(/u|d|v/g, "").length) return null;
+  return (inline ? `(?${inline})` : "") + m[1];
+}
+
+function regexOf(raw: Expr, ctx: PredCtx): string | null {
+  const e = strip(raw);
+  const tok = e.toks[e.a];
+  if (e.b - e.a === 1 && tok?.t === "regex") return regexPattern(tok.v);
+  if (e.b - e.a === 1 && tok?.t === "id" && ctx.depth < 8) {
+    const resolved = e.resolveIdent(tok.v);
+    if (resolved) return regexOf(resolved, { ...ctx, depth: ctx.depth + 1 });
+  }
+  return null;
+}
+
+type LengthKind = "length" | "keys" | "definedValues" | "trimLength";
+interface LengthOf { path: string[]; kind: LengthKind }
+
+/** `v.length`, `v.a.length`, `Object.keys(v).length`,
+ *  `Object.values(v).filter(x => x !== undefined).length`,
+ *  `v.trim().length` shapes. */
+function lengthOf(raw: Expr, ctx: PredCtx): LengthOf | null {
+  const e = strip(raw);
+  const t = e.toks;
+  if (t[e.b - 1]?.v !== "length" || t[e.b - 2]?.v !== ".") return null;
+  const head: Expr = { ...e, b: e.b - 2 };
+  const p = targetPath(head, ctx);
+  if (p) return { path: p, kind: "length" };
+  const call = splitCall(head);
+  if (!call) return null;
+  const callee = src(strip(call.callee)).replace(/ /g, "");
+  if ((callee === "Object.keys" || callee === "Object.values") && call.args.length === 1) {
+    const argPath = targetPath(call.args[0]!, ctx);
+    if (!argPath) return null;
+    return { path: argPath, kind: callee === "Object.keys" ? "keys" : "definedValues" };
+  }
+  if (callee.endsWith(".trim") && call.args.length === 0) {
+    const base = targetPath({ ...call.callee, b: strip(call.callee).b - 2 }, ctx);
+    if (base) return { path: base, kind: "trimLength" };
+  }
+  if (callee.endsWith(".filter") && call.args.length === 1) {
+    // Object.values(v).filter(x => x !== undefined).length
+    const recv = strip(call.callee);
+    const recvCall = splitCall({ ...recv, b: recv.b - 2 });
+    if (recvCall && src(strip(recvCall.callee)).replace(/ /g, "") === "Object.values"
+      && recvCall.args.length === 1) {
+      const argPath = targetPath(recvCall.args[0]!, ctx);
+      const arrow = parseArrow(call.args[0]!);
+      if (argPath && arrow) {
+        const body = blockReturn(arrow.body);
+        if (body) {
+          const s = src(strip(body)).replace(/ /g, "");
+          if (s === `${arrow.param}!==undefined` || s === `undefined!==${arrow.param}`)
+            return { path: argPath, kind: "definedValues" };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** `callee(args)` split, or null. */
+function splitCall(raw: Expr): { callee: Expr; args: Expr[] } | null {
+  const e = strip(raw);
+  const t = e.toks;
+  if (t[e.b - 1]?.v !== ")") return null;
+  // find the '(' matching the final ')'
+  let depth = 0;
+  for (let i = e.b - 1; i >= e.a; i--) {
+    if (t[i]?.t !== "punct") continue;
+    if (t[i]!.v === ")") depth++;
+    else if (t[i]!.v === "(" && --depth === 0) {
+      if (i === e.a) return null;
+      return {
+        callee: { ...e, b: i },
+        args: splitTop(t, i + 1, e.b - 1).map(([a, b]) => ({ ...e, a, b })),
+      };
+    }
+  }
+  return null;
+}
+
+/** Is value[path] guaranteed present by the base schema? */
+function fieldRequired(path: string[], ctx: PredCtx): boolean {
+  if (path.length === 0) return true;
+  const parent = schemaAtPath(ctx.base, path.slice(0, -1));
+  const req = parent?.required as string[] | undefined;
+  return !!req?.includes(path[path.length - 1]!);
+}
+
+const FLIP: Record<string, string> = {
+  "===": "===", "!==": "!==", "==": "==", "!=": "!=",
+  "<": ">", ">": "<", "<=": ">=", ">=": "<=",
+};
+
+/** Bound schema for `n <op> bound` over a numeric quantity whose JSON
+ *  Schema keywords are given (minimum/maximum or minLength/...). */
+function boundSchema(op: string, bound: number, lo: string, hi: string): JsonSchema | null {
+  if (!Number.isInteger(bound) && (lo.includes("Length") || lo.includes("Items") || lo.includes("Properties")))
+    return null;
+  switch (op) {
+    case "<": return lo === "minimum" ? { exclusiveMaximum: bound } : { [hi]: bound - 1 };
+    case "<=": return { [hi]: bound };
+    case ">": return lo === "minimum" ? { exclusiveMinimum: bound } : { [lo]: bound + 1 };
+    case ">=": return { [lo]: bound };
+    case "===": return { [lo]: bound, [hi]: bound };
+    case "!==": return { not: { [lo]: bound, [hi]: bound } };
+    default: return null;
+  }
+}
+
+function lengthComparison(l: LengthOf, op: string, bound: number, ctx: PredCtx): JsonSchema | null {
+  if (l.kind === "trimLength") {
+    // only emptiness of the trimmed string is a pattern
+    if ((op === ">" && bound === 0) || (op === ">=" && bound === 1) || (op === "!==" && bound === 0))
+      return wrapPath(l.path, { pattern: "\\S" }, true);
+    if ((op === "===" && bound === 0) || (op === "<" && bound === 1) || (op === "<=" && bound === 0))
+      return wrapPath(l.path, { pattern: "^\\s*$" }, true);
+    return null;
+  }
+  if (l.kind === "keys") {
+    const s = boundSchema(op, bound, "minProperties", "maxProperties");
+    return s ? wrapPath(l.path, s, true) : null;
+  }
+  if (l.kind === "definedValues") {
+    const base = schemaAtPath(ctx.base, l.path);
+    const props = base?.properties as Record<string, JsonSchema> | undefined;
+    if (!props) return null;
+    const keys = Object.keys(props);
+    if (keys.length > 12) return null;
+    const branches: JsonSchema[] = [];
+    for (let mask = 0; mask < (1 << keys.length); mask++) {
+      const present = keys.filter((_, i) => mask & (1 << i));
+      const n = present.length;
+      const ok = op === "===" ? n === bound : op === "!==" ? n !== bound
+        : op === "<" ? n < bound : op === "<=" ? n <= bound
+        : op === ">" ? n > bound : n >= bound;
+      if (!ok) continue;
+      const absent = keys.filter((k) => !present.includes(k));
+      const branch: JsonSchema = {};
+      if (present.length) branch.required = present;
+      if (absent.length)
+        branch.not = absent.length === 1
+          ? { required: absent }
+          : { anyOf: absent.map((k) => ({ required: [k] })) };
+      branches.push(branch);
+    }
+    if (!branches.length) return wrapPath(l.path, { not: {} }, true);
+    const s = branches.length === 1 ? branches[0]! : { anyOf: branches };
+    return wrapPath(l.path, s, true);
+  }
+  const base = schemaAtPath(ctx.base, l.path);
+  const type = base?.type;
+  if (type === "string") {
+    const s = boundSchema(op, bound, "minLength", "maxLength");
+    return s ? wrapPath(l.path, s, true) : null;
+  }
+  if (type === "array") {
+    const s = boundSchema(op, bound, "minItems", "maxItems");
+    return s ? wrapPath(l.path, s, true) : null;
+  }
+  return null; // .length of unknown type: string/array/object differ
+}
+
+function comparison(left: Expr, op: string, right: Expr, ctx: PredCtx): JsonSchema | null {
+  // typeof v === 'string'
+  for (const [side, other, flipped] of [[left, right, false], [right, left, true]] as const) {
+    const s = strip(side);
+    if (s.toks[s.a]?.v === "typeof") {
+      const p = targetPath({ ...s, a: s.a + 1 }, ctx);
+      const lit = literalValue(other);
+      if (!p || typeof lit.value !== "string") return null;
+      if (op !== "===" && op !== "!==") return null;
+      const typeName = lit.value;
+      if (typeName === "undefined") {
+        if (p.length === 0) return null;
+        const req = wrapPath(p.slice(0, -1), { required: [p[p.length - 1]!] }, true);
+        return op === "===" ? { not: req } : req;
+      }
+      if (!["string", "number", "boolean", "object"].includes(typeName)) return null;
+      // typeof null === 'object': JSON Schema type object excludes null,
+      // so that one is not exact without an anyOf; include it exactly.
+      const inner: JsonSchema = typeName === "object"
+        ? { anyOf: [{ type: "object" }, { type: "array" }, { type: "null" }] }
+        : { type: typeName };
+      const wrapped = wrapPath(p, inner, true);
+      return op === "===" ? wrapped : { not: wrapped };
+    }
+    void flipped;
+  }
+  // length comparisons
+  for (const [side, other, flip] of [[left, right, false], [right, left, true]] as const) {
+    const l = lengthOf(side, ctx);
+    if (l) {
+      const bound = evalNumber(other, ctx.st);
+      if (bound === null) return null; // e.g. points.length === u * v
+      return lengthComparison(l, flip ? FLIP[op]! : op, bound, ctx);
+    }
+  }
+  // v % n === 0  ->  multipleOf
+  {
+    const mod = splitOps(strip(left), ["%"]);
+    if (mod && mod.parts.length === 2 && (op === "===" || op === "!==")) {
+      const p = targetPath(mod.parts[0]!, ctx);
+      const n = evalNumber(mod.parts[1]!, ctx.st);
+      const rhs = evalNumber(right, ctx.st);
+      if (p && n !== null && n !== 0 && rhs === 0) {
+        const s: JsonSchema = { multipleOf: Math.abs(n) };
+        return wrapPath(p, op === "===" ? s : { not: s }, true);
+      }
+    }
+  }
+  const lp = targetPath(left, ctx);
+  const rp = targetPath(right, ctx);
+  if (lp && rp) {
+    // cross-field: exact only when both fields have finite enum/const
+    // domains in the base schema (enumerate the satisfying pairs)
+    if (JSON.stringify(lp) === JSON.stringify(rp))
+      return (op === "===" || op === "<=" || op === ">=") ? {} : { not: {} };
+    const ls = schemaAtPath(ctx.base, lp);
+    const rs = schemaAtPath(ctx.base, rp);
+    const domain = (s: JsonSchema | null): unknown[] | null =>
+      s && Array.isArray(s.enum) ? s.enum as unknown[]
+        : s && "const" in s ? [s.const] : null;
+    const ld = domain(ls);
+    const rd = domain(rs);
+    // absent-field combinations (both undefined are ===) are only
+    // excluded when the base schema requires both fields
+    if (!ld || !rd || ld.length * rd.length > 64) return null;
+    if (!fieldRequired(lp, ctx) || !fieldRequired(rp, ctx)) return null;
+    const branches: JsonSchema[] = [];
+    for (const x of ld) for (const y of rd) {
+      const ok = op === "===" ? x === y : op === "!==" ? x !== y
+        : op === "<" ? (x as number) < (y as number)
+        : op === "<=" ? (x as number) <= (y as number)
+        : op === ">" ? (x as number) > (y as number)
+        : op === ">=" ? (x as number) >= (y as number) : null;
+      if (ok === null) return null;
+      if (ok) branches.push(mergeSchemas(
+        wrapPath(lp, { const: x }, true), wrapPath(rp, { const: y }, true)));
+    }
+    if (!branches.length) return { not: {} };
+    return branches.length === 1 ? branches[0]! : { anyOf: branches };
+  }
+  // path vs literal (either side)
+  const path = lp ?? rp;
+  if (!path) return null;
+  const lit = constValue(lp ? right : left, ctx);
+  if (!lit.ok) return null;
+  const effOp = lp ? op : FLIP[op]!;
+  const v = lit.value;
+  if (v === undefined || v === null) {
+    if (effOp === "===" || effOp === "!==") {
+      if (v === undefined) {
+        if (path.length === 0) return null;
+        const req = wrapPath(path.slice(0, -1), { required: [path[path.length - 1]!] }, true);
+        return effOp === "===" ? { not: req } : req;
+      }
+      const s: JsonSchema = { const: null };
+      return wrapPath(path, effOp === "===" ? s : { not: s }, effOp === "===");
+    }
+    if (effOp === "==" || effOp === "!=") {
+      // == null means null or undefined (absent)
+      if (path.length === 0) return null;
+      const present = wrapPath(path, { const: null }, true);
+      const absent = { not: wrapPath(path.slice(0, -1), { required: [path[path.length - 1]!] }, true) };
+      const s: JsonSchema = { anyOf: [absent, present] };
+      return effOp === "==" ? s : { not: s };
+    }
+    return null;
+  }
+  if (effOp === "===") return wrapPath(path, { const: v }, true);
+  if (effOp === "!==") return wrapPath(path, { not: { const: v } }, false);
+  if (typeof v === "number" && ["<", "<=", ">", ">="].includes(effOp)) {
+    const s = boundSchema(effOp, v, "minimum", "maximum");
+    return s ? wrapPath(path, s, true) : null;
+  }
+  return null; // loose equality coercion, string ordering, ...
+}
+
+/** Call-shaped predicate leaves. */
+function callPredicate(e: Expr, ctx: PredCtx): JsonSchema | null {
+  const call = splitCall(e);
+  if (!call) return null;
+  const callee = strip(call.callee);
+  const calleeSrc = src(callee).replace(/ /g, "");
+  const arg0 = call.args[0];
+
+  // Boolean(inner)
+  if (calleeSrc === "Boolean" && arg0) return predSchema(arg0, ctx);
+  // Array.isArray(v) / Number.isInteger(v) / Number.isFinite(v)
+  if (arg0 && (calleeSrc === "Array.isArray" || calleeSrc === "Number.isInteger"
+    || calleeSrc === "Number.isFinite")) {
+    const p = targetPath(arg0, ctx);
+    if (!p) return null;
+    const inner: JsonSchema = calleeSrc === "Array.isArray" ? { type: "array" }
+      : calleeSrc === "Number.isInteger" ? { type: "integer" } : { type: "number" };
+    return wrapPath(p, inner, true);
+  }
+  // Object.hasOwn(v, 'field')
+  if (calleeSrc === "Object.hasOwn" && call.args.length === 2) {
+    const p = targetPath(call.args[0]!, ctx);
+    const lit = literalValue(call.args[1]!);
+    if (p && typeof lit.value === "string")
+      return wrapPath(p, { required: [lit.value] }, true);
+    return null;
+  }
+  // regex.test(v) / IDENT_RE.test(v), optionally on v.trim()
+  if (calleeSrc.endsWith(".test") && arg0) {
+    const pattern = regexOf({ ...callee, b: callee.b - 2 }, ctx);
+    if (pattern === null) return null;
+    const p = targetPath(arg0, ctx);
+    if (p) {
+      // RegExp.test coerces undefined to "undefined": an absent field
+      // can satisfy the predicate, which required+pattern would reject
+      if (!fieldRequired(p, ctx)) {
+        const m = /^\(\?([ism]+)\)/.exec(pattern);
+        const re = m ? new RegExp(pattern.slice(m[0].length), m[1])
+          : new RegExp(pattern);
+        if (re.test("undefined")) return null;
+      }
+      return wrapPath(p, { pattern }, true);
+    }
+    const innerCall = splitCall(arg0);
+    if (innerCall && src(strip(innerCall.callee)).replace(/ /g, "").endsWith(".trim")
+      && innerCall.args.length === 0) {
+      const recv = strip(innerCall.callee);
+      const tp = targetPath({ ...recv, b: recv.b - 2 }, ctx);
+      // /^\s*(?:body)\s*$/ is exact for an anchored pattern on trim()
+      if (tp && pattern.startsWith("^") && pattern.endsWith("$")
+        && !pattern.endsWith("\\$"))
+        return wrapPath(tp, { pattern: `^\\s*(?:${pattern.slice(1, -1)})\\s*$` }, true);
+    }
+    return null;
+  }
+  // v.match(/re/) / v.match(IDENT_RE) as a truthy leaf
+  if (calleeSrc.endsWith(".match") && arg0) {
+    const p = targetPath({ ...callee, b: callee.b - 2 }, ctx);
+    const pattern = regexOf(arg0, ctx);
+    if (p && pattern !== null) return wrapPath(p, { pattern }, true);
+    return null;
+  }
+  // membership: [lits].includes(v), CONST.includes(v), SET.has(v)
+  if ((calleeSrc.endsWith(".includes") || calleeSrc.endsWith(".has")) && arg0) {
+    const recv: Expr = { ...callee, b: callee.b - 2 };
+    const p = targetPath(arg0, ctx);
+    if (p) {
+      const values = literalArray(recv, ctx);
+      if (values) return wrapPath(p, { enum: values }, true);
+    }
+  }
+  // method on the target: v.includes/startsWith/endsWith/every/some/...
+  const method = /\.([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(calleeSrc)?.[1];
+  if (method) {
+    const recv: Expr = { ...callee, b: callee.b - 2 };
+    // v.split(sep).includes(segment)
+    if (method === "includes" && arg0) {
+      const split = splitCall(recv);
+      if (split && src(strip(split.callee)).replace(/ /g, "").endsWith(".split")
+        && split.args.length === 1) {
+        const sc = strip(split.callee);
+        const p = targetPath({ ...sc, b: sc.b - 2 }, ctx);
+        const sep = literalValue(split.args[0]!);
+        const seg = literalValue(arg0);
+        if (p && typeof sep.value === "string" && typeof seg.value === "string"
+          && sep.value.length > 0)
+          return wrapPath(p, {
+            pattern: `(^|${escRe(sep.value)})${escRe(seg.value)}(${escRe(sep.value)}|$)`,
+          }, true);
+        return null;
+      }
+    }
+    const p = targetPath(recv, ctx);
+    if (p) {
+      const base = schemaAtPath(ctx.base, p);
+      if ((method === "includes" || method === "startsWith" || method === "endsWith") && arg0) {
+        const lit = literalValue(arg0);
+        if (call.args.length > 1) {
+          const pos = evalNumber(call.args[1]!, ctx.st);
+          if (pos !== 0) return null;
+        }
+        if (typeof lit.value === "string" && base?.type === "string") {
+          const pattern = method === "includes" ? escRe(lit.value)
+            : method === "startsWith" ? `^${escRe(lit.value)}` : `${escRe(lit.value)}$`;
+          return wrapPath(p, { pattern }, true);
+        }
+        if (method === "includes" && lit.ok && base?.type === "array")
+          return wrapPath(p, { contains: { const: lit.value } }, true);
+        return null;
+      }
+      if ((method === "every" || method === "some") && arg0) {
+        const arrow = parseArrow(arg0);
+        if (!arrow || ctx.depth > 8) return null;
+        const body = blockReturn(arrow.body);
+        if (!body) return null;
+        const itemBase = isPlainObj(base?.items) ? base.items as JsonSchema : {};
+        const inner = predSchema(body, {
+          param: arrow.param, aliases: arrow.aliases, base: itemBase,
+          st: ctx.st, depth: ctx.depth + 1,
+        });
+        if (!inner) return null;
+        return wrapPath(p, method === "every" ? { items: inner } : { contains: inner }, true);
+      }
+      if (method === "hasOwnProperty" && arg0) {
+        const lit = literalValue(arg0);
+        if (typeof lit.value === "string")
+          return wrapPath(p, { required: [lit.value] }, true);
+        return null;
+      }
+    }
+  }
+  // named predicate applied to the value or a field: isThing(v.a)
+  if (callee.b - callee.a === 1 && callee.toks[callee.a]?.t === "id" && arg0
+    && call.args.length === 1) {
+    const p = targetPath(arg0, ctx);
+    if (p && ctx.depth < 8) {
+      const inner = namedPredicate(callee.toks[callee.a]!.v, callee,
+        schemaAtPath(ctx.base, p) ?? {}, ctx.st, ctx.depth + 1);
+      if (inner) return wrapPath(p, inner, true);
+    }
+  }
+  return null;
+}
+
+/** Array of literals, a const array, or `new Set([...])` / const Set. */
+function literalArray(raw: Expr, ctx: PredCtx): unknown[] | null {
+  const e = strip(raw);
+  const t = e.toks;
+  if (t[e.a]?.v === "[") {
+    const out: unknown[] = [];
+    for (const [a, b] of splitTop(t, e.a + 1, e.b - 1)) {
+      const lit = literalValue({ ...e, a, b });
+      if (!lit.ok) return null;
+      out.push(lit.value);
+    }
+    return out;
+  }
+  if (t[e.a]?.v === "new") {
+    const call = splitCall(e);
+    if (call && src(strip(call.callee)).replace(/ /g, "") === "newSet" && call.args[0])
+      return literalArray(call.args[0], ctx);
+    return null;
+  }
+  if (e.b - e.a === 1 && t[e.a]?.t === "id" && ctx.depth < 8) {
+    const resolved = e.resolveIdent(t[e.a]!.v);
+    if (resolved) return literalArray(resolved, { ...ctx, depth: ctx.depth + 1 });
+  }
+  const strs = stringArray(e, ctx.st);
+  return strs;
+}
+
+/** Negate a fragment, flipping single-bound schemas to their canonical
+ *  positive form (not(v < 0) is minimum: 0, not a nested not). */
+function negateSchema(s: JsonSchema): JsonSchema {
+  const keys = Object.keys(s);
+  if (keys.length === 1) {
+    const k = keys[0]!;
+    const v = s[k];
+    if (k === "not" && isPlainObj(v)) return v;
+    if (typeof v === "number") {
+      const flip: Record<string, [string, number]> = {
+        exclusiveMaximum: ["minimum", v], exclusiveMinimum: ["maximum", v],
+        minimum: ["exclusiveMaximum", v], maximum: ["exclusiveMinimum", v],
+        minLength: ["maxLength", v - 1], maxLength: ["minLength", v + 1],
+        minItems: ["maxItems", v - 1], maxItems: ["minItems", v + 1],
+        minProperties: ["maxProperties", v - 1], maxProperties: ["minProperties", v + 1],
+      };
+      if (flip[k]) return { [flip[k]![0]]: flip[k]![1] };
+    }
+  }
+  return { not: s };
+}
+
+function predSchema(raw: Expr, ctx: PredCtx): JsonSchema | null {
+  if (ctx.depth > 24) return null;
+  const e = strip(raw);
+  const t = e.toks;
+  if (e.a >= e.b) return null;
+  // ternary
+  {
+    let depth = 0;
+    for (let i = e.a; i < e.b; i++) {
+      const v = t[i]!.v;
+      if (t[i]!.t === "punct" && "([{".includes(v)) depth++;
+      else if (t[i]!.t === "punct" && ")]}".includes(v)) depth--;
+      else if (depth === 0 && v === "?") {
+        const colon = findTop(t, i + 1, e.b, ":");
+        if (colon < 0) return null;
+        const cond = predSchema({ ...e, b: i }, ctx);
+        const yes = predSchema({ ...e, a: i + 1, b: colon }, ctx);
+        const no = predSchema({ ...e, a: colon + 1 }, ctx);
+        if (!cond || !yes || !no) return null;
+        return { anyOf: [mergeSchemas(cond, yes), mergeSchemas({ not: cond }, no)] };
+      }
+    }
+  }
+  const or = splitOps(e, ["||"]);
+  if (or) {
+    const branches: JsonSchema[] = [];
+    for (const part of or.parts) {
+      const s = predSchema(part, ctx);
+      if (!s) return null;
+      branches.push(s);
+    }
+    return { anyOf: branches };
+  }
+  const and = splitOps(e, ["&&"]);
+  if (and) {
+    let acc: JsonSchema = {};
+    for (const part of and.parts) {
+      const s = predSchema(part, ctx);
+      if (!s) return null;
+      acc = mergeSchemas(acc, s);
+    }
+    return acc;
+  }
+  if (t[e.a]?.v === "!") {
+    const inner = predSchema({ ...e, a: e.a + 1 }, ctx);
+    return inner ? negateSchema(inner) : null;
+  }
+  const cmp = splitOps(e, ["===", "!==", "==", "!=", "<=", ">=", "<", ">"]);
+  if (cmp) {
+    if (cmp.parts.length !== 2) return null;
+    return comparison(cmp.parts[0]!, cmp.ops[0]!, cmp.parts[1]!, ctx);
+  }
+  // 'field' in v
+  const inOp = splitOps(e, ["in"]);
+  if (inOp && inOp.parts.length === 2) {
+    const lit = literalValue(inOp.parts[0]!);
+    const p = targetPath(inOp.parts[1]!, ctx);
+    if (p && typeof lit.value === "string")
+      return wrapPath(p, { required: [lit.value] }, true);
+    return null;
+  }
+  // truthy leaves
+  const lit = literalValue(e);
+  if (lit.value === true) return {};
+  if (lit.value === false) return { not: {} };
+  const p = targetPath(e, ctx);
+  if (p) return wrapPath(p, { not: { enum: [false, null, 0, ""] } }, true);
+  const l = lengthOf(e, ctx);
+  if (l) return lengthComparison(l, ">", 0, ctx);
+  return callPredicate(e, ctx);
+}
+
+/** Verify a resolved function body has exactly one return (the one
+ *  resolveFn handed us) and no throw, by scanning its defining file.
+ *  resolveFn returns the first return only, so without this check a
+ *  guard-clause predicate would convert to a partial, inexact schema. */
+function verifiedSingleReturn(ret: Expr, name: string): boolean {
+  const t = ret.toks;
+  for (let i = 0; i + 1 < t.length; i++) {
+    if (t[i]?.v !== "function" || t[i + 1]?.v !== name) continue;
+    // body: first '{' after the parameter list whose match contains ret
+    let j = i + 2;
+    if (t[j]?.v === "<") { // generics
+      let d = 0;
+      while (j < t.length) {
+        if (t[j]!.v === "<") d++;
+        else if (t[j]!.v === ">" && --d === 0) { j++; break; }
+        j++;
+      }
+    }
+    if (t[j]?.v !== "(") continue;
+    j = matchAt(t, j) + 1;
+    while (j < t.length && t[j]?.v !== "{" && t[j]?.v !== ";") j++;
+    if (t[j]?.v !== "{") continue;
+    const bodyEnd = matchAt(t, j);
+    if (ret.a <= j || ret.b > bodyEnd) continue;
+    let returns = 0;
+    for (let k = j + 1; k < bodyEnd; k++) {
+      if (t[k]?.v === "return") returns++;
+      if (t[k]?.v === "throw") return false;
+    }
+    return returns === 1 && t[ret.a - 1]?.v === "return";
+  }
+  return false;
+}
+
+/** Predicate schema for a named function reference, or null. */
+function namedPredicate(name: string, at: Expr, base: JsonSchema,
+    st: ZodState, depth: number): JsonSchema | null {
+  if (depth > 8) return null;
+  // const arrow: the whole initializer is visible, so its body shape
+  // (single expression / single return) is verified directly
+  const resolved = at.resolveIdent(name);
+  if (resolved) {
+    const arrow = parseArrow(resolved);
+    if (arrow) {
+      const body = blockReturn(arrow.body);
+      if (!body) return null;
+      return predSchema(body, {
+        param: arrow.param, aliases: arrow.aliases, base, st, depth: depth + 1,
+      });
+    }
+    const r = strip(resolved);
+    if (r.b - r.a === 1 && r.toks[r.a]?.t === "id")
+      return namedPredicate(r.toks[r.a]!.v, r, base, st, depth + 1);
+  }
+  const fn = at.resolveFn(name);
+  if (!fn || fn.params.length === 0) return null;
+  if (!verifiedSingleReturn(fn.ret, name)) return null;
+  return predSchema(fn.ret, {
+    param: fn.params[0]!, aliases: new Map(), base, st, depth: depth + 1,
+  });
+}
+
+/** .refine/.superRefine/.check argument -> exact JSON Schema fragment
+ *  to conjoin with the base schema, or null if not recognisable. */
+function refineFragment(arg: Expr, kind: string, base: JsonSchema,
+    st: ZodState): JsonSchema | null {
+  const e = strip(arg);
+  const t = e.toks;
+  // .check({ check: fn }) object form
+  if (t[e.a]?.v === "{") {
+    for (const [x, y] of splitTop(t, e.a + 1, e.b - 1)) {
+      const colon = findTop(t, x, y, ":");
+      if (colon > x && (t[x]!.v === "check" || t[x]!.v === "fn"))
+        return refineFragment({ ...e, a: colon + 1, b: y }, kind, base, st);
+    }
+    return null;
+  }
+  const arrow = parseArrow(e);
+  if (arrow) {
+    const ctx: PredCtx = {
+      param: arrow.param, aliases: arrow.aliases, base, st, depth: 0,
+    };
+    const body = blockReturn(arrow.body);
+    if (body) return predSchema(body, ctx);
+    if (kind === "superRefine" || kind === "check") {
+      const guard = issueGuardPredicate(arrow.body);
+      if (guard) {
+        const s = predSchema(guard, ctx);
+        return s ? negateSchema(s) : null;
+      }
+    }
+    return null;
+  }
+  if (e.b - e.a === 1 && t[e.a]?.t === "id")
+    return namedPredicate(t[e.a]!.v, e, base, st, 0);
+  // namespace member: predicates.isThing
+  if (e.b - e.a === 3 && t[e.a]?.t === "id" && t[e.a + 1]?.v === "."
+    && t[e.a + 2]?.t === "id") {
+    const resolved = e.resolveIdent(`${t[e.a]!.v}.${t[e.a + 2]!.v}`);
+    if (resolved) return refineFragment(resolved, kind, base, st);
+  }
+  return null;
 }
 
 function applyChain(r: ZodResult, s: Suffix, e: Expr, st: ZodState): ZodResult {
@@ -747,21 +1653,44 @@ function applyChain(r: ZodResult, s: Suffix, e: Expr, st: ZodState): ZodResult {
       return { schema: { type: "string", "x-slop-transform": s.name,
         "x-slop-input": schema }, exact, optional };
     case "refine": case "superRefine": case "check": {
-      // Arbitrary predicate: not JSON Schema. Carry its source so the
-      // obligation is exact data for a runtime, never silently dropped.
+      // Recognisable predicate shapes convert to exact JSON Schema
+      // conjoined with the base. Only a truly arbitrary predicate
+      // stays T1, with its source carried so the obligation is exact
+      // data for a runtime, never silently dropped.
       const a = argExpr(e, s, 0);
+      const fragment = a ? refineFragment(a, s.name, schema, st) : null;
+      if (fragment) return { schema: mergeSchemas(schema, fragment), exact, optional, inner };
       if (a) schema[`x-slop-${s.name}`] = src(a);
       t1(`.${s.name} custom validation not in JSON Schema`);
       break;
     }
     case "transform": {
       const a = argExpr(e, s, 0);
+      const arrow = a ? parseArrow(a) : null;
+      const body = arrow ? blockReturn(arrow.body) : null;
+      if (arrow && body) {
+        const b = strip(body);
+        // identity (incl. cast-only): value and schema unchanged, exact
+        if (b.b - b.a === 1 && b.toks[b.a]?.v === arrow.param) break;
+        // v => v.trim() etc. is the same transform the chain methods emit
+        const call = splitCall(b);
+        if (call && call.args.length === 0) {
+          const callee = strip(call.callee);
+          const method = callee.toks[callee.b - 1]?.v;
+          if ((method === "trim" || method === "toLowerCase" || method === "toUpperCase")
+            && callee.b - callee.a === 3 && callee.toks[callee.a]?.v === arrow.param)
+            return { schema: { type: "string", "x-slop-transform": method,
+              "x-slop-input": schema }, exact, optional };
+        }
+      }
       if (a) schema["x-slop-transform-fn"] = src(a);
       t1(".transform changes the value type; input schema kept");
       break;
     }
     case "pipe": {
       const other = subSchema(e, s, 0, st);
+      // piping into an identical schema changes nothing, exactly
+      if (other.exact && JSON.stringify(other.schema) === JSON.stringify(schema)) break;
       schema["x-slop-pipe-output"] = other.schema;
       t1(".pipe output schema differs; input schema kept");
       break;
@@ -904,13 +1833,21 @@ export function validateSchema(schema: JsonSchema, value: unknown,
       : transform === "toLowerCase" ? v.toLowerCase() : v.toUpperCase();
   }
   if (Array.isArray(schema.anyOf)) {
+    let matched = false;
     for (const sub of schema.anyOf as JsonSchema[]) {
       const r = validateSchema(sub, v, path);
-      if (r.ok) return { ok: true, value: r.value, errors: [] };
+      if (r.ok) { v = r.value; matched = true; break; }
     }
-    fail("no anyOf branch matched");
-    return { ok: false, value: v, errors };
+    if (!matched) {
+      fail("no anyOf branch matched");
+      return { ok: false, value: v, errors };
+    }
+    // sibling keywords still apply (anyOf conjoined with the rest)
   }
+  if (isPlainObj(schema.not) && validateSchema(schema.not, v, path).ok)
+    fail("matches forbidden schema (not)");
+  if ("const" in schema && v !== schema.const)
+    fail(`not equal to ${JSON.stringify(schema.const)}`);
   if (Array.isArray(schema.allOf)) {
     for (const sub of schema.allOf as JsonSchema[]) {
       const r = validateSchema(sub, v, path);
@@ -931,9 +1868,13 @@ export function validateSchema(schema: JsonSchema, value: unknown,
       fail(`shorter than minLength ${schema.minLength}`);
     if (typeof schema.maxLength === "number" && v.length > schema.maxLength)
       fail(`longer than maxLength ${schema.maxLength}`);
-    if (typeof schema.pattern === "string"
-      && !new RegExp(schema.pattern).test(v))
-      fail(`does not match pattern ${schema.pattern}`);
+    if (typeof schema.pattern === "string") {
+      // inline modifiers (?i) etc. -> RegExp flags for engines without them
+      const m = /^\(\?([ism]+)\)/.exec(schema.pattern);
+      const re = m ? new RegExp(schema.pattern.slice(m[0].length), m[1])
+        : new RegExp(schema.pattern);
+      if (!re.test(v)) fail(`does not match pattern ${schema.pattern}`);
+    }
   }
   if (typeof v === "number") {
     if (typeof schema.minimum === "number" && v < schema.minimum)
@@ -944,6 +1885,9 @@ export function validateSchema(schema: JsonSchema, value: unknown,
       && v <= schema.exclusiveMinimum) fail("not above exclusiveMinimum");
     if (typeof schema.exclusiveMaximum === "number"
       && v >= schema.exclusiveMaximum) fail("not below exclusiveMaximum");
+    if (typeof schema.multipleOf === "number"
+      && Math.abs(v / schema.multipleOf - Math.round(v / schema.multipleOf)) > 1e-9)
+      fail(`not a multiple of ${schema.multipleOf}`);
   }
   if (type === "array") {
     if (!Array.isArray(v)) fail("expected array");
@@ -959,9 +1903,14 @@ export function validateSchema(schema: JsonSchema, value: unknown,
           errors.push(...r.errors);
           return r.value;
         });
+      if (isPlainObj(schema.contains)
+        && !(v as unknown[]).some((item: unknown) =>
+          validateSchema(schema.contains as JsonSchema, item, path).ok))
+        fail("no item matches contains");
     }
   }
-  if (type === "object") {
+  if (type === "object" || schema.properties || schema.required
+    || schema.minProperties !== undefined || schema.maxProperties !== undefined) {
     if (typeof v !== "object" || v === null || Array.isArray(v))
       fail("expected object");
     else {
@@ -979,6 +1928,12 @@ export function validateSchema(schema: JsonSchema, value: unknown,
         errors.push(...r.errors);
         obj[k] = r.value;
       }
+      if (typeof schema.minProperties === "number"
+        && Object.keys(obj).length < schema.minProperties)
+        fail(`fewer than minProperties ${schema.minProperties}`);
+      if (typeof schema.maxProperties === "number"
+        && Object.keys(obj).length > schema.maxProperties)
+        fail(`more than maxProperties ${schema.maxProperties}`);
       if (schema.additionalProperties === false)
         for (const k of Object.keys(obj))
           if (!(k in props)) errors.push(`${path}.${k}: additional property`);

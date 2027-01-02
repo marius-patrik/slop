@@ -474,11 +474,30 @@ stages (wf1 host namespace resolves, no double count; remainder
 non-literal plugin/playwright loading + named partial host). Top
 remaining: host-import 137, aot/top-level-destructure 131,
 host-component-semantics 36, zod-chain/refine 34, switch 29+29.
-NOT verified: second recount for determinism (VM OOM twice after the
-720 run, desktop SSH down), whole functions/components bins cargo
-clean (one functions bin showed 339 errors from async-this/object
-closure moves and class-object statics; both root-fixed and the aot
-fixture cargo-checks, whole-workspace recheck still owed).
+NOT verified then: determinism second run, whole bins cargo recheck
+(both closed in iteration 5 below).
+Losses iteration 5 (2027-01-02, VM recount workers=2 then 1 over
+DockFlow a67d168d8, read-only verified, two runs byte-identical
+bundle sha f09115bb): **483 total losses** (720 -> 483; T1 450,
+T2 33). Root-fixed: aot/top-level-destructure 131 -> 0 (pattern
+bound once via bindPattern in shared tmp, array/nested/default/rest/
+computed exact, let/var mutex parity), switch 29+29 -> 0 (JS
+fallthrough/default-middle/continue/shared CaseBlock scope in both
+emitters, strict matching), zod-chain/refine 34 -> 13 (recognisable
+predicates to exact JSON Schema; remainder byte-length/cross-field
+arithmetic/multi-return validators, source carried, runtime refine
+executes exactly), host-import 137 -> 118 (qrcode, ag-psd, exceljs,
+cordis, ACP, MCP, pptxgenjs, zxcvbn provided with real semantics;
+pdfjs text extraction provided, canvas/TextLayer rendering named;
+remainder sharp 61, pg 17, embedded-postgres 6, DB/network/browser/
+native named). Functions workspace cargo check clean on VM
+(18m33s, -j1). NOT verified: whole components crate cargo check —
+single wf2-components crate OOM-killed in 6 GB VM three times, zero
+compile errors before kill, desktop SSH down; rerun owed.
+Top remaining: host-import 118, dynamic-import 78 across stages,
+host-component-semantics 36, wf2/host-binding 24, wf2/host-embed 23,
+asset-import 18, namespace-value 17, assign-target 17,
+suspense-fallback 16, super 15, zod refine 13, wf1-stub 13.
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 

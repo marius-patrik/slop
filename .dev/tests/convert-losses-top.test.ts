@@ -460,7 +460,7 @@ describe("dynamic import", () => {
         useEffect(() => {
           import("./lazy").then((m) => m.default);
           import("i18next").then((m) => m.default);
-          import("qrcode").then((m) => m.default);
+          import("sharp").then((m) => m.default);
         }, []);
         return <div>app</div>;
       }`, resolve);
@@ -470,16 +470,16 @@ describe("dynamic import", () => {
       .filter((l) => l.construct === "wf2/dynamic-import");
     // Only the unprovided host package keeps the named loss.
     expect(losses.length).toBe(1);
-    expect(losses[0]!.message).toContain("qrcode");
+    expect(losses[0]!.message).toContain("sharp");
     const code = emitted.find((c) => c.name === "App")!.code;
     expect(code).toContain("promise_resolved(Value::obj");
     expect(code).toContain('promise_resolved(host("i18next"))');
     // Frontend stage: resolved local + provided host are not losses
-    // (no double count with the emitting stage); only qrcode is.
+    // (no double count with the emitting stage); only sharp is.
     const fe = app.module.losses
       .filter((l) => l.construct === "convert/dynamic-import");
     expect(fe.length).toBe(1);
-    expect(fe[0]!.message).toContain("qrcode");
+    expect(fe[0]!.message).toContain("sharp");
   });
 
   test("const/template/concat specifiers fold; truly dynamic losses", async () => {

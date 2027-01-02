@@ -108,13 +108,41 @@ describe("host registry", () => {
       ["@trpc/client", "createTRPCClient"],
       ["better-auth/react", "createAuthClient"],
       ["ai", "streamText"],
-      ["qrcode", "default"],
+      ["pdfjs-dist", "TextLayer"],
       ["node:vm", "createContext"],
     ] as const) {
       const msg = hostImportLossMessage(src, [{ imported: sym }]);
       expect(msg).toContain("partial");
       expect(msg).not.toContain("undefined");
     }
+    // iter5 codecs/protocol helpers: real semantics, no loss
+    expect(hostImportLossMessage("qrcode",
+      [{ imported: "default" }])).toBeNull();
+    expect(hostImportLossMessage("@zxcvbn-ts/core",
+      [{ imported: "ZxcvbnFactory" }])).toBeNull();
+    expect(hostImportLossMessage("ag-psd",
+      [{ imported: "readPsd" }, { imported: "writePsdBuffer" },
+        { imported: "initializeCanvas" }])).toBeNull();
+    expect(hostImportLossMessage("exceljs",
+      [{ imported: "default" }])).toBeNull();
+    expect(hostImportLossMessage("pptxgenjs",
+      [{ imported: "default" }])).toBeNull();
+    expect(hostImportLossMessage("cordis",
+      [{ imported: "Context" }, { imported: "Service" }])).toBeNull();
+    expect(hostImportLossMessage("@agentclientprotocol/sdk",
+      [{ imported: "client" }, { imported: "agent" },
+        { imported: "methods" }, { imported: "ndJsonStream" },
+        { imported: "PROTOCOL_VERSION" }])).toBeNull();
+    expect(hostImportLossMessage("@modelcontextprotocol/server",
+      [{ imported: "McpServer" }, { imported: "InMemoryTransport" },
+        { imported: "createMcpHandler" }])).toBeNull();
+    // pdfjs text extraction provided; canvas rendering named
+    expect(hostImportLossMessage("pdfjs-dist",
+      [{ imported: "getDocument" },
+        { imported: "GlobalWorkerOptions" }])).toBeNull();
+    const pdfjs = hostImportLossMessage("pdfjs-dist",
+      [{ imported: "TextLayer" }]);
+    expect(pdfjs).toContain("canvas page rendering");
     // provided helpers inside partial packages suppress
     expect(hostImportLossMessage("ai",
       [{ imported: "tool" }, { imported: "stepCountIs" }])).toBeNull();
@@ -296,6 +324,17 @@ import { create } from "zustand";
 import { gsap } from "gsap";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { spawn } from "node:child_process";
+import QRCode from "qrcode";
+import { ZxcvbnFactory } from "@zxcvbn-ts/core";
+import { readPsd, writePsdBuffer } from "ag-psd";
+import ExcelJS from "exceljs";
+import PptxGenJS from "pptxgenjs";
+import { Context, Service } from "cordis";
+import { client, agent, methods, ndJsonStream, PROTOCOL_VERSION }
+  from "@agentclientprotocol/sdk";
+import { McpServer, InMemoryTransport, createMcpHandler }
+  from "@modelcontextprotocol/server";
+import { getDocument } from "pdfjs-dist";
 
 export function joined(): string {
   return path.join("a", "b", "..", "c.txt") + "|" + pathJoin("x", "y")
@@ -444,6 +483,138 @@ export function spawnCheck(): string {
   const child = spawn("echo", ["spawned"]);
   return "pid:" + String(child.pid > 0);
 }
+
+export async function codecsCheck(): Promise<string> {
+  const qr = QRCode.create("HELLO WORLD",
+    { errorCorrectionLevel: "M" });
+  const url = await QRCode.toDataURL("hello",
+    { width: 192, margin: 1 });
+  const zx = new ZxcvbnFactory();
+  const weak = zx.check("password");
+  const strong = zx.check("Xk9#mQ2$vL8p");
+  const wb = new ExcelJS.Workbook();
+  wb.creator = "Dockflow";
+  const ws = wb.addWorksheet("Sheet1");
+  ws.getCell(1, 1).value = "Name";
+  const cell = ws.getCell(1, 2);
+  cell.value = 42.5;
+  cell.font = { bold: true };
+  ws.getCell(2, 1).value = { formula: "B1*2", result: 85 };
+  ws.mergeCells("A3:B3");
+  const xlsx = await wb.xlsx.writeBuffer();
+  const wb2 = new ExcelJS.Workbook();
+  await wb2.xlsx.load(xlsx);
+  const ws2 = wb2.getWorksheet("Sheet1");
+  const pptx = new PptxGenJS();
+  pptx.defineLayout({ name: "DOCKFLOW", width: 13.33, height: 7.5 });
+  pptx.layout = "DOCKFLOW";
+  pptx.title = "Deck";
+  const slide = pptx.addSlide();
+  slide.addText("Hello", { x: 0.5, y: 0.5, w: 5, h: 1,
+    fontSize: 32, bold: true });
+  slide.addShape("ellipse", { x: 1, y: 2, w: 2, h: 1,
+    fill: { color: "00FF00" } });
+  slide.addNotes("speaker notes");
+  const deck = await pptx.write({ outputType: "nodebuffer" });
+  const layerData = new Uint8ClampedArray(16);
+  for (let i = 0; i < 16; i++) layerData[i] = i * 16;
+  const psdBytes = writePsdBuffer({
+    width: 2, height: 2,
+    children: [{ name: "Layer 1", left: 0, top: 0, right: 2,
+      bottom: 2, opacity: 0.5, blendMode: "multiply",
+      imageData: { width: 2, height: 2, data: layerData } }],
+    imageData: { width: 2, height: 2, data: layerData },
+  }, {});
+  const psd = readPsd(psdBytes, { useImageData: true });
+  return qr.version + "|" + qr.modules.size + "|"
+    + url.slice(0, 22) + "|" + weak.score + "|" + strong.score + "|"
+    + ws2.getCell("A1").value + "|" + ws2.getCell("B1").value + "|"
+    + ws2.getCell("B1").font.bold + "|"
+    + ws2.getCell("A2").value.formula + "|" + wb2.creator + "|"
+    + String(xlsx.length > 1000) + "|" + String(deck.length > 1000)
+    + "|" + psd.children[0].name + "|" + psd.children[0].blendMode
+    + "|" + psd.children[0].imageData.data[1];
+}
+class Greeter extends Service {
+  constructor(c: any) { super(c, "greeter"); }
+  greet() { return "hello"; }
+}
+export async function protocolsCheck(): Promise<string> {
+  const ctx = new Context();
+  const events: string[] = [];
+  const consumer = ctx.use({
+    name: "consumer",
+    inject: ["greeter"],
+    apply(c: any) {
+      events.push("up:" + c.greeter.greet());
+      return () => { events.push("down"); };
+    },
+  });
+  const pending = consumer.state;
+  const provider = ctx.use({
+    name: "provider",
+    apply(c: any) { return new Greeter(c); },
+  });
+  const active = consumer.state;
+  await provider.dispose();
+  const unloaded = consumer.state;
+  const [clientEnd, agentEnd] = InMemoryTransport.createLinkedPair();
+  const agentApp = agent({ name: "mock" })
+    .onRequest(methods.agent.initialize, () =>
+      ({ protocolVersion: PROTOCOL_VERSION }))
+    .onRequest(methods.agent.session.new, () =>
+      ({ sessionId: "s1" }));
+  agentApp.connect(agentEnd);
+  const connection = client({ name: "dockflow" }).connect(clientEnd);
+  const init = await connection.agent.request(
+    methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION });
+  const created = await connection.agent.request(
+    methods.agent.session.new, {});
+  const server = new McpServer({ name: "dockflow", version: "1" },
+    { instructions: "hi" });
+  server.registerTool("echo", { description: "echo" },
+    async (args: any) => ({
+      content: [{ type: "text", text: args.msg }],
+    }));
+  const [mcpClient, mcpServerEnd] =
+    InMemoryTransport.createLinkedPair();
+  await server.connect(mcpServerEnd);
+  const responses: any[] = [];
+  mcpClient.onmessage = (message: any) => { responses.push(message); };
+  await mcpClient.send({ jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-03-26" } });
+  await mcpClient.send({ jsonrpc: "2.0", id: 2, method: "tools/list",
+    params: {} });
+  await mcpClient.send({ jsonrpc: "2.0", id: 3, method: "tools/call",
+    params: { name: "echo", arguments: { msg: "yo" } } });
+  const handler = createMcpHandler(() => server, {});
+  const httpResponse = await handler.fetch({
+    __body: JSON.stringify({ jsonrpc: "2.0", id: 9,
+      method: "tools/list", params: {} }),
+  });
+  return pending + "|" + active + "|" + unloaded + "|"
+    + events.join(",") + "|" + init.protocolVersion + "|"
+    + created.sessionId + "|" + methods.client.fs.readTextFile + "|"
+    + responses[0].result.serverInfo.name + "|"
+    + responses[1].result.tools[0].name + "|"
+    + responses[2].result.content[0].text + "|"
+    + httpResponse.status;
+}
+export async function pdfTextCheck(): Promise<string> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([612, 792]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  page.drawText("Hello Dockflow", { x: 72, y: 720, size: 24, font });
+  const bytes = await doc.save();
+  const task = getDocument({ data: bytes });
+  const loaded = await task.promise;
+  const first = await loaded.getPage(1);
+  const text = await first.getTextContent();
+  const viewport = first.getViewport({ scale: 1 });
+  return loaded.numPages + "|"
+    + text.items.map((item: any) => item.str).join(" ") + "|"
+    + viewport.width + "x" + viewport.height;
+}
 export const sharpRef = sharp;
 `);
     const out = mkdtempSync(join(SCRATCH, "host-wf1-out-"));
@@ -487,6 +658,9 @@ fn main() {
     println!("gsapzlib={}", s(f::gsapZlibCheck(&[])));
     converted_app::__slop::rt::host_advance_time(100.0);
     println!("spawn={}", s(f::spawnCheck(&[])));
+    println!("codecs={}", s(converted_app::__slop::rt::await_value(f::codecsCheck(&[]))));
+    println!("protocols={}", s(converted_app::__slop::rt::await_value(f::protocolsCheck(&[]))));
+    println!("pdftext={}", s(converted_app::__slop::rt::await_value(f::pdfTextCheck(&[]))));
     let run = host_call("bun:test", "__run", &[]);
     println!("testrun={}/{} failures={}", run.get("passed").to_num(),
         run.get("total").to_num(),
@@ -520,6 +694,13 @@ fn main() {
     expect(run).toContain("embeds=Hello world|2|1|hello term|5|7");
     expect(run).toContain("gsapzlib=10|gsap-started");
     expect(run).toContain("spawn=pid:true");
+    expect(run).toContain(
+      "codecs=1|21|data:image/png;base64,|0|4|Name|42.5|true|B1*2"
+      + "|Dockflow|true|true|Layer 1|multiply|16");
+    expect(run).toContain(
+      "protocols=PENDING|ACTIVE|PENDING|up:hello,down|1|s1"
+      + "|fs/read_text_file|dockflow|echo|yo|200");
+    expect(run).toContain("pdftext=1|Hello Dockflow|612x792");
   }, 300_000);
 });
 
