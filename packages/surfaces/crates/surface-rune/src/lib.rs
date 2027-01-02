@@ -7,15 +7,20 @@
 //! headless snapshot gate.
 //!
 //! Layout corrections vs browser/CSS defaults: Rune defaults flex-shrink
-//! to 0 and borders paint inside the box (border-box). No verified public
-//! shrink builder exists at the pinned rev, so explicit flex-shrink is a
-//! named loss (see `losses`), not silently assumed away.
+//! to 0 (CSS: 1) and borders paint inside the box (border-box). Shrink
+//! is applied where CSS automatic minimum size is 0 (zeroed min size or
+//! non-visible overflow); elsewhere Rune's shrink() would lower
+//! min-width below min-content and collapse wrapping text.
 
 use rune::tok::TextStyle;
-use rune::{col, el, row, text, Color as RColor, El, LineCap, ScrollSpec, Shape};
+use rune::{
+    col, el, row, text, AlignContent, Color as RColor, El, GridTrack,
+    JustifyItems, LineCap, ScrollSpec, Shape,
+};
 use surface_node::{
-    animated_tree, resolved_tree, transition_tree, Color, DispatchEvent, Kind,
-    Length, Loss, Node, NodeState, SurfaceEnv,
+    animated_tree, grid_track_specs, resolved_tree, transition_tree, Color,
+    DispatchEvent, GridTrackSpec, Kind, Length, Loss, Node, NodeState,
+    SurfaceEnv, TrackBound,
 };
 
 /// Forced interaction state for snapshot rendering: node keys rendered as
@@ -228,6 +233,10 @@ struct Inherited {
     letter_spacing: Option<f32>,
     italic: bool,
     text_align: Option<String>,
+    /// line-clamp on this node or an ancestor block: the text leaf
+    /// renders at most this many lines (profile-card descriptions
+    /// wrapped to 4 lines where React clamps to 2).
+    line_clamp: Option<u32>,
 }
 
 impl Inherited {
@@ -235,7 +244,7 @@ impl Inherited {
         Inherited { color: Color::rgb(255, 255, 255), font_size: 13.0,
             font_weight: 400, line_height_px: None,
             line_height_ratio: None, letter_spacing: None,
-            italic: false, text_align: None }
+            italic: false, text_align: None, line_clamp: None }
     }
     fn child(&self, n: &Node) -> Inherited {
         let s = &n.style;
@@ -257,6 +266,7 @@ impl Inherited {
             italic: s.font_style.as_deref().map(|v| v == "italic" || v == "oblique")
                 .unwrap_or(self.italic),
             text_align: s.text_align.clone().or_else(|| self.text_align.clone()),
+            line_clamp: s.line_clamp.or(self.line_clamp),
         }
     }
     fn line_height(&self) -> Option<f32> {
@@ -338,6 +348,33 @@ fn flat_children<'a>(n: &'a Node, path: &mut Vec<usize>,
     }
 }
 
+/// Canonical track spec -> Rune GridTrack. Percent tracks have no
+/// Rune constructor; they approximate as fr shares (named loss in
+/// `losses` when a template uses them).
+fn rune_track(t: &GridTrackSpec) -> GridTrack {
+    fn bound(b: TrackBound) -> GridTrack {
+        match b {
+            TrackBound::Auto => GridTrack::auto(),
+            TrackBound::Px(px) => GridTrack::fixed(px),
+            TrackBound::Percent(p) => GridTrack::fr(p.max(0.01)),
+            TrackBound::Fr(fr) => GridTrack::fr(fr),
+            TrackBound::MinContent => GridTrack::min_content(),
+            TrackBound::MaxContent => GridTrack::max_content(),
+            TrackBound::FitContentPx(px) => GridTrack::fit_content(px),
+            TrackBound::FitContentPercent(_) => GridTrack::auto(),
+        }
+    }
+    if t.min == t.max {
+        bound(t.max)
+    } else if let (TrackBound::Px(min), TrackBound::Fr(fr)) = (t.min, t.max) {
+        // minmax(<px>, <fr>): GridTrack::new is exactly this, and
+        // min 0 is what lets the track shrink below content.
+        GridTrack::new(min, fr)
+    } else {
+        GridTrack::minmax(bound(t.min), bound(t.max))
+    }
+}
+
 fn to_el_inh<S: Dispatch + 'static>(
     n: &Node, parent: &Inherited, is_root: bool, parent_row: bool,
     hover_bgs: &std::collections::HashMap<Vec<usize>, Color>,
@@ -372,12 +409,21 @@ fn to_el_inh<S: Dispatch + 'static>(
     } else if n.kind == Kind::Text {
         text(n.text.clone().unwrap_or_default())
     } else if n.kind == Kind::Icon {
+        let size = match s.width {
+            Some(Length::Px(px)) => px,
+            _ => 16.0,
+        };
+        let h = match s.height {
+            Some(Length::Px(px)) => px,
+            _ => size,
+        };
         match icon_shape(n, inh.color) {
-            Some(shape) => el().shape(shape),
-            None => el().child(
+            Some(shape) => el().shape(shape).w(size).h(h),
+            None => el().clip_rounded(0.0).w(size).h(h).child(
                 text(leaf_label(n))
                     .font(text_style(n, &inh))
-                    .color(rcolor(inh.color)),
+                    .color(rcolor(inh.color))
+                    .wrap(),
             ),
         }
     } else {
@@ -394,12 +440,29 @@ fn to_el_inh<S: Dispatch + 'static>(
         if badge { ts = TextStyle::new(10.0, 400.0); }
         let mut c = inh.color;
         if badge { c.a = c.a.min(140); }
-        el().clip_rounded(s.border_radius.unwrap_or(0.0)).child(
-            text(leaf_label(n))
-                .font(ts)
-                .color(rcolor(c))
-                .wrap(),
-        )
+        let mut label = text(leaf_label(n))
+            .font(ts)
+            .color(rcolor(c))
+            .wrap();
+        if let Some(n_lines) = inh.line_clamp {
+            label = label.max_lines(n_lines as usize);
+        }
+        let mut leaf = el().clip_rounded(s.border_radius.unwrap_or(0.0))
+            .child(label);
+        if n.kind == Kind::Icon {
+            // An icon is a fixed-size glyph box (16px default, the
+            // icon_shape default), not its placeholder label text:
+            // unsized icons measured 84px wide and shoved siblings.
+            let size = match s.width {
+                Some(Length::Px(px)) => px,
+                _ => 16.0,
+            };
+            leaf = leaf.w(size).h(match s.height {
+                Some(Length::Px(px)) => px,
+                _ => size,
+            });
+        }
+        leaf
     };
 
     if let Some(k) = &n.key {
@@ -430,49 +493,113 @@ fn to_el_inh<S: Dispatch + 'static>(
     if matches!(s.overflow.as_deref(), Some("hidden") | Some("clip")) {
         e = e.clip_rounded(s.border_radius.unwrap_or(0.0));
     }
+    // CSS flex automatic minimum size: an item whose overflow is
+    // not visible has min-size auto = 0, so it can shrink below
+    // content and scroll/clip inside. Without min_h(0)/min_w(0)
+    // the welcome column measured at content height and
+    // justify-center placed it above its overlay (dy -12) even
+    // though max-height capped its rect. Explicit min sizes below
+    // override these zeroes.
+    if matches!(s.overflow.as_deref(),
+        Some("auto") | Some("scroll") | Some("hidden") | Some("clip")) {
+        if s.min_height.is_none() { e = e.min_h(0.0); }
+        if s.min_width.is_none() { e = e.min_w(0.0); }
+    }
     if let Some(t) = &s.transform {
         e = apply_transform(e, t, s);
     }
     if matches!(s.overflow.as_deref(), Some("auto") | Some("scroll")) {
         e = e.scroll(ScrollSpec { stick_bottom: false });
         // max-height:100% + overflow:auto caps at the parent and
-        // scrolls inside; without a cap the content height wins
-        // and justify-center pushes it above the viewport.
-        if matches!(s.max_height, Some(Length::Percent(p)) if p >= 100.0)
-            && s.height.is_none() {
-            e = e.h_full();
-        }
-        if matches!(s.max_width, Some(Length::Percent(p)) if p >= 100.0)
-            && s.width.is_none() {
-            e = e.w_full();
-        }
+        // scrolls inside. It is a cap, not height:100%: forcing
+        // h_full made the welcome column measure taller than its
+        // overlay and justify-center pushed it above the overlay
+        // top (heading dy -22). max_h_full is applied with the
+        // other max sizes below.
     }
-    // CSS flex-shrink floors at min-content (min-*: auto); Rune's
-    // shrink() goes below content (wrapping text collapsed to 4px).
-    // Only shrink when the author explicitly zeroed a min size.
+    // CSS flex-shrink defaults to 1; Rune defaults to 0, so a
+    // max-height-capped scroll column never shrank to fit its
+    // overlay beside a sibling (welcome column centred overflow).
+    // Rune's shrink() also lowers automatic min-width to 0, which
+    // collapses wrapping text below min-content, so only shrink
+    // where CSS min-size auto is already 0: author zeroed a min
+    // size, or overflow is not visible. Explicit flex-shrink: 0
+    // always wins.
     let min_zero = matches!(s.min_width, Some(Length::Px(v)) if v == 0.0)
         || matches!(s.min_height, Some(Length::Px(v)) if v == 0.0);
-    if min_zero && s.flex_shrink.map(|v| v > 0.0).unwrap_or(false) {
-        e = e.shrink();
+    let overflow_clips = matches!(s.overflow.as_deref(),
+        Some("auto") | Some("scroll") | Some("hidden") | Some("clip"));
+    let shrink_factor = s.flex_shrink.unwrap_or(1.0);
+    if shrink_factor > 0.0 && (min_zero || overflow_clips) {
+        e = e.shrink_by(shrink_factor);
     }
-    // Absolute positioning from inset left/top (right/bottom-only is a
-    // named loss in `losses`).
+    // Absolute positioning: pin every known inset edge. Pinning both
+    // opposite edges stretches between them (CSS absolute sizing);
+    // the old absolute(left, top) + w_full/h_full overshot by
+    // left+right / top+bottom (welcome overlay 796x438 in a
+    // 796x438 parent at inset 2/30/2/2). Percent edges compose via
+    // the *_frac setters after the px pin.
     if matches!(s.position.as_deref(), Some("absolute") | Some("fixed")) {
-        // Out of flow even when only right/bottom inset is known
-        // (anchoring to the far edge is a named loss); staying in
-        // flow pushed following content down the page.
         let ins = s.inset.unwrap_or_default();
-        {
-            let x = match ins.left { Some(Length::Px(px)) => Some(px), _ => None };
-            let y = match ins.top { Some(Length::Px(px)) => Some(px), _ => None };
-            e = e.absolute(x.unwrap_or(0.0), y.unwrap_or(0.0));
-            // inset left+right / top+bottom stretch the box (CSS
-            // absolute sizing); without this an inset-0 overlay
-            // collapses to content size.
-            if ins.left.is_some() && ins.right.is_some()
-                && s.width.is_none() { e = e.w_full(); }
-            if ins.top.is_some() && ins.bottom.is_some()
-                && s.height.is_none() { e = e.h_full(); }
+        let px = |l: Option<Length>| match l {
+            Some(Length::Px(v)) => Some(v),
+            _ => None,
+        };
+        // Percent translate resolves against the element's own size
+        // (CSS); Rune transforms are px and do not move the layout
+        // box the geometry snap reads, so fold it into the pin:
+        // translateY(-200%) on the fixed skip link (top:8, height
+        // ~37) must land at y=-66, not stay visible at y=16.
+        // Height estimate: explicit height, else one text line
+        // (font-size x line-height ratio) + vertical padding.
+        let (mut pin_l, mut pin_t) = (px(ins.left), px(ins.top));
+        if let Some(t) = &s.transform {
+            let est_h = match s.height {
+                Some(Length::Px(v)) => Some(v),
+                _ => {
+                    let fs = s.font_size.unwrap_or(14.0);
+                    let lh = s.line_height_ratio.unwrap_or(1.4);
+                    let pad = s.padding.map(|p| p.top + p.bottom)
+                        .unwrap_or(0.0);
+                    Some(fs * lh + pad)
+                }
+            };
+            let est_w = match s.width { Some(Length::Px(v)) => Some(v), _ => None };
+            for (name, arg, est, is_top) in [
+                ("translateY", 0usize, est_h, true),
+                ("translateX", 0usize, est_w, false),
+                ("translate", 1usize, est_h, true),
+            ] {
+                let pin = if is_top { &mut pin_t } else { &mut pin_l };
+                if let Some(open) = t.find(&format!("{name}(")) {
+                    let inner = &t[open + name.len() + 1..];
+                    if let Some(close) = inner.find(')') {
+                        let args: Vec<&str> = inner[..close]
+                            .split(|c| c == ',' || c == ' ')
+                            .filter(|a| !a.is_empty()).collect();
+                        if let (Some(a), Some(est), Some(base)) =
+                            (args.get(arg), est, *pin) {
+                            if let Some(pct) = a.strip_suffix('%')
+                                .and_then(|p| p.parse::<f32>().ok()) {
+                                *pin = Some(base + pct / 100.0 * est);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        e = e.pin(pin_l, pin_t, px(ins.right), px(ins.bottom));
+        if let Some(Length::Percent(p)) = ins.left {
+            e = e.left_frac(p / 100.0);
+        }
+        if let Some(Length::Percent(p)) = ins.top {
+            e = e.top_frac(p / 100.0);
+        }
+        if let Some(Length::Percent(p)) = ins.right {
+            e = e.right_frac(p / 100.0);
+        }
+        if let Some(Length::Percent(p)) = ins.bottom {
+            e = e.bottom_frac(p / 100.0);
         }
     }
     if let Some(sh) = &s.shadow {
@@ -503,38 +630,33 @@ fn to_el_inh<S: Dispatch + 'static>(
                 e = e.w(cap);
             } else { e = e.w_full(); }
         }
-        Some(Length::Percent(p)) if p >= 100.0 => e = e.w_full(),
+        Some(Length::Percent(p)) => e = e.w_frac(p / 100.0),
         _ => {}
     }
     match s.height {
         Some(Length::Px(px)) => e = e.h(px),
-        Some(Length::Percent(p)) if p >= 100.0 => e = e.h_full(),
+        Some(Length::Percent(p)) => e = e.h_frac(p / 100.0),
         _ => {}
     }
     match s.min_height {
         Some(Length::Px(px)) => e = e.min_h(px),
-        Some(Length::Percent(p)) if p >= 100.0 => e = e.h_full(),
+        Some(Length::Percent(p)) => e = e.min_h_frac(p / 100.0),
         _ => {}
     }
-    if let Some(Length::Percent(p)) = s.min_width {
-        if p >= 100.0 { e = e.w_full(); }
+    match s.min_width {
+        Some(Length::Px(px)) => e = e.min_w(px),
+        Some(Length::Percent(p)) => e = e.min_w_frac(p / 100.0),
+        _ => {}
     }
-    if let Some(Length::Px(px)) = s.min_width {
-        e = e.min_w(px);
+    match s.max_width {
+        Some(Length::Px(px)) => e = e.max_w(px),
+        Some(Length::Percent(p)) => e = e.max_w_frac(p / 100.0),
+        _ => {}
     }
-    if let Some(Length::Px(px)) = s.max_width {
-        e = e.max_w(px);
-    }
-    // flex-basis is the main size in the PARENT's direction, not
-    // this node's own: a row container with basis 0 in a column
-    // parent is height 0 + grow, not width 0 (that collapsed the
-    // whole shell centre column).
-    if let Some(Length::Px(px)) = s.flex_basis {
-        if parent_row && s.width.is_none() {
-            e = e.w(px);
-        } else if !parent_row && s.height.is_none() && !is_root {
-            e = e.h(px);
-        }
+    match s.max_height {
+        Some(Length::Px(px)) => e = e.max_h(px),
+        Some(Length::Percent(p)) => e = e.max_h_frac(p / 100.0),
+        _ => {}
     }
     let grow = match s.width {
         Some(Length::Flex(f)) => Some(f),
@@ -545,12 +667,68 @@ fn to_el_inh<S: Dispatch + 'static>(
             e = e.grow(g);
         }
     }
+    // flex-basis is the main size in the PARENT's direction, not
+    // this node's own: a row container with basis 0 in a column
+    // parent is height 0 + grow, not width 0 (that collapsed the
+    // whole shell centre column). A non-zero basis goes through
+    // Rune's flex_basis (after grow, which zeroes it); basis 0
+    // keeps the explicit w/h(0) the shell chains rely on.
+    match s.flex_basis {
+        Some(Length::Px(px)) if px > 0.0 => e = e.flex_basis(px),
+        Some(Length::Percent(p)) if p > 0.0 => {
+            e = e.flex_basis_frac(p / 100.0)
+        }
+        Some(Length::Px(px)) => {
+            if parent_row && s.width.is_none() {
+                e = e.w(px);
+            } else if !parent_row && s.height.is_none() && !is_root {
+                e = e.h(px);
+            }
+        }
+        _ => {}
+    }
     match s.justify_content.as_deref() {
         Some("center") => e = e.justify_center(),
         Some("flex-end") | Some("end") => e = e.justify_end(),
         Some("space-between") => e = e.justify_between(),
+        Some("space-around") => e = e.justify_around(),
+        Some("space-evenly") => e = e.justify_evenly(),
         _ => {}
     }
+    // flex-wrap: children that overflow the main size move to new
+    // lines (export row: third button wraps centred under the
+    // first two). Rune has the builder; it was never called.
+    if matches!(s.flex_wrap.as_deref(), Some("wrap") | Some("wrap-reverse")) {
+        e = e.flex_wrap();
+    }
+    e = match s.align_content.as_deref() {
+        Some("center") => e.align_content(AlignContent::Center),
+        Some("flex-start") | Some("start") => {
+            e.align_content(AlignContent::FlexStart)
+        }
+        Some("flex-end") | Some("end") => {
+            e.align_content(AlignContent::FlexEnd)
+        }
+        Some("space-between") => {
+            e.align_content(AlignContent::SpaceBetween)
+        }
+        Some("space-around") => e.align_content(AlignContent::SpaceAround),
+        Some("space-evenly") => e.align_content(AlignContent::SpaceEvenly),
+        Some("stretch") => e.align_content(AlignContent::Stretch),
+        _ => e,
+    };
+    e = match s.justify_items.as_deref() {
+        Some("center") => e.justify_items(JustifyItems::Center),
+        Some("flex-start") | Some("start") => {
+            e.justify_items(JustifyItems::FlexStart)
+        }
+        Some("flex-end") | Some("end") => {
+            e.justify_items(JustifyItems::FlexEnd)
+        }
+        Some("stretch") => e.justify_items(JustifyItems::Stretch),
+        Some("baseline") => e.justify_items(JustifyItems::Baseline),
+        _ => e,
+    };
     // Cross-axis alignment: items_* on the container, self_* on the
     // child (align-self). `.align()` is text alignment only at this pin.
     e = match s.align_items.as_deref() {
@@ -594,12 +772,41 @@ fn to_el_inh<S: Dispatch + 'static>(
         if s.text_overflow.as_deref() == Some("ellipsis") {
             e = e.truncate();
         }
+        if let Some(n_lines) = inh.line_clamp {
+            e = e.max_lines(n_lines as usize);
+        }
     }
     if n.is_focusable() {
         e = e.focusable(true);
     }
-    if let Some(label) = n.attr_str("aria_label").or(n.text.as_deref()) {
-        e = e.label(label.to_string());
+    // Element identity: aria-label, own text, or direct text
+    // children when this element is the text-bearing box (button,
+    // heading/description box). Without it only the inner text
+    // leaf carried the label, so geometry compared React's padded
+    // button box against Rune's bare text box (dw -18, dh -8)
+    // even though padding was in the layout.
+    let direct_text: String = n.children.iter()
+        .filter(|c| c.kind == Kind::Text
+            && c.style.display.as_deref() != Some("none"))
+        .filter_map(|c| c.text.as_deref())
+        .collect::<Vec<_>>().join(" ");
+    let all_text = !n.children.is_empty() && n.children.iter().all(|c| {
+        c.kind == Kind::Text
+            || c.style.display.as_deref() == Some("none")
+            || (c.kind == Kind::Fragment && c.children.is_empty())
+    });
+    let label = n.attr_str("aria_label").map(|v| v.to_string())
+        .or_else(|| n.text.clone())
+        .or_else(|| {
+            let interactive = matches!(n.kind,
+                Kind::Button | Kind::Input | Kind::Toggle
+                | Kind::Select | Kind::Slider);
+            if (interactive || all_text) && !direct_text.trim().is_empty() {
+                Some(direct_text.trim().to_string())
+            } else { None }
+        });
+    if let Some(label) = label {
+        e = e.label(label);
     }
     if n.kind == Kind::Toggle {
         let on = n.attrs.get("checked").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -629,34 +836,42 @@ fn to_el_inh<S: Dispatch + 'static>(
         || n.kind == Kind::Grid;
     if is_grid {
         let tracks = s.grid_template_columns.as_deref()
-            .map(surface_node::grid_tracks).unwrap_or_else(|| vec![(1.0, None)]);
-        if tracks.len() <= 1 {
+            .map(grid_track_specs)
+            .unwrap_or_else(|| grid_track_specs("1fr"));
+        let row_tracks = s.grid_template_rows.as_deref()
+            .map(grid_track_specs);
+        if tracks.len() <= 1
+            && row_tracks.as_ref().map(|r| r.len()).unwrap_or(1) <= 1
+            && flat.len() > 1
+        {
             // Single-cell grid (grid-template-areas stack): every
             // child occupies the same cell, overlaying in order.
             for (c, cp) in &flat {
                 let mut p = cp.clone();
                 let child = to_el_inh::<S>(c, &inh, false, child_row, hover_bgs, &mut p);
-                e = e.child(child.absolute(0.0, 0.0).w_full().h_full());
+                e = e.child(child.pin(Some(0.0), Some(0.0),
+                                      Some(0.0), Some(0.0)));
             }
             return e;
         }
-        // Multi-track grid: rows of columns, fr weights as grow,
-        // fixed tracks as px width. As a flex col every cell stacked
-        // full-width and overflowed the viewport.
-        let gap = s.gap.unwrap_or(0.0);
-        for chunk in flat.chunks(tracks.len()) {
-            let mut r = row().gap(gap).w_full();
-            for (j, (c, cp)) in chunk.iter().enumerate() {
-                let mut p = cp.clone();
-                let mut cell = to_el_inh::<S>(c, &inh, false, true, hover_bgs, &mut p);
-                let (fr, px) = tracks[j];
-                cell = match px {
-                    Some(w) => cell.w(w),
-                    None => cell.grow(fr.max(0.01)),
-                };
-                r = r.child(cell);
-            }
-            e = e.child(r);
+        // Native grid tracks. The old flex-row emulation centred
+        // short cards in their row (row tops off by 17px), let an
+        // incomplete last row grow across the full width (Zed
+        // card at x414, desc w273), and sized fr columns by
+        // content. Real tracks: equal minmax(0, 1fr) columns,
+        // stretch alignment, empty trailing cells stay empty.
+        let cols: Vec<GridTrack> = tracks.iter()
+            .map(|t| rune_track(t)).collect();
+        e = e.grid_columns(&cols);
+        if let Some(rows) = &row_tracks {
+            let rows: Vec<GridTrack> = rows.iter()
+                .map(|t| rune_track(t)).collect();
+            e = e.grid_rows(&rows);
+        }
+        for (c, cp) in &flat {
+            let mut p = cp.clone();
+            e = e.child(to_el_inh::<S>(
+                c, &inh, false, true, hover_bgs, &mut p));
         }
         return e;
     }
@@ -844,7 +1059,9 @@ pub fn losses_with(root: &Node, state: &RuneState) -> Vec<Loss> {
         }
     }
     collect(&resolved, &mut out);
-    out
+    // Variant-extra losses report by class (same declaration on many
+    // nodes = one named loss with its count), not per node.
+    surface_node::resolve::dedupe_variant_extra_losses(out)
 }
 
 fn collect(n: &Node, out: &mut Vec<Loss>) {
@@ -855,13 +1072,18 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
     }
     // extra/variants resolved canonically; dropped entries are reported
     // by losses_with accounting, remaining extra = dropped declarations.
-    if matches!(s.max_height, Some(Length::Px(_))) {
-        out.push(Loss::new("rune", "layout/max-height", n,
-            "max-height px emitted; no verified max_h builder at pin".into()));
-    }
-    if s.flex_wrap.as_deref().map(|v| v != "nowrap").unwrap_or(false) {
+    if s.flex_wrap.as_deref() == Some("wrap-reverse") {
         out.push(Loss::new("rune", "layout/flex-wrap", n,
-            "flex-wrap emitted; Rune wrap mapping not verified at pin".into()));
+            "flex-wrap: wrap-reverse rendered as wrap; reversed line order not mapped".into()));
+    }
+    for template in [&s.grid_template_columns, &s.grid_template_rows] {
+        if let Some(t) = template {
+            if t.contains('%') || t.contains("auto-fill")
+                || t.contains("auto-fit") || t.contains("subgrid") {
+                out.push(Loss::new("rune", "layout/grid", n, format!(
+                    "grid template '{t}': percent/auto-fill/subgrid tracks approximated")));
+            }
+        }
     }
     if s.text_decoration.as_deref().map(|v| v.contains("underline")).unwrap_or(false) {
         out.push(Loss::new("rune", "style/text-decoration", n,
@@ -877,11 +1099,11 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
         out.push(Loss::new("rune", "style/background-image", n,
             "background-image/gradient emitted; Rune gradient mapping pending".into()));
     }
-    if matches!(s.width, Some(Length::Percent(p)) if p < 100.0)
-        || matches!(s.height, Some(Length::Percent(p)) if p < 100.0)
+    if matches!(s.width, Some(Length::PercentPx(..)))
+        || matches!(s.height, Some(Length::PercentPx(..)))
     {
         out.push(Loss::new("rune", "layout/percent-size", n,
-            "percent size below 100% not mapped yet".into()));
+            "calc(percent + px) size not mapped yet".into()));
     }
     match n.kind {
         Kind::Embed => out.push(Loss::new("rune", "embed", n, format!(
@@ -899,8 +1121,6 @@ fn collect(n: &Node, out: &mut Vec<Loss>) {
             "input rendered as labelled box; Rune text_input/TextEdit wiring pending".into())),
         Kind::Select | Kind::Slider => out.push(Loss::new("rune", "control", n,
             "select/slider rendered as labelled box; real Rune control wiring pending".into())),
-        Kind::Grid => out.push(Loss::new("rune", "layout/grid", n,
-            "grid rendered as flex col; Rune css-grid mapping pending".into())),
         Kind::Overlay => out.push(Loss::new("rune", "layout/overlay", n,
             "overlay rendered in flow; Rune popup/overlay layer pending".into())),
         _ => {}

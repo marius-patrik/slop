@@ -15,7 +15,7 @@
 //! limitation. A layer applies only if EVERY segment matches; a segment
 //! this resolver cannot evaluate drops the whole layer with the reason.
 
-use crate::{Color, Edges, Length, Node, Style};
+use crate::{Color, Edges, Length, Loss, Node, Style};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +92,10 @@ pub struct ResolvedStyle {
     pub style: Style,
     /// Variant keys / extra properties applied, in cascade order.
     pub applied: Vec<String>,
+    /// Variant keys / variant-prefixed extra declarations whose
+    /// condition is false in this env/state: correct CSS behaviour,
+    /// not a loss. Named so accounting can report the class.
+    pub inactive: Vec<String>,
     /// (variant key or extra property, reason) not applied.
     pub dropped: Vec<(String, String)>,
 }
@@ -108,30 +112,75 @@ const CONTAINERS: [(&str, f32); 13] = [
     ("7xl", 1280.0),
 ];
 
-/// Grid track list -> column weights (fr) / fixed px. repeat(n, track)
-/// expands; minmax(a, b) takes b; auto = 1fr.
-pub fn grid_tracks(template: &str) -> Vec<(f32, Option<f32>)> {
+/// One bound of a grid track sizing function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackBound {
+    Auto,
+    Px(f32),
+    /// Fraction of the container (50% = 0.5).
+    Percent(f32),
+    Fr(f32),
+    MinContent,
+    MaxContent,
+    FitContentPx(f32),
+    FitContentPercent(f32),
+}
+
+/// A parsed grid track: minmax(min, max) kept whole. The minimum is
+/// load-bearing — minmax(0, 1fr) may shrink below content, plain 1fr
+/// (min auto) may not; dropping it made profile-grid columns
+/// content-sized instead of equal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridTrackSpec {
+    pub min: TrackBound,
+    pub max: TrackBound,
+}
+
+fn track_bound(s: &str) -> TrackBound {
+    let s = s.trim();
+    match s {
+        "auto" => return TrackBound::Auto,
+        "min-content" => return TrackBound::MinContent,
+        "max-content" => return TrackBound::MaxContent,
+        _ => {}
+    }
+    if let Some(inner) = s.strip_prefix("fit-content(")
+        .and_then(|r| r.strip_suffix(')')) {
+        return match track_bound(inner) {
+            TrackBound::Px(px) => TrackBound::FitContentPx(px),
+            TrackBound::Percent(p) => TrackBound::FitContentPercent(p),
+            _ => TrackBound::Auto,
+        };
+    }
+    if let Some(fr) = s.strip_suffix("fr") {
+        if let Ok(n) = fr.trim().parse() { return TrackBound::Fr(n); }
+    }
+    if let Some(px) = s.strip_suffix("px") {
+        if let Ok(n) = px.trim().parse() { return TrackBound::Px(n); }
+    }
+    if let Some(p) = s.strip_suffix('%') {
+        if let Ok(n) = p.trim().parse::<f32>() {
+            return TrackBound::Percent(n / 100.0);
+        }
+    }
+    // Bare 0 is a valid length in minmax(0, 1fr).
+    if let Ok(n) = s.parse::<f32>() { return TrackBound::Px(n); }
+    TrackBound::Auto
+}
+
+/// Grid template -> track specs. repeat(n, ...) expands (n may be
+/// auto-fill/auto-fit: one track, caller named-drops the repetition);
+/// named lines [name] are skipped.
+pub fn grid_track_specs(template: &str) -> Vec<GridTrackSpec> {
     let mut out = Vec::new();
     let mut rest = template.trim();
     while !rest.is_empty() {
-        if let Some(r) = rest.strip_prefix("repeat(") {
-            let Some(close) = r.find(')') else { break };
-            // repeat(n, minmax(0, 1fr)) — inner parens: find matching
-            let mut depth = 1i32; let mut end = None;
-            for (i, ch) in r.char_indices() {
-                match ch { '(' => depth += 1, ')' => { depth -= 1;
-                    if depth == 0 { end = Some(i); break; } } _ => {} }
+        if rest.starts_with('[') {
+            // Named line(s): [full-start] — no track.
+            match rest.find(']') {
+                Some(end) => { rest = rest[end + 1..].trim_start(); continue; }
+                None => break,
             }
-            let Some(end) = end else { break };
-            let inner = &r[..end];
-            if let Some((n, track)) = inner.split_once(',') {
-                let count: usize = n.trim().parse().unwrap_or(1);
-                let t = grid_tracks(track.trim());
-                for _ in 0..count { out.extend(t.iter().copied()); }
-            }
-            rest = r[end + 1..].trim_start();
-            let _ = close;
-            continue;
         }
         // one track: up to top-level whitespace
         let mut depth = 0i32; let mut end = rest.len();
@@ -142,23 +191,48 @@ pub fn grid_tracks(template: &str) -> Vec<(f32, Option<f32>)> {
         }
         let track = &rest[..end];
         rest = rest[end..].trim_start();
-        if track == "auto" || track.is_empty() {
-            if !track.is_empty() { out.push((1.0, None)); }
-        } else if let Some(fr) = track.strip_suffix("fr") {
-            out.push((fr.parse().unwrap_or(1.0), None));
-        } else if track.starts_with("minmax(") {
-            let inner = track.trim_start_matches("minmax(")
-                .trim_end_matches(')');
-            let hi = inner.rsplit(',').next().unwrap_or("1fr").trim();
-            out.extend(grid_tracks(hi));
-        } else if let Some(px) = track.strip_suffix("px") {
-            out.push((0.0, px.parse().ok()));
-        } else {
-            out.push((1.0, None));
+        if let Some(inner) = track.strip_prefix("repeat(")
+            .and_then(|r| r.strip_suffix(')')) {
+            if let Some((n, tracks)) = split_top(inner, ',')
+                .split_first().map(|(n, t)| (n.clone(), t.join(","))) {
+                let count: usize = n.trim().parse().unwrap_or(1);
+                let t = grid_track_specs(&tracks);
+                for _ in 0..count { out.extend(t.iter().copied()); }
+            }
+        } else if let Some(inner) = track.strip_prefix("minmax(")
+            .and_then(|r| r.strip_suffix(')')) {
+            let parts = split_top(inner, ',');
+            let min = parts.first().map(|s| track_bound(s))
+                .unwrap_or(TrackBound::Auto);
+            let max = parts.get(1).map(|s| track_bound(s))
+                .unwrap_or(TrackBound::Auto);
+            out.push(GridTrackSpec { min, max });
+        } else if !track.is_empty() {
+            let b = track_bound(track);
+            // A bare fr is minmax(auto, fr); other bare bounds are
+            // fixed at themselves (auto/min/max-content/px/%).
+            let min = if matches!(b, TrackBound::Fr(_)) {
+                TrackBound::Auto
+            } else { b };
+            out.push(GridTrackSpec { min, max: b });
         }
     }
-    if out.is_empty() { out.push((1.0, None)); }
+    if out.is_empty() {
+        out.push(GridTrackSpec {
+            min: TrackBound::Auto, max: TrackBound::Fr(1.0) });
+    }
     out
+}
+
+/// Grid track list -> column weights (fr) / fixed px, for surfaces
+/// that approximate grid as flex splits (TUI). Derived from the one
+/// canonical parser above.
+pub fn grid_tracks(template: &str) -> Vec<(f32, Option<f32>)> {
+    grid_track_specs(template).iter().map(|t| match t.max {
+        TrackBound::Fr(fr) => (fr, None),
+        TrackBound::Px(px) => (0.0, Some(px)),
+        _ => (1.0, None),
+    }).collect()
 }
 
 fn attr_truthy(node: &Node, name: &str) -> bool {
@@ -208,6 +282,33 @@ fn parse_len_px(v: &str) -> Option<f32> {
     else if let Some(n) = v.strip_suffix("rem") { n.parse::<f32>().ok().map(|n| n * 16.0) }
     else if let Some(n) = v.strip_suffix("em") { n.parse::<f32>().ok().map(|n| n * 16.0) }
     else { v.parse().ok() }
+}
+
+/// One media feature `name: value` against the env. None = feature
+/// this resolver cannot evaluate (layer drops by name); Some(false)
+/// is a known feature that does not hold here (layer inactive —
+/// forced-colors, multi-segment viewports, contrast preferences are
+/// off in the default surface env, not losses).
+fn media_feature(part: &str, env: &SurfaceEnv) -> Option<bool> {
+    let (name, v) = part.split_once(':')?;
+    let v = v.trim();
+    Some(match name.trim() {
+        "min-width" => env.viewport_width_px >= parse_len_px(v)?,
+        "max-width" => env.viewport_width_px <= parse_len_px(v)?,
+        "min-height" => env.viewport_height_px >= parse_len_px(v)?,
+        "max-height" => env.viewport_height_px <= parse_len_px(v)?,
+        "prefers-color-scheme" => (v == "dark") == env.dark,
+        "prefers-reduced-motion" => (v == "reduce") == env.reduced_motion,
+        "prefers-contrast" => v == "no-preference",
+        "pointer" => (v == "coarse") == env.pointer_coarse,
+        "hover" => (v == "none") == env.pointer_coarse,
+        "forced-colors" => v == "none",
+        "horizontal-viewport-segments"
+        | "vertical-viewport-segments" => v == "1",
+        "orientation" => (v == "landscape")
+            == (env.viewport_width_px >= env.viewport_height_px),
+        _ => return None,
+    })
 }
 
 fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
@@ -335,26 +436,7 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
         let mut verdict = Seg::Match(15);
         for part in cond.split(" and ") {
             let part = part.trim().trim_matches(|c| c == '(' || c == ')');
-            let m = match part.split_once(':') {
-                Some(("min-width", v)) => parse_len_px(v)
-                    .map(|px| env.viewport_width_px >= px),
-                Some(("max-width", v)) => parse_len_px(v)
-                    .map(|px| env.viewport_width_px <= px),
-                Some(("min-height", v)) => parse_len_px(v)
-                    .map(|px| env.viewport_height_px >= px),
-                Some(("max-height", v)) => parse_len_px(v)
-                    .map(|px| env.viewport_height_px <= px),
-                Some(("prefers-color-scheme", v)) =>
-                    Some((v.trim() == "dark") == env.dark),
-                Some(("prefers-reduced-motion", v)) =>
-                    Some((v.trim() == "reduce") == env.reduced_motion),
-                Some(("pointer", v)) =>
-                    Some((v.trim() == "coarse") == env.pointer_coarse),
-                Some(("hover", v)) =>
-                    Some((v.trim() == "none") == env.pointer_coarse),
-                _ => None,
-            };
-            match m {
+            match media_feature(part, env) {
                 Some(true) => {}
                 Some(false) => { verdict = Seg::NoMatch; break; }
                 None => {
@@ -438,9 +520,15 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
         let base = seg.split('/').next().unwrap();
         return segment(base, node, env, st);
     }
-    // group-data-[collapsible=icon] / group-not-data-[mounted]:
-    // ancestor data attributes (filled by resolved_tree).
-    for (prefix, neg) in [("group-data-[", false), ("group-not-data-[", true)] {
+    // group-data-[collapsible=icon] / group-not-data-[mounted] /
+    // in-data-[slot=tooltip-content]: ancestor data attributes
+    // (filled by resolved_tree; in-* is Tailwind's ancestor variant,
+    // same matching as group-* against the nearest ancestor carrying
+    // the attribute).
+    for (prefix, neg) in [("group-data-[", false),
+                          ("group-not-data-[", true),
+                          ("in-data-[", false),
+                          ("in-not-data-[", true)] {
         if let Some(inner) = seg.strip_prefix(prefix)
             .and_then(|s| s.strip_suffix(']')) {
             let hit = match inner.split_once('=') {
@@ -464,18 +552,7 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
         let mut verdict = Seg::Match(15);
         for cond in inner.split("_and_") {
             let cond = cond.trim_matches(|c| c == '(' || c == ')');
-            let m = match cond {
-                "pointer:coarse" => Some(env.pointer_coarse),
-                "pointer:fine" => Some(!env.pointer_coarse),
-                "hover:hover" => Some(!env.pointer_coarse),
-                "hover:none" => Some(env.pointer_coarse),
-                "prefers-reduced-motion:reduce" => Some(env.reduced_motion),
-                "prefers-reduced-motion:no-preference" => Some(!env.reduced_motion),
-                "prefers-color-scheme:dark" => Some(env.dark),
-                "prefers-color-scheme:light" => Some(!env.dark),
-                _ => None,
-            };
-            match m {
+            match media_feature(cond, env) {
                 Some(true) => {}
                 Some(false) => { verdict = Seg::NoMatch; break; }
                 None => {
@@ -1194,7 +1271,7 @@ fn overlay(base: &mut Style, over: &Style) {
         grid_template_columns, grid_template_rows, grid_column, grid_row,
         background_image, fill, stroke, stroke_width, transform,
         transition, animation, word_break, overflow_wrap, list_style,
-        vertical_align, container_type
+        vertical_align, container_type, line_clamp
     );
     for (k, v) in &over.extra {
         base.extra.insert(k.clone(), v.clone());
@@ -1309,19 +1386,114 @@ fn fold_motion(extra: &mut BTreeMap<String, String>, style: &mut Style,
     }
 }
 
+/// Is this variant segment a descendant selector ([&_svg], [&>*], *)?
+/// Such declarations style descendants, not the carrying node;
+/// resolved_tree carries them down and they land where they match.
+fn is_descendant_seg(seg: &str) -> bool {
+    matches!(seg, "[&>*]" | "*" | "[&_*]" | "**" | "[&_svg]" | "[&>svg]"
+        | "[&_svg:not([class*='size-'])]")
+}
+
 /// Fold applicable `Style.extra` declarations into typed fields.
 /// Values are first resolved through custom properties (own + inherited
 /// from ancestors: CSS custom properties inherit, and DockFlow defines
 /// them in runtime style objects on ancestors) and light-dark(); then
 /// var()/calc()/clamp()/color-mix() values map to the same typed fields
-/// static emission produces. Returns (applied, dropped-with-reason);
-/// dropped stay in `style.extra`, never silent.
+/// static emission produces. Returns (applied, dropped-with-reason,
+/// inactive); dropped stay in `style.extra`, never silent.
+///
+/// Emission also encodes variant declarations as `variant:property`
+/// extra keys (aria-invalid:border-color, disabled:cursor,
+/// data-horizontal:width, dark:aria-invalid:--tw-ring-color) when the
+/// declaration came through the dynamic class table instead of a
+/// variant layer. Those keys are variant layers in all but encoding:
+/// they are evaluated against env/state here exactly like
+/// `Style.variants` — matching ones apply under the plain property
+/// (winning over the base declaration, cascade order among
+/// themselves), non-matching ones are inactive (not losses), and
+/// unevaluable ones drop by name. Counting every inactive
+/// hover/focus/aria declaration as a dropped loss was the bulk of the
+/// shell's variant-extra count.
 fn apply_extra(style: &mut Style, env: &SurfaceEnv,
-               inherited: &BTreeMap<String, String>)
-    -> (Vec<String>, Vec<(String, String)>) {
+               inherited: &BTreeMap<String, String>,
+               node: &Node, st: &NodeState)
+    -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
     let mut applied = Vec::new();
     let mut dropped = Vec::new();
+    let mut inactive = Vec::new();
     let mut extra: BTreeMap<String, String> = std::mem::take(&mut style.extra);
+    // Variant-prefixed extra keys, evaluated before custom-property
+    // collection so a matching `focus-visible:--ring-width` defines
+    // the custom property for this state.
+    let mut variant_labels: BTreeMap<String, String> = BTreeMap::new();
+    let mut variant_unknown: BTreeMap<String, String> = BTreeMap::new();
+    {
+        let keys: Vec<String> = extra.keys().cloned().collect();
+        let mut renames: Vec<(u8, String, String)> = Vec::new();
+        for key in keys {
+            if key.starts_with("class:") || !key.contains(':') { continue; }
+            let segs = segments(&key);
+            if segs.len() < 2 { continue; }
+            let prop = segs.last().unwrap().clone();
+            if prop.is_empty() { continue; }
+            let vsegs = &segs[..segs.len() - 1];
+            if vsegs.iter().any(|s| is_descendant_seg(s)) {
+                variant_unknown.insert(key,
+                    "descendant selector variant targets descendants, \
+                     not this node (resolved_tree applies it where it \
+                     lands)".into());
+                continue;
+            }
+            let mut class = 0u8;
+            let mut verdict = Ok(());
+            for seg in vsegs {
+                match segment(seg, node, env, st) {
+                    Seg::Match(c) => class = class.max(c),
+                    Seg::NoMatch => { verdict = Err(None); break; }
+                    Seg::Unknown(r) => { verdict = Err(Some(r)); break; }
+                }
+            }
+            match verdict {
+                Ok(()) => renames.push((class, key, prop)),
+                Err(None) => { extra.remove(&key); inactive.push(key); }
+                Err(Some(reason)) => {
+                    variant_unknown.insert(key, reason);
+                }
+            }
+        }
+        // Cascade order: higher class applied later, wins the property.
+        renames.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, key, prop) in renames {
+            if let Some(v) = extra.remove(&key) {
+                extra.insert(prop.clone(), v);
+                variant_labels.insert(prop, key);
+            }
+        }
+    }
+    // No-effect declarations: scrollbar styling only renders on a
+    // scroll container, border-color only where a border renders.
+    // The app CSS sets both on every node (`*` / @layer base rules);
+    // on nodes where they cannot render, applying them is correctly
+    // a no-op in this state (resolution re-runs per state, so a
+    // hover/scroll state re-evaluates). Where they would render and
+    // cannot be mapped, they drop by name below.
+    let scroll_container =
+        matches!(style.overflow.as_deref(), Some("auto" | "scroll"))
+        || ["overflow", "overflow-x", "overflow-y"].iter().any(|k|
+            matches!(extra.get(*k).map(|s| s.trim()),
+                     Some("auto" | "scroll")));
+    let has_border = style.border_width.map(|w| w > 0.0).unwrap_or(false)
+        || matches!(style.border_style.as_deref(),
+                    Some(s) if s != "none" && s != "hidden")
+        || extra.keys().any(|k| matches!(k.as_str(),
+            "border" | "border-top" | "border-bottom" | "border-left"
+            | "border-right" | "border-inline" | "border-block"
+            | "border-width" | "border-top-width" | "border-bottom-width"
+            | "border-left-width" | "border-right-width"
+            | "border-inline-width" | "border-block-width"
+            | "border-inline-start-width" | "border-inline-end-width"))
+        || matches!(extra.get("border-style").map(|s| s.trim()),
+                    Some(s) if s != "none" && s != "hidden");
     // Custom properties: inherited, overridden by this node's own.
     // Normalise keys to --name (theme tables emit bare names).
     let mut customs: BTreeMap<String, String> = inherited.iter()
@@ -1360,6 +1532,11 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
     let px_strict = |v: &str| css_px(v, env, font_px, None);
     for (prop, val) in &extra {
         let v = val.trim();
+        if let Some(reason) = variant_unknown.get(prop) {
+            dropped.push((prop.clone(), format!(
+                "variant declaration '{prop}: {v}' not applied: {reason}")));
+            continue;
+        }
         if unresolved.contains(prop) {
             dropped.push((prop.clone(), format!(
                 "unresolved var() in '{prop}: {v}' (custom property not \
@@ -1452,7 +1629,31 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                 }
             }
             "background-image" => set_str!(background_image),
-            "border-color" => set_color!(border_color),
+            "border-color" => {
+                match css_color(v, env.dark) {
+                    Some(c) => { style.border_color = Some(c);
+                                 applied.push(prop.clone()); }
+                    // No border renders on this node in this state:
+                    // the @layer base universal border-color has no
+                    // visual effect here, applied as a no-op. With a
+                    // border present an unparseable colour is a
+                    // genuine named drop.
+                    None if !has_border => applied.push(prop.clone()),
+                    None => dropped.push((prop.clone(), format!(
+                        "unparseable {prop} color '{v}'"))),
+                }
+            }
+            "scrollbar-width" | "scrollbar-color" | "scrollbar-gutter" => {
+                if scroll_container {
+                    dropped.push((prop.clone(), format!(
+                        "scrollbar declaration '{prop}: {v}' on a scroll \
+                         container has no surface scrollbar styling yet")));
+                } else {
+                    // Not a scroll container: no scrollbar renders,
+                    // the universal scrollbar rule is a no-op here.
+                    applied.push(prop.clone());
+                }
+            }
             "border" | "border-top" | "border-bottom" | "border-left"
             | "border-right" | "border-inline" | "border-block" => {
                 // Shorthand: <width> <style> <color> in any order.
@@ -1864,6 +2065,21 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
             "pointer-events" => set_str!(pointer_events),
             "user-select" => set_str!(user_select),
             "container-type" => set_str!(container_type),
+            "line-clamp" | "-webkit-line-clamp" => {
+                if v == "none" {
+                    style.line_clamp = None;
+                    applied.push(prop.clone());
+                } else {
+                    match v.parse::<u32>() {
+                        Ok(n) if n > 0 => {
+                            style.line_clamp = Some(n);
+                            applied.push(prop.clone());
+                        }
+                        _ => dropped.push((prop.clone(),
+                            format!("unparseable line-clamp '{v}'"))),
+                    }
+                }
+            }
             "border-style" => set_str!(border_style),
             "box-shadow" => set_str!(shadow),
             "grid-template-columns" => set_str!(grid_template_columns),
@@ -1933,26 +2149,44 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
     }
     // Dropped declarations stay visible in extra (never silent), with
     // their original (pre-var-resolution) text where resolution failed.
+    // A dropped matching-variant declaration keeps its variant key.
     for (prop, _) in &dropped {
         if let Some(v) = extra.get(prop) {
-            style.extra.insert(prop.clone(), v.clone());
+            let key = variant_labels.get(prop).unwrap_or(prop);
+            style.extra.insert(key.clone(), v.clone());
         }
     }
-    (applied, dropped)
+    // Report matching variant declarations under their variant key,
+    // so accounting shows which layer applied/dropped.
+    for name in applied.iter_mut() {
+        if let Some(label) = variant_labels.get(name) {
+            *name = label.clone();
+        }
+    }
+    for (name, _) in dropped.iter_mut() {
+        if let Some(label) = variant_labels.get(name) {
+            *name = label.clone();
+        }
+    }
+    (applied, dropped, inactive)
 }
 
 /// Resolve one node's effective style for a surface environment + state.
 pub fn resolve_style(node: &Node, env: &SurfaceEnv, st: &NodeState) -> ResolvedStyle {
-    resolve_style_inherited(node, env, st, &env.customs)
+    resolve_style_inherited(node, node.style.clone(), env, st, &env.customs)
 }
 
-fn resolve_style_inherited(node: &Node, env: &SurfaceEnv, st: &NodeState,
+/// `style` is the node's effective base style: resolved_tree merges
+/// landed descendant-selector layers into it before resolution, so
+/// their declarations apply typed like the node's own.
+fn resolve_style_inherited(node: &Node, mut style: Style,
+                           env: &SurfaceEnv, st: &NodeState,
                            inherited: &BTreeMap<String, String>)
     -> ResolvedStyle {
-    let mut style = node.style.clone();
     let variants = std::mem::take(&mut style.variants);
     let mut layers: Vec<(u8, String, Style)> = Vec::new();
     let mut dropped: Vec<(String, String)> = Vec::new();
+    let mut inactive: Vec<String> = Vec::new();
     for (key, layer) in &variants {
         let mut class = 0u8;
         let mut verdict = Ok(());
@@ -1967,7 +2201,7 @@ fn resolve_style_inherited(node: &Node, env: &SurfaceEnv, st: &NodeState,
             Ok(()) => layers.push((class, key.clone(), (**layer).clone())),
             // Inactive in this env/state is correct CSS behaviour, not a
             // loss. Only unevaluable layers are dropped by name.
-            Err(None) => {}
+            Err(None) => inactive.push(key.clone()),
             Err(Some(reason)) => dropped.push((key.clone(), reason)),
         }
     }
@@ -1985,10 +2219,11 @@ fn resolve_style_inherited(node: &Node, env: &SurfaceEnv, st: &NodeState,
         overlay(&mut style, &flat);
         applied.push(key.clone());
     }
-    let (extra_applied, extra_dropped) =
-        apply_extra(&mut style, env, inherited);
+    let (extra_applied, extra_dropped, extra_inactive) =
+        apply_extra(&mut style, env, inherited, node, st);
     applied.extend(extra_applied);
     dropped.extend(extra_dropped);
+    inactive.extend(extra_inactive);
     // Tailwind preflight: border-color defaults to the theme
     // --border custom property, not currentColor (white bars).
     if style.border_width.is_some() && style.border_color.is_none() {
@@ -2002,7 +2237,7 @@ fn resolve_style_inherited(node: &Node, env: &SurfaceEnv, st: &NodeState,
             style.border_color = css_color(&resolved, env.dark);
         }
     }
-    ResolvedStyle { style, applied, dropped }
+    ResolvedStyle { style, applied, inactive, dropped }
 }
 
 /// Resolve a whole tree: returns a clone whose styles are effective
@@ -2036,6 +2271,34 @@ pub fn resolved_tree(
         Some(DescLayer { key: key.to_string(), style: style.clone(),
             direct_only, icon_only, not_size_class })
     }
+    // Descendant declarations also arrive encoded as extra keys
+    // (`[&_svg]:height`, `[&_svg:not([class*='size-'])]:width`).
+    // Group them into the same DescLayer shape so they land on
+    // matching descendants and apply typed there, instead of
+    // dropping on the carrying node.
+    fn desc_extra_layers(n: &Node) -> Vec<DescLayer> {
+        let mut layers: Vec<DescLayer> = Vec::new();
+        for (key, val) in &n.style.extra {
+            let segs = segments(key);
+            if segs.len() != 2 || !is_descendant_seg(&segs[0]) { continue; }
+            let prop = segs[1].clone();
+            if prop.is_empty() { continue; }
+            match layers.iter_mut().find(|l| l.key == segs[0]) {
+                Some(layer) => {
+                    layer.style.extra.insert(prop, val.clone());
+                }
+                None => {
+                    let mut style = Style::default();
+                    style.extra.insert(prop, val.clone());
+                    if let Some(mut layer) = desc_layer(&segs[0], &style) {
+                        layer.style = style;
+                        layers.push(layer);
+                    }
+                }
+            }
+        }
+        layers
+    }
     fn walk(
         n: &Node,
         env: &SurfaceEnv,
@@ -2053,16 +2316,24 @@ pub fn resolved_tree(
         if st.ancestor_data.is_empty() {
             st.ancestor_data = ancestor_data.clone();
         }
-        let mut r = resolve_style_inherited(n, env, &st,
-            inherited_customs);
-        // Descendant layers carried by this node: not dropped here, they
-        // apply (or not) on descendants below.
-        let own_desc: Vec<DescLayer> = n.style.variants.iter()
+        // Descendant layers carried by this node (variant layers and
+        // descendant-encoded extra keys): not dropped here, they apply
+        // (or not) on descendants below.
+        let mut own_desc: Vec<DescLayer> = n.style.variants.iter()
             .filter_map(|(k, v)| desc_layer(k, v)).collect();
-        if !own_desc.is_empty() {
-            r.dropped.retain(|(k, _)| !own_desc.iter().any(|d| &d.key == k));
-        }
-        // Inherited descendant layers landing on this node.
+        own_desc.extend(desc_extra_layers(n));
+        // Effective base style: own style minus the descendant extra
+        // keys it carries, plus inherited descendant layers landing
+        // on this node merged in BEFORE resolution — their extra
+        // declarations then apply typed through apply_extra like the
+        // node's own, and the node's own variant layers still win
+        // over them (higher specificity), matching CSS.
+        let mut eff_style = n.style.clone();
+        eff_style.extra.retain(|k, _| {
+            let segs = segments(k);
+            !(segs.len() == 2 && is_descendant_seg(&segs[0]))
+        });
+        let mut landed: Vec<String> = Vec::new();
         for layer in inherited_desc {
             let icon_ok = !layer.icon_only || n.kind == crate::Kind::Icon;
             let size_ok = !layer.not_size_class || !n
@@ -2071,10 +2342,16 @@ pub fn resolved_tree(
             if icon_ok && size_ok {
                 let mut flat = layer.style.clone();
                 flat.variants.clear();
-                overlay(&mut r.style, &flat);
-                r.applied.push(format!("descendant:{}", layer.key));
+                overlay(&mut eff_style, &flat);
+                landed.push(format!("descendant:{}", layer.key));
             }
         }
+        let mut r = resolve_style_inherited(n, eff_style, env, &st,
+            inherited_customs);
+        if !own_desc.is_empty() {
+            r.dropped.retain(|(k, _)| !own_desc.iter().any(|d| &d.key == k));
+        }
+        r.applied.extend(landed);
         if !r.applied.is_empty() || !r.dropped.is_empty() {
             accounting.push((path.clone(), r.applied, r.dropped));
         }
@@ -2127,6 +2404,35 @@ pub fn resolved_tree(
     (tree, accounting)
 }
 
+/// Report variant-extra losses by class: the same declaration
+/// dropped on many nodes (a universal `*` rule, a component class
+/// repeated across the tree) is one named loss with its node count,
+/// not one loss per node inflating the total. First occurrence keeps
+/// its node attribution; other loss classes pass through untouched.
+pub fn dedupe_variant_extra_losses(losses: Vec<Loss>) -> Vec<Loss> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for l in &losses {
+        if l.construct == "style/variant-extra" {
+            *counts.entry(l.message.clone()).or_default() += 1;
+        }
+    }
+    let mut seen: std::collections::BTreeSet<String> = Default::default();
+    let mut out = Vec::new();
+    for mut l in losses {
+        if l.construct == "style/variant-extra" {
+            if !seen.insert(l.message.clone()) { continue; }
+            let n = counts[&l.message];
+            if n > 1 {
+                l.message = format!(
+                    "{} (same declaration dropped on {n} nodes)",
+                    l.message);
+            }
+        }
+        out.push(l);
+    }
+    out
+}
+
 /// Whole-tree accounting: (applied variant layers, dropped variant layers,
 /// applied extra, dropped extra) under one env, default node state with
 /// sibling positions filled. This is the variant/extra applied count.
@@ -2135,7 +2441,8 @@ pub fn resolve_tree_counts(root: &Node, env: &SurfaceEnv)
     fn walk(n: &Node, env: &SurfaceEnv, st: NodeState,
             acc: &mut (usize, usize, usize, usize),
             inherited: &BTreeMap<String, String>) {
-        let r = resolve_style_inherited(n, env, &st, inherited);
+        let r = resolve_style_inherited(n, n.style.clone(), env, &st,
+            inherited);
         for a in &r.applied {
             if n.style.variants.contains_key(a) { acc.0 += 1; } else { acc.2 += 1; }
         }
@@ -2408,6 +2715,32 @@ mod tests {
     }
 
     #[test]
+    fn grid_track_specs_keep_minmax_minimum() {
+        // minmax(0, 1fr) shrinks below content; plain 1fr does not.
+        let t = grid_track_specs("repeat(3, minmax(0, 1fr))");
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[0], GridTrackSpec {
+            min: TrackBound::Px(0.0), max: TrackBound::Fr(1.0) });
+        assert_eq!(grid_track_specs("auto auto"), vec![
+            GridTrackSpec { min: TrackBound::Auto,
+                            max: TrackBound::Auto }; 2]);
+        assert_eq!(grid_track_specs("[full] 200px 1fr 25%"), vec![
+            GridTrackSpec { min: TrackBound::Px(200.0),
+                            max: TrackBound::Px(200.0) },
+            GridTrackSpec { min: TrackBound::Auto,
+                            max: TrackBound::Fr(1.0) },
+            GridTrackSpec { min: TrackBound::Percent(0.25),
+                            max: TrackBound::Percent(0.25) }]);
+        // line-clamp folds from extra into the typed field.
+        let n = node(r#"{"kind":"box","style":{"extra":{
+            "-webkit-line-clamp":"2"}}}"#);
+        let r = resolve_style(&n, &SurfaceEnv::default(),
+            &NodeState::default());
+        assert_eq!(r.style.line_clamp, Some(2));
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+    }
+
+    #[test]
     fn app_css_layer_media_and_logical_shorthands() {
         // .skip-link shape: @layer base decls apply, focus-visible
         // layer removes the off-canvas transform only when focused.
@@ -2457,6 +2790,138 @@ mod tests {
              round(1.75rem, 1px)) + max(round(calc(4px * 1), 2px), 4px))",
             &env, 14.0).unwrap();
         assert_eq!(v.px, 32.0);
+    }
+
+    #[test]
+    fn variant_prefixed_extra_evaluated_like_variant_layers() {
+        // Dynamic-class-table encoding: aria-invalid:/disabled:/
+        // focus-visible:/data-* declarations as extra keys. At rest
+        // they are inactive, not dropped losses; in the matching
+        // state/attrs they apply typed and win over the base.
+        let n = node(r##"{"kind":"button","style":{"extra":{
+            "border-color":"#111111",
+            "aria-invalid:border-color":"#ff0000",
+            "disabled:cursor":"not-allowed",
+            "disabled:opacity":"0.5",
+            "focus-visible:--ring-width":"3px",
+            "outline-width":"var(--ring-width, 1px)",
+            "data-horizontal:width":"100%"}}}"##);
+        let r = resolve_style(&n, &SurfaceEnv::default(),
+            &NodeState::default());
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        assert_eq!(r.style.border_color.map(|c| c.r), Some(0x11));
+        assert_eq!(r.style.opacity, None);
+        assert_eq!(r.style.outline.as_deref(), Some("1px"));
+        for k in ["aria-invalid:border-color", "disabled:cursor",
+                  "disabled:opacity", "focus-visible:--ring-width",
+                  "data-horizontal:width"] {
+            assert!(r.inactive.contains(&k.to_string()),
+                "{k} not inactive: {:?}", r.inactive);
+            assert!(!r.style.extra.contains_key(k));
+        }
+        // Matching attrs/state: the same declarations apply.
+        let n2 = node(r##"{"kind":"button",
+            "attrs":{"aria-invalid":"true","disabled":true,
+                     "data-horizontal":""},
+            "style":{"extra":{
+            "border-color":"#111111",
+            "aria-invalid:border-color":"#ff0000",
+            "disabled:opacity":"0.5",
+            "focus-visible:--ring-width":"3px",
+            "outline-width":"var(--ring-width, 1px)",
+            "data-horizontal:width":"100%"}}}"##);
+        let r2 = resolve_style(&n2, &SurfaceEnv::default(),
+            &NodeState { focus_visible: true, ..Default::default() });
+        assert!(r2.dropped.is_empty(), "{:?}", r2.dropped);
+        assert_eq!(r2.style.border_color.map(|c| c.r), Some(0xff));
+        assert_eq!(r2.style.opacity, Some(0.5));
+        assert_eq!(r2.style.outline.as_deref(), Some("3px"));
+        assert_eq!(r2.style.width, Some(Length::Percent(100.0)));
+        assert!(r2.applied.contains(
+            &"aria-invalid:border-color".to_string()));
+    }
+
+    #[test]
+    fn universal_no_effect_declarations() {
+        // `*` scrollbar rule + @layer base border-color on a plain
+        // node: nothing renders, applied as no-ops even when the
+        // theme var is undefined. On a scroll container / bordered
+        // node the same declarations are genuine named drops.
+        let n = node(r#"{"kind":"box","style":{"extra":{
+            "scrollbar-width":"thin",
+            "scrollbar-color":"var(--scrollbar-thumb) var(--scrollbar-track)",
+            "border-color":"var(--border)"}}}"#);
+        let r = resolve_style(&n, &SurfaceEnv::default(),
+            &NodeState::default());
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        let n2 = node(r#"{"kind":"box","style":{"overflow":"auto",
+            "border_width":1,"extra":{
+            "scrollbar-width":"thin","border-color":"var(--border)"}}}"#);
+        let r2 = resolve_style(&n2, &SurfaceEnv::default(),
+            &NodeState::default());
+        assert_eq!(r2.dropped.len(), 2, "{:?}", r2.dropped);
+    }
+
+    #[test]
+    fn in_data_ancestor_and_media_features() {
+        // in-data-[slot=...] matches an ancestor's data attr;
+        // forced-colors / viewport-segments / max-height media are
+        // evaluated (inactive), not dropped as unknown.
+        let n = node(r#"{"kind":"box","attrs":{"data-slot":"tooltip-content"},
+            "children":[{"kind":"text","style":{"variants":{
+                "in-data-[slot=tooltip-content]":{"opacity":0.5},
+                "dark:in-data-[slot=tooltip-content]":{"gap":4},
+                "@media (forced-colors: active)":{"opacity":0.1},
+                "[@media(max-height:900px)]":{"font_weight":700}}}}]}"#);
+        let (tree, accounting) = resolved_tree(&n, &SurfaceEnv::default(),
+            &|_, _| NodeState::default());
+        // in-data layers apply (ancestor carries the slot); the
+        // forced-colors layer is inactive; default env height
+        // 800 <= 900 so the max-height media layer applies.
+        assert_eq!(tree.children[0].style.opacity, Some(0.5));
+        assert_eq!(tree.children[0].style.gap, Some(4.0));
+        assert_eq!(tree.children[0].style.font_weight, Some(700));
+        let dropped: Vec<_> = accounting.iter()
+            .flat_map(|(_, _, d)| d.iter().map(|x| x.0.clone())).collect();
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    #[test]
+    fn descendant_extra_lands_typed_on_icon() {
+        // [&_svg]:height encoded as an extra key lands on the icon
+        // descendant and applies typed; it is not dropped on the
+        // carrying button.
+        let n = node(r#"{"kind":"button","style":{"extra":{
+            "[&_svg]:height":"100% !important",
+            "[&_svg:not([class*='size-'])]:width":"1rem"}},
+            "children":[{"kind":"icon"},{"kind":"text","text":"x"}]}"#);
+        let (tree, accounting) = resolved_tree(&n, &SurfaceEnv::default(),
+            &|_, _| NodeState::default());
+        assert_eq!(tree.children[0].style.height,
+            Some(Length::Percent(100.0)));
+        assert_eq!(tree.children[0].style.width, Some(Length::Px(16.0)));
+        assert_eq!(tree.children[1].style.height, None);
+        let dropped: Vec<_> = accounting.iter()
+            .flat_map(|(_, _, d)| d.iter().map(|x| x.0.clone())).collect();
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    #[test]
+    fn variant_extra_losses_dedupe_by_class() {
+        let mk = |construct: &str, message: &str| Loss {
+            surface: "tui".into(), construct: construct.into(),
+            node_key: None, message: message.into(),
+        };
+        let out = dedupe_variant_extra_losses(vec![
+            mk("style/variant-extra", "'x' not applied: r"),
+            mk("style/truecolor", "truecolor"),
+            mk("style/variant-extra", "'x' not applied: r"),
+            mk("style/variant-extra", "'y' not applied: r"),
+            mk("style/truecolor", "truecolor"),
+        ]);
+        assert_eq!(out.len(), 4);
+        assert!(out[0].message.contains("dropped on 2 nodes"));
+        assert_eq!(out[2].message, "'y' not applied: r");
     }
 }
 

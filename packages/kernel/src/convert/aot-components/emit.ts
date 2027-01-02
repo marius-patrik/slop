@@ -383,8 +383,9 @@ export function emitComponents(modules: Module[],
           `${comp.structName}::new_with_state(__props, __existing); ` +
           `crate::store_child_entry(__key, (__child.state.clone(), ` +
           `__child.child_states.clone(), __child.dirty.clone(), ` +
-          `__child.instance_id)); ` +
-          `__child.render() })))) }))`);
+          `__child.instance_id, __child.effect_deps.clone())); ` +
+          `let __n = __child.render(); __child.run_effects(); __n ` +
+          `})))) }))`);
         continue;
       }
       const r = wf1Resolve?.(target, name);
@@ -449,7 +450,8 @@ const CHILD_STATE_RS = `
 /// async body still marks the recreated child dirty and its
 /// in-flight async work stays owned by the same instance.
 pub type ChildEntry = (std::sync::Arc<std::sync::Mutex<Vec<support::Value>>>,
-    ChildStates, std::sync::Arc<std::sync::atomic::AtomicBool>, u64);
+    ChildStates, std::sync::Arc<std::sync::atomic::AtomicBool>, u64,
+    std::sync::Arc<std::sync::Mutex<Vec<Option<support::Value>>>>);
 #[derive(Clone, Default)]
 pub struct ChildStates(pub std::sync::Arc<std::sync::Mutex<
     std::collections::HashMap<String, ChildEntry>>>);
