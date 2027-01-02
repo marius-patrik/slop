@@ -127,17 +127,20 @@
 - [ ] Non-existing language example, both directions.
 - [ ] Identical-to-React fidelity: remaining style/host/motion losses
       ranked by screen impact.
-- [ ] Losses remaining 346 total (2027-01-02 iter6, two VM recounts
-      byte-identical bundle b5c8d96d, components partitioned into
-      91 wf2 bins + wf2-rt, whole components
+- [ ] Losses remaining 242 total (2027-01-02 iter7, two VM recounts
+      byte-identical bundle 53615e2f, functions + whole components
       workspace cargo check clean): host-import 118 (sharp 61, pg 17,
       embedded-postgres 6, named DB/network/browser/native),
-      dynamic-import 52 (non-literal + partial host namespaces),
-      host-component-semantics 36, wf2/host-binding 23 (vgpu/shaka/
-      trpc partials), wf2/host-embed 23 (monaco/xyflow/tiptap
-      surface obligation), zod refine 13, bigint 9, zod max 9,
-      capture-mutation 7, for-await 7, zod enum 6, instanceof 5,
-      assign-target 5 (closure capture), jsx-no-hook 5, rest <=2.
+      dynamic-import 52 (19 non-literal + 33 partial host
+      namespaces), wf2/host-binding 23 (vgpu 16, trpc/ai/shaka/
+      jassub/pdfjs partials), wf2/host-embed 15 (monaco 11, xyflow
+      3, tiptap 1 interaction chrome), host-component-semantics 5
+      (dnd-kit sensors/collision 4, cmdk root 1), rest <=2 each.
+      Next implementable: dnd pointer sensors/collision, cmdk root,
+      seti-icons data, mermaid/clipper2/harfbuzz partials, generator
+      2, hook-host 2, class member decorators 2, zod transform/
+      cycle/lazy/regex, procedure/raw 2. Rune keydown routing
+      surface obligation (TUI done).
 
 ## Housekeeping
 
