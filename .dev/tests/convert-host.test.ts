@@ -149,6 +149,85 @@ var SearchIcon = forwardRef(({ size = 24, ...props }, ref) => {
     expect(node[1]).toEqual(["circle", { cx: "11", cy: "11", r: "8" }]);
     expect(node[2][0]).toBe("animate");
   });
+
+  test("icon extraction resolves workspace, store, cache, alias layouts",
+    () => {
+      // Isolated-linker monorepo: deps live under a workspace member,
+      // not the app root; hugeicons aliases live only in the barrel.
+      const root = mkdtempSync(join(SCRATCH, "host-icons-mono-"));
+      const huge = join(root,
+        "packages/client/node_modules/@hugeicons/core-free-icons/dist/esm");
+      mkdirSync(huge, { recursive: true });
+      writeFileSync(join(huge, "Notion01Icon.js"),
+        `const Notion01Icon = [["path", { d: "M2 2h20", key: "0" }]];\n` +
+        `export { Notion01Icon as default };\n`);
+      writeFileSync(join(huge, "index.barrel.js"),
+        `export { default as NotionIcon } from './Notion01Icon.js';\n`);
+      expect(extractIcons(root, "@hugeicons/core-free-icons")
+        .get("NotionIcon")?.node).toEqual([["path", { d: "M2 2h20" }]]);
+      // Snapshot with no node_modules: the bun install cache carries
+      // the package, at the version the lockfile names.
+      const snap = mkdtempSync(join(SCRATCH, "host-icons-snap-"));
+      writeFileSync(join(snap, "bun.lock"),
+        `{ "packages": { "lucide-react": ["lucide-react@1.2.3"] } }`);
+      const bunInstall = mkdtempSync(join(SCRATCH, "host-icons-bun-"));
+      for (const version of ["1.2.3", "9.9.9"]) {
+        const iconsDir = join(bunInstall, "install/cache",
+          `lucide-react@${version}@@@1/dist/esm/icons`);
+        mkdirSync(iconsDir, { recursive: true });
+        writeFileSync(join(iconsDir, "..", "..", "package.json"),
+          JSON.stringify({ name: "lucide-react", version }));
+        writeFileSync(join(iconsDir, "trash.mjs"), `
+const __iconData = { name: "trash", size: 24, node: [
+  ["path", { d: "M${version} 6h18", key: "a" }],
+] };
+const Trash = createLucideIcon(__iconData);
+export { __iconData, Trash as default };
+`);
+        writeFileSync(join(iconsDir, "trash-2.mjs"),
+          `export { default } from './trash.mjs';\n`);
+        writeFileSync(join(iconsDir, "..", "lucide-react.mjs"),
+          `export { default as Trash2 } from './icons/trash-2.mjs';\n`);
+      }
+      const prev = process.env.BUN_INSTALL;
+      process.env.BUN_INSTALL = bunInstall;
+      try {
+        expect(extractIcons(snap, "lucide-react").get("Trash2")?.node)
+          .toEqual([["path", { d: "M1.2.3 6h18" }]]);
+      } finally {
+        if (prev === undefined) delete process.env.BUN_INSTALL;
+        else process.env.BUN_INSTALL = prev;
+      }
+    });
+
+  test("icon extraction expands lucide-animated mapped data arrays", () => {
+    const root = mkdtempSync(join(SCRATCH, "host-icons-map-"));
+    const dist = join(root, "node_modules/lucide-animated/dist");
+    mkdirSync(dist, { recursive: true });
+    writeFileSync(join(dist, "index.js"), `
+// src/icons/GripVertical.tsx
+var CIRCLES = [{ cx: 9, cy: 5 }, { cx: 15, cy: 19 }];
+var GripVerticalIcon = forwardRef((props, ref) => jsx("svg", {
+  children: CIRCLES.map((circle, index) => jsx(motion.circle, {
+    animate: controls, custom: { index },
+    cx: circle.cx, cy: circle.cy, r: "1", variants: VARIANTS })),
+}));
+// src/icons/CircleDashed.tsx
+var CircleDashedIcon = forwardRef((props, ref) => jsx("svg", {
+  children: ["M1 1h2", "M3 3h4"].map((d, index) =>
+    jsx(motion.path, { animate: controls, d, variants: VARIANTS })),
+}));
+`);
+    const icons = extractIcons(root, "lucide-animated");
+    expect(icons.get("GripVerticalIcon")?.node).toEqual([
+      ["circle", { cx: "9", cy: "5", r: "1" }],
+      ["circle", { cx: "15", cy: "19", r: "1" }],
+    ]);
+    expect(icons.get("CircleDashedIcon")?.node).toEqual([
+      ["path", { d: "M1 1h2" }],
+      ["path", { d: "M3 3h4" }],
+    ]);
+  });
 });
 
 describe("workflow 1 host semantics execute", () => {
