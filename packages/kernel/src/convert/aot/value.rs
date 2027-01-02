@@ -752,6 +752,15 @@ impl Value {
             Value::Num(n) => Node::text(fmt_num(*n)),
             Value::Object(_) if self.get("__jsx").truthy() =>
                 jsx_to_node(self),
+            // Element objects (createElement, host icon/embed
+            // values, useRender): render their type with their
+            // props. Without this a component returning an element
+            // object — a lucide glyph reached through an icon map,
+            // a base-ui compound member — inserted as the text
+            // "[object Object]" instead of a real node.
+            Value::Object(_) if self.get("__element").truthy() =>
+                __rt_render_dynamic_component(self, Value::Undefined,
+                    "element"),
             other => Node::text(other.to_string_js()),
         }
     }
@@ -994,6 +1003,19 @@ pub fn jsx_to_node(el: &Value) -> Node {
                     serde_json::json!("dockview"));
                 n.attrs.insert("component".to_string(),
                     serde_json::json!(name));
+                return n;
+            }
+            // A host component value is callable: icons, compound
+            // members and embeds return their element/node. Call
+            // it; only a host with no element semantics (provider,
+            // context) falls back to rendering its children.
+            let result = tag.call(&[props.clone()]);
+            if !matches!(result, Value::Undefined | Value::Null) {
+                let mut n = result.to_node_shallow();
+                if !n.attrs.contains_key("component") {
+                    n.attrs.insert("component".to_string(),
+                        serde_json::json!(name));
+                }
                 return n;
             }
             let kind = if name.contains("DragOverlay") {
@@ -2962,9 +2984,27 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                 n.attrs.insert("component".to_string(),
                     serde_json::json!(tag));
                 if let Value::Object(pairs) = &props {
-                    for (k, v) in pairs.lock().unwrap().iter() {
-                        if k != "children" && k != "key" {
-                            n.attrs.insert(k.clone(), v.to_json());
+                    for (k, v) in pairs.lock().unwrap().clone() {
+                        match k.as_str() {
+                            "children" | "key" => {}
+                            // Element props carry className/style
+                            // like JSX emission does; apply them
+                            // instead of parking them in attrs.
+                            "className" | "class" =>
+                                __rt_apply_registered_class(
+                                    &mut n.style, &v),
+                            "style" => {
+                                if let Value::Object(decls) = &v {
+                                    for (prop, val) in
+                                        decls.lock().unwrap().clone() {
+                                        n.style.extra.insert(prop,
+                                            val.to_string_js());
+                                    }
+                                }
+                            }
+                            _ => {
+                                n.attrs.insert(k, v.to_json());
+                            }
                         }
                     }
                 }
@@ -15548,24 +15588,44 @@ fn base_ui_call(source: &str, rest: &str, args: &[Value]) -> Value {
             // embed component carrying props/children/state. The JSX
             // emission maps members to real node kinds (component.ts);
             // this value form is the same surface for non-JSX use.
+            // source may carry the compound name (".../menu.Menu"
+            // when the member was reached as Menu.Root).
             let pkg = source.rsplit('/').next().unwrap_or(source)
-                .to_string();
+                .split('.').next().unwrap_or(source).to_string();
+            const MEMBERS: &[&str] = &["Root", "Trigger", "Popup",
+                "Positioner", "Portal", "Backdrop", "Content", "Item",
+                "CheckboxItem", "RadioItem", "ItemText",
+                "ItemIndicator", "Close", "Title", "Description",
+                "Label", "Value", "Input", "Icon", "Indicator",
+                "Arrow", "Separator", "Group", "GroupLabel", "List",
+                "Panel", "Tab", "Track", "Thumb", "Viewport",
+                "ScrollUpArrow", "ScrollDownArrow", "Provider",
+                "Action", "SubmenuTrigger", "Image", "Fallback",
+                "Control", "Field", "Error", "Validity", "Clear",
+                "Increment", "Decrement", "ScrubArea", "Collection",
+                "Row", "Cell", "ColumnHeader"];
+            // A member (or direct-root primitive) called as a
+            // component value renders its element; only the bare
+            // compound name yields the member-carrying object.
+            if MEMBERS.contains(&rest)
+                || rest.to_lowercase() == pkg.replace('-', "") {
+                let props = harg(args, 0);
+                return embed_element(
+                    &format!("base-ui-{}-{}", pkg, rest.to_lowercase()),
+                    props.clone(),
+                    Value::object(vec![
+                        ("open".into(), props.get("open")),
+                        ("value".into(), props.get("value")),
+                        ("checked".into(), props.get("checked")),
+                        ("disabled".into(), props.get("disabled")),
+                    ]));
+            }
             let rest_owned = rest.to_string();
             let compound = Value::object(vec![
                 ("__baseUi".into(), Value::Str(pkg.clone())),
                 ("__component".into(), Value::Str(rest_owned.clone())),
             ]);
-            for member in ["Root", "Trigger", "Popup", "Positioner",
-                "Portal", "Backdrop", "Content", "Item", "CheckboxItem",
-                "RadioItem", "ItemText", "ItemIndicator", "Close",
-                "Title", "Description", "Label", "Value", "Input",
-                "Icon", "Indicator", "Arrow", "Separator", "Group",
-                "GroupLabel", "List", "Panel", "Tab", "Track", "Thumb",
-                "Viewport", "ScrollUpArrow", "ScrollDownArrow",
-                "Provider", "Action", "SubmenuTrigger", "Image",
-                "Fallback", "Control", "Field", "Error", "Validity",
-                "Clear", "Increment", "Decrement", "ScrubArea",
-                "Collection", "Row", "Cell", "ColumnHeader"] {
+            for member in MEMBERS {
                 let surface = format!("base-ui-{}-{}", pkg,
                     member.to_lowercase());
                 compound.set(member, Value::func(move |a: &[Value]| {
