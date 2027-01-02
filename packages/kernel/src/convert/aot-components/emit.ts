@@ -544,8 +544,10 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   }
   const header = "#[allow(unused_imports)]\nuse crate::support::*;\n" +
     "use std::sync::{Arc, Mutex};\n\n";
-  const compContent = new Map([...compFiles].map(([k, v]) =>
-    [k, header + v.join("\n")]));
+  // Joined per file only at write time: holding every joined copy
+  // alongside the emitted codes doubles peak memory at app scale.
+  const compContentOf = (rel: string) =>
+    header + compFiles.get(rel)!.join("\n");
 
   // wf1 stubs grouped by module
   const wf1Files = new Map<string, string[]>();
@@ -614,14 +616,16 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   // references (crate::components::<module path>::<Struct>) are the
   // edges. Module SCCs stay atomic (partitionModules, shared with
   // wf1), bins are topo-ordered so bin deps only point backwards.
-  const totalBytes = [...compContent.values()]
-    .reduce((n, c) => n + c.length, 0);
+  const totalBytes = [...compFiles.values()]
+    .reduce((n, v) => n + v.reduce((m, c) => m + c.length + 1, 0), 0);
   const partitioned = (opts.maxModulesPerCrate
-      && compContent.size > opts.maxModulesPerCrate)
+      && compFiles.size > opts.maxModulesPerCrate)
     || (opts.maxSourceBytesPerCrate
       && totalBytes > opts.maxSourceBytesPerCrate);
   if (!partitioned) {
-    writeModTree(join(src, "components"), compContent, written);
+    writeModTree(join(src, "components"),
+      new Map([...compFiles.keys()].map((rel) => [rel, compContentOf(rel)])),
+      written);
     writeModTree(join(src, "wf1_stubs"), stubContent, written);
     write(join(src, "support.rs"), supportCode);
     write(join(src, "icons.rs"), iconsCode);
@@ -648,7 +652,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
 
   const pathOf = (rel: string) =>
     rel.replace(/\.rs$/, "").split("/").join("::");
-  const relOfPath = new Map([...compContent.keys()]
+  const relOfPath = new Map([...compFiles.keys()]
     .map((rel) => [pathOf(rel), rel]));
   // Longest known module-path prefix of a crate::components:: ref.
   const refTarget = (segs: string[]): string | null => {
@@ -660,17 +664,18 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   };
   const REF_RE = /crate::components::([a-z0-9_]+(?:::[a-z0-9_]+)+)::/g;
   const edges = new Map<string, string[]>();
-  for (const [rel, code] of compContent) {
+  for (const [rel, codes] of compFiles) {
     const tos = new Set<string>();
-    for (const m of code.matchAll(REF_RE)) {
+    for (const code of codes) for (const m of code.matchAll(REF_RE)) {
       const t = refTarget(m[1]!.split("::"));
       if (t && t !== rel) tos.add(t);
     }
     edges.set(rel, [...tos].sort());
   }
-  const weights = new Map([...compContent]
-    .map(([rel, code]) => [rel, code.length]));
-  const binFiles = partitionModules([...compContent.keys()], edges,
+  const weights = new Map([...compFiles]
+    .map(([rel, codes]) =>
+      [rel, codes.reduce((n, c) => n + c.length + 1, 0)]));
+  const binFiles = partitionModules([...compFiles.keys()], edges,
     opts.maxModulesPerCrate ?? Number.MAX_SAFE_INTEGER,
     weights, opts.maxSourceBytesPerCrate);
   const width = String(binFiles.length - 1).length;
@@ -736,7 +741,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
     const dir = join(opts.outDir, "crates", binNames[i]!);
     writeModTree(join(dir, "src", "components"),
       new Map(files.map((rel) =>
-        [rel, rewrite(compContent.get(rel)!, i)])), written);
+        [rel, rewrite(compContentOf(rel), i)])), written);
     write(join(dir, "src", "lib.rs"),
       "#![allow(dead_code, non_snake_case, non_camel_case_types, unused)]\n" +
       "pub mod components;\n" + rtReexports);
@@ -755,7 +760,7 @@ export function emitCrate(modules: Module[], components: ComponentIndex[],
   // with child modules globs its own items and names children.
   type Tree = { leaf?: string; children: Map<string, Tree> };
   const root: Tree = { children: new Map() };
-  for (const rel of [...compContent.keys()].sort()) {
+  for (const rel of [...compFiles.keys()].sort()) {
     const segs = rel.replace(/\.rs$/, "").split("/");
     let node = root;
     for (const seg of segs) {
