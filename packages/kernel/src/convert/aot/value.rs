@@ -5946,6 +5946,31 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                     n.children = children_of(&props);
                     return n;
                 }
+                // Compound-primitive element objects (base-ui-*
+                // surfaces reached through wf1/spec element values,
+                // not JSX host emission) carry the render prop in
+                // props: the render element replaces this default
+                // element, receiving props + children. Parking it
+                // in attrs left triggers as empty boxes with
+                // column-stacked children and no label.
+                let render_prop = props.get("render");
+                if !render_prop.is_nullish() {
+                    let mut n = __rt_render_prop(&render_prop,
+                        children_of(&props), &props);
+                    n.attrs.remove("render");
+                    // data-slot is set by the primitive itself and
+                    // wins over the render element's own.
+                    let slot = props.get("data-slot");
+                    if !slot.is_nullish() {
+                        n.attrs.insert("data-slot".to_string(),
+                            slot.to_json());
+                    }
+                    n.attrs.entry("tag".to_string())
+                        .or_insert_with(|| serde_json::json!(host_tag));
+                    n.attrs.entry("component".to_string())
+                        .or_insert_with(|| serde_json::json!(tag));
+                    return n;
+                }
                 let mut n = Node::new(kind_for(host_tag));
                 n.attrs.insert("tag".to_string(),
                     serde_json::json!(host_tag));
