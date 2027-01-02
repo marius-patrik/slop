@@ -197,7 +197,7 @@ pub fn to_el_with<S: Dispatch + 'static>(n: &Node, state: &RuneState) -> El {
         }
     }
     collect_hover(n, &mut Vec::new(), &mut hover_bgs);
-    to_el_inh::<S>(&resolved, &Inherited::root(), true,
+    to_el_inh::<S>(&resolved, &Inherited::root(), true, false,
         &hover_bgs, &mut Vec::new())
 }
 
@@ -230,7 +230,7 @@ fn flat_children<'a>(n: &'a Node, path: &mut Vec<usize>,
 }
 
 fn to_el_inh<S: Dispatch + 'static>(
-    n: &Node, parent: &Inherited, is_root: bool,
+    n: &Node, parent: &Inherited, is_root: bool, parent_row: bool,
     hover_bgs: &std::collections::HashMap<Vec<usize>, Color>,
     path: &mut Vec<usize>,
 ) -> El {
@@ -248,7 +248,7 @@ fn to_el_inh<S: Dispatch + 'static>(
     if transparent && n.children.len() == 1 {
         path.push(0);
         let e = to_el_inh::<S>(&n.children[0], parent, is_root,
-            hover_bgs, path);
+            parent_row, hover_bgs, path);
         path.pop();
         return e;
     }
@@ -360,9 +360,15 @@ fn to_el_inh<S: Dispatch + 'static>(
     if let Some(Length::Px(px)) = s.max_width {
         e = e.max_w(px);
     }
+    // flex-basis is the main size in the PARENT's direction, not
+    // this node's own: a row container with basis 0 in a column
+    // parent is height 0 + grow, not width 0 (that collapsed the
+    // whole shell centre column).
     if let Some(Length::Px(px)) = s.flex_basis {
-        if s.width.is_none() && s.flex_direction.as_deref() != Some("column") {
+        if parent_row && s.width.is_none() {
             e = e.w(px);
+        } else if !parent_row && s.height.is_none() && !is_root {
+            e = e.h(px);
         }
     }
     let grow = match s.width {
@@ -436,6 +442,8 @@ fn to_el_inh<S: Dispatch + 'static>(
     // participate in this node's layout directly.
     let mut flat: Vec<(&Node, Vec<usize>)> = Vec::new();
     flat_children(n, path, &mut flat);
+    let child_row = n.kind == Kind::Row
+        || s.flex_direction.as_deref() == Some("row");
     let is_grid = s.display.as_deref() == Some("grid")
         || n.kind == Kind::Grid;
     if is_grid {
@@ -446,7 +454,7 @@ fn to_el_inh<S: Dispatch + 'static>(
             // child occupies the same cell, overlaying in order.
             for (c, cp) in &flat {
                 let mut p = cp.clone();
-                let child = to_el_inh::<S>(c, &inh, false, hover_bgs, &mut p);
+                let child = to_el_inh::<S>(c, &inh, false, child_row, hover_bgs, &mut p);
                 e = e.child(child.absolute(0.0, 0.0).w_full().h_full());
             }
             return e;
@@ -459,7 +467,7 @@ fn to_el_inh<S: Dispatch + 'static>(
             let mut r = row().gap(gap).w_full();
             for (j, (c, cp)) in chunk.iter().enumerate() {
                 let mut p = cp.clone();
-                let mut cell = to_el_inh::<S>(c, &inh, false, hover_bgs, &mut p);
+                let mut cell = to_el_inh::<S>(c, &inh, false, true, hover_bgs, &mut p);
                 let (fr, px) = tracks[j];
                 cell = match px {
                     Some(w) => cell.w(w),
@@ -473,7 +481,7 @@ fn to_el_inh<S: Dispatch + 'static>(
     }
     for (c, cp) in &flat {
         let mut p = cp.clone();
-        e = e.child(to_el_inh::<S>(c, &inh, false, hover_bgs, &mut p));
+        e = e.child(to_el_inh::<S>(c, &inh, false, child_row, hover_bgs, &mut p));
     }
     e
 }
