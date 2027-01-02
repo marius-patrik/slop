@@ -222,6 +222,11 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       writeFileSync(full, text);
     }
     log(`  server: ${procedures.length} procedures -> server/{axum.rs,cli.rs,cli-registry.json,mcp-tools.json,registry.json}`);
+    // Generated strings are on disk; retaining them through wf1/wf2
+    // is peak memory at app scale.
+    if (extracted && typeof extracted === "object")
+      (extracted as any).generated = undefined;
+    (globalThis as any).Bun?.gc?.(true);
   }
 
   // Workflows 1+2: functions -> .rs tree (+TSX unchanged), components -> Rust.
@@ -250,6 +255,7 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
     });
     wfLosses.push(...normalizeLosses(wf1.losses));
     log(`  wf1: ${wf1.modulesEmitted} .rs modules, ${wf1.componentsCopied} tsx copied, ${wf1.functionsRegistered} registered, ${wf1.losses.length} losses, ${(wf1.ms/1000).toFixed(1)}s`);
+    (globalThis as any).Bun?.gc?.(true);
     log("workflow 2: TSX components -> Rust (Rune + ratatui node tree)…");
     const ir = (lowered as any)._ir as { modules: any[]; components: any[] } | undefined;
     let wf2Info: Record<string, unknown> = { skipped: "no IR from frontend adapter" };
