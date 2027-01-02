@@ -950,13 +950,15 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
     }
   }
 
-  if (initStmts.length) {
+  // __init always exists: wf2 dynamic-import and the init table call
+  // it unconditionally for local modules.
+  {
     const scope = { locals: new Set<string>() };
-    const body = emitStmts(env, scope, initStmts);
+    const body = initStmts.length ? emitStmts(env, scope, initStmts) : "";
     lines.push(`pub fn __init() -> Value { ${body} Value::Undefined }`);
   }
   return { code: lines.join("\n") + "\n", typed, interfaces,
-    init: initStmts.length > 0 };
+    init: true };
 }
 
 export type { Expr };

@@ -235,6 +235,18 @@ export function freeNames(e: unknown, bound: Set<string>, out: Set<string>) {
         if (o.finallyBody) walk(o.finallyBody, new Set(b));
         return;
       }
+      case "jsx": {
+        // Tag is a string in the IR: a capitalized/dotted tag references
+        // the component value by its root name (capture it).
+        if (typeof o.tag === "string") {
+          const root = o.tag.split(".")[0]!;
+          if (/^[A-Z_$]/.test(root) && !b.has(root)) out.add(root);
+        } else walk(o.tag, b);
+        walk(o.attrs, b);
+        walk(o.children, b);
+        if (o.key) walk(o.key, b);
+        return;
+      }
       case "object": {
         // Expr object literal or pattern; props carry values.
         for (const prop of (o.props as Record<string, unknown>[]) ?? []) {
