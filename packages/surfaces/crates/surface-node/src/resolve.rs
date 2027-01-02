@@ -1597,6 +1597,15 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                         }
                         ok
                     }
+                    _ if prop.starts_with("margin")
+                        && (first == "auto" || second == "auto") => {
+                        // margin-inline/block: auto centres the box
+                        // on that axis; px side still applies.
+                        if prop.ends_with("inline") {
+                            style.margin_inline_auto = true;
+                        } else { style.margin_block_auto = true; }
+                        true
+                    }
                     _ => {
                         match (px(first), px(second)) {
                             (Some(a), Some(b)) => {
@@ -1625,7 +1634,16 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
             "margin-inline-start" | "margin-left" | "margin-inline-end"
             | "margin-right" | "margin-top" | "margin-bottom"
             | "margin-block-start" | "margin-block-end" => {
-                match px(v) {
+                if v == "auto" {
+                    // Single-side auto: pair auto (mx-auto emits
+                    // left+right) centres; lone side pushes, which
+                    // surfaces approximate as centring on the axis.
+                    if prop.contains("top") || prop.contains("bottom")
+                        || prop.contains("block") {
+                        style.margin_block_auto = true;
+                    } else { style.margin_inline_auto = true; }
+                    applied.push(prop.clone());
+                } else { match px(v) {
                     Some(x) => {
                         let m = style.margin.get_or_insert_with(Default::default);
                         match prop.as_str() {
@@ -1638,8 +1656,7 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                     }
                     None => dropped.push((prop.clone(),
                         format!("unparseable margin '{v}'"))),
-                }
-            }
+                } } }
             "padding-left" | "padding-right" | "padding-top"
             | "padding-bottom" | "padding-inline-start"
             | "padding-inline-end" | "padding-block-start"

@@ -430,7 +430,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         if (hook.name === "useReducer")
           c.loss("T1", "wf2/use-reducer",
             "useReducer dispatch sets state directly; reducer fn not applied");
-        const lines: string[] = [];
+        // Lazy init on first render: the initializer may capture
+        // render locals bound above this hook (SidebarProvider's
+        // narrowThreshold); evaluating it in new() bound them to
+        // globals and the sidebar never auto-collapsed.
+        const initExpr = hook.name === "useReducer"
+          ? hook.args[1]?.expr : arg0;
+        const initVal = !initExpr ? "Value::Undefined"
+          : hook.name === "useReducer" ? emitExpr(initExpr, c)
+          : `__rt_state_init(${emitExpr(initExpr, c)})`;
+        const lines: string[] = [
+          `if __rt_state_is_uninit(&self.state, ${slot}) { ` +
+          `__rt_state_set(&self.state, ${slot}, ${initVal}); }`];
         if (valName) lines.push(
           `let mut ${rustIdent(valName)} = self.state.lock().unwrap()[${slot}].clone();`);
         if (setName) lines.push(
@@ -439,11 +450,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       }
       case "useRef": {
         stateInits[slot] = { init: arg0, kind: "useRef" };
+        const lazyRef =
+          `if __rt_state_is_uninit(&self.state, ${slot}) { ` +
+          `__rt_state_set(&self.state, ${slot}, ` +
+          `Value::obj(vec![("current", ${arg0
+            ? emitExpr(arg0, c) : "Value::Undefined"})])); }\n`;
         if (pattern.k === "name") {
           stateNames.set(pattern.name, slot); c.env.add(pattern.name);
-          return `let mut ${rustIdent(pattern.name)} = self.state.lock().unwrap()[${slot}].clone();`;
+          return lazyRef +
+            `let mut ${rustIdent(pattern.name)} = self.state.lock().unwrap()[${slot}].clone();`;
         }
-        return emitPatternBind(pattern, `__rt_slot(&self.state, ${slot})`, c);
+        return lazyRef +
+          emitPatternBind(pattern, `__rt_slot(&self.state, ${slot})`, c);
       }
       case "useMemo": {
         stateInits[slot] = { kind: "none" };
@@ -693,7 +711,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
             return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
           }).join("") +
-          `__props.set_member("children", Value::arr(${childValueVec()})); __props }`;
+          // Explicit children win; self-closing spread forwards
+          // keep spread-carried children (React createElement).
+          (e.children.length
+            ? `__props.set_member("children", Value::arr(${childValueVec()})); `
+            : ``) + `__props }`;
         const keyCode = keyExpr
           ? `Some((${keyExpr}).to_js_string())` : "None";
         // Lazy element: props evaluate now (parent render), the
@@ -1103,7 +1125,9 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           + specAttr("openState", ["open", "defaultOpen", "modal"])
           + specAttr("valueState", ["value", "defaultValue", "checked",
             "defaultChecked", "pressed", "defaultPressed"]);
-        const childrenCode = openCode
+        const isRoot = baseUi?.member === "Root"
+          || compoundMember === "Root";
+        const childrenCode = openCode && !isRoot
           ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
             `{ ${childVec()} } else { vec![] }`
           : childVec();
@@ -1120,6 +1144,17 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           (hostTag ? `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(hostTag)})); ` : "") +
           (embedKind ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(embedKind)})); ` : "") +
           `__n.children = ${childrenCode}; ` +
+          // Closed compound Root: Portal/Popup content not
+          // rendered until open; Trigger siblings stay.
+          ((baseUi?.member === "Root" || compoundMember === "Root")
+            ? `if !(${openCode ?? "Value::Undefined"}).truthy() { ` +
+              `__n.children.retain(|__c| { let __t = __c.attrs.get("tag")` +
+              `.and_then(|__v| __v.as_str()).unwrap_or(""); ` +
+              `!(__t.ends_with("-portal") || __t.ends_with("-popup") ` +
+              `|| __t.ends_with("-positioner") ` +
+              `|| __t.ends_with("-backdrop") ` +
+              `|| __t.ends_with("-content")) }); } `
+            : ``) +
           (openCode
             ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
               `{ ${spreadCode} } `
@@ -1236,15 +1271,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   inNew = true;
   for (let i = 0; i < hookSlot; i++) {
     const s = stateInits[i];
+    // useState/useReducer/useRef slots fill lazily on first render
+    // (see emitHookDecl): initializers capture render locals that
+    // do not exist in new().
     if (!s || s.kind === "none") inits.push("Value::Undefined");
-    else if (s.kind === "useRef")
-      inits.push(`Value::obj(vec![("current", ${s.init
-        ? emitExpr(s.init, initCtx) : "Value::Undefined"})])`);
-    else if (s.kind === "useState")
-      inits.push(s.init
-        ? `__rt_state_init(${emitExpr(s.init, initCtx)})`
-        : "Value::Undefined");
-    else inits.push(s.init ? emitExpr(s.init, initCtx) : "Value::Undefined");
+    else inits.push("__rt_uninit_state()");
   }
 
   inNew = false;

@@ -70,6 +70,27 @@
       surface-rune row derivation. After-measurement owed:
       desktop emit/build/snap same checkout for both, geometry
       delta table + pixel %.
+      Iter6 measured (2027-01-02, VM jobs=1-2, desktop/Mac SSH
+      down, same VM DockFlow checkout both sides): matched
+      52/57, dx mean/max 35.5/240.2, dy 41.1/317.2, dw
+      12.9/103.5, dh 8.7/96.5, missingTexts 4 (ctrl+k, k, zed
+      description, "0 of 5 done" split), tree 456 nodes/21
+      icons/61 texts, pixel exact 25.05% near 79.79% MAE
+      18.97. Clusters: small 22, flow/order 13,
+      responsive/position 9, height 7, flex/width 1.
+      Mechanism fixes: spread-carried children survive
+      self-closing forwards (menubar/omnibar texts back),
+      closed compound Root gates Portal/Popup content,
+      margin-inline:auto centres width-capped box, useState/
+      useRef initializers evaluate lazily on first render
+      (render-local captures; sidebar auto-collapse at 800px
+      now fires, centre column 544 -> 800), dynamic element
+      __style declarations applied instead of parked in attrs
+      (menubar row). Ranked remaining: omnibar internal stack
+      (workspace/search y negative), welcome column top
+      offset dy ~-22, profile grid row/column placement (zed
+      card), flex-wrap row (export settings), skip-link
+      visible, ctrl+k kbd missing.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice

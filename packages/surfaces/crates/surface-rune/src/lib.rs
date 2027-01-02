@@ -494,6 +494,15 @@ fn to_el_inh<S: Dispatch + 'static>(
     }
     match s.width {
         Some(Length::Px(px)) => e = e.w(px),
+        // width:100% + max-width + margin-inline:auto is a centred
+        // capped column; w_full defeats the cap centring, so the
+        // cap becomes the width and self_center places it.
+        Some(Length::Percent(p)) if p >= 100.0
+            && s.margin_inline_auto => {
+            if let Some(Length::Px(cap)) = s.max_width {
+                e = e.w(cap);
+            } else { e = e.w_full(); }
+        }
         Some(Length::Percent(p)) if p >= 100.0 => e = e.w_full(),
         _ => {}
     }
@@ -560,6 +569,12 @@ fn to_el_inh<S: Dispatch + 'static>(
         Some("baseline") => e.self_baseline(),
         _ => e,
     };
+    // margin-inline: auto centres a width:100% + max-width box
+    // (welcome column: 588px cap in an 800px shell). Without it
+    // the capped box hugs the left edge (dx ~-122 cluster).
+    if s.margin_inline_auto && !parent_row {
+        e = e.self_center();
+    }
     // Variant layers resolved canonically in surface-node (to_el_with).
     if let Some(bg) = hover_bgs.get(path.as_slice()) {
         e = e.hover(rcolor(*bg));

@@ -1074,11 +1074,26 @@ pub fn jsx(tag: Value, attrs: Value, children: Value) -> Value {
 pub fn jsx_to_node(el: &Value) -> Node {
     let tag = el.get("kind");
     let attrs = el.get("attrs");
-    let children: Vec<Node> = el.get("children").iter_values().iter()
-        .map(|c| c.to_node_shallow()).collect();
+    // React createElement semantics: spread-carried children in
+    // attrs survive unless explicit JSX children were written.
+    // Self-closing spread forwards (<Primitive {...props}/>) carry
+    // real children in props with an empty explicit array; the
+    // empty array must not clobber them (menubar/omnibar texts).
+    let explicit = el.get("children");
+    let effective = if explicit.iter_values().is_empty() {
+        match attrs.get("children") {
+            Value::Undefined => explicit.clone(),
+            Value::Array(_) => attrs.get("children"),
+            other => Value::arr(vec![other]),
+        }
+    } else { explicit.clone() };
+    // Children materialize only for host/string tags below:
+    // a Func tag receives them as values and renders them itself;
+    // materializing here too re-renders every subtree per level
+    // (exponential once spread children survive).
     let props = {
         let p = attrs.shallow_clone();
-        p.set("children", el.get("children"));
+        p.set("children", effective.clone());
         p
     };
     let mut node = match &tag {
@@ -1147,7 +1162,25 @@ pub fn jsx_to_node(el: &Value) -> Node {
         }
         _ => Node::new(Kind::Fragment),
     };
-    node.children = children;
+    node.children = effective.iter_values().iter()
+        .map(|c| c.to_node_shallow()).collect();
+    // Closed compound Root (menu/popover/dialog/tooltip): Portal/
+    // Popup content is not rendered until open (Base UI/Radix
+    // semantics); Trigger siblings stay. Uncontrolled = closed.
+    if let Value::Str(name) = &tag {
+        if name.ends_with("-root")
+            && !attrs.get("open").truthy()
+            && !attrs.get("defaultOpen").truthy() {
+            node.children.retain(|c| {
+                let t = c.attrs.get("tag")
+                    .and_then(|v| v.as_str()).unwrap_or("");
+                !(t.ends_with("-portal") || t.ends_with("-popup")
+                    || t.ends_with("-positioner")
+                    || t.ends_with("-backdrop")
+                    || t.ends_with("-content"))
+            });
+        }
+    }
     if let Value::Object(pairs) = &attrs {
         for (k, v) in pairs.lock().unwrap().clone() {
             match k.as_str() {
@@ -4460,11 +4493,17 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                             "className" | "class" =>
                                 __rt_apply_registered_class(
                                     &mut n.style, &v),
-                            "style" => {
+                            // __style carries the JSX className
+                            // declarations compiled at emission;
+                            // parking it in attrs left host
+                            // primitives (menubar) with no display
+                            // and their triggers stacked vertically.
+                            "style" | "__style" => {
                                 if let Value::Object(decls) = &v {
                                     for (prop, val) in
                                         decls.lock().unwrap().clone() {
-                                        n.style.extra.insert(prop,
+                                        n.style.extra.insert(
+                                            __rt_property_name(&prop),
                                             val.to_string_js());
                                     }
                                 }
@@ -4476,6 +4515,19 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                     }
                 }
                 n.children = children_of(&props);
+                if host_tag.ends_with("-root")
+                    && !props.get("open").truthy()
+                    && !props.get("defaultOpen").truthy() {
+                    n.children.retain(|c| {
+                        let t = c.attrs.get("tag")
+                            .and_then(|v| v.as_str()).unwrap_or("");
+                        !(t.ends_with("-portal")
+                            || t.ends_with("-popup")
+                            || t.ends_with("-positioner")
+                            || t.ends_with("-backdrop")
+                            || t.ends_with("-content"))
+                    });
+                }
                 n
             }
             Value::Node(n) => (**n).clone(),
@@ -4513,6 +4565,26 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
 /// useState initial value: a function argument is an initializer.
 pub fn __rt_state_init(v: Value) -> Value {
     if v.is_func() { v.call(&[]) } else { v }
+}
+/// State slots start uninitialized and are filled on first render,
+/// where the render locals an initializer may capture (e.g.
+/// SidebarProvider's narrowThreshold) are actually bound. Evaluating
+/// in new() bound those names to globals: innerWidth < undefined
+/// kept the sidebar expanded at 800px and squeezed the centre column.
+pub fn __rt_uninit_state() -> Value {
+    Value::Host("__slop_uninit_state".to_string())
+}
+pub fn __rt_state_is_uninit(
+    state: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, index: usize,
+) -> bool {
+    matches!(&state.lock().unwrap()[index],
+        Value::Host(h) if h == "__slop_uninit_state")
+}
+pub fn __rt_state_set(
+    state: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, index: usize,
+    v: Value,
+) {
+    state.lock().unwrap()[index] = v;
 }
 pub fn __rt_slot(state: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
                  index: usize) -> Value {
