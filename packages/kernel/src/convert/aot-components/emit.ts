@@ -306,7 +306,7 @@ export function emitComponents(modules: Module[],
     const init = opts.wf1 && isEmitFile(target)
       ? `let _ = ${moduleRustPath(target,
           new Set(modules.map((m) => m.id.replace(
-            /\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, ""))))
+            /\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, ""))))
           .replace(/^crate::/, "crate::wf1::")}::__init(); `
       : "";
     return `{ ${init}promise_resolved(Value::obj(vec![${entries.join(", ")}])) }`;
