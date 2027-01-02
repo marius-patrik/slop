@@ -35,6 +35,7 @@ fn main() {
         .spawn(run).unwrap().join().unwrap();
 }
 fn run() {
+    __rt_init_class_table();
     let out = std::env::args().nth(1)
         .unwrap_or_else(|| ".".to_string());
     let rendered = std::panic::catch_unwind(|| {
@@ -116,6 +117,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 static TREE: std::sync::OnceLock<Node> = std::sync::OnceLock::new();
 fn init() -> State {
+    __rt_init_class_table();
     if let Some(tree) = TREE.get() { return State { tree: tree.clone() }; }
     let _ = await_value(
         converted_app::packages::client::src::i18n::index::ensureLanguage(

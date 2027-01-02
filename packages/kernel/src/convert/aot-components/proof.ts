@@ -134,6 +134,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     })
 }
 fn init() -> State {
+    __rt_init_class_table();
     let mut loading = PanelLoading::new(Value::obj(vec![
         ("stage", Value::s("Converting pages 3 of 12")),
         ("onCancel", Value::func(|_| Value::Undefined)),

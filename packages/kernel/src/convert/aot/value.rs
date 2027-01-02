@@ -1034,7 +1034,7 @@ pub fn jsx_to_node(el: &Value) -> Node {
                 // emission does instead of dropping (sidebar menu
                 // buttons lost their cva flex/items-center base).
                 "className" | "class" => {
-                    __rt_apply_class_expr(&mut node.style, &v);
+                    __rt_apply_registered_class(&mut node.style, &v);
                 }
                 "style" => {
                     if let Value::Object(decls) = &v {
@@ -18035,6 +18035,24 @@ pub fn __rt_apply_motion(node: &mut Node, props: &Value, rem_px: f32) {
     if !spec.is_empty() {
         node.attrs.insert("motion".to_string(),
             serde_json::Value::Object(spec));
+    }
+}
+
+/// The utility class table lives in the components crate; the
+/// canonical Value/materialize lives here. The components crate
+/// registers its applier at startup so runtime elements
+/// (useRender/createElement) resolve className identically to JSX.
+static CLASS_APPLIER: std::sync::OnceLock<fn(&mut Style, &Value)> =
+    std::sync::OnceLock::new();
+pub fn __rt_register_class_applier(f: fn(&mut Style, &Value)) {
+    let _ = CLASS_APPLIER.set(f);
+}
+pub fn __rt_apply_registered_class(style: &mut Style, v: &Value) {
+    match CLASS_APPLIER.get() {
+        Some(f) => f(style, v),
+        None => {
+            style.extra.insert("class".to_string(), v.to_string_js());
+        }
     }
 }
 

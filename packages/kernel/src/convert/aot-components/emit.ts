@@ -137,6 +137,11 @@ pub fn __rt_apply_class_expr(style: &mut Style, v: &Value) {
     __rt_apply_classes(style, v, __RT_CLASS_TABLE, __RT_CSS_VARS,
         ${Number.isInteger(rem) ? `${rem}.0` : rem});
 }
+/// Register the class table with the canonical runtime so runtime
+/// elements (useRender/createElement) resolve className too.
+pub fn __rt_init_class_table() {
+    __rt_register_class_applier(__rt_apply_class_expr);
+}
 `;
   return { code, size: rows.length };
 }
