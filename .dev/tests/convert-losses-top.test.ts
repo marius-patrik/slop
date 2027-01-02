@@ -470,5 +470,39 @@ describe("dynamic import", () => {
     const code = emitted.find((c) => c.name === "App")!.code;
     expect(code).toContain("promise_resolved(Value::obj");
     expect(code).toContain('promise_resolved(host("i18next"))');
+    // Frontend stage: resolved local + provided host are not losses
+    // (no double count with the emitting stage); only qrcode is.
+    const fe = app.module.losses
+      .filter((l) => l.construct === "convert/dynamic-import");
+    expect(fe.length).toBe(1);
+    expect(fe[0]!.message).toContain("qrcode");
+  });
+
+  test("const/template/concat specifiers fold; truly dynamic losses", async () => {
+    const { lowerModule } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const { moduleInfoOf } = await import(
+      "../../packages/kernel/src/convert/aot/module-info");
+    const resolve = (source: string) => source.startsWith(".")
+      ? { resolved: "lazy.ts", kind: "module" as const }
+      : { resolved: null, kind: "host" as const };
+    const m = lowerModule("app.ts", `
+      const spec = "./lazy";
+      const part = "la";
+      export async function load(name: string) {
+        const a = await import(spec);
+        const b = await import(\`./\${part}zy\`);
+        const c = await import("./" + "lazy");
+        const d = await import(name);
+        const e = await import("node:fs");
+        return [a, b, c, d, e];
+      }`, resolve);
+    // Folded specifiers are crate-graph edges like literal imports.
+    expect(moduleInfoOf(m.module).dynamicImports)
+      .toEqual(["./lazy", "node:fs"]);
+    const fe = m.module.losses
+      .filter((l) => l.construct === "convert/dynamic-import");
+    expect(fe.length).toBe(1);
+    expect(fe[0]!.message).toContain("non-literal");
   });
 });

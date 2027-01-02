@@ -8,7 +8,7 @@ import type {
   StyleDecl, TypeDecl, VariantStyleDecl,
 } from "../ir";
 import { parseModule, type AstNode } from "./parser";
-import { hostImportLossMessage } from "../host";
+import { HOST_BINDINGS, hostImportLossMessage } from "../host";
 
 export type ImportResolver = (source: string, fromFile: string) =>
   { resolved: string | null; kind: ModuleImport["kind"] };
@@ -34,6 +34,8 @@ class Ctx {
   cssClass(name: string) {
     return this.localCssClasses[name] ?? this.cssClasses[name];
   }
+  /** import resolver for dynamic-import loss classification */
+  resolveImport: ImportResolver = () => ({ resolved: null, kind: "host" });
   cvaDefs = new Map<string, CvaDef>();
   /** module-unique const string bindings (className building blocks) */
   constStrings = new Map<string, string>();
@@ -477,6 +479,45 @@ function jsxChildren(ctx: Ctx, children: AstNode[]): Expr[] {
   return out;
 }
 
+/** Statically-known string value of an AST node, or null: literal,
+ * template over static/const parts, `+` concat, a module-unique const
+ * string binding, type assertions erased. Generic constant folding —
+ * used for dynamic-import specifiers so a const/template specifier
+ * lowers to the same literal every later stage resolves. */
+function staticString(ctx: Ctx, node: AstNode): string | null {
+  switch (node?.type) {
+    case "Literal":
+      return typeof node.value === "string" ? node.value : null;
+    case "Identifier":
+      return ctx.constStrings.get(node.name) ?? null;
+    case "TemplateLiteral": {
+      let out = "";
+      for (let i = 0; i < node.quasis.length; i++) {
+        out += node.quasis[i].value.cooked ?? node.quasis[i].value.raw;
+        const e = node.expressions[i];
+        if (e) {
+          const v = staticString(ctx, e);
+          if (v === null) return null;
+          out += v;
+        }
+      }
+      return out;
+    }
+    case "BinaryExpression": {
+      if (node.operator !== "+") return null;
+      const a = staticString(ctx, node.left);
+      const b = staticString(ctx, node.right);
+      return a !== null && b !== null ? a + b : null;
+    }
+    case "TSAsExpression": case "TSSatisfiesExpression":
+    case "TSNonNullExpression": case "TSTypeAssertion":
+    case "ParenthesizedExpression":
+      return staticString(ctx, node.expression);
+    default:
+      return null;
+  }
+}
+
 function expr(ctx: Ctx, node: AstNode): Expr {
   switch (node.type) {
     case "Literal": {
@@ -575,9 +616,42 @@ function expr(ctx: Ctx, node: AstNode): Expr {
     case "SequenceExpression":
       return { k: "seq", exprs: node.expressions.map((e: any) => expr(ctx, e)) };
     case "ImportExpression": {
-      ctx.loss("T1", "convert/dynamic-import", node,
-        "dynamic import() is a host obligation for the runtime", true);
-      return { k: "import", source: expr(ctx, node.source) };
+      // One loss owner per site, named exactly: a statically-known
+      // specifier that resolves to a converted module or a provided
+      // host package is NOT a loss here — the emitting stage resolves
+      // its namespace promise (crate-graph edge / host namespace),
+      // and counting it here too was the double count. The frontend
+      // loss remains only where no stage can resolve it: a truly
+      // dynamic specifier, an unresolved specifier, or a host package
+      // that is partial/missing in the canonical registry.
+      const spec = staticString(ctx, node.source);
+      if (spec === null) {
+        ctx.loss("T1", "convert/dynamic-import", node,
+          "dynamic import() with a non-literal specifier cannot " +
+          "resolve statically; host binding", true);
+        return { k: "import", source: expr(ctx, node.source) };
+      }
+      const r = ASSET_RE.test(spec)
+        ? { resolved: null, kind: "asset" as const }
+        : ctx.resolveImport(spec, ctx.file);
+      if (r.kind === "host") {
+        const pkg = HOST_BINDINGS[spec];
+        if (!pkg)
+          ctx.loss("T1", "convert/dynamic-import", node,
+            `dynamic import('${spec}') has no provided host namespace; ` +
+            `host binding`, true);
+        else if (pkg.tier === "partial")
+          ctx.loss("T1", "convert/dynamic-import", node,
+            `dynamic import('${spec}') resolves to a partial host ` +
+            `namespace: ${pkg.remainder}`, true);
+      } else if (r.kind === "unresolved") {
+        ctx.loss("T1", "convert/dynamic-import", node,
+          `dynamic import('${spec}') cannot resolve to a converted ` +
+          `module; host binding`, true);
+      }
+      // Folded to a literal: module-info crate edges and both emit
+      // stages derive the specifier via staticImportSpecifier.
+      return { k: "import", source: { k: "lit", value: spec } };
     }
     case "MetaProperty":
       if (node.meta?.name === "import") return { k: "importMeta" };
@@ -1008,6 +1082,7 @@ export function lowerModule(id: string, source: string,
                             opts: { cssClasses?: CssClassTable;
                               cssVars?: Record<string, string> } = {}): LoweredModule {
   const ctx = new Ctx(id, source);
+  ctx.resolveImport = resolve;
   ctx.cssClasses = opts.cssClasses ?? {};
   ctx.cssVars = {}; // local only; app vars reach emission separately
   // Component-local CSS in style strings: .cls { --x: v; prop: v } and

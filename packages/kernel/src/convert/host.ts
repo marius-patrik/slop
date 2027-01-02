@@ -23,7 +23,26 @@
 //   named remainder (DB execution, animation, ...) keeps the loss. The
 //   `remainder` text is what the loss message carries.
 
+import type { Expr } from "./ir";
+
 export type HostTier = "provided" | "partial";
+
+/**
+ * The one definition of a statically-known dynamic-import specifier
+ * in lowered IR: a string literal, or a template with only static
+ * parts. Frontend lowering folds const/template/concat specifiers to
+ * a literal before this point, so every stage (crate-graph edges in
+ * module-info, wf1 aot emit, wf2 expr) derives the same specifier
+ * from this function instead of re-deriving it per stage.
+ */
+export function staticImportSpecifier(source: Expr): string | null {
+  if (source.k === "lit" && typeof source.value === "string")
+    return source.value;
+  if (source.k === "template"
+      && source.parts.every((p) => typeof p === "string"))
+    return (source.parts as string[]).join("");
+  return null;
+}
 
 export type HostPackage = {
   tier: HostTier;

@@ -9,6 +9,7 @@
 import type {
   Arg, ClassMember, Expr, Loss, Module, Param, Pattern, Stmt,
 } from "../ir";
+import { staticImportSpecifier } from "../host";
 
 export type ExportKind = "fn" | "value" | "mutex" | "class";
 export type ModuleExports = Map<string, { kind: ExportKind; local: string }>;
@@ -797,14 +798,20 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
     case "seq":
       return `{ ${e.exprs.map((x) => `let _ = ${emitExpr(env, scope, x)};`).join(" ")} ${e.exprs.length ? emitExpr(env, scope, e.exprs[e.exprs.length - 1]!) : "Value::Undefined"} }`;
     case "import": {
-      // Literal specifier into the emission set: the module is
-      // already compiled in; import() resolves its namespace.
-      const spec = e.source.k === "lit" && typeof e.source.value === "string"
-        ? e.source.value : null;
+      // Statically-known specifier into the emission set (or a
+      // provided/partial host namespace): the module is already
+      // compiled in; import() resolves its namespace. The frontend
+      // loss already names partial/missing/non-literal sites once;
+      // this stage losses only what it alone knows: a literal target
+      // outside the emission set.
+      const spec = staticImportSpecifier(e.source);
       const ns = spec ? env.dynamicImport?.(spec) : null;
       if (ns) return ns;
-      loss(env, "T1", "aot/dynamic-import",
-        "dynamic import() emitted as pending promise; module loading is a host obligation");
+      loss(env, "T1", "aot/dynamic-import", spec !== null
+        ? `dynamic import('${spec}') target is not in the emission ` +
+          `set and has no host namespace; emitted as pending promise`
+        : "dynamic import() with a non-literal specifier emitted as " +
+          "pending promise; module loading is a host obligation");
       return "Value::pending()";
     }
     case "importMeta":
