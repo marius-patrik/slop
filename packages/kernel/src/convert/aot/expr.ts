@@ -244,6 +244,7 @@ export function freeNames(e: unknown, bound: Set<string>, out: Set<string>) {
         } else walk(o.tag, b);
         walk(o.attrs, b);
         walk(o.children, b);
+        walk(o.style, b);
         if (o.key) walk(o.key, b);
         return;
       }
