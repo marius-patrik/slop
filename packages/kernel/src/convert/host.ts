@@ -90,10 +90,9 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     note: "createPortal returns a portal node value; flushSync runs the callback",
   },
   "react-dom/client": {
-    tier: "partial",
+    tier: "provided",
     symbols: ["createRoot", "hydrateRoot"],
-    remainder: "DOM mounting is the surface host's job (Rune/TUI), not a DOM root",
-    note: "root object with render/unmount recording the tree",
+    note: "root object records rendered tree for the surface host (Rune/TUI); render/unmount",
   },
   "bun:test": {
     tier: "provided",
@@ -145,17 +144,6 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     symbols: ["createTRPCContext"],
     remainder: "network transport is not provided; query/mutation options resolve null",
     note: "TRPCProvider fragment, useTRPC procedure proxy: queryOptions/mutationOptions build react-query options resolving null; no network",
-  },
-  "zustand": {
-    tier: "provided",
-    symbols: ["create", "createStore", "useStore"],
-    note: "create()(initializer) stores: selector hook, getState/setState/subscribe; state is the initializer object",
-  },
-  "zustand/middleware": {
-    tier: "partial",
-    symbols: ["persist", "devtools", "subscribeWithSelector", "redux",
-      "createJSONStorage"],
-    note: "middleware passes the initializer through; persist rehydration/write-through not modelled",
   },
   "@tanstack/react-query": {
     tier: "provided",
@@ -359,10 +347,8 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     note: "Pool/Client lifecycle (connect/end/release/on), query envelope with command/sql/params, types parser registry",
   },
   "@trpc/server": {
-    tier: "partial",
-    partialSymbols: ["initTRPC", "experimental_standaloneMiddleware"],
+    tier: "provided",
     symbols: ["initTRPC", "TRPCError", "experimental_standaloneMiddleware"],
-    remainder: "procedure execution/transport is the generated axum registry's job; builders produce procedure data",
     note: "initTRPC builder chain (router/procedure/input/output/query/mutation/use) as data; TRPCError with code/message",
   },
   "sharp": {
@@ -432,10 +418,6 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     tier: "provided",
     symbols: ["Terminal"],
     note: "xterm embed surface with real terminal buffer state: write/writeln ANSI-aware line buffer, resize/clear/reset, buffer.active.getLine, onData listeners",
-  },
-  "@xterm/addon-fit": {
-    tier: "provided", symbols: ["FitAddon"],
-    note: "fit addon surface (proposeDimensions/fit)",
   },
   "@xterm/addon-web-links": {
     tier: "provided", symbols: ["WebLinksAddon"],
@@ -887,9 +869,8 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     note: "named-impossible: WebGPU",
   },
   "@vscode/ripgrep": {
-    tier: "partial", anySymbol: true, symbols: ["default", "*"],
-    remainder: "ships a native ripgrep binary",
-    note: "named-impossible: native binary",
+    tier: "provided", symbols: ["rgPath", "default", "*"],
+    note: "rgPath resolves ripgrep on PATH (env override, fallback \"rg\")",
   },
   "@parcel/watcher": {
     tier: "partial", anySymbol: true, symbols: ["default", "*"],

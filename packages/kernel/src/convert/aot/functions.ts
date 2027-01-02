@@ -94,7 +94,7 @@ export function isCopyFile(f: string): boolean {
 
 /** module id -> Rust path segments under crate:: (mirrored tree). */
 export function moduleSegments(id: string): string[] {
-  const noExt = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "");
+  const noExt = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "");
   return noExt.split("/").map(sanitizeMod);
 }
 export function moduleRustPath(id: string,
@@ -102,7 +102,7 @@ export function moduleRustPath(id: string,
   const segs = moduleSegments(id);
   // foo.ts + foo/ sibling: children live under foo_children in the
   // module tree (emitLibTree), so paths through foo must say so.
-  const raw = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "").split("/");
+  const raw = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "").split("/");
   for (let i = 0; i < segs.length - 1; i++)
     if (emitModuleIds?.has(raw.slice(0, i + 1).join("/")))
       segs[i] = segs[i] + "_children";
@@ -202,7 +202,16 @@ export async function convertFunctions(
   // are functions components import; without them those refs stub.
   // Component bodies emit as JSX values here; Workflow 2 owns rendering.
   // The registry below still registers .ts functions only.
-  let emitFiles = [...emitFilesAll, ...copyFiles];
+  // Data files (json/yaml/toml/md/txt) are modules only when imported;
+  // discovering every one in the tree emitted tsconfig.json, READMEs
+  // and unimported profiles as Rust modules.
+  const imported = new Set<string>();
+  for (const info of infos.values())
+    for (const imp of info.imports)
+      if (imp.resolved) imported.add(imp.resolved);
+  const DATA_EXT = /\.(json|yaml|yml|toml|md|txt)$/;
+  let emitFiles = [...emitFilesAll.filter((f) =>
+    !DATA_EXT.test(f) || imported.has(f)), ...copyFiles];
   if (opts.includeFiles)
     emitFiles = emitFiles.filter((f) => opts.includeFiles!.has(f));
   else if (opts.include)
@@ -210,7 +219,7 @@ export async function convertFunctions(
   if (opts.limit) emitFiles = emitFiles.slice(0, opts.limit);
   const emitSet = new Set(emitFiles);
   const emitModuleIds = new Set(emitFiles.map((f) =>
-    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "")));
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "")));
 
   // Split-crate plan: one crate per package group, merged by strongly
   // connected component (DockFlow packages/client<->lib<->server<->plugins
@@ -386,6 +395,11 @@ export async function convertFunctions(
     }
     env.dynamicImport = (spec: string): string | null => {
       const target = resolver(spec, file);
+      // Host namespace (provided or partial): frontend already named
+      // the partial remainder once; emitting a second loss here was
+      // the double count. Resolve the namespace promise.
+      if (target.kind === "host")
+        return `Value::promise(rt::host(${JSON.stringify(spec)}))`;
       if (!target.resolved || !emitSet.has(target.resolved)) return null;
       const pairs: string[] = [];
       for (const name of infos.get(target.resolved)?.exports.keys() ?? []) {
@@ -398,7 +412,9 @@ export async function convertFunctions(
             && origin.typeNames.has(r.local)) continue;
         const member = sanitizeIdent(r.local === "default" ? "__default" : r.local);
         const path = rustPath(r.moduleId, file);
-        const val = r.kind === "fn" || r.kind === "class"
+        const val = r.kind === "class"
+          ? `(*${path}::__class_${member}).clone()`
+          : r.kind === "fn"
           ? `Value::func(|__a: &[Value]| ${path}::${member}(__a))`
           : r.kind === "mutex" ? `rt::__rt_mutex_get(&${path}::${member})`
           : `(*${path}::${member}).clone()`;
@@ -432,7 +448,7 @@ export async function convertFunctions(
     // __slop/. Stem collisions (foo.ts + foo.tsx) cannot both be foo.rs:
     // the later one is <stem>.<ext>.rs, named as a loss.
     const relRs = inplaceRsPath(file, emitFiles);
-    if (relRs !== file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, ".rs"))
+    if (relRs !== file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, ".rs"))
       losses.push({ tier: "T1", construct: "aot/inplace-collision", file,
         line: 1, message: `${file} stem collides with another emitted ` +
           `module; emitted as ${relRs} instead of in-place .rs` });
@@ -564,7 +580,7 @@ export async function convertFunctions(
   const initRsFor = (files: string[]): string => {
     // __init paths resolve inside this crate: local segment convention.
     const localIds = new Set(files.map((f) =>
-      f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "")));
+      f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "")));
     const entries = files.map((file) =>
       `    (${rustStr(file)}, &[${initDepsOf(file)
         .map((d) => `${depEnsurePath(file, d)} as fn()`).join(", ")}], ` +
@@ -750,10 +766,10 @@ async function indexTree(root: string, files: string[]): Promise<Map<string, Mod
  *  Stem collisions (foo.ts + foo.tsx in one dir) cannot both be foo.rs;
  *  the first (sorted) keeps foo.rs, later ones are <stem>.<ext>.rs. */
 export function inplaceRsPath(file: string, emitFiles: string[]): string {
-  const stem = file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "");
+  const stem = file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "");
   const ext = file.slice(stem.length + 1);
   const rivals = emitFiles
-    .filter((f) => f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "") === stem)
+    .filter((f) => f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "") === stem)
     .sort();
   return rivals.length > 1 && rivals[0] !== file
     ? `${stem}.${ext}.rs` : `${stem}.rs`;
@@ -858,7 +874,11 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
       }
     } else if (s.k === "classDecl") {
       const scope = { locals: new Set<string>() };
-      lines.push(`pub fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(${emitExpr(env, scope, s.class)}), __args) }`);
+      const id = sanitizeIdent(s.name);
+      // One canonical class object: statics live on it, value
+      // references clone it, the fn item is only the ctor shim.
+      lines.push(`pub static __class_${id}: LazyLock<Value> = LazyLock::new(|| ${emitExpr(env, scope, s.class)});`);
+      lines.push(`pub fn ${id}(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(*__class_${id}).clone(), __args) }`);
     } else if (s.k === "var") {
       for (const d of s.decls) {
         const scope = { locals: new Set<string>() };
@@ -892,7 +912,8 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
       if (s.default.k === "fn") {
         lines.push(`pub fn __default(__args: &[Value]) -> Value { ${ensure}${emitFnBody(env, scope, s.default)} }`);
       } else if (s.default.k === "class") {
-        lines.push(`pub fn __default(__args: &[Value]) -> Value { rt::call_value(&(${emitExpr(env, scope, s.default)}), __args) }`);
+        lines.push(`pub static __class___default: LazyLock<Value> = LazyLock::new(|| ${emitExpr(env, scope, s.default)});`);
+        lines.push(`pub fn __default(__args: &[Value]) -> Value { rt::call_value(&(*__class___default).clone(), __args) }`);
       } else {
         lines.push(`pub static __default: LazyLock<Value> = LazyLock::new(|| ${emitExpr(env, scope, s.default)});`);
       }
@@ -1188,7 +1209,7 @@ function planSplitCrates(emitFiles: string[],
       if (!idsCache.has(crateName)) {
         const c = crates.find((x) => x.name === crateName)!;
         idsCache.set(crateName, new Set(c.files.map((f) =>
-          f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, ""))));
+          f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, ""))));
       }
       return idsCache.get(crateName)!;
     },
@@ -1244,7 +1265,7 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
     node.set(segs[segs.length - 1]!, leaf);
   };
   const globalIds = new Set(emitFiles.map((f) =>
-    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "")));
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "")));
   for (const c of split.crates) {
     const ident = c.name.replace(/-/g, "_");
     if (c.partitioned) {

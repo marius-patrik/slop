@@ -109,10 +109,13 @@
 - [ ] Whole components workspace cargo check clean on desktop
       (55 bins now; final run zero errors before desktop SSH dropped
       mid-check 2027-01-02 — rerun to completion).
-- [ ] Losses remaining 1,050 total (2027-01-02 iter3): host-import
-      142, host-component-semantics 127, convert/class 80,
-      aot/unresolved-name 66, tailwind-unknown 63, dynamic-import
-      91 across stages, aot/host-binding 58, unknown-classes 40.
+- [ ] Losses remaining 720 total (2027-01-02 iter4, VM recount,
+      bundle e747208b): host-import 137 (sharp 61 + named DB/network/
+      browser/native), aot/top-level-destructure 131,
+      host-component-semantics 36 (positioning/focus/roving/drag/
+      toast), zod-chain/refine 34, switch 29+29, dynamic-import 84
+      across stages. Determinism second run + whole bins cargo
+      recheck owed (VM OOM, desktop SSH down).
 
 ## Housekeeping
 

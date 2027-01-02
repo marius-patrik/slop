@@ -20,7 +20,8 @@ pub use motion::{
 pub use resolve::{
     css_color, css_length, grid_tracks, css_px, eval_css_length, resolve_css_vars,
     resolve_light_dark, resolve_style, resolve_tree_counts, resolved_tree,
-    split_top, split_ws_top, CssVal, NodeState, ResolvedStyle, SurfaceEnv,
+    split_top, split_ws_top, compound_apply, compound_tree, CssVal,
+    NodeState, ResolvedStyle, SurfaceEnv,
 };
 
 pub type Attrs = BTreeMap<String, serde_json::Value>;

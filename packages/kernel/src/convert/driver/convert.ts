@@ -262,21 +262,26 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
       });
       wfLosses.push(...normalizeLosses(wf2.losses));
       // make generated crates standalone: point at copied surfaces crate
-      for (const [rel, surfaceRel] of [
-          ["components-rust", "../crates/surfaces/crates/surface-node"],
-          [join("components-rust", "crates", wf2.rtCrate),
-           "../../../crates/surfaces/crates/surface-node"],
-          [join("functions-rust", "__slop", "crates", "slop-rt"),
-           "../../../../crates/surfaces/crates/surface-node"]] as const) {
+      const manifestRels: [string, string][] = [
+        ["components-rust", "../crates/surfaces/crates/surface-node"],
+        [join("functions-rust", "__slop", "crates", "slop-rt"),
+         "../../../../crates/surfaces/crates/surface-node"],
+      ];
+      if (wf2.rtCrate) manifestRels.push(
+        [join("components-rust", "crates", wf2.rtCrate),
+         "../../../crates/surfaces/crates/surface-node"]);
+      for (const [rel, surfaceRel] of manifestRels) {
         const manifest = join(outDir, rel, "Cargo.toml");
+        if (!existsSync(manifest)) continue;
         writeFileSync(manifest, readFileSync(manifest, "utf8")
           .replace(join(slopRoot, "packages", "surfaces", "crates", "surface-node"),
                    surfaceRel));
       }
+      const bins = wf2.bins ?? [];
       wf2Info = { remBase, components: wf2.components.length, losses: wf2.losses.length,
                   wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length,
-                  bins: wf2.bins };
-      log(`  wf2: ${wf2.components.length} components in ${wf2.bins.length} bins, ${wf2.losses.length} losses`);
+                  bins };
+      log(`  wf2: ${wf2.components.length} components in ${bins.length} bins, ${wf2.losses.length} losses`);
     } else {
       wfLosses.push({ tier: "T2", construct: "convert/wf2-no-ir", file: "", line: 0,
         message: "frontend adapter returned no IR; components not emitted to Rust" });

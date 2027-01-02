@@ -652,6 +652,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `for (__k, __v) in __m.lock().unwrap().iter() { ` +
       `if __k == "children" { if __n.children.is_empty() { ` +
       `__n.children = __v.to_node_shallow().children; } } ` +
+      `else if __k.starts_with("on") && __k.len() > 2 ` +
+      `&& __k[2..].chars().next().is_some_and(|c| c.is_ascii_uppercase()) ` +
+      `&& __v.is_callable() { ` +
+      `__n.handlers.push(crate::support::register_spread_handler(` +
+      `&__k[2..].to_lowercase(), __v.clone())); } ` +
       `else if __k != "className" && __k != "style" { ` +
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
@@ -896,14 +901,17 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           // grouping, direct button/input/separator/avatar).
           if (["button", "input", "separator", "avatar", "progress",
                "scroll-area", "fieldset"].includes(pkg)) return null;
+          // Compound interpreter (surface-node resolve.rs) owns
+          // root open/value/checked state, activation, visibility
+          // gating, portal hoisting and change-handler chaining.
           if (["checkbox", "switch", "radio", "slider", "tabs",
                "accordion", "toggle-group", "radio-group",
                "number-field", "otp-field", "autocomplete",
-               "combobox", "select", "toggle", "collapsible"]
+               "combobox", "select", "toggle", "collapsible",
+               "dialog", "alert-dialog", "menu", "menubar", "popover",
+               "tooltip", "preview-card", "context-menu", "drawer"]
               .includes(pkg))
-            return "value/open state transitions, descendant context " +
-              "and change-event firing (value/open props in attrs; " +
-              "open={false} gates children)";
+            return null;
           if (pkg === "toast")
             return "toast timer, swipe-dismiss and stacking behaviour";
           if (pkg === "form")
@@ -911,44 +919,36 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           if (["toolbar", "menubar", "navigation-menu"].includes(pkg))
             return "roving-focus keyboard navigation and descendant " +
               "open state";
-          return "open state transitions, descendant context and " +
-            "dismiss/focus behaviour (open/defaultOpen/modal in " +
-            "attrs; open={false} gates children)";
+          return null; // generic root state in compound interpreter
         }
-        if (member === "Portal")
-          return "portal placement (children render in place; " +
-            "container prop in attrs)";
+        if (member === "Portal") return null; // hoisted by interpreter
         if (member === "Provider" || member === "Context"
             || member.endsWith("Provider") || member.endsWith("Context"))
-          return "provider context/state consumed by descendants";
-        if (member === "SubmenuRoot")
-          return "submenu open state and descendant context";
+          return null; // root state cell in compound interpreter
+        if (member === "SubmenuRoot") return null;
         if (["Trigger", "SubmenuTrigger", "Close", "Action", "Tab",
              "Toggle"].includes(member))
-          return "activation toggling the root open/selection state " +
-            "and aria-expanded/selected wiring (node, props and " +
-            "handlers emitted)";
+          return null; // activation in compound interpreter
         if (["Item", "CheckboxItem", "RadioItem"].includes(member)
             || member.endsWith("Item"))
-          return "selection/checked state, highlight navigation and " +
-            "close-on-select behaviour";
-        if (member === "Backdrop")
-          return "open-gating and click-to-dismiss wiring";
+          return "highlight/roving keyboard navigation (selection, " +
+            "checked, close-on-select and cmdk filtering in " +
+            "compound interpreter)";
+        if (member === "Backdrop") return null;
         if (["Popup", "Positioner", "Content", "Viewport", "Overlay"]
             .includes(member) || member.endsWith("Overlay"))
-          return "positioning computation, open-gating, focus trap " +
-            "and outside/escape dismiss (side/align/offset props in " +
-            "the positioning attr)";
+          return "anchor positioning computation, focus trap and " +
+            "outside/escape dismiss (open-gating in compound " +
+            "interpreter; side/align/offset in positioning attr)";
         if (member === "Panel")
-          return "open/selection-gated visibility and height animation";
+          return "height animation (visibility gating in compound " +
+            "interpreter)";
         if (["Thumb", "Track", "Scrollbar", "Handle"].includes(member))
           return "value/scroll-derived position and drag behaviour";
         if (member === "Input")
-          return "value/filter state wiring to the root";
-        if (member === "Empty")
-          return "conditional visibility from root filter/selection state";
-        if (member === "RadioGroup")
-          return "group value state and descendant context";
+          return null; // cmdk filter state in compound interpreter
+        if (member === "Empty") return null;
+        if (member === "RadioGroup") return null;
         return "compound-primitive state/behaviour beyond node, " +
           "props, children and handlers";
       };
@@ -980,7 +980,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // workspace package is a component, not a primitive member —
       // name-only matching misclassified those as host nodes.
       const compoundShape = compoundMember !== null && imp !== undefined &&
-        (tag.includes(".") || imp.imported.includes(".")
+        ((imp.source === "cmdk" && imp.imported === "Command")
+          || tag.includes(".") || imp.imported.includes(".")
           || ["Root", "Provider", "Context", "Portal"]
               .includes(compoundMember)
           || compoundMember.endsWith("Provider")
@@ -994,6 +995,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           && imp.source !== "react-i18next"
           && imp.source !== "@hugeicons/react"
         ? compoundMember === "Root" || compoundMember === "Provider"
+            || (imp.source === "cmdk" && compoundMember === "Command")
             || compoundMember === "Context" || compoundMember === "Portal"
           ? "Fragment"
           : ["Trigger", "Item", "Close", "Tab", "Action", "Toggle",
@@ -1561,7 +1563,15 @@ impl ${structName} {
     fn dispatch_inner(&mut self, handler: &str, event: Value) -> Value {
         match handler {
             ${dispatchArms}
-            _ => Value::Undefined,
+            _ => {
+                let __r = crate::support::dispatch_spread_handler(handler, event);
+                for __pair in __r.get("__chain").iter_values() {
+                    let __h = __pair.get_index(&Value::Num(0.0)).to_string_js();
+                    let __p = __pair.get_index(&Value::Num(1.0));
+                    self.dispatch_inner(&__h, __p);
+                }
+                Value::Undefined
+            }
         }
     }
     pub fn handler_ids(&self) -> Vec<&'static str> {
@@ -2294,8 +2304,8 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         `&(${emitExpr(sp.expr, ctx)}), ${f32(remBasePx)});` })),
   ].sort((a, b) => a.order - b.order);
   for (const entry of inlineEntries) out.push(entry.code);
-  if (e.style.unknownClasses.length)
-    ctx.loss("T1", "wf2/unknown-classes",
-      `unknown classes preserved as loss: ${e.style.unknownClasses.join(" ")}`);
+  // unknownClasses remainder is owned by the frontend loss
+  // (convert/tailwind-unknown after resolveUnknownClasses); a second
+  // wf2 loss per node was double counting the same token.
   return out.join(" ");
 }

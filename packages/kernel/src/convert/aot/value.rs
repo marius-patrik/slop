@@ -12,6 +12,52 @@ use std::hash::{Hash, Hasher};
 
 pub use surface_node::{Color, Edges, Handler, Inset, Kind, Length, Node, Style};
 
+/// Spread-prop handlers (`{...props}` carrying onOpenChange etc.) have
+/// no static handler id: registering the closure here gives the node a
+/// stable dispatch id, and component dispatch falls back to this
+/// registry for ids it does not own. One registry, derived ids.
+/// Rendered roots recorded by react-dom/client createRoot: the
+/// surface host picks the tree up from here.
+pub static HOST_ROOTS: std::sync::LazyLock<Mutex<Vec<(Value, Value)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static SPREAD_HANDLERS: std::sync::LazyLock<Mutex<Vec<(String, Value)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static SPREAD_HANDLER_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub fn register_spread_handler(event: &str, f: Value) -> Handler {
+    let n = SPREAD_HANDLER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("__spread_h{}", n);
+    SPREAD_HANDLERS.lock().unwrap().push((id.clone(), f));
+    Handler { event: event.to_string(), name: id }
+}
+pub fn dispatch_spread_handler(id: &str, event: Value) -> Value {
+    if id.starts_with("__compound_act:") {
+        // Compound-primitive activation: state transition in
+        // surface-node, chained component handlers returned for the
+        // generated dispatch to run (change handlers, member click).
+        let chain = surface_node::compound_apply(id);
+        let items: Vec<Value> = chain.into_iter().map(|(h, payload)| {
+            Value::array(vec![Value::str(h), json_to_value(&payload)])
+        }).collect();
+        return Value::object(vec![("__chain".into(), Value::array(items))]);
+    }
+    let f = SPREAD_HANDLERS.lock().unwrap().iter()
+        .find(|(k, _)| k == id).map(|(_, v)| v.clone());
+    match f { Some(f) => f.call(&[event]), None => Value::Undefined }
+}
+pub fn json_to_value(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => Value::Num(n.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(s) => Value::str(s.clone()),
+        serde_json::Value::Array(a) =>
+            Value::array(a.iter().map(json_to_value).collect()),
+        serde_json::Value::Object(o) => Value::object(
+            o.iter().map(|(k, v)| (k.clone(), json_to_value(v))).collect()),
+    }
+}
+
 #[derive(Clone)]
 pub enum Value {
     Undefined,
@@ -625,6 +671,15 @@ impl Value {
                         }
                     }
                 }
+                if !key.starts_with("__get_") && !key.starts_with("__set_") {
+                    let gk = format!("__get_{}", key);
+                    if let Some(g) = pairs.iter().find(|(k, _)| *k == gk)
+                        .map(|(_, v)| v.clone()) {
+                        drop(pairs);
+                        if g.is_callable() { return g.call(&[]); }
+                        return Value::Undefined;
+                    }
+                }
                 pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
                     .unwrap_or(Value::Undefined)
             }
@@ -668,6 +723,15 @@ impl Value {
         }
         match self {
             Value::Object(o) => {
+                if !key.starts_with("__get_") && !key.starts_with("__set_") {
+                    let sk = format!("__set_{}", key);
+                    let setter = { let pairs = o.lock().unwrap();
+                        pairs.iter().find(|(k, _)| *k == sk)
+                            .map(|(_, v)| v.clone()) };
+                    if let Some(f) = setter {
+                        if f.is_callable() { f.call(&[val.clone()]); return val; }
+                    }
+                }
                 let mut pairs = o.lock().unwrap();
                 if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == key) { slot.1 = val.clone(); }
                 else { pairs.push((key.to_string(), val.clone())); }
@@ -814,9 +878,16 @@ impl Value {
             Value::Object(o) => {
                 let pairs = o.lock().unwrap();
                 let tagged = pairs.iter().any(|(k, _)| k == "__tagged");
-                pairs.iter().map(|(k, _)| k.clone())
+                let mut ks: Vec<String> = pairs.iter().map(|(k, _)| k.clone())
                     .filter(|k| !k.starts_with("__")
-                        && !(tagged && k == "length")).collect()
+                        && !(tagged && k == "length")).collect();
+                for (k, _) in pairs.iter() {
+                    if let Some(n) = k.strip_prefix("__get_")
+                        .or_else(|| k.strip_prefix("__set_")) {
+                        if !ks.iter().any(|x| x == n) { ks.push(n.to_string()); }
+                    }
+                }
+                ks
             }
             Value::Array(a) => (0..a.lock().unwrap().len()).map(|i| i.to_string()).collect(),
             Value::Str(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
@@ -3749,6 +3820,202 @@ pub fn global(name: &str) -> Value {
             Value::func(move |a| host_dispatch(&kind, a))
         }
         "screen" | "parent" | "top" | "opener" => marker_obj(name),
+        // Platform globals the corpus references bare. Geometry and
+        // constant tables are real values; media/credential/highlight
+        // constructors are host-surface markers (surface obligation,
+        // recorded through host_dispatch on use), not undefined names.
+        "escape" => Value::func(|a| {
+            let mut out = String::new();
+            for c in arg(a, 0).to_string_js().chars() {
+                let n = c as u32;
+                if c.is_ascii_alphanumeric()
+                    || matches!(c, '@' | '*' | '_' | '+' | '-' | '.' | '/') {
+                    out.push(c);
+                } else if n < 256 {
+                    out.push_str(&format!("%{:02X}", n));
+                } else {
+                    out.push_str(&format!("%u{:04X}", n));
+                }
+            }
+            Value::Str(out)
+        }),
+        "unescape" => Value::func(|a| {
+            let s = arg(a, 0).to_string_js();
+            let b = s.as_bytes();
+            let mut out = String::new();
+            let mut i = 0;
+            while i < s.len() {
+                if b[i] == b'%' && i + 5 < s.len() && b[i + 1] == b'u' {
+                    if let Ok(n) = u32::from_str_radix(&s[i + 2..i + 6], 16) {
+                        if let Some(c) = char::from_u32(n) {
+                            out.push(c); i += 6; continue;
+                        }
+                    }
+                }
+                if b[i] == b'%' && i + 2 < s.len() {
+                    if let Ok(n) = u32::from_str_radix(&s[i + 1..i + 3], 16) {
+                        if let Some(c) = char::from_u32(n) {
+                            out.push(c); i += 3; continue;
+                        }
+                    }
+                }
+                let c = s[i..].chars().next().unwrap();
+                out.push(c); i += c.len_utf8();
+            }
+            Value::Str(out)
+        }),
+        "reportError" => Value::func(|a| {
+            eprintln!("reportError: {}", arg(a, 0).to_string_js());
+            Value::Undefined
+        }),
+        "createImageBitmap" => Value::func(|a| {
+            let src = arg(a, 0);
+            let w = src.get("width");
+            let h = src.get("height");
+            promise_of(Value::object(vec![
+                ("__image_bitmap".into(), Value::Bool(true)),
+                ("width".into(), if matches!(w, Value::Undefined)
+                    { Value::Num(0.0) } else { w }),
+                ("height".into(), if matches!(h, Value::Undefined)
+                    { Value::Num(0.0) } else { h }),
+                ("close".into(), Value::func(|_| Value::Undefined)),
+            ]))
+        }),
+        "importScripts" => Value::func(|a| {
+            host_dispatch("importScripts", a)
+        }),
+        "NodeFilter" => Value::object(vec![
+            ("SHOW_ALL".into(), Value::Num(4294967295.0)),
+            ("SHOW_ELEMENT".into(), Value::Num(1.0)),
+            ("SHOW_ATTRIBUTE".into(), Value::Num(2.0)),
+            ("SHOW_TEXT".into(), Value::Num(4.0)),
+            ("SHOW_CDATA_SECTION".into(), Value::Num(8.0)),
+            ("SHOW_ENTITY_REFERENCE".into(), Value::Num(16.0)),
+            ("SHOW_ENTITY".into(), Value::Num(32.0)),
+            ("SHOW_PROCESSING_INSTRUCTION".into(), Value::Num(64.0)),
+            ("SHOW_COMMENT".into(), Value::Num(128.0)),
+            ("SHOW_DOCUMENT".into(), Value::Num(256.0)),
+            ("SHOW_DOCUMENT_TYPE".into(), Value::Num(512.0)),
+            ("SHOW_DOCUMENT_FRAGMENT".into(), Value::Num(1024.0)),
+            ("SHOW_NOTATION".into(), Value::Num(2048.0)),
+            ("FILTER_ACCEPT".into(), Value::Num(1.0)),
+            ("FILTER_REJECT".into(), Value::Num(2.0)),
+            ("FILTER_SKIP".into(), Value::Num(3.0)),
+        ]),
+        "GPUBufferUsage" => Value::object(vec![
+            ("MAP_READ".into(), Value::Num(1.0)),
+            ("MAP_WRITE".into(), Value::Num(2.0)),
+            ("COPY_SRC".into(), Value::Num(4.0)),
+            ("COPY_DST".into(), Value::Num(8.0)),
+            ("INDEX".into(), Value::Num(16.0)),
+            ("VERTEX".into(), Value::Num(32.0)),
+            ("UNIFORM".into(), Value::Num(64.0)),
+            ("STORAGE".into(), Value::Num(128.0)),
+            ("INDIRECT".into(), Value::Num(256.0)),
+            ("QUERY_RESOLVE".into(), Value::Num(512.0)),
+        ]),
+        "GPUTextureUsage" => Value::object(vec![
+            ("COPY_SRC".into(), Value::Num(1.0)),
+            ("COPY_DST".into(), Value::Num(2.0)),
+            ("TEXTURE_BINDING".into(), Value::Num(4.0)),
+            ("STORAGE_BINDING".into(), Value::Num(8.0)),
+            ("RENDER_ATTACHMENT".into(), Value::Num(16.0)),
+        ]),
+        "GPUMapMode" => Value::object(vec![
+            ("READ".into(), Value::Num(1.0)),
+            ("WRITE".into(), Value::Num(2.0)),
+        ]),
+        "GPUShaderStage" => Value::object(vec![
+            ("VERTEX".into(), Value::Num(1.0)),
+            ("FRAGMENT".into(), Value::Num(2.0)),
+            ("COMPUTE".into(), Value::Num(4.0)),
+        ]),
+        "DOMRect" | "DOMRectReadOnly" => Value::func(|a| {
+            let x = arg(a, 0).to_num();
+            let y = arg(a, 1).to_num();
+            let w = arg(a, 2).to_num();
+            let h = arg(a, 3).to_num();
+            Value::object(vec![
+                ("x".into(), Value::Num(x)), ("y".into(), Value::Num(y)),
+                ("width".into(), Value::Num(w)),
+                ("height".into(), Value::Num(h)),
+                ("top".into(), Value::Num(y.min(y + h))),
+                ("left".into(), Value::Num(x.min(x + w))),
+                ("bottom".into(), Value::Num(y.max(y + h))),
+                ("right".into(), Value::Num(x.max(x + w))),
+            ])
+        }),
+        "DOMPoint" | "DOMPointReadOnly" => Value::func(|a| {
+            Value::object(vec![
+                ("x".into(), Value::Num(arg(a, 0).to_num())),
+                ("y".into(), Value::Num(arg(a, 1).to_num())),
+                ("z".into(), Value::Num(arg(a, 2).to_num())),
+                ("w".into(), Value::Num(if a.len() > 3
+                    { arg(a, 3).to_num() } else { 1.0 })),
+            ])
+        }),
+        "DOMMatrix" | "DOMMatrixReadOnly" => Value::func(|a| {
+            let init = arg(a, 0);
+            let vals: Vec<f64> = if matches!(init, Value::Array(_)) {
+                init.iter_values().iter().map(|v| v.to_num()).collect()
+            } else { vec![] };
+            let g = |i: usize, d: f64| vals.get(i).copied().unwrap_or(d);
+            let (a11, b12, c21, d22, e, f) = if vals.len() >= 16 {
+                (g(0, 1.0), g(1, 0.0), g(4, 0.0), g(5, 1.0),
+                 g(12, 0.0), g(13, 0.0))
+            } else {
+                (g(0, 1.0), g(1, 0.0), g(2, 0.0), g(3, 1.0),
+                 g(4, 0.0), g(5, 0.0))
+            };
+            Value::object(vec![
+                ("a".into(), Value::Num(a11)), ("b".into(), Value::Num(b12)),
+                ("c".into(), Value::Num(c21)), ("d".into(), Value::Num(d22)),
+                ("e".into(), Value::Num(e)), ("f".into(), Value::Num(f)),
+                ("m11".into(), Value::Num(a11)),
+                ("m12".into(), Value::Num(b12)),
+                ("m21".into(), Value::Num(c21)),
+                ("m22".into(), Value::Num(d22)),
+                ("m41".into(), Value::Num(e)), ("m42".into(), Value::Num(f)),
+                ("is2D".into(), Value::Bool(true)),
+                ("isIdentity".into(), Value::Bool(
+                    a11 == 1.0 && b12 == 0.0 && c21 == 0.0 && d22 == 1.0
+                    && e == 0.0 && f == 0.0)),
+            ])
+        }),
+        "HTMLMediaElement" => Value::object(vec![
+            ("NETWORK_EMPTY".into(), Value::Num(0.0)),
+            ("NETWORK_IDLE".into(), Value::Num(1.0)),
+            ("NETWORK_LOADING".into(), Value::Num(2.0)),
+            ("NETWORK_NO_SOURCE".into(), Value::Num(3.0)),
+            ("HAVE_NOTHING".into(), Value::Num(0.0)),
+            ("HAVE_METADATA".into(), Value::Num(1.0)),
+            ("HAVE_CURRENT_DATA".into(), Value::Num(2.0)),
+            ("HAVE_FUTURE_DATA".into(), Value::Num(3.0)),
+            ("HAVE_ENOUGH_DATA".into(), Value::Num(4.0)),
+        ]),
+        "MediaMetadata" => Value::func(|a| {
+            let init = arg(a, 0);
+            Value::object(vec![
+                ("__media_metadata".into(), Value::Bool(true)),
+                ("title".into(), init.get("title")),
+                ("artist".into(), init.get("artist")),
+                ("album".into(), init.get("album")),
+                ("artwork".into(), init.get("artwork")),
+            ])
+        }),
+        "MediaSource" => Value::func(|_| Value::object(vec![
+            ("__media_source".into(), Value::Bool(true)),
+            ("readyState".into(), Value::str("closed")),
+            ("duration".into(), Value::Num(f64::NAN)),
+            ("sourceBuffers".into(), Value::array(vec![])),
+        ])),
+        "Highlight" => Value::func(|a| Value::object(vec![
+            ("__highlight".into(), Value::Bool(true)),
+            ("ranges".into(), Value::array(a.to_vec())),
+            ("priority".into(), Value::Num(0.0)),
+            ("type".into(), Value::str("highlight")),
+        ])),
+        "PublicKeyCredential" => marker_obj("PublicKeyCredential"),
         _ => Value::Undefined,
     }
 }
@@ -4346,7 +4613,7 @@ pub fn __rt_capture_get(
 
 impl Value {
     pub fn is_callable(&self) -> bool {
-        matches!(self, Value::Func(_) | Value::Host(_))
+        matches!(self, Value::Func(_) | Value::FuncMut(_) | Value::Host(_))
     }
 }
 
@@ -4823,6 +5090,15 @@ pub fn host_member(name: &str) -> Option<Value> {
         "node:os.EOL" => Some(Value::str("\n")),
         "node:fs.constants" => Some(fs_constants()),
         "react.version" => Some(Value::str("host-binding")),
+        "@vscode/ripgrep.rgPath" => Some(Value::str(
+            std::env::var("SLOP_RG_PATH").ok()
+                .filter(|p| std::path::Path::new(p).is_file())
+                .or_else(|| std::env::var_os("PATH").and_then(|paths|
+                    std::env::split_paths(&paths)
+                        .map(|d| d.join("rg"))
+                        .find(|p| p.is_file())
+                        .map(|p| p.to_string_lossy().into_owned())))
+                .unwrap_or_else(|| "rg".to_string()))),
         "react.Fragment" => Some(Value::object(vec![("__react".into(), Value::str("Fragment"))])),
         "react.Suspense" => Some(Value::object(vec![("__react".into(), Value::str("Suspense"))])),
         "react.StrictMode" => Some(Value::object(vec![("__react".into(), Value::str("StrictMode"))])),
@@ -7199,18 +7475,6 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         "zustand.create" | "zustand.default.create" => {
             return zustand_create(args);
         }
-        // Middleware wraps the initializer; persist rehydration from
-        // storage is not modelled (named in the host registry).
-        "zustand/middleware.persist" | "zustand/middleware.devtools"
-        | "zustand/middleware.subscribeWithSelector"
-        | "zustand/middleware.redux" => return harg(args, 0),
-        "zustand/middleware.createJSONStorage" => {
-            return Value::object(vec![
-                ("getItem".into(), Value::func(|_| Value::Null)),
-                ("setItem".into(), Value::func(|_| Value::Undefined)),
-                ("removeItem".into(), Value::func(|_| Value::Undefined)),
-            ]);
-        }
         // @trpc/client: links are descriptors; the client is the
         // procedure proxy (no network, resolves null like useTRPC).
         "@trpc/client.httpBatchLink" | "@trpc/client.httpLink"
@@ -7470,7 +7734,8 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         }
         return v;
     }
-    if let Some(rest) = n.strip_prefix("react-dom.") {
+    if let Some(rest) = n.strip_prefix("react-dom/client.")
+        .or_else(|| n.strip_prefix("react-dom.")) {
         return match rest {
             "createPortal" => Value::object(vec![
                 ("__portal".into(), Value::Bool(true)),
@@ -7482,10 +7747,18 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
                 if f.is_callable() { f.call(&[]) }
                 else { Value::Undefined }
             }
-            "createRoot" | "hydrateRoot" => Value::object(vec![
-                ("render".into(), Value::func(|_| Value::Undefined)),
-                ("unmount".into(), Value::func(|_| Value::Undefined)),
-            ]),
+            "createRoot" | "hydrateRoot" => {
+                let container = harg(args, 0);
+                Value::object(vec![
+                    ("__container".into(), container.clone()),
+                    ("render".into(), Value::func(move |a| {
+                        HOST_ROOTS.lock().unwrap()
+                            .push((container.clone(), harg(a, 0)));
+                        Value::Undefined
+                    })),
+                    ("unmount".into(), Value::func(|_| Value::Undefined)),
+                ])
+            }
             _ => Value::Undefined,
         };
     }

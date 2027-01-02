@@ -452,6 +452,33 @@ pure helpers. Remaining host-import is dominated by named partial
 remainders: sharp 61 (libvips formats), pg 17 (wire protocol),
 embedded-postgres 6 (native binary); the rest are named
 transport/native/browser remainders, never silent.
+Losses iteration 4 (2027-01-02, VM recount workers=2 over DockFlow
+a67d168d8, read-only verified, bundle sha e747208b): **720 total
+losses** (1,050 -> 720). Root-fixed: convert/class 80 -> 2 (statics,
+accessors, computed keys, static blocks, decorators, private storage
+on one canonical class object per declaration; remainder member
+decorators/#private brand), aot/host-binding 58 -> 0 (yaml/text data
+modules, emitted only when imported), aot/unresolved-name 66 -> 1
+(parameter-default captures, named-fn self cell, fnItems in closures,
+platform globals implemented in value.rs), tailwind-unknown 63 -> 2
+and wf2/unknown-classes 40 -> 0 (loss deferred until cross-module CSS
+resolution; undefined unreferenced tokens are --marker, selector-
+referenced stay named), host-component-semantics 127 -> 36 (generic
+compound-primitive interpreter in surface-node: root state, activation,
+open/value gating, portal hoist, cmdk filter, spread on* handlers;
+remainder positioning/focus/roving/drag/toast), host-import 142 -> 137
+(initTRPC/ripgrep/react-dom-client provided, duplicate registry keys
+removed, zustand middleware unshadowed; sharp 61 + named DB/network/
+browser/native remainders stay named), dynamic-import 91 -> 84 across
+stages (wf1 host namespace resolves, no double count; remainder
+non-literal plugin/playwright loading + named partial host). Top
+remaining: host-import 137, aot/top-level-destructure 131,
+host-component-semantics 36, zod-chain/refine 34, switch 29+29.
+NOT verified: second recount for determinism (VM OOM twice after the
+720 run, desktop SSH down), whole functions/components bins cargo
+clean (one functions bin showed 339 errors from async-this/object
+closure moves and class-object statics; both root-fixed and the aot
+fixture cargo-checks, whole-workspace recheck still owed).
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 

@@ -174,9 +174,17 @@ function classExpr(ctx: Ctx, node: AstNode): Expr {
       ctx.loss("T2", `convert/class-member-${m.type}`, m, `unsupported class member ${m.type}`);
     }
   }
-  if (members.length || node.superClass)
+  // Class semantics are implemented in the AOT emitter + runtime
+  // (constructor, fields, methods, accessors, statics, static blocks,
+  // computed keys, class decorators, super construction). The loss
+  // remains only for the named remainder: member decorators and
+  // #private brand checks (private names are stored, not branded).
+  const remainder: string[] = [];
+  if (members.some((m) => m.decorators.length)) remainder.push("member decorators");
+  if (members.some((m) => m.private)) remainder.push("#private brand checks");
+  if (remainder.length)
     ctx.loss("T1", "convert/class", node,
-      "class lowered as data; runtime must implement class/prototype/private semantics", true);
+      `class remainder not implemented: ${remainder.join(", ")}`, true);
   return { k: "class", name: node.id?.name,
     super: node.superClass ? expr(ctx, node.superClass) : undefined,
     members,
@@ -209,9 +217,9 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
         continue;
       }
       if (!decls) {
+        // Loss deferred to resolveUnknownClasses: cross-module CSS
+        // and marker classes resolve there; emitting here was stale.
         if (!st.unknownClasses.includes(cls)) st.unknownClasses.push(cls);
-        ctx.loss("T1", "convert/tailwind-unknown", node,
-          `class '${cls}' outside resolved Tailwind subset; preserved verbatim`, true);
         continue;
       }
       for (const d of decls)
@@ -237,9 +245,9 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
         continue;
       }
       if (!decls) {
+        // Loss deferred to resolveUnknownClasses: cross-module CSS
+        // and marker classes resolve there; emitting here was stale.
         if (!st.unknownClasses.includes(cls)) st.unknownClasses.push(cls);
-        ctx.loss("T1", "convert/tailwind-unknown", node,
-          `class '${cls}' outside resolved Tailwind subset; preserved verbatim`, true);
         continue;
       }
       for (const d of decls)
@@ -654,7 +662,8 @@ function expr(ctx: Ctx, node: AstNode): Expr {
           ctx.loss("T1", "convert/dynamic-import", node,
             `dynamic import('${spec}') has no provided host namespace; ` +
             `host binding`, true);
-        else if (pkg.tier === "partial")
+        else if (pkg.tier === "partial"
+            && !(pkg.partialSymbols && pkg.partialSymbols.length === 0))
           ctx.loss("T1", "convert/dynamic-import", node,
             `dynamic import('${spec}') resolves to a partial host ` +
             `namespace: ${pkg.remainder}`, true);
@@ -1626,10 +1635,30 @@ export function resolveUnknownClasses(modules: Module[]): number {
       e.variantDecls.push(...entry.variantDecls);
     }
   }
-  let resolved = 0;
-  const walk = (x: unknown): void => {
+  // Classes referenced by a selector anywhere (CSS selector rules,
+  // has-[.x:...] arbitrary variants) have styling outside the class
+  // table: those stay named losses. A token defined nowhere and
+  // referenced by no selector is a no-op marker in the original app
+  // too (like group/peer): preserved as --marker, not a loss.
+  const selectorReferenced = new Set<string>();
+  const scanStrings = (x: unknown): void => {
+    if (typeof x === "string") {
+      for (const m of x.matchAll(/\.([A-Za-z_-][\w-]*)/g))
+        selectorReferenced.add(m[1]!);
+      return;
+    }
     if (!x || typeof x !== "object") return;
-    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (Array.isArray(x)) { x.forEach(scanStrings); return; }
+    for (const v of Object.values(x)) scanStrings(v);
+  };
+  for (const mod of modules) {
+    scanStrings(mod.cssClasses ?? {});
+    scanStrings(mod.body);
+  }
+  let resolved = 0;
+  const walk = (x: unknown, mod: Module): void => {
+    if (!x || typeof x !== "object") return;
+    if (Array.isArray(x)) { x.forEach((v) => walk(v, mod)); return; }
     const o = x as Record<string, unknown>;
     if (o.k === "jsx" && o.style) {
       const st = o.style as NodeStyle;
@@ -1639,7 +1668,22 @@ export function resolveUnknownClasses(modules: Module[]): number {
           const { variants, base } = splitVariants(cls);
           const entry = table[base];
           if (!entry || (!entry.decls.length && !entry.variantDecls.length)) {
-            keep.push(cls);
+            if (selectorReferenced.has(base)) {
+              keep.push(cls);
+              if (!mod.losses.some((l) =>
+                  l.construct === "convert/tailwind-unknown"
+                  && l.message.includes(`'${cls}'`)))
+                mod.losses.push({ tier: "T1",
+                  construct: "convert/tailwind-unknown", file: mod.id,
+                  line: 1,
+                  message: `class '${cls}' is selector-referenced but its definition is outside the conversion corpus (runtime-injected/external CSS); preserved verbatim` });
+            } else {
+              resolved++;
+              const marker = { property: "--marker", value: cls };
+              if (variants.length)
+                st.variantDecls.push({ variant: variants.join(":"), ...marker });
+              else st.decls.push(marker);
+            }
             continue;
           }
           resolved++;
@@ -1654,8 +1698,8 @@ export function resolveUnknownClasses(modules: Module[]): number {
         st.unknownClasses = keep;
       }
     }
-    for (const v of Object.values(o)) walk(v);
+    for (const v of Object.values(o)) walk(v, mod);
   };
-  for (const mod of modules) walk(mod.body);
+  for (const mod of modules) walk(mod.body, mod);
   return resolved;
 }
