@@ -31,6 +31,45 @@
       statusbar stray text, embed badge overlaps heading edge.
       Rune losses 110, TUI 289. Snapshots from desktop DockFlow
       checkout (newer CSS than VM reference checkout).
+      Iteration 5 approach (Patrik 2027-01-02): stop screenshot
+      defect-chasing, geometry-driven convergence. React reference
+      element geometry+computed styles (react-pixel.mjs probe:
+      identity path, box, display/flex/grid/overflow/line-height)
+      vs converted Rune boxes (snap JSON beside rune-shell.png),
+      matched by tree identity, deltas clustered by cause
+      (flex/grid/var/responsive/icon/cva), fix mechanism once per
+      cluster, re-measure numerically each iteration:
+      `node .dev/snapshots/pixel-diff.mjs geometry`.
+      Baseline (iter4 tree): reactBoxes 57, runeBoxes 0 (snap JSON
+      not yet captured), tree 498 nodes / 5 icons / 53 texts,
+      missingTexts 27 (menubar File/Edit/View/Window/Help,
+      omnibar, profile-picker cards). Pixel exact 20.84% is a
+      summary only; delta table is the work list.
+      Iter5 measured (2027-01-02, VM build jobs=1, desktop/Mac
+      SSH down, same VM DockFlow checkout both sides): before
+      pixel exact 21.69% near 82.10% MAE 16.91, matched boxes
+      29/57, dx mean/max 114.3/225.3, dy 156.9/317.2, dw
+      12.9/42.7, dh 7.9/96.5, missingTexts 27, tree 379
+      nodes/12 icons/36 texts. Top cluster: profile cards
+      "[object Object]" x6 — root cause text data imports
+      (.yaml profile manifests) stubbed; fixed once in
+      frontend lower (yaml/toml/md/txt raw-string modules,
+      EMIT_EXTS, shell inScope). After: exact 23.11% near
+      81.51% MAE 17.42 (content present, misplaced), matched
+      44/57, dx 113.2/228.7, dy 63.6/317.2, dw 13.5/65.5,
+      dh 9.8/96.5, missingTexts 12, tree 435/12/52.
+      Clusters ranked: responsive/position 36 (dx ~-122
+      column offset + dy scroll-height), height 7, missing
+      menubar/omnibar texts (File/Edit/View/Window/Help,
+      search, ctrl+k), titlebar version, zed description.
+      Iter5 mechanism fixes landed: dynamic component values
+      materialize (registry Renderer/icon-map/render-prop; wf1 JSX
+      emitted tag name as string), viewport env
+      (innerWidth/matchMedia at 800x500), app-CSS selector rules,
+      custom breakpoints, promise child renders nothing,
+      surface-rune row derivation. After-measurement owed:
+      desktop emit/build/snap same checkout for both, geometry
+      delta table + pixel %.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice

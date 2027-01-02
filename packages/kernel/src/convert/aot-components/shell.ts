@@ -200,7 +200,7 @@ if (import.meta.main) { await (async () => {
     /^plugins\/[^/]+\/functions\//.test(f) ||
     // JSON imports are data wherever they live (package.json
     // version readout rendered as "[function]" when stubbed).
-    f.endsWith(".json");
+    /\.(json|ya?ml|toml|md|txt)$/.test(f);
   const wf1Files = new Set<string>(closure.files);
   const wf1Modules = new Map(closure.modules.map((m) => [m.id, m]));
   const queue = [...closure.files];

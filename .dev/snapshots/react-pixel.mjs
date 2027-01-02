@@ -107,11 +107,25 @@ setTimeout(() => {
     ${shell ? `if (!(r.width > 0 && r.height > 0)) continue;
     if (!text && !slot && !aria) continue;` : ""}
     const cs = getComputedStyle(el);
+    // Tree identity: ancestor slot/tag chain, so geometry diff
+    // matches by identity, not by text alone. Layout computed
+    // styles name the cluster cause (flex/grid/var/responsive).
+    const path = [];
+    for (let a = el; a && a.id !== "root"; a = a.parentElement)
+      path.unshift(a.getAttribute("data-slot")
+        ?? a.tagName.toLowerCase());
     boxes.push({ tag: el.tagName.toLowerCase(), slot, aria, text,
+      path: path.join(">"),
       x: r.x, y: r.y, w: r.width, h: r.height,
       bg: cs.backgroundColor, color: cs.color,
       fontSize: cs.fontSize, fontWeight: cs.fontWeight,
-      radius: cs.borderRadius, opacity: cs.opacity });
+      radius: cs.borderRadius, opacity: cs.opacity,
+      display: cs.display, position: cs.position,
+      flexDirection: cs.flexDirection, flexGrow: cs.flexGrow,
+      flexShrink: cs.flexShrink, flexBasis: cs.flexBasis,
+      gridTemplateColumns: cs.gridTemplateColumns,
+      overflow: cs.overflow, visibility: cs.visibility,
+      lineHeight: cs.lineHeight });
     ${shell ? "if (boxes.length >= 600) break;" : ""}
   }
   document.body.dataset.geometry = JSON.stringify(boxes);

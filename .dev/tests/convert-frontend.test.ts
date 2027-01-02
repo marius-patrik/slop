@@ -148,4 +148,14 @@ describe("convert frontend", () => {
     expect(resolveUtilityClass("not-sr-only")).toContainEqual(
       { property: "clip", value: "auto" });
   });
+
+  test("yaml imports lower as raw-string data modules", () => {
+    const { module } = lowerModule("profiles/profile.yaml",
+      "id: vscode\nlabel: VS Code\n",
+      () => ({ resolved: null, kind: "unresolved" as const }));
+    expect(module.exports).toContainEqual(
+      { local: "__text_default", exported: "default" });
+    expect(JSON.stringify(module.body)).toContain("label: VS Code");
+    expect(module.losses).toEqual([]);
+  });
 });
