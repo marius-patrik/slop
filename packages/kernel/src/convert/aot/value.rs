@@ -1267,7 +1267,15 @@ pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
         },
         Value::Object(_) => match name {
             "hasOwnProperty" => Value::Bool(obj.keys().contains(&arg(args, 0).to_string_js())),
-            "toString" => Value::Str(obj.to_string_js()),
+            "toString" | "valueOf" => {
+                // An own toString/valueOf (Buffer, host objects) wins
+                // over Object.prototype.
+                let m = obj.get(name);
+                if m.is_func() { m.call(args) }
+                else if name == "toString" {
+                    Value::Str(obj.to_string_js())
+                } else { obj.clone() }
+            }
             _ => {
                 let m = obj.get(name);
                 if m.is_func() { m.call(args) } else { Value::Undefined }
@@ -2411,8 +2419,7 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
             Value::array(arg(a, 0).to_string_js().bytes()
                 .map(|b| Value::Num(b as f64)).collect()))),
         ("TextDecoder", "decode") => f(|a| {
-            let bytes: Vec<u8> = arg(a, 0).iter_values().iter()
-                .map(|v| v.to_num() as u8).collect();
+            let bytes = bytes_of(&arg(a, 0));
             Value::Str(String::from_utf8_lossy(&bytes).to_string())
         }),
         ("Bun", "env") => Some(Value::object(vec![])),
@@ -3060,7 +3067,18 @@ pub fn host_value(source: &str, symbol: &str) -> Value {
         | "ScrollTrigger" | "SplitText" | "gsap" | "CSS"
         | "EditorState" | "Plugin" | "PluginKey" | "Decoration"
         | "DecorationSet" | "TextSelection" | "AllSelection"
-        | "NodeSelection" | "Secret" | "URI" | "TOTP" | "HOTP");
+        | "NodeSelection" | "Secret" | "URI" | "TOTP" | "HOTP"
+        // matter-js namespace members (Engine.create, Bodies.*,
+        // Composite.add, Body.setPosition, Events.on, Query.point)
+        | "Engine" | "Bodies" | "Body" | "Composite" | "World"
+        | "Constraint" | "Events" | "Query" | "Sleeping" | "Vector"
+        | "Runner" | "Render" | "Mouse" | "MouseConstraint"
+        | "Vertices" | "Bounds" | "Detector" | "Common"
+        // Constructors / namespace objects from the host batch:
+        // member access and construction both dispatch by name.
+        | "Encoder" | "Decoder" | "AsyncLocalStorage" | "AsyncResource"
+        | "Socket" | "McpServer" | "InMemoryTransport" | "APIError"
+        | "DefaultChatTransport" | "methods");
     if namespace || object_like {
         return Value::Host(full);
     }
@@ -3539,6 +3557,29 @@ pub fn host_member(name: &str) -> Option<Value> {
         "process.cwd" => Some(Value::func(|_| Value::Str(
             std::env::current_dir().map(|p| p.display().to_string())
                 .unwrap_or_default()))),
+        "@agentclientprotocol/sdk.PROTOCOL_VERSION" =>
+            Some(Value::Num(1.0)),
+        _ if n.starts_with("@agentclientprotocol/sdk.methods.") => {
+            let key = n.trim_start_matches(
+                "@agentclientprotocol/sdk.methods.");
+            Some(Value::Str(match key {
+                "session_new" => "session/new",
+                "session_load" => "session/load",
+                "session_prompt" => "session/prompt",
+                "session_cancel" => "session/cancel",
+                "session_update" => "session/update",
+                "session_request_permission" =>
+                    "session/request_permission",
+                "fs_read_text_file" => "fs/read_text_file",
+                "fs_write_text_file" => "fs/write_text_file",
+                "terminal_create" => "terminal/create",
+                "terminal_output" => "terminal/output",
+                "terminal_release" => "terminal/release",
+                "terminal_wait_for_exit" => "terminal/wait_for_exit",
+                "terminal_kill" => "terminal/kill",
+                other => other,
+            }.to_string()))
+        }
         _ => None,
     }
 }
@@ -3581,14 +3622,19 @@ fn buffer_of(bytes: Vec<u8>) -> Value {
 }
 fn bytes_of(v: &Value) -> Vec<u8> {
     match v {
+        Value::Undefined | Value::Null => Vec::new(),
         Value::Str(s) => s.as_bytes().to_vec(),
         Value::Array(a) => a.lock().unwrap().iter()
             .map(|x| x.to_num() as u8).collect(),
         Value::Object(_) => {
-            let b = v.get("__buffer");
-            if let Value::Array(a) = b {
-                a.lock().unwrap().iter().map(|x| x.to_num() as u8).collect()
-            } else { v.to_string_js().into_bytes() }
+            // Buffer (__buffer), typed arrays / ArrayBuffer (__bytes).
+            for key in ["__buffer", "__bytes"] {
+                if let Value::Array(a) = v.get(key) {
+                    return a.lock().unwrap().iter()
+                        .map(|x| x.to_num() as u8).collect();
+                }
+            }
+            v.to_string_js().into_bytes()
         }
         _ => v.to_string_js().into_bytes(),
     }
@@ -6304,8 +6350,29 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
             return embed_package_call(source, rest, args);
         }
     }
+    if let Some(rest) = n.strip_prefix("@trpc/server/adapters/fetch.") {
+        return trpc_fetch_call(rest, args);
+    }
     if let Some(rest) = n.strip_prefix("@trpc/server.") {
         return trpc_call(rest, args);
+    }
+    for source in ["drizzle-kit", "@rsbuild/core",
+        "@rsbuild/plugin-react", "better-auth/api", "better-auth/plugins",
+        "better-auth/adapters/drizzle", "@better-auth/passkey",
+        "better-auth/crypto", "node:dns/promises", "node:dns",
+        "node:dgram", "node:async_hooks", "simple-git", "cbor-x",
+        "@noble/hashes/sha2.js", "@noble/hashes/hkdf.js",
+        "@noble/hashes/blake2.js", "@noble/hashes/argon2.js",
+        "@noble/ciphers/salsa.js", "@noble/ciphers/chacha.js",
+        "@use-gesture/react", "fast-check", "matter-js", "ai",
+        "@agentclientprotocol/sdk", "@modelcontextprotocol/server",
+        "three/examples/jsm/loaders/OBJLoader.js",
+        "three/examples/jsm/loaders/GLTFLoader.js",
+        "three/examples/jsm/controls/OrbitControls.js",
+        "three/examples/jsm/controls/TransformControls.js"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return host_batch_call(source, rest, args);
+        }
     }
     if let Some(icon) = n.strip_prefix("lucide-react.") {
         return icon_value(icon, args);
@@ -6411,6 +6478,2717 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         _ => {}
     }
     Value::Undefined
+}
+
+// ---- host batch: config identity, auth descriptors, dns/dgram,
+// async_hooks, simple-git, cbor-x, @noble hashes/ciphers, gesture,
+// fast-check, matter-js, ai pure helpers, ACP/MCP framing ----
+// Canonical registry: src/convert/host.ts. Every symbol listed there
+// as provided is implemented here; partial remainders stay named.
+
+fn host_batch_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match source {
+        "drizzle-kit" | "@rsbuild/core" => match rest {
+            "defineConfig" => {
+                let c = harg(args, 0);
+                if c.is_callable() {
+                    c.call(&[Value::object(vec![
+                        ("env".into(), Value::str("production")),
+                        ("command".into(), Value::str("build")),
+                    ])])
+                } else { c }
+            }
+            "mergeRsbuildConfig" => {
+                let out = Value::object(vec![]);
+                for a in args {
+                    for k in a.keys() { out.set(&k, a.get(&k)); }
+                }
+                out
+            }
+            _ => Value::Undefined,
+        },
+        "@rsbuild/plugin-react" => Value::object(vec![
+            ("name".into(), Value::str("rsbuild:react")),
+            ("options".into(), harg(args, 0)),
+            ("setup".into(), Value::func(|_| Value::Undefined)),
+        ]),
+        "better-auth/api" => {
+            // APIError(status, {message, code}) / APIError.from(...)
+            let status = hstr(&harg(args, 0));
+            let (code, message) = match status.as_str() {
+                "BAD_REQUEST" => (400, "Bad Request"),
+                "UNAUTHORIZED" => (401, "Unauthorized"),
+                "FORBIDDEN" => (403, "Forbidden"),
+                "NOT_FOUND" => (404, "Not Found"),
+                "CONFLICT" => (409, "Conflict"),
+                "UNPROCESSABLE_ENTITY" => (422, "Unprocessable Entity"),
+                "TOO_MANY_REQUESTS" => (429, "Too Many Requests"),
+                _ => (500, "Internal Server Error"),
+            };
+            let opts = harg(args, 1);
+            let msg = opts.get("message");
+            let message = if matches!(msg, Value::Undefined) {
+                message.to_string()
+            } else { hstr(&msg) };
+            Value::object(vec![
+                ("__error".into(), Value::Bool(true)),
+                ("name".into(), Value::str("APIError")),
+                ("status".into(), Value::Str(status)),
+                ("statusCode".into(), Value::Num(code as f64)),
+                ("message".into(), Value::Str(message.clone())),
+                ("body".into(), Value::object(vec![
+                    ("message".into(), Value::Str(message)),
+                    ("code".into(), opts.get("code")),
+                ])),
+            ])
+        }
+        "better-auth/plugins" | "@better-auth/passkey" => {
+            let id = match rest {
+                "twoFactor" => "two-factor",
+                "passkey" => "passkey",
+                "multiSession" => "multi-session",
+                "magicLink" => "magic-link",
+                "emailOTP" => "email-otp",
+                "phoneNumber" => "phone-number",
+                "genericOAuth" => "generic-oauth",
+                "oneTap" => "one-tap",
+                "customSession" => "custom-session",
+                other => other,
+            };
+            Value::object(vec![
+                ("id".into(), Value::str(id)),
+                ("options".into(), harg(args, 0)),
+                ("endpoints".into(), Value::object(vec![])),
+                ("schema".into(), Value::object(vec![])),
+            ])
+        }
+        "better-auth/adapters/drizzle" => Value::object(vec![
+            ("id".into(), Value::str("drizzle")),
+            ("db".into(), harg(args, 0)),
+            ("config".into(), harg(args, 1)),
+        ]),
+        "better-auth/crypto" => match rest {
+            "hashPassword" => {
+                let salt = random_bytes(16);
+                let key = scrypt(&bytes_of(&harg(args, 0)), &salt,
+                    16384, 16, 1, 64);
+                promise_of(Value::Str(format!("{}:{}",
+                    hex_encode(&salt), hex_encode(&key))))
+            }
+            "verifyPassword" => {
+                let stored = hstr(&harg(args, 0));
+                let ok = stored.split_once(':').map(|(salt, key)| {
+                    let derived = scrypt(&bytes_of(&harg(args, 1)),
+                        &hex_decode(salt), 16384, 16, 1, 64);
+                    hex_encode(&derived) == key
+                }).unwrap_or(false);
+                promise_of(Value::Bool(ok))
+            }
+            _ => Value::Undefined,
+        },
+        "node:dns/promises" | "node:dns" => {
+            dns_call(source.ends_with("promises"), rest, args)
+        }
+        "node:dgram" => dgram_call(rest, args),
+        "node:async_hooks" => async_hooks_call(rest, args),
+        "simple-git" => simple_git_call(rest, args),
+        "cbor-x" => cbor_call(rest, args),
+        "@noble/hashes/sha2.js" => {
+            let data = bytes_of(&harg(args, 0));
+            buffer_of(match rest {
+                "sha512" => sha512(&data).to_vec(),
+                "sha384" => sha512(&data)[..48].to_vec(),
+                "sha224" => sha256(&data)[..28].to_vec(),
+                _ => sha256(&data).to_vec(),
+            })
+        }
+        "@noble/hashes/hkdf.js" => {
+            // hkdf(hash, ikm, salt, info, length)
+            let ikm = bytes_of(&harg(args, 1));
+            let salt = bytes_of(&harg(args, 2));
+            let info = bytes_of(&harg(args, 3));
+            let len = harg(args, 4).to_num().max(0.0) as usize;
+            buffer_of(hkdf_sha256(&ikm, &salt, &info, len))
+        }
+        "@noble/hashes/blake2.js" => {
+            let data = bytes_of(&harg(args, 0));
+            let opts = harg(args, 1);
+            let key = bytes_of(&opts.get("key"));
+            if rest == "blake2s" {
+                buffer_of(blake2(&data, &key, 32, false).to_vec())
+            } else {
+                let dk = opts.get("dkLen").to_num();
+                let out_len = if dk > 0.0 { dk as usize } else { 64 };
+                buffer_of(blake2(&data, &key, out_len, true))
+            }
+        }
+        "@noble/hashes/argon2.js" => {
+            // argon2id(password, salt, {t,m,p,dkLen}) / Async variant
+            let pw = bytes_of(&harg(args, 0));
+            let salt = bytes_of(&harg(args, 1));
+            let opts = harg(args, 2);
+            let t = opts.get("t").to_num();
+            let m = opts.get("m").to_num();
+            let p = opts.get("p").to_num();
+            let dk = opts.get("dkLen").to_num();
+            let kind = if rest.starts_with("argon2id") { 2 }
+                else if rest.starts_with("argon2i") { 1 }
+                else { 0 };
+            let out = argon2(&pw, &salt,
+                if t > 0.0 { t as u32 } else { 3 },
+                if m > 0.0 { m as u32 } else { 4096 },
+                if p > 0.0 { p as u32 } else { 1 },
+                if dk > 0.0 { dk as usize } else { 32 }, kind);
+            if rest.ends_with("Async") {
+                promise_of(buffer_of(out))
+            } else { buffer_of(out) }
+        }
+        "@noble/ciphers/salsa.js" => noble_salsa_call(rest, args),
+        "@noble/ciphers/chacha.js" => noble_chacha_call(rest, args),
+        "@use-gesture/react" => gesture_call(rest, args),
+        "fast-check" => fast_check_call(rest, args),
+        "matter-js" => matter_call(rest, args),
+        "ai" => ai_call(rest, args),
+        "@agentclientprotocol/sdk" => acp_call(rest, args),
+        "@modelcontextprotocol/server" => mcp_call(rest, args),
+        _ if source.starts_with("three/examples/") => {
+            embed_package_call(source, rest, args)
+        }
+        _ => Value::Undefined,
+    }
+}
+
+fn hex_encode(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{:02x}", b)).collect()
+}
+fn hex_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let val = |c: u8| -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => 0,
+        }
+    };
+    b.chunks(2).filter(|c| c.len() == 2)
+        .map(|c| (val(c[0]) << 4) | val(c[1])).collect()
+}
+fn base64url_decode(s: &str) -> Vec<u8> {
+    base64_decode(&s.replace('-', "+").replace('_', "/"))
+}
+fn base64url_encode(data: &[u8]) -> String {
+    base64_encode(data).replace('+', "-").replace('/', "_")
+        .trim_end_matches('=').to_string()
+}
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k = if key.len() > 64 {
+        sha256(key).to_vec()
+    } else { key.to_vec() };
+    k.resize(64, 0);
+    let mut inner: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(data);
+    let ih = sha256(&inner);
+    let mut outer: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&ih);
+    sha256(&outer)
+}
+fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], len: usize)
+    -> Vec<u8> {
+    let salt = if salt.is_empty() { vec![0u8; 32] } else { salt.to_vec() };
+    let prk = hmac_sha256(&salt, ikm);
+    let mut out = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
+    let mut counter = 1u8;
+    while out.len() < len {
+        let mut data = prev.clone();
+        data.extend_from_slice(info);
+        data.push(counter);
+        prev = hmac_sha256(&prk, &data).to_vec();
+        out.extend_from_slice(&prev);
+        counter += 1;
+    }
+    out.truncate(len);
+    out
+}
+fn sha512(data: &[u8]) -> [u8; 64] {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,0x7137449123ef65cd,0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,0x3956c25bf348b538,0x59f111f1b605d019,
+        0x923f82a4af194f9b,0xab1c5ed5da6d8118,0xd807aa98a3030242,
+        0x12835b0145706fbe,0x243185be4ee4b28c,0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,0x80deb1fe3b1696b1,0x9bdc06a725c71235,
+        0xc19bf174cf692694,0xe49b69c19ef14ad2,0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,0x240ca1cc77ac9c65,0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,0x5cb0a9dcbd41fbd4,0x76f988da831153b5,
+        0x983e5152ee66dfab,0xa831c66d2db43210,0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,0xc6e00bf33da88fc2,0xd5a79147930aa725,
+        0x06ca6351e003826f,0x142929670a0e6e70,0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,0x4d2c6dfc5ac42aed,0x53380d139d95b3df,
+        0x650a73548baf63de,0x766a0abb3c77b2a8,0x81c2c92e47edaee6,
+        0x92722c851482353b,0xa2bfe8a14cf10364,0xa81a664bbc423001,
+        0xc24b8b70d0f89791,0xc76c51a30654be30,0xd192e819d6ef5218,
+        0xd69906245565a910,0xf40e35855771202a,0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,0x1e376c085141ab53,0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,0x391c0cb3c5c95a63,0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,0x682e6ff3d6b2b8a3,0x748f82ee5defb2fc,
+        0x78a5636f43172f60,0x84c87814a1f0ab72,0x8cc702081a6439ec,
+        0x90befffa23631e28,0xa4506cebde82bde9,0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,0xca273eceea26619c,0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,0xf57d4f7fee6ed178,0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,0x113f9804bef90dae,0x1b710b35131c471b,
+        0x28db77f523047d84,0x32caab7b40c72493,0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,0x4cc5d4becb3e42b6,0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,0x6c44198c4a475817];
+    let mut h: [u64; 8] = [0x6a09e667f3bcc908,0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,0xa54ff53a5f1d36f1,0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,0x1f83d9abfb41bd6b,0x5be0cd19137e2179];
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u128) * 8;
+    msg.push(0x80);
+    while msg.len() % 128 != 112 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(128) {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes(chunk[i*8..i*8+8].try_into().unwrap());
+        }
+        for i in 16..80 {
+            let s0 = w[i-15].rotate_right(1) ^ w[i-15].rotate_right(8)
+                ^ (w[i-15] >> 7);
+            let s1 = w[i-2].rotate_right(19) ^ w[i-2].rotate_right(61)
+                ^ (w[i-2] >> 6);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18)
+                ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch)
+                .wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34)
+                ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h = [h[0].wrapping_add(a),h[1].wrapping_add(b),h[2].wrapping_add(c),
+            h[3].wrapping_add(d),h[4].wrapping_add(e),h[5].wrapping_add(f),
+            h[6].wrapping_add(g),h[7].wrapping_add(hh)];
+    }
+    let mut out = [0u8; 64];
+    for i in 0..8 { out[i*8..i*8+8].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+
+// BLAKE2b (wide=true) / BLAKE2s, unkeyed or keyed, variable output.
+fn blake2(data: &[u8], key: &[u8], out_len: usize, wide: bool)
+    -> Vec<u8> {
+    const IV64: [u64; 8] = [0x6a09e667f3bcc908,0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,0xa54ff53a5f1d36f1,0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,0x1f83d9abfb41bd6b,0x5be0cd19137e2179];
+    const SIGMA: [[usize; 16]; 12] = [
+        [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],
+        [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3],
+        [11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4],
+        [7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8],
+        [9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13],
+        [2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9],
+        [12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11],
+        [13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10],
+        [6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5],
+        [10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0],
+        [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],
+        [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3]];
+    if wide {
+        let mut h = IV64;
+        h[0] ^= 0x01010000 ^ ((key.len() as u64) << 8) ^ out_len as u64;
+        let mut blocks: Vec<Vec<u8>> = Vec::new();
+        if !key.is_empty() {
+            let mut kb = key.to_vec();
+            kb.resize(128, 0);
+            blocks.push(kb);
+        }
+        if data.is_empty() {
+            if blocks.is_empty() { blocks.push(vec![0u8; 128]); }
+        } else {
+            for c in data.chunks(128) {
+                let mut b = c.to_vec();
+                b.resize(128, 0);
+                blocks.push(b);
+            }
+        }
+        let total = if !key.is_empty() {
+            128 + data.len()
+        } else { data.len() } as u128;
+        let n = blocks.len();
+        for (bi, block) in blocks.iter().enumerate() {
+            let last = bi + 1 == n;
+            let counter = if last { total } else { (bi as u128 + 1) * 128 };
+            let mut m = [0u64; 16];
+            for i in 0..16 {
+                m[i] = u64::from_le_bytes(
+                    block[i*8..i*8+8].try_into().unwrap());
+            }
+            let mut v = [0u64; 16];
+            v[..8].copy_from_slice(&h);
+            v[8..].copy_from_slice(&IV64);
+            v[12] ^= counter as u64;
+            v[13] ^= (counter >> 64) as u64;
+            if last { v[14] = !v[14]; }
+            fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize,
+                 d: usize, x: u64, y: u64) {
+                v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+                v[d] = (v[d] ^ v[a]).rotate_right(32);
+                v[c] = v[c].wrapping_add(v[d]);
+                v[b] = (v[b] ^ v[c]).rotate_right(24);
+                v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+                v[d] = (v[d] ^ v[a]).rotate_right(16);
+                v[c] = v[c].wrapping_add(v[d]);
+                v[b] = (v[b] ^ v[c]).rotate_right(63);
+            }
+            for round in 0..12 {
+                let s = &SIGMA[round];
+                g(&mut v,0,4,8,12,m[s[0]],m[s[1]]);
+                g(&mut v,1,5,9,13,m[s[2]],m[s[3]]);
+                g(&mut v,2,6,10,14,m[s[4]],m[s[5]]);
+                g(&mut v,3,7,11,15,m[s[6]],m[s[7]]);
+                g(&mut v,0,5,10,15,m[s[8]],m[s[9]]);
+                g(&mut v,1,6,11,12,m[s[10]],m[s[11]]);
+                g(&mut v,2,7,8,13,m[s[12]],m[s[13]]);
+                g(&mut v,3,4,9,14,m[s[14]],m[s[15]]);
+            }
+            for i in 0..8 { h[i] ^= v[i] ^ v[i + 8]; }
+        }
+        let mut out = Vec::new();
+        for x in h { out.extend_from_slice(&x.to_le_bytes()); }
+        out.truncate(out_len);
+        out
+    } else {
+        // BLAKE2s via the same structure at 32-bit width.
+        const IV32: [u32; 8] = [0x6A09E667,0xBB67AE85,0x3C6EF372,
+            0xA54FF53A,0x510E527F,0x9B05688C,0x1F83D9AB,0x5BE0CD19];
+        let mut h = IV32;
+        h[0] ^= 0x01010000 ^ ((key.len() as u32) << 8) ^ out_len as u32;
+        let mut blocks: Vec<Vec<u8>> = Vec::new();
+        if !key.is_empty() {
+            let mut kb = key.to_vec();
+            kb.resize(64, 0);
+            blocks.push(kb);
+        }
+        if data.is_empty() {
+            if blocks.is_empty() { blocks.push(vec![0u8; 64]); }
+        } else {
+            for c in data.chunks(64) {
+                let mut b = c.to_vec();
+                b.resize(64, 0);
+                blocks.push(b);
+            }
+        }
+        let total = if !key.is_empty() {
+            64 + data.len()
+        } else { data.len() } as u64;
+        let n = blocks.len();
+        for (bi, block) in blocks.iter().enumerate() {
+            let last = bi + 1 == n;
+            let counter = if last { total } else { (bi as u64 + 1) * 64 };
+            let mut m = [0u32; 16];
+            for i in 0..16 {
+                m[i] = u32::from_le_bytes(
+                    block[i*4..i*4+4].try_into().unwrap());
+            }
+            let mut v = [0u32; 16];
+            v[..8].copy_from_slice(&h);
+            v[8..].copy_from_slice(&IV32);
+            v[12] ^= counter as u32;
+            v[13] ^= (counter >> 32) as u32;
+            if last { v[14] = !v[14]; }
+            fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize,
+                 d: usize, x: u32, y: u32) {
+                v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+                v[d] = (v[d] ^ v[a]).rotate_right(16);
+                v[c] = v[c].wrapping_add(v[d]);
+                v[b] = (v[b] ^ v[c]).rotate_right(12);
+                v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+                v[d] = (v[d] ^ v[a]).rotate_right(8);
+                v[c] = v[c].wrapping_add(v[d]);
+                v[b] = (v[b] ^ v[c]).rotate_right(7);
+            }
+            for round in 0..10 {
+                let s = &SIGMA[round];
+                g(&mut v,0,4,8,12,m[s[0]],m[s[1]]);
+                g(&mut v,1,5,9,13,m[s[2]],m[s[3]]);
+                g(&mut v,2,6,10,14,m[s[4]],m[s[5]]);
+                g(&mut v,3,7,11,15,m[s[6]],m[s[7]]);
+                g(&mut v,0,5,10,15,m[s[8]],m[s[9]]);
+                g(&mut v,1,6,11,12,m[s[10]],m[s[11]]);
+                g(&mut v,2,7,8,13,m[s[12]],m[s[13]]);
+                g(&mut v,3,4,9,14,m[s[14]],m[s[15]]);
+            }
+            for i in 0..8 { h[i] ^= v[i] ^ v[i + 8]; }
+        }
+        let mut out = Vec::new();
+        for x in h { out.extend_from_slice(&x.to_le_bytes()); }
+        out.truncate(out_len);
+        out
+    }
+}
+fn blake2b_long(data: &[u8], out_len: usize) -> Vec<u8> {
+    let mut le = (out_len as u32).to_le_bytes().to_vec();
+    if out_len <= 64 {
+        le.extend_from_slice(data);
+        return blake2(&le, &[], out_len, true);
+    }
+    le.extend_from_slice(data);
+    let mut out = Vec::new();
+    let mut v = blake2(&le, &[], 64, true);
+    out.extend_from_slice(&v[..32]);
+    let mut remaining = out_len - 32;
+    while remaining > 64 {
+        v = blake2(&v, &[], 64, true);
+        out.extend_from_slice(&v[..32]);
+        remaining -= 32;
+    }
+    let last = blake2(&v, &[], remaining, true);
+    out.extend_from_slice(&last);
+    out
+}
+// Argon2 v1.3 (kind 0=d, 1=i, 2=id), single-threaded lanes.
+fn argon2(pw: &[u8], salt: &[u8], t: u32, m_kib: u32, p: u32,
+          out_len: usize, kind: u32) -> Vec<u8> {
+    let lanes = p.max(1) as usize;
+    let segment_length = ((m_kib as usize) / (lanes * 4)).max(2);
+    let memory_blocks = segment_length * lanes * 4;
+    let mut h0_input = Vec::new();
+    for x in [lanes as u32, out_len as u32, m_kib, t, 0x13, kind] {
+        h0_input.extend_from_slice(&x.to_le_bytes());
+    }
+    h0_input.extend_from_slice(&(pw.len() as u32).to_le_bytes());
+    h0_input.extend_from_slice(pw);
+    h0_input.extend_from_slice(&(salt.len() as u32).to_le_bytes());
+    h0_input.extend_from_slice(salt);
+    h0_input.extend_from_slice(&0u32.to_le_bytes()); // secret
+    h0_input.extend_from_slice(&0u32.to_le_bytes()); // ad
+    let h0 = blake2(&h0_input, &[], 64, true);
+    // memory[lane][block] as 128 u64 words
+    let lane_blocks = segment_length * 4;
+    let mut memory: Vec<Vec<[u64; 128]>> =
+        vec![vec![[0u64; 128]; lane_blocks]; lanes];
+    let _ = memory_blocks;
+    for lane in 0..lanes {
+        for i in 0..2usize {
+            let mut input = h0.clone();
+            input.extend_from_slice(&(i as u32).to_le_bytes());
+            input.extend_from_slice(&(lane as u32).to_le_bytes());
+            let block = blake2b_long(&input, 1024);
+            for w in 0..128 {
+                memory[lane][i][w] = u64::from_le_bytes(
+                    block[w*8..w*8+8].try_into().unwrap());
+            }
+        }
+    }
+    fn blamka(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize) {
+        let f = |x: u64, y: u64| {
+            x.wrapping_add(y).wrapping_add(
+                (2u64).wrapping_mul(x as u32 as u64).wrapping_mul(y as u32 as u64))
+        };
+        v[a] = f(v[a], v[b]);
+        v[d] = (v[d] ^ v[a]).rotate_right(32);
+        v[c] = f(v[c], v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(24);
+        v[a] = f(v[a], v[b]);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = f(v[c], v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(63);
+    }
+    fn compress(x: &[u64; 128], y: &[u64; 128], with_xor: bool,
+                old: &[u64; 128]) -> [u64; 128] {
+        let mut r = [0u64; 128];
+        for i in 0..128 { r[i] = x[i] ^ y[i]; }
+        let mut z = r;
+        // Blake2 round on rows then columns of 16-word groups.
+        for row in 0..8 {
+            let mut v = [0u64; 16];
+            v.copy_from_slice(&z[row*16..row*16+16]);
+            blamka(&mut v,0,4,8,12); blamka(&mut v,1,5,9,13);
+            blamka(&mut v,2,6,10,14); blamka(&mut v,3,7,11,15);
+            blamka(&mut v,0,5,10,15); blamka(&mut v,1,6,11,12);
+            blamka(&mut v,2,7,8,13); blamka(&mut v,3,4,9,14);
+            z[row*16..row*16+16].copy_from_slice(&v);
+        }
+        for col in 0..8 {
+            let mut v = [0u64; 16];
+            for i in 0..8 {
+                v[i*2] = z[i*16 + col*2];
+                v[i*2+1] = z[i*16 + col*2 + 1];
+            }
+            blamka(&mut v,0,4,8,12); blamka(&mut v,1,5,9,13);
+            blamka(&mut v,2,6,10,14); blamka(&mut v,3,7,11,15);
+            blamka(&mut v,0,5,10,15); blamka(&mut v,1,6,11,12);
+            blamka(&mut v,2,7,8,13); blamka(&mut v,3,4,9,14);
+            for i in 0..8 {
+                z[i*16 + col*2] = v[i*2];
+                z[i*16 + col*2 + 1] = v[i*2+1];
+            }
+        }
+        let mut out = [0u64; 128];
+        for i in 0..128 {
+            out[i] = z[i] ^ r[i];
+            if with_xor { out[i] ^= old[i]; }
+        }
+        out
+    }
+    for pass in 0..t as usize {
+        for slice in 0..4usize {
+            for lane in 0..lanes {
+                let data_independent = kind == 1
+                    || (kind == 2 && pass == 0 && slice < 2);
+                // Address blocks for data-independent addressing.
+                let mut address_block = [0u64; 128];
+                let mut input_block = [0u64; 128];
+                let mut zero_block = [0u64; 128];
+                input_block[0] = pass as u64;
+                input_block[1] = lane as u64;
+                input_block[2] = slice as u64;
+                input_block[3] = memory_blocks as u64;
+                input_block[4] = t as u64;
+                input_block[5] = kind as u64;
+                let start_index = if pass == 0 && slice == 0 {
+                    if data_independent {
+                        input_block[6] += 1;
+                        let tmp = compress(&zero_block, &input_block,
+                            false, &zero_block);
+                        address_block = compress(&zero_block, &tmp,
+                            false, &zero_block);
+                    }
+                    2
+                } else { 0 };
+                for i in start_index..segment_length {
+                    let cur = slice * segment_length + i;
+                    let prev = if cur == 0 {
+                        lane_blocks - 1
+                    } else { cur - 1 };
+                    let pseudo_rand = if data_independent {
+                        if i % 128 == 0 {
+                            input_block[6] += 1;
+                            let tmp = compress(&zero_block, &input_block,
+                                false, &zero_block);
+                            address_block = compress(&zero_block, &tmp,
+                                false, &zero_block);
+                        }
+                        address_block[i % 128]
+                    } else {
+                        memory[lane][prev][0]
+                    };
+                    let ref_lane = if pass == 0 && slice == 0 {
+                        lane
+                    } else {
+                        ((pseudo_rand >> 32) as usize) % lanes
+                    };
+                    // Reference set size / start position (RFC 9106).
+                    let same_lane = ref_lane == lane;
+                    let ref_area = if pass == 0 {
+                        if slice == 0 {
+                            i.saturating_sub(1)
+                        } else if same_lane {
+                            slice * segment_length + i - 1
+                        } else {
+                            slice * segment_length
+                                + if i == 0 { usize::MAX } else { 0 }
+                        }
+                    } else if same_lane {
+                        lane_blocks - segment_length + i - 1
+                    } else {
+                        lane_blocks - segment_length
+                            + if i == 0 { usize::MAX } else { 0 }
+                    };
+                    let ref_area = if ref_area == usize::MAX {
+                        // -1 mod lane_blocks handled below via wrap
+                        lane_blocks - 1
+                    } else { ref_area };
+                    let rel = (pseudo_rand as u32) as u64;
+                    let rel = (rel * rel) >> 32;
+                    let rel = ref_area as u64 - 1
+                        - ((ref_area as u64 * rel) >> 32);
+                    let start_pos = if pass == 0 {
+                        0
+                    } else if slice == 3 {
+                        0
+                    } else {
+                        (slice + 1) * segment_length
+                    };
+                    let ref_index = (start_pos + rel as usize)
+                        % lane_blocks;
+                    let old = memory[lane][cur];
+                    let with_xor = pass != 0;
+                    let prev_block = memory[lane][prev];
+                    let ref_block = memory[ref_lane][ref_index];
+                    memory[lane][cur] = compress(&prev_block, &ref_block,
+                        with_xor, &old);
+                    let _ = &mut zero_block;
+                }
+            }
+        }
+    }
+    let mut final_block = memory[0][lane_blocks - 1];
+    for lane in 1..lanes {
+        for w in 0..128 {
+            final_block[w] ^= memory[lane][lane_blocks - 1][w];
+        }
+    }
+    let mut bytes = Vec::new();
+    for w in final_block { bytes.extend_from_slice(&w.to_le_bytes()); }
+    blake2b_long(&bytes, out_len)
+}
+// scrypt (RFC 7914) over PBKDF2-HMAC-SHA256 + Salsa20/8 ROMix.
+fn scrypt(pw: &[u8], salt: &[u8], n: usize, r: usize, p: usize,
+          dk_len: usize) -> Vec<u8> {
+    let pbkdf2 = |pw: &[u8], salt: &[u8], len: usize| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 1u32;
+        while out.len() < len {
+            let mut data = salt.to_vec();
+            data.extend_from_slice(&i.to_be_bytes());
+            out.extend_from_slice(&hmac_sha256(pw, &data));
+            i += 1;
+        }
+        out.truncate(len);
+        out
+    };
+    fn salsa208(b: &mut [u8; 64]) {
+        let mut x = [0u32; 16];
+        for i in 0..16 {
+            x[i] = u32::from_le_bytes(b[i*4..i*4+4].try_into().unwrap());
+        }
+        let orig = x;
+        for _ in 0..4 {
+            // column rounds
+            x[4] ^= (x[0].wrapping_add(x[12])).rotate_left(7);
+            x[8] ^= (x[4].wrapping_add(x[0])).rotate_left(9);
+            x[12] ^= (x[8].wrapping_add(x[4])).rotate_left(13);
+            x[0] ^= (x[12].wrapping_add(x[8])).rotate_left(18);
+            x[9] ^= (x[5].wrapping_add(x[1])).rotate_left(7);
+            x[13] ^= (x[9].wrapping_add(x[5])).rotate_left(9);
+            x[1] ^= (x[13].wrapping_add(x[9])).rotate_left(13);
+            x[5] ^= (x[1].wrapping_add(x[13])).rotate_left(18);
+            x[14] ^= (x[10].wrapping_add(x[6])).rotate_left(7);
+            x[2] ^= (x[14].wrapping_add(x[10])).rotate_left(9);
+            x[6] ^= (x[2].wrapping_add(x[14])).rotate_left(13);
+            x[10] ^= (x[6].wrapping_add(x[2])).rotate_left(18);
+            x[3] ^= (x[15].wrapping_add(x[11])).rotate_left(7);
+            x[7] ^= (x[3].wrapping_add(x[15])).rotate_left(9);
+            x[11] ^= (x[7].wrapping_add(x[3])).rotate_left(13);
+            x[15] ^= (x[11].wrapping_add(x[7])).rotate_left(18);
+            // row rounds
+            x[1] ^= (x[0].wrapping_add(x[3])).rotate_left(7);
+            x[2] ^= (x[1].wrapping_add(x[0])).rotate_left(9);
+            x[3] ^= (x[2].wrapping_add(x[1])).rotate_left(13);
+            x[0] ^= (x[3].wrapping_add(x[2])).rotate_left(18);
+            x[6] ^= (x[5].wrapping_add(x[4])).rotate_left(7);
+            x[7] ^= (x[6].wrapping_add(x[5])).rotate_left(9);
+            x[4] ^= (x[7].wrapping_add(x[6])).rotate_left(13);
+            x[5] ^= (x[4].wrapping_add(x[7])).rotate_left(18);
+            x[11] ^= (x[10].wrapping_add(x[9])).rotate_left(7);
+            x[8] ^= (x[11].wrapping_add(x[10])).rotate_left(9);
+            x[9] ^= (x[8].wrapping_add(x[11])).rotate_left(13);
+            x[10] ^= (x[9].wrapping_add(x[8])).rotate_left(18);
+            x[12] ^= (x[15].wrapping_add(x[14])).rotate_left(7);
+            x[13] ^= (x[12].wrapping_add(x[15])).rotate_left(9);
+            x[14] ^= (x[13].wrapping_add(x[12])).rotate_left(13);
+            x[15] ^= (x[14].wrapping_add(x[13])).rotate_left(18);
+        }
+        for i in 0..16 {
+            let v = x[i].wrapping_add(orig[i]);
+            b[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let block_mix = |input: &[u8], r: usize| -> Vec<u8> {
+        let mut x = [0u8; 64];
+        x.copy_from_slice(&input[(2*r-1)*64..2*r*64]);
+        let mut y = vec![0u8; 2*r*64];
+        for i in 0..2*r {
+            for j in 0..64 { x[j] ^= input[i*64+j]; }
+            salsa208(&mut x);
+            y[i*64..(i+1)*64].copy_from_slice(&x);
+        }
+        let mut out = vec![0u8; 2*r*64];
+        for i in 0..r {
+            out[i*64..(i+1)*64]
+                .copy_from_slice(&y[2*i*64..(2*i+1)*64]);
+            out[(r+i)*64..(r+i+1)*64]
+                .copy_from_slice(&y[(2*i+1)*64..(2*i+2)*64]);
+        }
+        out
+    };
+    let mut b = pbkdf2(pw, salt, p * 128 * r);
+    for chunk in 0..p {
+        let mut x = b[chunk*128*r..(chunk+1)*128*r].to_vec();
+        let mut v: Vec<Vec<u8>> = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(x.clone());
+            x = block_mix(&x, r);
+        }
+        for _ in 0..n {
+            let j = (u64::from_le_bytes(
+                x[(2*r-1)*64..(2*r-1)*64+8].try_into().unwrap())
+                % n as u64) as usize;
+            for i in 0..x.len() { x[i] ^= v[j][i]; }
+            x = block_mix(&x, r);
+        }
+        b[chunk*128*r..(chunk+1)*128*r].copy_from_slice(&x);
+    }
+    pbkdf2(pw, &b, dk_len)
+}
+
+// Salsa20/ChaCha20 cores + Poly1305 (noble ciphers surface).
+fn quarter_round(x: &mut [u32; 16], a: usize, b: usize, c: usize,
+                 d: usize, chacha: bool) {
+    if chacha {
+        x[a] = x[a].wrapping_add(x[b]); x[d] = (x[d] ^ x[a]).rotate_left(16);
+        x[c] = x[c].wrapping_add(x[d]); x[b] = (x[b] ^ x[c]).rotate_left(12);
+        x[a] = x[a].wrapping_add(x[b]); x[d] = (x[d] ^ x[a]).rotate_left(8);
+        x[c] = x[c].wrapping_add(x[d]); x[b] = (x[b] ^ x[c]).rotate_left(7);
+    } else {
+        x[b] ^= (x[a].wrapping_add(x[d])).rotate_left(7);
+        x[c] ^= (x[b].wrapping_add(x[a])).rotate_left(9);
+        x[d] ^= (x[c].wrapping_add(x[b])).rotate_left(13);
+        x[a] ^= (x[d].wrapping_add(x[c])).rotate_left(18);
+    }
+}
+fn salsa_chacha_block(key: &[u8], nonce: &[u8], counter: u64,
+                      chacha: bool, rounds: usize) -> [u8; 64] {
+    let constants = b"expand 32-byte k";
+    let mut st = [0u32; 16];
+    let load = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    if chacha {
+        for i in 0..4 { st[i] = load(&constants[i*4..i*4+4]); }
+        for i in 0..8 { st[4+i] = load(&key[i*4..i*4+4]); }
+        st[12] = counter as u32;
+        // 12-byte nonce (IETF) or 8-byte with counter high word.
+        if nonce.len() >= 12 {
+            for i in 0..3 { st[13+i] = load(&nonce[i*4..i*4+4]); }
+        } else {
+            st[13] = (counter >> 32) as u32;
+            st[14] = load(&nonce[0..4]);
+            st[15] = load(&nonce[4..8]);
+        }
+    } else {
+        st[0] = load(&constants[0..4]);
+        for i in 0..4 { st[1+i] = load(&key[i*4..i*4+4]); }
+        st[5] = load(&constants[4..8]);
+        st[6] = load(&nonce[0..4]);
+        st[7] = load(&nonce[4..8]);
+        st[8] = counter as u32;
+        st[9] = (counter >> 32) as u32;
+        st[10] = load(&constants[8..12]);
+        for i in 0..4 { st[11+i] = load(&key[16+i*4..16+i*4+4]); }
+        st[15] = load(&constants[12..16]);
+    }
+    let orig = st;
+    for _ in 0..rounds/2 {
+        if chacha {
+            quarter_round(&mut st,0,4,8,12,true);
+            quarter_round(&mut st,1,5,9,13,true);
+            quarter_round(&mut st,2,6,10,14,true);
+            quarter_round(&mut st,3,7,11,15,true);
+            quarter_round(&mut st,0,5,10,15,true);
+            quarter_round(&mut st,1,6,11,12,true);
+            quarter_round(&mut st,2,7,8,13,true);
+            quarter_round(&mut st,3,4,9,14,true);
+        } else {
+            quarter_round(&mut st,0,4,8,12,false);
+            quarter_round(&mut st,5,9,13,1,false);
+            quarter_round(&mut st,10,14,2,6,false);
+            quarter_round(&mut st,15,3,7,11,false);
+            quarter_round(&mut st,0,1,2,3,false);
+            quarter_round(&mut st,5,6,7,4,false);
+            quarter_round(&mut st,10,11,8,9,false);
+            quarter_round(&mut st,15,12,13,14,false);
+        }
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let v = st[i].wrapping_add(orig[i]);
+        out[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+fn hsalsa20(key: &[u8], nonce16: &[u8]) -> Vec<u8> {
+    let constants = b"expand 32-byte k";
+    let load = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    let mut st = [0u32; 16];
+    st[0] = load(&constants[0..4]);
+    for i in 0..4 { st[1+i] = load(&key[i*4..i*4+4]); }
+    st[5] = load(&constants[4..8]);
+    for i in 0..4 { st[6+i] = load(&nonce16[i*4..i*4+4]); }
+    st[10] = load(&constants[8..12]);
+    for i in 0..4 { st[11+i] = load(&key[16+i*4..16+i*4+4]); }
+    st[15] = load(&constants[12..16]);
+    for _ in 0..10 {
+        quarter_round(&mut st,0,4,8,12,false);
+        quarter_round(&mut st,5,9,13,1,false);
+        quarter_round(&mut st,10,14,2,6,false);
+        quarter_round(&mut st,15,3,7,11,false);
+        quarter_round(&mut st,0,1,2,3,false);
+        quarter_round(&mut st,5,6,7,4,false);
+        quarter_round(&mut st,10,11,8,9,false);
+        quarter_round(&mut st,15,12,13,14,false);
+    }
+    let idx = [0,5,10,15,6,7,8,9];
+    let mut out = Vec::new();
+    for i in idx { out.extend_from_slice(&st[i].to_le_bytes()); }
+    out
+}
+fn hchacha20(key: &[u8], nonce16: &[u8]) -> Vec<u8> {
+    let constants = b"expand 32-byte k";
+    let load = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    let mut st = [0u32; 16];
+    for i in 0..4 { st[i] = load(&constants[i*4..i*4+4]); }
+    for i in 0..8 { st[4+i] = load(&key[i*4..i*4+4]); }
+    for i in 0..4 { st[12+i] = load(&nonce16[i*4..i*4+4]); }
+    for _ in 0..10 {
+        quarter_round(&mut st,0,4,8,12,true);
+        quarter_round(&mut st,1,5,9,13,true);
+        quarter_round(&mut st,2,6,10,14,true);
+        quarter_round(&mut st,3,7,11,15,true);
+        quarter_round(&mut st,0,5,10,15,true);
+        quarter_round(&mut st,1,6,11,12,true);
+        quarter_round(&mut st,2,7,8,13,true);
+        quarter_round(&mut st,3,4,9,14,true);
+    }
+    let idx = [0,1,2,3,12,13,14,15];
+    let mut out = Vec::new();
+    for i in idx { out.extend_from_slice(&st[i].to_le_bytes()); }
+    out
+}
+fn stream_xor(key: &[u8], nonce: &[u8], data: &[u8], chacha: bool,
+              counter0: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter = counter0;
+    for chunk in data.chunks(64) {
+        let ks = salsa_chacha_block(key, nonce, counter, chacha, 20);
+        for (i, b) in chunk.iter().enumerate() { out.push(b ^ ks[i]); }
+        counter += 1;
+    }
+    out
+}
+fn poly1305_mac(key: &[u8], msg: &[u8]) -> [u8; 16] {
+    // 26-bit limb arithmetic mod 2^130-5.
+    let mut r = [0u64; 5];
+    let load26 = |b: &[u8], shift: usize| -> u64 {
+        let mut buf = [0u8; 8];
+        let n = b.len().min(8);
+        buf[..n].copy_from_slice(&b[..n]);
+        (u64::from_le_bytes(buf) >> shift) & 0x3ffffff
+    };
+    let kb = &key[..16];
+    r[0] = load26(&kb[0..], 0);
+    r[1] = load26(&kb[3..], 2);
+    r[2] = load26(&kb[6..], 4);
+    r[3] = load26(&kb[9..], 6);
+    r[4] = load26(&kb[12..], 8);
+    // clamp
+    r[1] &= 0x3ffff03; r[2] &= 0x3ffc0ff; r[3] &= 0x3f03fff;
+    r[4] &= 0x00fffff;
+    let s = [r[1]*5, r[2]*5, r[3]*5, r[4]*5];
+    let mut h = [0u64; 5];
+    for chunk in msg.chunks(16) {
+        let mut block = chunk.to_vec();
+        block.push(1);
+        block.resize(17, 0);
+        h[0] += load26(&block[0..], 0);
+        h[1] += load26(&block[3..], 2);
+        h[2] += load26(&block[6..], 4);
+        h[3] += load26(&block[9..], 6);
+        h[4] += load26(&block[12..], 8);
+        let mut d = [0u128; 5];
+        d[0] = h[0] as u128 * r[0] as u128 + h[1] as u128 * s[3] as u128
+            + h[2] as u128 * s[2] as u128 + h[3] as u128 * s[1] as u128
+            + h[4] as u128 * s[0] as u128;
+        d[1] = h[0] as u128 * r[1] as u128 + h[1] as u128 * r[0] as u128
+            + h[2] as u128 * s[3] as u128 + h[3] as u128 * s[2] as u128
+            + h[4] as u128 * s[1] as u128;
+        d[2] = h[0] as u128 * r[2] as u128 + h[1] as u128 * r[1] as u128
+            + h[2] as u128 * r[0] as u128 + h[3] as u128 * s[3] as u128
+            + h[4] as u128 * s[2] as u128;
+        d[3] = h[0] as u128 * r[3] as u128 + h[1] as u128 * r[2] as u128
+            + h[2] as u128 * r[1] as u128 + h[3] as u128 * r[0] as u128
+            + h[4] as u128 * s[3] as u128;
+        d[4] = h[0] as u128 * r[4] as u128 + h[1] as u128 * r[3] as u128
+            + h[2] as u128 * r[2] as u128 + h[3] as u128 * r[1] as u128
+            + h[4] as u128 * r[0] as u128;
+        let mut c: u128;
+        c = d[0] >> 26; h[0] = (d[0] as u64) & 0x3ffffff;
+        d[1] += c; c = d[1] >> 26; h[1] = (d[1] as u64) & 0x3ffffff;
+        d[2] += c; c = d[2] >> 26; h[2] = (d[2] as u64) & 0x3ffffff;
+        d[3] += c; c = d[3] >> 26; h[3] = (d[3] as u64) & 0x3ffffff;
+        d[4] += c; c = d[4] >> 26; h[4] = (d[4] as u64) & 0x3ffffff;
+        h[0] += (c as u64) * 5;
+        c = (h[0] >> 26) as u128; h[0] &= 0x3ffffff;
+        h[1] += c as u64;
+    }
+    // full carry
+    let mut c: u64;
+    c = h[1] >> 26; h[1] &= 0x3ffffff; h[2] += c;
+    c = h[2] >> 26; h[2] &= 0x3ffffff; h[3] += c;
+    c = h[3] >> 26; h[3] &= 0x3ffffff; h[4] += c;
+    c = h[4] >> 26; h[4] &= 0x3ffffff; h[0] += c * 5;
+    c = h[0] >> 26; h[0] &= 0x3ffffff; h[1] += c;
+    // g = h + 5 - p; select h if h < p else g
+    let mut g = [0u64; 5];
+    g[0] = h[0] + 5; c = g[0] >> 26; g[0] &= 0x3ffffff;
+    g[1] = h[1] + c; c = g[1] >> 26; g[1] &= 0x3ffffff;
+    g[2] = h[2] + c; c = g[2] >> 26; g[2] &= 0x3ffffff;
+    g[3] = h[3] + c; c = g[3] >> 26; g[3] &= 0x3ffffff;
+    g[4] = h[4].wrapping_add(c).wrapping_sub(1 << 26);
+    // mask = 0 if h >= p (g4 not negative), all-ones if h < p
+    let mask = ((g[4] >> 63) as i64).wrapping_neg() as u64;
+    let nmask = !mask;
+    for i in 0..5 { h[i] = (h[i] & mask) | (g[i] & nmask); }
+    // serialize h mod 2^128 + pad
+    let mut out = [0u8; 16];
+    let words = [
+        h[0] | (h[1] << 26),
+        (h[1] >> 6) | (h[2] << 20),
+        (h[2] >> 12) | (h[3] << 14),
+        (h[3] >> 18) | (h[4] << 8),
+    ];
+    let pad = &key[16..32];
+    let mut carry = 0u64;
+    for i in 0..4 {
+        let pw = u32::from_le_bytes(pad[i*4..i*4+4].try_into().unwrap())
+            as u64;
+        let sum = (words[i] & 0xffffffff) + pw + carry;
+        out[i*4..i*4+4].copy_from_slice(&(sum as u32).to_le_bytes());
+        carry = sum >> 32;
+    }
+    out
+}
+fn aead_object(key: Vec<u8>, nonce: Vec<u8>, chacha: bool,
+               x_variant: bool) -> Value {
+    let obj = Value::object(vec![]);
+    let (k1, n1) = (key.clone(), nonce.clone());
+    obj.set("encrypt", Value::func(move |a: &[Value]| {
+        let plain = bytes_of(&harg(a, 0));
+        let aad = bytes_of(&harg(a, 1));
+        buffer_of(aead_encrypt(&k1, &n1, &plain, &aad, chacha, x_variant))
+    }));
+    let (k2, n2) = (key, nonce);
+    obj.set("decrypt", Value::func(move |a: &[Value]| {
+        let cipher = bytes_of(&harg(a, 0));
+        let aad = bytes_of(&harg(a, 1));
+        match aead_decrypt(&k2, &n2, &cipher, &aad, chacha, x_variant) {
+            Some(p) => buffer_of(p),
+            None => panic!("invalid tag"),
+        }
+    }));
+    obj
+}
+fn aead_keys(key: &[u8], nonce: &[u8], chacha: bool, x_variant: bool)
+    -> (Vec<u8>, Vec<u8>) {
+    if x_variant {
+        let sub = if chacha {
+            hchacha20(key, &nonce[..16])
+        } else {
+            hsalsa20(key, &nonce[..16])
+        };
+        let mut n = vec![0u8; if chacha { 12 } else { 8 }];
+        let tail = &nonce[16..];
+        let off = n.len() - tail.len();
+        n[off..].copy_from_slice(tail);
+        (sub, n)
+    } else {
+        (key.to_vec(), nonce.to_vec())
+    }
+}
+fn aead_encrypt(key: &[u8], nonce: &[u8], plain: &[u8], aad: &[u8],
+                chacha: bool, x_variant: bool) -> Vec<u8> {
+    let (key, nonce) = aead_keys(key, nonce, chacha, x_variant);
+    if chacha {
+        // RFC 8439 AEAD: poly key from counter 0, cipher from counter 1.
+        let poly_key = salsa_chacha_block(&key, &nonce, 0, true, 20);
+        let cipher = stream_xor(&key, &nonce, plain, true, 1);
+        let mut mac_data = Vec::new();
+        mac_data.extend_from_slice(aad);
+        while mac_data.len() % 16 != 0 { mac_data.push(0); }
+        mac_data.extend_from_slice(&cipher);
+        while mac_data.len() % 16 != 0 { mac_data.push(0); }
+        mac_data.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+        mac_data.extend_from_slice(&(cipher.len() as u64).to_le_bytes());
+        let tag = poly1305_mac(&poly_key[..32], &mac_data);
+        let mut out = cipher;
+        out.extend_from_slice(&tag);
+        out
+    } else {
+        // XSalsa20-Poly1305 secretbox: poly key = first 32 keystream
+        // bytes, cipher = rest XOR, tag prepended (noble layout:
+        // tag || cipher, matching secretbox).
+        let stream = stream_xor(&key, &nonce,
+            &vec![0u8; 32 + plain.len()], false, 0);
+        let cipher: Vec<u8> = plain.iter().enumerate()
+            .map(|(i, b)| b ^ stream[32 + i]).collect();
+        let tag = poly1305_mac(&stream[..32], &cipher);
+        let mut out = tag.to_vec();
+        out.extend_from_slice(&cipher);
+        out
+    }
+}
+fn aead_decrypt(key: &[u8], nonce: &[u8], cipher_tag: &[u8],
+                aad: &[u8], chacha: bool, x_variant: bool)
+    -> Option<Vec<u8>> {
+    if cipher_tag.len() < 16 { return None; }
+    let (key, nonce) = aead_keys(key, nonce, chacha, x_variant);
+    if chacha {
+        let (cipher, tag) = cipher_tag.split_at(cipher_tag.len() - 16);
+        let poly_key = salsa_chacha_block(&key, &nonce, 0, true, 20);
+        let mut mac_data = Vec::new();
+        mac_data.extend_from_slice(aad);
+        while mac_data.len() % 16 != 0 { mac_data.push(0); }
+        mac_data.extend_from_slice(cipher);
+        while mac_data.len() % 16 != 0 { mac_data.push(0); }
+        mac_data.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+        mac_data.extend_from_slice(&(cipher.len() as u64).to_le_bytes());
+        if poly1305_mac(&poly_key[..32], &mac_data) != tag {
+            return None;
+        }
+        Some(stream_xor(&key, &nonce, cipher, true, 1))
+    } else {
+        let (tag, cipher) = cipher_tag.split_at(16);
+        let stream = stream_xor(&key, &nonce,
+            &vec![0u8; 32 + cipher.len()], false, 0);
+        if poly1305_mac(&stream[..32], cipher) != tag {
+            return None;
+        }
+        Some(cipher.iter().enumerate()
+            .map(|(i, b)| b ^ stream[32 + i]).collect())
+    }
+}
+fn noble_salsa_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "hsalsa" => {
+            // Noble's hsalsa is the word-array core:
+            // hsalsa(sigmaWords, keyWords, inputWords, outWords)
+            // mutating outWords. A 2-arg byte form is also accepted.
+            if args.len() >= 4 {
+                let key = bytes_of(&harg(args, 1));
+                let input = bytes_of(&harg(args, 2));
+                let out = hsalsa20(&key, &input);
+                let target = harg(args, 3);
+                // Write words back into the caller's typed array.
+                let bytes: Vec<Value> = out.iter()
+                    .map(|b| Value::Num(*b as f64)).collect();
+                target.set("__bytes", Value::array(bytes));
+                target.set("length", Value::Num(8.0));
+                Value::Undefined
+            } else {
+                buffer_of(hsalsa20(&bytes_of(&harg(args, 0)),
+                    &bytes_of(&harg(args, 1))))
+            }
+        }
+        "salsa20" | "xsalsa20" => {
+            let key = bytes_of(&harg(args, 0));
+            let nonce = bytes_of(&harg(args, 1));
+            let data = bytes_of(&harg(args, 2));
+            if rest == "xsalsa20" {
+                let sub = hsalsa20(&key, &nonce[..16]);
+                let mut n = vec![0u8; 8];
+                n[..].copy_from_slice(&nonce[16..24]);
+                buffer_of(stream_xor(&sub, &n, &data, false, 0))
+            } else {
+                buffer_of(stream_xor(&key, &nonce, &data, false, 0))
+            }
+        }
+        "xsalsa20poly1305" => aead_object(bytes_of(&harg(args, 0)),
+            bytes_of(&harg(args, 1)), false, true),
+        _ => Value::Undefined,
+    }
+}
+fn noble_chacha_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "hchacha20" => buffer_of(hchacha20(&bytes_of(&harg(args, 0)),
+            &bytes_of(&harg(args, 1)))),
+        "chacha20" | "xchacha20" => {
+            let key = bytes_of(&harg(args, 0));
+            let nonce = bytes_of(&harg(args, 1));
+            let data = bytes_of(&harg(args, 2));
+            if rest == "xchacha20" {
+                let sub = hchacha20(&key, &nonce[..16]);
+                let mut n = vec![0u8; 12];
+                n[4..].copy_from_slice(&nonce[16..24]);
+                buffer_of(stream_xor(&sub, &n, &data, true, 0))
+            } else {
+                buffer_of(stream_xor(&key, &nonce, &data, true, 0))
+            }
+        }
+        "chacha20poly1305" => aead_object(bytes_of(&harg(args, 0)),
+            bytes_of(&harg(args, 1)), true, false),
+        "xchacha20poly1305" => aead_object(bytes_of(&harg(args, 0)),
+            bytes_of(&harg(args, 1)), true, true),
+        _ => Value::Undefined,
+    }
+}
+
+// node:dns over the system resolver.
+fn dns_lookup(host: &str) -> Vec<(String, u32)> {
+    use std::net::ToSocketAddrs;
+    match (host, 0u16).to_socket_addrs() {
+        Ok(addrs) => addrs.map(|a| {
+            let fam = if a.is_ipv4() { 4 } else { 6 };
+            (a.ip().to_string(), fam)
+        }).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+fn dns_call(promises: bool, rest: &str, args: &[Value]) -> Value {
+    let hostname = hstr(&harg(args, 0));
+    let result: Value = match rest {
+        "lookup" => {
+            let opts = harg(args, 1);
+            let all = opts.get("all").truthy()
+                || matches!(opts, Value::Bool(true));
+            let family = opts.get("family").to_num() as u32;
+            let mut addrs = dns_lookup(&hostname);
+            if family == 4 || family == 6 {
+                addrs.retain(|(_, f)| *f == family);
+            }
+            if addrs.is_empty() {
+                // Node rejects/errors with ENOTFOUND.
+                let err = Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("code".into(), Value::str("ENOTFOUND")),
+                    ("hostname".into(), Value::Str(hostname.clone())),
+                    ("message".into(), Value::Str(
+                        format!("getaddrinfo ENOTFOUND {}", hostname))),
+                ]);
+                if promises { return promise_rejected(err); }
+                let cb = args.iter().rev()
+                    .find(|a| a.is_callable()).cloned()
+                    .unwrap_or(Value::Undefined);
+                return cb.call(&[err]);
+            }
+            if all {
+                Value::array(addrs.iter().map(|(a, f)|
+                    Value::object(vec![
+                        ("address".into(), Value::Str(a.clone())),
+                        ("family".into(), Value::Num(*f as f64)),
+                    ])).collect())
+            } else {
+                Value::object(vec![
+                    ("address".into(), Value::Str(addrs[0].0.clone())),
+                    ("family".into(), Value::Num(addrs[0].1 as f64)),
+                ])
+            }
+        }
+        "resolve" | "resolve4" | "resolve6" | "resolveAny" => {
+            let want = match rest {
+                "resolve4" => 4, "resolve6" => 6, _ => 0,
+            };
+            Value::array(dns_lookup(&hostname).iter()
+                .filter(|(_, f)| want == 0 || *f == want)
+                .map(|(a, _)| Value::Str(a.clone())).collect())
+        }
+        "resolveCname" | "resolveNs" | "resolvePtr" => {
+            Value::array(vec![])
+        }
+        "resolveMx" | "resolveSrv" | "resolveTxt" => Value::array(vec![]),
+        "resolveSoa" => Value::object(vec![]),
+        "reverse" => Value::array(vec![Value::Str(hostname.clone())]),
+        "getServers" => Value::array(vec![]),
+        "setServers" => Value::Undefined,
+        "default" | "*" => return host("node:dns/promises"),
+        _ => Value::Undefined,
+    };
+    if promises {
+        // lookup() resolves {address, family} in promises form only
+        // with all:true in Node; the object form is what callers here
+        // destructure. Keep the object.
+        promise_of(result)
+    } else {
+        let cb = args.iter().rev().find(|a| a.is_callable()).cloned()
+            .unwrap_or(Value::Undefined);
+        if cb.is_callable() {
+            if rest == "lookup"
+                && !harg(args, 1).get("all").truthy() {
+                cb.call(&[Value::Null, result.get("address"),
+                    result.get("family")])
+            } else {
+                cb.call(&[Value::Null, result])
+            }
+        } else { result }
+    }
+}
+
+// node:dgram real UDP.
+static DGRAM_SOCKETS: HostStatic<BTreeMap<i64,
+    Arc<std::net::UdpSocket>>> = HostStatic::new();
+static DGRAM_NEXT: HostStatic<i64> = HostStatic::new();
+fn dgram_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "createSocket" | "Socket" | "default" | "*" => {
+            let opts = harg(args, 0);
+            let ty = if matches!(opts, Value::Str(_)) {
+                hstr(&opts)
+            } else { hstr(&opts.get("type")) };
+            let bind_addr = if ty == "udp6" { "[::]:0" } else { "0.0.0.0:0" };
+            let socket = std::net::UdpSocket::bind(bind_addr)
+                .expect("dgram bind");
+            let id = DGRAM_NEXT.with(|t| {
+                let mut t = t.lock().unwrap();
+                *t += 1;
+                *t
+            });
+            DGRAM_SOCKETS.with(|m| m.lock().unwrap()
+                .insert(id, Arc::new(socket)));
+            dgram_object(id)
+        }
+        _ => Value::Undefined,
+    }
+}
+fn dgram_object(id: i64) -> Value {
+    let obj = Value::object(vec![]);
+    let listeners: Arc<Mutex<BTreeMap<String, Vec<Value>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let l = listeners.clone();
+    obj.set("on", Value::func(move |a: &[Value]| {
+        l.lock().unwrap().entry(hstr(&harg(a, 0)))
+            .or_default().push(harg(a, 1));
+        Value::Undefined
+    }));
+    let l = listeners.clone();
+    obj.set("once", Value::func(move |a: &[Value]| {
+        l.lock().unwrap().entry(hstr(&harg(a, 0)))
+            .or_default().push(harg(a, 1));
+        Value::Undefined
+    }));
+    obj.set("bind", Value::func(move |a: &[Value]| {
+        // Rebind to the requested port/address.
+        let port = harg(a, 0).to_num() as u16;
+        let addr = if matches!(harg(a, 1), Value::Str(_)) {
+            format!("{}:{}", hstr(&harg(a, 1)), port)
+        } else { format!("0.0.0.0:{}", port) };
+        if let Ok(s) = std::net::UdpSocket::bind(&addr) {
+            DGRAM_SOCKETS.with(|m| m.lock().unwrap()
+                .insert(id, Arc::new(s)));
+        }
+        let cb = a.iter().rev().find(|x| x.is_callable()).cloned();
+        if let Some(cb) = cb { cb.call(&[]); }
+        Value::Undefined
+    }));
+    obj.set("send", Value::func(move |a: &[Value]| {
+        let data = bytes_of(&harg(a, 0));
+        // send(msg, port, address[, cb]) | send(msg, offset, length,
+        // port, address)
+        let (port, addr) = if a.len() >= 5 {
+            (harg(a, 3).to_num() as u16, hstr(&harg(a, 4)))
+        } else {
+            (harg(a, 1).to_num() as u16, hstr(&harg(a, 2)))
+        };
+        let sock = DGRAM_SOCKETS.with(|m|
+            m.lock().unwrap().get(&id).cloned());
+        if let Some(sock) = sock {
+            let _ = sock.send_to(&data, format!("{}:{}", addr, port));
+        }
+        let cb = a.iter().rev().find(|x| x.is_callable()).cloned();
+        if let Some(cb) = cb { cb.call(&[Value::Null]); }
+        Value::Undefined
+    }));
+    obj.set("address", Value::func(move |_| {
+        let sock = DGRAM_SOCKETS.with(|m|
+            m.lock().unwrap().get(&id).cloned());
+        match sock.and_then(|s| s.local_addr().ok()) {
+            Some(a) => Value::object(vec![
+                ("address".into(), Value::Str(a.ip().to_string())),
+                ("family".into(), Value::str(
+                    if a.is_ipv4() { "IPv4" } else { "IPv6" })),
+                ("port".into(), Value::Num(a.port() as f64)),
+            ]),
+            None => Value::object(vec![]),
+        }
+    }));
+    obj.set("close", Value::func(move |a: &[Value]| {
+        DGRAM_SOCKETS.with(|m| { m.lock().unwrap().remove(&id); });
+        let cb = harg(a, 0);
+        if cb.is_callable() { cb.call(&[]); }
+        Value::Undefined
+    }));
+    // Receiver thread: message events.
+    let l = listeners;
+    std::thread::spawn(move || {
+        loop {
+            let sock = DGRAM_SOCKETS.with(|m|
+                m.lock().unwrap().get(&id).cloned());
+            let Some(sock) = sock else { break };
+            let _ = sock.set_read_timeout(
+                Some(std::time::Duration::from_millis(200)));
+            let mut buf = vec![0u8; 65536];
+            match sock.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    buf.truncate(n);
+                    let cbs = l.lock().unwrap()
+                        .get("message").cloned().unwrap_or_default();
+                    let rinfo = Value::object(vec![
+                        ("address".into(),
+                            Value::Str(from.ip().to_string())),
+                        ("family".into(), Value::str(
+                            if from.is_ipv4() { "IPv4" } else { "IPv6" })),
+                        ("port".into(), Value::Num(from.port() as f64)),
+                        ("size".into(), Value::Num(n as f64)),
+                    ]);
+                    for cb in cbs {
+                        cb.call(&[buffer_of(buf.clone()), rinfo.clone()]);
+                    }
+                }
+                Err(_) => {
+                    if !DGRAM_SOCKETS.with(|m|
+                        m.lock().unwrap().contains_key(&id)) { break; }
+                }
+            }
+        }
+    });
+    obj
+}
+
+// node:async_hooks AsyncLocalStorage (thread-local context stack).
+thread_local! {
+    static ALS_STACK: std::cell::RefCell<Vec<(i64, Value)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+static ALS_NEXT: HostStatic<i64> = HostStatic::new();
+fn async_hooks_call(rest: &str, _args: &[Value]) -> Value {
+    match rest {
+        "AsyncLocalStorage" => {
+            let id = ALS_NEXT.with(|t| {
+                let mut t = t.lock().unwrap();
+                *t += 1;
+                *t
+            });
+            let obj = Value::object(vec![]);
+            obj.set("run", Value::func(move |a: &[Value]| {
+                ALS_STACK.with(|s| s.borrow_mut()
+                    .push((id, harg(a, 0))));
+                let f = harg(a, 1);
+                let rest_args: Vec<Value> =
+                    a.iter().skip(2).cloned().collect();
+                let out = f.call(&rest_args);
+                ALS_STACK.with(|s| { s.borrow_mut().pop(); });
+                out
+            }));
+            obj.set("getStore", Value::func(move |_| {
+                ALS_STACK.with(|s| s.borrow().iter().rev()
+                    .find(|(i, _)| *i == id)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Undefined))
+            }));
+            obj.set("enterWith", Value::func(move |a: &[Value]| {
+                ALS_STACK.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.retain(|(i, _)| *i != id);
+                    s.push((id, harg(a, 0)));
+                });
+                Value::Undefined
+            }));
+            obj.set("disable", Value::func(move |_| {
+                ALS_STACK.with(|s| s.borrow_mut()
+                    .retain(|(i, _)| *i != id));
+                Value::Undefined
+            }));
+            obj.set("exit", Value::func(move |a: &[Value]| {
+                let saved = ALS_STACK.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let old: Vec<_> = s.iter()
+                        .filter(|(i, _)| *i == id).cloned().collect();
+                    s.retain(|(i, _)| *i != id);
+                    old
+                });
+                let f = harg(a, 0);
+                let rest_args: Vec<Value> =
+                    a.iter().skip(1).cloned().collect();
+                let out = f.call(&rest_args);
+                ALS_STACK.with(|s| s.borrow_mut().extend(saved));
+                out
+            }));
+            obj
+        }
+        "executionAsyncId" | "triggerAsyncId" => Value::Num(1.0),
+        "AsyncResource" => Value::object(vec![
+            ("asyncId".into(), Value::func(|_| Value::Num(1.0))),
+            ("runInAsyncScope".into(), Value::func(|a: &[Value]| {
+                let f = harg(a, 0);
+                let rest: Vec<Value> = a.iter().skip(2).cloned().collect();
+                f.call(&rest)
+            })),
+        ]),
+        "default" | "*" => host("node:async_hooks"),
+        _ => Value::Undefined,
+    }
+}
+
+// simple-git over the git CLI.
+fn simple_git_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "simpleGit" | "default" => {
+            let opts = harg(args, 0);
+            let base = if matches!(opts, Value::Str(_)) {
+                hstr(&opts)
+            } else { hstr(&opts.get("baseDir")) };
+            let binary = {
+                let b = hstr(&opts.get("binary"));
+                if b.is_empty() || b == "undefined" {
+                    "git".to_string()
+                } else { b }
+            };
+            simple_git_object(base, binary, Vec::new())
+        }
+        _ => Value::Undefined,
+    }
+}
+fn git_run(base: &str, binary: &str, envs: &[(String, String)],
+           argv: &[String]) -> (bool, String, String) {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(argv);
+    if !base.is_empty() && base != "undefined" {
+        cmd.current_dir(base);
+    }
+    for (k, v) in envs { cmd.env(k, v); }
+    match cmd.output() {
+        Ok(out) => (out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned()),
+        Err(e) => (false, String::new(), e.to_string()),
+    }
+}
+fn simple_git_object(base: String, binary: String,
+                     envs: Vec<(String, String)>) -> Value {
+    let obj = Value::object(vec![]);
+    let run = {
+        let (base, binary, envs) = (base.clone(), binary.clone(),
+            envs.clone());
+        move |argv: Vec<String>| -> Value {
+            let (ok, stdout, stderr) = git_run(&base, &binary, &envs,
+                &argv);
+            if ok {
+                promise_of(Value::Str(stdout))
+            } else {
+                promise_rejected(Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("message".into(), Value::Str(stderr)),
+                ]))
+            }
+        }
+    };
+    let mk = |name: &'static str, run: &dyn Fn(Vec<String>) -> Value|
+        -> Value {
+        let run = {
+            let (base, binary, envs) = (base.clone(), binary.clone(),
+                envs.clone());
+            move |argv: Vec<String>| -> Value {
+                let (ok, stdout, stderr) = git_run(&base, &binary,
+                    &envs, &argv);
+                if ok { promise_of(Value::Str(stdout)) }
+                else { promise_rejected(Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("message".into(), Value::Str(stderr)),
+                ])) }
+            }
+        };
+        let _ = name;
+        Value::func(move |a: &[Value]| {
+            let mut argv: Vec<String> = Vec::new();
+            for arg in a {
+                match arg {
+                    Value::Array(_) => {
+                        for v in arg.iter_values() {
+                            argv.push(hstr(&v));
+                        }
+                    }
+                    Value::Object(_) => {
+                        for k in arg.keys() {
+                            argv.push(k);
+                        }
+                    }
+                    _ => argv.push(hstr(arg)),
+                }
+            }
+            run(argv)
+        })
+    };
+    let _ = run;
+    for (method, git_cmd) in [
+        ("raw", ""), ("status", "status"), ("add", "add"),
+        ("commit", "commit"), ("log", "log"), ("branch", "branch"),
+        ("checkout", "checkout"), ("pull", "pull"), ("push", "push"),
+        ("fetch", "fetch"), ("diff", "diff"), ("revparse", "rev-parse"),
+        ("clone", "clone"), ("init", "init"), ("remote", "remote"),
+        ("stash", "stash"), ("tag", "tag"), ("show", "show"),
+        ("reset", "reset"), ("merge", "merge"), ("rebase", "rebase"),
+        ("clean", "clean"), ("mv", "mv"), ("rm", "rm"),
+    ] {
+        let (base2, binary2, envs2) = (base.clone(), binary.clone(),
+            envs.clone());
+        obj.set(method, Value::func(move |a: &[Value]| {
+            let mut argv: Vec<String> = Vec::new();
+            if !git_cmd.is_empty() { argv.push(git_cmd.to_string()); }
+            if git_cmd == "status" { argv.push("--porcelain".into()); }
+            for arg in a {
+                match arg {
+                    Value::Array(_) => {
+                        for v in arg.iter_values() { argv.push(hstr(&v)); }
+                    }
+                    Value::Object(_) => {
+                        for k in arg.keys() { argv.push(k); }
+                    }
+                    _ => argv.push(hstr(arg)),
+                }
+            }
+            let (ok, stdout, stderr) = git_run(&base2, &binary2, &envs2,
+                &argv);
+            if !ok {
+                return promise_rejected(Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("message".into(), Value::Str(stderr)),
+                ]));
+            }
+            if git_cmd == "status" {
+                let files: Vec<Value> = stdout.lines().map(|l| {
+                    Value::object(vec![
+                        ("path".into(), Value::str(
+                            l.get(3..).unwrap_or("").trim())),
+                        ("index".into(), Value::str(
+                            l.get(0..1).unwrap_or(" "))),
+                        ("working_dir".into(), Value::str(
+                            l.get(1..2).unwrap_or(" "))),
+                    ])
+                }).collect();
+                promise_of(Value::object(vec![
+                    ("files".into(), Value::array(files)),
+                    ("isClean".into(),
+                        Value::func(|_| Value::Bool(false))),
+                ]))
+            } else {
+                promise_of(Value::Str(stdout))
+            }
+        }));
+    }
+    let _ = mk;
+    let (base3, binary3, envs3) = (base.clone(), binary.clone(),
+        envs.clone());
+    obj.set("env", Value::func(move |a: &[Value]| {
+        let mut next = envs3.clone();
+        if a.len() >= 2 {
+            next.push((hstr(&harg(a, 0)), hstr(&harg(a, 1))));
+        } else {
+            let o = harg(a, 0);
+            for k in o.keys() { next.push((k.clone(), hstr(&o.get(&k)))); }
+        }
+        simple_git_object(base3.clone(), binary3.clone(), next)
+    }));
+    obj.set("cwd", Value::func(move |a: &[Value]| {
+        simple_git_object(hstr(&harg(a, 0)), binary.clone(),
+            envs.clone())
+    }));
+    obj
+}
+
+// cbor-x CBOR codec.
+fn cbor_encode(v: &Value, out: &mut Vec<u8>) {
+    fn head(out: &mut Vec<u8>, major: u8, n: u64) {
+        let mt = major << 5;
+        if n < 24 {
+            out.push(mt | n as u8);
+        } else if n <= 0xff {
+            out.push(mt | 24); out.push(n as u8);
+        } else if n <= 0xffff {
+            out.push(mt | 25);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        } else if n <= 0xffffffff {
+            out.push(mt | 26);
+            out.extend_from_slice(&(n as u32).to_be_bytes());
+        } else {
+            out.push(mt | 27);
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+    }
+    match v {
+        Value::Undefined => out.push(0xf7),
+        Value::Null => out.push(0xf6),
+        Value::Bool(b) => out.push(if *b { 0xf5 } else { 0xf4 }),
+        Value::Num(n) => {
+            if n.fract() == 0.0 && n.abs() < 9.0e15 {
+                let i = *n as i64;
+                if i >= 0 { head(out, 0, i as u64); }
+                else { head(out, 1, (-1 - i) as u64); }
+            } else {
+                out.push(0xfb);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        Value::Str(s) => {
+            head(out, 3, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        Value::Array(_) => {
+            let items = v.iter_values();
+            head(out, 4, items.len() as u64);
+            for item in &items { cbor_encode(item, out); }
+        }
+        Value::Object(_) => {
+            let buf = v.get("__buffer");
+            if let Value::Array(_) = buf {
+                let bytes = bytes_of(v);
+                head(out, 2, bytes.len() as u64);
+                out.extend_from_slice(&bytes);
+                return;
+            }
+            let keys = v.keys();
+            head(out, 5, keys.len() as u64);
+            for k in keys {
+                cbor_encode(&Value::Str(k.clone()), out);
+                cbor_encode(&v.get(&k), out);
+            }
+        }
+        _ => out.push(0xf6),
+    }
+}
+fn cbor_decode(data: &[u8], pos: &mut usize) -> Value {
+    if *pos >= data.len() { return Value::Undefined; }
+    let initial = data[*pos];
+    *pos += 1;
+    let major = initial >> 5;
+    let info = initial & 0x1f;
+    let arg: u64 = match info {
+        0..=23 => info as u64,
+        24 => { let v = data[*pos] as u64; *pos += 1; v }
+        25 => {
+            if major == 7 {
+                let bits = u16::from_be_bytes(
+                    data[*pos..*pos+2].try_into().unwrap());
+                *pos += 2;
+                return Value::Num(f16_to_f64(bits));
+            }
+            let v = u16::from_be_bytes(
+                data[*pos..*pos+2].try_into().unwrap()) as u64;
+            *pos += 2; v
+        }
+        26 => {
+            if major == 7 {
+                let bits = u32::from_be_bytes(
+                    data[*pos..*pos+4].try_into().unwrap());
+                *pos += 4;
+                return Value::Num(f32::from_bits(bits) as f64);
+            }
+            let v = u32::from_be_bytes(
+                data[*pos..*pos+4].try_into().unwrap()) as u64;
+            *pos += 4; v
+        }
+        27 => {
+            if major == 7 {
+                let bits = u64::from_be_bytes(
+                    data[*pos..*pos+8].try_into().unwrap());
+                *pos += 8;
+                return Value::Num(f64::from_bits(bits));
+            }
+            let v = u64::from_be_bytes(
+                data[*pos..*pos+8].try_into().unwrap());
+            *pos += 8; v
+        }
+        31 => u64::MAX, // indefinite
+        _ => 0,
+    };
+    match major {
+        0 => Value::Num(arg as f64),
+        1 => Value::Num(-1.0 - arg as f64),
+        2 | 3 => {
+            let mut bytes = Vec::new();
+            if arg == u64::MAX {
+                loop {
+                    if *pos < data.len() && data[*pos] == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    let chunk = cbor_decode(data, pos);
+                    bytes.extend(bytes_of(&chunk));
+                }
+            } else {
+                bytes = data[*pos..*pos + arg as usize].to_vec();
+                *pos += arg as usize;
+            }
+            if major == 2 {
+                buffer_of(bytes)
+            } else {
+                Value::Str(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        }
+        4 => {
+            let mut items = Vec::new();
+            if arg == u64::MAX {
+                loop {
+                    if *pos < data.len() && data[*pos] == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    items.push(cbor_decode(data, pos));
+                }
+            } else {
+                for _ in 0..arg { items.push(cbor_decode(data, pos)); }
+            }
+            Value::array(items)
+        }
+        5 => {
+            let obj = Value::object(vec![]);
+            if arg == u64::MAX {
+                loop {
+                    if *pos < data.len() && data[*pos] == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    let k = cbor_decode(data, pos);
+                    let v = cbor_decode(data, pos);
+                    obj.set(&hstr(&k), v);
+                }
+            } else {
+                for _ in 0..arg {
+                    let k = cbor_decode(data, pos);
+                    let v = cbor_decode(data, pos);
+                    obj.set(&hstr(&k), v);
+                }
+            }
+            obj
+        }
+        6 => cbor_decode(data, pos), // tag: value follows
+        _ => match info {
+            20 => Value::Bool(false),
+            21 => Value::Bool(true),
+            22 => Value::Null,
+            _ => Value::Undefined,
+        },
+    }
+}
+fn f16_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as f64;
+    if exp == 0 {
+        sign * (frac / 1024.0) * 2f64.powi(-14)
+    } else if exp == 31 {
+        if frac == 0.0 { sign * f64::INFINITY } else { f64::NAN }
+    } else {
+        sign * (1.0 + frac / 1024.0) * 2f64.powi(exp - 15)
+    }
+}
+fn cbor_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "encode" => {
+            let mut out = Vec::new();
+            cbor_encode(&harg(args, 0), &mut out);
+            buffer_of(out)
+        }
+        "decode" => {
+            let data = bytes_of(&harg(args, 0));
+            let mut pos = 0;
+            cbor_decode(&data, &mut pos)
+        }
+        "Encoder" | "Decoder" | "default" | "*" => {
+            let obj = Value::object(vec![]);
+            obj.set("encode", Value::func(|a: &[Value]| {
+                let mut out = Vec::new();
+                cbor_encode(&harg(a, 0), &mut out);
+                buffer_of(out)
+            }));
+            obj.set("decode", Value::func(|a: &[Value]| {
+                let data = bytes_of(&harg(a, 0));
+                let mut pos = 0;
+                cbor_decode(&data, &mut pos)
+            }));
+            obj.set("decodeMultiple", Value::func(|a: &[Value]| {
+                let data = bytes_of(&harg(a, 0));
+                let mut pos = 0;
+                let mut items = Vec::new();
+                while pos < data.len() {
+                    items.push(cbor_decode(&data, &mut pos));
+                }
+                Value::array(items)
+            }));
+            obj
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// @use-gesture/react: bind props wiring pointer handlers.
+fn gesture_call(rest: &str, args: &[Value]) -> Value {
+    let handlers = harg(args, 0);
+    let make_bind = move |handlers: Value| -> Value {
+        Value::func(move |_a: &[Value]| {
+            let props = Value::object(vec![]);
+            for (prop, key) in [
+                ("onPointerDown", "onDragStart"),
+                ("onPointerMove", "onDrag"),
+                ("onPointerUp", "onDragEnd"),
+                ("onWheel", "onWheel"),
+                ("onMouseMove", "onMove"),
+                ("onMouseEnter", "onHover"),
+            ] {
+                let h = handlers.get(key);
+                if h.is_callable() {
+                    props.set(prop, Value::func(move |a: &[Value]| {
+                        let event = harg(a, 0);
+                        let state = Value::object(vec![
+                            ("event".into(), event),
+                            ("movement".into(), Value::array(vec![
+                                Value::Num(0.0), Value::Num(0.0)])),
+                            ("offset".into(), Value::array(vec![
+                                Value::Num(0.0), Value::Num(0.0)])),
+                            ("velocity".into(), Value::array(vec![
+                                Value::Num(0.0), Value::Num(0.0)])),
+                            ("down".into(), Value::Bool(true)),
+                            ("first".into(), Value::Bool(false)),
+                            ("last".into(), Value::Bool(false)),
+                            ("active".into(), Value::Bool(true)),
+                        ]);
+                        h.call(&[state])
+                    }));
+                }
+            }
+            props.set("style", Value::object(vec![
+                ("touchAction".into(), Value::str("none")),
+            ]));
+            props
+        })
+    };
+    match rest {
+        "useGesture" | "useDrag" | "useMove" | "useHover"
+        | "useScroll" | "useWheel" | "usePinch" => make_bind(handlers),
+        "createUseGesture" => Value::func(move |a: &[Value]| {
+            gesture_call("useGesture", a)
+        }),
+        _ => Value::Undefined,
+    }
+}
+
+// fast-check arbitraries + property runner (seeded xorshift).
+fn fc_rng(seed: &mut u64) -> u64 {
+    let mut x = if *seed == 0 { 0x9e3779b97f4a7c15 } else { *seed };
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    *seed = x;
+    x
+}
+fn fc_generate(arb: &Value, seed: &mut u64) -> Value {
+    let kind = hstr(&arb.get("__arb"));
+    match kind.as_str() {
+        "integer" | "nat" => {
+            let min = arb.get("min").to_num();
+            let max = arb.get("max").to_num();
+            let (min, max) = if max > min {
+                (min, max)
+            } else if kind == "nat" { (0.0, 100.0) }
+            else { (-100.0, 100.0) };
+            let span = (max - min + 1.0) as u64;
+            Value::Num(min + (fc_rng(seed) % span.max(1)) as f64)
+        }
+        "float" | "double" => {
+            Value::Num((fc_rng(seed) % 100000) as f64 / 1000.0 - 50.0)
+        }
+        "boolean" => Value::Bool(fc_rng(seed) % 2 == 0),
+        "string" => {
+            let len = (fc_rng(seed) % 16) as usize;
+            let s: String = (0..len).map(|_| {
+                (b'a' + (fc_rng(seed) % 26) as u8) as char
+            }).collect();
+            Value::Str(s)
+        }
+        "array" => {
+            let len = (fc_rng(seed) % 8) as usize;
+            let inner = arb.get("inner");
+            Value::array((0..len)
+                .map(|_| fc_generate(&inner, seed)).collect())
+        }
+        "record" => {
+            let shape = arb.get("shape");
+            let obj = Value::object(vec![]);
+            for k in shape.keys() {
+                obj.set(&k, fc_generate(&shape.get(&k), seed));
+            }
+            obj
+        }
+        "oneof" | "option" => {
+            let choices = arb.get("choices").iter_values();
+            if choices.is_empty() || (kind == "option"
+                && fc_rng(seed) % 3 == 0) {
+                return Value::Null;
+            }
+            let idx = (fc_rng(seed) as usize) % choices.len();
+            fc_generate(&choices[idx], seed)
+        }
+        "constant" => arb.get("value"),
+        "tuple" => {
+            let parts = arb.get("choices").iter_values();
+            Value::array(parts.iter()
+                .map(|p| fc_generate(p, seed)).collect())
+        }
+        _ => Value::Undefined,
+    }
+}
+fn fc_arb(kind: &str, args: &[Value]) -> Value {
+    let opts = harg(args, 0);
+    let obj = Value::object(vec![
+        ("__arb".into(), Value::str(kind)),
+    ]);
+    match kind {
+        "integer" | "nat" => {
+            obj.set("min", opts.get("min"));
+            obj.set("max", if matches!(opts, Value::Num(_)) {
+                opts.clone()
+            } else { opts.get("max") });
+        }
+        "array" => { obj.set("inner", harg(args, 0)); }
+        "record" => { obj.set("shape", harg(args, 0)); }
+        "oneof" | "tuple" => {
+            obj.set("choices", Value::array(args.to_vec()));
+        }
+        "option" => {
+            obj.set("choices", Value::array(vec![harg(args, 0)]));
+        }
+        "constant" => { obj.set("value", harg(args, 0)); }
+        _ => {}
+    }
+    // map/filter chain
+    let self_obj = obj.clone();
+    obj.set("map", Value::func(move |a: &[Value]| {
+        let mapped = Value::object(vec![
+            ("__arb".into(), Value::str("mapped")),
+            ("inner".into(), self_obj.clone()),
+            ("fn".into(), harg(a, 0)),
+        ]);
+        mapped
+    }));
+    obj
+}
+fn fast_check_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "integer" | "nat" | "float" | "double" | "boolean"
+        | "string" | "array" | "record" | "oneof" | "option"
+        | "constant" | "tuple" | "string16" | "ascii" | "char"
+        | "uuid" | "date" | "dictionary" | "set" | "uniqueArray" => {
+            let kind = match rest {
+                "string16" | "ascii" | "char" | "uuid" => "string",
+                "dictionary" => "record",
+                "set" | "uniqueArray" => "array",
+                other => other,
+            };
+            fc_arb(kind, args)
+        }
+        "property" => {
+            // property(...arbs, predicate)
+            let (arbs, pred) = args.split_at(args.len().saturating_sub(1));
+            Value::object(vec![
+                ("__property".into(), Value::Bool(true)),
+                ("arbs".into(), Value::array(arbs.to_vec())),
+                ("predicate".into(),
+                    pred.first().cloned().unwrap_or(Value::Undefined)),
+            ])
+        }
+        "assert" => {
+            let prop = harg(args, 0);
+            let opts = harg(args, 1);
+            let runs = {
+                let n = opts.get("numRuns").to_num();
+                if n > 0.0 { n as usize } else { 100 }
+            };
+            let mut seed = {
+                let s = opts.get("seed").to_num();
+                if s != 0.0 { s as u64 } else { 42 }
+            };
+            let arbs = prop.get("arbs").iter_values();
+            let pred = prop.get("predicate");
+            for run in 0..runs {
+                let values: Vec<Value> = arbs.iter()
+                    .map(|a| fc_generate_mapped(a, &mut seed)).collect();
+                let out = pred.call(&values);
+                if !out.truthy() {
+                    panic!("Property failed after {} tests; \
+                        counterexample: {:?}", run + 1, values);
+                }
+            }
+            Value::Undefined
+        }
+        "sample" => {
+            let arb = harg(args, 0);
+            let n = harg(args, 1).to_num();
+            let n = if n > 0.0 { n as usize } else { 10 };
+            let mut seed = 42u64;
+            Value::array((0..n)
+                .map(|_| fc_generate_mapped(&arb, &mut seed)).collect())
+        }
+        "pre" => {
+            if !harg(args, 0).truthy() {
+                panic!("fast-check precondition failed");
+            }
+            Value::Undefined
+        }
+        _ => Value::Undefined,
+    }
+}
+fn fc_generate_mapped(arb: &Value, seed: &mut u64) -> Value {
+    if hstr(&arb.get("__arb")) == "mapped" {
+        let inner = fc_generate_mapped(&arb.get("inner"), seed);
+        arb.get("fn").call(&[inner])
+    } else {
+        fc_generate(arb, seed)
+    }
+}
+
+// matter-js: AABB rigid-body physics embed.
+fn matter_body(x: f64, y: f64, w: f64, h: f64, opts: &Value) -> Value {
+    let body = Value::object(vec![
+        ("position".into(), Value::object(vec![
+            ("x".into(), Value::Num(x)), ("y".into(), Value::Num(y))])),
+        ("velocity".into(), Value::object(vec![
+            ("x".into(), Value::Num(0.0)), ("y".into(), Value::Num(0.0))])),
+        ("angle".into(), Value::Num(0.0)),
+        ("angularVelocity".into(), Value::Num(0.0)),
+        ("width".into(), Value::Num(w)),
+        ("height".into(), Value::Num(h)),
+        ("isStatic".into(), Value::Bool(opts.get("isStatic").truthy())),
+        ("isSleeping".into(), Value::Bool(false)),
+        ("friction".into(), Value::Num({
+            let f = opts.get("friction").to_num();
+            if f.is_nan() { 0.1 } else { f }
+        })),
+        ("restitution".into(), Value::Num({
+            let r = opts.get("restitution").to_num();
+            if r.is_nan() { 0.0 } else { r }
+        })),
+        ("label".into(), opts.get("label")),
+        ("bounds".into(), Value::object(vec![
+            ("min".into(), Value::object(vec![
+                ("x".into(), Value::Num(x - w/2.0)),
+                ("y".into(), Value::Num(y - h/2.0))])),
+            ("max".into(), Value::object(vec![
+                ("x".into(), Value::Num(x + w/2.0)),
+                ("y".into(), Value::Num(y + h/2.0))])),
+        ])),
+    ]);
+    body
+}
+fn matter_sync_bounds(body: &Value) {
+    let p = body.get("position");
+    let (x, y) = (p.get("x").to_num(), p.get("y").to_num());
+    let (w, h) = (body.get("width").to_num(), body.get("height").to_num());
+    body.set("bounds", Value::object(vec![
+        ("min".into(), Value::object(vec![
+            ("x".into(), Value::Num(x - w/2.0)),
+            ("y".into(), Value::Num(y - h/2.0))])),
+        ("max".into(), Value::object(vec![
+            ("x".into(), Value::Num(x + w/2.0)),
+            ("y".into(), Value::Num(y + h/2.0))])),
+    ]));
+}
+fn matter_call(rest: &str, args: &[Value]) -> Value {
+    // Namespace member calls arrive as "default.Engine.create" etc.
+    let rest = rest.strip_prefix("default.").unwrap_or(rest);
+    let rest = rest.strip_prefix("*.").unwrap_or(rest);
+    match rest {
+        "Engine.create" => {
+            let world = Value::object(vec![
+                ("bodies".into(), Value::array(vec![])),
+                ("constraints".into(), Value::array(vec![])),
+                ("gravity".into(), Value::object(vec![
+                    ("x".into(), Value::Num(0.0)),
+                    ("y".into(), Value::Num(1.0)),
+                    ("scale".into(), Value::Num(0.001)),
+                ])),
+            ]);
+            Value::object(vec![
+                ("world".into(), world),
+                ("timing".into(), Value::object(vec![
+                    ("timeScale".into(), Value::Num(1.0))])),
+                ("__events".into(), Value::object(vec![])),
+            ])
+        }
+        "Engine.update" => {
+            let engine = harg(args, 0);
+            let delta = {
+                let d = harg(args, 1).to_num();
+                if d > 0.0 { d } else { 16.666 }
+            };
+            matter_step(&engine, delta);
+            Value::Undefined
+        }
+        "Engine.clear" => Value::Undefined,
+        "Bodies.rectangle" => matter_body(
+            harg(args,0).to_num(), harg(args,1).to_num(),
+            harg(args,2).to_num(), harg(args,3).to_num(),
+            &harg(args,4)),
+        "Bodies.circle" => {
+            let r = harg(args,2).to_num();
+            matter_body(harg(args,0).to_num(), harg(args,1).to_num(),
+                r*2.0, r*2.0, &harg(args,3))
+        }
+        "Body.setPosition" => {
+            let body = harg(args, 0);
+            body.set("position", harg(args, 1));
+            matter_sync_bounds(&body);
+            Value::Undefined
+        }
+        "Body.setVelocity" => {
+            harg(args,0).set("velocity", harg(args,1));
+            Value::Undefined
+        }
+        "Body.setAngularVelocity" => {
+            harg(args,0).set("angularVelocity", harg(args,1));
+            Value::Undefined
+        }
+        "Body.setAngle" => {
+            harg(args,0).set("angle", harg(args,1));
+            Value::Undefined
+        }
+        "Body.setStatic" => {
+            harg(args,0).set("isStatic", harg(args,1));
+            Value::Undefined
+        }
+        "Body.applyForce" => {
+            let body = harg(args, 0);
+            let force = harg(args, 2);
+            let v = body.get("velocity");
+            body.set("velocity", Value::object(vec![
+                ("x".into(), Value::Num(
+                    v.get("x").to_num() + force.get("x").to_num() * 1000.0)),
+                ("y".into(), Value::Num(
+                    v.get("y").to_num() + force.get("y").to_num() * 1000.0)),
+            ]));
+            Value::Undefined
+        }
+        "Composite.add" | "World.add" => {
+            let world = harg(args, 0);
+            let items = match harg(args, 1) {
+                Value::Array(_) => harg(args,1).iter_values(),
+                single => vec![single],
+            };
+            for item in items {
+                let key = if matches!(item.get("__constraint"),
+                    Value::Bool(true)) {
+                    "constraints"
+                } else { "bodies" };
+                let mut list = world.get(key).iter_values();
+                list.push(item);
+                world.set(key, Value::array(list));
+            }
+            world
+        }
+        "Composite.remove" | "World.remove" => {
+            let world = harg(args, 0);
+            let item = harg(args, 1);
+            for key in ["bodies", "constraints"] {
+                let list: Vec<Value> = world.get(key).iter_values()
+                    .into_iter()
+                    .filter(|b| !b.strict_eq(&item)).collect();
+                world.set(key, Value::array(list));
+            }
+            world
+        }
+        "Composite.clear" | "World.clear" => {
+            let world = harg(args, 0);
+            world.set("bodies", Value::array(vec![]));
+            world.set("constraints", Value::array(vec![]));
+            world
+        }
+        "Composite.allBodies" => harg(args,0).get("bodies"),
+        "Constraint.create" => {
+            let opts = harg(args, 0);
+            let c = Value::object(vec![
+                ("__constraint".into(), Value::Bool(true)),
+                ("bodyA".into(), opts.get("bodyA")),
+                ("bodyB".into(), opts.get("bodyB")),
+                ("pointA".into(), opts.get("pointA")),
+                ("pointB".into(), opts.get("pointB")),
+                ("stiffness".into(), opts.get("stiffness")),
+                ("length".into(), opts.get("length")),
+            ]);
+            c
+        }
+        "Events.on" => {
+            let target = harg(args, 0);
+            let events = target.get("__events");
+            let name = hstr(&harg(args, 1));
+            let mut list = events.get(&name).iter_values();
+            list.push(harg(args, 2));
+            events.set(&name, Value::array(list));
+            Value::Undefined
+        }
+        "Events.off" => Value::Undefined,
+        "Query.point" => {
+            let bodies = harg(args, 0).iter_values();
+            let point = harg(args, 1);
+            let (px, py) = (point.get("x").to_num(),
+                point.get("y").to_num());
+            Value::array(bodies.into_iter().filter(|b| {
+                let p = b.get("position");
+                (px - p.get("x").to_num()).abs()
+                    <= b.get("width").to_num() / 2.0
+                && (py - p.get("y").to_num()).abs()
+                    <= b.get("height").to_num() / 2.0
+            }).collect())
+        }
+        "Sleeping.set" => {
+            harg(args,0).set("isSleeping", harg(args,1));
+            Value::Undefined
+        }
+        "Vector.create" => Value::object(vec![
+            ("x".into(), harg(args,0)), ("y".into(), harg(args,1))]),
+        "Vector.magnitude" => {
+            let v = harg(args, 0);
+            Value::Num((v.get("x").to_num().powi(2)
+                + v.get("y").to_num().powi(2)).sqrt())
+        }
+        "default" | "*" | "" => host("matter-js"),
+        _ => Value::Undefined,
+    }
+}
+fn matter_step(engine: &Value, delta_ms: f64) {
+    let world = engine.get("world");
+    let bodies = world.get("bodies").iter_values();
+    let gravity = world.get("gravity");
+    let gy = gravity.get("y").to_num();
+    let gx = gravity.get("x").to_num();
+    let dt = delta_ms / 16.666;
+    // Integrate dynamic bodies.
+    for body in &bodies {
+        if body.get("isStatic").truthy()
+            || body.get("isSleeping").truthy() { continue; }
+        let v = body.get("velocity");
+        let (mut vx, mut vy) = (v.get("x").to_num(), v.get("y").to_num());
+        vx += gx * 0.5 * dt;
+        vy += gy * 0.5 * dt;
+        // air friction
+        vx *= 0.99; vy *= 0.99;
+        let p = body.get("position");
+        let x = p.get("x").to_num() + vx * dt;
+        let y = p.get("y").to_num() + vy * dt;
+        body.set("position", Value::object(vec![
+            ("x".into(), Value::Num(x)), ("y".into(), Value::Num(y))]));
+        body.set("velocity", Value::object(vec![
+            ("x".into(), Value::Num(vx)), ("y".into(), Value::Num(vy))]));
+        let angle = body.get("angle").to_num()
+            + body.get("angularVelocity").to_num() * dt;
+        body.set("angle", Value::Num(angle));
+        matter_sync_bounds(body);
+    }
+    // Constraint springs (drag): pull body toward pointA anchor.
+    for c in world.get("constraints").iter_values() {
+        let body = c.get("bodyB");
+        if matches!(body, Value::Undefined | Value::Null) { continue; }
+        let anchor = c.get("pointA");
+        if matches!(anchor, Value::Undefined | Value::Null) { continue; }
+        let stiffness = {
+            let s = c.get("stiffness").to_num();
+            if s.is_nan() || s <= 0.0 { 0.1 } else { s }
+        };
+        let p = body.get("position");
+        let dx = anchor.get("x").to_num() - p.get("x").to_num();
+        let dy = anchor.get("y").to_num() - p.get("y").to_num();
+        let v = body.get("velocity");
+        body.set("velocity", Value::object(vec![
+            ("x".into(), Value::Num(
+                v.get("x").to_num() + dx * stiffness * 0.1)),
+            ("y".into(), Value::Num(
+                v.get("y").to_num() + dy * stiffness * 0.1)),
+        ]));
+    }
+    // AABB collision resolution + collisionStart events.
+    let mut pairs: Vec<Value> = Vec::new();
+    for i in 0..bodies.len() {
+        for j in (i+1)..bodies.len() {
+            let (a, b) = (&bodies[i], &bodies[j]);
+            if a.get("isStatic").truthy() && b.get("isStatic").truthy() {
+                continue;
+            }
+            let pa = a.get("position");
+            let pb = b.get("position");
+            let dx = pb.get("x").to_num() - pa.get("x").to_num();
+            let dy = pb.get("y").to_num() - pa.get("y").to_num();
+            let overlap_x = (a.get("width").to_num()
+                + b.get("width").to_num()) / 2.0 - dx.abs();
+            let overlap_y = (a.get("height").to_num()
+                + b.get("height").to_num()) / 2.0 - dy.abs();
+            if overlap_x <= 0.0 || overlap_y <= 0.0 { continue; }
+            pairs.push(Value::object(vec![
+                ("bodyA".into(), a.clone()),
+                ("bodyB".into(), b.clone()),
+            ]));
+            // Resolve along the smaller overlap axis.
+            let (axis_x, overlap, sign) = if overlap_x < overlap_y {
+                (true, overlap_x, if dx >= 0.0 { 1.0 } else { -1.0 })
+            } else {
+                (false, overlap_y, if dy >= 0.0 { 1.0 } else { -1.0 })
+            };
+            let a_static = a.get("isStatic").truthy();
+            let b_static = b.get("isStatic").truthy();
+            let (a_share, b_share) = match (a_static, b_static) {
+                (true, false) => (0.0, 1.0),
+                (false, true) => (1.0, 0.0),
+                _ => (0.5, 0.5),
+            };
+            for (body, share, dir) in [(a, a_share, -sign),
+                                       (b, b_share, sign)] {
+                if share == 0.0 { continue; }
+                let p = body.get("position");
+                let (mut x, mut y) = (p.get("x").to_num(),
+                    p.get("y").to_num());
+                if axis_x { x += dir * overlap * share; }
+                else { y += dir * overlap * share; }
+                body.set("position", Value::object(vec![
+                    ("x".into(), Value::Num(x)),
+                    ("y".into(), Value::Num(y))]));
+                // Kill velocity into the surface, apply friction.
+                let v = body.get("velocity");
+                let (mut vx, mut vy) = (v.get("x").to_num(),
+                    v.get("y").to_num());
+                let restitution = body.get("restitution").to_num();
+                if axis_x {
+                    if (dir < 0.0 && vx > 0.0) || (dir > 0.0 && vx < 0.0) {
+                        vx = -vx * restitution;
+                    }
+                    vy *= 1.0 - body.get("friction").to_num() * 0.1;
+                } else {
+                    if (dir < 0.0 && vy > 0.0) || (dir > 0.0 && vy < 0.0) {
+                        vy = -vy * restitution;
+                    }
+                    vx *= 1.0 - body.get("friction").to_num() * 0.1;
+                }
+                body.set("velocity", Value::object(vec![
+                    ("x".into(), Value::Num(vx)),
+                    ("y".into(), Value::Num(vy))]));
+                matter_sync_bounds(body);
+            }
+        }
+    }
+    if !pairs.is_empty() {
+        let events = engine.get("__events");
+        for cb in events.get("collisionStart").iter_values() {
+            cb.call(&[Value::object(vec![
+                ("pairs".into(), Value::array(pairs.clone())),
+            ])]);
+        }
+    }
+}
+
+// ai pure helpers (provider transport stays a named partial).
+fn ai_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "tool" | "dynamicTool" => {
+            let def = harg(args, 0);
+            Value::object(vec![
+                ("description".into(), def.get("description")),
+                ("inputSchema".into(), def.get("inputSchema")),
+                ("parameters".into(), def.get("parameters")),
+                ("execute".into(), def.get("execute")),
+            ])
+        }
+        "stepCountIs" => {
+            let n = harg(args, 0).to_num();
+            Value::func(move |a: &[Value]| {
+                let steps = harg(a, 0).get("steps").iter_values();
+                Value::Bool(steps.len() as f64 >= n)
+            })
+        }
+        "hasToolCall" => {
+            let name = hstr(&harg(args, 0));
+            Value::func(move |a: &[Value]| {
+                let steps = harg(a, 0).get("steps").iter_values();
+                Value::Bool(steps.iter().any(|s|
+                    s.get("toolCalls").iter_values().iter().any(|c|
+                        hstr(&c.get("toolName")) == name)))
+            })
+        }
+        "convertToModelMessages" => {
+            let messages = harg(args, 0).iter_values();
+            Value::array(messages.iter().map(|m| {
+                let role = hstr(&m.get("role"));
+                let parts = m.get("parts").iter_values();
+                if parts.is_empty() {
+                    return Value::object(vec![
+                        ("role".into(), Value::Str(role)),
+                        ("content".into(), m.get("content")),
+                    ]);
+                }
+                let content: Vec<Value> = parts.iter().filter_map(|p| {
+                    match hstr(&p.get("type")).as_str() {
+                        "text" => Some(Value::object(vec![
+                            ("type".into(), Value::str("text")),
+                            ("text".into(), p.get("text")),
+                        ])),
+                        "file" => Some(Value::object(vec![
+                            ("type".into(), Value::str("file")),
+                            ("data".into(), p.get("url")),
+                            ("mediaType".into(), p.get("mediaType")),
+                        ])),
+                        _ => None,
+                    }
+                }).collect();
+                Value::object(vec![
+                    ("role".into(), Value::Str(role)),
+                    ("content".into(), Value::array(content)),
+                ])
+            }).collect())
+        }
+        "jsonSchema" | "zodSchema" => harg(args, 0),
+        "smoothStream" => Value::func(|a: &[Value]| harg(a, 0)),
+        "createUIMessageStream" => {
+            let opts = harg(args, 0);
+            let execute = opts.get("execute");
+            if execute.is_callable() {
+                let writer = Value::object(vec![
+                    ("write".into(), Value::func(|_| Value::Undefined)),
+                    ("merge".into(), Value::func(|_| Value::Undefined)),
+                ]);
+                execute.call(&[Value::object(vec![
+                    ("writer".into(), writer)])]);
+            }
+            Value::object(vec![("__stream".into(), Value::Bool(true))])
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ACP protocol constants + NDJSON framing (live transport named).
+fn acp_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "methods" => {
+            let obj = Value::object(vec![]);
+            for (k, v) in [
+                ("initialize", "initialize"),
+                ("authenticate", "authenticate"),
+                ("session_new", "session/new"),
+                ("session_load", "session/load"),
+                ("session_prompt", "session/prompt"),
+                ("session_cancel", "session/cancel"),
+                ("session_update", "session/update"),
+                ("session_request_permission",
+                    "session/request_permission"),
+                ("fs_read_text_file", "fs/read_text_file"),
+                ("fs_write_text_file", "fs/write_text_file"),
+                ("terminal_create", "terminal/create"),
+                ("terminal_output", "terminal/output"),
+                ("terminal_release", "terminal/release"),
+                ("terminal_wait_for_exit", "terminal/wait_for_exit"),
+                ("terminal_kill", "terminal/kill"),
+            ] {
+                obj.set(k, Value::str(v));
+            }
+            obj
+        }
+        "PROTOCOL_VERSION" => Value::Num(1.0),
+        "ndJsonStream" => {
+            // ndJsonStream(input, output): newline-delimited JSON
+            // framing over the given streams, as data + writer.
+            let obj = Value::object(vec![
+                ("readable".into(), harg(args, 0)),
+                ("writable".into(), harg(args, 1)),
+            ]);
+            obj.set("write", Value::func(|a: &[Value]| {
+                Value::Str(format!("{}\n", json_stringify(&harg(a, 0))))
+            }));
+            obj
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// MCP server registry + in-memory transport pair.
+fn mcp_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "McpServer" => {
+            let info = harg(args, 0);
+            let tools: Arc<Mutex<BTreeMap<String, Value>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
+            let obj = Value::object(vec![
+                ("name".into(), info.get("name")),
+                ("version".into(), info.get("version")),
+            ]);
+            let t = tools.clone();
+            obj.set("registerTool", Value::func(move |a: &[Value]| {
+                t.lock().unwrap().insert(hstr(&harg(a, 0)),
+                    Value::object(vec![
+                        ("config".into(), harg(a, 1)),
+                        ("handler".into(), harg(a, 2)),
+                    ]));
+                Value::object(vec![
+                    ("enable".into(), Value::func(|_| Value::Undefined)),
+                    ("disable".into(), Value::func(|_| Value::Undefined)),
+                    ("remove".into(), Value::func(|_| Value::Undefined)),
+                ])
+            }));
+            let t = tools.clone();
+            obj.set("tool", Value::func(move |a: &[Value]| {
+                // tool(name, description, schema, handler)
+                let handler = a.iter().rev()
+                    .find(|x| x.is_callable()).cloned()
+                    .unwrap_or(Value::Undefined);
+                t.lock().unwrap().insert(hstr(&harg(a, 0)),
+                    Value::object(vec![
+                        ("config".into(), harg(a, 1)),
+                        ("handler".into(), handler),
+                    ]));
+                Value::Undefined
+            }));
+            let t = tools.clone();
+            obj.set("listTools", Value::func(move |_| {
+                Value::array(t.lock().unwrap().keys()
+                    .map(|k| Value::Str(k.clone())).collect())
+            }));
+            let t = tools;
+            obj.set("callTool", Value::func(move |a: &[Value]| {
+                let name = hstr(&harg(a, 0));
+                let entry = t.lock().unwrap().get(&name).cloned();
+                match entry {
+                    Some(e) => promise_of(
+                        e.get("handler").call(&[harg(a, 1)])),
+                    None => promise_rejected(Value::object(vec![
+                        ("__error".into(), Value::Bool(true)),
+                        ("message".into(), Value::Str(
+                            format!("unknown tool {}", name))),
+                    ])),
+                }
+            }));
+            obj.set("connect", Value::func(|_| promise_of(Value::Undefined)));
+            obj.set("close", Value::func(|_| promise_of(Value::Undefined)));
+            obj
+        }
+        "InMemoryTransport" => {
+            // createLinkedPair() is the static; a bare construction
+            // is one end with send/onmessage wiring.
+            mcp_transport_pair()
+        }
+        "InMemoryTransport.createLinkedPair" => mcp_transport_pair(),
+        _ => Value::Undefined,
+    }
+}
+fn mcp_transport_pair() -> Value {
+    let a = Value::object(vec![]);
+    let b = Value::object(vec![]);
+    let (a2, b2) = (a.clone(), b.clone());
+    a.set("send", Value::func(move |args: &[Value]| {
+        let cb = b2.get("onmessage");
+        if cb.is_callable() { cb.call(&[harg(args, 0)]); }
+        promise_of(Value::Undefined)
+    }));
+    b.set("send", Value::func(move |args: &[Value]| {
+        let cb = a2.get("onmessage");
+        if cb.is_callable() { cb.call(&[harg(args, 0)]); }
+        promise_of(Value::Undefined)
+    }));
+    for end in [&a, &b] {
+        end.set("start", Value::func(|_| promise_of(Value::Undefined)));
+        end.set("close", Value::func(|_| promise_of(Value::Undefined)));
+    }
+    Value::array(vec![a, b])
+}
+
+// @trpc/server fetch adapter: dispatch to router procedure values.
+fn trpc_fetch_call(rest: &str, args: &[Value]) -> Value {
+    if rest != "fetchRequestHandler" { return Value::Undefined; }
+    let opts = harg(args, 0);
+    let endpoint = hstr(&opts.get("endpoint"));
+    let req = opts.get("req");
+    let router = opts.get("router");
+    let create_context = opts.get("createContext");
+    let on_error = opts.get("onError");
+    promise_of(trpc_fetch_dispatch(&endpoint, &req, &router,
+        &create_context, &on_error))
+}
+fn trpc_fetch_dispatch(endpoint: &str, req: &Value, router: &Value,
+                       create_context: &Value, on_error: &Value)
+    -> Value {
+    let url = hstr(&req.get("url"));
+    let path = url.split('?').next().unwrap_or("")
+        .trim_start_matches("http://").trim_start_matches("https://");
+    let path = match path.find('/') {
+        Some(i) => &path[i..],
+        None => path,
+    };
+    let proc_path = path.strip_prefix(endpoint)
+        .unwrap_or(path).trim_start_matches('/');
+    let method = hstr(&req.get("method"));
+    let is_mutation = method.eq_ignore_ascii_case("POST");
+    // Resolve the procedure in the router value tree.
+    let mut node = router.clone();
+    for part in proc_path.split('.') {
+        if part.is_empty() { continue; }
+        node = node.get(part);
+    }
+    let ctx = if create_context.is_callable() {
+        create_context.call(&[Value::object(vec![
+            ("req".into(), req.clone())])])
+    } else { Value::object(vec![]) };
+    let input = {
+        let text = req.get("text");
+        if text.is_callable() {
+            let body = text.call(&[]);
+            // Body may be a promise of text; unwrap settled value.
+            let body = await_value(body);
+            let parsed = json_parse(&hstr(&body));
+            let inner = parsed.get("json");
+            if matches!(inner, Value::Undefined) { parsed } else { inner }
+        } else { Value::Undefined }
+    };
+    let handler = if node.is_callable() {
+        node.clone()
+    } else if is_mutation {
+        node.get("mutation")
+    } else {
+        node.get("query")
+    };
+    let result = if handler.is_callable() {
+        handler.call(&[Value::object(vec![
+            ("ctx".into(), ctx),
+            ("input".into(), input),
+            ("path".into(), Value::str(proc_path)),
+            ("type".into(), Value::str(
+                if is_mutation { "mutation" } else { "query" })),
+        ])])
+    } else {
+        if on_error.is_callable() {
+            on_error.call(&[Value::object(vec![
+                ("error".into(), Value::object(vec![
+                    ("code".into(), Value::str("NOT_FOUND")),
+                    ("message".into(), Value::Str(format!(
+                        "No procedure found on path \"{}\"", proc_path))),
+                ])),
+                ("path".into(), Value::str(proc_path)),
+                ("type".into(), Value::str(
+                    if is_mutation { "mutation" } else { "query" })),
+            ])]);
+        }
+        Value::object(vec![
+            ("error".into(), Value::object(vec![
+                ("code".into(), Value::Num(-32004.0)),
+                ("message".into(), Value::Str(format!(
+                    "No procedure found on path \"{}\"", proc_path))),
+            ])),
+        ])
+    };
+    let body = json_stringify(&Value::object(vec![
+        ("result".into(), Value::object(vec![
+            ("data".into(), result)])),
+    ]));
+    let response = Value::object(vec![
+        ("status".into(), Value::Num(200.0)),
+        ("ok".into(), Value::Bool(true)),
+        ("headers".into(), Value::object(vec![
+            ("content-type".into(), Value::str("application/json")),
+        ])),
+    ]);
+    let body2 = body.clone();
+    response.set("text", Value::func(move |_|
+        promise_of(Value::Str(body2.clone()))));
+    let body3 = body;
+    response.set("json", Value::func(move |_|
+        promise_of(json_parse(&body3))));
+    response
 }
 
 fn icon_value(icon: &str, args: &[Value]) -> Value {
