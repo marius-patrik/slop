@@ -85,16 +85,18 @@
 - [ ] Non-existing language example, both directions.
 - [ ] Identical-to-React fidelity: remaining style/host/motion losses
       ranked by screen impact.
-- [ ] Whole components workspace cargo check clean on desktop
-      (55 bins now; final run zero errors before desktop SSH dropped
-      mid-check 2027-01-02 — rerun to completion).
-- [ ] Losses remaining 720 total (2027-01-02 iter4, VM recount,
-      bundle e747208b): host-import 137 (sharp 61 + named DB/network/
-      browser/native), aot/top-level-destructure 131,
-      host-component-semantics 36 (positioning/focus/roving/drag/
-      toast), zod-chain/refine 34, switch 29+29, dynamic-import 84
-      across stages. Determinism second run + whole bins cargo
-      recheck owed (VM OOM, desktop SSH down).
+- [ ] Whole components crate cargo check clean (single
+      wf2-components crate OOM-killed in 6 GB VM 2027-01-02 iter5,
+      zero compile errors before kill, desktop SSH down — rerun on
+      desktop or partition components crate like functions bins).
+- [ ] Losses remaining 483 total (2027-01-02 iter5, two VM recounts
+      byte-identical bundle f09115bb, functions bins cargo clean):
+      host-import 118 (sharp 61, pg 17, embedded-postgres 6, named
+      DB/network/browser/native), dynamic-import 78 across stages,
+      host-component-semantics 36, wf2/host-binding 24,
+      wf2/host-embed 23, asset-import 18, namespace-value 17,
+      assign-target 17, suspense-fallback 16, super 15, zod refine
+      13, wf1-stub 13, rest <=9 each named in losses.json.
 
 ## Housekeeping
 
