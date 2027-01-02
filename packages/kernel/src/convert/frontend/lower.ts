@@ -778,10 +778,11 @@ function stmt(ctx: Ctx, node: AstNode): Stmt[] {
           name: m.id.name ?? String(m.id.value),
           value: m.initializer ? expr(ctx, m.initializer) : undefined })) }];
     case "TSModuleDeclaration": {
+      // Faithful lowering: the namespace statement carries its body;
+      // each emitter builds the addressable object or names its own
+      // limitation (aot/namespace, wf2/namespace).
       if (!node.body) return [];
       const inner = node.body.type === "TSModuleBlock" ? node.body.body : [node.body];
-      ctx.loss("T1", "convert/namespace", node,
-        "namespace lowered as nested body; runtime merges into object binding", true);
       return [{ k: "namespace", name: node.id.name ?? String(node.id.value),
         body: stmts(ctx, inner) }];
     }
