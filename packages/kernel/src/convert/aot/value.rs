@@ -2188,14 +2188,7 @@ pub fn jsx(tag: Value, attrs: Value, children: Value) -> Value {
     ])
 }
 
-/// Materialize a JSX element object ({__jsx, kind, attrs, children})
-/// into a surface Node. This is the one dynamic-component mechanism:
-/// a component value (function) is called with its props, a string
-/// tag is a host element, a host binding is a provider/fragment or
-/// embed surface. Static JSX in components emits Nodes directly;
-/// JSX built by wf1 functions and dynamic tags (<Renderer/>) land
-/// here, so both paths render identically.
-pub /// Inline style value as CSS text: React appends px to numeric
+/// Inline style value as CSS text: React appends px to numeric
 /// values except unitless properties (and custom properties).
 fn inline_style_text(prop: &str, val: &Value) -> String {
     if let Value::Num(n) = val {
@@ -2211,7 +2204,15 @@ fn inline_style_text(prop: &str, val: &Value) -> String {
     }
     val.to_string_js()
 }
-fn jsx_to_node(el: &Value) -> Node {
+
+/// Materialize a JSX element object ({__jsx, kind, attrs, children})
+/// into a surface Node. This is the one dynamic-component mechanism:
+/// a component value (function) is called with its props, a string
+/// tag is a host element, a host binding is a provider/fragment or
+/// embed surface. Static JSX in components emits Nodes directly;
+/// JSX built by wf1 functions and dynamic tags (<Renderer/>) land
+/// here, so both paths render identically.
+pub fn jsx_to_node(el: &Value) -> Node {
     let tag = el.get("kind");
     let attrs = el.get("attrs");
     // React createElement semantics: spread-carried children in
