@@ -386,10 +386,18 @@ fn to_el_inh<S: Dispatch + 'static>(
         // wraps and the box clips: a placeholder must stay inside its
         // own box, never paint over siblings (dockview embed label
         // overlaid the welcome content).
+        // Embed/overlay placeholders are named-loss badges, not
+        // content: small and muted in the box corner so they do not
+        // compete with sibling content painted over the embed area.
+        let badge = matches!(n.kind, Kind::Embed | Kind::Overlay);
+        let mut ts = text_style(n, &inh);
+        if badge { ts = TextStyle::new(10.0, 400.0); }
+        let mut c = inh.color;
+        if badge { c.a = c.a.min(140); }
         el().clip_rounded(s.border_radius.unwrap_or(0.0)).child(
             text(leaf_label(n))
-                .font(text_style(n, &inh))
-                .color(rcolor(inh.color))
+                .font(ts)
+                .color(rcolor(c))
                 .wrap(),
         )
     };

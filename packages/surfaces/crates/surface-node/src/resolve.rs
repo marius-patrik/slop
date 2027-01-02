@@ -689,11 +689,15 @@ fn eval_css_length_inner(v: &str, env: &SurfaceEnv, font_px: f32)
             if fname == "calc" {
                 return eval_css_length(rest, env, font_px);
             }
+            // min/max/clamp with an unresolvable argument (a custom
+            // property only the runtime sets, e.g. --min-target-size)
+            // use the resolvable arguments instead of dropping the
+            // whole length to zero height.
             let args: Vec<CssVal> = split_top(rest, ',').iter()
                 .filter(|a| !matches!(a.trim(),
                     "nearest" | "up" | "down" | "to-zero"))
-                .map(|a| eval_css_length(a, env, font_px))
-                .collect::<Option<Vec<_>>>()?;
+                .filter_map(|a| eval_css_length(a, env, font_px))
+                .collect();
             if args.is_empty() { return None; }
             // Compare with percent evaluated against the container (the
             // containing block approximation this resolver documents).
@@ -2328,5 +2332,11 @@ mod tests {
             "extra":{"clip":"auto"}}}"#);
         let r2 = resolve_style(&n2, &env, &NodeState::default());
         assert_eq!(r2.style.visibility.as_deref(), Some("visible"));
+        // max() with a runtime-only custom property keeps the
+        // resolvable argument (titlebar height chain).
+        let v = eval_css_length(
+            "max(var(--min-target-size), round(1.75rem, 1px))",
+            &env, 14.0).unwrap();
+        assert_eq!(v.px, 28.0);
     }
 }

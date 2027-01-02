@@ -6038,19 +6038,51 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
             return cn_call(args, false);
         }
         "class-variance-authority.cva" => {
-            let config = harg(args, 0);
+            // cva(base, config): base is arg 0 (string/array), the
+            // variants config is arg 1. Reading config from arg 0
+            // dropped every cva base class at runtime (sidebar menu
+            // rows lost flex/items-center and stacked vertically).
+            let base = harg(args, 0);
+            let config = harg(args, 1);
             return Value::func(move |a: &[Value]| {
                 let props = harg(a, 0);
                 let mut classes = vec![];
-                clsx_collect(&config.get("base"), &mut classes);
+                clsx_collect(&base, &mut classes);
+                let chosen_of = |axis: &str| -> Value {
+                    let chosen = props.get(axis);
+                    if chosen.is_nullish() {
+                        config.get("defaultVariants").get(axis)
+                    } else { chosen }
+                };
                 if let Value::Object(variants) = config.get("variants") {
                     for (axis, options) in variants.lock().unwrap().iter() {
-                        let chosen = props.get(axis);
-                        let chosen = if chosen.is_nullish() {
-                            config.get("defaultVariants").get(axis)
-                        } else { chosen };
+                        let chosen = chosen_of(axis);
                         clsx_collect(&options.get(&hstr(&chosen)),
                             &mut classes);
+                    }
+                }
+                if let Value::Array(compounds) =
+                    config.get("compoundVariants")
+                {
+                    for comp in compounds.lock().unwrap().iter() {
+                        let Value::Object(pairs) = comp else { continue };
+                        let pairs = pairs.lock().unwrap().clone();
+                        let matches = pairs.iter()
+                            .filter(|(k, _)| k != "class" && k != "className")
+                            .all(|(axis, want)| {
+                                let chosen = chosen_of(axis);
+                                match want {
+                                    Value::Array(opts) => opts.lock()
+                                        .unwrap().iter().any(|o|
+                                            hstr(o) == hstr(&chosen)),
+                                    _ => hstr(want) == hstr(&chosen),
+                                }
+                            });
+                        if matches {
+                            clsx_collect(&comp.get("class"), &mut classes);
+                            clsx_collect(&comp.get("className"),
+                                &mut classes);
+                        }
                     }
                 }
                 clsx_collect(&props.get("className"), &mut classes);
