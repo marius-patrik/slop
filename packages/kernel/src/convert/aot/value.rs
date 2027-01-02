@@ -16,6 +16,10 @@ pub use surface_node::{Color, Edges, Handler, Inset, Kind, Length, Node, Style};
 /// no static handler id: registering the closure here gives the node a
 /// stable dispatch id, and component dispatch falls back to this
 /// registry for ids it does not own. One registry, derived ids.
+/// Rendered roots recorded by react-dom/client createRoot: the
+/// surface host picks the tree up from here.
+pub static HOST_ROOTS: std::sync::LazyLock<Mutex<Vec<(Value, Value)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 static SPREAD_HANDLERS: std::sync::LazyLock<Mutex<Vec<(String, Value)>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 static SPREAD_HANDLER_SEQ: std::sync::atomic::AtomicU64 =
@@ -4817,6 +4821,15 @@ pub fn host_member(name: &str) -> Option<Value> {
         "node:os.EOL" => Some(Value::str("\n")),
         "node:fs.constants" => Some(fs_constants()),
         "react.version" => Some(Value::str("host-binding")),
+        "@vscode/ripgrep.rgPath" => Some(Value::str(
+            std::env::var("SLOP_RG_PATH").ok()
+                .filter(|p| std::path::Path::new(p).is_file())
+                .or_else(|| std::env::var_os("PATH").and_then(|paths|
+                    std::env::split_paths(&paths)
+                        .map(|d| d.join("rg"))
+                        .find(|p| p.is_file())
+                        .map(|p| p.to_string_lossy().into_owned())))
+                .unwrap_or_else(|| "rg".to_string()))),
         "react.Fragment" => Some(Value::object(vec![("__react".into(), Value::str("Fragment"))])),
         "react.Suspense" => Some(Value::object(vec![("__react".into(), Value::str("Suspense"))])),
         "react.StrictMode" => Some(Value::object(vec![("__react".into(), Value::str("StrictMode"))])),
@@ -7193,18 +7206,6 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         "zustand.create" | "zustand.default.create" => {
             return zustand_create(args);
         }
-        // Middleware wraps the initializer; persist rehydration from
-        // storage is not modelled (named in the host registry).
-        "zustand/middleware.persist" | "zustand/middleware.devtools"
-        | "zustand/middleware.subscribeWithSelector"
-        | "zustand/middleware.redux" => return harg(args, 0),
-        "zustand/middleware.createJSONStorage" => {
-            return Value::object(vec![
-                ("getItem".into(), Value::func(|_| Value::Null)),
-                ("setItem".into(), Value::func(|_| Value::Undefined)),
-                ("removeItem".into(), Value::func(|_| Value::Undefined)),
-            ]);
-        }
         // @trpc/client: links are descriptors; the client is the
         // procedure proxy (no network, resolves null like useTRPC).
         "@trpc/client.httpBatchLink" | "@trpc/client.httpLink"
@@ -7464,7 +7465,8 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         }
         return v;
     }
-    if let Some(rest) = n.strip_prefix("react-dom.") {
+    if let Some(rest) = n.strip_prefix("react-dom/client.")
+        .or_else(|| n.strip_prefix("react-dom.")) {
         return match rest {
             "createPortal" => Value::object(vec![
                 ("__portal".into(), Value::Bool(true)),
@@ -7476,10 +7478,18 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
                 if f.is_callable() { f.call(&[]) }
                 else { Value::Undefined }
             }
-            "createRoot" | "hydrateRoot" => Value::object(vec![
-                ("render".into(), Value::func(|_| Value::Undefined)),
-                ("unmount".into(), Value::func(|_| Value::Undefined)),
-            ]),
+            "createRoot" | "hydrateRoot" => {
+                let container = harg(args, 0);
+                Value::object(vec![
+                    ("__container".into(), container.clone()),
+                    ("render".into(), Value::func(move |a| {
+                        HOST_ROOTS.lock().unwrap()
+                            .push((container.clone(), harg(a, 0)));
+                        Value::Undefined
+                    })),
+                    ("unmount".into(), Value::func(|_| Value::Undefined)),
+                ])
+            }
             _ => Value::Undefined,
         };
     }

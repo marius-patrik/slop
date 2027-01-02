@@ -662,7 +662,8 @@ function expr(ctx: Ctx, node: AstNode): Expr {
           ctx.loss("T1", "convert/dynamic-import", node,
             `dynamic import('${spec}') has no provided host namespace; ` +
             `host binding`, true);
-        else if (pkg.tier === "partial")
+        else if (pkg.tier === "partial"
+            && !(pkg.partialSymbols && pkg.partialSymbols.length === 0))
           ctx.loss("T1", "convert/dynamic-import", node,
             `dynamic import('${spec}') resolves to a partial host ` +
             `namespace: ${pkg.remainder}`, true);
@@ -1189,6 +1190,30 @@ export function lowerModule(id: string, source: string,
     return {
       module: { id, imports: [], exports: names, types: [], body,
         losses, lineCount: source.split("\n").length },
+      components: [], functions: [],
+    };
+  }
+  // YAML imports are data modules like JSON: default export is the
+  // parsed value, via the provided yaml host binding over the
+  // embedded source (one YAML semantics, in the runtime).
+  if (id.endsWith(".yaml") || id.endsWith(".yml")) {
+    const names = [{ local: "__yaml_default", exported: "default" }];
+    const body: Stmt[] = [
+      { k: "var", kind: "const", decls: [{
+        pattern: { k: "name", name: "__yaml_default" },
+        init: { k: "call",
+          callee: { k: "name", name: "__yaml_parse" },
+          args: [{ expr: { k: "lit", value: source } }] },
+      }] },
+      { k: "export", names,
+        default: { k: "name", name: "__yaml_default" } },
+    ];
+    return {
+      module: { id,
+        imports: [{ source: "yaml", resolved: null, kind: "host",
+          bindings: [{ local: "__yaml_parse", imported: "parse" }] }],
+        exports: names, types: [], body, losses: [],
+        lineCount: source.split("\n").length },
       components: [], functions: [],
     };
   }
