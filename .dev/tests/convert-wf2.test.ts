@@ -242,7 +242,7 @@ describe("nested destructuring defaults (integrate2 chunk check)", () => {
         const { side: sideProp = {}, show = true } = props;
         return <div>{show ? "x" : "y"}</div>;
       }`, "Bar");
-    expect(out.code).toContain(").clone(); if __v.is_nullish()");
+    expect(out.code).toContain(").clone(); if matches!(__v, Value::Undefined)");
     expect(out.code).not.toContain("let __v = __d");
   });
 });

@@ -6,7 +6,9 @@
 // into src/convert/aot/ unchanged and both workflows import it. The
 // component-specific layer (component.ts/jsx.ts) plugs in through EmitHooks.
 import type { Arg, Expr, Loss, Pattern, Stmt } from "../ir";
-import { analyzeCells, crossingFlow, regexUntranslatable } from "./emit";
+import { analyzeCells, crossingFlow, regexUntranslatable, rustStr }
+  from "./emit";
+export { rustStr };
 
 export type EmitHooks = {
   /** JSX expression -> Rust Node expression. Component layer only. */
@@ -99,11 +101,7 @@ export class EmitCtx {
 
 export const rustIdent = (name: string) =>
   "v_" + name.replace(/[^A-Za-z0-9_]/g, "_");
-export const rustStr = (s: string) => JSON.stringify(s)
-  .replace(/\\u([0-9a-fA-F]{4})/g, "\\u{$1}")
-  .replace(/(?<!\\)\\b/g, "\\u{8}") // Rust has no \b escape
-  .replace(/(?<!\\)\\f/g, "\\u{c}") // Rust has no \f escape
-  .replace(/[\uD800-\uDFFF]/g, "\uFFFD");
+// rustStr is the one canonical definition in emit.ts (re-exported).
 export const snake = (s: string) => {
   const out = s
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[^A-Za-z0-9]+/g, "_")
@@ -307,21 +305,33 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
         break;
       }
       case "object": {
-        for (const prop of pat.props)
-          bind(prop.value, `${src}.member(${rustStr(prop.key)})`);
+        const excluded: string[] = [];
+        for (const prop of pat.props) {
+          if (prop.computed) {
+            const key = `__key${switchSeq++}`;
+            lines.push(`let ${key} = (${emitExpr(prop.computed, ctx)}).to_js_string();`);
+            excluded.push(`${key}.clone()`);
+            bind(prop.value, `${src}.member(&${key})`);
+          } else {
+            excluded.push(`${rustStr(prop.key)}.to_string()`);
+            bind(prop.value, `${src}.member(${rustStr(prop.key)})`);
+          }
+        }
         if (pat.rest) {
           ctx.env.add(pat.rest);
-          const excluded = pat.props.map((x) => rustStr(x.key)).join(", ");
           lines.push(`let mut ${rustIdent(pat.rest)} = { let __src = ${src}.clone(); ` +
-            `let __excl: &[&str] = &[${excluded}]; ` +
-            `Value::obj(__src.keys().iter().filter(|__k| !__excl.contains(&__k.as_str()))` +
+            `let __excl: Vec<String> = vec![${excluded.join(", ")}]; ` +
+            `Value::obj(__src.keys().iter().filter(|__k| !__excl.contains(__k))` +
             `.map(|__k| (__k.as_str(), __src.member(__k))).collect::<Vec<_>>()) };`);
         }
         break;
       }
       case "array":
         pat.items.forEach((item, i) => {
-          if (item) bind(item, `${src}.index(&Value::Num(${i}.0))`);
+          if (!item) return;
+          if (item.k === "rest") bind(item.pattern,
+            `__rt_method(&${src}, "slice", &[Value::Num(${i}.0)])`);
+          else bind(item, `${src}.index(&Value::Num(${i}.0))`);
         });
         if (pat.rest) {
           ctx.env.add(pat.rest);
@@ -331,7 +341,7 @@ export function emitPatternBind(p: Pattern, valueExpr: string, ctx: EmitCtx,
         break;
       case "default":
         bind(pat.pattern,
-          `{ let __v = (${src}).clone(); if __v.is_nullish() || matches!(__v, Value::Undefined) ` +
+          `{ let __v = (${src}).clone(); if matches!(__v, Value::Undefined) ` +
           `{ ${emitExpr(pat.value, ctx)} } else { __v } }`);
         break;
       case "rest": bind(pat.pattern, src); break;
@@ -376,7 +386,7 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "regex": {
       const bad = regexUntranslatable(e.pattern, e.flags);
       if (bad) ctx.loss("T1", "wf2/regex",
-        `regex /${e.pattern}/${e.flags} uses ${bad}, which the Rust regex crate cannot express`);
+        `regex /${e.pattern}/${e.flags} uses ${bad}, which neither regex engine in value.rs can express`);
       return `__rt_regex(${rustStr(e.pattern)}, ${rustStr(e.flags)})`;
     }
     case "name": {
@@ -540,9 +550,24 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
         ? rustStr(p) : `&${emitExpr(p, ctx)}.to_js_string()`);
       return `Value::Str(format!(${rustStr("{}".repeat(parts.length))}, ${parts.join(", ")}))`;
     }
-    case "tagged":
-      ctx.loss("T1", "wf2/tagged-template", "tagged template lowered to plain string");
-      return emitExpr({ k: "template", parts: e.parts }, ctx);
+    case "tagged": {
+      // Real tag call with TemplateStringsArray (cooked + raw);
+      // member tags keep their receiver.
+      const strings = e.parts.filter((p) => typeof p === "string") as string[];
+      const raw = e.raw?.length === strings.length ? e.raw : strings;
+      const values = e.parts.filter((p) => typeof p !== "string") as Expr[];
+      const stringsCode = `__rt_tagged_strings(&[${strings.map(rustStr).join(", ")}], ` +
+        `&[${raw.map(rustStr).join(", ")}])`;
+      const argsCode = `&[${[stringsCode,
+        ...values.map((v) => emitExpr(v, ctx))].join(", ")}]`;
+      if (e.tag.k === "member")
+        return `__rt_method(&${emitExpr(e.tag.object, ctx)}, ${rustStr(e.tag.name)}, ${argsCode})`;
+      if (e.tag.k === "name" && ctx.hooks.callName) {
+        const r = ctx.hooks.callName(e.tag.name, argsCode, ctx);
+        if (r) return r;
+      }
+      return `${emitExpr(e.tag, ctx)}.call(${argsCode})`;
+    }
     case "array": {
       if (!e.items.some((it) => it?.spread)) {
         const items = e.items.map((it) =>

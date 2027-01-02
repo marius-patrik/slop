@@ -11,12 +11,19 @@ import { lowerModule } from "../../packages/kernel/src/convert/frontend/lower";
 const CARGO = `${process.env.HOME}/.cargo/bin/cargo`;
 
 describe("regex translation gate", () => {
-  test("lookaround/backreference named, ordinary patterns pass", () => {
-    expect(regexUntranslatable("a(?=b)", "")).toBe("lookahead");
-    expect(regexUntranslatable("(?<=a)b", "")).toBe("lookbehind");
-    expect(regexUntranslatable("(a)\\1", "")).toBe("a backreference");
+  test("fallback constructs pass, v flag and unsupported props named", () => {
+    // Lookaround/backreferences run on the backtracking fallback
+    // engine in value.rs; only v and unsupported \p combos are losses.
+    expect(regexUntranslatable("a(?=b)", "")).toBeNull();
+    expect(regexUntranslatable("(?<=a)b", "")).toBeNull();
+    expect(regexUntranslatable("(a)\\1", "")).toBeNull();
     expect(regexUntranslatable("(?<y>\\d{4})-(?<m>\\d{2})", "g")).toBeNull();
     expect(regexUntranslatable("[a-z]+", "i")).toBeNull();
+    expect(regexUntranslatable("[a-z]", "v")).toBe("the v (unicodeSets) flag");
+    expect(regexUntranslatable("\\p{Script=Greek}(?=x)", "u"))
+      .toContain("Script=Greek");
+    expect(regexUntranslatable("\\p{Script=Greek}", "u")).toBeNull();
+    expect(regexUntranslatable("\\p{L}(?=x)", "u")).toBeNull();
   });
 });
 
@@ -81,7 +88,59 @@ export function regexChecks(): string {
   out.push(String(re.exec("a1 b22")?.[0]) + "@" + re.lastIndex);
   out.push(String(re.exec("a1 b22")?.[0]) + "@" + re.lastIndex);
   out.push([... "a1 b2".matchAll(/([a-z])(\\d)/g)].map((x) => x[0]).join(","));
+  // Backtracking fallback: lookahead/lookbehind/backreferences.
+  out.push(String(/a(?=b)/.test("ab")), String(/a(?!b)/.test("ac")));
+  out.push("100px 200em".replace(/(\\d+)(?=px)/g, "[$1]"));
+  out.push(String(/(?<=a)b/.test("ab")), String(/(?<!a)b/.test("cb")));
+  out.push(/(?<=(a+))b/.exec("aab")![1]);
+  out.push(String(/(\\w)\\1/.test("aa")), String(/(\\w)\\1/.test("ab")));
+  out.push("abcabc".replace(/(abc)\\1/g, "X"));
+  out.push(/(?<q>['"]).*?\\k<q>/.exec("say \\"hi\\" ok")![0]);
+  out.push("aaa".replace(/a(?=a)/g, "b"));
+  out.push(String(/(a|b)*\\1/.test("abba")));
+  out.push(/(?:(a)|(b))+\\1/.exec("aba")?.[0] ?? "null");
+  out.push(String(/(?=\\d{2})(\\d)/.exec("a42")![1]));
+  // ASCII classes / dot / identity escapes (crate translation).
+  out.push(String(/\\d/.test("٥")), String(/\\w/.test("é")),
+    String(/\\s/.test("\\u00a0")));
+  out.push(String(/a.b/.test("a\\rb")), String(/a.b/s.test("a\\rb")));
+  out.push(String(/\\bfoo\\b/.test("a foo bar")));
+  out.push(String(/\\a/.test("a")), String(/[\\a]/.test("a")));
+  out.push(String(/x$/m.test("x\\ny")), String(/^y/m.test("x\\ny")));
+  out.push("héllo".match(/\\p{L}+/u)![0]);
+  const dm = /(?<y>\\d{4})-(\\d{2})/d.exec("x2027-01")!;
+  out.push(JSON.stringify(dm.indices), JSON.stringify(dm.indices!.groups));
   return out.join(";");
+}
+`);
+  writeFileSync(join(root, "src", "destructure.ts"), `
+const src = { a: 1, b: { c: 2, d: 3 }, e: [10, 20, 30],
+  f: undefined, g: null };
+const { a, b: { c, d: dd = 99 }, e: [x, , z, ...restArr],
+  f = "def", g = "nodef", h = a + 1, ...restObj } = src as any;
+const [p, q = 5, ...r] = [1] as any[];
+let { m1 } = { m1: 7 };
+const key = "dyn";
+const { [key]: dynVal, ...ro } = { dyn: 42, other: 1 } as any;
+export function destructureChecks(): string {
+  m1 = 8;
+  return [a, c, dd, x, z, restArr.join(","), f, g, h,
+    JSON.stringify(restObj), p, q, r.length, m1, dynVal,
+    JSON.stringify(ro)].join(";");
+}
+`);
+  writeFileSync(join(root, "src", "tagged.ts"), `
+function tag(strings: TemplateStringsArray, ...vals: unknown[]): string {
+  return strings.join("|") + "#" + strings.raw.join("|") + "#" +
+    vals.join(",") + "#" + strings.length + "#" + Array.isArray(strings);
+}
+const obj = { v: "V",
+  tag(strings: TemplateStringsArray, ...vals: unknown[]): string {
+    return strings[0] + vals[0] + strings[1];
+  } };
+export function taggedChecks(): string {
+  return [tag\`a\\n\${1}b\\t\${2}c\`, obj.tag\`x\${9}y\`,
+    String.raw\`a\\n\${1}b\`].join(";");
 }
 `);
   writeFileSync(join(root, "src", "capture.ts"), `
@@ -172,6 +231,8 @@ describe("semantics conversion (differential vs JS)", () => {
     const constructs = new Map(result.lossesByConstruct
       .map((l) => [l.construct, l.occurrences]));
     expect(constructs.get("aot/regex") ?? 0).toBe(0);
+    expect(constructs.get("aot/top-level-destructure") ?? 0).toBe(0);
+    expect(constructs.get("aot/tagged-template") ?? 0).toBe(0);
     expect(constructs.get("aot/capture-mutation") ?? 0).toBe(0);
     expect(constructs.get("aot/async") ?? 0).toBe(0);
     expect(constructs.get("aot/await") ?? 0).toBe(0);
@@ -184,7 +245,11 @@ use converted_app::__slop::rt::{self, Value};
 fn call(f: fn(&[Value]) -> Value) -> String { f(&[]).to_string_js() }
 fn main() {
     assert_eq!(call(converted_app::src::regex::regexChecks),
-        "true;2027/01/0;1a 2b;HELLO world;$&;a|b|c;a|1|b|2|;two,two;3;1@2;22@6;a1,b2");
+        "true;2027/01/0;1a 2b;HELLO world;$&;a|b|c;a|1|b|2|;two,two;3;1@2;22@6;a1,b2;true;true;[100]px 200em;true;true;aa;true;false;X;\\"hi\\";bba;true;ab;4;false;false;true;false;true;true;true;true;true;true;héllo;[[1,8],[1,5],[6,8]];{\\"y\\":[1,5]}");
+    assert_eq!(call(converted_app::src::destructure::destructureChecks),
+        "1;2;3;10;30;;def;;2;{};1;5;0;8;42;{\\"other\\":1}");
+    assert_eq!(call(converted_app::src::tagged::taggedChecks),
+        "a\\n|b\\t|c#a\\\\n|b\\\\t|c#1,2#3#true;x9y;a\\\\n1b");
     assert_eq!(call(converted_app::src::capture::captureChecks),
         "2;2;10;0,1,2;6");
     assert_eq!(call(converted_app::src::capture::catchCheck), "boom");

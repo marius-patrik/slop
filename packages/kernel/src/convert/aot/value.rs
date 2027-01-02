@@ -482,7 +482,15 @@ impl Value {
                 Value::Undefined | Value::Null => String::new(),
                 other => other.to_string_js(),
             }).collect::<Vec<_>>().join(","),
-            Value::Object(_) => "[object Object]".into(),
+            Value::Object(_) => {
+                let tagged = self.get("__tagged");
+                if let Value::Array(a) = tagged {
+                    a.lock().unwrap().clone().iter().map(|v| match v {
+                        Value::Undefined | Value::Null => String::new(),
+                        other => other.to_string_js(),
+                    }).collect::<Vec<_>>().join(",")
+                } else { "[object Object]".into() }
+            }
             Value::Func(_) | Value::FuncMut(_) => "[function]".into(),
             Value::Promise(_) => "[object Promise]".into(),
             Value::Node(_) => "[node]".into(),
@@ -722,10 +730,18 @@ impl Value {
             Value::Str(s) => serde_json::Value::String(s.clone()),
             Value::Array(a) => serde_json::Value::Array(
                 a.lock().unwrap().clone().iter().map(|v| v.to_json()).collect()),
-            Value::Object(o) => serde_json::Value::Object(
-                o.lock().unwrap().clone().iter()
-                    .filter(|(k, _)| !k.starts_with("__"))
-                    .map(|(k, v)| (k.clone(), v.to_json())).collect()),
+            Value::Object(o) => {
+                let tagged = self.get("__tagged");
+                if let Value::Array(a) = tagged {
+                    serde_json::Value::Array(a.lock().unwrap().clone()
+                        .iter().map(|v| v.to_json()).collect())
+                } else {
+                    serde_json::Value::Object(
+                        o.lock().unwrap().clone().iter()
+                            .filter(|(k, _)| !k.starts_with("__"))
+                            .map(|(k, v)| (k.clone(), v.to_json())).collect())
+                }
+            }
             _ => serde_json::Value::String(self.to_string_js()),
         }
     }
@@ -764,6 +780,8 @@ impl Value {
                     let len = self.get("length").to_num() as usize;
                     return (0..len).map(|i| self.get(&i.to_string())).collect();
                 }
+                let tagged = self.get("__tagged");
+                if let Value::Array(a) = tagged { return a.lock().unwrap().clone(); }
                 let entries = self.get("__entries");
                 if let Value::Array(a) = entries { return a.lock().unwrap().clone(); }
                 let set = self.get("__set");
@@ -775,8 +793,13 @@ impl Value {
     }
     pub fn keys(&self) -> Vec<String> {
         match self {
-            Value::Object(o) => o.lock().unwrap().iter().map(|(k, _)| k.clone())
-                .filter(|k| !k.starts_with("__")).collect(),
+            Value::Object(o) => {
+                let pairs = o.lock().unwrap();
+                let tagged = pairs.iter().any(|(k, _)| k == "__tagged");
+                pairs.iter().map(|(k, _)| k.clone())
+                    .filter(|k| !k.starts_with("__")
+                        && !(tagged && k == "length")).collect()
+            }
             Value::Array(a) => (0..a.lock().unwrap().len()).map(|i| i.to_string()).collect(),
             Value::Str(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
             _ => Vec::new(),
@@ -915,7 +938,8 @@ pub fn instanceof_named(v: &Value, name: &str) -> Value {
             && !matches!(v.get("message"), Value::Undefined),
         "Date" => !matches!(v.get("__date_ms"), Value::Undefined),
         "RegExp" => !matches!(v.get("__regex"), Value::Undefined),
-        "Array" => matches!(v, Value::Array(_)),
+        "Array" => matches!(v, Value::Array(_))
+            || !matches!(v.get("__tagged"), Value::Undefined),
         "Map" => !matches!(v.get("__entries"), Value::Undefined),
         "Set" => !matches!(v.get("__set"), Value::Undefined),
         "Promise" => matches!(v, Value::Promise(_)),
@@ -1209,6 +1233,9 @@ pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
     }
     // Map / Set / Date / RegExp markers
     if let Value::Object(_) = obj {
+        if let Value::Array(a) = obj.get("__tagged") {
+            return array_method(&a, name, args);
+        }
         let entries = obj.get("__entries");
         if let Value::Array(_) = entries {
             return map_method(obj, name, args);
@@ -1525,7 +1552,9 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
                 // String pattern: $ substitution / function replacer apply.
                 let fake = |start: usize| RegexMatch {
                     start, end: start + needle.len(),
-                    groups: vec![Some(needle.clone())], named: vec![],
+                    groups: vec![Some(needle.clone())],
+                    spans: vec![Some((start, start + needle.len()))],
+                    named: vec![], named_spans: vec![],
                 };
                 if name == "replace" {
                     match s.find(&needle) {
@@ -1575,7 +1604,7 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
             let mut out = Vec::new();
             let mut pos = 0usize;
             while let Some(m) = regex_find(&re, s, pos, false) {
-                out.push(exec_result(&m, s));
+                out.push(exec_result(&m, s, &f));
                 pos = if m.end == m.start {
                     m.end + s[m.end..].chars().next()
                         .map(|c| c.len_utf8()).unwrap_or(1)
@@ -1638,7 +1667,7 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
                 if out.is_empty() { Value::Null } else { Value::array(out) }
             } else {
                 match regex_exec(&obj, s) {
-                    Some(m) => exec_result(&m, s),
+                    Some(m) => exec_result(&m, s, &f),
                     None => Value::Null,
                 }
             }
@@ -1649,16 +1678,34 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
     }
 }
 
-// ---- RegExp via the Rust regex crate ---------------------------------
-// JS pattern -> Rust regex translation. Constructs the regex crate cannot
-// express (lookaround, backreferences, atomic groups, possessive
-// quantifiers) are named losses at emission time; if one reaches here
-// (dynamic RegExp constructor) compilation fails and test/exec throw a
-// named error instead of silently matching literally.
+/// TemplateStringsArray for a tagged template: cooked strings as an
+/// array-like object (numeric keys + length + __tagged items for
+/// iteration/array methods/instanceof Array) carrying `raw`.
+pub fn tagged_strings(cooked: &[&str], raw: &[&str]) -> Value {
+    let items: Vec<Value> = cooked.iter()
+        .map(|s| Value::Str(s.to_string())).collect();
+    let mut pairs: Vec<(String, Value)> = items.iter().enumerate()
+        .map(|(i, v)| (i.to_string(), v.clone())).collect();
+    pairs.push(("length".into(), Value::Num(items.len() as f64)));
+    pairs.push(("raw".into(), Value::array(raw.iter()
+        .map(|s| Value::Str(s.to_string())).collect())));
+    pairs.push(("__tagged".into(), Value::array(items)));
+    Value::object(pairs)
+}
+
+// ---- RegExp -----------------------------------------------------------
+// Primary engine: the Rust regex crate over a JS->Rust translation.
+// Constructs the crate cannot express (lookahead, lookbehind,
+// backreferences, atomic groups, possessive quantifiers) compile to
+// the backtracking fallback engine below (same JS semantics, step
+// budget instead of a hang). The v (unicodeSets) flag stays a named
+// loss at emission time; a pattern neither engine accepts throws a
+// named SyntaxError on test/exec instead of matching literally.
 pub fn regex_new(pattern: &str, flags: &str) -> Value {
     Value::object(vec![
         ("__regex".into(), Value::Str(pattern.to_string())),
-        ("source".into(), Value::Str(pattern.to_string())),
+        ("source".into(), Value::Str(
+            if pattern.is_empty() { "(?:)".into() } else { pattern.to_string() })),
         ("flags".into(), Value::Str(flags.to_string())),
         ("lastIndex".into(), Value::Num(0.0)),
         ("global".into(), Value::Bool(flags.contains('g'))),
@@ -1667,6 +1714,8 @@ pub fn regex_new(pattern: &str, flags: &str) -> Value {
         ("multiline".into(), Value::Bool(flags.contains('m'))),
         ("dotAll".into(), Value::Bool(flags.contains('s'))),
         ("unicode".into(), Value::Bool(flags.contains('u'))),
+        ("unicodeSets".into(), Value::Bool(flags.contains('v'))),
+        ("hasIndices".into(), Value::Bool(flags.contains('d'))),
     ])
 }
 fn translate_js_regex(pattern: &str, flags: &str) -> String {
@@ -1677,6 +1726,19 @@ fn translate_js_regex(pattern: &str, flags: &str) -> String {
     if flags.contains('s') { inline.push('s'); }
     if !inline.is_empty() { out.push_str(&format!("(?{})", inline)); }
     let chars: Vec<char> = pattern.chars().collect();
+    // JS dot excludes every line terminator; the crate's excludes only
+    // \n. Rewrite bare dots unless dotAll or inline modifier groups
+    // (which could toggle s mid-pattern) are present.
+    let has_modifiers = pattern.match_indices("(?").any(|(j, _)| {
+        pattern[j + 2..].chars().take_while(|c| c.is_ascii_alphabetic() || *c == '-')
+            .count() > 0
+            && pattern[j + 2..].chars()
+                .find(|c| !(c.is_ascii_alphabetic() || *c == '-'))
+                .map(|c| c == ':' || c == ')').unwrap_or(false)
+    });
+    let rewrite_dot = !flags.contains('s') && !has_modifiers;
+    const JS_WS: &str = "\\t\\n\\x0b\\f\\r \\u{a0}\\u{1680}\\u{2000}-\\u{200a}\
+                         \\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}\\u{feff}";
     let mut i = 0;
     let mut in_class = false;
     while i < chars.len() {
@@ -1692,6 +1754,26 @@ fn translate_js_regex(pattern: &str, flags: &str) -> String {
                     out.push_str(&format!("\\x{:02x}", code));
                     i += 1;
                 }
+                // JS \d\w\s are ASCII/JS-whitespace sets; the crate's
+                // are Unicode. \b is an ASCII word boundary in JS.
+                'd' if in_class => out.push_str("0-9"),
+                'w' if in_class => out.push_str("A-Za-z0-9_"),
+                's' if in_class => out.push_str(JS_WS),
+                'd' => out.push_str("[0-9]"),
+                'D' if !in_class => out.push_str("[^0-9]"),
+                'w' => out.push_str("[A-Za-z0-9_]"),
+                'W' if !in_class => out.push_str("[^A-Za-z0-9_]"),
+                's' => out.push_str(&format!("[{}]", JS_WS)),
+                'S' if !in_class => out.push_str(&format!("[^{}]", JS_WS)),
+                'b' if in_class => out.push_str("\\x08"),
+                'b' => out.push_str("(?-u:\\b)"),
+                'B' if !in_class => out.push_str("(?-u:\\B)"),
+                // Annex B identity escapes: \a is "a" in JS (bell in
+                // the crate), \A/\z are literals (anchors in crate).
+                'a' | 'A' | 'z' | 'e' | 'y' | 'g' | 'h' | 'j' | 'l' | 'o'
+                | 'q' => out.push(n),
+                'k' | 'p' | 'P' if chars.get(i + 2) != Some(&'<')
+                    && chars.get(i + 2) != Some(&'{') => out.push(n),
                 _ => { out.push('\\'); out.push(n); }
             }
             i += 2;
@@ -1699,6 +1781,11 @@ fn translate_js_regex(pattern: &str, flags: &str) -> String {
         }
         if c == '[' { in_class = true; }
         if c == ']' { in_class = false; }
+        if c == '.' && !in_class && rewrite_dot {
+            out.push_str("[^\\n\\r\\u{2028}\\u{2029}]");
+            i += 1;
+            continue;
+        }
         // Named capture group (?<name>...) -> (?P<name>...)
         if c == '(' && i + 3 < chars.len() && chars[i + 1] == '?'
             && chars[i + 2] == '<' && chars[i + 3] != '=' && chars[i + 3] != '!' {
@@ -1711,18 +1798,27 @@ fn translate_js_regex(pattern: &str, flags: &str) -> String {
     }
     out
 }
+#[derive(Clone)]
+enum CompiledRegex {
+    Crate(regex::Regex),
+    Fallback(std::sync::Arc<FallbackRegex>),
+}
 thread_local! {
     static REGEX_CACHE: std::cell::RefCell<std::collections::HashMap<
-        (String, String), Option<regex::Regex>>> =
+        (String, String), Option<CompiledRegex>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
-fn regex_compile(pattern: &str, flags: &str) -> Option<regex::Regex> {
+fn regex_compile(pattern: &str, flags: &str) -> Option<CompiledRegex> {
+    if flags.contains('v') { return None; }
     REGEX_CACHE.with(|cache| {
         let key = (pattern.to_string(), flags.to_string());
         if let Some(hit) = cache.borrow().get(&key) { return hit.clone(); }
         let translated = translate_js_regex(pattern, flags);
         let compiled = regex::RegexBuilder::new(&translated)
-            .size_limit(10 << 20).build().ok();
+            .size_limit(10 << 20).build().ok()
+            .map(CompiledRegex::Crate)
+            .or_else(|| FallbackRegex::parse(pattern, flags)
+                .map(|f| CompiledRegex::Fallback(std::sync::Arc::new(f))));
         cache.borrow_mut().insert(key, compiled.clone());
         compiled
     })
@@ -1731,25 +1827,769 @@ pub struct RegexMatch {
     pub start: usize, // byte offset
     pub end: usize,
     pub groups: Vec<Option<String>>,
+    pub spans: Vec<Option<(usize, usize)>>, // byte offsets, for d flag
     pub named: Vec<(String, Value)>,
+    pub named_spans: Vec<(String, Option<(usize, usize)>)>,
 }
-fn regex_find(re: &regex::Regex, text: &str, from_byte: usize,
+fn regex_find(re: &CompiledRegex, text: &str, from_byte: usize,
               sticky: bool) -> Option<RegexMatch> {
-    let caps = if sticky {
-        re.captures_at(text, from_byte)
-            .filter(|c| c.get(0).map(|m| m.start()) == Some(from_byte))
+    match re {
+        CompiledRegex::Fallback(f) => f.find(text, from_byte, sticky),
+        CompiledRegex::Crate(re) => {
+            let caps = if sticky {
+                re.captures_at(text, from_byte)
+                    .filter(|c| c.get(0).map(|m| m.start()) == Some(from_byte))
+            } else {
+                re.captures_at(text, from_byte)
+            }?;
+            let whole = caps.get(0)?;
+            let groups = (0..caps.len()).map(|i| caps.get(i)
+                .map(|m| m.as_str().to_string())).collect();
+            let spans = (0..caps.len()).map(|i| caps.get(i)
+                .map(|m| (m.start(), m.end()))).collect();
+            let named: Vec<(String, Value)> = re.capture_names().flatten()
+                .map(|name| (name.to_string(), caps.name(name)
+                    .map(|m| Value::Str(m.as_str().to_string()))
+                    .unwrap_or(Value::Undefined))).collect();
+            let named_spans = re.capture_names().enumerate()
+                .filter_map(|(i, name)| name.map(|n| (n.to_string(),
+                    caps.get(i).map(|m| (m.start(), m.end()))))).collect();
+            Some(RegexMatch { start: whole.start(), end: whole.end(),
+                groups, spans, named, named_spans })
+        }
+    }
+}
+
+// ---- Backtracking fallback engine -------------------------------------
+// JS constructs the regex crate cannot express: lookahead, lookbehind,
+// backreferences (numbered and named), atomic groups, possessive
+// quantifiers. A tree-walking CPS matcher over chars with JS class /
+// anchor / boundary semantics and a step budget (catastrophic patterns
+// throw a named error instead of hanging). Only patterns the crate
+// rejects reach here, so ordinary patterns keep the fast engine.
+#[derive(Clone, Debug)]
+enum ClassItem {
+    Ch(char), Range(char, char),
+    Digit(bool), Word(bool), Space(bool), Prop(String, bool),
+}
+#[derive(Clone, Debug)]
+enum ReNode {
+    Empty,
+    Char(char, bool),               // char, case-insensitive
+    Any(bool),                      // dotAll
+    Class(bool, bool, Vec<ClassItem>), // negated, case-insensitive, items
+    Start(bool), End(bool),         // multiline
+    Boundary(bool),                 // true = \b, false = \B
+    Group(Option<usize>, Box<ReNode>),
+    Concat(Vec<ReNode>),
+    Alt(Vec<ReNode>),
+    Repeat(Box<ReNode>, u32, Option<u32>, bool, bool), // min,max,greedy,possessive
+    Look(bool, bool, Box<ReNode>),  // behind, positive
+    Backref(usize, bool),           // group, case-insensitive
+    Atomic(Box<ReNode>),
+}
+struct FallbackRegex {
+    root: ReNode,
+    group_count: usize,
+    names: Vec<(String, usize)>,
+}
+#[derive(Clone, Copy)]
+struct ReFlags { i: bool, m: bool, s: bool }
+struct ReParser {
+    chars: Vec<char>,
+    pos: usize,
+    groups: usize,
+    names: Vec<(String, usize)>,
+    total_groups: usize,
+}
+impl ReParser {
+    fn peek(&self) -> Option<char> { self.chars.get(self.pos).copied() }
+    fn peek2(&self) -> Option<char> { self.chars.get(self.pos + 1).copied() }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek(); if c.is_some() { self.pos += 1; } c
+    }
+    fn eat(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) { self.pos += 1; true } else { false }
+    }
+    fn parse_alt(&mut self, f: ReFlags) -> Option<ReNode> {
+        let mut alts = vec![self.parse_concat(f)?];
+        while self.eat('|') { alts.push(self.parse_concat(f)?); }
+        Some(if alts.len() == 1 { alts.pop().unwrap() } else { ReNode::Alt(alts) })
+    }
+    fn parse_concat(&mut self, f: ReFlags) -> Option<ReNode> {
+        let mut nodes = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' { break; }
+            let atom = self.parse_atom(f)?;
+            nodes.push(self.parse_quantifier(atom)?);
+        }
+        Some(match nodes.len() {
+            0 => ReNode::Empty,
+            1 => nodes.pop().unwrap(),
+            _ => ReNode::Concat(nodes),
+        })
+    }
+    fn parse_quantifier(&mut self, atom: ReNode) -> Option<ReNode> {
+        let (min, max) = match self.peek() {
+            Some('*') => { self.pos += 1; (0, None) }
+            Some('+') => { self.pos += 1; (1, None) }
+            Some('?') => { self.pos += 1; (0, Some(1)) }
+            Some('{') => {
+                let save = self.pos;
+                let parsed = (|| {
+                    self.pos += 1;
+                    let lo = self.parse_uint()?;
+                    if self.eat('}') { return Some((lo, Some(lo))); }
+                    if !self.eat(',') { return None; }
+                    if self.eat('}') { return Some((lo, None)); }
+                    let hi = self.parse_uint()?;
+                    if self.eat('}') && hi >= lo { Some((lo, Some(hi))) } else { None }
+                })();
+                match parsed {
+                    Some(v) => v,
+                    None => { self.pos = save; return Some(atom); }
+                }
+            }
+            _ => return Some(atom),
+        };
+        let (greedy, possessive) = if self.eat('?') { (false, false) }
+            else if self.eat('+') { (true, true) } else { (true, false) };
+        Some(ReNode::Repeat(Box::new(atom), min, max, greedy, possessive))
+    }
+    fn parse_uint(&mut self) -> Option<u32> {
+        let start = self.pos;
+        let mut n: u64 = 0;
+        while let Some(c) = self.peek() {
+            if !c.is_ascii_digit() { break; }
+            n = n * 10 + (c as u64 - '0' as u64);
+            if n > 1_000_000 { return None; }
+            self.pos += 1;
+        }
+        if self.pos == start { None } else { Some(n as u32) }
+    }
+    fn parse_atom(&mut self, f: ReFlags) -> Option<ReNode> {
+        match self.bump()? {
+            '.' => Some(ReNode::Any(f.s)),
+            '^' => Some(ReNode::Start(f.m)),
+            '$' => Some(ReNode::End(f.m)),
+            '(' => self.parse_group(f),
+            '[' => self.parse_class(f),
+            '\\' => self.parse_escape(f, false),
+            c => Some(ReNode::Char(c, f.i)),
+        }
+    }
+    fn parse_group(&mut self, f: ReFlags) -> Option<ReNode> {
+        let mut inner_flags = f;
+        let mut capture: Option<Option<usize>> = Some(None); // None = look/atomic
+        let mut look: Option<(bool, bool)> = None;
+        let mut atomic = false;
+        if self.eat('?') {
+            match self.peek()? {
+                ':' => { self.pos += 1; }
+                '=' => { self.pos += 1; look = Some((false, true)); capture = None; }
+                '!' => { self.pos += 1; look = Some((false, false)); capture = None; }
+                '>' => { self.pos += 1; atomic = true; capture = None; }
+                '<' => {
+                    self.pos += 1;
+                    match self.peek()? {
+                        '=' => { self.pos += 1; look = Some((true, true)); capture = None; }
+                        '!' => { self.pos += 1; look = Some((true, false)); capture = None; }
+                        _ => {
+                            let name = self.parse_group_name()?;
+                            self.groups += 1;
+                            self.names.push((name, self.groups));
+                            capture = Some(Some(self.groups));
+                        }
+                    }
+                }
+                c if c.is_ascii_alphabetic() || c == '-' => {
+                    // Modifier group (?ims-ims:...) or (?ims) scoped to
+                    // the rest of the enclosing group (approximated as
+                    // applying to the rest of this parse level).
+                    let mut negate = false;
+                    let mut nf = f;
+                    while let Some(c) = self.peek() {
+                        if c == '-' { negate = true; self.pos += 1; continue; }
+                        if !(c.is_ascii_alphabetic()) { break; }
+                        self.pos += 1;
+                        let v = !negate;
+                        match c {
+                            'i' => nf.i = v, 'm' => nf.m = v, 's' => nf.s = v,
+                            _ => return None,
+                        }
+                    }
+                    if self.eat(')') {
+                        // Rest-of-group modifiers: parse remainder with
+                        // new flags as a transparent group.
+                        let rest = self.parse_alt(nf)?;
+                        return Some(ReNode::Group(None, Box::new(rest)));
+                    }
+                    if !self.eat(':') { return None; }
+                    inner_flags = nf;
+                }
+                _ => return None,
+            }
+        } else {
+            self.groups += 1;
+            capture = Some(Some(self.groups));
+        }
+        let inner = self.parse_alt(inner_flags)?;
+        if !self.eat(')') { return None; }
+        Some(if let Some((behind, positive)) = look {
+            ReNode::Look(behind, positive, Box::new(inner))
+        } else if atomic {
+            ReNode::Atomic(Box::new(inner))
+        } else {
+            ReNode::Group(capture.unwrap(), Box::new(inner))
+        })
+    }
+    fn parse_group_name(&mut self) -> Option<String> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c == '>' { break; }
+            self.pos += 1;
+        }
+        if !self.eat('>') || self.pos == start + 1 { return None; }
+        Some(self.chars[start..self.pos - 1].iter().collect())
+    }
+    fn parse_class(&mut self, f: ReFlags) -> Option<ReNode> {
+        let negated = self.eat('^');
+        let mut items: Vec<ClassItem> = Vec::new();
+        let mut first = true;
+        loop {
+            let c = self.peek()?;
+            if c == ']' && !first { self.pos += 1; break; }
+            first = false;
+            let lo = self.parse_class_item(f)?;
+            // Range only between two single chars.
+            if self.peek() == Some('-') && self.peek2() != Some(']')
+                && self.peek2().is_some() {
+                if let ClassItem::Ch(a) = lo {
+                    self.pos += 1;
+                    if let ClassItem::Ch(b) = self.parse_class_item(f)? {
+                        items.push(ClassItem::Range(a, b));
+                        continue;
+                    }
+                    return None;
+                }
+            }
+            items.push(lo);
+        }
+        Some(ReNode::Class(negated, f.i, items))
+    }
+    fn parse_class_item(&mut self, f: ReFlags) -> Option<ClassItem> {
+        if self.peek() == Some('\\') {
+            self.pos += 1;
+            return match self.parse_escape(f, true)? {
+                ReNode::Char(c, _) => Some(ClassItem::Ch(c)),
+                ReNode::Class(_, _, mut items) if items.len() == 1 =>
+                    Some(items.pop().unwrap()),
+                _ => None,
+            };
+        }
+        Some(ClassItem::Ch(self.bump()?))
+    }
+    fn hex(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = v * 16 + self.bump()?.to_digit(16)?;
+        }
+        Some(v)
+    }
+    fn parse_escape(&mut self, f: ReFlags, in_class: bool) -> Option<ReNode> {
+        let c = self.bump()?;
+        let class1 = |item: ClassItem| ReNode::Class(false, f.i, vec![item]);
+        Some(match c {
+            'd' => class1(ClassItem::Digit(false)),
+            'D' => class1(ClassItem::Digit(true)),
+            'w' => class1(ClassItem::Word(false)),
+            'W' => class1(ClassItem::Word(true)),
+            's' => class1(ClassItem::Space(false)),
+            'S' => class1(ClassItem::Space(true)),
+            'b' if !in_class => ReNode::Boundary(true),
+            'B' if !in_class => ReNode::Boundary(false),
+            'b' => ReNode::Char('\u{8}', false),
+            'n' => ReNode::Char('\n', false),
+            'r' => ReNode::Char('\r', false),
+            't' => ReNode::Char('\t', false),
+            'v' => ReNode::Char('\u{b}', false),
+            'f' => ReNode::Char('\u{c}', false),
+            '0' if !self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) =>
+                ReNode::Char('\0', false),
+            'x' => {
+                let save = self.pos;
+                match self.hex(2).and_then(char::from_u32) {
+                    Some(ch) => ReNode::Char(ch, f.i),
+                    None => { self.pos = save; ReNode::Char('x', f.i) }
+                }
+            }
+            'u' => {
+                if self.eat('{') {
+                    let mut v = 0u32;
+                    let mut any = false;
+                    while let Some(d) = self.peek().and_then(|c| c.to_digit(16)) {
+                        v = v.checked_mul(16)?.checked_add(d)?;
+                        any = true;
+                        self.pos += 1;
+                    }
+                    if !any || !self.eat('}') { return None; }
+                    ReNode::Char(char::from_u32(v)?, f.i)
+                } else {
+                    let save = self.pos;
+                    match self.hex(4).and_then(char::from_u32) {
+                        Some(ch) => ReNode::Char(ch, f.i),
+                        None => { self.pos = save; ReNode::Char('u', f.i) }
+                    }
+                }
+            }
+            'c' if self.peek().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) => {
+                let code = (self.bump().unwrap() as u32) % 32;
+                ReNode::Char(char::from_u32(code)?, false)
+            }
+            'p' | 'P' if self.peek() == Some('{') => {
+                self.pos += 1;
+                let start = self.pos;
+                while let Some(ch) = self.peek() {
+                    if ch == '}' { break; }
+                    self.pos += 1;
+                }
+                if !self.eat('}') { return None; }
+                let prop: String = self.chars[start..self.pos - 1].iter().collect();
+                if !supported_prop(&prop) { return None; }
+                class1(ClassItem::Prop(prop, c == 'P'))
+            }
+            'k' if self.peek() == Some('<') && !in_class => {
+                self.pos += 1;
+                let name = self.parse_group_name()?;
+                // Resolved after parse via a placeholder group index
+                // encoded in names lookup at match time is complex;
+                // store as Backref with usize::MAX - position in a
+                // side table is avoided by resolving now against
+                // groups declared so far, else defer via name list.
+                match self.names.iter().find(|(n, _)| *n == name) {
+                    Some((_, idx)) => ReNode::Backref(*idx, f.i),
+                    None => {
+                        // Forward reference: record pending name; the
+                        // index is patched in FallbackRegex::parse.
+                        self.names.push((format!("\0pending:{}", name), 0));
+                        ReNode::Backref(usize::MAX - (self.names.len() - 1), f.i)
+                    }
+                }
+            }
+            '1'..='9' if !in_class => {
+                let mut n = c as usize - '0' as usize;
+                if let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
+                    let two = n * 10 + d as usize;
+                    if two <= self.total_groups {
+                        n = two;
+                        self.pos += 1;
+                    }
+                }
+                if n <= self.total_groups {
+                    ReNode::Backref(n, f.i)
+                } else {
+                    // Legacy octal escape.
+                    let mut v = n as u32;
+                    for _ in 0..2 {
+                        match self.peek().and_then(|c| c.to_digit(8)) {
+                            Some(d) if v * 8 + d <= 0o377 => {
+                                v = v * 8 + d;
+                                self.pos += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    ReNode::Char(char::from_u32(v)?, false)
+                }
+            }
+            // Identity escape (Annex B): the char itself.
+            other => ReNode::Char(other, f.i),
+        })
+    }
+}
+fn supported_prop(prop: &str) -> bool {
+    matches!(prop, "L" | "Letter" | "Lu" | "Ll" | "Lt" | "Lm" | "Lo"
+        | "N" | "Number" | "Nd" | "Nl" | "No" | "Alphabetic" | "Alpha"
+        | "White_Space" | "Whitespace" | "ASCII" | "Any" | "Assigned"
+        | "Uppercase" | "Lowercase" | "Control" | "Cc" | "P" | "Punctuation"
+        | "Z" | "Separator" | "S" | "Symbol" | "M" | "Mark" | "C" | "Other")
+}
+fn prop_matches(prop: &str, ch: char) -> bool {
+    match prop {
+        "L" | "Letter" | "Alphabetic" | "Alpha" => ch.is_alphabetic(),
+        "Lu" | "Uppercase" => ch.is_uppercase(),
+        "Ll" | "Lowercase" => ch.is_lowercase(),
+        "Lt" | "Lm" | "Lo" => ch.is_alphabetic() && !ch.is_uppercase()
+            && !ch.is_lowercase(),
+        "N" | "Number" => ch.is_numeric(),
+        "Nd" => ch.is_ascii_digit() || ch.to_digit(10).is_some(),
+        "Nl" | "No" => ch.is_numeric() && !ch.is_ascii_digit(),
+        "White_Space" | "Whitespace" => is_js_space(ch),
+        "ASCII" => ch.is_ascii(),
+        "Any" | "Assigned" => true,
+        "Control" | "Cc" => ch.is_control(),
+        "P" | "Punctuation" => ch.is_ascii_punctuation(),
+        "Z" | "Separator" => ch.is_whitespace() && !matches!(ch, '\n' | '\r' | '\t'),
+        "S" | "Symbol" => matches!(ch, '$' | '+' | '<' | '=' | '>' | '^' | '`'
+            | '|' | '~' | '¢'..='¥' | '©' | '®' | '°' | '±'),
+        "M" | "Mark" => ('\u{300}'..='\u{36f}').contains(&ch),
+        "C" | "Other" => ch.is_control(),
+        _ => false,
+    }
+}
+fn is_js_space(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}'
+        | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}'
+        | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+}
+fn is_word_char(ch: char) -> bool { ch.is_ascii_alphanumeric() || ch == '_' }
+fn char_eq(a: char, b: char, ci: bool) -> bool {
+    a == b || ci && a.to_lowercase().eq(b.to_lowercase())
+}
+fn class_matches(items: &[ClassItem], ch: char, ci: bool) -> bool {
+    items.iter().any(|item| match item {
+        ClassItem::Ch(c) => char_eq(*c, ch, ci),
+        ClassItem::Range(a, b) => (*a..=*b).contains(&ch)
+            || ci && ch.to_lowercase().any(|l| (*a..=*b).contains(&l))
+            || ci && ch.to_uppercase().any(|u| (*a..=*b).contains(&u)),
+        ClassItem::Digit(neg) => ch.is_ascii_digit() != *neg,
+        ClassItem::Word(neg) => is_word_char(ch) != *neg,
+        ClassItem::Space(neg) => is_js_space(ch) != *neg,
+        ClassItem::Prop(p, neg) => prop_matches(p, ch) != *neg,
+    })
+}
+type Caps = Vec<Option<(usize, usize)>>;
+struct ReCtx {
+    text: Vec<char>,
+    steps: usize,
+    exceeded: bool,
+}
+const RE_STEP_BUDGET: usize = 4_000_000;
+impl FallbackRegex {
+    fn parse(pattern: &str, flags: &str) -> Option<FallbackRegex> {
+        let chars: Vec<char> = pattern.chars().collect();
+        // Pre-count capture groups for backreference resolution.
+        let mut total = 0usize;
+        let mut in_class = false;
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' => i += 1,
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '(' if !in_class => {
+                    if chars.get(i + 1) == Some(&'?') {
+                        if chars.get(i + 2) == Some(&'<')
+                            && !matches!(chars.get(i + 3), Some('=') | Some('!')) {
+                            total += 1;
+                        }
+                    } else {
+                        total += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let mut p = ReParser { chars, pos: 0, groups: 0, names: Vec::new(),
+            total_groups: total };
+        let f = ReFlags { i: flags.contains('i'), m: flags.contains('m'),
+            s: flags.contains('s') };
+        let mut root = p.parse_alt(f)?;
+        if p.pos != p.chars.len() { return None; }
+        // Patch forward named backreferences.
+        let pending: Vec<(usize, String)> = p.names.iter().enumerate()
+            .filter(|(_, (n, _))| n.starts_with("\0pending:"))
+            .map(|(i, (n, _))| (i, n["\0pending:".len()..].to_string()))
+            .collect();
+        if !pending.is_empty() {
+            fn patch(node: &mut ReNode, map: &[(usize, usize)]) {
+                match node {
+                    ReNode::Backref(idx, _) if *idx > usize::MAX / 2 => {
+                        let slot = usize::MAX - *idx;
+                        if let Some((_, real)) = map.iter().find(|(s, _)| *s == slot) {
+                            *idx = *real;
+                        }
+                    }
+                    ReNode::Group(_, n) | ReNode::Atomic(n)
+                    | ReNode::Look(_, _, n) | ReNode::Repeat(n, ..) => patch(n, map),
+                    ReNode::Concat(ns) | ReNode::Alt(ns) =>
+                        ns.iter_mut().for_each(|n| patch(n, map)),
+                    _ => {}
+                }
+            }
+            let mut map = Vec::new();
+            for (slot, name) in &pending {
+                let real = p.names.iter()
+                    .find(|(n, _)| n == name).map(|(_, idx)| *idx)?;
+                map.push((*slot, real));
+            }
+            patch(&mut root, &map);
+        }
+        let names = p.names.into_iter()
+            .filter(|(n, _)| !n.starts_with('\0')).collect();
+        Some(FallbackRegex { root, group_count: p.groups, names })
+    }
+    fn find(&self, text: &str, from_byte: usize, sticky: bool)
+        -> Option<RegexMatch> {
+        let chars: Vec<char> = text.chars().collect();
+        let byte_offsets: Vec<usize> = text.char_indices()
+            .map(|(b, _)| b).chain([text.len()]).collect();
+        let from_char = byte_offsets.iter().position(|b| *b >= from_byte)
+            .unwrap_or(chars.len());
+        let mut ctx = ReCtx { text: chars, steps: 0, exceeded: false };
+        let last_start = if sticky { from_char } else { ctx.text.len() };
+        for start in from_char..=last_start {
+            let mut caps: Caps = vec![None; self.group_count + 1];
+            let mut end_pos = None;
+            let ok = re_run(&self.root, &mut ctx, start, &mut caps,
+                &mut |_, pos, _| { end_pos = Some(pos); true });
+            if ctx.exceeded {
+                throw_value(Value::object(vec![
+                    ("name".into(), Value::Str("RangeError".into())),
+                    ("message".into(), Value::Str(
+                        "RegExp step budget exceeded (catastrophic backtracking)"
+                            .into())),
+                ]));
+            }
+            if ok {
+                let end = end_pos.unwrap_or(start);
+                caps[0] = Some((start, end));
+                let groups = caps.iter().map(|c| c.map(|(a, b)| {
+                    ctx.text[a..b].iter().collect::<String>()
+                })).collect();
+                let spans = caps.iter().map(|c| c.map(|(a, b)| {
+                    (byte_offsets[a], byte_offsets[b])
+                })).collect();
+                let named = self.names.iter().map(|(name, idx)| {
+                    (name.clone(), caps.get(*idx).copied().flatten()
+                        .map(|(a, b)| Value::Str(
+                            ctx.text[a..b].iter().collect()))
+                        .unwrap_or(Value::Undefined))
+                }).collect();
+                let named_spans = self.names.iter().map(|(name, idx)| {
+                    (name.clone(), caps.get(*idx).copied().flatten()
+                        .map(|(a, b)| (byte_offsets[a], byte_offsets[b])))
+                }).collect();
+                return Some(RegexMatch {
+                    start: byte_offsets[start], end: byte_offsets[end],
+                    groups, spans, named, named_spans });
+            }
+        }
+        None
+    }
+}
+type ReCont<'a> = &'a mut dyn FnMut(&mut ReCtx, usize, &mut Caps) -> bool;
+fn re_run(node: &ReNode, ctx: &mut ReCtx, pos: usize, caps: &mut Caps,
+          k: ReCont) -> bool {
+    ctx.steps += 1;
+    if ctx.steps > RE_STEP_BUDGET { ctx.exceeded = true; return false; }
+    match node {
+        ReNode::Empty => k(ctx, pos, caps),
+        ReNode::Char(c, ci) => pos < ctx.text.len()
+            && char_eq(*c, ctx.text[pos], *ci) && k(ctx, pos + 1, caps),
+        ReNode::Any(dotall) => pos < ctx.text.len()
+            && (*dotall || !matches!(ctx.text[pos],
+                '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            && k(ctx, pos + 1, caps),
+        ReNode::Class(negated, ci, items) => pos < ctx.text.len()
+            && (class_matches(items, ctx.text[pos], *ci) != *negated)
+            && k(ctx, pos + 1, caps),
+        ReNode::Start(m) => (pos == 0 || *m && pos > 0
+            && matches!(ctx.text[pos - 1], '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            && k(ctx, pos, caps),
+        ReNode::End(m) => (pos == ctx.text.len() || *m && pos < ctx.text.len()
+            && matches!(ctx.text[pos], '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            && k(ctx, pos, caps),
+        ReNode::Boundary(want) => {
+            let before = pos > 0 && is_word_char(ctx.text[pos - 1]);
+            let after = pos < ctx.text.len() && is_word_char(ctx.text[pos]);
+            ((before != after) == *want) && k(ctx, pos, caps)
+        }
+        ReNode::Group(idx, inner) => match idx {
+            None => re_run(inner, ctx, pos, caps, k),
+            Some(idx) => {
+                let saved = caps.get(*idx).copied().flatten();
+                let idx = *idx;
+                let ok = re_run(inner, ctx, pos, caps,
+                    &mut |ctx, end, caps| {
+                        let prev = caps[idx];
+                        caps[idx] = Some((pos, end));
+                        if k(ctx, end, caps) { true }
+                        else { caps[idx] = prev; false }
+                    });
+                if !ok && idx < caps.len() { caps[idx] = saved; }
+                ok
+            }
+        },
+        ReNode::Concat(nodes) => re_run_seq(nodes, 0, ctx, pos, caps, k),
+        ReNode::Alt(alts) => {
+            for alt in alts {
+                let saved = caps.clone();
+                if re_run(alt, ctx, pos, caps, k) { return true; }
+                *caps = saved;
+                if ctx.exceeded { return false; }
+            }
+            false
+        }
+        ReNode::Repeat(inner, min, max, greedy, possessive) => {
+            if *possessive {
+                // Consume maximally once; failure of the continuation
+                // does not backtrack into the repetition.
+                let mut best: Option<(usize, Caps)> = None;
+                let saved = caps.clone();
+                re_repeat(inner, *min, *max, true, 0, ctx, pos, caps,
+                    &mut |_, end, caps| {
+                        best = Some((end, caps.clone()));
+                        true
+                    });
+                match best {
+                    Some((end, mut bcaps)) => {
+                        let ok = k(ctx, end, &mut bcaps);
+                        if ok { *caps = bcaps; }
+                        ok
+                    }
+                    None => { *caps = saved; false }
+                }
+            } else {
+                re_repeat(inner, *min, *max, *greedy, 0, ctx, pos, caps, k)
+            }
+        }
+        ReNode::Atomic(inner) => {
+            let mut best: Option<(usize, Caps)> = None;
+            let saved = caps.clone();
+            re_run(inner, ctx, pos, caps, &mut |_, end, caps| {
+                best = Some((end, caps.clone()));
+                true
+            });
+            match best {
+                Some((end, mut bcaps)) => {
+                    let ok = k(ctx, end, &mut bcaps);
+                    if ok { *caps = bcaps; }
+                    ok
+                }
+                None => { *caps = saved; false }
+            }
+        }
+        ReNode::Look(behind, positive, inner) => {
+            if !behind {
+                if *positive {
+                    let saved = caps.clone();
+                    let mut hit: Option<Caps> = None;
+                    re_run(inner, ctx, pos, caps, &mut |_, _, caps| {
+                        hit = Some(caps.clone());
+                        true
+                    });
+                    match hit {
+                        Some(mut hcaps) => {
+                            let ok = k(ctx, pos, &mut hcaps);
+                            if ok { *caps = hcaps; } else { *caps = saved; }
+                            ok
+                        }
+                        None => { *caps = saved; false }
+                    }
+                } else {
+                    let saved = caps.clone();
+                    let hit = re_run(inner, ctx, pos, caps,
+                        &mut |_, _, _| true);
+                    *caps = saved;
+                    !hit && k(ctx, pos, caps)
+                }
+            } else {
+                // Match ending exactly at pos; earliest start first so
+                // greedy captures span as in JS ((?<=(a+))b -> "aa").
+                let mut hit: Option<Caps> = None;
+                for start in 0..=pos {
+                    let mut trial = caps.clone();
+                    let ok = re_run(inner, ctx, start, &mut trial,
+                        &mut |_, end, _| end == pos);
+                    if ok { hit = Some(trial); break; }
+                    if ctx.exceeded { break; }
+                }
+                if *positive {
+                    match hit {
+                        Some(mut hcaps) => {
+                            let saved = caps.clone();
+                            let ok = k(ctx, pos, &mut hcaps);
+                            if ok { *caps = hcaps; } else { *caps = saved; }
+                            ok
+                        }
+                        None => false,
+                    }
+                } else {
+                    hit.is_none() && k(ctx, pos, caps)
+                }
+            }
+        }
+        ReNode::Backref(idx, ci) => {
+            let span = caps.get(*idx).copied().flatten();
+            match span {
+                None => k(ctx, pos, caps), // unmatched group matches empty
+                Some((a, b)) => {
+                    let len = b - a;
+                    if pos + len > ctx.text.len() { return false; }
+                    let want: Vec<char> = ctx.text[a..b].to_vec();
+                    if (0..len).all(|j| char_eq(want[j], ctx.text[pos + j], *ci)) {
+                        k(ctx, pos + len, caps)
+                    } else { false }
+                }
+            }
+        }
+    }
+}
+fn re_run_seq(nodes: &[ReNode], idx: usize, ctx: &mut ReCtx, pos: usize,
+              caps: &mut Caps, k: ReCont) -> bool {
+    if idx >= nodes.len() { return k(ctx, pos, caps); }
+    re_run(&nodes[idx], ctx, pos, caps,
+        &mut |ctx, next, caps| re_run_seq(nodes, idx + 1, ctx, next, caps, k))
+}
+fn re_collect_groups(node: &ReNode, out: &mut Vec<usize>) {
+    match node {
+        ReNode::Group(Some(idx), inner) => { out.push(*idx); re_collect_groups(inner, out); }
+        ReNode::Group(None, inner) | ReNode::Atomic(inner)
+        | ReNode::Look(_, _, inner) | ReNode::Repeat(inner, ..) =>
+            re_collect_groups(inner, out),
+        ReNode::Concat(ns) | ReNode::Alt(ns) =>
+            ns.iter().for_each(|n| re_collect_groups(n, out)),
+        _ => {}
+    }
+}
+fn re_repeat(inner: &ReNode, min: u32, max: Option<u32>, greedy: bool,
+             count: u32, ctx: &mut ReCtx, pos: usize, caps: &mut Caps,
+             k: ReCont) -> bool {
+    ctx.steps += 1;
+    if ctx.steps > RE_STEP_BUDGET { ctx.exceeded = true; return false; }
+    let can_more = max.map(|m| count < m).unwrap_or(true);
+    let try_more = |ctx: &mut ReCtx, caps: &mut Caps, k: ReCont| -> bool {
+        if !can_more { return false; }
+        let saved = caps.clone();
+        // JS clears captures inside a quantified atom before each
+        // iteration ((?:(a)|(b))+\1 does not see stale group 1).
+        let mut inner_groups = Vec::new();
+        re_collect_groups(inner, &mut inner_groups);
+        for idx in inner_groups {
+            if idx < caps.len() { caps[idx] = None; }
+        }
+        let ok = re_run(inner, ctx, pos, caps, &mut |ctx, next, caps| {
+            if next == pos {
+                // Empty iteration: counts toward min, then stops
+                // (JS RepeatMatcher) instead of looping forever.
+                if count + 1 >= min { k(ctx, next, caps) } else { false }
+            } else {
+                re_repeat(inner, min, max, greedy, count + 1, ctx, next, caps, k)
+            }
+        });
+        if !ok { *caps = saved; }
+        ok
+    };
+    if count < min {
+        return try_more(ctx, caps, k);
+    }
+    if greedy {
+        try_more(ctx, caps, &mut *k) || k(ctx, pos, caps)
     } else {
-        re.captures_at(text, from_byte)
-    }?;
-    let whole = caps.get(0)?;
-    let groups = (0..caps.len()).map(|i| caps.get(i)
-        .map(|m| m.as_str().to_string())).collect();
-    let named = re.capture_names().flatten().map(|name| {
-        (name.to_string(), caps.name(name)
-            .map(|m| Value::Str(m.as_str().to_string()))
-            .unwrap_or(Value::Undefined))
-    }).collect();
-    Some(RegexMatch { start: whole.start(), end: whole.end(), groups, named })
+        k(ctx, pos, caps) || try_more(ctx, caps, k)
+    }
 }
 fn char_index(text: &str, byte: usize) -> f64 {
     text[..byte.min(text.len())].chars().count() as f64
@@ -1757,7 +2597,7 @@ fn char_index(text: &str, byte: usize) -> f64 {
 fn byte_index(text: &str, char_idx: usize) -> usize {
     text.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(text.len())
 }
-fn exec_result(m: &RegexMatch, text: &str) -> Value {
+fn exec_result(m: &RegexMatch, text: &str, flags: &str) -> Value {
     let mut pairs: Vec<(String, Value)> = m.groups.iter().enumerate()
         .map(|(i, g)| (i.to_string(), g.clone().map(Value::Str)
             .unwrap_or(Value::Undefined))).collect();
@@ -1766,6 +2606,25 @@ fn exec_result(m: &RegexMatch, text: &str) -> Value {
     pairs.push(("input".into(), Value::Str(text.to_string())));
     pairs.push(("groups".into(), if m.named.is_empty() { Value::Undefined }
         else { Value::object(m.named.clone()) }));
+    if flags.contains('d') {
+        let span_value = |s: &Option<(usize, usize)>| s
+            .map(|(a, b)| Value::array(vec![
+                Value::Num(char_index(text, a)),
+                Value::Num(char_index(text, b))]))
+            .unwrap_or(Value::Undefined);
+        let items: Vec<Value> = m.spans.iter().map(span_value).collect();
+        let mut indices: Vec<(String, Value)> = items.iter().enumerate()
+            .map(|(i, v)| (i.to_string(), v.clone())).collect();
+        indices.push(("length".into(), Value::Num(m.spans.len() as f64)));
+        indices.push(("__tagged".into(), Value::array(items)));
+        indices.push(("groups".into(), if m.named_spans.is_empty() {
+            Value::Undefined
+        } else {
+            Value::object(m.named_spans.iter()
+                .map(|(n, s)| (n.clone(), span_value(s))).collect())
+        }));
+        pairs.push(("indices".into(), Value::object(indices)));
+    }
     pairs.push(("__entries".into(), Value::array(m.groups.iter()
         .map(|g| g.clone().map(Value::Str).unwrap_or(Value::Undefined))
         .collect())));
@@ -1779,8 +2638,8 @@ fn regex_exec(obj: &Value, text: &str) -> Option<RegexMatch> {
     let re = regex_compile(&pat, &flags).unwrap_or_else(|| throw_value(
         Value::object(vec![("name".into(), Value::Str("SyntaxError".into())),
             ("message".into(), Value::Str(format!(
-                "unsupported RegExp /{}/{}: lookaround/backreference/atomic \
-                 constructs have no Rust regex equivalent", pat, flags)))])));
+                "unsupported RegExp /{}/{}: no engine accepts this pattern \
+                 (v flag or unsupported construct)", pat, flags)))])));
     let stateful = flags.contains('g') || flags.contains('y');
     let from = if stateful {
         byte_index(text, obj.get("lastIndex").to_num().max(0.0) as usize)
@@ -1804,7 +2663,7 @@ fn regex_method(obj: &Value, name: &str, args: &[Value]) -> Value {
         "exec" => {
             let text = arg(args, 0).to_string_js();
             match regex_exec(obj, &text) {
-                Some(m) => exec_result(&m, &text),
+                Some(m) => exec_result(&m, &text, &regex_parts(obj).1),
                 None => Value::Null,
             }
         }
@@ -2086,6 +2945,9 @@ pub fn json_stringify(v: &Value) -> String {
             other => json_stringify(other),
         }).collect::<Vec<_>>().join(",")),
         Value::Object(o) => {
+            if let Value::Array(a) = v.get("__tagged") {
+                return json_stringify(&Value::Array(a));
+            }
             let parts: Vec<String> = o.lock().unwrap().clone().iter()
                 .filter(|(k, v)| !k.starts_with("__")
                     && !matches!(v, Value::Undefined | Value::Func(_) | Value::FuncMut(_)))
@@ -2259,7 +3121,8 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
             Value::object(pairs) }),
         ("Object", "freeze") | ("Object", "seal") => f(|a| arg(a, 0)),
         ("Object", "is") => f(|a| Value::Bool(arg(a, 0).strict_eq(&arg(a, 1)))),
-        ("Array", "isArray") => f(|a| Value::Bool(matches!(arg(a, 0), Value::Array(_)))),
+        ("Array", "isArray") => f(|a| Value::Bool(matches!(arg(a, 0), Value::Array(_))
+            || !matches!(arg(a, 0).get("__tagged"), Value::Undefined))),
         ("Array", "from") => f(|a| {
             let items = arg(a, 0).iter_values();
             let map = arg(a, 1);
@@ -2270,6 +3133,19 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("Array", "of") => f(|a| Value::array(a.to_vec())),
         ("String", "fromCharCode") => f(|a| Value::Str(a.iter()
             .filter_map(|v| char::from_u32(v.to_num() as u32)).collect())),
+        ("String", "raw") => f(|a| {
+            let strings = arg(a, 0);
+            let raw = strings.get("raw");
+            let parts = if matches!(raw, Value::Undefined) {
+                strings.iter_values()
+            } else { raw.iter_values() };
+            let mut out = String::new();
+            for (i, part) in parts.iter().enumerate() {
+                out.push_str(&part.to_string_js());
+                if i + 1 < a.len() { out.push_str(&a[i + 1].to_string_js()); }
+            }
+            Value::Str(out)
+        }),
         ("Number", "isInteger") => f(|a| { let n = arg(a, 0).to_num();
             Value::Bool(n.is_finite() && n.fract() == 0.0) }),
         ("Number", "isNaN") => f(|a| Value::Bool(arg(a, 0).to_num().is_nan())),
@@ -17405,6 +18281,9 @@ pub fn host_log() -> Vec<String> {
 // ---- Workflow 2 spellings (same semantics, one canonical Value) ----
 pub fn __rt_regex(pattern: &str, flags: &str) -> Value {
     regex_new(pattern, flags)
+}
+pub fn __rt_tagged_strings(cooked: &[&str], raw: &[&str]) -> Value {
+    tagged_strings(cooked, raw)
 }
 pub fn __rt_instanceof(v: &Value, name: &str) -> Value {
     instanceof_named(v, name)
