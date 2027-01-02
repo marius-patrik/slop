@@ -297,6 +297,9 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
                   wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length,
                   bins };
       log(`  wf2: ${wf2.components.length} components in ${bins.length} bins, ${wf2.losses.length} losses`);
+      // Emitted code is on disk; retaining every component string
+      // through bundle emission OOMs at app scale.
+      for (const c of wf2.components) c.code = "";
     } else {
       wfLosses.push({ tier: "T2", construct: "convert/wf2-no-ir", file: "", line: 0,
         message: "frontend adapter returned no IR; components not emitted to Rust" });
