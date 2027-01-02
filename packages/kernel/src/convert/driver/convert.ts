@@ -243,21 +243,28 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
         surfaceNodePath: join(slopRoot, "packages", "surfaces", "crates", "surface-node"),
         // Components call the real Workflow 1 functions crate; one Value.
         wf1: { crateName: "converted-app", path: "../functions-rust" },
+        // Partition components into topo-ordered bin crates (module
+        // SCCs atomic) like wf1: one 212MB crate OOMs rustc.
+        maxModulesPerCrate: 400,
+        maxSourceBytesPerCrate: 4_000_000,
       });
       wfLosses.push(...normalizeLosses(wf2.losses));
       // make generated crates standalone: point at copied surfaces crate
-      for (const rel of ["components-rust",
-          join("functions-rust", "__slop", "crates", "slop-rt")]) {
+      for (const [rel, surfaceRel] of [
+          ["components-rust", "../crates/surfaces/crates/surface-node"],
+          [join("components-rust", "crates", wf2.rtCrate),
+           "../../../crates/surfaces/crates/surface-node"],
+          [join("functions-rust", "__slop", "crates", "slop-rt"),
+           "../../../../crates/surfaces/crates/surface-node"]] as const) {
         const manifest = join(outDir, rel, "Cargo.toml");
         writeFileSync(manifest, readFileSync(manifest, "utf8")
           .replace(join(slopRoot, "packages", "surfaces", "crates", "surface-node"),
-                   rel === "components-rust"
-                     ? "../crates/surfaces/crates/surface-node"
-                     : "../../../../crates/surfaces/crates/surface-node"));
+                   surfaceRel));
       }
       wf2Info = { remBase, components: wf2.components.length, losses: wf2.losses.length,
-                  wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length };
-      log(`  wf2: ${wf2.components.length} components, ${wf2.losses.length} losses`);
+                  wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length,
+                  bins: wf2.bins };
+      log(`  wf2: ${wf2.components.length} components in ${wf2.bins.length} bins, ${wf2.losses.length} losses`);
     } else {
       wfLosses.push({ tier: "T2", construct: "convert/wf2-no-ir", file: "", line: 0,
         message: "frontend adapter returned no IR; components not emitted to Rust" });
