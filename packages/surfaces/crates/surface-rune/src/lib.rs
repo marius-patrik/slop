@@ -844,7 +844,9 @@ pub fn losses_with(root: &Node, state: &RuneState) -> Vec<Loss> {
         }
     }
     collect(&resolved, &mut out);
-    out
+    // Variant-extra losses report by class (same declaration on many
+    // nodes = one named loss with its count), not per node.
+    surface_node::resolve::dedupe_variant_extra_losses(out)
 }
 
 fn collect(n: &Node, out: &mut Vec<Loss>) {
