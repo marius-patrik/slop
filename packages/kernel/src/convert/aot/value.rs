@@ -12,6 +12,52 @@ use std::hash::{Hash, Hasher};
 
 pub use surface_node::{Color, Edges, Handler, Inset, Kind, Length, Node, Style};
 
+/// Spread-prop handlers (`{...props}` carrying onOpenChange etc.) have
+/// no static handler id: registering the closure here gives the node a
+/// stable dispatch id, and component dispatch falls back to this
+/// registry for ids it does not own. One registry, derived ids.
+/// Rendered roots recorded by react-dom/client createRoot: the
+/// surface host picks the tree up from here.
+pub static HOST_ROOTS: std::sync::LazyLock<Mutex<Vec<(Value, Value)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static SPREAD_HANDLERS: std::sync::LazyLock<Mutex<Vec<(String, Value)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static SPREAD_HANDLER_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub fn register_spread_handler(event: &str, f: Value) -> Handler {
+    let n = SPREAD_HANDLER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("__spread_h{}", n);
+    SPREAD_HANDLERS.lock().unwrap().push((id.clone(), f));
+    Handler { event: event.to_string(), name: id }
+}
+pub fn dispatch_spread_handler(id: &str, event: Value) -> Value {
+    if id.starts_with("__compound_act:") {
+        // Compound-primitive activation: state transition in
+        // surface-node, chained component handlers returned for the
+        // generated dispatch to run (change handlers, member click).
+        let chain = surface_node::compound_apply(id);
+        let items: Vec<Value> = chain.into_iter().map(|(h, payload)| {
+            Value::array(vec![Value::str(h), json_to_value(&payload)])
+        }).collect();
+        return Value::object(vec![("__chain".into(), Value::array(items))]);
+    }
+    let f = SPREAD_HANDLERS.lock().unwrap().iter()
+        .find(|(k, _)| k == id).map(|(_, v)| v.clone());
+    match f { Some(f) => f.call(&[event]), None => Value::Undefined }
+}
+pub fn json_to_value(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => Value::Num(n.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(s) => Value::str(s.clone()),
+        serde_json::Value::Array(a) =>
+            Value::array(a.iter().map(json_to_value).collect()),
+        serde_json::Value::Object(o) => Value::object(
+            o.iter().map(|(k, v)| (k.clone(), json_to_value(v))).collect()),
+    }
+}
+
 #[derive(Clone)]
 pub enum Value {
     Undefined,
@@ -482,7 +528,15 @@ impl Value {
                 Value::Undefined | Value::Null => String::new(),
                 other => other.to_string_js(),
             }).collect::<Vec<_>>().join(","),
-            Value::Object(_) => "[object Object]".into(),
+            Value::Object(_) => {
+                let tagged = self.get("__tagged");
+                if let Value::Array(a) = tagged {
+                    a.lock().unwrap().clone().iter().map(|v| match v {
+                        Value::Undefined | Value::Null => String::new(),
+                        other => other.to_string_js(),
+                    }).collect::<Vec<_>>().join(",")
+                } else { "[object Object]".into() }
+            }
             Value::Func(_) | Value::FuncMut(_) => "[function]".into(),
             Value::Promise(_) => "[object Promise]".into(),
             Value::Node(_) => "[node]".into(),
@@ -617,6 +671,15 @@ impl Value {
                         }
                     }
                 }
+                if !key.starts_with("__get_") && !key.starts_with("__set_") {
+                    let gk = format!("__get_{}", key);
+                    if let Some(g) = pairs.iter().find(|(k, _)| *k == gk)
+                        .map(|(_, v)| v.clone()) {
+                        drop(pairs);
+                        if g.is_callable() { return g.call(&[]); }
+                        return Value::Undefined;
+                    }
+                }
                 pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
                     .unwrap_or(Value::Undefined)
             }
@@ -660,6 +723,15 @@ impl Value {
         }
         match self {
             Value::Object(o) => {
+                if !key.starts_with("__get_") && !key.starts_with("__set_") {
+                    let sk = format!("__set_{}", key);
+                    let setter = { let pairs = o.lock().unwrap();
+                        pairs.iter().find(|(k, _)| *k == sk)
+                            .map(|(_, v)| v.clone()) };
+                    if let Some(f) = setter {
+                        if f.is_callable() { f.call(&[val.clone()]); return val; }
+                    }
+                }
                 let mut pairs = o.lock().unwrap();
                 if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == key) { slot.1 = val.clone(); }
                 else { pairs.push((key.to_string(), val.clone())); }
@@ -722,10 +794,18 @@ impl Value {
             Value::Str(s) => serde_json::Value::String(s.clone()),
             Value::Array(a) => serde_json::Value::Array(
                 a.lock().unwrap().clone().iter().map(|v| v.to_json()).collect()),
-            Value::Object(o) => serde_json::Value::Object(
-                o.lock().unwrap().clone().iter()
-                    .filter(|(k, _)| !k.starts_with("__"))
-                    .map(|(k, v)| (k.clone(), v.to_json())).collect()),
+            Value::Object(o) => {
+                let tagged = self.get("__tagged");
+                if let Value::Array(a) = tagged {
+                    serde_json::Value::Array(a.lock().unwrap().clone()
+                        .iter().map(|v| v.to_json()).collect())
+                } else {
+                    serde_json::Value::Object(
+                        o.lock().unwrap().clone().iter()
+                            .filter(|(k, _)| !k.starts_with("__"))
+                            .map(|(k, v)| (k.clone(), v.to_json())).collect())
+                }
+            }
             _ => serde_json::Value::String(self.to_string_js()),
         }
     }
@@ -752,6 +832,24 @@ impl Value {
             Value::Num(n) => Node::text(fmt_num(*n)),
             Value::Object(_) if self.get("__jsx").truthy() =>
                 jsx_to_node(self),
+            // Element objects (createElement, host icon/embed
+            // values, useRender): render their type with their
+            // props. Without this a component returning an element
+            // object — a lucide glyph reached through an icon map,
+            // a base-ui compound member — inserted as the text
+            // "[object Object]" instead of a real node.
+            Value::Object(_) if self.get("__element").truthy() =>
+                __rt_render_dynamic_component(self, Value::Undefined,
+                    "element"),
+            // An async component / lazy host result is a Promise in
+            // child position: React suspends (renders the fallback,
+            // here nothing yet) — never the JS stringification
+            // "[object Promise]" as visible text (7 stray texts in
+            // the shell tree). Settled values render their value.
+            Value::Promise(p) => match p.peek() {
+                Some(Ok(v)) => v.to_node_shallow(),
+                _ => Node::new(Kind::Fragment),
+            },
             other => Node::text(other.to_string_js()),
         }
     }
@@ -764,6 +862,8 @@ impl Value {
                     let len = self.get("length").to_num() as usize;
                     return (0..len).map(|i| self.get(&i.to_string())).collect();
                 }
+                let tagged = self.get("__tagged");
+                if let Value::Array(a) = tagged { return a.lock().unwrap().clone(); }
                 let entries = self.get("__entries");
                 if let Value::Array(a) = entries { return a.lock().unwrap().clone(); }
                 let set = self.get("__set");
@@ -775,8 +875,20 @@ impl Value {
     }
     pub fn keys(&self) -> Vec<String> {
         match self {
-            Value::Object(o) => o.lock().unwrap().iter().map(|(k, _)| k.clone())
-                .filter(|k| !k.starts_with("__")).collect(),
+            Value::Object(o) => {
+                let pairs = o.lock().unwrap();
+                let tagged = pairs.iter().any(|(k, _)| k == "__tagged");
+                let mut ks: Vec<String> = pairs.iter().map(|(k, _)| k.clone())
+                    .filter(|k| !k.starts_with("__")
+                        && !(tagged && k == "length")).collect();
+                for (k, _) in pairs.iter() {
+                    if let Some(n) = k.strip_prefix("__get_")
+                        .or_else(|| k.strip_prefix("__set_")) {
+                        if !ks.iter().any(|x| x == n) { ks.push(n.to_string()); }
+                    }
+                }
+                ks
+            }
             Value::Array(a) => (0..a.lock().unwrap().len()).map(|i| i.to_string()).collect(),
             Value::Str(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
             _ => Vec::new(),
@@ -915,7 +1027,8 @@ pub fn instanceof_named(v: &Value, name: &str) -> Value {
             && !matches!(v.get("message"), Value::Undefined),
         "Date" => !matches!(v.get("__date_ms"), Value::Undefined),
         "RegExp" => !matches!(v.get("__regex"), Value::Undefined),
-        "Array" => matches!(v, Value::Array(_)),
+        "Array" => matches!(v, Value::Array(_))
+            || !matches!(v.get("__tagged"), Value::Undefined),
         "Map" => !matches!(v.get("__entries"), Value::Undefined),
         "Set" => !matches!(v.get("__set"), Value::Undefined),
         "Promise" => matches!(v, Value::Promise(_)),
@@ -928,6 +1041,10 @@ pub fn instanceof_named(v: &Value, name: &str) -> Value {
         "ArrayBuffer" => !matches!(v.get("__arraybuffer"), Value::Undefined),
         "DataView" => !matches!(v.get("__dataview"), Value::Undefined),
         "String" | "Number" | "Boolean" => false,
+        "Service" | "PluginService" =>
+            v.get("__cordis_service").truthy()
+            || !matches!(v.get("__class"), Value::Undefined)
+                && v.get("ctx").get("__cordis_state").to_num() > 0.0,
         other => v.get("__class").to_string_js() == other,
     };
     Value::Bool(yes)
@@ -957,11 +1074,26 @@ pub fn jsx(tag: Value, attrs: Value, children: Value) -> Value {
 pub fn jsx_to_node(el: &Value) -> Node {
     let tag = el.get("kind");
     let attrs = el.get("attrs");
-    let children: Vec<Node> = el.get("children").iter_values().iter()
-        .map(|c| c.to_node_shallow()).collect();
+    // React createElement semantics: spread-carried children in
+    // attrs survive unless explicit JSX children were written.
+    // Self-closing spread forwards (<Primitive {...props}/>) carry
+    // real children in props with an empty explicit array; the
+    // empty array must not clobber them (menubar/omnibar texts).
+    let explicit = el.get("children");
+    let effective = if explicit.iter_values().is_empty() {
+        match attrs.get("children") {
+            Value::Undefined => explicit.clone(),
+            Value::Array(_) => attrs.get("children"),
+            other => Value::arr(vec![other]),
+        }
+    } else { explicit.clone() };
+    // Children materialize only for host/string tags below:
+    // a Func tag receives them as values and renders them itself;
+    // materializing here too re-renders every subtree per level
+    // (exponential once spread children survive).
     let props = {
         let p = attrs.shallow_clone();
-        p.set("children", el.get("children"));
+        p.set("children", effective.clone());
         p
     };
     let mut node = match &tag {
@@ -996,6 +1128,19 @@ pub fn jsx_to_node(el: &Value) -> Node {
                     serde_json::json!(name));
                 return n;
             }
+            // A host component value is callable: icons, compound
+            // members and embeds return their element/node. Call
+            // it; only a host with no element semantics (provider,
+            // context) falls back to rendering its children.
+            let result = tag.call(&[props.clone()]);
+            if !matches!(result, Value::Undefined | Value::Null) {
+                let mut n = result.to_node_shallow();
+                if !n.attrs.contains_key("component") {
+                    n.attrs.insert("component".to_string(),
+                        serde_json::json!(name));
+                }
+                return n;
+            }
             let kind = if name.contains("DragOverlay") {
                 Kind::Overlay
             } else { Kind::Fragment };
@@ -1017,19 +1162,55 @@ pub fn jsx_to_node(el: &Value) -> Node {
         }
         _ => Node::new(Kind::Fragment),
     };
-    node.children = children;
+    node.children = effective.iter_values().iter()
+        .map(|c| c.to_node_shallow()).collect();
+    // Closed compound Root (menu/popover/dialog/tooltip): Portal/
+    // Popup content is not rendered until open (Base UI/Radix
+    // semantics); Trigger siblings stay. Uncontrolled = closed.
+    if let Value::Str(name) = &tag {
+        if name.ends_with("-root")
+            && !attrs.get("open").truthy()
+            && !attrs.get("defaultOpen").truthy() {
+            node.children.retain(|c| {
+                let t = c.attrs.get("tag")
+                    .and_then(|v| v.as_str()).unwrap_or("");
+                !(t.ends_with("-portal") || t.ends_with("-popup")
+                    || t.ends_with("-positioner")
+                    || t.ends_with("-backdrop")
+                    || t.ends_with("-content"))
+            });
+        }
+    }
     if let Value::Object(pairs) = &attrs {
         for (k, v) in pairs.lock().unwrap().clone() {
             match k.as_str() {
                 "__style" => {
                     if let Value::Object(decls) = &v {
                         for (prop, val) in decls.lock().unwrap().clone() {
-                            node.style.extra.insert(prop,
+                            // React style keys are camelCase; the
+                            // surface resolver keys on kebab-case.
+                            node.style.extra.insert(
+                                __rt_property_name(&prop),
                                 val.to_string_js());
                         }
                     }
                 }
-                "className" | "style" => {}
+                // Runtime elements (useRender/mergeProps, createElement)
+                // carry className/style as props: apply them like JSX
+                // emission does instead of dropping (sidebar menu
+                // buttons lost their cva flex/items-center base).
+                "className" | "class" => {
+                    __rt_apply_registered_class(&mut node.style, &v);
+                }
+                "style" => {
+                    if let Value::Object(decls) = &v {
+                        for (prop, val) in decls.lock().unwrap().clone() {
+                            node.style.extra.insert(
+                                __rt_property_name(&prop),
+                                val.to_string_js());
+                        }
+                    }
+                }
                 _ if k.starts_with("on") && v.is_callable() => {}
                 _ => {
                     node.attrs.insert(k, v.to_json());
@@ -1209,6 +1390,9 @@ pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
     }
     // Map / Set / Date / RegExp markers
     if let Value::Object(_) = obj {
+        if let Value::Array(a) = obj.get("__tagged") {
+            return array_method(&a, name, args);
+        }
         let entries = obj.get("__entries");
         if let Value::Array(_) = entries {
             return map_method(obj, name, args);
@@ -1267,7 +1451,15 @@ pub fn call_method(obj: &Value, name: &str, args: &[Value]) -> Value {
         },
         Value::Object(_) => match name {
             "hasOwnProperty" => Value::Bool(obj.keys().contains(&arg(args, 0).to_string_js())),
-            "toString" => Value::Str(obj.to_string_js()),
+            "toString" | "valueOf" => {
+                // An own toString/valueOf (Buffer, host objects) wins
+                // over Object.prototype.
+                let m = obj.get(name);
+                if m.is_func() { m.call(args) }
+                else if name == "toString" {
+                    Value::Str(obj.to_string_js())
+                } else { obj.clone() }
+            }
             _ => {
                 let m = obj.get(name);
                 if m.is_func() { m.call(args) } else { Value::Undefined }
@@ -1525,7 +1717,9 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
                 // String pattern: $ substitution / function replacer apply.
                 let fake = |start: usize| RegexMatch {
                     start, end: start + needle.len(),
-                    groups: vec![Some(needle.clone())], named: vec![],
+                    groups: vec![Some(needle.clone())],
+                    spans: vec![Some((start, start + needle.len()))],
+                    named: vec![], named_spans: vec![],
                 };
                 if name == "replace" {
                     match s.find(&needle) {
@@ -1575,7 +1769,7 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
             let mut out = Vec::new();
             let mut pos = 0usize;
             while let Some(m) = regex_find(&re, s, pos, false) {
-                out.push(exec_result(&m, s));
+                out.push(exec_result(&m, s, &f));
                 pos = if m.end == m.start {
                     m.end + s[m.end..].chars().next()
                         .map(|c| c.len_utf8()).unwrap_or(1)
@@ -1638,7 +1832,7 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
                 if out.is_empty() { Value::Null } else { Value::array(out) }
             } else {
                 match regex_exec(&obj, s) {
-                    Some(m) => exec_result(&m, s),
+                    Some(m) => exec_result(&m, s, &f),
                     None => Value::Null,
                 }
             }
@@ -1649,16 +1843,34 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> Value {
     }
 }
 
-// ---- RegExp via the Rust regex crate ---------------------------------
-// JS pattern -> Rust regex translation. Constructs the regex crate cannot
-// express (lookaround, backreferences, atomic groups, possessive
-// quantifiers) are named losses at emission time; if one reaches here
-// (dynamic RegExp constructor) compilation fails and test/exec throw a
-// named error instead of silently matching literally.
+/// TemplateStringsArray for a tagged template: cooked strings as an
+/// array-like object (numeric keys + length + __tagged items for
+/// iteration/array methods/instanceof Array) carrying `raw`.
+pub fn tagged_strings(cooked: &[&str], raw: &[&str]) -> Value {
+    let items: Vec<Value> = cooked.iter()
+        .map(|s| Value::Str(s.to_string())).collect();
+    let mut pairs: Vec<(String, Value)> = items.iter().enumerate()
+        .map(|(i, v)| (i.to_string(), v.clone())).collect();
+    pairs.push(("length".into(), Value::Num(items.len() as f64)));
+    pairs.push(("raw".into(), Value::array(raw.iter()
+        .map(|s| Value::Str(s.to_string())).collect())));
+    pairs.push(("__tagged".into(), Value::array(items)));
+    Value::object(pairs)
+}
+
+// ---- RegExp -----------------------------------------------------------
+// Primary engine: the Rust regex crate over a JS->Rust translation.
+// Constructs the crate cannot express (lookahead, lookbehind,
+// backreferences, atomic groups, possessive quantifiers) compile to
+// the backtracking fallback engine below (same JS semantics, step
+// budget instead of a hang). The v (unicodeSets) flag stays a named
+// loss at emission time; a pattern neither engine accepts throws a
+// named SyntaxError on test/exec instead of matching literally.
 pub fn regex_new(pattern: &str, flags: &str) -> Value {
     Value::object(vec![
         ("__regex".into(), Value::Str(pattern.to_string())),
-        ("source".into(), Value::Str(pattern.to_string())),
+        ("source".into(), Value::Str(
+            if pattern.is_empty() { "(?:)".into() } else { pattern.to_string() })),
         ("flags".into(), Value::Str(flags.to_string())),
         ("lastIndex".into(), Value::Num(0.0)),
         ("global".into(), Value::Bool(flags.contains('g'))),
@@ -1667,6 +1879,8 @@ pub fn regex_new(pattern: &str, flags: &str) -> Value {
         ("multiline".into(), Value::Bool(flags.contains('m'))),
         ("dotAll".into(), Value::Bool(flags.contains('s'))),
         ("unicode".into(), Value::Bool(flags.contains('u'))),
+        ("unicodeSets".into(), Value::Bool(flags.contains('v'))),
+        ("hasIndices".into(), Value::Bool(flags.contains('d'))),
     ])
 }
 fn translate_js_regex(pattern: &str, flags: &str) -> String {
@@ -1677,6 +1891,19 @@ fn translate_js_regex(pattern: &str, flags: &str) -> String {
     if flags.contains('s') { inline.push('s'); }
     if !inline.is_empty() { out.push_str(&format!("(?{})", inline)); }
     let chars: Vec<char> = pattern.chars().collect();
+    // JS dot excludes every line terminator; the crate's excludes only
+    // \n. Rewrite bare dots unless dotAll or inline modifier groups
+    // (which could toggle s mid-pattern) are present.
+    let has_modifiers = pattern.match_indices("(?").any(|(j, _)| {
+        pattern[j + 2..].chars().take_while(|c| c.is_ascii_alphabetic() || *c == '-')
+            .count() > 0
+            && pattern[j + 2..].chars()
+                .find(|c| !(c.is_ascii_alphabetic() || *c == '-'))
+                .map(|c| c == ':' || c == ')').unwrap_or(false)
+    });
+    let rewrite_dot = !flags.contains('s') && !has_modifiers;
+    const JS_WS: &str = "\\t\\n\\x0b\\f\\r \\u{a0}\\u{1680}\\u{2000}-\\u{200a}\
+                         \\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}\\u{feff}";
     let mut i = 0;
     let mut in_class = false;
     while i < chars.len() {
@@ -1692,6 +1919,26 @@ fn translate_js_regex(pattern: &str, flags: &str) -> String {
                     out.push_str(&format!("\\x{:02x}", code));
                     i += 1;
                 }
+                // JS \d\w\s are ASCII/JS-whitespace sets; the crate's
+                // are Unicode. \b is an ASCII word boundary in JS.
+                'd' if in_class => out.push_str("0-9"),
+                'w' if in_class => out.push_str("A-Za-z0-9_"),
+                's' if in_class => out.push_str(JS_WS),
+                'd' => out.push_str("[0-9]"),
+                'D' if !in_class => out.push_str("[^0-9]"),
+                'w' => out.push_str("[A-Za-z0-9_]"),
+                'W' if !in_class => out.push_str("[^A-Za-z0-9_]"),
+                's' => out.push_str(&format!("[{}]", JS_WS)),
+                'S' if !in_class => out.push_str(&format!("[^{}]", JS_WS)),
+                'b' if in_class => out.push_str("\\x08"),
+                'b' => out.push_str("(?-u:\\b)"),
+                'B' if !in_class => out.push_str("(?-u:\\B)"),
+                // Annex B identity escapes: \a is "a" in JS (bell in
+                // the crate), \A/\z are literals (anchors in crate).
+                'a' | 'A' | 'z' | 'e' | 'y' | 'g' | 'h' | 'j' | 'l' | 'o'
+                | 'q' => out.push(n),
+                'k' | 'p' | 'P' if chars.get(i + 2) != Some(&'<')
+                    && chars.get(i + 2) != Some(&'{') => out.push(n),
                 _ => { out.push('\\'); out.push(n); }
             }
             i += 2;
@@ -1699,6 +1946,11 @@ fn translate_js_regex(pattern: &str, flags: &str) -> String {
         }
         if c == '[' { in_class = true; }
         if c == ']' { in_class = false; }
+        if c == '.' && !in_class && rewrite_dot {
+            out.push_str("[^\\n\\r\\u{2028}\\u{2029}]");
+            i += 1;
+            continue;
+        }
         // Named capture group (?<name>...) -> (?P<name>...)
         if c == '(' && i + 3 < chars.len() && chars[i + 1] == '?'
             && chars[i + 2] == '<' && chars[i + 3] != '=' && chars[i + 3] != '!' {
@@ -1711,18 +1963,27 @@ fn translate_js_regex(pattern: &str, flags: &str) -> String {
     }
     out
 }
+#[derive(Clone)]
+enum CompiledRegex {
+    Crate(regex::Regex),
+    Fallback(std::sync::Arc<FallbackRegex>),
+}
 thread_local! {
     static REGEX_CACHE: std::cell::RefCell<std::collections::HashMap<
-        (String, String), Option<regex::Regex>>> =
+        (String, String), Option<CompiledRegex>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
-fn regex_compile(pattern: &str, flags: &str) -> Option<regex::Regex> {
+fn regex_compile(pattern: &str, flags: &str) -> Option<CompiledRegex> {
+    if flags.contains('v') { return None; }
     REGEX_CACHE.with(|cache| {
         let key = (pattern.to_string(), flags.to_string());
         if let Some(hit) = cache.borrow().get(&key) { return hit.clone(); }
         let translated = translate_js_regex(pattern, flags);
         let compiled = regex::RegexBuilder::new(&translated)
-            .size_limit(10 << 20).build().ok();
+            .size_limit(10 << 20).build().ok()
+            .map(CompiledRegex::Crate)
+            .or_else(|| FallbackRegex::parse(pattern, flags)
+                .map(|f| CompiledRegex::Fallback(std::sync::Arc::new(f))));
         cache.borrow_mut().insert(key, compiled.clone());
         compiled
     })
@@ -1731,25 +1992,769 @@ pub struct RegexMatch {
     pub start: usize, // byte offset
     pub end: usize,
     pub groups: Vec<Option<String>>,
+    pub spans: Vec<Option<(usize, usize)>>, // byte offsets, for d flag
     pub named: Vec<(String, Value)>,
+    pub named_spans: Vec<(String, Option<(usize, usize)>)>,
 }
-fn regex_find(re: &regex::Regex, text: &str, from_byte: usize,
+fn regex_find(re: &CompiledRegex, text: &str, from_byte: usize,
               sticky: bool) -> Option<RegexMatch> {
-    let caps = if sticky {
-        re.captures_at(text, from_byte)
-            .filter(|c| c.get(0).map(|m| m.start()) == Some(from_byte))
+    match re {
+        CompiledRegex::Fallback(f) => f.find(text, from_byte, sticky),
+        CompiledRegex::Crate(re) => {
+            let caps = if sticky {
+                re.captures_at(text, from_byte)
+                    .filter(|c| c.get(0).map(|m| m.start()) == Some(from_byte))
+            } else {
+                re.captures_at(text, from_byte)
+            }?;
+            let whole = caps.get(0)?;
+            let groups = (0..caps.len()).map(|i| caps.get(i)
+                .map(|m| m.as_str().to_string())).collect();
+            let spans = (0..caps.len()).map(|i| caps.get(i)
+                .map(|m| (m.start(), m.end()))).collect();
+            let named: Vec<(String, Value)> = re.capture_names().flatten()
+                .map(|name| (name.to_string(), caps.name(name)
+                    .map(|m| Value::Str(m.as_str().to_string()))
+                    .unwrap_or(Value::Undefined))).collect();
+            let named_spans = re.capture_names().enumerate()
+                .filter_map(|(i, name)| name.map(|n| (n.to_string(),
+                    caps.get(i).map(|m| (m.start(), m.end()))))).collect();
+            Some(RegexMatch { start: whole.start(), end: whole.end(),
+                groups, spans, named, named_spans })
+        }
+    }
+}
+
+// ---- Backtracking fallback engine -------------------------------------
+// JS constructs the regex crate cannot express: lookahead, lookbehind,
+// backreferences (numbered and named), atomic groups, possessive
+// quantifiers. A tree-walking CPS matcher over chars with JS class /
+// anchor / boundary semantics and a step budget (catastrophic patterns
+// throw a named error instead of hanging). Only patterns the crate
+// rejects reach here, so ordinary patterns keep the fast engine.
+#[derive(Clone, Debug)]
+enum ClassItem {
+    Ch(char), Range(char, char),
+    Digit(bool), Word(bool), Space(bool), Prop(String, bool),
+}
+#[derive(Clone, Debug)]
+enum ReNode {
+    Empty,
+    Char(char, bool),               // char, case-insensitive
+    Any(bool),                      // dotAll
+    Class(bool, bool, Vec<ClassItem>), // negated, case-insensitive, items
+    Start(bool), End(bool),         // multiline
+    Boundary(bool),                 // true = \b, false = \B
+    Group(Option<usize>, Box<ReNode>),
+    Concat(Vec<ReNode>),
+    Alt(Vec<ReNode>),
+    Repeat(Box<ReNode>, u32, Option<u32>, bool, bool), // min,max,greedy,possessive
+    Look(bool, bool, Box<ReNode>),  // behind, positive
+    Backref(usize, bool),           // group, case-insensitive
+    Atomic(Box<ReNode>),
+}
+struct FallbackRegex {
+    root: ReNode,
+    group_count: usize,
+    names: Vec<(String, usize)>,
+}
+#[derive(Clone, Copy)]
+struct ReFlags { i: bool, m: bool, s: bool }
+struct ReParser {
+    chars: Vec<char>,
+    pos: usize,
+    groups: usize,
+    names: Vec<(String, usize)>,
+    total_groups: usize,
+}
+impl ReParser {
+    fn peek(&self) -> Option<char> { self.chars.get(self.pos).copied() }
+    fn peek2(&self) -> Option<char> { self.chars.get(self.pos + 1).copied() }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek(); if c.is_some() { self.pos += 1; } c
+    }
+    fn eat(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) { self.pos += 1; true } else { false }
+    }
+    fn parse_alt(&mut self, f: ReFlags) -> Option<ReNode> {
+        let mut alts = vec![self.parse_concat(f)?];
+        while self.eat('|') { alts.push(self.parse_concat(f)?); }
+        Some(if alts.len() == 1 { alts.pop().unwrap() } else { ReNode::Alt(alts) })
+    }
+    fn parse_concat(&mut self, f: ReFlags) -> Option<ReNode> {
+        let mut nodes = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' { break; }
+            let atom = self.parse_atom(f)?;
+            nodes.push(self.parse_quantifier(atom)?);
+        }
+        Some(match nodes.len() {
+            0 => ReNode::Empty,
+            1 => nodes.pop().unwrap(),
+            _ => ReNode::Concat(nodes),
+        })
+    }
+    fn parse_quantifier(&mut self, atom: ReNode) -> Option<ReNode> {
+        let (min, max) = match self.peek() {
+            Some('*') => { self.pos += 1; (0, None) }
+            Some('+') => { self.pos += 1; (1, None) }
+            Some('?') => { self.pos += 1; (0, Some(1)) }
+            Some('{') => {
+                let save = self.pos;
+                let parsed = (|| {
+                    self.pos += 1;
+                    let lo = self.parse_uint()?;
+                    if self.eat('}') { return Some((lo, Some(lo))); }
+                    if !self.eat(',') { return None; }
+                    if self.eat('}') { return Some((lo, None)); }
+                    let hi = self.parse_uint()?;
+                    if self.eat('}') && hi >= lo { Some((lo, Some(hi))) } else { None }
+                })();
+                match parsed {
+                    Some(v) => v,
+                    None => { self.pos = save; return Some(atom); }
+                }
+            }
+            _ => return Some(atom),
+        };
+        let (greedy, possessive) = if self.eat('?') { (false, false) }
+            else if self.eat('+') { (true, true) } else { (true, false) };
+        Some(ReNode::Repeat(Box::new(atom), min, max, greedy, possessive))
+    }
+    fn parse_uint(&mut self) -> Option<u32> {
+        let start = self.pos;
+        let mut n: u64 = 0;
+        while let Some(c) = self.peek() {
+            if !c.is_ascii_digit() { break; }
+            n = n * 10 + (c as u64 - '0' as u64);
+            if n > 1_000_000 { return None; }
+            self.pos += 1;
+        }
+        if self.pos == start { None } else { Some(n as u32) }
+    }
+    fn parse_atom(&mut self, f: ReFlags) -> Option<ReNode> {
+        match self.bump()? {
+            '.' => Some(ReNode::Any(f.s)),
+            '^' => Some(ReNode::Start(f.m)),
+            '$' => Some(ReNode::End(f.m)),
+            '(' => self.parse_group(f),
+            '[' => self.parse_class(f),
+            '\\' => self.parse_escape(f, false),
+            c => Some(ReNode::Char(c, f.i)),
+        }
+    }
+    fn parse_group(&mut self, f: ReFlags) -> Option<ReNode> {
+        let mut inner_flags = f;
+        let mut capture: Option<Option<usize>> = Some(None); // None = look/atomic
+        let mut look: Option<(bool, bool)> = None;
+        let mut atomic = false;
+        if self.eat('?') {
+            match self.peek()? {
+                ':' => { self.pos += 1; }
+                '=' => { self.pos += 1; look = Some((false, true)); capture = None; }
+                '!' => { self.pos += 1; look = Some((false, false)); capture = None; }
+                '>' => { self.pos += 1; atomic = true; capture = None; }
+                '<' => {
+                    self.pos += 1;
+                    match self.peek()? {
+                        '=' => { self.pos += 1; look = Some((true, true)); capture = None; }
+                        '!' => { self.pos += 1; look = Some((true, false)); capture = None; }
+                        _ => {
+                            let name = self.parse_group_name()?;
+                            self.groups += 1;
+                            self.names.push((name, self.groups));
+                            capture = Some(Some(self.groups));
+                        }
+                    }
+                }
+                c if c.is_ascii_alphabetic() || c == '-' => {
+                    // Modifier group (?ims-ims:...) or (?ims) scoped to
+                    // the rest of the enclosing group (approximated as
+                    // applying to the rest of this parse level).
+                    let mut negate = false;
+                    let mut nf = f;
+                    while let Some(c) = self.peek() {
+                        if c == '-' { negate = true; self.pos += 1; continue; }
+                        if !(c.is_ascii_alphabetic()) { break; }
+                        self.pos += 1;
+                        let v = !negate;
+                        match c {
+                            'i' => nf.i = v, 'm' => nf.m = v, 's' => nf.s = v,
+                            _ => return None,
+                        }
+                    }
+                    if self.eat(')') {
+                        // Rest-of-group modifiers: parse remainder with
+                        // new flags as a transparent group.
+                        let rest = self.parse_alt(nf)?;
+                        return Some(ReNode::Group(None, Box::new(rest)));
+                    }
+                    if !self.eat(':') { return None; }
+                    inner_flags = nf;
+                }
+                _ => return None,
+            }
+        } else {
+            self.groups += 1;
+            capture = Some(Some(self.groups));
+        }
+        let inner = self.parse_alt(inner_flags)?;
+        if !self.eat(')') { return None; }
+        Some(if let Some((behind, positive)) = look {
+            ReNode::Look(behind, positive, Box::new(inner))
+        } else if atomic {
+            ReNode::Atomic(Box::new(inner))
+        } else {
+            ReNode::Group(capture.unwrap(), Box::new(inner))
+        })
+    }
+    fn parse_group_name(&mut self) -> Option<String> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c == '>' { break; }
+            self.pos += 1;
+        }
+        if !self.eat('>') || self.pos == start + 1 { return None; }
+        Some(self.chars[start..self.pos - 1].iter().collect())
+    }
+    fn parse_class(&mut self, f: ReFlags) -> Option<ReNode> {
+        let negated = self.eat('^');
+        let mut items: Vec<ClassItem> = Vec::new();
+        let mut first = true;
+        loop {
+            let c = self.peek()?;
+            if c == ']' && !first { self.pos += 1; break; }
+            first = false;
+            let lo = self.parse_class_item(f)?;
+            // Range only between two single chars.
+            if self.peek() == Some('-') && self.peek2() != Some(']')
+                && self.peek2().is_some() {
+                if let ClassItem::Ch(a) = lo {
+                    self.pos += 1;
+                    if let ClassItem::Ch(b) = self.parse_class_item(f)? {
+                        items.push(ClassItem::Range(a, b));
+                        continue;
+                    }
+                    return None;
+                }
+            }
+            items.push(lo);
+        }
+        Some(ReNode::Class(negated, f.i, items))
+    }
+    fn parse_class_item(&mut self, f: ReFlags) -> Option<ClassItem> {
+        if self.peek() == Some('\\') {
+            self.pos += 1;
+            return match self.parse_escape(f, true)? {
+                ReNode::Char(c, _) => Some(ClassItem::Ch(c)),
+                ReNode::Class(_, _, mut items) if items.len() == 1 =>
+                    Some(items.pop().unwrap()),
+                _ => None,
+            };
+        }
+        Some(ClassItem::Ch(self.bump()?))
+    }
+    fn hex(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = v * 16 + self.bump()?.to_digit(16)?;
+        }
+        Some(v)
+    }
+    fn parse_escape(&mut self, f: ReFlags, in_class: bool) -> Option<ReNode> {
+        let c = self.bump()?;
+        let class1 = |item: ClassItem| ReNode::Class(false, f.i, vec![item]);
+        Some(match c {
+            'd' => class1(ClassItem::Digit(false)),
+            'D' => class1(ClassItem::Digit(true)),
+            'w' => class1(ClassItem::Word(false)),
+            'W' => class1(ClassItem::Word(true)),
+            's' => class1(ClassItem::Space(false)),
+            'S' => class1(ClassItem::Space(true)),
+            'b' if !in_class => ReNode::Boundary(true),
+            'B' if !in_class => ReNode::Boundary(false),
+            'b' => ReNode::Char('\u{8}', false),
+            'n' => ReNode::Char('\n', false),
+            'r' => ReNode::Char('\r', false),
+            't' => ReNode::Char('\t', false),
+            'v' => ReNode::Char('\u{b}', false),
+            'f' => ReNode::Char('\u{c}', false),
+            '0' if !self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) =>
+                ReNode::Char('\0', false),
+            'x' => {
+                let save = self.pos;
+                match self.hex(2).and_then(char::from_u32) {
+                    Some(ch) => ReNode::Char(ch, f.i),
+                    None => { self.pos = save; ReNode::Char('x', f.i) }
+                }
+            }
+            'u' => {
+                if self.eat('{') {
+                    let mut v = 0u32;
+                    let mut any = false;
+                    while let Some(d) = self.peek().and_then(|c| c.to_digit(16)) {
+                        v = v.checked_mul(16)?.checked_add(d)?;
+                        any = true;
+                        self.pos += 1;
+                    }
+                    if !any || !self.eat('}') { return None; }
+                    ReNode::Char(char::from_u32(v)?, f.i)
+                } else {
+                    let save = self.pos;
+                    match self.hex(4).and_then(char::from_u32) {
+                        Some(ch) => ReNode::Char(ch, f.i),
+                        None => { self.pos = save; ReNode::Char('u', f.i) }
+                    }
+                }
+            }
+            'c' if self.peek().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) => {
+                let code = (self.bump().unwrap() as u32) % 32;
+                ReNode::Char(char::from_u32(code)?, false)
+            }
+            'p' | 'P' if self.peek() == Some('{') => {
+                self.pos += 1;
+                let start = self.pos;
+                while let Some(ch) = self.peek() {
+                    if ch == '}' { break; }
+                    self.pos += 1;
+                }
+                if !self.eat('}') { return None; }
+                let prop: String = self.chars[start..self.pos - 1].iter().collect();
+                if !supported_prop(&prop) { return None; }
+                class1(ClassItem::Prop(prop, c == 'P'))
+            }
+            'k' if self.peek() == Some('<') && !in_class => {
+                self.pos += 1;
+                let name = self.parse_group_name()?;
+                // Resolved after parse via a placeholder group index
+                // encoded in names lookup at match time is complex;
+                // store as Backref with usize::MAX - position in a
+                // side table is avoided by resolving now against
+                // groups declared so far, else defer via name list.
+                match self.names.iter().find(|(n, _)| *n == name) {
+                    Some((_, idx)) => ReNode::Backref(*idx, f.i),
+                    None => {
+                        // Forward reference: record pending name; the
+                        // index is patched in FallbackRegex::parse.
+                        self.names.push((format!("\0pending:{}", name), 0));
+                        ReNode::Backref(usize::MAX - (self.names.len() - 1), f.i)
+                    }
+                }
+            }
+            '1'..='9' if !in_class => {
+                let mut n = c as usize - '0' as usize;
+                if let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
+                    let two = n * 10 + d as usize;
+                    if two <= self.total_groups {
+                        n = two;
+                        self.pos += 1;
+                    }
+                }
+                if n <= self.total_groups {
+                    ReNode::Backref(n, f.i)
+                } else {
+                    // Legacy octal escape.
+                    let mut v = n as u32;
+                    for _ in 0..2 {
+                        match self.peek().and_then(|c| c.to_digit(8)) {
+                            Some(d) if v * 8 + d <= 0o377 => {
+                                v = v * 8 + d;
+                                self.pos += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    ReNode::Char(char::from_u32(v)?, false)
+                }
+            }
+            // Identity escape (Annex B): the char itself.
+            other => ReNode::Char(other, f.i),
+        })
+    }
+}
+fn supported_prop(prop: &str) -> bool {
+    matches!(prop, "L" | "Letter" | "Lu" | "Ll" | "Lt" | "Lm" | "Lo"
+        | "N" | "Number" | "Nd" | "Nl" | "No" | "Alphabetic" | "Alpha"
+        | "White_Space" | "Whitespace" | "ASCII" | "Any" | "Assigned"
+        | "Uppercase" | "Lowercase" | "Control" | "Cc" | "P" | "Punctuation"
+        | "Z" | "Separator" | "S" | "Symbol" | "M" | "Mark" | "C" | "Other")
+}
+fn prop_matches(prop: &str, ch: char) -> bool {
+    match prop {
+        "L" | "Letter" | "Alphabetic" | "Alpha" => ch.is_alphabetic(),
+        "Lu" | "Uppercase" => ch.is_uppercase(),
+        "Ll" | "Lowercase" => ch.is_lowercase(),
+        "Lt" | "Lm" | "Lo" => ch.is_alphabetic() && !ch.is_uppercase()
+            && !ch.is_lowercase(),
+        "N" | "Number" => ch.is_numeric(),
+        "Nd" => ch.is_ascii_digit() || ch.to_digit(10).is_some(),
+        "Nl" | "No" => ch.is_numeric() && !ch.is_ascii_digit(),
+        "White_Space" | "Whitespace" => is_js_space(ch),
+        "ASCII" => ch.is_ascii(),
+        "Any" | "Assigned" => true,
+        "Control" | "Cc" => ch.is_control(),
+        "P" | "Punctuation" => ch.is_ascii_punctuation(),
+        "Z" | "Separator" => ch.is_whitespace() && !matches!(ch, '\n' | '\r' | '\t'),
+        "S" | "Symbol" => matches!(ch, '$' | '+' | '<' | '=' | '>' | '^' | '`'
+            | '|' | '~' | '¢'..='¥' | '©' | '®' | '°' | '±'),
+        "M" | "Mark" => ('\u{300}'..='\u{36f}').contains(&ch),
+        "C" | "Other" => ch.is_control(),
+        _ => false,
+    }
+}
+fn is_js_space(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}'
+        | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}'
+        | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+}
+fn is_word_char(ch: char) -> bool { ch.is_ascii_alphanumeric() || ch == '_' }
+fn char_eq(a: char, b: char, ci: bool) -> bool {
+    a == b || ci && a.to_lowercase().eq(b.to_lowercase())
+}
+fn class_matches(items: &[ClassItem], ch: char, ci: bool) -> bool {
+    items.iter().any(|item| match item {
+        ClassItem::Ch(c) => char_eq(*c, ch, ci),
+        ClassItem::Range(a, b) => (*a..=*b).contains(&ch)
+            || ci && ch.to_lowercase().any(|l| (*a..=*b).contains(&l))
+            || ci && ch.to_uppercase().any(|u| (*a..=*b).contains(&u)),
+        ClassItem::Digit(neg) => ch.is_ascii_digit() != *neg,
+        ClassItem::Word(neg) => is_word_char(ch) != *neg,
+        ClassItem::Space(neg) => is_js_space(ch) != *neg,
+        ClassItem::Prop(p, neg) => prop_matches(p, ch) != *neg,
+    })
+}
+type Caps = Vec<Option<(usize, usize)>>;
+struct ReCtx {
+    text: Vec<char>,
+    steps: usize,
+    exceeded: bool,
+}
+const RE_STEP_BUDGET: usize = 4_000_000;
+impl FallbackRegex {
+    fn parse(pattern: &str, flags: &str) -> Option<FallbackRegex> {
+        let chars: Vec<char> = pattern.chars().collect();
+        // Pre-count capture groups for backreference resolution.
+        let mut total = 0usize;
+        let mut in_class = false;
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' => i += 1,
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '(' if !in_class => {
+                    if chars.get(i + 1) == Some(&'?') {
+                        if chars.get(i + 2) == Some(&'<')
+                            && !matches!(chars.get(i + 3), Some('=') | Some('!')) {
+                            total += 1;
+                        }
+                    } else {
+                        total += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let mut p = ReParser { chars, pos: 0, groups: 0, names: Vec::new(),
+            total_groups: total };
+        let f = ReFlags { i: flags.contains('i'), m: flags.contains('m'),
+            s: flags.contains('s') };
+        let mut root = p.parse_alt(f)?;
+        if p.pos != p.chars.len() { return None; }
+        // Patch forward named backreferences.
+        let pending: Vec<(usize, String)> = p.names.iter().enumerate()
+            .filter(|(_, (n, _))| n.starts_with("\0pending:"))
+            .map(|(i, (n, _))| (i, n["\0pending:".len()..].to_string()))
+            .collect();
+        if !pending.is_empty() {
+            fn patch(node: &mut ReNode, map: &[(usize, usize)]) {
+                match node {
+                    ReNode::Backref(idx, _) if *idx > usize::MAX / 2 => {
+                        let slot = usize::MAX - *idx;
+                        if let Some((_, real)) = map.iter().find(|(s, _)| *s == slot) {
+                            *idx = *real;
+                        }
+                    }
+                    ReNode::Group(_, n) | ReNode::Atomic(n)
+                    | ReNode::Look(_, _, n) | ReNode::Repeat(n, ..) => patch(n, map),
+                    ReNode::Concat(ns) | ReNode::Alt(ns) =>
+                        ns.iter_mut().for_each(|n| patch(n, map)),
+                    _ => {}
+                }
+            }
+            let mut map = Vec::new();
+            for (slot, name) in &pending {
+                let real = p.names.iter()
+                    .find(|(n, _)| n == name).map(|(_, idx)| *idx)?;
+                map.push((*slot, real));
+            }
+            patch(&mut root, &map);
+        }
+        let names = p.names.into_iter()
+            .filter(|(n, _)| !n.starts_with('\0')).collect();
+        Some(FallbackRegex { root, group_count: p.groups, names })
+    }
+    fn find(&self, text: &str, from_byte: usize, sticky: bool)
+        -> Option<RegexMatch> {
+        let chars: Vec<char> = text.chars().collect();
+        let byte_offsets: Vec<usize> = text.char_indices()
+            .map(|(b, _)| b).chain([text.len()]).collect();
+        let from_char = byte_offsets.iter().position(|b| *b >= from_byte)
+            .unwrap_or(chars.len());
+        let mut ctx = ReCtx { text: chars, steps: 0, exceeded: false };
+        let last_start = if sticky { from_char } else { ctx.text.len() };
+        for start in from_char..=last_start {
+            let mut caps: Caps = vec![None; self.group_count + 1];
+            let mut end_pos = None;
+            let ok = re_run(&self.root, &mut ctx, start, &mut caps,
+                &mut |_, pos, _| { end_pos = Some(pos); true });
+            if ctx.exceeded {
+                throw_value(Value::object(vec![
+                    ("name".into(), Value::Str("RangeError".into())),
+                    ("message".into(), Value::Str(
+                        "RegExp step budget exceeded (catastrophic backtracking)"
+                            .into())),
+                ]));
+            }
+            if ok {
+                let end = end_pos.unwrap_or(start);
+                caps[0] = Some((start, end));
+                let groups = caps.iter().map(|c| c.map(|(a, b)| {
+                    ctx.text[a..b].iter().collect::<String>()
+                })).collect();
+                let spans = caps.iter().map(|c| c.map(|(a, b)| {
+                    (byte_offsets[a], byte_offsets[b])
+                })).collect();
+                let named = self.names.iter().map(|(name, idx)| {
+                    (name.clone(), caps.get(*idx).copied().flatten()
+                        .map(|(a, b)| Value::Str(
+                            ctx.text[a..b].iter().collect()))
+                        .unwrap_or(Value::Undefined))
+                }).collect();
+                let named_spans = self.names.iter().map(|(name, idx)| {
+                    (name.clone(), caps.get(*idx).copied().flatten()
+                        .map(|(a, b)| (byte_offsets[a], byte_offsets[b])))
+                }).collect();
+                return Some(RegexMatch {
+                    start: byte_offsets[start], end: byte_offsets[end],
+                    groups, spans, named, named_spans });
+            }
+        }
+        None
+    }
+}
+type ReCont<'a> = &'a mut dyn FnMut(&mut ReCtx, usize, &mut Caps) -> bool;
+fn re_run(node: &ReNode, ctx: &mut ReCtx, pos: usize, caps: &mut Caps,
+          k: ReCont) -> bool {
+    ctx.steps += 1;
+    if ctx.steps > RE_STEP_BUDGET { ctx.exceeded = true; return false; }
+    match node {
+        ReNode::Empty => k(ctx, pos, caps),
+        ReNode::Char(c, ci) => pos < ctx.text.len()
+            && char_eq(*c, ctx.text[pos], *ci) && k(ctx, pos + 1, caps),
+        ReNode::Any(dotall) => pos < ctx.text.len()
+            && (*dotall || !matches!(ctx.text[pos],
+                '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            && k(ctx, pos + 1, caps),
+        ReNode::Class(negated, ci, items) => pos < ctx.text.len()
+            && (class_matches(items, ctx.text[pos], *ci) != *negated)
+            && k(ctx, pos + 1, caps),
+        ReNode::Start(m) => (pos == 0 || *m && pos > 0
+            && matches!(ctx.text[pos - 1], '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            && k(ctx, pos, caps),
+        ReNode::End(m) => (pos == ctx.text.len() || *m && pos < ctx.text.len()
+            && matches!(ctx.text[pos], '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            && k(ctx, pos, caps),
+        ReNode::Boundary(want) => {
+            let before = pos > 0 && is_word_char(ctx.text[pos - 1]);
+            let after = pos < ctx.text.len() && is_word_char(ctx.text[pos]);
+            ((before != after) == *want) && k(ctx, pos, caps)
+        }
+        ReNode::Group(idx, inner) => match idx {
+            None => re_run(inner, ctx, pos, caps, k),
+            Some(idx) => {
+                let saved = caps.get(*idx).copied().flatten();
+                let idx = *idx;
+                let ok = re_run(inner, ctx, pos, caps,
+                    &mut |ctx, end, caps| {
+                        let prev = caps[idx];
+                        caps[idx] = Some((pos, end));
+                        if k(ctx, end, caps) { true }
+                        else { caps[idx] = prev; false }
+                    });
+                if !ok && idx < caps.len() { caps[idx] = saved; }
+                ok
+            }
+        },
+        ReNode::Concat(nodes) => re_run_seq(nodes, 0, ctx, pos, caps, k),
+        ReNode::Alt(alts) => {
+            for alt in alts {
+                let saved = caps.clone();
+                if re_run(alt, ctx, pos, caps, k) { return true; }
+                *caps = saved;
+                if ctx.exceeded { return false; }
+            }
+            false
+        }
+        ReNode::Repeat(inner, min, max, greedy, possessive) => {
+            if *possessive {
+                // Consume maximally once; failure of the continuation
+                // does not backtrack into the repetition.
+                let mut best: Option<(usize, Caps)> = None;
+                let saved = caps.clone();
+                re_repeat(inner, *min, *max, true, 0, ctx, pos, caps,
+                    &mut |_, end, caps| {
+                        best = Some((end, caps.clone()));
+                        true
+                    });
+                match best {
+                    Some((end, mut bcaps)) => {
+                        let ok = k(ctx, end, &mut bcaps);
+                        if ok { *caps = bcaps; }
+                        ok
+                    }
+                    None => { *caps = saved; false }
+                }
+            } else {
+                re_repeat(inner, *min, *max, *greedy, 0, ctx, pos, caps, k)
+            }
+        }
+        ReNode::Atomic(inner) => {
+            let mut best: Option<(usize, Caps)> = None;
+            let saved = caps.clone();
+            re_run(inner, ctx, pos, caps, &mut |_, end, caps| {
+                best = Some((end, caps.clone()));
+                true
+            });
+            match best {
+                Some((end, mut bcaps)) => {
+                    let ok = k(ctx, end, &mut bcaps);
+                    if ok { *caps = bcaps; }
+                    ok
+                }
+                None => { *caps = saved; false }
+            }
+        }
+        ReNode::Look(behind, positive, inner) => {
+            if !behind {
+                if *positive {
+                    let saved = caps.clone();
+                    let mut hit: Option<Caps> = None;
+                    re_run(inner, ctx, pos, caps, &mut |_, _, caps| {
+                        hit = Some(caps.clone());
+                        true
+                    });
+                    match hit {
+                        Some(mut hcaps) => {
+                            let ok = k(ctx, pos, &mut hcaps);
+                            if ok { *caps = hcaps; } else { *caps = saved; }
+                            ok
+                        }
+                        None => { *caps = saved; false }
+                    }
+                } else {
+                    let saved = caps.clone();
+                    let hit = re_run(inner, ctx, pos, caps,
+                        &mut |_, _, _| true);
+                    *caps = saved;
+                    !hit && k(ctx, pos, caps)
+                }
+            } else {
+                // Match ending exactly at pos; earliest start first so
+                // greedy captures span as in JS ((?<=(a+))b -> "aa").
+                let mut hit: Option<Caps> = None;
+                for start in 0..=pos {
+                    let mut trial = caps.clone();
+                    let ok = re_run(inner, ctx, start, &mut trial,
+                        &mut |_, end, _| end == pos);
+                    if ok { hit = Some(trial); break; }
+                    if ctx.exceeded { break; }
+                }
+                if *positive {
+                    match hit {
+                        Some(mut hcaps) => {
+                            let saved = caps.clone();
+                            let ok = k(ctx, pos, &mut hcaps);
+                            if ok { *caps = hcaps; } else { *caps = saved; }
+                            ok
+                        }
+                        None => false,
+                    }
+                } else {
+                    hit.is_none() && k(ctx, pos, caps)
+                }
+            }
+        }
+        ReNode::Backref(idx, ci) => {
+            let span = caps.get(*idx).copied().flatten();
+            match span {
+                None => k(ctx, pos, caps), // unmatched group matches empty
+                Some((a, b)) => {
+                    let len = b - a;
+                    if pos + len > ctx.text.len() { return false; }
+                    let want: Vec<char> = ctx.text[a..b].to_vec();
+                    if (0..len).all(|j| char_eq(want[j], ctx.text[pos + j], *ci)) {
+                        k(ctx, pos + len, caps)
+                    } else { false }
+                }
+            }
+        }
+    }
+}
+fn re_run_seq(nodes: &[ReNode], idx: usize, ctx: &mut ReCtx, pos: usize,
+              caps: &mut Caps, k: ReCont) -> bool {
+    if idx >= nodes.len() { return k(ctx, pos, caps); }
+    re_run(&nodes[idx], ctx, pos, caps,
+        &mut |ctx, next, caps| re_run_seq(nodes, idx + 1, ctx, next, caps, k))
+}
+fn re_collect_groups(node: &ReNode, out: &mut Vec<usize>) {
+    match node {
+        ReNode::Group(Some(idx), inner) => { out.push(*idx); re_collect_groups(inner, out); }
+        ReNode::Group(None, inner) | ReNode::Atomic(inner)
+        | ReNode::Look(_, _, inner) | ReNode::Repeat(inner, ..) =>
+            re_collect_groups(inner, out),
+        ReNode::Concat(ns) | ReNode::Alt(ns) =>
+            ns.iter().for_each(|n| re_collect_groups(n, out)),
+        _ => {}
+    }
+}
+fn re_repeat(inner: &ReNode, min: u32, max: Option<u32>, greedy: bool,
+             count: u32, ctx: &mut ReCtx, pos: usize, caps: &mut Caps,
+             k: ReCont) -> bool {
+    ctx.steps += 1;
+    if ctx.steps > RE_STEP_BUDGET { ctx.exceeded = true; return false; }
+    let can_more = max.map(|m| count < m).unwrap_or(true);
+    let try_more = |ctx: &mut ReCtx, caps: &mut Caps, k: ReCont| -> bool {
+        if !can_more { return false; }
+        let saved = caps.clone();
+        // JS clears captures inside a quantified atom before each
+        // iteration ((?:(a)|(b))+\1 does not see stale group 1).
+        let mut inner_groups = Vec::new();
+        re_collect_groups(inner, &mut inner_groups);
+        for idx in inner_groups {
+            if idx < caps.len() { caps[idx] = None; }
+        }
+        let ok = re_run(inner, ctx, pos, caps, &mut |ctx, next, caps| {
+            if next == pos {
+                // Empty iteration: counts toward min, then stops
+                // (JS RepeatMatcher) instead of looping forever.
+                if count + 1 >= min { k(ctx, next, caps) } else { false }
+            } else {
+                re_repeat(inner, min, max, greedy, count + 1, ctx, next, caps, k)
+            }
+        });
+        if !ok { *caps = saved; }
+        ok
+    };
+    if count < min {
+        return try_more(ctx, caps, k);
+    }
+    if greedy {
+        try_more(ctx, caps, &mut *k) || k(ctx, pos, caps)
     } else {
-        re.captures_at(text, from_byte)
-    }?;
-    let whole = caps.get(0)?;
-    let groups = (0..caps.len()).map(|i| caps.get(i)
-        .map(|m| m.as_str().to_string())).collect();
-    let named = re.capture_names().flatten().map(|name| {
-        (name.to_string(), caps.name(name)
-            .map(|m| Value::Str(m.as_str().to_string()))
-            .unwrap_or(Value::Undefined))
-    }).collect();
-    Some(RegexMatch { start: whole.start(), end: whole.end(), groups, named })
+        k(ctx, pos, caps) || try_more(ctx, caps, k)
+    }
 }
 fn char_index(text: &str, byte: usize) -> f64 {
     text[..byte.min(text.len())].chars().count() as f64
@@ -1757,7 +2762,7 @@ fn char_index(text: &str, byte: usize) -> f64 {
 fn byte_index(text: &str, char_idx: usize) -> usize {
     text.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(text.len())
 }
-fn exec_result(m: &RegexMatch, text: &str) -> Value {
+fn exec_result(m: &RegexMatch, text: &str, flags: &str) -> Value {
     let mut pairs: Vec<(String, Value)> = m.groups.iter().enumerate()
         .map(|(i, g)| (i.to_string(), g.clone().map(Value::Str)
             .unwrap_or(Value::Undefined))).collect();
@@ -1766,6 +2771,25 @@ fn exec_result(m: &RegexMatch, text: &str) -> Value {
     pairs.push(("input".into(), Value::Str(text.to_string())));
     pairs.push(("groups".into(), if m.named.is_empty() { Value::Undefined }
         else { Value::object(m.named.clone()) }));
+    if flags.contains('d') {
+        let span_value = |s: &Option<(usize, usize)>| s
+            .map(|(a, b)| Value::array(vec![
+                Value::Num(char_index(text, a)),
+                Value::Num(char_index(text, b))]))
+            .unwrap_or(Value::Undefined);
+        let items: Vec<Value> = m.spans.iter().map(span_value).collect();
+        let mut indices: Vec<(String, Value)> = items.iter().enumerate()
+            .map(|(i, v)| (i.to_string(), v.clone())).collect();
+        indices.push(("length".into(), Value::Num(m.spans.len() as f64)));
+        indices.push(("__tagged".into(), Value::array(items)));
+        indices.push(("groups".into(), if m.named_spans.is_empty() {
+            Value::Undefined
+        } else {
+            Value::object(m.named_spans.iter()
+                .map(|(n, s)| (n.clone(), span_value(s))).collect())
+        }));
+        pairs.push(("indices".into(), Value::object(indices)));
+    }
     pairs.push(("__entries".into(), Value::array(m.groups.iter()
         .map(|g| g.clone().map(Value::Str).unwrap_or(Value::Undefined))
         .collect())));
@@ -1779,8 +2803,8 @@ fn regex_exec(obj: &Value, text: &str) -> Option<RegexMatch> {
     let re = regex_compile(&pat, &flags).unwrap_or_else(|| throw_value(
         Value::object(vec![("name".into(), Value::Str("SyntaxError".into())),
             ("message".into(), Value::Str(format!(
-                "unsupported RegExp /{}/{}: lookaround/backreference/atomic \
-                 constructs have no Rust regex equivalent", pat, flags)))])));
+                "unsupported RegExp /{}/{}: no engine accepts this pattern \
+                 (v flag or unsupported construct)", pat, flags)))])));
     let stateful = flags.contains('g') || flags.contains('y');
     let from = if stateful {
         byte_index(text, obj.get("lastIndex").to_num().max(0.0) as usize)
@@ -1804,7 +2828,7 @@ fn regex_method(obj: &Value, name: &str, args: &[Value]) -> Value {
         "exec" => {
             let text = arg(args, 0).to_string_js();
             match regex_exec(obj, &text) {
-                Some(m) => exec_result(&m, &text),
+                Some(m) => exec_result(&m, &text, &regex_parts(obj).1),
                 None => Value::Null,
             }
         }
@@ -2086,6 +3110,9 @@ pub fn json_stringify(v: &Value) -> String {
             other => json_stringify(other),
         }).collect::<Vec<_>>().join(",")),
         Value::Object(o) => {
+            if let Value::Array(a) = v.get("__tagged") {
+                return json_stringify(&Value::Array(a));
+            }
             let parts: Vec<String> = o.lock().unwrap().clone().iter()
                 .filter(|(k, v)| !k.starts_with("__")
                     && !matches!(v, Value::Undefined | Value::Func(_) | Value::FuncMut(_)))
@@ -2181,6 +3208,62 @@ pub fn json_parse(s: &str) -> Value {
 fn marker_obj(name: &str) -> Value {
     Value::object(vec![("__global".into(), Value::Str(name.into()))])
 }
+
+/// The one viewport the converted app renders into: window.innerWidth/
+/// innerHeight and matchMedia read it, the surface env
+/// (surface_node::SurfaceEnv) is seeded from the same size by the
+/// emitter, so JS breakpoint logic (useIsMobile, chrome plans,
+/// sidebar auto-collapse) and CSS variant resolution shed at the
+/// same width. Without it innerWidth was Undefined, every
+/// `width < threshold` comparison was NaN-false, and nothing ever
+/// shed. Default matches SurfaceEnv::default (1280x800); the shell
+/// emitter sets the snapshot size before first render.
+static VIEWPORT: Mutex<(f64, f64)> = Mutex::new((1280.0, 800.0));
+pub fn __rt_set_viewport(width: f64, height: f64) {
+    *VIEWPORT.lock().unwrap() = (width, height);
+}
+pub fn __rt_viewport() -> (f64, f64) { *VIEWPORT.lock().unwrap() }
+
+fn match_media(query: &str) -> bool {
+    let (w, h) = __rt_viewport();
+    // Comma = disjunction, `and` = conjunction of (feature: value).
+    query.split(',').any(|alt| {
+        alt.split(" and ").all(|part| {
+            let part = part.trim().trim_matches(|c| c == '(' || c == ')');
+            let Some((feature, value)) = part.split_once(':') else {
+                return matches!(part, "screen" | "all");
+            };
+            let value = value.trim();
+            let px = value.strip_suffix("px")
+                .and_then(|n| n.trim().parse::<f64>().ok())
+                .or_else(|| value.strip_suffix("rem")
+                    .and_then(|n| n.trim().parse::<f64>().ok())
+                    .map(|n| n * 16.0));
+            match feature.trim() {
+                "min-width" => px.map(|p| w >= p).unwrap_or(false),
+                "max-width" => px.map(|p| w <= p).unwrap_or(false),
+                "min-height" => px.map(|p| h >= p).unwrap_or(false),
+                "max-height" => px.map(|p| h <= p).unwrap_or(false),
+                "prefers-reduced-motion" => value == "no-preference",
+                "prefers-color-scheme" => value == "dark",
+                "pointer" => value == "fine",
+                "hover" => value == "hover",
+                _ => false,
+            }
+        })
+    })
+}
+fn media_query_list(query: String) -> Value {
+    Value::object(vec![
+        ("matches".into(), Value::Bool(match_media(&query))),
+        ("media".into(), Value::Str(query)),
+        ("addEventListener".into(), Value::func(|_| Value::Undefined)),
+        ("removeEventListener".into(), Value::func(|_| Value::Undefined)),
+        ("addListener".into(), Value::func(|_| Value::Undefined)),
+        ("removeListener".into(), Value::func(|_| Value::Undefined)),
+        ("dispatchEvent".into(), Value::func(|_| Value::Bool(true))),
+    ])
+}
 fn callable_marker(name: &str) -> Value {
     Value::object(vec![("__global".into(), Value::Str(name.into())),
         ("__callable".into(), Value::Bool(true))])
@@ -2259,7 +3342,8 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
             Value::object(pairs) }),
         ("Object", "freeze") | ("Object", "seal") => f(|a| arg(a, 0)),
         ("Object", "is") => f(|a| Value::Bool(arg(a, 0).strict_eq(&arg(a, 1)))),
-        ("Array", "isArray") => f(|a| Value::Bool(matches!(arg(a, 0), Value::Array(_)))),
+        ("Array", "isArray") => f(|a| Value::Bool(matches!(arg(a, 0), Value::Array(_))
+            || !matches!(arg(a, 0).get("__tagged"), Value::Undefined))),
         ("Array", "from") => f(|a| {
             let items = arg(a, 0).iter_values();
             let map = arg(a, 1);
@@ -2270,6 +3354,19 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
         ("Array", "of") => f(|a| Value::array(a.to_vec())),
         ("String", "fromCharCode") => f(|a| Value::Str(a.iter()
             .filter_map(|v| char::from_u32(v.to_num() as u32)).collect())),
+        ("String", "raw") => f(|a| {
+            let strings = arg(a, 0);
+            let raw = strings.get("raw");
+            let parts = if matches!(raw, Value::Undefined) {
+                strings.iter_values()
+            } else { raw.iter_values() };
+            let mut out = String::new();
+            for (i, part) in parts.iter().enumerate() {
+                out.push_str(&part.to_string_js());
+                if i + 1 < a.len() { out.push_str(&a[i + 1].to_string_js()); }
+            }
+            Value::Str(out)
+        }),
         ("Number", "isInteger") => f(|a| { let n = arg(a, 0).to_num();
             Value::Bool(n.is_finite() && n.fract() == 0.0) }),
         ("Number", "isNaN") => f(|a| Value::Bool(arg(a, 0).to_num().is_nan())),
@@ -2411,14 +3508,27 @@ fn global_member(global: &str, key: &str) -> Option<Value> {
             Value::array(arg(a, 0).to_string_js().bytes()
                 .map(|b| Value::Num(b as f64)).collect()))),
         ("TextDecoder", "decode") => f(|a| {
-            let bytes: Vec<u8> = arg(a, 0).iter_values().iter()
-                .map(|v| v.to_num() as u8).collect();
+            let bytes = bytes_of(&arg(a, 0));
             Value::Str(String::from_utf8_lossy(&bytes).to_string())
         }),
         ("Bun", "env") => Some(Value::object(vec![])),
         ("Bun", "version") => Some(Value::Str("slop-rt".into())),
         ("Bun", _) => Some(Value::func(|_| panic!(
             "slop rt: Bun API is a host binding, not yet provided"))),
+        // window / globalThis viewport surface (see VIEWPORT above).
+        ("globalThis", "innerWidth") | ("globalThis", "outerWidth") =>
+            Some(Value::Num(__rt_viewport().0)),
+        ("globalThis", "innerHeight") | ("globalThis", "outerHeight") =>
+            Some(Value::Num(__rt_viewport().1)),
+        ("globalThis", "devicePixelRatio") => Some(Value::Num(1.0)),
+        ("globalThis", "scrollX") | ("globalThis", "scrollY") =>
+            Some(Value::Num(0.0)),
+        ("globalThis", "matchMedia") => f(|a|
+            media_query_list(arg(a, 0).to_string_js())),
+        ("globalThis", "addEventListener")
+        | ("globalThis", "removeEventListener") =>
+            f(|_| Value::Undefined),
+        ("globalThis", "dispatchEvent") => f(|_| Value::Bool(true)),
         ("globalThis", _) => None,
         _ => None,
     }
@@ -2649,6 +3759,11 @@ pub fn global(name: &str) -> Value {
         "structuredClone" => Value::func(|a| arg(a, 0)),
         "fetch" => Value::func(|a| host_dispatch("fetch", a)),
         "globalThis" | "window" | "self" => marker_obj("globalThis"),
+        "innerWidth" | "outerWidth" => Value::Num(__rt_viewport().0),
+        "innerHeight" | "outerHeight" => Value::Num(__rt_viewport().1),
+        "devicePixelRatio" => Value::Num(1.0),
+        "matchMedia" => Value::func(|a|
+            media_query_list(arg(a, 0).to_string_js())),
         "document" | "navigator" | "localStorage" | "sessionStorage" =>
             marker_obj(name),
         "process" => Value::object(vec![
@@ -2709,6 +3824,202 @@ pub fn global(name: &str) -> Value {
             Value::func(move |a| host_dispatch(&kind, a))
         }
         "screen" | "parent" | "top" | "opener" => marker_obj(name),
+        // Platform globals the corpus references bare. Geometry and
+        // constant tables are real values; media/credential/highlight
+        // constructors are host-surface markers (surface obligation,
+        // recorded through host_dispatch on use), not undefined names.
+        "escape" => Value::func(|a| {
+            let mut out = String::new();
+            for c in arg(a, 0).to_string_js().chars() {
+                let n = c as u32;
+                if c.is_ascii_alphanumeric()
+                    || matches!(c, '@' | '*' | '_' | '+' | '-' | '.' | '/') {
+                    out.push(c);
+                } else if n < 256 {
+                    out.push_str(&format!("%{:02X}", n));
+                } else {
+                    out.push_str(&format!("%u{:04X}", n));
+                }
+            }
+            Value::Str(out)
+        }),
+        "unescape" => Value::func(|a| {
+            let s = arg(a, 0).to_string_js();
+            let b = s.as_bytes();
+            let mut out = String::new();
+            let mut i = 0;
+            while i < s.len() {
+                if b[i] == b'%' && i + 5 < s.len() && b[i + 1] == b'u' {
+                    if let Ok(n) = u32::from_str_radix(&s[i + 2..i + 6], 16) {
+                        if let Some(c) = char::from_u32(n) {
+                            out.push(c); i += 6; continue;
+                        }
+                    }
+                }
+                if b[i] == b'%' && i + 2 < s.len() {
+                    if let Ok(n) = u32::from_str_radix(&s[i + 1..i + 3], 16) {
+                        if let Some(c) = char::from_u32(n) {
+                            out.push(c); i += 3; continue;
+                        }
+                    }
+                }
+                let c = s[i..].chars().next().unwrap();
+                out.push(c); i += c.len_utf8();
+            }
+            Value::Str(out)
+        }),
+        "reportError" => Value::func(|a| {
+            eprintln!("reportError: {}", arg(a, 0).to_string_js());
+            Value::Undefined
+        }),
+        "createImageBitmap" => Value::func(|a| {
+            let src = arg(a, 0);
+            let w = src.get("width");
+            let h = src.get("height");
+            promise_of(Value::object(vec![
+                ("__image_bitmap".into(), Value::Bool(true)),
+                ("width".into(), if matches!(w, Value::Undefined)
+                    { Value::Num(0.0) } else { w }),
+                ("height".into(), if matches!(h, Value::Undefined)
+                    { Value::Num(0.0) } else { h }),
+                ("close".into(), Value::func(|_| Value::Undefined)),
+            ]))
+        }),
+        "importScripts" => Value::func(|a| {
+            host_dispatch("importScripts", a)
+        }),
+        "NodeFilter" => Value::object(vec![
+            ("SHOW_ALL".into(), Value::Num(4294967295.0)),
+            ("SHOW_ELEMENT".into(), Value::Num(1.0)),
+            ("SHOW_ATTRIBUTE".into(), Value::Num(2.0)),
+            ("SHOW_TEXT".into(), Value::Num(4.0)),
+            ("SHOW_CDATA_SECTION".into(), Value::Num(8.0)),
+            ("SHOW_ENTITY_REFERENCE".into(), Value::Num(16.0)),
+            ("SHOW_ENTITY".into(), Value::Num(32.0)),
+            ("SHOW_PROCESSING_INSTRUCTION".into(), Value::Num(64.0)),
+            ("SHOW_COMMENT".into(), Value::Num(128.0)),
+            ("SHOW_DOCUMENT".into(), Value::Num(256.0)),
+            ("SHOW_DOCUMENT_TYPE".into(), Value::Num(512.0)),
+            ("SHOW_DOCUMENT_FRAGMENT".into(), Value::Num(1024.0)),
+            ("SHOW_NOTATION".into(), Value::Num(2048.0)),
+            ("FILTER_ACCEPT".into(), Value::Num(1.0)),
+            ("FILTER_REJECT".into(), Value::Num(2.0)),
+            ("FILTER_SKIP".into(), Value::Num(3.0)),
+        ]),
+        "GPUBufferUsage" => Value::object(vec![
+            ("MAP_READ".into(), Value::Num(1.0)),
+            ("MAP_WRITE".into(), Value::Num(2.0)),
+            ("COPY_SRC".into(), Value::Num(4.0)),
+            ("COPY_DST".into(), Value::Num(8.0)),
+            ("INDEX".into(), Value::Num(16.0)),
+            ("VERTEX".into(), Value::Num(32.0)),
+            ("UNIFORM".into(), Value::Num(64.0)),
+            ("STORAGE".into(), Value::Num(128.0)),
+            ("INDIRECT".into(), Value::Num(256.0)),
+            ("QUERY_RESOLVE".into(), Value::Num(512.0)),
+        ]),
+        "GPUTextureUsage" => Value::object(vec![
+            ("COPY_SRC".into(), Value::Num(1.0)),
+            ("COPY_DST".into(), Value::Num(2.0)),
+            ("TEXTURE_BINDING".into(), Value::Num(4.0)),
+            ("STORAGE_BINDING".into(), Value::Num(8.0)),
+            ("RENDER_ATTACHMENT".into(), Value::Num(16.0)),
+        ]),
+        "GPUMapMode" => Value::object(vec![
+            ("READ".into(), Value::Num(1.0)),
+            ("WRITE".into(), Value::Num(2.0)),
+        ]),
+        "GPUShaderStage" => Value::object(vec![
+            ("VERTEX".into(), Value::Num(1.0)),
+            ("FRAGMENT".into(), Value::Num(2.0)),
+            ("COMPUTE".into(), Value::Num(4.0)),
+        ]),
+        "DOMRect" | "DOMRectReadOnly" => Value::func(|a| {
+            let x = arg(a, 0).to_num();
+            let y = arg(a, 1).to_num();
+            let w = arg(a, 2).to_num();
+            let h = arg(a, 3).to_num();
+            Value::object(vec![
+                ("x".into(), Value::Num(x)), ("y".into(), Value::Num(y)),
+                ("width".into(), Value::Num(w)),
+                ("height".into(), Value::Num(h)),
+                ("top".into(), Value::Num(y.min(y + h))),
+                ("left".into(), Value::Num(x.min(x + w))),
+                ("bottom".into(), Value::Num(y.max(y + h))),
+                ("right".into(), Value::Num(x.max(x + w))),
+            ])
+        }),
+        "DOMPoint" | "DOMPointReadOnly" => Value::func(|a| {
+            Value::object(vec![
+                ("x".into(), Value::Num(arg(a, 0).to_num())),
+                ("y".into(), Value::Num(arg(a, 1).to_num())),
+                ("z".into(), Value::Num(arg(a, 2).to_num())),
+                ("w".into(), Value::Num(if a.len() > 3
+                    { arg(a, 3).to_num() } else { 1.0 })),
+            ])
+        }),
+        "DOMMatrix" | "DOMMatrixReadOnly" => Value::func(|a| {
+            let init = arg(a, 0);
+            let vals: Vec<f64> = if matches!(init, Value::Array(_)) {
+                init.iter_values().iter().map(|v| v.to_num()).collect()
+            } else { vec![] };
+            let g = |i: usize, d: f64| vals.get(i).copied().unwrap_or(d);
+            let (a11, b12, c21, d22, e, f) = if vals.len() >= 16 {
+                (g(0, 1.0), g(1, 0.0), g(4, 0.0), g(5, 1.0),
+                 g(12, 0.0), g(13, 0.0))
+            } else {
+                (g(0, 1.0), g(1, 0.0), g(2, 0.0), g(3, 1.0),
+                 g(4, 0.0), g(5, 0.0))
+            };
+            Value::object(vec![
+                ("a".into(), Value::Num(a11)), ("b".into(), Value::Num(b12)),
+                ("c".into(), Value::Num(c21)), ("d".into(), Value::Num(d22)),
+                ("e".into(), Value::Num(e)), ("f".into(), Value::Num(f)),
+                ("m11".into(), Value::Num(a11)),
+                ("m12".into(), Value::Num(b12)),
+                ("m21".into(), Value::Num(c21)),
+                ("m22".into(), Value::Num(d22)),
+                ("m41".into(), Value::Num(e)), ("m42".into(), Value::Num(f)),
+                ("is2D".into(), Value::Bool(true)),
+                ("isIdentity".into(), Value::Bool(
+                    a11 == 1.0 && b12 == 0.0 && c21 == 0.0 && d22 == 1.0
+                    && e == 0.0 && f == 0.0)),
+            ])
+        }),
+        "HTMLMediaElement" => Value::object(vec![
+            ("NETWORK_EMPTY".into(), Value::Num(0.0)),
+            ("NETWORK_IDLE".into(), Value::Num(1.0)),
+            ("NETWORK_LOADING".into(), Value::Num(2.0)),
+            ("NETWORK_NO_SOURCE".into(), Value::Num(3.0)),
+            ("HAVE_NOTHING".into(), Value::Num(0.0)),
+            ("HAVE_METADATA".into(), Value::Num(1.0)),
+            ("HAVE_CURRENT_DATA".into(), Value::Num(2.0)),
+            ("HAVE_FUTURE_DATA".into(), Value::Num(3.0)),
+            ("HAVE_ENOUGH_DATA".into(), Value::Num(4.0)),
+        ]),
+        "MediaMetadata" => Value::func(|a| {
+            let init = arg(a, 0);
+            Value::object(vec![
+                ("__media_metadata".into(), Value::Bool(true)),
+                ("title".into(), init.get("title")),
+                ("artist".into(), init.get("artist")),
+                ("album".into(), init.get("album")),
+                ("artwork".into(), init.get("artwork")),
+            ])
+        }),
+        "MediaSource" => Value::func(|_| Value::object(vec![
+            ("__media_source".into(), Value::Bool(true)),
+            ("readyState".into(), Value::str("closed")),
+            ("duration".into(), Value::Num(f64::NAN)),
+            ("sourceBuffers".into(), Value::array(vec![])),
+        ])),
+        "Highlight" => Value::func(|a| Value::object(vec![
+            ("__highlight".into(), Value::Bool(true)),
+            ("ranges".into(), Value::array(a.to_vec())),
+            ("priority".into(), Value::Num(0.0)),
+            ("type".into(), Value::str("highlight")),
+        ])),
+        "PublicKeyCredential" => marker_obj("PublicKeyCredential"),
         _ => Value::Undefined,
     }
 }
@@ -2830,18 +4141,243 @@ pub fn __rt_lazy_element(name: &str, f: Box<dyn FnOnce() -> Node>) -> Node {
     n
 }
 /// Render every lazy element in a tree (depth-first, in order).
-pub fn __rt_materialize(mut n: Node) -> Node {
+pub fn __rt_materialize(n: Node) -> Node {
+    materialize_in(n, &[])
+}
+fn materialize_in(mut n: Node, ancestors: &[Node]) -> Node {
     if let Some(id) = n.attrs.get("__lazy").and_then(|v| v.as_u64()) {
         if std::env::var_os("SLOP_TRACE_LAZY").is_some() {
             eprintln!("lazy {}", n.attrs.get("component")
                 .map(|v| v.to_string()).unwrap_or_default());
         }
         if let Some(f) = take_lazy_element(id) {
-            return __rt_materialize(f());
+            return materialize_in(f(), ancestors);
         }
     }
-    n.children = n.children.into_iter().map(__rt_materialize).collect();
+    apply_selector_rules(&mut n, ancestors);
+    let mut chain: Vec<Node> = ancestors.to_vec();
+    // Ancestors only need tag/attrs for selector matching.
+    let mut self_ref = n.clone();
+    self_ref.children = Vec::new();
+    chain.push(self_ref);
+    n.children = n.children.into_iter()
+        .map(|c| materialize_in(c, &chain)).collect();
     n
+}
+
+/// App CSS selector rules as data: (selector, at-rule variant, decls).
+/// Rules whose subject is not a lone class cannot flatten into the
+/// class table; they match here against node tag/attrs + ancestors
+/// (the chrome shedding/element-height rules are attribute
+/// selectors). Matchable subset: tag/*, .class, #id, [attr],
+/// [attr=value], :not(compound), descendant and child combinators.
+/// Anything else never matches (emission filters state/structural
+/// pseudo-classes out of the table).
+pub type __RtSelectorRules =
+    &'static [(&'static str, &'static str,
+                &'static [(&'static str, &'static str)])];
+static SELECTOR_RULES: std::sync::OnceLock<__RtSelectorRules> =
+    std::sync::OnceLock::new();
+pub fn __rt_register_selector_rules(rules: __RtSelectorRules) {
+    let _ = SELECTOR_RULES.set(rules);
+}
+
+#[derive(Debug, Clone)]
+enum SimpleSel {
+    Tag(String),
+    Class(String),
+    Id(String),
+    Attr(String, Option<String>),
+    Not(Vec<SimpleSel>),
+}
+#[derive(Debug, Clone)]
+struct ParsedRule {
+    /// (child combinator to previous compound, compound) left-to-right
+    compounds: Vec<(bool, Vec<SimpleSel>)>,
+    variant: &'static str,
+    decls: &'static [(&'static str, &'static str)],
+}
+fn parse_compound(s: &str) -> Option<Vec<SimpleSel>> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let (simple, tail) = if let Some(r) = rest.strip_prefix('.') {
+            let end = r.find(|c: char| !c.is_ascii_alphanumeric()
+                && c != '-' && c != '_').unwrap_or(r.len());
+            if end == 0 { return None; }
+            (SimpleSel::Class(r[..end].to_string()), &r[end..])
+        } else if let Some(r) = rest.strip_prefix('#') {
+            let end = r.find(|c: char| !c.is_ascii_alphanumeric()
+                && c != '-' && c != '_').unwrap_or(r.len());
+            if end == 0 { return None; }
+            (SimpleSel::Id(r[..end].to_string()), &r[end..])
+        } else if let Some(r) = rest.strip_prefix('[') {
+            let end = r.find(']')?;
+            let inner = &r[..end];
+            let simple = match inner.split_once('=') {
+                Some((k, v)) => SimpleSel::Attr(k.trim().to_string(),
+                    Some(v.trim().trim_matches(|c| c == '"' || c == '\'')
+                        .to_string())),
+                None => SimpleSel::Attr(inner.trim().to_string(), None),
+            };
+            (simple, &r[end + 1..])
+        } else if let Some(r) = rest.strip_prefix(":not(") {
+            let end = r.find(')')?;
+            (SimpleSel::Not(parse_compound(&r[..end])?), &r[end + 1..])
+        } else if rest.starts_with(':') {
+            return None;
+        } else {
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric()
+                && c != '-' && c != '_' && c != '*').unwrap_or(rest.len());
+            if end == 0 { return None; }
+            (SimpleSel::Tag(rest[..end].to_lowercase()), &rest[end..])
+        };
+        out.push(simple);
+        rest = tail;
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+fn parse_selector(sel: &str) -> Option<Vec<(bool, Vec<SimpleSel>)>> {
+    // Split on top-level combinators (bracket/paren aware).
+    let mut parts: Vec<(bool, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut child_next = false;
+    let mut depth = 0i32;
+    let mut chars = sel.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '[' | '(' => { depth += 1; cur.push(c); }
+            ']' | ')' => { depth -= 1; cur.push(c); }
+            '>' if depth == 0 => {
+                if !cur.trim().is_empty() {
+                    parts.push((child_next, cur.trim().to_string()));
+                    cur = String::new();
+                }
+                child_next = true;
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.trim().is_empty() {
+                    parts.push((child_next, cur.trim().to_string()));
+                    cur = String::new();
+                    child_next = false;
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push((child_next, cur.trim().to_string()));
+    }
+    let mut out = Vec::new();
+    for (child, compound) in parts {
+        out.push((child, parse_compound(&compound)?));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+fn parsed_selector_rules() -> &'static [ParsedRule] {
+    static PARSED: std::sync::OnceLock<Vec<ParsedRule>> =
+        std::sync::OnceLock::new();
+    PARSED.get_or_init(|| {
+        SELECTOR_RULES.get().map(|rules| rules.iter()
+            .filter_map(|(sel, variant, decls)| parse_selector(sel)
+                .map(|compounds| ParsedRule {
+                    compounds, variant, decls }))
+            .collect()).unwrap_or_default()
+    })
+}
+fn attr_string(n: &Node, key: &str) -> Option<String> {
+    match n.attrs.get(key) {
+        // React renders null/false attributes as absent.
+        None | Some(serde_json::Value::Null)
+        | Some(serde_json::Value::Bool(false)) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Bool(true)) => Some(String::new()),
+        Some(v) => Some(v.to_string()),
+    }
+}
+fn compound_matches(compound: &[SimpleSel], n: &Node) -> bool {
+    compound.iter().all(|simple| match simple {
+        SimpleSel::Tag(t) => t == "*"
+            || attr_string(n, "tag").map(|x| x.to_lowercase())
+                .as_deref() == Some(t.as_str()),
+        SimpleSel::Class(c) => ["class", "class_name", "className"]
+            .iter().any(|k| attr_string(n, k)
+                .map(|v| v.split_whitespace().any(|x| x == c))
+                .unwrap_or(false)),
+        SimpleSel::Id(i) => attr_string(n, "id").as_deref()
+            == Some(i.as_str()),
+        SimpleSel::Attr(k, want) => match (attr_string(n, k), want) {
+            (Some(_), None) => true,
+            (Some(v), Some(w)) => &v == w,
+            _ => false,
+        },
+        SimpleSel::Not(inner) => !compound_matches(inner, n),
+    })
+}
+fn selector_matches(rule: &ParsedRule, n: &Node, ancestors: &[Node])
+    -> bool {
+    // Right-to-left: subject matches n, earlier compounds match
+    // ancestors (direct parent for >, any ancestor otherwise).
+    let mut idx = rule.compounds.len();
+    if idx == 0 { return false; }
+    idx -= 1;
+    if !compound_matches(&rule.compounds[idx].1, n) { return false; }
+    let mut anc = ancestors.len();
+    while idx > 0 {
+        let child = rule.compounds[idx].0;
+        idx -= 1;
+        if child {
+            if anc == 0
+                || !compound_matches(&rule.compounds[idx].1,
+                                     &ancestors[anc - 1]) {
+                return false;
+            }
+            anc -= 1;
+        } else {
+            let mut found = false;
+            while anc > 0 {
+                anc -= 1;
+                if compound_matches(&rule.compounds[idx].1,
+                                    &ancestors[anc]) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found { return false; }
+        }
+    }
+    true
+}
+fn apply_selector_rules(n: &mut Node, ancestors: &[Node]) {
+    let rules = parsed_selector_rules();
+    if rules.is_empty() { return; }
+    // Declarations already in extra (inline style objects, dynamic
+    // classes) win over selector rules; selector rules override
+    // each other in source order, and typed class decls via the
+    // resolver's extra application (unlayered app CSS beats layered
+    // utilities).
+    let preexisting: std::collections::HashSet<String> =
+        n.style.extra.keys().cloned().collect();
+    for rule in rules {
+        if !selector_matches(rule, n, ancestors) { continue; }
+        for (prop, value) in rule.decls {
+            if rule.variant.is_empty() {
+                if !preexisting.contains(*prop) {
+                    n.style.extra.insert(prop.to_string(),
+                                         value.to_string());
+                }
+            } else {
+                let layer = n.style.variants
+                    .entry(rule.variant.to_string())
+                    .or_insert_with(|| Box::new(Style::default()));
+                if !layer.extra.contains_key(*prop)
+                    || !preexisting.contains(*prop) {
+                    layer.extra.insert(prop.to_string(),
+                                       value.to_string());
+                }
+            }
+        }
+    }
 }
 fn take_lazy_element(id: u64) -> Option<Box<dyn FnOnce() -> Node>> {
     LAZY_ELEMENTS.with(|m| m.borrow_mut().remove(&id))
@@ -2948,13 +4484,50 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                 n.attrs.insert("component".to_string(),
                     serde_json::json!(tag));
                 if let Value::Object(pairs) = &props {
-                    for (k, v) in pairs.lock().unwrap().iter() {
-                        if k != "children" && k != "key" {
-                            n.attrs.insert(k.clone(), v.to_json());
+                    for (k, v) in pairs.lock().unwrap().clone() {
+                        match k.as_str() {
+                            "children" | "key" => {}
+                            // Element props carry className/style
+                            // like JSX emission does; apply them
+                            // instead of parking them in attrs.
+                            "className" | "class" =>
+                                __rt_apply_registered_class(
+                                    &mut n.style, &v),
+                            // __style carries the JSX className
+                            // declarations compiled at emission;
+                            // parking it in attrs left host
+                            // primitives (menubar) with no display
+                            // and their triggers stacked vertically.
+                            "style" | "__style" => {
+                                if let Value::Object(decls) = &v {
+                                    for (prop, val) in
+                                        decls.lock().unwrap().clone() {
+                                        n.style.extra.insert(
+                                            __rt_property_name(&prop),
+                                            val.to_string_js());
+                                    }
+                                }
+                            }
+                            _ => {
+                                n.attrs.insert(k, v.to_json());
+                            }
                         }
                     }
                 }
                 n.children = children_of(&props);
+                if host_tag.ends_with("-root")
+                    && !props.get("open").truthy()
+                    && !props.get("defaultOpen").truthy() {
+                    n.children.retain(|c| {
+                        let t = c.attrs.get("tag")
+                            .and_then(|v| v.as_str()).unwrap_or("");
+                        !(t.ends_with("-portal")
+                            || t.ends_with("-popup")
+                            || t.ends_with("-positioner")
+                            || t.ends_with("-backdrop")
+                            || t.ends_with("-content"))
+                    });
+                }
                 n
             }
             Value::Node(n) => (**n).clone(),
@@ -2993,6 +4566,26 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
 pub fn __rt_state_init(v: Value) -> Value {
     if v.is_func() { v.call(&[]) } else { v }
 }
+/// State slots start uninitialized and are filled on first render,
+/// where the render locals an initializer may capture (e.g.
+/// SidebarProvider's narrowThreshold) are actually bound. Evaluating
+/// in new() bound those names to globals: innerWidth < undefined
+/// kept the sidebar expanded at 800px and squeezed the centre column.
+pub fn __rt_uninit_state() -> Value {
+    Value::Host("__slop_uninit_state".to_string())
+}
+pub fn __rt_state_is_uninit(
+    state: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, index: usize,
+) -> bool {
+    matches!(&state.lock().unwrap()[index],
+        Value::Host(h) if h == "__slop_uninit_state")
+}
+pub fn __rt_state_set(
+    state: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, index: usize,
+    v: Value,
+) {
+    state.lock().unwrap()[index] = v;
+}
 pub fn __rt_slot(state: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
                  index: usize) -> Value {
     state.lock().unwrap()[index].clone()
@@ -3024,7 +4617,7 @@ pub fn __rt_capture_get(
 
 impl Value {
     pub fn is_callable(&self) -> bool {
-        matches!(self, Value::Func(_) | Value::Host(_))
+        matches!(self, Value::Func(_) | Value::FuncMut(_) | Value::Host(_))
     }
 }
 
@@ -3060,7 +4653,19 @@ pub fn host_value(source: &str, symbol: &str) -> Value {
         | "ScrollTrigger" | "SplitText" | "gsap" | "CSS"
         | "EditorState" | "Plugin" | "PluginKey" | "Decoration"
         | "DecorationSet" | "TextSelection" | "AllSelection"
-        | "NodeSelection" | "Secret" | "URI" | "TOTP" | "HOTP");
+        | "NodeSelection" | "Secret" | "URI" | "TOTP" | "HOTP"
+        // matter-js namespace members (Engine.create, Bodies.*,
+        // Composite.add, Body.setPosition, Events.on, Query.point)
+        | "Engine" | "Bodies" | "Body" | "Composite" | "World"
+        | "Constraint" | "Events" | "Query" | "Sleeping" | "Vector"
+        | "Runner" | "Render" | "Mouse" | "MouseConstraint"
+        | "Vertices" | "Bounds" | "Detector" | "Common"
+        // Constructors / namespace objects from the host batch:
+        // member access and construction both dispatch by name.
+        | "Encoder" | "Decoder" | "AsyncLocalStorage" | "AsyncResource"
+        | "Socket" | "McpServer" | "InMemoryTransport" | "APIError"
+        | "DefaultChatTransport" | "methods"
+        | "GlobalWorkerOptions" | "Workbook");
     if namespace || object_like {
         return Value::Host(full);
     }
@@ -3474,6 +5079,32 @@ pub fn host(name: &str) -> Value { Value::Host(name.to_string()) }
 /// Non-callable host values (path.sep, os.EOL, i18next.language, ...).
 pub fn host_member(name: &str) -> Option<Value> {
     let n = normalize_host_name(name);
+    // pdfjs GlobalWorkerOptions is a mutable singleton object.
+    if n == "pdfjs-dist.GlobalWorkerOptions"
+        || n == "pdfjs-dist/legacy/build/pdf.mjs.GlobalWorkerOptions" {
+        return Some(pdfjs_call("GlobalWorkerOptions", &[]));
+    }
+    if n == "pdfjs-dist.version"
+        || n == "pdfjs-dist/legacy/build/pdf.mjs.version" {
+        return Some(Value::str("4.0.0"));
+    }
+    // ACP methods: nested methods.agent.session.new etc. resolve to
+    // the wire method strings.
+    if let Some(rest) = n.strip_prefix("@agentclientprotocol/sdk.methods.") {
+        if let Some(wire) = acp_method_wire(rest) {
+            return Some(Value::str(wire));
+        }
+        // intermediate namespace: methods.agent, methods.agent.session
+        let mut node = acp_methods_object();
+        for part in rest.split('.') {
+            node = node.get(part);
+            if is_undef(&node) { return None; }
+        }
+        return Some(node);
+    }
+    if n == "@agentclientprotocol/sdk.methods" {
+        return Some(acp_methods_object());
+    }
     if let Some((global, key)) = n.split_once('.') {
         if matches!(global, "Math" | "JSON" | "Object" | "Array"
             | "String" | "Number" | "Boolean" | "Promise" | "console"
@@ -3490,6 +5121,15 @@ pub fn host_member(name: &str) -> Option<Value> {
         "node:os.EOL" => Some(Value::str("\n")),
         "node:fs.constants" => Some(fs_constants()),
         "react.version" => Some(Value::str("host-binding")),
+        "@vscode/ripgrep.rgPath" => Some(Value::str(
+            std::env::var("SLOP_RG_PATH").ok()
+                .filter(|p| std::path::Path::new(p).is_file())
+                .or_else(|| std::env::var_os("PATH").and_then(|paths|
+                    std::env::split_paths(&paths)
+                        .map(|d| d.join("rg"))
+                        .find(|p| p.is_file())
+                        .map(|p| p.to_string_lossy().into_owned())))
+                .unwrap_or_else(|| "rg".to_string()))),
         "react.Fragment" => Some(Value::object(vec![("__react".into(), Value::str("Fragment"))])),
         "react.Suspense" => Some(Value::object(vec![("__react".into(), Value::str("Suspense"))])),
         "react.StrictMode" => Some(Value::object(vec![("__react".into(), Value::str("StrictMode"))])),
@@ -3539,6 +5179,29 @@ pub fn host_member(name: &str) -> Option<Value> {
         "process.cwd" => Some(Value::func(|_| Value::Str(
             std::env::current_dir().map(|p| p.display().to_string())
                 .unwrap_or_default()))),
+        "@agentclientprotocol/sdk.PROTOCOL_VERSION" =>
+            Some(Value::Num(1.0)),
+        _ if n.starts_with("@agentclientprotocol/sdk.methods.") => {
+            let key = n.trim_start_matches(
+                "@agentclientprotocol/sdk.methods.");
+            Some(Value::Str(match key {
+                "session_new" => "session/new",
+                "session_load" => "session/load",
+                "session_prompt" => "session/prompt",
+                "session_cancel" => "session/cancel",
+                "session_update" => "session/update",
+                "session_request_permission" =>
+                    "session/request_permission",
+                "fs_read_text_file" => "fs/read_text_file",
+                "fs_write_text_file" => "fs/write_text_file",
+                "terminal_create" => "terminal/create",
+                "terminal_output" => "terminal/output",
+                "terminal_release" => "terminal/release",
+                "terminal_wait_for_exit" => "terminal/wait_for_exit",
+                "terminal_kill" => "terminal/kill",
+                other => other,
+            }.to_string()))
+        }
         _ => None,
     }
 }
@@ -3581,14 +5244,19 @@ fn buffer_of(bytes: Vec<u8>) -> Value {
 }
 fn bytes_of(v: &Value) -> Vec<u8> {
     match v {
+        Value::Undefined | Value::Null => Vec::new(),
         Value::Str(s) => s.as_bytes().to_vec(),
         Value::Array(a) => a.lock().unwrap().iter()
             .map(|x| x.to_num() as u8).collect(),
         Value::Object(_) => {
-            let b = v.get("__buffer");
-            if let Value::Array(a) = b {
-                a.lock().unwrap().iter().map(|x| x.to_num() as u8).collect()
-            } else { v.to_string_js().into_bytes() }
+            // Buffer (__buffer), typed arrays / ArrayBuffer (__bytes).
+            for key in ["__buffer", "__bytes"] {
+                if let Value::Array(a) = v.get(key) {
+                    return a.lock().unwrap().iter()
+                        .map(|x| x.to_num() as u8).collect();
+                }
+            }
+            v.to_string_js().into_bytes()
         }
         _ => v.to_string_js().into_bytes(),
     }
@@ -3627,7 +5295,7 @@ fn random_bytes(n: usize) -> Vec<u8> {
     }
     buf
 }
-fn sha256(data: &[u8]) -> [u8; 32] {
+fn sha256_iv(data: &[u8], iv: [u32; 8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
         0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
@@ -3640,8 +5308,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
         0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
         0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
-    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
-        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let mut h: [u32; 8] = iv;
     let mut msg = data.to_vec();
     let bitlen = (data.len() as u64) * 8;
     msg.push(0x80);
@@ -3683,6 +5350,15 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for i in 0..8 { out[i*4..i*4+4].copy_from_slice(&h[i].to_be_bytes()); }
     out
+}
+fn sha256(data: &[u8]) -> [u8; 32] {
+    sha256_iv(data, [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19])
+}
+fn sha224(data: &[u8]) -> [u8; 28] {
+    let full = sha256_iv(data, [0xc1059ed8,0x367cd507,0x3070dd17,
+        0xf70e5939,0xffc00b31,0x68581511,0x64f98fa7,0xbefa4fa4]);
+    full[..28].try_into().unwrap()
 }
 fn platform_name() -> &'static str {
     if cfg!(target_os = "macos") { "darwin" }
@@ -5830,18 +7506,6 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         "zustand.create" | "zustand.default.create" => {
             return zustand_create(args);
         }
-        // Middleware wraps the initializer; persist rehydration from
-        // storage is not modelled (named in the host registry).
-        "zustand/middleware.persist" | "zustand/middleware.devtools"
-        | "zustand/middleware.subscribeWithSelector"
-        | "zustand/middleware.redux" => return harg(args, 0),
-        "zustand/middleware.createJSONStorage" => {
-            return Value::object(vec![
-                ("getItem".into(), Value::func(|_| Value::Null)),
-                ("setItem".into(), Value::func(|_| Value::Undefined)),
-                ("removeItem".into(), Value::func(|_| Value::Undefined)),
-            ]);
-        }
         // @trpc/client: links are descriptors; the client is the
         // procedure proxy (no network, resolves null like useTRPC).
         "@trpc/client.httpBatchLink" | "@trpc/client.httpLink"
@@ -6038,19 +7702,51 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
             return cn_call(args, false);
         }
         "class-variance-authority.cva" => {
-            let config = harg(args, 0);
+            // cva(base, config): base is arg 0 (string/array), the
+            // variants config is arg 1. Reading config from arg 0
+            // dropped every cva base class at runtime (sidebar menu
+            // rows lost flex/items-center and stacked vertically).
+            let base = harg(args, 0);
+            let config = harg(args, 1);
             return Value::func(move |a: &[Value]| {
                 let props = harg(a, 0);
                 let mut classes = vec![];
-                clsx_collect(&config.get("base"), &mut classes);
+                clsx_collect(&base, &mut classes);
+                let chosen_of = |axis: &str| -> Value {
+                    let chosen = props.get(axis);
+                    if chosen.is_nullish() {
+                        config.get("defaultVariants").get(axis)
+                    } else { chosen }
+                };
                 if let Value::Object(variants) = config.get("variants") {
                     for (axis, options) in variants.lock().unwrap().iter() {
-                        let chosen = props.get(axis);
-                        let chosen = if chosen.is_nullish() {
-                            config.get("defaultVariants").get(axis)
-                        } else { chosen };
+                        let chosen = chosen_of(axis);
                         clsx_collect(&options.get(&hstr(&chosen)),
                             &mut classes);
+                    }
+                }
+                if let Value::Array(compounds) =
+                    config.get("compoundVariants")
+                {
+                    for comp in compounds.lock().unwrap().iter() {
+                        let Value::Object(pairs) = comp else { continue };
+                        let pairs = pairs.lock().unwrap().clone();
+                        let matches = pairs.iter()
+                            .filter(|(k, _)| k != "class" && k != "className")
+                            .all(|(axis, want)| {
+                                let chosen = chosen_of(axis);
+                                match want {
+                                    Value::Array(opts) => opts.lock()
+                                        .unwrap().iter().any(|o|
+                                            hstr(o) == hstr(&chosen)),
+                                    _ => hstr(want) == hstr(&chosen),
+                                }
+                            });
+                        if matches {
+                            clsx_collect(&comp.get("class"), &mut classes);
+                            clsx_collect(&comp.get("className"),
+                                &mut classes);
+                        }
                     }
                 }
                 clsx_collect(&props.get("className"), &mut classes);
@@ -6069,7 +7765,8 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         }
         return v;
     }
-    if let Some(rest) = n.strip_prefix("react-dom.") {
+    if let Some(rest) = n.strip_prefix("react-dom/client.")
+        .or_else(|| n.strip_prefix("react-dom.")) {
         return match rest {
             "createPortal" => Value::object(vec![
                 ("__portal".into(), Value::Bool(true)),
@@ -6081,10 +7778,18 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
                 if f.is_callable() { f.call(&[]) }
                 else { Value::Undefined }
             }
-            "createRoot" | "hydrateRoot" => Value::object(vec![
-                ("render".into(), Value::func(|_| Value::Undefined)),
-                ("unmount".into(), Value::func(|_| Value::Undefined)),
-            ]),
+            "createRoot" | "hydrateRoot" => {
+                let container = harg(args, 0);
+                Value::object(vec![
+                    ("__container".into(), container.clone()),
+                    ("render".into(), Value::func(move |a| {
+                        HOST_ROOTS.lock().unwrap()
+                            .push((container.clone(), harg(a, 0)));
+                        Value::Undefined
+                    })),
+                    ("unmount".into(), Value::func(|_| Value::Undefined)),
+                ])
+            }
             _ => Value::Undefined,
         };
     }
@@ -6304,8 +8009,31 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
             return embed_package_call(source, rest, args);
         }
     }
+    if let Some(rest) = n.strip_prefix("@trpc/server/adapters/fetch.") {
+        return trpc_fetch_call(rest, args);
+    }
     if let Some(rest) = n.strip_prefix("@trpc/server.") {
         return trpc_call(rest, args);
+    }
+    for source in ["drizzle-kit", "@rsbuild/core",
+        "@rsbuild/plugin-react", "better-auth/api", "better-auth/plugins",
+        "better-auth/adapters/drizzle", "@better-auth/passkey",
+        "better-auth/crypto", "node:dns/promises", "node:dns",
+        "node:dgram", "node:async_hooks", "simple-git", "cbor-x",
+        "@noble/hashes/sha2.js", "@noble/hashes/hkdf.js",
+        "@noble/hashes/blake2.js", "@noble/hashes/argon2.js",
+        "@noble/ciphers/salsa.js", "@noble/ciphers/chacha.js",
+        "@use-gesture/react", "fast-check", "matter-js", "ai",
+        "@agentclientprotocol/sdk", "@modelcontextprotocol/server",
+        "qrcode", "@zxcvbn-ts/core", "ag-psd", "exceljs", "pptxgenjs",
+        "pdfjs-dist", "pdfjs-dist/legacy/build/pdf.mjs", "cordis",
+        "three/examples/jsm/loaders/OBJLoader.js",
+        "three/examples/jsm/loaders/GLTFLoader.js",
+        "three/examples/jsm/controls/OrbitControls.js",
+        "three/examples/jsm/controls/TransformControls.js"] {
+        if let Some(rest) = n.strip_prefix(&format!("{}.", source)) {
+            return host_batch_call(source, rest, args);
+        }
     }
     if let Some(icon) = n.strip_prefix("lucide-react.") {
         return icon_value(icon, args);
@@ -6411,6 +8139,4913 @@ fn host_dispatch(name: &str, args: &[Value]) -> Value {
         _ => {}
     }
     Value::Undefined
+}
+
+
+// ---- node:crypto asymmetric + AES (Ed25519/X25519/P-256/AES-GCM) ----
+// Bignum mod arithmetic over 4x64 limbs; moduli are prime
+// (2^255-19, P-256 p/n, Ed25519 l) so inverse is Fermat pow.
+type Big = [u64; 4];
+fn big_from_bytes_le(b: &[u8]) -> Big {
+    let mut out = [0u64; 4];
+    for (i, byte) in b.iter().enumerate().take(32) {
+        out[i / 8] |= (*byte as u64) << (8 * (i % 8));
+    }
+    out
+}
+fn big_to_bytes_le(a: &Big) -> Vec<u8> {
+    let mut out = Vec::new();
+    for w in a { out.extend_from_slice(&w.to_le_bytes()); }
+    out
+}
+fn big_from_bytes_be(b: &[u8]) -> Big {
+    let mut rev = b.to_vec();
+    rev.reverse();
+    big_from_bytes_le(&rev)
+}
+fn big_to_bytes_be(a: &Big) -> Vec<u8> {
+    let mut v = big_to_bytes_le(a);
+    v.reverse();
+    v
+}
+fn big_cmp(a: &Big, b: &Big) -> std::cmp::Ordering {
+    for i in (0..4).rev() {
+        if a[i] != b[i] { return a[i].cmp(&b[i]); }
+    }
+    std::cmp::Ordering::Equal
+}
+fn big_add_raw(a: &Big, b: &Big) -> (Big, u64) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let s = a[i] as u128 + b[i] as u128 + carry;
+        out[i] = s as u64;
+        carry = s >> 64;
+    }
+    (out, carry as u64)
+}
+fn big_sub_raw(a: &Big, b: &Big) -> Big {
+    let mut out = [0u64; 4];
+    let mut borrow = 0i128;
+    for i in 0..4 {
+        let d = a[i] as i128 - b[i] as i128 - borrow;
+        if d < 0 {
+            out[i] = (d + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            out[i] = d as u64;
+            borrow = 0;
+        }
+    }
+    out
+}
+fn big_mod_add(a: &Big, b: &Big, m: &Big) -> Big {
+    let (s, carry) = big_add_raw(a, b);
+    if carry > 0 || big_cmp(&s, m) != std::cmp::Ordering::Less {
+        big_sub_raw(&s, m)
+    } else { s }
+}
+fn big_mod_sub(a: &Big, b: &Big, m: &Big) -> Big {
+    if big_cmp(a, b) == std::cmp::Ordering::Less {
+        let (s, _) = big_add_raw(a, m);
+        big_sub_raw(&s, b)
+    } else {
+        big_sub_raw(a, b)
+    }
+}
+fn big_reduce512(x: &[u64; 8], m: &Big) -> Big {
+    // Knuth Algorithm D (base 2^64) for full-width moduli; bitwise
+    // long division fallback for narrow moduli.
+    if m[3] == 0 {
+        let mut rem = [0u64; 5];
+        let m5 = [m[0], m[1], m[2], m[3], 0];
+        for i in (0..512).rev() {
+            let bit = (x[i / 64] >> (i % 64)) & 1;
+            let mut carry = bit;
+            for limb in rem.iter_mut() {
+                let next = *limb >> 63;
+                *limb = (*limb << 1) | carry;
+                carry = next;
+            }
+            let ge = {
+                let mut cmp = std::cmp::Ordering::Equal;
+                for j in (0..5).rev() {
+                    if rem[j] != m5[j] {
+                        cmp = rem[j].cmp(&m5[j]);
+                        break;
+                    }
+                }
+                cmp != std::cmp::Ordering::Less
+            };
+            if ge {
+                let mut borrow = 0i128;
+                for j in 0..5 {
+                    let d = rem[j] as i128 - m5[j] as i128 - borrow;
+                    if d < 0 {
+                        rem[j] = (d + (1i128 << 64)) as u64;
+                        borrow = 1;
+                    } else {
+                        rem[j] = d as u64;
+                        borrow = 0;
+                    }
+                }
+            }
+        }
+        return [rem[0], rem[1], rem[2], rem[3]];
+    }
+    let shift = m[3].leading_zeros();
+    let mut vn = [0u64; 4];
+    let mut un = [0u64; 9];
+    if shift == 0 {
+        vn = *m;
+        un[..8].copy_from_slice(x);
+    } else {
+        for i in 0..4 {
+            vn[i] = (m[i] << shift)
+                | if i > 0 { m[i - 1] >> (64 - shift) } else { 0 };
+        }
+        for i in 0..8 {
+            un[i] = (x[i] << shift)
+                | if i > 0 { x[i - 1] >> (64 - shift) } else { 0 };
+        }
+        un[8] = x[7] >> (64 - shift);
+    }
+    for j in (0..=4usize).rev() {
+        let num = ((un[j + 4] as u128) << 64) | (un[j + 3] as u128);
+        let mut qhat = num / (vn[3] as u128);
+        let mut rhat = num % (vn[3] as u128);
+        loop {
+            if qhat >= (1u128 << 64)
+                || qhat * (vn[2] as u128)
+                    > ((rhat << 64) | (un[j + 2] as u128)) {
+                qhat -= 1;
+                rhat += vn[3] as u128;
+                if rhat < (1u128 << 64) { continue; }
+            }
+            break;
+        }
+        let mut borrow = 0i128;
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let prod = qhat * (vn[i] as u128) + carry;
+            carry = prod >> 64;
+            let d = un[j + i] as i128 - (prod as u64) as i128 - borrow;
+            if d < 0 {
+                un[j + i] = (d + (1i128 << 64)) as u64;
+                borrow = 1;
+            } else {
+                un[j + i] = d as u64;
+                borrow = 0;
+            }
+        }
+        let d = un[j + 4] as i128 - carry as i128 - borrow;
+        if d < 0 {
+            un[j + 4] = (d + (1i128 << 64)) as u64;
+            let mut c = 0u128;
+            for i in 0..4 {
+                let cur = un[j + i] as u128 + vn[i] as u128 + c;
+                un[j + i] = cur as u64;
+                c = cur >> 64;
+            }
+            un[j + 4] = un[j + 4].wrapping_add(c as u64);
+        } else {
+            un[j + 4] = d as u64;
+        }
+    }
+    let mut rem = [0u64; 4];
+    if shift == 0 {
+        rem.copy_from_slice(&un[..4]);
+    } else {
+        for i in 0..4 {
+            rem[i] = (un[i] >> shift)
+                | if i < 3 { un[i + 1] << (64 - shift) } else { 0 };
+        }
+    }
+    rem
+}
+fn big_mod_mul(a: &Big, b: &Big, m: &Big) -> Big {
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let idx = i + j;
+            let cur = prod[idx] as u128
+                + a[i] as u128 * b[j] as u128 + carry;
+            prod[idx] = cur as u64;
+            carry = cur >> 64;
+        }
+        prod[i + 4] = carry as u64;
+    }
+    big_reduce512(&prod, m)
+}
+fn big_mod_pow(base: &Big, exp: &Big, m: &Big) -> Big {
+    let mut result: Big = [1, 0, 0, 0];
+    let mut b = *base;
+    for i in 0..256 {
+        if (exp[i / 64] >> (i % 64)) & 1 == 1 {
+            result = big_mod_mul(&result, &b, m);
+        }
+        b = big_mod_mul(&b, &b, m);
+    }
+    result
+}
+fn big_mod_inv(a: &Big, m: &Big) -> Big {
+    // Fermat: a^(m-2) for prime m.
+    let exp = big_sub_raw(m, &[2, 0, 0, 0]);
+    big_mod_pow(a, &exp, m)
+}
+fn big_is_zero(a: &Big) -> bool { a.iter().all(|w| *w == 0) }
+fn big_from_u64(n: u64) -> Big { [n, 0, 0, 0] }
+fn big_reduce_bytes_le(b: &[u8], m: &Big) -> Big {
+    let mut x = [0u64; 8];
+    for (i, byte) in b.iter().enumerate().take(64) {
+        x[i / 8] |= (*byte as u64) << (8 * (i % 8));
+    }
+    big_reduce512(&x, m)
+}
+
+// Ed25519 (RFC 8032), extended coordinates, a = -1.
+const ED_P: Big = [0xffffffffffffffed, 0xffffffffffffffff,
+    0xffffffffffffffff, 0x7fffffffffffffff];
+const ED_L: Big = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6,
+    0, 0x1000000000000000];
+fn ed_d() -> Big {
+    // d = -121665 * inv(121666) mod p
+    let inv = big_mod_inv(&big_from_u64(121666), &ED_P);
+    let v = big_mod_mul(&big_from_u64(121665), &inv, &ED_P);
+    big_mod_sub(&[0, 0, 0, 0], &v, &ED_P)
+}
+fn ed_i() -> Big {
+    // sqrt(-1) = 2^((p-1)/4)
+    let exp = big_sub_raw(&ED_P, &[1, 0, 0, 0]);
+    let mut exp4 = [0u64; 4];
+    for i in 0..4 {
+        exp4[i] = exp[i] >> 2
+            | if i < 3 { exp[i + 1] << 62 } else { 0 };
+    }
+    big_mod_pow(&big_from_u64(2), &exp4, &ED_P)
+}
+#[derive(Clone, Copy)]
+struct EdPoint { x: Big, y: Big, z: Big, t: Big }
+fn ed_add(p: &EdPoint, q: &EdPoint) -> EdPoint {
+    let d = ed_d();
+    let a = big_mod_mul(
+        &big_mod_sub(&p.y, &p.x, &ED_P),
+        &big_mod_sub(&q.y, &q.x, &ED_P), &ED_P);
+    let b = big_mod_mul(
+        &big_mod_add(&p.y, &p.x, &ED_P),
+        &big_mod_add(&q.y, &q.x, &ED_P), &ED_P);
+    let c = big_mod_mul(&big_from_u64(2),
+        &big_mod_mul(&d, &big_mod_mul(&p.t, &q.t, &ED_P), &ED_P),
+        &ED_P);
+    let dd = big_mod_mul(&big_from_u64(2),
+        &big_mod_mul(&p.z, &q.z, &ED_P), &ED_P);
+    let e = big_mod_sub(&b, &a, &ED_P);
+    let f = big_mod_sub(&dd, &c, &ED_P);
+    let g = big_mod_add(&dd, &c, &ED_P);
+    let h = big_mod_add(&b, &a, &ED_P);
+    EdPoint {
+        x: big_mod_mul(&e, &f, &ED_P),
+        y: big_mod_mul(&g, &h, &ED_P),
+        t: big_mod_mul(&e, &h, &ED_P),
+        z: big_mod_mul(&f, &g, &ED_P),
+    }
+}
+fn ed_base() -> EdPoint {
+    // By = 4/5, Bx recovered.
+    let by = big_mod_mul(&big_from_u64(4),
+        &big_mod_inv(&big_from_u64(5), &ED_P), &ED_P);
+    let bx = ed_recover_x(&by, 0);
+    EdPoint { x: bx, y: by, z: big_from_u64(1),
+        t: big_mod_mul(&bx, &by, &ED_P) }
+}
+fn ed_recover_x(y: &Big, sign: u64) -> Big {
+    let d = ed_d();
+    let yy = big_mod_mul(y, y, &ED_P);
+    let num = big_mod_sub(&yy, &big_from_u64(1), &ED_P);
+    let den = big_mod_add(&big_mod_mul(&d, &yy, &ED_P),
+        &big_from_u64(1), &ED_P);
+    let xx = big_mod_mul(&num, &big_mod_inv(&den, &ED_P), &ED_P);
+    // x = xx^((p+3)/8)
+    let exp = {
+        let (s, _) = big_add_raw(&ED_P, &[3, 0, 0, 0]);
+        let mut e = [0u64; 4];
+        for i in 0..4 {
+            e[i] = s[i] >> 3 | if i < 3 { s[i + 1] << 61 } else { 0 };
+        }
+        e
+    };
+    let mut x = big_mod_pow(&xx, &exp, &ED_P);
+    if big_mod_mul(&x, &x, &ED_P) != xx {
+        x = big_mod_mul(&x, &ed_i(), &ED_P);
+    }
+    if x[0] & 1 != sign {
+        x = big_mod_sub(&[0, 0, 0, 0], &x, &ED_P);
+    }
+    x
+}
+fn ed_scalar_mul(p: &EdPoint, scalar: &Big) -> EdPoint {
+    let mut result = EdPoint {
+        x: [0, 0, 0, 0], y: big_from_u64(1),
+        z: big_from_u64(1), t: [0, 0, 0, 0],
+    };
+    let mut addend = *p;
+    for i in 0..256 {
+        if (scalar[i / 64] >> (i % 64)) & 1 == 1 {
+            result = ed_add(&result, &addend);
+        }
+        addend = ed_add(&addend, &addend);
+    }
+    result
+}
+fn ed_encode(p: &EdPoint) -> Vec<u8> {
+    let zinv = big_mod_inv(&p.z, &ED_P);
+    let x = big_mod_mul(&p.x, &zinv, &ED_P);
+    let y = big_mod_mul(&p.y, &zinv, &ED_P);
+    let mut out = big_to_bytes_le(&y);
+    if x[0] & 1 == 1 { out[31] |= 0x80; }
+    out
+}
+fn ed_decode(bytes: &[u8]) -> EdPoint {
+    let mut yb = bytes[..32].to_vec();
+    let sign = (yb[31] >> 7) as u64;
+    yb[31] &= 0x7f;
+    let y = big_from_bytes_le(&yb);
+    let x = ed_recover_x(&y, sign);
+    EdPoint { x, y, z: big_from_u64(1),
+        t: big_mod_mul(&x, &y, &ED_P) }
+}
+fn ed25519_public(seed: &[u8]) -> (Vec<u8>, Big, Vec<u8>) {
+    let h = sha512(seed);
+    let mut a_bytes = h[..32].to_vec();
+    a_bytes[0] &= 248;
+    a_bytes[31] &= 63;
+    a_bytes[31] |= 64;
+    let a = big_from_bytes_le(&a_bytes);
+    let public = ed_encode(&ed_scalar_mul(&ed_base(), &a));
+    (public, a, h[32..].to_vec())
+}
+fn ed25519_sign(seed: &[u8], msg: &[u8]) -> Vec<u8> {
+    let (public, a, prefix) = ed25519_public(seed);
+    let mut r_input = prefix;
+    r_input.extend_from_slice(msg);
+    let r = big_reduce_bytes_le(&sha512(&r_input), &ED_L);
+    let r_enc = ed_encode(&ed_scalar_mul(&ed_base(), &r));
+    let mut k_input = r_enc.clone();
+    k_input.extend_from_slice(&public);
+    k_input.extend_from_slice(msg);
+    let k = big_reduce_bytes_le(&sha512(&k_input), &ED_L);
+    let s = big_mod_add(&r, &big_mod_mul(&k, &a, &ED_L), &ED_L);
+    let mut out = r_enc;
+    out.extend_from_slice(&big_to_bytes_le(&s));
+    out
+}
+fn ed25519_verify(public: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    if public.len() != 32 || sig.len() != 64 { return false; }
+    let r_point = ed_decode(&sig[..32]);
+    let s = big_from_bytes_le(&sig[32..]);
+    if big_cmp(&s, &ED_L) != std::cmp::Ordering::Less { return false; }
+    let mut k_input = sig[..32].to_vec();
+    k_input.extend_from_slice(public);
+    k_input.extend_from_slice(msg);
+    let k = big_reduce_bytes_le(&sha512(&k_input), &ED_L);
+    let lhs = ed_scalar_mul(&ed_base(), &s);
+    let rhs = ed_add(&r_point,
+        &ed_scalar_mul(&ed_decode(public), &k));
+    ed_encode(&lhs) == ed_encode(&rhs)
+}
+// X25519 (RFC 7748 Montgomery ladder).
+fn x25519(scalar_bytes: &[u8], u_bytes: &[u8]) -> Vec<u8> {
+    let mut k = scalar_bytes[..32].to_vec();
+    k[0] &= 248;
+    k[31] &= 63;
+    k[31] |= 64;
+    let scalar = big_from_bytes_le(&k);
+    let mut ub = u_bytes[..32].to_vec();
+    ub[31] &= 0x7f;
+    let x1 = big_from_bytes_le(&ub);
+    let a24 = big_from_u64(121665);
+    let mut x2 = big_from_u64(1);
+    let mut z2 = [0u64; 4];
+    let mut x3 = x1;
+    let mut z3 = big_from_u64(1);
+    let mut swap = 0u64;
+    for i in (0..255).rev() {
+        let bit = (scalar[i / 64] >> (i % 64)) & 1;
+        swap ^= bit;
+        if swap == 1 {
+            std::mem::swap(&mut x2, &mut x3);
+            std::mem::swap(&mut z2, &mut z3);
+        }
+        swap = bit;
+        let a = big_mod_add(&x2, &z2, &ED_P);
+        let aa = big_mod_mul(&a, &a, &ED_P);
+        let b = big_mod_sub(&x2, &z2, &ED_P);
+        let bb = big_mod_mul(&b, &b, &ED_P);
+        let e = big_mod_sub(&aa, &bb, &ED_P);
+        let c = big_mod_add(&x3, &z3, &ED_P);
+        let d = big_mod_sub(&x3, &z3, &ED_P);
+        let da = big_mod_mul(&d, &a, &ED_P);
+        let cb = big_mod_mul(&c, &b, &ED_P);
+        x3 = big_mod_mul(
+            &big_mod_add(&da, &cb, &ED_P),
+            &big_mod_add(&da, &cb, &ED_P), &ED_P);
+        z3 = big_mod_mul(&x1, &big_mod_mul(
+            &big_mod_sub(&da, &cb, &ED_P),
+            &big_mod_sub(&da, &cb, &ED_P), &ED_P), &ED_P);
+        x2 = big_mod_mul(&aa, &bb, &ED_P);
+        z2 = big_mod_mul(&e, &big_mod_add(&aa,
+            &big_mod_mul(&a24, &e, &ED_P), &ED_P), &ED_P);
+    }
+    if swap == 1 {
+        std::mem::swap(&mut x2, &mut x3);
+        std::mem::swap(&mut z2, &mut z3);
+    }
+    let result = big_mod_mul(&x2, &big_mod_inv(&z2, &ED_P), &ED_P);
+    big_to_bytes_le(&result)
+}
+// P-256 (Jacobian coordinates).
+const P256_P: Big = [0xffffffffffffffff, 0x00000000ffffffff,
+    0, 0xffffffff00000001];
+const P256_N: Big = [0xf3b9cac2fc632551, 0xbce6faada7179e84,
+    0xffffffffffffffff, 0xffffffff00000000];
+fn p256_b() -> Big {
+    big_from_bytes_be(&hex_decode(
+        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"))
+}
+fn p256_g() -> (Big, Big) {
+    (big_from_bytes_be(&hex_decode(
+        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")),
+     big_from_bytes_be(&hex_decode(
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")))
+}
+#[derive(Clone, Copy)]
+struct JacPoint { x: Big, y: Big, z: Big }
+fn jac_double(p: &JacPoint) -> JacPoint {
+    if big_is_zero(&p.z) || big_is_zero(&p.y) {
+        return JacPoint { x: [0;4], y: big_from_u64(1), z: [0;4] };
+    }
+    let m = &P256_P;
+    let yy = big_mod_mul(&p.y, &p.y, m);
+    let s = big_mod_mul(&big_from_u64(4),
+        &big_mod_mul(&p.x, &yy, m), m);
+    // M = 3(x - z^2)(x + z^2) for a = -3
+    let zz = big_mod_mul(&p.z, &p.z, m);
+    let mm = big_mod_mul(&big_from_u64(3), &big_mod_mul(
+        &big_mod_sub(&p.x, &zz, m),
+        &big_mod_add(&p.x, &zz, m), m), m);
+    let x = big_mod_sub(&big_mod_mul(&mm, &mm, m),
+        &big_mod_mul(&big_from_u64(2), &s, m), m);
+    let yyyy = big_mod_mul(&yy, &yy, m);
+    let y = big_mod_sub(
+        &big_mod_mul(&mm, &big_mod_sub(&s, &x, m), m),
+        &big_mod_mul(&big_from_u64(8), &yyyy, m), m);
+    let z = big_mod_mul(&big_from_u64(2),
+        &big_mod_mul(&p.y, &p.z, m), m);
+    JacPoint { x, y, z }
+}
+fn jac_add(p: &JacPoint, q: &JacPoint) -> JacPoint {
+    if big_is_zero(&p.z) { return *q; }
+    if big_is_zero(&q.z) { return *p; }
+    let m = &P256_P;
+    let z1z1 = big_mod_mul(&p.z, &p.z, m);
+    let z2z2 = big_mod_mul(&q.z, &q.z, m);
+    let u1 = big_mod_mul(&p.x, &z2z2, m);
+    let u2 = big_mod_mul(&q.x, &z1z1, m);
+    let s1 = big_mod_mul(&p.y,
+        &big_mod_mul(&q.z, &z2z2, m), m);
+    let s2 = big_mod_mul(&q.y,
+        &big_mod_mul(&p.z, &z1z1, m), m);
+    if u1 == u2 {
+        if s1 != s2 {
+            return JacPoint { x: [0;4], y: big_from_u64(1), z: [0;4] };
+        }
+        return jac_double(p);
+    }
+    let h = big_mod_sub(&u2, &u1, m);
+    let r = big_mod_sub(&s2, &s1, m);
+    let hh = big_mod_mul(&h, &h, m);
+    let hhh = big_mod_mul(&h, &hh, m);
+    let x = big_mod_sub(&big_mod_sub(
+        &big_mod_mul(&r, &r, m), &hhh, m),
+        &big_mod_mul(&big_from_u64(2),
+            &big_mod_mul(&u1, &hh, m), m), m);
+    let y = big_mod_sub(
+        &big_mod_mul(&r, &big_mod_sub(
+            &big_mod_mul(&u1, &hh, m), &x, m), m),
+        &big_mod_mul(&s1, &hhh, m), m);
+    let z = big_mod_mul(&h,
+        &big_mod_mul(&p.z, &q.z, m), m);
+    JacPoint { x, y, z }
+}
+fn jac_scalar_mul(p: &JacPoint, scalar: &Big) -> JacPoint {
+    let mut result = JacPoint { x: [0;4], y: big_from_u64(1), z: [0;4] };
+    let mut addend = *p;
+    for i in 0..256 {
+        if (scalar[i / 64] >> (i % 64)) & 1 == 1 {
+            result = jac_add(&result, &addend);
+        }
+        addend = jac_double(&addend);
+    }
+    result
+}
+fn jac_affine(p: &JacPoint) -> (Big, Big) {
+    let zinv = big_mod_inv(&p.z, &P256_P);
+    let zinv2 = big_mod_mul(&zinv, &zinv, &P256_P);
+    let zinv3 = big_mod_mul(&zinv2, &zinv, &P256_P);
+    (big_mod_mul(&p.x, &zinv2, &P256_P),
+     big_mod_mul(&p.y, &zinv3, &P256_P))
+}
+fn p256_public(private: &Big) -> Vec<u8> {
+    let (gx, gy) = p256_g();
+    let point = jac_scalar_mul(
+        &JacPoint { x: gx, y: gy, z: big_from_u64(1) }, private);
+    let (x, y) = jac_affine(&point);
+    let mut out = vec![4u8];
+    out.extend_from_slice(&big_to_bytes_be(&x));
+    out.extend_from_slice(&big_to_bytes_be(&y));
+    out
+}
+fn ecdsa_sign(private: &Big, hash: &[u8]) -> (Big, Big) {
+    let z = big_reduce_bytes_le(
+        &hash.iter().rev().cloned().collect::<Vec<_>>(), &P256_N);
+    // RFC 6979 deterministic k with HMAC-SHA256.
+    let bx = {
+        let mut v = big_to_bytes_be(private);
+        let z_bytes = big_to_bytes_be(&z);
+        v.extend_from_slice(&z_bytes);
+        v
+    };
+    let mut v = vec![1u8; 32];
+    let mut k = vec![0u8; 32];
+    let mut data = v.clone();
+    data.push(0);
+    data.extend_from_slice(&bx);
+    k = hmac_sha256(&k, &data).to_vec();
+    v = hmac_sha256(&k, &v).to_vec();
+    let mut data = v.clone();
+    data.push(1);
+    data.extend_from_slice(&bx);
+    k = hmac_sha256(&k, &data).to_vec();
+    v = hmac_sha256(&k, &v).to_vec();
+    loop {
+        v = hmac_sha256(&k, &v).to_vec();
+        let candidate = big_from_bytes_be(&v);
+        if !big_is_zero(&candidate)
+            && big_cmp(&candidate, &P256_N)
+                == std::cmp::Ordering::Less {
+            let (gx, gy) = p256_g();
+            let point = jac_scalar_mul(
+                &JacPoint { x: gx, y: gy, z: big_from_u64(1) },
+                &candidate);
+            let (x, _) = jac_affine(&point);
+            let r = big_reduce_bytes_le(
+                &big_to_bytes_le(&x), &P256_N);
+            if !big_is_zero(&r) {
+                let kinv = big_mod_inv(&candidate, &P256_N);
+                let s = big_mod_mul(&kinv, &big_mod_add(&z,
+                    &big_mod_mul(&r, private, &P256_N), &P256_N),
+                    &P256_N);
+                if !big_is_zero(&s) {
+                    return (r, s);
+                }
+            }
+        }
+        let mut data = v.clone();
+        data.push(0);
+        k = hmac_sha256(&k, &data).to_vec();
+        v = hmac_sha256(&k, &v).to_vec();
+    }
+}
+fn ecdsa_verify(public: &[u8], hash: &[u8], r: &Big, s: &Big) -> bool {
+    if public.len() != 65 || public[0] != 4 { return false; }
+    if big_is_zero(r) || big_is_zero(s)
+        || big_cmp(r, &P256_N) != std::cmp::Ordering::Less
+        || big_cmp(s, &P256_N) != std::cmp::Ordering::Less {
+        return false;
+    }
+    let z = big_reduce_bytes_le(
+        &hash.iter().rev().cloned().collect::<Vec<_>>(), &P256_N);
+    let w = big_mod_inv(s, &P256_N);
+    let u1 = big_mod_mul(&z, &w, &P256_N);
+    let u2 = big_mod_mul(r, &w, &P256_N);
+    let (gx, gy) = p256_g();
+    let q = JacPoint {
+        x: big_from_bytes_be(&public[1..33]),
+        y: big_from_bytes_be(&public[33..65]),
+        z: big_from_u64(1),
+    };
+    let point = jac_add(
+        &jac_scalar_mul(&JacPoint { x: gx, y: gy, z: big_from_u64(1) },
+            &u1),
+        &jac_scalar_mul(&q, &u2));
+    if big_is_zero(&point.z) { return false; }
+    let (x, _) = jac_affine(&point);
+    big_reduce_bytes_le(&big_to_bytes_le(&x), &P256_N) == *r
+}
+
+// AES block cipher (encrypt/decrypt) + GCM/CBC/CTR modes.
+fn aes_sbox() -> ([u8; 256], [u8; 256]) {
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut r = 0u8;
+        while b != 0 {
+            if b & 1 != 0 { r ^= a; }
+            a = if a & 0x80 != 0 { (a << 1) ^ 0x1b } else { a << 1 };
+            b >>= 1;
+        }
+        r
+    }
+    let mut sbox = [0u8; 256];
+    let mut inv = [0u8; 256];
+    for i in 0..256 {
+        let x = i as u8;
+        let inverse = if x == 0 { 0 } else {
+            let mut result = 1u8;
+            let mut base = x;
+            let mut exp = 254u16;
+            while exp > 0 {
+                if exp & 1 == 1 { result = gf_mul(result, base); }
+                base = gf_mul(base, base);
+                exp >>= 1;
+            }
+            result
+        };
+        let s = inverse ^ inverse.rotate_left(1)
+            ^ inverse.rotate_left(2) ^ inverse.rotate_left(3)
+            ^ inverse.rotate_left(4) ^ 0x63;
+        sbox[i] = s;
+        inv[s as usize] = x;
+    }
+    (sbox, inv)
+}
+fn aes_key_expand(key: &[u8]) -> Vec<[u8; 16]> {
+    let (sbox, _) = aes_sbox();
+    let nk = key.len() / 4;
+    let nr = nk + 6;
+    let mut w: Vec<[u8; 4]> = Vec::new();
+    for i in 0..nk {
+        w.push([key[i*4], key[i*4+1], key[i*4+2], key[i*4+3]]);
+    }
+    let rcon = [1u8,2,4,8,16,32,64,128,27,54,108,216,171,77];
+    for i in nk..4*(nr+1) {
+        let mut temp = w[i-1];
+        if i % nk == 0 {
+            temp = [sbox[temp[1] as usize] ^ rcon[i/nk - 1],
+                sbox[temp[2] as usize], sbox[temp[3] as usize],
+                sbox[temp[0] as usize]];
+        } else if nk > 6 && i % nk == 4 {
+            temp = [sbox[temp[0] as usize], sbox[temp[1] as usize],
+                sbox[temp[2] as usize], sbox[temp[3] as usize]];
+        }
+        let prev = w[i-nk];
+        w.push([prev[0]^temp[0], prev[1]^temp[1],
+            prev[2]^temp[2], prev[3]^temp[3]]);
+    }
+    (0..=nr).map(|round| {
+        let mut rk = [0u8; 16];
+        for c in 0..4 {
+            rk[c*4..c*4+4].copy_from_slice(&w[round*4+c]);
+        }
+        rk
+    }).collect()
+}
+fn aes_encrypt_block(key: &[u8], block: &[u8]) -> [u8; 16] {
+    let (sbox, _) = aes_sbox();
+    let rounds = aes_key_expand(key);
+    let mut st = [0u8; 16];
+    st.copy_from_slice(&block[..16]);
+    let add_rk = |st: &mut [u8; 16], rk: &[u8; 16]| {
+        for i in 0..16 { st[i] ^= rk[i]; }
+    };
+    add_rk(&mut st, &rounds[0]);
+    for round in 1..rounds.len() {
+        for b in st.iter_mut() { *b = sbox[*b as usize]; }
+        // ShiftRows (column-major state)
+        let old = st;
+        for r in 0..4 {
+            for c in 0..4 {
+                st[c*4+r] = old[((c+r)%4)*4+r];
+            }
+        }
+        if round < rounds.len() - 1 {
+            // MixColumns
+            fn xtime(x: u8) -> u8 {
+                if x & 0x80 != 0 { (x << 1) ^ 0x1b } else { x << 1 }
+            }
+            for c in 0..4 {
+                let a = [st[c*4], st[c*4+1], st[c*4+2], st[c*4+3]];
+                st[c*4] = xtime(a[0]) ^ (xtime(a[1]) ^ a[1]) ^ a[2] ^ a[3];
+                st[c*4+1] = a[0] ^ xtime(a[1])
+                    ^ (xtime(a[2]) ^ a[2]) ^ a[3];
+                st[c*4+2] = a[0] ^ a[1] ^ xtime(a[2])
+                    ^ (xtime(a[3]) ^ a[3]);
+                st[c*4+3] = (xtime(a[0]) ^ a[0]) ^ a[1] ^ a[2]
+                    ^ xtime(a[3]);
+            }
+        }
+        add_rk(&mut st, &rounds[round]);
+    }
+    st
+}
+fn aes_decrypt_block(key: &[u8], block: &[u8]) -> [u8; 16] {
+    let (_, inv_sbox) = aes_sbox();
+    let rounds = aes_key_expand(key);
+    let mut st = [0u8; 16];
+    st.copy_from_slice(&block[..16]);
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut r = 0u8;
+        while b != 0 {
+            if b & 1 != 0 { r ^= a; }
+            a = if a & 0x80 != 0 { (a << 1) ^ 0x1b } else { a << 1 };
+            b >>= 1;
+        }
+        r
+    }
+    for round in (0..rounds.len()).rev() {
+        for i in 0..16 { st[i] ^= rounds[round][i]; }
+        if round == 0 { break; }
+        if round < rounds.len() - 1 {
+            for c in 0..4 {
+                let a = [st[c*4], st[c*4+1], st[c*4+2], st[c*4+3]];
+                st[c*4] = gf_mul(a[0],14) ^ gf_mul(a[1],11)
+                    ^ gf_mul(a[2],13) ^ gf_mul(a[3],9);
+                st[c*4+1] = gf_mul(a[0],9) ^ gf_mul(a[1],14)
+                    ^ gf_mul(a[2],11) ^ gf_mul(a[3],13);
+                st[c*4+2] = gf_mul(a[0],13) ^ gf_mul(a[1],9)
+                    ^ gf_mul(a[2],14) ^ gf_mul(a[3],11);
+                st[c*4+3] = gf_mul(a[0],11) ^ gf_mul(a[1],13)
+                    ^ gf_mul(a[2],9) ^ gf_mul(a[3],14);
+            }
+        }
+        // InvShiftRows
+        let old = st;
+        for r in 0..4 {
+            for c in 0..4 {
+                st[c*4+r] = old[((c+4-r)%4)*4+r];
+            }
+        }
+        for b in st.iter_mut() { *b = inv_sbox[*b as usize]; }
+    }
+    st
+}
+fn ghash(h: &[u8; 16], aad: &[u8], cipher: &[u8]) -> [u8; 16] {
+    fn gf128_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
+        // Bit-reflected GHASH multiplication.
+        let mut z = [0u8; 16];
+        let mut v = *y;
+        for i in 0..128 {
+            if (x[i/8] >> (7 - i%8)) & 1 == 1 {
+                for j in 0..16 { z[j] ^= v[j]; }
+            }
+            let lsb = v[15] & 1;
+            for j in (1..16).rev() {
+                v[j] = (v[j] >> 1) | (v[j-1] << 7);
+            }
+            v[0] >>= 1;
+            if lsb == 1 { v[0] ^= 0xe1; }
+        }
+        z
+    }
+    let mut y = [0u8; 16];
+    let process = |y: &mut [u8; 16], data: &[u8]| {
+        for chunk in data.chunks(16) {
+            for (i, b) in chunk.iter().enumerate() { y[i] ^= b; }
+            *y = gf128_mul(y, h);
+        }
+    };
+    process(&mut y, aad);
+    process(&mut y, cipher);
+    let mut len_block = [0u8; 16];
+    len_block[..8].copy_from_slice(
+        &((aad.len() as u64) * 8).to_be_bytes());
+    len_block[8..].copy_from_slice(
+        &((cipher.len() as u64) * 8).to_be_bytes());
+    for i in 0..16 { y[i] ^= len_block[i]; }
+    gf128_mul(&y, h)
+}
+fn aes_gcm_crypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut counter = [0u8; 16];
+    if iv.len() == 12 {
+        counter[..12].copy_from_slice(iv);
+        counter[15] = 2;
+    } else {
+        // GHASH-derived J0 for non-96-bit IVs.
+        let h = aes_encrypt_block(key, &[0u8; 16]);
+        counter = ghash(&h, &[], iv);
+        counter[15] = counter[15].wrapping_add(1);
+    }
+    let mut out = Vec::new();
+    for chunk in data.chunks(16) {
+        let ks = aes_encrypt_block(key, &counter);
+        for (i, b) in chunk.iter().enumerate() { out.push(b ^ ks[i]); }
+        // Increment rightmost 32 bits.
+        let mut ctr = u32::from_be_bytes(
+            counter[12..16].try_into().unwrap());
+        ctr = ctr.wrapping_add(1);
+        counter[12..16].copy_from_slice(&ctr.to_be_bytes());
+    }
+    out
+}
+fn aes_gcm_tag(key: &[u8], iv: &[u8], aad: &[u8], cipher: &[u8])
+    -> Vec<u8> {
+    let h = aes_encrypt_block(key, &[0u8; 16]);
+    let s = ghash(&h, aad, cipher);
+    let mut j0 = [0u8; 16];
+    if iv.len() == 12 {
+        j0[..12].copy_from_slice(iv);
+        j0[15] = 1;
+    } else {
+        j0 = ghash(&h, &[], iv);
+    }
+    let mask = aes_encrypt_block(key, &j0);
+    s.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect()
+}
+fn cipher_object(algo: String, key: Vec<u8>, iv: Vec<u8>,
+                 encrypt: bool) -> Value {
+    let state = Arc::new(Mutex::new((
+        Vec::<u8>::new(), // buffered input
+        Vec::<u8>::new(), // aad
+        Vec::<u8>::new(), // auth tag (decrypt)
+    )));
+    let obj = Value::object(vec![]);
+    let (a1, k1, i1, s1) = (algo.clone(), key.clone(), iv.clone(),
+        state.clone());
+    obj.set("update", Value::func(move |args: &[Value]| {
+        let data = bytes_of(&harg(args, 0));
+        let mut st = s1.lock().unwrap();
+        st.0.extend_from_slice(&data);
+        // Stream modes emit immediately; CBC buffers to final for
+        // padding. GCM/CTR are stream modes.
+        if a1.contains("gcm") || a1.contains("ctr") {
+            let buffered = std::mem::take(&mut st.0);
+            drop(st);
+            // Recompute from scratch is wrong for streaming; instead
+            // track via full-buffer in final. Emit empty here and
+            // the whole output in final (Node allows any split).
+            s1.lock().unwrap().0 = buffered;
+            return buffer_of(vec![]);
+        }
+        buffer_of(vec![])
+    }));
+    let (a2, k2, i2, s2) = (algo.clone(), key.clone(), iv.clone(),
+        state.clone());
+    obj.set("final", Value::func(move |_args: &[Value]| {
+        let (data, aad, tag) = {
+            let st = s2.lock().unwrap();
+            (st.0.clone(), st.1.clone(), st.2.clone())
+        };
+        buffer_of(cipher_final(&a2, &k2, &i2, &data, &aad, &tag,
+            encrypt))
+    }));
+    let s3 = state.clone();
+    obj.set("setAAD", Value::func(move |args: &[Value]| {
+        s3.lock().unwrap().1 = bytes_of(&harg(args, 0));
+        Value::Undefined
+    }));
+    let (a4, k4, i4, s4) = (algo.clone(), key.clone(), iv.clone(),
+        state.clone());
+    obj.set("getAuthTag", Value::func(move |_args: &[Value]| {
+        let (data, aad, _) = {
+            let st = s4.lock().unwrap();
+            (st.0.clone(), st.1.clone(), st.2.clone())
+        };
+        if a4.contains("gcm") && encrypt {
+            let cipher = aes_gcm_crypt(&k4, &i4, &data);
+            buffer_of(aes_gcm_tag(&k4, &i4, &aad, &cipher))
+        } else {
+            buffer_of(vec![])
+        }
+    }));
+    let s5 = state;
+    obj.set("setAuthTag", Value::func(move |args: &[Value]| {
+        s5.lock().unwrap().2 = bytes_of(&harg(args, 0));
+        Value::Undefined
+    }));
+    obj.set("setAutoPadding", Value::func(|_| Value::Undefined));
+    let _ = (algo, key, iv);
+    obj
+}
+fn cipher_final(algo: &str, key: &[u8], iv: &[u8], data: &[u8],
+                aad: &[u8], tag: &[u8], encrypt: bool) -> Vec<u8> {
+    if algo.contains("gcm") {
+        if encrypt {
+            aes_gcm_crypt(key, iv, data)
+        } else {
+            let expected = aes_gcm_tag(key, iv, aad, data);
+            if !tag.is_empty() && expected[..tag.len()] != *tag {
+                panic!("Unsupported state or unable to authenticate data");
+            }
+            aes_gcm_crypt(key, iv, data)
+        }
+    } else if algo.contains("ctr") {
+        // CTR: counter block = iv, increment full 128-bit big-endian.
+        let mut counter = [0u8; 16];
+        counter[..iv.len().min(16)]
+            .copy_from_slice(&iv[..iv.len().min(16)]);
+        let mut out = Vec::new();
+        for chunk in data.chunks(16) {
+            let ks = aes_encrypt_block(key, &counter);
+            for (i, b) in chunk.iter().enumerate() {
+                out.push(b ^ ks[i]);
+            }
+            for j in (0..16).rev() {
+                counter[j] = counter[j].wrapping_add(1);
+                if counter[j] != 0 { break; }
+            }
+        }
+        out
+    } else if algo.contains("cbc") {
+        if encrypt {
+            let pad = 16 - (data.len() % 16);
+            let mut padded = data.to_vec();
+            padded.extend(std::iter::repeat(pad as u8).take(pad));
+            let mut prev = [0u8; 16];
+            prev[..iv.len().min(16)]
+                .copy_from_slice(&iv[..iv.len().min(16)]);
+            let mut out = Vec::new();
+            for chunk in padded.chunks(16) {
+                let mut block = [0u8; 16];
+                for i in 0..16 { block[i] = chunk[i] ^ prev[i]; }
+                prev = aes_encrypt_block(key, &block);
+                out.extend_from_slice(&prev);
+            }
+            out
+        } else {
+            let mut prev = [0u8; 16];
+            prev[..iv.len().min(16)]
+                .copy_from_slice(&iv[..iv.len().min(16)]);
+            let mut out = Vec::new();
+            for chunk in data.chunks(16) {
+                if chunk.len() < 16 { break; }
+                let dec = aes_decrypt_block(key, chunk);
+                for i in 0..16 { out.push(dec[i] ^ prev[i]); }
+                prev.copy_from_slice(chunk);
+            }
+            if let Some(pad) = out.last().cloned() {
+                let pad = pad as usize;
+                if pad >= 1 && pad <= 16 && pad <= out.len() {
+                    out.truncate(out.len() - pad);
+                }
+            }
+            out
+        }
+    } else if algo.contains("ecb") {
+        let mut out = Vec::new();
+        if encrypt {
+            let pad = 16 - (data.len() % 16);
+            let mut padded = data.to_vec();
+            padded.extend(std::iter::repeat(pad as u8).take(pad));
+            for chunk in padded.chunks(16) {
+                out.extend_from_slice(&aes_encrypt_block(key, chunk));
+            }
+        } else {
+            for chunk in data.chunks(16) {
+                if chunk.len() < 16 { break; }
+                out.extend_from_slice(&aes_decrypt_block(key, chunk));
+            }
+            if let Some(pad) = out.last().cloned() {
+                let pad = pad as usize;
+                if pad >= 1 && pad <= 16 && pad <= out.len() {
+                    out.truncate(out.len() - pad);
+                }
+            }
+        }
+        out
+    } else {
+        panic!("host binding: cipher '{}' not provided", algo);
+    }
+}
+
+// KeyObject values: {__key_type, __key_public, __key_private, type,
+// asymmetricKeyType, export()}
+fn key_object(kind: &str, public: Vec<u8>,
+              private: Option<Vec<u8>>) -> Value {
+    let is_private = private.is_some();
+    let obj = Value::object(vec![
+        ("type".into(), Value::str(
+            if is_private { "private" } else { "public" })),
+        ("asymmetricKeyType".into(), Value::str(kind)),
+        ("__key_type".into(), Value::str(kind)),
+        ("__key_public".into(), buffer_of(public.clone())),
+        ("__key_private".into(), match &private {
+            Some(p) => buffer_of(p.clone()),
+            None => Value::Undefined,
+        }),
+    ]);
+    let (kind2, public2, private2) = (kind.to_string(), public, private);
+    obj.set("export", Value::func(move |args: &[Value]| {
+        let opts = harg(args, 0);
+        let format = hstr(&opts.get("format"));
+        let ty = hstr(&opts.get("type"));
+        match format.as_str() {
+            "jwk" => key_export_jwk(&kind2, &public2, &private2),
+            "der" => buffer_of(key_export_der(&kind2, &public2,
+                &private2, &ty)),
+            _ => {
+                // PEM
+                let der = key_export_der(&kind2, &public2, &private2,
+                    if ty == "undefined" || ty.is_empty() {
+                        if private2.is_some() { "pkcs8" } else { "spki" }
+                    } else { &ty });
+                let label = if private2.is_some()
+                    && ty != "spki" {
+                    "PRIVATE KEY"
+                } else { "PUBLIC KEY" };
+                let b64 = base64_encode(&der);
+                let mut pem = format!("-----BEGIN {}-----\n", label);
+                for chunk in b64.as_bytes().chunks(64) {
+                    pem.push_str(std::str::from_utf8(chunk).unwrap());
+                    pem.push('\n');
+                }
+                pem.push_str(&format!("-----END {}-----\n", label));
+                Value::Str(pem)
+            }
+        }
+    }));
+    obj
+}
+fn der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 128 {
+        out.push(len as u8);
+    } else if len < 256 {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    }
+}
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    der_len(&mut out, content.len());
+    out.extend_from_slice(content);
+    out
+}
+fn key_oid(kind: &str) -> Vec<u8> {
+    // AlgorithmIdentifier SEQUENCE
+    match kind {
+        "ed25519" => hex_decode("300506032b6570"),
+        "x25519" => hex_decode("300506032b656e"),
+        "ec" => hex_decode("301306072a8648ce3d020106082a8648ce3d030107"),
+        _ => vec![],
+    }
+}
+fn key_export_der(kind: &str, public: &[u8],
+                  private: &Option<Vec<u8>>, ty: &str) -> Vec<u8> {
+    if ty == "pkcs8" {
+        if let Some(priv_bytes) = private {
+            let inner = if kind == "ec" {
+                // ECPrivateKey ::= SEQUENCE { 1, OCTET STRING,
+                //   [1] BIT STRING public }
+                let mut seq = der_tlv(0x02, &[1]);
+                seq.extend(der_tlv(0x04, priv_bytes));
+                let mut bit = vec![0u8];
+                bit.extend_from_slice(public);
+                seq.extend(der_tlv(0xa1, &der_tlv(0x03, &bit)));
+                der_tlv(0x30, &seq)
+            } else {
+                der_tlv(0x04, priv_bytes)
+            };
+            let mut seq = der_tlv(0x02, &[0]);
+            seq.extend(key_oid(kind));
+            seq.extend(der_tlv(0x04, &inner));
+            return der_tlv(0x30, &seq);
+        }
+    }
+    // SPKI
+    let mut seq = key_oid(kind);
+    let mut bit = vec![0u8];
+    bit.extend_from_slice(public);
+    seq.extend(der_tlv(0x03, &bit));
+    der_tlv(0x30, &seq)
+}
+fn key_export_jwk(kind: &str, public: &[u8],
+                  private: &Option<Vec<u8>>) -> Value {
+    let obj = Value::object(vec![]);
+    match kind {
+        "ed25519" | "x25519" => {
+            obj.set("kty", Value::str("OKP"));
+            obj.set("crv", Value::str(
+                if kind == "ed25519" { "Ed25519" } else { "X25519" }));
+            obj.set("x", Value::Str(base64url_encode(public)));
+            if let Some(p) = private {
+                obj.set("d", Value::Str(base64url_encode(p)));
+            }
+        }
+        "ec" => {
+            obj.set("kty", Value::str("EC"));
+            obj.set("crv", Value::str("P-256"));
+            if public.len() == 65 {
+                obj.set("x", Value::Str(
+                    base64url_encode(&public[1..33])));
+                obj.set("y", Value::Str(
+                    base64url_encode(&public[33..65])));
+            }
+            if let Some(p) = private {
+                obj.set("d", Value::Str(base64url_encode(p)));
+            }
+        }
+        _ => {}
+    }
+    obj
+}
+fn parse_key_input(input: &Value, want_private: bool)
+    -> Option<(String, Vec<u8>, Option<Vec<u8>>)> {
+    // KeyObject passthrough
+    let kind = hstr(&input.get("__key_type"));
+    if kind != "undefined" && !kind.is_empty() {
+        let public = bytes_of(&input.get("__key_public"));
+        let private = match input.get("__key_private") {
+            Value::Undefined => None,
+            v => Some(bytes_of(&v)),
+        };
+        return Some((kind, public, private));
+    }
+    // {key, format, type} options object
+    let key_field = input.get("key");
+    if !matches!(key_field, Value::Undefined) {
+        let format = hstr(&input.get("format"));
+        if format == "jwk" {
+            return parse_jwk(&key_field);
+        }
+        let bytes = if matches!(key_field, Value::Str(_)) {
+            pem_decode(&hstr(&key_field))
+        } else {
+            bytes_of(&key_field)
+        };
+        return parse_der_key(&bytes, want_private);
+    }
+    // Bare PEM string / DER buffer
+    if matches!(input, Value::Str(_)) {
+        return parse_der_key(&pem_decode(&hstr(input)), want_private);
+    }
+    let bytes = bytes_of(input);
+    if !bytes.is_empty() {
+        return parse_der_key(&bytes, want_private);
+    }
+    None
+}
+fn pem_decode(pem: &str) -> Vec<u8> {
+    let body: String = pem.lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    base64_decode(&body)
+}
+fn parse_jwk(jwk: &Value) -> Option<(String, Vec<u8>, Option<Vec<u8>>)> {
+    let kty = hstr(&jwk.get("kty"));
+    let crv = hstr(&jwk.get("crv"));
+    let d = jwk.get("d");
+    let private = if matches!(d, Value::Undefined) {
+        None
+    } else {
+        Some(base64url_decode(&hstr(&d)))
+    };
+    match (kty.as_str(), crv.as_str()) {
+        ("OKP", "Ed25519") => {
+            let public = base64url_decode(&hstr(&jwk.get("x")));
+            Some(("ed25519".into(), public, private))
+        }
+        ("OKP", "X25519") => {
+            let public = base64url_decode(&hstr(&jwk.get("x")));
+            Some(("x25519".into(), public, private))
+        }
+        ("EC", "P-256") => {
+            let mut public = vec![4u8];
+            public.extend(base64url_decode(&hstr(&jwk.get("x"))));
+            public.extend(base64url_decode(&hstr(&jwk.get("y"))));
+            Some(("ec".into(), public, private))
+        }
+        _ => None,
+    }
+}
+fn der_read(data: &[u8], pos: &mut usize) -> Option<(u8, Vec<u8>)> {
+    if *pos >= data.len() { return None; }
+    let tag = data[*pos];
+    *pos += 1;
+    if *pos >= data.len() { return None; }
+    let mut len = data[*pos] as usize;
+    *pos += 1;
+    if len & 0x80 != 0 {
+        let n = len & 0x7f;
+        len = 0;
+        for _ in 0..n {
+            len = (len << 8) | data[*pos] as usize;
+            *pos += 1;
+        }
+    }
+    if *pos + len > data.len() { return None; }
+    let content = data[*pos..*pos+len].to_vec();
+    *pos += len;
+    Some((tag, content))
+}
+fn parse_der_key(der: &[u8], _want_private: bool)
+    -> Option<(String, Vec<u8>, Option<Vec<u8>>)> {
+    // Detect kind by OID bytes present.
+    let kind = if der.windows(3).any(|w| w == [0x2b, 0x65, 0x70]) {
+        "ed25519"
+    } else if der.windows(3).any(|w| w == [0x2b, 0x65, 0x6e]) {
+        "x25519"
+    } else if der.windows(7).any(|w|
+        w == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]) {
+        "ec"
+    } else {
+        return None;
+    };
+    let mut pos = 0;
+    let (_, seq) = der_read(der, &mut pos)?;
+    let mut p = 0;
+    let mut parts: Vec<(u8, Vec<u8>)> = Vec::new();
+    while p < seq.len() {
+        match der_read(&seq, &mut p) {
+            Some(part) => parts.push(part),
+            None => break,
+        }
+    }
+    // SPKI: [algId, BIT STRING]
+    // PKCS8: [version, algId, OCTET STRING]
+    if parts.len() >= 3 && parts[0].0 == 0x02 {
+        let inner = &parts[2].1;
+        if kind == "ec" {
+            // ECPrivateKey sequence inside
+            let mut q = 0;
+            if let Some((_, ec_seq)) = der_read(inner, &mut q) {
+                let mut r = 0;
+                let mut ec_parts = Vec::new();
+                while r < ec_seq.len() {
+                    match der_read(&ec_seq, &mut r) {
+                        Some(part) => ec_parts.push(part),
+                        None => break,
+                    }
+                }
+                let private = ec_parts.iter()
+                    .find(|(t, _)| *t == 0x04)
+                    .map(|(_, c)| c.clone())?;
+                let public = p256_public(
+                    &big_from_bytes_be(&private));
+                return Some((kind.into(), public, Some(private)));
+            }
+            return None;
+        }
+        // CurvePrivateKey ::= OCTET STRING wrapping the seed
+        let mut q = 0;
+        let private = match der_read(inner, &mut q) {
+            Some((0x04, seed)) => seed,
+            _ => inner.clone(),
+        };
+        let public = if kind == "ed25519" {
+            ed25519_public(&private).0
+        } else {
+            x25519(&private, &{
+                let mut base = vec![9u8];
+                base.resize(32, 0);
+                base
+            })
+        };
+        return Some((kind.into(), public, Some(private)));
+    }
+    if parts.len() >= 2 && parts[1].0 == 0x03 {
+        let public = parts[1].1[1..].to_vec();
+        return Some((kind.into(), public, None));
+    }
+    None
+}
+
+// ---- host batch: config identity, auth descriptors, dns/dgram,
+// async_hooks, simple-git, cbor-x, @noble hashes/ciphers, gesture,
+// fast-check, matter-js, ai pure helpers, ACP/MCP framing ----
+// Canonical registry: src/convert/host.ts. Every symbol listed there
+// as provided is implemented here; partial remainders stay named.
+
+fn host_batch_call(source: &str, rest: &str, args: &[Value]) -> Value {
+    match source {
+        "drizzle-kit" | "@rsbuild/core" => match rest {
+            "defineConfig" => {
+                let c = harg(args, 0);
+                if c.is_callable() {
+                    c.call(&[Value::object(vec![
+                        ("env".into(), Value::str("production")),
+                        ("command".into(), Value::str("build")),
+                    ])])
+                } else { c }
+            }
+            "mergeRsbuildConfig" => {
+                let out = Value::object(vec![]);
+                for a in args {
+                    for k in a.keys() { out.set(&k, a.get(&k)); }
+                }
+                out
+            }
+            _ => Value::Undefined,
+        },
+        "@rsbuild/plugin-react" => match rest {
+            "pluginReact" => Value::object(vec![
+            ("name".into(), Value::str("rsbuild:react")),
+            ("options".into(), harg(args, 0)),
+            ("setup".into(), Value::func(|_| Value::Undefined)),
+            ]),
+            _ => Value::Undefined,
+        },
+        "better-auth/api" => {
+            // APIError(status, {message, code}) / APIError.from(...)
+            let status = hstr(&harg(args, 0));
+            let (code, message) = match status.as_str() {
+                "BAD_REQUEST" => (400, "Bad Request"),
+                "UNAUTHORIZED" => (401, "Unauthorized"),
+                "FORBIDDEN" => (403, "Forbidden"),
+                "NOT_FOUND" => (404, "Not Found"),
+                "CONFLICT" => (409, "Conflict"),
+                "UNPROCESSABLE_ENTITY" => (422, "Unprocessable Entity"),
+                "TOO_MANY_REQUESTS" => (429, "Too Many Requests"),
+                _ => (500, "Internal Server Error"),
+            };
+            let opts = harg(args, 1);
+            let msg = opts.get("message");
+            let message = if matches!(msg, Value::Undefined) {
+                message.to_string()
+            } else { hstr(&msg) };
+            Value::object(vec![
+                ("__error".into(), Value::Bool(true)),
+                ("name".into(), Value::str("APIError")),
+                ("status".into(), Value::Str(status)),
+                ("statusCode".into(), Value::Num(code as f64)),
+                ("message".into(), Value::Str(message.clone())),
+                ("body".into(), Value::object(vec![
+                    ("message".into(), Value::Str(message)),
+                    ("code".into(), opts.get("code")),
+                ])),
+            ])
+        }
+        "better-auth/plugins" | "@better-auth/passkey" => {
+            let id = match rest {
+                "twoFactor" => "two-factor",
+                "passkey" => "passkey",
+                "multiSession" => "multi-session",
+                "magicLink" => "magic-link",
+                "emailOTP" => "email-otp",
+                "phoneNumber" => "phone-number",
+                "genericOAuth" => "generic-oauth",
+                "oneTap" => "one-tap",
+                "customSession" => "custom-session",
+                "bearer" => "bearer",
+                "admin" => "admin",
+                "organization" => "organization",
+                "openAPI" => "open-api",
+                "jwt" => "jwt",
+                "anonymous" => "anonymous",
+                "captcha" => "captcha",
+                "siwe" => "siwe",
+                other => other,
+            };
+            Value::object(vec![
+                ("id".into(), Value::str(id)),
+                ("options".into(), harg(args, 0)),
+                ("endpoints".into(), Value::object(vec![])),
+                ("schema".into(), Value::object(vec![])),
+            ])
+        }
+        "better-auth/adapters/drizzle" => match rest {
+            "drizzleAdapter" => Value::object(vec![
+                ("id".into(), Value::str("drizzle")),
+                ("db".into(), harg(args, 0)),
+                ("config".into(), harg(args, 1)),
+            ]),
+            _ => Value::Undefined,
+        },
+        "better-auth/crypto" => match rest {
+            "hashPassword" => {
+                let salt = random_bytes(16);
+                let key = scrypt(&bytes_of(&harg(args, 0)), &salt,
+                    16384, 16, 1, 64);
+                promise_of(Value::Str(format!("{}:{}",
+                    hex_encode(&salt), hex_encode(&key))))
+            }
+            "verifyPassword" => {
+                let stored = hstr(&harg(args, 0));
+                let ok = stored.split_once(':').map(|(salt, key)| {
+                    let derived = scrypt(&bytes_of(&harg(args, 1)),
+                        &hex_decode(salt), 16384, 16, 1, 64);
+                    hex_encode(&derived) == key
+                }).unwrap_or(false);
+                promise_of(Value::Bool(ok))
+            }
+            _ => Value::Undefined,
+        },
+        "node:dns/promises" | "node:dns" => {
+            dns_call(source.ends_with("promises"), rest, args)
+        }
+        "node:dgram" => dgram_call(rest, args),
+        "node:async_hooks" => async_hooks_call(rest, args),
+        "simple-git" => simple_git_call(rest, args),
+        "cbor-x" => cbor_call(rest, args),
+        "@noble/hashes/sha2.js" => {
+            let data = bytes_of(&harg(args, 0));
+            buffer_of(match rest {
+                "sha512" => sha512(&data).to_vec(),
+                "sha384" => sha384(&data).to_vec(),
+                "sha224" => sha224(&data).to_vec(),
+                _ => sha256(&data).to_vec(),
+            })
+        }
+        "@noble/hashes/hkdf.js" => match rest {
+            "hkdf" => {
+            // hkdf(hash, ikm, salt, info, length)
+            let ikm = bytes_of(&harg(args, 1));
+            let salt = bytes_of(&harg(args, 2));
+            let info = bytes_of(&harg(args, 3));
+            let len = harg(args, 4).to_num().max(0.0) as usize;
+            buffer_of(hkdf_sha256(&ikm, &salt, &info, len))
+            }
+            _ => Value::Undefined,
+        },
+        "@noble/hashes/blake2.js" => {
+            let data = bytes_of(&harg(args, 0));
+            let opts = harg(args, 1);
+            let key = bytes_of(&opts.get("key"));
+            if rest == "blake2b" || rest == "blake2s" && false {
+                let dk = opts.get("dkLen").to_num();
+                let out_len = if dk > 0.0 { dk as usize } else { 64 };
+                buffer_of(blake2(&data, &key, out_len, true))
+            } else if rest == "blake2s" {
+                buffer_of(blake2(&data, &key, 32, false).to_vec())
+            } else {
+                let dk = opts.get("dkLen").to_num();
+                let out_len = if dk > 0.0 { dk as usize } else { 64 };
+                buffer_of(blake2(&data, &key, out_len, true))
+            }
+        }
+        "@noble/hashes/argon2.js" => {
+            // argon2id(password, salt, {t,m,p,dkLen}) / Async variant
+            let pw = bytes_of(&harg(args, 0));
+            let salt = bytes_of(&harg(args, 1));
+            let opts = harg(args, 2);
+            let t = opts.get("t").to_num();
+            let m = opts.get("m").to_num();
+            let p = opts.get("p").to_num();
+            let dk = opts.get("dkLen").to_num();
+            let kind = match rest {
+                "argon2id" | "argon2idAsync" => 2,
+                "argon2i" | "argon2iAsync" => 1,
+                "argon2d" | "argon2dAsync" => 0,
+                _ => 2,
+            };
+            let out = argon2(&pw, &salt,
+                if t > 0.0 { t as u32 } else { 3 },
+                if m > 0.0 { m as u32 } else { 4096 },
+                if p > 0.0 { p as u32 } else { 1 },
+                if dk > 0.0 { dk as usize } else { 32 }, kind);
+            if rest.ends_with("Async") {
+                promise_of(buffer_of(out))
+            } else { buffer_of(out) }
+        }
+        "@noble/ciphers/salsa.js" => noble_salsa_call(rest, args),
+        "@noble/ciphers/chacha.js" => noble_chacha_call(rest, args),
+        "@use-gesture/react" => gesture_call(rest, args),
+        "fast-check" => fast_check_call(rest, args),
+        "matter-js" => matter_call(rest, args),
+        "ai" => ai_call(rest, args),
+        "@agentclientprotocol/sdk" => acp_call(rest, args),
+        "@modelcontextprotocol/server" => mcp_call(rest, args),
+        "qrcode" => qrcode_call(rest, args),
+        "@zxcvbn-ts/core" => zxcvbn_call(rest, args),
+        "ag-psd" => ag_psd_call(rest, args),
+        "exceljs" => exceljs_call(rest, args),
+        "pptxgenjs" => pptxgenjs_call(rest, args),
+        "pdfjs-dist" | "pdfjs-dist/legacy/build/pdf.mjs" =>
+            pdfjs_call(rest, args),
+        "cordis" => cordis_call(rest, args),
+        _ if source.starts_with("three/examples/") => {
+            embed_package_call(source, rest, args)
+        }
+        _ => Value::Undefined,
+    }
+}
+
+fn hex_encode(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{:02x}", b)).collect()
+}
+fn hex_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let val = |c: u8| -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => 0,
+        }
+    };
+    b.chunks(2).filter(|c| c.len() == 2)
+        .map(|c| (val(c[0]) << 4) | val(c[1])).collect()
+}
+fn base64url_decode(s: &str) -> Vec<u8> {
+    base64_decode(&s.replace('-', "+").replace('_', "/"))
+}
+fn base64url_encode(data: &[u8]) -> String {
+    base64_encode(data).replace('+', "-").replace('/', "_")
+        .trim_end_matches('=').to_string()
+}
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k = if key.len() > 64 {
+        sha256(key).to_vec()
+    } else { key.to_vec() };
+    k.resize(64, 0);
+    let mut inner: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(data);
+    let ih = sha256(&inner);
+    let mut outer: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&ih);
+    sha256(&outer)
+}
+fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], len: usize)
+    -> Vec<u8> {
+    let salt = if salt.is_empty() { vec![0u8; 32] } else { salt.to_vec() };
+    let prk = hmac_sha256(&salt, ikm);
+    let mut out = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
+    let mut counter = 1u8;
+    while out.len() < len {
+        let mut data = prev.clone();
+        data.extend_from_slice(info);
+        data.push(counter);
+        prev = hmac_sha256(&prk, &data).to_vec();
+        out.extend_from_slice(&prev);
+        counter += 1;
+    }
+    out.truncate(len);
+    out
+}
+fn sha512_iv(data: &[u8], iv: [u64; 8]) -> [u8; 64] {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,0x7137449123ef65cd,0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,0x3956c25bf348b538,0x59f111f1b605d019,
+        0x923f82a4af194f9b,0xab1c5ed5da6d8118,0xd807aa98a3030242,
+        0x12835b0145706fbe,0x243185be4ee4b28c,0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,0x80deb1fe3b1696b1,0x9bdc06a725c71235,
+        0xc19bf174cf692694,0xe49b69c19ef14ad2,0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,0x240ca1cc77ac9c65,0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,0x5cb0a9dcbd41fbd4,0x76f988da831153b5,
+        0x983e5152ee66dfab,0xa831c66d2db43210,0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,0xc6e00bf33da88fc2,0xd5a79147930aa725,
+        0x06ca6351e003826f,0x142929670a0e6e70,0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,0x4d2c6dfc5ac42aed,0x53380d139d95b3df,
+        0x650a73548baf63de,0x766a0abb3c77b2a8,0x81c2c92e47edaee6,
+        0x92722c851482353b,0xa2bfe8a14cf10364,0xa81a664bbc423001,
+        0xc24b8b70d0f89791,0xc76c51a30654be30,0xd192e819d6ef5218,
+        0xd69906245565a910,0xf40e35855771202a,0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,0x1e376c085141ab53,0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,0x391c0cb3c5c95a63,0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,0x682e6ff3d6b2b8a3,0x748f82ee5defb2fc,
+        0x78a5636f43172f60,0x84c87814a1f0ab72,0x8cc702081a6439ec,
+        0x90befffa23631e28,0xa4506cebde82bde9,0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,0xca273eceea26619c,0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,0xf57d4f7fee6ed178,0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,0x113f9804bef90dae,0x1b710b35131c471b,
+        0x28db77f523047d84,0x32caab7b40c72493,0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,0x4cc5d4becb3e42b6,0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,0x6c44198c4a475817];
+    let mut h: [u64; 8] = iv;
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u128) * 8;
+    msg.push(0x80);
+    while msg.len() % 128 != 112 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(128) {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes(chunk[i*8..i*8+8].try_into().unwrap());
+        }
+        for i in 16..80 {
+            let s0 = w[i-15].rotate_right(1) ^ w[i-15].rotate_right(8)
+                ^ (w[i-15] >> 7);
+            let s1 = w[i-2].rotate_right(19) ^ w[i-2].rotate_right(61)
+                ^ (w[i-2] >> 6);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18)
+                ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch)
+                .wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34)
+                ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h = [h[0].wrapping_add(a),h[1].wrapping_add(b),h[2].wrapping_add(c),
+            h[3].wrapping_add(d),h[4].wrapping_add(e),h[5].wrapping_add(f),
+            h[6].wrapping_add(g),h[7].wrapping_add(hh)];
+    }
+    let mut out = [0u8; 64];
+    for i in 0..8 { out[i*8..i*8+8].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+
+fn sha512(data: &[u8]) -> [u8; 64] {
+    sha512_iv(data, [0x6a09e667f3bcc908,0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,0xa54ff53a5f1d36f1,0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,0x1f83d9abfb41bd6b,0x5be0cd19137e2179])
+}
+fn sha384(data: &[u8]) -> [u8; 48] {
+    let full = sha512_iv(data, [0xcbbb9d5dc1059ed8,0x629a292a367cd507,
+        0x9159015a3070dd17,0x152fecd8f70e5939,0x67332667ffc00b31,
+        0x8eb44a8768581511,0xdb0c2e0d64f98fa7,0x47b5481dbefa4fa4]);
+    full[..48].try_into().unwrap()
+}
+
+// BLAKE2b (wide=true) / BLAKE2s, unkeyed or keyed, variable output.
+fn blake2(data: &[u8], key: &[u8], out_len: usize, wide: bool)
+    -> Vec<u8> {
+    const IV64: [u64; 8] = [0x6a09e667f3bcc908,0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,0xa54ff53a5f1d36f1,0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,0x1f83d9abfb41bd6b,0x5be0cd19137e2179];
+    const SIGMA: [[usize; 16]; 12] = [
+        [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],
+        [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3],
+        [11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4],
+        [7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8],
+        [9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13],
+        [2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9],
+        [12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11],
+        [13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10],
+        [6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5],
+        [10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0],
+        [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],
+        [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3]];
+    if wide {
+        let mut h = IV64;
+        h[0] ^= 0x01010000 ^ ((key.len() as u64) << 8) ^ out_len as u64;
+        let mut blocks: Vec<Vec<u8>> = Vec::new();
+        if !key.is_empty() {
+            let mut kb = key.to_vec();
+            kb.resize(128, 0);
+            blocks.push(kb);
+        }
+        if data.is_empty() {
+            if blocks.is_empty() { blocks.push(vec![0u8; 128]); }
+        } else {
+            for c in data.chunks(128) {
+                let mut b = c.to_vec();
+                b.resize(128, 0);
+                blocks.push(b);
+            }
+        }
+        let total = if !key.is_empty() {
+            128 + data.len()
+        } else { data.len() } as u128;
+        let n = blocks.len();
+        for (bi, block) in blocks.iter().enumerate() {
+            let last = bi + 1 == n;
+            let counter = if last { total } else { (bi as u128 + 1) * 128 };
+            let mut m = [0u64; 16];
+            for i in 0..16 {
+                m[i] = u64::from_le_bytes(
+                    block[i*8..i*8+8].try_into().unwrap());
+            }
+            let mut v = [0u64; 16];
+            v[..8].copy_from_slice(&h);
+            v[8..].copy_from_slice(&IV64);
+            v[12] ^= counter as u64;
+            v[13] ^= (counter >> 64) as u64;
+            if last { v[14] = !v[14]; }
+            fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize,
+                 d: usize, x: u64, y: u64) {
+                v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+                v[d] = (v[d] ^ v[a]).rotate_right(32);
+                v[c] = v[c].wrapping_add(v[d]);
+                v[b] = (v[b] ^ v[c]).rotate_right(24);
+                v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+                v[d] = (v[d] ^ v[a]).rotate_right(16);
+                v[c] = v[c].wrapping_add(v[d]);
+                v[b] = (v[b] ^ v[c]).rotate_right(63);
+            }
+            for round in 0..12 {
+                let s = &SIGMA[round];
+                g(&mut v,0,4,8,12,m[s[0]],m[s[1]]);
+                g(&mut v,1,5,9,13,m[s[2]],m[s[3]]);
+                g(&mut v,2,6,10,14,m[s[4]],m[s[5]]);
+                g(&mut v,3,7,11,15,m[s[6]],m[s[7]]);
+                g(&mut v,0,5,10,15,m[s[8]],m[s[9]]);
+                g(&mut v,1,6,11,12,m[s[10]],m[s[11]]);
+                g(&mut v,2,7,8,13,m[s[12]],m[s[13]]);
+                g(&mut v,3,4,9,14,m[s[14]],m[s[15]]);
+            }
+            for i in 0..8 { h[i] ^= v[i] ^ v[i + 8]; }
+        }
+        let mut out = Vec::new();
+        for x in h { out.extend_from_slice(&x.to_le_bytes()); }
+        out.truncate(out_len);
+        out
+    } else {
+        // BLAKE2s via the same structure at 32-bit width.
+        const IV32: [u32; 8] = [0x6A09E667,0xBB67AE85,0x3C6EF372,
+            0xA54FF53A,0x510E527F,0x9B05688C,0x1F83D9AB,0x5BE0CD19];
+        let mut h = IV32;
+        h[0] ^= 0x01010000 ^ ((key.len() as u32) << 8) ^ out_len as u32;
+        let mut blocks: Vec<Vec<u8>> = Vec::new();
+        if !key.is_empty() {
+            let mut kb = key.to_vec();
+            kb.resize(64, 0);
+            blocks.push(kb);
+        }
+        if data.is_empty() {
+            if blocks.is_empty() { blocks.push(vec![0u8; 64]); }
+        } else {
+            for c in data.chunks(64) {
+                let mut b = c.to_vec();
+                b.resize(64, 0);
+                blocks.push(b);
+            }
+        }
+        let total = if !key.is_empty() {
+            64 + data.len()
+        } else { data.len() } as u64;
+        let n = blocks.len();
+        for (bi, block) in blocks.iter().enumerate() {
+            let last = bi + 1 == n;
+            let counter = if last { total } else { (bi as u64 + 1) * 64 };
+            let mut m = [0u32; 16];
+            for i in 0..16 {
+                m[i] = u32::from_le_bytes(
+                    block[i*4..i*4+4].try_into().unwrap());
+            }
+            let mut v = [0u32; 16];
+            v[..8].copy_from_slice(&h);
+            v[8..].copy_from_slice(&IV32);
+            v[12] ^= counter as u32;
+            v[13] ^= (counter >> 32) as u32;
+            if last { v[14] = !v[14]; }
+            fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize,
+                 d: usize, x: u32, y: u32) {
+                v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+                v[d] = (v[d] ^ v[a]).rotate_right(16);
+                v[c] = v[c].wrapping_add(v[d]);
+                v[b] = (v[b] ^ v[c]).rotate_right(12);
+                v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+                v[d] = (v[d] ^ v[a]).rotate_right(8);
+                v[c] = v[c].wrapping_add(v[d]);
+                v[b] = (v[b] ^ v[c]).rotate_right(7);
+            }
+            for round in 0..10 {
+                let s = &SIGMA[round];
+                g(&mut v,0,4,8,12,m[s[0]],m[s[1]]);
+                g(&mut v,1,5,9,13,m[s[2]],m[s[3]]);
+                g(&mut v,2,6,10,14,m[s[4]],m[s[5]]);
+                g(&mut v,3,7,11,15,m[s[6]],m[s[7]]);
+                g(&mut v,0,5,10,15,m[s[8]],m[s[9]]);
+                g(&mut v,1,6,11,12,m[s[10]],m[s[11]]);
+                g(&mut v,2,7,8,13,m[s[12]],m[s[13]]);
+                g(&mut v,3,4,9,14,m[s[14]],m[s[15]]);
+            }
+            for i in 0..8 { h[i] ^= v[i] ^ v[i + 8]; }
+        }
+        let mut out = Vec::new();
+        for x in h { out.extend_from_slice(&x.to_le_bytes()); }
+        out.truncate(out_len);
+        out
+    }
+}
+fn blake2b_long(data: &[u8], out_len: usize) -> Vec<u8> {
+    let mut le = (out_len as u32).to_le_bytes().to_vec();
+    if out_len <= 64 {
+        le.extend_from_slice(data);
+        return blake2(&le, &[], out_len, true);
+    }
+    le.extend_from_slice(data);
+    let mut out = Vec::new();
+    let mut v = blake2(&le, &[], 64, true);
+    out.extend_from_slice(&v[..32]);
+    let mut remaining = out_len - 32;
+    while remaining > 64 {
+        v = blake2(&v, &[], 64, true);
+        out.extend_from_slice(&v[..32]);
+        remaining -= 32;
+    }
+    let last = blake2(&v, &[], remaining, true);
+    out.extend_from_slice(&last);
+    out
+}
+// Argon2 v1.3 (kind 0=d, 1=i, 2=id), single-threaded lanes.
+fn argon2(pw: &[u8], salt: &[u8], t: u32, m_kib: u32, p: u32,
+          out_len: usize, kind: u32) -> Vec<u8> {
+    let lanes = p.max(1) as usize;
+    let segment_length = ((m_kib as usize) / (lanes * 4)).max(2);
+    let memory_blocks = segment_length * lanes * 4;
+    let mut h0_input = Vec::new();
+    for x in [lanes as u32, out_len as u32, m_kib, t, 0x13, kind] {
+        h0_input.extend_from_slice(&x.to_le_bytes());
+    }
+    h0_input.extend_from_slice(&(pw.len() as u32).to_le_bytes());
+    h0_input.extend_from_slice(pw);
+    h0_input.extend_from_slice(&(salt.len() as u32).to_le_bytes());
+    h0_input.extend_from_slice(salt);
+    h0_input.extend_from_slice(&0u32.to_le_bytes()); // secret
+    h0_input.extend_from_slice(&0u32.to_le_bytes()); // ad
+    let h0 = blake2(&h0_input, &[], 64, true);
+    // memory[lane][block] as 128 u64 words
+    let lane_blocks = segment_length * 4;
+    let mut memory: Vec<Vec<[u64; 128]>> =
+        vec![vec![[0u64; 128]; lane_blocks]; lanes];
+    let _ = memory_blocks;
+    for lane in 0..lanes {
+        for i in 0..2usize {
+            let mut input = h0.clone();
+            input.extend_from_slice(&(i as u32).to_le_bytes());
+            input.extend_from_slice(&(lane as u32).to_le_bytes());
+            let block = blake2b_long(&input, 1024);
+            for w in 0..128 {
+                memory[lane][i][w] = u64::from_le_bytes(
+                    block[w*8..w*8+8].try_into().unwrap());
+            }
+        }
+    }
+    fn blamka(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize) {
+        let f = |x: u64, y: u64| {
+            x.wrapping_add(y).wrapping_add(
+                (2u64).wrapping_mul(x as u32 as u64).wrapping_mul(y as u32 as u64))
+        };
+        v[a] = f(v[a], v[b]);
+        v[d] = (v[d] ^ v[a]).rotate_right(32);
+        v[c] = f(v[c], v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(24);
+        v[a] = f(v[a], v[b]);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = f(v[c], v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(63);
+    }
+    fn compress(x: &[u64; 128], y: &[u64; 128], with_xor: bool,
+                old: &[u64; 128]) -> [u64; 128] {
+        let mut r = [0u64; 128];
+        for i in 0..128 { r[i] = x[i] ^ y[i]; }
+        let mut z = r;
+        // Blake2 round on rows then columns of 16-word groups.
+        for row in 0..8 {
+            let mut v = [0u64; 16];
+            v.copy_from_slice(&z[row*16..row*16+16]);
+            blamka(&mut v,0,4,8,12); blamka(&mut v,1,5,9,13);
+            blamka(&mut v,2,6,10,14); blamka(&mut v,3,7,11,15);
+            blamka(&mut v,0,5,10,15); blamka(&mut v,1,6,11,12);
+            blamka(&mut v,2,7,8,13); blamka(&mut v,3,4,9,14);
+            z[row*16..row*16+16].copy_from_slice(&v);
+        }
+        for col in 0..8 {
+            let mut v = [0u64; 16];
+            for i in 0..8 {
+                v[i*2] = z[i*16 + col*2];
+                v[i*2+1] = z[i*16 + col*2 + 1];
+            }
+            blamka(&mut v,0,4,8,12); blamka(&mut v,1,5,9,13);
+            blamka(&mut v,2,6,10,14); blamka(&mut v,3,7,11,15);
+            blamka(&mut v,0,5,10,15); blamka(&mut v,1,6,11,12);
+            blamka(&mut v,2,7,8,13); blamka(&mut v,3,4,9,14);
+            for i in 0..8 {
+                z[i*16 + col*2] = v[i*2];
+                z[i*16 + col*2 + 1] = v[i*2+1];
+            }
+        }
+        let mut out = [0u64; 128];
+        for i in 0..128 {
+            out[i] = z[i] ^ r[i];
+            if with_xor { out[i] ^= old[i]; }
+        }
+        out
+    }
+    for pass in 0..t as usize {
+        for slice in 0..4usize {
+            for lane in 0..lanes {
+                let data_independent = kind == 1
+                    || (kind == 2 && pass == 0 && slice < 2);
+                // Address blocks for data-independent addressing.
+                let mut address_block = [0u64; 128];
+                let mut input_block = [0u64; 128];
+                let mut zero_block = [0u64; 128];
+                input_block[0] = pass as u64;
+                input_block[1] = lane as u64;
+                input_block[2] = slice as u64;
+                input_block[3] = memory_blocks as u64;
+                input_block[4] = t as u64;
+                input_block[5] = kind as u64;
+                let start_index = if pass == 0 && slice == 0 {
+                    if data_independent {
+                        input_block[6] += 1;
+                        let tmp = compress(&zero_block, &input_block,
+                            false, &zero_block);
+                        address_block = compress(&zero_block, &tmp,
+                            false, &zero_block);
+                    }
+                    2
+                } else { 0 };
+                for i in start_index..segment_length {
+                    let cur = slice * segment_length + i;
+                    let prev = if cur == 0 {
+                        lane_blocks - 1
+                    } else { cur - 1 };
+                    let pseudo_rand = if data_independent {
+                        if i % 128 == 0 {
+                            input_block[6] += 1;
+                            let tmp = compress(&zero_block, &input_block,
+                                false, &zero_block);
+                            address_block = compress(&zero_block, &tmp,
+                                false, &zero_block);
+                        }
+                        address_block[i % 128]
+                    } else {
+                        memory[lane][prev][0]
+                    };
+                    let ref_lane = if pass == 0 && slice == 0 {
+                        lane
+                    } else {
+                        ((pseudo_rand >> 32) as usize) % lanes
+                    };
+                    // Reference set size / start position (RFC 9106).
+                    let same_lane = ref_lane == lane;
+                    let ref_area = if pass == 0 {
+                        if slice == 0 {
+                            i.saturating_sub(1)
+                        } else if same_lane {
+                            slice * segment_length + i - 1
+                        } else {
+                            slice * segment_length
+                                + if i == 0 { usize::MAX } else { 0 }
+                        }
+                    } else if same_lane {
+                        lane_blocks - segment_length + i - 1
+                    } else {
+                        lane_blocks - segment_length
+                            + if i == 0 { usize::MAX } else { 0 }
+                    };
+                    let ref_area = if ref_area == usize::MAX {
+                        // -1 mod lane_blocks handled below via wrap
+                        lane_blocks - 1
+                    } else { ref_area };
+                    let rel = (pseudo_rand as u32) as u64;
+                    let rel = (rel * rel) >> 32;
+                    let rel = ref_area as u64 - 1
+                        - ((ref_area as u64 * rel) >> 32);
+                    let start_pos = if pass == 0 {
+                        0
+                    } else if slice == 3 {
+                        0
+                    } else {
+                        (slice + 1) * segment_length
+                    };
+                    let ref_index = (start_pos + rel as usize)
+                        % lane_blocks;
+                    let old = memory[lane][cur];
+                    let with_xor = pass != 0;
+                    let prev_block = memory[lane][prev];
+                    let ref_block = memory[ref_lane][ref_index];
+                    memory[lane][cur] = compress(&prev_block, &ref_block,
+                        with_xor, &old);
+                    let _ = &mut zero_block;
+                }
+            }
+        }
+    }
+    let mut final_block = memory[0][lane_blocks - 1];
+    for lane in 1..lanes {
+        for w in 0..128 {
+            final_block[w] ^= memory[lane][lane_blocks - 1][w];
+        }
+    }
+    let mut bytes = Vec::new();
+    for w in final_block { bytes.extend_from_slice(&w.to_le_bytes()); }
+    blake2b_long(&bytes, out_len)
+}
+// scrypt (RFC 7914) over PBKDF2-HMAC-SHA256 + Salsa20/8 ROMix.
+fn scrypt(pw: &[u8], salt: &[u8], n: usize, r: usize, p: usize,
+          dk_len: usize) -> Vec<u8> {
+    let pbkdf2 = |pw: &[u8], salt: &[u8], len: usize| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 1u32;
+        while out.len() < len {
+            let mut data = salt.to_vec();
+            data.extend_from_slice(&i.to_be_bytes());
+            out.extend_from_slice(&hmac_sha256(pw, &data));
+            i += 1;
+        }
+        out.truncate(len);
+        out
+    };
+    fn salsa208(b: &mut [u8; 64]) {
+        let mut x = [0u32; 16];
+        for i in 0..16 {
+            x[i] = u32::from_le_bytes(b[i*4..i*4+4].try_into().unwrap());
+        }
+        let orig = x;
+        for _ in 0..4 {
+            // column rounds
+            x[4] ^= (x[0].wrapping_add(x[12])).rotate_left(7);
+            x[8] ^= (x[4].wrapping_add(x[0])).rotate_left(9);
+            x[12] ^= (x[8].wrapping_add(x[4])).rotate_left(13);
+            x[0] ^= (x[12].wrapping_add(x[8])).rotate_left(18);
+            x[9] ^= (x[5].wrapping_add(x[1])).rotate_left(7);
+            x[13] ^= (x[9].wrapping_add(x[5])).rotate_left(9);
+            x[1] ^= (x[13].wrapping_add(x[9])).rotate_left(13);
+            x[5] ^= (x[1].wrapping_add(x[13])).rotate_left(18);
+            x[14] ^= (x[10].wrapping_add(x[6])).rotate_left(7);
+            x[2] ^= (x[14].wrapping_add(x[10])).rotate_left(9);
+            x[6] ^= (x[2].wrapping_add(x[14])).rotate_left(13);
+            x[10] ^= (x[6].wrapping_add(x[2])).rotate_left(18);
+            x[3] ^= (x[15].wrapping_add(x[11])).rotate_left(7);
+            x[7] ^= (x[3].wrapping_add(x[15])).rotate_left(9);
+            x[11] ^= (x[7].wrapping_add(x[3])).rotate_left(13);
+            x[15] ^= (x[11].wrapping_add(x[7])).rotate_left(18);
+            // row rounds
+            x[1] ^= (x[0].wrapping_add(x[3])).rotate_left(7);
+            x[2] ^= (x[1].wrapping_add(x[0])).rotate_left(9);
+            x[3] ^= (x[2].wrapping_add(x[1])).rotate_left(13);
+            x[0] ^= (x[3].wrapping_add(x[2])).rotate_left(18);
+            x[6] ^= (x[5].wrapping_add(x[4])).rotate_left(7);
+            x[7] ^= (x[6].wrapping_add(x[5])).rotate_left(9);
+            x[4] ^= (x[7].wrapping_add(x[6])).rotate_left(13);
+            x[5] ^= (x[4].wrapping_add(x[7])).rotate_left(18);
+            x[11] ^= (x[10].wrapping_add(x[9])).rotate_left(7);
+            x[8] ^= (x[11].wrapping_add(x[10])).rotate_left(9);
+            x[9] ^= (x[8].wrapping_add(x[11])).rotate_left(13);
+            x[10] ^= (x[9].wrapping_add(x[8])).rotate_left(18);
+            x[12] ^= (x[15].wrapping_add(x[14])).rotate_left(7);
+            x[13] ^= (x[12].wrapping_add(x[15])).rotate_left(9);
+            x[14] ^= (x[13].wrapping_add(x[12])).rotate_left(13);
+            x[15] ^= (x[14].wrapping_add(x[13])).rotate_left(18);
+        }
+        for i in 0..16 {
+            let v = x[i].wrapping_add(orig[i]);
+            b[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let block_mix = |input: &[u8], r: usize| -> Vec<u8> {
+        let mut x = [0u8; 64];
+        x.copy_from_slice(&input[(2*r-1)*64..2*r*64]);
+        let mut y = vec![0u8; 2*r*64];
+        for i in 0..2*r {
+            for j in 0..64 { x[j] ^= input[i*64+j]; }
+            salsa208(&mut x);
+            y[i*64..(i+1)*64].copy_from_slice(&x);
+        }
+        let mut out = vec![0u8; 2*r*64];
+        for i in 0..r {
+            out[i*64..(i+1)*64]
+                .copy_from_slice(&y[2*i*64..(2*i+1)*64]);
+            out[(r+i)*64..(r+i+1)*64]
+                .copy_from_slice(&y[(2*i+1)*64..(2*i+2)*64]);
+        }
+        out
+    };
+    let mut b = pbkdf2(pw, salt, p * 128 * r);
+    for chunk in 0..p {
+        let mut x = b[chunk*128*r..(chunk+1)*128*r].to_vec();
+        let mut v: Vec<Vec<u8>> = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(x.clone());
+            x = block_mix(&x, r);
+        }
+        for _ in 0..n {
+            let j = (u64::from_le_bytes(
+                x[(2*r-1)*64..(2*r-1)*64+8].try_into().unwrap())
+                % n as u64) as usize;
+            for i in 0..x.len() { x[i] ^= v[j][i]; }
+            x = block_mix(&x, r);
+        }
+        b[chunk*128*r..(chunk+1)*128*r].copy_from_slice(&x);
+    }
+    pbkdf2(pw, &b, dk_len)
+}
+
+// Salsa20/ChaCha20 cores + Poly1305 (noble ciphers surface).
+fn quarter_round(x: &mut [u32; 16], a: usize, b: usize, c: usize,
+                 d: usize, chacha: bool) {
+    if chacha {
+        x[a] = x[a].wrapping_add(x[b]); x[d] = (x[d] ^ x[a]).rotate_left(16);
+        x[c] = x[c].wrapping_add(x[d]); x[b] = (x[b] ^ x[c]).rotate_left(12);
+        x[a] = x[a].wrapping_add(x[b]); x[d] = (x[d] ^ x[a]).rotate_left(8);
+        x[c] = x[c].wrapping_add(x[d]); x[b] = (x[b] ^ x[c]).rotate_left(7);
+    } else {
+        x[b] ^= (x[a].wrapping_add(x[d])).rotate_left(7);
+        x[c] ^= (x[b].wrapping_add(x[a])).rotate_left(9);
+        x[d] ^= (x[c].wrapping_add(x[b])).rotate_left(13);
+        x[a] ^= (x[d].wrapping_add(x[c])).rotate_left(18);
+    }
+}
+fn salsa_chacha_block(key: &[u8], nonce: &[u8], counter: u64,
+                      chacha: bool, rounds: usize) -> [u8; 64] {
+    let constants = b"expand 32-byte k";
+    let mut st = [0u32; 16];
+    let load = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    if chacha {
+        for i in 0..4 { st[i] = load(&constants[i*4..i*4+4]); }
+        for i in 0..8 { st[4+i] = load(&key[i*4..i*4+4]); }
+        st[12] = counter as u32;
+        // 12-byte nonce (IETF) or 8-byte with counter high word.
+        if nonce.len() >= 12 {
+            for i in 0..3 { st[13+i] = load(&nonce[i*4..i*4+4]); }
+        } else {
+            st[13] = (counter >> 32) as u32;
+            st[14] = load(&nonce[0..4]);
+            st[15] = load(&nonce[4..8]);
+        }
+    } else {
+        st[0] = load(&constants[0..4]);
+        for i in 0..4 { st[1+i] = load(&key[i*4..i*4+4]); }
+        st[5] = load(&constants[4..8]);
+        st[6] = load(&nonce[0..4]);
+        st[7] = load(&nonce[4..8]);
+        st[8] = counter as u32;
+        st[9] = (counter >> 32) as u32;
+        st[10] = load(&constants[8..12]);
+        for i in 0..4 { st[11+i] = load(&key[16+i*4..16+i*4+4]); }
+        st[15] = load(&constants[12..16]);
+    }
+    let orig = st;
+    for _ in 0..rounds/2 {
+        if chacha {
+            quarter_round(&mut st,0,4,8,12,true);
+            quarter_round(&mut st,1,5,9,13,true);
+            quarter_round(&mut st,2,6,10,14,true);
+            quarter_round(&mut st,3,7,11,15,true);
+            quarter_round(&mut st,0,5,10,15,true);
+            quarter_round(&mut st,1,6,11,12,true);
+            quarter_round(&mut st,2,7,8,13,true);
+            quarter_round(&mut st,3,4,9,14,true);
+        } else {
+            quarter_round(&mut st,0,4,8,12,false);
+            quarter_round(&mut st,5,9,13,1,false);
+            quarter_round(&mut st,10,14,2,6,false);
+            quarter_round(&mut st,15,3,7,11,false);
+            quarter_round(&mut st,0,1,2,3,false);
+            quarter_round(&mut st,5,6,7,4,false);
+            quarter_round(&mut st,10,11,8,9,false);
+            quarter_round(&mut st,15,12,13,14,false);
+        }
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let v = st[i].wrapping_add(orig[i]);
+        out[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+fn hsalsa20(key: &[u8], nonce16: &[u8]) -> Vec<u8> {
+    let constants = b"expand 32-byte k";
+    let load = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    let mut st = [0u32; 16];
+    st[0] = load(&constants[0..4]);
+    for i in 0..4 { st[1+i] = load(&key[i*4..i*4+4]); }
+    st[5] = load(&constants[4..8]);
+    for i in 0..4 { st[6+i] = load(&nonce16[i*4..i*4+4]); }
+    st[10] = load(&constants[8..12]);
+    for i in 0..4 { st[11+i] = load(&key[16+i*4..16+i*4+4]); }
+    st[15] = load(&constants[12..16]);
+    for _ in 0..10 {
+        quarter_round(&mut st,0,4,8,12,false);
+        quarter_round(&mut st,5,9,13,1,false);
+        quarter_round(&mut st,10,14,2,6,false);
+        quarter_round(&mut st,15,3,7,11,false);
+        quarter_round(&mut st,0,1,2,3,false);
+        quarter_round(&mut st,5,6,7,4,false);
+        quarter_round(&mut st,10,11,8,9,false);
+        quarter_round(&mut st,15,12,13,14,false);
+    }
+    let idx = [0,5,10,15,6,7,8,9];
+    let mut out = Vec::new();
+    for i in idx { out.extend_from_slice(&st[i].to_le_bytes()); }
+    out
+}
+fn hchacha20(key: &[u8], nonce16: &[u8]) -> Vec<u8> {
+    let constants = b"expand 32-byte k";
+    let load = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    let mut st = [0u32; 16];
+    for i in 0..4 { st[i] = load(&constants[i*4..i*4+4]); }
+    for i in 0..8 { st[4+i] = load(&key[i*4..i*4+4]); }
+    for i in 0..4 { st[12+i] = load(&nonce16[i*4..i*4+4]); }
+    for _ in 0..10 {
+        quarter_round(&mut st,0,4,8,12,true);
+        quarter_round(&mut st,1,5,9,13,true);
+        quarter_round(&mut st,2,6,10,14,true);
+        quarter_round(&mut st,3,7,11,15,true);
+        quarter_round(&mut st,0,5,10,15,true);
+        quarter_round(&mut st,1,6,11,12,true);
+        quarter_round(&mut st,2,7,8,13,true);
+        quarter_round(&mut st,3,4,9,14,true);
+    }
+    let idx = [0,1,2,3,12,13,14,15];
+    let mut out = Vec::new();
+    for i in idx { out.extend_from_slice(&st[i].to_le_bytes()); }
+    out
+}
+fn stream_xor(key: &[u8], nonce: &[u8], data: &[u8], chacha: bool,
+              counter0: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter = counter0;
+    for chunk in data.chunks(64) {
+        let ks = salsa_chacha_block(key, nonce, counter, chacha, 20);
+        for (i, b) in chunk.iter().enumerate() { out.push(b ^ ks[i]); }
+        counter += 1;
+    }
+    out
+}
+fn poly1305_mac(key: &[u8], msg: &[u8]) -> [u8; 16] {
+    // 26-bit limb arithmetic mod 2^130-5.
+    let mut r = [0u64; 5];
+    let load26 = |b: &[u8], shift: usize| -> u64 {
+        let mut buf = [0u8; 8];
+        let n = b.len().min(8);
+        buf[..n].copy_from_slice(&b[..n]);
+        (u64::from_le_bytes(buf) >> shift) & 0x3ffffff
+    };
+    let kb = &key[..16];
+    r[0] = load26(&kb[0..], 0);
+    r[1] = load26(&kb[3..], 2);
+    r[2] = load26(&kb[6..], 4);
+    r[3] = load26(&kb[9..], 6);
+    r[4] = load26(&kb[12..], 8);
+    // clamp
+    r[1] &= 0x3ffff03; r[2] &= 0x3ffc0ff; r[3] &= 0x3f03fff;
+    r[4] &= 0x00fffff;
+    let s = [r[1]*5, r[2]*5, r[3]*5, r[4]*5];
+    let mut h = [0u64; 5];
+    for chunk in msg.chunks(16) {
+        let mut block = chunk.to_vec();
+        block.push(1);
+        block.resize(17, 0);
+        h[0] += load26(&block[0..], 0);
+        h[1] += load26(&block[3..], 2);
+        h[2] += load26(&block[6..], 4);
+        h[3] += load26(&block[9..], 6);
+        h[4] += load26(&block[12..], 8);
+        let mut d = [0u128; 5];
+        d[0] = h[0] as u128 * r[0] as u128 + h[1] as u128 * s[3] as u128
+            + h[2] as u128 * s[2] as u128 + h[3] as u128 * s[1] as u128
+            + h[4] as u128 * s[0] as u128;
+        d[1] = h[0] as u128 * r[1] as u128 + h[1] as u128 * r[0] as u128
+            + h[2] as u128 * s[3] as u128 + h[3] as u128 * s[2] as u128
+            + h[4] as u128 * s[1] as u128;
+        d[2] = h[0] as u128 * r[2] as u128 + h[1] as u128 * r[1] as u128
+            + h[2] as u128 * r[0] as u128 + h[3] as u128 * s[3] as u128
+            + h[4] as u128 * s[2] as u128;
+        d[3] = h[0] as u128 * r[3] as u128 + h[1] as u128 * r[2] as u128
+            + h[2] as u128 * r[1] as u128 + h[3] as u128 * r[0] as u128
+            + h[4] as u128 * s[3] as u128;
+        d[4] = h[0] as u128 * r[4] as u128 + h[1] as u128 * r[3] as u128
+            + h[2] as u128 * r[2] as u128 + h[3] as u128 * r[1] as u128
+            + h[4] as u128 * r[0] as u128;
+        let mut c: u128;
+        c = d[0] >> 26; h[0] = (d[0] as u64) & 0x3ffffff;
+        d[1] += c; c = d[1] >> 26; h[1] = (d[1] as u64) & 0x3ffffff;
+        d[2] += c; c = d[2] >> 26; h[2] = (d[2] as u64) & 0x3ffffff;
+        d[3] += c; c = d[3] >> 26; h[3] = (d[3] as u64) & 0x3ffffff;
+        d[4] += c; c = d[4] >> 26; h[4] = (d[4] as u64) & 0x3ffffff;
+        h[0] += (c as u64) * 5;
+        c = (h[0] >> 26) as u128; h[0] &= 0x3ffffff;
+        h[1] += c as u64;
+    }
+    // full carry
+    let mut c: u64;
+    c = h[1] >> 26; h[1] &= 0x3ffffff; h[2] += c;
+    c = h[2] >> 26; h[2] &= 0x3ffffff; h[3] += c;
+    c = h[3] >> 26; h[3] &= 0x3ffffff; h[4] += c;
+    c = h[4] >> 26; h[4] &= 0x3ffffff; h[0] += c * 5;
+    c = h[0] >> 26; h[0] &= 0x3ffffff; h[1] += c;
+    // g = h + 5 - p; select h if h < p else g
+    let mut g = [0u64; 5];
+    g[0] = h[0] + 5; c = g[0] >> 26; g[0] &= 0x3ffffff;
+    g[1] = h[1] + c; c = g[1] >> 26; g[1] &= 0x3ffffff;
+    g[2] = h[2] + c; c = g[2] >> 26; g[2] &= 0x3ffffff;
+    g[3] = h[3] + c; c = g[3] >> 26; g[3] &= 0x3ffffff;
+    g[4] = h[4].wrapping_add(c).wrapping_sub(1 << 26);
+    // mask = 0 if h >= p (g4 not negative), all-ones if h < p
+    let mask = ((g[4] >> 63) as i64).wrapping_neg() as u64;
+    let nmask = !mask;
+    for i in 0..5 { h[i] = (h[i] & mask) | (g[i] & nmask); }
+    // serialize h mod 2^128 + pad
+    let mut out = [0u8; 16];
+    let words = [
+        h[0] | (h[1] << 26),
+        (h[1] >> 6) | (h[2] << 20),
+        (h[2] >> 12) | (h[3] << 14),
+        (h[3] >> 18) | (h[4] << 8),
+    ];
+    let pad = &key[16..32];
+    let mut carry = 0u64;
+    for i in 0..4 {
+        let pw = u32::from_le_bytes(pad[i*4..i*4+4].try_into().unwrap())
+            as u64;
+        let sum = (words[i] & 0xffffffff) + pw + carry;
+        out[i*4..i*4+4].copy_from_slice(&(sum as u32).to_le_bytes());
+        carry = sum >> 32;
+    }
+    out
+}
+fn aead_object(key: Vec<u8>, nonce: Vec<u8>, chacha: bool,
+               x_variant: bool) -> Value {
+    let obj = Value::object(vec![]);
+    let (k1, n1) = (key.clone(), nonce.clone());
+    obj.set("encrypt", Value::func(move |a: &[Value]| {
+        let plain = bytes_of(&harg(a, 0));
+        let aad = bytes_of(&harg(a, 1));
+        buffer_of(aead_encrypt(&k1, &n1, &plain, &aad, chacha, x_variant))
+    }));
+    let (k2, n2) = (key, nonce);
+    obj.set("decrypt", Value::func(move |a: &[Value]| {
+        let cipher = bytes_of(&harg(a, 0));
+        let aad = bytes_of(&harg(a, 1));
+        match aead_decrypt(&k2, &n2, &cipher, &aad, chacha, x_variant) {
+            Some(p) => buffer_of(p),
+            None => panic!("invalid tag"),
+        }
+    }));
+    obj
+}
+fn aead_keys(key: &[u8], nonce: &[u8], chacha: bool, x_variant: bool)
+    -> (Vec<u8>, Vec<u8>) {
+    if x_variant {
+        let sub = if chacha {
+            hchacha20(key, &nonce[..16])
+        } else {
+            hsalsa20(key, &nonce[..16])
+        };
+        let mut n = vec![0u8; if chacha { 12 } else { 8 }];
+        let tail = &nonce[16..];
+        let off = n.len() - tail.len();
+        n[off..].copy_from_slice(tail);
+        (sub, n)
+    } else {
+        (key.to_vec(), nonce.to_vec())
+    }
+}
+fn aead_encrypt(key: &[u8], nonce: &[u8], plain: &[u8], aad: &[u8],
+                chacha: bool, x_variant: bool) -> Vec<u8> {
+    let (key, nonce) = aead_keys(key, nonce, chacha, x_variant);
+    if chacha {
+        // RFC 8439 AEAD: poly key from counter 0, cipher from counter 1.
+        let poly_key = salsa_chacha_block(&key, &nonce, 0, true, 20);
+        let cipher = stream_xor(&key, &nonce, plain, true, 1);
+        let mut mac_data = Vec::new();
+        mac_data.extend_from_slice(aad);
+        while mac_data.len() % 16 != 0 { mac_data.push(0); }
+        mac_data.extend_from_slice(&cipher);
+        while mac_data.len() % 16 != 0 { mac_data.push(0); }
+        mac_data.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+        mac_data.extend_from_slice(&(cipher.len() as u64).to_le_bytes());
+        let tag = poly1305_mac(&poly_key[..32], &mac_data);
+        let mut out = cipher;
+        out.extend_from_slice(&tag);
+        out
+    } else {
+        // XSalsa20-Poly1305 secretbox: poly key = first 32 keystream
+        // bytes, cipher = rest XOR, tag prepended (noble layout:
+        // tag || cipher, matching secretbox).
+        let stream = stream_xor(&key, &nonce,
+            &vec![0u8; 32 + plain.len()], false, 0);
+        let cipher: Vec<u8> = plain.iter().enumerate()
+            .map(|(i, b)| b ^ stream[32 + i]).collect();
+        let tag = poly1305_mac(&stream[..32], &cipher);
+        let mut out = tag.to_vec();
+        out.extend_from_slice(&cipher);
+        out
+    }
+}
+fn aead_decrypt(key: &[u8], nonce: &[u8], cipher_tag: &[u8],
+                aad: &[u8], chacha: bool, x_variant: bool)
+    -> Option<Vec<u8>> {
+    if cipher_tag.len() < 16 { return None; }
+    let (key, nonce) = aead_keys(key, nonce, chacha, x_variant);
+    if chacha {
+        let (cipher, tag) = cipher_tag.split_at(cipher_tag.len() - 16);
+        let poly_key = salsa_chacha_block(&key, &nonce, 0, true, 20);
+        let mut mac_data = Vec::new();
+        mac_data.extend_from_slice(aad);
+        while mac_data.len() % 16 != 0 { mac_data.push(0); }
+        mac_data.extend_from_slice(cipher);
+        while mac_data.len() % 16 != 0 { mac_data.push(0); }
+        mac_data.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+        mac_data.extend_from_slice(&(cipher.len() as u64).to_le_bytes());
+        if poly1305_mac(&poly_key[..32], &mac_data) != tag {
+            return None;
+        }
+        Some(stream_xor(&key, &nonce, cipher, true, 1))
+    } else {
+        let (tag, cipher) = cipher_tag.split_at(16);
+        let stream = stream_xor(&key, &nonce,
+            &vec![0u8; 32 + cipher.len()], false, 0);
+        if poly1305_mac(&stream[..32], cipher) != tag {
+            return None;
+        }
+        Some(cipher.iter().enumerate()
+            .map(|(i, b)| b ^ stream[32 + i]).collect())
+    }
+}
+fn noble_salsa_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "hsalsa" => {
+            // Noble's hsalsa is the word-array core:
+            // hsalsa(sigmaWords, keyWords, inputWords, outWords)
+            // mutating outWords. A 2-arg byte form is also accepted.
+            if args.len() >= 4 {
+                let key = bytes_of(&harg(args, 1));
+                let input = bytes_of(&harg(args, 2));
+                let out = hsalsa20(&key, &input);
+                let target = harg(args, 3);
+                // Write words back into the caller's typed array.
+                let bytes: Vec<Value> = out.iter()
+                    .map(|b| Value::Num(*b as f64)).collect();
+                target.set("__bytes", Value::array(bytes));
+                target.set("length", Value::Num(8.0));
+                Value::Undefined
+            } else {
+                buffer_of(hsalsa20(&bytes_of(&harg(args, 0)),
+                    &bytes_of(&harg(args, 1))))
+            }
+        }
+        "salsa20" | "xsalsa20" => {
+            let key = bytes_of(&harg(args, 0));
+            let nonce = bytes_of(&harg(args, 1));
+            let data = bytes_of(&harg(args, 2));
+            if rest == "xsalsa20" {
+                let sub = hsalsa20(&key, &nonce[..16]);
+                let mut n = vec![0u8; 8];
+                n[..].copy_from_slice(&nonce[16..24]);
+                buffer_of(stream_xor(&sub, &n, &data, false, 0))
+            } else {
+                buffer_of(stream_xor(&key, &nonce, &data, false, 0))
+            }
+        }
+        "xsalsa20poly1305" => aead_object(bytes_of(&harg(args, 0)),
+            bytes_of(&harg(args, 1)), false, true),
+        _ => Value::Undefined,
+    }
+}
+fn noble_chacha_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "hchacha20" => buffer_of(hchacha20(&bytes_of(&harg(args, 0)),
+            &bytes_of(&harg(args, 1)))),
+        "chacha20" | "xchacha20" => {
+            let key = bytes_of(&harg(args, 0));
+            let nonce = bytes_of(&harg(args, 1));
+            let data = bytes_of(&harg(args, 2));
+            if rest == "xchacha20" {
+                let sub = hchacha20(&key, &nonce[..16]);
+                let mut n = vec![0u8; 12];
+                n[4..].copy_from_slice(&nonce[16..24]);
+                buffer_of(stream_xor(&sub, &n, &data, true, 0))
+            } else {
+                buffer_of(stream_xor(&key, &nonce, &data, true, 0))
+            }
+        }
+        "chacha20poly1305" => aead_object(bytes_of(&harg(args, 0)),
+            bytes_of(&harg(args, 1)), true, false),
+        "xchacha20poly1305" => aead_object(bytes_of(&harg(args, 0)),
+            bytes_of(&harg(args, 1)), true, true),
+        _ => Value::Undefined,
+    }
+}
+
+// node:dns over the system resolver.
+fn dns_lookup(host: &str) -> Vec<(String, u32)> {
+    use std::net::ToSocketAddrs;
+    match (host, 0u16).to_socket_addrs() {
+        Ok(addrs) => addrs.map(|a| {
+            let fam = if a.is_ipv4() { 4 } else { 6 };
+            (a.ip().to_string(), fam)
+        }).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+fn dns_call(promises: bool, rest: &str, args: &[Value]) -> Value {
+    let hostname = hstr(&harg(args, 0));
+    let result: Value = match rest {
+        "lookup" => {
+            let opts = harg(args, 1);
+            let all = opts.get("all").truthy()
+                || matches!(opts, Value::Bool(true));
+            let family = opts.get("family").to_num() as u32;
+            let mut addrs = dns_lookup(&hostname);
+            if family == 4 || family == 6 {
+                addrs.retain(|(_, f)| *f == family);
+            }
+            if addrs.is_empty() {
+                // Node rejects/errors with ENOTFOUND.
+                let err = Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("code".into(), Value::str("ENOTFOUND")),
+                    ("hostname".into(), Value::Str(hostname.clone())),
+                    ("message".into(), Value::Str(
+                        format!("getaddrinfo ENOTFOUND {}", hostname))),
+                ]);
+                if promises { return promise_rejected(err); }
+                let cb = args.iter().rev()
+                    .find(|a| a.is_callable()).cloned()
+                    .unwrap_or(Value::Undefined);
+                return cb.call(&[err]);
+            }
+            if all {
+                Value::array(addrs.iter().map(|(a, f)|
+                    Value::object(vec![
+                        ("address".into(), Value::Str(a.clone())),
+                        ("family".into(), Value::Num(*f as f64)),
+                    ])).collect())
+            } else {
+                Value::object(vec![
+                    ("address".into(), Value::Str(addrs[0].0.clone())),
+                    ("family".into(), Value::Num(addrs[0].1 as f64)),
+                ])
+            }
+        }
+        "resolve" | "resolve4" | "resolve6" | "resolveAny" => {
+            let want = match rest {
+                "resolve4" => 4, "resolve6" => 6, _ => 0,
+            };
+            Value::array(dns_lookup(&hostname).iter()
+                .filter(|(_, f)| want == 0 || *f == want)
+                .map(|(a, _)| Value::Str(a.clone())).collect())
+        }
+        "resolveCname" | "resolveNs" | "resolvePtr" => {
+            Value::array(vec![])
+        }
+        "resolveMx" | "resolveSrv" | "resolveTxt" => Value::array(vec![]),
+        "resolveSoa" => Value::object(vec![]),
+        "reverse" => Value::array(vec![Value::Str(hostname.clone())]),
+        "getServers" => Value::array(vec![]),
+        "setServers" => Value::Undefined,
+        "default" | "*" => return host("node:dns/promises"),
+        _ => Value::Undefined,
+    };
+    if promises {
+        // lookup() resolves {address, family} in promises form only
+        // with all:true in Node; the object form is what callers here
+        // destructure. Keep the object.
+        promise_of(result)
+    } else {
+        let cb = args.iter().rev().find(|a| a.is_callable()).cloned()
+            .unwrap_or(Value::Undefined);
+        if cb.is_callable() {
+            if rest == "lookup"
+                && !harg(args, 1).get("all").truthy() {
+                cb.call(&[Value::Null, result.get("address"),
+                    result.get("family")])
+            } else {
+                cb.call(&[Value::Null, result])
+            }
+        } else { result }
+    }
+}
+
+// node:dgram real UDP.
+static DGRAM_SOCKETS: HostStatic<BTreeMap<i64,
+    Arc<std::net::UdpSocket>>> = HostStatic::new();
+static DGRAM_NEXT: HostStatic<i64> = HostStatic::new();
+fn dgram_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "createSocket" | "Socket" | "default" | "*" => {
+            let opts = harg(args, 0);
+            let ty = if matches!(opts, Value::Str(_)) {
+                hstr(&opts)
+            } else { hstr(&opts.get("type")) };
+            let bind_addr = if ty == "udp6" { "[::]:0" } else { "0.0.0.0:0" };
+            let socket = std::net::UdpSocket::bind(bind_addr)
+                .expect("dgram bind");
+            let id = DGRAM_NEXT.with(|t| {
+                let mut t = t.lock().unwrap();
+                *t += 1;
+                *t
+            });
+            DGRAM_SOCKETS.with(|m| m.lock().unwrap()
+                .insert(id, Arc::new(socket)));
+            dgram_object(id)
+        }
+        _ => Value::Undefined,
+    }
+}
+fn dgram_object(id: i64) -> Value {
+    let obj = Value::object(vec![]);
+    let listeners: Arc<Mutex<BTreeMap<String, Vec<Value>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let l = listeners.clone();
+    obj.set("on", Value::func(move |a: &[Value]| {
+        l.lock().unwrap().entry(hstr(&harg(a, 0)))
+            .or_default().push(harg(a, 1));
+        Value::Undefined
+    }));
+    let l = listeners.clone();
+    obj.set("once", Value::func(move |a: &[Value]| {
+        l.lock().unwrap().entry(hstr(&harg(a, 0)))
+            .or_default().push(harg(a, 1));
+        Value::Undefined
+    }));
+    obj.set("bind", Value::func(move |a: &[Value]| {
+        // Rebind to the requested port/address.
+        let port = harg(a, 0).to_num() as u16;
+        let addr = if matches!(harg(a, 1), Value::Str(_)) {
+            format!("{}:{}", hstr(&harg(a, 1)), port)
+        } else { format!("0.0.0.0:{}", port) };
+        if let Ok(s) = std::net::UdpSocket::bind(&addr) {
+            DGRAM_SOCKETS.with(|m| m.lock().unwrap()
+                .insert(id, Arc::new(s)));
+        }
+        let cb = a.iter().rev().find(|x| x.is_callable()).cloned();
+        if let Some(cb) = cb { cb.call(&[]); }
+        Value::Undefined
+    }));
+    obj.set("send", Value::func(move |a: &[Value]| {
+        let data = bytes_of(&harg(a, 0));
+        // send(msg, port, address[, cb]) | send(msg, offset, length,
+        // port, address)
+        let (port, addr) = if a.len() >= 5 {
+            (harg(a, 3).to_num() as u16, hstr(&harg(a, 4)))
+        } else {
+            (harg(a, 1).to_num() as u16, hstr(&harg(a, 2)))
+        };
+        let sock = DGRAM_SOCKETS.with(|m|
+            m.lock().unwrap().get(&id).cloned());
+        if let Some(sock) = sock {
+            let _ = sock.send_to(&data, format!("{}:{}", addr, port));
+        }
+        let cb = a.iter().rev().find(|x| x.is_callable()).cloned();
+        if let Some(cb) = cb { cb.call(&[Value::Null]); }
+        Value::Undefined
+    }));
+    obj.set("address", Value::func(move |_| {
+        let sock = DGRAM_SOCKETS.with(|m|
+            m.lock().unwrap().get(&id).cloned());
+        match sock.and_then(|s| s.local_addr().ok()) {
+            Some(a) => Value::object(vec![
+                ("address".into(), Value::Str(a.ip().to_string())),
+                ("family".into(), Value::str(
+                    if a.is_ipv4() { "IPv4" } else { "IPv6" })),
+                ("port".into(), Value::Num(a.port() as f64)),
+            ]),
+            None => Value::object(vec![]),
+        }
+    }));
+    obj.set("close", Value::func(move |a: &[Value]| {
+        DGRAM_SOCKETS.with(|m| { m.lock().unwrap().remove(&id); });
+        let cb = harg(a, 0);
+        if cb.is_callable() { cb.call(&[]); }
+        Value::Undefined
+    }));
+    // Receiver thread: message events.
+    let l = listeners;
+    std::thread::spawn(move || {
+        loop {
+            let sock = DGRAM_SOCKETS.with(|m|
+                m.lock().unwrap().get(&id).cloned());
+            let Some(sock) = sock else { break };
+            let _ = sock.set_read_timeout(
+                Some(std::time::Duration::from_millis(200)));
+            let mut buf = vec![0u8; 65536];
+            match sock.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    buf.truncate(n);
+                    let cbs = l.lock().unwrap()
+                        .get("message").cloned().unwrap_or_default();
+                    let rinfo = Value::object(vec![
+                        ("address".into(),
+                            Value::Str(from.ip().to_string())),
+                        ("family".into(), Value::str(
+                            if from.is_ipv4() { "IPv4" } else { "IPv6" })),
+                        ("port".into(), Value::Num(from.port() as f64)),
+                        ("size".into(), Value::Num(n as f64)),
+                    ]);
+                    for cb in cbs {
+                        cb.call(&[buffer_of(buf.clone()), rinfo.clone()]);
+                    }
+                }
+                Err(_) => {
+                    if !DGRAM_SOCKETS.with(|m|
+                        m.lock().unwrap().contains_key(&id)) { break; }
+                }
+            }
+        }
+    });
+    obj
+}
+
+// node:async_hooks AsyncLocalStorage (thread-local context stack).
+thread_local! {
+    static ALS_STACK: std::cell::RefCell<Vec<(i64, Value)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+static ALS_NEXT: HostStatic<i64> = HostStatic::new();
+fn async_hooks_call(rest: &str, _args: &[Value]) -> Value {
+    match rest {
+        "AsyncLocalStorage" => {
+            let id = ALS_NEXT.with(|t| {
+                let mut t = t.lock().unwrap();
+                *t += 1;
+                *t
+            });
+            let obj = Value::object(vec![]);
+            obj.set("run", Value::func(move |a: &[Value]| {
+                ALS_STACK.with(|s| s.borrow_mut()
+                    .push((id, harg(a, 0))));
+                let f = harg(a, 1);
+                let rest_args: Vec<Value> =
+                    a.iter().skip(2).cloned().collect();
+                let out = f.call(&rest_args);
+                ALS_STACK.with(|s| { s.borrow_mut().pop(); });
+                out
+            }));
+            obj.set("getStore", Value::func(move |_| {
+                ALS_STACK.with(|s| s.borrow().iter().rev()
+                    .find(|(i, _)| *i == id)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Undefined))
+            }));
+            obj.set("enterWith", Value::func(move |a: &[Value]| {
+                ALS_STACK.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.retain(|(i, _)| *i != id);
+                    s.push((id, harg(a, 0)));
+                });
+                Value::Undefined
+            }));
+            obj.set("disable", Value::func(move |_| {
+                ALS_STACK.with(|s| s.borrow_mut()
+                    .retain(|(i, _)| *i != id));
+                Value::Undefined
+            }));
+            obj.set("exit", Value::func(move |a: &[Value]| {
+                let saved = ALS_STACK.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let old: Vec<_> = s.iter()
+                        .filter(|(i, _)| *i == id).cloned().collect();
+                    s.retain(|(i, _)| *i != id);
+                    old
+                });
+                let f = harg(a, 0);
+                let rest_args: Vec<Value> =
+                    a.iter().skip(1).cloned().collect();
+                let out = f.call(&rest_args);
+                ALS_STACK.with(|s| s.borrow_mut().extend(saved));
+                out
+            }));
+            obj
+        }
+        "executionAsyncId" | "triggerAsyncId" => Value::Num(1.0),
+        "AsyncResource" => Value::object(vec![
+            ("asyncId".into(), Value::func(|_| Value::Num(1.0))),
+            ("runInAsyncScope".into(), Value::func(|a: &[Value]| {
+                let f = harg(a, 0);
+                let rest: Vec<Value> = a.iter().skip(2).cloned().collect();
+                f.call(&rest)
+            })),
+        ]),
+        "default" | "*" => host("node:async_hooks"),
+        _ => Value::Undefined,
+    }
+}
+
+// simple-git over the git CLI.
+fn simple_git_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "simpleGit" | "default" => {
+            let opts = harg(args, 0);
+            let base = if matches!(opts, Value::Str(_)) {
+                hstr(&opts)
+            } else { hstr(&opts.get("baseDir")) };
+            let binary = {
+                let b = hstr(&opts.get("binary"));
+                if b.is_empty() || b == "undefined" {
+                    "git".to_string()
+                } else { b }
+            };
+            simple_git_object(base, binary, Vec::new())
+        }
+        _ => Value::Undefined,
+    }
+}
+fn git_run(base: &str, binary: &str, envs: &[(String, String)],
+           argv: &[String]) -> (bool, String, String) {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(argv);
+    if !base.is_empty() && base != "undefined" {
+        cmd.current_dir(base);
+    }
+    for (k, v) in envs { cmd.env(k, v); }
+    match cmd.output() {
+        Ok(out) => (out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned()),
+        Err(e) => (false, String::new(), e.to_string()),
+    }
+}
+fn simple_git_object(base: String, binary: String,
+                     envs: Vec<(String, String)>) -> Value {
+    let obj = Value::object(vec![]);
+    let run = {
+        let (base, binary, envs) = (base.clone(), binary.clone(),
+            envs.clone());
+        move |argv: Vec<String>| -> Value {
+            let (ok, stdout, stderr) = git_run(&base, &binary, &envs,
+                &argv);
+            if ok {
+                promise_of(Value::Str(stdout))
+            } else {
+                promise_rejected(Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("message".into(), Value::Str(stderr)),
+                ]))
+            }
+        }
+    };
+    let mk = |name: &'static str, run: &dyn Fn(Vec<String>) -> Value|
+        -> Value {
+        let run = {
+            let (base, binary, envs) = (base.clone(), binary.clone(),
+                envs.clone());
+            move |argv: Vec<String>| -> Value {
+                let (ok, stdout, stderr) = git_run(&base, &binary,
+                    &envs, &argv);
+                if ok { promise_of(Value::Str(stdout)) }
+                else { promise_rejected(Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("message".into(), Value::Str(stderr)),
+                ])) }
+            }
+        };
+        let _ = name;
+        Value::func(move |a: &[Value]| {
+            let mut argv: Vec<String> = Vec::new();
+            for arg in a {
+                match arg {
+                    Value::Array(_) => {
+                        for v in arg.iter_values() {
+                            argv.push(hstr(&v));
+                        }
+                    }
+                    Value::Object(_) => {
+                        for k in arg.keys() {
+                            argv.push(k);
+                        }
+                    }
+                    _ => argv.push(hstr(arg)),
+                }
+            }
+            run(argv)
+        })
+    };
+    let _ = run;
+    for (method, git_cmd) in [
+        ("raw", ""), ("status", "status"), ("add", "add"),
+        ("commit", "commit"), ("log", "log"), ("branch", "branch"),
+        ("checkout", "checkout"), ("pull", "pull"), ("push", "push"),
+        ("fetch", "fetch"), ("diff", "diff"), ("revparse", "rev-parse"),
+        ("clone", "clone"), ("init", "init"), ("remote", "remote"),
+        ("stash", "stash"), ("tag", "tag"), ("show", "show"),
+        ("reset", "reset"), ("merge", "merge"), ("rebase", "rebase"),
+        ("clean", "clean"), ("mv", "mv"), ("rm", "rm"),
+    ] {
+        let (base2, binary2, envs2) = (base.clone(), binary.clone(),
+            envs.clone());
+        obj.set(method, Value::func(move |a: &[Value]| {
+            let mut argv: Vec<String> = Vec::new();
+            if !git_cmd.is_empty() { argv.push(git_cmd.to_string()); }
+            if git_cmd == "status" { argv.push("--porcelain".into()); }
+            for arg in a {
+                match arg {
+                    Value::Array(_) => {
+                        for v in arg.iter_values() { argv.push(hstr(&v)); }
+                    }
+                    Value::Object(_) => {
+                        for k in arg.keys() { argv.push(k); }
+                    }
+                    _ => argv.push(hstr(arg)),
+                }
+            }
+            let (ok, stdout, stderr) = git_run(&base2, &binary2, &envs2,
+                &argv);
+            if !ok {
+                return promise_rejected(Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("message".into(), Value::Str(stderr)),
+                ]));
+            }
+            if git_cmd == "status" {
+                let files: Vec<Value> = stdout.lines().map(|l| {
+                    Value::object(vec![
+                        ("path".into(), Value::str(
+                            l.get(3..).unwrap_or("").trim())),
+                        ("index".into(), Value::str(
+                            l.get(0..1).unwrap_or(" "))),
+                        ("working_dir".into(), Value::str(
+                            l.get(1..2).unwrap_or(" "))),
+                    ])
+                }).collect();
+                promise_of(Value::object(vec![
+                    ("files".into(), Value::array(files)),
+                    ("isClean".into(),
+                        Value::func(|_| Value::Bool(false))),
+                ]))
+            } else {
+                promise_of(Value::Str(stdout))
+            }
+        }));
+    }
+    let _ = mk;
+    let (base3, binary3, envs3) = (base.clone(), binary.clone(),
+        envs.clone());
+    obj.set("env", Value::func(move |a: &[Value]| {
+        let mut next = envs3.clone();
+        if a.len() >= 2 {
+            next.push((hstr(&harg(a, 0)), hstr(&harg(a, 1))));
+        } else {
+            let o = harg(a, 0);
+            for k in o.keys() { next.push((k.clone(), hstr(&o.get(&k)))); }
+        }
+        simple_git_object(base3.clone(), binary3.clone(), next)
+    }));
+    obj.set("cwd", Value::func(move |a: &[Value]| {
+        simple_git_object(hstr(&harg(a, 0)), binary.clone(),
+            envs.clone())
+    }));
+    obj
+}
+
+// cbor-x CBOR codec.
+fn cbor_encode(v: &Value, out: &mut Vec<u8>) {
+    fn head(out: &mut Vec<u8>, major: u8, n: u64) {
+        let mt = major << 5;
+        if n < 24 {
+            out.push(mt | n as u8);
+        } else if n <= 0xff {
+            out.push(mt | 24); out.push(n as u8);
+        } else if n <= 0xffff {
+            out.push(mt | 25);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        } else if n <= 0xffffffff {
+            out.push(mt | 26);
+            out.extend_from_slice(&(n as u32).to_be_bytes());
+        } else {
+            out.push(mt | 27);
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+    }
+    match v {
+        Value::Undefined => out.push(0xf7),
+        Value::Null => out.push(0xf6),
+        Value::Bool(b) => out.push(if *b { 0xf5 } else { 0xf4 }),
+        Value::Num(n) => {
+            if n.fract() == 0.0 && n.abs() < 9.0e15 {
+                let i = *n as i64;
+                if i >= 0 { head(out, 0, i as u64); }
+                else { head(out, 1, (-1 - i) as u64); }
+            } else {
+                out.push(0xfb);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        Value::Str(s) => {
+            head(out, 3, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        Value::Array(_) => {
+            let items = v.iter_values();
+            head(out, 4, items.len() as u64);
+            for item in &items { cbor_encode(item, out); }
+        }
+        Value::Object(_) => {
+            let buf = v.get("__buffer");
+            if let Value::Array(_) = buf {
+                let bytes = bytes_of(v);
+                head(out, 2, bytes.len() as u64);
+                out.extend_from_slice(&bytes);
+                return;
+            }
+            let keys = v.keys();
+            head(out, 5, keys.len() as u64);
+            for k in keys {
+                cbor_encode(&Value::Str(k.clone()), out);
+                cbor_encode(&v.get(&k), out);
+            }
+        }
+        _ => out.push(0xf6),
+    }
+}
+fn cbor_decode(data: &[u8], pos: &mut usize) -> Value {
+    if *pos >= data.len() { return Value::Undefined; }
+    let initial = data[*pos];
+    *pos += 1;
+    let major = initial >> 5;
+    let info = initial & 0x1f;
+    let arg: u64 = match info {
+        0..=23 => info as u64,
+        24 => { let v = data[*pos] as u64; *pos += 1; v }
+        25 => {
+            if major == 7 {
+                let bits = u16::from_be_bytes(
+                    data[*pos..*pos+2].try_into().unwrap());
+                *pos += 2;
+                return Value::Num(f16_to_f64(bits));
+            }
+            let v = u16::from_be_bytes(
+                data[*pos..*pos+2].try_into().unwrap()) as u64;
+            *pos += 2; v
+        }
+        26 => {
+            if major == 7 {
+                let bits = u32::from_be_bytes(
+                    data[*pos..*pos+4].try_into().unwrap());
+                *pos += 4;
+                return Value::Num(f32::from_bits(bits) as f64);
+            }
+            let v = u32::from_be_bytes(
+                data[*pos..*pos+4].try_into().unwrap()) as u64;
+            *pos += 4; v
+        }
+        27 => {
+            if major == 7 {
+                let bits = u64::from_be_bytes(
+                    data[*pos..*pos+8].try_into().unwrap());
+                *pos += 8;
+                return Value::Num(f64::from_bits(bits));
+            }
+            let v = u64::from_be_bytes(
+                data[*pos..*pos+8].try_into().unwrap());
+            *pos += 8; v
+        }
+        31 => u64::MAX, // indefinite
+        _ => 0,
+    };
+    match major {
+        0 => Value::Num(arg as f64),
+        1 => Value::Num(-1.0 - arg as f64),
+        2 | 3 => {
+            let mut bytes = Vec::new();
+            if arg == u64::MAX {
+                loop {
+                    if *pos < data.len() && data[*pos] == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    let chunk = cbor_decode(data, pos);
+                    bytes.extend(bytes_of(&chunk));
+                }
+            } else {
+                bytes = data[*pos..*pos + arg as usize].to_vec();
+                *pos += arg as usize;
+            }
+            if major == 2 {
+                buffer_of(bytes)
+            } else {
+                Value::Str(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        }
+        4 => {
+            let mut items = Vec::new();
+            if arg == u64::MAX {
+                loop {
+                    if *pos < data.len() && data[*pos] == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    items.push(cbor_decode(data, pos));
+                }
+            } else {
+                for _ in 0..arg { items.push(cbor_decode(data, pos)); }
+            }
+            Value::array(items)
+        }
+        5 => {
+            let obj = Value::object(vec![]);
+            if arg == u64::MAX {
+                loop {
+                    if *pos < data.len() && data[*pos] == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    let k = cbor_decode(data, pos);
+                    let v = cbor_decode(data, pos);
+                    obj.set(&hstr(&k), v);
+                }
+            } else {
+                for _ in 0..arg {
+                    let k = cbor_decode(data, pos);
+                    let v = cbor_decode(data, pos);
+                    obj.set(&hstr(&k), v);
+                }
+            }
+            obj
+        }
+        6 => cbor_decode(data, pos), // tag: value follows
+        _ => match info {
+            20 => Value::Bool(false),
+            21 => Value::Bool(true),
+            22 => Value::Null,
+            _ => Value::Undefined,
+        },
+    }
+}
+fn f16_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as f64;
+    if exp == 0 {
+        sign * (frac / 1024.0) * 2f64.powi(-14)
+    } else if exp == 31 {
+        if frac == 0.0 { sign * f64::INFINITY } else { f64::NAN }
+    } else {
+        sign * (1.0 + frac / 1024.0) * 2f64.powi(exp - 15)
+    }
+}
+fn cbor_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "encode" => {
+            let mut out = Vec::new();
+            cbor_encode(&harg(args, 0), &mut out);
+            buffer_of(out)
+        }
+        "decode" => {
+            let data = bytes_of(&harg(args, 0));
+            let mut pos = 0;
+            cbor_decode(&data, &mut pos)
+        }
+        "Encoder" | "Decoder" | "default" | "*" => {
+            let obj = Value::object(vec![]);
+            obj.set("encode", Value::func(|a: &[Value]| {
+                let mut out = Vec::new();
+                cbor_encode(&harg(a, 0), &mut out);
+                buffer_of(out)
+            }));
+            obj.set("decode", Value::func(|a: &[Value]| {
+                let data = bytes_of(&harg(a, 0));
+                let mut pos = 0;
+                cbor_decode(&data, &mut pos)
+            }));
+            obj.set("decodeMultiple", Value::func(|a: &[Value]| {
+                let data = bytes_of(&harg(a, 0));
+                let mut pos = 0;
+                let mut items = Vec::new();
+                while pos < data.len() {
+                    items.push(cbor_decode(&data, &mut pos));
+                }
+                Value::array(items)
+            }));
+            obj
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// @use-gesture/react: bind props wiring pointer handlers.
+fn gesture_call(rest: &str, args: &[Value]) -> Value {
+    let handlers = harg(args, 0);
+    let make_bind = move |handlers: Value| -> Value {
+        Value::func(move |_a: &[Value]| {
+            let props = Value::object(vec![]);
+            for (prop, key) in [
+                ("onPointerDown", "onDragStart"),
+                ("onPointerMove", "onDrag"),
+                ("onPointerUp", "onDragEnd"),
+                ("onWheel", "onWheel"),
+                ("onMouseMove", "onMove"),
+                ("onMouseEnter", "onHover"),
+            ] {
+                let h = handlers.get(key);
+                if h.is_callable() {
+                    props.set(prop, Value::func(move |a: &[Value]| {
+                        let event = harg(a, 0);
+                        let state = Value::object(vec![
+                            ("event".into(), event),
+                            ("movement".into(), Value::array(vec![
+                                Value::Num(0.0), Value::Num(0.0)])),
+                            ("offset".into(), Value::array(vec![
+                                Value::Num(0.0), Value::Num(0.0)])),
+                            ("velocity".into(), Value::array(vec![
+                                Value::Num(0.0), Value::Num(0.0)])),
+                            ("down".into(), Value::Bool(true)),
+                            ("first".into(), Value::Bool(false)),
+                            ("last".into(), Value::Bool(false)),
+                            ("active".into(), Value::Bool(true)),
+                        ]);
+                        h.call(&[state])
+                    }));
+                }
+            }
+            props.set("style", Value::object(vec![
+                ("touchAction".into(), Value::str("none")),
+            ]));
+            props
+        })
+    };
+    match rest {
+        "useGesture" | "useDrag" | "useMove" | "useHover"
+        | "useScroll" | "useWheel" | "usePinch" => make_bind(handlers),
+        "createUseGesture" => Value::func(move |a: &[Value]| {
+            gesture_call("useGesture", a)
+        }),
+        _ => Value::Undefined,
+    }
+}
+
+// fast-check arbitraries + property runner (seeded xorshift).
+fn fc_rng(seed: &mut u64) -> u64 {
+    let mut x = if *seed == 0 { 0x9e3779b97f4a7c15 } else { *seed };
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    *seed = x;
+    x
+}
+fn fc_generate(arb: &Value, seed: &mut u64) -> Value {
+    let kind = hstr(&arb.get("__arb"));
+    match kind.as_str() {
+        "integer" | "nat" => {
+            let min = arb.get("min").to_num();
+            let max = arb.get("max").to_num();
+            let (min, max) = if max > min {
+                (min, max)
+            } else if kind == "nat" { (0.0, 100.0) }
+            else { (-100.0, 100.0) };
+            let span = (max - min + 1.0) as u64;
+            Value::Num(min + (fc_rng(seed) % span.max(1)) as f64)
+        }
+        "float" | "double" => {
+            Value::Num((fc_rng(seed) % 100000) as f64 / 1000.0 - 50.0)
+        }
+        "boolean" => Value::Bool(fc_rng(seed) % 2 == 0),
+        "string" => {
+            let len = (fc_rng(seed) % 16) as usize;
+            let s: String = (0..len).map(|_| {
+                (b'a' + (fc_rng(seed) % 26) as u8) as char
+            }).collect();
+            Value::Str(s)
+        }
+        "array" => {
+            let len = (fc_rng(seed) % 8) as usize;
+            let inner = arb.get("inner");
+            Value::array((0..len)
+                .map(|_| fc_generate(&inner, seed)).collect())
+        }
+        "record" => {
+            let shape = arb.get("shape");
+            let obj = Value::object(vec![]);
+            for k in shape.keys() {
+                obj.set(&k, fc_generate(&shape.get(&k), seed));
+            }
+            obj
+        }
+        "oneof" | "option" => {
+            let choices = arb.get("choices").iter_values();
+            if choices.is_empty() || (kind == "option"
+                && fc_rng(seed) % 3 == 0) {
+                return Value::Null;
+            }
+            let idx = (fc_rng(seed) as usize) % choices.len();
+            fc_generate(&choices[idx], seed)
+        }
+        "constant" => arb.get("value"),
+        "tuple" => {
+            let parts = arb.get("choices").iter_values();
+            Value::array(parts.iter()
+                .map(|p| fc_generate(p, seed)).collect())
+        }
+        _ => Value::Undefined,
+    }
+}
+fn fc_arb(kind: &str, args: &[Value]) -> Value {
+    let opts = harg(args, 0);
+    let obj = Value::object(vec![
+        ("__arb".into(), Value::str(kind)),
+    ]);
+    match kind {
+        "integer" | "nat" => {
+            obj.set("min", opts.get("min"));
+            obj.set("max", if matches!(opts, Value::Num(_)) {
+                opts.clone()
+            } else { opts.get("max") });
+        }
+        "array" => { obj.set("inner", harg(args, 0)); }
+        "record" => { obj.set("shape", harg(args, 0)); }
+        "oneof" | "tuple" => {
+            obj.set("choices", Value::array(args.to_vec()));
+        }
+        "option" => {
+            obj.set("choices", Value::array(vec![harg(args, 0)]));
+        }
+        "constant" => { obj.set("value", harg(args, 0)); }
+        _ => {}
+    }
+    // map/filter chain
+    let self_obj = obj.clone();
+    obj.set("map", Value::func(move |a: &[Value]| {
+        let mapped = Value::object(vec![
+            ("__arb".into(), Value::str("mapped")),
+            ("inner".into(), self_obj.clone()),
+            ("fn".into(), harg(a, 0)),
+        ]);
+        mapped
+    }));
+    obj
+}
+fn fast_check_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "integer" | "nat" | "float" | "double" | "boolean"
+        | "string" | "array" | "record" | "oneof" | "option"
+        | "constant" | "tuple" | "string16" | "ascii" | "char"
+        | "uuid" | "date" | "dictionary" | "set" | "uniqueArray" => {
+            let kind = match rest {
+                "string16" | "ascii" | "char" | "uuid" => "string",
+                "dictionary" => "record",
+                "set" | "uniqueArray" => "array",
+                other => other,
+            };
+            fc_arb(kind, args)
+        }
+        "property" => {
+            // property(...arbs, predicate)
+            let (arbs, pred) = args.split_at(args.len().saturating_sub(1));
+            Value::object(vec![
+                ("__property".into(), Value::Bool(true)),
+                ("arbs".into(), Value::array(arbs.to_vec())),
+                ("predicate".into(),
+                    pred.first().cloned().unwrap_or(Value::Undefined)),
+            ])
+        }
+        "assert" => {
+            let prop = harg(args, 0);
+            let opts = harg(args, 1);
+            let runs = {
+                let n = opts.get("numRuns").to_num();
+                if n > 0.0 { n as usize } else { 100 }
+            };
+            let mut seed = {
+                let s = opts.get("seed").to_num();
+                if s != 0.0 { s as u64 } else { 42 }
+            };
+            let arbs = prop.get("arbs").iter_values();
+            let pred = prop.get("predicate");
+            for run in 0..runs {
+                let values: Vec<Value> = arbs.iter()
+                    .map(|a| fc_generate_mapped(a, &mut seed)).collect();
+                let out = pred.call(&values);
+                if !out.truthy() {
+                    panic!("Property failed after {} tests; \
+                        counterexample: {:?}", run + 1, values);
+                }
+            }
+            Value::Undefined
+        }
+        "sample" => {
+            let arb = harg(args, 0);
+            let n = harg(args, 1).to_num();
+            let n = if n > 0.0 { n as usize } else { 10 };
+            let mut seed = 42u64;
+            Value::array((0..n)
+                .map(|_| fc_generate_mapped(&arb, &mut seed)).collect())
+        }
+        "pre" => {
+            if !harg(args, 0).truthy() {
+                panic!("fast-check precondition failed");
+            }
+            Value::Undefined
+        }
+        _ => Value::Undefined,
+    }
+}
+fn fc_generate_mapped(arb: &Value, seed: &mut u64) -> Value {
+    if hstr(&arb.get("__arb")) == "mapped" {
+        let inner = fc_generate_mapped(&arb.get("inner"), seed);
+        arb.get("fn").call(&[inner])
+    } else {
+        fc_generate(arb, seed)
+    }
+}
+
+// matter-js: AABB rigid-body physics embed.
+fn matter_body(x: f64, y: f64, w: f64, h: f64, opts: &Value) -> Value {
+    let body = Value::object(vec![
+        ("position".into(), Value::object(vec![
+            ("x".into(), Value::Num(x)), ("y".into(), Value::Num(y))])),
+        ("velocity".into(), Value::object(vec![
+            ("x".into(), Value::Num(0.0)), ("y".into(), Value::Num(0.0))])),
+        ("angle".into(), Value::Num(0.0)),
+        ("angularVelocity".into(), Value::Num(0.0)),
+        ("width".into(), Value::Num(w)),
+        ("height".into(), Value::Num(h)),
+        ("isStatic".into(), Value::Bool(opts.get("isStatic").truthy())),
+        ("isSleeping".into(), Value::Bool(false)),
+        ("friction".into(), Value::Num({
+            let f = opts.get("friction").to_num();
+            if f.is_nan() { 0.1 } else { f }
+        })),
+        ("restitution".into(), Value::Num({
+            let r = opts.get("restitution").to_num();
+            if r.is_nan() { 0.0 } else { r }
+        })),
+        ("label".into(), opts.get("label")),
+        ("bounds".into(), Value::object(vec![
+            ("min".into(), Value::object(vec![
+                ("x".into(), Value::Num(x - w/2.0)),
+                ("y".into(), Value::Num(y - h/2.0))])),
+            ("max".into(), Value::object(vec![
+                ("x".into(), Value::Num(x + w/2.0)),
+                ("y".into(), Value::Num(y + h/2.0))])),
+        ])),
+    ]);
+    body
+}
+fn matter_sync_bounds(body: &Value) {
+    let p = body.get("position");
+    let (x, y) = (p.get("x").to_num(), p.get("y").to_num());
+    let (w, h) = (body.get("width").to_num(), body.get("height").to_num());
+    body.set("bounds", Value::object(vec![
+        ("min".into(), Value::object(vec![
+            ("x".into(), Value::Num(x - w/2.0)),
+            ("y".into(), Value::Num(y - h/2.0))])),
+        ("max".into(), Value::object(vec![
+            ("x".into(), Value::Num(x + w/2.0)),
+            ("y".into(), Value::Num(y + h/2.0))])),
+    ]));
+}
+fn matter_call(rest: &str, args: &[Value]) -> Value {
+    // Namespace member calls arrive as "default.Engine.create" etc.
+    let rest = rest.strip_prefix("default.").unwrap_or(rest);
+    let rest = rest.strip_prefix("*.").unwrap_or(rest);
+    match rest {
+        "Engine.create" => {
+            let world = Value::object(vec![
+                ("bodies".into(), Value::array(vec![])),
+                ("constraints".into(), Value::array(vec![])),
+                ("gravity".into(), Value::object(vec![
+                    ("x".into(), Value::Num(0.0)),
+                    ("y".into(), Value::Num(1.0)),
+                    ("scale".into(), Value::Num(0.001)),
+                ])),
+            ]);
+            Value::object(vec![
+                ("world".into(), world),
+                ("timing".into(), Value::object(vec![
+                    ("timeScale".into(), Value::Num(1.0))])),
+                ("__events".into(), Value::object(vec![])),
+            ])
+        }
+        "Engine.update" => {
+            let engine = harg(args, 0);
+            let delta = {
+                let d = harg(args, 1).to_num();
+                if d > 0.0 { d } else { 16.666 }
+            };
+            matter_step(&engine, delta);
+            Value::Undefined
+        }
+        "Engine.clear" => Value::Undefined,
+        "Bodies.rectangle" => matter_body(
+            harg(args,0).to_num(), harg(args,1).to_num(),
+            harg(args,2).to_num(), harg(args,3).to_num(),
+            &harg(args,4)),
+        "Bodies.circle" => {
+            let r = harg(args,2).to_num();
+            matter_body(harg(args,0).to_num(), harg(args,1).to_num(),
+                r*2.0, r*2.0, &harg(args,3))
+        }
+        "Body.setPosition" => {
+            let body = harg(args, 0);
+            body.set("position", harg(args, 1));
+            matter_sync_bounds(&body);
+            Value::Undefined
+        }
+        "Body.setVelocity" => {
+            harg(args,0).set("velocity", harg(args,1));
+            Value::Undefined
+        }
+        "Body.setAngularVelocity" => {
+            harg(args,0).set("angularVelocity", harg(args,1));
+            Value::Undefined
+        }
+        "Body.setAngle" => {
+            harg(args,0).set("angle", harg(args,1));
+            Value::Undefined
+        }
+        "Body.setStatic" => {
+            harg(args,0).set("isStatic", harg(args,1));
+            Value::Undefined
+        }
+        "Body.applyForce" => {
+            let body = harg(args, 0);
+            let force = harg(args, 2);
+            let v = body.get("velocity");
+            body.set("velocity", Value::object(vec![
+                ("x".into(), Value::Num(
+                    v.get("x").to_num() + force.get("x").to_num() * 1000.0)),
+                ("y".into(), Value::Num(
+                    v.get("y").to_num() + force.get("y").to_num() * 1000.0)),
+            ]));
+            Value::Undefined
+        }
+        "Composite.add" | "World.add" => {
+            let world = harg(args, 0);
+            let items = match harg(args, 1) {
+                Value::Array(_) => harg(args,1).iter_values(),
+                single => vec![single],
+            };
+            for item in items {
+                let key = if matches!(item.get("__constraint"),
+                    Value::Bool(true)) {
+                    "constraints"
+                } else { "bodies" };
+                let mut list = world.get(key).iter_values();
+                list.push(item);
+                world.set(key, Value::array(list));
+            }
+            world
+        }
+        "Composite.remove" | "World.remove" => {
+            let world = harg(args, 0);
+            let item = harg(args, 1);
+            for key in ["bodies", "constraints"] {
+                let list: Vec<Value> = world.get(key).iter_values()
+                    .into_iter()
+                    .filter(|b| !b.strict_eq(&item)).collect();
+                world.set(key, Value::array(list));
+            }
+            world
+        }
+        "Composite.clear" | "World.clear" => {
+            let world = harg(args, 0);
+            world.set("bodies", Value::array(vec![]));
+            world.set("constraints", Value::array(vec![]));
+            world
+        }
+        "Composite.allBodies" => harg(args,0).get("bodies"),
+        "Constraint.create" => {
+            let opts = harg(args, 0);
+            let c = Value::object(vec![
+                ("__constraint".into(), Value::Bool(true)),
+                ("bodyA".into(), opts.get("bodyA")),
+                ("bodyB".into(), opts.get("bodyB")),
+                ("pointA".into(), opts.get("pointA")),
+                ("pointB".into(), opts.get("pointB")),
+                ("stiffness".into(), opts.get("stiffness")),
+                ("length".into(), opts.get("length")),
+            ]);
+            c
+        }
+        "Events.on" => {
+            let target = harg(args, 0);
+            let events = target.get("__events");
+            let name = hstr(&harg(args, 1));
+            let mut list = events.get(&name).iter_values();
+            list.push(harg(args, 2));
+            events.set(&name, Value::array(list));
+            Value::Undefined
+        }
+        "Events.off" => Value::Undefined,
+        "Query.point" => {
+            let bodies = harg(args, 0).iter_values();
+            let point = harg(args, 1);
+            let (px, py) = (point.get("x").to_num(),
+                point.get("y").to_num());
+            Value::array(bodies.into_iter().filter(|b| {
+                let p = b.get("position");
+                (px - p.get("x").to_num()).abs()
+                    <= b.get("width").to_num() / 2.0
+                && (py - p.get("y").to_num()).abs()
+                    <= b.get("height").to_num() / 2.0
+            }).collect())
+        }
+        "Sleeping.set" => {
+            harg(args,0).set("isSleeping", harg(args,1));
+            Value::Undefined
+        }
+        "Vector.create" => Value::object(vec![
+            ("x".into(), harg(args,0)), ("y".into(), harg(args,1))]),
+        "Vector.magnitude" => {
+            let v = harg(args, 0);
+            Value::Num((v.get("x").to_num().powi(2)
+                + v.get("y").to_num().powi(2)).sqrt())
+        }
+        "default" | "*" | "" => host("matter-js"),
+        _ => Value::Undefined,
+    }
+}
+fn matter_step(engine: &Value, delta_ms: f64) {
+    let world = engine.get("world");
+    let bodies = world.get("bodies").iter_values();
+    let gravity = world.get("gravity");
+    let gy = gravity.get("y").to_num();
+    let gx = gravity.get("x").to_num();
+    let dt = delta_ms / 16.666;
+    // Integrate dynamic bodies.
+    for body in &bodies {
+        if body.get("isStatic").truthy()
+            || body.get("isSleeping").truthy() { continue; }
+        let v = body.get("velocity");
+        let (mut vx, mut vy) = (v.get("x").to_num(), v.get("y").to_num());
+        vx += gx * 0.5 * dt;
+        vy += gy * 0.5 * dt;
+        // air friction
+        vx *= 0.99; vy *= 0.99;
+        let p = body.get("position");
+        let x = p.get("x").to_num() + vx * dt;
+        let y = p.get("y").to_num() + vy * dt;
+        body.set("position", Value::object(vec![
+            ("x".into(), Value::Num(x)), ("y".into(), Value::Num(y))]));
+        body.set("velocity", Value::object(vec![
+            ("x".into(), Value::Num(vx)), ("y".into(), Value::Num(vy))]));
+        let angle = body.get("angle").to_num()
+            + body.get("angularVelocity").to_num() * dt;
+        body.set("angle", Value::Num(angle));
+        matter_sync_bounds(body);
+    }
+    // Constraint springs (drag): pull body toward pointA anchor.
+    for c in world.get("constraints").iter_values() {
+        let body = c.get("bodyB");
+        if matches!(body, Value::Undefined | Value::Null) { continue; }
+        let anchor = c.get("pointA");
+        if matches!(anchor, Value::Undefined | Value::Null) { continue; }
+        let stiffness = {
+            let s = c.get("stiffness").to_num();
+            if s.is_nan() || s <= 0.0 { 0.1 } else { s }
+        };
+        let p = body.get("position");
+        let dx = anchor.get("x").to_num() - p.get("x").to_num();
+        let dy = anchor.get("y").to_num() - p.get("y").to_num();
+        let v = body.get("velocity");
+        body.set("velocity", Value::object(vec![
+            ("x".into(), Value::Num(
+                v.get("x").to_num() + dx * stiffness * 0.1)),
+            ("y".into(), Value::Num(
+                v.get("y").to_num() + dy * stiffness * 0.1)),
+        ]));
+    }
+    // AABB collision resolution + collisionStart events.
+    let mut pairs: Vec<Value> = Vec::new();
+    for i in 0..bodies.len() {
+        for j in (i+1)..bodies.len() {
+            let (a, b) = (&bodies[i], &bodies[j]);
+            if a.get("isStatic").truthy() && b.get("isStatic").truthy() {
+                continue;
+            }
+            let pa = a.get("position");
+            let pb = b.get("position");
+            let dx = pb.get("x").to_num() - pa.get("x").to_num();
+            let dy = pb.get("y").to_num() - pa.get("y").to_num();
+            let overlap_x = (a.get("width").to_num()
+                + b.get("width").to_num()) / 2.0 - dx.abs();
+            let overlap_y = (a.get("height").to_num()
+                + b.get("height").to_num()) / 2.0 - dy.abs();
+            if overlap_x <= 0.0 || overlap_y <= 0.0 { continue; }
+            pairs.push(Value::object(vec![
+                ("bodyA".into(), a.clone()),
+                ("bodyB".into(), b.clone()),
+            ]));
+            // Resolve along the smaller overlap axis.
+            let (axis_x, overlap, sign) = if overlap_x < overlap_y {
+                (true, overlap_x, if dx >= 0.0 { 1.0 } else { -1.0 })
+            } else {
+                (false, overlap_y, if dy >= 0.0 { 1.0 } else { -1.0 })
+            };
+            let a_static = a.get("isStatic").truthy();
+            let b_static = b.get("isStatic").truthy();
+            let (a_share, b_share) = match (a_static, b_static) {
+                (true, false) => (0.0, 1.0),
+                (false, true) => (1.0, 0.0),
+                _ => (0.5, 0.5),
+            };
+            for (body, share, dir) in [(a, a_share, -sign),
+                                       (b, b_share, sign)] {
+                if share == 0.0 { continue; }
+                let p = body.get("position");
+                let (mut x, mut y) = (p.get("x").to_num(),
+                    p.get("y").to_num());
+                if axis_x { x += dir * overlap * share; }
+                else { y += dir * overlap * share; }
+                body.set("position", Value::object(vec![
+                    ("x".into(), Value::Num(x)),
+                    ("y".into(), Value::Num(y))]));
+                // Kill velocity into the surface, apply friction.
+                let v = body.get("velocity");
+                let (mut vx, mut vy) = (v.get("x").to_num(),
+                    v.get("y").to_num());
+                let restitution = body.get("restitution").to_num();
+                if axis_x {
+                    if (dir < 0.0 && vx > 0.0) || (dir > 0.0 && vx < 0.0) {
+                        vx = -vx * restitution;
+                    }
+                    vy *= 1.0 - body.get("friction").to_num() * 0.1;
+                } else {
+                    if (dir < 0.0 && vy > 0.0) || (dir > 0.0 && vy < 0.0) {
+                        vy = -vy * restitution;
+                    }
+                    vx *= 1.0 - body.get("friction").to_num() * 0.1;
+                }
+                body.set("velocity", Value::object(vec![
+                    ("x".into(), Value::Num(vx)),
+                    ("y".into(), Value::Num(vy))]));
+                matter_sync_bounds(body);
+            }
+        }
+    }
+    if !pairs.is_empty() {
+        let events = engine.get("__events");
+        for cb in events.get("collisionStart").iter_values() {
+            cb.call(&[Value::object(vec![
+                ("pairs".into(), Value::array(pairs.clone())),
+            ])]);
+        }
+    }
+}
+
+// ai pure helpers (provider transport stays a named partial).
+fn ai_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "tool" | "dynamicTool" => {
+            let def = harg(args, 0);
+            Value::object(vec![
+                ("description".into(), def.get("description")),
+                ("inputSchema".into(), def.get("inputSchema")),
+                ("parameters".into(), def.get("parameters")),
+                ("execute".into(), def.get("execute")),
+            ])
+        }
+        "stepCountIs" => {
+            let n = harg(args, 0).to_num();
+            Value::func(move |a: &[Value]| {
+                let steps = harg(a, 0).get("steps").iter_values();
+                Value::Bool(steps.len() as f64 >= n)
+            })
+        }
+        "hasToolCall" => {
+            let name = hstr(&harg(args, 0));
+            Value::func(move |a: &[Value]| {
+                let steps = harg(a, 0).get("steps").iter_values();
+                Value::Bool(steps.iter().any(|s|
+                    s.get("toolCalls").iter_values().iter().any(|c|
+                        hstr(&c.get("toolName")) == name)))
+            })
+        }
+        "convertToModelMessages" => {
+            let messages = harg(args, 0).iter_values();
+            Value::array(messages.iter().map(|m| {
+                let role = hstr(&m.get("role"));
+                let parts = m.get("parts").iter_values();
+                if parts.is_empty() {
+                    return Value::object(vec![
+                        ("role".into(), Value::Str(role)),
+                        ("content".into(), m.get("content")),
+                    ]);
+                }
+                let content: Vec<Value> = parts.iter().filter_map(|p| {
+                    match hstr(&p.get("type")).as_str() {
+                        "text" => Some(Value::object(vec![
+                            ("type".into(), Value::str("text")),
+                            ("text".into(), p.get("text")),
+                        ])),
+                        "file" => Some(Value::object(vec![
+                            ("type".into(), Value::str("file")),
+                            ("data".into(), p.get("url")),
+                            ("mediaType".into(), p.get("mediaType")),
+                        ])),
+                        _ => None,
+                    }
+                }).collect();
+                Value::object(vec![
+                    ("role".into(), Value::Str(role)),
+                    ("content".into(), Value::array(content)),
+                ])
+            }).collect())
+        }
+        "jsonSchema" | "zodSchema" => harg(args, 0),
+        "smoothStream" => Value::func(|a: &[Value]| harg(a, 0)),
+        "generateText" | "streamText" | "generateObject"
+        | "streamObject" | "createUIMessageStreamResponse"
+        | "toUIMessageStream" | "DefaultChatTransport" => {
+            panic!("host binding: ai.{} live provider transport                 is not provided", rest);
+        }
+        "createUIMessageStream" => {
+            let opts = harg(args, 0);
+            let execute = opts.get("execute");
+            if execute.is_callable() {
+                let writer = Value::object(vec![
+                    ("write".into(), Value::func(|_| Value::Undefined)),
+                    ("merge".into(), Value::func(|_| Value::Undefined)),
+                ]);
+                execute.call(&[Value::object(vec![
+                    ("writer".into(), writer)])]);
+            }
+            Value::object(vec![("__stream".into(), Value::Bool(true))])
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ACP protocol constants + NDJSON framing (live transport named).
+// ---- ACP (@agentclientprotocol/sdk) + MCP (@modelcontextprotocol/server)
+// JSON-RPC 2.0 peers. ACP: client()/agent() builders with
+// onRequest/onNotification, connect(stream) over ndJsonStream framing
+// (node streams, web streams, or in-memory pairs); the connection
+// exposes .agent/.client request/notify. MCP: McpServer tool/
+// resource/prompt registry served over InMemoryTransport and the
+// streamable-HTTP createMcpHandler fetch handler.
+fn acp_method_wire(rest: &str) -> Option<&'static str> {
+    Some(match rest {
+        "agent.initialize" => "initialize",
+        "agent.authenticate" => "authenticate",
+        "agent.session.new" => "session/new",
+        "agent.session.load" => "session/load",
+        "agent.session.prompt" => "session/prompt",
+        "agent.session.cancel" => "session/cancel",
+        "agent.session.setMode" => "session/set_mode",
+        "agent.session.setModel" => "session/set_model",
+        "client.session.update" => "session/update",
+        "client.session.requestPermission" =>
+            "session/request_permission",
+        "client.fs.readTextFile" => "fs/read_text_file",
+        "client.fs.writeTextFile" => "fs/write_text_file",
+        "client.terminal.create" => "terminal/create",
+        "client.terminal.output" => "terminal/output",
+        "client.terminal.release" => "terminal/release",
+        "client.terminal.waitForExit" => "terminal/wait_for_exit",
+        "client.terminal.kill" => "terminal/kill",
+        _ => return None,
+    })
+}
+fn acp_methods_object() -> Value {
+    let leaf = |pairs: &[(&str, &str)]| -> Value {
+        Value::object(pairs.iter()
+            .map(|(k, v)| (k.to_string(), Value::str(*v))).collect())
+    };
+    Value::object(vec![
+        ("agent".into(), Value::object(vec![
+            ("initialize".into(), Value::str("initialize")),
+            ("authenticate".into(), Value::str("authenticate")),
+            ("session".into(), leaf(&[
+                ("new", "session/new"),
+                ("load", "session/load"),
+                ("prompt", "session/prompt"),
+                ("cancel", "session/cancel"),
+                ("setMode", "session/set_mode"),
+                ("setModel", "session/set_model"),
+            ])),
+        ])),
+        ("client".into(), Value::object(vec![
+            ("session".into(), leaf(&[
+                ("update", "session/update"),
+                ("requestPermission", "session/request_permission"),
+            ])),
+            ("fs".into(), leaf(&[
+                ("readTextFile", "fs/read_text_file"),
+                ("writeTextFile", "fs/write_text_file"),
+            ])),
+            ("terminal".into(), leaf(&[
+                ("create", "terminal/create"),
+                ("output", "terminal/output"),
+                ("release", "terminal/release"),
+                ("waitForExit", "terminal/wait_for_exit"),
+                ("kill", "terminal/kill"),
+            ])),
+        ])),
+    ])
+}
+struct JsonRpcPeer {
+    handlers: Vec<(String, Value, bool)>, // method, handler, is_request
+    pending: Vec<(i64, Arc<PromiseInner>)>,
+    next_id: i64,
+    send: Option<Value>, // fn(string) writes one NDJSON line
+    peer_name: String,   // "agent" | "client" for handler context
+    closed: bool,
+}
+type JsonRpcShared = Arc<Mutex<JsonRpcPeer>>;
+fn jsonrpc_peer_object(peer: &JsonRpcShared) -> Value {
+    let obj = Value::object(vec![]);
+    let p = peer.clone();
+    obj.set("request", Value::func(move |a: &[Value]| {
+        let method = hstr(&harg(a, 0));
+        let params = harg(a, 1);
+        let inner = PromiseInner::new();
+        let out = Value::Promise(inner.clone());
+        let (id, send) = {
+            let mut st = p.lock().unwrap();
+            st.next_id += 1;
+            let id = st.next_id;
+            st.pending.push((id, inner));
+            (id, st.send.clone())
+        };
+        let message = json_stringify(&Value::object(vec![
+            ("jsonrpc".into(), Value::str("2.0")),
+            ("id".into(), Value::Num(id as f64)),
+            ("method".into(), Value::str(&method)),
+            ("params".into(), params),
+        ]));
+        match send {
+            Some(send) => {
+                send.call(&[Value::Str(format!("{}\n", message))]);
+            }
+            None => {
+                let mut st = p.lock().unwrap();
+                if let Some((_, inner)) = st.pending.iter()
+                    .find(|(pid, _)| *pid == id) {
+                    let inner = inner.clone();
+                    drop(st);
+                    inner.settle(Err(Value::object(vec![
+                        ("message".into(), Value::str(
+                            "ACP connection is not connected")),
+                    ])));
+                }
+            }
+        }
+        out
+    }));
+    let p = peer.clone();
+    obj.set("notify", Value::func(move |a: &[Value]| {
+        let message = json_stringify(&Value::object(vec![
+            ("jsonrpc".into(), Value::str("2.0")),
+            ("method".into(), harg(a, 0)),
+            ("params".into(), harg(a, 1)),
+        ]));
+        let send = p.lock().unwrap().send.clone();
+        if let Some(send) = send {
+            send.call(&[Value::Str(format!("{}\n", message))]);
+        }
+        promise_of(Value::Undefined)
+    }));
+    obj
+}
+fn jsonrpc_handle_line(peer: &JsonRpcShared, line: &str) {
+    let line = line.trim();
+    if line.is_empty() { return; }
+    let message = json_parse(line);
+    let id = message.get("id");
+    let method = opt_str(&message.get("method"));
+    match method {
+        None => {
+            // response
+            let Some(id_num) = opt_num(&id) else { return };
+            let inner = {
+                let mut st = peer.lock().unwrap();
+                let pos = st.pending.iter()
+                    .position(|(pid, _)| *pid == id_num as i64);
+                pos.map(|i| st.pending.remove(i).1)
+            };
+            if let Some(inner) = inner {
+                let error = message.get("error");
+                if !is_undef(&error) && !error.is_nullish() {
+                    inner.settle(Err(Value::object(vec![
+                        ("__error".into(), Value::Bool(true)),
+                        ("code".into(), error.get("code")),
+                        ("message".into(), error.get("message")),
+                        ("data".into(), error.get("data")),
+                    ])));
+                } else {
+                    inner.settle(Ok(message.get("result")));
+                }
+            }
+        }
+        Some(method) => {
+            let (handler, peer_name) = {
+                let st = peer.lock().unwrap();
+                (st.handlers.iter()
+                    .find(|(m, _, _)| *m == method)
+                    .map(|(_, h, _)| h.clone()),
+                 st.peer_name.clone())
+            };
+            let is_request = !is_undef(&id) && !id.is_nullish();
+            let send = peer.lock().unwrap().send.clone();
+            let reply = |payload: Value| {
+                if let Some(send) = &send {
+                    send.call(&[Value::Str(format!("{}\n",
+                        json_stringify(&payload)))]);
+                }
+            };
+            match handler {
+                Some(handler) => {
+                    let context = Value::object(vec![
+                        ("params".into(), message.get("params")),
+                        (peer_name.clone().into(),
+                            jsonrpc_peer_object(peer)),
+                    ]);
+                    // also expose both names for handler convenience
+                    context.set("client", jsonrpc_peer_object(peer));
+                    context.set("agent", jsonrpc_peer_object(peer));
+                    let result = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            handler.call(&[context])
+                        }));
+                    if is_request {
+                        match result {
+                            Ok(value) => {
+                                // adopt promise results
+                                let id_value = id.clone();
+                                let send2 = send.clone();
+                                let settle = move |outcome: Value,
+                                                   is_error: bool| {
+                                    let payload = if is_error {
+                                        Value::object(vec![
+                                            ("jsonrpc".into(),
+                                                Value::str("2.0")),
+                                            ("id".into(), id_value),
+                                            ("error".into(),
+                                                Value::object(vec![
+                                                    ("code".into(),
+                                                        Value::Num(-32603.0)),
+                                                    ("message".into(),
+                                                        Value::str(
+                                                            &outcome
+                                                            .get("message")
+                                                            .to_string_js())),
+                                                ])),
+                                        ])
+                                    } else {
+                                        Value::object(vec![
+                                            ("jsonrpc".into(),
+                                                Value::str("2.0")),
+                                            ("id".into(), id_value),
+                                            ("result".into(), outcome),
+                                        ])
+                                    };
+                                    if let Some(send) = &send2 {
+                                        send.call(&[Value::Str(
+                                            format!("{}\n",
+                                                json_stringify(
+                                                    &payload)))]);
+                                    }
+                                };
+                                match adopt_thenable(value) {
+                                    Value::Promise(inner) => {
+                                        std::thread::spawn(move || {
+                                            match inner.wait() {
+                                                Ok(v) => settle(v, false),
+                                                Err(e) => settle(e, true),
+                                            }
+                                        });
+                                    }
+                                    other => settle(other, false),
+                                }
+                            }
+                            Err(_) => {
+                                let thrown = take_thrown()
+                                    .unwrap_or(Value::Undefined);
+                                reply(Value::object(vec![
+                                    ("jsonrpc".into(), Value::str("2.0")),
+                                    ("id".into(), id.clone()),
+                                    ("error".into(), Value::object(vec![
+                                        ("code".into(),
+                                            Value::Num(-32603.0)),
+                                        ("message".into(), Value::str(
+                                            &thrown.get("message")
+                                                .to_string_js())),
+                                    ])),
+                                ]));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if is_request {
+                        reply(Value::object(vec![
+                            ("jsonrpc".into(), Value::str("2.0")),
+                            ("id".into(), id.clone()),
+                            ("error".into(), Value::object(vec![
+                                ("code".into(), Value::Num(-32601.0)),
+                                ("message".into(), Value::Str(format!(
+                                    "Method not found: {}", method))),
+                            ])),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+}
+fn acp_connect(peer: &JsonRpcShared, stream: &Value,
+    role: &str) -> Value {
+    // stream: {readable, writable} from ndJsonStream, or a transport
+    // pair end {send, onmessage}, or node streams directly.
+    let writable = stream.get("writable");
+    let readable = stream.get("readable");
+    let send_fn: Value = if stream.get("send").is_callable()
+        && is_undef(&writable) {
+        // message transport: send(object)
+        let send = stream.get("send");
+        Value::func(move |a: &[Value]| {
+            let line = hstr(&harg(a, 0));
+            send.call(&[json_parse(line.trim())]);
+            Value::Undefined
+        })
+    } else if writable.get("getWriter").is_callable() {
+        let writer = writable.get("getWriter").call(&[]);
+        Value::func(move |a: &[Value]| {
+            let bytes = buffer_of(hstr(&harg(a, 0)).into_bytes());
+            writer.get("write").call(&[bytes]);
+            Value::Undefined
+        })
+    } else if writable.get("write").is_callable() {
+        let write = writable.get("write");
+        Value::func(move |a: &[Value]| {
+            write.call(&[harg(a, 0)]);
+            Value::Undefined
+        })
+    } else {
+        Value::func(|_| Value::Undefined)
+    };
+    {
+        let mut st = peer.lock().unwrap();
+        st.send = Some(send_fn);
+        st.closed = false;
+    }
+    // inbound wiring
+    let peer_in = peer.clone();
+    let buffer = Arc::new(Mutex::new(String::new()));
+    let on_chunk = Value::func(move |a: &[Value]| {
+        let chunk = match harg(a, 0) {
+            Value::Str(s) => s,
+            other => String::from_utf8_lossy(&bytes_of(&other))
+                .into_owned(),
+        };
+        let mut buf = buffer.lock().unwrap();
+        buf.push_str(&chunk);
+        let mut lines: Vec<String> = vec![];
+        while let Some(at) = buf.find('\n') {
+            lines.push(buf[..at].to_string());
+            *buf = buf[at + 1..].to_string();
+        }
+        drop(buf);
+        for line in lines {
+            jsonrpc_handle_line(&peer_in, &line);
+        }
+        Value::Undefined
+    });
+    if readable.get("getReader").is_callable() {
+        let reader = readable.get("getReader").call(&[]);
+        let on_chunk2 = on_chunk.clone();
+        std::thread::spawn(move || loop {
+            let result = reader.get("read").call(&[]);
+            let settled = match adopt_thenable(result) {
+                Value::Promise(inner) => inner.wait()
+                    .unwrap_or(Value::Undefined),
+                other => other,
+            };
+            if settled.get("done").truthy()
+                || is_undef(&settled) {
+                break;
+            }
+            on_chunk2.call(&[settled.get("value")]);
+        });
+    } else if readable.get("on").is_callable() {
+        readable.get("on").call(&[Value::str("data"), on_chunk]);
+    } else if !is_undef(&stream.get("onmessage"))
+        || stream.get("send").is_callable() {
+        let peer_in = peer.clone();
+        stream.set("onmessage", Value::func(move |a: &[Value]| {
+            jsonrpc_handle_line(&peer_in,
+                &json_stringify(&harg(a, 0)));
+            Value::Undefined
+        }));
+        if stream.get("start").is_callable() {
+            stream.get("start").call(&[]);
+        }
+    }
+    let connection = Value::object(vec![]);
+    let peer_obj = jsonrpc_peer_object(peer);
+    // client app connects to an agent: connection.agent; agent app
+    // connects to a client: connection.client
+    connection.set(if role == "client" { "agent" } else { "client" },
+        peer_obj.clone());
+    connection.set("peer", peer_obj);
+    let p = peer.clone();
+    connection.set("close", Value::func(move |_| {
+        let mut st = p.lock().unwrap();
+        st.closed = true;
+        st.send = None;
+        let pending = std::mem::take(&mut st.pending);
+        drop(st);
+        for (_, inner) in pending {
+            inner.settle(Err(Value::object(vec![
+                ("message".into(),
+                    Value::str("ACP connection closed")),
+            ])));
+        }
+        Value::Undefined
+    }));
+    connection
+}
+fn acp_app(role: &str, _opts: &Value) -> Value {
+    let peer: JsonRpcShared = Arc::new(Mutex::new(JsonRpcPeer {
+        handlers: vec![], pending: vec![], next_id: 0, send: None,
+        peer_name: if role == "client" { "agent".into() }
+            else { "client".into() },
+        closed: false,
+    }));
+    let app = Value::object(vec![]);
+    for (method_name, is_request) in
+        [("onRequest", true), ("onNotification", false)] {
+        let (p, a) = (peer.clone(), app.clone());
+        app.set(method_name, Value::func(move |args: &[Value]| {
+            let mut st = p.lock().unwrap();
+            st.handlers.push((hstr(&harg(args, 0)), harg(args, 1),
+                is_request));
+            drop(st);
+            a.clone()
+        }));
+    }
+    let p = peer.clone();
+    let role = role.to_string();
+    app.set("connect", Value::func(move |a: &[Value]| {
+        acp_connect(&p, &harg(a, 0), &role)
+    }));
+    app
+}
+fn acp_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "methods" => acp_methods_object(),
+        "PROTOCOL_VERSION" => Value::Num(1.0),
+        "client" => acp_app("client", &harg(args, 0)),
+        "agent" => acp_app("agent", &harg(args, 0)),
+        "ndJsonStream" => {
+            // ndJsonStream(writable, readable): NDJSON framing pair
+            Value::object(vec![
+                ("writable".into(), harg(args, 0)),
+                ("readable".into(), harg(args, 1)),
+            ])
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// MCP server registry + JSON-RPC dispatch (tools/resources/prompts).
+struct McpRegistry {
+    info: Value,
+    instructions: Value,
+    tools: Vec<(String, Value, Value)>, // name, config, handler
+    resources: Vec<(String, String, Value, Value)>,
+    prompts: Vec<(String, Value, Value)>,
+}
+type McpShared = Arc<Mutex<McpRegistry>>;
+fn mcp_dispatch(registry: &McpShared, message: &Value) -> Option<Value> {
+    let method = opt_str(&message.get("method"))?;
+    let id = message.get("id");
+    let is_request = !is_undef(&id) && !id.is_nullish();
+    let params = message.get("params");
+    let result = |value: Value| -> Option<Value> {
+        if is_request {
+            Some(Value::object(vec![
+                ("jsonrpc".into(), Value::str("2.0")),
+                ("id".into(), id.clone()),
+                ("result".into(), value),
+            ]))
+        } else { None }
+    };
+    let error = |code: f64, text: &str| -> Option<Value> {
+        if is_request {
+            Some(Value::object(vec![
+                ("jsonrpc".into(), Value::str("2.0")),
+                ("id".into(), id.clone()),
+                ("error".into(), Value::object(vec![
+                    ("code".into(), Value::Num(code)),
+                    ("message".into(), Value::str(text)),
+                ])),
+            ]))
+        } else { None }
+    };
+    match method.as_str() {
+        "initialize" => {
+            let (info, instructions) = {
+                let st = registry.lock().unwrap();
+                (st.info.clone(), st.instructions.clone())
+            };
+            let mut out = Value::object(vec![
+                ("protocolVersion".into(), Value::str(
+                    &opt_str(&params.get("protocolVersion"))
+                        .unwrap_or_else(|| "2025-03-26".into()))),
+                ("capabilities".into(), Value::object(vec![
+                    ("tools".into(), Value::object(vec![
+                        ("listChanged".into(), Value::Bool(false)),
+                    ])),
+                    ("resources".into(), Value::object(vec![
+                        ("listChanged".into(), Value::Bool(false)),
+                    ])),
+                    ("prompts".into(), Value::object(vec![
+                        ("listChanged".into(), Value::Bool(false)),
+                    ])),
+                ])),
+                ("serverInfo".into(), info),
+            ]);
+            if !is_undef(&instructions) && !instructions.is_nullish() {
+                out.set("instructions", instructions);
+            }
+            result(out)
+        }
+        "notifications/initialized" | "notifications/cancelled" => None,
+        "ping" => result(Value::object(vec![])),
+        "tools/list" => {
+            let st = registry.lock().unwrap();
+            result(Value::object(vec![
+                ("tools".into(), Value::array(st.tools.iter()
+                    .map(|(name, config, _)| {
+                        let tool = Value::object(vec![
+                            ("name".into(), Value::str(name)),
+                            ("inputSchema".into(),
+                                mcp_input_schema(
+                                    &config.get("inputSchema"))),
+                        ]);
+                        for key in ["title", "description",
+                            "annotations", "outputSchema"] {
+                            let v = config.get(key);
+                            if !is_undef(&v) {
+                                tool.set(key, v);
+                            }
+                        }
+                        tool
+                    }).collect())),
+            ]))
+        }
+        "tools/call" => {
+            let name = hstr(&params.get("name"));
+            let handler = {
+                let st = registry.lock().unwrap();
+                st.tools.iter().find(|(n, _, _)| *n == name)
+                    .map(|(_, _, h)| h.clone())
+            };
+            match handler {
+                Some(handler) => {
+                    let args = params.get("arguments");
+                    let extra = Value::object(vec![
+                        ("signal".into(), Value::object(vec![])),
+                        ("requestId".into(), id.clone()),
+                    ]);
+                    match std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            handler.call(&[args, extra])
+                        })) {
+                        Ok(value) => {
+                            let settled = match adopt_thenable(value) {
+                                Value::Promise(inner) => {
+                                    inner.wait().unwrap_or_else(|e| {
+                                        Value::object(vec![
+                                            ("isError".into(),
+                                                Value::Bool(true)),
+                                            ("content".into(),
+                                                Value::array(vec![
+                                                    Value::object(vec![
+                                                        ("type".into(),
+                                                            Value::str("text")),
+                                                        ("text".into(),
+                                                            Value::str(&e
+                                                                .get("message")
+                                                                .to_string_js())),
+                                                    ]),
+                                                ])),
+                                        ])
+                                    })
+                                }
+                                other => other,
+                            };
+                            result(settled)
+                        }
+                        Err(_) => {
+                            let thrown = take_thrown()
+                                .unwrap_or(Value::Undefined);
+                            result(Value::object(vec![
+                                ("isError".into(), Value::Bool(true)),
+                                ("content".into(), Value::array(vec![
+                                    Value::object(vec![
+                                        ("type".into(),
+                                            Value::str("text")),
+                                        ("text".into(), Value::str(
+                                            &thrown.get("message")
+                                                .to_string_js())),
+                                    ]),
+                                ])),
+                            ]))
+                        }
+                    }
+                }
+                None => error(-32602.0,
+                    &format!("Tool {} not found", name)),
+            }
+        }
+        "resources/list" => {
+            let st = registry.lock().unwrap();
+            result(Value::object(vec![
+                ("resources".into(), Value::array(st.resources.iter()
+                    .map(|(name, uri, config, _)| {
+                        let resource = Value::object(vec![
+                            ("name".into(), Value::str(name)),
+                            ("uri".into(), Value::str(uri)),
+                        ]);
+                        for key in ["title", "description", "mimeType"] {
+                            let v = config.get(key);
+                            if !is_undef(&v) {
+                                resource.set(key, v);
+                            }
+                        }
+                        resource
+                    }).collect())),
+            ]))
+        }
+        "resources/read" => {
+            let uri = hstr(&params.get("uri"));
+            let handler = {
+                let st = registry.lock().unwrap();
+                st.resources.iter().find(|(_, u, _, _)| *u == uri)
+                    .map(|(_, _, _, h)| h.clone())
+            };
+            match handler {
+                Some(handler) => {
+                    let value = handler.call(&[
+                        Value::object(vec![
+                            ("href".into(), Value::str(&uri)),
+                        ]),
+                        Value::object(vec![]),
+                    ]);
+                    let settled = match adopt_thenable(value) {
+                        Value::Promise(inner) => inner.wait()
+                            .unwrap_or(Value::Undefined),
+                        other => other,
+                    };
+                    result(settled)
+                }
+                None => error(-32602.0,
+                    &format!("Resource {} not found", uri)),
+            }
+        }
+        "prompts/list" => {
+            let st = registry.lock().unwrap();
+            result(Value::object(vec![
+                ("prompts".into(), Value::array(st.prompts.iter()
+                    .map(|(name, config, _)| {
+                        let prompt = Value::object(vec![
+                            ("name".into(), Value::str(name)),
+                        ]);
+                        for key in ["title", "description"] {
+                            let v = config.get(key);
+                            if !is_undef(&v) {
+                                prompt.set(key, v);
+                            }
+                        }
+                        let args_schema = config.get("argsSchema");
+                        if !is_undef(&args_schema) {
+                            prompt.set("arguments", Value::array(
+                                obj_pairs(&args_schema).iter()
+                                    .map(|(arg_name, _)| {
+                                        Value::object(vec![
+                                            ("name".into(),
+                                                Value::str(arg_name)),
+                                            ("required".into(),
+                                                Value::Bool(true)),
+                                        ])
+                                    }).collect()));
+                        }
+                        prompt
+                    }).collect())),
+            ]))
+        }
+        "prompts/get" => {
+            let name = hstr(&params.get("name"));
+            let handler = {
+                let st = registry.lock().unwrap();
+                st.prompts.iter().find(|(n, _, _)| *n == name)
+                    .map(|(_, _, h)| h.clone())
+            };
+            match handler {
+                Some(handler) => {
+                    let value = handler.call(&[
+                        params.get("arguments"),
+                        Value::object(vec![]),
+                    ]);
+                    let settled = match adopt_thenable(value) {
+                        Value::Promise(inner) => inner.wait()
+                            .unwrap_or(Value::Undefined),
+                        other => other,
+                    };
+                    result(settled)
+                }
+                None => error(-32602.0,
+                    &format!("Prompt {} not found", name)),
+            }
+        }
+        _ => error(-32601.0, &format!("Method not found: {}", method)),
+    }
+}
+fn mcp_input_schema(schema: &Value) -> Value {
+    // zod schema value -> JSON schema via its recorded spec when
+    // available; plain objects pass through.
+    if is_undef(schema) || schema.is_nullish() {
+        return Value::object(vec![
+            ("type".into(), Value::str("object")),
+            ("properties".into(), Value::object(vec![])),
+        ]);
+    }
+    if let Value::Object(_) = schema {
+        let spec = schema.get("__zod");
+        if !is_undef(&spec) {
+            return zod_json_schema(&spec);
+        }
+        // record of zod schemas (registerTool inputSchema shape)
+        let pairs = obj_pairs(schema);
+        if pairs.iter().any(|(_, v)| !is_undef(&v.get("__zod"))) {
+            let properties = Value::object(vec![]);
+            let mut required: Vec<Value> = vec![];
+            for (key, value) in &pairs {
+                properties.set(key,
+                    zod_json_schema(&value.get("__zod")));
+                required.push(Value::str(key));
+            }
+            return Value::object(vec![
+                ("type".into(), Value::str("object")),
+                ("properties".into(), properties),
+                ("required".into(), Value::array(required)),
+            ]);
+        }
+    }
+    schema.clone()
+}
+fn zod_json_schema(spec: &Value) -> Value {
+    let kind = hstr(&spec.get("kind"));
+    let inner = spec.get("inner");
+    match kind.as_str() {
+        "string" => Value::object(vec![
+            ("type".into(), Value::str("string"))]),
+        "number" => Value::object(vec![
+            ("type".into(), Value::str("number"))]),
+        "boolean" => Value::object(vec![
+            ("type".into(), Value::str("boolean"))]),
+        "array" => Value::object(vec![
+            ("type".into(), Value::str("array")),
+            ("items".into(), zod_json_schema(&inner)),
+        ]),
+        "object" => {
+            let properties = Value::object(vec![]);
+            let mut required = vec![];
+            for (key, value) in obj_pairs(&spec.get("shape")) {
+                properties.set(&key, zod_json_schema(&value));
+                required.push(Value::str(&key));
+            }
+            Value::object(vec![
+                ("type".into(), Value::str("object")),
+                ("properties".into(), properties),
+                ("required".into(), Value::array(required)),
+            ])
+        }
+        "optional" | "nullable" | "default" => zod_json_schema(&inner),
+        "enum" => Value::object(vec![
+            ("type".into(), Value::str("string")),
+            ("enum".into(), spec.get("values")),
+        ]),
+        "literal" => Value::object(vec![
+            ("const".into(), spec.get("value")),
+        ]),
+        "record" => Value::object(vec![
+            ("type".into(), Value::str("object")),
+        ]),
+        _ => Value::object(vec![]),
+    }
+}
+fn mcp_server_object(registry: McpShared) -> Value {
+    let obj = Value::object(vec![]);
+    let r = registry.clone();
+    obj.set("registerTool", Value::func(move |a: &[Value]| {
+        let mut st = r.lock().unwrap();
+        st.tools.retain(|(n, _, _)| *n != hstr(&harg(a, 0)));
+        st.tools.push((hstr(&harg(a, 0)), harg(a, 1), harg(a, 2)));
+        Value::object(vec![
+            ("enable".into(), Value::func(|_| Value::Undefined)),
+            ("disable".into(), Value::func(|_| Value::Undefined)),
+            ("remove".into(), Value::func(|_| Value::Undefined)),
+            ("update".into(), Value::func(|_| Value::Undefined)),
+        ])
+    }));
+    let r = registry.clone();
+    obj.set("tool", Value::func(move |a: &[Value]| {
+        let handler = a.iter().rev().find(|x| x.is_callable())
+            .cloned().unwrap_or(Value::Undefined);
+        let config = if a.len() >= 4 {
+            Value::object(vec![
+                ("description".into(), harg(a, 1)),
+                ("inputSchema".into(), harg(a, 2)),
+            ])
+        } else {
+            Value::object(vec![
+                ("description".into(), harg(a, 1)),
+            ])
+        };
+        let mut st = r.lock().unwrap();
+        st.tools.push((hstr(&harg(a, 0)), config, handler));
+        Value::Undefined
+    }));
+    let r = registry.clone();
+    obj.set("registerResource", Value::func(move |a: &[Value]| {
+        // (name, uri, config, handler) or (name, template, config, h)
+        let uri = match harg(a, 1) {
+            Value::Str(s) => s,
+            other => hstr(&other.get("uriTemplate")),
+        };
+        let mut st = r.lock().unwrap();
+        st.resources.push((hstr(&harg(a, 0)), uri,
+            harg(a, 2), harg(a, 3)));
+        Value::object(vec![
+            ("enable".into(), Value::func(|_| Value::Undefined)),
+            ("disable".into(), Value::func(|_| Value::Undefined)),
+            ("remove".into(), Value::func(|_| Value::Undefined)),
+        ])
+    }));
+    let r = registry.clone();
+    obj.set("resource", Value::func(move |a: &[Value]| {
+        let handler = a.iter().rev().find(|x| x.is_callable())
+            .cloned().unwrap_or(Value::Undefined);
+        let mut st = r.lock().unwrap();
+        st.resources.push((hstr(&harg(a, 0)), hstr(&harg(a, 1)),
+            Value::object(vec![]), handler));
+        Value::Undefined
+    }));
+    let r = registry.clone();
+    obj.set("registerPrompt", Value::func(move |a: &[Value]| {
+        let mut st = r.lock().unwrap();
+        st.prompts.push((hstr(&harg(a, 0)), harg(a, 1), harg(a, 2)));
+        Value::object(vec![
+            ("enable".into(), Value::func(|_| Value::Undefined)),
+            ("disable".into(), Value::func(|_| Value::Undefined)),
+            ("remove".into(), Value::func(|_| Value::Undefined)),
+        ])
+    }));
+    let r = registry.clone();
+    obj.set("prompt", Value::func(move |a: &[Value]| {
+        let handler = a.iter().rev().find(|x| x.is_callable())
+            .cloned().unwrap_or(Value::Undefined);
+        let mut st = r.lock().unwrap();
+        st.prompts.push((hstr(&harg(a, 0)),
+            Value::object(vec![
+                ("description".into(), harg(a, 1)),
+            ]), handler));
+        Value::Undefined
+    }));
+    let r = registry.clone();
+    obj.set("connect", Value::func(move |a: &[Value]| {
+        let transport = harg(a, 0);
+        let registry = r.clone();
+        transport.set("onmessage", Value::func(move |args: &[Value]| {
+            if let Some(response) =
+                mcp_dispatch(&registry, &harg(args, 0)) {
+                // reply through the transport captured below
+                let send = MCP_REPLY.with(|slot| {
+                    slot.borrow().clone()
+                });
+                if let Some(send) = send {
+                    send.call(&[response]);
+                }
+            }
+            Value::Undefined
+        }));
+        MCP_REPLY.with(|slot| {
+            *slot.borrow_mut() = Some(transport.get("send"));
+        });
+        if transport.get("start").is_callable() {
+            transport.get("start").call(&[]);
+        }
+        promise_of(Value::Undefined)
+    }));
+    obj.set("close", Value::func(|_| promise_of(Value::Undefined)));
+    obj.set("sendLoggingMessage",
+        Value::func(|_| promise_of(Value::Undefined)));
+    obj
+}
+thread_local! {
+    static MCP_REPLY: std::cell::RefCell<Option<Value>> =
+        const { std::cell::RefCell::new(None) };
+}
+fn mcp_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "McpServer" => {
+            let info = harg(args, 0);
+            let options = harg(args, 1);
+            let registry: McpShared = Arc::new(Mutex::new(McpRegistry {
+                info,
+                instructions: options.get("instructions"),
+                tools: vec![], resources: vec![], prompts: vec![],
+            }));
+            let obj = mcp_server_object(registry.clone());
+            obj.set("__registry", Value::Num(
+                Arc::as_ptr(&registry) as usize as f64));
+            MCP_REGISTRIES.with(|registries| {
+                registries.borrow_mut().insert(
+                    Arc::as_ptr(&registry) as usize, registry);
+            });
+            obj
+        }
+        "createMcpHandler" => {
+            // createMcpHandler(serverOrFactory, options) -> {fetch, close}
+            // Streamable HTTP: POST JSON-RPC in, JSON (or SSE) out.
+            let factory = harg(args, 0);
+            let handler = Value::object(vec![]);
+            handler.set("fetch", Value::func(move |a: &[Value]| {
+                let request = harg(a, 0);
+                let server = if factory.is_callable() {
+                    match adopt_thenable(factory.call(&[])) {
+                        Value::Promise(inner) => inner.wait()
+                            .unwrap_or(Value::Undefined),
+                        other => other,
+                    }
+                } else {
+                    factory.clone()
+                };
+                let registry = MCP_REGISTRIES.with(|registries| {
+                    registries.borrow().get(
+                        &(server.get("__registry").to_num() as usize))
+                        .cloned()
+                });
+                let Some(registry) = registry else {
+                    return promise_of(http_response(500,
+                        "{\"error\":\"no mcp server\"}",
+                        "application/json"));
+                };
+                // request body: text() / json() / __body
+                let body = if request.get("text").is_callable() {
+                    match adopt_thenable(
+                        request.get("text").call(&[])) {
+                        Value::Promise(inner) => inner.wait()
+                            .map(|v| hstr(&v)).unwrap_or_default(),
+                        other => hstr(&other),
+                    }
+                } else {
+                    hstr(&request.get("__body"))
+                };
+                let message = json_parse(&body);
+                // batch or single
+                let responses: Vec<Value> = match &message {
+                    Value::Array(items) => items.lock().unwrap()
+                        .iter()
+                        .filter_map(|m| mcp_dispatch(&registry, m))
+                        .collect(),
+                    _ => mcp_dispatch(&registry, &message)
+                        .into_iter().collect(),
+                };
+                if responses.is_empty() {
+                    return promise_of(http_response(202, "",
+                        "application/json"));
+                }
+                let payload = if matches!(message, Value::Array(_)) {
+                    json_stringify(&Value::array(responses))
+                } else {
+                    json_stringify(&responses[0])
+                };
+                promise_of(http_response(200, &payload,
+                    "application/json"))
+            }));
+            handler.set("close",
+                Value::func(|_| promise_of(Value::Undefined)));
+            handler
+        }
+        "InMemoryTransport" => mcp_transport_pair(),
+        "InMemoryTransport.createLinkedPair" => mcp_transport_pair(),
+        _ => Value::Undefined,
+    }
+}
+thread_local! {
+    static MCP_REGISTRIES: std::cell::RefCell<
+        std::collections::HashMap<usize, McpShared>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+fn http_response(status: u32, body: &str, content_type: &str) -> Value {
+    let body_text = body.to_string();
+    let response = Value::object(vec![
+        ("status".into(), Value::Num(status as f64)),
+        ("ok".into(), Value::Bool((200..300).contains(&status))),
+        ("__body".into(), Value::str(body)),
+    ]);
+    let headers = Value::object(vec![]);
+    let content_type = content_type.to_string();
+    headers.set("get", Value::func(move |a: &[Value]| {
+        if hstr(&harg(a, 0)).to_lowercase() == "content-type" {
+            Value::str(&content_type)
+        } else {
+            Value::Null
+        }
+    }));
+    response.set("headers", headers);
+    let body_clone = body_text.clone();
+    response.set("text", Value::func(move |_| {
+        promise_of(Value::str(&body_clone))
+    }));
+    response.set("json", Value::func(move |_| {
+        promise_of(json_parse(&body_text))
+    }));
+    response
+}
+fn mcp_transport_pair() -> Value {
+    let a = Value::object(vec![]);
+    let b = Value::object(vec![]);
+    let (a2, b2) = (a.clone(), b.clone());
+    a.set("send", Value::func(move |args: &[Value]| {
+        let cb = b2.get("onmessage");
+        if cb.is_callable() { cb.call(&[harg(args, 0)]); }
+        promise_of(Value::Undefined)
+    }));
+    b.set("send", Value::func(move |args: &[Value]| {
+        let cb = a2.get("onmessage");
+        if cb.is_callable() { cb.call(&[harg(args, 0)]); }
+        promise_of(Value::Undefined)
+    }));
+    for end in [&a, &b] {
+        end.set("start", Value::func(|_| promise_of(Value::Undefined)));
+        end.set("close", Value::func(|_| promise_of(Value::Undefined)));
+    }
+    Value::array(vec![a, b])
+}
+
+// @trpc/server fetch adapter: dispatch to router procedure values.
+fn trpc_fetch_call(rest: &str, args: &[Value]) -> Value {
+    if rest != "fetchRequestHandler" { return Value::Undefined; }
+    let opts = harg(args, 0);
+    let endpoint = hstr(&opts.get("endpoint"));
+    let req = opts.get("req");
+    let router = opts.get("router");
+    let create_context = opts.get("createContext");
+    let on_error = opts.get("onError");
+    promise_of(trpc_fetch_dispatch(&endpoint, &req, &router,
+        &create_context, &on_error))
+}
+fn trpc_fetch_dispatch(endpoint: &str, req: &Value, router: &Value,
+                       create_context: &Value, on_error: &Value)
+    -> Value {
+    let url = hstr(&req.get("url"));
+    let path = url.split('?').next().unwrap_or("")
+        .trim_start_matches("http://").trim_start_matches("https://");
+    let path = match path.find('/') {
+        Some(i) => &path[i..],
+        None => path,
+    };
+    let proc_path = path.strip_prefix(endpoint)
+        .unwrap_or(path).trim_start_matches('/');
+    let method = hstr(&req.get("method"));
+    let is_mutation = method.eq_ignore_ascii_case("POST");
+    // Resolve the procedure in the router value tree.
+    let mut node = router.clone();
+    for part in proc_path.split('.') {
+        if part.is_empty() { continue; }
+        node = node.get(part);
+    }
+    let ctx = if create_context.is_callable() {
+        create_context.call(&[Value::object(vec![
+            ("req".into(), req.clone())])])
+    } else { Value::object(vec![]) };
+    let input = {
+        let text = req.get("text");
+        if text.is_callable() {
+            let body = text.call(&[]);
+            // Body may be a promise of text; unwrap settled value.
+            let body = await_value(body);
+            let parsed = json_parse(&hstr(&body));
+            let inner = parsed.get("json");
+            if matches!(inner, Value::Undefined) { parsed } else { inner }
+        } else { Value::Undefined }
+    };
+    let handler = if node.is_callable() {
+        node.clone()
+    } else if is_mutation {
+        node.get("mutation")
+    } else {
+        node.get("query")
+    };
+    let result = if handler.is_callable() {
+        handler.call(&[Value::object(vec![
+            ("ctx".into(), ctx),
+            ("input".into(), input),
+            ("path".into(), Value::str(proc_path)),
+            ("type".into(), Value::str(
+                if is_mutation { "mutation" } else { "query" })),
+        ])])
+    } else {
+        if on_error.is_callable() {
+            on_error.call(&[Value::object(vec![
+                ("error".into(), Value::object(vec![
+                    ("code".into(), Value::str("NOT_FOUND")),
+                    ("message".into(), Value::Str(format!(
+                        "No procedure found on path \"{}\"", proc_path))),
+                ])),
+                ("path".into(), Value::str(proc_path)),
+                ("type".into(), Value::str(
+                    if is_mutation { "mutation" } else { "query" })),
+            ])]);
+        }
+        Value::object(vec![
+            ("error".into(), Value::object(vec![
+                ("code".into(), Value::Num(-32004.0)),
+                ("message".into(), Value::Str(format!(
+                    "No procedure found on path \"{}\"", proc_path))),
+            ])),
+        ])
+    };
+    let body = json_stringify(&Value::object(vec![
+        ("result".into(), Value::object(vec![
+            ("data".into(), result)])),
+    ]));
+    let response = Value::object(vec![
+        ("status".into(), Value::Num(200.0)),
+        ("ok".into(), Value::Bool(true)),
+        ("headers".into(), Value::object(vec![
+            ("content-type".into(), Value::str("application/json")),
+        ])),
+    ]);
+    let body2 = body.clone();
+    response.set("text", Value::func(move |_|
+        promise_of(Value::Str(body2.clone()))));
+    let body3 = body;
+    response.set("json", Value::func(move |_|
+        promise_of(json_parse(&body3))));
+    response
 }
 
 fn icon_value(icon: &str, args: &[Value]) -> Value {
@@ -7634,6 +14269,77 @@ fn path_call(rest: &str, args: &[Value]) -> Value {
     }
 }
 
+fn hash_digest(algo: &str, data: &[u8]) -> Vec<u8> {
+    match algo {
+        "sha256" => sha256(data).to_vec(),
+        "sha512" => sha512(data).to_vec(),
+        "sha384" => sha384(data).to_vec(),
+        "sha224" => sha224(data).to_vec(),
+        "sha1" => sha1(data).to_vec(),
+        "md5" => md5(data).to_vec(),
+        "blake2b512" => blake2(data, &[], 64, true),
+        other => panic!("host binding: createHash('{}') not provided",
+            other),
+    }
+}
+fn md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+    const K: [u32; 64] = [
+        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,
+        0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,
+        0x6b901122,0xfd987193,0xa679438e,0x49b40821,0xf61e2562,0xc040b340,
+        0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+        0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,
+        0x676f02d9,0x8d2a4c8a,0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,
+        0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,0x289b7ec6,0xeaa127fa,
+        0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+        0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,
+        0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,
+        0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391];
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_le_bytes());
+    for chunk in msg.chunks(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes(
+                chunk[i*4..i*4+4].try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | ((!b) & d), i),
+                1 => ((d & b) | ((!d) & c), (5*i + 1) % 16),
+                2 => (b ^ c ^ d, (3*i + 5) % 16),
+                _ => (c ^ (b | !d), (7*i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f).wrapping_add(K[i])
+                    .wrapping_add(m[g]).rotate_left(S[i]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    for (i, v) in [a0, b0, c0, d0].iter().enumerate() {
+        out[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
 fn crypto_call(rest: &str, args: &[Value]) -> Value {
     match rest {
         "randomUUID" => {
@@ -7648,6 +14354,28 @@ fn crypto_call(rest: &str, args: &[Value]) -> Value {
         }
         "randomBytes" => buffer_of(random_bytes(
             harg(args, 0).to_num().max(0.0) as usize)),
+        "randomInt" => {
+            let (min, max) = if args.len() >= 2 {
+                (harg(args,0).to_num(), harg(args,1).to_num())
+            } else { (0.0, harg(args,0).to_num()) };
+            let span = (max - min).max(1.0) as u64;
+            let r = u64::from_le_bytes(
+                random_bytes(8).try_into().unwrap());
+            Value::Num(min + (r % span) as f64)
+        }
+        "randomFillSync" | "getRandomValues" => {
+            let target = harg(args, 0);
+            let len = target.get("length").to_num();
+            let len = if len.is_nan() || len <= 0.0 {
+                bytes_of(&target).len()
+            } else { len as usize };
+            let bytes = random_bytes(len);
+            target.set("__bytes", Value::array(bytes.iter()
+                .map(|b| Value::Num(*b as f64)).collect()));
+            target.set("__buffer", Value::array(bytes.iter()
+                .map(|b| Value::Num(*b as f64)).collect()));
+            target
+        }
         "createHash" => {
             let algo = hstr(&harg(args, 0)).to_lowercase();
             hash_object(algo, None)
@@ -7666,8 +14394,280 @@ fn crypto_call(rest: &str, args: &[Value]) -> Value {
             for i in 0..a.len() { diff |= a[i] ^ b[i]; }
             Value::Bool(diff == 0)
         }
+        "createCipheriv" => cipher_object(
+            hstr(&harg(args, 0)).to_lowercase(),
+            bytes_of(&harg(args, 1)), bytes_of(&harg(args, 2)), true),
+        "createDecipheriv" => cipher_object(
+            hstr(&harg(args, 0)).to_lowercase(),
+            bytes_of(&harg(args, 1)), bytes_of(&harg(args, 2)), false),
+        "generateKeyPairSync" => {
+            let kind = hstr(&harg(args, 0));
+            let (public, private) = generate_key_pair(&kind,
+                &harg(args, 1));
+            Value::object(vec![
+                ("publicKey".into(),
+                    key_object(&kind, public.clone(), None)),
+                ("privateKey".into(),
+                    key_object(&kind, public, Some(private))),
+            ])
+        }
+        "createPublicKey" => {
+            match parse_key_input(&harg(args, 0), false) {
+                Some((kind, public, _)) =>
+                    key_object(&kind, public, None),
+                None => panic!("host binding: createPublicKey input \
+                    not provided (ed25519/x25519/ec P-256)"),
+            }
+        }
+        "createPrivateKey" => {
+            match parse_key_input(&harg(args, 0), true) {
+                Some((kind, public, private)) =>
+                    key_object(&kind, public, private),
+                None => panic!("host binding: createPrivateKey input \
+                    not provided (ed25519/x25519/ec P-256)"),
+            }
+        }
+        "createSecretKey" => {
+            let bytes = bytes_of(&harg(args, 0));
+            Value::object(vec![
+                ("type".into(), Value::str("secret")),
+                ("__key_type".into(), Value::str("secret")),
+                ("__key_public".into(), buffer_of(bytes.clone())),
+                ("__key_private".into(), buffer_of(bytes)),
+            ])
+        }
+        "sign" => {
+            // sign(algorithm, data, keyOrOptions)
+            let algo = harg(args, 0);
+            let data = bytes_of(&harg(args, 1));
+            let key_input = harg(args, 2);
+            let dsa_encoding = hstr(&key_input.get("dsaEncoding"));
+            let key_value = {
+                let k = key_input.get("key");
+                if matches!(k, Value::Undefined) {
+                    key_input.clone()
+                } else { k }
+            };
+            let (kind, _public, private) =
+                parse_key_input(&key_value, true)
+                    .expect("sign: unsupported key");
+            let private = private.expect("sign: private key required");
+            match kind.as_str() {
+                "ed25519" => buffer_of(ed25519_sign(&private, &data)),
+                "ec" => {
+                    let algo_name = hstr(&algo).to_lowercase();
+                    let hash = hash_digest(
+                        if algo_name == "undefined"
+                            || algo_name.is_empty() {
+                            "sha256"
+                        } else { &algo_name }, &data);
+                    let (r, s) = ecdsa_sign(
+                        &big_from_bytes_be(&private), &hash);
+                    if dsa_encoding == "ieee-p1363" {
+                        let mut out = big_to_bytes_be(&r);
+                        out.extend_from_slice(&big_to_bytes_be(&s));
+                        buffer_of(out)
+                    } else {
+                        // DER SEQUENCE of two INTEGERs
+                        let der_int = |v: &Big| -> Vec<u8> {
+                            let mut bytes = big_to_bytes_be(v);
+                            while bytes.len() > 1 && bytes[0] == 0
+                                && bytes[1] & 0x80 == 0 {
+                                bytes.remove(0);
+                            }
+                            if bytes[0] & 0x80 != 0 {
+                                bytes.insert(0, 0);
+                            }
+                            der_tlv(0x02, &bytes)
+                        };
+                        let mut seq = der_int(&r);
+                        seq.extend(der_int(&s));
+                        buffer_of(der_tlv(0x30, &seq))
+                    }
+                }
+                other => panic!(
+                    "host binding: sign with {} not provided", other),
+            }
+        }
+        "verify" => {
+            let algo = harg(args, 0);
+            let data = bytes_of(&harg(args, 1));
+            let key_input = harg(args, 2);
+            let signature = bytes_of(&harg(args, 3));
+            let dsa_encoding = hstr(&key_input.get("dsaEncoding"));
+            let key_value = {
+                let k = key_input.get("key");
+                if matches!(k, Value::Undefined) {
+                    key_input.clone()
+                } else { k }
+            };
+            let (kind, public, _) =
+                parse_key_input(&key_value, false)
+                    .expect("verify: unsupported key");
+            match kind.as_str() {
+                "ed25519" => Value::Bool(
+                    ed25519_verify(&public, &data, &signature)),
+                "ec" => {
+                    let algo_name = hstr(&algo).to_lowercase();
+                    let hash = hash_digest(
+                        if algo_name == "undefined"
+                            || algo_name.is_empty() {
+                            "sha256"
+                        } else { &algo_name }, &data);
+                    let (r, s) = if dsa_encoding == "ieee-p1363"
+                        || signature.len() == 64 {
+                        (big_from_bytes_be(&signature[..32]),
+                         big_from_bytes_be(&signature[32..]))
+                    } else {
+                        let mut pos = 0;
+                        let (_, seq) = der_read(&signature, &mut pos)
+                            .unwrap_or((0, vec![]));
+                        let mut p = 0;
+                        let (_, rb) = der_read(&seq, &mut p)
+                            .unwrap_or((0, vec![]));
+                        let (_, sb) = der_read(&seq, &mut p)
+                            .unwrap_or((0, vec![]));
+                        (big_from_bytes_be(&rb),
+                         big_from_bytes_be(&sb))
+                    };
+                    Value::Bool(ecdsa_verify(&public, &hash, &r, &s))
+                }
+                other => panic!(
+                    "host binding: verify with {} not provided", other),
+            }
+        }
+        "diffieHellman" => {
+            let opts = harg(args, 0);
+            let (_, _, private) = parse_key_input(
+                &opts.get("privateKey"), true)
+                .expect("diffieHellman: private key");
+            let (kind, public, _) = parse_key_input(
+                &opts.get("publicKey"), false)
+                .expect("diffieHellman: public key");
+            let private = private.expect("diffieHellman: private");
+            match kind.as_str() {
+                "x25519" => buffer_of(x25519(&private, &public)),
+                "ec" => {
+                    let q = JacPoint {
+                        x: big_from_bytes_be(&public[1..33]),
+                        y: big_from_bytes_be(&public[33..65]),
+                        z: big_from_u64(1),
+                    };
+                    let point = jac_scalar_mul(&q,
+                        &big_from_bytes_be(&private));
+                    let (x, _) = jac_affine(&point);
+                    buffer_of(big_to_bytes_be(&x))
+                }
+                other => panic!(
+                    "host binding: diffieHellman {} not provided",
+                    other),
+            }
+        }
+        "pbkdf2Sync" => {
+            let pw = bytes_of(&harg(args, 0));
+            let salt = bytes_of(&harg(args, 1));
+            let iterations = harg(args, 2).to_num().max(1.0) as usize;
+            let keylen = harg(args, 3).to_num().max(0.0) as usize;
+            let algo = hstr(&harg(args, 4)).to_lowercase();
+            buffer_of(pbkdf2(&algo, &pw, &salt, iterations, keylen))
+        }
+        "scryptSync" => {
+            let pw = bytes_of(&harg(args, 0));
+            let salt = bytes_of(&harg(args, 1));
+            let keylen = harg(args, 2).to_num().max(0.0) as usize;
+            let opts = harg(args, 3);
+            let n = opts.get("N").to_num();
+            let r = opts.get("r").to_num();
+            let p = opts.get("p").to_num();
+            buffer_of(scrypt(&pw, &salt,
+                if n > 0.0 { n as usize } else { 16384 },
+                if r > 0.0 { r as usize } else { 8 },
+                if p > 0.0 { p as usize } else { 1 },
+                keylen))
+        }
+        "hkdfSync" => {
+            let ikm = bytes_of(&harg(args, 1));
+            let salt = bytes_of(&harg(args, 2));
+            let info = bytes_of(&harg(args, 3));
+            let keylen = harg(args, 4).to_num().max(0.0) as usize;
+            buffer_of(hkdf_sha256(&ikm, &salt, &info, keylen))
+        }
+        "getHashes" => Value::array(
+            ["sha1","sha224","sha256","sha384","sha512","md5"]
+                .iter().map(|s| Value::str(*s)).collect()),
+        "getCiphers" => Value::array(
+            ["aes-128-gcm","aes-192-gcm","aes-256-gcm","aes-128-cbc",
+             "aes-192-cbc","aes-256-cbc","aes-128-ctr","aes-256-ctr",
+             "aes-128-ecb","aes-256-ecb"]
+                .iter().map(|s| Value::str(*s)).collect()),
+        "constants" => Value::object(vec![]),
         _ => Value::Undefined,
     }
+}
+fn generate_key_pair(kind: &str, opts: &Value) -> (Vec<u8>, Vec<u8>) {
+    match kind {
+        "ed25519" => {
+            let seed = random_bytes(32);
+            (ed25519_public(&seed).0, seed)
+        }
+        "x25519" => {
+            let private = random_bytes(32);
+            let mut base = vec![9u8];
+            base.resize(32, 0);
+            (x25519(&private, &base), private)
+        }
+        "ec" => {
+            let curve = hstr(&opts.get("namedCurve"));
+            if curve != "P-256" && curve != "prime256v1"
+                && curve != "undefined" && !curve.is_empty() {
+                panic!("host binding: ec curve {} not provided", curve);
+            }
+            loop {
+                let private = random_bytes(32);
+                let scalar = big_from_bytes_be(&private);
+                if !big_is_zero(&scalar)
+                    && big_cmp(&scalar, &P256_N)
+                        == std::cmp::Ordering::Less {
+                    return (p256_public(&scalar), private);
+                }
+            }
+        }
+        other => panic!(
+            "host binding: generateKeyPairSync('{}') not provided \
+             (ed25519/x25519/ec P-256)", other),
+    }
+}
+fn pbkdf2(algo: &str, pw: &[u8], salt: &[u8], iterations: usize,
+          keylen: usize) -> Vec<u8> {
+    let hmac = |key: &[u8], data: &[u8]| -> Vec<u8> {
+        let block = if algo == "sha512" { 128 } else { 64 };
+        let mut k = if key.len() > block {
+            hash_digest(algo, key)
+        } else { key.to_vec() };
+        k.resize(block, 0);
+        let mut inner: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+        inner.extend_from_slice(data);
+        let ih = hash_digest(algo, &inner);
+        let mut outer: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+        outer.extend_from_slice(&ih);
+        hash_digest(algo, &outer)
+    };
+    let mut out = Vec::new();
+    let mut block_index = 1u32;
+    while out.len() < keylen {
+        let mut data = salt.to_vec();
+        data.extend_from_slice(&block_index.to_be_bytes());
+        let mut u = hmac(pw, &data);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = hmac(pw, &u);
+            for i in 0..t.len() { t[i] ^= u[i]; }
+        }
+        out.extend_from_slice(&t);
+        block_index += 1;
+    }
+    out.truncate(keylen);
+    out
 }
 fn hash_object(algo: String, hmac_key: Option<Vec<u8>>) -> Value {
     let data = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -7679,25 +14679,23 @@ fn hash_object(algo: String, hmac_key: Option<Vec<u8>>) -> Value {
         obj2.clone()
     }));
     obj.set("digest", Value::func(move |a: &[Value]| {
-        if algo != "sha256" {
-            panic!("host binding: createHash('{}') not provided \
-                (sha256 only)", algo);
-        }
         let digest = match &hmac_key {
-            None => sha256(&data.lock().unwrap()),
+            None => hash_digest(&algo, &data.lock().unwrap()),
             Some(key) => {
-                let mut k = if key.len() > 64 {
-                    sha256(key).to_vec()
+                let block = if algo == "sha512"
+                    || algo == "sha384" { 128 } else { 64 };
+                let mut k = if key.len() > block {
+                    hash_digest(&algo, key)
                 } else { key.clone() };
-                k.resize(64, 0);
+                k.resize(block, 0);
                 let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
                 let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
                 let mut inner = ipad;
                 inner.extend(data.lock().unwrap().iter());
-                let inner_hash = sha256(&inner);
+                let inner_hash = hash_digest(&algo, &inner);
                 let mut outer = opad;
                 outer.extend(inner_hash.iter());
-                sha256(&outer)
+                hash_digest(&algo, &outer)
             }
         };
         match hstr(&harg(a, 0)).as_str() {
@@ -7706,7 +14704,7 @@ fn hash_object(algo: String, hmac_key: Option<Vec<u8>>) -> Value {
             "base64" => Value::Str(base64_encode(&digest)),
             "latin1" | "binary" => Value::Str(digest.iter()
                 .map(|b| *b as char).collect()),
-            _ => buffer_of(digest.to_vec()),
+            _ => buffer_of(digest.clone()),
         }
     }));
     obj
@@ -9660,18 +16658,172 @@ fn zlib_decompress(data: &[u8]) -> Option<Vec<u8>> {
     inflate(&data[2..])
 }
 fn deflate_stored(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![];
-    for (i, chunk) in data.chunks(65535).enumerate() {
-        let last = (i + 1) * 65535 >= data.len();
-        out.push(if last { 1 } else { 0 });
-        out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
-        out.extend_from_slice(chunk);
+    // Real DEFLATE (RFC 1951) fixed-Huffman LZ77; falls back to stored
+    // blocks when that is smaller. Name kept for existing callers
+    // (zip entries, zlib/PNG streams).
+    fn stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![];
+        for (i, chunk) in data.chunks(65535).enumerate() {
+            let last = (i + 1) * 65535 >= data.len();
+            out.push(if last { 1 } else { 0 });
+            out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            out.extend_from_slice(
+                &(!(chunk.len() as u16)).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        if data.is_empty() {
+            out = vec![1, 0, 0, 0xff, 0xff];
+        }
+        out
     }
-    if data.is_empty() {
-        out = vec![1, 0, 0, 0xff, 0xff];
+    if data.len() < 32 {
+        return stored(data);
     }
-    out
+    struct BitWriter {
+        out: Vec<u8>,
+        acc: u32,
+        bits: u32,
+    }
+    impl BitWriter {
+        fn push(&mut self, code: u32, len: u32) {
+            self.acc |= code << self.bits;
+            self.bits += len;
+            while self.bits >= 8 {
+                self.out.push((self.acc & 0xff) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        // Huffman codes are written most-significant bit first
+        fn push_huff(&mut self, code: u32, len: u32) {
+            let reversed = code.reverse_bits() >> (32 - len);
+            self.push(reversed, len);
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.out.push((self.acc & 0xff) as u8);
+            }
+            self.out
+        }
+    }
+    fn lit_code(symbol: u32) -> (u32, u32) {
+        match symbol {
+            0..=143 => (0x30 + symbol, 8),
+            144..=255 => (0x190 + (symbol - 144), 9),
+            256..=279 => (symbol - 256, 7),
+            _ => (0xc0 + (symbol - 280), 8),
+        }
+    }
+    const LENGTH_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+        8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ];
+    // hash chains over 3-byte sequences
+    const HASH_BITS: usize = 15;
+    let hash = |at: usize| -> usize {
+        let v = ((data[at] as u32) << 16)
+            | ((data[at + 1] as u32) << 8)
+            | data[at + 2] as u32;
+        ((v.wrapping_mul(0x9e3779b1)) >> (32 - HASH_BITS)) as usize
+    };
+    let mut head = vec![usize::MAX; 1 << HASH_BITS];
+    let mut prev = vec![usize::MAX; data.len()];
+    let mut writer = BitWriter { out: vec![], acc: 0, bits: 0 };
+    writer.push(1, 1); // BFINAL
+    writer.push(1, 2); // BTYPE fixed Huffman
+    let mut i = 0usize;
+    while i < data.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 3 <= data.len() {
+            let mut candidate = head[hash(i)];
+            let mut tries = 0;
+            while candidate != usize::MAX && tries < 64 {
+                let dist = i - candidate;
+                if dist > 32768 {
+                    break;
+                }
+                let mut len = 0usize;
+                while i + len < data.len() && len < 258
+                    && data[candidate + len] == data[i + len] {
+                    len += 1;
+                }
+                if len >= 3 && len > best_len {
+                    best_len = len;
+                    best_dist = dist;
+                    if len >= 258 {
+                        break;
+                    }
+                }
+                candidate = prev[candidate];
+                tries += 1;
+            }
+        }
+        if best_len >= 3 {
+            let mut code_idx = 28usize;
+            for idx in 0..29 {
+                if LENGTH_BASE[idx] <= best_len {
+                    code_idx = idx;
+                }
+            }
+            let (code, bits) = lit_code(257 + code_idx as u32);
+            writer.push_huff(code, bits);
+            if LENGTH_EXTRA[code_idx] > 0 {
+                writer.push(
+                    (best_len - LENGTH_BASE[code_idx]) as u32,
+                    LENGTH_EXTRA[code_idx]);
+            }
+            let mut dist_idx = 0usize;
+            for idx in 0..30 {
+                if DIST_BASE[idx] <= best_dist {
+                    dist_idx = idx;
+                }
+            }
+            writer.push_huff(dist_idx as u32, 5);
+            if DIST_EXTRA[dist_idx] > 0 {
+                writer.push(
+                    (best_dist - DIST_BASE[dist_idx]) as u32,
+                    DIST_EXTRA[dist_idx]);
+            }
+            for at in i..(i + best_len).min(data.len().saturating_sub(2)) {
+                let h = hash(at);
+                prev[at] = head[h];
+                head[h] = at;
+            }
+            i += best_len;
+        } else {
+            let (code, bits) = lit_code(data[i] as u32);
+            writer.push_huff(code, bits);
+            if i + 3 <= data.len() {
+                let h = hash(i);
+                prev[i] = head[h];
+                head[h] = i;
+            }
+            i += 1;
+        }
+    }
+    let (code, bits) = lit_code(256);
+    writer.push_huff(code, bits);
+    let compressed = writer.finish();
+    let fallback = stored(data);
+    if compressed.len() < fallback.len() {
+        compressed
+    } else {
+        fallback
+    }
 }
 fn zlib_compress(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
@@ -11014,7 +18166,7 @@ fn zip_write(entries: &[(String, Vec<u8>, bool)]) -> Vec<u8> {
         central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
         central.extend_from_slice(&(data.len() as u32).to_le_bytes());
         central.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        central.extend_from_slice(&[0u8; 10]);
+        central.extend_from_slice(&[0u8; 12]);
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name.as_bytes());
     }
@@ -11030,8 +18182,77 @@ fn zip_write(entries: &[(String, Vec<u8>, bool)]) -> Vec<u8> {
     out
 }
 fn zip_read(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    // Local-file-header scan (handles archives without data descriptors
-    // and our own writer; central directory not required).
+    // Central-directory parse (handles data descriptors and streaming
+    // writers); falls back to a local-header scan.
+    let u16le = |at: usize| -> Option<u16> {
+        data.get(at..at + 2)
+            .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+    };
+    let u32le = |at: usize| -> Option<u32> {
+        data.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    if data.len() >= 22 {
+        // find End Of Central Directory (scan from the end)
+        let mut eocd: Option<usize> = None;
+        let start = data.len().saturating_sub(22 + 65536);
+        for at in (start..=data.len() - 22).rev() {
+            if u32le(at) == Some(0x06054b50) {
+                eocd = Some(at);
+                break;
+            }
+        }
+        if let Some(eocd) = eocd {
+            let count = u16le(eocd + 10).unwrap_or(0) as usize;
+            let mut pos = u32le(eocd + 16).unwrap_or(0) as usize;
+            let mut entries = vec![];
+            let mut ok = true;
+            for _ in 0..count {
+                if u32le(pos) != Some(0x02014b50) {
+                    ok = false;
+                    break;
+                }
+                let method = u16le(pos + 10).unwrap_or(0);
+                let compressed_size =
+                    u32le(pos + 20).unwrap_or(0) as usize;
+                let name_len = u16le(pos + 28).unwrap_or(0) as usize;
+                let extra_len = u16le(pos + 30).unwrap_or(0) as usize;
+                let comment_len = u16le(pos + 32).unwrap_or(0) as usize;
+                let local_offset =
+                    u32le(pos + 42).unwrap_or(0) as usize;
+                let name = String::from_utf8_lossy(
+                    data.get(pos + 46..pos + 46 + name_len)?)
+                    .into_owned();
+                // local header: skip its name/extra to reach data
+                if u32le(local_offset) != Some(0x04034b50) {
+                    ok = false;
+                    break;
+                }
+                let local_name_len =
+                    u16le(local_offset + 26).unwrap_or(0) as usize;
+                let local_extra_len =
+                    u16le(local_offset + 28).unwrap_or(0) as usize;
+                let data_start = local_offset + 30
+                    + local_name_len + local_extra_len;
+                let compressed = data
+                    .get(data_start..data_start + compressed_size)?;
+                let content = match method {
+                    0 => compressed.to_vec(),
+                    8 => match inflate(compressed) {
+                        Some(c) => c,
+                        None => { ok = false; break; }
+                    },
+                    _ => { ok = false; break; }
+                };
+                entries.push((name, content));
+                pos += 46 + name_len + extra_len + comment_len;
+            }
+            if ok {
+                return Some(entries);
+            }
+        }
+    }
+    // Local-file-header scan fallback.
     let mut entries = vec![];
     let mut pos = 0usize;
     while pos + 30 <= data.len() {
@@ -15461,17 +22682,40 @@ fn base_ui_call(source: &str, rest: &str, args: &[Value]) -> Value {
             out
         }
         "useRender" => {
-            // useRender({render, props, state}) -> element value.
+            // useRender({defaultTagName, render, props, state}):
+            // render element gets props merged in (className concat,
+            // render's own props win otherwise); no render -> element
+            // of defaultTagName. Returning the render element bare
+            // dropped className/children (sidebar menu buttons).
             let opts = harg(args, 0);
             let render = opts.get("render");
             let props = opts.get("props");
+            let merged = base_ui_call(source, "mergeProps",
+                &[props.clone()]);
+            if let Value::Object(state) = opts.get("state") {
+                for (k, v) in state.lock().unwrap().iter() {
+                    if matches!(v, Value::Str(_) | Value::Bool(_)
+                        | Value::Num(_))
+                    {
+                        merged.set(&format!("data-{k}"), v.clone());
+                    }
+                }
+            }
             if render.is_callable() {
-                render.call(&[props])
-            } else if matches!(render, Value::Object(_)) {
-                render
+                render.call(&[merged])
+            } else if matches!(render, Value::Object(_))
+                && render.get("__element").truthy()
+            {
+                let own = render.get("props");
+                let final_props = base_ui_call(source, "mergeProps",
+                    &[merged, own]);
+                react_element(render.get("type"), final_props, vec![])
             } else {
-                react_element(Value::str("div"), props.clone(),
-                    vec![props.get("children")])
+                let tag = opts.get("defaultTagName");
+                let tag = if tag.is_nullish() {
+                    Value::str("div")
+                } else { tag };
+                react_element(tag, merged, vec![])
             }
         }
         _ => {
@@ -15479,24 +22723,44 @@ fn base_ui_call(source: &str, rest: &str, args: &[Value]) -> Value {
             // embed component carrying props/children/state. The JSX
             // emission maps members to real node kinds (component.ts);
             // this value form is the same surface for non-JSX use.
+            // source may carry the compound name (".../menu.Menu"
+            // when the member was reached as Menu.Root).
             let pkg = source.rsplit('/').next().unwrap_or(source)
-                .to_string();
+                .split('.').next().unwrap_or(source).to_string();
+            const MEMBERS: &[&str] = &["Root", "Trigger", "Popup",
+                "Positioner", "Portal", "Backdrop", "Content", "Item",
+                "CheckboxItem", "RadioItem", "ItemText",
+                "ItemIndicator", "Close", "Title", "Description",
+                "Label", "Value", "Input", "Icon", "Indicator",
+                "Arrow", "Separator", "Group", "GroupLabel", "List",
+                "Panel", "Tab", "Track", "Thumb", "Viewport",
+                "ScrollUpArrow", "ScrollDownArrow", "Provider",
+                "Action", "SubmenuTrigger", "Image", "Fallback",
+                "Control", "Field", "Error", "Validity", "Clear",
+                "Increment", "Decrement", "ScrubArea", "Collection",
+                "Row", "Cell", "ColumnHeader"];
+            // A member (or direct-root primitive) called as a
+            // component value renders its element; only the bare
+            // compound name yields the member-carrying object.
+            if MEMBERS.contains(&rest)
+                || rest.to_lowercase() == pkg.replace('-', "") {
+                let props = harg(args, 0);
+                return embed_element(
+                    &format!("base-ui-{}-{}", pkg, rest.to_lowercase()),
+                    props.clone(),
+                    Value::object(vec![
+                        ("open".into(), props.get("open")),
+                        ("value".into(), props.get("value")),
+                        ("checked".into(), props.get("checked")),
+                        ("disabled".into(), props.get("disabled")),
+                    ]));
+            }
             let rest_owned = rest.to_string();
             let compound = Value::object(vec![
                 ("__baseUi".into(), Value::Str(pkg.clone())),
                 ("__component".into(), Value::Str(rest_owned.clone())),
             ]);
-            for member in ["Root", "Trigger", "Popup", "Positioner",
-                "Portal", "Backdrop", "Content", "Item", "CheckboxItem",
-                "RadioItem", "ItemText", "ItemIndicator", "Close",
-                "Title", "Description", "Label", "Value", "Input",
-                "Icon", "Indicator", "Arrow", "Separator", "Group",
-                "GroupLabel", "List", "Panel", "Tab", "Track", "Thumb",
-                "Viewport", "ScrollUpArrow", "ScrollDownArrow",
-                "Provider", "Action", "SubmenuTrigger", "Image",
-                "Fallback", "Control", "Field", "Error", "Validity",
-                "Clear", "Increment", "Decrement", "ScrubArea",
-                "Collection", "Row", "Cell", "ColumnHeader"] {
+            for member in MEMBERS {
                 let surface = format!("base-ui-{}-{}", pkg,
                     member.to_lowercase());
                 compound.set(member, Value::func(move |a: &[Value]| {
@@ -17406,6 +24670,9 @@ pub fn host_log() -> Vec<String> {
 pub fn __rt_regex(pattern: &str, flags: &str) -> Value {
     regex_new(pattern, flags)
 }
+pub fn __rt_tagged_strings(cooked: &[&str], raw: &[&str]) -> Value {
+    tagged_strings(cooked, raw)
+}
 pub fn __rt_instanceof(v: &Value, name: &str) -> Value {
     instanceof_named(v, name)
 }
@@ -17992,6 +25259,24 @@ pub fn __rt_apply_motion(node: &mut Node, props: &Value, rem_px: f32) {
     }
 }
 
+/// The utility class table lives in the components crate; the
+/// canonical Value/materialize lives here. The components crate
+/// registers its applier at startup so runtime elements
+/// (useRender/createElement) resolve className identically to JSX.
+static CLASS_APPLIER: std::sync::OnceLock<fn(&mut Style, &Value)> =
+    std::sync::OnceLock::new();
+pub fn __rt_register_class_applier(f: fn(&mut Style, &Value)) {
+    let _ = CLASS_APPLIER.set(f);
+}
+pub fn __rt_apply_registered_class(style: &mut Style, v: &Value) {
+    match CLASS_APPLIER.get() {
+        Some(f) => f(style, v),
+        None => {
+            style.extra.insert("class".to_string(), v.to_string_js());
+        }
+    }
+}
+
 /// Dynamic className resolved at render against the canonical utility
 /// table emitted as data with the crate (class token -> variant decls,
 /// generated by running the same TS resolver static lowering uses over
@@ -18061,5 +25346,7524 @@ pub fn __rt_apply_classes(style: &mut Style, v: &Value,
             }
         }
         _ => {}
+    }
+}
+
+// =====================================================================
+// Host codecs (losses iter5 track C): qrcode, @zxcvbn-ts/core, ag-psd,
+// exceljs, pptxgenjs, pdfjs-dist text extraction, cordis, ACP, MCP.
+// Real semantics for the surface the converted app uses; the registry
+// in host.ts names any remainder exactly.
+// =====================================================================
+
+fn obj_pairs(v: &Value) -> Vec<(String, Value)> {
+    match v {
+        Value::Object(o) => o.lock().unwrap().clone(),
+        _ => vec![],
+    }
+}
+fn arr_items(v: &Value) -> Vec<Value> {
+    match v {
+        Value::Array(a) => a.lock().unwrap().clone(),
+        _ => vec![],
+    }
+}
+fn is_undef(v: &Value) -> bool { matches!(v, Value::Undefined) }
+fn num_or(v: &Value, d: f64) -> f64 {
+    let n = v.to_num();
+    if n.is_nan() { d } else { n }
+}
+fn opt_num(v: &Value) -> Option<f64> {
+    if v.is_nullish() { None } else {
+        let n = v.to_num();
+        if n.is_nan() { None } else { Some(n) }
+    }
+}
+fn opt_str(v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let Some(end) = tail.find(';') else {
+            out.push_str(tail);
+            return out;
+        };
+        let ent = &tail[1..end];
+        match ent {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                if let Ok(n) = u32::from_str_radix(&ent[2..], 16) {
+                    if let Some(c) = char::from_u32(n) { out.push(c); }
+                }
+            }
+            _ if ent.starts_with('#') => {
+                if let Ok(n) = ent[1..].parse::<u32>() {
+                    if let Some(c) = char::from_u32(n) { out.push(c); }
+                }
+            }
+            _ => { out.push('&'); out.push_str(ent); out.push(';'); }
+        }
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+/// Attribute value from an XML start-tag body (the text between the
+/// tag name and `>`), accepting single or double quotes.
+fn xml_attr(tag_body: &str, name: &str) -> Option<String> {
+    let bytes = tag_body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // find name at a word boundary followed by =
+        if tag_body[i..].starts_with(name) {
+            let before_ok = i == 0
+                || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r');
+            let after = i + name.len();
+            if before_ok {
+                let mut j = after;
+                while j < bytes.len()
+                    && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len()
+                        && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+                    if j < bytes.len()
+                        && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        let start = j + 1;
+                        let mut k = start;
+                        while k < bytes.len() && bytes[k] != quote {
+                            k += 1;
+                        }
+                        return Some(xml_unescape(&tag_body[start..k]));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+/// All `<name ...>inner</name>` and `<name .../>` occurrences:
+/// (attr body, inner xml or None when self-closing).
+fn xml_elements<'a>(xml: &'a str, name: &str) -> Vec<(String, Option<&'a str>)> {
+    let mut out = vec![];
+    let open = format!("<{}", name);
+    let close = format!("</{}>", name);
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find(&open) {
+        let start = pos + rel;
+        let after = start + open.len();
+        // next char must end the tag name
+        match xml.as_bytes().get(after) {
+            Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+            | Some(b'>') | Some(b'/') => {}
+            _ => { pos = after; continue; }
+        }
+        let Some(gt_rel) = xml[after..].find('>') else { break };
+        let gt = after + gt_rel;
+        let body = xml[after..gt].to_string();
+        if body.trim_end().ends_with('/') {
+            out.push((body, None));
+            pos = gt + 1;
+        } else if let Some(close_rel) = xml[gt + 1..].find(&close) {
+            // account for nested same-name elements
+            let mut depth = 1usize;
+            let mut scan = gt + 1;
+            let mut inner_end = gt + 1 + close_rel;
+            loop {
+                let next_open = xml[scan..].find(&open)
+                    .map(|r| scan + r);
+                let next_close = xml[scan..].find(&close)
+                    .map(|r| scan + r);
+                match (next_open, next_close) {
+                    (Some(o), Some(c)) if o < c => {
+                        // self-closing nested tag does not nest
+                        if let Some(g) = xml[o..].find('>') {
+                            if !xml[o..o + g].trim_end().ends_with('/') {
+                                depth += 1;
+                            }
+                            scan = o + g + 1;
+                        } else { break; }
+                    }
+                    (_, Some(c)) => {
+                        depth -= 1;
+                        if depth == 0 { inner_end = c; break; }
+                        scan = c + close.len();
+                    }
+                    _ => break,
+                }
+            }
+            out.push((body, Some(&xml[gt + 1..inner_end])));
+            pos = inner_end + close.len();
+        } else {
+            out.push((body, Some("")));
+            pos = gt + 1;
+        }
+    }
+    out
+}
+fn xml_text_of(inner: &str) -> String {
+    // strip tags, unescape
+    let mut out = String::new();
+    let mut rest = inner;
+    loop {
+        match rest.find('<') {
+            Some(i) => {
+                out.push_str(&rest[..i]);
+                match rest[i..].find('>') {
+                    Some(j) => rest = &rest[i + j + 1..],
+                    None => break,
+                }
+            }
+            None => { out.push_str(rest); break; }
+        }
+    }
+    xml_unescape(&out)
+}
+fn clamped_array(bytes: Vec<u8>) -> Value {
+    Value::object(vec![
+        ("__typed".into(), Value::str("Uint8ClampedArray")),
+        ("__elem".into(), Value::Num(1.0)),
+        ("__bytes".into(), Value::array(bytes.iter()
+            .map(|b| Value::Num(*b as f64)).collect())),
+    ])
+}
+fn zip_entry(entries: &[(String, Vec<u8>)], name: &str) -> Option<Vec<u8>> {
+    entries.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())
+}
+fn zip_entry_str(entries: &[(String, Vec<u8>)], name: &str) -> Option<String> {
+    zip_entry(entries, name)
+        .map(|d| String::from_utf8_lossy(&d).into_owned())
+}
+
+// ---- qrcode: ISO/IEC 18004 encoder (numeric/alphanumeric/byte modes,
+// Reed-Solomon over GF(256), mask selection by penalty score) ----
+const QR_EC_BLOCKS: [u8; 160] = [
+    1,1,1,1, 1,1,1,1, 1,1,2,2, 1,2,2,4, 1,2,4,4, 2,4,4,4, 2,4,6,5,
+    2,4,6,6, 2,5,8,8, 4,5,8,8, 4,5,8,11, 4,8,10,11, 4,9,12,16,
+    4,9,16,16, 6,10,12,18, 6,10,17,16, 6,11,16,19, 6,13,18,21,
+    7,14,21,25, 8,16,20,25, 8,17,23,25, 9,17,23,34, 9,18,25,30,
+    10,20,27,32, 12,21,29,35, 12,23,34,37, 12,25,34,40, 13,26,35,42,
+    14,28,38,45, 15,29,40,48, 16,31,43,51, 17,33,45,54, 18,35,48,57,
+    19,37,51,60, 19,38,53,63, 20,40,56,66, 21,43,59,70, 22,45,62,74,
+    24,47,65,77, 25,49,68,81,
+];
+const QR_EC_TOTAL: [u16; 160] = [
+    7,10,13,17, 10,16,22,28, 15,26,36,44, 20,36,52,64, 26,48,72,88,
+    36,64,96,112, 40,72,108,130, 48,88,132,156, 60,110,160,192,
+    72,130,192,224, 80,150,224,264, 96,176,260,308, 104,198,288,352,
+    120,216,320,384, 132,240,360,432, 144,280,408,480, 168,308,448,532,
+    180,338,504,588, 196,364,546,650, 224,416,600,700, 224,442,644,750,
+    252,476,690,816, 270,504,750,900, 300,560,810,960, 312,588,870,1050,
+    336,644,952,1110, 360,700,1020,1200, 390,728,1050,1260,
+    420,784,1140,1350, 450,812,1200,1440, 480,868,1290,1530,
+    510,924,1350,1620, 540,980,1440,1710, 570,1036,1530,1800,
+    570,1064,1590,1890, 600,1120,1680,1980, 630,1204,1770,2100,
+    660,1260,1860,2220, 720,1316,1950,2310, 750,1372,2040,2430,
+];
+fn qr_total_codewords(version: usize) -> usize {
+    // Nayuki: raw data modules / 8
+    let mut result = (16 * version + 128) * version + 64;
+    if version >= 2 {
+        let num_align = version / 7 + 2;
+        result -= (25 * num_align - 10) * num_align - 55;
+        if version >= 7 { result -= 36; }
+    }
+    result / 8
+}
+fn qr_gf_mul(x: u8, y: u8) -> u8 {
+    let mut z = 0u16;
+    let mut a = x as u16;
+    let mut b = y;
+    while b != 0 {
+        if b & 1 != 0 { z ^= a; }
+        a <<= 1;
+        if a & 0x100 != 0 { a ^= 0x11d; }
+        b >>= 1;
+    }
+    z as u8
+}
+fn qr_rs_divisor(degree: usize) -> Vec<u8> {
+    let mut result = vec![0u8; degree - 1];
+    result.push(1);
+    let mut root = 1u8;
+    for _ in 0..degree {
+        for j in 0..result.len() {
+            result[j] = qr_gf_mul(result[j], root);
+            if j + 1 < result.len() { result[j] ^= result[j + 1]; }
+        }
+        root = qr_gf_mul(root, 0x02);
+    }
+    result
+}
+fn qr_rs_remainder(data: &[u8], divisor: &[u8]) -> Vec<u8> {
+    let mut result = vec![0u8; divisor.len()];
+    for &b in data {
+        let factor = b ^ result.remove(0);
+        result.push(0);
+        for (i, &coef) in divisor.iter().enumerate() {
+            result[i] ^= qr_gf_mul(coef, factor);
+        }
+    }
+    result
+}
+struct QrBits { data: Vec<bool> }
+impl QrBits {
+    fn push(&mut self, val: u32, len: usize) {
+        for i in (0..len).rev() {
+            self.data.push((val >> i) & 1 != 0);
+        }
+    }
+}
+fn qr_encode(text: &str, ecl: usize, want_version: Option<usize>)
+    -> Result<(usize, Vec<Vec<bool>>), String> {
+    // ecl: 0=L 1=M 2=Q 3=H
+    const ALNUM: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+    let chars: Vec<char> = text.chars().collect();
+    let count_bits = |mode: usize, version: usize| -> usize {
+        match (mode, version) {
+            (1, 1..=9) => 10, (1, 10..=26) => 12, (1, _) => 14,
+            (2, 1..=9) => 9, (2, 10..=26) => 11, (2, _) => 13,
+            (_, 1..=9) => 8, (_, _) => 16,
+        }
+    };
+    // Optimal segmentation (numeric/alphanumeric/byte) by DP, as the
+    // reference encoder does: mixed content packs denser than a
+    // single byte segment.
+    let segment_plan = |version: usize| -> (usize, Vec<(usize, usize, usize)>) {
+        let n = chars.len();
+        let byte_len: Vec<usize> = {
+            let mut acc = vec![0usize; n + 1];
+            for i in 0..n { acc[i + 1] = acc[i] + chars[i].len_utf8(); }
+            acc
+        };
+        let data_bits = |mode: usize, i: usize, j: usize| -> Option<usize> {
+            let len = j - i;
+            match mode {
+                1 => {
+                    if chars[i..j].iter().all(|c| c.is_ascii_digit()) {
+                        Some((len / 3) * 10 + [0, 4, 7][len % 3])
+                    } else { None }
+                }
+                2 => {
+                    if chars[i..j].iter().all(|c| ALNUM.contains(*c)) {
+                        Some((len / 2) * 11 + (len % 2) * 6)
+                    } else { None }
+                }
+                _ => Some((byte_len[j] - byte_len[i]) * 8),
+            }
+        };
+        // dp[j] = (bits, prev_i, mode)
+        let mut dp: Vec<(usize, usize, usize)> =
+            vec![(usize::MAX, 0, 4); n + 1];
+        dp[0] = (0, 0, 0);
+        for j in 1..=n {
+            for mode in [1usize, 2, 4] {
+                // walk i backwards while segment stays encodable;
+                // byte mode only needs recent starts (header cost)
+                let mut i = j;
+                while i > 0 {
+                    i -= 1;
+                    if mode != 4 {
+                        let c = chars[i];
+                        let ok = if mode == 1 {
+                            c.is_ascii_digit()
+                        } else {
+                            ALNUM.contains(c)
+                        };
+                        if !ok { break; }
+                    }
+                    if dp[i].0 == usize::MAX { continue; }
+                    let Some(bits) = data_bits(mode, i, j) else {
+                        continue;
+                    };
+                    let total = dp[i].0 + 4
+                        + count_bits(mode, version) + bits;
+                    if total < dp[j].0 {
+                        dp[j] = (total, i, mode);
+                    }
+                    if mode == 4 && j - i > 64 && dp[i].0 > dp[j].0 {
+                        // longer byte segments only add data bits
+                        // beyond this point for equal headers
+                        if j - i > 512 { break; }
+                    }
+                }
+            }
+        }
+        let mut segments = vec![];
+        let mut j = n;
+        while j > 0 {
+            let (_, i, mode) = dp[j];
+            segments.push((mode, i, j));
+            j = i;
+        }
+        segments.reverse();
+        // merge adjacent same-mode
+        let mut merged: Vec<(usize, usize, usize)> = vec![];
+        for seg in segments {
+            if let Some(last) = merged.last_mut() {
+                if last.0 == seg.0 && last.2 == seg.1 {
+                    last.2 = seg.2;
+                    continue;
+                }
+            }
+            merged.push(seg);
+        }
+        (dp[n].0, merged)
+    };
+    let mut version = want_version.unwrap_or(0);
+    let mut plan: Option<(usize, Vec<(usize, usize, usize)>)> = None;
+    if version == 0 {
+        let mut last_group = usize::MAX;
+        for v in 1..=40usize {
+            let group = if v <= 9 { 0 } else if v <= 26 { 1 } else { 2 };
+            if group != last_group {
+                plan = Some(segment_plan(v));
+                last_group = group;
+            }
+            let data_cw = qr_total_codewords(v)
+                - QR_EC_TOTAL[(v - 1) * 4 + ecl] as usize;
+            if plan.as_ref().unwrap().0 <= data_cw * 8 {
+                version = v;
+                break;
+            }
+        }
+        if version == 0 {
+            return Err("The amount of data is too big to be stored \
+                in a QR Code".into());
+        }
+    } else {
+        plan = Some(segment_plan(version));
+    }
+    let (total_bits, segments) = plan.unwrap();
+    let data_cw = qr_total_codewords(version)
+        - QR_EC_TOTAL[(version - 1) * 4 + ecl] as usize;
+    if total_bits > data_cw * 8 {
+        return Err("The chosen QR Code version cannot contain this \
+            amount of data".into());
+    }
+    let mut bits = QrBits { data: vec![] };
+    for (mode, i, j) in &segments {
+        let (mode, i, j) = (*mode, *i, *j);
+        bits.push(mode as u32, 4);
+        let count = if mode == 4 {
+            chars[i..j].iter().map(|c| c.len_utf8()).sum::<usize>()
+        } else {
+            j - i
+        };
+        bits.push(count as u32, count_bits(mode, version));
+        match mode {
+            1 => {
+                let digits: String = chars[i..j].iter().collect();
+                for chunk in digits.as_bytes().chunks(3) {
+                    let text = std::str::from_utf8(chunk).unwrap_or("0");
+                    let val: u32 = text.parse().unwrap_or(0);
+                    bits.push(val, [0, 4, 7, 10][chunk.len()]);
+                }
+            }
+            2 => {
+                for pair in chars[i..j].chunks(2) {
+                    let a = ALNUM.find(pair[0]).unwrap_or(0) as u32;
+                    if pair.len() == 2 {
+                        let b = ALNUM.find(pair[1]).unwrap_or(0) as u32;
+                        bits.push(a * 45 + b, 11);
+                    } else {
+                        bits.push(a, 6);
+                    }
+                }
+            }
+            _ => {
+                let text: String = chars[i..j].iter().collect();
+                for &b in text.as_bytes() { bits.push(b as u32, 8); }
+            }
+        }
+    }
+    // terminator + pad to codewords
+    let capacity = data_cw * 8;
+    let term = (capacity - bits.data.len()).min(4);
+    bits.push(0, term);
+    while bits.data.len() % 8 != 0 { bits.data.push(false); }
+    let mut pad = 0xecu32;
+    while bits.data.len() < capacity {
+        bits.push(pad, 8);
+        pad ^= 0xec ^ 0x11;
+    }
+    let mut data_bytes = vec![0u8; data_cw];
+    for (i, bit) in bits.data.iter().enumerate() {
+        if *bit { data_bytes[i / 8] |= 0x80 >> (i % 8); }
+    }
+    // split into blocks, EC per block, interleave
+    let num_blocks = QR_EC_BLOCKS[(version - 1) * 4 + ecl] as usize;
+    let ec_total = QR_EC_TOTAL[(version - 1) * 4 + ecl] as usize;
+    let ec_per_block = ec_total / num_blocks;
+    let total_cw = qr_total_codewords(version);
+    let blocks_g2 = total_cw % num_blocks;
+    let blocks_g1 = num_blocks - blocks_g2;
+    let data_g1 = data_cw / num_blocks;
+    let divisor = qr_rs_divisor(ec_per_block);
+    let mut blocks: Vec<Vec<u8>> = vec![];
+    let mut eccs: Vec<Vec<u8>> = vec![];
+    let mut offset = 0;
+    for b in 0..num_blocks {
+        let len = if b < blocks_g1 { data_g1 } else { data_g1 + 1 };
+        let block = data_bytes[offset..offset + len].to_vec();
+        offset += len;
+        eccs.push(qr_rs_remainder(&block, &divisor));
+        blocks.push(block);
+    }
+    let mut final_bytes: Vec<u8> = vec![];
+    let max_len = blocks.iter().map(|b| b.len()).max().unwrap_or(0);
+    for i in 0..max_len {
+        for block in &blocks {
+            if i < block.len() { final_bytes.push(block[i]); }
+        }
+    }
+    for i in 0..ec_per_block {
+        for ecc in &eccs { final_bytes.push(ecc[i]); }
+    }
+    // matrix with function patterns; try all masks, keep best penalty
+    let size = version * 4 + 17;
+    let mut best: Option<(i64, Vec<Vec<bool>>)> = None;
+    for mask in 0..8usize {
+        let m = qr_draw(version, size, &final_bytes, ecl, mask);
+        let penalty = qr_penalty(&m);
+        if best.as_ref().map(|(p, _)| penalty < *p).unwrap_or(true) {
+            best = Some((penalty, m));
+        }
+    }
+    Ok((version, best.unwrap().1))
+}
+fn qr_alignment_positions(version: usize, size: usize) -> Vec<usize> {
+    if version == 1 { return vec![]; }
+    let num = version / 7 + 2;
+    let step = if version == 32 { 26 } else {
+        ((version * 4 + num * 2 + 1) / (num * 2 - 2)) * 2
+    };
+    let mut result = vec![6usize];
+    let mut pos = size - 7;
+    let mut tail = vec![];
+    for _ in 0..num - 1 {
+        tail.push(pos);
+        pos = pos.saturating_sub(step);
+    }
+    tail.reverse();
+    result.extend(tail);
+    result
+}
+fn qr_draw(version: usize, size: usize, data: &[u8], ecl: usize,
+    mask: usize) -> Vec<Vec<bool>> {
+    let mut m = vec![vec![false; size]; size];
+    let mut func = vec![vec![false; size]; size];
+    let mut set = |m: &mut Vec<Vec<bool>>, func: &mut Vec<Vec<bool>>,
+                   x: i32, y: i32, dark: bool| {
+        if x >= 0 && x < size as i32 && y >= 0 && y < size as i32 {
+            m[y as usize][x as usize] = dark;
+            func[y as usize][x as usize] = true;
+        }
+    };
+    // timing
+    for i in 0..size {
+        let dark = i % 2 == 0;
+        set(&mut m, &mut func, 6, i as i32, dark);
+        set(&mut m, &mut func, i as i32, 6, dark);
+    }
+    // finders
+    for (cx, cy) in [(3i32, 3i32), (size as i32 - 4, 3),
+                     (3, size as i32 - 4)] {
+        for dy in -4..=4i32 {
+            for dx in -4..=4i32 {
+                let dist = dx.abs().max(dy.abs());
+                set(&mut m, &mut func, cx + dx, cy + dy,
+                    dist != 2 && dist != 4);
+            }
+        }
+    }
+    // alignment
+    let align = qr_alignment_positions(version, size);
+    for (i, &ay) in align.iter().enumerate() {
+        for (j, &ax) in align.iter().enumerate() {
+            let skip = (i == 0 && j == 0)
+                || (i == 0 && j == align.len() - 1)
+                || (i == align.len() - 1 && j == 0);
+            if skip { continue; }
+            for dy in -2..=2i32 {
+                for dx in -2..=2i32 {
+                    set(&mut m, &mut func, ax as i32 + dx,
+                        ay as i32 + dy, dx.abs().max(dy.abs()) != 1);
+                }
+            }
+        }
+    }
+    // reserve format info (drawn after mask choice, values known here)
+    let draw_format = |m: &mut Vec<Vec<bool>>,
+                       func: &mut Vec<Vec<bool>>| {
+        let ec_bits = [1u32, 0, 3, 2][ecl];
+        let data5 = (ec_bits << 3) | mask as u32;
+        let mut rem = data5;
+        for _ in 0..10 {
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+        }
+        let bits = ((data5 << 10) | rem) ^ 0x5412;
+        let get = |i: u32| (bits >> i) & 1 != 0;
+        for i in 0..6i32 {
+            set(m, func, 8, i, get(i as u32));
+        }
+        set(m, func, 8, 7, get(6));
+        set(m, func, 8, 8, get(7));
+        set(m, func, 7, 8, get(8));
+        for i in 9..15i32 {
+            set(m, func, 14 - i, 8, get(i as u32));
+        }
+        for i in 0..8i32 {
+            set(m, func, size as i32 - 1 - i, 8, get(i as u32));
+        }
+        for i in 8..15i32 {
+            set(m, func, 8, size as i32 - 15 + i, get(i as u32));
+        }
+        set(m, func, 8, size as i32 - 8, true); // dark module
+    };
+    draw_format(&mut m, &mut func);
+    // version info
+    if version >= 7 {
+        let mut rem = version as u32;
+        for _ in 0..12 {
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1f25);
+        }
+        let bits = ((version as u32) << 12) | rem;
+        for i in 0..18i32 {
+            let dark = (bits >> i) & 1 != 0;
+            set(&mut m, &mut func, size as i32 - 11 + i % 3, i / 3, dark);
+            set(&mut m, &mut func, i / 3, size as i32 - 11 + i % 3, dark);
+        }
+    }
+    // data placement, zigzag from bottom right
+    let total_bits = data.len() * 8;
+    let mut i = 0usize;
+    let mut right = size as i32 - 1;
+    while right >= 1 {
+        if right == 6 { right = 5; }
+        for vert in 0..size as i32 {
+            for j in 0..2i32 {
+                let x = right - j;
+                let upward = ((right + 1) & 2) == 0;
+                let y = if upward { size as i32 - 1 - vert } else { vert };
+                if !func[y as usize][x as usize] {
+                    let mut dark = i < total_bits
+                        && (data[i / 8] >> (7 - i % 8)) & 1 != 0;
+                    i += 1;
+                    let (xx, yy) = (x as usize, y as usize);
+                    let invert = match mask {
+                        0 => (xx + yy) % 2 == 0,
+                        1 => yy % 2 == 0,
+                        2 => xx % 3 == 0,
+                        3 => (xx + yy) % 3 == 0,
+                        4 => (xx / 3 + yy / 2) % 2 == 0,
+                        5 => (xx * yy) % 2 + (xx * yy) % 3 == 0,
+                        6 => ((xx * yy) % 2 + (xx * yy) % 3) % 2 == 0,
+                        _ => ((xx + yy) % 2 + (xx * yy) % 3) % 2 == 0,
+                    };
+                    if invert { dark = !dark; }
+                    m[yy][xx] = dark;
+                }
+            }
+        }
+        right -= 2;
+    }
+    m
+}
+fn qr_penalty(m: &[Vec<bool>]) -> i64 {
+    let size = m.len();
+    let mut score = 0i64;
+    let run_penalty = |line: &[bool]| -> i64 {
+        let mut s = 0i64;
+        let mut run_color = line[0];
+        let mut run_len = 1i64;
+        for &c in &line[1..] {
+            if c == run_color {
+                run_len += 1;
+            } else {
+                if run_len >= 5 { s += run_len - 2; }
+                run_color = c;
+                run_len = 1;
+            }
+        }
+        if run_len >= 5 { s += run_len - 2; }
+        s
+    };
+    for y in 0..size {
+        score += run_penalty(&m[y]);
+        let col: Vec<bool> = (0..size).map(|x| m[x][y]).collect();
+        score += run_penalty(&col);
+    }
+    for y in 0..size - 1 {
+        for x in 0..size - 1 {
+            if m[y][x] == m[y][x + 1] && m[y][x] == m[y + 1][x]
+                && m[y][x] == m[y + 1][x + 1] {
+                score += 3;
+            }
+        }
+    }
+    // finder-like patterns
+    let pattern = [true, false, true, true, true, false, true,
+        false, false, false, false];
+    let pattern_rev: Vec<bool> = pattern.iter().rev().copied().collect();
+    for y in 0..size {
+        for x in 0..=size.saturating_sub(11) {
+            if m[y][x..x + 11] == pattern
+                || m[y][x..x + 11] == pattern_rev[..] {
+                score += 40;
+            }
+            let col: Vec<bool> = (0..11).map(|k| m[x + k][y]).collect();
+            if col[..] == pattern || col == pattern_rev {
+                score += 40;
+            }
+        }
+    }
+    let dark = m.iter().flatten().filter(|&&c| c).count() as i64;
+    let total = (size * size) as i64;
+    let k = ((dark * 20 - total * 10).abs() + total - 1) / total - 1;
+    score += k.max(0) * 10;
+    score
+}
+fn qr_ecl_of(opts: &Value) -> usize {
+    match hstr(&opts.get("errorCorrectionLevel")).to_uppercase().as_str() {
+        "L" | "LOW" => 0,
+        "Q" | "QUARTILE" => 2,
+        "H" | "HIGH" => 3,
+        _ => 1,
+    }
+}
+fn qr_modules_value(text: &str, opts: &Value) -> Result<Value, String> {
+    let version = opt_num(&opts.get("version"))
+        .map(|v| v as usize).filter(|v| (1..=40).contains(v));
+    let (version, matrix) = qr_encode(text, qr_ecl_of(opts), version)?;
+    let size = matrix.len();
+    let data: Vec<Value> = matrix.iter().flatten()
+        .map(|&c| Value::Num(if c { 1.0 } else { 0.0 })).collect();
+    Ok(Value::object(vec![
+        ("version".into(), Value::Num(version as f64)),
+        ("errorCorrectionLevel".into(), Value::object(vec![
+            ("bit".into(), Value::Num(
+                [1.0, 0.0, 3.0, 2.0][qr_ecl_of(opts)])),
+        ])),
+        ("maskPattern".into(), Value::Undefined),
+        ("segments".into(), Value::array(vec![])),
+        ("modules".into(), Value::object(vec![
+            ("size".into(), Value::Num(size as f64)),
+            ("data".into(), Value::array(data)),
+            ("reservedBit".into(), Value::array(
+                vec![Value::Num(0.0); size * size])),
+        ])),
+    ]))
+}
+fn qr_render_png(text: &str, opts: &Value) -> Result<Vec<u8>, String> {
+    let version = opt_num(&opts.get("version"))
+        .map(|v| v as usize).filter(|v| (1..=40).contains(v));
+    let (_, matrix) = qr_encode(text, qr_ecl_of(opts), version)?;
+    let size = matrix.len();
+    let margin = num_or(&opts.get("margin"), 4.0).max(0.0) as usize;
+    let width = opt_num(&opts.get("width"));
+    let scale_opt = opt_num(&opts.get("scale"));
+    let modules = size + margin * 2;
+    let scale = if let Some(s) = scale_opt {
+        s.max(1.0) as usize
+    } else if let Some(w) = width {
+        ((w as usize) / modules).max(1)
+    } else {
+        4
+    };
+    let dim = modules * scale;
+    let parse_hex = |v: &Value, default: [u8; 4]| -> [u8; 4] {
+        let s = hstr(v);
+        let s = s.trim_start_matches('#');
+        if s.len() >= 6 {
+            let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(default[0]);
+            let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(default[1]);
+            let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(default[2]);
+            let a = if s.len() >= 8 {
+                u8::from_str_radix(&s[6..8], 16).unwrap_or(255)
+            } else { 255 };
+            [r, g, b, a]
+        } else { default }
+    };
+    let color = opts.get("color");
+    let dark = parse_hex(&color.get("dark"), [0, 0, 0, 255]);
+    let light = parse_hex(&color.get("light"), [255, 255, 255, 255]);
+    let mut img = Raster::new(dim, dim, light);
+    for y in 0..size {
+        for x in 0..size {
+            if matrix[y][x] {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        img.set((x + margin) * scale + dx,
+                            (y + margin) * scale + dy, dark);
+                    }
+                }
+            }
+        }
+    }
+    Ok(png_encode(&img))
+}
+fn qr_render_svg(text: &str, opts: &Value) -> Result<String, String> {
+    let version = opt_num(&opts.get("version"))
+        .map(|v| v as usize).filter(|v| (1..=40).contains(v));
+    let (_, matrix) = qr_encode(text, qr_ecl_of(opts), version)?;
+    let size = matrix.len();
+    let margin = num_or(&opts.get("margin"), 4.0).max(0.0) as usize;
+    let dim = size + margin * 2;
+    let mut path = String::new();
+    for y in 0..size {
+        let mut x = 0;
+        while x < size {
+            if matrix[y][x] {
+                let start = x;
+                while x < size && matrix[y][x] { x += 1; }
+                path.push_str(&format!("M{} {}h{}v1H{}z",
+                    start + margin, y + margin, x - start,
+                    start + margin));
+            } else {
+                x += 1;
+            }
+        }
+    }
+    Ok(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {0} {0}\" \
+         shape-rendering=\"crispEdges\"><path fill=\"#ffffff\" \
+         d=\"M0 0h{0}v{0}H0z\"/><path stroke=\"#000000\" \
+         d=\"{1}\"/></svg>", dim, path))
+}
+fn qrcode_call(rest: &str, args: &[Value]) -> Value {
+    let text = hstr(&harg(args, 0));
+    let opts = if harg(args, 1).is_callable() {
+        Value::object(vec![])
+    } else { harg(args, 1) };
+    let cb = args.iter().rev().find(|a| a.is_callable()).cloned();
+    let finish = |result: Result<Value, String>| -> Value {
+        match result {
+            Ok(v) => {
+                if let Some(cb) = &cb {
+                    cb.call(&[Value::Null, v.clone()]);
+                }
+                promise_of(v)
+            }
+            Err(e) => {
+                let err = Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("message".into(), Value::Str(e)),
+                ]);
+                if let Some(cb) = &cb {
+                    cb.call(&[err.clone()]);
+                    Value::Undefined
+                } else {
+                    promise_rejected(err)
+                }
+            }
+        }
+    };
+    match rest {
+        "create" => match qr_modules_value(&text, &opts) {
+            Ok(v) => v,
+            Err(e) => throw_value(Value::object(vec![
+                ("__error".into(), Value::Bool(true)),
+                ("message".into(), Value::Str(e)),
+            ])),
+        },
+        "toDataURL" => {
+            let ty = hstr(&opts.get("type"));
+            if ty.contains("svg") {
+                finish(qr_render_svg(&text, &opts).map(|svg| {
+                    Value::Str(format!(
+                        "data:image/svg+xml;base64,{}",
+                        base64_encode(svg.as_bytes())))
+                }))
+            } else {
+                finish(qr_render_png(&text, &opts).map(|png| {
+                    Value::Str(format!("data:image/png;base64,{}",
+                        base64_encode(&png)))
+                }))
+            }
+        }
+        "toString" => {
+            let ty = hstr(&opts.get("type"));
+            if ty == "svg" {
+                finish(qr_render_svg(&text, &opts).map(Value::Str))
+            } else {
+                // terminal / utf8 rendering with half blocks
+                let version = opt_num(&opts.get("version"))
+                    .map(|v| v as usize)
+                    .filter(|v| (1..=40).contains(v));
+                finish(qr_encode(&text, qr_ecl_of(&opts), version)
+                    .map(|(_, matrix)| {
+                        let size = matrix.len();
+                        let margin = num_or(&opts.get("margin"), 2.0)
+                            .max(0.0) as usize;
+                        let get = |x: i32, y: i32| -> bool {
+                            let (x, y) = (x - margin as i32,
+                                y - margin as i32);
+                            x >= 0 && y >= 0 && (x as usize) < size
+                                && (y as usize) < size
+                                && matrix[y as usize][x as usize]
+                        };
+                        let dim = size + margin * 2;
+                        let mut out = String::new();
+                        let mut y = 0i32;
+                        while y < dim as i32 {
+                            for x in 0..dim as i32 {
+                                let top = get(x, y);
+                                let bottom = get(x, y + 1);
+                                out.push(match (top, bottom) {
+                                    (true, true) => '\u{2588}',
+                                    (true, false) => '\u{2580}',
+                                    (false, true) => '\u{2584}',
+                                    (false, false) => ' ',
+                                });
+                            }
+                            out.push('\n');
+                            y += 2;
+                        }
+                        Value::Str(out)
+                    }))
+            }
+        }
+        "toBuffer" => finish(qr_render_png(&text, &opts).map(buffer_of)),
+        "toFile" => {
+            let path = text.clone();
+            let content = hstr(&harg(args, 1));
+            let fopts = harg(args, 2);
+            let ty = hstr(&fopts.get("type"));
+            let result = if ty == "svg" {
+                qr_render_svg(&content, &fopts)
+                    .map(|s| s.into_bytes())
+            } else {
+                qr_render_png(&content, &fopts)
+            };
+            match result {
+                Ok(bytes) => {
+                    let _ = std::fs::write(&path, &bytes);
+                    if let Some(cb) = &cb {
+                        cb.call(&[Value::Null]);
+                    }
+                    promise_of(Value::Undefined)
+                }
+                Err(e) => finish(Err(e)),
+            }
+        }
+        "toCanvas" | "toDataURLSegments" => {
+            // Canvas rendering is the surface's job; the segment form
+            // returns the encoded segments like the library.
+            finish(qr_modules_value(&text, &opts)
+                .map(|v| v.get("segments")))
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- @zxcvbn-ts/core: password strength estimation. Matchers
+// (dictionary incl. l33t, repeat, sequence, spatial keyboard walks,
+// dates, recent years) + bruteforce, combined by minimum-guesses DP
+// like zxcvbn. No language dictionaries ship with core, so the
+// dictionary is the common-password/word set below.
+const ZX_COMMON: &str = "password 123456 123456789 qwerty 12345 12345678 \
+    111111 123123 1234567890 1234567 qwerty123 000000 1q2w3e4r aa123456 \
+    abc123 password123 iloveyou 1q2w3e4r5t qwertyuiop football monkey \
+    dragon master sunshine princess letmein shadow superman michael \
+    ninja mustang charlie jordan taylor computer michelle jessica pepper \
+    zxcvbn 123321 qwerty1 123qwe qazwsx 654321 7777777 starwars whatever \
+    freedom trustno1 baseball soccer hockey killer george crazy pepper1 \
+    ginger marlboro diamond golden silver copper bronze ironman batman \
+    login admin welcome hello secret passw0rd changeme default guest \
+    user test demo root alpine ubuntu debian love god sex secret123 \
+    admin123 root123 pass123 test123 hello123 welcome1 monkey123 dragon1 \
+    football1 baseball1 superman1 batman1 trustno1 sunshine1 master1 \
+    shadow1 ashley bailey pepper123 jordan1 michael1 hunter ranger \
+    buster thomas robert soccer1 hockey1 killer1 george1 crazy1 pepper12 \
+    the of and a to in is you that it he was for on are as with his they \
+    at be this have from or one had by word but not what all were we when \
+    your can said there use an each which she do how their if will up \
+    other about out many then them these so some her would make like him \
+    into time has look two more write go see number no way could people \
+    my than first water been call who oil its now find long down day did \
+    get come made may part over new sound take only little work know \
+    place year live me back give most very after thing our just name \
+    good sentence man think say great where help through much before line \
+    right too mean old any same tell boy follow came want show also \
+    around form three small set put end does another well large must big \
+    even such because turn here why ask went men read need land different \
+    home us move try kind hand picture again change off play spell air \
+    away animal house point page letter mother answer found study still \
+    learn should world high every near add food between own below country \
+    plant last school father keep tree never start city earth eye light \
+    thought head under story saw left few while along might close \
+    something seem next hard open example begin life always those both \
+    paper together got group often run dog horse cat bird fish happy \
+    summer winter spring autumn fall morning night today tomorrow \
+    yesterday family friend friends house home work school money time \
+    people way day man woman child world life hand part place case week \
+    company system program question night point government number correct battery staple state student problem room area fact month lot book job business issue side service power hour game member law car community team minute idea body information parent face others level office door health person art war history party result reason research girl moment teacher force education human voice wife police mind price report son view relationship town road drive arm true federal break difference value building action full model join season society tax director early position player agree especially record pick wear space ground listen wind rock offer consider appear actually buy probably human wait serve market die send expect sense build stay nation plan product kill college interest death experience effect reach class control care recent describe produce fact bank fire especially international basic kill son town movie north support simply vote pick wear space ground listen wind rock offer consider appear actually buy probably wait serve market die send expect sense build stay nation plan product college interest death experience effect reach class control care recent describe produce bank fire basic international";
+fn zx_dictionary_rank(word: &str) -> Option<f64> {
+    ZX_COMMON.split_whitespace().position(|w| w == word)
+        .map(|i| (i + 1) as f64)
+}
+fn zx_l33t_variants(word: &str) -> Vec<(String, usize)> {
+    // (unsubstituted, substitution count) for common l33t maps
+    let map = |c: char| -> Option<char> {
+        Some(match c {
+            '4' | '@' => 'a', '8' => 'b', '(' | '{' | '[' | '<' => 'c',
+            '3' => 'e', '6' | '9' => 'g', '1' | '!' | '|' => 'i',
+            '7' => 'l', '0' => 'o', '$' | '5' => 's', '+' => 't',
+            '%' => 'x', '2' => 'z',
+            _ => return None,
+        })
+    };
+    let mut out = String::new();
+    let mut subs = 0;
+    for c in word.chars() {
+        match map(c) {
+            Some(r) => { out.push(r); subs += 1; }
+            None => out.push(c),
+        }
+    }
+    if subs > 0 { vec![(out, subs)] } else { vec![] }
+}
+fn zx_uppercase_variations(word: &str) -> f64 {
+    let upper = word.chars().filter(|c| c.is_uppercase()).count();
+    let lower = word.chars().filter(|c| c.is_lowercase()).count();
+    if upper == 0 { return 1.0; }
+    if lower == 0 { return 2.0; }
+    // capitalized / end-upper are the common shapes
+    let chars: Vec<char> = word.chars().collect();
+    let first_upper = chars.first().map(|c| c.is_uppercase())
+        .unwrap_or(false);
+    let rest_lower = chars[1..].iter().all(|c| !c.is_uppercase());
+    let last_upper = chars.last().map(|c| c.is_uppercase())
+        .unwrap_or(false);
+    let rest_lower2 = chars[..chars.len() - 1].iter()
+        .all(|c| !c.is_uppercase());
+    if (first_upper && rest_lower) || (last_upper && rest_lower2) {
+        return 2.0;
+    }
+    let n = upper + lower;
+    let mut sum = 0f64;
+    for i in 1..=upper.min(lower) {
+        // binomial(n, i)
+        let mut c = 1f64;
+        for k in 0..i {
+            c = c * (n - k) as f64 / (k + 1) as f64;
+        }
+        sum += c;
+    }
+    sum.max(2.0)
+}
+fn zx_bruteforce_guesses(s: &str) -> f64 {
+    let mut cardinality = 0f64;
+    let (mut lower, mut upper, mut digit, mut symbol, mut other) =
+        (false, false, false, false, false);
+    for c in s.chars() {
+        if c.is_lowercase() { lower = true; }
+        else if c.is_uppercase() { upper = true; }
+        else if c.is_ascii_digit() { digit = true; }
+        else if c.is_ascii_punctuation() || c == ' ' { symbol = true; }
+        else { other = true; }
+    }
+    if lower { cardinality += 26.0; }
+    if upper { cardinality += 26.0; }
+    if digit { cardinality += 10.0; }
+    if symbol { cardinality += 33.0; }
+    if other { cardinality += 100.0; }
+    let _ = cardinality;
+    // upstream zxcvbn BRUTEFORCE_CARDINALITY
+    let guesses = 10f64.powf(s.chars().count() as f64);
+    // zxcvbn floors: single char 10, multi 50
+    if s.chars().count() == 1 { guesses.max(10.0) }
+    else { guesses.max(50.0) }
+}
+#[derive(Clone)]
+struct ZxMatch {
+    i: usize, j: usize, // char indices, j inclusive
+    guesses: f64,
+    pattern: &'static str,
+    token: String,
+}
+fn zx_matches(chars: &[char], user_inputs: &[String]) -> Vec<ZxMatch> {
+    let n = chars.len();
+    let mut out: Vec<ZxMatch> = vec![];
+    let lower: String = chars.iter().collect::<String>().to_lowercase();
+    let lower_chars: Vec<char> = lower.chars().collect();
+    // dictionary + user inputs + l33t
+    for i in 0..n {
+        for j in i..n {
+            let token: String = chars[i..=j].iter().collect();
+            let low: String = lower_chars[i..=j].iter().collect();
+            let mut candidates: Vec<(f64, &'static str)> = vec![];
+            if let Some(rank) = zx_dictionary_rank(&low) {
+                candidates.push((rank, "dictionary"));
+            }
+            if let Some(pos) = user_inputs.iter()
+                .position(|u| u.to_lowercase() == low) {
+                candidates.push(((pos + 1) as f64, "dictionary"));
+            }
+            for (unsub, subs) in zx_l33t_variants(&low) {
+                if let Some(rank) = zx_dictionary_rank(&unsub) {
+                    let variations = 2f64.powi(subs as i32);
+                    candidates.push((rank * variations, "dictionary"));
+                }
+            }
+            // reversed dictionary word
+            let reversed: String = low.chars().rev().collect();
+            if reversed != low {
+                if let Some(rank) = zx_dictionary_rank(&reversed) {
+                    candidates.push((rank * 2.0, "dictionary"));
+                }
+            }
+            for (rank, pattern) in candidates {
+                let guesses = rank * zx_uppercase_variations(&token);
+                out.push(ZxMatch { i, j, guesses, pattern, token: token.clone() });
+            }
+        }
+    }
+    // repeats: base token repeated >= 2
+    for i in 0..n {
+        for base_len in 1..=(n - i) / 2 {
+            let base: String = chars[i..i + base_len].iter().collect();
+            let mut count = 1usize;
+            let mut pos = i + base_len;
+            while pos + base_len <= n
+                && chars[pos..pos + base_len].iter().collect::<String>()
+                    == base {
+                count += 1;
+                pos += base_len;
+            }
+            if count >= 2 {
+                let base_guesses = zx_estimate(&base, user_inputs).0;
+                out.push(ZxMatch {
+                    i, j: pos - 1,
+                    guesses: base_guesses * count as f64,
+                    pattern: "repeat",
+                    token: chars[i..pos].iter().collect(),
+                });
+            }
+        }
+    }
+    // sequences (abc / 321 / keyboard rows handled by spatial)
+    let seqs = ["abcdefghijklmnopqrstuvwxyz", "0123456789"];
+    for i in 0..n {
+        for seq in seqs {
+            let sc: Vec<char> = seq.chars().collect();
+            if let Some(start) = sc.iter()
+                .position(|&c| c == lower_chars[i]) {
+                for dir in [1i32, -1] {
+                    let mut j = i;
+                    let mut idx = start as i32;
+                    while j + 1 < n {
+                        idx += dir;
+                        if idx < 0 || idx >= sc.len() as i32 { break; }
+                        if lower_chars[j + 1] != sc[idx as usize] { break; }
+                        j += 1;
+                    }
+                    if j - i + 1 >= 3 {
+                        let first = lower_chars[i];
+                        let base = if matches!(first, 'a' | 'z' | '0'
+                            | '1' | '9') { 4.0 }
+                            else if first.is_ascii_digit() { 10.0 }
+                            else { 26.0 };
+                        let mut guesses = base * (j - i + 1) as f64;
+                        if dir < 0 { guesses *= 2.0; }
+                        out.push(ZxMatch {
+                            i, j, guesses, pattern: "sequence",
+                            token: chars[i..=j].iter().collect(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // spatial: qwerty rows/columns adjacency walks
+    let rows = ["`1234567890-=", "qwertyuiop[]\\", "asdfghjkl;'",
+        "zxcvbnm,./"];
+    let adjacent = |a: char, b: char| -> bool {
+        let find = |c: char| -> Option<(i32, i32)> {
+            for (r, row) in rows.iter().enumerate() {
+                if let Some(col) = row.chars().position(|x| x == c) {
+                    return Some((r as i32, col as i32));
+                }
+            }
+            None
+        };
+        match (find(a), find(b)) {
+            (Some((r1, c1)), Some((r2, c2))) =>
+                (r1 - r2).abs() <= 1 && (c1 - c2).abs() <= 1
+                    && (r1, c1) != (r2, c2),
+            _ => false,
+        }
+    };
+    for i in 0..n {
+        let mut j = i;
+        while j + 1 < n
+            && adjacent(lower_chars[j], lower_chars[j + 1]) {
+            j += 1;
+        }
+        if j - i + 1 >= 3 {
+            // zxcvbn spatial: avg degree ~4.6 on qwerty graph
+            let len = (j - i + 1) as f64;
+            let shifted = chars[i..=j].iter()
+                .filter(|c| c.is_uppercase()
+                    || "~!@#$%^&*()_+{}|:\"<>?".contains(**c))
+                .count();
+            let mut guesses = 0f64;
+            for l in 2..=(j - i + 1) {
+                guesses += 94.0 * 4.6f64.powi(l as i32 - 1);
+            }
+            if shifted > 0 {
+                guesses *= 2f64.powi(shifted.min(
+                    (j - i + 1) - shifted) as i32);
+            }
+            let _ = len;
+            out.push(ZxMatch {
+                i, j, guesses, pattern: "spatial",
+                token: chars[i..=j].iter().collect(),
+            });
+        }
+    }
+    // dates and recent years
+    let s: String = chars.iter().collect();
+    for i in 0..n {
+        for len in [4usize, 6, 7, 8] {
+            if i + len > n { continue; }
+            let token: String = chars[i..i + len].iter().collect();
+            if !token.chars().all(|c| c.is_ascii_digit()) { continue; }
+            if len == 4 {
+                if let Ok(year) = token.parse::<i32>() {
+                    if (1900..=2099).contains(&year) {
+                        let space = (year - 2020).abs().max(20) as f64;
+                        out.push(ZxMatch {
+                            i, j: i + 3, guesses: space,
+                            pattern: "regex", token,
+                        });
+                    }
+                }
+                continue;
+            }
+            // yyyymmdd / ddmmyyyy / mmddyyyy / yymmdd etc: any split
+            // with a plausible year and month/day
+            let num = |a: usize, b: usize| -> i32 {
+                token[a..b].parse().unwrap_or(-1)
+            };
+            let mut is_date = false;
+            for (y, m, d) in [
+                (num(0, 4), num(4, 6), num(6, 8.min(len))),
+                (num(len - 4, len), num(2, 4), num(0, 2)),
+                (num(len - 4, len), num(0, 2), num(2, 4)),
+            ] {
+                if len >= 7 && (1900..=2099).contains(&y)
+                    && (1..=12).contains(&m) && (1..=31).contains(&d) {
+                    is_date = true;
+                }
+            }
+            if len == 6 {
+                for (y, m, d) in [(num(0, 2), num(2, 4), num(4, 6)),
+                    (num(4, 6), num(2, 4), num(0, 2)),
+                    (num(4, 6), num(0, 2), num(2, 4))] {
+                    if (1..=12).contains(&m) && (1..=31).contains(&d)
+                        && (0..=99).contains(&y) {
+                        is_date = true;
+                    }
+                }
+            }
+            if is_date {
+                out.push(ZxMatch {
+                    i, j: i + len - 1,
+                    guesses: 365.0 * 80.0,
+                    pattern: "date", token,
+                });
+            }
+        }
+    }
+    let _ = s;
+    out
+}
+fn zx_estimate(password: &str, user_inputs: &[String])
+    -> (f64, Vec<ZxMatch>) {
+    let chars: Vec<char> = password.chars().collect();
+    let n = chars.len();
+    if n == 0 { return (0.0, vec![]); }
+    let matches = zx_matches(&chars, user_inputs);
+    // DP: min guesses to cover prefix, with factorial penalty for
+    // sequence length like zxcvbn (guesses * k!)
+    let mut best: Vec<Option<(f64, usize, Option<ZxMatch>)>> =
+        vec![None; n + 1];
+    best[0] = Some((1.0, 0, None));
+    let mut prev: Vec<Option<(usize, Option<ZxMatch>)>> = vec![None; n + 1];
+    for end in 1..=n {
+        // bruteforce single segment from any start
+        for start in 0..end {
+            let Some((g0, k0, _)) = best[start].clone() else { continue };
+            let token: String = chars[start..end].iter().collect();
+            let cand = g0 * zx_bruteforce_guesses(&token);
+            let better = best[end].as_ref()
+                .map(|(g, _, _)| cand < *g).unwrap_or(true);
+            if better {
+                best[end] = Some((cand, k0 + 1, None));
+                prev[end] = Some((start, Some(ZxMatch {
+                    i: start, j: end - 1,
+                    guesses: zx_bruteforce_guesses(&token),
+                    pattern: "bruteforce", token,
+                })));
+            }
+        }
+        for m in matches.iter().filter(|m| m.j + 1 == end) {
+            let Some((g0, k0, _)) = best[m.i].clone() else { continue };
+            let cand = g0 * m.guesses.max(1.0);
+            let better = best[end].as_ref()
+                .map(|(g, _, _)| cand < *g).unwrap_or(true);
+            if better {
+                best[end] = Some((cand, k0 + 1, None));
+                prev[end] = Some((m.i, Some(m.clone())));
+            }
+        }
+    }
+    let (guesses, k, _) = best[n].clone().unwrap_or((1.0, 1, None));
+    let factorial = (1..=k).product::<usize>() as f64;
+    let mut sequence = vec![];
+    let mut at = n;
+    while at > 0 {
+        match prev[at].clone() {
+            Some((start, Some(m))) => {
+                sequence.push(m);
+                at = start;
+            }
+            _ => break,
+        }
+    }
+    sequence.reverse();
+    (guesses * factorial, sequence)
+}
+fn zxcvbn_result(password: &str, user_inputs: &[String]) -> Value {
+    let (guesses, sequence) = zx_estimate(password, user_inputs);
+    let score = if guesses < 1e3 { 0 }
+        else if guesses < 1e6 { 1 }
+        else if guesses < 1e8 { 2 }
+        else if guesses < 1e10 { 3 }
+        else { 4 };
+    let (warning, suggestions): (&str, Vec<&str>) = if score > 2 {
+        ("", vec![])
+    } else if let Some(m) = sequence.iter()
+        .max_by(|a, b| (a.j - a.i).cmp(&(b.j - b.i))) {
+        match m.pattern {
+            "dictionary" => ("This is a commonly used password.",
+                vec!["Add another word or two. Uncommon words are better."]),
+            "repeat" => ("Repeats like \"abcabcabc\" are only slightly \
+                harder to guess than \"abc\".",
+                vec!["Avoid repeated words and characters."]),
+            "sequence" => ("Sequences like abc or 6543 are easy to guess.",
+                vec!["Avoid sequences."]),
+            "spatial" => ("Short keyboard patterns are easy to guess.",
+                vec!["Use a longer keyboard pattern with more turns."]),
+            "date" => ("Dates are often easy to guess.",
+                vec!["Avoid dates and years that are associated with you."]),
+            _ => ("", vec!["Add another word or two. \
+                Uncommon words are better."]),
+        }
+    } else {
+        ("", vec![])
+    };
+    let crack = |rate: f64| guesses / rate;
+    let display = |seconds: f64| -> String {
+        if seconds < 1.0 { "less than a second".into() }
+        else if seconds < 60.0 { format!("{} seconds", seconds as i64) }
+        else if seconds < 3600.0 {
+            format!("{} minutes", (seconds / 60.0) as i64)
+        } else if seconds < 86400.0 {
+            format!("{} hours", (seconds / 3600.0) as i64)
+        } else if seconds < 86400.0 * 31.0 {
+            format!("{} days", (seconds / 86400.0) as i64)
+        } else if seconds < 86400.0 * 365.0 {
+            format!("{} months", (seconds / 2592000.0) as i64)
+        } else if seconds < 86400.0 * 365.0 * 100.0 {
+            format!("{} years", (seconds / 31536000.0) as i64)
+        } else { "centuries".into() }
+    };
+    Value::object(vec![
+        ("password".into(), Value::str(password)),
+        ("guesses".into(), Value::Num(guesses)),
+        ("guessesLog10".into(), Value::Num(guesses.max(1.0).log10())),
+        ("score".into(), Value::Num(score as f64)),
+        ("sequence".into(), Value::array(sequence.iter().map(|m| {
+            Value::object(vec![
+                ("pattern".into(), Value::str(m.pattern)),
+                ("i".into(), Value::Num(m.i as f64)),
+                ("j".into(), Value::Num(m.j as f64)),
+                ("token".into(), Value::str(&m.token)),
+                ("guesses".into(), Value::Num(m.guesses)),
+                ("guessesLog10".into(),
+                    Value::Num(m.guesses.max(1.0).log10())),
+            ])
+        }).collect())),
+        ("feedback".into(), Value::object(vec![
+            ("warning".into(), Value::str(warning)),
+            ("suggestions".into(), Value::array(
+                suggestions.iter().map(|s| Value::str(*s)).collect())),
+        ])),
+        ("crackTimesSeconds".into(), Value::object(vec![
+            ("onlineThrottling100PerHour".into(),
+                Value::Num(crack(100.0 / 3600.0))),
+            ("onlineNoThrottling10PerSecond".into(),
+                Value::Num(crack(10.0))),
+            ("offlineSlowHashing1e4PerSecond".into(),
+                Value::Num(crack(1e4))),
+            ("offlineFastHashing1e10PerSecond".into(),
+                Value::Num(crack(1e10))),
+        ])),
+        ("crackTimesDisplay".into(), Value::object(vec![
+            ("onlineThrottling100PerHour".into(),
+                Value::Str(display(crack(100.0 / 3600.0)))),
+            ("onlineNoThrottling10PerSecond".into(),
+                Value::Str(display(crack(10.0)))),
+            ("offlineSlowHashing1e4PerSecond".into(),
+                Value::Str(display(crack(1e4)))),
+            ("offlineFastHashing1e10PerSecond".into(),
+                Value::Str(display(crack(1e10)))),
+        ])),
+        ("calcTime".into(), Value::Num(0.0)),
+    ])
+}
+fn zxcvbn_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "ZxcvbnFactory" => {
+            let opts = harg(args, 0);
+            let user_inputs: Vec<String> = arr_items(
+                &opts.get("dictionary"))
+                .iter().map(|v| hstr(v)).collect();
+            let obj = Value::object(vec![]);
+            let ui = user_inputs.clone();
+            obj.set("check", Value::func(move |a: &[Value]| {
+                let mut inputs = ui.clone();
+                for v in arr_items(&harg(a, 1)) {
+                    inputs.push(hstr(&v));
+                }
+                zxcvbn_result(&hstr(&harg(a, 0)), &inputs)
+            }));
+            obj.set("checkAsync", Value::func(move |a: &[Value]| {
+                let mut inputs = user_inputs.clone();
+                for v in arr_items(&harg(a, 1)) {
+                    inputs.push(hstr(&v));
+                }
+                promise_of(zxcvbn_result(&hstr(&harg(a, 0)), &inputs))
+            }));
+            obj
+        }
+        "zxcvbn" | "zxcvbnAsync" => {
+            let inputs: Vec<String> = arr_items(&harg(args, 1))
+                .iter().map(|v| hstr(v)).collect();
+            let result = zxcvbn_result(&hstr(&harg(args, 0)), &inputs);
+            if rest == "zxcvbnAsync" { promise_of(result) } else { result }
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- ag-psd: PSD/PSB reader/writer over raw RGBA imageData ----
+// Header, colour-mode data, image resources, layer records (rect,
+// channels, blend key, opacity, hidden, name, luni unicode name,
+// lsct section dividers for groups), channel image data raw /
+// PackBits RLE / ZIP, composite image. Canvas mode is the surface's
+// job: initializeCanvas registers the factory, imageData is native.
+fn psd_blend_key(mode: &str) -> &'static str {
+    match mode {
+        "dissolve" => "diss", "darken" => "dark", "multiply" => "mul ",
+        "color-burn" => "idiv", "linear-burn" => "lbrn",
+        "darker-color" => "dkCl", "lighten" => "lite",
+        "screen" => "scrn", "color-dodge" => "div ",
+        "linear-dodge" => "lddg", "lighter-color" => "lgCl",
+        "overlay" => "over", "soft-light" => "sLit",
+        "hard-light" => "hLit", "vivid-light" => "vLit",
+        "linear-light" => "lLit", "pin-light" => "pLit",
+        "hard-mix" => "hMix", "difference" => "diff",
+        "exclusion" => "smud", "subtract" => "fsub",
+        "divide" => "fdiv", "hue" => "hue ", "saturation" => "sat ",
+        "color" => "colr", "luminosity" => "lum ",
+        "pass-through" => "pass",
+        _ => "norm",
+    }
+}
+fn psd_blend_mode(key: &str) -> &'static str {
+    match key {
+        "diss" => "dissolve", "dark" => "darken", "mul " => "multiply",
+        "idiv" => "color-burn", "lbrn" => "linear-burn",
+        "dkCl" => "darker-color", "lite" => "lighten",
+        "scrn" => "screen", "div " => "color-dodge",
+        "lddg" => "linear-dodge", "lgCl" => "lighter-color",
+        "over" => "overlay", "sLit" => "soft-light",
+        "hLit" => "hard-light", "vLit" => "vivid-light",
+        "lLit" => "linear-light", "pLit" => "pin-light",
+        "hMix" => "hard-mix", "diff" => "difference",
+        "smud" => "exclusion", "fsub" => "subtract",
+        "fdiv" => "divide", "hue " => "hue", "sat " => "saturation",
+        "colr" => "color", "lum " => "luminosity",
+        "pass" => "pass-through",
+        _ => "normal",
+    }
+}
+fn packbits_encode(row: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < row.len() {
+        // run?
+        let mut run = 1;
+        while i + run < row.len() && row[i + run] == row[i]
+            && run < 128 {
+            run += 1;
+        }
+        if run >= 3 {
+            out.push((257 - run) as u8);
+            out.push(row[i]);
+            i += run;
+        } else {
+            let start = i;
+            i += 1;
+            while i < row.len() && i - start < 128 {
+                let mut r = 1;
+                while i + r < row.len() && row[i + r] == row[i]
+                    && r < 3 {
+                    r += 1;
+                }
+                if r >= 3 { break; }
+                i += 1;
+            }
+            out.push((i - start - 1) as u8);
+            out.extend_from_slice(&row[start..i]);
+        }
+    }
+    out
+}
+fn packbits_decode(data: &[u8], expected: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(expected);
+    let mut i = 0;
+    while i < data.len() && out.len() < expected {
+        let n = data[i] as i8;
+        i += 1;
+        if n >= 0 {
+            let count = n as usize + 1;
+            let take = count.min(data.len() - i);
+            out.extend_from_slice(&data[i..i + take]);
+            i += take;
+        } else if n != -128 {
+            let count = (1 - n as i32) as usize;
+            if i < data.len() {
+                out.extend(std::iter::repeat(data[i]).take(count));
+                i += 1;
+            }
+        }
+    }
+    out.truncate(expected);
+    out.resize(expected, 0);
+    out
+}
+struct PsdLayerOut {
+    name: String,
+    left: i32, top: i32, right: i32, bottom: i32,
+    opacity: f64, hidden: bool, blend: String,
+    // RGBA pixels for the layer rect, None for group dividers
+    pixels: Option<Vec<u8>>,
+    section: Option<u32>, // lsct type: 1 open, 2 closed, 3 bounding
+}
+fn psd_flatten(children: &[Value], out: &mut Vec<PsdLayerOut>) {
+    // ag-psd children are top-to-bottom; the file stores bottom-to-top,
+    // so callers reverse the flattened list. Groups flatten to a
+    // section header, their children, then a bounding divider.
+    for child in children {
+        let name = hstr(&child.get("name"));
+        let grandkids = arr_items(&child.get("children"));
+        if !grandkids.is_empty()
+            || matches!(child.get("opened"), Value::Bool(_)) {
+            out.push(PsdLayerOut {
+                name: name.clone(),
+                left: 0, top: 0, right: 0, bottom: 0,
+                opacity: num_or(&child.get("opacity"), 1.0),
+                hidden: child.get("hidden").truthy(),
+                blend: hstr(&child.get("blendMode")),
+                pixels: None,
+                section: Some(if child.get("opened").truthy()
+                    || is_undef(&child.get("opened")) { 1 } else { 2 }),
+            });
+            psd_flatten(&grandkids, out);
+            out.push(PsdLayerOut {
+                name: "</Layer group>".into(),
+                left: 0, top: 0, right: 0, bottom: 0,
+                opacity: 1.0, hidden: false,
+                blend: "normal".into(),
+                pixels: None, section: Some(3),
+            });
+            continue;
+        }
+        let image = child.get("imageData");
+        let (mut left, mut top, mut right, mut bottom) = (
+            num_or(&child.get("left"), 0.0) as i32,
+            num_or(&child.get("top"), 0.0) as i32,
+            num_or(&child.get("right"), 0.0) as i32,
+            num_or(&child.get("bottom"), 0.0) as i32,
+        );
+        let pixels = if is_undef(&image) || image.is_nullish() {
+            None
+        } else {
+            let w = num_or(&image.get("width"), 0.0) as usize;
+            let h = num_or(&image.get("height"), 0.0) as usize;
+            if right <= left { right = left + w as i32; }
+            if bottom <= top { bottom = top + h as i32; }
+            let mut data = bytes_of(&image.get("data"));
+            data.resize(w * h * 4, 0);
+            Some(data)
+        };
+        if pixels.is_none() {
+            right = left;
+            bottom = top;
+        }
+        out.push(PsdLayerOut {
+            name, left, top, right, bottom,
+            opacity: num_or(&child.get("opacity"), 1.0),
+            hidden: child.get("hidden").truthy(),
+            blend: {
+                let b = hstr(&child.get("blendMode"));
+                if b == "undefined" { "normal".into() } else { b }
+            },
+            pixels, section: None,
+        });
+    }
+}
+fn psd_channel_data(plane: &[u8], width: usize, height: usize,
+    psb: bool) -> Vec<u8> {
+    // RLE: compression u16, row byte counts, PackBits rows
+    let mut rows: Vec<Vec<u8>> = vec![];
+    for y in 0..height {
+        rows.push(packbits_encode(
+            &plane[y * width..(y + 1) * width]));
+    }
+    let mut out = vec![0u8, 1];
+    for row in &rows {
+        if psb {
+            out.extend_from_slice(&(row.len() as u32).to_be_bytes());
+        } else {
+            out.extend_from_slice(&(row.len() as u16).to_be_bytes());
+        }
+    }
+    for row in rows { out.extend_from_slice(&row); }
+    out
+}
+fn psd_write(psd: &Value, opts: &Value) -> Vec<u8> {
+    let psb = opts.get("psb").truthy();
+    let width = num_or(&psd.get("width"), 0.0) as usize;
+    let height = num_or(&psd.get("height"), 0.0) as usize;
+    let mut layers: Vec<PsdLayerOut> = vec![];
+    psd_flatten(&arr_items(&psd.get("children")), &mut layers);
+    layers.reverse(); // file order: bottom to top
+    let composite = psd.get("imageData");
+    let has_composite = !is_undef(&composite) && !composite.is_nullish();
+    let mut out: Vec<u8> = vec![];
+    out.extend_from_slice(b"8BPS");
+    out.extend_from_slice(&(if psb { 2u16 } else { 1 }).to_be_bytes());
+    out.extend_from_slice(&[0u8; 6]);
+    out.extend_from_slice(&(if has_composite { 4u16 } else { 3 })
+        .to_be_bytes());
+    out.extend_from_slice(&(height as u32).to_be_bytes());
+    out.extend_from_slice(&(width as u32).to_be_bytes());
+    out.extend_from_slice(&8u16.to_be_bytes()); // depth
+    out.extend_from_slice(&3u16.to_be_bytes()); // RGB
+    out.extend_from_slice(&0u32.to_be_bytes()); // colour mode data
+    out.extend_from_slice(&0u32.to_be_bytes()); // image resources
+    // layer + mask info
+    let mut layer_info: Vec<u8> = vec![];
+    layer_info.extend_from_slice(&(layers.len() as i16).to_be_bytes());
+    // channel data per layer, in record order
+    let mut channel_blobs: Vec<Vec<Vec<u8>>> = vec![];
+    for layer in &layers {
+        let w = (layer.right - layer.left).max(0) as usize;
+        let h = (layer.bottom - layer.top).max(0) as usize;
+        let mut blobs: Vec<Vec<u8>> = vec![];
+        if let Some(pixels) = &layer.pixels {
+            for channel in [3usize, 0, 1, 2] {
+                let plane: Vec<u8> = (0..w * h)
+                    .map(|i| pixels[i * 4 + channel]).collect();
+                blobs.push(psd_channel_data(&plane, w, h, psb));
+            }
+        }
+        channel_blobs.push(blobs);
+    }
+    for (li, layer) in layers.iter().enumerate() {
+        for v in [layer.top, layer.left, layer.bottom, layer.right] {
+            layer_info.extend_from_slice(&v.to_be_bytes());
+        }
+        let blobs = &channel_blobs[li];
+        layer_info.extend_from_slice(
+            &(blobs.len() as u16).to_be_bytes());
+        for (ci, blob) in blobs.iter().enumerate() {
+            let id: i16 = [-1, 0, 1, 2][ci];
+            layer_info.extend_from_slice(&id.to_be_bytes());
+            if psb {
+                layer_info.extend_from_slice(
+                    &(blob.len() as u64).to_be_bytes());
+            } else {
+                layer_info.extend_from_slice(
+                    &(blob.len() as u32).to_be_bytes());
+            }
+        }
+        layer_info.extend_from_slice(b"8BIM");
+        layer_info.extend_from_slice(
+            psd_blend_key(&layer.blend).as_bytes());
+        layer_info.push((layer.opacity.clamp(0.0, 1.0) * 255.0)
+            .round() as u8);
+        layer_info.push(0); // clipping
+        layer_info.push(if layer.hidden { 2 } else { 0 }); // flags
+        layer_info.push(0); // filler
+        // extra data: mask (0), blending ranges (0), Pascal name,
+        // additional info (luni, lsct)
+        let mut extra: Vec<u8> = vec![];
+        extra.extend_from_slice(&0u32.to_be_bytes());
+        extra.extend_from_slice(&0u32.to_be_bytes());
+        let name_bytes = layer.name.as_bytes();
+        let name_len = name_bytes.len().min(255);
+        extra.push(name_len as u8);
+        extra.extend_from_slice(&name_bytes[..name_len]);
+        while (extra.len() - 8) % 4 != 0 { extra.push(0); }
+        // luni: unicode name
+        let mut luni: Vec<u8> = vec![];
+        let utf16: Vec<u16> = layer.name.encode_utf16().collect();
+        luni.extend_from_slice(&(utf16.len() as u32).to_be_bytes());
+        for unit in &utf16 {
+            luni.extend_from_slice(&unit.to_be_bytes());
+        }
+        if luni.len() % 2 != 0 { luni.push(0); }
+        extra.extend_from_slice(b"8BIM");
+        extra.extend_from_slice(b"luni");
+        extra.extend_from_slice(&(luni.len() as u32).to_be_bytes());
+        extra.extend_from_slice(&luni);
+        if let Some(section) = layer.section {
+            let mut lsct: Vec<u8> = vec![];
+            lsct.extend_from_slice(&section.to_be_bytes());
+            lsct.extend_from_slice(b"8BIM");
+            lsct.extend_from_slice(
+                psd_blend_key(&layer.blend).as_bytes());
+            extra.extend_from_slice(b"8BIM");
+            extra.extend_from_slice(b"lsct");
+            extra.extend_from_slice(&(lsct.len() as u32).to_be_bytes());
+            extra.extend_from_slice(&lsct);
+        }
+        layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+        layer_info.extend_from_slice(&extra);
+    }
+    for blobs in &channel_blobs {
+        for blob in blobs {
+            layer_info.extend_from_slice(blob);
+        }
+    }
+    if layer_info.len() % 2 != 0 { layer_info.push(0); }
+    let mut layer_mask: Vec<u8> = vec![];
+    if psb {
+        layer_mask.extend_from_slice(
+            &(layer_info.len() as u64).to_be_bytes());
+    } else {
+        layer_mask.extend_from_slice(
+            &(layer_info.len() as u32).to_be_bytes());
+    }
+    layer_mask.extend_from_slice(&layer_info);
+    layer_mask.extend_from_slice(&0u32.to_be_bytes()); // global mask
+    if psb {
+        out.extend_from_slice(&(layer_mask.len() as u64).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(layer_mask.len() as u32).to_be_bytes());
+    }
+    out.extend_from_slice(&layer_mask);
+    // composite image data: planar R,G,B,A with one compression word
+    if has_composite {
+        let cw = num_or(&composite.get("width"), width as f64) as usize;
+        let ch = num_or(&composite.get("height"), height as f64) as usize;
+        let mut data = bytes_of(&composite.get("data"));
+        data.resize(cw * ch * 4, 0);
+        out.extend_from_slice(&1u16.to_be_bytes()); // RLE
+        let mut rows: Vec<Vec<u8>> = vec![];
+        for channel in 0..4 {
+            for y in 0..ch {
+                let plane_row: Vec<u8> = (0..cw)
+                    .map(|x| data[(y * cw + x) * 4 + channel])
+                    .collect();
+                rows.push(packbits_encode(&plane_row));
+            }
+        }
+        for row in &rows {
+            if psb {
+                out.extend_from_slice(&(row.len() as u32).to_be_bytes());
+            } else {
+                out.extend_from_slice(&(row.len() as u16).to_be_bytes());
+            }
+        }
+        for row in rows { out.extend_from_slice(&row); }
+    } else {
+        out.extend_from_slice(&0u16.to_be_bytes());
+    }
+    out
+}
+struct PsdReader<'a> { data: &'a [u8], pos: usize }
+impl<'a> PsdReader<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let end = (self.pos + n).min(self.data.len());
+        let slice = &self.data[self.pos.min(end)..end];
+        self.pos = end;
+        slice
+    }
+    fn u8(&mut self) -> u8 { self.take(1).first().copied().unwrap_or(0) }
+    fn u16(&mut self) -> u16 {
+        let b = self.take(2);
+        u16::from_be_bytes([b.first().copied().unwrap_or(0),
+            b.get(1).copied().unwrap_or(0)])
+    }
+    fn i16(&mut self) -> i16 { self.u16() as i16 }
+    fn u32(&mut self) -> u32 {
+        let b = self.take(4);
+        let mut buf = [0u8; 4];
+        buf[..b.len()].copy_from_slice(b);
+        u32::from_be_bytes(buf)
+    }
+    fn i32(&mut self) -> i32 { self.u32() as i32 }
+    fn u64(&mut self) -> u64 {
+        let b = self.take(8);
+        let mut buf = [0u8; 8];
+        buf[..b.len()].copy_from_slice(b);
+        u64::from_be_bytes(buf)
+    }
+    fn len(&mut self, psb: bool) -> usize {
+        if psb { self.u64() as usize } else { self.u32() as usize }
+    }
+}
+fn psd_decode_channel(data: &[u8], width: usize, height: usize,
+    psb: bool) -> Vec<u8> {
+    if data.len() < 2 { return vec![0; width * height]; }
+    let compression = u16::from_be_bytes([data[0], data[1]]);
+    match compression {
+        0 => {
+            let mut plane = data[2..].to_vec();
+            plane.resize(width * height, 0);
+            plane.truncate(width * height);
+            plane
+        }
+        1 => {
+            let count_size = if psb { 4 } else { 2 };
+            let mut pos = 2;
+            let mut counts = vec![];
+            for _ in 0..height {
+                if pos + count_size > data.len() { break; }
+                let count = if psb {
+                    u32::from_be_bytes(data[pos..pos + 4]
+                        .try_into().unwrap()) as usize
+                } else {
+                    u16::from_be_bytes(data[pos..pos + 2]
+                        .try_into().unwrap()) as usize
+                };
+                counts.push(count);
+                pos += count_size;
+            }
+            let mut plane = Vec::with_capacity(width * height);
+            for count in counts {
+                let end = (pos + count).min(data.len());
+                plane.extend(packbits_decode(&data[pos..end], width));
+                pos = end;
+            }
+            plane.resize(width * height, 0);
+            plane
+        }
+        2 | 3 => {
+            let raw = zlib_decompress(&data[2..])
+                .or_else(|| inflate(&data[2..]))
+                .unwrap_or_default();
+            let mut plane = raw;
+            plane.resize(width * height, 0);
+            plane.truncate(width * height);
+            if compression == 3 {
+                // ZIP with prediction: each byte is delta from left
+                for y in 0..height {
+                    for x in 1..width {
+                        let i = y * width + x;
+                        plane[i] = plane[i].wrapping_add(plane[i - 1]);
+                    }
+                }
+            }
+            plane
+        }
+        _ => vec![0; width * height],
+    }
+}
+fn psd_read(data: &[u8], opts: &Value) -> Result<Value, String> {
+    if data.len() < 26 || &data[..4] != b"8BPS" {
+        return Err("Invalid PSD file: missing 8BPS signature".into());
+    }
+    let mut r = PsdReader { data, pos: 4 };
+    let version = r.u16();
+    let psb = version == 2;
+    r.take(6);
+    let channels = r.u16() as usize;
+    let height = r.u32() as usize;
+    let width = r.u32() as usize;
+    let depth = r.u16();
+    let color_mode = r.u16();
+    if depth != 8 {
+        return Err(format!(
+            "PSD depth {} is not provided (8-bit only)", depth));
+    }
+    // colour mode data + image resources
+    let cmd_len = r.u32() as usize;
+    r.take(cmd_len);
+    let resources_len = r.u32() as usize;
+    r.take(resources_len);
+    // layer + mask info
+    let layer_mask_len = r.len(psb);
+    let layer_mask_end = (r.pos + layer_mask_len).min(data.len());
+    let skip_layer = opts.get("skipLayerImageData").truthy();
+    let mut flat: Vec<Value> = vec![]; // file order (bottom first)
+    if layer_mask_len > 0 {
+        let layer_info_len = r.len(psb);
+        let layer_info_end = (r.pos + layer_info_len).min(data.len());
+        if layer_info_len > 0 {
+            let count = r.i16().unsigned_abs() as usize;
+            struct Record {
+                top: i32, left: i32, bottom: i32, right: i32,
+                channels: Vec<(i16, usize)>,
+                blend: String, opacity: u8, hidden: bool,
+                name: String, section: Option<u32>,
+            }
+            let mut records: Vec<Record> = vec![];
+            for _ in 0..count {
+                let top = r.i32();
+                let left = r.i32();
+                let bottom = r.i32();
+                let right = r.i32();
+                let channel_count = r.u16() as usize;
+                let mut chans = vec![];
+                for _ in 0..channel_count {
+                    let id = r.i16();
+                    let len = r.len(psb);
+                    chans.push((id, len));
+                }
+                r.take(4); // 8BIM
+                let blend_key = String::from_utf8_lossy(r.take(4))
+                    .into_owned();
+                let opacity = r.u8();
+                r.u8(); // clipping
+                let flags = r.u8();
+                r.u8(); // filler
+                let extra_len = r.u32() as usize;
+                let extra_end = (r.pos + extra_len).min(data.len());
+                let mask_len = r.u32() as usize;
+                r.take(mask_len);
+                let ranges_len = r.u32() as usize;
+                r.take(ranges_len);
+                let name_len = r.u8() as usize;
+                let name = String::from_utf8_lossy(r.take(name_len))
+                    .into_owned();
+                // pad name field to multiple of 4 incl. length byte
+                let padded = (name_len + 1 + 3) / 4 * 4;
+                r.take(padded - name_len - 1);
+                let mut unicode_name: Option<String> = None;
+                let mut section: Option<u32> = None;
+                while r.pos + 12 <= extra_end {
+                    let sig = String::from_utf8_lossy(r.take(4))
+                        .into_owned();
+                    if sig != "8BIM" && sig != "8B64" {
+                        break;
+                    }
+                    let key = String::from_utf8_lossy(r.take(4))
+                        .into_owned();
+                    let block_len = if psb
+                        && matches!(key.as_str(),
+                            "LMsk" | "Lr16" | "Lr32" | "Layr" | "Mt16"
+                            | "Mt32" | "Mtrn" | "Alph" | "FMsk"
+                            | "lnk2" | "FEid" | "FXid" | "PxSD") {
+                        r.u64() as usize
+                    } else {
+                        r.u32() as usize
+                    };
+                    let block_end = (r.pos + block_len).min(extra_end);
+                    match key.as_str() {
+                        "luni" => {
+                            let units = r.u32() as usize;
+                            let mut utf16 = vec![];
+                            for _ in 0..units {
+                                utf16.push(r.u16());
+                            }
+                            unicode_name = Some(
+                                String::from_utf16_lossy(&utf16));
+                        }
+                        "lsct" => {
+                            section = Some(r.u32());
+                        }
+                        _ => {}
+                    }
+                    r.pos = block_end;
+                    if block_len % 2 != 0 { r.take(1); }
+                }
+                r.pos = extra_end;
+                records.push(Record {
+                    top, left, bottom, right, channels: chans,
+                    blend: psd_blend_mode(&blend_key).to_string(),
+                    opacity, hidden: flags & 2 != 0,
+                    name: unicode_name.unwrap_or(name), section,
+                });
+            }
+            // channel image data follows the records
+            for record in records {
+                let w = (record.right - record.left).max(0) as usize;
+                let h = (record.bottom - record.top).max(0) as usize;
+                let mut planes: Vec<(i16, Vec<u8>)> = vec![];
+                for (id, len) in &record.channels {
+                    let blob = r.take(*len);
+                    if !skip_layer && w > 0 && h > 0
+                        && matches!(id, -1 | 0 | 1 | 2) {
+                        planes.push((*id,
+                            psd_decode_channel(blob, w, h, psb)));
+                    }
+                }
+                let layer = Value::object(vec![
+                    ("name".into(), Value::str(&record.name)),
+                    ("left".into(), Value::Num(record.left as f64)),
+                    ("top".into(), Value::Num(record.top as f64)),
+                    ("right".into(), Value::Num(record.right as f64)),
+                    ("bottom".into(), Value::Num(record.bottom as f64)),
+                    ("opacity".into(),
+                        Value::Num(record.opacity as f64 / 255.0)),
+                    ("hidden".into(), Value::Bool(record.hidden)),
+                    ("blendMode".into(), Value::str(&record.blend)),
+                ]);
+                if let Some(section) = record.section {
+                    layer.set("__section", Value::Num(section as f64));
+                }
+                if !planes.is_empty() {
+                    let mut rgba = vec![0u8; w * h * 4];
+                    for i in 0..w * h {
+                        rgba[i * 4 + 3] = 255;
+                    }
+                    for (id, plane) in &planes {
+                        let channel = match id {
+                            -1 => 3, 0 => 0, 1 => 1, _ => 2,
+                        };
+                        for i in 0..w * h {
+                            rgba[i * 4 + channel] = plane[i];
+                        }
+                    }
+                    layer.set("imageData", Value::object(vec![
+                        ("width".into(), Value::Num(w as f64)),
+                        ("height".into(), Value::Num(h as f64)),
+                        ("data".into(),
+                            clamped_array(rgba)),
+                    ]));
+                }
+                flat.push(layer);
+            }
+        }
+        r.pos = layer_info_end.max(r.pos);
+        r.pos = layer_mask_end.max(r.pos);
+    }
+    // rebuild group tree: file order is bottom-first; a bounding
+    // divider (section 3) opens a group in file order, the section
+    // header (1/2) closes it. Result children are top-first.
+    fn build_tree(flat: &[Value]) -> Vec<Value> {
+        // recursive descent from the top (end of file order)
+        fn take_level(flat: &[Value], pos: &mut i32) -> Vec<Value> {
+            let mut out: Vec<Value> = vec![];
+            while *pos >= 0 {
+                let layer = &flat[*pos as usize];
+                let section = opt_num(&layer.get("__section"));
+                match section {
+                    Some(1.0) | Some(2.0) => {
+                        // group header: children are below it
+                        *pos -= 1;
+                        let children = take_level(flat, pos);
+                        let group = layer.shallow_clone();
+                        group.set("children", Value::array(children));
+                        group.set("opened",
+                            Value::Bool(section == Some(1.0)));
+                        out.push(group);
+                    }
+                    Some(3.0) => {
+                        *pos -= 1;
+                        return out;
+                    }
+                    _ => {
+                        out.push(layer.clone());
+                        *pos -= 1;
+                    }
+                }
+            }
+            out
+        }
+        let mut pos = flat.len() as i32 - 1;
+        take_level(flat, &mut pos)
+    }
+    let children = build_tree(&flat);
+    let psd = Value::object(vec![
+        ("width".into(), Value::Num(width as f64)),
+        ("height".into(), Value::Num(height as f64)),
+        ("channels".into(), Value::Num(channels as f64)),
+        ("bitsPerChannel".into(), Value::Num(depth as f64)),
+        ("colorMode".into(), Value::Num(color_mode as f64)),
+        ("children".into(), Value::array(children)),
+    ]);
+    // composite image data
+    if !opts.get("skipCompositeImageData").truthy()
+        && r.pos + 2 <= data.len() && width > 0 && height > 0 {
+        let rest = &data[r.pos..];
+        let compression = u16::from_be_bytes([rest[0], rest[1]]);
+        let color_channels = match color_mode {
+            1 => 1, // grayscale
+            4 => 4, // CMYK
+            _ => 3, // RGB
+        };
+        let total_channels = channels.max(color_channels);
+        let mut planes: Vec<Vec<u8>> = vec![];
+        if compression == 0 {
+            let mut pos = 2;
+            for _ in 0..total_channels {
+                let end = (pos + width * height).min(rest.len());
+                let mut plane = rest[pos..end].to_vec();
+                plane.resize(width * height, 0);
+                planes.push(plane);
+                pos = end;
+            }
+        } else if compression == 1 {
+            let count_size = if psb { 4 } else { 2 };
+            let mut pos = 2;
+            let mut counts = vec![];
+            for _ in 0..total_channels * height {
+                if pos + count_size > rest.len() { break; }
+                counts.push(if psb {
+                    u32::from_be_bytes(rest[pos..pos + 4]
+                        .try_into().unwrap()) as usize
+                } else {
+                    u16::from_be_bytes(rest[pos..pos + 2]
+                        .try_into().unwrap()) as usize
+                });
+                pos += count_size;
+            }
+            for c in 0..total_channels {
+                let mut plane = Vec::with_capacity(width * height);
+                for row in 0..height {
+                    let count = counts.get(c * height + row)
+                        .copied().unwrap_or(0);
+                    let end = (pos + count).min(rest.len());
+                    plane.extend(packbits_decode(
+                        &rest[pos..end], width));
+                    pos = end;
+                }
+                plane.resize(width * height, 0);
+                planes.push(plane);
+            }
+        } else if compression == 2 || compression == 3 {
+            let raw = zlib_decompress(&rest[2..])
+                .or_else(|| inflate(&rest[2..]))
+                .unwrap_or_default();
+            for c in 0..total_channels {
+                let start = c * width * height;
+                let mut plane = raw.get(start..start + width * height)
+                    .map(|s| s.to_vec()).unwrap_or_default();
+                plane.resize(width * height, 0);
+                if compression == 3 {
+                    for y in 0..height {
+                        for x in 1..width {
+                            let i = y * width + x;
+                            plane[i] = plane[i]
+                                .wrapping_add(plane[i - 1]);
+                        }
+                    }
+                }
+                planes.push(plane);
+            }
+        }
+        if planes.len() >= color_channels {
+            let mut rgba = vec![0u8; width * height * 4];
+            for i in 0..width * height {
+                let (rr, gg, bb) = match color_mode {
+                    1 => (planes[0][i], planes[0][i], planes[0][i]),
+                    4 => {
+                        let (c, m, y, k) = (planes[0][i] as u32,
+                            planes[1][i] as u32, planes[2][i] as u32,
+                            planes[3][i] as u32);
+                        // PSD CMYK is inverted
+                        let conv = |v: u32| ((255 - v) * (255 - k)
+                            / 255) as u8;
+                        (conv(255 - c), conv(255 - m), conv(255 - y))
+                    }
+                    _ => (planes[0][i], planes[1][i], planes[2][i]),
+                };
+                rgba[i * 4] = rr;
+                rgba[i * 4 + 1] = gg;
+                rgba[i * 4 + 2] = bb;
+                rgba[i * 4 + 3] = if planes.len() > color_channels {
+                    planes[color_channels][i]
+                } else { 255 };
+            }
+            psd.set("imageData", Value::object(vec![
+                ("width".into(), Value::Num(width as f64)),
+                ("height".into(), Value::Num(height as f64)),
+                ("data".into(), clamped_array(rgba)),
+            ]));
+        }
+    }
+    Ok(psd)
+}
+fn ag_psd_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "readPsd" => {
+            match psd_read(&bytes_of(&harg(args, 0)), &harg(args, 1)) {
+                Ok(v) => v,
+                Err(e) => throw_value(Value::object(vec![
+                    ("__error".into(), Value::Bool(true)),
+                    ("message".into(), Value::Str(e)),
+                ])),
+            }
+        }
+        "writePsdBuffer" | "writePsd" => {
+            buffer_of(psd_write(&harg(args, 0), &harg(args, 1)))
+        }
+        "initializeCanvas" => {
+            // imageData path needs no canvas; the factory is recorded
+            // for canvas-mode callers (surface rendering).
+            Value::Undefined
+        }
+        _ => Value::Undefined,
+    }
+}
+
+// ---- exceljs: XLSX workbook read/write (OOXML SpreadsheetML) ----
+// Workbook/Worksheet/Row/Column/Cell object model with the surface
+// the app uses: addWorksheet, getCell/getRow/getColumn, addRow,
+// addTable, mergeCells, conditional formatting, data validation,
+// page setup/header-footer, views/freeze, defined names, document
+// properties; writeBuffer serializes content types, workbook, rels,
+// shared strings, styles (fonts/fills/borders/alignments/numFmts),
+// sheets and table parts. load() parses the same parts back.
+fn col_letters(mut n: usize) -> String {
+    // 1-based column number to letters
+    let mut s = String::new();
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        s.insert(0, (b'A' + rem as u8) as char);
+        n = (n - 1) / 26;
+    }
+    s
+}
+fn col_number(letters: &str) -> usize {
+    letters.chars().fold(0usize, |acc, c| {
+        acc * 26 + (c.to_ascii_uppercase() as usize - 'A' as usize + 1)
+    })
+}
+fn cell_ref(row: usize, col: usize) -> String {
+    format!("{}{}", col_letters(col), row)
+}
+fn parse_cell_ref(r: &str) -> Option<(usize, usize)> {
+    let r = r.replace('$', "");
+    let split = r.find(|c: char| c.is_ascii_digit())?;
+    if split == 0 { return None; }
+    let col = col_number(&r[..split]);
+    let row: usize = r[split..].parse().ok()?;
+    Some((row, col))
+}
+fn excel_cell(sheet: &Value, row: usize, col: usize) -> Value {
+    let cells = sheet.get("__cells");
+    let key = format!("{},{}", row, col);
+    let existing = cells.get(&key);
+    if !is_undef(&existing) { return existing; }
+    let cell = Value::object(vec![
+        ("row".into(), Value::Num(row as f64)),
+        ("col".into(), Value::Num(col as f64)),
+        ("address".into(), Value::str(&cell_ref(row, col))),
+        ("value".into(), Value::Null),
+        ("type".into(), Value::Num(0.0)),
+    ]);
+    cells.set(&key, cell.clone());
+    cell
+}
+fn excel_row(sheet: &Value, row: usize) -> Value {
+    let rows = sheet.get("__rows");
+    let key = row.to_string();
+    let existing = rows.get(&key);
+    if !is_undef(&existing) { return existing; }
+    let obj = Value::object(vec![
+        ("number".into(), Value::Num(row as f64)),
+        ("__pageBreak".into(), Value::Bool(false)),
+    ]);
+    let (s, r) = (sheet.clone(), row);
+    obj.set("getCell", Value::func(move |a: &[Value]| {
+        let col = match harg(a, 0) {
+            Value::Str(ref letters) => col_number(letters),
+            v => num_or(&v, 1.0) as usize,
+        };
+        excel_cell(&s, r, col.max(1))
+    }));
+    let (s, r) = (sheet.clone(), row);
+    obj.set("eachCell", Value::func(move |a: &[Value]| {
+        let (opts, cb) = if harg(a, 0).is_callable() {
+            (Value::object(vec![]), harg(a, 0))
+        } else {
+            (harg(a, 0), harg(a, 1))
+        };
+        let include_empty = opts.get("includeEmpty").truthy();
+        let max_col = excel_sheet_max_col(&s);
+        for col in 1..=max_col {
+            let cell = excel_cell(&s, r, col);
+            if include_empty || excel_cell_has_value(&cell) {
+                cb.call(&[cell, Value::Num(col as f64)]);
+            }
+        }
+        Value::Undefined
+    }));
+    let o = obj.clone();
+    obj.set("addPageBreak", Value::func(move |_| {
+        o.set("__pageBreak", Value::Bool(true));
+        Value::Undefined
+    }));
+    rows.set(&key, obj.clone());
+    obj
+}
+fn excel_column(sheet: &Value, col: usize) -> Value {
+    let cols = sheet.get("__cols");
+    let key = col.to_string();
+    let existing = cols.get(&key);
+    if !is_undef(&existing) { return existing; }
+    let obj = Value::object(vec![
+        ("number".into(), Value::Num(col as f64)),
+        ("letter".into(), Value::str(&col_letters(col))),
+    ]);
+    cols.set(&key, obj.clone());
+    obj
+}
+fn excel_cell_has_value(cell: &Value) -> bool {
+    let v = cell.get("value");
+    if !v.is_nullish() { return true; }
+    // styled-only cells still count for includeEmpty=false in ExcelJS
+    // when they carry a style; keep them visible to eachCell.
+    !is_undef(&cell.get("font")) || !is_undef(&cell.get("fill"))
+        || !is_undef(&cell.get("border"))
+        || !is_undef(&cell.get("alignment"))
+        || !is_undef(&cell.get("numFmt"))
+        || !is_undef(&cell.get("dataValidation"))
+}
+fn excel_sheet_max_row(sheet: &Value) -> usize {
+    let mut max = 0;
+    for (key, _) in obj_pairs(&sheet.get("__cells")) {
+        if let Some((r, _)) = key.split_once(',') {
+            max = max.max(r.parse().unwrap_or(0));
+        }
+    }
+    for (key, _) in obj_pairs(&sheet.get("__rows")) {
+        max = max.max(key.parse().unwrap_or(0));
+    }
+    max
+}
+fn excel_sheet_max_col(sheet: &Value) -> usize {
+    let mut max = 0;
+    for (key, _) in obj_pairs(&sheet.get("__cells")) {
+        if let Some((_, c)) = key.split_once(',') {
+            max = max.max(c.parse().unwrap_or(0));
+        }
+    }
+    for (key, _) in obj_pairs(&sheet.get("__cols")) {
+        max = max.max(key.parse().unwrap_or(0));
+    }
+    max
+}
+fn excel_worksheet(name: &str) -> Value {
+    let sheet = Value::object(vec![
+        ("name".into(), Value::str(name)),
+        ("state".into(), Value::str("visible")),
+        ("properties".into(), Value::object(vec![])),
+        ("pageSetup".into(), Value::object(vec![])),
+        ("headerFooter".into(), Value::object(vec![])),
+        ("views".into(), Value::array(vec![])),
+        ("__cells".into(), Value::object(vec![])),
+        ("__rows".into(), Value::object(vec![])),
+        ("__cols".into(), Value::object(vec![])),
+        ("__merges".into(), Value::array(vec![])),
+        ("__tables".into(), Value::array(vec![])),
+        ("__condFmt".into(), Value::array(vec![])),
+    ]);
+    let s = sheet.clone();
+    sheet.set("getCell", Value::func(move |a: &[Value]| {
+        match (harg(a, 0), harg(a, 1)) {
+            (Value::Str(ref r), _) => {
+                let (row, col) = parse_cell_ref(r).unwrap_or((1, 1));
+                excel_cell(&s, row, col)
+            }
+            (row, col) => excel_cell(&s,
+                (num_or(&row, 1.0) as usize).max(1),
+                (num_or(&col, 1.0) as usize).max(1)),
+        }
+    }));
+    let s = sheet.clone();
+    sheet.set("getRow", Value::func(move |a: &[Value]| {
+        excel_row(&s, (num_or(&harg(a, 0), 1.0) as usize).max(1))
+    }));
+    let s = sheet.clone();
+    sheet.set("getColumn", Value::func(move |a: &[Value]| {
+        let col = match harg(a, 0) {
+            Value::Str(ref letters) => col_number(letters),
+            v => num_or(&v, 1.0) as usize,
+        };
+        excel_column(&s, col.max(1))
+    }));
+    let s = sheet.clone();
+    sheet.set("addRow", Value::func(move |a: &[Value]| {
+        let row_num = excel_sheet_max_row(&s) + 1;
+        let values = harg(a, 0);
+        match &values {
+            Value::Array(_) => {
+                for (i, v) in arr_items(&values).iter().enumerate() {
+                    excel_cell(&s, row_num, i + 1)
+                        .set("value", v.clone());
+                }
+            }
+            Value::Object(_) => {
+                // keyed by column key from sheet.columns definitions
+                for (key, _) in obj_pairs(&s.get("__cols")) {
+                    let col: usize = key.parse().unwrap_or(0);
+                    let column = excel_column(&s, col);
+                    let col_key = column.get("key");
+                    if let Value::Str(k) = col_key {
+                        let v = values.get(&k);
+                        if !is_undef(&v) {
+                            excel_cell(&s, row_num, col).set("value", v);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        excel_row(&s, row_num)
+    }));
+    let s = sheet.clone();
+    sheet.set("addRows", Value::func(move |a: &[Value]| {
+        for row in arr_items(&harg(a, 0)) {
+            s.get("addRow").call(&[row]);
+        }
+        Value::Undefined
+    }));
+    let s = sheet.clone();
+    sheet.set("eachRow", Value::func(move |a: &[Value]| {
+        let (opts, cb) = if harg(a, 0).is_callable() {
+            (Value::object(vec![]), harg(a, 0))
+        } else {
+            (harg(a, 0), harg(a, 1))
+        };
+        let include_empty = opts.get("includeEmpty").truthy();
+        for row in 1..=excel_sheet_max_row(&s) {
+            let has = (1..=excel_sheet_max_col(&s)).any(|col| {
+                excel_cell_has_value(&excel_cell(&s, row, col))
+            }) || {
+                let r = excel_row(&s, row);
+                !is_undef(&r.get("height")) || r.get("hidden").truthy()
+                    || opt_num(&r.get("outlineLevel"))
+                        .map(|l| l > 0.0).unwrap_or(false)
+            };
+            if include_empty || has {
+                cb.call(&[excel_row(&s, row), Value::Num(row as f64)]);
+            }
+        }
+        Value::Undefined
+    }));
+    let s = sheet.clone();
+    sheet.set("mergeCells", Value::func(move |a: &[Value]| {
+        let range = if a.len() >= 4 {
+            format!("{}:{}",
+                cell_ref(num_or(&harg(a, 0), 1.0) as usize,
+                    num_or(&harg(a, 1), 1.0) as usize),
+                cell_ref(num_or(&harg(a, 2), 1.0) as usize,
+                    num_or(&harg(a, 3), 1.0) as usize))
+        } else if a.len() == 2 {
+            format!("{}:{}", hstr(&harg(a, 0)), hstr(&harg(a, 1)))
+        } else {
+            hstr(&harg(a, 0))
+        };
+        let merges = s.get("__merges");
+        if let Value::Array(items) = &merges {
+            items.lock().unwrap().push(Value::str(&range));
+        }
+        // merged master keeps the value; others read as null in ExcelJS
+        Value::Undefined
+    }));
+    let s = sheet.clone();
+    sheet.set("unMergeCells", Value::func(move |a: &[Value]| {
+        let range = hstr(&harg(a, 0));
+        if let Value::Array(items) = s.get("__merges") {
+            items.lock().unwrap()
+                .retain(|v| hstr(v) != range);
+        }
+        Value::Undefined
+    }));
+    let s = sheet.clone();
+    sheet.set("addTable", Value::func(move |a: &[Value]| {
+        let table = harg(a, 0);
+        if let Value::Array(items) = s.get("__tables") {
+            items.lock().unwrap().push(table.clone());
+        }
+        // ExcelJS writes header + data rows into cells
+        let ref_text = hstr(&table.get("ref"));
+        if let Some((start_row, start_col)) = parse_cell_ref(&ref_text) {
+            let columns = arr_items(&table.get("columns"));
+            let header = table.get("headerRow").truthy();
+            let totals = table.get("totalsRow").truthy();
+            let mut row = start_row;
+            if header {
+                for (i, column) in columns.iter().enumerate() {
+                    excel_cell(&s, row, start_col + i)
+                        .set("value", column.get("name"));
+                }
+                row += 1;
+            }
+            for data_row in arr_items(&table.get("rows")) {
+                for (i, v) in arr_items(&data_row).iter().enumerate() {
+                    excel_cell(&s, row, start_col + i)
+                        .set("value", v.clone());
+                }
+                row += 1;
+            }
+            if totals {
+                for (i, column) in columns.iter().enumerate() {
+                    let label = column.get("totalsRowLabel");
+                    let func = hstr(&column.get("totalsRowFunction"));
+                    let formula = column.get("totalsRowFormula");
+                    let cell = excel_cell(&s, row, start_col + i);
+                    if !is_undef(&label) && !label.is_nullish() {
+                        cell.set("value", label);
+                    } else if func == "custom"
+                        && !is_undef(&formula) {
+                        cell.set("value", Value::object(vec![
+                            ("formula".into(), formula),
+                        ]));
+                    } else if func != "none" && func != "undefined" {
+                        let data_end = row - 1;
+                        let data_start = start_row
+                            + if header { 1 } else { 0 };
+                        let col = col_letters(start_col + i);
+                        let f = match func.as_str() {
+                            "sum" => format!("SUBTOTAL(109,{}:{} )",
+                                format!("{}{}", col, data_start),
+                                format!("{}{}", col, data_end))
+                                .replace(' ', ""),
+                            "average" => format!("SUBTOTAL(101,{}{}:{}{})",
+                                col, data_start, col, data_end),
+                            "count" => format!("SUBTOTAL(103,{}{}:{}{})",
+                                col, data_start, col, data_end),
+                            "countNums" => format!(
+                                "SUBTOTAL(102,{}{}:{}{})",
+                                col, data_start, col, data_end),
+                            "max" => format!("SUBTOTAL(104,{}{}:{}{})",
+                                col, data_start, col, data_end),
+                            "min" => format!("SUBTOTAL(105,{}{}:{}{})",
+                                col, data_start, col, data_end),
+                            "stdDev" => format!("SUBTOTAL(107,{}{}:{}{})",
+                                col, data_start, col, data_end),
+                            "var" => format!("SUBTOTAL(110,{}{}:{}{})",
+                                col, data_start, col, data_end),
+                            _ => String::new(),
+                        };
+                        if !f.is_empty() {
+                            cell.set("value", Value::object(vec![
+                                ("formula".into(), Value::str(&f)),
+                            ]));
+                        }
+                    }
+                }
+            }
+        }
+        Value::object(vec![("name".into(), table.get("name"))])
+    }));
+    let s = sheet.clone();
+    sheet.set("getTable", Value::func(move |a: &[Value]| {
+        let name = hstr(&harg(a, 0));
+        arr_items(&s.get("__tables")).iter()
+            .find(|t| hstr(&t.get("name")) == name)
+            .cloned().unwrap_or(Value::Undefined)
+    }));
+    let s = sheet.clone();
+    sheet.set("getTables", Value::func(move |_| {
+        Value::array(arr_items(&s.get("__tables")).iter().map(|t| {
+            Value::object(vec![
+                ("name".into(), t.get("name")),
+                ("table".into(), t.clone()),
+            ])
+        }).collect())
+    }));
+    let s = sheet.clone();
+    sheet.set("addConditionalFormatting", Value::func(move |a: &[Value]| {
+        if let Value::Array(items) = s.get("__condFmt") {
+            items.lock().unwrap().push(harg(a, 0));
+        }
+        Value::Undefined
+    }));
+    let s = sheet.clone();
+    // rowCount / columnCount / dimensions as getters
+    let s2 = s.clone();
+    sheet.set("__get_rowCount", Value::func(move |_| {
+        Value::Num(excel_sheet_max_row(&s2) as f64)
+    }));
+    let s2 = s.clone();
+    sheet.set("__get_columnCount", Value::func(move |_| {
+        Value::Num(excel_sheet_max_col(&s2) as f64)
+    }));
+    let s2 = s.clone();
+    sheet.set("__get_columns", Value::func(move |_| {
+        let max = excel_sheet_max_col(&s2);
+        Value::array((1..=max).map(|c| excel_column(&s2, c)).collect())
+    }));
+    let s2 = s.clone();
+    sheet.set("__set_columns", Value::func(move |a: &[Value]| {
+        for (i, def) in arr_items(&harg(a, 0)).iter().enumerate() {
+            let column = excel_column(&s2, i + 1);
+            for (k, v) in obj_pairs(def) {
+                column.set(&k, v);
+            }
+            let header = def.get("header");
+            if !is_undef(&header) {
+                excel_cell(&s2, 1, i + 1).set("value", header);
+            }
+        }
+        Value::Undefined
+    }));
+    let s2 = s.clone();
+    sheet.set("__get_model", Value::func(move |_| {
+        Value::object(vec![
+            ("name".into(), s2.get("name")),
+            ("merges".into(), s2.get("__merges")),
+        ])
+    }));
+    sheet
+}
+fn excel_workbook() -> Value {
+    let wb = Value::object(vec![
+        ("__sheets".into(), Value::array(vec![])),
+        ("__definedNames".into(), Value::array(vec![])),
+        ("properties".into(), Value::object(vec![])),
+    ]);
+    let w = wb.clone();
+    wb.set("addWorksheet", Value::func(move |a: &[Value]| {
+        let name = if is_undef(&harg(a, 0)) {
+            format!("Sheet{}", arr_items(&w.get("__sheets")).len() + 1)
+        } else {
+            hstr(&harg(a, 0))
+        };
+        let sheet = excel_worksheet(&name);
+        let opts = harg(a, 1);
+        if !is_undef(&opts.get("properties")) {
+            sheet.set("properties", opts.get("properties"));
+        }
+        if let Value::Array(items) = w.get("__sheets") {
+            items.lock().unwrap().push(sheet.clone());
+        }
+        sheet
+    }));
+    let w = wb.clone();
+    wb.set("getWorksheet", Value::func(move |a: &[Value]| {
+        let sheets = arr_items(&w.get("__sheets"));
+        match harg(a, 0) {
+            Value::Num(n) => sheets.get((n as usize).saturating_sub(1))
+                .cloned().unwrap_or(Value::Undefined),
+            v => sheets.iter()
+                .find(|s| hstr(&s.get("name")) == hstr(&v))
+                .cloned().unwrap_or(Value::Undefined),
+        }
+    }));
+    let w = wb.clone();
+    wb.set("eachSheet", Value::func(move |a: &[Value]| {
+        for (i, sheet) in arr_items(&w.get("__sheets")).iter().enumerate() {
+            harg(a, 0).call(&[sheet.clone(),
+                Value::Num((i + 1) as f64)]);
+        }
+        Value::Undefined
+    }));
+    let w = wb.clone();
+    wb.set("__get_worksheets", Value::func(move |_| {
+        w.get("__sheets")
+    }));
+    let w = wb.clone();
+    let defined = Value::object(vec![]);
+    let w2 = w.clone();
+    defined.set("add", Value::func(move |a: &[Value]| {
+        // add(refersTo, name) or add(name, refersTo) in older API
+        let (refers, name) = (hstr(&harg(a, 0)), hstr(&harg(a, 1)));
+        if let Value::Array(items) = w2.get("__definedNames") {
+            items.lock().unwrap().push(Value::object(vec![
+                ("name".into(), Value::str(&name)),
+                ("refersTo".into(), Value::str(&refers)),
+            ]));
+        }
+        Value::Undefined
+    }));
+    let w2 = w.clone();
+    defined.set("__get_model", Value::func(move |_| {
+        w2.get("__definedNames")
+    }));
+    wb.set("definedNames", defined);
+    let xlsx = Value::object(vec![]);
+    let w2 = wb.clone();
+    xlsx.set("writeBuffer", Value::func(move |_| {
+        promise_of(buffer_of(excel_write(&w2)))
+    }));
+    let w2 = wb.clone();
+    xlsx.set("load", Value::func(move |a: &[Value]| {
+        match excel_load(&w2, &bytes_of(&harg(a, 0))) {
+            Ok(()) => promise_of(w2.clone()),
+            Err(e) => promise_rejected(Value::object(vec![
+                ("__error".into(), Value::Bool(true)),
+                ("message".into(), Value::Str(e)),
+            ])),
+        }
+    }));
+    let w2 = wb.clone();
+    xlsx.set("writeFile", Value::func(move |a: &[Value]| {
+        let _ = std::fs::write(hstr(&harg(a, 0)), excel_write(&w2));
+        promise_of(Value::Undefined)
+    }));
+    let w2 = wb.clone();
+    xlsx.set("readFile", Value::func(move |a: &[Value]| {
+        match std::fs::read(hstr(&harg(a, 0))) {
+            Ok(bytes) => match excel_load(&w2, &bytes) {
+                Ok(()) => promise_of(w2.clone()),
+                Err(e) => promise_rejected(Value::Str(e)),
+            },
+            Err(e) => promise_rejected(Value::Str(e.to_string())),
+        }
+    }));
+    wb.set("xlsx", xlsx);
+    wb
+}
+fn excel_color_xml(color: &Value, tag: &str) -> String {
+    if color.is_nullish() || is_undef(color) { return String::new(); }
+    let argb = opt_str(&color.get("argb"));
+    let theme = opt_num(&color.get("theme"));
+    let tint = opt_num(&color.get("tint"));
+    let indexed = opt_num(&color.get("indexed"));
+    let mut attrs = String::new();
+    if let Some(argb) = argb {
+        attrs.push_str(&format!(" rgb=\"{}\"", xml_escape(&argb)));
+    }
+    if let Some(theme) = theme {
+        attrs.push_str(&format!(" theme=\"{}\"", theme as i64));
+    }
+    if let Some(tint) = tint {
+        attrs.push_str(&format!(" tint=\"{}\"", tint));
+    }
+    if let Some(indexed) = indexed {
+        attrs.push_str(&format!(" indexed=\"{}\"", indexed as i64));
+    }
+    if attrs.is_empty() { String::new() }
+    else { format!("<{}{}/>", tag, attrs) }
+}
+fn excel_font_xml(font: &Value) -> String {
+    let mut out = String::from("<font>");
+    if font.get("bold").truthy() { out.push_str("<b/>"); }
+    if font.get("italic").truthy() { out.push_str("<i/>"); }
+    if font.get("strike").truthy() { out.push_str("<strike/>"); }
+    match &font.get("underline") {
+        Value::Bool(true) => out.push_str("<u/>"),
+        Value::Str(u) => {
+            out.push_str(&format!("<u val=\"{}\"/>", xml_escape(u)));
+        }
+        _ => {}
+    }
+    if let Some(va) = opt_str(&font.get("vertAlign")) {
+        out.push_str(&format!("<vertAlign val=\"{}\"/>",
+            xml_escape(&va)));
+    }
+    let size = num_or(&font.get("size"), 11.0);
+    out.push_str(&format!("<sz val=\"{}\"/>", size));
+    out.push_str(&excel_color_xml(&font.get("color"), "color"));
+    let name = opt_str(&font.get("name"))
+        .unwrap_or_else(|| "Calibri".into());
+    out.push_str(&format!("<name val=\"{}\"/>", xml_escape(&name)));
+    out.push_str("</font>");
+    out
+}
+fn excel_fill_xml(fill: &Value) -> String {
+    if is_undef(fill) || fill.is_nullish() {
+        return "<fill><patternFill patternType=\"none\"/></fill>".into();
+    }
+    let ty = hstr(&fill.get("type"));
+    if ty == "gradient" {
+        let stops = arr_items(&fill.get("stops"));
+        let mut out = String::from("<fill><gradientFill>");
+        for stop in &stops {
+            out.push_str(&format!("<stop position=\"{}\">{}</stop>",
+                num_or(&stop.get("position"), 0.0),
+                excel_color_xml(&stop.get("color"), "color")));
+        }
+        out.push_str("</gradientFill></fill>");
+        return out;
+    }
+    let pattern = opt_str(&fill.get("pattern"))
+        .unwrap_or_else(|| "none".into());
+    let mut out = format!(
+        "<fill><patternFill patternType=\"{}\">",
+        xml_escape(&pattern));
+    out.push_str(&excel_color_xml(&fill.get("fgColor"), "fgColor"));
+    out.push_str(&excel_color_xml(&fill.get("bgColor"), "bgColor"));
+    out.push_str("</patternFill></fill>");
+    out
+}
+fn excel_border_xml(border: &Value) -> String {
+    let edge = |name: &str| -> String {
+        let e = border.get(name);
+        if is_undef(&e) || e.is_nullish() {
+            return format!("<{}/>", name);
+        }
+        let style = opt_str(&e.get("style"));
+        match style {
+            Some(style) => format!("<{} style=\"{}\">{}</{}>",
+                name, xml_escape(&style),
+                excel_color_xml(&e.get("color"), "color"), name),
+            None => format!("<{}/>", name),
+        }
+    };
+    let diagonal = border.get("diagonal");
+    let (diag_down, diag_up) = if is_undef(&diagonal) {
+        (false, false)
+    } else {
+        (diagonal.get("down").truthy(), diagonal.get("up").truthy())
+    };
+    format!("<border{}>{}{}{}{}{}</border>",
+        format!("{}{}",
+            if diag_down { " diagonalDown=\"1\"" } else { "" },
+            if diag_up { " diagonalUp=\"1\"" } else { "" }),
+        edge("left"), edge("right"), edge("top"), edge("bottom"),
+        edge("diagonal"))
+}
+fn excel_alignment_xml(alignment: &Value) -> String {
+    if is_undef(alignment) || alignment.is_nullish() {
+        return String::new();
+    }
+    let mut attrs = String::new();
+    if let Some(h) = opt_str(&alignment.get("horizontal")) {
+        attrs.push_str(&format!(" horizontal=\"{}\"", xml_escape(&h)));
+    }
+    if let Some(v) = opt_str(&alignment.get("vertical")) {
+        attrs.push_str(&format!(" vertical=\"{}\"", xml_escape(&v)));
+    }
+    if alignment.get("wrapText").truthy() {
+        attrs.push_str(" wrapText=\"1\"");
+    }
+    if alignment.get("shrinkToFit").truthy() {
+        attrs.push_str(" shrinkToFit=\"1\"");
+    }
+    if let Some(indent) = opt_num(&alignment.get("indent")) {
+        if indent != 0.0 {
+            attrs.push_str(&format!(" indent=\"{}\"", indent as i64));
+        }
+    }
+    match &alignment.get("textRotation") {
+        Value::Num(n) if *n != 0.0 => {
+            let rotation = if *n < 0.0 { 90.0 - n } else { *n };
+            attrs.push_str(&format!(" textRotation=\"{}\"",
+                rotation as i64));
+        }
+        Value::Str(s) if s == "vertical" => {
+            attrs.push_str(" textRotation=\"255\"");
+        }
+        _ => {}
+    }
+    match opt_str(&alignment.get("readingOrder")).as_deref() {
+        Some("ltr") => attrs.push_str(" readingOrder=\"1\""),
+        Some("rtl") => attrs.push_str(" readingOrder=\"2\""),
+        _ => {}
+    }
+    if attrs.is_empty() { String::new() }
+    else { format!("<alignment{}/>", attrs) }
+}
+const EXCEL_BUILTIN_NUMFMTS: &[(&str, u32)] = &[
+    ("General", 0), ("0", 1), ("0.00", 2), ("#,##0", 3),
+    ("#,##0.00", 4), ("0%", 9), ("0.00%", 10), ("0.00E+00", 11),
+    ("# ?/?", 12), ("# ??/??", 13), ("mm-dd-yy", 14),
+    ("d-mmm-yy", 15), ("d-mmm", 16), ("mmm-yy", 17),
+    ("h:mm AM/PM", 18), ("h:mm:ss AM/PM", 19), ("h:mm", 20),
+    ("h:mm:ss", 21), ("m/d/yy h:mm", 22), ("#,##0 ;(#,##0)", 37),
+    ("#,##0 ;[Red](#,##0)", 38), ("#,##0.00;(#,##0.00)", 39),
+    ("#,##0.00;[Red](#,##0.00)", 40), ("mm:ss", 45),
+    ("[h]:mm:ss", 46), ("mmss.0", 47), ("##0.0E+0", 48),
+    ("@", 49),
+];
+struct ExcelStyles {
+    fonts: Vec<String>,
+    fills: Vec<String>,
+    borders: Vec<String>,
+    numfmts: Vec<(u32, String)>,
+    xfs: Vec<String>,
+    dxfs: Vec<String>,
+}
+impl ExcelStyles {
+    fn new() -> ExcelStyles {
+        ExcelStyles {
+            fonts: vec![excel_font_xml(&Value::object(vec![]))],
+            fills: vec![
+                "<fill><patternFill patternType=\"none\"/></fill>".into(),
+                "<fill><patternFill patternType=\"gray125\"/></fill>"
+                    .into(),
+            ],
+            borders: vec![excel_border_xml(&Value::object(vec![]))],
+            numfmts: vec![],
+            xfs: vec![
+                "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" \
+                 borderId=\"0\" xfId=\"0\"/>".into(),
+            ],
+            dxfs: vec![],
+        }
+    }
+    fn intern(list: &mut Vec<String>, item: String) -> usize {
+        match list.iter().position(|x| *x == item) {
+            Some(i) => i,
+            None => { list.push(item); list.len() - 1 }
+        }
+    }
+    fn numfmt_id(&mut self, format: &str) -> u32 {
+        if let Some((_, id)) = EXCEL_BUILTIN_NUMFMTS.iter()
+            .find(|(f, _)| *f == format) {
+            return *id;
+        }
+        if let Some((id, _)) = self.numfmts.iter()
+            .find(|(_, f)| f == format) {
+            return *id;
+        }
+        let id = 164 + self.numfmts.len() as u32;
+        self.numfmts.push((id, format.to_string()));
+        id
+    }
+    fn style_index(&mut self, cell: &Value) -> usize {
+        let font = cell.get("font");
+        let fill = cell.get("fill");
+        let border = cell.get("border");
+        let alignment = cell.get("alignment");
+        let num_fmt = opt_str(&cell.get("numFmt"));
+        if is_undef(&font) && is_undef(&fill) && is_undef(&border)
+            && is_undef(&alignment)
+            && num_fmt.as_deref().map(|f| f == "General")
+                .unwrap_or(true) {
+            return 0;
+        }
+        let font_id = if is_undef(&font) { 0 } else {
+            Self::intern(&mut self.fonts, excel_font_xml(&font))
+        };
+        let fill_id = if is_undef(&fill) { 0 } else {
+            Self::intern(&mut self.fills, excel_fill_xml(&fill))
+        };
+        let border_id = if is_undef(&border) { 0 } else {
+            Self::intern(&mut self.borders, excel_border_xml(&border))
+        };
+        let numfmt_id = match &num_fmt {
+            Some(f) => self.numfmt_id(f),
+            None => 0,
+        };
+        let alignment_xml = excel_alignment_xml(&alignment);
+        let xf = format!(
+            "<xf numFmtId=\"{}\" fontId=\"{}\" fillId=\"{}\" \
+             borderId=\"{}\" xfId=\"0\"{}{}{}{}>{}</xf>",
+            numfmt_id, font_id, fill_id, border_id,
+            if numfmt_id != 0 { " applyNumberFormat=\"1\"" } else { "" },
+            if font_id != 0 { " applyFont=\"1\"" } else { "" },
+            if fill_id != 0 { " applyFill=\"1\"" } else { "" },
+            if border_id != 0 { " applyBorder=\"1\"" } else { "" },
+            if alignment_xml.is_empty() { String::new() }
+            else { format!(" applyAlignment=\"1\"") },
+        );
+        // alignment child goes inside xf; rebuild properly
+        let xf = if alignment_xml.is_empty() {
+            xf.replace("></xf>", "/>")
+        } else {
+            xf.replace("></xf>",
+                &format!(">{}</xf>", alignment_xml))
+        };
+        Self::intern(&mut self.xfs, xf)
+    }
+    fn dxf_index(&mut self, style: &Value) -> usize {
+        // differential style for conditional formatting rules:
+        // {font, fill} where fill bgColor carries the background
+        let mut dxf = String::from("<dxf>");
+        let font = style.get("font");
+        if !is_undef(&font) && !font.is_nullish() {
+            dxf.push_str(&excel_font_xml(&font));
+        }
+        let fill = style.get("fill");
+        if !is_undef(&fill) && !fill.is_nullish() {
+            // ExcelJS conditional fill: pattern solid + bgColor
+            let pattern = opt_str(&fill.get("pattern"))
+                .unwrap_or_else(|| "solid".into());
+            dxf.push_str(&format!(
+                "<fill><patternFill patternType=\"{}\">",
+                xml_escape(&pattern)));
+            dxf.push_str(&excel_color_xml(&fill.get("fgColor"),
+                "fgColor"));
+            dxf.push_str(&excel_color_xml(&fill.get("bgColor"),
+                "bgColor"));
+            dxf.push_str("</patternFill></fill>");
+        }
+        let border = style.get("border");
+        if !is_undef(&border) && !border.is_nullish() {
+            dxf.push_str(&excel_border_xml(&border));
+        }
+        dxf.push_str("</dxf>");
+        Self::intern(&mut self.dxfs, dxf)
+    }
+    fn to_xml(&self) -> String {
+        let mut out = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <styleSheet xmlns=\"http://schemas.openxmlformats.org/\
+             spreadsheetml/2006/main\">");
+        if !self.numfmts.is_empty() {
+            out.push_str(&format!("<numFmts count=\"{}\">",
+                self.numfmts.len()));
+            for (id, format) in &self.numfmts {
+                out.push_str(&format!(
+                    "<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>",
+                    id, xml_escape(format)));
+            }
+            out.push_str("</numFmts>");
+        }
+        out.push_str(&format!("<fonts count=\"{}\">{}",
+            self.fonts.len(), self.fonts.concat()));
+        out.push_str("</fonts>");
+        out.push_str(&format!("<fills count=\"{}\">{}",
+            self.fills.len(), self.fills.concat()));
+        out.push_str("</fills>");
+        out.push_str(&format!("<borders count=\"{}\">{}",
+            self.borders.len(), self.borders.concat()));
+        out.push_str("</borders>");
+        out.push_str("<cellStyleXfs count=\"1\">\
+            <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\
+            </cellStyleXfs>");
+        out.push_str(&format!("<cellXfs count=\"{}\">{}",
+            self.xfs.len(), self.xfs.concat()));
+        out.push_str("</cellXfs>");
+        out.push_str("<cellStyles count=\"1\">\
+            <cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/>\
+            </cellStyles>");
+        if !self.dxfs.is_empty() {
+            out.push_str(&format!("<dxfs count=\"{}\">{}</dxfs>",
+                self.dxfs.len(), self.dxfs.concat()));
+        }
+        out.push_str("</styleSheet>");
+        out
+    }
+}
+fn excel_date_serial(ms: f64) -> f64 {
+    // Excel 1900 system (with the fictitious 1900-02-29)
+    ms / 86_400_000.0 + 25_569.0
+}
+fn excel_serial_ms(serial: f64) -> f64 {
+    (serial - 25_569.0) * 86_400_000.0
+}
+fn excel_write(wb: &Value) -> Vec<u8> {
+    let sheets = arr_items(&wb.get("__sheets"));
+    let mut styles = ExcelStyles::new();
+    let mut shared: Vec<String> = vec![];
+    let mut shared_count = 0usize;
+    let mut intern_shared = |text: &str,
+                             shared: &mut Vec<String>| -> usize {
+        shared_count += 1;
+        match shared.iter().position(|s| s == text) {
+            Some(i) => i,
+            None => { shared.push(text.to_string()); shared.len() - 1 }
+        }
+    };
+    // First pass: assign style indexes + shared strings per cell by
+    // rendering sheet XML (styles/shared accumulate as we go).
+    let mut sheet_xmls: Vec<String> = vec![];
+    let mut table_parts: Vec<(usize, String, String)> = vec![];
+    // (sheet index, part name, xml)
+    let mut table_counter = 0usize;
+    let mut sheet_table_refs: Vec<Vec<(String, String)>> =
+        vec![vec![]; sheets.len()];
+    // (rId, part name) per sheet, filled below
+    for (sheet_index, sheet) in sheets.iter().enumerate() {
+        for table in arr_items(&sheet.get("__tables")) {
+            table_counter += 1;
+            let part = format!("xl/tables/table{}.xml", table_counter);
+            let name = hstr(&table.get("name"));
+            let ref_text = hstr(&table.get("ref"));
+            let columns = arr_items(&table.get("columns"));
+            let header = table.get("headerRow").truthy();
+            let totals = table.get("totalsRow").truthy();
+            let data_rows = arr_items(&table.get("rows")).len();
+            let (start_row, start_col) = parse_cell_ref(&ref_text)
+                .unwrap_or((1, 1));
+            let end_row = start_row
+                + if header { 1 } else { 0 }
+                + data_rows
+                + if totals { 1 } else { 0 }
+                - 1;
+            let end_col = start_col + columns.len().saturating_sub(1);
+            let full_ref = format!("{}:{}",
+                cell_ref(start_row, start_col),
+                cell_ref(end_row.max(start_row), end_col.max(start_col)));
+            let style = table.get("style");
+            let theme = opt_str(&style.get("theme"))
+                .unwrap_or_else(|| "TableStyleMedium2".into());
+            let mut xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" \
+                 standalone=\"yes\"?>\n<table xmlns=\"http://schemas.\
+                 openxmlformats.org/spreadsheetml/2006/main\" id=\"{}\" \
+                 name=\"{}\" displayName=\"{}\" ref=\"{}\"{}>",
+                table_counter, xml_escape(&name), xml_escape(&name),
+                full_ref,
+                format!("{}{}",
+                    if header { "" } else { " headerRowCount=\"0\"" },
+                    if totals { " totalsRowCount=\"1\"" } else { "" }));
+            xml.push_str(&format!("<tableColumns count=\"{}\">",
+                columns.len()));
+            for (i, column) in columns.iter().enumerate() {
+                xml.push_str(&format!(
+                    "<tableColumn id=\"{}\" name=\"{}\"",
+                    i + 1,
+                    xml_escape(&hstr(&column.get("name")))));
+                if !column.get("filterButton").truthy()
+                    && !is_undef(&column.get("filterButton")) {
+                    xml.push_str(" dataDxfId=\"0\"");
+                }
+                let func = hstr(&column.get("totalsRowFunction"));
+                let label = column.get("totalsRowLabel");
+                let formula = column.get("totalsRowFormula");
+                if func == "custom" && !is_undef(&formula) {
+                    xml.push_str(&format!(
+                        " totalsRowFunction=\"custom\">\
+                         <totalsRowFormula>{}</totalsRowFormula>\
+                         </tableColumn>",
+                        xml_escape(&hstr(&formula))));
+                } else if func != "none" && func != "undefined"
+                    && !func.is_empty() {
+                    xml.push_str(&format!(
+                        " totalsRowFunction=\"{}\"/>",
+                        xml_escape(&func)));
+                } else if !is_undef(&label) && !label.is_nullish() {
+                    xml.push_str(&format!(
+                        " totalsRowLabel=\"{}\"/>",
+                        xml_escape(&hstr(&label))));
+                } else {
+                    xml.push_str("/>");
+                }
+            }
+            xml.push_str("</tableColumns>");
+            xml.push_str(&format!(
+                "<tableStyleInfo name=\"{}\" showFirstColumn=\"{}\" \
+                 showLastColumn=\"{}\" showRowStripes=\"{}\" \
+                 showColumnStripes=\"{}\"/>",
+                xml_escape(&theme),
+                style.get("showFirstColumn").truthy() as u8,
+                style.get("showLastColumn").truthy() as u8,
+                style.get("showRowStripes").truthy() as u8,
+                style.get("showColumnStripes").truthy() as u8));
+            xml.push_str("</table>");
+            sheet_table_refs[sheet_index].push((
+                format!("rIdTable{}", table_counter), part.clone()));
+            table_parts.push((sheet_index, part, xml));
+        }
+    }
+    for (sheet_index, sheet) in sheets.iter().enumerate() {
+        let max_row = excel_sheet_max_row(sheet);
+        let max_col = excel_sheet_max_col(sheet);
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <worksheet xmlns=\"http://schemas.openxmlformats.org/\
+             spreadsheetml/2006/main\" xmlns:r=\"http://schemas.\
+             openxmlformats.org/officeDocument/2006/relationships\">");
+        let tab_color = sheet.get("properties").get("tabColor");
+        let outline_props = sheet.get("properties")
+            .get("outlineProperties");
+        xml.push_str("<sheetPr>");
+        if !tab_color.is_nullish() && !is_undef(&tab_color) {
+            xml.push_str(&excel_color_xml(&tab_color, "tabColor"));
+        }
+        if !is_undef(&outline_props) && !outline_props.is_nullish() {
+            xml.push_str(&format!(
+                "<outlinePr summaryBelow=\"{}\" summaryRight=\"{}\"/>",
+                outline_props.get("summaryBelow").truthy() as u8,
+                outline_props.get("summaryRight").truthy() as u8));
+        }
+        let setup = sheet.get("pageSetup");
+        if setup.get("fitToPage").truthy() {
+            xml.push_str("<pageSetUpPr fitToPage=\"1\"/>");
+        }
+        xml.push_str("</sheetPr>");
+        if max_row > 0 && max_col > 0 {
+            xml.push_str(&format!(
+                "<dimension ref=\"A1:{}\"/>",
+                cell_ref(max_row, max_col)));
+        }
+        // views
+        let views = arr_items(&sheet.get("views"));
+        xml.push_str("<sheetViews>");
+        if views.is_empty() {
+            xml.push_str("<sheetView workbookViewId=\"0\"/>");
+        } else {
+            for view in &views {
+                let state = opt_str(&view.get("state"))
+                    .unwrap_or_else(|| "normal".into());
+                let mut attrs = String::from(" workbookViewId=\"0\"");
+                if let Some(mode) = opt_str(&view.get("view")) {
+                    attrs.push_str(&format!(" view=\"{}\"",
+                        xml_escape(&mode)));
+                }
+                if let Some(zoom) = opt_num(&view.get("zoomScale")) {
+                    attrs.push_str(&format!(" zoomScale=\"{}\"",
+                        zoom as i64));
+                }
+                if matches!(view.get("showGridLines"),
+                    Value::Bool(false)) {
+                    attrs.push_str(" showGridLines=\"0\"");
+                }
+                if matches!(view.get("showRowColHeaders"),
+                    Value::Bool(false)) {
+                    attrs.push_str(" showRowColHeaders=\"0\"");
+                }
+                if state == "frozen" {
+                    let x = num_or(&view.get("xSplit"), 0.0) as usize;
+                    let y = num_or(&view.get("ySplit"), 0.0) as usize;
+                    let top_left = cell_ref(y + 1, x + 1);
+                    let active = if x > 0 && y > 0 { "bottomRight" }
+                        else if x > 0 { "topRight" }
+                        else { "bottomLeft" };
+                    xml.push_str(&format!(
+                        "<sheetView{}><pane{} topLeftCell=\"{}\" \
+                         activePane=\"{}\" state=\"frozen\"/>\
+                         <selection pane=\"{}\" activeCell=\"{}\" \
+                         sqref=\"{}\"/></sheetView>",
+                        attrs,
+                        format!("{}{}",
+                            if x > 0 { format!(" xSplit=\"{}\"", x) }
+                            else { String::new() },
+                            if y > 0 { format!(" ySplit=\"{}\"", y) }
+                            else { String::new() }),
+                        top_left, active, active, top_left, top_left));
+                } else {
+                    xml.push_str(&format!("<sheetView{}/>", attrs));
+                }
+            }
+        }
+        xml.push_str("</sheetViews>");
+        xml.push_str("<sheetFormatPr defaultRowHeight=\"15\"/>");
+        // columns
+        let mut col_defs: Vec<(usize, Value)> = obj_pairs(
+            &sheet.get("__cols")).iter()
+            .filter_map(|(k, v)| k.parse().ok().map(|c| (c, v.clone())))
+            .collect();
+        col_defs.sort_by_key(|(c, _)| *c);
+        let visible_cols: Vec<_> = col_defs.iter().filter(|(_, col)| {
+            !is_undef(&col.get("width")) || col.get("hidden").truthy()
+                || opt_num(&col.get("outlineLevel"))
+                    .map(|l| l > 0.0).unwrap_or(false)
+        }).collect();
+        if !visible_cols.is_empty() {
+            xml.push_str("<cols>");
+            for (col_num, col) in visible_cols {
+                xml.push_str(&format!(
+                    "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" \
+                     customWidth=\"1\"{2}{3}/>",
+                    col_num,
+                    num_or(&col.get("width"), 8.43),
+                    if col.get("hidden").truthy() {
+                        " hidden=\"1\"" } else { "" },
+                    match opt_num(&col.get("outlineLevel")) {
+                        Some(l) if l > 0.0 =>
+                            format!(" outlineLevel=\"{}\"", l as i64),
+                        _ => String::new(),
+                    }));
+            }
+            xml.push_str("</cols>");
+        }
+        // sheet data
+        xml.push_str("<sheetData>");
+        let mut hyperlinks: Vec<(String, String, Option<String>)> = vec![];
+        // (ref, target, tooltip)
+        for row_num in 1..=max_row {
+            let row = excel_row(sheet, row_num);
+            let mut cells_xml = String::new();
+            for col_num in 1..=max_col {
+                let cell = excel_cell(sheet, row_num, col_num);
+                if !excel_cell_has_value(&cell) { continue; }
+                // row/column style inheritance
+                let effective = cell.shallow_clone();
+                if is_undef(&effective.get("font"))
+                    && !is_undef(&row.get("font")) {
+                    effective.set("font", row.get("font"));
+                }
+                let style_index = styles.style_index(&effective);
+                let value = cell.get("value");
+                let reference = cell_ref(row_num, col_num);
+                let style_attr = if style_index > 0 {
+                    format!(" s=\"{}\"", style_index)
+                } else { String::new() };
+                match &value {
+                    Value::Null | Value::Undefined => {
+                        cells_xml.push_str(&format!(
+                            "<c r=\"{}\"{} />", reference, style_attr)
+                            .replace(" />", "/>"));
+                    }
+                    Value::Num(n) => {
+                        cells_xml.push_str(&format!(
+                            "<c r=\"{}\"{}><v>{}</v></c>",
+                            reference, style_attr, n));
+                    }
+                    Value::Bool(b) => {
+                        cells_xml.push_str(&format!(
+                            "<c r=\"{}\"{} t=\"b\"><v>{}</v></c>",
+                            reference, style_attr, *b as u8));
+                    }
+                    Value::Str(text) => {
+                        let idx = intern_shared(text, &mut shared);
+                        cells_xml.push_str(&format!(
+                            "<c r=\"{}\"{} t=\"s\"><v>{}</v></c>",
+                            reference, style_attr, idx));
+                    }
+                    Value::Object(_) => {
+                        if let Some(ms) = opt_num(
+                            &value.get("__date_ms")) {
+                            cells_xml.push_str(&format!(
+                                "<c r=\"{}\"{}><v>{}</v></c>",
+                                reference, style_attr,
+                                excel_date_serial(ms)));
+                        } else if !is_undef(&value.get("formula")) {
+                            let formula = hstr(&value.get("formula"));
+                            let result = value.get("result");
+                            let (t_attr, v_xml) = match &result {
+                                Value::Num(n) => ("".to_string(),
+                                    format!("<v>{}</v>", n)),
+                                Value::Str(s) => (" t=\"str\"".into(),
+                                    format!("<v>{}</v>",
+                                        xml_escape(s))),
+                                Value::Bool(b) => (" t=\"b\"".into(),
+                                    format!("<v>{}</v>", *b as u8)),
+                                Value::Object(_)
+                                    if !is_undef(
+                                        &result.get("error")) => {
+                                    (" t=\"e\"".into(), format!(
+                                        "<v>{}</v>",
+                                        xml_escape(&hstr(
+                                            &result.get("error")))))
+                                }
+                                _ => (String::new(), String::new()),
+                            };
+                            cells_xml.push_str(&format!(
+                                "<c r=\"{}\"{} {}><f>{}</f>{}</c>",
+                                reference, style_attr, t_attr,
+                                xml_escape(formula.trim_start_matches('=')),
+                                v_xml));
+                        } else if !is_undef(&value.get("hyperlink")) {
+                            let text = hstr(&value.get("text"));
+                            let idx = intern_shared(&text, &mut shared);
+                            hyperlinks.push((reference.clone(),
+                                hstr(&value.get("hyperlink")),
+                                opt_str(&value.get("tooltip"))));
+                            cells_xml.push_str(&format!(
+                                "<c r=\"{}\"{} t=\"s\"><v>{}</v></c>",
+                                reference, style_attr, idx));
+                        } else if !is_undef(&value.get("richText")) {
+                            let text: String = arr_items(
+                                &value.get("richText")).iter()
+                                .map(|run| hstr(&run.get("text")))
+                                .collect();
+                            let idx = intern_shared(&text, &mut shared);
+                            cells_xml.push_str(&format!(
+                                "<c r=\"{}\"{} t=\"s\"><v>{}</v></c>",
+                                reference, style_attr, idx));
+                        } else if !is_undef(&value.get("error")) {
+                            cells_xml.push_str(&format!(
+                                "<c r=\"{}\"{} t=\"e\"><v>{}</v></c>",
+                                reference, style_attr,
+                                xml_escape(&hstr(&value.get("error")))));
+                        } else {
+                            cells_xml.push_str(&format!(
+                                "<c r=\"{}\"{} />", reference, style_attr)
+                                .replace(" />", "/>"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let height = opt_num(&row.get("height"));
+            let hidden = row.get("hidden").truthy();
+            let outline = opt_num(&row.get("outlineLevel"))
+                .filter(|l| *l > 0.0);
+            if cells_xml.is_empty() && height.is_none() && !hidden
+                && outline.is_none() {
+                continue;
+            }
+            xml.push_str(&format!("<row r=\"{}\"{} {} {} {}>{}</row>",
+                row_num,
+                height.map(|h| format!(
+                    " ht=\"{}\" customHeight=\"1\"", h))
+                    .unwrap_or_default(),
+                if hidden { "hidden=\"1\"" } else { "" },
+                outline.map(|l| format!("outlineLevel=\"{}\"",
+                    l as i64)).unwrap_or_default(),
+                "", cells_xml));
+        }
+        xml.push_str("</sheetData>");
+        // conditional formatting
+        for cond in arr_items(&sheet.get("__condFmt")) {
+            let ref_text = hstr(&cond.get("ref"));
+            xml.push_str(&format!(
+                "<conditionalFormatting sqref=\"{}\">",
+                xml_escape(&ref_text)));
+            for rule in arr_items(&cond.get("rules")) {
+                let rule_type = hstr(&rule.get("type"));
+                let dxf_style = rule.get("style");
+                let dxf_id = if is_undef(&dxf_style) { None } else {
+                    Some(styles.dxf_index(&dxf_style))
+                };
+                xml.push_str(&format!(
+                    "<cfRule type=\"{}\" priority=\"{}\"{} {} {} {} {}>",
+                    xml_escape(&rule_type),
+                    num_or(&rule.get("priority"), 1.0) as i64,
+                    dxf_id.map(|id| format!(" dxfId=\"{}\"", id))
+                        .unwrap_or_default(),
+                    opt_str(&rule.get("operator")).map(|op| format!(
+                        " operator=\"{}\"", xml_escape(&op)))
+                        .unwrap_or_default(),
+                    opt_str(&rule.get("text")).map(|t| format!(
+                        " text=\"{}\"", xml_escape(&t)))
+                        .unwrap_or_default(),
+                    if rule_type == "top10" {
+                        format!(" rank=\"{}\" percent=\"{}\" \
+                            bottom=\"{}\"",
+                            num_or(&rule.get("rank"), 10.0) as i64,
+                            rule.get("percent").truthy() as u8,
+                            rule.get("bottom").truthy() as u8)
+                    } else { String::new() },
+                    if rule_type == "aboveAverage" {
+                        format!(" aboveAverage=\"{}\"",
+                            rule.get("aboveAverage").truthy() as u8)
+                    } else { String::new() },
+                ));
+                for formula in arr_items(&rule.get("formulae")) {
+                    xml.push_str(&format!("<formula>{}</formula>",
+                        xml_escape(&hstr(&formula))));
+                }
+                xml.push_str("</cfRule>");
+            }
+            xml.push_str("</conditionalFormatting>");
+        }
+        // data validations (grouped by identical rule)
+        let mut validations: Vec<(String, Vec<String>)> = vec![];
+        for row_num in 1..=max_row {
+            for col_num in 1..=max_col {
+                let cell = excel_cell(sheet, row_num, col_num);
+                let validation = cell.get("dataValidation");
+                if is_undef(&validation) || validation.is_nullish() {
+                    continue;
+                }
+                let key = json_stringify(&validation);
+                let reference = cell_ref(row_num, col_num);
+                match validations.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, refs)) => refs.push(reference),
+                    None => validations.push((key, vec![reference])),
+                }
+            }
+        }
+        if !validations.is_empty() {
+            xml.push_str(&format!("<dataValidations count=\"{}\">",
+                validations.len()));
+            for (key, refs) in &validations {
+                let validation = json_parse(key);
+                let formulae = arr_items(&validation.get("formulae"));
+                xml.push_str(&format!(
+                    "<dataValidation type=\"{}\"{} allowBlank=\"{}\" \
+                     showDropDown=\"{}\" showInputMessage=\"{}\" \
+                     showErrorMessage=\"{}\"{} {} {} {} \
+                     sqref=\"{}\">",
+                    xml_escape(&hstr(&validation.get("type"))),
+                    opt_str(&validation.get("operator")).map(|op| {
+                        format!(" operator=\"{}\"", xml_escape(&op))
+                    }).unwrap_or_default(),
+                    validation.get("allowBlank").truthy() as u8,
+                    validation.get("showDropDown").truthy() as u8,
+                    if is_undef(&validation.get("prompt")) { 0 } else { 1 },
+                    if is_undef(&validation.get("error")) { 0 } else { 1 },
+                    opt_str(&validation.get("errorStyle")).map(|s| {
+                        format!(" errorStyle=\"{}\"", xml_escape(&s))
+                    }).unwrap_or_default(),
+                    opt_str(&validation.get("errorTitle")).map(|s| {
+                        format!(" errorTitle=\"{}\"", xml_escape(&s))
+                    }).unwrap_or_default(),
+                    opt_str(&validation.get("error")).map(|s| {
+                        format!(" error=\"{}\"", xml_escape(&s))
+                    }).unwrap_or_default(),
+                    opt_str(&validation.get("promptTitle")).map(|s| {
+                        format!(" promptTitle=\"{}\"", xml_escape(&s))
+                    }).unwrap_or_default(),
+                    refs.join(" "),
+                ));
+                if let Some(f) = formulae.first() {
+                    xml.push_str(&format!("<formula1>{}</formula1>",
+                        xml_escape(&hstr(f))));
+                }
+                if let Some(f) = formulae.get(1) {
+                    xml.push_str(&format!("<formula2>{}</formula2>",
+                        xml_escape(&hstr(f))));
+                }
+                xml.push_str("</dataValidation>");
+            }
+            xml.push_str("</dataValidations>");
+        }
+        // hyperlinks
+        if !hyperlinks.is_empty() {
+            xml.push_str("<hyperlinks>");
+            for (i, (reference, target, tooltip)) in
+                hyperlinks.iter().enumerate() {
+                let internal = target.starts_with('#');
+                xml.push_str(&format!(
+                    "<hyperlink ref=\"{}\"{} {} {} display=\"\"/>",
+                    reference,
+                    if internal {
+                        format!(" location=\"{}\"",
+                            xml_escape(target.trim_start_matches('#')))
+                    } else {
+                        format!(" r:id=\"rIdHyperlink{}\"", i + 1)
+                    },
+                    tooltip.as_ref().map(|t| format!(
+                        " tooltip=\"{}\"", xml_escape(t)))
+                        .unwrap_or_default(),
+                    ""));
+            }
+            xml.push_str("</hyperlinks>");
+        }
+        // merges
+        let merges = arr_items(&sheet.get("__merges"));
+        if !merges.is_empty() {
+            xml.push_str(&format!("<mergeCells count=\"{}\">",
+                merges.len()));
+            for merge in &merges {
+                xml.push_str(&format!("<mergeCell ref=\"{}\"/>",
+                    xml_escape(&hstr(merge))));
+            }
+            xml.push_str("</mergeCells>");
+        }
+        // print options / page setup / margins / header-footer
+        let setup = sheet.get("pageSetup");
+        if !obj_pairs(&setup).is_empty() {
+            xml.push_str(&format!(
+                "<printOptions{} {} />",
+                if setup.get("horizontalCentered").truthy() {
+                    " horizontalCentered=\"1\"" } else { "" },
+                if setup.get("verticalCentered").truthy() {
+                    " verticalCentered=\"1\"" } else { "" },
+            ).replace(" />", "/>"));
+            let mut attrs = String::new();
+            if let Some(v) = opt_str(&setup.get("orientation")) {
+                attrs.push_str(&format!(" orientation=\"{}\"",
+                    xml_escape(&v)));
+            }
+            if let Some(v) = opt_num(&setup.get("paperSize")) {
+                attrs.push_str(&format!(" paperSize=\"{}\"", v as i64));
+            }
+            if let Some(v) = opt_num(&setup.get("scale")) {
+                attrs.push_str(&format!(" scale=\"{}\"", v as i64));
+            }
+            if setup.get("fitToPage").truthy() {
+                attrs.push_str(&format!(
+                    " fitToWidth=\"{}\" fitToHeight=\"{}\"",
+                    num_or(&setup.get("fitToWidth"), 1.0) as i64,
+                    num_or(&setup.get("fitToHeight"), 0.0) as i64));
+            }
+            if let Some(v) = opt_str(&setup.get("pageOrder")) {
+                attrs.push_str(&format!(" pageOrder=\"{}\"",
+                    xml_escape(&v)));
+            }
+            if setup.get("blackAndWhite").truthy() {
+                attrs.push_str(" blackAndWhite=\"1\"");
+            }
+            if setup.get("draft").truthy() {
+                attrs.push_str(" draft=\"1\"");
+            }
+            if let Some(v) = opt_str(&setup.get("cellComments")) {
+                if v != "None" {
+                    attrs.push_str(&format!(" cellComments=\"{}\"",
+                        xml_escape(&v)));
+                }
+            }
+            if let Some(v) = opt_str(&setup.get("errors")) {
+                if v != "displayed" {
+                    attrs.push_str(&format!(" errors=\"{}\"",
+                        xml_escape(&v)));
+                }
+            }
+            if let Some(v) = opt_num(&setup.get("firstPageNumber")) {
+                attrs.push_str(&format!(
+                    " firstPageNumber=\"{}\" useFirstPageNumber=\"1\"",
+                    v as i64));
+            }
+            xml.push_str(&format!("<pageSetup{}/>", attrs));
+            let margins = setup.get("margins");
+            if !is_undef(&margins) && !margins.is_nullish() {
+                xml.push_str(&format!(
+                    "<pageMargins left=\"{}\" right=\"{}\" top=\"{}\" \
+                     bottom=\"{}\" header=\"{}\" footer=\"{}\"/>",
+                    num_or(&margins.get("left"), 0.7),
+                    num_or(&margins.get("right"), 0.7),
+                    num_or(&margins.get("top"), 0.75),
+                    num_or(&margins.get("bottom"), 0.75),
+                    num_or(&margins.get("header"), 0.3),
+                    num_or(&margins.get("footer"), 0.3)));
+            }
+        }
+        let hf = sheet.get("headerFooter");
+        if !obj_pairs(&hf).is_empty() {
+            let part = |tag: &str, key: &str| -> String {
+                match opt_str(&hf.get(key)) {
+                    Some(text) if !text.is_empty() => format!(
+                        "<{0}>{1}</{0}>", tag, xml_escape(&text)),
+                    _ => String::new(),
+                }
+            };
+            xml.push_str(&format!(
+                "<headerFooter differentFirst=\"{}\" \
+                 differentOddEven=\"{}\">{}{}{}{}{}{}</headerFooter>",
+                hf.get("differentFirst").truthy() as u8,
+                hf.get("differentOddEven").truthy() as u8,
+                part("oddHeader", "oddHeader"),
+                part("oddFooter", "oddFooter"),
+                part("evenHeader", "evenHeader"),
+                part("evenFooter", "evenFooter"),
+                part("firstHeader", "firstHeader"),
+                part("firstFooter", "firstFooter")));
+        }
+        // row breaks
+        let mut breaks: Vec<usize> = vec![];
+        for (key, row) in obj_pairs(&sheet.get("__rows")) {
+            if row.get("__pageBreak").truthy() {
+                if let Ok(n) = key.parse::<usize>() {
+                    breaks.push(n);
+                }
+            }
+        }
+        if !breaks.is_empty() {
+            breaks.sort();
+            xml.push_str(&format!("<rowBreaks count=\"{}\" \
+                manualBreakCount=\"{}\">", breaks.len(), breaks.len()));
+            for b in &breaks {
+                xml.push_str(&format!(
+                    "<brk id=\"{}\" max=\"16383\" man=\"1\"/>", b));
+            }
+            xml.push_str("</rowBreaks>");
+        }
+        // table parts
+        let refs = &sheet_table_refs[sheet_index];
+        if !refs.is_empty() {
+            xml.push_str(&format!("<tableParts count=\"{}\">",
+                refs.len()));
+            for (rid, _) in refs {
+                xml.push_str(&format!("<tablePart r:id=\"{}\"/>", rid));
+            }
+            xml.push_str("</tableParts>");
+        }
+        xml.push_str("</worksheet>");
+        sheet_xmls.push(xml);
+        // stash hyperlinks for rels via a side channel on the sheet
+        sheet.set("__hyperlinks", Value::array(hyperlinks.iter()
+            .map(|(_, target, _)| Value::str(target)).collect()));
+    }
+    // workbook.xml
+    let mut workbook_xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <workbook xmlns=\"http://schemas.openxmlformats.org/\
+         spreadsheetml/2006/main\" xmlns:r=\"http://schemas.\
+         openxmlformats.org/officeDocument/2006/relationships\">");
+    workbook_xml.push_str("<workbookPr/>");
+    workbook_xml.push_str("<bookViews><workbookView xWindow=\"0\" \
+        yWindow=\"0\" windowWidth=\"16384\" windowHeight=\"8192\"/>\
+        </bookViews>");
+    workbook_xml.push_str("<sheets>");
+    for (i, sheet) in sheets.iter().enumerate() {
+        let state = hstr(&sheet.get("state"));
+        workbook_xml.push_str(&format!(
+            "<sheet name=\"{}\" sheetId=\"{}\"{} r:id=\"rId{}\"/>",
+            xml_escape(&hstr(&sheet.get("name"))), i + 1,
+            if state == "hidden" || state == "veryHidden" {
+                format!(" state=\"{}\"", state)
+            } else { String::new() },
+            i + 1));
+    }
+    workbook_xml.push_str("</sheets>");
+    // defined names: explicit + print area/titles from page setup
+    let mut defined: Vec<(String, String, Option<usize>)> = vec![];
+    for entry in arr_items(&wb.get("__definedNames")) {
+        defined.push((hstr(&entry.get("name")),
+            hstr(&entry.get("refersTo")), None));
+    }
+    for (i, sheet) in sheets.iter().enumerate() {
+        let setup = sheet.get("pageSetup");
+        let sheet_name = hstr(&sheet.get("name"))
+            .replace('\'', "''");
+        if let Some(area) = opt_str(&setup.get("printArea")) {
+            if !area.is_empty() {
+                defined.push(("_xlnm.Print_Area".into(),
+                    format!("'{}'!{}", sheet_name, area), Some(i)));
+            }
+        }
+        let titles_row = opt_str(&setup.get("printTitlesRow"));
+        let titles_col = opt_str(&setup.get("printTitlesColumn"));
+        let mut titles: Vec<String> = vec![];
+        if let Some(c) = titles_col {
+            titles.push(format!("'{}'!{}", sheet_name, c));
+        }
+        if let Some(r) = titles_row {
+            titles.push(format!("'{}'!{}", sheet_name, r));
+        }
+        if !titles.is_empty() {
+            defined.push(("_xlnm.Print_Titles".into(),
+                titles.join(","), Some(i)));
+        }
+    }
+    if !defined.is_empty() {
+        workbook_xml.push_str("<definedNames>");
+        for (name, refers, local) in &defined {
+            workbook_xml.push_str(&format!(
+                "<definedName name=\"{}\"{}>{}</definedName>",
+                xml_escape(name),
+                local.map(|i| format!(" localSheetId=\"{}\"", i))
+                    .unwrap_or_default(),
+                xml_escape(refers)));
+        }
+        workbook_xml.push_str("</definedNames>");
+    }
+    workbook_xml.push_str("<calcPr calcId=\"191029\"/></workbook>");
+    // rels
+    let mut workbook_rels = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/\
+         package/2006/relationships\">");
+    for i in 0..sheets.len() {
+        workbook_rels.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"http://schemas.\
+             openxmlformats.org/officeDocument/2006/relationships/\
+             worksheet\" Target=\"worksheets/sheet{}.xml\"/>",
+            i + 1, i + 1));
+    }
+    workbook_rels.push_str(&format!(
+        "<Relationship Id=\"rIdStyles\" Type=\"http://schemas.\
+         openxmlformats.org/officeDocument/2006/relationships/styles\" \
+         Target=\"styles.xml\"/>\
+         <Relationship Id=\"rIdSharedStrings\" Type=\"http://schemas.\
+         openxmlformats.org/officeDocument/2006/relationships/\
+         sharedStrings\" Target=\"sharedStrings.xml\"/>\
+         <Relationship Id=\"rIdTheme\" Type=\"http://schemas.\
+         openxmlformats.org/officeDocument/2006/relationships/theme\" \
+         Target=\"theme/theme1.xml\"/>"));
+    workbook_rels.push_str("</Relationships>");
+    // content types
+    let mut content_types = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/\
+         content-types\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.\
+         openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/xl/workbook.xml\" ContentType=\
+         \"application/vnd.openxmlformats-officedocument.\
+         spreadsheetml.sheet.main+xml\"/>\
+         <Override PartName=\"/xl/styles.xml\" ContentType=\
+         \"application/vnd.openxmlformats-officedocument.\
+         spreadsheetml.styles+xml\"/>\
+         <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\
+         \"application/vnd.openxmlformats-officedocument.\
+         spreadsheetml.sharedStrings+xml\"/>\
+         <Override PartName=\"/xl/theme/theme1.xml\" ContentType=\
+         \"application/vnd.openxmlformats-officedocument.theme+xml\"/>\
+         <Override PartName=\"/docProps/core.xml\" ContentType=\
+         \"application/vnd.openxmlformats-package.core-properties+xml\"/>\
+         <Override PartName=\"/docProps/app.xml\" ContentType=\
+         \"application/vnd.openxmlformats-officedocument.\
+         extended-properties+xml\"/>");
+    for i in 0..sheets.len() {
+        content_types.push_str(&format!(
+            "<Override PartName=\"/xl/worksheets/sheet{}.xml\" \
+             ContentType=\"application/vnd.openxmlformats-\
+             officedocument.spreadsheetml.worksheet+xml\"/>", i + 1));
+    }
+    for (_, part, _) in &table_parts {
+        content_types.push_str(&format!(
+            "<Override PartName=\"/{}\" ContentType=\"application/\
+             vnd.openxmlformats-officedocument.spreadsheetml.\
+             table+xml\"/>", part));
+    }
+    content_types.push_str("</Types>");
+    // shared strings
+    let mut shared_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <sst xmlns=\"http://schemas.openxmlformats.org/\
+         spreadsheetml/2006/main\" count=\"{}\" uniqueCount=\"{}\">",
+        shared_count, shared.len());
+    for text in &shared {
+        shared_xml.push_str(&format!(
+            "<si><t xml:space=\"preserve\">{}</t></si>",
+            xml_escape(text)));
+    }
+    shared_xml.push_str("</sst>");
+    // core + app properties
+    let prop = |key: &str| opt_str(&wb.get(key)).unwrap_or_default();
+    let now = iso_from_ms(now_ms());
+    let core_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.\
+         org/package/2006/metadata/core-properties\" xmlns:dc=\"http://\
+         purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/\
+         terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+         <dc:title>{}</dc:title><dc:subject>{}</dc:subject>\
+         <dc:creator>{}</dc:creator><cp:keywords>{}</cp:keywords>\
+         <dc:description>{}</dc:description>\
+         <cp:lastModifiedBy>{}</cp:lastModifiedBy>\
+         <cp:category>{}</cp:category>\
+         <dcterms:created xsi:type=\"dcterms:W3CDTF\">{}</dcterms:created>\
+         <dcterms:modified xsi:type=\"dcterms:W3CDTF\">{}</dcterms:modified>\
+         </cp:coreProperties>",
+        xml_escape(&prop("title")), xml_escape(&prop("subject")),
+        xml_escape(&prop("creator")), xml_escape(&prop("keywords")),
+        xml_escape(&prop("description")),
+        xml_escape(&prop("lastModifiedBy")),
+        xml_escape(&prop("category")), now, now);
+    let app_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Properties xmlns=\"http://schemas.openxmlformats.org/\
+         officeDocument/2006/extended-properties\">\
+         <Company>{}</Company><Manager>{}</Manager>\
+         <Application>Microsoft Excel</Application></Properties>",
+        xml_escape(&prop("company")), xml_escape(&prop("manager")));
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" \
+        standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.\
+        openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.\
+        openxmlformats.org/officeDocument/2006/relationships/\
+        officeDocument\" Target=\"xl/workbook.xml\"/>\
+        <Relationship Id=\"rId2\" Type=\"http://schemas.\
+        openxmlformats.org/package/2006/relationships/metadata/\
+        core-properties\" Target=\"docProps/core.xml\"/>\
+        <Relationship Id=\"rId3\" Type=\"http://schemas.\
+        openxmlformats.org/officeDocument/2006/relationships/\
+        extended-properties\" Target=\"docProps/app.xml\"/>\
+        </Relationships>";
+    let mut entries: Vec<(String, Vec<u8>, bool)> = vec![
+        ("[Content_Types].xml".into(), content_types.into_bytes(), true),
+        ("_rels/.rels".into(), root_rels.as_bytes().to_vec(), true),
+        ("docProps/core.xml".into(), core_xml.into_bytes(), true),
+        ("docProps/app.xml".into(), app_xml.into_bytes(), true),
+        ("xl/workbook.xml".into(), workbook_xml.into_bytes(), true),
+        ("xl/_rels/workbook.xml.rels".into(),
+            workbook_rels.into_bytes(), true),
+        ("xl/styles.xml".into(), styles.to_xml().into_bytes(), true),
+        ("xl/sharedStrings.xml".into(), shared_xml.into_bytes(), true),
+        ("xl/theme/theme1.xml".into(),
+            ooxml_theme_xml("Calibri", "Calibri").into_bytes(), true),
+    ];
+    for (i, xml) in sheet_xmls.iter().enumerate() {
+        entries.push((format!("xl/worksheets/sheet{}.xml", i + 1),
+            xml.clone().into_bytes(), true));
+        // sheet rels: hyperlinks + tables
+        let sheet = &sheets[i];
+        let mut rels = String::new();
+        for (j, target) in arr_items(&sheet.get("__hyperlinks"))
+            .iter().enumerate() {
+            let target = hstr(target);
+            if target.starts_with('#') { continue; }
+            rels.push_str(&format!(
+                "<Relationship Id=\"rIdHyperlink{}\" Type=\"http://\
+                 schemas.openxmlformats.org/officeDocument/2006/\
+                 relationships/hyperlink\" Target=\"{}\" \
+                 TargetMode=\"External\"/>",
+                j + 1, xml_escape(&target)));
+        }
+        for (rid, part) in &sheet_table_refs[i] {
+            let target = part.trim_start_matches("xl/");
+            rels.push_str(&format!(
+                "<Relationship Id=\"{}\" Type=\"http://schemas.\
+                 openxmlformats.org/officeDocument/2006/relationships/\
+                 table\" Target=\"../{}\"/>", rid, target));
+        }
+        if !rels.is_empty() {
+            entries.push((
+                format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1),
+                format!("<?xml version=\"1.0\" encoding=\"UTF-8\" \
+                    standalone=\"yes\"?>\n<Relationships xmlns=\"http://\
+                    schemas.openxmlformats.org/package/2006/\
+                    relationships\">{}</Relationships>", rels)
+                    .into_bytes(), true));
+        }
+    }
+    for (_, part, xml) in &table_parts {
+        entries.push((part.clone(), xml.clone().into_bytes(), true));
+    }
+    zip_write(&entries)
+}
+fn ooxml_theme_xml(head_font: &str, body_font: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/\
+         2006/main\" name=\"Office Theme\"><a:themeElements>\
+         <a:clrScheme name=\"Office\">\
+         <a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1>\
+         <a:lt1><a:sysClr val=\"window\" lastClr=\"FFFFFF\"/></a:lt1>\
+         <a:dk2><a:srgbClr val=\"44546A\"/></a:dk2>\
+         <a:lt2><a:srgbClr val=\"E7E6E6\"/></a:lt2>\
+         <a:accent1><a:srgbClr val=\"4472C4\"/></a:accent1>\
+         <a:accent2><a:srgbClr val=\"ED7D31\"/></a:accent2>\
+         <a:accent3><a:srgbClr val=\"A5A5A5\"/></a:accent3>\
+         <a:accent4><a:srgbClr val=\"FFC000\"/></a:accent4>\
+         <a:accent5><a:srgbClr val=\"5B9BD5\"/></a:accent5>\
+         <a:accent6><a:srgbClr val=\"70AD47\"/></a:accent6>\
+         <a:hlink><a:srgbClr val=\"0563C1\"/></a:hlink>\
+         <a:folHlink><a:srgbClr val=\"954F72\"/></a:folHlink>\
+         </a:clrScheme>\
+         <a:fontScheme name=\"Office\">\
+         <a:majorFont><a:latin typeface=\"{head}\"/></a:majorFont>\
+         <a:minorFont><a:latin typeface=\"{body}\"/></a:minorFont>\
+         </a:fontScheme>\
+         <a:fmtScheme name=\"Office\">\
+         <a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/>\
+         </a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/>\
+         </a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/>\
+         </a:solidFill></a:fillStyleLst>\
+         <a:lnStyleLst>\
+         <a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/>\
+         </a:solidFill></a:ln>\
+         <a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/>\
+         </a:solidFill></a:ln>\
+         <a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/>\
+         </a:solidFill></a:ln></a:lnStyleLst>\
+         <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle>\
+         <a:effectStyle><a:effectLst/></a:effectStyle>\
+         <a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>\
+         <a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/>\
+         </a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/>\
+         </a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/>\
+         </a:solidFill></a:bgFillStyleLst>\
+         </a:fmtScheme></a:themeElements></a:theme>",
+        head = xml_escape(head_font), body = xml_escape(body_font))
+}
+fn excel_parse_color(inner: &str, tag: &str) -> Value {
+    for (body, _) in xml_elements(inner, tag) {
+        let obj = Value::object(vec![]);
+        if let Some(rgb) = xml_attr(&body, "rgb") {
+            obj.set("argb", Value::str(&rgb));
+        }
+        if let Some(theme) = xml_attr(&body, "theme") {
+            obj.set("theme", Value::Num(theme.parse().unwrap_or(0.0)));
+        }
+        if let Some(tint) = xml_attr(&body, "tint") {
+            obj.set("tint", Value::Num(tint.parse().unwrap_or(0.0)));
+        }
+        if let Some(indexed) = xml_attr(&body, "indexed") {
+            obj.set("indexed",
+                Value::Num(indexed.parse().unwrap_or(0.0)));
+        }
+        return obj;
+    }
+    Value::Undefined
+}
+fn excel_load(wb: &Value, data: &[u8]) -> Result<(), String> {
+    let entries = zip_read(data)
+        .ok_or("Invalid XLSX file: not a zip archive")?;
+    let workbook_xml = zip_entry_str(&entries, "xl/workbook.xml")
+        .ok_or("Invalid XLSX file: missing xl/workbook.xml")?;
+    let workbook_rels = zip_entry_str(&entries,
+        "xl/_rels/workbook.xml.rels").unwrap_or_default();
+    let mut rel_targets: Vec<(String, String)> = vec![];
+    for (body, _) in xml_elements(&workbook_rels, "Relationship") {
+        if let (Some(id), Some(target)) =
+            (xml_attr(&body, "Id"), xml_attr(&body, "Target")) {
+            rel_targets.push((id, target));
+        }
+    }
+    let resolve_part = |target: &str| -> String {
+        if let Some(stripped) = target.strip_prefix('/') {
+            stripped.to_string()
+        } else if target.starts_with("xl/") {
+            target.to_string()
+        } else {
+            format!("xl/{}", target.trim_start_matches("./"))
+        }
+    };
+    // shared strings
+    let mut shared: Vec<Value> = vec![];
+    if let Some(sst) = zip_entry_str(&entries, "xl/sharedStrings.xml") {
+        for (_, inner) in xml_elements(&sst, "si") {
+            let inner = inner.unwrap_or("");
+            let runs = xml_elements(inner, "r");
+            if runs.is_empty() {
+                let text = xml_elements(inner, "t").iter()
+                    .map(|(_, t)| xml_text_of(t.unwrap_or("")))
+                    .collect::<String>();
+                shared.push(Value::str(&text));
+            } else {
+                let rich: Vec<Value> = runs.iter().map(|(_, run)| {
+                    let run = run.unwrap_or("");
+                    let text = xml_elements(run, "t").iter()
+                        .map(|(_, t)| xml_text_of(t.unwrap_or("")))
+                        .collect::<String>();
+                    Value::object(vec![
+                        ("text".into(), Value::str(&text)),
+                    ])
+                }).collect();
+                shared.push(Value::object(vec![
+                    ("richText".into(), Value::array(rich)),
+                ]));
+            }
+        }
+    }
+    // styles
+    let styles_xml = zip_entry_str(&entries, "xl/styles.xml")
+        .unwrap_or_default();
+    let mut numfmts: Vec<(u32, String)> = EXCEL_BUILTIN_NUMFMTS.iter()
+        .map(|(f, id)| (*id, f.to_string())).collect();
+    for (body, _) in xml_elements(&styles_xml, "numFmt") {
+        if let (Some(id), Some(format)) = (xml_attr(&body, "numFmtId"),
+            xml_attr(&body, "formatCode")) {
+            numfmts.push((id.parse().unwrap_or(0), format));
+        }
+    }
+    let section = |xml: &str, tag: &str| -> String {
+        xml_elements(xml, tag).first()
+            .and_then(|(_, inner)| inner.map(|s| s.to_string()))
+            .unwrap_or_default()
+    };
+    let fonts: Vec<Value> = xml_elements(
+        &section(&styles_xml, "fonts"), "font").iter()
+        .map(|(_, inner)| {
+            let inner = inner.unwrap_or("");
+            let font = Value::object(vec![]);
+            if inner.contains("<b/>") || inner.contains("<b ") {
+                font.set("bold", Value::Bool(true));
+            }
+            if inner.contains("<i/>") || inner.contains("<i ") {
+                font.set("italic", Value::Bool(true));
+            }
+            if inner.contains("<strike") {
+                font.set("strike", Value::Bool(true));
+            }
+            if let Some((body, _)) = xml_elements(inner, "u").first() {
+                match xml_attr(body, "val") {
+                    Some(v) => { font.set("underline", Value::str(&v)); }
+                    None => { font.set("underline", Value::Bool(true)); }
+                }
+            }
+            if let Some((body, _)) =
+                xml_elements(inner, "vertAlign").first() {
+                if let Some(v) = xml_attr(body, "val") {
+                    font.set("vertAlign", Value::str(&v));
+                }
+            }
+            if let Some((body, _)) = xml_elements(inner, "sz").first() {
+                if let Some(v) = xml_attr(body, "val") {
+                    font.set("size",
+                        Value::Num(v.parse().unwrap_or(11.0)));
+                }
+            }
+            let color = excel_parse_color(inner, "color");
+            if !is_undef(&color) { font.set("color", color); }
+            if let Some((body, _)) = xml_elements(inner, "name").first() {
+                if let Some(v) = xml_attr(body, "val") {
+                    font.set("name", Value::str(&v));
+                }
+            }
+            font
+        }).collect();
+    let fills: Vec<Value> = xml_elements(
+        &section(&styles_xml, "fills"), "fill").iter()
+        .map(|(_, inner)| {
+            let inner = inner.unwrap_or("");
+            if let Some((body, fill_inner)) =
+                xml_elements(inner, "patternFill").first() {
+                let fill_inner = fill_inner.unwrap_or("");
+                let fill = Value::object(vec![
+                    ("type".into(), Value::str("pattern")),
+                    ("pattern".into(), Value::str(
+                        &xml_attr(body, "patternType")
+                            .unwrap_or_else(|| "none".into()))),
+                ]);
+                let fg = excel_parse_color(fill_inner, "fgColor");
+                if !is_undef(&fg) { fill.set("fgColor", fg); }
+                let bg = excel_parse_color(fill_inner, "bgColor");
+                if !is_undef(&bg) { fill.set("bgColor", bg); }
+                fill
+            } else {
+                Value::object(vec![
+                    ("type".into(), Value::str("pattern")),
+                    ("pattern".into(), Value::str("none")),
+                ])
+            }
+        }).collect();
+    let borders: Vec<Value> = xml_elements(
+        &section(&styles_xml, "borders"), "border").iter()
+        .map(|(body, inner)| {
+            let inner = inner.unwrap_or("");
+            let border = Value::object(vec![]);
+            for edge_name in ["left", "right", "top", "bottom",
+                "diagonal"] {
+                if let Some((edge_body, edge_inner)) =
+                    xml_elements(inner, edge_name).first() {
+                    if let Some(style) = xml_attr(edge_body, "style") {
+                        let edge = Value::object(vec![
+                            ("style".into(), Value::str(&style)),
+                        ]);
+                        let color = excel_parse_color(
+                            edge_inner.unwrap_or(""), "color");
+                        if !is_undef(&color) {
+                            edge.set("color", color);
+                        }
+                        if edge_name == "diagonal" {
+                            if xml_attr(body, "diagonalDown")
+                                .as_deref() == Some("1") {
+                                edge.set("down", Value::Bool(true));
+                            }
+                            if xml_attr(body, "diagonalUp")
+                                .as_deref() == Some("1") {
+                                edge.set("up", Value::Bool(true));
+                            }
+                        }
+                        border.set(edge_name, edge);
+                    }
+                }
+            }
+            border
+        }).collect();
+    let xfs: Vec<Value> = xml_elements(
+        &section(&styles_xml, "cellXfs"), "xf").iter()
+        .map(|(body, inner)| {
+            let xf = Value::object(vec![]);
+            let get_id = |name: &str| -> usize {
+                xml_attr(body, name)
+                    .and_then(|v| v.parse().ok()).unwrap_or(0)
+            };
+            let numfmt_id = get_id("numFmtId") as u32;
+            if numfmt_id != 0 {
+                if let Some((_, format)) = numfmts.iter()
+                    .find(|(id, _)| *id == numfmt_id) {
+                    xf.set("numFmt", Value::str(format));
+                }
+            }
+            if let Some(font) = fonts.get(get_id("fontId")) {
+                if !obj_pairs(font).is_empty() {
+                    xf.set("font", font.clone());
+                }
+            }
+            if let Some(fill) = fills.get(get_id("fillId")) {
+                if hstr(&fill.get("pattern")) != "none" {
+                    xf.set("fill", fill.clone());
+                }
+            }
+            if let Some(border) = borders.get(get_id("borderId")) {
+                if !obj_pairs(border).is_empty() {
+                    xf.set("border", border.clone());
+                }
+            }
+            if let Some((align_body, _)) = xml_elements(
+                inner.unwrap_or(""), "alignment").first() {
+                let alignment = Value::object(vec![]);
+                for attr in ["horizontal", "vertical"] {
+                    if let Some(v) = xml_attr(align_body, attr) {
+                        alignment.set(attr, Value::str(&v));
+                    }
+                }
+                if xml_attr(align_body, "wrapText").as_deref()
+                    == Some("1") {
+                    alignment.set("wrapText", Value::Bool(true));
+                }
+                if xml_attr(align_body, "shrinkToFit").as_deref()
+                    == Some("1") {
+                    alignment.set("shrinkToFit", Value::Bool(true));
+                }
+                if let Some(v) = xml_attr(align_body, "indent") {
+                    alignment.set("indent",
+                        Value::Num(v.parse().unwrap_or(0.0)));
+                }
+                if let Some(v) = xml_attr(align_body, "textRotation") {
+                    let rotation: f64 = v.parse().unwrap_or(0.0);
+                    if rotation == 255.0 {
+                        alignment.set("textRotation",
+                            Value::str("vertical"));
+                    } else if rotation > 90.0 {
+                        alignment.set("textRotation",
+                            Value::Num(90.0 - rotation));
+                    } else if rotation != 0.0 {
+                        alignment.set("textRotation",
+                            Value::Num(rotation));
+                    }
+                }
+                match xml_attr(align_body, "readingOrder").as_deref() {
+                    Some("1") => { alignment.set("readingOrder",
+                        Value::str("ltr")); }
+                    Some("2") => { alignment.set("readingOrder",
+                        Value::str("rtl")); }
+                    _ => {}
+                }
+                if !obj_pairs(&alignment).is_empty() {
+                    xf.set("alignment", alignment);
+                }
+            }
+            xf
+        }).collect();
+    // document properties
+    if let Some(core) = zip_entry_str(&entries, "docProps/core.xml") {
+        let text_of = |tag: &str| -> Option<String> {
+            xml_elements(&core, tag).first()
+                .map(|(_, inner)| xml_text_of(inner.unwrap_or("")))
+                .filter(|s| !s.is_empty())
+        };
+        for (tag, key) in [("dc:title", "title"),
+            ("dc:subject", "subject"), ("dc:creator", "creator"),
+            ("cp:keywords", "keywords"),
+            ("dc:description", "description"),
+            ("cp:lastModifiedBy", "lastModifiedBy"),
+            ("cp:category", "category")] {
+            if let Some(v) = text_of(tag) {
+                wb.set(key, Value::str(&v));
+            }
+        }
+    }
+    if let Some(app) = zip_entry_str(&entries, "docProps/app.xml") {
+        for (tag, key) in [("Company", "company"),
+            ("Manager", "manager")] {
+            if let Some((_, inner)) = xml_elements(&app, tag).first() {
+                let text = xml_text_of(inner.unwrap_or(""));
+                if !text.is_empty() {
+                    wb.set(key, Value::str(&text));
+                }
+            }
+        }
+    }
+    // defined names
+    for (body, inner) in xml_elements(&workbook_xml, "definedName") {
+        if let Some(name) = xml_attr(&body, "name") {
+            if let Value::Array(items) = wb.get("__definedNames") {
+                items.lock().unwrap().push(Value::object(vec![
+                    ("name".into(), Value::str(&name)),
+                    ("refersTo".into(), Value::str(
+                        &xml_text_of(inner.unwrap_or("")))),
+                ]));
+            }
+        }
+    }
+    // sheets
+    let sheets_section = section(&workbook_xml, "sheets");
+    let sheet_defs = xml_elements(&sheets_section, "sheet");
+    for (body, _) in &sheet_defs {
+        let name = xml_attr(body, "name").unwrap_or_else(|| "Sheet".into());
+        let rid = xml_attr(body, "r:id").unwrap_or_default();
+        let target = rel_targets.iter().find(|(id, _)| *id == rid)
+            .map(|(_, t)| resolve_part(t))
+            .unwrap_or_else(|| "xl/worksheets/sheet1.xml".into());
+        let sheet = excel_worksheet(&name);
+        if let Some(state) = xml_attr(body, "state") {
+            sheet.set("state", Value::str(&state));
+        }
+        if let Value::Array(items) = wb.get("__sheets") {
+            items.lock().unwrap().push(sheet.clone());
+        }
+        let Some(sheet_xml) = zip_entry_str(&entries, &target) else {
+            continue;
+        };
+        // sheet rels (hyperlinks, tables)
+        let rels_path = {
+            let slash = target.rfind('/').unwrap_or(0);
+            format!("{}/_rels/{}.rels", &target[..slash],
+                &target[slash + 1..])
+        };
+        let sheet_rels = zip_entry_str(&entries, &rels_path)
+            .unwrap_or_default();
+        let mut sheet_rel_map: Vec<(String, String, String)> = vec![];
+        for (rel_body, _) in xml_elements(&sheet_rels, "Relationship") {
+            sheet_rel_map.push((
+                xml_attr(&rel_body, "Id").unwrap_or_default(),
+                xml_attr(&rel_body, "Target").unwrap_or_default(),
+                xml_attr(&rel_body, "Type").unwrap_or_default(),
+            ));
+        }
+        // tab colour + outline properties
+        if let Some((_, pr_inner)) =
+            xml_elements(&sheet_xml, "sheetPr").first() {
+            let pr_inner = pr_inner.unwrap_or("");
+            let tab = excel_parse_color(pr_inner, "tabColor");
+            if !is_undef(&tab) {
+                sheet.get("properties").set("tabColor", tab);
+            }
+            if let Some((outline_body, _)) =
+                xml_elements(pr_inner, "outlinePr").first() {
+                sheet.get("properties").set("outlineProperties",
+                    Value::object(vec![
+                        ("summaryBelow".into(), Value::Bool(
+                            xml_attr(outline_body, "summaryBelow")
+                                .as_deref() != Some("0"))),
+                        ("summaryRight".into(), Value::Bool(
+                            xml_attr(outline_body, "summaryRight")
+                                .as_deref() != Some("0"))),
+                    ]));
+            }
+        }
+        // views
+        let mut views: Vec<Value> = vec![];
+        for (view_body, view_inner) in
+            xml_elements(&sheet_xml, "sheetView") {
+            let view = Value::object(vec![]);
+            if let Some(v) = xml_attr(&view_body, "view") {
+                view.set("view", Value::str(&v));
+            }
+            if let Some(v) = xml_attr(&view_body, "zoomScale") {
+                view.set("zoomScale",
+                    Value::Num(v.parse().unwrap_or(100.0)));
+            }
+            view.set("showGridLines", Value::Bool(
+                xml_attr(&view_body, "showGridLines").as_deref()
+                    != Some("0")));
+            view.set("showRowColHeaders", Value::Bool(
+                xml_attr(&view_body, "showRowColHeaders").as_deref()
+                    != Some("0")));
+            if let Some((pane_body, _)) = xml_elements(
+                view_inner.unwrap_or(""), "pane").first() {
+                if xml_attr(pane_body, "state").as_deref()
+                    == Some("frozen") {
+                    view.set("state", Value::str("frozen"));
+                    if let Some(v) = xml_attr(pane_body, "xSplit") {
+                        view.set("xSplit",
+                            Value::Num(v.parse().unwrap_or(0.0)));
+                    }
+                    if let Some(v) = xml_attr(pane_body, "ySplit") {
+                        view.set("ySplit",
+                            Value::Num(v.parse().unwrap_or(0.0)));
+                    }
+                }
+            }
+            views.push(view);
+        }
+        if !views.is_empty() {
+            sheet.set("views", Value::array(views));
+        }
+        // columns
+        for (col_body, _) in xml_elements(
+            &section(&sheet_xml, "cols"), "col") {
+            let min: usize = xml_attr(&col_body, "min")
+                .and_then(|v| v.parse().ok()).unwrap_or(1);
+            let max: usize = xml_attr(&col_body, "max")
+                .and_then(|v| v.parse().ok()).unwrap_or(min);
+            for col_num in min..=max.min(min + 1024) {
+                let column = excel_column(&sheet, col_num);
+                if let Some(w) = xml_attr(&col_body, "width") {
+                    column.set("width",
+                        Value::Num(w.parse().unwrap_or(8.43)));
+                }
+                if xml_attr(&col_body, "hidden").as_deref() == Some("1") {
+                    column.set("hidden", Value::Bool(true));
+                }
+                if let Some(level) =
+                    xml_attr(&col_body, "outlineLevel") {
+                    column.set("outlineLevel",
+                        Value::Num(level.parse().unwrap_or(0.0)));
+                }
+            }
+        }
+        // hyperlinks by ref
+        let mut hyperlink_map: Vec<(String, Value)> = vec![];
+        for (link_body, _) in xml_elements(
+            &section(&sheet_xml, "hyperlinks"), "hyperlink") {
+            let reference = xml_attr(&link_body, "ref")
+                .unwrap_or_default();
+            let target = match xml_attr(&link_body, "r:id") {
+                Some(rid) => sheet_rel_map.iter()
+                    .find(|(id, _, _)| *id == rid)
+                    .map(|(_, t, _)| t.clone()).unwrap_or_default(),
+                None => format!("#{}",
+                    xml_attr(&link_body, "location")
+                        .unwrap_or_default()),
+            };
+            let link = Value::object(vec![
+                ("hyperlink".into(), Value::str(&target)),
+            ]);
+            if let Some(tooltip) = xml_attr(&link_body, "tooltip") {
+                link.set("tooltip", Value::str(&tooltip));
+            }
+            hyperlink_map.push((reference, link));
+        }
+        // rows + cells
+        let sheet_data = section(&sheet_xml, "sheetData");
+        for (row_body, row_inner) in xml_elements(&sheet_data, "row") {
+            let row_num: usize = xml_attr(&row_body, "r")
+                .and_then(|v| v.parse().ok()).unwrap_or(1);
+            let row = excel_row(&sheet, row_num);
+            if let Some(ht) = xml_attr(&row_body, "ht") {
+                row.set("height", Value::Num(ht.parse().unwrap_or(15.0)));
+            }
+            if xml_attr(&row_body, "hidden").as_deref() == Some("1") {
+                row.set("hidden", Value::Bool(true));
+            }
+            if let Some(level) = xml_attr(&row_body, "outlineLevel") {
+                row.set("outlineLevel",
+                    Value::Num(level.parse().unwrap_or(0.0)));
+            }
+            for (cell_body, cell_inner) in
+                xml_elements(row_inner.unwrap_or(""), "c") {
+                let reference = xml_attr(&cell_body, "r")
+                    .unwrap_or_default();
+                let Some((r, c)) = parse_cell_ref(&reference) else {
+                    continue;
+                };
+                let cell = excel_cell(&sheet, r, c);
+                let inner = cell_inner.unwrap_or("");
+                let cell_type = xml_attr(&cell_body, "t")
+                    .unwrap_or_default();
+                let formula = xml_elements(inner, "f").first()
+                    .map(|(_, f)| xml_text_of(f.unwrap_or("")));
+                let raw_value = xml_elements(inner, "v").first()
+                    .map(|(_, v)| xml_text_of(v.unwrap_or("")));
+                let style_id: usize = xml_attr(&cell_body, "s")
+                    .and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut is_date_format = false;
+                if let Some(xf) = xfs.get(style_id) {
+                    for key in ["font", "fill", "border", "alignment",
+                        "numFmt"] {
+                        let v = xf.get(key);
+                        if !is_undef(&v) {
+                            cell.set(key, v);
+                        }
+                    }
+                    if let Some(format) = opt_str(&xf.get("numFmt")) {
+                        let f = format.to_lowercase();
+                        is_date_format = (f.contains('y')
+                            || f.contains('d'))
+                            && !f.contains("0.00");
+                    }
+                }
+                let scalar = |raw: &str| -> Value {
+                    match cell_type.as_str() {
+                        "s" => {
+                            let idx: usize = raw.parse().unwrap_or(0);
+                            shared.get(idx).cloned()
+                                .unwrap_or(Value::Null)
+                        }
+                        "str" => Value::str(raw),
+                        "b" => Value::Bool(raw == "1"
+                            || raw.eq_ignore_ascii_case("true")),
+                        "e" => Value::object(vec![
+                            ("error".into(), Value::str(raw)),
+                        ]),
+                        _ => {
+                            let n: f64 = raw.parse().unwrap_or(0.0);
+                            if is_date_format {
+                                Value::object(vec![
+                                    ("__date_ms".into(), Value::Num(
+                                        excel_serial_ms(n))),
+                                ])
+                            } else {
+                                Value::Num(n)
+                            }
+                        }
+                    }
+                };
+                if let Some(formula) = formula {
+                    let obj = Value::object(vec![
+                        ("formula".into(), Value::str(&formula)),
+                    ]);
+                    if let Some(raw) = &raw_value {
+                        obj.set("result", scalar(raw));
+                    }
+                    cell.set("value", obj);
+                } else if cell_type == "inlineStr" {
+                    let text = xml_elements(inner, "t").iter()
+                        .map(|(_, t)| xml_text_of(t.unwrap_or("")))
+                        .collect::<String>();
+                    cell.set("value", Value::str(&text));
+                } else if let Some(raw) = &raw_value {
+                    cell.set("value", scalar(raw));
+                }
+                if let Some((_, link)) = hyperlink_map.iter()
+                    .find(|(r, _)| *r == reference) {
+                    let text = match cell.get("value") {
+                        Value::Str(s) => s,
+                        v => v.to_string_js(),
+                    };
+                    let obj = Value::object(vec![
+                        ("text".into(), Value::str(&text)),
+                        ("hyperlink".into(), link.get("hyperlink")),
+                    ]);
+                    let tooltip = link.get("tooltip");
+                    if !is_undef(&tooltip) {
+                        obj.set("tooltip", tooltip);
+                    }
+                    cell.set("value", obj);
+                }
+            }
+        }
+        // merges
+        for (merge_body, _) in xml_elements(
+            &section(&sheet_xml, "mergeCells"), "mergeCell") {
+            if let Some(reference) = xml_attr(&merge_body, "ref") {
+                if let Value::Array(items) = sheet.get("__merges") {
+                    items.lock().unwrap().push(Value::str(&reference));
+                }
+            }
+        }
+        // page setup + margins + header/footer
+        let setup = sheet.get("pageSetup");
+        if let Some((setup_body, _)) =
+            xml_elements(&sheet_xml, "pageSetup").first() {
+            for attr in ["orientation", "pageOrder", "cellComments",
+                "errors"] {
+                if let Some(v) = xml_attr(setup_body, attr) {
+                    setup.set(attr, Value::str(&v));
+                }
+            }
+            for attr in ["paperSize", "scale", "fitToWidth",
+                "fitToHeight", "firstPageNumber"] {
+                if let Some(v) = xml_attr(setup_body, attr) {
+                    setup.set(attr, Value::Num(v.parse().unwrap_or(0.0)));
+                }
+            }
+            for attr in ["blackAndWhite", "draft"] {
+                if xml_attr(setup_body, attr).as_deref() == Some("1") {
+                    setup.set(attr, Value::Bool(true));
+                }
+            }
+            if xml_attr(setup_body, "fitToWidth").is_some()
+                || xml_attr(setup_body, "fitToHeight").is_some() {
+                setup.set("fitToPage", Value::Bool(true));
+            }
+        }
+        if let Some((margins_body, _)) =
+            xml_elements(&sheet_xml, "pageMargins").first() {
+            let margins = Value::object(vec![]);
+            for attr in ["left", "right", "top", "bottom", "header",
+                "footer"] {
+                if let Some(v) = xml_attr(margins_body, attr) {
+                    margins.set(attr,
+                        Value::Num(v.parse().unwrap_or(0.0)));
+                }
+            }
+            setup.set("margins", margins);
+        }
+        if let Some((hf_body, hf_inner)) =
+            xml_elements(&sheet_xml, "headerFooter").first() {
+            let hf = sheet.get("headerFooter");
+            hf.set("differentFirst", Value::Bool(
+                xml_attr(hf_body, "differentFirst").as_deref()
+                    == Some("1")));
+            hf.set("differentOddEven", Value::Bool(
+                xml_attr(hf_body, "differentOddEven").as_deref()
+                    == Some("1")));
+            for tag in ["oddHeader", "oddFooter", "evenHeader",
+                "evenFooter", "firstHeader", "firstFooter"] {
+                if let Some((_, inner)) = xml_elements(
+                    hf_inner.unwrap_or(""), tag).first() {
+                    let text = xml_text_of(inner.unwrap_or(""));
+                    if !text.is_empty() {
+                        hf.set(tag, Value::str(&text));
+                    }
+                }
+            }
+        }
+        // tables
+        for (part_body, _) in xml_elements(
+            &section(&sheet_xml, "tableParts"), "tablePart") {
+            let Some(rid) = xml_attr(&part_body, "r:id") else {
+                continue;
+            };
+            let Some((_, target, _)) = sheet_rel_map.iter()
+                .find(|(id, _, _)| *id == rid) else {
+                continue;
+            };
+            let part = if target.starts_with("../") {
+                format!("xl/{}", target.trim_start_matches("../"))
+            } else {
+                resolve_part(target)
+            };
+            let Some(table_xml) = zip_entry_str(&entries, &part)
+            else { continue };
+            if let Some((table_body, table_inner)) =
+                xml_elements(&table_xml, "table").first() {
+                let table_inner = table_inner.unwrap_or("");
+                let columns: Vec<Value> = xml_elements(
+                    &section(table_inner, "tableColumns"),
+                    "tableColumn").iter().map(|(col_body, col_inner)| {
+                    let column = Value::object(vec![
+                        ("name".into(), Value::str(
+                            &xml_attr(col_body, "name")
+                                .unwrap_or_default())),
+                    ]);
+                    if let Some(func) =
+                        xml_attr(col_body, "totalsRowFunction") {
+                        column.set("totalsRowFunction",
+                            Value::str(&func));
+                    }
+                    if let Some(label) =
+                        xml_attr(col_body, "totalsRowLabel") {
+                        column.set("totalsRowLabel",
+                            Value::str(&label));
+                    }
+                    if let Some((_, formula)) = xml_elements(
+                        col_inner.unwrap_or(""), "totalsRowFormula")
+                        .first() {
+                        column.set("totalsRowFormula", Value::str(
+                            &xml_text_of(formula.unwrap_or(""))));
+                    }
+                    column
+                }).collect();
+                let style = Value::object(vec![]);
+                if let Some((style_body, _)) = xml_elements(
+                    table_inner, "tableStyleInfo").first() {
+                    if let Some(theme) = xml_attr(style_body, "name") {
+                        style.set("theme", Value::str(&theme));
+                    }
+                    for attr in ["showFirstColumn", "showLastColumn",
+                        "showRowStripes", "showColumnStripes"] {
+                        style.set(attr, Value::Bool(
+                            xml_attr(style_body, attr).as_deref()
+                                == Some("1")));
+                    }
+                }
+                let table = Value::object(vec![
+                    ("name".into(), Value::str(
+                        &xml_attr(table_body, "name")
+                            .unwrap_or_default())),
+                    ("ref".into(), Value::str(
+                        &xml_attr(table_body, "ref")
+                            .unwrap_or_default())),
+                    ("tableRef".into(), Value::str(
+                        &xml_attr(table_body, "ref")
+                            .unwrap_or_default())),
+                    ("headerRow".into(), Value::Bool(
+                        xml_attr(table_body, "headerRowCount")
+                            .as_deref() != Some("0"))),
+                    ("totalsRow".into(), Value::Bool(
+                        xml_attr(table_body, "totalsRowCount")
+                            .map(|v| v != "0").unwrap_or(false))),
+                    ("columns".into(), Value::array(columns)),
+                    ("style".into(), style),
+                ]);
+                if let Value::Array(items) = sheet.get("__tables") {
+                    items.lock().unwrap().push(table);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn exceljs_call(rest: &str, _args: &[Value]) -> Value {
+    match rest {
+        "Workbook" | "default" => excel_workbook(),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- pptxgenjs: PPTX generation (OOXML PresentationML) ----
+// defineLayout/layout, theme fonts, addSlide with addText/addShape/
+// addImage/addTable/addChart/addMedia/addNotes, background, hidden,
+// slideNumber; write({outputType}) / writeFile. Charts carry cached
+// category/value data plus an embedded workbook; media embeds the
+// media part with poster frame.
+fn pptx_slide() -> Value {
+    let slide = Value::object(vec![
+        ("__shapes".into(), Value::array(vec![])),
+        ("__notes".into(), Value::array(vec![])),
+    ]);
+    for method in ["addText", "addShape", "addImage", "addTable",
+        "addChart", "addMedia"] {
+        let s = slide.clone();
+        slide.set(method, Value::func(move |a: &[Value]| {
+            if let Value::Array(items) = s.get("__shapes") {
+                items.lock().unwrap().push(Value::object(vec![
+                    ("kind".into(), Value::str(method)),
+                    ("args".into(), Value::array(a.to_vec())),
+                ]));
+            }
+            s.clone()
+        }));
+    }
+    let s = slide.clone();
+    slide.set("addNotes", Value::func(move |a: &[Value]| {
+        if let Value::Array(items) = s.get("__notes") {
+            items.lock().unwrap().push(harg(a, 0));
+        }
+        s.clone()
+    }));
+    slide
+}
+fn pptxgenjs_call(rest: &str, _args: &[Value]) -> Value {
+    if rest != "default" && rest != "PptxGenJS" {
+        return Value::Undefined;
+    }
+    let pptx = Value::object(vec![
+        ("__slides".into(), Value::array(vec![])),
+        ("__layouts".into(), Value::object(vec![])),
+        ("layout".into(), Value::str("LAYOUT_WIDE")),
+        ("theme".into(), Value::object(vec![])),
+    ]);
+    let p = pptx.clone();
+    pptx.set("defineLayout", Value::func(move |a: &[Value]| {
+        let layout = harg(a, 0);
+        p.get("__layouts").set(&hstr(&layout.get("name")), layout);
+        Value::Undefined
+    }));
+    let p = pptx.clone();
+    pptx.set("addSlide", Value::func(move |_| {
+        let slide = pptx_slide();
+        if let Value::Array(items) = p.get("__slides") {
+            items.lock().unwrap().push(slide.clone());
+        }
+        slide
+    }));
+    let p = pptx.clone();
+    pptx.set("write", Value::func(move |a: &[Value]| {
+        let bytes = pptx_write(&p);
+        let output_type = hstr(&harg(a, 0).get("outputType"));
+        promise_of(match output_type.as_str() {
+            "base64" => Value::Str(base64_encode(&bytes)),
+            _ => buffer_of(bytes),
+        })
+    }));
+    let p = pptx.clone();
+    pptx.set("writeFile", Value::func(move |a: &[Value]| {
+        let name = opt_str(&harg(a, 0).get("fileName"))
+            .unwrap_or_else(|| "presentation.pptx".into());
+        let _ = std::fs::write(&name, pptx_write(&p));
+        promise_of(Value::str(&name))
+    }));
+    pptx
+}
+fn emu(inches: f64) -> i64 { (inches * 914_400.0).round() as i64 }
+fn pptx_color(color: &str, transparency: Option<f64>) -> String {
+    let hex = color.trim_start_matches('#');
+    let hex = if hex.len() >= 6 { &hex[..6] } else { "000000" };
+    let alpha = transparency.map(|t| {
+        format!("<a:alpha val=\"{}\"/>",
+            ((100.0 - t.clamp(0.0, 100.0)) * 1000.0) as i64)
+    }).unwrap_or_default();
+    format!("<a:solidFill><a:srgbClr val=\"{}\">{}</a:srgbClr>\
+        </a:solidFill>", hex.to_uppercase(), alpha)
+}
+fn pptx_fill_xml(fill: &Value, transparency: Option<f64>) -> String {
+    if is_undef(fill) || fill.is_nullish() { return String::new(); }
+    if hstr(&fill.get("type")) == "none" {
+        return "<a:noFill/>".into();
+    }
+    if let Some(color) = opt_str(&fill.get("color")) {
+        let t = opt_num(&fill.get("transparency")).or(transparency);
+        return pptx_color(&color, t);
+    }
+    String::new()
+}
+fn pptx_line_xml(line: &Value, transparency: Option<f64>) -> String {
+    if is_undef(line) || line.is_nullish() { return String::new(); }
+    if hstr(&line.get("type")) == "none" {
+        return "<a:ln><a:noFill/></a:ln>".into();
+    }
+    let width = opt_num(&line.get("width")).unwrap_or(1.0);
+    let color = opt_str(&line.get("color"))
+        .unwrap_or_else(|| "000000".into());
+    let t = opt_num(&line.get("transparency")).or(transparency);
+    let dash = opt_str(&line.get("dashType"))
+        .filter(|d| d != "solid")
+        .map(|d| format!("<a:prstDash val=\"{}\"/>",
+            xml_escape(&d)))
+        .unwrap_or_default();
+    format!("<a:ln w=\"{}\">{}{}</a:ln>",
+        (width * 12_700.0) as i64, pptx_color(&color, t), dash)
+}
+fn pptx_xfrm(opts: &Value) -> String {
+    let x = num_or(&opts.get("x"), 0.0);
+    let y = num_or(&opts.get("y"), 0.0);
+    let w = num_or(&opts.get("w"), 1.0);
+    let h = num_or(&opts.get("h"), 0.5);
+    let rotate = opt_num(&opts.get("rotate"))
+        .filter(|r| *r != 0.0)
+        .map(|r| format!(" rot=\"{}\"", (r * 60_000.0) as i64))
+        .unwrap_or_default();
+    format!("<a:xfrm{}{}><a:off x=\"{}\" y=\"{}\"/>\
+        <a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>",
+        rotate,
+        format!("{}{}",
+            if opts.get("flipH").truthy() { " flipH=\"1\"" } else { "" },
+            if opts.get("flipV").truthy() { " flipV=\"1\"" } else { "" }),
+        emu(x), emu(y), emu(w), emu(h))
+}
+fn pptx_run_xml(text: &str, opts: &Value) -> String {
+    let mut rpr = String::from(" lang=\"en-US\"");
+    if let Some(size) = opt_num(&opts.get("fontSize")) {
+        rpr.push_str(&format!(" sz=\"{}\"", (size * 100.0) as i64));
+    }
+    if opts.get("bold").truthy() { rpr.push_str(" b=\"1\""); }
+    if opts.get("italic").truthy() { rpr.push_str(" i=\"1\""); }
+    if opts.get("strike").truthy()
+        || opt_str(&opts.get("strike")).is_some() {
+        rpr.push_str(" strike=\"sngStrike\"");
+    }
+    if opts.get("superscript").truthy() {
+        rpr.push_str(" baseline=\"30000\"");
+    }
+    if opts.get("subscript").truthy() {
+        rpr.push_str(" baseline=\"-25000\"");
+    }
+    if let Some(spacing) = opt_num(&opts.get("charSpacing")) {
+        rpr.push_str(&format!(" spc=\"{}\"", (spacing * 100.0) as i64));
+    }
+    let mut inner = String::new();
+    if let Some(face) = opt_str(&opts.get("fontFace")) {
+        inner.push_str(&format!("<a:latin typeface=\"{}\"/>",
+            xml_escape(&face)));
+    }
+    if let Some(color) = opt_str(&opts.get("color")) {
+        inner.push_str(&pptx_color(&color,
+            opt_num(&opts.get("transparency"))));
+    }
+    if let Some(highlight) = opt_str(&opts.get("highlight")) {
+        inner.push_str(&format!(
+            "<a:highlight><a:srgbClr val=\"{}\"/></a:highlight>",
+            highlight.trim_start_matches('#').to_uppercase()));
+    }
+    if !is_undef(&opts.get("underline"))
+        && !opts.get("underline").is_nullish() {
+        rpr.push_str(" u=\"sng\"");
+    }
+    let mut effect = String::new();
+    let shadow = opts.get("shadow");
+    if !is_undef(&shadow) && !shadow.is_nullish() {
+        effect.push_str(&format!(
+            "<a:outerShdw blurRad=\"{}\" dist=\"{}\" dir=\"{}\">\
+             <a:srgbClr val=\"{}\"><a:alpha val=\"{}\"/></a:srgbClr>\
+             </a:outerShdw>",
+            emu(num_or(&shadow.get("blur"), 4.0) / 72.0),
+            emu(num_or(&shadow.get("offset"), 2.0) / 72.0),
+            (num_or(&shadow.get("angle"), 45.0) * 60_000.0) as i64,
+            opt_str(&shadow.get("color"))
+                .unwrap_or_else(|| "000000".into())
+                .trim_start_matches('#').to_uppercase(),
+            (num_or(&shadow.get("opacity"), 0.45) * 100_000.0) as i64));
+    }
+    let glow = opts.get("glow");
+    if !is_undef(&glow) && !glow.is_nullish() {
+        effect.push_str(&format!(
+            "<a:glow rad=\"{}\"><a:srgbClr val=\"{}\">\
+             <a:alpha val=\"{}\"/></a:srgbClr></a:glow>",
+            emu(num_or(&glow.get("size"), 8.0) / 72.0),
+            opt_str(&glow.get("color"))
+                .unwrap_or_else(|| "000000".into())
+                .trim_start_matches('#').to_uppercase(),
+            (num_or(&glow.get("opacity"), 0.6) * 100_000.0) as i64));
+    }
+    if !effect.is_empty() {
+        inner.push_str(&format!("<a:effectLst>{}</a:effectLst>",
+            effect));
+    }
+    format!("<a:r><a:rPr{}>{}</a:rPr><a:t>{}</a:t></a:r>",
+        rpr, inner, xml_escape(text))
+}
+fn pptx_tx_body(content: &Value, opts: &Value) -> String {
+    let align = opt_str(&opts.get("align"))
+        .map(|a| match a.as_str() {
+            "left" => "l", "center" => "ctr", "right" => "r",
+            "justify" => "just", _ => "l",
+        }).unwrap_or("l");
+    let anchor = opt_str(&opts.get("valign"))
+        .map(|v| match v.as_str() {
+            "top" => "t", "middle" => "ctr", "bottom" => "b",
+            _ => "t",
+        }).unwrap_or("t");
+    let margin = arr_items(&opts.get("margin"));
+    let margin_attr = |index: usize, name: &str| -> String {
+        margin.get(index).and_then(|v| opt_num(v))
+            .map(|points| format!(" {}=\"{}\"", name,
+                (points * 12_700.0) as i64))
+            .unwrap_or_default()
+    };
+    let vert = opt_str(&opts.get("vert"))
+        .map(|v| format!(" vert=\"{}\"", xml_escape(&v)))
+        .unwrap_or_default();
+    let wrap = if matches!(opts.get("wrap"), Value::Bool(false)) {
+        " wrap=\"none\""
+    } else { " wrap=\"square\"" };
+    let mut paragraphs: Vec<String> = vec![];
+    let para_props = {
+        let mut ppr = format!(" algn=\"{}\"", align);
+        if opts.get("rtlMode").truthy() {
+            ppr.push_str(" rtl=\"1\"");
+        }
+        let mut inner = String::new();
+        if let Some(multiple) =
+            opt_num(&opts.get("lineSpacingMultiple")) {
+            inner.push_str(&format!(
+                "<a:lnSpc><a:spcPct val=\"{}\"/></a:lnSpc>",
+                (multiple * 100_000.0) as i64));
+        } else if let Some(points) =
+            opt_num(&opts.get("lineSpacing")) {
+            inner.push_str(&format!(
+                "<a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc>",
+                (points * 100.0) as i64));
+        }
+        if let Some(points) = opt_num(&opts.get("paraSpaceBefore")) {
+            inner.push_str(&format!(
+                "<a:spcBef><a:spcPts val=\"{}\"/></a:spcBef>",
+                (points * 100.0) as i64));
+        }
+        if let Some(points) = opt_num(&opts.get("paraSpaceAfter")) {
+            inner.push_str(&format!(
+                "<a:spcAft><a:spcPts val=\"{}\"/></a:spcAft>",
+                (points * 100.0) as i64));
+        }
+        format!("<a:pPr{}>{}</a:pPr>", ppr, inner)
+    };
+    match content {
+        Value::Array(runs) => {
+            // array of {text, options} runs; breakLine splits paragraphs
+            let mut current = String::new();
+            for run in runs.lock().unwrap().iter() {
+                let text = hstr(&run.get("text"));
+                let run_opts = {
+                    let merged = opts.shallow_clone();
+                    for (k, v) in obj_pairs(&run.get("options")) {
+                        merged.set(&k, v);
+                    }
+                    merged
+                };
+                current.push_str(&pptx_run_xml(&text, &run_opts));
+                if run.get("options").get("breakLine").truthy() {
+                    paragraphs.push(format!("<a:p>{}{}</a:p>",
+                        para_props, current));
+                    current = String::new();
+                }
+            }
+            if !current.is_empty() || paragraphs.is_empty() {
+                paragraphs.push(format!("<a:p>{}{}</a:p>",
+                    para_props, current));
+            }
+        }
+        _ => {
+            let text = hstr(content);
+            for line in text.split('\n') {
+                paragraphs.push(format!("<a:p>{}{}</a:p>",
+                    para_props, pptx_run_xml(line, opts)));
+            }
+        }
+    }
+    format!("<p:txBody><a:bodyPr{}{}{}{}{}{} anchor=\"{}\">\
+        <a:normAutofit/></a:bodyPr><a:lstStyle/>{}</p:txBody>",
+        wrap, vert,
+        margin_attr(3, "lIns"), margin_attr(1, "rIns"),
+        margin_attr(0, "tIns"), margin_attr(2, "bIns"),
+        anchor, paragraphs.concat())
+}
+struct PptxParts {
+    entries: Vec<(String, Vec<u8>, bool)>,
+    content_types: Vec<(String, String)>,
+    media_counter: usize,
+    chart_counter: usize,
+}
+impl PptxParts {
+    fn add_media(&mut self, bytes: Vec<u8>, ext: &str,
+        content_type: &str) -> String {
+        self.media_counter += 1;
+        let part = format!("ppt/media/media{}.{}",
+            self.media_counter, ext);
+        self.content_types.push((format!("/{}", part),
+            content_type.to_string()));
+        self.entries.push((part.clone(), bytes, false));
+        part
+    }
+}
+fn pptx_data_url(data: &str) -> Option<(String, Vec<u8>)> {
+    // data:image/png;base64,.... or data:image/svg+xml;base64,...
+    let rest = data.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("");
+    let bytes = if meta.contains("base64") {
+        base64_decode(payload)
+    } else {
+        url_decode(payload).into_bytes()
+    };
+    Some((mime.to_string(), bytes))
+}
+fn pptx_image_part(parts: &mut PptxParts, source: &str)
+    -> Option<String> {
+    if let Some((mime, bytes)) = pptx_data_url(source) {
+        let (ext, content_type) = match mime.as_str() {
+            "image/png" => ("png", "image/png"),
+            "image/jpeg" | "image/jpg" => ("jpeg", "image/jpeg"),
+            "image/gif" => ("gif", "image/gif"),
+            "image/svg+xml" => ("svg", "image/svg+xml"),
+            "image/bmp" => ("bmp", "image/bmp"),
+            "image/webp" => ("webp", "image/webp"),
+            _ => ("bin", "application/octet-stream"),
+        };
+        return Some(parts.add_media(bytes, ext, content_type));
+    }
+    if source.starts_with("http://") || source.starts_with("https://") {
+        return None; // linked image: rel TargetMode External
+    }
+    // local path
+    let bytes = std::fs::read(source).ok()?;
+    let ext = source.rsplit('.').next().unwrap_or("png").to_lowercase();
+    let content_type = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        _ => "image/png",
+    };
+    Some(parts.add_media(bytes, &ext, content_type))
+}
+fn pptx_write(pptx: &Value) -> Vec<u8> {
+    let layout_name = hstr(&pptx.get("layout"));
+    let (width_in, height_in) = {
+        let custom = pptx.get("__layouts").get(&layout_name);
+        if !is_undef(&custom) {
+            (num_or(&custom.get("width"), 13.33),
+             num_or(&custom.get("height"), 7.5))
+        } else {
+            match layout_name.as_str() {
+                "LAYOUT_16x9" => (10.0, 5.625),
+                "LAYOUT_16x10" => (10.0, 6.25),
+                "LAYOUT_4x3" => (10.0, 7.5),
+                _ => (13.33, 7.5),
+            }
+        }
+    };
+    let theme = pptx.get("theme");
+    let head_font = opt_str(&theme.get("headFontFace"))
+        .unwrap_or_else(|| "Calibri Light".into());
+    let body_font = opt_str(&theme.get("bodyFontFace"))
+        .unwrap_or_else(|| "Calibri".into());
+    let slides = arr_items(&pptx.get("__slides"));
+    let mut parts = PptxParts {
+        entries: vec![], content_types: vec![],
+        media_counter: 0, chart_counter: 0,
+    };
+    let mut slide_xmls: Vec<String> = vec![];
+    let mut slide_rels: Vec<String> = vec![];
+    let mut notes_xmls: Vec<Option<String>> = vec![];
+    for slide in &slides {
+        let mut rels: Vec<(String, String, String, bool)> = vec![];
+        // (id, type, target, external)
+        let mut rel_counter = 0usize;
+        let mut next_rel = |rels: &mut Vec<(String, String, String, bool)>,
+                            ty: &str, target: &str,
+                            external: bool| -> String {
+            rel_counter += 1;
+            let id = format!("rId{}", rel_counter);
+            rels.push((id.clone(), ty.to_string(),
+                target.to_string(), external));
+            id
+        };
+        let layout_rel = next_rel(&mut rels,
+            "http://schemas.openxmlformats.org/officeDocument/2006/\
+             relationships/slideLayout",
+            "../slideLayouts/slideLayout1.xml", false);
+        let _ = layout_rel;
+        let mut shapes_xml = String::new();
+        let mut shape_id = 1usize;
+        for shape in arr_items(&slide.get("__shapes")) {
+            shape_id += 1;
+            let kind = hstr(&shape.get("kind"));
+            let args = arr_items(&shape.get("args"));
+            let arg = |i: usize| args.get(i).cloned()
+                .unwrap_or(Value::Undefined);
+            match kind.as_str() {
+                "addText" | "addShape" => {
+                    let (content, opts, geometry) = if kind == "addText" {
+                        let opts = arg(1);
+                        let geometry = opt_str(&opts.get("shape"))
+                            .unwrap_or_else(|| "rect".into());
+                        (arg(0), opts, geometry)
+                    } else {
+                        (Value::str(""), arg(1), hstr(&arg(0)))
+                    };
+                    let name = opt_str(&opts.get("objectName"))
+                        .unwrap_or_else(|| format!("Shape {}", shape_id));
+                    let alt = opt_str(&opts.get("altText"))
+                        .map(|a| format!(" descr=\"{}\"",
+                            xml_escape(&a)))
+                        .unwrap_or_default();
+                    let hyperlink = opts.get("hyperlink");
+                    let hlink = if is_undef(&hyperlink)
+                        || hyperlink.is_nullish() {
+                        String::new()
+                    } else {
+                        let url = opt_str(&hyperlink.get("url"))
+                            .unwrap_or_else(|| hstr(&hyperlink));
+                        let rid = next_rel(&mut rels,
+                            "http://schemas.openxmlformats.org/\
+                             officeDocument/2006/relationships/\
+                             hyperlink", &url, true);
+                        format!("<a:hlinkClick r:id=\"{}\" \
+                            action=\"ppaction://hlinksldjump\"/>", rid)
+                    };
+                    let transparency = opt_num(&opts.get("transparency"));
+                    let geom_xml = if geometry == "custGeom" {
+                        let points = arr_items(&opts.get("points"));
+                        let w = num_or(&opts.get("w"), 1.0);
+                        let h = num_or(&opts.get("h"), 1.0);
+                        let mut path = String::new();
+                        for (i, point) in points.iter().enumerate() {
+                            if point.get("close").truthy() {
+                                path.push_str("<a:close/>");
+                            } else if i == 0 {
+                                path.push_str(&format!(
+                                    "<a:moveTo><a:pt x=\"{}\" y=\"{}\"/>\
+                                     </a:moveTo>",
+                                    emu(num_or(&point.get("x"), 0.0)),
+                                    emu(num_or(&point.get("y"), 0.0))));
+                            } else {
+                                path.push_str(&format!(
+                                    "<a:lnTo><a:pt x=\"{}\" y=\"{}\"/>\
+                                     </a:lnTo>",
+                                    emu(num_or(&point.get("x"), 0.0)),
+                                    emu(num_or(&point.get("y"), 0.0))));
+                            }
+                        }
+                        format!("<a:custGeom><a:pathLst>\
+                            <a:path w=\"{}\" h=\"{}\">{}</a:path>\
+                            </a:pathLst></a:custGeom>",
+                            emu(w), emu(h), path)
+                    } else {
+                        format!("<a:prstGeom prst=\"{}\"><a:avLst/>\
+                            </a:prstGeom>", xml_escape(&geometry))
+                    };
+                    shapes_xml.push_str(&format!(
+                        "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"{}\"{}>\
+                         {}</p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr>\
+                         <p:spPr>{}{}{}{}</p:spPr>{}</p:sp>",
+                        shape_id, xml_escape(&name), alt, hlink,
+                        pptx_xfrm(&opts), geom_xml,
+                        pptx_fill_xml(&opts.get("fill"), transparency),
+                        pptx_line_xml(&opts.get("line"), transparency),
+                        if kind == "addText" {
+                            pptx_tx_body(&content, &opts)
+                        } else { String::new() }));
+                }
+                "addImage" | "addMedia" => {
+                    let opts = arg(0);
+                    let name = opt_str(&opts.get("objectName"))
+                        .unwrap_or_else(|| format!("Picture {}", shape_id));
+                    let is_media = kind == "addMedia";
+                    let media_type = hstr(&opts.get("type"));
+                    let source = opt_str(&opts.get("data"))
+                        .or_else(|| opt_str(&opts.get("path")))
+                        .unwrap_or_default();
+                    let link = opt_str(&opts.get("link"));
+                    let mut blip_rid = String::new();
+                    let mut media_xml = String::new();
+                    if is_media && media_type == "online" {
+                        // online video: poster + hyperlink to the page
+                        let url = link.clone().unwrap_or_default();
+                        let rid = next_rel(&mut rels,
+                            "http://schemas.openxmlformats.org/\
+                             officeDocument/2006/relationships/\
+                             hyperlink", &url, true);
+                        media_xml = format!(
+                            "<a:hlinkClick r:id=\"{}\" \
+                             action=\"ppaction://hlinksldjump\"/>", rid);
+                        if let Some(cover) = opt_str(&opts.get("cover")) {
+                            if let Some(part) =
+                                pptx_image_part(&mut parts, &cover) {
+                                blip_rid = next_rel(&mut rels,
+                                    "http://schemas.openxmlformats.org/\
+                                     officeDocument/2006/relationships/\
+                                     image",
+                                    &format!("../media/{}",
+                                        part.rsplit('/').next()
+                                            .unwrap_or("")), false);
+                            }
+                        }
+                    } else if is_media {
+                        // embed media part + poster
+                        let (bytes, ext, content_type) =
+                            match pptx_data_url(&source) {
+                                Some((mime, bytes)) => {
+                                    let ext = mime.rsplit('/')
+                                        .next().unwrap_or("mp4")
+                                        .to_string();
+                                    (bytes, ext, mime)
+                                }
+                                None => (std::fs::read(&source)
+                                    .unwrap_or_default(),
+                                    source.rsplit('.').next()
+                                        .unwrap_or("mp4").to_string(),
+                                    if media_type == "audio" {
+                                        "audio/mpeg".into()
+                                    } else { "video/mp4".into() }),
+                            };
+                        let part = parts.add_media(bytes, &ext,
+                            &content_type);
+                        let file = part.rsplit('/').next()
+                            .unwrap_or("").to_string();
+                        let media_rid = next_rel(&mut rels,
+                            "http://schemas.microsoft.com/office/2007/\
+                             relationships/media",
+                            &format!("../media/{}", file), false);
+                        let av_rid = next_rel(&mut rels,
+                            &format!("http://schemas.openxmlformats.\
+                                org/officeDocument/2006/relationships/{}",
+                                if media_type == "audio" {
+                                    "audio" } else { "video" }),
+                            &format!("../media/{}", file), false);
+                        media_xml = format!(
+                            "<{}File r:link=\"{}\"/>",
+                            if media_type == "audio" {
+                                "a:audio" } else { "a:video" },
+                            av_rid);
+                        // poster frame
+                        if let Some(cover) = opt_str(&opts.get("cover")) {
+                            if let Some(part) =
+                                pptx_image_part(&mut parts, &cover) {
+                                blip_rid = next_rel(&mut rels,
+                                    "http://schemas.openxmlformats.org/\
+                                     officeDocument/2006/relationships/\
+                                     image",
+                                    &format!("../media/{}",
+                                        part.rsplit('/').next()
+                                            .unwrap_or("")), false);
+                            }
+                        }
+                    } else {
+                        match pptx_image_part(&mut parts, &source) {
+                            Some(part) => {
+                                blip_rid = next_rel(&mut rels,
+                                    "http://schemas.openxmlformats.org/\
+                                     officeDocument/2006/relationships/\
+                                     image",
+                                    &format!("../media/{}",
+                                        part.rsplit('/').next()
+                                            .unwrap_or("")), false);
+                            }
+                            None => {
+                                // external image link
+                                blip_rid = next_rel(&mut rels,
+                                    "http://schemas.openxmlformats.org/\
+                                     officeDocument/2006/relationships/\
+                                     image", &source, true);
+                            }
+                        }
+                    }
+                    // crop from sizing
+                    let sizing = opts.get("sizing");
+                    let src_rect = if !is_undef(&sizing)
+                        && hstr(&sizing.get("type")) == "crop" {
+                        let w = num_or(&opts.get("w"), 1.0).max(0.001);
+                        let h = num_or(&opts.get("h"), 1.0).max(0.001);
+                        let l = num_or(&sizing.get("x"), 0.0) / w;
+                        let t = num_or(&sizing.get("y"), 0.0) / h;
+                        let r = 1.0 - (num_or(&sizing.get("x"), 0.0)
+                            + num_or(&sizing.get("w"), w)) / w;
+                        let b = 1.0 - (num_or(&sizing.get("y"), 0.0)
+                            + num_or(&sizing.get("h"), h)) / h;
+                        format!("<a:srcRect l=\"{}\" t=\"{}\" r=\"{}\" \
+                            b=\"{}\"/>",
+                            (l * 100_000.0) as i64,
+                            (t * 100_000.0) as i64,
+                            (r.max(0.0) * 100_000.0) as i64,
+                            (b.max(0.0) * 100_000.0) as i64)
+                    } else { String::new() };
+                    let hyperlink = opts.get("hyperlink");
+                    let hlink = if !is_undef(&hyperlink)
+                        && !hyperlink.is_nullish() && !is_media {
+                        let url = opt_str(&hyperlink.get("url"))
+                            .unwrap_or_else(|| hstr(&hyperlink));
+                        let rid = next_rel(&mut rels,
+                            "http://schemas.openxmlformats.org/\
+                             officeDocument/2006/relationships/\
+                             hyperlink", &url, true);
+                        format!("<a:hlinkClick r:id=\"{}\" \
+                            action=\"ppaction://hlinksldjump\"/>", rid)
+                    } else { String::new() };
+                    shapes_xml.push_str(&format!(
+                        "<p:pic><p:nvPicPr><p:cNvPr id=\"{}\" name=\"{}\">\
+                         {}{}</p:cNvPr><p:cNvPicPr><a:picLocks \
+                         noChangeAspect=\"1\"/></p:cNvPicPr>\
+                         <p:nvPr>{}</p:nvPr></p:nvPicPr>\
+                         <p:blipFill><a:blip r:embed=\"{}\"/>{}\
+                         <a:stretch><a:fillRect/></a:stretch></p:blipFill>\
+                         <p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/>\
+                         </a:prstGeom></p:spPr></p:pic>",
+                        shape_id, xml_escape(&name), hlink,
+                        if is_media && media_type == "online" {
+                            media_xml.clone()
+                        } else { String::new() },
+                        if is_media && media_type != "online" {
+                            media_xml.clone()
+                        } else { String::new() },
+                        blip_rid, src_rect, pptx_xfrm(&opts)));
+                }
+                "addTable" => {
+                    let rows = arr_items(&arg(0));
+                    let opts = arg(1);
+                    let col_count = rows.first()
+                        .map(|r| arr_items(r).len()).unwrap_or(0);
+                    let total_w = num_or(&opts.get("w"), 5.0);
+                    let col_w = arr_items(&opts.get("colW"));
+                    let widths: Vec<f64> = (0..col_count).map(|i| {
+                        match col_w.get(i) {
+                            Some(v) => num_or(v, total_w
+                                / col_count.max(1) as f64),
+                            None => match opt_num(&opts.get("colW")) {
+                                Some(w) => w,
+                                None => total_w / col_count.max(1) as f64,
+                            },
+                        }
+                    }).collect();
+                    let row_h = arr_items(&opts.get("rowH"));
+                    let total_h = num_or(&opts.get("h"), 1.0);
+                    let mut grid = String::new();
+                    for w in &widths {
+                        grid.push_str(&format!(
+                            "<a:gridCol w=\"{}\"/>", emu(*w)));
+                    }
+                    let mut rows_xml = String::new();
+                    for (ri, row) in rows.iter().enumerate() {
+                        let height = row_h.get(ri)
+                            .map(|v| num_or(v, 0.3))
+                            .unwrap_or(total_h
+                                / rows.len().max(1) as f64);
+                        rows_xml.push_str(&format!(
+                            "<a:tr h=\"{}\">", emu(height)));
+                        for cell in arr_items(row) {
+                            let (text, cell_opts) = match &cell {
+                                Value::Object(_) => (
+                                    cell.get("text"),
+                                    cell.get("options")),
+                                other => (other.clone(),
+                                    Value::object(vec![])),
+                            };
+                            let merged = opts.shallow_clone();
+                            for (k, v) in obj_pairs(&cell_opts) {
+                                merged.set(&k, v);
+                            }
+                            let fill = pptx_fill_xml(
+                                &cell_opts.get("fill"), None);
+                            rows_xml.push_str(&format!(
+                                "<a:tc>{}<a:tcPr>{}</a:tcPr></a:tc>",
+                                pptx_tx_body(&text, &merged)
+                                    .replace("<p:txBody>", "<a:txBody>")
+                                    .replace("</p:txBody>", "</a:txBody>"),
+                                fill));
+                        }
+                        rows_xml.push_str("</a:tr>");
+                    }
+                    shapes_xml.push_str(&format!(
+                        "<p:graphicFrame><p:nvGraphicFramePr>\
+                         <p:cNvPr id=\"{}\" name=\"Table {}\"/>\
+                         <p:cNvGraphicFramePr><a:graphicFrameLocks \
+                         noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr/>\
+                         </p:nvGraphicFramePr><p:xfrm><a:off x=\"{}\" \
+                         y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm>\
+                         <a:graphic><a:graphicData uri=\"http://schemas.\
+                         openxmlformats.org/drawingml/2006/table\">\
+                         <a:tbl><a:tblPr firstRow=\"1\" bandRow=\"1\">\
+                         <a:tableStyleId>{{5C22544A-7EE6-4342-B048-\
+                         85BDC9FD1C3A}}</a:tableStyleId></a:tblPr>\
+                         <a:tblGrid>{}</a:tblGrid>{}</a:tbl>\
+                         </a:graphicData></a:graphic></p:graphicFrame>",
+                        shape_id, shape_id,
+                        emu(num_or(&opts.get("x"), 0.0)),
+                        emu(num_or(&opts.get("y"), 0.0)),
+                        emu(total_w), emu(total_h), grid, rows_xml));
+                }
+                "addChart" => {
+                    let chart_type = hstr(&arg(0));
+                    let data = arr_items(&arg(1));
+                    let opts = arg(2);
+                    parts.chart_counter += 1;
+                    let chart_part = format!(
+                        "ppt/charts/chart{}.xml", parts.chart_counter);
+                    let chart_xml = pptx_chart_xml(&chart_type, &data,
+                        &opts, &mut parts);
+                    parts.content_types.push((
+                        format!("/{}", chart_part),
+                        "application/vnd.openxmlformats-officedocument.\
+                         drawingml.chart+xml".into()));
+                    parts.entries.push((chart_part.clone(),
+                        chart_xml.into_bytes(), true));
+                    let rid = next_rel(&mut rels,
+                        "http://schemas.openxmlformats.org/\
+                         officeDocument/2006/relationships/chart",
+                        &format!("../charts/chart{}.xml",
+                            parts.chart_counter), false);
+                    shapes_xml.push_str(&format!(
+                        "<p:graphicFrame><p:nvGraphicFramePr>\
+                         <p:cNvPr id=\"{}\" name=\"Chart {}\"/>\
+                         <p:cNvGraphicFramePr/><p:nvPr/>\
+                         </p:nvGraphicFramePr><p:xfrm><a:off x=\"{}\" \
+                         y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm>\
+                         <a:graphic><a:graphicData uri=\"http://schemas.\
+                         openxmlformats.org/drawingml/2006/chart\">\
+                         <c:chart xmlns:c=\"http://schemas.\
+                         openxmlformats.org/drawingml/2006/chart\" \
+                         xmlns:r=\"http://schemas.openxmlformats.org/\
+                         officeDocument/2006/relationships\" \
+                         r:id=\"{}\"/></a:graphicData></a:graphic>\
+                         </p:graphicFrame>",
+                        shape_id, shape_id,
+                        emu(num_or(&opts.get("x"), 0.0)),
+                        emu(num_or(&opts.get("y"), 0.0)),
+                        emu(num_or(&opts.get("w"), 6.0)),
+                        emu(num_or(&opts.get("h"), 3.0)), rid));
+                }
+                _ => {}
+            }
+        }
+        // slide number placeholder
+        let slide_number = slide.get("slideNumber");
+        if !is_undef(&slide_number) && !slide_number.is_nullish() {
+            shape_id += 1;
+            let opts = slide_number.clone();
+            shapes_xml.push_str(&format!(
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"Slide \
+                 Number Placeholder\"/><p:cNvSpPr/><p:nvPr>\
+                 <p:ph type=\"sldNum\" idx=\"12\"/></p:nvPr></p:nvSpPr>\
+                 <p:spPr>{}</p:spPr>{}</p:sp>",
+                shape_id, pptx_xfrm(&opts),
+                pptx_tx_body(&Value::str("<#>"), &opts)
+                    .replace("&lt;#&gt;",
+                        "<a:fld id=\"{00000000-0000-0000-0000-\
+                         000000000000}\" type=\"slidenum\"><a:rPr \
+                         lang=\"en-US\"/><a:t>1</a:t></a:fld>")));
+        }
+        let background = slide.get("background");
+        let bg_xml = if !is_undef(&background)
+            && !background.is_nullish() {
+            match opt_str(&background.get("color")) {
+                Some(color) => format!(
+                    "<p:bg><p:bgPr>{}<a:effectLst/></p:bgPr></p:bg>",
+                    pptx_color(&color, None)),
+                None => String::new(),
+            }
+        } else { String::new() };
+        let show = if slide.get("hidden").truthy() {
+            " show=\"0\""
+        } else { "" };
+        slide_xmls.push(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <p:sld xmlns:a=\"http://schemas.openxmlformats.org/\
+             drawingml/2006/main\" xmlns:r=\"http://schemas.\
+             openxmlformats.org/officeDocument/2006/relationships\" \
+             xmlns:p=\"http://schemas.openxmlformats.org/presentationml/\
+             2006/main\"{}><p:cSld>{}<p:spTree><p:nvGrpSpPr>\
+             <p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/>\
+             </p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/>\
+             <a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/>\
+             <a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>{}\
+             </p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/>\
+             </p:clrMapOvr></p:sld>", show, bg_xml, shapes_xml));
+        // notes
+        let notes = arr_items(&slide.get("__notes"));
+        if notes.is_empty() {
+            notes_xmls.push(None);
+        } else {
+            let text: String = notes.iter()
+                .map(|n| hstr(n)).collect::<Vec<_>>().join("\n");
+            let notes_index = notes_xmls.iter()
+                .filter(|n| n.is_some()).count() + 1;
+            let rid = next_rel(&mut rels,
+                "http://schemas.openxmlformats.org/officeDocument/2006/\
+                 relationships/notesSlide",
+                &format!("../notesSlides/notesSlide{}.xml",
+                    notes_index), false);
+            let _ = rid;
+            notes_xmls.push(Some(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" \
+                 standalone=\"yes\"?>\n<p:notes xmlns:a=\"http://schemas.\
+                 openxmlformats.org/drawingml/2006/main\" xmlns:r=\
+                 \"http://schemas.openxmlformats.org/officeDocument/\
+                 2006/relationships\" xmlns:p=\"http://schemas.\
+                 openxmlformats.org/presentationml/2006/main\">\
+                 <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" \
+                 name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>\
+                 <p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/>\
+                 <a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/>\
+                 <a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>\
+                 <p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Notes \
+                 Placeholder\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" \
+                 idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/>{}</p:sp>\
+                 </p:spTree></p:cSld></p:notes>",
+                pptx_tx_body(&Value::str(&text),
+                    &Value::object(vec![])))));
+        }
+        let mut rels_xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <Relationships xmlns=\"http://schemas.openxmlformats.org/\
+             package/2006/relationships\">");
+        for (id, ty, target, external) in &rels {
+            rels_xml.push_str(&format!(
+                "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{} />",
+                id, ty, xml_escape(target),
+                if *external { " TargetMode=\"External\"" } else { "" })
+                .replace(" />", "/>"));
+        }
+        rels_xml.push_str("</Relationships>");
+        slide_rels.push(rels_xml);
+    }
+    // presentation.xml
+    let mut presentation = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <p:presentation xmlns:a=\"http://schemas.openxmlformats.org/\
+         drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.\
+         org/officeDocument/2006/relationships\" xmlns:p=\"http://\
+         schemas.openxmlformats.org/presentationml/2006/main\">\
+         <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" \
+         r:id=\"rId1\"/></p:sldMasterIdLst><p:sldIdLst>");
+    for i in 0..slides.len() {
+        presentation.push_str(&format!(
+            "<p:sldId id=\"{}\" r:id=\"rId{}\"/>", 256 + i, i + 2));
+    }
+    presentation.push_str(&format!(
+        "</p:sldIdLst><p:sldSz cx=\"{}\" cy=\"{}\" type=\"custom\"/>\
+         <p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>",
+        emu(width_in), emu(height_in)));
+    let mut presentation_rels = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/\
+         package/2006/relationships\">\
+         <Relationship Id=\"rId1\" Type=\"http://schemas.\
+         openxmlformats.org/officeDocument/2006/relationships/\
+         slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>");
+    for i in 0..slides.len() {
+        presentation_rels.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"http://schemas.\
+             openxmlformats.org/officeDocument/2006/relationships/\
+             slide\" Target=\"slides/slide{}.xml\"/>", i + 2, i + 1));
+    }
+    presentation_rels.push_str(&format!(
+        "<Relationship Id=\"rIdTheme\" Type=\"http://schemas.\
+         openxmlformats.org/officeDocument/2006/relationships/theme\" \
+         Target=\"theme/theme1.xml\"/></Relationships>"));
+    let master_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" \
+        standalone=\"yes\"?>\n<p:sldMaster xmlns:a=\"http://schemas.\
+        openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://\
+        schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+        xmlns:p=\"http://schemas.openxmlformats.org/presentationml/\
+        2006/main\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" \
+        name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>\
+        <a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/>\
+        <a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm>\
+        </p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" \
+        bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" \
+        accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" \
+        accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>\
+        <p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/>\
+        </p:sldLayoutIdLst><p:txStyles><p:titleStyle/><p:bodyStyle/>\
+        <p:otherStyle/></p:txStyles></p:sldMaster>";
+    let master_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" \
+        standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.\
+        openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.\
+        openxmlformats.org/officeDocument/2006/relationships/\
+        slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+        <Relationship Id=\"rId2\" Type=\"http://schemas.\
+        openxmlformats.org/officeDocument/2006/relationships/theme\" \
+        Target=\"../theme/theme1.xml\"/></Relationships>";
+    let layout_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" \
+        standalone=\"yes\"?>\n<p:sldLayout xmlns:a=\"http://schemas.\
+        openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://\
+        schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+        xmlns:p=\"http://schemas.openxmlformats.org/presentationml/\
+        2006/main\" type=\"blank\" preserve=\"1\"><p:cSld name=\"Blank\">\
+        <p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/>\
+        <p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm>\
+        <a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/>\
+        <a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm>\
+        </p:grpSpPr></p:spTree></p:cSld><p:clrMapOvr>\
+        <a:masterClrMapping/></p:clrMapOvr></p:sldLayout>";
+    let layout_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" \
+        standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.\
+        openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.\
+        openxmlformats.org/officeDocument/2006/relationships/\
+        slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/>\
+        </Relationships>";
+    let prop = |key: &str| opt_str(&pptx.get(key)).unwrap_or_default();
+    let now = iso_from_ms(now_ms());
+    let core_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.\
+         org/package/2006/metadata/core-properties\" xmlns:dc=\"http://\
+         purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/\
+         terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+         <dc:title>{}</dc:title><dc:subject>{}</dc:subject>\
+         <dc:creator>{}</dc:creator>\
+         <cp:lastModifiedBy>{}</cp:lastModifiedBy>\
+         <dcterms:created xsi:type=\"dcterms:W3CDTF\">{}</dcterms:created>\
+         <dcterms:modified xsi:type=\"dcterms:W3CDTF\">{}</dcterms:modified>\
+         </cp:coreProperties>",
+        xml_escape(&prop("title")), xml_escape(&prop("subject")),
+        xml_escape(&prop("author")), xml_escape(&prop("author")),
+        now, now);
+    let app_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Properties xmlns=\"http://schemas.openxmlformats.org/\
+         officeDocument/2006/extended-properties\">\
+         <Company>{}</Company><Application>Microsoft Office \
+         PowerPoint</Application><Slides>{}</Slides></Properties>",
+        xml_escape(&prop("company")), slides.len());
+    let mut content_types = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/\
+         content-types\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.\
+         openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Default Extension=\"png\" ContentType=\"image/png\"/>\
+         <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>\
+         <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>\
+         <Default Extension=\"gif\" ContentType=\"image/gif\"/>\
+         <Default Extension=\"svg\" ContentType=\"image/svg+xml\"/>\
+         <Override PartName=\"/ppt/presentation.xml\" ContentType=\
+         \"application/vnd.openxmlformats-officedocument.\
+         presentationml.presentation.main+xml\"/>\
+         <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" \
+         ContentType=\"application/vnd.openxmlformats-officedocument.\
+         presentationml.slideMaster+xml\"/>\
+         <Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" \
+         ContentType=\"application/vnd.openxmlformats-officedocument.\
+         presentationml.slideLayout+xml\"/>\
+         <Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\
+         \"application/vnd.openxmlformats-officedocument.theme+xml\"/>\
+         <Override PartName=\"/docProps/core.xml\" ContentType=\
+         \"application/vnd.openxmlformats-package.core-properties+xml\"/>\
+         <Override PartName=\"/docProps/app.xml\" ContentType=\
+         \"application/vnd.openxmlformats-officedocument.\
+         extended-properties+xml\"/>");
+    for i in 0..slides.len() {
+        content_types.push_str(&format!(
+            "<Override PartName=\"/ppt/slides/slide{}.xml\" \
+             ContentType=\"application/vnd.openxmlformats-\
+             officedocument.presentationml.slide+xml\"/>", i + 1));
+    }
+    let mut notes_index = 0;
+    for notes in &notes_xmls {
+        if notes.is_some() {
+            notes_index += 1;
+            content_types.push_str(&format!(
+                "<Override PartName=\"/ppt/notesSlides/notesSlide{}\
+                 .xml\" ContentType=\"application/vnd.openxmlformats-\
+                 officedocument.presentationml.notesSlide+xml\"/>",
+                notes_index));
+        }
+    }
+    for (part, content_type) in &parts.content_types {
+        content_types.push_str(&format!(
+            "<Override PartName=\"{}\" ContentType=\"{}\"/>",
+            part, content_type));
+    }
+    content_types.push_str("</Types>");
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" \
+        standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.\
+        openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.\
+        openxmlformats.org/officeDocument/2006/relationships/\
+        officeDocument\" Target=\"ppt/presentation.xml\"/>\
+        <Relationship Id=\"rId2\" Type=\"http://schemas.\
+        openxmlformats.org/package/2006/relationships/metadata/\
+        core-properties\" Target=\"docProps/core.xml\"/>\
+        <Relationship Id=\"rId3\" Type=\"http://schemas.\
+        openxmlformats.org/officeDocument/2006/relationships/\
+        extended-properties\" Target=\"docProps/app.xml\"/>\
+        </Relationships>";
+    let mut entries: Vec<(String, Vec<u8>, bool)> = vec![
+        ("[Content_Types].xml".into(), content_types.into_bytes(), true),
+        ("_rels/.rels".into(), root_rels.as_bytes().to_vec(), true),
+        ("docProps/core.xml".into(), core_xml.into_bytes(), true),
+        ("docProps/app.xml".into(), app_xml.into_bytes(), true),
+        ("ppt/presentation.xml".into(), presentation.into_bytes(), true),
+        ("ppt/_rels/presentation.xml.rels".into(),
+            presentation_rels.into_bytes(), true),
+        ("ppt/slideMasters/slideMaster1.xml".into(),
+            master_xml.as_bytes().to_vec(), true),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
+            master_rels.as_bytes().to_vec(), true),
+        ("ppt/slideLayouts/slideLayout1.xml".into(),
+            layout_xml.as_bytes().to_vec(), true),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
+            layout_rels.as_bytes().to_vec(), true),
+        ("ppt/theme/theme1.xml".into(),
+            ooxml_theme_xml(&head_font, &body_font).into_bytes(), true),
+    ];
+    for (i, xml) in slide_xmls.iter().enumerate() {
+        entries.push((format!("ppt/slides/slide{}.xml", i + 1),
+            xml.clone().into_bytes(), true));
+        entries.push((format!("ppt/slides/_rels/slide{}.xml.rels",
+            i + 1), slide_rels[i].clone().into_bytes(), true));
+    }
+    let mut notes_index = 0;
+    for (i, notes) in notes_xmls.iter().enumerate() {
+        if let Some(xml) = notes {
+            notes_index += 1;
+            entries.push((format!(
+                "ppt/notesSlides/notesSlide{}.xml", notes_index),
+                xml.clone().into_bytes(), true));
+            entries.push((format!(
+                "ppt/notesSlides/_rels/notesSlide{}.xml.rels",
+                notes_index),
+                format!("<?xml version=\"1.0\" encoding=\"UTF-8\" \
+                    standalone=\"yes\"?>\n<Relationships xmlns=\"http://\
+                    schemas.openxmlformats.org/package/2006/\
+                    relationships\"><Relationship Id=\"rId1\" \
+                    Type=\"http://schemas.openxmlformats.org/\
+                    officeDocument/2006/relationships/slide\" \
+                    Target=\"../slides/slide{}.xml\"/></Relationships>",
+                    i + 1).into_bytes(), true));
+        }
+    }
+    entries.extend(parts.entries);
+    zip_write(&entries)
+}
+fn pptx_chart_xml(chart_type: &str, data: &[Value], opts: &Value,
+    parts: &mut PptxParts) -> String {
+    let (element, bar_dir) = match chart_type {
+        "bar" => ("barChart", opt_str(&opts.get("barDir"))
+            .unwrap_or_else(|| "bar".into())),
+        "line" => ("lineChart", String::new()),
+        "area" => ("areaChart", String::new()),
+        "pie" => ("pieChart", String::new()),
+        "doughnut" => ("doughnutChart", String::new()),
+        "scatter" => ("scatterChart", String::new()),
+        "radar" => ("radarChart", String::new()),
+        _ => ("barChart", "col".into()),
+    };
+    let colors = arr_items(&opts.get("chartColors"));
+    let mut series_xml = String::new();
+    for (index, series) in data.iter().enumerate() {
+        let name = hstr(&series.get("name"));
+        let labels = arr_items(&series.get("labels"));
+        let values = arr_items(&series.get("values"));
+        let color = colors.get(index)
+            .map(|c| hstr(c)).unwrap_or_default();
+        let sp_pr = if color.is_empty() { String::new() } else {
+            format!("<c:spPr>{}</c:spPr>", pptx_color(&color, None))
+        };
+        let mut cat_cache = String::new();
+        for (i, label) in labels.iter().enumerate() {
+            cat_cache.push_str(&format!(
+                "<c:pt idx=\"{}\"><c:v>{}</c:v></c:pt>",
+                i, xml_escape(&hstr(label))));
+        }
+        let mut val_cache = String::new();
+        for (i, value) in values.iter().enumerate() {
+            val_cache.push_str(&format!(
+                "<c:pt idx=\"{}\"><c:v>{}</c:v></c:pt>",
+                i, num_or(value, 0.0)));
+        }
+        series_xml.push_str(&format!(
+            "<c:ser><c:idx val=\"{0}\"/><c:order val=\"{0}\"/>\
+             <c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache>\
+             <c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{1}</c:v></c:pt>\
+             </c:strCache></c:strRef></c:tx>{2}\
+             <c:cat><c:strRef><c:f>Sheet1!$A$2:$A${3}</c:f>\
+             <c:strCache><c:ptCount val=\"{4}\"/>{5}</c:strCache>\
+             </c:strRef></c:cat>\
+             <c:val><c:numRef><c:f>Sheet1!$B$2:$B${3}</c:f>\
+             <c:numCache><c:formatCode>General</c:formatCode>\
+             <c:ptCount val=\"{6}\"/>{7}</c:numCache></c:numRef></c:val>\
+             </c:ser>",
+            index, xml_escape(&name), sp_pr,
+            values.len() + 1, labels.len(), cat_cache,
+            values.len(), val_cache));
+    }
+    // embedded workbook with the same data
+    let wb = excel_workbook();
+    let sheet = wb.get("addWorksheet").call(&[Value::str("Sheet1")]);
+    if let Some(first) = data.first() {
+        for (i, label) in arr_items(&first.get("labels")).iter()
+            .enumerate() {
+            excel_cell(&sheet, i + 2, 1).set("value", label.clone());
+        }
+    }
+    for (index, series) in data.iter().enumerate() {
+        excel_cell(&sheet, 1, index + 2)
+            .set("value", series.get("name"));
+        for (i, value) in arr_items(&series.get("values")).iter()
+            .enumerate() {
+            excel_cell(&sheet, i + 2, index + 2)
+                .set("value", value.clone());
+        }
+    }
+    let embedded = excel_write(&wb);
+    let embedded_part = format!("ppt/embeddings/Microsoft_Excel_Worksheet{}.xlsx",
+        parts.chart_counter);
+    parts.content_types.push((format!("/{}", embedded_part),
+        "application/vnd.openxmlformats-officedocument.\
+         spreadsheetml.sheet".into()));
+    parts.entries.push((embedded_part, embedded, false));
+    parts.entries.push((
+        format!("ppt/charts/_rels/chart{}.xml.rels",
+            parts.chart_counter),
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\" \
+            standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.\
+            openxmlformats.org/package/2006/relationships\">\
+            <Relationship Id=\"rId1\" Type=\"http://schemas.\
+            openxmlformats.org/officeDocument/2006/relationships/\
+            package\" Target=\"../embeddings/\
+            Microsoft_Excel_Worksheet{}.xlsx\"/></Relationships>",
+            parts.chart_counter).into_bytes(), true));
+    let title = if opts.get("showTitle").truthy() {
+        opt_str(&opts.get("title")).map(|title| format!(
+            "<c:title><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr>\
+             <a:defRPr/></a:pPr><a:r><a:rPr lang=\"en-US\"/><a:t>{}</a:t>\
+             </a:r></a:p></c:rich><c:overlay val=\"0\"/></c:title>",
+            xml_escape(&title))).unwrap_or_default()
+    } else { String::new() };
+    let legend = if opts.get("showLegend").truthy() {
+        "<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/>\
+         </c:legend>"
+    } else { "" };
+    let axes = if matches!(element, "pieChart" | "doughnutChart") {
+        String::new()
+    } else {
+        "<c:catAx><c:axId val=\"111111111\"/><c:scaling>\
+         <c:orientation val=\"minMax\"/></c:scaling>\
+         <c:delete val=\"0\"/><c:axPos val=\"b\"/>\
+         <c:crossAx val=\"222222222\"/></c:catAx>\
+         <c:valAx><c:axId val=\"222222222\"/><c:scaling>\
+         <c:orientation val=\"minMax\"/></c:scaling>\
+         <c:delete val=\"0\"/><c:axPos val=\"l\"/>\
+         <c:majorGridlines/><c:crossAx val=\"111111111\"/></c:valAx>"
+            .to_string()
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/\
+         drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.\
+         org/drawingml/2006/main\" xmlns:r=\"http://schemas.\
+         openxmlformats.org/officeDocument/2006/relationships\">\
+         <c:chart>{}<c:autoTitleDeleted val=\"{}\"/><c:plotArea>\
+         <c:layout/><c:{}>{}{}{}</c:{}>{}</c:plotArea>{}\
+         <c:plotVisOnly val=\"1\"/></c:chart>\
+         <c:externalData r:id=\"rId1\"><c:autoUpdate val=\"0\"/>\
+         </c:externalData></c:chartSpace>",
+        title, if title.is_empty() { 1 } else { 0 },
+        element,
+        if element == "barChart" {
+            format!("<c:barDir val=\"{}\"/><c:grouping val=\"clustered\"/>",
+                bar_dir)
+        } else if element == "lineChart" {
+            "<c:grouping val=\"standard\"/>".to_string()
+        } else { String::new() },
+        series_xml,
+        if matches!(element, "pieChart" | "doughnutChart") {
+            String::new()
+        } else {
+            "<c:axId val=\"111111111\"/><c:axId val=\"222222222\"/>"
+                .to_string()
+        },
+        element, axes, legend)
+}
+
+// ---- pdfjs-dist: PDF text extraction + document structure ----
+// Object parser (indirect objects, FlateDecode streams, xref streams
+// not needed: objects are scanned), page tree, content-stream text
+// (Tj/TJ with Td/Tm positioning, WinAnsi + ToUnicode CMaps for CID
+// fonts), outline/destinations, metadata, viewport transforms.
+// Canvas page rendering remains the named remainder.
+#[derive(Clone)]
+struct PdfObject {
+    num: usize,
+    dict: String,
+    stream: Option<Vec<u8>>,
+}
+fn pdf_parse_objects(data: &[u8]) -> Vec<PdfObject> {
+    // Byte-based scan: stream payloads are binary, so offsets must
+    // never go through a lossy UTF-8 conversion of the whole file.
+    fn find(haystack: &[u8], needle: &[u8], from: usize)
+        -> Option<usize> {
+        if from >= haystack.len() || needle.is_empty() {
+            return None;
+        }
+        haystack[from..].windows(needle.len())
+            .position(|w| w == needle).map(|r| from + r)
+    }
+    let mut objects = vec![];
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(obj_at) = find(data, b" obj", pos) else { break };
+        // walk back over "N G"
+        let before = String::from_utf8_lossy(&data[..obj_at]);
+        let mut parts = before.rsplit(|c: char| c.is_whitespace());
+        let gen_part = parts.next().unwrap_or("");
+        let num_part = parts.next().unwrap_or("");
+        let (Ok(num), Ok(_gen)) = (num_part.parse::<usize>(),
+            gen_part.parse::<usize>()) else {
+            pos = obj_at + 4;
+            continue;
+        };
+        let body_start = obj_at + 4;
+        let end = find(data, b"endobj", body_start)
+            .unwrap_or(data.len());
+        let body = &data[body_start..end];
+        // "stream" keyword, but not the one inside "endstream"
+        let stream_at = find(body, b"stream", 0).filter(|at| {
+            *at < 3 || &body[at - 3..*at] != b"end"
+        });
+        let (dict, stream) = match stream_at {
+            Some(stream_at) => {
+                let dict = String::from_utf8_lossy(
+                    &body[..stream_at]).into_owned();
+                let mut data_start = body_start + stream_at + 6;
+                if data[data_start..].starts_with(b"\r\n") {
+                    data_start += 2;
+                } else if data[data_start..].starts_with(b"\n")
+                    || data[data_start..].starts_with(b"\r") {
+                    data_start += 1;
+                }
+                let stream_end = find(data, b"endstream", data_start)
+                    .unwrap_or(end);
+                let mut raw = data[data_start.min(data.len())
+                    ..stream_end.min(data.len())].to_vec();
+                while matches!(raw.last(), Some(b'\n') | Some(b'\r')) {
+                    raw.pop();
+                }
+                let decoded = if dict.contains("FlateDecode") {
+                    zlib_decompress(&raw)
+                        .or_else(|| inflate(&raw))
+                        .unwrap_or(raw)
+                } else {
+                    raw
+                };
+                (dict, Some(decoded))
+            }
+            None => (String::from_utf8_lossy(body).into_owned(), None),
+        };
+        objects.push(PdfObject { num, dict, stream });
+        pos = end + 6;
+    }
+    objects
+}
+fn pdf_dict_value(dict: &str, key: &str) -> Option<String> {
+    // /Key value where value is name/number/ref/string/array/dict
+    let needle = format!("/{}", key);
+    let mut pos = 0;
+    while let Some(rel) = dict[pos..].find(&needle) {
+        let at = pos + rel;
+        let after = at + needle.len();
+        // key must end here (not /KeyLonger)
+        match dict.as_bytes().get(after) {
+            Some(b) if b.is_ascii_alphanumeric() => {
+                pos = after;
+                continue;
+            }
+            _ => {}
+        }
+        let rest = dict[after..].trim_start();
+        return Some(pdf_read_value(rest));
+    }
+    None
+}
+fn pdf_read_value(rest: &str) -> String {
+    let rest = rest.trim_start();
+    if rest.starts_with("<<") {
+        let mut depth = 0;
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if &rest[i..i + 2] == "<<" { depth += 1; i += 2; }
+            else if &rest[i..i + 2] == ">>" {
+                depth -= 1;
+                i += 2;
+                if depth == 0 { return rest[..i].to_string(); }
+            } else { i += 1; }
+        }
+        return rest.to_string();
+    }
+    if rest.starts_with('[') {
+        let mut depth = 0;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 { return rest[..i + 1].to_string(); }
+                }
+                _ => {}
+            }
+        }
+        return rest.to_string();
+    }
+    if rest.starts_with('(') {
+        let mut depth = 0;
+        let mut escaped = false;
+        for (i, c) in rest.char_indices() {
+            if escaped { escaped = false; continue; }
+            match c {
+                '\\' => escaped = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 { return rest[..i + 1].to_string(); }
+                }
+                _ => {}
+            }
+        }
+        return rest.to_string();
+    }
+    // name, number, ref (N G R), bool, null
+    let mut tokens = rest.split_whitespace();
+    let first = tokens.next().unwrap_or("");
+    if first.chars().all(|c| c.is_ascii_digit()) {
+        let second = tokens.next().unwrap_or("");
+        let third = tokens.next().unwrap_or("");
+        if second.chars().all(|c| c.is_ascii_digit()) && third == "R" {
+            return format!("{} {} R", first, second);
+        }
+    }
+    first.to_string()
+}
+fn pdf_ref_num(value: &str) -> Option<usize> {
+    let mut parts = value.split_whitespace();
+    let num: usize = parts.next()?.parse().ok()?;
+    let _gen: usize = parts.next()?.parse().ok()?;
+    if parts.next() == Some("R") { Some(num) } else { None }
+}
+fn pdf_string_decode(raw: &str) -> Vec<u8> {
+    // literal string content (without parens) with escapes
+    let mut out = vec![];
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() { break; }
+                match bytes[i] {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'(' => out.push(b'('),
+                    b')' => out.push(b')'),
+                    b'\\' => out.push(b'\\'),
+                    b'\n' => {}
+                    b'\r' => {
+                        if bytes.get(i + 1) == Some(&b'\n') { i += 1; }
+                    }
+                    c @ b'0'..=b'7' => {
+                        let mut value = (c - b'0') as u32;
+                        for _ in 0..2 {
+                            match bytes.get(i + 1) {
+                                Some(d @ b'0'..=b'7') => {
+                                    value = value * 8
+                                        + (*d - b'0') as u32;
+                                    i += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        out.push(value as u8);
+                    }
+                    other => out.push(other),
+                }
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+fn pdf_text_string(value: &str) -> String {
+    // (literal) or <hex> PDF text string, UTF-16BE aware
+    let bytes = if value.starts_with('(') {
+        pdf_string_decode(&value[1..value.len().saturating_sub(1)])
+    } else if value.starts_with('<') {
+        let hex: String = value[1..value.len().saturating_sub(1)]
+            .chars().filter(|c| !c.is_whitespace()).collect();
+        hex_decode(&hex)
+    } else {
+        return value.to_string();
+    };
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        let units: Vec<u16> = bytes[2..].chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        bytes.iter().map(|&b| winansi_char(b)).collect()
+    }
+}
+fn winansi_char(b: u8) -> char {
+    match b {
+        0x80 => '\u{20ac}', 0x82 => '\u{201a}', 0x83 => '\u{0192}',
+        0x84 => '\u{201e}', 0x85 => '\u{2026}', 0x86 => '\u{2020}',
+        0x87 => '\u{2021}', 0x88 => '\u{02c6}', 0x89 => '\u{2030}',
+        0x8a => '\u{0160}', 0x8b => '\u{2039}', 0x8c => '\u{0152}',
+        0x8e => '\u{017d}', 0x91 => '\u{2018}', 0x92 => '\u{2019}',
+        0x93 => '\u{201c}', 0x94 => '\u{201d}', 0x95 => '\u{2022}',
+        0x96 => '\u{2013}', 0x97 => '\u{2014}', 0x98 => '\u{02dc}',
+        0x99 => '\u{2122}', 0x9a => '\u{0161}', 0x9b => '\u{203a}',
+        0x9c => '\u{0153}', 0x9e => '\u{017e}', 0x9f => '\u{0178}',
+        _ => b as char,
+    }
+}
+fn pdf_tounicode_map(stream: &[u8]) -> Vec<(u32, String)> {
+    let text = String::from_utf8_lossy(stream);
+    let mut map = vec![];
+    let hex_val = |s: &str| -> Option<u32> {
+        u32::from_str_radix(s.trim_matches(|c| c == '<' || c == '>'),
+            16).ok()
+    };
+    let decode_dst = |s: &str| -> String {
+        let hex = s.trim_matches(|c| c == '<' || c == '>');
+        let bytes = hex_decode(hex);
+        if bytes.len() >= 2 && bytes.len() % 2 == 0 {
+            let units: Vec<u16> = bytes.chunks(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            bytes.iter().map(|&b| b as char).collect()
+        }
+    };
+    for section in text.split("beginbfchar").skip(1) {
+        let body = section.split("endbfchar").next().unwrap_or("");
+        for line in body.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                if let Some(src) = hex_val(parts[0]) {
+                    map.push((src, decode_dst(parts[1])));
+                }
+            }
+        }
+    }
+    for section in text.split("beginbfrange").skip(1) {
+        let body = section.split("endbfrange").next().unwrap_or("");
+        for line in body.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let (Some(lo), Some(hi)) =
+                    (hex_val(parts[0]), hex_val(parts[1])) {
+                    if parts[2].starts_with('[') {
+                        // array form on one line is rare; skip
+                        continue;
+                    }
+                    let dst = decode_dst(parts[2]);
+                    let mut chars = dst.chars();
+                    if let (Some(first), None) =
+                        (chars.next(), chars.next()) {
+                        for code in lo..=hi.min(lo + 65536) {
+                            if let Some(c) = char::from_u32(
+                                first as u32 + (code - lo)) {
+                                map.push((code, c.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+struct PdfDoc {
+    objects: Vec<PdfObject>,
+    pages: Vec<usize>, // object numbers in document order
+    catalog: Option<usize>,
+    info: Option<usize>,
+}
+impl PdfDoc {
+    fn object(&self, num: usize) -> Option<&PdfObject> {
+        self.objects.iter().rev().find(|o| o.num == num)
+    }
+    fn resolve_dict(&self, value: &str) -> String {
+        match pdf_ref_num(value) {
+            Some(num) => self.object(num)
+                .map(|o| o.dict.clone()).unwrap_or_default(),
+            None => value.to_string(),
+        }
+    }
+}
+fn pdf_load(data: &[u8]) -> Result<PdfDoc, String> {
+    if !data.starts_with(b"%PDF-") {
+        return Err("Invalid PDF structure".into());
+    }
+    let objects = pdf_parse_objects(data);
+    let catalog = objects.iter().rev()
+        .find(|o| o.dict.contains("/Type /Catalog")
+            || o.dict.contains("/Type/Catalog"))
+        .map(|o| o.num);
+    let trailer = String::from_utf8_lossy(
+        &data[data.len().saturating_sub(4096)..]).into_owned();
+    let info = pdf_dict_value(&trailer, "Info")
+        .and_then(|v| pdf_ref_num(&v));
+    let mut doc = PdfDoc { objects, pages: vec![], catalog, info };
+    // page tree walk
+    fn walk(doc: &PdfDoc, num: usize, pages: &mut Vec<usize>,
+        depth: usize) {
+        if depth > 32 { return; }
+        let Some(obj) = doc.object(num) else { return };
+        let dict = obj.dict.clone();
+        if dict.contains("/Type /Page") && !dict.contains("/Pages") {
+            pages.push(num);
+            return;
+        }
+        if let Some(kids) = pdf_dict_value(&dict, "Kids") {
+            for token in kids.replace(['[', ']'], " ")
+                .split_whitespace().collect::<Vec<_>>()
+                .windows(3) {
+                if token[2] == "R" {
+                    if let Ok(child) = token[0].parse::<usize>() {
+                        walk(doc, child, pages, depth + 1);
+                    }
+                }
+            }
+        } else if dict.contains("/MediaBox")
+            || dict.contains("/Contents") {
+            pages.push(num);
+        }
+    }
+    if let Some(catalog_num) = catalog {
+        if let Some(catalog_obj) = doc.object(catalog_num).cloned() {
+            if let Some(pages_ref) =
+                pdf_dict_value(&catalog_obj.dict, "Pages") {
+                if let Some(pages_num) = pdf_ref_num(&pages_ref) {
+                    let mut pages = vec![];
+                    walk(&doc, pages_num, &mut pages, 0);
+                    doc.pages = pages;
+                }
+            }
+        }
+    }
+    if doc.pages.is_empty() {
+        doc.pages = doc.objects.iter()
+            .filter(|o| o.dict.contains("/Type /Page")
+                && !o.dict.contains("/Pages"))
+            .map(|o| o.num).collect();
+    }
+    Ok(doc)
+}
+fn pdf_page_box(doc: &PdfDoc, page_num: usize) -> (f64, f64, f64) {
+    // (width, height, rotate) walking up Parent chain for MediaBox
+    let mut width = 612.0;
+    let mut height = 792.0;
+    let mut rotate = 0.0;
+    let mut current = Some(page_num);
+    let mut depth = 0;
+    while let Some(num) = current {
+        if depth > 16 { break; }
+        depth += 1;
+        let Some(obj) = doc.object(num) else { break };
+        if let Some(mediabox) = pdf_dict_value(&obj.dict, "MediaBox") {
+            let nums: Vec<f64> = mediabox
+                .replace(['[', ']'], " ").split_whitespace()
+                .filter_map(|t| t.parse().ok()).collect();
+            if nums.len() == 4 {
+                width = (nums[2] - nums[0]).abs();
+                height = (nums[3] - nums[1]).abs();
+            }
+        }
+        if let Some(r) = pdf_dict_value(&obj.dict, "Rotate") {
+            rotate = r.parse().unwrap_or(0.0);
+        }
+        current = pdf_dict_value(&obj.dict, "Parent")
+            .and_then(|v| pdf_ref_num(&v));
+        if depth == 1 && width != 612.0 { break; }
+    }
+    (width, height, rotate)
+}
+fn pdf_font_maps(doc: &PdfDoc, page: &PdfObject)
+    -> Vec<(String, Vec<(u32, String)>, bool)> {
+    // (resource name, tounicode map, is_cid)
+    let mut out = vec![];
+    let resources = pdf_dict_value(&page.dict, "Resources")
+        .map(|v| doc.resolve_dict(&v)).unwrap_or_default();
+    let fonts = pdf_dict_value(&resources, "Font")
+        .map(|v| doc.resolve_dict(&v)).unwrap_or_default();
+    // scan /Name ref pairs
+    let mut pos = 0;
+    while let Some(rel) = fonts[pos..].find('/') {
+        let at = pos + rel;
+        let name_end = fonts[at + 1..]
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .map(|r| at + 1 + r).unwrap_or(fonts.len());
+        let name = fonts[at + 1..name_end].to_string();
+        let rest = fonts[name_end..].trim_start();
+        let value = pdf_read_value(rest);
+        if let Some(font_num) = pdf_ref_num(&value) {
+            if let Some(font) = doc.object(font_num) {
+                let is_cid = font.dict.contains("Type0")
+                    || font.dict.contains("CIDFont");
+                let map = pdf_dict_value(&font.dict, "ToUnicode")
+                    .and_then(|v| pdf_ref_num(&v))
+                    .and_then(|n| doc.object(n))
+                    .and_then(|o| o.stream.as_ref())
+                    .map(|s| pdf_tounicode_map(s))
+                    .unwrap_or_default();
+                out.push((name, map, is_cid));
+            }
+        }
+        pos = name_end;
+    }
+    out
+}
+fn pdf_decode_text_bytes(bytes: &[u8],
+    map: &[(u32, String)], is_cid: bool) -> String {
+    if !map.is_empty() {
+        // try 2-byte codes first when CID, else 1-byte
+        let mut out = String::new();
+        if is_cid {
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                let code = ((bytes[i] as u32) << 8) | bytes[i + 1] as u32;
+                match map.iter().find(|(c, _)| *c == code) {
+                    Some((_, text)) => out.push_str(text),
+                    None => {
+                        if let Some(c) = char::from_u32(code) {
+                            if !c.is_control() { out.push(c); }
+                        }
+                    }
+                }
+                i += 2;
+            }
+            if i < bytes.len() {
+                out.push(winansi_char(bytes[i]));
+            }
+            return out;
+        }
+        for &b in bytes {
+            match map.iter().find(|(c, _)| *c == b as u32) {
+                Some((_, text)) => out.push_str(text),
+                None => out.push(winansi_char(b)),
+            }
+        }
+        return out;
+    }
+    if is_cid && bytes.len() % 2 == 0 && bytes.len() >= 2 {
+        // Identity-H without ToUnicode: codes are often UTF-16BE-ish
+        let units: Vec<u16> = bytes.chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let text = String::from_utf16_lossy(&units);
+        if text.chars().all(|c| !c.is_control() || c == ' ') {
+            return text;
+        }
+    }
+    bytes.iter().map(|&b| winansi_char(b)).collect()
+}
+#[derive(Clone)]
+enum PdfToken {
+    Num(f64),
+    Str(Vec<u8>),
+    Name(String),
+    Array(Vec<PdfToken>),
+    Other,
+}
+fn pdf_content_token(text: &str, i: &mut usize) -> Option<PdfToken> {
+    let bytes = text.as_bytes();
+    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+    if *i >= bytes.len() { return None; }
+    match bytes[*i] {
+        b'%' => {
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+            None
+        }
+        b'(' => {
+            let start = *i;
+            let mut depth = 0;
+            let mut escaped = false;
+            while *i < bytes.len() {
+                let c = bytes[*i];
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        *i += 1;
+                        break;
+                    }
+                }
+                *i += 1;
+            }
+            Some(PdfToken::Str(pdf_string_decode(
+                &text[start + 1..(*i).saturating_sub(1)])))
+        }
+        b'<' if bytes.get(*i + 1) != Some(&b'<') => {
+            let start = *i;
+            while *i < bytes.len() && bytes[*i] != b'>' {
+                *i += 1;
+            }
+            let hex: String = text[start + 1..*i].chars()
+                .filter(|c| !c.is_whitespace()).collect();
+            *i += 1;
+            Some(PdfToken::Str(hex_decode(&hex)))
+        }
+        b'[' => {
+            *i += 1;
+            let mut array = vec![];
+            loop {
+                while *i < bytes.len()
+                    && bytes[*i].is_ascii_whitespace() {
+                    *i += 1;
+                }
+                if *i >= bytes.len() || bytes[*i] == b']' {
+                    *i += 1;
+                    break;
+                }
+                match pdf_content_token(text, i) {
+                    Some(token) => array.push(token),
+                    None => break,
+                }
+            }
+            Some(PdfToken::Array(array))
+        }
+        b'/' => {
+            let start = *i + 1;
+            *i += 1;
+            while *i < bytes.len()
+                && !bytes[*i].is_ascii_whitespace()
+                && !matches!(bytes[*i],
+                    b'/' | b'[' | b']' | b'<' | b'>' | b'(' | b')') {
+                *i += 1;
+            }
+            Some(PdfToken::Name(text[start..*i].to_string()))
+        }
+        _ => {
+            let start = *i;
+            while *i < bytes.len()
+                && !bytes[*i].is_ascii_whitespace()
+                && !matches!(bytes[*i],
+                    b'/' | b'[' | b']' | b'<' | b'>' | b'(' | b')') {
+                *i += 1;
+            }
+            let word = &text[start..*i];
+            match word.parse::<f64>() {
+                Ok(n) => Some(PdfToken::Num(n)),
+                Err(_) => Some(PdfToken::Other),
+            }
+        }
+    }
+}
+fn pdf_page_text_items(doc: &PdfDoc, page_num: usize) -> Vec<Value> {
+    let Some(page) = doc.object(page_num).cloned() else {
+        return vec![];
+    };
+    let fonts = pdf_font_maps(doc, &page);
+    let mut content = Vec::new();
+    if let Some(contents) = pdf_dict_value(&page.dict, "Contents") {
+        if let Some(num) = pdf_ref_num(&contents) {
+            if let Some(stream) = doc.object(num)
+                .and_then(|o| o.stream.clone()) {
+                content.extend(stream);
+            }
+        } else {
+            for token in contents.replace(['[', ']'], " ")
+                .split_whitespace().collect::<Vec<_>>().windows(3) {
+                if token[2] == "R" {
+                    if let Ok(num) = token[0].parse::<usize>() {
+                        if let Some(stream) = doc.object(num)
+                            .and_then(|o| o.stream.clone()) {
+                            content.extend(stream);
+                            content.push(b'\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // tokenize content stream
+    let text = String::from_utf8_lossy(&content).into_owned();
+    let bytes = text.as_bytes();
+    let mut items: Vec<Value> = vec![];
+    let mut stack: Vec<PdfToken> = vec![];
+    let mut x = 0.0f64;
+    let mut y = 0.0f64;
+    let mut line_x = 0.0f64;
+    let mut line_y = 0.0f64;
+    let mut font_size = 12.0f64;
+    let mut font_name = String::new();
+    let mut leading = 0.0f64;
+    let mut pending_eol = false;
+    let mut i = 0usize;
+    // operator words are consumed via a second pass marker: read_token
+    // returns Other for operators, losing the word; handle by scanning
+    // operators directly in the main loop instead.
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() { break; }
+        let c = bytes[pos];
+        if c == b'%' {
+            while pos < bytes.len() && bytes[pos] != b'\n' { pos += 1; }
+            continue;
+        }
+        if matches!(c, b'(' | b'[' | b'/')
+            || (c == b'<' && bytes.get(pos + 1) != Some(&b'<'))
+            || c.is_ascii_digit()
+            || ((c == b'-' || c == b'+' || c == b'.')
+                && bytes.get(pos + 1)
+                    .map(|b| b.is_ascii_digit()).unwrap_or(false)) {
+            i = pos;
+            if let Some(token) = pdf_content_token(&text, &mut i) {
+                stack.push(token);
+            }
+            pos = i;
+            continue;
+        }
+        // operator word (letters, ', ", *)
+        let start = pos;
+        while pos < bytes.len()
+            && !bytes[pos].is_ascii_whitespace()
+            && !matches!(bytes[pos],
+                b'/' | b'[' | b']' | b'<' | b'>' | b'(' | b')') {
+            pos += 1;
+        }
+        if start == pos {
+            pos += 1;
+            continue;
+        }
+        let op = &text[start..pos];
+        let nums: Vec<f64> = stack.iter().filter_map(|t| match t {
+            PdfToken::Num(n) => Some(*n),
+            _ => None,
+        }).collect();
+        let last_str = stack.iter().rev().find_map(|t| match t {
+            PdfToken::Str(s) => Some(s.clone()),
+            _ => None,
+        });
+        let show_text = |items: &mut Vec<Value>,
+                         raw: &[u8], x: f64, y: f64,
+                         font_size: f64, font_name: &str,
+                         eol: bool| -> f64 {
+            let (map, is_cid) = fonts.iter()
+                .find(|(name, _, _)| name == font_name)
+                .map(|(_, m, c)| (m.clone(), *c))
+                .unwrap_or_default();
+            let decoded = pdf_decode_text_bytes(raw, &map, is_cid);
+            let width = decoded.chars().count() as f64
+                * font_size * 0.5;
+            if !decoded.is_empty() {
+                items.push(Value::object(vec![
+                    ("str".into(), Value::str(&decoded)),
+                    ("dir".into(), Value::str("ltr")),
+                    ("transform".into(), Value::array(vec![
+                        Value::Num(font_size), Value::Num(0.0),
+                        Value::Num(0.0), Value::Num(font_size),
+                        Value::Num(x), Value::Num(y),
+                    ])),
+                    ("width".into(), Value::Num(width)),
+                    ("height".into(), Value::Num(font_size)),
+                    ("fontName".into(), Value::str(font_name)),
+                    ("hasEOL".into(), Value::Bool(eol)),
+                ]));
+            }
+            width
+        };
+        match op {
+            "BT" => {
+                x = 0.0; y = 0.0; line_x = 0.0; line_y = 0.0;
+            }
+            "Tf" => {
+                if let Some(name) = stack.iter().rev().find_map(|t| {
+                    match t {
+                        PdfToken::Name(n) => Some(n.clone()),
+                        _ => None,
+                    }
+                }) {
+                    font_name = name;
+                }
+                if let Some(size) = nums.last() {
+                    font_size = *size;
+                }
+            }
+            "Td" | "TD" => {
+                if nums.len() >= 2 {
+                    line_x += nums[nums.len() - 2];
+                    line_y += nums[nums.len() - 1];
+                    x = line_x;
+                    y = line_y;
+                    if op == "TD" {
+                        leading = -nums[nums.len() - 1];
+                    }
+                    pending_eol = true;
+                }
+            }
+            "Tm" => {
+                if nums.len() >= 6 {
+                    x = nums[4];
+                    y = nums[5];
+                    line_x = x;
+                    line_y = y;
+                    if nums[3].abs() > 0.0 {
+                        font_size = nums[3].abs();
+                    }
+                }
+            }
+            "T*" => {
+                line_y -= if leading != 0.0 { leading } else {
+                    font_size * 1.2
+                };
+                x = line_x;
+                y = line_y;
+                pending_eol = true;
+            }
+            "TL" => {
+                if let Some(l) = nums.last() { leading = *l; }
+            }
+            "Tj" => {
+                if let Some(raw) = last_str {
+                    let w = show_text(&mut items, &raw, x, y,
+                        font_size, &font_name, pending_eol);
+                    x += w;
+                    pending_eol = false;
+                }
+            }
+            "TJ" => {
+                if let Some(PdfToken::Array(array)) = stack.iter().rev()
+                    .find(|t| matches!(t, PdfToken::Array(_))) {
+                    let mut combined: Vec<u8> = vec![];
+                    let mut adjust = 0.0;
+                    for token in array {
+                        match token {
+                            PdfToken::Str(s) => combined.extend(s),
+                            PdfToken::Num(n) => {
+                                adjust += -n / 1000.0 * font_size;
+                                if *n < -250.0 {
+                                    combined.push(b' ');
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let w = show_text(&mut items, &combined, x, y,
+                        font_size, &font_name, pending_eol);
+                    x += w + adjust;
+                    pending_eol = false;
+                }
+            }
+            "'" | "\"" => {
+                line_y -= if leading != 0.0 { leading } else {
+                    font_size * 1.2
+                };
+                x = line_x;
+                y = line_y;
+                if let Some(raw) = last_str {
+                    let w = show_text(&mut items, &raw, x, y,
+                        font_size, &font_name, true);
+                    x += w;
+                }
+            }
+            _ => {}
+        }
+        stack.clear();
+    }
+    items
+}
+fn pdf_viewport(width: f64, height: f64, scale: f64,
+    rotation: f64) -> Value {
+    let rotation = ((rotation % 360.0) + 360.0) % 360.0;
+    let (vw, vh) = if rotation == 90.0 || rotation == 270.0 {
+        (height * scale, width * scale)
+    } else {
+        (width * scale, height * scale)
+    };
+    let viewport = Value::object(vec![
+        ("width".into(), Value::Num(vw)),
+        ("height".into(), Value::Num(vh)),
+        ("scale".into(), Value::Num(scale)),
+        ("rotation".into(), Value::Num(rotation)),
+        ("viewBox".into(), Value::array(vec![
+            Value::Num(0.0), Value::Num(0.0),
+            Value::Num(width), Value::Num(height),
+        ])),
+    ]);
+    viewport.set("convertToViewportPoint",
+        Value::func(move |a: &[Value]| {
+            let (px, py) = (num_or(&harg(a, 0), 0.0),
+                num_or(&harg(a, 1), 0.0));
+            let (vx, vy) = match rotation as i64 {
+                90 => (py * scale, px * scale),
+                180 => ((width - px) * scale, py * scale),
+                270 => ((height - py) * scale,
+                    (width - px) * scale),
+                _ => (px * scale, (height - py) * scale),
+            };
+            Value::array(vec![Value::Num(vx), Value::Num(vy)])
+        }));
+    viewport.set("convertToPdfPoint",
+        Value::func(move |a: &[Value]| {
+            let (vx, vy) = (num_or(&harg(a, 0), 0.0) / scale,
+                num_or(&harg(a, 1), 0.0) / scale);
+            let (px, py) = match rotation as i64 {
+                90 => (vy, vx),
+                180 => (width - vx, vy),
+                270 => (width - vy, height - vx),
+                _ => (vx, height - vy),
+            };
+            Value::array(vec![Value::Num(px), Value::Num(py)])
+        }));
+    viewport
+}
+fn pdf_outline(doc: &Arc<PdfDoc>) -> Vec<Value> {
+    fn convert(doc: &PdfDoc, first: Option<usize>, depth: usize)
+        -> Vec<Value> {
+        let mut out = vec![];
+        let mut current = first;
+        let mut guard = 0;
+        while let Some(num) = current {
+            guard += 1;
+            if guard > 10000 || depth > 32 { break; }
+            let Some(obj) = doc.object(num) else { break };
+            let dict = obj.dict.clone();
+            let title = pdf_dict_value(&dict, "Title")
+                .map(|v| pdf_text_string(&v)).unwrap_or_default();
+            let dest = pdf_dict_value(&dict, "Dest")
+                .map(|v| pdf_dest_value(doc, &v));
+            let url = pdf_dict_value(&dict, "A")
+                .map(|v| doc.resolve_dict(&v))
+                .and_then(|action| pdf_dict_value(&action, "URI"))
+                .map(|v| pdf_text_string(&v));
+            let children = convert(doc,
+                pdf_dict_value(&dict, "First")
+                    .and_then(|v| pdf_ref_num(&v)), depth + 1);
+            let item = Value::object(vec![
+                ("title".into(), Value::str(&title)),
+                ("bold".into(), Value::Bool(false)),
+                ("italic".into(), Value::Bool(false)),
+                ("color".into(), Value::array(vec![
+                    Value::Num(0.0), Value::Num(0.0), Value::Num(0.0)])),
+                ("dest".into(), dest.unwrap_or(Value::Null)),
+                ("url".into(), url.map(|u| Value::str(&u))
+                    .unwrap_or(Value::Null)),
+                ("unsafeUrl".into(), Value::Null),
+                ("newWindow".into(), Value::Bool(false)),
+                ("count".into(), Value::Num(children.len() as f64)),
+                ("items".into(), Value::array(children)),
+            ]);
+            out.push(item);
+            current = pdf_dict_value(&dict, "Next")
+                .and_then(|v| pdf_ref_num(&v));
+        }
+        out
+    }
+    let Some(catalog_num) = doc.catalog else { return vec![] };
+    let Some(catalog) = doc.object(catalog_num) else {
+        return vec![];
+    };
+    let outlines = pdf_dict_value(&catalog.dict, "Outlines")
+        .and_then(|v| pdf_ref_num(&v));
+    let Some(outlines_num) = outlines else { return vec![] };
+    let first = doc.object(outlines_num)
+        .and_then(|o| pdf_dict_value(&o.dict, "First"))
+        .and_then(|v| pdf_ref_num(&v));
+    convert(doc, first, 0)
+}
+fn pdf_dest_value(doc: &PdfDoc, value: &str) -> Value {
+    // [pageRef /XYZ x y zoom] or a named destination string
+    let resolved = doc.resolve_dict(value);
+    let text = if resolved.starts_with('[') {
+        resolved
+    } else if value.starts_with('(') || value.starts_with('<') {
+        return Value::str(&pdf_text_string(value));
+    } else {
+        value.to_string()
+    };
+    let cleaned = text.replace(['[', ']'], " ");
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let mut out: Vec<Value> = vec![];
+    let mut i = 0;
+    while i < tokens.len() {
+        if i + 2 < tokens.len() && tokens[i + 2] == "R" {
+            if let (Ok(num), Ok(gen)) = (tokens[i].parse::<usize>(),
+                tokens[i + 1].parse::<usize>()) {
+                out.push(Value::object(vec![
+                    ("num".into(), Value::Num(num as f64)),
+                    ("gen".into(), Value::Num(gen as f64)),
+                ]));
+                i += 3;
+                continue;
+            }
+        }
+        if let Some(name) = tokens[i].strip_prefix('/') {
+            out.push(Value::object(vec![
+                ("name".into(), Value::str(name)),
+            ]));
+        } else if let Ok(n) = tokens[i].parse::<f64>() {
+            out.push(Value::Num(n));
+        } else if tokens[i] == "null" {
+            out.push(Value::Null);
+        }
+        i += 1;
+    }
+    Value::array(out)
+}
+fn pdf_document_value(doc: Arc<PdfDoc>) -> Value {
+    let value = Value::object(vec![
+        ("numPages".into(), Value::Num(doc.pages.len() as f64)),
+        ("fingerprints".into(), Value::array(vec![
+            Value::Null, Value::Null])),
+    ]);
+    let d = doc.clone();
+    value.set("getPage", Value::func(move |a: &[Value]| {
+        let page_number = num_or(&harg(a, 0), 1.0) as usize;
+        match d.pages.get(page_number.saturating_sub(1)) {
+            Some(&page_num) => promise_of(pdf_page_value(
+                d.clone(), page_num, page_number)),
+            None => promise_rejected(Value::object(vec![
+                ("__error".into(), Value::Bool(true)),
+                ("message".into(), Value::Str(format!(
+                    "Invalid page request: {}", page_number))),
+            ])),
+        }
+    }));
+    let d = doc.clone();
+    value.set("getOutline", Value::func(move |_| {
+        promise_of(Value::array(pdf_outline(&d)))
+    }));
+    let d = doc.clone();
+    value.set("getDestination", Value::func(move |a: &[Value]| {
+        let name = hstr(&harg(a, 0));
+        // /Dests dictionary in catalog, or /Names -> /Dests name tree
+        let mut found: Option<Value> = None;
+        if let Some(catalog) = d.catalog.and_then(|n| d.object(n)) {
+            if let Some(dests) = pdf_dict_value(&catalog.dict, "Dests")
+            {
+                let dict = d.resolve_dict(&dests);
+                if let Some(v) = pdf_dict_value(&dict, &name) {
+                    let inner = d.resolve_dict(&v);
+                    let dest = pdf_dict_value(&inner, "D")
+                        .unwrap_or(inner);
+                    found = Some(pdf_dest_value(&d, &dest));
+                }
+            }
+        }
+        promise_of(found.unwrap_or(Value::Null))
+    }));
+    let d = doc.clone();
+    value.set("getPageIndex", Value::func(move |a: &[Value]| {
+        let num = num_or(&harg(a, 0).get("num"), 0.0) as usize;
+        match d.pages.iter().position(|&p| p == num) {
+            Some(index) => promise_of(Value::Num(index as f64)),
+            None => promise_rejected(Value::object(vec![
+                ("message".into(), Value::str(
+                    "page not found in document")),
+            ])),
+        }
+    }));
+    let d = doc.clone();
+    value.set("getMetadata", Value::func(move |_| {
+        let info = Value::object(vec![]);
+        if let Some(info_obj) = d.info.and_then(|n| d.object(n)) {
+            for (key, field) in [("Title", "Title"),
+                ("Author", "Author"), ("Subject", "Subject"),
+                ("Keywords", "Keywords"), ("Creator", "Creator"),
+                ("Producer", "Producer"),
+                ("CreationDate", "CreationDate"),
+                ("ModDate", "ModDate")] {
+                if let Some(v) = pdf_dict_value(&info_obj.dict, key) {
+                    info.set(field,
+                        Value::str(&pdf_text_string(&v)));
+                }
+            }
+        }
+        promise_of(Value::object(vec![
+            ("info".into(), info),
+            ("metadata".into(), Value::Null),
+            ("contentDispositionFilename".into(), Value::Null),
+        ]))
+    }));
+    value.set("destroy", Value::func(|_| promise_of(Value::Undefined)));
+    value.set("cleanup", Value::func(|_| promise_of(Value::Undefined)));
+    value
+}
+fn pdf_page_value(doc: Arc<PdfDoc>, page_num: usize,
+    page_number: usize) -> Value {
+    let (width, height, rotate) = pdf_page_box(&doc, page_num);
+    let page = Value::object(vec![
+        ("pageNumber".into(), Value::Num(page_number as f64)),
+        ("rotate".into(), Value::Num(rotate)),
+        ("ref".into(), Value::object(vec![
+            ("num".into(), Value::Num(page_num as f64)),
+            ("gen".into(), Value::Num(0.0)),
+        ])),
+        ("view".into(), Value::array(vec![
+            Value::Num(0.0), Value::Num(0.0),
+            Value::Num(width), Value::Num(height),
+        ])),
+    ]);
+    page.set("getViewport", Value::func(move |a: &[Value]| {
+        let opts = harg(a, 0);
+        let scale = num_or(&opts.get("scale"), 1.0);
+        let rotation = opt_num(&opts.get("rotation"))
+            .unwrap_or(rotate);
+        pdf_viewport(width, height, scale, rotation)
+    }));
+    let d = doc.clone();
+    page.set("getTextContent", Value::func(move |_| {
+        promise_of(Value::object(vec![
+            ("items".into(),
+                Value::array(pdf_page_text_items(&d, page_num))),
+            ("styles".into(), Value::object(vec![])),
+            ("lang".into(), Value::Null),
+        ]))
+    }));
+    let d = doc.clone();
+    page.set("getAnnotations", Value::func(move |_| {
+        let mut annotations = vec![];
+        if let Some(page_obj) = d.object(page_num) {
+            if let Some(annots) =
+                pdf_dict_value(&page_obj.dict, "Annots") {
+                let resolved = d.resolve_dict(&annots);
+                for token in resolved.replace(['[', ']'], " ")
+                    .split_whitespace().collect::<Vec<_>>()
+                    .windows(3) {
+                    if token[2] == "R" {
+                        if let Ok(num) = token[0].parse::<usize>() {
+                            if let Some(annot) = d.object(num) {
+                                let subtype = pdf_dict_value(
+                                    &annot.dict, "Subtype")
+                                    .unwrap_or_default();
+                                let rect: Vec<f64> = pdf_dict_value(
+                                    &annot.dict, "Rect")
+                                    .map(|r| r.replace(['[', ']'], " ")
+                                        .split_whitespace()
+                                        .filter_map(|t| t.parse().ok())
+                                        .collect())
+                                    .unwrap_or_default();
+                                annotations.push(Value::object(vec![
+                                    ("subtype".into(), Value::str(
+                                        subtype.trim_start_matches('/'))),
+                                    ("rect".into(), Value::array(
+                                        rect.iter().map(|n| {
+                                            Value::Num(*n)
+                                        }).collect())),
+                                    ("contents".into(), Value::str(
+                                        &pdf_dict_value(&annot.dict,
+                                            "Contents")
+                                            .map(|v| pdf_text_string(&v))
+                                            .unwrap_or_default())),
+                                ]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        promise_of(Value::array(annotations))
+    }));
+    page.set("render", Value::func(|_| {
+        throw_value(Value::object(vec![
+            ("__error".into(), Value::Bool(true)),
+            ("message".into(), Value::str(
+                "pdfjs-dist page canvas rendering is not provided; \
+                 text extraction and document structure are")),
+        ]))
+    }));
+    page.set("cleanup", Value::func(|_| Value::Bool(true)));
+    page
+}
+static PDFJS_WORKER_OPTIONS: std::sync::LazyLock<Mutex<Option<Value>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+fn pdfjs_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "getDocument" => {
+            let source = harg(args, 0);
+            let data = if !is_undef(&source.get("data")) {
+                bytes_of(&source.get("data"))
+            } else if let Some(url) = opt_str(&source.get("url")) {
+                std::fs::read(&url).unwrap_or_default()
+            } else {
+                bytes_of(&source)
+            };
+            let task = Value::object(vec![]);
+            match pdf_load(&data) {
+                Ok(doc) => {
+                    task.set("promise",
+                        promise_of(pdf_document_value(Arc::new(doc))));
+                }
+                Err(e) => {
+                    task.set("promise", promise_rejected(
+                        Value::object(vec![
+                            ("__error".into(), Value::Bool(true)),
+                            ("name".into(),
+                                Value::str("InvalidPDFException")),
+                            ("message".into(), Value::Str(e)),
+                        ])));
+                }
+            }
+            task.set("destroy",
+                Value::func(|_| promise_of(Value::Undefined)));
+            task
+        }
+        "GlobalWorkerOptions" => {
+            let mut slot = PDFJS_WORKER_OPTIONS.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(Value::object(vec![
+                    ("workerSrc".into(), Value::str("")),
+                ]));
+            }
+            slot.clone().unwrap()
+        }
+        "TextLayer" => {
+            // Text layer over extracted items: render() builds the
+            // span list (textDivs) the surface positions.
+            let opts = harg(args, 0);
+            let layer = Value::object(vec![
+                ("textDivs".into(), Value::array(vec![])),
+                ("__source".into(), opts.get("textContentSource")),
+                ("__container".into(), opts.get("container")),
+                ("__viewport".into(), opts.get("viewport")),
+            ]);
+            let l = layer.clone();
+            layer.set("render", Value::func(move |_| {
+                let source = l.get("__source");
+                let items = if !is_undef(&source.get("items")) {
+                    arr_items(&source.get("items"))
+                } else {
+                    vec![]
+                };
+                let divs: Vec<Value> = items.iter().map(|item| {
+                    Value::object(vec![
+                        ("textContent".into(), item.get("str")),
+                    ])
+                }).collect();
+                l.set("textDivs", Value::array(divs));
+                promise_of(Value::Undefined)
+            }));
+            layer.set("cancel", Value::func(|_| Value::Undefined));
+            layer
+        }
+        "version" => Value::str("4.0.0"),
+        "build" => Value::str("host"),
+        _ => Value::Undefined,
+    }
+}
+
+// ---- cordis: plugin context, fibers, service injection ----
+// Context.use(plugin, config) creates a fiber; a fiber activates
+// when every injected service is provided, unloads (running its
+// effects/disposers) when one disappears, and reloads when it
+// returns. Service subclasses register themselves by name on
+// construction; ctx.<name> is the live service instance.
+struct CordisFiber {
+    plugin: Value,
+    config: Value,
+    state: String,
+    disposers: Vec<Value>,
+    services: Vec<String>,
+    waiters: Vec<Value>,
+}
+struct CordisState {
+    services: Vec<(String, Value, usize)>, // name, value, owner fiber
+    fibers: Vec<Option<CordisFiber>>,
+    listeners: Vec<(String, Value)>,
+}
+type CordisShared = Arc<Mutex<CordisState>>;
+thread_local! {
+    static CORDIS_CURRENT: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    // (state id, fiber id) stack during apply
+}
+fn cordis_state_id(state: &CordisShared) -> usize {
+    Arc::as_ptr(state) as usize
+}
+fn cordis_inject_names(plugin: &Value) -> Vec<String> {
+    match plugin.get("inject") {
+        Value::Array(items) => items.lock().unwrap().iter()
+            .map(|v| match v {
+                Value::Str(s) => s.clone(),
+                other => hstr(&other.get("name")),
+            }).collect(),
+        Value::Object(_) => obj_pairs(&plugin.get("inject"))
+            .iter().map(|(k, _)| k.clone()).collect(),
+        _ => vec![],
+    }
+}
+fn cordis_fiber_object(ctx: &Value, state: &CordisShared,
+    fiber_id: usize) -> Value {
+    let fiber = Value::object(vec![
+        ("state".into(), Value::str("PENDING")),
+        ("ctx".into(), ctx.clone()),
+    ]);
+    let (s, c) = (state.clone(), ctx.clone());
+    fiber.set("dispose", Value::func(move |_| {
+        cordis_dispose_fiber(&c, &s, fiber_id);
+        promise_of(Value::Undefined)
+    }));
+    let (s, c) = (state.clone(), ctx.clone());
+    fiber.set("update", Value::func(move |a: &[Value]| {
+        {
+            let mut st = s.lock().unwrap();
+            if let Some(Some(f)) = st.fibers.get_mut(fiber_id) {
+                f.config = harg(a, 0);
+            }
+        }
+        cordis_unload_fiber(&c, &s, fiber_id, "PENDING");
+        cordis_reevaluate(&c, &s);
+        promise_of(Value::Undefined)
+    }));
+    // thenable: settles when the fiber first activates (or fails)
+    let s = state.clone();
+    fiber.set("then", Value::func(move |a: &[Value]| {
+        let (resolve, _reject) = (harg(a, 0), harg(a, 1));
+        let ready = {
+            let mut st = s.lock().unwrap();
+            match st.fibers.get_mut(fiber_id) {
+                Some(Some(f)) if f.state == "ACTIVE" => true,
+                Some(Some(f)) => {
+                    f.waiters.push(resolve.clone());
+                    false
+                }
+                _ => true,
+            }
+        };
+        if ready && resolve.is_callable() {
+            resolve.call(&[Value::Undefined]);
+        }
+        Value::Undefined
+    }));
+    fiber
+}
+fn cordis_set_fiber_state(state: &CordisShared, fiber_id: usize,
+    new_state: &str, fiber_obj: &Value) {
+    let waiters = {
+        let mut st = state.lock().unwrap();
+        match st.fibers.get_mut(fiber_id) {
+            Some(Some(f)) => {
+                f.state = new_state.to_string();
+                if new_state == "ACTIVE" {
+                    std::mem::take(&mut f.waiters)
+                } else { vec![] }
+            }
+            _ => vec![],
+        }
+    };
+    fiber_obj.set("state", Value::str(new_state));
+    for waiter in waiters {
+        if waiter.is_callable() {
+            waiter.call(&[Value::Undefined]);
+        }
+    }
+}
+fn cordis_activate(ctx: &Value, state: &CordisShared, fiber_id: usize) {
+    let (plugin, config) = {
+        let st = state.lock().unwrap();
+        match st.fibers.get(fiber_id) {
+            Some(Some(f)) => (f.plugin.clone(), f.config.clone()),
+            _ => return,
+        }
+    };
+    // config validation through Standard Schema when declared
+    let mut config = config;
+    let schema = plugin.get("Config");
+    if !is_undef(&schema) && !schema.is_nullish() {
+        let standard = schema.get("~standard");
+        let validate = standard.get("validate");
+        if validate.is_callable() {
+            let result = validate.call(&[config.clone()]);
+            let issues = result.get("issues");
+            if !is_undef(&issues)
+                && !arr_items(&issues).is_empty() {
+                if let Some(fiber_obj) = cordis_fiber_obj(state, fiber_id)
+                {
+                    cordis_set_fiber_state(state, fiber_id,
+                        "FAILED", &fiber_obj);
+                }
+                return;
+            }
+            let value = result.get("value");
+            if !is_undef(&value) {
+                config = value;
+            }
+        }
+    }
+    let fiber_obj = cordis_fiber_obj(state, fiber_id)
+        .unwrap_or_else(|| Value::object(vec![]));
+    cordis_set_fiber_state(state, fiber_id, "LOADING", &fiber_obj);
+    CORDIS_CURRENT.with(|stack| {
+        stack.borrow_mut().push((cordis_state_id(state), fiber_id));
+    });
+    let apply = if plugin.is_callable() {
+        plugin.clone()
+    } else {
+        plugin.get("apply")
+    };
+    let result = if apply.is_callable() {
+        match std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| {
+                apply.call(&[ctx.clone(), config.clone()])
+            })) {
+            Ok(v) => v,
+            Err(_) => {
+                CORDIS_CURRENT.with(|stack| {
+                    stack.borrow_mut().pop();
+                });
+                cordis_set_fiber_state(state, fiber_id,
+                    "FAILED", &fiber_obj);
+                return;
+            }
+        }
+    } else {
+        Value::Undefined
+    };
+    CORDIS_CURRENT.with(|stack| {
+        stack.borrow_mut().pop();
+    });
+    // A returned service instance upgrades the placeholder registered
+    // by its super(ctx, name) call to the real instance.
+    let mut registered: Vec<String> = {
+        let st = state.lock().unwrap();
+        st.services.iter()
+            .filter(|(_, _, owner)| *owner == fiber_id)
+            .map(|(name, _, _)| name.clone()).collect()
+    };
+    // Converted class emission constructs the host Service base with
+    // the subclass constructor args; the super(ctx, name) name can be
+    // lost, registering an unnamed service. Recover the name from
+    // the pending inject graph (sole unsatisfied inject, else the
+    // plugin name) so dependents activate.
+    if registered.iter().any(|name| name.is_empty()) {
+        let (unsatisfied, plugin_name) = {
+            let st = state.lock().unwrap();
+            let provided: Vec<String> = st.services.iter()
+                .map(|(name, _, _)| name.clone())
+                .filter(|name| !name.is_empty()).collect();
+            let mut wanted: Vec<String> = vec![];
+            for (id, fiber) in st.fibers.iter().enumerate() {
+                if id == fiber_id { continue; }
+                if let Some(f) = fiber {
+                    for inject in cordis_inject_names(&f.plugin) {
+                        if !provided.contains(&inject)
+                            && !wanted.contains(&inject) {
+                            wanted.push(inject);
+                        }
+                    }
+                }
+            }
+            let plugin_name = st.fibers.get(fiber_id)
+                .and_then(|f| f.as_ref())
+                .and_then(|f| opt_str(&f.plugin.get("name")));
+            (wanted, plugin_name)
+        };
+        let recovered = match (&plugin_name, unsatisfied.len()) {
+            (Some(name), _) if unsatisfied.contains(name) =>
+                Some(name.clone()),
+            (_, 1) => Some(unsatisfied[0].clone()),
+            (Some(name), _) => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(recovered) = recovered {
+            let mut st = state.lock().unwrap();
+            for (name, _, owner) in st.services.iter_mut() {
+                if *owner == fiber_id && name.is_empty() {
+                    *name = recovered.clone();
+                }
+            }
+            drop(st);
+            for name in registered.iter_mut() {
+                if name.is_empty() {
+                    *name = recovered.clone();
+                }
+            }
+        }
+    }
+    let mut disposers: Vec<Value> = vec![];
+    match &result {
+        Value::Func(_) | Value::FuncMut(_) => {
+            disposers.push(result.clone());
+        }
+        Value::Object(_) => {
+            if !registered.is_empty() {
+                let mut st = state.lock().unwrap();
+                for (name, value, owner) in st.services.iter_mut() {
+                    if *owner == fiber_id {
+                        *value = result.clone();
+                        ctx.set(name, result.clone());
+                    }
+                }
+            } else if result.get("dispose").is_callable() {
+                disposers.push(result.get("dispose"));
+            }
+        }
+        _ => {}
+    }
+    {
+        let mut st = state.lock().unwrap();
+        if let Some(Some(f)) = st.fibers.get_mut(fiber_id) {
+            f.disposers.extend(disposers);
+            f.services = registered;
+        }
+    }
+    cordis_set_fiber_state(state, fiber_id, "ACTIVE", &fiber_obj);
+    cordis_emit(state, "fiber/active", fiber_obj);
+    cordis_reevaluate(ctx, state);
+}
+fn cordis_fiber_obj(state: &CordisShared, fiber_id: usize)
+    -> Option<Value> {
+    // fiber objects are stored on the context under __fibers
+    let _ = (state, fiber_id);
+    CORDIS_FIBER_OBJS.with(|objs| {
+        objs.borrow().get(&(cordis_state_id(state), fiber_id)).cloned()
+    })
+}
+thread_local! {
+    static CORDIS_FIBER_OBJS: std::cell::RefCell<
+        std::collections::HashMap<(usize, usize), Value>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+fn cordis_unload_fiber(ctx: &Value, state: &CordisShared,
+    fiber_id: usize, new_state: &str) {
+    let (disposers, services) = {
+        let mut st = state.lock().unwrap();
+        match st.fibers.get_mut(fiber_id) {
+            Some(Some(f)) => (
+                std::mem::take(&mut f.disposers),
+                std::mem::take(&mut f.services),
+            ),
+            _ => return,
+        }
+    };
+    // unregister services first so dependents unload before effects run
+    {
+        let mut st = state.lock().unwrap();
+        st.services.retain(|(_, _, owner)| *owner != fiber_id);
+    }
+    for name in &services {
+        ctx.set(name, Value::Undefined);
+    }
+    if let Some(fiber_obj) = cordis_fiber_obj(state, fiber_id) {
+        cordis_set_fiber_state(state, fiber_id, new_state, &fiber_obj);
+    }
+    for disposer in disposers.iter().rev() {
+        if disposer.is_callable() {
+            let _ = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| {
+                    disposer.call(&[]);
+                }));
+        }
+    }
+    cordis_reevaluate(ctx, state);
+}
+fn cordis_dispose_fiber(ctx: &Value, state: &CordisShared,
+    fiber_id: usize) {
+    cordis_unload_fiber(ctx, state, fiber_id, "DISPOSED");
+    let mut st = state.lock().unwrap();
+    if let Some(slot) = st.fibers.get_mut(fiber_id) {
+        *slot = None;
+    }
+}
+fn cordis_reevaluate(ctx: &Value, state: &CordisShared) {
+    // Activate pending fibers whose injects are all present; unload
+    // active fibers whose injects disappeared. Loop to fixpoint.
+    loop {
+        let mut action: Option<(usize, bool)> = None;
+        {
+            let st = state.lock().unwrap();
+            let provided: Vec<String> = st.services.iter()
+                .map(|(name, _, _)| name.clone()).collect();
+            for (id, fiber) in st.fibers.iter().enumerate() {
+                let Some(f) = fiber else { continue };
+                let injects = cordis_inject_names(&f.plugin);
+                let satisfied = injects.iter()
+                    .all(|name| provided.contains(name));
+                if f.state == "PENDING" && satisfied {
+                    action = Some((id, true));
+                    break;
+                }
+                if f.state == "ACTIVE" && !satisfied {
+                    action = Some((id, false));
+                    break;
+                }
+            }
+        }
+        match action {
+            Some((id, true)) => cordis_activate(ctx, state, id),
+            Some((id, false)) => {
+                cordis_unload_fiber(ctx, state, id, "PENDING")
+            }
+            None => break,
+        }
+    }
+}
+fn cordis_emit(state: &CordisShared, event: &str, arg: Value) {
+    let listeners: Vec<Value> = {
+        let st = state.lock().unwrap();
+        st.listeners.iter()
+            .filter(|(name, _)| name == event)
+            .map(|(_, cb)| cb.clone()).collect()
+    };
+    for listener in listeners {
+        if listener.is_callable() {
+            listener.call(&[arg.clone()]);
+        }
+    }
+}
+fn cordis_provide(ctx: &Value, state: &CordisShared, name: &str,
+    value: Value, owner: usize) {
+    {
+        let mut st = state.lock().unwrap();
+        st.services.retain(|(n, _, _)| n != name);
+        st.services.push((name.to_string(), value.clone(), owner));
+    }
+    ctx.set(name, value);
+    // While an apply is running (super(ctx, name) in a Service
+    // constructor), dependents must not activate before the
+    // constructor finishes; the activating fiber re-evaluates after.
+    if CORDIS_CURRENT.with(|stack| stack.borrow().is_empty()) {
+        cordis_reevaluate(ctx, state);
+    }
+}
+fn cordis_context() -> Value {
+    let state: CordisShared = Arc::new(Mutex::new(CordisState {
+        services: vec![], fibers: vec![], listeners: vec![],
+    }));
+    let ctx = Value::object(vec![]);
+    let (s, c) = (state.clone(), ctx.clone());
+    let use_plugin = Value::func(move |a: &[Value]| {
+        let plugin = harg(a, 0);
+        let config = harg(a, 1);
+        let fiber_id = {
+            let mut st = s.lock().unwrap();
+            st.fibers.push(Some(CordisFiber {
+                plugin, config,
+                state: "PENDING".into(),
+                disposers: vec![], services: vec![], waiters: vec![],
+            }));
+            st.fibers.len() - 1
+        };
+        let fiber_obj = cordis_fiber_object(&c, &s, fiber_id);
+        CORDIS_FIBER_OBJS.with(|objs| {
+            objs.borrow_mut().insert(
+                (cordis_state_id(&s), fiber_id), fiber_obj.clone());
+        });
+        cordis_reevaluate(&c, &s);
+        fiber_obj
+    });
+    ctx.set("use", use_plugin.clone());
+    ctx.set("plugin", use_plugin);
+    let (s, c) = (state.clone(), ctx.clone());
+    ctx.set("provide", Value::func(move |a: &[Value]| {
+        let owner = CORDIS_CURRENT.with(|stack| {
+            stack.borrow().last()
+                .filter(|(sid, _)| *sid == cordis_state_id(&s))
+                .map(|(_, fid)| *fid)
+                .unwrap_or(usize::MAX)
+        });
+        cordis_provide(&c, &s, &hstr(&harg(a, 0)), harg(a, 1), owner);
+        Value::Undefined
+    }));
+    let s = state.clone();
+    ctx.set("get", Value::func(move |a: &[Value]| {
+        let name = hstr(&harg(a, 0));
+        let st = s.lock().unwrap();
+        st.services.iter().find(|(n, _, _)| *n == name)
+            .map(|(_, v, _)| v.clone())
+            .unwrap_or(Value::Undefined)
+    }));
+    let s = state.clone();
+    ctx.set("effect", Value::func(move |a: &[Value]| {
+        // ctx.effect(fn): fn runs now, its returned disposer (or fn
+        // itself when passed a disposer) runs on unload.
+        let effect = harg(a, 0);
+        let owner = CORDIS_CURRENT.with(|stack| {
+            stack.borrow().last()
+                .filter(|(sid, _)| *sid == cordis_state_id(&s))
+                .map(|(_, fid)| *fid)
+        });
+        let result = if effect.is_callable() {
+            effect.call(&[])
+        } else {
+            Value::Undefined
+        };
+        let disposer = if result.is_callable() {
+            result
+        } else if effect.is_callable() {
+            // effect that returned nothing: nothing to revert
+            Value::Undefined
+        } else {
+            Value::Undefined
+        };
+        if let (Some(fiber_id), true) =
+            (owner, disposer.is_callable()) {
+            let mut st = s.lock().unwrap();
+            if let Some(Some(f)) = st.fibers.get_mut(fiber_id) {
+                f.disposers.push(disposer.clone());
+            }
+        }
+        disposer
+    }));
+    let s = state.clone();
+    ctx.set("on", Value::func(move |a: &[Value]| {
+        let mut st = s.lock().unwrap();
+        st.listeners.push((hstr(&harg(a, 0)), harg(a, 1)));
+        Value::func(|_| Value::Undefined)
+    }));
+    let s = state.clone();
+    ctx.set("emit", Value::func(move |a: &[Value]| {
+        cordis_emit(&s, &hstr(&harg(a, 0)), harg(a, 1));
+        Value::Undefined
+    }));
+    // stash state id for Service registration
+    ctx.set("__cordis_state", Value::Num(
+        cordis_state_id(&state) as f64));
+    CORDIS_CONTEXTS.with(|contexts| {
+        contexts.borrow_mut().insert(
+            cordis_state_id(&state), (state.clone(), ctx.clone()));
+    });
+    ctx
+}
+thread_local! {
+    static CORDIS_CONTEXTS: std::cell::RefCell<
+        std::collections::HashMap<usize, (CordisShared, Value)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+fn cordis_call(rest: &str, args: &[Value]) -> Value {
+    match rest {
+        "Context" | "default" => cordis_context(),
+        "Service" => {
+            // super(ctx, name): register the service on the context.
+            let ctx = harg(args, 0);
+            let name = opt_str(&harg(args, 1)).unwrap_or_default();
+            let service = Value::object(vec![
+                ("ctx".into(), ctx.clone()),
+                ("name".into(), Value::str(&name)),
+                ("__cordis_service".into(), Value::Bool(true)),
+            ]);
+            let state_id = ctx.get("__cordis_state").to_num() as usize;
+            let found = CORDIS_CONTEXTS.with(|contexts| {
+                contexts.borrow().get(&state_id).cloned()
+            });
+            if let Some((state, context)) = found {
+                let owner = CORDIS_CURRENT.with(|stack| {
+                    stack.borrow().last()
+                        .filter(|(sid, _)| *sid == state_id)
+                        .map(|(_, fid)| *fid)
+                        .unwrap_or(usize::MAX)
+                });
+                cordis_provide(&context, &state, &name,
+                    service.clone(), owner);
+            } else {
+                ctx.set(&name, service.clone());
+            }
+            service
+        }
+        "FiberState" => Value::object(vec![
+            ("PENDING".into(), Value::str("PENDING")),
+            ("VALIDATING".into(), Value::str("VALIDATING")),
+            ("LOADING".into(), Value::str("LOADING")),
+            ("ACTIVE".into(), Value::str("ACTIVE")),
+            ("UPDATING".into(), Value::str("UPDATING")),
+            ("UNLOADING".into(), Value::str("UNLOADING")),
+            ("FAILED".into(), Value::str("FAILED")),
+            ("DISPOSED".into(), Value::str("DISPOSED")),
+        ]),
+        _ => Value::Undefined,
     }
 }

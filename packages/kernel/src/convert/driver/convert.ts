@@ -74,6 +74,17 @@ function disambiguate<T extends { id: string }>(
 }
 
 function sortLosses(losses: ConvertLoss[]): ConvertLoss[] {
+  // One site, one loss: stages name the same construct with their own
+  // prefix (convert/dynamic-import vs wf2/dynamic-import at the same
+  // file+line). Keep the earliest stage's record.
+  const sites = new Set<string>();
+  losses = losses.filter((l) => {
+    if (!l.construct.endsWith("/dynamic-import") || !l.file) return true;
+    const k = `${l.file}:${l.line}`;
+    if (sites.has(k)) return false;
+    sites.add(k);
+    return true;
+  });
   const seen = new Set<string>();
   return losses
     .filter((l) => {
@@ -239,25 +250,38 @@ export async function convertApp(opts: ConvertOptions): Promise<ConvertResult> {
         remBasePx: remBase.px,
         cssVars: appCss.cssVars,
         cssClasses: appCss.cssClasses,
+        cssSelectorRules: appCss.cssSelectorRules,
         outDir: join(outDir, "components-rust"),
         surfaceNodePath: join(slopRoot, "packages", "surfaces", "crates", "surface-node"),
         // Components call the real Workflow 1 functions crate; one Value.
         wf1: { crateName: "converted-app", path: "../functions-rust" },
+        // Partition components into topo-ordered bin crates (module
+        // SCCs atomic) like wf1: one 212MB crate OOMs rustc.
+        maxModulesPerCrate: 400,
+        maxSourceBytesPerCrate: 4_000_000,
       });
       wfLosses.push(...normalizeLosses(wf2.losses));
       // make generated crates standalone: point at copied surfaces crate
-      for (const rel of ["components-rust",
-          join("functions-rust", "__slop", "crates", "slop-rt")]) {
+      const manifestRels: [string, string][] = [
+        ["components-rust", "../crates/surfaces/crates/surface-node"],
+        [join("functions-rust", "__slop", "crates", "slop-rt"),
+         "../../../../crates/surfaces/crates/surface-node"],
+      ];
+      if (wf2.rtCrate) manifestRels.push(
+        [join("components-rust", "crates", wf2.rtCrate),
+         "../../../crates/surfaces/crates/surface-node"]);
+      for (const [rel, surfaceRel] of manifestRels) {
         const manifest = join(outDir, rel, "Cargo.toml");
+        if (!existsSync(manifest)) continue;
         writeFileSync(manifest, readFileSync(manifest, "utf8")
           .replace(join(slopRoot, "packages", "surfaces", "crates", "surface-node"),
-                   rel === "components-rust"
-                     ? "../crates/surfaces/crates/surface-node"
-                     : "../../../../crates/surfaces/crates/surface-node"));
+                   surfaceRel));
       }
+      const bins = wf2.bins ?? [];
       wf2Info = { remBase, components: wf2.components.length, losses: wf2.losses.length,
-                  wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length };
-      log(`  wf2: ${wf2.components.length} components, ${wf2.losses.length} losses`);
+                  wf1Stubs: wf2.wf1Stubs.length, files: wf2.files.length,
+                  bins };
+      log(`  wf2: ${wf2.components.length} components in ${bins.length} bins, ${wf2.losses.length} losses`);
     } else {
       wfLosses.push({ tier: "T2", construct: "convert/wf2-no-ir", file: "", line: 0,
         message: "frontend adapter returned no IR; components not emitted to Rust" });

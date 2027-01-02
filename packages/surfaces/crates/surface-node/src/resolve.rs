@@ -18,7 +18,7 @@
 use crate::{Color, Edges, Length, Node, Style};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceEnv {
     /// Dark theme active (`dark:` variant). DockFlow default theme is dark.
     pub dark: bool,
@@ -36,6 +36,12 @@ pub struct SurfaceEnv {
     pub reduced_motion: bool,
     pub pointer_coarse: bool,
     pub rtl: bool,
+    /// App theme custom properties (:root definitions, names without
+    /// the -- prefix as emitted in the runtime CSS var table). They
+    /// seed var() resolution for every node; ancestor/own definitions
+    /// override. Without this, runtime style objects referencing
+    /// theme vars (height: var(--panel-menu-row-height)) dropped.
+    pub customs: BTreeMap<String, String>,
 }
 
 impl Default for SurfaceEnv {
@@ -49,6 +55,7 @@ impl Default for SurfaceEnv {
             reduced_motion: false,
             pointer_coarse: false,
             rtl: false,
+            customs: BTreeMap::new(),
         }
     }
 }
@@ -100,6 +107,59 @@ const CONTAINERS: [(&str, f32); 13] = [
     ("3xl", 768.0), ("4xl", 896.0), ("5xl", 1024.0), ("6xl", 1152.0),
     ("7xl", 1280.0),
 ];
+
+/// Grid track list -> column weights (fr) / fixed px. repeat(n, track)
+/// expands; minmax(a, b) takes b; auto = 1fr.
+pub fn grid_tracks(template: &str) -> Vec<(f32, Option<f32>)> {
+    let mut out = Vec::new();
+    let mut rest = template.trim();
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("repeat(") {
+            let Some(close) = r.find(')') else { break };
+            // repeat(n, minmax(0, 1fr)) — inner parens: find matching
+            let mut depth = 1i32; let mut end = None;
+            for (i, ch) in r.char_indices() {
+                match ch { '(' => depth += 1, ')' => { depth -= 1;
+                    if depth == 0 { end = Some(i); break; } } _ => {} }
+            }
+            let Some(end) = end else { break };
+            let inner = &r[..end];
+            if let Some((n, track)) = inner.split_once(',') {
+                let count: usize = n.trim().parse().unwrap_or(1);
+                let t = grid_tracks(track.trim());
+                for _ in 0..count { out.extend(t.iter().copied()); }
+            }
+            rest = r[end + 1..].trim_start();
+            let _ = close;
+            continue;
+        }
+        // one track: up to top-level whitespace
+        let mut depth = 0i32; let mut end = rest.len();
+        for (i, ch) in rest.char_indices() {
+            match ch { '(' => depth += 1, ')' => depth -= 1,
+                c if c.is_whitespace() && depth == 0 => { end = i; break; }
+                _ => {} }
+        }
+        let track = &rest[..end];
+        rest = rest[end..].trim_start();
+        if track == "auto" || track.is_empty() {
+            if !track.is_empty() { out.push((1.0, None)); }
+        } else if let Some(fr) = track.strip_suffix("fr") {
+            out.push((fr.parse().unwrap_or(1.0), None));
+        } else if track.starts_with("minmax(") {
+            let inner = track.trim_start_matches("minmax(")
+                .trim_end_matches(')');
+            let hi = inner.rsplit(',').next().unwrap_or("1fr").trim();
+            out.extend(grid_tracks(hi));
+        } else if let Some(px) = track.strip_suffix("px") {
+            out.push((0.0, px.parse().ok()));
+        } else {
+            out.push((1.0, None));
+        }
+    }
+    if out.is_empty() { out.push((1.0, None)); }
+    out
+}
 
 fn attr_truthy(node: &Node, name: &str) -> bool {
     match node.attrs.get(name) {
@@ -237,6 +297,79 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
             return if env.viewport_width_px < px {
                 Seg::Match(10) } else { Seg::NoMatch };
         }
+    }
+    // App-defined breakpoints (Tailwind v4 @theme --breakpoint-<name>):
+    // the definitions travel in env.customs, so max-status-shed-lg: /
+    // min-shell: / max-standard: evaluate like the built-ins instead
+    // of dropping as unknown segments (statusbar shedding at 800px
+    // silently never applied).
+    {
+        let (name, is_max) = if let Some(n) = seg.strip_prefix("max-") {
+            (n, true)
+        } else if let Some(n) = seg.strip_prefix("min-") {
+            (n, false)
+        } else {
+            (seg, false)
+        };
+        if !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            let px = env.customs.get(&format!("breakpoint-{name}"))
+                .or_else(|| env.customs.get(&format!("--breakpoint-{name}")))
+                .and_then(|v| parse_len_px(v));
+            if let Some(px) = px {
+                let m = if is_max { env.viewport_width_px < px }
+                    else { env.viewport_width_px >= px };
+                return if m { Seg::Match(10) } else { Seg::NoMatch };
+            }
+        }
+    }
+    // At-rule variants from app CSS (@layer base, @media (...),
+    // @supports (...)): cascade layers always apply (lowest class,
+    // unlayered wins); media conditions evaluate against the env;
+    // supports/container conditions we cannot evaluate drop by name.
+    if seg.starts_with("@layer") {
+        return Seg::Match(5);
+    }
+    if let Some(cond) = seg.strip_prefix("@media") {
+        let cond = cond.trim();
+        let mut verdict = Seg::Match(15);
+        for part in cond.split(" and ") {
+            let part = part.trim().trim_matches(|c| c == '(' || c == ')');
+            let m = match part.split_once(':') {
+                Some(("min-width", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_width_px >= px),
+                Some(("max-width", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_width_px <= px),
+                Some(("min-height", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_height_px >= px),
+                Some(("max-height", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_height_px <= px),
+                Some(("prefers-color-scheme", v)) =>
+                    Some((v.trim() == "dark") == env.dark),
+                Some(("prefers-reduced-motion", v)) =>
+                    Some((v.trim() == "reduce") == env.reduced_motion),
+                Some(("pointer", v)) =>
+                    Some((v.trim() == "coarse") == env.pointer_coarse),
+                Some(("hover", v)) =>
+                    Some((v.trim() == "none") == env.pointer_coarse),
+                _ => None,
+            };
+            match m {
+                Some(true) => {}
+                Some(false) => { verdict = Seg::NoMatch; break; }
+                None => {
+                    verdict = Seg::Unknown(format!(
+                        "media condition '{part}' not evaluated"));
+                    break;
+                }
+            }
+        }
+        return verdict;
+    }
+    if seg.starts_with("@supports") || seg.starts_with("@container")
+        || seg.starts_with("@scope") {
+        return Seg::Unknown(format!(
+            "at-rule variant '{seg}' not evaluated by surfaces"));
     }
     // Container variants: @md, @max-md, @min-[400px], @[400px]
     if let Some(rest0) = seg.strip_prefix('@') {
@@ -471,14 +604,20 @@ pub fn split_ws_top(s: &str) -> Vec<String> {
 }
 
 /// Substitute var(--name[, fallback]) using `lookup` (name includes --).
-/// None when a variable is unknown and has no fallback: the declaration
-/// is invalid at computed-value time in CSS, and callers name-drop it.
+/// An unknown variable with no fallback stays as var(--name) text:
+/// min()/max()/clamp() evaluation then uses its resolvable arguments
+/// (runtime-only properties like --min-target-size must not zero a
+/// whole height chain), and plain-value parsers name-drop the rest.
 pub fn resolve_css_vars(v: &str,
                         lookup: &dyn Fn(&str) -> Option<String>)
     -> Option<String> {
     let mut out = v.to_string();
+    let mut scan = 0usize;
     for _ in 0..32 {
-        let Some(i) = out.find("var(--") else { return Some(out) };
+        let Some(rel) = out[scan..].find("var(--") else {
+            return Some(out);
+        };
+        let i = scan + rel;
         let mut depth = 0i32;
         let mut j = None;
         for (k, ch) in out[i..].char_indices() {
@@ -489,17 +628,23 @@ pub fn resolve_css_vars(v: &str,
             }
         }
         let j = j?;
-        let inner = &out[i + 4..j];
-        let parts = split_top(inner, ',');
+        let inner = out[i + 4..j].to_string();
+        let parts = split_top(&inner, ',');
         let name = parts[0].trim();
         let replacement = lookup(name).or_else(|| {
             if parts.len() > 1 {
                 Some(parts[1..].join(",").trim().to_string())
             } else { None }
-        })?;
-        out = format!("{}{}{}", &out[..i], replacement, &out[j + 1..]);
+        });
+        match replacement {
+            Some(r) => {
+                out = format!("{}{}{}", &out[..i], r, &out[j + 1..]);
+                scan = i;
+            }
+            None => { scan = j + 1; }
+        }
     }
-    None
+    Some(out)
 }
 
 /// light-dark(light, dark) picks by theme; generic over value kind.
@@ -563,19 +708,53 @@ fn unit_val(n: f32, unit: &str, env: &SurfaceEnv, font_px: f32)
 /// symbolic (pct) so width: calc(100% - 2px) keeps its meaning.
 pub fn eval_css_length(v: &str, env: &SurfaceEnv, font_px: f32)
     -> Option<CssVal> {
+    thread_local! { static D: std::cell::Cell<usize> =
+        std::cell::Cell::new(0); }
+    let d = D.with(|d| { d.set(d.get() + 1); d.get() });
+    if d > 32 { D.with(|d| d.set(d.get() - 1)); return None; }
+    let r = eval_css_length_inner(v, env, font_px);
+    D.with(|d| d.set(d.get() - 1));
+    r
+}
+fn eval_css_length_inner(v: &str, env: &SurfaceEnv, font_px: f32)
+    -> Option<CssVal> {
     let v = v.trim().trim_end_matches("!important").trim();
     for fname in ["calc", "min", "max", "clamp", "round"] {
-        if let Some(rest) = v.strip_prefix(fname)
+        // Only when the call spans the whole string: "max(a) + max(b)"
+        // is arithmetic over two calls, not one max() (titlebar
+        // height chain lost its second term to this).
+        let whole_call = v.strip_prefix(fname)
             .and_then(|r| r.strip_prefix('('))
+            .filter(|r| {
+                let mut depth = 1i32;
+                for (i, c) in r.char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return i == r.len() - 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            });
+        if let Some(rest) = whole_call
             .and_then(|r| r.strip_suffix(')')) {
             if fname == "calc" {
                 return eval_css_length(rest, env, font_px);
             }
+            // min/max/clamp with an unresolvable argument (a custom
+            // property only the runtime sets, e.g. --min-target-size)
+            // use the resolvable arguments instead of dropping the
+            // whole length to zero height.
             let args: Vec<CssVal> = split_top(rest, ',').iter()
                 .filter(|a| !matches!(a.trim(),
                     "nearest" | "up" | "down" | "to-zero"))
-                .map(|a| eval_css_length(a, env, font_px))
-                .collect::<Option<Vec<_>>>()?;
+                .filter_map(|a| eval_css_length(a, env, font_px))
+                .collect();
             if args.is_empty() { return None; }
             // Compare with percent evaluated against the container (the
             // containing block approximation this resolver documents).
@@ -659,6 +838,15 @@ pub fn eval_css_length(v: &str, env: &SurfaceEnv, font_px: f32)
                     i += 1;
                 }
                 let call: String = chars[start..i].iter().collect();
+                // Only length functions recurse; color-mix() etc.
+                // reaching a length slot is a named drop, and
+                // recursing on the same string never terminates.
+                let fname: String = chars[start..]
+                    .iter().take_while(|c| **c != '(').collect();
+                if !matches!(fname.as_str(),
+                    "calc" | "min" | "max" | "clamp" | "round") {
+                    return None;
+                }
                 toks.push(Tok::Val(eval_css_length(&call, env, font_px)?));
                 continue;
             }
@@ -1135,7 +1323,10 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
     let mut dropped = Vec::new();
     let mut extra: BTreeMap<String, String> = std::mem::take(&mut style.extra);
     // Custom properties: inherited, overridden by this node's own.
-    let mut customs: BTreeMap<String, String> = inherited.clone();
+    // Normalise keys to --name (theme tables emit bare names).
+    let mut customs: BTreeMap<String, String> = inherited.iter()
+        .map(|(k, v)| (if k.starts_with("--") { k.clone() }
+            else { format!("--{k}") }, v.clone())).collect();
     for (k, v) in &extra {
         if k.starts_with("--") { customs.insert(k.clone(), v.clone()); }
     }
@@ -1232,9 +1423,13 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                 set_px!(border_width, px(v));
             }
             // sr-only clip: visually hidden, keep for a11y tree.
+            // clip:auto (not-sr-only) restores visibility.
             "clip" | "clip-path" => {
                 if v.contains("rect(0") || v.contains("inset(50%") {
                     style.visibility = Some("hidden".into());
+                    applied.push(prop.clone());
+                } else if v == "auto" || v == "none" {
+                    style.visibility = Some("visible".into());
                     applied.push(prop.clone());
                 } else {
                     dropped.push((prop.clone(),
@@ -1327,7 +1522,14 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
             "line-height" => {
                 if v == "normal" { applied.push(prop.clone()); }
                 else if let Ok(n) = v.parse::<f32>() {
+                    // Unitless line-height is a factor, never px.
                     style.line_height_ratio = Some(n);
+                    style.line_height = None;
+                    applied.push(prop.clone());
+                } else if let Some(n) = v.strip_suffix('%')
+                    .and_then(|x| x.trim().parse::<f32>().ok()) {
+                    style.line_height_ratio = Some(n / 100.0);
+                    style.line_height = None;
                     applied.push(prop.clone());
                 } else { set_px!(line_height, px_strict(v)); }
             }
@@ -1363,10 +1565,85 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                         format!("unparseable {prop} '{v}'"))),
                 }
             }
+            // Logical shorthands: padding-inline/-block,
+            // margin-inline/-block, inset-inline/-block (1-2 values).
+            "padding-inline" | "padding-block" | "margin-inline"
+            | "margin-block" | "inset-inline" | "inset-block" => {
+                let parts = split_ws_top(v);
+                let first = parts.first().map(|s| s.as_str()).unwrap_or(v);
+                let second = parts.get(1).map(|s| s.as_str())
+                    .unwrap_or(first);
+                let ok = match prop.as_str() {
+                    "inset-inline" | "inset-block" => {
+                        let sides = if prop == "inset-inline" {
+                            ["left", "right"] } else { ["top", "bottom"] };
+                        let mut ok = true;
+                        for (side, part) in sides.iter()
+                            .zip([first, second].iter()) {
+                            if *part == "auto" { continue; }
+                            match css_length(part, env, font_px) {
+                                Some(l) => {
+                                    let inset = style.inset
+                                        .get_or_insert_with(Default::default);
+                                    match *side {
+                                        "top" => inset.top = Some(l),
+                                        "right" => inset.right = Some(l),
+                                        "bottom" => inset.bottom = Some(l),
+                                        _ => inset.left = Some(l),
+                                    }
+                                }
+                                None => { ok = false; break; }
+                            }
+                        }
+                        ok
+                    }
+                    _ if prop.starts_with("margin")
+                        && (first == "auto" || second == "auto") => {
+                        // margin-inline/block: auto centres the box
+                        // on that axis; px side still applies.
+                        if prop.ends_with("inline") {
+                            style.margin_inline_auto = true;
+                        } else { style.margin_block_auto = true; }
+                        true
+                    }
+                    _ => {
+                        match (px(first), px(second)) {
+                            (Some(a), Some(b)) => {
+                                let edges = if prop.starts_with("padding") {
+                                    style.padding
+                                        .get_or_insert_with(Default::default)
+                                } else {
+                                    style.margin
+                                        .get_or_insert_with(Default::default)
+                                };
+                                if prop.ends_with("inline") {
+                                    edges.left = a; edges.right = b;
+                                } else {
+                                    edges.top = a; edges.bottom = b;
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                };
+                if ok { applied.push(prop.clone()); }
+                else { dropped.push((prop.clone(),
+                    format!("unparseable {prop} '{v}'"))); }
+            }
             "margin-inline-start" | "margin-left" | "margin-inline-end"
             | "margin-right" | "margin-top" | "margin-bottom"
             | "margin-block-start" | "margin-block-end" => {
-                match px(v) {
+                if v == "auto" {
+                    // Single-side auto: pair auto (mx-auto emits
+                    // left+right) centres; lone side pushes, which
+                    // surfaces approximate as centring on the axis.
+                    if prop.contains("top") || prop.contains("bottom")
+                        || prop.contains("block") {
+                        style.margin_block_auto = true;
+                    } else { style.margin_inline_auto = true; }
+                    applied.push(prop.clone());
+                } else { match px(v) {
                     Some(x) => {
                         let m = style.margin.get_or_insert_with(Default::default);
                         match prop.as_str() {
@@ -1379,8 +1656,7 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                     }
                     None => dropped.push((prop.clone(),
                         format!("unparseable margin '{v}'"))),
-                }
-            }
+                } } }
             "padding-left" | "padding-right" | "padding-top"
             | "padding-bottom" | "padding-inline-start"
             | "padding-inline-end" | "padding-block-start"
@@ -1667,7 +1943,7 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
 
 /// Resolve one node's effective style for a surface environment + state.
 pub fn resolve_style(node: &Node, env: &SurfaceEnv, st: &NodeState) -> ResolvedStyle {
-    resolve_style_inherited(node, env, st, &BTreeMap::new())
+    resolve_style_inherited(node, env, st, &env.customs)
 }
 
 fn resolve_style_inherited(node: &Node, env: &SurfaceEnv, st: &NodeState,
@@ -1713,6 +1989,19 @@ fn resolve_style_inherited(node: &Node, env: &SurfaceEnv, st: &NodeState,
         apply_extra(&mut style, env, inherited);
     applied.extend(extra_applied);
     dropped.extend(extra_dropped);
+    // Tailwind preflight: border-color defaults to the theme
+    // --border custom property, not currentColor (white bars).
+    if style.border_width.is_some() && style.border_color.is_none() {
+        if let Some(v) = inherited.get("border")
+            .or_else(|| inherited.get("--border"))
+        {
+            let resolved = resolve_css_vars(v, &|name| {
+                inherited.get(name.trim_start_matches("--")).cloned()
+                    .or_else(|| inherited.get(name).cloned())
+            }).unwrap_or_else(|| v.clone());
+            style.border_color = css_color(&resolved, env.dark);
+        }
+    }
     ResolvedStyle { style, applied, dropped }
 }
 
@@ -1789,8 +2078,13 @@ pub fn resolved_tree(
         if !r.applied.is_empty() || !r.dropped.is_empty() {
             accounting.push((path.clone(), r.applied, r.dropped));
         }
-        let mut out = n.clone();
-        out.style = r.style;
+        // Shallow copy only: n.clone() deep-clones the subtree at
+        // every level (exponential, stack overflow on the shell).
+        let mut out = Node {
+            kind: n.kind, key: n.key.clone(), style: r.style,
+            attrs: n.attrs.clone(), handlers: n.handlers.clone(),
+            text: n.text.clone(), children: Vec::new(),
+        };
         let count = n.children.len();
         let mut child_desc: Vec<DescLayer> = inherited_desc.iter()
             .filter(|l| !l.direct_only).cloned().collect();
@@ -1826,9 +2120,10 @@ pub fn resolved_tree(
         out
     }
     let mut accounting = Vec::new();
-    let tree = walk(root, env, &mut Vec::new(), (None, None),
+    let mut tree = walk(root, env, &mut Vec::new(), (None, None),
         state_for, &mut accounting, &[],
-        &std::collections::BTreeMap::new(), &BTreeMap::new());
+        &std::collections::BTreeMap::new(), &env.customs);
+    compound_tree(&mut tree);
     (tree, accounting)
 }
 
@@ -1862,7 +2157,7 @@ pub fn resolve_tree_counts(root: &Node, env: &SurfaceEnv)
         }
     }
     let mut acc = (0, 0, 0, 0);
-    walk(root, env, NodeState::default(), &mut acc, &BTreeMap::new());
+    walk(root, env, NodeState::default(), &mut acc, &env.customs);
     acc
 }
 
@@ -1900,6 +2195,31 @@ mod tests {
         let r3 = resolve_style(&n, &SurfaceEnv { dark: false, ..env },
             &NodeState::default());
         assert_eq!(r3.style.background.unwrap().r, 1);
+    }
+
+    #[test]
+    fn app_defined_breakpoints_from_customs() {
+        // @theme --breakpoint-status-shed-lg: 980px etc. travel in
+        // env.customs; at an 800px viewport max-* sheds, min-* does not.
+        let n = node(r#"{"kind":"box","style":{"display":"flex","variants":{
+            "max-status-shed-lg":{"display":"none"},
+            "min-shell":{"gap":4},
+            "max-standard":{"opacity":0.5}}}}"#);
+        let mut env = SurfaceEnv { viewport_width_px: 800.0,
+            ..Default::default() };
+        env.customs.insert("breakpoint-status-shed-lg".into(), "980px".into());
+        env.customs.insert("breakpoint-shell".into(), "720px".into());
+        env.customs.insert("breakpoint-standard".into(), "960px".into());
+        let r = resolve_style(&n, &env, &NodeState::default());
+        assert_eq!(r.style.display.as_deref(), Some("none"));
+        assert_eq!(r.style.gap, Some(4.0));
+        assert_eq!(r.style.opacity, Some(0.5));
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        // Wide viewport: max-* layers inactive, not dropped.
+        let r2 = resolve_style(&n, &SurfaceEnv {
+            viewport_width_px: 1280.0, ..env }, &NodeState::default());
+        assert_eq!(r2.style.display.as_deref(), Some("flex"));
+        assert!(r2.dropped.is_empty(), "{:?}", r2.dropped);
     }
 
     #[test]
@@ -2051,6 +2371,11 @@ mod tests {
         let env = SurfaceEnv::default();
         // calc without spaces around the operator (DockFlow arbitrary
         // values strip them): 100% - 2px, not 100% + (-2px) term soup.
+        // A colour function in a length slot (theme var resolving
+        // to color-mix) must drop, not recurse forever.
+        assert_eq!(eval_css_length(
+            "color-mix(in oklch, oklch(0.985 0 0) 12%, transparent)",
+            &env, 16.0), None);
         assert_eq!(eval_css_length("calc(100%-2px)", &env, 16.0),
             Some(CssVal { px: -2.0, pct: 100.0 }));
         assert_eq!(eval_css_length("calc(14px-2*8px)", &env, 16.0),
@@ -2065,5 +2390,389 @@ mod tests {
         assert!(css_color("oklch(0.7 0.15 240)", true).is_some());
         assert_eq!(resolve_css_vars("var(--x, var(--y, 3px))",
             &|_| None).as_deref(), Some("3px"));
+    }
+    #[test]
+    fn env_customs_seed_var_resolution() {
+        let n = node(r#"{"kind":"box","style":{"extra":{
+            "height":"var(--row-height)",
+            "width":"calc(var(--gap) / 2)"}}}"#);
+        let mut env = SurfaceEnv::default();
+        env.customs.insert("row-height".into(), "2rem".into());
+        env.customs.insert("gap".into(), "4px".into());
+        let r = resolve_style(&n, &env, &NodeState::default());
+        assert_eq!(r.style.height, Some(Length::Px(32.0)));
+        assert_eq!(r.style.width, Some(Length::Px(2.0)));
+        assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+        assert_eq!(grid_tracks("repeat(3, minmax(0, 1fr))").len(), 3);
+        assert_eq!(grid_tracks("minmax(0, 1fr)"), vec![(1.0, None)]);
+    }
+
+    #[test]
+    fn app_css_layer_media_and_logical_shorthands() {
+        // .skip-link shape: @layer base decls apply, focus-visible
+        // layer removes the off-canvas transform only when focused.
+        let n = node(r#"{"kind":"box","style":{
+            "position":"fixed",
+            "variants":{
+              "@layer base":{"transform":"translateY(-200%)","gap":4},
+              "@layer base:focus-visible":{"transform":"none"},
+              "@media (min-width: 700px)":{"opacity":0.5},
+              "@media (prefers-color-scheme: light)":{"opacity":0.1}},
+            "extra":{"padding-inline":"0.5rem",
+                     "inset-block":"2px 4px",
+                     "line-height":"140%",
+                     "clip":"rect(0, 0, 0, 0)"}}}"#);
+        let env = SurfaceEnv { viewport_width_px: 800.0,
+            ..Default::default() };
+        let r = resolve_style(&n, &env, &NodeState::default());
+        assert_eq!(r.style.transform.as_deref(),
+            Some("translateY(-200%)"));
+        assert_eq!(r.style.gap, Some(4.0));
+        assert_eq!(r.style.opacity, Some(0.5));
+        assert_eq!(r.style.padding.unwrap().left, 8.0);
+        assert_eq!(r.style.padding.unwrap().right, 8.0);
+        let inset = r.style.inset.unwrap();
+        assert_eq!(inset.top, Some(Length::Px(2.0)));
+        assert_eq!(inset.bottom, Some(Length::Px(4.0)));
+        assert_eq!(r.style.line_height_ratio, Some(1.4));
+        assert_eq!(r.style.line_height, None);
+        assert_eq!(r.style.visibility.as_deref(), Some("hidden"));
+        let rf = resolve_style(&n, &env, &NodeState {
+            focus_visible: true, ..Default::default() });
+        assert_eq!(rf.style.transform.as_deref(), Some("none"));
+        // not-sr-only clip:auto restores visibility.
+        let n2 = node(r#"{"kind":"box","style":{"visibility":"hidden",
+            "extra":{"clip":"auto"}}}"#);
+        let r2 = resolve_style(&n2, &env, &NodeState::default());
+        assert_eq!(r2.style.visibility.as_deref(), Some("visible"));
+        // max() with a runtime-only custom property keeps the
+        // resolvable argument (titlebar height chain).
+        let v = eval_css_length(
+            "max(var(--min-target-size), round(1.75rem, 1px))",
+            &env, 14.0).unwrap();
+        assert_eq!(v.px, 28.0);
+        // Full titlebar chain after var substitution.
+        let v = eval_css_length(
+            "calc(max(var(--min-target-size), \
+             round(1.75rem, 1px)) + max(round(calc(4px * 1), 2px), 4px))",
+            &env, 14.0).unwrap();
+        assert_eq!(v.px, 32.0);
+    }
+}
+
+/// Compound-primitive interpreter (Base UI / cmdk / radix shape): one
+/// generic state machine over the package/member spec attrs the
+/// converter emits, shared by both surfaces. Root state (open/value/
+/// checked) persists across renders keyed by package + tree path;
+/// activation members register press handlers whose dispatch toggles
+/// the root and chains the root's onOpenChange/onValueChange/
+/// onCheckedChange handlers plus the member's own click handler.
+/// Visibility members gate on root state; Portal children hoist to
+/// the tree root; cmdk Input filters Items, Empty gates on matches.
+#[derive(Clone, Default)]
+struct CompoundState {
+    open: Option<bool>,
+    value: Option<serde_json::Value>,
+    checked: Option<bool>,
+    filter: String,
+    handlers: Vec<(String, String)>, // (event, handler id) from Root
+}
+#[derive(Clone)]
+struct CompoundAction {
+    root: String,
+    kind: &'static str, // toggle | close | select | check | tab
+    value: Option<serde_json::Value>,
+    chain: Vec<String>,
+}
+static COMPOUND_STATES: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<String, CompoundState>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+static COMPOUND_ACTIONS: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<u64, CompoundAction>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+static COMPOUND_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Apply a compound dispatch id; returns handler ids + payloads the
+/// component dispatch must chain (change handlers, member click).
+pub fn compound_apply(id: &str) -> Vec<(String, serde_json::Value)> {
+    let Some(seq) = id.strip_prefix("__compound_act:")
+        .and_then(|s| s.parse::<u64>().ok()) else { return Vec::new() };
+    let Some(act) = COMPOUND_ACTIONS.lock().unwrap().get(&seq).cloned()
+        else { return Vec::new() };
+    let mut states = COMPOUND_STATES.lock().unwrap();
+    let st = states.entry(act.root.clone()).or_default();
+    let mut out: Vec<(String, serde_json::Value)> = Vec::new();
+    let fire = |st: &CompoundState, event: &str,
+                payload: serde_json::Value,
+                out: &mut Vec<(String, serde_json::Value)>| {
+        for (e, h) in &st.handlers {
+            if e == event { out.push((h.clone(), payload.clone())); }
+        }
+    };
+    match act.kind {
+        "toggle" => {
+            st.open = Some(!st.open.unwrap_or(false));
+            fire(st, "openchange", serde_json::json!(st.open.unwrap()), &mut out);
+        }
+        "close" => {
+            st.open = Some(false);
+            fire(st, "openchange", serde_json::json!(false), &mut out);
+        }
+        "select" | "tab" => {
+            st.value = act.value.clone();
+            fire(st, "valuechange",
+                act.value.clone().unwrap_or(serde_json::Value::Null), &mut out);
+            if act.kind == "select" {
+                st.open = Some(false);
+                fire(st, "openchange", serde_json::json!(false), &mut out);
+            }
+        }
+        "check" => {
+            st.checked = Some(act.value.as_ref()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!st.checked.unwrap_or(false)));
+            fire(st, "checkedchange",
+                serde_json::json!(st.checked.unwrap()), &mut out);
+        }
+        _ => {}
+    }
+    for h in &act.chain {
+        out.push((h.clone(), serde_json::Value::Null));
+    }
+    out
+}
+
+fn compound_register(act: CompoundAction) -> String {
+    let seq = COMPOUND_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    COMPOUND_ACTIONS.lock().unwrap().insert(seq, act);
+    format!("__compound_act:{}", seq)
+}
+
+pub fn compound_tree(root: &mut Node) {
+    fn pkg_member(n: &Node) -> Option<(String, String)> {
+        let pkg = n.attr_str("package")?.to_string();
+        let member = n.attr_str("member")?.to_string();
+        Some((pkg, member))
+    }
+    fn is_root(pkg: &str, member: &str) -> bool {
+        member == "Root" || member.ends_with("Root") || member == "Provider" || member == "Context"
+            || member.ends_with("Provider") || member.ends_with("Context")
+            || (pkg == "cmdk" && member == "Command")
+            || member.to_lowercase() == pkg.rsplit('/').next()
+                .unwrap_or(pkg).replace('-', "")
+    }
+    fn attr_bool(n: &Node, k: &str) -> Option<bool> {
+        n.attrs.get(k).and_then(|v| v.as_bool())
+    }
+    fn text_of(n: &Node) -> String {
+        let mut s = n.text.clone().unwrap_or_default();
+        for c in &n.children { s.push_str(&text_of(c)); }
+        s
+    }
+    fn walk(n: &mut Node, path: &mut Vec<usize>,
+            stack: &mut Vec<(String, String)>, // (root key, package)
+            portals: &mut Vec<Node>) {
+        let pm = pkg_member(n);
+        let mut pushed = false;
+        if let Some((pkg, member)) = &pm {
+            let key = format!("{}@{}", pkg,
+                path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("."));
+            if is_root(pkg, member) {
+                let mut states = COMPOUND_STATES.lock().unwrap();
+                let st = states.entry(key.clone()).or_default();
+                if let Some(o) = attr_bool(n, "open") { st.open = Some(o); }
+                else if st.open.is_none() {
+                    st.open = attr_bool(n, "defaultOpen");
+                }
+                if let Some(v) = n.attrs.get("value") { st.value = Some(v.clone()); }
+                else if st.value.is_none() {
+                    st.value = n.attrs.get("defaultValue").cloned();
+                }
+                if let Some(c) = attr_bool(n, "checked") { st.checked = Some(c); }
+                else if st.checked.is_none() {
+                    st.checked = attr_bool(n, "defaultChecked");
+                }
+                st.handlers = n.handlers.iter()
+                    .map(|h| (h.event.clone(), h.name.clone())).collect();
+                let open = st.open.unwrap_or(false);
+                n.attrs.insert("data-state".into(),
+                    serde_json::json!(if open { "open" } else { "closed" }));
+                if let Some(v) = &st.value {
+                    n.attrs.insert("data-value".into(), v.clone());
+                }
+                drop(states);
+                stack.push((key.clone(), pkg.clone()));
+                pushed = true;
+            } else if let Some((root_key, _)) = stack.last().cloned() {
+                let state = COMPOUND_STATES.lock().unwrap()
+                    .get(&root_key).cloned().unwrap_or_default();
+                let open = state.open.unwrap_or(false);
+                let chain: Vec<String> = n.handlers.iter()
+                    .filter(|h| h.event == "click" || h.event == "press")
+                    .map(|h| h.name.clone()).collect();
+                let mut press = |n: &mut Node, kind: &'static str,
+                                 value: Option<serde_json::Value>| {
+                    let id = compound_register(CompoundAction {
+                        root: root_key.clone(), kind, value, chain: chain.clone(),
+                    });
+                    n.handlers.retain(|h| h.event != "click" && h.event != "press");
+                    n.handlers.insert(0, crate::Handler {
+                        event: "press".into(), name: id,
+                    });
+                };
+                match member.as_str() {
+                    "Trigger" | "SubmenuTrigger" | "Toggle" => {
+                        n.attrs.insert("aria-expanded".into(), serde_json::json!(open));
+                        n.attrs.insert("data-state".into(),
+                            serde_json::json!(if open { "open" } else { "closed" }));
+                        press(n, "toggle", None);
+                    }
+                    "Close" | "Action" => press(n, "close", None),
+                    "Backdrop" => {
+                        if !open { n.children.clear(); }
+                        press(n, "close", None);
+                    }
+                    "Popup" | "Positioner" | "Overlay" | "Content"
+                    | "Viewport" if !matches!(pkg.as_str(),
+                        "toast" | "scroll-area") => {
+                        n.attrs.insert("data-state".into(),
+                            serde_json::json!(if open { "open" } else { "closed" }));
+                        if !open { n.children.clear(); }
+                    }
+                    "Portal" => {
+                        if open {
+                            portals.extend(n.children.drain(..));
+                        } else {
+                            n.children.clear();
+                        }
+                    }
+                    "Tab" => {
+                        let v = n.attrs.get("value").cloned();
+                        let selected = state.value.is_some() && state.value == v;
+                        n.attrs.insert("aria-selected".into(),
+                            serde_json::json!(selected));
+                        n.attrs.insert("data-state".into(),
+                            serde_json::json!(if selected { "active" } else { "inactive" }));
+                        press(n, "tab", v);
+                    }
+                    "Panel" => {
+                        let v = n.attrs.get("value").cloned();
+                        let show = if v.is_some() {
+                            state.value == v
+                        } else { open };
+                        if !show { n.children.clear(); }
+                    }
+                    "Item" | "CheckboxItem" | "RadioItem" => {
+                        if pkg == "cmdk" {
+                            let hay = n.attrs.get("value")
+                                .and_then(|v| v.as_str()).map(|s| s.to_string())
+                                .unwrap_or_else(|| text_of(n));
+                            if !state.filter.is_empty()
+                                && !hay.to_lowercase()
+                                    .contains(&state.filter.to_lowercase()) {
+                                n.children.clear();
+                                n.attrs.insert("data-hidden".into(),
+                                    serde_json::json!(true));
+                            }
+                        }
+                        let v = n.attrs.get("value").cloned();
+                        if state.value.is_some() && state.value == v {
+                            n.attrs.insert("data-selected".into(),
+                                serde_json::json!(true));
+                        }
+                        if member == "CheckboxItem" {
+                            press(n, "check", None);
+                        } else {
+                            press(n, "select", v);
+                        }
+                    }
+                    "Input" if pkg == "cmdk" => {
+                        n.attrs.insert("data-filter".into(),
+                            serde_json::json!(state.filter));
+                    }
+                    "Empty" if pkg == "cmdk" => {
+                        // Visibility decided by sibling Item filtering;
+                        // shown only when a filter is active (the
+                        // no-match case is the common Empty use).
+                        if state.filter.is_empty() { n.children.clear(); }
+                    }
+                    _ if member.ends_with("Item") => {
+                        let v = n.attrs.get("value").cloned();
+                        press(n, "select", v);
+                    }
+                    _ => {}
+                }
+            }
+            // Checked roots (checkbox/switch/radio): press toggles.
+            if is_root(pkg, member)
+                && ["checkbox", "switch", "radio"].iter()
+                    .any(|p| pkg.ends_with(p)) {
+                let chain: Vec<String> = n.handlers.iter()
+                    .filter(|h| h.event == "click" || h.event == "press")
+                    .map(|h| h.name.clone()).collect();
+                let id = compound_register(CompoundAction {
+                    root: key, kind: "check", value: None, chain,
+                });
+                n.handlers.retain(|h| h.event != "click" && h.event != "press");
+                n.handlers.insert(0, crate::Handler {
+                    event: "press".into(), name: id,
+                });
+            }
+        }
+        for (i, c) in n.children.iter_mut().enumerate() {
+            path.push(i);
+            walk(c, path, stack, portals);
+            path.pop();
+        }
+        if pushed { stack.pop(); }
+    }
+    let mut portals = Vec::new();
+    walk(root, &mut Vec::new(), &mut Vec::new(), &mut portals);
+    root.children.extend(portals);
+}
+
+#[cfg(test)]
+mod compound_tests {
+    use super::*;
+    use crate::{Handler, Kind};
+    fn node(pkg: &str, member: &str, kind: Kind) -> Node {
+        let mut n = Node::new(kind);
+        n.attrs.insert("package".into(), serde_json::json!(pkg));
+        n.attrs.insert("member".into(), serde_json::json!(member));
+        n
+    }
+    #[test]
+    fn dialog_toggle_gates_popup_and_chains_openchange() {
+        let mut root = node("@base-ui/react/dialog", "Root", Kind::Fragment);
+        root.handlers.push(Handler { event: "openchange".into(),
+            name: "on_open".into() });
+        let trigger = node("@base-ui/react/dialog", "Trigger", Kind::Button);
+        let mut popup = node("@base-ui/react/dialog", "Popup", Kind::Overlay);
+        popup.children.push(Node::text("hi"));
+        root.children = vec![trigger, popup];
+        let mut tree = root.clone();
+        compound_tree(&mut tree);
+        assert!(tree.children[1].children.is_empty(), "closed popup gated");
+        let press = tree.children[0].handlers[0].name.clone();
+        let chained = compound_apply(&press);
+        assert_eq!(chained, vec![("on_open".to_string(), serde_json::json!(true))]);
+        let mut tree2 = root;
+        compound_tree(&mut tree2);
+        assert_eq!(tree2.children[1].children.len(), 1, "open popup shows");
+    }
+    #[test]
+    fn select_item_sets_value_and_closes() {
+        let mut root = node("@base-ui/react/select", "Root", Kind::Fragment);
+        root.attrs.insert("defaultOpen".into(), serde_json::json!(true));
+        root.handlers.push(Handler { event: "valuechange".into(),
+            name: "on_val".into() });
+        let mut item = node("@base-ui/react/select", "Item", Kind::Button);
+        item.attrs.insert("value".into(), serde_json::json!("b"));
+        root.children = vec![item];
+        compound_tree(&mut root);
+        let press = root.children[0].handlers[0].name.clone();
+        let chained = compound_apply(&press);
+        assert!(chained.contains(&("on_val".to_string(), serde_json::json!("b"))));
     }
 }

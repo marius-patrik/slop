@@ -9,6 +9,7 @@
 import type {
   Arg, ClassMember, Expr, Loss, Module, Param, Pattern, Stmt,
 } from "../ir";
+import { staticImportSpecifier } from "../host";
 
 export type ExportKind = "fn" | "value" | "mutex" | "class";
 export type ModuleExports = Map<string, { kind: ExportKind; local: string }>;
@@ -84,11 +85,24 @@ export function identLocal(name: string): string {
   return name === "_" ? "_" : sanitizeIdent("v_" + name);
 }
 
+/** Rust string literal for a JS string, built per char: regex
+ *  rewriting JSON text corrupts literal backslash sequences in the
+ *  source (a RegExp pattern "\b" became a backspace char). */
 export function rustStr(s: string): string {
-  return JSON.stringify(s)
-    .replace(/\\u([0-9a-fA-F]{4})/g, "\\u{$1}")
-    .replace(/\\b/g, "\\u{8}")
-    .replace(/\\f/g, "\\u{c}");
+  let out = '"';
+  for (const ch of s) {
+    const code = ch.codePointAt(0)!;
+    if (ch === '"') out += '\\"';
+    else if (ch === "\\") out += "\\\\";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (code >= 0xd800 && code <= 0xdfff) out += "\\u{fffd}";
+    else if (code < 0x20 || code === 0x7f)
+      out += `\\u{${code.toString(16)}}`;
+    else out += ch;
+  }
+  return out + '"';
 }
 
 const GLOBALS = new Set(["Math", "JSON", "Object", "Array", "String", "Number",
@@ -148,6 +162,12 @@ const GLOBALS = new Set(["Math", "JSON", "Object", "Array", "String", "Number",
   "showSaveFilePicker", "showDirectoryPicker", "launchQueue",
   "documentPictureInPicture", "ReportingObserver", "LayoutShift",
   "LargestContentfulPaint", "PerformanceEntry", "PerformanceMeasure",
+  "createImageBitmap", "escape", "unescape", "NodeFilter", "DOMMatrix",
+  "DOMMatrixReadOnly", "DOMRect", "DOMRectReadOnly", "DOMPoint",
+  "DOMPointReadOnly", "PublicKeyCredential", "GPUBufferUsage",
+  "GPUTextureUsage", "GPUMapMode", "GPUShaderStage", "HTMLMediaElement",
+  "MediaMetadata", "MediaSource", "Highlight", "reportError",
+  "importScripts",
   "PerformanceNavigationTiming", "PerformanceResourceTiming"]);
 
 export type Scope = {
@@ -182,6 +202,13 @@ export type Scope = {
   /** fnDecls already assigned at stmt-list top (referenced before
    *  their declaration line): declaration statement is a no-op */
   earlyFnAssigned?: Set<string>;
+  /** Names pre-bound as cells by an enclosing switch CaseBlock
+   *  (shared lexical scope across cases): a declaration directly in
+   *  a case body assigns the cell instead of shadowing it, so a
+   *  later case entered by fallthrough/entry sees the binding.
+   *  Cleared on entering any nested lexical scope (block, loop,
+   *  try, function), where a same-named declaration shadows. */
+  predeclared?: Set<string>;
   /** exported name -> host re-export (export { X as Y } from 'pkg'
    *  where pkg is not an emitted module): item is the host value */
   hostReexports?: Map<string, { source: string; local: string }>;
@@ -200,6 +227,8 @@ export function childScope(scope: Scope): Scope {
     hoistedVars: scope.hoistedVars ? new Set(scope.hoistedVars) : undefined,
     earlyFnAssigned: scope.earlyFnAssigned
       ? new Set(scope.earlyFnAssigned) : undefined,
+    predeclared: scope.predeclared
+      ? new Set(scope.predeclared) : undefined,
     hostReexports: scope.hostReexports };
 }
 
@@ -270,6 +299,9 @@ export function analyzeCells(fn: Extract<Expr, { k: "fn" }>): Set<string> {
     }
     if (n.k === "name" && typeof n.name === "string" && depth > 0)
       captured.add(n.name);
+    if (n.k === "jsx" && typeof n.tag === "string"
+        && /^[A-Z]/.test(n.tag) && depth > 0)
+      captured.add(n.tag);
     if (n.k === "var") {
       for (const d of n.decls as { pattern: Pattern; init?: Expr }[]) {
         const names = new Set<string>();
@@ -420,6 +452,10 @@ function collectNames(node: unknown, out: Set<string>) {
   if (!node || typeof node !== "object") return;
   const n = node as Record<string, unknown>;
   if (n.k === "name" && typeof n.name === "string") out.add(n.name);
+  // A capitalized JSX tag is a component value reference, so a
+  // closure/factory returning <StaticIcon/> captures StaticIcon.
+  if (n.k === "jsx" && typeof n.tag === "string" && /^[A-Z]/.test(n.tag))
+    out.add(n.tag);
   for (const v of Object.values(n)) {
     if (Array.isArray(v)) v.forEach((x) => collectNames(x, out));
     else if (v && typeof v === "object") collectNames(v, out);
@@ -503,8 +539,10 @@ export function emitName(env: EmitEnv, scope: Scope, name: string): string {
 export function emitModuleValue(name: string, kind: ExportKind): string {
   const id = sanitizeIdent(name);
   switch (kind) {
-    case "fn": case "class":
+    case "fn":
       return `Value::func(|__a: &[Value]| ${id}(__a))`;
+    case "class":
+      return `(*__class_${id}).clone()`;
     case "mutex":
       return `rt::__rt_mutex_get(&${id})`;
     case "value":
@@ -519,8 +557,10 @@ export function emitImportValue(env: EmitEnv, imp: ImportRef): string {
       // Real host value: constants, namespace object, or callable
       // (canonical registry in src/convert/host.ts).
       return `rt::host_value(${rustStr(imp.source)}, ${rustStr(imp.imported)})`;
-    case "fn": case "class":
+    case "fn":
       return `Value::func(|__a: &[Value]| ${imp.path}::${member}(__a))`;
+    case "class":
+      return `(*${imp.path}::__class_${member}).clone()`;
     case "mutex":
       return `rt::__rt_mutex_get(&${imp.path}::${member})`;
     case "value":
@@ -572,16 +612,38 @@ export function emitArgs(env: EmitEnv, scope: Scope, args: Arg[]): string {
   return `&{ let mut __args: Vec<Value> = Vec::new(); ${parts} __args }`;
 }
 
-/** Constructs JS RegExp has that the Rust regex crate cannot express. */
+/** Constructs neither regex engine in value.rs can express. The crate
+ *  handles ordinary patterns; the backtracking fallback handles
+ *  lookahead/lookbehind/backreferences/atomic groups/possessive
+ *  quantifiers. Remaining: the v (unicodeSets) flag (class set
+ *  operations), and \p{...} properties outside the fallback's set
+ *  combined with a fallback-only construct (the crate alone would
+ *  have accepted the property). */
+const FALLBACK_PROPS = new Set(["L", "Letter", "Lu", "Ll", "Lt", "Lm", "Lo",
+  "N", "Number", "Nd", "Nl", "No", "Alphabetic", "Alpha", "White_Space",
+  "Whitespace", "ASCII", "Any", "Assigned", "Uppercase", "Lowercase",
+  "Control", "Cc", "P", "Punctuation", "Z", "Separator", "S", "Symbol",
+  "M", "Mark", "C", "Other"]);
 export function regexUntranslatable(pattern: string, flags: string): string | null {
   if (flags.includes("v")) return "the v (unicodeSets) flag";
   let inClass = false;
+  let fallbackOnly = false;
+  let unsupportedProp: string | null = null;
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i]!;
     if (c === "\\") {
       const n = pattern[i + 1];
-      if (!inClass && n && /[1-9]/.test(n)) return "a backreference";
-      if (!inClass && n === "k") return "a named backreference";
+      if (!inClass && n && /[1-9]/.test(n)) fallbackOnly = true;
+      if (!inClass && n === "k" && pattern[i + 2] === "<") fallbackOnly = true;
+      if ((n === "p" || n === "P") && pattern[i + 2] === "{") {
+        const close = pattern.indexOf("}", i + 3);
+        if (close > i) {
+          const prop = pattern.slice(i + 3, close);
+          if (!FALLBACK_PROPS.has(prop)) unsupportedProp = prop;
+          i = close;
+          continue;
+        }
+      }
       i++;
       continue;
     }
@@ -589,15 +651,16 @@ export function regexUntranslatable(pattern: string, flags: string): string | nu
     if (c === "]") inClass = false;
     if (!inClass && c === "(" && pattern[i + 1] === "?") {
       const rest = pattern.slice(i + 2, i + 4);
-      if (rest.startsWith("=") || rest.startsWith("!")) return "lookahead";
-      if (rest.startsWith("<=") || rest.startsWith("<!")) return "lookbehind";
-      if (rest.startsWith(">")) return "an atomic group";
+      if (rest.startsWith("=") || rest.startsWith("!")
+          || rest.startsWith("<=") || rest.startsWith("<!")
+          || rest.startsWith(">")) fallbackOnly = true;
     }
     if (!inClass && (c === "*" || c === "+" || c === "?") &&
-        pattern[i + 1] === "+") return "a possessive quantifier";
-    if (!inClass && c === "}" && pattern[i + 1] === "+")
-      return "a possessive quantifier";
+        pattern[i + 1] === "+") fallbackOnly = true;
+    if (!inClass && c === "}" && pattern[i + 1] === "+") fallbackOnly = true;
   }
+  if (fallbackOnly && unsupportedProp)
+    return `\\p{${unsupportedProp}} combined with lookaround/backreference`;
   return null;
 }
 
@@ -620,7 +683,7 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       const untranslatable = regexUntranslatable(e.pattern, e.flags);
       if (untranslatable)
         loss(env, "T1", "aot/regex",
-          `RegExp /${e.pattern}/${e.flags} uses ${untranslatable}, which the Rust regex crate cannot express; emitted object throws on test/exec`);
+          `RegExp /${e.pattern}/${e.flags} uses ${untranslatable}, which neither regex engine in value.rs can express; emitted object throws on test/exec`);
       return `rt::regex_new(${rustStr(e.pattern)}, ${rustStr(e.flags)})`;
     }
     case "name": return emitName(env, scope, e.name);
@@ -639,11 +702,17 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
             `namespace member '${e.name}' of '${imp.source}' is not a known export; emitted as undefined`);
           return "Value::Undefined";
         }
-        if (imp?.kind === "host"
-          && (imp.imported === "default" || imp.imported === "*")) {
-          // path.join, React.useState, z.string: member of a host
-          // namespace/default import resolves through the registry.
-          return `rt::host_value(${rustStr(imp.source)}, ${rustStr(e.name)})`;
+        if (imp?.kind === "host") {
+          // path.join, React.useState, z.string, Menu.Root,
+          // motion.div: member of a host import resolves through
+          // the registry under its full dotted name. Reading the
+          // member off the imported value instead gave Undefined
+          // for compound components (the value is a callable, and
+          // callables carry no members), so <Menu.Root> in a plain
+          // function rendered nothing.
+          const symbol = imp.imported === "default" || imp.imported === "*"
+            ? e.name : `${imp.imported}.${e.name}`;
+          return `rt::host_value(${rustStr(imp.source)}, ${rustStr(symbol)})`;
         }
       }
       return `(${emitExpr(env, scope, e.object)}).get(${rustStr(e.name)})`;
@@ -747,15 +816,21 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       return out;
     }
     case "tagged": {
-      loss(env, "T1", "aot/tagged-template",
-        "tagged template emitted as tag(strings, ...values); raw strings not distinguished");
+      // Real tag call: tag(strings, ...values) where strings is a
+      // TemplateStringsArray (cooked + raw via rt::tagged_strings).
+      // Member tags keep their receiver, direct fn tags call directly.
       const strings = e.parts.filter((p) => typeof p === "string") as string[];
+      const raw = e.raw?.length === strings.length ? e.raw : strings;
       const values = e.parts.filter((p) => typeof p !== "string") as Expr[];
-      const args: Arg[] = [
-        { expr: { k: "array", items: strings.map((s) => ({ expr: { k: "lit", value: s } as Expr })) } },
-        ...values.map((v) => ({ expr: v })),
-      ];
-      return `rt::call_value(&(${emitExpr(env, scope, e.tag)}), ${emitArgs(env, scope, args)})`;
+      const stringsCode = `rt::tagged_strings(&[${strings.map(rustStr).join(", ")}], ` +
+        `&[${raw.map(rustStr).join(", ")}])`;
+      const argsCode = `&[${[stringsCode,
+        ...values.map((v) => emitExpr(env, scope, v))].join(", ")}]`;
+      const direct = directCall(env, scope, e.tag);
+      if (direct) return `${direct}(${argsCode})`;
+      if (e.tag.k === "member")
+        return `rt::call_method(&(${emitExpr(env, scope, e.tag.object)}), ${rustStr(e.tag.name)}, ${argsCode})`;
+      return `rt::call_value(&(${emitExpr(env, scope, e.tag)}), ${argsCode})`;
     }
     case "array": {
       if (!e.items.some((i) => i?.spread)) {
@@ -768,20 +843,24 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
       return `{ let mut __items: Vec<Value> = Vec::new(); ${parts} Value::array(__items) }`;
     }
     case "object": {
+      // Method/accessor values bind `this` to the object itself:
+      // construct first, then set each prop with thisName = __obj.
+      const objScope: Scope = { ...scope, thisName: "__obj" };
       const parts: string[] = [];
       for (const p of e.props) {
         if ("spread" in p) {
-          parts.push(`{ let __src = ${emitExpr(env, scope, p.spread)}; for __k in __src.keys() { __pairs.push((__k.clone(), __src.get(&__k))); } }`);
+          parts.push(`{ let __src = ${emitExpr(env, scope, p.spread)}; for __k in __src.keys() { __obj.set(&__k, __src.get(&__k)); } }`);
         } else if (p.computed) {
-          parts.push(`__pairs.push(((${emitExpr(env, scope, p.computed)}).to_string_js(), ${emitExpr(env, scope, p.value)}));`);
+          const k = p.kind === "init" ? "" : `__${p.kind}_`;
+          parts.push(k
+            ? `__obj.set(&format!("{}{}", ${rustStr(k)}, (${emitExpr(env, scope, p.computed)}).to_string_js()), ${emitExpr(env, objScope, p.value)});`
+            : `__obj.set(&(${emitExpr(env, scope, p.computed)}).to_string_js(), ${emitExpr(env, objScope, p.value)});`);
         } else {
-          if (p.kind !== "init")
-            loss(env, "T1", "aot/accessor",
-              `object ${p.kind}ter '${p.key}' stored as function value; not invoked on access`);
-          parts.push(`__pairs.push((${rustStr(p.key)}.to_string(), ${emitExpr(env, scope, p.value)}));`);
+          const k = p.kind === "init" ? p.key : `__${p.kind}_${p.key}`;
+          parts.push(`__obj.set(${rustStr(k)}, ${emitExpr(env, objScope, p.value)});`);
         }
       }
-      return `{ let mut __pairs: Vec<(String, Value)> = Vec::new(); ${parts.join(" ")} Value::object(__pairs) }`;
+      return `{ let __obj = Value::object(vec![]); ${parts.join(" ")} __obj }`;
     }
     case "fn": return emitFnExpr(env, scope, e);
     case "class": return emitClassExpr(env, scope, e);
@@ -797,14 +876,20 @@ export function emitExpr(env: EmitEnv, scope: Scope, e: Expr): string {
     case "seq":
       return `{ ${e.exprs.map((x) => `let _ = ${emitExpr(env, scope, x)};`).join(" ")} ${e.exprs.length ? emitExpr(env, scope, e.exprs[e.exprs.length - 1]!) : "Value::Undefined"} }`;
     case "import": {
-      // Literal specifier into the emission set: the module is
-      // already compiled in; import() resolves its namespace.
-      const spec = e.source.k === "lit" && typeof e.source.value === "string"
-        ? e.source.value : null;
+      // Statically-known specifier into the emission set (or a
+      // provided/partial host namespace): the module is already
+      // compiled in; import() resolves its namespace. The frontend
+      // loss already names partial/missing/non-literal sites once;
+      // this stage losses only what it alone knows: a literal target
+      // outside the emission set.
+      const spec = staticImportSpecifier(e.source);
       const ns = spec ? env.dynamicImport?.(spec) : null;
       if (ns) return ns;
-      loss(env, "T1", "aot/dynamic-import",
-        "dynamic import() emitted as pending promise; module loading is a host obligation");
+      loss(env, "T1", "aot/dynamic-import", spec !== null
+        ? `dynamic import('${spec}') target is not in the emission ` +
+          `set and has no host namespace; emitted as pending promise`
+        : "dynamic import() with a non-literal specifier emitted as " +
+          "pending promise; module loading is a host obligation");
       return "Value::pending()";
     }
     case "importMeta":
@@ -908,6 +993,7 @@ function emitAssign(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "assign" }
   return `{ let __v = ${combined}; ${emitAssignTarget(env, scope, e.target, "__v.clone()")} __v }`;
 }
 
+let bindTempSeq = 0;
 /** Bind a pattern to a value expression. decl=true introduces `let mut`. */
 export function bindPattern(env: EmitEnv, scope: Scope, pat: Pattern,
                             valueCode: string, decl: boolean): string {
@@ -933,28 +1019,41 @@ export function bindPattern(env: EmitEnv, scope: Scope, pat: Pattern,
     case "index":
       return `(${emitExpr(env, scope, pat.object)}).set_index(&(${emitExpr(env, scope, pat.index)}), ${valueCode});`;
     case "array": {
-      const lines = [`let __arr = (${valueCode}).iter_values();`];
+      const arr = `__arr${bindTempSeq++}`;
+      const lines = [`let ${arr} = (${valueCode}).iter_values();`];
       pat.items.forEach((item, i) => {
-        if (item) lines.push(bindPattern(env, scope, item,
-          `__arr.get(${i}).cloned().unwrap_or(Value::Undefined)`, decl));
+        if (!item) return;
+        // Array rest arrives as a rest item, not pat.rest.
+        if (item.k === "rest") lines.push(bindPattern(env, scope, item.pattern,
+          `Value::array(${arr}.iter().skip(${i}).cloned().collect())`, decl));
+        else lines.push(bindPattern(env, scope, item,
+          `${arr}.get(${i}).cloned().unwrap_or(Value::Undefined)`, decl));
       });
       if (pat.rest) lines.push(bindPattern(env, scope, { k: "name", name: pat.rest },
-        `Value::array(__arr.iter().skip(${pat.items.length}).cloned().collect())`, decl));
+        `Value::array(${arr}.iter().skip(${pat.items.length}).cloned().collect())`, decl));
       return lines.join("\n");
     }
     case "object": {
-      const lines = [`let __obj = ${valueCode};`];
+      const obj = `__obj${bindTempSeq++}`;
+      const lines = [`let ${obj} = ${valueCode};`];
+      // Rest excludes every taken key, computed ones included; a
+      // computed key is evaluated once into a temp and reused.
       const taken: string[] = [];
       for (const p of pat.props) {
-        const key = p.computed
-          ? `(${emitExpr(env, scope, p.computed)}).to_string_js()` : rustStr(p.key);
-        if (!p.computed) taken.push(p.key);
-        lines.push(bindPattern(env, scope, p.value,
-          p.computed ? `__obj.get(&${key})` : `__obj.get(${key})`, decl));
+        if (p.computed) {
+          const key = `__key${bindTempSeq++}`;
+          lines.push(`let ${key} = (${emitExpr(env, scope, p.computed)}).to_string_js();`);
+          taken.push(`${key}.clone()`);
+          lines.push(bindPattern(env, scope, p.value, `${obj}.get(&${key})`, decl));
+        } else {
+          taken.push(`${rustStr(p.key)}.to_string()`);
+          lines.push(bindPattern(env, scope, p.value,
+            `${obj}.get(${rustStr(p.key)})`, decl));
+        }
       }
       if (pat.rest) {
         lines.push(bindPattern(env, scope, { k: "name", name: pat.rest },
-          `Value::object(__obj.keys().into_iter().filter(|k| ![${taken.map(rustStr).join(", ")}].contains(&k.as_str())).map(|k| { let v = __obj.get(&k); (k, v) }).collect())`, decl));
+          `Value::object(${obj}.keys().into_iter().filter(|__k| !vec![${taken.join(", ")}].contains(__k)).map(|__k| { let __v = ${obj}.get(&__k); (__k, __v) }).collect())`, decl));
       }
       return lines.join("\n");
     }
@@ -982,7 +1081,7 @@ export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "f
   inner.tryFlow = undefined; inner.breakDepth = 0; inner.continueDepth = 0;
   inner.labels = new Set(); inner.continueLabel = undefined;
   inner.pendingLabel = undefined; inner.breakLabel = undefined;
-  inner.loopLabel = undefined;
+  inner.loopLabel = undefined; inner.predeclared = undefined;
   inner.cells = new Set([...(scope.cells ?? []), ...analyzeCells(fn)]);
   const prologue = paramPrologue(env, inner, fn.params);
   // Hoist `var` bindings to function top (undefined until assigned),
@@ -1027,7 +1126,9 @@ export function emitFnBody(env: EmitEnv, scope: Scope, fn: Extract<Expr, { k: "f
       "rt::arg(&__args_vec,");
     const clones = [...scope.locals].map((n) =>
       `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
-      (scope.thisName ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
+      (scope.thisName && (containsKind(fn.body, new Set(["this"]))
+        || containsKind(fn.exprBody, new Set(["this"])))
+        ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
     return `{ ${clones} rt::spawn_async({ let __args_vec: Vec<Value> = __args.to_vec(); ` +
       `move || -> Value { ${asyncPrologue}\n${body}\nValue::Undefined } }) }`;
   }
@@ -1040,7 +1141,25 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
   const names = new Set<string>();
   collectNames(e.body, names);
   if (e.exprBody) collectNames(e.exprBody, names);
-  const captures = [...names].filter((n) => scope.locals.has(n));
+  // Parameter defaults reference outer locals too: scan params, then
+  // drop names the params themselves bind (shadowing).
+  const paramNames = new Set<string>();
+  collectNames(e.params, paramNames);
+  const bound = new Set<string>();
+  const walkPat = (pat: Pattern): void => {
+    if (pat.k === "name") bound.add(pat.name);
+    else if (pat.k === "array") { pat.items.forEach((i) => i && walkPat(i));
+      if (pat.rest) bound.add(pat.rest); }
+    else if (pat.k === "object") { pat.props.forEach((x) => walkPat(x.value));
+      if (pat.rest) bound.add(pat.rest); }
+    else if (pat.k === "default" || pat.k === "rest") walkPat(pat.pattern);
+  };
+  for (const p of e.params) walkPat(p.pattern);
+  for (const n of paramNames) if (!bound.has(n)) names.add(n);
+  const captures = [...names].filter((n) => scope.locals.has(n) && !bound.has(n));
+  // Named function expression referencing itself: self cell.
+  const selfRef = !!e.name && names.has(e.name)
+    && !scope.locals.has(e.name) && !bound.has(e.name);
   const assignedInside = assignedNames(e.body);
   if (e.exprBody) assignedNames(e.exprBody, assignedInside);
   const mutated = captures.filter((n) => assignedInside.has(n) &&
@@ -1053,30 +1172,55 @@ export function emitFnExpr(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "fn
     (scope.thisName && (containsKind(e.body, new Set(["this"])) || containsKind(e.exprBody, new Set(["this"])))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
   const innerScope: Scope = { locals: new Set(captures), thisName: scope.thisName,
-    cells: new Set(captures.filter((n) => scope.cells?.has(n))) };
+    cells: new Set(captures.filter((n) => scope.cells?.has(n))),
+    fnItems: scope.fnItems ? new Set(scope.fnItems) : undefined };
+  if (selfRef) {
+    innerScope.locals.add(e.name!);
+    (innerScope.cells ??= new Set()).add(e.name!);
+  }
   const body = emitFnBody(env, innerScope, e);
   // Fn (lock-free, reentrant/recursive) unless the closure assigns to a
   // captured local that is not a shared cell.
   const ctor = mutated.length ? "Value::func_mut" : "Value::func";
+  if (selfRef)
+    return `{ ${captureCode} let mut ${identLocal(e.name!)} = Value::cell(Value::Undefined); ` +
+      `let __self_cell = ${identLocal(e.name!)}.clone(); ` +
+      `let __self_fn = ${ctor}(move |__args: &[Value]| -> Value { ${body} }); ` +
+      `__self_cell.set("__cell", __self_fn.clone()); __self_fn }`;
   return `{ ${captureCode} ${ctor}(move |__args: &[Value]| -> Value { ${body} }) }`;
 }
 
 export function emitClassExpr(env: EmitEnv, scope: Scope,
                               e: Extract<Expr, { k: "class" }>): string {
-  const ctor = e.members.find((m) => m.kind === "method" && m.name === "constructor");
+  const ctor = e.members.find((m) => m.kind === "method" && m.name === "constructor" && !m.static);
   const fields = e.members.filter((m) => m.kind === "field" && !m.static);
   const methods = e.members.filter((m) =>
     (m.kind === "method" || m.kind === "get" || m.kind === "set") &&
     m.name !== "constructor" && !m.static);
-  const statics = e.members.filter((m) => m.static);
-  if (statics.length)
-    loss(env, "T1", "aot/class-statics",
-      `class ${e.name ?? "(anonymous)"} static members (${statics.map((s) => s.name).join(", ")}) not emitted on the constructor value`);
-  if (e.decorators.length)
-    loss(env, "T1", "aot/decorators", "class decorators not emitted");
+  const statics = e.members.filter((m) => m.static || m.kind === "staticBlock");
   const inner: Scope = { locals: new Set(scope.locals), thisName: "__this",
     cells: scope.cells ? new Set(scope.cells) : undefined,
     hoistFnCells: scope.hoistFnCells ? new Set(scope.hoistFnCells) : undefined };
+  // Member key as a Rust String expression; computed keys evaluate in
+  // the defining scope, accessors store under __get_/__set_ (runtime
+  // get/set invoke them), private names under #name.
+  const keyOf = (m: typeof e.members[number], sc: Scope): string => {
+    const base = m.computed
+      ? `(${emitExpr(env, sc, m.computed)}).to_string_js()`
+      : rustStr((m.private ? "#" : "") + m.name);
+    if (m.kind === "get" || m.kind === "set")
+      return m.computed ? `format!("__${m.kind}_{{}}", ${base})`
+        : rustStr(`__${m.kind}_` + (m.private ? "#" : "") + m.name);
+    return m.computed ? base : rustStr((m.private ? "#" : "") + m.name);
+  };
+  const methodValue = (m: typeof e.members[number], thisVar: string): string | null => {
+    if (m.value?.k !== "fn") return null;
+    const methodScope: Scope = { locals: new Set(scope.locals), thisName: "__this",
+      cells: scope.cells ? new Set(scope.cells) : undefined };
+    const caps = [...scope.locals].map((n) =>
+      `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ");
+    return `{ ${caps} let __this = ${thisVar}.clone(); Value::func(move |__args: &[Value]| -> Value { ${emitFnBody(env, methodScope, m.value)} }) }`;
+  };
   const lines: string[] = [];
   if (e.super) {
     lines.push(`let __this = { let __base = rt::construct(&(${emitExpr(env, scope, e.super)}), __args); match __base { Value::Object(_) => __base, _ => Value::object(vec![]) } };`);
@@ -1084,36 +1228,63 @@ export function emitClassExpr(env: EmitEnv, scope: Scope,
     lines.push("let __this = Value::object(vec![]);");
   }
   if (e.name) lines.push(`__this.set("__class", Value::str(${rustStr(e.name)}));`);
-  for (const f of fields) {
-    const key = f.private ? "#" + f.name : f.name;
-    lines.push(`__this.set(${rustStr(key)}, ${f.value ? emitExpr(env, inner, f.value) : "Value::Undefined"});`);
-  }
+  for (const f of fields)
+    lines.push(`__this.set(&${keyOf(f, inner)}, ${f.value ? emitExpr(env, inner, f.value) : "Value::Undefined"});`);
   for (const m of methods) {
-    if (m.kind !== "method")
-      loss(env, "T1", "aot/accessor",
-        `class ${m.kind}ter '${m.name}' stored as function value; not invoked on access`);
-    if (m.value?.k === "fn") {
-      const methodScope: Scope = { locals: new Set(), thisName: "__this" };
-      lines.push(`{ let __this2 = __this.clone(); __this.set(${rustStr(m.private ? "#" + m.name : m.name)}, { let __this = __this2; Value::func(move |__args: &[Value]| -> Value { ${emitFnBody(env, methodScope, m.value)} }) }); }`);
-    }
+    const v = methodValue(m, "__this");
+    if (v) lines.push(`__this.set(&${keyOf(m, inner)}, ${v});`);
   }
-  if (ctor?.value?.k === "fn") {
+  if (ctor?.value?.k === "fn")
     lines.push(emitFnBody(env, inner, ctor.value).replace(/\nValue::Undefined$/, ""));
-  }
   lines.push("__this");
   const names = new Set<string>();
   collectNames(e.members, names);
   const captures = [...names].filter((n) => scope.locals.has(n));
   const captureCode = captures.map((n) =>
     `let mut ${identLocal(n)} = ${identLocal(n)}.clone();`).join(" ") +
-    (scope.thisName && (containsKind(e.body, new Set(["this"])) || containsKind(e.exprBody, new Set(["this"])))
+    (scope.thisName && containsKind(e.members, new Set(["this"]))
       ? ` let ${scope.thisName} = ${scope.thisName}.clone();` : "");
-  return `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
+  const ctorFn = `{ ${captureCode} Value::func(move |__args: &[Value]| -> Value { ${lines.join("\n")} }) }`;
+  if (!statics.length && !e.decorators.length) return ctorFn;
+  // Statics live on a callable class object: __call is the constructor,
+  // static fields/methods/accessors and static blocks run once here
+  // with this = the class object. Decorators apply in order, each
+  // receiving (and optionally replacing) the class value.
+  const clsScope: Scope = { locals: new Set(scope.locals), thisName: "__cls",
+    cells: scope.cells ? new Set(scope.cells) : undefined };
+  const clsLines: string[] = [
+    `let __cls = Value::object(vec![("__call".to_string(), ${ctorFn})]);`,
+  ];
+  if (e.name) clsLines.push(`__cls.set("name", Value::str(${rustStr(e.name)}));`);
+  for (const m of statics) {
+    if (m.kind === "staticBlock") {
+      clsLines.push(`{ let __this = __cls.clone(); ${emitStmts(env, { ...clsScope, thisName: "__this" }, m.body ?? [])} }`);
+    } else if (m.kind === "field") {
+      clsLines.push(`__cls.set(&${keyOf(m, clsScope)}, ${m.value ? emitExpr(env, clsScope, m.value) : "Value::Undefined"});`);
+    } else {
+      const v = methodValue(m, "__cls");
+      if (v) clsLines.push(`__cls.set(&${keyOf(m, clsScope)}, ${v});`);
+    }
+  }
+  for (const d of [...e.decorators].reverse())
+    clsLines.push(`let __cls = { let __r = (${emitExpr(env, scope, d)}).call(&[__cls.clone()]); if matches!(__r, Value::Undefined) { __cls } else { __r } };`);
+  clsLines.push("__cls");
+  return `{ ${captureCode} ${clsLines.join("\n")} }`;
 }
 
 export function emitJsx(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "jsx" }>): string {
+  // JSX semantics: a lowercase tag is a host element name, anything
+  // else is a component *value* — an identifier (import, local,
+  // registry/icon-map entry, prop) or member access. Emitting the
+  // name as a string made every component reached through a plain
+  // function (registry arrows, icon factories, render props) a dead
+  // box carrying the component's name instead of its rendered tree;
+  // jsx_to_node calls the value with props, as React does.
   const tag = typeof e.tag === "string"
-    ? `Value::str(${rustStr(e.tag)})` : emitExpr(env, scope, e.tag);
+    ? (/^[A-Z]/.test(e.tag)
+      ? emitName(env, scope, e.tag)
+      : `Value::str(${rustStr(e.tag)})`)
+    : emitExpr(env, scope, e.tag);
   const attrParts: string[] = [];
   for (const a of e.attrs) {
     if ("spread" in a) {
@@ -1292,6 +1463,21 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     case "expr": return `let _ = ${emitExpr(env, scope, s.expr)};`;
     case "var":
       return s.decls.map((d) => {
+        // Switch CaseBlock binding: pre-bound as a cell at switch
+        // entry (shared scope across cases), so the declaration
+        // assigns the cell; a bare `var x;` does not reset it, a
+        // bare `let x;` initializes it to undefined.
+        if (scope.predeclared?.size) {
+          const names = [...patternNames(d.pattern)]
+            .filter((n) => n !== "_");
+          if (names.length &&
+              names.every((n) => scope.predeclared!.has(n))) {
+            if (!d.init && s.kind === "var") return "";
+            return bindPattern(env, scope, d.pattern,
+              d.init ? emitExpr(env, scope, d.init)
+                : "Value::Undefined", false);
+          }
+        }
         // Self-recursive binding: const walk = () => walk(). The cell
         // must exist before the initializer closure captures it.
         if (d.pattern.k === "name" && d.init &&
@@ -1333,6 +1519,13 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       }).join("\n");
     case "fnDecl": {
       if (scope.earlyFnAssigned?.has(s.name)) return "";
+      // Switch CaseBlock fnDecl is lexical (TDZ until its case
+      // executes, unlike a plain block): assign the pre-bound
+      // cell when the declaration statement runs.
+      if (scope.predeclared?.has(s.name))
+        return `${identLocal(s.name)}.set("__cell", ${s.fn.k === "fn"
+          ? emitFnExpr(env, scope, s.fn)
+          : emitExpr(env, scope, s.fn)});`;
       if (scope.hoistFnCells?.has(s.name) && s.fn.k === "fn") {
         const code = emitFnExpr(env, scope, s.fn);
         return `${identLocal(s.name)}.set("__cell", ${code});`;
@@ -1344,6 +1537,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
         // Hoisted Rust fn item: recursion works, captures do not.
         const names = new Set<string>();
         collectNames(s.fn.body, names);
+        collectNames(s.fn.params, names);
         const caps = [...names].filter((n) => scope.locals.has(n) && n !== s.name &&
           !scope.fnItems?.has(n));
         if (caps.length && !names.has(s.name)) {
@@ -1385,8 +1579,8 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       return `let mut ${identLocal(s.name)} = ${emitExpr(env, scope, s.fn)};`;
     }
     case "classDecl": {
-      const prebound = scope.hoistedVars?.has(s.name)
-        && scope.cells?.has(s.name);
+      const prebound = scope.predeclared?.has(s.name) ||
+        (scope.hoistedVars?.has(s.name) && scope.cells?.has(s.name));
       scope.locals.add(s.name);
       return prebound
         ? `${identLocal(s.name)}.set("__cell", ${emitExpr(env, scope, s.class)});`
@@ -1399,14 +1593,22 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       return `return ${v};`;
     }
     case "if": {
-      const then = emitStmts(env, childScope(scope), s.then);
-      const els = s.else ? emitStmts(env, childScope(scope), s.else) : "";
+      const thenScope = childScope(scope);
+      thenScope.predeclared = undefined;
+      const then = emitStmts(env, thenScope, s.then);
+      const elseScope = childScope(scope);
+      elseScope.predeclared = undefined;
+      const els = s.else ? emitStmts(env, elseScope, s.else) : "";
       return `if (${emitExpr(env, scope, s.cond)}).truthy() { ${then} }${els ? ` else { ${els} }` : ""}`;
     }
-    case "block":
-      return `{ ${emitStmts(env, childScope(scope), s.body)} }`;
+    case "block": {
+      const inner = childScope(scope);
+      inner.predeclared = undefined;
+      return `{ ${emitStmts(env, inner, s.body)} }`;
+    }
     case "for": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       let init = "";
       if (s.init) {
         init = "k" in s.init && ["var", "expr"].includes((s.init as Stmt).k)
@@ -1440,6 +1642,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     }
     case "forOf": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       inner.breakDepth = (scope.breakDepth ?? 0) + 1;
       inner.continueDepth = (scope.continueDepth ?? 0) + 1;
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
@@ -1451,6 +1654,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     }
     case "forIn": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       inner.breakDepth = (scope.breakDepth ?? 0) + 1;
       inner.continueDepth = (scope.continueDepth ?? 0) + 1;
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
@@ -1461,6 +1665,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     }
     case "while": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       inner.breakDepth = (scope.breakDepth ?? 0) + 1;
       inner.continueDepth = (scope.continueDepth ?? 0) + 1;
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
@@ -1470,6 +1675,7 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
     }
     case "doWhile": {
       const inner = childScope(scope);
+      inner.predeclared = undefined;
       inner.breakDepth = (scope.breakDepth ?? 0) + 1;
       inner.continueDepth = (scope.continueDepth ?? 0) + 1;
       inner.continueLabel = undefined; inner.pendingLabel = undefined;
@@ -1478,56 +1684,83 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       return `${lbl}loop { ${emitStmts(env, inner, s.body)} if !(${emitExpr(env, scope, s.cond)}).truthy() { break; } }`;
     }
     case "switch": {
-      // Group fallthrough-empty cases with the next non-empty body.
-      const groups: { tests: (Expr | undefined)[]; body: Stmt[] }[] = [];
-      let pending: (Expr | undefined)[] = [];
-      for (const c of s.cases) {
-        pending.push(c.test);
-        if (c.body.length && !(c.body.length === 1 && c.body[0]!.k === "break")) {
-          groups.push({ tests: pending, body: c.body.filter((b) => !(b.k === "break" && !b.label)) });
-          pending = [];
-        } else if (c.body.length) {
-          groups.push({ tests: pending, body: [] });
-          pending = [];
-        }
-      }
-      if (pending.length) groups.push({ tests: pending, body: [] });
-      if (containsKind(s.cases, new Set(["continue"])))
-        loss(env, "T1", "aot/switch-continue", "continue inside switch emitted as break of switch block");
+      // JS semantics, not an if-chain: evaluate the discriminant
+      // once (in the outer scope), instantiate the CaseBlock's
+      // shared lexical scope (every direct declaration in any case
+      // pre-bound as a cell), then
+      // evaluate case tests in source order until the first strict
+      // match -- a default in the middle does not stop test
+      // evaluation, it is only remembered as the entry point when
+      // nothing matches. Bodies then execute from the entry index
+      // in order, falling through until break/return/continue.
+      // Unlabeled break targets the switch loop; continue keeps
+      // the enclosing loop's label/continueLabel from the outer
+      // scope (the switch does not replace them).
+      const id = loopSeq++;
+      const discCode = emitExpr(env, scope, s.disc);
       const switchScope = childScope(scope);
       switchScope.breakDepth = (scope.breakDepth ?? 0) + 1;
-      switchScope.breakLabel = `__switch${loopSeq++}`;
-      const arms = groups.map((g) => {
-        const cond = g.tests.some((t) => t === undefined)
-          ? "true"
-          : g.tests.map((t) => `__disc.strict_eq(&(${emitExpr(env, scope, t!)}))`).join(" || ");
-        return `if ${cond} { ${emitStmts(env, childScope(switchScope), g.body)} }`;
-      });
-      // else-if chain in order; default (true) must be last resort: reorder
-      // so explicit cases test first, default arm becomes final else.
-      const explicit = groups.map((g, i) => ({ g, arm: arms[i]! }))
-        .filter(({ g }) => !g.tests.some((t) => t === undefined));
-      const dflt = groups.find((g) => g.tests.some((t) => t === undefined));
-      let chain = explicit.map(({ arm }) => arm).join(" else ");
-      if (dflt) {
-        const body = emitStmts(env, childScope(switchScope), dflt.body);
-        chain = chain ? `${chain} else { ${body} }` : `{ ${body} }`;
+      switchScope.breakLabel = `__switch${id}`;
+      switchScope.pendingLabel = undefined;
+      const declared = new Set<string>();
+      for (const c of s.cases) for (const stmt of c.body) {
+        if (stmt.k === "var") {
+          for (const d of stmt.decls)
+            for (const n of patternNames(d.pattern))
+              // A `var` already bound in the enclosing function
+              // (hoisted/param/capture) is that binding, not a
+              // CaseBlock lexical: do not shadow it with a cell,
+              // so its value persists after the switch.
+              if (n !== "_" && (stmt.kind !== "var" ||
+                  (!scope.locals.has(n) &&
+                   !scope.hoistedVars?.has(n))))
+                declared.add(n);
+        } else if (stmt.k === "fnDecl") {
+          declared.add(stmt.name);
+        } else if (stmt.k === "classDecl" || stmt.k === "enum") {
+          declared.add(stmt.name);
+        }
       }
-      return `{ let __disc = ${emitExpr(env, scope, s.disc)}; '${switchScope.breakLabel}: loop { ${chain} break; } }`;
+      switchScope.predeclared = declared;
+      switchScope.cells ??= new Set();
+      for (const n of declared) {
+        switchScope.cells.add(n);
+        switchScope.locals.add(n);
+      }
+      const prebind = [...declared].map((n) =>
+        `let mut ${identLocal(n)} = Value::cell(Value::Undefined);`)
+        .join("\n");
+      const defaultIdx = s.cases.findIndex((c) => !c.test);
+      const tests = s.cases.map((c, i) => c.test
+        ? `if __start${id} < 0 && __disc${id}.strict_eq(&(${emitExpr(env, switchScope, c.test)})) { __start${id} = ${i}; }`
+        : "").filter(Boolean).join("\n");
+      const bodies = s.cases.map((c, i) => {
+        const body = c.body.map((stmt) => emitStmt(env, switchScope, stmt))
+          .filter(Boolean).join("\n");
+        return body ? `if __start${id} <= ${i} { ${body} }` : "";
+      }).filter(Boolean).join("\n");
+      return `{ let __disc${id} = ${discCode}; ${prebind} ` +
+        `let mut __start${id}: i64 = -1; ${tests} ` +
+        `if __start${id} < 0 { __start${id} = ${defaultIdx >= 0 ? defaultIdx : s.cases.length}; } ` +
+        `'${switchScope.breakLabel}: loop { ${bodies} break; } }`;
     }
     case "try": {
       const id = ++trySeq;
       const label = `__try${id}`, flowVar = `__flow${id}`;
       const bodyScope = childScope(scope);
       bodyScope.tryFlow = { label, var: flowVar };
+      bodyScope.predeclared = undefined;
       bodyScope.breakDepth = 0; bodyScope.continueDepth = 0;
       bodyScope.labels = new Set(); bodyScope.continueLabel = undefined;
       bodyScope.pendingLabel = undefined;
       const body = emitStmts(env, bodyScope, s.body);
+      const finallyScope = childScope(scope);
+      finallyScope.predeclared = undefined;
       const finallyBody = s.finallyBody
-        ? emitStmts(env, childScope(scope), s.finallyBody) : "";
+        ? emitStmts(env, finallyScope, s.finallyBody) : "";
       const catchScope = childScope(scope);
       catchScope.tryFlow = { label, var: flowVar };
+      catchScope.predeclared = undefined;
       catchScope.breakDepth = 0; catchScope.continueDepth = 0;
       catchScope.labels = new Set(); catchScope.continueLabel = undefined;
       catchScope.pendingLabel = undefined;
@@ -1578,6 +1811,11 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
       return scope.breakLabel ? `break '${sanitizeMod(scope.breakLabel)};` : "break;";
     }
     case "continue": {
+      // Labelled continue to a C-style for still runs its step:
+      // break the labelled body block, do not continue the loop.
+      if (s.label && s.label === scope.loopLabel &&
+          scope.continueLabel && !scope.tryFlow)
+        return `break '${scope.continueLabel};`;
       if (s.label && scope.labels?.has(s.label))
         return `continue '${sanitizeMod(s.label)};`;
       if (scope.tryFlow && (s.label || (scope.continueDepth ?? 0) === 0)) {
@@ -1618,14 +1856,18 @@ export function emitStmt(env: EmitEnv, scope: Scope, s: Stmt): string {
         }
         return `(${rustStr(m.name)}.to_string(), ${v})`;
       });
-      return scope.hoistedVars?.has(s.name) && scope.cells?.has(s.name)
+      return scope.predeclared?.has(s.name) ||
+          (scope.hoistedVars?.has(s.name) && scope.cells?.has(s.name))
         ? `${identLocal(s.name)}.set("__cell", Value::object(vec![${pairs.join(", ")}]));`
         : `let mut ${identLocal(s.name)} = Value::object(vec![${pairs.join(", ")}]);`;
     }
-    case "namespace":
+    case "namespace": {
       loss(env, "T1", "aot/namespace",
         `namespace '${s.name}' body emitted inline; exported members not addressable as ${s.name}.x`);
-      return `{ ${emitStmts(env, childScope(scope), s.body)} }`;
+      const inner = childScope(scope);
+      inner.predeclared = undefined;
+      return `{ ${emitStmts(env, inner, s.body)} }`;
+    }
     case "export":
       return "";
     case "unsupported":

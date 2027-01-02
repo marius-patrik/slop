@@ -44,6 +44,19 @@ const EVENT_MAP: Record<string, string> = {
   onClick: "click", onChange: "change", onSubmit: "submit",
   onKeyDown: "key", onKeyUp: "key", onPress: "press",
 };
+// React's own hooks (host.ts REACT_HOOKS, tier "provided"): real
+// semantics in the runtime hook() dispatch. `React.useX(...)` lowers
+// to a bare hook name with the React qualifier dropped, so a builtin
+// in expression/bare position has no import binding under its own
+// name; resolving it to host("react.useX") is the same binding the
+// declaration path emits, not a host stub.
+const REACT_HOOKS = new Set([
+  "useState", "useEffect", "useLayoutEffect", "useRef", "useMemo",
+  "useCallback", "useId", "useSyncExternalStore", "useContext",
+  "useReducer", "useTransition", "useDeferredValue",
+  "useImperativeHandle", "useEffectEvent", "useInsertionEffect",
+  "useOptimistic", "useActionState", "useDebugValue",
+]);
 
 export function findComponentFn(mod: Module, name: string): Expr | null {
   const localFns = new Map<string, Expr>();
@@ -142,8 +155,12 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (s.k === "fnDecl" || s.k === "classDecl")
       moduleDecls.set(s.name, "fn");
     else if (s.k === "var") for (const d of s.decls)
-      if (d.pattern.k === "name")
-        moduleDecls.set(d.pattern.name, s.kind === "const" ? "value" : "mutex");
+      // Destructured module bindings are real module values too:
+      // `export const { useSession } = authClient`, `const { useX } =
+      // ns`. Name-pattern-only registration left same-file uses of
+      // destructured hooks unresolved (host stub + loss).
+      for (const name of patternNames(d.pattern))
+        moduleDecls.set(name, s.kind === "const" ? "value" : "mutex");
   }
   const imports = new Map<string, { source: string; resolved: string | null;
     kind: string; imported: string }>();
@@ -160,7 +177,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (stmt.k === "fnDecl") moduleFns.add(stmt.name);
     if (stmt.k === "var")
       for (const d of stmt.decls)
-        if (d.pattern.k === "name") moduleFns.add(d.pattern.name);
+        for (const name of patternNames(d.pattern)) moduleFns.add(name);
   }
   for (const s of fn.body) {
     if (s.k === "fnDecl") localFns.set(s.name, s.fn);
@@ -346,6 +363,14 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         return `Value::func(|args: &[Value]| crate::wf1_stubs::${modulePath(mod.id)}::` +
           `${snake(name)}(args))`;
       }
+      // React builtin hook with no import under its own name:
+      // `React.useSyncExternalStore(...)` in expression position
+      // (the dominant custom-hook-host shape), or a bare builtin the
+      // declaration path did not intercept. Provided host semantics,
+      // no loss. A local binding of the same name shadows it.
+      if (REACT_HOOKS.has(name) && !ctx.env.has(name) &&
+          !ctx.shadowed.has(name))
+        return `host(${rustStr("react." + name)})`;
       return null;
     }
     if (imp.resolved) {
@@ -405,7 +430,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         if (hook.name === "useReducer")
           c.loss("T1", "wf2/use-reducer",
             "useReducer dispatch sets state directly; reducer fn not applied");
-        const lines: string[] = [];
+        // Lazy init on first render: the initializer may capture
+        // render locals bound above this hook (SidebarProvider's
+        // narrowThreshold); evaluating it in new() bound them to
+        // globals and the sidebar never auto-collapsed.
+        const initExpr = hook.name === "useReducer"
+          ? hook.args[1]?.expr : arg0;
+        const initVal = !initExpr ? "Value::Undefined"
+          : hook.name === "useReducer" ? emitExpr(initExpr, c)
+          : `__rt_state_init(${emitExpr(initExpr, c)})`;
+        const lines: string[] = [
+          `if __rt_state_is_uninit(&self.state, ${slot}) { ` +
+          `__rt_state_set(&self.state, ${slot}, ${initVal}); }`];
         if (valName) lines.push(
           `let mut ${rustIdent(valName)} = self.state.lock().unwrap()[${slot}].clone();`);
         if (setName) lines.push(
@@ -414,11 +450,18 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       }
       case "useRef": {
         stateInits[slot] = { init: arg0, kind: "useRef" };
+        const lazyRef =
+          `if __rt_state_is_uninit(&self.state, ${slot}) { ` +
+          `__rt_state_set(&self.state, ${slot}, ` +
+          `Value::obj(vec![("current", ${arg0
+            ? emitExpr(arg0, c) : "Value::Undefined"})])); }\n`;
         if (pattern.k === "name") {
           stateNames.set(pattern.name, slot); c.env.add(pattern.name);
-          return `let mut ${rustIdent(pattern.name)} = self.state.lock().unwrap()[${slot}].clone();`;
+          return lazyRef +
+            `let mut ${rustIdent(pattern.name)} = self.state.lock().unwrap()[${slot}].clone();`;
         }
-        return emitPatternBind(pattern, `__rt_slot(&self.state, ${slot})`, c);
+        return lazyRef +
+          emitPatternBind(pattern, `__rt_slot(&self.state, ${slot})`, c);
       }
       case "useMemo": {
         stateInits[slot] = { kind: "none" };
@@ -450,7 +493,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       case "useTransition": case "useDeferredValue":
       case "useImperativeHandle": case "useOptimistic":
       case "useActionState": case "useDebugValue":
-      case "useInsertionEffect": {
+      case "useInsertionEffect": case "useEffectEvent":
+      case "useEffect": case "useLayoutEffect": {
         stateInits[slot] = { kind: "none" };
         const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
         return emitPatternBind(pattern,
@@ -458,17 +502,28 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       }
       default: {
         // Custom hook: ordinary call through wf1/host resolution.
+        // Resolution order mirrors ordinary calls: import (wf1
+        // re-export chains followed by the resolver, host registry
+        // for packages), module-level binding (incl. destructured),
+        // then any local binding in scope — destructured from a
+        // namespace/context/props, aliased (`const useX = ns.useX`),
+        // or a local function. Only a hook with no binding anywhere
+        // keeps the loss and the host stub.
         stateInits[slot] = { kind: "none" };
-        const callee = resolveName(hook.name, c) ??
-          (localFns.has(hook.name) && c.env.has(hook.name)
-            ? `${rustIdent(hook.name)}.clone()` : null) ??
-          `host(${rustStr(hook.name)})`;
+        const local = c.env.has(hook.name) && !imports.has(hook.name) &&
+          !moduleFns.has(hook.name);
+        const callee = local
+          ? `${rustIdent(hook.name)}.clone()`
+          : resolveName(hook.name, c) ??
+            `host(${rustStr(hook.name)})`;
         if (!imports.has(hook.name) && !localFns.has(hook.name) &&
-            !moduleFns.has(hook.name))
+            !moduleFns.has(hook.name) && !local)
           c.loss("T1", "wf2/custom-hook-host",
-            `custom hook ${hook.name} resolved via host/wf1 binding`);
+            `custom hook ${hook.name} has no import, module or local ` +
+            `binding; emitted as host stub`);
         const args = hook.args.map((a) => emitExpr(a.expr, c)).join(", ");
-        if (hook.name === "useTranslation"
+        if (hook.name === "useTranslation" && !local
+          && !moduleFns.has(hook.name)
           && imports.get(hook.name)?.source !== "react-i18next")
           return emitPatternBind(pattern,
             `Value::obj(vec![("t", host("t")), ("i18n", host("i18n"))])`, c);
@@ -597,6 +652,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `for (__k, __v) in __m.lock().unwrap().iter() { ` +
       `if __k == "children" { if __n.children.is_empty() { ` +
       `__n.children = __v.to_node_shallow().children; } } ` +
+      `else if __k.starts_with("on") && __k.len() > 2 ` +
+      `&& __k[2..].chars().next().is_some_and(|c| c.is_ascii_uppercase()) ` +
+      `&& __v.is_callable() { ` +
+      `__n.handlers.push(crate::support::register_spread_handler(` +
+      `&__k[2..].to_lowercase(), __v.clone())); } ` +
       `else if __k != "className" && __k != "style" { ` +
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
@@ -651,7 +711,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
             return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
           }).join("") +
-          `__props.set_member("children", Value::arr(${childValueVec()})); __props }`;
+          // Explicit children win; self-closing spread forwards
+          // keep spread-carried children (React createElement).
+          (e.children.length
+            ? `__props.set_member("children", Value::arr(${childValueVec()})); `
+            : ``) + `__props }`;
         const keyCode = keyExpr
           ? `Some((${keyExpr}).to_js_string())` : "None";
         // Lazy element: props evaluate now (parent render), the
@@ -713,10 +777,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       // Semantic host components with exact element equivalents.
       // Base UI primitives (menu/dialog/select/toast/popover/...): the
       // compound member name determines the real node structure —
-      // Trigger/Item/Close are buttons, Popup/Positioner/Viewport are
-      // overlays, Root/Portal/Provider are fragments. Behaviour that
-      // has no node equivalent (positioning, focus trap, open state,
-      // animation) is a named loss, never a placeholder.
+      // Trigger/Item/Close are buttons, Popup/Positioner/Backdrop are
+      // overlays, Portal/Provider are fragments, structural members
+      // are boxes with their real element tag. Behaviour that has no
+      // node equivalent is a named loss (hostMissing), never a
+      // placeholder.
       // Kind + the DOM element Base UI actually renders (tag attr, so the
       // converted tree diffs against the React tree element-for-element).
       // Only elements verified from Base UI's rendered output are claimed;
@@ -734,31 +799,43 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         const directRoot = !tag.includes(".") &&
           member.toLowerCase() === pkg.replace(/-/g, "");
         if (member === "Root" || directRoot) {
-          if (pkg === "switch" || pkg === "checkbox")
+          if (["switch", "checkbox", "radio"].includes(pkg))
             return { kind: "Toggle", tag: "button", member, pkg, exact: false };
           if (pkg === "slider") return { kind: "Slider", tag: "div", member, pkg, exact: false };
           if (pkg === "input") return { kind: "Input", tag: "input", member, pkg, exact: false };
-          if (pkg === "button") return { kind: "Button", tag: "button", member, pkg, exact: false };
+          if (pkg === "button" || pkg === "toggle")
+            return { kind: "Button", tag: "button", member, pkg, exact: false };
           if (pkg === "separator") return { kind: "Box", tag: "div", member, pkg, exact: false };
+          if (pkg === "fieldset")
+            return { kind: "Box", tag: "fieldset", member, pkg, exact: false };
+          if (pkg === "form")
+            return { kind: "Box", tag: "form", member, pkg, exact: false };
+          if (pkg === "navigation-menu")
+            return { kind: "Box", tag: "nav", member, pkg, exact: false };
           if (["tabs", "radio-group", "scroll-area", "progress",
                "collapsible", "toolbar", "toggle-group", "accordion",
-               "fieldset", "form", "number-field", "otp-field",
-               "autocomplete", "combobox"].includes(pkg))
+               "number-field", "otp-field", "autocomplete", "combobox",
+               "menubar", "toast", "field"].includes(pkg))
             return { kind: "Box", tag: "div", member, pkg, exact: false };
           if (pkg === "avatar") return { kind: "Box", tag: "span", member, pkg, exact: false };
+          // dialog/alert-dialog/menu/popover/tooltip/preview-card/
+          // select/context-menu/drawer roots render no element.
           return { kind: "Fragment", tag: null, member, pkg, exact: false };
         }
-        if (["Provider", "Portal", "Group"].includes(member))
+        if (["Provider", "Portal", "SubmenuRoot"].includes(member))
           return { kind: "Fragment", tag: null, member, pkg, exact: false };
         // Items render as divs (role=menuitem/option) but stay focusable
         // Button kind; triggers/close/tab render real <button>s.
-        if (["Item", "CheckboxItem", "RadioItem"].includes(member))
+        // SubmenuTrigger is a menu item element (div); a context-menu
+        // Trigger is the right-click area (div).
+        if (["Item", "CheckboxItem", "RadioItem", "SubmenuTrigger"]
+            .includes(member)
+            || (member === "Trigger" && pkg === "context-menu"))
           return { kind: "Button", tag: "div", member, pkg, exact: false };
-        if (["Trigger", "Close", "Action", "SubmenuTrigger", "Tab",
-             "Toggle"].includes(member))
-          return { kind: "Button", tag: "button", member, pkg, exact: false };
-        if (["Popup", "Positioner", "Viewport", "Backdrop", "Content"]
+        if (["Trigger", "Close", "Action", "Tab", "Toggle"]
             .includes(member))
+          return { kind: "Button", tag: "button", member, pkg, exact: false };
+        if (["Popup", "Positioner", "Backdrop"].includes(member))
           return { kind: "Overlay", tag: "div", member, pkg, exact: false };
         if (["Icon", "Indicator", "Arrow", "CheckboxItemIndicator",
              "ItemIndicator", "ScrollUpArrow", "ScrollDownArrow"]
@@ -766,52 +843,168 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           return { kind: "Icon", tag: "svg", member, pkg, exact: false };
         if (member === "Input") return { kind: "Input", tag: "input", member, pkg, exact: false };
         if (member === "Image") return { kind: "Image", tag: "img", member, pkg, exact: false };
-        if (member === "Separator") return { kind: "Box", tag: "div", member, pkg, exact: false };
-        // Title/Description/Label/Value/ItemText/Panel/List/
-        // Track/Thumb/Fallback/...: structural box with real children.
+        // Structural members with a verified element: Group/List/
+        // Panel/Track/Control/Corner/Scrollbar/RadioGroup/Viewport/
+        // Content are divs (Viewport is the scroll/toast region, not
+        // an overlay; toast Content is the toast body div), Thumb/
+        // Value/ItemText/Fallback are spans.
+        const structural: Record<string, string> = {
+          Separator: "div", Group: "div", List: "div", Panel: "div",
+          Track: "div", Control: "div", Corner: "div",
+          Scrollbar: "div", RadioGroup: "div", Viewport: "div",
+          Content: "div", Thumb: "span", Value: "span",
+          ItemText: "span", Fallback: "span",
+        };
+        if (structural[member])
+          return { kind: "Box", tag: structural[member], member, pkg,
+            exact: false };
+        // Title/Description/Label/...: structural box, real children.
         return { kind: "Box", tag: null, member, pkg, exact: false };
       })();
       const baseUiKind = baseUi?.kind ?? null;
-      // Members whose rendered node + props + children are exact and
-      // carry no behaviour of their own (titles, labels, separators,
-      // images, indicators, direct button/input/avatar/separator):
-      // no host-semantics loss. Roots/triggers/popups/items keep the
-      // named loss: open state, positioning and focus are behaviour.
-      const baseUiExact = !!baseUi && (
-        ["Title", "Description", "Label", "GroupLabel", "ItemText",
-         "Separator", "Image", "Fallback", "List", "Group", "Value",
-         "Arrow", "Indicator", "Icon", "CheckboxItemIndicator",
-         "RadioItemIndicator", "ItemIndicator", "ScrollUpArrow",
-         "ScrollDownArrow"].includes(baseUi.member)
-        || (["button", "input", "separator", "avatar"].includes(baseUi.pkg)
-          && (baseUi.member === "Root"
-            || baseUi.member.toLowerCase()
-              === baseUi.pkg.replace(/-/g, ""))));
+      // Behaviour a host member carries beyond the emitted node +
+      // props (incl. positioning/open-state/value spec attrs) +
+      // children + handlers + open={false} child gating. Null =
+      // exact: the member is purely structural/presentational given
+      // its props, so no host-semantics loss. Non-null names the
+      // specific missing behaviour; the loss message carries it
+      // verbatim instead of one generic "host behaviour" for all.
+      const hostMissing = (source: string, pkg: string,
+          member: string): string | null => {
+        const resizable = source.includes("resizable");
+        if (resizable)
+          return "panel layout sizing and drag-resize behaviour";
+        if (source.includes("dnd-kit"))
+          return "drag state, sensors and drop-target behaviour";
+        const exactMembers = [
+          "Title", "Description", "Label", "GroupLabel", "ItemText",
+          "Separator", "Image", "Fallback", "List", "Group", "Value",
+          "Arrow", "Indicator", "Icon", "CheckboxItemIndicator",
+          "RadioItemIndicator", "ItemIndicator", "ScrollUpArrow",
+          "ScrollDownArrow", "Corner",
+        ];
+        if (exactMembers.includes(member)) return null;
+        // Package-scoped structural members: toast/scroll-area
+        // Viewport is the region div, toast Content the body div,
+        // progress Track the bar container, switch Thumb the visual
+        // knob, slider Control the track wrapper.
+        if (member === "Viewport" &&
+            ["toast", "scroll-area"].includes(pkg)) return null;
+        if (member === "Content" && pkg === "toast") return null;
+        if (member === "Track" && pkg === "progress") return null;
+        if (member === "Thumb" && pkg === "switch") return null;
+        if (member === "Control" && pkg === "slider") return null;
+        if (member === "Root" || member.toLowerCase()
+            === pkg.replace(/-/g, "")) {
+          // Presentational roots: node + value/props in attrs is the
+          // whole behaviour (progress value, scroll region, fieldset
+          // grouping, direct button/input/separator/avatar).
+          if (["button", "input", "separator", "avatar", "progress",
+               "scroll-area", "fieldset"].includes(pkg)) return null;
+          // Compound interpreter (surface-node resolve.rs) owns
+          // root open/value/checked state, activation, visibility
+          // gating, portal hoisting and change-handler chaining.
+          if (["checkbox", "switch", "radio", "slider", "tabs",
+               "accordion", "toggle-group", "radio-group",
+               "number-field", "otp-field", "autocomplete",
+               "combobox", "select", "toggle", "collapsible",
+               "dialog", "alert-dialog", "menu", "menubar", "popover",
+               "tooltip", "preview-card", "context-menu", "drawer"]
+              .includes(pkg))
+            return null;
+          if (pkg === "toast")
+            return "toast timer, swipe-dismiss and stacking behaviour";
+          if (pkg === "form")
+            return "field validation and submit behaviour";
+          if (["toolbar", "menubar", "navigation-menu"].includes(pkg))
+            return "roving-focus keyboard navigation and descendant " +
+              "open state";
+          return null; // generic root state in compound interpreter
+        }
+        if (member === "Portal") return null; // hoisted by interpreter
+        if (member === "Provider" || member === "Context"
+            || member.endsWith("Provider") || member.endsWith("Context"))
+          return null; // root state cell in compound interpreter
+        if (member === "SubmenuRoot") return null;
+        if (["Trigger", "SubmenuTrigger", "Close", "Action", "Tab",
+             "Toggle"].includes(member))
+          return null; // activation in compound interpreter
+        if (["Item", "CheckboxItem", "RadioItem"].includes(member)
+            || member.endsWith("Item"))
+          return "highlight/roving keyboard navigation (selection, " +
+            "checked, close-on-select and cmdk filtering in " +
+            "compound interpreter)";
+        if (member === "Backdrop") return null;
+        if (["Popup", "Positioner", "Content", "Viewport", "Overlay"]
+            .includes(member) || member.endsWith("Overlay"))
+          return "anchor positioning computation, focus trap and " +
+            "outside/escape dismiss (open-gating in compound " +
+            "interpreter; side/align/offset in positioning attr)";
+        if (member === "Panel")
+          return "height animation (visibility gating in compound " +
+            "interpreter)";
+        if (["Thumb", "Track", "Scrollbar", "Handle"].includes(member))
+          return "value/scroll-derived position and drag behaviour";
+        if (member === "Input")
+          return null; // cmdk filter state in compound interpreter
+        if (member === "Empty") return null;
+        if (member === "RadioGroup") return null;
+        return "compound-primitive state/behaviour beyond node, " +
+          "props, children and handlers";
+      };
       const embedKind = imp?.source.includes("monaco") ? "monaco"
         : imp?.source.includes("xyflow") ? "xyflow"
         : imp?.source.includes("tiptap") ? "tiptap"
         : imp?.source.includes("xterm") ? "xterm" : null;
       // Compound host primitives (cmdk, react-resizable-panels,
       // dnd-kit sortable, ...): the member name determines the node
-      // kind exactly as it does for Base UI; behaviour stays a named
-      // host-component-semantics loss below.
-      const compoundMember = imp && !imp.resolved
+      // kind exactly as it does for Base UI; behaviour beyond the
+      // node is the named host-component-semantics loss below.
+      // Path-like sources (./ ../ / @/ ~/) are local components that
+      // failed resolution, not host primitives: classifying a local
+      // <Input> from "@/components/ui/input" as a compound Input
+      // node hid the unresolved component behind host semantics.
+      // Those fall through to the component-value call + named
+      // child-component-not-emitted loss.
+      const pathLike = imp !== undefined && imp !== null &&
+        (/^[.~]\//.test(imp.source) || imp.source.startsWith("@/")
+          || imp.source.startsWith("/"));
+      const compoundMember = imp && !imp.resolved && !pathLike
         ? (tag.includes(".") ? tag.split(".").pop()!
           : imp.imported.split(".").pop()!) : null;
+      // Compound shape only: member access (Command.Input,
+      // ResizablePrimitive.Panel), an alias chain to a member
+      // (imported "Select.Root"), or a Root/Provider/Context/Portal/
+      // *Overlay direct export. A direct named import like Input/
+      // Textarea/SelectTrigger/AccountItem from an unresolved
+      // workspace package is a component, not a primitive member —
+      // name-only matching misclassified those as host nodes.
+      const compoundShape = compoundMember !== null && imp !== undefined &&
+        ((imp.source === "cmdk" && imp.imported === "Command")
+          || tag.includes(".") || imp.imported.includes(".")
+          || ["Root", "Provider", "Context", "Portal"]
+              .includes(compoundMember)
+          || compoundMember.endsWith("Provider")
+          || compoundMember.endsWith("Context")
+          || compoundMember.endsWith("Overlay"));
       const compoundKind = !baseUiKind && !embedKind && imp && !imp.resolved
+          && !pathLike && compoundShape
           && imp.source !== "react" && !imp.source.startsWith("motion/")
           && imp.source !== "framer-motion"
           && imp.source !== "@tanstack/react-query"
           && imp.source !== "react-i18next"
           && imp.source !== "@hugeicons/react"
         ? compoundMember === "Root" || compoundMember === "Provider"
+            || (imp.source === "cmdk" && compoundMember === "Command")
             || compoundMember === "Context" || compoundMember === "Portal"
           ? "Fragment"
-          : ["Trigger", "Item", "Close", "Tab", "Action", "Toggle"]
+          : ["Trigger", "Item", "Close", "Tab", "Action", "Toggle",
+             "Button", "SubmenuTrigger", "CheckboxItem", "RadioItem"]
               .includes(compoundMember!) ? "Button"
-          : compoundMember === "Input" ? "Input"
-          : ["Popup", "Positioner", "Viewport", "Backdrop", "Overlay",
-             "Content"].includes(compoundMember!) ? "Overlay"
+          : compoundMember === "Input" || compoundMember === "Textarea"
+            ? "Input"
+          : ["Popup", "Positioner", "Backdrop", "Overlay", "Content"]
+              .includes(compoundMember!) ? "Overlay"
           : ["Icon", "Indicator", "Arrow"].includes(compoundMember!)
             ? "Icon"
           : compoundMember!.endsWith("Context")
@@ -819,7 +1012,10 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           : compoundMember!.endsWith("Overlay") ? "Overlay"
           : ["List", "Group", "Panel", "Separator", "Title",
              "Description", "Label", "Empty", "Handle", "Track",
-             "Thumb", "Value", "Fallback", "Image"].includes(compoundMember!)
+             "Thumb", "Value", "Fallback", "Image", "Viewport",
+             "Header", "Footer", "Body", "Container", "Wrapper",
+             "Field", "Control", "Corner", "Scrollbar"]
+              .includes(compoundMember!)
             ? "Box"
           : null
         : null;
@@ -881,31 +1077,57 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
         if (imp?.imported === "Suspense" || tag === "React.Suspense")
           c.loss("T1", "wf2/suspense-fallback",
             "Suspense children rendered; fallback prop not emitted");
-        if (baseUiKind && !baseUiExact)
+        // One loss per member whose behaviour is genuinely not
+        // emitted, naming that behaviour; exact structural members
+        // (hostMissing null) carry none.
+        const missing = baseUiKind
+          ? hostMissing(imp!.source, baseUi!.pkg, baseUi!.member)
+          : compoundKind
+            ? hostMissing(imp!.source,
+                imp!.source.split("/").pop()!, compoundMember!)
+            : null;
+        if (missing)
           c.loss("T1", "wf2/host-component-semantics",
-            `<${tag}> from ${imp!.source} rendered as ${baseUiKind} node ` +
+            `<${tag}> from ${imp!.source} rendered as ${hostKind} node ` +
             `with real children/props and package/member spec in attrs; ` +
-            `positioning, focus trap, open state and animation are ` +
-            `host behaviour not emitted`);
-        if (compoundKind)
-          c.loss("T1", "wf2/host-component-semantics",
-            `<${tag}> from ${imp!.source} rendered as ${compoundKind} ` +
-            `node with real children/props and package/member spec in ` +
-            `attrs; compound-primitive behaviour is host behaviour ` +
-            `not emitted`);
+            `not emitted: ${missing}`);
         if (embedKind)
           c.loss("T1", "wf2/host-embed",
             `<${tag}> from ${imp!.source} rendered as Embed(${embedKind}); ` +
             `host surface wiring is a surface obligation`);
-        // Base UI open state: a Root/Portal/Popup with open={false}
+        // Host open state: a Root/Portal/Popup with open={false}
         // renders nothing (closed dialog/menu/popover). Explicit
         // open prop or spread open; undefined = uncontrolled, keep.
+        // Applies to compound primitives (radix/vaul-style Roots)
+        // exactly as to Base UI.
         const openPair = propPairs.find((pp) => pp.startsWith('("open", '));
-        const openCode = baseUiKind && openPair
+        const openCode = (baseUiKind || compoundKind) && openPair
           ? openPair.slice('("open", '.length, -1)
-          : baseUiKind && spreadProps.length
+          : (baseUiKind || compoundKind) && spreadProps.length
             ? `(${spreadProps[0]}).get("open")` : null;
-        const childrenCode = openCode
+        // Positioning / open-state / value-state props grouped as
+        // node-data spec attrs (evaluated values), so a surface
+        // reads one spec instead of re-deriving it from scattered
+        // attrs. The individual props stay in attrs as before.
+        const specAttr = (name: string, keys: string[]): string => {
+          if (!baseUiKind && !compoundKind) return "";
+          const pairs = propPairs.filter((pp) =>
+            keys.some((k) => pp.startsWith(`("${k}", `)));
+          return pairs.length
+            ? `__n.attrs.insert(${rustStr(name)}.to_string(), ` +
+              `(Value::obj(vec![${pairs.join(", ")}])).to_json()); `
+            : "";
+        };
+        const specCode =
+          specAttr("positioning", ["side", "align", "sideOffset",
+            "alignOffset", "arrowPadding", "collisionPadding",
+            "collisionBoundary", "sticky", "positionMethod", "anchor"])
+          + specAttr("openState", ["open", "defaultOpen", "modal"])
+          + specAttr("valueState", ["value", "defaultValue", "checked",
+            "defaultChecked", "pressed", "defaultPressed"]);
+        const isRoot = baseUi?.member === "Root"
+          || compoundMember === "Root";
+        const childrenCode = openCode && !isRoot
           ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
             `{ ${childVec()} } else { vec![] }`
           : childVec();
@@ -922,11 +1144,23 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           (hostTag ? `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(hostTag)})); ` : "") +
           (embedKind ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(embedKind)})); ` : "") +
           `__n.children = ${childrenCode}; ` +
+          // Closed compound Root: Portal/Popup content not
+          // rendered until open; Trigger siblings stay.
+          ((baseUi?.member === "Root" || compoundMember === "Root")
+            ? `if !(${openCode ?? "Value::Undefined"}).truthy() { ` +
+              `__n.children.retain(|__c| { let __t = __c.attrs.get("tag")` +
+              `.and_then(|__v| __v.as_str()).unwrap_or(""); ` +
+              `!(__t.ends_with("-portal") || __t.ends_with("-popup") ` +
+              `|| __t.ends_with("-positioner") ` +
+              `|| __t.ends_with("-backdrop") ` +
+              `|| __t.ends_with("-content")) }); } `
+            : ``) +
           (openCode
             ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
               `{ ${spreadCode} } `
             : spreadCode) +
           attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
+          ` ${specCode}` +
           (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} ${motionCode} __n }`;
       }
@@ -1037,15 +1271,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
   inNew = true;
   for (let i = 0; i < hookSlot; i++) {
     const s = stateInits[i];
+    // useState/useReducer/useRef slots fill lazily on first render
+    // (see emitHookDecl): initializers capture render locals that
+    // do not exist in new().
     if (!s || s.kind === "none") inits.push("Value::Undefined");
-    else if (s.kind === "useRef")
-      inits.push(`Value::obj(vec![("current", ${s.init
-        ? emitExpr(s.init, initCtx) : "Value::Undefined"})])`);
-    else if (s.kind === "useState")
-      inits.push(s.init
-        ? `__rt_state_init(${emitExpr(s.init, initCtx)})`
-        : "Value::Undefined");
-    else inits.push(s.init ? emitExpr(s.init, initCtx) : "Value::Undefined");
+    else inits.push("__rt_uninit_state()");
   }
 
   inNew = false;
@@ -1333,7 +1563,15 @@ impl ${structName} {
     fn dispatch_inner(&mut self, handler: &str, event: Value) -> Value {
         match handler {
             ${dispatchArms}
-            _ => Value::Undefined,
+            _ => {
+                let __r = crate::support::dispatch_spread_handler(handler, event);
+                for __pair in __r.get("__chain").iter_values() {
+                    let __h = __pair.get_index(&Value::Num(0.0)).to_string_js();
+                    let __p = __pair.get_index(&Value::Num(1.0));
+                    self.dispatch_inner(&__h, __p);
+                }
+                Value::Undefined
+            }
         }
     }
     pub fn handler_ids(&self) -> Vec<&'static str> {
@@ -1721,8 +1959,26 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
 
   const emitDecls = (declsIn: { property: string; value: string }[],
       target: string, sink: string[]) => {
+    // Expand logical shorthands (padding-inline, inset-block, ...)
+    // into physical longhands the merge/switch below understands;
+    // otherwise they fell into extra and dropped at resolve.
+    const LOGICAL: Record<string, [string, string]> = {
+      "padding-inline": ["padding-left", "padding-right"],
+      "padding-block": ["padding-top", "padding-bottom"],
+      "margin-inline": ["margin-left", "margin-right"],
+      "margin-block": ["margin-top", "margin-bottom"],
+      "inset-inline": ["left", "right"],
+      "inset-block": ["top", "bottom"],
+    };
+    const decls: { property: string; value: string }[] = [];
+    for (const d of declsIn) {
+      const pair = LOGICAL[d.property];
+      if (!pair) { decls.push(d); continue; }
+      const parts = splitWs(d.value);
+      decls.push({ property: pair[0], value: parts[0] ?? d.value });
+      decls.push({ property: pair[1], value: parts[1] ?? parts[0] ?? d.value });
+    }
     // Merge per-side + logical padding/margin into Edges fields.
-    const decls = [...declsIn];
     for (const base of ["padding", "margin"] as const) {
       const sideOf: Record<string, string> = {
         top: "top", right: "right", bottom: "bottom", left: "left",
@@ -1754,11 +2010,6 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         }
       }
     }
-    const fontSizePx = (() => {
-      const d = decls.find((x) => x.property === "font-size");
-      return d ? px(d.value) : null;
-    })();
-
     for (const d of decls) {
       const v = d.value.trim().replace(/\s*!important$/, "");
       const extra = () => sink.push(
@@ -1878,14 +2129,19 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         }
         case "line-height": {
           if (v === "normal") break;
-          const p = px(v);
-          if (p !== null && /(px|rem|em|calc|var)/.test(v))
-            set("line_height", f32(p));
-          else if (!isNaN(parseFloat(v))) {
-            if (fontSizePx !== null)
-              set("line_height", f32(parseFloat(v) * fontSizePx));
-            else set("line_height_ratio", f32(parseFloat(v)));
-          } else set("line_height", null);
+          // Decide on the RESOLVED value: var(--text-sm--line-height)
+          // resolves to the unitless factor 1.4, which is a ratio,
+          // not 1.4px (that collapsed wrapping text to 4.2px tall).
+          // Unitless/% inherits as a factor, never as computed px.
+          const r = resolveVars(v);
+          if (r !== null && /^-?[\d.]+$/.test(r.trim()))
+            set("line_height_ratio", f32(parseFloat(r)));
+          else if (r !== null && /^-?[\d.]+%$/.test(r.trim()))
+            set("line_height_ratio", f32(parseFloat(r) / 100));
+          else {
+            const p = px(v);
+            set("line_height", p === null ? null : f32(p));
+          }
           break;
         }
         case "letter-spacing":
@@ -1911,9 +2167,12 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
           str("overflow"); break;
         case "position": str("position"); break;
         case "top": case "right": case "bottom": case "left":
-        case "inset-inline-start": case "inset-inline-end": {
+        case "inset-inline-start": case "inset-inline-end":
+        case "inset-block-start": case "inset-block-end": {
           const side = d.property === "inset-inline-start" ? "left"
-            : d.property === "inset-inline-end" ? "right" : d.property;
+            : d.property === "inset-inline-end" ? "right"
+            : d.property === "inset-block-start" ? "top"
+            : d.property === "inset-block-end" ? "bottom" : d.property;
           const len = v === "auto" ? null : length(v);
           if (v !== "auto" && len === null) {
             extra();
@@ -2045,8 +2304,8 @@ function styleCode(e: Extract<Expr, { k: "jsx" }>, ctx: EmitCtx,
         `&(${emitExpr(sp.expr, ctx)}), ${f32(remBasePx)});` })),
   ].sort((a, b) => a.order - b.order);
   for (const entry of inlineEntries) out.push(entry.code);
-  if (e.style.unknownClasses.length)
-    ctx.loss("T1", "wf2/unknown-classes",
-      `unknown classes preserved as loss: ${e.style.unknownClasses.join(" ")}`);
+  // unknownClasses remainder is owned by the frontend loss
+  // (convert/tailwind-unknown after resolveUnknownClasses); a second
+  // wf2 loss per node was double counting the same token.
   return out.join(" ");
 }

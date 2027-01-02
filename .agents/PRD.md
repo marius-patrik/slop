@@ -410,14 +410,94 @@ components dispatch, motion props evaluate at render, literal dynamic
 import resolves to the module namespace. Whole one-command conversion
 on desktop (12 cores; VM OOMs) over a DockFlow snapshot
 (ea9ebfe3e): 17,515 files, 3,478 components, 3,299 procedures,
-**2,418 total losses** (trajectory 9,592 -> 3,060 -> 2,513 -> 2,418 after shell-iter2 merge), second
-run byte-identical bundle sha 260eaf1a. Top remaining: wf2/icon-paths
-555, wf2/custom-hook-host 226, convert/host-import 195,
-dynamic-import 147 (counted in both convert and aot stages),
-host-component-semantics 141, top-level-destructure 132,
-tagged-template 129, regex 107. Functions cargo bins check on
-desktop; whole components crate check is slow (single 212 MB crate,
-bin partitioning still TODO).
+**2,418 total losses** (trajectory 9,592 -> 3,060 -> 2,513 -> 2,418
+after shell-iter2 merge). Losses iteration 3 (2027-01-02, desktop
+recount over dockflow-snap, two runs byte-identical bundle sha
+3219baa2): **1,050 total losses**. Eliminated: wf2/icon-paths 555
+(package resolution mirrors app/bun: workspace, store, lockfile-
+version cache; barrel/stub aliases, mapped-array geometry),
+wf2/custom-hook-host 226 (React.* builtins resolve to provided host
+bindings), top-level-destructure 132, tagged-template 129, regex
+107 except v-flag/unsupported-\p named residuals (backtracking
+fallback engine in value.rs). Reduced: host-import 195 -> 142
+(named native/transport remainders, sharp 61/pg 17 dominant),
+dynamic-import 294 counted-twice -> 91 across stages (once per site
+frontend, deduped in driver), host-component-semantics 141 -> 127
+(exact structural members expanded, remainder split by missing
+behaviour). Components emission is bin-partitioned like functions
+(55 bins, 400 modules / 4 MB caps, rt crate + root facade, emitted
+code byte-identical); desktop cargo check of the bins found and
+root-fixed __init-always and JSX tag/style captures, then desktop
+SSH dropped mid-check with zero errors in the final run — whole
+components workspace clean is NOT yet verified. Top remaining:
+host-import 142, host-component-semantics 127, convert/class 80,
+aot/unresolved-name 66, tailwind-unknown 63, dynamic-import 59+23+9,
+aot/host-binding 58.
+Losses iteration 3 track C (2027-01-02, frontend stage over current
+DockFlow, 17,365 files): convert/host-import 190 -> 140 and
+convert/dynamic-import 142 -> 57. Dynamic import losses are emitted
+once per site by the frontend (non-literal, unresolved, or
+partial/missing host namespace, remainder named); literal, const,
+template-static, and concatenated specifiers fold to one canonical
+specifier derivation shared by frontend, crate edges, and both
+emitters, and provided host namespaces resolve in wf1 too. Host
+bindings added with in-tree Rust semantics: node:crypto asymmetric
+surface (Ed25519/X25519/EC P-256 keys, sign/verify, ECDH, AES
+GCM/CBC/CTR/ECB, PBKDF2/scrypt/HKDF, SHA-1/224/384/MD5), cbor-x,
+@noble hashes/ciphers, node:dns/dgram/async_hooks, simple-git,
+matter-js, fast-check, @use-gesture/react, better-auth plugin/auth
+descriptors + scrypt password hashing, config identity
+(drizzle-kit/rsbuild), three examples loaders/controls, ai/ACP/MCP
+pure helpers. Remaining host-import is dominated by named partial
+remainders: sharp 61 (libvips formats), pg 17 (wire protocol),
+embedded-postgres 6 (native binary); the rest are named
+transport/native/browser remainders, never silent.
+Losses iteration 4 (2027-01-02, VM recount workers=2 over DockFlow
+a67d168d8, read-only verified, bundle sha e747208b): **720 total
+losses** (1,050 -> 720). Root-fixed: convert/class 80 -> 2 (statics,
+accessors, computed keys, static blocks, decorators, private storage
+on one canonical class object per declaration; remainder member
+decorators/#private brand), aot/host-binding 58 -> 0 (yaml/text data
+modules, emitted only when imported), aot/unresolved-name 66 -> 1
+(parameter-default captures, named-fn self cell, fnItems in closures,
+platform globals implemented in value.rs), tailwind-unknown 63 -> 2
+and wf2/unknown-classes 40 -> 0 (loss deferred until cross-module CSS
+resolution; undefined unreferenced tokens are --marker, selector-
+referenced stay named), host-component-semantics 127 -> 36 (generic
+compound-primitive interpreter in surface-node: root state, activation,
+open/value gating, portal hoist, cmdk filter, spread on* handlers;
+remainder positioning/focus/roving/drag/toast), host-import 142 -> 137
+(initTRPC/ripgrep/react-dom-client provided, duplicate registry keys
+removed, zustand middleware unshadowed; sharp 61 + named DB/network/
+browser/native remainders stay named), dynamic-import 91 -> 84 across
+stages (wf1 host namespace resolves, no double count; remainder
+non-literal plugin/playwright loading + named partial host). Top
+remaining: host-import 137, aot/top-level-destructure 131,
+host-component-semantics 36, zod-chain/refine 34, switch 29+29.
+NOT verified then: determinism second run, whole bins cargo recheck
+(both closed in iteration 5 below).
+Losses iteration 5 (2027-01-02, VM recount workers=2 then 1 over
+DockFlow a67d168d8, read-only verified, two runs byte-identical
+bundle sha f09115bb): **483 total losses** (720 -> 483; T1 450,
+T2 33). Root-fixed: aot/top-level-destructure 131 -> 0 (pattern
+bound once via bindPattern in shared tmp, array/nested/default/rest/
+computed exact, let/var mutex parity), switch 29+29 -> 0 (JS
+fallthrough/default-middle/continue/shared CaseBlock scope in both
+emitters, strict matching), zod-chain/refine 34 -> 13 (recognisable
+predicates to exact JSON Schema; remainder byte-length/cross-field
+arithmetic/multi-return validators, source carried, runtime refine
+executes exactly), host-import 137 -> 118 (qrcode, ag-psd, exceljs,
+cordis, ACP, MCP, pptxgenjs, zxcvbn provided with real semantics;
+pdfjs text extraction provided, canvas/TextLayer rendering named;
+remainder sharp 61, pg 17, embedded-postgres 6, DB/network/browser/
+native named). Functions workspace cargo check clean on VM
+(18m33s, -j1). NOT verified: whole components crate cargo check —
+single wf2-components crate OOM-killed in 6 GB VM three times, zero
+compile errors before kill, desktop SSH down; rerun owed.
+Top remaining: host-import 118, dynamic-import 78 across stages,
+host-component-semantics 36, wf2/host-binding 24, wf2/host-embed 23,
+asset-import 18, namespace-value 17, assign-target 17,
+suspense-fallback 16, super 15, zod refine 13, wf1-stub 13.
 
 ## 9. Surfaces (`packages/surfaces/`, Rust workspace)
 

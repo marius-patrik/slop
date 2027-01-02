@@ -552,8 +552,13 @@ pub fn animated_tree(root: &Node, t_ms: f32, reduced_motion: bool)
             losses: &mut Vec<(Vec<usize>, String)>) -> Node {
         let (style, dropped) = animated_style(&n.style, t, rm);
         for d in dropped { losses.push((path.clone(), d)); }
-        let mut out = n.clone();
-        out.style = style;
+        // Shallow copy only: n.clone() deep-clones the subtree at
+        // every level (exponential, stack overflow on the shell).
+        let mut out = Node {
+            kind: n.kind, key: n.key.clone(), style: style,
+            attrs: n.attrs.clone(), handlers: n.handlers.clone(),
+            text: n.text.clone(), children: Vec::new(),
+        };
         out.children = n.children.iter().enumerate().map(|(i, c)| {
             path.push(i);
             let child = walk(c, t, rm, path, losses);

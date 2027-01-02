@@ -14,8 +14,8 @@ import { discoverFiles } from "../frontend/project";
 import { lowerModule } from "../frontend/lower";
 import { loadAliases, makeResolver } from "../frontend/resolve";
 import {
-  emitExpr, emitFnBody, emitImportValue, emitInterface, emitStmts,
-  emitTypedWrapper,
+  bindPattern, emitExpr, emitFnBody, emitImportValue, emitInterface,
+  emitStmts, emitTypedWrapper, identLocal,
   loss, makeEnv, rustStr, sanitizeIdent, sanitizeMod, schemaForType,
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
@@ -81,7 +81,8 @@ export type ConvertFunctionsResult = {
   ms: number;
 };
 
-const EMIT_EXTS = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"];
+const EMIT_EXTS = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json",
+  ".yaml", ".yml", ".toml", ".md", ".txt"];
 const COPY_EXTS = [".tsx", ".jsx"];
 
 export function isEmitFile(f: string): boolean {
@@ -93,7 +94,7 @@ export function isCopyFile(f: string): boolean {
 
 /** module id -> Rust path segments under crate:: (mirrored tree). */
 export function moduleSegments(id: string): string[] {
-  const noExt = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "");
+  const noExt = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "");
   return noExt.split("/").map(sanitizeMod);
 }
 export function moduleRustPath(id: string,
@@ -101,7 +102,7 @@ export function moduleRustPath(id: string,
   const segs = moduleSegments(id);
   // foo.ts + foo/ sibling: children live under foo_children in the
   // module tree (emitLibTree), so paths through foo must say so.
-  const raw = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "").split("/");
+  const raw = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "").split("/");
   for (let i = 0; i < segs.length - 1; i++)
     if (emitModuleIds?.has(raw.slice(0, i + 1).join("/")))
       segs[i] = segs[i] + "_children";
@@ -118,7 +119,8 @@ export async function convertFunctions(
   appPath: string, outDir: string, opts: ConvertFunctionsOptions = {},
 ): Promise<ConvertFunctionsResult> {
   const t0 = performance.now();
-  const allFiles = discoverFiles(appPath);
+  const allFiles = discoverFiles(appPath, {
+    extensions: [...EMIT_EXTS, ...COPY_EXTS] });
   const emitFilesAll = allFiles.filter(isEmitFile);
   const copyFiles = allFiles.filter(isCopyFile);
   const resolver = makeResolver(appPath, loadAliases(appPath));
@@ -200,7 +202,16 @@ export async function convertFunctions(
   // are functions components import; without them those refs stub.
   // Component bodies emit as JSX values here; Workflow 2 owns rendering.
   // The registry below still registers .ts functions only.
-  let emitFiles = [...emitFilesAll, ...copyFiles];
+  // Data files (json/yaml/toml/md/txt) are modules only when imported;
+  // discovering every one in the tree emitted tsconfig.json, READMEs
+  // and unimported profiles as Rust modules.
+  const imported = new Set<string>();
+  for (const info of infos.values())
+    for (const imp of info.imports)
+      if (imp.resolved) imported.add(imp.resolved);
+  const DATA_EXT = /\.(json|yaml|yml|toml|md|txt)$/;
+  let emitFiles = [...emitFilesAll.filter((f) =>
+    !DATA_EXT.test(f) || imported.has(f)), ...copyFiles];
   if (opts.includeFiles)
     emitFiles = emitFiles.filter((f) => opts.includeFiles!.has(f));
   else if (opts.include)
@@ -208,7 +219,7 @@ export async function convertFunctions(
   if (opts.limit) emitFiles = emitFiles.slice(0, opts.limit);
   const emitSet = new Set(emitFiles);
   const emitModuleIds = new Set(emitFiles.map((f) =>
-    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "")));
 
   // Split-crate plan: one crate per package group, merged by strongly
   // connected component (DockFlow packages/client<->lib<->server<->plugins
@@ -384,6 +395,11 @@ export async function convertFunctions(
     }
     env.dynamicImport = (spec: string): string | null => {
       const target = resolver(spec, file);
+      // Host namespace (provided or partial): frontend already named
+      // the partial remainder once; emitting a second loss here was
+      // the double count. Resolve the namespace promise.
+      if (target.kind === "host")
+        return `Value::promise(rt::host(${JSON.stringify(spec)}))`;
       if (!target.resolved || !emitSet.has(target.resolved)) return null;
       const pairs: string[] = [];
       for (const name of infos.get(target.resolved)?.exports.keys() ?? []) {
@@ -396,7 +412,9 @@ export async function convertFunctions(
             && origin.typeNames.has(r.local)) continue;
         const member = sanitizeIdent(r.local === "default" ? "__default" : r.local);
         const path = rustPath(r.moduleId, file);
-        const val = r.kind === "fn" || r.kind === "class"
+        const val = r.kind === "class"
+          ? `(*${path}::__class_${member}).clone()`
+          : r.kind === "fn"
           ? `Value::func(|__a: &[Value]| ${path}::${member}(__a))`
           : r.kind === "mutex" ? `rt::__rt_mutex_get(&${path}::${member})`
           : `(*${path}::${member}).clone()`;
@@ -404,7 +422,24 @@ export async function convertFunctions(
       }
       return `Value::promise(Value::object(vec![${pairs.join(", ")}]))`;
     };
-    const { code, typed, interfaces, init } = emitModule(env, mod, info);
+    let emitted: ReturnType<typeof emitModule>;
+    try { emitted = emitModule(env, mod, info); }
+    catch (e) {
+      // One module's emit crash must not kill the whole conversion:
+      // stub its exports as Undefined and name the loss.
+      losses.push({ tier: "T2", construct: "aot/emit-crash", file,
+        line: 1, message: String(e).slice(0, 200) });
+      const statics = [...info.exports.keys()].map((name) =>
+        `pub static ${sanitizeIdent(name === "default" ? "__default" : name)}: ` +
+        `LazyLock<Value> = LazyLock::new(|| Value::Undefined);`);
+      emitted = { typed: 0, interfaces: 0, init: false, code:
+        `// @generated stub: emit crashed for ${file}\n` +
+        `#![allow(dead_code, non_snake_case, unused)]\n` +
+        `use crate::__slop::rt::Value;\nuse std::sync::LazyLock;\n` +
+        `${statics.join("\n")}\n` +
+        `pub fn __init() -> Value { Value::Undefined }\n` };
+    }
+    const { code, typed, interfaces, init } = emitted;
     if (init) hasInit.add(file);
     typedWrappers += typed; interfacesEmitted += interfaces;
     losses.push(...env.losses);
@@ -413,7 +448,7 @@ export async function convertFunctions(
     // __slop/. Stem collisions (foo.ts + foo.tsx) cannot both be foo.rs:
     // the later one is <stem>.<ext>.rs, named as a loss.
     const relRs = inplaceRsPath(file, emitFiles);
-    if (relRs !== file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, ".rs"))
+    if (relRs !== file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, ".rs"))
       losses.push({ tier: "T1", construct: "aot/inplace-collision", file,
         line: 1, message: `${file} stem collides with another emitted ` +
           `module; emitted as ${relRs} instead of in-place .rs` });
@@ -545,7 +580,7 @@ export async function convertFunctions(
   const initRsFor = (files: string[]): string => {
     // __init paths resolve inside this crate: local segment convention.
     const localIds = new Set(files.map((f) =>
-      f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
+      f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "")));
     const entries = files.map((file) =>
       `    (${rustStr(file)}, &[${initDepsOf(file)
         .map((d) => `${depEnsurePath(file, d)} as fn()`).join(", ")}], ` +
@@ -731,10 +766,10 @@ async function indexTree(root: string, files: string[]): Promise<Map<string, Mod
  *  Stem collisions (foo.ts + foo.tsx in one dir) cannot both be foo.rs;
  *  the first (sorted) keeps foo.rs, later ones are <stem>.<ext>.rs. */
 export function inplaceRsPath(file: string, emitFiles: string[]): string {
-  const stem = file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "");
+  const stem = file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "");
   const ext = file.slice(stem.length + 1);
   const rivals = emitFiles
-    .filter((f) => f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "") === stem)
+    .filter((f) => f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "") === stem)
     .sort();
   return rivals.length > 1 && rivals[0] !== file
     ? `${stem}.${ext}.rs` : `${stem}.rs`;
@@ -839,7 +874,11 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
       }
     } else if (s.k === "classDecl") {
       const scope = { locals: new Set<string>() };
-      lines.push(`pub fn ${sanitizeIdent(s.name)}(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(${emitExpr(env, scope, s.class)}), __args) }`);
+      const id = sanitizeIdent(s.name);
+      // One canonical class object: statics live on it, value
+      // references clone it, the fn item is only the ctor shim.
+      lines.push(`pub static __class_${id}: LazyLock<Value> = LazyLock::new(|| ${emitExpr(env, scope, s.class)});`);
+      lines.push(`pub fn ${id}(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(*__class_${id}).clone(), __args) }`);
     } else if (s.k === "var") {
       for (const d of s.decls) {
         const scope = { locals: new Set<string>() };
@@ -857,15 +896,33 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
             lines.push(`pub fn ${id}_call(__args: &[Value]) -> Value { ${ensure}rt::call_value(&(*${id}).clone(), __args) }`);
           }
         } else {
-          const names: string[] = [];
-          collectPatternNames(d.pattern as never, names);
+          // Bind the pattern once, exactly as a local declaration
+          // does (array index, nested, rename, default, rest and
+          // computed keys all via bindPattern), in one shared tmp:
+          // the initializer, computed keys and defaults evaluate
+          // exactly once, in pattern order, and a default may
+          // reference an earlier binding as the local bindPattern
+          // just bound. Each name then gets its own static of the
+          // same kind a plain declaration would (const: value,
+          // let/var: mutex), extracting from the bound tmp object
+          // (an internal name->value map, not the source value).
+          const collected: string[] = [];
+          collectPatternNames(d.pattern as never, collected);
+          const names = [...new Set(collected)].filter((n) => n !== "_");
           const tmp = `__destructure_${lines.length}`;
-          lines.push(`static ${tmp}: LazyLock<Value> = LazyLock::new(|| ${init});`);
+          const bindScope = { locals: new Set<string>() };
+          const bound = bindPattern(env, bindScope, d.pattern,
+            `(${init})`, true);
+          const pairs = names.map((n) =>
+            `(${rustStr(n)}.to_string(), ${identLocal(n)})`).join(", ");
+          const trace = `if std::env::var_os("SLOP_TRACE_INIT").is_some() { eprintln!("static ${mod.id}#${names.join(",")}"); } `;
+          lines.push(`static ${tmp}: LazyLock<Value> = LazyLock::new(|| { ${trace}${bound} Value::object(vec![${pairs}]) });`);
           for (const n of names) {
-            lines.push(`pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| (*${tmp}).clone().get(${rustStr(n)}));`);
+            const extract = `(*${tmp}).clone().get(${rustStr(n)})`;
+            lines.push(s.kind === "const"
+              ? `pub static ${sanitizeIdent(n)}: LazyLock<Value> = LazyLock::new(|| ${extract});`
+              : `pub static ${sanitizeIdent(n)}: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(${extract}));`);
           }
-          loss(env, "T1", "aot/top-level-destructure",
-            `top-level destructuring (${names.join(", ")}) emitted as per-name extraction by key; array patterns extract by name, not index`);
         }
       }
     } else if (s.k === "export" && s.default) {
@@ -873,7 +930,8 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
       if (s.default.k === "fn") {
         lines.push(`pub fn __default(__args: &[Value]) -> Value { ${ensure}${emitFnBody(env, scope, s.default)} }`);
       } else if (s.default.k === "class") {
-        lines.push(`pub fn __default(__args: &[Value]) -> Value { rt::call_value(&(${emitExpr(env, scope, s.default)}), __args) }`);
+        lines.push(`pub static __class___default: LazyLock<Value> = LazyLock::new(|| ${emitExpr(env, scope, s.default)});`);
+        lines.push(`pub fn __default(__args: &[Value]) -> Value { rt::call_value(&(*__class___default).clone(), __args) }`);
       } else {
         lines.push(`pub static __default: LazyLock<Value> = LazyLock::new(|| ${emitExpr(env, scope, s.default)});`);
       }
@@ -920,9 +978,12 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
     }
   }
 
-  if (initStmts.length) {
+  // Always emit __init (possibly empty): dynamic-import lowering
+  // calls it unconditionally, and data modules (JSON) have no
+  // init statements but are still import targets.
+  {
     const scope = { locals: new Set<string>() };
-    const body = emitStmts(env, scope, initStmts);
+    const body = initStmts.length ? emitStmts(env, scope, initStmts) : "";
     lines.push(`pub fn __init() -> Value { ${body} Value::Undefined }`);
   }
   return { code: lines.join("\n") + "\n", typed, interfaces,
@@ -1166,7 +1227,7 @@ function planSplitCrates(emitFiles: string[],
       if (!idsCache.has(crateName)) {
         const c = crates.find((x) => x.name === crateName)!;
         idsCache.set(crateName, new Set(c.files.map((f) =>
-          f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, ""))));
+          f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, ""))));
       }
       return idsCache.get(crateName)!;
     },
@@ -1222,7 +1283,7 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
     node.set(segs[segs.length - 1]!, leaf);
   };
   const globalIds = new Set(emitFiles.map((f) =>
-    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs)$/, "")));
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml|toml|md|txt)$/, "")));
   for (const c of split.crates) {
     const ident = c.name.replace(/-/g, "_");
     if (c.partitioned) {

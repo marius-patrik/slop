@@ -1,30 +1,26 @@
-Skip to workspace
-┌┐
-Explorer
-└┘
-Source Control
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+[embed: dockview — not renderable in TUI, named loss]
 
-Repository
-
-Diagram
-
-Database
-
-Document
-
-Code
-
-Image
-
-Agent
-
-Browser
-
-Keychain
-
-Terminal
-
-Preferences
+                                                                                          Welcome to Dockflow
+                                                                            Your files, code, git, GitHub, agent, browser,
+                                                                     ┌────────────┐ ┌───────────────┐ ┌──────────────┐ ┌─────────┐
+                                                                     │ Open Files │ │ Start a agent │ │ New document │ │ Search… │
+                                                                     └────────────┘ └───────────────┘ └──────────────┘ └─────────┘
+                                                                          Pick a panel from the sidebar, or search everything.
+  Pick a lookApplies instantly — change it any time in Settings → Profiles.
+  ┌──────────────────────────────────────────────────────────────┐ ┌──────────────────────────────────────────────────────────────┐ ┌──────────────────────────────────────────────────────────────┐
+  │ Dockflow                                                     │ │ VS Code                                                      │ │ Claude                                                       │
+  │ Dockflow default shell, colour and icons.                    │ │ VS Code exactly: 48px activity bar, Dark Modern colours,     │ │ Claude-style warm layout and clay accent.                    │
+  └──────────────────────────────────────────────────────────────┘ └──────────────────────────────────────────────────────────────┘ └──────────────────────────────────────────────────────────────┘
+  ┌──────────────────────────────────────────────────────────────┐ ┌──────────────────────────────────────────────────────────────┐ ┌──────────────────────────────────────────────────────────────┐
+  │ ChatGPT                                                      │ │ macOS                                                        │ │ Windows 11                                                   │
+  │ ChatGPT exact-match: conversations sidebar, centred          │ │ macOS layout: traffic lights, menu bar titlebar, floating    │ │ Windows 11 Fluent: mica surfaces, taskbar-like status bar,   │
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+  │ Windows XP                                                   │ │ Zed                                                          │
+  │ Windows XP Luna: blue gradient taskbar and title bars, green │ │ "Zed exactly: One Dark / One Light colours, project panel,   │
+  └──────────────────────────────────────────────────────────────┘ └──────────────────────────────────────────────────────────────┘
 
 
 
@@ -45,6 +41,10 @@ Preferences
 
 
 
-
-
-
+                                                                           ┌───────────────────────────────────────────────┐
+[object Object]                                                            │            Try a sample workspace             │
+[object Object]                                                            │  Creates a clearly labelled “Sample           │
+[object Object]                                                            │  workspace” folder with a demo document,      │
+[object Object]                                                            │          ┌─────────────────────────┐          │
+[object Object]                                                            │          │ Create sample workspace │          │
+[object Object]                                                            └──────────└─────────────────────────┘──────────┘

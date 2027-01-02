@@ -8,12 +8,12 @@ import type {
   StyleDecl, TypeDecl, VariantStyleDecl,
 } from "../ir";
 import { parseModule, type AstNode } from "./parser";
-import { hostImportLossMessage } from "../host";
+import { HOST_BINDINGS, hostImportLossMessage } from "../host";
 
 export type ImportResolver = (source: string, fromFile: string) =>
   { resolved: string | null; kind: ModuleImport["kind"] };
 
-const ASSET_RE = /\.(css|scss|sass|less|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp3|mp4|webm|wasm|json|md|txt|html)$/i;
+const ASSET_RE = /\.(css|scss|sass|less|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp3|mp4|webm|wasm|md|txt|html)$/i;
 const HOOK_RE = /^use[A-Z0-9]/;
 
 export type CvaDef = {
@@ -26,6 +26,20 @@ export type CvaDef = {
 export type CssClassTable = Record<string,
   { decls: StyleDecl[]; variantDecls: VariantStyleDecl[] }>;
 
+/** One app-CSS selector rule whose subject is not a lone class
+ *  (`[data-shell-region="statusbar"] > [data-shell-element="git-status"]`,
+ *  `@media (max-width: 900px) { ... }`): it cannot flatten into the
+ *  class table, so it travels as data and the runtime matches it
+ *  against node tag/attrs + ancestors at materialize time. Dropping
+ *  these silently lost every attribute-selector chrome rule
+ *  (statusbar shedding, titlebar element height). */
+export type CssSelectorRule = {
+  selector: string;
+  /** enclosing at-rule variant, e.g. "@media (max-width: 900px)" */
+  variant: string | null;
+  decls: StyleDecl[];
+};
+
 class Ctx {
   losses: Loss[] = [];
   cssClasses: CssClassTable = {};
@@ -34,6 +48,8 @@ class Ctx {
   cssClass(name: string) {
     return this.localCssClasses[name] ?? this.cssClasses[name];
   }
+  /** import resolver for dynamic-import loss classification */
+  resolveImport: ImportResolver = () => ({ resolved: null, kind: "host" });
   cvaDefs = new Map<string, CvaDef>();
   /** module-unique const string bindings (className building blocks) */
   constStrings = new Map<string, string>();
@@ -158,9 +174,17 @@ function classExpr(ctx: Ctx, node: AstNode): Expr {
       ctx.loss("T2", `convert/class-member-${m.type}`, m, `unsupported class member ${m.type}`);
     }
   }
-  if (members.length || node.superClass)
+  // Class semantics are implemented in the AOT emitter + runtime
+  // (constructor, fields, methods, accessors, statics, static blocks,
+  // computed keys, class decorators, super construction). The loss
+  // remains only for the named remainder: member decorators and
+  // #private brand checks (private names are stored, not branded).
+  const remainder: string[] = [];
+  if (members.some((m) => m.decorators.length)) remainder.push("member decorators");
+  if (members.some((m) => m.private)) remainder.push("#private brand checks");
+  if (remainder.length)
     ctx.loss("T1", "convert/class", node,
-      "class lowered as data; runtime must implement class/prototype/private semantics", true);
+      `class remainder not implemented: ${remainder.join(", ")}`, true);
   return { k: "class", name: node.id?.name,
     super: node.superClass ? expr(ctx, node.superClass) : undefined,
     members,
@@ -193,9 +217,9 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
         continue;
       }
       if (!decls) {
+        // Loss deferred to resolveUnknownClasses: cross-module CSS
+        // and marker classes resolve there; emitting here was stale.
         if (!st.unknownClasses.includes(cls)) st.unknownClasses.push(cls);
-        ctx.loss("T1", "convert/tailwind-unknown", node,
-          `class '${cls}' outside resolved Tailwind subset; preserved verbatim`, true);
         continue;
       }
       for (const d of decls)
@@ -221,9 +245,9 @@ function styleOf(ctx: Ctx, node: AstNode, classVal: AstNode | undefined,
         continue;
       }
       if (!decls) {
+        // Loss deferred to resolveUnknownClasses: cross-module CSS
+        // and marker classes resolve there; emitting here was stale.
         if (!st.unknownClasses.includes(cls)) st.unknownClasses.push(cls);
-        ctx.loss("T1", "convert/tailwind-unknown", node,
-          `class '${cls}' outside resolved Tailwind subset; preserved verbatim`, true);
         continue;
       }
       for (const d of decls)
@@ -477,6 +501,45 @@ function jsxChildren(ctx: Ctx, children: AstNode[]): Expr[] {
   return out;
 }
 
+/** Statically-known string value of an AST node, or null: literal,
+ * template over static/const parts, `+` concat, a module-unique const
+ * string binding, type assertions erased. Generic constant folding —
+ * used for dynamic-import specifiers so a const/template specifier
+ * lowers to the same literal every later stage resolves. */
+function staticString(ctx: Ctx, node: AstNode): string | null {
+  switch (node?.type) {
+    case "Literal":
+      return typeof node.value === "string" ? node.value : null;
+    case "Identifier":
+      return ctx.constStrings.get(node.name) ?? null;
+    case "TemplateLiteral": {
+      let out = "";
+      for (let i = 0; i < node.quasis.length; i++) {
+        out += node.quasis[i].value.cooked ?? node.quasis[i].value.raw;
+        const e = node.expressions[i];
+        if (e) {
+          const v = staticString(ctx, e);
+          if (v === null) return null;
+          out += v;
+        }
+      }
+      return out;
+    }
+    case "BinaryExpression": {
+      if (node.operator !== "+") return null;
+      const a = staticString(ctx, node.left);
+      const b = staticString(ctx, node.right);
+      return a !== null && b !== null ? a + b : null;
+    }
+    case "TSAsExpression": case "TSSatisfiesExpression":
+    case "TSNonNullExpression": case "TSTypeAssertion":
+    case "ParenthesizedExpression":
+      return staticString(ctx, node.expression);
+    default:
+      return null;
+  }
+}
+
 function expr(ctx: Ctx, node: AstNode): Expr {
   switch (node.type) {
     case "Literal": {
@@ -575,9 +638,43 @@ function expr(ctx: Ctx, node: AstNode): Expr {
     case "SequenceExpression":
       return { k: "seq", exprs: node.expressions.map((e: any) => expr(ctx, e)) };
     case "ImportExpression": {
-      ctx.loss("T1", "convert/dynamic-import", node,
-        "dynamic import() is a host obligation for the runtime", true);
-      return { k: "import", source: expr(ctx, node.source) };
+      // One loss owner per site, named exactly: a statically-known
+      // specifier that resolves to a converted module or a provided
+      // host package is NOT a loss here — the emitting stage resolves
+      // its namespace promise (crate-graph edge / host namespace),
+      // and counting it here too was the double count. The frontend
+      // loss remains only where no stage can resolve it: a truly
+      // dynamic specifier, an unresolved specifier, or a host package
+      // that is partial/missing in the canonical registry.
+      const spec = staticString(ctx, node.source);
+      if (spec === null) {
+        ctx.loss("T1", "convert/dynamic-import", node,
+          "dynamic import() with a non-literal specifier cannot " +
+          "resolve statically; host binding", true);
+        return { k: "import", source: expr(ctx, node.source) };
+      }
+      const r = ASSET_RE.test(spec)
+        ? { resolved: null, kind: "asset" as const }
+        : ctx.resolveImport(spec, ctx.file);
+      if (r.kind === "host") {
+        const pkg = HOST_BINDINGS[spec];
+        if (!pkg)
+          ctx.loss("T1", "convert/dynamic-import", node,
+            `dynamic import('${spec}') has no provided host namespace; ` +
+            `host binding`, true);
+        else if (pkg.tier === "partial"
+            && !(pkg.partialSymbols && pkg.partialSymbols.length === 0))
+          ctx.loss("T1", "convert/dynamic-import", node,
+            `dynamic import('${spec}') resolves to a partial host ` +
+            `namespace: ${pkg.remainder}`, true);
+      } else if (r.kind === "unresolved") {
+        ctx.loss("T1", "convert/dynamic-import", node,
+          `dynamic import('${spec}') cannot resolve to a converted ` +
+          `module; host binding`, true);
+      }
+      // Folded to a literal: module-info crate edges and both emit
+      // stages derive the specifier via staticImportSpecifier.
+      return { k: "import", source: { k: "lit", value: spec } };
     }
     case "MetaProperty":
       if (node.meta?.name === "import") return { k: "importMeta" };
@@ -804,9 +901,36 @@ export type LoweredModule = {
  *  variant; @utility name { } is a Tailwind v4 custom utility class;
  *  nested rules (&:hover, descendants) and @apply expand. */
 export function parseCss(text: string):
-    { classes: CssClassTable; vars: Record<string, string> } {
+    { classes: CssClassTable; vars: Record<string, string>;
+      darkVars: Record<string, string>;
+      selectorRules: CssSelectorRule[] } {
   const classes: CssClassTable = {};
+  const selectorRules: CssSelectorRule[] = [];
   const vars: Record<string, string> = {};
+  const darkVars: Record<string, string> = {};
+  // Custom properties are scoped: only :root/html/@theme definitions
+  // are global defaults, .dark definitions override them in dark,
+  // and .light / conditional (html[data-density=...]) / component
+  // definitions must never poison the global table (a .light
+  // --background recorded last turned the whole shell white).
+  const recordVars = (selector: string, atVariant: string | null,
+      decls: StyleDecl[]) => {
+    const customs = decls.filter((d) => d.property.startsWith("--"));
+    if (!customs.length) return;
+    let target: Record<string, string> | null = null;
+    if (atVariant && /^@(media|supports|container)\b/.test(atVariant)) {
+      if (/prefers-color-scheme:\s*dark/.test(atVariant)) target = darkVars;
+    } else if (/\.dark\b|\[data-theme=["']?dark/.test(selector)) {
+      target = darkVars;
+    } else if (/\.light\b|\[data-theme=["']?light/.test(selector)) {
+      target = null;
+    } else if (/^(:root|html|:host|\*|body)$/.test(selector.trim())
+        || selector.trim() === "@theme" || selector.trim() === "") {
+      target = vars;
+    }
+    if (!target) return;
+    for (const d of customs) target[d.property.slice(2)] = d.value;
+  };
   const clean = text.replace(/\/\*[\s\S]*?\*\//g, "");
 
   const entryFor = (name: string) =>
@@ -846,7 +970,6 @@ export function parseCss(text: string):
     if (!/^(--)?-?[a-z][a-z0-9-]*$/.test(property) || !value) return;
     if (/[`]|\$\{|=>|</.test(value)) return; // JS, not CSS
     decls.push({ property, value });
-    if (property.startsWith("--")) vars[property.slice(2)] = value;
   };
   // Split a rule body into declarations and nested rules.
   const parseBody = (body: string): { decls: StyleDecl[];
@@ -906,6 +1029,7 @@ export function parseCss(text: string):
       if (/\b(function|return|const|let|var|import|export)\b/
           .test(rawSel.replace(/\[[^\]]*\]/g, ""))) continue;
       const sel = rawSel.replace(/\s+/g, " ");
+      recordVars(sel, atVariant, decls);
       const simple = sel.match(
         /^\.([A-Za-z_][\w-]*)(?:::?([a-z-]+)(?:\([^)]*\))?)?$/);
       if (simple) {
@@ -916,6 +1040,20 @@ export function parseCss(text: string):
         for (const cls of subjects)
           addDecls(cls, [atVariant, `selector:${sel}`]
             .filter(Boolean).join(":"), decls);
+        // The rule as data for runtime selector matching: subject
+        // classes alone cannot express attribute/tag/ancestor
+        // conditions, and a subject with no class at all
+        // ([data-shell-element="git-status"]) previously vanished.
+        // The innermost-rule rescan below re-finds @media rules
+        // without their at-rule context; an unconditional copy of a
+        // conditional rule would apply at every width, so it is
+        // dropped when the structured parse already recorded it.
+        if (decls.length && !selectorRules.some((r) =>
+            r.selector === sel
+            && JSON.stringify(r.decls) === JSON.stringify(decls)
+            && (r.variant === atVariant
+              || (atVariant === null && r.variant !== null))))
+          selectorRules.push({ selector: sel, variant: atVariant, decls });
         // Anchor classes (.row:hover .meta): known selector anchors
         // with no declarations of their own.
         for (const m of sel.matchAll(/\.([A-Za-z_][\w-]*)/g))
@@ -931,7 +1069,8 @@ export function parseCss(text: string):
       }
     }
     if (!selectorText.trim()) {
-      // Bare block (style-string fragment): vars already recorded.
+      // Bare block (style-string fragment): vars are local defaults.
+      recordVars("", atVariant, decls);
       for (const [nsel, nbody] of nested) applyRule(nsel, nbody, atVariant);
     }
   };
@@ -948,6 +1087,7 @@ export function parseCss(text: string):
       const variant = `@${name}${rest.trim() ? ` ${rest.trim()}` : ""}`;
       if (parentSel) {
         const { decls, nested } = parseBody(body);
+        recordVars(parentSel, variant, decls);
         for (const cls of subjectClasses(parentSel))
           addDecls(cls, variant, decls);
         for (const [nsel, nbody] of nested)
@@ -958,8 +1098,9 @@ export function parseCss(text: string):
       return;
     }
     if (name === "keyframes" || name.endsWith("keyframes")) return;
-    // @theme/@font-face/@page/@property/...: record vars only.
-    parseBody(body);
+    // @theme vars are global defaults; @font-face/@page/@property
+    // bodies carry no global custom properties.
+    if (name === "theme") recordVars("@theme", null, parseBody(body).decls);
   };
   const parseRules = (text: string, atVariant: string | null) => {
     let i = 0;
@@ -1000,14 +1141,80 @@ export function parseCss(text: string):
       continue;
     applyRule(prelude, rm[2]!, null);
   }
-  return { classes, vars };
+  return { classes, vars, darkVars, selectorRules };
 }
 
 export function lowerModule(id: string, source: string,
                             resolve: ImportResolver,
                             opts: { cssClasses?: CssClassTable;
                               cssVars?: Record<string, string> } = {}): LoweredModule {
+  // JSON imports are data modules (bundler semantics: default export
+  // is the parsed value, top-level keys are named exports), not
+  // host assets — stubbing package.json rendered "[function]".
+  // Text data imports (yaml/toml/md/txt) are raw-string modules
+  // (bundler ?raw semantics; the app parses them itself, e.g.
+  // parseYaml(profile.yaml)). Stubbing them rendered profile
+  // cards as "[object Object]" in the shell tree.
+  if (/\.(ya?ml|toml|md|txt)$/.test(id)) {
+    const body: Stmt[] = [{
+      k: "var", kind: "const",
+      decls: [{ pattern: { k: "name", name: "__text_default" },
+        init: { k: "lit", value: source } }],
+    }, { k: "export",
+      names: [{ local: "__text_default", exported: "default" }],
+      default: { k: "name", name: "__text_default" } }];
+    return {
+      module: { id, imports: [],
+        exports: [{ local: "__text_default", exported: "default" }],
+        types: [], body, losses: [],
+        lineCount: source.split("\n").length },
+      components: [], functions: [],
+    };
+  }
+  if (id.endsWith(".json")) {
+    const toExpr = (v: unknown): Expr =>
+      v === null || typeof v === "string" || typeof v === "number"
+        || typeof v === "boolean"
+        ? { k: "lit", value: v as string | number | boolean | null }
+        : Array.isArray(v)
+          ? { k: "array", items: v.map((item) => ({ expr: toExpr(item) })) }
+          : { k: "object", props: Object.entries(v as object).map(
+              ([key, value]) => ({ key, value: toExpr(value),
+                kind: "init" as const })) };
+    let data: unknown = null;
+    const losses: Loss[] = [];
+    try { data = JSON.parse(source); }
+    catch (e) {
+      losses.push({ tier: "T2", construct: "convert/json-parse",
+        file: id, line: 1, message: `invalid JSON: ${String(e)}` });
+    }
+    const body: Stmt[] = [{
+      k: "var", kind: "const",
+      decls: [{ pattern: { k: "name", name: "__json_default" },
+        init: toExpr(data) }],
+    }];
+    const names = [{ local: "__json_default", exported: "default" }];
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      for (const key of Object.keys(data)) {
+        if (!/^[A-Za-z_$][\w$]*$/.test(key) || key === "default") continue;
+        body.push({ k: "var", kind: "const", decls: [{
+          pattern: { k: "name", name: key },
+          init: { k: "member",
+            object: { k: "name", name: "__json_default" }, name: key },
+        }] });
+        names.push({ local: key, exported: key });
+      }
+    }
+    body.push({ k: "export", names,
+      default: { k: "name", name: "__json_default" } });
+    return {
+      module: { id, imports: [], exports: names, types: [], body,
+        losses, lineCount: source.split("\n").length },
+      components: [], functions: [],
+    };
+  }
   const ctx = new Ctx(id, source);
+  ctx.resolveImport = resolve;
   ctx.cssClasses = opts.cssClasses ?? {};
   ctx.cssVars = {}; // local only; app vars reach emission separately
   // Component-local CSS in style strings: .cls { --x: v; prop: v } and
@@ -1015,7 +1222,7 @@ export function lowerModule(id: string, source: string,
   {
     const local = parseCss(source);
     ctx.localCssClasses = local.classes;
-    Object.assign(ctx.cssVars, local.vars);
+    Object.assign(ctx.cssVars, local.vars, local.darkVars);
   }
   const { program, errors } = parseModule(id, source);
   for (const e of errors)
@@ -1428,10 +1635,30 @@ export function resolveUnknownClasses(modules: Module[]): number {
       e.variantDecls.push(...entry.variantDecls);
     }
   }
-  let resolved = 0;
-  const walk = (x: unknown): void => {
+  // Classes referenced by a selector anywhere (CSS selector rules,
+  // has-[.x:...] arbitrary variants) have styling outside the class
+  // table: those stay named losses. A token defined nowhere and
+  // referenced by no selector is a no-op marker in the original app
+  // too (like group/peer): preserved as --marker, not a loss.
+  const selectorReferenced = new Set<string>();
+  const scanStrings = (x: unknown): void => {
+    if (typeof x === "string") {
+      for (const m of x.matchAll(/\.([A-Za-z_-][\w-]*)/g))
+        selectorReferenced.add(m[1]!);
+      return;
+    }
     if (!x || typeof x !== "object") return;
-    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (Array.isArray(x)) { x.forEach(scanStrings); return; }
+    for (const v of Object.values(x)) scanStrings(v);
+  };
+  for (const mod of modules) {
+    scanStrings(mod.cssClasses ?? {});
+    scanStrings(mod.body);
+  }
+  let resolved = 0;
+  const walk = (x: unknown, mod: Module): void => {
+    if (!x || typeof x !== "object") return;
+    if (Array.isArray(x)) { x.forEach((v) => walk(v, mod)); return; }
     const o = x as Record<string, unknown>;
     if (o.k === "jsx" && o.style) {
       const st = o.style as NodeStyle;
@@ -1441,7 +1668,22 @@ export function resolveUnknownClasses(modules: Module[]): number {
           const { variants, base } = splitVariants(cls);
           const entry = table[base];
           if (!entry || (!entry.decls.length && !entry.variantDecls.length)) {
-            keep.push(cls);
+            if (selectorReferenced.has(base)) {
+              keep.push(cls);
+              if (!mod.losses.some((l) =>
+                  l.construct === "convert/tailwind-unknown"
+                  && l.message.includes(`'${cls}'`)))
+                mod.losses.push({ tier: "T1",
+                  construct: "convert/tailwind-unknown", file: mod.id,
+                  line: 1,
+                  message: `class '${cls}' is selector-referenced but its definition is outside the conversion corpus (runtime-injected/external CSS); preserved verbatim` });
+            } else {
+              resolved++;
+              const marker = { property: "--marker", value: cls };
+              if (variants.length)
+                st.variantDecls.push({ variant: variants.join(":"), ...marker });
+              else st.decls.push(marker);
+            }
             continue;
           }
           resolved++;
@@ -1456,8 +1698,8 @@ export function resolveUnknownClasses(modules: Module[]): number {
         st.unknownClasses = keep;
       }
     }
-    for (const v of Object.values(o)) walk(v);
+    for (const v of Object.values(o)) walk(v, mod);
   };
-  for (const mod of modules) walk(mod.body);
+  for (const mod of modules) walk(mod.body, mod);
   return resolved;
 }

@@ -328,7 +328,10 @@ describe("unknown-classes: generic families + selector-scoped CSS", () => {
       Object.values(x).forEach(walk);
     };
     walk(b.module.body);
-    expect(styles[0].unknownClasses).toEqual(["mystery"]);
+    // mystery: defined nowhere, referenced by no selector -> marker.
+    expect(styles[0].unknownClasses).toEqual([]);
+    expect(styles[0].decls).toContainEqual(
+      { property: "--marker", value: "mystery" });
     expect(styles[0].variantDecls.length).toBeGreaterThan(0);
   });
 });
@@ -399,10 +402,11 @@ describe("dynamic/host child components", () => {
     const app = emitted.find((c) => c.name === "App")!;
     expect(app.code).toContain("crate::support::jsx");
     expect(app.code).toContain("Kind::Icon");
-    // Select alias -> Base UI Root host semantics (behavioural).
+    // Select alias -> Base UI Root: compound interpreter covers
+    // root state/gating, so no host-semantics loss remains for it.
     expect(losses.some((l) => l.construct
       === "wf2/host-component-semantics"
-      && l.message.includes("<Select>"))).toBe(true);
+      && l.message.includes("<Select>"))).toBe(false);
     // Exact Base UI member (Title) carries no host-semantics loss.
     expect(losses.some((l) => l.message.includes("SelectPrimitive.Title")))
       .toBe(false);
@@ -456,7 +460,7 @@ describe("dynamic import", () => {
         useEffect(() => {
           import("./lazy").then((m) => m.default);
           import("i18next").then((m) => m.default);
-          import("qrcode").then((m) => m.default);
+          import("sharp").then((m) => m.default);
         }, []);
         return <div>app</div>;
       }`, resolve);
@@ -466,9 +470,43 @@ describe("dynamic import", () => {
       .filter((l) => l.construct === "wf2/dynamic-import");
     // Only the unprovided host package keeps the named loss.
     expect(losses.length).toBe(1);
-    expect(losses[0]!.message).toContain("qrcode");
+    expect(losses[0]!.message).toContain("sharp");
     const code = emitted.find((c) => c.name === "App")!.code;
     expect(code).toContain("promise_resolved(Value::obj");
     expect(code).toContain('promise_resolved(host("i18next"))');
+    // Frontend stage: resolved local + provided host are not losses
+    // (no double count with the emitting stage); only sharp is.
+    const fe = app.module.losses
+      .filter((l) => l.construct === "convert/dynamic-import");
+    expect(fe.length).toBe(1);
+    expect(fe[0]!.message).toContain("sharp");
+  });
+
+  test("const/template/concat specifiers fold; truly dynamic losses", async () => {
+    const { lowerModule } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const { moduleInfoOf } = await import(
+      "../../packages/kernel/src/convert/aot/module-info");
+    const resolve = (source: string) => source.startsWith(".")
+      ? { resolved: "lazy.ts", kind: "module" as const }
+      : { resolved: null, kind: "host" as const };
+    const m = lowerModule("app.ts", `
+      const spec = "./lazy";
+      const part = "la";
+      export async function load(name: string) {
+        const a = await import(spec);
+        const b = await import(\`./\${part}zy\`);
+        const c = await import("./" + "lazy");
+        const d = await import(name);
+        const e = await import("node:fs");
+        return [a, b, c, d, e];
+      }`, resolve);
+    // Folded specifiers are crate-graph edges like literal imports.
+    expect(moduleInfoOf(m.module).dynamicImports)
+      .toEqual(["./lazy", "node:fs"]);
+    const fe = m.module.losses
+      .filter((l) => l.construct === "convert/dynamic-import");
+    expect(fe.length).toBe(1);
+    expect(fe[0]!.message).toContain("non-literal");
   });
 });

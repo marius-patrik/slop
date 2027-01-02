@@ -103,7 +103,9 @@ export function buildWf1Resolver(modules: Module[]): Wf1Resolver {
       return { reason: `${r.moduleId}#${r.local} has no emitted declaration (type-only or erased)` };
     const path = moduleRustPath(r.moduleId, emitIds).replace(/^crate::/, "crate::wf1::");
     const member = sanitizeIdent(r.local);
-    const target = kind === "fn" || kind === "class"
+    const target = kind === "class"
+      ? `(*${path}::__class_${member}).clone()`
+      : kind === "fn"
       ? `Value::func(|__a: &[Value]| ${path}::${member}(__a))`
       : kind === "mutex"
         ? `__rt_mutex_get(&${path}::${member})`

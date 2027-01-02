@@ -114,9 +114,15 @@ fn node_at<'a>(root: &'a Node, path: &[usize]) -> &'a Node {
 }
 
 fn is_row(n: &Node) -> bool {
-    n.kind == Kind::Row
-        || n.style.flex_direction.as_deref() == Some("row")
-        || n.kind == Kind::Table
+    // CSS flex containers default to row (display:flex with no
+    // flex-direction), same rule as the Rune surface.
+    match n.style.flex_direction.as_deref() {
+        Some("row") | Some("row-reverse") => true,
+        Some("column") | Some("column-reverse") => false,
+        _ => n.kind == Kind::Row || n.kind == Kind::Table
+            || matches!(n.style.display.as_deref(),
+                Some("flex") | Some("inline-flex")),
+    }
 }
 
 fn is_container(n: &Node) -> bool {
@@ -127,8 +133,26 @@ fn is_container(n: &Node) -> bool {
         && !matches!(n.kind, Kind::Text | Kind::Icon | Kind::Image | Kind::Embed)
 }
 
-/// Intrinsic size in cells along (width, height), before flex distribution.
+// Intrinsic size in cells, memoised by node identity: place() asks
+// per child and each answer walks the subtree, which is exponential
+// on deep fragment chains.
+thread_local! {
+    static INTRINSIC_CACHE: std::cell::RefCell<
+        std::collections::HashMap<usize, (u16, u16)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 fn intrinsic(n: &Node) -> (u16, u16) {
+    let key = n as *const Node as usize;
+    INTRINSIC_CACHE.with(|c| {
+        if let Some(v) = c.borrow().get(&key).copied() { return v; }
+        let v = intrinsic_uncached(n);
+        c.borrow_mut().insert(key, v);
+        v
+    })
+}
+
+fn intrinsic_uncached(n: &Node) -> (u16, u16) {
     let pad = n.style.padding.unwrap_or_default();
     let pw = cols(pad.left + pad.right);
     let ph = rows_floor(pad.top) + rows_floor(pad.bottom);
@@ -136,6 +160,9 @@ fn intrinsic(n: &Node) -> (u16, u16) {
     let (mut w, mut h) = match n.kind {
         Kind::Text => {
             let t = n.text.as_deref().unwrap_or("");
+            // Intrinsic = max-content (full length) for cross-axis
+            // and align sizing; flex shrink floors at min-content
+            // (longest word) in place(), so siblings are not starved.
             (t.chars().count() as u16, 1)
         }
         Kind::Button if n.children.is_empty() => {
@@ -153,19 +180,21 @@ fn intrinsic(n: &Node) -> (u16, u16) {
             if n.children.is_empty() {
                 (0, 0)
             } else if is_row(n) {
-                let gap = cols(n.style.gap.unwrap_or(0.0)) * (n.children.len() as u16).saturating_sub(1);
+                let flat = flat_kids(n);
+                let gap = cols(n.style.gap.unwrap_or(0.0)) * (flat.len() as u16).saturating_sub(1);
                 // Child intrinsics computed once: separate w/h passes
                 // recompute the whole subtree per axis (exponential).
                 let kids: Vec<(u16, u16)> =
-                    n.children.iter().map(intrinsic).collect();
+                    flat.iter().map(|c| intrinsic(c)).collect();
                 (
                     kids.iter().fold(gap, |a, k| a.saturating_add(k.0)),
                     kids.iter().map(|k| k.1).max().unwrap_or(0),
                 )
             } else {
-                let gap = rows_floor(n.style.gap.unwrap_or(0.0)) * (n.children.len() as u16).saturating_sub(1);
+                let flat = flat_kids(n);
+                let gap = rows_floor(n.style.gap.unwrap_or(0.0)) * (flat.len() as u16).saturating_sub(1);
                 let kids: Vec<(u16, u16)> =
-                    n.children.iter().map(intrinsic).collect();
+                    flat.iter().map(|c| intrinsic(c)).collect();
                 (
                     kids.iter().map(|k| k.0).max().unwrap_or(0),
                     kids.iter().fold(gap, |a, k| a.saturating_add(k.1)),
@@ -179,7 +208,133 @@ fn intrinsic(n: &Node) -> (u16, u16) {
     if let Some(Length::Px(px)) = n.style.height {
         h = rows(px);
     }
-    (w + pw + border, h + ph + border)
+    let mut w = w + pw + border;
+    if let Some(Length::Px(px)) = n.style.max_width {
+        w = w.min(cols(px));
+    }
+    if let Some(Length::Px(px)) = n.style.min_width {
+        w = w.max(cols(px));
+    }
+    (w, h + ph + border)
+}
+
+/// Height in rows when laid out at `width` cells: wrapping text
+/// takes as many rows as its wrapped lines (intrinsic height is
+/// one row, which overlapped following content in narrow boxes).
+fn height_at_width(n: &Node, width: u16) -> u16 {
+    if let Some(Length::Px(px)) = n.style.height {
+        return rows(px);
+    }
+    let pad = n.style.padding.unwrap_or_default();
+    let border = if n.style.border_width.unwrap_or(0.0) > 0.0 { 2 } else { 0 };
+    let inner_w = width
+        .saturating_sub(cols(pad.left) + cols(pad.right) + border)
+        .max(1);
+    let content = match n.kind {
+        Kind::Text => {
+            let t = n.text.as_deref().unwrap_or("");
+            if matches!(n.style.white_space.as_deref(),
+                Some("nowrap") | Some("pre")) {
+                1
+            } else {
+                // Greedy word wrap, same as paint.
+                let mut lines = 1u16;
+                let mut cur = 0usize;
+                for word in t.split_whitespace() {
+                    let wl = word.chars().count();
+                    if cur == 0 {
+                        cur = wl;
+                    } else if cur + 1 + wl <= inner_w as usize {
+                        cur += 1 + wl;
+                    } else {
+                        lines += 1;
+                        cur = wl;
+                    }
+                    while cur > inner_w as usize {
+                        lines += 1;
+                        cur -= inner_w as usize;
+                    }
+                }
+                lines
+            }
+        }
+        _ if n.children.is_empty() => intrinsic(n).1
+            .saturating_sub(rows_floor(pad.top) + rows_floor(pad.bottom)
+                + border),
+        _ if is_row(n) => flat_kids(n).iter()
+            .map(|c| height_at_width(c, intrinsic(c).0.min(inner_w)))
+            .max().unwrap_or(0),
+        _ => {
+            let flat = flat_kids(n);
+            let gap = rows_floor(n.style.gap.unwrap_or(0.0))
+                * (flat.len() as u16).saturating_sub(1);
+            flat.iter().map(|c| {
+                let cw = match c.style.width {
+                    Some(Length::Px(px)) => cols(px),
+                    _ => intrinsic(c).0.min(inner_w),
+                };
+                height_at_width(c, cw.max(1))
+            }).fold(gap, |a, h| a.saturating_add(h))
+        }
+    };
+    content + rows_floor(pad.top) + rows_floor(pad.bottom) + border
+}
+
+
+/// In-flow visible children with transparent fragments spliced in
+/// (CSS box generation); display:none and absolute children leave
+/// the flow. Paths are tracked separately in `place`.
+fn flat_kids<'a>(n: &'a Node) -> Vec<&'a Node> {
+    let mut out = Vec::new();
+    fn rec<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+        for c in &n.children {
+            if c.style.display.as_deref() == Some("none") { continue; }
+            if matches!(c.style.position.as_deref(),
+                Some("absolute") | Some("fixed")) { continue; }
+            let s = &c.style;
+            let transparent = (c.kind == Kind::Fragment
+                || s.display.as_deref() == Some("contents"))
+                && s.background.is_none() && s.width.is_none()
+                && s.height.is_none() && s.padding.is_none()
+                && s.margin.is_none() && s.gap.is_none()
+                && s.flex_grow.is_none() && s.border_width.is_none()
+                && s.position.is_none();
+            if transparent { rec(c, out); } else { out.push(c); }
+        }
+    }
+    rec(n, &mut out);
+    out
+}
+
+fn flat_kids_paths<'a>(n: &'a Node, base: &[usize])
+    -> Vec<(&'a Node, Vec<usize>)> {
+    let mut out = Vec::new();
+    fn rec<'a>(n: &'a Node, path: &mut Vec<usize>,
+               out: &mut Vec<(&'a Node, Vec<usize>)>) {
+        for (i, c) in n.children.iter().enumerate() {
+            if c.style.display.as_deref() == Some("none") { continue; }
+            path.push(i);
+            let s = &c.style;
+            let transparent = (c.kind == Kind::Fragment
+                || s.display.as_deref() == Some("contents"))
+                && s.background.is_none() && s.width.is_none()
+                && s.height.is_none() && s.padding.is_none()
+                && s.margin.is_none() && s.gap.is_none()
+                && s.flex_grow.is_none() && s.border_width.is_none()
+                && s.position.is_none();
+            if transparent { rec(c, path, out); }
+            else { out.push((c, path.clone())); }
+            path.pop();
+        }
+    }
+    rec(n, &mut base.to_vec(), &mut out);
+    out
+}
+
+/// Grid template -> column weights (fr, fixed px), same grammar as
+/// the Rune surface.
+fn grid_tracks(template: &str) -> Vec<(f32, Option<f32>)> {
+    surface_node::grid_tracks(template)
 }
 
 fn shrink(r: Rect, dx: u16, dy: u16) -> Rect {
@@ -213,6 +368,9 @@ pub fn layout(root: &Node, area: Rect) -> Layout {
 }
 
 pub fn layout_with(root: &Node, area: Rect, state: &TuiState) -> Layout {
+    // Node addresses are reused across resolved trees; the intrinsic
+    // cache is only valid within one layout pass.
+    INTRINSIC_CACHE.with(|c| c.borrow_mut().clear());
     // First pass on the unresolved tree finds focusable paths so focus/
     // hover variant layers can resolve; second pass lays out the
     // resolved tree (variant padding/gap/display changes included).
@@ -246,28 +404,94 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
         return;
     }
     let inner = inner_rect(n, rect);
-    // Absolutely-positioned children leave the flow and place by inset.
+    let kids = flat_kids_paths(n, path);
     let is_abs = |c: &Node| matches!(c.style.position.as_deref(),
         Some("absolute") | Some("fixed"));
-    if n.children.iter().any(is_abs) {
-        let flow: Vec<&Node> = n.children.iter().filter(|c| !is_abs(c)).collect();
-        let _ = flow;
-        for (i, c) in n.children.iter().enumerate() {
-            if !is_abs(c) { continue; }
-            let ins = c.style.inset.unwrap_or_default();
-            let x = match ins.left { Some(Length::Px(px)) => inner.x + cols(px),
-                Some(Length::Percent(p)) => inner.x + (inner.width as f32 * p / 100.0) as u16,
-                _ => inner.x };
-            let y = match ins.top { Some(Length::Px(px)) => inner.y + rows_floor(px),
-                Some(Length::Percent(p)) => inner.y + (inner.height as f32 * p / 100.0) as u16,
-                _ => inner.y };
-            let (iw, ih) = intrinsic(c);
-            let w = match c.style.width { Some(Length::Px(px)) => cols(px), _ => iw };
-            let h = match c.style.height { Some(Length::Px(px)) => rows(px), _ => ih };
-            path.push(i);
-            place(c, Rect { x, y, width: w.min(inner.width), height: h.min(inner.height) }, path, out);
-            path.pop();
+    // Absolutely-positioned children leave the flow and place by inset;
+    // left+right / top+bottom stretch, right/bottom anchor the far edge.
+    for (c, cp) in &kids {
+        if !is_abs(c) { continue; }
+        let ins = c.style.inset.unwrap_or_default();
+        let off = |l: Option<Length>, total: u16, row_axis: bool| -> Option<u16> {
+            match l {
+                Some(Length::Px(px)) => Some(if row_axis { rows_floor(px) } else { cols(px) }),
+                Some(Length::Percent(p)) => Some((total as f32 * p / 100.0) as u16),
+                _ => None,
+            }
+        };
+        let (iw, ih) = intrinsic(c);
+        let left = off(ins.left, inner.width, false);
+        let right = off(ins.right, inner.width, false);
+        let top = off(ins.top, inner.height, true);
+        let bottom = off(ins.bottom, inner.height, true);
+        let w = match c.style.width {
+            Some(Length::Px(px)) => cols(px),
+            Some(Length::Percent(p)) => (inner.width as f32 * p / 100.0) as u16,
+            _ if left.is_some() && right.is_some() =>
+                inner.width.saturating_sub(left.unwrap() + right.unwrap()),
+            _ => iw,
+        }.min(inner.width);
+        let h = match c.style.height {
+            Some(Length::Px(px)) => rows(px),
+            Some(Length::Percent(p)) => (inner.height as f32 * p / 100.0) as u16,
+            _ if top.is_some() && bottom.is_some() =>
+                inner.height.saturating_sub(top.unwrap() + bottom.unwrap()),
+            _ => ih,
+        }.min(inner.height);
+        let x = match (left, right) {
+            (Some(l), _) => inner.x + l,
+            (None, Some(r)) => inner.x + inner.width.saturating_sub(r + w),
+            _ => inner.x,
+        };
+        let y = match (top, bottom) {
+            (Some(t), _) => inner.y + t,
+            (None, Some(b)) => inner.y + inner.height.saturating_sub(b + h),
+            _ => inner.y,
+        };
+        place(c, Rect { x, y, width: w, height: h },
+            &mut cp.clone(), out);
+    }
+    let flow: Vec<&(&Node, Vec<usize>)> =
+        kids.iter().filter(|(c, _)| !is_abs(c)).collect();
+    // Grid: tracks are columns, children fill row-major; single track
+    // stacks every child in the same cell (layout-stack overlay).
+    if n.style.display.as_deref() == Some("grid") || n.kind == Kind::Grid {
+        let tracks = n.style.grid_template_columns.as_deref()
+            .map(grid_tracks).unwrap_or_else(|| vec![(1.0, None)]);
+        if tracks.len() <= 1 {
+            for (c, cp) in &flow {
+                place(c, inner, &mut cp.clone(), out);
+            }
+            return;
         }
+        let gap = cols(n.style.gap.unwrap_or(0.0));
+        let fixed_w: u16 = tracks.iter()
+            .filter_map(|(_, px)| px.map(cols)).sum();
+        let fr_total: f32 = tracks.iter().map(|(fr, _)| fr).sum();
+        let avail = inner.width
+            .saturating_sub(fixed_w + gap * (tracks.len() as u16 - 1));
+        let widths: Vec<u16> = tracks.iter().map(|(fr, px)| match px {
+            Some(w) => cols(*w),
+            None => if fr_total > 0.0 {
+                (avail as f32 * fr / fr_total).floor() as u16
+            } else { 0 },
+        }).collect();
+        let row_gap = rows_floor(n.style.gap.unwrap_or(0.0));
+        let mut y = inner.y;
+        for chunk in flow.chunks(tracks.len()) {
+            let row_h = chunk.iter()
+                .map(|(c, _)| intrinsic(c).1).max().unwrap_or(1)
+                .min(inner.height.saturating_sub(y - inner.y).max(1));
+            let mut x = inner.x;
+            for (j, (c, cp)) in chunk.iter().enumerate() {
+                place(c, Rect { x, y, width: widths[j], height: row_h },
+                    &mut cp.clone(), out);
+                x += widths[j] + gap;
+            }
+            y += row_h + row_gap;
+            if y >= inner.y + inner.height { break; }
+        }
+        return;
     }
     let row = is_row(n);
     let gap = if row {
@@ -276,49 +500,59 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
         rows_floor(n.style.gap.unwrap_or(0.0))
     };
     let main_total = if row { inner.width } else { inner.height };
-    let gaps = gap * (n.children.len() as u16).saturating_sub(1);
-
-    // Main-axis sizes: explicit > flex share of remainder > intrinsic.
-    let mut sizes: Vec<Option<u16>> = Vec::new();
+    let gaps = gap * (flow.len() as u16).saturating_sub(1);
+    // Main-axis base sizes: explicit > flex-basis > intrinsic.
+    // Grow distributes the remainder on top of base; shrink absorbs
+    // overflow proportionally to shrink*base (CSS flex).
+    let mut bases: Vec<u16> = Vec::new();
     let mut flex_total = 0f32;
-    let mut fixed = gaps;
-    for c in &n.children {
-        if matches!(c.style.position.as_deref(), Some("absolute") | Some("fixed")) {
-            sizes.push(Some(0)); continue;
-        }
+    for (c, _) in &flow {
         let explicit = if row { c.style.width } else { c.style.height };
-        let grow = c.style.flex_grow.unwrap_or(0.0);
-        match explicit {
-            Some(Length::Px(px)) => {
-                let s = if row { cols(px) } else { rows(px) };
-                fixed += s;
-                sizes.push(Some(s));
-            }
-            Some(Length::Percent(p)) => {
-                let s = (main_total as f32 * p / 100.0).round() as u16;
-                fixed += s;
-                sizes.push(Some(s));
-            }
-            Some(Length::Flex(f)) => {
-                flex_total += f;
-                sizes.push(None);
-            }
-            _ if grow > 0.0 => {
-                flex_total += grow;
-                sizes.push(None);
-            }
-            _ => {
-                let (iw, ih) = intrinsic(c);
-                let s = if row { iw } else { ih };
-                fixed += s;
-                sizes.push(Some(s));
-            }
-        }
+        let grow = match explicit {
+            Some(Length::Flex(f)) => f,
+            _ => c.style.flex_grow.unwrap_or(0.0),
+        };
+        flex_total += grow;
+        // flex-basis overrides the main size property (CSS flex):
+        // flex-1 (basis 0) with height:100% is a grow item, not a
+        // full-height fixed item crushing its siblings.
+        let base = match c.style.flex_basis {
+            Some(Length::Px(px)) =>
+                if row { cols(px) } else { rows(px) },
+            Some(Length::Percent(p)) =>
+                (main_total as f32 * p / 100.0).round() as u16,
+            _ => match explicit {
+                Some(Length::Px(px)) =>
+                    if row { cols(px) } else { rows(px) },
+                Some(Length::Percent(p)) =>
+                    (main_total as f32 * p / 100.0).round() as u16,
+                _ if grow > 0.0 => 0,
+                _ => {
+                    let (iw, ih) = intrinsic(c);
+                    if row { iw } else {
+                        // Wrapping text height at the width it will
+                        // actually get (max-width capped, else the
+                        // column width), not one row.
+                        let w = match c.style.max_width {
+                            Some(Length::Px(px)) =>
+                                cols(px).min(inner.width),
+                            _ => iw.min(inner.width),
+                        };
+                        height_at_width(c, w.max(1)).max(ih)
+                    }
+                }
+            },
+        };
+        bases.push(base);
     }
+    let fixed: u16 = bases.iter().sum::<u16>() + gaps;
     let remaining = main_total.saturating_sub(fixed);
+    let overflow = fixed.saturating_sub(main_total);
+    let shrink_total: f32 = flow.iter().zip(&bases).map(|((c, _), b)| {
+        c.style.flex_shrink.unwrap_or(1.0) * *b as f32
+    }).sum();
     let mut cursor = if row { inner.x } else { inner.y };
-    // justify-content: center/end shift the whole run when nothing flexes.
-    if flex_total == 0.0 {
+    if flex_total == 0.0 && overflow == 0 {
         match n.style.justify_content.as_deref() {
             Some("center") => cursor += remaining / 2,
             Some("flex-end") | Some("end") => cursor += remaining,
@@ -326,24 +560,31 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
         }
     }
     let parent_align = n.style.align_items.as_deref().unwrap_or("stretch");
-    for (i, c) in n.children.iter().enumerate() {
-        if matches!(c.style.position.as_deref(), Some("absolute") | Some("fixed")) {
-            continue;
-        }
+    for (idx, (c, cp)) in flow.iter().enumerate() {
         let grow = match if row { c.style.width } else { c.style.height } {
             Some(Length::Flex(f)) => f,
             _ => c.style.flex_grow.unwrap_or(0.0),
         };
-        let main = match sizes[i] {
-            Some(s) => s,
-            None => {
-                if flex_total > 0.0 {
-                    (remaining as f32 * grow / flex_total).floor() as u16
-                } else {
-                    0
-                }
-            }
-        };
+        let mut main = bases[idx] as i32;
+        if flex_total > 0.0 && grow > 0.0 {
+            main += (remaining as f32 * grow / flex_total).floor() as i32;
+        }
+        if overflow > 0 && shrink_total > 0.0 {
+            let share = c.style.flex_shrink.unwrap_or(1.0)
+                * bases[idx] as f32 / shrink_total;
+            main -= (overflow as f32 * share).ceil() as i32;
+        }
+        let (iw0, ih0) = intrinsic(c);
+        let floor = if row {
+            // min-content: longest word for text, intrinsic otherwise
+            if c.kind == Kind::Text {
+                c.text.as_deref().unwrap_or("").split_whitespace()
+                    .map(|w| w.chars().count()).max().unwrap_or(0) as u16
+            } else { iw0 }
+        } else { ih0 };
+        let main = main.max(0).max(
+            if bases[idx] > 0 { (floor as i32).min(bases[idx] as i32) }
+            else { 0 }) as u16;
         let (iw, ih) = intrinsic(c);
         let cross_total = if row { inner.height } else { inner.width };
         let cross_intrinsic = if row { ih } else { iw };
@@ -352,7 +593,6 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
             Some(Length::Percent(p)) => Some((cross_total as f32 * p / 100.0).round() as u16),
             _ => None,
         };
-        // align-self on the child overrides the parent's align-items.
         let align = c.style.align_self.as_deref()
             .filter(|a| *a != "auto").unwrap_or(parent_align);
         let (cross, cross_off) = match cross_explicit {
@@ -373,9 +613,7 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
         } else {
             Rect { x: inner.x + cross_off, y: cursor, width: cross, height: main.min(inner.height) }
         };
-        path.push(i);
-        place(c, child_rect, path, out);
-        path.pop();
+        place(c, child_rect, &mut cp.clone(), out);
         cursor += main + gap;
     }
 }
@@ -402,6 +640,8 @@ struct Inherited {
     color: Option<Color>,
     font_weight: Option<u16>,
     italic: bool,
+    /// text-align inherits (welcome centre alignment): 1 centre, 2 right.
+    text_align: u8,
 }
 
 fn node_style(n: &Node, focused: bool, inh: Inherited) -> RStyle {
@@ -494,28 +734,60 @@ pub fn render_buffer(buf: &mut Buffer, root_in: &Node, lay: &Layout, state: &Tui
             font_weight: n.style.font_weight.or(parent_inh.font_weight),
             italic: n.style.font_style.as_deref()
                 .map(|v| v == "italic" || v == "oblique").unwrap_or(parent_inh.italic),
+            text_align: match n.style.text_align.as_deref() {
+                Some("center") => 1,
+                Some("right") | Some("end") => 2,
+                Some(_) => 0,
+                None => parent_inh.text_align,
+            },
         };
         inherited.insert(p.path.clone(), inh);
-        if p.rect.width == 0 || p.rect.height == 0 {
+        // Overflow content clips to the buffer (CSS overflow at the
+        // viewport edge), never panics.
+        let bounds = buf.area;
+        let rect = Rect {
+            x: p.rect.x.min(bounds.x + bounds.width),
+            y: p.rect.y.min(bounds.y + bounds.height),
+            width: p.rect.width.min(
+                (bounds.x + bounds.width).saturating_sub(p.rect.x)),
+            height: p.rect.height.min(
+                (bounds.y + bounds.height).saturating_sub(p.rect.y)),
+        };
+        if rect.width == 0 || rect.height == 0 {
             continue;
         }
         if n.style.visibility.as_deref() == Some("hidden") {
             continue;
+        }
+        // Off-canvas transform (translateY(-200%) skip link): painted
+        // entirely outside its layout box until a focus variant
+        // removes the transform.
+        if let Some(t) = &n.style.transform {
+            let off = ["translateX(", "translateY(", "translate("]
+                .iter().any(|f| {
+                    t.split(f).nth(1)
+                        .map(|rest| rest.split(|c| c == ',' || c == ')')
+                            .filter_map(|a| a.trim().strip_suffix('%'))
+                            .filter_map(|a| a.parse::<f32>().ok())
+                            .any(|p| p.abs() >= 100.0))
+                        .unwrap_or(false)
+                });
+            if off { continue; }
         }
         let focused = focused_path.as_deref() == Some(p.path.as_slice())
             && !focus_styled.contains(&p.path);
         let style = node_style(n, focused, parent_inh);
         // Background fill.
         if n.style.background.is_some() || focused {
-            for y in p.rect.y..p.rect.y + p.rect.height {
-                for x in p.rect.x..p.rect.x + p.rect.width {
+            for y in rect.y..rect.y + rect.height {
+                for x in rect.x..rect.x + rect.width {
                     if let Some(cell) = buf.cell_mut((x, y)) {
                         cell.set_style(style);
                     }
                 }
             }
         }
-        let mut area = p.rect;
+        let mut area = rect;
         if n.style.border_width.unwrap_or(0.0) > 0.0 {
             let mut bs = RStyle::default();
             if let Some(c) = n.style.border_color.or(n.style.color) {
@@ -566,9 +838,9 @@ pub fn render_buffer(buf: &mut Buffer, root_in: &Node, lay: &Layout, state: &Tui
                     && text.chars().count() > area.width as usize && area.width > 1 {
                     text = text.chars().take(area.width as usize - 1).collect::<String>() + "…";
                 }
-                let align = match n.style.text_align.as_deref() {
-                    Some("center") => Alignment::Center,
-                    Some("right") | Some("end") => Alignment::Right,
+                let align = match inh.text_align {
+                    1 => Alignment::Center,
+                    2 => Alignment::Right,
                     _ => Alignment::Left,
                 };
                 let mut para = Paragraph::new(text).style(style).alignment(align);
@@ -930,5 +1202,100 @@ mod tests {
         let ls = losses(&tree);
         assert!(!ls.iter().any(|l| l.construct == "style/variant-extra"),
             "{ls:?}");
+    }
+    #[test]
+    fn fragment_splice_display_none_grid_and_basis() {
+        // Fragment inside a row: children lay out as row items, not a
+        // stacked column; display:none generates nothing; grid tracks
+        // are columns; flex-basis is the base size.
+        let tree: Node = serde_json::from_str(r#"{"kind":"col","children":[
+          {"kind":"row","children":[
+            {"kind":"fragment","children":[
+              {"kind":"text","text":"left"},
+              {"kind":"box","style":{"flex_grow":1},"children":[
+                {"kind":"text","text":"welcome"}]},
+              {"kind":"text","text":"right"}]},
+            {"kind":"text","text":"hidden",
+             "style":{"display":"none"}}]},
+          {"kind":"grid","style":{"display":"grid",
+             "grid_template_columns":"repeat(2, minmax(0, 1fr))"},
+           "children":[
+             {"kind":"text","text":"cell-a"},
+             {"kind":"text","text":"cell-b"}]},
+          {"kind":"row","children":[
+            {"kind":"box","style":{"flex_basis":{"unit":"px","value":80}},
+             "children":[{"kind":"text","text":"basis"}]},
+            {"kind":"box","style":{"flex_grow":1},"children":[
+              {"kind":"text","text":"grow"}]}]}]}"#).unwrap();
+        let snap = snapshot_text(&tree, 60, 10, &TuiState::default());
+        let lines: Vec<&str> = snap.lines().collect();
+        assert!(lines[0].contains("left") && lines[0].contains("welcome")
+            && lines[0].contains("right"), "{snap}");
+        assert!(!snap.contains("hidden"), "{snap}");
+        assert!(lines.iter().any(|l| l.contains("cell-a")
+            && l.contains("cell-b")), "{snap}");
+        assert!(lines.iter().any(|l| l.contains("basis")
+            && l.contains("grow")), "{snap}");
+    }
+    #[test]
+    fn shell_tree_snapshot_shows_welcome_and_sidebar() {
+        std::thread::Builder::new().stack_size(256 << 20)
+            .spawn(shell_tree_inner).unwrap().join().unwrap();
+    }
+    fn shell_tree_inner() {
+        let json = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../.dev/snapshots/shell.tree.json")).unwrap();
+        let tree: Node = serde_json::from_str(&json).unwrap();
+        let mut env = SurfaceEnv::default();
+        env.viewport_width_px = 800.0;
+        env.viewport_height_px = 500.0;
+        env.rem_px = 14.0;
+        for (k, v) in [("main-gap", "4px"), ("sidebar-width", "256px"),
+            ("panel-menu-row-height", "2rem"),
+            ("panel-menu-font-size", "0.875rem"),
+            ("panel-menu-row-padding-x", "0.5rem"),
+            ("panel-menu-row-radius", "0.375rem"),
+            ("panel-menu-row-gap", "0.25rem"), ("icon-size", "1rem"),
+            ("titlebar-height-px", "35px"), ("setup-row-padding-x", "1rem")] {
+            env.customs.insert(k.into(), v.into());
+        }
+        let state = TuiState { env, ..TuiState::default() };
+        let snap = snapshot_text(&tree, 200, 50, &state);
+        let ls = losses_with(&tree, &state);
+        eprintln!("tui losses {}", ls.len());
+        assert!(snap.contains("Welcome to Dockflow"), "{snap}");
+        assert!(snap.contains("Explorer"), "{snap}");
+    }
+
+    #[test]
+    fn flex_default_row_wrapping_text_and_sr_only() {
+        // display:flex with no direction is a row; wrapping text
+        // reserves its wrapped rows; sr-only clip hides the node.
+        let tree: Node = serde_json::from_str(r#"{
+          "kind":"col","children":[
+            {"kind":"box","style":{"display":"flex","gap":8},
+             "children":[
+               {"kind":"text","text":"left"},
+               {"kind":"text","text":"right"}]},
+            {"kind":"box","style":{"max_width":{"unit":"px","value":80}},
+             "children":[
+               {"kind":"text","text":"one two three four five six"}]},
+            {"kind":"text","text":"after"},
+            {"kind":"box","style":{"position":"absolute",
+              "visibility":"hidden",
+              "width":{"unit":"px","value":1},
+              "height":{"unit":"px","value":1}},
+             "children":[{"kind":"text","text":"Skip to workspace"}]}
+          ]}"#).unwrap();
+        let snap = snapshot_text(&tree, 40, 12, &TuiState::default());
+        let lines: Vec<&str> = snap.lines().collect();
+        assert!(lines[0].contains("left") && lines[0].contains("right"),
+            "{snap}");
+        // Wrapped text (10 cols) takes 3 rows, then "after".
+        let after = lines.iter().position(|l| l.contains("after"))
+            .expect("after row");
+        assert!(after >= 4, "after at row {after}\n{snap}");
+        assert!(!snap.contains("Skip to workspace"), "{snap}");
     }
 }

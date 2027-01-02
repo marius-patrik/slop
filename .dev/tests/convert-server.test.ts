@@ -187,6 +187,145 @@ describe("zod transform validation semantics", () => {
     expect(validateSchema(t, " a ").value).toBe("a");
     expect(validateSchema(t, " a ").ok).toBe(true);
   });
+});
+
+describe("zod refine predicates -> exact JSON Schema", () => {
+  const registry = extractRegistry(fixture({
+    "packages/server/src/procedure.ts": `
+export const t = {} as any;
+export const protectedProcedure = {} as any;
+`,
+    "packages/server/src/inputs.ts": `
+import { z } from "zod";
+const SHA_RE = /^[0-9a-f]{64}$/;
+export function isSha(value: string): boolean {
+  return SHA_RE.test(value);
+}
+function guardy(value: string): boolean {
+  if (!value) return false;
+  return value.length > 2;
+}
+export const exactInput = z.object({
+  sha: z.string().refine(isSha, "sha"),
+  nonzero: z.number().refine((value) => value !== 0),
+  ref: z.string().refine((v) => !v.includes("..") && !v.endsWith("/")),
+  repo: z.string().refine((value) => value !== "." && value !== ".."),
+  path: z.string().refine((value) => !value.startsWith("/") && !value.split("/").includes("..")),
+  host: z.string().refine((value) => !value.startsWith("-") && !/\\s/.test(value)),
+  name: z.string().refine((value) => value.trim().length > 0),
+  headers: z.record(z.string(), z.string()).refine((h) => Object.keys(h).length <= 8),
+  kind: z.string().refine((v) => ["a", "b"].includes(v)),
+  even: z.number().refine((v) => v % 2 === 0),
+  tags: z.array(z.string()).refine((v) => v.every((x) => x.length > 0)),
+  bounded: z.number().refine((v) => v >= 1 && v <= 10),
+  cast: z.enum(["a", "b"]).transform((k) => k as "a" | "b"),
+  nonneg: z.number().superRefine((v, ctx) => {
+    if (v < 0) ctx.addIssue({ code: "custom", message: "negative" });
+  }),
+});
+export const oneOfInput = z.object({
+  a: z.string().optional(),
+  b: z.number().optional(),
+}).refine((value) => Object.values(value).filter((entry) => entry !== undefined).length === 1);
+export const crossInput = z.object({
+  x: z.enum(["a", "b"]),
+  y: z.enum(["a", "b"]),
+}).refine((v) => v.x === v.y);
+export const lossyInput = z.object({
+  code: z.string().refine((code) => Buffer.byteLength(code, "utf8") <= 10),
+  guard: z.string().refine(guardy),
+  grid: z.object({ points: z.array(z.number()), u: z.number(), v: z.number() })
+    .refine((doc) => doc.points.length === doc.u * doc.v),
+});
+`,
+    "packages/server/src/files.ts": `
+import { crossInput, exactInput, lossyInput, oneOfInput } from "./inputs";
+import { protectedProcedure, t } from "./procedure";
+export const filesRouter = t.router({
+  exact: protectedProcedure.input(exactInput).query(async () => []),
+  oneOf: protectedProcedure.input(oneOfInput).query(async () => []),
+  cross: protectedProcedure.input(crossInput).query(async () => []),
+  lossy: protectedProcedure.input(lossyInput).query(async () => []),
+});
+`,
+    "packages/server/src/trpc.ts": `
+import { filesRouter } from "./files";
+import { t } from "./procedure";
+export const appRouter = t.router({ files: filesRouter });
+`,
+  }));
+  const byId = new Map(registry.procedures.map((p) => [p.id, p]));
+  const props = (id: string) =>
+    byId.get(id)!.inputSchema!.properties as Record<string, Record<string, unknown>>;
+
+  test("recognisable predicates convert exactly, no refine loss", () => {
+    const p = props("files.exact");
+    expect(p.sha).toMatchObject({ type: "string", pattern: "^[0-9a-f]{64}$" });
+    expect(p.nonzero).toMatchObject({ not: { const: 0 } });
+    expect(p.repo).toMatchObject({ not: { const: "." }, allOf: [{ not: { const: ".." } }] });
+    expect(p.headers).toMatchObject({ maxProperties: 8 });
+    expect(p.kind).toMatchObject({ enum: ["a", "b"] });
+    expect(p.even).toMatchObject({ multipleOf: 2 });
+    expect(p.tags).toMatchObject({ items: { type: "string", minLength: 1 } });
+    expect(p.bounded).toMatchObject({ minimum: 1, maximum: 10 });
+    expect(p.cast).toMatchObject({ enum: ["a", "b"] });
+    expect(p.nonneg).toMatchObject({ minimum: 0 });
+    expect(byId.get("files.exact")!.inputExact).toBe(true);
+  });
+
+  test("converted schemas accept/reject like the predicates", () => {
+    const p = props("files.exact");
+    const ok = (field: string, v: unknown) => validateSchema(p[field]!, v).ok;
+    expect(ok("sha", "a".repeat(64))).toBe(true);
+    expect(ok("sha", "xyz")).toBe(false);
+    expect(ok("nonzero", 0)).toBe(false);
+    expect(ok("nonzero", 3)).toBe(true);
+    expect(ok("ref", "feature/x")).toBe(true);
+    expect(ok("ref", "a..b")).toBe(false);
+    expect(ok("ref", "trailing/")).toBe(false);
+    expect(ok("path", "a/b")).toBe(true);
+    expect(ok("path", "/a")).toBe(false);
+    expect(ok("path", "a/../b")).toBe(false);
+    expect(ok("path", "a/..b")).toBe(true);
+    expect(ok("host", "example.com")).toBe(true);
+    expect(ok("host", "-bad")).toBe(false);
+    expect(ok("host", "has space")).toBe(false);
+    expect(ok("name", "   ")).toBe(false);
+    expect(ok("name", " x ")).toBe(true);
+    expect(ok("headers", { a: "1" })).toBe(true);
+    expect(ok("headers", Object.fromEntries(
+      Array.from({ length: 9 }, (_, i) => [`h${i}`, "v"])))).toBe(false);
+    expect(ok("even", 4)).toBe(true);
+    expect(ok("even", 3)).toBe(false);
+    expect(ok("tags", ["a"])).toBe(true);
+    expect(ok("tags", [""])).toBe(false);
+  });
+
+  test("defined-count and enum cross-field refines convert", () => {
+    const oneOf = byId.get("files.oneOf")!;
+    expect(oneOf.inputExact).toBe(true);
+    expect(validateSchema(oneOf.inputSchema!, { a: "x" }).ok).toBe(true);
+    expect(validateSchema(oneOf.inputSchema!, { b: 1 }).ok).toBe(true);
+    expect(validateSchema(oneOf.inputSchema!, {}).ok).toBe(false);
+    expect(validateSchema(oneOf.inputSchema!, { a: "x", b: 1 }).ok).toBe(false);
+    const cross = byId.get("files.cross")!;
+    expect(cross.inputExact).toBe(true);
+    expect(validateSchema(cross.inputSchema!, { x: "a", y: "a" }).ok).toBe(true);
+    expect(validateSchema(cross.inputSchema!, { x: "a", y: "b" }).ok).toBe(false);
+  });
+
+  test("arbitrary predicates stay T1 with source carried", () => {
+    expect(byId.get("files.lossy")!.inputExact).toBe(false);
+    const refineLosses = registry.losses.filter(
+      (l) => l.construct === "zod-chain/refine");
+    // byte-length, guard-clause named fn, cross-field arithmetic only
+    expect(refineLosses.length).toBe(3);
+    const p = props("files.lossy");
+    expect(String(p.code!["x-slop-refine"])).toContain("byteLength");
+    expect(String(p.guard!["x-slop-refine"])).toContain("guardy");
+  });
+});
+
 // Live dispatch: convert a tRPC fixture whole, then clap + axum + MCP
 // each execute real converted handlers through the one registry.
 describe("live dispatch through the canonical registry", () => {

@@ -23,7 +23,26 @@
 //   named remainder (DB execution, animation, ...) keeps the loss. The
 //   `remainder` text is what the loss message carries.
 
+import type { Expr } from "./ir";
+
 export type HostTier = "provided" | "partial";
+
+/**
+ * The one definition of a statically-known dynamic-import specifier
+ * in lowered IR: a string literal, or a template with only static
+ * parts. Frontend lowering folds const/template/concat specifiers to
+ * a literal before this point, so every stage (crate-graph edges in
+ * module-info, wf1 aot emit, wf2 expr) derives the same specifier
+ * from this function instead of re-deriving it per stage.
+ */
+export function staticImportSpecifier(source: Expr): string | null {
+  if (source.k === "lit" && typeof source.value === "string")
+    return source.value;
+  if (source.k === "template"
+      && source.parts.every((p) => typeof p === "string"))
+    return (source.parts as string[]).join("");
+  return null;
+}
 
 export type HostPackage = {
   tier: HostTier;
@@ -71,10 +90,9 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     note: "createPortal returns a portal node value; flushSync runs the callback",
   },
   "react-dom/client": {
-    tier: "partial",
+    tier: "provided",
     symbols: ["createRoot", "hydrateRoot"],
-    remainder: "DOM mounting is the surface host's job (Rune/TUI), not a DOM root",
-    note: "root object with render/unmount recording the tree",
+    note: "root object records rendered tree for the surface host (Rune/TUI); render/unmount",
   },
   "bun:test": {
     tier: "provided",
@@ -98,16 +116,19 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   "better-auth/react": {
     tier: "partial",
     symbols: ["createAuthClient"],
+    remainder: "live session fetch/auth network flows are not provided; signed-out null session only",
     note: "client object with useSession (null session, signed-out) and actions resolving {data,error}; no network",
   },
   "better-auth/client/plugins": {
     tier: "partial",
     symbols: ["twoFactorClient"],
+    remainder: "two-factor auth flows over the network are not provided; descriptor only",
     note: "plugin descriptor object; auth flows not modelled",
   },
   "@better-auth/passkey/client": {
     tier: "partial",
     symbols: ["passkeyClient"],
+    remainder: "WebAuthn passkey ceremonies are not provided; descriptor only",
     note: "plugin descriptor object; passkey ceremonies not modelled",
   },
   "@trpc/client": {
@@ -115,23 +136,14 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     symbols: ["createTRPCClient", "createTRPCProxyClient", "httpBatchLink",
       "httpLink", "wsLink", "splitLink", "loggerLink", "createWSClient",
       "TRPCClientError"],
+    remainder: "network transport is not provided; procedure proxy resolves null",
     note: "links are descriptors, client is the procedure proxy resolving null; no network",
   },
   "@trpc/tanstack-react-query": {
     tier: "partial",
     symbols: ["createTRPCContext"],
+    remainder: "network transport is not provided; query/mutation options resolve null",
     note: "TRPCProvider fragment, useTRPC procedure proxy: queryOptions/mutationOptions build react-query options resolving null; no network",
-  },
-  "zustand": {
-    tier: "provided",
-    symbols: ["create", "createStore", "useStore"],
-    note: "create()(initializer) stores: selector hook, getState/setState/subscribe; state is the initializer object",
-  },
-  "zustand/middleware": {
-    tier: "partial",
-    symbols: ["persist", "devtools", "subscribeWithSelector", "redux",
-      "createJSONStorage"],
-    note: "middleware passes the initializer through; persist rehydration/write-through not modelled",
   },
   "@tanstack/react-query": {
     tier: "provided",
@@ -209,10 +221,14 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
   "node:crypto": {
     tier: "partial",
     partialSymbols: [],
-    symbols: ["randomUUID", "randomBytes", "createHash", "createHmac",
-      "timingSafeEqual", "default", "*"],
-    remainder: "asymmetric keys/sign/verify/cipher are not provided (no crypto crate in the emitted workspace yet)",
-    note: "SHA-256/512 + HMAC implemented in-tree; random from OS entropy",
+    symbols: ["randomUUID", "randomBytes", "randomInt", "randomFillSync",
+      "getRandomValues", "createHash", "createHmac", "timingSafeEqual",
+      "createCipheriv", "createDecipheriv", "generateKeyPairSync",
+      "createPublicKey", "createPrivateKey", "createSecretKey", "sign",
+      "verify", "diffieHellman", "pbkdf2Sync", "scryptSync", "hkdfSync",
+      "getHashes", "getCiphers", "constants", "default", "*"],
+    remainder: "RSA/DSA/DH-prime key generation and signing, ciphers other than AES-GCM/CBC/CTR/ECB, and X.509 are not provided",
+    note: "in-tree: SHA-1/224/256/384/512, MD5, HMAC, PBKDF2/scrypt/HKDF, AES, Ed25519/X25519/EC P-256 keys (JWK/DER/PEM), ECDSA; random from OS entropy",
   },
   "node:os": {
     tier: "provided",
@@ -331,10 +347,8 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     note: "Pool/Client lifecycle (connect/end/release/on), query envelope with command/sql/params, types parser registry",
   },
   "@trpc/server": {
-    tier: "partial",
-    partialSymbols: ["initTRPC", "experimental_standaloneMiddleware"],
+    tier: "provided",
     symbols: ["initTRPC", "TRPCError", "experimental_standaloneMiddleware"],
-    remainder: "procedure execution/transport is the generated axum registry's job; builders produce procedure data",
     note: "initTRPC builder chain (router/procedure/input/output/query/mutation/use) as data; TRPCError with code/message",
   },
   "sharp": {
@@ -404,10 +418,6 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     tier: "provided",
     symbols: ["Terminal"],
     note: "xterm embed surface with real terminal buffer state: write/writeln ANSI-aware line buffer, resize/clear/reset, buffer.active.getLine, onData listeners",
-  },
-  "@xterm/addon-fit": {
-    tier: "provided", symbols: ["FitAddon"],
-    note: "fit addon surface (proposeDimensions/fit)",
   },
   "@xterm/addon-web-links": {
     tier: "provided", symbols: ["WebLinksAddon"],
@@ -712,6 +722,139 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     note: "WebGPU renderer embed surface with scene state (GPU execution is the surface's job)",
   },
 
+  "drizzle-kit": {
+    tier: "provided", symbols: ["defineConfig"],
+    note: "defineConfig is the identity on the config object",
+  },
+  "@rsbuild/core": {
+    tier: "provided", symbols: ["defineConfig", "mergeRsbuildConfig"],
+    note: "defineConfig identity (function configs invoked with env); mergeRsbuildConfig shallow-merges",
+  },
+  "@rsbuild/plugin-react": {
+    tier: "provided", symbols: ["pluginReact"],
+    note: "plugin descriptor {name, setup} recording its options",
+  },
+  "three/examples/jsm/loaders/OBJLoader.js": {
+    tier: "provided", symbols: ["OBJLoader"],
+    note: "OBJ loader surface (examples/jsm alias of addons/loaders)",
+  },
+  "three/examples/jsm/loaders/GLTFLoader.js": {
+    tier: "provided", symbols: ["GLTFLoader"],
+    note: "GLTF loader surface (examples/jsm alias of addons/loaders)",
+  },
+  "three/examples/jsm/controls/OrbitControls.js": {
+    tier: "provided", symbols: ["OrbitControls"],
+    note: "orbit controls embed surface (examples/jsm alias)",
+  },
+  "three/examples/jsm/controls/TransformControls.js": {
+    tier: "provided", symbols: ["TransformControls"],
+    note: "transform controls embed surface (examples/jsm alias)",
+  },
+  "better-auth/api": {
+    tier: "provided", symbols: ["APIError"],
+    note: "APIError value with status/statusCode/message/body",
+  },
+  "better-auth/plugins": {
+    tier: "provided", symbols: ["twoFactor", "bearer", "admin",
+      "organization", "multiSession", "openAPI", "jwt", "anonymous",
+      "magicLink", "emailOTP", "phoneNumber", "username", "captcha",
+      "genericOAuth", "oneTap", "siwe", "customSession"],
+    note: "plugin descriptor objects {id, options} the auth builder consumes as data",
+  },
+  "better-auth/adapters/drizzle": {
+    tier: "provided", symbols: ["drizzleAdapter"],
+    note: "adapter descriptor {id: 'drizzle', db, config} consumed as data by the auth builder",
+  },
+  "@better-auth/passkey": {
+    tier: "provided", symbols: ["passkey"],
+    note: "passkey plugin descriptor {id: 'passkey', options}",
+  },
+  "better-auth/crypto": {
+    tier: "provided", symbols: ["hashPassword", "verifyPassword"],
+    note: "scrypt password hashing (N=16384,r=16,p=1,dkLen=64, salt:key hex) implemented in-tree",
+  },
+  "@trpc/server/adapters/fetch": {
+    tier: "provided", symbols: ["fetchRequestHandler"],
+    note: "dispatches the fetch Request to router procedure values, JSON envelope, onError/createContext honoured",
+  },
+  "node:dns/promises": {
+    tier: "provided",
+    symbols: ["default", "*", "lookup", "resolve", "resolve4",
+      "resolve6", "resolveAny", "resolveCname", "resolveMx",
+      "resolveNs", "resolvePtr", "resolveSoa", "resolveSrv",
+      "resolveTxt", "reverse", "getServers", "setServers"],
+    note: "system resolver via std ToSocketAddrs (lookup/resolve4/resolve6/reverse); record-type queries resolve through the same resolver where the OS exposes them",
+  },
+  "node:dns": {
+    tier: "provided",
+    symbols: ["default", "*", "lookup", "resolve", "resolve4",
+      "resolve6", "reverse", "getServers", "setServers"],
+    note: "callback form of node:dns/promises over the system resolver",
+  },
+  "node:dgram": {
+    tier: "provided",
+    symbols: ["default", "*", "createSocket", "Socket"],
+    note: "real UDP socket over std::net::UdpSocket: bind/send/message events/close/address",
+  },
+  "node:async_hooks": {
+    tier: "provided",
+    symbols: ["AsyncLocalStorage", "AsyncResource", "executionAsyncId",
+      "triggerAsyncId", "default", "*"],
+    note: "AsyncLocalStorage run/getStore/enterWith/disable over a thread-local context stack",
+  },
+  "simple-git": {
+    tier: "provided", symbols: ["simpleGit", "default"],
+    note: "git CLI wrapper: raw/status/add/commit/log/branch/checkout/pull/push/fetch/diff/revparse spawn the configured git binary in baseDir",
+  },
+  "cbor-x": {
+    tier: "provided",
+    symbols: ["Encoder", "Decoder", "encode", "decode", "default", "*"],
+    note: "CBOR codec in-tree: major types, definite/indefinite lengths, tags, float16/32/64, byte/text strings, arrays/maps",
+  },
+  "@noble/hashes/sha2.js": {
+    tier: "provided", symbols: ["sha256", "sha512", "sha384", "sha224"],
+    note: "SHA-2 family in-tree; callable with .create()/.outputLen shape",
+  },
+  "@noble/hashes/hkdf.js": {
+    tier: "provided", symbols: ["hkdf"],
+    note: "HKDF over HMAC-SHA-256 (extract+expand)",
+  },
+  "@noble/hashes/blake2.js": {
+    tier: "provided", symbols: ["blake2b", "blake2s"],
+    note: "BLAKE2b/BLAKE2s in-tree with key/salt/person parameters",
+  },
+  "@noble/hashes/argon2.js": {
+    tier: "provided",
+    symbols: ["argon2id", "argon2idAsync", "argon2i", "argon2d"],
+    note: "Argon2 (d/i/id) in-tree over BLAKE2b-long compression",
+  },
+  "@noble/ciphers/salsa.js": {
+    tier: "provided",
+    symbols: ["hsalsa", "salsa20", "xsalsa20", "xsalsa20poly1305"],
+    note: "Salsa20 core + HSalsa20 subkey + XSalsa20-Poly1305 secretbox in-tree",
+  },
+  "@noble/ciphers/chacha.js": {
+    tier: "provided",
+    symbols: ["chacha20", "xchacha20", "chacha20poly1305",
+      "xchacha20poly1305", "hchacha20"],
+    note: "ChaCha20 core + HChaCha20 subkey + (X)ChaCha20-Poly1305 AEAD in-tree",
+  },
+  "@use-gesture/react": {
+    tier: "provided",
+    symbols: ["useGesture", "useDrag", "useMove", "useHover",
+      "useScroll", "useWheel", "usePinch", "createUseGesture"],
+    note: "gesture hooks return bind props wiring pointer events to the handlers with movement/velocity state",
+  },
+  "fast-check": {
+    tier: "provided", symbols: ["*"],
+    anySymbol: true,
+    note: "property testing: arbitraries (integer/nat/float/string/boolean/array/record/oneof/option/constant), assert/property runner with seeded generation and shrinking by regeneration",
+  },
+  "matter-js": {
+    tier: "provided", symbols: ["default", "*"],
+    note: "2D rigid-body embed physics: Engine gravity/integration, Bodies rectangles/circles, Composite add/remove, Body setters, Constraint springs, collisionStart events, Query.point, Sleeping",
+  },
+
   // Named remainders: real semantics need a native binary, a live
   // network service, or a browser-only API. Partial tier keeps the
   // loss, naming exactly why, per package.
@@ -726,9 +869,8 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     note: "named-impossible: WebGPU",
   },
   "@vscode/ripgrep": {
-    tier: "partial", anySymbol: true, symbols: ["default", "*"],
-    remainder: "ships a native ripgrep binary",
-    note: "named-impossible: native binary",
+    tier: "provided", symbols: ["rgPath", "default", "*"],
+    note: "rgPath resolves ripgrep on PATH (env override, fallback \"rg\")",
   },
   "@parcel/watcher": {
     tier: "partial", anySymbol: true, symbols: ["default", "*"],
@@ -746,9 +888,17 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     note: "named-impossible: browser canvas/WASM",
   },
   "ai": {
-    tier: "partial", anySymbol: true, symbols: ["default", "*"],
-    remainder: "model provider calls are live network services with credentials",
-    note: "named: external AI provider transport",
+    tier: "partial",
+    symbols: ["tool", "stepCountIs", "convertToModelMessages",
+      "generateText", "streamText", "generateObject", "streamObject",
+      "createUIMessageStream", "createUIMessageStreamResponse",
+      "toUIMessageStream", "DefaultChatTransport", "jsonSchema",
+      "zodSchema", "dynamicTool", "hasToolCall", "smoothStream"],
+    partialSymbols: ["generateText", "streamText", "generateObject",
+      "streamObject", "createUIMessageStreamResponse",
+      "toUIMessageStream", "DefaultChatTransport"],
+    remainder: "model provider calls are live network services with credentials; tool/stepCountIs/convertToModelMessages are pure and provided",
+    note: "pure helpers provided; provider transport named",
   },
   "@ai-sdk/openai-compatible": {
     tier: "partial", anySymbol: true, symbols: ["default", "*"],
@@ -776,34 +926,144 @@ export const HOST_BINDINGS: Record<string, HostPackage> = {
     note: "named: database wire protocol",
   },
   "@agentclientprotocol/sdk": {
-    tier: "partial", anySymbol: true, symbols: ["default", "*"],
-    remainder: "agent protocol transport to a live agent process is not provided",
-    note: "named: external protocol transport",
+    tier: "provided",
+    symbols: ["methods", "PROTOCOL_VERSION", "ndJsonStream",
+      "client", "agent"],
+    note: "ACP JSON-RPC client/agent builders over NDJSON streams (node/web/message transports): nested method constants, onRequest/onNotification handlers, request/notify peer, error replies",
   },
   "@modelcontextprotocol/server": {
-    tier: "partial", anySymbol: true, symbols: ["default", "*"],
-    remainder: "MCP server transport (stdio/HTTP to a live client) is not provided",
-    note: "named: external protocol transport",
+    tier: "provided",
+    symbols: ["McpServer", "InMemoryTransport", "createMcpHandler"],
+    note: "MCP JSON-RPC server: tool/resource/prompt registry, initialize/tools/resources/prompts dispatch, InMemoryTransport pair, streamable-HTTP createMcpHandler fetch handler",
   },
   "cordis": {
-    tier: "partial", anySymbol: true, symbols: ["default", "*"],
-    remainder: "plugin runtime service injection graph is not provided",
-    note: "named: plugin runtime",
+    tier: "provided",
+    symbols: ["default", "Context", "Service", "FiberState"],
+    note: "plugin runtime: Context.use fibers (PENDING/ACTIVE/...), inject-gated activation, Service registration via super(ctx, name), disposers/effects, Standard Schema config validation, dependent unload/reload",
   },
   "ag-psd": {
-    tier: "partial", anySymbol: true, symbols: ["default", "*"],
-    remainder: "PSD layer compositing needs a canvas implementation",
-    note: "named: canvas-bound PSD codec",
+    tier: "provided",
+    symbols: ["readPsd", "writePsdBuffer", "writePsd",
+      "initializeCanvas"],
+    note: "PSD/PSB imageData codec: layer tree/groups, blend modes, opacity/hidden, raw/RLE/ZIP channel data, composite; canvas-mode layer surfaces and adjustment/text/smart-object preservation are not provided",
   },
   "pdfjs-dist": {
-    tier: "partial", anySymbol: true, symbols: ["default", "*"],
-    remainder: "PDF rendering/text extraction worker is not provided (pdf-lib create/load is)",
-    note: "named: PDF renderer worker",
+    tier: "partial",
+    symbols: ["getDocument", "GlobalWorkerOptions", "TextLayer",
+      "version"],
+    partialSymbols: ["TextLayer"],
+    remainder: "canvas page rendering and full DOM TextLayer rendering are not provided; document load, text extraction, outline/destinations, metadata and viewport geometry are provided",
+    note: "PDF text extraction + document structure provided; canvas rendering named",
   },
   "pdfjs-dist/legacy/build/pdf.mjs": {
+    tier: "partial",
+    symbols: ["getDocument", "GlobalWorkerOptions", "TextLayer",
+      "version"],
+    partialSymbols: ["TextLayer"],
+    remainder: "canvas page rendering and full DOM TextLayer rendering are not provided; document load, text extraction, outline/destinations, metadata and viewport geometry are provided",
+    note: "PDF text extraction + document structure provided; canvas rendering named",
+  },
+  "bun:sqlite": {
     tier: "partial", anySymbol: true, symbols: ["default", "*"],
-    remainder: "PDF rendering/text extraction worker is not provided (pdf-lib create/load is)",
-    note: "named: PDF renderer worker",
+    remainder: "SQLite database engine (file format + SQL execution) is not provided in-tree",
+    note: "named: embedded database engine",
+  },
+  "node:vm": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "evaluating arbitrary JavaScript needs a JS engine, which the converted app deliberately does not embed",
+    note: "named-impossible: JS engine",
+  },
+  "qrcode": {
+    tier: "provided", symbols: ["default", "*"],
+    note: "QR encoder (optimal numeric/alphanumeric/byte segmentation, Reed-Solomon, mask penalty selection, versions 1-40, L/M/Q/H) with PNG dataURL/buffer/file, SVG and terminal renderers",
+  },
+  "jsqr": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "QR decoding from camera pixels (locator/detector/decoder) is not provided in-tree",
+    note: "named: QR decoder",
+  },
+  "@zxcvbn-ts/core": {
+    tier: "provided",
+    symbols: ["ZxcvbnFactory", "zxcvbn", "zxcvbnAsync"],
+    note: "zxcvbn estimator: dictionary/l33t/reverse/repeat/sequence/spatial/date/recent-year matchers, minimum-guesses search, score/feedback/crack-times (core ships no language dictionaries; common-password/word dictionary embedded)",
+  },
+  "exceljs": {
+    tier: "provided", symbols: ["default", "*"],
+    note: "XLSX workbook read/write: worksheets/cells/rows/columns, styles, formulas, hyperlinks, merges, tables, conditional formatting, data validation, page setup/views, defined names, core properties; addImage drawings, CSV and streaming workbook modes are not provided",
+  },
+  "pptxgenjs": {
+    tier: "provided", symbols: ["default", "*"],
+    note: "PPTX generation: layouts/theme, slides with text runs, shapes (incl. custGeom), images, tables, charts with embedded workbook, media, notes, backgrounds/slide numbers",
+  },
+  "@univerjs/presets": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Univer spreadsheet engine/rendering is a browser canvas application, not provided",
+    note: "named: browser spreadsheet engine",
+  },
+  "@univerjs/preset-sheets-core": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Univer spreadsheet engine/rendering is a browser canvas application, not provided",
+    note: "named: browser spreadsheet engine",
+  },
+  "@univerjs/preset-sheets-core/locales/en-US": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Univer locale bundle for the browser spreadsheet engine, not provided",
+    note: "named: browser spreadsheet engine",
+  },
+  "clipper2-wasm/dist/es/clipper2z.js": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Clipper2 polygon clipping is a WASM module; no in-tree polygon clipper yet",
+    note: "named: WASM geometry kernel",
+  },
+  "harfbuzzjs": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "HarfBuzz text shaping is a WASM/native shaping engine, not provided in-tree",
+    note: "named: text shaping engine",
+  },
+  "seti-icons": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Seti icon theme data (file-icon mapping + SVG set) is not extracted at conversion time yet",
+    note: "named: icon theme data",
+  },
+  "mermaid": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Mermaid diagram parsing/layout/rendering is not provided in-tree",
+    note: "named: diagram renderer",
+  },
+  "@mercuryworkshop/wisp-js/server": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Wisp websocket proxy server transport is not provided",
+    note: "named: proxy transport",
+  },
+  "@mercuryworkshop/wisp-js/client": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Wisp websocket proxy client transport is not provided",
+    note: "named: proxy transport",
+  },
+  "@salusoft89/planegcs": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "PlaneGCS constraint solver is a WASM module, not provided in-tree",
+    note: "named: WASM constraint solver",
+  },
+  "@tauri-apps/api/core": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Tauri native IPC bridge exists only inside the Tauri shell, not in the converted app",
+    note: "named-impossible: native shell IPC",
+  },
+  "@tauri-apps/api/event": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Tauri native event bridge exists only inside the Tauri shell",
+    note: "named-impossible: native shell IPC",
+  },
+  "@tauri-apps/api/window": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Tauri native window control exists only inside the Tauri shell",
+    note: "named-impossible: native shell IPC",
+  },
+  "@tauri-apps/plugin-updater": {
+    tier: "partial", anySymbol: true, symbols: ["default", "*"],
+    remainder: "Tauri updater plugin exists only inside the Tauri shell",
+    note: "named-impossible: native shell IPC",
   },
 
 };

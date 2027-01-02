@@ -14,19 +14,83 @@
 - [ ] Blood whole-app gate: macro expansion, Value/rt port or typed
       emission, effects derivation (PRD §15). Fixture proof green.
 - [ ] Full app shell converted, Rune + TUI screenshots, pixel diff vs
-      React same state. Iteration 2 (2027-01-02): 501 nodes, 0 Custom
-      placeholders (dynamic component values materialize: Renderer x18,
-      ShellBar x3, SortableContext x4, Dockview embed + onReady,
-      providers), 54 text nodes with real i18n (entry i18nReady
-      awaited, dynamic import() resolves namespace), root 800x500
-      theme bg #010101, snapshots in .dev/snapshots/ (shell.tree.json,
-      tui-shell.txt, rune-shell.png). Pixel diff vs React shell:
-      exact 19.86% (was 40.55% on mostly-black frame), near<=8
-      91.83% (was 89.09%), MAE 7.21 (was 11.88). Remaining ranked:
-      Rune/TUI layout fidelity (grid-as-col, flex grow/basis heights
-      overflow, extra-style var() heights unresolved, absolute inset
-      calc), Dockview panel materialization, host register* stubs,
-      variant-extra losses 186.
+      React same state. Iteration 4 (2027-01-02): same-state React
+      reference captured (real App, headless Chrome, 800x500@2x,
+      signed-out/no-workspace/defaults; react-pixel.mjs shell mode).
+      Fixed: wrapping-text height (unitless line-height was 1.4px),
+      skip link hidden at rest (app CSS scan, sr-only/transform),
+      welcome placement (heading y 258 -> 52 logical), sidebar row
+      28px, embed badge clipped in box, Dockflow version real.
+      Pixel diff vs same-state reference: exact 20.84%, near<=8
+      81.99%, MAE 17.263 — not identical. Ranked remaining: dynamic
+      Renderer/icon component resolution (menubar/omnibar/sidebar
+      icons empty, profile-picker grid empty), SidebarMenuButton
+      cva style path (labels clipped), responsive shedding at
+      800px (React sheds sidebar/footer, converted does not),
+      empty GlobalToolbar bar, titlebar version clipped,
+      statusbar stray text, embed badge overlaps heading edge.
+      Rune losses 110, TUI 289. Snapshots from desktop DockFlow
+      checkout (newer CSS than VM reference checkout).
+      Iteration 5 approach (Patrik 2027-01-02): stop screenshot
+      defect-chasing, geometry-driven convergence. React reference
+      element geometry+computed styles (react-pixel.mjs probe:
+      identity path, box, display/flex/grid/overflow/line-height)
+      vs converted Rune boxes (snap JSON beside rune-shell.png),
+      matched by tree identity, deltas clustered by cause
+      (flex/grid/var/responsive/icon/cva), fix mechanism once per
+      cluster, re-measure numerically each iteration:
+      `node .dev/snapshots/pixel-diff.mjs geometry`.
+      Baseline (iter4 tree): reactBoxes 57, runeBoxes 0 (snap JSON
+      not yet captured), tree 498 nodes / 5 icons / 53 texts,
+      missingTexts 27 (menubar File/Edit/View/Window/Help,
+      omnibar, profile-picker cards). Pixel exact 20.84% is a
+      summary only; delta table is the work list.
+      Iter5 measured (2027-01-02, VM build jobs=1, desktop/Mac
+      SSH down, same VM DockFlow checkout both sides): before
+      pixel exact 21.69% near 82.10% MAE 16.91, matched boxes
+      29/57, dx mean/max 114.3/225.3, dy 156.9/317.2, dw
+      12.9/42.7, dh 7.9/96.5, missingTexts 27, tree 379
+      nodes/12 icons/36 texts. Top cluster: profile cards
+      "[object Object]" x6 — root cause text data imports
+      (.yaml profile manifests) stubbed; fixed once in
+      frontend lower (yaml/toml/md/txt raw-string modules,
+      EMIT_EXTS, shell inScope). After: exact 23.11% near
+      81.51% MAE 17.42 (content present, misplaced), matched
+      44/57, dx 113.2/228.7, dy 63.6/317.2, dw 13.5/65.5,
+      dh 9.8/96.5, missingTexts 12, tree 435/12/52.
+      Clusters ranked: responsive/position 36 (dx ~-122
+      column offset + dy scroll-height), height 7, missing
+      menubar/omnibar texts (File/Edit/View/Window/Help,
+      search, ctrl+k), titlebar version, zed description.
+      Iter5 mechanism fixes landed: dynamic component values
+      materialize (registry Renderer/icon-map/render-prop; wf1 JSX
+      emitted tag name as string), viewport env
+      (innerWidth/matchMedia at 800x500), app-CSS selector rules,
+      custom breakpoints, promise child renders nothing,
+      surface-rune row derivation. After-measurement owed:
+      desktop emit/build/snap same checkout for both, geometry
+      delta table + pixel %.
+      Iter6 measured (2027-01-02, VM jobs=1-2, desktop/Mac SSH
+      down, same VM DockFlow checkout both sides): matched
+      52/57, dx mean/max 35.5/240.2, dy 41.1/317.2, dw
+      12.9/103.5, dh 8.7/96.5, missingTexts 4 (ctrl+k, k, zed
+      description, "0 of 5 done" split), tree 456 nodes/21
+      icons/61 texts, pixel exact 25.05% near 79.79% MAE
+      18.97. Clusters: small 22, flow/order 13,
+      responsive/position 9, height 7, flex/width 1.
+      Mechanism fixes: spread-carried children survive
+      self-closing forwards (menubar/omnibar texts back),
+      closed compound Root gates Portal/Popup content,
+      margin-inline:auto centres width-capped box, useState/
+      useRef initializers evaluate lazily on first render
+      (render-local captures; sidebar auto-collapse at 800px
+      now fires, centre column 544 -> 800), dynamic element
+      __style declarations applied instead of parked in attrs
+      (menubar row). Ranked remaining: omnibar internal stack
+      (workspace/search y negative), welcome column top
+      offset dy ~-22, profile grid row/column placement (zed
+      card), flex-wrap row (export settings), skip-link
+      visible, ctrl+k kbd missing.
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
@@ -42,12 +106,18 @@
 - [ ] Non-existing language example, both directions.
 - [ ] Identical-to-React fidelity: remaining style/host/motion losses
       ranked by screen impact.
-- [ ] Whole components crate compile without OOM (bin partitioning);
-      single 212 MB crate check on desktop exceeded 25 min.
-- [ ] Losses remaining 2,418 total (2027-01-02): icon-paths 555,
-      custom-hook-host 226, host-import 195, dynamic-import 147x2
-      stages, host-component-semantics 141, top-level-destructure
-      132, tagged-template 129, regex 107.
+- [ ] Whole components crate cargo check clean (single
+      wf2-components crate OOM-killed in 6 GB VM 2027-01-02 iter5,
+      zero compile errors before kill, desktop SSH down — rerun on
+      desktop or partition components crate like functions bins).
+- [ ] Losses remaining 483 total (2027-01-02 iter5, two VM recounts
+      byte-identical bundle f09115bb, functions bins cargo clean):
+      host-import 118 (sharp 61, pg 17, embedded-postgres 6, named
+      DB/network/browser/native), dynamic-import 78 across stages,
+      host-component-semantics 36, wf2/host-binding 24,
+      wf2/host-embed 23, asset-import 18, namespace-value 17,
+      assign-target 17, suspense-fallback 16, super 15, zod refine
+      13, wf1-stub 13, rest <=9 each named in losses.json.
 
 ## Housekeeping
 

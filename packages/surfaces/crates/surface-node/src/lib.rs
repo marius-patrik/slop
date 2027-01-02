@@ -18,9 +18,10 @@ pub use motion::{
     Easing, TransitionSpec,
 };
 pub use resolve::{
-    css_color, css_length, css_px, eval_css_length, resolve_css_vars,
+    css_color, css_length, grid_tracks, css_px, eval_css_length, resolve_css_vars,
     resolve_light_dark, resolve_style, resolve_tree_counts, resolved_tree,
-    split_top, split_ws_top, CssVal, NodeState, ResolvedStyle, SurfaceEnv,
+    split_top, split_ws_top, compound_apply, compound_tree, CssVal,
+    NodeState, ResolvedStyle, SurfaceEnv,
 };
 
 pub type Attrs = BTreeMap<String, serde_json::Value>;
@@ -136,6 +137,11 @@ pub struct Style {
     pub padding: Option<Edges>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<Edges>,
+    /// margin-inline: auto (centres a max-width-capped box).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub margin_inline_auto: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub margin_block_auto: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<Length>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
