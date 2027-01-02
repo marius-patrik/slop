@@ -29,6 +29,9 @@ export type EmitHooks = {
    * lets the component layer propagate its child-context stack and
    * owner instance into that thread. Default: plain spawn_async. */
   asyncSpawn?: (body: string, ctx: EmitCtx) => string;
+  /** Dynamic import() with a literal specifier -> Rust promise
+   *  expression, or null to keep the named host-obligation loss. */
+  dynamicImport?: (specifier: string, ctx: EmitCtx) => string | null;
 };
 
 export class EmitCtx {
@@ -693,9 +696,23 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "seq":
       return `{ ${e.exprs.map((x) => `let _ = ${emitExpr(x, ctx)};`).join(" ")} ` +
         `${e.exprs.length ? emitExpr(e.exprs[e.exprs.length - 1]!, ctx) : "Value::Undefined"} }`;
-    case "import":
-      ctx.loss("T1", "wf2/dynamic-import", "dynamic import via host binding");
+    case "import": {
+      const spec = e.source.k === "lit" && typeof e.source.value === "string"
+        ? e.source.value
+        : e.source.k === "template"
+          && e.source.parts.every((part) => typeof part === "string")
+          ? e.source.parts.join("") : null;
+      if (spec !== null && ctx.hooks.dynamicImport) {
+        const hit = ctx.hooks.dynamicImport(spec, ctx);
+        if (hit) return hit;
+      }
+      ctx.loss("T1", "wf2/dynamic-import", spec !== null
+        ? `dynamic import('${spec}') has no emitted module or ` +
+          `provided host namespace; host binding`
+        : "dynamic import() with a non-literal specifier cannot " +
+          "resolve statically; host binding");
       return `host("import").call(&[${emitExpr(e.source, ctx)}])`;
+    }
     case "importMeta":
       ctx.loss("T1", "wf2/import-meta", "import.meta as host object");
       return `host("import.meta")`;

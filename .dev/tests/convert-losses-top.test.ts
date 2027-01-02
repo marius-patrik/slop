@@ -204,8 +204,8 @@ describe("dynamic class/style + style-value resolution", () => {
   });
 
   test("rendered tree: runtime table + style object + inherited var", async () => {
-    const { emitCrate } = await import("../src/convert/aot-components/emit");
-    const { lowerModule } = await import("../src/convert/frontend/lower");
+    const { emitCrate } = await import("../../packages/kernel/src/convert/aot-components/emit");
+    const { lowerModule } = await import("../../packages/kernel/src/convert/frontend/lower");
     // The class literal a caller passes lives in the corpus, which is
     // what the runtime table is harvested from.
     const src = `
@@ -224,7 +224,7 @@ describe("dynamic class/style + style-value resolution", () => {
       outDir: out,
       crateName: "style-proof",
       remBasePx: 14,
-      surfaceNodePath: join(process.cwd(), "surfaces/crates/surface-node"),
+      surfaceNodePath: join(process.cwd(), "packages/surfaces/crates/surface-node"),
       mainRs: `
 use style_proof::components::card::Card;
 use style_proof::support::*;
@@ -280,4 +280,195 @@ fn main() {
     });
     expect(run).toContain("style runtime ok");
   }, 320_000);
+});
+
+describe("unknown-classes: generic families + selector-scoped CSS", () => {
+  test("tailwind v4 families and markers resolve", async () => {
+    const { resolveUtilityClass } = await import(
+      "../../packages/kernel/src/convert/frontend/tailwind-extra");
+    for (const cls of ["space-y-(--gap)", "bg-overlay", "text-relative-sm",
+      "nodrag", "nopan", "dark", "backdrop-saturate-(--sat)",
+      "flex-wrap-reverse", "snap-x", "snap-mandatory", "-inset-y-[2px]",
+      "rounded-s-[13px]", "transform-none", "inset-y-[5px]",
+      "object-left-bottom", "animate-ping", "filter-none", "invisible",
+      "text-shadow-[0_1px_0_red]", "transform-gpu", "contain-layout",
+      "bg-linear-to-r", "animate-wiggle", "float-left"])
+      expect(resolveUtilityClass(cls), cls).toBeDefined();
+    expect(resolveUtilityClass("space-y-(--gap)")).toEqual([
+      { property: "child-margin-block-start", value: "var(--gap)" }]);
+  });
+
+  test("selector-scoped app classes are known with selector decls", async () => {
+    const { parseCss, resolveUnknownClasses } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const { classes } = parseCss(
+      "@media (hover:hover){.row:hover .meta{opacity:0}}" +
+      "[data-x] .sweep{animation:x 1s}" +
+      "@utility tab-plus{padding:1px}" +
+      ".card{color:blue;&:hover{color:green}}");
+    expect(classes["meta"]!.variantDecls[0]!.variant)
+      .toContain("selector:.row:hover .meta");
+    expect(classes["sweep"]!.variantDecls.length).toBe(1);
+    expect(classes["tab-plus"]!.decls.length).toBe(1);
+    expect(classes["card"]!.variantDecls[0]!.variant).toBe("hover");
+
+    // Cross-module: class defined in one module's style string,
+    // used in another, resolves in the second pass.
+    const a = convertSource("a.tsx",
+      "const css = `.row:hover .meta{opacity:0}`;" +
+      "export function A(){ return <div className=\"meta\"/>; }");
+    const b = convertSource("b.tsx",
+      "export function B(){ return <div className=\"meta mystery\"/>; }");
+    resolveUnknownClasses([a.module, b.module]);
+    const styles: any[] = [];
+    const walk = (x: any) => {
+      if (!x || typeof x !== "object") return;
+      if (Array.isArray(x)) return x.forEach(walk);
+      if (x.k === "jsx" && x.style) styles.push(x.style);
+      Object.values(x).forEach(walk);
+    };
+    walk(b.module.body);
+    expect(styles[0].unknownClasses).toEqual(["mystery"]);
+    expect(styles[0].variantDecls.length).toBeGreaterThan(0);
+  });
+});
+
+describe("dynamic/host child components", () => {
+  test("dynamic tag dispatches at render, no dynamic-component loss", () => {
+    const r = convertSource("test.tsx", `
+      export function Wrap({ Icon, as: Tag }: any) {
+        const item = { icon: Icon };
+        return <div><Icon size={16}/><Tag>hi</Tag><item.icon/></div>;
+      }`);
+    const comp = r.components.find((c) => c.name === "Wrap")!;
+    const out = emitComponent(r.module, comp,
+      new Set(r.components.map((c) => c.id)));
+    // Set-mode resolver has no classifyTag; dynamic dispatch is in
+    // resolver mode (emitComponents). Code shape checked there below.
+    expect(out.code.length).toBeGreaterThan(0);
+  });
+
+  test("resolver mode: dynamic, provider, host alias, icon object", async () => {
+    const { emitComponents } = await import(
+      "../../packages/kernel/src/convert/aot-components/emit");
+    const { lowerModule } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const resolve = (source: string, from: string) => {
+      const map: Record<string, string> = {
+        "./icons": "icons.tsx", "./select": "select.tsx",
+        "./trpc": "trpc.ts",
+      };
+      return map[source]
+        ? { resolved: map[source], kind: "module" as const }
+        : { resolved: null, kind: "host" as const };
+    };
+    const mods = [
+      lowerModule("icons.tsx", `
+        import { Search } from "lucide-react";
+        declare function animatedIcon(a: any, b: string): any;
+        export const Icons = { search: animatedIcon(Search, 'Search') };
+      `, resolve),
+      lowerModule("select.tsx", `
+        import { Select as SelectPrimitive } from "@base-ui/react/select";
+        export const Select = SelectPrimitive.Root;
+        export function SelectTitle() {
+          return <SelectPrimitive.Title>hi</SelectPrimitive.Title>;
+        }
+      `, resolve),
+      lowerModule("trpc.ts", `
+        declare function createCtx(): any;
+        export const { TRPCProvider } = createCtx();
+      `, resolve),
+      lowerModule("app.tsx", `
+        import { Icons } from "./icons";
+        import { Select } from "./select";
+        import { TRPCProvider } from "./trpc";
+        export function App({ Icon }: any) {
+          return <TRPCProvider><Select><Icon size={16}/>
+            <Icons.search/></Select></TRPCProvider>;
+        }
+      `, resolve),
+    ];
+    const modules = mods.map((m) => m.module);
+    const components = mods.flatMap((m) => m.components);
+    const emitted = emitComponents(modules, components);
+    const losses = emitted.flatMap((c) => c.losses);
+    const constructs = losses.map((l) => l.construct);
+    expect(constructs).not.toContain("wf2/dynamic-component");
+    expect(constructs).not.toContain("wf2/child-component-not-emitted");
+    const app = emitted.find((c) => c.name === "App")!;
+    expect(app.code).toContain("crate::support::jsx");
+    expect(app.code).toContain("Kind::Icon");
+    // Select alias -> Base UI Root host semantics (behavioural).
+    expect(losses.some((l) => l.construct
+      === "wf2/host-component-semantics"
+      && l.message.includes("<Select>"))).toBe(true);
+    // Exact Base UI member (Title) carries no host-semantics loss.
+    expect(losses.some((l) => l.message.includes("SelectPrimitive.Title")))
+      .toBe(false);
+  });
+});
+
+describe("motion props", () => {
+  test("dynamic/gesture/exit/layout motion emits runtime spec, no loss", async () => {
+    const { emitComponents } = await import(
+      "../../packages/kernel/src/convert/aot-components/emit");
+    const { lowerModule } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const resolve = () => ({ resolved: null, kind: "host" as const });
+    const m = lowerModule("app.tsx", `
+      import { motion, AnimatePresence, MotionConfig } from "motion/react";
+      export function App({ open, t }: any) {
+        return <MotionConfig transition={t}>
+          <AnimatePresence mode="wait">
+            {open && <motion.div layout initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0, height: "auto" }}
+              exit={{ opacity: 0 }} whileHover={{ scale: 1.05 }}
+              transition={{ type: "spring", stiffness: 300 }}>
+              hi</motion.div>}
+          </AnimatePresence>
+        </MotionConfig>;
+      }`, resolve);
+    const emitted = emitComponents([m.module], m.components);
+    const losses = emitted.flatMap((c) => c.losses);
+    expect(losses.map((l) => l.construct))
+      .not.toContain("wf2/motion-animation");
+    expect(emitted[0]!.code).toContain("__rt_apply_motion");
+  });
+});
+
+describe("dynamic import", () => {
+  test("literal local/host imports resolve to namespace promises", async () => {
+    const { emitComponents } = await import(
+      "../../packages/kernel/src/convert/aot-components/emit");
+    const { lowerModule } = await import(
+      "../../packages/kernel/src/convert/frontend/lower");
+    const resolve = (source: string) => source.startsWith(".")
+      ? { resolved: "lazy.tsx", kind: "module" as const }
+      : { resolved: null, kind: "host" as const };
+    const lazy = lowerModule("lazy.tsx", `
+      export default function Lazy() { return <div>lazy</div>; }
+      export const answer = 42;
+    `, resolve);
+    const app = lowerModule("app.tsx", `
+      import { useEffect } from "react";
+      export function App() {
+        useEffect(() => {
+          import("./lazy").then((m) => m.default);
+          import("i18next").then((m) => m.default);
+          import("qrcode").then((m) => m.default);
+        }, []);
+        return <div>app</div>;
+      }`, resolve);
+    const emitted = emitComponents([lazy.module, app.module],
+      [...lazy.components, ...app.components]);
+    const losses = emitted.flatMap((c) => c.losses)
+      .filter((l) => l.construct === "wf2/dynamic-import");
+    // Only the unprovided host package keeps the named loss.
+    expect(losses.length).toBe(1);
+    expect(losses[0]!.message).toContain("qrcode");
+    const code = emitted.find((c) => c.name === "App")!.code;
+    expect(code).toContain("promise_resolved(Value::obj");
+    expect(code).toContain('promise_resolved(host("i18next"))');
+  });
 });

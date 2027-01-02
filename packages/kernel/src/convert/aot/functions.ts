@@ -219,7 +219,7 @@ export async function convertFunctions(
         catch { return [f, 0] as const; }
       })) : undefined;
   const split = opts.splitCrates
-    ? planSplitCrates(emitFiles, infos, emitSet, opts.maxModulesPerCrate,
+    ? planSplitCrates(emitFiles, infos, emitSet, resolver, opts.maxModulesPerCrate,
         weights, opts.maxSourceBytesPerCrate)
     : null;
   const rustPath = (target: string, fromFile: string): string => {
@@ -955,7 +955,9 @@ type SplitPlan = {
 
 /** Module-level edges (imports + re-exports) between emitted files. */
 function moduleEdges(emitFiles: string[], infos: Map<string, ModuleInfo>,
-    emitSet: Set<string>): Map<string, string[]> {
+    emitSet: Set<string>,
+    resolver: (spec: string, from: string) =>
+      { resolved: string | null }): Map<string, string[]> {
   const edges = new Map<string, string[]>();
   for (const f of emitFiles) {
     const info = infos.get(f);
@@ -966,6 +968,12 @@ function moduleEdges(emitFiles: string[], infos: Map<string, ModuleInfo>,
     for (const e of info?.exports.values() ?? [])
       if (e.fromResolved && emitSet.has(e.fromResolved) &&
           e.fromResolved !== f) tos.add(e.fromResolved);
+    // Literal dynamic imports emit direct cross-crate paths, so they
+    // are crate-graph edges exactly like static imports.
+    for (const spec of info?.dynamicImports ?? []) {
+      const t = resolver(spec, f).resolved;
+      if (t && emitSet.has(t) && t !== f) tos.add(t);
+    }
     edges.set(f, [...tos].sort());
   }
   return edges;
@@ -1059,6 +1067,8 @@ export function partitionModules(files: string[],
  *  package groups cycle, modules (almost) don't. */
 function planSplitCrates(emitFiles: string[],
     infos: Map<string, ModuleInfo>, emitSet: Set<string>,
+    resolver: (spec: string, from: string) =>
+      { resolved: string | null },
     maxModules?: number, weights?: Map<string, number>,
     maxBytes?: number): SplitPlan {
   const groups = new Map<string, string[]>();
@@ -1081,6 +1091,8 @@ function planSplitCrates(emitFiles: string[],
     const g = groupOf(f);
     for (const imp of info.imports) addEdge(g, imp.resolved);
     for (const e of info.exports.values()) addEdge(g, e.fromResolved);
+    for (const spec of info.dynamicImports)
+      addEdge(g, resolver(spec, f).resolved);
   }
   // Tarjan SCC over groups.
   const index = new Map<string, number>(), low = new Map<string, number>();
@@ -1118,7 +1130,7 @@ function planSplitCrates(emitFiles: string[],
   // intervals, so a bin's deps are earlier bins + acyclic group crates
   // (a dep back into a partitioned crate from a group crate would have
   // merged their groups into one SCC above).
-  const mEdges = moduleEdges(emitFiles, infos, emitSet);
+  const mEdges = moduleEdges(emitFiles, infos, emitSet, resolver);
   if (maxModules && maxModules > 0) {
     const next: SplitCrate[] = [];
     for (const c of crates) {

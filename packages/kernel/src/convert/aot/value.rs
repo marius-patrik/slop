@@ -2846,6 +2846,149 @@ pub fn __rt_materialize(mut n: Node) -> Node {
 fn take_lazy_element(id: u64) -> Option<Box<dyn FnOnce() -> Node>> {
     LAZY_ELEMENTS.with(|m| m.borrow_mut().remove(&id))
 }
+
+/// Dynamic component dispatch: `<Icon {...props}/>` where Icon is a
+/// component value (prop, local alias, member of a data object).
+/// React semantics by value shape: a string is a host element, a
+/// callable is invoked with props and its result rendered, an
+/// element object renders its type, memo/forwardRef/lazy wrappers
+/// have already unwrapped to callables in the host registry, and a
+/// nullish value renders nothing. An invalid type keeps a Custom
+/// node carrying the props (React would throw; the tree stays
+/// inspectable instead of taking down the whole render).
+pub fn __rt_render_dynamic_component(component: &Value, props: Value,
+                                     tag: &str) -> Node {
+    fn kind_for(tag: &str) -> Kind {
+        match tag {
+            "button" => Kind::Button,
+            "input" | "textarea" => Kind::Input,
+            "select" => Kind::Select,
+            "img" => Kind::Image,
+            "svg" => Kind::Icon,
+            "ul" | "ol" => Kind::List,
+            "table" => Kind::Table,
+            "dialog" => Kind::Overlay,
+            _ => Kind::Box,
+        }
+    }
+    fn children_of(props: &Value) -> Vec<Node> {
+        match props.get("children") {
+            Value::Array(a) => a.lock().unwrap().iter()
+                .map(|v| v.to_node_shallow()).collect(),
+            Value::Undefined => vec![],
+            other => vec![other.to_node_shallow()],
+        }
+    }
+    fn result_node(v: &Value, tag: &str, depth: usize) -> Node {
+        if depth > 32 { return Node::new(Kind::Fragment); }
+        match v {
+            Value::Node(n) => (**n).clone(),
+            Value::Null | Value::Undefined | Value::Bool(_) =>
+                Node::new(Kind::Fragment),
+            Value::Str(s) => Node::text(s.clone()),
+            Value::Num(n) => Node::text(fmt_num(*n)),
+            Value::Array(a) => {
+                let mut frag = Node::new(Kind::Fragment);
+                frag.children = a.lock().unwrap().iter()
+                    .map(|x| result_node(x, tag, depth + 1)).collect();
+                frag
+            }
+            Value::Object(_) if v.get("__element").truthy() => {
+                if v.get("kind").to_string_js() == "icon"
+                    || !matches!(v.get("icon"), Value::Undefined)
+                        && !matches!(v.get("viewBox"), Value::Undefined) {
+                    let mut n = Node::new(Kind::Icon);
+                    for k in ["icon", "name", "viewBox", "paths"] {
+                        let val = v.get(k);
+                        if !matches!(val, Value::Undefined) {
+                            n.attrs.insert(k.to_string(), val.to_json());
+                        }
+                    }
+                    return n;
+                }
+                let ty = v.get("type");
+                let props = v.get("props");
+                if matches!(ty, Value::Undefined) {
+                    // Element-shaped spec without a type (motion/icon
+                    // specs): carry it on a Custom node.
+                    let mut n = Node::new(Kind::Custom);
+                    n.attrs.insert("component".to_string(),
+                        serde_json::json!(tag));
+                    n.attrs.insert("element".to_string(), v.to_json());
+                    if let Value::Object(pairs) = &props {
+                        for (k, val) in pairs.lock().unwrap().iter() {
+                            if k != "children" {
+                                n.attrs.insert(k.clone(), val.to_json());
+                            }
+                        }
+                    }
+                    n.children = children_of(&props);
+                    return n;
+                }
+                render(&ty, props, tag, depth + 1)
+            }
+            other => other.to_node_shallow(),
+        }
+    }
+    fn render(component: &Value, props: Value, tag: &str,
+              depth: usize) -> Node {
+        if depth > 32 { return Node::new(Kind::Fragment); }
+        match component {
+            Value::Null | Value::Undefined | Value::Bool(_) =>
+                Node::new(Kind::Fragment),
+            Value::Str(host_tag) => {
+                if host_tag == "Fragment" || host_tag.is_empty() {
+                    let mut n = Node::new(Kind::Fragment);
+                    n.children = children_of(&props);
+                    return n;
+                }
+                let mut n = Node::new(kind_for(host_tag));
+                n.attrs.insert("tag".to_string(),
+                    serde_json::json!(host_tag));
+                n.attrs.insert("component".to_string(),
+                    serde_json::json!(tag));
+                if let Value::Object(pairs) = &props {
+                    for (k, v) in pairs.lock().unwrap().iter() {
+                        if k != "children" && k != "key" {
+                            n.attrs.insert(k.clone(), v.to_json());
+                        }
+                    }
+                }
+                n.children = children_of(&props);
+                n
+            }
+            Value::Node(n) => (**n).clone(),
+            Value::Object(_) if component.get("__element").truthy() =>
+                result_node(component, tag, depth + 1),
+            Value::Object(_)
+                if !matches!(component.get("default"),
+                             Value::Undefined)
+                    && component.get("default").is_callable() =>
+                render(&component.get("default"), props, tag, depth + 1),
+            _ if component.is_callable() => {
+                let result = component.call(&[props]);
+                result_node(&result, tag, depth + 1)
+            }
+            _ => {
+                let mut n = Node::new(Kind::Custom);
+                n.attrs.insert("component".to_string(),
+                    serde_json::json!(tag));
+                n.attrs.insert("name".to_string(),
+                    serde_json::json!(tag));
+                if let Value::Object(pairs) = &props {
+                    for (k, v) in pairs.lock().unwrap().iter() {
+                        if k != "children" {
+                            n.attrs.insert(k.clone(), v.to_json());
+                        }
+                    }
+                }
+                n.children = children_of(&props);
+                n
+            }
+        }
+    }
+    render(component, props, tag, 0)
+}
 /// useState initial value: a function argument is an initializer.
 pub fn __rt_state_init(v: Value) -> Value {
     if v.is_func() { v.call(&[]) } else { v }
@@ -17651,6 +17794,201 @@ pub fn __rt_apply_style_object(style: &mut Style, v: &Value, rem_px: f32) {
         other => {
             style.extra.insert("style".to_string(), other.to_js_string());
         }
+    }
+}
+
+
+/// Motion props (motion/react, framer-motion) evaluated at render:
+/// the full resolved spec (initial/animate/exit/transition/variants/
+/// gestures/layout/drag) travels on the node as `motion` attrs data
+/// for the surface to play, the animate target becomes the rest
+/// style, initial->animate becomes the canonical enter animation,
+/// and whileHover/whileTap/whileFocus/whileInView become variant
+/// styles. Dynamic targets, variant names, keyframe arrays, springs
+/// and non-transform keys (width, filter, pathLength, ...) all flow
+/// through here; nothing is approximated away at emission.
+pub fn __rt_apply_motion(node: &mut Node, props: &Value, rem_px: f32) {
+    fn resolve(props: &Value, v: Value) -> Value {
+        match &v {
+            Value::Str(name) => {
+                let variant = props.get("variants").get(name);
+                if variant.is_callable() {
+                    variant.call(&[props.get("custom")])
+                } else if matches!(variant, Value::Object(_)) {
+                    variant
+                } else { v.clone() }
+            }
+            _ if v.is_callable() => v.call(&[props.get("custom")]),
+            _ => v.clone(),
+        }
+    }
+    fn last(v: &Value) -> Value {
+        match v {
+            Value::Array(a) => a.lock().unwrap().last()
+                .cloned().unwrap_or(Value::Undefined),
+            other => other.clone(),
+        }
+    }
+    fn num(v: &Value) -> Option<f64> {
+        match last(v) {
+            Value::Num(n) => Some(n),
+            Value::Str(s) => s.trim().trim_end_matches("px")
+                .trim_end_matches('%').parse().ok(),
+            _ => None,
+        }
+    }
+    fn apply_target(style: &mut Style, target: &Value, rem_px: f32) {
+        let Value::Object(pairs) = target else { return };
+        let entries: Vec<(String, Value)> = pairs.lock().unwrap().clone();
+        let get = |k: &str| entries.iter().find(|(ek, _)| ek == k)
+            .map(|(_, v)| v.clone());
+        // Transform components compose into one transform string.
+        let mut tf: Vec<String> = Vec::new();
+        let (x, y, z) = (get("x"), get("y"), get("z"));
+        if x.is_some() || y.is_some() || z.is_some() {
+            let fmt = |v: &Option<Value>| match v {
+                Some(v) => match last(v) {
+                    Value::Num(n) => format!("{}px", fmt_num(n)),
+                    other => other.to_js_string(),
+                },
+                None => "0px".to_string(),
+            };
+            if z.is_some() {
+                tf.push(format!("translate3d({}, {}, {})",
+                    fmt(&x), fmt(&y), fmt(&z)));
+            } else {
+                tf.push(format!("translate({}, {})", fmt(&x), fmt(&y)));
+            }
+        }
+        for (key, func) in [("scale", "scale"), ("scaleX", "scaleX"),
+            ("scaleY", "scaleY"), ("rotate", "rotate"),
+            ("rotateX", "rotateX"), ("rotateY", "rotateY"),
+            ("skewX", "skewX"), ("skewY", "skewY")] {
+            if let Some(v) = get(key) {
+                let arg = match last(&v) {
+                    Value::Num(n) => if key.starts_with("rotate")
+                        || key.starts_with("skew") {
+                        format!("{}deg", fmt_num(n))
+                    } else { fmt_num(n) },
+                    other => other.to_js_string(),
+                };
+                tf.push(format!("{func}({arg})"));
+            }
+        }
+        if !tf.is_empty() {
+            style.transform = Some(tf.join(" "));
+        }
+        for (k, v) in &entries {
+            match k.as_str() {
+                "x" | "y" | "z" | "scale" | "scaleX" | "scaleY"
+                | "rotate" | "rotateX" | "rotateY" | "skewX" | "skewY"
+                | "transition" | "transitionEnd" => {}
+                "pathLength" | "pathOffset" | "pathSpacing" | "d"
+                | "cx" | "cy" | "r" | "x1" | "x2" | "y1" | "y2" => {
+                    style.extra.insert(k.clone(), last(v).to_js_string());
+                }
+                _ => __rt_apply_inline(style, k, &last(v), rem_px),
+            }
+        }
+    }
+    let initial = resolve(props, props.get("initial"));
+    let animate = resolve(props, props.get("animate"));
+    let exit = resolve(props, props.get("exit"));
+    // Per-target transition inside animate wins over the prop.
+    let mut transition = props.get("transition");
+    if let Value::Object(_) = &animate {
+        let inner = animate.get("transition");
+        if matches!(inner, Value::Object(_)) { transition = inner; }
+    }
+    // Rest style from the animate target.
+    apply_target(&mut node.style, &animate, rem_px);
+    // Enter animation from initial -> animate.
+    if let Value::Object(_) = &initial {
+        let from = |k: &str| num(&initial.get(k));
+        let to = |k: &str| num(&animate.get(k));
+        let mut enter: Vec<(&str, String)> = Vec::new();
+        if let Some(o) = from("opacity") {
+            enter.push(("--tw-enter-opacity",
+                format!("{}", o / to("opacity").unwrap_or(1.0))));
+        }
+        if from("x").is_some() || from("y").is_some() {
+            enter.push(("--tw-enter-translate-x", format!("{}px",
+                from("x").unwrap_or(0.0) - to("x").unwrap_or(0.0))));
+            enter.push(("--tw-enter-translate-y", format!("{}px",
+                from("y").unwrap_or(0.0) - to("y").unwrap_or(0.0))));
+        }
+        if let Some(sc) = from("scale") {
+            enter.push(("--tw-enter-scale",
+                format!("{}", sc / to("scale").unwrap_or(1.0))));
+        }
+        if let Some(r) = from("rotate") {
+            enter.push(("--tw-enter-rotate",
+                format!("{}", r - to("rotate").unwrap_or(0.0))));
+        }
+        if !enter.is_empty() {
+            for (k, v) in enter {
+                node.style.extra.insert(k.to_string(), v);
+            }
+            let duration = num(&transition.get("duration"))
+                .map(|d| d * 1000.0).unwrap_or(300.0);
+            let delay = num(&transition.get("delay"))
+                .map(|d| d * 1000.0).unwrap_or(0.0);
+            let easing = match transition.get("ease") {
+                Value::Str(e) => e,
+                Value::Array(a) => {
+                    let ns: Vec<String> = a.lock().unwrap().iter()
+                        .map(|v| fmt_num(v.to_num())).collect();
+                    if ns.len() == 4 {
+                        format!("cubic-bezier({})", ns.join(","))
+                    } else { "ease-out".to_string() }
+                }
+                _ if transition.get("type").to_string_js() == "spring" =>
+                    "cubic-bezier(0.34,1.56,0.64,1)".to_string(),
+                _ => "ease-out".to_string(),
+            };
+            let repeat = match transition.get("repeat") {
+                Value::Num(n) if n.is_infinite() => " infinite",
+                _ => "",
+            };
+            node.style.animation = Some(format!(
+                "enter {}ms {} {}ms{}", fmt_num(duration), easing,
+                fmt_num(delay), repeat));
+        }
+    }
+    // Gesture targets become variant styles.
+    for (prop, variant) in [("whileHover", "hover"),
+        ("whileTap", "active"), ("whileFocus", "focus"),
+        ("whileInView", "in-view"), ("whileDrag", "drag")] {
+        let target = resolve(props, props.get(prop));
+        if matches!(target, Value::Object(_)) {
+            let mut style = node.style.variants.get(variant)
+                .map(|b| (**b).clone()).unwrap_or_default();
+            apply_target(&mut style, &target, rem_px);
+            node.style.variants.insert(variant.to_string(),
+                Box::new(style));
+        }
+    }
+    // Full spec as data: exit/layout/drag/spring/keyframes are
+    // surface playback from this spec, exactly as authored.
+    let mut spec = serde_json::Map::new();
+    for (k, v) in [("initial", &initial), ("animate", &animate),
+        ("exit", &exit), ("transition", &transition)] {
+        if !matches!(v, Value::Undefined) {
+            spec.insert(k.to_string(), v.to_json());
+        }
+    }
+    for k in ["variants", "whileHover", "whileTap", "whileFocus",
+        "whileInView", "whileDrag", "layout", "layoutId", "drag",
+        "dragConstraints", "dragElastic", "custom", "viewport",
+        "mode", "reducedMotion", "id", "axis", "values"] {
+        let v = props.get(k);
+        if !matches!(v, Value::Undefined) {
+            spec.insert(k.to_string(), v.to_json());
+        }
+    }
+    if !spec.is_empty() {
+        node.attrs.insert("motion".to_string(),
+            serde_json::Value::Object(spec));
     }
 }
 
