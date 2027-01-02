@@ -683,6 +683,62 @@ function expr(ctx: Ctx, node: AstNode): Expr {
       // loss remains only where no stage can resolve it: a truly
       // dynamic specifier, an unresolved specifier, or a host package
       // that is partial/missing in the canonical registry.
+      // Conditional specifier with statically-known branches:
+      // import(cond ? "./a" : "./b") lowers to a conditional of two
+      // literal imports, each classified/resolved on its own. The
+      // test evaluates once, exactly as JS evaluates the specifier.
+      const lowerImport = (src: AstNode): Expr | null => {
+        const inner = src?.type === "TSAsExpression"
+          || src?.type === "ParenthesizedExpression"
+          ? src.expression : src;
+        if (inner?.type === "ConditionalExpression") {
+          const then = lowerImport(inner.consequent);
+          const els = then && lowerImport(inner.alternate);
+          if (then && els)
+            return { k: "cond", cond: expr(ctx, inner.test),
+              then, else: els };
+          return null;
+        }
+        if (inner?.type === "LogicalExpression") {
+          // Static left operand decides ||/&&/?? exactly.
+          const left = staticString(ctx, inner.left);
+          if (left !== null) {
+            const pickLeft = inner.operator === "??"
+              || (inner.operator === "||" && left !== "")
+              || (inner.operator === "&&" && left === "");
+            return pickLeft ? lowerImport(inner.left)
+              : lowerImport(inner.right);
+          }
+          return null;
+        }
+        const branchSpec = staticString(ctx, inner);
+        if (branchSpec === null) return null;
+        return classifyImport(branchSpec);
+      };
+      const classifyImport = (spec: string): Expr => {
+        const r = ASSET_RE.test(spec)
+          ? { resolved: null, kind: "asset" as const }
+          : ctx.resolveImport(spec, ctx.file);
+        if (r.kind === "host") {
+          const pkg = HOST_BINDINGS[spec];
+          if (!pkg)
+            ctx.loss("T1", "convert/dynamic-import", node,
+              `dynamic import('${spec}') has no provided host namespace; ` +
+              `host binding`, true);
+          else if (pkg.tier === "partial"
+              && !(pkg.partialSymbols && pkg.partialSymbols.length === 0))
+            ctx.loss("T1", "convert/dynamic-import", node,
+              `dynamic import('${spec}') resolves to a partial host ` +
+              `namespace: ${pkg.remainder}`, true);
+        } else if (r.kind === "unresolved") {
+          ctx.loss("T1", "convert/dynamic-import", node,
+            `dynamic import('${spec}') cannot resolve to a converted ` +
+            `module; host binding`, true);
+        }
+        return { k: "import", source: { k: "lit", value: spec } };
+      };
+      const lowered = lowerImport(node.source);
+      if (lowered) return lowered;
       const spec = staticString(ctx, node.source);
       if (spec === null) {
         ctx.loss("T1", "convert/dynamic-import", node,

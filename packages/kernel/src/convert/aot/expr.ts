@@ -792,8 +792,34 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
       return `host(${rustStr("class:" + (e.name ?? "anonymous"))})`;
     case "jsx": {
       if (ctx.hooks.jsx) return ctx.hooks.jsx(e, ctx);
-      ctx.loss("T2", "wf2/jsx-no-hook", "JSX without component layer");
-      return "Value::Undefined";
+      // No component-layer hook (e.g. JSX in a parameter default):
+      // emit the React element object itself, as AOT emitJsx does.
+      // jsx_to_node materializes __jsx elements when rendered, so a
+      // default render/icon element reaches the host component as a
+      // real element instead of Undefined.
+      const tag = typeof e.tag === "string"
+        ? (/^[A-Z]/.test(e.tag)
+          ? emitExpr({ k: "name", name: e.tag } as Expr, ctx)
+          : `Value::s(${rustStr(e.tag)})`)
+        : emitExpr(e.tag, ctx);
+      const attrParts: string[] = [];
+      for (const a of e.attrs) {
+        if ("spread" in a) {
+          attrParts.push(`{ let __src = ${emitExpr(a.spread, ctx)}; for __k in __src.keys() { __attrs.push((__k.clone(), __src.member(&__k))); } }`);
+        } else {
+          const v = a.value === true ? "Value::Bool(true)"
+            : emitExpr(a.value, ctx);
+          attrParts.push(`__attrs.push((${rustStr(a.name)}.to_string(), ${v}));`);
+        }
+      }
+      if (e.style && (e.style.decls.length || e.style.variantDecls.length)) {
+        const decls = [...e.style.decls.map((d) => [d.property, d.value] as const),
+          ...e.style.variantDecls.map((d) => [`${d.variant}:${d.property}`, d.value] as const)];
+        attrParts.push(`__attrs.push(("__style".to_string(), Value::object(vec![${decls.map(([k, v]) =>
+          `(${rustStr(k)}.to_string(), Value::s(${rustStr(v)}))`).join(", ")}])));`);
+      }
+      const children = e.children.map((c) => emitExpr(c, ctx)).join(", ");
+      return `__rt_jsx(${tag}, { let mut __attrs: Vec<(String, Value)> = Vec::new(); ${attrParts.join(" ")} Value::object(__attrs) }, Value::arr(vec![${children}]))`;
     }
     case "jsxText": return `Value::s(${rustStr(e.text)})`;
     case "await":
@@ -833,8 +859,71 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
   }
 }
 
+/** Names referenced from inside a nested function in this node. */
+function nestedFnRefs(node: unknown, out = new Set<string>()): Set<string> {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    node.forEach((n) => nestedFnRefs(n, out));
+    return out;
+  }
+  const n = node as Record<string, unknown>;
+  if (n.k === "fn") {
+    freeNames(n.body, new Set(), out);
+    freeNames(n.exprBody, new Set(), out);
+    return out;
+  }
+  for (const v of Object.values(n)) nestedFnRefs(v, out);
+  return out;
+}
+
 export function emitStmts(stmts: Stmt[], ctx: EmitCtx): string {
-  return stmts.map((s) => emitStmt(s, ctx)).filter(Boolean).join("\n");
+  // Forward capture: a direct declaration referenced from a closure
+  // in an earlier statement (or in its own initializer, e.g.
+  // `let frame = requestAnimationFrame(() => { frame = ... })`)
+  // must exist as a shared cell before that closure is created, or
+  // the closure cannot capture/assign it (wf2/assign-target).
+  // Prebind those names as cells at the list top; the declaration
+  // statement then assigns the cell (predeclared path).
+  const prebind: string[] = [];
+  const declaredAt = new Map<string, number>();
+  stmts.forEach((s, i) => {
+    if (s.k === "var") {
+      for (const d of s.decls)
+        for (const n of patternNames(d.pattern))
+          if (!declaredAt.has(n)) declaredAt.set(n, i);
+    } else if (s.k === "fnDecl" || s.k === "classDecl") {
+      if (!declaredAt.has(s.name)) declaredAt.set(s.name, i);
+    }
+  });
+  for (const [name, at] of declaredAt) {
+    if (ctx.env.has(name) || ctx.predeclared.has(name)) continue;
+    let forward = false;
+    for (let i = 0; i < at && !forward; i++)
+      forward = nestedFnRefs(stmts[i]).has(name);
+    if (!forward) {
+      const s = stmts[at]!;
+      if (s.k === "var")
+        forward = s.decls.some((d) =>
+          patternNames(d.pattern).has(name) && d.init
+          && nestedFnRefs(d.init).has(name));
+    }
+    if (!forward) continue;
+    // Prebind every name of the declaring statement: the var
+    // predeclared path requires all pattern names predeclared.
+    const s = stmts[at]!;
+    const names = s.k === "var"
+      ? [...new Set(s.decls.flatMap((d) => [...patternNames(d.pattern)]))]
+      : [name];
+    for (const n of names) {
+      if (ctx.env.has(n) || ctx.predeclared.has(n)) continue;
+      ctx.env.add(n);
+      ctx.cells.add(n);
+      ctx.predeclared.add(n);
+      prebind.push(`let mut ${rustIdent(n)} = Value::cell(Value::Undefined);`);
+    }
+  }
+  const body = stmts.map((s) => emitStmt(s, ctx)).filter(Boolean).join("\n");
+  return [...prebind, body].filter(Boolean).join("\n");
 }
 
 export function emitStmt(s: Stmt, ctx: EmitCtx): string {

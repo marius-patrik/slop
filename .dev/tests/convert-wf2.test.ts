@@ -339,6 +339,39 @@ fn main() {
   }, 320_000);
 });
 
+describe("wf2 forward capture cells (assign-target)", () => {
+  test("own-initializer and forward-declared captures assign cells", () => {
+    const out = emit(`
+      export function Gallery({ schedule }: any) {
+        let frame = schedule(() => {
+          frame = schedule(() => undefined);
+        });
+        const wake = () => {
+          if (resizePending) resizePending = false;
+        };
+        let resizePending = false;
+        const resize = () => { resizePending = true; wake(); };
+        return <div onClick={resize}>{String(frame)}</div>;
+      }`, "Gallery");
+    expect(out.losses.filter((l) =>
+      l.construct === "wf2/assign-target")).toEqual([]);
+    expect(out.code).toContain("Value::cell");
+  });
+});
+
+describe("wf2 JSX in parameter defaults (jsx-no-hook)", () => {
+  test("default element emits as __jsx element object, no loss", () => {
+    const out = emit(`
+      export function Toast({ render = <button className="x">ok</button>,
+          icon = <span>*</span> }: any) {
+        return <div>{render}{icon}</div>;
+      }`, "Toast");
+    expect(out.losses.filter((l) =>
+      l.construct === "wf2/jsx-no-hook")).toEqual([]);
+    expect(out.code).toContain("__rt_jsx");
+  });
+});
+
 describe("transitive capture through local fn in map closure", () => {
   test("setter referenced only via local fn is cloned into map closure", () => {
     const out = emit(`

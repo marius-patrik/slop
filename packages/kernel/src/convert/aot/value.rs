@@ -2178,6 +2178,9 @@ pub fn delete_op(obj: &Value, key: &str) -> Value {
     if let Value::Object(o) = obj { o.lock().unwrap().retain(|(k, _)| k != key); }
     Value::Bool(true)
 }
+pub fn __rt_jsx(tag: Value, attrs: Value, children: Value) -> Value {
+    jsx(tag, attrs, children)
+}
 pub fn jsx(tag: Value, attrs: Value, children: Value) -> Value {
     Value::object(vec![
         ("__jsx".into(), Value::Bool(true)),
