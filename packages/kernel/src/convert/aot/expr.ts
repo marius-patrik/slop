@@ -812,11 +812,39 @@ export function emitExpr(e: Expr, ctx: EmitCtx): string {
           attrParts.push(`__attrs.push((${rustStr(a.name)}.to_string(), ${v}));`);
         }
       }
-      if (e.style && (e.style.decls.length || e.style.variantDecls.length)) {
+      if (e.style) {
+        const styleKey = typeof e.tag === "string"
+          && !/^[A-Z]/.test(e.tag) ? "__style" : "__callerStyle";
+        // Same contract as aot/emit.ts emitJsx: conditional decls
+        // (cva axes) evaluate in source order into __style, the
+        // opaque className remainder follows as className, dynamic
+        // inline entries last as style. Dropping the conditional
+        // arms left element-materialized Buttons base-only.
         const decls = [...e.style.decls.map((d) => [d.property, d.value] as const),
           ...e.style.variantDecls.map((d) => [`${d.variant}:${d.property}`, d.value] as const)];
-        attrParts.push(`__attrs.push(("__style".to_string(), Value::object(vec![${decls.map(([k, v]) =>
-          `(${rustStr(k)}.to_string(), Value::s(${rustStr(v)}))`).join(", ")}])));`);
+        const condParts = (e.style.conditionalDecls ?? []).map((cd) => {
+          const pairs = [...cd.decls.map((d) => [d.property, d.value] as const),
+            ...cd.variantDecls.map((d) => [`${d.variant}:${d.property}`, d.value] as const)];
+          return pairs.length
+            ? `if (${emitExpr(cd.when, ctx)}).truthy() { ${pairs.map(([k, v]) =>
+                `__decls.push((${rustStr(k)}.to_string(), Value::s(${rustStr(v)})));`).join(" ")} }`
+            : "";
+        }).filter(Boolean);
+        if (decls.length || condParts.length)
+          attrParts.push(`{ let mut __decls: Vec<(String, Value)> = vec![${decls.map(([k, v]) =>
+            `(${rustStr(k)}.to_string(), Value::s(${rustStr(v)}))`).join(", ")}]; ` +
+            `${condParts.join(" ")} __attrs.push((${rustStr(styleKey)}.to_string(), Value::object(__decls))); }`);
+        if (e.style.classExpr)
+          attrParts.push(`__attrs.push(("className".to_string(), ${emitExpr(e.style.classExpr, ctx)}));`);
+        const inline = [
+          ...(e.style.inlineDynamic ?? []).map((d) => ({ order: d.order ?? 0,
+            code: `__pairs.push((${rustStr(d.property)}.to_string(), ${emitExpr(d.value, ctx)}));` })),
+          ...(e.style.inlineSpread ?? []).map((sp) => ({ order: sp.order ?? 0,
+            code: `{ let __src = ${emitExpr(sp.expr, ctx)}; for __k in __src.keys() { __pairs.push((__k.clone(), __src.member(&__k))); } }` })),
+        ].sort((a, b) => a.order - b.order);
+        if (inline.length)
+          attrParts.push(`{ let mut __pairs: Vec<(String, Value)> = Vec::new(); ` +
+            `${inline.map((i) => i.code).join(" ")} __attrs.push(("style".to_string(), Value::object(__pairs))); }`);
       }
       const children = e.children.map((c) => emitExpr(c, ctx)).join(", ");
       return `__rt_jsx(${tag}, { let mut __attrs: Vec<(String, Value)> = Vec::new(); ${attrParts.join(" ")} Value::object(__attrs) }, Value::arr(vec![${children}]))`;

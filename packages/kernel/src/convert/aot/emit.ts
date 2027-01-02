@@ -1505,11 +1505,49 @@ export function emitJsx(env: EmitEnv, scope: Scope, e: Extract<Expr, { k: "jsx" 
       attrParts.push(`__attrs.push((${rustStr(a.name)}.to_string(), ${v}));`);
     }
   }
-  if (e.style && (e.style.decls.length || e.style.variantDecls.length)) {
+  if (e.style) {
+    // Component tags: the caller's className decls travel as
+    // __callerStyle, applied over the rendered root at materialize
+    // (wf2 applyStyle semantics). As plain __style they were lost:
+    // the component's own element __style replaced them in the
+    // attrs object (setup button px-1.5/h-7 dropped for size sm).
+    const styleKey = typeof e.tag === "string" && !/^[A-Z]/.test(e.tag)
+      ? "__style" : "__callerStyle";
+    // Static decls plus runtime-gated decls (cva variant axes,
+    // cn(cond && "x")): the conditional arms evaluate here, in
+    // source order, later decls winning in the __style object.
+    // Dropping them left every element-materialized Button (Tip /
+    // useRender path) with base classes only: no size variant, no
+    // ghost colour, statusbar icon buttons 14px instead of 25px.
     const decls = [...e.style.decls.map((d) => [d.property, d.value] as const),
       ...e.style.variantDecls.map((d) => [`${d.variant}:${d.property}`, d.value] as const)];
-    attrParts.push(`__attrs.push(("__style".to_string(), Value::object(vec![${decls.map(([k, v]) =>
-      `(${rustStr(k)}.to_string(), Value::str(${rustStr(v)}))`).join(", ")}])));`);
+    const condParts = (e.style.conditionalDecls ?? []).map((cd) => {
+      const pairs = [...cd.decls.map((d) => [d.property, d.value] as const),
+        ...cd.variantDecls.map((d) => [`${d.variant}:${d.property}`, d.value] as const)];
+      return pairs.length
+        ? `if (${emitExpr(env, scope, cd.when)}).truthy() { ${pairs.map(([k, v]) =>
+            `__decls.push((${rustStr(k)}.to_string(), Value::str(${rustStr(v)})));`).join(" ")} }`
+        : "";
+    }).filter(Boolean);
+    if (decls.length || condParts.length)
+      attrParts.push(`{ let mut __decls: Vec<(String, Value)> = vec![${decls.map(([k, v]) =>
+        `(${rustStr(k)}.to_string(), Value::str(${rustStr(v)}))`).join(", ")}]; ` +
+        `${condParts.join(" ")} __attrs.push((${rustStr(styleKey)}.to_string(), Value::object(__decls))); }`);
+    // Opaque className remainder resolves at materialize through
+    // the registered class table, after __style (merge order).
+    if (e.style.classExpr)
+      attrParts.push(`__attrs.push(("className".to_string(), ${emitExpr(env, scope, e.style.classExpr)}));`);
+    // Dynamic inline style entries/spreads, in source order, as a
+    // style object applied after classes (inline wins in CSS).
+    const inline = [
+      ...(e.style.inlineDynamic ?? []).map((d) => ({ order: d.order ?? 0,
+        code: `__pairs.push((${rustStr(d.property)}.to_string(), ${emitExpr(env, scope, d.value)}));` })),
+      ...(e.style.inlineSpread ?? []).map((sp) => ({ order: sp.order ?? 0,
+        code: `{ let __src = ${emitExpr(env, scope, sp.expr)}; for __k in __src.keys() { __pairs.push((__k.clone(), __src.get(&__k))); } }` })),
+    ].sort((a, b) => a.order - b.order);
+    if (inline.length)
+      attrParts.push(`{ let mut __pairs: Vec<(String, Value)> = Vec::new(); ` +
+        `${inline.map((i) => i.code).join(" ")} __attrs.push(("style".to_string(), Value::object(__pairs))); }`);
   }
   const children = e.children.map((c) => emitExpr(env, scope, c)).join(", ");
   return `rt::jsx(${tag}, { let mut __attrs: Vec<(String, Value)> = Vec::new(); ${attrParts.join(" ")} Value::object(__attrs) }, Value::array(vec![${children}]))`;

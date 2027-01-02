@@ -2188,6 +2188,37 @@ pub fn jsx(tag: Value, attrs: Value, children: Value) -> Value {
     ])
 }
 
+/// Inline style value as CSS text: React appends px to numeric
+/// values except unitless properties (and custom properties).
+fn inline_style_text(prop: &str, val: &Value) -> String {
+    if let Value::Num(n) = val {
+        let unitless = prop.starts_with("--") || matches!(prop,
+            "opacity" | "zIndex" | "z-index" | "fontWeight"
+            | "font-weight" | "lineHeight" | "line-height" | "flex"
+            | "flexGrow" | "flex-grow" | "flexShrink" | "flex-shrink"
+            | "order" | "zoom" | "scale" | "aspectRatio"
+            | "aspect-ratio" | "columnCount" | "column-count");
+        if !unitless {
+            return format!("{}px", fmt_num(*n));
+        }
+    }
+    val.to_string_js()
+}
+
+/// Caller className decls for a component tag (__callerStyle):
+/// applied over the rendered root, caller winning, mirroring wf2
+/// applyStyle on child components. Without this the component's
+/// own element __style replaced the caller's in the attrs object
+/// and caller sizing (setup button h-7 px-1.5) was dropped.
+fn apply_caller_style(node: &mut Node, props: &Value) {
+    if let Value::Object(decls) = props.get("__callerStyle") {
+        for (prop, val) in decls.lock().unwrap().clone() {
+            node.style.extra.insert(__rt_property_name(&prop),
+                inline_style_text(&prop, &val));
+        }
+    }
+    node.attrs.remove("__callerStyle");
+}
 /// Materialize a JSX element object ({__jsx, kind, attrs, children})
 /// into a surface Node. This is the one dynamic-component mechanism:
 /// a component value (function) is called with its props, a string
@@ -2222,7 +2253,9 @@ pub fn jsx_to_node(el: &Value) -> Node {
     };
     let mut node = match &tag {
         Value::Func(_) | Value::FuncMut(_) => {
-            return tag.call(&[props]).to_node_shallow();
+            let mut n = tag.call(&[props.clone()]).to_node_shallow();
+            apply_caller_style(&mut n, &props);
+            return n;
         }
         Value::Str(name) => {
             let kind = match name.as_str() {
@@ -2259,6 +2292,7 @@ pub fn jsx_to_node(el: &Value) -> Node {
             let result = tag.call(&[props.clone()]);
             if !matches!(result, Value::Undefined | Value::Null) {
                 let mut n = result.to_node_shallow();
+                apply_caller_style(&mut n, &props);
                 if !n.attrs.contains_key("component") {
                     n.attrs.insert("component".to_string(),
                         serde_json::json!(name));
@@ -2279,7 +2313,9 @@ pub fn jsx_to_node(el: &Value) -> Node {
             if tag.get("__react").to_string_js() == "Fragment" {
                 Node::new(Kind::Fragment)
             } else if tag.get("__call").is_callable() {
-                return tag.call(&[props]).to_node_shallow();
+                let mut n = tag.call(&[props.clone()]).to_node_shallow();
+                apply_caller_style(&mut n, &props);
+                return n;
             } else {
                 Node::new(Kind::Fragment)
             }
@@ -2308,14 +2344,14 @@ pub fn jsx_to_node(el: &Value) -> Node {
     if let Value::Object(pairs) = &attrs {
         for (k, v) in pairs.lock().unwrap().clone() {
             match k.as_str() {
-                "__style" => {
+                "__style" | "__callerStyle" => {
                     if let Value::Object(decls) = &v {
                         for (prop, val) in decls.lock().unwrap().clone() {
                             // React style keys are camelCase; the
                             // surface resolver keys on kebab-case.
                             node.style.extra.insert(
                                 __rt_property_name(&prop),
-                                val.to_string_js());
+                                inline_style_text(&prop, &val));
                         }
                     }
                 }
@@ -2331,7 +2367,7 @@ pub fn jsx_to_node(el: &Value) -> Node {
                         for (prop, val) in decls.lock().unwrap().clone() {
                             node.style.extra.insert(
                                 __rt_property_name(&prop),
-                                val.to_string_js());
+                                inline_style_text(&prop, &val));
                         }
                     }
                 }
@@ -5385,6 +5421,214 @@ pub fn __rt_suspense(children: Vec<Node>, fallback: Node) -> Node {
     n.children = rendered;
     n
 }
+/// Style overlay: fields set in `over` win over `base`, nested
+/// maps (extra/variants/inset/edges) merge key by key. Generic
+/// over the serialized Style so a new typed field merges without
+/// a second field list here drifting from surface-node.
+fn merge_style_over(base: &Style, over: &Style) -> Style {
+    fn overlay(base: &mut serde_json::Value, over: serde_json::Value) {
+        match (base, over) {
+            (serde_json::Value::Object(b), serde_json::Value::Object(o)) => {
+                for (k, v) in o {
+                    match b.get_mut(&k) {
+                        Some(existing) => overlay(existing, v),
+                        None => { b.insert(k, v); }
+                    }
+                }
+            }
+            (slot, v) => *slot = v,
+        }
+    }
+    let mut merged = serde_json::to_value(base)
+        .unwrap_or(serde_json::Value::Null);
+    overlay(&mut merged,
+        serde_json::to_value(over).unwrap_or(serde_json::Value::Null));
+    serde_json::from_value(merged).unwrap_or_else(|_| base.clone())
+}
+
+/// Merge a forwarding node's style/attrs/handlers/key onto the
+/// node it materialized to. A lazy element placeholder carries
+/// the className/style/attrs its parent forwarded (styleCode in
+/// component emission, render-prop host attrs); replacing the
+/// placeholder with the rendered root discarded them, so a
+/// forwarded flex/gap/padding never reached layout.
+fn merge_forwarded_over(mut node: Node, over: &Node) -> Node {
+    node.style = merge_style_over(&node.style, &over.style);
+    for (k, v) in &over.attrs {
+        if k != "__lazy" && k != "__pending" {
+            node.attrs.insert(k.clone(), v.clone());
+        }
+    }
+    if over.key.is_some() { node.key = over.key.clone(); }
+    node.handlers.extend(over.handlers.iter().cloned());
+    node
+}
+
+/// Apply host/primitive props onto a render-prop element node
+/// (Base UI mergeProps order: host props first, the element's
+/// own props win; className concatenates through the class
+/// applier, children fill only an element with none).
+fn apply_render_props(node: &mut Node, props: &Value,
+                      children: Vec<Node>) {
+    if let Value::Object(pairs) = props {
+        for (k, v) in pairs.lock().unwrap().clone() {
+            match k.as_str() {
+                "children" => {
+                    if node.children.is_empty() {
+                        node.children = match &v {
+                            Value::Array(a) => a.lock().unwrap().iter()
+                                .map(|c| c.to_node_shallow()).collect(),
+                            Value::Undefined | Value::Null
+                            | Value::Bool(_) => vec![],
+                            other => vec![other.to_node_shallow()],
+                        };
+                    }
+                }
+                "className" | "class" => {
+                    __rt_apply_registered_class(&mut node.style, &v);
+                }
+                "style" | "__style" => {
+                    if let Value::Object(decls) = &v {
+                        for (prop, val) in decls.lock().unwrap().clone() {
+                            node.style.extra.insert(
+                                __rt_property_name(&prop),
+                                val.to_string_js());
+                        }
+                    }
+                }
+                "key" => {
+                    if node.key.is_none() {
+                        node.key = Some(v.to_js_string());
+                    }
+                }
+                // Handlers chain through the emitted Handler list /
+                // dispatch registry, not node attrs; ref/render are
+                // element machinery, never DOM attrs.
+                "ref" | "render" => {}
+                _ if k.starts_with("on") && v.is_callable() => {}
+                _ => {
+                    node.attrs.entry(k).or_insert_with(|| v.to_json());
+                }
+            }
+        }
+    }
+    if node.children.is_empty() && !children.is_empty() {
+        node.children = children;
+    }
+}
+
+/// Base UI `render` prop materialization: the render element
+/// replaces the primitive's default element, receiving the
+/// primitive's props and children. Element, function, single-
+/// child array (children-as-element), lazy Node and runtime
+/// element-object forms all land here; without this the trigger
+/// synthesized an empty box and the real button (its label,
+/// flex row, padding) never entered the tree.
+pub fn __rt_render_prop(render: &Value, children: Vec<Node>,
+                        props: &Value) -> Node {
+    // The render prop itself is element machinery, not a prop the
+    // rendered element receives: leaving it in merged props made
+    // the element re-materialize through its own render forever.
+    let cleaned = props.shallow_clone();
+    cleaned.set("render", Value::Undefined);
+    let props = &cleaned;
+    if render.is_callable() {
+        let merged = props.shallow_clone();
+        if matches!(merged.get("children"), Value::Undefined) {
+            merged.set("children", Value::arr(children.into_iter()
+                .map(|c| Value::Node(Box::new(c))).collect()));
+        }
+        return render.call(&[merged]).to_node_shallow();
+    }
+    match render {
+        Value::Array(a) => {
+            let items = a.lock().unwrap().clone();
+            if items.len() == 1 {
+                return __rt_render_prop(&items[0], children, props);
+            }
+            let mut frag = Node::new(Kind::Fragment);
+            frag.children = items.iter()
+                .map(|item| __rt_render_prop(item, vec![],
+                    &Value::obj(vec![])))
+                .collect();
+            frag
+        }
+        Value::Node(n) => {
+            let mut node = (**n).clone();
+            apply_render_props(&mut node, props, children);
+            node
+        }
+        Value::Object(_) if render.get("__element").truthy()
+            || render.get("__jsx").truthy() => {
+            // Element object: host props merge under its own
+            // (className concatenates, own children win), then
+            // materialize through the one element mechanism.
+            let own = if render.get("__jsx").truthy() {
+                render.get("attrs")
+            } else { render.get("props") };
+            let merged = props.shallow_clone();
+            if let Value::Object(pairs) = &own {
+                for (k, v) in pairs.lock().unwrap().clone() {
+                    if (k == "className" || k == "class")
+                        && !matches!(merged.get(&k),
+                            Value::Undefined | Value::Null) {
+                        merged.set(&k, Value::Str(format!("{} {}",
+                            merged.get(&k).to_js_string(),
+                            v.to_js_string())));
+                    } else {
+                        merged.set(&k, v);
+                    }
+                }
+            }
+            if matches!(merged.get("children"), Value::Undefined)
+                && !children.is_empty() {
+                merged.set("children", Value::arr(children.into_iter()
+                    .map(|c| Value::Node(Box::new(c))).collect()));
+            }
+            if render.get("__jsx").truthy() {
+                let el = Value::object(vec![
+                    ("__jsx".into(), Value::Bool(true)),
+                    ("kind".into(), render.get("kind")),
+                    ("attrs".into(), merged),
+                    ("children".into(), render.get("children")),
+                ]);
+                el.to_node_shallow()
+            } else {
+                let el = Value::object(vec![
+                    ("__element".into(), Value::Bool(true)),
+                    ("type".into(), render.get("type")),
+                    ("key".into(), render.get("key")),
+                    ("ref".into(), render.get("ref")),
+                    ("props".into(), merged),
+                ]);
+                el.to_node_shallow()
+            }
+        }
+        _ => {
+            let mut frag = Node::new(Kind::Fragment);
+            frag.children = children;
+            frag
+        }
+    }
+}
+
+/// Host primitive node with a possible spread-carried render
+/// element (ui wrappers forward {...props}): a render in any
+/// spread replaces the default node, otherwise the default node
+/// carries the children exactly as synthesized emission did.
+pub fn __rt_host_render(spreads: Vec<Value>, children: Vec<Node>,
+                        props: &Value, default: Node) -> Node {
+    for spread in &spreads {
+        let render = spread.get("render");
+        if !render.is_nullish() {
+            return __rt_render_prop(&render, children, props);
+        }
+    }
+    let mut node = default;
+    node.children = children;
+    node
+}
+
 fn materialize_in(mut n: Node, ancestors: &[Node],
     strip_pending: bool) -> Node {
     if let Some(id) = n.attrs.get("__lazy").and_then(|v| v.as_u64()) {
@@ -5393,7 +5637,8 @@ fn materialize_in(mut n: Node, ancestors: &[Node],
                 .map(|v| v.to_string()).unwrap_or_default());
         }
         if let Some(f) = take_lazy_element(id) {
-            return materialize_in(f(), ancestors, strip_pending);
+            let rendered = materialize_in(f(), ancestors, strip_pending);
+            return merge_forwarded_over(rendered, &n);
         }
     }
     if strip_pending { n.attrs.remove("__pending"); }
@@ -5430,8 +5675,16 @@ enum SimpleSel {
     Tag(String),
     Class(String),
     Id(String),
-    Attr(String, Option<String>),
+    /// (key, operator, value): operator is one of "", "~=", "|=",
+    /// "^=", "$=", "*=" (CSS attribute matchers).
+    Attr(String, &'static str, Option<String>),
     Not(Vec<SimpleSel>),
+    /// :is(...) / :where(...) — any alternative compound matches.
+    /// App CSS keys density rules on
+    /// `:is([data-slot="button"][data-size="default"], ...)`; the
+    /// whole rule was dropped when :is failed to parse, so card
+    /// buttons kept utility gap-0.5 instead of var(--button-gap).
+    Is(Vec<Vec<SimpleSel>>),
 }
 #[derive(Debug, Clone)]
 struct ParsedRule {
@@ -5439,6 +5692,40 @@ struct ParsedRule {
     compounds: Vec<(bool, Vec<SimpleSel>)>,
     variant: &'static str,
     decls: &'static [(&'static str, &'static str)],
+}
+/// Index of the ')' closing the '(' just consumed (depth-aware,
+/// bracket-aware for attribute selectors inside).
+fn matching_paren(s: &str) -> Option<usize> {
+    let mut depth = 1i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth -= 1;
+                if depth == 0 { return Some(i); }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+fn split_top_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
 }
 fn parse_compound(s: &str) -> Option<Vec<SimpleSel>> {
     let mut out = Vec::new();
@@ -5458,15 +5745,35 @@ fn parse_compound(s: &str) -> Option<Vec<SimpleSel>> {
             let end = r.find(']')?;
             let inner = &r[..end];
             let simple = match inner.split_once('=') {
-                Some((k, v)) => SimpleSel::Attr(k.trim().to_string(),
-                    Some(v.trim().trim_matches(|c| c == '"' || c == '\'')
-                        .to_string())),
-                None => SimpleSel::Attr(inner.trim().to_string(), None),
+                Some((k, v)) => {
+                    let (k, op) = match k.trim().strip_suffix(
+                        ['~', '|', '^', '$', '*']) {
+                        Some(base) => (base.trim(),
+                            match k.trim().chars().last() {
+                                Some('~') => "~=", Some('|') => "|=",
+                                Some('^') => "^=", Some('$') => "$=",
+                                _ => "*=",
+                            }),
+                        None => (k.trim(), ""),
+                    };
+                    SimpleSel::Attr(k.to_string(), op,
+                        Some(v.trim().trim_matches(
+                            |c| c == '"' || c == '\'').to_string()))
+                }
+                None => SimpleSel::Attr(inner.trim().to_string(), "",
+                    None),
             };
             (simple, &r[end + 1..])
         } else if let Some(r) = rest.strip_prefix(":not(") {
-            let end = r.find(')')?;
+            let end = matching_paren(r)?;
             (SimpleSel::Not(parse_compound(&r[..end])?), &r[end + 1..])
+        } else if let Some(r) = rest.strip_prefix(":is(")
+            .or_else(|| rest.strip_prefix(":where(")) {
+            let end = matching_paren(r)?;
+            let alts = split_top_commas(&r[..end]).iter()
+                .map(|a| parse_compound(a.trim()))
+                .collect::<Option<Vec<_>>>()?;
+            (SimpleSel::Is(alts), &r[end + 1..])
         } else if rest.starts_with(':') {
             return None;
         } else {
@@ -5549,12 +5856,21 @@ fn compound_matches(compound: &[SimpleSel], n: &Node) -> bool {
                 .unwrap_or(false)),
         SimpleSel::Id(i) => attr_string(n, "id").as_deref()
             == Some(i.as_str()),
-        SimpleSel::Attr(k, want) => match (attr_string(n, k), want) {
+        SimpleSel::Attr(k, op, want) => match (attr_string(n, k), want) {
             (Some(_), None) => true,
-            (Some(v), Some(w)) => &v == w,
+            (Some(v), Some(w)) => match *op {
+                "~=" => v.split_whitespace().any(|x| x == w),
+                "|=" => &v == w || v.starts_with(&format!("{w}-")),
+                "^=" => v.starts_with(w.as_str()),
+                "$=" => v.ends_with(w.as_str()),
+                "*=" => v.contains(w.as_str()),
+                _ => &v == w,
+            },
             _ => false,
         },
         SimpleSel::Not(inner) => !compound_matches(inner, n),
+        SimpleSel::Is(alts) => alts.iter()
+            .any(|alt| compound_matches(alt, n)),
     })
 }
 fn selector_matches(rule: &ParsedRule, n: &Node, ancestors: &[Node])
@@ -5570,6 +5886,16 @@ fn selector_matches(rule: &ParsedRule, n: &Node, ancestors: &[Node])
         let child = rule.compounds[idx].0;
         idx -= 1;
         if child {
+            // Fragments generate no DOM box: the converted tree
+            // keeps provider/SortableContext fragments between a
+            // region container and its element wrappers, but CSS
+            // child combinators see through them (the statusbar
+            // shedding rules `[data-shell-region="statusbar"] >
+            // [data-shell-element="git-status"]` never matched).
+            while anc > 0
+                && ancestors[anc - 1].kind == Kind::Fragment {
+                anc -= 1;
+            }
             if anc == 0
                 || !compound_matches(&rule.compounds[idx].1,
                                      &ancestors[anc - 1]) {
@@ -5683,6 +6009,28 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                             n.attrs.insert(k.to_string(), val.to_json());
                         }
                     }
+                    // Element objects created before/without path
+                    // data (host icon values, factory specs) resolve
+                    // through the registered icon table by name.
+                    let paths_empty = n.attrs.get("paths")
+                        .and_then(|p| p.as_array())
+                        .map(|a| a.is_empty()).unwrap_or(true);
+                    if paths_empty {
+                        let name = v.get("icon").to_string_js();
+                        let name = if name.is_empty()
+                            || name == "undefined" {
+                            v.get("name").to_string_js()
+                        } else { name };
+                        if let Some((view_box, paths)) =
+                            __rt_icon_lookup(&name) {
+                            n.attrs.insert("viewBox".to_string(),
+                                serde_json::json!(view_box));
+                            if let Ok(p) = serde_json::from_str::<
+                                serde_json::Value>(paths) {
+                                n.attrs.insert("paths".to_string(), p);
+                            }
+                        }
+                    }
                     return n;
                 }
                 let ty = v.get("type");
@@ -5721,6 +6069,31 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                     n.children = children_of(&props);
                     return n;
                 }
+                // Compound-primitive element objects (base-ui-*
+                // surfaces reached through wf1/spec element values,
+                // not JSX host emission) carry the render prop in
+                // props: the render element replaces this default
+                // element, receiving props + children. Parking it
+                // in attrs left triggers as empty boxes with
+                // column-stacked children and no label.
+                let render_prop = props.get("render");
+                if !render_prop.is_nullish() {
+                    let mut n = __rt_render_prop(&render_prop,
+                        children_of(&props), &props);
+                    n.attrs.remove("render");
+                    // data-slot is set by the primitive itself and
+                    // wins over the render element's own.
+                    let slot = props.get("data-slot");
+                    if !slot.is_nullish() {
+                        n.attrs.insert("data-slot".to_string(),
+                            slot.to_json());
+                    }
+                    n.attrs.entry("tag".to_string())
+                        .or_insert_with(|| serde_json::json!(host_tag));
+                    n.attrs.entry("component".to_string())
+                        .or_insert_with(|| serde_json::json!(tag));
+                    return n;
+                }
                 let mut n = Node::new(kind_for(host_tag));
                 n.attrs.insert("tag".to_string(),
                     serde_json::json!(host_tag));
@@ -5741,13 +6114,13 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                             // parking it in attrs left host
                             // primitives (menubar) with no display
                             // and their triggers stacked vertically.
-                            "style" | "__style" => {
+                            "style" | "__style" | "__callerStyle" => {
                                 if let Value::Object(decls) = &v {
                                     for (prop, val) in
                                         decls.lock().unwrap().clone() {
                                         n.style.extra.insert(
                                             __rt_property_name(&prop),
-                                            val.to_string_js());
+                                            inline_style_text(&prop, &val));
                                     }
                                 }
                             }
@@ -5782,8 +6155,10 @@ pub fn __rt_render_dynamic_component(component: &Value, props: Value,
                     && component.get("default").is_callable() =>
                 render(&component.get("default"), props, tag, depth + 1),
             _ if component.is_callable() => {
-                let result = component.call(&[props]);
-                result_node(&result, tag, depth + 1)
+                let result = component.call(&[props.clone()]);
+                let mut n = result_node(&result, tag, depth + 1);
+                apply_caller_style(&mut n, &props);
+                n
             }
             _ => {
                 let mut n = Node::new(Kind::Custom);
@@ -14302,8 +14677,30 @@ fn trpc_fetch_dispatch(endpoint: &str, req: &Value, router: &Value,
     response
 }
 
+/// The icon path table lives in the components crate; the
+/// canonical Value/host bindings live here. The components crate
+/// registers its lookup at startup (same pattern as the class
+/// applier) so a host icon value carries real path data instead
+/// of an empty paths array the surface renders as placeholder
+/// text sized like a label.
+static ICON_LOOKUP: std::sync::OnceLock<
+    fn(&str) -> Option<(&'static str, &'static str)>> =
+    std::sync::OnceLock::new();
+pub fn __rt_register_icon_lookup(
+    f: fn(&str) -> Option<(&'static str, &'static str)>) {
+    let _ = ICON_LOOKUP.set(f);
+}
+pub fn __rt_icon_lookup(icon: &str)
+    -> Option<(&'static str, &'static str)> {
+    ICON_LOOKUP.get().and_then(|f| f(icon))
+}
+
 fn icon_value(icon: &str, args: &[Value]) -> Value {
-    icon_value_paths(icon, "0 0 24 24", "", args)
+    match __rt_icon_lookup(icon) {
+        Some((view_box, paths)) =>
+            icon_value_paths(icon, view_box, paths, args),
+        None => icon_value_paths(icon, "0 0 24 24", "", args),
+    }
 }
 pub fn icon_value_paths(icon: &str, view_box: &str, paths_json: &str,
     args: &[Value]) -> Value {
@@ -23991,6 +24388,15 @@ fn base_ui_call(source: &str, rest: &str, args: &[Value]) -> Value {
                 let final_props = base_ui_call(source, "mergeProps",
                     &[merged, own]);
                 react_element(render.get("type"), final_props, vec![])
+            } else if matches!(render, Value::Node(_) | Value::Array(_))
+                || (matches!(render, Value::Object(_))
+                    && render.get("__jsx").truthy())
+            {
+                // JSX emission carries elements as Node values, not
+                // __element objects: merging props onto the node is
+                // the same render replacement, not the default tag.
+                Value::Node(Box::new(__rt_render_prop(
+                    &render, vec![], &merged)))
             } else {
                 let tag = opts.get("defaultTagName");
                 let tag = if tag.is_nullish() {

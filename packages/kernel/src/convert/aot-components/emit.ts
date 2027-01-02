@@ -198,6 +198,7 @@ pub fn __rt_apply_class_expr(style: &mut Style, v: &Value) {
 pub fn __rt_init_class_table() {
     __rt_register_class_applier(__rt_apply_class_expr);
     __rt_register_selector_rules(__RT_SELECTOR_RULES);
+    __rt_register_icon_lookup(crate::icons::icon);
 }
 `;
   return { code, size: rows.length };

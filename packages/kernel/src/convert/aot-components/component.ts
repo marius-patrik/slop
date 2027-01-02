@@ -1261,13 +1261,73 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             : isMotionSource && imp!.imported.startsWith("motion.")
               ? imp!.imported.slice(7) : null)
           ?? (imp?.source === "@hugeicons/react" ? "svg" : null);
-        return `{ let mut __n = Node::new(Kind::${hostKind}); ` +
-          `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
-          (imp ? `__n.attrs.insert("package".to_string(), serde_json::json!(${rustStr(imp.source)})); ` +
-            `__n.attrs.insert("member".to_string(), serde_json::json!(${rustStr(compoundMember ?? imp.imported)})); ` : "") +
-          (hostTag ? `__n.attrs.insert("tag".to_string(), serde_json::json!(${rustStr(hostTag)})); ` : "") +
+        // Base UI render prop: the render element replaces the
+        // primitive's default element, receiving its props and
+        // children (__rt_render_prop). Synthesizing the default
+        // node instead dropped the real element entirely — a
+        // PopoverTrigger render={<Button/>} became an empty box
+        // with its children column-stacked, and a render={trigger}
+        // with no trigger children lost the label outright.
+        const renderPair = propPairs.find((pp) =>
+          pp.startsWith('("render", '));
+        // ui wrappers forward render through {...props} spread
+        // (PopoverTrigger({ ...props }) -> Trigger {...props}), so
+        // a spread-carried render is the common case, not the
+        // explicit prop. mayRender covers both; the runtime
+        // helper falls back to the default node when no spread
+        // carries a render element.
+        const mayRender = renderPair !== undefined
+          || spreadProps.length > 0;
+        const renderPropsCode = mayRender
+          ? `{ let __props = Value::obj(vec![]); ` +
+            spreadProps.map((sp) =>
+              `if let Value::Object(__m) = &(${sp}) { for (__k, __v) in ` +
+              `__m.lock().unwrap().iter() { __props.set_member(__k, __v.clone()); } } `).join("") +
+            propPairs.filter((pp) => pp !== renderPair).map((pp) => {
+              const m = pp.match(/^\("([^"]+)", (.+)\)$/s)!;
+              return `__props.set_member(${rustStr(m[1]!)}, ${m[2]}); `;
+            }).join("") + `__props }`
+          : null;
+        const renderNode = renderPair
+          ? `__rt_render_prop(&(${renderPair.slice('("render", '.length, -1)}), ` +
+            `${openCode && !isRoot ? childVec() : childrenCode}, ` +
+            `&${renderPropsCode})`
+          : `__rt_host_render(vec![${spreadProps.join(", ")}], ` +
+            `${openCode && !isRoot ? childVec() : childrenCode}, ` +
+            `&${renderPropsCode}, Node::new(Kind::${hostKind}))`;
+        const nodeInit = mayRender
+          ? (openCode && !isRoot
+              ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
+                `{ ${renderNode} } else { Node::new(Kind::Fragment) }`
+              : renderNode)
+          : `Node::new(Kind::${hostKind})`;
+        // With a render element, host attrs merge under the
+        // element's own (mergeProps order); data-slot is set by
+        // the primitive itself and wins, as in the React DOM.
+        const attrInsert = (a: string): string => {
+          if (!mayRender) return `__n.attrs.insert${a};`;
+          const m = a.match(/^\("([^"]+)"\.to_string\(\), (.+)\)$/s)!;
+          if (m[1] === "render") return "";
+          return m[1] === "data-slot"
+            ? `__n.attrs.insert${a};`
+            : `__n.attrs.entry(${rustStr(m[1]!)}.to_string())` +
+              `.or_insert_with(|| ${m[2]});`;
+        };
+        const metaInsert = (name: string, value: string): string =>
+          mayRender
+            ? `__n.attrs.entry(${rustStr(name)}.to_string())` +
+              `.or_insert_with(|| serde_json::json!(${rustStr(value)})); `
+            : `__n.attrs.insert(${rustStr(name)}.to_string(), ` +
+              `serde_json::json!(${rustStr(value)})); `;
+        return `{ let mut __n = ${nodeInit}; ` +
+          metaInsert("component", tag) +
+          (imp ? metaInsert("package", imp.source) +
+            metaInsert("member", compoundMember ?? imp.imported) : "") +
+          (hostTag ? metaInsert("tag", hostTag) : "") +
           (embedKind ? `__n.attrs.insert("embed".to_string(), serde_json::json!(${rustStr(embedKind)})); ` : "") +
-          `__n.children = ${childrenCode}; ` +
+          (keyExpr
+            ? `__n.key = Some((${keyExpr}).to_js_string()); ` : "") +
+          (mayRender ? `` : `__n.children = ${childrenCode}; `) +
           // Closed compound Root: Portal/Popup content not
           // rendered until open; Trigger siblings stay.
           ((baseUi?.member === "Root" || compoundMember === "Root")
@@ -1283,9 +1343,16 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             ? `if (${openCode}).truthy() || (${openCode}).is_nullish() ` +
               `{ ${spreadCode} } `
             : spreadCode) +
-          attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
+          // Spread merge parks a spread-carried render element in
+          // attrs as JSON; it already materialized as the node.
+          (mayRender ? `__n.attrs.remove("render"); ` : ``) +
+          attrs.map(attrInsert).join(" ") +
           ` ${specCode}` +
-          (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
+          (handlerList.length
+            ? mayRender
+              ? ` __n.handlers.extend(vec![${handlerList.join(", ")}]);`
+              : ` __n.handlers = vec![${handlerList.join(", ")}];`
+            : "") +
           ` ${styleCode(e, c, "__n", remBasePx)} ${motionCode} __n }`;
       }
       const classified = knownComponents instanceof Set ? null
