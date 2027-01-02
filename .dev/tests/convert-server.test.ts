@@ -237,15 +237,49 @@ export const lossyInput = z.object({
   grid: z.object({ points: z.array(z.number()), u: z.number(), v: z.number() })
     .refine((doc) => doc.points.length === doc.u * doc.v),
 });
+const LIMITS = { pageMax: 250 };
+const KINDS = ["alpha", "beta"] as const;
+const PRESETS = { flat: 1, warm: 2 } as const;
+function serializedBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+}
+function isWikiPath(path: string): boolean {
+  if (!path || path.startsWith("/") || path.includes("\\\\")) return false;
+  const segments = path.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    return false;
+  }
+  if (segments[0] === ".git") return false;
+  return [".md", ".markdown"].find((ext) => path.toLowerCase().endsWith(ext)) !== undefined;
+}
+export const exact2Input = z.object({
+  limit: z.number().int().min(1).max(LIMITS.pageMax),
+  ceil: z.string().max(Math.ceil(100 * 1.4)),
+  kinds: z.array(z.enum([...KINDS, "all"])).max(KINDS.length),
+  preset: z.enum([...Object.keys(PRESETS), "custom"]),
+  doc: z.object({}).refine((doc) => serializedBytes(doc) <= 64),
+  wiki: z.string().refine(isWikiPath),
+  clip: z.object({
+    text: z.string().nullable().optional(),
+    html: z.string().nullable().optional(),
+  }).refine((item) =>
+    (item.text?.length ?? 0) + (item.html?.length ?? 0) <= 10),
+  range: z.object({ start: z.number(), end: z.number() })
+    .superRefine((v, ctx) => {
+      if (v.start < 0) ctx.addIssue({ code: "custom", message: "neg" });
+      if (v.end < v.start) ctx.addIssue({ code: "custom", message: "order" });
+    }),
+});
 `,
     "packages/server/src/files.ts": `
-import { crossInput, exactInput, lossyInput, oneOfInput } from "./inputs";
+import { crossInput, exact2Input, exactInput, lossyInput, oneOfInput } from "./inputs";
 import { protectedProcedure, t } from "./procedure";
 export const filesRouter = t.router({
   exact: protectedProcedure.input(exactInput).query(async () => []),
   oneOf: protectedProcedure.input(oneOfInput).query(async () => []),
   cross: protectedProcedure.input(crossInput).query(async () => []),
   lossy: protectedProcedure.input(lossyInput).query(async () => []),
+  exact2: protectedProcedure.input(exact2Input).query(async () => []),
 });
 `,
     "packages/server/src/trpc.ts": `
@@ -314,15 +348,53 @@ export const appRouter = t.router({ files: filesRouter });
     expect(validateSchema(cross.inputSchema!, { x: "a", y: "b" }).ok).toBe(false);
   });
 
-  test("arbitrary predicates stay T1 with source carried", () => {
-    expect(byId.get("files.lossy")!.inputExact).toBe(false);
+  test("byte-length, guard-clause and cross-field refines convert exactly", () => {
+    expect(byId.get("files.lossy")!.inputExact).toBe(true);
     const refineLosses = registry.losses.filter(
-      (l) => l.construct === "zod-chain/refine");
-    // byte-length, guard-clause named fn, cross-field arithmetic only
-    expect(refineLosses.length).toBe(3);
+      (l) => l.construct === "zod-chain/refine"
+        || l.construct === "zod-chain/superRefine"
+        || l.construct === "zod-chain/max"
+        || l.construct === "zod/enum");
+    expect(refineLosses.length).toBe(0);
     const p = props("files.lossy");
-    expect(String(p.code!["x-slop-refine"])).toContain("byteLength");
-    expect(String(p.guard!["x-slop-refine"])).toContain("guardy");
+    const ok = (field: string, v: unknown) => validateSchema(p[field]!, v).ok;
+    // byte length, not char length: 6 two-byte chars = 12 bytes > 10
+    expect(ok("code", "é".repeat(5))).toBe(true);
+    expect(ok("code", "é".repeat(6))).toBe(false);
+    expect(ok("guard", "")).toBe(false);
+    expect(ok("guard", "ab")).toBe(false);
+    expect(ok("guard", "abc")).toBe(true);
+    expect(ok("grid", { points: [1, 2, 3, 4], u: 2, v: 2 })).toBe(true);
+    expect(ok("grid", { points: [1, 2, 3], u: 2, v: 2 })).toBe(false);
+  });
+
+  test("max/enum resolution and multi-guard validators convert exactly", () => {
+    expect(byId.get("files.exact2")!.inputExact).toBe(true);
+    const p = props("files.exact2");
+    const ok = (field: string, v: unknown) => validateSchema(p[field]!, v).ok;
+    expect(p.limit).toMatchObject({ maximum: 250 });
+    expect(p.ceil).toMatchObject({ maxLength: 140 });
+    expect(ok("kinds", ["alpha", "all"])).toBe(true);
+    expect(ok("kinds", ["alpha", "beta", "all"])).toBe(false); // max 2
+    expect(ok("kinds", ["nope"])).toBe(false);
+    expect(ok("preset", "warm")).toBe(true);
+    expect(ok("preset", "custom")).toBe(true);
+    expect(ok("preset", "loud")).toBe(false);
+    expect(ok("doc", { a: "x".repeat(10) })).toBe(true);
+    expect(ok("doc", { a: "x".repeat(100) })).toBe(false);
+    expect(ok("wiki", "guide/intro.md")).toBe(true);
+    expect(ok("wiki", "guide/INTRO.MD")).toBe(true);
+    expect(ok("wiki", "/abs.md")).toBe(false);
+    expect(ok("wiki", "a//b.md")).toBe(false);
+    expect(ok("wiki", "a/../b.md")).toBe(false);
+    expect(ok("wiki", ".git/config.md")).toBe(false);
+    expect(ok("wiki", "guide/intro.txt")).toBe(false);
+    expect(ok("clip", { text: "12345", html: "12345" })).toBe(true);
+    expect(ok("clip", { text: "123456", html: "12345" })).toBe(false);
+    expect(ok("clip", {})).toBe(true);
+    expect(ok("range", { start: 1, end: 2 })).toBe(true);
+    expect(ok("range", { start: -1, end: 2 })).toBe(false);
+    expect(ok("range", { start: 3, end: 2 })).toBe(false);
   });
 });
 
