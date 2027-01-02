@@ -45,6 +45,14 @@ class Ctx {
   cssClasses: CssClassTable = {};
   localCssClasses: CssClassTable = {};
   cssVars: Record<string, string> = {};
+  /** app CSS files already scanned into the class/selector tables
+   *  (scanAppCss): a side-effect import of one is provided as data */
+  cssFiles = new Set<string>();
+  /** resolvable side-effect stylesheet reader (app/node_modules) */
+  assetCss: ((source: string, fromFile: string) =>
+    { path: string; text: string } | null) | null = null;
+  /** selector rules from imported stylesheets not in the app scan */
+  importedSelectorRules: CssSelectorRule[] = [];
   cssClass(name: string) {
     return this.localCssClasses[name] ?? this.cssClasses[name];
   }
@@ -1147,7 +1155,12 @@ export function parseCss(text: string):
 export function lowerModule(id: string, source: string,
                             resolve: ImportResolver,
                             opts: { cssClasses?: CssClassTable;
-                              cssVars?: Record<string, string> } = {}): LoweredModule {
+                              cssVars?: Record<string, string>;
+                              cssFiles?: string[];
+                              assetCss?: (source: string,
+                                fromFile: string) =>
+                                { path: string; text: string } | null;
+                            } = {}): LoweredModule {
   // JSON imports are data modules (bundler semantics: default export
   // is the parsed value, top-level keys are named exports), not
   // host assets — stubbing package.json rendered "[function]".
@@ -1216,6 +1229,8 @@ export function lowerModule(id: string, source: string,
   const ctx = new Ctx(id, source);
   ctx.resolveImport = resolve;
   ctx.cssClasses = opts.cssClasses ?? {};
+  ctx.cssFiles = new Set(opts.cssFiles ?? []);
+  ctx.assetCss = opts.assetCss ?? null;
   ctx.cssVars = {}; // local only; app vars reach emission separately
   // Component-local CSS in style strings: .cls { --x: v; prop: v } and
   // bare custom-property definitions anywhere in the source.
@@ -1384,9 +1399,54 @@ export function lowerModule(id: string, source: string,
         const msg = hostImportLossMessage(sourceName, bindings);
         if (msg) ctx.loss("T1", "convert/host-import", node, msg, true);
       }
-      if (r.kind === "asset")
-        ctx.loss("T1", "convert/asset-import", node,
-          `asset '${sourceName}' must be provided by runtime host bindings`, true);
+      if (r.kind === "asset") {
+        // Side-effect stylesheet import: provided as data, not a
+        // host obligation, when the file is resolvable — already
+        // in the app CSS scan (its classes/selector rules are in
+        // the tables), or readable in the app/node_modules, in
+        // which case the sheet is parsed here and its classes,
+        // vars and selector rules travel on the module as data.
+        // Anything else (bound CSS-module import, non-CSS asset,
+        // unresolvable path) keeps the named loss.
+        // A relative import landing in the scanned set is
+        // provided as data without even reading the sheet.
+        const scannedRel = bindings.length === 0 &&
+            sourceName.startsWith(".")
+          ? (() => {
+              const parts = id.split("/").slice(0, -1);
+              for (const seg of sourceName.split("/")) {
+                if (seg === "..") parts.pop();
+                else if (seg !== ".") parts.push(seg);
+              }
+              return parts.join("/");
+            })() : null;
+        const inScan = scannedRel !== null &&
+          ctx.cssFiles.has(scannedRel);
+        const sheet = !inScan && bindings.length === 0 &&
+            /\.css$/i.test(sourceName)
+          ? ctx.assetCss?.(sourceName, id) ?? null : null;
+        if (inScan || (sheet && ctx.cssFiles.has(sheet.path))) {
+          // In the scanned set: already data in the app tables.
+        } else if (sheet) {
+          const parsed = parseCss(sheet.text);
+          for (const [k, v] of Object.entries(parsed.classes)) {
+            const entry = ctx.localCssClasses[k] ??=
+              { decls: [], variantDecls: [] };
+            entry.decls.push(...v.decls);
+            entry.variantDecls.push(...v.variantDecls);
+          }
+          Object.assign(ctx.cssVars, parsed.vars, parsed.darkVars);
+          ctx.importedSelectorRules.push(...parsed.selectorRules);
+        } else {
+          ctx.loss("T1", "convert/asset-import", node,
+            bindings.length
+              ? `asset '${sourceName}' imported with bindings; ` +
+                `bound asset value must be provided by runtime host bindings`
+              : `asset '${sourceName}' is not a resolvable side-effect ` +
+                `stylesheet in the app or node_modules; must be ` +
+                `provided by runtime host bindings`, true);
+        }
+      }
       if (r.kind === "unresolved")
         ctx.loss("T2", "convert/unresolved-import", node,
           `cannot resolve import '${sourceName}'`, true);
@@ -1432,6 +1492,11 @@ export function lowerModule(id: string, source: string,
   // Wrapped/aliased components: const X = memo(fn), forwardRef(fn),
   // observer(fn), withThing(fn), const X = Y. Unwrap to the real fn so the
   // component is indexed under the name importers actually use.
+  // NOT lazy(fn): the factory returns a promise of a module
+  // namespace, it is not the render function — indexing it as the
+  // component rendered the settled namespace object as text. A
+  // lazy component is a dynamic component value (host lazy),
+  // pending under Suspense until its factory settles.
   const localFns = new Map<string, Expr>();
   for (const s of body) {
     if (s.k === "fnDecl") localFns.set(s.name, s.fn);
@@ -1446,7 +1511,7 @@ export function lowerModule(id: string, source: string,
     if (e.k === "call") {
       const callee = e.callee.k === "name" ? e.callee.name
         : e.callee.k === "member" ? e.callee.name : "";
-      if (!/^(memo|forwardRef|observer|lazy|with[A-Z]\w*)$/.test(callee))
+      if (!/^(memo|forwardRef|observer|with[A-Z]\w*)$/.test(callee))
         return null;
       for (const a of e.args) {
         const inner = unwrapFn(a.expr, depth + 1);
@@ -1483,6 +1548,8 @@ export function lowerModule(id: string, source: string,
       losses: ctx.losses, lineCount: source.split("\n").length,
       cssVars: ctx.cssVars,
       cssClasses: ctx.localCssClasses,
+      cssSelectorRules: ctx.importedSelectorRules.length
+        ? ctx.importedSelectorRules : undefined,
       constStrings: Object.fromEntries(ctx.constStrings) },
     components, functions,
   };

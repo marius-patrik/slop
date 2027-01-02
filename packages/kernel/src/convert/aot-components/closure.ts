@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ComponentIndex, Module } from "../ir";
-import { loadAliases, makeResolver } from "../frontend/resolve";
+import { loadAliases, makeAssetCssReader, makeResolver } from "../frontend/resolve";
 import { lowerModule, type CssClassTable } from "../frontend/lower";
 
 export type Closure = {
@@ -23,9 +23,12 @@ export type Closure = {
 export function componentClosure(
   appPath: string, entryFiles: string[], maxModules = 600,
   opts: { cssClasses?: CssClassTable;
-    cssVars?: Record<string, string> } = {},
+    cssVars?: Record<string, string>; cssFiles?: string[] } = {},
 ): Closure {
-  const resolver = makeResolver(appPath, loadAliases(appPath));
+  const aliases = loadAliases(appPath);
+  const resolver = makeResolver(appPath, aliases);
+  const lowerOpts = { ...opts,
+    assetCss: makeAssetCssReader(appPath, aliases) };
   const modules: Module[] = [], components: ComponentIndex[] = [];
   const files: string[] = [], missing: string[] = [];
   const seen = new Set<string>();
@@ -40,7 +43,7 @@ export function componentClosure(
     try { src = readFileSync(join(appPath, f), "utf8"); }
     catch { missing.push(f); continue; }
     files.push(f);
-    const r = lowerModule(f, src, resolver, opts);
+    const r = lowerModule(f, src, resolver, lowerOpts);
     modules.push(r.module); components.push(...r.components);
     const tags = new Set<string>();
     const scan = (x: unknown): void => {

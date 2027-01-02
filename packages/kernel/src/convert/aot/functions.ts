@@ -10,9 +10,9 @@ import {
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import type { Expr, Loss, Module, Param, Stmt } from "../ir";
-import { discoverFiles } from "../frontend/project";
+import { discoverFiles, scanAppCssFiles } from "../frontend/project";
 import { lowerModule } from "../frontend/lower";
-import { loadAliases, makeResolver } from "../frontend/resolve";
+import { loadAliases, makeAssetCssReader, makeResolver } from "../frontend/resolve";
 import {
   bindPattern, emitExpr, emitFnBody, emitImportValue, emitInterface,
   emitStmts, emitTypedWrapper, identLocal,
@@ -123,9 +123,15 @@ export async function convertFunctions(
     extensions: [...EMIT_EXTS, ...COPY_EXTS] });
   const emitFilesAll = allFiles.filter(isEmitFile);
   const copyFiles = allFiles.filter(isCopyFile);
-  const resolver = makeResolver(appPath, loadAliases(appPath));
+  const aliases = loadAliases(appPath);
+  const resolver = makeResolver(appPath, aliases);
+  // Side-effect stylesheet imports resolve as data (app scan /
+  // node_modules), same as the frontend pipeline — not asset losses.
+  const lowerOpts = { cssFiles: scanAppCssFiles(appPath),
+    assetCss: makeAssetCssReader(appPath, aliases) };
   const lower = (file: string): Module =>
-    lowerModule(file, readFileSync(join(appPath, file), "utf8"), resolver).module;
+    lowerModule(file, readFileSync(join(appPath, file), "utf8"),
+      resolver, lowerOpts).module;
 
   // Pass 1: index exports/decl kinds/imports for the whole tree, in a
   // worker pool (full IR is discarded; only ModuleInfo crosses back).

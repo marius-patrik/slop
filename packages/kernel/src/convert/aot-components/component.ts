@@ -73,7 +73,7 @@ export function findComponentFn(mod: Module, name: string): Expr | null {
     if (e.k === "call") {
       const callee = e.callee.k === "name" ? e.callee.name
         : e.callee.k === "member" ? e.callee.name : "";
-      if (!/^(memo|forwardRef|observer|lazy|with[A-Z]\w*)$/.test(callee))
+      if (!/^(memo|forwardRef|observer|with[A-Z]\w*)$/.test(callee))
         return null;
       for (const a of e.args) {
         const inner = unwrap(a.expr, depth + 1);
@@ -399,8 +399,42 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
 
   const dynamicImport = (specifier: string, c: EmitCtx) =>
     opts.dynamicImport?.(mod.id, specifier, losses, wf1Refs) ?? null;
+  // Module-level mutable `let`/`var` assigned from a component
+  // (tooltip.tsx `last`, `seq++` counters): the cell is the wf1
+  // mutex static for that declaration, shared across renders,
+  // instances and wf1 functions — the same cell resolveName reads.
+  // No wf1 resolution (standalone crate, stub) = no cell: the
+  // assign/update loss stays named rather than writing a copy.
+  const moduleCell = (name: string, c: EmitCtx): string | null => {
+    if (c.shadowed.has(name) || imports.has(name) ||
+        stateNames.has(name) || setterNames.has(name) ||
+        moduleDecls.get(name) !== "mutex" || name === comp.name)
+      return null;
+    const r = opts.wf1Resolve?.(mod.id, name);
+    if (!r || !("target" in r) || !r.mutex) return null;
+    wf1Refs.push({ module: mod.id, name, target: r.target, host: r.host });
+    return r.mutex;
+  };
+  const assignName = (name: string, apply: (cur: string) => string,
+      c: EmitCtx): string | null => {
+    const cell = moduleCell(name, c);
+    if (!cell) return null;
+    return `{ let __v = ${apply(`__rt_mutex_get(&${cell})`)}; ` +
+      `__rt_mutex_set(&${cell}, __v.clone()); __v }`;
+  };
+  const updateName = (name: string, delta: string, prefix: boolean,
+      c: EmitCtx): string | null => {
+    const cell = moduleCell(name, c);
+    if (!cell) return null;
+    return prefix
+      ? `{ let __n = Value::Num(__rt_mutex_get(&${cell}).to_num() + ${delta}); ` +
+        `__rt_mutex_set(&${cell}, __n.clone()); __n }`
+      : `{ let __o = __rt_mutex_get(&${cell}); ` +
+        `__rt_mutex_set(&${cell}, Value::Num(__o.to_num() + ${delta})); __o }`;
+  };
   const ctx = new EmitCtx({
     resolveName, callName, extraCaptures, asyncSpawn, dynamicImport,
+    assignName, updateName,
     jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
     hookDecl: (pattern, hook, c) => emitHookDecl(pattern, hook, c),
     hookStmt: (hook, c) => emitHookStmt(hook, c),
@@ -585,6 +619,13 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     }
     const attrs: string[] = [];
     const handlerList: string[] = [];
+    // Suspense: the fallback prop is a node rendered when a child
+    // is pending, not an attr — capture its code once here so it
+    // is not also emitted into attrs/propPairs (duplicate subtree).
+    const tagImport = imports.get(tag) ?? imports.get(tag.split(".")[0]!);
+    const isSuspense = (tagImport?.source === "react" &&
+        (tagImport.imported === "Suspense" || tag === "React.Suspense"));
+    let fallbackCode: string | null = null;
     const snapshots: { id: string; names: string[] }[] = [];
     const wrap = (expr: string) => snapshots.length
       ? `{ ${snapshots.map((sn) => snapshotCode(sn.id, sn.names, c))
@@ -623,6 +664,11 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           a.name.slice(2).toLowerCase())}.to_string(), name: ${rustStr(id)}.to_string() }`);
         continue;
       }
+      if (isSuspense && a.name === "fallback") {
+        fallbackCode = a.value === true ? "Value::Bool(true)"
+          : emitExpr(a.value, c);
+        continue;
+      }
       if (a.name === "className" || a.name === "style") continue; // in e.style
       const v = a.value === true ? "Value::Bool(true)" : emitExpr(a.value, c);
       attrs.push(`(${rustStr(a.name)}.to_string(), (${v}).to_json())`);
@@ -657,7 +703,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       `&& __v.is_callable() { ` +
       `__n.handlers.push(crate::support::register_spread_handler(` +
       `&__k[2..].to_lowercase(), __v.clone())); } ` +
-      `else if __k != "className" && __k != "style" { ` +
+      `else if __k != "className" && __k != "style"` +
+      `${isSuspense ? ' && __k != "fallback"' : ""} { ` +
       `__n.attrs.insert(__k.clone(), __v.to_json()); } } } `).join("");
 
     if (tag === "") {
@@ -761,7 +808,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
             `eprintln!("provider value type={} ctx={:p}", (${valueCode}).type_of(), __ctx.object_ptr()); } ` +
             `__ctx.set("_currentValue", ${valueCode}); ` +
             `let __children: Vec<Node> = ${childVec()}.into_iter()` +
-            `.map(__rt_materialize).collect(); ` +
+            `.map(__rt_materialize_keep_pending).collect(); ` +
             // Lazy surface elements inserted outside this subtree's
             // synchronous materialization (declarative surfaces) still
             // belong to this provider in the element tree: keep the
@@ -1074,9 +1121,26 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
           `${Number.isInteger(remBasePx) ? `${remBasePx}.0` : remBasePx});`;
       })();
       if (hostKind) {
-        if (imp?.imported === "Suspense" || tag === "React.Suspense")
-          c.loss("T1", "wf2/suspense-fallback",
-            "Suspense children rendered; fallback prop not emitted");
+        if (isSuspense) {
+          // Boundary semantics in the runtime (__rt_suspense):
+          // children materialize; a pending promise/lazy descendant
+          // renders the fallback node instead. Remainder, named in
+          // value.rs: suspension thrown inside a descendant render
+          // (use()/await-in-render, own named losses at those
+          // sites) and rejected-child error-boundary propagation.
+          const fb = fallbackCode ??
+            (spreadProps.length
+              ? `(${spreadProps[0]}).get("fallback")` : "Value::Null");
+          return wrap(`{ let mut __n = __rt_suspense(${childVec()}, ` +
+            `(${fb}).to_node_shallow()); ` +
+            `__n.attrs.insert("component".to_string(), serde_json::json!(${rustStr(tag)})); ` +
+            (imp ? `__n.attrs.insert("package".to_string(), serde_json::json!(${rustStr(imp.source)})); ` +
+              `__n.attrs.insert("member".to_string(), serde_json::json!(${rustStr(imp.imported)})); ` : "") +
+            `${spreadCode}` +
+            attrs.map((a) => `__n.attrs.insert${a};`).join(" ") +
+            (handlerList.length ? ` __n.handlers = vec![${handlerList.join(", ")}];` : "") +
+            ` ${styleCode(e, c, "__n", remBasePx)} __n }`);
+        }
         // One loss per member whose behaviour is genuinely not
         // emitted, naming that behaviour; exact structural members
         // (hostMissing null) carry none.
@@ -1263,7 +1327,8 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     : emitStmts(fn.body, ctx);
 
   // ---- new(): state initializers (may read props) ----
-  const initCtx = new EmitCtx({ resolveName, asyncSpawn, dynamicImport });
+  const initCtx = new EmitCtx({ resolveName, asyncSpawn, dynamicImport,
+    assignName, updateName });
   initCtx.file = mod.id; initCtx.line = comp.line; initCtx.losses = losses;
   const initPropsBind = propsPattern
     ? emitPatternBind(propsPattern, "props.clone()", initCtx) : "";
@@ -1284,7 +1349,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
       isEffect: boolean): string => {
     const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
-      asyncSpawn, dynamicImport,
+      asyncSpawn, dynamicImport, assignName, updateName,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
@@ -1392,7 +1457,7 @@ export function emitComponent(mod: Module, comp: ComponentIndex,
     if (round === 0) localMethods = [...localFns].map(([name, fnExpr]) => {
     const isAsync = fnExpr.k === "fn" && !!fnExpr.async;
     const mctx = new EmitCtx({ resolveName, callName, extraCaptures,
-      asyncSpawn, dynamicImport,
+      asyncSpawn, dynamicImport, assignName, updateName,
       jsx: (e, c) => `Value::Node(std::boxed::Box::new(${emitJsx(e, c)}))`,
       hookDecl: (p, h, c) => emitHookDecl(p, h, c),
       hookStmt: (h, c) => emitHookStmt(h, c) });
