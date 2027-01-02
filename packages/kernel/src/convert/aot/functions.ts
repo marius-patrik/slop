@@ -15,7 +15,7 @@ import { lowerModule } from "../frontend/lower";
 import { loadAliases, makeResolver } from "../frontend/resolve";
 import {
   bindPattern, emitExpr, emitFnBody, emitImportValue, emitInterface,
-  emitStmts, emitTypedWrapper, identLocal,
+  emitNamespaceBody, emitStmts, emitTypedWrapper, identLocal,
   loss, makeEnv, rustStr, sanitizeIdent, sanitizeMod, schemaForType,
   type EmitEnv, type ExportKind, type GlobalIndex, type ImportRef,
 } from "./emit";
@@ -176,16 +176,77 @@ export async function convertFunctions(
           moduleId, local: "__default" };
       return { kind: exp.kind, moduleId, local: name };
     }
+    // export * as ns from '...': the barrel module itself emits the
+    // namespace object static under the exported name.
+    if (exp.local === "*" && !name.startsWith("*:"))
+      return { kind: "value", moduleId, local: name };
     const target = resolver(exp.from, moduleId);
     if (target.resolved) {
-      const inner = resolveExport(target.resolved,
-        exp.local === "*" ? name : exp.local, depth + 1);
+      const inner = resolveExport(target.resolved, exp.local, depth + 1);
       if (inner) return inner;
     }
     // Unresolved re-export source (host package): emitModule emits
     // the host value under the exported name.
     return { kind: "value", moduleId,
       local: name === "default" ? "__default" : name };
+  };
+
+  // Every name a module exports, expanding `export * from '...'`
+  // transitively: explicit exports shadow star names, `default`
+  // never crosses a star, and a name offered by two stars with
+  // different origins is ambiguous and excluded (JS semantics).
+  // Namespace member resolution used to iterate only the target's
+  // own export keys, so every star-re-exported member was an
+  // unknown-export loss.
+  const exportNamesOf = (moduleId: string, seen = new Set<string>()):
+      string[] => {
+    if (seen.has(moduleId)) return [];
+    seen.add(moduleId);
+    const info = infos.get(moduleId);
+    if (!info) return [];
+    const explicit = [...info.exports.keys()]
+      .filter((k) => !k.startsWith("*:"));
+    const offered = new Map<string, string>();
+    const ambiguous = new Set<string>();
+    for (const star of info.exports.values()) {
+      if (!star.from || star.local !== "*") continue;
+      // export * as ns is an explicit name, not a star expansion.
+      const isStar = [...info.exports].some(([k, e]) =>
+        e === star && k.startsWith("*:"));
+      if (!isStar) continue;
+      const target = resolver(star.from, moduleId);
+      if (!target.resolved) continue;
+      for (const name of exportNamesOf(target.resolved, new Set(seen))) {
+        if (name === "default" || explicit.includes(name)) continue;
+        const r = resolveExport(target.resolved, name);
+        const origin = r ? `${r.moduleId}#${r.local}` : "?";
+        const prev = offered.get(name);
+        if (prev !== undefined && prev !== origin) ambiguous.add(name);
+        else offered.set(name, origin);
+      }
+    }
+    return [...explicit,
+      ...[...offered.keys()].filter((n) => !ambiguous.has(n))];
+  };
+  const exportNamesCache = new Map<string, string[]>();
+  const exportNames = (moduleId: string): string[] => {
+    let names = exportNamesCache.get(moduleId);
+    if (!names) {
+      names = exportNamesOf(moduleId);
+      exportNamesCache.set(moduleId, names);
+    }
+    return names;
+  };
+  // Type-only exports are erased (no Rust item at origin); including
+  // them in a namespace object would reference a missing item.
+  const isTypeOnlyExport = (r: { moduleId: string; local: string }):
+      boolean => {
+    const origin = infos.get(r.moduleId);
+    if (!origin || origin.declKinds.has(r.local)) return false;
+    if (origin.typeNames.has(r.local)) return true;
+    const expEntry = origin.exports.get(r.local);
+    return !!expEntry && origin.imports.some((imp) =>
+      imp.bindings.some((b) => b.local === expEntry.local && b.typeOnly));
   };
 
   const globalIndex: GlobalIndex = new Map();
@@ -270,6 +331,44 @@ export async function convertFunctions(
     }
   }
 
+  // Resolved members of a namespace import / export * as ns target:
+  // every exported name (star-expanded) mapped to its origin item,
+  // host value, or nested namespace object.
+  const namespaceMembers = (targetId: string, source: string,
+      fromFile: string, depth = 0): Map<string, ImportRef> => {
+    const members = new Map<string, ImportRef>();
+    if (depth > 8) return members;
+    for (const name of exportNames(targetId)) {
+      const exp = infos.get(targetId)?.exports.get(name);
+      if (exp?.local === "*" && exp.from) {
+        const inner = resolver(exp.from, targetId);
+        if (inner.resolved && emitSet.has(inner.resolved)) {
+          members.set(name, { path: rustPath(inner.resolved, fromFile),
+            imported: "*", kind: "namespace", source: exp.from,
+            members: namespaceMembers(inner.resolved, exp.from,
+              fromFile, depth + 1) });
+        } else {
+          members.set(name, { path: hostRustPath(exp.from),
+            imported: "__namespace", kind: "host", source: exp.from });
+          addHost(exp.from, "__namespace");
+        }
+        continue;
+      }
+      const r = resolveExport(targetId, name);
+      if (!r) continue;
+      if (r.host || !emitSet.has(r.moduleId)) {
+        const src = r.host?.source ?? source;
+        members.set(name, { path: hostRustPath(src),
+          imported: r.host?.imported ?? name, kind: "host", source: src });
+        addHost(src, r.host?.imported ?? name);
+      } else if (!isTypeOnlyExport(r)) {
+        members.set(name, { path: rustPath(r.moduleId, fromFile),
+          imported: r.local, kind: r.kind, source });
+      }
+    }
+    return members;
+  };
+
   // Pass 2: emit.
   mkdirSync(join(outDir, "__slop"), { recursive: true });
   const losses: Loss[] = [];
@@ -306,15 +405,9 @@ export async function convertFunctions(
         if (b.typeOnly) continue;
         if (imp.kind === "module" && imp.resolved && emitSet.has(imp.resolved)) {
           if (b.imported === "*") {
-            const members = new Map();
-            for (const name of infos.get(imp.resolved)?.exports.keys() ?? []) {
-              const r = resolveExport(imp.resolved, name);
-              if (r) members.set(name, {
-                path: rustPath(r.moduleId, file), imported: r.local,
-                kind: r.kind, source: imp.source });
-            }
             env.imports.set(b.local, { path: rustPath(imp.resolved, file),
-              imported: "*", kind: "namespace", source: imp.source, members });
+              imported: "*", kind: "namespace", source: imp.source,
+              members: namespaceMembers(imp.resolved, imp.source, file) });
           } else {
             const r = resolveExport(imp.resolved, b.imported);
             if (r?.host || (r && !emitSet.has(r.moduleId))) {
@@ -393,6 +486,24 @@ export async function convertFunctions(
       }
       if (stars.length) env.starReexports = stars;
     }
+    // export * as ns from '...' -> namespace object static members.
+    {
+      const nsReexports: NonNullable<typeof env.namespaceReexports> = [];
+      for (const stmt of mod.body) {
+        if (stmt.k !== "export" || !stmt.from) continue;
+        for (const n of stmt.names) {
+          if (n.local !== "*" || n.exported === "*") continue;
+          const target = resolver(stmt.from, file);
+          nsReexports.push({ exported: n.exported, source: stmt.from,
+            members: target.resolved && emitSet.has(target.resolved)
+              ? namespaceMembers(target.resolved, stmt.from, file)
+              : undefined });
+          if (!target.resolved || !emitSet.has(target.resolved))
+            addHost(stmt.from, "__namespace");
+        }
+      }
+      if (nsReexports.length) env.namespaceReexports = nsReexports;
+    }
     env.dynamicImport = (spec: string): string | null => {
       const target = resolver(spec, file);
       // Host namespace (provided or partial): frontend already named
@@ -401,26 +512,10 @@ export async function convertFunctions(
       if (target.kind === "host")
         return `Value::promise(rt::host(${JSON.stringify(spec)}))`;
       if (!target.resolved || !emitSet.has(target.resolved)) return null;
-      const pairs: string[] = [];
-      for (const name of infos.get(target.resolved)?.exports.keys() ?? []) {
-        if (name.startsWith("*:")) continue;
-        const r = resolveExport(target.resolved, name);
-        if (!r || r.host || !emitSet.has(r.moduleId)) continue;
-        // Type-only exports are erased: no Rust item at origin.
-        const origin = infos.get(r.moduleId);
-        if (origin && !origin.declKinds.has(r.local)
-            && origin.typeNames.has(r.local)) continue;
-        const member = sanitizeIdent(r.local === "default" ? "__default" : r.local);
-        const path = rustPath(r.moduleId, file);
-        const val = r.kind === "class"
-          ? `(*${path}::__class_${member}).clone()`
-          : r.kind === "fn"
-          ? `Value::func(|__a: &[Value]| ${path}::${member}(__a))`
-          : r.kind === "mutex" ? `rt::__rt_mutex_get(&${path}::${member})`
-          : `(*${path}::${member}).clone()`;
-        pairs.push(`(${JSON.stringify(name)}.to_string(), ${val})`);
-      }
-      return `Value::promise(Value::object(vec![${pairs.join(", ")}]))`;
+      const ns = emitImportValue(env, { path: rustPath(target.resolved, file),
+        imported: "*", kind: "namespace", source: spec,
+        members: namespaceMembers(target.resolved, spec, file) });
+      return `Value::promise(${ns})`;
     };
     let emitted: ReturnType<typeof emitModule>;
     try { emitted = emitModule(env, mod, info); }
@@ -677,7 +772,7 @@ export async function convertFunctions(
         for (const b of imp.bindings) {
           if (b.typeOnly) continue;
           if (b.imported === "*") {
-            for (const name of infos.get(imp.resolved)?.exports.keys() ?? []) {
+            for (const name of exportNames(imp.resolved)) {
               const r = resolveExport(imp.resolved, name);
               if (r) addDep(c.name, r.moduleId);
             }
@@ -937,6 +1032,19 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
       }
     } else if (s.k === "export") {
       for (const n of s.names) {
+        if (n.local === "*" && n.exported !== "*") {
+          // export * as ns from '...': namespace object static.
+          const ns = env.namespaceReexports?.find((x) =>
+            x.exported === n.exported && x.source === s.from);
+          const value = ns?.members
+            ? emitImportValue(env, { path: "", imported: "*",
+                kind: "namespace", source: s.from ?? "",
+                members: ns.members })
+            : `rt::host_value(${rustStr(s.from ?? "")}, "__namespace")`;
+          lines.push(`pub static ${sanitizeIdent(n.exported)}: LazyLock<Value> = ` +
+            `LazyLock::new(|| ${value});`);
+          continue;
+        }
         if (n.local === "*") {
           const star = env.starReexports?.find((x) => x.source === s.from);
           if (!star) {
@@ -967,6 +1075,31 @@ export function emitModule(env: EmitEnv, mod: Module, info: ModuleInfo):
         } else if (n.local !== n.exported && !s.from) {
           lines.push(`pub use self::${sanitizeIdent(n.local)} as ${sanitizeIdent(n.exported)};`);
         }
+      }
+    } else if (s.k === "namespace") {
+      // One static namespace object per name; repeated declarations
+      // merge into it in body order. Merging with a same-named
+      // class/function/var/enum declaration is not addressable as
+      // one value here: body runs in __init, named as a loss.
+      const collides = mod.body.some((x) =>
+        (x.k === "fnDecl" || x.k === "classDecl" || x.k === "enum")
+          && x.name === s.name
+        || x.k === "var" && x.decls.some((d) =>
+          d.pattern.k === "name" && d.pattern.name === s.name));
+      if (collides) {
+        loss(env, "T1", "aot/namespace",
+          `namespace '${s.name}' merges with a same-named declaration; its exported members are not addressable as ${s.name}.x`);
+        initStmts.push(s);
+      } else if (mod.body.find((x) => x.k === "namespace"
+          && x.name === s.name) === s) {
+        const scope = { locals: new Set<string>() };
+        const bodies = mod.body.filter((x) => x.k === "namespace"
+          && x.name === s.name)
+          .map((x) => emitNamespaceBody(env, scope, s.name,
+            (x as Extract<Stmt, { k: "namespace" }>).body, "__ns"))
+          .join("\n");
+        lines.push(`pub static ${sanitizeIdent(s.name)}: LazyLock<Value> = ` +
+          `LazyLock::new(|| { let __ns = Value::object(vec![]); ${bodies} __ns });`);
       }
     } else if (s.k === "enum") {
       const scope = { locals: new Set<string>() };

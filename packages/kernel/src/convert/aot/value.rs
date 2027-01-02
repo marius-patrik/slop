@@ -571,7 +571,12 @@ impl Value {
             (Value::Num(a), Value::Num(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => Arc::ptr_eq(a, b),
-            (Value::Object(a), Value::Object(b)) => Arc::ptr_eq(a, b),
+            (Value::Object(_), Value::Object(_)) => {
+                match (self.resolved(), other.resolved()) {
+                    (Value::Object(a), Value::Object(b)) => Arc::ptr_eq(&a, &b),
+                    _ => false,
+                }
+            }
             (Value::Func(a), Value::Func(b)) => Arc::ptr_eq(a, b),
             (Value::FuncMut(a), Value::FuncMut(b)) => Arc::ptr_eq(a, b),
             (Value::Promise(a), Value::Promise(b)) => Arc::ptr_eq(a, b),
@@ -591,6 +596,30 @@ impl Value {
             _ => false,
         }
     }
+    /// Base-instance forwarding (rt::super_merge): after a derived
+    /// constructor merges its base instance into `this`, the base
+    /// object holds only a __forward pair to `this`, so base method
+    /// closures bound to the base object read and write the one
+    /// derived instance.
+    pub fn forward_target(&self) -> Option<Value> {
+        if let Value::Object(o) = self {
+            for (k, v) in o.lock().unwrap().iter() {
+                if k == "__forward" { return Some(v.clone()); }
+            }
+        }
+        None
+    }
+    /// Resolve __forward chains to the real instance object.
+    pub fn resolved(&self) -> Value {
+        let mut cur = self.clone();
+        for _ in 0..64 {
+            match cur.forward_target() {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        cur
+    }
     fn marker(&self) -> Option<String> {
         if let Value::Object(o) = self {
             for (k, v) in o.lock().unwrap().iter() {
@@ -600,12 +629,15 @@ impl Value {
         None
     }
     pub fn object_ptr(&self) -> *const () {
-        match self {
-            Value::Object(o) => std::sync::Arc::as_ptr(o) as *const (),
+        match self.resolved() {
+            Value::Object(o) => std::sync::Arc::as_ptr(&o) as *const (),
             _ => std::ptr::null(),
         }
     }
     pub fn get(&self, key: &str) -> Value {
+        if key != "__forward" {
+            if let Some(t) = self.forward_target() { return t.get(key); }
+        }
         match self {
             Value::Array(a) => {
                 if key == "length" { return Value::Num(a.lock().unwrap().len() as f64); }
@@ -702,6 +734,9 @@ impl Value {
         }
     }
     pub fn set(&self, key: &str, val: Value) -> Value {
+        if key != "__forward" {
+            if let Some(t) = self.forward_target() { return t.set(key, val); }
+        }
         if let Value::Object(_) = self {
             if let Ok(i) = key.parse::<usize>() {
                 let bytes = self.get("__bytes");
@@ -795,6 +830,7 @@ impl Value {
             Value::Array(a) => serde_json::Value::Array(
                 a.lock().unwrap().clone().iter().map(|v| v.to_json()).collect()),
             Value::Object(o) => {
+                if let Some(t) = self.forward_target() { return t.to_json(); }
                 let tagged = self.get("__tagged");
                 if let Value::Array(a) = tagged {
                     serde_json::Value::Array(a.lock().unwrap().clone()
@@ -874,6 +910,7 @@ impl Value {
         }
     }
     pub fn keys(&self) -> Vec<String> {
+        if let Some(t) = self.forward_target() { return t.keys(); }
         match self {
             Value::Object(o) => {
                 let pairs = o.lock().unwrap();
@@ -973,6 +1010,73 @@ pub fn construct(f: &Value, args: &[Value]) -> Value {
     }
     let r = f.call(args);
     match r { Value::Object(_) | Value::Array(_) | Value::Func(_) | Value::FuncMut(_) | Value::Node(_) => r, _ => Value::object(vec![]) }
+}
+/// Merge a constructed base instance into the derived `this` at the
+/// super(...) call point. Base pairs (fields, methods, accessors,
+/// private names, host markers like __error) fill in only where the
+/// derived instance has no pair yet, so derived methods and __class
+/// win; a raw snapshot of the base pairs is stashed under snap_key
+/// for super.x / super.m() dispatch; the base object then forwards
+/// to `this`, so base method closures bound to it operate on the one
+/// derived instance. Returns `this`.
+pub fn super_merge(this: &Value, base: Value, snap_key: &str) -> Value {
+    let base = base.resolved();
+    let snapshot = Value::object(vec![]);
+    if let Value::Object(base_pairs) = &base {
+        let pairs = base_pairs.lock().unwrap().clone();
+        if let Value::Object(snap_pairs) = &snapshot {
+            *snap_pairs.lock().unwrap() = pairs.clone();
+        }
+        if let Value::Object(this_pairs) = this {
+            let mut tp = this_pairs.lock().unwrap();
+            match tp.iter_mut().find(|(k, _)| k == snap_key) {
+                Some(slot) => slot.1 = snapshot,
+                None => tp.push((snap_key.to_string(), snapshot)),
+            }
+            for (k, v) in pairs {
+                if !tp.iter().any(|(ek, _)| *ek == k) { tp.push((k, v)); }
+            }
+        }
+        if !this.strict_eq(&base) {
+            *base_pairs.lock().unwrap() =
+                vec![("__forward".to_string(), this.clone())];
+        }
+    } else if let Value::Array(items) = &base {
+        // extends Array and friends: index pairs + length fill in.
+        let items = items.lock().unwrap().clone();
+        if let Value::Object(this_pairs) = this {
+            let mut tp = this_pairs.lock().unwrap();
+            tp.push((snap_key.to_string(), snapshot));
+            for (i, v) in items.iter().enumerate() {
+                let k = i.to_string();
+                if !tp.iter().any(|(ek, _)| *ek == k) { tp.push((k, v.clone())); }
+            }
+            if !tp.iter().any(|(ek, _)| ek == "length") {
+                tp.push(("length".to_string(), Value::Num(items.len() as f64)));
+            }
+        }
+    } else if let Value::Object(this_pairs) = this {
+        this_pairs.lock().unwrap().push((snap_key.to_string(), snapshot));
+    }
+    this.clone()
+}
+/// Static inheritance: copy base class statics (data, methods,
+/// accessors, private names) into the derived class object where it
+/// has no pair yet. Runtime markers (__call, __global, __class)
+/// never copy, so a derived Error subclass stays its own class.
+pub fn merge_statics(this: &Value, base: &Value) {
+    let base = base.resolved();
+    if let (Value::Object(this_pairs), Value::Object(base_pairs)) =
+        (this, &base) {
+        let pairs = base_pairs.lock().unwrap().clone();
+        let mut tp = this_pairs.lock().unwrap();
+        for (k, v) in pairs {
+            let internal = k.starts_with("__")
+                && !k.starts_with("__get_") && !k.starts_with("__set_");
+            if internal || k == "name" { continue; }
+            if !tp.iter().any(|(ek, _)| *ek == k) { tp.push((k, v)); }
+        }
+    }
 }
 /// await: suspends the current (async-body) thread until settlement;
 /// rejection throws the reason (catchable by emitted try/catch).

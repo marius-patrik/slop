@@ -39,6 +39,8 @@ export function declKindsOf(mod: Module): Map<string, ExportKind> {
     if (s.k === "fnDecl") kinds.set(s.name, "fn");
     else if (s.k === "classDecl") kinds.set(s.name, "class");
     else if (s.k === "enum") kinds.set(s.name, "value");
+    else if (s.k === "namespace" && !kinds.has(s.name))
+      kinds.set(s.name, "value");
     else if (s.k === "var") {
       for (const d of s.decls) {
         const names: string[] = [];

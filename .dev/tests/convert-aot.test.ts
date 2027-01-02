@@ -22,10 +22,22 @@ export interface Point { x: number; y: number; label?: string }
 export const ORIGIN = { x: 0, y: 0 };
 let counter = 0;
 export function bump(): number { counter += 1; return counter; }
+export let level = 10;
+export function raise(): void { level += 5; }
+export class Counter {
+  n = 0;
+  inc(): number { this.n += 1; return this.n; }
+}
+`);
+  writeFileSync(join(root, "src", "util", "index.ts"), `
+export * from "./math";
+export * as mathNs from "./math";
 `);
   writeFileSync(join(root, "src", "greeter.ts"), `
 import { add, scale } from "./util/math";
 import * as math from "./util/math";
+import * as barrel from "./util/index";
+import { mathNs } from "./util/index";
 import { readFileSync } from "node:fs";
 export { readFileSync };
 export function greet(name: string, times: number): string {
@@ -62,6 +74,83 @@ export function makeBox(v: number): number { return new Box(v).double(); }
 export function originSum(): number {
   return math.add(math.ORIGIN.x, math.ORIGIN.y) + math.bump();
 }
+export function nsValueFeatures(): string {
+  math.raise();
+  const snapshot = math;
+  const { add } = math;
+  return [
+    Object.keys(math).sort().join(","),
+    add(1, 2),
+    snapshot.level,
+    barrel.add(2, 3),
+    Object.keys(barrel).sort().join(","),
+    mathNs.add(4, 5),
+    Object.keys(mathNs).sort().join(","),
+    new math.Counter().inc() + new barrel.Counter().inc(),
+  ].join("|");
+}
+class Named {
+  label: string;
+  kind = "base";
+  constructor(name: string) { this.label = name; }
+  describe(): string { return "base:" + this.label; }
+  get shout(): string { return this.label + "!"; }
+  rename(n: string): void { this.label = n; }
+}
+class Loud extends Named {
+  volume: number;
+  echo = this.label + "?";
+  constructor(name: string, volume: number) {
+    super(name.toUpperCase());
+    this.volume = volume;
+  }
+  describe(): string { return super.describe() + " x" + this.volume; }
+  get shout(): string { return super.shout + "?"; }
+}
+export function loudFeatures(): string {
+  const l = new Loud("hey", 3);
+  l.rename("yo");
+  return [l.describe(), l.echo, l.shout, l.kind, l.label].join("|");
+}
+class CodedError extends Error {
+  code: number;
+  constructor(msg: string, code: number) {
+    super("E:" + msg);
+    this.code = code;
+  }
+}
+export function errorFeatures(): string {
+  const e = new CodedError("bad", 7);
+  return e.message + "|" + e.name + "|" + e.code;
+}
+class A {
+  static who(): string { return "A"; }
+  static only(): string { return "only"; }
+}
+class B extends A {
+  static who(): string { return super.who() + ">B"; }
+}
+export function staticFeatures(): string {
+  return B.who() + "|" + B.only();
+}
+class Point2 {
+  x: number;
+  constructor(x: number) { this.x = x; }
+}
+class Point3 extends Point2 { z = 9; }
+export function defaultCtor(): number {
+  const p = new Point3(4);
+  return p.x + p.z;
+}
+export namespace Tools {
+  export let count = 1;
+  export function inc(): number { count += 1; return count; }
+  export const label = "tools";
+}
+export function nsFeatures(): string {
+  Tools.inc();
+  return Tools.label + "|" + Tools.count;
+}
 `);
   writeFileSync(join(root, "src", "App.tsx"), `
 export function App() { return <div className="flex">hi</div>; }
@@ -87,7 +176,7 @@ describe("workflow 1 conversion", () => {
     const app = fixtureApp();
     const out = mkdtempSync(join(tmpdir(), "slop-aot-out-"));
     const result = await convertFunctions(app, out);
-    expect(result.modulesEmitted).toBe(3); // 2 .ts + App.tsx helpers
+    expect(result.modulesEmitted).toBe(4); // 3 .ts + App.tsx helpers
     expect(result.componentsCopied).toBe(1);
     expect(result.functionsRegistered).toBeGreaterThanOrEqual(5);
     expect(result.typedWrappers).toBeGreaterThanOrEqual(2);
@@ -98,6 +187,12 @@ describe("workflow 1 conversion", () => {
     // unchanged beside its emitted .rs, support only under __slop/.
     expect(readFileSync(join(out, "src", "App.rs"), "utf8"))
       .toContain("pub fn App(");
+    // Namespace values/members, super, and TS namespaces are
+    // implemented, not losses, in this fixture.
+    expect(result.losses.filter((l) =>
+      ["aot/namespace-value", "aot/namespace-member", "aot/super",
+        "aot/namespace", "convert/namespace"].includes(l.construct)))
+      .toEqual([]);
     const registry = readFileSync(join(out, "__slop", "registry.rs"), "utf8");
     expect(registry).toContain("greeter.ts#greet");
     const greeter = readFileSync(join(out, "src", "greeter.rs"), "utf8");
@@ -123,6 +218,16 @@ fn main() {
     assert_eq!(converted_app::src::greeter::boxFeatures_typed(), 38.0);
     assert_eq!(converted_app::src::greeter::objFeatures_typed(), 7.0);
     assert_eq!(converted_app::src::greeter::originSum_typed(), 1.0);
+    assert_eq!(converted_app::src::greeter::nsValueFeatures_typed(),
+        "Counter,ORIGIN,add,bump,level,raise,scale|3|15|5|Counter,ORIGIN,add,bump,level,mathNs,raise,scale|9|Counter,ORIGIN,add,bump,level,raise,scale|2");
+    assert_eq!(converted_app::src::greeter::loudFeatures_typed(),
+        "base:yo x3|HEY?|yo!?|base|yo");
+    assert_eq!(converted_app::src::greeter::errorFeatures_typed(),
+        "E:bad|Error|7");
+    assert_eq!(converted_app::src::greeter::staticFeatures_typed(),
+        "A>B|only");
+    assert_eq!(converted_app::src::greeter::defaultCtor_typed(), 13.0);
+    assert_eq!(converted_app::src::greeter::nsFeatures_typed(), "tools|2");
     let reg = registry();
     let greet = reg.iter().find(|e| e.id == "src/greeter.ts#greet").unwrap();
     let out = (greet.call)(&[Value::str("x"), Value::Num(1.0)]);
