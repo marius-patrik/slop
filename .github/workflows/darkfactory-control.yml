@@ -1,0 +1,33 @@
+# df-control-managed: 1
+name: DarkFactory Control
+on:
+  workflow_call:
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: write
+  repository-projects: write
+jobs:
+  agent:
+    if: vars.AGENT_ENABLED == 'true' && (github.event_name == 'issues' || github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment')
+    uses: marius-patrik/DarkFactory/.github/workflows/agent.yml@c477012d39d9fcdbb989c269664bb192dcf1ae3e
+    with:
+      pipeline-ref: "c477012d39d9fcdbb989c269664bb192dcf1ae3e"
+      pipeline-repo: marius-patrik/DarkFactory
+      agent-enabled: ${{ vars.AGENT_ENABLED }}
+    secrets: inherit
+  issue-binding:
+    if: github.event_name == 'pull_request'
+    uses: marius-patrik/DarkFactory/.github/workflows/verify-pr-issue.yml@c477012d39d9fcdbb989c269664bb192dcf1ae3e
+    with:
+      pipeline-ref: "c477012d39d9fcdbb989c269664bb192dcf1ae3e"
+      pipeline-repo: marius-patrik/DarkFactory
+    secrets: inherit
+  approvals:
+    if: vars.DF_APPROVAL_AUTOMATION_ENABLED != 'false' && (github.event_name == 'pull_request_review' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null))
+    uses: marius-patrik/DarkFactory/.github/workflows/pr-approval-automerge.yml@c477012d39d9fcdbb989c269664bb192dcf1ae3e
+    with:
+      pipeline-ref: "c477012d39d9fcdbb989c269664bb192dcf1ae3e"
+      pipeline-repo: marius-patrik/DarkFactory
+    secrets: inherit
