@@ -5490,6 +5490,12 @@ fn apply_render_props(node: &mut Node, props: &Value,
 /// flex row, padding) never entered the tree.
 pub fn __rt_render_prop(render: &Value, children: Vec<Node>,
                         props: &Value) -> Node {
+    // The render prop itself is element machinery, not a prop the
+    // rendered element receives: leaving it in merged props made
+    // the element re-materialize through its own render forever.
+    let cleaned = props.shallow_clone();
+    cleaned.set("render", Value::Undefined);
+    let props = &cleaned;
     if render.is_callable() {
         let merged = props.shallow_clone();
         if matches!(merged.get("children"), Value::Undefined) {
