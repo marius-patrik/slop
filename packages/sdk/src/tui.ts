@@ -4,7 +4,7 @@
 // SSH, tests) can drive it; runTuiKey is the one-key-at-a-time reducer.
 
 import type { VNode } from "./define.ts";
-import type { ActionLike, InstanceLike } from "./gui.ts";
+import { actionDefaults, type ActionLike, type InstanceLike } from "./gui.ts";
 
 export type { InstanceLike };
 
@@ -76,23 +76,18 @@ export function renderTui(instance: InstanceLike): string {
   return [top, ...body, bottom].join("\n");
 }
 
-function defaultsFor(action: ActionLike): Record<string, any> {
-  const params: Record<string, any> = {};
-  for (const [name, param] of Object.entries(action.params ?? {})) {
-    if (param.default !== undefined) params[name] = param.default;
-  }
-  return params;
-}
-
 /**
- * Handle one keypress. Digit keys dispatch the numbered action with its
- * param defaults (required params without defaults are simply absent —
- * the action/runtime decides). `q` (or Escape) quits. Anything else is
- * reported as a note above a fresh render; state is untouched.
+ * Handle one keypress. Digit keys dispatch the numbered action with the
+ * canonical action defaults (see actionDefaults in gui.ts), merged with
+ * any explicit `params` the host collected (e.g. a required amount).
+ * Unknown/invalid params fail loudly: the error is shown above a fresh
+ * render and state is untouched — never silently ignored. `q` (or
+ * Escape) quits. Anything else is a note above a fresh render.
  */
 export async function runTuiKey(
   instance: InstanceLike,
   key: string,
+  params: Record<string, any> = {},
 ): Promise<{ output: string; quit: boolean }> {
   const k = key.trim();
   if (k === "q" || k === "Q" || k === "\x1b") {
@@ -105,7 +100,14 @@ export async function runTuiKey(
       return { output: `no action [${k}]\n${renderTui(instance)}`, quit: false };
     }
     const [name, action] = entry;
-    await instance.dispatch(name, defaultsFor(action));
+    try {
+      await instance.dispatch(name, { ...actionDefaults(instance, action), ...params });
+    } catch (e) {
+      return {
+        output: `error: ${e instanceof Error ? e.message : String(e)}\n${renderTui(instance)}`,
+        quit: false,
+      };
+    }
     return { output: `> ${name}\n${renderTui(instance)}`, quit: false };
   }
   return {

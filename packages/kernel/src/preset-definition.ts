@@ -41,6 +41,11 @@ export type NodeMapEntry = {
   /** IR target, e.g. "ir:fn". null = refused (T2), `refuse` required. */
   to: string | null;
   tier?: Tier;
+  /** Source keyword spelling this construct, e.g. "chant" for a fn
+   *  declaration. The definition-generated LSP server (lsp-bootstrap)
+   *  scans declarations and refused constructs by this spelling; a
+   *  construct without one is invisible to that lexical surface. */
+  keyword?: string;
   /** Source field -> IR field, e.g. { parameters: "params" }. */
   fields?: Record<string, string>;
   /** Why, for T1 bridges and T2 refusals. Never silent. */
@@ -115,9 +120,14 @@ export type LanguageDefinition = {
   identity: {
     extensions: string[];
     shebang?: string[];
-    /** The language's own brain (§7A.3): server + pinned version. */
-    lsp?: { command: string; args?: string[]; pin?: string;
-            languageId?: string };
+    /** The language's own brain (§7A.3): server + pinned version.
+     *  `generated: true` = no external server binary exists (an
+     *  invented language); bootstrap generates a lexical LSP server
+     *  from this definition instead (createDefinitionLspServer).
+     *  A generated server has no command to spawn and no external
+     *  version to pin — declaring either is a false claim. */
+    lsp?: { command?: string; args?: string[]; pin?: string;
+            languageId?: string; generated?: boolean };
     /** Stdlib signature surface, when the language ships one
      *  (Blood: std.sig/pkg.sig; TS: lib.d.ts). Harvest input. */
     signatures?: string[];
@@ -181,6 +191,7 @@ export function validateDefinition(def: LanguageDefinition): void {
     err("SLOP-DEF-003", "identity.extensions must claim at least one extension");
   if (def.syntax?.unmappedDefault !== "refuse")
     err("SLOP-DEF-004", "syntax.unmappedDefault must be \"refuse\" — never guess");
+  const keywords = new Map<string, string>();
   for (const [node, entry] of Object.entries(def.syntax?.nodeMap ?? {})) {
     if (entry.to === null && !entry.refuse)
       err("SLOP-DEF-005", `nodeMap.${node}: refused (to: null) without refuse reason`);
@@ -188,7 +199,23 @@ export function validateDefinition(def: LanguageDefinition): void {
       err("SLOP-DEF-006", `nodeMap.${node}: refused entry must be T2`);
     if (entry.tier === "T1" && !entry.note)
       err("SLOP-DEF-007", `nodeMap.${node}: T1 bridge without note`);
+    if (entry.keyword !== undefined) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(entry.keyword))
+        err("SLOP-DEF-012",
+          `nodeMap.${node}: keyword ${JSON.stringify(entry.keyword)} is not an identifier spelling`);
+      else if (keywords.has(entry.keyword))
+        err("SLOP-DEF-012",
+          `nodeMap.${node}: keyword "${entry.keyword}" already claimed by nodeMap.${keywords.get(entry.keyword)}`);
+      else keywords.set(entry.keyword, node);
+    }
   }
+  const lsp = def.identity?.lsp;
+  if (lsp && !lsp.command && !lsp.generated)
+    err("SLOP-DEF-013",
+      "identity.lsp declares neither a server command nor generated: true");
+  if (lsp?.generated && (lsp.command || lsp.pin))
+    err("SLOP-DEF-013",
+      "identity.lsp.generated server has no external binary: command/pin would be a false claim");
   if (def.semantics)
     for (const k of SEMANTICS_KEYS)
       if (!def.semantics[k])
@@ -240,8 +267,15 @@ export function packageFromDefinition(def: LanguageDefinition): PresetPackage {
     semantics: def.semantics ?? {},
     mappings,
     ...(def.semantics ? {} : { draft: true }),
-    ...(def.identity.lsp ? { lsp: { command: def.identity.lsp.command,
-      versionPin: def.identity.lsp.pin } } : {}),
+    // A generated server is not a spawnable command; naming it in the
+    // description keeps the package honest instead of inventing one.
+    ...(def.identity.lsp?.generated
+      ? { description: `${def.name} has no external LSP binary; ` +
+          "bootstrap generates a lexical LSP server from the definition" }
+      : def.identity.lsp?.command
+        ? { lsp: { command: def.identity.lsp.command,
+            versionPin: def.identity.lsp.pin } }
+        : {}),
     ...(def.idioms.calls ? { emitCalls: def.idioms.calls } : {}),
   };
 }
@@ -305,8 +339,10 @@ export function definitionSize(def: LanguageDefinition) {
   };
 }
 
-/** IR type -> spec type kind (src/spec.ts LanguageSpec.types keys). */
-const IR_TYPE_KIND: Record<string, string> = {
+/** IR type -> spec type kind (src/spec.ts LanguageSpec.types keys).
+ *  Exported so the definition-generated LSP server annotates type
+ *  completions from this same table, never a parallel copy. */
+export const IR_TYPE_KIND: Record<string, string> = {
   "ir:i64": "int", "ir:i32": "int", "ir:u64": "int", "ir:u32": "int",
   "ir:f64": "float", "ir:f32": "float",
   "ir:bool": "bool", "ir:string": "string",

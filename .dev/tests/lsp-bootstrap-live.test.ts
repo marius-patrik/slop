@@ -5,10 +5,12 @@
 import { describe, expect, test } from "bun:test";
 import { frameMessage, LspFrameParser, spawnLspServer, checkWithLsp }
   from "../../packages/kernel/src/lsp-client";
-import { harvestViaTransport } from "../../packages/kernel/src/lsp-bootstrap";
+import { addLanguageViaLsp, harvestViaTransport }
+  from "../../packages/kernel/src/lsp-bootstrap";
 import { validateDefinition, packageFromDefinition, emitTemplate,
          definitionCoverage, definitionSize } from "../../packages/kernel/src/preset-definition";
-import { bloodDefinition, rustDefinition } from "../../packages/kernel/src/preset-definitions";
+import { bloodDefinition, quireDefinition, rustDefinition }
+  from "../../packages/kernel/src/preset-definitions";
 import { PresetRegistry } from "../../packages/kernel/src/preset-registry";
 
 describe("LSP framing", () => {
@@ -149,5 +151,82 @@ describe("language definition (preset as data)", () => {
     expect(cov.refused).toBe(3);
     expect(cov.missing).toEqual([{ construct: "lifetime", count: 7 }]);
     expect(cov.coverage).toBeCloseTo(13 / 20);
+  });
+});
+
+// Quire has no LSP binary — it does not exist. The bootstrap path
+// generates the server from the definition and harvests it live as
+// a real subprocess over framed stdio, exactly like a real server.
+describe("invented language live harvest (generated server subprocess)", () => {
+  test("add-language over spawned generated Quire server + diagnostics oracle", async () => {
+    const root = `${import.meta.dir}/../..`;
+    const script =
+      `import { serveDefinitionLsp } from ${JSON.stringify(`${root}/packages/kernel/src/lsp-bootstrap.ts`)};\n` +
+      `import { quireDefinition } from ${JSON.stringify(`${root}/packages/kernel/src/preset-definitions.ts`)};\n` +
+      `await serveDefinitionLsp(quireDefinition, { exit: true });\n`;
+    const client = spawnLspServer("bun", ["-e", script], { timeoutMs: 15_000 });
+    const source = `chant add(a: Whole, b: Whole) -> Whole {
+  return a + b;
+}
+
+chant main() -> Hush {
+  bind total: Whole = add(1, 2);
+  sing(total);
+}
+`;
+    try {
+      const { result, definition, packageDraft, nextSteps } =
+        await addLanguageViaLsp(client, {
+          language: { id: quireDefinition.id, name: quireDefinition.name,
+            extensions: quireDefinition.identity.extensions },
+          uri: "file:///add.quire", source, languageId: "quire",
+          probePositions: [{ line: 0, character: 7 }],
+          diagnosticsWaitMs: 3_000,
+          semantics: quireDefinition.semantics,
+          lsp: { generated: true, languageId: "quire" },
+        });
+      expect(result.server.name).toBe("slop-generated-quire-lsp");
+      const byKey = new Map(result.proposals.map((p) => [p.key, p]));
+      expect(byKey.get("decl/fn")!.target).toBe("ir:fn");
+      expect(byKey.get("keyword/fn")!.target).toBe("chant");
+      expect(byKey.get("keyword/letConst")!.target).toBe("bind");
+      expect(byKey.get("call/print")!.target).toBe("sing");
+      expect(byKey.get("type/int")!.target).toBe("Whole");
+      expect(result.specDraft).toMatchObject({ fn: "chant", print: "sing" });
+      expect(result.specMissing).toEqual(["semantics"]);
+      expect(result.proposals.every((p) => !p.provenance.confirmed)).toBe(true);
+      expect(definition.identity.lsp).toEqual(
+        { generated: true, languageId: "quire" });
+      expect(definition.types.Whole).toMatchObject({ to: "ir:int", tier: "T1" });
+      expect(packageDraft.draft).toBe(true);
+      expect(nextSteps.join("\n")).toContain("no external LSP binary");
+
+      // Diagnostics oracle against the generated server: clean Quire
+      // is clean, a refused spell block is a severity-1 diagnostic.
+      const clean = await checkWithLsp(client, {
+        uri: "file:///clean.quire", languageId: "quire",
+        source, waitMs: 3_000 });
+      expect(clean.filter((d) => d.severity === 1)).toEqual([]);
+      const broken = await checkWithLsp(client, {
+        uri: "file:///broken.quire", languageId: "quire",
+        source: "spell {\n  chant broken() -> Whole { return 0; }\n}\n",
+        waitMs: 3_000 });
+      expect(broken.some((d) => d.severity === 1 &&
+        d.code === "SLOP-LSP-202")).toBe(true);
+    } finally {
+      await client.dispose();
+    }
+  }, 30_000);
+
+  test("quire definition derives a registry package with no fake binary", () => {
+    validateDefinition(quireDefinition);
+    const pkg = packageFromDefinition(quireDefinition);
+    expect(pkg.mappings!.length).toBeGreaterThan(10);
+    expect(pkg.lsp).toBeUndefined();
+    const registry = new PresetRegistry();
+    registry.register(pkg);
+    expect(registry.get("lang/quire").id).toBe("lang/quire");
+    expect(definitionSize(quireDefinition)).toMatchObject(
+      { nodeMapEntries: 12, templates: 8, hooks: 2 });
   });
 });

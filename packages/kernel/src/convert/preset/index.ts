@@ -1,5 +1,9 @@
 export { emitModule, type EmitResult } from "./engine.ts";
 export type { LanguagePreset } from "./preset.ts";
+export {
+  expandHostPreset, hostLossMessage, hostTierOf, unprovidedHostBindings,
+  type HostPackage, type HostPreset, type HostPresetRow, type HostTier,
+} from "./preset.ts";
 export { rustPreset } from "./presets/rust.ts";
 export { bloodPreset } from "./presets/blood.ts";
 

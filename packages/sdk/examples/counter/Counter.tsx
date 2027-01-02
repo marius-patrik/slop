@@ -1,15 +1,16 @@
 // Counter.tsx — THE slop SDK example component.
 //
-// One definition, every surface: GUI (HTML), TUI, React, CLI, MCP, API
-// and .df all project from this file. State lives in the instance;
-// actions are the only way to change it, so every surface stays in sync.
+// One definition, every surface: GUI (HTML), TUI, CLI, MCP, API and
+// .df all project from this file. State lives in the instance; actions
+// are the only way to change it, so every surface stays in sync.
 //
-// Authoring: this is a .tsx file to show TSX authoring, but the view uses
-// h() calls directly — zero deps, no React. JSX maps 1:1 onto h():
-//   <section class="counter"><h2>{label}</h2></section>
-//   === h("section", { class: "counter" }, h("h2", null, label))
-// With a JSX pragma configured (`/** @jsx h */` or tsconfig jsxFactory),
-// the JSX form compiles to exactly these calls.
+// The view is ViewNode IR data built with h() — plain
+// { tag, props, children } objects. There is no JSX here and no JSX
+// runtime anywhere in the SDK example path: no JSX syntax, no pragma,
+// no jsx-runtime import, no React. Surfaces project the IR data
+// (HTML string, text, JSON, host createElement); nothing executes JSX.
+// (The .tsx extension is retained from the original example path; the
+// file contains no JSX.)
 
 import { defineComponent, defineRustFunction, h } from "../../src/define.ts";
 
@@ -62,7 +63,7 @@ export const Counter = defineComponent({
     add: {
       description: "Add a required amount (may be negative)",
       params: {
-        amount: { type: "integer", description: "How much to add (required)" },
+        amount: { type: "integer", required: true, description: "How much to add (required)" },
       },
       run: ({ state, params }: any) => {
         state.count += params.amount;
@@ -113,7 +114,7 @@ export const rustFunctions = [
     name: "counter_increment",
     description: "Add amount (default 1) to a counter value",
     params: {
-      value: { type: "integer", description: "Current count" },
+      value: { type: "integer", required: true, description: "Current count" },
       amount: { type: "integer", default: 1, min: 1, description: "How much to add" },
     },
     returns: "integer",
@@ -123,8 +124,8 @@ export const rustFunctions = [
     name: "counter_add",
     description: "Add a required amount (may be negative) to a counter value",
     params: {
-      value: { type: "integer", description: "Current count" },
-      amount: { type: "integer", description: "How much to add (required)" },
+      value: { type: "integer", required: true, description: "Current count" },
+      amount: { type: "integer", required: true, description: "How much to add (required)" },
     },
     returns: "integer",
     run: ({ params }: any) => params.value + params.amount,
@@ -133,7 +134,7 @@ export const rustFunctions = [
     name: "counter_reset",
     description: "Reset a counter value to zero",
     params: {
-      value: { type: "integer", description: "Current count" },
+      value: { type: "integer", required: true, description: "Current count" },
     },
     returns: "integer",
     run: () => 0,
@@ -142,7 +143,7 @@ export const rustFunctions = [
     name: "counter_get",
     description: "Read a counter value",
     params: {
-      value: { type: "integer", description: "Current count" },
+      value: { type: "integer", required: true, description: "Current count" },
     },
     returns: "integer",
     run: ({ params }: any) => params.value,

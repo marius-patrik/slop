@@ -4,10 +4,17 @@ import {
   satisfiesRange, type PresetPackage,
 } from "../../packages/kernel/src/preset-registry";
 import {
-  bootstrapFromLsp, buildLanguageSpec, confirmProposals, decodeSemanticTokens,
-  harvestViaSpawner, harvestViaTransport, materializeSpecPreset, parseLspHarvestJson,
-  registerHarvestDraft, type LspHarvestInput, type LspTransport,
+  addLanguageViaLsp, bootstrapFromLsp, buildLanguageSpec, confirmProposals,
+  createDefinitionLspServer, decodeSemanticTokens, definitionLspTransport,
+  harvestViaSpawner, harvestViaTransport, materializeSpecPreset,
+  parseLspHarvestJson, presetFromDefinition, registerHarvestDraft,
+  serveDefinitionLsp, type LspHarvestInput, type LspTransport,
 } from "../../packages/kernel/src/lsp-bootstrap";
+import {
+  definitionCoverage, emitPresetFromDefinition, emitTemplate, isDraft,
+  packageFromDefinition, specFromDefinition, validateDefinition,
+} from "../../packages/kernel/src/preset-definition";
+import { quireDefinition } from "../../packages/kernel/src/preset-definitions";
 import type { Semantics } from "../../packages/kernel/src/preset";
 import {
   createIrLspServer, frameMessage, LspFrameParser, serveIrLsp,
@@ -836,5 +843,285 @@ describe("generated IR LSP server", () => {
     expect(messages[0].result.serverInfo.name).toBe("slop-ir-lsp");
     expect(messages[1].params.diagnostics).toEqual([]);
     expect(messages[2].result).toBeNull();
+  });
+});
+
+// ------------------------------------- invented language: Quire as data
+//
+// Quire does not exist outside preset-definitions.ts. These tests are
+// the proof that a non-existing language needs no bespoke code: the
+// definition validates, every projection derives from its tables,
+// IR <-> Quire translation runs through the generic spec engine, and
+// the LSP server is generated from the definition and harvested back
+// through the same add-language path a real server would take.
+
+const QUIRE_SRC = `chant add(a: Whole, b: Whole) -> Whole {
+  return a + b;
+}
+
+scroll Point {
+  bind x: Whole;
+}
+
+chant main() -> Hush {
+  bind total: Whole = add(1, 2);
+  loose ready: Truth = aye;
+  sing(total);
+}
+`;
+
+describe("invented language (lang/quire, definition only)", () => {
+  test("definition validates; generated LSP identity is honest", () => {
+    validateDefinition(quireDefinition);
+    expect(isDraft(quireDefinition)).toBe(false);
+    expect(quireDefinition.identity.lsp).toEqual(
+      { generated: true, languageId: "quire" });
+    expect(quireDefinition.verifiedAgainst).toBeUndefined();
+    expect(quireDefinition.conformance).toBe("P0");
+    // A generated server claiming a binary/pin is a false claim.
+    const lying = structuredClone(quireDefinition);
+    lying.identity.lsp = { generated: true, command: "quire-ls", pin: "1.0" };
+    expect(() => validateDefinition(lying)).toThrow(/SLOP-DEF-013/);
+    const dupKeyword = structuredClone(quireDefinition);
+    dupKeyword.syntax.nodeMap.loose_statement!.keyword = "bind";
+    expect(() => validateDefinition(dupKeyword)).toThrow(/SLOP-DEF-012/);
+  });
+
+  test("registry package, spec, and convert preset derive from tables", () => {
+    const pkg = packageFromDefinition(quireDefinition);
+    expect(pkg.id).toBe("lang/quire");
+    expect(pkg.lsp).toBeUndefined(); // no binary to spawn, none invented
+    expect(pkg.description).toContain("no external LSP binary");
+    const byKey = new Map(pkg.mappings!.map((m) => [m.key, m]));
+    expect(byKey.get("node/chant_declaration")!.target).toBe("ir:fn");
+    expect(byKey.get("node/spell_block")).toMatchObject(
+      { target: "ir:native", tier: "T2" });
+    expect(byKey.get("type/Whole")!.target).toBe("ir:i64");
+    expect(byKey.get("emit/ir:fn")!.target).toContain("chant {name}");
+    const registry = new PresetRegistry();
+    registry.register(pkg);
+    expect(registry.compose("lang/quire").mappings.length)
+      .toBe(pkg.mappings!.length);
+
+    const spec = specFromDefinition(quireDefinition);
+    expect(spec).toMatchObject({ name: "Quire", fn: "chant",
+      letConst: "bind", letVar: "loose", print: "sing",
+      trueLit: "aye", falseLit: "nay", nullLit: "voidless",
+      retArrow: " -> ", arrayOf: "List<{of}>" });
+    expect(spec.types).toEqual({ int: "Whole", float: "Real",
+      bool: "Truth", string: "Text", void: "Hush", any: "Anything" });
+
+    const emitPreset = emitPresetFromDefinition(quireDefinition);
+    expect(emitPreset.name).toBe("quire");
+    expect(emitPreset.extension).toBe("quire");
+    expect(emitPreset.syntax).toMatchObject({ fn: "chant", let: "bind",
+      letMut: "loose", struct: "scroll", enum: "kindred", trait: "vow" });
+    expect(emitPreset.syntax.literals).toEqual(
+      { true: "aye", false: "nay", null: "voidless" });
+    expect(emitPreset.verifiedAgainst).toBeUndefined();
+
+    expect(emitTemplate(quireDefinition, "ir:fn",
+      { name: "add", params: "a: Whole", ret: "Whole", body: "return a;" }))
+      .toEqual({ code: "chant add(a: Whole) -> Whole {\nreturn a;\n}" });
+    const cov = definitionCoverage(quireDefinition,
+      { chant_declaration: 2, spell_block: 1, mystery_construct: 3 });
+    expect(cov).toMatchObject({ mapped: 2, refused: 1,
+      missing: [{ construct: "mystery_construct", count: 3 }] });
+  });
+
+  test("IR -> Quire and Quire declaration -> IR via declarative tables", () => {
+    const preset = presetFromDefinition(quireDefinition);
+    expect(preset.id).toBe("lang/quire");
+    expect(preset.emitCalls).toEqual({ print: "sing" });
+    expect(preset.liftCalls).toEqual({ sing: "print" });
+
+    const emitted = preset.emit({ decls: [{ kind: "fn", name: "add",
+      params: [{ name: "a", type: { kind: "int" } },
+               { name: "b", type: { kind: "int" } }],
+      ret: { kind: "int" },
+      body: [{ kind: "return", value: { kind: "binary", op: "+",
+        left: { kind: "name", name: "a" },
+        right: { kind: "name", name: "b" } } }] }] });
+    expect(emitted.code).toBe(
+      "chant add(a: Whole, b: Whole) -> Whole {\n  return (a + b);\n}\n");
+    expect(emitted.losses.entries).toEqual([]);
+
+    // The scroll declaration is excluded: spec lift normalises
+    // fn/let/call/literal keywords only, struct-shaped declarations
+    // have no spec-lift path yet (nodeMap/template/LSP cover them).
+    const lifted = preset.lift(
+      QUIRE_SRC.replace(/scroll Point \{[^}]*\}\n\n/, ""));
+    // Spec lift is T1 keyword-normalisation and says so.
+    expect(lifted.losses.entries).toContainEqual(expect.objectContaining(
+      { tier: "T1", construct: "spec/Quire" }));
+    const add = lifted.module.decls.find(
+      (d: any) => d.kind === "fn" && d.name === "add") as any;
+    expect(add.params.map((p: any) => p.name)).toEqual(["a", "b"]);
+    // Whole -> number in the TS-shaped lift: int widens to float,
+    // the same named limit Kotlin/Swift spec lift carries.
+    expect(add.params[0].type.kind).toBe("float");
+    expect(add.body).toEqual([{ kind: "return", value: { kind: "binary",
+      op: "+", left: { kind: "name", name: "a" },
+      right: { kind: "name", name: "b" } } }]);
+    const main = lifted.module.decls.find(
+      (d: any) => d.kind === "fn" && d.name === "main") as any;
+    expect(main.body.map((s: any) => s.kind)).toContain("let");
+    // sing(total) lifts back to the IR-neutral print call.
+    expect(JSON.stringify(main.body)).toContain('"name":"print"');
+    // Round-trip: lifted IR re-emits as Quire with the same surface
+    // (Real, not Whole, after the int->float widening above).
+    const reEmitted = preset.emit(lifted.module);
+    expect(reEmitted.code).toContain("chant add(a: Real, b: Real) -> Real");
+    expect(reEmitted.code).toContain("sing(total)");
+  });
+
+  test("generated LSP server: symbols, tokens, completion, diagnostics", () => {
+    const server = createDefinitionLspServer(quireDefinition);
+    const call = (id: number, method: string, params?: unknown) =>
+      server.handle({ jsonrpc: "2.0", id, method, params })[0] as any;
+    const notify = (method: string, params?: unknown) =>
+      server.handle({ jsonrpc: "2.0", method, params }) as any[];
+    const uri = "file:///add.quire";
+    const init = call(1, "initialize", { capabilities: {} });
+    expect(init.result.serverInfo).toEqual(
+      { name: "slop-generated-quire-lsp", version: "0.1.0" });
+    expect(init.result.capabilities.semanticTokensProvider.legend.tokenTypes)
+      .toContain("keyword");
+    notify("initialized", {});
+    const published = notify("textDocument/didOpen", {
+      textDocument: { uri, languageId: "quire", version: 1, text: QUIRE_SRC } });
+    expect(published[0].params.diagnostics).toEqual([]);
+
+    const symbols = call(2, "textDocument/documentSymbol",
+      { textDocument: { uri } }).result;
+    expect(symbols.map((s: any) => [s.name, s.kind])).toEqual([
+      ["add", 12], ["Point", 23], ["x", 14], ["main", 12],
+      ["total", 14], ["ready", 13],
+    ]);
+
+    const { items } = call(3, "textDocument/completion",
+      { textDocument: { uri }, position: { line: 0, character: 0 } }).result;
+    const byLabel = new Map<string, any>(
+      items.map((i: any) => [i.label, i]));
+    expect(byLabel.get("chant").detail).toBe("slop-spec:fn");
+    expect(byLabel.get("bind").detail).toBe("slop-spec:letConst");
+    expect(byLabel.get("sing").detail).toBe("slop-spec:print");
+    expect(byLabel.get("Whole").detail).toBe("slop-spec:type:int");
+    expect(byLabel.get("Count").detail).toContain("ir:u64"); // Whole won int
+    expect(byLabel.get("spell").detail).toContain("spell_block");
+
+    const legend = init.result.capabilities.semanticTokensProvider.legend;
+    const { data } = call(4, "textDocument/semanticTokens/full",
+      { textDocument: { uri } }).result;
+    const { tokens } = decodeSemanticTokens(data, legend);
+    const lines = QUIRE_SRC.split("\n");
+    const textOf = (t: any) =>
+      lines[t.line].slice(t.character, t.character + t.length);
+    expect(tokens.filter((t) => t.type === "keyword").map(textOf))
+      .toContain("chant");
+    expect(tokens.filter((t) => t.type === "type").map(textOf))
+      .toContain("Whole");
+    const addToken = tokens.find((t) => textOf(t) === "add")!;
+    expect(addToken.type).toBe("function");
+    expect(addToken.modifiers).toContain("declaration");
+
+    const hover = call(5, "textDocument/hover", { textDocument: { uri },
+      position: { line: 0, character: 15 } }).result; // on Whole
+    expect(hover.contents.value).toContain("ir:i64");
+    const definition = call(6, "textDocument/definition",
+      { textDocument: { uri }, position: { line: 9, character: 23 } }).result;
+    expect(definition[0].range.start.line).toBe(0); // add(1, 2) -> chant add
+
+    // Refused construct + unbalanced delimiter are named diagnostics.
+    const broken = notify("textDocument/didChange", {
+      textDocument: { uri, version: 2 },
+      contentChanges: [{ text: "spell {\n  chant broken() -> Whole {\n" }] });
+    const diagnostics = broken[0].params.diagnostics;
+    expect(diagnostics.some((d: any) => d.code === "SLOP-LSP-202" &&
+      d.message.includes("spell_block"))).toBe(true);
+    expect(diagnostics.some((d: any) => d.code === "SLOP-LSP-203")).toBe(true);
+    expect(diagnostics.every((d: any) => d.severity === 1 &&
+      d.source === "lang/quire")).toBe(true);
+
+    expect(call(99, "textDocument/rename", {}).error.code).toBe(-32601);
+    expect(call(100, "shutdown").result).toBeNull();
+    notify("exit");
+    expect(server.exitCode).toBe(0);
+  });
+
+  test("add-language harvests the generated server back into a draft", async () => {
+    const transport = definitionLspTransport(quireDefinition);
+    try {
+      const { result, definition, packageDraft, nextSteps } =
+        await addLanguageViaLsp(transport, {
+          language: { id: quireDefinition.id, name: quireDefinition.name,
+            extensions: quireDefinition.identity.extensions },
+          uri: "file:///add.quire", source: QUIRE_SRC, languageId: "quire",
+          probePositions: [{ line: 0, character: 7 }],
+          semantics: quireDefinition.semantics,
+          lsp: { generated: true, languageId: "quire" },
+        });
+      const byKey = new Map(result.proposals.map((p) => [p.key, p]));
+      expect(byKey.get("decl/fn")!.target).toBe("ir:fn");
+      expect(byKey.get("keyword/fn")).toMatchObject({ target: "chant",
+        provenance: { source: "lsp-harvest+declared-detail", confirmed: false } });
+      expect(byKey.get("keyword/letConst")!.target).toBe("bind");
+      expect(byKey.get("keyword/letVar")!.target).toBe("loose");
+      expect(byKey.get("keyword/trueLit")!.target).toBe("aye");
+      expect(byKey.get("keyword/nullLit")!.target).toBe("voidless");
+      expect(byKey.get("call/print")!.target).toBe("sing");
+      expect(byKey.get("type/int")!.target).toBe("Whole");
+      expect(result.specDraft).toMatchObject({ fn: "chant",
+        letConst: "bind", letVar: "loose", print: "sing" });
+      expect(result.specMissing).toEqual(["semantics"]);
+      expect(result.proposals.every((p) => !p.provenance.confirmed)).toBe(true);
+
+      // Recovered draft: core tables back, templates/semantics not
+      // invented, generated identity preserved, still P0 draft package.
+      expect(definition.syntax.nodeMap["decl/fn"]!.to).toBe("ir:fn");
+      expect(definition.types.Whole).toMatchObject({ to: "ir:int", tier: "T1" });
+      expect(definition.idioms).toEqual(
+        { templates: {}, calls: { print: "sing" } });
+      expect(definition.identity.lsp).toEqual(
+        { generated: true, languageId: "quire" });
+      expect(packageDraft.draft).toBe(true);
+      expect(packageDraft.mappings!.every(
+        (m) => m.provenance?.confirmed === false)).toBe(true);
+      expect(nextSteps.join("\n")).toContain("no external LSP binary");
+      expect(nextSteps.join("\n")).not.toContain("pin the LSP server version");
+    } finally {
+      await transport.dispose!();
+    }
+  });
+
+  test("serveDefinitionLsp runs the framed stdio loop end to end", async () => {
+    const uri = "file:///add.quire";
+    const framed = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+      { jsonrpc: "2.0", method: "initialized", params: {} },
+      { jsonrpc: "2.0", method: "textDocument/didOpen", params: {
+        textDocument: { uri, languageId: "quire", version: 1,
+          text: QUIRE_SRC } } },
+      { jsonrpc: "2.0", id: 2, method: "shutdown" },
+      { jsonrpc: "2.0", method: "exit" },
+    ].map(frameMessage);
+    const all = new Uint8Array(
+      framed.reduce((sum, chunk) => sum + chunk.length, 0));
+    let at = 0;
+    for (const chunk of framed) { all.set(chunk, at); at += chunk.length; }
+    async function* splitInput() {
+      for (let i = 0; i < all.length; i += 7)
+        yield all.slice(i, i + 7);
+    }
+    const written: Uint8Array[] = [];
+    const code = await serveDefinitionLsp(quireDefinition, {
+      input: splitInput(), write: (chunk) => { written.push(chunk); } });
+    expect(code).toBe(0);
+    const parser = new LspFrameParser();
+    const messages = written.flatMap((chunk) => parser.push(chunk)) as any[];
+    expect(messages.map((m) => m.method ?? `result:${m.id}`)).toEqual([
+      "result:1", "textDocument/publishDiagnostics", "result:2"]);
+    expect(messages[0].result.serverInfo.name).toBe("slop-generated-quire-lsp");
+    expect(messages[1].params.diagnostics).toEqual([]);
   });
 });

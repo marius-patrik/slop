@@ -523,6 +523,21 @@ function lucideAnimatedIcons(pkgDir: string): Map<string, IconData> {
   return out;
 }
 
+/**
+ * Icon-source preset table: package -> extractor for that package's
+ * on-disk icon format. Dispatch is data, not a branch chain; adding an
+ * icon package means adding a row (plus its format parser, which stays
+ * code — each package ships a different file format, and parsing a
+ * format is semantics, not a table). A source with no row extracts no
+ * icons, exactly as before.
+ */
+const ICON_EXTRACTORS: Record<string,
+    (pkgDir: string) => Map<string, IconData>> = {
+  "lucide-react": lucideIcons,
+  "@hugeicons/core-free-icons": hugeIcons,
+  "lucide-animated": lucideAnimatedIcons,
+};
+
 /** All icons for a package found for the app (may be empty). */
 export function extractIcons(appPath: string, source: string):
     Map<string, IconData> {
@@ -530,10 +545,9 @@ export function extractIcons(appPath: string, source: string):
   const hit = cache.get(key);
   if (hit) return hit;
   const pkgDir = resolvePackageDir(appPath, source);
-  const out = !pkgDir ? new Map<string, IconData>()
-    : source === "lucide-react" ? lucideIcons(pkgDir)
-    : source === "@hugeicons/core-free-icons" ? hugeIcons(pkgDir)
-    : source === "lucide-animated" ? lucideAnimatedIcons(pkgDir)
+  const extract = ICON_EXTRACTORS[source];
+  const out = pkgDir && extract
+    ? extract(pkgDir)
     : new Map<string, IconData>();
   cache.set(key, out);
   return out;
