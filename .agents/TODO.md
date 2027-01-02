@@ -14,29 +14,23 @@
 - [ ] Blood whole-app gate: macro expansion, Value/rt port or typed
       emission, effects derivation (PRD §15). Fixture proof green.
 - [ ] Full app shell converted, Rune + TUI screenshots, pixel diff vs
-      React same state. Iteration 3 (2027-01-02): generic layout
-      mechanisms landed — fragment/display:contents splice,
-      display:none, multi-track + single-cell grid, flex-basis on
-      parent axis + precedence over main size, shrink floors
-      (min-content; Rune shrink only with explicit min-0), theme
-      custom properties seeding var() resolution, absolute inset-pair
-      stretch, max-height:100% scroll cap, buffer clipping,
-      intrinsic memoisation, shallow node copies, and a root fix:
-      colour functions (color-mix) in length slots recursed forever
-      in eval_css_length once theme vars resolved. Rune PNG now
-      shows sidebar (right, 256px) + welcome recognisably; TUI full
-      (welcome, actions, cards, sidebar). Losses: Rune 205 -> 119,
-      variant-extra 186 -> 99, TUI 293. Pixel diff vs React shell
-      reference (different state/version: profile cards + menu bar
-      there, sample-workspace cards here): exact 21.78% (was
-      19.86%), near<=8 87.64% (was 91.83%), MAE 12.71 (was 7.21) —
-      near/MAE regressed because content is now present but
-      misplaced vs a mostly-black frame matching by absence.
-      Remaining ranked: wrapping-text height/shrink in Rune,
-      welcome vertical placement (justify-center + scroll cap),
-      skip-link visible, titlebar alignment, embed placeholder
-      overlay, sidebar row height/icons, same-state React reference,
-      Dockview panel materialization, host register* stubs.
+      React same state. Iteration 4 (2027-01-02): same-state React
+      reference captured (real App, headless Chrome, 800x500@2x,
+      signed-out/no-workspace/defaults; react-pixel.mjs shell mode).
+      Fixed: wrapping-text height (unitless line-height was 1.4px),
+      skip link hidden at rest (app CSS scan, sr-only/transform),
+      welcome placement (heading y 258 -> 52 logical), sidebar row
+      28px, embed badge clipped in box, Dockflow version real.
+      Pixel diff vs same-state reference: exact 20.84%, near<=8
+      81.99%, MAE 17.263 — not identical. Ranked remaining: dynamic
+      Renderer/icon component resolution (menubar/omnibar/sidebar
+      icons empty, profile-picker grid empty), SidebarMenuButton
+      cva style path (labels clipped), responsive shedding at
+      800px (React sheds sidebar/footer, converted does not),
+      empty GlobalToolbar bar, titlebar version clipped,
+      statusbar stray text, embed badge overlaps heading edge.
+      Rune losses 110, TUI 289. Snapshots from desktop DockFlow
+      checkout (newer CSS than VM reference checkout).
 - [ ] Performance vs original: build time, compiled size, RAM,
       execution speed, latency — measured table in PRD status.
 - [ ] Self-hosting: measured 472 losses / 3,134 functions, proof slice
